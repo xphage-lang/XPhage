@@ -1,11 +1,27 @@
 # Changelog
 
-All notable changes to XPhage are documented here. This changelog also
-serves as the release notes for each version.
+All notable changes to XPhage are documented here.
 
----
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
+versioning follows [Semantic Versioning](https://semver.org/) — see
+[RELEASING.md](RELEASING.md) for how a release is cut.
 
-## [0.1.0] — First stable release
+**How this file is used:** entries go under `[Unreleased]` *as the work
+happens* — in the same commit or PR as the change, not reconstructed
+afterward from memory or commit messages. When `scripts/cut-release.sh`
+runs at release time, it moves `[Unreleased]`'s content under the new
+version heading automatically and generates the GitHub release body
+from it — see [RELEASING.md](RELEASING.md). An empty `[Unreleased]`
+at release time means nothing gets published, so keep it current.
+
+Group entries under `Added`, `Changed`, `Fixed`, `Removed`, or
+`Security` (omit sections that don't apply). Write each entry as one
+clear sentence describing the user- or contributor-facing effect.
+A `Known gaps` section may follow the groups when a release ships
+with limitations worth stating plainly — honesty about gaps is part
+of the release notes, not an afterthought.
+
+## [Unreleased]
 
 **XPhage v0.1.0 is the first workable, stable release of the XPhage
 compiler** — the first version in which the language, all three compiler
@@ -29,7 +45,9 @@ labels) were internal stub milestones from before the compiler was
 stable. They were never shipped releases. v0.1.0 is where XPhage
 actually begins.
 
-### The compiler
+### Added
+
+#### The compiler
 
 - **One binary, three backends.** A single `xphage` executable contains
   a C++17 transpiler backend (the default), a native **LLVM** backend,
@@ -65,7 +83,7 @@ actually begins.
 - **CLI:** compile-and-run, `build` (with `-O` levels and `-o`),
   `split`, `repl`, `--emit=`, `--backend=`, `--libs`, `--version`.
 
-### The standard library
+#### The standard library
 
 The standard library was expanded and rewritten for this release.
 Implemented modules are written in XPhage itself and verified on all
@@ -91,7 +109,7 @@ three backends:
   built on the TCP layer, with typed connection errors
   (refused / timed out / host not found / closed).
 
-### The ecosystem
+#### The ecosystem
 
 The tools around the language ship with this release, each in its own
 repository — and each **written in XPhage itself**, which is the
@@ -107,7 +125,7 @@ strongest proof the language is workable:
   `install` / `use` / `list` / `remove` / `doctor`, with per-project
   version pinning via `.xphage-version`.
 
-### Distribution
+#### Distribution
 
 - **Multiplatform release archives** built by GitHub Actions on free
   runners for Linux x86_64, Linux ARM64 (Googlebook and ARM Linux),
@@ -129,7 +147,7 @@ strongest proof the language is workable:
   runtime library exception — programs you compile with XPhage may be
   distributed under terms of your choice. Spore index metadata is CC0.
 
-### Known gaps in v0.1.0
+### Known gaps
 
 These are real limitations of this version, documented rather than
 hidden:
@@ -158,7 +176,7 @@ hidden:
   XIL backends only, and Windows program linking is not yet verified
   end-to-end.
 
-### What this release is for
+#### What this release is for
 
 v0.1.0 is ready for CLI tools, scripts, data processing, and offline
 utilities — the workloads the ecosystem tools themselves are built
@@ -167,3 +185,13 @@ verified. Everything beyond that is roadmap, and the roadmap starts
 from solid ground.
 
 *From Silicon to the Stars.*
+
+<!--
+## [X.Y.Z] - YYYY-MM-DD
+
+### Added
+### Changed
+### Fixed
+### Removed
+### Security
+-->

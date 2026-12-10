@@ -3,8 +3,17 @@
 # (modelled on Rust's distribution; see RELEASING.md)
 #
 # Trigger: push a tag v<version> (matching the VERSION file),
-# or run manually with a version input (builds + packages only;
-# the GitHub Release is created on tag pushes).
+# or run manually with a tag input naming an existing tag
+# (retry/repair path for a release whose tag already exists).
+#
+# Changelog-first (see RELEASING.md): the release body is
+# CHANGELOG.md's [Unreleased] section, extracted by
+# scripts/cut-release.sh. A preflight job fails the run in
+# seconds if [Unreleased] is empty or the tag does not match
+# the VERSION file — before any platform build starts. After
+# the Release is published, a final job runs cut-release.sh
+# bump and commits the emptied [Unreleased] back to the
+# default branch.
 #
 # Each matrix job builds NATIVELY on its platform's free
 # GitHub-hosted runner (free for public repos), smoke-tests,
@@ -25,15 +34,64 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version to build (must match VERSION file, e.g. 0.1.0)"
+      tag:
+        description: "Existing tag to release (e.g. v0.1.0)"
         required: true
 
 permissions:
   contents: write
 
 jobs:
+  # Fails the whole run early (before six platform builds) if
+  # CHANGELOG.md's [Unreleased] section is empty — an empty
+  # release is almost always a forgotten changelog entry, not
+  # something to publish — or if the tag does not match the
+  # VERSION file. The extracted notes are passed to the
+  # release job as an artifact, so the published body is
+  # exactly what preflight validated, from the tagged tree.
+  # See scripts/cut-release.sh for what "notes" extracts.
+  preflight:
+    name: Preflight (changelog + version)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          V="${TAG#v}"
+          FILE_V=$(cat VERSION)
+          if [ "$V" != "$FILE_V" ]; then
+            echo "::error::tag $TAG (version $V) does not match VERSION file ($FILE_V)"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Releasing $TAG (version $V)"
+      - name: Generate release notes from CHANGELOG.md
+        run: |
+          bash scripts/cut-release.sh notes '${{ steps.tag.outputs.tag }}' > CHANGELOG_NOTES.md
+          echo "--- release notes ---"
+          cat CHANGELOG_NOTES.md
+      - name: Upload release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: CHANGELOG_NOTES.md
+          if-no-files-found: error
+
   build:
+    needs: preflight
     name: ${{ matrix.triple }}
     runs-on: ${{ matrix.os }}
     # 45 min headroom: the Windows leg used to download +
@@ -114,21 +172,16 @@ jobs:
             llvm: msys2-arm
             msys_prefix: /clangarm64
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
+      # Tag/VERSION agreement and a non-empty [Unreleased]
+      # were already proven by the preflight job.
       - name: Resolve version
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            V="${{ inputs.version }}"
-          else
-            V="${GITHUB_REF_NAME#v}"
-          fi
-          FILE_V=$(cat VERSION)
-          if [ "$V" != "$FILE_V" ]; then
-            echo "::error::version $V does not match VERSION file ($FILE_V)"
-            exit 1
-          fi
+          V="${{ needs.preflight.outputs.version }}"
           echo "VERSION=$V" >> "$GITHUB_ENV"
           echo "Building xphage $V for ${{ matrix.triple }}"
 
@@ -374,8 +427,7 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: [preflight, build]
     runs-on: ubuntu-24.04
     steps:
       - name: Download all assets
@@ -383,6 +435,11 @@ jobs:
         with:
           path: assets
           merge-multiple: true
+          pattern: xphage-*
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
 
       - name: Checksums + release notes
         run: |
@@ -390,7 +447,7 @@ jobs:
           ls -lh
           sha256sum xphage-* > SHA256SUMS
           cat SHA256SUMS
-          V="${GITHUB_REF_NAME#v}"
+          V="${{ needs.preflight.outputs.version }}"
           {
             echo "## X-Phage v$V"
             echo ""
@@ -418,6 +475,12 @@ jobs:
             echo ""
             echo "Compiling programs also needs a system C++ compiler for the final link"
             echo "(g++/clang++ on Linux/macOS, MSYS2 g++ on Windows) — see RELEASING.md."
+            echo ""
+            echo "---"
+            echo ""
+            # The changelog body, exactly as preflight extracted
+            # it from CHANGELOG.md's [Unreleased] section.
+            cat ../CHANGELOG_NOTES.md
           } > ../RELEASE_NOTES.md
           cat ../RELEASE_NOTES.md
 
@@ -425,8 +488,55 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "X-Phage $GITHUB_REF_NAME" \
-            --notes-file RELEASE_NOTES.md \
-            assets/xphage-* assets/SHA256SUMS
+          TAG="${{ needs.preflight.outputs.tag }}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Retry/repair path (workflow_dispatch on an existing
+            # tag): refresh assets and notes in place instead of
+            # failing on "release already exists".
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --clobber assets/xphage-* assets/SHA256SUMS
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "X-Phage $TAG" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "X-Phage $TAG" \
+              --notes-file RELEASE_NOTES.md \
+              assets/xphage-* assets/SHA256SUMS
+          fi
+
+  # Moves CHANGELOG.md's [Unreleased] content under this
+  # release's version heading and leaves [Unreleased] empty
+  # again, then commits that back to the default branch — so
+  # the very next commit that touches CHANGELOG.md starts from
+  # a clean [Unreleased], and the published version heading in
+  # CHANGELOG.md always matches what actually shipped. Runs
+  # after the release is published (not before) so a failure
+  # here never blocks the release itself — worst case, this
+  # job needs a manual re-run or a follow-up commit.
+  update-changelog:
+    name: Update CHANGELOG.md
+    needs: [preflight, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Update CHANGELOG.md for this release
+        run: |
+          TAG="${{ needs.preflight.outputs.tag }}"
+          bash scripts/cut-release.sh bump "$TAG"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add CHANGELOG.md
+          git commit -m "docs: move CHANGELOG.md [Unreleased] into $TAG"
+          # actions/checkout leaves HEAD detached at the tag's
+          # commit (not on a branch), so push explicitly to the
+          # default branch. default_branch comes from the repo
+          # context, not hardcoded, so this still works if the
+          # repo's default is renamed later. If the default
+          # branch has moved past the tag since, this push is
+          # rejected (non-fast-forward) and fails loudly rather
+          # than guessing — bump CHANGELOG.md by hand then.
+          git push origin "HEAD:${{ github.event.repository.default_branch }}"

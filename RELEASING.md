@@ -259,12 +259,30 @@ do not track which LLVM tree they were built against.
 
 ## Cutting a release
 
-1. Bump the version: `VERSION` file **and**
+Releases are **changelog-first**: the GitHub release body is
+`CHANGELOG.md`'s `[Unreleased]` section, extracted by
+`scripts/cut-release.sh`. Entries are added under `[Unreleased]`
+as work happens (grouped `Added` / `Changed` / `Fixed` /
+`Removed` / `Security`, plus a `Known gaps` section when a
+release ships with limitations worth stating) — never
+reconstructed at release time from memory or commit messages.
+
+1. Make sure `CHANGELOG.md`'s `[Unreleased]` describes this
+   release. An empty `[Unreleased]` means nothing gets
+   published: the workflow's preflight job fails in seconds,
+   before any platform build starts. Preview the exact release
+   body locally with
+   `bash scripts/cut-release.sh notes v0.1.0`.
+2. Bump the version: `VERSION` file **and**
    `include/xphage/version.hpp` (the single source of truth pair;
-   CMake reads `VERSION`).
-2. Commit, then tag and push:
+   CMake reads `VERSION`). The tag must match `VERSION` or
+   preflight fails.
+3. Commit, then tag and push:
    `git tag v0.1.0 && git push origin v0.1.0`
-3. `.github/workflows/release.yml` runs automatically:
+4. `.github/workflows/release.yml` runs automatically:
+   - **Preflight**: checks tag ↔ `VERSION` agreement and
+     generates the release notes from `[Unreleased]`
+     (`scripts/cut-release.sh notes`); empty means stop.
    - **Matrix** (native runners, free for public repos):
      `x86_64-unknown-linux-gnu` (ubuntu-24.04),
      `aarch64-unknown-linux-gnu` (ubuntu-24.04-arm — Linux
@@ -300,16 +318,29 @@ do not track which LLVM tree they were built against.
      `xphage-<version>-<triple>.tar.gz` / `.zip`.
    - **Release job**: collects all assets, generates
      `SHA256SUMS`, creates the GitHub Release with install
-     instructions and the asset table (`gh` CLI, built-in token,
+     instructions, the asset table, and the changelog body
+     from preflight (`gh` CLI, built-in token,
      `permissions: contents: write`).
-4. Users install with `scripts/install.sh` / `install.ps1`
+   - **Update CHANGELOG job**: after the Release is published,
+     runs `scripts/cut-release.sh bump <tag>` — moving
+     `[Unreleased]` under a dated `## [<version>]` heading and
+     leaving `[Unreleased]` empty — and commits `CHANGELOG.md`
+     back to the default branch as `github-actions[bot]`. It
+     runs last so a failure there never blocks the release;
+     if the default branch has moved past the tag, the push is
+     rejected loudly and the bump is done by hand.
+5. Users install with `scripts/install.sh` / `install.ps1`
    (detect triple → download asset + `SHA256SUMS` → verify →
    install into the xforge layout → set default → PATH hint),
    or download an archive manually and extract it anywhere.
 
-`workflow_dispatch` with a version input runs the same matrix
-without creating a Release (useful for dry runs). The version
-must match the `VERSION` file or the workflow fails fast.
+`workflow_dispatch` takes a **tag** input naming an existing
+tag and runs the same pipeline (the retry/repair path if a
+release run failed partway; an existing GitHub Release gets
+its assets and notes refreshed in place). Note the guard this
+creates: once the bump commit has landed, `[Unreleased]` is
+empty, so re-dispatching the same tag fails preflight by
+design — a published release cannot be silently re-cut.
 
 ## Local packaging (no GitHub needed)
 
@@ -346,14 +377,14 @@ Two honest seams:
 
 ## What is not verified yet
 
-- The Windows MSYS2/MinGW build (pacman LLVM, DLL bundling,
-  staged-exe smoke) has not yet had a green run on a real
-  Windows runner; it is implemented from MSYS2's documented
-  package layout, and the first CI run is the proof.
+- The release workflow itself (preflight changelog check,
+  six-archive matrix, bump commit back) has not yet run end
+  to end; the first tagged release is the proof. CI is green
+  on all eight jobs as of 2026-12-10, including both Windows
+  MSYS2 legs and Linux ARM64 golden.
 - `scripts/install.ps1` and `scripts/package_release.ps1` are
   written carefully but not executed (no Windows in the dev
   environment).
 - Windows generated-program linking (see the linker table).
 - macOS x86_64 artifact: built natively on macos-15-intel
-  (transpiler+XIL only — no Intel Homebrew LLVM bottles), but
-  that runner label has not yet been exercised by a real run.
+  (transpiler+XIL only — no Intel Homebrew LLVM bottles).
