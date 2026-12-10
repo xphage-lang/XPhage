@@ -63,7 +63,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install LLVM 18 + toolchain
         run: |
           sudo apt-get update
@@ -91,7 +91,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install toolchain
         run: |
           sudo apt-get update
@@ -119,7 +119,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install toolchain
         run: |
           sudo apt-get update
@@ -177,7 +177,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install LLVM 18 + build tools
         run: |
           brew install llvm@18 cmake ninja
@@ -212,7 +212,7 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install build tools
         run: brew install cmake ninja
       - name: Build (no LLVM)
@@ -241,7 +241,7 @@ jobs:
     # (~87 MB for llvm itself), and setup-msys2 caches them.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # LLVM on Windows via MSYS2/UCRT64, NOT the official
       # installer / Chocolatey `choco install llvm` (toolchain-
       # only: no headers, no LLVMConfig.cmake, no import libs —
@@ -369,7 +369,7 @@ jobs:
     runs-on: windows-11-arm
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Set up MSYS2 (CLANGARM64 LLVM + toolchain)
         uses: msys2/setup-msys2@v2
         with:
@@ -455,7 +455,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Build image
         run: |
           VERSION=$(cat VERSION)

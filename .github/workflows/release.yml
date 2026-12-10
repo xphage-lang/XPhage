@@ -114,7 +114,7 @@ jobs:
             llvm: msys2-arm
             msys_prefix: /clangarm64
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Resolve version
         shell: bash
