@@ -129,17 +129,41 @@ jobs:
         uses: actions/cache@v4
         with:
           path: clang+llvm-18.1.8-x86_64-pc-windows-msvc
-          key: windows-llvm-18.1.8-x86_64-pc-windows-msvc-v1
+          key: windows-llvm-18.1.8-x86_64-pc-windows-msvc-v2
       - name: Install LLVM 18 (Windows, llvmorg prebuilt tarball)
         if: matrix.llvm == 'prebuilt' && steps.llvm-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz"
           $sha = "22c5907db053026cc2a8ff96d21c0f642a90d24d66c23c6d28ee7b1d572b82e8"
-          Invoke-WebRequest -Uri $url -OutFile llvm.tar.xz
+          # curl.exe, not Invoke-WebRequest: faster and retries.
+          # SELECTIVE extract: a full extract writes the entire
+          # clang toolchain (thousands of files, each AV-scanned
+          # on the slow runner disk) and timed out at 48+ min
+          # (2026-12-10), so the cache never populated. Building
+          # the backend needs only headers, the CMake package,
+          # LLVM*.lib and llvm-config.exe — our CMake globs the
+          # .lib files and find_package(LLVM) does not stat the
+          # other imported-target locations (bin/clang*.exe,
+          # share/, lib/clang) at configure time.
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          curl.exe -fL --retry 3 -o llvm.tar.xz $url
+          if ($LASTEXITCODE -ne 0) { throw "LLVM tarball download failed (curl exit $LASTEXITCODE)" }
+          Write-Host "LLVM download: $([math]::Round($sw.Elapsed.TotalSeconds))s"
           $actual = (Get-FileHash -Algorithm SHA256 llvm.tar.xz).Hash.ToLower()
           if ($actual -ne $sha) { throw "LLVM tarball SHA-256 mismatch: $actual" }
-          tar -xf llvm.tar.xz
+          $sw.Restart()
+          $root = "clang+llvm-18.1.8-x86_64-pc-windows-msvc"
+          tar -xf llvm.tar.xz "$root/include" "$root/lib/cmake" "$root/lib/LLVM*.lib" "$root/bin/llvm-config.exe"
+          if ($LASTEXITCODE -ne 0) { throw "LLVM selective extract failed (tar exit $LASTEXITCODE)" }
+          if (-not (Get-ChildItem "$root/lib/LLVM*.lib" -ErrorAction SilentlyContinue)) {
+            # bsdtar wildcard pattern matched nothing: fall back
+            # to extracting lib/ whole (still skips bin/share).
+            Write-Host "No LLVM*.lib from wildcard pattern; extracting lib/ whole"
+            tar -xf llvm.tar.xz "$root/lib"
+            if ($LASTEXITCODE -ne 0) { throw "LLVM lib extract failed (tar exit $LASTEXITCODE)" }
+          }
+          Write-Host "LLVM extract: $([math]::Round($sw.Elapsed.TotalSeconds))s"
           Remove-Item llvm.tar.xz
       - name: Point CMake at LLVM 18 (Windows)
         if: matrix.llvm == 'prebuilt'

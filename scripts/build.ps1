@@ -62,11 +62,27 @@ if ($Llvm -and -not $LlvmDir) {
         Info "Downloading LLVM 18.1.8 (llvmorg tarball)..."
         New-Item -ItemType Directory -Force $cache | Out-Null
         $tarball = Join-Path $cache "llvm.tar.xz"
-        Invoke-WebRequest -Uri $url -OutFile $tarball
+        # curl.exe + selective extract (headers, CMake package,
+        # LLVM*.lib, llvm-config.exe only): a full extract of the
+        # clang toolchain is extremely slow on Windows (AV scans
+        # every file; it timed out CI at 48+ min, 2026-12-10).
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        curl.exe -fL --retry 3 -o $tarball $url
+        if ($LASTEXITCODE -ne 0) { Die "LLVM tarball download failed (curl exit $LASTEXITCODE)" }
+        Info "Download: $([math]::Round($sw.Elapsed.TotalSeconds))s"
         $actual = (Get-FileHash -Algorithm SHA256 $tarball).Hash.ToLower()
         if ($actual -ne $sha) { Die "LLVM tarball SHA-256 mismatch: $actual" }
-        Info "Checksum verified; extracting..."
-        tar -xf $tarball -C $cache
+        Info "Checksum verified; extracting (selective)..."
+        $sw.Restart()
+        $root = "clang+llvm-18.1.8-x86_64-pc-windows-msvc"
+        tar -xf $tarball -C $cache "$root/include" "$root/lib/cmake" "$root/lib/LLVM*.lib" "$root/bin/llvm-config.exe"
+        if ($LASTEXITCODE -ne 0) { Die "LLVM selective extract failed (tar exit $LASTEXITCODE)" }
+        if (-not (Get-ChildItem (Join-Path $cache "$root/lib/LLVM*.lib") -ErrorAction SilentlyContinue)) {
+            Info "No LLVM*.lib from wildcard pattern; extracting lib/ whole"
+            tar -xf $tarball -C $cache "$root/lib"
+            if ($LASTEXITCODE -ne 0) { Die "LLVM lib extract failed (tar exit $LASTEXITCODE)" }
+        }
+        Info "Extract: $([math]::Round($sw.Elapsed.TotalSeconds))s"
         $dir = Get-ChildItem -Directory -Path $cache -Filter "clang+llvm-*" |
             Select-Object -First 1
         if (-not $dir) { Die "LLVM extraction failed" }

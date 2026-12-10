@@ -21,7 +21,10 @@ endif()
 
 # ── Compiler flags ────────────────────────────────────────────
 if(MSVC)
-    add_compile_options(/W4 /WX- /EHsc)
+    # /utf-8: sources contain UTF-8 box-drawing/em-dash in comments
+    # and string literals; without it MSVC assumes the system
+    # codepage (C4819 warnings, mojibake in --version output).
+    add_compile_options(/W4 /WX- /EHsc /utf-8)
 else()
     add_compile_options(
         -Wall -Wextra -Wno-unused-parameter -Wno-unused-function
@@ -201,8 +204,11 @@ if(ENABLE_LLVM)
     endif()
     # System libraries LLVM itself depends on (the imported
     # targets used to carry these; globbing the archives does
-    # not). Link whichever exist on this system.
-    foreach(_xphage_syslib z zstd xml2 tinfo ffi)
+    # not). Link whichever exist on this system. terminfo symbols
+    # (setupterm/tigetnum/...) live in libtinfo on Linux and in
+    # libcurses on macOS — without it the macOS link fails with
+    # undefined _setupterm/_tigetnum (macOS CI, 2026-12-10).
+    foreach(_xphage_syslib z zstd xml2 tinfo curses ncurses ffi)
         find_library(XPHAGE_SYS_${_xphage_syslib}
             NAMES ${_xphage_syslib}
                   lib${_xphage_syslib}.so.1 lib${_xphage_syslib}.so.2
@@ -213,6 +219,33 @@ if(ENABLE_LLVM)
     endforeach()
     if(UNIX)
         list(APPEND LLVM_LIBS pthread m ${CMAKE_DL_LIBS})
+    endif()
+    if(WIN32)
+        # LLVMSupport's Windows system libraries (the list LLVM's
+        # own lib/Support/CMakeLists.txt declares; globbing the
+        # .lib files above drops the imported targets that would
+        # carry these). The VS generator's default libs already
+        # cover shell32/ole32/uuid/advapi32, but psapi and ntdll
+        # are NOT defaults — without them the Windows link fails
+        # with LNK2019 (GetProcessMemoryInfo, RtlGetLastNtStatus).
+        # dbghelp is LLVMSymbolize's. All are Windows SDK libs, so
+        # naming them is safe even when unreferenced.
+        list(APPEND LLVM_LIBS
+            psapi shell32 ole32 uuid advapi32 ws2_32 ntdll dbghelp)
+        # LLVMDebugInfoPDB (DIA reader) needs diaguids.lib from
+        # the VS DIA SDK, which is not on the default lib path.
+        # Link it only when actually found — naming it blindly
+        # would turn a possible LNK2019 into a certain LNK1104
+        # on machines without the DIA SDK.
+        find_library(XPHAGE_DIAGUIDS_LIB NAMES diaguids
+            HINTS "$ENV{VSINSTALLDIR}/DIA SDK/lib/amd64"
+                  "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/DIA SDK/lib/amd64"
+                  "C:/Program Files/Microsoft Visual Studio/2022/Professional/DIA SDK/lib/amd64"
+                  "C:/Program Files/Microsoft Visual Studio/2022/Community/DIA SDK/lib/amd64"
+                  "C:/Program Files/Microsoft Visual Studio/2022/BuildTools/DIA SDK/lib/amd64")
+        if(XPHAGE_DIAGUIDS_LIB)
+            list(APPEND LLVM_LIBS ${XPHAGE_DIAGUIDS_LIB})
+        endif()
     endif()
 
     target_link_libraries(xphage_codegen_llvm PUBLIC ${LLVM_LIBS})
