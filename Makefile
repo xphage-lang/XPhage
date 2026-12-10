@@ -156,7 +156,7 @@ xprt/libxprt.a: xprt/xprt.c xprt/xprt.h
 	ar rcs $@ build/xprt_lib.o
 
 check: $(BIN) xprt
-	XPHAGE=$(abspath $(BIN)) tests/golden/run_golden.sh --backend=$(BACKEND)
+	XPHAGE=$(abspath $(BIN)) bash tests/golden/run_golden.sh --backend=$(BACKEND)
 
 # Full golden suite across every backend this tree can run.
 # Suites MUST run sequentially: the compiler writes ./a.out* into
@@ -166,12 +166,12 @@ check: $(BIN) xprt
 test: xprt
 	$(MAKE) --no-print-directory LLVM=0 all
 	@echo "== golden: transpiler =="
-	XPHAGE=$(abspath build/std/xphage) tests/golden/run_golden.sh --backend=transpiler
+	XPHAGE=$(abspath build/std/xphage) bash tests/golden/run_golden.sh --backend=transpiler
 	@echo "== golden: xil =="
-	XPHAGE=$(abspath build/std/xphage) tests/golden/run_golden.sh --backend=xil
+	XPHAGE=$(abspath build/std/xphage) bash tests/golden/run_golden.sh --backend=xil
 	@if [ -x build/llvm/xphage ]; then \
 		echo "== golden: llvm =="; \
-		XPHAGE=$(abspath build/llvm/xphage) tests/golden/run_golden.sh --backend=llvm; \
+		XPHAGE=$(abspath build/llvm/xphage) bash tests/golden/run_golden.sh --backend=llvm; \
 	else \
 		echo "== golden: llvm SKIPPED (build/llvm/xphage not built; run: make LLVM=1) =="; \
 	fi

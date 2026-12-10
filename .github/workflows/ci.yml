@@ -19,7 +19,13 @@
 # start), macos-latest is a moving target (now macos-26), and
 # -large/-xlarge labels are paid larger runners. macos-15
 # (arm64) and macos-15-intel (x86_64, available until ~Aug
-# 2027) are the safe free standard runners.
+# 2027) are the safe free standard runners. Same rule for the
+# other OSes (learned 2026-12-10, first real CI run):
+# windows-latest now resolves to windows-2025-vs2026, which
+# has NO Visual Studio 2022 — the "Visual Studio 17 2022"
+# CMake generator fails there; windows-2022 is the pinned
+# free standard runner that carries VS2022. ubuntu-latest is
+# likewise a moving target; ubuntu-24.04 is pinned.
 #   windows      CMake build with the llvmorg LLVM 18 prebuilt,
 #                smoke test (non-blocking: generated-program
 #                linking on Windows is not yet verified — see
@@ -49,10 +55,10 @@ permissions:
 jobs:
   linux-llvm:
     name: Linux (LLVM 18, golden x3)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install LLVM 18 + toolchain
         run: |
           sudo apt-get update
@@ -69,18 +75,18 @@ jobs:
       # Suites MUST run sequentially: the compiler writes
       # ./a.out* into the working directory.
       - name: Golden suite (transpiler)
-        run: XPHAGE="$PWD/build/std/xphage" tests/golden/run_golden.sh --backend=transpiler
+        run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=transpiler
       - name: Golden suite (XIL)
-        run: XPHAGE="$PWD/build/std/xphage" tests/golden/run_golden.sh --backend=xil
+        run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=xil
       - name: Golden suite (LLVM)
-        run: XPHAGE="$PWD/build/llvm/xphage" tests/golden/run_golden.sh --backend=llvm
+        run: XPHAGE="$PWD/build/llvm/xphage" bash tests/golden/run_golden.sh --backend=llvm
 
   linux-std:
     name: Linux (transpiler-only, no LLVM)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install toolchain
         run: |
           sudo apt-get update
@@ -90,9 +96,9 @@ jobs:
       - name: Runtime archive
         run: make xprt
       - name: Golden suite (transpiler)
-        run: XPHAGE="$PWD/build/std/xphage" tests/golden/run_golden.sh --backend=transpiler
+        run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=transpiler
       - name: Golden suite (XIL)
-        run: XPHAGE="$PWD/build/std/xphage" tests/golden/run_golden.sh --backend=xil
+        run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=xil
 
   macos:
     name: macOS arm64 (LLVM 18, smoke)
@@ -101,7 +107,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install LLVM 18 + build tools
         run: |
           brew install llvm@18 cmake ninja
@@ -136,7 +142,7 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install build tools
         run: brew install cmake ninja
       - name: Build (no LLVM)
@@ -156,10 +162,10 @@ jobs:
 
   windows:
     name: Windows x86_64 (MSVC + LLVM 18, smoke)
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # LLVM on Windows: the official installer / Chocolatey
       # `choco install llvm` package is TOOLCHAIN-ONLY — it ships
       # no llvm-config.exe, no LLVMConfig.cmake and no headers/
@@ -216,10 +222,10 @@ jobs:
 
   docker:
     name: Docker image (build + smoke)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build image
         run: |
           VERSION=$(cat VERSION)

@@ -5,6 +5,11 @@
 // ============================================================
 #define _DEFAULT_SOURCE   /* useconds_t, popen */
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+  /* Without this, _POSIX_C_SOURCE hides Darwin extensions this
+   * file uses (NI_MAXHOST/NI_MAXSERV, _SC_NPROCESSORS_ONLN). */
+  #define _DARWIN_C_SOURCE
+#endif
 #include "xprt.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +24,9 @@
   #define xprt_sleep_ms(ms) Sleep((DWORD)(ms))
 #else
   #include <unistd.h>
+  #ifdef __APPLE__
+    #include <sys/sysctl.h>   /* sysctlbyname (hw.ncpu) */
+  #endif
   #define xprt_sleep_ms(ms) usleep((useconds_t)((ms)*1000))
 #endif
 
@@ -1379,9 +1387,19 @@ int64_t xprt_sys_username(void) {
 int64_t xprt_sys_cpu_count(void) {
 #ifdef _WIN32
     return 1;
-#else
+#elif defined(__APPLE__)
+    /* _SC_NPROCESSORS_ONLN is not reliably exposed by macOS
+     * headers under _POSIX_C_SOURCE; hw.ncpu is the native way. */
+    int ncpu = 0;
+    size_t len = sizeof(ncpu);
+    if (sysctlbyname("hw.ncpu", &ncpu, &len, NULL, 0) == 0 && ncpu > 0)
+        return (int64_t)ncpu;
+    return 1;
+#elif defined(_SC_NPROCESSORS_ONLN)
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (int64_t)n : 1;
+#else
+    return 1;
 #endif
 }
 int64_t xprt_sys_time_ms(void) {
@@ -1492,6 +1510,31 @@ const char* xprt_sys_read_line(const char* prompt) {
 #include <netdb.h>
 #include <unistd.h>
 
+/* macOS may not expose these under _POSIX_C_SOURCE even with
+ * _DARWIN_C_SOURCE on some SDKs; values are the POSIX ones. */
+#ifndef NI_MAXHOST
+  #define NI_MAXHOST 1025
+#endif
+#ifndef NI_MAXSERV
+  #define NI_MAXSERV 32
+#endif
+
+/* macOS has no MSG_NOSIGNAL send flag; the equivalent is the
+ * SO_NOSIGPIPE socket option, set per-socket at creation/accept
+ * time by xp_net_no_sigpipe() below. On Linux this is a no-op
+ * and sends keep using MSG_NOSIGNAL exactly as before. */
+#ifndef MSG_NOSIGNAL
+  #define MSG_NOSIGNAL 0
+#endif
+static void xp_net_no_sigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+    (void)fd;
+#endif
+}
+
 static char xp_net_peer_buf[128] = "";
 
 const char* xprt_net_last_peer(void) { return xp_net_peer_buf; }
@@ -1592,6 +1635,7 @@ int64_t xprt_net_tcp_connect(const char* host, int64_t port) {
     for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
         int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) { saved = errno; continue; }
+        xp_net_no_sigpipe(fd);
         if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) { out = fd; break; }
         saved = errno;
         close(fd);
@@ -1623,6 +1667,7 @@ int64_t xprt_net_tcp_listen(const char* host, int64_t port) {
         int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) { saved = errno; continue; }
         int one = 1;
+        xp_net_no_sigpipe(fd);
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
         if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 32) == 0) { out = fd; break; }
         saved = errno;
@@ -1639,6 +1684,7 @@ int64_t xprt_net_accept(int64_t fd) {
     socklen_t sl = sizeof(ss);
     int c = accept((int)fd, (struct sockaddr*)&ss, &sl);
     if (c < 0) return -xp_fail();
+    xp_net_no_sigpipe(c);
     xp_net_addr_str((const struct sockaddr*)&ss, xp_net_peer_buf, sizeof(xp_net_peer_buf));
     xp_errmsg_buf[0] = '\0';
     return c;
@@ -1715,6 +1761,7 @@ int64_t xprt_net_set_timeouts(int64_t fd, int64_t recv_ms, int64_t send_ms) {
 
 int64_t xprt_net_udp_socket(void) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd >= 0) xp_net_no_sigpipe(fd);
     if (fd < 0) return -xp_fail();
     xp_errmsg_buf[0] = '\0';
     return fd;
@@ -1727,6 +1774,7 @@ int64_t xprt_net_udp_bind(const char* host, int64_t port) {
     int64_t st = xp_net_resolve(h, port, SOCK_DGRAM, 0, &ss, &sl, &fam);
     if (st != 0) return -(int64_t)st;
     int fd = socket(fam, SOCK_DGRAM, 0);
+    if (fd >= 0) xp_net_no_sigpipe(fd);
     if (fd < 0) return -xp_fail();
     if (bind(fd, (const struct sockaddr*)&ss, sl) != 0) {
         int e = errno; close(fd); errno = e; return -xp_fail();

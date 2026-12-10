@@ -3253,18 +3253,6 @@ public:
     void gen_if(const ASTNode& n, Function* fn) {
         BasicBlock* merge = BasicBlock::Create(ctx, "if_end", fn);
 
-        auto emit_branch = [&](Value* cond, const ASTNode& body,
-                                BasicBlock* next) {
-            if (!cond->getType()->isIntegerTy(1))
-                cond = B.CreateICmpNE(cond, B.getInt64(0));
-            BasicBlock* then = BasicBlock::Create(ctx, "then", fn);
-            B.CreateCondBr(cond, then, next);
-            B.SetInsertPoint(then);
-            gen_block(body, fn);
-            if (!xp_has_terminator(B.GetInsertBlock())) B.CreateBr(merge);
-        };
-
-        BasicBlock* next = merge;
         // Pre-create "next" blocks for elif/else chains
         std::vector<BasicBlock*> elif_blocks;
         BasicBlock*              else_block = nullptr;

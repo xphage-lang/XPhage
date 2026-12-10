@@ -86,9 +86,20 @@ if ($Clean -and (Test-Path $BuildDir)) {
 }
 
 # ── Configure + build (MSVC via Visual Studio generator) ──────
+# Pick the newest installed Visual Studio: VS2022 preferred (what
+# CI pins), VS2026 accepted (windows-latest moved to it in 2026;
+# hardcoding "Visual Studio 17 2022" fails there with "could not
+# find any instance of Visual Studio").
+$VsGenerator = "Visual Studio 17 2022"
+$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $vswhere) {
+    $vsVersion = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property catalog_productLineVersion 2>$null
+    if ($vsVersion -match '^2026') { $VsGenerator = "Visual Studio 18 2026" }
+}
+Info "CMake generator: $VsGenerator"
 $cmakeArgs = @(
     "-S", $Root, "-B", $BuildDir,
-    "-G", "Visual Studio 17 2022", "-A", "x64",
+    "-G", $VsGenerator, "-A", "x64",
     "-DENABLE_LLVM=$(if ($Llvm) { 'ON' } else { 'OFF' })"
 )
 if ($Llvm) { $cmakeArgs += "-DLLVM_DIR=$LlvmDir" }

@@ -40,7 +40,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             triple: x86_64-unknown-linux-gnu
             llvm: apt
           # macOS runner labels are pinned explicitly, never
@@ -67,11 +67,17 @@ jobs:
           - os: macos-15
             triple: aarch64-apple-darwin
             llvm: brew
-          - os: windows-latest
+          # windows-2022 pinned (free standard runner):
+          # windows-latest now resolves to windows-2025-vs2026,
+          # which has no VS2022 for the "Visual Studio 17 2022"
+          # CMake generator (first real CI run, 2026-12-10).
+          # ubuntu-24.04 pinned likewise; -latest is a moving
+          # target on every OS.
+          - os: windows-2022
             triple: x86_64-pc-windows-msvc
             llvm: prebuilt
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Resolve version
         shell: bash
@@ -204,7 +210,7 @@ jobs:
           for be in transpiler xil llvm; do
             case ",$BACKENDS," in *",$be,"*)
               echo "== golden: $be =="
-              XPHAGE="$PWD/build/xphage" tests/golden/run_golden.sh --backend=$be ;;
+              XPHAGE="$PWD/build/xphage" bash tests/golden/run_golden.sh --backend=$be ;;
             esac
           done
 
@@ -242,7 +248,7 @@ jobs:
     name: GitHub Release
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Download all assets
         uses: actions/download-artifact@v4
