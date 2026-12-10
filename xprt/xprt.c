@@ -2165,6 +2165,43 @@ int64_t xprt_net_udp_recv_from(int64_t fd, int64_t max) {
     if (max <= 0 || max > (64 << 20)) { errno = EINVAL; return -xp_fail(); }
     int64_t ist = xp_net_init();
     if (ist != 0) return -ist;
+    /* An unbound UDP socket: POSIX recvfrom implicitly binds an
+     * ephemeral port and then blocks (so SO_RCVTIMEO expiry is
+     * EAGAIN -> kind 10), but Winsock recvfrom on an unbound
+     * socket fails immediately with WSAEINVAL (kind 7) — the
+     * timeout never gets a chance to expire. There is no API to
+     * bind an existing socket later (udp_bind creates its own),
+     * so bind the ephemeral wildcard here, exactly what POSIX
+     * would have done implicitly, on every platform. */
+    {
+        struct sockaddr_storage local;
+        socklen_t llen = sizeof(local);
+        if (getsockname((xp_sock_t)fd, (struct sockaddr*)&local, &llen) == 0) {
+            uint16_t bound_port = (local.ss_family == AF_INET6)
+                ? ((const struct sockaddr_in6*)&local)->sin6_port
+                : ((const struct sockaddr_in*)&local)->sin_port;
+            if (bound_port == 0) {
+                struct sockaddr_storage wild;
+                socklen_t wlen;
+                memset(&wild, 0, sizeof(wild));
+                if (local.ss_family == AF_INET6) {
+                    struct sockaddr_in6* a6 = (struct sockaddr_in6*)&wild;
+                    a6->sin6_family = AF_INET6;
+                    a6->sin6_addr = in6addr_any;
+                    a6->sin6_port = 0;
+                    wlen = sizeof(*a6);
+                } else {
+                    struct sockaddr_in* a4 = (struct sockaddr_in*)&wild;
+                    a4->sin_family = AF_INET;
+                    a4->sin_addr.s_addr = INADDR_ANY;
+                    a4->sin_port = 0;
+                    wlen = sizeof(*a4);
+                }
+                if (bind((xp_sock_t)fd, (const struct sockaddr*)&wild, wlen) != 0)
+                    return -xp_net_sys_fail();
+            }
+        }
+    }
     char* buf = (char*)malloc((size_t)max);
     if (!buf) { errno = ENOMEM; return -xp_fail(); }
     struct sockaddr_storage ss;
