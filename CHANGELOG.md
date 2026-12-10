@@ -118,7 +118,7 @@ three backends:
   default (system CAs, SNI, hostname check), an explicitly named
   insecure opt-in, and `https_server_accept` for TLS servers.
   Windows archives bundle the OpenSSL DLLs; Linux uses the system
-  libssl3, macOS expects Homebrew `openssl@3`.
+  OpenSSL 3/4, macOS expects Homebrew `openssl@3`/`openssl@4`.
 
 #### The ecosystem
 

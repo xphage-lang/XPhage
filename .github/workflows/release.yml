@@ -345,7 +345,22 @@ jobs:
           ldd stage/bin/xphage.exe \
             | awk -v p="${{ matrix.msys_prefix }}/bin/" 'index($3, p) == 1 {print $3}' \
             | sort -u | while read -r dll; do cp -v "$dll" stage/bin/; done
-          cp -v ${{ matrix.msys_prefix }}/bin/libssl-3-*.dll ${{ matrix.msys_prefix }}/bin/libcrypto-3-*.dll stage/bin/
+          # Runtime-loaded OpenSSL: bundle explicitly, version-agnostic
+          # glob (MSYS2 OpenSSL 4.x = libssl-4-*.dll, was 3.x). Loud
+          # failure if neither pattern matches.
+          for pat in 'libssl-*.dll' 'libcrypto-*.dll'; do
+            found=0
+            for dll in ${{ matrix.msys_prefix }}/bin/$pat; do
+              [ -e "$dll" ] || continue
+              cp -v "$dll" stage/bin/
+              found=1
+            done
+            if [ "$found" != 1 ]; then
+              echo "::error::no $pat in ${{ matrix.msys_prefix }}/bin (MSYS2 openssl layout changed?)"
+              ls ${{ matrix.msys_prefix }}/bin/ | grep -iE 'ssl|crypto' || true
+              exit 1
+            fi
+          done
           ls stage/bin/
       - name: Staged exe runs without MSYS2 on PATH (Windows)
         if: runner.os == 'Windows'

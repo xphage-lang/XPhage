@@ -297,7 +297,24 @@ jobs:
           cmake --install build --prefix "$PWD/stage"
           ldd stage/bin/xphage.exe | awk '/\/ucrt64\/bin\// {print $3}' \
             | sort -u | while read -r dll; do cp -v "$dll" stage/bin/; done
-          cp -v /ucrt64/bin/libssl-3-x64.dll /ucrt64/bin/libcrypto-3-x64.dll stage/bin/
+          # OpenSSL is runtime-loaded, so ldd misses it; bundle it
+          # explicitly. Version-agnostic glob: MSYS2 moved to
+          # OpenSSL 4.x (libssl-4-*.dll) from 3.x (libssl-3-*.dll),
+          # which broke a hardcoded cp in CI run #30. Fail loudly
+          # if neither pattern matches.
+          for pat in 'libssl-*.dll' 'libcrypto-*.dll'; do
+            found=0
+            for dll in /ucrt64/bin/$pat; do
+              [ -e "$dll" ] || continue
+              cp -v "$dll" stage/bin/
+              found=1
+            done
+            if [ "$found" != 1 ]; then
+              echo "::error::no $pat in /ucrt64/bin (MSYS2 openssl layout changed?)"
+              ls /ucrt64/bin/ | grep -iE 'ssl|crypto' || true
+              exit 1
+            fi
+          done
           ls stage/bin/
       - name: Staged exe runs without MSYS2 on PATH
         shell: pwsh
@@ -415,7 +432,24 @@ jobs:
           cmake --install build --prefix "$PWD/stage"
           ldd stage/bin/xphage.exe | awk '/\/clangarm64\/bin\// {print $3}' \
             | sort -u | while read -r dll; do cp -v "$dll" stage/bin/; done
-          cp -v /clangarm64/bin/libssl-3-arm64.dll /clangarm64/bin/libcrypto-3-arm64.dll stage/bin/
+          # OpenSSL is runtime-loaded, so ldd misses it; bundle it
+          # explicitly. Version-agnostic glob: MSYS2 moved to
+          # OpenSSL 4.x (libssl-4-*.dll) from 3.x (libssl-3-*.dll),
+          # which broke a hardcoded cp in CI run #30. Fail loudly
+          # if neither pattern matches.
+          for pat in 'libssl-*.dll' 'libcrypto-*.dll'; do
+            found=0
+            for dll in /clangarm64/bin/$pat; do
+              [ -e "$dll" ] || continue
+              cp -v "$dll" stage/bin/
+              found=1
+            done
+            if [ "$found" != 1 ]; then
+              echo "::error::no $pat in /clangarm64/bin (MSYS2 openssl layout changed?)"
+              ls /clangarm64/bin/ | grep -iE 'ssl|crypto' || true
+              exit 1
+            fi
+          done
           ls stage/bin/
       - name: Staged exe runs without MSYS2 on PATH
         shell: pwsh

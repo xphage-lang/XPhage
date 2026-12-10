@@ -111,10 +111,11 @@ Bundling a linker (our `rust-lld` equivalent) is future work.
 
 TLS note: `net` HTTPS loads OpenSSL at runtime (no link-time
 dependency, never hand-rolled crypto). Linux uses the system
-`libssl.so.3`; macOS expects Homebrew `openssl@3`
-(`/opt/homebrew/opt/openssl@3` or `/usr/local/opt/openssl@3`) —
+`libssl.so.4` or `libssl.so.3`; macOS expects Homebrew
+`openssl@4` or `openssl@3` (`/opt/homebrew/opt/openssl@*/lib`) —
 the macOS archive does not bundle dylibs; Windows archives bundle
-`libssl-3-*.dll` / `libcrypto-3-*.dll` in `bin/` (copy them beside
+`libssl-*.dll` / `libcrypto-*.dll` in `bin/` (MSYS2 ships OpenSSL
+4.x since 2026, so `libssl-4-*.dll`; copy them beside
 a generated `.exe` if it runs outside the install PATH). Absence
 is a loud `tls_error` (kind 13), never a silent stub.
 

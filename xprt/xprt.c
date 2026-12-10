@@ -2186,7 +2186,12 @@ int64_t xprt_net_udp_recv_from(int64_t fd, int64_t max) {
  * than linked: generated programs must not fail to link or
  * start on a machine without OpenSSL development packages, and
  * each platform ships the library under a different name
- * (libssl.so.3, libssl-3-x64.dll, Homebrew's libssl.3.dylib).
+ * (libssl.so.4/.so.3, libssl-4-x64.dll/libssl-3-x64.dll,
+ * Homebrew's libssl.4.dylib/libssl.3.dylib). OpenSSL 3 and 4
+ * are both supported: every symbol resolved below is a
+ * non-deprecated high-level API present in both (OpenSSL 4
+ * removed only fixed-version methods, engines, ERR_get_state
+ * etc., none of which are used here).
  * If no OpenSSL is found, TLS calls fail loudly with kind 13
  * (tls_error) naming what was tried — never a silent stub.
  *
@@ -2251,24 +2256,27 @@ static void* xp_dl_sym(xp_dl_t h, const char* n) { return dlsym(h, n); }
 static int64_t xp_tls_load(void) {
     if (xp_ossl.loaded) return 0;
     if (xp_ossl.tried)
-        return xp_net_fail(13, "OpenSSL library not found (install OpenSSL 3: libssl3 / brew openssl@3 / MSYS2 openssl)");
+        return xp_net_fail(13, "OpenSSL library not found (install OpenSSL 3 or 4: libssl3/libssl4 / brew openssl@3 or openssl@4 / MSYS2 openssl)");
     xp_ossl.tried = 1;
     static const char* names[] = {
 #ifdef _WIN32
+        "libssl-4-x64.dll", "libssl-4-arm64.dll", "libssl-4.dll",
         "libssl-3-x64.dll", "libssl-3-arm64.dll", "libssl-3.dll", "libssl-1_1-x64.dll",
 #elif defined(__APPLE__)
+        "/opt/homebrew/opt/openssl@4/lib/libssl.4.dylib",
+        "/usr/local/opt/openssl@4/lib/libssl.4.dylib",
         "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
         "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
-        "libssl.3.dylib", "libssl.dylib",
+        "libssl.4.dylib", "libssl.3.dylib", "libssl.dylib",
 #else
-        "libssl.so.3", "libssl.so", "libssl.so.1.1",
+        "libssl.so.4", "libssl.so.3", "libssl.so", "libssl.so.1.1",
 #endif
         NULL
     };
     xp_dl_t lib = NULL;
     for (int i = 0; names[i] && !lib; i++) lib = xp_dl_open(names[i]);
     if (!lib)
-        return xp_net_fail(13, "OpenSSL library not found (install OpenSSL 3: libssl3 / brew openssl@3 / MSYS2 openssl)");
+        return xp_net_fail(13, "OpenSSL library not found (install OpenSSL 3 or 4: libssl3/libssl4 / brew openssl@3 or openssl@4 / MSYS2 openssl)");
     int ok = 1;
     XP_OSSL_SYM(TLS_client_method);
     XP_OSSL_SYM(TLS_server_method);
@@ -2298,7 +2306,7 @@ static int64_t xp_tls_load(void) {
     xp_ossl.ERR_get_error = (void*)xp_dl_sym(lib, "ERR_get_error");
     xp_ossl.ERR_error_string_n = (void*)xp_dl_sym(lib, "ERR_error_string_n");
     if (!ok)
-        return xp_net_fail(13, "OpenSSL library found but missing required symbols (need OpenSSL 1.1.1+)");
+        return xp_net_fail(13, "OpenSSL library found but missing required symbols (need OpenSSL 1.1.1+, 3.x or 4.x)");
     xp_ossl.loaded = 1;
     return 0;
 }
