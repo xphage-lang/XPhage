@@ -4630,7 +4630,11 @@ bool link_binary(const std::vector<std::string>& objs,
     // library (see XP_FS_LINK_LIB in interface.cpp).
     cmd += " -lstdc++fs";
 #endif
-    cmd += " -o \"" + output_bin + "\"";
+    std::string out = output_bin;
+#if defined(_WIN32)
+    if (out.size() < 4 || out.substr(out.size() - 4) != ".exe") out += ".exe";
+#endif
+    cmd += " -o \"" + out + "\"";
     if (verbose) errs() << "[xphage link] " << cmd << "\n";
     return std::system(cmd.c_str()) == 0;
 }

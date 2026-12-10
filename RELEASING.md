@@ -181,10 +181,10 @@ recommends UCRT64 for new x86_64 work; CI run #22,
   `ldd` in the workflow), and CI proves the staged exe runs
   with no MSYS2 on `PATH`. `install.ps1` copies the DLLs
   alongside the exe into the xforge toolchain `bin/` too.
-- None of this has run on a real Windows runner yet — the
-  first green CI/release run on GitHub is the verification,
-  and the Windows smoke leg stays non-blocking (loud, never
-  silent) until then.
+- Verified on GitHub Windows runners (CI run #26, 2026-12-10:
+  both arches build, stage, and run with bundled DLLs); the
+  Windows smoke leg (hello + Winsock net loopback per backend)
+  is blocking.
 
 ### macOS: Apple Clang is not LLVM, runners, and Gatekeeper
 
@@ -310,9 +310,8 @@ reconstructed at release time from memory or commit messages.
      labelled LLVM-enabled when it isn't.
    - **Tests**: hello-world smoke compile+run per backend built
      on every platform; the full golden suite on Linux.
-     (Windows smoke is non-blocking: generated-program linking
-     there is unverified — see the linker table above. A failure
-     shows as a warning in the job, never silently.)
+     (Windows smoke is blocking, including the Winsock net
+     loopback programs in the staged archive layout.)
    - **Package**: `cmake --install` stages the tree above;
      `scripts/package_release.sh` / `.ps1` archive it as
      `xphage-<version>-<triple>.tar.gz` / `.zip`.

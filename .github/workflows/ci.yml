@@ -30,9 +30,7 @@
 # likewise a moving target; ubuntu-24.04 is pinned.
 #   windows      CMake/Ninja build with MSYS2 UCRT64 LLVM
 #                (pacman, no tarball download), smoke test
-#                (non-blocking: generated-program linking on
-#                Windows is not yet verified — see RELEASING.md;
-#                failures are loud, never silent).
+#                (blocking: hello + Winsock net loopback per backend).
 #   windows-arm64 same shape on windows-11-arm with MSYS2
 #                CLANGARM64 (clang + libc++, aarch64).
 #   docker       builds the Dockerfile and smoke-tests the
@@ -305,16 +303,14 @@ jobs:
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           .\stage\bin\xphage.exe --version
           if ($LASTEXITCODE -ne 0) { throw "staged xphage.exe failed without MSYS2 on PATH (missing bundled DLL?)" }
-      # Non-blocking: generated-program linking on Windows is
-      # not yet verified end-to-end (see RELEASING.md). The
-      # build + DLL checks above ARE blocking; a smoke failure
-      # shows loudly in the summary. Flip to blocking after
-      # the first green run. XPHAGE_HOME points at the staged
+      # Blocking smoke: hello + Winsock net loopback on every
+      # backend. (Was non-blocking until run #26 exposed the
+      # cmd.exe ./name run bug; now it must stay green.)
+      # XPHAGE_HOME points at the staged
       # tree so library/ and the MinGW xprt/libxprt.a resolve
       # exactly as in the shipped archive.
-      - name: Smoke test (all backends, non-blocking)
+      - name: Smoke test (all backends)
         shell: msys2 {0}
-        continue-on-error: true
         run: |
           export XPHAGE_HOME="$PWD/stage"
           REPO="$PWD"
@@ -413,14 +409,10 @@ jobs:
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           .\stage\bin\xphage.exe --version
           if ($LASTEXITCODE -ne 0) { throw "staged xphage.exe failed without MSYS2 on PATH (missing bundled DLL?)" }
-      # Non-blocking for the first runs, same as x86_64 Windows:
-      # generated-program linking on Windows ARM64 (g++ wrapper
-      # -> clang, libc++) is not yet verified end-to-end. Loud
-      # in the summary, never silent; flip to blocking after
-      # the first green run.
-      - name: Smoke test (all backends, non-blocking)
+      # Blocking smoke, same as x86_64 Windows: hello +
+      # Winsock net loopback on every backend.
+      - name: Smoke test (all backends)
         shell: msys2 {0}
-        continue-on-error: true
         run: |
           export XPHAGE_HOME="$PWD/stage"
           REPO="$PWD"

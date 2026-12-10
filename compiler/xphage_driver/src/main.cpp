@@ -1,7 +1,7 @@
 // ============================================================
 // xphage_driver — Smart Multi-Format Compiler
 // Handles: .xp / .xp0 / .xh / .xui / mixed
-// AeonCoreX Lab
+// AeonCoreX — github.com/xphage-lang
 // ============================================================
 #include "../../xphage_interface/include/interface.hpp"
 #include "../../xphage_linker/include/linker.hpp"
@@ -25,7 +25,7 @@ static void print_version() {
               ? xphage::codegen_llvm::llvm_version_str()
               : "disabled (build with -DENABLE_LLVM=ON)")
         << "\n"
-        << "  AeonCoreX Lab — github.com/AeonCoreX-Lab\n";
+        << "  AeonCoreX — github.com/xphage-lang\n";
 }
 
 static void print_usage(const char* prog) {
@@ -353,7 +353,5 @@ int main(int argc, char* argv[]) {
         std::cerr << "\033[1;31m[error]\033[0m no binary to run\n";
         return 1;
     }
-    std::string run_cmd = res.output_path;
-    if (run_cmd.find('/') == std::string::npos) run_cmd = "./" + run_cmd;
-    return std::system(run_cmd.c_str());
+    return std::system(run_command(res.output_path).c_str());
 }

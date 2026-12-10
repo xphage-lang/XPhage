@@ -2,11 +2,12 @@
 // ============================================================
 // xphage_interface — Compiler Pipeline
 // Source → Lex → Parse → IR → Codegen → Binary
-// AeonCoreX Lab
+// AeonCoreX — github.com/xphage-lang
 // ============================================================
 #include "xphage/ast.hpp"
 #include <string>
 #include <vector>
+#include <cctype>
 
 namespace xphage::interface {
 
@@ -74,6 +75,38 @@ ProjectLayerAnalysis analyze_xp_layers(const std::string& xp_path);
 // candidate sibling module for symbol-name overlap with a .xp's
 // own declared symbols before deciding it's safe to merge them.
 std::vector<std::string> declared_symbol_names_in_file(const std::string& path);
+
+
+// ── Generated-program naming / execution ─────────────────────
+// On Windows the linked binary must carry .exe and be invoked
+// as .\name.exe: cmd.exe (which std::system uses) rejects the
+// POSIX ./name form ('.' is not recognized...). POSIX paths
+// pass through unchanged.
+inline std::string exe_path(std::string path) {
+#ifdef _WIN32
+    std::string base = path.substr(path.find_last_of("/\\") + 1);
+    std::string lower = base;
+    for (auto& c : lower) c = (char)tolower((unsigned char)c);
+    if (lower.size() < 4 || lower.substr(lower.size() - 4) != ".exe")
+        path += ".exe";
+#endif
+    return path;
+}
+inline std::string run_command(const std::string& path) {
+#ifdef _WIN32
+    std::string p = exe_path(path);
+    for (auto& c : p) if (c == '/') c = '\\';
+    bool has_dir = p.find('\\') != std::string::npos;
+    bool drive = p.size() > 1 && p[1] == ':';
+    if (!has_dir && !drive) p = ".\\" + p;
+    if (p.find(' ') != std::string::npos)
+        return "\"\"" + p + "\"\"";  // cmd /c ""path with spaces""
+    return p;
+#else
+    if (path.find('/') == std::string::npos) return "./" + path;
+    return path;
+#endif
+}
 
 CompileResult compile(const CompileConfig& cfg);
 int           run_file(const std::string& path);

@@ -214,6 +214,26 @@ static std::string xprt_link_suffix() {
     return suffix;
 }
 
+// Generated-C++ compile+link command, shared by every backend
+// path (single-file, XIL, multi-file). Windows: g++ (MSYS2 /
+// gcc-compat clang wrapper) and an .exe output name; POSIX:
+// c++ and the output path as given.
+static std::string cxx_link_cmd(const std::string& cpp_out,
+                                const CompileConfig& cfg) {
+    std::string cc;
+#ifdef _WIN32
+    cc = "g++ \"" + cpp_out + "\" -o \"" + exe_path(cfg.output_path)
+       + "\" -std=c++17 -fwrapv -Wno-overflow -pthread";
+#else
+    cc = "c++ \"" + cpp_out + "\" -o \"" + cfg.output_path
+       + "\" -std=c++17 -fwrapv -Wno-overflow -pthread" XP_FS_LINK_LIB;
+#endif
+    if (cfg.optimize) cc += " -O3";
+    for (auto& lib : cfg.link_libs) cc += " " + lib;
+    cc += xprt_link_suffix();
+    return cc;
+}
+
 // Shared LLVM-backend codegen+link path, used by every compile
 // entry point (compile(), compile_xp(), compile_multi()) — not
 // just compile() as it originally was. `cfg.backend == Backend::
@@ -278,13 +298,13 @@ static bool try_llvm_backend(const Program& prog, const CompileConfig& cfg,
     std::string xprt_lib = find_xprt_lib();
 
     bool linked = xphage::codegen_llvm::link_binary(
-        {obj_path}, xprt_lib, cfg.output_path, cfg.verbose);
+        {obj_path}, xprt_lib, exe_path(cfg.output_path), cfg.verbose);
     if (!linked) {
         res.errors.push_back("Link failed. Object: " + obj_path);
         return finish(false);
     }
 
-    res.output_path = cfg.output_path;
+    res.output_path = exe_path(cfg.output_path);
     return finish(true);
 }
 
@@ -464,15 +484,7 @@ CompileResult compile(const CompileConfig& cfg) {
         if (cfg.emit_warnings)
             res.warnings.push_back("iOS sandbox: .cpp generated, cannot invoke compiler");
 #else
-        std::string cc;
-#ifdef _WIN32
-        cc = "g++ \"" + cpp_out + "\" -o \"" + cfg.output_path + ".exe\" -std=c++17 -fwrapv -Wno-overflow -pthread";
-#else
-        cc = "c++ \"" + cpp_out + "\" -o \"" + cfg.output_path + "\" -std=c++17 -fwrapv -Wno-overflow -pthread" XP_FS_LINK_LIB;
-#endif
-        if (cfg.optimize) cc += " -O3";
-        for (auto& lib : cfg.link_libs) cc += " " + lib;
-        cc += xprt_link_suffix();
+        std::string cc = cxx_link_cmd(cpp_out, cfg);
         if (cfg.verbose)  std::cout << "[cc] " << cc << "\n";
 
         if (std::system(cc.c_str()) != 0) {
@@ -480,7 +492,7 @@ CompileResult compile(const CompileConfig& cfg) {
             return res;
         }
         res.success     = true;
-        res.output_path = cfg.output_path;
+        res.output_path = exe_path(cfg.output_path);
 #endif
         auto t1 = std::chrono::steady_clock::now();
         res.elapsed_ms  = std::chrono::duration<double,std::milli>(t1-t0).count();
@@ -513,15 +525,7 @@ CompileResult compile(const CompileConfig& cfg) {
     if (cfg.emit_warnings)
         res.warnings.push_back("iOS sandbox: .cpp generated, cannot invoke compiler");
 #else
-    std::string cc;
-#ifdef _WIN32
-    cc = "g++ \"" + cpp_out + "\" -o \"" + cfg.output_path + ".exe\" -std=c++17 -fwrapv -Wno-overflow -pthread";
-#else
-    cc = "c++ \"" + cpp_out + "\" -o \"" + cfg.output_path + "\" -std=c++17 -fwrapv -Wno-overflow -pthread" XP_FS_LINK_LIB;
-#endif
-    if (cfg.optimize) cc += " -O3";
-    for (auto& lib : cfg.link_libs) cc += " " + lib;
-    cc += xprt_link_suffix();
+    std::string cc = cxx_link_cmd(cpp_out, cfg);
     if (cfg.verbose)  std::cout << "[cc] " << cc << "\n";
 
     if (std::system(cc.c_str()) != 0) {
@@ -529,7 +533,7 @@ CompileResult compile(const CompileConfig& cfg) {
         return res;
     }
     res.success     = true;
-    res.output_path = cfg.output_path;
+    res.output_path = exe_path(cfg.output_path);
 #endif
 
     auto t1 = std::chrono::steady_clock::now();
@@ -542,7 +546,11 @@ CompileResult compile(const CompileConfig& cfg) {
 int run_file(const std::string& path) {
     CompileConfig cfg;
     cfg.source_path = path;
+#ifdef _WIN32
+    cfg.output_path = "xp_run_" +
+#else
     cfg.output_path = "/tmp/xp_run_" +
+#endif
         std::to_string(std::hash<std::string>{}(path) & 0xFFFF);
     cfg.verbose     = false;
     cfg.optimize    = false;
@@ -555,7 +563,7 @@ int run_file(const std::string& path) {
     std::cout << "[iOS] Generated: " << res.output_path << "\n";
     return 0;
 #else
-    return std::system(res.output_path.c_str());
+    return std::system(run_command(res.output_path).c_str());
 #endif
 }
 
@@ -1074,17 +1082,13 @@ CompileResult compile_xp(const CompileConfig& cfg) {
         res.success = true; res.output_path = cpp_out;
         res.warnings.push_back("iOS: generated C++ at " + cpp_out);
 #else
-        std::string cc_x = "c++ \"" + cpp_out + "\" -o \"" + cfg.output_path
-                       + "\" -std=c++17 -fwrapv -Wno-overflow -pthread" XP_FS_LINK_LIB;
-        if (cfg.optimize) cc_x += " -O3";
-        for (auto& lib : cfg.link_libs) cc_x += " " + lib;
-        cc_x += xprt_link_suffix();
+        std::string cc_x = cxx_link_cmd(cpp_out, cfg);
         if (cfg.verbose) std::cout << "[cc] " << cc_x << "\n";
         if (std::system(cc_x.c_str()) != 0) {
             res.errors.push_back("C++ compilation failed. Check: " + cpp_out);
             return res;
         }
-        res.success = true; res.output_path = cfg.output_path;
+        res.success = true; res.output_path = exe_path(cfg.output_path);
 #endif
         auto t1 = std::chrono::steady_clock::now();
         res.elapsed_ms = std::chrono::duration<double,std::milli>(t1-t0).count();
@@ -1108,17 +1112,13 @@ CompileResult compile_xp(const CompileConfig& cfg) {
     res.success = true; res.output_path = cpp_out;
     res.warnings.push_back("iOS: generated C++ at " + cpp_out);
 #else
-    std::string cc = "c++ \"" + cpp_out + "\" -o \"" + cfg.output_path
-                   + "\" -std=c++17 -fwrapv -Wno-overflow -pthread" XP_FS_LINK_LIB;
-    if (cfg.optimize) cc += " -O3";
-    for (auto& lib : cfg.link_libs) cc += " " + lib;
-    cc += xprt_link_suffix();
+    std::string cc = cxx_link_cmd(cpp_out, cfg);
     if (cfg.verbose) std::cout << "[cc] " << cc << "\n";
     if (std::system(cc.c_str()) != 0) {
         res.errors.push_back("C++ compilation failed. Check: " + cpp_out);
         return res;
     }
-    res.success = true; res.output_path = cfg.output_path;
+    res.success = true; res.output_path = exe_path(cfg.output_path);
 #endif
 
     auto t1 = std::chrono::steady_clock::now();
@@ -1257,18 +1257,14 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
         }
 
 #if !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
-        std::string cc_x = "c++ \"" + cpp_out + "\" -o \"" + base_cfg.output_path
-                       + "\" -std=c++17 -fwrapv -Wno-overflow -pthread" XP_FS_LINK_LIB;
-        if (base_cfg.optimize) cc_x += " -O3";
-        for (auto& lib : base_cfg.link_libs) cc_x += " " + lib;
-        cc_x += xprt_link_suffix();
+        std::string cc_x = cxx_link_cmd(cpp_out, base_cfg);
         if (base_cfg.verbose) std::cout << "[cc] " << cc_x << "\n";
         if (std::system(cc_x.c_str()) != 0) {
             res.errors.push_back("C++ compilation failed. Check: " + cpp_out);
             return res;
         }
 #endif
-        res.success = true; res.output_path = base_cfg.output_path;
+        res.success = true; res.output_path = exe_path(base_cfg.output_path);
         auto t1 = std::chrono::steady_clock::now();
         res.elapsed_ms = std::chrono::duration<double,std::milli>(t1-t0).count();
         return res;
@@ -1285,18 +1281,14 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
     }
 
 #if !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
-    std::string cc = "c++ \"" + cpp_out + "\" -o \"" + base_cfg.output_path
-                   + "\" -std=c++17 -fwrapv -Wno-overflow -pthread" XP_FS_LINK_LIB;
-    if (base_cfg.optimize) cc += " -O3";
-    for (auto& lib : base_cfg.link_libs) cc += " " + lib;
-    cc += xprt_link_suffix();
+    std::string cc = cxx_link_cmd(cpp_out, base_cfg);
     if (base_cfg.verbose) std::cout << "[cc] " << cc << "\n";
     if (std::system(cc.c_str()) != 0) {
         res.errors.push_back("C++ compilation failed. Check: " + cpp_out);
         return res;
     }
 #endif
-    res.success = true; res.output_path = base_cfg.output_path;
+    res.success = true; res.output_path = exe_path(base_cfg.output_path);
     auto t1 = std::chrono::steady_clock::now();
     res.elapsed_ms = std::chrono::duration<double,std::milli>(t1-t0).count();
     return res;

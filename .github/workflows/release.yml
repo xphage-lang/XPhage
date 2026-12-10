@@ -307,10 +307,8 @@ jobs:
           echo "Built backends: $BACKENDS"
 
       # ── Smoke test: hello-world per backend built ──────────
-      # (Windows: non-blocking — generated-program linking there
-      #  is not yet verified end-to-end; see RELEASING.md. The
-      #  failure, if any, is loud in the job summary, never
-      #  silent. Flip to blocking after the first green run.)
+      # (Windows smoke below is blocking too: hello + Winsock
+      #  net loopback in the staged archive layout.)
       - name: Smoke test
         if: runner.os != 'Windows'
         shell: bash
@@ -353,10 +351,9 @@ jobs:
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           .\stage\bin\xphage.exe --version
           if ($LASTEXITCODE -ne 0) { throw "staged xphage.exe failed without MSYS2 on PATH (missing bundled DLL?)" }
-      - name: Smoke test (Windows, non-blocking)
+      - name: Smoke test (Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
-        continue-on-error: true
         run: |
           export XPHAGE_HOME="$PWD/stage"
           REPO="$PWD"
