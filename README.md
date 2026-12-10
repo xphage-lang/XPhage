@@ -838,6 +838,11 @@ by the Free Software Foundation, version 3 of the License.
 
 See [LICENSE](LICENSE) for the full AGPL-3.0 text.
 
+Programs you compile with XPhage are yours: linking or embedding the
+XPhage runtime and standard library into your compiled program does
+not make your program AGPL — see
+[LICENSE-RUNTIME-EXCEPTION.md](LICENSE-RUNTIME-EXCEPTION.md).
+
 ---
 
 <div align="center">

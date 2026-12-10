@@ -120,6 +120,9 @@ strongest proof the language is workable:
   remains fully supported.
 - Produced programs require a system C++ compiler/linker, stated
   plainly in the release documentation.
+- **Licensing**: XPhage and the ecosystem tools are AGPL-3.0, with a
+  runtime library exception — programs you compile with XPhage may be
+  distributed under terms of your choice. Spore index metadata is CC0.
 
 ### Known gaps in v0.1.0
 
