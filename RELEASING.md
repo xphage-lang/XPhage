@@ -94,7 +94,8 @@ finish by invoking `c++` to link the program against
 
 | Platform | Needed to compile programs |
 |---|---|
-| Linux | `g++` (or `clang++` as `c++`) |
+| Linux (x86_64 and ARM64) | `g++` (or `clang++` as `c++`) |
+| Googlebook (Debian Linux terminal) | `sudo apt install g++` inside the Linux terminal — the native `aarch64-unknown-linux-gnu` archive (or x86_64 on Intel models) runs there as ordinary Linux |
 | macOS | Xcode Command Line Tools (`clang++`) |
 | Windows | MinGW-w64 `g++` on PATH — the compiler currently invokes `g++` to link generated programs (hardcoded in `interface.cpp`); this is **not yet verified** on Windows, and linking the MSVC-built `xprt.lib` with MinGW is a known risk. A `cl.exe`/`link.exe` path (Visual Studio Build Tools) is the intended fix |
 
@@ -214,6 +215,9 @@ do not track which LLVM tree they were built against.
 3. `.github/workflows/release.yml` runs automatically:
    - **Matrix** (native runners, free for public repos):
      `x86_64-unknown-linux-gnu` (ubuntu-24.04),
+     `aarch64-unknown-linux-gnu` (ubuntu-24.04-arm — Linux
+     ARM64, including Googlebook laptops via their Debian
+     Linux terminal and ARM Linux generally),
      `aarch64-apple-darwin` (macos-15, arm64),
      `x86_64-apple-darwin` (macos-15-intel, native Intel),
      `x86_64-pc-windows-msvc` (windows-2022).

@@ -110,8 +110,9 @@ strongest proof the language is workable:
 ### Distribution
 
 - **Multiplatform release archives** built by GitHub Actions on free
-  runners for Linux x86_64, macOS arm64, macOS x86_64, and Windows
-  x86_64, published as GitHub Releases with SHA-256 checksums.
+  runners for Linux x86_64, Linux ARM64 (Googlebook and ARM Linux),
+  macOS arm64, macOS x86_64, and Windows x86_64, published as
+  GitHub Releases with SHA-256 checksums.
 - Each archive is self-contained: the compiler binary (all backends
   where LLVM is available for the platform), the standard library
   source, and the platform runtime library binary.
@@ -147,8 +148,8 @@ hidden:
   with its body in `.xp0` is a duplicate-definition error (`.xh`
   carries full definitions in this version).
 - **Platform verification:** Linux x86_64 is verified first-hand,
-  including the full golden suite. macOS and Windows builds are
-  produced by CI; the macOS x86_64 archive contains the transpiler and
+  including the full golden suite. Linux ARM64, macOS and Windows
+  builds are produced by CI; the macOS x86_64 archive contains the transpiler and
   XIL backends only, and Windows program linking is not yet verified
   end-to-end.
 

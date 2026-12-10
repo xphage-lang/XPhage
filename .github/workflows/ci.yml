@@ -7,6 +7,9 @@
 #                three backends, sequentially.
 #   linux-std    transpiler-only Makefile build (no LLVM),
 #                golden suite on transpiler + XIL.
+#   linux-arm64  native ARM64 build on ubuntu-24.04-arm
+#                (Googlebook / ARM Linux), LLVM 18 via apt
+#                when available, golden suite per backend.
 #   macos        CMake build with Homebrew LLVM 18 on macos-15
 #                (arm64), smoke test per backend (same approach
 #                as release.yml; golden harness is on Linux).
@@ -99,6 +102,63 @@ jobs:
         run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=transpiler
       - name: Golden suite (XIL)
         run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=xil
+
+  linux-arm64:
+    name: Linux ARM64 (LLVM 18 if available, golden)
+    # Native ARM64 runner (free standard label for public
+    # repos, pinned like every label here). This is the
+    # Googlebook / ARM Linux leg: Googlebook laptops are
+    # mostly ARM and provide a Debian Linux VM terminal, so
+    # XPhage ships a native aarch64-unknown-linux-gnu archive
+    # (release.yml) and verifies it here. apt llvm-18-dev
+    # exists in the Ubuntu arm64 ports archive; if it ever
+    # stops installing, the job falls back to transpiler+XIL
+    # with a loud warning rather than silently claiming LLVM.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ make
+      - name: Install LLVM 18 (apt, if available on arm64)
+        id: llvm
+        run: |
+          if sudo apt-get install -y llvm-18-dev; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::llvm-18-dev not installable on arm64; verifying transpiler+XIL only"
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build (LLVM backend)
+        if: steps.llvm.outputs.available == 'true'
+        run: make LLVM=1 LLVM_ROOT=/usr -j"$(nproc)"
+      - name: Build (transpiler-only, for the std legs)
+        run: make -j"$(nproc)"
+      - name: Runtime archive
+        run: make xprt
+      - name: Smoke test (all built backends)
+        run: |
+          mkdir -p /tmp/smoke && cd /tmp/smoke
+          printf 'beam "hello from xphage"\n' > hello.xp
+          for be in transpiler xil; do
+            echo "== backend: $be =="
+            "$GITHUB_WORKSPACE/build/std/xphage" --backend=$be hello.xp
+          done
+          if [ "${{ steps.llvm.outputs.available }}" = "true" ]; then
+            echo "== backend: llvm =="
+            "$GITHUB_WORKSPACE/build/llvm/xphage" --backend=llvm hello.xp
+          fi
+      # Suites MUST run sequentially: the compiler writes
+      # ./a.out* into the working directory.
+      - name: Golden suite (transpiler)
+        run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=transpiler
+      - name: Golden suite (XIL)
+        run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=xil
+      - name: Golden suite (LLVM)
+        if: steps.llvm.outputs.available == 'true'
+        run: XPHAGE="$PWD/build/llvm/xphage" bash tests/golden/run_golden.sh --backend=llvm
 
   macos:
     name: macOS arm64 (LLVM 18, smoke)

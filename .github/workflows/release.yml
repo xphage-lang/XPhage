@@ -48,6 +48,19 @@ jobs:
           - os: ubuntu-24.04
             triple: x86_64-unknown-linux-gnu
             llvm: apt
+          # Linux ARM64: Googlebook laptops (mostly ARM) run a
+          # Debian Linux VM terminal, and ARM Linux generally
+          # (Raspberry Pi-class boards, ARM servers) needs a
+          # native archive. ubuntu-24.04-arm is GitHub's free
+          # standard ARM runner for public repos (pinned, like
+          # every label here). apt llvm-18-dev exists in the
+          # Ubuntu arm64 ports archive; if the LLVM build ever
+          # fails, the generic fallback below ships
+          # transpiler+XIL with honest BUILD-INFO, same as
+          # every other platform.
+          - os: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-gnu
+            llvm: apt
           # macOS runner labels are pinned explicitly, never
           # -latest: GitHub retired the macos-14 image on
           # 2026-11-02 (jobs on it fail to start), macos-latest
