@@ -1,0 +1,25 @@
+// `flux` is module-level mutable state. Under an explicit `pulse main()` the LLVM
+// backend never created it, so every read silently gave 0. The u64 values come from
+// a Python xorshift64 with the same seed.
+flux counter: int = 0
+flux state: u64 = 88172645463325252u64
+pulse bump() -> int {
+    counter = counter + 1
+    return counter
+}
+pulse next_u64() -> u64 {
+    shadow x = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    return x
+}
+pulse main() {
+    bump()
+    bump()
+    beam bump()
+    beam counter
+    beam next_u64()
+    beam next_u64()
+}

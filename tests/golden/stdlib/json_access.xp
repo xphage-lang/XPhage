@@ -1,0 +1,136 @@
+~link "json"
+
+pulse unwrap_json(o: Option<Json>) -> Json {
+    probe o {
+        diverge Option.Some(v) -> { return v }
+        diverge Option.None -> { return Json.Null }
+    }
+    return Json.Null
+}
+pulse unwrap_parse(r: Result<Json, JsonError>) -> Json {
+    probe r {
+        diverge Result.Ok(v) -> { return v }
+        diverge Result.Err(e) -> { return Json.Null }
+    }
+    return Json.Null
+}
+pulse show_oj(label: str, o: Option<Json>) {
+    probe o {
+        diverge Option.Some(v) -> { beam f"{label} {json_stringify(v)}" }
+        diverge Option.None -> { beam f"{label} none" }
+    }
+}
+pulse show_os(label: str, o: Option<str>) {
+    probe o {
+        diverge Option.Some(v) -> { beam f"{label} {v}" }
+        diverge Option.None -> { beam f"{label} none" }
+    }
+}
+pulse show_of(label: str, o: Option<float>) {
+    probe o {
+        diverge Option.Some(v) -> { beam f"{label} {v}" }
+        diverge Option.None -> { beam f"{label} none" }
+    }
+}
+pulse show_oi(label: str, o: Option<int>) {
+    probe o {
+        diverge Option.Some(v) -> { beam f"{label} {v}" }
+        diverge Option.None -> { beam f"{label} none" }
+    }
+}
+pulse show_ob(label: str, o: Option<bool>) {
+    probe o {
+        diverge Option.Some(v) -> { beam f"{label} {v}" }
+        diverge Option.None -> { beam f"{label} none" }
+    }
+}
+
+pulse main() {
+    atom r = json_parse("{\"name\":\"Ada\",\"age\":36,\"tags\":[\"x\",\"y\"],\"addr\":{\"city\":\"Paris\",\"zip\":\"75001\"},\"active\":true,\"misc\":null}")
+    probe r {
+        diverge Result.Ok(doc) -> {
+            beam f"kind {json_kind(doc)}"
+            show_oi("len", json_len(doc))
+            atom ks = json_keys(doc)
+            probe ks {
+                diverge Option.Some(kv) -> {
+                    shadow joined = ""
+                    shadow i = 0
+                    while i < kv.len() {
+                        if i > 0 { joined = joined + "," }
+                        joined = joined + kv.get(i)
+                        i += 1
+                    }
+                    beam f"keys {joined}"
+                }
+                diverge Option.None -> { beam "keys none" }
+            }
+            show_oj("get name", json_get(doc, "name"))
+            show_os("as_string name", json_as_string(unwrap_json(json_get(doc, "name"))))
+            show_of("as_number age", json_as_number(unwrap_json(json_get(doc, "age"))))
+            show_oi("len tags", json_len(unwrap_json(json_get(doc, "tags"))))
+            show_oj("at tags 0", json_at(unwrap_json(json_get(doc, "tags")), 0))
+            show_oj("at tags 5", json_at(unwrap_json(json_get(doc, "tags")), 5))
+            show_oj("at tags -1", json_at(unwrap_json(json_get(doc, "tags")), -1))
+            show_os("city", json_as_string(unwrap_json(json_get(unwrap_json(json_get(doc, "addr")), "city"))))
+            show_oj("get missing", json_get(doc, "nope"))
+            atom has_name = json_has(doc, "name")
+            atom has_nope = json_has(doc, "nope")
+            beam f"has name {has_name}"
+            beam f"has nope {has_nope}"
+            show_oj("get on arr", json_get(unwrap_json(json_get(doc, "tags")), "x"))
+            show_of("as_number name", json_as_number(unwrap_json(json_get(doc, "name"))))
+            show_ob("as_bool active", json_as_bool(unwrap_json(json_get(doc, "active"))))
+            show_os("as_string age", json_as_string(unwrap_json(json_get(doc, "age"))))
+            atom misc_v = unwrap_json(json_get(doc, "misc"))
+            beam f"is null misc {json_is_null(misc_v)}"
+            atom reord = unwrap_parse(json_parse("{\"misc\":null,\"active\":true,\"addr\":{\"zip\":\"75001\",\"city\":\"Paris\"},\"tags\":[\"x\",\"y\"],\"age\":36,\"name\":\"Ada\"}"))
+            atom diffv = unwrap_parse(json_parse("{\"name\":\"Ada\",\"age\":37,\"tags\":[\"x\",\"y\"],\"addr\":{\"city\":\"Paris\",\"zip\":\"75001\"},\"active\":true,\"misc\":null}"))
+            atom arr12 = unwrap_parse(json_parse("[1,2]"))
+            atom arr21 = unwrap_parse(json_parse("[2,1]"))
+            atom one_i = unwrap_parse(json_parse("1"))
+            atom one_f = unwrap_parse(json_parse("1.0"))
+            beam f"eq reordered {json_equal(doc, reord)}"
+            beam f"eq diff {json_equal(doc, diffv)}"
+            beam f"eq arr order {json_equal(arr12, arr21)}"
+            beam f"eq 1 vs 1.0 {json_equal(one_i, one_f)}"
+        }
+        diverge Result.Err(e) -> { beam "doc err" }
+    }
+    // builders
+    shadow arr = json_array_empty()
+    arr = unwrap_json(json_push(arr, json_number(1.0)))
+    arr = unwrap_json(json_push(arr, json_bool(true)))
+    arr = unwrap_json(json_push(arr, json_null()))
+    shadow obj = json_object_empty()
+    obj = unwrap_json(json_set(obj, "b", json_string("x")))
+    obj = unwrap_json(json_set(obj, "a", arr))
+    beam f"built {json_stringify(obj)}"
+    beam f"built pretty"
+    beam json_stringify_pretty(obj)
+    show_oj("push non-array", json_push(json_number(1.0), json_null()))
+    show_oj("set non-object", json_set(json_string("s"), "k", json_null()))
+    atom before = json_array_empty()
+    atom after = unwrap_json(json_push(before, json_number(7.0)))
+    show_oi("orig len", json_len(before))
+    show_oi("new len", json_len(after))
+    // number formatting via json_number
+
+    beam f"num 1.0 {json_stringify(json_number(1.0))}"
+    beam f"num 1e20 {json_stringify(json_number(1e20))}"
+    beam f"num 1e-7 {json_stringify(json_number(1e-7))}"
+    beam f"num -0.0 {json_stringify(json_number(-0.0))}"
+    beam f"num 0.12345678901234567 {json_stringify(json_number(0.12345678901234567))}"
+    beam f"num 1234567890123456.0 {json_stringify(json_number(1234567890123456.0))}"
+    beam f"num 9007199254740991.0 {json_stringify(json_number(9007199254740991.0))}"
+    beam f"num 3.14159265358979 {json_stringify(json_number(3.14159265358979))}"
+    beam f"num 2.5 {json_stringify(json_number(2.5))}"
+    beam f"num 100.0 {json_stringify(json_number(100.0))}"
+    beam f"num 0.0001 {json_stringify(json_number(0.0001))}"
+    beam f"num 0.00001 {json_stringify(json_number(0.00001))}"
+    beam f"num -42.5 {json_stringify(json_number(-42.5))}"
+    beam f"num 1.5e300 {json_stringify(json_number(1.5e300))}"
+    beam f"num inf {json_stringify(json_number(1e308 * 10.0))}"
+    beam f"num nan {json_stringify(json_number(0.0 / 0.0))}"
+    beam f"pretty empty {json_stringify_pretty(json_array_empty())} {json_stringify_pretty(json_object_empty())}"
+}

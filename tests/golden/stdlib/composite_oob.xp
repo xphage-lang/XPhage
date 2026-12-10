@@ -1,0 +1,11 @@
+forge Pt {
+    x: int
+    y: int
+}
+pulse main() {
+    atom v: Vec<Pt> = spawn Vec<Pt> { }
+    v.push(spawn Pt { x: 1, y: 2 })
+    beam "before"
+    atom p = v.get(5)
+    beam f"never {p.x}"
+}

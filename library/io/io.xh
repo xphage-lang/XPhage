@@ -1,55 +1,389 @@
-// ============================================================
-// X-Phage Standard Library — IO Module v4.0.0
-// ~link "io"
-// ============================================================
+// io -- files, directories, paths and console I/O, written in XPhage
+//
+//     ~link "io"
+//
+// Every fallible call returns `Result<_, IoError>` -- never a bool that
+// conflates "failed" with "false", never an empty string standing in for
+// an unreadable file, never a panic for an ordinary filesystem error.
+// (The pre-rewrite module did all three: `io_read` returned "" for a
+// missing file, indistinguishable from an empty one, and `io_write`
+// returned a bare bool.) `IoError` is a forge with a machine-readable
+// `kind` (the IO_ERR_* constants below) and a human-readable `message`
+// (the C library's strerror text plus the path involved).
+//
+// The only native code is a small set of `extern "C"` primitives in the
+// xprt runtime (xprt_fs_* / xprt_sys_* in xprt/xprt.c): the syscalls
+// themselves. Everything composable -- paths, line splitting, error
+// construction -- is ordinary XPhage in this file, on top of `core`
+// (Result) and `string`. There is no C++ prelude behind this module
+// any more: the same source runs on every backend.
+//
+// Conventions
+//   * Paths use '/' as the separator (POSIX); the path_* functions are
+//     purely lexical and never touch the filesystem.
+//   * `str` is text: file contents cross the native boundary as C
+//     strings, so a file containing NUL bytes is read/written only up
+//     to the first NUL. There is no byte-array type in the language
+//     yet; a real bytes API waits for one.
+//   * `io_list_dir` returns entry names sorted (byte order), so the
+//     result is deterministic. A filename containing a newline cannot
+//     be represented in the result (documented limitation of joining
+//     through the native slot).
+//   * `input` returns "" on end-of-input, like the language's `scan`
+//     family; an empty line and EOF are indistinguishable through it.
+//
+// Not here, and why:
+//   * `env_get` / `env_set` / `env_has` MOVED to the `os` module
+//     (`os_env_get` returns `Option<str>`, `os_env_set` returns
+//     `Result`) -- the environment is process state, not I/O, and the
+//     old `env_get` returned "" for "unset", indistinguishable from
+//     set-but-empty.
+//   * Streaming/buffered readers and file watching were never
+//     implemented (they were only ever listed as future work in
+//     library/README.md) and are not declared here.
 
-// ── File I/O ─────────────────────────────────────────────────
-pulse io_read(path: str) -> str
-pulse io_write(path: str, content: str) -> bool
-pulse io_append(path: str, content: str) -> bool
-pulse io_exists(path: str) -> bool
-pulse io_delete(path: str) -> bool
-pulse io_mkdir(path: str) -> bool
-pulse io_mkdir_all(path: str) -> bool
-pulse io_copy(src: str, dst: str) -> bool
-pulse io_move(src: str, dst: str) -> bool
-pulse io_size(path: str) -> int
-pulse io_list_dir(path: str) -> str      // newline-separated entries
-pulse io_is_dir(path: str) -> bool
-pulse io_is_file(path: str) -> bool
+~link "core"
+~link "string"
 
-// ── Console I/O ───────────────────────────────────────────────
-pulse print(msg: str) -> void            // no newline
-pulse println(msg: str) -> void          // with newline (alias of beam)
-pulse eprint(msg: str) -> void           // stderr, no newline
-pulse eprintln(msg: str) -> void         // stderr, with newline
-pulse input(prompt: str) -> str          // prompt + read line
+// ============================================================ errors
 
-// ── Path utilities ────────────────────────────────────────────
-pulse path_join(a: str, b: str) -> str
-pulse path_join3(a: str, b: str, c: str) -> str
-pulse path_basename(p: str) -> str       // last component
-pulse path_dirname(p: str) -> str        // parent directory
-pulse path_extension(p: str) -> str      // ".xp0" etc.
-pulse path_stem(p: str) -> str           // basename without extension
-pulse path_absolute(p: str) -> str       // resolve to absolute path
-pulse path_normalize(p: str) -> str      // remove ./ ../ etc.
+// The shared error type for io and os. `kind` is one of the IO_ERR_*
+// constants; `message` is human-readable detail.
+forge IoError {
+    kind: int
+    message: str
+}
 
-// ── proc / env / glob are built-in keywords ───────────────────
-// atom output = proc "git log --oneline -5"
-// atom home   = env.HOME
-// atom files  = glob "src/*.xh"
+atom IO_ERR_NOT_FOUND: int = 1
+atom IO_ERR_PERMISSION_DENIED: int = 2
+atom IO_ERR_ALREADY_EXISTS: int = 3
+atom IO_ERR_IS_DIRECTORY: int = 4
+atom IO_ERR_NOT_DIRECTORY: int = 5
+atom IO_ERR_NOT_EMPTY: int = 6
+atom IO_ERR_INVALID_INPUT: int = 7
+atom IO_ERR_OTHER: int = 8
+// Kinds 9-12 are the network kinds, produced by the `net` module's
+// xprt_net_* primitives through the same errno mapping. They are
+// defined here because IoError (and this name table) is shared.
+atom IO_ERR_CONNECTION_REFUSED: int = 9
+atom IO_ERR_TIMED_OUT: int = 10
+atom IO_ERR_HOST_NOT_FOUND: int = 11
+atom IO_ERR_CONNECTION_CLOSED: int = 12
 
-// ── Environment helpers ───────────────────────────────────────
-pulse env_get(key: str) -> str
-pulse env_set(key: str, val: str) -> void
-pulse env_has(key: str) -> bool
+pulse io_error(kind: int, message: str) -> IoError {
+    return spawn IoError { kind: kind, message: message }
+}
 
-// ── Buffered read/write ───────────────────────────────────────
-pulse io_read_lines(path: str) -> str    // newline-separated lines
-pulse io_read_bytes(path: str) -> str    // raw bytes as str
-pulse io_write_bytes(path: str, data: str) -> bool
+pulse io_error_kind_name(kind: int) -> str {
+    if kind == 1 { return "not_found" }
+    if kind == 2 { return "permission_denied" }
+    if kind == 3 { return "already_exists" }
+    if kind == 4 { return "is_directory" }
+    if kind == 5 { return "not_directory" }
+    if kind == 6 { return "not_empty" }
+    if kind == 7 { return "invalid_input" }
+    if kind == 9 { return "connection_refused" }
+    if kind == 10 { return "timed_out" }
+    if kind == 11 { return "host_not_found" }
+    if kind == 12 { return "connection_closed" }
+    return "other"
+}
 
-// ── Temp files ────────────────────────────────────────────────
-pulse io_temp_file() -> str              // path to new temp file
-pulse io_temp_dir() -> str              // system temp directory
+// ============================================================ native primitives
+// Implementation detail, not public API: the xprt_fs_*/xprt_sys_*
+// externs are the syscall layer. Fallible primitives return a status
+// (0 = ok, otherwise an IO_ERR_* kind); string results are read back
+// with xprt_fs_result() immediately after the call. write/append/copy
+// return the byte count (>= 0) or -kind.
+
+extern "C" {
+    pulse xprt_fs_read(path: str) -> int
+    pulse xprt_fs_write(path: str, content: str) -> int
+    pulse xprt_fs_append(path: str, content: str) -> int
+    pulse xprt_fs_remove(path: str) -> int
+    pulse xprt_fs_mkdir(path: str) -> int
+    pulse xprt_fs_mkdir_all(path: str) -> int
+    pulse xprt_fs_copy(src: str, dst: str) -> int
+    pulse xprt_fs_rename(src: str, dst: str) -> int
+    pulse xprt_fs_list(path: str) -> int
+    pulse xprt_fs_size(path: str) -> int
+    pulse xprt_fs_exists(path: str) -> int
+    pulse xprt_fs_is_dir(path: str) -> int
+    pulse xprt_fs_is_file(path: str) -> int
+    pulse xprt_fs_temp_file() -> int
+    pulse xprt_fs_result() -> str
+    pulse xprt_fs_errmsg() -> str
+    pulse xprt_fs_last_kind() -> int
+    pulse xprt_sys_cwd() -> int
+    pulse xprt_sys_temp_dir() -> str
+    pulse xprt_sys_read_line(prompt: str) -> str
+    pulse xprt_print(msg: str) -> void
+    pulse xprt_println(msg: str) -> void
+    pulse xprt_eprint(msg: str) -> void
+    pulse xprt_eprintln(msg: str) -> void
+}
+
+// The IoError for a failed primitive call, with the path it operated
+// on appended to the message.
+pulse iox_fail(kind: int, path: str) -> IoError {
+    return spawn IoError { kind: kind, message: f"{xprt_fs_errmsg()}: {path}" }
+}
+
+// ============================================================ files
+
+pulse io_read(path: str) -> Result<str, IoError> {
+    atom st = xprt_fs_read(path)
+    if st == 0 { return Result.Ok(xprt_fs_result()) }
+    return Result.Err(iox_fail(st, path))
+}
+
+// Same bytes as io_read (str is the only byte carrier the language
+// has); kept under the name the old module declared.
+pulse io_read_bytes(path: str) -> Result<str, IoError> {
+    return io_read(path)
+}
+
+pulse io_write(path: str, content: str) -> Result<int, IoError> {
+    atom r = xprt_fs_write(path, content)
+    if r >= 0 { return Result.Ok(r) }
+    return Result.Err(iox_fail(0 - r, path))
+}
+
+pulse io_write_bytes(path: str, data: str) -> Result<int, IoError> {
+    return io_write(path, data)
+}
+
+pulse io_append(path: str, content: str) -> Result<int, IoError> {
+    atom r = xprt_fs_append(path, content)
+    if r >= 0 { return Result.Ok(r) }
+    return Result.Err(iox_fail(0 - r, path))
+}
+
+pulse io_exists(path: str) -> bool {
+    return xprt_fs_exists(path) == 1
+}
+
+pulse io_is_dir(path: str) -> bool {
+    return xprt_fs_is_dir(path) == 1
+}
+
+pulse io_is_file(path: str) -> bool {
+    return xprt_fs_is_file(path) == 1
+}
+
+pulse io_size(path: str) -> Result<int, IoError> {
+    atom sz = xprt_fs_size(path)
+    if sz >= 0 { return Result.Ok(sz) }
+    return Result.Err(iox_fail(xprt_fs_last_kind(), path))
+}
+
+// Removes a file, or an empty directory. Ok(true) when something was
+// removed; Err(not_found) when the path does not exist.
+pulse io_delete(path: str) -> Result<bool, IoError> {
+    atom st = xprt_fs_remove(path)
+    if st == 0 { return Result.Ok(true) }
+    return Result.Err(iox_fail(st, path))
+}
+
+// Creates one directory. Err(already_exists) if the path exists.
+pulse io_mkdir(path: str) -> Result<bool, IoError> {
+    atom st = xprt_fs_mkdir(path)
+    if st == 0 { return Result.Ok(true) }
+    return Result.Err(iox_fail(st, path))
+}
+
+// Creates a directory and any missing parents. Ok(true) when the
+// directory exists afterwards (including "it already did").
+pulse io_mkdir_all(path: str) -> Result<bool, IoError> {
+    atom st = xprt_fs_mkdir_all(path)
+    if st == 0 { return Result.Ok(true) }
+    return Result.Err(iox_fail(st, path))
+}
+
+// Copies a file, overwriting the destination. Ok(bytes copied).
+pulse io_copy(src: str, dst: str) -> Result<int, IoError> {
+    atom r = xprt_fs_copy(src, dst)
+    if r >= 0 { return Result.Ok(r) }
+    return Result.Err(iox_fail(0 - r, dst))
+}
+
+pulse io_move(src: str, dst: str) -> Result<bool, IoError> {
+    atom st = xprt_fs_rename(src, dst)
+    if st == 0 { return Result.Ok(true) }
+    return Result.Err(iox_fail(st, dst))
+}
+
+// Entry names (not full paths), sorted in byte order.
+pulse io_list_dir(path: str) -> Result<Vec<str>, IoError> {
+    atom st = xprt_fs_list(path)
+    if st != 0 { return Result.Err(iox_fail(st, path)) }
+    atom content = xprt_fs_result()
+    if content == "" {
+        atom empty: Vec<str> = spawn Vec<str> { }
+        return Result.Ok(empty)
+    }
+    return Result.Ok(str_split(content, "\n"))
+}
+
+pulse io_read_lines(path: str) -> Result<Vec<str>, IoError> {
+    probe io_read(path) {
+        diverge Result.Ok(content) -> { return Result.Ok(str_split_lines(content)) }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+    return Result.Err(io_error(8, "unreachable"))
+}
+
+// Creates a new empty file in the system temp directory and returns
+// its path. The caller owns it (io_delete when done).
+pulse io_temp_file() -> Result<str, IoError> {
+    atom st = xprt_fs_temp_file()
+    if st == 0 { return Result.Ok(xprt_fs_result()) }
+    return Result.Err(iox_fail(st, "temp file"))
+}
+
+pulse io_temp_dir() -> str {
+    return xprt_sys_temp_dir()
+}
+
+// ============================================================ console
+
+pulse print(msg: str) -> void {
+    xprt_print(msg)
+}
+
+pulse println(msg: str) -> void {
+    xprt_println(msg)
+}
+
+pulse eprint(msg: str) -> void {
+    xprt_eprint(msg)
+}
+
+pulse eprintln(msg: str) -> void {
+    xprt_eprintln(msg)
+}
+
+// Prints the prompt, reads one line (without the newline).
+// Returns "" on end-of-input.
+pulse input(prompt: str) -> str {
+    return xprt_sys_read_line(prompt)
+}
+
+// ============================================================ paths (pure, lexical)
+
+pulse path_join(a: str, b: str) -> str {
+    if b.len() > 0 && b.byte_at(0) == 47u8 { return b }
+    if a == "" { return b }
+    if b == "" { return a }
+    if a.byte_at(a.len() - 1) == 47u8 { return a + b }
+    return a + "/" + b
+}
+
+pulse path_join3(a: str, b: str, c: str) -> str {
+    return path_join(path_join(a, b), c)
+}
+
+// Length of p ignoring trailing '/'s (but "/" itself keeps length 1).
+pulse iox_trimmed_len(p: str) -> int {
+    shadow n = p.len()
+    while n > 1 && p.byte_at(n - 1) == 47u8 { n -= 1 }
+    return n
+}
+
+pulse iox_last_slash(p: str, n: int) -> int {
+    shadow i = n - 1
+    while i >= 0 {
+        if p.byte_at(i) == 47u8 { return i }
+        i -= 1
+    }
+    return -1
+}
+
+// Last path component. path_basename("/") is "" (matching
+// std::filesystem's filename), path_basename("a/b/") is "b".
+pulse path_basename(p: str) -> str {
+    atom n = iox_trimmed_len(p)
+    if n == 0 { return "" }
+    atom idx = iox_last_slash(p, n)
+    if idx < 0 { return p.slice(0, n) }
+    return p.slice(idx + 1, n)
+}
+
+// Parent directory, without a trailing slash. path_dirname("a") is
+// "" (no parent in the string), path_dirname("/a") is "/".
+pulse path_dirname(p: str) -> str {
+    atom n = iox_trimmed_len(p)
+    if n == 0 { return "" }
+    atom idx = iox_last_slash(p, n)
+    if idx < 0 { return "" }
+    if idx == 0 { return "/" }
+    return p.slice(0, idx)
+}
+
+// Extension including the dot ("file.xp" -> ".xp"). "" when there is
+// none; a leading dot (dotfile) does not count as an extension.
+pulse path_extension(p: str) -> str {
+    atom base = path_basename(p)
+    shadow i = base.len() - 1
+    while i > 0 {
+        if base.byte_at(i) == 46u8 { return base.slice(i, base.len()) }
+        i -= 1
+    }
+    return ""
+}
+
+// Basename without its extension.
+pulse path_stem(p: str) -> str {
+    atom base = path_basename(p)
+    atom ext = path_extension(p)
+    if ext == "" { return base }
+    return base.slice(0, base.len() - ext.len())
+}
+
+// Lexical normalization: collapses "//", removes "." components,
+// resolves ".." against earlier components (a ".." that would climb
+// above the start is kept for relative paths, dropped for absolute
+// ones). "" normalizes to ".", "/" stays "/".
+pulse path_normalize(p: str) -> str {
+    if p == "" { return "." }
+    atom absolute = p.byte_at(0) == 47u8
+    atom parts = str_split(p, "/")
+    shadow stack: Vec<str> = spawn Vec<str> { }
+    shadow i = 0
+    while i < parts.len() {
+        atom part = parts.get(i)
+        if part == "" || part == "." {
+            // skip: empty (// or leading/trailing /) and "." components
+        } elif part == ".." {
+            if stack.len() > 0 && stack.get(stack.len() - 1) != ".." {
+                // No Vec.pop on every backend (LLVM lacks it), so the
+                // stack is rebuilt without its last element.
+                atom shrunk: Vec<str> = spawn Vec<str> { }
+                shadow j = 0
+                while j < stack.len() - 1 {
+                    shrunk.push(stack.get(j))
+                    j += 1
+                }
+                stack = shrunk
+            } elif !absolute {
+                stack.push(part)
+            }
+        } else {
+            stack.push(part)
+        }
+        i += 1
+    }
+    atom joined = str_join(stack, "/")
+    if absolute { return "/" + joined }
+    if joined == "" { return "." }
+    return joined
+}
+
+// Absolute, normalized form of p (relative paths resolve against
+// the process working directory).
+pulse path_absolute(p: str) -> Result<str, IoError> {
+    if p.len() > 0 && p.byte_at(0) == 47u8 { return Result.Ok(path_normalize(p)) }
+    atom st = xprt_sys_cwd()
+    if st != 0 { return Result.Err(iox_fail(st, "working directory")) }
+    return Result.Ok(path_normalize(path_join(xprt_fs_result(), p)))
+}

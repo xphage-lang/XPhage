@@ -1,0 +1,15 @@
+empty true 0
+len 2 a 10 has_b true has_z false
+get_or 99
+get z none
+rm a 1 rm a2 0 len 1
+after clear true 0
+im seven three 2
+pairing 2 2
+add true false true len 2
+has true rm 1 rm2 0 len 1
+s empty true
+vset 25 get 25
+rmat 10 len 3 first 25
+pop 40 len 2
+v empty true 0

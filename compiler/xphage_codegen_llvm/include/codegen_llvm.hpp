@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// xphage_codegen_llvm — LLVM Native Backend v4.0.0
+// xphage_codegen_llvm — LLVM Native Backend
 // AST → LLVM IR → native object → binary (no C++ intermediate)
 // LLVM 16-21 compatible (version-gated includes)
 // AeonCoreX Lab

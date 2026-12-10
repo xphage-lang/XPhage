@@ -1,5 +1,5 @@
 // ============================================================
-// xphage_parse — Pratt Parser v4.0.0
+// xphage_parse — Pratt Parser
 // Phase 1-3 Complete: Control flow, types, events, systems
 // AeonCoreX Lab
 // ============================================================
@@ -588,9 +588,17 @@ ASTNodePtr Parser::parse_forge_decl() {
     for (auto& tp : parse_type_params()) node->children.push_back(tp);
     expect(L_BRACE, "Expected '{'");
     while (!check(R_BRACE) && !check(END_OF_FILE)) {
+        size_t pos_before_field = pos_;
         auto field = parse_field_decl();
         if (field) node->children.push_back(field);
         match(SEMICOLON);
+        // parse_field_decl consumes nothing on a token it does not
+        // recognise (e.g. the ',' of a comma-separated field list,
+        // which this grammar does not use) and always returns a node,
+        // so without this guard the loop spun forever pushing empty
+        // FieldDecl nodes — unbounded memory growth on a one-token
+        // syntax error, OOM-killed before the diagnostic ever printed.
+        if (ensure_progress_or_recover(pos_before_field, "forge field list")) break;
     }
     expect(R_BRACE, "Expected '}'");
     return node;
@@ -701,9 +709,14 @@ ASTNodePtr Parser::parse_nexus_decl() {
     if (check(IDENTIFIER)) node->value = advance().value;
     expect(L_BRACE, "Expected '{'");
     while (!check(R_BRACE) && !check(END_OF_FILE)) {
+        size_t pos_before_method = pos_;
         auto method = parse_method_decl();
         if (method) node->children.push_back(method);
         match(SEMICOLON);
+        // Same no-progress spin as parse_forge_decl (see its comment):
+        // parse_method_decl consumes nothing on an unrecognised token
+        // such as a ',' between method signatures.
+        if (ensure_progress_or_recover(pos_before_method, "nexus method list")) break;
     }
     expect(R_BRACE, "Expected '}'");
     return node;
@@ -1202,6 +1215,11 @@ ASTNodePtr Parser::parse_primary() {
     }
     if (check(STRING)) {
         auto n = std::make_shared<ASTNode>(NodeKind::StringLit, advance().value, ln, cl);
+        return n;
+    }
+    if (check(CHAR_LIT)) {
+        auto n = std::make_shared<ASTNode>(NodeKind::CharLit, advance().value, ln, cl);
+        n->attrs["ty"] = "char";
         return n;
     }
     if (check(FSTRING)) {

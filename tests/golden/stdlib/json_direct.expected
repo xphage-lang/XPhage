@@ -1,0 +1,5 @@
+arr [1,"two",true] len 3
+arr still [1,"two",true]
+obj {"name":"Ada","tags":[1,"two",true]}
+id 2
+rt true true

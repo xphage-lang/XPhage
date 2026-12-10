@@ -1,6 +1,7 @@
 #pragma once
+#include <cstdio>
 // ============================================================
-// X-Phage AST — Token + AST Node Definitions v4.0.0
+// X-Phage AST — Token + AST Node Definitions
 // Phases 1-3: Foundation + Type System + Systems Power
 // AeonCoreX Lab
 // ============================================================
@@ -147,6 +148,7 @@ enum TokenType {
     IDENTIFIER,
     STRING,
     FSTRING,        // f"..." interpolated string
+    CHAR_LIT,       // 'x' — value = the Unicode scalar value, in decimal
     NUMBER_INT,     // integer literal
     NUMBER_FLOAT,   // float literal
 
@@ -156,6 +158,27 @@ enum TokenType {
 };
 
 // Token with source location
+// A string value as C++ source text: `std::string("<escaped bytes>", <length>)`.
+// Quote, backslash and every control byte are escaped (octal, so no escape can
+// swallow the digit that follows it); bytes >= 0x80 (UTF-8) pass through. The
+// explicit length keeps embedded NULs. Used by the AST and XIL emitters, which
+// used to paste the raw characters (an XIL string containing `"` or a newline
+// was not valid C++).
+inline std::string xp_cpp_string_literal(const std::string& s) {
+    std::string out = "std::string(\"";
+    for (unsigned char c : s) {
+        if (c == '"')       out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c < 0x20 || c == 0x7F) {
+            char buf[5];
+            std::snprintf(buf, sizeof buf, "\\%03o", c);
+            out += buf;
+        } else out += (char)c;
+    }
+    out += "\", " + std::to_string(s.size()) + ")";
+    return out;
+}
+
 struct Token {
     TokenType   type;
     std::string value;
@@ -242,6 +265,7 @@ enum class NodeKind {
     PathExpr,       // Realm::member  (scope-resolved access)
     StringLit,
     FStringLit,     // f"text {expr} text"
+    CharLit,        // 'x' — value = the Unicode scalar value, in decimal
     IntLit,
     FloatLit,
     BoolLit,

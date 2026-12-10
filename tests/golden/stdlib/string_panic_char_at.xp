@@ -1,0 +1,6 @@
+~link "string"
+pulse main() {
+    beam f"before"
+    atom c = str_char_at("abc", 5)
+    beam f"after {c}"
+}

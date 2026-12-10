@@ -1,0 +1,10 @@
+pulse main() {
+    atom v: Vec<int> = spawn Vec<int> { }
+    v.push(10)
+    v.push(20)
+    beam v[1]
+    atom f: Vec<float> = spawn Vec<float> { }
+    f.push(2.5)
+    atom x = f[0]
+    beam x
+}

@@ -1,0 +1,105 @@
+~link "net"
+~link "string"
+
+// net: UDP over loopback. A bound receiver on 127.0.0.1:0 and an
+// unbound sender exchange datagrams in both directions (the reply
+// goes to the sender address reported in UdpPacket.from_addr).
+// Receive timeouts are set on every socket so a lost datagram
+// fails the test instead of hanging the suite. Loopback only.
+
+pulse show_i(label: str, r: Result<int, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok {v}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+pulse show_b(label: str, r: Result<bool, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok {v}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+
+pulse main() {
+    probe udp_bind("127.0.0.1", 0) {
+        diverge Result.Err(e) -> beam f"udp_bind err {e.kind}"
+        diverge Result.Ok(srv) -> {
+            show_b("srv_timeout", udp_set_timeout(srv, 3000))
+            probe udp_local_port(srv) {
+                diverge Result.Err(e) -> beam f"udp_port err {e.kind}"
+                diverge Result.Ok(sport) -> {
+                    atom sport_pos: bool = sport > 0
+                    beam f"udp_port_pos {sport_pos}"
+                    probe udp_socket() {
+                        diverge Result.Err(e) -> beam f"udp_sock err {e.kind}"
+                        diverge Result.Ok(cli) -> {
+                            show_b("cli_timeout", udp_set_timeout(cli, 3000))
+                            show_i("udp_send", udp_send_to(cli, "127.0.0.1", sport, "ping"))
+                            probe udp_recv_from(srv, 64) {
+                                diverge Result.Err(e) -> beam f"udp_recv err {e.kind}"
+                                diverge Result.Ok(pkt) -> {
+                                    atom data1: str = pkt.data
+                                    atom fa: str = pkt.from_addr
+                                    atom from_loop: bool = str_starts_with(fa, "127.0.0.1:")
+                                    beam f"udp_got [{data1}] from_loop {from_loop}"
+                                    atom ci = str_find_last(fa, ":")
+                                    probe str_parse_int(fa.slice(ci + 1, fa.len())) {
+                                        diverge Result.Ok(cport) -> {
+                                            show_i("udp_reply", udp_send_to(srv, "127.0.0.1", cport, "pong"))
+                                            probe udp_recv_from(cli, 64) {
+                                                diverge Result.Err(e) -> beam f"udp_recv2 err {e.kind}"
+                                                diverge Result.Ok(p2) -> {
+                                                    atom data2: str = p2.data
+                                                    atom fa2: str = p2.from_addr
+                                                    atom suffix = ":" + int_to_str(sport)
+                                                    atom from_srv: bool = str_ends_with(fa2, suffix)
+                                                    beam f"udp_got2 [{data2}] from_srv {from_srv}"
+                                                }
+                                            }
+                                        }
+                                        diverge Result.Err(e) -> beam "udp_cport parse err"
+                                    }
+                                }
+                            }
+                            // A zero-length datagram is legal and is
+                            // not an EOF (UDP has none).
+                            show_i("udp_send_empty", udp_send_to(cli, "127.0.0.1", sport, ""))
+                            probe udp_recv_from(srv, 64) {
+                                diverge Result.Err(e) -> beam f"udp_recv_empty err {e.kind}"
+                                diverge Result.Ok(pkt) -> {
+                                    atom data3: str = pkt.data
+                                    atom is_empty: bool = data3 == ""
+                                    beam f"udp_empty {is_empty}"
+                                }
+                            }
+                            show_b("cli_close", udp_close(cli))
+                        }
+                    }
+                }
+            }
+            show_b("srv_close", udp_close(srv))
+        }
+    }
+    // Receive timeout on a socket nothing is sent to.
+    probe udp_socket() {
+        diverge Result.Err(e) -> beam f"udp_sock2 err {e.kind}"
+        diverge Result.Ok(u2) -> {
+            show_b("u2_timeout_set", udp_set_timeout(u2, 100))
+            probe udp_recv_from(u2, 64) {
+                diverge Result.Ok(pkt) -> beam "udp_timeout unexpected ok"
+                diverge Result.Err(e) -> beam f"udp_timeout err {e.kind} {io_error_kind_name(e.kind)}"
+            }
+            show_b("u2_close", udp_close(u2))
+        }
+    }
+    // Unresolvable destination (over-long label: rejected by the
+    // resolver itself, no DNS server involved).
+    probe udp_socket() {
+        diverge Result.Err(e) -> beam f"udp_sock3 err {e.kind}"
+        diverge Result.Ok(u3) -> {
+            atom badhost = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.invalid"
+            show_i("udp_bad_host", udp_send_to(u3, badhost, 9999, "x"))
+            show_b("u3_close", udp_close(u3))
+        }
+    }
+}

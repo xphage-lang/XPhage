@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// xphage_middle — IR Lowering v4.0.0
+// xphage_middle — IR Lowering
 // AST → X-Phage Intermediate Representation (XPIR)
 // AeonCoreX Lab
 // ============================================================

@@ -1,134 +1,539 @@
-// ============================================================
-// X-Phage Standard Library — Math Module v4.0.0
-// ~link "math"
-// ============================================================
+// math -- numerics for `int` (i64), `u64` and `float` (f64), written in XPhage
+//
+//     ~link "math"
+//
+// The elementary functions are libm, reached through `extern "C"` -- the same
+// C library every backend already links, so `sqrt` here is the platform's
+// correctly rounded sqrt, not a reimplementation. Everything else (integer
+// helpers, interpolation, bit operations, statistics, random numbers, the
+// Vec2/Vec3 helpers) is ordinary XPhage in this file. There is no C++ prelude
+// behind this module any more: the same source runs on every backend.
+//
+// Conventions
+//   * Failure is `Option` -- never 0 standing in for "no answer". The
+//     statistics functions return `Option<float>` and are `None` on an
+//     empty Vec, because a mean/min/max of nothing does not exist.
+//   * Random numbers carry EXPLICIT state (`forge Rng`). There is no hidden
+//     global generator: the old `rand()`/`rand_seed()` pair depended on
+//     module-level hidden state, could not be reproduced from a seed across
+//     backends, and is gone. Same seed -> same sequence, on every backend,
+//     forever: the algorithm is splitmix64 over a single u64 (see rng_*).
+//   * `stat_variance` / `stat_stddev` are POPULATION statistics (they
+//     divide by n, not n - 1).
+//   * vec2_normalize / vec3_normalize of the zero vector return the zero
+//     vector (documented convention, avoids NaN). vec3_refract returns the
+//     zero vector on total internal reflection.
+//   * gcd / lcm take the absolute value of their arguments first
+//     (gcd(0, 0) is 0, lcm with a 0 argument is 0), matching std::gcd/std::lcm.
+//
+// Not here, and why:
+//   * `mat4_*` and the old `Mat4` forge are REMOVED. Mat4 stored its 16
+//     floats as a newline-separated string -- a string-handle API, the thing
+//     this rewrite exists to eliminate -- and the honest replacement (a
+//     Vec<float> field inside a forge) cannot work yet: the LLVM backend
+//     does not support method calls on a forge field or Vec.set. Matrix
+//     support should come back as a package once it can be identical on
+//     every backend, not as declarations nothing implements.
+//   * The `INF` / `NAN` constants are REMOVED: the old module spelled them
+//     1e308 and 0.0, which are neither infinity nor NaN, and the `nan_check()`
+//     its header told you to use never existed.
+//   * The `*_list(csv: str)` statistics are REPLACED by the `stat_*`
+//     functions on `Vec<float>` below.
+//   * Names starting `mathx_` are private helpers.
 
-// ── Constants ─────────────────────────────────────────────────
+~link "core"
+
+// ============================================================ constants
+
 atom PI:  float = 3.14159265358979323846
 atom E:   float = 2.71828182845904523536
 atom TAU: float = 6.28318530717958647692
 atom PHI: float = 1.61803398874989484820   // golden ratio
-atom INF: float = 1e308
-atom NAN: float = 0.0                       // use nan_check() to test
 
-// ── Basic ─────────────────────────────────────────────────────
-pulse sqrt(x: float) -> float
-pulse cbrt(x: float) -> float
-pulse pow(base: float, exp: float) -> float
-pulse exp(x: float) -> float
-pulse exp2(x: float) -> float
-pulse log(x: float) -> float
-pulse log2(x: float) -> float
-pulse log10(x: float) -> float
-pulse abs(x: float) -> float
-pulse sign(x: float) -> float              // -1.0, 0.0, or 1.0
-pulse floor(x: float) -> float
-pulse ceil(x: float) -> float
-pulse round(x: float) -> float
-pulse trunc(x: float) -> float
-pulse fract(x: float) -> float             // fractional part
+// ============================================================ libm (extern "C")
 
-// ── Trig ──────────────────────────────────────────────────────
-pulse sin(x: float) -> float
-pulse cos(x: float) -> float
-pulse tan(x: float) -> float
-pulse asin(x: float) -> float
-pulse acos(x: float) -> float
-pulse atan(x: float) -> float
-pulse atan2(y: float, x: float) -> float
-pulse sinh(x: float) -> float
-pulse cosh(x: float) -> float
-pulse tanh(x: float) -> float
-pulse to_rad(deg: float) -> float          // degrees → radians
-pulse to_deg(rad: float) -> float          // radians → degrees
+extern "C" {
+    pulse sqrt(x: float) -> float
+    pulse cbrt(x: float) -> float
+    pulse pow(base: float, exp: float) -> float
+    pulse exp(x: float) -> float
+    pulse exp2(x: float) -> float
+    pulse log(x: float) -> float
+    pulse log2(x: float) -> float
+    pulse log10(x: float) -> float
+    pulse fabs(x: float) -> float
+    pulse floor(x: float) -> float
+    pulse ceil(x: float) -> float
+    pulse round(x: float) -> float
+    pulse trunc(x: float) -> float
+    pulse sin(x: float) -> float
+    pulse cos(x: float) -> float
+    pulse tan(x: float) -> float
+    pulse asin(x: float) -> float
+    pulse acos(x: float) -> float
+    pulse atan(x: float) -> float
+    pulse atan2(y: float, x: float) -> float
+    pulse sinh(x: float) -> float
+    pulse cosh(x: float) -> float
+    pulse tanh(x: float) -> float
+}
 
-// ── Integer math ──────────────────────────────────────────────
-pulse min(a: int, b: int) -> int
-pulse max(a: int, b: int) -> int
-pulse clamp(v: int, lo: int, hi: int) -> int
-pulse minf(a: float, b: float) -> float
-pulse maxf(a: float, b: float) -> float
-pulse clampf(v: float, lo: float, hi: float) -> float
-pulse gcd(a: int, b: int) -> int
-pulse lcm(a: int, b: int) -> int
+// ============================================================ float helpers
 
-// ── Interpolation ─────────────────────────────────────────────
-pulse lerp(a: float, b: float, t: float) -> float
-pulse lerp_clamp(a: float, b: float, t: float) -> float
-pulse smoothstep(edge0: float, edge1: float, x: float) -> float
-pulse smootherstep(edge0: float, edge1: float, x: float) -> float
-pulse map_range(v: float, in_lo: float, in_hi: float, out_lo: float, out_hi: float) -> float
-pulse bezier3(p0: float, p1: float, p2: float, t: float) -> float
-pulse bezier4(p0: float, p1: float, p2: float, p3: float, t: float) -> float
+// Absolute value (libm fabs, under the name the book uses).
+pulse abs(x: float) -> float {
+    return fabs(x)
+}
 
-// ── Random ────────────────────────────────────────────────────
-pulse rand() -> float                      // 0.0 .. 1.0
-pulse rand_int(lo: int, hi: int) -> int    // inclusive range
-pulse rand_float(lo: float, hi: float) -> float
-pulse rand_bool() -> bool
-pulse rand_gaussian(mean: float, std: float) -> float
-pulse rand_seed(seed: int) -> void
+// -1.0, 0.0, or 1.0.
+pulse sign(x: float) -> float {
+    if x > 0.0 { return 1.0 }
+    if x < 0.0 { return -1.0 }
+    return 0.0
+}
 
-// ── Statistics ────────────────────────────────────────────────
-// Takes comma-separated number strings until generics land (Phase 6)
-pulse mean_list(csv: str) -> float
-pulse median_list(csv: str) -> float
-pulse stddev_list(csv: str) -> float
-pulse variance_list(csv: str) -> float
-pulse sum_list(csv: str) -> float
-pulse min_list(csv: str) -> float
-pulse max_list(csv: str) -> float
+// Fractional part: x - trunc(x). Keeps the sign of x, like the C library.
+pulse fract(x: float) -> float {
+    return x - trunc(x)
+}
 
-// ── 2D / 3D Vector math ───────────────────────────────────────
+pulse to_rad(deg: float) -> float {
+    return deg * (PI / 180.0)
+}
+
+pulse to_deg(rad: float) -> float {
+    return rad * (180.0 / PI)
+}
+
+// ============================================================ min / max / clamp
+
+pulse min(a: int, b: int) -> int {
+    if a < b { return a }
+    return b
+}
+
+pulse max(a: int, b: int) -> int {
+    if a > b { return a }
+    return b
+}
+
+pulse clamp(v: int, lo: int, hi: int) -> int {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+pulse minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+pulse maxf(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+pulse clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+// ============================================================ integer math
+
+pulse mathx_iabs(n: int) -> int {
+    if n < 0 { return -n }
+    return n
+}
+
+pulse gcd(a: int, b: int) -> int {
+    shadow x = mathx_iabs(a)
+    shadow y = mathx_iabs(b)
+    while y != 0 {
+        shadow t = x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+pulse lcm(a: int, b: int) -> int {
+    if a == 0 || b == 0 { return 0 }
+    return mathx_iabs(a / gcd(a, b) * b)
+}
+
+// ============================================================ interpolation
+
+pulse lerp(a: float, b: float, t: float) -> float {
+    return a + (b - a) * t
+}
+
+pulse lerp_clamp(a: float, b: float, t: float) -> float {
+    return lerp(a, b, clampf(t, 0.0, 1.0))
+}
+
+pulse smoothstep(edge0: float, edge1: float, x: float) -> float {
+    atom t = clampf((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+pulse smootherstep(edge0: float, edge1: float, x: float) -> float {
+    atom t = clampf((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+pulse map_range(v: float, in_lo: float, in_hi: float, out_lo: float, out_hi: float) -> float {
+    return out_lo + (v - in_lo) * (out_hi - out_lo) / (in_hi - in_lo)
+}
+
+// Quadratic Bezier (3 control points).
+pulse bezier3(p0: float, p1: float, p2: float, t: float) -> float {
+    atom u = 1.0 - t
+    return u * u * p0 + 2.0 * u * t * p1 + t * t * p2
+}
+
+// Cubic Bezier (4 control points).
+pulse bezier4(p0: float, p1: float, p2: float, p3: float, t: float) -> float {
+    atom u = 1.0 - t
+    return u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+}
+
+// ============================================================ random (explicit state)
+
+// The generator state. Create one with rng_new(seed); every draw takes it
+// as `mut_ref`, so a sequence is a pure function of the seed -- two Rngs
+// with the same seed produce the same stream, on every backend.
+forge Rng { state: u64 }
+
+pulse rng_new(seed: u64) -> Rng {
+    return spawn Rng { state: seed }
+}
+
+// splitmix64: advance the state by the golden-ratio increment, then mix.
+// All arithmetic is u64 wrapping; >> is a logical shift on u64.
+pulse rng_next_u64(r: mut_ref Rng) -> u64 {
+    r.state = r.state + 11400714819323198485u64
+    shadow z = r.state
+    z = (z ^ (z >> 30u64)) * 13787848793156543929u64
+    z = (z ^ (z >> 27u64)) * 10723151780598845931u64
+    return z ^ (z >> 31u64)
+}
+
+// Uniform in [0.0, 1.0): the top 53 bits of a draw, scaled by 2^-53.
+pulse rng_float(r: mut_ref Rng) -> float {
+    atom z = rng_next_u64(r)
+    return cast(z >> 11u64, float) * (1.0 / 9007199254740992.0)
+}
+
+// Uniform in [lo, hi], inclusive and unbiased (rejection sampling: draws
+// below (2^64 mod range) are redrawn, so every value in the range is
+// equally likely). Panics when lo > hi. The range hi - lo + 1 must fit in
+// a u64, which any two ints whose difference fits in an int satisfy.
+pulse rng_int(r: mut_ref Rng, lo: int, hi: int) -> int {
+    if lo > hi { panic("rng_int: lo > hi") }
+    atom range_u: u64 = cast(hi - lo, u64) + 1u64
+    atom threshold: u64 = (0u64 - range_u) % range_u
+    while true {
+        atom x = rng_next_u64(r)
+        if x >= threshold { return lo + cast(x % range_u, int) }
+    }
+    return lo   // unreachable; the loop only exits via the return above
+}
+
+pulse rng_bool(r: mut_ref Rng) -> bool {
+    return (rng_next_u64(r) >> 63u64) == 1u64
+}
+
+// Uniform in [lo, hi).
+pulse rng_float_range(r: mut_ref Rng, lo: float, hi: float) -> float {
+    return lo + rng_float(r) * (hi - lo)
+}
+
+// Normal (Gaussian) with the given mean and standard deviation, via
+// Box-Muller on two successive draws. The second value of the pair is
+// discarded (no cached spare -- the state stays a single u64).
+pulse rng_gaussian(r: mut_ref Rng, mean: float, std: float) -> float {
+    shadow u1 = rng_float(r)
+    atom u2 = rng_float(r)
+    if u1 <= 0.0 { u1 = 1.0 / 9007199254740992.0 }   // log(0) is -inf; rng_float can return 0.0
+    atom mag = sqrt(-2.0 * log(u1))
+    return mean + std * mag * cos(TAU * u2)
+}
+
+// ============================================================ statistics (Vec<float>)
+
+pulse mathx_vsum(v: ref Vec<float>) -> float {
+    shadow s = 0.0
+    for i in 0..v.len() {
+        s = s + v.get(i)
+    }
+    return s
+}
+
+// The value that would sit at index k if v were sorted. O(n^2) reads --
+// Vec has no cross-backend `set`, so an in-place sort is not available;
+// ranking each element needs only `get`. Used by stat_median.
+pulse mathx_kth(v: ref Vec<float>, k: int) -> float {
+    for i in 0..v.len() {
+        atom x = v.get(i)
+        shadow rank = 0
+        for j in 0..v.len() {
+            if v.get(j) < x {
+                rank = rank + 1
+            } elif v.get(j) == x && j < i {
+                rank = rank + 1
+            }
+        }
+        if rank == k { return x }
+    }
+    return 0.0   // unreachable for 0 <= k < v.len()
+}
+
+pulse stat_sum(v: ref Vec<float>) -> Option<float> {
+    if v.len() == 0 { return Option.None }
+    return Option.Some(mathx_vsum(v))
+}
+
+pulse stat_mean(v: ref Vec<float>) -> Option<float> {
+    if v.len() == 0 { return Option.None }
+    return Option.Some(mathx_vsum(v) / cast(v.len(), float))
+}
+
+pulse stat_min(v: ref Vec<float>) -> Option<float> {
+    if v.len() == 0 { return Option.None }
+    shadow m = v.get(0)
+    for i in 1..v.len() {
+        if v.get(i) < m { m = v.get(i) }
+    }
+    return Option.Some(m)
+}
+
+pulse stat_max(v: ref Vec<float>) -> Option<float> {
+    if v.len() == 0 { return Option.None }
+    shadow m = v.get(0)
+    for i in 1..v.len() {
+        if v.get(i) > m { m = v.get(i) }
+    }
+    return Option.Some(m)
+}
+
+// Population variance of a non-empty Vec (callers check the length).
+pulse mathx_variance(v: ref Vec<float>) -> float {
+    atom mean = mathx_vsum(v) / cast(v.len(), float)
+    shadow acc = 0.0
+    for i in 0..v.len() {
+        atom d = v.get(i) - mean
+        acc = acc + d * d
+    }
+    return acc / cast(v.len(), float)
+}
+
+// Population variance: mean of squared deviations from the mean.
+pulse stat_variance(v: ref Vec<float>) -> Option<float> {
+    if v.len() == 0 { return Option.None }
+    return Option.Some(mathx_variance(v))
+}
+
+// Population standard deviation: sqrt(stat_variance(v)).
+pulse stat_stddev(v: ref Vec<float>) -> Option<float> {
+    if v.len() == 0 { return Option.None }
+    return Option.Some(sqrt(mathx_variance(v)))
+}
+
+pulse stat_median(v: ref Vec<float>) -> Option<float> {
+    atom n = v.len()
+    if n == 0 { return Option.None }
+    if n % 2 == 1 { return Option.Some(mathx_kth(v, n / 2)) }
+    return Option.Some((mathx_kth(v, n / 2 - 1) + mathx_kth(v, n / 2)) / 2.0)
+}
+
+// ============================================================ bit operations (int)
+
+// All of these work on the 64-bit pattern of n (cast to u64 first), so
+// negative inputs are well defined: bit_count(-1) is 64, and
+// bit_leading_zeros / bit_trailing_zeros of 0 are 64.
+
+pulse bit_count(n: int) -> int {
+    shadow x = cast(n, u64)
+    shadow c = 0
+    while x != 0u64 {
+        x = x & (x - 1u64)   // clear the lowest set bit
+        c = c + 1
+    }
+    return c
+}
+
+pulse bit_leading_zeros(n: int) -> int {
+    atom x = cast(n, u64)
+    if x == 0u64 { return 64 }
+    shadow c = 0
+    shadow bit: u64 = 9223372036854775808u64   // 1 << 63
+    while (x & bit) == 0u64 {
+        c = c + 1
+        bit = bit >> 1u64
+    }
+    return c
+}
+
+pulse bit_trailing_zeros(n: int) -> int {
+    atom x = cast(n, u64)
+    if x == 0u64 { return 64 }
+    shadow c = 0
+    shadow bit: u64 = 1u64
+    while (x & bit) == 0u64 {
+        c = c + 1
+        bit = bit << 1u64
+    }
+    return c
+}
+
+pulse bit_reverse(n: int) -> int {
+    shadow x = cast(n, u64)
+    shadow r: u64 = 0u64
+    shadow i = 0
+    while i < 64 {
+        r = (r << 1u64) | (x & 1u64)
+        x = x >> 1u64
+        i = i + 1
+    }
+    return cast(r, int)
+}
+
+pulse is_power_of_two(n: int) -> bool {
+    return n > 0 && (n & (n - 1)) == 0
+}
+
+// Smallest power of two >= n; 1 for n <= 1. (For n > 2^62 the doubling
+// would overflow int -- the same limit the old C++ version had, except
+// that one looped forever; do not call it there.)
+pulse next_power_of_two(n: int) -> int {
+    if n <= 1 { return 1 }
+    shadow p = 1
+    while p < n {
+        p = p << 1
+    }
+    return p
+}
+
+// ============================================================ 2D vectors
+
 forge Vec2 { x: float = 0.0   y: float = 0.0 }
+
+pulse vec2_add(a: Vec2, b: Vec2) -> Vec2 {
+    return spawn Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+pulse vec2_sub(a: Vec2, b: Vec2) -> Vec2 {
+    return spawn Vec2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+pulse vec2_scale(v: Vec2, s: float) -> Vec2 {
+    return spawn Vec2 { x: v.x * s, y: v.y * s }
+}
+
+pulse vec2_dot(a: Vec2, b: Vec2) -> float {
+    return a.x * b.x + a.y * b.y
+}
+
+pulse vec2_length_sq(v: Vec2) -> float {
+    return vec2_dot(v, v)
+}
+
+pulse vec2_length(v: Vec2) -> float {
+    return sqrt(vec2_length_sq(v))
+}
+
+pulse vec2_normalize(v: Vec2) -> Vec2 {
+    atom len = vec2_length(v)
+    if len == 0.0 { return spawn Vec2 { x: 0.0, y: 0.0 } }
+    return spawn Vec2 { x: v.x / len, y: v.y / len }
+}
+
+pulse vec2_lerp(a: Vec2, b: Vec2, t: float) -> Vec2 {
+    return spawn Vec2 { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t) }
+}
+
+pulse vec2_distance(a: Vec2, b: Vec2) -> float {
+    return vec2_length(vec2_sub(a, b))
+}
+
+// The perpendicular vector (-y, x): v rotated 90 degrees counter-clockwise.
+pulse vec2_perp(v: Vec2) -> Vec2 {
+    return spawn Vec2 { x: 0.0 - v.y, y: v.x }
+}
+
+pulse vec2_angle(v: Vec2) -> float {
+    return atan2(v.y, v.x)
+}
+
+// ============================================================ 3D vectors
+
 forge Vec3 { x: float = 0.0   y: float = 0.0   z: float = 0.0 }
 forge Vec4 { x: float = 0.0   y: float = 0.0   z: float = 0.0   w: float = 0.0 }
 
-pulse vec2_add(a: Vec2, b: Vec2) -> Vec2
-pulse vec2_sub(a: Vec2, b: Vec2) -> Vec2
-pulse vec2_scale(v: Vec2, s: float) -> Vec2
-pulse vec2_dot(a: Vec2, b: Vec2) -> float
-pulse vec2_length(v: Vec2) -> float
-pulse vec2_length_sq(v: Vec2) -> float
-pulse vec2_normalize(v: Vec2) -> Vec2
-pulse vec2_lerp(a: Vec2, b: Vec2, t: float) -> Vec2
-pulse vec2_distance(a: Vec2, b: Vec2) -> float
-pulse vec2_perp(v: Vec2) -> Vec2
-pulse vec2_angle(v: Vec2) -> float
+pulse vec3_add(a: Vec3, b: Vec3) -> Vec3 {
+    return spawn Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
 
-pulse vec3_add(a: Vec3, b: Vec3) -> Vec3
-pulse vec3_sub(a: Vec3, b: Vec3) -> Vec3
-pulse vec3_scale(v: Vec3, s: float) -> Vec3
-pulse vec3_dot(a: Vec3, b: Vec3) -> float
-pulse vec3_cross(a: Vec3, b: Vec3) -> Vec3
-pulse vec3_length(v: Vec3) -> float
-pulse vec3_normalize(v: Vec3) -> Vec3
-pulse vec3_lerp(a: Vec3, b: Vec3, t: float) -> Vec3
-pulse vec3_distance(a: Vec3, b: Vec3) -> float
-pulse vec3_reflect(v: Vec3, normal: Vec3) -> Vec3
-pulse vec3_refract(v: Vec3, normal: Vec3, eta: float) -> Vec3
+pulse vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    return spawn Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
 
-// ── 4×4 Matrix (3D transforms, AI compute) ───────────────────
-forge Mat4 { data: str = "" }             // 16 floats, newline-separated
+pulse vec3_scale(v: Vec3, s: float) -> Vec3 {
+    return spawn Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
 
-pulse mat4_identity() -> Mat4
-pulse mat4_multiply(a: Mat4, b: Mat4) -> Mat4
-pulse mat4_translate(m: Mat4, t: Vec3) -> Mat4
-pulse mat4_rotate_x(m: Mat4, angle: float) -> Mat4
-pulse mat4_rotate_y(m: Mat4, angle: float) -> Mat4
-pulse mat4_rotate_z(m: Mat4, angle: float) -> Mat4
-pulse mat4_scale(m: Mat4, s: Vec3) -> Mat4
-pulse mat4_perspective(fov: float, aspect: float, near: float, far: float) -> Mat4
-pulse mat4_orthographic(left: float, right: float, bottom: float, top: float, near: float, far: float) -> Mat4
-pulse mat4_look_at(eye: Vec3, center: Vec3, up: Vec3) -> Mat4
-pulse mat4_inverse(m: Mat4) -> Mat4
-pulse mat4_transpose(m: Mat4) -> Mat4
-pulse mat4_transform_vec3(m: Mat4, v: Vec3) -> Vec3
+pulse vec3_dot(a: Vec3, b: Vec3) -> float {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
 
-// ── Bitwise integer helpers ───────────────────────────────────
-pulse bit_count(n: int) -> int            // popcount
-pulse bit_leading_zeros(n: int) -> int
-pulse bit_trailing_zeros(n: int) -> int
-pulse bit_reverse(n: int) -> int
-pulse is_power_of_two(n: int) -> bool
-pulse next_power_of_two(n: int) -> int
+pulse vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    return spawn Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+pulse vec3_length(v: Vec3) -> float {
+    return sqrt(vec3_dot(v, v))
+}
+
+pulse vec3_normalize(v: Vec3) -> Vec3 {
+    atom len = vec3_length(v)
+    if len == 0.0 { return spawn Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    return spawn Vec3 { x: v.x / len, y: v.y / len, z: v.z / len }
+}
+
+pulse vec3_lerp(a: Vec3, b: Vec3, t: float) -> Vec3 {
+    return spawn Vec3 { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t), z: lerp(a.z, b.z, t) }
+}
+
+pulse vec3_distance(a: Vec3, b: Vec3) -> float {
+    return vec3_length(vec3_sub(a, b))
+}
+
+// Reflect v off a surface with (unit) normal n: v - 2 * (v . n) * n.
+pulse vec3_reflect(v: Vec3, normal: Vec3) -> Vec3 {
+    atom d = 2.0 * vec3_dot(v, normal)
+    return spawn Vec3 {
+        x: v.x - d * normal.x,
+        y: v.y - d * normal.y,
+        z: v.z - d * normal.z
+    }
+}
+
+// Refract v through a surface with (unit) normal n and relative index
+// eta = n1 / n2 (GLSL refract). Returns the zero vector when the ray is
+// totally internally reflected.
+pulse vec3_refract(v: Vec3, normal: Vec3, eta: float) -> Vec3 {
+    atom cos_theta = vec3_dot(v, normal)
+    atom k = 1.0 - eta * eta * (1.0 - cos_theta * cos_theta)
+    if k < 0.0 { return spawn Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    atom f = eta * cos_theta + sqrt(k)
+    return spawn Vec3 {
+        x: eta * v.x - f * normal.x,
+        y: eta * v.y - f * normal.y,
+        z: eta * v.z - f * normal.z
+    }
+}

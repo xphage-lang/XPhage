@@ -1,10 +1,13 @@
 # ============================================================
-# X-Phage Compiler v4.0.0 — CMakeLists.txt
-# Phase 1-3: C++17 Transpiler  |  Phase 4: LLVM Native
-# AeonCoreX Lab
+# X-Phage Compiler — CMakeLists.txt
+# Backends: C++17 transpiler, XIL, LLVM native (optional)
 # ============================================================
 cmake_minimum_required(VERSION 3.18)
-project(X-Phage VERSION 4.0.0 LANGUAGES C CXX)
+# The product version has a single source of truth: the VERSION
+# file at the repository root (mirrored in include/xphage/version.hpp).
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" XPHAGE_VERSION)
+string(STRIP "${XPHAGE_VERSION}" XPHAGE_VERSION)
+project(X-Phage VERSION ${XPHAGE_VERSION} LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD   11)
 set(CMAKE_CXX_STANDARD 17)
@@ -35,9 +38,12 @@ endif()
 include_directories(
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/xprt
+    ${CMAKE_SOURCE_DIR}/compiler/xphage_ast/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_lexer/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_parse/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_middle/include
+    ${CMAKE_SOURCE_DIR}/compiler/xphage_sema/include
+    ${CMAKE_SOURCE_DIR}/compiler/xphage_generics/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_transpiler/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_llvm/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_interface/include
@@ -62,6 +68,28 @@ add_library(xphage_runtime STATIC
     src/runtime/memory.cpp
 )
 target_include_directories(xphage_runtime PUBLIC ${CMAKE_SOURCE_DIR}/include)
+
+add_library(xphage_ast STATIC
+    compiler/xphage_ast/src/ast.cpp)
+target_include_directories(xphage_ast PUBLIC
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/compiler/xphage_ast/include)
+
+add_library(xphage_sema STATIC
+    compiler/xphage_sema/src/diagnostic.cpp
+    compiler/xphage_sema/src/numeric_types.cpp
+    compiler/xphage_sema/src/semantic_analyzer.cpp
+    compiler/xphage_sema/src/symbol_table.cpp
+    compiler/xphage_sema/src/trait_expand.cpp)
+target_include_directories(xphage_sema PUBLIC
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/compiler/xphage_sema/include)
+
+add_library(xphage_generics STATIC
+    compiler/xphage_generics/src/monomorphize.cpp)
+target_include_directories(xphage_generics PUBLIC
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/compiler/xphage_generics/include)
 
 add_library(xphage_lexer STATIC
     compiler/xphage_lexer/src/lexer.cpp)
@@ -96,8 +124,10 @@ target_include_directories(xphage_linker PUBLIC
     ${CMAKE_SOURCE_DIR}/compiler/xphage_linker/include)
 target_link_libraries(xphage_linker PRIVATE xphage_runtime)
 
-# ── LLVM Backend (Phase 4, optional) ─────────────────────────
-option(ENABLE_LLVM "Enable LLVM native backend (Phase 4)" OFF)
+# ── LLVM Backend (optional) ──────────────────────────────────
+# Backend verified on LLVM 18.1.3 and 23.1.7; version guards in
+# llvm_backend.cpp cover LLVM 16-23. CI/release still pin 18.1.x.
+option(ENABLE_LLVM "Enable LLVM native backend (LLVM 16-23, verified 18.1.3 + 23.1.7)" OFF)
 
 add_library(xphage_codegen_llvm STATIC
     compiler/xphage_codegen_llvm/src/llvm_backend.cpp)
@@ -106,8 +136,40 @@ target_include_directories(xphage_codegen_llvm PUBLIC
     ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_llvm/include)
 
 if(ENABLE_LLVM)
+    # LLVM >= 23's CMake exports reference zstd::libzstd_static
+    # and LibXml2::LibXml2Static in LLVMSupport's link interface.
+    # On systems without the zstd/libxml2 CMake dev packages
+    # (only the runtime .so), find_package(LLVM) then fails at
+    # generate time. Provide imported-target shims pointing at
+    # the system libraries when the real packages are absent.
+    find_package(zstd QUIET)
+    if(NOT TARGET zstd::libzstd_static)
+        find_library(XPHAGE_ZSTD_LIB NAMES zstd libzstd.so.1)
+        if(XPHAGE_ZSTD_LIB)
+            add_library(zstd::libzstd_static UNKNOWN IMPORTED)
+            set_target_properties(zstd::libzstd_static PROPERTIES
+                IMPORTED_LOCATION "${XPHAGE_ZSTD_LIB}")
+        endif()
+    endif()
+    find_package(LibXml2 QUIET)
+    if(NOT TARGET LibXml2::LibXml2Static)
+        find_library(XPHAGE_XML2_LIB NAMES xml2 libxml2.so.2)
+        if(XPHAGE_XML2_LIB)
+            add_library(LibXml2::LibXml2Static UNKNOWN IMPORTED)
+            set_target_properties(LibXml2::LibXml2Static PROPERTIES
+                IMPORTED_LOCATION "${XPHAGE_XML2_LIB}")
+        endif()
+    endif()
     find_package(LLVM REQUIRED CONFIG)
     message(STATUS "LLVM ${LLVM_PACKAGE_VERSION} found at ${LLVM_DIR}")
+    if(LLVM_PACKAGE_VERSION VERSION_LESS 16 OR
+       LLVM_PACKAGE_VERSION VERSION_GREATER_EQUAL 24)
+        message(FATAL_ERROR
+            "XPhage LLVM backend supports LLVM 16-23 (verified on "
+            "18.1.3 and 23.1.7); found LLVM ${LLVM_PACKAGE_VERSION} "
+            "at ${LLVM_DIR}. Point LLVM_DIR at a supported LLVM's "
+            "lib/cmake/llvm, or build without -DENABLE_LLVM=ON.")
+    endif()
     include_directories(${LLVM_INCLUDE_DIRS})
     add_definitions(${LLVM_DEFINITIONS} -DENABLE_LLVM)
 
@@ -117,10 +179,41 @@ if(ENABLE_LLVM)
         string(REPLACE "-fno-rtti"       "" LLVM_DEFINITIONS "${LLVM_DEFINITIONS}")
     endif()
 
-    llvm_map_components_to_libnames(LLVM_LIBS
-        core support irreader passes analysis nativecodegen
-        native x86codegen aarch64codegen webassembly
-        linker lto)
+    # The backend calls InitializeAllTargets/AsmParsers/
+    # AsmPrinters, which reference every target's init
+    # functions, so link all LLVM component libraries (as the
+    # Makefile does with libLLVM*.a). A subset component list
+    # leaves undefined references (e.g.
+    # LLVMInitializeXCoreAsmPrinter), the old list named a
+    # non-existent "webassembly" component, and the "all"
+    # component maps to nothing on LLVM 23.
+    file(GLOB LLVM_LIBS
+        "${LLVM_LIBRARY_DIRS}/libLLVM*.a"
+        "${LLVM_LIBRARY_DIRS}/LLVM*.lib")
+    if(NOT LLVM_LIBS)
+        message(FATAL_ERROR
+            "No LLVM component libraries found in "
+            "${LLVM_LIBRARY_DIRS}")
+    endif()
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT APPLE)
+        # Static LLVM libs have circular dependencies.
+        set(LLVM_LIBS -Wl,--start-group ${LLVM_LIBS} -Wl,--end-group)
+    endif()
+    # System libraries LLVM itself depends on (the imported
+    # targets used to carry these; globbing the archives does
+    # not). Link whichever exist on this system.
+    foreach(_xphage_syslib z zstd xml2 tinfo ffi)
+        find_library(XPHAGE_SYS_${_xphage_syslib}
+            NAMES ${_xphage_syslib}
+                  lib${_xphage_syslib}.so.1 lib${_xphage_syslib}.so.2
+                  lib${_xphage_syslib}.so.5 lib${_xphage_syslib}.so.6)
+        if(XPHAGE_SYS_${_xphage_syslib})
+            list(APPEND LLVM_LIBS ${XPHAGE_SYS_${_xphage_syslib}})
+        endif()
+    endforeach()
+    if(UNIX)
+        list(APPEND LLVM_LIBS pthread m ${CMAKE_DL_LIBS})
+    endif()
 
     target_link_libraries(xphage_codegen_llvm PUBLIC ${LLVM_LIBS})
     target_compile_definitions(xphage_codegen_llvm PUBLIC ENABLE_LLVM)
@@ -128,7 +221,8 @@ endif()
 
 # ── Interface (pipeline driver) ───────────────────────────────
 add_library(xphage_interface STATIC
-    compiler/xphage_interface/src/interface.cpp)
+    compiler/xphage_interface/src/interface.cpp
+    compiler/xphage_interface/src/section_detector.cpp)
 target_include_directories(xphage_interface PUBLIC
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_interface/include
@@ -139,7 +233,8 @@ target_include_directories(xphage_interface PUBLIC
     ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_llvm/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_linker/include)
 target_link_libraries(xphage_interface PRIVATE
-    xphage_lexer xphage_parse xphage_middle
+    xphage_ast xphage_lexer xphage_parse xphage_middle
+    xphage_sema xphage_generics
     xphage_codegen_transpiler xphage_codegen_llvm
     xphage_runtime xphage_linker xprt ${PLATFORM_LIBS})
 
@@ -153,11 +248,17 @@ target_link_libraries(xphage PRIVATE
     xphage_interface xphage_runtime xphage_linker xprt ${PLATFORM_LIBS})
 
 # ── Install ───────────────────────────────────────────────────
+# Self-contained release tree (the tarball layout): the binary
+# finds library/ and xprt/ relative to its own path (bin/../)
+# when XPHAGE_HOME is unset, so these must stay siblings of bin/.
+#   bin/xphage(.exe)  library/  xprt/{libxprt.a|xprt.lib,xprt.h}
+#   include/  LICENSE  README.md  VERSION
 install(TARGETS xphage      DESTINATION bin)
-install(TARGETS xprt        DESTINATION lib)
-install(DIRECTORY library/  DESTINATION share/xphage/library)
+install(TARGETS xprt        DESTINATION xprt)
+install(DIRECTORY library/  DESTINATION library)
 install(DIRECTORY include/  DESTINATION include)
-install(FILES xprt/xprt.h   DESTINATION include/xprt)
+install(FILES xprt/xprt.h   DESTINATION xprt)
+install(FILES LICENSE README.md VERSION DESTINATION .)
 
 # ── Tests ────────────────────────────────────────────────────
 enable_testing()
@@ -168,7 +269,7 @@ endif()
 # ── Summary ──────────────────────────────────────────────────
 message(STATUS "")
 message(STATUS "  ╔═══════════════════════════════════════╗")
-message(STATUS "  ║  X-Phage Compiler v4.0.0              ║")
+message(STATUS "  ║  X-Phage Compiler v${XPHAGE_VERSION}              ║")
 message(STATUS "  ║  Build  : ${CMAKE_BUILD_TYPE}                     ")
 message(STATUS "  ║  LLVM   : ${ENABLE_LLVM}                    ")
 message(STATUS "  ║  xprt   : ON (always built)           ║")

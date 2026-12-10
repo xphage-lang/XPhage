@@ -1,0 +1,25 @@
+platform_nonempty true arch_nonempty true
+is64 true cpus true pid true ppid true
+hostname_nonempty true
+username_nonempty true
+os_name_nonempty true
+cpu_model_nonempty true
+ram_positive true
+free_nonneg true
+uptime_positive true
+date_len 10 time_len 8 datetime_len 19
+ns_ms_close true
+env_unset none
+env_set ok true
+env_now_set some
+env_value [golden-value]
+env_has true
+env_badkey err 7 invalid_input
+cwd_is_abs true cwd_self_norm true
+home_is_abs true
+config_suffix true
+tempdir_is_abs true
+exec_exit3 3 exec_true 0
+detach_ok true
+chdir_bad err 1 not_found
+slept

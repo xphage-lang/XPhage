@@ -1,5 +1,5 @@
 // ============================================================
-// X-Phage LLVM Backend Integration Tests v4.0.0
+// X-Phage LLVM Backend Integration Tests
 // Only meaningful when compiled with -DENABLE_LLVM=ON
 // AeonCoreX Lab
 // ============================================================
@@ -8,6 +8,8 @@
 #include "parser.hpp"
 #include "codegen_llvm.hpp"
 #include <cassert>
+#include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <fstream>
 #include <cstdlib>

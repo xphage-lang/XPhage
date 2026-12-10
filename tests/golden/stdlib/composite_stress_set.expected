@@ -1,0 +1,4 @@
+len 1000
+adddup false has true
+dot1 true dot2 false len 1001
+rm 1 has false len 1000

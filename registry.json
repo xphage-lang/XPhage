@@ -1,6 +1,6 @@
 {
   "registry": "AeonCoreX-Lab/X-Phage",
-  "version": "v3.1",
+  "version": "v0.1.0",
   "modules": {
     "fusion": {
       "type": "ui_engine",

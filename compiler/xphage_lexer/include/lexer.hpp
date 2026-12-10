@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// xphage_lexer — Tokenisation module v4.0.0
+// xphage_lexer — Tokenisation module
 // ============================================================
 #include "xphage/ast.hpp"
 #include <string>
@@ -36,6 +36,9 @@ private:
     void   skip_ws_and_comments();
     Token  make(TokenType k, std::string text) const;
     Token  lex_string();
+    Token  lex_char();
+    // After a backslash: one escape sequence -> a code point. false = unknown escape.
+    bool   lex_escape(uint32_t& cp);
     Token  lex_fstring();
     Token  lex_number();
     Token  lex_word();

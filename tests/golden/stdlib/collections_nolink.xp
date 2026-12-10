@@ -1,0 +1,5 @@
+pulse main() {
+    atom m: Map<str, int> = spawn Map<str, int> { }
+    m.set("a", 1)
+    beam map_len(m)
+}

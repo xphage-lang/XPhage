@@ -1,5 +1,5 @@
 // ============================================================
-// xphage-lsp — Language Server Protocol v3.5.0
+// xphage-lsp — Language Server Protocol
 // JSON-RPC 2.0 over stdio — VS Code / Neovim / Zed compatible
 //
 // Implements:
@@ -227,7 +227,7 @@ int main() {
                 "},"
                 "\"serverInfo\":{"
                 "  \"name\":\"xphage-lsp\","
-                "  \"version\":\"3.5.0\""
+                "  \"version\":\"0.1.0\""
                 "}}");
         }
         // ── initialized ───────────────────────────────────────

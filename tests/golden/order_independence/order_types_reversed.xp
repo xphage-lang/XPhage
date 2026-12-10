@@ -1,0 +1,17 @@
+forge Outer { inner: Inner  name: str }
+forge Inner { code: int  ratio: float  flag: bool }
+forge WithLvl { lvl: Level  name: str }
+enum Level { Low  High }
+pulse make() -> Outer {
+    return spawn Outer { inner: spawn Inner { code: 5, ratio: 2.5, flag: true }, name: "deep" }
+}
+pulse main() {
+    atom r = make()
+    beam f"{r.name} {r.inner.code} {r.inner.ratio} {r.inner.flag}"
+    atom w = spawn WithLvl { lvl: Level.High, name: "w" }
+    beam w.name
+    probe w.lvl {
+        diverge Level.Low -> { beam "low" }
+        diverge Level.High -> { beam "high" }
+    }
+}

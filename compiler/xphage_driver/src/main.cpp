@@ -1,11 +1,12 @@
 // ============================================================
-// xphage_driver v4.1.0 — Smart Multi-Format Compiler
+// xphage_driver — Smart Multi-Format Compiler
 // Handles: .xp / .xp0 / .xh / .xui / mixed
 // AeonCoreX Lab
 // ============================================================
 #include "../../xphage_interface/include/interface.hpp"
 #include "../../xphage_linker/include/linker.hpp"
 #include "../../xphage_codegen_llvm/include/codegen_llvm.hpp"
+#include "xphage/version.hpp"
 #include <iostream>
 #include <vector>
 #include <string>
@@ -17,7 +18,7 @@ using namespace xphage::interface;
 
 static void print_version() {
     std::cout
-        << "\033[1;36mX-Phage Language v4.1.0\033[0m\n"
+        << "\033[1;36mX-Phage Language v" << xphage::VERSION << "\033[0m\n"
         << "  Phases 1-4 + Single-file .xp + Smart Tri-Modular\n"
         << "  LLVM: "
         << (xphage::codegen_llvm::is_available()

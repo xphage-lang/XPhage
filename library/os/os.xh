@@ -1,108 +1,513 @@
-// ============================================================
-// X-Phage Standard Library — OS Module v4.0.0
-// ~link "os"     (links -lpthread)
-// ============================================================
+// os -- process, environment, time and platform, written in XPhage
+//
+//     ~link "os"
+//
+// Fallible calls return `Result<_, IoError>` (the error type lives in
+// `io`, which this module links); lookups that can simply be absent
+// return `Option`. Nothing here returns "" or -1 to mean "failed"
+// (the pre-rewrite module was a declaration list with no
+// implementation behind any of it).
+//
+// The only native code is a small set of `extern "C"` primitives in
+// the xprt runtime (xprt_sys_* in xprt/xprt.c), plus the fs/sys
+// primitives declared by `io`. Everything else -- date arithmetic,
+// /proc parsing, os-release parsing -- is ordinary XPhage in this
+// file. The same source runs on every backend.
+//
+// Conventions
+//   * Dates and times are UTC. (The old xprt helpers formatted local
+//     time; a stdlib whose output depends on the host timezone cannot
+//     be value-tested, and no timezone database exists in the
+//     language yet. Local time can be built from os_time_ms() plus a
+//     known offset.)
+//   * `os_date` is "YYYY-MM-DD", `os_time` is "HH:MM:SS",
+//     `os_datetime` is "YYYY-MM-DD HH:MM:SS" -- all UTC, all derived
+//     from os_time_ms() by the civil-date arithmetic below, which is
+//     exact for the full int64 millisecond range.
+//   * Program arguments (os_argc / os_arg / os_args) follow the C
+//     convention: index 0 is the program name as invoked, and
+//     os_argc() counts it, so user arguments start at index 1.
+//     The generated entry point captures argc/argv into the xprt
+//     runtime before any user code runs, on every backend.
+//   * os_name / os_cpu_model / os_total_ram_mb / os_free_ram_mb /
+//     os_uptime_ms read the Linux /proc and /etc/os-release files
+//     (through `io`). On a platform without them: os_name falls back
+//     to os_platform(), the rest return Err(other) saying which file
+//     was needed. Identical on every backend on the same machine.
+//
+// Not here, and why (all were declared-only before; none is declared
+// now):
+//   * Threads (thread_*), Mutex, atomic_* -- REMOVED. They need
+//     first-class function values (spawn takes a callable) and a
+//     thread runtime; the language has neither yet.
+//   * signal_* and the SIG_* constants -- REMOVED. Handlers are
+//     function values; see above.
+//   * term_* and the COLOR_* constants -- REMOVED. Terminal control
+//     was presentation sugar over escape strings with no terminal
+//     model behind it; programs can print the escapes themselves.
+//   * env_get / env_set / env_has used to be declared in `io`; they
+//     live here now as os_env_get / os_env_set / os_env_has.
 
-// ── Platform detection ────────────────────────────────────────
-pulse os_platform() -> str   // "linux" | "macos" | "windows" | "android" | "ios" | "web"
-pulse os_arch() -> str       // "x86_64" | "arm64" | "wasm32" | "riscv64"
-pulse os_name() -> str       // "Ubuntu 22.04" / "macOS 14.2" etc.
-pulse os_hostname() -> str
-pulse os_username() -> str
-pulse os_cpu_count() -> int
-pulse os_cpu_model() -> str
-pulse os_total_ram_mb() -> int
-pulse os_free_ram_mb() -> int
-pulse os_is_64bit() -> bool
+~link "core"
+~link "io"
+~link "string"
 
-// ── Time ──────────────────────────────────────────────────────
-pulse os_time_ms() -> int        // Unix timestamp milliseconds
-pulse os_time_ns() -> int        // Unix timestamp nanoseconds
-pulse os_uptime_ms() -> int      // system uptime ms
-pulse os_date() -> str           // "2026-06-08" (ISO 8601)
-pulse os_time() -> str           // "14:32:55"
-pulse os_datetime() -> str       // "2026-06-08 14:32:55"
-pulse os_timestamp_to_date(ms: int) -> str
-pulse os_date_to_timestamp(date: str) -> int
-pulse os_sleep(ms: int) -> void  // alias: chronos keyword
+// ============================================================ native primitives
+// Implementation detail, not public API. (The fs/result primitives --
+// xprt_fs_result, xprt_fs_errmsg, xprt_sys_cwd -- are declared by
+// `io` and used from there.)
 
-// ── CLI args ──────────────────────────────────────────────────
-pulse os_argc() -> int
-pulse os_arg(i: int) -> str
-pulse os_args() -> str           // newline-separated argv
-
-// ── Environment ───────────────────────────────────────────────
-pulse os_cwd() -> str            // current working directory
-pulse os_chdir(path: str) -> bool
-pulse os_home_dir() -> str
-pulse os_config_dir() -> str     // ~/.config or %APPDATA%
-pulse os_temp_dir() -> str
-
-// ── Processes ─────────────────────────────────────────────────
-pulse os_pid() -> int            // current process ID
-pulse os_ppid() -> int           // parent PID
-pulse os_exit(code: int) -> void
-pulse os_exec(cmd: str) -> int   // wait + return exit code
-pulse os_exec_detach(cmd: str) -> int  // fire and forget (returns PID)
-
-// ── Threads ───────────────────────────────────────────────────
-forge Thread {
-    id:      int  = 0
-    name:    str  = ""
-    running: bool = false
+extern "C" {
+    pulse xprt_sys_chdir(path: str) -> int
+    pulse xprt_sys_env_get(key: str) -> int
+    pulse xprt_sys_env_set(key: str, val: str) -> int
+    pulse xprt_sys_home_dir() -> str
+    pulse xprt_sys_platform() -> str
+    pulse xprt_sys_arch() -> str
+    pulse xprt_sys_is_64bit() -> int
+    pulse xprt_sys_hostname() -> int
+    pulse xprt_sys_username() -> int
+    pulse xprt_sys_cpu_count() -> int
+    pulse xprt_sys_time_ms() -> int
+    pulse xprt_sys_time_ns() -> int
+    pulse xprt_sys_pid() -> int
+    pulse xprt_sys_ppid() -> int
+    pulse xprt_arg_count() -> int
+    pulse xprt_arg_get(i: int) -> str
+    pulse xprt_sys_exec(cmd: str) -> int
+    pulse xprt_sys_exec_detach(cmd: str) -> int
+    pulse xprt_sys_exit(code: int) -> void
+    pulse xprt_chronos(ms: int) -> void
 }
-pulse thread_spawn(f: auto) -> Thread
-pulse thread_spawn_named(name: str, f: auto) -> Thread
-pulse thread_join(t: Thread) -> void
-pulse thread_detach(t: Thread) -> void
-pulse thread_id() -> int                 // current thread ID
-pulse thread_count() -> int              // active thread count
-pulse thread_sleep_ms(ms: int) -> void
-pulse thread_yield() -> void
 
-// ── Mutex ─────────────────────────────────────────────────────
-forge Mutex { _handle: int = 0 }
-pulse mutex_new() -> Mutex
-pulse mutex_lock(m: Mutex) -> void
-pulse mutex_try_lock(m: Mutex) -> bool
-pulse mutex_unlock(m: Mutex) -> void
-pulse mutex_destroy(m: Mutex) -> void
+// ============================================================ platform
 
-// ── Atomic operations ─────────────────────────────────────────
-pulse atomic_add(ptr: auto, val: int) -> int
-pulse atomic_sub(ptr: auto, val: int) -> int
-pulse atomic_load(ptr: auto) -> int
-pulse atomic_store(ptr: auto, val: int) -> void
-pulse atomic_compare_swap(ptr: auto, expected: int, desired: int) -> bool
+pulse os_platform() -> str {
+    return xprt_sys_platform()
+}
 
-// ── Signals ───────────────────────────────────────────────────
-atom SIG_INT:  int = 2
-atom SIG_TERM: int = 15
-atom SIG_HUP:  int = 1
-atom SIG_ALRM: int = 14
-pulse signal_handle(sig: int, handler: auto) -> void
-pulse signal_ignore(sig: int) -> void
-pulse signal_raise(sig: int) -> void
+pulse os_arch() -> str {
+    return xprt_sys_arch()
+}
 
-// ── ANSI Colors ───────────────────────────────────────────────
-atom COLOR_RESET:   str = "\033[0m"
-atom COLOR_BLACK:   str = "\033[30m"
-atom COLOR_RED:     str = "\033[31m"
-atom COLOR_GREEN:   str = "\033[32m"
-atom COLOR_YELLOW:  str = "\033[33m"
-atom COLOR_BLUE:    str = "\033[34m"
-atom COLOR_MAGENTA: str = "\033[35m"
-atom COLOR_CYAN:    str = "\033[36m"
-atom COLOR_WHITE:   str = "\033[37m"
-atom COLOR_BOLD:    str = "\033[1m"
-atom COLOR_DIM:     str = "\033[2m"
-atom COLOR_UNDER:   str = "\033[4m"
+pulse os_is_64bit() -> bool {
+    return xprt_sys_is_64bit() == 1
+}
 
-// ── Terminal ─────────────────────────────────────────────────
-pulse term_width() -> int
-pulse term_height() -> int
-pulse term_clear() -> void
-pulse term_move_cursor(row: int, col: int) -> void
-pulse term_hide_cursor() -> void
-pulse term_show_cursor() -> void
-pulse term_raw_mode(on: bool) -> void
+pulse os_hostname() -> Result<str, IoError> {
+    atom st = xprt_sys_hostname()
+    if st == 0 { return Result.Ok(xprt_fs_result()) }
+    return Result.Err(iox_fail(st, "hostname"))
+}
+
+pulse os_username() -> Result<str, IoError> {
+    atom st = xprt_sys_username()
+    if st == 0 { return Result.Ok(xprt_fs_result()) }
+    return Result.Err(iox_fail(st, "username"))
+}
+
+pulse os_cpu_count() -> int {
+    return xprt_sys_cpu_count()
+}
+
+// Human-readable OS name. On Linux this is PRETTY_NAME from
+// /etc/os-release (e.g. "Ubuntu 24.04.2 LTS"); elsewhere, or if the
+// file cannot be read, it falls back to os_platform().
+pulse os_name() -> str {
+    probe io_read("/etc/os-release") {
+        diverge Result.Ok(content) -> {
+            atom lines = str_split_lines(content)
+            shadow i = 0
+            while i < lines.len() {
+                atom line = lines.get(i)
+                if str_starts_with(line, "PRETTY_NAME=") {
+                    atom v = line.slice(12, line.len())
+                    if v.len() >= 2 && v.byte_at(0) == 34u8 {
+                        return v.slice(1, v.len() - 1)
+                    }
+                    return v
+                }
+                i += 1
+            }
+            return os_platform()
+        }
+        diverge Result.Err(e) -> { return os_platform() }
+    }
+    return os_platform()
+}
+
+// CPU model name from /proc/cpuinfo ("model name" line).
+pulse os_cpu_model() -> Result<str, IoError> {
+    probe io_read("/proc/cpuinfo") {
+        diverge Result.Ok(content) -> { return osx_cpu_model_of(content) }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+    return Result.Err(io_error(8, "unreachable"))
+}
+
+// (Split out of os_cpu_model: the byte scanning takes the content as
+// a parameter -- str method calls on a probe *binding* are not
+// lowered identically on every backend yet, while parameters are.)
+pulse osx_cpu_model_of(content: str) -> Result<str, IoError> {
+    atom idx = str_find(content, "model name")
+    if idx < 0 { return Result.Err(io_error(8, "no 'model name' in /proc/cpuinfo")) }
+    shadow i = idx + 10
+    while i < content.len() && content.byte_at(i) != 58u8 { i += 1 }
+    if i >= content.len() { return Result.Err(io_error(8, "malformed /proc/cpuinfo")) }
+    i += 1
+    shadow e = i
+    while e < content.len() && content.byte_at(e) != 10u8 { e += 1 }
+    return Result.Ok(str_trim(content.slice(i, e)))
+}
+
+// First "<key> ... <digits>" value (in kB) in /proc/meminfo-shaped
+// text; None when the key or its number is absent.
+pulse osx_meminfo_kb(content: str, key: str) -> Option<int> {
+    atom idx = str_find(content, key)
+    if idx < 0 { return Option.None }
+    shadow i = idx + key.len()
+    while i < content.len() {
+        atom b = content.byte_at(i)
+        if b >= 48u8 && b <= 57u8 { break }
+        i += 1
+    }
+    shadow v = 0
+    shadow any = false
+    while i < content.len() {
+        atom b = content.byte_at(i)
+        if b < 48u8 || b > 57u8 { break }
+        v = v * 10 + (cast(b, int) - 48)
+        any = true
+        i += 1
+    }
+    if !any { return Option.None }
+    return Option.Some(v)
+}
+
+pulse osx_ram_mb(key: str) -> Result<int, IoError> {
+    probe io_read("/proc/meminfo") {
+        diverge Result.Ok(content) -> {
+            probe osx_meminfo_kb(content, key) {
+                diverge Option.Some(kb) -> { return Result.Ok(kb / 1024) }
+                diverge Option.None -> { return Result.Err(io_error(8, f"no '{key}' in /proc/meminfo")) }
+            }
+            return Result.Err(io_error(8, "unreachable"))
+        }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+    return Result.Err(io_error(8, "unreachable"))
+}
+
+pulse os_total_ram_mb() -> Result<int, IoError> {
+    return osx_ram_mb("MemTotal:")
+}
+
+pulse os_free_ram_mb() -> Result<int, IoError> {
+    return osx_ram_mb("MemAvailable:")
+}
+
+// Milliseconds since boot, from /proc/uptime.
+pulse os_uptime_ms() -> Result<int, IoError> {
+    probe io_read("/proc/uptime") {
+        diverge Result.Ok(content) -> { return osx_uptime_of(content) }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+    return Result.Err(io_error(8, "unreachable"))
+}
+
+// (Split out for the same reason as osx_cpu_model_of.)
+pulse osx_uptime_of(content: str) -> Result<int, IoError> {
+            shadow i = 0
+            shadow secs = 0
+            shadow any = false
+            while i < content.len() {
+                atom b = content.byte_at(i)
+                if b < 48u8 || b > 57u8 { break }
+                secs = secs * 10 + (cast(b, int) - 48)
+                any = true
+                i += 1
+            }
+            if !any { return Result.Err(io_error(8, "malformed /proc/uptime")) }
+            shadow frac_ms = 0
+            if i < content.len() && content.byte_at(i) == 46u8 {
+                i += 1
+                shadow place = 100
+                while i < content.len() && place > 0 {
+                    atom b = content.byte_at(i)
+                    if b < 48u8 || b > 57u8 { break }
+                    frac_ms += (cast(b, int) - 48) * place
+                    place = place / 10
+                    i += 1
+                }
+            }
+            return Result.Ok(secs * 1000 + frac_ms)
+}
+
+// ============================================================ time
+
+// Unix timestamp, milliseconds / nanoseconds.
+pulse os_time_ms() -> int {
+    return xprt_sys_time_ms()
+}
+
+pulse os_time_ns() -> int {
+    return xprt_sys_time_ns()
+}
+
+pulse os_sleep(ms: int) -> void {
+    xprt_chronos(ms)
+}
+
+// Floor division for b > 0 (XPhage `/` truncates toward zero).
+pulse osx_floor_div(a: int, b: int) -> int {
+    if a >= 0 { return a / b }
+    return 0 - ((0 - a + b - 1) / b)
+}
+
+pulse osx_pad(v: int, width: int) -> str {
+    atom s = f"{v}"
+    shadow out = s
+    while out.len() < width { out = "0" + out }
+    return out
+}
+
+// (year, month, day) packed as year * 10000 + month * 100 + day,
+// from days since 1970-01-01 (civil-from-days, Howard Hinnant's
+// algorithm; exact for negative days too).
+pulse osx_civil_from_days(days: int) -> int {
+    atom z = days + 719468
+    atom era = osx_floor_div(z, 146097)
+    atom doe = z - era * 146097
+    atom yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    shadow y = yoe + era * 400
+    atom doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    atom mp = (5 * doy + 2) / 153
+    atom d = doy - (153 * mp + 2) / 5 + 1
+    shadow m = mp + 3
+    if mp >= 10 { m = mp - 9 }
+    if m <= 2 { y += 1 }
+    return y * 10000 + m * 100 + d
+}
+
+// Days since 1970-01-01 for a civil date (inverse of the above).
+pulse osx_days_from_civil(y0: int, m: int, d: int) -> int {
+    shadow y = y0
+    if m <= 2 { y -= 1 }
+    atom era = osx_floor_div(y, 400)
+    atom yoe = y - era * 400
+    shadow mp = m - 3
+    if m <= 2 { mp = m + 9 }
+    atom doy = (153 * mp + 2) / 5 + d - 1
+    atom doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+pulse osx_is_leap(y: int) -> bool {
+    if y % 400 == 0 { return true }
+    if y % 100 == 0 { return false }
+    return y % 4 == 0
+}
+
+pulse osx_days_in_month(y: int, m: int) -> int {
+    if m == 2 {
+        if osx_is_leap(y) { return 29 }
+        return 28
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    return 31
+}
+
+pulse osx_format_date(ms: int) -> str {
+    atom days = osx_floor_div(ms, 86400000)
+    atom ymd = osx_civil_from_days(days)
+    atom y = ymd / 10000
+    atom m = (ymd / 100) % 100
+    atom d = ymd % 100
+    return f"{osx_pad(y, 4)}-{osx_pad(m, 2)}-{osx_pad(d, 2)}"
+}
+
+pulse osx_format_time(ms: int) -> str {
+    atom days = osx_floor_div(ms, 86400000)
+    atom tod = ms - days * 86400000
+    atom hh = tod / 3600000
+    atom mm = (tod / 60000) % 60
+    atom ss = (tod / 1000) % 60
+    return f"{osx_pad(hh, 2)}:{osx_pad(mm, 2)}:{osx_pad(ss, 2)}"
+}
+
+// "YYYY-MM-DD" (UTC) for the current time.
+pulse os_date() -> str {
+    return osx_format_date(os_time_ms())
+}
+
+// "HH:MM:SS" (UTC) for the current time.
+pulse os_time() -> str {
+    return osx_format_time(os_time_ms())
+}
+
+// "YYYY-MM-DD HH:MM:SS" (UTC) for the current time.
+pulse os_datetime() -> str {
+    atom ms = os_time_ms()
+    return osx_format_date(ms) + " " + osx_format_time(ms)
+}
+
+// "YYYY-MM-DD" (UTC) for a Unix timestamp in milliseconds.
+pulse os_timestamp_to_date(ms: int) -> str {
+    return osx_format_date(ms)
+}
+
+// Parses exactly "YYYY-MM-DD" to the Unix timestamp (ms) of that
+// day's UTC midnight. Err(invalid_input) for any other shape or for
+// a date that does not exist (month 13, February 30, ...).
+pulse os_date_to_timestamp(s: str) -> Result<int, IoError> {
+    if s.len() != 10 { return Result.Err(io_error(7, f"invalid date: {s}")) }
+    if s.byte_at(4) != 45u8 || s.byte_at(7) != 45u8 {
+        return Result.Err(io_error(7, f"invalid date: {s}"))
+    }
+    shadow digits_ok = true
+    shadow i = 0
+    while i < 10 {
+        if i != 4 && i != 7 {
+            atom b = s.byte_at(i)
+            if b < 48u8 || b > 57u8 { digits_ok = false }
+        }
+        i += 1
+    }
+    if !digits_ok { return Result.Err(io_error(7, f"invalid date: {s}")) }
+    atom y = osx_parse_uint(s, 0, 4)
+    atom m = osx_parse_uint(s, 5, 7)
+    atom d = osx_parse_uint(s, 8, 10)
+    if m < 1 || m > 12 { return Result.Err(io_error(7, f"invalid date: {s}")) }
+    if d < 1 || d > osx_days_in_month(y, m) {
+        return Result.Err(io_error(7, f"invalid date: {s}"))
+    }
+    return Result.Ok(osx_days_from_civil(y, m, d) * 86400000)
+}
+
+// Value of s[a..b] as a non-negative integer (digits pre-validated).
+pulse osx_parse_uint(s: str, a: int, b: int) -> int {
+    shadow v = 0
+    shadow i = a
+    while i < b {
+        v = v * 10 + (cast(s.byte_at(i), int) - 48)
+        i += 1
+    }
+    return v
+}
+
+// ============================================================ process & environment
+
+pulse os_pid() -> int {
+    return xprt_sys_pid()
+}
+
+pulse os_ppid() -> int {
+    return xprt_sys_ppid()
+}
+
+// The number of program arguments, including the program name
+// itself (index 0), so a program run with two user arguments
+// has os_argc() == 3.
+pulse os_argc() -> int {
+    return xprt_arg_count()
+}
+
+// The program argument at index i, or None when i is out of
+// range (negative or >= os_argc()) -- never a silent "".
+pulse os_arg(i: int) -> Option<str> {
+    if i < 0 || i >= xprt_arg_count() { return Option.None }
+    return Option.Some(xprt_arg_get(i))
+}
+
+// All program arguments, in order, including the program name
+// at index 0.
+pulse os_args() -> Vec<str> {
+    atom out: Vec<str> = spawn Vec<str> { }
+    shadow i = 0
+    while i < xprt_arg_count() {
+        out.push(xprt_arg_get(i))
+        i += 1
+    }
+    return out
+}
+
+// Terminates the process with the given exit code. Never returns.
+pulse os_exit(code: int) -> void {
+    xprt_sys_exit(code)
+}
+
+// Runs a shell command, waits for it, and returns its exit code
+// (-1 when the command could not be run at all). The command's
+// stdout/stderr are inherited, not captured (capturing is what the
+// `proc` keyword is for).
+pulse os_exec(cmd: str) -> int {
+    return xprt_sys_exec(cmd)
+}
+
+// Runs a shell command detached (new session, does not wait) and
+// returns the child PID, or -1 on failure.
+pulse os_exec_detach(cmd: str) -> int {
+    return xprt_sys_exec_detach(cmd)
+}
+
+pulse os_cwd() -> Result<str, IoError> {
+    atom st = xprt_sys_cwd()
+    if st == 0 { return Result.Ok(xprt_fs_result()) }
+    return Result.Err(iox_fail(st, "working directory"))
+}
+
+pulse os_chdir(path: str) -> Result<bool, IoError> {
+    atom st = xprt_sys_chdir(path)
+    if st == 0 { return Result.Ok(true) }
+    return Result.Err(iox_fail(st, path))
+}
+
+// The user's home directory, or None when it is not set.
+pulse os_home_dir() -> Option<str> {
+    atom h = xprt_sys_home_dir()
+    if h == "" { return Option.None }
+    return Option.Some(h)
+}
+
+// XDG_CONFIG_HOME when set, else ~/.config; None when neither the
+// variable nor a home directory exists.
+pulse os_config_dir() -> Option<str> {
+    probe os_env_get("XDG_CONFIG_HOME") {
+        diverge Option.Some(v) -> {
+            if v != "" { return Option.Some(v) }
+            return osx_config_fallback()
+        }
+        diverge Option.None -> { return osx_config_fallback() }
+    }
+    return Option.None
+}
+
+pulse osx_config_fallback() -> Option<str> {
+    probe os_home_dir() {
+        diverge Option.Some(h) -> { return Option.Some(h + "/.config") }
+        diverge Option.None -> { return Option.None }
+    }
+    return Option.None
+}
+
+pulse os_temp_dir() -> str {
+    return io_temp_dir()
+}
+
+// The value of an environment variable, or None when unset. (A
+// variable set to "" gives Some("").)
+pulse os_env_get(key: str) -> Option<str> {
+    atom st = xprt_sys_env_get(key)
+    if st != 0 { return Option.None }
+    return Option.Some(xprt_fs_result())
+}
+
+pulse os_env_set(key: str, val: str) -> Result<bool, IoError> {
+    atom st = xprt_sys_env_set(key, val)
+    if st == 0 { return Result.Ok(true) }
+    return Result.Err(iox_fail(st, key))
+}
+
+pulse os_env_has(key: str) -> bool {
+    return xprt_sys_env_get(key) == 0
+}

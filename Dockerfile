@@ -1,196 +1,108 @@
 # ============================================================
-# 🧬 X-Phage Official Docker Image v3.5.0
+# X-Phage compiler image
 #
-# Multi-arch: linux/amd64, linux/arm64
-# Base:       Ubuntu 24.04 LTS (Noble)
-# LLVM:       Auto-detects and installs latest available version
+# Multi-stage: build with LLVM 18 on Ubuntu 24.04, then ship
+# only the self-contained release tree (bin/xphage + library/
+# stdlib source + xprt/libxprt.a runtime binary) plus a C++
+# toolchain — produced programs link with the system C++
+# compiler, the same prerequisite as a release tarball
+# (see RELEASING.md, "the linker reality").
 #
 # Build:
-#   docker build -t xphage:3.5.0 .
-#   docker build --platform linux/arm64 -t xphage:3.5.0-arm64 .
+#   docker build -t xphage:0.1.0 .
+#   docker build --build-arg XPHAGE_VERSION=0.1.0 -t xphage:0.1.0 .
+#   (XPHAGE_VERSION must match the VERSION file or the build fails)
 #
 # Run:
-#   docker run --rm xphage:3.5.0 --version
-#   docker run --rm -it xphage:3.5.0
-#   docker run --rm -v $(pwd):/workspace xphage:3.5.0 run /workspace/main.xp0
+#   docker run --rm xphage:0.1.0 --version
+#   docker run --rm -v "$PWD":/workspace xphage:0.1.0 /workspace/main.xp
+#   docker run --rm -it -v "$PWD":/workspace xphage:0.1.0 repl
 # ============================================================
 
-FROM ubuntu:24.04
+# ── Build stage ───────────────────────────────────────────────
+FROM ubuntu:24.04 AS build
 
-LABEL org.opencontainers.image.title="X-Phage"
-LABEL org.opencontainers.image.description="X-Phage Language Runtime v3.5.0"
-LABEL org.opencontainers.image.version="3.5.0"
-LABEL org.opencontainers.image.authors="AeonCoreX Lab"
-LABEL org.opencontainers.image.source="https://github.com/AeonCoreX-Lab/X-Phage"
-
-# ============================================================
-# 1. System dependencies
-# ============================================================
 ENV DEBIAN_FRONTEND=noninteractive
-ENV TZ=UTC
 
-RUN apt-get update && apt-get install -y \
-    # Build tools
-    build-essential \
-    cmake \
-    ninja-build \
-    # LLVM/Clang — versioned install
-    lsb-release \
-    wget \
-    gnupg \
-    software-properties-common \
-    # Runtime utilities
-    curl \
-    git \
-    ca-certificates \
-    file \
-    # SHA256 verification
-    coreutils \
-    # websocat dependency (for net/http WebSocket)
-    openssl \
+# LLVM 18 from the Ubuntu archive (llvm-18-dev lays out as
+# /usr/include/llvm-18 + /usr/lib/llvm-18, i.e. LLVM_ROOT=/usr).
+# The -dev packages cover the Makefile's LLVM link line
+# (-lz -lffi and the zstd/xml2/tinfo runtime objects).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        llvm-18-dev \
+        zlib1g-dev \
+        libffi-dev \
+        libzstd-dev \
+        libxml2-dev \
+        libncurses-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# ============================================================
-# 2. Install latest LLVM + Clang
-#    Uses the official LLVM APT repository (llvm.sh script)
-#    Automatically picks the latest stable version.
-# ============================================================
-RUN wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh && \
-    chmod +x /tmp/llvm.sh && \
-    /tmp/llvm.sh all && \
-    rm /tmp/llvm.sh
-
-# Create versioned symlinks → generic names
-RUN LLVM_VER=$(ls /usr/bin/llvm-config-* 2>/dev/null \
-        | grep -oP '\d+' | sort -n | tail -1) && \
-    if [ -n "$LLVM_VER" ]; then \
-        ln -sf /usr/bin/llvm-config-${LLVM_VER} /usr/bin/llvm-config && \
-        ln -sf /usr/bin/clang++-${LLVM_VER}     /usr/bin/clang++     && \
-        ln -sf /usr/bin/clang-${LLVM_VER}        /usr/bin/clang       && \
-        ln -sf /usr/bin/lld-${LLVM_VER}          /usr/bin/lld         && \
-        echo "LLVM ${LLVM_VER} symlinks created"; \
-    else \
-        echo "Warning: LLVM not found via llvm.sh, falling back to apt" && \
-        apt-get install -y clang llvm lld; \
-    fi
-
-# ============================================================
-# 3. Directory layout
-# ============================================================
-WORKDIR /xphage
-
-# ============================================================
-# 4. Copy source code
-# ============================================================
+WORKDIR /src
 COPY . .
 
-# ============================================================
-# 5. Build X-Phage for the current architecture
-#    The build.sh auto-detects TARGET from the environment.
-#    On linux/amd64 → builds linux (x64)
-#    On linux/arm64 → builds linux-arm64 (native)
-# ============================================================
-RUN ARCH=$(uname -m) && \
-    if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then \
-        export TARGET=linux-arm64; \
-        export ARTIFACT_NAME=xphage; \
-    else \
-        export TARGET=linux; \
-        export ARTIFACT_NAME=xphage; \
-    fi && \
-    echo "Building for TARGET=${TARGET} on ${ARCH}" && \
-    bash build.sh && \
-    echo "Build complete."
+ARG XPHAGE_VERSION=0.1.0
+RUN test "$(cat VERSION)" = "$XPHAGE_VERSION" || { \
+        echo "error: XPHAGE_VERSION=$XPHAGE_VERSION does not match VERSION file ($(cat VERSION))" >&2; \
+        exit 1; }
 
-# ============================================================
-# 6. Install binary to global PATH
-# ============================================================
-RUN ARCH=$(uname -m) && \
-    if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then \
-        BIN_PATH="bin/linux-arm64/xphage"; \
-    else \
-        BIN_PATH="bin/linux/xphage"; \
-    fi && \
-    if [ -f "$BIN_PATH" ]; then \
-        mv "$BIN_PATH" /usr/local/bin/xphage && \
-        chmod +x /usr/local/bin/xphage && \
-        echo "Installed: /usr/local/bin/xphage"; \
-    else \
-        echo "Error: binary not found at $BIN_PATH" && exit 1; \
-    fi
+# Build the LLVM-backend compiler + runtime archive, then stage
+# the release tree exactly as `make install` lays it out.
+RUN make LLVM=1 LLVM_ROOT=/usr -j"$(nproc)" \
+    && make xprt \
+    && make LLVM=1 LLVM_ROOT=/usr install DESTDIR=/stage PREFIX=/opt/xphage
 
-# ============================================================
-# 7. Download stdlib v3.5.0
-#    Pre-bakes the standard library into the image so
-#    users don't need 'xphage update-stdlib' after pull.
-# ============================================================
-ENV XP_STDLIB_DIR=/usr/local/share/xphage/stdlib
+# Smoke-test the staged tree before it ships: foreign cwd, no
+# XPHAGE_HOME — the binary must find library/ + xprt/ relative
+# to itself, on every backend.
+RUN mkdir -p /tmp/smoke && cd /tmp/smoke \
+    && printf '%s\n' \
+        '~link "json"' \
+        'pulse main() {' \
+        '    probe json_parse("{\"a\":1}") {' \
+        '        diverge Result.Ok(j) -> beam json_stringify(j)' \
+        '        diverge Result.Err(e) -> beam "parse error"' \
+        '    }' \
+        '}' > smoke.xp \
+    && /stage/opt/xphage/bin/xphage --version \
+    && for be in transpiler xil llvm; do \
+         echo "== backend: $be"; \
+         /stage/opt/xphage/bin/xphage --backend=$be smoke.xp || exit 1; \
+       done
 
-RUN mkdir -p ${XP_STDLIB_DIR} && \
-    BASE="https://raw.githubusercontent.com/AeonCoreX-Lab/X-Phage/main/stdlib" && \
-    MODULES=" \
-        core/types.xh \
-        core/system.xh \
-        math/basic.xh \
-        math/linalg.xh \
-        io/file.xh \
-        io/console.xh \
-        net/http.xh \
-        net/socket.xh \
-        data/json.xh \
-        data/string.xh \
-        media/engine.xh \
-        media/stream.xh \
-        security/crypt.xh \
-        ui/fusion.xh \
-        neural/bci.xh \
-        neural/lsl.xh \
-    " && \
-    for mod in $MODULES; do \
-        dir="${XP_STDLIB_DIR}/$(dirname $mod)" && \
-        mkdir -p "$dir" && \
-        curl -sL "${BASE}/${mod}" -o "${XP_STDLIB_DIR}/${mod}" && \
-        echo "  ✔ stdlib/${mod}"; \
-    done && \
-    echo "Stdlib v3.5.0 downloaded."
+# ── Runtime stage ─────────────────────────────────────────────
+FROM ubuntu:24.04
 
-# Set stdlib path env so xphage can find it globally
-ENV XPHAGE_STDLIB=${XP_STDLIB_DIR}
+ARG XPHAGE_VERSION=0.1.0
+LABEL org.opencontainers.image.title="X-Phage"
+LABEL org.opencontainers.image.description="X-Phage compiler (transpiler, XIL and LLVM backends) with standard library"
+LABEL org.opencontainers.image.version="${XPHAGE_VERSION}"
+LABEL org.opencontainers.image.licenses="AGPL-3.0"
+LABEL org.opencontainers.image.source="https://github.com/xphage-lang/XPhage"
 
-# ============================================================
-# 8. Create workspace directory for user files
-# ============================================================
-RUN mkdir -p /workspace
+ENV DEBIAN_FRONTEND=noninteractive
+
+# g++ is required at RUN time: generated programs finish their
+# link with the system C++ compiler. The libraries cover the
+# compiler binary's own dynamic dependencies (LLVM is static).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        g++ \
+        zlib1g \
+        libzstd1 \
+        libtinfo6 \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /stage/opt/xphage /opt/xphage
+
+# Non-root user; /workspace is the mount point for user code.
+RUN useradd --create-home --shell /bin/bash xphage \
+    && mkdir -p /workspace \
+    && chown xphage:xphage /workspace
+USER xphage
 WORKDIR /workspace
 
-# ============================================================
-# 9. Verify installation
-# ============================================================
-RUN xphage --version
-
-# ============================================================
-# 10. Metadata & entrypoint
-# ============================================================
-EXPOSE 8080
-
-ENTRYPOINT ["xphage"]
+# The binary resolves library/ + xprt/ relative to itself
+# (/opt/xphage/bin/../), so no XPHAGE_HOME is needed.
+ENTRYPOINT ["/opt/xphage/bin/xphage"]
 CMD ["--version"]
-
-# ============================================================
-# Usage examples (in comments for reference):
-#
-# Interactive REPL:
-#   docker run --rm -it xphage:3.5.0
-#
-# Run a script:
-#   docker run --rm -v $(pwd):/workspace xphage:3.5.0 run /workspace/main.xp0
-#
-# Build a project:
-#   docker run --rm -v $(pwd):/workspace xphage:3.5.0 build /workspace/main.xp0
-#
-# Install packages inside container:
-#   docker run --rm -it -v $(pwd):/workspace xphage:3.5.0 install net-http
-#
-# Override stdlib path:
-#   docker run --rm -e XPHAGE_STDLIB=/my/stdlib xphage:3.5.0
-# ============================================================

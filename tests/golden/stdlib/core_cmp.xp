@@ -1,0 +1,97 @@
+~link "core"
+
+
+pulse showi(label: str, v: int) { beam f"{label}={v}" }
+pulse showf(label: str, v: float) { beam f"{label}={v}" }
+pulse showb(label: str, v: bool) { beam f"{label}={v}" }
+pulse shows(label: str, v: str) { beam f"{label}={v}" }
+pulse showu(label: str, v: u64) { beam f"{label}={v}" }
+pulse showo(label: str, o: Ordering) { beam f"{label}={fmt_ordering(o)}" }
+pulse showoi(label: str, o: Option<int>) {
+    probe o {
+        diverge Option.Some(v) -> { beam f"{label}=some {v}" }
+        diverge Option.None -> { beam f"{label}=none" }
+    }
+}
+pulse showoo(label: str, o: Option<Ordering>) {
+    probe o {
+        diverge Option.Some(v) -> { beam f"{label}=some {fmt_ordering(v)}" }
+        diverge Option.None -> { beam f"{label}=none" }
+    }
+}
+
+
+pulse lt_of<T: Cmp>(a: T, b: T) -> bool { return a.lt(b) }
+pulse ge_of<T: Cmp>(a: T, b: T) -> bool { return a.ge(b) }
+
+pulse main() {
+    showo("cmp_int_i1", cmp_int(3, 5))
+    showo("cmp_int_i2", cmp_int(5, 3))
+    showo("cmp_int_i3", cmp_int(4, 4))
+    showo("cmp_int_i4", cmp_int(-7, -2))
+    showo("cmp_int_i5", cmp_int(-9223372036854775808, 9223372036854775807))
+    showo("cmp_int_i6", cmp_int(0, -1))
+    showo("cmp_float_f1", cmp_float(1.5, 2.5))
+    atom pc_f1 = partial_cmp_float(1.5, 2.5)
+    showoo("pcmp_f1", pc_f1)
+    showo("cmp_float_f2", cmp_float(2.5, 1.5))
+    atom pc_f2 = partial_cmp_float(2.5, 1.5)
+    showoo("pcmp_f2", pc_f2)
+    showo("cmp_float_f3", cmp_float(3.25, 3.25))
+    atom pc_f3 = partial_cmp_float(3.25, 3.25)
+    showoo("pcmp_f3", pc_f3)
+    showo("cmp_float_f4", cmp_float(-1.5, 0.5))
+    atom pc_f4 = partial_cmp_float(-1.5, 0.5)
+    showoo("pcmp_f4", pc_f4)
+    showo("cmp_float_f5", cmp_float(1e+300, -1e+300))
+    atom pc_f5 = partial_cmp_float(1e+300, -1e+300)
+    showoo("pcmp_f5", pc_f5)
+    showo("cmp_str_s1", cmp_str("apple", "pear"))
+    showo("cmp_str_s2", cmp_str("pear", "apple"))
+    showo("cmp_str_s3", cmp_str("fig", "fig"))
+    showo("cmp_str_s4", cmp_str("", "a"))
+    showo("cmp_str_s5", cmp_str("abc", "abd"))
+    showo("cmp_str_s6", cmp_str("Z", "a"))
+    atom nanv = 0.0 / 0.0
+    atom pc_nan1 = partial_cmp_float(nanv, 1.0)
+    showoo("pcmp_nan_left", pc_nan1)
+    atom pc_nan2 = partial_cmp_float(1.0, nanv)
+    showoo("pcmp_nan_right", pc_nan2)
+    showi("imin", min_int(3, 5))
+    showi("imax", max_int(3, 5))
+    showi("imin2", min_int(-4, -9))
+    showi("imax2", max_int(-4, -9))
+    showi("clamp1", clamp_int(5, 1, 10))
+    showi("clamp2", clamp_int(-5, 1, 10))
+    showi("clamp3", clamp_int(50, 1, 10))
+    showi("clamp4", clamp_int(1, 1, 10))
+    showf("fmin", min_float(1.5, 2.5))
+    showf("fmax", max_float(1.5, 2.5))
+    showf("fmin2", min_float(-0.5, 0.25))
+    showf("fmax2", max_float(-0.5, 0.25))
+    showf("fmin_nan", min_float(nanv, 2.0))
+    showf("fmax_nan", max_float(2.0, nanv))
+    showb("fmin_nan2", min_float(nanv, nanv) != min_float(nanv, nanv))
+    shows("smin", min_str("pear", "apple"))
+    shows("smax", max_str("pear", "apple"))
+    shows("smin2", min_str("a", ""))
+    showi("gmin_i", min_of(7, 3))
+    showi("gmax_i", max_of(7, 3))
+    showi("gmin_i2", min_of(-1, -1))
+    showf("gmax_f", max_of(1.5, 2.5))
+    showf("gmin_f", min_of(1.5, 2.5))
+    shows("gmin_s", min_of("pear", "apple"))
+    shows("gmax_s", max_of("pear", "apple"))
+    showb("lt_i", lt_of(2, 5))
+    showb("lt_i2", lt_of(5, 2))
+    showb("ge_i", ge_of(5, 5))
+    showb("lt_s", lt_of("a", "b"))
+    showb("ge_s", ge_of("a", "b"))
+    showb("lt_f", lt_of(1.5, 2.5))
+    showo("rev_less", ordering_reverse(Ordering.Less))
+    showo("rev_eq", ordering_reverse(Ordering.Equal))
+    showo("rev_greater", ordering_reverse(Ordering.Greater))
+    showb("is_less", ordering_is_less(Ordering.Less))
+    showb("is_equal", ordering_is_equal(Ordering.Greater))
+    showb("is_greater", ordering_is_greater(Ordering.Greater))
+}

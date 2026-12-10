@@ -1,0 +1,13 @@
+enum Level { Low  High }
+forge WithLvl { lvl: Level  name: str }
+pulse make() -> WithLvl {
+    return spawn WithLvl { lvl: Level.High, name: "deep" }
+}
+pulse main() {
+    atom r = make()
+    beam r.name
+    probe r.lvl {
+        diverge Level.Low -> { beam "low" }
+        diverge Level.High -> { beam "high" }
+    }
+}

@@ -1,5 +1,5 @@
 // ============================================================
-// xphage_ast — AST Implementation v3.5.0
+// xphage_ast — AST Implementation
 // ============================================================
 #include "../include/ast.hpp"
 #include <iostream>

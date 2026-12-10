@@ -1,9 +1,9 @@
 [package]
 name    = "xphage"
-version = "3.5.0"
+version = "0.1.0"
 authors = ["AeonCoreX Lab"]
 desc    = "X-Phage Language Compiler & Runtime"
-license = "MIT"
+license = "AGPL-3.0"
 repo    = "https://github.com/AeonCoreX-Lab/X-Phage"
 edition = "2025"
 

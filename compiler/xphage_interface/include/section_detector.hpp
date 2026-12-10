@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// X-Phage Section Detector v4.1.0
+// X-Phage Section Detector
 // Single-file .xp → Virtual Tri-Modular split
 //   Logic Layer    → .xh  (forge, nexus, const, signature-only pulse)
 //   UI Layer       → .xui (fusion, strand)

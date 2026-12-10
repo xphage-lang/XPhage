@@ -1,0 +1,22 @@
+~link "core"
+~link "math"
+pulse main() {
+    probe option_some(42) {
+        diverge Option.Some(x) -> { beam f"some {x}" }
+        diverge Option.None -> { beam "none" }
+    }
+    atom v: Vec<float> = spawn Vec<float> { }
+    v.push(1.0)
+    v.push(2.0)
+    v.push(3.0)
+    v.push(4.0)
+    probe stat_variance(v) {
+        diverge Option.Some(x) -> { beam f"var {x}" }
+        diverge Option.None -> { beam "none" }
+    }
+    atom e: Vec<float> = spawn Vec<float> { }
+    probe stat_variance(e) {
+        diverge Option.Some(x) -> { beam f"var {x}" }
+        diverge Option.None -> { beam "none" }
+    }
+}

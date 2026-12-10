@@ -1,107 +1,460 @@
-// ============================================================
-// X-Phage Standard Library — Network Module v4.0.0
-// ~link "net"     (link with -lcurl)
-// ============================================================
+// net -- TCP/UDP sockets and a minimal HTTP/1.0 client, written in XPhage
+//
+//     ~link "net"
+//
+// Blocking sockets over `extern "C"` primitives in the xprt runtime
+// (xprt_net_* in xprt/xprt.c): getaddrinfo/connect/bind/listen/
+// accept/send/recv/sendto/recvfrom themselves. Everything else --
+// send_all / recv_exact loops, address handling, the HTTP request
+// builder and response parser -- is ordinary XPhage in this file,
+// on top of `core` (Result), `string` and `io` (the shared IoError
+// forge). There is no C++ prelude and no libcurl behind this module
+// (the pre-rewrite module's header said "link with -lcurl"; nothing
+// in it was implemented at all). The same source runs on every
+// backend.
+//
+// Every fallible call returns `Result<_, IoError>` -- never a bare
+// bool, never "" or -1 standing in for failure, never a panic for an
+// ordinary network error. Network failures use the IoError kinds
+// 9-12 (defined in `io`, where the shared kind table lives):
+// connection_refused (9), timed_out (10), host_not_found (11),
+// connection_closed (12); the fs kinds apply where they fit
+// (invalid_input for a bad port or byte count, other for the rest).
+//
+// Model and contracts
+//   * BLOCKING sockets only. There are no threads, no async, no
+//     callbacks in the language yet, so every call blocks the whole
+//     program until it completes, fails, or times out. A single
+//     program can still be both ends of a connection: a listening
+//     socket's backlog completes a connect() before accept() is
+//     called, so listen -> connect -> accept works in one process
+//     (the golden tests do exactly this on 127.0.0.1).
+//   * Timeouts: sockets block indefinitely by default.
+//     tcp_set_timeout / udp_set_timeout set the send and receive
+//     timeout in milliseconds (0 restores "block forever"). A
+//     recv/send that exceeds it fails with Err(timed_out) -- it
+//     does not return partial data.
+//   * EOF contract (TCP): tcp_recv returns Ok("") exactly when the
+//     peer has closed its side and all buffered data has been read
+//     (recv() == 0). A successful recv of real data never returns
+//     "" (subject to the NUL caveat below). tcp_recv_exact turns
+//     an early EOF into Err(connection_closed) naming how many
+//     bytes arrived. UDP has no EOF: udp_recv_from returns a
+//     UdpPacket per datagram, and a zero-length datagram is a
+//     legal Ok with data "".
+//   * `str` is the byte carrier (there is no byte-array type yet),
+//     with the same boundary rule as `io`: data crosses the native
+//     boundary as C strings, so payloads containing NUL bytes are
+//     sent/received only up to the first NUL. Binary protocols that
+//     need embedded NULs wait for a real bytes type.
+//   * Addresses are numeric "ip:port" strings (IPv6 in "[ip]:port"
+//     form) as produced by tcp_local_addr / tcp_peer_addr /
+//     UdpPacket.from_addr. Hostnames are accepted anywhere a host
+//     is taken (tcp_connect, tcp_listen, udp_bind, udp_send_to,
+//     dns_resolve) and resolved with getaddrinfo; a name that does
+//     not resolve is Err(host_not_found).
+//   * Ports: 0-65535. Port 0 in tcp_listen / udp_bind asks the
+//     kernel for an ephemeral port; read the chosen port back with
+//     tcp_listener_port / udp_local_port. tcp_connect rejects
+//     port 0 as invalid_input (there is nothing to connect to).
+//   * UDP sends are connectionless at this API, as usual. Under
+//     the hood the primitive sends via a momentarily connected
+//     socket (connect + send + disconnect) because some sandboxed
+//     network stacks reject unconnected sendto() with a
+//     permission error while accepting the identical datagram on
+//     a connected socket; the observable semantics are sendto's.
+//   * A socket value (TcpStream / TcpListener / UdpSocket) wraps a
+//     raw descriptor. tcp_close / tcp_listener_close / udp_close
+//     close it; using a socket after closing it is a programming
+//     error (the descriptor number may be reused by the OS), just
+//     as using a closed file would be. Closing twice is an Err
+//     (other), not a panic.
+//
+// HTTP client
+//   * http_get(host, port, path) -> Result<str, IoError> returns
+//     the response BODY. http_request returns the parsed
+//     HttpResponse forge (status, headers, body). Both speak
+//     HTTP/1.0 with "Connection: close" and read until EOF.
+//   * Any HTTP status (404, 500, ...) is a transport success: it
+//     comes back as Ok with that status in the HttpResponse.
+//     Checking the status is the caller's job.
+//   * http_write_request / http_read_response / http_parse_response
+//     are public so the request/response halves can be used over a
+//     stream the caller manages (and so they can be tested without
+//     a second process). The parser splits headers from body at
+//     the blank line and parses the status code from the status
+//     line; it does NOT decode chunked transfer encoding (an
+//     HTTP/1.0 request never elicits it from a conforming server),
+//     does not follow redirects, and does not interpret headers
+//     beyond returning them as text.
+//
+// Not here, and why (all of these were declared-only in the old
+// stub; none is declared now):
+//   * TLS/HTTPS -- needs a TLS library and a certificate story.
+//   * HTTP methods other than GET, request bodies, cookies,
+//     redirects -- the client above is the v0.1.0 surface; a real
+//     HTTP client is package territory, not a socket module.
+//   * An HTTP server -- listen/accept + http_parse_* -style code
+//     can be built by callers on the TCP layer; a canned server
+//     API is not part of this module.
+//   * WebSocket (ws_*) -- needs the upgrade handshake, framing and
+//     callbacks (on_message was a function value; the language
+//     has none yet).
+//   * The old stub's global HTTP configuration (http_set_timeout,
+//     bearer/basic auth setters, http_disable_ssl_verify) --
+//     hidden global state; timeouts here are per-socket instead.
+//   * http_download / http_upload -- compose them from `io` file
+//     writes and http_get; they were never implemented.
+//   * URL parsing (url_parse / url_build / url_encode / ...) and
+//     the json_* helpers the old stub declared in this module --
+//     removed. http_get takes host/port/path separately, and JSON
+//     lives in the `json` module now.
+//   * dns_reverse -- getnameinfo on an address is available
+//     internally but reverse DNS results are not value-testable;
+//     dns_resolve (forward) is the supported surface.
+//   * Non-blocking mode / select-style multiplexing -- needs a
+//     polling API design; blocking + timeouts is the v0.1.0 model.
 
-// ── HTTP response forge ───────────────────────────────────────
+~link "core"
+~link "io"
+~link "string"
+
+// ============================================================ native primitives
+// Implementation detail, not public API: the xprt_net_* externs are
+// the syscall layer. Contract (same as io's primitives): calls
+// whose success value is a descriptor or byte count return it
+// (>= 0) or -kind on failure; pure status calls return 0 or kind.
+// Received bytes are read back with xprt_fs_result() immediately
+// after the call; the sender of the last UDP datagram with
+// xprt_net_last_peer().
+
+extern "C" {
+    pulse xprt_net_resolve(host: str) -> int
+    pulse xprt_net_tcp_connect(host: str, port: int) -> int
+    pulse xprt_net_tcp_listen(host: str, port: int) -> int
+    pulse xprt_net_accept(fd: int) -> int
+    pulse xprt_net_local_port(fd: int) -> int
+    pulse xprt_net_local_addr(fd: int) -> int
+    pulse xprt_net_peer_addr(fd: int) -> int
+    pulse xprt_net_send(fd: int, data: str) -> int
+    pulse xprt_net_recv(fd: int, max: int) -> int
+    pulse xprt_net_close(fd: int) -> int
+    pulse xprt_net_set_timeouts(fd: int, recv_ms: int, send_ms: int) -> int
+    pulse xprt_net_udp_socket() -> int
+    pulse xprt_net_udp_bind(host: str, port: int) -> int
+    pulse xprt_net_udp_send_to(fd: int, host: str, port: int, data: str) -> int
+    pulse xprt_net_udp_recv_from(fd: int, max: int) -> int
+    pulse xprt_net_last_peer() -> str
+}
+
+// The IoError for a failed primitive call, with what was being
+// attempted appended to the message (io's iox_fail shape).
+pulse netx_fail(kind: int, what: str) -> IoError {
+    return spawn IoError { kind: kind, message: f"{xprt_fs_errmsg()}: {what}" }
+}
+
+pulse netx_status(st: int, what: str) -> Result<bool, IoError> {
+    if st == 0 { return Result.Ok(true) }
+    return Result.Err(netx_fail(st, what))
+}
+
+// ============================================================ DNS
+
+// First address for a hostname, as a numeric string ("127.0.0.1").
+// Err(host_not_found) when the name does not resolve,
+// Err(invalid_input) for an empty name.
+pulse dns_resolve(host: str) -> Result<str, IoError> {
+    atom st = xprt_net_resolve(host)
+    if st == 0 { return Result.Ok(xprt_fs_result()) }
+    return Result.Err(netx_fail(st, host))
+}
+
+// ============================================================ TCP
+
+forge TcpStream {
+    fd: int
+}
+
+forge TcpListener {
+    fd: int
+}
+
+// Connects to host:port (hostname or numeric address).
+// Err(connection_refused) when nothing listens there,
+// Err(host_not_found) when the name does not resolve,
+// Err(timed_out) if the connection attempt times out.
+pulse tcp_connect(host: str, port: int) -> Result<TcpStream, IoError> {
+    atom fd = xprt_net_tcp_connect(host, port)
+    if fd >= 0 { return Result.Ok(spawn TcpStream { fd: fd }) }
+    return Result.Err(netx_fail(0 - fd, f"connect {host}:{port}"))
+}
+
+// Binds and listens on host:port. host "" means all local
+// interfaces. port 0 asks for an ephemeral port (read it back
+// with tcp_listener_port). The listen backlog is 32, so a
+// connect() to a listening socket completes before accept().
+pulse tcp_listen(host: str, port: int) -> Result<TcpListener, IoError> {
+    atom fd = xprt_net_tcp_listen(host, port)
+    if fd >= 0 { return Result.Ok(spawn TcpListener { fd: fd }) }
+    return Result.Err(netx_fail(0 - fd, f"listen {host}:{port}"))
+}
+
+// The port a listener (or any socket, via the helpers below) is
+// actually bound to -- the way to learn an ephemeral port.
+pulse tcp_listener_port(l: TcpListener) -> Result<int, IoError> {
+    atom p = xprt_net_local_port(l.fd)
+    if p >= 0 { return Result.Ok(p) }
+    return Result.Err(netx_fail(0 - p, "listener local port"))
+}
+
+// Blocks until a connection arrives and returns it as a stream.
+// The peer's address is available via tcp_peer_addr on the result.
+pulse tcp_accept(l: TcpListener) -> Result<TcpStream, IoError> {
+    atom fd = xprt_net_accept(l.fd)
+    if fd >= 0 { return Result.Ok(spawn TcpStream { fd: fd }) }
+    return Result.Err(netx_fail(0 - fd, "accept"))
+}
+
+// "ip:port" this end of the connection is bound to.
+pulse tcp_local_addr(s: TcpStream) -> Result<str, IoError> {
+    atom st = xprt_net_local_addr(s.fd)
+    if st == 0 { return Result.Ok(xprt_fs_result()) }
+    return Result.Err(netx_fail(st, "local address"))
+}
+
+// "ip:port" of the peer this stream is connected to.
+pulse tcp_peer_addr(s: TcpStream) -> Result<str, IoError> {
+    atom st = xprt_net_peer_addr(s.fd)
+    if st == 0 { return Result.Ok(xprt_fs_result()) }
+    return Result.Err(netx_fail(st, "peer address"))
+}
+
+// One send() call: Ok(bytes actually sent), which may be less
+// than data.len() -- use tcp_send_all to send everything.
+pulse tcp_send(s: TcpStream, data: str) -> Result<int, IoError> {
+    atom w = xprt_net_send(s.fd, data)
+    if w >= 0 { return Result.Ok(w) }
+    return Result.Err(netx_fail(0 - w, "send"))
+}
+
+// Sends all of data, looping over partial sends. Ok(total bytes).
+// Err(connection_closed) if the connection dies mid-send.
+pulse tcp_send_all(s: TcpStream, data: str) -> Result<int, IoError> {
+    shadow sent = 0
+    atom total = data.len()
+    while sent < total {
+        atom w = xprt_net_send(s.fd, data.slice(sent, total))
+        if w < 0 { return Result.Err(netx_fail(0 - w, "send")) }
+        if w == 0 { return Result.Err(io_error(IO_ERR_CONNECTION_CLOSED, "send made no progress (data past a NUL byte is not sendable)")) }
+        sent += w
+    }
+    return Result.Ok(sent)
+}
+
+// One recv() call of at most max_bytes. EOF contract: Ok("") is
+// returned exactly when the peer has closed its side and all
+// buffered data has been read. Err(timed_out) when a receive
+// timeout (tcp_set_timeout) expires with no data.
+pulse tcp_recv(s: TcpStream, max_bytes: int) -> Result<str, IoError> {
+    atom r = xprt_net_recv(s.fd, max_bytes)
+    if r > 0 { return Result.Ok(xprt_fs_result()) }
+    if r == 0 { return Result.Ok("") }
+    return Result.Err(netx_fail(0 - r, "recv"))
+}
+
+// Reads exactly n bytes, looping over short recvs. An EOF before
+// n bytes is Err(connection_closed) -- the partial data is NOT
+// returned, because returning it as Ok would make a truncated
+// message indistinguishable from a complete one.
+pulse tcp_recv_exact(s: TcpStream, n: int) -> Result<str, IoError> {
+    if n < 0 { return Result.Err(io_error(IO_ERR_INVALID_INPUT, "tcp_recv_exact: negative byte count")) }
+    shadow acc = ""
+    shadow got = 0
+    while got < n {
+        atom r = xprt_net_recv(s.fd, n - got)
+        if r < 0 { return Result.Err(netx_fail(0 - r, "recv")) }
+        if r == 0 { return Result.Err(io_error(IO_ERR_CONNECTION_CLOSED, f"connection closed after {got} of {n} bytes")) }
+        acc = acc + xprt_fs_result()
+        got += r
+    }
+    return Result.Ok(acc)
+}
+
+// Sets the send and receive timeout (milliseconds) for a stream.
+// 0 restores the default (block forever); negative is
+// Err(invalid_input) from the primitive.
+pulse tcp_set_timeout(s: TcpStream, ms: int) -> Result<bool, IoError> {
+    return netx_status(xprt_net_set_timeouts(s.fd, ms, ms), "set timeout")
+}
+
+// Closes the stream. Ok(true) on success.
+pulse tcp_close(s: TcpStream) -> Result<bool, IoError> {
+    return netx_status(xprt_net_close(s.fd), "close")
+}
+
+// Closes the listener. Ok(true) on success.
+pulse tcp_listener_close(l: TcpListener) -> Result<bool, IoError> {
+    return netx_status(xprt_net_close(l.fd), "close listener")
+}
+
+// ============================================================ UDP
+
+forge UdpSocket {
+    fd: int
+}
+
+// One received datagram: the payload and the sender's "ip:port".
+forge UdpPacket {
+    data: str
+    from_addr: str
+}
+
+// An unbound UDP socket (the kernel assigns an ephemeral port on
+// first send). For receiving, prefer udp_bind.
+pulse udp_socket() -> Result<UdpSocket, IoError> {
+    atom fd = xprt_net_udp_socket()
+    if fd >= 0 { return Result.Ok(spawn UdpSocket { fd: fd }) }
+    return Result.Err(netx_fail(0 - fd, "udp socket"))
+}
+
+// A UDP socket bound to host:port (port 0 = ephemeral; read it
+// back with udp_local_port). host "" binds all interfaces.
+pulse udp_bind(host: str, port: int) -> Result<UdpSocket, IoError> {
+    atom fd = xprt_net_udp_bind(host, port)
+    if fd >= 0 { return Result.Ok(spawn UdpSocket { fd: fd }) }
+    return Result.Err(netx_fail(0 - fd, f"udp bind {host}:{port}"))
+}
+
+// The port a UDP socket is bound to.
+pulse udp_local_port(u: UdpSocket) -> Result<int, IoError> {
+    atom p = xprt_net_local_port(u.fd)
+    if p >= 0 { return Result.Ok(p) }
+    return Result.Err(netx_fail(0 - p, "udp local port"))
+}
+
+// Sends one datagram to host:port. Ok(bytes sent) -- for UDP the
+// datagram is sent whole or not at all.
+pulse udp_send_to(u: UdpSocket, host: str, port: int, data: str) -> Result<int, IoError> {
+    atom w = xprt_net_udp_send_to(u.fd, host, port, data)
+    if w >= 0 { return Result.Ok(w) }
+    return Result.Err(netx_fail(0 - w, f"udp send to {host}:{port}"))
+}
+
+// Blocks for one datagram of at most max_bytes (a longer datagram
+// is truncated to max_bytes). The sender's address is read from
+// the runtime immediately and returned in the packet, so no
+// shared-state is visible to callers. Err(timed_out) when a
+// receive timeout (udp_set_timeout) expires.
+pulse udp_recv_from(u: UdpSocket, max_bytes: int) -> Result<UdpPacket, IoError> {
+    atom r = xprt_net_udp_recv_from(u.fd, max_bytes)
+    if r >= 0 { return Result.Ok(spawn UdpPacket { data: xprt_fs_result(), from_addr: xprt_net_last_peer() }) }
+    return Result.Err(netx_fail(0 - r, "udp recv"))
+}
+
+// Sets the send and receive timeout (milliseconds) for a socket.
+pulse udp_set_timeout(u: UdpSocket, ms: int) -> Result<bool, IoError> {
+    return netx_status(xprt_net_set_timeouts(u.fd, ms, ms), "set timeout")
+}
+
+// Closes the socket. Ok(true) on success.
+pulse udp_close(u: UdpSocket) -> Result<bool, IoError> {
+    return netx_status(xprt_net_close(u.fd), "udp close")
+}
+
+// ============================================================ HTTP/1.0 client
+
+// A parsed HTTP response. `headers` is the header block as text
+// (the lines after the status line, without the terminating blank
+// line); `body` is everything after the blank line.
 forge HttpResponse {
-    status:       int  = 0
-    body:         str  = ""
-    headers:      str  = ""
-    content_type: str  = ""
-    error:        str  = ""
-    elapsed_ms:   int  = 0
+    status: int
+    headers: str
+    body: str
 }
-pulse http_is_ok(r: HttpResponse) -> bool      // status 200-299
-pulse http_is_error(r: HttpResponse) -> bool   // status 400+
 
-// ── HTTP methods ──────────────────────────────────────────────
-pulse http_get(url: str) -> HttpResponse
-pulse http_post(url: str, body: str) -> HttpResponse
-pulse http_post_json(url: str, body: str) -> HttpResponse
-pulse http_put(url: str, body: str) -> HttpResponse
-pulse http_patch(url: str, body: str) -> HttpResponse
-pulse http_delete(url: str) -> HttpResponse
-pulse http_head(url: str) -> HttpResponse
-
-// ── HTTP with headers ─────────────────────────────────────────
-pulse http_get_with_headers(url: str, headers: str) -> HttpResponse
-pulse http_post_with_headers(url: str, body: str, headers: str) -> HttpResponse
-
-// ── HTTP configuration ────────────────────────────────────────
-pulse http_set_timeout(ms: int) -> void
-pulse http_set_user_agent(ua: str) -> void
-pulse http_set_bearer_token(token: str) -> void
-pulse http_set_basic_auth(user: str, pass: str) -> void
-pulse http_disable_ssl_verify() -> void
-
-// ── File transfer ─────────────────────────────────────────────
-pulse http_download(url: str, dest_path: str) -> bool
-pulse http_upload(url: str, file_path: str) -> HttpResponse
-
-// ── JSON helpers ──────────────────────────────────────────────
-pulse json_get(body: str, key_path: str) -> str   // "user.name" dotted path
-pulse json_get_int(body: str, key_path: str) -> int
-pulse json_get_float(body: str, key_path: str) -> float
-pulse json_get_bool(body: str, key_path: str) -> bool
-pulse json_array(body: str, key_path: str) -> str  // → newline-separated items
-pulse json_array_len(body: str, key_path: str) -> int
-pulse json_has(body: str, key_path: str) -> bool
-pulse json_parse(s: str) -> str                    // → normalised key=val lines
-pulse json_stringify(kv: str) -> str               // key=val lines → JSON
-pulse json_pretty(s: str) -> str                   // pretty-print JSON
-pulse json_minify(s: str) -> str
-
-// ── WebSocket ─────────────────────────────────────────────────
-forge WebSocket {
-    url:       str  = ""
-    connected: bool = false
-    _handle:   int  = 0
+// Writes a complete HTTP/1.0 GET request for path on host over an
+// already-connected stream. Ok(request bytes written).
+pulse http_write_request(s: TcpStream, host: str, path: str) -> Result<int, IoError> {
+    atom p = path
+    if p == "" { return tcp_send_all(s, f"GET / HTTP/1.0\r\nHost: {host}\r\nAccept: */*\r\nConnection: close\r\n\r\n") }
+    return tcp_send_all(s, f"GET {p} HTTP/1.0\r\nHost: {host}\r\nAccept: */*\r\nConnection: close\r\n\r\n")
 }
-pulse ws_connect(url: str) -> WebSocket
-pulse ws_connect_with_headers(url: str, headers: str) -> WebSocket
-pulse ws_send(ws: WebSocket, msg: str) -> bool
-pulse ws_send_binary(ws: WebSocket, data: str) -> bool
-pulse ws_receive(ws: WebSocket, timeout_ms: int) -> str  // "" on timeout
-pulse ws_close(ws: WebSocket) -> void
-pulse ws_is_connected(ws: WebSocket) -> bool
-pulse ws_on_message(ws: WebSocket, handler: auto) -> void
-pulse ws_on_close(ws: WebSocket, handler: auto) -> void
 
-// ── DNS ───────────────────────────────────────────────────────
-pulse dns_lookup(hostname: str) -> str         // → IP address
-pulse dns_lookup_all(hostname: str) -> str     // → newline-separated IPs
-pulse dns_reverse(ip: str) -> str              // → hostname
-
-// ── URL parsing ───────────────────────────────────────────────
-forge Url {
-    scheme:   str = ""
-    host:     str = ""
-    port:     int = 0
-    path:     str = ""
-    query:    str = ""
-    fragment: str = ""
-    username: str = ""
-    password: str = ""
+// Reads a stream to EOF and parses the accumulated bytes as an
+// HTTP response. Because the request says "Connection: close"
+// (and HTTP/1.0 closes by default), EOF is the message end.
+pulse http_read_response(s: TcpStream) -> Result<HttpResponse, IoError> {
+    shadow raw = ""
+    shadow done = false
+    while !done {
+        atom r = xprt_net_recv(s.fd, 8192)
+        if r < 0 { return Result.Err(netx_fail(0 - r, "recv")) }
+        if r == 0 { done = true }
+        if r > 0 { raw = raw + xprt_fs_result() }
+    }
+    return http_parse_response(raw)
 }
-pulse url_parse(url: str) -> Url
-pulse url_build(u: Url) -> str
-pulse url_encode(s: str) -> str
-pulse url_decode(s: str) -> str
-pulse url_encode_component(s: str) -> str
-pulse url_query_get(url: str, key: str) -> str
-pulse url_query_set(url: str, key: str, val: str) -> str
 
-// ── TCP / UDP (low-level) ─────────────────────────────────────
-forge TcpSocket {
-    host:      str  = ""
-    port:      int  = 0
-    connected: bool = false
-    _fd:       int  = -1
+// Parses a raw HTTP response. Err(invalid_input) when there is no
+// header/body separator or the status line carries no numeric
+// status code. Chunked transfer encoding is NOT decoded (see the
+// module header).
+pulse http_parse_response(raw: str) -> Result<HttpResponse, IoError> {
+    shadow sep = str_find(raw, "\r\n\r\n")
+    shadow sep_len = 4
+    if sep < 0 {
+        sep = str_find(raw, "\n\n")
+        sep_len = 2
+    }
+    if sep < 0 { return Result.Err(io_error(IO_ERR_INVALID_INPUT, "malformed HTTP response: no header terminator")) }
+    atom head = raw.slice(0, sep)
+    atom body = raw.slice(sep + sep_len, raw.len())
+    shadow line_end = str_find(head, "\r\n")
+    if line_end < 0 { line_end = str_find(head, "\n") }
+    shadow status_line = head
+    shadow headers = ""
+    if line_end >= 0 {
+        status_line = head.slice(0, line_end)
+        shadow hstart = line_end + 1
+        if hstart < head.len() && head.byte_at(line_end) == 13u8 { hstart = line_end + 2 }
+        if hstart <= head.len() { headers = head.slice(hstart, head.len()) }
+    }
+    atom parts = str_split(status_line, " ")
+    if parts.len() < 2 { return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"malformed HTTP status line: {status_line}")) }
+    probe str_parse_int(parts.get(1)) {
+        diverge Result.Ok(code) -> { return Result.Ok(spawn HttpResponse { status: code, headers: headers, body: body }) }
+        diverge Result.Err(e) -> { return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"malformed HTTP status code: {parts.get(1)}")) }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
 }
-pulse tcp_connect(host: str, port: int) -> TcpSocket
-pulse tcp_send(s: TcpSocket, data: str) -> int     // bytes sent
-pulse tcp_recv(s: TcpSocket, max_bytes: int) -> str
-pulse tcp_close(s: TcpSocket) -> void
-pulse tcp_listen(port: int) -> TcpSocket            // server socket
-pulse tcp_accept(server: TcpSocket) -> TcpSocket
+
+// A full HTTP/1.0 GET: connects, sends the request, reads the
+// response to EOF, closes. Ok carries the parsed response
+// whatever its status code (a 404 is a successful exchange).
+pulse http_request(host: str, port: int, path: str) -> Result<HttpResponse, IoError> {
+    probe tcp_connect(host, port) {
+        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Ok(s) -> {
+            probe http_write_request(s, host, path) {
+                diverge Result.Err(e) -> { tcp_close(s); return Result.Err(e) }
+                diverge Result.Ok(n) -> {
+                    atom r = http_read_response(s)
+                    tcp_close(s)
+                    return r
+                }
+            }
+        }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+// http_get(host, port, path) -> the response BODY. Transport
+// failures are Err; the HTTP status is not consulted (use
+// http_request when it matters).
+pulse http_get(host: str, port: int, path: str) -> Result<str, IoError> {
+    probe http_request(host, port, path) {
+        diverge Result.Ok(r) -> { return Result.Ok(r.body) }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}

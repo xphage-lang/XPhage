@@ -1,0 +1,13 @@
+// `int` is 64-bit. On the C++ backend an unannotated `shadow total = 0` became
+// `auto total = 0;`, a 32-bit C++ int, and wrapped silently past 2^31.
+pulse main() {
+    shadow total = 0
+    for i in 0..5 {
+        total += 2000000000
+    }
+    beam total
+    atom big = 3000000000 * 3
+    beam big
+    atom max = 9223372036854775807
+    beam max
+}

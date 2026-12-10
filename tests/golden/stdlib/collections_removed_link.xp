@@ -1,0 +1,6 @@
+~link "collections"
+pulse main() {
+    atom q = queue_new()
+    queue_push(q, "x")
+    beam zip("a", "b")
+}

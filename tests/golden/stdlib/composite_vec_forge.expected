@@ -1,0 +1,5 @@
+pt 3 4 len 2
+stored 1 2
+set 7 8
+rm 7 8 len 1
+pop 3 4 len 0 empty true

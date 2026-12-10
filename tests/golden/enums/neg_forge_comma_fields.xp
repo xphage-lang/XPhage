@@ -1,0 +1,8 @@
+forge Bad {
+    a: int,
+    b: int
+}
+pulse main() {
+    atom x = spawn Bad { a: 1, b: 2 }
+    beam x.a
+}

@@ -1,0 +1,22 @@
+enum Shape {
+    Circle(int)
+    Rect(int, int)
+    Dot
+}
+pulse main() {
+    atom s: Set<Shape> = spawn Set<Shape> { }
+    shadow i: int = 0
+    while i < 500 {
+        atom c: Shape = Shape.Circle(i)
+        s.add(c)
+        atom r: Shape = Shape.Rect(i, i + 1)
+        s.add(r)
+        i = i + 1
+    }
+    beam f"len {s.len()}"
+    atom dup: Shape = Shape.Circle(250)
+    beam f"adddup {s.add(dup)} has {s.has(dup)}"
+    atom d: Shape = Shape.Dot
+    beam f"dot1 {s.add(d)} dot2 {s.add(d)} len {s.len()}"
+    beam f"rm {s.remove(dup)} has {s.has(dup)} len {s.len()}"
+}

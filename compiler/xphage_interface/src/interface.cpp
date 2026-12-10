@@ -1,10 +1,11 @@
 // ============================================================
-// xphage_interface — Compiler Pipeline v4.0.0
+// xphage_interface — Compiler Pipeline
 // Phase 1-3: Transpiler path   Phase 4: LLVM native path
 // AeonCoreX Lab
 // ============================================================
 #include "../include/interface.hpp"
 #include "xphage/runtime.hpp"
+#include "xphage/version.hpp"
 #include "xphage/ast.hpp"
 #include "../../xphage_lexer/include/lexer.hpp"
 #include "../../xphage_parse/include/parser.hpp"
@@ -27,6 +28,14 @@
 
 #ifdef __APPLE__
   #include <TargetConditionals.h>
+  #include <mach-o/dyld.h>
+  #include <cstdint>
+#endif
+#ifdef _WIN32
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
 #endif
 
 namespace xphage::interface {
@@ -79,6 +88,82 @@ static std::string detect_target() {
     return "x86_64-linux-gnu";
   #endif
 #endif
+}
+
+// ── Self-contained install tree resolution ─────────────────────
+// A release tarball ships one tree: bin/xphage + library/ + xprt/
+// (+ include/). So that the extracted tree works from any working
+// directory with no environment setup, the compiler locates its
+// home relative to the running executable (<exe>/../) when
+// XPHAGE_HOME is not set. Lookup order everywhere:
+//   1. $XPHAGE_HOME (explicit override always wins)
+//   2. <exe>/../  (installed/release layout)
+//   3. ./         (running from a source checkout)
+// Returns "" when the executable path cannot be determined.
+static std::string executable_path() {
+#if defined(_WIN32)
+    char buf[MAX_PATH];
+    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return "";
+    return std::string(buf, n);
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    if (size == 0) return "";
+    std::string buf(size, '\0');
+    if (_NSGetExecutablePath(buf.data(), &size) != 0) return "";
+    std::error_code ec;
+    auto canon = std::filesystem::weakly_canonical(buf.c_str(), ec);
+    return ec ? std::string(buf.c_str()) : canon.string();
+#elif defined(__linux__)
+    std::error_code ec;
+    auto p = std::filesystem::read_symlink("/proc/self/exe", ec);
+    return ec ? std::string() : p.string();
+#else
+    return "";
+#endif
+}
+
+// The toolchain home implied by the executable location: the
+// parent of the directory containing the binary (bin/xphage ->
+// the tree root). "" when unknown.
+static std::string exe_relative_home() {
+    std::string exe = executable_path();
+    if (exe.empty()) return "";
+    auto home = std::filesystem::path(exe).parent_path().parent_path();
+    return home.empty() ? std::string() : home.string();
+}
+
+// Locate the xprt runtime archive. Generated programs link it on
+// every backend: the io/os/net stdlib modules are XPhage source
+// over extern "C" primitives that live in xprt (xprt_fs_*,
+// xprt_sys_*, xprt_net_*), so a generated program calling them
+// needs the archive exactly like an LLVM-generated one does.
+// Archive members are only pulled for referenced symbols and
+// xprt exports only xprt_* names, so linking it unconditionally
+// (when present) changes nothing for programs that never call
+// into it.
+static std::string find_xprt_lib() {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> roots;
+    if (const char* home = std::getenv("XPHAGE_HOME")) roots.emplace_back(home);
+    if (std::string home = exe_relative_home(); !home.empty())
+        roots.emplace_back(home);
+    roots.emplace_back(".");
+    for (const auto& root : roots) {
+        for (const char* rel : {"xprt/libxprt.a", "xprt/xprt.lib",
+                                "build/xprt/libxprt.a", "libxprt.a",
+                                "xprt.lib"}) {
+            fs::path p = root / rel;
+            std::error_code ec;
+            if (fs::exists(p, ec)) return p.string();
+        }
+    }
+    return "";
+}
+static std::string xprt_link_suffix() {
+    std::string lib = find_xprt_lib();
+    return lib.empty() ? std::string() : (" \"" + lib + "\"");
 }
 
 // Shared LLVM-backend codegen+link path, used by every compile
@@ -140,12 +225,9 @@ static bool try_llvm_backend(const Program& prog, const CompileConfig& cfg,
         return finish(true);
     }
 
-    // Link to binary — find xprt library relative to compiler
-    std::string xprt_lib;
-    for (auto& p : {"./build/xprt/libxprt.a", "./xprt/libxprt.a", "./libxprt.a"}) {
-        std::ifstream f(p);
-        if (f.good()) { xprt_lib = p; break; }
-    }
+    // Link to binary — xprt archive via the shared lookup
+    // ($XPHAGE_HOME, then exe-relative, then CWD).
+    std::string xprt_lib = find_xprt_lib();
 
     bool linked = xphage::codegen_llvm::link_binary(
         {obj_path}, xprt_lib, cfg.output_path, cfg.verbose);
@@ -342,6 +424,7 @@ CompileResult compile(const CompileConfig& cfg) {
 #endif
         if (cfg.optimize) cc += " -O3";
         for (auto& lib : cfg.link_libs) cc += " " + lib;
+        cc += xprt_link_suffix();
         if (cfg.verbose)  std::cout << "[cc] " << cc << "\n";
 
         if (std::system(cc.c_str()) != 0) {
@@ -390,6 +473,7 @@ CompileResult compile(const CompileConfig& cfg) {
 #endif
     if (cfg.optimize) cc += " -O3";
     for (auto& lib : cfg.link_libs) cc += " " + lib;
+    cc += xprt_link_suffix();
     if (cfg.verbose)  std::cout << "[cc] " << cc << "\n";
 
     if (std::system(cc.c_str()) != 0) {
@@ -435,7 +519,7 @@ void start_repl() {
     std::cout << "   /  \\ _| |  __/| | | | (_| | (_| |  __/\n";
     std::cout << "  /_/\\_\\   |_|   |_| |_|\\__,_|\\__, |\\___|\n";
     std::cout << "                               |___/\033[0m\n";
-    std::cout << "\033[1;32mv4.0.0\033[0m  "
+    std::cout << "\033[1;32mv" << xphage::VERSION << "\033[0m  "
               << "\033[1;35mAeonCoreX Lab\033[0m";
     if (xphage::codegen_llvm::is_available())
         std::cout << "  \033[1;33m[LLVM " << xphage::codegen_llvm::llvm_version_str() << "]\033[0m";
@@ -491,7 +575,7 @@ void start_repl() {
 } // namespace xphage::interface
 
 // ============================================================
-// X-Phage .xp Single-File + Smart Multi-File Compilation v4.1.0
+// X-Phage .xp Single-File + Smart Multi-File Compilation
 // Handles: .xp / .xp0 / .xh / .xui / mixed combinations
 // AeonCoreX Lab
 // ============================================================
@@ -555,13 +639,12 @@ static std::string find_library_root(const std::string& configured) {
         if (fs::exists(p)) return p.string();
     }
 
-    // Executable-relative: /proc/self/exe on Linux. Best-effort —
-    // if unavailable (non-Linux, sandboxed), this check simply
-    // doesn't match and we fall through to the next option.
-    std::error_code ec;
-    fs::path exe = fs::read_symlink("/proc/self/exe", ec);
-    if (!ec) {
-        fs::path candidate = exe.parent_path().parent_path() / "library";
+    // Executable-relative (release layout: bin/xphage + library/
+    // as siblings). Best-effort — if the executable path cannot
+    // be determined, this check simply doesn't match and we fall
+    // through to the next option.
+    if (std::string home = exe_relative_home(); !home.empty()) {
+        fs::path candidate = fs::path(home) / "library";
         if (fs::exists(candidate)) return candidate.string();
     }
 
@@ -623,7 +706,7 @@ static Program resolve_module(const std::string& name,
 // names are resolved here.
 static const std::unordered_set<std::string>& stdlib_module_names() {
     static const std::unordered_set<std::string> names = {
-        "core", "io", "math", "string", "collections", "net", "os", "crypt", "ai", "solver"
+        "core", "io", "math", "string", "collections", "net", "os", "crypt", "ai", "solver", "json"
     };
     return names;
 }
@@ -947,6 +1030,7 @@ CompileResult compile_xp(const CompileConfig& cfg) {
                        + "\" -std=c++17 -fwrapv -Wno-overflow -pthread -lstdc++fs";
         if (cfg.optimize) cc_x += " -O3";
         for (auto& lib : cfg.link_libs) cc_x += " " + lib;
+        cc_x += xprt_link_suffix();
         if (cfg.verbose) std::cout << "[cc] " << cc_x << "\n";
         if (std::system(cc_x.c_str()) != 0) {
             res.errors.push_back("C++ compilation failed. Check: " + cpp_out);
@@ -980,6 +1064,7 @@ CompileResult compile_xp(const CompileConfig& cfg) {
                    + "\" -std=c++17 -fwrapv -Wno-overflow -pthread -lstdc++fs";
     if (cfg.optimize) cc += " -O3";
     for (auto& lib : cfg.link_libs) cc += " " + lib;
+    cc += xprt_link_suffix();
     if (cfg.verbose) std::cout << "[cc] " << cc << "\n";
     if (std::system(cc.c_str()) != 0) {
         res.errors.push_back("C++ compilation failed. Check: " + cpp_out);
@@ -1128,6 +1213,7 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
                        + "\" -std=c++17 -fwrapv -Wno-overflow -pthread -lstdc++fs";
         if (base_cfg.optimize) cc_x += " -O3";
         for (auto& lib : base_cfg.link_libs) cc_x += " " + lib;
+        cc_x += xprt_link_suffix();
         if (base_cfg.verbose) std::cout << "[cc] " << cc_x << "\n";
         if (std::system(cc_x.c_str()) != 0) {
             res.errors.push_back("C++ compilation failed. Check: " + cpp_out);
@@ -1155,6 +1241,7 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
                    + "\" -std=c++17 -fwrapv -Wno-overflow -pthread -lstdc++fs";
     if (base_cfg.optimize) cc += " -O3";
     for (auto& lib : base_cfg.link_libs) cc += " " + lib;
+    cc += xprt_link_suffix();
     if (base_cfg.verbose) std::cout << "[cc] " << cc << "\n";
     if (std::system(cc.c_str()) != 0) {
         res.errors.push_back("C++ compilation failed. Check: " + cpp_out);

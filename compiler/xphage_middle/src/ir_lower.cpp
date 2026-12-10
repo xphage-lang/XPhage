@@ -1,10 +1,11 @@
 // ============================================================
-// xphage_middle — IR Lowering v4.0.0
+// xphage_middle — IR Lowering
 // Walks Phase 1-3 AST, emits XPIR instructions
 // AeonCoreX Lab
 // ============================================================
 #include "../include/ir_lower.hpp"
 #include <xphage/enum_shape.hpp>
+#include "xphage/version.hpp"
 #include "../../xphage_lexer/include/lexer.hpp"
 #include "../../xphage_parse/include/parser.hpp"
 #include <sstream>
@@ -123,6 +124,24 @@ public:
     // track c's type exactly like `atom c = f(x)` does via fn_ret_types.
     std::unordered_map<std::string, std::string> method_ret_types;
     int propagate_counter = 0;   // unique names for `?`'s payload bindings
+    // Probe-arm payload bindings: source name -> unique IR name, scoped
+    // to the arm body currently being lowered (saved/restored around
+    // each arm, so nested probes re-binding the same name work). Every
+    // binding occurrence gets a FRESH IR name (`v__pb3`) because the XIL
+    // emitter hoists exactly one declaration per name per function: two
+    // probes in one function binding the same source name to different
+    // payload types (Option<int>.Some(v) then Option<str>.Some(v)) used
+    // to share one declaration typed by the first binding, and the
+    // second arm's extraction assignment then failed to compile (or,
+    // for same-width types, would silently have read the wrong value).
+    std::unordered_map<std::string, std::string> binding_aliases;
+    int probe_bind_counter = 0;
+    // Innermost-last stack of (continue target, break target) labels for the loops
+    // currently being lowered. `break` / `continue` are `goto`s to these. They used
+    // to be emitted as the C++ keywords, but XIL loops are goto-based blocks, so
+    // the keyword landed outside any C++ loop ("continue statement not within a
+    // loop") and no early exit from a loop could be written on this backend.
+    std::vector<std::pair<std::string, std::string>> loop_stack;
 
     explicit IRBuilder(const std::string& name) {
         mod.name = name;
@@ -264,7 +283,7 @@ static std::string lower_fstring(const std::string& raw, IRBuilder& b, int line,
         // don't support every operation a genuine std::string value
         // does, e.g. .c_str() when this literal is later used
         // standalone as an extern "C" call argument).
-        std::string lit = "std::string(\"" + cur + "\")";
+        std::string lit = xp_cpp_string_literal(cur);
         if (!have_result) { result = lit; have_result = true; }
         else {
             std::string r = b.new_reg();
@@ -335,6 +354,8 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             auto t = n.attrs.find("ty");
             return t != n.attrs.end() ? n.value + "@" + t->second : n.value;
         }
+        case NodeKind::CharLit:
+            return n.value + "@char";
         case NodeKind::BoolLit:
             return n.value;
         case NodeKind::StringLit:
@@ -353,7 +374,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             // .c_str() on a const char[6], which doesn't compile).
             // Matches the AST transpiler's identical convention (see
             // its StringLit case: `"std::string(\"" + escape + "\")"`).
-            return "std::string(\"" + n.value + "\")";
+            return xp_cpp_string_literal(n.value);
         case NodeKind::FStringLit: {
             // Re-lex + re-parse each {expr} interpolation segment into
             // a real sub-expression and lower it through the normal
@@ -378,6 +399,11 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             // otherwise dangle).
             auto uit = b.use_aliases.find(n.value);
             if (uit != b.use_aliases.end()) return "%" + uit->second;
+            // A probe-arm payload binding in scope: reads of the source
+            // name resolve to this arm's unique IR name (see
+            // IRBuilder::binding_aliases).
+            auto bit2 = b.binding_aliases.find(n.value);
+            if (bit2 != b.binding_aliases.end()) return "%" + bit2->second;
             return "%" + n.value;
         }
         case NodeKind::PropagateExpr: {
@@ -783,6 +809,47 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             return r;
         }
 
+        case NodeKind::IndexExpr: {
+            // `v[i]` is exactly `v.get(i)`: lowered as the builtin
+            // $coll:get call the emitter already handles (with the
+            // same bounds-checked emission as .get). Previously
+            // IndexExpr had no case here at all and produced an
+            // 'undef' register — a generated-C++ compile error —
+            // while the other backends silently returned defaults.
+            // A non-Vec receiver is rejected by sema (XP2059) before
+            // lowering when its type is known there; if a known
+            // non-Vec type still reaches lowering, fail with the same
+            // clear message instead of an 'undef'/'%err' register
+            // that surfaces as a generated-C++ compile error.
+            if (n.children.size() < 2) return "%err";
+            std::string obj_type = resolve_expr_type(*n.children[0], b);
+            if (obj_type.compare(0, 4, "Vec<") != 0) {
+                if (!obj_type.empty() && obj_type != "auto")
+                    throw std::runtime_error("[] indexing is only supported on Vec "
+                                             "(use .get(i)); for str use byte_at/char_at/slice");
+                return "%err";
+            }
+            auto& obj_node = n.children[0];
+            std::string obj_reg;
+            bool obj_is_ptr = false;
+            if (obj_node->kind == NodeKind::MemberExpr &&
+                !obj_node->children.empty() && obj_node->children[0]) {
+                // Field receiver (b.items[i]): address the real field,
+                // exactly as the $coll method-call case above does.
+                std::string base_reg = lower_expr(*obj_node->children[0], b);
+                obj_reg = b.new_reg();
+                b.emit(IROpcode::GEPAddr, obj_reg, {base_reg}, obj_node->value, n.span.line);
+                obj_is_ptr = true;
+            } else {
+                obj_reg = lower_expr(*obj_node, b);
+            }
+            std::string idx_reg = lower_expr(*n.children[1], b);
+            std::string r = b.new_reg();
+            b.emit(IROpcode::Call, r, {obj_reg, idx_reg},
+                   (obj_is_ptr ? "$collptr:" : "$coll:") + std::string("get"), n.span.line);
+            return r;
+        }
+
         case NodeKind::PipelineExpr: {
             if (n.children.size() < 2) return "%err";
             std::string lhs = lower_expr(*n.children[0], b);
@@ -938,6 +1005,18 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
 // `xs.push(x)` is recognised as a Vec method instead of being lowered as an
 // ordinary field-access call.
 static std::string init_type_of(const ASTNode& e, const IRBuilder& b) {
+    // A plain variable copy keeps the source variable's tracked type
+    // (`atom ks2 = ks` must stay a Vec for later method calls).
+    if (e.kind == NodeKind::Identifier) {
+        auto it = b.var_types.find(e.value);
+        return it != b.var_types.end() ? it->second : std::string();
+    }
+    if (e.kind == NodeKind::CallExpr && !e.children.empty() && e.children[0] &&
+        e.children[0]->kind == NodeKind::Identifier) {
+        const std::string& cn = e.children[0]->value;
+        if (cn == "xp_str_len" || cn == "xp_str_char_len_at") return "int";
+        if (cn == "xp_str_slice") return "str";
+    }
     // `obj.method(...)`: the method's declared return type, found through the
     // receiver's type (a local, `self`, a nested field, ...). Without this a
     // later call on the result — `atom c = b.rebox(9); c.get()` — was lowered
@@ -950,6 +1029,59 @@ static std::string init_type_of(const ASTNode& e, const IRBuilder& b) {
         if (!ot.empty()) {
             auto mit = b.method_ret_types.find(ot + "::" + e.children[0]->value);
             if (mit != b.method_ret_types.end()) return mit->second;
+        }
+        // A builtin collection method call: no impl method exists for
+        // Vec/Map/Set, so read the result type off the receiver's
+        // type with the same table the backends use. Without this,
+        // `atom ks = m.keys()` left ks untyped here, and a later
+        // `ks.len()` was lowered as a field read + call of the loaded
+        // value (`r9 = ks.len; r10 = r9();`) instead of a $coll: call.
+        {
+            std::string base = ot;
+            for (;;) {   // strip ownership qualifiers
+                if (base.compare(0, 8, "mut_ref ") == 0)     base = base.substr(8);
+                else if (base.compare(0, 4, "ref ") == 0)    base = base.substr(4);
+                else if (base.compare(0, 4, "own ") == 0)    base = base.substr(4);
+                else break;
+            }
+            const std::string& method = e.children[0]->value;
+            auto args_of = [](const std::string& t) {
+                size_t lt = t.find('<');
+                if (lt == std::string::npos || t.empty() || t.back() != '>') return std::vector<std::string>{};
+                std::string inner = t.substr(lt + 1, t.size() - lt - 2);
+                std::vector<std::string> out;
+                std::string cur;
+                int depth = 0;
+                for (char c : inner) {
+                    if (c == '(' || c == '<') depth++;
+                    if (c == ')' || c == '>') depth--;
+                    if (c == ',' && depth == 0) { out.push_back(cur); cur.clear(); }
+                    else cur += c;
+                }
+                if (!cur.empty() || !out.empty()) out.push_back(cur);
+                for (auto& a : out) {
+                    size_t x = a.find_first_not_of(" \t");
+                    size_t y = a.find_last_not_of(" \t");
+                    a = (x == std::string::npos) ? std::string() : a.substr(x, y - x + 1);
+                }
+                return out;
+            };
+            auto args = args_of(base);
+            if (base.compare(0, 4, "Vec<") == 0 && args.size() == 1) {
+                if (method == "get" || method == "at" || method == "pop" || method == "remove_at" || method == "set") return args[0];
+                if (method == "len" || method == "size") return std::string("int");
+                if (method == "is_empty") return std::string("bool");
+            } else if (base.compare(0, 4, "Map<") == 0 && args.size() == 2) {
+                if (method == "get" || method == "get_or" || method == "set") return args[1];
+                if (method == "has" || method == "is_empty") return std::string("bool");
+                if (method == "len" || method == "size" || method == "remove") return std::string("int");
+                if (method == "keys")   return "Vec<" + args[0] + ">";
+                if (method == "values") return "Vec<" + args[1] + ">";
+            } else if (base.compare(0, 4, "Set<") == 0 && args.size() == 1) {
+                if (method == "add" || method == "has" || method == "is_empty") return std::string("bool");
+                if (method == "len" || method == "size" || method == "remove") return std::string("int");
+                if (method == "to_vec") return "Vec<" + args[0] + ">";
+            }
         }
         return std::string();
     }
@@ -1071,11 +1203,13 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
         }
 
         case NodeKind::BreakStmt:
-            b.emit(IROpcode::Br, "", {}, "break", n.span.line);
+            if (!b.loop_stack.empty()) b.emit(IROpcode::Br, "", {b.loop_stack.back().second}, "", n.span.line);
+            else                       b.emit(IROpcode::Br, "", {}, "break", n.span.line);
             break;
 
         case NodeKind::ContinueStmt:
-            b.emit(IROpcode::Br, "", {}, "continue", n.span.line);
+            if (!b.loop_stack.empty()) b.emit(IROpcode::Br, "", {b.loop_stack.back().first}, "", n.span.line);
+            else                       b.emit(IROpcode::Br, "", {}, "continue", n.span.line);
             break;
 
         case NodeKind::IfStmt: {
@@ -1121,7 +1255,9 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
             std::string cond = lower_expr(*n.children[0], b);
             b.emit(IROpcode::BrCond, "", {cond, lbl_body, lbl_end});
             b.cur_blk = &b.cur_fn->new_block(lbl_body);
+            b.loop_stack.push_back({lbl_cond, lbl_end});
             lower_block(*n.children[1], b);
+            b.loop_stack.pop_back();
             b.emit(IROpcode::Br, "", {lbl_cond});
             b.cur_blk = &b.cur_fn->new_block(lbl_end);
             break;
@@ -1172,7 +1308,14 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
             b.emit(IROpcode::Call, cond, {var, end_val}, "iter_has_next", n.span.line);
             b.emit(IROpcode::BrCond, "", {cond, lbl_body, lbl_end});
             b.cur_blk = &b.cur_fn->new_block(lbl_body);
+            // `continue` must still advance the loop variable, so it targets a
+            // dedicated step block that sits between the body and the condition.
+            std::string lbl_step = b.new_lbl("for_step");
+            b.loop_stack.push_back({lbl_step, lbl_end});
             lower_block(*n.children[1], b);
+            b.loop_stack.pop_back();
+            b.emit(IROpcode::Br, "", {lbl_step});
+            b.cur_blk = &b.cur_fn->new_block(lbl_step);
             // Advance the loop variable. A range-based for always
             // steps by 1; this was previously absent too (the body
             // never mutated `var`, so even with a correct bound the
@@ -1285,8 +1428,12 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                 // (before the first '.') names a known enum — the
                 // same known_enums lookup CallExpr/MemberExpr use for
                 // variant construction.
-                std::string arm_saved_binding, arm_prev_type;
-                bool arm_had_prev = false;
+                // Per-binding scoped state for this arm (payload type in
+                // var_types + unique-name alias), restored after the arm
+                // body is lowered.
+                struct SavedBind { std::string src; bool had_type; std::string prev_type;
+                                   bool had_alias; std::string prev_alias; };
+                std::vector<SavedBind> saved_binds;
                 size_t dot = arm->value.find('.');
                 bool is_enum_pattern = false;
                 if (dot != std::string::npos) {
@@ -1295,49 +1442,84 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                 }
                 if (is_enum_pattern) {
                     std::string cond = b.new_reg();
-                    // Only the first binding is wired through for now
-                    // — a variant with more than one payload slot
-                    // (e.g. a hypothetical Pair(int, int)) can still
-                    // be *matched*, but only its first payload value
-                    // is bound; this matches every current book/spec
-                    // example (Error(msg), NotFound(code) — both
-                    // single-payload) and is a reasonable place to
-                    // stop rather than guess at multi-binding syntax
-                    // nothing has asked for yet.
-                    std::string binding;
+                    // Wire through EVERY binding of the pattern, not just
+                    // the first: a multi-field variant (`Point(x, y)`)
+                    // used to bind only x (to the whole payload — see the
+                    // XIL emitter's EnumMatch case) and never declare y
+                    // at all. One EnumMatch is emitted per binding; the
+                    // third operand is the binding's payload FIELD index
+                    // so the emitter can extract that field (the first
+                    // field for the single-binding instructions `?`
+                    // emits, which carry no third operand). Only the
+                    // first EnumMatch's condition drives the branch —
+                    // the rest recompute the same tag test purely to
+                    // perform their guarded extraction.
+                    std::vector<std::string> binds;
                     auto bit = arm->attrs.find("bindings");
                     if (bit != arm->attrs.end() && !bit->second.empty()) {
-                        size_t comma = bit->second.find(',');
-                        binding = (comma == std::string::npos) ? bit->second
-                                                                 : bit->second.substr(0, comma);
+                        const std::string& joined = bit->second;
+                        size_t start = 0;
+                        while (start <= joined.size()) {
+                            size_t comma = joined.find(',', start);
+                            std::string nm = joined.substr(start, comma == std::string::npos
+                                    ? std::string::npos : comma - start);
+                            size_t b0 = nm.find_first_not_of(" \t");
+                            size_t b1 = nm.find_last_not_of(" \t");
+                            binds.push_back(b0 == std::string::npos ? "" : nm.substr(b0, b1 - b0 + 1));
+                            if (comma == std::string::npos) break;
+                            start = comma + 1;
+                        }
                     }
-                    b.emit(IROpcode::EnumMatch, cond, {subj, binding}, arm->value, arm->span.line);
-                    b.emit(IROpcode::BrCond, "", {cond, lbl_arm, lbl_next});
-                    b.cur_blk = &b.cur_fn->new_block(lbl_arm);
-                    // The binding takes the payload type of the matched variant,
-                    // for the duration of this arm — so `v.len()` on an
-                    // `Option.Some(v)` whose payload is a Vec<int> is recognised
-                    // as a Vec method. (It used to resolve only by accident: an
-                    // unrelated `v` declared in another function leaked into this
-                    // one through the unscoped var_types map.) Restored after the
-                    // arm so the name cannot outlive it.
-                    if (!binding.empty()) {
+                    // The matched variant's AST node, for payload types.
+                    const ASTNode* variant_node = nullptr;
+                    {
                         std::string en = arm->value.substr(0, dot), vn = arm->value.substr(dot + 1);
                         auto eit = b.known_enums.find(en);
                         if (eit != b.known_enums.end()) {
                             for (auto& vv : eit->second->children) {
-                                if (vv && vv->kind == NodeKind::EnumVariant && vv->value == vn &&
-                                    !vv->children.empty() && vv->children[0] && !vv->children[0]->extra.empty()) {
-                                    auto prev = b.var_types.find(binding);
-                                    arm_saved_binding = binding;
-                                    arm_had_prev = prev != b.var_types.end();
-                                    if (arm_had_prev) arm_prev_type = prev->second;
-                                    b.var_types[binding] = vv->children[0]->extra;
-                                    break;
+                                if (vv && vv->kind == NodeKind::EnumVariant && vv->value == vn) {
+                                    variant_node = vv.get(); break;
                                 }
                             }
                         }
                     }
+                    bool first_emitted = true;
+                    for (size_t j = 0; j < binds.size(); j++) {
+                        if (binds[j].empty() || binds[j] == "_") continue;
+                        // Fresh IR name per binding occurrence (see
+                        // IRBuilder::binding_aliases for why reusing the
+                        // source name breaks when two probes in one
+                        // function bind it to different payload types).
+                        std::string ir_name = binds[j] + "__pb" + std::to_string(++b.probe_bind_counter);
+                        std::string c = first_emitted ? cond : b.new_reg();
+                        first_emitted = false;
+                        b.emit(IROpcode::EnumMatch, c, {subj, ir_name, std::to_string(j)},
+                               arm->value, arm->span.line);
+                        SavedBind sb; sb.src = binds[j];
+                        auto prev = b.var_types.find(binds[j]);
+                        sb.had_type = prev != b.var_types.end();
+                        if (sb.had_type) sb.prev_type = prev->second;
+                        auto pa = b.binding_aliases.find(binds[j]);
+                        sb.had_alias = pa != b.binding_aliases.end();
+                        if (sb.had_alias) sb.prev_alias = pa->second;
+                        saved_binds.push_back(sb);
+                        b.binding_aliases[binds[j]] = ir_name;
+                        // The binding takes the payload type of its
+                        // field of the matched variant, for the duration
+                        // of this arm — so `v.len()` on an
+                        // `Option.Some(v)` whose payload is a Vec<int>
+                        // is recognised as a Vec method. Restored after
+                        // the arm so the name cannot outlive it.
+                        if (variant_node && j < variant_node->children.size() &&
+                            variant_node->children[j] && !variant_node->children[j]->extra.empty())
+                            b.var_types[binds[j]] = variant_node->children[j]->extra;
+                    }
+                    if (first_emitted) {
+                        // No bindings at all: still need the tag test.
+                        b.emit(IROpcode::EnumMatch, cond, {subj, ""}, arm->value, arm->span.line);
+                    }
+                    b.emit(IROpcode::BrCond, "", {cond, lbl_arm, lbl_next});
+                    b.cur_blk = &b.cur_fn->new_block(lbl_arm);
                 } else if (arm->value != "_") {
                     std::string cond = b.new_reg();
                     b.emit(IROpcode::Eq, cond, {subj, arm->value});
@@ -1351,9 +1533,11 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                         lower_block(*arm->children[0], b);
                     else lower_expr(*arm->children[0], b);
                 }
-                if (!arm_saved_binding.empty()) {
-                    if (arm_had_prev) b.var_types[arm_saved_binding] = arm_prev_type;
-                    else              b.var_types.erase(arm_saved_binding);
+                for (auto sb = saved_binds.rbegin(); sb != saved_binds.rend(); ++sb) {
+                    if (sb->had_type) b.var_types[sb->src] = sb->prev_type;
+                    else              b.var_types.erase(sb->src);
+                    if (sb->had_alias) b.binding_aliases[sb->src] = sb->prev_alias;
+                    else               b.binding_aliases.erase(sb->src);
                 }
                 b.emit(IROpcode::Br, "", {lbl_end});
                 b.cur_blk = &b.cur_fn->new_block(lbl_next);
@@ -1990,7 +2174,7 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
 std::string dump_ir(const IRModule& mod) {
     std::ostringstream out;
     out << "; X-Phage IR Module: " << mod.name << "\n";
-    out << "; Generated by xphage_middle v4.0.0\n\n";
+    out << "; Generated by xphage_middle v" << xphage::VERSION << "\n\n";
 
     // Imports
     for (auto& imp : mod.imports)

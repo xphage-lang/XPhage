@@ -1,0 +1,48 @@
+~link "math"
+
+
+pulse showf(label: str, v: float) { beam f"{label}={v}" }
+pulse showi(label: str, v: int) { beam f"{label}={v}" }
+pulse showb(label: str, v: bool) { beam f"{label}={v}" }
+pulse showu(label: str, v: u64) { beam f"{label}={v}" }
+
+
+pulse main() {
+    atom g: Rng = rng_new(42u64)
+    showu("seq_0", rng_next_u64(g))
+    showu("seq_1", rng_next_u64(g))
+    showu("seq_2", rng_next_u64(g))
+    showu("seq_3", rng_next_u64(g))
+    showu("seq_4", rng_next_u64(g))
+    showu("seq_state", g.state)
+    atom g0: Rng = rng_new(0u64)
+    showu("seed0_0", rng_next_u64(g0))
+    showu("seed0_1", rng_next_u64(g0))
+    showu("seed0_2", rng_next_u64(g0))
+    atom gm: Rng = rng_new(42u64)
+    showf("rfloat_0", rng_float(gm))
+    showf("rfloat_1", rng_float(gm))
+    showf("rfloat_2", rng_float(gm))
+    showf("rfloat_3", rng_float(gm))
+    showi("rint16_0", rng_int(gm, 1, 6))
+    showi("rint16_1", rng_int(gm, 1, 6))
+    showi("rint16_2", rng_int(gm, 1, 6))
+    showi("rint16_3", rng_int(gm, 1, 6))
+    showi("rint16_4", rng_int(gm, 1, 6))
+    showi("rint16_5", rng_int(gm, 1, 6))
+    showi("rint_range_0", rng_int(gm, -5, 5))
+    showi("rint_range_1", rng_int(gm, -5, 5))
+    showi("rint_range_2", rng_int(gm, -5, 5))
+    showi("rint_range_3", rng_int(gm, -5, 5))
+    showb("rbool_0", rng_bool(gm))
+    showb("rbool_1", rng_bool(gm))
+    showb("rbool_2", rng_bool(gm))
+    showb("rbool_3", rng_bool(gm))
+    showf("rfrange_0", rng_float_range(gm, 10.0, 20.0))
+    showf("rfrange_1", rng_float_range(gm, 10.0, 20.0))
+    showf("rfrange_2", rng_float_range(gm, 10.0, 20.0))
+    showf("rgauss_0", rng_gaussian(gm, 0.0, 1.0))
+    showf("rgauss_1", rng_gaussian(gm, 0.0, 1.0))
+    showf("rgauss_2", rng_gaussian(gm, 0.0, 1.0))
+    showf("rgauss_m", rng_gaussian(gm, 100.0, 15.0))
+}

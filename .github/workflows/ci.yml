@@ -1,99 +1,235 @@
 # ============================================================
-# X-Phage CI v4.0.0
-# Builds + tests on Linux, macOS, Windows
-# Note: macos-latest used (macos-13 runner retired)
+# X-Phage CI — build + golden suite on free GitHub-hosted
+# runners (free for public repos).
+#
+#   linux-llvm   Makefile build with LLVM 18 (apt llvm-18-dev,
+#                LLVM_ROOT=/usr), full golden suite on all
+#                three backends, sequentially.
+#   linux-std    transpiler-only Makefile build (no LLVM),
+#                golden suite on transpiler + XIL.
+#   macos        CMake build with Homebrew LLVM 18 on macos-15
+#                (arm64), smoke test per backend (same approach
+#                as release.yml; golden harness is on Linux).
+#   macos-intel  native x86_64 build on macos-15-intel,
+#                transpiler+XIL only (Homebrew ships no Intel
+#                macOS bottles for llvm@18 — see job comment).
+#
+# Runner labels are pinned explicitly, never -latest: GitHub
+# retired the macos-14 image on 2026-11-02 (jobs on it fail to
+# start), macos-latest is a moving target (now macos-26), and
+# -large/-xlarge labels are paid larger runners. macos-15
+# (arm64) and macos-15-intel (x86_64, available until ~Aug
+# 2027) are the safe free standard runners.
+#   windows      CMake build with the llvmorg LLVM 18 prebuilt,
+#                smoke test (non-blocking: generated-program
+#                linking on Windows is not yet verified — see
+#                RELEASING.md; failures are loud, never silent).
+#   docker       builds the Dockerfile and smoke-tests the
+#                image (the only place Docker is exercised).
+#
+# Releases are separate: .github/workflows/release.yml.
 # ============================================================
-name: X-Phage CI
+name: CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+# Cancel superseded PR runs; never cancel main builds.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
-  build-linux:
-    name: Linux (x86_64)
+  linux-llvm:
+    name: Linux (LLVM 18, golden x3)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install deps
+      - name: Install LLVM 18 + toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ ninja-build
-      - name: Build
-        run: bash scripts/build.sh --jobs 4
-      - name: Run tests
-        run: |
-          cd build && ctest --output-on-failure
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: xphage-linux-x86_64
-          path: build/xphage
+          sudo apt-get install -y llvm-18-dev g++ make
+      # apt llvm-18-dev lays out as /usr/include/llvm-18 +
+      # /usr/lib/llvm-18, i.e. LLVM_ROOT=/usr (also the
+      # Makefile's auto-detected default).
+      - name: Build (LLVM backend)
+        run: make LLVM=1 LLVM_ROOT=/usr -j"$(nproc)"
+      - name: Build (transpiler-only, for the std legs)
+        run: make -j"$(nproc)"
+      - name: Runtime archive
+        run: make xprt
+      # Suites MUST run sequentially: the compiler writes
+      # ./a.out* into the working directory.
+      - name: Golden suite (transpiler)
+        run: XPHAGE="$PWD/build/std/xphage" tests/golden/run_golden.sh --backend=transpiler
+      - name: Golden suite (XIL)
+        run: XPHAGE="$PWD/build/std/xphage" tests/golden/run_golden.sh --backend=xil
+      - name: Golden suite (LLVM)
+        run: XPHAGE="$PWD/build/llvm/xphage" tests/golden/run_golden.sh --backend=llvm
 
-  build-macos:
-    name: macOS (arm64 + x86_64)
-    runs-on: macos-latest    # macos-13 retired; use macos-latest
-    strategy:
-      matrix:
-        arch: [arm64, x86_64]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install deps
-        run: brew install cmake ninja
-      - name: Build (${{ matrix.arch }})
-        run: |
-          LLVM_CXXFLAGS=$(llvm-config --cxxflags 2>/dev/null | \
-            sed 's/-fno-exceptions//g; s/-fno-rtti//g' || true)
-          export CXXFLAGS="$LLVM_CXXFLAGS"
-          bash scripts/build.sh --${{ matrix.arch }} --jobs 4
-      - name: Run tests
-        run: cd build && ctest --output-on-failure
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: xphage-macos-${{ matrix.arch }}
-          path: build/xphage
-
-  build-windows:
-    name: Windows (x86_64)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Setup MSVC
-        uses: ilammy/msvc-dev-cmd@v1
-      - name: Build
-        run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --config Release --parallel 4
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: xphage-windows-x86_64
-          path: build/Release/xphage.exe
-
-  build-llvm-ubuntu:
-    name: Phase 4 — LLVM Backend (Ubuntu)
+  linux-std:
+    name: Linux (transpiler-only, no LLVM)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Install LLVM 17 + deps
+      - name: Install toolchain
         run: |
-          wget -O /tmp/llvm.sh https://apt.llvm.org/llvm.sh
-          chmod +x /tmp/llvm.sh
-          sudo /tmp/llvm.sh 17
-          sudo apt-get install -y llvm-17-dev cmake g++ ninja-build
-      - name: Build with LLVM
-        run: bash scripts/build_llvm.sh --jobs 4
-      - name: Run LLVM tests
-        run: cd build_llvm && ctest -R LLVM --output-on-failure
-      - name: Phase 4 smoke test
+          sudo apt-get update
+          sudo apt-get install -y g++ make
+      - name: Build
+        run: make -j"$(nproc)"
+      - name: Runtime archive
+        run: make xprt
+      - name: Golden suite (transpiler)
+        run: XPHAGE="$PWD/build/std/xphage" tests/golden/run_golden.sh --backend=transpiler
+      - name: Golden suite (XIL)
+        run: XPHAGE="$PWD/build/std/xphage" tests/golden/run_golden.sh --backend=xil
+
+  macos:
+    name: macOS arm64 (LLVM 18, smoke)
+    # Pinned free standard runner (see header): macos-14 was
+    # retired 2026-11-02; macos-latest now means macos-26.
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM 18 + build tools
         run: |
-          echo 'beam "LLVM OK"\natom x: int = 21\nbeam f"2x={x*2}"' > /tmp/p4.xp0
-          ./build_llvm/xphage --backend=llvm /tmp/p4.xp0
-      - name: Upload LLVM binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: xphage-llvm-linux-x86_64
-          path: build_llvm/xphage
+          brew install llvm@18 cmake ninja
+          echo "LLVM_DIR=$(brew --prefix llvm@18)/lib/cmake/llvm" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_LLVM=ON -DLLVM_DIR="$LLVM_DIR"
+          cmake --build build --parallel
+      - name: Smoke test (all backends)
+        run: |
+          ./build/xphage --version
+          mkdir -p /tmp/smoke && cd /tmp/smoke
+          printf 'beam "hello from xphage"\n' > hello.xp
+          for be in transpiler xil llvm; do
+            echo "== backend: $be =="
+            "$GITHUB_WORKSPACE/build/xphage" --backend=$be hello.xp
+          done
+
+  macos-intel:
+    name: macOS x86_64 (transpiler+XIL, smoke)
+    # Native Intel runner (free standard label, available until
+    # ~Aug 2027; after that GitHub has no Intel runners at any
+    # tier). No LLVM here: Homebrew publishes NO Intel macOS
+    # bottles for llvm@18 (checked 2026-12-10 via
+    # formulae.brew.sh: bottles are arm64_* + Linux only; same
+    # for llvm@22 and llvm 23.1.7), so `brew install llvm@18`
+    # would build LLVM from source for hours. Apple Clang is
+    # not a substitute (no llvm-config/headers/libs for
+    # embedding — see RELEASING.md). So this job verifies the
+    # native x86_64 transpiler+XIL build that release.yml ships.
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: brew install cmake ninja
+      - name: Build (no LLVM)
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_LLVM=OFF
+          cmake --build build --parallel
+      - name: Smoke test (transpiler + XIL)
+        run: |
+          ./build/xphage --version
+          mkdir -p /tmp/smoke && cd /tmp/smoke
+          printf 'beam "hello from xphage"\n' > hello.xp
+          for be in transpiler xil; do
+            echo "== backend: $be =="
+            "$GITHUB_WORKSPACE/build/xphage" --backend=$be hello.xp
+          done
+
+  windows:
+    name: Windows x86_64 (MSVC + LLVM 18, smoke)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # LLVM on Windows: the official installer / Chocolatey
+      # `choco install llvm` package is TOOLCHAIN-ONLY — it ships
+      # no llvm-config.exe, no LLVMConfig.cmake and no headers/
+      # import libraries, so it CANNOT build our LLVM backend.
+      # The artefact that can is the llvmorg clang+llvm tarball
+      # (headers + .lib files + tools, like the Linux/macOS
+      # tarballs). It is MSVC-built, so the compiler must be
+      # built with MSVC too (matching CRT) — hence the Visual
+      # Studio generator below, not Ninja/MinGW. Same approach
+      # as release.yml. (None of this has run on a real Windows
+      # runner yet — see RELEASING.md.)
+      - name: Install LLVM 18 (llvmorg prebuilt tarball, checksum-verified)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz"
+          $sha = "22c5907db053026cc2a8ff96d21c0f642a90d24d66c23c6d28ee7b1d572b82e8"
+          Invoke-WebRequest -Uri $url -OutFile llvm.tar.xz
+          $actual = (Get-FileHash -Algorithm SHA256 llvm.tar.xz).Hash.ToLower()
+          if ($actual -ne $sha) { throw "LLVM tarball SHA-256 mismatch: $actual" }
+          tar -xf llvm.tar.xz
+          $dir = (Get-ChildItem -Directory -Filter "clang+llvm-*" | Select-Object -First 1).FullName
+          "LLVM_DIR=$dir\lib\cmake\llvm" | Out-File -Append $env:GITHUB_ENV
+      # Generated programs currently link via `g++` (hardcoded in
+      # interface.cpp), so MinGW g++ must be on PATH for the
+      # smoke test. MinGW is ONLY for generated programs — it
+      # must never build the compiler itself (see above). The
+      # MSVC-built xprt.lib + MinGW link combination is itself
+      # unverified; a cl.exe/link.exe path in the compiler is
+      # future work (RELEASING.md).
+      - name: MinGW g++ for generated-program linking
+        shell: bash
+        run: |
+          C:/msys64/usr/bin/pacman.exe -S --noconfirm mingw-w64-x86_64-gcc
+          echo "C:\msys64\mingw64\bin" >> "$GITHUB_PATH"
+      - name: Build (MSVC, Visual Studio generator)
+        shell: bash
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64             -DENABLE_LLVM=ON -DLLVM_DIR="$LLVM_DIR"
+          cmake --build build --config Release --parallel
+      # Non-blocking: generated-program linking on Windows is
+      # not yet verified (see RELEASING.md). The build above IS
+      # blocking; a smoke failure shows loudly in the summary.
+      - name: Smoke test (all backends, non-blocking)
+        shell: bash
+        continue-on-error: true
+        run: |
+          ./build/Release/xphage.exe --version
+          mkdir -p /tmp/smoke && cd /tmp/smoke
+          printf 'beam "hello from xphage"\n' > hello.xp
+          for be in transpiler xil llvm; do
+            echo "== backend: $be =="
+            "$GITHUB_WORKSPACE/build/Release/xphage.exe" --backend=$be hello.xp
+          done
+
+  docker:
+    name: Docker image (build + smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: |
+          VERSION=$(cat VERSION)
+          docker build --build-arg XPHAGE_VERSION="$VERSION" \
+            -t "xphage:$VERSION" .
+      - name: Smoke test image
+        run: |
+          VERSION=$(cat VERSION)
+          docker run --rm "xphage:$VERSION" --version
+          mkdir -p /tmp/dockersmoke
+          printf 'beam "hello from docker"\n' > /tmp/dockersmoke/hello.xp
+          docker run --rm -v /tmp/dockersmoke:/workspace \
+            "xphage:$VERSION" --backend=llvm /workspace/hello.xp

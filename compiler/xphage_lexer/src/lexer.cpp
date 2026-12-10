@@ -1,5 +1,5 @@
 // ============================================================
-// X-Phage Lexer v4.0.0
+// X-Phage Lexer
 // Complete Phase 1-3 tokenizer with f-strings, all operators
 // AeonCoreX Lab
 // ============================================================
@@ -125,6 +125,82 @@ void Lexer::skip_ws_and_comments() {
     }
 }
 
+// ── UTF-8 and escapes ─────────────────────────────────────────
+static void append_utf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80)         { out += (char)cp; }
+    else if (cp < 0x800)   { out += (char)(0xC0 | (cp >> 6));  out += (char)(0x80 | (cp & 0x3F)); }
+    else if (cp < 0x10000) { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F));
+                             out += (char)(0x80 | (cp & 0x3F)); }
+    else                   { out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 0x3F));
+                             out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+}
+
+// One escape sequence (the backslash is already consumed):
+//   \n \r \t \0 \\ \' \" \{  \xNN (<= 0x7F)  \u{H...} (a Unicode scalar value)
+bool Lexer::lex_escape(uint32_t& cp) {
+    char esc = advance();
+    switch (esc) {
+        case 'n':  cp = '\n'; return true;
+        case 'r':  cp = '\r'; return true;
+        case 't':  cp = '\t'; return true;
+        case '0':  cp = 0;    return true;
+        case '\\': cp = '\\'; return true;
+        case '\'': cp = '\''; return true;
+        case '"':  cp = '"';  return true;
+        case '{':  cp = '{';  return true;
+        case 'x': {
+            uint32_t v = 0; int n = 0;
+            while (n < 2 && pos_ < src_.size() && isxdigit((unsigned char)peek())) {
+                char c = advance(); v = v * 16 + (isdigit((unsigned char)c) ? c - '0' : tolower(c) - 'a' + 10); n++;
+            }
+            if (n != 2 || v > 0x7F) return false;
+            cp = v; return true;
+        }
+        case 'u': {
+            if (peek() != '{') return false;
+            advance();
+            uint32_t v = 0; int n = 0;
+            while (pos_ < src_.size() && isxdigit((unsigned char)peek()) && n < 8) {
+                char c = advance(); v = v * 16 + (isdigit((unsigned char)c) ? c - '0' : tolower(c) - 'a' + 10); n++;
+            }
+            if (peek() != '}' || n == 0) return false;
+            advance();
+            if (v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF)) return false;
+            cp = v; return true;
+        }
+        default: return false;
+    }
+}
+
+// ── Char literal: 'a'  '\n'  '\u{1F600}'  'é' ─────────────────────
+// The value is the Unicode scalar value in decimal (source text is UTF-8).
+Token Lexer::lex_char() {
+    uint32_t ln = line_, cl = col_;
+    advance(); // opening '
+    uint32_t cp = 0;
+    bool ok = true;
+    if (pos_ >= src_.size()) { ok = false; }
+    else if (peek() == '\\') {
+        advance();
+        if (!lex_escape(cp)) { error("Invalid escape in char literal", ln, cl); cp = 0xFFFD; }
+    } else if (peek() == '\'' || peek() == '\n') {
+        ok = false;
+    } else {
+        unsigned char b0 = (unsigned char)advance();
+        int extra = b0 < 0x80 ? 0 : (b0 >> 5) == 6 ? 1 : (b0 >> 4) == 14 ? 2 : (b0 >> 3) == 30 ? 3 : -1;
+        if (extra < 0) { error("Invalid UTF-8 in char literal", ln, cl); cp = 0xFFFD; }
+        else {
+            cp = extra == 0 ? b0 : (extra == 1 ? (b0 & 0x1F) : extra == 2 ? (b0 & 0x0F) : (b0 & 0x07));
+            for (int i = 0; i < extra && pos_ < src_.size(); i++)
+                cp = (cp << 6) | ((unsigned char)advance() & 0x3F);
+        }
+    }
+    if (ok && peek() == '\'') advance();
+    else error("Unterminated or empty char literal (expected a single character between '...')", ln, cl);
+    Token t; t.type = CHAR_LIT; t.value = std::to_string(cp); t.line = ln; t.col = cl;
+    return t;
+}
+
 // ── f-string: f"Hello {name}, score: {score}" ──────────────
 // Stored as FSTRING with raw interpolated text intact
 Token Lexer::lex_fstring() {
@@ -134,14 +210,14 @@ Token Lexer::lex_fstring() {
     while (pos_ < src_.size() && peek() != '"') {
         if (peek() == '\\' && pos_ + 1 < src_.size()) {
             advance();
-            char esc = advance();
-            switch(esc) {
-                case 'n': raw += '\n'; break;
-                case 't': raw += '\t'; break;
-                case '"': raw += '"';  break;
-                case '\\': raw += '\\'; break;
-                case '{': raw += '{'; break;
-                default:  raw += '\\'; raw += esc; break;
+            uint32_t cp = 0;
+            size_t before = pos_;
+            if (lex_escape(cp)) {
+                // `\{` stays a literal brace; the others are the character itself
+                append_utf8(raw, cp);
+            } else {
+                raw += '\\'; raw += src_[before];   // unknown escape: kept as written
+                pos_ = before + 1;
             }
         } else {
             raw += advance();
@@ -164,13 +240,13 @@ Token Lexer::lex_string() {
     while (pos_ < src_.size() && peek() != '"') {
         if (peek() == '\\' && pos_ + 1 < src_.size()) {
             advance();
-            char esc = advance();
-            switch(esc) {
-                case 'n':  s += '\n'; break;
-                case 't':  s += '\t'; break;
-                case '"':  s += '"';  break;
-                case '\\': s += '\\'; break;
-                default:   s += '\\'; s += esc; break;
+            uint32_t cp = 0;
+            size_t before = pos_;
+            if (lex_escape(cp)) {
+                append_utf8(s, cp);
+            } else {
+                s += '\\'; s += src_[before];       // unknown escape: kept as written
+                pos_ = before + 1;
             }
         } else {
             s += advance();
@@ -344,6 +420,7 @@ std::vector<Token> Lexer::tokenize() {
 
         // ── Number ────────────────────────────────────────────
         if (isdigit(c)) { toks.push_back(lex_number()); continue; }
+        if (c == '\'') { toks.push_back(lex_char()); continue; }
 
         // ── Identifier / keyword ─────────────────────────────
         if (isalpha(c) || c == '_') { toks.push_back(lex_word()); continue; }

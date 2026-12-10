@@ -1,120 +1,415 @@
-// ============================================================
-// X-Phage Standard Library — Collections Module v4.0.0
-// ~link "collections"
-// ============================================================
+// collections -- typed generic helpers over the builtin Vec/Map/Set
+//
+//     ~link "collections"
+//
+// This module used to be a string-handle API: every collection was a
+// newline-encoded `str` and ~95 free functions (vec_push, map_new,
+// queue_pop, zip, ...) pushed those strings around, implemented by a
+// C++ prelude inside the transpiler. That API is GONE -- the functions,
+// the prelude, and the analyzer's builtin seeding for them were all
+// removed. Vec<T>, Map<K, V> and Set<T> are real builtin generic types
+// now, with methods, and this module is ordinary XPhage: generic
+// helper pulses on top of those methods, running identically on all
+// three backends. (The LLVM backend's Map/Set are an open-addressing
+// hash table in the xprt runtime; the C++ backends use std::map /
+// std::set. The semantics below are the converged contract.)
+//
+// Semantics contract (identical on transpiler / LLVM / XIL)
+//   * Plain (unqualified) Vec/Map/Set parameters are COPIES: mutating
+//     the parameter does not affect the caller's value. `ref` reads
+//     the caller's value; `mut_ref` mutates it.
+//   * Map.get(k) on a missing key PANICS with
+//     "panic: Map.get: key not present" on every backend -- it never
+//     returns a silent default. Use map_get below when absence is
+//     expected: it returns Option<V>.
+//   * Map.set(k, v) overwrites and returns the stored value.
+//     Map.remove(k) returns how many entries were removed (0 or 1).
+//     Set.add(x) returns true iff x was newly inserted.
+//   * Enumeration order is UNSPECIFIED and differs between backends:
+//     keys()/values()/to_vec() snapshot in sorted order on the C++
+//     backends and in hash-table order on LLVM. Within one backend,
+//     keys()[i] always pairs with values()[i]. Code that needs a
+//     deterministic order uses the sorted variants below
+//     (map_keys_sorted, set_to_sorted_vec, vec_sorted).
+//   * Keys and elements: Map keys and Set elements may be int-family
+//     (int/i8..i64/u8..u64/uint), bool, char, str, or a composite
+//     (enum/forge) type. Float keys are rejected with a compile-time
+//     error on every backend. Composite keys/elements compare
+//     STRUCTURALLY on every backend (discriminant/tag first, then
+//     payload/field values in declaration order) -- never by pointer
+//     identity and never by raw memory.
+//   * Vec bounds contract, identical on every backend: Vec.get /
+//     Vec.at / v[i] with an out-of-range or negative index panics with
+//     "Vec.get: index out of range"; Vec.set with "Vec.set: index out
+//     of range"; Vec.remove_at with "Vec.remove_at: index out of
+//     range"; Vec.pop on an empty Vec with "Vec.pop: empty Vec" --
+//     each a `panic:` message on stderr, exit 101, never a silent
+//     default, abort, or crash. (This convergence is recent: get used
+//     to abort via std::out_of_range on the C++ backends and silently
+//     return the slot default on LLVM, set/remove_at aborted on the
+//     C++ backends, and pop on empty segfaulted there.)
+//
+// Removed with the string-handle API (calling any of these is now an
+// ordinary undeclared-identifier error, with or without the ~link):
+//   * All handle constructors/accessors: vec_new, vec_push, vec_get,
+//     vec_set, vec_size, vec_len, vec_is_empty, vec_first, vec_last,
+//     vec_remove, vec_remove_item, vec_insert, vec_join, vec_zip,
+//     vec_enumerate, vec_from_str, map_new, map_set, map_size,
+//     map_is_empty, map_from_pairs, set_new, set_size, queue_*,
+//     stack_* -- the builtin types and their methods replace them; a
+//     Vec with push/pop IS a stack, and there is no separate queue
+//     type (a Vec with remove_at(0) covers the pattern at this scale,
+//     documented rather than faked). Some names return below with
+//     typed generic signatures (vec_contains, vec_index_of,
+//     vec_reversed, vec_sorted, vec_sum_int, vec_min_int, vec_max_int,
+//     map_merge_into, set_to_vec via Set.to_vec) -- the string-handle
+//     signatures are what is gone.
+//   * range / range_step / range_float, zip, enumerate, take, drop,
+//     chunk -- string-encoding artefacts; `for i in a..b` and index
+//     loops over snapshot Vecs cover the same ground.
+//   * Higher-order names (vec_map, vec_filter, vec_reduce, vec_each,
+//     vec_sort_by, option_map, result_map, flatten, partition,
+//     take_while, drop_while) -- these need first-class function
+//     values, which the language does not have yet. Grouping is
+//     provided without closures as group_pairs (parallel key/value
+//     Vecs) and counting as freq_of.
+//
+// Every pulse below has a body -- there are no declared-only
+// functions in this module.
 
-
-// Option<T> and Result<T, E> now live in the `core` module (real generic
-// enums written in XPhage). This module depends on it, so it is loaded for you.
 ~link "core"
 
+// ── Sorting (defined first: the Map/Set helpers below call it, and
+// a generic pulse must be declared before another generic pulse
+// that calls it) ────────────────────────────────
 
-// ============================================================
-// DEPRECATED: the string-handle API below (vec_*, map_*, set_*, queue_*,
-// stack_*). Generics have landed, so collections are now real typed
-// containers built into the language:
-//
-//     atom xs: Vec<int>      = spawn Vec<int> { }       xs.push(1)  xs.get(0)  xs.len()
-//     atom m:  Map<str, int> = spawn Map<str, int> { }  m.set("a", 1)  m.get("a")  m.has("a")
-//     atom s:  Set<str>      = spawn Set<str> { }       s.add("a")  s.has("a")
-//
-// This legacy layer stores every item as a string, cannot hold an int or
-// float (`vec_push(v, 7)` does not compile), re-splits the whole handle on
-// every read, and has no implementation at all on the LLVM backend. It stays
-// only until the typed replacement (generic vec_* / map_* helpers written in
-// XPhage) lands in this module; then it is removed.
-// ============================================================
+// A sorted copy of `v` (ascending, insertion sort; the input is not
+// modified). Requires T to support `<` after specialization.
+pulse vec_sorted<T>(v: ref Vec<T>) -> Vec<T> {
+    atom out: Vec<T> = spawn Vec<T> { }
+    for i in 0..v.len() {
+        out.push(v.get(i))
+    }
+    atom n = out.len()
+    for i in 1..n {
+        shadow j = i
+        while j > 0 {
+            atom a = out.get(j - 1)
+            atom b = out.get(j)
+            if b < a {
+                out.set(j - 1, b)
+                out.set(j, a)
+                j = j - 1
+            } else {
+                break
+            }
+        }
+    }
+    return out
+}
 
-// ── Vec — dynamic array ───────────────────────────────────────
-pulse vec_new() -> str                         // returns handle
-pulse vec_push(v: str, item: auto) -> str
-pulse vec_pop(v: str) -> str                   // returns (new_v, item) pair
-pulse vec_get(v: str, i: int) -> str           // supports negative index (-1 = last)
-pulse vec_set(v: str, i: int, val: auto) -> str
-pulse vec_size(v: str) -> int
-pulse vec_len(v: str) -> int                   // alias of vec_size
-pulse vec_is_empty(v: str) -> bool
-pulse vec_first(v: str) -> str
-pulse vec_last(v: str) -> str
-pulse vec_remove(v: str, i: int) -> str
-pulse vec_remove_item(v: str, item: auto) -> str
-pulse vec_insert(v: str, i: int, item: auto) -> str
-pulse vec_contains(v: str, item: auto) -> bool
-pulse vec_index_of(v: str, item: auto) -> int  // -1 if not found
-pulse vec_reverse(v: str) -> str
-pulse vec_sort(v: str) -> str
-pulse vec_sort_by(v: str, cmp: auto) -> str
-pulse vec_filter(v: str, pred: auto) -> str
-pulse vec_map(v: str, f: auto) -> str
-pulse vec_reduce(v: str, init: auto, f: auto) -> auto
-pulse vec_each(v: str, f: auto) -> void
-pulse vec_flat(v: str) -> str
-pulse vec_unique(v: str) -> str
-pulse vec_slice(v: str, start: int, end: int) -> str
-pulse vec_concat(a: str, b: str) -> str
-pulse vec_join(v: str, sep: str) -> str
-pulse vec_zip(a: str, b: str) -> str           // → newline-separated "a_i:b_i" pairs
-pulse vec_enumerate(v: str) -> str             // → newline-separated "i:item" pairs
-pulse vec_sum(v: str) -> float                 // numeric vecs
-pulse vec_min(v: str) -> float
-pulse vec_max(v: str) -> float
-pulse vec_avg(v: str) -> float
-pulse vec_from_str(csv: str, delim: str) -> str // "a,b,c" → vec
+// ── Map helpers ──────────────────────────────────────────────────
 
-// ── Map — string key → string value ──────────────────────────
-pulse map_new() -> str
-pulse map_set(m: str, key: str, val: auto) -> str
-pulse map_get(m: str, key: str) -> str
-pulse map_get_or(m: str, key: str, default: str) -> str
-pulse map_has(m: str, key: str) -> bool
-pulse map_remove(m: str, key: str) -> str
-pulse map_keys(m: str) -> str                  // newline-separated keys
-pulse map_values(m: str) -> str                // newline-separated values
-pulse map_size(m: str) -> int
-pulse map_is_empty(m: str) -> bool
-pulse map_merge(a: str, b: str) -> str
-pulse map_from_pairs(csv: str) -> str          // "k1=v1\nk2=v2" → map
+// Look up `k`, returning Option.None when absent (never panics,
+// never a silent default).
+pulse map_get<K, V>(m: ref Map<K, V>, k: K) -> Option<V> {
+    if m.has(k) {
+        return Option.Some(m.get(k))
+    }
+    return Option.None
+}
 
-// ── Set ───────────────────────────────────────────────────────
-pulse set_new() -> str
-pulse set_add(s: str, item: auto) -> str
-pulse set_remove(s: str, item: auto) -> str
-pulse set_contains(s: str, item: auto) -> bool
-pulse set_size(s: str) -> int
-pulse set_union(a: str, b: str) -> str
-pulse set_intersect(a: str, b: str) -> str
-pulse set_diff(a: str, b: str) -> str          // items in a not in b
-pulse set_to_vec(s: str) -> str
-pulse set_from_vec(v: str) -> str
+// Look up `k`, returning `fallback` when absent.
+pulse map_get_or<K, V>(m: ref Map<K, V>, k: K, fallback: V) -> V {
+    if m.has(k) {
+        return m.get(k)
+    }
+    return fallback
+}
 
-// ── Queue (FIFO) ──────────────────────────────────────────────
-pulse queue_new() -> str
-pulse queue_push(q: str, item: auto) -> str
-pulse queue_pop(q: str) -> str                 // returns new_q (front removed)
-pulse queue_peek(q: str) -> str                // front item
-pulse queue_size(q: str) -> int
-pulse queue_is_empty(q: str) -> bool
+// Insert or overwrite; returns the previous value, if any.
+pulse map_put<K, V>(m: mut_ref Map<K, V>, k: K, v: V) -> Option<V> {
+    atom prev = map_get(m, k)
+    m.set(k, v)
+    return prev
+}
 
-// ── Stack (LIFO) ──────────────────────────────────────────────
-pulse stack_new() -> str
-pulse stack_push(s: str, item: auto) -> str
-pulse stack_pop(s: str) -> str                 // returns new_s (top removed)
-pulse stack_peek(s: str) -> str                // top item
-pulse stack_size(s: str) -> int
-pulse stack_is_empty(s: str) -> bool
+// Remove `k`; returns the removed value, if any.
+pulse map_remove<K, V>(m: mut_ref Map<K, V>, k: K) -> Option<V> {
+    atom prev = map_get(m, k)
+    m.remove(k)
+    return prev
+}
 
-// ── Range / iterator helpers ──────────────────────────────────
-pulse range(start: int, end: int) -> str       // newline-separated integers
-pulse range_step(start: int, end: int, step: int) -> str
-pulse range_float(start: float, end: float, step: float) -> str
+pulse map_has<K, V>(m: ref Map<K, V>, k: K) -> bool {
+    return m.has(k)
+}
 
-// ── Functional helpers ────────────────────────────────────────
-pulse zip(a: str, b: str) -> str               // → "a_0:b_0\na_1:b_1\n..."
-pulse enumerate(v: str) -> str                 // → "0:item0\n1:item1\n..."
-pulse flatten(v: str) -> str                   // nested newlines → single level
-pulse partition(v: str, pred: auto) -> str     // → "true_items||false_items"
-pulse take(v: str, n: int) -> str
-pulse drop(v: str, n: int) -> str
-pulse take_while(v: str, pred: auto) -> str
-pulse drop_while(v: str, pred: auto) -> str
-pulse chunk(v: str, size: int) -> str          // split into groups of size
+pulse map_len<K, V>(m: ref Map<K, V>) -> int {
+    return m.len()
+}
+
+pulse map_is_empty<K, V>(m: ref Map<K, V>) -> bool {
+    return m.is_empty()
+}
+
+pulse map_clear<K, V>(m: mut_ref Map<K, V>) {
+    m.clear()
+}
+
+pulse map_keys<K, V>(m: ref Map<K, V>) -> Vec<K> {
+    return m.keys()
+}
+
+pulse map_values<K, V>(m: ref Map<K, V>) -> Vec<V> {
+    return m.values()
+}
+
+// Copy every entry of `src` into `dst` (src wins on key conflicts).
+pulse map_merge_into<K, V>(dst: mut_ref Map<K, V>, src: ref Map<K, V>) {
+    atom ks = src.keys()
+    for i in 0..ks.len() {
+        atom k = ks.get(i)
+        probe map_get(src, k) {
+            diverge Option.Some(v) -> {
+                dst.set(k, v)
+            }
+            diverge Option.None -> {
+            }
+        }
+    }
+}
+
+// The map's keys as a Vec, sorted ascending -- the deterministic
+// enumeration. (Enumeration itself is unspecified; see the header.)
+pulse map_keys_sorted<K, V>(m: ref Map<K, V>) -> Vec<K> {
+    atom ks = m.keys()
+    return vec_sorted(ks)
+}
+
+// ── Set helpers ──────────────────────────────────────────────────
+
+pulse set_has<T>(s: ref Set<T>, x: T) -> bool {
+    return s.has(x)
+}
+
+// Insert; returns true iff `x` was newly inserted.
+pulse set_put<T>(s: mut_ref Set<T>, x: T) -> bool {
+    return s.add(x)
+}
+
+// Remove; returns true iff `x` was present.
+pulse set_discard<T>(s: mut_ref Set<T>, x: T) -> bool {
+    return s.remove(x) > 0
+}
+
+pulse set_len<T>(s: ref Set<T>) -> int {
+    return s.len()
+}
+
+pulse set_is_empty<T>(s: ref Set<T>) -> bool {
+    return s.is_empty()
+}
+
+pulse set_clear<T>(s: mut_ref Set<T>) {
+    s.clear()
+}
+
+pulse set_from_vec<T>(v: ref Vec<T>) -> Set<T> {
+    atom out: Set<T> = spawn Set<T> { }
+    for i in 0..v.len() {
+        out.add(v.get(i))
+    }
+    return out
+}
+
+pulse set_union<T>(a: ref Set<T>, b: ref Set<T>) -> Set<T> {
+    atom out: Set<T> = spawn Set<T> { }
+    atom av = a.to_vec()
+    for i in 0..av.len() {
+        out.add(av.get(i))
+    }
+    atom bv = b.to_vec()
+    for i in 0..bv.len() {
+        out.add(bv.get(i))
+    }
+    return out
+}
+
+pulse set_intersect<T>(a: ref Set<T>, b: ref Set<T>) -> Set<T> {
+    atom out: Set<T> = spawn Set<T> { }
+    atom av = a.to_vec()
+    for i in 0..av.len() {
+        atom x = av.get(i)
+        if b.has(x) {
+            out.add(x)
+        }
+    }
+    return out
+}
+
+// Elements of `a` that are not in `b`.
+pulse set_diff<T>(a: ref Set<T>, b: ref Set<T>) -> Set<T> {
+    atom out: Set<T> = spawn Set<T> { }
+    atom av = a.to_vec()
+    for i in 0..av.len() {
+        atom x = av.get(i)
+        if b.has(x) {
+        } else {
+            out.add(x)
+        }
+    }
+    return out
+}
+
+// True iff every element of `a` is in `b`.
+pulse set_is_subset<T>(a: ref Set<T>, b: ref Set<T>) -> bool {
+    atom av = a.to_vec()
+    for i in 0..av.len() {
+        if b.has(av.get(i)) {
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+pulse set_equals<T>(a: ref Set<T>, b: ref Set<T>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    return set_is_subset(a, b)
+}
+
+// The set's elements as a Vec, sorted ascending -- deterministic.
+pulse set_to_sorted_vec<T>(s: ref Set<T>) -> Vec<T> {
+    atom v = s.to_vec()
+    return vec_sorted(v)
+}
+
+// ── Vec helpers ──────────────────────────────────────────────────
+
+pulse vec_contains<T>(v: ref Vec<T>, x: T) -> bool {
+    for i in 0..v.len() {
+        if v.get(i) == x {
+            return true
+        }
+    }
+    return false
+}
+
+// Index of the first occurrence of `x`, or Option.None.
+pulse vec_index_of<T>(v: ref Vec<T>, x: T) -> Option<int> {
+    for i in 0..v.len() {
+        if v.get(i) == x {
+            return Option.Some(i)
+        }
+    }
+    return Option.None
+}
+
+// How many elements equal `x`.
+pulse vec_count<T>(v: ref Vec<T>, x: T) -> int {
+    shadow n = 0
+    for i in 0..v.len() {
+        if v.get(i) == x {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+// A reversed copy of `v` (the input is not modified).
+pulse vec_reversed<T>(v: ref Vec<T>) -> Vec<T> {
+    atom out: Vec<T> = spawn Vec<T> { }
+    // Forward loop with a mirrored index: counting a signed index
+    // down to -1 is not portable here (Vec.len() is size_t in the
+    // C++ backends, so `len() - 1` on an empty Vec wraps).
+    for i in 0..v.len() {
+        out.push(v.get(v.len() - 1 - i))
+    }
+    return out
+}
+
+// De-duplicated copy of `v` (first occurrence wins; order of the
+// result is unspecified -- it comes from a Set snapshot). T must be
+// a valid Set element type (see the header's key contract).
+pulse vec_dedup<T>(v: ref Vec<T>) -> Vec<T> {
+    atom s = set_from_vec(v)
+    return s.to_vec()
+}
+
+pulse vec_sum_int(v: ref Vec<int>) -> int {
+    shadow total = 0
+    for i in 0..v.len() {
+        total = total + v.get(i)
+    }
+    return total
+}
+
+pulse vec_min_int(v: ref Vec<int>) -> Option<int> {
+    if v.is_empty() {
+        return Option.None
+    }
+    shadow best = v.get(0)
+    for i in 1..v.len() {
+        atom x = v.get(i)
+        if x < best {
+            best = x
+        }
+    }
+    return Option.Some(best)
+}
+
+pulse vec_max_int(v: ref Vec<int>) -> Option<int> {
+    if v.is_empty() {
+        return Option.None
+    }
+    shadow best = v.get(0)
+    for i in 1..v.len() {
+        atom x = v.get(i)
+        if x > best {
+            best = x
+        }
+    }
+    return Option.Some(best)
+}
+
+// ── Counting and grouping (no closures needed) ───────────────────
+
+// Frequency count: how many times each distinct element occurs.
+pulse freq_of<T>(v: ref Vec<T>) -> Map<T, int> {
+    atom out: Map<T, int> = spawn Map<T, int> { }
+    for i in 0..v.len() {
+        atom x = v.get(i)
+        if out.has(x) {
+            out.set(x, out.get(x) + 1)
+        } else {
+            out.set(x, 1)
+        }
+    }
+    return out
+}
+
+// Group values by key from two parallel Vecs: keys[i] groups
+// vals[i]. Iterates to the shorter of the two lengths.
+pulse group_pairs<K, V>(keys: ref Vec<K>, vals: ref Vec<V>) -> Map<K, Vec<V>> {
+    atom out: Map<K, Vec<V>> = spawn Map<K, Vec<V>> { }
+    shadow n = keys.len()
+    if vals.len() < n {
+        n = vals.len()
+    }
+    for i in 0..n {
+        atom k = keys.get(i)
+        if out.has(k) {
+            atom bucket = out.get(k)
+            bucket.push(vals.get(i))
+            out.set(k, bucket)
+        } else {
+            atom bucket: Vec<V> = spawn Vec<V> { }
+            bucket.push(vals.get(i))
+            out.set(k, bucket)
+        }
+    }
+    return out
+}

@@ -1,76 +1,851 @@
-// ============================================================
-// X-Phage Standard Library — String Module v4.0.0
-// ~link "string"
-// ============================================================
+// string -- text processing for UTF-8 `str`, written in XPhage
+//
+//     ~link "string"
+//
+// Everything here is ordinary XPhage built on the five `str` primitives
+// (len, byte_at, char_at, char_len_at, slice) and the `char` type, so the same
+// source runs on every backend. There is no C++ behind it.
+//
+// Conventions
+//   * Indices that come from the primitives (`str_find`, `str_slice`, `str_len`)
+//     are BYTE offsets into the UTF-8 text. Anything described as a "count" or a
+//     "width" (`str_char_count`, `str_pad_*`, `str_left`/`str_right`, `str_char_at`)
+//     is in CHARACTERS (Unicode scalar values).
+//   * Case mapping and character classes are ASCII only. There are no Unicode
+//     tables; non-ASCII characters pass through unchanged.
+//   * Whitespace means ASCII whitespace: space, \t \n \v \f \r.
+//   * A call that cannot succeed returns `Result` (parsing) or `Option` -- never
+//     an empty string or 0 standing in for failure. The `str_to_*` forms kept for
+//     the book's examples PANIC on bad input; use `str_parse_*` to handle it.
+//   * Out-of-range slice/char indices panic, as the `slice` primitive does.
+//
+// Names starting `strx_` are private helpers.
+//
+// Not here: regular expressions (`str_matches`, `str_regex_*`). They need a regex
+// engine, which belongs in a package, not in the language's text core.
 
-// ── Search ────────────────────────────────────────────────────
-pulse str_contains(s: str, sub: str) -> bool
-pulse str_find(s: str, sub: str) -> int        // -1 if not found
-pulse str_find_last(s: str, sub: str) -> int
-pulse str_count(s: str, sub: str) -> int       // count occurrences
-pulse str_starts_with(s: str, prefix: str) -> bool
-pulse str_ends_with(s: str, suffix: str) -> bool
-pulse str_is_empty(s: str) -> bool
-pulse str_is_blank(s: str) -> bool             // empty or only whitespace
+~link "core"
 
-// ── Transform ─────────────────────────────────────────────────
-pulse str_upper(s: str) -> str
-pulse str_lower(s: str) -> str
-pulse str_title(s: str) -> str                 // Title Case
-pulse str_trim(s: str) -> str                  // both ends
-pulse str_trim_left(s: str) -> str
-pulse str_trim_right(s: str) -> str
-pulse str_trim_chars(s: str, chars: str) -> str
-pulse str_reverse(s: str) -> str
-pulse str_repeat(s: str, n: int) -> str
+// ============================================================ chars (ASCII)
 
-// ── Slice / Substring ─────────────────────────────────────────
-pulse str_slice(s: str, start: int, end: int) -> str
-pulse str_left(s: str, n: int) -> str          // first n chars
-pulse str_right(s: str, n: int) -> str         // last n chars
-pulse str_char_at(s: str, i: int) -> str       // single char as str
-pulse str_len(s: str) -> int
+pulse char_is_digit(c: char) -> bool {
+    return c >= '0' && c <= '9'
+}
 
-// ── Split / Join ──────────────────────────────────────────────
-pulse str_split(s: str, delim: str) -> str     // → newline-separated parts
-pulse str_split_lines(s: str) -> str           // split on \n
-pulse str_split_words(s: str) -> str           // split on whitespace
-pulse str_join(parts: str, sep: str) -> str    // newline-separated → joined
+pulse char_is_lower(c: char) -> bool {
+    return c >= 'a' && c <= 'z'
+}
 
-// ── Replace ───────────────────────────────────────────────────
-pulse str_replace(s: str, from: str, to: str) -> str
-pulse str_replace_first(s: str, from: str, to: str) -> str
-pulse str_remove(s: str, sub: str) -> str
+pulse char_is_upper(c: char) -> bool {
+    return c >= 'A' && c <= 'Z'
+}
 
-// ── Padding / Alignment ───────────────────────────────────────
-pulse str_pad_left(s: str, width: int, ch: str) -> str
-pulse str_pad_right(s: str, width: int, ch: str) -> str
-pulse str_center(s: str, width: int, ch: str) -> str
+pulse char_is_alpha(c: char) -> bool {
+    return char_is_lower(c) || char_is_upper(c)
+}
 
-// ── Conversion ────────────────────────────────────────────────
-pulse str_to_int(s: str) -> int
-pulse str_to_float(s: str) -> float
-pulse str_to_bool(s: str) -> bool              // "true"/"1"/"yes" → true
-pulse int_to_str(v: int) -> str
-pulse float_to_str(v: float) -> str
-pulse bool_to_str(v: bool) -> str
-pulse str_to_hex(s: str) -> str                // encode each byte as 2-char hex
-pulse hex_to_str(s: str) -> str
+pulse char_is_alnum(c: char) -> bool {
+    return char_is_alpha(c) || char_is_digit(c)
+}
 
-// ── Regex ─────────────────────────────────────────────────────
-pulse str_matches(s: str, pattern: str) -> bool
-pulse str_regex_find(s: str, pattern: str) -> str    // first match or ""
-pulse str_regex_find_all(s: str, pattern: str) -> str // newline-separated matches
-pulse str_regex_replace(s: str, pattern: str, rep: str) -> str
-pulse str_regex_split(s: str, pattern: str) -> str
+pulse char_is_space(c: char) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u{b}' || c == '\u{c}'
+}
 
-// ── Format ────────────────────────────────────────────────────
-pulse str_format_int(v: int, width: int, fill: str) -> str
-pulse str_format_float(v: float, decimals: int) -> str
-pulse str_format_hex(v: int) -> str            // "0x1f3a"
-pulse str_format_bin(v: int) -> str            // "0b10110"
+pulse char_to_upper(c: char) -> char {
+    if char_is_lower(c) { return cast(cast(c, u32) - 32u32, char) }
+    return c
+}
 
-// ── Unicode helpers ───────────────────────────────────────────
-pulse str_char_count(s: str) -> int            // Unicode codepoints (≠ bytes)
-pulse str_is_ascii(s: str) -> bool
-pulse str_is_utf8(s: str) -> bool
+pulse char_to_lower(c: char) -> char {
+    if char_is_upper(c) { return cast(cast(c, u32) + 32u32, char) }
+    return c
+}
+
+// '7' -> Some(7); anything that is not 0-9 -> None.
+pulse char_to_digit(c: char) -> Option<int> {
+    if char_is_digit(c) { return Option.Some(cast(cast(c, u32) - 48u32, int)) }
+    return Option.None
+}
+
+// The one-character string for `c`.
+pulse char_to_str(c: char) -> str {
+    return f"{c}"
+}
+
+// ============================================================ private helpers
+
+pulse strx_is_space_byte(b: u8) -> bool {
+    return b == 32u8 || (b >= 9u8 && b <= 13u8)
+}
+
+// Is the character `c` one of the characters of `set`?
+pulse strx_set_has(set: str, c: char) -> bool {
+    shadow i = 0
+    while i < set.len() {
+        if set.char_at(i) == c { return true }
+        i += set.char_len_at(i)
+    }
+    return false
+}
+
+// 0..15 -> "0".."f"
+pulse strx_hex_digit(n: int) -> str {
+    atom digits = "0123456789abcdef"
+    return digits.slice(n, n + 1)
+}
+
+// Value of an ASCII hex digit byte, or -1.
+pulse strx_hex_value(b: u8) -> int {
+    if b >= 48u8 && b <= 57u8 { return cast(b, int) - 48 }
+    if b >= 97u8 && b <= 102u8 { return cast(b, int) - 87 }
+    if b >= 65u8 && b <= 70u8 { return cast(b, int) - 55 }
+    return -1
+}
+
+// Does `sub` occur in `s` exactly at byte offset `i`?
+pulse strx_match_at(s: str, sub: str, i: int) -> bool {
+    atom m = sub.len()
+    if i < 0 || i + m > s.len() { return false }
+    shadow j = 0
+    while j < m {
+        if s.byte_at(i + j) != sub.byte_at(j) { return false }
+        j += 1
+    }
+    return true
+}
+
+// ============================================================ size and shape
+
+// Length in BYTES.
+pulse str_len(s: str) -> int {
+    return s.len()
+}
+
+// Same as str_len (the name used in the language book).
+pulse str_length(s: str) -> int {
+    return s.len()
+}
+
+// Length in characters.
+pulse str_char_count(s: str) -> int {
+    shadow i = 0
+    shadow n = 0
+    while i < s.len() {
+        i += s.char_len_at(i)
+        n += 1
+    }
+    return n
+}
+
+pulse str_is_empty(s: str) -> bool {
+    return s.len() == 0
+}
+
+// Empty, or only ASCII whitespace.
+pulse str_is_blank(s: str) -> bool {
+    shadow i = 0
+    while i < s.len() {
+        if !strx_is_space_byte(s.byte_at(i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+pulse str_is_ascii(s: str) -> bool {
+    shadow i = 0
+    while i < s.len() {
+        if s.byte_at(i) >= 128u8 { return false }
+        i += 1
+    }
+    return true
+}
+
+// ============================================================ search
+
+// Byte offset of the first occurrence of `sub` at or after byte `from`, or -1.
+// An empty `sub` matches at `from`. `from` below 0 counts as 0; past the end, -1.
+pulse str_find_from(s: str, sub: str, from: int) -> int {
+    shadow i = from
+    if i < 0 { i = 0 }
+    atom last = s.len() - sub.len()
+    while i <= last {
+        if strx_match_at(s, sub, i) { return i }
+        i += 1
+    }
+    return -1
+}
+
+pulse str_find(s: str, sub: str) -> int {
+    return str_find_from(s, sub, 0)
+}
+
+// Byte offset of the last occurrence of `sub`, or -1. An empty `sub` matches at the end.
+pulse str_find_last(s: str, sub: str) -> int {
+    shadow i = s.len() - sub.len()
+    while i >= 0 {
+        if strx_match_at(s, sub, i) { return i }
+        i -= 1
+    }
+    return -1
+}
+
+pulse str_contains(s: str, sub: str) -> bool {
+    return str_find_from(s, sub, 0) >= 0
+}
+
+pulse str_starts_with(s: str, prefix: str) -> bool {
+    return strx_match_at(s, prefix, 0)
+}
+
+pulse str_ends_with(s: str, suffix: str) -> bool {
+    return strx_match_at(s, suffix, s.len() - suffix.len())
+}
+
+// Non-overlapping occurrences of `sub`, scanning left to right. An empty `sub` counts 0.
+pulse str_count(s: str, sub: str) -> int {
+    if sub.len() == 0 { return 0 }
+    shadow n = 0
+    shadow pos = str_find_from(s, sub, 0)
+    while pos >= 0 {
+        n += 1
+        pos = str_find_from(s, sub, pos + sub.len())
+    }
+    return n
+}
+
+// ============================================================ slicing
+
+// Bytes [start, end). Panics if out of range or reversed.
+pulse str_slice(s: str, start: int, end: int) -> str {
+    return s.slice(start, end)
+}
+
+pulse str_slice_from(s: str, start: int) -> str {
+    return s.slice(start, s.len())
+}
+
+pulse str_slice_to(s: str, end: int) -> str {
+    return s.slice(0, end)
+}
+
+// The first `n` characters (all of `s` if it is shorter; "" for n <= 0).
+pulse str_left(s: str, n: int) -> str {
+    shadow i = 0
+    shadow taken = 0
+    while i < s.len() && taken < n {
+        i += s.char_len_at(i)
+        taken += 1
+    }
+    return s.slice(0, i)
+}
+
+// The last `n` characters (all of `s` if it is shorter; "" for n <= 0).
+pulse str_right(s: str, n: int) -> str {
+    atom total = str_char_count(s)
+    if n >= total { return s }
+    if n <= 0 { return "" }
+    shadow i = 0
+    shadow skip = total - n
+    while skip > 0 {
+        i += s.char_len_at(i)
+        skip -= 1
+    }
+    return s.slice(i, s.len())
+}
+
+// The character at CHARACTER index `i` as a one-character string. A negative `i`
+// counts from the end (-1 is the last character). Panics when out of range.
+pulse str_char_at(s: str, i: int) -> str {
+    shadow idx = i
+    if idx < 0 { idx = idx + str_char_count(s) }
+    if idx < 0 { panic("str_char_at: index out of range") }
+    shadow pos = 0
+    shadow k = 0
+    while pos < s.len() {
+        if k == idx { return s.slice(pos, pos + s.char_len_at(pos)) }
+        pos += s.char_len_at(pos)
+        k += 1
+    }
+    panic("str_char_at: index out of range")
+    return ""
+}
+
+// ============================================================ case, trim, reverse
+
+pulse str_upper(s: str) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < s.len() {
+        out = out + char_to_str(char_to_upper(s.char_at(i)))
+        i += s.char_len_at(i)
+    }
+    return out
+}
+
+pulse str_lower(s: str) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < s.len() {
+        out = out + char_to_str(char_to_lower(s.char_at(i)))
+        i += s.char_len_at(i)
+    }
+    return out
+}
+
+// First letter of every word upper-case, the rest lower-case. A word is a run of
+// non-whitespace characters.
+pulse str_title(s: str) -> str {
+    shadow out = ""
+    shadow i = 0
+    shadow at_start = true
+    while i < s.len() {
+        atom c = s.char_at(i)
+        if char_is_space(c) {
+            out = out + char_to_str(c)
+            at_start = true
+        } elif at_start {
+            out = out + char_to_str(char_to_upper(c))
+            at_start = false
+        } else {
+            out = out + char_to_str(char_to_lower(c))
+        }
+        i += s.char_len_at(i)
+    }
+    return out
+}
+
+pulse str_trim_left(s: str) -> str {
+    shadow i = 0
+    while i < s.len() && strx_is_space_byte(s.byte_at(i)) { i += 1 }
+    return s.slice(i, s.len())
+}
+
+pulse str_trim_right(s: str) -> str {
+    shadow j = s.len()
+    while j > 0 && strx_is_space_byte(s.byte_at(j - 1)) { j -= 1 }
+    return s.slice(0, j)
+}
+
+pulse str_trim(s: str) -> str {
+    return str_trim_left(str_trim_right(s))
+}
+
+// Removes from both ends every character that appears in `chars`.
+pulse str_trim_chars(s: str, chars: str) -> str {
+    shadow i = 0
+    while i < s.len() && strx_set_has(chars, s.char_at(i)) { i += s.char_len_at(i) }
+    shadow j = s.len()
+    while j > i {
+        // Step back to the first byte of the previous character (skip UTF-8
+        // continuation bytes, which look like 10xxxxxx).
+        shadow k = j - 1
+        while k > i && s.byte_at(k) >= 128u8 && s.byte_at(k) < 192u8 { k -= 1 }
+        if strx_set_has(chars, s.char_at(k)) { j = k } else { break }
+    }
+    return s.slice(i, j)
+}
+
+// Reverses by character, so multi-byte characters stay intact.
+pulse str_reverse(s: str) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < s.len() {
+        atom w = s.char_len_at(i)
+        out = s.slice(i, i + w) + out
+        i += w
+    }
+    return out
+}
+
+// `s` repeated `n` times ("" for n <= 0).
+pulse str_repeat(s: str, n: int) -> str {
+    shadow out = ""
+    shadow k = 0
+    while k < n {
+        out = out + s
+        k += 1
+    }
+    return out
+}
+
+// ============================================================ split and join
+
+// Splits on every occurrence of `delim`. "a,,b" on "," is ["a", "", "b"]; an empty
+// `s` gives [""]. An empty `delim` splits into characters.
+pulse str_split(s: str, delim: str) -> Vec<str> {
+    atom out: Vec<str> = spawn Vec<str> { }
+    atom m = delim.len()
+    if m == 0 {
+        shadow i = 0
+        while i < s.len() {
+            atom w = s.char_len_at(i)
+            out.push(s.slice(i, i + w))
+            i += w
+        }
+        return out
+    }
+    shadow start = 0
+    shadow pos = str_find_from(s, delim, 0)
+    while pos >= 0 {
+        out.push(s.slice(start, pos))
+        start = pos + m
+        pos = str_find_from(s, delim, start)
+    }
+    out.push(s.slice(start, s.len()))
+    return out
+}
+
+// Lines split on \n; a trailing \r is dropped from each line; a final newline does
+// not produce an extra empty line.
+pulse str_split_lines(s: str) -> Vec<str> {
+    atom out: Vec<str> = spawn Vec<str> { }
+    shadow start = 0
+    shadow i = 0
+    while i < s.len() {
+        if s.byte_at(i) == 10u8 {
+            shadow e = i
+            if e > start && s.byte_at(e - 1) == 13u8 { e -= 1 }
+            out.push(s.slice(start, e))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len() {
+        shadow e2 = s.len()
+        if e2 > start && s.byte_at(e2 - 1) == 13u8 { e2 -= 1 }
+        out.push(s.slice(start, e2))
+    }
+    return out
+}
+
+// Runs of non-whitespace; no empty strings.
+pulse str_split_words(s: str) -> Vec<str> {
+    atom out: Vec<str> = spawn Vec<str> { }
+    shadow i = 0
+    shadow start = -1
+    while i < s.len() {
+        if strx_is_space_byte(s.byte_at(i)) {
+            if start >= 0 {
+                out.push(s.slice(start, i))
+                start = -1
+            }
+        } elif start < 0 {
+            start = i
+        }
+        i += 1
+    }
+    if start >= 0 { out.push(s.slice(start, s.len())) }
+    return out
+}
+
+pulse str_join(parts: ref Vec<str>, sep: str) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < parts.len() {
+        if i > 0 { out = out + sep }
+        out = out + parts.get(i)
+        i += 1
+    }
+    return out
+}
+
+// ============================================================ replace
+
+// Replaces every non-overlapping `from` with `to`, left to right. An empty `from`
+// leaves `s` unchanged.
+pulse str_replace(s: str, from: str, to: str) -> str {
+    if from.len() == 0 { return s }
+    shadow out = ""
+    shadow start = 0
+    shadow pos = str_find_from(s, from, 0)
+    while pos >= 0 {
+        out = out + s.slice(start, pos) + to
+        start = pos + from.len()
+        pos = str_find_from(s, from, start)
+    }
+    return out + s.slice(start, s.len())
+}
+
+pulse str_replace_first(s: str, from: str, to: str) -> str {
+    if from.len() == 0 { return s }
+    atom pos = str_find_from(s, from, 0)
+    if pos < 0 { return s }
+    return s.slice(0, pos) + to + s.slice(pos + from.len(), s.len())
+}
+
+pulse str_remove(s: str, sub: str) -> str {
+    return str_replace(s, sub, "")
+}
+
+// ============================================================ padding (width in characters)
+
+pulse str_pad_left(s: str, width: int, ch: char) -> str {
+    atom missing = width - str_char_count(s)
+    if missing <= 0 { return s }
+    return str_repeat(char_to_str(ch), missing) + s
+}
+
+pulse str_pad_right(s: str, width: int, ch: char) -> str {
+    atom missing = width - str_char_count(s)
+    if missing <= 0 { return s }
+    return s + str_repeat(char_to_str(ch), missing)
+}
+
+// Centres `s`; when the padding is odd the extra character goes on the right.
+pulse str_center(s: str, width: int, ch: char) -> str {
+    atom missing = width - str_char_count(s)
+    if missing <= 0 { return s }
+    atom left = missing / 2
+    return str_repeat(char_to_str(ch), left) + s + str_repeat(char_to_str(ch), missing - left)
+}
+
+// ============================================================ character-class tests (non-empty, all ASCII)
+
+pulse strx_all(s: str, kind: int) -> bool {
+    if s.len() == 0 { return false }
+    shadow i = 0
+    while i < s.len() {
+        atom c = s.char_at(i)
+        shadow ok = false
+        if kind == 0 { ok = char_is_alpha(c) }
+        elif kind == 1 { ok = char_is_digit(c) }
+        elif kind == 2 { ok = char_is_alnum(c) }
+        elif kind == 3 { ok = char_is_upper(c) }
+        else { ok = char_is_lower(c) }
+        if !ok { return false }
+        i += s.char_len_at(i)
+    }
+    return true
+}
+
+pulse str_is_alpha(s: str) -> bool { return strx_all(s, 0) }
+pulse str_is_digit(s: str) -> bool { return strx_all(s, 1) }
+pulse str_is_alnum(s: str) -> bool { return strx_all(s, 2) }
+pulse str_is_upper(s: str) -> bool { return strx_all(s, 3) }
+pulse str_is_lower(s: str) -> bool { return strx_all(s, 4) }
+
+// ============================================================ number -> text
+
+pulse int_to_str(v: int) -> str {
+    return f"{v}"
+}
+
+pulse bool_to_str(v: bool) -> str {
+    if v { return "true" }
+    return "false"
+}
+
+// Six significant digits, the same as `beam` and f-strings.
+pulse float_to_str(v: float) -> str {
+    return f"{v}"
+}
+
+// `v` with exactly `decimals` digits after the point, rounded half away from zero.
+// Falls back to float_to_str when |v| * 10^decimals does not fit a 64-bit integer
+// exactly (about 9e15), for NaN/infinity, or for `decimals` outside 0..15.
+pulse float_to_str_prec(v: float, decimals: int) -> str {
+    if decimals < 0 || decimals > 15 { return f"{v}" }
+    if v != v { return f"{v}" }
+    shadow scale = 1.0
+    shadow d = 0
+    while d < decimals {
+        scale = scale * 10.0
+        d += 1
+    }
+    shadow mag = v
+    atom negative = v < 0.0
+    if negative { mag = 0.0 - v }
+    atom scaled = mag * scale + 0.5
+    if scaled >= 9000000000000000.0 { return f"{v}" }
+    atom whole = cast(scaled, int)
+    shadow digits = f"{whole}"
+    if decimals > 0 {
+        // Left-pad with zeros so there is at least one digit before the point.
+        while digits.len() <= decimals { digits = "0" + digits }
+        digits = digits.slice(0, digits.len() - decimals) + "." + digits.slice(digits.len() - decimals, digits.len())
+    }
+    if negative && whole != 0 { return "-" + digits }
+    return digits
+}
+
+// Same as float_to_str_prec.
+pulse str_format_float(v: float, decimals: int) -> str {
+    return float_to_str_prec(v, decimals)
+}
+
+// `v` padded on the left to `width` characters with `fill`.
+pulse str_format_int(v: int, width: int, fill: char) -> str {
+    return str_pad_left(f"{v}", width, fill)
+}
+
+// "0x1f3a" (lower-case); negative numbers print as "-0x...".
+pulse str_format_hex(v: int) -> str {
+    shadow m = cast(v, u64)
+    atom negative = v < 0
+    // |v| as an unsigned value (correct for the most negative number too).
+    if negative { m = cast(0 - v, u64) }
+    if m == 0u64 { return "0x0" }
+    shadow out = ""
+    while m > 0u64 {
+        out = strx_hex_digit(cast(m % 16u64, int)) + out
+        m = m / 16u64
+    }
+    if negative { return "-0x" + out }
+    return "0x" + out
+}
+
+// "0b10110"; negative numbers print as "-0b...".
+pulse str_format_bin(v: int) -> str {
+    shadow m = cast(v, u64)
+    atom negative = v < 0
+    if negative { m = cast(0 - v, u64) }
+    if m == 0u64 { return "0b0" }
+    shadow out = ""
+    while m > 0u64 {
+        if m % 2u64 == 1u64 { out = "1" + out } else { out = "0" + out }
+        m = m / 2u64
+    }
+    if negative { return "-0b" + out }
+    return "0b" + out
+}
+
+// ============================================================ text -> number
+
+// Optional sign, then one or more decimal digits; nothing else (no spaces, no
+// underscores). Err when empty, malformed, or out of the 64-bit range.
+pulse str_parse_int(s: str) -> Result<int, str> {
+    atom n = s.len()
+    shadow i = 0
+    shadow negative = false
+    if i < n && (s.byte_at(i) == 45u8 || s.byte_at(i) == 43u8) {
+        negative = s.byte_at(i) == 45u8
+        i += 1
+    }
+    if i >= n { return Result.Err("invalid integer: no digits") }
+    atom min_int = -9223372036854775807 - 1
+    // Accumulate the NEGATED value so the most negative number is representable.
+    shadow acc = 0
+    while i < n {
+        atom b = s.byte_at(i)
+        if b < 48u8 || b > 57u8 { return Result.Err("invalid integer: unexpected character") }
+        atom d = cast(b, int) - 48
+        if acc < (min_int + d) / 10 { return Result.Err("integer out of range") }
+        acc = acc * 10 - d
+        i += 1
+    }
+    if negative { return Result.Ok(acc) }
+    if acc == min_int { return Result.Err("integer out of range") }
+    return Result.Ok(0 - acc)
+}
+
+// [sign] digits [. digits] [(e|E) [sign] digits]; at least one digit before or
+// after the point. Exactly rounded when the digits fit 15 significant figures and
+// the decimal exponent is within +-22; otherwise within a few units in the last place.
+pulse str_parse_float(s: str) -> Result<float, str> {
+    atom n = s.len()
+    shadow i = 0
+    shadow negative = false
+    if i < n && (s.byte_at(i) == 45u8 || s.byte_at(i) == 43u8) {
+        negative = s.byte_at(i) == 45u8
+        i += 1
+    }
+    shadow mantissa = 0.0
+    shadow digits_seen = 0
+    shadow exp10 = 0
+    shadow in_fraction = false
+    shadow sig = 0
+    while i < n {
+        atom b = s.byte_at(i)
+        if b >= 48u8 && b <= 57u8 {
+            atom d = cast(b, int) - 48
+            digits_seen += 1
+            if sig < 18 {
+                mantissa = mantissa * 10.0 + cast(d, float)
+                if mantissa > 0.0 { sig += 1 }
+                if in_fraction { exp10 -= 1 }
+            } elif !in_fraction {
+                exp10 += 1
+            }
+            i += 1
+        } elif b == 46u8 && !in_fraction {
+            in_fraction = true
+            i += 1
+        } else {
+            break
+        }
+    }
+    if digits_seen == 0 { return Result.Err("invalid float: no digits") }
+    if i < n && (s.byte_at(i) == 101u8 || s.byte_at(i) == 69u8) {
+        i += 1
+        shadow eneg = false
+        if i < n && (s.byte_at(i) == 45u8 || s.byte_at(i) == 43u8) {
+            eneg = s.byte_at(i) == 45u8
+            i += 1
+        }
+        if i >= n { return Result.Err("invalid float: empty exponent") }
+        shadow e = 0
+        while i < n {
+            atom b2 = s.byte_at(i)
+            if b2 < 48u8 || b2 > 57u8 { return Result.Err("invalid float: bad exponent") }
+            if e < 100000 { e = e * 10 + (cast(b2, int) - 48) }
+            i += 1
+        }
+        if eneg { exp10 -= e } else { exp10 += e }
+    }
+    if i < n { return Result.Err("invalid float: unexpected character") }
+    shadow value = mantissa
+    if mantissa == 0.0 {
+        value = 0.0
+    } elif exp10 > 330 {
+        return Result.Err("float out of range")
+    } elif exp10 < -400 {
+        value = 0.0
+    } else {
+        // Scale by 10^|exp10| in chunks of at most 10^22: every power of ten up to
+        // 10^22 is exact in a double, so a single chunk is correctly rounded (the
+        // Clinger fast path); longer exponents accumulate a few units in the last
+        // place. Dividing (not multiplying by 0.1) keeps negative exponents exact.
+        shadow remaining = exp10
+        if remaining < 0 { remaining = 0 - remaining }
+        while remaining > 0 {
+            shadow step = remaining
+            if step > 22 { step = 22 }
+            shadow p = 1.0
+            shadow q = 0
+            while q < step {
+                p = p * 10.0
+                q += 1
+            }
+            if exp10 > 0 { value = value * p } else { value = value / p }
+            remaining -= step
+        }
+        // value - value is NaN for infinity: the result overflowed a double.
+        if (value - value) != 0.0 { return Result.Err("float out of range") }
+    }
+    if negative { return Result.Ok(0.0 - value) }
+    return Result.Ok(value)
+}
+
+// "true"/"yes"/"on"/"1" -> true; "false"/"no"/"off"/"0" -> false (ASCII
+// case-insensitive); anything else is an Err.
+pulse str_parse_bool(s: str) -> Result<bool, str> {
+    atom t = str_lower(s)
+    if t == "true" || t == "yes" || t == "on" || t == "1" { return Result.Ok(true) }
+    if t == "false" || t == "no" || t == "off" || t == "0" { return Result.Ok(false) }
+    return Result.Err("invalid bool")
+}
+
+// The `str_to_*` forms below exist for the language book's examples. They PANIC
+// (exit status 101) on bad input. Prefer str_parse_*, which returns a Result.
+pulse str_to_int(s: str) -> int {
+    return result_expect(str_parse_int(s), "str_to_int: not a valid integer")
+}
+
+pulse str_to_float(s: str) -> float {
+    return result_expect(str_parse_float(s), "str_to_float: not a valid float")
+}
+
+pulse str_to_bool(s: str) -> bool {
+    return result_expect(str_parse_bool(s), "str_to_bool: not a valid bool")
+}
+
+// ============================================================ hex and UTF-8
+
+// Two lower-case hex digits per byte of the UTF-8 encoding: "AB" -> "4142".
+pulse str_to_hex(s: str) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < s.len() {
+        atom b = cast(s.byte_at(i), int)
+        out = out + strx_hex_digit(b / 16) + strx_hex_digit(b % 16)
+        i += 1
+    }
+    return out
+}
+
+// Length of the valid UTF-8 sequence starting at byte `i` of `bytes`, or 0 when it
+// is malformed (bad lead byte, missing/bad continuation, overlong form, surrogate,
+// or beyond U+10FFFF).
+pulse strx_utf8_seq_len(bytes: ref Vec<int>, i: int) -> int {
+    atom n = bytes.len()
+    atom b0 = bytes.get(i)
+    if b0 < 128 { return 1 }
+    if b0 >= 194 && b0 <= 223 {
+        if i + 1 < n && (bytes.get(i + 1) & 192) == 128 { return 2 }
+        return 0
+    }
+    if b0 >= 224 && b0 <= 239 {
+        if i + 2 >= n { return 0 }
+        atom b1 = bytes.get(i + 1)
+        atom b2 = bytes.get(i + 2)
+        if (b1 & 192) != 128 || (b2 & 192) != 128 { return 0 }
+        atom cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+        if cp < 2048 || (cp >= 55296 && cp <= 57343) { return 0 }
+        return 3
+    }
+    if b0 >= 240 && b0 <= 244 {
+        if i + 3 >= n { return 0 }
+        atom c1 = bytes.get(i + 1)
+        atom c2 = bytes.get(i + 2)
+        atom c3 = bytes.get(i + 3)
+        if (c1 & 192) != 128 || (c2 & 192) != 128 || (c3 & 192) != 128 { return 0 }
+        atom cp4 = ((b0 & 7) << 18) | ((c1 & 63) << 12) | ((c2 & 63) << 6) | (c3 & 63)
+        if cp4 < 65536 || cp4 > 1114111 { return 0 }
+        return 4
+    }
+    return 0
+}
+
+pulse strx_bytes_of(s: str) -> Vec<int> {
+    atom out: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < s.len() {
+        out.push(cast(s.byte_at(i), int))
+        i += 1
+    }
+    return out
+}
+
+// True when every byte of `s` belongs to a well-formed UTF-8 sequence.
+pulse str_is_utf8(s: str) -> bool {
+    atom bytes: Vec<int> = strx_bytes_of(s)
+    shadow i = 0
+    while i < bytes.len() {
+        atom w = strx_utf8_seq_len(bytes, i)
+        if w == 0 { return false }
+        i += w
+    }
+    return true
+}
+
+// Inverse of str_to_hex. Err on an odd length, a non-hex digit, or bytes that are
+// not valid UTF-8 text.
+pulse hex_to_str(h: str) -> Result<str, str> {
+    atom n = h.len()
+    if n % 2 != 0 { return Result.Err("hex_to_str: odd number of digits") }
+    atom bytes: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < n {
+        atom hi = strx_hex_value(h.byte_at(i))
+        atom lo = strx_hex_value(h.byte_at(i + 1))
+        if hi < 0 || lo < 0 { return Result.Err("hex_to_str: not a hex digit") }
+        bytes.push(hi * 16 + lo)
+        i += 2
+    }
+    shadow out = ""
+    shadow p = 0
+    while p < bytes.len() {
+        atom w = strx_utf8_seq_len(bytes, p)
+        if w == 0 { return Result.Err("hex_to_str: bytes are not valid UTF-8") }
+        shadow cp = 0
+        atom b0 = bytes.get(p)
+        if w == 1 { cp = b0 }
+        elif w == 2 { cp = ((b0 & 31) << 6) | (bytes.get(p + 1) & 63) }
+        elif w == 3 { cp = ((b0 & 15) << 12) | ((bytes.get(p + 1) & 63) << 6) | (bytes.get(p + 2) & 63) }
+        else { cp = ((b0 & 7) << 18) | ((bytes.get(p + 1) & 63) << 12) | ((bytes.get(p + 2) & 63) << 6) | (bytes.get(p + 3) & 63) }
+        out = out + char_to_str(cast(cp, char))
+        p += w
+    }
+    return Result.Ok(out)
+}

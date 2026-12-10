@@ -1,0 +1,35 @@
+~link "core"
+
+pulse main() {
+    atom v: Vec<Option<int>> = spawn Vec<Option<int>> { }
+    atom a: Option<int> = Option.Some(3)
+    atom b: Option<int> = Option.None
+    v.push(a)
+    v.push(b)
+    beam f"len {v.len()}"
+    atom g0 = v.get(0)
+    probe g0 {
+        diverge Option.Some(x) -> beam f"some {x}"
+        diverge Option.None -> beam "none"
+    }
+    atom g1 = v.get(1)
+    probe g1 {
+        diverge Option.Some(x) -> beam f"some {x}"
+        diverge Option.None -> beam "none"
+    }
+    atom rs: Vec<Result<int, str>> = spawn Vec<Result<int, str>> { }
+    atom ok: Result<int, str> = Result.Ok(41)
+    atom er: Result<int, str> = Result.Err("bad")
+    rs.push(ok)
+    rs.push(er)
+    atom r0 = rs.get(0)
+    probe r0 {
+        diverge Result.Ok(v2) -> beam f"ok {v2}"
+        diverge Result.Err(e) -> beam f"err {e}"
+    }
+    atom r1 = rs.get(1)
+    probe r1 {
+        diverge Result.Ok(v2) -> beam f"ok {v2}"
+        diverge Result.Err(e) -> beam f"err {e}"
+    }
+}

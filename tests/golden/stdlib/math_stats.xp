@@ -1,0 +1,70 @@
+~link "math"
+
+
+pulse showf(label: str, v: float) { beam f"{label}={v}" }
+pulse showi(label: str, v: int) { beam f"{label}={v}" }
+pulse showb(label: str, v: bool) { beam f"{label}={v}" }
+pulse showu(label: str, v: u64) { beam f"{label}={v}" }
+
+pulse showo(label: str, o: Option<float>) { beam f"{label}={option_unwrap_or(o, -999.0)}" }
+pulse shown(label: str, o: Option<float>) { beam f"{label}={option_is_none(o)}" }
+
+
+pulse main() {
+    atom v_textbook: Vec<float> = spawn Vec<float> { }
+    v_textbook.push(2.0)
+    v_textbook.push(4.0)
+    v_textbook.push(4.0)
+    v_textbook.push(4.0)
+    v_textbook.push(5.0)
+    v_textbook.push(5.0)
+    v_textbook.push(7.0)
+    v_textbook.push(9.0)
+    showo("textbook_sum", stat_sum(v_textbook))
+    showo("textbook_mean", stat_mean(v_textbook))
+    showo("textbook_min", stat_min(v_textbook))
+    showo("textbook_max", stat_max(v_textbook))
+    showo("textbook_variance", stat_variance(v_textbook))
+    showo("textbook_stddev", stat_stddev(v_textbook))
+    showo("textbook_median", stat_median(v_textbook))
+    atom v_frac: Vec<float> = spawn Vec<float> { }
+    v_frac.push(-1.5)
+    v_frac.push(0.5)
+    v_frac.push(2.25)
+    showo("frac_sum", stat_sum(v_frac))
+    showo("frac_mean", stat_mean(v_frac))
+    showo("frac_min", stat_min(v_frac))
+    showo("frac_max", stat_max(v_frac))
+    showo("frac_variance", stat_variance(v_frac))
+    showo("frac_stddev", stat_stddev(v_frac))
+    showo("frac_median", stat_median(v_frac))
+    atom v_single: Vec<float> = spawn Vec<float> { }
+    v_single.push(42.5)
+    showo("single_sum", stat_sum(v_single))
+    showo("single_mean", stat_mean(v_single))
+    showo("single_min", stat_min(v_single))
+    showo("single_max", stat_max(v_single))
+    showo("single_variance", stat_variance(v_single))
+    showo("single_stddev", stat_stddev(v_single))
+    showo("single_median", stat_median(v_single))
+    atom v_dups: Vec<float> = spawn Vec<float> { }
+    v_dups.push(5.0)
+    v_dups.push(1.0)
+    v_dups.push(3.0)
+    v_dups.push(3.0)
+    showo("dups_sum", stat_sum(v_dups))
+    showo("dups_mean", stat_mean(v_dups))
+    showo("dups_min", stat_min(v_dups))
+    showo("dups_max", stat_max(v_dups))
+    showo("dups_variance", stat_variance(v_dups))
+    showo("dups_stddev", stat_stddev(v_dups))
+    showo("dups_median", stat_median(v_dups))
+    atom v_empty: Vec<float> = spawn Vec<float> { }
+    shown("empty_sum", stat_sum(v_empty))
+    shown("empty_mean", stat_mean(v_empty))
+    shown("empty_min", stat_min(v_empty))
+    shown("empty_max", stat_max(v_empty))
+    shown("empty_variance", stat_variance(v_empty))
+    shown("empty_stddev", stat_stddev(v_empty))
+    shown("empty_median", stat_median(v_empty))
+}

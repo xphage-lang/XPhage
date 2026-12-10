@@ -1,59 +1,42 @@
 #!/usr/bin/env bash
 # ============================================================
-# X-Phage Compiler Build Script v4.0.0
-# Supports: Linux, macOS, Termux (Android)
-# AeonCoreX Lab
+# X-Phage compiler build script (CMake)
+#
+#   scripts/build.sh              transpiler + XIL backends
+#   scripts/build.sh --llvm       + LLVM native backend (LLVM 16-23;
+#                                 verified 18.1.3 + 23.1.7, see below)
+#   scripts/build.sh --debug      Debug build (ASan/UBSan)
+#   scripts/build.sh --clean      wipe build/ first (incl. Makefile
+#                                 build/std + build/llvm outputs)
+#   scripts/build.sh -j N         parallel jobs
+#   scripts/build.sh --prefix D   install prefix (default /usr/local)
+#   scripts/build.sh --x86_64|--arm64   macOS target arch
+#
+# Binary: build/xphage   (install: cmake --install build)
+# The cmake-free alternative is the Makefile:
+#   make            -> build/std/xphage
+#   make LLVM=1     -> build/llvm/xphage   (LLVM_ROOT auto-detected)
 # ============================================================
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 BUILD_DIR="$ROOT/build"
 INSTALL_DIR="${INSTALL_PREFIX:-/usr/local}"
 
-COLOR_RESET="\033[0m"
-COLOR_GREEN="\033[1;32m"
-COLOR_CYAN="\033[1;36m"
-COLOR_YELLOW="\033[1;33m"
-COLOR_RED="\033[1;31m"
+info()    { printf '\033[1;36m[xphage build]\033[0m %s\n' "$*"; }
+success() { printf '\033[1;32m[ok]\033[0m %s\n' "$*"; }
+warn()    { printf '\033[1;33m[warn]\033[0m %s\n' "$*"; }
+error()   { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; exit 1; }
 
-info()    { echo -e "${COLOR_CYAN}[xphage build]${COLOR_RESET} $*"; }
-success() { echo -e "${COLOR_GREEN}[ok]${COLOR_RESET} $*"; }
-warn()    { echo -e "${COLOR_YELLOW}[warn]${COLOR_RESET} $*"; }
-error()   { echo -e "${COLOR_RED}[error]${COLOR_RESET} $*" >&2; exit 1; }
-
-# ── Detect platform ───────────────────────────────────────────
-detect_platform() {
-    case "$(uname -s)" in
-        Linux*)
-            if [ -n "$TERMUX_VERSION" ]; then
-                echo "termux"
-            else
-                echo "linux"
-            fi
-            ;;
-        Darwin*)  echo "macos" ;;
-        MINGW*|MSYS*) echo "windows" ;;
-        *)        echo "unknown" ;;
-    esac
-}
-
-PLATFORM=$(detect_platform)
+case "$(uname -s)" in
+    Linux*)  PLATFORM=linux ;;
+    Darwin*) PLATFORM=macos ;;
+    MINGW*|MSYS*) PLATFORM=windows ;;
+    *)       PLATFORM=unknown ;;
+esac
 info "Platform: $PLATFORM"
 
-# ── Check cmake ───────────────────────────────────────────────
-check_deps() {
-    local missing=()
-    command -v cmake >/dev/null 2>&1 || missing+=("cmake")
-    command -v c++   >/dev/null 2>&1 || \
-    command -v g++   >/dev/null 2>&1 || \
-    command -v clang++ >/dev/null 2>&1 || missing+=("c++ compiler (g++ or clang++)")
-    if [ ${#missing[@]} -ne 0 ]; then
-        error "Missing dependencies: ${missing[*]}"
-    fi
-}
-
-# ── Parse args ────────────────────────────────────────────────
 BUILD_TYPE="Release"
 ENABLE_LLVM="OFF"
 JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
@@ -66,77 +49,99 @@ while [[ $# -gt 0 ]]; do
         --llvm)         ENABLE_LLVM="ON";   shift ;;
         --clean)        CLEAN=true;         shift ;;
         --jobs|-j)      JOBS=$2;            shift 2 ;;
+        -j*)            JOBS=${1#-j};       shift ;;
         --prefix)       INSTALL_DIR=$2;     shift 2 ;;
         --x86_64)       ARCH_FLAG="-DCMAKE_OSX_ARCHITECTURES=x86_64"; shift ;;
         --arm64)        ARCH_FLAG="-DCMAKE_OSX_ARCHITECTURES=arm64";   shift ;;
         --help|-h)
-            echo "Usage: build.sh [--debug] [--llvm] [--clean] [-j N] [--prefix DIR]"
-            echo "       [--x86_64] [--arm64]"
+            sed -n '2,20p' "$0"
             exit 0 ;;
-        *) warn "Unknown arg: $1"; shift ;;
+        *) error "Unknown arg: $1 (try --help)" ;;
     esac
 done
 
-# ── macOS: use macos-latest compatible flag ───────────────────
-# (macos-13 runner retired — see spec fix #6)
+command -v cmake >/dev/null 2>&1 || error "cmake not found"
+if ! command -v c++ >/dev/null 2>&1 && ! command -v g++ >/dev/null 2>&1 \
+   && ! command -v clang++ >/dev/null 2>&1; then
+    error "no C++ compiler found (need g++ or clang++)"
+fi
+
+# ── Locate LLVM (only for --llvm) ────────────────────────────
+# The backend supports LLVM 16-23 (version guards in
+# llvm_backend.cpp; verified on 18.1.3 and 23.1.7). CMake
+# rejects versions outside that range. Auto-discovery below
+# finds the pinned LLVM 18; for another supported version
+# (e.g. an extracted llvmorg LLVM 23 tarball, or Homebrew
+# `llvm` 23.1.7 on macOS) set LLVM_DIR to its lib/cmake/llvm.
+# Resolution order:
+#   $LLVM_DIR  >  llvm-config-18  >  Homebrew llvm@18  >  /usr/lib/llvm-18
+LLVM_CMAKE_DIR=""
+if [ "$ENABLE_LLVM" = "ON" ]; then
+    if [ -n "${LLVM_DIR:-}" ]; then
+        LLVM_CMAKE_DIR="$LLVM_DIR"
+    elif command -v llvm-config-18 >/dev/null 2>&1; then
+        LLVM_CMAKE_DIR="$(llvm-config-18 --prefix)/lib/cmake/llvm"
+    elif [ "$PLATFORM" = "macos" ] && command -v brew >/dev/null 2>&1 \
+         && [ -d "$(brew --prefix llvm@18 2>/dev/null)/lib/cmake/llvm" ]; then
+        LLVM_CMAKE_DIR="$(brew --prefix llvm@18)/lib/cmake/llvm"
+    elif [ -f /usr/lib/llvm-18/lib/cmake/llvm/LLVMConfig.cmake ]; then
+        LLVM_CMAKE_DIR="/usr/lib/llvm-18/lib/cmake/llvm"
+    fi
+    [ -n "$LLVM_CMAKE_DIR" ] && [ -f "$LLVM_CMAKE_DIR/LLVMConfig.cmake" ] || error \
+        "LLVM not found. Install LLVM 18 (Ubuntu: apt install llvm-18-dev; \
+macOS: brew install llvm@18), or set LLVM_DIR to a supported \
+LLVM's (16-23) lib/cmake/llvm."
+    info "LLVM: $LLVM_CMAKE_DIR"
+fi
+
 if [ "$PLATFORM" = "macos" ]; then
     export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
     info "macOS deployment target: $MACOSX_DEPLOYMENT_TARGET"
-    # Strip LLVM flags that break C++ exception compilation
-    if command -v llvm-config >/dev/null 2>&1; then
-        RAW_CXXFLAGS=$(llvm-config --cxxflags 2>/dev/null)
-        CLEAN_CXXFLAGS=$(echo "$RAW_CXXFLAGS" | \
-            sed 's/-fno-exceptions//g; s/-fno-rtti//g')
-        export CXXFLAGS="$CLEAN_CXXFLAGS"
-    fi
 fi
 
-check_deps
-
-# ── Clean ─────────────────────────────────────────────────────
 if $CLEAN && [ -d "$BUILD_DIR" ]; then
     info "Cleaning $BUILD_DIR..."
     rm -rf "$BUILD_DIR"
 fi
 
-mkdir -p "$BUILD_DIR"
-cd "$BUILD_DIR"
-
-# ── Configure ─────────────────────────────────────────────────
 info "Configuring (${BUILD_TYPE}, LLVM=${ENABLE_LLVM})..."
-cmake "$ROOT" \
+cmake -S "$ROOT" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
     -DCMAKE_INSTALL_PREFIX="$INSTALL_DIR" \
     -DENABLE_LLVM="$ENABLE_LLVM" \
+    ${LLVM_CMAKE_DIR:+-DLLVM_DIR="$LLVM_CMAKE_DIR"} \
     $ARCH_FLAG \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
-# ── Build ─────────────────────────────────────────────────────
 info "Building with $JOBS jobs..."
-cmake --build . --parallel "$JOBS"
+cmake --build "$BUILD_DIR" --parallel "$JOBS"
 
-success "Build complete! Binary: $BUILD_DIR/xphage"
+BIN="$BUILD_DIR/xphage"
+[ -x "$BIN" ] || BIN="$BUILD_DIR/Release/xphage.exe"
+[ -x "$BIN" ] || error "build finished but no binary at $BUILD_DIR/xphage"
+success "Build complete! Binary: $BIN"
+"$BIN" --version
 
-# ── Quick smoke test ──────────────────────────────────────────
-if [ -x "$BUILD_DIR/xphage" ]; then
-    SMOKE=$(cat <<'SMOKE_EOF'
-beam "Hello from X-Phage v4.0.0"
+# ── Smoke test (hard failure — a broken compiler must not
+#    report a successful build) ───────────────────────────────
+SMOKE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/xphage-smoke.XXXXXX")"
+trap 'rm -rf "$SMOKE_DIR"' EXIT
+cat > "$SMOKE_DIR/smoke.xp" <<'EOF'
+beam "Hello from X-Phage v0.1.0"
 atom x: int = 42
 beam f"x = {x}"
-SMOKE_EOF
-)
-    echo "$SMOKE" > /tmp/smoke_test.xp0
-    info "Running smoke test..."
-    if "$BUILD_DIR/xphage" /tmp/smoke_test.xp0 2>&1; then
-        success "Smoke test passed ✓"
-    else
-        warn "Smoke test failed — check generated C++"
-    fi
-    rm -f /tmp/smoke_test.xp0
+EOF
+info "Running smoke test..."
+(cd "$SMOKE_DIR" && XPHAGE_HOME="$ROOT" "$BIN" --backend=transpiler smoke.xp) \
+    || error "smoke test failed (transpiler backend)"
+if [ "$ENABLE_LLVM" = "ON" ]; then
+    (cd "$SMOKE_DIR" && XPHAGE_HOME="$ROOT" "$BIN" --backend=llvm smoke.xp) \
+        || error "smoke test failed (llvm backend)"
 fi
+success "Smoke test passed"
 
 echo ""
-echo -e "${COLOR_CYAN}To install:${COLOR_RESET}  sudo cmake --install $BUILD_DIR"
-echo -e "${COLOR_CYAN}To use:${COLOR_RESET}      $BUILD_DIR/xphage --version"
-echo -e "${COLOR_CYAN}REPL:${COLOR_RESET}        $BUILD_DIR/xphage repl"
+echo "To install:  cmake --install $BUILD_DIR"
+echo "To use:      $BIN --version"
+echo "REPL:        $BIN repl"
 echo ""

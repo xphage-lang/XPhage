@@ -1,0 +1,5 @@
+pulse main() {
+    atom v = vec_new()
+    vec_push(v, "x")
+    beam vec_size(v)
+}

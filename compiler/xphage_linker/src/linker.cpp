@@ -1,5 +1,5 @@
 // ============================================================
-// xphage_linker v4.0.0
+// xphage_linker
 // stdlib module linking for X-Phage
 // Note: XPM is a separate repo — zero dependency here
 // AeonCoreX Lab
@@ -18,16 +18,25 @@ struct StdlibModule {
     std::string note;
 };
 
+// This table is the --libs listing. Its descriptions MUST match
+// library/README.md (the stdlib source of truth): a module is only
+// described with a real surface if that surface is implemented and
+// tested; declared-only modules are labelled DECLARED ONLY, exactly
+// as the README labels them. `fusion-ui` is deliberately absent —
+// per the README it is not a stdlib module (planned as a Spore
+// package), so it must not be advertised here.
 static const std::unordered_map<std::string, StdlibModule> STDLIB_MODULES = {
-    { "io",          { "", "<filesystem>", "file I/O, proc, env, glob" } },
-    { "math",        { "-lm", "<cmath>", "sin/cos/sqrt/pow/log/Vec/Mat" } },
-    { "string",      { "", "<string>", "str_split/join/trim/regex" } },
-    { "collections", { "", "<vector>", "Option/Result/Vec/Map/Set" } },
-    { "net",         { "-lcurl", "<curl/curl.h>", "http_get/post/WebSocket" } },
-    { "os",          { "-lpthread", "<thread>", "thread_spawn/mutex/signals" } },
-    { "crypt",       { "-lssl -lcrypto", "<openssl/sha.h>", "sha256/aes/argon2/uuid" } },
-    { "ai",          { "", "<vector>", "Tensor/nn_linear/llm_load" } },
-    { "fusion-ui",   { "", "xphage/fusion.hpp", "Fusion GPU UI framework" } },
+    { "core",        { "", "", "Option/Result helpers, Ordering/cmp, Default/Clone, checked numeric helpers, minimal fmt; XPhage source in library/core" } },
+    { "io",          { "", "xprt (xprt_fs_*)", "file/dir/path/console I/O, Result<_, IoError>; XPhage source in library/io" } },
+    { "math",        { "-lm", "<cmath>", "libm trig/exp/log/pow/sqrt, Vec2/Vec3 ops, statistics on Vec<float>, explicit-state Rng; XPhage source in library/math" } },
+    { "string",      { "", "<string>", "search/slice/case/trim/split/join/replace, Result-returning parsing; XPhage source in library/string" } },
+    { "collections", { "", "", "typed generic helpers over builtin Vec/Map/Set; XPhage source in library/collections" } },
+    { "json",        { "", "", "JSON parse/serialize, Result<Json, JsonError>; XPhage source in library/json" } },
+    { "net",         { "", "xprt (xprt_net_*)", "TCP/UDP sockets + minimal HTTP/1.0 client, Result<_, IoError>; XPhage source in library/net" } },
+    { "os",          { "", "xprt (xprt_sys_*)", "platform/env/process/argv/UTC time; XPhage source in library/os" } },
+    { "crypt",       { "", "", "DECLARED ONLY — signatures, no implementation yet (needs OpenSSL integration); library/crypt" } },
+    { "ai",          { "", "", "DECLARED ONLY — signatures, no implementation yet (needs a model runtime); library/ai" } },
+    { "solver",      { "", "", "DECLARED ONLY — signatures, no implementation yet; library/solver" } },
 };
 
 std::vector<std::string> resolve_link_flags(const std::vector<std::string>& imports) {

@@ -39,7 +39,33 @@ Runs after monomorphization (generics are concrete): `attrs["ty"]` on sized expr
 cast, `attrs["var_ty"]` on a `for` whose variable is sized; an un-annotated declaration of
 sized type gets its `extra` filled in. Type names are canonicalized in place.
 
+## `char` and text
+
+`char` is a Unicode scalar value (U+0000..U+10FFFF without the surrogates), 32 bits. Literals:
+`'a'`, `'\n'`, `'\u{1F600}'`, `'é'`; the escapes `\n \r \t \0 \\ \' \" \{ \xNN (<= 0x7F) \u{H..}` also work
+in string literals. A `char` never converts implicitly: comparisons need two chars (`XP2050`),
+arithmetic and `-`/`~` are not defined (`XP2055`: compute on `cast(c, u32)`). `cast(int, char)`
+turns anything that is not a scalar value into U+FFFD; `cast(char, int)` zero-extends; casts between
+`char` and floats/bool are rejected (`XP2056`). `beam`/f-strings print the UTF-8 encoding.
+
+`str` is UTF-8 text with five primitives, the only methods it has (`XP2057` for any other, `XP2058`
+for a wrong argument count). Each is a call of an `xp_str_*` intrinsic that every backend provides:
+
+| method | result | |
+|---|---|---|
+| `len()` | `int` | length in bytes |
+| `byte_at(i)` | `u8` | the byte at index `i` |
+| `char_at(i)` | `char` | the UTF-8 sequence starting at byte `i`, decoded (a bad sequence gives U+FFFD) |
+| `char_len_at(i)` | `int` | bytes in that sequence (1..4) |
+| `slice(a, b)` | `str` | bytes `[a, b)` |
+
+Out-of-range indices panic. Everything richer (iteration over chars, `find`, `split`, `trim`, `upper`,
+`is_alphabetic`...) is library code to be written on these.
+
 ## Not included
-`char` and string/byte conversions (next), numeric methods (`abs`, `pow`, `checked_add`…),
+Unicode tables (`is_alphabetic`, case mapping), numeric *methods* on the
+sized types themselves (`abs`, `pow`, `checked_add`… as method calls — the
+`core` module provides the equivalent free functions for `int`:
+`abs_int`, `pow_int`, `checked_add/sub/mul/div/neg/abs/pow_int`),
 `Vec<u8>` memory packing on the LLVM runtime (elements are stored in 64-bit slots),
 overflow-trapping modes.

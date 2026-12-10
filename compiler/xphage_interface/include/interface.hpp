@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// xphage_interface — Compiler Pipeline v4.0.0
+// xphage_interface — Compiler Pipeline
 // Source → Lex → Parse → IR → Codegen → Binary
 // AeonCoreX Lab
 // ============================================================

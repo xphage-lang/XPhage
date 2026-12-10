@@ -1,0 +1,17 @@
+enum Shape {
+    Cube(int, str, float)
+    Pair(str, int)
+    Dot
+}
+pulse run(s: Shape) {
+    probe s {
+        diverge Shape.Cube(n, label, w) -> { beam f"cube {label} n={n} w={w}" }
+        diverge Shape.Pair(label, n)    -> { beam f"pair {label} n={n}" }
+        diverge Shape.Dot               -> { beam f"dot" }
+    }
+}
+pulse main() {
+    run(Shape.Cube(5, "box", 2.5))
+    run(Shape.Pair("p", 9))
+    run(Shape.Dot)
+}

@@ -1,0 +1,22 @@
+~link "core"
+pulse show(o: Option<int>) {
+    probe o {
+        diverge Option.Some(v) -> { beam f"some {v}" }
+        diverge Option.None -> { beam "none" }
+    }
+}
+pulse showf(o: Option<float>) {
+    probe o {
+        diverge Option.Some(v) -> { beam f"somef {v}" }
+        diverge Option.None -> { beam "nonef" }
+    }
+}
+pulse main() {
+    atom x = 10
+    show(option_some(-x))
+    show(option_some(x * 2 + 1))
+    atom y = x + 5
+    show(option_some(y))
+    atom f = 0.25
+    showf(option_some(f + 0.5))
+}

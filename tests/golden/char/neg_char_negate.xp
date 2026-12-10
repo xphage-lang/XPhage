@@ -1,0 +1,1 @@
+pulse main() { atom c = 'a'  beam -c }

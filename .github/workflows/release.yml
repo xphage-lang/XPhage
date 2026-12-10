@@ -1,0 +1,298 @@
+# ============================================================
+# X-Phage release — multiplatform binaries via GitHub Releases
+# (modelled on Rust's distribution; see RELEASING.md)
+#
+# Trigger: push a tag v<version> (matching the VERSION file),
+# or run manually with a version input (builds + packages only;
+# the GitHub Release is created on tag pushes).
+#
+# Each matrix job builds NATIVELY on its platform's free
+# GitHub-hosted runner (free for public repos), smoke-tests,
+# and packages a self-contained tree:
+#   xphage-<version>-<triple>.tar.gz / .zip
+#     bin/xphage  library/ (stdlib source)  xprt/libxprt.a
+#     (runtime binary, per-platform)  include/  BUILD-INFO ...
+# The release job collects every asset, writes SHA256SUMS, and
+# creates the GitHub Release with the backend matrix in the
+# notes. BUILD-INFO inside each archive records the backends
+# ACTUALLY built — an artifact is never labelled LLVM-enabled
+# when it isn't (the xforge honesty rule).
+# ============================================================
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (must match VERSION file, e.g. 0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.triple }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            triple: x86_64-unknown-linux-gnu
+            llvm: apt
+          # macOS runner labels are pinned explicitly, never
+          # -latest: GitHub retired the macos-14 image on
+          # 2026-11-02 (jobs on it fail to start), macos-latest
+          # is a moving target (now macos-26), and
+          # -large/-xlarge labels are paid larger runners.
+          # macos-15 (arm64) and macos-15-intel (x86_64) are
+          # the safe free standard runners.
+          #
+          # x86_64 macOS builds NATIVELY on macos-15-intel
+          # (available until ~Aug 2027; after that GitHub has
+          # no Intel runners at any tier). It is transpiler+XIL
+          # only: Homebrew publishes NO Intel macOS bottles for
+          # llvm@18 (checked 2026-12-10 via formulae.brew.sh:
+          # arm64_* + Linux bottles only; same for llvm@22 and
+          # llvm 23.1.7), so brew would build LLVM from source
+          # for hours, and Apple Clang cannot substitute (no
+          # llvm-config/headers/libs for embedding). Recorded
+          # honestly in BUILD-INFO and the release notes.
+          - os: macos-15-intel
+            triple: x86_64-apple-darwin
+            llvm: none
+          - os: macos-15
+            triple: aarch64-apple-darwin
+            llvm: brew
+          - os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            llvm: prebuilt
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            V="${{ inputs.version }}"
+          else
+            V="${GITHUB_REF_NAME#v}"
+          fi
+          FILE_V=$(cat VERSION)
+          if [ "$V" != "$FILE_V" ]; then
+            echo "::error::version $V does not match VERSION file ($FILE_V)"
+            exit 1
+          fi
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+          echo "Building xphage $V for ${{ matrix.triple }}"
+
+      # ── LLVM 18, per platform ──────────────────────────────
+      - name: Install LLVM 18 (Linux, apt)
+        if: matrix.llvm == 'apt'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18-dev cmake g++ ninja-build
+          echo "LLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm" >> "$GITHUB_ENV"
+
+      - name: Install LLVM 18 (macOS, Homebrew)
+        if: matrix.llvm == 'brew'
+        run: |
+          brew install llvm@18 cmake ninja
+          echo "LLVM_DIR=$(brew --prefix llvm@18)/lib/cmake/llvm" >> "$GITHUB_ENV"
+
+      # NOTE: the official Windows LLVM installer / Chocolatey
+      # `choco install llvm` is toolchain-only (no headers, no
+      # LLVMConfig.cmake, no import libraries) and CANNOT build
+      # our LLVM backend. The clang+llvm tarball below is the
+      # artefact that can; it is MSVC-built, so the compiler is
+      # built with MSVC too (Visual Studio generator).
+      - name: Install LLVM 18 (Windows, llvmorg prebuilt tarball)
+        if: matrix.llvm == 'prebuilt'
+        shell: pwsh
+        run: |
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz"
+          $sha = "22c5907db053026cc2a8ff96d21c0f642a90d24d66c23c6d28ee7b1d572b82e8"
+          Invoke-WebRequest -Uri $url -OutFile llvm.tar.xz
+          $actual = (Get-FileHash -Algorithm SHA256 llvm.tar.xz).Hash.ToLower()
+          if ($actual -ne $sha) { throw "LLVM tarball SHA-256 mismatch: $actual" }
+          tar -xf llvm.tar.xz
+          $dir = (Get-ChildItem -Directory -Filter "clang+llvm-*" | Select-Object -First 1).FullName
+          "LLVM_DIR=$dir\lib\cmake\llvm" | Out-File -Append $env:GITHUB_ENV
+
+      - name: Install build tools (macOS x86_64, no LLVM)
+        if: matrix.llvm == 'none'
+        run: brew install cmake ninja
+
+      # Generated programs currently link via `g++` (hardcoded
+      # in interface.cpp), so MinGW g++ must be on PATH for the
+      # smoke test. MinGW is ONLY for generated programs — the
+      # compiler itself is built with MSVC (see above).
+      - name: MinGW g++ for generated-program linking (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          C:/msys64/usr/bin/pacman.exe -S --noconfirm mingw-w64-x86_64-gcc
+          echo "C:\msys64\mingw64\bin" >> "$GITHUB_PATH"
+
+      # ── Build (LLVM when available; honest fallback) ───────
+      - name: Build
+        shell: bash
+        run: |
+          set +e
+          BACKENDS="transpiler,xil"
+          # Windows: Visual Studio generator => MSVC (cl.exe),
+          # required to link the MSVC-built LLVM .lib files.
+          # Other platforms: Ninja + Release config.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            GEN=(-G "Visual Studio 17 2022" -A x64)
+            CFG=(--config Release)
+          else
+            GEN=(-G Ninja -DCMAKE_BUILD_TYPE=Release)
+            CFG=()
+          fi
+          if [ "${{ matrix.llvm }}" != "none" ]; then
+            cmake -B build "${GEN[@]}" \
+              -DENABLE_LLVM=ON -DLLVM_DIR="$LLVM_DIR" \
+              && cmake --build build "${CFG[@]}" --parallel
+            if [ $? -eq 0 ]; then
+              BACKENDS="transpiler,llvm,xil"
+            else
+              echo "::warning::LLVM build failed on ${{ matrix.triple }}; falling back to transpiler+XIL (recorded in BUILD-INFO)"
+              rm -rf build
+            fi
+          fi
+          if [ "$BACKENDS" = "transpiler,xil" ]; then
+            cmake -B build "${GEN[@]}" \
+              -DENABLE_LLVM=OFF \
+              && cmake --build build "${CFG[@]}" --parallel || exit 1
+          fi
+          echo "BACKENDS=$BACKENDS" >> "$GITHUB_ENV"
+          echo "Built backends: $BACKENDS"
+
+      # ── Smoke test: hello-world per backend built ──────────
+      # (Windows: non-blocking — generated-program linking there
+      #  is not yet verified; see RELEASING.md. The failure, if
+      #  any, is loud in the job summary, never silent.)
+      - name: Smoke test
+        shell: bash
+        continue-on-error: ${{ runner.os == 'Windows' }}
+        run: |
+          BIN=build/xphage
+          [ -f build/xphage.exe ] && BIN=build/xphage.exe
+          [ -f build/Release/xphage.exe ] && BIN=build/Release/xphage.exe
+          "$BIN" --version
+          mkdir -p /tmp/smoke && cd /tmp/smoke
+          printf 'beam "hello from xphage"\n' > hello.xp
+          for be in transpiler xil; do
+            echo "== backend: $be =="
+            "$GITHUB_WORKSPACE/$BIN" --backend=$be hello.xp
+          done
+          case ",$BACKENDS," in
+            *,llvm,*)
+              echo "== backend: llvm =="
+              "$GITHUB_WORKSPACE/$BIN" --backend=llvm hello.xp ;;
+          esac
+
+      # ── Golden suite (Linux: full, blocking) ───────────────
+      - name: Golden suite (Linux, all built backends)
+        if: runner.os == 'Linux'
+        run: |
+          make xprt
+          for be in transpiler xil llvm; do
+            case ",$BACKENDS," in *",$be,"*)
+              echo "== golden: $be =="
+              XPHAGE="$PWD/build/xphage" tests/golden/run_golden.sh --backend=$be ;;
+            esac
+          done
+
+      # ── Package ────────────────────────────────────────────
+      - name: Package (unix)
+        if: runner.os != 'Windows'
+        run: |
+          cmake --install build --prefix "$PWD/stage"
+          sh scripts/package_release.sh \
+            --version "$VERSION" \
+            --triple "${{ matrix.triple }}" \
+            --staged-dir "$PWD/stage" \
+            --backends "$BACKENDS" \
+            --out dist
+          ls -lh dist/
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake --install build --config Release --prefix "$PWD\stage"
+          .\scripts\package_release.ps1 -Version $env:VERSION `
+            -Triple "${{ matrix.triple }}" -StagedDir "$PWD\stage" `
+            -Backends $env:BACKENDS -Out dist
+          Get-ChildItem dist
+
+      - name: Upload asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: xphage-${{ env.VERSION }}-${{ matrix.triple }}
+          path: dist/xphage-*
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all assets
+        uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Checksums + release notes
+        run: |
+          cd assets
+          ls -lh
+          sha256sum xphage-* > SHA256SUMS
+          cat SHA256SUMS
+          V="${GITHUB_REF_NAME#v}"
+          {
+            echo "## X-Phage v$V"
+            echo ""
+            echo "Self-contained compiler trees (bin/xphage + library/ stdlib source + xprt/ runtime binary)."
+            echo "Verify downloads against \`SHA256SUMS\`."
+            echo ""
+            echo "### Install"
+            echo '```sh'
+            echo "curl -sSf https://raw.githubusercontent.com/xphage-lang/XPhage/main/scripts/install.sh | sh"
+            echo '```'
+            echo '```powershell'
+            echo "irm https://raw.githubusercontent.com/xphage-lang/XPhage/main/scripts/install.ps1 | iex"
+            echo '```'
+            echo "Or download the archive for your platform below and extract it anywhere —"
+            echo "the binary finds its library/ and xprt/ relative to itself."
+            echo ""
+            echo "### Assets"
+            echo ""
+            echo "| Asset | Backends |"
+            echo "|---|---|"
+            for f in xphage-*.tar.gz xphage-*.zip; do
+              [ -e "$f" ] || continue
+              echo "| \`$f\` | see BUILD-INFO inside |"
+            done
+            echo ""
+            echo "Compiling programs also needs a system C++ compiler for the final link"
+            echo "(g++/clang++ on Linux/macOS, MinGW g++ on Windows) — see RELEASING.md."
+          } > ../RELEASE_NOTES.md
+          cat ../RELEASE_NOTES.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "X-Phage $GITHUB_REF_NAME" \
+            --notes-file RELEASE_NOTES.md \
+            assets/xphage-* assets/SHA256SUMS

@@ -1,6 +1,6 @@
 # X-Phage standard library roadmap
 
-Status as measured on this tree (golden suite: transpiler 119/119, llvm 119/119, xil 115/119).
+Status as measured on this tree (golden suite: transpiler 171/171, llvm 172/172, xil 171/171 — all green).
 
 ## 1. Layering (modelled on Rust's `library/`)
 
@@ -29,13 +29,19 @@ platform-abstraction layer under `std/src/sys`. X-Phage follows the same split:
 | 0.2 | receiver-less nexus functions (`Default::default`, `From::from`), `Type::fn()` / `T::fn()` call syntax, explicit type arguments `f<T>()` | **done** |
 | 0.3 | impls on primitives (`impl Ord for int`), methods on primitive receivers | **done** (receiver type must be statically known; `int::f()` cannot yet be written directly in source, only reached through `T::f()`) |
 | 0.4 | generic nexus (`From<T>`), associated types (`Iterator::Item`) | open |
-| 0.5 | numeric types: `u8 i32 u64 f32 usize ...` | **done** (see docs/NUMERIC_TYPES.md); `char` + char literals still open (0.5b) |
+| 0.5 | numeric types `u8 i32 u64 f32 usize` ..., byte, `char` | **done** (`docs/NUMERIC_TYPES.md`) |
 | 0.6 | function values / closures (`\|x\| x * 2` parses; analyzer rejects `x`) | open |
 | 0.7 | iterator protocol (`for-in` on Map yields a raw pair; XIL/LLVM lack `for-in` over Vec) | open |
 | 0.8 | FFI: C-ABI integer widths, no clash with libc header declarations | **done** for integer/float widths and `str` marshalling; pointers/structs by value still open |
 | 0.9 | dynamic dispatch (`dyn`) | open, needs design |
-| 0.10 | backend parity: XIL (4 known failures), LLVM Map/Set, forge-payload enums, Vec ownership | open |
+| 0.10 | backend parity: XIL (2 known failures: multi-field variants; several Option/Result instantiations in one program), LLVM Map/Set, forge-payload enums, Vec ownership | **done** (XIL failures fixed; LLVM Map/Set runtime shipped; forge-payload enums work on LLVM; suite fully green on all three backends) |
+| 0.11 | `string` module written in XPhage on the `str`/`char` primitives (replaces the C++ prelude and sema whitelist; all backends) | **done** (`library/string/string.xh`, ~416 value-checked cases) |
+| 0.12 | `core` (Option/Result, `?`, `panic`) written in XPhage | **done** (`library/core/core.xh`), including `cmp` (Ordering, min/max), `Clone`/`Default`, minimal `fmt` (Display/Debug) and checked numeric helpers (708 oracle cases) |
+| 0.13 | known string gaps: no Unicode case/class tables (ASCII only), no regex (moved out of the language core), `str_parse_float` exact only for <=15 digits and |exp| <= 22 | documented in the module header |
 
 ## 4. Module order after Phase 0
-`core` complete -> `alloc` typed collections (replace compiler-builtin Vec/Map/Set)
--> `std::io/fs/path/env/process/time` -> `sync`/`thread` -> `net` -> packages.
+`core` complete (**done**) -> typed collections over the builtin Vec/Map/Set
+(**done** — the string-handle API was replaced, not the builtin types) ->
+`io`/`os` with `Result` (**done**) -> `sync`/`thread` (blocked on function
+values, 0.6) -> `net` (declared-only stub today) -> packages (XPM/Spore, not
+yet built). Current module-by-module status: `library/README.md`.

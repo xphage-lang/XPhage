@@ -1,0 +1,96 @@
+~link "collections"
+
+pulse show(label: str, o: Option<int>) {
+    probe o {
+        diverge Option.Some(v) -> beam f"{label} some {v}"
+        diverge Option.None -> beam f"{label} none"
+    }
+}
+
+pulse main() {
+    atom words: Vec<str> = spawn Vec<str> { }
+    words.push("pear")
+    words.push("apple")
+    words.push("pear")
+    words.push("fig")
+    words.push("apple")
+    words.push("pear")
+    words.push("plum")
+    words.push("fig")
+    words.push("apple")
+    words.push("kiwi")
+    words.push("plum")
+    words.push("pear")
+    atom cities: Vec<str> = spawn Vec<str> { }
+    cities.push("oslo")
+    cities.push("lima")
+    cities.push("oslo")
+    cities.push("quito")
+    cities.push("lima")
+    cities.push("oslo")
+    cities.push("quito")
+    atom temps: Vec<int> = spawn Vec<int> { }
+    temps.push(4)
+    temps.push(21)
+    temps.push(6)
+    temps.push(18)
+    temps.push(25)
+    temps.push(2)
+    temps.push(19)
+    atom f = freq_of(words)
+    beam f"distinct {map_len(f)}"
+    atom fks = map_keys_sorted(f)
+    for i in 0..fks.len() {
+        atom w = fks.get(i)
+        beam f"freq {w} {map_get_or(f, w, 0)}"
+    }
+    show("put fig", map_put(f, "fig", 10))
+    show("put new", map_put(f, "mango", 5))
+    show("rm mango", map_remove(f, "mango"))
+    show("rm ghost", map_remove(f, "ghost"))
+    atom figv = map_get_or(f, "fig", -1)
+    beam f"fig now {figv}"
+    atom g = group_pairs(cities, temps)
+    atom gks = map_keys_sorted(g)
+    for i in 0..gks.len() {
+        atom city = gks.get(i)
+        atom bucket = g.get(city)
+        beam f"group {city} {bucket.len()} {vec_sum_int(bucket)}"
+    }
+    atom va: Vec<str> = spawn Vec<str> { }
+    va.push("red")
+    va.push("green")
+    va.push("blue")
+    va.push("amber")
+    atom vb: Vec<str> = spawn Vec<str> { }
+    vb.push("green")
+    vb.push("amber")
+    vb.push("violet")
+    atom sa = set_from_vec(va)
+    atom sb = set_from_vec(vb)
+    atom unionv = set_to_sorted_vec(set_union(sa, sb))
+    for i in 0..unionv.len() {
+        beam f"union {unionv.get(i)}"
+    }
+    atom interv = set_to_sorted_vec(set_intersect(sa, sb))
+    for i in 0..interv.len() {
+        beam f"inter {interv.get(i)}"
+    }
+    atom diffv = set_to_sorted_vec(set_diff(sa, sb))
+    for i in 0..diffv.len() {
+        beam f"diff {diffv.get(i)}"
+    }
+    beam f"subset {set_is_subset(sa, sa)} {set_equals(sa, sb)}"
+    atom dd = vec_sorted(vec_dedup(words))
+    for i in 0..dd.len() {
+        beam f"dedup {dd.get(i)}"
+    }
+    atom pc = vec_count(words, "pear")
+    beam f"count pear {pc}"
+    show("idx fig", vec_index_of(words, "fig"))
+    show("idx ghost", vec_index_of(words, "ghost"))
+    atom rev = vec_reversed(temps)
+    beam f"rev {rev.get(0)} {rev.get(rev.len() - 1)}"
+    show("tmin", vec_min_int(temps))
+    show("tmax", vec_max_int(temps))
+}

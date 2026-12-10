@@ -1,0 +1,9 @@
+forge Inner { code: int  ratio: float  flag: bool }
+forge Outer { inner: Inner  name: str }
+pulse make() -> Outer {
+    return spawn Outer { inner: spawn Inner { code: 5, ratio: 2.5, flag: true }, name: "deep" }
+}
+pulse main() {
+    atom r = make()
+    beam f"{r.name} {r.inner.code} {r.inner.ratio} {r.inner.flag}"
+}

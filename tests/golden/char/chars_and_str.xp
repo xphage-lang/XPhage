@@ -1,0 +1,41 @@
+// char (a Unicode scalar value), UTF-8 text, and the str byte/char primitives.
+pulse count_chars(s: str) -> int {
+    shadow i = 0
+    shadow n = 0
+    for _k in 0..s.len() {
+        if i < s.len() {
+            n += 1
+            i += s.char_len_at(i)
+        }
+    }
+    return n
+}
+pulse main() {
+    atom a = 'a'
+    atom e = '\u{e9}'
+    atom han = '世'
+    beam a
+    beam e
+    beam han
+    beam a < 'b'
+    beam e == '\u{e9}'
+    beam cast(a, u32)
+    beam cast(han, u32)
+    beam cast(955, char)
+    beam cast(0xD800, char)
+    beam cast(-1, char)
+    atom s = "héllo, 世界!"
+    beam s.len()
+    beam count_chars(s)
+    beam s.byte_at(0)
+    beam s.char_at(1)
+    beam s.char_len_at(1)
+    beam s.char_at(8)
+    beam s.slice(0, 3)
+    beam f"[{a}{e}{han}] {cast(a, u8)}"
+    atom cs: Vec<char> = spawn Vec<char> { }
+    cs.push('x')
+    cs.push('ß')
+    beam cs.get(1)
+    beam "tab\there\u{e9}\x41"
+}

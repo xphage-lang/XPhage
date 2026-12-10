@@ -1,5 +1,5 @@
 // ============================================================
-// xphage-fmt — Code Formatter v3.5.0
+// xphage-fmt — Code Formatter
 //
 // Formats .xp0 source files to canonical style:
 //   • 4-space indentation
@@ -163,7 +163,7 @@ static int format_file(const std::string& path, Mode mode, bool verbose) {
 // ── Main ─────────────────────────────────────────────────────
 int main(int argc, char* argv[]) {
     if (argc < 2) {
-        std::cerr << "xphage-fmt v3.5.0\n"
+        std::cerr << "xphage-fmt v0.1.0\n"
                   << "Usage: xphage-fmt <file.xp0|dir> [--check] [--stdout] [-v]\n";
         return 1;
     }

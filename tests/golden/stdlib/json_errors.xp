@@ -1,0 +1,44 @@
+~link "json"
+~link "string"
+
+pulse show_err(label: str, text: str) {
+    atom r = json_parse(text)
+    probe r {
+        diverge Result.Ok(v) -> { beam f"{label} NOERROR {json_stringify(v)}" }
+        diverge Result.Err(e) -> { beam f"{label} err @{e.position} {e.message}" }
+    }
+}
+
+pulse main() {
+    show_err("empty", "")
+    show_err("ws-only", "   ")
+    show_err("trailing-comma-arr", "[1, 2,]")
+    show_err("trailing-comma-obj", "{\"a\":1,}")
+    show_err("single-quotes", "{'a':1}")
+    show_err("unterminated-str", "\"abc")
+    show_err("bad-escape", "\"a\\q\"")
+    show_err("bad-hex", "\"a\\u12G4\"")
+    show_err("short-hex", "\"a\\u12\"")
+    show_err("lone-high", "\"a\\uD800\"")
+    show_err("lone-low", "\"a\\uDC00\"")
+    show_err("high-then-nonlow", "\"a\\uD800\\u0041\"")
+    show_err("arr-missing-comma", "[1 2]")
+    show_err("obj-missing-colon", "{\"a\" 1}")
+    show_err("leading-zero", "01")
+    show_err("trailing-dot", "1.")
+    show_err("empty-exponent", "1e")
+    show_err("lone-minus", "-")
+    show_err("plus", "+1")
+    show_err("dot-five", ".5")
+    show_err("nan-lit", "NaN")
+    show_err("inf-lit", "Infinity")
+    show_err("short-lit", "tru")
+    show_err("lit-trailing", "truex")
+    show_err("unterminated-arr", "[1,2")
+    show_err("unterminated-obj", "{\"a\":1")
+    show_err("obj-missing-value", "{\"a\":}")
+    show_err("raw-tab-in-str", "\"a\tb\"")
+    show_err("overflow-num", "1e999")
+    show_err("extra-bracket", "[1,2]]")
+    show_err("too-deep", str_repeat("[", 600))
+}

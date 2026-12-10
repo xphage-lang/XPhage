@@ -1,0 +1,4 @@
+pulse main() {
+    atom s = "abc"
+    beam s[5]
+}

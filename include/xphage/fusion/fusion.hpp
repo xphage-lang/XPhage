@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// X-Phage → Fusion UI Bridge Stub v4.0.0
+// X-Phage → Fusion UI Bridge Stub
 // Full implementation: github.com/AeonCoreX-Lab/fusion-ui
 // ~link "fusion-ui" in your .xp0 to enable
 // ============================================================

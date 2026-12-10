@@ -1,0 +1,28 @@
+// break / continue in for and while, including nested loops. Every expected
+// value below was computed by hand.
+pulse main() {
+    shadow s = 0
+    for i in 0..10 {
+        if i == 3 { continue }
+        if i == 7 { break }
+        s += i
+    }
+    beam s
+    shadow n = 0
+    shadow j = 0
+    while j < 10 {
+        j += 1
+        if j % 2 == 0 { continue }
+        if j > 7 { break }
+        n += j
+    }
+    beam n
+    shadow t = 0
+    for a in 0..3 {
+        for b in 0..5 {
+            if b == 2 { break }
+            t += 1
+        }
+    }
+    beam t
+}

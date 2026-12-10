@@ -1,0 +1,49 @@
+mkdir_all ok true
+mkdir_exists err 3 already_exists
+mkdir_all_again ok true
+write ok 11
+append ok 6
+read ok [alpha
+beta
+gamma
+]
+read_bytes ok [alpha
+beta
+gamma
+]
+size ok 17
+lines 3
+  [alpha]
+  [beta]
+  [gamma]
+entries 2
+  [f.txt]
+  [sub]
+exists true isfile true isdir true missing false
+copy ok 17
+move ok true
+read_moved ok [alpha
+beta
+gamma
+]
+read_missing err 1 not_found
+write_bad_path err 1 not_found
+read_a_dir err 4 is_directory
+size_missing err 1 not_found
+del_never_existed err 1 not_found
+list_missing err 1 not_found
+del_h ok true
+del_again err 1 not_found
+del_f ok true
+del_sub ok true
+del_dir ok true
+gone false
+join a/b /c a/b/c.txt
+base file.xp dir /x/y ext .xp stem b.tar
+base_root [] ext_dot []
+norm a/b/d /a ../a . /
+abs_suffix true abs_is_norm true
+temp_created true
+del_temp ok true
+tempdir_is_dir true
+PL

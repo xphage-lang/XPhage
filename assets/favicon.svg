@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="XPhage logo">
+  <defs>
+    <linearGradient id="xp-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6C63FF"/>
+      <stop offset="0.55" stop-color="#E040FB"/>
+      <stop offset="1" stop-color="#00E5FF"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="102" fill="#0D0D1A"/>
+  <g transform="translate(25.6 25.6) scale(0.9)"><polygon points="191.7,209.6 144.3,258.4 370.1,458.3 363.9,424.5 397.9,429.7" fill="url(#xp-grad)"/>
+  <polygon points="320.3,209.6 367.7,258.4 141.9,458.3 148.1,424.5 114.1,429.7" fill="url(#xp-grad)"/>
+  <polygon points="256.0,34.0 342.6,84.0 342.6,184.0 256.0,234.0 169.4,184.0 169.4,84.0" fill="url(#xp-grad)"/></g>
+</svg>

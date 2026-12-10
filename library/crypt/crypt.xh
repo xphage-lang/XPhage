@@ -1,5 +1,5 @@
 // ============================================================
-// X-Phage Standard Library — Cryptography v4.0.0
+// X-Phage Standard Library — Cryptography
 // ~link "crypt"     (links -lssl -lcrypto)
 // ============================================================
 

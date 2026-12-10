@@ -1,0 +1,64 @@
+~link "json"
+
+pulse show_doc(label: str, text: str) {
+    atom r = json_parse(text)
+    probe r {
+        diverge Result.Ok(v) -> {
+            atom s = json_stringify(v)
+            beam f"{label} {s}"
+            atom r2 = json_parse(s)
+            probe r2 {
+                diverge Result.Ok(v2) -> {
+                    atom r3 = json_parse(json_stringify(v2))
+                    probe r3 {
+                        diverge Result.Ok(v3) -> { beam f"{label} rt {json_equal(v2, v3)}" }
+                        diverge Result.Err(e) -> { beam f"{label} rt parseerr" }
+                    }
+                }
+                diverge Result.Err(e) -> { beam f"{label} rt parseerr" }
+            }
+        }
+        diverge Result.Err(e) -> { beam f"{label} err @{e.position} {e.message}" }
+    }
+}
+
+pulse main() {
+    show_doc("null", "null")
+    show_doc("true", "true")
+    show_doc("false", "false")
+    show_doc("zero", "0")
+    show_doc("negzero", "-0")
+    show_doc("int", "42")
+    show_doc("negint", "-17")
+    show_doc("pi-ish", "3.14159")
+    show_doc("exp100", "1e2")
+    show_doc("exp100b", "1E+2")
+    show_doc("small-exp", "2.5e-3")
+    show_doc("big-exp", "1e20")
+    show_doc("tiny-exp", "1e-7")
+    show_doc("beyond-int64", "12345678901234567890")
+    show_doc("long-digits", "0.12345678901234567")
+    show_doc("fixed-boundary", "0.000123456")
+    show_doc("sci-boundary", "1234567.5")
+    show_doc("empty-str", "\"\"")
+    show_doc("hello", "\"hello\"")
+    show_doc("escapes", "\"a\\nb\\t\\\"q\\\"\\\\\\/\\b\\f\\r\"")
+    show_doc("raw-unicode", "\"café 🎉\"")
+    show_doc("esc-unicode", "\"caf\\u00e9\"")
+    show_doc("surrogate-pair", "\"\\uD83C\\uDF89\"")
+    show_doc("ctrl-escapes", "\"\\u0001\\u001f\"")
+    show_doc("empty-arr", "[]")
+    show_doc("empty-obj", "{}")
+    show_doc("arr-ints", "[1,2,3]")
+    show_doc("arr-nested", "[[1,[2,[3]]]]")
+    show_doc("arr-mixed", "[1,\"two\",true,false,null,[],{}]")
+    show_doc("arr-ws", "  [ 1 ,\n 2 ]  ")
+    show_doc("obj-one", "{\"a\":1}")
+    show_doc("obj-sorted", "{\"b\":2,\"a\":1}")
+    show_doc("obj-dup", "{\"a\":1,\"a\":2}")
+    show_doc("obj-nested", "{\"x\":{\"y\":{\"z\":[true]}}}")
+    show_doc("obj-empty-key", "{\"\":1}")
+    show_doc("obj-unicode-key", "{\"é\":1}")
+    show_doc("deep40", "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]")
+    show_doc("record", "{\"name\":\"Ada\",\"tags\":[\"x\",\"y\"],\"score\":9.5,\"active\":true,\"meta\":null}")
+}

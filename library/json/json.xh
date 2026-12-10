@@ -1,0 +1,806 @@
+// json -- JSON parsing and serialization, written in XPhage
+//
+//     ~link "json"
+//
+// A complete JSON reader/writer on the language's existing primitives:
+// no C++ prelude, no native code, the same source on every backend.
+//
+// Representation -- read this before using the type
+//   `Json` is an enum whose composite variants hold their children
+//   directly: `Arr(Vec<Json>)` holds the element values, `Obj(Map<str,
+//   Json>)` maps each key to its value. Accessors that return child
+//   values (`json_at`, `json_get`) return the actual child `Json`
+//   (an independent copy, per the language's container value
+//   semantics), and the `json_array(Vec<Json>)` /
+//   `json_object(Map<str, Json>)` constructors wrap containers
+//   directly. Incremental building is also available:
+//   `json_array_empty` + `json_push`, `json_object_empty` +
+//   `json_set` -- both builders return a NEW value and leave the
+//   original unmodified. Iterate with `json_len` + `json_at` and
+//   `json_keys` + `json_get`.
+//
+//   Historical note: an earlier version of this module stored the
+//   children as canonical serialized text (`Arr(Vec<str>)` /
+//   `Obj(Map<str, str>)`) because the LLVM backend's collection slot
+//   layer could then hold only one machine word per element, so a
+//   container OF `Json` values could not exist there. Composite
+//   collection storage has since landed on every backend (enums and
+//   forges as Vec elements, Map values, Set elements and Map keys),
+//   and the module migrated to the direct representation above. The
+//   public surface and every observable behaviour (parser errors,
+//   serialization, key ordering, number formatting) were preserved
+//   unchanged by the migration; the only additions are the
+//   `json_array` / `json_object` constructors the old representation
+//   could not offer.
+//
+// Semantics contract (identical on transpiler / LLVM / XIL)
+//   * Object key order is NOT preserved. Objects are `Map<str, Json>`
+//     inside, and Map enumeration order is unspecified (see the
+//     collections contract), so `json_stringify` emits object keys in
+//     sorted (byte-wise) order for determinism. `json_keys` also
+//     returns sorted keys. Duplicate keys in parsed input: the LAST
+//     occurrence wins (ordinary Map overwrite).
+//   * Numbers are XPhage `float` (IEEE double). Parsing is exact for
+//     up to 15 significant digits and decimal exponents within +-22
+//     (the `str_parse_float` guarantee), within a few ulp beyond that.
+//     A number outside the finite double range is a parse error, not
+//     an infinity. `-0.0` parses to `0.0` (`str_parse_float`
+//     normalizes it) and serializes as `0`.
+//   * Serialization of a number (`jsonx_num_str`): a non-finite value
+//     (NaN or an infinity -- only reachable through `json_number`,
+//     never through the parser) serializes as `null`, as
+//     JSON.stringify does. An integral value that fits in an `int`
+//     prints as an integer (so integers up to 2^63-1 in magnitude
+//     round-trip exactly). Anything else prints with
+//     `float_to_str` -- the language's float rendering, 6 significant
+//     digits, the same text `beam` and f-strings produce (so `1e20`
+//     prints `1e+20`, `1e-7` prints `1e-07`, and a 17-significant-
+//     digit value prints rounded to 6 significant digits: parsing it
+//     back yields the printed value, not the original digits).
+//     Round-trip through stringify/parse is therefore exact for null,
+//     booleans, strings, integers in `int` range, and numbers whose
+//     value is the one their 6-significant-digit text denotes.
+//   * Strings: the parser accepts all JSON escapes including
+//     `\uXXXX` with surrogate pairs, and rejects (with `Err`) lone
+//     surrogates, bad escapes, unterminated strings, and unescaped
+//     control characters below U+0020. The serializer escapes `"`
+//     `\` and controls below U+0020 (`\b \f \n \r \t`, else
+//     `\u00xx`); all other bytes -- including multi-byte UTF-8 -- pass
+//     through unchanged.
+//   * Errors: `json_parse` returns `Result<Json, JsonError>`.
+//     `JsonError.position` is the BYTE offset of the offending byte
+//     (or the input length for end-of-input errors); `.message` says
+//     what was expected. Invalid input is always an `Err` -- never a
+//     panic, never a partial value. Trailing non-whitespace after a
+//     complete value is an error. Nesting deeper than 512 levels is
+//     an error ("nesting too deep"), not a stack overflow.
+//   * `json_stringify` is compact (no spaces). `json_stringify_pretty`
+//     uses two-space indentation, sorted keys, one element per line;
+//     empty containers print as `[]` / `{}`.
+//
+// Names starting `jsonx_` are private helpers. Every pulse below has
+// a body -- there are no declared-only functions in this module.
+
+~link "core"
+~link "string"
+~link "collections"
+
+enum Json {
+    Null
+    Bool(bool)
+    Num(float)
+    Str(str)
+    Arr(Vec<Json>)
+    Obj(Map<str, Json>)
+}
+
+forge JsonError {
+    position: int
+    message: str
+}
+
+// ============================================================ constructors
+
+pulse json_null() -> Json {
+    return Json.Null
+}
+
+pulse json_bool(b: bool) -> Json {
+    return Json.Bool(b)
+}
+
+pulse json_number(x: float) -> Json {
+    return Json.Num(x)
+}
+
+pulse json_string(s: str) -> Json {
+    return Json.Str(s)
+}
+
+pulse json_array_empty() -> Json {
+    atom items: Vec<Json> = spawn Vec<Json> { }
+    return Json.Arr(items)
+}
+
+pulse json_object_empty() -> Json {
+    atom fields: Map<str, Json> = spawn Map<str, Json> { }
+    return Json.Obj(fields)
+}
+
+// Wrap a Vec of values as a Json array. The array holds its own copy
+// of the container (the language's value semantics), so later
+// mutation of `items` does not affect the Json value.
+pulse json_array(items: Vec<Json>) -> Json {
+    return Json.Arr(items)
+}
+
+// Wrap a Map of values as a Json object. Same value semantics as
+// `json_array`.
+pulse json_object(fields: Map<str, Json>) -> Json {
+    return Json.Obj(fields)
+}
+
+// A copy of `arr` with `item` appended, as Option.Some; None when
+// `arr` is not an array. The original is not modified.
+pulse json_push(arr: ref Json, item: ref Json) -> Option<Json> {
+    probe arr {
+        diverge Json.Arr(a) -> { return Option.Some(Json.Arr(jsonx_push_copy(a, item))) }
+    }
+    return Option.None
+}
+
+// A copy of `obj` with `key` set to `value` (overwriting any existing
+// entry), as Option.Some; None when `obj` is not an object. The
+// original is not modified.
+pulse json_set(obj: ref Json, key: str, value: ref Json) -> Option<Json> {
+    probe obj {
+        diverge Json.Obj(o) -> { return Option.Some(Json.Obj(jsonx_set_copy(o, key, value))) }
+    }
+    return Option.None
+}
+
+// ============================================================ predicates
+
+// 0 null, 1 bool, 2 number, 3 string, 4 array, 5 object.
+pulse jsonx_kind_id(v: ref Json) -> int {
+    probe v {
+        diverge Json.Null -> { return 0 }
+        diverge Json.Bool(b) -> { return 1 }
+        diverge Json.Num(x) -> { return 2 }
+        diverge Json.Str(s) -> { return 3 }
+        diverge Json.Arr(a) -> { return 4 }
+        diverge Json.Obj(o) -> { return 5 }
+    }
+    return -1
+}
+
+// "null" / "bool" / "number" / "string" / "array" / "object".
+pulse json_kind(v: ref Json) -> str {
+    atom id = jsonx_kind_id(v)
+    if id == 0 { return "null" }
+    if id == 1 { return "bool" }
+    if id == 2 { return "number" }
+    if id == 3 { return "string" }
+    if id == 4 { return "array" }
+    return "object"
+}
+
+pulse json_is_null(v: ref Json) -> bool { return jsonx_kind_id(v) == 0 }
+pulse json_is_bool(v: ref Json) -> bool { return jsonx_kind_id(v) == 1 }
+pulse json_is_number(v: ref Json) -> bool { return jsonx_kind_id(v) == 2 }
+pulse json_is_string(v: ref Json) -> bool { return jsonx_kind_id(v) == 3 }
+pulse json_is_array(v: ref Json) -> bool { return jsonx_kind_id(v) == 4 }
+pulse json_is_object(v: ref Json) -> bool { return jsonx_kind_id(v) == 5 }
+
+// ============================================================ accessors
+
+pulse json_as_bool(v: ref Json) -> Option<bool> {
+    probe v {
+        diverge Json.Bool(b) -> { return Option.Some(b) }
+    }
+    return Option.None
+}
+
+pulse json_as_number(v: ref Json) -> Option<float> {
+    probe v {
+        diverge Json.Num(x) -> { return Option.Some(x) }
+    }
+    return Option.None
+}
+
+pulse json_as_string(v: ref Json) -> Option<str> {
+    probe v {
+        diverge Json.Str(s) -> { return Option.Some(s) }
+    }
+    return Option.None
+}
+
+// The value stored under `key` in an object. None when `v` is not an
+// object or the key is absent.
+pulse json_get(v: ref Json, key: str) -> Option<Json> {
+    probe v {
+        diverge Json.Obj(o) -> { return jsonx_obj_get(o, key) }
+    }
+    return Option.None
+}
+
+// The element at index `i` of an array. None when `v` is not an
+// array or `i` is out of range.
+pulse json_at(v: ref Json, i: int) -> Option<Json> {
+    probe v {
+        diverge Json.Arr(a) -> { return jsonx_arr_at(a, i) }
+    }
+    return Option.None
+}
+
+// Element count of an array / entry count of an object. None for
+// scalar values.
+pulse json_len(v: ref Json) -> Option<int> {
+    probe v {
+        diverge Json.Arr(a) -> { return Option.Some(jsonx_vec_len(a)) }
+        diverge Json.Obj(o) -> { return Option.Some(jsonx_map_len(o)) }
+    }
+    return Option.None
+}
+
+// The keys of an object, sorted byte-wise. None when `v` is not an
+// object.
+pulse json_keys(v: ref Json) -> Option<Vec<str>> {
+    probe v {
+        diverge Json.Obj(o) -> { return Option.Some(jsonx_keys_of(o)) }
+    }
+    return Option.None
+}
+
+// Does object `v` have an entry under `key`?
+pulse json_has(v: ref Json, key: str) -> bool {
+    probe v {
+        diverge Json.Obj(o) -> { return jsonx_map_has(o, key) }
+    }
+    return false
+}
+
+// ============================================================ equality
+
+// Deep structural equality: numbers compare as floats (so 1 and 1.0
+// are equal), object key order is irrelevant, array order matters.
+pulse json_equal(a: ref Json, b: ref Json) -> bool {
+    atom ka = jsonx_kind_id(a)
+    atom kb = jsonx_kind_id(b)
+    if ka != kb { return false }
+    if ka == 0 { return true }
+    if ka == 1 {
+        atom xb = json_as_bool(a)
+        atom yb = json_as_bool(b)
+        probe xb {
+            diverge Option.Some(xbv) -> {
+                probe yb {
+                    diverge Option.Some(ybv) -> { return xbv == ybv }
+                    diverge Option.None -> { return false }
+                }
+            }
+            diverge Option.None -> { return false }
+        }
+    }
+    if ka == 2 {
+        atom xn = json_as_number(a)
+        atom yn = json_as_number(b)
+        probe xn {
+            diverge Option.Some(xnv) -> {
+                probe yn {
+                    diverge Option.Some(ynv) -> { return xnv == ynv }
+                    diverge Option.None -> { return false }
+                }
+            }
+            diverge Option.None -> { return false }
+        }
+    }
+    if ka == 3 {
+        atom xs = json_as_string(a)
+        atom ys = json_as_string(b)
+        probe xs {
+            diverge Option.Some(xsv) -> {
+                probe ys {
+                    diverge Option.Some(ysv) -> { return xsv == ysv }
+                    diverge Option.None -> { return false }
+                }
+            }
+            diverge Option.None -> { return false }
+        }
+    }
+    if ka == 4 {
+        probe a {
+            diverge Json.Arr(aa) -> {
+                probe b {
+                    diverge Json.Arr(bb) -> { return jsonx_arr_equal(aa, bb) }
+                }
+            }
+        }
+        return false
+    }
+    probe a {
+        diverge Json.Obj(aa) -> {
+            probe b {
+                diverge Json.Obj(bb) -> { return jsonx_obj_equal(aa, bb) }
+            }
+        }
+    }
+    return false
+}
+
+// ============================================================ serialization
+
+// The number rule documented in the header.
+pulse jsonx_num_str(x: float) -> str {
+    if x != x { return "null" }
+    if x > 1.7976931348623157e308 || x < -1.7976931348623157e308 { return "null" }
+    if x >= -9223372036854775808.0 && x < 9223372036854775808.0 {
+        atom i = cast(x, int)
+        if cast(i, float) == x { return f"{i}" }
+    }
+    return float_to_str(x)
+}
+
+// `s` as a quoted, escaped JSON string literal.
+pulse jsonx_quote(s: str) -> str {
+    shadow out = "\""
+    shadow i = 0
+    while i < s.len() {
+        atom b = cast(s.byte_at(i), int)
+        if b == 34 { out = out + "\\\"" }
+        elif b == 92 { out = out + "\\\\" }
+        elif b == 8 { out = out + "\\b" }
+        elif b == 9 { out = out + "\\t" }
+        elif b == 10 { out = out + "\\n" }
+        elif b == 12 { out = out + "\\f" }
+        elif b == 13 { out = out + "\\r" }
+        elif b < 32 { out = out + "\\u00" + jsonx_hex2(b) }
+        else { out = out + s.slice(i, i + 1) }
+        i += 1
+    }
+    return out + "\""
+}
+
+// Two lower-case hex digits for a byte value 0..255.
+pulse jsonx_hex2(b: int) -> str {
+    atom digits = "0123456789abcdef"
+    return digits.slice(b / 16, b / 16 + 1) + digits.slice(b % 16, b % 16 + 1)
+}
+
+pulse jsonx_arr_str(a: ref Vec<Json>) -> str {
+    shadow out = "["
+    shadow i = 0
+    while i < a.len() {
+        if i > 0 { out = out + "," }
+        atom el = a.get(i)
+        out = out + json_stringify(el)
+        i += 1
+    }
+    return out + "]"
+}
+
+pulse jsonx_obj_str(o: ref Map<str, Json>) -> str {
+    atom ks = map_keys_sorted(o)
+    shadow out = "{"
+    shadow i = 0
+    while i < ks.len() {
+        if i > 0 { out = out + "," }
+        atom k = ks.get(i)
+        atom val = o.get(k)
+        out = out + jsonx_quote(k) + ":" + json_stringify(val)
+        i += 1
+    }
+    return out + "}"
+}
+
+// Compact serialization: no insignificant whitespace, object keys
+// sorted. See the header for the number rule.
+pulse json_stringify(v: ref Json) -> str {
+    shadow out = ""
+    probe v {
+        diverge Json.Null -> { out = "null" }
+        diverge Json.Bool(b) -> { out = bool_to_str(b) }
+        diverge Json.Num(x) -> { out = jsonx_num_str(x) }
+        diverge Json.Str(s) -> { out = jsonx_quote(s) }
+        diverge Json.Arr(a) -> { out = jsonx_arr_str(a) }
+        diverge Json.Obj(o) -> { out = jsonx_obj_str(o) }
+    }
+    return out
+}
+
+// Two-space-indented serialization, object keys sorted, one element
+// per line; empty containers print as [] / {}.
+pulse json_stringify_pretty(v: ref Json) -> str {
+    return jsonx_pretty(v, 0)
+}
+
+pulse jsonx_pretty(v: ref Json, depth: int) -> str {
+    shadow out = ""
+    probe v {
+        diverge Json.Null -> { out = "null" }
+        diverge Json.Bool(b) -> { out = bool_to_str(b) }
+        diverge Json.Num(x) -> { out = jsonx_num_str(x) }
+        diverge Json.Str(s) -> { out = jsonx_quote(s) }
+        diverge Json.Arr(a) -> { out = jsonx_pretty_arr(a, depth) }
+        diverge Json.Obj(o) -> { out = jsonx_pretty_obj(o, depth) }
+    }
+    return out
+}
+
+pulse jsonx_indent(depth: int) -> str {
+    return str_repeat("  ", depth)
+}
+
+pulse jsonx_pretty_arr(a: ref Vec<Json>, depth: int) -> str {
+    if a.len() == 0 { return "[]" }
+    shadow out = "[\n"
+    shadow i = 0
+    while i < a.len() {
+        if i > 0 { out = out + ",\n" }
+        atom el = a.get(i)
+        out = out + jsonx_indent(depth + 1) + jsonx_pretty(el, depth + 1)
+        i += 1
+    }
+    return out + "\n" + jsonx_indent(depth) + "]"
+}
+
+pulse jsonx_pretty_obj(o: ref Map<str, Json>, depth: int) -> str {
+    if o.len() == 0 { return "{}" }
+    atom ks = map_keys_sorted(o)
+    shadow out = "{\n"
+    shadow i = 0
+    while i < ks.len() {
+        if i > 0 { out = out + ",\n" }
+        atom k = ks.get(i)
+        atom val = o.get(k)
+        out = out + jsonx_indent(depth + 1) + jsonx_quote(k) + ": " + jsonx_pretty(val, depth + 1)
+        i += 1
+    }
+    return out + "\n" + jsonx_indent(depth) + "}"
+}
+
+// ============================================================ private container helpers
+// (Method calls on probe bindings are not lowered identically on
+// every backend today, so bindings are always routed through these
+// ordinary pulses, whose parameters accept method calls everywhere --
+// the same idiom core/collections use.)
+
+pulse jsonx_keys_of(o: ref Map<str, Json>) -> Vec<str> { return map_keys_sorted(o) }
+pulse jsonx_vec_len(a: ref Vec<Json>) -> int { return a.len() }
+pulse jsonx_map_len(o: ref Map<str, Json>) -> int { return o.len() }
+pulse jsonx_map_has(o: ref Map<str, Json>, k: str) -> bool { return o.has(k) }
+
+pulse jsonx_push_copy(a: ref Vec<Json>, item: ref Json) -> Vec<Json> {
+    atom out: Vec<Json> = spawn Vec<Json> { }
+    shadow i = 0
+    while i < a.len() {
+        atom el = a.get(i)
+        out.push(el)
+        i += 1
+    }
+    out.push(item)
+    return out
+}
+
+pulse jsonx_set_copy(o: ref Map<str, Json>, k: str, value: ref Json) -> Map<str, Json> {
+    atom out: Map<str, Json> = spawn Map<str, Json> { }
+    atom ks = o.keys()
+    shadow i = 0
+    while i < ks.len() {
+        atom key = ks.get(i)
+        atom val = o.get(key)
+        out.set(key, val)
+        i += 1
+    }
+    out.set(k, value)
+    return out
+}
+
+pulse jsonx_obj_get(o: ref Map<str, Json>, key: str) -> Option<Json> {
+    if o.has(key) {
+        atom val = o.get(key)
+        return Option.Some(val)
+    }
+    return Option.None
+}
+
+pulse jsonx_arr_at(a: ref Vec<Json>, i: int) -> Option<Json> {
+    if i >= 0 && i < a.len() {
+        atom val = a.get(i)
+        return Option.Some(val)
+    }
+    return Option.None
+}
+
+pulse jsonx_arr_equal(a: ref Vec<Json>, b: ref Vec<Json>) -> bool {
+    if a.len() != b.len() { return false }
+    shadow i = 0
+    while i < a.len() {
+        atom x = a.get(i)
+        atom y = b.get(i)
+        if !json_equal(x, y) { return false }
+        i += 1
+    }
+    return true
+}
+
+pulse jsonx_obj_equal(a: ref Map<str, Json>, b: ref Map<str, Json>) -> bool {
+    if a.len() != b.len() { return false }
+    atom ks = a.keys()
+    shadow i = 0
+    while i < ks.len() {
+        atom k = ks.get(i)
+        if !b.has(k) { return false }
+        atom x = a.get(k)
+        atom y = b.get(k)
+        if !json_equal(x, y) { return false }
+        i += 1
+    }
+    return true
+}
+
+// ============================================================ parsing
+
+forge JsonParser {
+    src: str
+    pos: int
+    depth: int
+}
+
+// Parse a complete JSON document. See the header for the grammar,
+// the error contract, and the number rules.
+pulse json_parse(s: str) -> Result<Json, JsonError> {
+    atom p = spawn JsonParser { src: s, pos: 0, depth: 0 }
+    atom v = jsonx_parse_value(p)?
+    jsonx_skip_ws(p)
+    if p.pos != p.src.len() {
+        return Result.Err(spawn JsonError { position: p.pos, message: "trailing characters after JSON value" })
+    }
+    return Result.Ok(v)
+}
+
+pulse jsonx_err(p: ref JsonParser, msg: str) -> JsonError {
+    return spawn JsonError { position: p.pos, message: msg }
+}
+
+pulse jsonx_err_at(pos: int, msg: str) -> JsonError {
+    return spawn JsonError { position: pos, message: msg }
+}
+
+pulse jsonx_is_ws(b: int) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+pulse jsonx_skip_ws(p: mut_ref JsonParser) {
+    while p.pos < p.src.len() && jsonx_is_ws(cast(p.src.byte_at(p.pos), int)) {
+        p.pos += 1
+    }
+}
+
+// The byte at the current position, or -1 at end of input.
+pulse jsonx_peek(p: ref JsonParser) -> int {
+    if p.pos >= p.src.len() { return -1 }
+    return cast(p.src.byte_at(p.pos), int)
+}
+
+pulse jsonx_parse_value(p: mut_ref JsonParser) -> Result<Json, JsonError> {
+    jsonx_skip_ws(p)
+    atom b = jsonx_peek(p)
+    if b < 0 { return Result.Err(jsonx_err(p, "unexpected end of input")) }
+    if b == 123 { return jsonx_parse_object(p) }
+    if b == 91 { return jsonx_parse_array(p) }
+    if b == 34 {
+        atom s = jsonx_parse_string(p)?
+        return Result.Ok(Json.Str(s))
+    }
+    if b == 116 { return jsonx_parse_literal(p, "true", Json.Bool(true)) }
+    if b == 102 { return jsonx_parse_literal(p, "false", Json.Bool(false)) }
+    if b == 110 { return jsonx_parse_literal(p, "null", Json.Null) }
+    if b == 45 || (b >= 48 && b <= 57) { return jsonx_parse_number(p) }
+    return Result.Err(jsonx_err(p, "unexpected character"))
+}
+
+pulse jsonx_parse_literal(p: mut_ref JsonParser, word: str, value: Json) -> Result<Json, JsonError> {
+    if p.pos + word.len() <= p.src.len() && p.src.slice(p.pos, p.pos + word.len()) == word {
+        p.pos += word.len()
+        return Result.Ok(value)
+    }
+    return Result.Err(jsonx_err(p, "invalid literal"))
+}
+
+pulse jsonx_parse_number(p: mut_ref JsonParser) -> Result<Json, JsonError> {
+    atom start = p.pos
+    if jsonx_peek(p) == 45 { p.pos += 1 }
+    // Integer part: "0" alone, or [1-9][0-9]* -- no leading zeros.
+    atom b = jsonx_peek(p)
+    if b == 48 {
+        p.pos += 1
+    } elif b >= 49 && b <= 57 {
+        while jsonx_peek(p) >= 48 && jsonx_peek(p) <= 57 { p.pos += 1 }
+    } else {
+        return Result.Err(jsonx_err_at(start, "invalid number"))
+    }
+    // Fraction: "." [0-9]+
+    if jsonx_peek(p) == 46 {
+        p.pos += 1
+        if !(jsonx_peek(p) >= 48 && jsonx_peek(p) <= 57) {
+            return Result.Err(jsonx_err_at(start, "invalid number: digit expected after decimal point"))
+        }
+        while jsonx_peek(p) >= 48 && jsonx_peek(p) <= 57 { p.pos += 1 }
+    }
+    // Exponent: (e|E) (+|-)? [0-9]+
+    atom e = jsonx_peek(p)
+    if e == 101 || e == 69 {
+        p.pos += 1
+        atom sign = jsonx_peek(p)
+        if sign == 43 || sign == 45 { p.pos += 1 }
+        if !(jsonx_peek(p) >= 48 && jsonx_peek(p) <= 57) {
+            return Result.Err(jsonx_err_at(start, "invalid number: digit expected in exponent"))
+        }
+        while jsonx_peek(p) >= 48 && jsonx_peek(p) <= 57 { p.pos += 1 }
+    }
+    atom token = p.src.slice(start, p.pos)
+    atom r = str_parse_float(token)
+    probe r {
+        diverge Result.Ok(x) -> { return Result.Ok(Json.Num(x)) }
+        diverge Result.Err(msg) -> { return Result.Err(jsonx_err_at(start, "number out of range")) }
+    }
+    return Result.Err(jsonx_err_at(start, "invalid number"))
+}
+
+// Parse a string literal; the current byte must be the opening quote.
+// Returns the decoded string value.
+pulse jsonx_parse_string(p: mut_ref JsonParser) -> Result<str, JsonError> {
+    p.pos += 1
+    shadow out = ""
+    while true {
+        if p.pos >= p.src.len() {
+            return Result.Err(jsonx_err(p, "unterminated string"))
+        }
+        atom b = cast(p.src.byte_at(p.pos), int)
+        if b == 34 {
+            p.pos += 1
+            return Result.Ok(out)
+        }
+        if b < 32 {
+            return Result.Err(jsonx_err(p, "unescaped control character in string"))
+        }
+        if b == 92 {
+            p.pos += 1
+            if p.pos >= p.src.len() {
+                return Result.Err(jsonx_err(p, "unterminated string"))
+            }
+            atom esc = cast(p.src.byte_at(p.pos), int)
+            p.pos += 1
+            if esc == 34 { out = out + "\"" }
+            elif esc == 92 { out = out + "\\" }
+            elif esc == 47 { out = out + "/" }
+            elif esc == 98 { out = out + "\u{8}" }
+            elif esc == 102 { out = out + "\u{c}" }
+            elif esc == 110 { out = out + "\n" }
+            elif esc == 114 { out = out + "\r" }
+            elif esc == 116 { out = out + "\t" }
+            elif esc == 117 {
+                shadow cp = jsonx_parse_hex4(p)?
+                if cp >= 55296 && cp <= 56319 {
+                    // High surrogate: a \uXXXX low surrogate must follow.
+                    if p.pos + 1 < p.src.len() && cast(p.src.byte_at(p.pos), int) == 92 && cast(p.src.byte_at(p.pos + 1), int) == 117 {
+                        p.pos += 2
+                        atom lo = jsonx_parse_hex4(p)?
+                        if lo < 56320 || lo > 57343 {
+                            return Result.Err(jsonx_err(p, "high surrogate not followed by a low surrogate"))
+                        }
+                        cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+                    } else {
+                        return Result.Err(jsonx_err(p, "lone high surrogate in string"))
+                    }
+                } elif cp >= 56320 && cp <= 57343 {
+                    return Result.Err(jsonx_err(p, "lone low surrogate in string"))
+                }
+                out = out + char_to_str(cast(cp, char))
+            } else {
+                return Result.Err(jsonx_err_at(p.pos - 1, "invalid escape character"))
+            }
+        } else {
+            out = out + p.src.slice(p.pos, p.pos + 1)
+            p.pos += 1
+        }
+    }
+    return Result.Err(jsonx_err(p, "unterminated string"))
+}
+
+// Read exactly 4 hex digits (the "\u" is already consumed); returns
+// the code unit value.
+pulse jsonx_parse_hex4(p: mut_ref JsonParser) -> Result<int, JsonError> {
+    if p.pos + 4 > p.src.len() {
+        return Result.Err(jsonx_err(p, "incomplete \\u escape"))
+    }
+    shadow v = 0
+    shadow i = 0
+    while i < 4 {
+        atom b = cast(p.src.byte_at(p.pos + i), int)
+        shadow d = -1
+        if b >= 48 && b <= 57 { d = b - 48 }
+        elif b >= 97 && b <= 102 { d = b - 87 }
+        elif b >= 65 && b <= 70 { d = b - 55 }
+        if d < 0 {
+            return Result.Err(jsonx_err_at(p.pos + i, "invalid hex digit in \\u escape"))
+        }
+        v = v * 16 + d
+        i += 1
+    }
+    p.pos += 4
+    return Result.Ok(v)
+}
+
+pulse jsonx_parse_array(p: mut_ref JsonParser) -> Result<Json, JsonError> {
+    p.depth += 1
+    if p.depth > 512 {
+        return Result.Err(jsonx_err(p, "nesting too deep"))
+    }
+    p.pos += 1
+    atom elems: Vec<Json> = spawn Vec<Json> { }
+    jsonx_skip_ws(p)
+    if jsonx_peek(p) == 93 {
+        p.pos += 1
+        p.depth -= 1
+        return Result.Ok(Json.Arr(elems))
+    }
+    while true {
+        atom v = jsonx_parse_value(p)?
+        elems.push(v)
+        jsonx_skip_ws(p)
+        atom b = jsonx_peek(p)
+        if b == 44 {
+            p.pos += 1
+        } elif b == 93 {
+            p.pos += 1
+            p.depth -= 1
+            return Result.Ok(Json.Arr(elems))
+        } else {
+            return Result.Err(jsonx_err(p, "expected ',' or ']' in array"))
+        }
+    }
+    return Result.Err(jsonx_err(p, "unterminated array"))
+}
+
+pulse jsonx_parse_object(p: mut_ref JsonParser) -> Result<Json, JsonError> {
+    p.depth += 1
+    if p.depth > 512 {
+        return Result.Err(jsonx_err(p, "nesting too deep"))
+    }
+    p.pos += 1
+    atom fields: Map<str, Json> = spawn Map<str, Json> { }
+    jsonx_skip_ws(p)
+    if jsonx_peek(p) == 125 {
+        p.pos += 1
+        p.depth -= 1
+        return Result.Ok(Json.Obj(fields))
+    }
+    while true {
+        jsonx_skip_ws(p)
+        if jsonx_peek(p) != 34 {
+            return Result.Err(jsonx_err(p, "expected string key in object"))
+        }
+        atom key = jsonx_parse_string(p)?
+        jsonx_skip_ws(p)
+        if jsonx_peek(p) != 58 {
+            return Result.Err(jsonx_err(p, "expected ':' after object key"))
+        }
+        p.pos += 1
+        atom v = jsonx_parse_value(p)?
+        fields.set(key, v)
+        jsonx_skip_ws(p)
+        atom b = jsonx_peek(p)
+        if b == 44 {
+            p.pos += 1
+        } elif b == 125 {
+            p.pos += 1
+            p.depth -= 1
+            return Result.Ok(Json.Obj(fields))
+        } else {
+            return Result.Err(jsonx_err(p, "expected ',' or '}' in object"))
+        }
+    }
+    return Result.Err(jsonx_err(p, "unterminated object"))
+}

@@ -1,0 +1,87 @@
+~link "os"
+
+// os: platform, environment, process, /proc-backed values.
+// Machine-dependent values are asserted as invariants (non-empty,
+// positive, consistent) so the expected file is exact; the precise
+// date arithmetic is covered by os_dates.xp (Python oracle).
+
+pulse show_len(label: str, v: str) { beam f"{label} {v.len() > 0}" }
+pulse show_o(label: str, o: Option<str>) {
+    probe o {
+        diverge Option.Some(v) -> beam f"{label} some"
+        diverge Option.None -> beam f"{label} none"
+    }
+}
+
+pulse main() {
+    atom envkey = "XPHAGE_GOLDEN_OS"
+    atom cmd3 = "exit 3"
+    atom cmdtrue = "true"
+    beam f"platform_nonempty {os_platform().len() > 0} arch_nonempty {os_arch().len() > 0}"
+    beam f"is64 {os_is_64bit()} cpus {os_cpu_count() > 0} pid {os_pid() > 0} ppid {os_ppid() > 0}"
+    probe os_hostname() {
+        diverge Result.Ok(h) -> { show_len("hostname_nonempty", h) }
+        diverge Result.Err(e) -> beam f"hostname err {e.kind}"
+    }
+    probe os_username() {
+        diverge Result.Ok(u) -> { show_len("username_nonempty", u) }
+        diverge Result.Err(e) -> beam f"username err {e.kind}"
+    }
+    beam f"os_name_nonempty {os_name().len() > 0}"
+    probe os_cpu_model() {
+        diverge Result.Ok(m) -> { show_len("cpu_model_nonempty", m) }
+        diverge Result.Err(e) -> beam f"cpu_model err {e.kind}"
+    }
+    probe os_total_ram_mb() {
+        diverge Result.Ok(m) -> beam f"ram_positive {m > 0}"
+        diverge Result.Err(e) -> beam f"ram err {e.kind}"
+    }
+    probe os_free_ram_mb() {
+        diverge Result.Ok(m) -> beam f"free_nonneg {m >= 0}"
+        diverge Result.Err(e) -> beam f"free err {e.kind}"
+    }
+    probe os_uptime_ms() {
+        diverge Result.Ok(m) -> beam f"uptime_positive {m > 0}"
+        diverge Result.Err(e) -> beam f"uptime err {e.kind}"
+    }
+    beam f"date_len {os_date().len()} time_len {os_time().len()} datetime_len {os_datetime().len()}"
+    beam f"ns_ms_close {os_time_ns() / 1000000 - os_time_ms() < 5000}"
+    show_o("env_unset", os_env_get(envkey))
+    probe os_env_set(envkey, "golden-value") {
+        diverge Result.Ok(v) -> beam f"env_set ok {v}"
+        diverge Result.Err(e) -> beam f"env_set err {e.kind}"
+    }
+    show_o("env_now_set", os_env_get(envkey))
+    probe os_env_get(envkey) {
+        diverge Option.Some(v) -> beam f"env_value [{v}]"
+        diverge Option.None -> beam "env_value none"
+    }
+    beam f"env_has {os_env_has(envkey)}"
+    probe os_env_set("BAD=KEY", "x") {
+        diverge Result.Ok(v) -> beam f"env_badkey ok {v}"
+        diverge Result.Err(e) -> beam f"env_badkey err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+    atom slash = "/"
+    probe os_cwd() {
+        diverge Result.Ok(c) -> beam f"cwd_is_abs {str_starts_with(c, slash)} cwd_self_norm {c == path_normalize(c)}"
+        diverge Result.Err(e) -> beam f"cwd err {e.kind}"
+    }
+    probe os_home_dir() {
+        diverge Option.Some(h) -> beam f"home_is_abs {str_starts_with(h, slash)}"
+        diverge Option.None -> beam "home none"
+    }
+    atom cfgsuffix = "/.config"
+    probe os_config_dir() {
+        diverge Option.Some(c) -> beam f"config_suffix {str_ends_with(c, cfgsuffix) || str_contains(c, slash)}"
+        diverge Option.None -> beam "config none"
+    }
+    beam f"tempdir_is_abs {str_starts_with(os_temp_dir(), slash)}"
+    beam f"exec_exit3 {os_exec(cmd3)} exec_true {os_exec(cmdtrue)}"
+    beam f"detach_ok {os_exec_detach(cmdtrue) > 0}"
+    probe os_chdir("/definitely_not_here_zz") {
+        diverge Result.Ok(v) -> beam f"chdir_bad ok {v}"
+        diverge Result.Err(e) -> beam f"chdir_bad err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+    os_sleep(1)
+    beam "slept"
+}

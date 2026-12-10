@@ -1,0 +1,24 @@
+forge Pt {
+    x: int
+    y: int
+}
+pulse main() {
+    atom v: Vec<Pt> = spawn Vec<Pt> { }
+    v.push(spawn Pt { x: 1, y: 2 })
+    v.push(spawn Pt { x: 3, y: 4 })
+    atom p = v.get(1)
+    beam f"pt {p.x} {p.y} len {v.len()}"
+    // copy semantics: mutating a get() result must not touch the stored element
+    shadow q = v.get(0)
+    q.x = 99
+    atom r = v.get(0)
+    beam f"stored {r.x} {r.y}"
+    // set / remove_at / pop return and store whole values
+    v.set(0, spawn Pt { x: 7, y: 8 })
+    atom s = v.get(0)
+    beam f"set {s.x} {s.y}"
+    atom rm = v.remove_at(0)
+    beam f"rm {rm.x} {rm.y} len {v.len()}"
+    atom last = v.pop()
+    beam f"pop {last.x} {last.y} len {v.len()} empty {v.is_empty()}"
+}

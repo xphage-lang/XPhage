@@ -1,0 +1,118 @@
+~link "net"
+
+// net: the HTTP/1.0 client, in two halves. The parser is exercised
+// on canned responses (pure, deterministic). Then the request /
+// response halves run over a real single-process loopback socket
+// pair: the request bytes the client writes are read back verbatim
+// from the accepted side and compared, a canned response is sent
+// from the accepted side, and the client side parses it. http_get
+// itself composes connect + these two halves; its error path is
+// exercised against a refused port and an unresolvable host.
+
+pulse show_i(label: str, r: Result<int, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok {v}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+pulse show_s(label: str, r: Result<str, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok [{v}]"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+
+pulse main() {
+    // ---- parser, LF-only response (headers beamed verbatim)
+    probe http_parse_response("HTTP/1.0 200 OK\nContent-Type: text/plain\nX-Test: yes\n\nhello body") {
+        diverge Result.Ok(r) -> {
+            beam f"lf_status {r.status}"
+            beam f"lf_headers [{r.headers}]"
+            beam f"lf_body [{r.body}]"
+        }
+        diverge Result.Err(e) -> beam f"lf err {e.kind}"
+    }
+    // ---- parser, CRLF response (fields compared, not beamed:
+    // the expected file would otherwise need literal CR bytes)
+    probe http_parse_response("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello") {
+        diverge Result.Ok(r) -> {
+            atom st_ok: bool = r.status == 200
+            atom hd_ok: bool = r.headers == "Content-Type: text/plain\r\nContent-Length: 5"
+            atom bd_ok: bool = r.body == "hello"
+            beam f"crlf {st_ok} {hd_ok} {bd_ok}"
+        }
+        diverge Result.Err(e) -> beam f"crlf err {e.kind}"
+    }
+    // ---- parser, non-200 is still a successful parse
+    probe http_parse_response("HTTP/1.1 404 Not Found\r\nServer: x\r\n\r\nmissing") {
+        diverge Result.Ok(r) -> beam f"nf_status {r.status} nf_body [{r.body}]"
+        diverge Result.Err(e) -> beam f"nf err {e.kind}"
+    }
+    // ---- parser, malformed inputs are Err(invalid_input)
+    probe http_parse_response("garbage with no terminator") {
+        diverge Result.Ok(r) -> beam "bad1 unexpected ok"
+        diverge Result.Err(e) -> beam f"bad1 err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+    probe http_parse_response("HTTP/1.0 XYZ\r\n\r\n") {
+        diverge Result.Ok(r) -> beam "bad2 unexpected ok"
+        diverge Result.Err(e) -> beam f"bad2 err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+    // ---- request/response halves over a real socket pair
+    probe tcp_listen("127.0.0.1", 0) {
+        diverge Result.Err(e) -> beam f"h_listen err {e.kind}"
+        diverge Result.Ok(l) -> {
+            probe tcp_listener_port(l) {
+                diverge Result.Err(e) -> beam f"h_port err {e.kind}"
+                diverge Result.Ok(port) -> {
+                    probe tcp_connect("127.0.0.1", port) {
+                        diverge Result.Err(e) -> beam f"h_conn err {e.kind}"
+                        diverge Result.Ok(c) -> {
+                            probe tcp_accept(l) {
+                                diverge Result.Err(e) -> beam f"h_acc err {e.kind}"
+                                diverge Result.Ok(s) -> {
+                                    show_i("req_write", http_write_request(c, "example.test", "/hello"))
+                                    probe tcp_recv_exact(s, 75) {
+                                        diverge Result.Ok(v) -> {
+                                            atom req: str = v
+                                            atom want = "GET /hello HTTP/1.0\r\nHost: example.test\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+                                            atom req_match: bool = req == want
+                                            beam f"req_match {req_match}"
+                                        }
+                                        diverge Result.Err(e) -> beam f"req_read err {e.kind}"
+                                    }
+                                    show_i("resp_send", tcp_send_all(s, "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"))
+                                    tcp_close(s)
+                                    probe http_read_response(c) {
+                                        diverge Result.Ok(r) -> {
+                                            atom hd_ok: bool = r.headers == "Content-Type: text/plain\r\nContent-Length: 5"
+                                            beam f"resp {r.status} [{r.body}] hd_ok {hd_ok}"
+                                        }
+                                        diverge Result.Err(e) -> beam f"resp err {e.kind}"
+                                    }
+                                    tcp_close(c)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            tcp_listener_close(l)
+        }
+    }
+    // ---- http_get error paths (its success path needs a second
+    // process by construction: it does its own connect)
+    probe tcp_listen("127.0.0.1", 0) {
+        diverge Result.Err(e) -> beam f"g_listen err {e.kind}"
+        diverge Result.Ok(l2) -> {
+            probe tcp_listener_port(l2) {
+                diverge Result.Err(e) -> beam f"g_port err {e.kind}"
+                diverge Result.Ok(p2) -> {
+                    tcp_listener_close(l2)
+                    show_s("http_refused", http_get("127.0.0.1", p2, "/"))
+                }
+            }
+        }
+    }
+    atom badhost = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.invalid"
+    show_s("http_bad_host", http_get(badhost, 80, "/"))
+}

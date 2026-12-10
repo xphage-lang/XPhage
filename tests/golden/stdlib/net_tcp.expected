@@ -1,0 +1,29 @@
+port_pos true
+c_send ok 12
+s_recv ok [hello server]
+s_send ok 6
+c_recv2a ok [ab]
+c_recv2b ok [cd]
+c_exact ok [ef]
+c_exact_neg err 7 invalid_input
+s_send_big ok 6000
+big_match true
+peer_loop true
+ends_match true
+set_timeout ok true
+s_timeout err 10 timed_out
+clear_timeout ok true
+c_close ok true
+s_eof ok []
+s_send1 ok 1
+s_send2 err 12 connection_closed
+s_exact_eof err 12 connection_closed
+s_close ok true
+l_close ok true
+refused err 9 connection_refused
+dns_bad err 11 host_not_found
+connect_bad err 11 host_not_found
+dns_ip ok [127.0.0.1]
+dns_empty err 7 invalid_input
+badport err 7 invalid_input
+negport err 7 invalid_input

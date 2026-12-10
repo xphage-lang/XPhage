@@ -1,5 +1,5 @@
 // ============================================================
-// xprt.h — X-Phage Runtime Library v4.0.0
+// xprt.h — X-Phage Runtime Library
 // Provides: string ops, EventBus, Flux, proc, env
 // Compiled as a static C library; called from LLVM IR
 // AeonCoreX Lab
@@ -25,6 +25,13 @@ typedef struct {
 XpStr*  xprt_str_new(const char* literal);
 XpStr*  xprt_str_from_int(int64_t v);
 XpStr*  xprt_str_from_uint(uint64_t v);
+/* char (Unicode scalar value) and the `str` byte/char primitives (UTF-8 text) */
+void    xprt_beam_char(int32_t c);
+XpStr*  xprt_str_from_char(int32_t c);
+int8_t  xprt_str_byte_at(XpStr* s, int64_t i);
+int32_t xprt_str_char_at(XpStr* s, int64_t i);
+int64_t xprt_str_char_len_at(XpStr* s, int64_t i);
+XpStr*  xprt_str_slice(XpStr* s, int64_t a, int64_t b);
 XpStr*  xprt_str_from_float(double v);
 XpStr*  xprt_str_from_bool(int v);
 XpStr*  xprt_str_concat(XpStr* a, XpStr* b);
@@ -85,11 +92,57 @@ typedef struct {
 
 XpVec*  xprt_vec_new(void);
 void    xprt_vec_push(XpVec* v, void* item);
-void*   xprt_vec_get(XpVec* v, int64_t i);
+void*   xprt_vec_get(XpVec* v, int64_t i);               // panics (xprt_panic) when i is out of range
+void*   xprt_vec_pop(XpVec* v);                          // panics when the Vec is empty
 int64_t xprt_vec_len(XpVec* v);
 void    xprt_vec_free(XpVec* v);
 XpVec*  xprt_vec_clone(const XpVec* v);
+void    xprt_vec_set(XpVec* v, int64_t i, void* item);   // panics (xprt_panic) when i is out of range
+void    xprt_vec_clear(XpVec* v);
+void*   xprt_vec_remove_at(XpVec* v, int64_t i);         // panics when i is out of range
 _Noreturn void xprt_panic(XpStr* msg);   // print `panic: <msg>` to stderr, exit(101)   // independent copy (by-value parameter semantics)
+
+// ── XpHMap / XpHSet: typed hash containers ──────────────────
+// Open-addressing hash tables backing the language's builtin
+// Map<K, V> / Set<T> types on the LLVM backend (the C++ backends
+// use std::map / std::set). Keys and values are 8-byte slots in
+// the same convention as XpVec elements: integers/bools/chars are
+// stored by value, floats as their bit pattern, and pointers
+// (str, Vec, Map, Set, ...) as the pointer itself. A table is
+// created either in "str key" mode — keys are XpStr* and are
+// hashed and compared BY CONTENT — or in integer mode, where the
+// slot bits are the key. Enumeration (xprt_hmap_keys / values /
+// xprt_hset_to_vec) returns entries in table order, which is
+// UNSPECIFIED and differs from the C++ backends' sorted order;
+// callers that need a defined order must sort (the collections
+// module provides sorted variants). xprt_hmap_get on a missing
+// key panics via xprt_panic, matching Map.get's contract on the
+// C++ backends.
+typedef void XpHMap;
+typedef void XpHSet;
+XpHMap*  xprt_hmap_new(int64_t str_key);
+XpHMap*  xprt_hmap_new_blob(int64_t key_words);   // composite keys: slot points to key_words flattened words, hashed/compared by content
+void     xprt_hmap_set(XpHMap* m, uint64_t key, uint64_t val);
+int      xprt_hmap_has(XpHMap* m, uint64_t key);
+uint64_t xprt_hmap_get(XpHMap* m, uint64_t key);
+uint64_t xprt_hmap_get_or(XpHMap* m, uint64_t key, uint64_t dflt);
+int      xprt_hmap_remove(XpHMap* m, uint64_t key);   // 1 if an entry was removed
+int64_t  xprt_hmap_len(XpHMap* m);
+void     xprt_hmap_clear(XpHMap* m);
+XpVec*   xprt_hmap_keys(XpHMap* m);
+XpVec*   xprt_hmap_values(XpHMap* m);
+XpHMap*  xprt_hmap_clone(const XpHMap* m);
+void     xprt_hmap_free(XpHMap* m);
+XpHSet*  xprt_hset_new(int64_t str_elem);
+XpHSet*  xprt_hset_new_blob(int64_t key_words);   // composite elements: same blob-key mode as xprt_hmap_new_blob
+int      xprt_hset_add(XpHSet* s, uint64_t elem);     // 1 if newly inserted
+int      xprt_hset_has(XpHSet* s, uint64_t elem);
+int      xprt_hset_remove(XpHSet* s, uint64_t elem);  // 1 if an element was removed
+int64_t  xprt_hset_len(XpHSet* s);
+void     xprt_hset_clear(XpHSet* s);
+XpVec*   xprt_hset_to_vec(XpHSet* s);
+XpHSet*  xprt_hset_clone(const XpHSet* s);
+void     xprt_hset_free(XpHSet* s);
 
 // ── XpMap: string→void* hash map ─────────────────────────────
 typedef void* XpMap;
@@ -116,6 +169,93 @@ void    xprt_chronos(int64_t ms);
 
 // ── Bypass (system call) ─────────────────────────────────────
 void    xprt_bypass(const char* cmd);
+
+
+// ── FS / SYS primitives (io / os stdlib modules) ─────────────
+// Fallible fs/sys calls return int64 status: 0 ok, else an
+// IoError kind code (1 NotFound, 2 PermissionDenied,
+// 3 AlreadyExists, 4 IsDirectory, 5 NotDirectory, 6 NotEmpty,
+// 7 InvalidInput, 8 Other). String results go to a shared
+// scratch slot read via xprt_fs_result(); the message for the
+// most recent failure via xprt_fs_errmsg(). write/append/copy
+// instead return bytes (>= 0) on success or -kind on failure.
+const char* xprt_fs_result(void);
+const char* xprt_fs_errmsg(void);
+int64_t xprt_fs_last_kind(void);
+int64_t xprt_fs_read(const char* path);
+int64_t xprt_fs_write(const char* path, const char* content);
+int64_t xprt_fs_append(const char* path, const char* content);
+int64_t xprt_fs_remove(const char* path);
+int64_t xprt_fs_mkdir(const char* path);
+int64_t xprt_fs_mkdir_all(const char* path);
+int64_t xprt_fs_copy(const char* src, const char* dst);
+int64_t xprt_fs_rename(const char* src, const char* dst);
+int64_t xprt_fs_list(const char* path);
+int64_t xprt_fs_size(const char* path);
+int64_t xprt_fs_exists(const char* path);
+int64_t xprt_fs_is_dir(const char* path);
+int64_t xprt_fs_is_file(const char* path);
+int64_t xprt_fs_temp_file(void);
+int64_t xprt_sys_cwd(void);
+int64_t xprt_sys_chdir(const char* path);
+int64_t xprt_sys_env_get(const char* key);
+int64_t xprt_sys_env_set(const char* key, const char* val);
+const char* xprt_sys_temp_dir(void);
+const char* xprt_sys_home_dir(void);
+const char* xprt_sys_platform(void);
+const char* xprt_sys_arch(void);
+int64_t xprt_sys_is_64bit(void);
+int64_t xprt_sys_hostname(void);
+int64_t xprt_sys_username(void);
+int64_t xprt_sys_cpu_count(void);
+int64_t xprt_sys_time_ms(void);
+int64_t xprt_sys_time_ns(void);
+/* Program arguments: the generated entry point calls
+ * xprt_args_init(argc, argv) before any user code runs; the
+ * values are copied, so the runtime owns them. Index 0 is the
+ * program name as invoked. xprt_arg_get returns "" for an
+ * out-of-range index (callers check xprt_arg_count first). */
+void    xprt_args_init(int argc, char** argv);
+int64_t xprt_arg_count(void);
+const char* xprt_arg_get(int64_t i);
+// ── NET primitives (net stdlib module) ──────────────────────
+// Same contract as the fs/sys primitives above: status calls
+// return 0 ok / an IoError kind (the fs kinds 1-8 plus the net
+// kinds 9 ConnectionRefused, 10 TimedOut, 11 HostNotFound,
+// 12 ConnectionClosed); calls whose success value is a count or
+// a descriptor return it (>= 0) or -kind on failure. Received
+// bytes go to the shared scratch slot read via xprt_fs_result()
+// (read it immediately, exactly as with xprt_fs_read); the peer
+// address of the most recent accept / udp_recv_from goes to a
+// net-private slot read via xprt_net_last_peer(). Failure text
+// via xprt_fs_errmsg(). Sockets are plain fds; all calls are
+// blocking (timeouts via xprt_net_set_timeouts).
+const char* xprt_net_last_peer(void);
+int64_t xprt_net_resolve(const char* host);
+int64_t xprt_net_tcp_connect(const char* host, int64_t port);
+int64_t xprt_net_tcp_listen(const char* host, int64_t port);
+int64_t xprt_net_accept(int64_t fd);
+int64_t xprt_net_local_port(int64_t fd);
+int64_t xprt_net_local_addr(int64_t fd);
+int64_t xprt_net_peer_addr(int64_t fd);
+int64_t xprt_net_send(int64_t fd, const char* data);
+int64_t xprt_net_recv(int64_t fd, int64_t max);
+int64_t xprt_net_close(int64_t fd);
+int64_t xprt_net_set_timeouts(int64_t fd, int64_t recv_ms, int64_t send_ms);
+int64_t xprt_net_udp_socket(void);
+int64_t xprt_net_udp_bind(const char* host, int64_t port);
+int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const char* data);
+int64_t xprt_net_udp_recv_from(int64_t fd, int64_t max);
+int64_t xprt_sys_pid(void);
+int64_t xprt_sys_ppid(void);
+int64_t xprt_sys_exec(const char* cmd);
+int64_t xprt_sys_exec_detach(const char* cmd);
+void    xprt_sys_exit(int64_t code);
+const char* xprt_sys_read_line(const char* prompt);
+void    xprt_print(const char* msg);
+void    xprt_println(const char* msg);
+void    xprt_eprint(const char* msg);
+void    xprt_eprintln(const char* msg);
 
 // ── GC / arena (Phase 8+) ────────────────────────────────────
 void    xprt_gc_collect(void);

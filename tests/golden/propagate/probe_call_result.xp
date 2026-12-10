@@ -1,0 +1,38 @@
+enum Option<T> { Some(T)  None }
+enum Result<T, E> { Ok(T)  Err(E) }
+
+pulse variance_like(k: int) -> Option<int> {
+    if k > 0 { return Option.Some(k * k) }
+    return Option.None
+}
+pulse parse_like(s: str) -> Result<int, str> {
+    if s == "7" { return Result.Ok(7) }
+    return Result.Err(f"cannot parse {s}")
+}
+pulse main() {
+    probe variance_like(3) {
+        diverge Option.Some(x) -> { beam f"some {x}" }
+        diverge Option.None -> { beam "none" }
+    }
+    probe variance_like(0) {
+        diverge Option.Some(x) -> { beam f"some {x}" }
+        diverge Option.None -> { beam "none" }
+    }
+    probe parse_like("7") {
+        diverge Result.Ok(v) -> { beam f"ok {v}" }
+        diverge Result.Err(e) -> { beam f"err {e}" }
+    }
+    probe parse_like("q") {
+        diverge Result.Ok(v) -> { beam f"ok {v}" }
+        diverge Result.Err(e) -> { beam f"err {e}" }
+    }
+    probe variance_like(2) {
+        diverge Option.Some(x) -> {
+            probe variance_like(x) {
+                diverge Option.Some(y) -> { beam f"nested {y}" }
+                diverge Option.None -> { beam "nested none" }
+            }
+        }
+        diverge Option.None -> { beam "none" }
+    }
+}

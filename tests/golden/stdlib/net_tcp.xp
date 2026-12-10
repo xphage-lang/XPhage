@@ -1,0 +1,134 @@
+~link "net"
+~link "string"
+
+// net: TCP over a single-process loopback pair. The program listens
+// on 127.0.0.1:0 (ephemeral port), connects to itself (the listen
+// backlog completes the connect before accept), and exchanges bytes
+// in both directions. No external network is touched. Ephemeral
+// values (the port, address ports) are only ever checked as
+// booleans, so the expected output is fixed.
+
+pulse show_s(label: str, r: Result<str, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok [{v}]"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+pulse show_i(label: str, r: Result<int, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok {v}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+pulse show_b(label: str, r: Result<bool, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok {v}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+
+pulse main() {
+    probe tcp_listen("127.0.0.1", 0) {
+        diverge Result.Err(e) -> beam f"listen err {e.kind}"
+        diverge Result.Ok(l) -> {
+            probe tcp_listener_port(l) {
+                diverge Result.Err(e) -> beam f"port err {e.kind}"
+                diverge Result.Ok(port) -> {
+                    atom port_pos: bool = port > 0
+                    beam f"port_pos {port_pos}"
+                    probe tcp_connect("127.0.0.1", port) {
+                        diverge Result.Err(e) -> beam f"connect err {e.kind}"
+                        diverge Result.Ok(client) -> {
+                            probe tcp_accept(l) {
+                                diverge Result.Err(e) -> beam f"accept err {e.kind}"
+                                diverge Result.Ok(server) -> {
+                                    show_i("c_send", tcp_send_all(client, "hello server"))
+                                    show_s("s_recv", tcp_recv(server, 64))
+                                    show_i("s_send", tcp_send_all(server, "abcdef"))
+                                    show_s("c_recv2a", tcp_recv(client, 2))
+                                    show_s("c_recv2b", tcp_recv(client, 2))
+                                    show_s("c_exact", tcp_recv_exact(client, 2))
+                                    probe tcp_recv_exact(client, -1) {
+                                        diverge Result.Ok(v) -> beam "c_exact_neg unexpected ok"
+                                        diverge Result.Err(e) -> beam f"c_exact_neg err {e.kind} {io_error_kind_name(e.kind)}"
+                                    }
+                                    atom payload = str_repeat("xyz", 2000)
+                                    show_i("s_send_big", tcp_send_all(server, payload))
+                                    probe tcp_recv_exact(client, 6000) {
+                                        diverge Result.Ok(v) -> {
+                                            atom data: str = v
+                                            atom big_match: bool = data == payload
+                                            beam f"big_match {big_match}"
+                                        }
+                                        diverge Result.Err(e) -> beam f"big err {e.kind}"
+                                    }
+                                    probe tcp_peer_addr(server) {
+                                        diverge Result.Ok(v) -> {
+                                            atom pa: str = v
+                                            atom peer_loop: bool = str_starts_with(pa, "127.0.0.1:")
+                                            beam f"peer_loop {peer_loop}"
+                                            probe tcp_local_addr(client) {
+                                                diverge Result.Ok(v2) -> {
+                                                    atom la: str = v2
+                                                    atom ends_match: bool = la == pa
+                                                    beam f"ends_match {ends_match}"
+                                                }
+                                                diverge Result.Err(e) -> beam f"local err {e.kind}"
+                                            }
+                                        }
+                                        diverge Result.Err(e) -> beam f"peer err {e.kind}"
+                                    }
+                                    show_b("set_timeout", tcp_set_timeout(server, 100))
+                                    show_s("s_timeout", tcp_recv(server, 16))
+                                    show_b("clear_timeout", tcp_set_timeout(server, 0))
+                                    show_b("c_close", tcp_close(client))
+                                    show_s("s_eof", tcp_recv(server, 64))
+                                    show_i("s_send1", tcp_send_all(server, "x"))
+                                    show_i("s_send2", tcp_send_all(server, "y"))
+                                    show_s("s_exact_eof", tcp_recv_exact(server, 4))
+                                    show_b("s_close", tcp_close(server))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            show_b("l_close", tcp_listener_close(l))
+        }
+    }
+    // Connection refused: bind, learn the port, close, then connect.
+    probe tcp_listen("127.0.0.1", 0) {
+        diverge Result.Err(e) -> beam f"listen2 err {e.kind}"
+        diverge Result.Ok(l2) -> {
+            probe tcp_listener_port(l2) {
+                diverge Result.Err(e) -> beam f"port2 err {e.kind}"
+                diverge Result.Ok(p2) -> {
+                    tcp_listener_close(l2)
+                    probe tcp_connect("127.0.0.1", p2) {
+                        diverge Result.Ok(s) -> beam "refused unexpected ok"
+                        diverge Result.Err(e) -> beam f"refused err {e.kind} {io_error_kind_name(e.kind)}"
+                    }
+                }
+            }
+        }
+    }
+    // A label longer than 63 characters is rejected by the resolver
+    // itself, so this host_not_found does not depend on any DNS
+    // server (or on one being absent).
+    atom badhost = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.invalid"
+    show_s("dns_bad", dns_resolve(badhost))
+    probe tcp_connect(badhost, 80) {
+        diverge Result.Ok(s) -> beam "connect_bad unexpected ok"
+        diverge Result.Err(e) -> beam f"connect_bad err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+    show_s("dns_ip", dns_resolve("127.0.0.1"))
+    show_s("dns_empty", dns_resolve(""))
+    probe tcp_connect("127.0.0.1", 70000) {
+        diverge Result.Ok(s) -> beam "badport unexpected ok"
+        diverge Result.Err(e) -> beam f"badport err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+    probe tcp_listen("127.0.0.1", -1) {
+        diverge Result.Ok(s) -> beam "negport unexpected ok"
+        diverge Result.Err(e) -> beam f"negport err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}

@@ -15,5 +15,6 @@ target_compile_options(xprt PRIVATE
 set(XPRT_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR} PARENT_SCOPE)
 set(XPRT_LIB        xprt                         PARENT_SCOPE)
 
-install(TARGETS xprt DESTINATION lib)
-install(FILES   xprt.h DESTINATION include/xprt)
+# Installed by the top-level CMakeLists into xprt/ (sibling of
+# bin/ in the self-contained release tree) — no install rules
+# here, to avoid a second, divergent layout.

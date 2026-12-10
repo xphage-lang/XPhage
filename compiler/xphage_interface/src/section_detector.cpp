@@ -1,5 +1,5 @@
 // ============================================================
-// X-Phage Section Detector v4.1.0
+// X-Phage Section Detector
 // Classifies AST nodes → Logic / UI / Execution
 // AeonCoreX Lab
 // ============================================================

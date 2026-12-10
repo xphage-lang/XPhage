@@ -1,4 +1,4 @@
-# X-Phage Tests v4.0.0
+# X-Phage Tests
 
 add_executable(test_lexer   test_lexer.cpp)
 add_executable(test_parser  test_parser.cpp)

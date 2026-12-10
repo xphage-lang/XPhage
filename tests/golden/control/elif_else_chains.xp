@@ -1,0 +1,30 @@
+// if / elif / else chains. On the LLVM backend a chain with BOTH an elif and an
+// else used to jump straight to the else for any input, skipping every elif.
+pulse a(n: int) -> int {
+    shadow r = 0
+    if n == 0 { r = 10 }
+    elif n == 1 { r = 11 }
+    else { r = 12 }
+    return r
+}
+pulse b(n: int) -> int {
+    if n == 0 { return 10 }
+    elif n == 1 { return 11 }
+    else { return 12 }
+}
+pulse c(n: int) -> int {
+    shadow r = 0
+    if n == 0 { r = 10 } else { if n == 1 { r = 11 } else { r = 12 } }
+    return r
+}
+pulse d(n: int) -> int {
+    shadow r = 0
+    if n == 0 { r = 10 }
+    elif n == 1 { r = 11 }
+    elif n == 2 { r = 12 }
+    else { r = 13 }
+    return r
+}
+pulse main() {
+    beam f"a={a(0)}{a(1)}{a(2)} b={b(0)}{b(1)}{b(2)} c={c(0)}{c(1)}{c(2)} d={d(0)}{d(1)}{d(2)}{d(3)}"
+}

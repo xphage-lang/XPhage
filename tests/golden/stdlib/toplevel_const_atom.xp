@@ -1,0 +1,10 @@
+atom LIMIT: int = 100
+atom SCALE: float = 2.5
+pulse get_limit() -> int { return LIMIT }
+pulse get_scaled() -> float { return SCALE * 4.0 }
+pulse main() {
+    beam get_limit()
+    beam LIMIT
+    beam get_scaled()
+    beam SCALE
+}

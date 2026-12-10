@@ -1,0 +1,54 @@
+kind object
+len 6
+keys active,addr,age,misc,name,tags
+get name "Ada"
+as_string name Ada
+as_number age 36
+len tags 2
+at tags 0 "x"
+at tags 5 none
+at tags -1 none
+city Paris
+get missing none
+has name true
+has nope false
+get on arr none
+as_number name none
+as_bool active true
+as_string age none
+is null misc true
+eq reordered true
+eq diff false
+eq arr order false
+eq 1 vs 1.0 true
+built {"a":[1,true,null],"b":"x"}
+built pretty
+{
+  "a": [
+    1,
+    true,
+    null
+  ],
+  "b": "x"
+}
+push non-array none
+set non-object none
+orig len 0
+new len 1
+num 1.0 1
+num 1e20 1e+20
+num 1e-7 1e-07
+num -0.0 0
+num 0.12345678901234567 0.123457
+num 1234567890123456.0 1234567890123456
+num 9007199254740991.0 9007199254740991
+num 3.14159265358979 3.14159
+num 2.5 2.5
+num 100.0 100
+num 0.0001 0.0001
+num 0.00001 1e-05
+num -42.5 -42.5
+num 1.5e300 1.5e+300
+num inf null
+num nan null
+pretty empty [] {}

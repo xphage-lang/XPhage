@@ -1,0 +1,14 @@
+lf_status 200
+lf_headers [Content-Type: text/plain
+X-Test: yes]
+lf_body [hello body]
+crlf true true true
+nf_status 404 nf_body [missing]
+bad1 err 7 invalid_input
+bad2 err 7 invalid_input
+req_write ok 75
+req_match true
+resp_send ok 69
+resp 200 [hello] hd_ok true
+http_refused err 9 connection_refused
+http_bad_host err 11 host_not_found

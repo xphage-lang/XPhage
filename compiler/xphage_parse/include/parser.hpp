@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// xphage_parse — Pratt Parser v4.0.0
+// xphage_parse — Pratt Parser
 // Tokens → Full Phase 1-3 AST
 // ============================================================
 #include "xphage/ast.hpp"

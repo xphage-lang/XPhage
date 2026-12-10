@@ -1,0 +1,6 @@
+pulse main() {
+    atom v: Vec<int> = spawn Vec<int> { }
+    beam "before"
+    beam v.pop()
+    beam "after"
+}

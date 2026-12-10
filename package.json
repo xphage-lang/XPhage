@@ -2,8 +2,9 @@
   "name": "xphage-lang",
   "displayName": "X-Phage",
   "description": "Official syntax highlighting and support for X-Phage (.xp0, .xh, .xui)",
-  "version": "3.3.0",
+  "version": "0.1.0",
   "publisher": "AeonCoreX",
+  "icon": "assets/vscode-icon-128.png",
   "engines": {
     "vscode": "^1.70.0"
   },

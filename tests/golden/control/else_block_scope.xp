@@ -1,0 +1,25 @@
+// A variable declared inside an `else` block must be visible to the rest of that
+// block. The analyzer had no case for `else`, so the declaration was never
+// registered ("cannot find value").
+pulse f(n: int) -> int {
+    shadow value = 1
+    if n == 0 {
+        value = 0
+    } elif n > 10 {
+        return 99
+    } else {
+        shadow remaining = n
+        if remaining < 0 { remaining = 0 - remaining }
+        while remaining > 0 {
+            value += 1
+            remaining -= 1
+        }
+    }
+    return value
+}
+pulse main() {
+    beam f(3)
+    beam f(-2)
+    beam f(0)
+    beam f(50)
+}

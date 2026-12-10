@@ -1,0 +1,19 @@
+~link "os"
+
+pulse show(label: str, o: Option<str>) {
+    probe o {
+        diverge Option.Some(v) -> { beam f"{label} some [{v}]" }
+        diverge Option.None -> { beam f"{label} none" }
+    }
+}
+
+pulse main() {
+    beam f"argc {os_argc()}"
+    show("arg0", os_arg(0))
+    show("arg1", os_arg(1))
+    show("arg2", os_arg(2))
+    show("arg3", os_arg(3))
+    show("arg5", os_arg(5))
+    atom all = os_args()
+    beam f"args len {all.len()}"
+}

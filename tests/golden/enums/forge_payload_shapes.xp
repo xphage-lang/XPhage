@@ -1,0 +1,64 @@
+enum Option<T> { Some(T)  None }
+enum Result<T, E> { Ok(T)  Err(E) }
+
+forge Rich {
+    code: int
+    ratio: float
+    flag: bool
+    name: str
+}
+enum Wrap {
+    Good(Rich)
+    Bad(int, Rich)
+    Empty
+}
+pulse make_rich() -> Rich {
+    return spawn Rich { code: 5, ratio: 2.5, flag: true, name: "deep" }
+}
+pulse classify(k: int) -> Option<Rich> {
+    if k > 0 { return Option.Some(make_rich()) }
+    return Option.None
+}
+pulse both(ok: bool) -> Result<Rich, Rich> {
+    if ok { return Result.Ok(make_rich()) }
+    return Result.Err(spawn Rich { code: 9, ratio: 0.5, flag: false, name: "errside" })
+}
+pulse show_rich(tag: str, r: Rich) {
+    beam f"{tag} {r.name} {r.code} {r.ratio} {r.flag}"
+}
+pulse main() {
+    probe classify(1) {
+        diverge Option.Some(r) -> { show_rich("opt", r) }
+        diverge Option.None -> { beam "opt none" }
+    }
+    probe classify(0) {
+        diverge Option.Some(r) -> { show_rich("opt", r) }
+        diverge Option.None -> { beam "opt none" }
+    }
+    probe both(true) {
+        diverge Result.Ok(r) -> { show_rich("ok", r) }
+        diverge Result.Err(r) -> { show_rich("err", r) }
+    }
+    probe both(false) {
+        diverge Result.Ok(r) -> { show_rich("ok", r) }
+        diverge Result.Err(r) -> { show_rich("err", r) }
+    }
+    atom w1 = Wrap.Good(make_rich())
+    probe w1 {
+        diverge Wrap.Good(r) -> { show_rich("wgood", r) }
+        diverge Wrap.Bad(n, r) -> { beam f"wbad {n}" }
+        diverge Wrap.Empty -> { beam "wempty" }
+    }
+    atom w2 = Wrap.Bad(41, make_rich())
+    probe w2 {
+        diverge Wrap.Good(r) -> { beam "wgood" }
+        diverge Wrap.Bad(n, r) -> { beam f"wbad {n} {r.name} {r.code}" }
+        diverge Wrap.Empty -> { beam "wempty" }
+    }
+    atom w3 = Wrap.Empty
+    probe w3 {
+        diverge Wrap.Good(r) -> { beam "wgood" }
+        diverge Wrap.Bad(n, r) -> { beam "wbad" }
+        diverge Wrap.Empty -> { beam "wempty" }
+    }
+}

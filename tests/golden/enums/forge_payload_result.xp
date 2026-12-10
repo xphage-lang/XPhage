@@ -1,0 +1,54 @@
+enum Option<T> { Some(T)  None }
+enum Result<T, E> { Ok(T)  Err(E) }
+
+forge IoError {
+    kind: int
+    message: str
+}
+
+pulse fetch(ok: bool) -> Result<str, IoError> {
+    if ok { return Result.Ok("payload-data") }
+    return Result.Err(spawn IoError { kind: 7, message: "disk gone" })
+}
+
+pulse wrap(ok: bool) -> Result<str, IoError> {
+    atom v = fetch(ok)?
+    return Result.Ok(f"wrapped:{v}")
+}
+
+pulse maybe(k: int) -> Option<int> {
+    if k > 0 { return Option.Some(k * 10) }
+    return Option.None
+}
+
+pulse main() {
+    probe fetch(true) {
+        diverge Result.Ok(v) -> { beam f"a-ok {v}" }
+        diverge Result.Err(e) -> { beam f"a-err kind={e.kind} msg={e.message}" }
+    }
+    probe fetch(false) {
+        diverge Result.Ok(v) -> { beam f"a-ok {v}" }
+        diverge Result.Err(e) -> { beam f"a-err kind={e.kind} msg={e.message}" }
+    }
+    probe wrap(true) {
+        diverge Result.Ok(v) -> { beam f"b-ok {v}" }
+        diverge Result.Err(e) -> { beam f"b-err kind={e.kind} msg={e.message}" }
+    }
+    probe wrap(false) {
+        diverge Result.Ok(v) -> { beam f"b-ok {v}" }
+        diverge Result.Err(e) -> { beam f"b-err kind={e.kind} msg={e.message}" }
+    }
+    probe maybe(5) {
+        diverge Option.Some(x) -> { beam f"c-some {x}" }
+        diverge Option.None -> { beam "c-none" }
+    }
+    probe maybe(0) {
+        diverge Option.Some(x) -> { beam f"c-some {x}" }
+        diverge Option.None -> { beam "c-none" }
+    }
+    atom r = fetch(false)
+    probe r {
+        diverge Result.Ok(v) -> { beam f"d-ok {v}" }
+        diverge Result.Err(e) -> { beam f"d-err kind={e.kind} msg={e.message}" }
+    }
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# X-Phage Golden Test Suite v4.1.0
+# X-Phage Golden Test Suite
 # Verifies: single-file .xp / Tri-Modular / Mixed combos
 # all produce IDENTICAL output. Declaration order independence.
 # AeonCoreX Lab
@@ -44,6 +44,12 @@ check_eq() {
         FAIL=$((FAIL+1))
     fi
 }
+# Compare a program's output with the contents of an expected-output file.
+# Used by the large generated suites: the .expected files come from an
+# independent Python oracle (tests/gen/gen_string_tests.py regenerates both the
+# programs and the expectations), not from the compiler being tested.
+check_file() { check_eq "$1" "$(run "$2")" "$(cat "$3")"; }
+
 # A check that only makes sense on one backend (the default counts as
 # "transpiler"). Elsewhere it is reported as skipped, never as a pass, so a
 # known unsupported feature is visible in the output instead of hidden.
@@ -115,6 +121,9 @@ O3=$(run "$DIR/order_independence/order3.xp")
 check_eq "order1 (forge→pulse→flux→exec)" "$O1" "$ORD_EXP"
 check_eq "order2 (pulse→forge→exec→flux)" "$O2" "$ORD_EXP"
 check_eq "order3 (flux→pulse→forge→exec)" "$O3" "$ORD_EXP"
+check_eq "by-value type deps declared after their users (forge→forge, forge→enum)" "$(run "$DIR/order_independence/order_types_reversed.xp")" "deep 5 2.5 true
+w
+high"
 check_eq "1==2" "$O1" "$O2"
 check_eq "2==3" "$O2" "$O3"
 
@@ -183,7 +192,32 @@ nothing"
 check_eq "multi-field variants Point(x,y)"          "$(run "$DIR/enums/multi_field_variants.xp")" "point 3,4
 named age=30
 quit"
+check_eq "3-field variant, reordered binding names" "$(run "$DIR/enums/three_field_variant.xp")" "cube box n=5 w=2.5
+pair p n=9
+dot"
+check_eq "Option<int/str/float>+Result<str,int>, one binding name" "$(run "$DIR/enums/four_instantiations.xp")" "str=ann
+int=7
+float=2.5
+err=404"
 check_eq "enum passed as a function argument"       "$(run "$DIR/enums/enum_as_argument.xp")" "green"
+check_eq "forge payload in Result (IoError), probe + ?" "$(run "$DIR/enums/forge_payload_result.xp")" "a-ok payload-data
+a-err kind=7 msg=disk gone
+b-ok wrapped:payload-data
+b-err kind=7 msg=disk gone
+c-some 50
+c-none
+d-err kind=7 msg=disk gone"
+check_eq "forge payloads: Option<Rich>, Result<Rich,Rich>, multi-field variant" "$(run "$DIR/enums/forge_payload_shapes.xp")" "opt deep 5 2.5 true
+opt none
+ok deep 5 2.5 true
+err errside 9 0.5 false
+wgood deep 5 2.5 true
+wbad 41 deep 5
+wempty"
+check_eq "nested forge field built by a nested spawn, returned from a pulse" "$(run "$DIR/enums/nested_forge_spawn.xp")" "deep 5 2.5 true"
+check_eq "enum-typed forge field, probed" "$(run "$DIR/enums/enum_field_forge.xp")" "deep
+high"
+check_eq "comma-separated forge fields: prompt parse error, no parser spin" "$(run "$DIR/enums/neg_forge_comma_fields.xp" | sed 's/\x1b\[[0-9;]*m//g' | grep -o 'Unexpected token in forge field list' | head -1)" "Unexpected token in forge field list"
 
 section "Collections and value semantics (backend parity)"
 check_eq "Vec push/len/get"                         "$(run "$DIR/generics/vec_ops_toplevel.xp")" "len=3
@@ -191,6 +225,10 @@ first=10
 last=30"
 check_eq "Vec by-value param is a real copy"        "$(run "$DIR/generics/vec_copy_semantics.xp")" "inside=3
 outside=1"
+check_eq "generic call type inferred from a computed argument" "$(run "$DIR/generics/computed_arg_inference.xp")" "some -10
+some 21
+some 15
+somef 0.75"
 check_eq "generic pulse returning str (unannotated)" "$(run "$DIR/generics/generic_fn_returns_str.xp")" "s=hello
 n=41"
 check_eq "bool interpolation"                       "$(run "$DIR/generics/bool_interpolation.xp")" "b=true"
@@ -204,6 +242,11 @@ d9=none
 s12=some 30
 s19=none
 s91=none"
+check_eq "probe on a call result directly (Option, Result, nested)" "$(run "$DIR/propagate/probe_call_result.xp")" "some 9
+none
+ok 7
+err cannot parse q
+nested 16"
 check_eq "operands evaluate left to right, stop at first failure" "$(run "$DIR/propagate/evaluation_order.xp")" "eval A
 eval B
 eval C
@@ -268,6 +311,11 @@ check_eq "option_unwrap(None): panic message on stderr"   "$(run_stderr "$DIR/st
 check_eq "result_expect(Err, msg): panic uses your message" "$(run_stderr "$DIR/stdlib/core_expect_err.xp")" "panic: could not load config"
 check_eq "panic(msg): nothing after it runs"          "$(run_stdout "$DIR/stdlib/panic_primitive.xp")" "before"
 check_eq "core: option_some/option_expect/result_unwrap + typed-atom context" "$(run "$DIR/stdlib/core_remaining.xp")" "a=41 u=8 b=41"
+check_file "core: cmp/Ordering + min/max/clamp, NaN rules (61 checks)"   "$DIR/stdlib/core_cmp.xp"              "$DIR/stdlib/core_cmp.expected"
+check_file "core: Default/Clone/fmt (Display/Debug) (28 checks)"        "$DIR/stdlib/core_default_clone_fmt.xp" "$DIR/stdlib/core_default_clone_fmt.expected"
+check_file "core: abs/pow + checked_* arithmetic at the boundaries (619 checks)" "$DIR/stdlib/core_numeric.xp" "$DIR/stdlib/core_numeric.expected"
+check_eq "declarations inside a loop body reuse one stack slot (1M iterations)" "$(run "$DIR/stdlib/loop_decl_stack.xp")" "1
+499999500000"
 check_eq "XPhage-source Vec algorithms (index loop, str ==)" "$(run "$DIR/stdlib/vec_algorithm_in_xphage.xp")" "total=12
 count=2"
 
@@ -403,6 +451,37 @@ check_eq "XP2050 struct field initializer type" "$(err_code "$DIR/numeric/neg_fi
 check_eq "XP2054 integer suffix on a float literal" "$(err_code "$DIR/numeric/neg_float_suffix.xp")" "XP2054"
 check_eq "XP2053 shift of a float" "$(err_code "$DIR/numeric/neg_shift_float.xp")" "XP2053"
 
+section "char (Unicode scalar value) and the str byte/char primitives"
+# `str` is UTF-8 text with five primitives (len, byte_at, char_at, char_len_at, slice);
+# richer string operations are library code on top of them. Values checked by hand:
+# "héllo, 世界!" is 15 bytes and 10 characters.
+check_eq "char literals/escapes, casts (invalid scalar -> U+FFFD), UTF-8 str primitives, Vec<char>" "$(run "$DIR/char/chars_and_str.xp")" "a
+é
+世
+true
+true
+97
+19990
+λ
+�
+�
+15
+10
+104
+é
+2
+世
+hé
+[aé世] 97
+ß
+tab	hereéA"
+check_eq "XP2055 arithmetic on char"            "$(err_code "$DIR/char/neg_char_arith.xp")"          "XP2055"
+check_eq "XP2050 char compared with an int"     "$(err_code "$DIR/char/neg_char_vs_int.xp")"         "XP2050"
+check_eq "XP2056 float cast to char"            "$(err_code "$DIR/char/neg_cast_float_to_char.xp")"  "XP2056"
+check_eq "XP2057 str has no such method"        "$(err_code "$DIR/char/neg_str_unknown_method.xp")"  "XP2057"
+check_eq "XP2058 str method arity"              "$(err_code "$DIR/char/neg_str_arity.xp")"           "XP2058"
+check_eq "XP2055 negating a char"               "$(err_code "$DIR/char/neg_char_negate.xp")"         "XP2055"
+
 section "nexus diagnostics (rejected by the analyzer, identical on every backend)"
 check_eq "XP2015 impl is missing a required method"        "$(err_code "$DIR/nexus/neg_missing_method.xp")"          "XP2015"
 check_eq "XP2016 impl of an unknown nexus"                 "$(err_code "$DIR/nexus/neg_unknown_nexus_impl.xp")"      "XP2016"
@@ -416,6 +495,135 @@ check_eq "XP2012 a primitive without the impl does not satisfy the bound"  "$(er
 check_eq "XP2019 associated function does not exist on the type"  "$(err_code "$DIR/nexus/neg_assoc_unknown.xp")"   "XP2019"
 check_eq "XP2019 T::f() but no bound declares f"                  "$(err_code "$DIR/nexus/neg_assoc_unbounded.xp")" "XP2019"
 check_eq "XP2017 nexus says associated fn, impl wrote a method"   "$(err_code "$DIR/nexus/neg_assoc_vs_method.xp")" "XP2017"
+
+section "control flow and integer width (bugs found while writing the string module)"
+check_eq "if/elif/else chains pick the right branch (all backends)" "$(run "$DIR/control/elif_else_chains.xp")" "a=101112 b=101112 c=101112 d=10111213"
+check_eq "a declaration inside an else block is visible there"       "$(run "$DIR/control/else_block_scope.xp")"  "4
+3
+0
+99"
+check_eq "int is 64-bit (no 32-bit wrap in unannotated bindings)"     "$(run "$DIR/numeric/int_is_64bit.xp")"      "10000000000
+9000000000
+9223372036854775807"
+check_eq "break / continue in for, while and nested loops"           "$(run "$DIR/loops/break_continue.xp")"      "18
+16
+6"
+check_eq "ref Vec<T> parameter; Vec returned by a call"               "$(run "$DIR/stdlib/vec_ref_param_and_call_result.xp")" "2
+9"
+check_eq "ref/mut_ref forge params alias the caller (splitmix64, early return)" "$(run "$DIR/stdlib/forge_ref_params.xp")" "13679457532755275413
+2949826092126892291
+5139283748462763858
+15755400384260043881
+13064056694810536146
+84
+42
+105
+105
+1205
+1205"
+check_eq "probe on stdlib call results directly (option_some, stat_variance)" "$(run "$DIR/stdlib/probe_call_result_stdlib.xp")" "some 42
+var 1.25
+none"
+
+section "stdlib: string (written in XPhage; expected output computed by a Python oracle)"
+check_file "string: size, shape, search  (57 checks)"                "$DIR/stdlib/string_search.xp"    "$DIR/stdlib/string_search.expected"
+check_file "string: slice/case/trim/split/join/replace/pad (215)"    "$DIR/stdlib/string_transform.xp" "$DIR/stdlib/string_transform.expected"
+check_file "string: parse/format/hex/utf-8 (144 checks)"             "$DIR/stdlib/string_convert.xp"   "$DIR/stdlib/string_convert.expected"
+check_eq "flux (module-level mutable state) under an explicit main; u64 xorshift" "$(run "$DIR/stdlib/flux_state_explicit_main.xp")" "3
+3
+8748534153485358512
+3040900993826735515"
+check_eq "str_to_int(bad) panics, stdout stops"        "$(run_stdout "$DIR/stdlib/string_panic_to_int.xp")"  "before"
+check_eq "str_to_int(bad) panic message"               "$(run_stderr "$DIR/stdlib/string_panic_to_int.xp")"  "panic: str_to_int: not a valid integer"
+check_eq "str_char_at out of range panics"             "$(run_stderr "$DIR/stdlib/string_panic_char_at.xp")" "panic: str_char_at: index out of range"
+
+section "stdlib: math (written in XPhage, libm via extern \"C\"; expected output computed by a Python oracle)"
+check_file "math: libm + float helpers + interpolation (92 checks)"  "$DIR/stdlib/math_libm.xp"  "$DIR/stdlib/math_libm.expected"
+check_file "math: integer helpers + bit operations (59 checks)"     "$DIR/stdlib/math_int.xp"   "$DIR/stdlib/math_int.expected"
+check_file "math: Vec<float> statistics, Option on empty (40)"       "$DIR/stdlib/math_stats.xp" "$DIR/stdlib/math_stats.expected"
+check_file "math: explicit-state splitmix64 Rng (37 checks)"         "$DIR/stdlib/math_rng.xp"   "$DIR/stdlib/math_rng.expected"
+check_file "math: Vec2/Vec3 operations (77 checks)"                  "$DIR/stdlib/math_vec.xp"   "$DIR/stdlib/math_vec.expected"
+check_file "io: files/dirs/paths + Result error kinds"               "$DIR/stdlib/io_files.xp"   "$DIR/stdlib/io_files.expected"
+check_file "net: TCP loopback pair, EOF/timeout/refused/DNS errors"  "$DIR/stdlib/net_tcp.xp"    "$DIR/stdlib/net_tcp.expected"
+check_file "net: UDP loopback datagrams + timeout + bad host"        "$DIR/stdlib/net_udp.xp"    "$DIR/stdlib/net_udp.expected"
+check_file "net: HTTP/1.0 client — parser + socket-pair round trip"  "$DIR/stdlib/net_http.xp"   "$DIR/stdlib/net_http.expected"
+check_file "os: platform/env/process invariants"                     "$DIR/stdlib/os_basics.xp"  "$DIR/stdlib/os_basics.expected"
+check_file "os: UTC date arithmetic (Python oracle, 29 checks)"      "$DIR/stdlib/os_dates.xp"   "$DIR/stdlib/os_dates.expected"
+# argv: the harness's run() compiles and executes with no extra
+# arguments, so argc is 1 and arg0 is the produced binary as the
+# driver invokes it ("./a.out"). The second check builds the same
+# program and runs the binary directly with fixed arguments
+# (including one with a space and an empty one) — the driver itself
+# has no -- separator to forward arguments through run().
+OS_ARGS_NOARGS="argc 1
+arg0 some [./a.out]
+arg1 none
+arg2 none
+arg3 none
+arg5 none
+args len 1"
+check_eq "os: argv with no extra arguments (argc/arg0/None)" "$(run "$DIR/stdlib/os_args.xp")" "$OS_ARGS_NOARGS"
+OS_ARGS_FIXED="argc 4
+arg0 some [./a.out]
+arg1 some [alpha]
+arg2 some [two words]
+arg3 some []
+arg5 none
+args len 4"
+( cd "$XPHAGE_HOME" && "$XPHAGE" build "$DIR/stdlib/os_args.xp" $BACKEND_FLAG >/dev/null 2>&1 )
+OS_ARGS_GOT=$( cd "$XPHAGE_HOME" && ./a.out alpha "two words" "" 2>/dev/null )
+check_eq "os: argv values from harness-supplied arguments" "$OS_ARGS_GOT" "$OS_ARGS_FIXED"
+section "stdlib: collections (typed generic helpers in XPhage over builtin Vec/Map/Set; Python oracle)"
+check_file "collections: method surface — Map/Set/Vec ops, overwrite, remove counts, clear/is_empty (15 checks)" "$DIR/stdlib/collections_map_set.xp" "$DIR/stdlib/collections_map_set.expected"
+check_file "collections: freq/group/set-algebra/dedup scenario via the module (35 checks)" "$DIR/stdlib/collections_typed.xp" "$DIR/stdlib/collections_typed.expected"
+check_file "json: parse/stringify/round-trip corpus (Python json oracle, 38 docs)" "$DIR/stdlib/json_docs.xp" "$DIR/stdlib/json_docs.expected"
+check_file "json: accessors/builders/equality/number formatting (54 checks)" "$DIR/stdlib/json_access.xp" "$DIR/stdlib/json_access.expected"
+check_file "json: error corpus — position + message per invalid document (31 cases)" "$DIR/stdlib/json_errors.xp" "$DIR/stdlib/json_errors.expected"
+check_file "json: direct Vec<Json>/Map<str, Json> construction + navigation (natural representation)" "$DIR/stdlib/json_direct.xp" "$DIR/stdlib/json_direct.expected"
+check_eq "Map.get on a missing key: stdout stops at the panic" "$(run_stdout "$DIR/stdlib/collections_missing_key.xp")" "before"
+check_eq "Map.get on a missing key: panic message on stderr"   "$(run_stderr "$DIR/stdlib/collections_missing_key.xp")" "panic: Map.get: key not present"
+check_eq "Vec.get(len): stdout stops at the panic"            "$(run_stdout "$DIR/stdlib/vec_panic_get_len.xp")" "before"
+check_eq "Vec.get(len): panic message on stderr"              "$(run_stderr "$DIR/stdlib/vec_panic_get_len.xp")" "panic: Vec.get: index out of range"
+check_eq "Vec.get(-1): stdout stops at the panic"             "$(run_stdout "$DIR/stdlib/vec_panic_get_neg.xp")" "before"
+check_eq "Vec.get(-1): panic message on stderr"               "$(run_stderr "$DIR/stdlib/vec_panic_get_neg.xp")" "panic: Vec.get: index out of range"
+check_eq "Vec.pop() on empty: stdout stops at the panic"      "$(run_stdout "$DIR/stdlib/vec_panic_pop_empty.xp")" "before"
+check_eq "Vec.pop() on empty: panic message on stderr"        "$(run_stderr "$DIR/stdlib/vec_panic_pop_empty.xp")" "panic: Vec.pop: empty Vec"
+check_eq "Vec.remove_at(len): stdout stops at the panic"      "$(run_stdout "$DIR/stdlib/vec_panic_remove_at.xp")" "before"
+check_eq "Vec.remove_at(len): panic message on stderr"        "$(run_stderr "$DIR/stdlib/vec_panic_remove_at.xp")" "panic: Vec.remove_at: index out of range"
+check_eq "Vec.remove_at(-1): stdout stops at the panic"       "$(run_stdout "$DIR/stdlib/vec_panic_remove_at_neg.xp")" "before"
+check_eq "Vec.remove_at(-1): panic message on stderr"         "$(run_stderr "$DIR/stdlib/vec_panic_remove_at_neg.xp")" "panic: Vec.remove_at: index out of range"
+check_eq "Vec.set(len, x): stdout stops at the panic"         "$(run_stdout "$DIR/stdlib/vec_panic_set.xp")" "before"
+check_eq "Vec.set(len, x): panic message on stderr"           "$(run_stderr "$DIR/stdlib/vec_panic_set.xp")" "panic: Vec.set: index out of range"
+check_eq "v[len] indexing: stdout stops at the panic"         "$(run_stdout "$DIR/stdlib/vec_panic_index.xp")" "before"
+check_eq "v[len] indexing: panic message on stderr"           "$(run_stderr "$DIR/stdlib/vec_panic_index.xp")" "panic: Vec.get: index out of range"
+check_eq "v[-1] indexing: stdout stops at the panic"          "$(run_stdout "$DIR/stdlib/vec_panic_index_neg.xp")" "before"
+check_eq "v[-1] indexing: panic message on stderr"            "$(run_stderr "$DIR/stdlib/vec_panic_index_neg.xp")" "panic: Vec.get: index out of range"
+check_file "v[i] indexing in range is v.get(i), incl. float elements bound to a variable" "$DIR/stdlib/vec_index_inrange.xp" "$DIR/stdlib/vec_index_inrange.expected"
+check_eq "[] indexing on a str receiver is an analyzer error" "$(err_code "$DIR/stdlib/vec_index_str.xp")" "XP2059"
+check_eq "removed string-handle names are analyzer errors (no link)"   "$(err_code "$DIR/stdlib/collections_removed_nolink.xp")" "XP2002"
+check_eq "removed string-handle names are analyzer errors (with link)" "$(err_code "$DIR/stdlib/collections_removed_link.xp")" "XP2002"
+check_eq "collections helpers without ~link are analyzer errors"       "$(err_code "$DIR/stdlib/collections_nolink.xp")" "XP2002"
+check_eq "float Map keys rejected on every backend" "$(run "$DIR/stdlib/collections_float_key.xp" | sed 's/\x1b\[[0-9;]*m//g' | grep -o "Map key type 'float' is not supported" | head -1)" "Map key type 'float' is not supported"
+section "stdlib: composite collection elements (Option D boxing on LLVM; structural enum/forge keys; C++ value semantics at element boundaries)"
+check_file "composite: Vec<forge> push/get/set/remove_at/pop + get-copy semantics" "$DIR/stdlib/composite_vec_forge.xp" "$DIR/stdlib/composite_vec_forge.expected"
+check_file "composite: Vec<enum> + Vec<enum with forge payload>, probe readback" "$DIR/stdlib/composite_vec_enum.xp" "$DIR/stdlib/composite_vec_enum.expected"
+check_file "composite: Vec<Option<int>> and Vec<Result<int, str>>" "$DIR/stdlib/composite_vec_option_result.xp" "$DIR/stdlib/composite_vec_option_result.expected"
+check_file "composite: Vec<Vec<int>> value semantics (push/get/param deep copy) + forge with Vec field" "$DIR/stdlib/composite_nested.xp" "$DIR/stdlib/composite_nested.expected"
+check_file "composite: Map<str, forge>, Map<str, enum>, Set<enum> (inline+bound), Set<forge>, Map<enum, int>" "$DIR/stdlib/composite_map_set.xp" "$DIR/stdlib/composite_map_set.expected"
+check_file "composite: Vec<forge> across function boundaries (param copy, returned Vec)" "$DIR/stdlib/composite_fn_boundary.xp" "$DIR/stdlib/composite_fn_boundary.expected"
+check_file "composite stress: 10000 Vec<forge> elements across reallocations (Python-oracle checksum)" "$DIR/stdlib/composite_stress_vec.xp" "$DIR/stdlib/composite_stress_vec.expected"
+check_file "composite stress: Set<enum> 1000 structural inserts, dedup + remove" "$DIR/stdlib/composite_stress_set.xp" "$DIR/stdlib/composite_stress_set.expected"
+check_eq "Vec<forge>.get(5): stdout stops at the panic" "$(run_stdout "$DIR/stdlib/composite_oob.xp")" "before"
+check_eq "Vec<forge>.get(5): panic message on stderr"   "$(run_stderr "$DIR/stdlib/composite_oob.xp")" "panic: Vec.get: index out of range"
+
+check_eq "top-level atom constants read from other pulses" "$(run "$DIR/stdlib/toplevel_const_atom.xp")" "100
+100
+10
+2.5"
+check_eq_only "llvm" "top-level const under an explicit main (LLVM global init; transpiler rejects this shape, XIL handles it separately)" "$(run "$DIR/stdlib/toplevel_const.xp")" "100
+100
+10
+2.5"
 
 echo "══════════════════════════════════════════════"
 printf "  ${G}PASS${X}: %-3d   ${R}FAIL${X}: %-3d   Total: %d\n" "$PASS" "$FAIL" "$((PASS+FAIL))"

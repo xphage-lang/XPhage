@@ -1,0 +1,1 @@
+pulse main() { beam cast(1.5, char) }

@@ -1,0 +1,114 @@
+~link "io"
+
+// io: files, directories, paths, error kinds. Self-contained: the
+// program creates xp_golden_io/ under the working directory, uses
+// it, and deletes everything it created before exiting.
+
+pulse show_s(label: str, r: Result<str, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok [{v}]"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+pulse show_i(label: str, r: Result<int, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok {v}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+pulse show_b(label: str, r: Result<bool, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok {v}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+
+pulse main() {
+    atom dir = "xp_golden_io"
+    atom ftxt = dir + "/f.txt"
+    // Pre-clean in case an earlier interrupted run left the tree.
+    io_delete(ftxt)
+    io_delete(dir + "/h.txt")
+    io_delete(dir + "/sub")
+    io_delete(dir)
+
+    show_b("mkdir_all", io_mkdir_all(dir + "/sub"))
+    show_b("mkdir_exists", io_mkdir(dir))
+    show_b("mkdir_all_again", io_mkdir_all(dir))
+    show_i("write", io_write(ftxt, "alpha\nbeta\n"))
+    show_i("append", io_append(ftxt, "gamma\n"))
+    show_s("read", io_read(ftxt))
+    show_s("read_bytes", io_read_bytes(ftxt))
+    show_i("size", io_size(ftxt))
+    probe io_read_lines(ftxt) {
+        diverge Result.Ok(lines) -> {
+            beam f"lines {lines.len()}"
+            shadow i = 0
+            while i < lines.len() { beam f"  [{lines.get(i)}]"; i += 1 }
+        }
+        diverge Result.Err(e) -> beam f"lines err {e.kind}"
+    }
+    probe io_list_dir(dir) {
+        diverge Result.Ok(names) -> {
+            beam f"entries {names.len()}"
+            shadow i = 0
+            while i < names.len() { beam f"  [{names.get(i)}]"; i += 1 }
+        }
+        diverge Result.Err(e) -> beam f"list err {e.kind}"
+    }
+    atom nope = dir + "/nope"
+    beam f"exists {io_exists(ftxt)} isfile {io_is_file(ftxt)} isdir {io_is_dir(dir)} missing {io_exists(nope)}"
+    show_i("copy", io_copy(ftxt, dir + "/g.txt"))
+    show_b("move", io_move(dir + "/g.txt", dir + "/h.txt"))
+    show_s("read_moved", io_read(dir + "/h.txt"))
+    show_s("read_missing", io_read(dir + "/nope.txt"))
+    show_i("write_bad_path", io_write("xp_golden_no_dir_zz/f.txt", "x"))
+    show_s("read_a_dir", io_read(dir))
+    show_i("size_missing", io_size(dir + "/nope.txt"))
+    show_b("del_never_existed", io_delete(dir + "/nope.txt"))
+    probe io_list_dir(dir + "/nope.txt") {
+        diverge Result.Ok(names) -> beam "list_missing ok"
+        diverge Result.Err(e) -> beam f"list_missing err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+    show_b("del_h", io_delete(dir + "/h.txt"))
+    show_b("del_again", io_delete(dir + "/h.txt"))
+    show_b("del_f", io_delete(ftxt))
+    show_b("del_sub", io_delete(dir + "/sub"))
+    show_b("del_dir", io_delete(dir))
+    beam f"gone {io_exists(dir)}"
+
+    atom a1 = "a"
+    atom b1 = "b"
+    atom px = "/x/y/file.xp"
+    atom a2 = "a/"
+    atom c1 = "/c"
+    atom c2 = "c.txt"
+    atom fx = "file.xp"
+    atom gz = "/a/b.tar.gz"
+    atom root = "/"
+    atom hidden = ".hidden"
+    atom n1 = "a//b/./c/../d"
+    atom n2 = "/../a"
+    atom n3 = "../a"
+    atom empty = ""
+    beam f"join {path_join(a1, b1)} {path_join(a2, c1)} {path_join3(a1, b1, c2)}"
+    beam f"base {path_basename(px)} dir {path_dirname(px)} ext {path_extension(fx)} stem {path_stem(gz)}"
+    beam f"base_root [{path_basename(root)}] ext_dot [{path_extension(hidden)}]"
+    beam f"norm {path_normalize(n1)} {path_normalize(n2)} {path_normalize(n3)} {path_normalize(empty)} {path_normalize(root)}"
+    atom relsuffix = "/rel.txt"
+    probe path_absolute("rel.txt") {
+        diverge Result.Ok(p) -> beam f"abs_suffix {str_ends_with(p, relsuffix)} abs_is_norm {p == path_normalize(p)}"
+        diverge Result.Err(e) -> beam f"abs err {e.kind}"
+    }
+    probe io_temp_file() {
+        diverge Result.Ok(p) -> {
+            beam f"temp_created {io_exists(p)}"
+            show_b("del_temp", io_delete(p))
+        }
+        diverge Result.Err(e) -> beam f"temp err {e.kind}"
+    }
+    beam f"tempdir_is_dir {io_is_dir(io_temp_dir())}"
+    print("P")
+    println("L")
+    eprint("")
+}

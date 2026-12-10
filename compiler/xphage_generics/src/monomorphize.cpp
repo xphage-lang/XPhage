@@ -139,9 +139,22 @@ static bool is_numeric_name(const std::string& t) {
            t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" || t == "f32";
 }
 
-std::string infer_arg_type(const ASTNodePtr& arg) {
+// `vars`, when given, is the caller's tracked variable-type map
+// (the rewriter's var_types): an identifier's concrete type from it.
+// Compound expressions recurse, so this is what makes a COMPUTED
+// argument (`option_some(x + 1)`) infer exactly as the bare variable
+// (`option_some(x)`) already did through the call sites' own
+// identifier fallback — without it, the same variable inferred in
+// one shape and silently left the call unspecialized in the other.
+std::string infer_arg_type(const ASTNodePtr& arg,
+                           const std::unordered_map<std::string, std::string>* vars = nullptr) {
     if (!arg) return "";
     switch (arg->kind) {
+        case NodeKind::Identifier: {
+            if (!vars) return "";
+            auto vit = vars->find(arg->value);
+            return vit == vars->end() ? std::string() : vit->second;
+        }
         case NodeKind::IntLit:
         case NodeKind::FloatLit: {
             auto sfx = arg->attrs.find("suffix");
@@ -161,7 +174,7 @@ std::string infer_arg_type(const ASTNodePtr& arg) {
             if (arg->children.empty()) return "";
             if (arg->value == "!" || arg->value == "not") return "bool";
             if (arg->value == "-" || arg->value == "+") {
-                std::string t = infer_arg_type(arg->children[0]);
+                std::string t = infer_arg_type(arg->children[0], vars);
                 return is_numeric_name(t) ? t : std::string();
             }
             return "";
@@ -173,22 +186,76 @@ std::string infer_arg_type(const ASTNodePtr& arg) {
                 op == "&&" || op == "||" || op == "and" || op == "or") return "bool";
             if (arg->children.size() < 2) return "";
             if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
-                std::string l = infer_arg_type(arg->children[0]);
-                std::string r = infer_arg_type(arg->children[1]);
+                std::string l = infer_arg_type(arg->children[0], vars);
+                std::string r = infer_arg_type(arg->children[1], vars);
                 if (l.empty() || r.empty()) return "";
                 if (l == r && (is_numeric_name(l) || (l == "str" && op == "+"))) return l;
                 if ((l == "int" && r == "float") || (l == "float" && r == "int")) return "float";
             }
             return "";
         }
-        default: return ""; // identifiers and anything else: not
-                             // reliably inferable without a real
-                             // symbol table here; a generic call using
-                             // a variable of unannotated type simply
-                             // won't be monomorphized (see the
-                             // fallback behavior in monomorphize()
-                             // below, which leaves such a call
-                             // untouched rather than guessing).
+        // A method call on a builtin collection whose receiver type
+        // is known: the result type follows the same table the
+        // backends use (keys -> Vec<K>, get -> V, ...). Without this,
+        // `atom ks = m.keys()` tracked no type for `ks`, so a generic
+        // call taking `ks` (vec_sorted(ks)) could not infer its type
+        // argument and was left unspecialized.
+        case NodeKind::CallExpr: {
+            if (arg->children.empty() || !arg->children[0] ||
+                arg->children[0]->kind != NodeKind::MemberExpr ||
+                arg->children[0]->children.empty() || !arg->children[0]->children[0])
+                return "";
+            const std::string& method = arg->children[0]->value;
+            std::string rt = infer_arg_type(arg->children[0]->children[0], vars);
+            for (;;) {
+                if (rt.compare(0, 4, "own ") == 0)          rt = rt.substr(4);
+                else if (rt.compare(0, 4, "ref ") == 0)     rt = rt.substr(4);
+                else if (rt.compare(0, 8, "mut_ref ") == 0) rt = rt.substr(8);
+                else break;
+            }
+            size_t lt = rt.find('<');
+            if (lt == std::string::npos || rt.empty() || rt.back() != '>') return "";
+            std::string base = rt.substr(0, lt);
+            std::vector<std::string> targs;
+            {
+                std::string inner = rt.substr(lt + 1, rt.size() - lt - 2);
+                std::string cur; int depth = 0;
+                for (char c : inner) {
+                    if (c == '<') depth++;
+                    if (c == '>') depth--;
+                    if (c == ',' && depth == 0) { targs.push_back(cur); cur.clear(); }
+                    else if (c != ' ') cur += c;
+                }
+                if (!cur.empty()) targs.push_back(cur);
+            }
+            if (base == "Vec" && targs.size() == 1) {
+                if (method == "get" || method == "at" || method == "pop" || method == "remove_at" ||
+                    method == "set" || method == "first" || method == "last")
+                    return targs[0];
+                if (method == "len" || method == "size") return "int";
+                if (method == "is_empty") return "bool";
+            } else if (base == "Map" && targs.size() == 2) {
+                if (method == "get" || method == "get_or" || method == "set") return targs[1];
+                if (method == "has" || method == "is_empty") return "bool";
+                if (method == "len" || method == "size" || method == "remove") return "int";
+                if (method == "keys")   return "Vec<" + targs[0] + ">";
+                if (method == "values") return "Vec<" + targs[1] + ">";
+            } else if (base == "Set" && targs.size() == 1) {
+                if (method == "has" || method == "is_empty" || method == "add") return "bool";
+                if (method == "len" || method == "size" || method == "remove") return "int";
+                if (method == "to_vec") return "Vec<" + targs[0] + ">";
+            }
+            return "";
+        }
+        default: return ""; // anything else (member access, plain
+                             // calls, ...): not inferable by this local
+                             // analysis; the call sites layer their own
+                             // fallbacks for a bare identifier (var_types)
+                             // and a direct call (callee return type) on
+                             // top of this function. A call whose type
+                             // arguments still cannot be resolved is left
+                             // untouched rather than guessed (see the
+                             // fallback behavior in monomorphize() below).
     }
 }
 
@@ -374,9 +441,25 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
     std::function<bool(const std::string&, const std::string&,
                        const std::vector<std::string>&,
                        std::unordered_map<std::string, std::string>&)> unify_type;
-    unify_type = [&](const std::string& pattern, const std::string& concrete,
+    unify_type = [&](const std::string& pattern_in, const std::string& concrete_in,
                      const std::vector<std::string>& param_names,
                      std::unordered_map<std::string, std::string>& subst) -> bool {
+        // Ownership qualifiers (own/ref/mut_ref) change how a value is
+        // passed, not what type it is — strip them from both sides
+        // before matching. Without this, a generic pulse taking
+        // `mut_ref Vec<T>` / `ref Map<K, V>` never specialized at all:
+        // the pattern's base read as "mut_ref Vec" and mismatched the
+        // argument's "Vec<int>", so every call was left unspecialized
+        // and failed in all three backends.
+        std::string pattern = pattern_in, concrete = concrete_in;
+        for (auto* s : {&pattern, &concrete}) {
+            for (;;) {
+                if (s->compare(0, 4, "own ") == 0)          *s = s->substr(4);
+                else if (s->compare(0, 4, "ref ") == 0)     *s = s->substr(4);
+                else if (s->compare(0, 8, "mut_ref ") == 0) *s = s->substr(8);
+                else break;
+            }
+        }
         // Bare type parameter: bind it (or check consistency).
         for (auto& pn : param_names) {
             if (pn == pattern) {
@@ -585,6 +668,108 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
         for (auto& ch : x->children) concretize_subtree(ch);
     };
 
+    // Concrete (already-mangled) type of a `probe` subject, or "" when it
+    // cannot be determined. A plain identifier resolves through var_types.
+    // A direct call — `probe find_user(42) { ... }` — resolves through its
+    // callee's return type. After the call has been walked, a generic
+    // callee has been rewritten to its specialization, whose concrete
+    // return type was recorded in specialized_return_types; a plain
+    // pulse's declared return type instantiates directly. Before the walk
+    // (the top-down probe-binding registration), a generic callee's type
+    // arguments are inferred from its arguments exactly the way the
+    // CallExpr specialization in rewrite() infers them. Without this, a
+    // probe on a call result kept the bare generic pattern text
+    // ("Option.Some"), no backend recognised it as an enum pattern, and
+    // the C++ emitters fell back to comparing the subject against the
+    // STRING "Option.Some" (transpiler) or lowering the pattern as an
+    // operand expression (XIL) — both compile errors in generated code.
+    std::function<std::string(const ASTNode&, bool)> subject_type_of;
+    subject_type_of = [&](const ASTNode& subj, bool after_walk) -> std::string {
+        if (subj.kind == NodeKind::Identifier) {
+            auto vit = var_types.find(subj.value);
+            return vit == var_types.end() ? std::string() : vit->second;
+        }
+        if (subj.kind != NodeKind::CallExpr || subj.children.empty() || !subj.children[0] ||
+            subj.children[0]->kind != NodeKind::Identifier) return "";
+        const std::string& callee = subj.children[0]->value;
+        if (after_walk) {
+            auto srt = specialized_return_types.find(callee);
+            if (srt != specialized_return_types.end()) return srt->second;
+        }
+        auto git = generics.find(callee);
+        if (git == generics.end() ||
+            (git->second.node->kind != NodeKind::PulseDecl &&
+             git->second.node->kind != NodeKind::AsyncPulseDecl)) {
+            auto frt = function_return_types.find(callee);
+            return frt == function_return_types.end() ? std::string()
+                                                      : instantiate_generic_type(frt->second);
+        }
+        if (after_walk) return "";  // generic callee the walk left unspecialized
+        // Generic callee, not yet walked: infer its type arguments from
+        // the call's arguments, mirroring the CallExpr specialization in
+        // rewrite() (explicit type arguments first, then per-parameter
+        // unification against each argument's concrete type).
+        const GenericDecl& gd = git->second;
+        std::vector<const ASTNode*> gparams;
+        for (auto& c : gd.node->children)
+            if (c && c->kind == NodeKind::FieldDecl) gparams.push_back(c.get());
+        std::unordered_map<std::string, std::string> subst;
+        bool explicit_args = false, all_resolved = true;
+        {
+            auto tait = subj.children[0]->attrs.find("type_args");
+            if (tait != subj.children[0]->attrs.end()) {
+                std::vector<std::string> given;
+                std::string cur; int depth = 0;
+                for (char ch : tait->second) {
+                    if (ch == '<') depth++;
+                    else if (ch == '>') depth--;
+                    if (ch == ',' && depth == 0) { given.push_back(cur); cur.clear(); }
+                    else cur += ch;
+                }
+                if (!cur.empty()) given.push_back(cur);
+                if (given.size() == gd.param_names.size()) {
+                    for (size_t gi = 0; gi < given.size(); gi++) {
+                        std::string a = given[gi];
+                        while (!a.empty() && a.front() == ' ') a.erase(a.begin());
+                        subst[gd.param_names[gi]] = instantiate_generic_type(a);
+                    }
+                    explicit_args = true;
+                } else {
+                    all_resolved = false;
+                }
+            }
+        }
+        for (size_t i = 0; i < gparams.size() && !explicit_args && all_resolved; i++) {
+            if (i + 1 >= subj.children.size()) break;
+            const std::string& ptype = gparams[i]->extra;
+            bool mentions_param = false;
+            for (auto& pn : gd.param_names) {
+                size_t pos = ptype.find(pn);
+                while (pos != std::string::npos) {
+                    bool left_ok  = (pos == 0) || !std::isalnum(static_cast<unsigned char>(ptype[pos - 1]));
+                    size_t end = pos + pn.size();
+                    bool right_ok = (end >= ptype.size()) || !std::isalnum(static_cast<unsigned char>(ptype[end]));
+                    if (left_ok && right_ok) { mentions_param = true; break; }
+                    pos = ptype.find(pn, pos + 1);
+                }
+                if (mentions_param) break;
+            }
+            if (!mentions_param) continue;
+            const ASTNodePtr& arg = subj.children[i + 1];
+            std::string concrete = infer_arg_type(arg, &var_types);
+            if (concrete.empty() && arg && arg->kind == NodeKind::Identifier) {
+                auto vit = var_types.find(arg->value);
+                if (vit != var_types.end()) concrete = vit->second;
+            }
+            if (concrete.empty() && arg && arg->kind == NodeKind::CallExpr)
+                concrete = subject_type_of(*arg, false);
+            if (concrete.empty()) { all_resolved = false; break; }
+            if (!unify_type(ptype, concrete, gd.param_names, subst)) all_resolved = false;
+        }
+        if (!all_resolved || subst.size() != gd.param_names.size()) return "";
+        return instantiate_generic_type(substitute_type_string(gd.node->extra2, subst));
+    };
+
     std::function<void(ASTNodePtr&, const std::string&)> rewrite;
     rewrite = [&](ASTNodePtr& n, const std::string& enclosing_return_type) {
         if (!n) return;
@@ -666,9 +851,9 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
         // known as an Option<int> BEFORE the arm body is rewritten, or the
         // inner probe cannot resolve which Option specialization it is
         // matching. `o` gets the payload type of variant `Ok` in the
-        // subject's (already-specialized) enum. Only a plain identifier
-        // subject is handled, matching the existing pattern-name rewrite
-        // further down. Bindings are removed again after the arm so a name
+        // subject's (already-specialized) enum. Identifier subjects and
+        // direct call subjects are handled (see subject_type_of),
+        // matching the pattern-name rewrite further down. Bindings are removed again after the arm so a name
         // reused in a sibling arm or later code cannot inherit a stale
         // type.
         std::vector<std::pair<std::string, std::pair<bool, std::string>>> saved_bindings;
@@ -704,11 +889,14 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
             }
         }
 
-        if (n->kind == NodeKind::ProbeStmt && !n->children.empty() && n->children[0] &&
-            n->children[0]->kind == NodeKind::Identifier) {
-            auto svit = var_types.find(n->children[0]->value);
-            if (svit != var_types.end()) {
-                auto sspec = specializations.find(svit->second);
+        if (n->kind == NodeKind::ProbeStmt && !n->children.empty() && n->children[0]) {
+            // Subject type: a plain identifier via var_types, or a direct
+            // call via its callee's return type (subject_type_of) — a
+            // probe on a call result registers its bindings' types the
+            // same way, so a nested probe inside an arm resolves too.
+            std::string subj_type = subject_type_of(*n->children[0], false);
+            if (!subj_type.empty()) {
+                auto sspec = specializations.find(subj_type);
                 if (sspec != specializations.end()) {
                     for (size_t ai = 1; ai < n->children.size(); ai++) {
                         auto& arm = n->children[ai];
@@ -844,26 +1032,26 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
             // generic pulse (`describe(d)` with `describe<T: Animal>`)
             // left T uninferrable and the call silently unspecialized.
             if (vtype.empty() && !n->children.empty() && n->children[0])
-                vtype = infer_arg_type(n->children[0]);
+                vtype = infer_arg_type(n->children[0], &var_types);
             if (!vtype.empty()) var_types[n->value] = vtype;
         }
 
         // probe/diverge on an enum-typed subject: rewrite each arm's
         // "EnumName.Variant"/"EnumName.Variant(binding)" pattern to
         // "MangledName.Variant" the same way a construction site
-        // does, using the probe's subject's tracked type (var_types,
-        // populated just above) as the source of the concrete type
-        // argument — a probe pattern names no type argument of its
-        // own at all (see parse_probe_stmt), so this is the only
-        // place that information can come from for a bare identifier
-        // subject. A subject that ISN'T a plain identifier (e.g. a
-        // direct `probe find_user(42) { ... }`) isn't resolved here;
-        // narrower support than the fully general case, consistent
-        // with the header's documented scope.
-        if (n->kind == NodeKind::ProbeStmt && !n->children.empty() && n->children[0] &&
-            n->children[0]->kind == NodeKind::Identifier) {
-            auto vit = var_types.find(n->children[0]->value);
-            if (vit != var_types.end() && !vit->second.empty()) {
+        // does, using the probe subject's concrete type as the source
+        // of the type argument — a probe pattern names no type
+        // argument of its own at all (see parse_probe_stmt), so this
+        // is the only place that information can come from. The
+        // subject's type comes from var_types for a plain identifier,
+        // or from the callee's return type for a direct call
+        // (`probe find_user(42) { ... }` — see subject_type_of; the
+        // children have been walked by now, so a generic callee has
+        // already been rewritten to its specialization and its
+        // concrete return type is on record).
+        if (n->kind == NodeKind::ProbeStmt && !n->children.empty() && n->children[0]) {
+            std::string subj_type = subject_type_of(*n->children[0], true);
+            if (!subj_type.empty()) {
                 for (size_t i = 1; i < n->children.size(); i++) {
                     auto& arm = n->children[i];
                     if (!arm || arm->kind != NodeKind::ProbeArm) continue;
@@ -873,8 +1061,8 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
                     auto git2 = generics.find(pattern_enum);
                     if (git2 == generics.end() || git2->second.node->kind != NodeKind::EnumDecl) continue;
                     std::string prefix = pattern_enum + "__";
-                    if (vit->second.compare(0, prefix.size(), prefix) != 0) continue;
-                    arm->value = vit->second + arm->value.substr(dot);
+                    if (subj_type.compare(0, prefix.size(), prefix) != 0) continue;
+                    arm->value = subj_type + arm->value.substr(dot);
                 }
             }
         }
@@ -1005,7 +1193,7 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
                     // expression inference first; for a plain
                     // identifier (previously never inferable) fall
                     // back to the variable's tracked declared type.
-                    std::string concrete = infer_arg_type(n->children[i + 1]);
+                    std::string concrete = infer_arg_type(n->children[i + 1], &var_types);
                     if (concrete.empty() && n->children[i + 1] &&
                         n->children[i + 1]->kind == NodeKind::Identifier) {
                         auto vit = var_types.find(n->children[i + 1]->value);

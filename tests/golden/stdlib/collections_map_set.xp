@@ -1,0 +1,50 @@
+~link "collections"
+
+pulse show(label: str, o: Option<int>) {
+    probe o {
+        diverge Option.Some(v) -> beam f"{label} some {v}"
+        diverge Option.None -> beam f"{label} none"
+    }
+}
+
+pulse main() {
+    atom m: Map<str, int> = spawn Map<str, int> { }
+    beam f"empty {m.is_empty()} {m.len()}"
+    m.set("a", 1)
+    m.set("b", 2)
+    m.set("a", 10)
+    atom ga = m.get("a")
+    atom hb = m.has("b")
+    atom hz = m.has("z")
+    beam f"len {m.len()} a {ga} has_b {hb} has_z {hz}"
+    atom gor = m.get_or("z", 99)
+    beam f"get_or {gor}"
+    show("get z", map_get(m, "z"))
+    atom rma = m.remove("a")
+    atom rma2 = m.remove("a")
+    beam f"rm a {rma} rm a2 {rma2} len {m.len()}"
+    m.clear()
+    beam f"after clear {m.is_empty()} {m.len()}"
+    atom im: Map<int, str> = spawn Map<int, str> { }
+    im.set(7, "seven")
+    im.set(3, "three")
+    beam f"im {im.get(7)} {im.get(3)} {im.len()}"
+    atom iks = im.keys()
+    atom ivals = im.values()
+    beam f"pairing {iks.len()} {ivals.len()}"
+    atom s: Set<int> = spawn Set<int> { }
+    beam f"add {s.add(5)} {s.add(5)} {s.add(9)} len {s.len()}"
+    beam f"has {s.has(5)} rm {s.remove(5)} rm2 {s.remove(5)} len {s.len()}"
+    s.clear()
+    beam f"s empty {s.is_empty()}"
+    atom v: Vec<int> = spawn Vec<int> { }
+    v.push(10)
+    v.push(20)
+    v.push(30)
+    v.push(40)
+    beam f"vset {v.set(1, 25)} get {v.get(1)}"
+    beam f"rmat {v.remove_at(0)} len {v.len()} first {v.get(0)}"
+    beam f"pop {v.pop()} len {v.len()}"
+    v.clear()
+    beam f"v empty {v.is_empty()} {v.len()}"
+}

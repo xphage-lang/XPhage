@@ -1,0 +1,23 @@
+// A `ref Vec<T>` parameter (XIL used to emit a bare `ref` into the C++ type) and a
+// variable initialised from a call that returns a Vec (LLVM could not tell what
+// the pointer held, so `.len()` / `.get()` on it failed).
+pulse total(v: ref Vec<int>) -> int {
+    shadow t = 0
+    shadow i = 0
+    while i < v.len() {
+        t += v.get(i)
+        i += 1
+    }
+    return t
+}
+pulse make() -> Vec<int> {
+    atom v: Vec<int> = spawn Vec<int> { }
+    v.push(4)
+    v.push(5)
+    return v
+}
+pulse main() {
+    atom xs = make()
+    beam xs.len()
+    beam total(xs)
+}

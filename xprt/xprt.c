@@ -1,5 +1,5 @@
 // ============================================================
-// xprt.c — X-Phage Runtime Library v4.0.0
+// xprt.c — X-Phage Runtime Library
 // Production implementation: strings, events, flux, proc, env
 // AeonCoreX Lab
 // ============================================================
@@ -43,6 +43,73 @@ XpStr* xprt_str_new(const char* lit) {
     memcpy(s->data, lit, (size_t)n + 1);
     s->len = n;
     return s;
+}
+
+/* ── char and the str primitives ────────────────────────────── */
+static int xp_utf8_encode(uint32_t cp, char* out) {
+    if (cp < 0x80)         { out[0] = (char)cp; return 1; }
+    if (cp < 0x800)        { out[0] = (char)(0xC0 | (cp >> 6));  out[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
+    if (cp < 0x10000)      { out[0] = (char)(0xE0 | (cp >> 12)); out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                             out[2] = (char)(0x80 | (cp & 0x3F)); return 3; }
+    out[0] = (char)(0xF0 | (cp >> 18)); out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); out[3] = (char)(0x80 | (cp & 0x3F)); return 4;
+}
+void xprt_beam_char(int32_t c) {
+    char buf[5]; int n = xp_utf8_encode((uint32_t)c, buf); buf[n] = 0;
+    fputs(buf, stdout); fputc('\n', stdout);
+}
+XpStr* xprt_str_from_char(int32_t c) {
+    char buf[5]; int n = xp_utf8_encode((uint32_t)c, buf);
+    // Built with an explicit length, not through xprt_str_new (which uses strlen):
+    // U+0000 is a valid char, and going through a C string truncated it to "".
+    XpStr* s = xpstr_alloc(XP_STR_INITIAL_CAP);
+    memcpy(s->data, buf, (size_t)n);
+    s->data[n] = '\0';
+    s->len = n;
+    return s;
+}
+static void xp_str_oob(const char* what, int64_t i, int64_t n) {
+    fprintf(stderr, "panic: str.%s: index %lld out of range (len %lld)\n", what, (long long)i, (long long)n);
+    exit(101);
+}
+static int xp_utf8_len(unsigned char b) { return b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 1; }
+int8_t xprt_str_byte_at(XpStr* s, int64_t i) {
+    int64_t n = s ? s->len : 0;
+    if (i < 0 || i >= n) xp_str_oob("byte_at", i, n);
+    return (int8_t)s->data[i];
+}
+int64_t xprt_str_char_len_at(XpStr* s, int64_t i) {
+    int64_t n = s ? s->len : 0;
+    if (i < 0 || i >= n) xp_str_oob("char_len_at", i, n);
+    int k = xp_utf8_len((unsigned char)s->data[i]);
+    return i + k <= n ? k : 1;
+}
+int32_t xprt_str_char_at(XpStr* s, int64_t i) {
+    int64_t n = s ? s->len : 0;
+    if (i < 0 || i >= n) xp_str_oob("char_at", i, n);
+    unsigned char b0 = (unsigned char)s->data[i];
+    int k = xp_utf8_len(b0);
+    if (k == 1) return b0 < 0x80 ? (int32_t)b0 : 0xFFFD;
+    if (i + k > n) return 0xFFFD;
+    uint32_t cp = k == 2 ? (b0 & 0x1F) : k == 3 ? (b0 & 0x0F) : (b0 & 0x07);
+    for (int j = 1; j < k; j++) {
+        unsigned char c = (unsigned char)s->data[i + j];
+        if ((c & 0xC0) != 0x80) return 0xFFFD;
+        cp = (cp << 6) | (c & 0x3F);
+    }
+    static const uint32_t kMin[5] = {0, 0, 0x80, 0x800, 0x10000};
+    if (cp < kMin[k] || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0xFFFD;
+    return (int32_t)cp;
+}
+XpStr* xprt_str_slice(XpStr* s, int64_t a, int64_t b) {
+    int64_t n = s ? s->len : 0;
+    if (a < 0 || b < a || b > n) xp_str_oob("slice", (a < 0 || b < a) ? a : b, n);
+    char* tmp = (char*)malloc((size_t)(b - a) + 1);
+    memcpy(tmp, s ? s->data + a : "", (size_t)(b - a));
+    tmp[b - a] = 0;
+    XpStr* r = xprt_str_new(tmp);
+    free(tmp);
+    return r;
 }
 
 XpStr* xprt_str_from_uint(uint64_t v) {
@@ -301,7 +368,21 @@ void xprt_vec_push(XpVec* v, void* item) {
     }
     v->data[v->len++] = item;
 }
-void*   xprt_vec_get(XpVec* v, int64_t i) { return (i>=0&&i<v->len) ? v->data[i] : NULL; }
+void*   xprt_vec_get(XpVec* v, int64_t i) {
+    // Bounds contract, identical on every backend: an out-of-range index
+    // (negative included — i is a signed i64, never reinterpreted as a
+    // huge unsigned index) is a panic with this exact message, never a
+    // silent NULL/default. The C++ backends emit the same check with the
+    // same message around their std::vector access.
+    if (!v || i < 0 || i >= v->len)
+        xprt_panic(xprt_str_new("Vec.get: index out of range"));
+    return v->data[i];
+}
+void*   xprt_vec_pop(XpVec* v) {
+    if (!v || v->len == 0)
+        xprt_panic(xprt_str_new("Vec.pop: empty Vec"));
+    return v->data[--v->len];
+}
 int64_t xprt_vec_len(XpVec* v) { return v->len; }
 void    xprt_vec_free(XpVec* v) { free(v->data); free(v); }
 XpVec* xprt_vec_clone(const XpVec* v) {
@@ -316,6 +397,268 @@ XpVec* xprt_vec_clone(const XpVec* v) {
     c->data = (void**)malloc(sizeof(void*) * (size_t)c->cap);
     for (int64_t i = 0; i < v->len; i++) c->data[i] = v->data[i];
     return c;
+}
+void xprt_vec_set(XpVec* v, int64_t i, void* item) {
+    if (!v || i < 0 || i >= v->len)
+        xprt_panic(xprt_str_new("Vec.set: index out of range"));
+    v->data[i] = item;
+}
+void xprt_vec_clear(XpVec* v) { if (v) v->len = 0; }
+void* xprt_vec_remove_at(XpVec* v, int64_t i) {
+    if (!v || i < 0 || i >= v->len)
+        xprt_panic(xprt_str_new("Vec.remove_at: index out of range"));
+    void* item = v->data[i];
+    for (int64_t j = i + 1; j < v->len; j++) v->data[j - 1] = v->data[j];
+    v->len--;
+    return item;
+}
+
+// ─────────────────────────────────────────────────────────────
+// XpHMap / XpHSet — open-addressing hash tables for the
+// language's builtin Map<K, V> / Set<T> types (LLVM backend).
+// One shared table implementation: linear probing, tombstones,
+// doubling growth at 70% load (tombstones included). Keys and
+// values are raw 8-byte slots (see xprt.h); in str mode the key
+// slot is an XpStr* hashed/compared by content. Enumeration
+// order is table order — UNSPECIFIED (see xprt.h).
+// ─────────────────────────────────────────────────────────────
+typedef struct { uint64_t key; uint64_t val; uint8_t state; } XpHEnt;
+enum { XP_H_EMPTY = 0, XP_H_FULL = 1, XP_H_TOMB = 2 };
+typedef struct {
+    XpHEnt* e;
+    int64_t cap;
+    int64_t len;
+    int64_t used;      // FULL + TOMB slots; drives growth
+    int     str_key;
+    // Blob-key mode (composite keys: enum/forge values on the LLVM
+    // backend): when > 0, the key slot is a POINTER to an array of
+    // key_words uint64_t — the value's flattened word representation
+    // (tag word first for enums, then payload words; forge fields
+    // flattened in declaration order) — and hashing/equality operate
+    // on those words, never on the pointer itself. The pointed-to
+    // words are immutable once inserted (generated code only ever
+    // reads them back out as fresh values), so rehashing on growth
+    // is stable. Boxes are never freed (process-lifetime policy,
+    // like every other runtime allocation).
+    int64_t key_words;
+} XpHTable;
+
+static uint64_t xp_h_hash(const XpHTable* t, uint64_t key) {
+    if (t->key_words > 0) {
+        const uint64_t* w = (const uint64_t*)(uintptr_t)key;
+        uint64_t h = 14695981039346656037ULL;
+        for (int64_t i = 0; i < t->key_words; i++) {
+            h ^= w[i] + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+    if (t->str_key) {
+        const XpStr* s = (const XpStr*)(uintptr_t)key;
+        uint64_t h = 14695981039346656037ULL;
+        if (s) {
+            for (int64_t i = 0; i < s->len; i++) {
+                h ^= (uint8_t)s->data[i];
+                h *= 1099511628211ULL;
+            }
+        }
+        return h;
+    }
+    // splitmix64 finalizer: strong avalanche for integer keys
+    uint64_t h = key + 0x9E3779B97F4A7C15ULL;
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    return h ^ (h >> 31);
+}
+static int xp_h_eq(const XpHTable* t, uint64_t a, uint64_t b) {
+    if (t->key_words > 0) {
+        if (a == b) return 1;
+        if (!a || !b) return 0;
+        // Word-for-word comparison of the flattened representation:
+        // discriminant/payload words in layout order — never raw
+        // struct memory (which would include padding bytes).
+        return memcmp((const void*)(uintptr_t)a, (const void*)(uintptr_t)b,
+                      (size_t)t->key_words * sizeof(uint64_t)) == 0;
+    }
+    if (!t->str_key) return a == b;
+    const XpStr* x = (const XpStr*)(uintptr_t)a;
+    const XpStr* y = (const XpStr*)(uintptr_t)b;
+    if (x == y) return 1;
+    if (!x || !y) {
+        const XpStr* o = x ? x : y;
+        return o->len == 0;
+    }
+    return x->len == y->len && memcmp(x->data, y->data, (size_t)x->len) == 0;
+}
+static void xp_h_init(XpHTable* t, int str_key, int64_t key_words) {
+    t->cap = 16;
+    t->len = 0;
+    t->used = 0;
+    t->str_key = str_key;
+    t->key_words = key_words;
+    t->e = (XpHEnt*)calloc((size_t)t->cap, sizeof(XpHEnt));
+}
+static int64_t xp_h_find(const XpHTable* t, uint64_t key) {
+    uint64_t mask = (uint64_t)(t->cap - 1);
+    uint64_t idx = xp_h_hash(t, key) & mask;
+    while (t->e[idx].state != XP_H_EMPTY) {
+        if (t->e[idx].state == XP_H_FULL && xp_h_eq(t, t->e[idx].key, key))
+            return (int64_t)idx;
+        idx = (idx + 1) & mask;
+    }
+    return -1;
+}
+static void xp_h_grow(XpHTable* t) {
+    XpHEnt* old = t->e;
+    int64_t oldcap = t->cap;
+    t->cap *= 2;
+    t->e = (XpHEnt*)calloc((size_t)t->cap, sizeof(XpHEnt));
+    t->used = t->len;
+    uint64_t mask = (uint64_t)(t->cap - 1);
+    for (int64_t i = 0; i < oldcap; i++) {
+        if (old[i].state != XP_H_FULL) continue;
+        uint64_t idx = xp_h_hash(t, old[i].key) & mask;
+        while (t->e[idx].state == XP_H_FULL) idx = (idx + 1) & mask;
+        t->e[idx] = old[i];
+    }
+    free(old);
+}
+// Insert or overwrite. Returns 1 when the key is new.
+static int xp_h_put(XpHTable* t, uint64_t key, uint64_t val) {
+    if ((t->used + 1) * 10 >= t->cap * 7) xp_h_grow(t);
+    uint64_t mask = (uint64_t)(t->cap - 1);
+    uint64_t idx = xp_h_hash(t, key) & mask;
+    int64_t first_tomb = -1;
+    while (t->e[idx].state != XP_H_EMPTY) {
+        if (t->e[idx].state == XP_H_FULL && xp_h_eq(t, t->e[idx].key, key)) {
+            t->e[idx].val = val;
+            return 0;
+        }
+        if (t->e[idx].state == XP_H_TOMB && first_tomb < 0) first_tomb = (int64_t)idx;
+        idx = (idx + 1) & mask;
+    }
+    if (first_tomb >= 0) idx = (uint64_t)first_tomb;
+    else t->used++;
+    t->e[idx].key = key;
+    t->e[idx].val = val;
+    t->e[idx].state = XP_H_FULL;
+    t->len++;
+    return 1;
+}
+static int xp_h_remove(XpHTable* t, uint64_t key) {
+    int64_t idx = xp_h_find(t, key);
+    if (idx < 0) return 0;
+    t->e[idx].state = XP_H_TOMB;
+    t->len--;
+    return 1;
+}
+static void xp_h_clear(XpHTable* t) {
+    for (int64_t i = 0; i < t->cap; i++) t->e[i].state = XP_H_EMPTY;
+    t->len = 0;
+    t->used = 0;
+}
+static XpVec* xp_h_collect(XpHTable* t, int values) {
+    XpVec* v = xprt_vec_new();
+    for (int64_t i = 0; i < t->cap; i++)
+        if (t->e[i].state == XP_H_FULL)
+            xprt_vec_push(v, (void*)(uintptr_t)(values ? t->e[i].val : t->e[i].key));
+    return v;
+}
+static void xp_h_clone_into(const XpHTable* src, XpHTable* dst) {
+    for (int64_t i = 0; i < src->cap; i++)
+        if (src->e[i].state == XP_H_FULL)
+            xp_h_put(dst, src->e[i].key, src->e[i].val);
+}
+
+XpHMap* xprt_hmap_new(int64_t str_key) {
+    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    xp_h_init(t, str_key ? 1 : 0, 0);
+    return t;
+}
+XpHMap* xprt_hmap_new_blob(int64_t key_words) {
+    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    xp_h_init(t, 0, key_words);
+    return t;
+}
+void xprt_hmap_set(XpHMap* m, uint64_t key, uint64_t val) {
+    if (m) xp_h_put((XpHTable*)m, key, val);
+}
+int xprt_hmap_has(XpHMap* m, uint64_t key) {
+    return m && xp_h_find((const XpHTable*)m, key) >= 0;
+}
+uint64_t xprt_hmap_get(XpHMap* m, uint64_t key) {
+    if (m) {
+        int64_t idx = xp_h_find((const XpHTable*)m, key);
+        if (idx >= 0) return ((XpHTable*)m)->e[idx].val;
+    }
+    // Map.get's contract on every backend: a missing key is a
+    // panic, never a silent default value.
+    xprt_panic(xprt_str_new("Map.get: key not present"));
+}
+uint64_t xprt_hmap_get_or(XpHMap* m, uint64_t key, uint64_t dflt) {
+    if (m) {
+        int64_t idx = xp_h_find((const XpHTable*)m, key);
+        if (idx >= 0) return ((XpHTable*)m)->e[idx].val;
+    }
+    return dflt;
+}
+int xprt_hmap_remove(XpHMap* m, uint64_t key) {
+    return m ? xp_h_remove((XpHTable*)m, key) : 0;
+}
+int64_t xprt_hmap_len(XpHMap* m) { return m ? ((XpHTable*)m)->len : 0; }
+void xprt_hmap_clear(XpHMap* m) { if (m) xp_h_clear((XpHTable*)m); }
+XpVec* xprt_hmap_keys(XpHMap* m) { return xp_h_collect((XpHTable*)m, 0); }
+XpVec* xprt_hmap_values(XpHMap* m) { return xp_h_collect((XpHTable*)m, 1); }
+XpHMap* xprt_hmap_clone(const XpHMap* m) {
+    if (!m) return NULL;
+    const XpHTable* src = (const XpHTable*)m;
+    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    xp_h_init(t, src->str_key, src->key_words);
+    xp_h_clone_into(src, t);
+    return t;
+}
+void xprt_hmap_free(XpHMap* m) {
+    if (!m) return;
+    XpHTable* t = (XpHTable*)m;
+    free(t->e);
+    free(t);
+}
+
+XpHSet* xprt_hset_new(int64_t str_elem) {
+    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    xp_h_init(t, str_elem ? 1 : 0, 0);
+    return t;
+}
+XpHSet* xprt_hset_new_blob(int64_t key_words) {
+    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    xp_h_init(t, 0, key_words);
+    return t;
+}
+int xprt_hset_add(XpHSet* s, uint64_t elem) {
+    return s ? xp_h_put((XpHTable*)s, elem, 0) : 0;
+}
+int xprt_hset_has(XpHSet* s, uint64_t elem) {
+    return s && xp_h_find((const XpHTable*)s, elem) >= 0;
+}
+int xprt_hset_remove(XpHSet* s, uint64_t elem) {
+    return s ? xp_h_remove((XpHTable*)s, elem) : 0;
+}
+int64_t xprt_hset_len(XpHSet* s) { return s ? ((XpHTable*)s)->len : 0; }
+void xprt_hset_clear(XpHSet* s) { if (s) xp_h_clear((XpHTable*)s); }
+XpVec* xprt_hset_to_vec(XpHSet* s) { return xp_h_collect((XpHTable*)s, 0); }
+XpHSet* xprt_hset_clone(const XpHSet* s) {
+    if (!s) return NULL;
+    const XpHTable* src = (const XpHTable*)s;
+    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    xp_h_init(t, src->str_key, src->key_words);
+    xp_h_clone_into(src, t);
+    return t;
+}
+void xprt_hset_free(XpHSet* s) {
+    if (!s) return;
+    XpHTable* t = (XpHTable*)s;
+    free(t->e);
+    free(t);
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -703,3 +1046,782 @@ _Noreturn void xprt_panic(XpStr* msg) {
     fflush(stderr);
     exit(101);
 }
+
+// ─────────────────────────────────────────────────────────────
+// FS / SYS primitives for the io and os stdlib modules.
+// These are the ONLY native code behind library/io/io.xh and
+// library/os/os.xh; everything composable is written in XPhage
+// on top of them.
+//
+// Contract (identical for every backend, via extern "C"):
+//   * Fallible operations return an int64 status: 0 on success,
+//     otherwise an IoError kind code (see io.xh):
+//       1 NotFound  2 PermissionDenied  3 AlreadyExists
+//       4 IsDirectory  5 NotDirectory  6 NotEmpty
+//       7 InvalidInput  8 Other
+//   * String results are written to a single scratch slot and
+//     read back with xprt_fs_result(). The slot is consumed
+//     immediately by the XPhage wrapper (it copies into an
+//     XPhage str at the call site), so no state is observable
+//     across calls. Single-threaded scratch, like the rest of
+//     xprt's stdlib support.
+//   * xprt_fs_errmsg() returns the libc message (strerror) for
+//     the most recent failed fs/sys call, "" if none.
+// ─────────────────────────────────────────────────────────────
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <errno.h>
+#include <pwd.h>
+
+static char*   xp_result_buf = NULL;
+static size_t  xp_result_cap = 0;
+static char    xp_errmsg_buf[256] = "";
+static int64_t xp_last_kind = 0;
+
+static void xp_result_setn(const char* s, size_t n) {
+    if (xp_result_cap < n + 1) {
+        size_t cap = n + 64;
+        char* nb = (char*)realloc(xp_result_buf, cap);
+        if (!nb) { xp_result_buf = NULL; xp_result_cap = 0; return; }
+        xp_result_buf = nb; xp_result_cap = cap;
+    }
+    memcpy(xp_result_buf, s, n);
+    xp_result_buf[n] = '\0';
+}
+static void xp_result_set(const char* s) { xp_result_setn(s ? s : "", s ? strlen(s) : 0); }
+
+static int64_t xp_kind_from_errno(int e) {
+    switch (e) {
+        case ENOENT:  return 1;
+        case EACCES: case EPERM: return 2;
+        case EEXIST:  return 3;
+        case EISDIR:  return 4;
+        case ENOTDIR: return 5;
+        case ENOTEMPTY: return 6;
+        case EINVAL: case ENAMETOOLONG: return 7;
+        /* Network kinds (9-12), used by the xprt_net_* primitives
+         * below; the errnos do not arise on the fs paths. EAGAIN /
+         * EWOULDBLOCK is what a socket recv/send reports when its
+         * SO_RCVTIMEO / SO_SNDTIMEO expires. */
+        case ECONNREFUSED: return 9;
+        case ETIMEDOUT: case EAGAIN:
+#if EWOULDBLOCK != EAGAIN
+        case EWOULDBLOCK:
+#endif
+            return 10;
+        case ECONNRESET: case EPIPE: case ECONNABORTED: return 12;
+        default:      return 8;
+    }
+}
+static int64_t xp_fail(void) {
+    int e = errno;
+    const char* m = strerror(e);
+    snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf), "%s", m ? m : "unknown error");
+    xp_last_kind = xp_kind_from_errno(e);
+    return xp_last_kind;
+}
+int64_t xprt_fs_last_kind(void) { return xp_last_kind; }
+
+const char* xprt_fs_result(void) { return xp_result_buf ? xp_result_buf : ""; }
+const char* xprt_fs_errmsg(void) { return xp_errmsg_buf; }
+
+int64_t xprt_fs_read(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return xp_fail();
+    size_t cap = 65536, len = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) { fclose(f); errno = ENOMEM; return xp_fail(); }
+    for (;;) {
+        if (len == cap) { cap *= 2; char* nb = (char*)realloc(buf, cap); if (!nb) { free(buf); fclose(f); errno = ENOMEM; return xp_fail(); } buf = nb; }
+        size_t r = fread(buf + len, 1, cap - len, f);
+        len += r;
+        if (r == 0) break;
+    }
+    int bad = ferror(f);
+    int saved_errno = errno;
+    fclose(f);
+    if (bad) { free(buf); errno = saved_errno ? saved_errno : EIO; return xp_fail(); }
+    xp_result_setn(buf, len);
+    free(buf);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+/* Returns bytes written (>= 0) on success, or -kind on failure. */
+static int64_t xp_fs_write_mode(const char* path, const char* content, const char* mode) {
+    FILE* f = fopen(path, mode);
+    if (!f) return -xp_fail();
+    size_t n = strlen(content);
+    size_t w = n ? fwrite(content, 1, n, f) : 0;
+    int bad = (w != n);
+    if (fclose(f) != 0) bad = 1;
+    if (bad) { if (errno == 0) errno = EIO; return -xp_fail(); }
+    xp_errmsg_buf[0] = '\0';
+    return (int64_t)n;
+}
+int64_t xprt_fs_write(const char* path, const char* content) {
+    return xp_fs_write_mode(path, content, "wb");
+}
+int64_t xprt_fs_append(const char* path, const char* content) {
+    return xp_fs_write_mode(path, content, "ab");
+}
+
+int64_t xprt_fs_remove(const char* path) {
+    if (remove(path) != 0) return xp_fail();
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+int64_t xprt_fs_mkdir(const char* path) {
+#ifdef _WIN32
+    int r = _mkdir(path);
+#else
+    int r = mkdir(path, 0755);
+#endif
+    if (r != 0) return xp_fail();
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+int64_t xprt_fs_mkdir_all(const char* path) {
+    if (!path || !*path) { errno = EINVAL; return xp_fail(); }
+    char tmp[4096];
+    size_t n = strlen(path);
+    if (n >= sizeof(tmp)) { errno = ENAMETOOLONG; return xp_fail(); }
+    memcpy(tmp, path, n + 1);
+    for (size_t i = 1; i <= n; i++) {
+        if (tmp[i] == '/' || tmp[i] == '\0') {
+            char save = tmp[i]; tmp[i] = '\0';
+#ifdef _WIN32
+            int r = _mkdir(tmp);
+#else
+            int r = mkdir(tmp, 0755);
+#endif
+            if (r != 0 && errno != EEXIST) { tmp[i] = save; return xp_fail(); }
+            tmp[i] = save;
+        }
+    }
+    struct stat st;
+    if (stat(path, &st) != 0) return xp_fail();
+    if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return xp_fail(); }
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+int64_t xprt_fs_copy(const char* src, const char* dst) {
+    FILE* in = fopen(src, "rb");
+    if (!in) return -xp_fail();
+    struct stat st;
+    if (fstat(fileno(in), &st) == 0 && S_ISDIR(st.st_mode)) { fclose(in); errno = EISDIR; return -xp_fail(); }
+    FILE* out = fopen(dst, "wb");
+    if (!out) { int64_t k = -xp_fail(); fclose(in); return k; }
+    char buf[65536]; size_t r; int64_t total = 0; int bad = 0;
+    while ((r = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, r, out) != r) { bad = 1; break; }
+        total += (int64_t)r;
+    }
+    if (ferror(in)) bad = 1;
+    fclose(in);
+    if (fclose(out) != 0) bad = 1;
+    if (bad) { if (errno == 0) errno = EIO; return -xp_fail(); }
+    xp_errmsg_buf[0] = '\0';
+    return total;
+}
+
+int64_t xprt_fs_rename(const char* src, const char* dst) {
+    if (rename(src, dst) != 0) return xp_fail();
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+static int xp_cmp_str(const void* a, const void* b) {
+    return strcmp(*(const char* const*)a, *(const char* const*)b);
+}
+int64_t xprt_fs_list(const char* path) {
+    DIR* d = opendir(path);
+    if (!d) return xp_fail();
+    char** names = NULL; size_t cnt = 0, cap = 0;
+    struct dirent* e;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        if (cnt == cap) { cap = cap ? cap * 2 : 32; names = (char**)realloc(names, cap * sizeof(char*)); }
+        names[cnt++] = strdup(e->d_name);
+    }
+    closedir(d);
+    if (cnt > 1) qsort(names, cnt, sizeof(char*), xp_cmp_str);
+    size_t total = 0;
+    for (size_t i = 0; i < cnt; i++) total += strlen(names[i]) + 1;
+    char* joined = (char*)malloc(total + 1);
+    size_t off = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        size_t ln = strlen(names[i]);
+        memcpy(joined + off, names[i], ln); off += ln;
+        if (i + 1 < cnt) joined[off++] = '\n';
+        free(names[i]);
+    }
+    joined[off] = '\0';
+    free(names);
+    xp_result_set(joined);
+    free(joined);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+int64_t xprt_fs_size(const char* path) {
+    struct stat st;
+    if (stat(path, &st) != 0) { xp_fail(); return -1; }
+    xp_errmsg_buf[0] = '\0';
+    return (int64_t)st.st_size;
+}
+int64_t xprt_fs_exists(const char* path)  { struct stat st; return stat(path, &st) == 0 ? 1 : 0; }
+int64_t xprt_fs_is_dir(const char* path)  { struct stat st; return (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0; }
+int64_t xprt_fs_is_file(const char* path) { struct stat st; return (stat(path, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0; }
+
+int64_t xprt_fs_temp_file(void) {
+    const char* dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/tmp";
+    for (int i = 0; i < 1000; i++) {
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/xphage_%ld_%d.tmp", dir, (long)getpid(), i);
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) { close(fd); xp_result_set(path); xp_errmsg_buf[0] = '\0'; return 0; }
+        if (errno != EEXIST) return xp_fail();
+    }
+    errno = EEXIST;
+    return xp_fail();
+}
+
+/* ── sys ─────────────────────────────────────────────────── */
+int64_t xprt_sys_cwd(void) {
+    char buf[4096];
+    if (!getcwd(buf, sizeof(buf))) return xp_fail();
+    xp_result_set(buf);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+int64_t xprt_sys_chdir(const char* path) {
+    if (chdir(path) != 0) return xp_fail();
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+int64_t xprt_sys_env_get(const char* key) {
+    const char* v = getenv(key);
+    if (!v) { xp_result_set(""); return 1; }
+    xp_result_set(v);
+    return 0;
+}
+int64_t xprt_sys_env_set(const char* key, const char* val) {
+    if (!key || !*key || strchr(key, '=')) { errno = EINVAL; return xp_fail(); }
+    if (setenv(key, val ? val : "", 1) != 0) return xp_fail();
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+const char* xprt_sys_temp_dir(void) {
+    const char* d = getenv("TMPDIR");
+    xp_result_set((d && *d) ? d : "/tmp");
+    return xprt_fs_result();
+}
+const char* xprt_sys_home_dir(void) {
+    const char* h = getenv("HOME");
+    xp_result_set(h ? h : "");
+    return xprt_fs_result();
+}
+const char* xprt_sys_platform(void) {
+#if defined(__ANDROID__)
+    return "android";
+#elif defined(__APPLE__)
+    return "macos";
+#elif defined(_WIN32)
+    return "windows";
+#elif defined(__EMSCRIPTEN__)
+    return "web";
+#else
+    return "linux";
+#endif
+}
+const char* xprt_sys_arch(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "arm64";
+#elif defined(__x86_64__) || defined(_M_X64)
+    return "x86_64";
+#elif defined(__wasm__)
+    return "wasm32";
+#elif defined(__riscv)
+    return "riscv64";
+#else
+    return "unknown";
+#endif
+}
+int64_t xprt_sys_is_64bit(void) { return sizeof(void*) == 8 ? 1 : 0; }
+int64_t xprt_sys_hostname(void) {
+    char buf[256];
+    if (gethostname(buf, sizeof(buf)) != 0) return xp_fail();
+    buf[sizeof(buf) - 1] = '\0';
+    xp_result_set(buf);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+int64_t xprt_sys_username(void) {
+    const char* u = getenv("USER");
+    if (!u || !*u) u = getenv("LOGNAME");
+    if (!u || !*u) {
+        struct passwd* pw = getpwuid(getuid());
+        if (pw) u = pw->pw_name;
+    }
+    if (!u || !*u) { errno = ENOENT; return xp_fail(); }
+    xp_result_set(u);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+int64_t xprt_sys_cpu_count(void) {
+#ifdef _WIN32
+    return 1;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int64_t)n : 1;
+#endif
+}
+int64_t xprt_sys_time_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)ts.tv_nsec / 1000000;
+}
+int64_t xprt_sys_time_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + (int64_t)ts.tv_nsec;
+}
+/* Program arguments, captured by the generated entry point
+ * (xprt_args_init is called from main's prologue on every
+ * backend before user code runs). The strings are copied so
+ * the runtime owns them outright. Index 0 is the program name
+ * as invoked, matching C argv. */
+static char** xp_args = NULL;
+static int64_t xp_argc = 0;
+void xprt_args_init(int argc, char** argv) {
+    if (xp_args) { /* re-init (defensive): free the previous capture */
+        for (int64_t i = 0; i < xp_argc; i++) free(xp_args[i]);
+        free(xp_args);
+        xp_args = NULL; xp_argc = 0;
+    }
+    if (argc <= 0 || !argv) return;
+    xp_args = (char**)malloc(sizeof(char*) * (size_t)argc);
+    if (!xp_args) return;
+    for (int i = 0; i < argc; i++)
+        xp_args[i] = strdup(argv[i] ? argv[i] : "");
+    xp_argc = argc;
+}
+int64_t xprt_arg_count(void) { return xp_argc; }
+const char* xprt_arg_get(int64_t i) {
+    if (!xp_args || i < 0 || i >= xp_argc) return "";
+    return xp_args[i];
+}
+int64_t xprt_sys_pid(void)  { return (int64_t)getpid(); }
+int64_t xprt_sys_ppid(void) { return (int64_t)getppid(); }
+int64_t xprt_sys_exec(const char* cmd) {
+    if (!cmd) return -1;
+    int rc = system(cmd);
+    if (rc == -1) return -1;
+#ifdef _WIN32
+    return rc;
+#else
+    if (WIFEXITED(rc)) return (int64_t)WEXITSTATUS(rc);
+    return -1;
+#endif
+}
+int64_t xprt_sys_exec_detach(const char* cmd) {
+#ifdef _WIN32
+    (void)cmd;
+    return -1;
+#else
+    if (!cmd) return -1;
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        setsid();
+        execl("/bin/sh", "sh", "-c", cmd, (char*)NULL);
+        _exit(127);
+    }
+    return (int64_t)pid;
+#endif
+}
+void xprt_sys_exit(int64_t code) { exit((int)code); }
+const char* xprt_sys_read_line(const char* prompt) {
+    if (prompt && *prompt) { fputs(prompt, stdout); fflush(stdout); }
+    char buf[8192];
+    if (!fgets(buf, sizeof(buf), stdin)) { xp_result_set(""); return xprt_fs_result(); }
+    size_t n = strlen(buf);
+    if (n > 0 && buf[n - 1] == '\n') buf[--n] = '\0';
+    if (n > 0 && buf[n - 1] == '\r') buf[--n] = '\0';
+    xp_result_set(buf);
+    return xprt_fs_result();
+}
+
+// ─────────────────────────────────────────────────────────────
+// NET primitives (net stdlib module)
+//
+// Blocking POSIX sockets behind the same status/result contract
+// as the fs/sys primitives above. Every failure reports through
+// xp_fail() (errno -> IoError kind, strerror -> xprt_fs_errmsg()),
+// except name-resolution failures, which have no errno:
+// getaddrinfo reports an EAI_* code, so those set kind 11
+// (host_not_found) and the gai_strerror text directly.
+//
+// Conventions:
+//   * fds and byte counts are returned directly (>= 0), or as
+//     -kind on failure; pure status calls return 0 / kind.
+//   * Received bytes go to the shared result slot (xp_result_setn)
+//     and are read back with xprt_fs_result(), immediately — the
+//     same discipline as xprt_fs_read. Because a str result is a
+//     C string at the language boundary, received data containing
+//     NUL bytes is visible to XPhage code only up to the first
+//     NUL (the identical, documented io_read limitation).
+//   * The peer address ("ip:port") of the most recent accept /
+//     udp_recv_from is kept in a net-private slot, read with
+//     xprt_net_last_peer().
+//   * Sends use MSG_NOSIGNAL: a closed peer is an Err
+//     (connection_closed), never a SIGPIPE process kill.
+// ─────────────────────────────────────────────────────────────
+#ifndef _WIN32
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <unistd.h>
+
+static char xp_net_peer_buf[128] = "";
+
+const char* xprt_net_last_peer(void) { return xp_net_peer_buf; }
+
+/* Failure with an explicit kind and message (no errno involved). */
+static int64_t xp_net_fail(int64_t kind, const char* msg) {
+    snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf), "%s", msg ? msg : "network error");
+    xp_last_kind = kind;
+    return kind;
+}
+
+static int xp_net_check_port(int64_t port) {
+    return port >= 0 && port <= 65535;
+}
+
+/* Resolve host:port into a sockaddr. service is the decimal port
+ * string. ai_flags are added to the hints. Returns 0 on success
+ * (first result copied to out/outlen, family to *family) or an
+ * IoError kind: 7 for a bad port/empty host, 11 when the name
+ * does not resolve. */
+static int64_t xp_net_resolve(const char* host, int64_t port, int socktype,
+                              int ai_flags, struct sockaddr_storage* out,
+                              socklen_t* outlen, int* family) {
+    if (!xp_net_check_port(port)) { errno = EINVAL; return xp_fail(); }
+    if (!host || !*host) { errno = EINVAL; return xp_fail(); }
+    char svc[16];
+    snprintf(svc, sizeof(svc), "%lld", (long long)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = socktype;
+    hints.ai_flags = ai_flags;
+    struct addrinfo* res = NULL;
+    int gai = getaddrinfo(host, svc, &hints, &res);
+    if (gai != 0 || !res) {
+        if (res) freeaddrinfo(res);
+        return xp_net_fail(11, gai_strerror(gai));
+    }
+    memcpy(out, res->ai_addr, res->ai_addrlen);
+    *outlen = (socklen_t)res->ai_addrlen;
+    *family = res->ai_family;
+    freeaddrinfo(res);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+/* "ip:port" for a sockaddr, into buf. */
+static void xp_net_addr_str(const struct sockaddr* sa, char* buf, size_t cap) {
+    char ip[NI_MAXHOST];
+    char svc[NI_MAXSERV];
+    if (getnameinfo(sa, (socklen_t)((sa->sa_family == AF_INET6) ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in)),
+                    ip, sizeof(ip), svc, sizeof(svc),
+                    NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
+        snprintf(buf, cap, "");
+        return;
+    }
+    if (sa->sa_family == AF_INET6) snprintf(buf, cap, "[%s]:%s", ip, svc);
+    else snprintf(buf, cap, "%s:%s", ip, svc);
+}
+
+int64_t xprt_net_resolve(const char* host) {
+    struct sockaddr_storage ss; socklen_t sl; int fam;
+    int64_t st = xp_net_resolve(host, 0, SOCK_STREAM, 0, &ss, &sl, &fam);
+    if (st != 0) return st;
+    char buf[128];
+    xp_net_addr_str((const struct sockaddr*)&ss, buf, sizeof(buf));
+    /* The result slot carries just the address (strip :port / brackets). */
+    if (buf[0] == '[') {
+        char* close = strchr(buf, ']');
+        if (close) {
+            xp_result_setn(buf + 1, (size_t)(close - (buf + 1)));
+            return 0;
+        }
+    }
+    char* colon = strrchr(buf, ':');
+    if (colon) *colon = '\0';
+    xp_result_set(buf);
+    return 0;
+}
+
+int64_t xprt_net_tcp_connect(const char* host, int64_t port) {
+    if (!xp_net_check_port(port) || port == 0) { errno = EINVAL; return -xp_fail(); }
+    if (!host || !*host) { errno = EINVAL; return -xp_fail(); }
+    char svc[16];
+    snprintf(svc, sizeof(svc), "%lld", (long long)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = NULL;
+    int gai = getaddrinfo(host, svc, &hints, &res);
+    if (gai != 0 || !res) {
+        if (res) freeaddrinfo(res);
+        return -xp_net_fail(11, gai_strerror(gai));
+    }
+    int64_t out = -1;
+    int saved = 0;
+    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) { saved = errno; continue; }
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) { out = fd; break; }
+        saved = errno;
+        close(fd);
+    }
+    freeaddrinfo(res);
+    if (out < 0) { errno = saved ? saved : ECONNREFUSED; return -xp_fail(); }
+    xp_errmsg_buf[0] = '\0';
+    return out;
+}
+
+int64_t xprt_net_tcp_listen(const char* host, int64_t port) {
+    if (!xp_net_check_port(port)) { errno = EINVAL; return -xp_fail(); }
+    char svc[16];
+    snprintf(svc, sizeof(svc), "%lld", (long long)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    struct addrinfo* res = NULL;
+    int gai = getaddrinfo((host && *host) ? host : NULL, svc, &hints, &res);
+    if (gai != 0 || !res) {
+        if (res) freeaddrinfo(res);
+        return -xp_net_fail(11, gai_strerror(gai));
+    }
+    int64_t out = -1;
+    int saved = 0;
+    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) { saved = errno; continue; }
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 32) == 0) { out = fd; break; }
+        saved = errno;
+        close(fd);
+    }
+    freeaddrinfo(res);
+    if (out < 0) { errno = saved ? saved : EIO; return -xp_fail(); }
+    xp_errmsg_buf[0] = '\0';
+    return out;
+}
+
+int64_t xprt_net_accept(int64_t fd) {
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    int c = accept((int)fd, (struct sockaddr*)&ss, &sl);
+    if (c < 0) return -xp_fail();
+    xp_net_addr_str((const struct sockaddr*)&ss, xp_net_peer_buf, sizeof(xp_net_peer_buf));
+    xp_errmsg_buf[0] = '\0';
+    return c;
+}
+
+/* Shared by local_addr / peer_addr: status + "ip:port" result. */
+static int64_t xp_net_addr_of(int64_t fd, int peer) {
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    int r = peer ? getpeername((int)fd, (struct sockaddr*)&ss, &sl)
+                 : getsockname((int)fd, (struct sockaddr*)&ss, &sl);
+    if (r != 0) return xp_fail();
+    char buf[128];
+    xp_net_addr_str((const struct sockaddr*)&ss, buf, sizeof(buf));
+    xp_result_set(buf);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+int64_t xprt_net_local_addr(int64_t fd) { return xp_net_addr_of(fd, 0); }
+int64_t xprt_net_peer_addr(int64_t fd)  { return xp_net_addr_of(fd, 1); }
+
+int64_t xprt_net_local_port(int64_t fd) {
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    if (getsockname((int)fd, (struct sockaddr*)&ss, &sl) != 0) return -xp_fail();
+    int64_t p;
+    if (ss.ss_family == AF_INET6) p = ntohs(((const struct sockaddr_in6*)&ss)->sin6_port);
+    else p = ntohs(((const struct sockaddr_in*)&ss)->sin_port);
+    xp_errmsg_buf[0] = '\0';
+    return p;
+}
+
+int64_t xprt_net_send(int64_t fd, const char* data) {
+    if (!data) data = "";
+    size_t n = strlen(data);
+    if (n == 0) return 0;
+    ssize_t w = send((int)fd, data, n, MSG_NOSIGNAL);
+    if (w < 0) return -xp_fail();
+    xp_errmsg_buf[0] = '\0';
+    return (int64_t)w;
+}
+
+/* > 0: bytes received (also in the result slot). 0: orderly EOF
+ * (TCP peer closed its side). < 0: -kind. */
+int64_t xprt_net_recv(int64_t fd, int64_t max) {
+    if (max <= 0 || max > (64 << 20)) { errno = EINVAL; return -xp_fail(); }
+    char* buf = (char*)malloc((size_t)max);
+    if (!buf) { errno = ENOMEM; return -xp_fail(); }
+    ssize_t r = recv((int)fd, buf, (size_t)max, 0);
+    if (r < 0) { int e = errno; free(buf); errno = e; return -xp_fail(); }
+    if (r == 0) { free(buf); xp_errmsg_buf[0] = '\0'; return 0; }
+    xp_result_setn(buf, (size_t)r);
+    free(buf);
+    xp_errmsg_buf[0] = '\0';
+    return (int64_t)r;
+}
+
+int64_t xprt_net_close(int64_t fd) {
+    if (close((int)fd) != 0) return xp_fail();
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+int64_t xprt_net_set_timeouts(int64_t fd, int64_t recv_ms, int64_t send_ms) {
+    if (recv_ms < 0 || send_ms < 0) { errno = EINVAL; return xp_fail(); }
+    struct timeval rv, sv;
+    rv.tv_sec = (time_t)(recv_ms / 1000); rv.tv_usec = (suseconds_t)((recv_ms % 1000) * 1000);
+    sv.tv_sec = (time_t)(send_ms / 1000); sv.tv_usec = (suseconds_t)((send_ms % 1000) * 1000);
+    if (setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &rv, sizeof(rv)) != 0) return xp_fail();
+    if (setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &sv, sizeof(sv)) != 0) return xp_fail();
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+int64_t xprt_net_udp_socket(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -xp_fail();
+    xp_errmsg_buf[0] = '\0';
+    return fd;
+}
+
+int64_t xprt_net_udp_bind(const char* host, int64_t port) {
+    if (!xp_net_check_port(port)) { errno = EINVAL; return -xp_fail(); }
+    struct sockaddr_storage ss; socklen_t sl; int fam;
+    const char* h = (host && *host) ? host : "0.0.0.0";
+    int64_t st = xp_net_resolve(h, port, SOCK_DGRAM, 0, &ss, &sl, &fam);
+    if (st != 0) return -(int64_t)st;
+    int fd = socket(fam, SOCK_DGRAM, 0);
+    if (fd < 0) return -xp_fail();
+    if (bind(fd, (const struct sockaddr*)&ss, sl) != 0) {
+        int e = errno; close(fd); errno = e; return -xp_fail();
+    }
+    xp_errmsg_buf[0] = '\0';
+    return fd;
+}
+
+int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const char* data) {
+    struct sockaddr_storage ss; socklen_t sl; int fam;
+    int64_t st = xp_net_resolve(host, port, SOCK_DGRAM, 0, &ss, &sl, &fam);
+    if (st != 0) return -(int64_t)st;
+    if (!data) data = "";
+    /* Implemented as connect + send + disconnect, NOT sendto:
+     * some sandboxed network stacks (including the one this
+     * runtime's own test environment runs in) reject an
+     * unconnected sendto() with EPERM while accepting the
+     * identical datagram via a connected socket. The observable
+     * semantics are sendto's: the datagram goes to the named
+     * destination, the local binding is unchanged (an unbound
+     * socket gets the same ephemeral port either way), and the
+     * socket is disconnected again before returning, so a later
+     * recv_from still accepts any sender. */
+    if (connect((int)fd, (const struct sockaddr*)&ss, sl) != 0) return -xp_fail();
+    /* The local binding as connected (an unbound socket has its
+     * ephemeral port by now). Some netstacks DROP the local
+     * binding when a UDP socket is disconnected (observed in this
+     * runtime's sandbox: getsockname reports port 0 afterwards,
+     * and replies to the ephemeral port are lost); others keep
+     * it. After disconnecting, restore the binding if it went
+     * away, so the socket is exactly as usable as before. */
+    struct sockaddr_storage local;
+    socklen_t llen = sizeof(local);
+    int have_local = getsockname((int)fd, (struct sockaddr*)&local, &llen) == 0;
+    ssize_t w = send((int)fd, data, strlen(data), MSG_NOSIGNAL);
+    int saved = errno;
+    struct sockaddr unspec;
+    memset(&unspec, 0, sizeof(unspec));
+    unspec.sa_family = AF_UNSPEC;
+    (void)connect((int)fd, &unspec, (socklen_t)sizeof(unspec));
+    if (w < 0) { errno = saved; return -xp_fail(); }
+    if (have_local) {
+        struct sockaddr_storage now;
+        socklen_t nlen = sizeof(now);
+        uint16_t want = (local.ss_family == AF_INET6)
+            ? ((const struct sockaddr_in6*)&local)->sin6_port
+            : ((const struct sockaddr_in*)&local)->sin_port;
+        uint16_t have = 0;
+        if (getsockname((int)fd, (struct sockaddr*)&now, &nlen) == 0)
+            have = (now.ss_family == AF_INET6)
+                ? ((const struct sockaddr_in6*)&now)->sin6_port
+                : ((const struct sockaddr_in*)&now)->sin_port;
+        if (want != 0 && have != want) {
+            if (bind((int)fd, (const struct sockaddr*)&local, llen) != 0)
+                return -xp_fail();
+        }
+    }
+    xp_errmsg_buf[0] = '\0';
+    return (int64_t)w;
+}
+
+/* >= 0: datagram bytes received (data in the result slot, sender
+ * "ip:port" in the peer slot). < 0: -kind. A zero-length datagram
+ * is a legal 0 here — UDP has no EOF. */
+int64_t xprt_net_udp_recv_from(int64_t fd, int64_t max) {
+    if (max <= 0 || max > (64 << 20)) { errno = EINVAL; return -xp_fail(); }
+    char* buf = (char*)malloc((size_t)max);
+    if (!buf) { errno = ENOMEM; return -xp_fail(); }
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    ssize_t r = recvfrom((int)fd, buf, (size_t)max, 0, (struct sockaddr*)&ss, &sl);
+    if (r < 0) { int e = errno; free(buf); errno = e; return -xp_fail(); }
+    xp_result_setn(buf, (size_t)r);
+    free(buf);
+    xp_net_addr_str((const struct sockaddr*)&ss, xp_net_peer_buf, sizeof(xp_net_peer_buf));
+    xp_errmsg_buf[0] = '\0';
+    return (int64_t)r;
+}
+
+#else  /* _WIN32: sockets are not wired up; fail honestly. */
+const char* xprt_net_last_peer(void) { return ""; }
+static int64_t xp_net_unsupported(void) { errno = ENOSYS; return xp_fail(); }
+int64_t xprt_net_resolve(const char* host) { (void)host; return xp_net_unsupported(); }
+int64_t xprt_net_tcp_connect(const char* host, int64_t port) { (void)host; (void)port; return -xp_net_unsupported(); }
+int64_t xprt_net_tcp_listen(const char* host, int64_t port) { (void)host; (void)port; return -xp_net_unsupported(); }
+int64_t xprt_net_accept(int64_t fd) { (void)fd; return -xp_net_unsupported(); }
+int64_t xprt_net_local_port(int64_t fd) { (void)fd; return -xp_net_unsupported(); }
+int64_t xprt_net_local_addr(int64_t fd) { (void)fd; return xp_net_unsupported(); }
+int64_t xprt_net_peer_addr(int64_t fd) { (void)fd; return xp_net_unsupported(); }
+int64_t xprt_net_send(int64_t fd, const char* data) { (void)fd; (void)data; return -xp_net_unsupported(); }
+int64_t xprt_net_recv(int64_t fd, int64_t max) { (void)fd; (void)max; return -xp_net_unsupported(); }
+int64_t xprt_net_close(int64_t fd) { (void)fd; return xp_net_unsupported(); }
+int64_t xprt_net_set_timeouts(int64_t fd, int64_t r, int64_t s) { (void)fd; (void)r; (void)s; return xp_net_unsupported(); }
+int64_t xprt_net_udp_socket(void) { return -xp_net_unsupported(); }
+int64_t xprt_net_udp_bind(const char* host, int64_t port) { (void)host; (void)port; return -xp_net_unsupported(); }
+int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const char* data) { (void)fd; (void)host; (void)port; (void)data; return -xp_net_unsupported(); }
+int64_t xprt_net_udp_recv_from(int64_t fd, int64_t max) { (void)fd; (void)max; return -xp_net_unsupported(); }
+#endif

@@ -1,0 +1,39 @@
+// `ref` / `mut_ref` parameters whose inner type is a forge: the callee must
+// alias the caller's struct, not a copy of it. LLVM used to take the struct
+// by value, so rng_next printed the first splitmix64 value three times and
+// the caller's state stayed 42. Expected values are the Python splitmix64
+// sequence for seed 42, plus hand-computed read/early-return cases; all
+// three backends must agree.
+forge Rng { state: u64 }
+pulse rng_next(r: mut_ref Rng) -> u64 {
+    r.state = r.state + 11400714819323198485u64
+    shadow z = r.state
+    z = (z ^ (z >> 30u64)) * 13787848793156543929u64
+    z = (z ^ (z >> 27u64)) * 10723151780598845931u64
+    return z ^ (z >> 31u64)
+}
+pulse read_state(r: ref Rng) -> u64 {
+    return r.state * 2u64
+}
+pulse bump(r: mut_ref Rng, flag: bool) -> u64 {
+    r.state = r.state + 100u64
+    if flag { return r.state }
+    r.state = r.state + 1000u64
+    return r.state
+}
+pulse main() {
+    atom r: Rng = spawn Rng { state: 42u64 }
+    beam rng_next(r)
+    beam rng_next(r)
+    beam rng_next(r)
+    beam r.state
+    beam read_state(r)
+    atom s: Rng = spawn Rng { state: 42u64 }
+    beam read_state(s)
+    beam s.state
+    atom t: Rng = spawn Rng { state: 5u64 }
+    beam bump(t, true)
+    beam t.state
+    beam bump(t, false)
+    beam t.state
+}

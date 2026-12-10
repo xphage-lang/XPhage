@@ -1,0 +1,6 @@
+mapforge 1 2 len 1
+blue
+set true false true len 2 has true
+setforge true false len 1 has true
+mapkey len 2 val 2
+keys 2

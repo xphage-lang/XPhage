@@ -1,0 +1,23 @@
+# Keep the build context to sources only.
+.git
+.github
+build
+build_llvm
+dist
+a.out
+a.out.o
+a.out_gen.cpp
+a.out_xil_gen.cpp
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*_gen.cpp
+*.xpir
+*.ast
+.DS_Store
+.vscode
+.idea
+__pycache__

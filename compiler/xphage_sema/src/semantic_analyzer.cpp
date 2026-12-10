@@ -15,90 +15,36 @@ SemanticAnalyzer::SemanticAnalyzer(const std::string& source_text)
 }
 
 // ── Builtin seeding ──────────────────────────────────────────────
-// Mirrors the function name lists the transpiler's runtime blocks
-// provide (see transpiler.cpp's math_runtime_names() /
-// string_runtime_names() / io_runtime_names() /
-// collections_runtime_names()) plus core_ops.cpp's always-available
-// helpers. Kept as a static literal list here rather than sharing a
-// single source of truth across two compiler modules, since
-// xphage_sema doesn't currently depend on xphage_codegen_transpiler
-// (and shouldn't start to, to keep the pass ordering clean — sema
-// runs before any backend is even chosen). If the transpiler's
-// runtime function set changes, this list needs a matching update;
-// it intentionally only includes the names, not their full
-// signatures, since arity checking against a stdlib function uses
-// the same general call-checking logic as a user function once the
-// symbol is registered.
+// Only core_ops.cpp's always-available helpers are seeded here now.
+// Every stdlib module (string, math, io, os, and — since the typed
+// collections rewrite — collections too) is written in XPhage, so
+// its names are declared by the module's own source after the
+// matching `~link`, and calls without the link fail analysis here
+// instead of passing and dying at link time.
 void SemanticAnalyzer::seed_builtins() {
-    static const char* math_names[] = {
-        "sqrt", "cbrt", "pow", "exp", "exp2", "log", "log2", "log10",
-        "abs", "sign", "floor", "ceil", "round", "trunc", "fract",
-        "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
-        "sinh", "cosh", "tanh", "to_rad", "to_deg",
-        "min", "max", "clamp", "minf", "maxf", "clampf", "gcd", "lcm",
-        "lerp", "lerp_clamp", "smoothstep", "smootherstep", "map_range",
-        "bezier3", "bezier4",
-        "rand", "rand_int", "rand_float", "rand_bool", "rand_gaussian", "rand_seed",
-        "bit_count", "bit_leading_zeros", "bit_trailing_zeros",
-        "is_power_of_two", "next_power_of_two",
-        // not yet implemented but signature-declared by math.xh —
-        // still registered so calling them is a link error, not an
-        // unknown-identifier sema error (the distinction matters:
-        // "this exists but isn't implemented yet" vs "this was
-        // never a real function" are different problems)
-        "vec2_add", "vec2_sub", "vec2_mul", "vec2_dot", "vec2_length",
-        "vec3_add", "vec3_sub", "vec3_cross", "mean", "median", "stddev", "variance",
-    };
-    static const char* string_names[] = {
-        "str_contains", "str_find", "str_find_last", "str_count",
-        "str_starts_with", "str_ends_with", "str_is_empty", "str_is_blank",
-        "str_upper", "str_lower", "str_title", "str_trim", "str_trim_left",
-        "str_trim_right", "str_trim_chars", "str_reverse", "str_repeat",
-        "str_slice", "str_left", "str_right", "str_char_at", "str_len",
-        "str_split", "str_split_lines", "str_split_words", "str_join",
-        "str_replace", "str_replace_first", "str_remove",
-        "str_pad_left", "str_pad_right", "str_center",
-        "str_to_int", "str_to_float", "str_to_bool", "int_to_str",
-        "float_to_str", "bool_to_str", "str_to_hex", "hex_to_str",
-        "str_matches", "str_regex_find", "str_regex_find_all",
-        "str_regex_replace", "str_regex_split",
-        "str_format_int", "str_format_float", "str_format_hex", "str_format_bin",
-        "str_char_count", "str_is_ascii", "str_is_utf8",
-    };
-    static const char* io_names[] = {
-        "io_read", "io_write", "io_append", "io_exists", "io_delete",
-        "io_mkdir", "io_mkdir_all", "io_copy", "io_move", "io_size",
-        "io_list_dir", "io_is_dir", "io_is_file",
-        "print", "println", "eprint", "eprintln", "input",
-        "path_join", "path_join3", "path_basename", "path_dirname",
-        "path_extension", "path_stem", "path_absolute", "path_normalize",
-        "env_get", "env_set", "env_has",
-        "io_read_lines", "io_read_bytes", "io_write_bytes",
-        "io_temp_file", "io_temp_dir",
-    };
-    static const char* collections_names[] = {
-        "vec_new", "vec_push", "vec_get", "vec_set", "vec_size", "vec_len",
-        "vec_is_empty", "vec_first", "vec_last", "vec_remove", "vec_remove_item",
-        "vec_insert", "vec_contains", "vec_index_of", "vec_reverse", "vec_sort",
-        "vec_unique", "vec_slice", "vec_concat", "vec_join", "vec_zip",
-        "vec_enumerate", "vec_sum", "vec_min", "vec_max", "vec_avg", "vec_from_str",
-        "map_new", "map_set", "map_get", "map_get_or", "map_has", "map_remove",
-        "map_keys", "map_values", "map_size", "map_is_empty", "map_merge", "map_from_pairs",
-        "set_new", "set_add", "set_remove", "set_contains", "set_size",
-        "set_union", "set_intersect", "set_diff", "set_to_vec", "set_from_vec",
-        "queue_new", "queue_push", "queue_pop", "queue_peek", "queue_size", "queue_is_empty",
-        "stack_new", "stack_push", "stack_pop", "stack_peek", "stack_size", "stack_is_empty",
-        "range", "range_step", "range_float",
-        "zip", "enumerate", "take", "drop", "chunk",
-        "vec_map", "vec_filter", "vec_reduce", "vec_each", "vec_sort_by",
-        "option_map", "result_map", "flatten", "partition", "take_while", "drop_while",
-    };
+    // (The math module is written in XPhage now too -- libm via
+    // extern "C", the rest ordinary XPhage -- so its names are declared by
+    // the module's own source after `~link "math"`, exactly like string's.
+    // Seeding them here as well made a call with no `~link` pass analysis
+    // and fail later at link time.)
+    // (The string module is written in XPhage now, so its names are declared by
+    // the module's own source after `~link "string"`; seeding them here as well
+    // made a call with no `~link` pass analysis and fail later at link time.)
+    // (The io module is written in XPhage now too -- library/io/io.xh
+    // over extern "C" primitives in xprt, os likewise -- so their names
+    // are declared by the modules' own source after ~link, exactly like
+    // string/math. Seeding them here as well made a call with no ~link
+    // pass analysis and fail later at link time.)
+    // (The collections module is written in XPhage now too --
+    // library/collections/collections.xh, generic helpers over the
+    // builtin Vec/Map/Set types. The Phase-1-5 string-handle names
+    // that used to be seeded here (vec_push, map_new, queue_push,
+    // zip, enumerate, ...) are declared nowhere any more: calling one
+    // is an ordinary undeclared-identifier analyzer error, with or
+    // without ~link "collections".)
     static const char* core_names[] = {
         // Always available — core_ops.cpp / runtime.hpp, no ~link required
         "panic",
-        "str_trim", "str_upper", "str_lower", "str_len", "str_replace",
-        "str_contains", "str_starts_with", "str_ends_with",
-        "str_to_int", "str_to_float", "int_to_str", "float_to_str",
     };
 
     auto seed_all = [&](const char* const* names, size_t count) {
@@ -111,11 +57,24 @@ void SemanticAnalyzer::seed_builtins() {
             symtab_.declare(sym);
         }
     };
-    seed_all(math_names, sizeof(math_names)/sizeof(math_names[0]));
-    seed_all(string_names, sizeof(string_names)/sizeof(string_names[0]));
-    seed_all(io_names, sizeof(io_names)/sizeof(io_names[0]));
-    seed_all(collections_names, sizeof(collections_names)/sizeof(collections_names[0]));
     seed_all(core_names, sizeof(core_names)/sizeof(core_names[0]));
+}
+
+// The concrete type of a literal initializer, or "" for anything else.
+// A literal's type is not a guess, so an un-annotated declaration
+// (`atom s = "abc"`) can be given the real type instead of "auto" —
+// downstream checks that key off a known type (e.g. the IndexExpr
+// receiver check, XP2059) otherwise never see it.
+static std::string literal_type_of(const ASTNode& e) {
+    switch (e.kind) {
+        case NodeKind::StringLit:
+        case NodeKind::FStringLit: return "str";
+        case NodeKind::IntLit:     return "int";
+        case NodeKind::FloatLit:   return "float";
+        case NodeKind::BoolLit:    return "bool";
+        case NodeKind::CharLit:    return "char";
+        default:                   return "";
+    }
 }
 
 // ── Diagnostic helpers ────────────────────────────────────────────
@@ -414,6 +373,9 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
             } else if (!n->children.empty() && n->children[0] &&
                        n->children[0]->kind == NodeKind::SpawnExpr) {
                 sym.type = n->children[0]->value;
+            } else if (!n->children.empty() && n->children[0] &&
+                       !literal_type_of(*n->children[0]).empty()) {
+                sym.type = literal_type_of(*n->children[0]);
             } else {
                 sym.type = "auto";
             }
@@ -1098,6 +1060,9 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                     } else if (!stmt->children.empty() && stmt->children[0] &&
                                stmt->children[0]->kind == NodeKind::SpawnExpr) {
                         sym.type = stmt->children[0]->value;
+                    } else if (!stmt->children.empty() && stmt->children[0] &&
+                               !literal_type_of(*stmt->children[0]).empty()) {
+                        sym.type = literal_type_of(*stmt->children[0]);
                     } else {
                         sym.type = "auto";
                     }
@@ -1152,6 +1117,20 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                     check_block(stmt->children[i]);
                 else
                     check_stmt(stmt->children[i]);
+            }
+            break;
+        }
+
+        // `else { ... }`: its only child is the body block. It had no case of its
+        // own, so it fell into the default handler, which walks children as
+        // EXPRESSIONS: a declaration inside an else block was never registered
+        // (`shadow n = 0` then `n += 1` on the next line failed with "cannot find
+        // value `n`"), and an undefined name used there was never reported.
+        case NodeKind::ElseStmt: {
+            for (auto& c : stmt->children) {
+                if (!c) continue;
+                if (c->kind == NodeKind::Block) check_block(c);
+                else                            check_stmt(c);
             }
             break;
         }
@@ -1360,8 +1339,28 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr) {
             return expr->value.empty() ? "auto" : expr->value;
         }
 
+        case NodeKind::IndexExpr: {
+            // `v[i]` is supported only on Vec (it is exactly v.get(i),
+            // bounds-checked identically on every backend). On any
+            // other known receiver type it is a hard error here, in
+            // the one place all backends share — previously each
+            // backend improvised: the AST transpiler emitted an
+            // unchecked C++ [], LLVM silently evaluated the whole
+            // expression to 0 (even in range), and XIL failed to
+            // compile it. An unknown ("auto") receiver type is left
+            // alone; the backends hard-error on a non-Vec receiver
+            // they can identify.
+            std::string rt;
+            if (!expr->children.empty() && expr->children[0]) rt = check_expr(expr->children[0]);
+            if (expr->children.size() >= 2 && expr->children[1]) check_expr(expr->children[1]);
+            if (!rt.empty() && rt != "auto" && rt.compare(0, 4, "Vec<") != 0)
+                error("XP2059", expr->span,
+                      "[] indexing is only supported on Vec (use .get(i)); "
+                      "for str use byte_at/char_at/slice — receiver has type '" + rt + "'");
+            return "auto";
+        }
+
         case NodeKind::UnaryOp:
-        case NodeKind::IndexExpr:
         case NodeKind::MemberExpr:
         case NodeKind::CastExpr:
         case NodeKind::RangeExpr:

@@ -54,7 +54,8 @@ bool is_uint(const std::string& t) { return t == "u8" || t == "u16" || t == "u32
 bool is_strict_int(const std::string& t) { return is_sint(t) || is_uint(t); }
 bool is_int(const std::string& t)   { return is_strict_int(t) || t == "int"; }
 bool is_fl(const std::string& t)    { return t == "f32" || t == "float"; }
-bool is_strict(const std::string& t){ return is_strict_int(t) || t == "f32"; }
+bool is_char(const std::string& t)  { return t == "char"; }
+bool is_strict(const std::string& t){ return is_strict_int(t) || t == "f32" || t == "char"; }
 bool is_numeric(const std::string& t){ return is_int(t) || is_fl(t); }
 
 int bits_of(const std::string& t) {
@@ -187,7 +188,8 @@ private:
     void compat(const std::string& expected, const std::string& actual, const ASTNode& at,
                 const char* what) {
         if (expected.empty() || actual.empty() || expected == actual) return;
-        if (!(is_numeric(expected) && is_numeric(actual))) return;     // not this pass's business
+        auto kind = [](const std::string& t) { return is_numeric(t) || is_char(t); };
+        if (!(kind(expected) && kind(actual))) return;                  // not this pass's business
         if (is_strict(expected) || is_strict(actual)) mismatch(at, expected, actual, what);
     }
 
@@ -313,6 +315,7 @@ private:
             case NodeKind::IntLit:   return lit_int(e, expect, false);
             case NodeKind::FloatLit: return lit_float(e, expect);
             case NodeKind::BoolLit:  return "bool";
+            case NodeKind::CharLit:  return "char";
             case NodeKind::StringLit: return "str";
             case NodeKind::FStringLit:
                 for (auto& c : e->children) ty(c, "");
@@ -329,6 +332,13 @@ private:
                 if (!from.empty()) e->attrs["from"] = from;   // backends pick sign/zero-extend, f2i from it
                 std::string t = canon(e->extra);
                 e->extra = t;
+                if (!from.empty() && t == "char" && !(is_int(from) || is_char(from)))
+                    error("XP2056", *e, "cannot cast `" + from + "` to `char`",
+                          "only integers cast to `char` (an invalid Unicode scalar value becomes U+FFFD)");
+                if (!from.empty() && is_char(from) && !is_int(t) && !is_char(t) && !t.empty() &&
+                    (is_fl(t) || t == "bool" || t == "str"))
+                    error("XP2056", *e, "cannot cast `char` to `" + t + "`",
+                          "cast to an integer type: `cast(c, u32)`");
                 annotate(e, t);
                 return t;
             }
@@ -446,6 +456,9 @@ private:
                       "negate a signed type, or use `cast(0, " + t + ")` arithmetic explicitly");
             if (op == "~" && is_fl(t))
                 error("XP2053", *e, "bitwise `~` is not defined for the float type `" + t + "`");
+            if (is_char(t) && (op == "-" || op == "~"))
+                error("XP2055", *e, "`" + op + "` is not defined for `char`",
+                      "convert with `cast(c, u32)` to compute on the code point");
             annotate(e, t);
             return t;
         }
@@ -483,7 +496,11 @@ private:
         else if (!fl && fr) { tl = ty(l, hint); tr = ty(r, is_numeric(tl) ? tl : hint); }
         else                { tl = ty(l, hint); tr = ty(r, hint); }
 
-        compat(tl, tr, *r, cmp ? "comparison" : "operands");
+        if ((is_char(tl) || is_char(tr)) && !cmp)
+            error("XP2055", *e, "operator `" + op + "` is not defined for `char`",
+                  "convert with `cast(c, u32)` to compute on the code point, and `cast(n, char)` back");
+        else
+            compat(tl, tr, *r, cmp ? "comparison" : "operands");
         if (bitw && (is_fl(tl) || is_fl(tr)))
             error("XP2053", *e, "bitwise `" + op + "` is not defined for floats");
 
@@ -601,6 +618,7 @@ private:
             if (it != fns_.end()) sig = &it->second;
         } else if (callee->kind == NodeKind::MemberExpr && !callee->children.empty()) {
             recv_t = ty(callee->children[0], "");
+            if (recv_t == "str") return str_method(e, callee);
             auto it = methods_.find(bare_name(recv_t) + "::" + callee->value);
             if (it != methods_.end()) sig = &it->second;
             else if (builtin_method(recv_t, callee->value, builtin)) sig = &builtin;
@@ -615,6 +633,47 @@ private:
         std::string ret = sig ? sig->ret : "";
         annotate(e, ret);
         return ret;
+    }
+
+    // `str` has a small fixed set of byte/char primitives (UTF-8 text); everything
+    // richer is library code written on top of them. Each is rewritten here into a
+    // call of the intrinsic `xp_str_<name>(s, args...)` that every backend provides.
+    //   len() -> int                    byte length
+    //   byte_at(i) -> u8                the byte at index i
+    //   char_at(i) -> char              the UTF-8 sequence starting at byte i, decoded
+    //                                   (a bad sequence decodes to U+FFFD)
+    //   char_len_at(i) -> int           how many bytes that sequence occupies (1..4)
+    //   slice(a, b) -> str              bytes [a, b)
+    // Out-of-range indices panic.
+    std::string str_method(const ASTNodePtr& e, const ASTNodePtr& callee) {
+        struct M { const char* name; size_t arity; const char* ret; };
+        static const M kMethods[] = {
+            {"len", 0, "int"}, {"byte_at", 1, "u8"}, {"char_at", 1, "char"},
+            {"char_len_at", 1, "int"}, {"slice", 2, "str"}};
+        const M* m = nullptr;
+        for (auto& k : kMethods) if (callee->value == k.name) m = &k;
+        for (size_t i = 1; i < e->children.size(); i++) ty(e->children[i], "");
+        if (!m) {
+            error("XP2057", *callee, "`str` has no method `" + callee->value + "`",
+                  "available: len, byte_at, char_at, char_len_at, slice (richer string "
+                  "operations are library functions built on these)");
+            return "";
+        }
+        if (e->children.size() - 1 != m->arity) {
+            error("XP2058", *callee, "`str." + callee->value + "` takes " + std::to_string(m->arity) +
+                                       " argument(s), found " + std::to_string(e->children.size() - 1));
+            return m->ret;
+        }
+        ASTNodePtr recv = callee->children[0];
+        auto id = std::make_shared<ASTNode>(NodeKind::Identifier, "xp_str_" + callee->value, callee->span.line);
+        id->span = callee->span;
+        std::vector<ASTNodePtr> nc;
+        nc.push_back(id);
+        nc.push_back(recv);
+        for (size_t i = 1; i < e->children.size(); i++) nc.push_back(e->children[i]);
+        e->children = std::move(nc);
+        annotate(e, m->ret);
+        return m->ret;
     }
 
     // Vec / Map / Set methods the backends implement natively. An empty

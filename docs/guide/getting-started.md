@@ -1,145 +1,103 @@
-# Getting Started with X-Phage v3.5.0
+# Getting Started with X-Phage
 
-## Installation
+Status: pre-v0.1.0 development. There is **no installer** (no one-line
+install, no Docker image, no package manager yet) — you build the compiler
+from source. Anything claiming otherwise in older versions of this guide
+was wrong.
 
-### One-line install (all platforms)
+## Building the compiler
 
-```bash
-curl -sL https://raw.githubusercontent.com/AeonCoreX-Lab/X-Phage/main/scripts/install.sh | bash
-```
-
-Supported: **Linux x64/ARM64 · macOS Universal · Windows x64/ARM64 · Android (Termux)**
-
-### Verify installation
+Requirements: `g++` (C++17), `make`; LLVM 18 development files only if you
+want the LLVM backend.
 
 ```bash
-xphage --version
-# XPM v3.5.0 (X-Phage Package Manager)
+# Transpiler-only build -> build/std/xphage
+make
+
+# Runtime archive (needed by the LLVM backend / libxprt-linked programs)
+make xprt
+
+# Build with the LLVM backend -> build/llvm/xphage
+# LLVM_ROOT = directory containing include/llvm-18 and lib/llvm-18
+# (e.g. the `usr` dir of an extracted llvm-18-dev package)
+make LLVM=1 LLVM_ROOT=<dir> -j2
 ```
 
----
+Check it works:
+
+```bash
+./build/llvm/xphage --libs    # lists the standard library modules
+make check                    # golden suite, transpiler backend
+make check BACKEND=llvm       # golden suite, LLVM backend (172 checks)
+```
 
 ## Your first program
 
-Create `hello.xp0`:
+Create `hello.xp`:
 
-```xp0
-~link io/console
-
-pulse main {
-    log_info("Hello, X-Phage!")
-    beam "Version 3.5.0 is live."
+```xphage
+pulse factorial(n: int) -> int {
+    if n <= 1 { return 1 }
+    return n * factorial(n - 1)
+}
+pulse main() {
+    atom name: str = "World"
+    beam f"Hello, {name}!"
+    beam f"10! = {factorial(10)}"
 }
 ```
 
-Run it:
+Run it from a directory containing `library/` and `xprt/` (copy them from
+the compiler tree), or set `XPHAGE_HOME` to the tree:
 
 ```bash
-xphage run hello.xp0
+XPHAGE_HOME=/path/to/X-Phage ./build/llvm/xphage hello.xp
 ```
 
-Compile to native binary:
-
-```bash
-xphage build hello.xp0
-./output_app
-```
-
----
-
-## Project setup
-
-```bash
-mkdir my-project && cd my-project
-xphage init
-```
-
-This creates:
+Output:
 
 ```
-my-project/
-├── src/main.xp0
-└── xphage.pkg
+Hello, World!
+10! = 3628800
 ```
 
-Edit `xphage.pkg`:
-
-```toml
-[package]
-name    = "my-project"
-version = "0.1.0"
-author  = "Your Name"
-
-[dependencies]
-net-http = "latest"
-```
-
-Install dependencies:
-
-```bash
-xphage install net-http
-xphage lock
-```
-
----
+Choose a backend with `--backend=transpiler|llvm|xil` (all three run the
+same program with the same output). Compile to a standalone binary with
+`xphage build hello.xp` (writes `./a.out`).
 
 ## Using the standard library
 
-```xp0
-~link net/http
-~link data/json
-~link io/console
+Import a module with `~link "<name>"` — the only import form. Working
+modules (implemented in XPhage, all backends): `core`, `string`, `math`,
+`io`, `os`, `collections`. Declared-only stubs (signatures exist, calling
+them does not work yet): `net`, `crypt`, `ai`, `solver`.
 
-pulse main {
-    log_info("Fetching data...")
-    atom res = http_get("https://api.github.com")
+```xphage
+~link "string"
+~link "io"
 
-    log_info("Status: " + res.status)
-    beam res.body
+pulse main() {
+    atom shout = str_upper(str_trim("  hello  "))
+    beam shout
+    probe io_write("out.txt", shout) {
+        diverge Result.Ok(n) -> beam f"wrote {n} bytes"
+        diverge Result.Err(e) -> beam f"err {e.kind}: {e.message}"
+    }
 }
 ```
 
----
+Full module status and conventions: `library/README.md`. Language
+details: `docs/manual.md` and `docs/reference/language.md`; sized numeric
+types and `char`: `docs/NUMERIC_TYPES.md`.
 
-## Neural interface (BCI)
+## What does not exist yet
 
-```xp0
-~link neural/bci
+- **XPM** (package manager), **Spore** (registry), **xforge** (toolchain
+  manager): designed, not built. There are no `xphage init` /
+  `xphage install` commands and no dependency downloads.
+- **Closures/function values** (so no `map`/`filter`-style helpers),
+  **command-line argument access**, **networking** (`net` is a stub).
+- A project file convention beyond the source files themselves
+  (`xphage.pkg` in this tree describes the compiler package only).
 
-pulse main {
-    bci_connect("openbci", "/dev/ttyUSB0")
-    bci_stream_start()
-    chronos "3000"
-    bci_stream_stop()
-    bci_save_csv("eeg.csv")
-    bci_disconnect()
-}
-```
-
----
-
-## Building from source
-
-```bash
-git clone https://github.com/AeonCoreX-Lab/X-Phage
-cd X-Phage
-bash scripts/build.sh
-```
-
-Optional environment variables:
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `BUILD_TYPE` | `Release` | `Debug` / `Release` / `RelWithDebInfo` |
-| `ENABLE_LLVM` | `ON` | Use LLVM backend |
-| `RUN_TESTS` | `0` | Run test suite after build |
-| `JOBS` | `nproc` | Parallel compile jobs |
-
----
-
-## Docker
-
-```bash
-docker pull aeoncorex/xphage:latest
-docker run --rm -v $(pwd):/workspace aeoncorex/xphage run /workspace/hello.xp0
-```
+These are planned for or before v0.1.0, the first stable release.

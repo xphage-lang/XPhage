@@ -1,0 +1,66 @@
+~link "json"
+
+// Direct Vec<Json> / Map<str, Json> navigation: the natural
+// representation. Build a tree with the container constructors,
+// store Json values inside Vec<Json> and Map<str, Json> variables,
+// and navigate the parsed tree level by level.
+pulse len_of(v: ref Json) -> int {
+    atom l = json_len(v)
+    probe l {
+        diverge Option.Some(n) -> { return n }
+        diverge Option.None -> { return -1 }
+    }
+    return -1
+}
+
+pulse main() {
+    atom items: Vec<Json> = spawn Vec<Json> { }
+    items.push(json_number(1.0))
+    items.push(json_string("two"))
+    items.push(json_bool(true))
+    atom arr = json_array(items)
+    beam f"arr {json_stringify(arr)} len {len_of(arr)}"
+    // Mutating the source Vec afterwards must not change the Json.
+    items.push(json_null())
+    beam f"arr still {json_stringify(arr)}"
+    atom fields: Map<str, Json> = spawn Map<str, Json> { }
+    fields.set("name", json_string("Ada"))
+    fields.set("tags", arr)
+    atom obj = json_object(fields)
+    beam f"obj {json_stringify(obj)}"
+    // Navigate a parsed tree directly: object -> array -> element.
+    atom r = json_parse("{\"users\": [{\"id\": 1}, {\"id\": 2}], \"n\": 2}")
+    probe r {
+        diverge Result.Ok(doc) -> {
+            atom users = json_get(doc, "users")
+            probe users {
+                diverge Option.Some(us) -> {
+                    atom second = json_at(us, 1)
+                    probe second {
+                        diverge Option.Some(u2) -> {
+                            atom id = json_get(u2, "id")
+                            probe id {
+                                diverge Option.Some(idv) -> { beam f"id {json_stringify(idv)}" }
+                                diverge Option.None -> { beam "id none" }
+                            }
+                        }
+                        diverge Option.None -> { beam "u2 none" }
+                    }
+                }
+                diverge Option.None -> { beam "users none" }
+            }
+        }
+        diverge Result.Err(e) -> { beam f"err @{e.position} {e.message}" }
+    }
+    // Round-trip a hand-built nested tree through stringify/parse.
+    atom inner: Vec<Json> = spawn Vec<Json> { }
+    inner.push(arr)
+    inner.push(obj)
+    atom root = json_array(inner)
+    atom text = json_stringify(root)
+    atom back = json_parse(text)
+    probe back {
+        diverge Result.Ok(bv) -> { beam f"rt {json_equal(root, bv)} {text == json_stringify(bv)}" }
+        diverge Result.Err(e) -> { beam "rt err" }
+    }
+}

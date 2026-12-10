@@ -1,5 +1,5 @@
 // ============================================================
-// X-Phage Parser Tests v4.0.0
+// X-Phage Parser Tests
 // ============================================================
 #include "xphage/ast.hpp"
 #include "lexer.hpp"

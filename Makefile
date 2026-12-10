@@ -3,17 +3,37 @@
 #
 #   make                       transpiler-only compiler  -> build/std/xphage
 #   make LLVM=1 LLVM_ROOT=DIR  + native LLVM backend     -> build/llvm/xphage
+#   make LLVM=1 LLVM_VERSION=23 LLVM_ROOT=DIR
+#                              same, against LLVM 23 (default 18;
+#                              backend verified on 18.1.3 + 23.1.7,
+#                              version guards cover LLVM 16-23)
 #   make xprt                  runtime archive           -> xprt/libxprt.a
 #   make check                 golden suite (default backend)
 #   make check BACKEND=xil     golden suite (xil | llvm | transpiler)
+#   make test                  golden suite, all built backends,
+#                              sequentially (transpiler + xil, plus
+#                              llvm when build/llvm/xphage exists)
+#   make install               stage the release tree under
+#                              $(DESTDIR)$(PREFIX) (default /usr/local)
+#   make clean                 remove build/ and a.out* outputs
 #
 # Every object tracks its header dependencies (-MMD), so editing any
 # header rebuilds every translation unit that includes it. (A stale
 # object silently keeping an old struct default cost real debugging
 # time on the hand-built LLVM tree before this file existed.)
 #
-# LLVM_ROOT is the directory that contains include/llvm-18 and
-# lib/llvm-18 (e.g. an extracted llvm-18-dev .deb: <dir>/usr).
+# LLVM_ROOT is the directory that contains include/llvm-$(LLVM_VERSION)
+# and lib/llvm-$(LLVM_VERSION) (e.g. an extracted llvm-18-dev .deb:
+# <dir>/usr, or /usr itself for a system apt install of
+# llvm-$(LLVM_VERSION)-dev — that is auto-detected when LLVM=1 and
+# LLVM_ROOT is unset). The versioned Debian layout is
+# include/llvm-$(LLVM_VERSION) + lib/llvm-$(LLVM_VERSION)/lib; the
+# official llvmorg tarball layout (include/llvm + lib/libLLVM*.a
+# directly under LLVM_ROOT) is also accepted and auto-detected.
+#
+# Switching LLVM versions: rm -rf build/llvm first. Object header
+# dependencies (-MMD) still point at the previous LLVM tree, so make
+# alone will not rebuild against the new one.
 # ============================================================
 
 CXX      ?= g++
@@ -21,6 +41,7 @@ CC       ?= gcc
 BACKEND  ?= transpiler
 LLVM     ?= 0
 LLVM_ROOT?=
+LLVM_VERSION ?= 18
 
 CXXFLAGS ?= -O1
 CXXFLAGS += -std=c++17 -Wno-unused-parameter -Wno-unused-function -MMD -MP
@@ -30,30 +51,89 @@ INCS := -Iinclude -Ixprt \
 
 SRCS := $(wildcard src/runtime/*.cpp) $(wildcard compiler/*/src/*.cpp)
 
+UNAME_S := $(shell uname -s)
+
 ifeq ($(LLVM),1)
+  # Auto-detect a system LLVM (apt llvm-$(LLVM_VERSION)-dev lays out
+  # as /usr/include/llvm-$(LLVM_VERSION) +
+  # /usr/lib/llvm-$(LLVM_VERSION), i.e. LLVM_ROOT=/usr).
   ifeq ($(LLVM_ROOT),)
-    $(error LLVM=1 requires LLVM_ROOT=<dir containing include/llvm-18>)
+    ifneq ($(wildcard /usr/include/llvm-$(LLVM_VERSION)),)
+      LLVM_ROOT := /usr
+    else
+      $(error LLVM=1 requires LLVM_ROOT=<dir containing include/llvm-$(LLVM_VERSION) or include/llvm> (no system llvm-$(LLVM_VERSION)-dev found))
+    endif
   endif
   BUILD     := build/llvm
   CXXFLAGS  += -DENABLE_LLVM
-  INCS      += -I$(LLVM_ROOT)/include/llvm-18 -I$(LLVM_ROOT)/include/llvm-c-18
-  LLVM_LIBS := $(wildcard $(LLVM_ROOT)/lib/llvm-18/lib/libLLVM*.a)
-  # zstd/xml2/tinfo often lack an unversioned .so (no -dev package);
-  # link the versioned runtime objects directly when that is the case.
-  SYSLIB = $(firstword $(wildcard /usr/lib/x86_64-linux-gnu/$(1).so /usr/lib/x86_64-linux-gnu/$(1).so.*))
-  LDLIBS    := -Wl,--start-group $(LLVM_LIBS) -Wl,--end-group \
-               -lz $(call SYSLIB,libzstd) $(call SYSLIB,libxml2) \
-               $(call SYSLIB,libtinfo) -lffi -lpthread -lstdc++fs -lm -ldl
+  ifneq ($(wildcard $(LLVM_ROOT)/include/llvm-$(LLVM_VERSION)),)
+    # Versioned Debian/apt layout.
+    INCS      += -I$(LLVM_ROOT)/include/llvm-$(LLVM_VERSION) -I$(LLVM_ROOT)/include/llvm-c-$(LLVM_VERSION)
+    LLVM_LIBS := $(wildcard $(LLVM_ROOT)/lib/llvm-$(LLVM_VERSION)/lib/libLLVM*.a)
+    ifeq ($(LLVM_LIBS),)
+      $(error no libLLVM*.a under $(LLVM_ROOT)/lib/llvm-$(LLVM_VERSION)/lib — is llvm-$(LLVM_VERSION)-dev installed there?)
+    endif
+  else ifneq ($(wildcard $(LLVM_ROOT)/include/llvm),)
+    # Official llvmorg tarball layout (unversioned include/ + lib/).
+    INCS      += -I$(LLVM_ROOT)/include
+    LLVM_LIBS := $(wildcard $(LLVM_ROOT)/lib/libLLVM*.a)
+    ifeq ($(LLVM_LIBS),)
+      $(error no libLLVM*.a under $(LLVM_ROOT)/lib — is this an extracted llvmorg LLVM tarball?)
+    endif
+  else
+    $(error no LLVM headers under $(LLVM_ROOT)/include (looked for llvm-$(LLVM_VERSION)/ and llvm/))
+  endif
+  ifeq ($(UNAME_S),Linux)
+    # zstd/xml2/tinfo often lack an unversioned .so (no -dev package);
+    # link the versioned runtime objects directly when that is the case.
+    SYSLIB = $(firstword $(wildcard \
+               /usr/lib/x86_64-linux-gnu/$(1).so /usr/lib/x86_64-linux-gnu/$(1).so.* \
+               /usr/lib/aarch64-linux-gnu/$(1).so /usr/lib/aarch64-linux-gnu/$(1).so.* \
+               /usr/lib/$(1).so /usr/lib/$(1).so.*))
+    LDLIBS    := -Wl,--start-group $(LLVM_LIBS) -Wl,--end-group \
+                 -lz $(call SYSLIB,libzstd) $(call SYSLIB,libxml2) \
+                 $(call SYSLIB,libtinfo) -lffi -lpthread -lm -ldl
+  else
+    # Non-Linux (e.g. macOS): the CMake build is the supported path
+    # there (see scripts/build.sh --llvm); this Makefile's LLVM link
+    # line is GNU-ld-specific. Best effort only.
+    LDLIBS    := $(LLVM_LIBS) -lz -lpthread -lm
+  endif
 else
   BUILD     := build/std
-  LDLIBS    := -lpthread -lstdc++fs -lm
+  LDLIBS    := -lpthread -lm
 endif
 
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS)) $(BUILD)/xprt/xprt.o
 BIN  := $(BUILD)/xphage
 
-.PHONY: all xprt check clean
+.PHONY: all xprt check test clean install
 all: $(BIN)
+
+# ── Install: stage the self-contained release tree ─────────────
+#   $(DESTDIR)$(PREFIX)/bin/xphage      compiler binary
+#   $(DESTDIR)$(PREFIX)/library/        stdlib .xh source
+#   $(DESTDIR)$(PREFIX)/xprt/libxprt.a  runtime archive (binary)
+#   $(DESTDIR)$(PREFIX)/xprt/xprt.h     runtime header
+#   $(DESTDIR)$(PREFIX)/include/        public headers
+#   $(DESTDIR)$(PREFIX)/{LICENSE,README.md,VERSION}
+# The binary finds library/ and xprt/ relative to its own path
+# (bin/../) when XPHAGE_HOME is unset, so this tree works as-is
+# after extraction — this is exactly the release tarball layout.
+PREFIX  ?= /usr/local
+DESTDIR ?=
+install: $(BIN) xprt
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -m 0755 $(BIN) $(DESTDIR)$(PREFIX)/bin/xphage
+	install -d $(DESTDIR)$(PREFIX)/library
+	cp -R library/. $(DESTDIR)$(PREFIX)/library/
+	install -d $(DESTDIR)$(PREFIX)/xprt
+	install -m 0644 xprt/libxprt.a $(DESTDIR)$(PREFIX)/xprt/libxprt.a
+	install -m 0644 xprt/xprt.h $(DESTDIR)$(PREFIX)/xprt/xprt.h
+	install -d $(DESTDIR)$(PREFIX)/include
+	cp -R include/. $(DESTDIR)$(PREFIX)/include/
+	install -m 0644 LICENSE README.md VERSION $(DESTDIR)$(PREFIX)/
+	@echo "installed X-Phage $$(cat VERSION) -> $(DESTDIR)$(PREFIX)"
 
 $(BIN): $(OBJS)
 	$(CXX) $(OBJS) $(LDLIBS) -o $@
@@ -71,13 +151,33 @@ $(BUILD)/xprt/xprt.o: xprt/xprt.c
 # the CWD of the run), so keep an archive in xprt/.
 xprt: xprt/libxprt.a
 xprt/libxprt.a: xprt/xprt.c xprt/xprt.h
-	$(CC) -O2 -Ixprt -c xprt/xprt.c -o build/xprt_lib.o 2>/dev/null || { mkdir -p build && $(CC) -O2 -Ixprt -c xprt/xprt.c -o build/xprt_lib.o; }
+	@mkdir -p build
+	$(CC) -O2 -Ixprt -c xprt/xprt.c -o build/xprt_lib.o
 	ar rcs $@ build/xprt_lib.o
 
 check: $(BIN) xprt
 	XPHAGE=$(abspath $(BIN)) tests/golden/run_golden.sh --backend=$(BACKEND)
 
+# Full golden suite across every backend this tree can run.
+# Suites MUST run sequentially: the compiler writes ./a.out* into
+# the working directory, so overlapping runs corrupt each other.
+# The LLVM leg runs only when the LLVM binary has been built
+# (make LLVM=1 ...); its absence is reported, never silent.
+test: xprt
+	$(MAKE) --no-print-directory LLVM=0 all
+	@echo "== golden: transpiler =="
+	XPHAGE=$(abspath build/std/xphage) tests/golden/run_golden.sh --backend=transpiler
+	@echo "== golden: xil =="
+	XPHAGE=$(abspath build/std/xphage) tests/golden/run_golden.sh --backend=xil
+	@if [ -x build/llvm/xphage ]; then \
+		echo "== golden: llvm =="; \
+		XPHAGE=$(abspath build/llvm/xphage) tests/golden/run_golden.sh --backend=llvm; \
+	else \
+		echo "== golden: llvm SKIPPED (build/llvm/xphage not built; run: make LLVM=1) =="; \
+	fi
+
 clean:
-	rm -rf build xprt/libxprt.a
+	rm -rf build build_llvm xprt/libxprt.a
+	rm -f a.out a.out.o a.out_gen.cpp a.out_xil_gen.cpp
 
 -include $(OBJS:.o=.d)

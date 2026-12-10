@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// X-Phage IR — Intermediate Representation v4.0.0
+// X-Phage IR — Intermediate Representation
 // Sits between AST and final codegen (transpiler / LLVM)
 // AeonCoreX Lab
 // ============================================================

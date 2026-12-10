@@ -1,0 +1,58 @@
+~link "core"
+
+
+pulse showi(label: str, v: int) { beam f"{label}={v}" }
+pulse showf(label: str, v: float) { beam f"{label}={v}" }
+pulse showb(label: str, v: bool) { beam f"{label}={v}" }
+pulse shows(label: str, v: str) { beam f"{label}={v}" }
+pulse showu(label: str, v: u64) { beam f"{label}={v}" }
+pulse showo(label: str, o: Ordering) { beam f"{label}={fmt_ordering(o)}" }
+pulse showoi(label: str, o: Option<int>) {
+    probe o {
+        diverge Option.Some(v) -> { beam f"{label}=some {v}" }
+        diverge Option.None -> { beam f"{label}=none" }
+    }
+}
+pulse showoo(label: str, o: Option<Ordering>) {
+    probe o {
+        diverge Option.Some(v) -> { beam f"{label}=some {fmt_ordering(v)}" }
+        diverge Option.None -> { beam f"{label}=none" }
+    }
+}
+
+
+pulse main() {
+    showi("def_int", default_of(41))
+    showf("def_float", default_of(1.5))
+    showb("def_bool", default_of(true))
+    atom ds = default_of("x")
+    showi("def_str_len", ds.len())
+    atom zc: char = 'z'
+    atom dc = default_of(zc)
+    showb("def_char_nul", dc == '\0')
+    atom uv: u64 = 5u64
+    showu("def_u64", default_of(uv))
+    atom dcx = default_of<char>('q')
+    showb("def_char_explicit", dcx == '\0')
+    showi("clone_int", clone_of(99))
+    showf("clone_float", clone_of(2.5))
+    showb("clone_bool", clone_of(true))
+    shows("clone_str", clone_of("hi"))
+    showu("clone_u64", clone_of(7u64))
+    shows("fmt_int", fmt_int(-42))
+    shows("fmt_int_max", fmt_int(9223372036854775807))
+    shows("fmt_float", fmt_float(1.5))
+    shows("fmt_bool", fmt_bool(true))
+    shows("fmt_char", fmt_char('x'))
+    shows("fmt_str", fmt_str("plain"))
+    shows("fmt_debug_str", fmt_debug_str("hi"))
+    shows("fmt_ordering", fmt_ordering(Ordering.Less))
+    shows("fmt_of_int", fmt_of(-7))
+    shows("fmt_of_float", fmt_of(2.5))
+    shows("fmt_of_bool", fmt_of(false))
+    shows("fmt_of_str", fmt_of("yo"))
+    shows("fmt_of_u64", fmt_of(9u64))
+    shows("debug_of_int", debug_of(3))
+    shows("debug_of_str", debug_of("q"))
+    shows("debug_of_bool", debug_of(true))
+}

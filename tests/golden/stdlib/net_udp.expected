@@ -1,0 +1,16 @@
+srv_timeout ok true
+udp_port_pos true
+cli_timeout ok true
+udp_send ok 4
+udp_got [ping] from_loop true
+udp_reply ok 4
+udp_got2 [pong] from_srv true
+udp_send_empty ok 0
+udp_empty true
+cli_close ok true
+srv_close ok true
+u2_timeout_set ok true
+udp_timeout err 10 timed_out
+u2_close ok true
+udp_bad_host err 11 host_not_found
+u3_close ok true

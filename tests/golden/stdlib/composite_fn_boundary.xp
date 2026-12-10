@@ -1,0 +1,27 @@
+forge Pt {
+    x: int
+    y: int
+}
+pulse mutate_copy(v: Vec<Pt>) -> int {
+    v.push(spawn Pt { x: 99, y: 99 })
+    atom p = v.get(0)
+    return v.len() * 100 + p.x
+}
+pulse build(n: int) -> Vec<Pt> {
+    atom out: Vec<Pt> = spawn Vec<Pt> { }
+    shadow i: int = 0
+    while i < n {
+        out.push(spawn Pt { x: i, y: i * 3 })
+        i = i + 1
+    }
+    return out
+}
+pulse main() {
+    atom v: Vec<Pt> = spawn Vec<Pt> { }
+    v.push(spawn Pt { x: 1, y: 2 })
+    atom r = mutate_copy(v)
+    beam f"r {r} caller len {v.len()}"
+    atom made = build(3)
+    atom last = made.get(2)
+    beam f"made len {made.len()} last {last.x} {last.y}"
+}

@@ -1,0 +1,76 @@
+null null
+null rt true
+true true
+true rt true
+false false
+false rt true
+zero 0
+zero rt true
+negzero 0
+negzero rt true
+int 42
+int rt true
+negint -17
+negint rt true
+pi-ish 3.14159
+pi-ish rt true
+exp100 100
+exp100 rt true
+exp100b 100
+exp100b rt true
+small-exp 0.0025
+small-exp rt true
+big-exp 1e+20
+big-exp rt true
+tiny-exp 1e-07
+tiny-exp rt true
+beyond-int64 1.23457e+19
+beyond-int64 rt true
+long-digits 0.123457
+long-digits rt true
+fixed-boundary 0.000123456
+fixed-boundary rt true
+sci-boundary 1.23457e+06
+sci-boundary rt true
+empty-str ""
+empty-str rt true
+hello "hello"
+hello rt true
+escapes "a\nb\t\"q\"\\/\b\f\r"
+escapes rt true
+raw-unicode "café 🎉"
+raw-unicode rt true
+esc-unicode "café"
+esc-unicode rt true
+surrogate-pair "🎉"
+surrogate-pair rt true
+ctrl-escapes "\u0001\u001f"
+ctrl-escapes rt true
+empty-arr []
+empty-arr rt true
+empty-obj {}
+empty-obj rt true
+arr-ints [1,2,3]
+arr-ints rt true
+arr-nested [[1,[2,[3]]]]
+arr-nested rt true
+arr-mixed [1,"two",true,false,null,[],{}]
+arr-mixed rt true
+arr-ws [1,2]
+arr-ws rt true
+obj-one {"a":1}
+obj-one rt true
+obj-sorted {"a":1,"b":2}
+obj-sorted rt true
+obj-dup {"a":2}
+obj-dup rt true
+obj-nested {"x":{"y":{"z":[true]}}}
+obj-nested rt true
+obj-empty-key {"":1}
+obj-empty-key rt true
+obj-unicode-key {"é":1}
+obj-unicode-key rt true
+deep40 [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+deep40 rt true
+record {"active":true,"meta":null,"name":"Ada","score":9.5,"tags":["x","y"]}
+record rt true

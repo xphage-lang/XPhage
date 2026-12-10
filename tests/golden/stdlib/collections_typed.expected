@@ -1,0 +1,35 @@
+distinct 5
+freq apple 3
+freq fig 2
+freq kiwi 1
+freq pear 4
+freq plum 2
+put fig some 2
+put new none
+rm mango some 5
+rm ghost none
+fig now 10
+group lima 2 46
+group oslo 3 12
+group quito 2 37
+union amber
+union blue
+union green
+union red
+union violet
+inter amber
+inter green
+diff blue
+diff red
+subset true false
+dedup apple
+dedup fig
+dedup kiwi
+dedup pear
+dedup plum
+count pear 4
+idx fig some 3
+idx ghost none
+rev 19 4
+tmin some 2
+tmax some 25

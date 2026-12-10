@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// xphage_ast — AST Module Header v3.5.0
+// xphage_ast — AST Module Header
 //
 // Owns:
 //   • ASTNode tree construction helpers

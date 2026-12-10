@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// xphage_linker — Stdlib Module Linker v4.0.0
+// xphage_linker — Stdlib Module Linker
 // ============================================================
 #include <string>
 #include <vector>

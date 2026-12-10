@@ -1,0 +1,48 @@
+enum Option<T> {
+    Some(T)
+    None
+}
+enum Result<T, E> {
+    Ok(T)
+    Err(E)
+}
+
+pulse name(flag: bool) -> Option<str> {
+    if flag { return Option.Some("ann") }
+    return Option.None
+}
+pulse num(flag: bool) -> Option<int> {
+    if flag { return Option.Some(7) }
+    return Option.None
+}
+pulse ratio(flag: bool) -> Option<float> {
+    if flag { return Option.Some(2.5) }
+    return Option.None
+}
+pulse parse(s: str) -> Result<str, int> {
+    if s == "x" { return Result.Ok("good") }
+    return Result.Err(404)
+}
+
+pulse main() {
+    atom a = name(true)
+    probe a {
+        diverge Option.Some(v) -> { beam f"str={v}" }
+        diverge Option.None -> { beam f"none" }
+    }
+    atom b = num(true)
+    probe b {
+        diverge Option.Some(v) -> { beam f"int={v}" }
+        diverge Option.None -> { beam f"none" }
+    }
+    atom c = ratio(true)
+    probe c {
+        diverge Option.Some(v) -> { beam f"float={v}" }
+        diverge Option.None -> { beam f"none" }
+    }
+    atom d = parse("y")
+    probe d {
+        diverge Result.Ok(v) -> { beam f"ok={v}" }
+        diverge Result.Err(v) -> { beam f"err={v}" }
+    }
+}

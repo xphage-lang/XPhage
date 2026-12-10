@@ -1,31 +1,18 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/xphage-lang/.github/main/profile/banner.png" alt="XPhage Banner" width="100%">
+<img src="assets/banner-dark.png" alt="XPhage — From Silicon to the Stars" width="100%">
 
 <br>
 
-```
-██╗  ██╗██████╗ ██╗  ██╗ █████╗  ██████╗ ███████╗
-╚██╗██╔╝██╔══██╗██║  ██║██╔══██╗██╔════╝ ██╔════╝
- ╚███╔╝ ██████╔╝███████║███████║██║  ███╗█████╗  
- ██╔██╗ ██╔═══╝ ██╔══██║██╔══██║██║   ██║██╔══╝  
-██╔╝ ██╗██║     ██║  ██║██║  ██║╚██████╔╝███████╗
-╚═╝  ╚═╝╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝ ╚══════╝
-```
-
-### *From Silicon to the Stars*
+[![Version](https://img.shields.io/badge/version-0.1.0-6C63FF?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyQzYuNDggMiAyIDYuNDggMiAxMnM0LjQ4IDEwIDEwIDEwIDEwLTQuNDggMTAtMTBTMTcuNTIgMiAxMiAyem0tMiAxNWwtNS01IDEuNDEtMS40MUwxMCAxNC4xN2w3LjU5LTcuNTlMMTkgOGwtOSA5eiIvPjwvc3ZnPg==)](https://github.com/xphage-lang/XPhage/releases)
+[![License](https://img.shields.io/badge/license-AGPL--3.0-00E5FF?style=for-the-badge)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-E040FB?style=for-the-badge)](https://github.com/xphage-lang/XPhage/releases)
+[![Build](https://img.shields.io/badge/build-passing-22C55E?style=for-the-badge)](https://github.com/xphage-lang/XPhage/actions)
+[![Release](https://img.shields.io/badge/v0.1.0-first%20stable%20release-F97316?style=for-the-badge)](CHANGELOG.md)
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-4.0.0-6C63FF?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyQzYuNDggMiAyIDYuNDggMiAxMnM0LjQ4IDEwIDEwIDEwIDEwLTQuNDggMTAtMTBTMTcuNTIgMiAxMiAyem0tMiAxNWwtNS01IDEuNDEtMS40MUwxMCAxNC4xN2w3LjU5LTcuNTlMMTkgOGwtOSA5eiIvPjwvc3ZnPg==)](https://github.com/xphage-lang/xphage/releases)
-[![License](https://img.shields.io/badge/license-Apache%202.0-00E5FF?style=for-the-badge)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android%20%7C%20iOS%20%7C%20Web-E040FB?style=for-the-badge)](https://xphage.dev)
-[![Build](https://img.shields.io/badge/build-passing-22C55E?style=for-the-badge)](https://github.com/xphage-lang/xphage/actions)
-[![Phase](https://img.shields.io/badge/phase-4%20complete%20%7C%205%20ongoing-F97316?style=for-the-badge)](ROADMAP.md)
-
-<br>
-
-**[Documentation](https://xphage.dev/docs) · [Language Book](https://xphage.dev/book) · [Playground](https://xphage.dev/play) · [Packages](https://xphage.dev/packages) · [Changelog](CHANGELOG.md)**
+**[Documentation](docs/manual.md) · [Language Reference](docs/reference/language.md) · [Packages](https://xphage-lang.github.io/Spore) · [Releases](https://github.com/xphage-lang/XPhage/releases) · [Changelog](CHANGELOG.md)**
 
 <br>
 
@@ -35,45 +22,75 @@
 
 ## What is XPhage?
 
-**XPhage** is a compiled, statically-typed, multi-paradigm programming language built on **LLVM**. It targets every computing environment — from bare-metal OS kernels to AI inference engines to cross-platform mobile apps — without making you choose between speed, safety, or expressiveness.
+**XPhage** is a compiled, statically-typed, multi-paradigm programming language with **three backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), and a native **LLVM** backend. The same program produces the same observable behaviour on all three; the golden test suite (208 / 209 / 208 checks) enforces it on every change.
+
+v0.1.0 is the **first real stable release**. The long-term vision reaches from CLI tools to AI inference to cross-platform GPU UI — this release ships the verified core of that vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
 
 ```xphage
-// XPhage — one language, every platform
+// XPhage — one language, three backends that agree
 
-~link "ai"
-~link "net"
+~link "collections"
+~link "json"
+~link "string"
 
 flux score: int = 0
 
 forge User {
-    name:  str   = ""
-    level: int   = 1
-    score: float = 0.0
+    name: str = ""
+    level: int = 1
+}
+
+pulse rank(level: int) -> str {
+    if level >= 40 { return "Expert" }
+    if level <= 1 { return "Beginner" }
+    return "Learning..."
 }
 
 pulse main() {
-    atom user = spawn User { name: "Developer", level: 42 }
+    shadow user = spawn User { name: "Developer", level: 42 }
+    beam f"{user.name}: {rank(user.level)}"
 
-    // Bash power inside the language
-    atom branch = proc "git rev-parse --abbrev-ref HEAD"
-    atom key    = env.API_KEY
+    // Typed collections — composites included
+    shadow party: Vec<User> = spawn Vec<User> { }
+    party.push(user)
+    party.push(spawn User { name: "Nahid", level: 7 })
+    beam f"party size: {party.len()}"
 
-    // Pattern matching on any type
-    probe user.level {
-        diverge 1  -> beam "Beginner"
-        diverge 42 -> beam f"Expert: {user.name} on {branch}"
-        diverge _  -> beam "Learning..."
+    // Pattern matching on Option / Result
+    shadow scores: Map<str, int> = spawn Map<str, int> { }
+    scores.set("Developer", 100)
+    probe map_get(scores, "Developer") {
+        diverge Option.Some(s) -> beam f"score: {s}"
+        diverge Option.None -> beam "no score yet"
     }
 
-    // Reactive state + event-driven architecture
-    score = score + 100
-    emit "score_updated" { score }
+    // JSON is a first-class citizen
+    atom doc = json_parse("{\"lang\": \"XPhage\", \"version\": \"0.1.0\"}")
+    probe doc {
+        diverge Result.Ok(j) -> beam json_stringify(j)
+        diverge Result.Err(e) -> beam f"parse error: {e.message}"
+    }
 
-    // AI inference built-in
-    atom llm  = llm_load("llama-3.2-3b.gguf", 4096, 32)
-    atom resp = llm_generate(llm, f"Greet {user.name}:", 100)
-    beam resp
+    // Pipeline + f-strings
+    atom shout: str = "  from silicon to the stars  " |> str_trim |> str_upper
+    beam shout
+
+    // Reactive state + events
+    absorb "score_updated" { beam f"score is now {score}" }
+    score = score + 100
+    emit "score_updated" {}
 }
+```
+
+Output (identical on the transpiler, LLVM, and XIL backends):
+
+```
+Developer: Expert
+party size: 2
+score: 100
+{"lang":"XPhage","version":"0.1.0"}
+FROM SILICON TO THE STARS
+score is now 100
 ```
 
 ---
@@ -84,14 +101,14 @@ Every language forces you to choose. XPhage refuses.
 
 | What You Need | What Others Force You To Use | XPhage |
 |--------------|------------------------------|--------|
-| C++ speed | C++ (unsafe, complex) | ✅ LLVM native, same speed |
-| Memory safety | Rust (borrow checker complexity) | ✅ `own`/`ref` — simpler model |
-| Python expressiveness | Python (slow, no types) | ✅ f-strings, pipeline, lambda |
-| Bash system power | Bash (not a real language) | ✅ `proc`, `env`, `bypass` built-in |
-| Cross-platform UI | Compose + SwiftUI + HTML (3 languages) | ✅ Fusion UI — one codebase |
-| AI/ML built-in | Python + C++ bindings | ✅ `~link "ai"` — first-class |
-| OS/Embedded | C (no safety) | ✅ Phase 8 bare metal mode |
-| Reactive state | Redux + MobX + hooks chaos | ✅ `flux` — one keyword |
+| C++ speed | C++ (unsafe, complex) | ✅ LLVM native backend |
+| Memory safety | Rust (borrow checker complexity) | ✅ `own`/`ref`/`mut_ref` — simpler model |
+| Python expressiveness | Python (slow, no types) | ✅ f-strings, pipeline `\|>`, pattern matching |
+| Bash system power | Bash (not a real language) | ✅ `os_exec`, `os_env_get`, argv built in |
+| Errors without exceptions | try/catch everywhere | ✅ `Result` + `?` propagation |
+| One UI codebase | Compose + SwiftUI + HTML (3 languages) | 🔜 Fusion UI — on the roadmap |
+| AI/ML built-in | Python + C++ bindings | 🔜 `ai` module — declared, roadmap |
+| Reactive state | Redux + MobX + hooks chaos | ✅ `flux` + `emit`/`absorb` — one keyword |
 
 ---
 
@@ -102,20 +119,21 @@ XPhage = C++ Speed
        + Rust Safety Model (simpler)
        + Python Expressiveness
        + Bash System Power
-       + Own Cross-Platform GPU UI (Fusion UI)
-       + AI/ML First-Class
+       + Own Cross-Platform GPU UI (Fusion UI, roadmap)
+       + AI/ML First-Class (roadmap)
 ```
 
 ---
 
 ## Tri-Modular File System
 
-XPhage enforces separation of concerns at the file level. The compiler validates this at parse time.
+XPhage enforces separation of concerns at the file level. The compiler validates layer discipline and warns when a file holds the wrong layer.
 
 ```
 .xh   →  Logic Layer    →  declarations: types, constants, functions
-.xui  →  UI Layer       →  Fusion UI components only
+.xui  →  UI Layer       →  Fusion UI components (roadmap framework)
 .xp0  →  Engine Layer   →  execution, entry point, everything
+.xp   →  Single File    →  all layers in one file (beginner friendly)
 ```
 
 ```
@@ -124,10 +142,12 @@ my-app/
 │   ├── main.xp0        ← entry point + event handlers
 │   ├── models.xh       ← forge structs, nexus interfaces
 │   ├── logic.xh        ← function signatures (API contract)
-│   └── screen.xui      ← Fusion UI layout
+│   └── screen.xui      ← Fusion UI layout (roadmap)
 ├── xpm.toml            ← project manifest
 └── xpm.lock            ← pinned dependencies (commit this)
 ```
+
+Two architectures, deliberately: **`.xp`** is the beginner's door — one file, no ceremony — and internally the compiler classifies its declarations into the same three layers. As a project grows, the tri-modular split is there to help, and `xphage split main.xp` writes the `.xh` + `.xui` + `.xp0` files for you. A `.xp` file missing a layer can also pick up same-basename `.xh`/`.xui`/`.xp0` siblings automatically (AST-based discovery — it never guesses on symbol collisions).
 
 ---
 
@@ -136,12 +156,9 @@ my-app/
 ### Variables
 
 ```xphage
-atom  name  = "XPhage"      // immutable — const auto
-shadow count = 0             // mutable — auto
-global app   = "XPhage"     // module-level static
-const  PI    = 3.14159      // compile-time constexpr
-flux   score: int = 0       // reactive — auto-notifies UI
-own    buffer = alloc(1024) // owned resource — freed at scope end
+atom   name  = "XPhage"      // immutable binding
+shadow count = 0             // mutable binding
+flux   score: int = 0        // module-level mutable state
 ```
 
 ### Functions
@@ -151,143 +168,164 @@ pulse add(a: int, b: int) -> int {
     return a + b
 }
 
-async pulse fetch(url: str) -> str {
-    atom resp = await http_get(url)
-    return resp.body
+// Generics — implemented and tested, with trait bounds
+pulse largest<T>(a: T, b: T) -> T {
+    if a > b { return a }
+    return b
 }
 
-// Lambda
-atom double = |x: int| x * 2
-
 // Pipeline
-atom result = "  hello  " |> str_trim |> str_upper   // "HELLO"
+~link "string"
+atom shout: str = "  hello  " |> str_trim |> str_upper   // "HELLO"
 ```
+
+> Lambdas/closures and async/await are on the roadmap — the language has no function values yet, so there are no callbacks or higher-order helpers (`map`/`filter`) in v0.1.0.
 
 ### Types
 
 ```xphage
 forge User {
-    name:   str   = ""
-    age:    int   = 0
-    active: bool  = true
+    name:   str  = ""
+    age:    int  = 0
+    active: bool = true
 }
 
 nexus Drawable {
-    draw()   -> void
-    area()   -> float
+    draw() -> void
+    area() -> float
 }
 
 impl Drawable for User {
-    draw()  -> void  { beam f"User: {self.name}" }
-    area()  -> float { return 0.0 }
+    draw() -> void  { beam f"User: {self.name}" }
+    area() -> float { return 0.0 }
 }
 
-atom user = spawn User { name: "Nahid", age: 25 }
-user.draw()
+shadow user = spawn User { name: "Nahid", age: 25 }
+user.draw()   // User: Nahid
 ```
 
 ### Pattern Matching
 
 ```xphage
-probe status {
-    diverge "ok"    -> beam "All systems go"
-    diverge "error" -> { log_error(); alert_admin() }
-    diverge 404     -> beam "Not found"
-    diverge _       -> beam f"Unknown: {status}"
+enum Shape { Circle(int)  Rect(int, int)  Dot }
+
+pulse area(s: Shape) -> float {
+    probe s {
+        diverge Shape.Circle(r)  -> return 3.14159 * cast(r, float) * cast(r, float)
+        diverge Shape.Rect(w, h) -> return cast(w * h, float)
+        diverge Shape.Dot        -> return 0.0
+    }
+    return 0.0
 }
+
+beam area(Shape.Rect(3, 4))   // 12
 ```
+
+`Option<T>` and `Result<T, E>` are ordinary generic enums from the `core` module, matched the same way.
 
 ### Reactive State + Events
 
 ```xphage
 flux counter: int = 0
 
-emit "increment"
-emit "purchase" { product_id, price }
-
 absorb "increment" { counter = counter + 1 }
-absorb "purchase"  { process_order(product_id) }
-absorb "purchase"  { send_receipt(price) }    // multiple handlers
+
+emit "increment" {}
+emit "increment" {}
+beam counter   // 2
 ```
+
+`flux` is the language's module-level mutable state; `emit`/`absorb` is its event bus. (Automatic UI re-rendering on assignment arrives with Fusion UI.)
 
 ### System Power
 
 ```xphage
-// Process capture — like bash $()
-atom branch = proc "git rev-parse --abbrev-ref HEAD"
-atom log    = proc "git log --oneline -5"
+~link "os"
+~link "string"
 
-// Environment variables
-atom key  = env.API_KEY
-atom home = env.HOME
-atom port = str_to_int(env.PORT)
+// Process execution — returns the exit code
+atom code = os_exec("git rev-parse --abbrev-ref HEAD > /tmp/branch.txt")
 
-// System commands
-bypass "mkdir -p build/release"
-bypass "chmod +x scripts/deploy.sh"
+// Environment variables — Option, never a silent default
+probe os_env_get("HOME") {
+    diverge Option.Some(h) -> beam f"home set: {str_len(h) > 0}"
+    diverge Option.None    -> beam "no home"
+}
 
-// File glob
-atom files = glob "src/**/*.xp0"
+// Program arguments (index 0 is the program name)
+atom args = os_args()
+beam os_argc() > 0
 ```
 
 ### Ownership
 
 ```xphage
-own atom file   = open_file("data.bin")     // freed at scope end
-own shadow conn = db_connect("localhost")   // no manual close needed
-
-pulse display(ref u: User)      { beam u.name }    // immutable borrow
-pulse birthday(mut_ref u: User) { u.age += 1 }     // mutable borrow
+pulse display(u: ref User)      { beam u.name }            // read-only borrow
+pulse birthday(u: mut_ref User) { u.age = u.age + 1 }      // mutable borrow
 ```
+
+`ref`/`mut_ref` parameters work for `Vec` and `forge` values on all three backends (forge parameters use copy-in/copy-out on LLVM). Collections have value semantics at element and parameter boundaries on every backend.
 
 ### Error Handling
 
 ```xphage
-// vortex — try/catch
-vortex {
-    atom data = parse_config("config.xh")
-    apply(data)
+~link "io"
+
+// ? — propagate errors up, no exceptions
+pulse load(path: str) -> Result<str, IoError> {
+    atom raw: str = io_read(path)?
+    return Result.Ok(raw)
 }
 
-// ? — propagate errors up
-pulse load(path: str) -> str {
-    atom raw  = io_read(path)?
-    atom valid = validate(raw)?
-    return parsed
+probe load("config.txt") {
+    diverge Result.Ok(text) -> beam text
+    diverge Result.Err(e)   -> beam f"read failed: {e.message}"
 }
 ```
+
+Every fallible stdlib call returns `Result<_, IoError>` — never `""`/`false` for failure, never a panic for an ordinary filesystem or network error.
 
 ---
 
 ## Standard Library
 
-All stdlib modules are `.xh` files — written in XPhage, not C++.
+All implemented stdlib modules are `.xh` files — written in XPhage, not C++ — and behave identically on all three backends. Full, measured status: [`library/README.md`](library/README.md).
 
 ```xphage
-~link "io"           // file, console, path, glob, proc, env
-~link "math"         // arithmetic, trig, stats, Vec2/Vec3/Mat4, random
-~link "string"       // split, join, trim, regex, encode, format
-~link "collections"  // Option, Result, Vec, Map, Set, Queue, Stack
-~link "net"          // HTTP, WebSocket, TCP, UDP, DNS, JSON
-~link "os"           // platform, threads, time, mutex, signals
-~link "crypt"        // AES-256, SHA-3, RSA, Ed25519, Argon2id, UUID
-~link "ai"           // Tensor, neural ops, LLM, NPU dispatch, vector DB
-~link "fusion-ui"    // full cross-platform GPU UI framework
+~link "core"         // Option/Result, Ordering/cmp, Default/Clone/Display/Debug, checked numerics, fmt
+~link "string"       // search/slice/case/trim/split/join/replace, Result-returning parsing (no regex)
+~link "math"         // libm trig/exp/log/pow/sqrt, Vec2/Vec3, Vec<float> statistics, explicit-state Rng
+~link "io"           // file/dir/path/console I/O — Result<_, IoError> everywhere
+~link "os"           // platform, env, process, argv, UTC time (no threads/mutex/signals yet)
+~link "collections"  // typed generic helpers over builtin Vec/Map/Set
+~link "json"         // full JSON parse/serialize, Result<Json, JsonError>
+~link "net"          // blocking TCP/UDP, DNS, minimal HTTP/1.0 client (no TLS/WebSocket yet)
 ```
+
+On the roadmap, declared as signature-only stubs today: `crypt` (needs OpenSSL integration), `ai` (needs a model runtime), `solver`. Calling them is a clean error, never silently wrong behaviour.
 
 ### io
 
 ```xphage
 ~link "io"
+~link "os"
 
-atom content  = io_read("config.xh")
-io_write("output.txt", data)
-atom exists   = io_exists("bin/app")
-atom files    = glob "src/**/*.xp0"
-atom name     = input("Enter name: ")
-atom branch   = proc "git branch --show-current"
-atom home     = env.HOME
-atom full     = path_join(home, "projects/myapp")
+probe io_write("readme_demo.txt", "hello from io") {
+    diverge Result.Ok(n)  -> beam f"wrote {n} bytes"   // wrote 13 bytes
+    diverge Result.Err(e) -> beam f"write failed: {e.message}"
+}
+
+probe io_read("readme_demo.txt") {
+    diverge Result.Ok(text) -> beam text                // hello from io
+    diverge Result.Err(e)   -> beam f"read failed: {e.message}"
+}
+
+beam io_exists("readme_demo.txt")                       // true
+atom name = input("Enter name: ")
+probe os_env_get("HOME") {
+    diverge Option.Some(h) -> beam path_join(h, "projects/myapp")
+    diverge Option.None    -> beam "no home"
+}
 ```
 
 ### math
@@ -295,63 +333,79 @@ atom full     = path_join(home, "projects/myapp")
 ```xphage
 ~link "math"
 
-atom r = sqrt(144.0)                          // 12.0
-atom v = lerp(0.0, 100.0, 0.5)               // 50.0
-atom c = clamp(150.0, 0.0, 100.0)            // 100.0
-atom n = rand_int(1, 100)
-atom g = rand_gaussian(0.0, 1.0)
-atom avg = mean_list("10,20,30,40,50")        // 30.0
+beam sqrt(144.0)                // 12
+beam lerp(0.0, 100.0, 0.5)      // 50
+beam clampf(150.0, 0.0, 100.0)  // 100
+
+// Reproducible random numbers — explicit state, same stream everywhere
+shadow rng = rng_new(42)
+atom n = rng_int(rng, 1, 100)
+
+// Statistics return Option — None on empty, never a silent 0
+shadow xs: Vec<float> = spawn Vec<float> { }
+xs.push(10.0)
+xs.push(20.0)
+xs.push(30.0)
+probe stat_mean(xs) {
+    diverge Option.Some(avg) -> beam avg   // 20
+    diverge Option.None      -> beam "empty"
+}
 
 atom v1 = spawn Vec3 { x: 1.0, y: 0.0, z: 0.0 }
 atom v2 = spawn Vec3 { x: 0.0, y: 1.0, z: 0.0 }
-atom cross = vec3_cross(v1, v2)               // (0, 0, 1)
+atom cross = vec3_cross(v1, v2)
+beam f"cross z: {cross.z}"      // cross z: 1
 ```
 
-### crypt
+### json
 
 ```xphage
-~link "crypt"
+~link "json"
 
-atom id   = crypt_uuid()
-atom hash = hash_sha256("my data")
-atom key  = crypt_rand_key()
-atom enc  = aes_encrypt("secret message", key)
-atom dec  = aes_decrypt(enc, key)
-
-atom pw_hash = argon2_hash("user_password")
-atom ok      = argon2_verify("user_password", pw_hash)
-
-atom keys = ed25519_generate()
-atom sig  = ed25519_sign("document", priv_key)
+probe json_parse("{\"lang\": \"XPhage\", \"tags\": [\"llvm\", \"generics\"]}") {
+    diverge Result.Ok(doc) -> beam json_stringify_pretty(doc)
+    diverge Result.Err(e)  -> beam f"parse error at {e.position}: {e.message}"
+}
 ```
 
-### ai
+Composite `Json` values hold their children directly — `Arr(Vec<Json>)` / `Obj(Map<str, Json>)` — because composite collection storage (`Vec<enum>`, `Map<str, forge>`, `Set<enum>`, structural keys) works on all three backends.
+
+### net
 
 ```xphage
-~link "ai"
+~link "net"
 
-// Tensor compute
-atom t = tensor_rand("128x768")
-atom g = tensor_to_gpu(t)
-atom r = tensor_matmul(a, b)
-atom o = nn_attention(q, k, v, mask)
+// Blocking TCP with Result-based errors; this is a single-process
+// loopback pair (listen, connect to self, accept, exchange).
+pulse echo_once() -> Result<str, IoError> {
+    atom listener = tcp_listen("127.0.0.1", 0)?
+    atom port     = tcp_listener_port(listener)?
+    atom client   = tcp_connect("127.0.0.1", port)?
+    atom server   = tcp_accept(listener)?
+    atom sent     = tcp_send_all(client, "ping")?
+    atom msg      = tcp_recv(server, 64)?
+    return Result.Ok(msg)
+}
 
-// LLM inference — llama.cpp backend
-atom llm  = llm_load("llama-3.2-3b.gguf", 4096, 32)
-atom resp = llm_generate(llm, "Explain XPhage:", 512)
-atom emb  = llm_embed(llm, "semantic search query")
-
-// Vector DB for RAG
-atom db   = vecdb_new(768)
-vecdb_add(db, "doc1", embedding, "metadata")
-atom hits = vecdb_search(db, query_emb, 5)
+probe echo_once() {
+    diverge Result.Ok(msg) -> beam f"server got: {msg}"   // server got: ping
+    diverge Result.Err(e)  -> beam f"net failed: {e.message}"
+}
 ```
+
+Also included: UDP datagrams, `dns_resolve`, per-socket timeouts, and a minimal HTTP/1.0 client (`http_get`, `http_request`). No TLS, HTTP server, or WebSocket yet — those are roadmap items, removed from the old stub rather than faked.
+
+### crypt / ai — roadmap
+
+The `crypt` and `ai` modules exist as declared signature surfaces so the API design is visible, but they have **no implementation yet**: hashing/AES/Ed25519 need OpenSSL integration, and tensors/LLM inference need a model runtime. They are not usable in v0.1.0 and no example here pretends otherwise. Wiring them up follows the same `extern "C"` mechanism the rest of the library uses.
 
 ---
 
-## Fusion UI
+## Fusion UI — Roadmap
 
-XPhage's native cross-platform GPU rendering framework. **Same `.xui` file → identical pixels everywhere.**
+Fusion UI is XPhage's planned native cross-platform GPU rendering framework — the centrepiece of the roadmap. **The `.xui` layer is real in the compiler today** (layer classification, validation, `split`, sibling discovery); the GPU framework behind it is future work, and no `fusion` program compiles yet. The API below is the **target design**, shown as illustration — not runnable v0.1.0 code.
+
+**Same `.xui` file → identical pixels everywhere** is the goal:
 
 ```
 Same source →  Android  (Vulkan 1.2)
@@ -367,11 +421,10 @@ Same source →  Android  (Vulkan 1.2)
 **No Jetpack Compose. No SwiftUI. No HTML. No JVM. Own GPU engine.**
 
 ```xphage
-// screen.xui
-~link "fusion-ui"
+// screen.xui — TARGET API (roadmap, not runnable in v0.1.0)
 
-flux count:    int  = 0
-flux username: str  = "Guest"
+flux count:    int = 0
+flux username: str = "Guest"
 
 atom card = weave()
     .fill_width()
@@ -419,13 +472,13 @@ fusion HomeScreen {
 ```
 
 ```xphage
-// main.xp0
+// main.xp0 — TARGET API (roadmap); emit/absorb/flux themselves work today
 absorb "increment" { count = count + 1 }
 absorb "decrement" { if count > 0 { count = count - 1 } }
 absorb "create_new" { navigate("create") }
 ```
 
-### weave Modifier System
+### weave Modifier System (target API)
 
 ```xphage
 weave().width(200).height(100)
@@ -444,7 +497,7 @@ weave().scrollable_v()
 weave().clickable { emit "tapped" }
 ```
 
-### strand Animations
+### strand Animations (target API)
 
 ```xphage
 strand fade_in { tween(alpha: 0.0 -> 1.0, duration: 300, easing: ease_out) }
@@ -458,19 +511,21 @@ strand enter { spring(offset_y: 50 -> 0, preset: gentle) }
 
 ## XPM — Package Manager
 
-Cargo-style developer experience + Go-style decentralized distribution.
+Cargo-style developer experience + Go-style decentralized distribution. XPM is **written in XPhage itself** and lives in its own repository: [xphage-lang/XPM](https://github.com/xphage-lang/XPM). Packages resolve through the **Spore** registry index ([xphage-lang/Spore](https://github.com/xphage-lang/Spore), discovery site at [xphage-lang.github.io/Spore](https://xphage-lang.github.io/Spore)).
 
 ```bash
-xpm new my-app          # new project
-xpm add fusion-ui       # install package
-xpm add ai@0.9.0        # specific version
-xpm remove fusion-ui    # uninstall
-xpm update              # update all (MVS algorithm)
-xpm build               # build project
-xpm run                 # build + run
-xpm test                # run tests
-xpm publish             # publish package
-xpm search "http"       # search registry
+xpm new my-app            # scaffold a project (--lib for a library package)
+xpm build                 # compile into target/<name>
+xpm run -- hello world    # build + run; args after -- reach the program
+xpm check                 # compile without keeping the binary
+xpm add fusion-ui         # add from the Spore index (latest release)
+xpm add fusion-ui@1.0     # minimum version (MVS)
+xpm add fusion-ui@=1.0.0  # exact version
+xpm add <git-url>         # direct git dependency
+xpm remove fusion-ui      # remove a dependency
+xpm list                  # list locked dependencies
+xpm lock                  # resolve and (re)write xpm.lock
+xpm publish               # publish to the configured Spore index
 ```
 
 **xpm.toml**
@@ -478,36 +533,60 @@ xpm search "http"       # search registry
 ```toml
 [package]
 name        = "my-app"
-version     = "1.0.0"
-author      = "Your Name <email>"
+version     = "0.1.0"
+description = "My XPhage application"
+authors     = ["Your Name"]
+license     = "MIT"
+edition     = "2025"
+repository  = "https://github.com/you/my-app"   # used by publish
 
 [dependencies]
-fusion-ui   = "1.0"
-ai          = "0.9"
-net         = "1.0"
+fusion-ui = "1.0"                                   # index, minimum version
+exact-lib = "=1.0.0"                                # index, exact
+git-lib   = { git = "https://example.com/lib", tag = "v1.0.0" }
+local-lib = { path = "../local-lib" }                # local development only
 
 [build]
-entry       = "src/main.xp0"
-opt         = "O2"
-targets     = ["android", "ios", "web", "linux"]
+entry = "src/main.xp"        # binary projects (default)
+
+[lib]
+path  = "src/lib.xh"         # library packages (default)
 ```
 
-**Architecture:** Zero central code server. Git IS the distribution. Every package verified with SHA256 + Ed25519 signature. Works with private corporate git servers.
+**Architecture:** Zero central code server. Git IS the distribution — the Spore index is one TOML file per package in a git repository, and package sources live in publishers' own repos. Every locked dependency pins an exact commit plus a SHA256 tree checksum, verified on fetch. (Ed25519 package signatures are in the ecosystem specification but **not yet implemented**; checksums + commit pins are the enforced integrity today.) Works with private corporate git servers.
 
 ---
 
 ## Install
 
+Release archives are self-contained trees (`xphage-<version>-<target-triple>.tar.gz` / `.zip` on [GitHub Releases](https://github.com/xphage-lang/XPhage/releases)): the compiler binary, the standard library source (`library/`), and the runtime binary (`xprt/libxprt.a`, built per platform). The installer detects your platform, downloads the matching archive, verifies its SHA-256 against the release's `SHA256SUMS`, and installs into the xforge layout (`~/.xphage/toolchains/<version>/`):
+
 ```bash
 # Linux / macOS
-curl -sL https://xphage.dev/install | sh
+curl -sSf https://raw.githubusercontent.com/xphage-lang/XPhage/main/scripts/install.sh | sh
+```
 
+```powershell
 # Windows
-irm https://xphage.dev/install | iex
+irm https://raw.githubusercontent.com/xphage-lang/XPhage/main/scripts/install.ps1 | iex
+```
 
-# Verify
-xphage --version   # XPhage 4.0.0
-xpm --version      # XPM 1.0.0
+**Prerequisite:** compiling programs needs a system C++ compiler for the final link (`g++`/`clang++` on Linux/macOS, MinGW-w64 `g++` on Windows) — the same position Rust is in with the system linker. See "the linker reality" in [`RELEASING.md`](RELEASING.md).
+
+Toolchains are managed by **xforge** ([xphage-lang/xforge](https://github.com/xphage-lang/xforge), also written in XPhage):
+
+```bash
+xforge install 0.1.0   # install a toolchain version
+xforge list            # installed toolchains (* = current)
+xforge use 0.1.0       # set the global default
+xforge current         # print the global default version
+```
+
+**Verify:**
+
+```bash
+xphage --version   # X-Phage Language v0.1.0
+xpm version        # xpm 0.1.0
 ```
 
 **First project:**
@@ -515,79 +594,111 @@ xpm --version      # XPM 1.0.0
 ```bash
 xpm new hello-world
 cd hello-world
-xphage run src/main.xp0
+xpm run
 ```
+
+### Build from source
+
+Requirements: a C++17 compiler (`g++`), `make`, and — only for the LLVM backend — LLVM 18 development files.
+
+```bash
+git clone https://github.com/xphage-lang/XPhage
+cd XPhage
+
+make                                # transpiler-only -> build/std/xphage
+make xprt                           # runtime archive
+make LLVM=1 LLVM_ROOT=<dir> -j2     # with LLVM backend -> build/llvm/xphage
+make check                          # golden test suite (BACKEND=transpiler|llvm|xil)
+```
+
+`LLVM_ROOT` is the directory containing `include/llvm-18` and `lib/llvm-18`. The `build/llvm/xphage` binary serves all three backends via `--backend=transpiler|llvm|xil`.
 
 ---
 
 ## Build
 
 ```bash
-# Run
-xphage run src/main.xp0
+# Compile + run (single file, or tri-modular layers)
+xphage main.xp
+xphage models.xh main.xp0
+xphage models.xh app.xui main.xp0
 
-# Build native binary
-xphage build -O2 src/main.xp0 -o bin/app
+# Build a native binary
+xphage build main.xp
+xphage build -O2 main.xp -o bin/app
 
-# Platform targets
-xphage build --target linux    src/main.xp0
-xphage build --target windows  src/main.xp0
-xphage build --target macos    src/main.xp0
-xphage build --target android  src/main.xp0
-xphage build --target ios      src/main.xp0
-xphage build --target web      src/main.xp0
+# Choose a backend — same program, same behaviour
+xphage --backend=transpiler main.xp
+xphage --backend=llvm main.xp
+xphage --backend=xil main.xp
 
-# Optimization
-xphage build -O3 --lto src/main.xp0     # maximum performance
-xphage build -Oz src/main.xp0           # minimum size (embedded)
-xphage build -g src/main.xp0            # debug info (DWARF)
-xphage build --emit-ir src/main.xp0     # output LLVM IR
+# Split a single file into tri-modular layers
+xphage split main.xp
+
+# Inspect the pipeline
+xphage --emit=cpp main.xp     # generated C++
+xphage --emit=ir main.xp      # XPIR text
+xphage --emit=ast main.xp     # AST dump
+xphage --emit=llvm main.xp    # LLVM IR (LLVM build)
+
+# Tools
+xphage repl
+xphage --libs                 # list standard library modules
+xphage --version
 ```
+
+Cross-compilation targets (`--target android/ios/web`), LTO/PGO, and DWARF debug flags are roadmap items — they are not in the v0.1.0 driver and are not claimed here.
 
 ---
 
 ## Roadmap
 
-| Phase | Version | Features | Status |
-|-------|---------|----------|--------|
-| **1** | v1.0 | Lexer, Pratt parser, AST, C++17 transpiler, types, control flow, f-string, `\|>` pipeline, lambda | ✅ Complete |
-| **2** | v2.0 | `forge`, `nexus`, `impl`, `flux`, `probe/diverge`, `emit/absorb`, `weave`, `strand` | ✅ Complete |
-| **3** | v3.5 | `own/ref/mut_ref`, `async/await`, `proc`, `env`, `const`, `unsafe`, `extern`, `?` propagation | ✅ Complete |
-| **4** | v4.0 | **LLVM native backend**, IR lowering, O0-O3 optimization, DWARF debug, LTO, PGO, smaller binaries | ✅ Complete |
-| **5** | v4.5 | **Fusion UI GPU backends** — Vulkan (Android/Linux), Metal (iOS/macOS), WebGPU (Web), OpenGL fallback | 🔄 Ongoing |
-| **6** | v5.0 | **Full Generics** — `pulse max<T>`, `forge Stack<T>`, `nexus Container<T>`, trait bounds, typed `Vec<T>`/`Map<K,V>` | 🔜 ~9 months |
-| **7** | v6.0 | **NPU/GPU Compute** — `accelerate` keyword, SIMD auto-vectorization, GPU kernels | 🔜 ~18 months |
-| **8** | v7.0 | **Bare Metal** — no-std, OS kernel mode, interrupt handlers, hardware registers, page tables | 🔜 ~24 months |
-| **9** | v8.0 | **Self-Hosting** — XPhage compiler written in XPhage | 🔜 3+ years |
+Version numbers before v0.1.0 were internal stub milestones, never shipped releases — see [`HISTORY.md`](HISTORY.md). **v0.1.0 is the first real stable release**, and it already includes things the original phase plan placed much later (full generics, the LLVM backend, the complete ecosystem). The phases below keep the vision, reframed truthfully:
+
+| Phase | Features | Status |
+|-------|----------|--------|
+| **Core language** | Lexer, parser, AST, `forge`/`nexus`/`impl`, `probe`/`diverge`, f-strings, pipeline `\|>`, `flux` + `emit`/`absorb`, tri-modular files + `.xp` + `split` | ✅ Shipped in v0.1.0 |
+| **Type system** | **Full generics** — `pulse largest<T>`, generic forges/enums, trait bounds, typed `Vec<T>`/`Map<K,V>`/`Set<T>`, composite collection storage, `Option`/`Result`, `own`/`ref`/`mut_ref`, `?` propagation | ✅ Shipped in v0.1.0 |
+| **Backends** | C++17 transpiler, XIL (IR → C++), **LLVM native backend** — identical observable semantics, golden-suite enforced | ✅ Shipped in v0.1.0 |
+| **Standard library** | `core`, `string`, `math`, `io`, `os`, `collections`, `json`, `net` — written in XPhage, zero declared-only | ✅ Shipped in v0.1.0 |
+| **Ecosystem** | XPM (package manager), Spore (registry index + validator + site), xforge (toolchain manager) — all written in XPhage | ✅ Shipped in v0.1.0 |
+| **Distribution** | Multiplatform GitHub Releases, checksum-verified installer, per-platform runtime binary | ✅ Shipped in v0.1.0 |
+| **Language completeness** | Closures/function values, async runtime, threads/signals, `crypt` (OpenSSL), `ai` (model runtime), TLS + HTTP server | 🔜 Roadmap |
+| **Fusion UI** | GPU backends — Vulkan (Android/Linux), Metal (iOS/macOS), WebGPU (Web), OpenGL fallback; the `.xui` layer already exists in the compiler | 🔜 Roadmap |
+| **NPU/GPU Compute** | `accelerate` keyword, SIMD auto-vectorization, GPU kernels | 🔜 Roadmap |
+| **Bare Metal** | no-std, OS kernel mode, interrupt handlers, hardware registers, page tables | 🔜 Roadmap |
+| **Self-Hosting** | XPhage compiler written in XPhage (the ecosystem tools already are) | 🔜 Roadmap |
 
 ### Production Readiness
 
 | Use Case | Status |
 |----------|--------|
-| CLI tools & automation | ✅ **Production Ready Now** |
-| Backend / REST API | ✅ **Production Ready Now** |
-| Data processing | ✅ **Production Ready Now** |
-| AI/ML inference (CLI) | ✅ **Production Ready Now** |
-| Desktop GUI app | 🔄 Phase 5 — ~6 months |
-| Web app (WASM) | 🔄 Phase 5 — ~9 months |
-| Android / iOS mobile | 🔄 Phase 5 — ~12 months |
-| OS kernel / embedded | 🔜 Phase 8 — ~24 months |
+| CLI tools & automation | ✅ **Ready** — argv, env, process execution, file I/O |
+| Data processing | ✅ **Ready** — typed collections, JSON, statistics |
+| Backend / networking | 🟡 **Partial** — blocking TCP/UDP + HTTP/1.0 GET client; no TLS, no server framework yet |
+| AI/ML inference | 🔜 Roadmap — `ai` module is declared-only |
+| Desktop GUI app | 🔜 Roadmap — Fusion UI |
+| Web app (WASM) | 🔜 Roadmap |
+| Android / iOS mobile | 🔜 Roadmap — Fusion UI |
+| OS kernel / embedded | 🔜 Roadmap — bare metal |
 
 ---
 
 ## Ecosystem
 
+Every tool below is at v0.1.0, in its own repository under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
+
 | Tool | Description | Status |
 |------|-------------|--------|
-| `xphage` | Compiler, build tool, LLVM backend | ✅ v4.0.0 |
-| `xpm` | Package manager | ✅ v1.0.0 |
-| `xpm-registry` | Sparse TOML package index | ✅ Live |
-| `xforge` | Universal installer + version manager | 🔄 In Progress |
-| `xphage-lsp` | Language Server Protocol — IDE integration | 🔄 In Progress |
-| `xphage-fmt` | Opinionated code formatter | 🔜 Planned |
-| `xphage-doc` | Documentation generator | 🔜 Planned |
-| `xphage-test` | Built-in test runner | 🔜 Planned |
-| VS Code Extension | Syntax, IntelliSense, debug, format | 🔄 In Progress |
+| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler, three backends (transpiler / XIL / LLVM), standard library | ✅ v0.1.0 |
+| [`xpm`](https://github.com/xphage-lang/XPM) | Package manager — written in XPhage | ✅ v0.1.0 |
+| [`Spore`](https://github.com/xphage-lang/Spore) | Registry index + validator + discovery site ([xphage-lang.github.io/Spore](https://xphage-lang.github.io/Spore)) | ✅ v0.1.0 |
+| [`xforge`](https://github.com/xphage-lang/xforge) | Toolchain installer + version manager — written in XPhage | ✅ v0.1.0 |
+| `xphage-lsp` | Language Server Protocol — in-tree under `tools/` | 🔄 In progress |
+| `xphage-fmt` | Code formatter — in-tree under `src/tools/` | 🔄 In progress |
+| `xphage-doc` | Documentation generator — in-tree under `tools/` | 🔄 In progress |
+| `xphage-test` | Test runner — in-tree under `tools/` | 🔄 In progress |
+| VS Code Extension | Syntax highlighting for `.xp0`/`.xh`/`.xui` (`package.json` in-tree) | 🔄 In progress |
 
 ---
 
@@ -595,44 +706,44 @@ xphage build --emit-ir src/main.xp0     # output LLVM IR
 
 ```
 xphage-lang/              ← GitHub organization
-├── xphage                ← compiler + runtime + stdlib (this repo)
+├── XPhage                ← compiler + runtime + stdlib (this repo)
 │   ├── compiler/
 │   │   ├── xphage_lexer/
 │   │   ├── xphage_parse/
 │   │   ├── xphage_ast/
-│   │   ├── xphage_middle/        ← IR lowering
-│   │   ├── xphage_codegen_llvm/  ← LLVM backend (Phase 4)
-│   │   ├── xphage_codegen_transpiler/ ← C++17 fallback
-│   │   ├── xphage_interface/
+│   │   ├── xphage_sema/
+│   │   ├── xphage_generics/           ← monomorphization
+│   │   ├── xphage_middle/             ← IR lowering (XIL)
+│   │   ├── xphage_codegen_llvm/       ← LLVM backend
+│   │   ├── xphage_codegen_transpiler/ ← C++17 backend
+│   │   ├── xphage_interface/          ← tri-modular / .xp handling
 │   │   ├── xphage_linker/
-│   │   └── xphage_driver/        ← main()
-│   ├── include/xphage/
-│   │   ├── ast.hpp               ← tokens + node kinds
-│   │   ├── runtime.hpp           ← class declarations
-│   │   └── fusion/fusion.hpp     ← Fusion UI bridge
-│   ├── library/                  ← stdlib .xh modules
-│   │   ├── io/io.xh
-│   │   ├── math/math.xh
+│   │   └── xphage_driver/             ← main()
+│   ├── include/xphage/                ← ast.hpp, ir.hpp, runtime.hpp, version.hpp
+│   ├── library/                       ← stdlib .xh modules
+│   │   ├── core/core.xh
 │   │   ├── string/string.xh
-│   │   ├── collections/collections.xh
-│   │   ├── net/net.xh
+│   │   ├── math/math.xh
+│   │   ├── io/io.xh
 │   │   ├── os/os.xh
-│   │   ├── crypt/crypt.xh
-│   │   └── ai/ai.xh
-│   ├── scripts/
-│   │   ├── build.sh
-│   │   └── install.sh
-│   └── docs/
+│   │   ├── collections/collections.xh
+│   │   ├── json/json.xh
+│   │   ├── net/net.xh
+│   │   ├── crypt/crypt.xh             ← declared only (roadmap)
+│   │   ├── ai/ai.xh                   ← declared only (roadmap)
+│   │   └── solver/solver.xh           ← declared only (roadmap)
+│   ├── xprt/                          ← C runtime (libxprt.a, built per platform)
+│   ├── scripts/                       ← build.sh, install.sh, package_release.sh
+│   ├── docs/                          ← manual, language reference, guides
+│   ├── RELEASING.md                   ← distribution design
+│   └── VERSION                        ← single source of truth for the version
 │
-├── xpm                   ← package manager
-├── xpm-registry          ← package index (TOML)
-├── fusion-ui             ← UI framework (separate repo)
-│   ├── include/xp/       ← flux, modifier, node, theme, animation
-│   ├── engine/           ← layout, paint, diff engines
-│   ├── backends/         ← vulkan, metal, webgpu, opengl, console
-│   └── codegen/          ← android, ios, web packagers
-└── xforge                ← installer tool
+├── XPM                   ← package manager (written in XPhage)
+├── Spore                 ← registry index + validator + site generator
+└── xforge                ← toolchain manager (written in XPhage)
 ```
+
+Fusion UI will live in its own repository when the framework is built; it does not exist yet.
 
 ---
 
@@ -657,11 +768,11 @@ xphage-lang/              ← GitHub organization
 </tr>
 <tr>
 <td><b>License</b></td>
-<td>Apache 2.0</td>
+<td>AGPL-3.0</td>
 </tr>
 <tr>
-<td><b>Website</b></td>
-<td><a href="https://xphage.dev">xphage.dev</a></td>
+<td><b>Packages</b></td>
+<td><a href="https://xphage-lang.github.io/Spore">xphage-lang.github.io/Spore</a></td>
 </tr>
 </table>
 
@@ -671,40 +782,45 @@ xphage-lang/              ← GitHub organization
 
 ## Contributing
 
-Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting a PR.
+Contributions are welcome.
 
 ```bash
 # Clone
-git clone https://github.com/xphage-lang/xphage
-cd xphage
+git clone https://github.com/xphage-lang/XPhage
+cd XPhage
 
-# Build compiler
-bash scripts/build.sh
+# Build the compiler
+make                                # transpiler-only
+make LLVM=1 LLVM_ROOT=<dir> -j2     # with the LLVM backend
 
-# Run tests
-xphage test tests/
+# Run the golden test suite (all three backends must agree)
+make check
+make check BACKEND=llvm
+make check BACKEND=xil
 
 # Submit PR against: main branch
 ```
 
 **Areas that need help:**
 - Fusion UI GPU backends (Vulkan / Metal / WebGPU)
+- Closures/function values and the async runtime
+- `crypt` (OpenSSL) and `ai` (model runtime) implementations
 - Language Server Protocol implementation
 - Standard library expansion
 - Documentation and examples
-- Platform testing (Android, iOS, embedded)
+- Platform testing (macOS, Windows)
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [open issues](https://github.com/xphage-lang/xphage/issues).
+See [open issues](https://github.com/xphage-lang/XPhage/issues).
 
 ---
 
 ## Security
 
-Found a vulnerability? Please disclose responsibly:
+Found a vulnerability? Please disclose responsibly — either through GitHub's private vulnerability reporting, or by email to AeonCoreX, the organisation behind XPhage:
 
-**Email:** `security@xphage.dev`  
-**Response time:** 72 hours  
-**Policy:** [SECURITY.md](SECURITY.md)
+**Report:** [github.com/xphage-lang/XPhage/security/advisories/new](https://github.com/xphage-lang/XPhage/security/advisories/new)
+
+**Email:** [aeoncorexbd@gmail.com](mailto:aeoncorexbd@gmail.com)
 
 Do **not** open public issues for security vulnerabilities.
 
@@ -715,20 +831,18 @@ Do **not** open public issues for security vulnerabilities.
 ```
 Copyright 2026 AeonCoreX / cybernahid-dev
 
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, version 3 of the License.
 ```
 
-See [LICENSE](LICENSE) for full text.
+See [LICENSE](LICENSE) for the full AGPL-3.0 text.
 
 ---
 
 <div align="center">
 
-**Built by [cybernahid-dev](https://github.com/cybernahid-dev) · Owned by [AeonCoreX](https://aeoncorex.dev) · Hosted at [xphage-lang](https://github.com/xphage-lang)**
+**Built by [cybernahid-dev](https://github.com/cybernahid-dev) · Owned by AeonCoreX · Hosted at [xphage-lang](https://github.com/xphage-lang)**
 
 <br>
 

@@ -1,9 +1,46 @@
-// core -- Option<T> and Result<T, E>
+// core -- Option<T> and Result<T, E>, Ordering/cmp, Default/Clone,
+// numeric helpers (abs / pow / checked_*), and fmt (Display/Debug).
 //
 // Written in XPhage itself (generic enums + generic pulses), not as compiler
 // built-ins: the same source is compiled by every backend, so it behaves the
 // same everywhere, and these are the two enums the `?` operator is defined
 // on (see include/xphage/enum_shape.hpp: Ok/Err and Some/None by shape).
+//
+// Conventions for the additions:
+//   * Integer arithmetic WRAPS on overflow (two's complement), as
+//     docs/NUMERIC_TYPES.md guarantees for the language itself. The plain
+//     helpers (abs_int, pow_int, min/max, ...) follow that rule; the
+//     checked_* forms return Option and give None instead of wrapping.
+//     abs_int of the minimum int wraps to itself (there is no positive
+//     counterpart); checked_abs_int gives None there.
+//   * pow_int(base, exp): exp < 0 PANICS (an integer result cannot exist);
+//     0^0 is 1; overflow wraps. checked_pow_int returns None for both
+//     exp < 0 and overflow, and never panics.
+//   * Float comparison: NaN is unordered. partial_cmp_float returns
+//     Option<Ordering> (None when either side is NaN); cmp_float and the
+//     Cmp impl for float PANIC on NaN rather than inventing an order.
+//     min_float/max_float follow IEEE maximum/minimum: if exactly one side
+//     is NaN the other side is the result; NaN/NaN gives NaN.
+//   * cmp_str is byte-wise lexicographic order (the order of the `<`
+//     operator on str), not locale or Unicode-code-point order.
+//   * fmt_* render values exactly as `beam` and f-strings do (floats with
+//     6 significant digits). fmt_debug_str wraps a str in double quotes and
+//     does NOT escape its contents.
+//   * Default/Clone/Cmp/Display/Debug impls below are provided BY core: a
+//     program that links core must not define its own impl of the same
+//     nexus for the same type. Coverage: Default for int, float, bool, str,
+//     char, u64; Clone/Cmp/Display/Debug for the same types EXCEPT char --
+//     instance methods on a `char` receiver do not compile on any backend
+//     today (the C++ emitters name the receiver type `char*` / emit the C
+//     keyword `char`; LLVM types the receiver as a pointer against an i32
+//     return), so char has Default (an associated function, which works)
+//     and the free function fmt_char, but no Clone/Display/Debug impl.
+//     That is a compiler gap, recorded here rather than worked around.
+//   * Generic helpers (default_of, clone_of, min_of, fmt_of, ...) infer
+//     their type from the argument. The type must be inferable: pass a
+//     typed value or name the type (default_of<char>(...)). A bare char
+//     literal does not infer -- a pre-existing generic-inference
+//     limitation, the same on every backend.
 //
 //     ~link "core"
 //
@@ -149,4 +186,305 @@ pulse result_err_to_option<T, E>(r: Result<T, E>) -> Option<E> {
         diverge Result.Err(e) -> { return Option.Some(e) }
     }
     return Option.None
+}
+
+// ---------------------------------------------------------------- cmp
+
+enum Ordering {
+    Less
+    Equal
+    Greater
+}
+
+pulse ordering_is_less(o: Ordering) -> bool {
+    probe o {
+        diverge Ordering.Less -> { return true }
+        diverge Ordering.Equal -> { return false }
+        diverge Ordering.Greater -> { return false }
+    }
+    return false
+}
+
+pulse ordering_is_equal(o: Ordering) -> bool {
+    probe o {
+        diverge Ordering.Less -> { return false }
+        diverge Ordering.Equal -> { return true }
+        diverge Ordering.Greater -> { return false }
+    }
+    return false
+}
+
+pulse ordering_is_greater(o: Ordering) -> bool {
+    probe o {
+        diverge Ordering.Less -> { return false }
+        diverge Ordering.Equal -> { return false }
+        diverge Ordering.Greater -> { return true }
+    }
+    return false
+}
+
+pulse ordering_reverse(o: Ordering) -> Ordering {
+    probe o {
+        diverge Ordering.Less -> { return Ordering.Greater }
+        diverge Ordering.Equal -> { return Ordering.Equal }
+        diverge Ordering.Greater -> { return Ordering.Less }
+    }
+    return Ordering.Equal
+}
+
+pulse cmp_int(a: int, b: int) -> Ordering {
+    if a < b { return Ordering.Less }
+    if a > b { return Ordering.Greater }
+    return Ordering.Equal
+}
+
+// None when either side is NaN (NaN is unordered); see the header.
+pulse partial_cmp_float(a: float, b: float) -> Option<Ordering> {
+    if a != a || b != b { return Option.None }
+    if a < b { return Option.Some(Ordering.Less) }
+    if a > b { return Option.Some(Ordering.Greater) }
+    return Option.Some(Ordering.Equal)
+}
+
+// Panics on NaN; use partial_cmp_float when NaN is possible.
+pulse cmp_float(a: float, b: float) -> Ordering {
+    atom r = partial_cmp_float(a, b)
+    probe r {
+        diverge Option.Some(o) -> { return o }
+        diverge Option.None -> { panic("cmp_float: NaN is unordered") }
+    }
+    return Ordering.Equal
+}
+
+pulse cmp_str(a: str, b: str) -> Ordering {
+    if a < b { return Ordering.Less }
+    if a > b { return Ordering.Greater }
+    return Ordering.Equal
+}
+
+pulse min_int(a: int, b: int) -> int { if a <= b { return a } return b }
+pulse max_int(a: int, b: int) -> int { if a >= b { return a } return b }
+pulse clamp_int(v: int, lo: int, hi: int) -> int { return min_int(max_int(v, lo), hi) }
+
+// IEEE minimum/maximum: a NaN side loses to the other side.
+pulse min_float(a: float, b: float) -> float {
+    if a != a { return b }
+    if b != b { return a }
+    if a <= b { return a }
+    return b
+}
+
+pulse max_float(a: float, b: float) -> float {
+    if a != a { return b }
+    if b != b { return a }
+    if a >= b { return a }
+    return b
+}
+
+pulse clamp_float(v: float, lo: float, hi: float) -> float { return min_float(max_float(v, lo), hi) }
+
+pulse min_str(a: str, b: str) -> str { if a <= b { return a } return b }
+pulse max_str(a: str, b: str) -> str { if a >= b { return a } return b }
+
+// The comparison nexus: `a.cmp(b)`, reached through generic bounds
+// (method syntax on a concrete primitive is not available in source yet).
+// Instance methods are declared WITHOUT the `pulse` keyword; `pulse`
+// marks the receiver-less (associated) functions, as in Default below.
+nexus Cmp {
+    cmp(other: Self) -> Ordering
+    lt(other: Self) -> bool { return ordering_is_less(self.cmp(other)) }
+    le(other: Self) -> bool { return !ordering_is_greater(self.cmp(other)) }
+    gt(other: Self) -> bool { return ordering_is_greater(self.cmp(other)) }
+    ge(other: Self) -> bool { return !ordering_is_less(self.cmp(other)) }
+}
+
+impl Cmp for int {
+    cmp(other: Self) -> Ordering { return cmp_int(self, other) }
+}
+
+impl Cmp for str {
+    cmp(other: Self) -> Ordering { return cmp_str(self, other) }
+}
+
+// Panics on NaN, like cmp_float.
+impl Cmp for float {
+    cmp(other: Self) -> Ordering { return cmp_float(self, other) }
+}
+
+pulse min_of<T: Cmp>(a: T, b: T) -> T {
+    if ordering_is_greater(a.cmp(b)) { return b }
+    return a
+}
+
+pulse max_of<T: Cmp>(a: T, b: T) -> T {
+    if ordering_is_less(a.cmp(b)) { return b }
+    return a
+}
+
+// ------------------------------------------------------- Default / Clone
+
+nexus Default {
+    pulse default() -> Self
+}
+
+nexus Clone {
+    clone() -> Self
+}
+
+impl Default for int { pulse default() -> Self { return 0 } }
+impl Default for float { pulse default() -> Self { return 0.0 } }
+impl Default for bool { pulse default() -> Self { return false } }
+impl Default for str { pulse default() -> Self { return "" } }
+impl Default for char { pulse default() -> Self { return '\0' } }
+impl Default for u64 { pulse default() -> Self { return 0u64 } }
+
+impl Clone for int { clone() -> Self { return self } }
+impl Clone for float { clone() -> Self { return self } }
+impl Clone for bool { clone() -> Self { return self } }
+impl Clone for str { clone() -> Self { return self } }
+impl Clone for u64 { clone() -> Self { return self } }
+
+// The seed argument exists only to name the type; its value is ignored.
+pulse default_of<T: Default>(seed: T) -> T { return T::default() }
+
+pulse clone_of<T: Clone>(v: T) -> T { return v.clone() }
+
+// ------------------------------------------------------- numeric helpers
+
+pulse abs_int(x: int) -> int {
+    if x < 0 { return 0 - x }
+    return x
+}
+
+pulse abs_float(x: float) -> float {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+pulse sign_int(x: int) -> int {
+    if x < 0 { return -1 }
+    if x > 0 { return 1 }
+    return 0
+}
+
+// exp < 0 panics; 0^0 is 1; overflow wraps. See the header.
+pulse pow_int(base: int, exp: int) -> int {
+    if exp < 0 { panic("pow_int: negative exponent") }
+    shadow r = 1
+    shadow i = 0
+    while i < exp {
+        r = r * base
+        i = i + 1
+    }
+    return r
+}
+
+pulse checked_add_int(a: int, b: int) -> Option<int> {
+    if b > 0 && a > 9223372036854775807 - b { return Option.None }
+    if b < 0 && a < (-9223372036854775807 - 1) - b { return Option.None }
+    return Option.Some(a + b)
+}
+
+pulse checked_sub_int(a: int, b: int) -> Option<int> {
+    if b < 0 && a > 9223372036854775807 + b { return Option.None }
+    if b > 0 && a < (-9223372036854775807 - 1) + b { return Option.None }
+    return Option.Some(a - b)
+}
+
+// Division-based range checks (division truncates toward zero).
+pulse checked_mul_int(a: int, b: int) -> Option<int> {
+    if a == 0 || b == 0 { return Option.Some(0) }
+    if a > 0 {
+        if b > 0 {
+            if a > 9223372036854775807 / b { return Option.None }
+        } else {
+            if b < (-9223372036854775807 - 1) / a { return Option.None }
+        }
+    } else {
+        if b > 0 {
+            if a < (-9223372036854775807 - 1) / b { return Option.None }
+        } else {
+            if a < 9223372036854775807 / b { return Option.None }
+        }
+    }
+    return Option.Some(a * b)
+}
+
+pulse checked_div_int(a: int, b: int) -> Option<int> {
+    if b == 0 { return Option.None }
+    if a == -9223372036854775807 - 1 && b == -1 { return Option.None }
+    return Option.Some(a / b)
+}
+
+pulse checked_neg_int(a: int) -> Option<int> {
+    if a == -9223372036854775807 - 1 { return Option.None }
+    return Option.Some(0 - a)
+}
+
+pulse checked_abs_int(a: int) -> Option<int> {
+    if a == -9223372036854775807 - 1 { return Option.None }
+    return Option.Some(abs_int(a))
+}
+
+// None on overflow or exp < 0; never panics.
+pulse checked_pow_int(base: int, exp: int) -> Option<int> {
+    if exp < 0 { return Option.None }
+    shadow r = 1
+    shadow i = 0
+    while i < exp {
+        atom m = checked_mul_int(r, base)
+        probe m {
+            diverge Option.Some(v) -> { r = v }
+            diverge Option.None -> { return Option.None }
+        }
+        i = i + 1
+    }
+    return Option.Some(r)
+}
+
+// ---------------------------------------------------------------- fmt
+//
+// Minimal fmt (the roadmap's "fmt (Display/Debug)"): two nexuses plus
+// free-function forms. Rendering matches `beam` / f-strings exactly.
+// NOT here: format specifiers, padding/alignment, or a format-string
+// language -- f-strings already do interpolation, and no doc promises
+// more. fmt_debug_str does not escape the string it quotes.
+
+nexus Display {
+    display() -> str
+}
+
+nexus Debug {
+    debug() -> str
+}
+
+impl Display for int { display() -> str { return f"{self}" } }
+impl Display for float { display() -> str { return f"{self}" } }
+impl Display for bool { display() -> str { return f"{self}" } }
+impl Display for str { display() -> str { return self } }
+impl Display for u64 { display() -> str { return f"{self}" } }
+
+impl Debug for int { debug() -> str { return f"{self}" } }
+impl Debug for float { debug() -> str { return f"{self}" } }
+impl Debug for bool { debug() -> str { return f"{self}" } }
+impl Debug for str { debug() -> str { return f"\"{self}\"" } }
+impl Debug for u64 { debug() -> str { return f"{self}" } }
+
+pulse fmt_of<T: Display>(v: T) -> str { return v.display() }
+pulse debug_of<T: Debug>(v: T) -> str { return v.debug() }
+
+pulse fmt_int(v: int) -> str { return f"{v}" }
+pulse fmt_float(v: float) -> str { return f"{v}" }
+pulse fmt_bool(v: bool) -> str { return f"{v}" }
+pulse fmt_char(v: char) -> str { return f"{v}" }
+pulse fmt_str(v: str) -> str { return v }
+pulse fmt_debug_str(v: str) -> str { return f"\"{v}\"" }
+
+pulse fmt_ordering(o: Ordering) -> str {
+    probe o {
+        diverge Ordering.Less -> { return "Less" }
+        diverge Ordering.Equal -> { return "Equal" }
+        diverge Ordering.Greater -> { return "Greater" }
+    }
+    return "Equal"
 }

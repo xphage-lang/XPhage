@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// xphage_codegen_transpiler — C++ Transpiler Backend v4.0.0
+// xphage_codegen_transpiler — C++ Transpiler Backend
 // AST → portable C++17 source
 // AeonCoreX Lab
 // ============================================================

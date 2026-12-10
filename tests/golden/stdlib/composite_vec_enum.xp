@@ -1,0 +1,48 @@
+enum Color { Red Green Blue }
+forge Pt {
+    x: int
+    y: int
+}
+enum Shape {
+    Point(Pt)
+    Named(str)
+    Dot
+}
+pulse main() {
+    atom v: Vec<Color> = spawn Vec<Color> { }
+    v.push(Color.Red)
+    atom g: Color = Color.Green
+    v.push(g)
+    atom c = v.get(1)
+    probe c {
+        diverge Color.Green -> beam "green"
+        diverge Color.Red -> beam "red"
+        diverge Color.Blue -> beam "blue"
+    }
+    atom shapes: Vec<Shape> = spawn Vec<Shape> { }
+    atom sp: Shape = Shape.Point(spawn Pt { x: 5, y: 6 })
+    shapes.push(sp)
+    atom sn: Shape = Shape.Named("hi")
+    shapes.push(sn)
+    atom d: Shape = Shape.Dot
+    shapes.push(d)
+    atom s0 = shapes.get(0)
+    probe s0 {
+        diverge Shape.Point(p) -> beam f"point {p.x} {p.y}"
+        diverge Shape.Named(n) -> beam f"named {n}"
+        diverge Shape.Dot -> beam "dot"
+    }
+    atom s1 = shapes.get(1)
+    probe s1 {
+        diverge Shape.Point(p) -> beam f"point {p.x} {p.y}"
+        diverge Shape.Named(n) -> beam f"named {n}"
+        diverge Shape.Dot -> beam "dot"
+    }
+    atom s2 = shapes.get(2)
+    probe s2 {
+        diverge Shape.Point(p) -> beam f"point {p.x} {p.y}"
+        diverge Shape.Named(n) -> beam f"named {n}"
+        diverge Shape.Dot -> beam "dot"
+    }
+    beam f"len {shapes.len()}"
+}

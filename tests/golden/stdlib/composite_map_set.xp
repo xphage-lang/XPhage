@@ -1,0 +1,38 @@
+enum Color { Red Green Blue }
+forge Pt {
+    x: int
+    y: int
+}
+pulse main() {
+    atom m: Map<str, Pt> = spawn Map<str, Pt> { }
+    m.set("a", spawn Pt { x: 1, y: 2 })
+    atom p = m.get("a")
+    beam f"mapforge {p.x} {p.y} len {m.len()}"
+    atom mc: Map<str, Color> = spawn Map<str, Color> { }
+    atom bl: Color = Color.Blue
+    mc.set("k", bl)
+    atom c = mc.get("k")
+    probe c {
+        diverge Color.Blue -> beam "blue"
+        diverge Color.Red -> beam "red"
+        diverge Color.Green -> beam "green"
+    }
+    // Set<enum>: inline and bound constructions are the same value —
+    // duplicates are rejected structurally, never by pointer identity.
+    atom s: Set<Color> = spawn Set<Color> { }
+    beam f"set {s.add(Color.Red)} {s.add(Color.Red)} {s.add(Color.Blue)} len {s.len()} has {s.has(Color.Blue)}"
+    // Set<forge>: structural dedup of equal field values.
+    atom sf: Set<Pt> = spawn Set<Pt> { }
+    atom pa: Pt = spawn Pt { x: 1, y: 2 }
+    atom pb: Pt = spawn Pt { x: 1, y: 2 }
+    beam f"setforge {sf.add(pa)} {sf.add(pb)} len {sf.len()} has {sf.has(pb)}"
+    // Map<enum, int>: structural keys, overwrite keeps one entry.
+    atom mk: Map<Color, int> = spawn Map<Color, int> { }
+    atom r: Color = Color.Red
+    mk.set(r, 1)
+    mk.set(r, 2)
+    mk.set(Color.Green, 3)
+    beam f"mapkey len {mk.len()} val {mk.get(r)}"
+    atom ks = mk.keys()
+    beam f"keys {ks.len()}"
+}

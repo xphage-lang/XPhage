@@ -1,0 +1,31 @@
+empty err @0 unexpected end of input
+ws-only err @3 unexpected end of input
+trailing-comma-arr err @6 unexpected character
+trailing-comma-obj err @7 expected string key in object
+single-quotes err @1 expected string key in object
+unterminated-str err @4 unterminated string
+bad-escape err @3 invalid escape character
+bad-hex err @6 invalid hex digit in \u escape
+short-hex err @4 incomplete \u escape
+lone-high err @8 lone high surrogate in string
+lone-low err @8 lone low surrogate in string
+high-then-nonlow err @14 high surrogate not followed by a low surrogate
+arr-missing-comma err @3 expected ',' or ']' in array
+obj-missing-colon err @5 expected ':' after object key
+leading-zero err @1 trailing characters after JSON value
+trailing-dot err @0 invalid number: digit expected after decimal point
+empty-exponent err @0 invalid number: digit expected in exponent
+lone-minus err @0 invalid number
+plus err @0 unexpected character
+dot-five err @0 unexpected character
+nan-lit err @0 unexpected character
+inf-lit err @0 unexpected character
+short-lit err @0 invalid literal
+lit-trailing err @4 trailing characters after JSON value
+unterminated-arr err @4 expected ',' or ']' in array
+unterminated-obj err @6 expected ',' or '}' in object
+obj-missing-value err @5 unexpected character
+raw-tab-in-str err @2 unescaped control character in string
+overflow-num err @0 number out of range
+extra-bracket err @5 trailing characters after JSON value
+too-deep err @512 nesting too deep

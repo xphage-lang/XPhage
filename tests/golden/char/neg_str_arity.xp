@@ -1,0 +1,1 @@
+pulse main() { atom s = "x"  beam s.byte_at() }

@@ -1,0 +1,40 @@
+forge Holder {
+    parts: Vec<int>
+    label: str
+}
+pulse main() {
+    // Vec<Vec<int>>: value semantics at the element boundary —
+    // push stores a copy, get returns a copy.
+    atom vv: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    atom inner: Vec<int> = spawn Vec<int> { }
+    inner.push(1)
+    vv.push(inner)
+    inner.push(7)
+    atom got = vv.get(0)
+    beam f"stored inner len {got.len()}"
+    got.push(2)
+    atom again = vv.get(0)
+    beam f"after push-through-get len {again.len()}"
+    // A forge with a Vec field, stored in a Vec: the stored element's
+    // Vec is independent of the original forge's Vec.
+    atom hs: Vec<Holder> = spawn Vec<Holder> { }
+    atom ps: Vec<int> = spawn Vec<int> { }
+    ps.push(10)
+    ps.push(20)
+    atom h: Holder = spawn Holder { parts: ps, label: "h" }
+    hs.push(h)
+    ps.push(99)
+    atom g0 = hs.get(0)
+    beam f"holder {g0.label} parts {g0.parts.len()} sum {g0.parts.get(0) + g0.parts.get(1)}"
+    // A plain Vec<Vec<int>> parameter is a deep copy too.
+    atom r = outer_len(vv)
+    beam f"param {r} vv len {vv.len()}"
+}
+pulse outer_len(v: Vec<Vec<int>>) -> int {
+    atom inner2: Vec<int> = spawn Vec<int> { }
+    inner2.push(5)
+    v.push(inner2)
+    atom g = v.get(0)
+    g.push(8)
+    return v.len() * 10 + g.len()
+}

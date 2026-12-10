@@ -1,0 +1,24 @@
+forge Pt {
+    x: int
+    y: int
+}
+pulse main() {
+    atom v: Vec<Pt> = spawn Vec<Pt> { }
+    shadow i: int = 0
+    while i < 10000 {
+        v.push(spawn Pt { x: i, y: i * 2 })
+        i = i + 1
+    }
+    shadow sum: int = 0
+    shadow j: int = 0
+    while j < 10000 {
+        atom p = v.get(j)
+        sum = sum + p.x + p.y
+        j = j + 1
+    }
+    beam f"len {v.len()} sum {sum}"
+    atom mid = v.get(5000)
+    beam f"mid {mid.x} {mid.y}"
+    atom last = v.pop()
+    beam f"pop {last.x} {last.y} len {v.len()}"
+}

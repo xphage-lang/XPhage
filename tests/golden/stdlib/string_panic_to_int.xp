@@ -1,0 +1,6 @@
+~link "string"
+pulse main() {
+    beam f"before"
+    atom n = str_to_int("12x")
+    beam f"after {n}"
+}

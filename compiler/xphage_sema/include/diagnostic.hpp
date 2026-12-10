@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// X-Phage Diagnostic Engine v1.0.0
+// X-Phage Diagnostic Engine
 //
 // Structured compiler diagnostics, modeled on rustc's diagnostic
 // system: every error/warning carries a stable code, a primary
