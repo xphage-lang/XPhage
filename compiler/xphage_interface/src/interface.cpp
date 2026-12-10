@@ -56,6 +56,18 @@
   #undef FALSE
 #endif
 
+// Generated programs link std::filesystem: libstdc++fs only exists
+// with GCC/libstdc++ (and only needed pre-GCC 9); Apple Clang/libc++
+// has no such library and ld rejects -lstdc++fs on macOS. CMakeLists
+// already excludes it on APPLE for the compiler itself — the
+// generated-program link commands must match (macOS CI smoke,
+// 2026-12-10: first run never reached this step).
+#if defined(__APPLE__) || defined(_WIN32)
+  #define XP_FS_LINK_LIB ""
+#else
+  #define XP_FS_LINK_LIB " -lstdc++fs"
+#endif
+
 namespace xphage::interface {
 
 // Renders diagnostics produced by a pass that runs after semantic analysis
@@ -438,7 +450,7 @@ CompileResult compile(const CompileConfig& cfg) {
 #ifdef _WIN32
         cc = "g++ \"" + cpp_out + "\" -o \"" + cfg.output_path + ".exe\" -std=c++17 -fwrapv -Wno-overflow -pthread";
 #else
-        cc = "c++ \"" + cpp_out + "\" -o \"" + cfg.output_path + "\" -std=c++17 -fwrapv -Wno-overflow -pthread -lstdc++fs";
+        cc = "c++ \"" + cpp_out + "\" -o \"" + cfg.output_path + "\" -std=c++17 -fwrapv -Wno-overflow -pthread" XP_FS_LINK_LIB;
 #endif
         if (cfg.optimize) cc += " -O3";
         for (auto& lib : cfg.link_libs) cc += " " + lib;
@@ -487,7 +499,7 @@ CompileResult compile(const CompileConfig& cfg) {
 #ifdef _WIN32
     cc = "g++ \"" + cpp_out + "\" -o \"" + cfg.output_path + ".exe\" -std=c++17 -fwrapv -Wno-overflow -pthread";
 #else
-    cc = "c++ \"" + cpp_out + "\" -o \"" + cfg.output_path + "\" -std=c++17 -fwrapv -Wno-overflow -pthread -lstdc++fs";
+    cc = "c++ \"" + cpp_out + "\" -o \"" + cfg.output_path + "\" -std=c++17 -fwrapv -Wno-overflow -pthread" XP_FS_LINK_LIB;
 #endif
     if (cfg.optimize) cc += " -O3";
     for (auto& lib : cfg.link_libs) cc += " " + lib;
@@ -1045,7 +1057,7 @@ CompileResult compile_xp(const CompileConfig& cfg) {
         res.warnings.push_back("iOS: generated C++ at " + cpp_out);
 #else
         std::string cc_x = "c++ \"" + cpp_out + "\" -o \"" + cfg.output_path
-                       + "\" -std=c++17 -fwrapv -Wno-overflow -pthread -lstdc++fs";
+                       + "\" -std=c++17 -fwrapv -Wno-overflow -pthread" XP_FS_LINK_LIB;
         if (cfg.optimize) cc_x += " -O3";
         for (auto& lib : cfg.link_libs) cc_x += " " + lib;
         cc_x += xprt_link_suffix();
@@ -1079,7 +1091,7 @@ CompileResult compile_xp(const CompileConfig& cfg) {
     res.warnings.push_back("iOS: generated C++ at " + cpp_out);
 #else
     std::string cc = "c++ \"" + cpp_out + "\" -o \"" + cfg.output_path
-                   + "\" -std=c++17 -fwrapv -Wno-overflow -pthread -lstdc++fs";
+                   + "\" -std=c++17 -fwrapv -Wno-overflow -pthread" XP_FS_LINK_LIB;
     if (cfg.optimize) cc += " -O3";
     for (auto& lib : cfg.link_libs) cc += " " + lib;
     cc += xprt_link_suffix();
@@ -1228,7 +1240,7 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
 
 #if !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
         std::string cc_x = "c++ \"" + cpp_out + "\" -o \"" + base_cfg.output_path
-                       + "\" -std=c++17 -fwrapv -Wno-overflow -pthread -lstdc++fs";
+                       + "\" -std=c++17 -fwrapv -Wno-overflow -pthread" XP_FS_LINK_LIB;
         if (base_cfg.optimize) cc_x += " -O3";
         for (auto& lib : base_cfg.link_libs) cc_x += " " + lib;
         cc_x += xprt_link_suffix();
@@ -1256,7 +1268,7 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
 
 #if !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
     std::string cc = "c++ \"" + cpp_out + "\" -o \"" + base_cfg.output_path
-                   + "\" -std=c++17 -fwrapv -Wno-overflow -pthread -lstdc++fs";
+                   + "\" -std=c++17 -fwrapv -Wno-overflow -pthread" XP_FS_LINK_LIB;
     if (base_cfg.optimize) cc += " -O3";
     for (auto& lib : base_cfg.link_libs) cc += " " + lib;
     cc += xprt_link_suffix();

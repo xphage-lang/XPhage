@@ -21,7 +21,47 @@
 
 #ifdef _WIN32
   #include <windows.h>
+  #include <direct.h>   /* _mkdir, _getcwd, _chdir */
+  #include <io.h>       /* _open, _close, _fileno */
+  #include <process.h>  /* _getpid */
+  #include <tlhelp32.h> /* parent-pid lookup */
   #define xprt_sleep_ms(ms) Sleep((DWORD)(ms))
+  /* MSVC has no POSIX names for these; map to the CRT equivalents.
+     All _WIN32-only: POSIX builds are untouched. */
+  #define strdup _strdup
+  #define fileno _fileno
+  #define getpid _getpid
+  #define getcwd _getcwd
+  #define chdir _chdir
+  #define open _open
+  #define close _close
+  #define popen _popen
+  #define pclose _pclose
+  #ifndef S_ISREG
+    #define S_ISREG(m) (((m) & S_IFMT) == S_IFREG)
+  #endif
+  #ifndef S_ISDIR
+    #define S_ISDIR(m) (((m) & S_IFMT) == S_IFDIR)
+  #endif
+  #ifndef ENOTDIR
+    #define ENOTDIR 20
+  #endif
+  #ifndef EISDIR
+    #define EISDIR 21
+  #endif
+  #ifndef ENAMETOOLONG
+    #define ENAMETOOLONG 36
+  #endif
+  /* MSVC has struct timespec but no clock_gettime. */
+  static int xp_clock_gettime(struct timespec* ts) {
+      FILETIME ft; GetSystemTimeAsFileTime(&ft);
+      unsigned long long v = ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+      v -= 116444736000000000ULL; /* 1601 -> 1970 epoch, 100ns units */
+      ts->tv_sec = (time_t)(v / 10000000ULL);
+      ts->tv_nsec = (long)((v % 10000000ULL) * 100);
+      return 0;
+  }
+  #define clock_gettime(clk, ts) xp_clock_gettime(ts)
 #else
   #include <unistd.h>
   #ifdef __APPLE__
@@ -760,7 +800,9 @@ void xprt_gc_collect(void) { /* arena GC — Phase 8 */ }
 // IO helpers (io stdlib)
 // ─────────────────────────────────────────────────────────────
 #include <sys/stat.h>
+#ifndef _WIN32
 #include <dirent.h>
+#endif
 #include <errno.h>
 #include <limits.h>
 
@@ -817,6 +859,23 @@ int xprt_io_mkdir(const char* path) {
 }
 
 XpStr* xprt_io_list_dir(const char* path) {
+#ifdef _WIN32
+    char pat[4096]; snprintf(pat, sizeof(pat), "%s\\*", path);
+    WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return xprt_str_new("");
+    XpStr* result = xprt_str_new("");
+    do {
+        if (strcmp(fd.cFileName,".")==0 || strcmp(fd.cFileName,"..")==0) continue;
+        XpStr* name = xprt_str_new(fd.cFileName);
+        XpStr* nl   = xprt_str_new("\n");
+        XpStr* tmp  = xprt_str_concat(result, name);
+        XpStr* tmp2 = xprt_str_concat(tmp, nl);
+        xprt_str_free(result); xprt_str_free(name); xprt_str_free(nl); xprt_str_free(tmp);
+        result = tmp2;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return result;
+#else
     DIR* d = opendir(path);
     if (!d) return xprt_str_new("");
     XpStr* result = xprt_str_new("");
@@ -832,6 +891,7 @@ XpStr* xprt_io_list_dir(const char* path) {
     }
     closedir(d);
     return result;
+#endif
 }
 
 XpStr* xprt_path_join(const char* a, const char* b) {
@@ -1078,11 +1138,13 @@ _Noreturn void xprt_panic(XpStr* msg) {
 // ─────────────────────────────────────────────────────────────
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifndef _WIN32
 #include <sys/wait.h>
-#include <fcntl.h>
 #include <dirent.h>
-#include <errno.h>
 #include <pwd.h>
+#endif
+#include <fcntl.h>
+#include <errno.h>
 
 static char*   xp_result_buf = NULL;
 static size_t  xp_result_cap = 0;
@@ -1223,7 +1285,7 @@ int64_t xprt_fs_copy(const char* src, const char* dst) {
     FILE* in = fopen(src, "rb");
     if (!in) return -xp_fail();
     struct stat st;
-    if (fstat(fileno(in), &st) == 0 && S_ISDIR(st.st_mode)) { fclose(in); errno = EISDIR; return -xp_fail(); }
+    if (stat(src, &st) == 0 && S_ISDIR(st.st_mode)) { fclose(in); errno = EISDIR; return -xp_fail(); }
     FILE* out = fopen(dst, "wb");
     if (!out) { int64_t k = -xp_fail(); fclose(in); return k; }
     char buf[65536]; size_t r; int64_t total = 0; int bad = 0;
@@ -1249,9 +1311,20 @@ static int xp_cmp_str(const void* a, const void* b) {
     return strcmp(*(const char* const*)a, *(const char* const*)b);
 }
 int64_t xprt_fs_list(const char* path) {
+    char** names = NULL; size_t cnt = 0, cap = 0;
+#ifdef _WIN32
+    char pat[4096]; snprintf(pat, sizeof(pat), "%s\\*", path);
+    WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = ENOENT; return xp_fail(); }
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        if (cnt == cap) { cap = cap ? cap * 2 : 32; names = (char**)realloc(names, cap * sizeof(char*)); }
+        names[cnt++] = strdup(fd.cFileName);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
     DIR* d = opendir(path);
     if (!d) return xp_fail();
-    char** names = NULL; size_t cnt = 0, cap = 0;
     struct dirent* e;
     while ((e = readdir(d)) != NULL) {
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
@@ -1259,6 +1332,7 @@ int64_t xprt_fs_list(const char* path) {
         names[cnt++] = strdup(e->d_name);
     }
     closedir(d);
+#endif
     if (cnt > 1) qsort(names, cnt, sizeof(char*), xp_cmp_str);
     size_t total = 0;
     for (size_t i = 0; i < cnt; i++) total += strlen(names[i]) + 1;
@@ -1290,7 +1364,12 @@ int64_t xprt_fs_is_file(const char* path) { struct stat st; return (stat(path, &
 
 int64_t xprt_fs_temp_file(void) {
     const char* dir = getenv("TMPDIR");
+#ifdef _WIN32
+    if (!dir || !*dir) dir = getenv("TEMP");
+    if (!dir || !*dir) dir = ".";
+#else
     if (!dir || !*dir) dir = "/tmp";
+#endif
     for (int i = 0; i < 1000; i++) {
         char path[4096];
         snprintf(path, sizeof(path), "%s/xphage_%ld_%d.tmp", dir, (long)getpid(), i);
@@ -1323,17 +1402,29 @@ int64_t xprt_sys_env_get(const char* key) {
 }
 int64_t xprt_sys_env_set(const char* key, const char* val) {
     if (!key || !*key || strchr(key, '=')) { errno = EINVAL; return xp_fail(); }
+#ifdef _WIN32
+    if (_putenv_s(key, val ? val : "") != 0) return xp_fail();
+#else
     if (setenv(key, val ? val : "", 1) != 0) return xp_fail();
+#endif
     xp_errmsg_buf[0] = '\0';
     return 0;
 }
 const char* xprt_sys_temp_dir(void) {
     const char* d = getenv("TMPDIR");
+#ifdef _WIN32
+    if (!d || !*d) d = getenv("TEMP");
+    xp_result_set((d && *d) ? d : ".");
+#else
     xp_result_set((d && *d) ? d : "/tmp");
+#endif
     return xprt_fs_result();
 }
 const char* xprt_sys_home_dir(void) {
     const char* h = getenv("HOME");
+#ifdef _WIN32
+    if (!h || !*h) h = getenv("USERPROFILE");
+#endif
     xp_result_set(h ? h : "");
     return xprt_fs_result();
 }
@@ -1366,7 +1457,12 @@ const char* xprt_sys_arch(void) {
 int64_t xprt_sys_is_64bit(void) { return sizeof(void*) == 8 ? 1 : 0; }
 int64_t xprt_sys_hostname(void) {
     char buf[256];
+#ifdef _WIN32
+    DWORD n = sizeof(buf);
+    if (!GetComputerNameA(buf, &n)) return xp_fail();
+#else
     if (gethostname(buf, sizeof(buf)) != 0) return xp_fail();
+#endif
     buf[sizeof(buf) - 1] = '\0';
     xp_result_set(buf);
     xp_errmsg_buf[0] = '\0';
@@ -1375,10 +1471,14 @@ int64_t xprt_sys_hostname(void) {
 int64_t xprt_sys_username(void) {
     const char* u = getenv("USER");
     if (!u || !*u) u = getenv("LOGNAME");
+#ifdef _WIN32
+    if (!u || !*u) u = getenv("USERNAME");
+#else
     if (!u || !*u) {
         struct passwd* pw = getpwuid(getuid());
         if (pw) u = pw->pw_name;
     }
+#endif
     if (!u || !*u) { errno = ENOENT; return xp_fail(); }
     xp_result_set(u);
     xp_errmsg_buf[0] = '\0';
@@ -1438,7 +1538,22 @@ const char* xprt_arg_get(int64_t i) {
     return xp_args[i];
 }
 int64_t xprt_sys_pid(void)  { return (int64_t)getpid(); }
-int64_t xprt_sys_ppid(void) { return (int64_t)getppid(); }
+int64_t xprt_sys_ppid(void) {
+#ifdef _WIN32
+    DWORD me = GetCurrentProcessId(); int64_t ppid = -1;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32 pe; pe.dwSize = sizeof(pe);
+        if (Process32First(snap, &pe)) do {
+            if (pe.th32ProcessID == me) { ppid = (int64_t)pe.th32ParentProcessID; break; }
+        } while (Process32Next(snap, &pe));
+        CloseHandle(snap);
+    }
+    return ppid;
+#else
+    return (int64_t)getppid();
+#endif
+}
 int64_t xprt_sys_exec(const char* cmd) {
     if (!cmd) return -1;
     int rc = system(cmd);

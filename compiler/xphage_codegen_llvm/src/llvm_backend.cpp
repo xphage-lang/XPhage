@@ -4621,7 +4621,9 @@ bool link_binary(const std::vector<std::string>& objs,
     for (auto& o : objs) cmd += " \"" + o + "\"";
     if (!xprt_lib.empty()) cmd += " \"" + xprt_lib + "\"";
     cmd += " -lm -lpthread";
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__APPLE__)
+    // libstdc++fs is GCC-only; Apple Clang/libc++ has no such
+    // library (see XP_FS_LINK_LIB in interface.cpp).
     cmd += " -lstdc++fs";
 #endif
     cmd += " -o \"" + output_bin + "\"";
