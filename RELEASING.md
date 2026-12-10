@@ -213,11 +213,11 @@ do not track which LLVM tree they were built against.
    `git tag v0.1.0 && git push origin v0.1.0`
 3. `.github/workflows/release.yml` runs automatically:
    - **Matrix** (native runners, free for public repos):
-     `x86_64-unknown-linux-gnu` (ubuntu-latest),
+     `x86_64-unknown-linux-gnu` (ubuntu-24.04),
      `aarch64-apple-darwin` (macos-15, arm64),
      `x86_64-apple-darwin` (macos-15-intel, native Intel),
-     `x86_64-pc-windows-msvc` (windows-latest).
-     macOS labels are pinned explicitly — macos-14 was retired
+     `x86_64-pc-windows-msvc` (windows-2022).
+     All labels are pinned explicitly, never `-latest` — macos-14 was retired
      2026-11-02, macos-latest is a moving target (now macos-26),
      and -large/-xlarge are paid larger runners.
    - **LLVM 18** per platform: apt `llvm-18-dev` (Linux),

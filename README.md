@@ -4,11 +4,12 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-0.1.0-6C63FF?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0xMiAyQzYuNDggMiAyIDYuNDggMiAxMnM0LjQ4IDEwIDEwIDEwIDEwLTQuNDggMTAtMTBTMTcuNTIgMiAxMiAyem0tMiAxNWwtNS01IDEuNDEtMS40MUwxMCAxNC4xN2w3LjU5LTcuNTlMMTkgOGwtOSA5eiIvPjwvc3ZnPg==)](https://github.com/xphage-lang/XPhage/releases)
-[![License](https://img.shields.io/badge/license-AGPL--3.0-00E5FF?style=for-the-badge)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-E040FB?style=for-the-badge)](https://github.com/xphage-lang/XPhage/releases)
-[![Build](https://img.shields.io/badge/build-passing-22C55E?style=for-the-badge)](https://github.com/xphage-lang/XPhage/actions)
-[![Release](https://img.shields.io/badge/v0.1.0-first%20stable%20release-F97316?style=for-the-badge)](CHANGELOG.md)
+[![CI](https://github.com/xphage-lang/XPhage/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/xphage-lang/XPhage/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/xphage-lang/XPhage?style=flat&label=release&color=6C63FF)](https://github.com/xphage-lang/XPhage/releases/latest)
+[![License](https://img.shields.io/badge/license-AGPL--3.0-00B8D4?style=flat)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-E040FB?style=flat)](https://github.com/xphage-lang/XPhage/releases)
+[![LLVM](https://img.shields.io/badge/LLVM-18%20%7C%2023%20verified-262D3A?style=flat)](RELEASING.md)
+[![Backends](https://img.shields.io/badge/backends-transpiler%20%7C%20LLVM%20%7C%20XIL-F97316?style=flat)](CHANGELOG.md)
 
 <br>
 
