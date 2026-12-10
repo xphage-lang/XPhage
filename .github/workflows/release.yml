@@ -36,6 +36,11 @@ jobs:
   build:
     name: ${{ matrix.triple }}
     runs-on: ${{ matrix.os }}
+    # 60 min: the Windows leg with a cold LLVM cache downloads +
+    # extracts the ~2 GB tarball on a slow runner disk (install
+    # alone took ~30 min in CI, 2026-12-10); the cache below makes
+    # repeat runs fast, but a cold run must be able to finish.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -115,8 +120,18 @@ jobs:
       # our LLVM backend. The clang+llvm tarball below is the
       # artefact that can; it is MSVC-built, so the compiler is
       # built with MSVC too (Visual Studio generator).
-      - name: Install LLVM 18 (Windows, llvmorg prebuilt tarball)
+      # Cache the extracted LLVM tree (same key as ci.yml, so a
+      # warm CI cache also speeds releases): download+extract is
+      # ~30 min on a Windows runner. Key pins the exact version.
+      - name: Cache LLVM 18 (extracted tarball, Windows)
+        id: llvm-cache
         if: matrix.llvm == 'prebuilt'
+        uses: actions/cache@v4
+        with:
+          path: clang+llvm-18.1.8-x86_64-pc-windows-msvc
+          key: windows-llvm-18.1.8-x86_64-pc-windows-msvc-v1
+      - name: Install LLVM 18 (Windows, llvmorg prebuilt tarball)
+        if: matrix.llvm == 'prebuilt' && steps.llvm-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz"
@@ -125,7 +140,13 @@ jobs:
           $actual = (Get-FileHash -Algorithm SHA256 llvm.tar.xz).Hash.ToLower()
           if ($actual -ne $sha) { throw "LLVM tarball SHA-256 mismatch: $actual" }
           tar -xf llvm.tar.xz
-          $dir = (Get-ChildItem -Directory -Filter "clang+llvm-*" | Select-Object -First 1).FullName
+          Remove-Item llvm.tar.xz
+      - name: Point CMake at LLVM 18 (Windows)
+        if: matrix.llvm == 'prebuilt'
+        shell: pwsh
+        run: |
+          $dir = (Resolve-Path "clang+llvm-18.1.8-x86_64-pc-windows-msvc").Path
+          if (-not (Test-Path "$dir\bin\llvm-config.exe")) { throw "llvm-config.exe missing under $dir" }
           "LLVM_DIR=$dir\lib\cmake\llvm" | Out-File -Append $env:GITHUB_ENV
 
       - name: Install build tools (macOS x86_64, no LLVM)

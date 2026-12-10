@@ -163,7 +163,12 @@ jobs:
   windows:
     name: Windows x86_64 (MSVC + LLVM 18, smoke)
     runs-on: windows-2022
-    timeout-minutes: 30
+    # 60, not 30: a cold-cache run downloads + extracts the ~2 GB
+    # LLVM tarball on a slow Windows runner disk (AV scanning every
+    # file) — the install step alone took 29m55s and the job was
+    # cancelled at the old 30-minute timeout (2026-12-10). With the
+    # cache below, repeat runs skip that entirely.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       # LLVM on Windows: the official installer / Chocolatey
@@ -177,7 +182,19 @@ jobs:
       # Studio generator below, not Ninja/MinGW. Same approach
       # as release.yml. (None of this has run on a real Windows
       # runner yet — see RELEASING.md.)
+      # Cache the extracted LLVM tree: download+extract is ~30 min
+      # on a Windows runner (see timeout note above); a cache hit
+      # makes install near-instant. Key pins the exact version —
+      # bump the key when the LLVM version changes. Cache is
+      # per-branch; the first run on main populates it.
+      - name: Cache LLVM 18 (extracted tarball)
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: clang+llvm-18.1.8-x86_64-pc-windows-msvc
+          key: windows-llvm-18.1.8-x86_64-pc-windows-msvc-v1
       - name: Install LLVM 18 (llvmorg prebuilt tarball, checksum-verified)
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz"
@@ -186,7 +203,12 @@ jobs:
           $actual = (Get-FileHash -Algorithm SHA256 llvm.tar.xz).Hash.ToLower()
           if ($actual -ne $sha) { throw "LLVM tarball SHA-256 mismatch: $actual" }
           tar -xf llvm.tar.xz
-          $dir = (Get-ChildItem -Directory -Filter "clang+llvm-*" | Select-Object -First 1).FullName
+          Remove-Item llvm.tar.xz
+      - name: Point CMake at LLVM 18
+        shell: pwsh
+        run: |
+          $dir = (Resolve-Path "clang+llvm-18.1.8-x86_64-pc-windows-msvc").Path
+          if (-not (Test-Path "$dir\bin\llvm-config.exe")) { throw "llvm-config.exe missing under $dir" }
           "LLVM_DIR=$dir\lib\cmake\llvm" | Out-File -Append $env:GITHUB_ENV
       # Generated programs currently link via `g++` (hardcoded in
       # interface.cpp), so MinGW g++ must be on PATH for the
