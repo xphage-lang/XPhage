@@ -27,20 +27,15 @@
 #include <unordered_set>
 
 #ifdef __APPLE__
-  #include <TargetConditionals.h>
-  // mach-o/dyld.h declares `enum DYLD_BOOL { FALSE, TRUE }` in the
-  // global namespace, which collides with the TRUE/FALSE enumerators
-  // of the AST token enum (xphage/ast.hpp, included above) — Apple
-  // Clang rejects the redefinition (first macOS CI run, 2026-12-10).
-  // Rename dyld's enumerators via macros for the duration of the
-  // include; the only dyld API used here is _NSGetExecutablePath,
-  // which does not reference TRUE/FALSE.
-  #define TRUE XP_DYLD_TRUE
-  #define FALSE XP_DYLD_FALSE
-  #include <mach-o/dyld.h>
-  #undef TRUE
-  #undef FALSE
+  // Do NOT include <mach-o/dyld.h>: it declares
+  // `enum DYLD_BOOL { FALSE, TRUE }` in the global namespace (and
+  // #undefs TRUE/FALSE first, defeating macro-rename guards), which
+  // collides with the TRUE/FALSE enumerators of the AST token enum
+  // (xphage/ast.hpp) — Apple Clang rejects the redefinition
+  // (macOS CI, 2026-12-10). The only dyld API needed is
+  // _NSGetExecutablePath, a stable libSystem ABI, declared here.
   #include <cstdint>
+  extern "C" int _NSGetExecutablePath(char* buf, uint32_t* bufsize);
 #endif
 #ifdef _WIN32
   #ifndef WIN32_LEAN_AND_MEAN
