@@ -4,7 +4,7 @@
 #
 #   irm https://raw.githubusercontent.com/xphage-lang/XPhage/main/scripts/install.ps1 | iex
 #   .\install.ps1 [-Version 0.1.0]
-#   .\install.ps1 -FromLocal xphage-0.1.0-x86_64-pc-windows-msvc.zip
+#   .\install.ps1 -FromLocal xphage-0.1.0-x86_64-pc-windows-gnu.zip
 #
 # Detects arch -> target triple, downloads the matching asset +
 # SHA256SUMS from GitHub Releases (xphage-lang/XPhage), verifies
@@ -34,8 +34,17 @@ $Version = $Version -replace '^v', ''
 function Info($m) { Write-Host "info: $m" }
 function Die($m)  { Write-Host "error: $m" -ForegroundColor Red; exit 1 }
 
-$arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
-$Triple = "$arch-pc-windows-msvc"
+# PROCESSOR_ARCHITEW6432 is set when a 32-bit/x64-emulated
+# PowerShell runs on ARM64 Windows; check both so an emulated
+# shell still installs the native ARM64 archive.
+$IsArm = ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") -or
+         ($env:PROCESSOR_ARCHITEW6432 -eq "ARM64")
+# x86_64 archive is MinGW/GCC-built (MSYS2 MinGW64) -> -gnu.
+# ARM64 archive is clang/libc++-built (MSYS2 CLANGARM64; no
+# GCC port exists for Windows ARM64) -> -gnullvm, the Rust
+# spelling for that LLVM/MinGW ABI. Neither is -msvc.
+$Triple = if ($IsArm) { "aarch64-pc-windows-gnullvm" }
+          else        { "x86_64-pc-windows-gnu" }
 
 $Tmp = Join-Path $env:TEMP "xphage-install-$PID"
 New-Item -ItemType Directory -Force -Path $Tmp | Out-Null
@@ -114,6 +123,11 @@ try {
     # Windows). The shim sets XPHAGE_HOME, so home resolution
     # does not depend on the exe location.
     Copy-Item (Join-Path $Tc "src\bin\xphage.exe") (Join-Path $Tc "bin\xphage.exe")
+    # The exe needs its bundled MSYS2 runtime DLLs (libLLVM-*.dll
+    # etc.) next to it — copy them alongside, or the toolchain
+    # bin copy will not start on a machine without MSYS2.
+    Get-ChildItem (Join-Path $Tc "src\bin\*.dll") -ErrorAction SilentlyContinue |
+        ForEach-Object { Copy-Item $_.FullName (Join-Path $Tc "bin\$($_.Name)") }
 
     $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     @(
@@ -155,7 +169,7 @@ try {
     Write-Host "  $XforgeHome\bin"
     Write-Host ""
     Write-Host "Then:  xphage --version"
-    Write-Host "Note:  compiling programs also needs MinGW g++ on PATH"
+    Write-Host "Note:  compiling programs also needs MSYS2 g++ on PATH"
     Write-Host "       for the final link (not yet verified on Windows)"
     Write-Host "       - see RELEASING.md."
 }

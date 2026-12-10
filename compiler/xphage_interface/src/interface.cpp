@@ -44,7 +44,15 @@
   #ifndef NOMINMAX
     #define NOMINMAX  // keep std::min/std::max usable after windows.h
   #endif
+  // windows.h typedefs PROC and ATOM at global scope, which
+  // clash with the TokenType enumerators of the same name
+  // (ast.hpp, global unscoped enum). Rename the Win32 typedefs
+  // for the duration of the include; this file uses neither.
+  #define PROC XP_WIN32_PROC
+  #define ATOM XP_WIN32_ATOM
   #include <windows.h>
+  #undef PROC
+  #undef ATOM
   // windows.h defines TRUE/FALSE as macros (1/0); undef them so the
   // AST token enumerators of the same name stay usable below.
   #undef TRUE
@@ -96,8 +104,13 @@ static std::string read_file(const std::string& p) {
 }
 
 static std::string detect_target() {
+  // The Windows triple must name the toolchain that will link
+  // the generated object: MinGW g++ (the shipped Windows build
+  // and the hardcoded link step) is -gnu, MSVC is -msvc.
 #if defined(__aarch64__) || defined(_M_ARM64)
-  #ifdef _WIN32
+  #if defined(__MINGW32__)
+    return "aarch64-pc-windows-gnu";
+  #elif defined(_WIN32)
     return "aarch64-pc-windows-msvc";
   #elif defined(__APPLE__)
     return "arm64-apple-macosx11.0";
@@ -105,7 +118,9 @@ static std::string detect_target() {
     return "aarch64-linux-gnu";
   #endif
 #else
-  #ifdef _WIN32
+  #if defined(__MINGW32__)
+    return "x86_64-pc-windows-gnu";
+  #elif defined(_WIN32)
     return "x86_64-pc-windows-msvc";
   #elif defined(__APPLE__)
     return "x86_64-apple-macosx10.15";
@@ -188,7 +203,15 @@ static std::string find_xprt_lib() {
 }
 static std::string xprt_link_suffix() {
     std::string lib = find_xprt_lib();
-    return lib.empty() ? std::string() : (" \"" + lib + "\"");
+    std::string suffix = lib.empty() ? std::string() : (" \"" + lib + "\"");
+#ifdef _WIN32
+    // xprt's net primitives are Winsock2-backed on Windows, so a
+    // generated program pulling xprt_net_* out of the archive
+    // needs ws2_32 after it on the link line. Naming it always
+    // is harmless for programs that never touch net.
+    suffix += " -lws2_32";
+#endif
+    return suffix;
 }
 
 // Shared LLVM-backend codegen+link path, used by every compile

@@ -190,6 +190,12 @@ if(ENABLE_LLVM)
     # LLVMInitializeXCoreAsmPrinter), the old list named a
     # non-existent "webassembly" component, and the "all"
     # component maps to nothing on LLVM 23.
+    # On MinGW/MSYS2 this glob matches libLLVM-<major>.dll.a
+    # (the import library for the shared libLLVM-<major>.dll —
+    # MSYS2 ships no static component archives) plus the few
+    # tool-only static libs; linking the import lib is enough,
+    # and the release archive bundles the DLL next to the exe
+    # (release.yml). On MSVC it matches the static LLVM*.lib.
     file(GLOB LLVM_LIBS
         "${LLVM_LIBRARY_DIRS}/libLLVM*.a"
         "${LLVM_LIBRARY_DIRS}/LLVM*.lib")
@@ -223,20 +229,24 @@ if(ENABLE_LLVM)
     if(WIN32)
         # LLVMSupport's Windows system libraries (the list LLVM's
         # own lib/Support/CMakeLists.txt declares; globbing the
-        # .lib files above drops the imported targets that would
-        # carry these). The VS generator's default libs already
-        # cover shell32/ole32/uuid/advapi32, but psapi and ntdll
-        # are NOT defaults — without them the Windows link fails
-        # with LNK2019 (GetProcessMemoryInfo, RtlGetLastNtStatus).
-        # dbghelp is LLVMSymbolize's. All are Windows SDK libs, so
-        # naming them is safe even when unreferenced.
+        # archives above drops the imported targets that would
+        # carry these). Plain names work for both linkers: MSVC
+        # resolves psapi.lib etc. from the Windows SDK, MinGW
+        # resolves libpsapi.a etc. from its own import libs.
+        # psapi/ntdll are not MSVC default libs — without them
+        # the MSVC link fails with LNK2019 (GetProcessMemoryInfo,
+        # RtlGetLastNtStatus). dbghelp is LLVMSymbolize's. Naming
+        # them is safe even when unreferenced.
         list(APPEND LLVM_LIBS
             psapi shell32 ole32 uuid advapi32 ws2_32 ntdll dbghelp)
         # LLVMDebugInfoPDB (DIA reader) needs diaguids.lib from
         # the VS DIA SDK, which is not on the default lib path.
-        # Link it only when actually found — naming it blindly
-        # would turn a possible LNK2019 into a certain LNK1104
-        # on machines without the DIA SDK.
+        # MSVC only: under MinGW the DIA reader lives inside
+        # libLLVM-<major>.dll, and feeding a VS .lib to the GNU
+        # linker would be wrong. Link it only when actually
+        # found — naming it blindly would turn a possible
+        # LNK2019 into a certain LNK1104 without the DIA SDK.
+        if(MSVC)
         find_library(XPHAGE_DIAGUIDS_LIB NAMES diaguids
             HINTS "$ENV{VSINSTALLDIR}/DIA SDK/lib/amd64"
                   "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/DIA SDK/lib/amd64"
@@ -245,6 +255,7 @@ if(ENABLE_LLVM)
                   "C:/Program Files/Microsoft Visual Studio/2022/BuildTools/DIA SDK/lib/amd64")
         if(XPHAGE_DIAGUIDS_LIB)
             list(APPEND LLVM_LIBS ${XPHAGE_DIAGUIDS_LIB})
+        endif()
         endif()
     endif()
 
@@ -284,7 +295,9 @@ target_link_libraries(xphage PRIVATE
 # Self-contained release tree (the tarball layout): the binary
 # finds library/ and xprt/ relative to its own path (bin/../)
 # when XPHAGE_HOME is unset, so these must stay siblings of bin/.
-#   bin/xphage(.exe)  library/  xprt/{libxprt.a|xprt.lib,xprt.h}
+#   bin/xphage(.exe)  library/  xprt/{libxprt.a,xprt.h}
+#   (Windows/MinGW: bin/*.dll runtime DLLs are bundled by
+#   release.yml next to the exe, not by CMake install.)
 #   include/  LICENSE  README.md  VERSION
 install(TARGETS xphage      DESTINATION bin)
 install(TARGETS xprt        DESTINATION xprt)

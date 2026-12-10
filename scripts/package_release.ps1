@@ -2,9 +2,13 @@
 # X-Phage release packaging for Windows (PowerShell companion
 # to package_release.sh; same layout, same naming).
 #
-# Produces xphage-<version>-x86_64-pc-windows-msvc.zip with a
-# single top-level directory containing:
-#   bin\xphage.exe  library\  xprt\xprt.lib  xprt\xprt.h
+# Produces xphage-<version>-<triple>.zip (x86_64-pc-windows-gnu
+# on x86_64, aarch64-pc-windows-gnullvm on ARM64 — the default
+# -Triple follows the host arch) with a single top-level
+# directory containing:
+#   bin\xphage.exe + bin\*.dll (bundled MSYS2 runtime DLLs,
+#   incl. libLLVM-<major>.dll)  library\  xprt\libxprt.a
+#   xprt\xprt.h
 #   include\  LICENSE  README.md  VERSION  BUILD-INFO
 #
 # Usage:
@@ -16,11 +20,11 @@
 #
 # NOTE: written carefully but not executed in the Linux dev
 # environment; exercised by the release workflow on
-# windows-latest. See RELEASING.md.
+# windows-2022 / windows-11-arm. See RELEASING.md.
 # ============================================================
 param(
     [string]$Version = "",
-    [string]$Triple = "x86_64-pc-windows-msvc",
+    [string]$Triple = "",  # default: host arch (see below)
     [string]$StagedDir = "",
     [string]$Backends = "transpiler,xil",
     [string]$Out = "dist"
@@ -30,6 +34,12 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 if (-not $Version) { $Version = (Get-Content VERSION -Raw).Trim() }
+if (-not $Triple) {
+    $IsArm = ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") -or
+             ($env:PROCESSOR_ARCHITEW6432 -eq "ARM64")
+    $Triple = if ($IsArm) { "aarch64-pc-windows-gnullvm" }
+              else        { "x86_64-pc-windows-gnu" }
+}
 $Name = "xphage-$Version-$Triple"
 
 if (-not $StagedDir) { throw "pass -StagedDir (cmake --install output)" }

@@ -24,15 +24,17 @@
 # (arm64) and macos-15-intel (x86_64, available until ~Aug
 # 2027) are the safe free standard runners. Same rule for the
 # other OSes (learned 2026-12-10, first real CI run):
-# windows-latest now resolves to windows-2025-vs2026, which
-# has NO Visual Studio 2022 — the "Visual Studio 17 2022"
-# CMake generator fails there; windows-2022 is the pinned
-# free standard runner that carries VS2022. ubuntu-latest is
+# windows-latest now resolves to windows-2025-vs2026, a moving
+# target; windows-2022 is the pinned free standard runner.
+# ubuntu-latest is
 # likewise a moving target; ubuntu-24.04 is pinned.
-#   windows      CMake build with the llvmorg LLVM 18 prebuilt,
-#                smoke test (non-blocking: generated-program
-#                linking on Windows is not yet verified — see
-#                RELEASING.md; failures are loud, never silent).
+#   windows      CMake/Ninja build with MSYS2 MinGW64 LLVM
+#                (pacman, no tarball download), smoke test
+#                (non-blocking: generated-program linking on
+#                Windows is not yet verified — see RELEASING.md;
+#                failures are loud, never silent).
+#   windows-arm64 same shape on windows-11-arm with MSYS2
+#                CLANGARM64 (clang + libc++, aarch64).
 #   docker       builds the Dockerfile and smoke-tests the
 #                image (the only place Docker is exercised).
 #
@@ -139,6 +141,14 @@ jobs:
       - name: Runtime archive
         run: make xprt
       - name: Smoke test (all built backends)
+        # XPHAGE_HOME is required here: the Makefile binaries live
+        # in build/std|llvm, so exe-relative home resolves to
+        # build/ (no xprt/ there), and the smoke runs from
+        # /tmp/smoke, so ./ does not find it either — generated
+        # programs then fail to link xprt_args_init. Point home
+        # at the checkout, where xprt/libxprt.a actually is.
+        env:
+          XPHAGE_HOME: ${{ github.workspace }}
         run: |
           mkdir -p /tmp/smoke && cd /tmp/smoke
           printf 'beam "hello from xphage"\n' > hello.xp
@@ -221,109 +231,223 @@ jobs:
           done
 
   windows:
-    name: Windows x86_64 (MSVC + LLVM 18, smoke)
+    name: Windows x86_64 (MinGW + MSYS2 LLVM, smoke)
     runs-on: windows-2022
-    # 60, not 30: a cold-cache run downloads + extracts the ~2 GB
-    # LLVM tarball on a slow Windows runner disk (AV scanning every
-    # file) — the install step alone took 29m55s and the job was
-    # cancelled at the old 30-minute timeout (2026-12-10). With the
-    # cache below, repeat runs skip that entirely.
-    timeout-minutes: 60
+    # 30 min is plenty now: the old job downloaded + extracted
+    # the ~700 MB llvmorg MSVC tarball and the install step
+    # alone took 20-48 min on the slow runner disk (AV scanning
+    # every file), timing out repeatedly (2026-12-10). MSYS2
+    # pacman installs MinGW64 LLVM from small .zst packages
+    # (~87 MB for llvm itself), and setup-msys2 caches them.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      # LLVM on Windows: the official installer / Chocolatey
-      # `choco install llvm` package is TOOLCHAIN-ONLY — it ships
-      # no llvm-config.exe, no LLVMConfig.cmake and no headers/
-      # import libraries, so it CANNOT build our LLVM backend.
-      # The artefact that can is the llvmorg clang+llvm tarball
-      # (headers + .lib files + tools, like the Linux/macOS
-      # tarballs). It is MSVC-built, so the compiler must be
-      # built with MSVC too (matching CRT) — hence the Visual
-      # Studio generator below, not Ninja/MinGW. Same approach
-      # as release.yml. (None of this has run on a real Windows
-      # runner yet — see RELEASING.md.)
-      # Cache the extracted LLVM tree: download+extract is ~30 min
-      # on a Windows runner (see timeout note above); a cache hit
-      # makes install near-instant. Key pins the exact version —
-      # bump the key when the LLVM version changes. Cache is
-      # per-branch; the first run on main populates it.
-      - name: Cache LLVM 18 (extracted tarball)
-        id: llvm-cache
-        uses: actions/cache@v4
+      # LLVM on Windows via MSYS2/MinGW64, NOT the official
+      # installer / Chocolatey `choco install llvm` (toolchain-
+      # only: no headers, no LLVMConfig.cmake, no import libs —
+      # cannot build our backend) and NOT the llvmorg MSVC
+      # tarball (see timeout note). The MSYS2 mingw-w64 package
+      # ships headers + lib/cmake/llvm + libLLVM-<major>.dll.a;
+      # as of 2026-12-10 it is LLVM 23.1.7, exactly a version
+      # the backend is golden-verified on (guards cover 16-23;
+      # CMake fails loudly outside that, so a future MSYS2 move
+      # to LLVM 24 turns this job red instead of silently
+      # shipping something untested). The compiler, xprt and
+      # generated programs are then all MinGW-built — one
+      # toolchain, matching the hardcoded `g++` link step —
+      # so the target triple is x86_64-pc-windows-gnu, honestly.
+      # setup-msys2 (not the runner's preinstalled C:\msys64):
+      # pinned action, cache:true caches the pacman packages,
+      # update:false skips the slow full-system upgrade.
+      - name: Set up MSYS2 (MinGW64 LLVM + toolchain)
+        uses: msys2/setup-msys2@v2
         with:
-          path: clang+llvm-18.1.8-x86_64-pc-windows-msvc
-          key: windows-llvm-18.1.8-x86_64-pc-windows-msvc-v2
-      - name: Install LLVM 18 (llvmorg prebuilt tarball, checksum-verified)
-        if: steps.llvm-cache.outputs.cache-hit != 'true'
+          msystem: MINGW64
+          update: false
+          cache: true
+          install: >-
+            mingw-w64-x86_64-llvm
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+      - name: LLVM version (must be within backend guards 16-23)
+        shell: msys2 {0}
+        run: |
+          /mingw64/bin/llvm-config.exe --version
+          pacman -Q mingw-w64-x86_64-llvm mingw-w64-x86_64-gcc
+      - name: Build (MinGW g++, Ninja, LLVM backend)
+        shell: msys2 {0}
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=/mingw64 \
+            -DENABLE_LLVM=ON -DLLVM_DIR=/mingw64/lib/cmake/llvm
+          cmake --build build --parallel
+      # MSYS2 LLVM is a shared libLLVM-<major>.dll, and the exe
+      # also needs the MinGW runtime DLLs. Stage the release
+      # layout (cmake --install: bin/ + library/ + xprt/) and
+      # bundle every /mingw64/bin DLL the exe depends on into
+      # stage/bin, exactly as release.yml packages it, then
+      # prove the staged exe runs with no MSYS2 on PATH — a
+      # missing DLL must fail CI, not a user's first --version.
+      # (Staging also avoids the source tree's xprt/libxprt.a,
+      # a Linux-built archive that must never link on Windows;
+      # the staged xprt/libxprt.a is the MinGW-built one.)
+      - name: Stage release layout + bundle runtime DLLs
+        shell: msys2 {0}
+        run: |
+          cmake --install build --prefix "$PWD/stage"
+          ldd stage/bin/xphage.exe | awk '/\/mingw64\/bin\// {print $3}' \
+            | sort -u | while read -r dll; do cp -v "$dll" stage/bin/; done
+          ls stage/bin/
+      - name: Staged exe runs without MSYS2 on PATH
         shell: pwsh
         run: |
-          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz"
-          $sha = "22c5907db053026cc2a8ff96d21c0f642a90d24d66c23c6d28ee7b1d572b82e8"
-          # curl.exe, not Invoke-WebRequest: faster and retries.
-          # SELECTIVE extract: a full extract writes the entire
-          # clang toolchain (thousands of files, each AV-scanned
-          # on the slow runner disk) and timed out at 48+ min
-          # (2026-12-10), so the cache never populated. Building
-          # the backend needs only headers, the CMake package,
-          # LLVM*.lib and llvm-config.exe — our CMake globs the
-          # .lib files and find_package(LLVM) does not stat the
-          # other imported-target locations (bin/clang*.exe,
-          # share/, lib/clang) at configure time.
-          $sw = [System.Diagnostics.Stopwatch]::StartNew()
-          curl.exe -fL --retry 3 -o llvm.tar.xz $url
-          if ($LASTEXITCODE -ne 0) { throw "LLVM tarball download failed (curl exit $LASTEXITCODE)" }
-          Write-Host "LLVM download: $([math]::Round($sw.Elapsed.TotalSeconds))s"
-          $actual = (Get-FileHash -Algorithm SHA256 llvm.tar.xz).Hash.ToLower()
-          if ($actual -ne $sha) { throw "LLVM tarball SHA-256 mismatch: $actual" }
-          $sw.Restart()
-          $root = "clang+llvm-18.1.8-x86_64-pc-windows-msvc"
-          tar -xf llvm.tar.xz "$root/include" "$root/lib/cmake" "$root/lib/LLVM*.lib" "$root/bin/llvm-config.exe"
-          if ($LASTEXITCODE -ne 0) { throw "LLVM selective extract failed (tar exit $LASTEXITCODE)" }
-          if (-not (Get-ChildItem "$root/lib/LLVM*.lib" -ErrorAction SilentlyContinue)) {
-            # bsdtar wildcard pattern matched nothing: fall back
-            # to extracting lib/ whole (still skips bin/share).
-            Write-Host "No LLVM*.lib from wildcard pattern; extracting lib/ whole"
-            tar -xf llvm.tar.xz "$root/lib"
-            if ($LASTEXITCODE -ne 0) { throw "LLVM lib extract failed (tar exit $LASTEXITCODE)" }
-          }
-          Write-Host "LLVM extract: $([math]::Round($sw.Elapsed.TotalSeconds))s"
-          Remove-Item llvm.tar.xz
-      - name: Point CMake at LLVM 18
-        shell: pwsh
-        run: |
-          $dir = (Resolve-Path "clang+llvm-18.1.8-x86_64-pc-windows-msvc").Path
-          if (-not (Test-Path "$dir\bin\llvm-config.exe")) { throw "llvm-config.exe missing under $dir" }
-          "LLVM_DIR=$dir\lib\cmake\llvm" | Out-File -Append $env:GITHUB_ENV
-      # Generated programs currently link via `g++` (hardcoded in
-      # interface.cpp), so MinGW g++ must be on PATH for the
-      # smoke test. MinGW is ONLY for generated programs — it
-      # must never build the compiler itself (see above). The
-      # MSVC-built xprt.lib + MinGW link combination is itself
-      # unverified; a cl.exe/link.exe path in the compiler is
-      # future work (RELEASING.md).
-      - name: MinGW g++ for generated-program linking
-        shell: bash
-        run: |
-          C:/msys64/usr/bin/pacman.exe -S --noconfirm mingw-w64-x86_64-gcc
-          echo "C:\msys64\mingw64\bin" >> "$GITHUB_PATH"
-      - name: Build (MSVC, Visual Studio generator)
-        shell: bash
-        run: |
-          cmake -B build -G "Visual Studio 17 2022" -A x64             -DENABLE_LLVM=ON -DLLVM_DIR="$LLVM_DIR"
-          cmake --build build --config Release --parallel
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          .\stage\bin\xphage.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "staged xphage.exe failed without MSYS2 on PATH (missing bundled DLL?)" }
       # Non-blocking: generated-program linking on Windows is
-      # not yet verified (see RELEASING.md). The build above IS
-      # blocking; a smoke failure shows loudly in the summary.
+      # not yet verified end-to-end (see RELEASING.md). The
+      # build + DLL checks above ARE blocking; a smoke failure
+      # shows loudly in the summary. Flip to blocking after
+      # the first green run. XPHAGE_HOME points at the staged
+      # tree so library/ and the MinGW xprt/libxprt.a resolve
+      # exactly as in the shipped archive.
       - name: Smoke test (all backends, non-blocking)
-        shell: bash
+        shell: msys2 {0}
         continue-on-error: true
         run: |
-          ./build/Release/xphage.exe --version
+          export XPHAGE_HOME="$PWD/stage"
+          REPO="$PWD"
+          ./stage/bin/xphage.exe --version
           mkdir -p /tmp/smoke && cd /tmp/smoke
           printf 'beam "hello from xphage"\n' > hello.xp
           for be in transpiler xil llvm; do
             echo "== backend: $be =="
-            "$GITHUB_WORKSPACE/build/Release/xphage.exe" --backend=$be hello.xp
+            "$XPHAGE_HOME/bin/xphage.exe" --backend=$be hello.xp
+          done
+          # Winsock net smoke: the golden loopback programs (no
+          # external network) must produce their key markers on
+          # every backend — this is what proves xprt_net_* +
+          # ws2_32 linking on Windows, not just hello.
+          for be in transpiler xil llvm; do
+            echo "== net backend: $be =="
+            "$XPHAGE_HOME/bin/xphage.exe" --backend=$be \
+              "$REPO/tests/golden/stdlib/net_tcp.xp" > net_tcp.out 2>&1
+            cat net_tcp.out
+            grep -q "s_recv ok \[hello server\]" net_tcp.out
+            grep -q "s_timeout err 10 timed_out" net_tcp.out
+            grep -q "refused err 9 connection_refused" net_tcp.out
+            grep -q "dns_bad err 11 host_not_found" net_tcp.out
+            "$XPHAGE_HOME/bin/xphage.exe" --backend=$be \
+              "$REPO/tests/golden/stdlib/net_udp.xp" > net_udp.out 2>&1
+            cat net_udp.out
+            grep -q "err 10 timed_out" net_udp.out
+          done
+
+  windows-arm64:
+    name: Windows ARM64 (CLANGARM64 + MSYS2 LLVM, smoke)
+    # Native Windows-on-ARM runner: windows-11-arm is a free
+    # standard label for public repos (pinned, like every
+    # label here). MSYS2's CLANGARM64 environment is the ARM64
+    # analogue of MinGW64: clang + LLD + libc++ + UCRT, prefix
+    # /clangarm64, packages mingw-w64-clang-aarch64-*. There is
+    # no GCC port for Windows ARM64, so clang is the compiler;
+    # the gcc-compat package provides gcc/g++ wrappers around
+    # clang, which the compiler's hardcoded `g++` link step for
+    # generated programs relies on. The ABI is the LLVM/MinGW
+    # one — Rust spells it aarch64-pc-windows-gnullvm (not
+    # -msvc: no MSVC STL; not plain -gnu: no GCC/libstdc++) —
+    # and that is the release archive's triple. (LLVM codegen
+    # itself is handed aarch64-pc-windows-gnu by detect_target()
+    # in interface.cpp: gnullvm is a Rust-style name clang/LLVM
+    # do not accept as a target triple; the ABI is the same.)
+    # MSYS2 LLVM floats like the x86_64 leg (23.1.7 as of
+    # 2026-12-10; CMake rejects LLVM outside 16-23 loudly).
+    # NOTE: MSYS2's unix tools (bash etc.) run under x64
+    # emulation on Windows 11 ARM64; the clangarm64 toolchain
+    # and everything it builds are native ARM64.
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up MSYS2 (CLANGARM64 LLVM + toolchain)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          update: false
+          cache: true
+          install: >-
+            mingw-w64-clang-aarch64-llvm
+            mingw-w64-clang-aarch64-clang
+            mingw-w64-clang-aarch64-gcc-compat
+            mingw-w64-clang-aarch64-cmake
+            mingw-w64-clang-aarch64-ninja
+      - name: LLVM version (must be within backend guards 16-23)
+        shell: msys2 {0}
+        run: |
+          /clangarm64/bin/llvm-config.exe --version
+          clang++ --version
+          pacman -Q mingw-w64-clang-aarch64-llvm mingw-w64-clang-aarch64-clang
+      - name: Build (clang++, Ninja, LLVM backend)
+        shell: msys2 {0}
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=/clangarm64 \
+            -DENABLE_LLVM=ON -DLLVM_DIR=/clangarm64/lib/cmake/llvm
+          cmake --build build --parallel
+      # Same staging contract as the x86_64 Windows job: bundle
+      # every /clangarm64/bin DLL the exe needs (shared
+      # libLLVM-<major>.dll, libc++.dll, libunwind.dll, ...) into
+      # stage/bin, then prove the staged exe runs with no MSYS2
+      # on PATH. Blocking, so a missing DLL fails CI loudly.
+      - name: Stage release layout + bundle runtime DLLs
+        shell: msys2 {0}
+        run: |
+          cmake --install build --prefix "$PWD/stage"
+          ldd stage/bin/xphage.exe | awk '/\/clangarm64\/bin\// {print $3}' \
+            | sort -u | while read -r dll; do cp -v "$dll" stage/bin/; done
+          ls stage/bin/
+      - name: Staged exe runs without MSYS2 on PATH
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          .\stage\bin\xphage.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "staged xphage.exe failed without MSYS2 on PATH (missing bundled DLL?)" }
+      # Non-blocking for the first runs, same as x86_64 Windows:
+      # generated-program linking on Windows ARM64 (g++ wrapper
+      # -> clang, libc++) is not yet verified end-to-end. Loud
+      # in the summary, never silent; flip to blocking after
+      # the first green run.
+      - name: Smoke test (all backends, non-blocking)
+        shell: msys2 {0}
+        continue-on-error: true
+        run: |
+          export XPHAGE_HOME="$PWD/stage"
+          REPO="$PWD"
+          ./stage/bin/xphage.exe --version
+          mkdir -p /tmp/smoke && cd /tmp/smoke
+          printf 'beam "hello from xphage"\n' > hello.xp
+          for be in transpiler xil llvm; do
+            echo "== backend: $be =="
+            "$XPHAGE_HOME/bin/xphage.exe" --backend=$be hello.xp
+          done
+          # Winsock net smoke: the golden loopback programs (no
+          # external network) must produce their key markers on
+          # every backend — this is what proves xprt_net_* +
+          # ws2_32 linking on Windows, not just hello.
+          for be in transpiler xil llvm; do
+            echo "== net backend: $be =="
+            "$XPHAGE_HOME/bin/xphage.exe" --backend=$be \
+              "$REPO/tests/golden/stdlib/net_tcp.xp" > net_tcp.out 2>&1
+            cat net_tcp.out
+            grep -q "s_recv ok \[hello server\]" net_tcp.out
+            grep -q "s_timeout err 10 timed_out" net_tcp.out
+            grep -q "refused err 9 connection_refused" net_tcp.out
+            grep -q "dns_bad err 11 host_not_found" net_tcp.out
+            "$XPHAGE_HOME/bin/xphage.exe" --backend=$be \
+              "$REPO/tests/golden/stdlib/net_udp.xp" > net_udp.out 2>&1
+            cat net_udp.out
+            grep -q "err 10 timed_out" net_udp.out
           done
 
   docker:

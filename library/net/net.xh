@@ -3,7 +3,8 @@
 //     ~link "net"
 //
 // Blocking sockets over `extern "C"` primitives in the xprt runtime
-// (xprt_net_* in xprt/xprt.c): getaddrinfo/connect/bind/listen/
+// (xprt_net_* in xprt/xprt.c; POSIX sockets on Linux/macOS,
+// Winsock2 on Windows): getaddrinfo/connect/bind/listen/
 // accept/send/recv/sendto/recvfrom themselves. Everything else --
 // send_all / recv_exact loops, address handling, the HTTP request
 // builder and response parser -- is ordinary XPhage in this file,

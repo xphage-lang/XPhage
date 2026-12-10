@@ -21,3 +21,4 @@ a.out.o
 a.out_gen.cpp
 a.out_xil_gen.cpp
 .llvm/
+stage/

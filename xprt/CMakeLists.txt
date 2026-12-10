@@ -6,6 +6,13 @@ cmake_minimum_required(VERSION 3.18)
 
 add_library(xprt STATIC xprt.c)
 target_include_directories(xprt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+if(WIN32)
+    # The net primitives are Winsock2-backed; PUBLIC so every
+    # consumer of the archive (compiler binary, tests) links it.
+    # Generated programs get -lws2_32 from the compiler's own
+    # link commands (interface.cpp / llvm_backend.cpp).
+    target_link_libraries(xprt PUBLIC ws2_32)
+endif()
 target_compile_options(xprt PRIVATE
     $<$<C_COMPILER_ID:GNU,Clang>:-O2 -Wall -Wextra -Wno-unused-parameter>
     $<$<C_COMPILER_ID:MSVC>:/O2 /W3>

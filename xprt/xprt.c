@@ -20,6 +20,17 @@
 #include <time.h>
 
 #ifdef _WIN32
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  /* Winsock2 must precede windows.h, which otherwise pulls in
+   * the Winsock 1 header and conflicts with it. The net
+   * primitives at the end of this file are Winsock2-backed. */
+  #include <winsock2.h>
+  #include <ws2tcpip.h>
   #include <windows.h>
   #include <direct.h>   /* _mkdir, _getcwd, _chdir */
   #include <io.h>       /* _open, _close, _fileno */
@@ -1178,7 +1189,7 @@ static int64_t xp_kind_from_errno(int e) {
          * SO_RCVTIMEO / SO_SNDTIMEO expires. */
         case ECONNREFUSED: return 9;
         case ETIMEDOUT: case EAGAIN:
-#if EWOULDBLOCK != EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
         case EWOULDBLOCK:
 #endif
             return 10;
@@ -1596,16 +1607,26 @@ const char* xprt_sys_read_line(const char* prompt) {
 // ─────────────────────────────────────────────────────────────
 // NET primitives (net stdlib module)
 //
-// Blocking POSIX sockets behind the same status/result contract
-// as the fs/sys primitives above. Every failure reports through
-// xp_fail() (errno -> IoError kind, strerror -> xprt_fs_errmsg()),
-// except name-resolution failures, which have no errno:
-// getaddrinfo reports an EAI_* code, so those set kind 11
-// (host_not_found) and the gai_strerror text directly.
+// Blocking sockets behind the same status/result contract as
+// the fs/sys primitives above: POSIX sockets on Linux/macOS,
+// Winsock2 on Windows (_WIN32). One shared implementation; the
+// platform layer below absorbs the differences (SOCKET vs int
+// fd, closesocket vs close, WSAGetLastError vs errno, DWORD
+// millisecond timeouts vs struct timeval, WSAStartup).
+//
+// Every failure reports through xp_net_sys_fail() /
+// xp_net_fail_code() (errno or WSA error -> IoError kind,
+// message -> xprt_fs_errmsg()), except name-resolution
+// failures, which have no errno: getaddrinfo reports an EAI_*
+// code on POSIX (a WSA* code on Windows), so those set kind 11
+// (host_not_found) and the gai_strerror text directly. Plain
+// argument validation (bad port / byte count) still goes
+// through errno + xp_fail() on every platform.
 //
 // Conventions:
 //   * fds and byte counts are returned directly (>= 0), or as
 //     -kind on failure; pure status calls return 0 / kind.
+//     On Windows the int64 carries the SOCKET value itself.
 //   * Received bytes go to the shared result slot (xp_result_setn)
 //     and are read back with xprt_fs_result(), immediately — the
 //     same discipline as xprt_fs_read. Because a str result is a
@@ -1615,18 +1636,24 @@ const char* xprt_sys_read_line(const char* prompt) {
 //   * The peer address ("ip:port") of the most recent accept /
 //     udp_recv_from is kept in a net-private slot, read with
 //     xprt_net_last_peer().
-//   * Sends use MSG_NOSIGNAL: a closed peer is an Err
-//     (connection_closed), never a SIGPIPE process kill.
+//   * Sends use MSG_NOSIGNAL where it exists: a closed peer is
+//     an Err (connection_closed), never a SIGPIPE process kill.
+//     Windows has no SIGPIPE, so there is nothing to suppress.
 // ─────────────────────────────────────────────────────────────
-#ifndef _WIN32
+#ifdef _WIN32
+/* winsock2.h / ws2tcpip.h are included at the top of this file,
+ * before windows.h (which would otherwise pull in Winsock 1). */
+#else
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <unistd.h>
+#endif
 
 /* macOS may not expose these under _POSIX_C_SOURCE even with
- * _DARWIN_C_SOURCE on some SDKs; values are the POSIX ones. */
+ * _DARWIN_C_SOURCE on some SDKs; values are the POSIX ones.
+ * (Winsock's ws2tcpip.h defines both as well.) */
 #ifndef NI_MAXHOST
   #define NI_MAXHOST 1025
 #endif
@@ -1637,18 +1664,11 @@ const char* xprt_sys_read_line(const char* prompt) {
 /* macOS has no MSG_NOSIGNAL send flag; the equivalent is the
  * SO_NOSIGPIPE socket option, set per-socket at creation/accept
  * time by xp_net_no_sigpipe() below. On Linux this is a no-op
- * and sends keep using MSG_NOSIGNAL exactly as before. */
+ * and sends keep using MSG_NOSIGNAL exactly as before. Windows
+ * has neither SIGPIPE nor the flag. */
 #ifndef MSG_NOSIGNAL
   #define MSG_NOSIGNAL 0
 #endif
-static void xp_net_no_sigpipe(int fd) {
-#ifdef SO_NOSIGPIPE
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#else
-    (void)fd;
-#endif
-}
 
 static char xp_net_peer_buf[128] = "";
 
@@ -1661,6 +1681,113 @@ static int64_t xp_net_fail(int64_t kind, const char* msg) {
     return kind;
 }
 
+/* ── Platform layer ──────────────────────────────────────────
+ * xp_sock_t is the native socket handle; the public int64 fd
+ * carries it unchanged. xp_net_last_error() / xp_net_fail_code()
+ * are the errno / WSAGetLastError pair: capture the code
+ * immediately after the failing call, report it later.
+ * xp_net_init() is WSAStartup on Windows (lazy, once, via
+ * INIT_ONCE so it is safe from any thread; a failed startup is
+ * retried on the next call) and a no-op on POSIX. It returns
+ * 0 or an IoError kind. Every public primitive calls it. */
+#ifdef _WIN32
+typedef SOCKET xp_sock_t;
+typedef int xp_sock_len_t;   /* Winsock send/recv lengths are int */
+#define XP_SOCK_OK(s) ((s) != INVALID_SOCKET)
+#define XP_NET_ECONNREFUSED WSAECONNREFUSED
+#define XP_NET_EGENERIC WSASYSCALLFAILURE
+
+static int xp_net_close_sock(xp_sock_t s) { return closesocket(s); }
+static int xp_net_last_error(void) { return WSAGetLastError(); }
+
+static int64_t xp_net_kind_from_wsa(int e) {
+    switch (e) {
+        case WSAECONNREFUSED: return 9;
+        /* SO_RCVTIMEO/SO_SNDTIMEO expiry reports WSAETIMEDOUT;
+         * WSAEWOULDBLOCK is the would-block twin of EAGAIN. */
+        case WSAETIMEDOUT: case WSAEWOULDBLOCK: return 10;
+        case WSAHOST_NOT_FOUND: case WSANO_DATA:
+        case WSATRY_AGAIN: case WSANO_RECOVERY: return 11;
+        case WSAECONNRESET: case WSAECONNABORTED:
+        case WSAESHUTDOWN: case WSAENOTCONN: return 12;
+        case WSAEACCES: return 2;  /* no WSAEPERM in Winsock */
+        case WSAEINVAL: case WSAENAMETOOLONG: return 7;
+        default: return 8;
+    }
+}
+static int64_t xp_net_fail_code(int e) {
+    char* msg = NULL;
+    DWORD n = FormatMessageA(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+        FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, (DWORD)e, 0, (LPSTR)&msg, 0, NULL);
+    if (n > 0 && msg) {
+        /* FormatMessage text ends with "\r\n" (and often a '.'). */
+        while (n > 0 && (msg[n - 1] == '\r' || msg[n - 1] == '\n' ||
+                         msg[n - 1] == '.'))
+            msg[--n] = '\0';
+        snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf), "%s", msg);
+        LocalFree(msg);
+    } else {
+        snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf),
+                 "Winsock error %d", e);
+    }
+    xp_last_kind = xp_net_kind_from_wsa(e);
+    return xp_last_kind;
+}
+static int64_t xp_net_sys_fail(void) {
+    return xp_net_fail_code(WSAGetLastError());
+}
+
+static int xp_wsa_startup_err = 0;
+static BOOL CALLBACK xp_net_wsa_init_once(PINIT_ONCE once, PVOID param,
+                                          PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    WSADATA wsa;
+    xp_wsa_startup_err = WSAStartup(MAKEWORD(2, 2), &wsa);
+    return xp_wsa_startup_err == 0;
+}
+static int64_t xp_net_init(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    if (InitOnceExecuteOnce(&once, xp_net_wsa_init_once, NULL, NULL))
+        return 0;
+    return xp_net_fail_code(xp_wsa_startup_err
+                                ? xp_wsa_startup_err
+                                : WSASYSNOTREADY);
+}
+static void xp_net_no_sigpipe(xp_sock_t s) { (void)s; }
+#else
+typedef int xp_sock_t;
+typedef size_t xp_sock_len_t;
+#define XP_SOCK_OK(s) ((s) >= 0)
+#define XP_NET_ECONNREFUSED ECONNREFUSED
+#define XP_NET_EGENERIC EIO
+
+static int xp_net_close_sock(xp_sock_t s) { return close(s); }
+static int xp_net_last_error(void) { return errno; }
+static int64_t xp_net_fail_code(int e) { errno = e; return xp_fail(); }
+static int64_t xp_net_sys_fail(void) { return xp_fail(); }
+static int64_t xp_net_init(void) { return 0; }
+static void xp_net_no_sigpipe(xp_sock_t fd) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+    (void)fd;
+#endif
+}
+#endif
+
+/* gai_strerror maps to the wide-char gai_strerrorW under UNICODE
+ * on Windows; the errmsg slot is narrow, so pin the A variant. */
+static const char* xp_net_gai_strerror(int gai) {
+#ifdef _WIN32
+    return gai_strerrorA(gai);
+#else
+    return gai_strerror(gai);
+#endif
+}
+
 static int xp_net_check_port(int64_t port) {
     return port >= 0 && port <= 65535;
 }
@@ -1669,7 +1796,7 @@ static int xp_net_check_port(int64_t port) {
  * string. ai_flags are added to the hints. Returns 0 on success
  * (first result copied to out/outlen, family to *family) or an
  * IoError kind: 7 for a bad port/empty host, 11 when the name
- * does not resolve. */
+ * does not resolve. Callers must have run xp_net_init(). */
 static int64_t xp_net_resolve(const char* host, int64_t port, int socktype,
                               int ai_flags, struct sockaddr_storage* out,
                               socklen_t* outlen, int* family) {
@@ -1686,7 +1813,7 @@ static int64_t xp_net_resolve(const char* host, int64_t port, int socktype,
     int gai = getaddrinfo(host, svc, &hints, &res);
     if (gai != 0 || !res) {
         if (res) freeaddrinfo(res);
-        return xp_net_fail(11, gai_strerror(gai));
+        return xp_net_fail(11, xp_net_gai_strerror(gai));
     }
     memcpy(out, res->ai_addr, res->ai_addrlen);
     *outlen = (socklen_t)res->ai_addrlen;
@@ -1711,6 +1838,8 @@ static void xp_net_addr_str(const struct sockaddr* sa, char* buf, size_t cap) {
 }
 
 int64_t xprt_net_resolve(const char* host) {
+    int64_t ist = xp_net_init();
+    if (ist != 0) return ist;
     struct sockaddr_storage ss; socklen_t sl; int fam;
     int64_t st = xp_net_resolve(host, 0, SOCK_STREAM, 0, &ss, &sl, &fam);
     if (st != 0) return st;
@@ -1718,9 +1847,9 @@ int64_t xprt_net_resolve(const char* host) {
     xp_net_addr_str((const struct sockaddr*)&ss, buf, sizeof(buf));
     /* The result slot carries just the address (strip :port / brackets). */
     if (buf[0] == '[') {
-        char* close = strchr(buf, ']');
-        if (close) {
-            xp_result_setn(buf + 1, (size_t)(close - (buf + 1)));
+        char* close_b = strchr(buf, ']');
+        if (close_b) {
+            xp_result_setn(buf + 1, (size_t)(close_b - (buf + 1)));
             return 0;
         }
     }
@@ -1733,6 +1862,8 @@ int64_t xprt_net_resolve(const char* host) {
 int64_t xprt_net_tcp_connect(const char* host, int64_t port) {
     if (!xp_net_check_port(port) || port == 0) { errno = EINVAL; return -xp_fail(); }
     if (!host || !*host) { errno = EINVAL; return -xp_fail(); }
+    int64_t ist = xp_net_init();
+    if (ist != 0) return -ist;
     char svc[16];
     snprintf(svc, sizeof(svc), "%lld", (long long)port);
     struct addrinfo hints;
@@ -1743,26 +1874,32 @@ int64_t xprt_net_tcp_connect(const char* host, int64_t port) {
     int gai = getaddrinfo(host, svc, &hints, &res);
     if (gai != 0 || !res) {
         if (res) freeaddrinfo(res);
-        return -xp_net_fail(11, gai_strerror(gai));
+        return -xp_net_fail(11, xp_net_gai_strerror(gai));
     }
     int64_t out = -1;
     int saved = 0;
     for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
-        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) { saved = errno; continue; }
+        xp_sock_t fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (!XP_SOCK_OK(fd)) { saved = xp_net_last_error(); continue; }
         xp_net_no_sigpipe(fd);
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) { out = fd; break; }
-        saved = errno;
-        close(fd);
+        if (connect(fd, ai->ai_addr, (socklen_t)ai->ai_addrlen) == 0) {
+            out = (int64_t)fd;
+            break;
+        }
+        saved = xp_net_last_error();
+        xp_net_close_sock(fd);
     }
     freeaddrinfo(res);
-    if (out < 0) { errno = saved ? saved : ECONNREFUSED; return -xp_fail(); }
+    if (out < 0)
+        return -xp_net_fail_code(saved ? saved : XP_NET_ECONNREFUSED);
     xp_errmsg_buf[0] = '\0';
     return out;
 }
 
 int64_t xprt_net_tcp_listen(const char* host, int64_t port) {
     if (!xp_net_check_port(port)) { errno = EINVAL; return -xp_fail(); }
+    int64_t ist = xp_net_init();
+    if (ist != 0) return -ist;
     char svc[16];
     snprintf(svc, sizeof(svc), "%lld", (long long)port);
     struct addrinfo hints;
@@ -1774,44 +1911,61 @@ int64_t xprt_net_tcp_listen(const char* host, int64_t port) {
     int gai = getaddrinfo((host && *host) ? host : NULL, svc, &hints, &res);
     if (gai != 0 || !res) {
         if (res) freeaddrinfo(res);
-        return -xp_net_fail(11, gai_strerror(gai));
+        return -xp_net_fail(11, xp_net_gai_strerror(gai));
     }
     int64_t out = -1;
     int saved = 0;
     for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
-        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) { saved = errno; continue; }
-        int one = 1;
+        xp_sock_t fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (!XP_SOCK_OK(fd)) { saved = xp_net_last_error(); continue; }
         xp_net_no_sigpipe(fd);
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 32) == 0) { out = fd; break; }
-        saved = errno;
-        close(fd);
+#ifndef _WIN32
+        /* SO_REUSEADDR only on POSIX: on Windows it does not mean
+         * "rebind a TIME_WAIT port", it lets another socket bind
+         * the same address/port outright (hijack), so Windows
+         * listeners keep the exclusive default (as Rust std does). */
+        {
+            int one = 1;
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        }
+#endif
+        if (bind(fd, ai->ai_addr, (socklen_t)ai->ai_addrlen) == 0 &&
+            listen(fd, 32) == 0) {
+            out = (int64_t)fd;
+            break;
+        }
+        saved = xp_net_last_error();
+        xp_net_close_sock(fd);
     }
     freeaddrinfo(res);
-    if (out < 0) { errno = saved ? saved : EIO; return -xp_fail(); }
+    if (out < 0)
+        return -xp_net_fail_code(saved ? saved : XP_NET_EGENERIC);
     xp_errmsg_buf[0] = '\0';
     return out;
 }
 
 int64_t xprt_net_accept(int64_t fd) {
+    int64_t ist = xp_net_init();
+    if (ist != 0) return -ist;
     struct sockaddr_storage ss;
     socklen_t sl = sizeof(ss);
-    int c = accept((int)fd, (struct sockaddr*)&ss, &sl);
-    if (c < 0) return -xp_fail();
+    xp_sock_t c = accept((xp_sock_t)fd, (struct sockaddr*)&ss, &sl);
+    if (!XP_SOCK_OK(c)) return -xp_net_sys_fail();
     xp_net_no_sigpipe(c);
     xp_net_addr_str((const struct sockaddr*)&ss, xp_net_peer_buf, sizeof(xp_net_peer_buf));
     xp_errmsg_buf[0] = '\0';
-    return c;
+    return (int64_t)c;
 }
 
 /* Shared by local_addr / peer_addr: status + "ip:port" result. */
 static int64_t xp_net_addr_of(int64_t fd, int peer) {
+    int64_t ist = xp_net_init();
+    if (ist != 0) return ist;
     struct sockaddr_storage ss;
     socklen_t sl = sizeof(ss);
-    int r = peer ? getpeername((int)fd, (struct sockaddr*)&ss, &sl)
-                 : getsockname((int)fd, (struct sockaddr*)&ss, &sl);
-    if (r != 0) return xp_fail();
+    int r = peer ? getpeername((xp_sock_t)fd, (struct sockaddr*)&ss, &sl)
+                 : getsockname((xp_sock_t)fd, (struct sockaddr*)&ss, &sl);
+    if (r != 0) return xp_net_sys_fail();
     char buf[128];
     xp_net_addr_str((const struct sockaddr*)&ss, buf, sizeof(buf));
     xp_result_set(buf);
@@ -1822,9 +1976,12 @@ int64_t xprt_net_local_addr(int64_t fd) { return xp_net_addr_of(fd, 0); }
 int64_t xprt_net_peer_addr(int64_t fd)  { return xp_net_addr_of(fd, 1); }
 
 int64_t xprt_net_local_port(int64_t fd) {
+    int64_t ist = xp_net_init();
+    if (ist != 0) return -ist;
     struct sockaddr_storage ss;
     socklen_t sl = sizeof(ss);
-    if (getsockname((int)fd, (struct sockaddr*)&ss, &sl) != 0) return -xp_fail();
+    if (getsockname((xp_sock_t)fd, (struct sockaddr*)&ss, &sl) != 0)
+        return -xp_net_sys_fail();
     int64_t p;
     if (ss.ss_family == AF_INET6) p = ntohs(((const struct sockaddr_in6*)&ss)->sin6_port);
     else p = ntohs(((const struct sockaddr_in*)&ss)->sin_port);
@@ -1833,76 +1990,122 @@ int64_t xprt_net_local_port(int64_t fd) {
 }
 
 int64_t xprt_net_send(int64_t fd, const char* data) {
+    int64_t ist = xp_net_init();
+    if (ist != 0) return -ist;
     if (!data) data = "";
     size_t n = strlen(data);
     if (n == 0) return 0;
-    ssize_t w = send((int)fd, data, n, MSG_NOSIGNAL);
-    if (w < 0) return -xp_fail();
+#ifdef _WIN32
+    /* Winsock send() takes an int length. */
+    if (n > 0x7fffffffu) { errno = EINVAL; return -xp_fail(); }
+#endif
+    int64_t w = send((xp_sock_t)fd, data, (xp_sock_len_t)n, MSG_NOSIGNAL);
+    if (w < 0) return -xp_net_sys_fail();
     xp_errmsg_buf[0] = '\0';
-    return (int64_t)w;
+    return w;
 }
 
 /* > 0: bytes received (also in the result slot). 0: orderly EOF
  * (TCP peer closed its side). < 0: -kind. */
 int64_t xprt_net_recv(int64_t fd, int64_t max) {
     if (max <= 0 || max > (64 << 20)) { errno = EINVAL; return -xp_fail(); }
+    int64_t ist = xp_net_init();
+    if (ist != 0) return -ist;
     char* buf = (char*)malloc((size_t)max);
     if (!buf) { errno = ENOMEM; return -xp_fail(); }
-    ssize_t r = recv((int)fd, buf, (size_t)max, 0);
-    if (r < 0) { int e = errno; free(buf); errno = e; return -xp_fail(); }
+    int64_t r = recv((xp_sock_t)fd, buf, (xp_sock_len_t)max, 0);
+    if (r < 0) { int e = xp_net_last_error(); free(buf); return -xp_net_fail_code(e); }
     if (r == 0) { free(buf); xp_errmsg_buf[0] = '\0'; return 0; }
     xp_result_setn(buf, (size_t)r);
     free(buf);
     xp_errmsg_buf[0] = '\0';
-    return (int64_t)r;
+    return r;
 }
 
 int64_t xprt_net_close(int64_t fd) {
-    if (close((int)fd) != 0) return xp_fail();
+    int64_t ist = xp_net_init();
+    if (ist != 0) return ist;
+    if (xp_net_close_sock((xp_sock_t)fd) != 0) return xp_net_sys_fail();
     xp_errmsg_buf[0] = '\0';
     return 0;
 }
 
 int64_t xprt_net_set_timeouts(int64_t fd, int64_t recv_ms, int64_t send_ms) {
     if (recv_ms < 0 || send_ms < 0) { errno = EINVAL; return xp_fail(); }
+    int64_t ist = xp_net_init();
+    if (ist != 0) return ist;
+#ifdef _WIN32
+    /* Winsock timeouts are a DWORD of milliseconds (0 = block
+     * forever, exactly like a zero timeval on POSIX). Clamp
+     * rather than wrap for absurd inputs. */
+    DWORD rv = recv_ms > 0xfffffffeLL ? 0xfffffffeu : (DWORD)recv_ms;
+    DWORD sv = send_ms > 0xfffffffeLL ? 0xfffffffeu : (DWORD)send_ms;
+    if (setsockopt((xp_sock_t)fd, SOL_SOCKET, SO_RCVTIMEO,
+                   (const char*)&rv, sizeof(rv)) != 0)
+        return xp_net_sys_fail();
+    if (setsockopt((xp_sock_t)fd, SOL_SOCKET, SO_SNDTIMEO,
+                   (const char*)&sv, sizeof(sv)) != 0)
+        return xp_net_sys_fail();
+#else
     struct timeval rv, sv;
     rv.tv_sec = (time_t)(recv_ms / 1000); rv.tv_usec = (suseconds_t)((recv_ms % 1000) * 1000);
     sv.tv_sec = (time_t)(send_ms / 1000); sv.tv_usec = (suseconds_t)((send_ms % 1000) * 1000);
-    if (setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &rv, sizeof(rv)) != 0) return xp_fail();
-    if (setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &sv, sizeof(sv)) != 0) return xp_fail();
+    if (setsockopt((xp_sock_t)fd, SOL_SOCKET, SO_RCVTIMEO, &rv, sizeof(rv)) != 0) return xp_net_sys_fail();
+    if (setsockopt((xp_sock_t)fd, SOL_SOCKET, SO_SNDTIMEO, &sv, sizeof(sv)) != 0) return xp_net_sys_fail();
+#endif
     xp_errmsg_buf[0] = '\0';
     return 0;
 }
 
 int64_t xprt_net_udp_socket(void) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd >= 0) xp_net_no_sigpipe(fd);
-    if (fd < 0) return -xp_fail();
+    int64_t ist = xp_net_init();
+    if (ist != 0) return -ist;
+    xp_sock_t fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (!XP_SOCK_OK(fd)) return -xp_net_sys_fail();
+    xp_net_no_sigpipe(fd);
     xp_errmsg_buf[0] = '\0';
-    return fd;
+    return (int64_t)fd;
 }
 
 int64_t xprt_net_udp_bind(const char* host, int64_t port) {
     if (!xp_net_check_port(port)) { errno = EINVAL; return -xp_fail(); }
+    int64_t ist = xp_net_init();
+    if (ist != 0) return -ist;
     struct sockaddr_storage ss; socklen_t sl; int fam;
     const char* h = (host && *host) ? host : "0.0.0.0";
     int64_t st = xp_net_resolve(h, port, SOCK_DGRAM, 0, &ss, &sl, &fam);
     if (st != 0) return -(int64_t)st;
-    int fd = socket(fam, SOCK_DGRAM, 0);
-    if (fd >= 0) xp_net_no_sigpipe(fd);
-    if (fd < 0) return -xp_fail();
+    xp_sock_t fd = socket(fam, SOCK_DGRAM, 0);
+    if (!XP_SOCK_OK(fd)) return -xp_net_sys_fail();
+    xp_net_no_sigpipe(fd);
     if (bind(fd, (const struct sockaddr*)&ss, sl) != 0) {
-        int e = errno; close(fd); errno = e; return -xp_fail();
+        int e = xp_net_last_error();
+        xp_net_close_sock(fd);
+        return -xp_net_fail_code(e);
     }
     xp_errmsg_buf[0] = '\0';
-    return fd;
+    return (int64_t)fd;
 }
 
 int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const char* data) {
+    int64_t ist = xp_net_init();
+    if (ist != 0) return -ist;
     struct sockaddr_storage ss; socklen_t sl; int fam;
     int64_t st = xp_net_resolve(host, port, SOCK_DGRAM, 0, &ss, &sl, &fam);
     if (st != 0) return -(int64_t)st;
     if (!data) data = "";
+#ifdef _WIN32
+    /* Plain sendto: Winsock has no unconnected-sendto rejection
+     * to work around (that is the POSIX sandbox quirk below),
+     * and disconnecting a UDP socket is not portable there. */
+    size_t n = strlen(data);
+    if (n > 0x7fffffffu) { errno = EINVAL; return -xp_fail(); }
+    int64_t w = sendto((xp_sock_t)fd, data, (int)n, 0,
+                       (const struct sockaddr*)&ss, sl);
+    if (w < 0) return -xp_net_sys_fail();
+    xp_errmsg_buf[0] = '\0';
+    return w;
+#else
     /* Implemented as connect + send + disconnect, NOT sendto:
      * some sandboxed network stacks (including the one this
      * runtime's own test environment runs in) reject an
@@ -1913,7 +2116,8 @@ int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const c
      * socket gets the same ephemeral port either way), and the
      * socket is disconnected again before returning, so a later
      * recv_from still accepts any sender. */
-    if (connect((int)fd, (const struct sockaddr*)&ss, sl) != 0) return -xp_fail();
+    if (connect((xp_sock_t)fd, (const struct sockaddr*)&ss, sl) != 0)
+        return -xp_net_sys_fail();
     /* The local binding as connected (an unbound socket has its
      * ephemeral port by now). Some netstacks DROP the local
      * binding when a UDP socket is disconnected (observed in this
@@ -1923,14 +2127,14 @@ int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const c
      * away, so the socket is exactly as usable as before. */
     struct sockaddr_storage local;
     socklen_t llen = sizeof(local);
-    int have_local = getsockname((int)fd, (struct sockaddr*)&local, &llen) == 0;
-    ssize_t w = send((int)fd, data, strlen(data), MSG_NOSIGNAL);
-    int saved = errno;
+    int have_local = getsockname((xp_sock_t)fd, (struct sockaddr*)&local, &llen) == 0;
+    int64_t w = send((xp_sock_t)fd, data, strlen(data), MSG_NOSIGNAL);
+    int saved = xp_net_last_error();
     struct sockaddr unspec;
     memset(&unspec, 0, sizeof(unspec));
     unspec.sa_family = AF_UNSPEC;
-    (void)connect((int)fd, &unspec, (socklen_t)sizeof(unspec));
-    if (w < 0) { errno = saved; return -xp_fail(); }
+    (void)connect((xp_sock_t)fd, &unspec, (socklen_t)sizeof(unspec));
+    if (w < 0) return -xp_net_fail_code(saved);
     if (have_local) {
         struct sockaddr_storage now;
         socklen_t nlen = sizeof(now);
@@ -1938,53 +2142,39 @@ int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const c
             ? ((const struct sockaddr_in6*)&local)->sin6_port
             : ((const struct sockaddr_in*)&local)->sin_port;
         uint16_t have = 0;
-        if (getsockname((int)fd, (struct sockaddr*)&now, &nlen) == 0)
+        if (getsockname((xp_sock_t)fd, (struct sockaddr*)&now, &nlen) == 0)
             have = (now.ss_family == AF_INET6)
                 ? ((const struct sockaddr_in6*)&now)->sin6_port
                 : ((const struct sockaddr_in*)&now)->sin_port;
         if (want != 0 && have != want) {
-            if (bind((int)fd, (const struct sockaddr*)&local, llen) != 0)
-                return -xp_fail();
+            if (bind((xp_sock_t)fd, (const struct sockaddr*)&local, llen) != 0)
+                return -xp_net_sys_fail();
         }
     }
     xp_errmsg_buf[0] = '\0';
-    return (int64_t)w;
+    return w;
+#endif
 }
 
 /* >= 0: datagram bytes received (data in the result slot, sender
  * "ip:port" in the peer slot). < 0: -kind. A zero-length datagram
- * is a legal 0 here — UDP has no EOF. */
+ * is a legal 0 here — UDP has no EOF. Note a Windows difference:
+ * a datagram larger than max fails with WSAEMSGSIZE (kind 8)
+ * instead of being truncated as on POSIX. */
 int64_t xprt_net_udp_recv_from(int64_t fd, int64_t max) {
     if (max <= 0 || max > (64 << 20)) { errno = EINVAL; return -xp_fail(); }
+    int64_t ist = xp_net_init();
+    if (ist != 0) return -ist;
     char* buf = (char*)malloc((size_t)max);
     if (!buf) { errno = ENOMEM; return -xp_fail(); }
     struct sockaddr_storage ss;
     socklen_t sl = sizeof(ss);
-    ssize_t r = recvfrom((int)fd, buf, (size_t)max, 0, (struct sockaddr*)&ss, &sl);
-    if (r < 0) { int e = errno; free(buf); errno = e; return -xp_fail(); }
+    int64_t r = recvfrom((xp_sock_t)fd, buf, (xp_sock_len_t)max, 0,
+                         (struct sockaddr*)&ss, &sl);
+    if (r < 0) { int e = xp_net_last_error(); free(buf); return -xp_net_fail_code(e); }
     xp_result_setn(buf, (size_t)r);
     free(buf);
     xp_net_addr_str((const struct sockaddr*)&ss, xp_net_peer_buf, sizeof(xp_net_peer_buf));
     xp_errmsg_buf[0] = '\0';
-    return (int64_t)r;
+    return r;
 }
-
-#else  /* _WIN32: sockets are not wired up; fail honestly. */
-const char* xprt_net_last_peer(void) { return ""; }
-static int64_t xp_net_unsupported(void) { errno = ENOSYS; return xp_fail(); }
-int64_t xprt_net_resolve(const char* host) { (void)host; return xp_net_unsupported(); }
-int64_t xprt_net_tcp_connect(const char* host, int64_t port) { (void)host; (void)port; return -xp_net_unsupported(); }
-int64_t xprt_net_tcp_listen(const char* host, int64_t port) { (void)host; (void)port; return -xp_net_unsupported(); }
-int64_t xprt_net_accept(int64_t fd) { (void)fd; return -xp_net_unsupported(); }
-int64_t xprt_net_local_port(int64_t fd) { (void)fd; return -xp_net_unsupported(); }
-int64_t xprt_net_local_addr(int64_t fd) { (void)fd; return xp_net_unsupported(); }
-int64_t xprt_net_peer_addr(int64_t fd) { (void)fd; return xp_net_unsupported(); }
-int64_t xprt_net_send(int64_t fd, const char* data) { (void)fd; (void)data; return -xp_net_unsupported(); }
-int64_t xprt_net_recv(int64_t fd, int64_t max) { (void)fd; (void)max; return -xp_net_unsupported(); }
-int64_t xprt_net_close(int64_t fd) { (void)fd; return xp_net_unsupported(); }
-int64_t xprt_net_set_timeouts(int64_t fd, int64_t r, int64_t s) { (void)fd; (void)r; (void)s; return xp_net_unsupported(); }
-int64_t xprt_net_udp_socket(void) { return -xp_net_unsupported(); }
-int64_t xprt_net_udp_bind(const char* host, int64_t port) { (void)host; (void)port; return -xp_net_unsupported(); }
-int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const char* data) { (void)fd; (void)host; (void)port; (void)data; return -xp_net_unsupported(); }
-int64_t xprt_net_udp_recv_from(int64_t fd, int64_t max) { (void)fd; (void)max; return -xp_net_unsupported(); }
-#endif

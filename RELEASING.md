@@ -73,7 +73,11 @@ The two library pieces map onto Rust's split like this:
   programs link the `xprt_*` primitives (filesystem, sockets,
   process, collections runtime) from this archive, so it is
   **built natively on each platform's CI runner and shipped
-  inside that platform's tarball** (`xprt.lib` on Windows/MSVC).
+  inside that platform's archive** (`libxprt.a` everywhere,
+  including Windows/MinGW). The Windows archive additionally
+  bundles the MinGW runtime DLLs the compiler exe needs
+  (`libLLVM-<major>.dll` and friends) in `bin/`, so it runs
+  on a machine with no MSYS2 installed.
   An archive is never assembled from another platform's runtime.
 
 The compiler finds both relative to its own executable
@@ -97,44 +101,87 @@ finish by invoking `c++` to link the program against
 | Linux (x86_64 and ARM64) | `g++` (or `clang++` as `c++`) |
 | Googlebook (Debian Linux terminal) | `sudo apt install g++` inside the Linux terminal — the native `aarch64-unknown-linux-gnu` archive (or x86_64 on Intel models) runs there as ordinary Linux |
 | macOS | Xcode Command Line Tools (`clang++`) |
-| Windows | MinGW-w64 `g++` on PATH — the compiler currently invokes `g++` to link generated programs (hardcoded in `interface.cpp`); this is **not yet verified** on Windows, and linking the MSVC-built `xprt.lib` with MinGW is a known risk. A `cl.exe`/`link.exe` path (Visual Studio Build Tools) is the intended fix |
+| Windows x86_64 | MSYS2 MinGW64 `g++` on PATH — the compiler currently invokes `g++` to link generated programs (hardcoded in `interface.cpp`). Compiler, `xprt/libxprt.a` and generated programs are all MinGW-built, so there is no cross-toolchain link; end-to-end verification on a real Windows runner is still pending (first green CI run) |
+| Windows ARM64 | MSYS2 CLANGARM64 `g++` on PATH (the gcc-compat wrapper around clang; there is no GCC port for Windows ARM64). Same one-toolchain story as x86_64, with clang/libc++ instead of GCC/libstdc++; verification pending the first green `windows-11-arm` CI run |
 
 The compiler binary itself needs none of this to run
 (`--version`, `--libs`, `--emit=*` work anywhere); it is only
 producing a runnable program that needs the system toolchain.
 Bundling a linker (our `rust-lld` equivalent) is future work.
 
-### Windows: building the compiler itself (MSVC + the right LLVM)
+### Windows: building the compiler itself (MSYS2/MinGW + pacman LLVM)
 
-Building **the compiler** on Windows is a different question from
-linking generated programs, and it has a trap: the official
+Building **the compiler** on Windows has a trap: the official
 Windows LLVM installer (`LLVM-18.1.8-win64.exe` — also what
 Chocolatey's `choco install llvm` installs) is a **toolchain-only**
 package. It ships no `llvm-config.exe`, no `LLVMConfig.cmake`,
 and no headers or import libraries for the LLVM C++ API, so it
 **cannot** build our LLVM backend. Do not use it for that.
 
-The artefact that can is the llvmorg tarball
-`clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz` (headers,
-`.lib` files and tools included, like the Linux/macOS tarballs;
-SHA-256 `22c5907db053026cc2a8ff96d21c0f642a90d24d66c23c6d28ee7b1d572b82e8`,
-verified in CI before use). That tarball is built with MSVC, so
-the compiler must be built with **MSVC (cl.exe, matching CRT)**
-to link it — MinGW g++ cannot link MSVC-built LLVM `.lib` files
-reliably. Consequences, all encoded in `ci.yml`, `release.yml`
-and `scripts/build.ps1`:
+The first approach that could was the llvmorg tarball
+`clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz` built with
+MSVC. It was abandoned on 2026-12-10: downloading + extracting
+it on GitHub's Windows runners took 20–48 minutes (slow disk,
+antivirus scanning every file) and timed out CI repeatedly,
+cache or no cache.
 
-- Windows builds use CMake with the **Visual Studio generator**
-  (`Visual Studio 17 2022`, x64); `make`/the Makefile is not
-  native on Windows. `scripts/build.ps1` drives this and
-  fetches/verifies the LLVM tarball itself.
-- `xprt` is built as `xprt.lib` with MSVC, like the rest of the
-  tree.
-- MinGW appears in CI **only** to link generated programs in the
-  smoke test (the compiler's current hardcoded `g++` link step);
-  it never builds the compiler.
-- None of this has run on a real Windows runner yet — the first
-  CI/release run on GitHub is the verification.
+The Windows build is therefore **MSYS2/MinGW64** end to end:
+
+- LLVM comes from pacman: `mingw-w64-x86_64-llvm` ships
+  headers, `lib/cmake/llvm` and `libLLVM-<major>.dll.a` as a
+  small package (~87 MB). As of 2026-12-10 MSYS2 carries
+  **LLVM 23.1.7** — exactly a version the backend is
+  golden-verified on (guards cover 16–23). This version
+  floats with MSYS2 rather than being pinned: when MSYS2
+  moves past LLVM 23, CMake rejects it loudly, CI goes red,
+  and a release would fall back to transpiler+XIL with honest
+  `BUILD-INFO` — never a silent claim. Extending the guards
+  is the fix at that point, deliberately.
+- Compiler, `xprt` and generated programs are all built/linked
+  with the same MinGW `g++`, matching the compiler's hardcoded
+  `g++` link step. The honest target triple is therefore
+  **`x86_64-pc-windows-gnu`**, not `-msvc`.
+- CI/release use `msys2/setup-msys2@v2` (`msystem: MINGW64`,
+  `update: false`, `cache: true`, packages `llvm`, `gcc`,
+  `cmake`, `ninja` — all `mingw-w64-x86_64-*`) on the pinned
+  `windows-2022` runner, CMake + Ninja. `scripts/build.ps1`
+  drives the same build against a local MSYS2 install
+  (`-InstallDeps` pacman-installs the packages).
+- **Windows ARM64** is the same design one environment over:
+  native build on the pinned free `windows-11-arm` runner,
+  MSYS2 `CLANGARM64` (`/clangarm64` prefix; clang + LLD +
+  libc++ + UCRT, packages `mingw-w64-clang-aarch64-{llvm,
+  clang,gcc-compat,cmake,ninja}`). No GCC port exists for
+  Windows ARM64; `gcc-compat` supplies the `gcc`/`g++`
+  wrappers (backed by clang) that the generated-program link
+  step invokes, so compiler, `xprt` and generated programs
+  still share one toolchain. The ABI is the LLVM/MinGW one,
+  so the archive triple is **`aarch64-pc-windows-gnullvm`**
+  (Rust's spelling for clang/libc++/UCRT MinGW) — not
+  `-msvc` (no MSVC STL involved) and not plain `-gnu` (no
+  GCC/libstdc++). LLVM codegen is handed
+  `aarch64-pc-windows-gnu` by `detect_target()` in
+  `interface.cpp`, because `gnullvm` is not a target triple
+  clang/LLVM accept; it is the same ABI under the spelling
+  LLVM understands. MSYS2's unix tools run under x64
+  emulation on Windows 11 ARM64; the toolchain and its
+  output are native ARM64. `install.ps1` detects ARM64
+  (including an x64-emulated PowerShell, via
+  `PROCESSOR_ARCHITEW6432`) and downloads the gnullvm asset;
+  `scripts/build.ps1` selects CLANGARM64 automatically on an
+  ARM64 host.
+- MSYS2 LLVM is a **shared** `libLLVM-<major>.dll`, so the
+  release archives bundle every MSYS2-prefix DLL the exe
+  depends on (`/mingw64/bin` on x86_64, `/clangarm64/bin` on
+  ARM64 — there also `libc++.dll` / `libunwind.dll`) into
+  `bin/` next to `xphage.exe` (collected via
+  `ldd` in the workflow), and CI proves the staged exe runs
+  with no MSYS2 on `PATH`. `install.ps1` copies the DLLs
+  alongside the exe into the xforge toolchain `bin/` too.
+- None of this has run on a real Windows runner yet — the
+  first green CI/release run on GitHub is the verification,
+  and the Windows smoke leg stays non-blocking (loud, never
+  silent) until then.
 
 ### macOS: Apple Clang is not LLVM, runners, and Gatekeeper
 
@@ -193,11 +240,13 @@ uses the LLVM C++ API with `LLVM_VERSION_MAJOR` guards covering
 **LLVM 16–23**, and is **verified on LLVM 18.1.3 and 23.1.7**
 (full golden suite green on both). CMake rejects LLVM outside
 16–23 with a clear message instead of cryptic compile errors.
-CI and release workflows still **pin LLVM 18.1.x** on every
-platform (apt `llvm-18-dev`, Homebrew `llvm@18`, llvmorg
-Windows tarball) — moving the pins to 23 is possible (apt.llvm.org
-has `llvm-23-dev`, Homebrew `llvm` is 23.1.7, llvmorg publishes
-a Windows `clang+llvm-23.1.7` MSVC tarball) but is a deliberate
+CI and release workflows **pin LLVM 18.1.x** on Linux and
+macOS (apt `llvm-18-dev`, Homebrew `llvm@18`); Windows floats
+with MSYS2 pacman (23.1.7 as of 2026-12-10 — see the Windows
+section above for why, and for the loud-failure behaviour
+when MSYS2 moves past the supported range). Moving the
+Linux/macOS pins to 23 is possible (apt.llvm.org has
+`llvm-23-dev`, Homebrew `llvm` is 23.1.7) but is a deliberate
 decision, not done yet. Locally, the Makefile accepts
 `make LLVM=1 LLVM_VERSION=23 LLVM_ROOT=<dir>` for either the
 versioned Debian layout (`include/llvm-23`) or an extracted
@@ -220,13 +269,17 @@ do not track which LLVM tree they were built against.
      Linux terminal and ARM Linux generally),
      `aarch64-apple-darwin` (macos-15, arm64),
      `x86_64-apple-darwin` (macos-15-intel, native Intel),
-     `x86_64-pc-windows-msvc` (windows-2022).
+     `x86_64-pc-windows-gnu` (windows-2022, MinGW64/GCC via
+     MSYS2), `aarch64-pc-windows-gnullvm` (windows-11-arm,
+     CLANGARM64 clang/libc++ via MSYS2).
      All labels are pinned explicitly, never `-latest` — macos-14 was retired
      2026-11-02, macos-latest is a moving target (now macos-26),
      and -large/-xlarge are paid larger runners.
-   - **LLVM 18** per platform: apt `llvm-18-dev` (Linux),
-     Homebrew `llvm@18` (macOS arm64), llvmorg prebuilt
-     `clang+llvm` tarball (Windows). The x86_64 macOS artifact
+   - **LLVM** per platform: apt `llvm-18-dev` (Linux),
+     Homebrew `llvm@18` (macOS arm64), MSYS2 pacman
+     `mingw-w64-x86_64-llvm` / `mingw-w64-clang-aarch64-llvm`
+     (Windows x86_64 / ARM64; 23.1.7 as of
+     2026-12-10, floating — see the Windows section). The x86_64 macOS artifact
      is built **without** LLVM (Homebrew ships no Intel macOS
      bottles for llvm@18 — see the macOS section above);
      if any platform's LLVM build fails, that job falls back to
@@ -290,10 +343,10 @@ Two honest seams:
 
 ## What is not verified yet
 
-- The workflow has never run on GitHub (this tree is not pushed
-  yet): runner labels, the Windows llvmorg prebuilt, and
-  Homebrew `llvm@18` availability are as documented by their
-  projects, not yet proven by a green run.
+- The Windows MSYS2/MinGW build (pacman LLVM, DLL bundling,
+  staged-exe smoke) has not yet had a green run on a real
+  Windows runner; it is implemented from MSYS2's documented
+  package layout, and the first CI run is the proof.
 - `scripts/install.ps1` and `scripts/package_release.ps1` are
   written carefully but not executed (no Windows in the dev
   environment).

@@ -36,11 +36,12 @@ jobs:
   build:
     name: ${{ matrix.triple }}
     runs-on: ${{ matrix.os }}
-    # 60 min: the Windows leg with a cold LLVM cache downloads +
-    # extracts the ~2 GB tarball on a slow runner disk (install
-    # alone took ~30 min in CI, 2026-12-10); the cache below makes
-    # repeat runs fast, but a cold run must be able to finish.
-    timeout-minutes: 60
+    # 45 min headroom: the Windows leg used to download +
+    # extract the ~700 MB llvmorg MSVC tarball (20-48 min,
+    # repeated timeouts 2026-12-10); it now installs MinGW64
+    # LLVM via MSYS2 pacman (small cached packages), so every
+    # leg should finish well inside this.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -86,14 +87,32 @@ jobs:
             triple: aarch64-apple-darwin
             llvm: brew
           # windows-2022 pinned (free standard runner):
-          # windows-latest now resolves to windows-2025-vs2026,
-          # which has no VS2022 for the "Visual Studio 17 2022"
-          # CMake generator (first real CI run, 2026-12-10).
-          # ubuntu-24.04 pinned likewise; -latest is a moving
-          # target on every OS.
+          # windows-latest is a moving target (now
+          # windows-2025-vs2026). ubuntu-24.04 pinned likewise;
+          # -latest is a moving target on every OS.
+          # Windows is MinGW-built via MSYS2 (pacman LLVM), so
+          # the honest triple is x86_64-pc-windows-gnu, not
+          # -msvc: compiler, xprt and generated programs all
+          # use the one MinGW toolchain (see ci.yml windows job
+          # and RELEASING.md).
           - os: windows-2022
-            triple: x86_64-pc-windows-msvc
-            llvm: prebuilt
+            triple: x86_64-pc-windows-gnu
+            llvm: msys2
+            msys_prefix: /mingw64
+          # Windows ARM64, native on windows-11-arm (free
+          # standard label for public repos, pinned). Built
+          # with MSYS2 CLANGARM64 (clang + LLD + libc++ + UCRT;
+          # no GCC port exists for Windows ARM64, and the
+          # gcc-compat package supplies the gcc/g++ wrappers
+          # the generated-program link step invokes). That ABI
+          # is the LLVM/MinGW one Rust spells
+          # aarch64-pc-windows-gnullvm — not -msvc (no MSVC STL
+          # is involved) and not plain -gnu (no GCC/libstdc++);
+          # the archive is named for the ABI actually shipped.
+          - os: windows-11-arm
+            triple: aarch64-pc-windows-gnullvm
+            llvm: msys2-arm
+            msys_prefix: /clangarm64
     steps:
       - uses: actions/checkout@v5
 
@@ -130,97 +149,67 @@ jobs:
       # NOTE: the official Windows LLVM installer / Chocolatey
       # `choco install llvm` is toolchain-only (no headers, no
       # LLVMConfig.cmake, no import libraries) and CANNOT build
-      # our LLVM backend. The clang+llvm tarball below is the
-      # artefact that can; it is MSVC-built, so the compiler is
-      # built with MSVC too (Visual Studio generator).
-      # Cache the extracted LLVM tree (same key as ci.yml, so a
-      # warm CI cache also speeds releases): download+extract is
-      # ~30 min on a Windows runner. Key pins the exact version.
-      - name: Cache LLVM 18 (extracted tarball, Windows)
-        id: llvm-cache
-        if: matrix.llvm == 'prebuilt'
-        uses: actions/cache@v4
+      # our LLVM backend. The old llvmorg MSVC tarball could,
+      # but downloading + extracting it took 20-48 min and
+      # timed out repeatedly (2026-12-10). MSYS2's MinGW64
+      # mingw-w64-x86_64-llvm package ships headers +
+      # lib/cmake/llvm + libLLVM-<major>.dll.a as small pacman
+      # packages (LLVM 23.1.7 as of 2026-12-10 — a version the
+      # backend is golden-verified on; CMake rejects LLVM
+      # outside 16-23 loudly, and the fallback below then
+      # ships transpiler+XIL with honest BUILD-INFO, never a
+      # silent claim). setup-msys2 with cache:true caches the
+      # packages; update:false skips the slow full upgrade.
+      # MinGW g++ from the same install also links generated
+      # programs (the compiler's hardcoded `g++` step).
+      - name: Set up MSYS2 (MinGW64 LLVM + toolchain, Windows x86_64)
+        if: matrix.llvm == 'msys2'
+        uses: msys2/setup-msys2@v2
         with:
-          path: clang+llvm-18.1.8-x86_64-pc-windows-msvc
-          key: windows-llvm-18.1.8-x86_64-pc-windows-msvc-v2
-      - name: Install LLVM 18 (Windows, llvmorg prebuilt tarball)
-        if: matrix.llvm == 'prebuilt' && steps.llvm-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz"
-          $sha = "22c5907db053026cc2a8ff96d21c0f642a90d24d66c23c6d28ee7b1d572b82e8"
-          # curl.exe, not Invoke-WebRequest: faster and retries.
-          # SELECTIVE extract: a full extract writes the entire
-          # clang toolchain (thousands of files, each AV-scanned
-          # on the slow runner disk) and timed out at 48+ min
-          # (2026-12-10), so the cache never populated. Building
-          # the backend needs only headers, the CMake package,
-          # LLVM*.lib and llvm-config.exe — our CMake globs the
-          # .lib files and find_package(LLVM) does not stat the
-          # other imported-target locations (bin/clang*.exe,
-          # share/, lib/clang) at configure time.
-          $sw = [System.Diagnostics.Stopwatch]::StartNew()
-          curl.exe -fL --retry 3 -o llvm.tar.xz $url
-          if ($LASTEXITCODE -ne 0) { throw "LLVM tarball download failed (curl exit $LASTEXITCODE)" }
-          Write-Host "LLVM download: $([math]::Round($sw.Elapsed.TotalSeconds))s"
-          $actual = (Get-FileHash -Algorithm SHA256 llvm.tar.xz).Hash.ToLower()
-          if ($actual -ne $sha) { throw "LLVM tarball SHA-256 mismatch: $actual" }
-          $sw.Restart()
-          $root = "clang+llvm-18.1.8-x86_64-pc-windows-msvc"
-          tar -xf llvm.tar.xz "$root/include" "$root/lib/cmake" "$root/lib/LLVM*.lib" "$root/bin/llvm-config.exe"
-          if ($LASTEXITCODE -ne 0) { throw "LLVM selective extract failed (tar exit $LASTEXITCODE)" }
-          if (-not (Get-ChildItem "$root/lib/LLVM*.lib" -ErrorAction SilentlyContinue)) {
-            # bsdtar wildcard pattern matched nothing: fall back
-            # to extracting lib/ whole (still skips bin/share).
-            Write-Host "No LLVM*.lib from wildcard pattern; extracting lib/ whole"
-            tar -xf llvm.tar.xz "$root/lib"
-            if ($LASTEXITCODE -ne 0) { throw "LLVM lib extract failed (tar exit $LASTEXITCODE)" }
-          }
-          Write-Host "LLVM extract: $([math]::Round($sw.Elapsed.TotalSeconds))s"
-          Remove-Item llvm.tar.xz
-      - name: Point CMake at LLVM 18 (Windows)
-        if: matrix.llvm == 'prebuilt'
-        shell: pwsh
-        run: |
-          $dir = (Resolve-Path "clang+llvm-18.1.8-x86_64-pc-windows-msvc").Path
-          if (-not (Test-Path "$dir\bin\llvm-config.exe")) { throw "llvm-config.exe missing under $dir" }
-          "LLVM_DIR=$dir\lib\cmake\llvm" | Out-File -Append $env:GITHUB_ENV
+          msystem: MINGW64
+          update: false
+          cache: true
+          install: >-
+            mingw-w64-x86_64-llvm
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+
+      # Windows ARM64 twin of the step above: CLANGARM64
+      # environment, /clangarm64 prefix. gcc-compat provides
+      # the gcc/g++ wrappers (backed by clang) that linking
+      # generated programs invokes. MSYS2's unix tools run
+      # under x64 emulation on the ARM64 runner; the toolchain
+      # and its output are native ARM64.
+      - name: Set up MSYS2 (CLANGARM64 LLVM + toolchain, Windows ARM64)
+        if: matrix.llvm == 'msys2-arm'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          update: false
+          cache: true
+          install: >-
+            mingw-w64-clang-aarch64-llvm
+            mingw-w64-clang-aarch64-clang
+            mingw-w64-clang-aarch64-gcc-compat
+            mingw-w64-clang-aarch64-cmake
+            mingw-w64-clang-aarch64-ninja
 
       - name: Install build tools (macOS x86_64, no LLVM)
         if: matrix.llvm == 'none'
         run: brew install cmake ninja
 
-      # Generated programs currently link via `g++` (hardcoded
-      # in interface.cpp), so MinGW g++ must be on PATH for the
-      # smoke test. MinGW is ONLY for generated programs — the
-      # compiler itself is built with MSVC (see above).
-      - name: MinGW g++ for generated-program linking (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          C:/msys64/usr/bin/pacman.exe -S --noconfirm mingw-w64-x86_64-gcc
-          echo "C:\msys64\mingw64\bin" >> "$GITHUB_PATH"
-
       # ── Build (LLVM when available; honest fallback) ───────
       - name: Build
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set +e
           BACKENDS="transpiler,xil"
-          # Windows: Visual Studio generator => MSVC (cl.exe),
-          # required to link the MSVC-built LLVM .lib files.
-          # Other platforms: Ninja + Release config.
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            GEN=(-G "Visual Studio 17 2022" -A x64)
-            CFG=(--config Release)
-          else
-            GEN=(-G Ninja -DCMAKE_BUILD_TYPE=Release)
-            CFG=()
-          fi
           if [ "${{ matrix.llvm }}" != "none" ]; then
-            cmake -B build "${GEN[@]}" \
+            cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
               -DENABLE_LLVM=ON -DLLVM_DIR="$LLVM_DIR" \
-              && cmake --build build "${CFG[@]}" --parallel
+              && cmake --build build --parallel
             if [ $? -eq 0 ]; then
               BACKENDS="transpiler,llvm,xil"
             else
@@ -229,24 +218,51 @@ jobs:
             fi
           fi
           if [ "$BACKENDS" = "transpiler,xil" ]; then
-            cmake -B build "${GEN[@]}" \
+            cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
               -DENABLE_LLVM=OFF \
-              && cmake --build build "${CFG[@]}" --parallel || exit 1
+              && cmake --build build --parallel || exit 1
           fi
           echo "BACKENDS=$BACKENDS" >> "$GITHUB_ENV"
           echo "Built backends: $BACKENDS"
 
+      # Windows build: same honest-fallback shape, inside the
+      # MSYS2 shell (MinGW64 on x86_64, CLANGARM64 on ARM64;
+      # matrix.msys_prefix is /mingw64 or /clangarm64).
+      # BACKENDS is appended to $GITHUB_ENV (a Windows path;
+      # cygpath converts it).
+      - name: Build (Windows, MSYS2)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set +e
+          ${{ matrix.msys_prefix }}/bin/llvm-config.exe --version
+          BACKENDS="transpiler,xil"
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=${{ matrix.msys_prefix }} \
+            -DENABLE_LLVM=ON -DLLVM_DIR=${{ matrix.msys_prefix }}/lib/cmake/llvm \
+            && cmake --build build --parallel
+          if [ $? -eq 0 ]; then
+            BACKENDS="transpiler,llvm,xil"
+          else
+            echo "::warning::LLVM build failed on ${{ matrix.triple }}; falling back to transpiler+XIL (recorded in BUILD-INFO)"
+            rm -rf build
+            cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_PREFIX_PATH=${{ matrix.msys_prefix }} -DENABLE_LLVM=OFF \
+              && cmake --build build --parallel || exit 1
+          fi
+          echo "BACKENDS=$BACKENDS" >> "$(cygpath -u "$GITHUB_ENV")"
+          echo "Built backends: $BACKENDS"
+
       # ── Smoke test: hello-world per backend built ──────────
       # (Windows: non-blocking — generated-program linking there
-      #  is not yet verified; see RELEASING.md. The failure, if
-      #  any, is loud in the job summary, never silent.)
+      #  is not yet verified end-to-end; see RELEASING.md. The
+      #  failure, if any, is loud in the job summary, never
+      #  silent. Flip to blocking after the first green run.)
       - name: Smoke test
+        if: runner.os != 'Windows'
         shell: bash
-        continue-on-error: ${{ runner.os == 'Windows' }}
         run: |
           BIN=build/xphage
-          [ -f build/xphage.exe ] && BIN=build/xphage.exe
-          [ -f build/Release/xphage.exe ] && BIN=build/Release/xphage.exe
           "$BIN" --version
           mkdir -p /tmp/smoke && cd /tmp/smoke
           printf 'beam "hello from xphage"\n' > hello.xp
@@ -258,6 +274,59 @@ jobs:
             *,llvm,*)
               echo "== backend: llvm =="
               "$GITHUB_WORKSPACE/$BIN" --backend=llvm hello.xp ;;
+          esac
+
+      # Windows smoke runs the STAGED tree (release layout):
+      # cmake --install into stage/, bundle the MSYS2 runtime
+      # DLLs the exe needs (MSYS2 LLVM is a shared
+      # libLLVM-<major>.dll; on ARM64 also libc++.dll /
+      # libunwind.dll) into stage/bin, then smoke with
+      # XPHAGE_HOME=stage so library/ and the MSYS2-built
+      # xprt/libxprt.a resolve exactly as shipped. The package
+      # step below archives this same stage tree.
+      - name: Stage + bundle DLLs (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          cmake --install build --prefix "$PWD/stage"
+          ldd stage/bin/xphage.exe \
+            | awk -v p="${{ matrix.msys_prefix }}/bin/" 'index($3, p) == 1 {print $3}' \
+            | sort -u | while read -r dll; do cp -v "$dll" stage/bin/; done
+          ls stage/bin/
+      - name: Staged exe runs without MSYS2 on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          .\stage\bin\xphage.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "staged xphage.exe failed without MSYS2 on PATH (missing bundled DLL?)" }
+      - name: Smoke test (Windows, non-blocking)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        continue-on-error: true
+        run: |
+          export XPHAGE_HOME="$PWD/stage"
+          REPO="$PWD"
+          ./stage/bin/xphage.exe --version
+          mkdir -p /tmp/smoke && cd /tmp/smoke
+          printf 'beam "hello from xphage"\n' > hello.xp
+          for be in transpiler xil; do
+            echo "== backend: $be =="
+            "$XPHAGE_HOME/bin/xphage.exe" --backend=$be hello.xp
+            # Winsock net smoke (golden loopback, no external
+            # network): proves xprt_net_* + ws2_32 in the
+            # shipped archive layout.
+            echo "== net backend: $be =="
+            "$XPHAGE_HOME/bin/xphage.exe" --backend=$be \
+              "$REPO/tests/golden/stdlib/net_tcp.xp" > net_tcp.out 2>&1
+            cat net_tcp.out
+            grep -q "s_recv ok \[hello server\]" net_tcp.out
+            grep -q "refused err 9 connection_refused" net_tcp.out
+          done
+          case ",$BACKENDS," in
+            *,llvm,*)
+              echo "== backend: llvm =="
+              "$XPHAGE_HOME/bin/xphage.exe" --backend=llvm hello.xp ;;
           esac
 
       # ── Golden suite (Linux: full, blocking) ───────────────
@@ -289,7 +358,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cmake --install build --config Release --prefix "$PWD\stage"
+          # stage/ was installed + DLL-bundled in the smoke
+          # steps above; archive exactly that tree.
           .\scripts\package_release.ps1 -Version $env:VERSION `
             -Triple "${{ matrix.triple }}" -StagedDir "$PWD\stage" `
             -Backends $env:BACKENDS -Out dist
@@ -347,7 +417,7 @@ jobs:
             done
             echo ""
             echo "Compiling programs also needs a system C++ compiler for the final link"
-            echo "(g++/clang++ on Linux/macOS, MinGW g++ on Windows) — see RELEASING.md."
+            echo "(g++/clang++ on Linux/macOS, MSYS2 g++ on Windows) — see RELEASING.md."
           } > ../RELEASE_NOTES.md
           cat ../RELEASE_NOTES.md
 

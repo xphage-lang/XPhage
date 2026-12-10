@@ -104,6 +104,11 @@ else
   LDLIBS    := -lpthread -lm
 endif
 
+# MinGW/MSYS2: xprt's net primitives are Winsock2-backed.
+ifneq ($(findstring MINGW,$(UNAME_S)),)
+  LDLIBS += -lws2_32
+endif
+
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS)) $(BUILD)/xprt/xprt.o
 BIN  := $(BUILD)/xphage
 

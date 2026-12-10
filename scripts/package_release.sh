@@ -77,7 +77,11 @@ detect_triple() {
     case "$os" in
         Linux)  echo "$arch-unknown-linux-gnu" ;;
         Darwin) echo "$arch-apple-darwin" ;;
-        MINGW*|MSYS*|CYGWIN*) echo "$arch-pc-windows-msvc" ;;
+        MINGW*|MSYS*|CYGWIN*)
+            # x86_64: MinGW64/GCC -> -gnu. ARM64: CLANGARM64
+            # (clang + libc++, no GCC port) -> -gnullvm.
+            if [ "$arch" = aarch64 ]; then echo "aarch64-pc-windows-gnullvm";
+            else echo "x86_64-pc-windows-gnu"; fi ;;
         *) echo "error: unsupported OS: $os" >&2; exit 2 ;;
     esac
 }

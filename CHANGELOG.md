@@ -111,11 +111,15 @@ strongest proof the language is workable:
 
 - **Multiplatform release archives** built by GitHub Actions on free
   runners for Linux x86_64, Linux ARM64 (Googlebook and ARM Linux),
-  macOS arm64, macOS x86_64, and Windows x86_64, published as
-  GitHub Releases with SHA-256 checksums.
+  macOS arm64, macOS x86_64, Windows x86_64, and Windows ARM64,
+  published as GitHub Releases with SHA-256 checksums.
 - Each archive is self-contained: the compiler binary (all backends
   where LLVM is available for the platform), the standard library
-  source, and the platform runtime library binary.
+  source, and the platform runtime library binary. The Windows
+  archives (`x86_64-pc-windows-gnu`, MinGW64/GCC via MSYS2, and
+  `aarch64-pc-windows-gnullvm`, CLANGARM64 clang/libc++ via MSYS2)
+  also bundle the runtime DLLs the compiler needs, so they run
+  with no MSYS2 installed.
 - A rustup-style **install script** detects your platform, verifies the
   checksum, and installs into the xforge layout. Building from source
   remains fully supported.
@@ -134,7 +138,8 @@ hidden:
   threads, signals, or event handlers that need them. No concurrency.
 - **Networking is plaintext:** no TLS, no async I/O, no HTTP server
   framework; the HTTP client is GET-only. Strings truncate at NUL
-  bytes.
+  bytes. (Sockets themselves are cross-platform: POSIX on
+  Linux/macOS, Winsock2 on Windows.)
 - **`crypt`, `ai`, and `solver` are declared-only stubs.** They are
   labelled as such everywhere (`--libs` included) and are not usable
   in this release. Package signatures (Ed25519) are likewise not yet

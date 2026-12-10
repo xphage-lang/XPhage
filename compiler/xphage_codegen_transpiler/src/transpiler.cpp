@@ -191,7 +191,7 @@ public:
         hdr << "#include <sstream>\n";
         hdr << "#include <algorithm>\n";
         if (imports_.count("net") || imports_.count("ether")) {
-            hdr << "// net stdlib: XPhage source over xprt_net_* primitives in libxprt (no extra -l flags)\n";
+            hdr << "// net stdlib: XPhage source over xprt_net_* primitives in libxprt (ws2_32 added by the link step on Windows)\n";
         }
         if (imports_.count("crypt")) {
             hdr << "// crypt stdlib: link with -lssl -lcrypto\n";
