@@ -39,7 +39,7 @@ function Die($m)  { Write-Host "error: $m" -ForegroundColor Red; exit 1 }
 # shell still installs the native ARM64 archive.
 $IsArm = ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") -or
          ($env:PROCESSOR_ARCHITEW6432 -eq "ARM64")
-# x86_64 archive is MinGW/GCC-built (MSYS2 MinGW64) -> -gnu.
+# x86_64 archive is MinGW/GCC-built (MSYS2 UCRT64) -> -gnu.
 # ARM64 archive is clang/libc++-built (MSYS2 CLANGARM64; no
 # GCC port exists for Windows ARM64) -> -gnullvm, the Rust
 # spelling for that LLVM/MinGW ABI. Neither is -msvc.

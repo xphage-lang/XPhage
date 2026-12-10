@@ -136,7 +136,12 @@ pulse os_name() -> str {
     return os_platform()
 }
 
-// CPU model name from /proc/cpuinfo ("model name" line).
+// CPU model name from /proc/cpuinfo. x86 has a "model name"
+// line; ARM64 cpuinfo usually does NOT (Linux ARM64 CI,
+// 2026-12-10: golden os test got Err(other) there) -- it has
+// "Model"/"Hardware" on some boards (Raspberry Pi) and always
+// "CPU implementer"/"CPU part" codes. Report those honestly
+// rather than failing or inventing a marketing name.
 pulse os_cpu_model() -> Result<str, IoError> {
     probe io_read("/proc/cpuinfo") {
         diverge Result.Ok(content) -> { return osx_cpu_model_of(content) }
@@ -145,19 +150,65 @@ pulse os_cpu_model() -> Result<str, IoError> {
     return Result.Err(io_error(8, "unreachable"))
 }
 
+// Value of the first "<key> ... : <value>" line, None if absent
+// or empty. Key must be followed by space/tab/colon so "Model"
+// does not match "model name" and vice versa.
+pulse osx_cpuinfo_value(content: str, key: str) -> Option<str> {
+    atom lines = str_split_lines(content)
+    shadow i = 0
+    while i < lines.len() {
+        atom line = lines.get(i)
+        if str_starts_with(line, key) && line.len() > key.len() {
+            atom b = line.byte_at(key.len())
+            if b == 32u8 || b == 9u8 || b == 58u8 {
+                shadow c = key.len()
+                while c < line.len() && line.byte_at(c) != 58u8 { c += 1 }
+                if c < line.len() {
+                    atom v = str_trim(line.slice(c + 1, line.len()))
+                    if v.len() > 0 { return Option.Some(v) }
+                }
+            }
+        }
+        i += 1
+    }
+    return Option.None
+}
+
 // (Split out of os_cpu_model: the byte scanning takes the content as
 // a parameter -- str method calls on a probe *binding* are not
 // lowered identically on every backend yet, while parameters are.)
 pulse osx_cpu_model_of(content: str) -> Result<str, IoError> {
-    atom idx = str_find(content, "model name")
-    if idx < 0 { return Result.Err(io_error(8, "no 'model name' in /proc/cpuinfo")) }
-    shadow i = idx + 10
-    while i < content.len() && content.byte_at(i) != 58u8 { i += 1 }
-    if i >= content.len() { return Result.Err(io_error(8, "malformed /proc/cpuinfo")) }
-    i += 1
-    shadow e = i
-    while e < content.len() && content.byte_at(e) != 10u8 { e += 1 }
-    return Result.Ok(str_trim(content.slice(i, e)))
+    probe osx_cpuinfo_value(content, "model name") {
+        diverge Option.Some(v) -> { return Result.Ok(v) }
+        diverge Option.None -> { }
+    }
+    probe osx_cpuinfo_value(content, "Model") {
+        diverge Option.Some(v) -> { return Result.Ok(v) }
+        diverge Option.None -> { }
+    }
+    probe osx_cpuinfo_value(content, "Hardware") {
+        diverge Option.Some(v) -> { return Result.Ok(v) }
+        diverge Option.None -> { }
+    }
+    // ARM64 fallback: implementer/part codes are the honest
+    // identification cpuinfo provides (e.g. 0x41 / 0xd49).
+    shadow imp = ""
+    probe osx_cpuinfo_value(content, "CPU implementer") {
+        diverge Option.Some(v) -> { imp = v }
+        diverge Option.None -> { }
+    }
+    shadow part = ""
+    probe osx_cpuinfo_value(content, "CPU part") {
+        diverge Option.Some(v) -> { part = v }
+        diverge Option.None -> { }
+    }
+    if imp.len() > 0 && part.len() > 0 {
+        return Result.Ok(f"ARM CPU (implementer {imp}, part {part})")
+    }
+    if part.len() > 0 {
+        return Result.Ok(f"ARM CPU (part {part})")
+    }
+    return Result.Err(io_error(8, "no CPU model identification in /proc/cpuinfo"))
 }
 
 // First "<key> ... <digits>" value (in kB) in /proc/meminfo-shaped

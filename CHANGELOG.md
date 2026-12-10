@@ -116,7 +116,7 @@ strongest proof the language is workable:
 - Each archive is self-contained: the compiler binary (all backends
   where LLVM is available for the platform), the standard library
   source, and the platform runtime library binary. The Windows
-  archives (`x86_64-pc-windows-gnu`, MinGW64/GCC via MSYS2, and
+  archives (`x86_64-pc-windows-gnu`, UCRT64/GCC via MSYS2, and
   `aarch64-pc-windows-gnullvm`, CLANGARM64 clang/libc++ via MSYS2)
   also bundle the runtime DLLs the compiler needs, so they run
   with no MSYS2 installed.

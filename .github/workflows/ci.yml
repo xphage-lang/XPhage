@@ -28,7 +28,7 @@
 # target; windows-2022 is the pinned free standard runner.
 # ubuntu-latest is
 # likewise a moving target; ubuntu-24.04 is pinned.
-#   windows      CMake/Ninja build with MSYS2 MinGW64 LLVM
+#   windows      CMake/Ninja build with MSYS2 UCRT64 LLVM
 #                (pacman, no tarball download), smoke test
 #                (non-blocking: generated-program linking on
 #                Windows is not yet verified — see RELEASING.md;
@@ -237,12 +237,12 @@ jobs:
     # the ~700 MB llvmorg MSVC tarball and the install step
     # alone took 20-48 min on the slow runner disk (AV scanning
     # every file), timing out repeatedly (2026-12-10). MSYS2
-    # pacman installs MinGW64 LLVM from small .zst packages
+    # pacman installs UCRT64 LLVM from small .zst packages
     # (~87 MB for llvm itself), and setup-msys2 caches them.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      # LLVM on Windows via MSYS2/MinGW64, NOT the official
+      # LLVM on Windows via MSYS2/UCRT64, NOT the official
       # installer / Chocolatey `choco install llvm` (toolchain-
       # only: no headers, no LLVMConfig.cmake, no import libs —
       # cannot build our backend) and NOT the llvmorg MSVC
@@ -259,33 +259,33 @@ jobs:
       # setup-msys2 (not the runner's preinstalled C:\msys64):
       # pinned action, cache:true caches the pacman packages,
       # update:false skips the slow full-system upgrade.
-      - name: Set up MSYS2 (MinGW64 LLVM + toolchain)
+      - name: Set up MSYS2 (UCRT64 LLVM + toolchain)
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: false
           cache: true
           install: >-
-            mingw-w64-x86_64-llvm
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
+            mingw-w64-ucrt-x86_64-llvm
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
       - name: LLVM version (must be within backend guards 16-23)
         shell: msys2 {0}
         run: |
-          /mingw64/bin/llvm-config.exe --version
-          pacman -Q mingw-w64-x86_64-llvm mingw-w64-x86_64-gcc
+          /ucrt64/bin/llvm-config.exe --version
+          pacman -Q mingw-w64-ucrt-x86_64-llvm mingw-w64-ucrt-x86_64-gcc
       - name: Build (MinGW g++, Ninja, LLVM backend)
         shell: msys2 {0}
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH=/mingw64 \
-            -DENABLE_LLVM=ON -DLLVM_DIR=/mingw64/lib/cmake/llvm
+            -DCMAKE_PREFIX_PATH=/ucrt64 \
+            -DENABLE_LLVM=ON -DLLVM_DIR=/ucrt64/lib/cmake/llvm
           cmake --build build --parallel
       # MSYS2 LLVM is a shared libLLVM-<major>.dll, and the exe
       # also needs the MinGW runtime DLLs. Stage the release
       # layout (cmake --install: bin/ + library/ + xprt/) and
-      # bundle every /mingw64/bin DLL the exe depends on into
+      # bundle every /ucrt64/bin DLL the exe depends on into
       # stage/bin, exactly as release.yml packages it, then
       # prove the staged exe runs with no MSYS2 on PATH — a
       # missing DLL must fail CI, not a user's first --version.
@@ -296,7 +296,7 @@ jobs:
         shell: msys2 {0}
         run: |
           cmake --install build --prefix "$PWD/stage"
-          ldd stage/bin/xphage.exe | awk '/\/mingw64\/bin\// {print $3}' \
+          ldd stage/bin/xphage.exe | awk '/\/ucrt64\/bin\// {print $3}' \
             | sort -u | while read -r dll; do cp -v "$dll" stage/bin/; done
           ls stage/bin/
       - name: Staged exe runs without MSYS2 on PATH
@@ -349,7 +349,7 @@ jobs:
     # Native Windows-on-ARM runner: windows-11-arm is a free
     # standard label for public repos (pinned, like every
     # label here). MSYS2's CLANGARM64 environment is the ARM64
-    # analogue of MinGW64: clang + LLD + libc++ + UCRT, prefix
+    # analogue of UCRT64: clang + LLD + libc++ + UCRT, prefix
     # /clangarm64, packages mingw-w64-clang-aarch64-*. There is
     # no GCC port for Windows ARM64, so clang is the compiler;
     # the gcc-compat package provides gcc/g++ wrappers around

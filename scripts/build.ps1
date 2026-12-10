@@ -17,7 +17,7 @@
 # libraries) and cannot build our LLVM backend. The llvmorg
 # MSVC tarball can, but downloading + extracting it took
 # 20-48 minutes in CI and timed out repeatedly (2026-12-10).
-# MSYS2's mingw-w64-x86_64-llvm pacman package ships headers +
+# MSYS2's mingw-w64-ucrt-x86_64-llvm pacman package ships headers +
 # lib/cmake/llvm + libLLVM-<major>.dll.a as a small package
 # (LLVM 23.1.7 as of 2026-12-10, a backend-verified version;
 # CMake rejects LLVM outside 16-23 loudly). Compiler, xprt
@@ -33,8 +33,8 @@
 #
 # Prerequisites: MSYS2 (https://www.msys2.org) at C:\msys64
 # (or set $env:MSYS2_ROOT), with packages:
-#   x86_64: pacman -S mingw-w64-x86_64-llvm mingw-w64-x86_64-gcc `
-#             mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
+#   x86_64: pacman -S mingw-w64-ucrt-x86_64-llvm mingw-w64-ucrt-x86_64-gcc `
+#             mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
 #   ARM64:  pacman -S mingw-w64-clang-aarch64-llvm `
 #             mingw-w64-clang-aarch64-clang `
 #             mingw-w64-clang-aarch64-gcc-compat `
@@ -61,10 +61,10 @@ $BuildDir = Join-Path $Root "build"
 # covers an x64-emulated PowerShell on ARM64 Windows).
 $IsArm = ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") -or
          ($env:PROCESSOR_ARCHITEW6432 -eq "ARM64")
-$Msystem   = if ($IsArm) { "CLANGARM64" } else { "MINGW64" }
-$Prefix    = if ($IsArm) { "/clangarm64" } else { "/mingw64" }
+$Msystem   = if ($IsArm) { "CLANGARM64" } else { "UCRT64" }
+$Prefix    = if ($IsArm) { "/clangarm64" } else { "/ucrt64" }
 $PrefixDir = $Prefix.TrimStart('/')
-$PkgPrefix = if ($IsArm) { "mingw-w64-clang-aarch64" } else { "mingw-w64-x86_64" }
+$PkgPrefix = if ($IsArm) { "mingw-w64-clang-aarch64" } else { "mingw-w64-ucrt-x86_64" }
 $Packages  = if ($IsArm) { "$PkgPrefix-llvm $PkgPrefix-clang $PkgPrefix-gcc-compat $PkgPrefix-cmake $PkgPrefix-ninja" }
              else        { "$PkgPrefix-llvm $PkgPrefix-gcc $PkgPrefix-cmake $PkgPrefix-ninja" }
 if ($Jobs -le 0) { $Jobs = [Environment]::ProcessorCount }
@@ -78,7 +78,7 @@ if (-not (Test-Path $Bash)) {
 }
 
 # Run a command in the host arch's MSYS2 environment
-# (MINGW64 /mingw64 on x86_64, CLANGARM64 /clangarm64 on
+# (UCRT64 /ucrt64 on x86_64, CLANGARM64 /clangarm64 on
 # ARM64), from the repo root. CHERE_INVOKING keeps bash in
 # the current directory; MSYSTEM selects the prefix.
 function Invoke-Msys2($cmd) {

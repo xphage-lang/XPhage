@@ -78,7 +78,7 @@ detect_triple() {
         Linux)  echo "$arch-unknown-linux-gnu" ;;
         Darwin) echo "$arch-apple-darwin" ;;
         MINGW*|MSYS*|CYGWIN*)
-            # x86_64: MinGW64/GCC -> -gnu. ARM64: CLANGARM64
+            # x86_64: UCRT64/GCC -> -gnu. ARM64: CLANGARM64
             # (clang + libc++, no GCC port) -> -gnullvm.
             if [ "$arch" = aarch64 ]; then echo "aarch64-pc-windows-gnullvm";
             else echo "x86_64-pc-windows-gnu"; fi ;;

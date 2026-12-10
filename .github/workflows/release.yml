@@ -38,7 +38,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     # 45 min headroom: the Windows leg used to download +
     # extract the ~700 MB llvmorg MSVC tarball (20-48 min,
-    # repeated timeouts 2026-12-10); it now installs MinGW64
+    # repeated timeouts 2026-12-10); it now installs UCRT64
     # LLVM via MSYS2 pacman (small cached packages), so every
     # leg should finish well inside this.
     timeout-minutes: 45
@@ -98,7 +98,7 @@ jobs:
           - os: windows-2022
             triple: x86_64-pc-windows-gnu
             llvm: msys2
-            msys_prefix: /mingw64
+            msys_prefix: /ucrt64
           # Windows ARM64, native on windows-11-arm (free
           # standard label for public repos, pinned). Built
           # with MSYS2 CLANGARM64 (clang + LLD + libc++ + UCRT;
@@ -151,8 +151,8 @@ jobs:
       # LLVMConfig.cmake, no import libraries) and CANNOT build
       # our LLVM backend. The old llvmorg MSVC tarball could,
       # but downloading + extracting it took 20-48 min and
-      # timed out repeatedly (2026-12-10). MSYS2's MinGW64
-      # mingw-w64-x86_64-llvm package ships headers +
+      # timed out repeatedly (2026-12-10). MSYS2's UCRT64
+      # mingw-w64-ucrt-x86_64-llvm package ships headers +
       # lib/cmake/llvm + libLLVM-<major>.dll.a as small pacman
       # packages (LLVM 23.1.7 as of 2026-12-10 — a version the
       # backend is golden-verified on; CMake rejects LLVM
@@ -162,18 +162,18 @@ jobs:
       # packages; update:false skips the slow full upgrade.
       # MinGW g++ from the same install also links generated
       # programs (the compiler's hardcoded `g++` step).
-      - name: Set up MSYS2 (MinGW64 LLVM + toolchain, Windows x86_64)
+      - name: Set up MSYS2 (UCRT64 LLVM + toolchain, Windows x86_64)
         if: matrix.llvm == 'msys2'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: false
           cache: true
           install: >-
-            mingw-w64-x86_64-llvm
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
+            mingw-w64-ucrt-x86_64-llvm
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
 
       # Windows ARM64 twin of the step above: CLANGARM64
       # environment, /clangarm64 prefix. gcc-compat provides
@@ -226,8 +226,8 @@ jobs:
           echo "Built backends: $BACKENDS"
 
       # Windows build: same honest-fallback shape, inside the
-      # MSYS2 shell (MinGW64 on x86_64, CLANGARM64 on ARM64;
-      # matrix.msys_prefix is /mingw64 or /clangarm64).
+      # MSYS2 shell (UCRT64 on x86_64, CLANGARM64 on ARM64;
+      # matrix.msys_prefix is /ucrt64 or /clangarm64).
       # BACKENDS is appended to $GITHUB_ENV (a Windows path;
       # cygpath converts it).
       - name: Build (Windows, MSYS2)

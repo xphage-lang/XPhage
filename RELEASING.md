@@ -101,7 +101,7 @@ finish by invoking `c++` to link the program against
 | Linux (x86_64 and ARM64) | `g++` (or `clang++` as `c++`) |
 | Googlebook (Debian Linux terminal) | `sudo apt install g++` inside the Linux terminal — the native `aarch64-unknown-linux-gnu` archive (or x86_64 on Intel models) runs there as ordinary Linux |
 | macOS | Xcode Command Line Tools (`clang++`) |
-| Windows x86_64 | MSYS2 MinGW64 `g++` on PATH — the compiler currently invokes `g++` to link generated programs (hardcoded in `interface.cpp`). Compiler, `xprt/libxprt.a` and generated programs are all MinGW-built, so there is no cross-toolchain link; end-to-end verification on a real Windows runner is still pending (first green CI run) |
+| Windows x86_64 | MSYS2 UCRT64 `g++` on PATH — the compiler currently invokes `g++` to link generated programs (hardcoded in `interface.cpp`). Compiler, `xprt/libxprt.a` and generated programs are all MinGW-built, so there is no cross-toolchain link; end-to-end verification on a real Windows runner is still pending (first green CI run) |
 | Windows ARM64 | MSYS2 CLANGARM64 `g++` on PATH (the gcc-compat wrapper around clang; there is no GCC port for Windows ARM64). Same one-toolchain story as x86_64, with clang/libc++ instead of GCC/libstdc++; verification pending the first green `windows-11-arm` CI run |
 
 The compiler binary itself needs none of this to run
@@ -125,9 +125,12 @@ it on GitHub's Windows runners took 20–48 minutes (slow disk,
 antivirus scanning every file) and timed out CI repeatedly,
 cache or no cache.
 
-The Windows build is therefore **MSYS2/MinGW64** end to end:
+The Windows build is therefore **MSYS2/UCRT64** end to end
+(UCRT64, not the deprecated MINGW64 environment — MSYS2
+recommends UCRT64 for new x86_64 work; CI run #22,
+2026-12-10, warned MINGW64 is deprecated):
 
-- LLVM comes from pacman: `mingw-w64-x86_64-llvm` ships
+- LLVM comes from pacman: `mingw-w64-ucrt-x86_64-llvm` ships
   headers, `lib/cmake/llvm` and `libLLVM-<major>.dll.a` as a
   small package (~87 MB). As of 2026-12-10 MSYS2 carries
   **LLVM 23.1.7** — exactly a version the backend is
@@ -141,9 +144,9 @@ The Windows build is therefore **MSYS2/MinGW64** end to end:
   with the same MinGW `g++`, matching the compiler's hardcoded
   `g++` link step. The honest target triple is therefore
   **`x86_64-pc-windows-gnu`**, not `-msvc`.
-- CI/release use `msys2/setup-msys2@v2` (`msystem: MINGW64`,
+- CI/release use `msys2/setup-msys2@v2` (`msystem: UCRT64`,
   `update: false`, `cache: true`, packages `llvm`, `gcc`,
-  `cmake`, `ninja` — all `mingw-w64-x86_64-*`) on the pinned
+  `cmake`, `ninja` — all `mingw-w64-ucrt-x86_64-*`) on the pinned
   `windows-2022` runner, CMake + Ninja. `scripts/build.ps1`
   drives the same build against a local MSYS2 install
   (`-InstallDeps` pacman-installs the packages).
@@ -172,7 +175,7 @@ The Windows build is therefore **MSYS2/MinGW64** end to end:
   ARM64 host.
 - MSYS2 LLVM is a **shared** `libLLVM-<major>.dll`, so the
   release archives bundle every MSYS2-prefix DLL the exe
-  depends on (`/mingw64/bin` on x86_64, `/clangarm64/bin` on
+  depends on (`/ucrt64/bin` on x86_64, `/clangarm64/bin` on
   ARM64 — there also `libc++.dll` / `libunwind.dll`) into
   `bin/` next to `xphage.exe` (collected via
   `ldd` in the workflow), and CI proves the staged exe runs
@@ -269,7 +272,7 @@ do not track which LLVM tree they were built against.
      Linux terminal and ARM Linux generally),
      `aarch64-apple-darwin` (macos-15, arm64),
      `x86_64-apple-darwin` (macos-15-intel, native Intel),
-     `x86_64-pc-windows-gnu` (windows-2022, MinGW64/GCC via
+     `x86_64-pc-windows-gnu` (windows-2022, UCRT64/GCC via
      MSYS2), `aarch64-pc-windows-gnullvm` (windows-11-arm,
      CLANGARM64 clang/libc++ via MSYS2).
      All labels are pinned explicitly, never `-latest` — macos-14 was retired
@@ -277,7 +280,7 @@ do not track which LLVM tree they were built against.
      and -large/-xlarge are paid larger runners.
    - **LLVM** per platform: apt `llvm-18-dev` (Linux),
      Homebrew `llvm@18` (macOS arm64), MSYS2 pacman
-     `mingw-w64-x86_64-llvm` / `mingw-w64-clang-aarch64-llvm`
+     `mingw-w64-ucrt-x86_64-llvm` / `mingw-w64-clang-aarch64-llvm`
      (Windows x86_64 / ARM64; 23.1.7 as of
      2026-12-10, floating — see the Windows section). The x86_64 macOS artifact
      is built **without** LLVM (Homebrew ships no Intel macOS

@@ -174,13 +174,32 @@ if(ENABLE_LLVM)
             "lib/cmake/llvm, or build without -DENABLE_LLVM=ON.")
     endif()
     include_directories(${LLVM_INCLUDE_DIRS})
-    add_definitions(${LLVM_DEFINITIONS} -DENABLE_LLVM)
 
-    # Strip LLVM flags that break C++ exception/RTTI
+    # LLVM_DEFINITIONS is NOT reliably a CMake list: MSYS2's
+    # LLVMConfig exports it as ONE space-separated string
+    # ("-D_GLIBCXX_USE_CXX11_ABI=1 -D_FILE_OFFSET_BITS=64 ..."),
+    # and add_definitions() then quotes the whole blob into a
+    # single -D, which MinGW gcc rejects ("token '=' is not
+    # valid in preprocessor expressions", Windows CI
+    # 2026-12-10). Split it properly, drop flags that break
+    # C++ exception/RTTI, and pass clean definitions.
+    set(XPHAGE_LLVM_DEFS "")
     if(DEFINED LLVM_DEFINITIONS)
-        string(REPLACE "-fno-exceptions" "" LLVM_DEFINITIONS "${LLVM_DEFINITIONS}")
-        string(REPLACE "-fno-rtti"       "" LLVM_DEFINITIONS "${LLVM_DEFINITIONS}")
+        separate_arguments(_xphage_llvm_def_list
+            NATIVE_COMMAND "${LLVM_DEFINITIONS}")
+        foreach(_xphage_def IN LISTS _xphage_llvm_def_list)
+            string(REPLACE "\"" "" _xphage_def "${_xphage_def}")
+            if(_xphage_def STREQUAL "-fno-exceptions" OR
+               _xphage_def STREQUAL "-fno-rtti")
+                continue()
+            endif()
+            string(REGEX REPLACE "^-D" "" _xphage_def "${_xphage_def}")
+            if(_xphage_def)
+                list(APPEND XPHAGE_LLVM_DEFS "${_xphage_def}")
+            endif()
+        endforeach()
     endif()
+    add_compile_definitions(${XPHAGE_LLVM_DEFS} ENABLE_LLVM)
 
     # The backend calls InitializeAllTargets/AsmParsers/
     # AsmPrinters, which reference every target's init
@@ -190,15 +209,24 @@ if(ENABLE_LLVM)
     # LLVMInitializeXCoreAsmPrinter), the old list named a
     # non-existent "webassembly" component, and the "all"
     # component maps to nothing on LLVM 23.
-    # On MinGW/MSYS2 this glob matches libLLVM-<major>.dll.a
-    # (the import library for the shared libLLVM-<major>.dll —
-    # MSYS2 ships no static component archives) plus the few
-    # tool-only static libs; linking the import lib is enough,
-    # and the release archive bundles the DLL next to the exe
-    # (release.yml). On MSVC it matches the static LLVM*.lib.
-    file(GLOB LLVM_LIBS
-        "${LLVM_LIBRARY_DIRS}/libLLVM*.a"
-        "${LLVM_LIBRARY_DIRS}/LLVM*.lib")
+    # On MinGW/MSYS2 the shared libLLVM-<major>.dll.a import
+    # library is the ONLY thing to link: the same directory
+    # also holds static component archives (libLLVMSupport.a
+    # etc.), and linking both makes ld.lld fail with
+    # "llvm::raw_fd_ostream::... was replaced" (duplicate
+    # definition via import lib + static archive; Windows
+    # ARM64 CI, 2026-12-10). The release archive bundles the
+    # DLL next to the exe (release.yml). On MSVC / POSIX the
+    # glob matches the static component archives as before.
+    file(GLOB XPHAGE_LLVM_IMPORT_LIB
+        "${LLVM_LIBRARY_DIRS}/libLLVM-*.dll.a")
+    if(WIN32 AND XPHAGE_LLVM_IMPORT_LIB)
+        set(LLVM_LIBS ${XPHAGE_LLVM_IMPORT_LIB})
+    else()
+        file(GLOB LLVM_LIBS
+            "${LLVM_LIBRARY_DIRS}/libLLVM*.a"
+            "${LLVM_LIBRARY_DIRS}/LLVM*.lib")
+    endif()
     if(NOT LLVM_LIBS)
         message(FATAL_ERROR
             "No LLVM component libraries found in "
