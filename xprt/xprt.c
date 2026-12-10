@@ -2178,3 +2178,316 @@ int64_t xprt_net_udp_recv_from(int64_t fd, int64_t max) {
     xp_errmsg_buf[0] = '\0';
     return r;
 }
+
+/* ─────────────────────────────────────────────────────────────
+ * TLS via OpenSSL — NEVER hand-rolled crypto.
+ *
+ * OpenSSL is loaded at RUNTIME (dlopen / LoadLibrary) rather
+ * than linked: generated programs must not fail to link or
+ * start on a machine without OpenSSL development packages, and
+ * each platform ships the library under a different name
+ * (libssl.so.3, libssl-3-x64.dll, Homebrew's libssl.3.dylib).
+ * If no OpenSSL is found, TLS calls fail loudly with kind 13
+ * (tls_error) naming what was tried — never a silent stub.
+ *
+ * Client verification is ON unless the caller explicitly asks
+ * for the insecure variant: SNI is set, the peer certificate
+ * is verified against the system CA store (or a caller CA
+ * file), and the hostname is checked (SSL_set1_host).
+ * ───────────────────────────────────────────────────────────── */
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+
+typedef void xp_ssl_ctx;
+typedef void xp_ssl;
+typedef void xp_ssl_method;
+
+static struct {
+    int tried;
+    int loaded;
+    const xp_ssl_method* (*TLS_client_method)(void);
+    const xp_ssl_method* (*TLS_server_method)(void);
+    xp_ssl_ctx* (*SSL_CTX_new)(const xp_ssl_method*);
+    void (*SSL_CTX_free)(xp_ssl_ctx*);
+    void (*SSL_CTX_set_verify)(xp_ssl_ctx*, int, void*);
+    int (*SSL_CTX_set_default_verify_paths)(xp_ssl_ctx*);
+    int (*SSL_CTX_load_verify_locations)(xp_ssl_ctx*, const char*, const char*);
+    int (*SSL_CTX_use_certificate_chain_file)(xp_ssl_ctx*, const char*);
+    int (*SSL_CTX_use_PrivateKey_file)(xp_ssl_ctx*, const char*, int);
+    int (*SSL_CTX_check_private_key)(const xp_ssl_ctx*);
+    xp_ssl* (*SSL_new)(xp_ssl_ctx*);
+    void (*SSL_free)(xp_ssl*);
+    int (*SSL_set_fd)(xp_ssl*, int);
+    int (*SSL_connect)(xp_ssl*);
+    int (*SSL_accept)(xp_ssl*);
+    int (*SSL_read)(xp_ssl*, void*, int);
+    int (*SSL_write)(xp_ssl*, const void*, int);
+    int (*SSL_shutdown)(xp_ssl*);
+    int (*SSL_get_error)(const xp_ssl*, int);
+    long (*SSL_ctrl)(xp_ssl*, int, long, void*);
+    int (*SSL_set1_host)(xp_ssl*, const char*);
+    long (*SSL_get_verify_result)(const xp_ssl*);
+    unsigned long (*ERR_get_error)(void);
+    void (*ERR_error_string_n)(unsigned long, char*, size_t);
+} xp_ossl;
+
+#ifdef _WIN32
+typedef HMODULE xp_dl_t;
+static xp_dl_t xp_dl_open(const char* n) { return LoadLibraryA(n); }
+static void* xp_dl_sym(xp_dl_t h, const char* n) {
+    return (void*)GetProcAddress(h, n);
+}
+#else
+typedef void* xp_dl_t;
+static xp_dl_t xp_dl_open(const char* n) { return dlopen(n, RTLD_NOW | RTLD_GLOBAL); }
+static void* xp_dl_sym(xp_dl_t h, const char* n) { return dlsym(h, n); }
+#endif
+
+#define XP_OSSL_SYM(name) \
+    do { xp_ossl.name = (void*)xp_dl_sym(lib, #name); \
+         if (!xp_ossl.name) ok = 0; } while (0)
+
+static int64_t xp_tls_load(void) {
+    if (xp_ossl.loaded) return 0;
+    if (xp_ossl.tried)
+        return xp_net_fail(13, "OpenSSL library not found (install OpenSSL 3: libssl3 / brew openssl@3 / MSYS2 openssl)");
+    xp_ossl.tried = 1;
+    static const char* names[] = {
+#ifdef _WIN32
+        "libssl-3-x64.dll", "libssl-3-arm64.dll", "libssl-3.dll", "libssl-1_1-x64.dll",
+#elif defined(__APPLE__)
+        "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+        "libssl.3.dylib", "libssl.dylib",
+#else
+        "libssl.so.3", "libssl.so", "libssl.so.1.1",
+#endif
+        NULL
+    };
+    xp_dl_t lib = NULL;
+    for (int i = 0; names[i] && !lib; i++) lib = xp_dl_open(names[i]);
+    if (!lib)
+        return xp_net_fail(13, "OpenSSL library not found (install OpenSSL 3: libssl3 / brew openssl@3 / MSYS2 openssl)");
+    int ok = 1;
+    XP_OSSL_SYM(TLS_client_method);
+    XP_OSSL_SYM(TLS_server_method);
+    XP_OSSL_SYM(SSL_CTX_new);
+    XP_OSSL_SYM(SSL_CTX_free);
+    XP_OSSL_SYM(SSL_CTX_set_verify);
+    XP_OSSL_SYM(SSL_CTX_set_default_verify_paths);
+    XP_OSSL_SYM(SSL_CTX_load_verify_locations);
+    XP_OSSL_SYM(SSL_CTX_use_certificate_chain_file);
+    XP_OSSL_SYM(SSL_CTX_use_PrivateKey_file);
+    XP_OSSL_SYM(SSL_CTX_check_private_key);
+    XP_OSSL_SYM(SSL_new);
+    XP_OSSL_SYM(SSL_free);
+    XP_OSSL_SYM(SSL_set_fd);
+    XP_OSSL_SYM(SSL_connect);
+    XP_OSSL_SYM(SSL_accept);
+    XP_OSSL_SYM(SSL_read);
+    XP_OSSL_SYM(SSL_write);
+    XP_OSSL_SYM(SSL_shutdown);
+    XP_OSSL_SYM(SSL_get_error);
+    XP_OSSL_SYM(SSL_ctrl);
+    XP_OSSL_SYM(SSL_set1_host);
+    XP_OSSL_SYM(SSL_get_verify_result);
+    /* ERR_* live in libcrypto; with RTLD_GLOBAL / DLL imports they
+     * usually resolve through libssl's dependency. Optional: error
+     * text degrades, TLS itself does not. */
+    xp_ossl.ERR_get_error = (void*)xp_dl_sym(lib, "ERR_get_error");
+    xp_ossl.ERR_error_string_n = (void*)xp_dl_sym(lib, "ERR_error_string_n");
+    if (!ok)
+        return xp_net_fail(13, "OpenSSL library found but missing required symbols (need OpenSSL 1.1.1+)");
+    xp_ossl.loaded = 1;
+    return 0;
+}
+
+/* kind-13 failure with the OpenSSL error queue text when present. */
+static int64_t xp_tls_fail(const char* what) {
+    char detail[256] = "";
+    if (xp_ossl.ERR_get_error && xp_ossl.ERR_error_string_n) {
+        unsigned long e = xp_ossl.ERR_get_error();
+        if (e) xp_ossl.ERR_error_string_n(e, detail, sizeof(detail));
+    }
+    char msg[512];
+    if (detail[0]) snprintf(msg, sizeof(msg), "%s: %s", what, detail);
+    else snprintf(msg, sizeof(msg), "%s", what);
+    return xp_net_fail(13, msg);
+}
+
+#define XP_TLS_MAX 64
+static struct { xp_ssl* ssl; xp_ssl_ctx* ctx; int64_t fd; } xp_tls_slots[XP_TLS_MAX];
+
+static int xp_tls_alloc(xp_ssl* ssl, xp_ssl_ctx* ctx, int64_t fd) {
+    for (int i = 0; i < XP_TLS_MAX; i++) {
+        if (!xp_tls_slots[i].ssl) {
+            xp_tls_slots[i].ssl = ssl;
+            xp_tls_slots[i].ctx = ctx;
+            xp_tls_slots[i].fd = fd;
+            return i + 1;
+        }
+    }
+    return 0;
+}
+static int xp_tls_slot(int64_t h) {
+    if (h < 1 || h > XP_TLS_MAX || !xp_tls_slots[h - 1].ssl) return -1;
+    return (int)h - 1;
+}
+
+/* Client: TCP connect + TLS handshake. verify=1 (default at the
+ * XPhage layer): peer cert verified against system CAs, or
+ * ca_file when non-empty; hostname checked; SNI set.
+ * verify=0 is the explicit insecure opt-in. Returns handle > 0
+ * or -kind. */
+int64_t xprt_tls_client_connect(const char* host, int64_t port,
+                                int64_t verify, const char* ca_file) {
+    int64_t st = xp_tls_load();
+    if (st != 0) return -st;
+    int64_t fd = xprt_net_tcp_connect(host, port);
+    if (fd < 0) return fd;
+    xp_ssl_ctx* ctx = xp_ossl.SSL_CTX_new(xp_ossl.TLS_client_method());
+    if (!ctx) { xp_net_close_sock((xp_sock_t)fd); return -xp_tls_fail("TLS context creation failed"); }
+    if (verify) {
+        xp_ossl.SSL_CTX_set_verify(ctx, 0x01 /* SSL_VERIFY_PEER */, NULL);
+        int loaded = 0;
+        if (ca_file && *ca_file)
+            loaded = xp_ossl.SSL_CTX_load_verify_locations(ctx, ca_file, NULL);
+        else
+            loaded = xp_ossl.SSL_CTX_set_default_verify_paths(ctx);
+        if (!loaded) {
+            xp_ossl.SSL_CTX_free(ctx);
+            xp_net_close_sock((xp_sock_t)fd);
+            return -xp_tls_fail("could not load CA certificates for verification");
+        }
+    }
+    xp_ssl* ssl = xp_ossl.SSL_new(ctx);
+    if (!ssl) {
+        xp_ossl.SSL_CTX_free(ctx);
+        xp_net_close_sock((xp_sock_t)fd);
+        return -xp_tls_fail("TLS session creation failed");
+    }
+    xp_ossl.SSL_set_fd(ssl, (int)fd);
+    /* SNI: SSL_CTRL_SET_TLSEXT_HOSTNAME = 55, type 0. */
+    xp_ossl.SSL_ctrl(ssl, 55, 0, (void*)host);
+    if (verify) xp_ossl.SSL_set1_host(ssl, host);
+    if (xp_ossl.SSL_connect(ssl) != 1) {
+        int64_t k = xp_tls_fail("TLS handshake failed");
+        xp_ossl.SSL_free(ssl);
+        xp_ossl.SSL_CTX_free(ctx);
+        xp_net_close_sock((xp_sock_t)fd);
+        return -k;
+    }
+    if (verify && xp_ossl.SSL_get_verify_result(ssl) != 0) {
+        int64_t k = xp_tls_fail("TLS certificate verification failed");
+        xp_ossl.SSL_free(ssl);
+        xp_ossl.SSL_CTX_free(ctx);
+        xp_net_close_sock((xp_sock_t)fd);
+        return -k;
+    }
+    int h = xp_tls_alloc(ssl, ctx, fd);
+    if (!h) {
+        xp_ossl.SSL_free(ssl);
+        xp_ossl.SSL_CTX_free(ctx);
+        xp_net_close_sock((xp_sock_t)fd);
+        return -xp_net_fail(8, "too many open TLS connections");
+    }
+    xp_errmsg_buf[0] = '\0';
+    return h;
+}
+
+/* Server: accept one TCP connection on listener_fd and wrap it
+ * in TLS with the given certificate chain + private key (PEM).
+ * Returns handle > 0 or -kind. */
+int64_t xprt_tls_server_accept(int64_t listener_fd,
+                               const char* cert_file, const char* key_file) {
+    int64_t st = xp_tls_load();
+    if (st != 0) return -st;
+    xp_ssl_ctx* ctx = xp_ossl.SSL_CTX_new(xp_ossl.TLS_server_method());
+    if (!ctx) return -xp_tls_fail("TLS context creation failed");
+    if (xp_ossl.SSL_CTX_use_certificate_chain_file(ctx, cert_file) != 1 ||
+        xp_ossl.SSL_CTX_use_PrivateKey_file(ctx, key_file, 1 /* PEM */) != 1 ||
+        xp_ossl.SSL_CTX_check_private_key(ctx) != 1) {
+        int64_t k = xp_tls_fail("could not load TLS certificate/key");
+        xp_ossl.SSL_CTX_free(ctx);
+        return -k;
+    }
+    int64_t fd = xprt_net_accept(listener_fd);
+    if (fd < 0) { xp_ossl.SSL_CTX_free(ctx); return fd; }
+    xp_ssl* ssl = xp_ossl.SSL_new(ctx);
+    if (!ssl) {
+        xp_ossl.SSL_CTX_free(ctx);
+        xp_net_close_sock((xp_sock_t)fd);
+        return -xp_tls_fail("TLS session creation failed");
+    }
+    xp_ossl.SSL_set_fd(ssl, (int)fd);
+    if (xp_ossl.SSL_accept(ssl) != 1) {
+        int64_t k = xp_tls_fail("TLS handshake failed");
+        xp_ossl.SSL_free(ssl);
+        xp_ossl.SSL_CTX_free(ctx);
+        xp_net_close_sock((xp_sock_t)fd);
+        return -k;
+    }
+    int h = xp_tls_alloc(ssl, ctx, fd);
+    if (!h) {
+        xp_ossl.SSL_free(ssl);
+        xp_ossl.SSL_CTX_free(ctx);
+        xp_net_close_sock((xp_sock_t)fd);
+        return -xp_net_fail(8, "too many open TLS connections");
+    }
+    xp_errmsg_buf[0] = '\0';
+    return h;
+}
+
+/* > 0 bytes (result slot), 0 = clean EOF, < 0 = -kind. */
+int64_t xprt_tls_read(int64_t h, int64_t max) {
+    int i = xp_tls_slot(h);
+    if (i < 0) return -xp_net_fail(7, "invalid TLS handle");
+    if (max <= 0) return -xp_net_fail(7, "invalid byte count");
+    if (max > 65536) max = 65536;
+    char buf[65536];
+    int r = xp_ossl.SSL_read(xp_tls_slots[i].ssl, buf, (int)max);
+    if (r > 0) {
+        xp_result_setn(buf, (size_t)r);
+        xp_errmsg_buf[0] = '\0';
+        return r;
+    }
+    int e = xp_ossl.SSL_get_error(xp_tls_slots[i].ssl, r);
+    if (e == 6 /* SSL_ERROR_ZERO_RETURN */) return 0;
+    if (e == 2 || e == 3) /* WANT_READ / WANT_WRITE: timeout on
+                             a blocking socket surfaces here */
+        return -xp_net_fail(10, "TLS read timed out");
+    /* Abrupt close without close_notify is common from HTTP
+     * clients; treat a syscall EOF as clean end of stream. */
+    if (e == 5 /* SSL_ERROR_SYSCALL */) return 0;
+    return -xp_tls_fail("TLS read failed");
+}
+
+int64_t xprt_tls_write(int64_t h, const char* data) {
+    int i = xp_tls_slot(h);
+    if (i < 0) return -xp_net_fail(7, "invalid TLS handle");
+    size_t len = data ? strlen(data) : 0;
+    if (len == 0) return 0;
+    int r = xp_ossl.SSL_write(xp_tls_slots[i].ssl, data, (int)len);
+    if (r > 0) { xp_errmsg_buf[0] = '\0'; return r; }
+    return -xp_tls_fail("TLS write failed");
+}
+
+int64_t xprt_tls_close(int64_t h) {
+    int i = xp_tls_slot(h);
+    if (i < 0) return xp_net_fail(7, "invalid TLS handle");
+    xp_ossl.SSL_shutdown(xp_tls_slots[i].ssl);
+    xp_ossl.SSL_free(xp_tls_slots[i].ssl);
+    xp_ossl.SSL_CTX_free(xp_tls_slots[i].ctx);
+    xp_net_close_sock((xp_sock_t)xp_tls_slots[i].fd);
+    xp_tls_slots[i].ssl = NULL;
+    xp_tls_slots[i].ctx = NULL;
+    xp_tls_slots[i].fd = -1;
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+/* 1 when an OpenSSL library can be loaded, else 0. */
+int64_t xprt_tls_available(void) {
+    return xp_tls_load() == 0 ? 1 : 0;
+}

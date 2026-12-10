@@ -62,13 +62,14 @@ atom IO_ERR_NOT_DIRECTORY: int = 5
 atom IO_ERR_NOT_EMPTY: int = 6
 atom IO_ERR_INVALID_INPUT: int = 7
 atom IO_ERR_OTHER: int = 8
-// Kinds 9-12 are the network kinds, produced by the `net` module's
+// Kinds 9-13 are the network kinds (13 = TLS failure), produced by the `net` module's
 // xprt_net_* primitives through the same errno mapping. They are
 // defined here because IoError (and this name table) is shared.
 atom IO_ERR_CONNECTION_REFUSED: int = 9
 atom IO_ERR_TIMED_OUT: int = 10
 atom IO_ERR_HOST_NOT_FOUND: int = 11
 atom IO_ERR_CONNECTION_CLOSED: int = 12
+atom IO_ERR_TLS: int = 13
 
 pulse io_error(kind: int, message: str) -> IoError {
     return spawn IoError { kind: kind, message: message }
@@ -86,6 +87,7 @@ pulse io_error_kind_name(kind: int) -> str {
     if kind == 10 { return "timed_out" }
     if kind == 11 { return "host_not_found" }
     if kind == 12 { return "connection_closed" }
+    if kind == 13 { return "tls_error" }
     return "other"
 }
 

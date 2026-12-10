@@ -105,9 +105,20 @@ three backends:
 - **`json`** — a complete JSON parser and deterministic serializer:
   `Result<Json, JsonError>` with byte-position errors, sorted keys,
   native `Vec<Json>` / `Map<str, Json>` representation.
-- **`net`** — TCP client and server, UDP, and an HTTP/1.0 GET client
-  built on the TCP layer, with typed connection errors
-  (refused / timed out / host not found / closed).
+- **`net`** — TCP client and server, UDP, a full HTTP client
+  (GET/POST/PUT/DELETE/PATCH, custom headers, request bodies,
+  chunked response decoding) and a blocking HTTP server
+  (`http_server_listen` / `http_server_accept` / `http_respond*`,
+  query + header helpers), built on the TCP layer in pure XPhage,
+  with typed connection errors
+  (refused / timed out / host not found / closed / TLS error).
+  TLS/HTTPS is provided by OpenSSL loaded at runtime (never
+  hand-rolled crypto): `https_get` / `https_post` /
+  `https_request_full` with certificate verification on by
+  default (system CAs, SNI, hostname check), an explicitly named
+  insecure opt-in, and `https_server_accept` for TLS servers.
+  Windows archives bundle the OpenSSL DLLs; Linux uses the system
+  libssl3, macOS expects Homebrew `openssl@3`.
 
 #### The ecosystem
 
@@ -154,8 +165,9 @@ hidden:
 
 - **No closures or function values yet** — and therefore no callbacks,
   threads, signals, or event handlers that need them. No concurrency.
-- **Networking is plaintext:** no TLS, no async I/O, no HTTP server
-  framework; the HTTP client is GET-only. Strings truncate at NUL
+- **Networking is blocking:** no async I/O; the HTTP/HTTPS server
+  handles one connection at a time. TLS needs an OpenSSL library
+  present at runtime (bundled on Windows). Strings truncate at NUL
   bytes. (Sockets themselves are cross-platform: POSIX on
   Linux/macOS, Winsock2 on Windows.)
 - **`crypt`, `ai`, and `solver` are declared-only stubs.** They are

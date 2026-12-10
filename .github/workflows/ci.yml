@@ -65,7 +65,7 @@ jobs:
       - name: Install LLVM 18 + toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18-dev g++ make
+          sudo apt-get install -y llvm-18-dev g++ make openssl
       # apt llvm-18-dev lays out as /usr/include/llvm-18 +
       # /usr/lib/llvm-18, i.e. LLVM_ROOT=/usr (also the
       # Makefile's auto-detected default).
@@ -93,7 +93,7 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ make
+          sudo apt-get install -y g++ make openssl
       - name: Build
         run: make -j"$(nproc)"
       - name: Runtime archive
@@ -121,7 +121,7 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ make
+          sudo apt-get install -y g++ make openssl
       - name: Install LLVM 18 (apt, if available on arm64)
         id: llvm
         run: |
@@ -178,7 +178,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install LLVM 18 + build tools
         run: |
-          brew install llvm@18 cmake ninja
+          brew install llvm@18 cmake ninja openssl@3
           echo "LLVM_DIR=$(brew --prefix llvm@18)/lib/cmake/llvm" >> "$GITHUB_ENV"
       - name: Build
         run: |
@@ -212,7 +212,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install build tools
-        run: brew install cmake ninja
+        run: brew install cmake ninja openssl@3
       - name: Build (no LLVM)
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -268,6 +268,7 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-openssl
       - name: LLVM version (must be within backend guards 16-23)
         shell: msys2 {0}
         run: |
@@ -296,6 +297,7 @@ jobs:
           cmake --install build --prefix "$PWD/stage"
           ldd stage/bin/xphage.exe | awk '/\/ucrt64\/bin\// {print $3}' \
             | sort -u | while read -r dll; do cp -v "$dll" stage/bin/; done
+          cp -v /ucrt64/bin/libssl-3-x64.dll /ucrt64/bin/libcrypto-3-x64.dll stage/bin/
           ls stage/bin/
       - name: Staged exe runs without MSYS2 on PATH
         shell: pwsh
@@ -338,6 +340,16 @@ jobs:
               "$REPO/tests/golden/stdlib/net_udp.xp" > net_udp.out 2>&1
             cat net_udp.out
             grep -q "err 10 timed_out" net_udp.out
+            "$XPHAGE_HOME/bin/xphage.exe" --backend=$be \
+              "$REPO/tests/golden/stdlib/net_http_server.xp" > net_http_server.out 2>&1
+            cat net_http_server.out
+            grep -q "c1_resp 201" net_http_server.out
+            grep -q "c2_resp 404" net_http_server.out
+            grep -q "c3_resp 400" net_http_server.out
+            printf '~link "net"\npulse main() { beam f"tls {tls_available()}" }\n' > tlscheck.xp
+            "$XPHAGE_HOME/bin/xphage.exe" --backend=$be tlscheck.xp > tlscheck.out 2>&1
+            cat tlscheck.out
+            grep -q "tls true" tlscheck.out
           done
 
   windows-arm64:
@@ -378,6 +390,7 @@ jobs:
             mingw-w64-clang-aarch64-gcc-compat
             mingw-w64-clang-aarch64-cmake
             mingw-w64-clang-aarch64-ninja
+            mingw-w64-clang-aarch64-openssl
       - name: LLVM version (must be within backend guards 16-23)
         shell: msys2 {0}
         run: |
@@ -402,6 +415,7 @@ jobs:
           cmake --install build --prefix "$PWD/stage"
           ldd stage/bin/xphage.exe | awk '/\/clangarm64\/bin\// {print $3}' \
             | sort -u | while read -r dll; do cp -v "$dll" stage/bin/; done
+          cp -v /clangarm64/bin/libssl-3-arm64.dll /clangarm64/bin/libcrypto-3-arm64.dll stage/bin/
           ls stage/bin/
       - name: Staged exe runs without MSYS2 on PATH
         shell: pwsh
@@ -440,6 +454,16 @@ jobs:
               "$REPO/tests/golden/stdlib/net_udp.xp" > net_udp.out 2>&1
             cat net_udp.out
             grep -q "err 10 timed_out" net_udp.out
+            "$XPHAGE_HOME/bin/xphage.exe" --backend=$be \
+              "$REPO/tests/golden/stdlib/net_http_server.xp" > net_http_server.out 2>&1
+            cat net_http_server.out
+            grep -q "c1_resp 201" net_http_server.out
+            grep -q "c2_resp 404" net_http_server.out
+            grep -q "c3_resp 400" net_http_server.out
+            printf '~link "net"\npulse main() { beam f"tls {tls_available()}" }\n' > tlscheck.xp
+            "$XPHAGE_HOME/bin/xphage.exe" --backend=$be tlscheck.xp > tlscheck.out 2>&1
+            cat tlscheck.out
+            grep -q "tls true" tlscheck.out
           done
 
   docker:

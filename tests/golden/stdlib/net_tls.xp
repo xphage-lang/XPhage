@@ -1,0 +1,90 @@
+~link "net"
+~link "os"
+
+// net: TLS via OpenSSL (runtime-loaded, never hand-rolled).
+// Test-only self-signed cert/key for localhost live beside this
+// file (tls_test_cert.pem / tls_test_key.pem) — NOT for any real
+// service. A TLS handshake needs both ends live at once, so:
+//   1. https client (verified against the test CA) talks to an
+//      `openssl s_server` subprocess serving a canned response.
+//   2. https client with system-CA verification against the
+//      self-signed server must FAIL with tls_error (kind 13).
+//   3. XPhage HTTPS server runs as a subprocess of this same
+//      program (argv "serve") and answers a verified POST.
+
+pulse fixture(name: str) -> str {
+    probe os_env_get("XPHAGE_HOME") {
+        diverge Option.Some(h) -> { return f"{h}/tests/golden/stdlib/{name}" }
+        diverge Option.None -> { return f"tests/golden/stdlib/{name}" }
+    }
+    return name
+}
+
+pulse serve_mode(port: int) {
+    probe http_server_listen("127.0.0.1", port) {
+        diverge Result.Err(e) -> beam f"serve_listen err {e.kind}"
+        diverge Result.Ok(srv) -> {
+            probe https_server_accept(srv, fixture("tls_test_cert.pem"), fixture("tls_test_key.pem")) {
+                diverge Result.Err(e) -> beam f"serve_accept err {e.kind}"
+                diverge Result.Ok(ex) -> {
+                    https_respond_json(ex.stream, 200, "{\"tls\":\"ok\"}")
+                    tls_close(ex.stream)
+                }
+            }
+            http_server_close(srv)
+        }
+    }
+}
+
+pulse main() {
+    atom args = os_args()
+    if args.len() > 2 && args.get(1) == "serve" {
+        probe str_parse_int(args.get(2)) {
+            diverge Result.Ok(p) -> { serve_mode(p) }
+            diverge Result.Err(e) -> beam "bad port"
+        }
+    } else {
+        client_mode(args)
+    }
+}
+
+pulse client_mode(args: Vec<str>) {
+    beam f"tls_available {tls_available()}"
+    atom cert = fixture("tls_test_cert.pem")
+    atom key = fixture("tls_test_key.pem")
+    // 1. Verified HTTPS client vs openssl s_server subprocess.
+    os_exec_detach(f"printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nhello' | openssl s_server -accept 18443 -cert {cert} -key {key} -naccept 1 -quiet >/dev/null 2>&1")
+    os_sleep(700)
+    shadow h1: Vec<str> = spawn Vec<str> { }
+    probe https_request_ca("localhost", 18443, "GET", "/", h1, "", cert) {
+        diverge Result.Ok(r) -> beam f"https_ca {r.status} [{r.body}]"
+        diverge Result.Err(e) -> beam f"https_ca err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+    os_sleep(300)
+    // 2. System-CA verification must reject the self-signed cert.
+    os_exec_detach(f"printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nhello' | openssl s_server -accept 18444 -cert {cert} -key {key} -naccept 1 -quiet >/dev/null 2>&1")
+    os_sleep(700)
+    shadow h2: Vec<str> = spawn Vec<str> { }
+    probe https_request_full("localhost", 18444, "GET", "/", h2, "") {
+        diverge Result.Ok(r) -> beam f"https_sysca unexpected ok {r.status}"
+        diverge Result.Err(e) -> beam f"https_sysca err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+    os_sleep(300)
+    // 3. XPhage HTTPS server subprocess + verified POST.
+    atom self_path = args.get(0)
+    os_exec_detach(f"{self_path} serve 18445 >/dev/null 2>&1")
+    shadow h3: Vec<str> = spawn Vec<str> { }
+    h3.push("Content-Type: application/json")
+    shadow attempt = 0
+    shadow served = false
+    while attempt < 8 && !served {
+        os_sleep(500)
+        probe https_request_ca("localhost", 18445, "POST", "/secure", h3, "{\"a\":1}", cert) {
+            diverge Result.Ok(r) -> { beam f"https_srv {r.status} [{r.body}]"; served = true }
+            diverge Result.Err(e) -> {
+                if attempt == 7 { beam f"https_srv err {e.kind} {io_error_kind_name(e.kind)}" }
+            }
+        }
+        attempt += 1
+    }
+}

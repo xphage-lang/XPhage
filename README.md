@@ -300,7 +300,7 @@ All implemented stdlib modules are `.xh` files — written in XPhage, not C++ �
 ~link "os"           // platform, env, process, argv, UTC time (no threads/mutex/signals yet)
 ~link "collections"  // typed generic helpers over builtin Vec/Map/Set
 ~link "json"         // full JSON parse/serialize, Result<Json, JsonError>
-~link "net"          // blocking TCP/UDP, DNS, minimal HTTP/1.0 client (no TLS/WebSocket yet)
+~link "net"          // blocking TCP/UDP, DNS, HTTP/HTTPS client + server (no WebSocket yet)
 ```
 
 On the roadmap, declared as signature-only stubs today: `crypt` (needs OpenSSL integration), `ai` (needs a model runtime), `solver`. Calling them is a clean error, never silently wrong behaviour.
@@ -394,7 +394,7 @@ probe echo_once() {
 }
 ```
 
-Also included: UDP datagrams, `dns_resolve`, per-socket timeouts, and a minimal HTTP/1.0 client (`http_get`, `http_request`). No TLS, HTTP server, or WebSocket yet — those are roadmap items, removed from the old stub rather than faked.
+Also included: UDP datagrams, `dns_resolve`, per-socket timeouts, a full HTTP client (`http_get`, `http_post`, `http_request_full` — methods, headers, bodies, chunked decoding) a blocking HTTP server (`http_server_listen`, `http_server_accept`, `http_respond_json`), and TLS/HTTPS via OpenSSL loaded at runtime (`https_get`, `https_post`, `https_server_accept`; certificate verification on by default, `*_insecure` is explicit opt-in). No WebSocket yet — a roadmap item, removed from the old stub rather than faked.
 
 ### crypt / ai — roadmap
 
@@ -664,7 +664,7 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 | **Standard library** | `core`, `string`, `math`, `io`, `os`, `collections`, `json`, `net` — written in XPhage, zero declared-only | ✅ Shipped in v0.1.0 |
 | **Ecosystem** | XPM (package manager), Spore (registry index + validator + site), xforge (toolchain manager) — all written in XPhage | ✅ Shipped in v0.1.0 |
 | **Distribution** | Multiplatform GitHub Releases, checksum-verified installer, per-platform runtime binary | ✅ Shipped in v0.1.0 |
-| **Language completeness** | Closures/function values, async runtime, threads/signals, `crypt` (OpenSSL), `ai` (model runtime), TLS + HTTP server | 🔜 Roadmap |
+| **Language completeness** | Closures/function values, async runtime, threads/signals, `crypt`, `ai` (model runtime), async networking | 🔜 Roadmap |
 | **Fusion UI** | GPU backends — Vulkan (Android/Linux), Metal (iOS/macOS), WebGPU (Web), OpenGL fallback; the `.xui` layer already exists in the compiler | 🔜 Roadmap |
 | **NPU/GPU Compute** | `accelerate` keyword, SIMD auto-vectorization, GPU kernels | 🔜 Roadmap |
 | **Bare Metal** | no-std, OS kernel mode, interrupt handlers, hardware registers, page tables | 🔜 Roadmap |
@@ -676,7 +676,7 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 |----------|--------|
 | CLI tools & automation | ✅ **Ready** — argv, env, process execution, file I/O |
 | Data processing | ✅ **Ready** — typed collections, JSON, statistics |
-| Backend / networking | 🟡 **Partial** — blocking TCP/UDP + HTTP/1.0 GET client; no TLS, no server framework yet |
+| Backend / networking | 🟡 **Partial** — blocking TCP/UDP + HTTP/HTTPS client and server (OpenSSL); no async yet |
 | AI/ML inference | 🔜 Roadmap — `ai` module is declared-only |
 | Desktop GUI app | 🔜 Roadmap — Fusion UI |
 | Web app (WASM) | 🔜 Roadmap |

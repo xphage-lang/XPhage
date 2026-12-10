@@ -109,6 +109,15 @@ The compiler binary itself needs none of this to run
 producing a runnable program that needs the system toolchain.
 Bundling a linker (our `rust-lld` equivalent) is future work.
 
+TLS note: `net` HTTPS loads OpenSSL at runtime (no link-time
+dependency, never hand-rolled crypto). Linux uses the system
+`libssl.so.3`; macOS expects Homebrew `openssl@3`
+(`/opt/homebrew/opt/openssl@3` or `/usr/local/opt/openssl@3`) —
+the macOS archive does not bundle dylibs; Windows archives bundle
+`libssl-3-*.dll` / `libcrypto-3-*.dll` in `bin/` (copy them beside
+a generated `.exe` if it runs outside the install PATH). Absence
+is a loud `tls_error` (kind 13), never a silent stub.
+
 ### Windows: building the compiler itself (MSYS2/MinGW + pacman LLVM)
 
 Building **the compiler** on Windows has a trap: the official

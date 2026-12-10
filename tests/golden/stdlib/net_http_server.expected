@@ -1,0 +1,15 @@
+build_ok true len 146
+chunked 200 [hello world]
+hdr [Test]
+badchunk err 7 invalid_input
+c1_write ok 163
+s1 POST /echo q=[name=nahid] body=[{"msg":"hello"}]
+s1_name [nahid]
+s1_hdr [yes]
+s1_resp ok 111
+c1_resp 201 [{"echo":"hello"}]
+c1_ct [application/json]
+s2 GET /missing
+c2_resp 404 [not here]
+s3 err 7 invalid_input
+c3_resp 400 [Bad Request]

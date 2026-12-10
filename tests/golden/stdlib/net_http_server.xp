@@ -1,0 +1,128 @@
+~link "net"
+
+// net: HTTP server + full client (methods/headers/body), single
+// process loopback: the client half connects and writes first
+// (backlog completes the connect), then the server half accepts,
+// inspects the parsed request and responds; the client half then
+// reads and parses the response. Covers POST echo with JSON,
+// custom headers both ways, query parsing, 404, malformed -> 400,
+// chunked response decoding, and exact request building.
+
+pulse main() {
+    // ---- pure: exact request bytes
+    shadow hdrs: Vec<str> = spawn Vec<str> { }
+    hdrs.push("X-Test: yes")
+    hdrs.push("Content-Type: application/json")
+    atom built = http_build_request("POST", "example.test", "/echo", hdrs, "{\"a\":1}")
+    atom want = "POST /echo HTTP/1.1\r\nHost: example.test\r\nAccept: */*\r\nConnection: close\r\nX-Test: yes\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"a\":1}"
+    atom built_ok: bool = built == want
+    beam f"build_ok {built_ok} len {built.len()}"
+    // ---- pure: chunked decode + header lookup
+    probe http_parse_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Mode: Test\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n") {
+        diverge Result.Ok(r) -> {
+            beam f"chunked {r.status} [{r.body}]"
+            probe http_header(r.headers, "x-mode") {
+                diverge Option.Some(v) -> beam f"hdr [{v}]"
+                diverge Option.None -> beam "hdr none"
+            }
+        }
+        diverge Result.Err(e) -> beam f"chunked err {e.kind}"
+    }
+    probe http_parse_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n") {
+        diverge Result.Ok(r) -> beam "badchunk unexpected ok"
+        diverge Result.Err(e) -> beam f"badchunk err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+    // ---- loopback server exchanges
+    probe http_server_listen("127.0.0.1", 0) {
+        diverge Result.Err(e) -> beam f"srv_listen err {e.kind}"
+        diverge Result.Ok(srv) -> {
+            probe http_server_port(srv) {
+                diverge Result.Err(e) -> beam f"srv_port err {e.kind}"
+                diverge Result.Ok(port) -> {
+                    // Exchange 1: POST /echo?name=nahid with JSON body
+                    probe tcp_connect("127.0.0.1", port) {
+                        diverge Result.Err(e) -> beam f"c1 err {e.kind}"
+                        diverge Result.Ok(c1) -> {
+                            shadow h1: Vec<str> = spawn Vec<str> { }
+                            h1.push("Content-Type: application/json")
+                            h1.push("X-Test: yes")
+                            probe http_write_request_full(c1, "POST", "127.0.0.1", "/echo?name=nahid", h1, "{\"msg\":\"hello\"}") {
+                                diverge Result.Ok(n) -> beam f"c1_write ok {n}"
+                                diverge Result.Err(e) -> beam f"c1_write err {e.kind}"
+                            }
+                            probe http_server_accept(srv) {
+                                diverge Result.Err(e) -> beam f"s1 err {e.kind}"
+                                diverge Result.Ok(ex1) -> {
+                                    atom rq = ex1.request
+                                    beam f"s1 {rq.method} {rq.path} q=[{rq.query}] body=[{rq.body}]"
+                                    probe http_query_param(rq, "name") {
+                                        diverge Option.Some(v) -> beam f"s1_name [{v}]"
+                                        diverge Option.None -> beam "s1_name none"
+                                    }
+                                    probe http_request_header(rq, "X-TEST") {
+                                        diverge Option.Some(v) -> beam f"s1_hdr [{v}]"
+                                        diverge Option.None -> beam "s1_hdr none"
+                                    }
+                                    probe http_respond_json(ex1.stream, 201, "{\"echo\":\"hello\"}") {
+                                        diverge Result.Ok(n) -> beam f"s1_resp ok {n}"
+                                        diverge Result.Err(e) -> beam f"s1_resp err {e.kind}"
+                                    }
+                                    tcp_close(ex1.stream)
+                                }
+                            }
+                            probe http_read_response(c1) {
+                                diverge Result.Ok(r) -> {
+                                    beam f"c1_resp {r.status} [{r.body}]"
+                                    probe http_header(r.headers, "content-type") {
+                                        diverge Option.Some(v) -> beam f"c1_ct [{v}]"
+                                        diverge Option.None -> beam "c1_ct none"
+                                    }
+                                }
+                                diverge Result.Err(e) -> beam f"c1_resp err {e.kind}"
+                            }
+                            tcp_close(c1)
+                        }
+                    }
+                    // Exchange 2: GET /missing -> 404
+                    probe tcp_connect("127.0.0.1", port) {
+                        diverge Result.Err(e) -> beam f"c2 err {e.kind}"
+                        diverge Result.Ok(c2) -> {
+                            shadow h2: Vec<str> = spawn Vec<str> { }
+                            http_write_request_full(c2, "GET", "127.0.0.1", "/missing", h2, "")
+                            probe http_server_accept(srv) {
+                                diverge Result.Err(e) -> beam f"s2 err {e.kind}"
+                                diverge Result.Ok(ex2) -> {
+                                    beam f"s2 {ex2.request.method} {ex2.request.path}"
+                                    http_respond_text(ex2.stream, 404, "not here")
+                                    tcp_close(ex2.stream)
+                                }
+                            }
+                            probe http_read_response(c2) {
+                                diverge Result.Ok(r) -> beam f"c2_resp {r.status} [{r.body}]"
+                                diverge Result.Err(e) -> beam f"c2_resp err {e.kind}"
+                            }
+                            tcp_close(c2)
+                        }
+                    }
+                    // Exchange 3: malformed request -> 400 + Err
+                    probe tcp_connect("127.0.0.1", port) {
+                        diverge Result.Err(e) -> beam f"c3 err {e.kind}"
+                        diverge Result.Ok(c3) -> {
+                            tcp_send_all(c3, "GARBAGE\r\n\r\n")
+                            probe http_server_accept(srv) {
+                                diverge Result.Ok(ex3) -> beam "s3 unexpected ok"
+                                diverge Result.Err(e) -> beam f"s3 err {e.kind} {io_error_kind_name(e.kind)}"
+                            }
+                            probe http_read_response(c3) {
+                                diverge Result.Ok(r) -> beam f"c3_resp {r.status} [{r.body}]"
+                                diverge Result.Err(e) -> beam f"c3_resp err {e.kind}"
+                            }
+                            tcp_close(c3)
+                        }
+                    }
+                }
+            }
+            http_server_close(srv)
+        }
+    }
+}

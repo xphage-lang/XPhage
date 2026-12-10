@@ -190,13 +190,13 @@ jobs:
         if: matrix.llvm == 'apt'
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18-dev cmake g++ ninja-build
+          sudo apt-get install -y llvm-18-dev cmake g++ ninja-build openssl
           echo "LLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm" >> "$GITHUB_ENV"
 
       - name: Install LLVM 18 (macOS, Homebrew)
         if: matrix.llvm == 'brew'
         run: |
-          brew install llvm@18 cmake ninja
+          brew install llvm@18 cmake ninja openssl@3
           echo "LLVM_DIR=$(brew --prefix llvm@18)/lib/cmake/llvm" >> "$GITHUB_ENV"
 
       # NOTE: the official Windows LLVM installer / Chocolatey
@@ -227,6 +227,7 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-openssl
 
       # Windows ARM64 twin of the step above: CLANGARM64
       # environment, /clangarm64 prefix. gcc-compat provides
@@ -247,10 +248,11 @@ jobs:
             mingw-w64-clang-aarch64-gcc-compat
             mingw-w64-clang-aarch64-cmake
             mingw-w64-clang-aarch64-ninja
+            mingw-w64-clang-aarch64-openssl
 
       - name: Install build tools (macOS x86_64, no LLVM)
         if: matrix.llvm == 'none'
-        run: brew install cmake ninja
+        run: brew install cmake ninja openssl@3
 
       # ── Build (LLVM when available; honest fallback) ───────
       - name: Build
@@ -343,6 +345,7 @@ jobs:
           ldd stage/bin/xphage.exe \
             | awk -v p="${{ matrix.msys_prefix }}/bin/" 'index($3, p) == 1 {print $3}' \
             | sort -u | while read -r dll; do cp -v "$dll" stage/bin/; done
+          cp -v ${{ matrix.msys_prefix }}/bin/libssl-3-*.dll ${{ matrix.msys_prefix }}/bin/libcrypto-3-*.dll stage/bin/
           ls stage/bin/
       - name: Staged exe runs without MSYS2 on PATH (Windows)
         if: runner.os == 'Windows'
@@ -372,6 +375,11 @@ jobs:
             cat net_tcp.out
             grep -q "s_recv ok \[hello server\]" net_tcp.out
             grep -q "refused err 9 connection_refused" net_tcp.out
+            "$XPHAGE_HOME/bin/xphage.exe" --backend=$be \
+              "$REPO/tests/golden/stdlib/net_http_server.xp" > net_http_server.out 2>&1
+            cat net_http_server.out
+            grep -q "c1_resp 201" net_http_server.out
+            grep -q "c3_resp 400" net_http_server.out
           done
           case ",$BACKENDS," in
             *,llvm,*)

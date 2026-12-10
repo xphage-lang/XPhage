@@ -547,6 +547,8 @@ check_file "io: files/dirs/paths + Result error kinds"               "$DIR/stdli
 check_file "net: TCP loopback pair, EOF/timeout/refused/DNS errors"  "$DIR/stdlib/net_tcp.xp"    "$DIR/stdlib/net_tcp.expected"
 check_file "net: UDP loopback datagrams + timeout + bad host"        "$DIR/stdlib/net_udp.xp"    "$DIR/stdlib/net_udp.expected"
 check_file "net: HTTP/1.0 client — parser + socket-pair round trip"  "$DIR/stdlib/net_http.xp"   "$DIR/stdlib/net_http.expected"
+check_file "net: HTTP server + full client (POST/headers/query/404/400/chunked)" "$DIR/stdlib/net_http_server.xp" "$DIR/stdlib/net_http_server.expected"
+check_file "net: TLS/HTTPS via OpenSSL (verified CA, sysCA reject, XPhage HTTPS server)" "$DIR/stdlib/net_tls.xp" "$DIR/stdlib/net_tls.expected"
 check_file "os: platform/env/process invariants"                     "$DIR/stdlib/os_basics.xp"  "$DIR/stdlib/os_basics.expected"
 check_file "os: UTC date arithmetic (Python oracle, 29 checks)"      "$DIR/stdlib/os_dates.xp"   "$DIR/stdlib/os_dates.expected"
 # argv: the harness's run() compiles and executes with no extra

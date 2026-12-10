@@ -1,4 +1,4 @@
-// net -- TCP/UDP sockets and a minimal HTTP/1.0 client, written in XPhage
+// net -- TCP/UDP sockets, HTTP client and HTTP server, written in XPhage
 //
 //     ~link "net"
 //
@@ -76,6 +76,18 @@
 //     the response BODY. http_request returns the parsed
 //     HttpResponse forge (status, headers, body). Both speak
 //     HTTP/1.0 with "Connection: close" and read until EOF.
+//   * http_request_full / http_post / http_put / http_patch /
+//     http_delete speak HTTP/1.1 (still Connection: close) with
+//     custom headers and request bodies; chunked responses are
+//     decoded, Content-Length is honoured. http_header does
+//     case-insensitive header lookup on a response/request.
+//   * HTTP server: http_server_listen + http_server_accept
+//     (blocking, ONE connection at a time -- no threads/async
+//     yet) yields an HttpExchange {stream, request}; answer with
+//     http_respond / http_respond_text / http_respond_json, then
+//     tcp_close the stream. Malformed requests get a 400 and an
+//     Err; the server stays usable. http_query_param and
+//     http_request_header read the parsed request.
 //   * Any HTTP status (404, 500, ...) is a transport success: it
 //     comes back as Ok with that status in the HttpResponse.
 //     Checking the status is the caller's job.
@@ -83,21 +95,16 @@
 //     are public so the request/response halves can be used over a
 //     stream the caller manages (and so they can be tested without
 //     a second process). The parser splits headers from body at
-//     the blank line and parses the status code from the status
-//     line; it does NOT decode chunked transfer encoding (an
-//     HTTP/1.0 request never elicits it from a conforming server),
-//     does not follow redirects, and does not interpret headers
-//     beyond returning them as text.
+//     the blank line, parses the status code, decodes chunked
+//     transfer encoding and honours Content-Length. It does not
+//     follow redirects or manage cookies.
 //
 // Not here, and why (all of these were declared-only in the old
 // stub; none is declared now):
-//   * TLS/HTTPS -- needs a TLS library and a certificate story.
-//   * HTTP methods other than GET, request bodies, cookies,
-//     redirects -- the client above is the v0.1.0 surface; a real
-//     HTTP client is package territory, not a socket module.
-//   * An HTTP server -- listen/accept + http_parse_* -style code
-//     can be built by callers on the TCP layer; a canned server
-//     API is not part of this module.
+//   * WebSocket -- needs the upgrade handshake and framing;
+//     callbacks need function values the language does not have.
+//   * Cookies, redirects, connection reuse / keep-alive --
+//     Connection: close per exchange is the v0.1.0 model.
 //   * WebSocket (ws_*) -- needs the upgrade handshake, framing and
 //     callbacks (on_message was a function value; the language
 //     has none yet).
@@ -146,6 +153,12 @@ extern "C" {
     pulse xprt_net_udp_send_to(fd: int, host: str, port: int, data: str) -> int
     pulse xprt_net_udp_recv_from(fd: int, max: int) -> int
     pulse xprt_net_last_peer() -> str
+    pulse xprt_tls_client_connect(host: str, port: int, verify: int, ca_file: str) -> int
+    pulse xprt_tls_server_accept(listener_fd: int, cert_file: str, key_file: str) -> int
+    pulse xprt_tls_read(handle: int, max: int) -> int
+    pulse xprt_tls_write(handle: int, data: str) -> int
+    pulse xprt_tls_close(handle: int) -> int
+    pulse xprt_tls_available() -> int
 }
 
 // The IoError for a failed primitive call, with what was being
@@ -423,7 +436,12 @@ pulse http_parse_response(raw: str) -> Result<HttpResponse, IoError> {
     atom parts = str_split(status_line, " ")
     if parts.len() < 2 { return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"malformed HTTP status line: {status_line}")) }
     probe str_parse_int(parts.get(1)) {
-        diverge Result.Ok(code) -> { return Result.Ok(spawn HttpResponse { status: code, headers: headers, body: body }) }
+        diverge Result.Ok(code) -> {
+            probe httpx_finish_body(headers, body) {
+                diverge Result.Ok(b) -> { return Result.Ok(spawn HttpResponse { status: code, headers: headers, body: b }) }
+                diverge Result.Err(e) -> { return Result.Err(e) }
+            }
+        }
         diverge Result.Err(e) -> { return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"malformed HTTP status code: {parts.get(1)}")) }
     }
     return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
@@ -458,4 +476,710 @@ pulse http_get(host: str, port: int, path: str) -> Result<str, IoError> {
         diverge Result.Err(e) -> { return Result.Err(e) }
     }
     return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+// ============================================================ HTTP headers
+
+// Case-insensitive header lookup in a header block (the `headers`
+// text of HttpResponse / HttpRequest). Returns the trimmed value,
+// or None when absent. First occurrence wins.
+pulse http_header(headers: str, name: str) -> Option<str> {
+    atom want = str_lower(name)
+    atom lines = str_split(headers, "\n")
+    shadow i = 0
+    while i < lines.len() {
+        atom line = str_trim(lines.get(i))
+        atom colon = str_find(line, ":")
+        if colon > 0 {
+            atom key = str_lower(str_trim(line.slice(0, colon)))
+            if key == want {
+                return Option.Some(str_trim(line.slice(colon + 1, line.len())))
+            }
+        }
+        i += 1
+    }
+    return Option.None
+}
+
+pulse httpx_hex_val(b: u8) -> int {
+    if b >= 48u8 && b <= 57u8 { return cast(b, int) - 48 }
+    if b >= 97u8 && b <= 102u8 { return cast(b, int) - 87 }
+    if b >= 65u8 && b <= 70u8 { return cast(b, int) - 55 }
+    return -1
+}
+
+// Decodes a chunked transfer-encoded body. Chunk extensions are
+// ignored; trailers after the zero chunk are ignored. Malformed
+// chunk framing is Err(invalid_input), never a silent truncation.
+pulse httpx_decode_chunked(raw: str) -> Result<str, IoError> {
+    shadow out = ""
+    shadow pos = 0
+    shadow done = false
+    while !done {
+        atom nl = str_find_from(raw, "\n", pos)
+        if nl < 0 { return Result.Err(io_error(IO_ERR_INVALID_INPUT, "malformed chunked body: no chunk size line")) }
+        shadow size_line = str_trim(raw.slice(pos, nl))
+        atom semi = str_find(size_line, ";")
+        if semi >= 0 { size_line = str_trim(size_line.slice(0, semi)) }
+        if size_line == "" { return Result.Err(io_error(IO_ERR_INVALID_INPUT, "malformed chunked body: empty chunk size")) }
+        shadow size = 0
+        shadow j = 0
+        while j < size_line.len() {
+            atom hv = httpx_hex_val(size_line.byte_at(j))
+            if hv < 0 { return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"malformed chunk size: {size_line}")) }
+            size = size * 16 + hv
+            j += 1
+        }
+        pos = nl + 1
+        if size == 0 {
+            done = true
+        } else {
+            if pos + size > raw.len() { return Result.Err(io_error(IO_ERR_INVALID_INPUT, "malformed chunked body: chunk overruns body")) }
+            out = out + raw.slice(pos, pos + size)
+            pos = pos + size
+            // Skip the CRLF (or bare LF) after the chunk data.
+            if pos < raw.len() && raw.byte_at(pos) == 13u8 { pos += 1 }
+            if pos < raw.len() && raw.byte_at(pos) == 10u8 { pos += 1 }
+        }
+    }
+    return Result.Ok(out)
+}
+
+// Applies Transfer-Encoding / Content-Length to a parsed body.
+pulse httpx_finish_body(headers: str, body: str) -> Result<str, IoError> {
+    probe http_header(headers, "transfer-encoding") {
+        diverge Option.Some(te) -> {
+            if str_contains(str_lower(te), "chunked") {
+                return httpx_decode_chunked(body)
+            }
+        }
+        diverge Option.None -> { }
+    }
+    probe http_header(headers, "content-length") {
+        diverge Option.Some(cl) -> {
+            probe str_parse_int(cl) {
+                diverge Result.Ok(n) -> {
+                    if n < 0 { return Result.Err(io_error(IO_ERR_INVALID_INPUT, "negative Content-Length")) }
+                    if body.len() < n { return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"truncated HTTP body: {body.len()} of {n} bytes")) }
+                    return Result.Ok(body.slice(0, n))
+                }
+                diverge Result.Err(e) -> { return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"malformed Content-Length: {cl}")) }
+            }
+        }
+        diverge Option.None -> { }
+    }
+    return Result.Ok(body)
+}
+
+// ============================================================ HTTP client (full)
+
+// Builds a complete HTTP/1.1 request. `headers` entries are
+// "Name: value" lines; do not include Host, Content-Length or
+// Connection (added here). Content-Length is sent when the body
+// is non-empty or the method normally carries one.
+pulse http_build_request(method: str, host: str, path: str, headers: Vec<str>, body: str) -> str {
+    shadow p = path
+    if p == "" { p = "/" }
+    shadow out = f"{method} {p} HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\nConnection: close\r\n"
+    shadow i = 0
+    while i < headers.len() {
+        out = out + headers.get(i) + "\r\n"
+        i += 1
+    }
+    if body.len() > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+        out = out + f"Content-Length: {body.len()}\r\n"
+    }
+    out = out + "\r\n" + body
+    return out
+}
+
+pulse httpx_valid_method(m: str) -> bool {
+    return m == "GET" || m == "POST" || m == "PUT" || m == "DELETE" || m == "PATCH" || m == "HEAD" || m == "OPTIONS"
+}
+
+// Writes a full request (any supported method, custom headers,
+// body) over a connected stream. Ok(bytes written).
+pulse http_write_request_full(s: TcpStream, method: str, host: str, path: str, headers: Vec<str>, body: str) -> Result<int, IoError> {
+    if !httpx_valid_method(method) {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"unsupported HTTP method: {method}"))
+    }
+    return tcp_send_all(s, http_build_request(method, host, path, headers, body))
+}
+
+// Full HTTP exchange: connect, send, read response to EOF
+// (Connection: close), parse (chunked decoded). Any status is Ok.
+pulse http_request_full(host: str, port: int, method: str, path: str, headers: Vec<str>, body: str) -> Result<HttpResponse, IoError> {
+    if !httpx_valid_method(method) {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"unsupported HTTP method: {method}"))
+    }
+    probe tcp_connect(host, port) {
+        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Ok(s) -> {
+            probe http_write_request_full(s, method, host, path, headers, body) {
+                diverge Result.Err(e) -> { tcp_close(s); return Result.Err(e) }
+                diverge Result.Ok(n) -> {
+                    atom r = http_read_response(s)
+                    tcp_close(s)
+                    return r
+                }
+            }
+        }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+pulse httpx_body_request(host: str, port: int, method: str, path: str, body: str, content_type: str) -> Result<HttpResponse, IoError> {
+    shadow headers: Vec<str> = spawn Vec<str> { }
+    if content_type != "" { headers.push(f"Content-Type: {content_type}") }
+    return http_request_full(host, port, method, path, headers, body)
+}
+
+pulse http_post(host: str, port: int, path: str, body: str, content_type: str) -> Result<HttpResponse, IoError> {
+    return httpx_body_request(host, port, "POST", path, body, content_type)
+}
+pulse http_put(host: str, port: int, path: str, body: str, content_type: str) -> Result<HttpResponse, IoError> {
+    return httpx_body_request(host, port, "PUT", path, body, content_type)
+}
+pulse http_patch(host: str, port: int, path: str, body: str, content_type: str) -> Result<HttpResponse, IoError> {
+    return httpx_body_request(host, port, "PATCH", path, body, content_type)
+}
+pulse http_delete(host: str, port: int, path: str) -> Result<HttpResponse, IoError> {
+    shadow headers: Vec<str> = spawn Vec<str> { }
+    return http_request_full(host, port, "DELETE", path, headers, "")
+}
+
+// ============================================================ HTTP server
+
+// A parsed HTTP request. `path` excludes the query string;
+// `query` is the raw text after '?' ("" when absent).
+forge HttpRequest {
+    method: str
+    path: str
+    query: str
+    version: str
+    headers: str
+    body: str
+}
+
+forge HttpServer {
+    listener: TcpListener
+}
+
+// One accepted connection plus its parsed request. Respond with
+// http_respond* on `stream`, then tcp_close it.
+forge HttpExchange {
+    stream: TcpStream
+    request: HttpRequest
+}
+
+pulse http_status_text(status: int) -> str {
+    if status == 200 { return "OK" }
+    if status == 201 { return "Created" }
+    if status == 204 { return "No Content" }
+    if status == 301 { return "Moved Permanently" }
+    if status == 302 { return "Found" }
+    if status == 400 { return "Bad Request" }
+    if status == 401 { return "Unauthorized" }
+    if status == 403 { return "Forbidden" }
+    if status == 404 { return "Not Found" }
+    if status == 405 { return "Method Not Allowed" }
+    if status == 500 { return "Internal Server Error" }
+    return "Status"
+}
+
+// Percent-decodes a query/path component ('+' means space, as in
+// query strings). Invalid % sequences are left as-is.
+pulse http_url_decode(s: str) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < s.len() {
+        atom b = s.byte_at(i)
+        if b == 43u8 {
+            out = out + " "
+            i += 1
+        } else {
+          if b == 37u8 && i + 2 < s.len() && httpx_hex_val(s.byte_at(i + 1)) >= 0 && httpx_hex_val(s.byte_at(i + 2)) >= 0 {
+            atom v = httpx_hex_val(s.byte_at(i + 1)) * 16 + httpx_hex_val(s.byte_at(i + 2))
+            if v < 128 {
+                out = out + httpx_byte_str(v)
+            } else {
+                // Non-ASCII percent bytes are UTF-8 fragments; str
+                // has no byte constructor, so leave them encoded
+                // rather than corrupting them.
+                out = out + s.slice(i, i + 3)
+            }
+            i += 3
+          } else {
+            out = out + s.slice(i, i + 1)
+            i += 1
+          }
+        }
+    }
+    return out
+}
+
+// One ASCII byte as a 1-char string.
+pulse httpx_byte_str(v: int) -> str {
+    if v < 128 {
+        shadow table = "                                !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+        if v >= 32 && v < 127 { return table.slice(v - 32, v - 31) }
+        if v == 9 { return "\t" }
+        if v == 10 { return "\n" }
+        if v == 13 { return "\r" }
+        return ""
+    }
+    return ""
+}
+
+// Query parameter lookup (percent-decoded), None when absent.
+pulse http_query_param(req: HttpRequest, name: str) -> Option<str> {
+    if req.query == "" { return Option.None }
+    atom pairs = str_split(req.query, "&")
+    shadow i = 0
+    while i < pairs.len() {
+        atom pair = pairs.get(i)
+        atom eq = str_find(pair, "=")
+        if eq >= 0 {
+            if http_url_decode(pair.slice(0, eq)) == name {
+                return Option.Some(http_url_decode(pair.slice(eq + 1, pair.len())))
+            }
+        } else {
+            if http_url_decode(pair) == name {
+                return Option.Some("")
+            }
+        }
+        i += 1
+    }
+    return Option.None
+}
+
+pulse http_request_header(req: HttpRequest, name: str) -> Option<str> {
+    return http_header(req.headers, name)
+}
+
+// Parses a raw HTTP request (head + body already read).
+pulse http_parse_request(raw: str) -> Result<HttpRequest, IoError> {
+    shadow sep = str_find(raw, "\r\n\r\n")
+    shadow sep_len = 4
+    if sep < 0 {
+        sep = str_find(raw, "\n\n")
+        sep_len = 2
+    }
+    if sep < 0 { return Result.Err(io_error(IO_ERR_INVALID_INPUT, "malformed HTTP request: no header terminator")) }
+    atom head = raw.slice(0, sep)
+    atom raw_body = raw.slice(sep + sep_len, raw.len())
+    shadow line_end = str_find(head, "\r\n")
+    if line_end < 0 { line_end = str_find(head, "\n") }
+    shadow req_line = head
+    shadow headers = ""
+    if line_end >= 0 {
+        req_line = head.slice(0, line_end)
+        shadow hstart = line_end + 1
+        if hstart < head.len() && head.byte_at(line_end) == 13u8 { hstart = line_end + 2 }
+        if hstart <= head.len() { headers = head.slice(hstart, head.len()) }
+    }
+    atom parts = str_split(req_line, " ")
+    if parts.len() < 3 { return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"malformed HTTP request line: {req_line}")) }
+    atom method = parts.get(0)
+    if !httpx_valid_method(method) {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"unsupported HTTP method: {method}"))
+    }
+    atom target = parts.get(1)
+    shadow path = target
+    shadow query = ""
+    atom q = str_find(target, "?")
+    if q >= 0 {
+        path = target.slice(0, q)
+        query = target.slice(q + 1, target.len())
+    }
+    probe httpx_finish_body(headers, raw_body) {
+        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Ok(body) -> {
+            return Result.Ok(spawn HttpRequest { method: method, path: path, query: query, version: parts.get(2), headers: headers, body: body })
+        }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+// Reads one request from a stream: head until the blank line,
+// then Content-Length body bytes (chunked request bodies are
+// decoded too). EOF before a complete head is
+// Err(connection_closed); malformed input is Err(invalid_input).
+pulse http_read_request(s: TcpStream) -> Result<HttpRequest, IoError> {
+    shadow raw = ""
+    shadow head_done = false
+    shadow want_total = -1
+    shadow eof = false
+    while !eof {
+        if head_done && want_total >= 0 && raw.len() >= want_total {
+            return http_parse_request(raw)
+        }
+        atom r = xprt_net_recv(s.fd, 8192)
+        if r < 0 { return Result.Err(netx_fail(0 - r, "recv")) }
+        if r == 0 { eof = true }
+        if r > 0 {
+            raw = raw + xprt_fs_result()
+            if !head_done {
+                shadow sep = str_find(raw, "\r\n\r\n")
+                shadow sep_len = 4
+                if sep < 0 {
+                    sep = str_find(raw, "\n\n")
+                    sep_len = 2
+                }
+                if sep >= 0 {
+                    head_done = true
+                    atom head = raw.slice(0, sep)
+                    probe http_header(head, "content-length") {
+                        diverge Option.Some(cl) -> {
+                            probe str_parse_int(cl) {
+                                diverge Result.Ok(n) -> { want_total = sep + sep_len + n }
+                                diverge Result.Err(e) -> { return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"malformed Content-Length: {cl}")) }
+                            }
+                        }
+                        diverge Option.None -> {
+                            probe http_header(head, "transfer-encoding") {
+                                diverge Option.Some(te) -> {
+                                    if str_contains(str_lower(te), "chunked") {
+                                        // Chunked: read to EOF (Connection: close model).
+                                        want_total = -1
+                                    } else {
+                                        want_total = sep + sep_len
+                                    }
+                                }
+                                diverge Option.None -> { want_total = sep + sep_len }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if raw == "" {
+        return Result.Err(io_error(IO_ERR_CONNECTION_CLOSED, "connection closed with no request"))
+    }
+    return http_parse_request(raw)
+}
+
+// Starts listening for HTTP on host:port ("" = all interfaces,
+// 0 = ephemeral; read it back with http_server_port).
+pulse http_server_listen(host: str, port: int) -> Result<HttpServer, IoError> {
+    probe tcp_listen(host, port) {
+        diverge Result.Ok(l) -> { return Result.Ok(spawn HttpServer { listener: l }) }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+pulse http_server_port(srv: HttpServer) -> Result<int, IoError> {
+    return tcp_listener_port(srv.listener)
+}
+
+pulse http_server_close(srv: HttpServer) -> Result<bool, IoError> {
+    return tcp_listener_close(srv.listener)
+}
+
+// Blocks for the next connection, reads and parses its request.
+// BLOCKING, one connection at a time: handle the exchange (and
+// close its stream) before accepting the next. A malformed
+// request gets a 400 response and Err(invalid_input); the server
+// itself stays usable for the next accept.
+pulse http_server_accept(srv: HttpServer) -> Result<HttpExchange, IoError> {
+    probe tcp_accept(srv.listener) {
+        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Ok(s) -> {
+            probe http_read_request(s) {
+                diverge Result.Ok(req) -> { return Result.Ok(spawn HttpExchange { stream: s, request: req }) }
+                diverge Result.Err(e) -> {
+                    http_respond_text(s, 400, "Bad Request")
+                    tcp_close(s)
+                    return Result.Err(e)
+                }
+            }
+        }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+// Sends a response: status line, given headers ("Name: value"
+// lines, without Content-Length/Connection), Content-Length,
+// Connection: close, body. Ok(bytes written). Caller closes.
+pulse http_respond(s: TcpStream, status: int, headers: Vec<str>, body: str) -> Result<int, IoError> {
+    shadow out = f"HTTP/1.1 {status} {http_status_text(status)}\r\n"
+    shadow i = 0
+    while i < headers.len() {
+        out = out + headers.get(i) + "\r\n"
+        i += 1
+    }
+    out = out + f"Content-Length: {body.len()}\r\nConnection: close\r\n\r\n" + body
+    return tcp_send_all(s, out)
+}
+
+pulse http_respond_text(s: TcpStream, status: int, body: str) -> Result<int, IoError> {
+    shadow headers: Vec<str> = spawn Vec<str> { }
+    headers.push("Content-Type: text/plain")
+    return http_respond(s, status, headers, body)
+}
+
+pulse http_respond_json(s: TcpStream, status: int, body: str) -> Result<int, IoError> {
+    shadow headers: Vec<str> = spawn Vec<str> { }
+    headers.push("Content-Type: application/json")
+    return http_respond(s, status, headers, body)
+}
+
+// ============================================================ TLS (OpenSSL)
+//
+// TLS is provided by OpenSSL, loaded at runtime by the xprt
+// primitives (never hand-rolled crypto, no link-time dependency:
+// if no OpenSSL library is found, calls fail with
+// Err(tls_error) naming the fix). Certificate verification is
+// ON by default -- system CA store, SNI, hostname check. The
+// only way to skip it is the explicitly named *_insecure calls,
+// meant for local development against self-signed certs.
+
+forge TlsStream {
+    handle: int
+}
+
+// True when an OpenSSL library can be loaded on this machine.
+pulse tls_available() -> bool {
+    return xprt_tls_available() == 1
+}
+
+// TLS client connection with full verification (system CAs).
+pulse tls_connect(host: str, port: int) -> Result<TlsStream, IoError> {
+    atom h = xprt_tls_client_connect(host, port, 1, "")
+    if h > 0 { return Result.Ok(spawn TlsStream { handle: h }) }
+    return Result.Err(netx_fail(0 - h, f"tls connect {host}:{port}"))
+}
+
+// TLS client verifying against a specific CA file (e.g. a
+// self-signed server cert pinned for a private service).
+pulse tls_connect_ca(host: str, port: int, ca_file: str) -> Result<TlsStream, IoError> {
+    atom h = xprt_tls_client_connect(host, port, 1, ca_file)
+    if h > 0 { return Result.Ok(spawn TlsStream { handle: h }) }
+    return Result.Err(netx_fail(0 - h, f"tls connect {host}:{port}"))
+}
+
+// INSECURE: no certificate verification at all. Local
+// development only; anyone on the path can impersonate the host.
+pulse tls_connect_insecure(host: str, port: int) -> Result<TlsStream, IoError> {
+    atom h = xprt_tls_client_connect(host, port, 0, "")
+    if h > 0 { return Result.Ok(spawn TlsStream { handle: h }) }
+    return Result.Err(netx_fail(0 - h, f"tls connect {host}:{port}"))
+}
+
+// Accepts one TLS connection on a TCP listener using the given
+// PEM certificate chain and private key files.
+pulse tls_accept(l: TcpListener, cert_file: str, key_file: str) -> Result<TlsStream, IoError> {
+    atom h = xprt_tls_server_accept(l.fd, cert_file, key_file)
+    if h > 0 { return Result.Ok(spawn TlsStream { handle: h }) }
+    return Result.Err(netx_fail(0 - h, "tls accept"))
+}
+
+// One TLS read: Ok(data), Ok("") at clean EOF.
+pulse tls_read(s: TlsStream, max_bytes: int) -> Result<str, IoError> {
+    atom r = xprt_tls_read(s.handle, max_bytes)
+    if r > 0 { return Result.Ok(xprt_fs_result()) }
+    if r == 0 { return Result.Ok("") }
+    return Result.Err(netx_fail(0 - r, "tls read"))
+}
+
+pulse tls_write(s: TlsStream, data: str) -> Result<int, IoError> {
+    atom w = xprt_tls_write(s.handle, data)
+    if w >= 0 { return Result.Ok(w) }
+    return Result.Err(netx_fail(0 - w, "tls write"))
+}
+
+pulse tls_write_all(s: TlsStream, data: str) -> Result<int, IoError> {
+    shadow sent = 0
+    atom total = data.len()
+    while sent < total {
+        atom w = xprt_tls_write(s.handle, data.slice(sent, total))
+        if w < 0 { return Result.Err(netx_fail(0 - w, "tls write")) }
+        if w == 0 { return Result.Err(io_error(IO_ERR_CONNECTION_CLOSED, "tls write made no progress")) }
+        sent += w
+    }
+    return Result.Ok(sent)
+}
+
+pulse tls_close(s: TlsStream) -> Result<bool, IoError> {
+    return netx_status(xprt_tls_close(s.handle), "tls close")
+}
+
+// ============================================================ HTTPS client
+
+pulse httpx_exchange_tls(s: TlsStream, method: str, host: str, path: str, headers: Vec<str>, body: str) -> Result<HttpResponse, IoError> {
+    probe tls_write_all(s, http_build_request(method, host, path, headers, body)) {
+        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Ok(n) -> {
+            shadow raw = ""
+            shadow done = false
+            while !done {
+                atom r = xprt_tls_read(s.handle, 8192)
+                if r < 0 { return Result.Err(netx_fail(0 - r, "tls read")) }
+                if r == 0 { done = true }
+                if r > 0 { raw = raw + xprt_fs_result() }
+            }
+            return http_parse_response(raw)
+        }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+// Full HTTPS exchange with verification ON (system CAs).
+pulse https_request_full(host: str, port: int, method: str, path: str, headers: Vec<str>, body: str) -> Result<HttpResponse, IoError> {
+    if !httpx_valid_method(method) {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"unsupported HTTP method: {method}"))
+    }
+    probe tls_connect(host, port) {
+        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Ok(s) -> {
+            atom r = httpx_exchange_tls(s, method, host, path, headers, body)
+            tls_close(s)
+            return r
+        }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+// HTTPS verifying against a specific CA file.
+pulse https_request_ca(host: str, port: int, method: str, path: str, headers: Vec<str>, body: str, ca_file: str) -> Result<HttpResponse, IoError> {
+    if !httpx_valid_method(method) {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"unsupported HTTP method: {method}"))
+    }
+    probe tls_connect_ca(host, port, ca_file) {
+        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Ok(s) -> {
+            atom r = httpx_exchange_tls(s, method, host, path, headers, body)
+            tls_close(s)
+            return r
+        }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+// INSECURE HTTPS: no certificate verification. Development only.
+pulse https_request_insecure(host: str, port: int, method: str, path: str, headers: Vec<str>, body: str) -> Result<HttpResponse, IoError> {
+    if !httpx_valid_method(method) {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"unsupported HTTP method: {method}"))
+    }
+    probe tls_connect_insecure(host, port) {
+        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Ok(s) -> {
+            atom r = httpx_exchange_tls(s, method, host, path, headers, body)
+            tls_close(s)
+            return r
+        }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+pulse https_get(host: str, port: int, path: str) -> Result<str, IoError> {
+    shadow headers: Vec<str> = spawn Vec<str> { }
+    probe https_request_full(host, port, "GET", path, headers, "") {
+        diverge Result.Ok(r) -> { return Result.Ok(r.body) }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+pulse https_post(host: str, port: int, path: str, body: str, content_type: str) -> Result<HttpResponse, IoError> {
+    shadow headers: Vec<str> = spawn Vec<str> { }
+    if content_type != "" { headers.push(f"Content-Type: {content_type}") }
+    return https_request_full(host, port, "POST", path, headers, body)
+}
+
+// ============================================================ HTTPS server
+
+forge HttpsExchange {
+    stream: TlsStream
+    request: HttpRequest
+}
+
+// Reads one HTTP request over a TLS stream (same framing rules
+// as http_read_request).
+pulse https_read_request(s: TlsStream) -> Result<HttpRequest, IoError> {
+    shadow raw = ""
+    shadow head_done = false
+    shadow want_total = -1
+    shadow eof = false
+    while !eof {
+        if head_done && want_total >= 0 && raw.len() >= want_total {
+            return http_parse_request(raw)
+        }
+        atom r = xprt_tls_read(s.handle, 8192)
+        if r < 0 { return Result.Err(netx_fail(0 - r, "tls read")) }
+        if r == 0 { eof = true }
+        if r > 0 {
+            raw = raw + xprt_fs_result()
+            if !head_done {
+                shadow sep = str_find(raw, "\r\n\r\n")
+                shadow sep_len = 4
+                if sep < 0 {
+                    sep = str_find(raw, "\n\n")
+                    sep_len = 2
+                }
+                if sep >= 0 {
+                    head_done = true
+                    atom head = raw.slice(0, sep)
+                    probe http_header(head, "content-length") {
+                        diverge Option.Some(cl) -> {
+                            probe str_parse_int(cl) {
+                                diverge Result.Ok(n) -> { want_total = sep + sep_len + n }
+                                diverge Result.Err(e) -> { return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"malformed Content-Length: {cl}")) }
+                            }
+                        }
+                        diverge Option.None -> { want_total = sep + sep_len }
+                    }
+                }
+            }
+        }
+    }
+    if raw == "" {
+        return Result.Err(io_error(IO_ERR_CONNECTION_CLOSED, "connection closed with no request"))
+    }
+    return http_parse_request(raw)
+}
+
+// Blocks for the next HTTPS connection on an HttpServer listener
+// and parses its request. Malformed requests get a 400 over TLS
+// and Err; the server stays usable.
+pulse https_server_accept(srv: HttpServer, cert_file: str, key_file: str) -> Result<HttpsExchange, IoError> {
+    probe tls_accept(srv.listener, cert_file, key_file) {
+        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Ok(s) -> {
+            probe https_read_request(s) {
+                diverge Result.Ok(req) -> { return Result.Ok(spawn HttpsExchange { stream: s, request: req }) }
+                diverge Result.Err(e) -> {
+                    https_respond_text(s, 400, "Bad Request")
+                    tls_close(s)
+                    return Result.Err(e)
+                }
+            }
+        }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+pulse https_respond(s: TlsStream, status: int, headers: Vec<str>, body: str) -> Result<int, IoError> {
+    shadow out = f"HTTP/1.1 {status} {http_status_text(status)}\r\n"
+    shadow i = 0
+    while i < headers.len() {
+        out = out + headers.get(i) + "\r\n"
+        i += 1
+    }
+    out = out + f"Content-Length: {body.len()}\r\nConnection: close\r\n\r\n" + body
+    return tls_write_all(s, out)
+}
+
+pulse https_respond_text(s: TlsStream, status: int, body: str) -> Result<int, IoError> {
+    shadow headers: Vec<str> = spawn Vec<str> { }
+    headers.push("Content-Type: text/plain")
+    return https_respond(s, status, headers, body)
+}
+
+pulse https_respond_json(s: TlsStream, status: int, body: str) -> Result<int, IoError> {
+    shadow headers: Vec<str> = spawn Vec<str> { }
+    headers.push("Content-Type: application/json")
+    return https_respond(s, status, headers, body)
 }
