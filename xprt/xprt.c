@@ -2176,30 +2176,46 @@ int64_t xprt_net_udp_recv_from(int64_t fd, int64_t max) {
     {
         struct sockaddr_storage local;
         socklen_t llen = sizeof(local);
+        int fam = AF_INET; /* udp_socket() sockets are AF_INET */
+        int unbound;
         if (getsockname((xp_sock_t)fd, (struct sockaddr*)&local, &llen) == 0) {
             uint16_t bound_port = (local.ss_family == AF_INET6)
                 ? ((const struct sockaddr_in6*)&local)->sin6_port
                 : ((const struct sockaddr_in*)&local)->sin_port;
-            if (bound_port == 0) {
-                struct sockaddr_storage wild;
-                socklen_t wlen;
-                memset(&wild, 0, sizeof(wild));
-                if (local.ss_family == AF_INET6) {
-                    struct sockaddr_in6* a6 = (struct sockaddr_in6*)&wild;
-                    a6->sin6_family = AF_INET6;
-                    a6->sin6_addr = in6addr_any;
-                    a6->sin6_port = 0;
-                    wlen = sizeof(*a6);
-                } else {
-                    struct sockaddr_in* a4 = (struct sockaddr_in*)&wild;
-                    a4->sin_family = AF_INET;
-                    a4->sin_addr.s_addr = INADDR_ANY;
-                    a4->sin_port = 0;
-                    wlen = sizeof(*a4);
-                }
-                if (bind((xp_sock_t)fd, (const struct sockaddr*)&wild, wlen) != 0)
-                    return -xp_net_sys_fail();
+            fam = local.ss_family;
+            unbound = (bound_port == 0);
+        } else {
+            /* Winsock getsockname on an unbound socket FAILS with
+             * WSAEINVAL ("The socket has not been bound to an
+             * address with bind" -- Microsoft docs), where POSIX
+             * succeeds and reports port 0. So a getsockname
+             * failure here means unbound, not an error to report:
+             * the only sockets that can reach recv unbound are
+             * udp_socket() ones (AF_INET); a udp_bind() socket is
+             * bound and its getsockname succeeds. If fd is not a
+             * socket at all, the bind below fails and its kind is
+             * returned instead. */
+            unbound = 1;
+        }
+        if (unbound) {
+            struct sockaddr_storage wild;
+            socklen_t wlen;
+            memset(&wild, 0, sizeof(wild));
+            if (fam == AF_INET6) {
+                struct sockaddr_in6* a6 = (struct sockaddr_in6*)&wild;
+                a6->sin6_family = AF_INET6;
+                a6->sin6_addr = in6addr_any;
+                a6->sin6_port = 0;
+                wlen = sizeof(*a6);
+            } else {
+                struct sockaddr_in* a4 = (struct sockaddr_in*)&wild;
+                a4->sin_family = AF_INET;
+                a4->sin_addr.s_addr = INADDR_ANY;
+                a4->sin_port = 0;
+                wlen = sizeof(*a4);
             }
+            if (bind((xp_sock_t)fd, (const struct sockaddr*)&wild, wlen) != 0)
+                return -xp_net_sys_fail();
         }
     }
     char* buf = (char*)malloc((size_t)max);
