@@ -1,0 +1,7 @@
+pulse take(v: own Vec<int>) -> int { return v.len() }
+pulse main() {
+    atom xs: Vec<int> = spawn Vec<int> { }
+    xs.push(1)
+    beam take(xs)
+    beam xs.len()
+}
