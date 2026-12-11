@@ -276,10 +276,10 @@ ASTNodePtr Parser::parse_block() {
 
 // ── pulse [name] [(params)] [-> type] { body } ───────────────
 ASTNodePtr Parser::parse_pulse_decl(bool is_async) {
-    uint32_t ln = peek().line;
+    uint32_t ln = peek().line; uint32_t cl = peek().col;
     advance(); // consume 'pulse'
     auto node = std::make_shared<ASTNode>(
-        is_async ? NodeKind::AsyncPulseDecl : NodeKind::PulseDecl, "", ln);
+        is_async ? NodeKind::AsyncPulseDecl : NodeKind::PulseDecl, "", ln, cl);
 
     // Name (optional for anonymous pulse)
     if (check(IDENTIFIER)) node->value = advance().value;
@@ -597,8 +597,8 @@ ASTNodePtr Parser::parse_vortex_stmt() {
 
 // ── forge Name { fields } ────────────────────────────────────
 ASTNodePtr Parser::parse_forge_decl() {
-    uint32_t ln = peek().line; advance();
-    auto node = std::make_shared<ASTNode>(NodeKind::ForgeDecl, "", ln);
+    uint32_t ln = peek().line; uint32_t cl = peek().col; advance();
+    auto node = std::make_shared<ASTNode>(NodeKind::ForgeDecl, "", ln, cl);
     if (check(IDENTIFIER)) node->value = advance().value;
     // Generic type parameters: forge Box<T> { value: T }
     for (auto& tp : parse_type_params()) node->children.push_back(tp);
@@ -672,8 +672,8 @@ std::vector<ASTNodePtr> Parser::parse_type_params() {
 }
 
 ASTNodePtr Parser::parse_enum_decl() {
-    uint32_t ln = peek().line; advance(); // consume 'enum'
-    auto node = std::make_shared<ASTNode>(NodeKind::EnumDecl, "", ln);
+    uint32_t ln = peek().line; uint32_t cl = peek().col; advance(); // consume 'enum'
+    auto node = std::make_shared<ASTNode>(NodeKind::EnumDecl, "", ln, cl);
     if (check(IDENTIFIER)) node->value = advance().value;
     // Generic type parameters: enum Option<T> { Some(T)  None }
     for (auto& tp : parse_type_params()) node->children.push_back(tp);
@@ -720,8 +720,8 @@ ASTNodePtr Parser::parse_realm_decl() {
 
 // ── nexus Name { methods } ───────────────────────────────────
 ASTNodePtr Parser::parse_nexus_decl() {
-    uint32_t ln = peek().line; advance();
-    auto node = std::make_shared<ASTNode>(NodeKind::NexusDecl, "", ln);
+    uint32_t ln = peek().line; uint32_t cl = peek().col; advance();
+    auto node = std::make_shared<ASTNode>(NodeKind::NexusDecl, "", ln, cl);
     if (check(IDENTIFIER)) node->value = advance().value;
     expect(L_BRACE, "Expected '{'");
     while (!check(R_BRACE) && !check(END_OF_FILE)) {
@@ -751,8 +751,8 @@ ASTNodePtr Parser::parse_flux_decl() {
 
 // ── impl Nexus for Forge { methods } ─────────────────────────
 ASTNodePtr Parser::parse_impl_decl() {
-    uint32_t ln = peek().line; advance();
-    auto node = std::make_shared<ASTNode>(NodeKind::ImplDecl, "", ln);
+    uint32_t ln = peek().line; uint32_t cl = peek().col; advance();
+    auto node = std::make_shared<ASTNode>(NodeKind::ImplDecl, "", ln, cl);
     // Generic impl: impl<T> Box<T> { ... }. The type-parameter list,
     // if present, comes immediately after `impl` — stored as leading
     // TypeParamDecl children (same convention pulse/forge/enum use),
@@ -1006,8 +1006,20 @@ ASTNodePtr Parser::parse_probe_stmt() {
                 }
             }
             arm->value = pat;
-        } else if (check_any({STRING, NUMBER_INT, NUMBER_FLOAT})) {
+        } else if (check_any({STRING, NUMBER_INT, NUMBER_FLOAT, TRUE, FALSE,
+                              CHAR_LIT})) {
+            // Bool patterns (`diverge true -> ...`, the book's form)
+            // and char patterns (`diverge 'a' -> ...`, stored as the
+            // decimal codepoint the lexer already produced) are
+            // literal patterns exactly like numbers/strings. They
+            // used to fall through with an empty pattern and fail
+            // with a cascade of "Expected '->'" errors.
             arm->value = advance().value;
+        } else if (check(MINUS) &&
+                   (peek(1).type == NUMBER_INT || peek(1).type == NUMBER_FLOAT)) {
+            // Negative literal pattern: `diverge -1 -> ...`.
+            advance(); // '-'
+            arm->value = "-" + advance().value;
         }
         if (check(FAT_ARROW)) {
             // `diverge Pattern => ...`: hard error (never a silent
@@ -1213,9 +1225,9 @@ ASTNodePtr Parser::parse_infix(ASTNodePtr left, Prec min_prec) {
 // every later stage — the numeric typer, monomorphization, trait lowering, all
 // three backends — see the interpolated expressions as ordinary nodes instead
 // of re-lexing text of their own. The segmentation (brace-depth aware, no
-// escapes) is the same one the backends use. If any interpolation is empty or
-// does not parse, NO parts are attached and the backends fall back to their
-// own text path for the whole literal, exactly as before.
+// escapes) is the same one the backends use. An empty, unterminated, or
+// unparseable interpolation is a parse error (XP1000): it must never be
+// silently dropped or replaced with 0/"" by a backend.
 void Parser::attach_fstring_parts(const ASTNodePtr& n) {
     const std::string& raw = n->value;
     std::vector<std::string> exprs;
@@ -1231,20 +1243,32 @@ void Parser::attach_fstring_parts(const ASTNodePtr& n) {
             else buf += raw[i];
         } else buf += raw[i];
     }
-    if (in_expr) return;
+    if (in_expr) {
+        errors_.push_back({"unterminated f-string interpolation: missing '}'",
+                           n->span.line, n->span.col});
+        return;
+    }
     if (exprs.empty()) return;
     std::vector<ASTNodePtr> parts;
     for (auto& text : exprs) {
         std::string e = text;
         while (!e.empty() && (e.front() == ' ' || e.front() == '\t')) e.erase(0, 1);
         while (!e.empty() && (e.back()  == ' ' || e.back()  == '\t')) e.pop_back();
-        if (e.empty()) return;
+        if (e.empty()) {
+            errors_.push_back({"empty f-string interpolation '{}': put an expression inside the braces",
+                               n->span.line, n->span.col});
+            return;
+        }
         xphage::lexer::Lexer lex(e, "<fstring>");
         auto toks = lex.tokenize();
-        if (lex.has_errors()) return;
         Parser sub(toks, "<fstring>");
-        ASTNodePtr node = sub.parse_single_expression();
-        if (sub.has_errors() || !node) return;
+        ASTNodePtr node = lex.has_errors() ? nullptr : sub.parse_single_expression();
+        if (lex.has_errors() || sub.has_errors() || !node) {
+            errors_.push_back({"invalid f-string interpolation '{" + text +
+                               "}': expected a valid expression",
+                               n->span.line, n->span.col});
+            return;
+        }
         parts.push_back(node);
     }
     std::function<void(const ASTNodePtr&)> reposition = [&](const ASTNodePtr& x) {
