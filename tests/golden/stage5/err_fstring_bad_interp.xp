@@ -1,0 +1,4 @@
+pulse main() {
+    atom x = 5
+    beam f"val={x+} end"
+}
