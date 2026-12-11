@@ -2,6 +2,7 @@
 // X-Phage trait expansion — see trait_expand.hpp
 // ============================================================
 #include "../include/trait_expand.hpp"
+#include "xphage/fn_type.hpp"
 #include <cctype>
 #include <string>
 #include <unordered_map>
@@ -399,7 +400,15 @@ std::string infer_type(const ASTNode& e, const TypeEnv& env) {
         case NodeKind::BoolLit:    return "bool";
         case NodeKind::StringLit:
         case NodeKind::FStringLit: return "str";
-        case NodeKind::Identifier: return env.lookup(e.value);
+        case NodeKind::LambdaExpr: {
+            auto it = e.attrs.find("fn_type");
+            return it == e.attrs.end() ? std::string() : it->second;
+        }
+        case NodeKind::Identifier: {
+            if (auto it = e.attrs.find("pulse_value"); it != e.attrs.end())
+                return it->second;
+            return env.lookup(e.value);
+        }
         case NodeKind::CastExpr:   return norm_type(e.extra);
         case NodeKind::SpawnExpr:  return e.value;
         case NodeKind::MemberExpr: {
@@ -418,7 +427,12 @@ std::string infer_type(const ASTNode& e, const TypeEnv& env) {
             }
             if (c.kind == NodeKind::MemberExpr && !c.children.empty() && c.children[0]) {
                 auto it = env.method_ret.find(bare_name(infer_type(*c.children[0], env)) + "::" + c.value);
-                return it == env.method_ret.end() ? "" : norm_type(it->second);
+                if (it != env.method_ret.end()) return norm_type(it->second);
+            }
+            {
+                std::vector<std::string> ps;
+                std::string r;
+                if (fntype::split_fn_type(infer_type(c, env), ps, r)) return r;
             }
             return "";
         }
@@ -502,6 +516,18 @@ void rewrite_prim_calls(const ASTNodePtr& n, TypeEnv& env, const std::string& se
             for (auto& c : n->children) rewrite_prim_calls(c, env, "");
             env.scopes.pop_back();
             return;
+        case NodeKind::LambdaExpr: {
+            env.scopes.emplace_back();
+            for (auto& c : n->children)
+                if (c && c->kind == NodeKind::FieldDecl && !c->value.empty() && !c->extra.empty())
+                    env.scopes.back()[c->value] = norm_type(c->extra);
+            if (auto it = n->attrs.find("captures"); it != n->attrs.end())
+                for (auto& cap : fntype::parse_captures(it->second))
+                    env.scopes.back()[cap.first] = norm_type(cap.second);
+            for (auto& c : n->children) rewrite_prim_calls(c, env, "");
+            env.scopes.pop_back();
+            return;
+        }
         case NodeKind::AtomDecl:
         case NodeKind::ShadowDecl:
         case NodeKind::ConstDecl:
