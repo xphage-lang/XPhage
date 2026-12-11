@@ -1,0 +1,26 @@
+~link "crypt"
+~link "io"
+// Hash/HMAC/encoding vectors are the published ones (FIPS 180-4
+// "abc", RFC 4231-style HMAC example, RFC 4648 base32), checked
+// against Python hashlib/hmac/base64 as the independent oracle.
+pulse main() {
+    beam hash_sha256("abc")
+    beam hash_sha512("abc")
+    beam hash_sha1("abc")
+    beam hash_md5("abc")
+    beam hash_sha256("")
+    beam hash_hmac_sha256("The quick brown fox jumps over the lazy dog", "key")
+    beam base64_encode("hello world?")
+    beam base64_decode("aGVsbG8gd29ybGQ/")
+    beam base64_encode("")
+    beam base64_url_encode(hex_decode("fbfffe"))
+    beam hex_encode(base64_url_decode("-__-"))
+    beam hex_encode("AB")
+    beam hex_decode("4142")
+    beam base32_encode("foobar")
+    beam base32_encode("f")
+    // hash_file_sha256 streams the file; write a known file first.
+    io_write("xp_golden_crypt_hash.txt", "abc")
+    beam hash_file_sha256("xp_golden_crypt_hash.txt")
+    io_delete("xp_golden_crypt_hash.txt")
+}
