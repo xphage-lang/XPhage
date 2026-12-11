@@ -1,0 +1,12 @@
+// Negative test: Rust-style `Pattern => body` probe arms are a
+// hard error suggesting `diverge Pattern -> ...`. This form used
+// to compile cleanly and silently do nothing (the parser skipped
+// every token that was not `diverge`), so the probe was a no-op.
+pulse main() {
+    atom x = 1
+    probe x {
+        1 => beam "one"
+        _ => beam "other"
+    }
+    beam "done"
+}
