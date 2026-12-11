@@ -1,0 +1,19 @@
+// Bare `return` has one meaning on every backend: in a void pulse
+// it just returns, in a value pulse it returns the type's default
+// (0 / "" / zeroed forge), in main it exits 0. A statement after a
+// bare return is unreachable code and must still parse.
+forge Point { x: int y: int }
+pulse early() { beam "early" return beam "never-early" }
+pulse zero_int() -> int { return }
+pulse zero_str() -> str { return beam "never-str" }
+pulse origin() -> Point { return }
+pulse main() {
+    early()
+    beam zero_int()
+    beam zero_str()
+    atom p = origin()
+    beam p.x
+    beam "done"
+    return
+    beam "never-main"
+}
