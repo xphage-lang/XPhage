@@ -430,7 +430,7 @@ std::vector<Token> Lexer::tokenize() {
         if (c == '|') {
             advance();
             if (peek() == '>') { advance(); toks.push_back(make(PIPE_GT, "|>")); }
-            else if (peek() == '|') { advance(); toks.push_back(make(AND_AND, "||")); }
+            else if (peek() == '|') { advance(); toks.push_back(make(PIPE_PIPE, "||")); }
             else if (peek() == '=') { advance(); toks.push_back(make(PIPE_EQ, "|=")); }
             else { toks.push_back(make(PIPE, "|")); }
             continue;
