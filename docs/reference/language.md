@@ -1,6 +1,6 @@
 # X-Phage Language Reference
 
-Status: pre-v0.1.0 development. This reference lists only what the current
+Status: v0.1.1. This reference lists only what the current
 compiler implements and the golden suite (`tests/golden/`) tests. Anything
 not listed here is not part of the working language today.
 
@@ -33,10 +33,11 @@ not listed here is not part of the working language today.
 | `own` / `ref` / `mut_ref` | `param: mut_ref T` | Ownership qualifiers on parameters |
 | `?` | `expr?` | Propagate `Err`/`None` from a `Result`/`Option`-returning pulse |
 | `\|>` | `x \|> f \|> g` | Pipeline: `g(f(x))` |
+| lambda | `\|x: int\| x * 2`, `\|\| -> int { ... }` | Closure value of type `pulse(int) -> int`; captures by value (snapshot; mutated captured `shadow` persists inside the closure, shared between copies) |
+| function type | `pulse(int) -> int` | Type of a closure / named pulse value: bindable, passable, returnable, storable in `Vec`/`Map`/forge fields/enum payloads |
 
-Not working today (they appeared in older documents): **lambda
-expressions / closures** (syntax parses, the analyzer rejects the body —
-there are no function values), **`yield`** (generators; emits unsupported
+Not working today (they appeared in older documents): **`yield`**
+(generators; emits unsupported
 code), **`quantum`** (threads), **`vortex`**, **`ether`**, **`synapse`**,
 **`matrix`**, **`fusion`** (Fusion UI is an unimplemented roadmap package),
 and **`scan`** as a statement (console input is `io`'s `input()`).
@@ -71,9 +72,9 @@ compiler.
 ~link "os"           // platform/process/env/UTC time (XPhage source)
 ~link "collections"  // typed helpers over Vec/Map/Set (XPhage source)
 ~link "json"         // JSON parse/serialize, Result<Json, JsonError> (XPhage source)
-~link "net"          // DECLARED ONLY — no implementation yet
-~link "crypt"        // DECLARED ONLY — no implementation yet
-~link "ai"           // DECLARED ONLY — no implementation yet
+~link "net"          // TCP/UDP, HTTP client+server, TLS (XPhage source)
+~link "crypt"        // hashing/HMAC/AES-GCM/RSA/Ed25519/X25519/random/UUID/encoding (XPhage source over runtime-loaded OpenSSL)
+~link "ai"           // DECLARED ONLY — no implementation yet (XP2072)
 ~link "solver"       // DECLARED ONLY — placeholder
 ```
 
@@ -97,3 +98,17 @@ pulse main() {
     }
 }
 ```
+
+## Backends, ownership checks, diagnostics
+
+- Backends: transpiler (default), `--backend=xil`,
+  `--backend=llvm`, and `--backend=xil-native` (XIL IR → x86_64
+  ELF64 directly, no LLVM/C++; x86_64 Linux only, language
+  subset, unsupported constructs are a hard error naming the
+  construct — never a silent fallback).
+- Ownership: `own` moves (use-after-move is XP3001), a double
+  mutable borrow in one call is XP3002, mutating through a
+  read-only `ref` is XP3003; scalars copy and never move.
+- Diagnostics: `error[XPxxxx]` with span/carets/help;
+  `xphage --explain XPxxxx` prints the long-form explanation,
+  `xphage --explain` lists the codes.
