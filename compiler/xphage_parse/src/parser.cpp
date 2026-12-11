@@ -441,11 +441,27 @@ ASTNodePtr Parser::parse_for_stmt() {
 }
 
 // ── return [expr] ─────────────────────────────────────────────
+// The value is present only when the next token can actually start
+// an expression. The old test ("anything but `}`/`;`/EOF is a
+// value") made a statement after a bare return — unreachable code
+// after an early exit, e.g. `return beam "never"` — a parse error
+// ("Unexpected token: 'beam'"), because `beam` was fed to the
+// expression parser. A statement keyword now ends the return, and
+// the following statement parses normally as (unreachable) code.
+// The token set mirrors parse_prefix/parse_primary exactly.
+bool Parser::can_start_expr() const {
+    return check_any({BANG, MINUS, TILDE, PIPE,
+                      NUMBER_INT, NUMBER_FLOAT, STRING, CHAR_LIT, FSTRING,
+                      TRUE, FALSE, SELF, NULL_LIT, LPAREN,
+                      SPAWN, PROC, ENV, GLOB, CAST, TYPEOF, SIZEOF,
+                      AWAIT, WEAVE, IDENTIFIER});
+}
+
 ASTNodePtr Parser::parse_return_stmt() {
     uint32_t ln = peek().line;
     advance();
     auto node = std::make_shared<ASTNode>(NodeKind::ReturnStmt, "", ln);
-    if (!check_any({R_BRACE, SEMICOLON, END_OF_FILE}))
+    if (can_start_expr())
         node->children.push_back(parse_expr());
     match(SEMICOLON);
     return node;
@@ -921,7 +937,40 @@ ASTNodePtr Parser::parse_probe_stmt() {
     node->children.push_back(parse_expr()); // subject
     expect(L_BRACE, "Expected '{'");
     while (!check(R_BRACE) && !check(END_OF_FILE)) {
-        if (!check(DIVERGE)) { advance(); continue; }
+        if (match(SEMICOLON)) continue;
+        if (!check(DIVERGE)) {
+            // Anything else here used to be skipped token by token
+            // until the next `diverge` or `}` — so the Rust-style
+            // arm form `Pattern => body` (no `diverge`, no braces)
+            // compiled cleanly and silently did NOTHING: the whole
+            // probe was a no-op and the program ran on with a wrong
+            // answer. A probe arm must start with `diverge`; say so,
+            // naming the `=>` form specifically when that is what
+            // was written, then recover at the next real arm (or the
+            // closing brace) so one bad arm is one diagnostic.
+            bool fat_arrow = false;
+            for (int i = 0; ; i++) {
+                TokenType t = peek(i).type;
+                if (t == FAT_ARROW) { fat_arrow = true; break; }
+                if (t == DIVERGE || t == L_BRACE || t == R_BRACE ||
+                    t == SEMICOLON || t == END_OF_FILE) break;
+            }
+            if (fat_arrow)
+                error("probe arms are written `diverge Pattern -> ...`, not "
+                      "`Pattern => ...` (replace `=>` with `->` and start "
+                      "the arm with `diverge`)");
+            else
+                error("expected `diverge` to start a probe arm (got '" +
+                      peek().value + "')");
+            int depth = 0;
+            while (!check(END_OF_FILE)) {
+                if (depth == 0 && (check(DIVERGE) || check(R_BRACE))) break;
+                if (check(L_BRACE)) depth++;
+                else if (check(R_BRACE)) depth--;
+                advance();
+            }
+            continue;
+        }
         uint32_t aln = peek().line; advance();
         auto arm = std::make_shared<ASTNode>(NodeKind::ProbeArm, "", aln);
         // Pattern: string, number, identifier/wildcard, or an
@@ -960,7 +1009,16 @@ ASTNodePtr Parser::parse_probe_stmt() {
         } else if (check_any({STRING, NUMBER_INT, NUMBER_FLOAT})) {
             arm->value = advance().value;
         }
-        expect(ARROW, "Expected '->'");
+        if (check(FAT_ARROW)) {
+            // `diverge Pattern => ...`: hard error (never a silent
+            // no-op arm), but consume the `=>` so the arm body still
+            // parses and this stays a single diagnostic.
+            error("probe arms use `->`, not `=>` "
+                  "(write `diverge Pattern -> ...`)");
+            advance();
+        } else {
+            expect(ARROW, "Expected '->'");
+        }
         if (check(L_BRACE)) {
             arm->children.push_back(parse_block());
         } else if (check_any({BEAM, BYPASS, SCAN, CHRONOS, RETURN,
@@ -1016,7 +1074,7 @@ ASTNodePtr Parser::parse_absorb_stmt() {
 ASTNodePtr Parser::parse_yield_stmt() {
     uint32_t ln = peek().line; advance();
     auto node = std::make_shared<ASTNode>(NodeKind::YieldStmt, "", ln);
-    if (!check_any({SEMICOLON, R_BRACE, END_OF_FILE}))
+    if (can_start_expr())
         node->children.push_back(parse_expr());
     match(SEMICOLON);
     return node;
