@@ -1,0 +1,22 @@
+// Method calls on probe bindings: the binding's payload type
+// must reach the str-method rewrite and the primitive-method
+// rewrite (str/int bindings failed on every backend before).
+enum Option<T> { Some(T) None }
+impl int { pulse doubled(self) -> int { return self * 2 } }
+pulse get_str() -> Option<str> { return Option.Some("hello") }
+pulse get_int() -> Option<int> { return Option.Some(21) }
+pulse main() {
+    probe get_str() {
+        diverge Option.Some(s) -> { beam s.len() beam s.slice(1, 3) beam s.byte_at(0) }
+        diverge Option.None -> { beam "none" }
+    }
+    probe get_int() {
+        diverge Option.Some(v) -> { beam v.doubled() }
+        diverge Option.None -> { beam 0 }
+    }
+    atom bound = get_str()
+    probe bound {
+        diverge Option.Some(s) -> beam s.len()
+        diverge Option.None -> beam 0
+    }
+}
