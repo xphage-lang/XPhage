@@ -1,0 +1,18 @@
+pulse main() {
+    beam 40 + 2
+    beam 100 - 58
+    beam 6 * 7
+    beam 100 / 7
+    beam 100 % 7
+    beam -100 / 7
+    beam -100 % 7
+    beam 2 + 3 * 4 - 1
+    beam (2 + 3) * (4 - 1)
+    beam 9223372036854775807 - 1
+    beam 6 & 3
+    beam 6 | 3
+    beam 6 ^ 3
+    beam 1 << 10
+    beam -256 >> 2
+    beam ~5
+}
