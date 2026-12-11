@@ -1,0 +1,23 @@
+// Chained method calls on call results.
+forge Box { v: int = 0 }
+impl Box {
+    pulse get(self) -> int { return self.v }
+    pulse dup(self) -> Box { return spawn Box { v: self.v * 2 } }
+}
+pulse make_vec() -> Vec<int> {
+    shadow v: Vec<int> = spawn Vec<int> { }
+    v.push(3)
+    v.push(1)
+    return v
+}
+pulse greet() -> str { return "hello" }
+pulse make_box() -> Box { return spawn Box { v: 21 } }
+pulse main() {
+    beam make_vec().len()
+    beam make_vec().get(0)
+    beam greet().len()
+    beam greet().slice(1, 3).len()
+    beam make_box().get()
+    beam make_box().dup().get()
+    beam make_box().v
+}
