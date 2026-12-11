@@ -37,6 +37,7 @@ struct FunctionSig {
     std::vector<std::string> param_types; // "int", "float", "str", "auto", ...
     std::string               return_type;
     bool                      is_async = false;
+    bool                      is_extern = false; // extern "C" pulse: C ABI, not a closure value
     // Non-empty exactly when this function is generic (`pulse
     // identity<T>(x: T) -> T`). A parameter/return type in
     // param_types/return_type that matches one of these names by
@@ -62,6 +63,16 @@ struct Symbol {
     Span         declared_at;
     bool         is_mutable = true;   // atom (immutable-by-convention) vs shadow
     bool         is_used    = false;  // for unused-variable warnings
+    // Closure capture analysis (v0.1.1 Stage 4): a variable with real
+    // file-scope storage (global/flux/const, or a top-level atom with a
+    // pure-literal initializer) can be read from any pulse/absorb
+    // handler, so a closure capturing it snapshots the global's value.
+    // Any other variable lives in exactly one function-like boundary
+    // (a pulse body, an absorb handler, or the implicit main), named
+    // by decl_boundary; referencing it across a boundary — directly or
+    // by capture — has no storage to refer to on any backend.
+    bool         is_global_storage = false;
+    int          decl_boundary = 0;
     std::optional<FunctionSig> fn_sig; // populated when kind == Function
     // Populated when kind == Type or kind == Enum and the forge/enum
     // is generic (`forge Box<T> { ... }`, `enum Option<T> { ... }`).
