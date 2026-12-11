@@ -1,0 +1,10 @@
+~link "math"
+pulse main() {
+    beam sqrt(16.0)
+    beam sqrt(2.0)
+    beam pow(2.0, 10.0)
+    beam abs(-5)
+    beam abs(0.0 - 2.5)
+    beam floor(3.7)
+    beam ceil(3.2)
+}
