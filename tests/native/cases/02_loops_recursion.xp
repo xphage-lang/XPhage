@@ -1,0 +1,25 @@
+pulse fib(n: int) -> int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+pulse fact(n: int) -> int {
+    shadow r: int = 1
+    for i in 2..n + 1 { r = r * i }
+    return r
+}
+pulse main() {
+    beam fib(15)
+    beam fact(10)
+    shadow s: int = 0
+    shadow i: int = 0
+    while i < 100 { s += i
+        i += 1 }
+    beam s
+    shadow t: int = 0
+    for k in 0..20 {
+        if k == 5 { continue }
+        if k > 12 { break }
+        t += k
+    }
+    beam t
+}
