@@ -36,9 +36,12 @@ compiler at compile time:
    `math`, `io`, `os`, `collections` and `json` are written in XPhage: the `.xh`
    merged in step 2 *is* the implementation (math's elementary functions
    are libm and io/os/net's syscalls are xprt primitives, both reached
-   through `extern "C"` blocks in the module source). The remaining
-   modules (`crypt`, `ai`, `solver`) are signature lists only,
-   with no implementation yet — see "Implementation status" below.
+   through `extern "C"` blocks in the module source). `crypt` is
+   the same shape over OpenSSL EVP primitives in xprt, loaded at
+   runtime. The remaining modules (`ai`, `solver`) are signature
+   lists only, with no implementation yet — calling an `ai` pulse
+   is a hard compile-time error (XP2072), never a silent stub.
+   See "Implementation status" below.
 
 Module root resolution order (first match wins): `--library-path=` flag,
 `$XPHAGE_HOME/library`, a path relative to the running executable, then
@@ -49,8 +52,8 @@ Module root resolution order (first match wins): `--library-path=` flag,
 Matching the ecosystem specification's own discipline (Section 21.2):
 distinguish clearly between "the signature exists" and "calling it does
 something." Every function below either has a real, tested
-implementation, or is forward-declared only (a clean linker error if
-called, not silently wrong behavior).
+implementation, or is forward-declared only (a hard compile-time
+error, XP2072, if called — not silently wrong behavior).
 
 | Module | Real implementation | Forward-declared only (not yet implemented) |
 |---|---|---|
@@ -61,19 +64,17 @@ called, not silently wrong behavior).
 | **collections** | Written in XPhage (`collections/collections.xh`), same source on every backend: 36 typed generic helpers over the builtin `Vec`/`Map`/`Set` types and their methods — `map_get` (returns `Option`, never a silent default) / `map_get_or` / `map_put` / `map_remove` (previous value as `Option`), `map_merge_into`, set algebra (`set_union` / `set_intersect` / `set_diff` / `set_is_subset` / `set_equals`), `vec_contains` / `vec_index_of` / `vec_count` / `vec_sorted` / `vec_reversed` / `vec_dedup`, `vec_sum_int` / `vec_min_int` / `vec_max_int`, counting (`freq_of`) and grouping without closures (`group_pairs`, parallel key/value Vecs). The builtin method surface is converged on all three backends: Map `set`/`get`/`get_or`/`has`/`remove` (count)/`len`/`clear`/`is_empty`/`keys`/`values`, Set `add`/`has`/`remove`/`len`/`clear`/`is_empty`/`to_vec`, Vec `set`/`clear`/`is_empty`/`remove_at`/`pop`. `Map.get` on a missing key panics identically everywhere. Enumeration order is **unspecified** (sorted on the C++ backends, hash order on LLVM); `keys()[i]` pairs with `values()[i]`, and sorted variants (`map_keys_sorted`, `set_to_sorted_vec`, `vec_sorted`) give deterministic order. Keys/elements: int-family, bool, char, or str — float keys are a compile-time error on every backend. The LLVM runtime Map/Set is an open-addressing hash table in xprt | The entire legacy string-handle API (all `vec_*`/`map_*`/`set_*` handle functions, `queue_*`, `stack_*`, `range`/`zip`/`enumerate`/`take`/`drop`/`chunk`) — removed with its transpiler prelude and analyzer seeding; calling those names is now an undeclared-identifier error. Higher-order helpers (`vec_map`, `vec_filter`, `vec_reduce`, `vec_each`, `vec_sort_by`, `partition`, `take_while`, `drop_while`, `option_map`, `result_map`) — need first-class function values, which the language does not have yet. No separate queue type (a Vec with `remove_at(0)` covers the pattern) |
 | **json** | Written in XPhage (`json/json.xh`), same source on every backend: full JSON grammar — `json_parse` -> `Result<Json, JsonError>` (byte position + message; all escapes incl. `\uXXXX` surrogate pairs; invalid input is always an `Err`, never a panic or partial value), `json_stringify` (compact) / `json_stringify_pretty` (2-space), constructors, builders (`json_push`/`json_set`, functional), `Option` accessors (`json_get`/`json_at`/`json_len`/`json_keys`/`json_as_*`), and deep `json_equal`. Object keys are NOT order-preserved (Map-backed); the serializer emits keys sorted for determinism, and duplicate keys keep the last value. Numbers are `float`: integral values in `int` range print as integers and round-trip exactly; other numbers print with the language's 6-significant-digit float rendering, so round-trip is exact for the value the printed text denotes (see the module header for the full rule, incl. `-0.0` -> `0` and non-finite -> `null`). Representation: composite `Json` variants hold their children directly — `Arr(Vec<Json>)` / `Obj(Map<str, Json>)` — with `json_array(Vec<Json>)` / `json_object(Map<str, Json>)` constructors and direct navigation via `json_at`/`json_get`. (An earlier version stored children as canonical serialized text because the LLVM backend's collection slots held one word per element and could not store enum/forge elements; composite collection storage — enums/forges as Vec elements, Map values, Set elements and Map keys, with structural key comparison — has since landed on all three backends, and the module migrated to the natural representation with every observable behaviour preserved.) Oracle: Python's `json` module (`tests/gen/gen_json_tests.py`), identical on all three backends | — |
 | **net** | Written in XPhage (`net/net.xh`), same source on every backend, over `extern "C"` socket primitives in xprt (`xprt_net_*`, POSIX sockets on Linux/macOS and Winsock2 on Windows — no libcurl): blocking TCP (`tcp_connect`/`tcp_listen`/`tcp_accept`/`tcp_send`/`tcp_send_all`/`tcp_recv`/`tcp_recv_exact`, per-socket timeouts, local/peer address getters), UDP (`udp_bind`/`udp_socket`/`udp_send_to`/`udp_recv_from` with the sender address in the returned `UdpPacket`), `dns_resolve`, a full HTTP client (`http_get`/`http_post`/`http_put`/`http_patch`/`http_delete`/`http_request_full`: custom headers, request bodies, chunked decoding, `http_header` lookup) and a blocking HTTP server (`http_server_listen`/`http_server_accept` -> `HttpExchange`, `http_respond`/`http_respond_text`/`http_respond_json`, `http_query_param`; one connection at a time, malformed requests get 400), and TLS/HTTPS via OpenSSL loaded at runtime by xprt (`tls_connect`/`tls_accept`/`https_get`/`https_post`/`https_server_accept`; verification on by default, `*_insecure` explicit; kind 13 tls_error when OpenSSL is absent or verification fails). Every fallible call returns `Result<_, IoError>` with the network kinds 9-13 (connection_refused / timed_out / host_not_found / connection_closed / tls_error, defined in `io` where the shared kind table lives). EOF contract: `tcp_recv` returns `Ok("")` exactly at peer close; `tcp_recv_exact` makes an early EOF an `Err(connection_closed)`. Golden tests are single-process loopback pairs (listen on 127.0.0.1:0, connect to self through the backlog, accept, exchange) — no external network. Removed, deliberately (all were declared-only in the old stub): WebSocket (needs function values for its callbacks), the global HTTP configuration setters, `http_download`/`http_upload` (composable from `io` + `http_get`), the `url_*` helpers and the `json_*` helpers the stub declared here (JSON lives in `json`), and `dns_reverse` | — |
-| **crypt** | — | Everything (hashing, AES, RSA, base64) — needs OpenSSL integration |
-| **ai** | — | Everything — needs a model-runtime integration (GGUF/ONNX or similar) |
-| **solver** | — | Everything — Phase 10 per the language roadmap; this module exists only so `~link "solver"` resolves cleanly, not because an implementation is imminent |
+| **crypt** | Written in XPhage (`crypt/crypt.xh`), same source on every backend, over `extern "C"` primitives in xprt (`xprt_crypt_*`) that load OpenSSL's EVP layer (libcrypto) at runtime — never hand-rolled crypto, no `-lssl`/`-lcrypto` link dependency, loud panic naming the install when OpenSSL 3/4 is absent: SHA-256/512 (SHA-1/MD5 legacy), HMAC-SHA256, streamed file SHA-256, AES-256-GCM (hex key/IV, ciphertext‖tag hex, `""` on authentication failure), RSA 2048–8192 PEM keys with OAEP-SHA256 encryption and PSS-SHA256 signatures, Ed25519 sign/verify (raw hex keys — the registry-signing primitive), X25519 shared secret, secure random bytes/int (rejection-sampled, no modulo bias)/token, UUID v4/v7, and hex/base64/base64url/base32 encoding (no OpenSSL needed). Binary values are hex; `str` payloads truncate at NUL like io/net. Golden suite: published hash/HMAC/encoding vectors, RFC 8032 Ed25519 and RFC 7748 X25519 vectors, deterministic AES-GCM ciphertext, RSA roundtrips, identical on all three backends | Removed, deliberately (all were declared-only in the old stub; none is declared now): `argon2_*`/`bcrypt_*` (password hashing is not in OpenSSL 3.0's EVP surface — a dedicated KDF dependency, a package) and `hash_blake3` (not an OpenSSL digest) |
+| **ai** | — | Everything — needs a model-runtime integration (GGUF/ONNX or similar). Declared only: calling any pulse is XP2072 at compile time |
+| **solver** | — | Everything — Phase 10 per the language roadmap; this module exists only so `~link "solver"` resolves cleanly, not because an implementation is imminent. Declared only (one data forge, no pulses) |
 
-`crypt`/`ai` are signature-complete (the full API surface from the
-book is declared) but have no runtime behind them yet — they need an
-external library dependency (OpenSSL, a model runtime
-respectively) that isn't available to link against in every environment
-by default. Wiring them up is exactly the same mechanism described
-below for reusing any other C/C++/Rust library: an `extern "C"` block
-plus the appropriate `-l` flag. (`net` used to be in this group with
-libcurl named as its blocker; it turned out to need no external
-library at all — POSIX sockets / Winsock2 in xprt sufficed.)
+`ai` is signature-complete (the full API surface from the book is
+declared) but has no runtime behind it yet — it needs a model
+runtime that isn't available to link against in every environment
+by default, so calling it is XP2072 rather than a linker error.
+(`net` and `crypt` used to be in this group; both turned out to
+need no link-time dependency at all — POSIX sockets/Winsock2 and
+runtime-loaded OpenSSL in xprt sufficed.)
 
 ## Reusing existing C/C++/Rust code
 
@@ -143,7 +144,7 @@ XPhage source (with `extern "C"` primitives) rather than prelude code.
 | collections | 36 | all | XPhage source (generic helpers over builtin Vec/Map/Set; zero declared-only, verified mechanically); golden suite: method-surface checks + a 35-check Python-oracle freq/group/set-algebra scenario, identical on all three backends; the string-handle API and its prelude/seeding are removed (analyzer errors verified in the suite) |
 | os | 35 public pulses (+14 osx_* private helpers) | all | XPhage source over xprt `extern "C"` primitives; golden suite (incl. a 29-case Python-oracle date suite and argv checks with harness-supplied arguments) on all three backends; threads/signals/terminal declarations removed (see the os row above) |
 | net | 66 public pulses + 10 forges (over 16 `xprt_net_*` primitives) | all | XPhage source; golden suite exercises TCP/UDP single-process loopback pairs, the HTTP parser, client/server loopback exchanges (POST/headers/query/404/400/chunked), and the error kinds (refused / timed_out / host_not_found / connection_closed) on all three backends; the old stub's 54 declared-only signatures were removed, not implemented (see the net row above) |
-| crypt | 39 | 0 | declared only |
-| ai | 95 | 0 | declared only |
+| crypt | 33 public pulses + 2 forges (over 21 `xprt_crypt_*` primitives) | all | XPhage source over runtime-loaded OpenSSL EVP; golden suite: published vectors + RFC 8032/7748 + RSA/AES roundtrips on all three backends; argon2/bcrypt/blake3 declarations removed, not implemented (see the crypt row above) |
+| ai | 95 | 0 | declared only; calling one is XP2072 (verified in the golden suite) |
 
-LLVM has none of crypt/ai. (`core`, `string`, `math`, `io`, `os`, `collections`, `json` and `net` are XPhage source and run on all three backends.)
+LLVM has none of ai. (`core`, `string`, `math`, `io`, `os`, `collections`, `json`, `net` and `crypt` are XPhage source and run on all three backends.)
