@@ -1275,8 +1275,63 @@ struct FnGen {
         e().extend_rax(width, uns);
         return true;
     }
+    // Deterministic ownership (Stage 5): every str/closure slot
+    // store retains the new value and releases the overwritten
+    // one; every such local slot is released before return.
+    // arg_temp(31) is reserved as the ownership staging slot.
+    static bool owned_kind(Kind k) { return k == Kind::Str || k == Kind::Closure; }
+    void call_retain_release(Kind k, bool retain) {
+        // value in rax; clobbers rax/rdi
+        e().mov_rr(7, 0);
+        std::string sym = k == Kind::Str
+            ? (retain ? "xprt_str_retain" : "xprt_str_release")
+            : (retain ? "xprt_closure_retain" : "xprt_closure_release");
+        e().externs.insert(sym);
+        e().call_sym(sym);
+    }
+    void retain_rax(Kind k) {
+        stage_rax(31);
+        call_retain_release(k, true);
+        e().load_slot(0, arg_temp(31));
+    }
+    void release_rax(Kind k) { call_retain_release(k, false); }
+    void release_all_owned_slots() {
+        for (auto& [n, disp] : slot) {
+            auto it = reg_type.find(n);
+            if (it == reg_type.end() || !owned_kind(it->second.kind)) continue;
+            if (captures_.count(n)) continue;  // env-owned, not a local slot
+            e().load_slot(0, disp);
+            release_rax(it->second.kind);
+            e().mov_imm32(0, 0);
+            e().store_slot(disp, 0);
+        }
+    }
     // Store rax/xmm0 (already converted to t) into dest register/global.
     bool store_dest(const std::string& dest, VType t) {
+        if (owned_kind(t.kind)) {
+            // retain new, release old, then store
+            stage_rax(31);
+            std::string n0 = reg_name(dest);
+            auto cap0 = captures_.find(n0);
+            if (cap0 != captures_.end()) {
+                if (env_param_.empty() || !slot.count(env_param_))
+                    return unsup("closure capture '" + n0 + "' without an environment");
+                e().load_slot(0, slot[env_param_]);
+                e().load_ptr_off(0, 0, cap0->second.first);
+                release_rax(t.kind);
+            } else {
+                auto git0 = cg.globals.find(n0);
+                if (git0 != cg.globals.end() && !slot.count(n0)) {
+                    e().load_sym(0, git0->second.sym);
+                    release_rax(t.kind);
+                } else if (slot.count(n0)) {
+                    e().load_slot(0, slot[n0]);
+                    release_rax(t.kind);
+                }
+            }
+            e().load_slot(0, arg_temp(31));
+            retain_rax(t.kind);
+        }
         std::string n = reg_name(dest);
         auto cap_it = captures_.find(n);
         if (cap_it != captures_.end()) {
@@ -1401,6 +1456,7 @@ struct FnGen {
                     e().externs.insert("xprt_str_new");
                     e().call_sym("xprt_str_new");
                     e().store_sym(gsym, 0);
+                    retain_rax(Kind::Str);
                 }
             } else {
                 for (size_t i = 0; i < fn.params.size(); i++) {
@@ -1415,6 +1471,14 @@ struct FnGen {
                         if (n_int < 6) e().store_slot(disp, int_regs[n_int++]);
                         else { e().load_slot(0, stack_off); stack_off += 8; e().store_slot(disp, 0); }
                     }
+                }
+                // Owned parameters: retain str/closure params; the
+                // matching release is release_all_owned_slots at ret.
+                for (size_t i = 0; i < fn.params.size(); i++) {
+                    VType t = sig.params[i];
+                    if (!owned_kind(t.kind)) continue;
+                    e().load_slot(0, slot[fn.params[i].name]);
+                    retain_rax(t.kind);
                 }
             }
         }
@@ -1443,7 +1507,13 @@ struct FnGen {
             case IROpcode::Alloca: {
                 VType t = operand_type(ins.dest);
                 if (t.kind == Kind::Unsupported) return unsup(t.name);
-                // slot already zeroed in prologue; re-zero for loop re-entry
+                // slot already zeroed in prologue; on loop re-entry
+                // release the previous iteration's owned value first
+                std::string n = reg_name(ins.dest);
+                if (owned_kind(t.kind) && slot.count(n) && !captures_.count(n)) {
+                    e().load_slot(0, slot[n]);
+                    release_rax(t.kind);
+                }
                 e().mov_imm32(0, 0);
                 return store_dest(ins.dest, vt_int(64));
             }
@@ -1560,9 +1630,11 @@ struct FnGen {
         }
     }
 
-    // Closure value: one heap box {fn ptr, env ptr, captures...}
-    // where env ptr = box+16. Copies share the box (shared-box
-    // capture semantics); captures are snapshot at creation.
+    // Closure value: a refcounted box {fn ptr, env ptr} plus a
+    // refcounted env block holding the captures (both allocated
+    // via xprt_env_alloc). Copies share the box (shared-box
+    // capture semantics); captures are snapshot at creation and
+    // retained into the env.
     bool emit_make_closure(const IRInstr& ins) {
         size_t n1 = ins.extra.find('\n');
         size_t n2 = n1 == std::string::npos ? n1 : ins.extra.find('\n', n1 + 1);
@@ -1586,22 +1658,33 @@ struct FnGen {
             if (ct.kind == Kind::Float) stage_xmm0((int)i);
             else stage_rax((int)i);
         }
-        // box = malloc(16 + 8*ncaptures)
-        e().mov_imm32(7, (int32_t)(16 + 8 * caps.size())); // rdi = size
-        e().externs.insert("malloc");
-        e().call_sym("malloc");                            // rax = box
+        // retain str/closure captures into the env
+        for (size_t i = 0; i < caps.size(); i++) {
+            VType ct = type_from_name(caps[i].second);
+            if (!owned_kind(ct.kind)) continue;
+            e().load_slot(0, arg_temp((int)i));
+            retain_rax(ct.kind);
+        }
+        // env = xprt_env_alloc(8*ncaptures)
+        e().mov_imm32(7, (int32_t)(8 * caps.size()));
+        e().externs.insert("xprt_env_alloc");
+        e().call_sym("xprt_env_alloc");                    // rax = env
+        stage_rax(29);
+        for (size_t i = 0; i < caps.size(); i++) {
+            e().load_slot(1, arg_temp((int)i));            // rcx = capture
+            e().load_slot(0, arg_temp(29));
+            e().store_ptr_off(0, (int32_t)(8 * i), 1);
+        }
+        // box = xprt_env_alloc(16)  {fn, env}
+        e().mov_imm32(7, 16);
+        e().call_sym("xprt_env_alloc");                    // rax = box
         stage_rax(30);
         e().lea_sym(1, mangle(lifted));                    // rcx = fn ptr
         e().load_slot(0, arg_temp(30));
         e().store_ptr_off(0, 0, 1);                        // box[0] = fn
-        e().mov_rr(1, 0);
-        e().alu_imm(0, 1, 16);                             // rcx = box+16 (env)
+        e().load_slot(1, arg_temp(29));                    // rcx = env
+        e().load_slot(0, arg_temp(30));
         e().store_ptr_off(0, 8, 1);                        // box[1] = env
-        for (size_t i = 0; i < caps.size(); i++) {
-            e().load_slot(1, arg_temp((int)i));            // rcx = capture
-            e().load_slot(0, arg_temp(30));
-            e().store_ptr_off(0, (int32_t)(16 + 8 * i), 1);
-        }
         e().load_slot(0, arg_temp(30));                    // rax = box
         return store_dest(ins.dest, vt_closure(ft));
     }
@@ -1665,6 +1748,7 @@ struct FnGen {
     bool emit_ret(const IRInstr& ins) {
         VType ret = sig.ret;
         if (ins.operands.empty() || ins.operands[0] == "void") {
+            release_all_owned_slots();
             if (fn.name == "main" || ret.kind == Kind::Int) e().mov_imm32(0, 0);
             emit_epilogue();
             return true;
@@ -1672,6 +1756,18 @@ struct FnGen {
         VType want = ret.known() && ret.kind != Kind::Void ? ret : operand_type(ins.operands[0]);
         if (fn.name == "main") want = vt_int(32);
         if (!load_operand(ins.operands[0], want)) return false;
+        if (want.kind == Kind::Float) {
+            stage_xmm0(31);
+            release_all_owned_slots();
+            e().movsd_load_slot(0, arg_temp(31));
+        } else {
+            // The returned str/closure carries one owned reference
+            // to the caller, retained before frame slots release.
+            if (owned_kind(want.kind)) retain_rax(want.kind);
+            stage_rax(31);
+            release_all_owned_slots();
+            e().load_slot(0, arg_temp(31));
+        }
         emit_epilogue();
         return true;
     }
@@ -1819,6 +1915,7 @@ struct FnGen {
             // INT_MIN / -1 also panics instead of trapping.
             std::string l_ok = unique_label("div_ok");
             std::string l_panic = unique_label("div_zero");
+            std::string l_overflow = unique_label("div_overflow");
             e().test_rr(1, 1);
             e().jcc_label(4, l_panic);             // je
             if (!it.uns) {
@@ -1832,13 +1929,22 @@ struct FnGen {
                 e().mov_imm64(0, minv);
                 e().alu_rr(7, 2, 0);               // cmp rdx, rax(min)
                 e().mov_rr(0, 2);                  // restore lhs
-                e().jcc_label(4, l_panic);         // je -> overflow panic
+                e().jcc_label(4, l_overflow);      // je -> overflow panic
                 e().label(l_notmin);
             }
             e().jmp_label(l_ok);
             e().label(l_panic);
             {
                 std::string msg = e().intern_rodata("division by zero", true);
+                e().lea_sym(7, msg);
+                e().externs.insert("xprt_str_new"); e().call_sym("xprt_str_new");
+                e().mov_rr(7, 0);
+                e().externs.insert("xprt_panic"); e().call_sym("xprt_panic");
+                e().bytes({0x0F, 0x0B});
+            }
+            e().label(l_overflow);
+            {
+                std::string msg = e().intern_rodata("division overflow", true);
                 e().lea_sym(7, msg);
                 e().externs.insert("xprt_str_new"); e().call_sym("xprt_str_new");
                 e().mov_rr(7, 0);
