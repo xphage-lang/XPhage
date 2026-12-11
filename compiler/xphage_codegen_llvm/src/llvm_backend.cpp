@@ -158,6 +158,17 @@ public:
     // (see the composite element storage section): source type string
     // -> the __xpclone_* Function that produces an independent copy.
     std::unordered_map<std::string, Function*> clone_fns_;
+    std::unordered_map<std::string, Function*> destroy_fns_;
+    // Deterministic ownership (Stage 5): slots in the function being
+    // generated whose value this frame owns and must destroy before
+    // returning (and before overwriting). Registration is by slot
+    // pointer, so a declaration re-executed in a loop reuses its one
+    // entry and releases the previous iteration's value on store.
+    // ref/mut_ref parameters, by-ref forge copy-ins, `self`, globals
+    // and flux are never registered: they alias someone else's value.
+    struct OwnedSlot { Value* slot; Type* ty; std::string src; };
+    std::vector<OwnedSlot> cur_owned_;
+    bool owned_active_ = false;
     // (global, initialiser expression) for each top-level `flux` when the program has
     // an explicit main; stored at the top of main's body.
     std::vector<std::pair<GlobalVariable*, const ASTNode*>> pending_flux_inits_;
@@ -420,7 +431,8 @@ public:
     // Source types worth remembering in var_src: anything whose LLVM
     // type erases information a later use needs.
     bool needs_src(const std::string& t) {
-        return is_container_src(t) || is_fn_src(t) || is_tuple_src(t) ||
+        return t == "str" || t == "string" ||
+               is_container_src(t) || is_fn_src(t) || is_tuple_src(t) ||
                forge_types.count(base_type_name(t)) ||
                forge_field_types.count(base_type_name(t)) ||
                enum_types.count(base_type_name(t)) ||
@@ -1183,15 +1195,13 @@ public:
                             }
                         }
                     }
-                    // Best-effort: drop an unparseable/unresolvable
-                    // segment as an empty contribution rather than
-                    // emit invalid IR or crash — mirrors
-                    // lower_fstring_expr's own "return empty string"
-                    // fallback on the XIL side. This should only ever
-                    // be reached for a genuinely malformed
-                    // interpolation now, not for any ordinary
-                    // expression shape.
-                    if (!ev) ev = make_str_literal("");
+                    // A segment that cannot be parsed/resolved is a
+                    // hard error, never a silently dropped piece of
+                    // the string (Stage 5 silent-failure hunt).
+                    if (!ev)
+                        throw std::runtime_error(
+                            "f-string interpolation '{" + trimmed +
+                            "}' could not be resolved in the LLVM backend");
                     result = B.CreateCall(xprt_str_concat(), {result, ev});
                     expr_buf.clear();
                     in_expr = false;
@@ -1207,7 +1217,9 @@ public:
     // ── Load a value (auto-deref alloca) ──────────────────────
     Value* load_var(const std::string& name) {
         Value* ptr = lookup(name);
-        if (!ptr) return B.getInt64(0);
+        if (!ptr) throw std::runtime_error(
+            "variable `" + name + "` has no storage in the LLVM backend "
+            "(sema should have reported it as XP2001)");
         return B.CreateLoad(lookup_type(name), ptr, name);
     }
 
@@ -1258,8 +1270,12 @@ public:
         }
         Type* lt = xp_type(bt);
         Value* v = coerce_value(arg, lt);
-        v = deep_clone_value(v, bt);
+        bool ref_like = ty.compare(0, 4, "ref ") == 0 ||
+                        ty.compare(0, 8, "mut_ref ") == 0;
+        bool own_like = ty.compare(0, 4, "own ") == 0;
+        if (!ref_like && !own_like) v = deep_clone_value(v, bt);
         Value* slot = entry_alloca(lt, name);
+        if (!ref_like) ensure_owned(slot, lt, bt);
         B.CreateStore(coerce_value(v, lt), slot);
         def_var(name, slot, lt);
         if (needs_src(bt)) def_var_src(name, bt);
@@ -1297,10 +1313,36 @@ public:
         StructType* env_ty = nullptr;
         if (!caps.empty()) {
             env_ty = StructType::get(ctx, cap_tys);
+            // Capture destructor: run by xprt_env_release when the
+            // last copy of this closure dies, destroying the
+            // snapshot captures the env owns.
+            Function* dtor = Function::Create(
+                FunctionType::get(B.getVoidTy(), {opaque_ptr()}, false),
+                Function::InternalLinkage,
+                "__xp_closure_env_dtor_" + std::to_string(closure_counter_), &M);
+            {
+                auto dtor_ip = B.saveIP();
+                auto dtor_owned = cur_owned_;
+                bool dtor_active = owned_active_;
+                cur_owned_.clear(); owned_active_ = false;
+                BasicBlock* dentry = BasicBlock::Create(ctx, "entry", dtor);
+                B.SetInsertPoint(dentry);
+                for (size_t i = 0; i < caps.size(); i++) {
+                    std::string bt = xphage::fntype::strip_qualifiers(caps[i].second);
+                    if (!type_needs_destroy(bt)) continue;
+                    Value* gep = B.CreateStructGEP(env_ty, dtor->getArg(0), (unsigned)i);
+                    destroy_value(B.CreateLoad(cap_tys[i], gep), bt);
+                }
+                B.CreateRetVoid();
+                cur_owned_ = dtor_owned; owned_active_ = dtor_active;
+                B.restoreIP(dtor_ip);
+            }
             Value* size = B.CreatePtrToInt(
                 B.CreateGEP(env_ty, Constant::getNullValue(opaque_ptr()),
                             {B.getInt64(1)}), B.getInt64Ty());
-            env = B.CreateCall(fn_malloc(), {size}, "closure.env");
+            env = B.CreateCall(
+                xprt("xprt_env_alloc_dtor", opaque_ptr(), {B.getInt64Ty(), opaque_ptr()}),
+                {size, dtor}, "closure.env");
             for (size_t i = 0; i < caps.size(); i++) {
                 Value* gep = B.CreateStructGEP(env_ty, env, (unsigned)i);
                 B.CreateStore(coerce_value(cap_vals[i], cap_tys[i]), gep);
@@ -1322,6 +1364,9 @@ public:
         auto saved_self = self_forge_;
         auto saved_copyouts = cur_copyouts_;
         auto saved_loops = loop_stack;
+        auto saved_owned = cur_owned_;
+        bool saved_owned_active = owned_active_;
+        cur_owned_.clear(); owned_active_ = true;
         scopes = {saved_scopes.empty() ? Scope() : saved_scopes[0]};
         self_forge_.clear();
         cur_copyouts_.clear();
@@ -1343,6 +1388,7 @@ public:
             if (!B.GetInsertBlock()->getTerminator()) {
                 if (ret_ty->isVoidTy()) {
                     emit_copy_outs();
+                    emit_owned_releases();
                     B.CreateRetVoid();
                 } else {
                     B.CreateCall(xprt("xprt_panic", B.getVoidTy(), {xpstr_ptr_ty()}),
@@ -1354,11 +1400,14 @@ public:
             if (ret_ty->isVoidTy()) {
                 gen_expr(body);
                 emit_copy_outs();
+                emit_owned_releases();
                 B.CreateRetVoid();
             } else {
                 Value* v = gen_expr(body);
-                v = deep_clone_value(coerce_value(v, ret_ty), ret);
+                if (!is_fresh_value_expr(body))
+                    v = deep_clone_value(coerce_value(v, ret_ty), ret);
                 emit_copy_outs();
+                emit_owned_releases();
                 B.CreateRet(coerce_value(v, ret_ty));
             }
         }
@@ -1370,6 +1419,8 @@ public:
         self_forge_ = saved_self;
         cur_copyouts_ = saved_copyouts;
         loop_stack = saved_loops;
+        cur_owned_ = saved_owned;
+        owned_active_ = saved_owned_active;
         B.restoreIP(saved_ip);
         return make_closure_value(fn, env);
     }
@@ -1482,6 +1533,12 @@ public:
             ai++;
         }
         Value* r = B.CreateCall(fty, fn_ptr, args);
+        if (first_arg_node && !params.empty())
+            transfer_own_arg(first_arg_node, params[0]);
+        for (size_t i = 0; i < arg_nodes.size(); i++) {
+            size_t pi = i + (first_arg ? 1 : 0);
+            if (pi < params.size()) transfer_own_arg(arg_nodes[i], params[pi]);
+        }
         return ret_ty->isVoidTy() ? (Value*)B.getInt64(0) : r;
     }
 
@@ -1548,7 +1605,8 @@ public:
                     Type* t = static_type_of(*c);
                     if (!t) t = v->getType();
                     v = coerce_value(v, t);
-                    v = deep_clone_value(v, static_src_of(*c));
+                    if (!is_fresh_value_expr(*c))
+                        v = deep_clone_value(v, static_src_of(*c));
                     ets.push_back(t); vals.push_back(coerce_value(v, t));
                 }
                 Value* out = Constant::getNullValue(StructType::get(ctx, ets));
@@ -1603,8 +1661,8 @@ public:
                 if (op == "+") return is_float ? B.CreateFAdd(L,R) : B.CreateAdd(L,R);
                 if (op == "-") return is_float ? B.CreateFSub(L,R) : B.CreateSub(L,R);
                 if (op == "*") return is_float ? B.CreateFMul(L,R) : B.CreateMul(L,R);
-                if (op == "/") return is_float ? B.CreateFDiv(L,R) : B.CreateSDiv(L,R);
-                if (op == "%") return B.CreateSRem(L,R);
+                if (op == "/") return is_float ? B.CreateFDiv(L,R) : checked_idiv(L, R, false, false);
+                if (op == "%") return is_float ? B.CreateFRem(L,R) : checked_idiv(L, R, false, true);
 
                 // Two string values compare by CONTENT. They are pointers to
                 // runtime XpStr objects, so the plain integer compare below
@@ -1658,7 +1716,8 @@ public:
                 if (op == "^")  return B.CreateXor(L, R);
                 if (op == "<<") return B.CreateShl(L, R);
                 if (op == ">>") return B.CreateAShr(L, R); // arithmetic right shift
-                return B.getInt64(0);
+                throw std::runtime_error("operator `" + op +
+                    "` is not supported by the LLVM backend");
             }
 
             case NodeKind::UnaryOp: {
@@ -1721,8 +1780,26 @@ public:
                                 "` is not supported by the LLVM backend for this element type");
                         val = tv;
                     }
-                    val = deep_clone_value(coerce_value(val, xp_type(elem)), elem);
-                    Value* slot = store_element(coerce_value(val, xp_type(elem)), elem);
+                    Value* slot = store_element(coerce_value(val, xp_type(elem)), elem,
+                                                op == "=" && is_fresh_value_expr(*n.children[1]));
+                    {
+                        Value* len = B.CreateCall(
+                            xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {vptr});
+                        Value* in_range = B.CreateAnd(
+                            B.CreateICmpSGE(idx, B.getInt64(0)),
+                            B.CreateICmpSLT(idx, len));
+                        Function* curf = B.GetInsertBlock()->getParent();
+                        BasicBlock* del_bb = BasicBlock::Create(ctx, "idx_set_destroy", curf);
+                        BasicBlock* set_bb = BasicBlock::Create(ctx, "idx_set_do", curf);
+                        B.CreateCondBr(in_range, del_bb, set_bb);
+                        B.SetInsertPoint(del_bb);
+                        Value* old_raw = B.CreateCall(
+                            xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                            {vptr, idx});
+                        destroy_element_slot(B.CreatePtrToInt(old_raw, B.getInt64Ty()), elem);
+                        B.CreateBr(set_bb);
+                        B.SetInsertPoint(set_bb);
+                    }
                     B.CreateCall(xprt("xprt_vec_set", B.getVoidTy(),
                                       {opaque_ptr(), B.getInt64Ty(), opaque_ptr()}),
                                  {vptr, idx, B.CreateIntToPtr(slot, opaque_ptr())});
@@ -1768,10 +1845,20 @@ public:
                         throw std::runtime_error("compound assignment `" + op +
                             "` is not supported by the LLVM backend for this operand type");
                     val = tv;
-                } else {
+                } else if (!is_fresh_value_expr(*n.children[1])) {
+                    if (lhs_src.empty() && t == xpstr_ptr_ty()) lhs_src = "str";
                     val = deep_clone_value(coerce_value(val, t), lhs_src);
                 }
+                if (op != "=" && t == xpstr_ptr_ty())
+                    val = deep_clone_value(coerce_value(val, t), "str");
                 val = coerce_value(val, t);
+                // Overwriting an owned local destroys its previous
+                // value (the new value was computed/cloned first, so
+                // self-assignment stays correct). Field targets are
+                // not released here: the field may alias a caller's
+                // struct through mut_ref/self copy-in.
+                if (lhs.kind == NodeKind::Identifier && !self_forge_.count(name))
+                    release_owned_slot(ptr);
                 B.CreateStore(val, ptr);
                 return val;
             }
@@ -1829,7 +1916,8 @@ public:
                                 throw std::runtime_error("Vec.push takes exactly 1 argument");
                             Value* item = gen_expr(*n.children[1]);
                             B.CreateCall(xprt("xprt_vec_push", B.getVoidTy(), {opaque_ptr(), opaque_ptr()}),
-                                         {vptr, B.CreateIntToPtr(store_element(item, elem), opaque_ptr())});
+                                         {vptr, B.CreateIntToPtr(store_element(item, elem,
+                                             is_fresh_value_expr(*n.children[1])), opaque_ptr())});
                             return B.getInt64(0);
                         }
                         if (method == "len" || method == "size") {
@@ -1847,10 +1935,30 @@ public:
                             if (n.children.size() != 3)
                                 throw std::runtime_error("Vec.set takes exactly 2 arguments");
                             Value* item = gen_expr(*n.children[2]);
-                            Value* slot = store_element(item, elem);
+                            Value* slot = store_element(item, elem,
+                                                        is_fresh_value_expr(*n.children[2]));
+                            Value* sidx = idx_arg(1);
+                            {
+                                Value* len = B.CreateCall(
+                                    xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {vptr});
+                                Value* in_range = B.CreateAnd(
+                                    B.CreateICmpSGE(sidx, B.getInt64(0)),
+                                    B.CreateICmpSLT(sidx, len));
+                                Function* curf = B.GetInsertBlock()->getParent();
+                                BasicBlock* del_bb = BasicBlock::Create(ctx, "vec_set_destroy", curf);
+                                BasicBlock* set_bb = BasicBlock::Create(ctx, "vec_set_do", curf);
+                                B.CreateCondBr(in_range, del_bb, set_bb);
+                                B.SetInsertPoint(del_bb);
+                                Value* old_raw = B.CreateCall(
+                                    xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                                    {vptr, sidx});
+                                destroy_element_slot(B.CreatePtrToInt(old_raw, B.getInt64Ty()), elem);
+                                B.CreateBr(set_bb);
+                                B.SetInsertPoint(set_bb);
+                            }
                             B.CreateCall(xprt("xprt_vec_set", B.getVoidTy(),
                                               {opaque_ptr(), B.getInt64Ty(), opaque_ptr()}),
-                                         {vptr, idx_arg(1),
+                                         {vptr, sidx,
                                           B.CreateIntToPtr(slot, opaque_ptr())});
                             // Like the C++ backends' assignment
                             // expression, set evaluates to the stored
@@ -1858,6 +1966,16 @@ public:
                             return load_element(slot, elem);
                         }
                         if (method == "clear") {
+                            if (type_needs_destroy(elem)) {
+                                Value* len = B.CreateCall(
+                                    xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {vptr});
+                                emit_index_loop(len, [&](Value* i) {
+                                    Value* raw = B.CreateCall(
+                                        xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                                        {vptr, i});
+                                    destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                                });
+                            }
                             B.CreateCall(xprt("xprt_vec_clear", B.getVoidTy(), {opaque_ptr()}), {vptr});
                             return B.getInt64(0);
                         }
@@ -1875,7 +1993,9 @@ public:
                                 // the wrong operation.
                                 Value* rawp = B.CreateCall(
                                     xprt("xprt_vec_pop", opaque_ptr(), {opaque_ptr()}), {vptr});
-                                return load_element(B.CreatePtrToInt(rawp, B.getInt64Ty()), elem);
+                                Value* out = load_element(B.CreatePtrToInt(rawp, B.getInt64Ty()), elem);
+                                destroy_element_slot(B.CreatePtrToInt(rawp, B.getInt64Ty()), elem);
+                                return out;
                             }
                             Value* idx;
                             {
@@ -1886,7 +2006,9 @@ public:
                             Value* raw = B.CreateCall(
                                 xprt("xprt_vec_remove_at", opaque_ptr(),
                                      {opaque_ptr(), B.getInt64Ty()}), {vptr, idx});
-                            return load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                            Value* out = load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                            destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                            return out;
                         }
                         throw std::runtime_error("Vec has no method '" + method +
                                                  "' in the LLVM backend yet");
@@ -1902,15 +2024,60 @@ public:
                             throw std::runtime_error("Map key type '" + kt +
                                 "' is not supported (keys are int-family, bool, char, or str)");
                         Value* hptr = recv_handle;
-                        auto key_slot = [&](size_t i) { return store_element(gen_expr(*n.children[i]), kt); };
+                        auto key_slot = [&](size_t i) {
+                            return store_element(gen_expr(*n.children[i]), kt,
+                                                 is_fresh_value_expr(*n.children[i]));
+                        };
+                        // Lookup keys are borrowed: no retain/clone
+                        // ownership is transferred to the map, so use
+                        // the raw slot and free a composite key's
+                        // temporary box once the lookup is done.
+                        auto key_slot_raw = [&](size_t i) {
+                            return store_element_raw(gen_expr(*n.children[i]), kt);
+                        };
+                        auto free_raw_key = [&](Value* ks) {
+                            if (is_composite_src(kt))
+                                B.CreateCall(xprt("free", B.getVoidTy(), {opaque_ptr()}),
+                                             {B.CreateIntToPtr(ks, opaque_ptr())});
+                        };
                         if (method == "set") {
                             if (n.children.size() != 3)
                                 throw std::runtime_error("Map.set takes exactly 2 arguments");
                             Value* ks = key_slot(1);
-                            Value* vs = store_element(gen_expr(*n.children[2]), vt);
+                            Value* vs = store_element(gen_expr(*n.children[2]), vt,
+                                                      is_fresh_value_expr(*n.children[2]));
+                            Value* had = B.CreateCall(
+                                xprt("xprt_hmap_has", B.getInt32Ty(),
+                                     {opaque_ptr(), B.getInt64Ty()}), {hptr, ks});
+                            Function* curf = B.GetInsertBlock()->getParent();
+                            BasicBlock* over_bb = BasicBlock::Create(ctx, "map_overwrite", curf);
+                            BasicBlock* set_bb = BasicBlock::Create(ctx, "map_set", curf);
+                            B.CreateCondBr(B.CreateICmpNE(had, B.getInt32(0)), over_bb, set_bb);
+                            B.SetInsertPoint(over_bb);
+                            {
+                                Value* old_vs = B.CreateCall(
+                                    xprt("xprt_hmap_get", B.getInt64Ty(),
+                                         {opaque_ptr(), B.getInt64Ty()}), {hptr, ks});
+                                destroy_element_slot(old_vs, vt);
+                            }
+                            B.CreateBr(set_bb);
+                            B.SetInsertPoint(set_bb);
                             B.CreateCall(xprt("xprt_hmap_set", B.getVoidTy(),
                                               {opaque_ptr(), B.getInt64Ty(), B.getInt64Ty()}),
                                          {hptr, ks, vs});
+                                                        {
+                                // On overwrite the runtime kept the
+                                // original key slot; destroy our
+                                // cloned key now that set has hashed it.
+                                Function* curf2 = B.GetInsertBlock()->getParent();
+                                BasicBlock* key_bb = BasicBlock::Create(ctx, "map_key_destroy", curf2);
+                                BasicBlock* done_bb = BasicBlock::Create(ctx, "map_set_done", curf2);
+                                B.CreateCondBr(B.CreateICmpNE(had, B.getInt32(0)), key_bb, done_bb);
+                                B.SetInsertPoint(key_bb);
+                                destroy_element_slot(ks, kt);
+                                B.CreateBr(done_bb);
+                                B.SetInsertPoint(done_bb);
+                            }
                             return load_element(vs, vt);
                         }
                         if (method == "get") {
@@ -1918,30 +2085,62 @@ public:
                                 throw std::runtime_error("Map.get takes exactly 1 argument");
                             // xprt_hmap_get panics on a missing key —
                             // Map.get's contract on every backend.
+                            Value* ks = key_slot_raw(1);
                             Value* raw = B.CreateCall(
                                 xprt("xprt_hmap_get", B.getInt64Ty(),
-                                     {opaque_ptr(), B.getInt64Ty()}), {hptr, key_slot(1)});
-                            return load_element(raw, vt);
+                                     {opaque_ptr(), B.getInt64Ty()}), {hptr, ks});
+                            Value* out = load_element(raw, vt);
+                            free_raw_key(ks);
+                            return out;
                         }
                         if (method == "get_or") {
                             if (n.children.size() != 3)
                                 throw std::runtime_error("Map.get_or takes exactly 2 arguments");
+                            Value* ks = key_slot_raw(1);
+                            Value* dflt = store_element(gen_expr(*n.children[2]), vt,
+                                                        is_fresh_value_expr(*n.children[2]));
                             Value* raw = B.CreateCall(
                                 xprt("xprt_hmap_get_or", B.getInt64Ty(),
                                      {opaque_ptr(), B.getInt64Ty(), B.getInt64Ty()}),
-                                {hptr, key_slot(1), store_element(gen_expr(*n.children[2]), vt)});
-                            return load_element(raw, vt);
+                                {hptr, ks, dflt});
+                            Value* out = load_element(raw, vt);
+                            // The default clone is only consumed when
+                            // the key is absent; when present it is a
+                            // temporary we still own.
+                            destroy_element_slot(dflt, vt);
+                            free_raw_key(ks);
+                            return out;
                         }
                         if (method == "has") {
+                            Value* ks = key_slot_raw(1);
                             Value* r = B.CreateCall(
                                 xprt("xprt_hmap_has", B.getInt32Ty(),
-                                     {opaque_ptr(), B.getInt64Ty()}), {hptr, key_slot(1)});
+                                     {opaque_ptr(), B.getInt64Ty()}), {hptr, ks});
+                            free_raw_key(ks);
                             return B.CreateICmpNE(r, B.getInt32(0));
                         }
                         if (method == "remove") {
+                            Value* ks = key_slot_raw(1);
+                            Value* had = B.CreateCall(
+                                xprt("xprt_hmap_has", B.getInt32Ty(),
+                                     {opaque_ptr(), B.getInt64Ty()}), {hptr, ks});
+                            Function* curf = B.GetInsertBlock()->getParent();
+                            BasicBlock* del_bb = BasicBlock::Create(ctx, "map_remove_destroy", curf);
+                            BasicBlock* done_bb = BasicBlock::Create(ctx, "map_remove_done", curf);
+                            B.CreateCondBr(B.CreateICmpNE(had, B.getInt32(0)), del_bb, done_bb);
+                            B.SetInsertPoint(del_bb);
+                            {
+                                Value* old_vs = B.CreateCall(
+                                    xprt("xprt_hmap_get", B.getInt64Ty(),
+                                         {opaque_ptr(), B.getInt64Ty()}), {hptr, ks});
+                                destroy_element_slot(old_vs, vt);
+                            }
+                            B.CreateBr(done_bb);
+                            B.SetInsertPoint(done_bb);
                             Value* r = B.CreateCall(
                                 xprt("xprt_hmap_remove", B.getInt32Ty(),
-                                     {opaque_ptr(), B.getInt64Ty()}), {hptr, key_slot(1)});
+                                     {opaque_ptr(), B.getInt64Ty()}), {hptr, ks});
+                            free_raw_key(ks);
                             return B.CreateZExt(r, B.getInt64Ty());
                         }
                         if (method == "len" || method == "size") {
@@ -1949,6 +2148,19 @@ public:
                                 xprt("xprt_hmap_len", B.getInt64Ty(), {opaque_ptr()}), {hptr});
                         }
                         if (method == "clear") {
+                            if (type_needs_destroy(vt)) {
+                                Value* vals = B.CreateCall(
+                                    xprt("xprt_hmap_values", opaque_ptr(), {opaque_ptr()}), {hptr});
+                                Value* len = B.CreateCall(
+                                    xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {vals});
+                                emit_index_loop(len, [&](Value* i) {
+                                    Value* raw = B.CreateCall(
+                                        xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                                        {vals, i});
+                                    destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), vt);
+                                });
+                                B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {vals});
+                            }
                             B.CreateCall(xprt("xprt_hmap_clear", B.getVoidTy(), {opaque_ptr()}), {hptr});
                             return B.getInt64(0);
                         }
@@ -1958,12 +2170,12 @@ public:
                             return B.CreateICmpEQ(len, B.getInt64(0));
                         }
                         if (method == "keys") {
-                            return B.CreateCall(
-                                xprt("xprt_hmap_keys", opaque_ptr(), {opaque_ptr()}), {hptr});
+                            return owned_snapshot(B.CreateCall(
+                                xprt("xprt_hmap_keys", opaque_ptr(), {opaque_ptr()}), {hptr}), kt);
                         }
                         if (method == "values") {
-                            return B.CreateCall(
-                                xprt("xprt_hmap_values", opaque_ptr(), {opaque_ptr()}), {hptr});
+                            return owned_snapshot(B.CreateCall(
+                                xprt("xprt_hmap_values", opaque_ptr(), {opaque_ptr()}), {hptr}), vt);
                         }
                         throw std::runtime_error("Map has no method '" + method +
                                                  "' in the LLVM backend yet");
@@ -1977,25 +2189,56 @@ public:
                             throw std::runtime_error("Set element type '" + se +
                                 "' is not supported (elements are int-family, bool, char, or str)");
                         Value* hptr = recv_handle;
-                        auto elem_slot = [&](size_t i) { return store_element(gen_expr(*n.children[i]), se); };
+                        auto elem_slot = [&](size_t i) {
+                            return store_element(gen_expr(*n.children[i]), se,
+                                                 is_fresh_value_expr(*n.children[i]));
+                        };
+                        auto elem_slot_raw = [&](size_t i) {
+                            return store_element_raw(gen_expr(*n.children[i]), se);
+                        };
+                        auto free_raw_elem = [&](Value* ks) {
+                            if (is_composite_src(se))
+                                B.CreateCall(xprt("free", B.getVoidTy(), {opaque_ptr()}),
+                                             {B.CreateIntToPtr(ks, opaque_ptr())});
+                        };
                         if (method == "add") {
                             if (n.children.size() != 2)
                                 throw std::runtime_error("Set.add takes exactly 1 argument");
+                            Value* es = elem_slot(1);
                             Value* r = B.CreateCall(
                                 xprt("xprt_hset_add", B.getInt32Ty(),
-                                     {opaque_ptr(), B.getInt64Ty()}), {hptr, elem_slot(1)});
+                                     {opaque_ptr(), B.getInt64Ty()}), {hptr, es});
+                            // Duplicate add: the set kept its original
+                            // element; destroy the clone we made.
+                            Function* curf = B.GetInsertBlock()->getParent();
+                            BasicBlock* dup_bb = BasicBlock::Create(ctx, "set_add_dup", curf);
+                            BasicBlock* done_bb = BasicBlock::Create(ctx, "set_add_done", curf);
+                            B.CreateCondBr(B.CreateICmpEQ(r, B.getInt32(0)), dup_bb, done_bb);
+                            B.SetInsertPoint(dup_bb);
+                            destroy_element_slot(es, se);
+                            B.CreateBr(done_bb);
+                            B.SetInsertPoint(done_bb);
                             return B.CreateICmpNE(r, B.getInt32(0));
                         }
                         if (method == "has") {
+                            Value* es = elem_slot_raw(1);
                             Value* r = B.CreateCall(
                                 xprt("xprt_hset_has", B.getInt32Ty(),
-                                     {opaque_ptr(), B.getInt64Ty()}), {hptr, elem_slot(1)});
+                                     {opaque_ptr(), B.getInt64Ty()}), {hptr, es});
+                            free_raw_elem(es);
                             return B.CreateICmpNE(r, B.getInt32(0));
                         }
                         if (method == "remove") {
+                            // The stored element slot cannot be
+                            // retrieved through the runtime API, so a
+                            // removed str/composite element leaks
+                            // (documented limitation); the lookup
+                            // clone itself is borrowed and freed.
+                            Value* es = elem_slot_raw(1);
                             Value* r = B.CreateCall(
                                 xprt("xprt_hset_remove", B.getInt32Ty(),
-                                     {opaque_ptr(), B.getInt64Ty()}), {hptr, elem_slot(1)});
+                                     {opaque_ptr(), B.getInt64Ty()}), {hptr, es});
+                            free_raw_elem(es);
                             return B.CreateZExt(r, B.getInt64Ty());
                         }
                         if (method == "len" || method == "size") {
@@ -2003,6 +2246,19 @@ public:
                                 xprt("xprt_hset_len", B.getInt64Ty(), {opaque_ptr()}), {hptr});
                         }
                         if (method == "clear") {
+                            if (type_needs_destroy(se)) {
+                                Value* elems = B.CreateCall(
+                                    xprt("xprt_hset_to_vec", opaque_ptr(), {opaque_ptr()}), {hptr});
+                                Value* len = B.CreateCall(
+                                    xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {elems});
+                                emit_index_loop(len, [&](Value* i) {
+                                    Value* raw = B.CreateCall(
+                                        xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                                        {elems, i});
+                                    destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), se);
+                                });
+                                B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {elems});
+                            }
                             B.CreateCall(xprt("xprt_hset_clear", B.getVoidTy(), {opaque_ptr()}), {hptr});
                             return B.getInt64(0);
                         }
@@ -2012,8 +2268,8 @@ public:
                             return B.CreateICmpEQ(len, B.getInt64(0));
                         }
                         if (method == "to_vec") {
-                            return B.CreateCall(
-                                xprt("xprt_hset_to_vec", opaque_ptr(), {opaque_ptr()}), {hptr});
+                            return owned_snapshot(B.CreateCall(
+                                xprt("xprt_hset_to_vec", opaque_ptr(), {opaque_ptr()}), {hptr}), se);
                         }
                         throw std::runtime_error("Set has no method '" + method +
                                                  "' in the LLVM backend yet");
@@ -2099,6 +2355,12 @@ public:
                                 margs.push_back(a);
                             }
                             Value* mr = B.CreateCall(mf, margs);
+                            {
+                                std::vector<const ASTNode*> anodes;
+                                for (size_t i = 1; i < n.children.size(); i++)
+                                    anodes.push_back(n.children[i].get());
+                                transfer_own_args(mf, anodes, 1);
+                            }
                             return mf->getReturnType()->isVoidTy() ? (Value*)B.getInt64(0) : mr;
                         }
                     }
@@ -2193,6 +2455,12 @@ public:
                     args.push_back(arg);
                 }
                 Value* call = B.CreateCall(fn, args);
+                {
+                    std::vector<const ASTNode*> anodes;
+                    for (size_t i = 1; i < n.children.size(); i++)
+                        anodes.push_back(n.children[i].get());
+                    transfer_own_args(fn, anodes, 0);
+                }
                 if (fn->getReturnType()->isVoidTy()) return B.getInt64(0);
                 // ... and a returned `const char*` becomes an XPhage str
                 auto shr = extern_shapes.find(fn->getName().str());
@@ -2246,6 +2514,7 @@ public:
                 else if (fn->arg_size() > 0)
                     arg = coerce_value(arg, fn->getFunctionType()->getParamType(0));
                 Value* r = B.CreateCall(fn, {arg});
+                transfer_own_args(fn, {n.children[0].get()}, 0);
                 return fn->getReturnType()->isVoidTy() ? (Value*)B.getInt64(0) : r;
             }
 
@@ -2484,7 +2753,8 @@ public:
                             val = coerce_value(val, ft);
                             {
                                 auto tit = forge_field_types.find(n.value);
-                                if (tit != forge_field_types.end() && i < tit->second.size())
+                                if (tit != forge_field_types.end() && i < tit->second.size() &&
+                                    !is_fresh_value_expr(*child))
                                     val = deep_clone_value(val, tit->second[i]);
                             }
                             B.CreateStore(coerce_value(val, ft), gep);
@@ -2505,7 +2775,8 @@ public:
                             Value* val = coerce_value(gen_expr(*fd->second), st->getElementType(i));
                             {
                                 auto tit = forge_field_types.find(n.value);
-                                if (tit != forge_field_types.end() && i < tit->second.size())
+                                if (tit != forge_field_types.end() && i < tit->second.size() &&
+                                    !is_fresh_value_expr(*fd->second))
                                     val = deep_clone_value(val, tit->second[i]);
                             }
                             B.CreateStore(coerce_value(val, st->getElementType(i)),
@@ -2557,6 +2828,35 @@ public:
             return sgn ? B.CreateSIToFP(v, want) : B.CreateUIToFP(v, want);
         return v;
     }
+    // Integer division/remainder with the language's panic semantics:
+    // by zero -> panic "division by zero"; INT_MIN / -1 -> panic
+    // "division overflow" (never SIGFPE, never poison/0). Matches the
+    // transpiler/XIL helpers and the native backend.
+    Value* checked_idiv(Value* L, Value* R, bool uns, bool rem) {
+        Function* fn = B.GetInsertBlock()->getParent();
+        Type* T = L->getType();
+        auto panic_if = [&](Value* cond, const char* msg) {
+            BasicBlock* panic_bb = BasicBlock::Create(ctx, "div_panic", fn);
+            BasicBlock* ok_bb = BasicBlock::Create(ctx, "div_ok", fn);
+            B.CreateCondBr(cond, panic_bb, ok_bb);
+            B.SetInsertPoint(panic_bb);
+            B.CreateCall(xprt("xprt_panic", B.getVoidTy(), {xpstr_ptr_ty()}),
+                         {make_str_literal(msg)});
+            B.CreateUnreachable();
+            B.SetInsertPoint(ok_bb);
+        };
+        panic_if(B.CreateICmpEQ(R, ConstantInt::get(T, 0)), "division by zero");
+        if (!uns) {
+            unsigned bits = T->getIntegerBitWidth();
+            Value* is_min = B.CreateICmpEQ(
+                L, ConstantInt::get(T, APInt::getSignedMinValue(bits)));
+            Value* is_neg1 = B.CreateICmpEQ(
+                R, ConstantInt::get(T, APInt::getAllOnes(bits)));
+            panic_if(B.CreateAnd(is_min, is_neg1), "division overflow");
+        }
+        if (rem) return uns ? B.CreateURem(L, R) : B.CreateSRem(L, R);
+        return uns ? B.CreateUDiv(L, R) : B.CreateSDiv(L, R);
+    }
     // One binary operator in sized type `ty`: integer arithmetic wraps, shifts
     // mask their count to the width, division/remainder/compare/shift-right
     // choose signed or unsigned by `ty`. nullptr when `op` is not one of them.
@@ -2575,8 +2875,8 @@ public:
         if (op == "+") return fp ? B.CreateFAdd(L, R) : B.CreateAdd(L, R);
         if (op == "-") return fp ? B.CreateFSub(L, R) : B.CreateSub(L, R);
         if (op == "*") return fp ? B.CreateFMul(L, R) : B.CreateMul(L, R);
-        if (op == "/") return fp ? B.CreateFDiv(L, R) : (uns ? B.CreateUDiv(L, R) : B.CreateSDiv(L, R));
-        if (op == "%") return fp ? B.CreateFRem(L, R) : (uns ? B.CreateURem(L, R) : B.CreateSRem(L, R));
+        if (op == "/") return fp ? B.CreateFDiv(L, R) : checked_idiv(L, R, uns, false);
+        if (op == "%") return fp ? B.CreateFRem(L, R) : checked_idiv(L, R, uns, true);
         if (op == "&") return B.CreateAnd(L, R);
         if (op == "|") return B.CreateOr(L, R);
         if (op == "^") return B.CreateXor(L, R);
@@ -2695,12 +2995,10 @@ public:
     // of the pointer — Map keys and Set elements. A composite key can
     // therefore never be compared by pointer identity.
     //
-    // Lifetime: boxes are NEVER individually freed. That is the
-    // runtime's existing process-lifetime allocation policy (no
-    // XpVec/XpStr/container is ever freed by generated code either);
-    // a box overwritten by set/remove_at is orphaned exactly like a
-    // replaced str handle is today. No partial deallocation is
-    // introduced, so there is no double-free / use-after-free risk.
+    // Lifetime (Stage 5): a box is owned by exactly one container
+    // slot and freed by destroy_element_slot when that element is
+    // removed, overwritten, cleared, or the container is destroyed.
+    // Clone paths box fresh copies, so no two containers share a box.
     //
     // Option B seam: store_element / load_element are the ONLY
     // conversion pair the collection dispatch calls. Replacing the
@@ -2731,14 +3029,20 @@ public:
     bool type_needs_deep_clone_rec(const std::string& bt,
                                    std::unordered_set<std::string>& visiting) {
         // Copying a closure shares its environment (shared-box capture
-        // semantics): never clone the env.
-        if (is_fn_src(bt)) return false;
+        // semantics): the "clone" is a refcount retain of the env.
+        // Likewise str is immutable and shared, retained on copy.
+        if (is_fn_src(bt) || bt == "str" || bt == "string") return true;
         if (is_tuple_src(bt)) {
             for (auto& et : tuple_elem_types(bt))
                 if (type_needs_deep_clone_rec(base_type_name(et), visiting)) return true;
             return false;
         }
         if (is_container_src(bt)) return true;
+        // A composite stored in a container lives in a heap box that
+        // exactly one container owns; cloning must box a fresh copy
+        // even when every field is a scalar, or destroying both
+        // containers would free the same box twice.
+        if (is_composite_src(bt)) return true;
         if (!visiting.insert(bt).second) return false;
         bool r = false;
         if (auto fit = forge_field_types.find(bt); fit != forge_field_types.end())
@@ -2849,8 +3153,10 @@ public:
     // a fresh alloca) and a bound variable take the identical path
     // and the pointer itself is never stored — the pointer-identity
     // hole this closes by construction.
-    Value* store_element(Value* v, const std::string& src) {
-        return store_element_raw(deep_clone_value(v, src), src);
+    Value* store_element(Value* v, const std::string& src, bool fresh = false) {
+        // A fresh call/spawn/tuple value already carries its owned
+        // reference; cloning it would orphan the original.
+        return store_element_raw(fresh ? v : deep_clone_value(v, src), src);
     }
     // Inverse of store_element: the slot a container holds -> the
     // element value, as an independent copy (deep_clone_value), so
@@ -2881,7 +3187,17 @@ public:
     // calls to the function being generated.
     Value* deep_clone_value(Value* v, const std::string& src) {
         std::string bt = base_type_name(src);
-        if (is_fn_src(bt)) return v;  // share the environment
+        if (bt == "str" || bt == "string") {
+            if (v->getType()->isPointerTy())
+                B.CreateCall(xprt("xprt_str_retain", B.getVoidTy(), {xpstr_ptr_ty()}), {v});
+            return v;
+        }
+        if (is_fn_src(bt)) {
+            Value* cv = coerce_value(v, closure_ty());
+            B.CreateCall(xprt("xprt_env_retain", B.getVoidTy(), {opaque_ptr()}),
+                         {B.CreateExtractValue(cv, {1})});
+            return cv;
+        }
         if (is_container_src(bt) || (is_composite_src(bt) && type_needs_deep_clone(bt))) {
             if (v->getType()->isPointerTy() && !is_container_src(bt))
                 v = coerce_value(v, xp_type(bt));   // alloca pointer -> struct value
@@ -2920,7 +3236,8 @@ public:
     // deep_clone_value (a call), so this expansion is always finite.
     Value* emit_clone_body(Value* v, const std::string& src) {
         std::string bt = base_type_name(src);
-        if (is_fn_src(bt)) return v;
+        if (is_fn_src(bt) || bt == "str" || bt == "string")
+            return deep_clone_value(v, bt);
         if (is_tuple_src(bt)) {
             auto elems = tuple_elem_types(bt);
             bool any = false;
@@ -2972,6 +3289,9 @@ public:
                                       {opaque_ptr(), B.getInt64Ty(), B.getInt64Ty()}),
                                  {c, ks, store_element_raw(dv, vt)});
                 });
+                // The keys snapshot is a temporary Vec of borrowed
+                // key slots: free its handle/array, never the keys.
+                B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {keys});
             }
             return c;
         }
@@ -2992,6 +3312,7 @@ public:
                 B.CreateCall(xprt("xprt_hset_add", B.getInt32Ty(), {opaque_ptr(), B.getInt64Ty()}),
                              {ns, store_element_raw(ev, se)});
             });
+            B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {elems});
             return ns;
         }
         if (auto fit = forge_field_types.find(bt);
@@ -3054,6 +3375,296 @@ public:
         }
         return v;
     }
+
+    // ── Deterministic destruction (Stage 5) ───────────────────
+    // Mirror of deep_clone_value: destroy_value releases exactly
+    // what a deep clone retained/allocated. Per-type functions for
+    // the same recursion reason as clone functions (Json).
+    bool type_needs_destroy(const std::string& t) {
+        return type_needs_deep_clone(t);
+    }
+    void destroy_value(Value* v, const std::string& src) {
+        std::string bt = base_type_name(src);
+        if (!type_needs_destroy(bt)) return;
+        if (v->getType()->isPointerTy() && !is_container_src(bt) &&
+            bt != "str" && bt != "string")
+            v = coerce_value(v, xp_type(bt));
+        B.CreateCall(destroy_fn_for(bt), {v});
+    }
+    // Destroy a container element in stored-slot form, freeing its
+    // heap box when composite. Only for slots the container being
+    // mutated/destroyed uniquely owns (never clone-body shallow
+    // slots, which still alias the source container's boxes).
+    void destroy_element_slot(Value* slot, const std::string& src) {
+        std::string bt = base_type_name(src);
+        if (!type_needs_destroy(bt)) return;
+        destroy_value(load_element_raw(slot, bt), bt);
+        if (is_composite_src(bt))
+            B.CreateCall(xprt("free", B.getVoidTy(), {opaque_ptr()}),
+                         {B.CreateIntToPtr(slot, opaque_ptr())});
+    }
+    Function* destroy_fn_for(const std::string& src) {
+        std::string bt = base_type_name(src);
+        auto it = destroy_fns_.find(bt);
+        if (it != destroy_fns_.end()) return it->second;
+        Type* ty = xp_type(bt);
+        auto* ft = FunctionType::get(B.getVoidTy(), {ty}, false);
+        Function* fn = Function::Create(ft, Function::InternalLinkage,
+                                        "__xpdestroy_" + sanitize_id(bt), &M);
+        destroy_fns_[bt] = fn;
+        auto saved_ip = B.saveIP();
+        BasicBlock* entry = BasicBlock::Create(ctx, "entry", fn);
+        B.SetInsertPoint(entry);
+        emit_destroy_body(fn->getArg(0), bt);
+        if (!xp_has_terminator(B.GetInsertBlock())) B.CreateRetVoid();
+        std::string err;
+        raw_string_ostream es(err);
+        if (verifyFunction(*fn, &es))
+            errs() << "[xphage llvm] verify error in destroy fn for '" << bt << "': " << err << "\n";
+        B.restoreIP(saved_ip);
+        return fn;
+    }
+    void emit_destroy_body(Value* v, const std::string& src) {
+        std::string bt = base_type_name(src);
+        if (bt == "str" || bt == "string") {
+            B.CreateCall(xprt("xprt_str_release", B.getVoidTy(), {xpstr_ptr_ty()}), {v});
+            return;
+        }
+        if (is_fn_src(bt)) {
+            Value* cv = coerce_value(v, closure_ty());
+            B.CreateCall(xprt("xprt_env_release", B.getVoidTy(), {opaque_ptr()}),
+                         {B.CreateExtractValue(cv, {1})});
+            return;
+        }
+        if (is_tuple_src(bt)) {
+            auto elems = tuple_elem_types(bt);
+            Type* sty = xp_type(bt);
+            Value* tmp = entry_alloca(sty, "tuple_destroy");
+            B.CreateStore(coerce_value(v, sty), tmp);
+            for (size_t i = 0; i < elems.size(); i++) {
+                if (!type_needs_destroy(elems[i])) continue;
+                Value* gep = B.CreateStructGEP(sty, tmp, (unsigned)i);
+                destroy_value(B.CreateLoad(sty->getStructElementType((unsigned)i), gep), elems[i]);
+            }
+            return;
+        }
+        // Container handles may be null (declared, never assigned).
+        auto guard_null = [&](const std::function<void()>& body) {
+            Function* fn = B.GetInsertBlock()->getParent();
+            BasicBlock* live = BasicBlock::Create(ctx, "destroy_live", fn);
+            BasicBlock* done = BasicBlock::Create(ctx, "destroy_done", fn);
+            Value* is_null = B.CreateICmpEQ(v, Constant::getNullValue(opaque_ptr()));
+            B.CreateCondBr(is_null, done, live);
+            B.SetInsertPoint(live);
+            body();
+            if (!xp_has_terminator(B.GetInsertBlock())) B.CreateBr(done);
+            B.SetInsertPoint(done);
+        };
+        if (std::string e = vec_elem_type(bt); !e.empty()) {
+            guard_null([&] {
+                if (type_needs_destroy(e)) {
+                    Value* len = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {v});
+                    emit_index_loop(len, [&](Value* i) {
+                        Value* raw = B.CreateCall(
+                            xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {v, i});
+                        destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), e);
+                    });
+                }
+                B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {v});
+            });
+            return;
+        }
+        if (auto kv = map_kv_type(bt); !kv.first.empty()) {
+            guard_null([&] {
+                if (type_needs_destroy(kv.second)) {
+                    // Values snapshot: borrowed slots, destroyed
+                    // here because the map itself is dying. Keys
+                    // are shared with clones (shallow key slots)
+                    // and are deliberately not destroyed.
+                    Value* vals = B.CreateCall(xprt("xprt_hmap_values", opaque_ptr(), {opaque_ptr()}), {v});
+                    Value* len = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {vals});
+                    const std::string vt = kv.second;
+                    emit_index_loop(len, [&](Value* i) {
+                        Value* raw = B.CreateCall(
+                            xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {vals, i});
+                        destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), vt);
+                    });
+                    B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {vals});
+                }
+                B.CreateCall(xprt("xprt_hmap_free", B.getVoidTy(), {opaque_ptr()}), {v});
+            });
+            return;
+        }
+        if (std::string se = set_elem_type(bt); !se.empty()) {
+            guard_null([&] {
+                if (type_needs_destroy(se)) {
+                    Value* elems = B.CreateCall(xprt("xprt_hset_to_vec", opaque_ptr(), {opaque_ptr()}), {v});
+                    Value* len = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {elems});
+                    emit_index_loop(len, [&](Value* i) {
+                        Value* raw = B.CreateCall(
+                            xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {elems, i});
+                        destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), se);
+                    });
+                    B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {elems});
+                }
+                B.CreateCall(xprt("xprt_hset_free", B.getVoidTy(), {opaque_ptr()}), {v});
+            });
+            return;
+        }
+        if (auto fit = forge_field_types.find(bt);
+            fit != forge_field_types.end() && forge_types.count(bt)) {
+            StructType* sty = forge_types.at(bt);
+            Value* tmp = entry_alloca(sty, "forge_destroy");
+            B.CreateStore(coerce_value(v, sty), tmp);
+            for (size_t i = 0; i < fit->second.size(); i++) {
+                if (!type_needs_destroy(fit->second[i])) continue;
+                Value* gep = B.CreateStructGEP(sty, tmp, (unsigned)i);
+                destroy_value(B.CreateLoad(sty->getElementType(i), gep), fit->second[i]);
+            }
+            return;
+        }
+        {
+            auto dit = enum_decls.find(bt);
+            if (dit != enum_decls.end() && !enum_types.count(bt)) gen_enum(*dit->second);
+            auto eit = enum_types.find(bt);
+            if (eit != enum_types.end()) {
+                const EnumInfo& ei = eit->second;
+                Value* tmp = entry_alloca(ei.type, "enum_destroy");
+                B.CreateStore(coerce_value(v, ei.type), tmp);
+                Value* payload = B.CreateStructGEP(ei.type, tmp, 1);
+                Type* arr_ty = ei.type->getElementType(1);
+                Value* tag = B.CreateLoad(B.getInt32Ty(), B.CreateStructGEP(ei.type, tmp, 0));
+                Function* fn = B.GetInsertBlock()->getParent();
+                BasicBlock* merge = BasicBlock::Create(ctx, "destroy_merge", fn);
+                SwitchInst* sw = B.CreateSwitch(tag, merge, (unsigned)ei.variants.size());
+                for (auto& var : ei.variants) {
+                    bool var_any = false;
+                    for (auto& ft : var.field_types)
+                        if (type_needs_destroy(ft)) { var_any = true; break; }
+                    if (!var_any) continue;
+                    BasicBlock* bb = BasicBlock::Create(ctx, "destroy_var", fn);
+                    sw->addCase(B.getInt32(var.tag), bb);
+                    B.SetInsertPoint(bb);
+                    for (size_t j = 0; j < var.field_types.size(); j++) {
+                        if (!type_needs_destroy(var.field_types[j])) continue;
+                        destroy_value(load_field(payload, arr_ty, var.field_off[j],
+                                                 var.field_types[j]),
+                                      var.field_types[j]);
+                    }
+                    B.CreateBr(merge);
+                }
+                B.SetInsertPoint(merge);
+                return;
+            }
+        }
+    }
+    // Register a slot as owned by the current frame (idempotent by
+    // slot pointer). A newly registered slot is null-initialised so
+    // release-old / function-exit destroy is safe on paths where
+    // the declaration never executed.
+    bool ensure_owned(Value* slot, Type* ty, const std::string& src) {
+        if (!owned_active_ || !slot || !ty) return false;
+        std::string bt = base_type_name(src);
+        if (!type_needs_destroy(bt)) return false;
+        for (auto& o : cur_owned_) if (o.slot == slot) return true;
+        cur_owned_.push_back({slot, ty, bt});
+        // Null-initialise in the ENTRY block, not at the declaration
+        // site: a declaration inside a loop re-executes its store
+        // every iteration, and nulling there would lose the
+        // previous iteration's value before release-old destroys it.
+        if (auto* ai = dyn_cast<AllocaInst>(slot)) {
+            // Immediately after the alloca itself (owned slots are
+            // entry-block allocas, so this runs once at frame entry
+            // and dominates every use).
+            auto saved = B.saveIP();
+            B.SetInsertPoint(ai->getParent(), std::next(ai->getIterator()));
+            B.CreateStore(Constant::getNullValue(ty), slot);
+            B.restoreIP(saved);
+        } else {
+            B.CreateStore(Constant::getNullValue(ty), slot);
+        }
+        return true;
+    }
+    bool is_owned_slot(Value* slot) {
+        for (auto& o : cur_owned_) if (o.slot == slot) return true;
+        return false;
+    }
+    // Destroy the value currently in an owned slot and null it.
+    void release_owned_slot(Value* slot) {
+        for (auto& o : cur_owned_) {
+            if (o.slot != slot) continue;
+            destroy_value(B.CreateLoad(o.ty, o.slot), o.src);
+            B.CreateStore(Constant::getNullValue(o.ty), o.slot);
+            return;
+        }
+    }
+    // Destroy every owned slot (reverse declaration order), before
+    // a return. Slots stay registered; a later path in the same
+    // frame would see nulls, which destroy safely.
+    void emit_owned_releases() {
+        for (int i = (int)cur_owned_.size() - 1; i >= 0; i--) {
+            auto o = cur_owned_[i];
+            destroy_value(B.CreateLoad(o.ty, o.slot), o.src);
+            B.CreateStore(Constant::getNullValue(o.ty), o.slot);
+        }
+    }
+    // An `own` argument transfers ownership to the callee: null the
+    // caller's slot after the call so this frame does not also
+    // destroy the value the callee now owns.
+    void transfer_own_arg(const ASTNode* arg_node, const std::string& param_src) {
+        if (!arg_node || arg_node->kind != NodeKind::Identifier) return;
+        if (param_src.compare(0, 4, "own ") != 0) return;
+        Value* slot = lookup(arg_node->value);
+        if (!slot || !is_owned_slot(slot)) return;
+        for (auto& o : cur_owned_)
+            if (o.slot == slot) B.CreateStore(Constant::getNullValue(o.ty), o.slot);
+    }
+    void transfer_own_args(Function* fn,
+                           const std::vector<const ASTNode*>& arg_nodes,
+                           size_t param_offset = 0) {
+        if (!fn) return;
+        auto it = fn_param_src_.find(fn->getName().str());
+        if (it == fn_param_src_.end()) return;
+        for (size_t i = 0; i < arg_nodes.size(); i++) {
+            size_t pi = i + param_offset;
+            if (pi < it->second.size()) transfer_own_arg(arg_nodes[i], it->second[pi]);
+        }
+    }
+    // True when an initializer expression already yields a fresh /
+    // uniquely-owned value (call result clone, spawn, lambda,
+    // literal), so binding it needs no extra deep clone retain.
+    bool is_fresh_value_expr(const ASTNode& e) {
+        // Call results already carry one owned reference (return
+        // sites clone/retain), spawn/tuple fields are cloned at
+        // construction. A lambda env / string literal starts at
+        // refcount 0, so landing it in an owned slot must retain
+        // via deep_clone_value instead. Runtime intrinsics
+        // (xp_str_slice and friends, extern "C" str returns) also
+        // hand back a refcount-0 XpStr, unlike a user pulse.
+        if (e.kind == NodeKind::SpawnExpr || e.kind == NodeKind::TupleExpr)
+            return true;
+        if (e.kind != NodeKind::CallExpr) return false;
+        if (!e.children.empty() && e.children[0] &&
+            e.children[0]->kind == NodeKind::Identifier) {
+            const std::string& cn = e.children[0]->value;
+            if (cn.compare(0, 7, "xp_str_") == 0 ||
+                cn.compare(0, 5, "xprt_") == 0) return false;
+            auto sh = extern_shapes.find(cn);
+            if (sh != extern_shapes.end() && sh->second.str_ret) return false;
+        }
+        return true;
+    }
+
+    // A runtime snapshot Vec (Map.keys/values, Set.to_vec) holds
+    // BORROWED element slots owned by the source container. Clone
+    // it so the result is a uniquely-owned Vec whose elements are
+    // retained/boxed copies, then free the snapshot handle.
+    Value* owned_snapshot(Value* snap, const std::string& elem_src) {
+        Value* out = deep_clone_value(snap, "Vec<" + elem_src + ">");
+        B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {snap});
+        return out;
+    }
+
     // Type name with ownership qualifiers removed ("mut_ref IoError" ->
     // "IoError"): qualifiers change passing, not layout.
     static std::string base_type_name(const std::string& t) {
@@ -3289,8 +3900,12 @@ public:
         // nested construction (Result.Ok(Option.Some(3))) has finished
         // building its own alloca first.
         std::vector<Value*> vals;
-        for (size_t i = 0; i < args.size(); i++)
-            vals.push_back(deep_clone_value(gen_expr(*args[i]), v->field_types[i]));
+        for (size_t i = 0; i < args.size(); i++) {
+            Value* av = gen_expr(*args[i]);
+            if (!is_fresh_value_expr(*args[i]))
+                av = deep_clone_value(av, v->field_types[i]);
+            vals.push_back(av);
+        }
 
         Value* slot_mem = entry_alloca(e.type, enum_name + "_" + vname);
         // Zero the whole value first so unused payload words are
@@ -3458,10 +4073,15 @@ public:
             Value* ret_payload = B.CreateStructGEP(re.type, rslot, 1);
             Value* err_val = load_field(op_payload, oe.type->getElementType(1),
                                         o_fail->field_off[0], o_fail->field_types[0]);
+            // Clone/retain the error payload: it may live inside an
+            // owned local that the releases below destroy.
+            if (type_needs_deep_clone(o_fail->field_types[0]))
+                err_val = deep_clone_value(err_val, o_fail->field_types[0]);
             store_field(ret_payload, re.type->getElementType(1),
                         r_fail->field_off[0], r_fail->field_types[0], err_val);
         }
         emit_copy_outs();   // a `mut_ref` forge param mutated before `?` must reach the caller
+        emit_owned_releases();
         B.CreateRet(B.CreateLoad(re.type, rslot, "q_ret_val"));
 
         // Success: the payload is the value of the whole `?` expression.
@@ -3714,16 +4334,24 @@ public:
                     init = gen_expr(*n.children[0]);
                 def_var(n.value, alloca, ty);
                 if (needs_src(src)) def_var_src(n.value, src);
-                if (init) {
+                {
                     std::string bt = xphage::fntype::strip_qualifiers(
                         src.empty() ? type_str : src);
+                    if (bt.empty() && ty == xpstr_ptr_ty()) bt = "str";
                     bool aliasing = n.extra.compare(0,4,"ref ")==0 ||
                                     n.extra.compare(0,8,"mut_ref ")==0;
-                    init = coerce_value(init, ty);
-                    if (!aliasing) init = deep_clone_value(init, bt);
-                    B.CreateStore(coerce_value(init, ty), alloca);
-                } else {
-                    B.CreateStore(Constant::getNullValue(ty), alloca);
+                    if (!aliasing) ensure_owned(alloca, ty, bt);
+                    if (init) {
+                        init = coerce_value(init, ty);
+                        bool fresh = !n.children.empty() && n.children[0] &&
+                                     is_fresh_value_expr(*n.children[0]);
+                        if (!aliasing && !fresh) init = deep_clone_value(init, bt);
+                        if (!aliasing) release_owned_slot(alloca);
+                        B.CreateStore(coerce_value(init, ty), alloca);
+                    } else {
+                        release_owned_slot(alloca);
+                        B.CreateStore(Constant::getNullValue(ty), alloca);
+                    }
                 }
                 break;
             }
@@ -3746,6 +4374,8 @@ public:
                         : (Value*)B.getInt64(0);
                     ev = deep_clone_value(coerce_value(ev, ety), et);
                     Value* slot = entry_alloca(ety, bname);
+                    ensure_owned(slot, ety, et);
+                    release_owned_slot(slot);
                     B.CreateStore(coerce_value(ev, ety), slot);
                     def_var(bname, slot, ety);
                     if (needs_src(et)) def_var_src(bname, et);
@@ -3830,8 +4460,11 @@ public:
                     v = B.CreateCall(xprt("xprt_scan_int",B.getInt64Ty(),{}));
                 else if (ty == B.getDoubleTy())
                     v = B.CreateCall(xprt("xprt_scan_float",B.getDoubleTy(),{}));
-                else
+                else {
                     v = B.CreateCall(xprt("xprt_scan_str",xpstr_ptr_ty(),{}));
+                    v = deep_clone_value(v, "str");  // fresh refcount-0 str
+                }
+                release_owned_slot(ptr);
                 B.CreateStore(v, ptr);
                 break;
             }
@@ -3849,6 +4482,7 @@ public:
                     // was a verifier error and the exit status was
                     // whatever garbage the caller read.
                     emit_copy_outs();
+                    emit_owned_releases();
                     Type* rt = fn->getReturnType();
                     if (rt->isVoidTy()) B.CreateRetVoid();
                     else B.CreateRet(Constant::getNullValue(rt));
@@ -3904,11 +4538,28 @@ public:
                     }
                     {
                         auto rit = fn_ret_src_.find(fn->getName().str());
-                        if (rit != fn_ret_src_.end() && !rit->second.empty())
+                        bool fresh = is_fresh_value_expr(*n.children[0]);
+                        // Returning an owned local directly transfers
+                        // it: null the slot so frame-exit releases
+                        // destroy everything except the result.
+                        bool transferred = false;
+                        if (n.children[0]->kind == NodeKind::Identifier) {
+                            Value* slot = lookup(n.children[0]->value);
+                            if (slot && is_owned_slot(slot) &&
+                                !self_forge_.count(n.children[0]->value)) {
+                                for (auto& o : cur_owned_)
+                                    if (o.slot == slot)
+                                        B.CreateStore(Constant::getNullValue(o.ty), o.slot);
+                                transferred = true;
+                            }
+                        }
+                        if (!fresh && !transferred &&
+                            rit != fn_ret_src_.end() && !rit->second.empty())
                             v = deep_clone_value(coerce_value(v, rt), rit->second);
                         v = coerce_value(v, rt);
                     }
                     emit_copy_outs();
+                    emit_owned_releases();
                     B.CreateRet(v);
                 }
                 break;
@@ -3994,9 +4645,17 @@ public:
                 // for a `return` inside the handler body.
                 std::vector<CopyOut> outer_copyouts = std::move(cur_copyouts_);
                 cur_copyouts_.clear();
+                auto outer_owned = cur_owned_;
+                bool outer_owned_active = owned_active_;
+                cur_owned_.clear(); owned_active_ = true;
                 if (!n.children.empty() && n.children[0])
                     gen_block(*n.children[0], hfn);
-                B.CreateRetVoid();
+                if (!xp_has_terminator(B.GetInsertBlock())) {
+                    emit_owned_releases();
+                    B.CreateRetVoid();
+                }
+                cur_owned_ = outer_owned;
+                owned_active_ = outer_owned_active;
                 cur_copyouts_ = std::move(outer_copyouts);
                 pop_scope();
                 scopes = saved_scopes;
@@ -4200,6 +4859,8 @@ public:
             Value* handle = gen_expr(*iter_node);
             handle = deep_clone_value(handle, isrc);
             Value* snap = entry_alloca(opaque_ptr(), "for_snap");
+            ensure_owned(snap, opaque_ptr(), isrc);
+            release_owned_slot(snap);
             B.CreateStore(handle, snap);
             Value* idx_var = entry_alloca(B.getInt64Ty(), "for_idx");
             B.CreateStore(B.getInt64(0), idx_var);
@@ -4222,6 +4883,8 @@ public:
                     xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
                     {B.CreateLoad(opaque_ptr(), snap), i2});
                 Value* ev = load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                ensure_owned(loop_var, ET, elem);
+                release_owned_slot(loop_var);
                 B.CreateStore(coerce_value(ev, ET), loop_var);
             }
             gen_block(*n.children[1], fn);
@@ -4309,6 +4972,8 @@ public:
                                 val = deep_clone_value(coerce_value(val, vty),
                                                        var->field_types[idx]);
                                 Value* home = entry_alloca(vty, bname);
+                                ensure_owned(home, vty, var->field_types[idx]);
+                                release_owned_slot(home);
                                 B.CreateStore(coerce_value(val, vty), home);
                                 def_var(bname, home, vty);
                                 if (needs_src(var->field_types[idx]))
@@ -4354,15 +5019,28 @@ public:
                 // Compare subject against pattern
                 Value* cond;
                 Type*  st = subj->getType();
-                if (st == B.getInt64Ty()) {
+                if (arm->value == "true" || arm->value == "false") {
+                    // Bool pattern (`diverge true -> ...`): the subject
+                    // is i1 (or a wider int holding 0/1).
+                    int64_t pv = arm->value == "true" ? 1 : 0;
+                    cond = st->isIntegerTy()
+                        ? B.CreateICmpEQ(subj, ConstantInt::get(st, (uint64_t)pv))
+                        : B.CreateICmpEQ(B.CreateICmpNE(subj, Constant::getNullValue(st)),
+                                         B.getInt1(pv != 0));
+                } else if (st->isFloatingPointTy()) {
+                    cond = B.CreateFCmpOEQ(subj, ConstantFP::get(st, std::stod(arm->value)));
+                } else if (st == B.getInt64Ty()) {
                     Value* pat = B.getInt64(std::stoll(arm->value));
                     cond = B.CreateICmpEQ(subj, pat);
                 } else if (st == xpstr_ptr_ty()) {
                     Value* pat = make_cstr(arm->value);
                     cond = B.CreateCall(xprt_str_eq_cstr(), {subj, pat});
-                } else {
+                } else if (st->isIntegerTy()) {
                     cond = B.CreateICmpEQ(subj,
-                        ConstantInt::get(st, std::stoll(arm->value)));
+                        ConstantInt::get(st, (uint64_t)std::stoll(arm->value)));
+                } else {
+                    throw std::runtime_error("probe pattern '" + arm->value +
+                        "' cannot be compared with the subject type in the LLVM backend");
                 }
                 B.CreateCondBr(cond, arm_bb, next_bb);
                 B.SetInsertPoint(arm_bb);
@@ -4540,6 +5218,17 @@ public:
                 : m(mm), saved(std::move(mm)) { m.clear(); }
             ~CopyOutGuard() { m = std::move(saved); }
         } copyout_guard(cur_copyouts_);
+        struct OwnedGuard {
+            std::vector<OwnedSlot>& m;
+            bool& active;
+            std::vector<OwnedSlot> saved;
+            bool saved_active;
+            OwnedGuard(std::vector<OwnedSlot>& mm, bool& aa)
+                : m(mm), active(aa), saved(std::move(mm)), saved_active(aa) {
+                m.clear(); active = true;
+            }
+            ~OwnedGuard() { m = std::move(saved); active = saved_active; }
+        } owned_guard(cur_owned_, owned_active_);
         if (!receiver.empty()) {
             for (size_t k = 0; k < params.size(); ) {
                 if (params[k].first == "self") params.erase(params.begin() + k); else k++;
@@ -4695,6 +5384,14 @@ public:
                     incoming = deep_clone_value(&arg, pty);
                 }
             }
+            {
+                const std::string& pty = params[i].second;
+                bool ref_like = pty.compare(0, 4, "ref ") == 0 ||
+                                pty.compare(0, 8, "mut_ref ") == 0;
+                if (!ref_like && pty != SELF_PTR)
+                    ensure_owned(alloca, aty,
+                                 xphage::fntype::strip_qualifiers(pty));
+            }
             B.CreateStore(coerce_value(incoming, aty), alloca);
             def_var(params[i].first, alloca, aty);
             if (needs_src(params[i].second))
@@ -4713,6 +5410,7 @@ public:
         // verifier error in a function returning a value.
         if (!xp_has_terminator(B.GetInsertBlock())) {
             emit_copy_outs();
+            emit_owned_releases();
             if (ret->isVoidTy()) B.CreateRetVoid();
             else B.CreateRet(Constant::getNullValue(ret));
         }
@@ -4973,6 +5671,7 @@ public:
             B.SetInsertPoint(implicit_entry);
             def_fn("main", implicit_main);
             push_scope();
+            owned_active_ = true;
             B.CreateCall(
                 xprt("xprt_args_init", B.getVoidTy(),
                      {B.getInt32Ty(), opaque_ptr()}),
@@ -5321,8 +6020,12 @@ public:
         // Close implicit main
         if (implicit_main) {
             pop_scope();
-            if (!xp_has_terminator(B.GetInsertBlock()))
+            if (!xp_has_terminator(B.GetInsertBlock())) {
+                emit_owned_releases();
                 B.CreateRet(B.getInt32(0));
+            }
+            owned_active_ = false;
+            cur_owned_.clear();
         }
     }
 };
