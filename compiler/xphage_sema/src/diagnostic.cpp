@@ -69,4 +69,241 @@ std::string format_diagnostic(const Diagnostic& d,
     return out.str();
 }
 
+// ── --explain registry ────────────────────────────────────────────
+// One entry per diagnostic code the compiler can emit. The text
+// teaches: what the code means, a minimal wrong shape, and the
+// usual fix. Keep in sync when adding a code — the golden suite
+// checks that every code used in the sema sources has an entry
+// reachable via `xphage --explain XPxxxx`.
+namespace {
+
+struct Explanation { const char* code; const char* title; const char* body; };
+
+const Explanation kExplanations[] = {
+    {"XP1000", "syntax error",
+     "The lexer or parser could not read this part of the program.\n"
+     "The message names what was expected and what was found.\n"
+     "Common shapes: a missing `}` or `)`, a probe arm written\n"
+     "`Pattern => ...` instead of `diverge Pattern -> ...`, or a\n"
+     "keyword used where a name was expected."},
+    {"XP2001", "cannot find value in this scope",
+     "A name is used that was never declared (or is out of scope).\n"
+     "Check the spelling — the compiler suggests a close match when\n"
+     "one exists. If the name comes from the standard library, its\n"
+     "module must be linked first, e.g. ~link \"json\" for Json.\n\n"
+     "    atom counter = 1\n"
+     "    beam countr        // XP2001: did you mean `counter`?"},
+    {"XP2002", "cannot find function in this scope",
+     "A call names a pulse that does not exist in this scope.\n"
+     "Check the spelling, or link the standard library module that\n"
+     "provides it: ~link \"json\" provides json_parse, ~link \"core\"\n"
+     "provides option_unwrap_or, and so on."},
+    {"XP2003", "value is not callable",
+     "Only pulses and closures (type `pulse(...) -> ...`) can be\n"
+     "called. This value has a different type, so `x(...)` cannot\n"
+     "work; call a pulse/closure, or use the value directly."},
+    {"XP2004", "wrong number of arguments",
+     "The call supplies a different number of arguments than the\n"
+     "pulse, method, closure, or enum variant declares. The help\n"
+     "line lists the expected parameter types."},
+    {"XP2010", "duplicate definition",
+     "The same name is defined twice at the top level. Rename one\n"
+     "definition, or remove the duplicate. (A signature-only pulse\n"
+     "in .xh plus its body in .xp0 is also a duplicate: .xh carries\n"
+     "full definitions.)"},
+    {"XP2011", "conflicting declaration",
+     "A declaration conflicts with an earlier one of the same name\n"
+     "(for example a forge and a pulse sharing a name). Rename one."},
+    {"XP2012", "type argument does not satisfy its bound",
+     "A generic type parameter declares a nexus bound (`<T: Ord>`)\n"
+     "and the concrete type used here does not implement it.\n"
+     "Add `impl Ord for YourType { ... }`, or use a type that\n"
+     "already satisfies the bound."},
+    {"XP2013", "generic type argument mismatch",
+     "One type parameter must be one concrete type everywhere in a\n"
+     "call. An earlier argument already fixed it and this argument\n"
+     "disagrees:\n\n"
+     "    ~link \"json\"\n"
+     "    ~link \"core\"\n"
+     "    atom o = json_get(Json.Null, \"x\")   // Option<Json>: T = Json\n"
+     "    beam option_unwrap_or(o, 5)          // XP2013: expected Json, found int\n\n"
+     "Pass a fallback of the fixed type (Json.Null), or change the\n"
+     "earlier argument."},
+    {"XP2014", "nexus used as a type",
+     "A nexus is a compile-time contract, not a value type; there\n"
+     "is no dynamic dispatch through a nexus-typed variable.\n"
+     "Write a generic bound instead: `pulse f<T: Animal>(x: T)`."},
+    {"XP2015", "impl is missing a required method",
+     "`impl Nexus for Type` must provide every nexus method that\n"
+     "has no default body. Add the missing method to the impl."},
+    {"XP2016", "unknown nexus",
+     "A bound or impl names a nexus that was never declared.\n"
+     "Declare it with `nexus Name { ... }` or fix the name."},
+    {"XP2017", "impl method signature does not match the nexus",
+     "A method in an impl has a different arity, parameter type,\n"
+     "return type, or self-ness than the nexus declares. Match the\n"
+     "nexus declaration exactly (with Self = the impl's type)."},
+    {"XP2018", "method is not a member of the nexus",
+     "An `impl Nexus for Type` block may only contain the nexus's\n"
+     "methods. Move extra methods to an inherent `impl Type { ... }`."},
+    {"XP2019", "no such variant, method, or associated function",
+     "The named enum variant, method, or associated function does\n"
+     "not exist on that type. Check the spelling and the type."},
+    {"XP2020", "shadowing a previous declaration (warning)",
+     "A new binding reuses a name already declared in the same\n"
+     "scope. This is allowed, but the earlier binding becomes\n"
+     "unreachable; rename one if that was not intended."},
+    {"XP2030", "cannot assign to an atom",
+     "`atom` bindings do not change after declaration. Use\n"
+     "`shadow` for a value that needs to change:\n\n"
+     "    shadow count = 0\n"
+     "    count = count + 1"},
+    {"XP2040", "`?` outside a pulse",
+     "The `?` operator returns early from the enclosing pulse, so\n"
+     "it needs one. Move the expression into a pulse, or handle\n"
+     "the Result/Option with `probe`."},
+    {"XP2041", "`?` in a pulse that does not return Result/Option",
+     "`?` propagates the failure case as the pulse's own return\n"
+     "value, so the pulse must return a Result- or Option-like\n"
+     "enum. Change the return type, or handle the value with\n"
+     "`probe` / unwrap_or instead."},
+    {"XP2042", "`?` applied to a non-Result/Option value",
+     "`?` only unwraps Result-like (Ok/Err) or Option-like\n"
+     "(Some/None) enums. This value has a different type."},
+    {"XP2043", "`?` shape does not match the return shape",
+     "`?` does not convert between Result and Option. A pulse\n"
+     "returning Result needs `?` on a Result; returning Option\n"
+     "needs `?` on an Option. Convert explicitly first\n"
+     "(option_ok_or / result_to_option in ~link \"core\")."},
+    {"XP2044", "`?` error type does not match the return error type",
+     "The propagated Err payload type differs from the enclosing\n"
+     "pulse's Err type, and `?` does not convert between error\n"
+     "types. Map the error first, or align the two types."},
+    {"XP2045", "`?` inside an f-string interpolation",
+     "Bind the value first, then interpolate it:\n"
+     "`atom v = expr?` and then f\"{v}\"."},
+    {"XP2050", "sized numeric type mismatch",
+     "There is no implicit conversion between sized numeric types\n"
+     "(i8, i32, u64, f32, ...). Convert explicitly with\n"
+     "`cast(x, TargetType)`."},
+    {"XP2051", "literal out of range for its type",
+     "The literal does not fit the sized type it is used as.\n"
+     "Use a wider type or a smaller literal."},
+    {"XP2052", "unary `-` on an unsigned type",
+     "Negating an unsigned value has no meaning. Cast to a signed\n"
+     "type first if the value can be negative."},
+    {"XP2053", "bitwise/shift operator on a float",
+     "Bitwise operators and shifts work on integers. Cast the\n"
+     "float to an integer type first, or use arithmetic."},
+    {"XP2054", "float literal with an integer suffix",
+     "A literal like `1.5i32` mixes a float value with an integer\n"
+     "suffix. Use a float suffix (f32/f64) or an integer literal."},
+    {"XP2055", "operator not defined for char",
+     "`char` is a Unicode scalar value, not a number. Convert\n"
+     "with cast(c, int) if you need arithmetic on the codepoint."},
+    {"XP2056", "invalid cast involving char",
+     "Only integer types cast to/from `char`. Convert through an\n"
+     "integer type in two steps if needed."},
+    {"XP2057", "str has no such method",
+     "The method name is not one of str's builtin methods\n"
+     "(len, byte_at, char_at, slice, ...). For richer string\n"
+     "work, ~link \"string\"."},
+    {"XP2058", "str method called with wrong arity",
+     "A builtin str method was called with the wrong number of\n"
+     "arguments. The message states how many it takes."},
+    {"XP2059", "indexing is only supported on Vec",
+     "`v[i]` works on Vec only. For str use byte_at/char_at/slice;\n"
+     "for Map use .get(key)."},
+    {"XP2060", "closure parameter type cannot be inferred",
+     "A closure parameter needs a type: annotate it\n"
+     "(`|x: int| x * 2`) or give the binding a function type\n"
+     "(`atom f: pulse(int) -> int = |x| x * 2`)."},
+    {"XP2061", "top-level closure with an explicit pulse main",
+     "Top-level statements do not run when `pulse main` exists, so\n"
+     "a top-level closure binding would never be created. Move the\n"
+     "closure inside main, or make it a named pulse."},
+    {"XP2062", "variable from another pulse used here",
+     "Locals live in exactly one pulse. Pass the value in as a\n"
+     "parameter, return it, capture it in a closure created in the\n"
+     "same pulse, or make it a global/flux."},
+    {"XP2063", "closure stored where it cannot live yet",
+     "A closure cannot be stored in a global/const/flux yet.\n"
+     "Bind it with atom/shadow inside a pulse, store it in a forge\n"
+     "field or a Vec, or use a named pulse."},
+    {"XP2064", "closure used where closures cannot go",
+     "Closures have no equality or ordering, so they cannot be\n"
+     "compared, used as Map keys or Set elements, or combined\n"
+     "with arithmetic operators. Call the closure and use the\n"
+     "result instead."},
+    {"XP2065", "mismatched types",
+     "A value's type does not match the type required here\n"
+     "(argument, assignment, initializer, return, or field).\n"
+     "The message names the expected and found types; composite\n"
+     "types must match in full (Vec<str> is not Vec<int>)."},
+    {"XP2066", "closure cannot capture itself",
+     "Captures snapshot values at creation, before the binding\n"
+     "exists, so a closure cannot refer to itself. Use a named\n"
+     "pulse for recursion."},
+    {"XP2067", "closure has no printable/field value",
+     "A closure cannot be beamed, interpolated, or have fields\n"
+     "read. Call it and use the result: `beam f(21)`."},
+    {"XP2068", "generic/extern/async pulse used as a value",
+     "Only a plain concrete pulse can be used as a closure value.\n"
+     "Wrap it: `|x: int| the_pulse(x)` with concrete types."},
+    {"XP2069", "pulse cannot be used as a closure value",
+     "This pulse (builtin, extern, or async) cannot be a closure\n"
+     "value directly. Wrap it in a closure that calls it."},
+    {"XP2070", "declaration inside a pulse",
+     "forge/enum/nexus/impl/pulse declarations live at the top\n"
+     "level (or in a realm, or the .xh logic layer) and are shared\n"
+     "by the whole program — they are not scoped to one pulse.\n"
+     "Move the declaration out; for a local function, bind a\n"
+     "closure instead: `atom f = |x: int| ...`."},
+    {"XP2071", "unknown or missing ~link module",
+     "~link names a standard library module (core, io, math,\n"
+     "string, collections, net, os, crypt, ai, solver, json), a\n"
+     "package, or a file path. This name is one edit away from a\n"
+     "stdlib module, so it is probably a typo; otherwise the\n"
+     "module file could not be found under library/."},
+    {"XP3001", "use of moved value",
+     "Passing a value to an `own` parameter moves ownership to the\n"
+     "callee; the caller no longer owns it:\n\n"
+     "    pulse consume(xs: own Vec<int>) -> int { return xs.len() }\n"
+     "    beam consume(scores)\n"
+     "    beam scores.len()      // XP3001: scores was moved\n\n"
+     "Use `ref Vec<int>` if the callee only reads it, bind a copy\n"
+     "before the call, or assign a fresh value first. Scalars\n"
+     "(int, float, bool, char) copy and never move."},
+    {"XP3002", "double mutable borrow in one call",
+     "The same variable is borrowed twice in one call and at\n"
+     "least one borrow is `mut_ref`/`own`, so the borrows alias:\n"
+     "a write through one is visible through the other mid-call.\n"
+     "Split the call into two steps, or bind a copy for one side.\n"
+     "Two `ref` borrows (shared reads) are fine."},
+    {"XP3003", "mutation through a read-only ref parameter",
+     "`ref T` is a read-only borrow: assigning through it, or\n"
+     "calling a mutating method on it, would change the caller's\n"
+     "value behind a signature that promises not to. Declare the\n"
+     "parameter `mut_ref T` if mutation is intended, or bind a\n"
+     "local copy with `shadow`."},
+};
+
+} // namespace
+
+std::optional<std::string> explain_code(const std::string& code) {
+    for (const auto& e : kExplanations) {
+        if (code == e.code) {
+            return std::string("error[") + e.code + "]: " + e.title + "\n\n" +
+                   e.body + "\n";
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<std::string> explainable_codes() {
+    std::vector<std::string> codes;
+    for (const auto& e : kExplanations) codes.emplace_back(e.code);
+    return codes;
+}
+
 } // namespace xphage::diag
