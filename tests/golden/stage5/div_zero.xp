@@ -1,0 +1,4 @@
+pulse main() {
+    shadow z = 0
+    beam 10 / z
+}
