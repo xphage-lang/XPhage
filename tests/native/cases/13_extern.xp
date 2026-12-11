@@ -1,0 +1,6 @@
+extern "C" pulse puts(s: str) -> i32
+extern "C" pulse labs(x: int) -> int
+pulse main() {
+    puts("via extern puts")
+    beam labs(-42)
+}
