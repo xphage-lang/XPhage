@@ -16,6 +16,7 @@
 #include "../../xphage_generics/include/monomorphize.hpp"
 #include "../../xphage_codegen_transpiler/include/codegen_transpiler.hpp"
 #include "../../xphage_codegen_llvm/include/codegen_llvm.hpp"
+#include "../../xphage_codegen_xil_native/include/codegen_xil_native.hpp"
 
 #include <fstream>
 #include <sstream>
@@ -312,6 +313,60 @@ static bool try_llvm_backend(const Program& prog, const CompileConfig& cfg,
     return finish(true);
 }
 
+
+// ── XIL native backend path (v0.1.1) ─────────────────────────
+// IR -> x86_64 ELF object directly (no LLVM, no C++ emission),
+// linked with xprt/libxprt.a + libc/libm via the system linker
+// driver. Unsupported constructs are hard errors from codegen —
+// this path never falls back to another backend.
+static bool try_xil_native_backend(const xphage::ir::IRModule& ir_mod,
+                                   const CompileConfig& cfg,
+                                   CompileResult& res,
+                                   std::chrono::steady_clock::time_point t0) {
+    if (cfg.backend != Backend::XilNative) return false;
+    auto finish = [&](bool success) {
+        auto t1 = std::chrono::steady_clock::now();
+        res.elapsed_ms = std::chrono::duration<double,std::milli>(t1-t0).count();
+        res.success = success;
+        return true;
+    };
+    if (!cfg.target_triple.empty() &&
+        cfg.target_triple.find("x86_64") == std::string::npos) {
+        res.errors.push_back("xil-native: target '" + cfg.target_triple +
+            "' is not supported (x86_64 ELF only today); use --backend=llvm for other targets");
+        return finish(false);
+    }
+    std::string obj_path = cfg.output_path + ".o";
+    xphage::codegen_xil_native::NativeConfig ncfg;
+    ncfg.verbose = cfg.verbose;
+    auto nr = xphage::codegen_xil_native::compile_ir(ir_mod, obj_path, ncfg);
+    if (!nr.success) {
+        res.errors.push_back(nr.error);
+        return finish(false);
+    }
+    if (cfg.emit == EmitKind::Object) {
+        res.output_path = obj_path;
+        return finish(true);
+    }
+    std::string xprt_lib = find_xprt_lib();
+    if (xprt_lib.empty()) {
+        res.errors.push_back("xil-native: cannot find xprt runtime archive "
+            "(xprt/libxprt.a under $XPHAGE_HOME, the install tree, or ./) — "
+            "run `make xprt` in a source checkout");
+        return finish(false);
+    }
+    std::string cc = "cc \"" + obj_path + "\" \"" + xprt_lib + "\" -o \"" +
+                     cfg.output_path + "\" -lm -lpthread";
+    for (auto& lib : cfg.link_libs) cc += " " + lib;
+    if (cfg.verbose) std::cout << "[link] " << cc << "\n";
+    if (std::system(cc.c_str()) != 0) {
+        res.errors.push_back("xil-native: link failed. Object: " + obj_path);
+        return finish(false);
+    }
+    res.output_path = cfg.output_path;
+    return finish(true);
+}
+
 // Forward declaration — full definition (and the module-resolution
 // rationale) lives further down, near parse_file(). compile() needs
 // it before that point in the file.
@@ -453,6 +508,7 @@ CompileResult compile(const CompileConfig& cfg) {
 
     // 6. Code generation
     if (try_llvm_backend(ast, cfg, res, t0)) return res;
+    if (try_xil_native_backend(ir_mod, cfg, res, t0)) return res;
 
     std::string target = cfg.target_triple.empty() ? detect_target() : cfg.target_triple;
     if (cfg.verbose) std::cout << "[codegen] target: " << target << "\n";
@@ -1063,6 +1119,7 @@ CompileResult compile_xp(const CompileConfig& cfg) {
     }
 
     if (try_llvm_backend(merged, cfg, res, t0)) return res;
+    if (try_xil_native_backend(ir_mod, cfg, res, t0)) return res;
 
     // ── XIL backend path (multi-file / Tri-Modular merge) ──────
     // Mirrors the Backend::XIL branch in compile_xp() above, reusing
@@ -1235,7 +1292,7 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
     // the golden test suite. ir_mod is computed lazily here (rather
     // than always, like compile_xp() does) since most callers use
     // the default AST-based transpiler and don't need it.
-    if (base_cfg.backend == Backend::XIL) {
+    if (base_cfg.backend == Backend::XIL || base_cfg.backend == Backend::XilNative) {
         std::string mod_name = base_cfg.output_path.substr(
             base_cfg.output_path.find_last_of("/\\") + 1);
         auto ir_mod = xphage::middle::lower_to_ir(merged, mod_name);
@@ -1249,6 +1306,8 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
             res.elapsed_ms = std::chrono::duration<double,std::milli>(t1-t0).count();
             return res;
         }
+
+        if (try_xil_native_backend(ir_mod, base_cfg, res, t0)) return res;
 
         auto trx = xphage::codegen_transpiler::transpile_ir(ir_mod, cpp_out, tcfg);
         if (!trx.success) { res.errors.push_back("XIL transpiler: " + trx.error); return res; }
