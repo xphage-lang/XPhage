@@ -160,6 +160,8 @@ check_eq "nested generics Box<Box<int>>"      "$(run "$DIR/generics/nested_box.x
 # ref = const&, mut_ref = &. Collection method dispatch must work on params.
 check_eq "Vec param by value = copy"          "$(run "$DIR/generics/vec_by_value.xp")"         "n=0"
 check_eq "Vec param mut_ref mutates caller"   "$(run "$DIR/generics/vec_by_ref.xp")"           "n=2"
+check_eq "generic unwrap instantiates for an enum type (variant-construction fallback)" "$(run "$DIR/generics/enum_unwrap_or.xp")" "red
+red2"
 
 section "Enums: Option<T> / Result<T,E> as ordinary generic enums"
 # Option and Result are plain user-declared generic enums (no compiler
@@ -524,6 +526,13 @@ check_eq "ref/mut_ref forge params alias the caller (splitmix64, early return)" 
 check_eq "probe on stdlib call results directly (option_some, stat_variance)" "$(run "$DIR/stdlib/probe_call_result_stdlib.xp")" "some 42
 var 1.25
 none"
+check_eq "bare return: void/value/main defaults, statement after it unreachable" "$(run "$DIR/control/bare_return.xp")" "early
+0
+
+0
+done"
+check_eq "pulse main() -> int returns a value with no backend diagnostic noise" "$(run "$DIR/control/main_return_int.xp")" "main-int"
+check_eq "probe arm written Pattern => body is a hard error suggesting diverge/->" "$(run "$DIR/control/probe_fat_arrow.xp" | sed 's/\x1b\[[0-9;]*m//g' | grep -o "probe arms are written" | head -1)" "probe arms are written"
 
 section "stdlib: string (written in XPhage; expected output computed by a Python oracle)"
 check_file "string: size, shape, search  (57 checks)"                "$DIR/stdlib/string_search.xp"    "$DIR/stdlib/string_search.expected"
@@ -539,6 +548,16 @@ check_eq "str_char_at out of range panics"             "$(run_stderr "$DIR/stdli
 
 section "stdlib: math (written in XPhage, libm via extern \"C\"; expected output computed by a Python oracle)"
 check_file "math: libm + float helpers + interpolation (92 checks)"  "$DIR/stdlib/math_libm.xp"  "$DIR/stdlib/math_libm.expected"
+check_eq "math: abs keeps its XPhage-level name and values" "$(run "$DIR/stdlib/math_abs_name.xp")" "2.5
+3.25
+0"
+# The generated C++ symbol must be xp_abs, never a global
+# `double abs(double)` (macOS libc++ std::abs noexcept collision).
+# Both C++ emitters: transpiler via --emit=cpp, XIL via a build.
+ABS_CPP=$( cd "$XPHAGE_HOME" && "$XPHAGE" --emit=cpp "$DIR/stdlib/math_abs_name.xp" >/dev/null 2>&1; echo "$(grep -c 'double xp_abs(double' a.out_gen.cpp) $(grep -c 'double abs(double' a.out_gen.cpp)" )
+check_eq "math: transpiler emits xp_abs, no global double abs(double)" "$ABS_CPP" "2 0"
+ABS_XIL=$( cd "$XPHAGE_HOME" && "$XPHAGE" --backend=xil build "$DIR/stdlib/math_abs_name.xp" >/dev/null 2>&1; echo "$(grep -c 'double xp_abs(double' a.out_xil_gen.cpp) $(grep -c 'double abs(double' a.out_xil_gen.cpp)" )
+check_eq "math: XIL emits xp_abs, no global double abs(double)" "$ABS_XIL" "2 0"
 check_file "math: integer helpers + bit operations (59 checks)"     "$DIR/stdlib/math_int.xp"   "$DIR/stdlib/math_int.expected"
 check_file "math: Vec<float> statistics, Option on empty (40)"       "$DIR/stdlib/math_stats.xp" "$DIR/stdlib/math_stats.expected"
 check_file "math: explicit-state splitmix64 Rng (37 checks)"         "$DIR/stdlib/math_rng.xp"   "$DIR/stdlib/math_rng.expected"
@@ -582,6 +601,10 @@ check_file "json: parse/stringify/round-trip corpus (Python json oracle, 38 docs
 check_file "json: accessors/builders/equality/number formatting (54 checks)" "$DIR/stdlib/json_access.xp" "$DIR/stdlib/json_access.expected"
 check_file "json: error corpus — position + message per invalid document (31 cases)" "$DIR/stdlib/json_errors.xp" "$DIR/stdlib/json_errors.expected"
 check_file "json: direct Vec<Json>/Map<str, Json> construction + navigation (natural representation)" "$DIR/stdlib/json_direct.xp" "$DIR/stdlib/json_direct.expected"
+check_eq "json: option_unwrap_or/result_unwrap_or instantiate for Json (Json.Null/Json.Num fallback)" "$(run "$DIR/stdlib/json_unwrap_or.xp")" "null
+{\"x\":42}
+42
+9"
 check_eq "Map.get on a missing key: stdout stops at the panic" "$(run_stdout "$DIR/stdlib/collections_missing_key.xp")" "before"
 check_eq "Map.get on a missing key: panic message on stderr"   "$(run_stderr "$DIR/stdlib/collections_missing_key.xp")" "panic: Map.get: key not present"
 check_eq "Vec.get(len): stdout stops at the panic"            "$(run_stdout "$DIR/stdlib/vec_panic_get_len.xp")" "before"
