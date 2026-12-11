@@ -1,0 +1,14 @@
+pulse twice(x: int) -> int { return x * 2 }
+pulse main() {
+    shadow a = 40
+    shadow b = a + 2
+    shadow c = twice(b)
+    shadow d = 1.5
+    shadow e = d * 2.0
+    shadow f = "inferred"
+    shadow g = b > 10
+    beam c
+    beam e
+    beam f
+    beam g
+}
