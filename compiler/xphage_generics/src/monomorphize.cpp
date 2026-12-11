@@ -146,8 +146,18 @@ static bool is_numeric_name(const std::string& t) {
 // (`option_some(x)`) already did through the call sites' own
 // identifier fallback — without it, the same variable inferred in
 // one shape and silently left the call unspecialized in the other.
+// `enums`, when given, is the set of NON-generic enum type names:
+// an enum-variant construction (`Json.Null`, `Json.Num(1.0)`,
+// `Color.Green`) has that enum as its type. Without this,
+// `option_unwrap_or(o, Json.Null)` could not infer T from the
+// fallback argument and the generic call was left unspecialized on
+// every backend, even though T=Json was already determined by `o`
+// — generic unwrap simply did not work for Json (or any enum).
+// A generic enum's variant (`Option.None`) is deliberately not in
+// the set: its type arguments cannot be read off the construction.
 std::string infer_arg_type(const ASTNodePtr& arg,
-                           const std::unordered_map<std::string, std::string>* vars = nullptr) {
+                           const std::unordered_map<std::string, std::string>* vars = nullptr,
+                           const std::unordered_set<std::string>* enums = nullptr) {
     if (!arg) return "";
     switch (arg->kind) {
         case NodeKind::Identifier: {
@@ -166,6 +176,17 @@ std::string infer_arg_type(const ASTNodePtr& arg,
         case NodeKind::StringLit:
         case NodeKind::FStringLit: return "str";
         case NodeKind::SpawnExpr: return arg->value;
+        // Enum-variant construction without payload: `Json.Null`.
+        // The left side names the enum type itself (not a variable),
+        // which is exactly how the backends recognise it too.
+        case NodeKind::MemberExpr: {
+            if (enums && !arg->children.empty() && arg->children[0] &&
+                arg->children[0]->kind == NodeKind::Identifier &&
+                enums->count(arg->children[0]->value) &&
+                !(vars && vars->count(arg->children[0]->value)))
+                return arg->children[0]->value;
+            return "";
+        }
         // `-1`, `-x`: a unary sign keeps its operand's numeric type, and
         // `!b` is a bool. Without this `option_unwrap_or(o, -1)` could not
         // infer T from the (very ordinary) negative literal and the generic
@@ -174,7 +195,7 @@ std::string infer_arg_type(const ASTNodePtr& arg,
             if (arg->children.empty()) return "";
             if (arg->value == "!" || arg->value == "not") return "bool";
             if (arg->value == "-" || arg->value == "+") {
-                std::string t = infer_arg_type(arg->children[0], vars);
+                std::string t = infer_arg_type(arg->children[0], vars, enums);
                 return is_numeric_name(t) ? t : std::string();
             }
             return "";
@@ -186,8 +207,8 @@ std::string infer_arg_type(const ASTNodePtr& arg,
                 op == "&&" || op == "||" || op == "and" || op == "or") return "bool";
             if (arg->children.size() < 2) return "";
             if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
-                std::string l = infer_arg_type(arg->children[0], vars);
-                std::string r = infer_arg_type(arg->children[1], vars);
+                std::string l = infer_arg_type(arg->children[0], vars, enums);
+                std::string r = infer_arg_type(arg->children[1], vars, enums);
                 if (l.empty() || r.empty()) return "";
                 if (l == r && (is_numeric_name(l) || (l == "str" && op == "+"))) return l;
                 if ((l == "int" && r == "float") || (l == "float" && r == "int")) return "float";
@@ -205,8 +226,13 @@ std::string infer_arg_type(const ASTNodePtr& arg,
                 arg->children[0]->kind != NodeKind::MemberExpr ||
                 arg->children[0]->children.empty() || !arg->children[0]->children[0])
                 return "";
+            // Enum-variant construction with payload: `Json.Num(1.0)`.
+            if (enums && arg->children[0]->children[0]->kind == NodeKind::Identifier &&
+                enums->count(arg->children[0]->children[0]->value) &&
+                !(vars && vars->count(arg->children[0]->children[0]->value)))
+                return arg->children[0]->children[0]->value;
             const std::string& method = arg->children[0]->value;
-            std::string rt = infer_arg_type(arg->children[0]->children[0], vars);
+            std::string rt = infer_arg_type(arg->children[0]->children[0], vars, enums);
             for (;;) {
                 if (rt.compare(0, 4, "own ") == 0)          rt = rt.substr(4);
                 else if (rt.compare(0, 4, "ref ") == 0)     rt = rt.substr(4);
@@ -305,6 +331,10 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
     // exactly the common case for a program that only ever spawns a
     // Vec<T>.
     bool has_builtin_collections = false;
+    // Non-generic enum type names (Json, Color, Ordering, ...), for
+    // infer_arg_type's variant-construction case. Generic enums are
+    // excluded: `Option.None` alone determines no type argument.
+    std::unordered_set<std::string> enum_names;
     auto looks_like_builtin_collection = [](const std::string& s) {
         return s.compare(0, 4, "Vec<") == 0 ||
                s.compare(0, 4, "Map<") == 0 ||
@@ -325,6 +355,9 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
             std::vector<std::string> params;
             for (auto& c : n->children) {
                 if (c && c->kind == NodeKind::TypeParamDecl) params.push_back(c->value);
+            }
+            if (n->kind == NodeKind::EnumDecl && params.empty() && !n->value.empty()) {
+                enum_names.insert(n->value);
             }
             if (!params.empty() && !n->value.empty()) {
                 generics[n->value] = GenericDecl{n, std::move(params)};
@@ -683,6 +716,35 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
     // the C++ emitters fell back to comparing the subject against the
     // STRING "Option.Some" (transpiler) or lowering the pattern as an
     // operand expression (XIL) — both compile errors in generated code.
+    // True when every type parameter a parameter type mentions is
+    // already bound in `subst`. An argument whose concrete type this
+    // pass cannot infer then carries no information the
+    // specialization still needs, so it must not veto it:
+    // `option_unwrap_or(o, fallback_expr)` with T already fixed by
+    // `o` used to stay unspecialized (and fail in every backend)
+    // whenever the fallback's type was not inferable, however
+    // well-determined T already was. A KNOWN but conflicting type
+    // still vetoes via unify_type, exactly as before.
+    auto mentioned_params_all_bound = [](
+            const std::string& ptype,
+            const std::vector<std::string>& param_names,
+            const std::unordered_map<std::string, std::string>& subst) {
+        for (auto& pn : param_names) {
+            size_t pos = ptype.find(pn);
+            while (pos != std::string::npos) {
+                bool left_ok  = (pos == 0) || !std::isalnum(static_cast<unsigned char>(ptype[pos - 1]));
+                size_t end = pos + pn.size();
+                bool right_ok = (end >= ptype.size()) || !std::isalnum(static_cast<unsigned char>(ptype[end]));
+                if (left_ok && right_ok) {
+                    if (!subst.count(pn)) return false;
+                    break;
+                }
+                pos = ptype.find(pn, pos + 1);
+            }
+        }
+        return true;
+    };
+
     std::function<std::string(const ASTNode&, bool)> subject_type_of;
     subject_type_of = [&](const ASTNode& subj, bool after_walk) -> std::string {
         if (subj.kind == NodeKind::Identifier) {
@@ -756,14 +818,17 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
             }
             if (!mentions_param) continue;
             const ASTNodePtr& arg = subj.children[i + 1];
-            std::string concrete = infer_arg_type(arg, &var_types);
+            std::string concrete = infer_arg_type(arg, &var_types, &enum_names);
             if (concrete.empty() && arg && arg->kind == NodeKind::Identifier) {
                 auto vit = var_types.find(arg->value);
                 if (vit != var_types.end()) concrete = vit->second;
             }
             if (concrete.empty() && arg && arg->kind == NodeKind::CallExpr)
                 concrete = subject_type_of(*arg, false);
-            if (concrete.empty()) { all_resolved = false; break; }
+            if (concrete.empty()) {
+                if (mentioned_params_all_bound(ptype, gd.param_names, subst)) continue;
+                all_resolved = false; break;
+            }
             if (!unify_type(ptype, concrete, gd.param_names, subst)) all_resolved = false;
         }
         if (!all_resolved || subst.size() != gd.param_names.size()) return "";
@@ -1032,7 +1097,7 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
             // generic pulse (`describe(d)` with `describe<T: Animal>`)
             // left T uninferrable and the call silently unspecialized.
             if (vtype.empty() && !n->children.empty() && n->children[0])
-                vtype = infer_arg_type(n->children[0], &var_types);
+                vtype = infer_arg_type(n->children[0], &var_types, &enum_names);
             if (!vtype.empty()) var_types[n->value] = vtype;
         }
 
@@ -1193,7 +1258,7 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
                     // expression inference first; for a plain
                     // identifier (previously never inferable) fall
                     // back to the variable's tracked declared type.
-                    std::string concrete = infer_arg_type(n->children[i + 1], &var_types);
+                    std::string concrete = infer_arg_type(n->children[i + 1], &var_types, &enum_names);
                     if (concrete.empty() && n->children[i + 1] &&
                         n->children[i + 1]->kind == NodeKind::Identifier) {
                         auto vit = var_types.find(n->children[i + 1]->value);
@@ -1219,7 +1284,14 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
                                 concrete = instantiate_generic_type(frt->second);
                         }
                     }
-                    if (concrete.empty()) { all_resolved = false; break; }
+                    if (concrete.empty()) {
+                        // No inferable type, but nothing left for
+                        // this argument to determine (see
+                        // mentioned_params_all_bound): specialize
+                        // on what the other arguments fixed.
+                        if (mentioned_params_all_bound(ptype, gd.param_names, subst)) continue;
+                        all_resolved = false; break;
+                    }
                     if (!unify_type(ptype, concrete, gd.param_names, subst)) {
                         all_resolved = false; break;
                     }
