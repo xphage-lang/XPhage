@@ -5,6 +5,7 @@
 // ============================================================
 #include "../include/ir_lower.hpp"
 #include <xphage/enum_shape.hpp>
+#include <xphage/fn_type.hpp>
 #include "xphage/version.hpp"
 #include "../../xphage_lexer/include/lexer.hpp"
 #include "../../xphage_parse/include/parser.hpp"
@@ -25,8 +26,21 @@ static IRType map_type(const std::string& xp) {
     if (xp == "bool")                        return IRType::Bool;
     if (xp == "str"   || xp == "string")    return IRType::String;
     if (xp == "void")                        return IRType::Void;
+    // A closure type `pulse(int) -> int` (Stage 4): IRType::Func,
+    // with the full type string preserved in type_name wherever
+    // the value travels (param/field/payload/return), exactly the
+    // way IRType::Struct preserves a forge name.
+    if (fntype::is_fn_type(xp))              return IRType::Func;
     if (!xp.empty())                         return IRType::Struct;
     return IRType::Auto;
+}
+
+// The concrete type string to preserve alongside an IRType: the
+// forge/enum/collection name for Struct, the full
+// `pulse(...) -> ...` for Func, nothing for scalars (their IRType
+// already says everything).
+static std::string preserved_type_name(IRType t, const std::string& xp) {
+    return (t == IRType::Struct || t == IRType::Func) ? xp : std::string();
 }
 
 // ── IR Builder (SSA register allocator) ──────────────────────
@@ -143,6 +157,78 @@ public:
     // loop") and no early exit from a loop could be written on this backend.
     std::vector<std::pair<std::string, std::string>> loop_stack;
 
+    // Closures (Stage 4): lifted-lambda counter, named-pulse wrapper
+    // cache ("name|fn_type" -> wrapper function name), and whether
+    // `self` in the function currently being lowered is the XIL
+    // method receiver POINTER (true inside an impl method) rather
+    // than a captured forge VALUE (inside a lifted closure that
+    // captured self). Capturing self must snapshot *self in the
+    // first case and the env slot in the second.
+    int closure_counter = 0;
+    int local_counter = 0;
+    bool self_is_ptr = false;
+    std::unordered_map<std::string, std::string> pulse_value_wrappers;
+
+    // Lexical scopes for local declarations. XIL registers are flat
+    // hoisted C++ locals, so two source locals with the same name in
+    // nested blocks (or a local shadowing a parameter/capture) must
+    // NOT share one register: every declaration gets a unique IR
+    // name (`x__v3`), references resolve through binding_aliases,
+    // and leaving a block restores the outer binding/type. Without
+    // this, `{ atom x = 2 }` overwrote the outer x on this backend
+    // while the transpiler/LLVM kept them apart.
+    struct ScopeFrame {
+        struct Saved { std::string name; bool had_alias; std::string prev_alias;
+                       bool had_type; std::string prev_type; };
+        std::vector<Saved> saved;
+    };
+    std::vector<ScopeFrame> scope_frames;
+
+    bool ir_name_in_use(const std::string& nm) const {
+        if (cur_fn) for (auto& prm : cur_fn->params) if (prm.name == nm) return true;
+        for (auto& kv : binding_aliases) if (kv.second == nm) return true;
+        return var_types.count(nm) > 0;
+    }
+    // Declare a source local: unique IR name + scoped alias/type.
+    std::string declare_local(const std::string& name, const std::string& type) {
+        std::string base = (!name.empty() && name[0] == '$')
+                               ? "_xp" + name.substr(1) : name;
+        std::string uniq;
+        do { uniq = base + "__v" + std::to_string(local_counter++); }
+        while (ir_name_in_use(uniq));
+        if (!scope_frames.empty()) {
+            auto& frame = scope_frames.back();
+            bool recorded = false;
+            for (auto& sv : frame.saved) if (sv.name == name) recorded = true;
+            if (!recorded) {
+                ScopeFrame::Saved sv; sv.name = name;
+                auto ai = binding_aliases.find(name);
+                sv.had_alias = ai != binding_aliases.end();
+                if (sv.had_alias) sv.prev_alias = ai->second;
+                auto ti = var_types.find(name);
+                sv.had_type = ti != var_types.end();
+                if (sv.had_type) sv.prev_type = ti->second;
+                frame.saved.push_back(std::move(sv));
+            }
+        }
+        binding_aliases[name] = uniq;
+        if (!type.empty()) var_types[name] = type;
+        else var_types.erase(name);
+        return uniq;
+    }
+    void push_scope() { scope_frames.emplace_back(); }
+    void pop_scope() {
+        if (scope_frames.empty()) return;
+        ScopeFrame frame = std::move(scope_frames.back());
+        scope_frames.pop_back();
+        for (auto it = frame.saved.rbegin(); it != frame.saved.rend(); ++it) {
+            if (it->had_alias) binding_aliases[it->name] = it->prev_alias;
+            else binding_aliases.erase(it->name);
+            if (it->had_type) var_types[it->name] = it->prev_type;
+            else var_types.erase(it->name);
+        }
+    }
+
     explicit IRBuilder(const std::string& name) {
         mod.name = name;
         // cur_fn/cur_blk (and, since the AbsorbStmt fix, saved/
@@ -197,42 +283,190 @@ public:
 static std::string lower_expr(const ASTNode& n, IRBuilder& b);
 
 // Best-effort resolution of an arbitrary expression node's XPhage-
-// level type string (e.g. "Vec<int>", "Counter", "Bag") — used to
-// resolve a CallExpr's receiver type for method dispatch (both the
-// Vec/Map/Set builtin-collection case and the real impl-method case),
-// without needing to actually lower the expression first. Handles:
-//   - Identifier: looks up b.var_types (a local/parameter).
-//   - SpawnExpr: its own .value IS the type (e.g. `spawn Vec<int>
-//     {}`.value == "Vec<int>").
-//   - MemberExpr (obj.field): resolves obj's type recursively, then
-//     looks up "ObjType::field" in b.known_struct_fields. This is
-//     what makes a chain like `b.items.push(x)` resolvable: `b`'s
-//     type comes from var_types (Identifier case), then
-//     known_struct_fields["Bag::items"] gives "Vec<int>".
-// Returns "" when the type can't be determined (e.g. the receiver is
-// itself a call result, or an unrecognized field) — callers must
-// treat that as "unknown, fall through to generic handling" rather
-// than guessing.
+// level type string (e.g. "Vec<int>", "Counter", "pulse(int) -> int")
+// — used to resolve a CallExpr's receiver/callee type for method
+// dispatch and closure calls, without lowering the expression first.
+// Returns "" when the type can't be determined; callers must treat
+// that as "unknown, fall through to generic handling" rather than
+// guessing. (Sema has already type-checked the program; this is
+// only about picking the right lowering shape.)
 static std::string resolve_expr_type(const ASTNode& n, IRBuilder& b) {
-    if (n.kind == NodeKind::Identifier) {
-        auto vit = b.var_types.find(n.value);
-        return vit != b.var_types.end() ? vit->second : std::string();
+    switch (n.kind) {
+        case NodeKind::IntLit:    return "int";
+        case NodeKind::FloatLit:  return "float";
+        case NodeKind::BoolLit:   return "bool";
+        case NodeKind::CharLit:   return "char";
+        case NodeKind::StringLit:
+        case NodeKind::FStringLit: return "str";
+        case NodeKind::LambdaExpr: {
+            auto it = n.attrs.find("fn_type");
+            return it != n.attrs.end() ? it->second : std::string();
+        }
+        case NodeKind::Identifier: {
+            auto pv = n.attrs.find("pulse_value");
+            if (pv != n.attrs.end()) return pv->second;
+            auto vit = b.var_types.find(n.value);
+            return vit != b.var_types.end() ? vit->second : std::string();
+        }
+        case NodeKind::PathExpr: {
+            auto pv = n.attrs.find("pulse_value");
+            return pv != n.attrs.end() ? pv->second : std::string();
+        }
+        case NodeKind::SpawnExpr:
+            return n.value;
+        case NodeKind::CastExpr:
+            return fntype::strip_qualifiers(n.extra);
+        case NodeKind::MemberExpr: {
+            if (n.children.empty() || !n.children[0]) return "";
+            std::string obj_type = fntype::strip_qualifiers(
+                resolve_expr_type(*n.children[0], b));
+            if (obj_type.empty()) return "";
+            // Tuple positional access: point.0
+            bool is_index = !n.value.empty() &&
+                std::all_of(n.value.begin(), n.value.end(),
+                            [](unsigned char c){ return std::isdigit(c); });
+            if (is_index && obj_type.size() >= 2 &&
+                obj_type.front() == '(' && obj_type.back() == ')') {
+                auto elems = fntype::split_top_level(
+                    obj_type.substr(1, obj_type.size() - 2));
+                size_t idx = (size_t)std::stoul(n.value);
+                return idx < elems.size() ? elems[idx] : std::string();
+            }
+            if (obj_type.find('<') != std::string::npos) return "";
+            auto fit = b.known_struct_fields.find(obj_type + "::" + n.value);
+            return fit != b.known_struct_fields.end()
+                       ? fntype::strip_qualifiers(fit->second) : std::string();
+        }
+        case NodeKind::IndexExpr: {
+            if (n.children.empty() || !n.children[0]) return "";
+            std::string obj_type = fntype::strip_qualifiers(
+                resolve_expr_type(*n.children[0], b));
+            if (obj_type.compare(0, 4, "Vec<") == 0 && obj_type.back() == '>') {
+                auto args = fntype::split_top_level(
+                    obj_type.substr(4, obj_type.size() - 5));
+                if (args.size() == 1) return args[0];
+            }
+            return "";
+        }
+        case NodeKind::TupleExpr: {
+            std::string out = "(";
+            for (size_t i = 0; i < n.children.size(); i++) {
+                if (!n.children[i]) return "";
+                std::string et = resolve_expr_type(*n.children[i], b);
+                if (et.empty()) return "";
+                if (i) out += ", ";
+                out += et;
+            }
+            return out + ")";
+        }
+        case NodeKind::PropagateExpr: {
+            if (n.children.empty() || !n.children[0]) return "";
+            std::string en = resolve_expr_type(*n.children[0], b);
+            auto eit = b.known_enums.find(en);
+            if (eit == b.known_enums.end()) return "";
+            for (auto& v : eit->second->children) {
+                if (v && v->kind == NodeKind::EnumVariant &&
+                    (v->value == "Ok" || v->value == "Some") &&
+                    v->children.size() == 1 && v->children[0])
+                    return v->children[0]->extra;
+            }
+            return "";
+        }
+        case NodeKind::BinaryOp: {
+            const std::string& op = n.value;
+            if (op == "==" || op == "!=" || op == "<" || op == ">" ||
+                op == "<=" || op == ">=" || op == "&&" || op == "||" ||
+                op == "and" || op == "or") return "bool";
+            if (n.children.size() >= 2 && n.children[0] && n.children[1]) {
+                std::string l = resolve_expr_type(*n.children[0], b);
+                std::string r = resolve_expr_type(*n.children[1], b);
+                if (l == "str" || r == "str") return "str";
+                if (!l.empty()) return l;
+                return r;
+            }
+            return "";
+        }
+        case NodeKind::UnaryOp: {
+            if (n.value == "!" || n.value == "not") return "bool";
+            if (!n.children.empty() && n.children[0])
+                return resolve_expr_type(*n.children[0], b);
+            return "";
+        }
+        case NodeKind::CallExpr: {
+            if (n.children.empty() || !n.children[0]) return "";
+            const ASTNode& callee = *n.children[0];
+            // Call through a closure value: the callee's function
+            // type gives the result type.
+            {
+                std::vector<std::string> ps; std::string r;
+                if (fntype::split_fn_type(resolve_expr_type(callee, b), ps, r))
+                    return r;
+            }
+            if (callee.kind == NodeKind::Identifier) {
+                const std::string& cn = callee.value;
+                if (cn == "xp_str_len" || cn == "xp_str_char_len_at") return "int";
+                if (cn == "xp_str_slice") return "str";
+                auto it = b.fn_ret_types.find(cn);
+                if (it != b.fn_ret_types.end()) return it->second;
+                auto uit = b.use_aliases.find(cn);
+                if (uit != b.use_aliases.end()) {
+                    auto it2 = b.fn_ret_types.find(uit->second);
+                    if (it2 != b.fn_ret_types.end()) return it2->second;
+                }
+                return "";
+            }
+            if (callee.kind == NodeKind::PathExpr) {
+                auto it = b.fn_ret_types.find(callee.value);
+                return it != b.fn_ret_types.end() ? it->second : std::string();
+            }
+            if (callee.kind == NodeKind::MemberExpr &&
+                !callee.children.empty() && callee.children[0]) {
+                // Enum variant construction: Enum.Variant(...)
+                if (callee.children[0]->kind == NodeKind::Identifier &&
+                    b.known_enums.count(callee.children[0]->value))
+                    return callee.children[0]->value;
+                std::string ot = fntype::strip_qualifiers(
+                    resolve_expr_type(*callee.children[0], b));
+                if (ot.empty()) return "";
+                auto mit = b.method_ret_types.find(ot + "::" + callee.value);
+                if (mit != b.method_ret_types.end()) return mit->second;
+                // Builtin collection method result.
+                const std::string& method = callee.value;
+                auto coll_args = [&]() {
+                    size_t lt = ot.find('<');
+                    if (lt == std::string::npos || ot.back() != '>')
+                        return std::vector<std::string>{};
+                    return fntype::split_top_level(
+                        ot.substr(lt + 1, ot.size() - lt - 2));
+                };
+                auto args = coll_args();
+                if (ot.compare(0, 4, "Vec<") == 0 && args.size() == 1) {
+                    if (method == "get" || method == "at" || method == "pop" ||
+                        method == "remove_at" || method == "set") return args[0];
+                    if (method == "len" || method == "size") return "int";
+                    if (method == "is_empty") return "bool";
+                } else if (ot.compare(0, 4, "Map<") == 0 && args.size() == 2) {
+                    if (method == "get" || method == "get_or" || method == "set")
+                        return args[1];
+                    if (method == "has" || method == "is_empty") return "bool";
+                    if (method == "len" || method == "size" || method == "remove")
+                        return "int";
+                    if (method == "keys")   return "Vec<" + args[0] + ">";
+                    if (method == "values") return "Vec<" + args[1] + ">";
+                } else if (ot.compare(0, 4, "Set<") == 0 && args.size() == 1) {
+                    if (method == "add" || method == "has" || method == "is_empty")
+                        return "bool";
+                    if (method == "len" || method == "size" || method == "remove")
+                        return "int";
+                    if (method == "to_vec") return "Vec<" + args[0] + ">";
+                }
+                return "";
+            }
+            return "";
+        }
+        default:
+            return "";
     }
-    if (n.kind == NodeKind::SpawnExpr) {
-        return n.value;
-    }
-    if (n.kind == NodeKind::MemberExpr && !n.children.empty() && n.children[0]) {
-        std::string obj_type = resolve_expr_type(*n.children[0], b);
-        if (obj_type.empty()) return "";
-        // obj_type may itself be a builtin collection or generic
-        // instantiation (e.g. "Vec<int>") — field lookup only makes
-        // sense for a plain struct type name, so bail rather than
-        // building a bogus "Vec<int>::field" lookup key.
-        if (obj_type.find('<') != std::string::npos) return "";
-        auto fit = b.known_struct_fields.find(obj_type + "::" + n.value);
-        return fit != b.known_struct_fields.end() ? fit->second : std::string();
-    }
-    return "";
 }
 
 // Parse and lower a single f-string interpolation segment's raw
@@ -346,6 +580,22 @@ static std::string lower_fstring(const std::string& raw, IRBuilder& b, int line,
     return result;
 }
 
+static std::string lower_lambda(const ASTNode& n, IRBuilder& b);
+static std::string lower_pulse_value(const ASTNode& n, IRBuilder& b);
+static void lower_block(const ASTNode& blk, IRBuilder& b);
+
+// Reference to a source name in the current function: a scoped local
+// / probe binding / capture resolves through binding_aliases first
+// (a local shadows an imported pulse of the same name), then a
+// `use Realm::name` alias, then the plain name (parameter, global).
+static std::string lower_name_ref(const std::string& name, IRBuilder& b) {
+    auto bit = b.binding_aliases.find(name);
+    if (bit != b.binding_aliases.end()) return "%" + bit->second;
+    auto uit = b.use_aliases.find(name);
+    if (uit != b.use_aliases.end()) return "%" + uit->second;
+    return "%" + name;
+}
+
 static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
     switch (n.kind) {
         case NodeKind::IntLit:
@@ -391,20 +641,10 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
         case NodeKind::NullLit:
             return "null";
         case NodeKind::Identifier: {
-            // A bare identifier that matches a `use Realm::name`
-            // alias resolves to the qualified name instead — see
-            // IRBuilder::use_aliases for why this rewrite is needed
-            // (realm members are lowered/emitted under mangled
-            // qualified names, so an unqualified reference would
-            // otherwise dangle).
-            auto uit = b.use_aliases.find(n.value);
-            if (uit != b.use_aliases.end()) return "%" + uit->second;
-            // A probe-arm payload binding in scope: reads of the source
-            // name resolve to this arm's unique IR name (see
-            // IRBuilder::binding_aliases).
-            auto bit2 = b.binding_aliases.find(n.value);
-            if (bit2 != b.binding_aliases.end()) return "%" + bit2->second;
-            return "%" + n.value;
+            // A named pulse used as a closure value (sema annotated
+            // it): materialise the wrapper closure.
+            if (n.attrs.count("pulse_value")) return lower_pulse_value(n, b);
+            return lower_name_ref(n.value, b);
         }
         case NodeKind::PropagateExpr: {
             // `expr?` — unwrap the success value, or RETURN the failure from
@@ -478,15 +718,12 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
         }
 
         case NodeKind::PathExpr:
+            // Realm::pulse / Type::assoc_fn used as a closure value.
+            if (n.attrs.count("pulse_value")) return lower_pulse_value(n, b);
             // Realm::path (e.g. "Geometry::length_sq", "App::rank")
-            // was previously unhandled here entirely — any qualified
-            // reference fell to `default: return "%undef"`, so every
-            // call through a realm path (or a qualified constant
-            // reference) silently became a call to a function/global
-            // literally named "undef". Uses the same "%"-prefixed
-            // value-reference convention as a plain Identifier; the
-            // qualified name itself was already assembled by the
-            // parser (see parse_primary's COLON_COLON loop).
+            // uses the same "%"-prefixed value-reference convention
+            // as a plain Identifier; the qualified name itself was
+            // already assembled by the parser.
             return "%" + n.value;
 
         case NodeKind::BinaryOp: {
@@ -576,6 +813,11 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                 if (tit != n.attrs.end() &&
                     (tit->second == "float" || tit->second == "f32" || tit->second == "double"))
                     float_operand = true;
+                {
+                    std::string ct = resolve_expr_type(*n.children[0], b);
+                    if (ct == "float" || ct == "f32" || ct == "double")
+                        float_operand = true;
+                }
                 if (!V.empty() && V[0] == '%') {
                     auto vit = b.var_types.find(V.substr(1));
                     if (vit != b.var_types.end() &&
@@ -769,6 +1011,28 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                     return r;
                 }
             }
+            // Call through a closure value: `f(x)` where f's type
+            // is `pulse(...) -> ...` (a local/parameter/field/Vec
+            // element/call result/immediate lambda). Checked after
+            // the method/collection dispatch above, so a real
+            // method wins over a same-named closure field exactly
+            // as sema resolves it, and before the generic named-
+            // pulse call below, so a local closure shadows a pulse
+            // of the same name.
+            {
+                std::string callee_type = resolve_expr_type(*n.children[0], b);
+                if (fntype::is_fn_type(callee_type)) {
+                    std::string callee_reg = lower_expr(*n.children[0], b);
+                    std::vector<std::string> args = {callee_reg};
+                    for (size_t i = 1; i < n.children.size(); i++) {
+                        if (n.children[i]) args.push_back(lower_expr(*n.children[i], b));
+                    }
+                    std::string r = b.new_reg();
+                    b.emit(IROpcode::CallClosure, r, args,
+                           fntype::canonical(callee_type), n.span.line);
+                    return r;
+                }
+            }
             std::string fn = lower_expr(*n.children[0], b);
             // A plain identifier callee (the common case, e.g. `mul(6,7)`)
             // lowers through the generic Identifier rule, which prefixes
@@ -870,11 +1134,22 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
         case NodeKind::PipelineExpr: {
             if (n.children.size() < 2) return "%err";
             std::string lhs = lower_expr(*n.children[0], b);
+            // `x |> f` where f is a closure value (or a named pulse
+            // used as one): a closure call with x as the argument.
+            std::string target_type = resolve_expr_type(*n.children[1], b);
+            if (fntype::is_fn_type(target_type)) {
+                std::string callee_reg = lower_expr(*n.children[1], b);
+                std::string r = b.new_reg();
+                b.emit(IROpcode::CallClosure, r, {callee_reg, lhs},
+                       fntype::canonical(target_type), n.span.line);
+                return r;
+            }
             std::string fn  = lower_expr(*n.children[1], b);
             // Same callee-name issue as CallExpr: a bare identifier
             // pipeline target (`x |> mul`) must not carry the "%" SSA
             // reference prefix into Call.extra.
-            if (n.children[1]->kind == NodeKind::Identifier &&
+            if ((n.children[1]->kind == NodeKind::Identifier ||
+                 n.children[1]->kind == NodeKind::PathExpr) &&
                 !fn.empty() && fn[0] == '%') {
                 fn = fn.substr(1);
             }
@@ -883,11 +1158,8 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             return r;
         }
 
-        case NodeKind::LambdaExpr: {
-            std::string r = b.new_reg();
-            b.emit(IROpcode::Alloca, r, {}, "lambda", n.span.line);
-            return r;
-        }
+        case NodeKind::LambdaExpr:
+            return lower_lambda(n, b);
 
         case NodeKind::ProcExpr: {
             std::string cmd = n.children.empty() ? "" :
@@ -913,13 +1185,80 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
 
         case NodeKind::AssignExpr: {
             if (n.children.size() < 2) return "%err";
-            std::string rhs = lower_expr(*n.children[1], b);
-            std::string lhs = lower_expr(*n.children[0], b);
-            b.emit(IROpcode::Store, "", {rhs, lhs}, n.value, n.span.line);
-            {
+            const ASTNode& lhs_node = *n.children[0];
+            const std::string& op = n.value;   // "=", "+=", ...
+            const bool compound = op.size() >= 2 && op.back() == '=' && op != "==";
+            const std::string base_op = compound ? op.substr(0, 1) : "";
+            auto compound_binary = [&](const std::string& cur,
+                                       const std::string& rhs) {
+                // `x op= v` as a binary op + plain store, so the
+                // assignment's VALUE is the new value (the old
+                // Store-with-operator form returned the rhs, and
+                // had no spelling at all for a flux global, which
+                // has no C++ operator+=). Sized operands wrap via
+                // the instruction's `ty`, exactly as BinaryOp does.
+                std::string binop = base_op;
+                if (op == "<<=") binop = "<<";
+                if (op == ">>=") binop = ">>";
+                IROpcode iop = IROpcode::Add;
+                if (binop == "-") iop = IROpcode::Sub;
+                else if (binop == "*") iop = IROpcode::Mul;
+                else if (binop == "/") iop = IROpcode::Div;
+                else if (binop == "%") iop = IROpcode::Mod;
+                std::string r = b.new_reg();
+                b.emit(iop, r, {cur, rhs}, binop, n.span.line);
                 auto ot = n.attrs.find("opty");
                 if (ot != n.attrs.end()) b.cur_blk->instrs.back().ty = ot->second;
+                return r;
+            };
+            // `v[i] = x` / `v[i] op= x`: write through $coll:set.
+            // The old path lowered the lhs IndexExpr to a $coll:get
+            // copy and Stored into that temporary, silently losing
+            // the write on this backend.
+            if (lhs_node.kind == NodeKind::IndexExpr &&
+                lhs_node.children.size() >= 2 && lhs_node.children[0] &&
+                lhs_node.children[1]) {
+                std::string obj_type = resolve_expr_type(*lhs_node.children[0], b);
+                if (fntype::strip_qualifiers(obj_type).compare(0, 4, "Vec<") != 0)
+                    throw std::runtime_error(
+                        "[] assignment is only supported on Vec (use .set(i, x))");
+                std::string rhs = lower_expr(*n.children[1], b);
+                auto& obj_node = lhs_node.children[0];
+                std::string obj_reg;
+                bool obj_is_ptr = false;
+                if (obj_node->kind == NodeKind::MemberExpr &&
+                    !obj_node->children.empty() && obj_node->children[0]) {
+                    std::string base_reg = lower_expr(*obj_node->children[0], b);
+                    obj_reg = b.new_reg();
+                    b.emit(IROpcode::GEPAddr, obj_reg, {base_reg},
+                           obj_node->value, n.span.line);
+                    obj_is_ptr = true;
+                } else {
+                    obj_reg = lower_expr(*obj_node, b);
+                }
+                std::string idx_reg = lower_expr(*lhs_node.children[1], b);
+                std::string value = rhs;
+                if (compound) {
+                    std::string cur = b.new_reg();
+                    b.emit(IROpcode::Call, cur, {obj_reg, idx_reg},
+                           (obj_is_ptr ? "$collptr:" : "$coll:") +
+                               std::string("get"), n.span.line);
+                    value = compound_binary(cur, rhs);
+                }
+                std::string r = b.new_reg();
+                b.emit(IROpcode::Call, r, {obj_reg, idx_reg, value},
+                       (obj_is_ptr ? "$collptr:" : "$coll:") +
+                           std::string("set"), n.span.line);
+                return r;
             }
+            std::string rhs = lower_expr(*n.children[1], b);
+            std::string lhs = lower_expr(lhs_node, b);
+            if (compound) {
+                std::string value = compound_binary(lhs, rhs);
+                b.emit(IROpcode::Store, "", {value, lhs}, "", n.span.line);
+                return value;
+            }
+            b.emit(IROpcode::Store, "", {rhs, lhs}, "", n.span.line);
             return rhs;
         }
 
@@ -1015,117 +1354,23 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
 }
 
 // ── Statement lowering ────────────────────────────────────────
-// XPhage type of an initializer expression when it can be read off a declared
-// signature: `f(...)` is f's return type; `f(...)?` is the Ok/Some payload
-// type of f's Result-like/Option-like return enum. Empty when unknown. Used to
-// give `atom xs = load(n)` / `shadow xs = load(n)?` a tracked type, so a later
-// `xs.push(x)` is recognised as a Vec method instead of being lowered as an
-// ordinary field-access call.
+// XPhage type of an initializer expression, for tracking a declared
+// variable's type (so `atom f = make_adder(5); f(1)` and
+// `atom ks = m.keys(); ks.len()` dispatch correctly). This is just
+// resolve_expr_type, which now covers calls, methods, collections,
+// closures and propagation uniformly.
 static std::string init_type_of(const ASTNode& e, const IRBuilder& b) {
-    // A plain variable copy keeps the source variable's tracked type
-    // (`atom ks2 = ks` must stay a Vec for later method calls).
-    if (e.kind == NodeKind::Identifier) {
-        auto it = b.var_types.find(e.value);
-        return it != b.var_types.end() ? it->second : std::string();
-    }
-    if (e.kind == NodeKind::CallExpr && !e.children.empty() && e.children[0] &&
-        e.children[0]->kind == NodeKind::Identifier) {
-        const std::string& cn = e.children[0]->value;
-        if (cn == "xp_str_len" || cn == "xp_str_char_len_at") return "int";
-        if (cn == "xp_str_slice") return "str";
-    }
-    // `obj.method(...)`: the method's declared return type, found through the
-    // receiver's type (a local, `self`, a nested field, ...). Without this a
-    // later call on the result — `atom c = b.rebox(9); c.get()` — was lowered
-    // as a field read followed by a call of the loaded value.
-    if (e.kind == NodeKind::CallExpr && !e.children.empty() && e.children[0] &&
-        e.children[0]->kind == NodeKind::MemberExpr && !e.children[0]->children.empty() &&
-        e.children[0]->children[0]) {
-        IRBuilder& mb = const_cast<IRBuilder&>(b);   // resolve_expr_type only reads
-        std::string ot = resolve_expr_type(*e.children[0]->children[0], mb);
-        if (!ot.empty()) {
-            auto mit = b.method_ret_types.find(ot + "::" + e.children[0]->value);
-            if (mit != b.method_ret_types.end()) return mit->second;
-        }
-        // A builtin collection method call: no impl method exists for
-        // Vec/Map/Set, so read the result type off the receiver's
-        // type with the same table the backends use. Without this,
-        // `atom ks = m.keys()` left ks untyped here, and a later
-        // `ks.len()` was lowered as a field read + call of the loaded
-        // value (`r9 = ks.len; r10 = r9();`) instead of a $coll: call.
-        {
-            std::string base = ot;
-            for (;;) {   // strip ownership qualifiers
-                if (base.compare(0, 8, "mut_ref ") == 0)     base = base.substr(8);
-                else if (base.compare(0, 4, "ref ") == 0)    base = base.substr(4);
-                else if (base.compare(0, 4, "own ") == 0)    base = base.substr(4);
-                else break;
-            }
-            const std::string& method = e.children[0]->value;
-            auto args_of = [](const std::string& t) {
-                size_t lt = t.find('<');
-                if (lt == std::string::npos || t.empty() || t.back() != '>') return std::vector<std::string>{};
-                std::string inner = t.substr(lt + 1, t.size() - lt - 2);
-                std::vector<std::string> out;
-                std::string cur;
-                int depth = 0;
-                for (char c : inner) {
-                    if (c == '(' || c == '<') depth++;
-                    if (c == ')' || c == '>') depth--;
-                    if (c == ',' && depth == 0) { out.push_back(cur); cur.clear(); }
-                    else cur += c;
-                }
-                if (!cur.empty() || !out.empty()) out.push_back(cur);
-                for (auto& a : out) {
-                    size_t x = a.find_first_not_of(" \t");
-                    size_t y = a.find_last_not_of(" \t");
-                    a = (x == std::string::npos) ? std::string() : a.substr(x, y - x + 1);
-                }
-                return out;
-            };
-            auto args = args_of(base);
-            if (base.compare(0, 4, "Vec<") == 0 && args.size() == 1) {
-                if (method == "get" || method == "at" || method == "pop" || method == "remove_at" || method == "set") return args[0];
-                if (method == "len" || method == "size") return std::string("int");
-                if (method == "is_empty") return std::string("bool");
-            } else if (base.compare(0, 4, "Map<") == 0 && args.size() == 2) {
-                if (method == "get" || method == "get_or" || method == "set") return args[1];
-                if (method == "has" || method == "is_empty") return std::string("bool");
-                if (method == "len" || method == "size" || method == "remove") return std::string("int");
-                if (method == "keys")   return "Vec<" + args[0] + ">";
-                if (method == "values") return "Vec<" + args[1] + ">";
-            } else if (base.compare(0, 4, "Set<") == 0 && args.size() == 1) {
-                if (method == "add" || method == "has" || method == "is_empty") return std::string("bool");
-                if (method == "len" || method == "size" || method == "remove") return std::string("int");
-                if (method == "to_vec") return "Vec<" + args[0] + ">";
-            }
-        }
-        return std::string();
-    }
-    if (e.kind == NodeKind::CallExpr && !e.children.empty() && e.children[0] &&
-        e.children[0]->kind == NodeKind::Identifier) {
-        auto it = b.fn_ret_types.find(e.children[0]->value);
-        return it != b.fn_ret_types.end() ? it->second : std::string();
-    }
-    if (e.kind == NodeKind::PropagateExpr && !e.children.empty() && e.children[0]) {
-        std::string en = init_type_of(*e.children[0], b);
-        auto eit = b.known_enums.find(en);
-        if (eit == b.known_enums.end()) return std::string();
-        for (auto& v : eit->second->children) {
-            if (v && v->kind == NodeKind::EnumVariant && (v->value == "Ok" || v->value == "Some") &&
-                v->children.size() == 1 && v->children[0])
-                return v->children[0]->extra;
-        }
-    }
-    return std::string();
+    return resolve_expr_type(e, const_cast<IRBuilder&>(b));
 }
 
 static void lower_stmt(const ASTNode& n, IRBuilder& b);
 
 static void lower_block(const ASTNode& blk, IRBuilder& b) {
+    b.push_scope();
     for (auto& child : blk.children) {
         if (child) lower_stmt(*child, b);
     }
+    b.pop_scope();
 }
 
 static void lower_stmt(const ASTNode& n, IRBuilder& b) {
@@ -1133,68 +1378,78 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
         case NodeKind::AtomDecl:
         case NodeKind::ShadowDecl:
         case NodeKind::ConstDecl: {
-            std::string r = "%" + n.value;
-            b.emit(IROpcode::Alloca, r, {}, n.extra, n.span.line);
-            // Track this variable's declared/inferred type — explicit
-            // annotation wins if present; otherwise, if the
-            // initializer is a SpawnExpr, its concrete type name.
-            // Needed so a later `obj.method(args)` call on this
-            // variable can resolve which "Type::method" to call (see
-            // IRBuilder::var_types/known_methods).
-            if (!n.extra.empty()) {
-                b.var_types[n.value] = n.extra;
-            } else if (!n.children.empty() && n.children[0] &&
-                       n.children[0]->kind == NodeKind::SpawnExpr) {
-                b.var_types[n.value] = n.children[0]->value;
-            } else if (!n.children.empty() && n.children[0]) {
-                std::string it = init_type_of(*n.children[0], b);
-                if (!it.empty()) b.var_types[n.value] = it;
+            // The initializer is lowered BEFORE the new binding is
+            // declared, so `shadow n = n + 1` (and a closure
+            // capturing an outer `n`) reads the outer n.
+            std::string type = n.extra;
+            if (type.empty() && !n.children.empty() && n.children[0]) {
+                if (n.children[0]->kind == NodeKind::SpawnExpr)
+                    type = n.children[0]->value;
+                else
+                    type = init_type_of(*n.children[0], b);
             }
-            if (!n.children.empty() && n.children[0]) {
-                std::string val = lower_expr(*n.children[0], b);
+            std::string val;
+            bool has_init = !n.children.empty() && n.children[0];
+            if (has_init) val = lower_expr(*n.children[0], b);
+            std::string uniq = b.declare_local(
+                n.value, fntype::strip_qualifiers(type));
+            std::string r = "%" + uniq;
+            b.emit(IROpcode::Alloca, r, {}, type, n.span.line);
+            if (has_init)
                 b.emit(IROpcode::Store, "", {val, r}, n.value, n.span.line);
-            }
             break;
         }
 
         case NodeKind::TupleDestructure: {
             // atom (lo, hi) = min_max(numbers) — children[0..n-2] are
             // the bound Identifier names, children[n-1] is the
-            // initializer expression. Lowered as: evaluate the
-            // initializer once into a temp register (so a
-            // side-effecting initializer, e.g. a function call, only
-            // runs once — not once per bound name), then Alloca+GEP+
-            // Store each bound name from the corresponding tuple
-            // element via the same positional-index GEP `point.0`
-            // uses (see MemberExpr's NUMBER_INT handling in the
-            // parser and GEP's numeric-extra handling in both codegen
-            // backends).
+            // initializer. Evaluate the initializer once into a temp
+            // register, then Alloca+GEP+Store each bound name (a
+            // unique IR name per binding, like every local) from the
+            // corresponding tuple element.
             if (n.children.empty()) break;
             size_t init_idx = n.children.size() - 1;
+            std::string init_type = init_type_of(*n.children[init_idx], b);
+            std::vector<std::string> elem_types;
+            if (init_type.size() >= 2 && init_type.front() == '(' &&
+                init_type.back() == ')')
+                elem_types = fntype::split_top_level(
+                    init_type.substr(1, init_type.size() - 2));
             std::string tuple_val = lower_expr(*n.children[init_idx], b);
             std::string tmp = b.new_reg();
-            b.emit(IROpcode::Alloca, tmp, {}, "", n.span.line);
-            b.emit(IROpcode::Store, "", {tuple_val, tmp}, "tuple_destructure_init", n.span.line);
+            b.emit(IROpcode::Alloca, tmp, {}, init_type, n.span.line);
+            b.emit(IROpcode::Store, "", {tuple_val, tmp},
+                   "tuple_destructure_init", n.span.line);
             for (size_t i = 0; i < init_idx; i++) {
                 if (!n.children[i]) continue;
                 const std::string& bound_name = n.children[i]->value;
-                std::string r = "%" + bound_name;
-                b.emit(IROpcode::Alloca, r, {}, "", n.span.line);
+                std::string et = i < elem_types.size() ? elem_types[i] : "";
+                std::string uniq = b.declare_local(bound_name, et);
+                std::string r = "%" + uniq;
+                b.emit(IROpcode::Alloca, r, {}, et, n.span.line);
                 std::string elem = b.new_reg();
-                b.emit(IROpcode::GEP, elem, {tmp}, std::to_string(i), n.span.line);
-                b.emit(IROpcode::Store, "", {elem, r}, bound_name, n.span.line);
+                b.emit(IROpcode::GEP, elem, {tmp}, std::to_string(i),
+                       n.span.line);
+                b.emit(IROpcode::Store, "", {elem, r}, bound_name,
+                       n.span.line);
             }
             break;
         }
 
         case NodeKind::FluxDecl: {
-            // Flux<T>: alloca + store + mark reactive
-            std::string r = "%" + n.value;
+            // Flux<T> in statement position: alloca + store + mark
+            // reactive. (Top-level flux is an IRGlobal; see
+            // lower_top.) The initializer reads the outer binding
+            // of the same name, if any, before this one is declared.
+            std::string val;
+            bool has_init = !n.children.empty() && n.children[0];
+            if (has_init) val = lower_expr(*n.children[0], b);
+            std::string uniq = b.declare_local(
+                n.value, fntype::strip_qualifiers(n.extra));
+            std::string r = "%" + uniq;
             b.emit(IROpcode::Alloca, r, {}, "flux:" + n.extra, n.span.line);
-            if (!n.children.empty() && n.children[0]) {
-                std::string val = lower_expr(*n.children[0], b);
+            if (has_init)
                 b.emit(IROpcode::Store, "", {val, r}, "flux_init", n.span.line);
-            }
             break;
         }
 
@@ -1282,66 +1537,95 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
 
         case NodeKind::ForStmt: {
             if (n.children.size() < 2) break;
-            std::string lbl_cond = b.new_lbl("for_cond");
-            std::string lbl_body = b.new_lbl("for_body");
-            std::string lbl_end  = b.new_lbl("for_end");
-            std::string var = "%" + n.value;
-            b.emit(IROpcode::Alloca, var, {}, "int", n.span.line);
-
-            // `for i in start..end { ... }` — RangeExpr carries start
-            // as children[0] and end as children[1] (see parser.cpp's
-            // DOT_DOT handling). This case was previously missing
-            // entirely: lower_expr() on a bare RangeExpr node falls
-            // into the generic `default: return "%undef"`, so the
-            // loop variable was initialized to the literal text
-            // "undef" and the end-of-range bound used in the
-            // iter_has_next comparison was that same "%undef" register
-            // — the loop's stop condition never depended on the real
-            // range at all.
-            //
-            // For any other iterable shape (e.g. a future array/list
-            // iterable), fall back to lowering it as a single
-            // expression, same as before.
-            std::string start_val, end_val;
-            if (n.children[0] && n.children[0]->kind == NodeKind::RangeExpr) {
+            // The iterable is lowered in the OUTER scope first, so
+            // `for v in v` reads the outer v; then the loop variable
+            // is declared (unique IR name, scoped to the loop).
+            const bool is_range = n.children[0] &&
+                n.children[0]->kind == NodeKind::RangeExpr;
+            std::string iter_type = is_range ? "int"
+                : fntype::strip_qualifiers(resolve_expr_type(*n.children[0], b));
+            std::string start_val, end_val, vec_reg, elem_type = "int";
+            if (is_range) {
                 auto& range = *n.children[0];
                 start_val = range.children.size() > 0 && range.children[0]
                           ? lower_expr(*range.children[0], b) : "0";
                 end_val   = range.children.size() > 1 && range.children[1]
                           ? lower_expr(*range.children[1], b) : "0";
+            } else if (iter_type.compare(0, 4, "Vec<") == 0 &&
+                       iter_type.back() == '>') {
+                // `for x in v`: snapshot the Vec once, then index
+                // through the snapshot. (This shape previously fell
+                // into the range path and produced invalid C++.)
+                auto args = fntype::split_top_level(
+                    iter_type.substr(4, iter_type.size() - 5));
+                if (args.size() == 1) elem_type = args[0];
+                vec_reg = lower_expr(*n.children[0], b);
+                std::string snap = b.new_reg();
+                b.emit(IROpcode::Alloca, snap, {}, iter_type, n.span.line);
+                b.emit(IROpcode::Store, "", {vec_reg, snap},
+                       "for_snapshot", n.span.line);
+                vec_reg = snap;
+                start_val = "0";
+                end_val = b.new_reg();
+                b.emit(IROpcode::Call, end_val, {vec_reg}, "$coll:len",
+                       n.span.line);
             } else {
-                // Non-range iterable: keep the old single-value
-                // behavior (used as both the loop var's initial value
-                // and the bound passed to iter_has_next) since there's
-                // no separate start/end to extract.
-                start_val = lower_expr(*n.children[0], b);
-                end_val   = start_val;
+                throw std::runtime_error(
+                    "for loop iterable of type '" +
+                    (iter_type.empty() ? std::string("unknown") : iter_type) +
+                    "' is not supported (iterate a Vec or a range a..b)");
             }
-
-            b.emit(IROpcode::Store, "", {start_val, var}, "for_init", n.span.line);
+            std::string lbl_cond = b.new_lbl("for_cond");
+            std::string lbl_body = b.new_lbl("for_body");
+            std::string lbl_end  = b.new_lbl("for_end");
+            std::string lbl_step = b.new_lbl("for_step");
+            b.push_scope();
+            std::string var_uniq = b.declare_local(n.value, elem_type);
+            std::string var = "%" + var_uniq;
+            b.emit(IROpcode::Alloca, var, {}, elem_type, n.span.line);
+            std::string idx_uniq = b.declare_local("$for_idx", "int");
+            std::string idx = "%" + idx_uniq;
+            if (!is_range) {
+                b.emit(IROpcode::Alloca, idx, {}, "int", n.span.line);
+                b.emit(IROpcode::Store, "", {start_val, idx},
+                       "for_init", n.span.line);
+            } else {
+                b.emit(IROpcode::Store, "", {start_val, var},
+                       "for_init", n.span.line);
+            }
             b.emit(IROpcode::Br, "", {lbl_cond});
             b.cur_blk = &b.cur_fn->new_block(lbl_cond);
             std::string cond = b.new_reg();
-            b.emit(IROpcode::Call, cond, {var, end_val}, "iter_has_next", n.span.line);
+            b.emit(IROpcode::Call, cond,
+                   {is_range ? var : idx, end_val},
+                   "iter_has_next", n.span.line);
             b.emit(IROpcode::BrCond, "", {cond, lbl_body, lbl_end});
             b.cur_blk = &b.cur_fn->new_block(lbl_body);
-            // `continue` must still advance the loop variable, so it targets a
-            // dedicated step block that sits between the body and the condition.
-            std::string lbl_step = b.new_lbl("for_step");
+            if (!is_range) {
+                std::string elem = b.new_reg();
+                b.emit(IROpcode::Call, elem, {vec_reg, idx},
+                       "$coll:get", n.span.line);
+                b.emit(IROpcode::Store, "", {elem, var},
+                       "for_elem", n.span.line);
+            }
+            // `continue` must still advance the loop variable, so it
+            // targets the step block between body and condition.
             b.loop_stack.push_back({lbl_step, lbl_end});
             lower_block(*n.children[1], b);
             b.loop_stack.pop_back();
             b.emit(IROpcode::Br, "", {lbl_step});
             b.cur_blk = &b.cur_fn->new_block(lbl_step);
-            // Advance the loop variable. A range-based for always
-            // steps by 1; this was previously absent too (the body
-            // never mutated `var`, so even with a correct bound the
-            // loop would either run 0 times or spin forever).
-            std::string next = b.new_reg();
-            b.emit(IROpcode::Add, next, {var, "1"}, "+", n.span.line);
-            b.emit(IROpcode::Store, "", {next, var}, "for_step", n.span.line);
+            {
+                std::string counter = is_range ? var : idx;
+                std::string next = b.new_reg();
+                b.emit(IROpcode::Add, next, {counter, "1"}, "+",
+                       n.span.line);
+                b.emit(IROpcode::Store, "", {next, counter},
+                       "for_step", n.span.line);
+            }
             b.emit(IROpcode::Br, "", {lbl_cond});
             b.cur_blk = &b.cur_fn->new_block(lbl_end);
+            b.pop_scope();
             break;
         }
 
@@ -1396,11 +1680,26 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                 // main) isn't disrupted.
                 IRFunction* saved_fn  = b.cur_fn;
                 IRBlock*    saved_blk = b.cur_blk;
+                auto saved_var_types = b.var_types;
+                auto saved_aliases = b.binding_aliases;
+                auto saved_loops = b.loop_stack;
+                auto saved_frames = b.scope_frames;
+                bool saved_self_ptr = b.self_is_ptr;
+                b.var_types.clear();
+                b.binding_aliases.clear();
+                b.loop_stack.clear();
+                b.scope_frames.clear();
+                b.self_is_ptr = false;
                 b.begin_function(handler_name, IRType::Void, {});
                 lower_block(*n.children[0], b);
                 b.emit(IROpcode::Ret, "", {"void"});
                 b.cur_fn  = saved_fn;
                 b.cur_blk = saved_blk;
+                b.var_types = std::move(saved_var_types);
+                b.binding_aliases = std::move(saved_aliases);
+                b.loop_stack = std::move(saved_loops);
+                b.scope_frames = std::move(saved_frames);
+                b.self_is_ptr = saved_self_ptr;
             }
             b.emit(IROpcode::Absorb, b.new_reg(), {ev_lit}, handler_name, n.span.line);
             break;
@@ -1597,6 +1896,242 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
     }
 }
 
+// ── Closures (Stage 4) ────────────────────────────────────────
+// A lambda is lifted to a real IRFunction whose first parameter is
+// the environment; captures are snapshot BY VALUE at creation into
+// that environment (MakeClosure operands), and every copy of the
+// closure value shares the one environment — so mutating a captured
+// shadow persists across calls through any copy, while the original
+// local is untouched. See include/xphage/fn_type.hpp for the type
+// syntax and ir.hpp for the MakeClosure/CallClosure encoding.
+
+struct BuilderState {
+    IRFunction* cur_fn;
+    IRBlock* cur_blk;
+    std::unordered_map<std::string, std::string> var_types;
+    std::unordered_map<std::string, std::string> binding_aliases;
+    std::vector<std::pair<std::string, std::string>> loop_stack;
+    std::vector<IRBuilder::ScopeFrame> scope_frames;
+    bool self_is_ptr;
+};
+
+static BuilderState save_state(IRBuilder& b) {
+    return {b.cur_fn, b.cur_blk, b.var_types, b.binding_aliases,
+            b.loop_stack, b.scope_frames, b.self_is_ptr};
+}
+static void restore_state(IRBuilder& b, BuilderState&& st) {
+    b.cur_fn = st.cur_fn;
+    b.cur_blk = st.cur_blk;
+    b.var_types = std::move(st.var_types);
+    b.binding_aliases = std::move(st.binding_aliases);
+    b.loop_stack = std::move(st.loop_stack);
+    b.scope_frames = std::move(st.scope_frames);
+    b.self_is_ptr = st.self_is_ptr;
+}
+
+static std::string fresh_closure_name(IRBuilder& b, const char* base) {
+    for (;;) {
+        std::string nm = std::string(base) + "_" +
+                         std::to_string(b.closure_counter++);
+        bool taken = b.fn_ret_types.count(nm) > 0;
+        for (auto& fn : b.mod.functions) if (fn.name == nm) taken = true;
+        if (!taken) return nm;
+    }
+}
+
+static std::string lower_lambda(const ASTNode& n, IRBuilder& b) {
+    auto ft = n.attrs.find("fn_type");
+    if (ft == n.attrs.end())
+        throw std::runtime_error(
+            "closure reached XIL lowering without a signature "
+            "(semantic analysis should have annotated or rejected it)");
+    const std::string fn_type = fntype::canonical(ft->second);
+    std::vector<std::string> param_types;
+    std::string ret_type;
+    if (!fntype::split_fn_type(fn_type, param_types, ret_type))
+        throw std::runtime_error("malformed closure type '" + fn_type + "'");
+    auto captures = fntype::parse_captures(
+        n.attrs.count("captures") ? n.attrs.at("captures") : "");
+    for (auto& c : captures) c.second = fntype::strip_qualifiers(c.second);
+
+    // Parameter names from the FieldDecl children (body is last).
+    std::vector<std::string> param_names;
+    for (size_t i = 0; i + 1 < n.children.size(); i++)
+        if (n.children[i] && n.children[i]->kind == NodeKind::FieldDecl)
+            param_names.push_back(n.children[i]->value);
+    if (param_names.size() != param_types.size())
+        throw std::runtime_error(
+            "closure parameter count does not match its type '" +
+            fn_type + "'");
+
+    // Capture values are read in the OUTER context, before the
+    // lifted function's scope exists. Capturing `self` inside a
+    // method snapshots *self (the receiver value), not the pointer.
+    std::vector<std::string> capture_regs;
+    for (auto& c : captures) {
+        if (c.first == "self" && b.self_is_ptr) {
+            std::string r = b.new_reg();
+            b.emit(IROpcode::Load, r, {"%self"}, "", n.span.line);
+            capture_regs.push_back(r);
+        } else {
+            capture_regs.push_back(lower_name_ref(c.first, b));
+        }
+    }
+
+    // Environment parameter name must not collide with a capture or
+    // parameter of the closure itself.
+    std::string env_name = "_xp_env";
+    auto name_taken = [&](const std::string& nm) {
+        for (auto& c : captures) if (c.first == nm) return true;
+        for (auto& pn : param_names) if (pn == nm) return true;
+        return false;
+    };
+    while (name_taken(env_name)) env_name += "_";
+
+    std::string lifted = fresh_closure_name(b, "xp_closure");
+    std::vector<IRParam> params;
+    {
+        IRParam env;
+        env.name = env_name;
+        env.type = IRType::Ptr;
+        env.type_name = "$env:";
+        for (size_t i = 0; i < captures.size(); i++) {
+            if (i) env.type_name += ";";
+            env.type_name += captures[i].second;
+        }
+        params.push_back(std::move(env));
+    }
+    for (size_t i = 0; i < param_names.size(); i++) {
+        IRParam prm;
+        prm.name = param_names[i];
+        prm.type = map_type(fntype::strip_qualifiers(param_types[i]));
+        prm.type_name = preserved_type_name(prm.type, param_types[i]);
+        params.push_back(std::move(prm));
+    }
+    IRType ret = map_type(fntype::strip_qualifiers(ret_type));
+
+    BuilderState saved = save_state(b);
+    b.var_types.clear();
+    b.binding_aliases.clear();
+    b.loop_stack.clear();
+    b.scope_frames.clear();
+    b.self_is_ptr = false;
+    for (auto& c : captures) {
+        b.binding_aliases[c.first] = c.first;  // env slot, by name
+        b.var_types[c.first] = c.second;
+    }
+    for (size_t i = 0; i < param_names.size(); i++)
+        b.var_types[param_names[i]] =
+            fntype::strip_qualifiers(param_types[i]);
+
+    b.begin_function(lifted, ret, params, false,
+                     preserved_type_name(ret, ret_type));
+    b.cur_fn->captures = fntype::encode_captures(captures);
+    if (!n.children.empty() && n.children.back()) {
+        const ASTNode& body = *n.children.back();
+        if (body.kind == NodeKind::Block) {
+            lower_block(body, b);
+            if (ret == IRType::Void)
+                b.emit(IROpcode::Ret, "", {"void"}, "", n.span.line);
+        } else if (ret == IRType::Void) {
+            lower_expr(body, b);
+            b.emit(IROpcode::Ret, "", {"void"}, "", n.span.line);
+        } else {
+            std::string v = lower_expr(body, b);
+            b.emit(IROpcode::Ret, "", {v}, "", n.span.line);
+        }
+    } else if (ret == IRType::Void) {
+        b.emit(IROpcode::Ret, "", {"void"}, "", n.span.line);
+    }
+    restore_state(b, std::move(saved));
+
+    std::string r = b.new_reg();
+    b.emit(IROpcode::MakeClosure, r, capture_regs,
+           lifted + "\n" + fn_type + "\n" +
+               fntype::encode_captures(captures),
+           n.span.line);
+    return r;
+}
+
+// A named pulse used as a closure value: a cached wrapper lifted
+// function (environment ignored) that forwards to the pulse, then
+// an ordinary MakeClosure with no captures. An associated function
+// `Type::fn` was hoisted by lower_assoc_functions to the free
+// function `Type__fn` (realm-qualified `Realm::Type__fn`).
+static std::string lower_pulse_value(const ASTNode& n, IRBuilder& b) {
+    const std::string fn_type =
+        fntype::canonical(n.attrs.at("pulse_value"));
+    std::string name = n.attrs.count("pulse_name")
+                           ? n.attrs.at("pulse_name") : n.value;
+    const bool assoc = n.attrs.count("pulse_kind") &&
+                       n.attrs.at("pulse_kind") == "assoc";
+    std::string target = name;
+    if (assoc) {
+        std::vector<std::string> segs;
+        size_t pos = 0;
+        while (true) {
+            size_t cc = name.find("::", pos);
+            if (cc == std::string::npos) { segs.push_back(name.substr(pos)); break; }
+            segs.push_back(name.substr(pos, cc - pos));
+            pos = cc + 2;
+        }
+        if (segs.size() >= 2) {
+            target = "";
+            for (size_t i = 0; i + 2 < segs.size(); i++)
+                target += segs[i] + "::";
+            target += segs[segs.size() - 2] + "__" + segs.back();
+        }
+    } else if (name.find("::") == std::string::npos) {
+        auto uit = b.use_aliases.find(name);
+        if (uit != b.use_aliases.end()) target = uit->second;
+    }
+
+    std::string key = target + "|" + fn_type;
+    auto wit = b.pulse_value_wrappers.find(key);
+    std::string wrapper;
+    if (wit != b.pulse_value_wrappers.end()) {
+        wrapper = wit->second;
+    } else {
+        std::vector<std::string> param_types;
+        std::string ret_type;
+        if (!fntype::split_fn_type(fn_type, param_types, ret_type))
+            throw std::runtime_error("malformed closure type '" +
+                                     fn_type + "'");
+        wrapper = fresh_closure_name(b, "xp_pulse_value");
+        std::vector<IRParam> params;
+        {
+            IRParam env;
+            env.name = "_xp_env";
+            env.type = IRType::Ptr;
+            env.type_name = "$env:";
+            params.push_back(std::move(env));
+        }
+        std::vector<std::string> arg_regs;
+        for (size_t i = 0; i < param_types.size(); i++) {
+            IRParam prm;
+            prm.name = "_xp_a" + std::to_string(i);
+            prm.type = map_type(fntype::strip_qualifiers(param_types[i]));
+            prm.type_name = preserved_type_name(prm.type, param_types[i]);
+            params.push_back(std::move(prm));
+            arg_regs.push_back("%_xp_a" + std::to_string(i));
+        }
+        IRType ret = map_type(fntype::strip_qualifiers(ret_type));
+        BuilderState saved = save_state(b);
+        b.begin_function(wrapper, ret, params, false,
+                         preserved_type_name(ret, ret_type));
+        std::string r = b.new_reg();
+        b.emit(IROpcode::Call, r, arg_regs, target, n.span.line);
+        if (ret == IRType::Void) b.emit(IROpcode::Ret, "", {"void"});
+        else b.emit(IROpcode::Ret, "", {r});
+        restore_state(b, std::move(saved));
+        b.pulse_value_wrappers[key] = wrapper;
+    }
+    std::string r = b.new_reg();
+    b.emit(IROpcode::MakeClosure, r, {}, wrapper + "\n" + fn_type + "\n",
+           n.span.line);
+    return r;
+}
+
 // ── Module lowering ───────────────────────────────────────────
 IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
     IRBuilder builder(module_name);
@@ -1634,6 +2169,7 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
     // whole program (walking into realms too, since an enum can be
     // declared inside one) before any expression lowering happens —
     // see IRBuilder::known_enums for why this needs to run first.
+    std::vector<std::string> enum_realm_path;
     std::function<void(const ASTNodePtr&)> collect_enums;
     collect_enums = [&](const ASTNodePtr& node) {
         if (!node) return;
@@ -1643,8 +2179,16 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
         if ((node->kind == NodeKind::PulseDecl || node->kind == NodeKind::AsyncPulseDecl) &&
             !node->value.empty() && !node->extra2.empty()) {
             builder.fn_ret_types[node->value] = node->extra2;
+            if (!enum_realm_path.empty()) {
+                std::string q;
+                for (auto& r : enum_realm_path) q += r + "::";
+                builder.fn_ret_types[q + node->value] = node->extra2;
+            }
         }
+        const bool is_realm = node->kind == NodeKind::RealmDecl;
+        if (is_realm) enum_realm_path.push_back(node->value);
         for (auto& c : node->children) collect_enums(c);
+        if (is_realm) enum_realm_path.pop_back();
     };
     for (auto& top : ast) collect_enums(top);
 
@@ -1778,7 +2322,7 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     IRGlobal g;
                     g.name     = top->value;
                     g.type     = map_type(top->extra);
-                    if (g.type == IRType::Struct) g.type_name = top->extra;
+                    g.type_name = preserved_type_name(g.type, top->extra);
                     g.is_const = (top->kind == NodeKind::ConstDecl);
                     if (has_init) g.init_value = top->children[0]->value;
                     builder.mod.globals.push_back(g);
@@ -1815,7 +2359,7 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                 IRGlobal g;
                 g.name     = top->value;
                 g.type     = map_type(top->extra);
-                if (g.type == IRType::Struct) g.type_name = top->extra;
+                g.type_name = preserved_type_name(g.type, top->extra);
                 g.is_flux  = true;
                 if (!top->children.empty() && top->children[0])
                     g.init_value = top->children[0]->value;
@@ -1838,7 +2382,7 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     // is lossy and left GEP-based member access unable
                     // to infer the right C++ type further down the
                     // chain.
-                    if (f.type == IRType::Struct) f.type_name = field->extra;
+                    f.type_name = preserved_type_name(f.type, field->extra);
                     td.fields.push_back(std::move(f));
                 }
                 builder.mod.types.push_back(td);
@@ -1863,7 +2407,7 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                         // payload storage.
                         p.name = "_" + std::to_string(v.payload.size());
                         p.type = map_type(payload_type->extra);
-                        if (p.type == IRType::Struct) p.type_name = payload_type->extra;
+                        p.type_name = preserved_type_name(p.type, payload_type->extra);
                         v.payload.push_back(std::move(p));
                     }
                     ed.variants.push_back(std::move(v));
@@ -1988,14 +2532,14 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                         IRParam p;
                         p.name = c->value;
                         p.type = map_type(c->extra);
-                        if (p.type == IRType::Struct) p.type_name = c->extra;
+                        p.type_name = preserved_type_name(p.type, c->extra);
                         params.push_back(std::move(p));
                     } else if (c->kind == NodeKind::Block) {
                         has_body = true;
                     }
                 }
                 bool is_async = (top->kind == NodeKind::AsyncPulseDecl);
-                std::string ret_type_name = (ret == IRType::Struct) ? top->extra2 : "";
+                std::string ret_type_name = preserved_type_name(ret, top->extra2);
                 builder.begin_function(fn_name, ret, params, is_async, ret_type_name);
 
                 if (!has_body) {
@@ -2024,6 +2568,14 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                 // and put the previous map back afterwards so one function's
                 // parameter names never leak into the next.
                 auto saved_var_types = builder.var_types;
+                auto saved_aliases = builder.binding_aliases;
+                auto saved_loops = builder.loop_stack;
+                auto saved_frames = builder.scope_frames;
+                bool saved_self_ptr = builder.self_is_ptr;
+                builder.binding_aliases.clear();
+                builder.loop_stack.clear();
+                builder.scope_frames.clear();
+                builder.self_is_ptr = false;
                 for (auto& c : top->children) {
                     if (!c || c->kind != NodeKind::FieldDecl || c->value.empty() || c->extra.empty()) continue;
                     std::string pty = c->extra;
@@ -2045,6 +2597,10 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                 if (ret == IRType::Void)
                     builder.emit(IROpcode::Ret, "", {"void"});
                 builder.var_types = std::move(saved_var_types);
+                builder.binding_aliases = std::move(saved_aliases);
+                builder.loop_stack = std::move(saved_loops);
+                builder.scope_frames = std::move(saved_frames);
+                builder.self_is_ptr = saved_self_ptr;
                 // Reset so the next top-level node (if it's a bare
                 // statement, not another declaration) correctly
                 // triggers creation of its own implicit main() rather
@@ -2066,7 +2622,7 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                 IRFunction fn;
                 fn.name      = top->value;
                 fn.ret_type  = map_type(top->extra2);
-                if (fn.ret_type == IRType::Struct) fn.ret_type_name = top->extra2;
+                fn.ret_type_name = preserved_type_name(fn.ret_type, top->extra2);
                 fn.is_extern = true;
                 // top->extra carries the ABI string parsed after the
                 // `extern` keyword (see parse_extern_decl / extra =
@@ -2078,7 +2634,7 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     IRParam p;
                     p.name = c->value;
                     p.type = map_type(c->extra);
-                    if (p.type == IRType::Struct) p.type_name = c->extra;
+                    p.type_name = preserved_type_name(p.type, c->extra);
                     fn.params.push_back(std::move(p));
                 }
                 builder.mod.functions.push_back(std::move(fn));
@@ -2103,7 +2659,7 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     if (!method) continue;
                     std::string mname = top->extra + "::" + method->value;
                     IRType      mret  = map_type(method->extra2);
-                    std::string mret_type_name = (mret == IRType::Struct) ? method->extra2 : "";
+                    std::string mret_type_name = preserved_type_name(mret, method->extra2);
                     std::vector<IRParam> mparams;
                     IRParam self_p; self_p.name = "self"; self_p.type = IRType::Ptr;
                     self_p.type_name = top->extra; // implicit self, receiver's realm/type name
@@ -2125,15 +2681,34 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                         IRParam mp;
                         mp.name = p->value;
                         mp.type = map_type(p->extra);
-                        if (mp.type == IRType::Struct) mp.type_name = p->extra;
+                        mp.type_name = preserved_type_name(mp.type, p->extra);
                         mparams.push_back(std::move(mp));
                     }
                     builder.begin_function(mname, mret, mparams, false, mret_type_name);
+                    auto saved_var_types = builder.var_types;
+                    auto saved_aliases = builder.binding_aliases;
+                    auto saved_loops = builder.loop_stack;
+                    auto saved_frames = builder.scope_frames;
+                    bool saved_self_ptr = builder.self_is_ptr;
+                    builder.binding_aliases.clear();
+                    builder.loop_stack.clear();
+                    builder.scope_frames.clear();
+                    builder.self_is_ptr = true;
                     builder.var_types["self"] = top->extra; // for obj.method() resolution inside this method's own body
+                    for (auto& prm : mparams) {
+                        if (prm.name == "self" || prm.type_name.empty()) continue;
+                        builder.var_types[prm.name] =
+                            fntype::strip_qualifiers(prm.type_name);
+                    }
                     for (auto& c : method->children) {
                         if (c && c->kind == NodeKind::Block) lower_block(*c, builder);
                     }
                     if (mret == IRType::Void) builder.emit(IROpcode::Ret, "", {"void"});
+                    builder.var_types = std::move(saved_var_types);
+                    builder.binding_aliases = std::move(saved_aliases);
+                    builder.loop_stack = std::move(saved_loops);
+                    builder.scope_frames = std::move(saved_frames);
+                    builder.self_is_ptr = saved_self_ptr;
                     builder.cur_fn  = nullptr;
                     builder.cur_blk = nullptr;
                 }
