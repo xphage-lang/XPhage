@@ -2,7 +2,7 @@
 name    = "xphage"
 version = "0.1.0"
 authors = ["AeonCoreX Lab"]
-desc    = "X-Phage Language Compiler & Runtime"
+desc    = "XPhage Language Compiler & Runtime"
 license = "AGPL-3.0"
 repo    = "https://github.com/AeonCoreX-Lab/X-Phage"
 edition = "2025"
