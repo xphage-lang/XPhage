@@ -16,9 +16,11 @@
 // straightforward stdlib wrapper like math/string/io.
 // ============================================================
 
-// Placeholder signature — calling this from a real program will
-// link but always returns a Result indicating "not implemented",
-// until Phase 10 lands.
+// DECLARED ONLY: the one forge below is a data shape, so
+// API-shaped code can name it; there are no solver pulses to
+// call. (If pulses are declared here before an implementation
+// exists, calling one is a hard compile-time error, XP2072,
+// like the ai module -- never a silent stub.)
 forge SolveResult {
     success: bool = false
     error:   str  = "solver module not yet implemented (Phase 10)"
