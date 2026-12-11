@@ -226,7 +226,10 @@ XpStr* xprt_str_format(const char* fmt, ...) {
 
 int64_t xprt_str_len(XpStr* s)  { return s ? s->len : 0; }
 int xprt_str_eq(XpStr* a, XpStr* b) {
-    if (!a || !b) return a == b;
+    /* A null XpStr is the empty string (xprt_str_cmp/xprt_str_len
+     * already treat it so); equality must agree, or a default ""
+     * field compares unequal to an explicit "" on LLVM only. */
+    if (!a || !b) return xprt_str_len(a) == xprt_str_len(b);
     return a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0;
 }
 int xprt_str_cmp(XpStr* a, XpStr* b) {
@@ -486,7 +489,7 @@ void*   xprt_vec_pop(XpVec* v) {
         xprt_panic(xprt_str_new("Vec.pop: empty Vec"));
     return v->data[--v->len];
 }
-int64_t xprt_vec_len(XpVec* v) { return v->len; }
+int64_t xprt_vec_len(XpVec* v) { return v ? v->len : 0; }  /* null Vec = empty */
 void    xprt_vec_free(XpVec* v) { if (v) { free(v->data); free(v); } }
 XpVec* xprt_vec_clone(const XpVec* v) {
     // Shallow copy of the slots. Elements are 8-byte payload slots (ints,
@@ -662,6 +665,7 @@ static void xp_h_clear(XpHTable* t) {
 }
 static XpVec* xp_h_collect(XpHTable* t, int values) {
     XpVec* v = xprt_vec_new();
+    if (!t) return v;   /* null Map/Set = empty */
     for (int64_t i = 0; i < t->cap; i++)
         if (t->e[i].state == XP_H_FULL)
             xprt_vec_push(v, (void*)(uintptr_t)(values ? t->e[i].val : t->e[i].key));
@@ -2595,4 +2599,817 @@ int64_t xprt_tls_close(int64_t h) {
 /* 1 when an OpenSSL library can be loaded, else 0. */
 int64_t xprt_tls_available(void) {
     return xp_tls_load() == 0 ? 1 : 0;
+}
+
+/* ─────────────────────────────────────────────────────────────
+ * crypt via OpenSSL — NEVER hand-rolled crypto.
+ *
+ * Same runtime-loading discipline as TLS above, against
+ * libcrypto (the EVP layer): generated programs neither link
+ * nor start-depend on OpenSSL; a machine without OpenSSL 3/4
+ * gets a loud failure naming what to install, never a stub
+ * answer. Only high-level EVP APIs are used (digest, HMAC,
+ * AES-256-GCM, RSA OAEP/PSS, Ed25519, X25519, RAND_bytes);
+ * hex/base64 encoding lives in library/crypt/crypt.xh (it is
+ * encoding, not cryptography, and works without OpenSSL).
+ *
+ * Contract (mirrors the fs/net primitives): status calls
+ * return 0 on success, else an IoError-style kind (7 invalid
+ * input, 8 crypto/OpenSSL failure) with text in
+ * xprt_fs_errmsg(); string results land in the shared result
+ * slot (xprt_fs_result), a second result (private key) in
+ * xprt_crypt_result2(). Verify calls return 1 valid / 0
+ * invalid (malformed signature or key is simply invalid).
+ * Binary outputs are hex; inputs that are keys/ciphertext/
+ * signatures are hex (PEM for RSA). Plaintext/message/data
+ * are C strings, so they truncate at NUL like io/net str.
+ * ───────────────────────────────────────────────────────────── */
+static char*  xp_result2_buf = NULL;
+static size_t xp_result2_cap = 0;
+static void xp_result2_setn(const char* s, size_t n) {
+    if (xp_result2_cap < n + 1) {
+        size_t cap = n + 64;
+        char* nb = (char*)realloc(xp_result2_buf, cap);
+        if (!nb) { xp_result2_buf = NULL; xp_result2_cap = 0; return; }
+        xp_result2_buf = nb; xp_result2_cap = cap;
+    }
+    memcpy(xp_result2_buf, s, n);
+    xp_result2_buf[n] = '\0';
+}
+const char* xprt_crypt_result2(void) { return xp_result2_buf ? xp_result2_buf : ""; }
+
+typedef void xp_evp_md;
+typedef void xp_evp_md_ctx;
+typedef void xp_evp_cipher;
+typedef void xp_evp_cipher_ctx;
+typedef void xp_evp_pkey;
+typedef void xp_evp_pkey_ctx;
+typedef void xp_bio;
+typedef void xp_bio_method;
+
+static struct {
+    int tried;
+    int loaded;
+    const xp_evp_md* (*EVP_get_digestbyname)(const char*);
+    const xp_evp_md* (*EVP_sha256)(void);
+    xp_evp_md_ctx* (*EVP_MD_CTX_new)(void);
+    void (*EVP_MD_CTX_free)(xp_evp_md_ctx*);
+    int (*EVP_DigestInit_ex)(xp_evp_md_ctx*, const xp_evp_md*, void*);
+    int (*EVP_DigestUpdate)(xp_evp_md_ctx*, const void*, size_t);
+    int (*EVP_DigestFinal_ex)(xp_evp_md_ctx*, unsigned char*, unsigned int*);
+    unsigned char* (*HMAC)(const xp_evp_md*, const void*, int,
+                           const unsigned char*, size_t, unsigned char*, unsigned int*);
+    int (*RAND_bytes)(unsigned char*, int);
+    const xp_evp_cipher* (*EVP_aes_256_gcm)(void);
+    xp_evp_cipher_ctx* (*EVP_CIPHER_CTX_new)(void);
+    void (*EVP_CIPHER_CTX_free)(xp_evp_cipher_ctx*);
+    int (*EVP_EncryptInit_ex)(xp_evp_cipher_ctx*, const xp_evp_cipher*, void*,
+                              const unsigned char*, const unsigned char*);
+    int (*EVP_EncryptUpdate)(xp_evp_cipher_ctx*, unsigned char*, int*,
+                             const unsigned char*, int);
+    int (*EVP_EncryptFinal_ex)(xp_evp_cipher_ctx*, unsigned char*, int*);
+    int (*EVP_DecryptInit_ex)(xp_evp_cipher_ctx*, const xp_evp_cipher*, void*,
+                              const unsigned char*, const unsigned char*);
+    int (*EVP_DecryptUpdate)(xp_evp_cipher_ctx*, unsigned char*, int*,
+                             const unsigned char*, int);
+    int (*EVP_DecryptFinal_ex)(xp_evp_cipher_ctx*, unsigned char*, int*);
+    int (*EVP_CIPHER_CTX_ctrl)(xp_evp_cipher_ctx*, int, int, void*);
+    xp_evp_pkey_ctx* (*EVP_PKEY_CTX_new_from_name)(void*, const char*, const char*);
+    xp_evp_pkey_ctx* (*EVP_PKEY_CTX_new)(xp_evp_pkey*, void*);
+    void (*EVP_PKEY_CTX_free)(xp_evp_pkey_ctx*);
+    int (*EVP_PKEY_keygen_init)(xp_evp_pkey_ctx*);
+    int (*EVP_PKEY_keygen)(xp_evp_pkey_ctx*, xp_evp_pkey**);
+    int (*EVP_PKEY_CTX_set_rsa_keygen_bits)(xp_evp_pkey_ctx*, int);
+    int (*EVP_PKEY_encrypt_init)(xp_evp_pkey_ctx*);
+    int (*EVP_PKEY_encrypt)(xp_evp_pkey_ctx*, unsigned char*, size_t*,
+                            const unsigned char*, size_t);
+    int (*EVP_PKEY_decrypt_init)(xp_evp_pkey_ctx*);
+    int (*EVP_PKEY_decrypt)(xp_evp_pkey_ctx*, unsigned char*, size_t*,
+                            const unsigned char*, size_t);
+    int (*EVP_PKEY_CTX_set_rsa_padding)(xp_evp_pkey_ctx*, int);
+    int (*EVP_PKEY_CTX_set_rsa_oaep_md)(xp_evp_pkey_ctx*, const xp_evp_md*);
+    int (*EVP_PKEY_CTX_set_rsa_mgf1_md)(xp_evp_pkey_ctx*, const xp_evp_md*);
+    int (*EVP_PKEY_CTX_set_rsa_pss_saltlen)(xp_evp_pkey_ctx*, int);
+    int (*EVP_PKEY_derive_init)(xp_evp_pkey_ctx*);
+    int (*EVP_PKEY_derive_set_peer)(xp_evp_pkey_ctx*, xp_evp_pkey*);
+    int (*EVP_PKEY_derive)(xp_evp_pkey_ctx*, unsigned char*, size_t*);
+    void (*EVP_PKEY_free)(xp_evp_pkey*);
+    xp_evp_pkey* (*EVP_PKEY_new_raw_private_key_ex)(void*, const char*, const char*,
+                                                    const unsigned char*, size_t);
+    xp_evp_pkey* (*EVP_PKEY_new_raw_public_key_ex)(void*, const char*, const char*,
+                                                   const unsigned char*, size_t);
+    int (*EVP_PKEY_get_raw_public_key)(const xp_evp_pkey*, unsigned char*, size_t*);
+    int (*EVP_PKEY_get_raw_private_key)(const xp_evp_pkey*, unsigned char*, size_t*);
+    int (*EVP_DigestSignInit)(xp_evp_md_ctx*, xp_evp_pkey_ctx**, const xp_evp_md*,
+                              void*, xp_evp_pkey*);
+    int (*EVP_DigestSignUpdate)(xp_evp_md_ctx*, const void*, size_t);
+    int (*EVP_DigestSignFinal)(xp_evp_md_ctx*, unsigned char*, size_t*);
+    int (*EVP_DigestSign)(xp_evp_md_ctx*, unsigned char*, size_t*,
+                          const unsigned char*, size_t);
+    int (*EVP_DigestVerifyInit)(xp_evp_md_ctx*, xp_evp_pkey_ctx**, const xp_evp_md*,
+                                void*, xp_evp_pkey*);
+    int (*EVP_DigestVerifyUpdate)(xp_evp_md_ctx*, const void*, size_t);
+    int (*EVP_DigestVerifyFinal)(xp_evp_md_ctx*, const unsigned char*, size_t);
+    int (*EVP_DigestVerify)(xp_evp_md_ctx*, const unsigned char*, size_t,
+                            const unsigned char*, size_t);
+    xp_bio* (*BIO_new)(const xp_bio_method*);
+    const xp_bio_method* (*BIO_s_mem)(void);
+    xp_bio* (*BIO_new_mem_buf)(const void*, int);
+    int (*BIO_read)(xp_bio*, void*, int);
+    int (*BIO_free)(xp_bio*);
+    int (*PEM_write_bio_PUBKEY)(xp_bio*, const xp_evp_pkey*);
+    int (*PEM_write_bio_PrivateKey)(xp_bio*, const xp_evp_pkey*, const xp_evp_cipher*,
+                                    const unsigned char*, int, void*, void*);
+    xp_evp_pkey* (*PEM_read_bio_PUBKEY)(xp_bio*, xp_evp_pkey**, void*, void*);
+    xp_evp_pkey* (*PEM_read_bio_PrivateKey)(xp_bio*, xp_evp_pkey**, void*, void*);
+    unsigned long (*ERR_get_error)(void);
+    void (*ERR_error_string_n)(unsigned long, char*, size_t);
+} xp_crypto;
+
+#define XP_CRYPTO_SYM(name) \
+    do { xp_crypto.name = (void*)xp_dl_sym(lib, #name); \
+         if (!xp_crypto.name) ok = 0; } while (0)
+
+static int64_t xp_crypt_fail(int64_t kind, const char* what) {
+    char detail[256] = "";
+    if (xp_crypto.ERR_get_error && xp_crypto.ERR_error_string_n) {
+        unsigned long e = xp_crypto.ERR_get_error();
+        if (e) xp_crypto.ERR_error_string_n(e, detail, sizeof(detail));
+    }
+    if (detail[0])
+        snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf), "%s: %s", what, detail);
+    else
+        snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf), "%s", what);
+    xp_last_kind = kind;
+    return kind;
+}
+
+static int64_t xp_crypto_load(void) {
+    if (xp_crypto.loaded) return 0;
+    if (xp_crypto.tried)
+        return xp_crypt_fail(8, "OpenSSL libcrypto not found (install OpenSSL 3 or 4: libssl3/libssl4 / brew openssl@3 or openssl@4 / MSYS2 openssl)");
+    xp_crypto.tried = 1;
+    static const char* names[] = {
+#ifdef _WIN32
+        "libcrypto-4-x64.dll", "libcrypto-4-arm64.dll", "libcrypto-4.dll",
+        "libcrypto-3-x64.dll", "libcrypto-3-arm64.dll", "libcrypto-3.dll",
+#elif defined(__APPLE__)
+        "/opt/homebrew/opt/openssl@4/lib/libcrypto.4.dylib",
+        "/usr/local/opt/openssl@4/lib/libcrypto.4.dylib",
+        "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+        "libcrypto.4.dylib", "libcrypto.3.dylib", "libcrypto.dylib",
+#else
+        "libcrypto.so.4", "libcrypto.so.3", "libcrypto.so",
+#endif
+        NULL
+    };
+    xp_dl_t lib = NULL;
+    for (int i = 0; names[i] && !lib; i++) lib = xp_dl_open(names[i]);
+    if (!lib)
+        return xp_crypt_fail(8, "OpenSSL libcrypto not found (install OpenSSL 3 or 4: libssl3/libssl4 / brew openssl@3 or openssl@4 / MSYS2 openssl)");
+    int ok = 1;
+    XP_CRYPTO_SYM(EVP_get_digestbyname); XP_CRYPTO_SYM(EVP_sha256);
+    XP_CRYPTO_SYM(EVP_MD_CTX_new); XP_CRYPTO_SYM(EVP_MD_CTX_free);
+    XP_CRYPTO_SYM(EVP_DigestInit_ex); XP_CRYPTO_SYM(EVP_DigestUpdate);
+    XP_CRYPTO_SYM(EVP_DigestFinal_ex); XP_CRYPTO_SYM(HMAC);
+    XP_CRYPTO_SYM(RAND_bytes); XP_CRYPTO_SYM(EVP_aes_256_gcm);
+    XP_CRYPTO_SYM(EVP_CIPHER_CTX_new); XP_CRYPTO_SYM(EVP_CIPHER_CTX_free);
+    XP_CRYPTO_SYM(EVP_EncryptInit_ex); XP_CRYPTO_SYM(EVP_EncryptUpdate);
+    XP_CRYPTO_SYM(EVP_EncryptFinal_ex); XP_CRYPTO_SYM(EVP_DecryptInit_ex);
+    XP_CRYPTO_SYM(EVP_DecryptUpdate); XP_CRYPTO_SYM(EVP_DecryptFinal_ex);
+    XP_CRYPTO_SYM(EVP_CIPHER_CTX_ctrl);
+    XP_CRYPTO_SYM(EVP_PKEY_CTX_new_from_name); XP_CRYPTO_SYM(EVP_PKEY_CTX_new);
+    XP_CRYPTO_SYM(EVP_PKEY_CTX_free); XP_CRYPTO_SYM(EVP_PKEY_keygen_init);
+    XP_CRYPTO_SYM(EVP_PKEY_keygen); XP_CRYPTO_SYM(EVP_PKEY_CTX_set_rsa_keygen_bits);
+    XP_CRYPTO_SYM(EVP_PKEY_encrypt_init); XP_CRYPTO_SYM(EVP_PKEY_encrypt);
+    XP_CRYPTO_SYM(EVP_PKEY_decrypt_init); XP_CRYPTO_SYM(EVP_PKEY_decrypt);
+    XP_CRYPTO_SYM(EVP_PKEY_CTX_set_rsa_padding);
+    XP_CRYPTO_SYM(EVP_PKEY_CTX_set_rsa_oaep_md);
+    XP_CRYPTO_SYM(EVP_PKEY_CTX_set_rsa_mgf1_md);
+    XP_CRYPTO_SYM(EVP_PKEY_CTX_set_rsa_pss_saltlen);
+    XP_CRYPTO_SYM(EVP_PKEY_derive_init); XP_CRYPTO_SYM(EVP_PKEY_derive_set_peer);
+    XP_CRYPTO_SYM(EVP_PKEY_derive); XP_CRYPTO_SYM(EVP_PKEY_free);
+    XP_CRYPTO_SYM(EVP_PKEY_new_raw_private_key_ex);
+    XP_CRYPTO_SYM(EVP_PKEY_new_raw_public_key_ex);
+    XP_CRYPTO_SYM(EVP_PKEY_get_raw_public_key);
+    XP_CRYPTO_SYM(EVP_PKEY_get_raw_private_key);
+    XP_CRYPTO_SYM(EVP_DigestSignInit); XP_CRYPTO_SYM(EVP_DigestSignUpdate);
+    XP_CRYPTO_SYM(EVP_DigestSignFinal); XP_CRYPTO_SYM(EVP_DigestSign);
+    XP_CRYPTO_SYM(EVP_DigestVerifyInit); XP_CRYPTO_SYM(EVP_DigestVerifyUpdate);
+    XP_CRYPTO_SYM(EVP_DigestVerifyFinal); XP_CRYPTO_SYM(EVP_DigestVerify);
+    XP_CRYPTO_SYM(BIO_new); XP_CRYPTO_SYM(BIO_s_mem);
+    XP_CRYPTO_SYM(BIO_new_mem_buf); XP_CRYPTO_SYM(BIO_read);
+    XP_CRYPTO_SYM(BIO_free); XP_CRYPTO_SYM(PEM_write_bio_PUBKEY);
+    XP_CRYPTO_SYM(PEM_write_bio_PrivateKey); XP_CRYPTO_SYM(PEM_read_bio_PUBKEY);
+    XP_CRYPTO_SYM(PEM_read_bio_PrivateKey);
+    xp_crypto.ERR_get_error = (void*)xp_dl_sym(lib, "ERR_get_error");
+    xp_crypto.ERR_error_string_n = (void*)xp_dl_sym(lib, "ERR_error_string_n");
+    if (!ok)
+        return xp_crypt_fail(8, "OpenSSL libcrypto found but missing required symbols (need OpenSSL 3.x or 4.x)");
+    xp_crypto.loaded = 1;
+    return 0;
+}
+
+/* hex helpers (encoding only) */
+static void xp_hex_encode(const unsigned char* in, size_t n, int second) {
+    static const char* digits = "0123456789abcdef";
+    char* out = (char*)malloc(n * 2 + 1);
+    if (!out) { if (second) xp_result2_setn("", 0); else xp_result_set(""); return; }
+    for (size_t i = 0; i < n; i++) {
+        out[i * 2] = digits[in[i] >> 4];
+        out[i * 2 + 1] = digits[in[i] & 15];
+    }
+    out[n * 2] = '\0';
+    if (second) xp_result2_setn(out, n * 2); else xp_result_setn(out, n * 2);
+    free(out);
+}
+/* Decode hex into a fresh buffer; NULL on malformed input. */
+static unsigned char* xp_hex_decode(const char* hex, size_t* out_len) {
+    if (!hex) return NULL;
+    size_t n = strlen(hex);
+    if (n % 2 != 0) return NULL;
+    unsigned char* out = (unsigned char*)malloc(n / 2 + 1);
+    if (!out) return NULL;
+    for (size_t i = 0; i < n / 2; i++) {
+        int v[2];
+        for (int k = 0; k < 2; k++) {
+            char c = hex[i * 2 + k];
+            if (c >= '0' && c <= '9') v[k] = c - '0';
+            else if (c >= 'a' && c <= 'f') v[k] = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') v[k] = c - 'A' + 10;
+            else { free(out); return NULL; }
+        }
+        out[i] = (unsigned char)(v[0] * 16 + v[1]);
+    }
+    *out_len = n / 2;
+    return out;
+}
+
+int64_t xprt_crypt_hash(const char* algo, const char* data) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    const xp_evp_md* md = xp_crypto.EVP_get_digestbyname(algo ? algo : "");
+    if (!md) return xp_crypt_fail(7, "unknown digest algorithm");
+    xp_evp_md_ctx* ctx = xp_crypto.EVP_MD_CTX_new();
+    unsigned char out[64]; unsigned int out_len = 0;
+    int ok = ctx &&
+        xp_crypto.EVP_DigestInit_ex(ctx, md, NULL) == 1 &&
+        xp_crypto.EVP_DigestUpdate(ctx, data ? data : "", data ? strlen(data) : 0) == 1 &&
+        xp_crypto.EVP_DigestFinal_ex(ctx, out, &out_len) == 1;
+    if (ctx) xp_crypto.EVP_MD_CTX_free(ctx);
+    if (!ok) return xp_crypt_fail(8, "digest failed");
+    xp_hex_encode(out, out_len, 0);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+int64_t xprt_crypt_hash_file(const char* path) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    FILE* f = fopen(path ? path : "", "rb");
+    if (!f) return xp_fail();
+    xp_evp_md_ctx* ctx = xp_crypto.EVP_MD_CTX_new();
+    int ok = ctx && xp_crypto.EVP_DigestInit_ex(ctx, xp_crypto.EVP_sha256(), NULL) == 1;
+    unsigned char buf[65536]; size_t r;
+    while (ok && (r = fread(buf, 1, sizeof(buf), f)) > 0)
+        ok = xp_crypto.EVP_DigestUpdate(ctx, buf, r) == 1;
+    if (ferror(f)) ok = 0;
+    fclose(f);
+    unsigned char out[64]; unsigned int out_len = 0;
+    if (ok) ok = xp_crypto.EVP_DigestFinal_ex(ctx, out, &out_len) == 1;
+    if (ctx) xp_crypto.EVP_MD_CTX_free(ctx);
+    if (!ok) return xp_crypt_fail(8, "hash_file_sha256 failed");
+    xp_hex_encode(out, out_len, 0);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+int64_t xprt_crypt_hmac(const char* algo, const char* data, const char* key) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    const xp_evp_md* md = xp_crypto.EVP_get_digestbyname(algo ? algo : "");
+    if (!md) return xp_crypt_fail(7, "unknown digest algorithm");
+    unsigned char out[64]; unsigned int out_len = 0;
+    if (!xp_crypto.HMAC(md, key ? key : "", (int)(key ? strlen(key) : 0),
+                        (const unsigned char*)(data ? data : ""),
+                        data ? strlen(data) : 0, out, &out_len))
+        return xp_crypt_fail(8, "HMAC failed");
+    xp_hex_encode(out, out_len, 0);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+int64_t xprt_crypt_rand_bytes(int64_t n) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    if (n < 0 || n > 1048576) return xp_crypt_fail(7, "crypt_rand_bytes: byte count out of range (0..1048576)");
+    unsigned char* buf = (unsigned char*)malloc((size_t)n + 1);
+    if (!buf) return xp_crypt_fail(8, "out of memory");
+    if (n > 0 && xp_crypto.RAND_bytes(buf, (int)n) != 1) {
+        free(buf); return xp_crypt_fail(8, "secure random generation failed");
+    }
+    xp_hex_encode(buf, (size_t)n, 0);
+    free(buf);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+/* Uniform in [lo, hi) via rejection sampling on RAND_bytes. */
+int64_t xprt_crypt_rand_int(int64_t lo, int64_t hi) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    if (hi <= lo) return xp_crypt_fail(7, "crypt_rand_int: hi must be greater than lo");
+    uint64_t span = (uint64_t)hi - (uint64_t)lo;
+    uint64_t limit = UINT64_MAX - (UINT64_MAX % span);
+    uint64_t v = 0;
+    do {
+        if (xp_crypto.RAND_bytes((unsigned char*)&v, 8) != 1)
+            return xp_crypt_fail(8, "secure random generation failed");
+    } while (v >= limit);
+    int64_t result = lo + (int64_t)(v % span);
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%lld", (long long)result);
+    xp_result_set(tmp);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+int64_t xprt_crypt_uuid(int64_t version) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    if (version != 4 && version != 7)
+        return xp_crypt_fail(7, "uuid version must be 4 or 7");
+    unsigned char b[16];
+    if (xp_crypto.RAND_bytes(b, 16) != 1)
+        return xp_crypt_fail(8, "secure random generation failed");
+    if (version == 7) {
+        uint64_t ms = (uint64_t)xprt_sys_time_ms();
+        for (int i = 5; i >= 0; i--) { b[i] = (unsigned char)(ms & 0xff); ms >>= 8; }
+    }
+    b[6] = (unsigned char)((b[6] & 0x0f) | (version << 4));
+    b[8] = (unsigned char)((b[8] & 0x3f) | 0x80);
+    char out[37];
+    snprintf(out, sizeof(out),
+             "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+             b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    xp_result_set(out);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+/* AES-256-GCM: key 32 bytes hex, iv 12 bytes hex, result hex of
+ * ciphertext||tag(16). Decrypt reverses; any failure is a status
+ * error (the XPhage layer maps it to "" per the declared API). */
+int64_t xprt_crypt_aes_encrypt(const char* plain, const char* key_hex, const char* iv_hex) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    size_t klen = 0, ilen = 0;
+    unsigned char* key = xp_hex_decode(key_hex, &klen);
+    unsigned char* iv = xp_hex_decode(iv_hex, &ilen);
+    if (!key || klen != 32 || !iv || ilen != 12) {
+        free(key); free(iv);
+        return xp_crypt_fail(7, "aes_encrypt: key must be 32 bytes hex and iv 12 bytes hex");
+    }
+    size_t plen = plain ? strlen(plain) : 0;
+    unsigned char* out = (unsigned char*)malloc(plen + 16 + 1);
+    xp_evp_cipher_ctx* ctx = xp_crypto.EVP_CIPHER_CTX_new();
+    int len = 0, ok = ctx && out &&
+        xp_crypto.EVP_EncryptInit_ex(ctx, xp_crypto.EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+        xp_crypto.EVP_CIPHER_CTX_ctrl(ctx, 0x9 /* EVP_CTRL_GCM_SET_IVLEN */, 12, NULL) == 1 &&
+        xp_crypto.EVP_EncryptInit_ex(ctx, NULL, NULL, key, iv) == 1 &&
+        xp_crypto.EVP_EncryptUpdate(ctx, out, &len,
+            (const unsigned char*)(plain ? plain : ""), (int)plen) == 1;
+    int total = ok ? len : 0;
+    if (ok) ok = xp_crypto.EVP_EncryptFinal_ex(ctx, out + total, &len) == 1;
+    if (ok) { total += len;
+        ok = xp_crypto.EVP_CIPHER_CTX_ctrl(ctx, 0x10 /* EVP_CTRL_GCM_GET_TAG */,
+                                           16, out + total) == 1;
+    }
+    if (ctx) xp_crypto.EVP_CIPHER_CTX_free(ctx);
+    free(key); free(iv);
+    if (!ok) { free(out); return xp_crypt_fail(8, "aes_encrypt failed"); }
+    xp_hex_encode(out, (size_t)total + 16, 0);
+    free(out);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+int64_t xprt_crypt_aes_decrypt(const char* ct_hex, const char* key_hex, const char* iv_hex) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    size_t klen = 0, ilen = 0, clen = 0;
+    unsigned char* key = xp_hex_decode(key_hex, &klen);
+    unsigned char* iv = xp_hex_decode(iv_hex, &ilen);
+    unsigned char* ct = xp_hex_decode(ct_hex, &clen);
+    if (!key || klen != 32 || !iv || ilen != 12 || !ct || clen < 16) {
+        free(key); free(iv); free(ct);
+        return xp_crypt_fail(7, "aes_decrypt: key must be 32 bytes hex, iv 12 bytes hex, ciphertext hex with 16-byte tag");
+    }
+    size_t plen = clen - 16;
+    unsigned char* out = (unsigned char*)malloc(plen + 1);
+    xp_evp_cipher_ctx* ctx = xp_crypto.EVP_CIPHER_CTX_new();
+    int len = 0, ok = ctx && out &&
+        xp_crypto.EVP_DecryptInit_ex(ctx, xp_crypto.EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+        xp_crypto.EVP_CIPHER_CTX_ctrl(ctx, 0x9, 12, NULL) == 1 &&
+        xp_crypto.EVP_DecryptInit_ex(ctx, NULL, NULL, key, iv) == 1 &&
+        xp_crypto.EVP_DecryptUpdate(ctx, out, &len, ct, (int)plen) == 1;
+    int total = ok ? len : 0;
+    if (ok) ok = xp_crypto.EVP_CIPHER_CTX_ctrl(ctx, 0x11 /* EVP_CTRL_GCM_SET_TAG */,
+                                               16, ct + plen) == 1;
+    /* Final verifies the tag: a tampered ciphertext fails here. */
+    if (ok) ok = xp_crypto.EVP_DecryptFinal_ex(ctx, out + total, &len) == 1;
+    if (ctx) xp_crypto.EVP_CIPHER_CTX_free(ctx);
+    free(key); free(iv); free(ct);
+    if (!ok) { free(out); return xp_crypt_fail(8, "aes_decrypt failed (wrong key/iv or tampered ciphertext)"); }
+    total += len;
+    xp_result_setn((const char*)out, (size_t)total);
+    free(out);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+static xp_evp_pkey* xp_keygen(const char* name, int rsa_bits) {
+    xp_evp_pkey_ctx* ctx = xp_crypto.EVP_PKEY_CTX_new_from_name(NULL, name, NULL);
+    if (!ctx) return NULL;
+    xp_evp_pkey* pkey = NULL;
+    int ok = xp_crypto.EVP_PKEY_keygen_init(ctx) == 1;
+    if (ok && rsa_bits > 0)
+        ok = xp_crypto.EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, rsa_bits) == 1;
+    if (ok) ok = xp_crypto.EVP_PKEY_keygen(ctx, &pkey) == 1;
+    xp_crypto.EVP_PKEY_CTX_free(ctx);
+    if (!ok) { if (pkey) xp_crypto.EVP_PKEY_free(pkey); return NULL; }
+    return pkey;
+}
+
+static int xp_pem_write(xp_evp_pkey* pkey, int private_key, int second) {
+    xp_bio* bio = xp_crypto.BIO_new(xp_crypto.BIO_s_mem());
+    if (!bio) return 0;
+    int ok = private_key
+        ? xp_crypto.PEM_write_bio_PrivateKey(bio, pkey, NULL, NULL, 0, NULL, NULL) == 1
+        : xp_crypto.PEM_write_bio_PUBKEY(bio, pkey) == 1;
+    char buf[8192]; int r;
+    size_t total = 0;
+    char* all = NULL;
+    while (ok && (r = xp_crypto.BIO_read(bio, buf, (int)sizeof(buf))) > 0) {
+        char* nb = (char*)realloc(all, total + (size_t)r + 1);
+        if (!nb) { ok = 0; break; }
+        all = nb;
+        memcpy(all + total, buf, (size_t)r);
+        total += (size_t)r;
+    }
+    xp_crypto.BIO_free(bio);
+    if (ok) {
+        if (second) xp_result2_setn(all ? all : "", total);
+        else xp_result_setn(all ? all : "", total);
+    }
+    free(all);
+    return ok;
+}
+
+static xp_evp_pkey* xp_pem_read(const char* pem, int private_key) {
+    if (!pem || !*pem) return NULL;
+    xp_bio* bio = xp_crypto.BIO_new_mem_buf(pem, -1);
+    if (!bio) return NULL;
+    xp_evp_pkey* pkey = private_key
+        ? xp_crypto.PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL)
+        : xp_crypto.PEM_read_bio_PUBKEY(bio, NULL, NULL, NULL);
+    xp_crypto.BIO_free(bio);
+    return pkey;
+}
+
+int64_t xprt_crypt_rsa_generate(int64_t bits) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    if (bits < 2048 || bits > 8192)
+        return xp_crypt_fail(7, "rsa_generate: bits must be between 2048 and 8192");
+    xp_evp_pkey* pkey = xp_keygen("RSA", (int)bits);
+    if (!pkey) return xp_crypt_fail(8, "RSA key generation failed");
+    int ok = xp_pem_write(pkey, 0, 0) && xp_pem_write(pkey, 1, 1);
+    xp_crypto.EVP_PKEY_free(pkey);
+    if (!ok) return xp_crypt_fail(8, "RSA key PEM encoding failed");
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+/* RSA OAEP with SHA-256 (encrypt) / PSS with SHA-256 (sign). */
+static int64_t xp_rsa_crypt(const char* data, const char* pem, int encrypt) {
+    xp_evp_pkey* pkey = xp_pem_read(pem, !encrypt);
+    if (!pkey)
+        return xp_crypt_fail(7, encrypt ? "rsa_encrypt: invalid public key PEM"
+                                        : "rsa_decrypt: invalid private key PEM");
+    xp_evp_pkey_ctx* ctx = xp_crypto.EVP_PKEY_CTX_new(pkey, NULL);
+    unsigned char* in = NULL; size_t in_len = 0;
+    if (encrypt) { in = (unsigned char*)(data ? data : ""); in_len = data ? strlen(data) : 0; }
+    else in = xp_hex_decode(data, &in_len);
+    unsigned char* out = NULL; size_t out_len = 0;
+    int ok = ctx && in &&
+        (encrypt ? xp_crypto.EVP_PKEY_encrypt_init(ctx)
+                 : xp_crypto.EVP_PKEY_decrypt_init(ctx)) == 1 &&
+        xp_crypto.EVP_PKEY_CTX_set_rsa_padding(ctx, 4 /* RSA_PKCS1_OAEP_PADDING */) == 1 &&
+        xp_crypto.EVP_PKEY_CTX_set_rsa_oaep_md(ctx, xp_crypto.EVP_sha256()) == 1 &&
+        xp_crypto.EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, xp_crypto.EVP_sha256()) == 1 &&
+        (encrypt ? xp_crypto.EVP_PKEY_encrypt(ctx, NULL, &out_len, in, in_len)
+                 : xp_crypto.EVP_PKEY_decrypt(ctx, NULL, &out_len, in, in_len)) == 1;
+    if (ok) {
+        out = (unsigned char*)malloc(out_len + 1);
+        ok = out && (encrypt ? xp_crypto.EVP_PKEY_encrypt(ctx, out, &out_len, in, in_len)
+                             : xp_crypto.EVP_PKEY_decrypt(ctx, out, &out_len, in, in_len)) == 1;
+    }
+    if (ctx) xp_crypto.EVP_PKEY_CTX_free(ctx);
+    xp_crypto.EVP_PKEY_free(pkey);
+    if (!encrypt) free(in);
+    if (!ok) { free(out); return xp_crypt_fail(8, encrypt ? "rsa_encrypt failed (data too long for key?)"
+                                                           : "rsa_decrypt failed"); }
+    if (encrypt) xp_hex_encode(out, out_len, 0);
+    else xp_result_setn((const char*)out, out_len);
+    free(out);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+int64_t xprt_crypt_rsa_encrypt(const char* data, const char* public_pem) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    return xp_rsa_crypt(data, public_pem, 1);
+}
+int64_t xprt_crypt_rsa_decrypt(const char* ct_hex, const char* private_pem) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    return xp_rsa_crypt(ct_hex, private_pem, 0);
+}
+
+int64_t xprt_crypt_rsa_sign(const char* data, const char* private_pem) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    xp_evp_pkey* pkey = xp_pem_read(private_pem, 1);
+    if (!pkey) return xp_crypt_fail(7, "rsa_sign: invalid private key PEM");
+    xp_evp_md_ctx* ctx = xp_crypto.EVP_MD_CTX_new();
+    xp_evp_pkey_ctx* pctx = NULL;
+    unsigned char* sig = NULL; size_t sig_len = 0;
+    int ok = ctx &&
+        xp_crypto.EVP_DigestSignInit(ctx, &pctx, xp_crypto.EVP_sha256(), NULL, pkey) == 1 &&
+        xp_crypto.EVP_PKEY_CTX_set_rsa_padding(pctx, 6 /* RSA_PKCS1_PSS_PADDING */) == 1 &&
+        xp_crypto.EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, -1 /* digest length */) == 1 &&
+        xp_crypto.EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, xp_crypto.EVP_sha256()) == 1 &&
+        xp_crypto.EVP_DigestSignUpdate(ctx, data ? data : "", data ? strlen(data) : 0) == 1 &&
+        xp_crypto.EVP_DigestSignFinal(ctx, NULL, &sig_len) == 1;
+    if (ok) {
+        sig = (unsigned char*)malloc(sig_len + 1);
+        ok = sig && xp_crypto.EVP_DigestSignFinal(ctx, sig, &sig_len) == 1;
+    }
+    if (ctx) xp_crypto.EVP_MD_CTX_free(ctx);
+    xp_crypto.EVP_PKEY_free(pkey);
+    if (!ok) { free(sig); return xp_crypt_fail(8, "rsa_sign failed"); }
+    xp_hex_encode(sig, sig_len, 0);
+    free(sig);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+/* 1 valid, 0 invalid (including malformed key/signature). */
+int64_t xprt_crypt_rsa_verify(const char* data, const char* sig_hex, const char* public_pem) {
+    if (xp_crypto_load()) return 0;
+    xp_evp_pkey* pkey = xp_pem_read(public_pem, 0);
+    size_t sig_len = 0;
+    unsigned char* sig = xp_hex_decode(sig_hex, &sig_len);
+    if (!pkey || !sig) {
+        if (pkey) xp_crypto.EVP_PKEY_free(pkey);
+        free(sig);
+        return 0;
+    }
+    xp_evp_md_ctx* ctx = xp_crypto.EVP_MD_CTX_new();
+    xp_evp_pkey_ctx* pctx = NULL;
+    int ok = ctx &&
+        xp_crypto.EVP_DigestVerifyInit(ctx, &pctx, xp_crypto.EVP_sha256(), NULL, pkey) == 1 &&
+        xp_crypto.EVP_PKEY_CTX_set_rsa_padding(pctx, 6) == 1 &&
+        xp_crypto.EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, -2 /* auto recover */) == 1 &&
+        xp_crypto.EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, xp_crypto.EVP_sha256()) == 1 &&
+        xp_crypto.EVP_DigestVerifyUpdate(ctx, data ? data : "", data ? strlen(data) : 0) == 1;
+    int valid = ok && xp_crypto.EVP_DigestVerifyFinal(ctx, sig, sig_len) == 1;
+    if (ctx) xp_crypto.EVP_MD_CTX_free(ctx);
+    xp_crypto.EVP_PKEY_free(pkey);
+    free(sig);
+    return valid ? 1 : 0;
+}
+
+/* Ed25519 / X25519 raw keys, hex (32-byte public and private). */
+static int64_t xp_raw_keygen(const char* name) {
+    xp_evp_pkey* pkey = xp_keygen(name, 0);
+    if (!pkey) return xp_crypt_fail(8, "key generation failed");
+    unsigned char pub[32], priv[32];
+    size_t pub_len = sizeof(pub), priv_len = sizeof(priv);
+    int ok = xp_crypto.EVP_PKEY_get_raw_public_key(pkey, pub, &pub_len) == 1 &&
+             xp_crypto.EVP_PKEY_get_raw_private_key(pkey, priv, &priv_len) == 1;
+    xp_crypto.EVP_PKEY_free(pkey);
+    if (!ok) return xp_crypt_fail(8, "raw key export failed");
+    xp_hex_encode(pub, pub_len, 0);
+    xp_hex_encode(priv, priv_len, 1);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+int64_t xprt_crypt_ed25519_generate(void) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    return xp_raw_keygen("ED25519");
+}
+int64_t xprt_crypt_x25519_generate(void) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    return xp_raw_keygen("X25519");
+}
+
+static xp_evp_pkey* xp_raw_import(const char* name, const char* hex, int private_key) {
+    size_t len = 0;
+    unsigned char* raw = xp_hex_decode(hex, &len);
+    if (!raw || len != 32) { free(raw); return NULL; }
+    xp_evp_pkey* pkey = private_key
+        ? xp_crypto.EVP_PKEY_new_raw_private_key_ex(NULL, name, NULL, raw, len)
+        : xp_crypto.EVP_PKEY_new_raw_public_key_ex(NULL, name, NULL, raw, len);
+    free(raw);
+    return pkey;
+}
+
+int64_t xprt_crypt_ed25519_sign(const char* msg, const char* private_hex) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    xp_evp_pkey* pkey = xp_raw_import("ED25519", private_hex, 1);
+    if (!pkey) return xp_crypt_fail(7, "ed25519_sign: private key must be 32 bytes hex");
+    xp_evp_md_ctx* ctx = xp_crypto.EVP_MD_CTX_new();
+    unsigned char sig[64]; size_t sig_len = sizeof(sig);
+    int ok = ctx &&
+        xp_crypto.EVP_DigestSignInit(ctx, NULL, NULL, NULL, pkey) == 1 &&
+        xp_crypto.EVP_DigestSign(ctx, sig, &sig_len,
+            (const unsigned char*)(msg ? msg : ""), msg ? strlen(msg) : 0) == 1;
+    if (ctx) xp_crypto.EVP_MD_CTX_free(ctx);
+    xp_crypto.EVP_PKEY_free(pkey);
+    if (!ok) return xp_crypt_fail(8, "ed25519_sign failed");
+    xp_hex_encode(sig, sig_len, 0);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+int64_t xprt_crypt_ed25519_verify(const char* msg, const char* sig_hex, const char* public_hex) {
+    if (xp_crypto_load()) return 0;
+    xp_evp_pkey* pkey = xp_raw_import("ED25519", public_hex, 0);
+    size_t sig_len = 0;
+    unsigned char* sig = xp_hex_decode(sig_hex, &sig_len);
+    if (!pkey || !sig || sig_len != 64) {
+        if (pkey) xp_crypto.EVP_PKEY_free(pkey);
+        free(sig);
+        return 0;
+    }
+    xp_evp_md_ctx* ctx = xp_crypto.EVP_MD_CTX_new();
+    int valid = ctx &&
+        xp_crypto.EVP_DigestVerifyInit(ctx, NULL, NULL, NULL, pkey) == 1 &&
+        xp_crypto.EVP_DigestVerify(ctx, sig, sig_len,
+            (const unsigned char*)(msg ? msg : ""), msg ? strlen(msg) : 0) == 1;
+    if (ctx) xp_crypto.EVP_MD_CTX_free(ctx);
+    xp_crypto.EVP_PKEY_free(pkey);
+    free(sig);
+    return valid ? 1 : 0;
+}
+
+int64_t xprt_crypt_x25519_shared(const char* our_private_hex, const char* their_public_hex) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    xp_evp_pkey* priv = xp_raw_import("X25519", our_private_hex, 1);
+    xp_evp_pkey* pub = xp_raw_import("X25519", their_public_hex, 0);
+    if (!priv || !pub) {
+        if (priv) xp_crypto.EVP_PKEY_free(priv);
+        if (pub) xp_crypto.EVP_PKEY_free(pub);
+        return xp_crypt_fail(7, "x25519_shared_secret: keys must be 32 bytes hex");
+    }
+    xp_evp_pkey_ctx* ctx = xp_crypto.EVP_PKEY_CTX_new(priv, NULL);
+    unsigned char secret[32]; size_t secret_len = sizeof(secret);
+    int ok = ctx &&
+        xp_crypto.EVP_PKEY_derive_init(ctx) == 1 &&
+        xp_crypto.EVP_PKEY_derive_set_peer(ctx, pub) == 1 &&
+        xp_crypto.EVP_PKEY_derive(ctx, secret, &secret_len) == 1;
+    if (ctx) xp_crypto.EVP_PKEY_CTX_free(ctx);
+    xp_crypto.EVP_PKEY_free(priv);
+    xp_crypto.EVP_PKEY_free(pub);
+    if (!ok) return xp_crypt_fail(8, "x25519_shared_secret failed");
+    xp_hex_encode(secret, secret_len, 0);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+/* Encoding primitives for library/crypt (hex/base64/base32 are
+ * encoding, not cryptography). They live in C because arbitrary
+ * bytes cannot be constructed as an XPhage str from XPhage code
+ * (str is UTF-8 text; a byte >= 0x80 built via char would encode
+ * as two bytes). No OpenSSL needed for these. */
+static const char xp_b64[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static const char xp_b64url[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+static const char xp_b32[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+int64_t xprt_crypt_encode(const char* kind, const char* data) {
+    const unsigned char* in = (const unsigned char*)(data ? data : "");
+    size_t n = data ? strlen(data) : 0;
+    if (kind && strcmp(kind, "hex") == 0) {
+        xp_hex_encode(in, n, 0);
+    } else if (kind && (strcmp(kind, "base64") == 0 || strcmp(kind, "base64url") == 0)) {
+        const char* alpha = kind[6] == 'u' ? xp_b64url : xp_b64;
+        int pad = kind[6] != 'u';
+        char* out = (char*)malloc((n + 2) / 3 * 4 + 1);
+        if (!out) return xp_crypt_fail(8, "out of memory");
+        size_t o = 0;
+        for (size_t i = 0; i < n; i += 3) {
+            size_t rem = n - i;
+            unsigned v = (unsigned)in[i] << 16;
+            if (rem > 1) v |= (unsigned)in[i + 1] << 8;
+            if (rem > 2) v |= in[i + 2];
+            out[o++] = alpha[(v >> 18) & 63];
+            out[o++] = alpha[(v >> 12) & 63];
+            if (rem > 1) out[o++] = alpha[(v >> 6) & 63];
+            else if (pad) out[o++] = '=';
+            if (rem > 2) out[o++] = alpha[v & 63];
+            else if (pad) out[o++] = '=';
+        }
+        xp_result_setn(out, o);
+        free(out);
+    } else if (kind && strcmp(kind, "base32") == 0) {
+        char* out = (char*)malloc((n + 4) / 5 * 8 + 1);
+        if (!out) return xp_crypt_fail(8, "out of memory");
+        size_t o = 0;
+        for (size_t i = 0; i < n; i += 5) {
+            size_t rem = n - i;
+            uint64_t v = 0;
+            for (size_t k = 0; k < 5; k++)
+                v = (v << 8) | (k < rem ? in[i + k] : 0);
+            int chars = rem == 1 ? 2 : rem == 2 ? 4 : rem == 3 ? 5 : rem == 4 ? 7 : 8;
+            for (int k = 0; k < 8; k++)
+                out[o++] = k < chars ? xp_b32[(v >> (35 - 5 * k)) & 31] : '=';
+        }
+        xp_result_setn(out, o);
+        free(out);
+    } else {
+        return xp_crypt_fail(7, "unknown encoding");
+    }
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+static int xp_b64_value(char c, int url) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (url && c == '-') return 62;
+    if (url && c == '_') return 63;
+    if (!url && c == '+') return 62;
+    if (!url && c == '/') return 63;
+    return -1;
+}
+
+int64_t xprt_crypt_decode(const char* kind, const char* data) {
+    if (kind && strcmp(kind, "hex") == 0) {
+        size_t n = 0;
+        unsigned char* out = xp_hex_decode(data, &n);
+        if (!out) return xp_crypt_fail(7, "hex_decode: malformed hex");
+        xp_result_setn((const char*)out, n);
+        free(out);
+    } else if (kind && (strcmp(kind, "base64") == 0 || strcmp(kind, "base64url") == 0)) {
+        int url = kind[6] == 'u';
+        const char* in = data ? data : "";
+        size_t n = strlen(in);
+        while (n > 0 && in[n - 1] == '=') n--;
+        if (n % 4 == 1) return xp_crypt_fail(7, "base64_decode: malformed base64");
+        unsigned char* out = (unsigned char*)malloc(n * 3 / 4 + 3);
+        if (!out) return xp_crypt_fail(8, "out of memory");
+        size_t o = 0;
+        unsigned acc = 0; int acc_bits = 0;
+        for (size_t i = 0; i < n; i++) {
+            int v = xp_b64_value(in[i], url);
+            if (v < 0) { free(out); return xp_crypt_fail(7, "base64_decode: malformed base64"); }
+            acc = (acc << 6) | (unsigned)v;
+            acc_bits += 6;
+            if (acc_bits >= 8) {
+                acc_bits -= 8;
+                out[o++] = (unsigned char)(acc >> acc_bits);
+            }
+        }
+        xp_result_setn((const char*)out, o);
+        free(out);
+    } else {
+        return xp_crypt_fail(7, "unknown encoding");
+    }
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+/* Random token: RAND_bytes -> base64url (no padding) in one
+ * step, so the random bytes never cross the C-string boundary
+ * (where a NUL byte would truncate them). */
+int64_t xprt_crypt_rand_token(int64_t n) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    if (n < 0 || n > 1048576) return xp_crypt_fail(7, "crypt_rand_token: byte count out of range (0..1048576)");
+    unsigned char* buf = (unsigned char*)malloc((size_t)n + 1);
+    if (!buf) return xp_crypt_fail(8, "out of memory");
+    if (n > 0 && xp_crypto.RAND_bytes(buf, (int)n) != 1) {
+        free(buf); return xp_crypt_fail(8, "secure random generation failed");
+    }
+    char* out = (char*)malloc(((size_t)n + 2) / 3 * 4 + 1);
+    if (!out) { free(buf); return xp_crypt_fail(8, "out of memory"); }
+    size_t o = 0;
+    for (int64_t i = 0; i < n; i += 3) {
+        size_t rem = (size_t)(n - i);
+        unsigned v = (unsigned)buf[i] << 16;
+        if (rem > 1) v |= (unsigned)buf[i + 1] << 8;
+        if (rem > 2) v |= buf[i + 2];
+        out[o++] = xp_b64url[(v >> 18) & 63];
+        out[o++] = xp_b64url[(v >> 12) & 63];
+        if (rem > 1) out[o++] = xp_b64url[(v >> 6) & 63];
+        if (rem > 2) out[o++] = xp_b64url[v & 63];
+    }
+    xp_result_setn(out, o);
+    free(buf); free(out);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
 }
