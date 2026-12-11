@@ -1,0 +1,9 @@
+// `pulse main() -> int` returning a value: the process exit code
+// is that value, and no backend may print a diagnostic for it
+// (LLVM used to emit `ret i64` in the i32 C entry point and print
+// a verifier error on every run — the harness merges stderr into
+// the compared output, so any such noise fails this check).
+pulse main() -> int {
+    beam "main-int"
+    return 7
+}
