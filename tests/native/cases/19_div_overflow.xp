@@ -1,0 +1,5 @@
+pulse main() {
+    shadow a = -9223372036854775807 - 1
+    shadow b = -1
+    beam a / b
+}
