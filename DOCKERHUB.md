@@ -1,0 +1,191 @@
+<div align="center">
+
+<img src="https://raw.githubusercontent.com/xphage-lang/XPhage/main/assets/banner-dark.png" alt="XPhage — From Silicon to the Stars" width="100%">
+
+<br>
+
+**[GitHub](https://github.com/xphage-lang/XPhage) · [Packages](https://xphage-lang.github.io/Spore) · [Releases](https://github.com/xphage-lang/XPhage/releases) · [Changelog](https://github.com/xphage-lang/XPhage/blob/main/CHANGELOG.md)**
+
+</div>
+
+---
+
+## What is XPhage?
+
+**XPhage** is a compiled, statically-typed, multi-paradigm programming language with **three backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), and a native **LLVM** backend. The same program produces the same observable behaviour on all three; the golden test suite enforces it on every change.
+
+v0.1.0 is the **first real stable release** — the first stable, workable compiler release, with its limitations stated openly below. It ships the verified core of the vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
+
+> Version numbers before v0.1.0 (the old v3.x images included) were internal stub milestones, never shipped releases. This image replaces them.
+
+This image contains the full compiler — all three backends in one binary — plus the standard library source and the runtime, on Ubuntu 24.04. Nothing else to install: the C++ toolchain programs link with is already inside.
+
+---
+
+## Quick start
+
+```bash
+docker pull aeoncorex/xphage:0.1.0
+docker run --rm aeoncorex/xphage:0.1.0 --version
+```
+
+Write a program:
+
+```xphage
+// main.xp
+pulse main() {
+    beam "From Silicon to the Stars"
+}
+```
+
+Compile and run it in the container, with your current directory mounted at `/workspace`:
+
+```bash
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.0 /workspace/main.xp
+```
+
+Choose a backend — same program, same behaviour:
+
+```bash
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.0 --backend=transpiler /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.0 --backend=llvm /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.0 --backend=xil /workspace/main.xp
+```
+
+Build a native binary inside the container:
+
+```bash
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.0 build /workspace/main.xp
+```
+
+Or open the REPL:
+
+```bash
+docker run --rm -it aeoncorex/xphage:0.1.0 repl
+```
+
+The container runs as a non-root user (`xphage`) with `/workspace` as the working directory and mount point for your code.
+
+---
+
+## A taste of the language
+
+```xphage
+~link "collections"
+~link "json"
+
+forge User {
+    name: str = ""
+    level: int = 1
+}
+
+pulse rank(level: int) -> str {
+    if level >= 40 { return "Expert" }
+    if level <= 1 { return "Beginner" }
+    return "Learning..."
+}
+
+pulse main() {
+    shadow user = spawn User { name: "Developer", level: 42 }
+    beam f"{user.name}: {rank(user.level)}"
+
+    shadow scores: Map<str, int> = spawn Map<str, int> { }
+    scores.set("Developer", 100)
+    probe map_get(scores, "Developer") {
+        diverge Option.Some(s) -> beam f"score: {s}"
+        diverge Option.None -> beam "no score yet"
+    }
+}
+```
+
+```
+Developer: Expert
+score: 100
+```
+
+Identical output on the transpiler, LLVM, and XIL backends.
+
+---
+
+## Why XPhage?
+
+Every language forces you to choose. XPhage refuses.
+
+| What You Need | What Others Force You To Use | XPhage |
+|--------------|------------------------------|--------|
+| C++ speed | C++ (unsafe, complex) | ✅ LLVM native backend |
+| Memory safety | Rust (borrow checker complexity) | ✅ `own`/`ref`/`mut_ref` — simpler model |
+| Python expressiveness | Python (slow, no types) | ✅ f-strings, pipeline `\|>`, pattern matching |
+| Bash system power | Bash (not a real language) | ✅ `os_exec`, `os_env_get`, argv built in |
+| Errors without exceptions | try/catch everywhere | ✅ `Result` + `?` propagation |
+| One UI codebase | Compose + SwiftUI + HTML (3 languages) | 🔜 Fusion UI — on the roadmap |
+| AI/ML built-in | Python + C++ bindings | 🔜 `ai` module — declared, roadmap |
+| Reactive state | Redux + MobX + hooks chaos | ✅ `flux` + `emit`/`absorb` — one keyword |
+
+The design goal is a **medium learning curve** with **Rust-level performance and memory safety** as the long-term bar — ownership without the pain, and compiler diagnostics that teach rather than block. v0.1.0 is the honest first step on that road, not the destination.
+
+---
+
+## Tags and architectures
+
+| Tag | Architectures | Meaning |
+|-----|---------------|---------|
+| `0.1.0` | `linux/amd64`, `linux/arm64` | The v0.1.0 release, pinned |
+| `latest` | `linux/amd64`, `linux/arm64` | The newest stable release |
+
+Pin the version tag in your own Dockerfiles (`aeoncorex/xphage:0.1.0`) so a future release never changes your build underneath you. Every image is smoke-tested before it is pushed: the workflow runs the built image, checks `--version`, and compiles-and-runs a program — nothing is published unless that passes. Images carry provenance and SBOM attestations.
+
+Native archives for Linux, macOS, and Windows (x86_64 and ARM64, six platforms) are on [GitHub Releases](https://github.com/xphage-lang/XPhage/releases) if you would rather install the compiler directly.
+
+---
+
+## Ecosystem
+
+Every tool below is at v0.1.0, in its own repository under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
+
+| Tool | Description |
+|------|-------------|
+| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler, three backends (transpiler / XIL / LLVM), standard library — this image |
+| [`xpm`](https://github.com/xphage-lang/XPM) | Package manager — written in XPhage |
+| [`Spore`](https://xphage-lang.github.io/Spore) | Package registry — decentralised, git-based index; every entry pinned by commit and SHA-256, maintainer-approved |
+| [`xforge`](https://github.com/xphage-lang/xforge) | Toolchain installer + version manager — written in XPhage |
+
+---
+
+## Honest limitations
+
+v0.1.0 is presented as the first stable, workable compiler release — not as full production-ready. Stated plainly:
+
+- **No closures or function values yet**, so no callbacks or higher-order helpers (`map`/`filter`); no concurrency/async runtime.
+- **`crypt`, `ai`, and `solver` are declared-only** roadmap modules, not implementations. TLS/HTTPS networking is real (via OpenSSL, verification on by default), but there is no XPhage-native cryptography yet.
+- **Fusion UI is roadmap** — the `.xui` layer exists in the compiler, the GPU UI framework does not yet.
+- **Ownership is not yet Rust-level** — `own`/`ref`/`mut_ref` with value semantics and bounds panics today; no borrow checker or lifetime proof yet. Diagnostics are Rust-style in format, with coverage still being completed.
+- **Programs link with the system C++ compiler** — inside this image that is already handled for you; outside it, `g++`/`clang++` is a prerequisite, the same position Rust is in with the system linker.
+
+| Use Case | Status |
+|----------|--------|
+| CLI tools & automation | ✅ **Ready** — argv, env, process execution, file I/O |
+| Data processing | ✅ **Ready** — typed collections, JSON, statistics |
+| Backend / networking | 🟡 **Partial** — blocking TCP/UDP + HTTP/HTTPS client and server (OpenSSL); no async yet |
+| AI/ML inference | 🔜 Roadmap — `ai` module is declared-only |
+| Desktop GUI / mobile / web | 🔜 Roadmap — Fusion UI |
+
+---
+
+## License
+
+The compiler, runtime, and standard library are **AGPL-3.0** — see [LICENSE](https://github.com/xphage-lang/XPhage/blob/main/LICENSE).
+
+Programs you compile with XPhage are yours: linking or embedding the XPhage runtime and standard library into your compiled program does not make your program AGPL — see [LICENSE-RUNTIME-EXCEPTION.md](https://github.com/xphage-lang/XPhage/blob/main/LICENSE-RUNTIME-EXCEPTION.md).
+
+---
+
+<div align="center">
+
+**Built by [cybernahid-dev](https://github.com/cybernahid-dev) · Owned by AeonCoreX · Hosted at [xphage-lang](https://github.com/xphage-lang)**
+
+<br>
+
+*"From Silicon to the Stars"*
+
+</div>
