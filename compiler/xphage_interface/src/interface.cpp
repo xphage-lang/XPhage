@@ -391,7 +391,7 @@ CompileResult compile(const CompileConfig& cfg) {
     for (auto& e : lexer.errors())
         res.errors.push_back(cfg.source_path + ":" +
             std::to_string(e.line) + ":" + std::to_string(e.col) +
-            ": error: " + e.message);
+            ": error[XP1000]: " + e.message);
     if (lexer.has_errors()) return res;
     if (cfg.verbose)
         std::cout << "[lex] " << tokens.size() << " tokens\n";
@@ -402,7 +402,7 @@ CompileResult compile(const CompileConfig& cfg) {
     for (auto& e : parser.errors())
         res.errors.push_back(cfg.source_path + ":" +
             std::to_string(e.line) + ":" + std::to_string(e.col) +
-            ": error: " + e.message);
+            ": error[XP1000]: " + e.message);
     if (parser.has_errors()) return res;
     if (cfg.verbose) std::cout << "[parse] " << ast.size() << " top-level nodes\n";
 
@@ -719,7 +719,7 @@ static Program parse_file(const std::string& path, std::vector<std::string>& err
     auto tokens = lexer.tokenize();
     for (auto& e : lexer.errors())
         errors.push_back(path + ":" + std::to_string(e.line) + ":" +
-                         std::to_string(e.col) + ": error: " + e.message);
+                         std::to_string(e.col) + ": error[XP1000]: " + e.message);
     if (lexer.has_errors()) return {};
     xphage::parse::Parser parser(tokens, path);
     auto ast = parser.parse();
@@ -783,14 +783,14 @@ static Program resolve_module(const std::string& name,
     loaded.insert(name);
 
     if (library_root.empty()) {
-        errors.push_back("~link \"" + name + "\": stdlib library/ directory "
+        errors.push_back("error[XP2071]: ~link \"" + name + "\": stdlib library/ directory "
             "not found (set XPHAGE_HOME or run from a directory containing library/)");
         return {};
     }
 
     fs::path xh_path = fs::path(library_root) / name / (name + ".xh");
     if (!fs::exists(xh_path)) {
-        errors.push_back("~link \"" + name + "\": no such stdlib module "
+        errors.push_back("error[XP2071]: ~link \"" + name + "\": no such stdlib module "
             "(expected " + xh_path.string() + ")");
         return {};
     }
@@ -837,7 +837,46 @@ static Program resolve_stdlib_links(const Program& prog,
 
     for (auto& n : prog) {
         if (!n || n->kind != NodeKind::LinkStmt) continue;
-        if (!stdlib_module_names().count(n->value)) continue;
+        if (!stdlib_module_names().count(n->value)) {
+            // Unrecognised targets are normally a Spore package or a
+            // project path and are left alone — but a bare name one
+            // edit away from a stdlib module ("maths", "strin",
+            // "jso") is almost certainly a typo, and silently
+            // ignoring it turned into a confusing cascade of
+            // undefined-name errors for everything the module
+            // provides. Name it (XP2071). Distance is capped at 1
+            // so real package names (cli, test, log, http, toml,
+            // rand) never trip this.
+            const std::string& name = n->value;
+            bool bare = !name.empty() &&
+                        name.find_first_of("/.") == std::string::npos;
+            if (bare) {
+                auto edit1 = [](std::string a, std::string b) {
+                    if (a.size() > b.size()) std::swap(a, b);
+                    size_t la = a.size(), lb = b.size();
+                    if (lb - la > 1) return false;
+                    size_t i = 0, j = 0; int edits = 0;
+                    while (i < la && j < lb) {
+                        if (a[i] == b[j]) { i++; j++; continue; }
+                        if (++edits > 1) return false;
+                        if (la == lb) { i++; j++; } else { j++; }
+                    }
+                    return edits + (int)(lb - j) <= 1;
+                };
+                for (const auto& mod : stdlib_module_names()) {
+                    if (edit1(name, mod)) {
+                        errors.push_back(
+                            "error[XP2071]: ~link \"" + name +
+                            "\": no such standard library module; did you mean ~link \"" +
+                            mod + "\"? (if \"" + name +
+                            "\" is a package, this name is too close to the stdlib "
+                            "module to tell apart — rename the package)");
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
 
         if (!root_computed) {
             root = find_library_root(configured_library_path);
@@ -979,13 +1018,13 @@ CompileResult compile_xp(const CompileConfig& cfg) {
     auto tokens = lexer.tokenize();
     for (auto& e : lexer.errors())
         res.errors.push_back(cfg.source_path + ":" + std::to_string(e.line) +
-            ":" + std::to_string(e.col) + ": error: " + e.message);
+            ":" + std::to_string(e.col) + ": error[XP1000]: " + e.message);
     if (lexer.has_errors()) return res;
     xphage::parse::Parser parser(tokens, cfg.source_path);
     auto ast = parser.parse();
     for (auto& e : parser.errors())
         res.errors.push_back(cfg.source_path + ":" + std::to_string(e.line) +
-            ":" + std::to_string(e.col) + ": error: " + e.message);
+            ":" + std::to_string(e.col) + ": error[XP1000]: " + e.message);
     if (parser.has_errors()) return res;
 
     // Resolve `~link "math"` etc. against the stdlib library/
