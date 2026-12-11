@@ -1,0 +1,3 @@
+beam "top level"
+shadow y: int = 21
+beam y * 2
