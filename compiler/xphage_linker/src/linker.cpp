@@ -34,7 +34,7 @@ static const std::unordered_map<std::string, StdlibModule> STDLIB_MODULES = {
     { "json",        { "", "", "JSON parse/serialize, Result<Json, JsonError>; XPhage source in library/json" } },
     { "net",         { "", "xprt (xprt_net_*)", "TCP/UDP sockets + minimal HTTP/1.0 client, Result<_, IoError>; XPhage source in library/net" } },
     { "os",          { "", "xprt (xprt_sys_*)", "platform/env/process/argv/UTC time; XPhage source in library/os" } },
-    { "crypt",       { "", "", "DECLARED ONLY — signatures, no implementation yet (needs OpenSSL integration); library/crypt" } },
+    { "crypt",       { "", "xprt (xprt_crypt_*, OpenSSL EVP loaded at runtime)", "hash/HMAC, AES-256-GCM, RSA OAEP/PSS, Ed25519, X25519, secure random, UUID, hex/base64/base32; XPhage source in library/crypt" } },
     { "ai",          { "", "", "DECLARED ONLY — signatures, no implementation yet (needs a model runtime); library/ai" } },
     { "solver",      { "", "", "DECLARED ONLY — signatures, no implementation yet; library/solver" } },
 };
