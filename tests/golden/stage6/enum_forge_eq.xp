@@ -1,0 +1,58 @@
+// Structural == / != for enum/forge/tuple/Vec/Map/Set values
+// (LLVM threw on struct operands and compared container
+// handles by address before Stage 6).
+enum Color { Red Green Blue }
+enum Opt { Some(int) None }
+enum Json { Num(float) Arr(Vec<Json>) Obj(Map<str, Json>) Null }
+forge Point { x: int = 0 y: int = 0 }
+forge Named { name: str = "" v: Vec<int> = spawn Vec<int> { } f: float = 0.0 }
+pulse main() {
+    beam Color.Red == Color.Red
+    beam Color.Red != Color.Green
+    beam Opt.Some(1) == Opt.Some(1)
+    beam Opt.Some(1) == Opt.Some(2)
+    beam Opt.None == Opt.None
+    atom p = spawn Point { x: 1, y: 2 }
+    atom q = spawn Point { x: 1, y: 2 }
+    atom r = spawn Point { x: 9, y: 2 }
+    beam p == q
+    beam p != r
+    shadow a = spawn Named { name: "x", f: 1.5 }
+    a.v.push(1)
+    shadow b = spawn Named { name: "x", f: 1.5 }
+    b.v.push(1)
+    beam a == b
+    shadow v1: Vec<int> = spawn Vec<int> { }
+    v1.push(1)
+    shadow v2: Vec<int> = spawn Vec<int> { }
+    v2.push(1)
+    shadow v3: Vec<int> = spawn Vec<int> { }
+    v3.push(2)
+    beam v1 == v2
+    beam v1 != v3
+    shadow m1: Map<str, int> = spawn Map<str, int> { }
+    m1.set("a", 1)
+    m1.set("b", 2)
+    shadow m2: Map<str, int> = spawn Map<str, int> { }
+    m2.set("b", 2)
+    m2.set("a", 1)
+    shadow m3: Map<str, int> = spawn Map<str, int> { }
+    m3.set("a", 1)
+    beam m1 == m2
+    beam m1 != m3
+    shadow s1: Set<str> = spawn Set<str> { }
+    s1.add("x")
+    s1.add("y")
+    shadow s2: Set<str> = spawn Set<str> { }
+    s2.add("y")
+    s2.add("x")
+    beam s1 == s2
+    shadow j1: Vec<Json> = spawn Vec<Json> { }
+    j1.push(Json.Num(1.5))
+    j1.push(Json.Null)
+    shadow j2: Vec<Json> = spawn Vec<Json> { }
+    j2.push(Json.Num(1.5))
+    j2.push(Json.Null)
+    beam Json.Arr(j1) == Json.Arr(j2)
+    beam Json.Num(0.0 / 0.0) == Json.Num(0.0 / 0.0)
+}
