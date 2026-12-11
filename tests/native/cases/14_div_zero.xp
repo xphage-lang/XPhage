@@ -1,0 +1,5 @@
+pulse main() {
+    shadow z: int = 0
+    beam 10 / z
+    beam "unreachable"
+}
