@@ -1,0 +1,2 @@
+flux f: pulse(int) -> int = |x: int| x
+pulse main() -> int { return 0 }
