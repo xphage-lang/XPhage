@@ -1,0 +1,23 @@
+pulse area(r: float) -> float { return 3.141592653589793 * r * r }
+pulse main() {
+    beam area(2.0)
+    beam 0.1 + 0.2
+    beam 7.0 / 2.0
+    beam 1.0 / 3.0
+    beam -0.0
+    shadow z: float = 0.0
+    beam -z
+    beam 2.5 * 4.0 - 1.0
+    beam 3.5 > 3.0
+    beam 3.5 == 3.5
+    shadow nanv: float = 0.0 / 0.0
+    beam nanv == nanv
+    beam nanv != nanv
+    beam nanv < 1.0
+    beam nanv >= 1.0
+    beam true && false
+    beam true || false
+    beam !true
+    shadow c: char = 'Z'
+    beam c
+}
