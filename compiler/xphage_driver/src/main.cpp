@@ -6,6 +6,7 @@
 #include "../../xphage_interface/include/interface.hpp"
 #include "../../xphage_linker/include/linker.hpp"
 #include "../../xphage_codegen_llvm/include/codegen_llvm.hpp"
+#include "../../xphage_sema/include/diagnostic.hpp"
 #include "xphage/version.hpp"
 #include <iostream>
 #include <vector>
@@ -13,6 +14,7 @@
 #include <filesystem>
 #include <unordered_set>
 #include <sstream>
+#include <cctype>
 
 using namespace xphage::interface;
 
@@ -54,6 +56,7 @@ R"(Usage:
   )" << prog << R"( --backend=llvm <files...>    LLVM native   [Phase 4]
   )" << prog << R"( --backend=xil  <files...>    XIL backend (IR-based C++ codegen)
   )" << prog << R"( --backend=xil-native <files...>  XIL native (IR -> x86_64 ELF, no LLVM/C++)
+  )" << prog << R"( --explain XP3001             Explain a diagnostic code
   )" << prog << R"( --libs                       List stdlib modules
   )" << prog << R"( --version                    Show version
   )" << prog << R"( -O / -O3                     Optimise
@@ -211,6 +214,30 @@ int main(int argc, char* argv[]) {
     if (cmd == "--help"    || cmd == "-h") { print_usage(argv[0]); return 0; }
     if (cmd == "repl")                     { start_repl(); return 0; }
     if (cmd == "--libs")   { xphage::linker::list_stdlib_modules(); return 0; }
+    if (cmd == "--explain" || cmd.rfind("--explain=", 0) == 0) {
+        std::string code = cmd == "--explain"
+            ? (argc > 2 ? std::string(argv[2]) : std::string())
+            : cmd.substr(10);
+        if (code.empty()) {
+            std::cout << "Diagnostic codes with explanations:\n";
+            for (auto& c : xphage::diag::explainable_codes())
+                std::cout << "  " << c << "\n";
+            std::cout << "Run `xphage --explain XP3001` for one code in full.\n";
+            return 0;
+        }
+        // Accept a bare number too: --explain 3001
+        if (code.rfind("XP", 0) != 0 && code.rfind("xp", 0) != 0)
+            code = "XP" + code;
+        for (auto& ch : code) ch = (char)std::toupper((unsigned char)ch);
+        auto text = xphage::diag::explain_code(code);
+        if (!text) {
+            std::cerr << "\033[1;31m[error]\033[0m no explanation for `" << code
+                      << "` (run `xphage --explain` to list known codes)\n";
+            return 1;
+        }
+        std::cout << *text;
+        return 0;
+    }
 
     if (cmd == "split") {
         SplitConfig scfg;
