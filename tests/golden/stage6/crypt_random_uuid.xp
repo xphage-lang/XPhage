@@ -1,0 +1,21 @@
+~link "crypt"
+// Random outputs: only lengths, version digits and range
+// membership are deterministic.
+pulse main() {
+    beam crypt_rand_bytes(16).len()
+    beam crypt_rand_bytes(0).len()
+    beam crypt_rand_token(32).len()
+    beam crypt_rand_int(5, 6)
+    shadow ok = true
+    shadow i = 0
+    while i < 200 {
+        atom r = crypt_rand_int(-10, 10)
+        if r < -10 || r >= 10 { ok = false }
+        i += 1
+    }
+    beam ok
+    beam crypt_uuid().len()
+    beam crypt_uuid().slice(14, 15)
+    beam crypt_uuid_v7().len()
+    beam crypt_uuid_v7().slice(14, 15)
+}
