@@ -159,6 +159,7 @@ public:
     // -> the __xpclone_* Function that produces an independent copy.
     std::unordered_map<std::string, Function*> clone_fns_;
     std::unordered_map<std::string, Function*> destroy_fns_;
+    std::unordered_map<std::string, Function*> eq_fns_;
     // Deterministic ownership (Stage 5): slots in the function being
     // generated whose value this frame owns and must destroy before
     // returning (and before overwriting). Registration is by slot
@@ -1620,9 +1621,19 @@ public:
                 if (n.value == "||" || n.value == "or")  return gen_short_circuit(n, false);
                 Value* L = gen_expr(*n.children[0]);
                 Value* R = gen_expr(*n.children[1]);
+                if (n.value == "==" || n.value == "!=") {
+                    std::string src = static_src_of(*n.children[0]);
+                    if (src.empty()) src = static_src_of(*n.children[1]);
+                    std::string bt = base_type_name(src);
+                    if (!bt.empty() && (is_composite_src(bt) || is_container_src(bt))) {
+                        Value* eq = eq_value(L, R, bt);
+                        return n.value == "!=" ? B.CreateNot(eq) : eq;
+                    }
+                }
                 if (L->getType()->isStructTy() || R->getType()->isStructTy())
                     throw std::runtime_error("operator `" + n.value +
-                        "` on a closure/composite value is not supported (sema XP2064) in the LLVM backend");
+                        "` on a composite value is not supported in the LLVM backend "
+                        "(only == and != compare forge/enum/tuple values)");
                 const std::string& op = n.value;
                 {   // sized operands: the typer recorded the type both sides share
                     auto ot = n.attrs.find("opty");
@@ -3558,6 +3569,192 @@ public:
             }
         }
     }
+
+    // ── Structural equality (== / !=) ─────────────────────────
+    // The C++ backends compare forge/enum/Vec/Map/Set values by
+    // content; this backend used to throw on any struct operand
+    // (enum/forge == crashed or errored) and silently compared
+    // container HANDLES by address. Per-type eq functions, like
+    // clone/destroy, so recursive types (Json) terminate codegen.
+    // Borrowed element loads only: eq never clones or destroys.
+    Value* eq_value(Value* a, Value* b, const std::string& src) {
+        std::string bt = base_type_name(src);
+        if (is_fn_src(bt))
+            throw std::runtime_error("operator `==` on a closure value is not "
+                                     "supported (sema XP2064) in the LLVM backend");
+        Type* ty = xp_type(bt);
+        return B.CreateCall(eq_fn_for(bt),
+                            {coerce_value(a, ty), coerce_value(b, ty)}, "veq");
+    }
+    Function* eq_fn_for(const std::string& src) {
+        std::string bt = base_type_name(src);
+        auto it = eq_fns_.find(bt);
+        if (it != eq_fns_.end()) return it->second;
+        Type* ty = xp_type(bt);
+        auto* ft = FunctionType::get(B.getInt1Ty(), {ty, ty}, false);
+        Function* fn = Function::Create(ft, Function::InternalLinkage,
+                                        "__xpeq_" + sanitize_id(bt), &M);
+        eq_fns_[bt] = fn;
+        auto saved_ip = B.saveIP();
+        BasicBlock* entry = BasicBlock::Create(ctx, "entry", fn);
+        B.SetInsertPoint(entry);
+        Value* res = emit_eq_body(fn->getArg(0), fn->getArg(1), bt);
+        B.CreateRet(res);
+        std::string err;
+        raw_string_ostream es(err);
+        if (verifyFunction(*fn, &es))
+            errs() << "[xphage llvm] verify error in eq fn for '" << bt << "': " << err << "\n";
+        B.restoreIP(saved_ip);
+        return fn;
+    }
+    Value* emit_eq_body(Value* a, Value* b, const std::string& src) {
+        std::string bt = base_type_name(src);
+        if (is_fn_src(bt))
+            throw std::runtime_error("operator `==` on a closure value is not "
+                                     "supported (sema XP2064) in the LLVM backend");
+        if (bt == "str" || bt == "string") {
+            Value* rc = B.CreateCall(xprt("xprt_str_eq", B.getInt32Ty(),
+                                          {xpstr_ptr_ty(), xpstr_ptr_ty()}), {a, b});
+            return B.CreateICmpNE(rc, B.getInt32(0));
+        }
+        if (is_tuple_src(bt)) {
+            auto elems = tuple_elem_types(bt);
+            Value* r = B.getInt1(true);
+            for (size_t i = 0; i < elems.size(); i++)
+                r = B.CreateAnd(r, eq_value(B.CreateExtractValue(a, {(unsigned)i}),
+                                            B.CreateExtractValue(b, {(unsigned)i}),
+                                            elems[i]));
+            return r;
+        }
+        if (std::string e = vec_elem_type(bt); !e.empty()) {
+            Value* la = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {a});
+            Value* lb = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {b});
+            Value* res = entry_alloca(B.getInt1Ty(), "eq_res");
+            B.CreateStore(B.CreateICmpEQ(la, lb), res);
+            // Only walk elements when lengths match (else b.get panics).
+            Value* n = B.CreateSelect(B.CreateICmpEQ(la, lb), la, B.getInt64(0));
+            emit_index_loop(n, [&](Value* i) {
+                Value* ra = B.CreateCall(xprt("xprt_vec_get", opaque_ptr(),
+                                              {opaque_ptr(), B.getInt64Ty()}), {a, i});
+                Value* rb = B.CreateCall(xprt("xprt_vec_get", opaque_ptr(),
+                                              {opaque_ptr(), B.getInt64Ty()}), {b, i});
+                Value* ev = eq_value(load_element_raw(B.CreatePtrToInt(ra, B.getInt64Ty()), e),
+                                     load_element_raw(B.CreatePtrToInt(rb, B.getInt64Ty()), e), e);
+                B.CreateStore(B.CreateAnd(B.CreateLoad(B.getInt1Ty(), res), ev), res);
+            });
+            return B.CreateLoad(B.getInt1Ty(), res);
+        }
+        if (auto kv = map_kv_type(bt); !kv.first.empty()) {
+            Value* la = B.CreateCall(xprt("xprt_hmap_len", B.getInt64Ty(), {opaque_ptr()}), {a});
+            Value* lb = B.CreateCall(xprt("xprt_hmap_len", B.getInt64Ty(), {opaque_ptr()}), {b});
+            Value* res = entry_alloca(B.getInt1Ty(), "eq_res");
+            B.CreateStore(B.CreateICmpEQ(la, lb), res);
+            Value* keys = B.CreateCall(xprt("xprt_hmap_keys", opaque_ptr(), {opaque_ptr()}), {a});
+            Value* n = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {keys});
+            const std::string vt = kv.second;
+            emit_index_loop(n, [&](Value* i) {
+                Value* kraw = B.CreateCall(xprt("xprt_vec_get", opaque_ptr(),
+                                                {opaque_ptr(), B.getInt64Ty()}), {keys, i});
+                Value* ks = B.CreatePtrToInt(kraw, B.getInt64Ty());
+                Value* has = B.CreateCall(xprt("xprt_hmap_has", B.getInt32Ty(),
+                                               {opaque_ptr(), B.getInt64Ty()}), {b, ks});
+                Function* fn = B.GetInsertBlock()->getParent();
+                BasicBlock* cmp_bb = BasicBlock::Create(ctx, "eq_map_cmp", fn);
+                BasicBlock* merge = BasicBlock::Create(ctx, "eq_map_merge", fn);
+                B.CreateCondBr(B.CreateICmpNE(has, B.getInt32(0)), cmp_bb, merge);
+                // Missing key: result false (stored on the merge path
+                // only when has==0; use a select on the loaded value).
+                B.SetInsertPoint(cmp_bb);
+                Value* va = B.CreateCall(xprt("xprt_hmap_get", B.getInt64Ty(),
+                                              {opaque_ptr(), B.getInt64Ty()}), {a, ks});
+                Value* vb = B.CreateCall(xprt("xprt_hmap_get", B.getInt64Ty(),
+                                              {opaque_ptr(), B.getInt64Ty()}), {b, ks});
+                Value* ev = eq_value(load_element_raw(va, vt), load_element_raw(vb, vt), vt);
+                B.CreateStore(B.CreateAnd(B.CreateLoad(B.getInt1Ty(), res), ev), res);
+                B.CreateBr(merge);
+                B.SetInsertPoint(merge);
+                B.CreateStore(B.CreateAnd(B.CreateLoad(B.getInt1Ty(), res),
+                                          B.CreateICmpNE(has, B.getInt32(0))), res);
+            });
+            B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {keys});
+            return B.CreateLoad(B.getInt1Ty(), res);
+        }
+        if (std::string se = set_elem_type(bt); !se.empty()) {
+            Value* la = B.CreateCall(xprt("xprt_hset_len", B.getInt64Ty(), {opaque_ptr()}), {a});
+            Value* lb = B.CreateCall(xprt("xprt_hset_len", B.getInt64Ty(), {opaque_ptr()}), {b});
+            Value* res = entry_alloca(B.getInt1Ty(), "eq_res");
+            B.CreateStore(B.CreateICmpEQ(la, lb), res);
+            Value* elems = B.CreateCall(xprt("xprt_hset_to_vec", opaque_ptr(), {opaque_ptr()}), {a});
+            Value* n = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {elems});
+            emit_index_loop(n, [&](Value* i) {
+                Value* raw = B.CreateCall(xprt("xprt_vec_get", opaque_ptr(),
+                                               {opaque_ptr(), B.getInt64Ty()}), {elems, i});
+                Value* has = B.CreateCall(xprt("xprt_hset_has", B.getInt32Ty(),
+                                               {opaque_ptr(), B.getInt64Ty()}),
+                                          {b, B.CreatePtrToInt(raw, B.getInt64Ty())});
+                B.CreateStore(B.CreateAnd(B.CreateLoad(B.getInt1Ty(), res),
+                                          B.CreateICmpNE(has, B.getInt32(0))), res);
+            });
+            B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {elems});
+            return B.CreateLoad(B.getInt1Ty(), res);
+        }
+        if (auto fit = forge_field_types.find(bt);
+            fit != forge_field_types.end() && forge_types.count(bt)) {
+            Value* r = B.getInt1(true);
+            for (size_t i = 0; i < fit->second.size(); i++)
+                r = B.CreateAnd(r, eq_value(B.CreateExtractValue(a, {(unsigned)i}),
+                                            B.CreateExtractValue(b, {(unsigned)i}),
+                                            fit->second[i]));
+            return r;
+        }
+        {
+            auto dit = enum_decls.find(bt);
+            if (dit != enum_decls.end() && !enum_types.count(bt)) gen_enum(*dit->second);
+            auto eit = enum_types.find(bt);
+            if (eit != enum_types.end()) {
+                const EnumInfo& ei = eit->second;
+                Value* ta = entry_alloca(ei.type, "eq_a");
+                Value* tb = entry_alloca(ei.type, "eq_b");
+                B.CreateStore(coerce_value(a, ei.type), ta);
+                B.CreateStore(coerce_value(b, ei.type), tb);
+                Value* tag_a = B.CreateLoad(B.getInt32Ty(), B.CreateStructGEP(ei.type, ta, 0));
+                Value* tag_b = B.CreateLoad(B.getInt32Ty(), B.CreateStructGEP(ei.type, tb, 0));
+                Value* res = entry_alloca(B.getInt1Ty(), "eq_res");
+                B.CreateStore(B.CreateICmpEQ(tag_a, tag_b), res);
+                Function* fn = B.GetInsertBlock()->getParent();
+                BasicBlock* merge = BasicBlock::Create(ctx, "eq_merge", fn);
+                // Only the ACTIVE variant's payload may be read: the
+                // other variants' words are uninitialised/zero and a
+                // str field there is not a valid XpStr*.
+                SwitchInst* sw = B.CreateSwitch(tag_a, merge, (unsigned)ei.variants.size());
+                Type* arr_ty = ei.type->getElementType(1);
+                for (auto& var : ei.variants) {
+                    if (var.field_types.empty()) continue;
+                    BasicBlock* bb = BasicBlock::Create(ctx, "eq_var", fn);
+                    sw->addCase(B.getInt32(var.tag), bb);
+                    B.SetInsertPoint(bb);
+                    Value* pa = B.CreateStructGEP(ei.type, ta, 1);
+                    Value* pb = B.CreateStructGEP(ei.type, tb, 1);
+                    Value* r = B.CreateLoad(B.getInt1Ty(), res);
+                    for (size_t j = 0; j < var.field_types.size(); j++)
+                        r = B.CreateAnd(r, eq_value(
+                            load_field(pa, arr_ty, var.field_off[j], var.field_types[j]),
+                            load_field(pb, arr_ty, var.field_off[j], var.field_types[j]),
+                            var.field_types[j]));
+                    B.CreateStore(r, res);
+                    B.CreateBr(merge);
+                }
+                B.SetInsertPoint(merge);
+                return B.CreateLoad(B.getInt1Ty(), res);
+            }
+        }
+        // Scalars: float (NaN != NaN, as on the C++ backends), int,
+        // bool, char, sized numerics.
+        if (a->getType()->isFloatingPointTy()) return B.CreateFCmpOEQ(a, b);
+        if (a->getType()->isIntegerTy()) return B.CreateICmpEQ(a, b);
+        throw std::runtime_error("operator `==` on a value of type '" + bt +
+                                 "' is not supported by the LLVM backend");
+    }
     // Register a slot as owned by the current frame (idempotent by
     // slot pointer). A newly registered slot is null-initialised so
     // release-old / function-exit destroy is safe on paths where
@@ -4985,8 +5182,11 @@ public:
                         }
                     }
                     if (!arm->children.empty() && arm->children[0]) {
+                        // Single-expression arm (`diverge Some(v) -> show(v)`):
+                        // the body is an expression node, not a statement;
+                        // gen_stmt on it threw "statement kind 60".
                         if (arm->children[0]->kind == NodeKind::Block) gen_block(*arm->children[0], fn);
-                        else gen_stmt(*arm->children[0], fn);
+                        else gen_expr(*arm->children[0]);
                     }
                     pop_scope();
                     if (!xp_has_terminator(B.GetInsertBlock())) B.CreateBr(end_bb);
@@ -5009,8 +5209,10 @@ public:
                 // Wildcard — always taken
                 B.CreateBr(arm_bb);
                 B.SetInsertPoint(arm_bb);
-                if (!arm->children.empty() && arm->children[0])
-                    gen_block(*arm->children[0], fn);
+                if (!arm->children.empty() && arm->children[0]) {
+                    if (arm->children[0]->kind == NodeKind::Block) gen_block(*arm->children[0], fn);
+                    else gen_expr(*arm->children[0]);
+                }
                 if (!xp_has_terminator(B.GetInsertBlock())) B.CreateBr(end_bb);
                 B.SetInsertPoint(next_bb);
                 B.CreateBr(end_bb);
@@ -5044,8 +5246,10 @@ public:
                 }
                 B.CreateCondBr(cond, arm_bb, next_bb);
                 B.SetInsertPoint(arm_bb);
-                if (!arm->children.empty() && arm->children[0])
-                    gen_block(*arm->children[0], fn);
+                if (!arm->children.empty() && arm->children[0]) {
+                    if (arm->children[0]->kind == NodeKind::Block) gen_block(*arm->children[0], fn);
+                    else gen_expr(*arm->children[0]);
+                }
                 if (!xp_has_terminator(B.GetInsertBlock())) B.CreateBr(end_bb);
                 B.SetInsertPoint(next_bb);
             }
