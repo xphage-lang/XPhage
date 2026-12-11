@@ -1,0 +1,5 @@
+pulse main() -> int {
+    atom f = 42
+    beam f(1)
+    return 0
+}
