@@ -1,0 +1,8 @@
+forge Counter { n: int }
+pulse bump(c: mut_ref Counter) { c.n = c.n + 1 }
+pulse both(a: mut_ref Counter, b: mut_ref Counter) { bump(a) bump(b) }
+pulse main() {
+    shadow c = spawn Counter { n: 0 }
+    both(c, c)
+    beam c.n
+}
