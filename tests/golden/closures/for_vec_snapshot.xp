@@ -1,0 +1,13 @@
+pulse main() -> int {
+    shadow v: Vec<int> = spawn Vec<int> {}
+    v.push(1)
+    v.push(2)
+    shadow total = 0
+    for x in v {
+        total += x
+        v.push(100)
+    }
+    beam total
+    beam v.len()
+    return 0
+}
