@@ -1,9 +1,10 @@
 # Getting Started with X-Phage
 
-Status: pre-v0.1.0 development. There is **no installer** (no one-line
-install, no Docker image, no package manager yet) — you build the compiler
-from source. Anything claiming otherwise in older versions of this guide
-was wrong.
+Status: v0.1.1. Install with **xforge** (the rustup-style toolchain
+manager, which installs the compiler plus XPM), from a GitHub
+Release archive, or via the Docker image (`aeoncorex/xphage`) —
+see README.md. Building from source, below, also works. The
+official book is at https://xphage-lang.github.io/book.
 
 ## Building the compiler
 
@@ -28,7 +29,8 @@ Check it works:
 ```bash
 ./build/llvm/xphage --libs    # lists the standard library modules
 make check                    # golden suite, transpiler backend
-make check BACKEND=llvm       # golden suite, LLVM backend (172 checks)
+make check BACKEND=llvm       # golden suite, LLVM backend (278 checks)
+make check-native             # xil-native harness (x86_64 Linux)
 ```
 
 ## Your first program
@@ -62,15 +64,22 @@ Hello, World!
 ```
 
 Choose a backend with `--backend=transpiler|llvm|xil` (all three run the
-same program with the same output). Compile to a standalone binary with
-`xphage build hello.xp` (writes `./a.out`).
+same program with the same output), or `--backend=xil-native` on
+x86_64 Linux (XIL IR straight to an ELF binary, no LLVM/C++;
+unsupported constructs are a hard error, never a silent fallback).
+Compile to a standalone binary with `xphage build hello.xp`
+(writes `./a.out`). Stuck on an error code? `xphage --explain
+XP3001` explains it in full.
 
 ## Using the standard library
 
 Import a module with `~link "<name>"` — the only import form. Working
-modules (implemented in XPhage, all backends): `core`, `string`, `math`,
-`io`, `os`, `collections`. Declared-only stubs (signatures exist, calling
-them does not work yet): `net`, `crypt`, `ai`, `solver`.
+modules (implemented in XPhage, all main backends): `core`, `string`,
+`math`, `io`, `os`, `collections`, `json`, `net` (TCP/UDP, HTTP,
+TLS), `crypt` (hashing/HMAC/AES-GCM/RSA/Ed25519/X25519/random/
+UUID/encoding via runtime-loaded OpenSSL). Declared-only stubs
+(signatures exist, calling them is a compile-time error): `ai`,
+`solver`.
 
 ```xphage
 ~link "string"
@@ -90,14 +99,19 @@ Full module status and conventions: `library/README.md`. Language
 details: `docs/manual.md` and `docs/reference/language.md`; sized numeric
 types and `char`: `docs/NUMERIC_TYPES.md`.
 
+## Ecosystem
+
+- **xforge** installs/updates toolchains (compiler + XPM),
+  **XPM** builds projects and manages dependencies (`xpm.toml`),
+  and **Spore** is the decentralised package registry — packages
+  live in their publishers' own git repositories, pinned by
+  commit and SHA-256. See the book, Chapters 14–15.
+- Closures/function values, command-line argument access
+  (`os_argc`/`os_arg`/`os_args`) and networking are all in.
+
 ## What does not exist yet
 
-- **XPM** (package manager), **Spore** (registry), **xforge** (toolchain
-  manager): designed, not built. There are no `xphage init` /
-  `xphage install` commands and no dependency downloads.
-- **Closures/function values** (so no `map`/`filter`-style helpers),
-  **command-line argument access**, **networking** (`net` is a stub).
-- A project file convention beyond the source files themselves
-  (`xphage.pkg` in this tree describes the compiler package only).
-
-These are planned for or before v0.1.0, the first stable release.
+- Fusion UI (the `.xui` GPU framework), concurrency/async
+  runtime, ARM64 xil-native codegen, and the `ai`/`solver`
+  implementations — roadmap, stated plainly in CHANGELOG.md's
+  Known gaps.
