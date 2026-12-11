@@ -20,7 +20,34 @@ typedef struct {
     char*    data;
     int64_t  len;
     int64_t  cap;
+    /* Deterministic refcount (Stage 5): a fresh XpStr starts at 0
+       (an unowned temporary); codegen retains it when it lands in
+       an owned slot (binding, parameter, field, container element)
+       and releases it when that slot dies or is overwritten. The
+       string is freed when a release brings the count to 0.
+       Temporaries that never land in a slot simply leak, which is
+       safe; a double release is the bug this convention prevents
+       by construction (every retain is a deep_clone_value). */
+    int64_t  refcount;
 } XpStr;
+void    xprt_str_retain(XpStr* s);
+void    xprt_str_release(XpStr* s);  // frees at 0; NULL-safe
+
+/* Closure environments: xprt_env_alloc returns a zeroed block of
+   `bytes` with a header in front of it: an int64 refcount starting
+   at 0 (same convention as XpStr) plus an optional destructor for
+   the captured snapshot values, run when a release brings the
+   count to 0, just before the block is freed. Retain on copy,
+   release on slot death/overwrite. */
+void*   xprt_env_alloc(int64_t bytes);
+void*   xprt_env_alloc_dtor(int64_t bytes, void (*dtor)(void* env));
+/* Native closure box: allocated with xprt_env_alloc(16), holding
+   {fn ptr, env ptr}. Retain/release the box; release frees the
+   env (running its capture destructor) and then the box. */
+void    xprt_closure_retain(void* box);
+void    xprt_closure_release(void* box);  // NULL-safe
+void    xprt_env_retain(void* env);
+void    xprt_env_release(void* env);  // NULL-safe
 
 XpStr*  xprt_str_new(const char* literal);
 XpStr*  xprt_str_from_int(int64_t v);
