@@ -1,5 +1,12 @@
 # X-Phage standard library roadmap
 
+> **v0.1.1 status note:** this roadmap is kept as the historical
+> prerequisite record. Since it was written, `net` and `crypt`
+> became real modules, closures/function values shipped, and
+> XPM/Spore/xforge were built and released. Current measured
+> status lives in `library/README.md`; `ai` and `solver`
+> remain declared-only.
+
 Status as measured on this tree (golden suite: transpiler 171/171, llvm 172/172, xil 171/171 — all green).
 
 ## 1. Layering (modelled on Rust's `library/`)
