@@ -1,0 +1,5 @@
+pulse main() -> int {
+    atom f = |x| x * 2
+    beam f(21)
+    return 0
+}
