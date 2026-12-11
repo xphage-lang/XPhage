@@ -1,0 +1,5 @@
+~link "ai"
+pulse main() {
+    atom t = tensor_zeros("2x2")
+    beam tensor_numel(t)
+}
