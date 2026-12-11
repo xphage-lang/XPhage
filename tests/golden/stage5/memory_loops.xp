@@ -1,0 +1,48 @@
+forge Bag { items: Vec<int> }
+pulse main() {
+    shadow total = 0
+    shadow i = 0
+    while i < 5000 {
+        atom xs: Vec<int> = spawn Vec<int> { }
+        shadow j = 0
+        while j < 100 {
+            xs.push(j)
+            j = j + 1
+        }
+        total = total + xs.len()
+        i = i + 1
+    }
+    beam total
+    shadow bags = 0
+    shadow k = 0
+    while k < 5000 {
+        atom outer: Vec<Bag> = spawn Vec<Bag> { }
+        shadow m = 0
+        while m < 20 {
+            atom b = spawn Bag { items: spawn Vec<int> { } }
+            b.items.push(m)
+            outer.push(b)
+            m = m + 1
+        }
+        bags = bags + outer.len()
+        k = k + 1
+    }
+    beam bags
+    shadow ctotal = 0
+    shadow n = 0
+    while n < 20000 {
+        atom f = |x: int| x + n
+        ctotal = ctotal + f(1)
+        n = n + 1
+    }
+    beam ctotal
+    shadow stotal = 0
+    shadow q = 0
+    while q < 20000 {
+        atom s = "abcdefghij"
+        atom t = s + "klmnop"
+        stotal = stotal + t.len()
+        q = q + 1
+    }
+    beam stotal
+}
