@@ -3,8 +3,8 @@
 # companion to install.sh — same layout, same checks).
 #
 #   irm https://raw.githubusercontent.com/xphage-lang/XPhage/main/scripts/install.ps1 | iex
-#   .\install.ps1 [-Version 0.1.0]
-#   .\install.ps1 -FromLocal xphage-0.1.0-x86_64-pc-windows-gnu.zip
+#   .\install.ps1 [-Version 0.1.1]
+#   .\install.ps1 -FromLocal xphage-0.1.1-x86_64-pc-windows-gnu.zip
 #
 # Detects arch -> target triple, downloads the matching asset +
 # SHA256SUMS from GitHub Releases (xphage-lang/XPhage), verifies
