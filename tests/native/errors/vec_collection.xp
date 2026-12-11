@@ -1,0 +1,5 @@
+pulse main() {
+    atom v: Vec<int> = spawn Vec<int> { }
+    v.push(1)
+    beam v.len()
+}
