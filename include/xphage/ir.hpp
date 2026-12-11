@@ -85,6 +85,16 @@ enum class IROpcode {
     // emission time — a plain register-to-register Eq has no way to
     // express that.
     EnumMatch,
+    // Closures (v0.1.1 Stage 4). A closure value is an environment
+    // pointer plus a function pointer; each lambda is lifted to a
+    // real IRFunction whose first parameter is the environment
+    // (type_name "$env:<capture types, ;-separated>").
+    //   MakeClosure: operands = capture value registers (snapshot
+    //     at creation); extra = "<lifted fn>\n<fn type>\n<captures>"
+    //     where captures is the sema "name:type;name:type" encoding.
+    //   CallClosure: operands = [callee, args...];
+    //     extra = the closure's function type "pulse(...) -> ...".
+    MakeClosure, CallClosure,
     // Phi (SSA join)
     Phi,
     // Intrinsics
@@ -115,6 +125,8 @@ inline std::string ir_opcode_name(IROpcode op) {
         case IROpcode::Chronos: return "chronos"; case IROpcode::Await: return "await";
         case IROpcode::Yield: return "yield"; case IROpcode::Proc: return "proc";
         case IROpcode::Env: return "env"; case IROpcode::EnumMatch: return "enummatch";
+        case IROpcode::MakeClosure: return "makeclosure";
+        case IROpcode::CallClosure: return "callclosure";
         case IROpcode::Phi: return "phi"; case IROpcode::Unreachable: return "unreachable";
         case IROpcode::Nop: return "nop";
     }
@@ -187,6 +199,11 @@ struct IRFunction {
     // runtime, and marking them is_extern collides with real library
     // symbols (e.g. <cstdlib>'s abs()).
     bool                   is_signature_only = false;
+    // Lifted closure body: captures in environment order
+    // ("name:type;name:type"). The first parameter is the
+    // environment; capture names are bound to environment slots
+    // by each backend (C++ reference / native env offset).
+    std::string            captures;
 
     IRBlock& entry_block() { return blocks.front(); }
     IRBlock& new_block(const std::string& lbl) {
