@@ -265,6 +265,14 @@ const Explanation kExplanations[] = {
      "package, or a file path. This name is one edit away from a\n"
      "stdlib module, so it is probably a typo; otherwise the\n"
      "module file could not be found under library/."},
+    {"XP2072", "declared-only stdlib module function",
+     "The `ai` and `solver` modules are signature surfaces only: "
+     "their pulses are declared so the API design is visible, but "
+     "there is no implementation behind them yet (ai needs a model "
+     "runtime; solver is a long-term roadmap item). Calling one "
+     "is a hard error here, at compile time, rather than a linker "
+     "error or a silent stub answer. Remove the call, or implement "
+     "the operation in your own code / a package."},
     {"XP3001", "use of moved value",
      "Passing a value to an `own` parameter moves ownership to the\n"
      "callee; the caller no longer owns it:\n\n"
