@@ -1,8 +1,9 @@
 # X-Phage Language Manual
 
-Status: pre-v0.1.0 development. Everything described as working in this
-manual is covered by the golden test suite (`tests/golden/`, currently
-171 transpiler / 172 LLVM / 171 XIL checks, all passing) or by
+Status: v0.1.1. Everything described as working in this manual is
+covered by the golden test suite (`tests/golden/`, currently
+277 transpiler / 278 LLVM / 277 XIL checks, all passing, plus the
+29-check xil-native harness in `tests/native/`) or by
 `library/README.md`'s measured module status. Features that are not
 implemented are marked **roadmap** and are not usable today.
 
@@ -30,9 +31,13 @@ make xprt                           # runtime archive
 # Choose a backend explicitly
 ./build/llvm/xphage --backend=llvm hello.xp
 ./build/llvm/xphage --backend=xil hello.xp
+./build/std/xphage --backend=xil-native hello.xp   # x86_64 Linux only
+
+# Explain a diagnostic code
+./build/std/xphage --explain XP3001
 ```
 
-There is no installer or package manager yet; build from source.
+Install via xforge or a release archive (see README.md), or build from source as above.
 
 ---
 
@@ -248,13 +253,42 @@ last_event = "book"
 emit "purchase" {}
 ```
 
-### Lambda — NOT implemented
+### Closures and function values (v0.1.1)
 
-Lambda syntax (`|x: int| x * 2`) is accepted by the parser, but the
-analyzer rejects lambda bodies (even the parameter is reported out of
-scope), and the language has no function values or closures yet. There
-are therefore no callbacks and no higher-order library helpers
-(`map`/`filter`). **Roadmap.**
+Lambdas and named pulses are first-class values of type
+`pulse(T) -> U`:
+
+```xphage
+pulse apply(f: pulse(int) -> int, x: int) -> int { return f(x) }
+pulse make_adder(n: int) -> pulse(int) -> int { return |x: int| x + n }
+
+pulse main() {
+    atom double_it = |x: int| x * 2
+    beam apply(double_it, 10)     // 20
+    beam make_adder(5)(37)        // 42
+    shadow c = 0
+    atom inc = || -> int {
+        c += 1
+        return c
+    }
+    beam inc()                    // 1
+    beam inc()                    // 2
+    beam c                        // 0 — capture is a snapshot
+}
+```
+
+Closures can be passed to and returned from pulses (including
+generic pulses), stored in `Vec`/`Map`/forge fields/enum payloads,
+called through index/field expressions, and used with `|>`.
+Captures are **by value**: the closure snapshots each captured
+binding at creation; mutating a captured `shadow` inside the
+closure persists across calls and is shared between copies of the
+closure, but never touches the outer binding — so there are no
+dangling references. Higher-order helpers (`map`/`filter`-style)
+are ordinary XPhage pulses taking a `pulse(...)` parameter.
+Golden-tested in `tests/golden/closures/` on the transpiler, XIL
+and LLVM backends; scalar-capture closures also run on
+xil-native.
 
 ### cast / sizeof
 
@@ -299,7 +333,15 @@ pulse mutate(data: mut_ref str)     { /* can write */ }
 ```
 
 `ref`/`mut_ref` work for `Vec` and `forge` parameters on all three
-backends (forge parameters use copy-in/copy-out on LLVM).
+main backends (forge parameters use copy-in/copy-out on LLVM).
+Since v0.1.1 the checker also enforces the model: passing a value
+to an `own` parameter **moves** it (using it afterwards is error
+XP3001), borrowing the same variable twice in one call with a
+`mut_ref`/`own` borrow is XP3002, and mutating through a
+read-only `ref` parameter is XP3003. Scalars copy and never move.
+Container bindings have value semantics on every backend, and
+runtime boxes are freed deterministically. This is not yet a
+lifetime/aliasing proof — see `xphage --explain XP3001`.
 
 ### async / await
 
@@ -340,8 +382,8 @@ Full, measured status: `library/README.md`.
 | JSON | `"json"` | `json_parse` -> `Result<Json, JsonError>` (position + message), `json_stringify` / `json_stringify_pretty` (sorted keys), constructors/builders, `Option` accessors, `json_equal`; numbers are `float` with the documented 6-significant-digit rule |
 | Collections | `"collections"` | Typed generic helpers over builtin `Vec`/`Map`/`Set`: `map_get` (returns `Option`), `set_union/intersect/diff`, `vec_sorted/dedup`, `freq_of`, `group_pairs` |
 | OS | `"os"` | `os_platform`, `os_env_get/set`, process/cwd, UTC time, program arguments (`os_argc`/`os_arg`/`os_args`; index 0 is the program name). No threads/mutex/signals (removed — they need function values) |
-| Network | `"net"` | **Declared only** — `http_get/post`, sockets, WebSocket have no implementation yet |
-| Cryptography | `"crypt"` | **Declared only** — hashing/AES/RSA/uuid have no implementation yet |
+| Network | `"net"` | TCP/UDP sockets, HTTP client + server, TLS/HTTPS (OpenSSL loaded at runtime, verification on by default); fallible calls return `Result<_, IoError>` |
+| Cryptography | `"crypt"` | **Real since v0.1.1** — SHA-256/512 (SHA-1/MD5 legacy), HMAC-SHA256, AES-256-GCM, RSA OAEP/PSS, Ed25519, X25519, secure random, UUID v4/v7, hex/base64/base32; OpenSSL EVP loaded at runtime, never hand-rolled, loud panic if OpenSSL 3/4 is absent. `argon2_*`/`bcrypt_*`/`hash_blake3` were removed, not declared |
 | AI/ML | `"ai"` | **Declared only** — no implementation yet |
 | Solver | `"solver"` | **Declared only** — placeholder |
 
@@ -368,6 +410,9 @@ xphage --emit=ast <file>       Dump AST
 xphage --emit=llvm <file>      Emit LLVM IR (LLVM build only)
 xphage --backend=llvm <file>   Compile + run via the LLVM backend
 xphage --backend=xil  <file>   Compile + run via the XIL backend
+xphage --backend=xil-native <file>  XIL native (x86_64 ELF, no LLVM/C++)
+xphage --explain XP3001        Long-form diagnostic explanation
+xphage --explain               List explainable diagnostic codes
 xphage --libs                  List stdlib modules
 xphage -O <file>               Optimised build
 xphage -v <file>               Verbose
@@ -384,12 +429,22 @@ Implemented and golden-tested on every change:
 |---|---|
 | Transpiler (AST) | AST → C++17 → g++ → native binary |
 | XIL | AST → XPIR → C++17 → native binary |
-| LLVM | AST → LLVM IR → native binary (LLVM 18; build with `make LLVM=1 LLVM_ROOT=<dir>`) |
+| XIL native | AST → XPIR → x86_64 ELF64 object → native binary (no LLVM, no C++; x86_64 Linux only, subset of the language — unsupported constructs are a hard error naming the construct, never a silent fallback; `tests/native/`) |
+| LLVM | AST → LLVM IR → native binary (build with `make LLVM=1 LLVM_ROOT=<dir>`) |
 
-Roadmap (not implemented): Fusion UI GPU backends, closures/function
-values, generic nexuses with associated types, dynamic dispatch (`dyn`),
-NPU/GPU `accelerate`, bare-metal/no-std mode, self-hosting. See
-`docs/STDLIB_ROADMAP.md` for the measured prerequisite list.
+Roadmap (not implemented): Fusion UI GPU backends, ARM64 XIL
+native codegen, concurrency/async runtime, generic nexuses with
+associated types, dynamic dispatch (`dyn`), NPU/GPU `accelerate`,
+bare-metal/no-std mode, self-hosting. `ai` and `solver` remain
+declared-only. See `docs/STDLIB_ROADMAP.md` for the measured
+prerequisite list.
+
+### Diagnostics
+
+Errors carry a stable `error[XPxxxx]` code, a source span with
+carets, and help text. `xphage --explain XPxxxx` prints the
+long-form explanation (meaning, minimal example, fix);
+`xphage --explain` lists every explainable code.
 
 ### xprt Runtime Library
 
@@ -410,6 +465,7 @@ NPU/GPU `accelerate`, bare-metal/no-std mode, self-hosting. See
 
 ### LLVM version
 
-The LLVM backend is built and tested against **LLVM 18** only
-(`make LLVM=1 LLVM_ROOT=<dir containing include/llvm-18>`). Other LLVM
-versions are untested.
+The LLVM backend is version-guarded for **LLVM 16–23** and
+verified on **LLVM 18.1.3 and 23.1.7**
+(`make LLVM=1 LLVM_ROOT=<dir containing include/llvm-18>`, or
+`LLVM_VERSION=23` for the 23 tree).
