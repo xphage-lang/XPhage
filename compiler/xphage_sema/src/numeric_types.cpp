@@ -2,6 +2,7 @@
 // X-Phage numeric typing — see numeric_types.hpp for the rules.
 // ============================================================
 #include "../include/numeric_types.hpp"
+#include "xphage/fn_type.hpp"
 #include <cctype>
 #include <cstring>
 #include <functional>
@@ -94,18 +95,10 @@ std::string bare_name(const std::string& t) {
 }
 
 std::vector<std::string> generic_args(const std::string& t) {
-    std::vector<std::string> out;
     size_t lt = t.find('<');
-    if (lt == std::string::npos || t.back() != '>') return out;
-    std::string inner = t.substr(lt + 1, t.size() - lt - 2), cur;
-    int depth = 0;
-    for (char c : inner) {
-        if (c == '<') depth++;
-        else if (c == '>') depth--;
-        if (c == ',' && depth == 0) { out.push_back(canon(cur)); cur.clear(); }
-        else cur += c;
-    }
-    if (!cur.empty()) out.push_back(canon(cur));
+    if (lt == std::string::npos || t.empty() || t.back() != '>') return {};
+    auto out = fntype::split_top_level(t.substr(lt + 1, t.size() - lt - 2));
+    for (auto& a : out) a = canon(a);
     return out;
 }
 
@@ -136,7 +129,22 @@ void canon_walk(const ASTNodePtr& n) {
         case NodeKind::SpawnExpr:
             n->value = canon_in_string(n->value);
             break;
+        case NodeKind::LambdaExpr:
+            n->extra2 = canon_in_string(n->extra2);
+            break;
+        case NodeKind::GlobalDecl:
+            n->extra = canon_in_string(n->extra);
+            break;
         default: break;
+    }
+    for (const char* key : {"fn_type", "pulse_value"}) {
+        auto it = n->attrs.find(key);
+        if (it != n->attrs.end()) it->second = canon_in_string(it->second);
+    }
+    if (auto it = n->attrs.find("captures"); it != n->attrs.end()) {
+        auto caps = fntype::parse_captures(it->second);
+        for (auto& c : caps) c.second = canon_in_string(c.second);
+        it->second = fntype::encode_captures(caps);
     }
     for (auto& c : n->children) canon_walk(c);
 }
@@ -321,9 +329,35 @@ private:
                 for (auto& c : e->children) ty(c, "");
                 return "str";
             case NodeKind::Identifier: {
+                if (auto it = e->attrs.find("pulse_value"); it != e->attrs.end())
+                    return canon(it->second);
                 std::string t = lookup(e->value);
                 annotate(e, t);
                 return t;
+            }
+            case NodeKind::LambdaExpr: {
+                scopes_.emplace_back();
+                for (auto& c : e->children)
+                    if (c && c->kind == NodeKind::FieldDecl)
+                        declare(c->value, canon(c->extra));
+                if (auto it = e->attrs.find("captures"); it != e->attrs.end())
+                    for (auto& cap : fntype::parse_captures(it->second))
+                        declare(cap.first, canon(cap.second));
+                std::string saved_ret = cur_ret_;
+                cur_ret_ = canon(e->extra2);
+                if (cur_ret_ == "void") cur_ret_.clear();
+                if (!e->children.empty() && e->children.back()) {
+                    auto& body = e->children.back();
+                    if (body->kind == NodeKind::Block) ty(body, "");
+                    else {
+                        std::string got = ty(body, cur_ret_);
+                        compat(cur_ret_, got, *body, "closure return value");
+                    }
+                }
+                cur_ret_ = saved_ret;
+                scopes_.pop_back();
+                auto it = e->attrs.find("fn_type");
+                return it == e->attrs.end() ? std::string() : canon(it->second);
             }
             case NodeKind::UnaryOp:      return unary(e, expect);
             case NodeKind::BinaryOp:     return binary(e, expect);
@@ -562,7 +596,7 @@ private:
             if (declared.empty()) {
                 t = got;
                 if (t.rfind("range:", 0) == 0) t.clear();
-                if (is_strict(t)) e->extra = t;       // backends read the type from `extra`
+                if (is_strict(t) || fntype::is_fn_type(t)) e->extra = t;
             }
         }
         declare(e->value, t);
@@ -613,17 +647,40 @@ private:
         const Sig* sig = nullptr;
         std::string recv_t;
         Sig builtin;
+        Sig closure_sig;
+        auto closure_sig_of = [&](const std::string& t) -> bool {
+            std::vector<std::string> ps;
+            std::string r;
+            if (!fntype::split_fn_type(t, ps, r)) return false;
+            closure_sig.params.clear();
+            for (auto& x : ps) closure_sig.params.push_back(canon(x));
+            closure_sig.ret = r == "void" ? "" : canon(r);
+            sig = &closure_sig;
+            return true;
+        };
         if (callee->kind == NodeKind::Identifier || callee->kind == NodeKind::PathExpr) {
-            auto it = fns_.find(callee->value);
-            if (it != fns_.end()) sig = &it->second;
+            std::string vt = callee->kind == NodeKind::Identifier ? lookup(callee->value) : "";
+            if (!closure_sig_of(vt)) {
+                auto it = fns_.find(callee->value);
+                if (it != fns_.end()) sig = &it->second;
+            }
         } else if (callee->kind == NodeKind::MemberExpr && !callee->children.empty()) {
             recv_t = ty(callee->children[0], "");
             if (recv_t == "str") return str_method(e, callee);
             auto it = methods_.find(bare_name(recv_t) + "::" + callee->value);
             if (it != methods_.end()) sig = &it->second;
-            else if (builtin_method(recv_t, callee->value, builtin)) sig = &builtin;
+            else {
+                auto ff = fields_.find(bare_name(recv_t));
+                std::string ft;
+                if (ff != fields_.end()) {
+                    auto fit = ff->second.find(callee->value);
+                    if (fit != ff->second.end()) ft = fit->second;
+                }
+                if (!closure_sig_of(ft) && builtin_method(recv_t, callee->value, builtin))
+                    sig = &builtin;
+            }
         } else {
-            ty(callee, "");
+            closure_sig_of(ty(callee, ""));
         }
         for (size_t i = 1; i < e->children.size(); i++) {
             std::string want = (sig && i - 1 < sig->params.size()) ? sig->params[i - 1] : "";
