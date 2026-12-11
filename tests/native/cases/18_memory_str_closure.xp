@@ -1,0 +1,27 @@
+pulse make_counter(start: int) -> pulse() -> int {
+    shadow n = start
+    atom inc = || -> int { n = n + 1 return n }
+    return inc
+}
+pulse greet(name: str) -> str { return "hi " + name }
+pulse main() {
+    atom c = make_counter(10)
+    atom d = c
+    beam c()
+    beam d()
+    shadow s = "hi"
+    atom t = s
+    s = s + "!"
+    beam s
+    beam t
+    beam greet("nahid")
+    shadow i = 0
+    shadow total = 0
+    while i < 100000 {
+        shadow g = "abcdefghij"
+        atom h = g + "klmnop"
+        total = total + h.len()
+        i = i + 1
+    }
+    beam total
+}
