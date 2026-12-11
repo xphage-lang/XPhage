@@ -1,6 +1,6 @@
 [package]
 name    = "xphage"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["AeonCoreX Lab"]
 desc    = "XPhage Language Compiler & Runtime"
 license = "AGPL-3.0"
