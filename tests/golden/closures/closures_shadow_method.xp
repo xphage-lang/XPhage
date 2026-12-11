@@ -1,0 +1,15 @@
+pulse value(x: int) -> int { return x + 1 }
+forge Thing {
+    run: pulse(int) -> int
+    n: int
+}
+impl Thing {
+    pulse run(self, x: int) -> int { return x + self.n }
+}
+pulse main() -> int {
+    atom value = |x: int| x * 10
+    beam value(4)
+    shadow t = spawn Thing { run: |x: int| x + 1000, n: 2 }
+    beam t.run(40)
+    return 0
+}
