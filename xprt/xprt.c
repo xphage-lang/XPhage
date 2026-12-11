@@ -92,6 +92,7 @@ static XpStr* xpstr_alloc(int64_t cap) {
     s->data[0] = '\0';
     s->len = 0;
     s->cap = cap;
+    s->refcount = 0;
     return s;
 }
 
@@ -298,6 +299,49 @@ void xprt_str_free(XpStr* s) {
     if (s) { free(s->data); free(s); }
 }
 
+void xprt_str_retain(XpStr* s) {
+    if (s) s->refcount++;
+}
+
+void xprt_str_release(XpStr* s) {
+    if (s && --s->refcount <= 0) xprt_str_free(s);
+}
+
+/* Closure environment blocks with a header (see xprt.h):
+   [int64 refcount][void (*dtor)(void*)][captures...]. */
+typedef struct { int64_t refcount; void (*dtor)(void*); } XpEnvHeader;
+void* xprt_env_alloc_dtor(int64_t bytes, void (*dtor)(void* env)) {
+    XpEnvHeader* base = (XpEnvHeader*)calloc(1, sizeof(XpEnvHeader) + (size_t)bytes);
+    base->refcount = 0;
+    base->dtor = dtor;
+    return base + 1;
+}
+void* xprt_env_alloc(int64_t bytes) { return xprt_env_alloc_dtor(bytes, NULL); }
+
+void xprt_env_retain(void* env) {
+    if (env) ((XpEnvHeader*)env)[-1].refcount++;
+}
+
+void xprt_env_release(void* env) {
+    if (!env) return;
+    XpEnvHeader* h = &((XpEnvHeader*)env)[-1];
+    if (--h->refcount <= 0) {
+        if (h->dtor) h->dtor(env);
+        free(h);
+    }
+}
+
+void xprt_closure_retain(void* box) { xprt_env_retain(box); }
+void xprt_closure_release(void* box) {
+    if (!box) return;
+    XpEnvHeader* h = &((XpEnvHeader*)box)[-1];
+    if (--h->refcount <= 0) {
+        void* env = ((void**)box)[1];
+        xprt_env_release(env);
+        free(h);
+    }
+}
+
 // ─────────────────────────────────────────────────────────────
 // Beam (output)
 // ─────────────────────────────────────────────────────────────
@@ -443,7 +487,7 @@ void*   xprt_vec_pop(XpVec* v) {
     return v->data[--v->len];
 }
 int64_t xprt_vec_len(XpVec* v) { return v->len; }
-void    xprt_vec_free(XpVec* v) { free(v->data); free(v); }
+void    xprt_vec_free(XpVec* v) { if (v) { free(v->data); free(v); } }
 XpVec* xprt_vec_clone(const XpVec* v) {
     // Shallow copy of the slots. Elements are 8-byte payload slots (ints,
     // bools, doubles bit-cast, or string/other pointers), so copying the
