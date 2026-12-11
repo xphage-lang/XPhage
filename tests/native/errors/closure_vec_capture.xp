@@ -1,0 +1,7 @@
+pulse main() -> int {
+    shadow v: Vec<int> = spawn Vec<int> {}
+    v.push(1)
+    atom f = || -> int { return v.len() }
+    beam f()
+    return 0
+}
