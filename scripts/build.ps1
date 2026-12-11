@@ -135,7 +135,7 @@ $smoke = Join-Path $env:TEMP "xphage-smoke-$PID"
 New-Item -ItemType Directory -Force $smoke | Out-Null
 try {
     Set-Content -Path (Join-Path $smoke "smoke.xp") -Value @(
-        'beam "Hello from X-Phage v0.1.0"',
+        'beam "Hello from X-Phage v0.1.1"',
         'atom x: int = 42',
         'beam f"x = {x}"'
     )
