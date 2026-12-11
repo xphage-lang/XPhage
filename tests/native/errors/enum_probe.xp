@@ -1,0 +1,8 @@
+enum Status { Ok, Err }
+pulse main() {
+    atom s = Status.Ok
+    probe s {
+        diverge Status.Ok -> { beam "ok" }
+        diverge Status.Err -> { beam "err" }
+    }
+}
