@@ -1,0 +1,5 @@
+atom f = |x: int| x * 2
+pulse main() -> int {
+    beam f(21)
+    return 0
+}
