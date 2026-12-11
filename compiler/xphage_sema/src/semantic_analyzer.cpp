@@ -131,6 +131,43 @@ bool is_numeric_type_name(const std::string& t) {
            t == "usize" || t == "f32";
 }
 
+// Which stdlib module provides a name, by the module's own naming
+// convention (json_*, io_*, ... and its public types). Used only to
+// make an undefined-name diagnostic actionable: "add ~link \"json\""
+// instead of a generic hint. Returns "" when unknown.
+std::string stdlib_module_for(const std::string& name) {
+    static const std::pair<const char*, const char*> types[] = {
+        {"Json", "json"}, {"JsonError", "json"},
+        {"Option", "core"}, {"Result", "core"}, {"Ordering", "core"},
+        {"IoError", "io"}, {"Rng", "math"}, {"Tensor", "ai"},
+        {"TcpStream", "net"}, {"TcpListener", "net"},
+        {"UdpSocket", "net"}, {"UdpPacket", "net"},
+        {"HttpResponse", "net"}, {"HttpRequest", "net"},
+        {"SolveResult", "solver"},
+    };
+    for (auto& t : types) if (name == t.first) return t.second;
+    static const std::pair<const char*, const char*> prefixes[] = {
+        {"json_", "json"}, {"jsonx_", "json"},
+        {"io_", "io"}, {"iox_", "io"},
+        {"os_", "os"}, {"osx_", "os"},
+        {"tcp_", "net"}, {"udp_", "net"}, {"netx_", "net"},
+        {"dns_", "net"}, {"http_", "net"},
+        {"option_", "core"}, {"result_", "core"}, {"cmp_", "core"},
+        {"ordering_", "core"}, {"checked_", "core"}, {"fmt_", "core"},
+        {"vec_", "collections"}, {"map_", "collections"},
+        {"set_", "collections"},
+        {"str_", "string"}, {"strx_", "string"}, {"char_", "string"},
+        {"rng_", "math"}, {"stat_", "math"}, {"mathx_", "math"},
+        {"hash_", "crypt"}, {"aes_", "crypt"}, {"rsa_", "crypt"},
+        {"ed25519_", "crypt"}, {"argon2_", "crypt"},
+        {"bcrypt_", "crypt"}, {"crypt_", "crypt"},
+        {"tensor_", "ai"},
+    };
+    for (auto& p : prefixes)
+        if (name.rfind(p.first, 0) == 0) return p.second;
+    return "";
+}
+
 } // namespace
 
 // ── Diagnostic helpers ────────────────────────────────────────────
@@ -158,6 +195,89 @@ void SemanticAnalyzer::warning(const std::string& code, const Span& span,
     d.underline_len = underline_len;
     d.help = help;
     diags_.push_back(std::move(d));
+}
+
+// ── Ownership teaching checks (Stage 5) ───────────────────────────
+// `own T` takes ownership: after `consume(xs)` the caller no longer
+// owns `xs`, so using it again is a mistake worth naming (XP3001)
+// rather than silently copying. Two borrows of the same variable in
+// one call where at least one is mutable (XP3002) and mutation
+// through a read-only `ref` parameter (XP3003, checked in
+// check_assign/check_call) are the other classic shapes. These are
+// linear checks over the statement order the analyzer already
+// walks — deliberately not a Rust-style borrow checker, so the
+// learning curve stays medium: the diagnostic explains and
+// suggests, it does not demand lifetime annotations.
+void SemanticAnalyzer::note_value_use(Symbol* sym, const Span& span) {
+    if (!sym || sym->kind != SymbolKind::Variable || !sym->moved) return;
+    error("XP3001", span,
+          "use of moved value `" + sym->name + "`",
+          (uint32_t)sym->name.size(),
+          "`" + sym->name + "` was moved into an `own` parameter earlier "
+          "(line " + std::to_string(sym->moved_at.line) + "), so this pulse no "
+          "longer owns it; pass `ref " + fntype::strip_qualifiers(sym->type) +
+          "` if the callee only reads it, bind a copy before the call, or "
+          "assign a fresh value to `" + sym->name + "` first");
+}
+
+void SemanticAnalyzer::apply_call_ownership(
+        const std::vector<std::string>& param_types, const ASTNodePtr& call) {
+    if (!call) return;
+    auto qualifier_of = [](const std::string& t) -> std::string {
+        if (t.compare(0, 4, "own ") == 0) return "own";
+        if (t.compare(0, 8, "mut_ref ") == 0) return "mut_ref";
+        if (t.compare(0, 4, "ref ") == 0) return "ref";
+        return "";
+    };
+    auto is_scalar = [](const std::string& t) {
+        std::string b = fntype::strip_qualifiers(t);
+        return b == "bool" || b == "char" || b == "void" ||
+               is_numeric_type_name(b) || b == "i64" || b == "f64" ||
+               b == "double" || b == "byte";
+    };
+    // XP3002: the same variable borrowed twice in one call, with at
+    // least one mutable/owning borrow — the two borrows alias, so a
+    // write through one is visible through the other mid-call.
+    for (size_t i = 0; i < param_types.size() && i + 1 < call->children.size(); i++) {
+        auto& a = call->children[i + 1];
+        if (!a || a->kind != NodeKind::Identifier) continue;
+        std::string qa = qualifier_of(param_types[i]);
+        if (qa.empty()) continue;
+        for (size_t j = i + 1; j < param_types.size() && j + 1 < call->children.size(); j++) {
+            auto& b = call->children[j + 1];
+            if (!b || b->kind != NodeKind::Identifier || b->value != a->value) continue;
+            std::string qb = qualifier_of(param_types[j]);
+            if (qb.empty()) continue;
+            if (qa == "ref" && qb == "ref") continue; // shared reads are fine
+            error("XP3002", b->span,
+                  "cannot borrow `" + a->value + "` as `" + qb +
+                      "` because it is already borrowed as `" + qa +
+                      "` in this call",
+                  (uint32_t)a->value.size(),
+                  "two borrows of the same value in one call alias each other; "
+                  "split the call into two steps, or bind a copy for one of them");
+        }
+    }
+    // XP3001 setup: passing a local to an `own` parameter moves it.
+    // Scalars copy (moving an int is meaningless), globals keep
+    // their storage, and a generic `own T` is left alone — T might
+    // be a scalar at the call site that matters.
+    for (size_t i = 0; i < param_types.size() && i + 1 < call->children.size(); i++) {
+        if (qualifier_of(param_types[i]) != "own") continue;
+        if (is_scalar(param_types[i])) continue;
+        std::string inner = fntype::strip_qualifiers(param_types[i]);
+        bool abstract = false;
+        for (auto& tp : current_fn_tparams_) if (inner == tp) abstract = true;
+        if (abstract) continue;
+        auto& a = call->children[i + 1];
+        if (!a || a->kind != NodeKind::Identifier) continue;
+        auto* sym = symtab_.lookup(a->value);
+        if (!sym || sym->kind != SymbolKind::Variable) continue;
+        if (sym->is_global_storage) continue;
+        if (sym->decl_boundary != current_boundary()) continue;
+        sym->moved = true;
+        sym->moved_at = a->span;
+    }
 }
 
 // ── Top-level entry point ─────────────────────────────────────────
@@ -1077,7 +1197,13 @@ std::string normalize_type(const std::string& t) {
         while (j < s.size() && (std::isalnum((unsigned char)s[j]) || s[j] == '_')) j++;
         if (j > i && j + 1 < s.size() && s[j] == ':' && s[j + 1] == ':') { i = j + 2; continue; }
         if (j == i) { if (s[i] != ' ' && s[i] != '\t') out += s[i]; i++; continue; }
-        out += s.substr(i, j - i);
+        // Canonical aliases, so Vec<int> and Vec<i64> compare equal.
+        std::string word = s.substr(i, j - i);
+        if (word == "int") word = "i64";
+        else if (word == "float" || word == "double") word = "f64";
+        else if (word == "byte") word = "u8";
+        else if (word == "string") word = "str";
+        out += word;
         i = j;
     }
     return out;
@@ -1090,6 +1216,8 @@ bool SemanticAnalyzer::check_assignable(const std::string& expected, const std::
     if (expected.empty() || actual.empty() || expected == "auto" || actual == "auto")
         return true;
     if (normalize_type(expected) == normalize_type(actual)) return true;
+    if (mentions_any(expected, {"auto"}) || mentions_any(actual, {"auto"}))
+        return true; // unresolved element type: monomorphizer/backends own it
     // Abstract (generic) types are the monomorphizer's business.
     std::vector<std::string> abstract = abstract_names;
     abstract.insert(abstract.end(), current_fn_tparams_.begin(), current_fn_tparams_.end());
@@ -1111,10 +1239,14 @@ bool SemanticAnalyzer::check_assignable(const std::string& expected, const std::
                 t == "u32" || t == "u64" || t == "usize" || t == "f32" || t == "f64" ||
                 t == "double" || t == "byte")
                 return std::string("numeric");
-            if (t.rfind("Vec<", 0) == 0) return std::string("Vec");
-            if (t.rfind("Map<", 0) == 0) return std::string("Map");
-            if (t.rfind("Set<", 0) == 0) return std::string("Set");
-            if (!t.empty() && t.front() == '(') return std::string("tuple");
+            // Composite types compare by their full normalised form:
+            // Vec<str> is not Vec<int> (that mismatch used to leak a
+            // raw C++ conversion error from the transpiler).
+            if (t.rfind("Vec<", 0) == 0 || t.rfind("Map<", 0) == 0 ||
+                t.rfind("Set<", 0) == 0)
+                return std::string("composite:") + normalize_type(t);
+            if (!t.empty() && t.front() == '(')
+                return std::string("tuple:") + normalize_type(t);
             if (t == "void") return std::string("void");
             return std::string("named:") + t;
         };
@@ -1613,11 +1745,47 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
 
         case NodeKind::PulseDecl:
         case NodeKind::AsyncPulseDecl: {
-            // A nested/local function definition — register it in
-            // the current scope (so sibling statements can call it)
-            // then check its body in its own nested scope.
+            // Declarations live at the top level (or in a realm):
+            // a pulse inside a pulse body used to reach the
+            // backends, where it was a raw C++ error on the
+            // transpiler/XIL and a silent miscompile risk elsewhere.
+            // Teach the two supported shapes instead. The body is
+            // still checked so one mistake stays one diagnostic.
+            if (!current_fn_name_.empty()) {
+                error("XP2070", stmt->span,
+                      "pulse `" + stmt->value + "` cannot be declared inside "
+                      "another pulse",
+                      5, "move `" + stmt->value + "` to the top level, or bind a "
+                         "closure instead: `atom " + stmt->value +
+                         " = |x: int| ...`");
+            }
             collect_one_declaration(stmt);
             check_pulse_body(stmt);
+            break;
+        }
+
+        case NodeKind::ForgeDecl:
+        case NodeKind::EnumDecl:
+        case NodeKind::NexusDecl:
+        case NodeKind::ImplDecl: {
+            // Same rule for types: a forge inside a pulse compiled
+            // on the transpiler but failed raw on XIL and hard on
+            // LLVM; an enum inside a pulse failed with a misleading
+            // "cannot find value" for its own name. One diagnostic,
+            // every backend.
+            if (!current_fn_name_.empty()) {
+                const char* kw = stmt->kind == NodeKind::ForgeDecl ? "forge"
+                               : stmt->kind == NodeKind::EnumDecl ? "enum"
+                               : stmt->kind == NodeKind::NexusDecl ? "nexus" : "impl";
+                error("XP2070", stmt->span,
+                      std::string(kw) + " `" + stmt->value +
+                          "` cannot be declared inside a pulse",
+                      (uint32_t)std::string(kw).size(),
+                      std::string("move the `") + kw +
+                          "` declaration to the top level of the file (or the "
+                          ".xh logic layer); declarations are shared by the "
+                          "whole program, not scoped to one pulse");
+            }
             break;
         }
 
@@ -1950,6 +2118,18 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
                     if (tpit != forge_tparams_.end()) tparams = tpit->second;
                     return substitute_type_words(it->second, tparams, targs);
                 }
+                // Known forge, unknown field: XP2019 here rather than
+                // a raw C++ member error / LLVM exception downstream.
+                std::string avail;
+                for (auto& kv : fit->second) {
+                    if (!avail.empty()) avail += ", ";
+                    avail += kv.first;
+                }
+                error("XP2019", expr->span,
+                      "no field `" + expr->value + "` on type `" + bare + "`",
+                      (uint32_t)expr->value.size(),
+                      avail.empty() ? std::string("`" + bare + "` declares no fields")
+                                    : "available fields: " + avail);
             }
             return "auto";
         }
@@ -2095,6 +2275,7 @@ void SemanticAnalyzer::check_identifier(const ASTNodePtr& n) {
                   "pass it in as a parameter, return it from a pulse, or capture it "
                   "in a closure created in the same pulse");
         }
+        note_value_use(sym, n->span);
         return;
     }
     if (!current_decl_name_.empty() && n->value == current_decl_name_) {
@@ -2114,6 +2295,9 @@ void SemanticAnalyzer::check_identifier(const ASTNodePtr& n) {
     std::optional<std::string> help;
     if (suggestion.has_value()) {
         help = "did you mean `" + *suggestion + "`?";
+    } else if (std::string mod = stdlib_module_for(n->value); !mod.empty()) {
+        help = "`" + n->value + "` is provided by the standard library `" + mod +
+               "` module; add ~link \"" + mod + "\" at the top of the file";
     }
 
     error("XP2001", n->span,
@@ -2200,6 +2384,7 @@ std::string SemanticAnalyzer::check_closure_call(const ASTNodePtr& n,
         if (!want.empty())
             check_assignable(want, got, n->children[i]->span, "argument");
     }
+    apply_call_ownership(params, n);
     return ret;
 }
 
@@ -2314,9 +2499,30 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
         auto targs = split_type_args(fntype::strip_qualifiers(obj_type), base);
         std::string bare = bare_type_name(base);
 
+        // XP3003: a mutating builtin method on a read-only `ref`
+        // receiver (`v.push(x)` where v: ref Vec<int>).
+        if (obj->kind == NodeKind::Identifier &&
+            obj_type.compare(0, 4, "ref ") == 0) {
+            static const std::unordered_set<std::string> mutating = {
+                "push", "pop", "set", "clear", "remove", "remove_at",
+                "add", "insert", "sort", "reverse",
+            };
+            if (mutating.count(callee->value)) {
+                error("XP3003", callee->span,
+                      "cannot call mutating method `" + callee->value +
+                          "` on `" + obj->value +
+                          "`, as it is a read-only `ref` parameter",
+                      (uint32_t)callee->value.size(),
+                      "declare the parameter `mut_ref " +
+                          fntype::strip_qualifiers(obj_type) +
+                          "` if this pulse should change the caller's value");
+            }
+        }
+
         // Builtin collection methods first for Vec/Map/Set receivers.
+        // (Qualifier-stripped: a `ref Vec<int>` receiver is still a Vec.)
         if ((bare == "Vec" || bare == "Map" || bare == "Set") &&
-            obj_type.compare(0, bare.size(), bare) == 0) {
+            fntype::strip_qualifiers(obj_type).compare(0, bare.size(), bare) == 0) {
             const std::string& m = callee->value;
             auto arg_want = [&](size_t i) -> std::string {
                 if (bare == "Vec" && targs.size() == 1 &&
@@ -2334,6 +2540,46 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                 std::string got = check_expr(n->children[i], want);
                 if (!want.empty())
                     check_assignable(want, got, n->children[i]->span, "argument");
+            }
+            // Unknown builtin method / wrong arity: name it here
+            // (XP2019/XP2004) instead of leaking a raw C++ member
+            // error from the transpiler/XIL or a backend exception
+            // from LLVM. A user impl method on the builtin type
+            // (method_sigs_) still wins.
+            {
+                static const std::vector<std::pair<std::string, int>> vec_methods = {
+                    {"push",1},{"get",1},{"at",1},{"set",2},{"pop",0},{"len",0},
+                    {"size",0},{"clear",0},{"is_empty",0},{"remove_at",1},
+                    {"first",0},{"last",0}};
+                static const std::vector<std::pair<std::string, int>> map_methods = {
+                    {"set",2},{"get",1},{"get_or",2},{"has",1},{"remove",1},
+                    {"len",0},{"size",0},{"clear",0},{"is_empty",0},
+                    {"keys",0},{"values",0}};
+                static const std::vector<std::pair<std::string, int>> set_methods = {
+                    {"add",1},{"has",1},{"remove",1},{"len",0},{"size",0},
+                    {"clear",0},{"is_empty",0},{"to_vec",0}};
+                const auto& known = bare == "Vec" ? vec_methods
+                                  : bare == "Map" ? map_methods : set_methods;
+                auto kit = std::find_if(known.begin(), known.end(),
+                    [&](const auto& kv) { return kv.first == m; });
+                if (kit == known.end()) {
+                    if (!method_sigs_.count(bare + "::" + m)) {
+                        std::string avail;
+                        for (auto& kv : known) { if (!avail.empty()) avail += ", "; avail += kv.first; }
+                        error("XP2019", callee->span,
+                              "`" + bare + "` has no method `" + m + "`",
+                              (uint32_t)m.size(),
+                              "available " + bare + " methods: " + avail +
+                              " (richer operations are library functions in "
+                              "~link \"collections\")");
+                    }
+                } else if ((int)(n->children.size() - 1) != kit->second) {
+                    error("XP2004", n->span,
+                          "`" + bare + "." + m + "` takes " +
+                              std::to_string(kit->second) + " argument(s) but " +
+                              std::to_string(n->children.size() - 1) + " were supplied",
+                          (uint32_t)m.size());
+                }
             }
             if (bare == "Vec" && targs.size() == 1) {
                 if (m == "get" || m == "at" || m == "pop" || m == "remove_at" ||
@@ -2379,6 +2625,7 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                 if (!want.empty())
                     check_assignable(want, got, n->children[i]->span, "argument");
             }
+            apply_call_ownership(sig.param_types, n);
             return substitute_type_words(sig.return_type, mit->second.type_params, targs);
         }
 
@@ -2401,6 +2648,25 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                 for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
                 return "auto";
             }
+        }
+        if (fit != forge_fields_.end()) {
+            // Known forge, unknown method/field: XP2019 here rather
+            // than a raw C++ member error downstream.
+            std::string avail;
+            for (auto& kv : fit->second) { if (!avail.empty()) avail += ", "; avail += kv.first; }
+            for (auto& kv : method_sigs_) {
+                if (kv.first.rfind(bare + "::", 0) == 0 && !kv.second.is_assoc) {
+                    if (!avail.empty()) avail += ", ";
+                    avail += kv.first.substr(bare.size() + 2);
+                }
+            }
+            error("XP2019", callee->span,
+                  "no method `" + callee->value + "` found for type `" + bare + "`",
+                  (uint32_t)callee->value.size(),
+                  avail.empty() ? std::string("declare it in an `impl " + bare + " { ... }` block")
+                                : "available fields/methods: " + avail);
+            for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
+            return "auto";
         }
         if (obj_type == "str") {
             for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
@@ -2454,6 +2720,7 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                 if (!want.empty())
                     check_assignable(want, got, n->children[i]->span, "argument");
             }
+            apply_call_ownership(sig->param_types, n);
             return sig->is_async ? "auto" : sig->return_type;
         }
         for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
@@ -2476,6 +2743,9 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
         std::optional<std::string> help;
         if (suggestion.has_value()) {
             help = "did you mean `" + *suggestion + "`?";
+        } else if (std::string mod = stdlib_module_for(callee->value); !mod.empty()) {
+            help = "`" + callee->value + "` is provided by the standard library `" +
+                   mod + "` module; add ~link \"" + mod + "\" at the top of the file";
         } else if (callee->value.size() > 2) {
             help = "if this is a standard library function, check that the "
                    "module providing it is linked with ~link \"<module>\"";
@@ -2521,11 +2791,17 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
     bool has_auto_param = false;
     for (auto& t : sig.param_types) if (t == "auto") has_auto_param = true;
     if (!has_auto_param && expected_args != actual) {
+        std::string params;
+        for (size_t i = 0; i < sig.param_types.size(); i++) {
+            if (i) params += ", ";
+            params += sig.param_types[i];
+        }
         error("XP2004", n->span,
               "this function takes " + std::to_string(expected_args) +
                   (expected_args == 1 ? " argument" : " arguments") + " but " +
                   std::to_string(actual) + (actual == 1 ? " was" : " were") + " supplied",
-              (uint32_t)callee->value.size());
+              (uint32_t)callee->value.size(),
+              "`" + callee->value + "` expects (" + params + ")");
     }
 
     if (sig.type_params.empty()) {
@@ -2535,6 +2811,7 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
             if (!want.empty() && want != "auto")
                 check_assignable(want, got, n->children[i + 1]->span, "argument");
         }
+        apply_call_ownership(sig.param_types, n);
         return sig.is_async ? "auto" : sig.return_type;
     }
 
@@ -2568,18 +2845,34 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
         if (pattern.empty() || got.empty() || got == "auto") continue;
         std::unordered_map<std::string, std::string> before = subst;
         if (!unify_pattern(pattern, got, tparams, subst)) {
-            // Conflict: same type parameter, two concrete types.
-            for (auto& tp : tparams) {
-                auto bit = before.find(tp);
-                auto ait = subst.find(tp);
-                if (bit != before.end() && ait != subst.end() && bit->second != ait->second) {
-                    error("XP2013", n->children[i + 1]->span,
-                          "type parameter `" + tp + "` was inferred as `" + ait->second +
-                              "` here but as `" + bit->second + "` at a previous argument",
-                          1, "every argument using the same type parameter must agree "
-                             "on its concrete type");
-                    subst[tp] = bit->second;
-                }
+            // Conflict: an earlier argument (or the expected return
+            // type) already fixed this parameter's concrete type and
+            // this argument disagrees — e.g. option_unwrap_or(o, 5)
+            // where o: Option<Json> fixes T = Json and 5 is an int.
+            // unify_pattern leaves subst unchanged on a direct
+            // conflict, so compare the already-substituted `want`
+            // against `got` instead of diffing subst (the old diff
+            // never fired and the mismatch leaked downstream as a
+            // raw backend/C++ error). Numeric-family coercions
+            // (int literal for a float T) stay allowed, matching
+            // check_assignable.
+            subst = before;
+            std::vector<std::string> abstract = tparams;
+            abstract.insert(abstract.end(), current_fn_tparams_.begin(),
+                            current_fn_tparams_.end());
+            auto numericish = [](const std::string& t) {
+                std::string b = fntype::strip_qualifiers(t);
+                return b == "bool" || is_numeric_type_name(b) || b == "i64" ||
+                       b == "f64" || b == "double" || b == "byte";
+            };
+            if (!mentions_any(want, abstract) && !mentions_any(got, abstract) &&
+                !(numericish(want) && numericish(got))) {
+                error("XP2013", n->children[i + 1]->span,
+                      "mismatched types in argument: expected `" +
+                          fntype::strip_qualifiers(want) + "`, found `" + got + "`",
+                      1, "the type parameter was already fixed by an earlier "
+                         "argument; every argument using it must agree on the "
+                         "concrete type");
             }
             continue;
         }
@@ -2595,6 +2888,7 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                              subst[tp] + "` (or, for Numeric, int/float)");
         }
     }
+    apply_call_ownership(sig.param_types, n);
     std::string ret = subst_type(sig.return_type);
     if (mentions_any(ret, tparams)) return "auto"; // unresolved: don't guess a binding type
     return sig.is_async ? "auto" : ret;
@@ -2608,6 +2902,30 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
     auto& target = n->children[0];
     std::string target_type = "auto";
     bool target_known = false;
+    bool compound = n->value != "=" && !n->value.empty();
+    // XP3003: mutation through a read-only `ref` parameter — a field
+    // or index assignment whose root is a `ref` binding. This used
+    // to be a raw C++ const error on the transpiler and silently
+    // mutate (or mutate a copy) on LLVM.
+    {
+        const ASTNode* root = target.get();
+        while (root && (root->kind == NodeKind::MemberExpr ||
+                        root->kind == NodeKind::IndexExpr) &&
+               !root->children.empty() && root->children[0])
+            root = root->children[0].get();
+        if (root && root->kind == NodeKind::Identifier && root != target.get()) {
+            if (auto* rsym = symtab_.lookup(root->value);
+                rsym && rsym->type.compare(0, 4, "ref ") == 0) {
+                error("XP3003", target->span,
+                      "cannot assign through `" + root->value +
+                          "`, as it is a read-only `ref` parameter",
+                      (uint32_t)root->value.size(),
+                      "declare the parameter `mut_ref " +
+                          fntype::strip_qualifiers(rsym->type) +
+                          "` if this pulse should change the caller's value");
+            }
+        }
+    }
     if (target && target->kind == NodeKind::Identifier) {
         auto* sym = symtab_.lookup(target->value);
         if (!sym) {
@@ -2618,6 +2936,17 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
         sym->is_used = true;
         target_type = sym->type;
         target_known = true;
+        if (compound) note_value_use(sym, target->span); // `xs += ...` reads xs
+        if (sym->type.compare(0, 4, "ref ") == 0) {
+            error("XP3003", target->span,
+                  "cannot assign to `" + target->value +
+                      "`, as it is a read-only `ref` parameter",
+                  (uint32_t)target->value.size(),
+                  "declare the parameter `mut_ref " +
+                      fntype::strip_qualifiers(sym->type) +
+                      "` if this pulse should change the caller's value, or "
+                      "bind a local copy with `shadow`");
+        }
         if (!sym->is_mutable) {
             error("XP2030", target->span,
                   "cannot assign to `" + target->value + "`, as it is declared with `atom`",
@@ -2634,7 +2963,6 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
         target_type = check_expr(target);
         target_known = target_type != "auto";
     }
-    bool compound = n->value != "=" && !n->value.empty();
     if (compound && fntype::is_fn_type(target_type))
         error("XP2064", n->span,
               "operator `" + n->value + "` is not defined for a closure",
@@ -2642,6 +2970,10 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
     std::string got = check_expr(n->children[1], compound ? "" : target_type);
     if (!compound && target_known)
         check_assignable(target_type, got, n->children[1]->span, "assignment");
+    // A plain reassignment gives a moved `shadow` a fresh value.
+    if (!compound && target && target->kind == NodeKind::Identifier) {
+        if (auto* sym = symtab_.lookup(target->value)) sym->moved = false;
+    }
     return target_type;
 }
 
