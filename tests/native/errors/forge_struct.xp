@@ -1,0 +1,5 @@
+forge Point { x: int = 0   y: int = 0 }
+pulse main() {
+    atom p = spawn Point { x: 3   y: 4 }
+    beam p.x
+}
