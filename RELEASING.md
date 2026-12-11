@@ -4,10 +4,11 @@ How X-Phage is distributed as multiplatform binaries, modelled on
 how Rust does it — adapted to what a small open-source project can
 run for free on GitHub.
 
-> Status: the pipeline below is implemented and verified locally
-> (packaging, installer, self-contained tree). It activates when
-> this repository is pushed to `xphage-lang/XPhage` and a `v*` tag
-> is pushed. No release has been published yet.
+> Status: the pipeline below is live. v0.1.0 (the first stable
+> release) and the ecosystem tools were published through it on
+> 2026-12-11; v0.1.1 is prepared by bumping `VERSION` +
+> `include/xphage/version.hpp` and writing the `[0.1.1]`
+> CHANGELOG section, then tagging `v0.1.1`.
 
 ## The Rust model, and what we took from it
 
@@ -41,9 +42,10 @@ servers/CDN, component-level granularity (`rustup component add`),
 and channels (stable/beta/nightly). We ship whole-toolchain
 archives, checksums only, one channel. Signing is the known gap:
 checksums prove the download matches what CI published, not who
-published it. Revisit when there is a signing key story (the
-stdlib `crypt` module is currently a stub, so Ed25519 signing —
-also wanted by XPM/Spore — waits on that).
+published it. The stdlib `crypt` module became real in v0.1.1
+(Ed25519 sign/verify via OpenSSL), which is the primitive
+registry signing builds on — see the release-order note below;
+release-archive signing itself is still future work.
 
 ## Is the library binary included? (and how Rust does it)
 
@@ -277,18 +279,21 @@ as work happens (grouped `Added` / `Changed` / `Fixed` /
 release ships with limitations worth stating) — never
 reconstructed at release time from memory or commit messages.
 
-1. Make sure `CHANGELOG.md`'s `[Unreleased]` describes this
-   release. An empty `[Unreleased]` means nothing gets
-   published: the workflow's preflight job fails in seconds,
-   before any platform build starts. Preview the exact release
-   body locally with
-   `bash scripts/cut-release.sh notes v0.1.0`.
+1. Make sure `CHANGELOG.md` describes this release, either as
+   entries under `[Unreleased]` or as a pre-written, dated
+   `## [<version>]` section (the release-preparation flow;
+   `cut-release.sh` accepts both, and `bump` is a no-op when
+   the version section already exists). If neither exists,
+   nothing gets published: the workflow's preflight job fails
+   in seconds, before any platform build starts. Preview the
+   exact release body locally with
+   `bash scripts/cut-release.sh notes v0.1.1`.
 2. Bump the version: `VERSION` file **and**
    `include/xphage/version.hpp` (the single source of truth pair;
    CMake reads `VERSION`). The tag must match `VERSION` or
    preflight fails.
 3. Commit, then tag and push:
-   `git tag v0.1.0 && git push origin v0.1.0`
+   `git tag v0.1.1 && git push origin v0.1.1`
 4. `.github/workflows/release.yml` runs automatically:
    - **Preflight**: checks tag ↔ `VERSION` agreement and
      generates the release notes from `[Unreleased]`
@@ -346,10 +351,32 @@ reconstructed at release time from memory or commit messages.
 `workflow_dispatch` takes a **tag** input naming an existing
 tag and runs the same pipeline (the retry/repair path if a
 release run failed partway; an existing GitHub Release gets
-its assets and notes refreshed in place). Note the guard this
-creates: once the bump commit has landed, `[Unreleased]` is
-empty, so re-dispatching the same tag fails preflight by
-design — a published release cannot be silently re-cut.
+its assets and notes refreshed in place). Because a pre-written
+`[<version>]` CHANGELOG section is accepted, re-dispatching a
+published tag re-runs that refresh path rather than failing
+preflight — use it deliberately, for repair only.
+
+## Release order: compiler first, then registry signing
+
+Ed25519 registry signing spans three repositories, and the
+order matters because XPM/Spore CI builds against the latest
+published compiler, whose `crypt` module provides the Ed25519
+primitive:
+
+1. **Compiler first:** tag and publish the XPhage release
+   (v0.1.1) so the `crypt` Ed25519 surface is in a released
+   toolchain.
+2. **Then XPM/Spore:** push the Ed25519 signing work (sign on
+   publish with a local private key — never in chat or in a
+   repo — verify on install against the Spore entry's public
+   key/signature, validator checks signature presence/format)
+   only after the compiler release is live, so their CI can
+   build against it.
+3. **Then packages re-sign at their next versions:** existing
+   registry entries (the seven official packages) keep their
+   checksum + commit-pin integrity until each publishes a new
+   version, which is signed under the new scheme. No retroactive
+   re-signing of already-published versions.
 
 ## Local packaging (no GitHub needed)
 
@@ -386,11 +413,12 @@ Two honest seams:
 
 ## What is not verified yet
 
-- The release workflow itself (preflight changelog check,
-  six-archive matrix, bump commit back) has not yet run end
-  to end; the first tagged release is the proof. CI is green
-  on all eight jobs as of 2026-12-10, including both Windows
-  MSYS2 legs and Linux ARM64 golden.
+- The release workflow ran end to end for v0.1.0 (six archives
+  + SHA256SUMS, bump commit back). The v0.1.1 additions to it —
+  the pre-written `[<version>]` CHANGELOG flow and the
+  xil-native backend recording/smoke/harness on the x86_64
+  Linux leg — are verified locally; the tagged run is their
+  first CI proof.
 - `scripts/install.ps1` and `scripts/package_release.ps1` are
   written carefully but not executed (no Windows in the dev
   environment).
