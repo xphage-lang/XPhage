@@ -1,0 +1,18 @@
+~link "crypt"
+// RSA OAEP-SHA256 encrypt/decrypt and PSS-SHA256 sign/verify
+// roundtrips (key generation is random; only shapes and
+// roundtrip results are printed).
+pulse main() {
+    atom k = rsa_generate(2048)
+    beam k.bits
+    beam k.public_pem.slice(0, 26)
+    beam k.private_pem.slice(0, 27)
+    atom ct = rsa_encrypt("secret message", k.public_pem)
+    beam ct.len()
+    beam rsa_decrypt(ct, k.private_pem)
+    atom sig = rsa_sign("sign me", k.private_pem)
+    beam sig.len()
+    beam rsa_verify("sign me", sig, k.public_pem)
+    beam rsa_verify("tampered", sig, k.public_pem)
+    beam rsa_verify("sign me", sig, "not a pem")
+}
