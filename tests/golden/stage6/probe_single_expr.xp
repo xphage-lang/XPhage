@@ -1,0 +1,17 @@
+// Single-expression probe arm whose body is a user-pulse call
+// (LLVM threw "statement kind 60" / dropped the arm before).
+enum Option<T> { Some(T) None }
+pulse get() -> Option<int> { return Option.Some(7) }
+pulse show(v: int) -> int { beam f"show={v}" return v }
+pulse main() {
+    probe get() {
+        diverge Option.Some(v) -> show(v)
+        diverge Option.None -> show(0)
+    }
+    probe 2 {
+        diverge 1 -> beam "one"
+        diverge 2 -> beam "two"
+        diverge _ -> beam "other"
+    }
+    beam "done"
+}
