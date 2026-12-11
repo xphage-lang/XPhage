@@ -91,6 +91,36 @@ enum class IROpcode {
     Unreachable, Nop
 };
 
+inline std::string ir_opcode_name(IROpcode op) {
+    switch (op) {
+        case IROpcode::Add: return "add"; case IROpcode::Sub: return "sub";
+        case IROpcode::Mul: return "mul"; case IROpcode::Div: return "div";
+        case IROpcode::Mod: return "mod"; case IROpcode::Eq: return "eq";
+        case IROpcode::Ne: return "ne"; case IROpcode::Lt: return "lt";
+        case IROpcode::Le: return "le"; case IROpcode::Gt: return "gt";
+        case IROpcode::Ge: return "ge"; case IROpcode::And: return "and";
+        case IROpcode::Or: return "or"; case IROpcode::Not: return "not";
+        case IROpcode::Br: return "br"; case IROpcode::BrCond: return "brcond";
+        case IROpcode::Ret: return "ret"; case IROpcode::Call: return "call";
+        case IROpcode::TailCall: return "tailcall";
+        case IROpcode::Alloca: return "alloca"; case IROpcode::Load: return "load";
+        case IROpcode::Store: return "store"; case IROpcode::GEP: return "gep";
+        case IROpcode::AddrOf: return "addrof"; case IROpcode::GEPAddr: return "gepaddr";
+        case IROpcode::Trunc: return "trunc"; case IROpcode::ZExt: return "zext";
+        case IROpcode::SExt: return "sext"; case IROpcode::FPToI: return "fptoi";
+        case IROpcode::IToFP: return "itofp"; case IROpcode::Bitcast: return "bitcast";
+        case IROpcode::Beam: return "beam"; case IROpcode::Bypass: return "bypass";
+        case IROpcode::Spawn: return "spawn"; case IROpcode::Emit: return "emit";
+        case IROpcode::Absorb: return "absorb"; case IROpcode::Quantum: return "quantum";
+        case IROpcode::Chronos: return "chronos"; case IROpcode::Await: return "await";
+        case IROpcode::Yield: return "yield"; case IROpcode::Proc: return "proc";
+        case IROpcode::Env: return "env"; case IROpcode::EnumMatch: return "enummatch";
+        case IROpcode::Phi: return "phi"; case IROpcode::Unreachable: return "unreachable";
+        case IROpcode::Nop: return "nop";
+    }
+    return "unknown";
+}
+
 struct IRValue {
     std::string name;
     IRType      type = IRType::Auto;
