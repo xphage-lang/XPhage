@@ -689,6 +689,35 @@ check_eq "closures: top-level closure with explicit main is XP2061" "$(err_code 
 check_eq "closures: flux closure is XP2063" "$(err_code "$DIR/closures/err_flux_closure.xp")" "XP2063"
 check_eq "closures: generic pulse as value is XP2068" "$(err_code "$DIR/closures/err_generic_value.xp")" "XP2068"
 
+section "Stage 5: memory safety + diagnostics (probe patterns, panic parity, teaching errors, allocation loops)"
+check_eq "probe: bool patterns diverge true/false" "$(run "$DIR/stage5/probe_bool.xp")" "yes"
+check_eq "probe: negative and char patterns" "$(run "$DIR/stage5/probe_neg_char.xp")" "neg
+aye"
+check_eq "div by zero: panic message" "$(run_stderr "$DIR/stage5/div_zero.xp")" "panic: division by zero"
+check_eq "mod by zero: panic message" "$(run_stderr "$DIR/stage5/mod_zero.xp")" "panic: division by zero"
+check_eq "INT_MIN / -1: panic message" "$(run_stderr "$DIR/stage5/div_overflow.xp")" "panic: division overflow"
+check_eq "allocation loops: Vec/boxed forge/closure/str totals" "$(run "$DIR/stage5/memory_loops.xp")" "500000
+100000
+200010000
+320000"
+check_eq "generic mismatched arg is XP2013" "$(err_code "$DIR/stage5/err_generic_mismatch.xp")" "XP2013"
+check_eq "Vec<str> where Vec<int> expected is XP2065" "$(err_code "$DIR/stage5/err_vec_mismatch.xp")" "XP2065"
+check_eq "enum inside pulse is XP2070" "$(err_code "$DIR/stage5/err_enum_in_pulse.xp")" "XP2070"
+check_eq "forge inside pulse is XP2070" "$(err_code "$DIR/stage5/err_forge_in_pulse.xp")" "XP2070"
+check_eq "pulse inside pulse is XP2070" "$(err_code "$DIR/stage5/err_pulse_in_pulse.xp")" "XP2070"
+check_eq "use after own move is XP3001" "$(err_code "$DIR/stage5/err_use_after_move.xp")" "XP3001"
+check_eq "double mut_ref borrow is XP3002" "$(err_code "$DIR/stage5/err_double_mut_borrow.xp")" "XP3002"
+check_eq "mutating field through ref is XP3003" "$(err_code "$DIR/stage5/err_ref_field_mutate.xp")" "XP3003"
+check_eq "mutating Vec through ref is XP3003" "$(err_code "$DIR/stage5/err_ref_vec_mutate.xp")" "XP3003"
+check_eq "unknown Vec method is XP2019" "$(err_code "$DIR/stage5/err_unknown_vec_method.xp")" "XP2019"
+check_eq "unknown Map method is XP2019" "$(err_code "$DIR/stage5/err_unknown_map_method.xp")" "XP2019"
+check_eq "unknown forge field is XP2019" "$(err_code "$DIR/stage5/err_unknown_field.xp")" "XP2019"
+check_eq "missing ~link names the module (XP2002)" "$(err_code "$DIR/stage5/err_missing_link.xp")" "XP2002"
+check_eq "~link typo near stdlib module is XP2071" "$(err_code "$DIR/stage5/err_link_typo.xp")" "XP2071"
+check_eq "package ~link names are left alone" "$(run "$DIR/stage5/package_links.xp")" "1"
+check_eq "malformed f-string interpolation is XP1000" "$(err_code "$DIR/stage5/err_fstring_bad_interp.xp")" "XP1000"
+check_eq "--explain XP3001 prints the move explanation" "$("$XPHAGE" --explain XP3001 2>/dev/null | head -1)" "error[XP3001]: use of moved value"
+
 echo "══════════════════════════════════════════════"
 printf "  ${G}PASS${X}: %-3d   ${R}FAIL${X}: %-3d   Total: %d\n" "$PASS" "$FAIL" "$((PASS+FAIL))"
 
