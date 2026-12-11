@@ -195,7 +195,7 @@ public:
             hdr << "// net stdlib: XPhage source over xprt_net_* primitives in libxprt (ws2_32 added by the link step on Windows)\n";
         }
         if (imports_.count("crypt")) {
-            hdr << "// crypt stdlib: link with -lssl -lcrypto\n";
+            hdr << "// crypt stdlib: XPhage source over xprt_crypt_* primitives in libxprt (OpenSSL EVP loaded at runtime, no -lssl/-lcrypto link)\n";
         }
         hdr << "\n";
 
@@ -2791,7 +2791,10 @@ private:
                                     throw std::runtime_error("Map key type '" + kv[0] +
                                         "' is not supported (keys are int-family, bool, char, or str)");
                                 if (method == "set" && n.children.size() == 3)
-                                    return recv + "[" + emit_expr(n.children[1]) + "] = " + emit_expr(n.children[2]);
+                                    // Parenthesised key: an f-string key emits
+                                    // `[&]{...}()`, and `m[[&]{...}()]` parses
+                                    // as a C++ attribute, not a subscript.
+                                    return recv + "[(" + emit_expr(n.children[1]) + ")] = " + emit_expr(n.children[2]);
                                 // Map.get's contract on every backend: a
                                 // missing key is a panic with this exact
                                 // message (the runtime panics identically
@@ -2965,7 +2968,7 @@ private:
                         throw std::runtime_error("[] indexing is only supported on Vec "
                                                  "(use .get(i)); for str use byte_at/char_at/slice");
                 }
-                return emit_expr(n.children[0]) + "[" + emit_expr(n.children[1]) + "]";
+                return emit_expr(n.children[0]) + "[(" + emit_expr(n.children[1]) + ")]";
             }
 
             case NodeKind::MemberExpr: {
