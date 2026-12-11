@@ -1,0 +1,10 @@
+// The math `abs` pulse keeps its XPhage-level name; only the
+// generated symbol is renamed (xp_abs) so it cannot collide with
+// macOS libc++'s std::abs noexcept spec / libc's abs(int). The
+// harness greps the generated C++ for the renamed declaration.
+~link "math"
+pulse main() {
+    beam abs(-2.5)
+    beam abs(3.25)
+    beam abs(0.0)
+}
