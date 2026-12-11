@@ -1,0 +1,5 @@
+pulse main() -> int {
+    shadow m: Map<pulse(int) -> int, int> = spawn Map<pulse(int) -> int, int> {}
+    beam m.len()
+    return 0
+}
