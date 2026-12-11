@@ -18,7 +18,10 @@
 # have already committed the bump, and so a maintainer can preview "notes"
 # locally without touching the file.
 #
-# Exits non-zero if [Unreleased] has no entries under it — an empty
+# If [Unreleased] is empty but a dated [version] section for the tag
+# already exists (written during release preparation), that section
+# is used instead and "bump" is a no-op — the notes are identical
+# either way. Otherwise exits non-zero if [Unreleased] is empty — an empty
 # release is almost always a mistake (forgot to update CHANGELOG.md in
 # the commit that should have touched it), not something to silently
 # publish. release.yml runs "notes" in a preflight job before building
@@ -85,7 +88,24 @@ unreleased_body=$(echo "$unreleased_raw" | awk '
 unreleased_trimmed=$(echo "$unreleased_body" | sed -e '/./,$!d' -e ':a' -e '/^\n*$/{$d;N;ba' -e '}')
 
 if [ -z "$(echo "$unreleased_trimmed" | tr -d '[:space:]')" ]; then
-	echo "CHANGELOG.md's [Unreleased] section is empty — nothing to release." >&2
+	# Release-preparation flow: the [version] section may already be
+	# written and dated, with [Unreleased] left empty above it.
+	version_body=$(awk -v v="$version" '
+		$0 ~ "^## \\[" v "\\]" { capture=1; next }
+		/^## \[/ { if (capture) exit }
+		/^<!--/ { if (capture) exit }
+		capture { print }
+	' "$changelog")
+	version_trimmed=$(echo "$version_body" | sed -e '/./,$!d' -e ':a' -e '/^\n*$/{$d;N;ba' -e '}')
+	if [ -n "$(echo "$version_trimmed" | tr -d '[:space:]')" ]; then
+		if [ "$mode" = "notes" ]; then
+			echo "$version_trimmed"
+		else
+			echo "CHANGELOG.md already has a [$version] section — nothing to bump." >&2
+		fi
+		exit 0
+	fi
+	echo "CHANGELOG.md's [Unreleased] section is empty and no [$version] section exists — nothing to release." >&2
 	echo "Add entries there before tagging, or this release has no changelog." >&2
 	exit 1
 fi
