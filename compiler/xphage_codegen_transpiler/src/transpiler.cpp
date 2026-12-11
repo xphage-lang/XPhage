@@ -287,6 +287,29 @@ public:
             << "    if (v >= hi) return std::numeric_limits<T>::max();\n"
             << "    return static_cast<T>(v);\n"
             << "}\n"
+            << "// integer division/remainder by zero panics (exit 101) on every backend;\n"
+            << "// INT_MIN / -1 panics as division overflow instead of trapping (SIGFPE).\n"
+            << "// Float division keeps IEEE semantics (inf/NaN), as on LLVM/native.\n"
+            << "template <class T> inline T _xp_idiv(T a, T b) {\n"
+            << "    if (b == 0) panic(\"division by zero\");\n"
+            << "    if constexpr (std::is_signed_v<T>)\n"
+            << "        if (a == std::numeric_limits<T>::min() && b == T(-1)) panic(\"division overflow\");\n"
+            << "    return static_cast<T>(a / b);\n"
+            << "}\n"
+            << "template <class T> inline T _xp_imod(T a, T b) {\n"
+            << "    if (b == 0) panic(\"division by zero\");\n"
+            << "    if constexpr (std::is_signed_v<T>)\n"
+            << "        if (a == std::numeric_limits<T>::min() && b == T(-1)) panic(\"division overflow\");\n"
+            << "    return static_cast<T>(a % b);\n"
+            << "}\n"
+            << "template <class A, class B> inline auto _xp_div(A a, B b) {\n"
+            << "    if constexpr (std::is_floating_point_v<A> || std::is_floating_point_v<B>) return a / b;\n"
+            << "    else return _xp_idiv<decltype(a / b)>(a, b);\n"
+            << "}\n"
+            << "template <class A, class B> inline auto _xp_mod(A a, B b) {\n"
+            << "    if constexpr (std::is_floating_point_v<A> || std::is_floating_point_v<B>) return std::fmod(a, b);\n"
+            << "    else return _xp_imod<decltype(a % b)>(a, b);\n"
+            << "}\n"
             << "// shifts mask the count to the type's width; << goes through the unsigned type (no UB)\n"
             << "template <class T> inline T _xp_shl(T a, long long n) {\n"
             << "    using U = std::make_unsigned_t<T>;\n"
@@ -2551,12 +2574,18 @@ private:
                         std::string l = emit_expr(n.children[0]), r = emit_expr(n.children[1]);
                         if (op == "<<") return "_xp_shl<" + C + ">(" + l + ", " + r + ")";
                         if (op == ">>") return "_xp_shr<" + C + ">(" + l + ", " + r + ")";
-                        if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
+                        if (op == "/" || op == "%")
+                            return "_xp_" + std::string(op == "/" ? "idiv" : "imod") +
+                                   "<" + C + ">(" + l + ", " + r + ")";
+                        if (op == "+" || op == "-" || op == "*" ||
                             op == "&" || op == "|" || op == "^")
                             return "static_cast<" + C + ">(" + l + " " + op + " " + r + ")";
                         return "(" + l + " " + op + " " + r + ")";
                     }
                 }
+                if (op == "/" || op == "%")
+                    return "_xp_" + std::string(op == "/" ? "div" : "mod") + "(" +
+                           emit_expr(n.children[0]) + ", " + emit_expr(n.children[1]) + ")";
                 // Bitwise operators pass through directly
                 // << >> ^ & | are valid C++ operators
                 return "(" + emit_expr(n.children[0]) + " " + op + " " + emit_expr(n.children[1]) + ")";
@@ -2597,7 +2626,11 @@ private:
                         std::string rhs = emit_expr(n.children[1]);
                         std::string store = op == "="
                             ? "_xp_v[(size_t)_xp_i] = _xp_rhs;"
-                            : "_xp_v[(size_t)_xp_i] " + op + " _xp_rhs;";
+                            : (op == "/=" || op == "%=")
+                                ? "_xp_v[(size_t)_xp_i] = _xp_" +
+                                  std::string(op == "/=" ? "div" : "mod") +
+                                  "(_xp_v[(size_t)_xp_i], _xp_rhs);"
+                                : "_xp_v[(size_t)_xp_i] " + op + " _xp_rhs;";
                         return "[&]{ auto&& _xp_v = (" + recv +
                                "); auto _xp_i = (long long)(" + at +
                                "); if (_xp_i < 0 || _xp_i >= (long long)_xp_v.size())"
@@ -2605,6 +2638,11 @@ private:
                                " auto _xp_rhs = (" + rhs + "); " + store +
                                " return _xp_v[(size_t)_xp_i]; }()";
                     }
+                }
+                if (op == "/=" || op == "%=") {
+                    std::string lhs = emit_expr(n.children[0]);
+                    return lhs + " = _xp_" + (op == "/=" ? "div" : "mod") + "(" + lhs +
+                           ", " + emit_expr(n.children[1]) + ")";
                 }
                 return emit_expr(n.children[0]) + " " + op + " " + emit_expr(n.children[1]);
             }
@@ -4981,6 +5019,10 @@ private:
                     if (op == "<<" || op == ">>")
                         s << "    " << d() << " = _xp_" << (op == "<<" ? "shl" : "shr") << "<" << sized << ">("
                           << ref(ins.operands[0]) << ", " << ref(ins.operands[1]) << ");\n";
+                    else if (op == "/" || op == "%")
+                        s << "    " << d() << " = _xp_" << (op == "/" ? "idiv" : "imod")
+                          << "<" << sized << ">(" << ref(ins.operands[0]) << ", "
+                          << ref(ins.operands[1]) << ");\n";
                     else
                         s << "    " << d() << " = static_cast<" << sized << ">(" << ref(ins.operands[0])
                           << " " << op << " " << ref(ins.operands[1]) << ");\n";
@@ -4989,6 +5031,11 @@ private:
                 if (op == "<<" || op == ">>") {
                     s << "    " << d() << " = " << ref(ins.operands[0]) << " " << op << " "
                       << ref(ins.operands[1]) << ";\n";
+                    return;
+                }
+                if (op == "/" || op == "%") {
+                    s << "    " << d() << " = _xp_" << (op == "/" ? "div" : "mod") << "("
+                      << ref(ins.operands[0]) << ", " << ref(ins.operands[1]) << ");\n";
                     return;
                 }
                 s << "    " << d() << " = " << ref(ins.operands[0]) << " " << op
@@ -5739,6 +5786,27 @@ TranspilerResult transpile_ir(const xphage::ir::IRModule& mod,
              "    if (v <= lo) return std::numeric_limits<T>::min();\n"
              "    if (v >= hi) return std::numeric_limits<T>::max();\n"
              "    return static_cast<T>(v);\n"
+             "}\n"
+             "// integer division/remainder by zero panics on every backend (see AST prelude)\n"
+             "template <class T> inline T _xp_idiv(T a, T b) {\n"
+             "    if (b == 0) panic(\"division by zero\");\n"
+             "    if constexpr (std::is_signed_v<T>)\n"
+             "        if (a == std::numeric_limits<T>::min() && b == T(-1)) panic(\"division overflow\");\n"
+             "    return static_cast<T>(a / b);\n"
+             "}\n"
+             "template <class T> inline T _xp_imod(T a, T b) {\n"
+             "    if (b == 0) panic(\"division by zero\");\n"
+             "    if constexpr (std::is_signed_v<T>)\n"
+             "        if (a == std::numeric_limits<T>::min() && b == T(-1)) panic(\"division overflow\");\n"
+             "    return static_cast<T>(a % b);\n"
+             "}\n"
+             "template <class A, class B> inline auto _xp_div(A a, B b) {\n"
+             "    if constexpr (std::is_floating_point_v<A> || std::is_floating_point_v<B>) return a / b;\n"
+             "    else return _xp_idiv<decltype(a / b)>(a, b);\n"
+             "}\n"
+             "template <class A, class B> inline auto _xp_mod(A a, B b) {\n"
+             "    if constexpr (std::is_floating_point_v<A> || std::is_floating_point_v<B>) return std::fmod(a, b);\n"
+             "    else return _xp_imod<decltype(a % b)>(a, b);\n"
              "}\n"
              "// shifts mask the count to the type's width; << goes through the unsigned type (no UB)\n"
              "template <class T> inline T _xp_shl(T a, long long n) {\n"
