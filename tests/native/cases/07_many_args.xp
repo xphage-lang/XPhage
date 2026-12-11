@@ -1,0 +1,12 @@
+pulse sum9(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int) -> int {
+    return a + b + c + d + e + f + g + h + i
+}
+pulse mix(a: int, x: float, b: int, y: float, c: int, z: float, d: int, w: float, e: int, v: float) -> float {
+    return x + y + z + w + v + float_of(a + b + c + d + e)
+}
+pulse float_of(n: int) -> float { return n * 1.0 }
+pulse main() {
+    beam sum9(1, 2, 3, 4, 5, 6, 7, 8, 9)
+    beam mix(1, 0.5, 2, 1.5, 3, 2.5, 4, 3.5, 5, 4.5)
+    beam sum9(sum9(1,1,1,1,1,1,1,1,1), 0, 0, 0, 0, 0, 0, 0, 1)
+}
