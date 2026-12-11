@@ -1,0 +1,5 @@
+pulse main() -> int {
+    atom f = |x: int| x
+    beam f
+    return 0
+}
