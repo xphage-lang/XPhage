@@ -131,6 +131,12 @@ if [ -z "$BACKENDS" ]; then
         if (cd "$probe_dir" && "$BIN_IN_STAGE" --backend=llvm probe.xp >/dev/null 2>&1); then
             BACKENDS="transpiler,llvm,xil"
         fi
+        # xil-native emits x86_64 ELF64 only; probe it the same way
+        # (it hard-errors on other targets, so it is only recorded
+        # where it actually runs).
+        if (cd "$probe_dir" && "$BIN_IN_STAGE" --backend=xil-native probe.xp >/dev/null 2>&1); then
+            BACKENDS="$BACKENDS,xil-native"
+        fi
         rm -rf "$probe_dir"
     fi
 fi
