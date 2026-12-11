@@ -1,8 +1,10 @@
 #include <cctype>
 #include "../include/trait_expand.hpp"
 #include "../include/semantic_analyzer.hpp"
+#include "xphage/fn_type.hpp"
 #include <sstream>
 #include <unordered_set>
+#include <algorithm>
 
 namespace xphage::sema {
 
@@ -77,6 +79,60 @@ static std::string literal_type_of(const ASTNode& e) {
     }
 }
 
+// Declare a symbol in the current scope, stamping it with the
+// function-like boundary it lives in (see Symbol::decl_boundary).
+void SemanticAnalyzer::declare_sym(Symbol sym) {
+    sym.decl_boundary = current_boundary();
+    symtab_.declare(std::move(sym));
+}
+
+namespace {
+
+// `Zoo::Lion` -> `Lion`, `Box<int>` -> `Box`, `pulse(int) -> int` -> itself-ish.
+std::string bare_type_name(std::string t) {
+    t = fntype::strip_qualifiers(t);
+    if (fntype::is_fn_type(t)) return t;
+    size_t lt = t.find('<');
+    if (lt != std::string::npos) t = t.substr(0, lt);
+    size_t cc = t.rfind("::");
+    if (cc != std::string::npos) t = t.substr(cc + 2);
+    return fntype::trim(t);
+}
+
+// A top-level atom with a pure-literal initializer is a file-scope
+// constant on every backend (the stdlib's `atom PI: float = ...`).
+bool is_pure_literal_expr(const ASTNodePtr& e) {
+    if (!e) return true;
+    switch (e->kind) {
+        case NodeKind::IntLit: case NodeKind::FloatLit:
+        case NodeKind::BoolLit: case NodeKind::StringLit:
+        case NodeKind::CharLit: case NodeKind::NullLit:
+            return true;
+        case NodeKind::UnaryOp:
+            return !e->children.empty() && is_pure_literal_expr(e->children[0]);
+        case NodeKind::BinaryOp:
+            return e->children.size() == 2 && is_pure_literal_expr(e->children[0]) &&
+                   is_pure_literal_expr(e->children[1]);
+        default:
+            return false;
+    }
+}
+
+// "(int, str)" -> {"int", "str"}; anything else -> {}.
+std::vector<std::string> tuple_elem_types(const std::string& t) {
+    std::string s = fntype::strip_qualifiers(t);
+    if (s.size() < 2 || s.front() != '(' || s.back() != ')') return {};
+    return fntype::split_top_level(s.substr(1, s.size() - 2));
+}
+
+bool is_numeric_type_name(const std::string& t) {
+    return t == "int" || t == "float" || t == "i8" || t == "i16" || t == "i32" ||
+           t == "isize" || t == "u8" || t == "u16" || t == "u32" || t == "u64" ||
+           t == "usize" || t == "f32";
+}
+
+} // namespace
+
 // ── Diagnostic helpers ────────────────────────────────────────────
 void SemanticAnalyzer::error(const std::string& code, const Span& span,
                               const std::string& msg, uint32_t underline_len,
@@ -111,6 +167,22 @@ AnalysisResult SemanticAnalyzer::analyze(const Program& prog) {
     current_fn_name_.clear();
     current_fn_ret_.clear();
     current_fn_tparams_.clear();
+    boundary_stack_.clear();
+    next_boundary_ = 1;
+    realm_depth_ = 0;
+    in_field_default_ = false;
+    current_decl_name_.clear();
+    return_types_stack_.clear();
+    inferring_lambda_ret_ = 0;
+    deferred_propagate_.clear();
+    // An explicit `pulse main` means top-level statements do NOT run
+    // (every backend drops them), so a top-level closure binding
+    // would have no storage — check_stmt rejects it by name.
+    has_explicit_main_ = false;
+    for (auto& n : prog)
+        if (n && (n->kind == NodeKind::PulseDecl || n->kind == NodeKind::AsyncPulseDecl) &&
+            n->value == "main")
+            has_explicit_main_ = true;
 
     for (auto& n : prog) collect_impls(n);
     collect_declarations(prog);
@@ -138,19 +210,39 @@ void SemanticAnalyzer::collect_impls(const ASTNodePtr& n) {
     if (n->kind == NodeKind::ImplDecl && !n->value.empty() && !n->extra.empty()) {
         impl_registry_[n->value].insert(n->extra);
     }
-    if (n->kind == NodeKind::ForgeDecl && !n->value.empty()) forge_names_.insert(n->value);
+    if (n->kind == NodeKind::ForgeDecl && !n->value.empty()) {
+        forge_names_.insert(n->value);
+        for (auto& f : n->children) {
+            if (!f) continue;
+            if (f->kind == NodeKind::TypeParamDecl) forge_tparams_[n->value].push_back(f->value);
+            else if (f->kind == NodeKind::FieldDecl && !f->value.empty())
+                forge_fields_[n->value][f->value] = f->extra.empty() ? "auto" : f->extra;
+        }
+    }
     if (n->kind == NodeKind::RealmDecl && !n->value.empty()) realm_names_.insert(n->value);
     if (n->kind == NodeKind::ImplDecl && !n->extra.empty()) {
         // bare receiver name: `Zoo::Lion` -> `Lion`, `Box<T>` -> `Box`
         std::string recv = n->extra.substr(0, n->extra.find('<'));
         size_t cc = recv.rfind("::");
         if (cc != std::string::npos) recv = recv.substr(cc + 2);
+        std::vector<std::string> impl_tparams;
+        for (auto& c : n->children)
+            if (c && c->kind == NodeKind::TypeParamDecl) impl_tparams.push_back(c->value);
         for (auto& m : n->children) {
-            if (!m || m->kind != NodeKind::PulseDecl || m->value.empty()) continue;
+            if (!m || (m->kind != NodeKind::PulseDecl && m->kind != NodeKind::MethodDecl) ||
+                m->value.empty()) continue;
             bool has_self = false;
             for (auto& c : m->children)
                 if (c && c->kind == NodeKind::FieldDecl && c->value == "self") has_self = true;
-            if (!has_self) assoc_fns_[recv].insert(m->value);
+            if (m->kind == NodeKind::PulseDecl && !has_self) assoc_fns_[recv].insert(m->value);
+            MethodInfo info;
+            info.type_params = impl_tparams;
+            info.is_assoc = (m->kind == NodeKind::PulseDecl && !has_self);
+            info.sig.return_type = m->extra2.empty() ? "void" : m->extra2;
+            for (auto& c : m->children)
+                if (c && c->kind == NodeKind::FieldDecl && c->value != "self")
+                    info.sig.param_types.push_back(c->extra.empty() ? "auto" : c->extra);
+            method_sigs_[recv + "::" + m->value] = std::move(info);
         }
     }
     if (n->kind == NodeKind::NexusDecl && !n->value.empty()) {
@@ -342,6 +434,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
             sym.is_mutable = (n->kind != NodeKind::ConstDecl); // flux is reactive
                                                                   // but still assignable,
                                                                   // same as a global
+            sym.is_global_storage = true; // real file-scope storage on every backend
             symtab_.declare(sym);
             break;
         }
@@ -381,6 +474,21 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
             }
             sym.declared_at = n->span;
             sym.is_mutable = (n->kind == NodeKind::ShadowDecl);
+            // A top-level `atom` with a pure-literal initializer is a
+            // file-scope constant everywhere; any other top-level
+            // atom/shadow is an implicit-main local (dropped when an
+            // explicit main exists), so it is NOT global storage.
+            // A top-level atom/shadow with a pure-literal initializer
+            // and a scalar/str type is a file-scope global on every
+            // backend (mutable for shadow); computed/closure/container
+            // top-level bindings are implicit-main locals.
+            {
+                std::string bt = fntype::strip_qualifiers(sym.type);
+                bool scalar = bt == "int" || bt == "float" || bt == "bool" ||
+                    bt == "str" || bt == "char" || is_numeric_type_name(bt);
+                sym.is_global_storage = scalar &&
+                    (n->children.empty() || is_pure_literal_expr(n->children[0]));
+            }
             symtab_.declare(sym);
             break;
         }
@@ -421,6 +529,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
                                  // every translation unit
             FunctionSig sig;
             sig.return_type = sym.type;
+            sig.is_extern = true;
             for (auto& c : n->children) {
                 if (c && c->kind == NodeKind::FieldDecl) {
                     sig.param_types.push_back(c->extra.empty() ? "auto" : c->extra);
@@ -466,7 +575,9 @@ void SemanticAnalyzer::check_program(const Program& prog) {
         if (n->kind == NodeKind::PulseDecl || n->kind == NodeKind::AsyncPulseDecl) {
             check_pulse_body(n);
         } else if (n->kind == NodeKind::RealmDecl) {
+            realm_depth_++;
             check_program(n->children);
+            realm_depth_--;
         } else if (n->kind == NodeKind::ImplDecl) {
             // Previously fell to the final `else` branch below and
             // was passed to check_stmt as if it were a bare top-level
@@ -491,22 +602,56 @@ void SemanticAnalyzer::check_program(const Program& prog) {
                     check_pulse_body(method, n->extra);
             }
         } else if (n->kind == NodeKind::EnumDecl) {
-            // Nothing to check inside an EnumDecl's own children
-            // (EnumVariant/TypeParamDecl aren't executable) — but
-            // this must still be excluded from the bare-statement
-            // fallback below, the same reasoning as ImplDecl above.
+            // Payload types are validated (a closure payload is fine;
+            // a closure as Map key inside one is not), but variants
+            // themselves aren't executable.
+            for (auto& v : n->children)
+                if (v && v->kind == NodeKind::EnumVariant)
+                    for (auto& p : v->children)
+                        if (p) validate_type_string(p->extra, p->span, "enum payload");
             continue;
         } else if (n->kind == NodeKind::Block) {
             // extern block — no body to check (declarations only)
             continue;
-        } else if (n->kind == NodeKind::ForgeDecl && !n->children.empty()) {
-            for (auto& f : n->children)
-                if (f && f->kind == NodeKind::FieldDecl)
-                    check_not_nexus_type(f->extra, f->span, "field");
+        } else if (n->kind == NodeKind::ForgeDecl) {
+            for (auto& f : n->children) {
+                if (!f || f->kind != NodeKind::FieldDecl) continue;
+                validate_type_string(f->extra, f->span, "field");
+                // Field defaults ARE checked (they used to be skipped,
+                // so a lambda default reached the backends with no
+                // signature/capture annotation at all). A default is
+                // evaluated at spawn time, not at a lexical site, so
+                // its closure may capture globals only.
+                if (!f->children.empty() && f->children[0]) {
+                    bool saved = in_field_default_;
+                    in_field_default_ = true;
+                    std::string got = check_expr(f->children[0], f->extra);
+                    in_field_default_ = saved;
+                    check_assignable(f->extra, got, f->children[0]->span, "field default");
+                }
+            }
             continue;
-        } else if (n->kind == NodeKind::ForgeDecl || n->kind == NodeKind::NexusDecl ||
-                   n->kind == NodeKind::GlobalDecl || n->kind == NodeKind::ConstDecl ||
-                   n->kind == NodeKind::FluxDecl ||
+        } else if (n->kind == NodeKind::GlobalDecl || n->kind == NodeKind::ConstDecl ||
+                   n->kind == NodeKind::FluxDecl) {
+            validate_type_string(n->extra, n->span, "variable");
+            // A closure-valued global/const/flux has no consistent
+            // storage story across backends yet (the transpiler's
+            // global is a std::string, flux is reactive state, const
+            // is constexpr). Name it instead of miscompiling it.
+            bool closure_valued = fntype::contains_fn_type(n->extra) ||
+                (!n->children.empty() && n->children[0] &&
+                 n->children[0]->kind == NodeKind::LambdaExpr);
+            if (closure_valued) {
+                const char* kw = n->kind == NodeKind::GlobalDecl ? "global"
+                               : n->kind == NodeKind::ConstDecl  ? "const" : "flux";
+                error("XP2063", n->span,
+                      std::string("a closure cannot be stored in a `") + kw + "` yet",
+                      (uint32_t)n->value.size(),
+                      "bind it with `atom`/`shadow` inside a pulse, store it in a forge "
+                      "field or a Vec, or use a named pulse");
+            }
+            continue;
+        } else if (n->kind == NodeKind::NexusDecl ||
                    n->kind == NodeKind::ExternDecl || n->kind == NodeKind::UseDecl ||
                    n->kind == NodeKind::LinkStmt) {
             continue; // declarations already handled in pass 1; nothing
@@ -546,21 +691,14 @@ std::string strip_qualifiers(std::string t) {
 // Splits "Result<Vec<int>, str>" into base "Result" and top-level
 // arguments {"Vec<int>", "str"}, honouring nested angle brackets. A type
 // with no <...> yields an empty argument list and base == the whole type.
+// The split itself is fntype::split_top_level so a function-type
+// argument ("Map<pulse(int) -> int, str>") does not mis-split on the
+// `>` of its arrow.
 std::vector<std::string> split_type_args(const std::string& s, std::string& base) {
-    std::vector<std::string> out;
     size_t lt = s.find('<');
-    if (lt == std::string::npos || s.empty() || s.back() != '>') { base = s; return out; }
+    if (lt == std::string::npos || s.empty() || s.back() != '>') { base = s; return {}; }
     base = s.substr(0, lt);
-    std::string inner = s.substr(lt + 1, s.size() - lt - 2), cur;
-    int depth = 0;
-    for (char c : inner) {
-        if (c == '<') depth++;
-        if (c == '>') depth--;
-        if (c == ',' && depth == 0) { out.push_back(cur); cur.clear(); }
-        else if (c != ' ') cur += c;
-    }
-    if (!cur.empty()) out.push_back(cur);
-    return out;
+    return fntype::split_top_level(s.substr(lt + 1, s.size() - lt - 2));
 }
 
 bool mentions_word(const std::string& hay, const std::string& word) {
@@ -656,6 +794,14 @@ void SemanticAnalyzer::check_propagate(const ASTNodePtr& expr) {
               ulen,
               std::string("`?` returns early from the enclosing function, so it needs one; "
                           "top-level statements have nothing to return to"));
+        return;
+    }
+
+    // Inside a lambda whose return type is still being inferred,
+    // whether `?` is legal depends on that return type — defer the
+    // verdict until check_lambda knows it.
+    if (inferring_lambda_ret_ > 0 && current_fn_ret_ == "auto") {
+        deferred_propagate_.push_back(expr);
         return;
     }
 
@@ -796,13 +942,17 @@ void SemanticAnalyzer::check_pulse_body(const ASTNodePtr& pulse_decl, const std:
     for (auto& c : pulse_decl->children)
         if (c && c->kind == NodeKind::TypeParamDecl) current_fn_tparams_.push_back(c->value);
 
+    // A pulse body is a capture boundary: its locals live here and
+    // nowhere else (see Symbol::decl_boundary).
+    boundary_stack_.push_back(next_boundary_++);
+    return_types_stack_.emplace_back();
     symtab_.push_scope();
 
     struct RestoreFnTP { std::unordered_map<std::string, std::string>& m, saved;
                          ~RestoreFnTP() { m = saved; } } restore_fn_tp{fn_type_params_, fn_type_params_};
     for (auto& c : pulse_decl->children)
         if (c && c->kind == NodeKind::TypeParamDecl) fn_type_params_[c->value] = c->extra;
-    check_not_nexus_type(pulse_decl->extra2, pulse_decl->span, "return type");
+    validate_type_string(pulse_decl->extra2, pulse_decl->span, "return type");
     for (auto& c : pulse_decl->children)
         if (c && c->kind == NodeKind::TypeParamDecl) check_bound_names(c);
 
@@ -821,12 +971,12 @@ void SemanticAnalyzer::check_pulse_body(const ASTNodePtr& pulse_decl, const std:
         self_sym.type = self_type;
         self_sym.declared_at = pulse_decl->span;
         self_sym.is_used = true;
-        symtab_.declare(self_sym);
+        declare_sym(self_sym);
     }
 
     for (auto& c : pulse_decl->children) {
         if (c && c->kind == NodeKind::FieldDecl && !c->value.empty()) {
-            if (c->value != "self") check_not_nexus_type(c->extra, c->span, "parameter");
+            if (c->value != "self") validate_type_string(c->extra, c->span, "parameter");
             Symbol sym;
             sym.name = c->value;
             sym.kind = SymbolKind::Variable;
@@ -839,7 +989,7 @@ void SemanticAnalyzer::check_pulse_body(const ASTNodePtr& pulse_decl, const std:
                                  // parameter present even if a
                                  // particular implementation doesn't
                                  // use it (interface consistency)
-            symtab_.declare(sym);
+            declare_sym(sym);
         }
     }
 
@@ -848,6 +998,8 @@ void SemanticAnalyzer::check_pulse_body(const ASTNodePtr& pulse_decl, const std:
     }
 
     symtab_.pop_scope();
+    boundary_stack_.pop_back();
+    return_types_stack_.pop_back();
     current_fn_name_    = saved_fn_name;
     current_fn_ret_     = saved_fn_ret;
     current_fn_tparams_ = saved_fn_tparams;
@@ -856,21 +1008,135 @@ void SemanticAnalyzer::check_pulse_body(const ASTNodePtr& pulse_decl, const std:
 // ── nexus: usable as a bound, not as a type ───────────────────────
 void SemanticAnalyzer::check_not_nexus_type(const std::string& type_str, const Span& span,
                                              const char* what) {
-    if (type_str.empty()) return;
-    // strip generic arguments / pointer-ish decoration down to the head name
-    std::string head = type_str;
-    size_t lt = head.find('<');
-    if (lt != std::string::npos) head = head.substr(0, lt);
-    while (!head.empty() && (head.front() == ' ' || head.front() == '&' || head.front() == '*'))
-        head.erase(head.begin());
-    if (nexus_nodes_.count(head)) {
-        error("XP2014", span,
-              std::string(what) + " type `" + head + "` is a nexus, not a type",
-              (uint32_t)head.size(),
-              "a nexus is a compile-time contract: write a generic bound instead, "
-              "e.g. `pulse f<T: " + head + ">(x: T)`. Dynamic dispatch through a "
-              "nexus-typed value is not supported");
+    if (type_str.empty() || nexus_nodes_.empty()) return;
+    // Scan every word: a nexus can hide inside a composite type
+    // (`Vec<Animal>`, `pulse(Animal) -> int`), not just at the head.
+    size_t i = 0;
+    while (i < type_str.size()) {
+        if (!(std::isalnum((unsigned char)type_str[i]) || type_str[i] == '_')) { i++; continue; }
+        size_t j = i;
+        while (j < type_str.size() &&
+               (std::isalnum((unsigned char)type_str[j]) || type_str[j] == '_')) j++;
+        std::string word = type_str.substr(i, j - i);
+        // A realm-qualified name's last segment is the type; earlier
+        // segments are realms, which may share a nexus's name.
+        bool realm_segment = j + 1 < type_str.size() && type_str[j] == ':' && type_str[j + 1] == ':';
+        if (!realm_segment && nexus_nodes_.count(word)) {
+            error("XP2014", span,
+                  std::string(what) + " type `" + word + "` is a nexus, not a type",
+                  (uint32_t)word.size(),
+                  "a nexus is a compile-time contract: write a generic bound instead, "
+                  "e.g. `pulse f<T: " + word + ">(x: T)`. Dynamic dispatch through a "
+                  "nexus-typed value is not supported");
+            return;
+        }
+        i = j;
     }
+}
+
+void SemanticAnalyzer::validate_type_string(const std::string& type_str, const Span& span,
+                                            const char* what) {
+    if (type_str.empty()) return;
+    check_not_nexus_type(type_str, span, what);
+    std::string t = fntype::strip_qualifiers(type_str);
+    // A closure has no equality or ordering, so it cannot be a Map
+    // key or a Set element — on any backend, ever. Say so here
+    // rather than letting each backend improvise.
+    std::string base;
+    auto args = split_type_args(t, base);
+    if (base == "Map" && args.size() == 2 && fntype::contains_fn_type(args[0])) {
+        error("XP2064", span,
+              "a closure cannot be a Map key: closures have no equality or ordering",
+              3, "key the map by an int/str and store the closure as the value: "
+                 "`Map<str, pulse(int) -> int>`");
+    }
+    if (base == "Set" && args.size() == 1 && fntype::contains_fn_type(args[0])) {
+        error("XP2064", span,
+              "a closure cannot be a Set element: closures have no equality or ordering",
+              3, "store closures in a Vec instead: `Vec<pulse(int) -> int>`");
+    }
+    for (auto& a : args) validate_type_string(a, span, what);
+    std::vector<std::string> params;
+    std::string ret;
+    if (fntype::split_fn_type(t, params, ret)) {
+        for (auto& p : params) validate_type_string(p, span, what);
+        validate_type_string(ret, span, what);
+    }
+    for (auto& e : tuple_elem_types(t)) validate_type_string(e, span, what);
+}
+
+namespace {
+// Comparison normal form: qualifiers and realm prefixes are not
+// part of a type's identity here, and spacing never is.
+std::string normalize_type(const std::string& t) {
+    std::string s = fntype::strip_qualifiers(t);
+    std::string out;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t j = i;
+        while (j < s.size() && (std::isalnum((unsigned char)s[j]) || s[j] == '_')) j++;
+        if (j > i && j + 1 < s.size() && s[j] == ':' && s[j + 1] == ':') { i = j + 2; continue; }
+        if (j == i) { if (s[i] != ' ' && s[i] != '\t') out += s[i]; i++; continue; }
+        out += s.substr(i, j - i);
+        i = j;
+    }
+    return out;
+}
+} // namespace
+
+bool SemanticAnalyzer::check_assignable(const std::string& expected, const std::string& actual,
+                                        const Span& span, const char* context,
+                                        const std::vector<std::string>& abstract_names) {
+    if (expected.empty() || actual.empty() || expected == "auto" || actual == "auto")
+        return true;
+    if (normalize_type(expected) == normalize_type(actual)) return true;
+    // Abstract (generic) types are the monomorphizer's business.
+    std::vector<std::string> abstract = abstract_names;
+    abstract.insert(abstract.end(), current_fn_tparams_.begin(), current_fn_tparams_.end());
+    for (auto& kv : fn_type_params_) abstract.push_back(kv.first);
+    if (mentions_any(expected, abstract) || mentions_any(actual, abstract)) return true;
+    // Closure-involved mismatches are always reported. Other
+    // mismatches are reported only when the categories are plainly
+    // incompatible (str vs int, Vec vs Map, forge vs scalar, ...):
+    // numeric-family coercions belong to the numeric typer and must
+    // not be second-guessed here. Without this, `f("hi")` through a
+    // closure `pulse(int) -> int` leaked a raw C++ error.
+    if (!fntype::contains_fn_type(expected) && !fntype::contains_fn_type(actual)) {
+        auto category = [](const std::string& t_in) {
+            std::string t = fntype::strip_qualifiers(t_in);
+            if (t == "str" || t == "string") return std::string("str");
+            if (t == "bool") return std::string("bool");
+            if (t == "int" || t == "float" || t == "char" || t == "i8" || t == "i16" ||
+                t == "i32" || t == "i64" || t == "isize" || t == "u8" || t == "u16" ||
+                t == "u32" || t == "u64" || t == "usize" || t == "f32" || t == "f64" ||
+                t == "double" || t == "byte")
+                return std::string("numeric");
+            if (t.rfind("Vec<", 0) == 0) return std::string("Vec");
+            if (t.rfind("Map<", 0) == 0) return std::string("Map");
+            if (t.rfind("Set<", 0) == 0) return std::string("Set");
+            if (!t.empty() && t.front() == '(') return std::string("tuple");
+            if (t == "void") return std::string("void");
+            return std::string("named:") + t;
+        };
+        std::string ce = category(expected), ca = category(actual);
+        if (ce == ca) return true;
+        // bool/numeric and char/numeric coercions exist in the language.
+        if ((ce == "numeric" && ca == "bool") || (ce == "bool" && ca == "numeric"))
+            return true;
+        error("XP2065", span,
+              std::string("mismatched types in ") + context + ": expected `" + expected +
+                  "`, found `" + actual + "`",
+              1,
+              "check the value's type against the declared type `" + expected + "`");
+        return false;
+    }
+    error("XP2065", span,
+          std::string("mismatched types in ") + context + ": expected `" + expected +
+              "`, found `" + actual + "`",
+          1,
+          "a closure's signature must match exactly — parameter types, "
+          "parameter count, and return type");
+    return false;
 }
 
 void SemanticAnalyzer::check_bound_names(const ASTNodePtr& tp) {
@@ -1027,24 +1293,59 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
     switch (stmt->kind) {
         case NodeKind::AtomDecl:
         case NodeKind::ShadowDecl: {
-            check_not_nexus_type(stmt->extra, stmt->span, "variable");
+            validate_type_string(stmt->extra, stmt->span, "variable");
+            std::string init_type;
             if (!stmt->children.empty() && stmt->children[0]) {
-                check_expr(stmt->children[0]);
+                // The annotation is the lambda's expected type:
+                // `atom f: pulse(int) -> int = |x| x * 2`.
+                std::string saved_decl = current_decl_name_;
+                current_decl_name_ = stmt->value;
+                init_type = check_expr(stmt->children[0], stmt->extra);
+                current_decl_name_ = saved_decl;
+                if (!stmt->extra.empty())
+                    check_assignable(stmt->extra, init_type, stmt->children[0]->span,
+                                     "initializer");
             }
+            const bool closure_init =
+                (!stmt->children.empty() && stmt->children[0] &&
+                 stmt->children[0]->kind == NodeKind::LambdaExpr) ||
+                fntype::contains_fn_type(init_type);
             if (!stmt->value.empty()) {
                 if (symtab_.is_at_root_scope()) {
-                    // Top-level atom/shadow — Pass 1 (collect_declar-
-                    // ations) already registered this exact symbol
-                    // before body-checking ever started. Re-declaring
-                    // it here would find that Pass-1 registration via
-                    // lookup_local and report the statement as
-                    // shadowing itself. There is genuinely nothing
-                    // left to do here for a top-level declaration
-                    // beyond the initializer check already done above
-                    // — mark it used-if-referenced is handled the
-                    // normal way when something later reads it.
+                    // Top-level atom/shadow — Pass 1 already registered
+                    // this symbol. Refine its type from the initializer
+                    // (a closure binding's signature must be known to
+                    // later statements), and reject the one shape with
+                    // no storage on any backend: a top-level closure
+                    // next to an explicit `pulse main`, where top-level
+                    // statements never run.
+                    if (auto* sym = symtab_.lookup_local(stmt->value)) {
+                        if (sym->type == "auto" && !init_type.empty() && init_type != "auto")
+                            sym->type = init_type;
+                    }
+                    if (closure_init && has_explicit_main_ && realm_depth_ == 0) {
+                        error("XP2061", stmt->span,
+                              "top-level closure `" + stmt->value +
+                                  "` cannot be used with an explicit `pulse main`",
+                              (uint32_t)stmt->value.size(),
+                              "top-level statements do not run when `pulse main` exists; "
+                              "move the closure inside `main`, or make it a named pulse");
+                    }
+                    if (!stmt->children.empty() && stmt->children[0] &&
+                        stmt->children[0]->kind == NodeKind::LambdaExpr) {
+                        auto caps = fntype::parse_captures(
+                            stmt->children[0]->attrs.count("captures")
+                                ? stmt->children[0]->attrs.at("captures") : "");
+                        for (auto& c : caps)
+                            if (c.first == stmt->value)
+                                error("XP2066", stmt->span,
+                                      "closure `" + stmt->value + "` cannot capture itself",
+                                      (uint32_t)stmt->value.size(),
+                                      "captures snapshot values at creation, before `" +
+                                          stmt->value + "` exists; use a named pulse for recursion");
+                    }
                 } else {
-                    if (auto* existing = symtab_.lookup_local(stmt->value)) {
+                    if (symtab_.lookup_local(stmt->value)) {
                         warning("XP2020", stmt->span,
                             "variable `" + stmt->value + "` shadows a previous declaration in the same scope",
                             (uint32_t)stmt->value.size());
@@ -1052,11 +1353,10 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                     Symbol sym;
                     sym.name = stmt->value;
                     sym.kind = SymbolKind::Variable;
-                    // Same inference-from-initializer fallback as the
-                    // top-level AtomDecl/ShadowDecl case above — see
-                    // its comment for why.
                     if (!stmt->extra.empty()) {
                         sym.type = stmt->extra;
+                    } else if (!init_type.empty() && init_type != "auto") {
+                        sym.type = init_type;
                     } else if (!stmt->children.empty() && stmt->children[0] &&
                                stmt->children[0]->kind == NodeKind::SpawnExpr) {
                         sym.type = stmt->children[0]->value;
@@ -1068,7 +1368,7 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                     }
                     sym.declared_at = stmt->span;
                     sym.is_mutable = (stmt->kind == NodeKind::ShadowDecl);
-                    symtab_.declare(sym);
+                    declare_sym(sym);
                 }
             }
             break;
@@ -1091,16 +1391,22 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
             // unresolvable afterward.
             if (stmt->children.empty()) break;
             size_t init_idx = stmt->children.size() - 1;
-            check_expr(stmt->children[init_idx]);
+            std::string init_type = check_expr(stmt->children[init_idx]);
+            auto elems = tuple_elem_types(init_type);
             for (size_t i = 0; i < init_idx; i++) {
                 if (!stmt->children[i] || stmt->children[i]->value.empty()) continue;
                 Symbol sym;
                 sym.name = stmt->children[i]->value;
                 sym.kind = SymbolKind::Variable;
-                sym.type = "auto";
+                sym.type = i < elems.size() ? elems[i] : "auto";
                 sym.declared_at = stmt->span;
                 sym.is_mutable = (stmt->value == "shadow");
-                symtab_.declare(sym);
+                if (symtab_.is_at_root_scope()) {
+                    if (auto* existing = symtab_.lookup_local(sym.name))
+                        if (existing->type == "auto") existing->type = sym.type;
+                } else {
+                    declare_sym(sym);
+                }
             }
             break;
         }
@@ -1143,44 +1449,151 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
 
         case NodeKind::ForStmt: {
             // for i in range { ... } — the loop variable is scoped to
-            // the loop body only.
+            // the loop body only. The iterable is checked FIRST, in
+            // the outer scope, so `for f in fs` sees the outer `fs`
+            // even when the loop variable shadows a name it uses.
+            std::string iter_type;
+            if (!stmt->children.empty() && stmt->children[0])
+                iter_type = check_expr(stmt->children[0]);
+            std::string var_type = "auto";
+            {
+                std::string base;
+                auto args = split_type_args(fntype::strip_qualifiers(iter_type), base);
+                if (base == "Vec" && args.size() == 1) var_type = args[0];
+                else if (!stmt->children.empty() && stmt->children[0] &&
+                         stmt->children[0]->kind == NodeKind::RangeExpr) var_type = "int";
+            }
             symtab_.push_scope();
             if (!stmt->value.empty()) {
                 Symbol sym;
                 sym.name = stmt->value;
                 sym.kind = SymbolKind::Variable;
-                sym.type = "auto";
+                sym.type = var_type;
                 sym.declared_at = stmt->span;
                 sym.is_used = true;
-                symtab_.declare(sym);
+                declare_sym(sym);
             }
-            for (auto& c : stmt->children) {
+            for (size_t i = 1; i < stmt->children.size(); i++) {
+                auto& c = stmt->children[i];
                 if (c && c->kind == NodeKind::Block) check_block(c);
-                else if (c) check_expr(c);
+                else if (c) check_stmt(c);
             }
             symtab_.pop_scope();
             break;
         }
 
-        case NodeKind::ReturnStmt:
+        case NodeKind::ReturnStmt: {
+            std::string ret_type = "void";
+            if (!stmt->children.empty() && stmt->children[0]) {
+                ret_type = check_expr(stmt->children[0], current_fn_ret_);
+                if (!current_fn_ret_.empty())
+                    check_assignable(current_fn_ret_, ret_type, stmt->children[0]->span,
+                                     "return value");
+            }
+            if (!return_types_stack_.empty())
+                return_types_stack_.back().push_back(ret_type);
+            break;
+        }
+
+        case NodeKind::BeamStmt: {
+            if (!stmt->children.empty() && stmt->children[0]) {
+                std::string t = check_expr(stmt->children[0]);
+                if (fntype::is_fn_type(t))
+                    error("XP2067", stmt->span,
+                          "a closure cannot be beamed: it has no printable value",
+                          4, "call it and beam the result, e.g. `beam f(21)`");
+            }
+            break;
+        }
+
         case NodeKind::YieldStmt:
-        case NodeKind::BeamStmt:
         case NodeKind::BypassStmt: {
             for (auto& c : stmt->children) check_expr(c);
             break;
         }
 
-        case NodeKind::AbsorbStmt:
-        case NodeKind::EmitStmt: {
-            // absorb "event" { ... } / emit "event" { ... } — the
-            // payload is a Block (a statement list), which needs
-            // check_block (its own scope, statement-by-statement
-            // checking), not check_expr (which has no notion of a
-            // Block as a statement container and would just recurse
-            // through its children as if they were subexpressions).
+        case NodeKind::AbsorbStmt: {
+            // An absorb handler is a separate function on every
+            // backend: a capture boundary, like a pulse body. A
+            // closure inside it may capture handler locals and
+            // globals, never an enclosing pulse's locals.
+            boundary_stack_.push_back(next_boundary_++);
+            return_types_stack_.emplace_back();
+            const std::string saved_name = current_fn_name_;
+            const std::string saved_ret = current_fn_ret_;
+            current_fn_name_ = "<absorb handler>";
+            current_fn_ret_.clear();
             for (auto& c : stmt->children) {
                 if (c && c->kind == NodeKind::Block) check_block(c);
                 else if (c) check_expr(c);
+            }
+            current_fn_name_ = saved_name;
+            current_fn_ret_ = saved_ret;
+            return_types_stack_.pop_back();
+            boundary_stack_.pop_back();
+            break;
+        }
+
+        case NodeKind::EmitStmt: {
+            for (auto& c : stmt->children) {
+                if (c && c->kind == NodeKind::Block) check_block(c);
+                else if (c) check_expr(c);
+            }
+            break;
+        }
+
+        case NodeKind::QuantumStmt: {
+            for (auto& c : stmt->children) {
+                if (c && c->kind == NodeKind::Block) check_block(c);
+                else if (c) check_expr(c);
+            }
+            break;
+        }
+
+        case NodeKind::VortexStmt: {
+            if (!stmt->children.empty() && stmt->children[0] &&
+                stmt->children[0]->kind == NodeKind::Block)
+                check_block(stmt->children[0]);
+            if (stmt->children.size() > 1 && stmt->children[1]) {
+                symtab_.push_scope();
+                if (!stmt->value.empty()) {
+                    Symbol sym;
+                    sym.name = stmt->value;
+                    sym.kind = SymbolKind::Variable;
+                    sym.type = "str";
+                    sym.declared_at = stmt->span;
+                    sym.is_used = true;
+                    declare_sym(sym);
+                }
+                if (stmt->children[1]->kind == NodeKind::Block) check_block(stmt->children[1]);
+                else check_stmt(stmt->children[1]);
+                symtab_.pop_scope();
+            }
+            break;
+        }
+
+        case NodeKind::ScanStmt: {
+            if (!stmt->value.empty()) {
+                if (auto* sym = symtab_.lookup(stmt->value)) {
+                    sym->is_used = true;
+                    if (sym->kind == SymbolKind::Variable && !sym->is_mutable)
+                        error("XP2030", stmt->span,
+                              "cannot scan into `" + stmt->value +
+                                  "`, as it is declared with `atom`",
+                              (uint32_t)stmt->value.size(),
+                              "consider using `shadow` instead of `atom` if this value needs to change");
+                    if (sym->kind == SymbolKind::Variable && !sym->is_global_storage &&
+                        sym->decl_boundary != current_boundary())
+                        error("XP2062", stmt->span,
+                              "`" + stmt->value + "` is not in scope inside this handler",
+                              (uint32_t)stmt->value.size(),
+                              "scan into a variable declared in the same pulse or handler");
+                } else {
+                    auto id = std::make_shared<ASTNode>(NodeKind::Identifier, stmt->value,
+                                                        stmt->span.line);
+                    id->span = stmt->span;
+                    check_identifier(id);
+                }
             }
             break;
         }
@@ -1226,8 +1639,9 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
             // happened to mask this because it is not identifier-checked).
             // That made nested matching — Result<Option<T>, E>, the exact
             // shape a Result-based stdlib returns — impossible to write.
+            std::string subject_type;
             if (!stmt->children.empty() && stmt->children[0]) {
-                check_expr(stmt->children[0]);
+                subject_type = check_expr(stmt->children[0]);
             }
             for (size_t i = 1; i < stmt->children.size(); i++) {
                 auto& arm = stmt->children[i];
@@ -1235,7 +1649,33 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                 symtab_.push_scope();
                 auto bit = arm->attrs.find("bindings");
                 if (bit != arm->attrs.end() && !bit->second.empty()) {
-                    size_t start = 0;
+                    // Binding types from the variant's payload, with the
+                    // subject's type arguments substituted — a binding
+                    // whose payload is a closure is then callable.
+                    std::vector<std::string> payload_types;
+                    {
+                        std::string base;
+                        auto targs = split_type_args(
+                            fntype::strip_qualifiers(subject_type), base);
+                        auto eit = enum_decl_nodes_.find(bare_type_name(base));
+                        size_t dot = arm->value.find('.');
+                        std::string variant = dot == std::string::npos
+                            ? "" : arm->value.substr(dot + 1);
+                        if (eit != enum_decl_nodes_.end()) {
+                            std::vector<std::string> tparams;
+                            for (auto& c : eit->second->children)
+                                if (c && c->kind == NodeKind::TypeParamDecl)
+                                    tparams.push_back(c->value);
+                            for (auto& v : eit->second->children) {
+                                if (!v || v->kind != NodeKind::EnumVariant ||
+                                    v->value != variant) continue;
+                                for (auto& p : v->children)
+                                    payload_types.push_back(p ? substitute_type_words(
+                                        p->extra, tparams, targs) : "auto");
+                            }
+                        }
+                    }
+                    size_t start = 0, idx = 0;
                     const std::string& joined = bit->second;
                     while (start <= joined.size()) {
                         size_t comma = joined.find(',', start);
@@ -1245,11 +1685,13 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                             Symbol sym;
                             sym.name = name;
                             sym.kind = SymbolKind::Variable;
-                            sym.type = "auto";
+                            sym.type = idx < payload_types.size() && !payload_types[idx].empty()
+                                ? payload_types[idx] : "auto";
                             sym.declared_at = arm->span;
                             sym.is_used = true; // a pattern binding may legitimately go unused
-                            symtab_.declare(sym);
+                            declare_sym(sym);
                         }
+                        idx++;
                         if (comma == std::string::npos) break;
                         start = comma + 1;
                     }
@@ -1282,100 +1724,347 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
     }
 }
 
-std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr) {
+std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::string& expected) {
     if (!expr) return "auto";
 
     switch (expr->kind) {
-        case NodeKind::Identifier:
+        case NodeKind::Identifier: {
+            auto* sym = symtab_.lookup(expr->value);
+            if (sym && sym->kind == SymbolKind::Function) {
+                // A named pulse used as a VALUE: `atom f = double_it`.
+                sym->is_used = true;
+                if (!sym->fn_sig || expr->value == "panic") {
+                    error("XP2069", expr->span,
+                          "`" + expr->value + "` cannot be used as a closure value",
+                          (uint32_t)expr->value.size(),
+                          "wrap it in a closure: `|x: int| " + expr->value + "(x)`");
+                    return "auto";
+                }
+                if (sym->fn_sig->is_extern) {
+                    error("XP2069", expr->span,
+                          "extern pulse `" + expr->value +
+                              "` cannot be used as a closure value (it has a C ABI)",
+                          (uint32_t)expr->value.size(),
+                          "wrap it in a closure: `|x: int| " + expr->value + "(x)` "
+                          "with the extern pulse's parameter types");
+                    return "auto";
+                }
+                if (sym->fn_sig->is_async) {
+                    error("XP2069", expr->span,
+                          "async pulse `" + expr->value +
+                              "` cannot be used as a closure value",
+                          (uint32_t)expr->value.size(),
+                          "wrap it in a closure that awaits it, or make it a plain pulse");
+                    return "auto";
+                }
+                std::vector<std::string> params = sym->fn_sig->param_types;
+                std::string ret = sym->fn_sig->return_type;
+                if (!sym->fn_sig->type_params.empty()) {
+                    error("XP2068", expr->span,
+                          "generic pulse `" + expr->value +
+                              "` cannot be used as a closure value yet",
+                          (uint32_t)expr->value.size(),
+                          "wrap it in a closure with concrete types, e.g. "
+                          "`|x: int| " + expr->value + "(x)`");
+                    return "auto";
+                }
+                std::string fn_type = fntype::make_fn_type(params, ret);
+                expr->attrs["pulse_value"] = fn_type;
+                expr->attrs["pulse_name"] = expr->value;
+                return fn_type;
+            }
             check_identifier(expr);
-            if (auto* sym = symtab_.lookup(expr->value)) return sym->type;
+            if (sym) return sym->type;
             return "auto";
+        }
+
+        case NodeKind::PathExpr: {
+            // Realm::pulse or Type::assoc_fn used as a value.
+            size_t cc = expr->value.rfind("::");
+            std::string last = cc == std::string::npos ? expr->value
+                                                       : expr->value.substr(cc + 2);
+            std::string head = cc == std::string::npos ? ""
+                : bare_type_name(expr->value.substr(0, cc));
+            auto mit = method_sigs_.find(head + "::" + last);
+            if (mit != method_sigs_.end() && mit->second.is_assoc &&
+                !mit->second.type_params.empty()) {
+                error("XP2068", expr->span,
+                      "generic associated function `" + expr->value +
+                          "` cannot be used as a closure value yet",
+                      (uint32_t)expr->value.size(),
+                      "wrap it in a closure with concrete types");
+                return "auto";
+            }
+            if (mit != method_sigs_.end() && mit->second.is_assoc) {
+                std::string fn_type = fntype::make_fn_type(
+                    mit->second.sig.param_types, mit->second.sig.return_type);
+                expr->attrs["pulse_value"] = fn_type;
+                expr->attrs["pulse_name"] = expr->value;
+                expr->attrs["pulse_kind"] = "assoc";
+                return fn_type;
+            }
+            if (auto* sym = symtab_.lookup(last)) {
+                if (sym->kind == SymbolKind::Function && sym->fn_sig &&
+                    !sym->fn_sig->is_extern && !sym->fn_sig->is_async &&
+                    sym->fn_sig->type_params.empty()) {
+                    sym->is_used = true;
+                    std::string fn_type = fntype::make_fn_type(
+                        sym->fn_sig->param_types, sym->fn_sig->return_type);
+                    expr->attrs["pulse_value"] = fn_type;
+                    expr->attrs["pulse_name"] = expr->value;
+                    return fn_type;
+                }
+                sym->is_used = true;
+                return sym->type;
+            }
+            return "auto";
+        }
+
+        case NodeKind::LambdaExpr:
+            return check_lambda(expr, expected);
 
         case NodeKind::CallExpr:
-            check_call(expr);
-            return "auto"; // return-type inference for the call result
-                            // is intentionally out of scope for this
-                            // pass — see check_call for what IS checked
+            return check_call(expr, expected);
 
         case NodeKind::IntLit:
         case NodeKind::FloatLit: {
-            // an explicit suffix (`3u8`, `1.5f32`) fixes the type; i64/f64 are int/float
             auto sfx = expr->attrs.find("suffix");
             if (sfx != expr->attrs.end())
                 return sfx->second == "i64" ? "int" : sfx->second == "f64" ? "float" : sfx->second;
             return expr->kind == NodeKind::IntLit ? "int" : "float";
         }
         case NodeKind::BoolLit:   return "bool";
+        case NodeKind::CharLit:   return "char";
         case NodeKind::StringLit: return "str";
-        case NodeKind::FStringLit:
+        case NodeKind::FStringLit: {
             check_fstring_propagate(expr);
+            for (auto& c : expr->children) {
+                std::string t = check_expr(c);
+                if (fntype::is_fn_type(t))
+                    error("XP2067", c->span,
+                          "a closure cannot be interpolated into a string",
+                          1, "call it and interpolate the result");
+            }
             return "str";
+        }
         case NodeKind::NullLit:   return "auto";
 
         case NodeKind::BinaryOp:
-            check_binary_op(expr);
-            return "auto";
+            return check_binary_op(expr);
 
         case NodeKind::AssignExpr:
-            check_assign(expr);
-            return "auto";
+            return check_assign(expr);
 
         case NodeKind::SpawnExpr: {
-            // SpawnExpr.value is the concrete constructed type's name
-            // (e.g. "User", or "Geometry::Vector2" for a
-            // realm-qualified spawn — see parse_spawn_expr) — a real,
-            // useful type for anything downstream that wants it
-            // (generic bound-checking at a call site is the concrete
-            // motivating case; previously this fell into the generic
-            // "auto" fallback group below, which is fine for most
-            // purposes but meant a spawn used directly as a call
-            // argument, e.g. `add(spawn User{...}, ...)`, was
-            // silently exempted from bound-checking the same way an
-            // un-annotated `atom` used to be — see AtomDecl/
-            // ShadowDecl's own SpawnExpr-inference fix for the
-            // matching case this addresses for the indirect-via-atom
-            // form).
-            for (auto& c : expr->children) check_expr(c);
+            // Field values get their declared field types as expected
+            // types, so `spawn Handler { run: |x| x + 1 }` infers the
+            // lambda's signature from the field.
+            std::string base;
+            auto targs = split_type_args(expr->value, base);
+            std::string bare = bare_type_name(base);
+            auto fit = forge_fields_.find(bare);
+            std::vector<std::string> tparams;
+            auto tpit = forge_tparams_.find(bare);
+            if (tpit != forge_tparams_.end()) tparams = tpit->second;
+            for (auto& c : expr->children) {
+                if (!c) continue;
+                std::string want;
+                auto fa = c->attrs.find("field");
+                if (fa != c->attrs.end() && fit != forge_fields_.end()) {
+                    auto it = fit->second.find(fa->second);
+                    if (it != fit->second.end())
+                        want = substitute_type_words(it->second, tparams, targs);
+                }
+                std::string got = check_expr(c, want);
+                if (!want.empty())
+                    check_assignable(want, got, c->span, "field initializer");
+            }
             return expr->value.empty() ? "auto" : expr->value;
         }
 
         case NodeKind::IndexExpr: {
-            // `v[i]` is supported only on Vec (it is exactly v.get(i),
-            // bounds-checked identically on every backend). On any
-            // other known receiver type it is a hard error here, in
-            // the one place all backends share — previously each
-            // backend improvised: the AST transpiler emitted an
-            // unchecked C++ [], LLVM silently evaluated the whole
-            // expression to 0 (even in range), and XIL failed to
-            // compile it. An unknown ("auto") receiver type is left
-            // alone; the backends hard-error on a non-Vec receiver
-            // they can identify.
             std::string rt;
             if (!expr->children.empty() && expr->children[0]) rt = check_expr(expr->children[0]);
             if (expr->children.size() >= 2 && expr->children[1]) check_expr(expr->children[1]);
-            if (!rt.empty() && rt != "auto" && rt.compare(0, 4, "Vec<") != 0)
+            std::string base;
+            auto args = split_type_args(fntype::strip_qualifiers(rt), base);
+            if (base == "Vec" && args.size() == 1) return args[0];
+            if (!rt.empty() && rt != "auto")
                 error("XP2059", expr->span,
                       "[] indexing is only supported on Vec (use .get(i)); "
                       "for str use byte_at/char_at/slice — receiver has type '" + rt + "'");
             return "auto";
         }
 
-        case NodeKind::UnaryOp:
-        case NodeKind::MemberExpr:
-        case NodeKind::CastExpr:
-        case NodeKind::RangeExpr:
-        case NodeKind::PipelineExpr:
-        case NodeKind::AwaitExpr: {
+        case NodeKind::MemberExpr: {
+            if (expr->children.empty() || !expr->children[0]) return "auto";
+            auto& obj = expr->children[0];
+            // EnumName.Variant (fieldless construction).
+            if (obj->kind == NodeKind::Identifier) {
+                auto eit = enum_decl_nodes_.find(obj->value);
+                auto* osym = symtab_.lookup(obj->value);
+                if (eit != enum_decl_nodes_.end() &&
+                    (!osym || osym->kind == SymbolKind::Enum)) {
+                    if (osym) osym->is_used = true;
+                    bool found = false;
+                    for (auto& v : eit->second->children)
+                        if (v && v->kind == NodeKind::EnumVariant && v->value == expr->value)
+                            found = true;
+                    if (!found)
+                        error("XP2019", expr->span,
+                              "enum `" + obj->value + "` has no variant `" + expr->value + "`",
+                              (uint32_t)expr->value.size());
+                    std::string ebase;
+                    split_type_args(fntype::strip_qualifiers(expected), ebase);
+                    if (bare_type_name(ebase) == obj->value) return expected;
+                    return obj->value;
+                }
+            }
+            std::string obj_type = check_expr(obj);
+            if (fntype::is_fn_type(obj_type)) {
+                error("XP2067", expr->span,
+                      "a closure has no fields or methods",
+                      (uint32_t)expr->value.size(),
+                      "call the closure itself, e.g. `f(...)`");
+                return "auto";
+            }
+            // Tuple positional access: point.0
+            bool is_index = !expr->value.empty() &&
+                std::all_of(expr->value.begin(), expr->value.end(),
+                            [](unsigned char c) { return std::isdigit(c); });
+            if (is_index) {
+                auto elems = tuple_elem_types(obj_type);
+                size_t idx = (size_t)std::stoul(expr->value);
+                if (idx < elems.size()) return elems[idx];
+                return "auto";
+            }
+            std::string base;
+            auto targs = split_type_args(fntype::strip_qualifiers(obj_type), base);
+            std::string bare = bare_type_name(base);
+            auto fit = forge_fields_.find(bare);
+            if (fit != forge_fields_.end()) {
+                auto it = fit->second.find(expr->value);
+                if (it != fit->second.end()) {
+                    std::vector<std::string> tparams;
+                    auto tpit = forge_tparams_.find(bare);
+                    if (tpit != forge_tparams_.end()) tparams = tpit->second;
+                    return substitute_type_words(it->second, tparams, targs);
+                }
+            }
+            return "auto";
+        }
+
+        case NodeKind::TupleExpr: {
+            std::vector<std::string> elems;
+            auto want_elems = tuple_elem_types(expected);
+            bool all_known = true;
+            for (size_t i = 0; i < expr->children.size(); i++) {
+                std::string want = i < want_elems.size() ? want_elems[i] : "";
+                std::string t = check_expr(expr->children[i], want);
+                if (t.empty() || t == "auto") all_known = false;
+                elems.push_back(t);
+            }
+            if (!all_known) return "auto";
+            std::string out = "(";
+            for (size_t i = 0; i < elems.size(); i++) {
+                if (i) out += ", ";
+                out += elems[i];
+            }
+            return out + ")";
+        }
+
+        case NodeKind::UnaryOp: {
+            if (expr->children.empty()) return "auto";
+            std::string t = check_expr(expr->children[0]);
+            if (expr->value == "!" || expr->value == "not") return "bool";
+            return t;
+        }
+
+        case NodeKind::CastExpr: {
+            std::string from = expr->children.empty() ? "auto" : check_expr(expr->children[0]);
+            if (fntype::contains_fn_type(expr->extra) || fntype::contains_fn_type(from))
+                error("XP2064", expr->span,
+                      "a closure cannot be cast",
+                      4, "closures convert only by being called; wrap it in another "
+                         "closure with the signature you want");
+            return expr->extra.empty() ? "auto" : expr->extra;
+        }
+
+        case NodeKind::RangeExpr: {
             for (auto& c : expr->children) check_expr(c);
             return "auto";
         }
 
-        // Its own case: PropagateExpr used to share the block above with
-        // several unrelated expression kinds, and `?` validation must run
-        // for `?` only.
+        case NodeKind::PipelineExpr: {
+            if (expr->children.size() < 2) return "auto";
+            std::string arg_type = check_expr(expr->children[0]);
+            auto& target = expr->children[1];
+            // `x |> f` where f is a closure value or a lambda.
+            if (target->kind == NodeKind::LambdaExpr) {
+                std::string want = fntype::make_fn_type({arg_type}, "auto");
+                std::string lt = check_lambda(target, want);
+                std::vector<std::string> ps;
+                std::string r;
+                if (fntype::split_fn_type(lt, ps, r)) return r;
+                return "auto";
+            }
+            if (target->kind == NodeKind::Identifier) {
+                if (auto* sym = symtab_.lookup(target->value)) {
+                    sym->is_used = true;
+                    if (sym->kind == SymbolKind::Variable && fntype::is_fn_type(sym->type)) {
+                        std::vector<std::string> ps;
+                        std::string r;
+                        fntype::split_fn_type(sym->type, ps, r);
+                        if (ps.size() != 1)
+                            error("XP2004", expr->span,
+                                  "pipeline target `" + target->value + "` takes " +
+                                      std::to_string(ps.size()) +
+                                      " arguments but a pipeline supplies 1",
+                                  (uint32_t)target->value.size(),
+                                  "a pipeline target is a one-argument closure or pulse");
+                        else
+                            check_assignable(ps[0], arg_type, expr->children[0]->span,
+                                             "pipeline argument");
+                        return r;
+                    }
+                    if (sym->kind == SymbolKind::Function && sym->fn_sig) {
+                        if (sym->fn_sig->param_types.size() != 1)
+                            error("XP2004", expr->span,
+                                  "pipeline target `" + target->value + "` takes " +
+                                      std::to_string(sym->fn_sig->param_types.size()) +
+                                      " arguments but a pipeline supplies 1",
+                                  (uint32_t)target->value.size());
+                        return sym->fn_sig->return_type;
+                    }
+                }
+            }
+            std::string tt = check_expr(target);
+            if (fntype::is_fn_type(tt)) {
+                std::vector<std::string> ps;
+                std::string r;
+                fntype::split_fn_type(tt, ps, r);
+                if (ps.size() != 1)
+                    error("XP2004", expr->span,
+                          "pipeline target takes " + std::to_string(ps.size()) +
+                              " arguments but a pipeline supplies 1",
+                          1, "a pipeline target is a one-argument closure or pulse");
+                return r;
+            }
+            return "auto";
+        }
+
+        case NodeKind::AwaitExpr: {
+            if (expr->children.empty()) return "auto";
+            return check_expr(expr->children[0]);
+        }
+
         case NodeKind::PropagateExpr: {
-            for (auto& c : expr->children) check_expr(c);
+            std::string operand_type = "auto";
+            if (!expr->children.empty() && expr->children[0])
+                operand_type = check_expr(expr->children[0]);
             check_propagate(expr);
+            TryShape sh = try_shape_of(operand_type);
+            if (sh.kind != TryShape::NotTry && !sh.ok_type.empty()) return sh.ok_type;
             return "auto";
         }
 
@@ -1390,6 +2079,30 @@ void SemanticAnalyzer::check_identifier(const ASTNodePtr& n) {
     auto* sym = symtab_.lookup(n->value);
     if (sym) {
         sym->is_used = true;
+        // A variable from another function-like boundary (an
+        // enclosing pulse's local seen from a nested pulse or an
+        // absorb handler, a top-level computed binding seen from a
+        // pulse) has no storage here on any backend. Closures do
+        // not cross this line either — they capture by snapshot
+        // within one boundary. Globals/flux/const/literal atoms do.
+        if (sym->kind == SymbolKind::Variable && !sym->is_global_storage &&
+            sym->decl_boundary != current_boundary()) {
+            error("XP2062", n->span,
+                  "`" + n->value + "` is declared outside this " +
+                      (current_fn_name_.empty() ? std::string("scope") : "pulse") +
+                      " and cannot be used here",
+                  (uint32_t)n->value.size(),
+                  "pass it in as a parameter, return it from a pulse, or capture it "
+                  "in a closure created in the same pulse");
+        }
+        return;
+    }
+    if (!current_decl_name_.empty() && n->value == current_decl_name_) {
+        error("XP2066", n->span,
+              "closure `" + n->value + "` cannot capture itself",
+              (uint32_t)n->value.size(),
+              "captures snapshot values at creation, before `" + n->value +
+                  "` exists; use a named pulse for recursion");
         return;
     }
 
@@ -1467,167 +2180,819 @@ void SemanticAnalyzer::check_assoc_path_call(const ASTNodePtr& call) {
     }
 }
 
-void SemanticAnalyzer::check_call(const ASTNodePtr& n) {
-    check_assoc_path_call(n);
-    if (n->children.empty()) return;
-    auto& callee = n->children[0];
+std::string SemanticAnalyzer::check_closure_call(const ASTNodePtr& n,
+                                                 const std::string& fn_type,
+                                                 const std::string& callee_desc) {
+    std::vector<std::string> params;
+    std::string ret;
+    if (!fntype::split_fn_type(fn_type, params, ret)) return "auto";
+    size_t actual = n->children.size() - 1;
+    if (params.size() != actual) {
+        error("XP2004", n->span,
+              callee_desc + " takes " + std::to_string(params.size()) +
+                  (params.size() == 1 ? " argument" : " arguments") + " but " +
+                  std::to_string(actual) + (actual == 1 ? " was" : " were") + " supplied",
+              1, "the closure's type is `" + fntype::canonical(fn_type) + "`");
+    }
+    for (size_t i = 1; i < n->children.size(); i++) {
+        std::string want = i - 1 < params.size() ? params[i - 1] : "";
+        std::string got = check_expr(n->children[i], want);
+        if (!want.empty())
+            check_assignable(want, got, n->children[i]->span, "argument");
+    }
+    return ret;
+}
 
-    // Only a plain identifier callee gets full resolution + arity
-    // checking here. A computed callee (e.g. calling through a
-    // member access or an array index) is walked for its
-    // subexpressions but not arity-checked, since the symbol table
-    // doesn't yet track member-function signatures separately.
-    if (!callee || callee->kind != NodeKind::Identifier) {
-        for (auto& c : n->children) check_expr(c);
-        return;
+namespace {
+
+// Unify a generic parameter pattern against a concrete argument
+// type, binding type parameters: T vs int, Vec<T> vs Vec<int>,
+// pulse(T) -> T vs pulse(int) -> int, (T, str) vs (int, str).
+bool unify_pattern(const std::string& pattern_in, const std::string& concrete_in,
+                   const std::vector<std::string>& tparams,
+                   std::unordered_map<std::string, std::string>& subst) {
+    std::string pattern = fntype::strip_qualifiers(pattern_in);
+    std::string concrete = fntype::strip_qualifiers(concrete_in);
+    for (auto& tp : tparams) {
+        if (pattern == tp) {
+            auto it = subst.find(tp);
+            if (it == subst.end()) { subst[tp] = concrete; return true; }
+            return it->second == concrete;
+        }
+    }
+    std::vector<std::string> pp, cp;
+    std::string pr, cr;
+    if (fntype::split_fn_type(pattern, pp, pr)) {
+        if (!fntype::split_fn_type(concrete, cp, cr)) return false;
+        if (pp.size() != cp.size()) return false;
+        for (size_t i = 0; i < pp.size(); i++)
+            if (!unify_pattern(pp[i], cp[i], tparams, subst)) return false;
+        return unify_pattern(pr, cr, tparams, subst);
+    }
+    auto pe = tuple_elem_types(pattern);
+    if (!pe.empty() || pattern == "()") {
+        auto ce = tuple_elem_types(concrete);
+        if (pe.size() != ce.size()) return false;
+        for (size_t i = 0; i < pe.size(); i++)
+            if (!unify_pattern(pe[i], ce[i], tparams, subst)) return false;
+        return true;
+    }
+    std::string pbase, cbase;
+    auto pargs = split_type_args(pattern, pbase);
+    if (pargs.empty()) return normalize_type(pattern) == normalize_type(concrete);
+    auto cargs = split_type_args(concrete, cbase);
+    if (cargs.empty() || bare_type_name(pbase) != bare_type_name(cbase)) return false;
+    if (pargs.size() != cargs.size()) return false;
+    for (size_t i = 0; i < pargs.size(); i++)
+        if (!unify_pattern(pargs[i], cargs[i], tparams, subst)) return false;
+    return true;
+}
+
+} // namespace
+
+std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string& expected) {
+    check_assoc_path_call(n);
+    if (n->children.empty()) return "auto";
+    auto& callee = n->children[0];
+    if (!callee) {
+        for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
+        return "auto";
     }
 
+    // Member callee: enum construction, method call, closure field
+    // call, or builtin collection method.
+    if (callee->kind == NodeKind::MemberExpr && !callee->children.empty() &&
+        callee->children[0]) {
+        auto& obj = callee->children[0];
+        if (obj->kind == NodeKind::Identifier) {
+            auto eit = enum_decl_nodes_.find(obj->value);
+            auto* osym = symtab_.lookup(obj->value);
+            if (eit != enum_decl_nodes_.end() &&
+                (!osym || osym->kind == SymbolKind::Enum)) {
+                if (osym) osym->is_used = true;
+                const ASTNode* variant = nullptr;
+                for (auto& v : eit->second->children)
+                    if (v && v->kind == NodeKind::EnumVariant && v->value == callee->value)
+                        variant = v.get();
+                if (!variant) {
+                    error("XP2019", callee->span,
+                          "enum `" + obj->value + "` has no variant `" + callee->value + "`",
+                          (uint32_t)callee->value.size());
+                    for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
+                    return obj->value;
+                }
+                if (variant->children.size() != n->children.size() - 1) {
+                    error("XP2004", n->span,
+                          "variant `" + obj->value + "." + callee->value + "` takes " +
+                              std::to_string(variant->children.size()) + " argument(s) but " +
+                              std::to_string(n->children.size() - 1) + " were supplied",
+                          (uint32_t)callee->value.size());
+                }
+                // Payload types, with the expected type's arguments
+                // substituted when the context names this enum.
+                std::string ebase;
+                auto targs = split_type_args(fntype::strip_qualifiers(expected), ebase);
+                std::vector<std::string> tparams;
+                for (auto& c : eit->second->children)
+                    if (c && c->kind == NodeKind::TypeParamDecl) tparams.push_back(c->value);
+                for (size_t i = 1; i < n->children.size(); i++) {
+                    std::string want;
+                    if (i - 1 < variant->children.size() && variant->children[i - 1])
+                        want = substitute_type_words(variant->children[i - 1]->extra,
+                                                     tparams, targs);
+                    std::string got = check_expr(n->children[i], want);
+                    if (!want.empty())
+                        check_assignable(want, got, n->children[i]->span, "argument");
+                }
+                if (bare_type_name(ebase) == obj->value && !expected.empty()) return expected;
+                return obj->value;
+            }
+        }
+
+        std::string obj_type = check_expr(obj);
+        std::string base;
+        auto targs = split_type_args(fntype::strip_qualifiers(obj_type), base);
+        std::string bare = bare_type_name(base);
+
+        // Builtin collection methods first for Vec/Map/Set receivers.
+        if ((bare == "Vec" || bare == "Map" || bare == "Set") &&
+            obj_type.compare(0, bare.size(), bare) == 0) {
+            const std::string& m = callee->value;
+            auto arg_want = [&](size_t i) -> std::string {
+                if (bare == "Vec" && targs.size() == 1 &&
+                    (m == "push" || (m == "set" && i == 1))) return targs[0];
+                if (bare == "Map" && targs.size() == 2) {
+                    if (i == 0) return targs[0];
+                    if (m == "set" || m == "get_or") return targs[1];
+                }
+                if (bare == "Set" && targs.size() == 1 && (m == "add" || m == "has"))
+                    return targs[0];
+                return "";
+            };
+            for (size_t i = 1; i < n->children.size(); i++) {
+                std::string want = arg_want(i - 1);
+                std::string got = check_expr(n->children[i], want);
+                if (!want.empty())
+                    check_assignable(want, got, n->children[i]->span, "argument");
+            }
+            if (bare == "Vec" && targs.size() == 1) {
+                if (m == "get" || m == "at" || m == "pop" || m == "remove_at" ||
+                    m == "first" || m == "last" || m == "set") return targs[0];
+                if (m == "len" || m == "size") return "int";
+                if (m == "is_empty") return "bool";
+                if (m == "push" || m == "clear") return "void";
+            }
+            if (bare == "Map" && targs.size() == 2) {
+                if (m == "get" || m == "get_or" || m == "set") return targs[1];
+                if (m == "has" || m == "is_empty") return "bool";
+                if (m == "len" || m == "size" || m == "remove") return "int";
+                if (m == "keys") return "Vec<" + targs[0] + ">";
+                if (m == "values") return "Vec<" + targs[1] + ">";
+                if (m == "clear") return "void";
+            }
+            if (bare == "Set" && targs.size() == 1) {
+                if (m == "add" || m == "has" || m == "is_empty") return "bool";
+                if (m == "len" || m == "size" || m == "remove") return "int";
+                if (m == "to_vec") return "Vec<" + targs[0] + ">";
+                if (m == "clear") return "void";
+            }
+            return "auto";
+        }
+
+        // A real impl method wins over a same-named closure field
+        // (the field is still reachable by binding it first).
+        auto mit = method_sigs_.find(bare + "::" + callee->value);
+        if (mit != method_sigs_.end() && !mit->second.is_assoc) {
+            auto& sig = mit->second.sig;
+            if (sig.param_types.size() != n->children.size() - 1)
+                error("XP2004", n->span,
+                      "method `" + callee->value + "` takes " +
+                          std::to_string(sig.param_types.size()) + " argument(s) but " +
+                          std::to_string(n->children.size() - 1) + " were supplied",
+                      (uint32_t)callee->value.size());
+            for (size_t i = 1; i < n->children.size(); i++) {
+                std::string want = i - 1 < sig.param_types.size()
+                    ? substitute_type_words(sig.param_types[i - 1],
+                                            mit->second.type_params, targs)
+                    : "";
+                std::string got = check_expr(n->children[i], want);
+                if (!want.empty())
+                    check_assignable(want, got, n->children[i]->span, "argument");
+            }
+            return substitute_type_words(sig.return_type, mit->second.type_params, targs);
+        }
+
+        // Closure stored in a forge field: `obj.handler(x)`.
+        auto fit = forge_fields_.find(bare);
+        if (fit != forge_fields_.end()) {
+            auto it = fit->second.find(callee->value);
+            if (it != fit->second.end()) {
+                std::vector<std::string> tparams;
+                auto tpit = forge_tparams_.find(bare);
+                if (tpit != forge_tparams_.end()) tparams = tpit->second;
+                std::string field_type = substitute_type_words(it->second, tparams, targs);
+                if (fntype::is_fn_type(field_type))
+                    return check_closure_call(n, field_type,
+                                              "closure field `" + callee->value + "`");
+                error("XP2003", callee->span,
+                      "field `" + callee->value + "` of type `" + field_type +
+                          "` is not a function and cannot be called",
+                      (uint32_t)callee->value.size());
+                for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
+                return "auto";
+            }
+        }
+        if (obj_type == "str") {
+            for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
+            if (callee->value == "len" || callee->value == "char_len_at") return "int";
+            if (callee->value == "byte_at") return "u8";
+            if (callee->value == "char_at") return "char";
+            if (callee->value == "slice") return "str";
+            return "auto";
+        }
+        for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
+        return "auto";
+    }
+
+    // Computed callee: immediate lambda, closure returned from a
+    // call, closure out of a Vec, tuple element, ...
+    if (callee->kind != NodeKind::Identifier && callee->kind != NodeKind::PathExpr) {
+        std::string callee_type = check_expr(callee);
+        if (fntype::is_fn_type(callee_type))
+            return check_closure_call(n, callee_type, "this closure");
+        if (!callee_type.empty() && callee_type != "auto")
+            error("XP2003", callee->span,
+                  "a value of type `" + callee_type + "` is not a function and cannot be called",
+                  1, "only pulses and closures (type `pulse(...) -> ...`) can be called");
+        for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
+        return "auto";
+    }
+
+    // Path callee: Realm::pulse(...) / Type::assoc(...).
+    if (callee->kind == NodeKind::PathExpr) {
+        size_t cc = callee->value.rfind("::");
+        std::string last = cc == std::string::npos ? callee->value
+                                                   : callee->value.substr(cc + 2);
+        std::string head = cc == std::string::npos ? ""
+            : bare_type_name(callee->value.substr(0, cc));
+        auto mit = method_sigs_.find(head + "::" + last);
+        const FunctionSig* sig = nullptr;
+        if (mit != method_sigs_.end() && mit->second.is_assoc) sig = &mit->second.sig;
+        else if (auto* sym = symtab_.lookup(last)) {
+            if (sym->kind == SymbolKind::Function) { sym->is_used = true; sig = sym->fn_sig ? &*sym->fn_sig : nullptr; }
+        }
+        if (sig) {
+            if (sig->param_types.size() != n->children.size() - 1)
+                error("XP2004", n->span,
+                      "this function takes " + std::to_string(sig->param_types.size()) +
+                          " argument(s) but " + std::to_string(n->children.size() - 1) +
+                          " were supplied",
+                      (uint32_t)callee->value.size());
+            for (size_t i = 1; i < n->children.size(); i++) {
+                std::string want = i - 1 < sig->param_types.size() ? sig->param_types[i - 1] : "";
+                std::string got = check_expr(n->children[i], want);
+                if (!want.empty())
+                    check_assignable(want, got, n->children[i]->span, "argument");
+            }
+            return sig->is_async ? "auto" : sig->return_type;
+        }
+        for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
+        return "auto";
+    }
+
+    // Plain identifier callee.
     auto* sym = symtab_.lookup(callee->value);
     if (!sym) {
+        if (!current_decl_name_.empty() && callee->value == current_decl_name_) {
+            error("XP2066", callee->span,
+                  "closure `" + callee->value + "` cannot capture itself",
+                  (uint32_t)callee->value.size(),
+                  "captures snapshot values at creation, before `" + callee->value +
+                      "` exists; use a named pulse for recursion");
+            for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
+            return "auto";
+        }
         auto suggestion = symtab_.suggest_similar(callee->value, SymbolKind::Function);
         std::optional<std::string> help;
         if (suggestion.has_value()) {
             help = "did you mean `" + *suggestion + "`?";
         } else if (callee->value.size() > 2) {
-            // No close function-name match — for a call specifically
-            // (as opposed to a bare identifier reference), a missing
-            // ~link is a very common real cause, so it's worth a
-            // generic nudge even without a specific module to name.
             help = "if this is a standard library function, check that the "
                    "module providing it is linked with ~link \"<module>\"";
         }
         error("XP2002", callee->span,
               "cannot find function `" + callee->value + "` in this scope",
               (uint32_t)callee->value.size(), help);
-        // Still check the arguments themselves for their own errors,
-        // even though the callee itself didn't resolve.
         for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
-        return;
+        return "auto";
     }
 
     sym->is_used = true;
 
-    if (sym->kind != SymbolKind::Function) {
+    if (sym->kind == SymbolKind::Variable) {
+        // Calling through a closure variable — the whole point of
+        // function values. Anything else is XP2003, as before.
+        if (fntype::is_fn_type(sym->type))
+            return check_closure_call(n, sym->type, "closure `" + callee->value + "`");
         error("XP2003", callee->span,
               "`" + callee->value + "` is not a function and cannot be called",
               (uint32_t)callee->value.size(),
-              "`" + callee->value + "` is declared as a variable here");
+              "`" + callee->value + "` has type `" + sym->type +
+                  "`; only pulses and closures (type `pulse(...) -> ...`) can be called");
         for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
-        return;
+        return "auto";
+    }
+    if (sym->kind != SymbolKind::Function) {
+        error("XP2003", callee->span,
+              "`" + callee->value + "` is not a function and cannot be called",
+              (uint32_t)callee->value.size());
+        for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
+        return "auto";
     }
 
-    // Arity check — only when the signature doesn't contain any
-    // "auto" parameters (a function genuinely generic over argument
-    // count/shape, like the collections module's higher-order
-    // functions, intentionally isn't arity-checked here).
-    if (sym->fn_sig.has_value()) {
-        size_t expected = sym->fn_sig->param_types.size();
-        size_t actual = n->children.size() - 1; // children[0] is the callee
-        bool has_auto_param = false;
-        for (auto& t : sym->fn_sig->param_types) if (t == "auto") has_auto_param = true;
+    if (!sym->fn_sig) { // builtin placeholder (panic)
+        for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
+        return "auto";
+    }
 
-        if (!has_auto_param && expected != actual) {
-            std::ostringstream msg;
-            msg << "this function takes " << expected
-                << (expected == 1 ? " argument" : " arguments")
-                << " but " << actual << (actual == 1 ? " was" : " were") << " supplied";
-            error("XP2004", n->span, msg.str(), (uint32_t)callee->value.size());
+    const FunctionSig& sig = *sym->fn_sig;
+    size_t expected_args = sig.param_types.size();
+    size_t actual = n->children.size() - 1;
+    bool has_auto_param = false;
+    for (auto& t : sig.param_types) if (t == "auto") has_auto_param = true;
+    if (!has_auto_param && expected_args != actual) {
+        error("XP2004", n->span,
+              "this function takes " + std::to_string(expected_args) +
+                  (expected_args == 1 ? " argument" : " arguments") + " but " +
+                  std::to_string(actual) + (actual == 1 ? " was" : " were") + " supplied",
+              (uint32_t)callee->value.size());
+    }
+
+    if (sig.type_params.empty()) {
+        for (size_t i = 0; i < actual; i++) {
+            std::string want = i < expected_args ? sig.param_types[i] : "";
+            std::string got = check_expr(n->children[i + 1], want);
+            if (!want.empty() && want != "auto")
+                check_assignable(want, got, n->children[i + 1]->span, "argument");
         }
+        return sig.is_async ? "auto" : sig.return_type;
+    }
 
-        // Generic call: infer each type parameter's concrete type
-        // argument from the actual argument expressions passed at
-        // the positions that reference it, then (a) check every
-        // position referencing the same type parameter agreed on the
-        // same concrete type (e.g. `add<T>(a: T, b: T)` called as
-        // `add(1, "x")` — both positions reference T, but infer
-        // different concrete types) and (b) validate the inferred
-        // type against the parameter's bound, if it has one.
-        if (!sym->fn_sig->type_params.empty() && expected == actual) {
-            std::unordered_map<std::string, std::string> inferred; // type param name -> concrete type
-            std::unordered_map<std::string, Span> first_use_span;  // for a clear conflict message
-            for (size_t i = 0; i < expected; i++) {
-                const std::string& ptype = sym->fn_sig->param_types[i];
-                bool is_type_param = false;
-                std::string bound;
-                for (auto& tp : sym->fn_sig->type_params) {
-                    if (tp.name == ptype) { is_type_param = true; bound = tp.bound; break; }
-                }
-                if (!is_type_param) continue;
-                std::string arg_type = check_expr(n->children[i + 1]);
-                if (arg_type.empty() || arg_type == "auto") continue; // nothing concrete to check
-                auto it = inferred.find(ptype);
-                if (it == inferred.end()) {
-                    inferred[ptype] = arg_type;
-                    first_use_span[ptype] = n->children[i + 1]->span;
-                    std::string unmet = bound.empty() ? std::string()
-                                                      : first_unsatisfied_bound(arg_type, bound);
-                    if (!unmet.empty()) {
-                        error("XP2012", n->children[i + 1]->span,
-                              "type `" + arg_type + "` does not satisfy bound `" + unmet +
-                              "` required by type parameter `" + ptype + "`",
-                              1,
-                              "`" + unmet + "` requires an `impl " + unmet + " for " +
-                              arg_type + "` (or, for Numeric, int/float)");
-                    }
-                } else if (it->second != arg_type) {
+    // Generic pulse: infer type arguments sequentially so a lambda
+    // argument gets a concrete expected type whenever an earlier
+    // argument (or explicit type arguments) already fixed it:
+    // `map(v, |x| x * 2)` with map<T>(Vec<T>, pulse(T) -> T).
+    std::vector<std::string> tparams;
+    std::unordered_map<std::string, std::string> bounds;
+    for (auto& tp : sig.type_params) { tparams.push_back(tp.name); bounds[tp.name] = tp.bound; }
+    std::unordered_map<std::string, std::string> subst;
+    auto tait = callee->attrs.find("type_args");
+    if (tait != callee->attrs.end()) {
+        auto given = fntype::split_top_level(tait->second);
+        if (given.size() == tparams.size())
+            for (size_t i = 0; i < tparams.size(); i++) subst[tparams[i]] = given[i];
+    }
+    auto subst_type = [&](const std::string& t) {
+        std::vector<std::string> args;
+        for (auto& tp : tparams) args.push_back(subst.count(tp) ? subst[tp] : tp);
+        return substitute_type_words(t, tparams, args);
+    };
+    // The expected return type can fix type arguments too
+    // (`atom f: pulse(int) -> int = make_adder(5)` shapes).
+    if (!expected.empty()) unify_pattern(sig.return_type, expected, tparams, subst);
+
+    for (size_t i = 0; i < actual; i++) {
+        std::string pattern = i < expected_args ? sig.param_types[i] : "";
+        std::string want = pattern.empty() ? "" : subst_type(pattern);
+        std::string got = check_expr(n->children[i + 1], want);
+        if (pattern.empty() || got.empty() || got == "auto") continue;
+        std::unordered_map<std::string, std::string> before = subst;
+        if (!unify_pattern(pattern, got, tparams, subst)) {
+            // Conflict: same type parameter, two concrete types.
+            for (auto& tp : tparams) {
+                auto bit = before.find(tp);
+                auto ait = subst.find(tp);
+                if (bit != before.end() && ait != subst.end() && bit->second != ait->second) {
                     error("XP2013", n->children[i + 1]->span,
-                          "type parameter `" + ptype + "` was inferred as `" + it->second +
-                          "` here but as `" + arg_type + "` at a previous argument",
-                          1,
-                          "every argument using the same type parameter must agree on its concrete type");
+                          "type parameter `" + tp + "` was inferred as `" + ait->second +
+                              "` here but as `" + bit->second + "` at a previous argument",
+                          1, "every argument using the same type parameter must agree "
+                             "on its concrete type");
+                    subst[tp] = bit->second;
                 }
             }
-            // Arguments not referencing a type parameter still need
-            // their own subexpressions checked (identifiers marked
-            // used, nested calls validated, etc.) — the loop above
-            // only called check_expr for type-parameter positions.
-            for (size_t i = 0; i < expected; i++) {
-                const std::string& ptype = sym->fn_sig->param_types[i];
-                bool is_type_param = false;
-                for (auto& tp : sym->fn_sig->type_params) if (tp.name == ptype) { is_type_param = true; break; }
-                if (!is_type_param) check_expr(n->children[i + 1]);
-            }
-            return;
+            continue;
+        }
+        for (auto& tp : tparams) {
+            if (before.count(tp) || !subst.count(tp)) continue;
+            std::string unmet = bounds[tp].empty()
+                ? "" : first_unsatisfied_bound(subst[tp], bounds[tp]);
+            if (!unmet.empty())
+                error("XP2012", n->children[i + 1]->span,
+                      "type `" + subst[tp] + "` does not satisfy bound `" + unmet +
+                          "` required by type parameter `" + tp + "`",
+                      1, "`" + unmet + "` requires an `impl " + unmet + " for " +
+                             subst[tp] + "` (or, for Numeric, int/float)");
         }
     }
-
-    for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
+    std::string ret = subst_type(sig.return_type);
+    if (mentions_any(ret, tparams)) return "auto"; // unresolved: don't guess a binding type
+    return sig.is_async ? "auto" : ret;
 }
 
-void SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
-    // AssignExpr shape: children[0] = target, children[1] = value
+std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
     if (n->children.size() < 2) {
         for (auto& c : n->children) check_expr(c);
-        return;
+        return "auto";
     }
     auto& target = n->children[0];
-    check_expr(n->children[1]); // check RHS first — its own identifiers
-                                 // must resolve regardless of LHS shape
-
+    std::string target_type = "auto";
+    bool target_known = false;
     if (target && target->kind == NodeKind::Identifier) {
         auto* sym = symtab_.lookup(target->value);
         if (!sym) {
-            // Reuse the same undefined-identifier diagnostic as a
-            // plain read — assigning to an undeclared name is the
-            // same underlying problem.
             check_identifier(target);
-            return;
+            check_expr(n->children[1]);
+            return "auto";
         }
         sym->is_used = true;
+        target_type = sym->type;
+        target_known = true;
         if (!sym->is_mutable) {
             error("XP2030", target->span,
                   "cannot assign to `" + target->value + "`, as it is declared with `atom`",
                   (uint32_t)target->value.size(),
                   "consider using `shadow` instead of `atom` if this value needs to change");
         }
+        if (sym->kind == SymbolKind::Variable && !sym->is_global_storage &&
+            sym->decl_boundary != current_boundary())
+            error("XP2062", target->span,
+                  "`" + target->value + "` is declared outside this pulse and cannot be assigned here",
+                  (uint32_t)target->value.size(),
+                  "pass it in as a parameter or capture it in a closure created in the same pulse");
     } else if (target) {
-        check_expr(target); // member/index assignment target — walk
-                             // its subexpressions for their own checks
+        target_type = check_expr(target);
+        target_known = target_type != "auto";
+    }
+    bool compound = n->value != "=" && !n->value.empty();
+    if (compound && fntype::is_fn_type(target_type))
+        error("XP2064", n->span,
+              "operator `" + n->value + "` is not defined for a closure",
+              1, "assign a new closure with `=` instead");
+    std::string got = check_expr(n->children[1], compound ? "" : target_type);
+    if (!compound && target_known)
+        check_assignable(target_type, got, n->children[1]->span, "assignment");
+    return target_type;
+}
+
+std::string SemanticAnalyzer::check_binary_op(const ASTNodePtr& n) {
+    if (n->children.size() < 2) {
+        for (auto& c : n->children) check_expr(c);
+        return "auto";
+    }
+    std::string lt = check_expr(n->children[0]);
+    std::string rt = check_expr(n->children[1]);
+    const std::string& op = n->value;
+    const bool cmp = op == "==" || op == "!=" || op == "<" || op == "<=" ||
+                     op == ">" || op == ">=";
+    if (fntype::contains_fn_type(lt) || fntype::contains_fn_type(rt)) {
+        if (cmp)
+            error("XP2064", n->span,
+                  "closures cannot be compared with `" + op +
+                      "`: they have no equality or ordering",
+                  (uint32_t)op.size(),
+                  "compare the results of calling them instead");
+        else if (op != "&&" && op != "||" && op != "and" && op != "or")
+            error("XP2064", n->span,
+                  "operator `" + op + "` is not defined for a closure",
+                  (uint32_t)op.size(), "call the closure to get a value you can compute with");
+    }
+    if (cmp || op == "&&" || op == "||" || op == "and" || op == "or") return "bool";
+    if (lt == "str" && rt == "str" && op == "+") return "str";
+    if (is_numeric_type_name(lt) && is_numeric_type_name(rt)) {
+        if (lt == rt) return lt;
+        if ((lt == "int" && rt == "float") || (lt == "float" && rt == "int")) return "float";
+        return lt;
+    }
+    return lt != "auto" ? lt : rt;
+}
+
+// ── Closures ──────────────────────────────────────────────────────
+// Capture semantics (the contract every backend implements):
+//   * Captures snapshot BY VALUE at creation: each captured
+//     variable's current value is copied into a heap environment.
+//     Later changes to the original local do not affect the closure,
+//     and nothing can dangle.
+//   * Copies of a closure SHARE that environment, so mutating a
+//     captured `shadow` inside the closure persists across calls
+//     and through copies — the counter pattern works:
+//         shadow c = 0
+//         atom inc = || -> int { c += 1; return c }
+//         inc() == 1, inc() == 2, and the outer c is still 0.
+//   * A nested closure snapshots from the outer closure's
+//     environment at inner creation time; capturing another closure
+//     copies the closure value, so the inner environment is shared.
+namespace {
+
+void collect_free_vars(const ASTNodePtr& n,
+                       std::vector<std::unordered_set<std::string>>& scopes,
+                       std::vector<std::string>& out,
+                       std::unordered_set<std::string>& seen) {
+    if (!n) return;
+    auto is_bound = [&](const std::string& name) {
+        for (auto& s : scopes) if (s.count(name)) return true;
+        return false;
+    };
+    auto candidate = [&](const std::string& name) {
+        if (!name.empty() && !is_bound(name) && !seen.count(name)) {
+            seen.insert(name);
+            out.push_back(name);
+        }
+    };
+    switch (n->kind) {
+        case NodeKind::Identifier:
+            candidate(n->value);
+            return;
+        case NodeKind::LambdaExpr: {
+            // A nested closure's captures are references HERE.
+            auto it = n->attrs.find("captures");
+            if (it != n->attrs.end())
+                for (auto& c : fntype::parse_captures(it->second)) candidate(c.first);
+            return;
+        }
+        case NodeKind::AtomDecl:
+        case NodeKind::ShadowDecl:
+            for (auto& c : n->children) collect_free_vars(c, scopes, out, seen);
+            if (!n->value.empty() && !scopes.empty()) scopes.back().insert(n->value);
+            return;
+        case NodeKind::TupleDestructure: {
+            if (n->children.empty()) return;
+            collect_free_vars(n->children.back(), scopes, out, seen);
+            for (size_t i = 0; i + 1 < n->children.size(); i++)
+                if (n->children[i] && !scopes.empty())
+                    scopes.back().insert(n->children[i]->value);
+            return;
+        }
+        case NodeKind::Block:
+            scopes.emplace_back();
+            for (auto& c : n->children) collect_free_vars(c, scopes, out, seen);
+            scopes.pop_back();
+            return;
+        case NodeKind::ForStmt: {
+            if (!n->children.empty()) collect_free_vars(n->children[0], scopes, out, seen);
+            scopes.emplace_back();
+            if (!n->value.empty()) scopes.back().insert(n->value);
+            for (size_t i = 1; i < n->children.size(); i++)
+                collect_free_vars(n->children[i], scopes, out, seen);
+            scopes.pop_back();
+            return;
+        }
+        case NodeKind::ProbeStmt: {
+            if (!n->children.empty()) collect_free_vars(n->children[0], scopes, out, seen);
+            for (size_t i = 1; i < n->children.size(); i++) {
+                auto& arm = n->children[i];
+                if (!arm) continue;
+                scopes.emplace_back();
+                auto bit = arm->attrs.find("bindings");
+                if (bit != arm->attrs.end()) {
+                    size_t start = 0;
+                    while (start <= bit->second.size()) {
+                        size_t comma = bit->second.find(',', start);
+                        std::string name = bit->second.substr(
+                            start, comma == std::string::npos ? std::string::npos
+                                                              : comma - start);
+                        if (!name.empty()) scopes.back().insert(name);
+                        if (comma == std::string::npos) break;
+                        start = comma + 1;
+                    }
+                }
+                for (auto& c : arm->children) collect_free_vars(c, scopes, out, seen);
+                scopes.pop_back();
+            }
+            return;
+        }
+        case NodeKind::VortexStmt: {
+            if (!n->children.empty()) collect_free_vars(n->children[0], scopes, out, seen);
+            if (n->children.size() > 1) {
+                scopes.emplace_back();
+                if (!n->value.empty()) scopes.back().insert(n->value);
+                collect_free_vars(n->children[1], scopes, out, seen);
+                scopes.pop_back();
+            }
+            return;
+        }
+        case NodeKind::ScanStmt:
+            candidate(n->value);
+            return;
+        case NodeKind::MemberExpr:
+            if (!n->children.empty()) collect_free_vars(n->children[0], scopes, out, seen);
+            return;
+        case NodeKind::PulseDecl:
+        case NodeKind::AsyncPulseDecl:
+        case NodeKind::AbsorbStmt:
+            // Boundaries: their free variables are not this closure's
+            // captures (sema rejects cross-boundary references).
+            return;
+        default:
+            for (auto& c : n->children) collect_free_vars(c, scopes, out, seen);
+            return;
     }
 }
 
-void SemanticAnalyzer::check_binary_op(const ASTNodePtr& n) {
-    for (auto& c : n->children) check_expr(c);
+} // namespace
+
+std::string SemanticAnalyzer::check_lambda(const ASTNodePtr& expr,
+                                           const std::string& expected) {
+    if (expr->children.empty()) return "auto";
+    std::vector<ASTNodePtr> params(expr->children.begin(), expr->children.end() - 1);
+    ASTNodePtr body = expr->children.back();
+
+    std::vector<std::string> expected_params;
+    std::string expected_ret;
+    bool has_expected_fn = fntype::split_fn_type(expected, expected_params, expected_ret);
+    if (!expected.empty() && expected != "auto" && !has_expected_fn &&
+        !mentions_any(expected, current_fn_tparams_)) {
+        error("XP2065", expr->span,
+              "mismatched types: expected `" + expected + "`, found a closure",
+              1, "a closure's type is written `pulse(int) -> int`");
+    }
+    if (has_expected_fn && expected_params.size() != params.size()) {
+        error("XP2065", expr->span,
+              "this closure takes " + std::to_string(params.size()) +
+                  " parameter(s) but the expected type `" +
+                  fntype::canonical(expected) + "` takes " +
+                  std::to_string(expected_params.size()),
+              1, "a closure's signature must match the expected type exactly");
+    }
+
+    // Parameter types: annotation wins, else the expected type.
+    std::vector<std::string> param_types;
+    for (size_t i = 0; i < params.size(); i++) {
+        auto& p = params[i];
+        if (!p->children.empty()) {
+            error("XP2060", p->span,
+                  "closure parameters cannot have default values",
+                  (uint32_t)p->value.size(),
+                  "give the parameter a type instead: `|" + p->value + ": int| ...`");
+        }
+        std::string t = p->extra;
+        if (t.empty() && i < expected_params.size()) t = expected_params[i];
+        if (t.empty() || t == "auto") {
+            error("XP2060", p->span,
+                  "cannot infer the type of closure parameter `" + p->value + "`",
+                  (uint32_t)p->value.size(),
+                  "annotate it, e.g. `|" + p->value + ": int| ...`, or annotate the "
+                  "binding: `atom f: pulse(int) -> int = |" + p->value + "| ...`");
+            t = "int"; // keep checking the body with something concrete
+        } else if (!p->extra.empty() && i < expected_params.size()) {
+            check_assignable(expected_params[i], p->extra, p->span, "closure parameter");
+        }
+        validate_type_string(t, p->span, "parameter");
+        p->extra = t;
+        param_types.push_back(t);
+    }
+
+    // Return type: annotation, else expected, else inferred.
+    std::string ret = expr->extra2;
+    if (ret.empty() && has_expected_fn && expected_ret != "auto") ret = expected_ret;
+    const bool infer_ret = ret.empty();
+    if (!expr->extra2.empty() && has_expected_fn && expected_ret != "auto")
+        check_assignable(expected_ret, expr->extra2, expr->span, "closure return type");
+    if (!ret.empty()) validate_type_string(ret, expr->span, "return type");
+
+    // Check the body with the closure as the enclosing function:
+    // `?` and bare `return` mean the closure's return type.
+    const std::string saved_name = current_fn_name_;
+    const std::string saved_ret = current_fn_ret_;
+    const std::string saved_decl = current_decl_name_;
+    current_fn_name_ = "<closure>";
+    current_fn_ret_ = infer_ret ? "auto" : ret;
+    // Self-capture: the binding being initialised is not yet in scope
+    // inside its own closure. Keep current_decl_name_ for the
+    // immediate lambda so references report XP2066; a nested lambda
+    // created when the outer body runs may legitimately capture it
+    // by then, so clear it at depth > 0.
+    if (lambda_depth_ > 0) current_decl_name_.clear();
+    lambda_depth_++;
+    size_t deferred_before = deferred_propagate_.size();
+    if (infer_ret) inferring_lambda_ret_++;
+
+    symtab_.push_scope();
+    for (size_t i = 0; i < params.size(); i++) {
+        Symbol sym;
+        sym.name = params[i]->value;
+        sym.kind = SymbolKind::Variable;
+        sym.type = param_types[i];
+        sym.declared_at = params[i]->span;
+        sym.is_used = true;
+        declare_sym(sym);
+    }
+
+    std::string body_type;
+    if (body->kind == NodeKind::Block) {
+        return_types_stack_.emplace_back();
+        check_block(body);
+        std::vector<std::string> rets = return_types_stack_.back();
+        return_types_stack_.pop_back();
+        if (infer_ret) {
+            ret = "void";
+            for (auto& r : rets) {
+                if (r.empty() || r == "void") continue;
+                if (ret == "void") { ret = r; continue; }
+                if (normalize_type(ret) == normalize_type(r)) continue;
+                if ((ret == "int" && r == "float") || (ret == "float" && r == "int")) {
+                    ret = "float";
+                    continue;
+                }
+                if (r != "auto" && ret != "auto")
+                    error("XP2065", expr->span,
+                          "closure returns both `" + ret + "` and `" + r + "`",
+                          1, "annotate the return type: `|...| -> " + ret + " { ... }`");
+            }
+            if (ret == "auto") {
+                error("XP2060", expr->span,
+                      "cannot infer this closure's return type",
+                      1, "annotate it: `|x: int| -> int { ... }`");
+                ret = "void";
+            }
+        }
+    } else {
+        body_type = check_expr(body, infer_ret ? "" : ret);
+        if (infer_ret) {
+            if (body_type.empty() || body_type == "auto") {
+                error("XP2060", expr->span,
+                      "cannot infer this closure's return type",
+                      1, "annotate it: `|x: int| -> int ...`");
+                ret = "void";
+            } else {
+                ret = body_type;
+            }
+        } else {
+            check_assignable(ret, body_type, body->span, "closure return value");
+        }
+    }
+
+    if (infer_ret) inferring_lambda_ret_--;
+    // Deferred `?` verdicts now that the return type is known.
+    if (deferred_propagate_.size() > deferred_before) {
+        std::vector<ASTNodePtr> deferred(deferred_propagate_.begin() + deferred_before,
+                                         deferred_propagate_.end());
+        deferred_propagate_.resize(deferred_before);
+        current_fn_ret_ = ret;
+        for (auto& d : deferred) check_propagate(d);
+    }
+
+    // Capture analysis: free variables of the body that resolve to
+    // variables of THIS boundary (or globals) become captures.
+    std::vector<std::unordered_set<std::string>> scopes;
+    scopes.emplace_back();
+    for (auto& p : params) scopes.back().insert(p->value);
+    std::vector<std::string> free_vars;
+    std::unordered_set<std::string> seen;
+    collect_free_vars(body, scopes, free_vars, seen);
+
+    std::vector<std::pair<std::string, std::string>> captures;
+    for (auto& name : free_vars) {
+        auto* sym = symtab_.lookup(name);
+        if (!sym || sym->kind != SymbolKind::Variable) continue; // pulse/type/global fn
+        if (in_field_default_ && !sym->is_global_storage) {
+            error("XP2062", expr->span,
+                  "a forge field default closure cannot capture `" + name + "`",
+                  (uint32_t)name.size(),
+                  "field defaults are evaluated at spawn time; capture a global, "
+                  "or assign the closure after spawning");
+            continue;
+        }
+        if (!sym->is_global_storage && sym->decl_boundary != current_boundary()) {
+            error("XP2062", expr->span,
+                  "closure cannot capture `" + name +
+                      "`: it is declared outside this pulse",
+                  (uint32_t)name.size(),
+                  "captures snapshot values from the same pulse; pass `" + name +
+                      "` in as a parameter instead");
+            continue;
+        }
+        if (sym->type.empty() || sym->type == "auto") {
+            error("XP2060", expr->span,
+                  "cannot capture `" + name + "`: its type is not known",
+                  (uint32_t)name.size(),
+                  "annotate `" + name + "` with a type so the closure can snapshot it");
+            continue;
+        }
+        captures.push_back({name, sym->type});
+    }
+
+    symtab_.pop_scope();
+    current_fn_name_ = saved_name;
+    current_fn_ret_ = saved_ret;
+    lambda_depth_--;
+    current_decl_name_ = saved_decl;
+
+    expr->extra2 = ret;
+    std::string fn_type = fntype::make_fn_type(param_types, ret);
+    expr->attrs["fn_type"] = fn_type;
+    expr->attrs["captures"] = fntype::encode_captures(captures);
+    return fn_type;
 }
 
 } // namespace xphage::sema
