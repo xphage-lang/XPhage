@@ -167,6 +167,13 @@ jobs:
       # DOCKERHUB.md in this repo (same secrets as the push).
       # Only on release publishes, so a manual VERSION-only
       # test run never rewrites the public page.
+      # The checked-out ref may be a release tag that predates
+      # DOCKERHUB.md; always sync the overview from main.
+      - name: Fetch Docker Hub overview from main
+        if: steps.ver.outputs.release == 'true'
+        shell: bash
+        run: curl -sSfL https://raw.githubusercontent.com/xphage-lang/XPhage/main/DOCKERHUB.md -o DOCKERHUB.md
+
       - name: Sync Docker Hub description
         if: steps.ver.outputs.release == 'true'
         uses: peter-evans/dockerhub-description@v4
