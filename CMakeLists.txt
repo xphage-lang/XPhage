@@ -1,6 +1,7 @@
 # ============================================================
 # X-Phage Compiler — CMakeLists.txt
-# Backends: C++17 transpiler, XIL, LLVM native (optional)
+# Backends: C++17 transpiler, XIL, XIL native (x86_64 ELF64,
+# no LLVM/C++), LLVM native (optional)
 # ============================================================
 cmake_minimum_required(VERSION 3.18)
 # The product version has a single source of truth: the VERSION
