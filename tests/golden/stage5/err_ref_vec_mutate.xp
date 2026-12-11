@@ -1,0 +1,7 @@
+pulse bad(v: ref Vec<int>) { v.push(99) }
+pulse main() {
+    atom xs: Vec<int> = spawn Vec<int> { }
+    xs.push(1)
+    bad(xs)
+    beam xs.len()
+}
