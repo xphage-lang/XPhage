@@ -180,7 +180,7 @@ pulse largest<T>(a: T, b: T) -> T {
 atom shout: str = "  hello  " |> str_trim |> str_upper   // "HELLO"
 ```
 
-> Lambdas/closures and async/await are on the roadmap — the language has no function values yet, so there are no callbacks or higher-order helpers (`map`/`filter`) in v0.1.0.
+> Closures and function values shipped in v0.1.1: `|x: int| x * 2` is a value of type `pulse(int) -> int`, captures are by value, and callbacks / higher-order helpers (`map`/`filter`-style pulses) are ordinary XPhage. Async/await remains on the roadmap.
 
 ### Types
 
@@ -396,9 +396,9 @@ probe echo_once() {
 
 Also included: UDP datagrams, `dns_resolve`, per-socket timeouts, a full HTTP client (`http_get`, `http_post`, `http_request_full` — methods, headers, bodies, chunked decoding) a blocking HTTP server (`http_server_listen`, `http_server_accept`, `http_respond_json`), and TLS/HTTPS via OpenSSL loaded at runtime (`https_get`, `https_post`, `https_server_accept`; certificate verification on by default, `*_insecure` is explicit opt-in). No WebSocket yet — a roadmap item, removed from the old stub rather than faked.
 
-### crypt / ai — roadmap
+### crypt — real since v0.1.1; ai — roadmap
 
-The `crypt` and `ai` modules exist as declared signature surfaces so the API design is visible, but they have **no implementation yet**: hashing/AES/Ed25519 need OpenSSL integration, and tensors/LLM inference need a model runtime. They are not usable in v0.1.0 and no example here pretends otherwise. Wiring them up follows the same `extern "C"` mechanism the rest of the library uses.
+The `crypt` module is implemented: SHA-256/512, HMAC-SHA256, AES-256-GCM, RSA (OAEP/PSS), Ed25519, X25519, secure random, UUID v4/v7 and hex/base64/base32 encoding, written in XPhage over OpenSSL's EVP layer loaded at runtime — never hand-rolled, and a loud panic naming what to install when OpenSSL 3/4 is absent. Password hashing (`argon2`/`bcrypt`) and BLAKE3 are not in OpenSSL's EVP surface and were removed rather than declared. The `ai` module remains a declared signature surface: tensors/LLM inference need a model runtime, and no example here pretends otherwise.
 
 ---
 
@@ -577,16 +577,16 @@ irm https://raw.githubusercontent.com/xphage-lang/XPhage/main/scripts/install.ps
 Toolchains are managed by **xforge** ([xphage-lang/xforge](https://github.com/xphage-lang/xforge), also written in XPhage):
 
 ```bash
-xforge install 0.1.0   # install a toolchain version
+xforge install 0.1.1   # install a toolchain version
 xforge list            # installed toolchains (* = current)
-xforge use 0.1.0       # set the global default
+xforge use 0.1.1       # set the global default
 xforge current         # print the global default version
 ```
 
 **Verify:**
 
 ```bash
-xphage --version   # X-Phage Language v0.1.0
+xphage --version   # X-Phage Language v0.1.1
 xpm version        # xpm 0.1.0
 ```
 
@@ -648,7 +648,7 @@ xphage --libs                 # list standard library modules
 xphage --version
 ```
 
-Cross-compilation targets (`--target android/ios/web`), LTO/PGO, and DWARF debug flags are roadmap items — they are not in the v0.1.0 driver and are not claimed here.
+Cross-compilation targets (`--target android/ios/web`), LTO/PGO, and DWARF debug flags are roadmap items — they are not in the v0.1.1 driver and are not claimed here. The driver does carry `--backend=xil-native` (XIL IR → x86_64 ELF, no LLVM/C++; x86_64 Linux only, hard error on unsupported constructs) and `xphage --explain XPxxxx` for long-form diagnostics.
 
 ---
 
@@ -660,11 +660,11 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 |-------|----------|--------|
 | **Core language** | Lexer, parser, AST, `forge`/`nexus`/`impl`, `probe`/`diverge`, f-strings, pipeline `\|>`, `flux` + `emit`/`absorb`, tri-modular files + `.xp` + `split` | ✅ Shipped in v0.1.0 |
 | **Type system** | **Full generics** — `pulse largest<T>`, generic forges/enums, trait bounds, typed `Vec<T>`/`Map<K,V>`/`Set<T>`, composite collection storage, `Option`/`Result`, `own`/`ref`/`mut_ref`, `?` propagation | ✅ Shipped in v0.1.0 |
-| **Backends** | C++17 transpiler, XIL (IR → C++), **LLVM native backend** — identical observable semantics, golden-suite enforced | ✅ Shipped in v0.1.0 |
-| **Standard library** | `core`, `string`, `math`, `io`, `os`, `collections`, `json`, `net` — written in XPhage, zero declared-only | ✅ Shipped in v0.1.0 |
+| **Backends** | C++17 transpiler, XIL (IR → C++), **LLVM native backend** — identical observable semantics, golden-suite enforced; **XIL native** (IR → x86_64 ELF) added in v0.1.1 | ✅ Shipped in v0.1.0 / v0.1.1 |
+| **Standard library** | `core`, `string`, `math`, `io`, `os`, `collections`, `json`, `net`, `crypt` (v0.1.1) — written in XPhage, zero declared-only (`ai`/`solver` remain declared-only) | ✅ Shipped in v0.1.0 / v0.1.1 |
 | **Ecosystem** | XPM (package manager), Spore (registry index + validator + site), xforge (toolchain manager) — all written in XPhage | ✅ Shipped in v0.1.0 |
 | **Distribution** | Multiplatform GitHub Releases, checksum-verified installer, per-platform runtime binary | ✅ Shipped in v0.1.0 |
-| **Language completeness** | Closures/function values, async runtime, threads/signals, `crypt`, `ai` (model runtime), async networking | 🔜 Roadmap |
+| **Language completeness** | Closures/function values and `crypt` shipped in v0.1.1; async runtime, threads/signals, `ai` (model runtime), async networking remain | 🔜 Roadmap (partial) |
 | **Fusion UI** | GPU backends — Vulkan (Android/Linux), Metal (iOS/macOS), WebGPU (Web), OpenGL fallback; the `.xui` layer already exists in the compiler | 🔜 Roadmap |
 | **NPU/GPU Compute** | `accelerate` keyword, SIMD auto-vectorization, GPU kernels | 🔜 Roadmap |
 | **Bare Metal** | no-std, OS kernel mode, interrupt handlers, hardware registers, page tables | 🔜 Roadmap |
@@ -687,11 +687,11 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 
 ## Ecosystem
 
-Every tool below is at v0.1.0, in its own repository under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
+The compiler is at v0.1.1; every tool is in its own repository under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
 
 | Tool | Description | Status |
 |------|-------------|--------|
-| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler, three backends (transpiler / XIL / LLVM), standard library | ✅ v0.1.0 |
+| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler, backends (transpiler / XIL / XIL native / LLVM), standard library | ✅ v0.1.1 |
 | [`xpm`](https://github.com/xphage-lang/XPM) | Package manager — written in XPhage | ✅ v0.1.0 |
 | [`Spore`](https://github.com/xphage-lang/Spore) | Registry index + validator + discovery site ([xphage-lang.github.io/Spore](https://xphage-lang.github.io/Spore)) | ✅ v0.1.0 |
 | [`xforge`](https://github.com/xphage-lang/xforge) | Toolchain installer + version manager — written in XPhage | ✅ v0.1.0 |
@@ -730,7 +730,7 @@ xphage-lang/              ← GitHub organization
 │   │   ├── collections/collections.xh
 │   │   ├── json/json.xh
 │   │   ├── net/net.xh
-│   │   ├── crypt/crypt.xh             ← declared only (roadmap)
+│   │   ├── crypt/crypt.xh             ← real since v0.1.1 (OpenSSL EVP)
 │   │   ├── ai/ai.xh                   ← declared only (roadmap)
 │   │   └── solver/solver.xh           ← declared only (roadmap)
 │   ├── xprt/                          ← C runtime (libxprt.a, built per platform)
