@@ -469,7 +469,7 @@ jobs:
           cat SHA256SUMS
           V="${{ needs.preflight.outputs.version }}"
           {
-            echo "## X-Phage v$V"
+            echo "## XPhage v$V"
             echo ""
             echo "Self-contained compiler trees (bin/xphage + library/ stdlib source + xprt/ runtime binary)."
             echo "Verify downloads against \`SHA256SUMS\`."
@@ -516,11 +516,11 @@ jobs:
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
               --clobber assets/xphage-* assets/SHA256SUMS
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "X-Phage $TAG" --notes-file RELEASE_NOTES.md
+              --title "XPhage $TAG" --notes-file RELEASE_NOTES.md
           else
             gh release create "$TAG" \
               --repo "$GITHUB_REPOSITORY" \
-              --title "X-Phage $TAG" \
+              --title "XPhage $TAG" \
               --notes-file RELEASE_NOTES.md \
               assets/xphage-* assets/SHA256SUMS
           fi
