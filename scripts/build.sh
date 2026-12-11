@@ -127,7 +127,7 @@ success "Build complete! Binary: $BIN"
 SMOKE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/xphage-smoke.XXXXXX")"
 trap 'rm -rf "$SMOKE_DIR"' EXIT
 cat > "$SMOKE_DIR/smoke.xp" <<'EOF'
-beam "Hello from X-Phage v0.1.0"
+beam "Hello from X-Phage v0.1.1"
 atom x: int = 42
 beam f"x = {x}"
 EOF
