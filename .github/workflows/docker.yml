@@ -1,0 +1,177 @@
+# ============================================================
+# Docker Hub publish — separate from CI and the GitHub release.
+#
+# Triggers:
+#   * pushing a release tag (v*) — publishes <version> + latest
+#   * manual dispatch — optionally name an existing tag to
+#     (re)publish that release; with no tag it builds the
+#     checked-out ref and publishes only the VERSION tag
+#     (never latest, so a manual test cannot move latest).
+#
+# Image: docker.io/<DOCKER_USERNAME>/xphage
+# Secrets required (already set in the repo):
+#   DOCKER_USERNAME, DOCKER_PASSWORD
+# The xphage repository is created on Docker Hub automatically
+# on first push if it does not exist yet.
+#
+# Multi-arch: linux/amd64 + linux/arm64 via Buildx/QEMU.
+# The Dockerfile already smoke-tests all three backends during
+# the build; this workflow additionally runs the built amd64
+# image (--version + compile-and-run) before pushing anything.
+# ============================================================
+
+name: Docker
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to publish (e.g. v0.1.0); empty = build current ref, VERSION tag only"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and push multi-arch image
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve ref and version
+        id: ver
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+            echo "ref=$tag" >> "$GITHUB_OUTPUT"
+            echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$INPUT_TAG" ]; then
+            echo "ref=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+            echo "version=${INPUT_TAG#v}" >> "$GITHUB_OUTPUT"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=${GITHUB_REF}" >> "$GITHUB_OUTPUT"
+            echo "version=" >> "$GITHUB_OUTPUT"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.ver.outputs.ref }}
+
+      - name: Version from VERSION file (manual run without tag)
+        id: final
+        shell: bash
+        env:
+          RESOLVED: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          version="$RESOLVED"
+          if [ -z "$version" ]; then
+            version="$(cat VERSION)"
+          fi
+          # The Dockerfile fails the build if XPHAGE_VERSION and
+          # the VERSION file disagree; check early with a clear
+          # message instead of halfway through the image build.
+          if [ "$(cat VERSION)" != "$version" ]; then
+            echo "::error::tag version $version does not match VERSION file $(cat VERSION)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Publishing xphage:$version (release=${{ steps.ver.outputs.release }})"
+
+      - name: Set up QEMU (arm64 emulation)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Build amd64 first and actually run it. Nothing is pushed
+      # unless the image reports the right version and can
+      # compile-and-run a program.
+      - name: Build amd64 image for verification
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: xphage:verify
+          build-args: |
+            XPHAGE_VERSION=${{ steps.final.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify image (--version + compile and run)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(docker run --rm xphage:verify --version)"
+          echo "$out"
+          case "$out" in
+            *"v${{ steps.final.outputs.version }}"*) ;;
+            *) echo "::error::--version output does not contain v${{ steps.final.outputs.version }}"; exit 1 ;;
+          esac
+          mkdir -p /tmp/xphage-smoke
+          printf '%s\n' 'pulse main() {' '    beam 6 * 7' '}' > /tmp/xphage-smoke/main.xp
+          result="$(docker run --rm -v /tmp/xphage-smoke:/workspace xphage:verify /workspace/main.xp)"
+          echo "program output: $result"
+          [ "$result" = "42" ] || { echo "::error::expected 42, got $result"; exit 1; }
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Compute image tags
+        id: tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="docker.io/${{ secrets.DOCKER_USERNAME }}/xphage"
+          {
+            echo "tags<<EOF"
+            echo "$image:${{ steps.final.outputs.version }}"
+            if [ "${{ steps.ver.outputs.release }}" = "true" ]; then
+              echo "$image:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            XPHAGE_VERSION=${{ steps.final.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+
+      - name: Summary
+        shell: bash
+        run: |
+          {
+            echo "### Docker image published"
+            echo ""
+            echo '```'
+            echo "${{ steps.tags.outputs.tags }}"
+            echo '```'
+            echo ""
+            echo "Run it: \`docker run --rm docker.io/${{ secrets.DOCKER_USERNAME }}/xphage:${{ steps.final.outputs.version }} --version\`"
+          } >> "$GITHUB_STEP_SUMMARY"
