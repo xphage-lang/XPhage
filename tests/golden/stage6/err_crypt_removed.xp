@@ -1,0 +1,2 @@
+~link "crypt"
+pulse main() { beam argon2_hash("pw") }
