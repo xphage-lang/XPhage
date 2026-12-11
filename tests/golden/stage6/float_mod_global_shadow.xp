@@ -1,0 +1,17 @@
+// float % is fmod on every backend; mutable top-level shadow
+// globals work on the AST transpiler too (both verified
+// already-fixed in Stage 6, locked in here).
+shadow counter: int = 10
+shadow greeting: str = "hi"
+pulse bump() { counter += 1 }
+pulse main() {
+    beam 7.5 % 2.0
+    beam -7.5 % 2.0
+    shadow x: float = 10.5
+    x %= 3.0
+    beam x
+    bump()
+    bump()
+    beam counter
+    beam greeting
+}
