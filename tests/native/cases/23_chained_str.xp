@@ -1,0 +1,6 @@
+pulse greet() -> str { return "hello" }
+pulse main() {
+    beam greet().len()
+    beam greet().slice(1, 3).len()
+    beam 7.5 % 2.0
+}
