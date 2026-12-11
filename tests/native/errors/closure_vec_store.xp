@@ -1,0 +1,6 @@
+pulse main() -> int {
+    shadow fs: Vec<pulse(int) -> int> = spawn Vec<pulse(int) -> int> {}
+    fs.push(|x: int| x + 1)
+    beam fs.get(0)(41)
+    return 0
+}
