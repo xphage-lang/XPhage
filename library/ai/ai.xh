@@ -1,6 +1,13 @@
 // ============================================================
 // X-Phage Standard Library — AI/ML/Robotics
 // ~link "ai"
+//
+// DECLARED ONLY: this is a signature surface, not an
+// implementation (a model runtime -- GGUF/ONNX or similar --
+// is not wired up yet). Calling any pulse below is a hard
+// compile-time error (XP2072) naming this, never a linker
+// error or a silent stub answer. The forge types may be named
+// so API-shaped code type-checks up to the call.
 // ============================================================
 
 // ── Tensor ────────────────────────────────────────────────────
