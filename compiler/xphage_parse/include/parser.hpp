@@ -75,6 +75,12 @@ private:
     bool          ensure_progress_or_recover(size_t pos_before, const char* context);
     ASTNodePtr    err_node(const std::string& msg);
     ASTNodePtr    span_node(NodeKind k, const std::string& v = "");
+    // Can the current token begin an expression? Decides whether a
+    // `return` / `yield` carries a value: semicolons are optional, so
+    // `return` followed by the next statement (`return beam "x"`, the
+    // unreachable statement after an early exit) is a bare return,
+    // not a return of an expression starting with `beam`.
+    bool          can_start_expr() const;
 
     // ── Top-level statements ─────────────────────────────────
     ASTNodePtr parse_stmt();
