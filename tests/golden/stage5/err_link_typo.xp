@@ -1,0 +1,2 @@
+~link "maths"
+pulse main() { beam 1 }
