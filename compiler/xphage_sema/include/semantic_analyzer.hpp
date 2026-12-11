@@ -89,6 +89,13 @@ private:
 
     // ── Specific checks ─────────────────────────────────────────
     void check_identifier(const ASTNodePtr& n);
+    // Ownership teaching checks (Stage 5): XP3001 use-after-move,
+    // XP3002 double mutable borrow in one call, XP3003 mutation
+    // through a `ref` parameter. Deliberately simple/linear — the
+    // compiler teaches rather than blocks (medium learning curve).
+    void note_value_use(Symbol* sym, const Span& span);
+    void apply_call_ownership(const std::vector<std::string>& param_types,
+                              const ASTNodePtr& call);
     std::string check_call(const ASTNodePtr& n, const std::string& expected = "");
     std::string check_assign(const ASTNodePtr& n);
     std::string check_binary_op(const ASTNodePtr& n);
