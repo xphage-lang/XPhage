@@ -1,0 +1,32 @@
+pulse classify(n: int) -> str {
+    if n < 0 { return "neg" }
+    if n == 0 { return "zero" }
+    return "pos"
+}
+pulse side(v: int) -> bool { beam v
+    return v > 0 }
+pulse main() {
+    beam classify(-3)
+    beam classify(0)
+    beam classify(9)
+    probe 2 {
+        diverge 1 -> { beam "one" }
+        diverge 2 -> { beam "two" }
+        diverge _ -> { beam "other" }
+    }
+    probe "b" {
+        diverge "a" -> { beam "A" }
+        diverge "b" -> { beam "B" }
+        diverge _ -> { beam "?" }
+    }
+    beam side(1) && side(2)
+    beam side(0) && side(3)
+    beam side(4) || side(5)
+    shadow i: int = 0
+    while i < 3 {
+        shadow j: int = 0
+        while j < 3 { beam i * 10 + j
+            j += 1 }
+        i += 1
+    }
+}
