@@ -1,0 +1,5 @@
+pulse main() {
+    forge P { x: int }
+    atom p = spawn P { x: 1 }
+    beam p.x
+}
