@@ -450,7 +450,7 @@ ASTNodePtr Parser::parse_for_stmt() {
 // the following statement parses normally as (unreachable) code.
 // The token set mirrors parse_prefix/parse_primary exactly.
 bool Parser::can_start_expr() const {
-    return check_any({BANG, MINUS, TILDE, PIPE,
+    return check_any({BANG, MINUS, TILDE, PIPE, PIPE_PIPE,
                       NUMBER_INT, NUMBER_FLOAT, STRING, CHAR_LIT, FSTRING,
                       TRUE, FALSE, SELF, NULL_LIT, LPAREN,
                       SPAWN, PROC, ENV, GLOB, CAST, TYPEOF, SIZEOF,
@@ -1140,8 +1140,10 @@ ASTNodePtr Parser::parse_prefix() {
         return n;
     }
 
-    // Lambda: |params| body  or  |x: int| expr
-    if (check(PIPE)) return parse_lambda();
+    // Lambda: |params| body  or  |x: int| expr. In prefix position
+    // `||` can only be an empty parameter list (binary `||` is
+    // handled infix), so `|| expr` is a zero-parameter closure.
+    if (check(PIPE) || check(PIPE_PIPE)) return parse_lambda();
 
     return parse_primary();
 }
@@ -1430,7 +1432,10 @@ ASTNodePtr Parser::parse_primary() {
                 else if (t.type == RSHIFT) depth -= 2;
                 else if (t.type == COMMA || t.type == COLON_COLON || t.type == IDENTIFIER ||
                          t.type == TYPE_INT || t.type == TYPE_FLOAT || t.type == TYPE_BOOL ||
-                         t.type == TYPE_STR) { /* part of a type name */ }
+                         t.type == TYPE_STR ||
+                         // function type argument: zero<pulse(int) -> int>()
+                         t.type == PULSE || t.type == ARROW ||
+                         t.type == LPAREN || t.type == RPAREN) { /* part of a type name */ }
                 else break;
                 if (depth < 0) break;
                 if (depth == 0) { ok = peek(i + 1).type == LPAREN; break; }
@@ -1505,18 +1510,34 @@ ASTNodePtr Parser::parse_member(ASTNodePtr obj) {
 }
 
 // ── lambda: |x: int, y: int| expr ───────────────────────────
+// Closure value (v0.1.1 Stage 4). Forms:
+//   |x: int| x * 2              expression body, return inferred
+//   |x: int| -> int { ... }     block body, explicit return type
+//   |x| x * 2                   parameter types from expected type
+//   || 42                       zero parameters (`||` in prefix
+//                               position; `| |` also works)
+// Parameter types live in each FieldDecl child's `extra`, the
+// return type (when written) in the LambdaExpr's `extra2` — the
+// same fields PulseDecl uses, so every later pass reads a closure
+// signature exactly where it reads a pulse signature. The last
+// child is always the body (Block or expression).
 ASTNodePtr Parser::parse_lambda() {
     uint32_t ln = peek().line;
-    advance(); // opening '|'
     auto node = std::make_shared<ASTNode>(NodeKind::LambdaExpr, "", ln);
-    while (!check(PIPE) && !check(END_OF_FILE)) {
-        size_t pos_before_param = pos_;
-        auto param = parse_field_decl();
-        if (param) node->children.push_back(param);
-        match(COMMA);
-        if (ensure_progress_or_recover(pos_before_param, "lambda parameter list")) break;
+    if (check(PIPE_PIPE)) {
+        advance(); // '||' — empty parameter list
+    } else {
+        advance(); // opening '|'
+        while (!check(PIPE) && !check(END_OF_FILE)) {
+            size_t pos_before_param = pos_;
+            auto param = parse_field_decl();
+            if (param) node->children.push_back(param);
+            match(COMMA);
+            if (ensure_progress_or_recover(pos_before_param, "lambda parameter list")) break;
+        }
+        expect(PIPE, "Expected closing '|' in lambda");
     }
-    expect(PIPE, "Expected closing '|' in lambda");
+    if (match(ARROW)) node->extra2 = parse_type_name();
     // Body: block or expression
     if (check(L_BRACE)) node->children.push_back(parse_block());
     else                node->children.push_back(parse_expr(Prec::Assign));
@@ -1666,6 +1687,27 @@ std::string Parser::parse_type_name() {
         else if (check(IDENTIFIER) && peek().value == "mut") { advance(); qualifier = "mut"; }
         else qualifier = "mut"; // default if unspecified
         return "*" + qualifier + " " + parse_type_name();
+    }
+    // Function type: pulse(int, str) -> bool — the existing `pulse`
+    // keyword as type constructor (no new keyword for closures).
+    // The arrow may be omitted, meaning `-> void`. Recursion on
+    // both sides gives nested forms for free:
+    // pulse(pulse(int) -> int) -> pulse(int) -> int, and generic
+    // arguments (Vec<pulse(int) -> int>) reach here through the
+    // named-type branch below. Canonical flat-string form matches
+    // xphage::fntype (include/xphage/fn_type.hpp).
+    if (check(PULSE)) {
+        advance();
+        std::string tname = "pulse(";
+        expect(LPAREN, "Expected '(' after 'pulse' in function type");
+        if (!check(RPAREN)) {
+            tname += parse_type_name();
+            while (match(COMMA)) tname += ", " + parse_type_name();
+        }
+        expect(RPAREN, "Expected ')' after function type parameters");
+        tname += ") -> ";
+        tname += match(ARROW) ? parse_type_name() : "void";
+        return tname;
     }
     // Builtin types
     if (check_any({TYPE_INT, TYPE_FLOAT, TYPE_BOOL, TYPE_STR,
