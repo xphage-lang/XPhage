@@ -80,14 +80,69 @@ private:
     // or "auto" when it can't be determined (XPhage's lowering
     // already tolerates "auto" throughout, so an inference miss
     // degrades to "don't check this particular subexpression's
-    // type" rather than a hard failure).
-    std::string check_expr(const ASTNodePtr& expr);
+    // type" rather than a hard failure). `expected` is the type the
+    // surrounding context wants (an annotation, a parameter type, a
+    // return type): a lambda takes its unannotated parameter/return
+    // types from it, which is what makes `apply(v, |x| x * 2)` work
+    // when apply declares `f: pulse(int) -> int`.
+    std::string check_expr(const ASTNodePtr& expr, const std::string& expected = "");
 
     // ── Specific checks ─────────────────────────────────────────
     void check_identifier(const ASTNodePtr& n);
-    void check_call(const ASTNodePtr& n);
-    void check_assign(const ASTNodePtr& n);
-    void check_binary_op(const ASTNodePtr& n);
+    std::string check_call(const ASTNodePtr& n, const std::string& expected = "");
+    std::string check_assign(const ASTNodePtr& n);
+    std::string check_binary_op(const ASTNodePtr& n);
+
+    // ── Closures / function values (v0.1.1 Stage 4) ─────────────
+    // A closure type is written `pulse(int) -> int` (the existing
+    // keyword as type constructor — see include/xphage/fn_type.hpp).
+    // check_lambda type-checks a lambda against its expected type,
+    // runs capture analysis, and annotates the node for every
+    // backend: attrs["fn_type"] (canonical signature) and
+    // attrs["captures"] ("name:type;name:type", snapshot order).
+    // Captures are BY VALUE: at creation each captured variable's
+    // current value is copied into a heap environment shared by
+    // every copy of the closure, so mutating a captured `shadow`
+    // inside the closure persists across calls (and through copies)
+    // but never touches the original local. No dangling references.
+    std::string check_lambda(const ASTNodePtr& expr, const std::string& expected);
+    // Call through a function-typed value: arity + argument types.
+    std::string check_closure_call(const ASTNodePtr& call, const std::string& fn_type,
+                                   const std::string& callee_desc);
+    // Reports XP2065 when a closure-typed value flows somewhere a
+    // different signature is required. Non-closure mismatches stay
+    // with the passes that own them (numeric typer, backends).
+    bool check_assignable(const std::string& expected, const std::string& actual,
+                          const Span& span, const char* context,
+                          const std::vector<std::string>& abstract_names = {});
+    // Type-string validation shared by every declaration site:
+    // nexus-as-type anywhere inside, closure as Map key / Set element.
+    void validate_type_string(const std::string& type_str, const Span& span, const char* what);
+    void declare_sym(Symbol sym);
+    int current_boundary() const { return boundary_stack_.empty() ? 0 : boundary_stack_.back(); }
+
+    // Forge field types ("Type" -> field -> type) and impl method
+    // signatures, so a member access / method call has a type —
+    // needed to call a closure stored in a forge field and to type
+    // `atom f = obj.handler`.
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> forge_fields_;
+    std::unordered_map<std::string, std::vector<std::string>> forge_tparams_;
+    struct MethodInfo {
+        FunctionSig sig;
+        std::vector<std::string> type_params; // impl<T> receiver parameters
+        bool is_assoc = false;
+    };
+    std::unordered_map<std::string, MethodInfo> method_sigs_; // "Type::method"
+    bool has_explicit_main_ = false;
+    int realm_depth_ = 0;
+    std::vector<int> boundary_stack_;
+    int next_boundary_ = 1;
+    bool in_field_default_ = false;
+    std::string current_decl_name_;          // binding being initialised (self-capture check)
+    std::vector<std::vector<std::string>> return_types_stack_;
+    int inferring_lambda_ret_ = 0;
+    int lambda_depth_ = 0;                  // nested lambda depth (self-capture check)           // >0 while a lambda return type is being inferred
+    std::vector<ASTNodePtr> deferred_propagate_;
 
     // ── Generics: basic bound validation ────────────────────────
     // type_name implements bound_nexus if an `impl bound_nexus for
