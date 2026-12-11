@@ -571,7 +571,24 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             //     of the logical one (!).
             //   - "!" (the common/original case) is unchanged.
             if (n.value == "-") {
-                b.emit(IROpcode::Sub, r, {"0", V}, "-", n.span.line);
+                bool float_operand = false;
+                auto tit = n.attrs.find("ty");
+                if (tit != n.attrs.end() &&
+                    (tit->second == "float" || tit->second == "f32" || tit->second == "double"))
+                    float_operand = true;
+                if (!V.empty() && V[0] == '%') {
+                    auto vit = b.var_types.find(V.substr(1));
+                    if (vit != b.var_types.end() &&
+                        (vit->second == "float" || vit->second == "f32" || vit->second == "double"))
+                        float_operand = true;
+                } else if (V.find('.') != std::string::npos ||
+                           V.find("@f32") != std::string::npos) {
+                    float_operand = true;
+                }
+                if (float_operand)
+                    b.emit(IROpcode::Mul, r, {"-1.0", V}, "*", n.span.line);
+                else
+                    b.emit(IROpcode::Sub, r, {"0", V}, "-", n.span.line);
             } else if (n.value == "~") {
                 b.emit(IROpcode::Not, r, {V}, "bitwise", n.span.line);
             } else {
@@ -1522,7 +1539,7 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                     b.cur_blk = &b.cur_fn->new_block(lbl_arm);
                 } else if (arm->value != "_") {
                     std::string cond = b.new_reg();
-                    b.emit(IROpcode::Eq, cond, {subj, arm->value});
+                    b.emit(IROpcode::Eq, cond, {subj, arm->value}, "==", arm->span.line);
                     b.emit(IROpcode::BrCond, "", {cond, lbl_arm, lbl_next});
                     b.cur_blk = &b.cur_fn->new_block(lbl_arm);
                 } else {
@@ -2217,8 +2234,10 @@ std::string dump_ir(const IRModule& mod) {
             for (auto& ins : blk.instrs) {
                 out << "  ";
                 if (!ins.dest.empty()) out << ins.dest << " = ";
-                out << static_cast<int>(ins.op);
+                out << ir_opcode_name(ins.op);
                 for (auto& op : ins.operands) out << " " << op;
+                if (!ins.ty.empty()) out << " ; ty=" << ins.ty;
+                if (!ins.from_ty.empty()) out << " ; from=" << ins.from_ty;
                 if (!ins.extra.empty()) out << " ; " << ins.extra;
                 out << "\n";
             }
