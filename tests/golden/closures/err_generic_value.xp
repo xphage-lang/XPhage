@@ -1,0 +1,6 @@
+pulse id<T>(x: T) -> T { return x }
+pulse main() -> int {
+    atom f = id
+    beam f(1)
+    return 0
+}
