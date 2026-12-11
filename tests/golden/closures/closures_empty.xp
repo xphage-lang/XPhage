@@ -1,0 +1,9 @@
+forge Holder {
+    f: pulse(int) -> int
+}
+pulse main() -> int {
+    beam 1
+    atom h = spawn Holder {}
+    beam h.f(1)
+    return 0
+}
