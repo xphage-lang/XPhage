@@ -9,6 +9,7 @@
 // str as XpStr* (xprt runtime). SysV AMD64 calling convention.
 // ============================================================
 #include "../include/codegen_xil_native.hpp"
+#include "xphage/fn_type.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -27,7 +28,7 @@ using namespace xphage::ir;
 namespace {
 
 // ── Value types ───────────────────────────────────────────────
-enum class Kind { Unknown, Int, Float, Bool, Str, Char, Void, Unsupported };
+enum class Kind { Unknown, Int, Float, Bool, Str, Char, Void, Closure, Ptr, Unsupported };
 struct VType {
     Kind kind = Kind::Unknown;
     int  width = 64;      // Int: 8/16/32/64
@@ -43,6 +44,11 @@ VType vt_int(int w = 64, bool u = false) { VType t; t.kind = Kind::Int; t.width 
 VType vt_float(bool f32 = false) { VType t; t.kind = Kind::Float; t.f32 = f32; return t; }
 VType vt_simple(Kind k) { VType t; t.kind = k; return t; }
 VType vt_unsupported(const std::string& n) { VType t; t.kind = Kind::Unsupported; t.name = n; return t; }
+VType vt_closure(const std::string& fn_type) { VType t; t.kind = Kind::Closure; t.name = fn_type; return t; }
+bool scalar_kind(Kind k) {
+    return k == Kind::Int || k == Kind::Float || k == Kind::Bool ||
+           k == Kind::Str || k == Kind::Char || k == Kind::Closure;
+}
 
 std::string strip_ownership(std::string t) {
     for (;;) {
@@ -73,6 +79,8 @@ VType type_from_name(const std::string& raw) {
     if (t == "str" || t == "string") return vt_simple(Kind::Str);
     if (t == "char") return vt_simple(Kind::Char);
     if (t == "void") return vt_simple(Kind::Void);
+    if (xphage::fntype::is_fn_type(t)) return vt_closure(t);
+    if (t.rfind("$env:", 0) == 0) return vt_simple(Kind::Ptr);
     return vt_unsupported(t);
 }
 
@@ -85,11 +93,12 @@ VType type_from_ir(IRType t, const std::string& type_name) {
         case IRType::String: return vt_simple(Kind::Str);
         case IRType::Struct: return type_from_name(type_name);
         case IRType::Ptr:
+            if (type_name.rfind("$env:", 0) == 0) return vt_simple(Kind::Ptr);
             return vt_unsupported("pointer to '" +
                 (type_name.empty() ? std::string("?") : strip_ownership(type_name)) +
                 "' (method self / reference parameter)");
         case IRType::Array: return vt_unsupported("array");
-        case IRType::Func: return vt_unsupported("function value");
+        case IRType::Func: return vt_closure(type_name);
         case IRType::Auto:
             return type_name.empty() ? VType{} : type_from_name(type_name);
     }
@@ -104,6 +113,8 @@ std::string type_desc(const VType& t) {
         case Kind::Str: return "str";
         case Kind::Char: return "char";
         case Kind::Void: return "void";
+        case Kind::Closure: return t.name.empty() ? "closure" : t.name;
+        case Kind::Ptr: return "pointer";
         case Kind::Unsupported: return t.name;
         default: return "unknown";
     }
@@ -307,6 +318,10 @@ std::vector<std::string> verify_ir(const IRModule& mod) {
         std::unordered_set<std::string> defined;
         for (auto& p : fn.params) defined.insert(p.name);
         for (auto& g : globals) defined.insert(g);
+        // Closure captures live in the environment, not a register
+        // definition: they are defined for the lifted body.
+        for (auto& [cn, ct] : xphage::fntype::parse_captures(fn.captures))
+            defined.insert(cn);
         for (auto& blk : fn.blocks)
             for (auto& ins : blk.instrs) {
                 if (!ins.dest.empty()) defined.insert(reg_name(ins.dest));
@@ -537,6 +552,20 @@ struct Emitter {
         b(0xE8);
         relocs.push_back({pos(), sym, 4, -4});
         imm32(0);
+    }
+    // call *reg (indirect, for closure calls)
+    void call_r(int reg) { rex(true, 0, reg); b(0xFF); b(0xD0 | (reg & 7)); }
+    // mov dst, [src+disp]
+    void load_ptr_off(int dst, int src, int32_t disp) {
+        rex(true, dst, src); b(0x8B);
+        if (disp >= -128 && disp <= 127) { b(0x40 | ((dst & 7) << 3) | (src & 7)); b((uint8_t)disp); }
+        else { b(0x80 | ((dst & 7) << 3) | (src & 7)); imm32(disp); }
+    }
+    // mov [dst+disp], src
+    void store_ptr_off(int dst, int32_t disp, int src) {
+        rex(true, src, dst); b(0x89);
+        if (disp >= -128 && disp <= 127) { b(0x40 | ((src & 7) << 3) | (dst & 7)); b((uint8_t)disp); }
+        else { b(0x80 | ((src & 7) << 3) | (dst & 7)); imm32(disp); }
     }
     // lea reg, [rip + sym] (PC32, addend -4)
     void lea_sym(int reg, const std::string& sym) {
@@ -780,10 +809,15 @@ struct Codegen {
             auto it = fns.find(cur);
             if (it == fns.end()) continue;
             for (auto& blk : it->second.fn->blocks)
-                for (auto& ins : blk.instrs)
+                for (auto& ins : blk.instrs) {
                     if ((ins.op == IROpcode::Call || ins.op == IROpcode::TailCall) &&
                         fns.count(ins.extra))
                         work.push_back(ins.extra);
+                    if (ins.op == IROpcode::MakeClosure) {
+                        std::string lifted = ins.extra.substr(0, ins.extra.find('\n'));
+                        if (fns.count(lifted)) work.push_back(lifted);
+                    }
+                }
         }
         // globals: only constant-initialized scalar/str globals
         for (auto& g : mod.globals) {
@@ -854,6 +888,11 @@ struct FnGen {
     const FnSig& sig;
     std::unordered_map<std::string, VType> reg_type;   // name -> type
     std::unordered_map<std::string, int32_t> slot;     // name -> rbp disp (locals/params)
+    // Closure captures: name -> (env offset, type). A lifted body's
+    // first parameter is the environment pointer; capture reads/writes
+    // go through it (shared-box semantics), never a local slot.
+    std::unordered_map<std::string, std::pair<int32_t, VType>> captures_;
+    std::string env_param_;
     int32_t frame_size = 0;
     std::string err;
 
@@ -883,6 +922,17 @@ struct FnGen {
     void infer_types() {
         for (size_t i = 0; i < fn.params.size(); i++)
             reg_type[fn.params[i].name] = sig.params[i];
+        if (!fn.params.empty() &&
+            fn.params[0].type_name.rfind("$env:", 0) == 0)
+            env_param_ = fn.params[0].name;
+        {
+            auto caps = xphage::fntype::parse_captures(fn.captures);
+            for (size_t i = 0; i < caps.size(); i++) {
+                VType ct = type_from_name(caps[i].second);
+                captures_[caps[i].first] = {(int32_t)(8 * i), ct}; // env = box+16
+                reg_type[caps[i].first] = ct;
+            }
+        }
         for (auto& [name, gi] : cg.globals) reg_type[name] = gi.type;
         for (int pass = 0; pass < 6; pass++) {
             for (auto& blk : fn.blocks) for (auto& ins : blk.instrs) infer_instr(ins);
@@ -953,6 +1003,34 @@ struct FnGen {
                 note_type(ins.dest, vt_simple(Kind::Bool)); break;
             case IROpcode::Proc: case IROpcode::Env:
                 note_type(ins.dest, vt_simple(Kind::Str)); break;
+            case IROpcode::MakeClosure: {
+                // extra = "<lifted>\n<fn type>\n<captures>"
+                size_t n1 = ins.extra.find('\n');
+                size_t n2 = n1 == std::string::npos ? n1 : ins.extra.find('\n', n1 + 1);
+                std::string ft = n1 == std::string::npos ? ""
+                    : ins.extra.substr(n1 + 1, n2 == std::string::npos
+                        ? std::string::npos : n2 - n1 - 1);
+                std::string caps = n2 == std::string::npos ? ""
+                    : ins.extra.substr(n2 + 1);
+                bool bad = false; std::string bad_ty;
+                for (auto& [cn, ct] : xphage::fntype::parse_captures(caps)) {
+                    VType vt = type_from_name(ct);
+                    if (!scalar_kind(vt.kind)) { bad = true; bad_ty = ct; break; }
+                }
+                if (bad)
+                    note_type(ins.dest, vt_unsupported(
+                        "closure capturing a value of type '" + bad_ty +
+                        "' (native closures capture scalar/str/closure values only)"));
+                else
+                    note_type(ins.dest, vt_closure(ft));
+                break;
+            }
+            case IROpcode::CallClosure: {
+                std::vector<std::string> ps; std::string r;
+                if (xphage::fntype::split_fn_type(ins.extra, ps, r))
+                    note_type(ins.dest, type_from_name(r.empty() ? "void" : r));
+                break;
+            }
             case IROpcode::Phi:
                 for (auto& o : ins.operands) {
                     VType t = operand_type(o);
@@ -1007,6 +1085,15 @@ struct FnGen {
         // materialize raw value: float -> xmm0, else rax
         if (is_reg(o)) {
             std::string n = reg_name(o);
+            auto cap_it = captures_.find(n);
+            if (cap_it != captures_.end()) {
+                if (env_param_.empty() || !slot.count(env_param_))
+                    return unsup("closure capture '" + n + "' without an environment");
+                e().load_slot(0, slot[env_param_]);       // rax = env/box ptr
+                e().load_ptr_off(0, 0, cap_it->second.first);
+                if (have.kind == Kind::Float) e().movq_xmm_rax(0);
+                return convert(have, want);
+            }
             auto git = cg.globals.find(n);
             bool is_global = git != cg.globals.end() && !slot.count(n);
             if (have.kind == Kind::Float) {
@@ -1075,6 +1162,16 @@ struct FnGen {
             }
             return unsup("conversion from " + type_desc(have) + " to float");
         }
+        if (want.kind == Kind::Closure) {
+            if (have.kind == Kind::Closure || have.kind == Kind::Int) return true;
+            return unsup("conversion from " + type_desc(have) + " to closure");
+        }
+        if (want.kind == Kind::Ptr) {
+            if (have.kind == Kind::Ptr || have.kind == Kind::Int) return true;
+            return unsup("conversion from " + type_desc(have) + " to pointer");
+        }
+        if (have.kind == Kind::Closure || have.kind == Kind::Ptr)
+            return unsup("conversion from " + type_desc(have) + " to " + type_desc(want));
         if (want.kind == Kind::Str) {
             if (have.kind == Kind::Str) return true;
             return unsup("conversion from " + type_desc(have) + " to str");
@@ -1181,6 +1278,16 @@ struct FnGen {
     // Store rax/xmm0 (already converted to t) into dest register/global.
     bool store_dest(const std::string& dest, VType t) {
         std::string n = reg_name(dest);
+        auto cap_it = captures_.find(n);
+        if (cap_it != captures_.end()) {
+            if (env_param_.empty() || !slot.count(env_param_))
+                return unsup("closure capture '" + n + "' without an environment");
+            if (t.kind == Kind::Float) e().movq_rax_xmm(0);
+            e().mov_rr(1, 0);                             // rcx = value
+            e().load_slot(0, slot[env_param_]);           // rax = env/box ptr
+            e().store_ptr_off(0, cap_it->second.first, 1);
+            return true;
+        }
         auto git = cg.globals.find(n);
         if (git != cg.globals.end() && !slot.count(n)) {
             if (t.kind == Kind::Float) e().movq_rax_xmm(0);
@@ -1214,7 +1321,7 @@ struct FnGen {
         }(), variadic_al);
     }
     bool emit_call_staged(const std::string& sym, const std::vector<VType>& arg_types,
-                          bool variadic_al) {
+                          bool variadic_al, int indirect_temp = -1) {
         static const int int_regs[] = {7, 6, 2, 1, 8, 9}; // rdi rsi rdx rcx r8 r9
         int n_int = 0, n_float = 0;
         struct Placement { bool is_float; int reg; int stack_off; };
@@ -1247,8 +1354,13 @@ struct FnGen {
             }
         }
         if (variadic_al) e().mov_imm32(0, n_float); // AL = # vector regs
-        e().externs.insert(sym);
-        e().call_sym(sym);
+        if (indirect_temp >= 0) {
+            e().load_slot(10, arg_temp(indirect_temp)); // r10 = fn ptr
+            e().call_r(10);
+        } else {
+            e().externs.insert(sym);
+            e().call_sym(sym);
+        }
         if (stack_alloc) e().add_rsp(stack_alloc);
         return true;
     }
@@ -1425,6 +1537,8 @@ struct FnGen {
                 e().bytes({0x0F, 0x0B}); // ud2
                 return true;
             }
+            case IROpcode::MakeClosure: return emit_make_closure(ins);
+            case IROpcode::CallClosure: return emit_call_closure(ins);
             case IROpcode::Spawn:
                 return unsup("construction of '" + ins.extra +
                              "' (forge/enum/tuple/collection value)");
@@ -1444,6 +1558,108 @@ struct FnGen {
             default:
                 return unsup("opcode '" + ir_opcode_name(ins.op) + "'");
         }
+    }
+
+    // Closure value: one heap box {fn ptr, env ptr, captures...}
+    // where env ptr = box+16. Copies share the box (shared-box
+    // capture semantics); captures are snapshot at creation.
+    bool emit_make_closure(const IRInstr& ins) {
+        size_t n1 = ins.extra.find('\n');
+        size_t n2 = n1 == std::string::npos ? n1 : ins.extra.find('\n', n1 + 1);
+        if (n1 == std::string::npos)
+            return unsup("closure with malformed MakeClosure metadata");
+        std::string lifted = ins.extra.substr(0, n1);
+        std::string ft = ins.extra.substr(n1 + 1,
+            n2 == std::string::npos ? std::string::npos : n2 - n1 - 1);
+        std::string caps_str = n2 == std::string::npos ? "" : ins.extra.substr(n2 + 1);
+        auto caps = xphage::fntype::parse_captures(caps_str);
+        if (caps.size() != ins.operands.size())
+            return unsup("closure capture count mismatch");
+        if (!cg.fns.count(lifted))
+            return unsup("closure body '" + lifted + "' not found");
+        for (size_t i = 0; i < caps.size(); i++) {
+            VType ct = type_from_name(caps[i].second);
+            if (!scalar_kind(ct.kind))
+                return unsup("closure capturing a value of type '" + caps[i].second +
+                             "' (native closures capture scalar/str/closure values only)");
+            if (!load_operand(ins.operands[i], ct)) return false;
+            if (ct.kind == Kind::Float) stage_xmm0((int)i);
+            else stage_rax((int)i);
+        }
+        // box = malloc(16 + 8*ncaptures)
+        e().mov_imm32(7, (int32_t)(16 + 8 * caps.size())); // rdi = size
+        e().externs.insert("malloc");
+        e().call_sym("malloc");                            // rax = box
+        stage_rax(30);
+        e().lea_sym(1, mangle(lifted));                    // rcx = fn ptr
+        e().load_slot(0, arg_temp(30));
+        e().store_ptr_off(0, 0, 1);                        // box[0] = fn
+        e().mov_rr(1, 0);
+        e().alu_imm(0, 1, 16);                             // rcx = box+16 (env)
+        e().store_ptr_off(0, 8, 1);                        // box[1] = env
+        for (size_t i = 0; i < caps.size(); i++) {
+            e().load_slot(1, arg_temp((int)i));            // rcx = capture
+            e().load_slot(0, arg_temp(30));
+            e().store_ptr_off(0, (int32_t)(16 + 8 * i), 1);
+        }
+        e().load_slot(0, arg_temp(30));                    // rax = box
+        return store_dest(ins.dest, vt_closure(ft));
+    }
+    bool emit_call_closure(const IRInstr& ins) {
+        if (ins.operands.empty()) return unsup("closure call with no callee");
+        std::vector<std::string> ps; std::string r;
+        if (!xphage::fntype::split_fn_type(ins.extra, ps, r))
+            return unsup("call through a value of non-function type '" + ins.extra + "'");
+        if (ins.operands.size() - 1 != ps.size())
+            return unsup("closure call arity mismatch");
+        std::vector<VType> arg_types;
+        arg_types.push_back(vt_simple(Kind::Ptr)); // env
+        for (auto& pt : ps) {
+            VType vt = type_from_name(pt);
+            if (!scalar_kind(vt.kind))
+                return unsup("closure parameter of type '" + pt +
+                             "' (native closures take scalar/str/closure parameters only)");
+            arg_types.push_back(vt);
+        }
+        VType rt = type_from_name(r.empty() ? "void" : r);
+        if (rt.kind != Kind::Void && !scalar_kind(rt.kind))
+            return unsup("closure returning '" + r +
+                         "' (native closures return scalar/str/closure values only)");
+        // callee box, empty guard, fn/env extraction
+        if (!load_operand(ins.operands[0], vt_closure(ins.extra))) return false;
+        stage_rax(29);                                     // box
+        e().test_rr(0, 0);
+        std::string l_ok = unique_label("clo_ok");
+        e().jcc_label(5, l_ok);                            // jne ok
+        {
+            std::string msg = e().intern_rodata(
+                "called an empty closure (it was never assigned a value)", true);
+            e().lea_sym(7, msg);
+            e().externs.insert("xprt_str_new"); e().call_sym("xprt_str_new");
+            e().mov_rr(7, 0);
+            e().externs.insert("xprt_panic"); e().call_sym("xprt_panic");
+            e().bytes({0x0F, 0x0B});
+        }
+        e().label(l_ok);
+        e().load_slot(0, arg_temp(29));
+        e().load_ptr_off(1, 0, 8);                         // rcx = env
+        e().store_slot(arg_temp(0), 1);
+        e().load_ptr_off(1, 0, 0);                         // rcx = fn ptr
+        e().store_slot(arg_temp(30), 1);
+        for (size_t i = 0; i < ps.size(); i++) {
+            VType vt = arg_types[i + 1];
+            if (!load_operand(ins.operands[i + 1], vt)) return false;
+            if (vt.kind == Kind::Float) stage_xmm0((int)i + 1);
+            else stage_rax((int)i + 1);
+        }
+        if (!emit_call_staged("", arg_types, false, 30)) return false;
+        if (!ins.dest.empty()) {
+            if (rt.kind == Kind::Int) e().extend_rax(rt.width, rt.uns);
+            if (rt.kind == Kind::Bool) e().alu_imm(4, 0, 1);
+            if (rt.kind == Kind::Void) e().mov_imm32(0, 0);
+            return store_dest(ins.dest, rt.known() ? rt : vt_int(64));
+        }
+        return true;
     }
 
     bool emit_ret(const IRInstr& ins) {
