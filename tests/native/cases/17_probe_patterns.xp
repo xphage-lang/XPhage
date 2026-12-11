@@ -1,0 +1,12 @@
+pulse main() {
+    atom x = -1
+    probe x {
+        diverge -1 -> { beam "neg" }
+        diverge _ -> { beam "other" }
+    }
+    atom c = 'a'
+    probe c {
+        diverge 'a' -> { beam "aye" }
+        diverge _ -> { beam "other" }
+    }
+}
