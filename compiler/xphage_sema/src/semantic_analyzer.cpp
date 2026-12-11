@@ -159,9 +159,12 @@ std::string stdlib_module_for(const std::string& name) {
         {"str_", "string"}, {"strx_", "string"}, {"char_", "string"},
         {"rng_", "math"}, {"stat_", "math"}, {"mathx_", "math"},
         {"hash_", "crypt"}, {"aes_", "crypt"}, {"rsa_", "crypt"},
-        {"ed25519_", "crypt"}, {"argon2_", "crypt"},
-        {"bcrypt_", "crypt"}, {"crypt_", "crypt"},
-        {"tensor_", "ai"},
+        {"ed25519_", "crypt"}, {"x25519_", "crypt"},
+        {"base64_", "crypt"}, {"base32_", "crypt"}, {"hex_", "crypt"},
+        {"crypt_", "crypt"},
+        {"tensor_", "ai"}, {"nn_", "ai"}, {"loss_", "ai"},
+        {"model_", "ai"}, {"llm_", "ai"}, {"vecdb_", "ai"},
+        {"robot_", "ai"},
     };
     for (auto& p : prefixes)
         if (name.rfind(p.first, 0) == 0) return p.second;
@@ -474,6 +477,24 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
             }
             sym.fn_sig = std::move(sig);
             symtab_.declare(sym);
+            // A signature-only pulse whose declaration lives in the
+            // ai/solver stdlib module is declared-only: record it so
+            // a call site gets XP2072 (see check_call). A user pulse
+            // with a body, or from any other file, is never recorded.
+            {
+                bool has_body = false;
+                for (auto& c : n->children)
+                    if (c && c->kind == NodeKind::Block) has_body = true;
+                const std::string& f = n->span.file;
+                auto in_mod = [&](const char* mod) {
+                    std::string pat = std::string("library/") + mod + "/";
+                    std::string patw = std::string("library\\") + mod + "\\";
+                    return f.find(pat) != std::string::npos ||
+                           f.find(patw) != std::string::npos;
+                };
+                if (!has_body && in_mod("ai")) declared_only_fns_[n->value] = "ai";
+                else if (!has_body && in_mod("solver")) declared_only_fns_[n->value] = "solver";
+            }
             break;
         }
 
@@ -1899,6 +1920,16 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
         case NodeKind::Identifier: {
             auto* sym = symtab_.lookup(expr->value);
             if (sym && sym->kind == SymbolKind::Function) {
+                if (auto dit = declared_only_fns_.find(expr->value);
+                    dit != declared_only_fns_.end()) {
+                    error("XP2072", expr->span,
+                          "`" + expr->value + "` is declared only: the `" +
+                              dit->second + "` module has no implementation yet",
+                          (uint32_t)expr->value.size(),
+                          "remove the use, or implement the operation in your "
+                          "own code / a package");
+                    return "auto";
+                }
                 // A named pulse used as a VALUE: `atom f = double_it`.
                 sym->is_used = true;
                 if (!sym->fn_sig || expr->value == "panic") {
@@ -2437,6 +2468,23 @@ bool unify_pattern(const std::string& pattern_in, const std::string& concrete_in
 
 std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string& expected) {
     check_assoc_path_call(n);
+    // Declared-only stdlib pulses (ai/solver): hard error with a
+    // clear diagnostic, never a linker error or silent stub.
+    if (n->children.size() > 0 && n->children[0] &&
+        n->children[0]->kind == NodeKind::Identifier) {
+        auto dit = declared_only_fns_.find(n->children[0]->value);
+        if (dit != declared_only_fns_.end()) {
+            error("XP2072", n->children[0]->span,
+                  "`" + n->children[0]->value + "` is declared only: the `" +
+                      dit->second + "` module has no implementation yet",
+                  (uint32_t)n->children[0]->value.size(),
+                  dit->second == "ai"
+                      ? "ai needs a model runtime (GGUF/ONNX or similar) that is not "
+                        "wired up yet; remove the call or use a package"
+                      : "solver is a long-term roadmap item (constraint-solving "
+                        "engine); remove the call or implement it in your own code");
+        }
+    }
     if (n->children.empty()) return "auto";
     auto& callee = n->children[0];
     if (!callee) {
