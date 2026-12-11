@@ -1,0 +1,2 @@
+atom f = |x: int| x * 2
+beam f(21)
