@@ -23,6 +23,129 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
+XPhage v0.1.1 builds on the first stable release (v0.1.0) with the
+release's biggest language gap closed — closures and function
+values — a new native codegen backend that needs neither LLVM nor
+a C++ compiler for the programs it supports, a real `crypt`
+module, stronger memory-safety checking, and diagnostics that
+teach. The honest limits are stated under Known gaps; nothing
+below is claimed beyond what the test suites verify.
+
+### Added
+
+- **Closures and function values.** Lambda expressions
+  (`|x: int| x * 2`, `|| -> int { ... }`) and named pulses are
+  first-class values of type `pulse(T) -> U`: they can be bound,
+  passed to and returned from pulses (including generic pulses),
+  stored in `Vec`/`Map`/forge fields/enum payloads, called
+  through index/field expressions, and used with the pipeline
+  operator. Captures are by value (a snapshot at closure
+  creation); a mutated captured `shadow` persists inside the
+  closure and is shared between copies of it, without touching
+  the outer binding — no dangling references. Identical on the
+  transpiler, XIL and LLVM backends (golden `tests/golden/closures/`).
+- **XIL native backend (`--backend=xil-native`).** XIL IR lowers
+  directly to an x86_64 ELF64 object — no LLVM, no generated
+  C++ — and links against `libxprt.a`. It covers scalars,
+  strings, control flow, calls/recursion, closures over scalar
+  captures, `probe` patterns, `char` methods, chained `str`
+  calls and the `crypt` hash surface, verified by a dedicated
+  harness (`tests/native/`, 29/29) against the transpiler as
+  independent oracle. Unsupported constructs (collections,
+  forges/enums as values, non-x86_64-Linux targets) are a hard
+  error naming the construct — never a silent fallback to
+  another backend.
+- **Real `crypt` module** (`~link "crypt"`), written in XPhage
+  over OpenSSL's EVP layer loaded at runtime by xprt — never
+  hand-rolled, no link-time OpenSSL dependency, and a loud panic
+  naming what to install when OpenSSL 3/4 is absent: SHA-256/512
+  (SHA-1/MD5 legacy-only), HMAC-SHA256, streamed file SHA-256,
+  AES-256-GCM, RSA 2048–8192 (OAEP-SHA256 encryption,
+  PSS-SHA256 signatures, PEM keys), Ed25519 sign/verify,
+  X25519 shared secret, secure random bytes/int/token
+  (rejection-sampled, no modulo bias), UUID v4/v7, and
+  hex/base64/base64url/base32 encoding. Binary values are hex
+  strings; `str` payloads truncate at NUL like `io`/`net`.
+  Verified against published hash/HMAC/encoding vectors and
+  RFC 8032 / RFC 7748 vectors on all three main backends.
+  The old stub's `argon2_*`/`bcrypt_*`/`hash_blake3` were
+  removed, not declared (see `library/README.md`).
+- **`xphage --explain XPxxxx`** (and `--explain` alone to list
+  codes): long-form, `rustc --explain`-style explanations —
+  what the error means, a minimal example, and the fix — for
+  the diagnostic codes, including the new ownership codes
+  XP3001–XP3003.
+- **Memory-safety checking, medium curve preserved.** Passing a
+  value to an `own` parameter now moves it: using it afterwards
+  is error XP3001 with a teaching help line. Borrowing the same
+  variable twice in one call with a `mut_ref`/`own` borrow is
+  XP3002; mutating through a read-only `ref` parameter (directly,
+  through a field, or through a `Vec` method) is XP3003.
+  Scalars copy and never move. Container bindings have value
+  semantics on every backend (no aliasing surprises), and
+  runtime boxes are freed deterministically rather than leaked.
+  This is a step toward Rust-level guarantees, not a claim of
+  parity: there is no lifetime/aliasing proof yet.
+- **Diagnostics coverage.** Parser and codegen failures that
+  used to surface as raw or silent errors now carry
+  `error[XPxxxx]` codes with spans, carets and help lines;
+  silent failures became hard errors (including `=>` probe arms,
+  which now work or are rejected loudly, never dropped).
+
+### Fixed
+
+- LLVM backend printed a spurious module-verify error for
+  `pulse main() -> int` despite a correct exit code; the
+  generated `main` now returns `i32` properly.
+- Bare `return` in `main` behaves identically on every backend
+  (exit 0), and statements after a bare `return` are handled
+  instead of rejected by the parser.
+- Generic `option_unwrap_or` / `result_unwrap_or` now
+  instantiate for composite types such as `Json`.
+- Stdlib math `abs` no longer collides with macOS libc++
+  `std::abs` in generated C++.
+- `char`-receiver instance methods, chained method calls on
+  call results, `str` method calls on `probe` bindings, the
+  LLVM single-expression `probe` arm whose body is a user-pulse
+  call, enum/forge `==` on LLVM, f-string `Map` keys and `Set`
+  identity now work identically across the transpiler, XIL and
+  LLVM backends.
+
+### Changed
+
+- Golden suite grown to **277 / 278 / 277 checks**
+  (transpiler / LLVM / XIL), all passing, plus the 29-check
+  xil-native harness; `make test` now runs the native harness
+  on x86_64 Linux (loudly skipped elsewhere).
+- The Docker image ships OpenSSL 3 at runtime so `crypt` and
+  TLS work in the container, and its smoke test also exercises
+  `--backend=xil-native` on amd64.
+
+### Known gaps
+
+- **xil-native is x86_64 Linux (ELF64) only** and supports a
+  subset of the language (see Added): collections, forge/enum
+  values and most of the stdlib are hard errors there today —
+  use `--backend=xil` or `--backend=llvm` for those programs.
+  ARM64 native codegen is future work.
+- **`ai` and `solver` remain declared-only stubs** (calling one
+  is a compile-time error, XP2072 for `ai`); `crypt` is the
+  module that became real in this release. Fusion UI (`.xui`)
+  remains roadmap.
+- **No concurrency, async runtime, or borrow-checker/lifetime
+  proof yet**; ownership checking covers moves and the borrow
+  rules above, not full aliasing analysis.
+- **Registry signing is not in this compiler release's
+  ecosystem yet:** the Ed25519 primitive ships in `crypt`;
+  XPM/Spore signing that builds on it follows after this
+  release (see RELEASING.md, release order), and existing
+  packages are re-signed at their next versions.
+- Password hashing (`argon2`/`bcrypt`) and BLAKE3 are not in
+  `crypt` (not in OpenSSL's EVP surface); they belong in a
+  package with a dedicated dependency.
+
 ## [0.1.0] - 2026-12-11
 
 **XPhage v0.1.0 is the first workable, stable release of the XPhage
