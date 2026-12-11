@@ -23,6 +23,8 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-11
+
 **XPhage v0.1.0 is the first workable, stable release of the XPhage
 compiler** — the first version in which the language, all three compiler
 backends, the standard library, and the ecosystem tools work together as
