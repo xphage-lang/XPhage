@@ -1,0 +1,8 @@
+impl char {
+    pulse is_upper(self) -> bool { return self >= 'A' && self <= 'Z' }
+}
+pulse main() {
+    atom c = 'A'
+    beam c.is_upper()
+    beam 'x'.is_upper()
+}
