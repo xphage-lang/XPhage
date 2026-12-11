@@ -1,0 +1,20 @@
+// Generic helpers instantiate for enum types: the fallback
+// argument is a variant construction (Color.Green), whose type
+// is the enum itself.
+~link "core"
+enum Color { Red Green }
+pulse mk() -> Option<Color> { return Option.Some(Color.Red) }
+pulse main() {
+    atom c = option_some(Color.Red)
+    atom d = option_unwrap_or(c, Color.Green)
+    probe d {
+        diverge Color.Red -> beam "red"
+        diverge Color.Green -> beam "green"
+    }
+    atom e = mk()
+    atom f = option_unwrap_or(e, Color.Green)
+    probe f {
+        diverge Color.Red -> beam "red2"
+        diverge Color.Green -> beam "green2"
+    }
+}
