@@ -284,6 +284,36 @@ void    xprt_println(const char* msg);
 void    xprt_eprint(const char* msg);
 void    xprt_eprintln(const char* msg);
 
+
+// ── CRYPT primitives (crypt stdlib module) ───────────────────
+// OpenSSL EVP loaded at runtime (libcrypto), never hand-rolled.
+// Status calls return 0 ok / kind (7 invalid input, 8 crypto
+// failure incl. OpenSSL absent); results in xprt_fs_result(),
+// second result (private key) in xprt_crypt_result2(); verify
+// calls return 1 valid / 0 invalid. Binary values are hex.
+const char* xprt_crypt_result2(void);
+int64_t xprt_crypt_hash(const char* algo, const char* data);
+int64_t xprt_crypt_hash_file(const char* path);
+int64_t xprt_crypt_hmac(const char* algo, const char* data, const char* key);
+int64_t xprt_crypt_rand_bytes(int64_t n);
+int64_t xprt_crypt_rand_int(int64_t lo, int64_t hi);
+int64_t xprt_crypt_uuid(int64_t version);
+int64_t xprt_crypt_aes_encrypt(const char* plain, const char* key_hex, const char* iv_hex);
+int64_t xprt_crypt_aes_decrypt(const char* ct_hex, const char* key_hex, const char* iv_hex);
+int64_t xprt_crypt_rsa_generate(int64_t bits);
+int64_t xprt_crypt_rsa_encrypt(const char* data, const char* public_pem);
+int64_t xprt_crypt_rsa_decrypt(const char* ct_hex, const char* private_pem);
+int64_t xprt_crypt_rsa_sign(const char* data, const char* private_pem);
+int64_t xprt_crypt_rsa_verify(const char* data, const char* sig_hex, const char* public_pem);
+int64_t xprt_crypt_ed25519_generate(void);
+int64_t xprt_crypt_ed25519_sign(const char* msg, const char* private_hex);
+int64_t xprt_crypt_ed25519_verify(const char* msg, const char* sig_hex, const char* public_hex);
+int64_t xprt_crypt_x25519_generate(void);
+int64_t xprt_crypt_x25519_shared(const char* our_private_hex, const char* their_public_hex);
+int64_t xprt_crypt_encode(const char* kind, const char* data);
+int64_t xprt_crypt_decode(const char* kind, const char* data);
+int64_t xprt_crypt_rand_token(int64_t n);
+
 // ── GC / arena (Phase 8+) ────────────────────────────────────
 void    xprt_gc_collect(void);
 
