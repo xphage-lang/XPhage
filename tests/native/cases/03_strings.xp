@@ -1,0 +1,16 @@
+pulse greet(name: str, punct: str) -> str { return "hello " + name + punct }
+pulse main() {
+    shadow s: str = greet("nahid", "!")
+    beam s
+    s += " bye"
+    beam s
+    beam f"len-check {40 + 2} {3.25} {true}"
+    beam "abc" == "abc"
+    beam "abc" != "abd"
+    beam "abc" < "abd"
+    beam "b" > "a"
+    beam "same" <= "same"
+    beam "tab\there"
+    shadow empty: str = ""
+    beam empty + "x"
+}
