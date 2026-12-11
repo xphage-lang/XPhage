@@ -744,6 +744,10 @@ private:
     // for `?`: it returns early from the enclosing pulse, so codegen must
     // know that pulse's return type (see PropagateExpr).
     std::string cur_fn_ret_xp_;
+    // True while emitting `pulse main` (whose C++ signature is forced
+    // to `int main(int, char**)` whatever XPhage declares): a bare
+    // `return` there is `return 0;`, not `return;` — see emit_return.
+    bool cur_fn_is_main_ = false;
     // Every top-level pulse's declared return type, by name. Lets a variable
     // initialised from a call (`atom xs = load(n)`) or from `load(n)?` be
     // given a type, which the Vec/Map/Set method dispatch needs: without it
@@ -913,9 +917,19 @@ private:
 
     // ── C++ reserved keyword sanitizer ────────────────────────
     // X-Phage allows names like `double`, `float`, `register` etc.
-    // Prefix them with xp_ when emitting to C++
+    // Prefix them with xp_ when emitting to C++. `abs` is not a
+    // keyword but belongs here all the same: the stdlib math pulse
+    // `abs(x: float) -> float` emitted as a global `double abs(double)`
+    // collides with macOS libc++'s `std::abs` noexcept specification
+    // (injected into the global namespace by <cstdlib>/<cmath>), so
+    // every program linking math failed to compile there. Renaming
+    // the generated symbol to `xp_abs` keeps the XPhage-level API
+    // (`abs(-2.5)`) exactly as documented. An `extern "C"` pulse
+    // named abs is NOT renamed (emit_extern and extern call sites
+    // deliberately bypass cpp_name) — that really is libc's symbol.
     static const std::unordered_set<std::string>& cpp_reserved() {
         static std::unordered_set<std::string> s = {
+            "abs",
             "alignas","alignof","and","and_eq","asm","auto","bitand","bitor",
             "bool","break","case","catch","char","char8_t","char16_t","char32_t",
             "class","compl","concept","const","consteval","constexpr","constinit",
@@ -1292,7 +1306,9 @@ private:
         // Track the enclosing pulse's return type for `?`. Saved/restored
         // because a pulse body can contain a nested pulse declaration.
         const std::string saved_ret_xp = cur_fn_ret_xp_;
+        const bool saved_is_main = cur_fn_is_main_;
         cur_fn_ret_xp_ = n.extra2;
+        cur_fn_is_main_ = is_main && !is_async;
         if (is_async) {
             s << "{\n";
             s << indent(1) << "return std::async(std::launch::async, [=]{\n";
@@ -1338,6 +1354,7 @@ private:
             s << "\n" << indent(1) << "});\n}";
         }
         cur_fn_ret_xp_ = saved_ret_xp;
+        cur_fn_is_main_ = saved_is_main;
         for (auto& sp : saved_params) {
             if (sp.second.first) var_types_[sp.first] = sp.second.second;
             else                 var_types_.erase(sp.first);
@@ -1700,9 +1717,12 @@ private:
                 // Methods are emitted here, not through emit_pulse, so the
                 // enclosing return type that `?` needs must be set here too.
                 const std::string saved_method_ret = cur_fn_ret_xp_;
+                const bool saved_method_main = cur_fn_is_main_;
                 cur_fn_ret_xp_ = method->extra2;
+                cur_fn_is_main_ = false;
                 std::string block_text = emit_block(*body);
                 cur_fn_ret_xp_ = saved_method_ret;
+                cur_fn_is_main_ = saved_method_main;
                 // The receiver is `this` for EVERY impl method, however it
                 // was written: with an explicit `self` parameter, or — as
                 // in the language book — with none.
@@ -2022,8 +2042,24 @@ private:
 
     // ── return ────────────────────────────────────────────────
     std::string emit_return(const ASTNode& n) {
-        if (n.children.empty()) return "return;";
-        return "return " + emit_expr(n.children[0]) + ";";
+        if (!n.children.empty())
+            return "return " + emit_expr(n.children[0]) + ";";
+        // Bare `return`: allowed everywhere, with one meaning on
+        // every backend. In main it exits 0 (C++ main returns int
+        // whatever XPhage declared, so a plain `return;` there was
+        // a C++ compile error); in a void pulse it is `return;`;
+        // in a value pulse it returns the type's default value
+        // (0 / 0.0 / false / "" / empty container), matching the
+        // XIL emitter's `return {};` and LLVM's null value for the
+        // return type. Spelled through a value-initialised local
+        // because neither `return T{};` nor `return T();` is valid
+        // C++ for a multi-word type (`long long`, XPhage's int).
+        if (cur_fn_is_main_) return "return 0;";
+        if (cur_fn_ret_xp_.empty() || cur_fn_ret_xp_ == "void" ||
+            cur_fn_ret_xp_ == "auto")
+            return "return;";
+        return "return []{ " + cpp_type(cur_fn_ret_xp_) +
+               " _xp_default{}; return _xp_default; }();";
     }
 
     // ── probe → if/else chain ────────────────────────────────
@@ -2524,7 +2560,13 @@ private:
                 }
                 std::ostringstream s;
                 if (callee_is_identifier) {
-                    s << callee_name;
+                    // The declaration was emitted through cpp_name
+                    // (reserved-word / `abs` renaming), so the call
+                    // must be too — this used to emit the raw name,
+                    // which for `abs` would have called libc++'s
+                    // ::abs instead of the renamed xp_abs pulse.
+                    // Extern calls keep the real symbol name.
+                    s << (is_extern_call ? callee_name : cpp_name(callee_name));
                 } else {
                     s << emit_expr(n.children[0]);
                 }
@@ -2936,11 +2978,18 @@ std::string xil_cpp_name(const std::string& name) {
     }
     // Reserved-word collisions are rare for X-Phage identifiers, but
     // guard the handful of C++ keywords that are common English
-    // words a user might plausibly pick as a variable name.
+    // words a user might plausibly pick as a variable name. `abs`
+    // is here for the same reason as in ASTTranspiler::cpp_reserved:
+    // the stdlib math pulse `abs(float)` emitted as a global
+    // `double abs(double)` collides with macOS libc++'s std::abs
+    // noexcept spec; the generated symbol becomes xp_abs while the
+    // XPhage-level call stays `abs(...)`. Extern calls bypass this
+    // (see the Call emission) and keep the real C symbol.
     static const std::unordered_map<std::string, std::string> reserved = {
         {"class","xp_class"}, {"struct","xp_struct"}, {"new","xp_new"},
         {"delete","xp_delete"}, {"template","xp_template"}, {"this","xp_this"},
         {"namespace","xp_namespace"}, {"union","xp_union"}, {"friend","xp_friend"},
+        {"abs","xp_abs"},
     };
     auto it = reserved.find(n);
     return it != reserved.end() ? it->second : n;
@@ -4460,7 +4509,16 @@ private:
 
             case IROpcode::Ret: {
                 if (ins.operands.empty() || ins.operands[0] == "void") {
-                    if (fn_.ret_type == IRType::Void) s << "    return;\n";
+                    // Bare `return`: main exits 0 (its C++ signature
+                    // is forced to int); a void pulse — IRType::Void
+                    // for `-> void`, IRType::Auto for no declared
+                    // return type, both emitted as C++ void — is a
+                    // plain `return;` (Auto used to fall into the
+                    // `return {};` arm and fail C++ compilation);
+                    // a value pulse returns the default value.
+                    if (fn_.name == "main") s << "    return 0;\n";
+                    else if (fn_.ret_type == IRType::Void ||
+                             fn_.ret_type == IRType::Auto) s << "    return;\n";
                     else s << "    return {};\n";
                 } else if (ins.operands[0] == "0" && fn_.name == "main") {
                     s << "    return 0;\n";
