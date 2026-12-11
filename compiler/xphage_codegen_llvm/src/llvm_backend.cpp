@@ -642,6 +642,10 @@ public:
             if (it != scopes[i].fns.end()) return it->second;
         }
         if (auto* f = M.getFunction(name)) return f;
+        // Renamed pulses (`abs` -> xp_abs) live under their symbol
+        // name in the module; the registry above normally finds
+        // them first, this is the fallback for a missed entry.
+        if (auto* f = M.getFunction(pulse_symbol_name(name))) return f;
         return nullptr;
     }
 
@@ -787,6 +791,19 @@ public:
 
     void def_fn(const std::string& n, Function* f) {
         scopes.back().fns[n] = f;
+    }
+
+    // The LLVM symbol name for an XPhage pulse. Only `abs` differs:
+    // the stdlib math pulse `abs(x: float) -> float` emitted as
+    // `@abs(double)` shadows libc's `abs(int)` at link time (any
+    // runtime/object code calling the C function would bind to the
+    // double version), the same collision the C++ backends rename
+    // away for macOS libc++. The def_fn registry key stays the
+    // XPhage name, so call sites resolve unchanged; an
+    // `extern "C"` pulse named abs keeps the real symbol
+    // (gen_extern does not come through here).
+    static std::string pulse_symbol_name(const std::string& name) {
+        return name == "abs" ? "xp_abs" : name;
     }
 
     // ── xprt function declarations (lazy) ─────────────────────
@@ -3078,8 +3095,19 @@ public:
             // ── return ────────────────────────────────────────
             case NodeKind::ReturnStmt: {
                 if (n.children.empty()) {
+                    // Bare `return`: allowed everywhere, one meaning
+                    // on every backend — main exits 0, a void pulse
+                    // just returns, a value pulse returns the type's
+                    // default. CreateRetVoid() unconditionally was
+                    // wrong here: main returns i32 and a pulse with
+                    // no declared return type returns i64 in this
+                    // backend (xp_type("")), so `ret void` in either
+                    // was a verifier error and the exit status was
+                    // whatever garbage the caller read.
                     emit_copy_outs();
-                    B.CreateRetVoid();
+                    Type* rt = fn->getReturnType();
+                    if (rt->isVoidTy()) B.CreateRetVoid();
+                    else B.CreateRet(Constant::getNullValue(rt));
                 } else {
                     Value* v = gen_expr(*n.children[0]);
                     Type*  rt = fn->getReturnType();
@@ -3097,14 +3125,38 @@ public:
                     if (rt->isStructTy() && v->getType()->isPointerTy()) {
                         v = B.CreateLoad(rt, v);
                     } else if (v->getType() != rt) {
-                        if (rt->isDoubleTy() && v->getType()->isIntegerTy())
+                        // Width conversions between numeric types.
+                        // The case that matters most: `pulse main()
+                        // -> int { return 7 }` — main's LLVM type is
+                        // i32 (the C entry point) while an XPhage
+                        // int expression is i64, so this emitted
+                        // `ret i64 7` in an i32 function: a verifier
+                        // error printed on every run, with the exit
+                        // code correct only by ABI accident. The
+                        // same applies to `-> i32`/`-> char` pulses
+                        // returning an int expression, `-> float`
+                        // returning an f32, and so on.
+                        Type* vt = v->getType();
+                        if (rt->isFloatingPointTy() && vt->isIntegerTy())
                             v = B.CreateSIToFP(v, rt);
-                        else if (rt->isIntegerTy(64) && v->getType()->isDoubleTy())
+                        else if (rt->isIntegerTy() && vt->isFloatingPointTy())
                             v = B.CreateFPToSI(v, rt);
-                        else if (rt->isIntegerTy(64) && v->getType()->isIntegerTy(1))
+                        else if (rt->isIntegerTy(1) && vt->isIntegerTy())
+                            v = B.CreateICmpNE(v, ConstantInt::get(vt, 0));
+                        else if (rt->isIntegerTy() && vt->isIntegerTy(1))
                             v = B.CreateZExt(v, rt);
-                        else if (rt->isIntegerTy(1) && v->getType()->isIntegerTy(64))
-                            v = B.CreateICmpNE(v, B.getInt64(0));
+                        else if (rt->isIntegerTy() && vt->isIntegerTy()) {
+                            unsigned rw = rt->getIntegerBitWidth();
+                            unsigned vw = vt->getIntegerBitWidth();
+                            v = (vw > rw) ? B.CreateTrunc(v, rt)
+                                          : B.CreateSExt(v, rt);
+                        } else if (rt->isFloatingPointTy() &&
+                                   vt->isFloatingPointTy()) {
+                            v = (vt->getPrimitiveSizeInBits() >
+                                 rt->getPrimitiveSizeInBits())
+                                    ? B.CreateFPTrunc(v, rt)
+                                    : B.CreateFPExt(v, rt);
+                        }
                     }
                     emit_copy_outs();
                     B.CreateRet(v);
@@ -3734,10 +3786,14 @@ public:
         // already has a body is a genuine duplicate and must stay
         // distinct rather than be silently merged.
         Function* fn = nullptr;
-        if (Function* existing = M.getFunction(name)) {
+        const std::string symbol = pulse_symbol_name(name);
+        if (Function* existing = M.getFunction(symbol)) {
             if (existing->empty() && existing->getFunctionType() == ft) fn = existing;
         }
-        if (!fn) fn = Function::Create(ft, Function::ExternalLinkage, name, M);
+        if (!fn) fn = Function::Create(ft, Function::ExternalLinkage, symbol, M);
+        // Keyed by both names: Pass 2 records the XPhage name, and
+        // one lookup goes through the Function's own (symbol) name.
+        fn_ret_src_[name] = ret_tn;
         fn_ret_src_[fn->getName().str()] = ret_tn;
 
         // Name params
@@ -3840,15 +3896,15 @@ public:
         gen_block(*body, fn);
         pop_scope();
 
-        // Add implicit return if block didn't terminate
+        // Add implicit return if block didn't terminate. The null
+        // value covers every return type (i32 main, i64 void pulse,
+        // struct/ptr alike); the old per-type chain fell through to
+        // CreateRetVoid() for struct/pointer returns, which is a
+        // verifier error in a function returning a value.
         if (!xp_has_terminator(B.GetInsertBlock())) {
             emit_copy_outs();
-            if (ret == B.getVoidTy())   B.CreateRetVoid();
-            else if (ret == B.getInt32Ty()) B.CreateRet(B.getInt32(0));
-            else if (ret == B.getInt64Ty()) B.CreateRet(B.getInt64(0));
-            else if (ret == B.getDoubleTy())B.CreateRet(ConstantFP::get(ret,0.0));
-            else if (ret == B.getInt1Ty())  B.CreateRet(B.getInt1(0));
-            else B.CreateRetVoid();
+            if (ret->isVoidTy()) B.CreateRetVoid();
+            else B.CreateRet(Constant::getNullValue(ret));
         }
 
         // Verify
@@ -4036,7 +4092,12 @@ public:
                 // the body lands on a renamed duplicate.
                 if (is_main) param_types = {B.getInt32Ty(), opaque_ptr()};
                 FunctionType* ft = FunctionType::get(ret, param_types, false);
-                Function* fn = Function::Create(ft, Function::ExternalLinkage, nm, M);
+                // Symbol name may differ from the XPhage name (`abs`
+                // -> xp_abs, see pulse_symbol_name); gen_pulse must
+                // build the identical symbol or its reuse check
+                // fails. The registry key stays the XPhage name.
+                Function* fn = Function::Create(ft, Function::ExternalLinkage,
+                                                pulse_symbol_name(nm), M);
                 def_fn(nm, fn);
                 // Record the declared return type NOW, not only when the
                 // body is generated (gen_pulse): a caller generated
