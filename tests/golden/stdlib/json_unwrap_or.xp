@@ -1,0 +1,18 @@
+// Generic unwrap with a Json fallback: option_unwrap_or /
+// result_unwrap_or must instantiate for T = Json (an enum type),
+// with the fallback written as a variant construction
+// (Json.Null / Json.Num(...)). This used to fail on all three
+// backends because the fallback argument's type was not inferred.
+~link "json"
+~link "core"
+pulse main() {
+    atom missing = json_get(Json.Null, "x")
+    beam json_stringify(option_unwrap_or(missing, Json.Null))
+    atom parsed = json_parse("{\"x\": 42}")
+    atom doc = result_unwrap_or(parsed, Json.Null)
+    beam json_stringify(doc)
+    atom found = json_get(doc, "x")
+    beam json_stringify(option_unwrap_or(found, Json.Num(9.0)))
+    atom bad = json_parse("not json")
+    beam json_stringify(result_unwrap_or(bad, Json.Num(9.0)))
+}
