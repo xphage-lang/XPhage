@@ -1,0 +1,8 @@
+pulse main() -> int {
+    shadow base: u8 = 200
+    atom f: pulse(u8) -> u8 = |x| x + base
+    beam f(10)
+    atom g: pulse(i32) -> i32 = |x| x * 2
+    beam g(21)
+    return 0
+}
