@@ -1,0 +1,23 @@
+// f-string as a Map key (transpiler emitted m[[&]{...}()],
+// which C++ parses as an attribute) and Set identity/dedup.
+forge P { x: int = 0 }
+pulse main() {
+    shadow m: Map<str, int> = spawn Map<str, int> { }
+    atom k = "key"
+    m.set(f"{k}1", 42)
+    beam m.get("key1")
+    beam m.has(f"{k}1")
+    beam m.len()
+    shadow s: Set<str> = spawn Set<str> { }
+    s.add("a")
+    s.add("a")
+    s.add("b")
+    beam s.len()
+    beam s.has("a")
+    shadow sp: Set<P> = spawn Set<P> { }
+    sp.add(spawn P { x: 1 })
+    sp.add(spawn P { x: 1 })
+    sp.add(spawn P { x: 2 })
+    beam sp.len()
+    beam sp.has(spawn P { x: 1 })
+}
