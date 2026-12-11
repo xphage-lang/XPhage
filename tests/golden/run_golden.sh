@@ -650,8 +650,48 @@ check_eq_only "llvm" "top-level const under an explicit main (LLVM global init; 
 10
 2.5"
 
+section "Closures / function values (Stage 4: pulse(...) -> ... types, snapshot captures, shared-box mutation)"
+check_eq "closures: bind/call, counter shared box, pass/return, annotated untyped params" "$(run "$DIR/closures/closures_basic.xp")" "42
+1
+2
+3
+0
+20
+42
+101"
+check_file "closures: capture snapshot, Vec/forge/Map/enum storage, map/filter, generic higher-order, self capture" "$DIR/closures/closures_big.xp" "$DIR/closures/closures_big.expected"
+check_eq "closures: tuple element + destructure + element assignment" "$(run "$DIR/closures/closures_tuple.xp")" "42
+40
+41
+30"
+check_eq "closures: realm pulse and assoc function as values" "$(run "$DIR/closures/closures_realm_assoc.xp")" "42
+101"
+check_eq "closures: forge field default capturing a global" "$(run "$DIR/closures/closures_field_default.xp")" "42
+1"
+check_eq "closures: sized numeric parameter/capture/return" "$(run "$DIR/closures/closures_sized.xp")" "210
+42"
+check_eq "closures: top-level closure with implicit main" "$(run "$DIR/closures/closures_toplevel.xp")" "42"
+check_eq "closures: local closure shadows pulse; method wins over closure field" "$(run "$DIR/closures/closures_shadow_method.xp")" "40
+42"
+check_eq "for x in Vec snapshot: mutating original during iteration" "$(run "$DIR/closures/for_vec_snapshot.xp")" "3
+4"
+check_eq "closures: empty closure call stdout stops" "$(run_stdout "$DIR/closures/closures_empty.xp")" "1"
+check_eq "closures: empty closure call panic message" "$(run_stderr "$DIR/closures/closures_empty.xp")" "panic: called an empty closure (it was never assigned a value)"
+check_eq "closures: wrong arity is XP2004" "$(err_code "$DIR/closures/err_arity.xp")" "XP2004"
+check_eq "closures: wrong argument type is XP2065" "$(err_code "$DIR/closures/err_arg_type.xp")" "XP2065"
+check_eq "closures: wrong signature is XP2065" "$(err_code "$DIR/closures/err_signature.xp")" "XP2065"
+check_eq "closures: untyped parameter is XP2060" "$(err_code "$DIR/closures/err_untyped.xp")" "XP2060"
+check_eq "closures: calling a non-function is XP2003" "$(err_code "$DIR/closures/err_not_callable.xp")" "XP2003"
+check_eq "closures: Map key is XP2064" "$(err_code "$DIR/closures/err_map_key.xp")" "XP2064"
+check_eq "closures: beam closure is XP2067" "$(err_code "$DIR/closures/err_beam.xp")" "XP2067"
+check_eq "closures: self-capture is XP2066" "$(err_code "$DIR/closures/err_self_capture.xp")" "XP2066"
+check_eq "closures: top-level closure with explicit main is XP2061" "$(err_code "$DIR/closures/err_toplevel_main.xp")" "XP2061"
+check_eq "closures: flux closure is XP2063" "$(err_code "$DIR/closures/err_flux_closure.xp")" "XP2063"
+check_eq "closures: generic pulse as value is XP2068" "$(err_code "$DIR/closures/err_generic_value.xp")" "XP2068"
+
 echo "══════════════════════════════════════════════"
 printf "  ${G}PASS${X}: %-3d   ${R}FAIL${X}: %-3d   Total: %d\n" "$PASS" "$FAIL" "$((PASS+FAIL))"
+
 echo "══════════════════════════════════════════════"
 if [ "$FAIL" -eq 0 ]; then
     echo -e "  ${G}ALL GOLDEN TESTS PASSED ✓${X}"
