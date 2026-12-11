@@ -12,21 +12,21 @@
 
 ## What is XPhage?
 
-**XPhage** is a compiled, statically-typed, multi-paradigm programming language with **three backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), and a native **LLVM** backend. The same program produces the same observable behaviour on all three; the golden test suite enforces it on every change.
+**XPhage** is a compiled, statically-typed, multi-paradigm programming language with **backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), XIL's own native codegen (`--backend=xil-native`, x86_64 Linux, no LLVM or C++ compiler for supported programs), and a native **LLVM** backend. The same program produces the same observable behaviour on each; the golden test suite enforces it on every change.
 
-v0.1.0 is the **first real stable release** — the first stable, workable compiler release, with its limitations stated openly below. It ships the verified core of the vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
+v0.1.1 is the current release, building on v0.1.0, the **first real stable release**. It adds closures and function values, the XIL native backend, a real `crypt` module (hashing, AES-256-GCM, RSA, Ed25519/X25519 via OpenSSL), stronger memory-safety checking, and `xphage --explain XPxxxx` diagnostics — with its limitations stated openly below. It ships the verified core of the vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
 
 > Version numbers before v0.1.0 (the old v3.x images included) were internal stub milestones, never shipped releases. This image replaces them.
 
-This image contains the full compiler — all three backends in one binary — plus the standard library source and the runtime, on Ubuntu 24.04. Nothing else to install: the C++ toolchain programs link with is already inside.
+This image contains the full compiler — all backends in one binary — plus the standard library source and the runtime, on Ubuntu 24.04. Nothing else to install: the C++ toolchain programs link with is already inside.
 
 ---
 
 ## Quick start
 
 ```bash
-docker pull aeoncorex/xphage:0.1.0
-docker run --rm aeoncorex/xphage:0.1.0 --version
+docker pull aeoncorex/xphage:0.1.1
+docker run --rm aeoncorex/xphage:0.1.1 --version
 ```
 
 Write a program:
@@ -41,27 +41,28 @@ pulse main() {
 Compile and run it in the container, with your current directory mounted at `/workspace`:
 
 ```bash
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.0 /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.1 /workspace/main.xp
 ```
 
 Choose a backend — same program, same behaviour:
 
 ```bash
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.0 --backend=transpiler /workspace/main.xp
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.0 --backend=llvm /workspace/main.xp
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.0 --backend=xil /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.1 --backend=transpiler /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.1 --backend=llvm /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.1 --backend=xil /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.1 --backend=xil-native /workspace/main.xp  # amd64 image only
 ```
 
 Build a native binary inside the container:
 
 ```bash
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.0 build /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.1 build /workspace/main.xp
 ```
 
 Or open the REPL:
 
 ```bash
-docker run --rm -it aeoncorex/xphage:0.1.0 repl
+docker run --rm -it aeoncorex/xphage:0.1.1 repl
 ```
 
 The container runs as a non-root user (`xphage`) with `/workspace` as the working directory and mount point for your code.
@@ -122,7 +123,7 @@ Every language forces you to choose. XPhage refuses.
 | AI/ML built-in | Python + C++ bindings | 🔜 `ai` module — declared, roadmap |
 | Reactive state | Redux + MobX + hooks chaos | ✅ `flux` + `emit`/`absorb` — one keyword |
 
-The design goal is a **medium learning curve** with **Rust-level performance and memory safety** as the long-term bar — ownership without the pain, and compiler diagnostics that teach rather than block. v0.1.0 is the honest first step on that road, not the destination.
+The design goal is a **medium learning curve** with **Rust-level performance and memory safety** as the long-term bar — ownership without the pain, and compiler diagnostics that teach rather than block. v0.1.1 is an honest step on that road, not the destination.
 
 ---
 
@@ -130,10 +131,11 @@ The design goal is a **medium learning curve** with **Rust-level performance and
 
 | Tag | Architectures | Meaning |
 |-----|---------------|---------|
+| `0.1.1` | `linux/amd64`, `linux/arm64` | The v0.1.1 release, pinned |
 | `0.1.0` | `linux/amd64`, `linux/arm64` | The v0.1.0 release, pinned |
 | `latest` | `linux/amd64`, `linux/arm64` | The newest stable release |
 
-Pin the version tag in your own Dockerfiles (`aeoncorex/xphage:0.1.0`) so a future release never changes your build underneath you. Every image is smoke-tested before it is pushed: the workflow runs the built image, checks `--version`, and compiles-and-runs a program — nothing is published unless that passes. Images carry provenance and SBOM attestations.
+Pin the version tag in your own Dockerfiles (`aeoncorex/xphage:0.1.1`) so a future release never changes your build underneath you. Every image is smoke-tested before it is pushed: the workflow runs the built image, checks `--version`, and compiles-and-runs a program — nothing is published unless that passes. Images carry provenance and SBOM attestations.
 
 Native archives for Linux, macOS, and Windows (x86_64 and ARM64, six platforms) are on [GitHub Releases](https://github.com/xphage-lang/XPhage/releases) if you would rather install the compiler directly.
 
@@ -141,11 +143,11 @@ Native archives for Linux, macOS, and Windows (x86_64 and ARM64, six platforms) 
 
 ## Ecosystem
 
-Every tool below is at v0.1.0, in its own repository under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
+The compiler in this image is v0.1.1; the ecosystem tools are in their own repositories under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
 
 | Tool | Description |
 |------|-------------|
-| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler, three backends (transpiler / XIL / LLVM), standard library — this image |
+| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler v0.1.1, backends (transpiler / XIL / XIL native / LLVM), standard library — this image |
 | [`xpm`](https://github.com/xphage-lang/XPM) | Package manager — written in XPhage |
 | [`Spore`](https://xphage-lang.github.io/Spore) | Package registry — decentralised, git-based index; every entry pinned by commit and SHA-256, maintainer-approved |
 | [`xforge`](https://github.com/xphage-lang/xforge) | Toolchain installer + version manager — written in XPhage |
@@ -155,12 +157,13 @@ Every tool below is at v0.1.0, in its own repository under the [xphage-lang](htt
 
 ## Honest limitations
 
-v0.1.0 is presented as the first stable, workable compiler release — not as full production-ready. Stated plainly:
+v0.1.1 is a stable, workable compiler release — not claimed as full production-ready. Stated plainly:
 
-- **No closures or function values yet**, so no callbacks or higher-order helpers (`map`/`filter`); no concurrency/async runtime.
-- **`crypt`, `ai`, and `solver` are declared-only** roadmap modules, not implementations. TLS/HTTPS networking is real (via OpenSSL, verification on by default), but there is no XPhage-native cryptography yet.
+- **No concurrency/async runtime yet.** Closures and function values are in (v0.1.1), so callbacks and higher-order helpers work.
+- **`ai` and `solver` are declared-only** roadmap modules, not implementations. `crypt` is real in v0.1.1 (OpenSSL EVP, loaded at runtime; the image ships OpenSSL 3), as is TLS/HTTPS networking (verification on by default). Password hashing (argon2/bcrypt) and BLAKE3 are not in `crypt`.
+- **The XIL native backend is x86_64 Linux only** and supports a subset of the language; unsupported constructs are a hard error naming the construct, never a silent fallback. On the arm64 image use the transpiler, XIL or LLVM backend.
 - **Fusion UI is roadmap** — the `.xui` layer exists in the compiler, the GPU UI framework does not yet.
-- **Ownership is not yet Rust-level** — `own`/`ref`/`mut_ref` with value semantics and bounds panics today; no borrow checker or lifetime proof yet. Diagnostics are Rust-style in format, with coverage still being completed.
+- **Ownership is not yet Rust-level** — `own`/`ref`/`mut_ref` with value semantics, bounds panics, and (v0.1.1) use-after-move / double-mutable-borrow / mutate-through-`ref` errors; no lifetime or aliasing proof yet. Diagnostics carry stable codes with `xphage --explain XPxxxx` long-form help.
 - **Programs link with the system C++ compiler** — inside this image that is already handled for you; outside it, `g++`/`clang++` is a prerequisite, the same position Rust is in with the system linker.
 
 | Use Case | Status |
