@@ -1,0 +1,17 @@
+realm Mathx {
+    pulse triple(x: int) -> int { return x * 3 }
+}
+forge Counter {
+    n: int
+}
+impl Counter {
+    pulse make(x: int) -> int { return x + 100 }
+    pulse get(self) -> int { return self.n }
+}
+pulse main() -> int {
+    atom f = Mathx::triple
+    beam f(14)
+    atom g = Counter::make
+    beam g(1)
+    return 0
+}
