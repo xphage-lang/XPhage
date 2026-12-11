@@ -1,0 +1,11 @@
+pulse main() -> int {
+    atom pair = (|x: int| x + 1, 40)
+    beam pair.0(41)
+    beam pair.1
+    atom (f, n) = pair
+    beam f(n)
+    shadow t = (|x: int| x * 2, 3)
+    t.0 = |x: int| x * 10
+    beam t.0(t.1)
+    return 0
+}
