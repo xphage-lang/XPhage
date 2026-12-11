@@ -49,6 +49,7 @@ include_directories(
     ${CMAKE_SOURCE_DIR}/compiler/xphage_generics/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_transpiler/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_llvm/include
+    ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_xil_native/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_interface/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_linker/include
 )
@@ -119,6 +120,12 @@ add_library(xphage_codegen_transpiler STATIC
 target_include_directories(xphage_codegen_transpiler PUBLIC
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_transpiler/include)
+
+add_library(xphage_codegen_xil_native STATIC
+    compiler/xphage_codegen_xil_native/src/xil_native.cpp)
+target_include_directories(xphage_codegen_xil_native PUBLIC
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_xil_native/include)
 
 add_library(xphage_linker STATIC
     compiler/xphage_linker/src/linker.cpp)
@@ -303,11 +310,12 @@ target_include_directories(xphage_interface PUBLIC
     ${CMAKE_SOURCE_DIR}/compiler/xphage_middle/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_transpiler/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_llvm/include
+    ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_xil_native/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_linker/include)
 target_link_libraries(xphage_interface PRIVATE
     xphage_ast xphage_lexer xphage_parse xphage_middle
     xphage_sema xphage_generics
-    xphage_codegen_transpiler xphage_codegen_llvm
+    xphage_codegen_transpiler xphage_codegen_llvm xphage_codegen_xil_native
     xphage_runtime xphage_linker xprt ${PLATFORM_LIBS})
 
 # ── Main binary ───────────────────────────────────────────────
