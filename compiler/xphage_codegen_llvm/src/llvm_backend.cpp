@@ -6,6 +6,7 @@
 // ============================================================
 #include "../include/codegen_llvm.hpp"
 #include "xphage/ast.hpp"
+#include "xphage/fn_type.hpp"
 #include "../../xphage_lexer/include/lexer.hpp"
 #include "../../xphage_parse/include/parser.hpp"
 
@@ -145,6 +146,14 @@ public:
     // variable initialised from a call needs this to learn it holds a
     // Vec<str> (its element type decides how `.get(i)` is read back).
     std::unordered_map<std::string, std::string> fn_ret_src_;
+    // Function name -> declared parameter SOURCE types, aligned with the
+    // LLVM parameter list (a method's self is an empty first entry).
+    std::unordered_map<std::string, std::vector<std::string>> fn_param_src_;
+    // Closures (Stage 4): a closure value is the fat pointer {fn, env};
+    // lifted lambda bodies are __xp_closure_N(env, params...), and a named
+    // pulse used as a value gets a cached env-ignoring wrapper.
+    unsigned closure_counter_ = 0;
+    std::unordered_map<std::string, Function*> pulse_value_wrappers_;
     // Per-type deep-clone functions emitted on demand by clone_fn_for
     // (see the composite element storage section): source type string
     // -> the __xpclone_* Function that produces an independent copy.
@@ -280,9 +289,11 @@ public:
                       const std::vector<std::string>& ptypes,
                       bool self_first = false) {
         std::vector<Type*> v;
-        if (self_first) v.push_back(nullptr);
-        for (auto& t : ptypes) v.push_back(byref_forge_struct(t));
+        std::vector<std::string> srcs;
+        if (self_first) { v.push_back(nullptr); srcs.push_back(""); }
+        for (auto& t : ptypes) { v.push_back(byref_forge_struct(t)); srcs.push_back(t); }
         fn_byref_params_[fname] = std::move(v);
+        fn_param_src_[fname] = std::move(srcs);
     }
     Type* byref_struct_at(Function* fn, size_t idx) {
         if (!fn) return nullptr;
@@ -356,7 +367,24 @@ public:
         }
         if (n.kind == NodeKind::MemberExpr && !n.children.empty() && n.children[0]) {
             Place base = gen_place(*n.children[0]);
-            if (!base.addr || base.forge.empty()) return p;
+            if (!base.addr) return p;
+            // Tuple element place: point.0 / point.1 (the base's source
+            // type is the tuple type; its LLVM type is the literal struct).
+            if (!n.value.empty() && std::isdigit((unsigned char)n.value[0])) {
+                std::string bsrc = static_src_of(*n.children[0]);
+                auto elems = tuple_elem_types(bsrc);
+                if (!elems.empty() && base.ty && base.ty->isStructTy()) {
+                    unsigned idx = (unsigned)std::stoul(n.value);
+                    if (idx < elems.size() && idx < base.ty->getStructNumElements()) {
+                        p.addr = B.CreateStructGEP(base.ty, base.addr, idx);
+                        p.ty = base.ty->getStructElementType(idx);
+                        p.forge = forge_name_of(p.ty);
+                        return p;
+                    }
+                }
+                return p;
+            }
+            if (base.forge.empty()) return p;
             auto fit = forge_fields.find(base.forge);
             auto tit = forge_types.find(base.forge);
             if (fit == forge_fields.end() || tit == forge_types.end()) return p;
@@ -375,22 +403,43 @@ public:
     // any IR — for type inference at a declaration (`atom c = b.rebox(9)`),
     // where the result's type must be known before the initializer is
     // generated. Handles variables, `self`, and field chains.
+    // ── Closure / tuple type-string helpers ───────────────────
+    static bool is_fn_src(const std::string& t) {
+        return xphage::fntype::is_fn_type(t);
+    }
+    static bool is_tuple_src(const std::string& t) {
+        std::string b = xphage::fntype::strip_qualifiers(t);
+        return b.size() >= 2 && b.front() == '(' && b.back() == ')' &&
+               !xphage::fntype::split_top_level(b.substr(1, b.size() - 2)).empty();
+    }
+    static std::vector<std::string> tuple_elem_types(const std::string& t) {
+        std::string b = xphage::fntype::strip_qualifiers(t);
+        if (b.size() < 2 || b.front() != '(' || b.back() != ')') return {};
+        return xphage::fntype::split_top_level(b.substr(1, b.size() - 2));
+    }
+    // Source types worth remembering in var_src: anything whose LLVM
+    // type erases information a later use needs.
+    bool needs_src(const std::string& t) {
+        return is_container_src(t) || is_fn_src(t) || is_tuple_src(t) ||
+               forge_types.count(base_type_name(t)) ||
+               forge_field_types.count(base_type_name(t)) ||
+               enum_types.count(base_type_name(t)) ||
+               enum_decls.count(base_type_name(t));
+    }
+    Type* closure_ty() {
+        return StructType::get(ctx, {opaque_ptr(), opaque_ptr()});
+    }
+    bool is_closure_ty(Type* t) { return t == closure_ty(); }
+
     std::string static_forge_of(const ASTNode& e) {
+        std::string src = static_src_of(e);
+        std::string bt = base_type_name(src);
+        if (forge_types.count(bt) || forge_field_types.count(bt)) return bt;
         if (e.kind == NodeKind::Identifier) {
             auto sit = self_forge_.find(e.value);
             if (sit != self_forge_.end()) return sit->second;
             if (!lookup(e.value)) return "";
             return forge_name_of(lookup_type(e.value));
-        }
-        if (e.kind == NodeKind::MemberExpr && !e.children.empty() && e.children[0]) {
-            std::string base = static_forge_of(*e.children[0]);
-            if (base.empty()) return "";
-            auto fit = forge_fields.find(base);
-            auto tit = forge_types.find(base);
-            if (fit == forge_fields.end() || tit == forge_types.end()) return "";
-            for (size_t i = 0; i < fit->second.size(); i++)
-                if (fit->second[i] == e.value)
-                    return forge_name_of(tit->second->getElementType(i));
         }
         return "";
     }
@@ -402,17 +451,136 @@ public:
     // method calls whose receiver is a field place rather than a plain
     // variable, and to type their results.
     std::string static_src_of(const ASTNode& e) {
-        if (e.kind == NodeKind::Identifier) return lookup_src(e.value);
-        if (e.kind == NodeKind::MemberExpr && !e.children.empty() && e.children[0]) {
-            std::string base = static_forge_of(*e.children[0]);
-            if (base.empty()) return "";
-            auto fit = forge_fields.find(base);
-            auto tit = forge_field_types.find(base);
-            if (fit == forge_fields.end() || tit == forge_field_types.end()) return "";
-            for (size_t i = 0; i < fit->second.size(); i++)
-                if (fit->second[i] == e.value) return tit->second[i];
+        auto attr = [&](const char* k) -> std::string {
+            auto it = e.attrs.find(k);
+            return it == e.attrs.end() ? std::string() : it->second;
+        };
+        switch (e.kind) {
+            case NodeKind::Identifier: {
+                std::string pv = attr("pulse_value");
+                if (!pv.empty()) return pv;
+                auto sit = self_forge_.find(e.value);
+                if (sit != self_forge_.end()) return sit->second;
+                return lookup_src(e.value);
+            }
+            case NodeKind::PathExpr: {
+                std::string pv = attr("pulse_value");
+                if (!pv.empty()) return pv;
+                return "";
+            }
+            case NodeKind::LambdaExpr: return attr("fn_type");
+            case NodeKind::StringLit:
+            case NodeKind::FStringLit: return "str";
+            case NodeKind::BoolLit: return "bool";
+            case NodeKind::FloatLit: return attr("ty").empty() ? "float" : attr("ty");
+            case NodeKind::IntLit: return attr("ty").empty() ? "int" : attr("ty");
+            case NodeKind::CharLit: return "char";
+            case NodeKind::SpawnExpr: return e.value;
+            case NodeKind::CastExpr: return e.extra;
+            case NodeKind::PropagateExpr: return propagate_ok_type(e);
+            case NodeKind::AwaitExpr:
+                return e.children.empty() || !e.children[0] ? "" : static_src_of(*e.children[0]);
+            case NodeKind::AssignExpr:
+                return e.children.empty() || !e.children[0] ? "" : static_src_of(*e.children[0]);
+            case NodeKind::TupleExpr: {
+                std::string out = "(";
+                for (size_t i = 0; i < e.children.size(); i++) {
+                    if (i) out += ", ";
+                    std::string cs = e.children[i] ? static_src_of(*e.children[i]) : "";
+                    if (cs.empty()) return "";
+                    out += cs;
+                }
+                out += ")";
+                return out;
+            }
+            case NodeKind::MemberExpr: {
+                if (e.children.empty() || !e.children[0]) return "";
+                // Enum variant value: Handler.None
+                if (e.children[0]->kind == NodeKind::Identifier &&
+                    enum_types.count(e.children[0]->value) && !lookup(e.children[0]->value))
+                    return e.children[0]->value;
+                std::string bsrc = static_src_of(*e.children[0]);
+                if (!e.value.empty() && std::isdigit((unsigned char)e.value[0])) {
+                    auto elems = tuple_elem_types(bsrc);
+                    unsigned idx = (unsigned)std::stoul(e.value);
+                    return idx < elems.size() ? elems[idx] : "";
+                }
+                std::string base = base_type_name(bsrc);
+                auto fit = forge_fields.find(base);
+                auto tit = forge_field_types.find(base);
+                if (fit == forge_fields.end() || tit == forge_field_types.end()) return "";
+                for (size_t i = 0; i < fit->second.size() && i < tit->second.size(); i++)
+                    if (fit->second[i] == e.value) return tit->second[i];
+                return "";
+            }
+            case NodeKind::IndexExpr: {
+                if (e.children.size() != 2 || !e.children[0]) return "";
+                return vec_elem_type(static_src_of(*e.children[0]));
+            }
+            case NodeKind::PipelineExpr: {
+                if (e.children.size() < 2 || !e.children[1]) return "";
+                const ASTNode& t = *e.children[1];
+                std::string tsrc = static_src_of(t);
+                std::vector<std::string> ps; std::string r;
+                if (xphage::fntype::split_fn_type(tsrc, ps, r)) return r;
+                if (t.kind == NodeKind::Identifier || t.kind == NodeKind::PathExpr) {
+                    auto it = fn_ret_src_.find(t.value);
+                    if (it != fn_ret_src_.end()) return it->second;
+                    auto uit = use_aliases.find(t.value);
+                    if (uit != use_aliases.end()) {
+                        it = fn_ret_src_.find(uit->second);
+                        if (it != fn_ret_src_.end()) return it->second;
+                    }
+                    if (Function* f = lookup_fn(t.value)) {
+                        it = fn_ret_src_.find(f->getName().str());
+                        if (it != fn_ret_src_.end()) return it->second;
+                    }
+                }
+                return "";
+            }
+            case NodeKind::CallExpr: {
+                if (e.children.empty() || !e.children[0]) return "";
+                const ASTNode& c = *e.children[0];
+                if (c.kind == NodeKind::MemberExpr && !c.children.empty() && c.children[0] &&
+                    c.children[0]->kind == NodeKind::Identifier &&
+                    enum_types.count(c.children[0]->value) && !lookup(c.children[0]->value))
+                    return c.children[0]->value;
+                {
+                    std::vector<std::string> ps; std::string r;
+                    if (xphage::fntype::split_fn_type(static_src_of(c), ps, r)) return r;
+                }
+                if (c.kind == NodeKind::MemberExpr && !c.children.empty() && c.children[0]) {
+                    std::string rsrc = static_src_of(*c.children[0]);
+                    if (is_container_src(rsrc)) {
+                        std::string cr = coll_method_result_src(rsrc, c.value);
+                        if (!cr.empty()) return cr;
+                        if (c.value == "len" || c.value == "size" || c.value == "remove") return "int";
+                        if (c.value == "has" || c.value == "is_empty" || c.value == "add") return "bool";
+                        return "";
+                    }
+                    if (Function* mf = method_callee_of(e)) {
+                        auto it = fn_ret_src_.find(mf->getName().str());
+                        if (it != fn_ret_src_.end()) return it->second;
+                    }
+                    return "";
+                }
+                if (c.kind == NodeKind::Identifier || c.kind == NodeKind::PathExpr) {
+                    auto it = fn_ret_src_.find(c.value);
+                    if (it != fn_ret_src_.end()) return it->second;
+                    auto uit = use_aliases.find(c.value);
+                    if (uit != use_aliases.end()) {
+                        it = fn_ret_src_.find(uit->second);
+                        if (it != fn_ret_src_.end()) return it->second;
+                    }
+                    if (Function* f = lookup_fn(c.value)) {
+                        it = fn_ret_src_.find(f->getName().str());
+                        if (it != fn_ret_src_.end()) return it->second;
+                    }
+                }
+                return "";
+            }
+            default: return "";
         }
-        return "";
     }
 
     // The LLVM type an expression evaluates to, derived WITHOUT emitting IR
@@ -423,20 +591,58 @@ public:
     // `p.name`, `obj.len()` — silently got an integer slot and the first
     // use of it was ill-typed IR (or, worse, a wrong value).
     Type* static_type_of(const ASTNode& e) {
+        {
+            std::string src = static_src_of(e);
+            if (is_fn_src(src) || is_tuple_src(src)) return xp_type(src);
+            if (e.kind != NodeKind::Identifier &&
+                (forge_types.count(base_type_name(src)) || enum_types.count(base_type_name(src))))
+                return xp_type(src);
+        }
         switch (e.kind) {
             case NodeKind::IntLit:     return B.getInt64Ty();
             case NodeKind::FloatLit:   return B.getDoubleTy();
             case NodeKind::BoolLit:    return B.getInt1Ty();
             case NodeKind::StringLit:
             case NodeKind::FStringLit: return xp_type("str");
-            case NodeKind::Identifier:
+            case NodeKind::Identifier: {
+                auto pv = e.attrs.find("pulse_value");
+                if (pv != e.attrs.end() && is_fn_src(pv->second)) return closure_ty();
+                auto sit = self_forge_.find(e.value);
+                if (sit != self_forge_.end() && forge_types.count(sit->second))
+                    return forge_types.at(sit->second);
                 if (self_forge_.count(e.value)) return opaque_ptr();
                 if (!lookup(e.value)) return nullptr;
                 return lookup_type(e.value);
+            }
             case NodeKind::UnaryOp:
                 if (e.value == "!" || e.value == "not") return B.getInt1Ty();
                 if (!e.children.empty() && e.children[0]) return static_type_of(*e.children[0]);
                 return nullptr;
+            case NodeKind::PathExpr: {
+                auto pv = e.attrs.find("pulse_value");
+                return pv != e.attrs.end() && is_fn_src(pv->second) ? closure_ty() : nullptr;
+            }
+            case NodeKind::LambdaExpr: {
+                auto ft = e.attrs.find("fn_type");
+                return ft != e.attrs.end() && is_fn_src(ft->second) ? closure_ty() : nullptr;
+            }
+            case NodeKind::TupleExpr: {
+                std::vector<Type*> ets;
+                for (auto& c : e.children) {
+                    Type* t = c ? static_type_of(*c) : nullptr;
+                    if (!t) return nullptr;
+                    ets.push_back(t);
+                }
+                return StructType::get(ctx, ets);
+            }
+            case NodeKind::SpawnExpr:
+                return e.value.empty() ? nullptr : xp_type(e.value);
+            case NodeKind::CastExpr:
+                return e.extra.empty() ? nullptr : xp_type(e.extra);
+            case NodeKind::PropagateExpr: {
+                std::string ok = propagate_ok_type(e);
+                return ok.empty() ? nullptr : xp_type(ok);
+            }
             case NodeKind::BinaryOp: {
                 const std::string& op = e.value;
                 if (op == "&&" || op == "||" || op == "and" || op == "or" || op == "==" || op == "!=" ||
@@ -454,7 +660,13 @@ public:
             case NodeKind::CallExpr: {
                 if (e.children.empty() || !e.children[0]) return nullptr;
                 const ASTNode& c = *e.children[0];
-                if (c.kind == NodeKind::Identifier || c.kind == NodeKind::PathExpr) {
+                {
+                    std::vector<std::string> ps; std::string r;
+                    if (xphage::fntype::split_fn_type(static_src_of(c), ps, r))
+                        return r.empty() || r == "void" ? Type::getVoidTy(ctx) : xp_type(r);
+                }
+                if ((c.kind == NodeKind::Identifier && !lookup(c.value)) ||
+                    c.kind == NodeKind::PathExpr) {
                     Function* f = lookup_fn(c.value);
                     if (!f) f = M.getFunction(c.value);
                     if (f && !f->getReturnType()->isVoidTy()) return f->getReturnType();
@@ -469,9 +681,7 @@ public:
                 // coercion, e.g. a declared float return type, converted
                 // it back; an enum payload stored the raw integer bits).
                 // Caught by the math module's stat_min/stat_max on LLVM.
-                if (c.kind == NodeKind::MemberExpr && !c.children.empty() && c.children[0] &&
-                    (c.children[0]->kind == NodeKind::Identifier ||
-                     c.children[0]->kind == NodeKind::MemberExpr)) {
+                if (c.kind == NodeKind::MemberExpr && !c.children.empty() && c.children[0]) {
                     std::string rsrc = static_src_of(*c.children[0]);
                     std::string elem = vec_elem_type(rsrc);
                     if (!elem.empty()) {
@@ -506,13 +716,16 @@ public:
                 // bound from an index expression gets the right alloca
                 // type (same reasoning as the Vec method-call case in
                 // CallExpr above).
-                if (e.children.size() != 2 || !e.children[0] ||
-                    e.children[0]->kind != NodeKind::Identifier) return nullptr;
-                std::string elem = vec_elem_type(lookup_src(e.children[0]->value));
+                if (e.children.size() != 2 || !e.children[0]) return nullptr;
+                std::string elem = vec_elem_type(static_src_of(*e.children[0]));
                 if (elem.empty()) return nullptr;
                 return xp_type(elem);
             }
             case NodeKind::MemberExpr: {
+                {
+                    std::string msrc = static_src_of(e);
+                    if (!msrc.empty()) return xp_type(msrc);
+                }
                 if (e.children.empty() || !e.children[0]) return nullptr;
                 std::string base = static_forge_of(*e.children[0]);
                 if (base.empty()) return nullptr;
@@ -540,14 +753,23 @@ public:
         return M.getFunction(nm);
     }
 
-    // Value coercions shared by call arguments, field stores and defaults.
+    // Value coercions shared by call arguments, field stores and defaults:
+    // spawn/enum construction return a POINTER to a fresh alloca holding
+    // the struct; a struct slot wants the struct VALUE, so load through
+    // it. Numeric values convert to the expected width. Else unchanged.
     Value* coerce_value(Value* v, Type* want) {
+        if (!v || !want) return v;
         Type* have = v->getType();
         if (have == want) return v;
         if (want->isStructTy() && have->isPointerTy()) return B.CreateLoad(want, v);
-        if (want->isDoubleTy() && have->isIntegerTy()) return B.CreateSIToFP(v, want);
-        if (want->isIntegerTy(64) && have->isIntegerTy(1)) return B.CreateZExt(v, want);
-        if (want->isIntegerTy(64) && have->isDoubleTy()) return B.CreateFPToSI(v, want);
+        if (want->isPointerTy() && have->isIntegerTy(64)) return B.CreateIntToPtr(v, want);
+        if (want->isIntegerTy(64) && have->isPointerTy()) return B.CreatePtrToInt(v, want);
+        if (want->isIntegerTy() && have->isIntegerTy()) return B.CreateIntCast(v, want, true);
+        if (want->isFloatingPointTy() && have->isIntegerTy()) return B.CreateSIToFP(v, want);
+        if (want->isIntegerTy() && have->isFloatingPointTy()) return B.CreateFPToSI(v, want);
+        if (want->isFloatingPointTy() && have->isFloatingPointTy())
+            return have->getPrimitiveSizeInBits() < want->getPrimitiveSizeInBits()
+                       ? B.CreateFPExt(v, want) : B.CreateFPTrunc(v, want);
         return v;
     }
 
@@ -557,7 +779,16 @@ public:
     }
 
     // ── Type helpers ──────────────────────────────────────────
-    Type* xp_type(const std::string& t) {
+    Type* xp_type(const std::string& t_in) {
+        std::string t = xphage::fntype::strip_qualifiers(t_in);
+        // Closure: fat pointer {fn, env}.
+        if (is_fn_src(t)) return closure_ty();
+        // Tuple: literal struct of element types.
+        if (is_tuple_src(t)) {
+            std::vector<Type*> ets;
+            for (auto& e : tuple_elem_types(t)) ets.push_back(xp_type(e));
+            return StructType::get(ctx, ets);
+        }
         // Sized numeric types: exact LLVM widths. LLVM integers carry no
         // signedness — it comes from the AST's `ty`/`opty` annotations (see
         // numeric_types.hpp) and selects sdiv/udiv, icmp slt/ult, ashr/lshr...
@@ -729,17 +960,10 @@ public:
         if (t.compare(0, prefix.size(), prefix) != 0 || t.empty() || t.back() != '>')
             return {};
         std::string inner = t.substr(prefix.size(), t.size() - prefix.size() - 1);
-        std::vector<std::string> out;
-        std::string cur;
-        int depth = 0;
-        for (char c : inner) {
-            if (c == '<' || c == '(') depth++;
-            if (c == '>' || c == ')') depth--;
-            if (c == ',' && depth == 0) { out.push_back(trim_ws(cur)); cur.clear(); }
-            else cur += c;
-        }
-        if (!cur.empty() || !out.empty()) out.push_back(trim_ws(cur));
-        return out;
+        // split_top_level ignores the '>' of '->', so
+        // Map<pulse(int) -> int, str> splits into the closure key type
+        // and str, not at the arrow.
+        return xphage::fntype::split_top_level(inner);
     }
     // "Map<str, int>" -> {"str", "int"}; {"", ""} when not a Map type.
     static std::pair<std::string, std::string> map_kv_type(const std::string& t) {
@@ -783,7 +1007,7 @@ public:
         std::string se = set_elem_type(recv_src);
         if (!se.empty() && method == "to_vec") return "Vec<" + se + ">";
         std::string ve = vec_elem_type(recv_src);
-        if (!ve.empty() && (method == "get" || method == "pop" ||
+        if (!ve.empty() && (method == "get" || method == "at" || method == "pop" ||
                             method == "remove_at" || method == "set"))
             return ve;
         return std::string();
@@ -987,6 +1211,280 @@ public:
         return B.CreateLoad(lookup_type(name), ptr, name);
     }
 
+    // ── Closures (Stage 4) ────────────────────────────────────
+    // A closure value is the fat pointer {fn, env}: fn points at a
+    // lifted body `Ret __xp_closure_N(ptr env, params...)`, env at a
+    // heap struct holding the captured variables. Captures are
+    // SNAPSHOT at creation (deep-cloned where the type needs it) and
+    // the environment is SHARED by copies of the closure value, so
+    // mutating a captured shadow persists across calls and copies
+    // while the original local is untouched. Environments are heap
+    // allocated and not individually freed (like boxes/containers).
+    Value* make_closure_value(Function* fn, Value* env) {
+        Value* out = Constant::getNullValue(closure_ty());
+        out = B.CreateInsertValue(out, fn, {0});
+        out = B.CreateInsertValue(out, env, {1});
+        return out;
+    }
+    // Load a captured variable's snapshot value in the OUTER context.
+    Value* gen_capture_value(const std::string& name, const std::string& ty) {
+        std::string bt = xphage::fntype::strip_qualifiers(ty);
+        Value* v = nullptr;
+        auto sit = self_forge_.find(name);
+        if (sit != self_forge_.end() && forge_types.count(sit->second)) {
+            Place p = gen_place(ASTNode(NodeKind::Identifier, name));
+            v = B.CreateLoad(forge_types.at(sit->second), p.addr);
+        } else if (Value* slot = lookup(name)) {
+            v = B.CreateLoad(lookup_type(name), slot, name);
+        } else {
+            throw std::runtime_error("closure capture `" + name +
+                "` has no storage in the LLVM backend");
+        }
+        v = coerce_value(v, xp_type(bt));
+        return deep_clone_value(v, bt);
+    }
+    // Define one parameter of a lifted closure body: by-ref forge
+    // copy-in/out, plain container/composite deep clone, source type.
+    void define_param(const std::string& name, const std::string& ty, Value* arg) {
+        std::string bt = xphage::fntype::strip_qualifiers(ty);
+        bool mut = false;
+        if (Type* sty = byref_forge_struct(ty, &mut)) {
+            Value* local = entry_alloca(sty, name);
+            B.CreateStore(B.CreateLoad(sty, arg), local);
+            def_var(name, local, sty);
+            if (needs_src(bt)) def_var_src(name, bt);
+            if (mut) cur_copyouts_.push_back({arg, local, sty});
+            return;
+        }
+        Type* lt = xp_type(bt);
+        Value* v = coerce_value(arg, lt);
+        v = deep_clone_value(v, bt);
+        Value* slot = entry_alloca(lt, name);
+        B.CreateStore(coerce_value(v, lt), slot);
+        def_var(name, slot, lt);
+        if (needs_src(bt)) def_var_src(name, bt);
+    }
+    Value* gen_lambda(const ASTNode& n) {
+        auto ft_it = n.attrs.find("fn_type");
+        if (ft_it == n.attrs.end() || !is_fn_src(ft_it->second))
+            throw std::runtime_error("lambda without a resolved function type "
+                                     "in the LLVM backend (sema XP2060)");
+        std::string fn_type = ft_it->second;
+        std::vector<std::string> params; std::string ret;
+        xphage::fntype::split_fn_type(fn_type, params, ret);
+        std::vector<std::pair<std::string, std::string>> caps;
+        auto cap_it = n.attrs.find("captures");
+        if (cap_it != n.attrs.end())
+            caps = xphage::fntype::parse_captures(cap_it->second);
+        // Parameter declarations are FieldDecl children; last child body.
+        std::vector<const ASTNode*> pdecls;
+        for (auto& c : n.children)
+            if (c && c->kind == NodeKind::FieldDecl) pdecls.push_back(c.get());
+        if (pdecls.size() != params.size())
+            throw std::runtime_error("lambda parameter count does not match its "
+                                     "function type in the LLVM backend");
+        if (n.children.empty() || !n.children.back())
+            throw std::runtime_error("lambda without a body in the LLVM backend");
+        const ASTNode& body = *n.children.back();
+        // Snapshot captures in the outer context first.
+        std::vector<Value*> cap_vals;
+        std::vector<Type*> cap_tys;
+        for (auto& [cname, cty] : caps) {
+            cap_vals.push_back(gen_capture_value(cname, cty));
+            cap_tys.push_back(xp_type(xphage::fntype::strip_qualifiers(cty)));
+        }
+        Value* env = Constant::getNullValue(opaque_ptr());
+        StructType* env_ty = nullptr;
+        if (!caps.empty()) {
+            env_ty = StructType::get(ctx, cap_tys);
+            Value* size = B.CreatePtrToInt(
+                B.CreateGEP(env_ty, Constant::getNullValue(opaque_ptr()),
+                            {B.getInt64(1)}), B.getInt64Ty());
+            env = B.CreateCall(fn_malloc(), {size}, "closure.env");
+            for (size_t i = 0; i < caps.size(); i++) {
+                Value* gep = B.CreateStructGEP(env_ty, env, (unsigned)i);
+                B.CreateStore(coerce_value(cap_vals[i], cap_tys[i]), gep);
+            }
+        }
+        // Lifted body signature: Ret(ptr env, params...).
+        std::vector<Type*> sig{opaque_ptr()};
+        for (auto& pt : params) sig.push_back(param_llvm_type(pt));
+        Type* ret_ty = (ret.empty() || ret == "void") ? B.getVoidTy() : xp_type(ret);
+        auto* fty = FunctionType::get(ret_ty, sig, false);
+        std::string lname = "__xp_closure_" + std::to_string(closure_counter_++);
+        Function* fn = Function::Create(fty, Function::InternalLinkage, lname, &M);
+        fn_ret_src_[lname] = ret;
+        record_byref(lname, params, true);
+        // Generate the body with isolated scopes: only globals (scope 0)
+        // plus captures (env slots) and parameters are visible.
+        auto saved_ip = B.saveIP();
+        auto saved_scopes = scopes;
+        auto saved_self = self_forge_;
+        auto saved_copyouts = cur_copyouts_;
+        auto saved_loops = loop_stack;
+        scopes = {saved_scopes.empty() ? Scope() : saved_scopes[0]};
+        self_forge_.clear();
+        cur_copyouts_.clear();
+        loop_stack.clear();
+        BasicBlock* entry = BasicBlock::Create(ctx, "entry", fn);
+        B.SetInsertPoint(entry);
+        push_scope();
+        Value* env_arg = fn->getArg(0);
+        for (size_t i = 0; i < caps.size(); i++) {
+            std::string bt = xphage::fntype::strip_qualifiers(caps[i].second);
+            Value* gep = B.CreateStructGEP(env_ty, env_arg, (unsigned)i);
+            def_var(caps[i].first, gep, cap_tys[i]);
+            if (needs_src(bt)) def_var_src(caps[i].first, bt);
+        }
+        for (size_t i = 0; i < pdecls.size(); i++)
+            define_param(pdecls[i]->value, params[i], fn->getArg((unsigned)i + 1));
+        if (body.kind == NodeKind::Block) {
+            gen_block(body, fn);
+            if (!B.GetInsertBlock()->getTerminator()) {
+                if (ret_ty->isVoidTy()) {
+                    emit_copy_outs();
+                    B.CreateRetVoid();
+                } else {
+                    B.CreateCall(xprt("xprt_panic", B.getVoidTy(), {xpstr_ptr_ty()}),
+                        {make_str_literal("reached the end of a closure without returning a value")});
+                    B.CreateUnreachable();
+                }
+            }
+        } else {
+            if (ret_ty->isVoidTy()) {
+                gen_expr(body);
+                emit_copy_outs();
+                B.CreateRetVoid();
+            } else {
+                Value* v = gen_expr(body);
+                v = deep_clone_value(coerce_value(v, ret_ty), ret);
+                emit_copy_outs();
+                B.CreateRet(coerce_value(v, ret_ty));
+            }
+        }
+        pop_scope();
+        std::string err; raw_string_ostream es(err);
+        if (verifyFunction(*fn, &es))
+            errs() << "[xphage llvm] verify error in closure '" << lname << "': " << err << "\n";
+        scopes = saved_scopes;
+        self_forge_ = saved_self;
+        cur_copyouts_ = saved_copyouts;
+        loop_stack = saved_loops;
+        B.restoreIP(saved_ip);
+        return make_closure_value(fn, env);
+    }
+    // A named pulse used as a value: cached env-ignoring wrapper.
+    Value* gen_pulse_value(const ASTNode& n) {
+        auto pv = n.attrs.find("pulse_value");
+        if (pv == n.attrs.end() || !is_fn_src(pv->second))
+            throw std::runtime_error("pulse value without a function type in the LLVM backend");
+        std::string fn_type = pv->second;
+        std::string target = n.value;
+        auto pn = n.attrs.find("pulse_name");
+        if (pn != n.attrs.end() && !pn->second.empty()) target = pn->second;
+        auto pk = n.attrs.find("pulse_kind");
+        std::string symbol = target;
+        if (pk != n.attrs.end() && pk->second == "assoc") {
+            // Type::fn -> Type__fn ; Realm::Type::fn -> Realm::Type__fn
+            size_t pos = symbol.rfind("::");
+            if (pos != std::string::npos) symbol.replace(pos, 2, "__");
+        }
+        Function* callee = lookup_fn(symbol);
+        if (!callee) callee = M.getFunction(symbol);
+        if (!callee) {
+            auto uit = use_aliases.find(symbol);
+            if (uit != use_aliases.end()) callee = lookup_fn(uit->second);
+        }
+        if (!callee)
+            throw std::runtime_error("pulse `" + target +
+                "` used as a value was not found in the LLVM backend");
+        std::string key = callee->getName().str() + "|" + fn_type;
+        auto wit = pulse_value_wrappers_.find(key);
+        Function* wrapper = wit != pulse_value_wrappers_.end() ? wit->second : nullptr;
+        if (!wrapper) {
+            std::vector<std::string> params; std::string ret;
+            xphage::fntype::split_fn_type(fn_type, params, ret);
+            std::vector<Type*> sig{opaque_ptr()};
+            for (auto& pt : params) sig.push_back(param_llvm_type(pt));
+            Type* ret_ty = (ret.empty() || ret == "void") ? B.getVoidTy() : xp_type(ret);
+            auto* fty = FunctionType::get(ret_ty, sig, false);
+            wrapper = Function::Create(fty, Function::InternalLinkage,
+                "__xp_pulse_value_" + std::to_string(closure_counter_++), &M);
+            auto saved_ip = B.saveIP();
+            BasicBlock* entry = BasicBlock::Create(ctx, "entry", wrapper);
+            B.SetInsertPoint(entry);
+            std::vector<Value*> args;
+            for (size_t i = 0; i < params.size(); i++)
+                args.push_back(wrapper->getArg((unsigned)i + 1));
+            if (ret_ty->isVoidTy()) {
+                B.CreateCall(callee, args);
+                B.CreateRetVoid();
+            } else {
+                B.CreateRet(coerce_value(B.CreateCall(callee, args), ret_ty));
+            }
+            B.restoreIP(saved_ip);
+            pulse_value_wrappers_[key] = wrapper;
+        }
+        return make_closure_value(wrapper, Constant::getNullValue(opaque_ptr()));
+    }
+    // Call through a closure value. arg_nodes are the argument ASTs;
+    // first_arg, when set, is a precomputed first argument (pipeline).
+    Value* gen_closure_call(const ASTNode& callee_node,
+                            const std::vector<const ASTNode*>& arg_nodes,
+                            const std::string& fn_type,
+                            Value* first_arg = nullptr,
+                            const ASTNode* first_arg_node = nullptr) {
+        std::vector<std::string> params; std::string ret;
+        if (!xphage::fntype::split_fn_type(fn_type, params, ret))
+            throw std::runtime_error("call through a value of non-function type '" +
+                                     fn_type + "' in the LLVM backend");
+        size_t nargs = arg_nodes.size() + (first_arg ? 1 : 0);
+        if (nargs != params.size())
+            throw std::runtime_error("closure call arity mismatch in the LLVM backend");
+        Value* cv = coerce_value(gen_expr(callee_node), closure_ty());
+        Value* fn_ptr = B.CreateExtractValue(cv, {0});
+        Value* env_ptr = B.CreateExtractValue(cv, {1});
+        Function* cur = B.GetInsertBlock()->getParent();
+        BasicBlock* empty_bb = BasicBlock::Create(ctx, "closure.empty", cur);
+        BasicBlock* call_bb = BasicBlock::Create(ctx, "closure.call", cur);
+        Value* is_empty = B.CreateICmpEQ(fn_ptr, Constant::getNullValue(opaque_ptr()));
+        B.CreateCondBr(is_empty, empty_bb, call_bb);
+        B.SetInsertPoint(empty_bb);
+        B.CreateCall(xprt("xprt_panic", B.getVoidTy(), {xpstr_ptr_ty()}),
+            {make_str_literal("called an empty closure (it was never assigned a value)")});
+        B.CreateUnreachable();
+        B.SetInsertPoint(call_bb);
+        std::vector<Type*> sig{opaque_ptr()};
+        for (auto& pt : params) sig.push_back(param_llvm_type(pt));
+        Type* ret_ty = (ret.empty() || ret == "void") ? B.getVoidTy() : xp_type(ret);
+        auto* fty = FunctionType::get(ret_ty, sig, false);
+        std::vector<Value*> args{env_ptr};
+        size_t ai = 0;
+        if (first_arg) {
+            if (Type* sty = byref_forge_struct(params[0])) {
+                if (first_arg_node) args.push_back(gen_byref_arg(*first_arg_node, sty));
+                else {
+                    Value* tmp = entry_alloca(sty, "byref.arg");
+                    B.CreateStore(coerce_value(first_arg, sty), tmp);
+                    args.push_back(tmp);
+                }
+            } else {
+                args.push_back(coerce_value(first_arg, sig[1]));
+            }
+            ai = 1;
+        }
+        for (auto* an : arg_nodes) {
+            if (Type* sty = byref_forge_struct(params[ai])) {
+                args.push_back(gen_byref_arg(*an, sty));
+            } else {
+                args.push_back(coerce_value(gen_expr(*an), sig[ai + 1]));
+            }
+            ai++;
+        }
+        Value* r = B.CreateCall(fty, fn_ptr, args);
+        return ret_ty->isVoidTy() ? (Value*)B.getInt64(0) : r;
+    }
+
     // ── Expression codegen ────────────────────────────────────
     Value* gen_expr(const ASTNode& n) {
         switch (n.kind) {
@@ -1017,6 +1515,8 @@ public:
                 return build_fstring(n.value, B.GetInsertBlock()->getParent(), &n.children);
 
             case NodeKind::Identifier: {
+                if (n.attrs.count("pulse_value") && !lookup(n.value))
+                    return gen_pulse_value(n);
                 Value* ptr = lookup(n.value);
                 if (!ptr) {
                     // Could be a zero-arg function call shorthand
@@ -1033,12 +1533,38 @@ public:
                 return B.CreateLoad(lookup_type(n.value), ptr, n.value);
             }
 
+            case NodeKind::PathExpr: {
+                if (n.attrs.count("pulse_value")) return gen_pulse_value(n);
+                throw std::runtime_error("path `" + n.value +
+                    "` used as a value is not supported by the LLVM backend");
+            }
+            case NodeKind::LambdaExpr:
+                return gen_lambda(n);
+            case NodeKind::TupleExpr: {
+                std::vector<Type*> ets;
+                std::vector<Value*> vals;
+                for (auto& c : n.children) {
+                    Value* v = gen_expr(*c);
+                    Type* t = static_type_of(*c);
+                    if (!t) t = v->getType();
+                    v = coerce_value(v, t);
+                    v = deep_clone_value(v, static_src_of(*c));
+                    ets.push_back(t); vals.push_back(coerce_value(v, t));
+                }
+                Value* out = Constant::getNullValue(StructType::get(ctx, ets));
+                for (size_t i = 0; i < vals.size(); i++)
+                    out = B.CreateInsertValue(out, vals[i], {(unsigned)i});
+                return out;
+            }
             case NodeKind::BinaryOp: {
                 if (n.children.size() < 2) return B.getInt64(0);
                 if (n.value == "&&" || n.value == "and") return gen_short_circuit(n, true);
                 if (n.value == "||" || n.value == "or")  return gen_short_circuit(n, false);
                 Value* L = gen_expr(*n.children[0]);
                 Value* R = gen_expr(*n.children[1]);
+                if (L->getType()->isStructTy() || R->getType()->isStructTy())
+                    throw std::runtime_error("operator `" + n.value +
+                        "` on a closure/composite value is not supported (sema XP2064) in the LLVM backend");
                 const std::string& op = n.value;
                 {   // sized operands: the typer recorded the type both sides share
                     auto ot = n.attrs.find("opty");
@@ -1138,6 +1664,9 @@ public:
             case NodeKind::UnaryOp: {
                 if (n.children.empty()) return B.getInt64(0);
                 Value* V = gen_expr(*n.children[0]);
+                if (V->getType()->isStructTy())
+                    throw std::runtime_error("unary operator `" + n.value +
+                        "` on a closure/composite value is not supported (sema XP2064) in the LLVM backend");
                 if (n.value == "!") {
                     if (!V->getType()->isIntegerTy(1))
                         V = B.CreateICmpNE(V, B.getInt64(0));
@@ -1155,61 +1684,94 @@ public:
 
             case NodeKind::AssignExpr: {
                 if (n.children.size() < 2) return B.getInt64(0);
-                std::string op   = n.value; // = += -= *= /=
-                std::string name;
-                if (n.children[0]->kind == NodeKind::Identifier)
-                    name = n.children[0]->value;
-
-                Value* rhs = gen_expr(*n.children[1]);
-                Value* ptr = name.empty() ? nullptr : lookup(name);
-                Type*  t   = nullptr;
-                if (ptr) t = lookup_type(name);
-                if (n.children[0]->kind == NodeKind::MemberExpr) {
-                    // `p.x = v`, `self.n += 1`, `h.c.n = v`: store through the
-                    // field's real address. This case used to fall into
-                    // `if (!ptr) return rhs;` — the assignment compiled to
-                    // NOTHING and the program ran with the field unchanged.
-                    Place fp = gen_place(*n.children[0]);
-                    if (!fp.addr || !fp.ty)
-                        throw std::runtime_error("cannot assign to `." + n.children[0]->value +
-                            "`: the target is not an addressable forge field on the LLVM backend");
-                    ptr  = fp.addr;
-                    t    = fp.ty;
-                    name = n.children[0]->value;
-                }
-                if (!ptr) return rhs;
-
-                Value* val = rhs;
-                if (op != "=" && n.attrs.count("opty")) {
-                    // sized left-hand side: the whole operation happens in its type
-                    Value* cur = B.CreateLoad(t, ptr, name);
-                    if (Value* tv = typed_binop(op.substr(0, op.size() - 1), n.attrs.at("opty"), cur, rhs))
-                        val = tv;
-                } else if (op != "=") {
-                    Value* cur = B.CreateLoad(t, ptr, name);
-                    if      (op == "+=") val = t->isDoubleTy() ? B.CreateFAdd(cur,rhs):B.CreateAdd(cur,rhs);
-                    else if (op == "-=") val = t->isDoubleTy() ? B.CreateFSub(cur,rhs):B.CreateSub(cur,rhs);
-                    else if (op == "*=") val = t->isDoubleTy() ? B.CreateFMul(cur,rhs):B.CreateMul(cur,rhs);
-                    else if (op == "/=") val = t->isDoubleTy() ? B.CreateFDiv(cur,rhs):B.CreateSDiv(cur,rhs);
-                    else {
-                        // %= &= |= ^= <<= >>= : used to fall through and leave the
-                        // variable UNCHANGED. They are exactly typed_binop's operators.
-                        std::string nm = t->isDoubleTy() ? "float" : t->isIntegerTy(64) ? "int" : name_of_llvm(t);
-                        Value* tv = nm.empty() ? nullptr : typed_binop(op.substr(0, op.size() - 1), nm, cur, rhs);
+                std::string op = n.value;
+                const ASTNode& lhs = *n.children[0];
+                // Vec index assignment: v[i] = x / v[i] op= x
+                if (lhs.kind == NodeKind::IndexExpr) {
+                    if (lhs.children.size() != 2)
+                        throw std::runtime_error("malformed index assignment in the LLVM backend");
+                    std::string elem = vec_elem_type(static_src_of(*lhs.children[0]));
+                    if (elem.empty())
+                        throw std::runtime_error("index assignment is only supported on a Vec "
+                                                 "in the LLVM backend");
+                    Value* vptr = gen_expr(*lhs.children[0]);
+                    Value* idx = gen_expr(*lhs.children[1]);
+                    if (!idx->getType()->isIntegerTy(64))
+                        idx = B.CreateSExtOrTrunc(idx, B.getInt64Ty());
+                    Value* rhs = gen_expr(*n.children[1]);
+                    Value* val = rhs;
+                    if (op != "=") {
+                        Value* raw = B.CreateCall(
+                            xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                            {vptr, idx});
+                        Value* cur = load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                        std::string bop = op.substr(0, op.size() - 1);
+                        auto ot = n.attrs.find("opty");
+                        Value* tv = ot != n.attrs.end() ? typed_binop(bop, ot->second, cur, rhs) : nullptr;
+                        if (!tv) {
+                            Type* t = cur->getType();
+                            if (t->isStructTy())
+                                throw std::runtime_error("compound assignment `" + op +
+                                    "` on a closure/composite element is not supported (sema XP2064)");
+                            std::string nm = t->isDoubleTy() ? "float" : t->isIntegerTy(64) ? "int" : name_of_llvm(t);
+                            tv = nm.empty() ? nullptr : typed_binop(bop, nm, cur, rhs);
+                        }
                         if (!tv)
-                            throw std::runtime_error("compound assignment `" + op + "` is not supported by the LLVM backend for this operand type");
+                            throw std::runtime_error("compound assignment `" + op +
+                                "` is not supported by the LLVM backend for this element type");
                         val = tv;
                     }
+                    val = deep_clone_value(coerce_value(val, xp_type(elem)), elem);
+                    Value* slot = store_element(coerce_value(val, xp_type(elem)), elem);
+                    B.CreateCall(xprt("xprt_vec_set", B.getVoidTy(),
+                                      {opaque_ptr(), B.getInt64Ty(), opaque_ptr()}),
+                                 {vptr, idx, B.CreateIntToPtr(slot, opaque_ptr())});
+                    return load_element(slot, elem);
                 }
-                // Coerce if needed
-                if (t != val->getType()) {
-                    if (t->isDoubleTy() && val->getType()->isIntegerTy())
-                        val = B.CreateSIToFP(val, B.getDoubleTy());
-                    else if (t->isIntegerTy(64) && val->getType()->isIntegerTy(1))
-                        val = B.CreateZExt(val, B.getInt64Ty());
-                    else if (t->isIntegerTy(64) && val->getType()->isDoubleTy())
-                        val = B.CreateFPToSI(val, B.getInt64Ty());
+                std::string name;
+                Value* ptr = nullptr;
+                Type* t = nullptr;
+                std::string lhs_src = static_src_of(lhs);
+                if (lhs.kind == NodeKind::Identifier) {
+                    name = lhs.value;
+                    ptr = lookup(name);
+                    if (ptr) t = lookup_type(name);
+                    // Captured self / receiver self: assign through place.
+                    if (self_forge_.count(name)) {
+                        Place fp = gen_place(lhs);
+                        if (fp.addr && fp.ty) { ptr = fp.addr; t = fp.ty; }
+                    }
+                } else if (lhs.kind == NodeKind::MemberExpr) {
+                    Place fp = gen_place(lhs);
+                    if (!fp.addr || !fp.ty)
+                        throw std::runtime_error("cannot assign to `." + lhs.value +
+                            "`: the target is not an addressable forge/tuple field on the LLVM backend");
+                    ptr = fp.addr; t = fp.ty; name = lhs.value;
                 }
+                if (!ptr)
+                    throw std::runtime_error("assignment target has no storage in the LLVM backend");
+                Value* rhs = gen_expr(*n.children[1]);
+                Value* val = rhs;
+                if (op != "=") {
+                    if (t->isStructTy())
+                        throw std::runtime_error("compound assignment `" + op +
+                            "` on a closure/composite value is not supported (sema XP2064)");
+                    Value* cur = B.CreateLoad(t, ptr, name);
+                    std::string bop = op.substr(0, op.size() - 1);
+                    auto ot = n.attrs.find("opty");
+                    Value* tv = ot != n.attrs.end() ? typed_binop(bop, ot->second, cur, rhs) : nullptr;
+                    if (!tv) {
+                        std::string nm = t->isDoubleTy() ? "float" : t->isIntegerTy(64) ? "int" : name_of_llvm(t);
+                        tv = nm.empty() ? nullptr : typed_binop(bop, nm, cur, rhs);
+                    }
+                    if (!tv)
+                        throw std::runtime_error("compound assignment `" + op +
+                            "` is not supported by the LLVM backend for this operand type");
+                    val = tv;
+                } else {
+                    val = deep_clone_value(coerce_value(val, t), lhs_src);
+                }
+                val = coerce_value(val, t);
                 B.CreateStore(val, ptr);
                 return val;
             }
@@ -1248,25 +1810,10 @@ public:
                     // as the C++ backends' field access does. (A call
                     // RESULT as receiver stays unsupported, matching the
                     // other backends' inference limits.)
-                    std::string rsrc;
+                    std::string rsrc = static_src_of(*n.children[0]->children[0]);
                     Value* recv_handle = nullptr;
-                    {
-                        const ASTNode& rex = *n.children[0]->children[0];
-                        if (rex.kind == NodeKind::Identifier) {
-                            rsrc = lookup_src(rex.value);
-                            if (is_container_src(rsrc)) {
-                                if (Value* slot = lookup(rex.value))
-                                    recv_handle = B.CreateLoad(opaque_ptr(), slot, rex.value);
-                            }
-                        } else if (rex.kind == NodeKind::MemberExpr) {
-                            rsrc = static_src_of(rex);
-                            if (is_container_src(rsrc)) {
-                                Place fp = gen_place(rex);
-                                if (fp.addr && fp.ty && fp.ty->isPointerTy())
-                                    recv_handle = B.CreateLoad(opaque_ptr(), fp.addr);
-                            }
-                        }
-                    }
+                    if (is_container_src(rsrc))
+                        recv_handle = gen_expr(*n.children[0]->children[0]);
                     std::string elem = vec_elem_type(rsrc);
                     if (!elem.empty() && recv_handle) {
                         const std::string& method = n.children[0]->value;
@@ -1291,7 +1838,7 @@ public:
                         if (method == "get" || method == "at") {
                             if (n.children.size() != 2)
                                 throw std::runtime_error("Vec.get takes exactly 1 argument");
-                            Value* idx = gen_expr(*n.children[1]);
+                            Value* idx = idx_arg(1);
                             Value* raw = B.CreateCall(
                                 xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {vptr, idx});
                             return load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
@@ -1348,6 +1895,9 @@ public:
                         const std::string& method = n.children[0]->value;
                         const std::string& kt = kv.first;
                         const std::string& vt = kv.second;
+                        if (xphage::fntype::contains_fn_type(kt))
+                            throw std::runtime_error("Map key type '" + kt +
+                                "' contains a closure: closures cannot be Map keys (sema XP2064)");
                         if (is_float_key(kt))
                             throw std::runtime_error("Map key type '" + kt +
                                 "' is not supported (keys are int-family, bool, char, or str)");
@@ -1420,6 +1970,9 @@ public:
                     }
                     if (std::string se = set_elem_type(rsrc); !se.empty() && recv_handle) {
                         const std::string& method = n.children[0]->value;
+                        if (xphage::fntype::contains_fn_type(se))
+                            throw std::runtime_error("Set element type '" + se +
+                                "' contains a closure: closures cannot be Set elements (sema XP2064)");
                         if (is_float_key(se))
                             throw std::runtime_error("Set element type '" + se +
                                 "' is not supported (elements are int-family, bool, char, or str)");
@@ -1517,7 +2070,18 @@ public:
                     n.children[0]->children[0]) {
                     const ASTNode& callee = *n.children[0];
                     Place rp = gen_place(*callee.children[0]);
-                    if (rp.addr && !rp.forge.empty()) {
+                    std::string recv_forge = rp.forge;
+                    if (recv_forge.empty())
+                        recv_forge = base_type_name(static_src_of(*callee.children[0]));
+                    if (!recv_forge.empty() && forge_types.count(recv_forge)) {
+                        if (!rp.addr) {
+                            // Call-result / spawn receiver: materialise a temp.
+                            Value* rv = coerce_value(gen_expr(*callee.children[0]),
+                                                     forge_types.at(recv_forge));
+                            rp.addr = entry_alloca(forge_types.at(recv_forge), "recv.tmp");
+                            B.CreateStore(rv, rp.addr);
+                            rp.forge = recv_forge;
+                        }
                         std::string mname = rp.forge + "__" + callee.value;
                         Function* mf = lookup_fn(mname);
                         if (!mf) mf = M.getFunction(mname);
@@ -1534,8 +2098,22 @@ public:
                                     a = coerce_value(a, mf->getFunctionType()->getParamType((unsigned)margs.size()));
                                 margs.push_back(a);
                             }
-                            return B.CreateCall(mf, margs);
+                            Value* mr = B.CreateCall(mf, margs);
+                            return mf->getReturnType()->isVoidTy() ? (Value*)B.getInt64(0) : mr;
                         }
+                    }
+                }
+                // Closure call: callee value has a function type. After
+                // enum/collection/forge-method dispatch (a real method
+                // wins over a same-named closure field), before plain
+                // pulse lookup (a local closure shadows a pulse name).
+                {
+                    std::string csrc = static_src_of(*n.children[0]);
+                    if (is_fn_src(csrc)) {
+                        std::vector<const ASTNode*> cargs;
+                        for (size_t i = 1; i < n.children.size(); i++)
+                            if (n.children[i]) cargs.push_back(n.children[i].get());
+                        return gen_closure_call(*n.children[0], cargs, csrc);
                     }
                 }
                 Function* fn = lookup_fn(fname);
@@ -1605,28 +2183,8 @@ public:
                         continue;
                     }
                     Value* arg = gen_expr(*n.children[i]);
-                    // Coerce to expected param type
-                    if (i - 1 < fn->arg_size()) {
-                        Type* expected = fn->getFunctionType()->getParamType(i-1);
-                        if (expected != arg->getType()) {
-                            // A struct-typed parameter (an enum or forge, passed
-                            // BY VALUE) receiving a pointer: enum construction
-                            // and `spawn` both yield the ADDRESS of a fresh
-                            // alloca, so load the value through it. Without
-                            // this the call failed verification ("Call
-                            // parameter type does not match function
-                            // signature"), which made it impossible to pass an
-                            // Option/Result/enum to any function.
-                            if (expected->isStructTy() && arg->getType()->isPointerTy())
-                                arg = B.CreateLoad(expected, arg);
-                            else if (expected->isDoubleTy() && arg->getType()->isIntegerTy())
-                                arg = B.CreateSIToFP(arg, expected);
-                            else if (expected->isIntegerTy(64) && arg->getType()->isIntegerTy(1))
-                                arg = B.CreateZExt(arg, expected);
-                            else if (expected->isIntegerTy(64) && arg->getType()->isDoubleTy())
-                                arg = B.CreateFPToSI(arg, expected);
-                        }
-                    }
+                    if (i - 1 < fn->arg_size())
+                        arg = coerce_value(arg, fn->getFunctionType()->getParamType(i-1));
                     // extern "C": an XPhage `str` is an XpStr*, C wants `const char*`
                     auto sh = extern_shapes.find(fn->getName().str());
                     if (sh != extern_shapes.end() && i - 1 < sh->second.str_param.size() &&
@@ -1635,6 +2193,7 @@ public:
                     args.push_back(arg);
                 }
                 Value* call = B.CreateCall(fn, args);
+                if (fn->getReturnType()->isVoidTy()) return B.getInt64(0);
                 // ... and a returned `const char*` becomes an XPhage str
                 auto shr = extern_shapes.find(fn->getName().str());
                 if (shr != extern_shapes.end() && shr->second.str_ret)
@@ -1644,7 +2203,14 @@ public:
 
             case NodeKind::CastExpr: {
                 if (n.children.empty()) return B.getInt64(0);
+                if (is_fn_src(static_src_of(*n.children[0])) || is_fn_src(n.extra) ||
+                    is_tuple_src(n.extra))
+                    throw std::runtime_error("cast to/from a closure or tuple type '" + n.extra +
+                        "' is not supported (sema XP2064) in the LLVM backend");
                 Value* v  = gen_expr(*n.children[0]);
+                if (v->getType()->isStructTy())
+                    throw std::runtime_error("cast of a closure/composite value is not supported "
+                                             "(sema XP2064) in the LLVM backend");
                 Type*  to = xp_type(n.extra);
                 if (v->getType() == to) return v;
                 if (to->isIntegerTy() || to->isFloatingPointTy()) {
@@ -1656,15 +2222,31 @@ public:
             }
 
             case NodeKind::PipelineExpr: {
-                // expr |> fn  →  fn(expr)
-                if (n.children.size() < 2) return B.getInt64(0);
-                Value*  arg  = gen_expr(*n.children[0]);
+                // expr |> fn  →  fn(expr); expr |> closure likewise.
+                if (n.children.size() < 2 || !n.children[0] || !n.children[1])
+                    throw std::runtime_error("malformed pipeline expression in the LLVM backend");
+                Value* arg = gen_expr(*n.children[0]);
+                const ASTNode& target = *n.children[1];
+                std::string tsrc = static_src_of(target);
+                if (is_fn_src(tsrc))
+                    return gen_closure_call(target, {}, tsrc, arg, n.children[0].get());
                 std::string fn_name;
-                if (n.children[1]->kind == NodeKind::Identifier)
-                    fn_name = n.children[1]->value;
-                Function* fn = lookup_fn(fn_name);
-                if (!fn) return arg;
-                return B.CreateCall(fn, {arg});
+                if (target.kind == NodeKind::Identifier || target.kind == NodeKind::PathExpr)
+                    fn_name = target.value;
+                Function* fn = fn_name.empty() ? nullptr : lookup_fn(fn_name);
+                if (!fn && !fn_name.empty()) {
+                    auto uit = use_aliases.find(fn_name);
+                    if (uit != use_aliases.end()) fn = lookup_fn(uit->second);
+                }
+                if (!fn)
+                    throw std::runtime_error("pipeline target `" + fn_name +
+                        "` could not be resolved by the LLVM backend");
+                if (Type* sty = byref_struct_at(fn, 0))
+                    arg = gen_byref_arg(*n.children[0], sty);
+                else if (fn->arg_size() > 0)
+                    arg = coerce_value(arg, fn->getFunctionType()->getParamType(0));
+                Value* r = B.CreateCall(fn, {arg});
+                return fn->getReturnType()->isVoidTy() ? (Value*)B.getInt64(0) : r;
             }
 
             case NodeKind::ProcExpr: {
@@ -1700,28 +2282,21 @@ public:
                 // `v[i]` is exactly `v.get(i)` for a Vec receiver —
                 // including the bounds contract (xprt_vec_get panics on
                 // an out-of-range or negative index, identically on
-                // every backend). Previously IndexExpr had no case here
-                // and silently evaluated to 0, even in range. Any other
-                // receiver is a hard error, never a silent 0: for str
-                // use byte_at/char_at/slice.
-                if (n.children.size() != 2 || !n.children[0] ||
-                    n.children[0]->kind != NodeKind::Identifier)
-                    throw std::runtime_error("[] indexing is only supported on a Vec variable "
+                // every backend). Any other receiver is a hard error.
+                if (n.children.size() != 2 || !n.children[0] || !n.children[1])
+                    throw std::runtime_error("[] indexing is only supported on a Vec "
                                              "(use .get(i)); for str use byte_at/char_at/slice");
-                {
-                    const std::string& recv = n.children[0]->value;
-                    std::string elem = vec_elem_type(lookup_src(recv));
-                    if (elem.empty())
-                        throw std::runtime_error("[] indexing is only supported on Vec "
-                                                 "(use .get(i)); for str use byte_at/char_at/slice");
-                    Value* vptr = B.CreateLoad(opaque_ptr(), lookup(recv), recv);
-                    Value* idx = gen_expr(*n.children[1]);
-                    if (!idx->getType()->isIntegerTy(64))
-                        idx = B.CreateSExtOrTrunc(idx, B.getInt64Ty());
-                    Value* raw = B.CreateCall(
-                        xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {vptr, idx});
-                    return load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
-                }
+                std::string elem = vec_elem_type(static_src_of(*n.children[0]));
+                if (elem.empty())
+                    throw std::runtime_error("[] indexing is only supported on Vec "
+                                             "(use .get(i)); for str use byte_at/char_at/slice");
+                Value* vptr = gen_expr(*n.children[0]);
+                Value* idx = gen_expr(*n.children[1]);
+                if (!idx->getType()->isIntegerTy(64))
+                    idx = B.CreateSExtOrTrunc(idx, B.getInt64Ty());
+                Value* raw = B.CreateCall(
+                    xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {vptr, idx});
+                return load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
             }
 
             case NodeKind::MemberExpr: {
@@ -1742,6 +2317,35 @@ public:
                     Place fp = gen_place(n);
                     if (fp.addr && fp.ty) return B.CreateLoad(fp.ty, fp.addr);
                 }
+                // Tuple element / forge field of a non-place value
+                // (call result, spawn, closure result...): evaluate the
+                // base struct value and extract.
+                {
+                    std::string bsrc = static_src_of(*n.children[0]);
+                    if (!n.value.empty() && std::isdigit((unsigned char)n.value[0]) &&
+                        is_tuple_src(bsrc)) {
+                        auto elems = tuple_elem_types(bsrc);
+                        unsigned idx = (unsigned)std::stoul(n.value);
+                        if (idx >= elems.size())
+                            throw std::runtime_error("tuple index ." + n.value + " is out of range in the LLVM backend");
+                        Value* bv = coerce_value(gen_expr(*n.children[0]), xp_type(bsrc));
+                        return B.CreateExtractValue(bv, {idx});
+                    }
+                    std::string base = base_type_name(bsrc);
+                    auto fit = forge_fields.find(base);
+                    if (fit != forge_fields.end() && forge_types.count(base)) {
+                        for (size_t i = 0; i < fit->second.size(); i++) {
+                            if (fit->second[i] == n.value) {
+                                StructType* sty = forge_types.at(base);
+                                Value* bv = coerce_value(gen_expr(*n.children[0]), sty);
+                                return B.CreateExtractValue(bv, {(unsigned)i});
+                            }
+                        }
+                    }
+                }
+                if (is_fn_src(static_src_of(*n.children[0])))
+                    throw std::runtime_error("member access `." + n.value +
+                        "` on a closure is not supported (sema XP2067) in the LLVM backend");
                 if (n.children[0]->kind != NodeKind::Identifier)
                     throw std::runtime_error("member access `." + n.value +
                         "` on a value that is not an addressable forge place is not supported by the "
@@ -1751,7 +2355,9 @@ public:
                 if (n.children[0]->kind == NodeKind::Identifier)
                     obj_name = n.children[0]->value;
                 Value* ptr = lookup(obj_name);
-                if (!ptr) return B.getInt64(0);
+                if (!ptr)
+                    throw std::runtime_error("member access `." + n.value + "` on `" + obj_name +
+                        "` has no storage in the LLVM backend");
                 Type*  t   = lookup_type(obj_name);
                 Value* obj = B.CreateLoad(t, ptr, obj_name);
                 // For forge structs. forge_fields/forge_types are
@@ -1792,7 +2398,9 @@ public:
                         }
                     }
                 }
-                return obj;
+                (void)obj;
+                throw std::runtime_error("member access `." + n.value +
+                    "` could not be resolved by the LLVM backend");
             }
 
             case NodeKind::SpawnExpr: {
@@ -1813,6 +2421,9 @@ public:
                 // converged meaning across backends (the C++ backends
                 // reject them too).
                 if (auto kv = map_kv_type(n.value); !kv.first.empty()) {
+                    if (xphage::fntype::contains_fn_type(kv.first))
+                        throw std::runtime_error("Map key type '" + kv.first +
+                            "' contains a closure: closures cannot be Map keys (sema XP2064)");
                     if (is_float_key(kv.first))
                         throw std::runtime_error("Map key type '" + kv.first +
                             "' is not supported (keys are int-family, bool, char, or str)");
@@ -1825,15 +2436,24 @@ public:
                         {B.getInt64(kv.first == "str" ? 1 : 0)}, "map");
                 }
                 if (std::string se = set_elem_type(n.value); !se.empty()) {
+                    if (xphage::fntype::contains_fn_type(se))
+                        throw std::runtime_error("Set element type '" + se +
+                            "' contains a closure: closures cannot be Set elements (sema XP2064)");
                     if (is_float_key(se))
                         throw std::runtime_error("Set element type '" + se +
                             "' is not supported (elements are int-family, bool, char, or str)");
                     return spawn_set_handle(se);
                 }
                 // spawn TypeName { field: val, ... }
-                if (!forge_types.count(n.value)) return B.getInt64(0);
+                if (!forge_types.count(n.value))
+                    throw std::runtime_error("spawn of unknown forge '" + n.value +
+                                             "' in the LLVM backend");
                 StructType* st = forge_types.at(n.value);
                 Value* alloca  = entry_alloca(st, n.value + "_spawn");
+                // Zero first: omitted fields without defaults are the
+                // type's default (an empty closure for a closure field,
+                // which the empty-closure guard then panics on).
+                B.CreateStore(Constant::getNullValue(st), alloca);
                 auto& fields   = forge_fields.at(n.value);
                 for (auto& child : n.children) {
                     if (!child) continue;
@@ -1862,7 +2482,12 @@ public:
                             // already apply to whole-forge values.
                             Type* ft = st->getElementType(i);
                             val = coerce_value(val, ft);
-                            B.CreateStore(val, gep);
+                            {
+                                auto tit = forge_field_types.find(n.value);
+                                if (tit != forge_field_types.end() && i < tit->second.size())
+                                    val = deep_clone_value(val, tit->second[i]);
+                            }
+                            B.CreateStore(coerce_value(val, ft), gep);
                         }
                     }
                 }
@@ -1878,7 +2503,13 @@ public:
                             auto fd = dit->second.find(fields[i]);
                             if (fd == dit->second.end()) continue;
                             Value* val = coerce_value(gen_expr(*fd->second), st->getElementType(i));
-                            B.CreateStore(val, B.CreateStructGEP(st, alloca, (unsigned)i));
+                            {
+                                auto tit = forge_field_types.find(n.value);
+                                if (tit != forge_field_types.end() && i < tit->second.size())
+                                    val = deep_clone_value(val, tit->second[i]);
+                            }
+                            B.CreateStore(coerce_value(val, st->getElementType(i)),
+                                          B.CreateStructGEP(st, alloca, (unsigned)i));
                         }
                     }
                 }
@@ -1886,7 +2517,9 @@ public:
             }
 
             default:
-                return B.getInt64(0);
+                throw std::runtime_error("expression kind " +
+                    std::to_string((int)n.kind) +
+                    " is not supported by the LLVM backend yet; use --backend=transpiler or --backend=xil");
         }
     }
 
@@ -2076,6 +2709,9 @@ public:
     // call site or any language-visible semantics.
     bool is_composite_src(const std::string& t) {
         std::string bt = base_type_name(t);
+        // A closure is two words {fn, env}; a tuple is its elements
+        // flattened. Both box/flatten exactly like a forge/enum.
+        if (is_fn_src(bt) || is_tuple_src(bt)) return true;
         return enum_types.count(bt) || enum_decls.count(bt) ||
                forge_types.count(bt) || forge_field_types.count(bt);
     }
@@ -2094,6 +2730,14 @@ public:
     }
     bool type_needs_deep_clone_rec(const std::string& bt,
                                    std::unordered_set<std::string>& visiting) {
+        // Copying a closure shares its environment (shared-box capture
+        // semantics): never clone the env.
+        if (is_fn_src(bt)) return false;
+        if (is_tuple_src(bt)) {
+            for (auto& et : tuple_elem_types(bt))
+                if (type_needs_deep_clone_rec(base_type_name(et), visiting)) return true;
+            return false;
+        }
         if (is_container_src(bt)) return true;
         if (!visiting.insert(bt).second) return false;
         bool r = false;
@@ -2140,6 +2784,10 @@ public:
     // (blob mode for composite elements, content mode for str, plain
     // slot mode otherwise) — shared by SpawnExpr and deep_clone_value.
     Value* spawn_set_handle(const std::string& elem_src) {
+        if (xphage::fntype::contains_fn_type(elem_src))
+            throw std::runtime_error("Set element type '" + elem_src +
+                "' contains a closure: closures have no equality/hash, so they "
+                "cannot be Set elements (sema XP2064)");
         if (is_composite_src(elem_src))
             return B.CreateCall(
                 xprt("xprt_hset_new_blob", opaque_ptr(), {B.getInt64Ty()}),
@@ -2233,6 +2881,7 @@ public:
     // calls to the function being generated.
     Value* deep_clone_value(Value* v, const std::string& src) {
         std::string bt = base_type_name(src);
+        if (is_fn_src(bt)) return v;  // share the environment
         if (is_container_src(bt) || (is_composite_src(bt) && type_needs_deep_clone(bt))) {
             if (v->getType()->isPointerTy() && !is_container_src(bt))
                 v = coerce_value(v, xp_type(bt));   // alloca pointer -> struct value
@@ -2271,6 +2920,24 @@ public:
     // deep_clone_value (a call), so this expansion is always finite.
     Value* emit_clone_body(Value* v, const std::string& src) {
         std::string bt = base_type_name(src);
+        if (is_fn_src(bt)) return v;
+        if (is_tuple_src(bt)) {
+            auto elems = tuple_elem_types(bt);
+            bool any = false;
+            for (auto& et : elems) if (type_needs_deep_clone(et)) { any = true; break; }
+            if (!any) return v;
+            Type* sty = xp_type(bt);
+            Value* tmp = entry_alloca(sty, "tuple_dclone");
+            B.CreateStore(coerce_value(v, sty), tmp);
+            for (size_t i = 0; i < elems.size(); i++) {
+                if (!type_needs_deep_clone(elems[i])) continue;
+                Value* gep = B.CreateStructGEP(sty, tmp, (unsigned)i);
+                Value* fv = B.CreateLoad(sty->getStructElementType((unsigned)i), gep);
+                B.CreateStore(coerce_value(deep_clone_value(fv, elems[i]),
+                                           sty->getStructElementType((unsigned)i)), gep);
+            }
+            return B.CreateLoad(sty, tmp);
+        }
         if (std::string e = vec_elem_type(bt); !e.empty()) {
             Value* c = B.CreateCall(xprt("xprt_vec_clone", opaque_ptr(), {opaque_ptr()}),
                                     {v}, "vec_dclone");
@@ -2410,6 +3077,12 @@ public:
     // loudly (forge_sizing is the cycle guard), never mis-sized.
     unsigned field_words_of(const std::string& t) {
         std::string bt = base_type_name(t);
+        if (is_fn_src(bt)) return 2;
+        if (is_tuple_src(bt)) {
+            unsigned w = 0;
+            for (auto& et : tuple_elem_types(bt)) w += field_words_of(et);
+            return std::max(1u, w);
+        }
         auto eit = enum_types.find(bt);
         if (eit != enum_types.end()) return 1 + std::max(1u, eit->second.slots);
         // An enum reached only through a forge's field may not be sized
@@ -2442,6 +3115,33 @@ public:
     void store_field(Value* payload, Type* arr_ty, unsigned off,
                      const std::string& src, Value* val) {
         std::string bt = base_type_name(src);
+        if (is_fn_src(bt)) {
+            Value* cv = coerce_value(val, closure_ty());
+            for (unsigned k = 0; k < 2; k++) {
+                Value* word = B.CreatePtrToInt(B.CreateExtractValue(cv, {k}), B.getInt64Ty());
+                Value* dst = B.CreateInBoundsGEP(arr_ty, payload,
+                                                 {B.getInt32(0), B.getInt32(off + k)});
+                B.CreateStore(word, dst);
+            }
+            return;
+        }
+        if (is_tuple_src(bt)) {
+            auto elems = tuple_elem_types(bt);
+            Type* sty = xp_type(bt);
+            Value* srcp = val;
+            if (!val->getType()->isPointerTy()) {
+                srcp = entry_alloca(sty, "tuple_tmp");
+                B.CreateStore(coerce_value(val, sty), srcp);
+            }
+            unsigned foff = off;
+            for (size_t i = 0; i < elems.size(); i++) {
+                Value* fv = B.CreateLoad(sty->getStructElementType((unsigned)i),
+                                         B.CreateStructGEP(sty, srcp, (unsigned)i));
+                store_field(payload, arr_ty, foff, elems[i], fv);
+                foff += field_words_of(elems[i]);
+            }
+            return;
+        }
         auto fit = forge_field_types.find(bt);
         if (fit != forge_field_types.end() && forge_types.count(bt)) {
             // Forge payload: flatten the struct into consecutive payload
@@ -2500,6 +3200,30 @@ public:
     // struct VALUE (so callers can store it like any other struct).
     Value* load_field(Value* payload, Type* arr_ty, unsigned off, const std::string& src) {
         std::string bt = base_type_name(src);
+        if (is_fn_src(bt)) {
+            Value* out = Constant::getNullValue(closure_ty());
+            for (unsigned k = 0; k < 2; k++) {
+                Value* sp = B.CreateInBoundsGEP(arr_ty, payload,
+                                                {B.getInt32(0), B.getInt32(off + k)});
+                Value* word = B.CreateLoad(B.getInt64Ty(), sp);
+                out = B.CreateInsertValue(out, B.CreateIntToPtr(word, opaque_ptr()), {k});
+            }
+            return out;
+        }
+        if (is_tuple_src(bt)) {
+            auto elems = tuple_elem_types(bt);
+            Type* sty = xp_type(bt);
+            Value* tmp = entry_alloca(sty, "tuple_val");
+            B.CreateStore(Constant::getNullValue(sty), tmp);
+            unsigned foff = off;
+            for (size_t i = 0; i < elems.size(); i++) {
+                Value* fv = load_field(payload, arr_ty, foff, elems[i]);
+                B.CreateStore(coerce_value(fv, sty->getStructElementType((unsigned)i)),
+                              B.CreateStructGEP(sty, tmp, (unsigned)i));
+                foff += field_words_of(elems[i]);
+            }
+            return B.CreateLoad(sty, tmp);
+        }
         auto fit = forge_field_types.find(bt);
         if (fit != forge_field_types.end() && forge_types.count(bt)) {
             // Forge payload: rebuild the struct into a fresh alloca and
@@ -2565,7 +3289,8 @@ public:
         // nested construction (Result.Ok(Option.Some(3))) has finished
         // building its own alloca first.
         std::vector<Value*> vals;
-        for (auto& a : args) vals.push_back(gen_expr(*a));
+        for (size_t i = 0; i < args.size(); i++)
+            vals.push_back(deep_clone_value(gen_expr(*args[i]), v->field_types[i]));
 
         Value* slot_mem = entry_alloca(e.type, enum_name + "_" + vname);
         // Zero the whole value first so unused payload words are
@@ -2860,6 +3585,10 @@ public:
                     n.children[0]->kind == NodeKind::PropagateExpr) {
                     type_str = propagate_ok_type(*n.children[0]);
                 }
+                if (type_str.empty() && !n.children.empty() && n.children[0]) {
+                    std::string ss = static_src_of(*n.children[0]);
+                    if (needs_src(ss)) type_str = ss;
+                }
                 Type* ty = xp_type(type_str);
                 // No annotation and no struct/enum recovered above: if the
                 // initializer is a call, the callee's ACTUAL LLVM return
@@ -2922,11 +3651,11 @@ public:
                     }
                 }
                 Value* alloca = entry_alloca(ty, n.value);
-                def_var(n.value, alloca, ty);
+                std::string src;
                 {
                     // Remember the SOURCE type where it carries information
                     // the LLVM type erases (Vec<T>'s element type).
-                    std::string src = n.extra;
+                    src = n.extra;
                     if (src.empty() && !n.children.empty() && n.children[0] &&
                         n.children[0]->kind == NodeKind::SpawnExpr)
                         src = n.children[0]->value;
@@ -2974,58 +3703,67 @@ public:
                     if (src.empty() && !n.children.empty() && n.children[0] &&
                         n.children[0]->kind == NodeKind::MemberExpr)
                         src = static_src_of(*n.children[0]);
-                    if (is_container_src(src)) def_var_src(n.value, src);
+                    if (src.empty() && !n.children.empty() && n.children[0])
+                        src = static_src_of(*n.children[0]);
                 }
-                if (!n.children.empty() && n.children[0]) {
-                    Value* init = gen_expr(*n.children[0]);
-                    // Coerce. A SpawnExpr's own gen_expr case (see
-                    // above) returns a ptr — the address of a fresh,
-                    // fully-populated struct alloca — not the struct
-                    // value itself, so when `ty` is now (per this
-                    // fix's own type-inference above) a real struct
-                    // type, `init` and `ty` never matched here even
-                    // after the AtomDecl/xp_type fix alone: storing a
-                    // raw ptr into a struct-typed slot is invalid IR.
-                    // Load through it instead — the struct-type case
-                    // is checked first, alongside (not instead of) the
-                    // existing numeric coercions, since a SpawnExpr
-                    // initializer is the only pointer-typed case that
-                    // can reach here at all (every scalar-typed
-                    // initializer already produces a plain value). A
-                    // CallExpr initializer (the new case just above)
-                    // needs no equivalent load: a function returning a
-                    // struct now correctly returns it BY VALUE (per
-                    // the ReturnStmt fix), so init's type already
-                    // matches ty directly in that case.
-                    if (ty->isStructTy() && init->getType()->isPointerTy()) {
-                        init = B.CreateLoad(ty, init);
-                    } else if (init->getType() != ty) {
-                        if (ty->isDoubleTy() && init->getType()->isIntegerTy())
-                            init = B.CreateSIToFP(init, ty);
-                        else if (ty->isIntegerTy(64) && init->getType()->isDoubleTy())
-                            init = B.CreateFPToSI(init, ty);
-                        else if (ty->isIntegerTy(64) && init->getType()->isIntegerTy(1))
-                            init = B.CreateZExt(init, ty);
-                        else if (ty->isIntegerTy(1) && init->getType()->isIntegerTy(64))
-                            init = B.CreateICmpNE(init, B.getInt64(0));
-                    }
-                    B.CreateStore(init, alloca);
+                // Initializer BEFORE defining the new binding, so a
+                // lambda capturing an outer same-name variable (or
+                // `shadow n = n + 1`) reads the outer binding.
+                Value* init = nullptr;
+                if (!n.children.empty() && n.children[0])
+                    init = gen_expr(*n.children[0]);
+                def_var(n.value, alloca, ty);
+                if (needs_src(src)) def_var_src(n.value, src);
+                if (init) {
+                    std::string bt = xphage::fntype::strip_qualifiers(
+                        src.empty() ? type_str : src);
+                    bool aliasing = n.extra.compare(0,4,"ref ")==0 ||
+                                    n.extra.compare(0,8,"mut_ref ")==0;
+                    init = coerce_value(init, ty);
+                    if (!aliasing) init = deep_clone_value(init, bt);
+                    B.CreateStore(coerce_value(init, ty), alloca);
                 } else {
-                    // Zero-initialise
                     B.CreateStore(Constant::getNullValue(ty), alloca);
                 }
                 break;
             }
 
-            case NodeKind::FluxDecl: {
-                // Store as normal alloca; full reactor hooking via xprt_flux_*
-                Type* ty = xp_type(n.extra);
-                Value* alloca = B.CreateAlloca(ty, nullptr, n.value + "_flux");
-                def_var(n.value, alloca, ty);
-                if (!n.children.empty() && n.children[0]) {
-                    Value* init = gen_expr(*n.children[0]);
-                    B.CreateStore(init, alloca);
+            case NodeKind::TupleDestructure: {
+                if (n.children.size() < 2) break;
+                const ASTNode& ini = *n.children.back();
+                std::string tsrc = static_src_of(ini);
+                auto elems = tuple_elem_types(tsrc);
+                Value* v = gen_expr(ini);
+                Type* tty = static_type_of(ini);
+                if (!tty) tty = v->getType();
+                v = coerce_value(v, tty);
+                for (size_t i = 0; i + 1 < n.children.size(); i++) {
+                    std::string bname = n.children[i]->value;
+                    std::string et = i < elems.size() ? elems[i] : "";
+                    Type* ety = et.empty() ? B.getInt64Ty() : xp_type(et);
+                    Value* ev = (tty->isStructTy() && i < tty->getStructNumElements())
+                        ? B.CreateExtractValue(v, {(unsigned)i})
+                        : (Value*)B.getInt64(0);
+                    ev = deep_clone_value(coerce_value(ev, ety), et);
+                    Value* slot = entry_alloca(ety, bname);
+                    B.CreateStore(coerce_value(ev, ety), slot);
+                    def_var(bname, slot, ety);
+                    if (needs_src(et)) def_var_src(bname, et);
                 }
+                break;
+            }
+
+            case NodeKind::FluxDecl: {
+                Type* ty = xp_type(n.extra);
+                Value* alloca = entry_alloca(ty, n.value + "_flux");
+                Value* init = nullptr;
+                if (!n.children.empty() && n.children[0])
+                    init = gen_expr(*n.children[0]);
+                def_var(n.value, alloca, ty);
+                if (needs_src(n.extra)) def_var_src(n.value, n.extra);
+                if (init) B.CreateStore(coerce_value(
+                    deep_clone_value(coerce_value(init, ty), n.extra), ty), alloca);
+                else B.CreateStore(Constant::getNullValue(ty), alloca);
                 break;
             }
 
@@ -3035,7 +3773,13 @@ public:
                     B.CreateCall(xprt("xprt_beam_newline",B.getVoidTy(),{}));
                     break;
                 }
+                if (is_fn_src(static_src_of(*n.children[0])))
+                    throw std::runtime_error("beam of a closure is not supported "
+                                             "(sema XP2067) in the LLVM backend");
                 Value* v = gen_expr(*n.children[0]);
+                if (v->getType()->isStructTy())
+                    throw std::runtime_error("beam of a closure/composite value is not supported "
+                                             "(sema XP2067) in the LLVM backend");
                 if (attr_ty(*n.children[0]) == "char" && v->getType()->isIntegerTy(32)) {
                     B.CreateCall(xprt("xprt_beam_char", B.getVoidTy(), {B.getInt32Ty()}), {v});
                     break;
@@ -3158,6 +3902,12 @@ public:
                                     : B.CreateFPExt(v, rt);
                         }
                     }
+                    {
+                        auto rit = fn_ret_src_.find(fn->getName().str());
+                        if (rit != fn_ret_src_.end() && !rit->second.empty())
+                            v = deep_clone_value(coerce_value(v, rt), rit->second);
+                        v = coerce_value(v, rt);
+                    }
                     emit_copy_outs();
                     B.CreateRet(v);
                 }
@@ -3232,6 +3982,12 @@ public:
                 // to) copy the builder itself.
                 IRBuilderBase::InsertPoint saved = B.saveIP();
                 B.SetInsertPoint(hentry);
+                auto saved_scopes = scopes;
+                auto saved_self = self_forge_;
+                auto saved_loops = loop_stack;
+                scopes = {saved_scopes.empty() ? Scope() : saved_scopes[0]};
+                self_forge_.clear();
+                loop_stack.clear();
                 push_scope();
                 // The handler is a separate function: the enclosing
                 // pulse's by-reference copy-outs must not be emitted
@@ -3243,6 +3999,9 @@ public:
                 B.CreateRetVoid();
                 cur_copyouts_ = std::move(outer_copyouts);
                 pop_scope();
+                scopes = saved_scopes;
+                self_forge_ = saved_self;
+                loop_stack = saved_loops;
                 B.restoreIP(saved); // restore builder
 
                 // Register handler at startup
@@ -3255,8 +4014,9 @@ public:
 
             // ── vortex (try/catch) ────────────────────────────
             case NodeKind::VortexStmt: {
-                // No exception support in LLVM IR without DWARF/SEH
-                // Emit body inline; catch block emitted in else path
+                if (n.children.size() > 1 && n.children[1])
+                    throw std::runtime_error("vortex with a catch block is not supported "
+                        "by the LLVM backend yet; use --backend=transpiler or --backend=xil");
                 if (!n.children.empty() && n.children[0])
                     gen_block(*n.children[0], fn);
                 break;
@@ -3282,11 +4042,9 @@ public:
                 break;
 
             default:
-                // For anything else that's expression-like, evaluate it
-                if (!n.children.empty())
-                    for (auto& c : n.children)
-                        if (c) gen_stmt(*c, fn);
-                break;
+                throw std::runtime_error("statement kind " +
+                    std::to_string((int)n.kind) +
+                    " is not supported by the LLVM backend yet; use --backend=transpiler or --backend=xil");
         }
     }
 
@@ -3389,27 +4147,23 @@ public:
 
     // ── for i in start..end ──────────────────────────────────
     void gen_for(const ASTNode& n, Function* fn) {
+        if (n.children.size() < 2 || !n.children[0] || !n.children[1])
+            throw std::runtime_error("malformed for statement in the LLVM backend");
         auto& iter_node = n.children[0];
-        bool is_range = iter_node && iter_node->kind == NodeKind::RangeExpr;
-
+        bool is_range = iter_node->kind == NodeKind::RangeExpr;
         BasicBlock* cond_bb = BasicBlock::Create(ctx,"for_cond",fn);
         BasicBlock* body_bb = BasicBlock::Create(ctx,"for_body",fn);
         BasicBlock* step_bb = BasicBlock::Create(ctx,"for_step",fn);
         BasicBlock* end_bb  = BasicBlock::Create(ctx,"for_end",fn);
-
-        // Loop variable: `int` unless the numeric typer found sized range bounds
-        // (`for i in 0..n` with n: u8 counts in a u8, compares unsigned, ...).
-        auto vt = n.attrs.find("var_ty");
-        const std::string vty = vt != n.attrs.end() ? vt->second : std::string();
-        Type* LT = vty.empty() ? B.getInt64Ty() : xp_type(vty);
-        const bool uns = xs_uint(vty);
-        Value* loop_var = entry_alloca(LT, n.value);
-        def_var(n.value, loop_var, LT);
-
         if (is_range) {
+            auto vt = n.attrs.find("var_ty");
+            const std::string vty = vt != n.attrs.end() ? vt->second : std::string();
+            Type* LT = vty.empty() ? B.getInt64Ty() : xp_type(vty);
+            const bool uns = xs_uint(vty);
+            // Bounds evaluated before the loop variable is defined.
             Value* start = gen_expr(*iter_node->children[0]);
             Value* limit = gen_expr(*iter_node->children[1]);
-            // Allocate limit
+            Value* loop_var = entry_alloca(LT, n.value);
             Value* lim_var = entry_alloca(LT, "for_lim");
             if (start->getType()->isFloatingPointTy()) start = B.CreateFPToSI(start, LT);
             if (limit->getType()->isFloatingPointTy()) limit = B.CreateFPToSI(limit, LT);
@@ -3417,28 +4171,67 @@ public:
             limit = fit_numeric(limit, LT, !uns);
             B.CreateStore(start, loop_var);
             B.CreateStore(limit, lim_var);
-
+            push_scope();
+            def_var(n.value, loop_var, LT);
             loop_stack.push_back({step_bb, end_bb});
             B.CreateBr(cond_bb);
             B.SetInsertPoint(cond_bb);
             Value* cur = B.CreateLoad(LT, loop_var, "cur");
             Value* lim = B.CreateLoad(LT, lim_var, "lim");
-            Value* c   = uns ? B.CreateICmpULT(cur, lim) : B.CreateICmpSLT(cur, lim);
+            Value* c = uns ? B.CreateICmpULT(cur, lim) : B.CreateICmpSLT(cur, lim);
             B.CreateCondBr(c, body_bb, end_bb);
             B.SetInsertPoint(body_bb);
-            push_scope();
             gen_block(*n.children[1], fn);
-            pop_scope();
             if (!xp_has_terminator(B.GetInsertBlock())) B.CreateBr(step_bb);
             B.SetInsertPoint(step_bb);
             Value* next = B.CreateAdd(B.CreateLoad(LT, loop_var), ConstantInt::get(LT, 1));
             B.CreateStore(next, loop_var);
             B.CreateBr(cond_bb);
             loop_stack.pop_back();
+            pop_scope();
         } else {
-            // Used to emit an EMPTY loop here: the body was silently never run.
-            throw std::runtime_error("`for " + n.value + " in <collection>` is not supported by the "
-                "LLVM backend yet (only `for x in a..b`); use --backend=transpiler");
+            // for x in Vec<T>: snapshot the Vec once, iterate by index.
+            std::string isrc = static_src_of(*iter_node);
+            std::string elem = vec_elem_type(isrc);
+            if (elem.empty())
+                throw std::runtime_error("`for " + n.value + " in <collection>` is only supported "
+                    "over a Vec or a range `a..b` in the LLVM backend (iterable type '" +
+                    isrc + "')");
+            Value* handle = gen_expr(*iter_node);
+            handle = deep_clone_value(handle, isrc);
+            Value* snap = entry_alloca(opaque_ptr(), "for_snap");
+            B.CreateStore(handle, snap);
+            Value* idx_var = entry_alloca(B.getInt64Ty(), "for_idx");
+            B.CreateStore(B.getInt64(0), idx_var);
+            Type* ET = xp_type(elem);
+            Value* loop_var = entry_alloca(ET, n.value);
+            push_scope();
+            def_var(n.value, loop_var, ET);
+            if (needs_src(elem)) def_var_src(n.value, elem);
+            loop_stack.push_back({step_bb, end_bb});
+            B.CreateBr(cond_bb);
+            B.SetInsertPoint(cond_bb);
+            Value* idx = B.CreateLoad(B.getInt64Ty(), idx_var, "for_i");
+            Value* len = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}),
+                                      {B.CreateLoad(opaque_ptr(), snap)});
+            B.CreateCondBr(B.CreateICmpSLT(idx, len), body_bb, end_bb);
+            B.SetInsertPoint(body_bb);
+            {
+                Value* i2 = B.CreateLoad(B.getInt64Ty(), idx_var);
+                Value* raw = B.CreateCall(
+                    xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                    {B.CreateLoad(opaque_ptr(), snap), i2});
+                Value* ev = load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                B.CreateStore(coerce_value(ev, ET), loop_var);
+            }
+            gen_block(*n.children[1], fn);
+            if (!xp_has_terminator(B.GetInsertBlock())) B.CreateBr(step_bb);
+            B.SetInsertPoint(step_bb);
+            Value* next = B.CreateAdd(B.CreateLoad(B.getInt64Ty(), idx_var), B.getInt64(1));
+            B.CreateStore(next, idx_var);
+            B.CreateBr(cond_bb);
+            loop_stack.pop_back();
+            pop_scope();
         }
         B.SetInsertPoint(end_bb);
     }
@@ -3513,10 +4306,12 @@ public:
                                 Value* val = load_field(payload, arr_ty, var->field_off[idx],
                                                         var->field_types[idx]);
                                 Type*  vty = xp_type(var->field_types[idx]);
+                                val = deep_clone_value(coerce_value(val, vty),
+                                                       var->field_types[idx]);
                                 Value* home = entry_alloca(vty, bname);
-                                B.CreateStore(val, home);
+                                B.CreateStore(coerce_value(val, vty), home);
                                 def_var(bname, home, vty);
-                                if (!vec_elem_type(var->field_types[idx]).empty())
+                                if (needs_src(var->field_types[idx]))
                                     def_var_src(bname, var->field_types[idx]);
                             }
                             idx++;
@@ -3677,6 +4472,14 @@ public:
     std::unordered_map<std::string, ExternShape> extern_shapes;
 
     Function* gen_extern(const ASTNode& n) {
+        if (xphage::fntype::contains_fn_type(n.extra2))
+            throw std::runtime_error("extern pulse `" + n.value +
+                "` returns a closure: closures have no C ABI in the LLVM backend");
+        for (auto& c : n.children)
+            if (c && c->kind == NodeKind::FieldDecl &&
+                xphage::fntype::contains_fn_type(c->extra))
+                throw std::runtime_error("extern pulse `" + n.value +
+                    "` takes a closure parameter: closures have no C ABI in the LLVM backend");
         if (Function* existing = M.getFunction(n.value)) return existing;
         {
             ExternShape sh;
@@ -3833,7 +4636,8 @@ public:
         if (is_main && !pending_flux_inits_.empty()) {
             for (auto& [g, init] : pending_flux_inits_) {
                 Value* v = gen_expr(*init);
-                B.CreateStore(v, g);
+                Type* gt = g->getValueType();
+                B.CreateStore(coerce_value(v, gt), g);
             }
             pending_flux_inits_.clear();
         }
@@ -3856,6 +4660,10 @@ public:
                     Value* local = B.CreateAlloca(sty, nullptr, params[i].first);
                     B.CreateStore(B.CreateLoad(sty, &arg, params[i].first + ".in"), local);
                     def_var(params[i].first, local, sty);
+                    {
+                        std::string bt = xphage::fntype::strip_qualifiers(params[i].second);
+                        if (needs_src(bt)) def_var_src(params[i].first, bt);
+                    }
                     if (is_mut) cur_copyouts_.push_back({&arg, local, sty});
                     i++;
                     continue;
@@ -3876,7 +4684,7 @@ public:
                 bool qualified = pty.compare(0, 4, "ref ") == 0 ||
                                  pty.compare(0, 8, "mut_ref ") == 0 ||
                                  pty.compare(0, 4, "own ") == 0;
-                if (!qualified && is_container_src(pty)) {
+                if (!qualified && type_needs_deep_clone(pty)) {
                     // Deep value copy (deep_clone_value): the runtime
                     // clone copies the slot array/table, and any
                     // element that itself contains a container is
@@ -3887,9 +4695,11 @@ public:
                     incoming = deep_clone_value(&arg, pty);
                 }
             }
-            B.CreateStore(incoming, alloca);
+            B.CreateStore(coerce_value(incoming, aty), alloca);
             def_var(params[i].first, alloca, aty);
-            if (is_container_src(params[i].second)) def_var_src(params[i].first, params[i].second);
+            if (needs_src(params[i].second))
+                def_var_src(params[i].first,
+                            xphage::fntype::strip_qualifiers(params[i].second));
             i++;
         }
 
@@ -4130,6 +4940,7 @@ public:
                     FunctionType* ft = FunctionType::get(xp_type(m->extra2), pts, false);
                     Function* fn = Function::Create(ft, Function::ExternalLinkage, nm, M);
                     def_fn(nm, fn);
+                    if (!m->extra2.empty()) fn_ret_src_[nm] = m->extra2;
                 }
             }
         }
@@ -4182,6 +4993,7 @@ public:
                     "flux." + top->value);
                 scopes[0].vars[top->value] = g;
                 scopes[0].var_types[top->value] = ty;
+                if (needs_src(top->extra)) scopes[0].var_src[top->value] = top->extra;
                 if (!top->children.empty() && top->children[0])
                     pending_flux_inits_.push_back({g, top->children[0].get()});
             }
@@ -4204,16 +5016,19 @@ public:
             // as an integer and reads produced address garbage.
             for (auto& top : prog) {
                 if (!top || (top->kind != NodeKind::ConstDecl &&
-                             top->kind != NodeKind::AtomDecl)) continue;
+                             top->kind != NodeKind::AtomDecl &&
+                             top->kind != NodeKind::ShadowDecl)) continue;
                 if (top->extra.empty()) continue;
                 Type* ty = xp_type(top->extra);
                 if (!ty->isIntegerTy() && !ty->isFloatingPointTy() &&
                     !ty->isPointerTy()) continue;
                 auto* g = new GlobalVariable(M, ty, /*isConstant=*/false,
                     GlobalValue::InternalLinkage, Constant::getNullValue(ty),
-                    (top->kind == NodeKind::ConstDecl ? "const." : "atom.") + top->value);
+                    (top->kind == NodeKind::ConstDecl ? "const."
+                     : top->kind == NodeKind::ShadowDecl ? "shadow." : "atom.") + top->value);
                 scopes[0].vars[top->value] = g;
                 scopes[0].var_types[top->value] = ty;
+                if (needs_src(top->extra)) scopes[0].var_src[top->value] = top->extra;
                 precreated_globals_.insert(top->value);
                 if (!top->children.empty() && top->children[0])
                     pending_flux_inits_.push_back({g, top->children[0].get()});
@@ -4278,7 +5093,7 @@ public:
                     def_var(top->value, a, ty);
                     if (!top->children.empty() && top->children[0]) {
                         Value* v = gen_expr(*top->children[0]);
-                        B.CreateStore(v, a);
+                        B.CreateStore(coerce_value(v, ty), a);
                     }
                     break;
                 }
@@ -4311,9 +5126,35 @@ public:
                         "atom." + top->value);
                     scopes[0].vars[top->value] = g;
                     scopes[0].var_types[top->value] = aty;
+                    if (needs_src(top->extra)) scopes[0].var_src[top->value] = top->extra;
                     if (!top->children.empty() && top->children[0]) {
                         Value* v = gen_expr(*top->children[0]);
-                        B.CreateStore(v, g);
+                        B.CreateStore(coerce_value(deep_clone_value(
+                            coerce_value(v, g->getValueType()), top->extra),
+                            g->getValueType()), g);
+                    }
+                    break;
+                }
+
+                case NodeKind::ShadowDecl: {
+                    Type* aty = top->extra.empty() ? nullptr : xp_type(top->extra);
+                    bool scalar_global = aty && (aty->isIntegerTy() ||
+                                                aty->isFloatingPointTy() ||
+                                                aty->isPointerTy());
+                    if (!scalar_global) {
+                        if (implicit_main) gen_stmt(*top, implicit_main);
+                        break;
+                    }
+                    if (!implicit_main) break; // pre-created above
+                    auto* g = new GlobalVariable(M, aty, /*isConstant=*/false,
+                        GlobalValue::InternalLinkage, Constant::getNullValue(aty),
+                        "shadow." + top->value);
+                    scopes[0].vars[top->value] = g;
+                    scopes[0].var_types[top->value] = aty;
+                    if (needs_src(top->extra)) scopes[0].var_src[top->value] = top->extra;
+                    if (!top->children.empty() && top->children[0]) {
+                        Value* v = gen_expr(*top->children[0]);
+                        B.CreateStore(coerce_value(v, aty), g);
                     }
                     break;
                 }
@@ -4369,9 +5210,12 @@ public:
                         "const." + top->value);
                     scopes[0].vars[top->value] = g;
                     scopes[0].var_types[top->value] = ty;
+                if (needs_src(top->extra)) scopes[0].var_src[top->value] = top->extra;
                     if (!top->children.empty() && top->children[0] && implicit_main) {
                         Value* v = gen_expr(*top->children[0]);
-                        B.CreateStore(v, g);
+                        B.CreateStore(coerce_value(deep_clone_value(
+                            coerce_value(v, g->getValueType()), top->extra),
+                            g->getValueType()), g);
                     }
                     break;
                 }
@@ -4424,9 +5268,12 @@ public:
                         "flux." + top->value);
                     scopes[0].vars[top->value] = g;
                     scopes[0].var_types[top->value] = ty;
+                if (needs_src(top->extra)) scopes[0].var_src[top->value] = top->extra;
                     if (!top->children.empty() && top->children[0]) {
                         Value* v = gen_expr(*top->children[0]);
-                        B.CreateStore(v, g);
+                        B.CreateStore(coerce_value(deep_clone_value(
+                            coerce_value(v, g->getValueType()), top->extra),
+                            g->getValueType()), g);
                     }
                     break;
                 }
