@@ -1,0 +1,11 @@
+const OFFSET: int = 5
+forge Box {
+    f: pulse(int) -> int = |x: int| x + OFFSET
+    n: int = 1
+}
+pulse main() -> int {
+    atom b = spawn Box {}
+    beam b.f(37)
+    beam b.n
+    return 0
+}
