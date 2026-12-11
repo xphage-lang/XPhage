@@ -718,6 +718,109 @@ check_eq "package ~link names are left alone" "$(run "$DIR/stage5/package_links.
 check_eq "malformed f-string interpolation is XP1000" "$(err_code "$DIR/stage5/err_fstring_bad_interp.xp")" "XP1000"
 check_eq "--explain XP3001 prints the move explanation" "$("$XPHAGE" --explain XP3001 2>/dev/null | head -1)" "error[XP3001]: use of moved value"
 
+
+section "Stage 6: crypt stdlib + existing gaps (char methods, chained calls, probe bindings, enum/forge ==, f-string Map key, float %, mutable globals)"
+check_eq "crypt: hash/HMAC/encoding published vectors + hash_file" "$(run "$DIR/stage6/crypt_hash_encoding.xp")" "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f
+a9993e364706816aba3e25717850c26c9cd0d89d
+900150983cd24fb0d6963f7d28e17f72
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8
+aGVsbG8gd29ybGQ/
+hello world?
+
+-__-
+fbfffe
+4142
+AB
+MZXW6YTBOI======
+MY======
+ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+check_eq "crypt: AES-256-GCM deterministic ct, Ed25519/X25519 RFC vectors + roundtrips" "$(run "$DIR/stage6/crypt_aes_ed_x25519.xp")" "2f67ba77aac5a37efe61f0e8dc7abfa1a38b937a4621f681b53acad54a
+hello aes gcm
+0
+0
+64
+24
+64
+true
+64
+64
+128
+true
+false
+false
+false
+4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742
+true"
+check_eq "crypt: RSA OAEP/PSS roundtrips, PEM shapes" "$(run "$DIR/stage6/crypt_rsa.xp")" "2048
+-----BEGIN PUBLIC KEY-----
+-----BEGIN PRIVATE KEY-----
+512
+secret message
+512
+true
+false
+false"
+check_eq "crypt: secure random shapes, rand_int range, UUID v4/v7" "$(run "$DIR/stage6/crypt_random_uuid.xp")" "32
+0
+43
+5
+true
+36
+4
+36
+7"
+check_eq "char-receiver instance methods (impl char)" "$(run "$DIR/stage6/char_methods.xp")" "true
+false
+!
+qq"
+check_eq "chained method calls on call results" "$(run "$DIR/stage6/chained_calls.xp")" "2
+3
+5
+2
+21
+42
+21"
+check_eq "str/int method calls on probe bindings" "$(run "$DIR/stage6/probe_binding_methods.xp")" "5
+el
+104
+42
+5"
+check_eq "single-expression probe arm with user-pulse call" "$(run "$DIR/stage6/probe_single_expr.xp")" "show=7
+two
+done"
+check_eq "structural ==/!= enum/forge/Vec/Map/Set/recursive Json" "$(run "$DIR/stage6/enum_forge_eq.xp")" "true
+true
+true
+false
+true
+true
+true
+true
+true
+true
+true
+true
+true
+true
+false"
+check_eq "f-string Map key + Set identity/dedup" "$(run "$DIR/stage6/fstring_map_key_set.xp")" "42
+true
+1
+2
+true
+2
+true"
+check_eq "float % fmod + mutable top-level shadow globals" "$(run "$DIR/stage6/float_mod_global_shadow.xp")" "1.5
+-1.5
+1.5
+12
+hi"
+check_eq "ai declared-only call is XP2072" "$(err_code "$DIR/stage6/err_ai_declared_only.xp")" "XP2072"
+check_eq "removed crypt argon2 is XP2002 (not declared)" "$(err_code "$DIR/stage6/err_crypt_removed.xp")" "XP2002"
+check_eq "--explain XP2072 prints the declared-only explanation" "$("$XPHAGE" --explain XP2072 2>/dev/null | head -1)" "error[XP2072]: declared-only stdlib module function"
+
 echo "══════════════════════════════════════════════"
 printf "  ${G}PASS${X}: %-3d   ${R}FAIL${X}: %-3d   Total: %d\n" "$PASS" "$FAIL" "$((PASS+FAIL))"
 
