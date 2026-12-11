@@ -1,0 +1,8 @@
+pulse inner(x: int) -> int { return x * 3 }
+pulse outer(x: int) -> int { return inner(x) + inner(x + 1) }
+pulse shout(s: str) { beam s }
+pulse main() -> int {
+    shout("nested")
+    beam outer(10)
+    return 7
+}
