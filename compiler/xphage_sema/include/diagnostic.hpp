@@ -102,4 +102,11 @@ std::string format_diagnostic(const Diagnostic& d,
                                const std::string& source_line = "",
                                bool use_color = true);
 
+// Long-form explanation for a diagnostic code (`xphage --explain
+// XP3001`, modeled on `rustc --explain`): what it means, a minimal
+// wrong shape, and the usual fix. nullopt for an unknown code.
+std::optional<std::string> explain_code(const std::string& code);
+// Every code explain_code knows, in registry order.
+std::vector<std::string> explainable_codes();
+
 } // namespace xphage::diag
