@@ -1,0 +1,199 @@
+forge Counter {
+    n: int
+    bump: pulse(int) -> int
+}
+forge Box2 {
+    v: int
+}
+enum Handler {
+    None
+    Some(pulse(int) -> int)
+}
+pulse double_it(x: int) -> int { return x * 2 }
+pulse apply(f: pulse(int) -> int, x: int) -> int { return f(x) }
+pulse make_adder(n: int) -> pulse(int) -> int {
+    return |x: int| x + n
+}
+pulse map_ints(v: Vec<int>, f: pulse(int) -> int) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> { }
+    for x in v {
+        out.push(f(x))
+    }
+    return out
+}
+pulse filter_ints(v: Vec<int>, keep: pulse(int) -> bool) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < v.len() {
+        if keep(v.get(i)) {
+            out.push(v.get(i))
+        }
+        i += 1
+    }
+    return out
+}
+pulse map_generic<T>(v: Vec<T>, f: pulse(T) -> T) -> Vec<T> {
+    shadow out: Vec<T> = spawn Vec<T> { }
+    for x in v {
+        out.push(f(x))
+    }
+    return out
+}
+impl Box2 {
+    pulse make_getter(self) -> pulse() -> int {
+        return || self.v
+    }
+    pulse make_bumper(self) -> pulse(int) -> int {
+        return |d: int| -> int {
+            self.v += d
+            return self.v
+        }
+    }
+}
+pulse main() -> int {
+    // bind + call + snapshot
+    shadow base = 10
+    atom add_base = |x: int| x + base
+    base = 99
+    beam add_base(1)
+    // counter shared box
+    shadow c = 0
+    atom inc = || -> int {
+        c += 1
+        return c
+    }
+    atom inc2 = inc
+    beam inc()
+    beam inc2()
+    beam c
+    // pass / return / named pulse value
+    beam apply(|x: int| x + 5, 37)
+    beam make_adder(5)(37)
+    atom d = double_it
+    beam d(21)
+    beam apply(double_it, 3)
+    // nested + capturing closure + compose
+    atom outer = |a: int| -> pulse(int) -> int {
+        return |b: int| a + b
+    }
+    beam outer(30)(12)
+    atom compose = |f: pulse(int) -> int, g: pulse(int) -> int| -> pulse(int) -> int {
+        return |x: int| f(g(x))
+    }
+    beam compose(double_it, make_adder(1))(20)
+    // Vec of closures + index assignment
+    shadow fs: Vec<pulse(int) -> int> = spawn Vec<pulse(int) -> int> { }
+    fs.push(|x: int| x + 1)
+    fs.push(double_it)
+    fs.push(make_adder(100))
+    beam fs.get(0)(41)
+    beam fs[1](21)
+    fs[0] = |x: int| x * 10
+    beam fs[0](4)
+    shadow total = 0
+    for f in fs {
+        total += f(1)
+    }
+    beam total
+    // forge field closure
+    shadow ctr = spawn Counter { n: 7, bump: |x: int| x + 7 }
+    beam ctr.bump(35)
+    ctr.bump = make_adder(1000)
+    beam ctr.bump(1)
+    beam ctr.n
+    // Map value closure
+    shadow m: Map<str, pulse(int) -> int> = spawn Map<str, pulse(int) -> int> { }
+    m.set("inc", |x: int| x + 1)
+    beam m.get("inc")(41)
+    // enum payload closure
+    atom h = Handler.Some(|x: int| x + 2)
+    probe h {
+        diverge Handler.Some(f) -> beam f(40)
+        diverge Handler.None -> beam 0
+    }
+    // map/filter written in XPhage
+    shadow v: Vec<int> = spawn Vec<int> { }
+    v.push(1)
+    v.push(2)
+    v.push(3)
+    v.push(4)
+    atom mapped = map_ints(v, |x| x * x)
+    beam mapped.get(0) + mapped.get(1) + mapped.get(2) + mapped.get(3)
+    atom evens = filter_ints(v, |x| x % 2 == 0)
+    beam evens.len()
+    beam evens.get(0) + evens.get(1)
+    atom gmapped = map_generic(v, |x| x + 10)
+    beam gmapped.get(3)
+    // capture Vec snapshot + persistence
+    shadow bag: Vec<int> = spawn Vec<int> { }
+    bag.push(5)
+    atom bag_sum = || -> int {
+        bag.push(1)
+        shadow s = 0
+        for x in bag {
+            s += x
+        }
+        return s
+    }
+    bag.push(100)
+    beam bag_sum()
+    beam bag_sum()
+    beam bag.len()
+    // capture forge snapshot
+    shadow bx = spawn Box2 { v: 3 }
+    atom bx_bump = |d: int| -> int {
+        bx.v += d
+        return bx.v
+    }
+    beam bx_bump(4)
+    beam bx_bump(4)
+    beam bx.v
+    // self capture
+    shadow b2 = spawn Box2 { v: 50 }
+    atom getter = b2.make_getter()
+    b2.v = 60
+    beam getter()
+    atom bumper = b2.make_bumper()
+    beam bumper(5)
+    beam bumper(5)
+    beam b2.v
+    // void closure + multi-type params
+    shadow seen = 0
+    atom note = |x: int| -> void {
+        seen += x
+    }
+    note(5)
+    note(7)
+    beam seen
+    atom greet = |name: str, punct: bool| -> str {
+        if punct {
+            return "hi " + name + "!"
+        }
+        return "hi " + name
+    }
+    beam greet("nahid", true)
+    beam greet("nahid", false)
+    atom area = |w: float, h: float| w * h
+    beam area(2.5, 4.0)
+    // immediate lambda + pipeline
+    beam (|x: int| x + 1)(41)
+    atom plus1 = |x: int| x + 1
+    beam 41 |> plus1
+    // shadowing inside lambda does not touch capture
+    shadow sh = 1
+    atom shadow_test = || -> int {
+        shadow sh = 100
+        sh += 1
+        return sh
+    }
+    beam shadow_test()
+    beam sh
+    // block shadowing in ordinary code
+    shadow blk = 1
+    if true {
+        shadow blk = 2
+        beam blk
+    }
+    beam blk
+    return 0
+}
