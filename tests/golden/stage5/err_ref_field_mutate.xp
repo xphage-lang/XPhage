@@ -1,0 +1,7 @@
+forge Counter { n: int }
+pulse bad(c: ref Counter) { c.n = 99 }
+pulse main() {
+    shadow c = spawn Counter { n: 1 }
+    bad(c)
+    beam c.n
+}
