@@ -1,4 +1,5 @@
 #include "../include/monomorphize.hpp"
+#include "xphage/fn_type.hpp"
 #include <unordered_map>
 #include <unordered_set>
 #include <functional>
@@ -99,6 +100,19 @@ void substitute_types_in_subtree(const ASTNodePtr& n,
             if (it != subst.end()) n->value = it->second + n->value.substr(cc);
         }
     }
+    // Closure annotations (sema): fn_type / pulse_value are pure type
+    // strings; in captures only the type after each entry's first
+    // colon is a type — a captured variable may share a type
+    // parameter's name and must not be renamed.
+    for (const char* key : {"fn_type", "pulse_value"}) {
+        auto it = n->attrs.find(key);
+        if (it != n->attrs.end()) it->second = substitute_type_string(it->second, subst);
+    }
+    if (auto it = n->attrs.find("captures"); it != n->attrs.end()) {
+        auto caps = fntype::parse_captures(it->second);
+        for (auto& c : caps) c.second = substitute_type_string(c.second, subst);
+        it->second = fntype::encode_captures(caps);
+    }
     for (auto& c : n->children) substitute_types_in_subtree(c, subst);
 }
 
@@ -160,10 +174,27 @@ std::string infer_arg_type(const ASTNodePtr& arg,
                            const std::unordered_set<std::string>* enums = nullptr) {
     if (!arg) return "";
     switch (arg->kind) {
+        case NodeKind::LambdaExpr: {
+            auto it = arg->attrs.find("fn_type");
+            return it == arg->attrs.end() ? std::string() : it->second;
+        }
         case NodeKind::Identifier: {
+            if (auto it = arg->attrs.find("pulse_value"); it != arg->attrs.end())
+                return it->second;
             if (!vars) return "";
             auto vit = vars->find(arg->value);
             return vit == vars->end() ? std::string() : vit->second;
+        }
+        case NodeKind::IndexExpr: {
+            if (arg->children.empty()) return "";
+            std::string rt = infer_arg_type(arg->children[0], vars, enums);
+            std::string base;
+            size_t lt = rt.find('<');
+            if (lt == std::string::npos || rt.empty() || rt.back() != '>') return "";
+            base = rt.substr(0, lt);
+            if (base != "Vec") return "";
+            auto args = fntype::split_top_level(rt.substr(lt + 1, rt.size() - lt - 2));
+            return args.size() == 1 ? args[0] : std::string();
         }
         case NodeKind::IntLit:
         case NodeKind::FloatLit: {
@@ -222,6 +253,13 @@ std::string infer_arg_type(const ASTNodePtr& arg,
         // call taking `ks` (vec_sorted(ks)) could not infer its type
         // argument and was left unspecialized.
         case NodeKind::CallExpr: {
+            // Call through a closure value: result is its return type.
+            if (!arg->children.empty() && arg->children[0]) {
+                std::string ct = infer_arg_type(arg->children[0], vars, enums);
+                std::vector<std::string> ps;
+                std::string r;
+                if (fntype::split_fn_type(ct, ps, r)) return r;
+            }
             if (arg->children.empty() || !arg->children[0] ||
                 arg->children[0]->kind != NodeKind::MemberExpr ||
                 arg->children[0]->children.empty() || !arg->children[0]->children[0])
@@ -242,18 +280,8 @@ std::string infer_arg_type(const ASTNodePtr& arg,
             size_t lt = rt.find('<');
             if (lt == std::string::npos || rt.empty() || rt.back() != '>') return "";
             std::string base = rt.substr(0, lt);
-            std::vector<std::string> targs;
-            {
-                std::string inner = rt.substr(lt + 1, rt.size() - lt - 2);
-                std::string cur; int depth = 0;
-                for (char c : inner) {
-                    if (c == '<') depth++;
-                    if (c == '>') depth--;
-                    if (c == ',' && depth == 0) { targs.push_back(cur); cur.clear(); }
-                    else if (c != ' ') cur += c;
-                }
-                if (!cur.empty()) targs.push_back(cur);
-            }
+            std::vector<std::string> targs =
+                fntype::split_top_level(rt.substr(lt + 1, rt.size() - lt - 2));
             if (base == "Vec" && targs.size() == 1) {
                 if (method == "get" || method == "at" || method == "pop" || method == "remove_at" ||
                     method == "set" || method == "first" || method == "last")
@@ -348,6 +376,12 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
                 looks_like_builtin_collection(n->extra) ||
                 looks_like_builtin_collection(n->extra2)) {
                 has_builtin_collections = true;
+            } else {
+                for (auto& kv : n->attrs)
+                    if (kv.second.find("Vec<") != std::string::npos ||
+                        kv.second.find("Map<") != std::string::npos ||
+                        kv.second.find("Set<") != std::string::npos)
+                        has_builtin_collections = true;
             }
         }
         if (n->kind == NodeKind::PulseDecl || n->kind == NodeKind::AsyncPulseDecl ||
@@ -445,21 +479,12 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
     // -> {"K", "Vec<V>"}. Returns empty (and leaves `base` as the whole
     // string) when the string has no angle brackets.
     auto split_type_string = [](const std::string& s, std::string& base) {
-        std::vector<std::string> out;
         size_t lt = s.find('<');
-        if (lt == std::string::npos || s.empty() || s.back() != '>') { base = s; return out; }
+        if (lt == std::string::npos || s.empty() || s.back() != '>') { base = s; return std::vector<std::string>{}; }
         base = s.substr(0, lt);
-        std::string args = s.substr(lt + 1, s.size() - lt - 2);
-        std::string cur;
-        int depth = 0;
-        for (char c : args) {
-            if (c == '<') depth++;
-            if (c == '>') depth--;
-            if (c == ',' && depth == 0) { out.push_back(cur); cur.clear(); }
-            else if (c != ' ') cur += c;
-        }
-        if (!cur.empty()) out.push_back(cur);
-        return out;
+        // split_top_level: the `>` of a function type's `->` is not
+        // a closing bracket ("Map<pulse(int) -> int, str>").
+        return fntype::split_top_level(s.substr(lt + 1, s.size() - lt - 2));
     };
 
     // Unifies a generic parameter's declared type pattern against a
@@ -499,6 +524,31 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
                 auto it = subst.find(pn);
                 if (it == subst.end()) { subst[pn] = concrete; return true; }
                 return it->second == concrete;
+            }
+        }
+        // Function-type pattern: pulse(T) -> T vs pulse(int) -> int.
+        {
+            std::vector<std::string> pp, cp;
+            std::string pr, cr;
+            if (fntype::split_fn_type(pattern, pp, pr)) {
+                if (!fntype::split_fn_type(concrete, cp, cr)) return false;
+                if (pp.size() != cp.size()) return false;
+                for (size_t i = 0; i < pp.size(); i++)
+                    if (!unify_type(pp[i], cp[i], param_names, subst)) return false;
+                return unify_type(pr, cr, param_names, subst);
+            }
+            auto tuple_elems = [](const std::string& t) {
+                if (t.size() < 2 || t.front() != '(' || t.back() != ')')
+                    return std::vector<std::string>{};
+                return fntype::split_top_level(t.substr(1, t.size() - 2));
+            };
+            auto pe = tuple_elems(pattern);
+            if (!pe.empty()) {
+                auto ce = tuple_elems(concrete);
+                if (pe.size() != ce.size()) return false;
+                for (size_t i = 0; i < pe.size(); i++)
+                    if (!unify_type(pe[i], ce[i], param_names, subst)) return false;
+                return true;
             }
         }
         // Not a type parameter and no angle brackets: a plain type
@@ -556,22 +606,38 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
     // struct, and the outer field would name a type nobody emitted.
     std::function<void(const ASTNodePtr&)> concretize_subtree;
     instantiate_generic_type = [&](const std::string& type_str) -> std::string {
-        size_t lt = type_str.find('<');
-        if (lt == std::string::npos || type_str.back() != '>') return type_str;
-        std::string base = type_str.substr(0, lt);
-        std::string args_str = type_str.substr(lt + 1, type_str.size() - lt - 2);
-        std::vector<std::string> type_args;
-        {
-            std::string cur;
-            int depth = 0;
-            for (char c : args_str) {
-                if (c == '<') depth++;
-                if (c == '>') depth--;
-                if (c == ',' && depth == 0) { type_args.push_back(cur); cur.clear(); }
-                else if (c != ' ') cur += c;
-            }
-            if (!cur.empty()) type_args.push_back(cur);
+        // Ownership qualifier: instantiate inside, keep the qualifier
+        // ("ref Vec<Box<int>>" -> "ref Vec<Box__int>").
+        for (const char* pre : {"mut_ref ", "own ", "ref "}) {
+            std::string p = pre;
+            if (type_str.compare(0, p.size(), p) == 0)
+                return p + instantiate_generic_type(type_str.substr(p.size()));
         }
+        // Function type: instantiate parameter/return types in place
+        // (pulse(Box<int>) -> Box<int>), keeping the pulse(...) shape.
+        {
+            std::vector<std::string> ps;
+            std::string r;
+            if (fntype::split_fn_type(type_str, ps, r)) {
+                for (auto& x : ps) x = instantiate_generic_type(x);
+                return fntype::make_fn_type(ps, instantiate_generic_type(r));
+            }
+            if (type_str.size() >= 2 && type_str.front() == '(' && type_str.back() == ')') {
+                auto elems = fntype::split_top_level(
+                    type_str.substr(1, type_str.size() - 2));
+                std::string out = "(";
+                for (size_t i = 0; i < elems.size(); i++) {
+                    if (i) out += ", ";
+                    out += instantiate_generic_type(elems[i]);
+                }
+                return out + ")";
+            }
+        }
+        size_t lt = type_str.find('<');
+        if (lt == std::string::npos || type_str.empty() || type_str.back() != '>') return type_str;
+        std::string base = type_str.substr(0, lt);
+        std::vector<std::string> type_args = fntype::split_top_level(
+            type_str.substr(lt + 1, type_str.size() - lt - 2));
         // Builtin Vec<T>/Map<K,V>/Set<T> collections: checked first so a
         // genuine builtin-collection use is intercepted before the
         // user-generics lookup below, but only when no user ForgeDecl/
@@ -688,6 +754,15 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
         if (!x) return;
         if (!x->extra.empty())  x->extra  = instantiate_generic_type(x->extra);
         if (!x->extra2.empty()) x->extra2 = instantiate_generic_type(x->extra2);
+        for (const char* key : {"fn_type", "pulse_value"}) {
+            auto it = x->attrs.find(key);
+            if (it != x->attrs.end()) it->second = instantiate_generic_type(it->second);
+        }
+        if (auto it = x->attrs.find("captures"); it != x->attrs.end()) {
+            auto caps = fntype::parse_captures(it->second);
+            for (auto& c : caps) c.second = instantiate_generic_type(c.second);
+            it->second = fntype::encode_captures(caps);
+        }
         if (x->kind == NodeKind::SpawnExpr && !x->value.empty()) {
             x->value = instantiate_generic_type(x->value);
         }
@@ -780,15 +855,7 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
         {
             auto tait = subj.children[0]->attrs.find("type_args");
             if (tait != subj.children[0]->attrs.end()) {
-                std::vector<std::string> given;
-                std::string cur; int depth = 0;
-                for (char ch : tait->second) {
-                    if (ch == '<') depth++;
-                    else if (ch == '>') depth--;
-                    if (ch == ',' && depth == 0) { given.push_back(cur); cur.clear(); }
-                    else cur += ch;
-                }
-                if (!cur.empty()) given.push_back(cur);
+                std::vector<std::string> given = fntype::split_top_level(tait->second);
                 if (given.size() == gd.param_names.size()) {
                     for (size_t gi = 0; gi < given.size(); gi++) {
                         std::string a = given[gi];
@@ -1002,6 +1069,109 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
                 }
             }
         }
+        // Closure parameters and captures are typed variables inside
+        // the body, and the body's return context is the closure's
+        // return type (variant construction inside a lambda resolves
+        // against it, exactly as in a pulse).
+        if (n->kind == NodeKind::LambdaExpr) {
+            if (!n->extra2.empty()) {
+                n->extra2 = instantiate_generic_type(n->extra2);
+                next_context = n->extra2;
+            }
+            auto bind_var = [&](const std::string& name, const std::string& type) {
+                if (name.empty() || type.empty() || type == "auto") return;
+                auto prev = var_types.find(name);
+                saved_bindings.push_back({name,
+                    {prev != var_types.end(),
+                     prev != var_types.end() ? prev->second : std::string()}});
+                var_types[name] = instantiate_generic_type(fntype::strip_qualifiers(type));
+            };
+            for (auto& pc : n->children)
+                if (pc && pc->kind == NodeKind::FieldDecl) bind_var(pc->value, pc->extra);
+            if (auto it = n->attrs.find("captures"); it != n->attrs.end())
+                for (auto& c : fntype::parse_captures(it->second)) bind_var(c.first, c.second);
+            for (const char* key : {"fn_type", "pulse_value"}) {
+                auto it = n->attrs.find(key);
+                if (it != n->attrs.end()) it->second = instantiate_generic_type(it->second);
+            }
+            if (auto it = n->attrs.find("captures"); it != n->attrs.end()) {
+                auto caps = fntype::parse_captures(it->second);
+                for (auto& c : caps) c.second = instantiate_generic_type(c.second);
+                it->second = fntype::encode_captures(caps);
+            }
+        }
+
+        // Generic call: resolve the substitution TOP-DOWN, before the
+        // arguments are walked, and substitute it into the arguments'
+        // closure annotations. A lambda argument was annotated by
+        // sema against the abstract parameter type (`pulse(T) -> T`);
+        // left abstract, the backends would emit a closure over a
+        // type named T. Inference here mirrors the bottom-up
+        // specialization below (explicit type arguments, then
+        // per-parameter unification); when it cannot resolve every
+        // parameter, nothing is substituted and the bottom-up path
+        // decides as before.
+        if (n->kind == NodeKind::CallExpr && !n->children.empty() && n->children[0] &&
+            n->children[0]->kind == NodeKind::Identifier) {
+            auto git = generics.find(n->children[0]->value);
+            if (git != generics.end() &&
+                (git->second.node->kind == NodeKind::PulseDecl ||
+                 git->second.node->kind == NodeKind::AsyncPulseDecl)) {
+                const GenericDecl& gd = git->second;
+                std::vector<const ASTNode*> gparams;
+                for (auto& c : gd.node->children)
+                    if (c && c->kind == NodeKind::FieldDecl) gparams.push_back(c.get());
+                std::unordered_map<std::string, std::string> subst;
+                bool ok = true;
+                auto tait = n->children[0]->attrs.find("type_args");
+                if (tait != n->children[0]->attrs.end()) {
+                    auto given = fntype::split_top_level(tait->second);
+                    if (given.size() == gd.param_names.size()) {
+                        for (size_t gi = 0; gi < given.size(); gi++)
+                            subst[gd.param_names[gi]] = instantiate_generic_type(given[gi]);
+                    } else ok = false;
+                } else {
+                    for (size_t i = 0; i < gparams.size() && ok; i++) {
+                        if (i + 1 >= n->children.size()) break;
+                        const std::string& ptype = gparams[i]->extra;
+                        std::string concrete = infer_arg_type(n->children[i + 1],
+                                                              &var_types, &enum_names);
+                        if (concrete.empty()) {
+                            if (mentioned_params_all_bound(ptype, gd.param_names, subst))
+                                continue;
+                            // A later argument may still fix it; only
+                            // give up on pre-substitution, not the call.
+                            continue;
+                        }
+                        // An abstract concrete type (a lambda annotated
+                        // against T itself) carries no information.
+                        bool abstract = false;
+                        for (auto& pn : gd.param_names) {
+                            size_t pos = concrete.find(pn);
+                            while (pos != std::string::npos) {
+                                bool l = pos == 0 || !(std::isalnum((unsigned char)concrete[pos-1]) || concrete[pos-1] == '_');
+                                size_t e = pos + pn.size();
+                                bool r = e >= concrete.size() || !(std::isalnum((unsigned char)concrete[e]) || concrete[e] == '_');
+                                if (l && r) { abstract = true; break; }
+                                pos = concrete.find(pn, pos + 1);
+                            }
+                            if (abstract) break;
+                        }
+                        if (abstract) continue;
+                        if (!unify_type(ptype, concrete, gd.param_names, subst)) ok = false;
+                    }
+                }
+                if (ok && subst.size() == gd.param_names.size()) {
+                    for (size_t i = 1; i < n->children.size(); i++)
+                        substitute_types_in_subtree(n->children[i], subst);
+                    arg_contexts.clear();
+                    for (auto& gp : gparams)
+                        arg_contexts.push_back(instantiate_generic_type(
+                            substitute_type_string(gp->extra, subst)));
+                }
+            }
+        }
+
         // `atom x: Result<int, str> = Result.Ok(8)` — an explicit annotation is
         // the strongest hint there is for what the initializer must be, so it
         // is the context for the initializer's variant construction. Before,
@@ -1040,6 +1210,8 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
             n->kind == NodeKind::ShadowDecl) {
             if (!n->extra.empty()) n->extra = instantiate_generic_type(n->extra);
         }
+        if (auto it = n->attrs.find("pulse_value"); it != n->attrs.end())
+            it->second = instantiate_generic_type(it->second);
 
         // Track this variable's concrete type, for a later ProbeStmt
         // (or anything else that needs "what type is this identifier"
@@ -1212,15 +1384,7 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
                 {
                     auto tait = n->children[0]->attrs.find("type_args");
                     if (tait != n->children[0]->attrs.end()) {
-                        std::vector<std::string> given;
-                        std::string cur; int depth = 0;
-                        for (char ch : tait->second) {
-                            if (ch == '<') depth++;
-                            else if (ch == '>') depth--;
-                            if (ch == ',' && depth == 0) { given.push_back(cur); cur.clear(); }
-                            else cur += ch;
-                        }
-                        if (!cur.empty()) given.push_back(cur);
+                        std::vector<std::string> given = fntype::split_top_level(tait->second);
                         if (given.size() == gd.param_names.size()) {
                             for (size_t gi = 0; gi < given.size(); gi++) {
                                 std::string a = given[gi];
@@ -1291,6 +1455,28 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
                         // on what the other arguments fixed.
                         if (mentioned_params_all_bound(ptype, gd.param_names, subst)) continue;
                         all_resolved = false; break;
+                    }
+                    {
+                        // A lambda annotated against the abstract
+                        // parameter type itself (`pulse(T) -> T`)
+                        // must not bind T to T.
+                        bool abstract = false;
+                        for (auto& pn : gd.param_names) {
+                            if (subst.count(pn)) continue;
+                            size_t pos = concrete.find(pn);
+                            while (pos != std::string::npos) {
+                                bool l = pos == 0 || !(std::isalnum((unsigned char)concrete[pos-1]) || concrete[pos-1] == '_');
+                                size_t e = pos + pn.size();
+                                bool r = e >= concrete.size() || !(std::isalnum((unsigned char)concrete[e]) || concrete[e] == '_');
+                                if (l && r) { abstract = true; break; }
+                                pos = concrete.find(pn, pos + 1);
+                            }
+                            if (abstract) break;
+                        }
+                        if (abstract) {
+                            if (mentioned_params_all_bound(ptype, gd.param_names, subst)) continue;
+                            all_resolved = false; break;
+                        }
                     }
                     if (!unify_type(ptype, concrete, gd.param_names, subst)) {
                         all_resolved = false; break;
