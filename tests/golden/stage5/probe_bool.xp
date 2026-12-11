@@ -1,0 +1,7 @@
+pulse main() {
+    atom b = true
+    probe b {
+        diverge true -> { beam "yes" }
+        diverge false -> { beam "no" }
+    }
+}
