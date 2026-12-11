@@ -1,0 +1,26 @@
+atom g: int = 5
+atom pi2: float = 6.283185307179586
+shadow counter: int = 10
+shadow greeting: str = "global hi"
+pulse bump() { counter += 1 }
+pulse main() {
+    bump()
+    bump()
+    beam counter
+    beam g * 2
+    beam pi2
+    beam greeting
+    shadow x: int = 100
+    x %= 7
+    x |= 8
+    x ^= 3
+    x &= 12
+    x <<= 3
+    x >>= 2
+    beam x
+    shadow y: float = 1.5
+    y *= 4.0
+    y -= 1.0
+    y /= 2.0
+    beam y
+}
