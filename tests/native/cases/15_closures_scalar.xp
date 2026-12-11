@@ -1,0 +1,27 @@
+pulse apply(f: pulse(int) -> int, x: int) -> int { return f(x) }
+pulse make_adder(n: int) -> pulse(int) -> int { return |x: int| x + n }
+pulse double_it(x: int) -> int { return x * 2 }
+pulse main() -> int {
+    shadow base = 10
+    atom f = |x: int| x + base
+    base = 99
+    beam f(1)
+    shadow c = 0
+    atom inc = || -> int { c += 1
+        return c }
+    atom inc2 = inc
+    beam inc()
+    beam inc2()
+    beam c
+    beam apply(double_it, 21)
+    atom add5 = make_adder(5)
+    beam add5(37)
+    atom compose = |g: pulse(int) -> int| |x: int| g(x) + 1
+    atom h = compose(double_it)
+    beam h(20)
+    atom fs: pulse(float) -> float = |x| x * 1.5
+    beam fs(2.0)
+    atom greet: pulse(str) -> str = |s| s + "!"
+    beam greet("hi")
+    return 0
+}
