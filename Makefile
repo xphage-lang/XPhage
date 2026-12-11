@@ -12,7 +12,11 @@
 #   make check BACKEND=xil     golden suite (xil | llvm | transpiler)
 #   make test                  golden suite, all built backends,
 #                              sequentially (transpiler + xil, plus
-#                              llvm when build/llvm/xphage exists)
+#                              llvm when build/llvm/xphage exists),
+#                              then the xil-native harness on
+#                              x86_64 Linux (loudly skipped elsewhere:
+#                              the native backend is ELF64/x86_64 only)
+#   make check-native          xil-native harness only (tests/native/)
 #   make install               stage the release tree under
 #                              $(DESTDIR)$(PREFIX) (default /usr/local)
 #   make clean                 remove build/ and a.out* outputs
@@ -112,7 +116,7 @@ endif
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS)) $(BUILD)/xprt/xprt.o
 BIN  := $(BUILD)/xphage
 
-.PHONY: all xprt check test clean install
+.PHONY: all xprt check check-native test clean install
 all: $(BIN)
 
 # ── Install: stage the self-contained release tree ─────────────
@@ -163,6 +167,20 @@ xprt/libxprt.a: xprt/xprt.c xprt/xprt.h
 check: $(BIN) xprt
 	XPHAGE=$(abspath $(BIN)) bash tests/golden/run_golden.sh --backend=$(BACKEND)
 
+# XIL native backend harness: each case is built natively and with
+# the transpiler (independent oracle); stdout + exit code must match,
+# and unsupported constructs must hard-error with no binary produced.
+# The native backend emits x86_64 ELF64 only, so on other hosts this
+# is a loud skip, never a silent pass.
+check-native: xprt
+	$(MAKE) --no-print-directory LLVM=0 all
+	@if [ "$$(uname -s)-$$(uname -m)" = "Linux-x86_64" ]; then \
+		echo "== xil-native harness =="; \
+		XPHAGE=$(abspath build/std/xphage) bash tests/native/run_native.sh; \
+	else \
+		echo "== xil-native SKIPPED (needs x86_64 Linux; this host is $$(uname -s)-$$(uname -m)) =="; \
+	fi
+
 # Full golden suite across every backend this tree can run.
 # Suites MUST run sequentially: the compiler writes ./a.out* into
 # the working directory, so overlapping runs corrupt each other.
@@ -180,6 +198,7 @@ test: xprt
 	else \
 		echo "== golden: llvm SKIPPED (build/llvm/xphage not built; run: make LLVM=1) =="; \
 	fi
+	$(MAKE) --no-print-directory check-native
 
 clean:
 	rm -rf build build_llvm xprt/libxprt.a
