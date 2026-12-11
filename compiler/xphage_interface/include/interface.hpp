@@ -11,7 +11,7 @@
 
 namespace xphage::interface {
 
-enum class Backend  { Transpiler, LLVM, XIL };
+enum class Backend  { Transpiler, LLVM, XIL, XilNative };
 enum class EmitKind { Binary, Transpiled, AST, IR, LLVMir, Object };
 
 struct CompileConfig {
