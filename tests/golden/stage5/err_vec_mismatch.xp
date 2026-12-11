@@ -1,0 +1,5 @@
+pulse total(v: Vec<int>) -> int { return v.len() }
+pulse main() {
+    atom xs: Vec<str> = spawn Vec<str> { }
+    beam total(xs)
+}
