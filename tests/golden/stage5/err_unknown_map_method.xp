@@ -1,0 +1,4 @@
+pulse main() {
+    atom m: Map<str, int> = spawn Map<str, int> { }
+    beam m.frobnicate()
+}
