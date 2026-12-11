@@ -1,0 +1,24 @@
+pulse apply(f: pulse(int) -> int, x: int) -> int { return f(x) }
+pulse make_adder(n: int) -> pulse(int) -> int {
+    return |x: int| x + n
+}
+pulse main() -> int {
+    atom f = |x: int| x * 2
+    beam f(21)
+    shadow c = 0
+    atom inc = || -> int {
+        c += 1
+        return c
+    }
+    atom inc2 = inc
+    beam inc()
+    beam inc2()
+    beam inc()
+    beam c
+    beam apply(f, 10)
+    atom add5 = make_adder(5)
+    beam add5(37)
+    atom g: pulse(int) -> int = |x| x + 100
+    beam g(1)
+    return 0
+}
