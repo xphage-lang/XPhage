@@ -73,6 +73,14 @@ struct Symbol {
     // by capture — has no storage to refer to on any backend.
     bool         is_global_storage = false;
     int          decl_boundary = 0;
+    // Ownership (Stage 5): set when this local is passed to an
+    // `own` parameter — ownership crossed to the callee, so a later
+    // use in the same pulse is XP3001 (use after move). Cleared by
+    // a plain reassignment (`shadow` bindings only). This is a
+    // linear, teaching check, not a full borrow checker: it does
+    // not track moves across branches/loops precisely.
+    bool         moved = false;
+    Span         moved_at;
     std::optional<FunctionSig> fn_sig; // populated when kind == Function
     // Populated when kind == Type or kind == Enum and the forge/enum
     // is generic (`forge Box<T> { ... }`, `enum Option<T> { ... }`).
