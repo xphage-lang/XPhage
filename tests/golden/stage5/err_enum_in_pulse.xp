@@ -1,0 +1,8 @@
+pulse main() {
+    enum Color { Red Green }
+    atom c = Color.Red
+    probe c {
+        diverge Color.Red -> { beam "red" }
+        diverge Color.Green -> { beam "green" }
+    }
+}
