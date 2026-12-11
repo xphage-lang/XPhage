@@ -50,6 +50,10 @@ public:
 
 private:
     SymbolTable    symtab_;
+    // Signature-only pulses from the declared-only stdlib modules
+    // (ai/solver), name -> module. Calling one is XP2072, a clear
+    // compile-time diagnostic, instead of the old linker error.
+    std::unordered_map<std::string, std::string> declared_only_fns_;
     std::vector<diag::Diagnostic> diags_;
     std::string    source_text_; // for source-line snippets in diagnostics;
                                   // empty when analyzing a merged multi-file
