@@ -4,7 +4,7 @@
 
 <br>
 
-**[GitHub](https://github.com/xphage-lang/XPhage) · [Packages](https://xphage-lang.github.io/Spore) · [Releases](https://github.com/xphage-lang/XPhage/releases) · [Changelog](https://github.com/xphage-lang/XPhage/blob/main/CHANGELOG.md)**
+**[GitHub](https://github.com/xphage-lang/XPhage) · [Book](https://xphage-lang.github.io/book) · [Packages](https://xphage-lang.github.io/Spore) · [Releases](https://github.com/xphage-lang/XPhage/releases) · [Changelog](https://github.com/xphage-lang/XPhage/blob/main/CHANGELOG.md)**
 
 </div>
 
@@ -149,6 +149,7 @@ Every tool below is at v0.1.0, in its own repository under the [xphage-lang](htt
 | [`xpm`](https://github.com/xphage-lang/XPM) | Package manager — written in XPhage |
 | [`Spore`](https://xphage-lang.github.io/Spore) | Package registry — decentralised, git-based index; every entry pinned by commit and SHA-256, maintainer-approved |
 | [`xforge`](https://github.com/xphage-lang/xforge) | Toolchain installer + version manager — written in XPhage |
+| [`book`](https://xphage-lang.github.io/book) | The official book — always tracks the latest compiler, every example tested |
 
 ---
 
