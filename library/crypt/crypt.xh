@@ -1,70 +1,297 @@
-// ============================================================
-// X-Phage Standard Library — Cryptography
-// ~link "crypt"     (links -lssl -lcrypto)
-// ============================================================
+// crypt -- hashing, HMAC, AES-256-GCM, RSA, Ed25519, X25519,
+// secure random, UUIDs and hex/base64/base32 encoding, written
+// in XPhage over `extern "C"` primitives in the xprt runtime
+// (xprt_crypt_* in xprt/xprt.c).
+//
+//     ~link "crypt"
+//
+// All cryptography is OpenSSL's EVP layer, loaded at RUNTIME by
+// xprt (libcrypto.so.4/.so.3, libcrypto-4/3-x64.dll, Homebrew
+// dylibs) exactly like TLS in the net module -- never
+// hand-rolled, and generated programs neither link nor
+// start-depend on OpenSSL. A machine without OpenSSL 3 or 4
+// gets a loud panic naming what to install, never a stub
+// answer. The encoding functions (hex/base64/base32) need no
+// OpenSSL and work everywhere.
+//
+// Model and contracts
+//   * `str` is the byte carrier (there is no byte-array type
+//     yet), with the same boundary rule as io/net: data crosses
+//     the native boundary as C strings, so payloads containing
+//     NUL bytes truncate at the first NUL. Binary values
+//     (digests, keys, ciphertext, signatures, random bytes)
+//     are therefore hex strings; RSA keys are PEM strings;
+//     Ed25519/X25519 keys are 32-byte hex strings.
+//   * Failure is loud, never a silent default: invalid input
+//     (malformed hex/base64, wrong key/IV length, bad PEM, RSA
+//     size out of range, empty random range) and OpenSSL
+//     absence/failure panic with a message naming the problem,
+//     like Vec.get panicking on a bad index. The two declared
+//     exceptions keep their documented shape: aes_decrypt
+//     returns "" when decryption/authentication fails, and the
+//     *_verify pulses return false for an invalid (or
+//     malformed) signature/key.
+//   * AES is AES-256-GCM: aes_encrypt returns hex of
+//     ciphertext||tag(16); a fresh random IV per message is
+//     the caller's job (aes_generate_iv), as is key custody.
+//   * RSA encryption is OAEP with SHA-256; RSA signatures are
+//     PSS with SHA-256 (salt length = digest length). Keys are
+//     2048..8192 bits, PEM encoded (SubjectPublicKeyInfo /
+//     PKCS#8 private key).
+//   * Ed25519 signatures are the raw 64-byte signature, hex.
+//     This is the primitive registry signing (Spore) builds on.
+//   * crypt_rand_int(lo, hi) is uniform in [lo, hi) by
+//     rejection sampling over RAND_bytes -- no modulo bias.
+//   * hash_sha1/hash_md5 are legacy digests for interoperability
+//     only, not for security.
+//
+// Removed, deliberately (all were declared-only in the old
+// stub; none is declared now): argon2_* and bcrypt_* (password
+// hashing is not in OpenSSL 3.0's EVP surface this module
+// targets -- it needs a dedicated KDF dependency, a package),
+// and hash_blake3 (BLAKE3 is not an OpenSSL digest). Calling
+// those names is an ordinary undeclared-identifier error.
 
-// ── Hashing ───────────────────────────────────────────────────
-pulse hash_sha256(data: str) -> str       // hex digest
-pulse hash_sha512(data: str) -> str
-pulse hash_sha1(data: str) -> str         // legacy only — not for security
-pulse hash_md5(data: str) -> str          // legacy only
-pulse hash_blake3(data: str) -> str       // fast modern hash
-pulse hash_hmac_sha256(data: str, key: str) -> str
-pulse hash_file_sha256(path: str) -> str
+~link "core"
 
-// ── Password hashing ──────────────────────────────────────────
-pulse argon2_hash(password: str) -> str
-pulse argon2_hash_ex(password: str, time_cost: int, mem_mb: int) -> str
-pulse argon2_verify(password: str, hash: str) -> bool
-pulse bcrypt_hash(password: str, cost: int) -> str
-pulse bcrypt_verify(password: str, hash: str) -> bool
+// ============================================================ native primitives
+// Implementation detail, not public API: the xprt_crypt_*
+// externs are the OpenSSL layer. Fallible primitives return a
+// status (0 ok, otherwise a kind); string results are read
+// back with xprt_fs_result() (second result, e.g. a private
+// key, with xprt_crypt_result2()) immediately after the call.
+// Verify primitives return 1 valid / 0 invalid.
 
-// ── Symmetric encryption: AES-256-GCM ────────────────────────
-pulse aes_generate_key() -> str           // 32 random bytes → hex
-pulse aes_generate_iv() -> str            // 12 random bytes → hex (GCM nonce)
-pulse aes_encrypt(plaintext: str, key: str, iv: str) -> str  // → ciphertext+tag hex
-pulse aes_decrypt(ciphertext: str, key: str, iv: str) -> str // → plaintext or ""
-pulse crypt_rand_key() -> str             // alias: aes_generate_key
+extern "C" {
+    pulse xprt_crypt_hash(algo: str, data: str) -> int
+    pulse xprt_crypt_hash_file(path: str) -> int
+    pulse xprt_crypt_hmac(algo: str, data: str, key: str) -> int
+    pulse xprt_crypt_rand_bytes(n: int) -> int
+    pulse xprt_crypt_rand_int(lo: int, hi: int) -> int
+    pulse xprt_crypt_uuid(version: int) -> int
+    pulse xprt_crypt_aes_encrypt(plain: str, key_hex: str, iv_hex: str) -> int
+    pulse xprt_crypt_aes_decrypt(ct_hex: str, key_hex: str, iv_hex: str) -> int
+    pulse xprt_crypt_rsa_generate(bits: int) -> int
+    pulse xprt_crypt_rsa_encrypt(data: str, public_pem: str) -> int
+    pulse xprt_crypt_rsa_decrypt(ct_hex: str, private_pem: str) -> int
+    pulse xprt_crypt_rsa_sign(data: str, private_pem: str) -> int
+    pulse xprt_crypt_rsa_verify(data: str, sig_hex: str, public_pem: str) -> int
+    pulse xprt_crypt_ed25519_generate() -> int
+    pulse xprt_crypt_ed25519_sign(msg: str, private_hex: str) -> int
+    pulse xprt_crypt_ed25519_verify(msg: str, sig_hex: str, public_hex: str) -> int
+    pulse xprt_crypt_x25519_generate() -> int
+    pulse xprt_crypt_x25519_shared(our_private_hex: str, their_public_hex: str) -> int
+    pulse xprt_crypt_encode(kind: str, data: str) -> int
+    pulse xprt_crypt_decode(kind: str, data: str) -> int
+    pulse xprt_crypt_rand_token(n: int) -> int
+    pulse xprt_crypt_result2() -> str
+    pulse xprt_fs_result() -> str
+    pulse xprt_fs_errmsg() -> str
+}
 
-// ── Asymmetric: RSA ────────────────────────────────────────────
+// The result of a successful primitive, or a panic naming the
+// failure. This is the module's one failure path (see header).
+pulse cryptx_result(status: int) -> str {
+    if status != 0 { panic(xprt_fs_errmsg()) }
+    return xprt_fs_result()
+}
+
+// ============================================================ hashing
+
+pulse hash_sha256(data: str) -> str {
+    return cryptx_result(xprt_crypt_hash("sha256", data))
+}
+pulse hash_sha512(data: str) -> str {
+    return cryptx_result(xprt_crypt_hash("sha512", data))
+}
+// Legacy only -- not for security.
+pulse hash_sha1(data: str) -> str {
+    return cryptx_result(xprt_crypt_hash("sha1", data))
+}
+// Legacy only -- not for security.
+pulse hash_md5(data: str) -> str {
+    return cryptx_result(xprt_crypt_hash("md5", data))
+}
+pulse hash_hmac_sha256(data: str, key: str) -> str {
+    return cryptx_result(xprt_crypt_hmac("sha256", data, key))
+}
+// SHA-256 of a file's bytes, streamed (the file is never loaded
+// whole). Panics if the file cannot be read.
+pulse hash_file_sha256(path: str) -> str {
+    return cryptx_result(xprt_crypt_hash_file(path))
+}
+
+// ============================================================ symmetric: AES-256-GCM
+
+// 32 random bytes, hex.
+pulse aes_generate_key() -> str {
+    return crypt_rand_bytes(32)
+}
+// 12 random bytes, hex (the GCM nonce). Use a fresh IV for
+// every message encrypted under the same key.
+pulse aes_generate_iv() -> str {
+    return crypt_rand_bytes(12)
+}
+// -> hex of ciphertext||tag(16). Panics on a malformed key/IV.
+pulse aes_encrypt(plaintext: str, key: str, iv: str) -> str {
+    return cryptx_result(xprt_crypt_aes_encrypt(plaintext, key, iv))
+}
+// -> plaintext, or "" when decryption/authentication fails
+// (wrong key/IV, tampered ciphertext, malformed input).
+pulse aes_decrypt(ciphertext: str, key: str, iv: str) -> str {
+    atom st = xprt_crypt_aes_decrypt(ciphertext, key, iv)
+    if st != 0 { return "" }
+    return xprt_fs_result()
+}
+// Alias: aes_generate_key.
+pulse crypt_rand_key() -> str {
+    return aes_generate_key()
+}
+
+// ============================================================ asymmetric: RSA
+
 forge RSAKey {
     public_pem:  str = ""
     private_pem: str = ""
     bits:        int = 2048
 }
-pulse rsa_generate(bits: int) -> RSAKey
-pulse rsa_encrypt(data: str, public_pem: str) -> str    // PKCS1-OAEP
-pulse rsa_decrypt(ciphertext: str, private_pem: str) -> str
-pulse rsa_sign(data: str, private_pem: str) -> str      // SHA256+RSA-PSS
-pulse rsa_verify(data: str, signature: str, public_pem: str) -> bool
+// bits must be 2048..8192. Key generation can take a while at
+// large sizes; that is RSA, not a hang.
+pulse rsa_generate(bits: int) -> RSAKey {
+    atom st = xprt_crypt_rsa_generate(bits)
+    if st != 0 { panic(xprt_fs_errmsg()) }
+    return spawn RSAKey {
+        public_pem: xprt_fs_result(),
+        private_pem: xprt_crypt_result2(),
+        bits: bits
+    }
+}
+// OAEP with SHA-256. -> ciphertext hex. The plaintext must fit
+// the key (key_bytes - 66 for OAEP-SHA256); longer data is a
+// panic -- encrypt a symmetric key, not bulk data.
+pulse rsa_encrypt(data: str, public_pem: str) -> str {
+    return cryptx_result(xprt_crypt_rsa_encrypt(data, public_pem))
+}
+// Panics on failure (wrong key, malformed ciphertext/PEM).
+pulse rsa_decrypt(ciphertext: str, private_pem: str) -> str {
+    return cryptx_result(xprt_crypt_rsa_decrypt(ciphertext, private_pem))
+}
+// PSS with SHA-256. -> signature hex.
+pulse rsa_sign(data: str, private_pem: str) -> str {
+    return cryptx_result(xprt_crypt_rsa_sign(data, private_pem))
+}
+// False for an invalid or malformed signature/key.
+pulse rsa_verify(data: str, signature: str, public_pem: str) -> bool {
+    return xprt_crypt_rsa_verify(data, signature, public_pem) == 1
+}
 
-// ── Asymmetric: Ed25519 ───────────────────────────────────────
+// ============================================================ asymmetric: Ed25519
+
 forge Ed25519Key {
     public_hex:  str = ""
     private_hex: str = ""
 }
-pulse ed25519_generate() -> Ed25519Key
-pulse ed25519_sign(msg: str, private_hex: str) -> str
-pulse ed25519_verify(msg: str, signature: str, public_hex: str) -> bool
+pulse ed25519_generate() -> Ed25519Key {
+    atom st = xprt_crypt_ed25519_generate()
+    if st != 0 { panic(xprt_fs_errmsg()) }
+    return spawn Ed25519Key {
+        public_hex: xprt_fs_result(),
+        private_hex: xprt_crypt_result2()
+    }
+}
+// -> 64-byte signature, hex. Panics on a malformed private key.
+pulse ed25519_sign(msg: str, private_hex: str) -> str {
+    return cryptx_result(xprt_crypt_ed25519_sign(msg, private_hex))
+}
+// False for an invalid or malformed signature/key.
+pulse ed25519_verify(msg: str, signature: str, public_hex: str) -> bool {
+    return xprt_crypt_ed25519_verify(msg, signature, public_hex) == 1
+}
 
-// ── X25519 key exchange ───────────────────────────────────────
-pulse x25519_generate() -> Ed25519Key    // same struct, Diffie-Hellman keys
-pulse x25519_shared_secret(our_private: str, their_public: str) -> str
+// ============================================================ X25519 key exchange
 
-// ── UUID ──────────────────────────────────────────────────────
-pulse crypt_uuid() -> str                // UUID v4 (random)
-pulse crypt_uuid_v7() -> str             // UUID v7 (time-ordered)
+// Same forge shape as Ed25519Key (32-byte hex keys), different
+// algorithm: these keys are for Diffie-Hellman, not signing.
+pulse x25519_generate() -> Ed25519Key {
+    atom st = xprt_crypt_x25519_generate()
+    if st != 0 { panic(xprt_fs_errmsg()) }
+    return spawn Ed25519Key {
+        public_hex: xprt_fs_result(),
+        private_hex: xprt_crypt_result2()
+    }
+}
+// -> 32-byte shared secret, hex. Run it through a KDF (e.g.
+// hash_hmac_sha256) before using it as a symmetric key.
+pulse x25519_shared_secret(our_private: str, their_public: str) -> str {
+    return cryptx_result(xprt_crypt_x25519_shared(our_private, their_public))
+}
 
-// ── Encoding ─────────────────────────────────────────────────
-pulse base64_encode(data: str) -> str
-pulse base64_decode(data: str) -> str
-pulse base64_url_encode(data: str) -> str
-pulse base64_url_decode(data: str) -> str
-pulse hex_encode(data: str) -> str       // → lowercase hex
-pulse hex_decode(hex: str) -> str
-pulse base32_encode(data: str) -> str
+// ============================================================ UUID
 
-// ── Secure random ─────────────────────────────────────────────
-pulse crypt_rand_bytes(n: int) -> str    // n random bytes → hex
-pulse crypt_rand_int(lo: int, hi: int) -> int   // cryptographically secure
-pulse crypt_rand_token(bytes: int) -> str        // URL-safe base64 token
+// UUID v4 (random), canonical hyphenated form.
+pulse crypt_uuid() -> str {
+    return cryptx_result(xprt_crypt_uuid(4))
+}
+// UUID v7 (millisecond timestamp prefix, then random): sorts
+// by creation time as a string.
+pulse crypt_uuid_v7() -> str {
+    return cryptx_result(xprt_crypt_uuid(7))
+}
+
+// ============================================================ encoding
+// No OpenSSL involved. Malformed input to a decode pulse
+// panics naming the problem.
+
+pulse base64_encode(data: str) -> str {
+    return cryptx_result(xprt_crypt_encode("base64", data))
+}
+pulse base64_decode(data: str) -> str {
+    return cryptx_result(xprt_crypt_decode("base64", data))
+}
+// URL-safe alphabet, no padding.
+pulse base64_url_encode(data: str) -> str {
+    return cryptx_result(xprt_crypt_encode("base64url", data))
+}
+pulse base64_url_decode(data: str) -> str {
+    return cryptx_result(xprt_crypt_decode("base64url", data))
+}
+// -> lowercase hex, two digits per byte.
+pulse hex_encode(data: str) -> str {
+    return cryptx_result(xprt_crypt_encode("hex", data))
+}
+pulse hex_decode(hex: str) -> str {
+    return cryptx_result(xprt_crypt_decode("hex", hex))
+}
+// RFC 4648 base32, uppercase with padding.
+pulse base32_encode(data: str) -> str {
+    return cryptx_result(xprt_crypt_encode("base32", data))
+}
+
+// ============================================================ secure random
+
+// n random bytes (0..1048576), hex.
+pulse crypt_rand_bytes(n: int) -> str {
+    return cryptx_result(xprt_crypt_rand_bytes(n))
+}
+// Uniform in [lo, hi), cryptographically secure, no modulo
+// bias. Panics when hi <= lo.
+pulse crypt_rand_int(lo: int, hi: int) -> int {
+    atom st = xprt_crypt_rand_int(lo, hi)
+    if st != 0 { panic(xprt_fs_errmsg()) }
+    atom s = xprt_fs_result()
+    shadow i = 0
+    shadow neg = false
+    if s.len() > 0 && s.byte_at(0) == 45u8 { neg = true i = 1 }
+    shadow v = 0
+    while i < s.len() {
+        v = v * 10 + (cast(s.byte_at(i), int) - 48)
+        i += 1
+    }
+    if neg { return 0 - v }
+    return v
+}
+// URL-safe base64 token from `bytes` random bytes (no padding):
+// crypt_rand_token(32) is a 43-character session-token shape.
+pulse crypt_rand_token(bytes: int) -> str {
+    return cryptx_result(xprt_crypt_rand_token(bytes))
+}
