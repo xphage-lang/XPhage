@@ -1,0 +1,6 @@
+~link "json"
+~link "core"
+pulse main() {
+    atom o = json_get(Json.Null, "x")
+    beam option_unwrap_or(o, 5)
+}
