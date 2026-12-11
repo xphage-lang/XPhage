@@ -53,6 +53,7 @@ R"(Usage:
   )" << prog << R"( --emit=llvm <files...>       Emit LLVM IR  [Phase 4]
   )" << prog << R"( --backend=llvm <files...>    LLVM native   [Phase 4]
   )" << prog << R"( --backend=xil  <files...>    XIL backend (IR-based C++ codegen)
+  )" << prog << R"( --backend=xil-native <files...>  XIL native (IR -> x86_64 ELF, no LLVM/C++)
   )" << prog << R"( --libs                       List stdlib modules
   )" << prog << R"( --version                    Show version
   )" << prog << R"( -O / -O3                     Optimise
@@ -251,10 +252,13 @@ int main(int argc, char* argv[]) {
         if (a == "--emit=ir")   { cfg.emit = EmitKind::IR;         continue; }
         if (a == "--emit=ast")  { cfg.emit = EmitKind::AST;        continue; }
         if (a == "--emit=llvm") { cfg.emit = EmitKind::LLVMir;  cfg.backend = Backend::LLVM; continue; }
-        if (a == "--emit=obj")  { cfg.emit = EmitKind::Object;  cfg.backend = Backend::LLVM; continue; }
+        if (a == "--emit=obj")  { cfg.emit = EmitKind::Object;
+                                  if (cfg.backend != Backend::XilNative) cfg.backend = Backend::LLVM;
+                                  continue; }
         if (a == "--backend=llvm")       { cfg.backend = Backend::LLVM;       continue; }
         if (a == "--backend=transpiler") { cfg.backend = Backend::Transpiler; continue; }
         if (a == "--backend=xil")        { cfg.backend = Backend::XIL;        continue; }
+        if (a == "--backend=xil-native") { cfg.backend = Backend::XilNative;  continue; }
         if (a == "-o" && i+1 < argc)  { cfg.output_path = argv[++i]; continue; }
         if (a.size()>3 && a.substr(0,3)=="-o") { cfg.output_path = a.substr(3); continue; }
         if (a.size()>9 && a.substr(0,9)=="--target=") { cfg.target_triple = a.substr(9); continue; }
