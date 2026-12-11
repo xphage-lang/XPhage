@@ -3,8 +3,8 @@
 # X-Phage installer (rustup-style, modelled on Rust's flow)
 #
 #   curl -sSf https://raw.githubusercontent.com/xphage-lang/XPhage/main/scripts/install.sh | sh
-#   sh install.sh [VERSION]          # e.g. sh install.sh 0.1.0
-#   sh install.sh --from-local xphage-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+#   sh install.sh [VERSION]          # e.g. sh install.sh 0.1.1
+#   sh install.sh --from-local xphage-0.1.1-x86_64-unknown-linux-gnu.tar.gz
 #
 # What it does, like rustup:
 #   1. detects OS/arch -> target triple
