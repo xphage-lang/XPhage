@@ -168,7 +168,9 @@ static std::string expr_to_src(const ASTNodePtr& e, int ind) {
                 if (!p->extra.empty()) s << ": " << p->extra;
                 first = false;
             }
-            s << "| ";
+            s << "|";
+            if (!e->extra2.empty()) s << " -> " << e->extra2;
+            s << " ";
             if (!e->children.empty()) {
                 auto& body = e->children.back();
                 if (body->kind == NodeKind::Block) s << node_to_source(*body, ind);
