@@ -168,6 +168,8 @@ private:
     std::unordered_map<std::string, Sig> fns_;       // function (bare and qualified)
     std::unordered_map<std::string, Sig> methods_;   // "Type::method" (without self)
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> fields_;
+    // "Enum::Variant" -> payload types (probe binding types; see below)
+    std::unordered_map<std::string, std::vector<std::string>> enum_variants_;
     std::vector<std::unordered_map<std::string, std::string>> scopes_;
     std::string cur_ret_;
     std::string self_type_;
@@ -253,6 +255,15 @@ private:
                         if (m && (m->kind == NodeKind::MethodDecl || m->kind == NodeKind::PulseDecl) &&
                             !m->value.empty())
                             methods_[bare_name(n->extra) + "::" + m->value] = sig_of(*m);
+                    break;
+                case NodeKind::EnumDecl:
+                    for (auto& v : n->children) {
+                        if (!v || v->kind != NodeKind::EnumVariant) continue;
+                        std::vector<std::string> pts;
+                        for (auto& f : v->children)
+                            pts.push_back(f ? canon(f->extra) : std::string());
+                        enum_variants_[bare_name(n->value) + "::" + v->value] = pts;
+                    }
                     break;
                 default: break;
             }
@@ -378,6 +389,10 @@ private:
             }
             case NodeKind::CallExpr:     return call(e);
             case NodeKind::MemberExpr: {
+                if (!e->children.empty() && e->children[0] &&
+                    e->children[0]->kind == NodeKind::Identifier &&
+                    enum_variants_.count(e->children[0]->value + "::" + e->value))
+                    return e->children[0]->value;
                 std::string ot = e->children.empty() ? "" : ty(e->children[0], "");
                 auto ff = fields_.find(bare_name(ot));
                 if (ff == fields_.end()) return "";
@@ -448,6 +463,47 @@ private:
                     std::string want = canon(f->extra);
                     std::string got = ty(f->children[0], want);
                     compat(want, got, *f->children[0], "field default");
+                }
+                return "";
+            }
+            case NodeKind::ProbeStmt: {
+                // Bindings take the variant payload's real type. They
+                // used to be declared with type "" (unknown), so a
+                // str binding's `.len()`/`.slice()` never rewrote to
+                // the xp_str_* intrinsics and failed in every backend,
+                // while a Vec binding worked by name dispatch.
+                std::string subj = e->children.empty() ? "" : ty(e->children[0], "");
+                for (size_t i = 1; i < e->children.size(); i++) {
+                    auto& arm = e->children[i];
+                    if (!arm) continue;
+                    scopes_.emplace_back();
+                    auto b = arm->attrs.find("bindings");
+                    size_t dot = arm->value.find('.');
+                    if (b != arm->attrs.end() && dot != std::string::npos) {
+                        auto vit = enum_variants_.find(
+                            bare_name(subj) + "::" + arm->value.substr(dot + 1));
+                        if (vit == enum_variants_.end())
+                            vit = enum_variants_.find(
+                                bare_name(arm->value.substr(0, dot)) + "::" +
+                                arm->value.substr(dot + 1));
+                        size_t start = 0, idx = 0;
+                        const std::string& joined = b->second;
+                        while (start <= joined.size() && !joined.empty()) {
+                            size_t comma = joined.find(',', start);
+                            std::string name = joined.substr(
+                                start, comma == std::string::npos
+                                           ? std::string::npos : comma - start);
+                            if (!name.empty())
+                                declare(name, vit != enum_variants_.end() &&
+                                                      idx < vit->second.size()
+                                                  ? vit->second[idx] : "");
+                            idx++;
+                            if (comma == std::string::npos) break;
+                            start = comma + 1;
+                        }
+                    }
+                    for (auto& c : arm->children) ty(c, "");
+                    scopes_.pop_back();
                 }
                 return "";
             }
@@ -665,6 +721,13 @@ private:
                 if (it != fns_.end()) sig = &it->second;
             }
         } else if (callee->kind == NodeKind::MemberExpr && !callee->children.empty()) {
+            // Enum variant construction `Option__str.Some("x")`: the
+            // receiver is a type name, not a value; its type is the enum.
+            if (callee->children[0] && callee->children[0]->kind == NodeKind::Identifier &&
+                enum_variants_.count(callee->children[0]->value + "::" + callee->value)) {
+                for (size_t i = 1; i < e->children.size(); i++) ty(e->children[i], "");
+                return callee->children[0]->value;
+            }
             recv_t = ty(callee->children[0], "");
             if (recv_t == "str") return str_method(e, callee);
             auto it = methods_.find(bare_name(recv_t) + "::" + callee->value);
