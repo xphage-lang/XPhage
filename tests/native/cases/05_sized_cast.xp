@@ -1,0 +1,26 @@
+pulse main() {
+    shadow a: u8 = 200
+    beam a + 100
+    shadow b: i8 = 127
+    b += 1
+    beam b
+    shadow u: u32 = 4294967295
+    beam u + 1
+    beam cast(300, u8)
+    beam cast(-1, u32)
+    beam cast(3.99, i32)
+    beam cast(-3.99, i32)
+    beam cast(1.0e30, i32)
+    beam cast(-5.5, u8)
+    shadow big: u64 = 18446744073709551615
+    beam big
+    beam big - 1
+    shadow f: f32 = 0.1
+    beam f + 0.2
+    beam 0b1010
+    beam 0xFF
+    beam 1_000 + 1
+    shadow h: u32 = 7
+    beam h << 33
+    beam h >> 33
+}
