@@ -1,0 +1,4 @@
+pulse main() {
+    atom xs: Vec<int> = spawn Vec<int> { }
+    beam xs.frobnicate()
+}
