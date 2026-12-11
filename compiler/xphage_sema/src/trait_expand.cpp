@@ -177,7 +177,10 @@ void expand_traits(Program& prog) {
 namespace {
 
 bool is_prim(const std::string& t) {
-    return t == "int" || t == "float" || t == "bool" || t == "str" ||
+    // `char` belongs here too: without it `impl char { pulse f(self) }`
+    // was never hoisted, so every backend received a raw member call on
+    // a scalar (C++ member error / XIL char* self / LLVM icmp assert).
+    return t == "int" || t == "float" || t == "bool" || t == "str" || t == "char" ||
            t == "i8" || t == "i16" || t == "i32" || t == "isize" ||
            t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" || t == "f32";
 }
@@ -364,6 +367,11 @@ struct TypeEnv {
     std::unordered_map<std::string, std::string> method_ret;  // "Type::method" -> return type
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> forge_fields;
     std::unordered_set<std::string> prim_methods;             // "int::cmp"
+    // "Enum::Variant" -> payload types, so a probe arm's bindings get
+    // their real types (`diverge Option.Some(s)` with s: str) and a
+    // method call on a binding rewrites like one on a plain local.
+    // Without this, str/int probe bindings failed on every backend.
+    std::unordered_map<std::string, std::vector<std::string>> enum_variants;
     std::vector<std::unordered_map<std::string, std::string>> scopes;
 
     std::string lookup(const std::string& v) const {
@@ -398,6 +406,7 @@ std::string infer_type(const ASTNode& e, const TypeEnv& env) {
             return e.kind == NodeKind::IntLit ? "int" : "float";
         }
         case NodeKind::BoolLit:    return "bool";
+        case NodeKind::CharLit:    return "char";
         case NodeKind::StringLit:
         case NodeKind::FStringLit: return "str";
         case NodeKind::LambdaExpr: {
@@ -483,6 +492,15 @@ void collect_type_env(const Program& nodes, std::vector<std::string>& realm_path
                         !m->value.empty() && !m->extra2.empty())
                         env.method_ret[bare_name(n->extra) + "::" + m->value] = m->extra2;
                 break;
+            case NodeKind::EnumDecl:
+                for (auto& v : n->children) {
+                    if (!v || v->kind != NodeKind::EnumVariant) continue;
+                    std::vector<std::string> pts;
+                    for (auto& f : v->children)
+                        pts.push_back(f ? norm_type(f->extra) : std::string());
+                    env.enum_variants[bare_name(n->value) + "::" + v->value] = pts;
+                }
+                break;
             default: break;
         }
     }
@@ -526,6 +544,42 @@ void rewrite_prim_calls(const ASTNodePtr& n, TypeEnv& env, const std::string& se
                     env.scopes.back()[cap.first] = norm_type(cap.second);
             for (auto& c : n->children) rewrite_prim_calls(c, env, "");
             env.scopes.pop_back();
+            return;
+        }
+        case NodeKind::ProbeStmt: {
+            if (n->children.empty()) return;
+            rewrite_prim_calls(n->children[0], env, "");
+            std::string subj = bare_name(norm_type(infer_type(*n->children[0], env)));
+            for (size_t i = 1; i < n->children.size(); i++) {
+                auto& arm = n->children[i];
+                if (!arm) continue;
+                env.scopes.emplace_back();
+                auto bit = arm->attrs.find("bindings");
+                size_t dot = arm->value.find('.');
+                if (bit != arm->attrs.end() && dot != std::string::npos) {
+                    std::string key = subj + "::" + arm->value.substr(dot + 1);
+                    auto vit = env.enum_variants.find(key);
+                    if (vit == env.enum_variants.end())
+                        vit = env.enum_variants.find(
+                            bare_name(arm->value.substr(0, dot)) + "::" +
+                            arm->value.substr(dot + 1));
+                    size_t start = 0, idx = 0;
+                    const std::string& joined = bit->second;
+                    while (start <= joined.size() && !joined.empty()) {
+                        size_t comma = joined.find(',', start);
+                        std::string name = joined.substr(
+                            start, comma == std::string::npos ? std::string::npos : comma - start);
+                        if (!name.empty() && vit != env.enum_variants.end() &&
+                            idx < vit->second.size() && !vit->second[idx].empty())
+                            env.scopes.back()[name] = vit->second[idx];
+                        idx++;
+                        if (comma == std::string::npos) break;
+                        start = comma + 1;
+                    }
+                }
+                for (auto& c : arm->children) rewrite_prim_calls(c, env, "");
+                env.scopes.pop_back();
+            }
             return;
         }
         case NodeKind::AtomDecl:
