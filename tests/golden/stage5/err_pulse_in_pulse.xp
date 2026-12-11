@@ -1,0 +1,4 @@
+pulse main() {
+    pulse inner() -> int { return 7 }
+    beam inner()
+}
