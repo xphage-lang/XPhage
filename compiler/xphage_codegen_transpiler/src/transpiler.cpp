@@ -5,6 +5,7 @@
 // ============================================================
 #include "../include/codegen_transpiler.hpp"
 #include <xphage/enum_shape.hpp>
+#include <xphage/fn_type.hpp>
 #include "xphage/version.hpp"
 #include "xphage/ast.hpp"
 #include "../../xphage_lexer/include/lexer.hpp"
@@ -361,6 +362,19 @@ public:
                         << emit_expr(n->children.empty() ? nullptr : n->children[0])
                         << ";\n";
             }
+            if (n->kind == NodeKind::ConstDecl) {
+                std::string cname = cpp_name(n->value);
+                globals << "#ifdef " << cname << "\n#undef " << cname << "\n#endif\n";
+                globals << "static " << emit_const_decl(*n) << "\n";
+                if (!n->extra.empty()) var_types_[n->value] = strip_ownership(n->extra);
+            }
+            if (is_top_level_global_shadow(n)) {
+                globals << "static " << cpp_type(n->extra) << " " << cpp_name(n->value);
+                if (!n->children.empty() && n->children[0])
+                    globals << " = " << emit_expr(n->children[0]);
+                globals << ";\n";
+                var_types_[n->value] = strip_ownership(n->extra);
+            }
             if (n->kind == NodeKind::FluxDecl) {
                 globals << "static Flux<" << cpp_type(n->extra) << "> " << cpp_name(n->value);
                 if (!n->children.empty())
@@ -482,20 +496,29 @@ public:
             }
             auto deps_of = [&](const ASTNode& n) {
                 std::vector<std::string> deps;
-                if (n.kind == NodeKind::ForgeDecl) {
-                    for (auto& f : n.children) {
-                        if (!f || f->kind != NodeKind::FieldDecl || f->extra.empty()) continue;
-                        std::string b = bare_type_name(f->extra);
-                        if (b != n.value && type_names.count(b)) deps.push_back(b);
+                // Scan the whole type string for declared type names:
+                // a field `pulse(Foo) -> Foo` or `Vec<Foo>` depends on
+                // Foo just as a plain `Foo` field does.
+                auto scan = [&](const std::string& t) {
+                    size_t i = 0;
+                    while (i < t.size()) {
+                        if (!(std::isalnum((unsigned char)t[i]) || t[i] == '_')) { i++; continue; }
+                        size_t j = i;
+                        while (j < t.size() &&
+                               (std::isalnum((unsigned char)t[j]) || t[j] == '_')) j++;
+                        std::string w = t.substr(i, j - i);
+                        if (w != n.value && type_names.count(w)) deps.push_back(w);
+                        i = j;
                     }
+                };
+                if (n.kind == NodeKind::ForgeDecl) {
+                    for (auto& f : n.children)
+                        if (f && f->kind == NodeKind::FieldDecl) scan(f->extra);
                 } else if (n.kind == NodeKind::EnumDecl) {
                     for (auto& v : n.children) {
                         if (!v || v->kind != NodeKind::EnumVariant) continue;
-                        for (auto& p : v->children) {
-                            if (!p || p->extra.empty()) continue;
-                            std::string b = bare_type_name(p->extra);
-                            if (b != n.value && type_names.count(b)) deps.push_back(b);
-                        }
+                        for (auto& p : v->children)
+                            if (p) scan(p->extra);
                     }
                 }
                 return deps;
@@ -607,12 +630,13 @@ public:
             if (!n) continue;
             // Skip already-emitted sections
             if (n->kind == NodeKind::GlobalDecl || n->kind == NodeKind::FluxDecl ||
+                n->kind == NodeKind::ConstDecl ||
                 n->kind == NodeKind::ForgeDecl  || n->kind == NodeKind::NexusDecl ||
                 n->kind == NodeKind::RealmDecl  || n->kind == NodeKind::UseDecl   ||
                 n->kind == NodeKind::EnumDecl   ||
                 n->kind == NodeKind::LinkStmt   || n->kind == NodeKind::ExternDecl)  continue;
             if (n->kind == NodeKind::Block && is_extern_block(*n)) continue;
-            if (is_top_level_const_atom(n)) continue;
+            if (is_top_level_const_atom(n) || is_top_level_global_shadow(n)) continue;
 
             if ((n->kind == NodeKind::PulseDecl || n->kind == NodeKind::AsyncPulseDecl)) {
                 if (n->value == "main") has_main_pulse = true;
@@ -647,6 +671,7 @@ public:
                 if (!n) continue;
                 // Skip declaration-level nodes
                 if (n->kind == NodeKind::GlobalDecl  || n->kind == NodeKind::FluxDecl    ||
+                    n->kind == NodeKind::ConstDecl   ||
                     n->kind == NodeKind::ForgeDecl   || n->kind == NodeKind::NexusDecl   ||
                     n->kind == NodeKind::RealmDecl   || n->kind == NodeKind::UseDecl     ||
                     n->kind == NodeKind::EnumDecl    ||
@@ -654,7 +679,7 @@ public:
                     n->kind == NodeKind::AsyncPulseDecl || n->kind == NodeKind::ImplDecl  ||
                     n->kind == NodeKind::AbsorbStmt  || n->kind == NodeKind::ExternDecl)  continue;
                 if (n->kind == NodeKind::Block && is_extern_block(*n)) continue;
-                if (is_top_level_const_atom(n)) continue;
+                if (is_top_level_const_atom(n) || is_top_level_global_shadow(n)) continue;
                 emit_line_directive(top_stmts, *n);
                 top_stmts << "    " << emit_stmt(*n) << "\n";
             }
@@ -700,6 +725,24 @@ private:
         return t;
     }
     std::unordered_map<std::string, std::string> var_types_;
+    // Closure capture renaming: inside a lambda body, a captured
+    // name reads/writes its environment slot
+    // (std::get<i>(*_xp_env)); a parameter or local of the same name
+    // shadows the capture (empty rename = ordinary local). Scopes
+    // nest with blocks, exactly like lexical scope.
+    std::vector<std::unordered_map<std::string, std::string>> rename_scopes_;
+    std::string ident_cpp(const std::string& name) {
+        for (size_t i = rename_scopes_.size(); i-- > 0;) {
+            auto it = rename_scopes_[i].find(name);
+            if (it != rename_scopes_[i].end())
+                return it->second.empty() ? cpp_name(name) : it->second;
+        }
+        return cpp_name(name);
+    }
+    void rename_shadow(const std::string& name) {
+        if (!rename_scopes_.empty() && !name.empty())
+            rename_scopes_.back()[name] = "";
+    }
     // Resolves an arbitrary expression node's XPhage-level type
     // string, recursing through MemberExpr chains — the AST-backend
     // counterpart of ir_lower.cpp's free-function resolve_expr_type
@@ -713,15 +756,45 @@ private:
     // Vec<int> {}; v.push(x)`.
     std::string resolve_var_type(const ASTNode& n) {
         if (n.kind == NodeKind::Identifier) {
+            if (auto it = n.attrs.find("pulse_value"); it != n.attrs.end())
+                return it->second;
             auto it = var_types_.find(n.value);
             return it != var_types_.end() ? it->second : std::string();
         }
+        if (n.kind == NodeKind::LambdaExpr) {
+            auto it = n.attrs.find("fn_type");
+            return it != n.attrs.end() ? it->second : std::string();
+        }
         if (n.kind == NodeKind::SpawnExpr) return n.value;
+        if (n.kind == NodeKind::IndexExpr && !n.children.empty() && n.children[0]) {
+            std::string rt = resolve_var_type(*n.children[0]);
+            auto args = coll_args(rt);
+            if (rt.compare(0, 4, "Vec<") == 0 && args.size() == 1) return args[0];
+            return "";
+        }
+        if (n.kind == NodeKind::CallExpr) return init_type_of(n);
         if (n.kind == NodeKind::MemberExpr && !n.children.empty() && n.children[0]) {
             std::string obj_type = resolve_var_type(*n.children[0]);
-            if (obj_type.empty() || obj_type.find('<') != std::string::npos) return "";
-            auto it = struct_fields_.find(obj_type + "::" + n.value);
-            return it != struct_fields_.end() ? it->second : std::string();
+            if (obj_type.empty()) return "";
+            bool is_index = !n.value.empty() &&
+                std::all_of(n.value.begin(), n.value.end(),
+                            [](unsigned char c) { return std::isdigit(c); });
+            if (is_index) {
+                std::string t = strip_ownership(obj_type);
+                if (t.size() >= 2 && t.front() == '(' && t.back() == ')') {
+                    auto elems = fntype::split_top_level(t.substr(1, t.size() - 2));
+                    size_t idx = (size_t)std::stoul(n.value);
+                    if (idx < elems.size()) return elems[idx];
+                }
+                return "";
+            }
+            std::string bare = strip_ownership(obj_type);
+            size_t lt = bare.find('<');
+            if (lt != std::string::npos) bare = bare.substr(0, lt);
+            size_t cc = bare.rfind("::");
+            if (cc != std::string::npos) bare = bare.substr(cc + 2);
+            auto it = struct_fields_.find(bare + "::" + n.value);
+            return it != struct_fields_.end() ? strip_ownership(it->second) : std::string();
         }
         return "";
     }
@@ -759,9 +832,24 @@ private:
     // Ok/Some payload type of f's (Result-like/Option-like) return enum.
     // Empty when unknown.
     std::string init_type_of(const ASTNode& e) {
+        if (e.kind == NodeKind::LambdaExpr) {
+            auto it = e.attrs.find("fn_type");
+            return it != e.attrs.end() ? it->second : std::string();
+        }
+        if (e.kind == NodeKind::MemberExpr || e.kind == NodeKind::IndexExpr)
+            return resolve_var_type(e);
+        if (e.kind == NodeKind::CallExpr && !e.children.empty() && e.children[0]) {
+            // Call through a closure value returns its return type.
+            std::string ct = resolve_var_type(*e.children[0]);
+            std::vector<std::string> ps;
+            std::string r;
+            if (fntype::split_fn_type(ct, ps, r)) return r;
+        }
         // A plain variable copy keeps the source variable's tracked
         // type (`atom ks2 = ks` must stay a Vec for later calls).
         if (e.kind == NodeKind::Identifier) {
+            if (auto it = e.attrs.find("pulse_value"); it != e.attrs.end())
+                return it->second;
             auto it = var_types_.find(e.value);
             return it != var_types_.end() ? it->second : std::string();
         }
@@ -816,23 +904,7 @@ private:
     static std::vector<std::string> coll_args(const std::string& t) {
         size_t lt = t.find('<');
         if (lt == std::string::npos || t.empty() || t.back() != '>') return {};
-        std::string inner = t.substr(lt + 1, t.size() - lt - 2);
-        std::vector<std::string> out;
-        std::string cur;
-        int depth = 0;
-        for (char c : inner) {
-            if (c == '(' || c == '<') depth++;
-            if (c == ')' || c == '>') depth--;
-            if (c == ',' && depth == 0) { out.push_back(cur); cur.clear(); }
-            else cur += c;
-        }
-        if (!cur.empty() || !out.empty()) out.push_back(cur);
-        for (auto& e : out) {
-            size_t a = e.find_first_not_of(" \t");
-            size_t b = e.find_last_not_of(" \t");
-            e = (a == std::string::npos) ? std::string() : e.substr(a, b - a + 1);
-        }
-        return out;
+        return fntype::split_top_level(t.substr(lt + 1, t.size() - lt - 2));
     }
     static bool is_float_key(const std::string& t) {
         return t == "float" || t == "double" || t == "f32";
@@ -897,6 +969,17 @@ private:
     static bool is_top_level_const_atom(const ASTNodePtr& n) {
         if (!n || n->kind != NodeKind::AtomDecl) return false;
         return n->children.empty() || is_pure_literal(n->children[0]);
+    }
+    // Top-level shadow with a literal scalar/str initializer is a
+    // mutable file-scope global (matching sema/native/LLVM).
+    static bool is_top_level_global_shadow(const ASTNodePtr& n) {
+        if (!n || n->kind != NodeKind::ShadowDecl || n->extra.empty()) return false;
+        std::string t = strip_ownership(n->extra);
+        bool scalar = t == "int" || t == "float" || t == "bool" || t == "str" ||
+                      t == "char" || t == "i8" || t == "i16" || t == "i32" ||
+                      t == "i64" || t == "isize" || t == "u8" || t == "u16" ||
+                      t == "u32" || t == "u64" || t == "usize" || t == "f32";
+        return scalar && (n->children.empty() || is_pure_literal(n->children[0]));
     }
 
     // A top-level Block is an "extern wrapper" if it was produced by
@@ -973,6 +1056,25 @@ private:
         if (xp_type == "str")   return "std::string";
         if (xp_type == "void")  return "void";
         if (xp_type == "auto")  return "auto";
+        // Ownership qualifiers wrap any composite type, closures
+        // included (`ref pulse(int) -> int`).
+        if (xp_type.compare(0, 8, "mut_ref ") == 0) return cpp_type(xp_type.substr(8)) + "&";
+        if (xp_type.compare(0, 4, "own ") == 0)     return cpp_type(xp_type.substr(4));
+        if (xp_type.compare(0, 4, "ref ") == 0)     return "const " + cpp_type(xp_type.substr(4)) + "&";
+        // Function type: pulse(int, str) -> bool is a closure value,
+        // std::function<bool(long long, std::string)>.
+        {
+            std::vector<std::string> ps;
+            std::string r;
+            if (fntype::split_fn_type(xp_type, ps, r)) {
+                std::string out = "std::function<" + cpp_type(r) + "(";
+                for (size_t i = 0; i < ps.size(); i++) {
+                    if (i) out += ", ";
+                    out += cpp_type(ps[i]);
+                }
+                return out + ")>";
+            }
+        }
         // Tuple type: "(T, U, ...)" — parse_type_name produces this
         // exact flat-string shape (see its own comment). Split on
         // top-level commas (bracket-depth-aware, so a nested
@@ -980,17 +1082,8 @@ private:
         // mis-split) and recursively map each element type, wrapping
         // the whole thing in std::tuple<...>.
         if (xp_type.size() >= 2 && xp_type.front() == '(' && xp_type.back() == ')') {
-            std::string inner = xp_type.substr(1, xp_type.size() - 2);
-            std::vector<std::string> elems;
-            std::string cur;
-            int depth = 0;
-            for (char c : inner) {
-                if (c == '(' || c == '<') depth++;
-                if (c == ')' || c == '>') depth--;
-                if (c == ',' && depth == 0) { elems.push_back(cur); cur.clear(); }
-                else cur += c;
-            }
-            if (!cur.empty() || !elems.empty()) elems.push_back(cur);
+            std::vector<std::string> elems =
+                fntype::split_top_level(xp_type.substr(1, xp_type.size() - 2));
             std::string out = "std::tuple<";
             for (size_t i = 0; i < elems.size(); i++) {
                 if (i) out += ", ";
@@ -1017,20 +1110,8 @@ private:
             if (lt != std::string::npos && !xp_type.empty() && xp_type.back() == '>') {
                 std::string base = xp_type.substr(0, lt);
                 if (base == "Vec" || base == "Map" || base == "Set") {
-                    std::string inner = xp_type.substr(lt + 1, xp_type.size() - lt - 2);
-                    std::vector<std::string> elems;
-                    std::string cur;
-                    int depth = 0;
-                    for (char c : inner) {
-                        if (c == '(' || c == '<') depth++;
-                        if (c == ')' || c == '>') depth--;
-                        if (c == ',' && depth == 0) { elems.push_back(cur); cur.clear(); }
-                        else cur += c;
-                    }
-                    if (!cur.empty() || !elems.empty()) elems.push_back(cur);
-                    for (auto& e : elems) {
-                        while (!e.empty() && e.front() == ' ') e.erase(0, 1);
-                    }
+                    std::vector<std::string> elems = fntype::split_top_level(
+                        xp_type.substr(lt + 1, xp_type.size() - lt - 2));
                     if (base == "Vec" && elems.size() == 1) {
                         return "std::vector<" + cpp_type(elems[0]) + ">";
                     }
@@ -1309,6 +1390,9 @@ private:
         const bool saved_is_main = cur_fn_is_main_;
         cur_fn_ret_xp_ = n.extra2;
         cur_fn_is_main_ = is_main && !is_async;
+        rename_scopes_.emplace_back();
+        for (auto& child : n.children)
+            if (child && child->kind == NodeKind::FieldDecl) rename_shadow(child->value);
         if (is_async) {
             s << "{\n";
             s << indent(1) << "return std::async(std::launch::async, [=]{\n";
@@ -1353,6 +1437,7 @@ private:
             indent_level_--;
             s << "\n" << indent(1) << "});\n}";
         }
+        rename_scopes_.pop_back();
         cur_fn_ret_xp_ = saved_ret_xp;
         cur_fn_is_main_ = saved_is_main;
         for (auto& sp : saved_params) {
@@ -1408,6 +1493,10 @@ private:
             std::vector<std::string> fnames;
             for (auto& field : n.children) {
                 if (!field || field->kind != NodeKind::FieldDecl) continue;
+                // std::function has no == or <: a closure-containing
+                // field is skipped here, and sema rejects actually
+                // comparing / keying such a value (XP2064).
+                if (fntype::contains_fn_type(field->extra)) continue;
                 fnames.push_back(field_name(field->value));
             }
             std::string nm = cpp_name(n.value);
@@ -1518,11 +1607,24 @@ private:
         // not part of a value) and never pointer identity. std::set /
         // std::map over enum elements/keys (Set<Color>, Map<Color, V>)
         // require these; without them they did not compile at all.
-        s << "    bool operator==(const " << name << "& o) const { return tag == o.tag && payload == o.payload; }\n";
-        s << "    bool operator!=(const " << name << "& o) const { return !(*this == o); }\n";
-        s << "    bool operator<(const " << name << "& o) const {\n";
-        s << "        if (tag != o.tag) return tag < o.tag;\n";
-        s << "        return payload < o.payload;\n    }\n";
+        bool payload_has_fn = false;
+        for (auto* v : variants)
+            for (auto& pay : v->children)
+                if (pay && fntype::contains_fn_type(pay->extra)) payload_has_fn = true;
+        if (payload_has_fn) {
+            // std::function payloads cannot be compared; sema rejects
+            // comparing/keying such enums (XP2064), so tag-only
+            // operators exist solely to keep the struct well-formed.
+            s << "    bool operator==(const " << name << "& o) const { return tag == o.tag; }\n";
+            s << "    bool operator!=(const " << name << "& o) const { return !(*this == o); }\n";
+            s << "    bool operator<(const " << name << "& o) const { return tag < o.tag; }\n";
+        } else {
+            s << "    bool operator==(const " << name << "& o) const { return tag == o.tag && payload == o.payload; }\n";
+            s << "    bool operator!=(const " << name << "& o) const { return !(*this == o); }\n";
+            s << "    bool operator<(const " << name << "& o) const {\n";
+            s << "        if (tag != o.tag) return tag < o.tag;\n";
+            s << "        return payload < o.payload;\n    }\n";
+        }
         s << "};\n";
         return s.str();
     }
@@ -1702,6 +1804,23 @@ private:
                 if (child && child->kind == NodeKind::FieldDecl && child->value == "self") has_self = true;
             }
             if (body) {
+                std::vector<std::pair<std::string, std::pair<bool, std::string>>> saved_types;
+                auto register_type = [&](const std::string& name, const std::string& type) {
+                    if (name.empty() || type.empty() || type == "auto") return;
+                    auto prev = var_types_.find(name);
+                    saved_types.push_back({name, {prev != var_types_.end(),
+                        prev != var_types_.end() ? prev->second : std::string()}});
+                    var_types_[name] = strip_ownership(type);
+                };
+                register_type("self", n.extra);
+                for (auto& param : method->children)
+                    if (param && param->kind == NodeKind::FieldDecl && param->value != "self")
+                        register_type(param->value, param->extra);
+                rename_scopes_.emplace_back();
+                rename_shadow("self");
+                for (auto& param : method->children)
+                    if (param && param->kind == NodeKind::FieldDecl)
+                        rename_shadow(param->value);
                 // If the method declared an explicit `self` parameter
                 // (skipped above as a real C++ parameter — the
                 // receiver is implicit `this` instead), any reference
@@ -1721,6 +1840,11 @@ private:
                 cur_fn_ret_xp_ = method->extra2;
                 cur_fn_is_main_ = false;
                 std::string block_text = emit_block(*body);
+                rename_scopes_.pop_back();
+                for (auto& sp : saved_types) {
+                    if (sp.second.first) var_types_[sp.first] = sp.second.second;
+                    else var_types_.erase(sp.first);
+                }
                 cur_fn_ret_xp_ = saved_method_ret;
                 cur_fn_is_main_ = saved_method_main;
                 // The receiver is `this` for EVERY impl method, however it
@@ -1771,11 +1895,13 @@ private:
         std::ostringstream s;
         s << "{\n";
         indent_level_++;
+        rename_scopes_.emplace_back();
         for (auto& child : n.children) {
             if (!child) continue;
             emit_line_directive(s, *child);
             s << indent() << emit_stmt(*child) << "\n";
         }
+        rename_scopes_.pop_back();
         indent_level_--;
         s << indent() << "}";
         return s.str();
@@ -1894,25 +2020,32 @@ private:
             known_scalar = is_scalar_type(strip_ownership(init_type_of(*n.children[0])));
         }
         std::string type_kw = (is_const && !spawn_constructed && known_scalar) ? "const " : "";
-        std::string type = n.extra.empty() ? "auto" : cpp_type(n.extra);
-        std::string decl = type_kw + type + " " + cpp_name(n.value);
-        // Track this variable's XPhage-level type string for the
-        // Vec/Map/Set method-dispatch check in CallExpr — mirrors
-        // ir_lower.cpp's IRBuilder::var_types population exactly:
-        // prefer the explicit annotation (n.extra), else fall back to
-        // a SpawnExpr initializer's own type.
-        if (!n.extra.empty()) {
-            var_types_[n.value] = strip_ownership(n.extra);
+        // A closure binding with no annotation still needs its real
+        // std::function type (auto would deduce it too, but the
+        // explicit type is what later assignments check against).
+        std::string declared = n.extra;
+        if (declared.empty() && !n.children.empty() && n.children[0]) {
+            std::string it = init_type_of(*n.children[0]);
+            if (fntype::is_fn_type(it)) declared = it;
+        }
+        std::string type = declared.empty() ? "auto" : cpp_type(declared);
+        // Emit the initializer BEFORE registering the new local: in
+        // `shadow n = n + 1` inside a closure, the initializer reads
+        // the captured outer `n`; only afterwards does the local
+        // shadow it.
+        std::string init;
+        if (!n.children.empty() && n.children[0])
+            init = " = " + emit_expr(n.children[0]);
+        if (!declared.empty()) {
+            var_types_[n.value] = strip_ownership(declared);
         } else if (spawn_constructed && n.children[0]) {
             var_types_[n.value] = n.children[0]->value;
         } else if (!n.children.empty() && n.children[0]) {
             std::string it = init_type_of(*n.children[0]);
             if (!it.empty()) var_types_[n.value] = strip_ownership(it);
         }
-        if (!n.children.empty() && n.children[0]) {
-            decl += " = " + emit_expr(n.children[0]);
-        }
-        return decl + ";";
+        rename_shadow(n.value);
+        return type_kw + type + " " + cpp_name(n.value) + init + ";";
     }
 
     // atom (lo, hi) = min_max(numbers) — evaluate the initializer
@@ -1931,12 +2064,21 @@ private:
         size_t init_idx = n.children.size() - 1;
         std::ostringstream s;
         std::string tmp = "_xp_tup_" + std::to_string(reinterpret_cast<uintptr_t>(&n));
+        std::string init_type = init_type_of(*n.children[init_idx]);
         s << "auto " << tmp << " = " << emit_expr(n.children[init_idx]) << ";";
         bool is_atom = (n.value == "atom");
+        std::vector<std::string> elems;
+        {
+            std::string t = strip_ownership(init_type);
+            if (t.size() >= 2 && t.front() == '(' && t.back() == ')')
+                elems = fntype::split_top_level(t.substr(1, t.size() - 2));
+        }
         for (size_t i = 0; i < init_idx; i++) {
             if (!n.children[i]) continue;
             s << " " << (is_atom ? "const " : "") << "auto " << cpp_name(n.children[i]->value)
               << " = std::get<" << i << ">(" << tmp << ");";
+            if (i < elems.size()) var_types_[n.children[i]->value] = strip_ownership(elems[i]);
+            rename_shadow(n.children[i]->value);
         }
         return s.str();
     }
@@ -1985,7 +2127,7 @@ private:
     // ── scan → std::cin ───────────────────────────────────────
     std::string emit_scan(const ASTNode& n) {
         if (n.value.empty()) return "// scan: no variable";
-        return "std::cin >> " + cpp_name(n.value) + ";";
+        return "std::cin >> " + ident_cpp(n.value) + ";";
     }
 
     // ── chronos → std::this_thread::sleep_for ────────────────
@@ -2025,19 +2167,46 @@ private:
         if (n.children.size() < 2) return "// malformed for";
         std::string loop_var = cpp_name(n.value);
         auto& iterable = n.children[0];
-        // Range: 0..10 → for (long long name = 0; name < 10; name++)
+        // Iterable first (it may read a captured variable the loop
+        // variable shadows), then the loop variable shadows captures
+        // for the body. var_types_ likewise, restored afterwards.
+        std::string iter_type = resolve_var_type(*iterable);
+        auto saved_type = var_types_.find(n.value);
+        std::pair<bool, std::string> saved = {
+            saved_type != var_types_.end(),
+            saved_type != var_types_.end() ? saved_type->second : std::string()};
+        std::string head;
         if (iterable && iterable->kind == NodeKind::RangeExpr) {
             std::string start = emit_expr(iterable->children[0]);
             std::string end   = emit_expr(iterable->children[1]);
             auto vt = n.attrs.find("var_ty");
             std::string vtype = vt != n.attrs.end() ? cpp_type(vt->second) : "long long";
-            return "for (" + vtype + " " + loop_var + " = " + start + "; " +
-                   loop_var + " < " + end + "; ++" + loop_var + ") " +
-                   emit_block(*n.children[1]);
+            head = "for (" + vtype + " " + loop_var + " = " + start + "; " +
+                   loop_var + " < " + end + "; ++" + loop_var + ") ";
+            var_types_[n.value] = vt != n.attrs.end() ? vt->second : "int";
+        } else {
+            // Snapshot semantics, matching XIL/LLVM: the iterable is
+            // copied once before iteration, so mutating the original
+            // Vec inside the body does not affect the iteration (and
+            // cannot invalidate iterators). Elements are copies too;
+            // a closure element still shares its environment.
+            std::string snap = "_xp_for_snap_" +
+                std::to_string(reinterpret_cast<uintptr_t>(&n));
+            head = "{ auto " + snap + " = " + emit_expr(iterable) +
+                   "; for (auto " + loop_var + " : " + snap + ") ";
+            auto args = coll_args(iter_type);
+            if (iter_type.compare(0, 4, "Vec<") == 0 && args.size() == 1)
+                var_types_[n.value] = args[0];
         }
-        // Generic iterable → range-for
-        return "for (auto& " + loop_var + " : " + emit_expr(iterable) + ") " +
-               emit_block(*n.children[1]);
+        rename_scopes_.emplace_back();
+        rename_shadow(n.value);
+        std::string body = emit_block(*n.children[1]);
+        rename_scopes_.pop_back();
+        if (saved.first) var_types_[n.value] = saved.second;
+        else var_types_.erase(n.value);
+        if (!(iterable && iterable->kind == NodeKind::RangeExpr))
+            return head + body + " }";
+        return head + body;
     }
 
     // ── return ────────────────────────────────────────────────
@@ -2080,6 +2249,7 @@ private:
             // (.len()/.get()/...) were emitted raw, because the
             // method dispatch resolves receivers through var_types_.
             std::vector<std::pair<std::string, std::pair<bool, std::string>>> saved_bindings;
+            std::vector<std::string> arm_bindings;
             s << indent();
             if (!first) s << "else ";
             // An enum-qualified pattern ("EnumName.Variant", optionally
@@ -2149,6 +2319,7 @@ private:
                         s << indent() << "auto " << cpp_name(bnames[0]) << " = std::get<" << idx
                           << ">(" << tmp << ".payload);\n";
                     }
+                    arm_bindings = bnames;
                     // Register each binding's payload type (the
                     // variant field's declared type) for the arm
                     // body; restored after the body is emitted.
@@ -2182,12 +2353,15 @@ private:
                 s << ") {\n";
                 indent_level_++;
             }
+            rename_scopes_.emplace_back();
+            for (auto& bn : arm_bindings) rename_shadow(bn);
             if (!arm->children.empty()) {
                 if (arm->children[0]->kind == NodeKind::Block)
                     s << indent() << emit_block(*arm->children[0]) << "\n";
                 else
                     s << indent() << emit_expr(arm->children[0]) << ";\n";
             }
+            rename_scopes_.pop_back();
             for (auto& sb : saved_bindings) {
                 if (sb.second.first) var_types_[sb.first] = sb.second.second;
                 else var_types_.erase(sb.first);
@@ -2222,7 +2396,10 @@ private:
         if (n.children.size() > 1) {
             std::string evar = n.value.empty() ? "_ex_" : n.value;
             s << " catch (const std::exception& " << evar << ") ";
+            rename_scopes_.emplace_back();
+            rename_shadow(evar);
             s << emit_block(*n.children[1]);
+            rename_scopes_.pop_back();
         }
         return s.str();
     }
@@ -2231,6 +2408,69 @@ private:
     std::string emit_yield(const ASTNode& n) {
         if (n.children.empty()) return "co_return;";
         return "co_yield " + emit_expr(n.children[0]) + ";";
+    }
+
+    // A named pulse used as a closure value. Plain/realm pulses
+    // convert from their function pointer; an associated function
+    // is a C++ member function, so it gets a forwarding lambda.
+    std::string emit_pulse_value(const ASTNode& n) {
+        std::string fn_type = n.attrs.at("pulse_value");
+        std::string name = n.attrs.count("pulse_name") ? n.attrs.at("pulse_name") : n.value;
+        std::vector<std::string> parts;
+        size_t pos = 0, prev = 0;
+        while ((pos = name.find("::", prev)) != std::string::npos) {
+            parts.push_back(name.substr(prev, pos - prev));
+            prev = pos + 2;
+        }
+        parts.push_back(name.substr(prev));
+        std::string qualified;
+        for (size_t i = 0; i < parts.size(); i++) {
+            if (i) qualified += "::";
+            qualified += cpp_name(parts[i]);
+        }
+        bool assoc = n.attrs.count("pulse_kind") && n.attrs.at("pulse_kind") == "assoc";
+        if (assoc && parts.size() >= 2) {
+            // Assoc functions are hoisted to free functions
+            // Type__fn (Realm::Type__fn), not C++ members.
+            qualified.clear();
+            for (size_t i = 0; i + 2 < parts.size(); i++) {
+                if (i) qualified += "::";
+                qualified += cpp_name(parts[i]);
+            }
+            if (!qualified.empty()) qualified += "::";
+            qualified += cpp_name(parts[parts.size() - 2]) + "__" +
+                         cpp_name(parts.back());
+            return cpp_type(fn_type) + "(&" + qualified + ")";
+        }
+        if (!assoc)
+            return cpp_type(fn_type) + "(&" + qualified + ")";
+        std::vector<std::string> ps;
+        std::string r;
+        fntype::split_fn_type(fn_type, ps, r);
+        std::string sig, args;
+        for (size_t i = 0; i < ps.size(); i++) {
+            if (i) { sig += ", "; args += ", "; }
+            sig += cpp_type(ps[i]) + " _xp_a" + std::to_string(i);
+            args += "_xp_a" + std::to_string(i);
+        }
+        return cpp_type(fn_type) + "([](" + sig + ") -> " + cpp_type(r) +
+               " { return " + qualified + "(" + args + "); })";
+    }
+
+    // Call through a closure value, with the empty-closure guard:
+    // a default-constructed closure (bare `return`, forge field
+    // default) panics with a named message instead of throwing
+    // std::bad_function_call. The callee is evaluated once.
+    std::string emit_closure_call(const std::string& callee_expr,
+                                  const std::vector<std::string>& args) {
+        std::string joined;
+        for (size_t i = 0; i < args.size(); i++) {
+            if (i) joined += ", ";
+            joined += args[i];
+        }
+        return "[&]{ auto&& _xp_f = (" + callee_expr +
+               "); if (!_xp_f) panic(\"called an empty closure "
+               "(it was never assigned a value)\"); return _xp_f(" + joined + "); }()";
     }
 
     // ── Expression emission ───────────────────────────────────
@@ -2271,8 +2511,10 @@ private:
             case NodeKind::FStringLit:
                 return emit_fstring(n.value, &n.children);
             case NodeKind::Identifier:
-                return cpp_name(n.value);
+                if (n.attrs.count("pulse_value")) return emit_pulse_value(n);
+                return ident_cpp(n.value);
             case NodeKind::PathExpr: {
+                if (n.attrs.count("pulse_value")) return emit_pulse_value(n);
                 // Realm::member — sanitize each segment independently
                 // so it matches any C++-reserved-keyword renaming
                 // applied to the realm/namespace declaration itself.
@@ -2342,7 +2584,28 @@ private:
                                ">(" + lhs + ", " + emit_expr(n.children[1]) + ")";
                     }
                 }
-                // Check if LHS is a Flux (runtime check not possible, use .value =)
+                // `v[i] = x`: the bounds-checked get returns a copy,
+                // so index assignment needs its own emission that
+                // writes through a reference (receiver/index once).
+                if (n.children[0] && n.children[0]->kind == NodeKind::IndexExpr &&
+                    n.children[0]->children.size() >= 2) {
+                    auto& idx = n.children[0];
+                    std::string rvt = resolve_var_type(*idx->children[0]);
+                    if (rvt.compare(0, 4, "Vec<") == 0) {
+                        std::string recv = emit_expr(idx->children[0]);
+                        std::string at = emit_expr(idx->children[1]);
+                        std::string rhs = emit_expr(n.children[1]);
+                        std::string store = op == "="
+                            ? "_xp_v[(size_t)_xp_i] = _xp_rhs;"
+                            : "_xp_v[(size_t)_xp_i] " + op + " _xp_rhs;";
+                        return "[&]{ auto&& _xp_v = (" + recv +
+                               "); auto _xp_i = (long long)(" + at +
+                               "); if (_xp_i < 0 || _xp_i >= (long long)_xp_v.size())"
+                               " panic(\"Vec.set: index out of range\");"
+                               " auto _xp_rhs = (" + rhs + "); " + store +
+                               " return _xp_v[(size_t)_xp_i]; }()";
+                    }
+                }
                 return emit_expr(n.children[0]) + " " + op + " " + emit_expr(n.children[1]);
             }
 
@@ -2352,6 +2615,27 @@ private:
                 callee_member_ = (!n.children.empty() && n.children[0] &&
                                   n.children[0]->kind == NodeKind::MemberExpr)
                                      ? n.children[0].get() : nullptr;
+                // A forge FIELD holding a closure is called through
+                // the field (with its possible __f rename), not as a
+                // method — unless a real method of that name exists,
+                // which wins (sema's rule too).
+                if (callee_member_ && !n.children[0]->children.empty() &&
+                    n.children[0]->children[0]) {
+                    std::string field_type = resolve_var_type(*n.children[0]);
+                    std::string obj_type = resolve_var_type(*n.children[0]->children[0]);
+                    std::string bare = strip_ownership(obj_type);
+                    size_t lt = bare.find('<');
+                    if (lt != std::string::npos) bare = bare.substr(0, lt);
+                    size_t cc = bare.rfind("::");
+                    if (cc != std::string::npos) bare = bare.substr(cc + 2);
+                    bool has_method = false;
+                    auto mit = impl_methods_.find(bare);
+                    if (mit != impl_methods_.end())
+                        for (auto* m : mit->second)
+                            if (m && m->value == n.children[0]->value) has_method = true;
+                    if (fntype::is_fn_type(field_type) && !has_method)
+                        callee_member_ = nullptr;
+                }
                 // `EnumName.Variant(args...)` (a data-carrying variant
                 // construction, e.g. `Status.Error("msg")`) — the
                 // callee is a MemberExpr whose own left side is a bare
@@ -2536,6 +2820,43 @@ private:
                         }
                     }
                 }
+                // Call through a closure value (variable, field, Vec
+                // element, immediate lambda, returned closure).
+                if (!n.children.empty() && n.children[0]) {
+                    // A real method wins over a same-named closure field.
+                    bool member_has_method = false;
+                    if (n.children[0]->kind == NodeKind::MemberExpr &&
+                        !n.children[0]->children.empty() && n.children[0]->children[0]) {
+                        std::string obj_type = resolve_var_type(*n.children[0]->children[0]);
+                        std::string bare = strip_ownership(obj_type);
+                        size_t lt = bare.find('<');
+                        if (lt != std::string::npos) bare = bare.substr(0, lt);
+                        size_t cc = bare.rfind("::");
+                        if (cc != std::string::npos) bare = bare.substr(cc + 2);
+                        auto mit = impl_methods_.find(bare);
+                        if (mit != impl_methods_.end())
+                            for (auto* m : mit->second)
+                                if (m && m->value == n.children[0]->value)
+                                    member_has_method = true;
+                    }
+                    std::string callee_type = member_has_method ? ""
+                        : resolve_var_type(*n.children[0]);
+                    bool ident_closure = n.children[0]->kind == NodeKind::Identifier &&
+                        var_types_.count(n.children[0]->value) &&
+                        fntype::is_fn_type(var_types_[n.children[0]->value]);
+                    if (ident_closure || fntype::is_fn_type(callee_type)) {
+                        // A named pulse callee also resolves to a
+                        // function type via pulse_value only when used
+                        // as a value; a direct call has no such attr.
+                        if (!(n.children[0]->kind == NodeKind::Identifier &&
+                              !ident_closure)) {
+                            std::vector<std::string> args;
+                            for (size_t i = 1; i < n.children.size(); i++)
+                                args.push_back(emit_expr(n.children[i]));
+                            return emit_closure_call(emit_expr(n.children[0]), args);
+                        }
+                    }
+                }
                 std::string callee_name;
                 bool callee_is_identifier = n.children.size() > 0 && n.children[0] &&
                                              n.children[0]->kind == NodeKind::Identifier;
@@ -2566,7 +2887,7 @@ private:
                     // which for `abs` would have called libc++'s
                     // ::abs instead of the renamed xp_abs pulse.
                     // Extern calls keep the real symbol name.
-                    s << (is_extern_call ? callee_name : cpp_name(callee_name));
+                    s << (is_extern_call ? callee_name : ident_cpp(callee_name));
                 } else {
                     s << emit_expr(n.children[0]);
                 }
@@ -2641,9 +2962,17 @@ private:
             }
 
             case NodeKind::PipelineExpr: {
-                // expr |> func  →  func(expr)
+                // expr |> func  →  func(expr); a closure target goes
+                // through the empty-closure guard like any call.
                 if (n.children.size() < 2) return "/* bad pipeline */";
-                return emit_expr(n.children[1]) + "(" + emit_expr(n.children[0]) + ")";
+                std::string target_type = resolve_var_type(*n.children[1]);
+                bool ident_closure = n.children[1]->kind == NodeKind::Identifier &&
+                    var_types_.count(n.children[1]->value) &&
+                    fntype::is_fn_type(var_types_[n.children[1]->value]);
+                if (ident_closure || fntype::is_fn_type(target_type))
+                    return emit_closure_call(emit_expr(n.children[1]),
+                                             {emit_expr(n.children[0])});
+                return "(" + emit_expr(n.children[1]) + ")(" + emit_expr(n.children[0]) + ")";
             }
 
             case NodeKind::RangeExpr: {
@@ -2655,26 +2984,96 @@ private:
             }
 
             case NodeKind::LambdaExpr: {
-                // |params| expr → [&](types) { return expr; }
-                std::ostringstream s;
-                s << "[&](";
-                bool first = true;
-                // Lambda params are all children except the last (body)
-                for (size_t i = 0; i + 1 < n.children.size(); i++) {
-                    auto& p = n.children[i];
-                    if (!p || p->kind != NodeKind::FieldDecl) continue;
-                    if (!first) s << ", ";
-                    std::string t = p->extra.empty() ? "auto" : cpp_type(p->extra);
-                    s << t << " " << cpp_name(p->value);
-                    first = false;
+                // Closure value: captures snapshot BY VALUE into a
+                // heap environment shared by every copy of the
+                // std::function (see sema's capture contract).
+                //   std::function<Ret(P...)>(
+                //     [_xp_env = make_shared<tuple<C...>>(cap...)]
+                //     (P... p) -> Ret { body with cap -> get<i>(*_xp_env) })
+                auto ft = n.attrs.find("fn_type");
+                if (ft == n.attrs.end())
+                    throw std::runtime_error(
+                        "closure reached the transpiler without a signature "
+                        "(semantic analysis should have annotated or rejected it)");
+                std::vector<std::string> param_types;
+                std::string ret_type;
+                fntype::split_fn_type(ft->second, param_types, ret_type);
+                auto captures = fntype::parse_captures(
+                    n.attrs.count("captures") ? n.attrs.at("captures") : "");
+                // Capture values are read in the OUTER context, before
+                // the inner rename scope exists.
+                std::vector<std::string> capture_values;
+                for (auto& c : captures) capture_values.push_back(ident_cpp(c.first));
+
+                std::vector<const ASTNode*> params;
+                for (size_t i = 0; i + 1 < n.children.size(); i++)
+                    if (n.children[i] && n.children[i]->kind == NodeKind::FieldDecl)
+                        params.push_back(n.children[i].get());
+
+                auto saved_var_types = var_types_;
+                const std::string saved_ret = cur_fn_ret_xp_;
+                const bool saved_main = cur_fn_is_main_;
+                cur_fn_ret_xp_ = ret_type;
+                cur_fn_is_main_ = false;
+                rename_scopes_.emplace_back();
+                for (size_t i = 0; i < captures.size(); i++) {
+                    rename_scopes_.back()[captures[i].first] =
+                        "std::get<" + std::to_string(i) + ">(*_xp_env)";
+                    var_types_[captures[i].first] = strip_ownership(captures[i].second);
                 }
-                s << ") ";
+                for (size_t i = 0; i < params.size(); i++) {
+                    rename_shadow(params[i]->value);
+                    if (i < param_types.size())
+                        var_types_[params[i]->value] = strip_ownership(param_types[i]);
+                }
+                std::string body_text;
                 if (!n.children.empty()) {
                     auto& body = n.children.back();
-                    if (body->kind == NodeKind::Block) s << emit_block(*body);
-                    else s << "{ return " << emit_expr(body) << "; }";
-                } else s << "{}";
-                return s.str();
+                    if (body->kind == NodeKind::Block) {
+                        body_text = emit_block(*body);
+                        // Value-returning closure must not fall off
+                        // the end (same guard as emit_pulse).
+                        if (ret_type != "void" && !body->children.empty() &&
+                            body->children.back() &&
+                            body->children.back()->kind != NodeKind::ReturnStmt) {
+                            size_t close = body_text.rfind('}');
+                            if (close != std::string::npos)
+                                body_text.insert(close, indent(1) +
+                                    "panic(\"reached the end of a closure without "
+                                    "returning a value\");\n");
+                        }
+                    } else if (ret_type == "void") {
+                        body_text = "{ " + emit_expr(body) + "; }";
+                    } else {
+                        body_text = "{ return " + emit_expr(body) + "; }";
+                    }
+                } else {
+                    body_text = "{}";
+                }
+                rename_scopes_.pop_back();
+                cur_fn_ret_xp_ = saved_ret;
+                cur_fn_is_main_ = saved_main;
+                var_types_ = saved_var_types;
+
+                std::ostringstream out;
+                out << cpp_type(ft->second) << "([_xp_env = std::make_shared<std::tuple<";
+                for (size_t i = 0; i < captures.size(); i++) {
+                    if (i) out << ", ";
+                    out << cpp_type(captures[i].second);
+                }
+                out << ">>(";
+                for (size_t i = 0; i < capture_values.size(); i++) {
+                    if (i) out << ", ";
+                    out << capture_values[i];
+                }
+                out << ")](";
+                for (size_t i = 0; i < params.size(); i++) {
+                    if (i) out << ", ";
+                    std::string t = i < param_types.size() ? cpp_type(param_types[i]) : "auto";
+                    out << t << " " << cpp_name(params[i]->value);
+                }
+                out << ") -> " << cpp_type(ret_type) << " " << body_text << ")";
+                return out.str();
             }
 
             case NodeKind::ProcExpr: {
@@ -3047,9 +3446,48 @@ static bool xil_typed_literal(const std::string& v, std::string& out) {
     return true;
 }
 
+std::string xil_cpp_type_from_string(const std::string& e);
+
+// `pulse(int, str) -> bool` -> `std::function<bool(long long, std::string)>`
+std::string xil_fn_cpp_type(const std::string& fn_type) {
+    std::vector<std::string> ps;
+    std::string r;
+    if (!fntype::split_fn_type(fn_type, ps, r))
+        throw std::runtime_error("malformed closure type '" + fn_type + "'");
+    std::string out = "std::function<" + xil_cpp_type_from_string(r) + "(";
+    for (size_t i = 0; i < ps.size(); i++) {
+        if (i) out += ", ";
+        out += xil_cpp_type_from_string(ps[i]);
+    }
+    return out + ")>";
+}
+
+// Closure environment: "$env:int;Vec<str>" (capture types in order)
+// -> the shared heap tuple every copy of the closure points at.
+std::string xil_env_cpp_type(const std::string& type_name) {
+    std::string out = "std::shared_ptr<std::tuple<";
+    std::string rest = type_name.substr(5);  // after "$env:"
+    size_t start = 0;
+    bool first = true;
+    while (start < rest.size()) {
+        size_t semi = rest.find(';', start);
+        std::string t = rest.substr(
+            start, semi == std::string::npos ? std::string::npos
+                                             : semi - start);
+        if (!first) out += ", ";
+        out += xil_cpp_type_from_string(t);
+        first = false;
+        if (semi == std::string::npos) break;
+        start = semi + 1;
+    }
+    return out + ">>";
+}
+
 std::string xil_cpp_type_from_string(const std::string& e) {
-    std::string s = e;
-    while (!s.empty() && s.front() == ' ') s.erase(0, 1);
+    std::string s = fntype::strip_qualifiers(e);
+    if (s == "void") return "void";
+    if (s.compare(0, 5, "$env:") == 0) return xil_env_cpp_type(s);
+    if (fntype::is_fn_type(s)) return xil_fn_cpp_type(s);
     if (auto sc = xil_sized_cpp(s); !sc.empty()) return sc;
     IRType et = s == "int" ? IRType::I64 : s == "float" ? IRType::F64
               : s == "bool" ? IRType::Bool : s == "str" ? IRType::String
@@ -3072,7 +3510,10 @@ std::string xil_cpp_type(IRType t, const std::string& type_name) {
         // same way struct declarations and call targets are, so a
         // type reference and its declaration always agree on the
         // same flattened identifier ("Geometry_Vector2").
-        case IRType::Ptr:    return type_name.empty() ? "void*" : (xil_cpp_name(type_name) + "*");
+        case IRType::Ptr:
+            if (type_name.compare(0, 5, "$env:") == 0)
+                return xil_env_cpp_type(type_name);
+            return type_name.empty() ? "void*" : (xil_cpp_name(type_name) + "*");
         case IRType::Array:  return "std::vector<std::string>";
         case IRType::Struct: {
             if (type_name.empty()) return "/*struct*/ auto";
@@ -3088,6 +3529,7 @@ std::string xil_cpp_type(IRType t, const std::string& type_name) {
             if (type_name.compare(0, 4, "own ") == 0)
                 return xil_cpp_type(t, type_name.substr(4));
             if (auto sc = xil_sized_cpp(type_name); !sc.empty()) return sc;
+            if (fntype::is_fn_type(type_name)) return xil_fn_cpp_type(type_name);
             // Builtin Vec<T>/Map<K,V>/Set<T> collection: the mangled
             // name monomorphize.cpp produces for these ("Vec__int",
             // "Map__int__str", ...) is what a specialization site
@@ -3109,16 +3551,11 @@ std::string xil_cpp_type(IRType t, const std::string& type_name) {
                     std::string base = type_name.substr(0, lt);
                     if (base == "Vec" || base == "Map" || base == "Set") {
                         std::string inner = type_name.substr(lt + 1, type_name.size() - lt - 2);
-                        std::vector<std::string> elems;
-                        std::string cur;
-                        int depth = 0;
-                        for (char c : inner) {
-                            if (c == '(' || c == '<') depth++;
-                            if (c == ')' || c == '>') depth--;
-                            if (c == ',' && depth == 0) { elems.push_back(cur); cur.clear(); }
-                            else cur += c;
-                        }
-                        if (!cur.empty() || !elems.empty()) elems.push_back(cur);
+                        // split_top_level, not a naive depth count:
+                        // the '>' of `->` in Map<pulse(int) -> int, str>
+                        // is not a closing bracket.
+                        std::vector<std::string> elems =
+                            fntype::split_top_level(inner);
                         if (base == "Vec" && elems.size() == 1) {
                             return "std::vector<" + xil_cpp_type_from_string(elems[0]) + ">";
                         }
@@ -3146,16 +3583,8 @@ std::string xil_cpp_type(IRType t, const std::string& type_name) {
             // aware comma split).
             if (type_name.front() == '(' && type_name.back() == ')') {
                 std::string inner = type_name.substr(1, type_name.size() - 2);
-                std::vector<std::string> elems;
-                std::string cur;
-                int depth = 0;
-                for (char c : inner) {
-                    if (c == '(' || c == '<') depth++;
-                    if (c == ')' || c == '>') depth--;
-                    if (c == ',' && depth == 0) { elems.push_back(cur); cur.clear(); }
-                    else cur += c;
-                }
-                if (!cur.empty() || !elems.empty()) elems.push_back(cur);
+                std::vector<std::string> elems =
+                    fntype::split_top_level(inner);
                 std::string out = "std::tuple<";
                 for (size_t i = 0; i < elems.size(); i++) {
                     if (i) out += ", ";
@@ -3166,7 +3595,12 @@ std::string xil_cpp_type(IRType t, const std::string& type_name) {
             }
             return xil_cpp_name(type_name);
         }
-        case IRType::Func:   return "std::function<void()>";
+        case IRType::Func:
+            if (type_name.empty())
+                throw std::runtime_error(
+                    "closure value without a function type reached XIL "
+                    "emission (semantic analysis should have rejected it)");
+            return xil_fn_cpp_type(type_name);
         default:              return ""; // Auto / unresolved — caller decides fallback
     }
 }
@@ -3267,6 +3701,30 @@ public:
         : fn_(fn), structs_(structs), globals_(globals), funcs_(funcs), enums_(enums) {}
 
     std::string emit() {
+        {
+            std::unordered_set<std::string> reserved;
+            for (auto& prm : fn_.params) reserved.insert(prm.name);
+            for (auto& cap : fntype::parse_captures(fn_.captures))
+                reserved.insert(cap.first);
+            auto consider = [&](const std::string& nm) {
+                bool generated = nm.size() > 1 && nm[0] == 'r' &&
+                    std::all_of(nm.begin() + 1, nm.end(),
+                                [](unsigned char c){ return std::isdigit(c); });
+                if (nm.compare(0, 3, "_q_") == 0) generated = true;
+                if (generated && reserved.count(nm) &&
+                    !reg_rename_.count(nm)) {
+                    std::string renamed = nm + "_reg";
+                    while (reserved.count(renamed)) renamed += "_";
+                    reg_rename_[nm] = renamed;
+                }
+            };
+            for (auto& blk : fn_.blocks)
+                for (auto& ins : blk.instrs) {
+                    if (!ins.dest.empty()) consider(strip_pct(ins.dest));
+                    for (auto& op : ins.operands)
+                        if (is_percent_ref(op)) consider(strip_pct(op));
+                }
+        }
         infer_all_register_types();
 
         std::ostringstream s;
@@ -3346,10 +3804,26 @@ public:
             // the real global (see is_global's comment for the
             // concrete bug this caused with `flux` state inside
             // absorb handlers).
-            if (is_global(reg)) continue;
+            if (is_global(reg) && !is_capture(reg)) continue;
+            if (is_capture(reg)) continue;  // bound to env slot below
             auto& rt = reg_types_[reg];
             if (!rt.resolved && !used_as_operand.count(reg)) continue;
-            s << "    " << rt.cpp_type << " " << xil_cpp_name(reg) << "{};\n";
+            s << "    " << rt.cpp_type << " " << cpp_reg(reg) << "{};\n";
+        }
+        // Lifted closure body: bind each capture name as a
+        // reference to its environment slot, so reads, writes,
+        // compound assignment and method calls on a captured value
+        // all operate on the shared environment — and a capture
+        // shadows a same-named global, as it should. Declared
+        // before the first label; no goto targets a point before
+        // this, so no jump crosses a reference initialization.
+        if (!fn_.captures.empty() && !fn_.params.empty()) {
+            auto caps = fntype::parse_captures(fn_.captures);
+            for (size_t i = 0; i < caps.size(); i++) {
+                s << "    auto& " << xil_cpp_name(caps[i].first)
+                  << " = std::get<" << i << ">(*"
+                  << xil_cpp_name(fn_.params[0].name) << ");\n";
+            }
         }
 
         // Phase 2b: emit every instruction as a plain statement
@@ -3415,6 +3889,20 @@ private:
     // never touching the real struct at all: every SpawnExpr field
     // silently failed to initialize).
     std::unordered_map<std::string, std::pair<std::string,std::string>> gep_lvalue_; // reg -> (object_expr, field)
+    // Generated registers (%r3, %_q_val0) whose C++ spelling would
+    // collide with a parameter/capture of the same source name
+    // (a captured variable literally named `r3`): renamed at every
+    // declaration/reference site through cpp_reg().
+    std::unordered_map<std::string, std::string> reg_rename_;
+    std::string cpp_reg(const std::string& name) const {
+        auto it = reg_rename_.find(name);
+        return it != reg_rename_.end() ? it->second : xil_cpp_name(name);
+    }
+    bool is_capture(const std::string& reg) const {
+        for (auto& cap : fntype::parse_captures(fn_.captures))
+            if (cap.first == reg) return true;
+        return false;
+    }
 
     bool is_param(const std::string& reg) const {
         for (auto& p : fn_.params) if (p.name == reg) return true;
@@ -3537,10 +4025,21 @@ private:
             // failed to resolve at all — the exact bug that made
             // `self.value` (and therefore every impl method
             // touching self's own fields) never work through XIL.
-            if ((p.type == IRType::Struct || p.type == IRType::Ptr) && !p.type_name.empty())
+            if ((p.type == IRType::Struct || p.type == IRType::Ptr ||
+                 p.type == IRType::Func) && !p.type_name.empty() &&
+                p.type_name.compare(0, 5, "$env:") != 0)
                 // `mut_ref Rng` / `ref Rng` / `own Rng`: the qualifier is how the value is
                 // passed; field access and method dispatch need the struct itself.
                 reg_struct_name_[p.name] = xil_strip_ownership(p.type_name);
+        }
+        // Lifted closure body: captures are bound to environment
+        // slots (references, declared in emit()). Seed their types
+        // so field/method/collection dispatch on a captured value
+        // resolves exactly as it would on a local.
+        for (auto& cap : fntype::parse_captures(fn_.captures)) {
+            reg_types_[cap.first] =
+                RegType{xil_cpp_type_from_string(cap.second), true};
+            reg_struct_name_[cap.first] = cap.second;
         }
 
         // Multiple passes: a Store can reference a register defined
@@ -3597,6 +4096,11 @@ private:
                 }
                 if (extra.compare(0, flux_prefix.size(), flux_prefix) == 0) {
                     extra = extra.substr(flux_prefix.size());
+                }
+                if (fntype::is_fn_type(extra)) {
+                    set_reg_type(ins.dest, xil_fn_cpp_type(extra),
+                                 fntype::canonical(extra));
+                    return;
                 }
                 if (!extra.empty() && extra != "auto") {
                     IRType t = extra == "int" || extra == "long long" ? IRType::I64
@@ -3688,21 +4192,8 @@ private:
                         }
                     } else if (recv_struct.compare(0, 4, "Map<") == 0) {
                         std::string inner = recv_struct.substr(4, recv_struct.size() - 5);
-                        std::vector<std::string> kv;
-                        { std::string cur; int depth = 0;
-                          for (char c : inner) {
-                              if (c == '(' || c == '<') depth++;
-                              if (c == ')' || c == '>') depth--;
-                              if (c == ',' && depth == 0) { kv.push_back(cur); cur.clear(); }
-                              else cur += c;
-                          }
-                          if (!cur.empty() || !kv.empty()) kv.push_back(cur);
-                          for (auto& e : kv) {
-                              size_t a = e.find_first_not_of(" \t");
-                              size_t b = e.find_last_not_of(" \t");
-                              e = (a == std::string::npos) ? std::string() : e.substr(a, b - a + 1);
-                          }
-                        }
+                        std::vector<std::string> kv =
+                            fntype::split_top_level(inner);
                         if ((method == "get" || method == "get_or" || method == "set") && kv.size() == 2) {
                             set_reg_type(ins.dest, xil_cpp_type_from_string(kv[1]), kv[1]);
                         } else if (method == "has" || method == "is_empty") {
@@ -3775,16 +4266,8 @@ private:
                     // xil_cpp_type's own tuple handling uses.
                     if (obj_struct.size() >= 2 && obj_struct.front() == '(' && obj_struct.back() == ')') {
                         std::string inner = obj_struct.substr(1, obj_struct.size() - 2);
-                        std::vector<std::string> elems;
-                        std::string cur;
-                        int depth = 0;
-                        for (char c : inner) {
-                            if (c == '(' || c == '<') depth++;
-                            if (c == ')' || c == '>') depth--;
-                            if (c == ',' && depth == 0) { elems.push_back(cur); cur.clear(); }
-                            else cur += c;
-                        }
-                        if (!cur.empty() || !elems.empty()) elems.push_back(cur);
+                        std::vector<std::string> elems =
+                            fntype::split_top_level(inner);
                         size_t idx = static_cast<size_t>(std::stoul(ins.extra));
                         if (idx < elems.size()) {
                             std::string e = elems[idx];
@@ -3991,6 +4474,45 @@ private:
                 }
                 return;
             }
+            case IROpcode::MakeClosure: {
+                // extra = "<lifted fn>\n<fn type>\n<captures>"
+                note_register(ins.dest);
+                size_t nl1 = ins.extra.find('\n');
+                size_t nl2 = nl1 == std::string::npos
+                                 ? std::string::npos
+                                 : ins.extra.find('\n', nl1 + 1);
+                if (nl1 != std::string::npos) {
+                    std::string fn_type = ins.extra.substr(
+                        nl1 + 1, nl2 == std::string::npos
+                                     ? std::string::npos
+                                     : nl2 - nl1 - 1);
+                    set_reg_type(ins.dest, xil_fn_cpp_type(fn_type),
+                                 fntype::canonical(fn_type));
+                }
+                return;
+            }
+            case IROpcode::CallClosure: {
+                // extra = the closure's function type
+                note_register(ins.dest);
+                std::vector<std::string> ps;
+                std::string r;
+                if (fntype::split_fn_type(ins.extra, ps, r) && r != "void")
+                    set_reg_type(ins.dest, xil_cpp_type_from_string(r),
+                                 fntype::strip_qualifiers(r));
+                return;
+            }
+            case IROpcode::Load: {
+                // *ptr — capturing `self` snapshots the receiver.
+                note_register(ins.dest);
+                if (!ins.operands.empty()) {
+                    auto [ct, sn] = infer_operand_type(ins.operands[0]);
+                    (void)ct;
+                    if (!sn.empty())
+                        set_reg_type(ins.dest,
+                                     xil_cpp_type_from_string(sn), sn);
+                }
+                return;
+            }
             default:
                 note_register(ins.dest);
                 return;
@@ -4002,7 +4524,7 @@ private:
         // Render an operand for use inside an expression: strip the
         // '%' SSA marker for registers/globals, pass literals through
         // unchanged.
-        if (is_percent_ref(v)) return xil_cpp_name(strip_pct(v));
+        if (is_percent_ref(v)) return cpp_reg(strip_pct(v));
         std::string typed;
         if (xil_typed_literal(v, typed)) return typed;
         // A bare integer literal needs a suffix, mirroring the AST
@@ -4026,7 +4548,7 @@ private:
     }
 
     void emit_instr(const IRInstr& ins, std::ostringstream& s) {
-        auto d = [&]() -> std::string { return xil_cpp_name(strip_pct(ins.dest)); };
+        auto d = [&]() -> std::string { return cpp_reg(strip_pct(ins.dest)); };
         // True if ins.dest actually got a hoisted declaration in
         // emit()'s forward-declare pass — i.e. it's resolved to a
         // real type, or (unresolved) still read as an operand
@@ -4083,8 +4605,16 @@ private:
                             if (p.name == obj_name && p.type == IRType::Ptr) { is_ptr = true; break; }
                         }
                     }
-                    s << "    " << assign_text(ref(git->second.first) + (is_ptr ? "->" : ".") +
-                                             xil_cpp_name(git->second.second),
+                    bool numeric_field = !git->second.second.empty() &&
+                        std::all_of(git->second.second.begin(),
+                                    git->second.second.end(),
+                                    [](unsigned char c){ return std::isdigit(c); });
+                    std::string lhs_text = numeric_field
+                        ? "std::get<" + git->second.second + ">(" +
+                              ref(git->second.first) + ")"
+                        : ref(git->second.first) + (is_ptr ? "->" : ".") +
+                              xil_cpp_name(git->second.second);
+                    s << "    " << assign_text(lhs_text,
                                          ref(ins.operands[0])) << ";\n";
                     return;
                 }
@@ -4160,19 +4690,7 @@ private:
                     std::vector<std::string> recv_args;
                     if (kind == "Map" || kind == "Set") {
                         std::string inner = recv_struct.substr(4, recv_struct.size() - 5);
-                        std::string cur; int depth = 0;
-                        for (char c : inner) {
-                            if (c == '(' || c == '<') depth++;
-                            if (c == ')' || c == '>') depth--;
-                            if (c == ',' && depth == 0) { recv_args.push_back(cur); cur.clear(); }
-                            else cur += c;
-                        }
-                        if (!cur.empty() || !recv_args.empty()) recv_args.push_back(cur);
-                        for (auto& e : recv_args) {
-                            size_t a = e.find_first_not_of(" \t");
-                            size_t b = e.find_last_not_of(" \t");
-                            e = (a == std::string::npos) ? std::string() : e.substr(a, b - a + 1);
-                        }
+                        recv_args = fntype::split_top_level(inner);
                         if (!recv_args.empty() &&
                             (recv_args[0] == "float" || recv_args[0] == "double" || recv_args[0] == "f32"))
                             throw std::runtime_error(std::string(kind == "Map" ? "Map key type '" : "Set element type '") +
@@ -4700,7 +5218,7 @@ private:
                         std::string extract = "std::get<" + std::to_string(idx) + ">(" + subj + ".payload)";
                         if (payload_n > 1)
                             extract = "std::get<" + std::to_string(field_idx) + ">(" + extract + ")";
-                        s << "    if (" << d() << ") " << xil_cpp_name(binding)
+                        s << "    if (" << d() << ") " << cpp_reg(binding)
                           << " = std::decay_t<decltype(" << extract << ")>(" << extract << ");\n";
                     }
                 }
@@ -4733,6 +5251,91 @@ private:
             case IROpcode::Env: {
                 s << "    " << d() << " = std::getenv(\"" << ins.extra
                   << "\") ? std::string(std::getenv(\"" << ins.extra << "\")) : std::string();\n";
+                return;
+            }
+
+            case IROpcode::MakeClosure: {
+                // extra = "<lifted fn>\n<fn type>\n<captures>";
+                // operands = capture snapshot values. The closure
+                // value is a std::function capturing the shared
+                // environment by value — copies share the env.
+                size_t nl1 = ins.extra.find('\n');
+                size_t nl2 = nl1 == std::string::npos
+                                 ? std::string::npos
+                                 : ins.extra.find('\n', nl1 + 1);
+                if (nl1 == std::string::npos) return;
+                std::string lifted = ins.extra.substr(0, nl1);
+                std::string fn_type = ins.extra.substr(
+                    nl1 + 1, nl2 == std::string::npos
+                                 ? std::string::npos
+                                 : nl2 - nl1 - 1);
+                std::string caps_enc = nl2 == std::string::npos
+                                           ? "" : ins.extra.substr(nl2 + 1);
+                auto caps = fntype::parse_captures(caps_enc);
+                std::vector<std::string> ps;
+                std::string r;
+                fntype::split_fn_type(fn_type, ps, r);
+                std::ostringstream expr;
+                expr << xil_fn_cpp_type(fn_type)
+                     << "([_xp_env = std::make_shared<std::tuple<";
+                for (size_t i = 0; i < caps.size(); i++) {
+                    if (i) expr << ", ";
+                    expr << xil_cpp_type_from_string(caps[i].second);
+                }
+                expr << ">>(";
+                for (size_t i = 0; i < ins.operands.size(); i++) {
+                    if (i) expr << ", ";
+                    expr << ref(ins.operands[i]);
+                }
+                expr << ")](";
+                for (size_t i = 0; i < ps.size(); i++) {
+                    if (i) expr << ", ";
+                    expr << xil_cpp_type_from_string(ps[i])
+                         << " _xp_a" << i;
+                }
+                expr << ") -> " << xil_cpp_type_from_string(r) << " { ";
+                if (r != "void") expr << "return ";
+                expr << xil_cpp_name(lifted) << "(_xp_env";
+                for (size_t i = 0; i < ps.size(); i++)
+                    expr << ", _xp_a" << i;
+                expr << "); })";
+                if (dest_declared())
+                    s << "    " << d() << " = " << expr.str() << ";\n";
+                else
+                    s << "    " << expr.str() << ";\n";
+                return;
+            }
+
+            case IROpcode::CallClosure: {
+                // operands = [callee, args...]; extra = fn type.
+                // Same empty-closure guard/message as the AST path.
+                if (ins.operands.empty()) return;
+                std::vector<std::string> ps;
+                std::string r;
+                fntype::split_fn_type(ins.extra, ps, r);
+                std::ostringstream expr;
+                expr << "[&]{ auto&& _xp_f = (" << ref(ins.operands[0])
+                     << "); if (!_xp_f) panic(\"called an empty closure "
+                        "(it was never assigned a value)\"); ";
+                if (r != "void") expr << "return ";
+                expr << "_xp_f(";
+                for (size_t i = 1; i < ins.operands.size(); i++) {
+                    if (i > 1) expr << ", ";
+                    expr << ref(ins.operands[i]);
+                }
+                expr << "); }()";
+                if (r != "void" && dest_declared())
+                    s << "    " << d() << " = " << expr.str() << ";\n";
+                else
+                    s << "    " << expr.str() << ";\n";
+                return;
+            }
+
+            case IROpcode::Load: {
+                if (ins.operands.empty()) return;
+                if (dest_declared())
+                    s << "    " << d() << " = *" << ref(ins.operands[0])
+                      << ";\n";
                 return;
             }
 
@@ -4811,21 +5414,29 @@ std::string emit_struct_decl(const IRTypeDecl& td) {
     // (see its comment): required by std::set/std::map over forge
     // elements/keys; compares field values only, never raw memory.
     {
+        // Closure fields have no equality/ordering (sema rejects
+        // comparing or keying on them); skip them here so the
+        // generated operators still compile.
+        std::vector<const IRParam*> cmp_fields;
+        for (auto& f : td.fields)
+            if (!fntype::contains_fn_type(f.type_name))
+                cmp_fields.push_back(&f);
         std::string nm = xil_cpp_name(td.name);
         s << "    bool operator==(const " << nm << "& o) const {";
-        if (td.fields.empty()) s << " return true; }\n";
+        if (cmp_fields.empty()) s << " return true; }\n";
         else {
             s << " return ";
-            for (size_t i = 0; i < td.fields.size(); i++) {
+            for (size_t i = 0; i < cmp_fields.size(); i++) {
                 if (i) s << " && ";
-                s << xil_cpp_name(td.fields[i].name) << " == o." << xil_cpp_name(td.fields[i].name);
+                s << xil_cpp_name(cmp_fields[i]->name) << " == o."
+                  << xil_cpp_name(cmp_fields[i]->name);
             }
             s << "; }\n";
         }
         s << "    bool operator!=(const " << nm << "& o) const { return !(*this == o); }\n";
         s << "    bool operator<(const " << nm << "& o) const {\n";
-        for (auto& f : td.fields) {
-            std::string fn = xil_cpp_name(f.name);
+        for (auto* f : cmp_fields) {
+            std::string fn = xil_cpp_name(f->name);
             s << "        if (!(" << fn << " == o." << fn << ")) return " << fn << " < o." << fn << ";\n";
         }
         s << "        return false;\n    }\n";
@@ -4923,11 +5534,23 @@ std::string emit_enum_decl(const IREnumDecl& ed) {
     // active value (std::variant compares values, tuples element by
     // element). Mirrors the AST backend's emit_enum exactly; required
     // by std::set/std::map over enum elements/keys.
-    s << "    bool operator==(const " << name << "& o) const { return tag == o.tag && payload == o.payload; }\n";
-    s << "    bool operator!=(const " << name << "& o) const { return !(*this == o); }\n";
-    s << "    bool operator<(const " << name << "& o) const {\n";
-    s << "        if (tag != o.tag) return tag < o.tag;\n";
-    s << "        return payload < o.payload;\n    }\n";
+    bool closure_payload = false;
+    for (auto& v : ed.variants)
+        for (auto& pl : v.payload)
+            if (fntype::contains_fn_type(pl.type_name))
+                closure_payload = true;
+    if (closure_payload) {
+        // Tag-only: closure payloads have no equality/ordering.
+        s << "    bool operator==(const " << name << "& o) const { return tag == o.tag; }\n";
+        s << "    bool operator!=(const " << name << "& o) const { return !(*this == o); }\n";
+        s << "    bool operator<(const " << name << "& o) const { return tag < o.tag; }\n";
+    } else {
+        s << "    bool operator==(const " << name << "& o) const { return tag == o.tag && payload == o.payload; }\n";
+        s << "    bool operator!=(const " << name << "& o) const { return !(*this == o); }\n";
+        s << "    bool operator<(const " << name << "& o) const {\n";
+        s << "        if (tag != o.tag) return tag < o.tag;\n";
+        s << "        return payload < o.payload;\n    }\n";
+    }
     s << "};\n\n";
     return s.str();
 }
@@ -5261,10 +5884,34 @@ TranspilerResult transpile_ir(const xphage::ir::IRModule& mod,
                                     const std::string& self) {
                 std::vector<std::string> deps;
                 for (auto& p : ps) {
-                    if (p.type != IRType::Struct || p.type_name.empty()) continue;
-                    std::string b = bare_decl_name(p.type_name);
-                    if (b != self && declared_names.count(b)) deps.push_back(b);
+                    if (p.type_name.empty()) continue;
+                    // Scan the whole type string: a declared type
+                    // can be embedded anywhere — Vec<Foo>,
+                    // pulse(Foo) -> Foo, (Foo, int) — and a by-value
+                    // member needs its complete definition first.
+                    for (auto& dn : declared_names) {
+                        if (dn == self) continue;
+                        size_t pos = 0;
+                        while ((pos = p.type_name.find(dn, pos)) !=
+                               std::string::npos) {
+                            bool left_ok = pos == 0 ||
+                                !(std::isalnum((unsigned char)
+                                      p.type_name[pos - 1]) ||
+                                  p.type_name[pos - 1] == '_');
+                            size_t after = pos + dn.size();
+                            bool right_ok = after >= p.type_name.size() ||
+                                !(std::isalnum((unsigned char)
+                                      p.type_name[after]) ||
+                                  p.type_name[after] == '_');
+                            if (left_ok && right_ok) {
+                                deps.push_back(dn);
+                                break;
+                            }
+                            pos += dn.size();
+                        }
+                    }
                 }
+                (void)bare_decl_name;
                 return deps;
             };
             std::vector<TypeItem> items;
@@ -5321,6 +5968,18 @@ TranspilerResult transpile_ir(const xphage::ir::IRModule& mod,
                                               // return type to int here too would just
                                               // duplicate the logic already in emit()
             if (fn.is_extern) {
+                if (fn.ret_type == IRType::Func ||
+                    fntype::contains_fn_type(fn.ret_type_name))
+                    throw std::runtime_error(
+                        "extern pulse '" + fn.name +
+                        "' returns a closure, which has no C ABI");
+                for (auto& prm : fn.params)
+                    if (prm.type == IRType::Func ||
+                        fntype::contains_fn_type(prm.type_name))
+                        throw std::runtime_error(
+                            "extern pulse '" + fn.name +
+                            "' takes a closure parameter, which has no "
+                            "C ABI (wrap the call in a plain pulse)");
                 // `str` has no defined C ABI (implementation-defined
                 // std::string layout varies between standard library
                 // vendors/versions) — the C-ABI-correct mapping is
