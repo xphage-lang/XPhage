@@ -129,6 +129,25 @@ below is claimed beyond what the test suites verify.
   triangle is verified under Xvfb. Not an engine and not Fusion
   UI: one window, main task only, no text/images/audio/shaders
   yet.
+- **Vulkan in `gfx`** (`gfx_vk_*`): the Vulkan loader
+  (`libvulkan.so.1` / `vulkan-1.dll` / MoltenVK) is loaded at
+  runtime like SDL2 — no link-time dependency, and a missing
+  loader or driver/ICD is a clear `gfx_vk_init() == false` plus
+  a named `gfx_vk_last_error()`, never a crash. Honest subset:
+  instance creation, physical-device enumeration
+  (`gfx_vk_device_count`/`_name`/`_type`, `gfx_vk_api_version`),
+  and a compute buffer (`gfx_vk_buffer_new`/`_set`/`_get`) whose
+  elements are multiplied on-device by an embedded SPIR-V shader
+  (`gfx_vk_compute_mul`). No swapchain/rendering or custom
+  shaders yet. Verified headlessly against SwiftShader locally
+  (exact compute results) and in CI against lavapipe software
+  Vulkan; the golden check accepts the honest absent path where
+  no driver exists.
+- **Android cross-compile CI job**: xprt and a hello program
+  using it are built for `aarch64-linux-android24` with the
+  runner's Android NDK clang and verified to be an ARM64 Android
+  ELF. Cross-compilation only — no emulator/device execution,
+  and the compiler itself is not built for Android.
 - **FFI fix + verified status:** the LLVM backend now forwards
   `-L`/`-l` user-library flags like the other backends (an
   `extern "C"` call into a user library previously failed to
@@ -163,13 +182,27 @@ below is claimed beyond what the test suites verify.
 
 ### Changed
 
-- Golden suite grown to **286 / 287 / 286 checks**
+- Golden suite grown to **287 / 288 / 287 checks**
   (transpiler / LLVM / XIL), all passing, plus the 31-check
   xil-native harness; `make test` now runs the native harness
   on x86_64 Linux (loudly skipped elsewhere).
 - The Docker image ships OpenSSL 3 at runtime so `crypt` and
   TLS work in the container, and its smoke test also exercises
   `--backend=xil-native` on amd64.
+
+### Removed
+
+- **macOS x86_64 (Intel) support dropped.** GitHub's macOS
+  Intel runners are heading for retirement and Apple has moved
+  on from Intel Macs; keeping the Intel leg cost disproportionate
+  build time/compute and ongoing maintenance for a shrinking
+  platform, so macOS support now focuses on arm64. No Intel CI
+  job and no `x86_64-apple-darwin` release archive from this
+  release — five platform archives (Linux x86_64/ARM64, macOS
+  arm64, Windows x86_64/ARM64). `install.sh` refuses Intel Macs
+  with a clear message. (The v0.1.0 Intel archive remains
+  available in that release; Intel users can also build from
+  source.)
 
 ### Known gaps
 
