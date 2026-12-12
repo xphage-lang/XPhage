@@ -2139,6 +2139,19 @@ struct FnGen {
         } else if (cfn.is_extern) {
             sym = callee; // real C symbol
             extern_str_wrap = true;
+            // A `pulse() -> int` parameter crosses as the closure
+            // box pointer native closures already are; any other
+            // closure shape has no C ABI (same rule as LLVM/XIL).
+            if (csig.ret.kind == Kind::Closure)
+                return unsup("extern pulse '" + callee +
+                             "' returning a closure (no C ABI)");
+            for (size_t i = 0; i < csig.params.size(); i++)
+                if (csig.params[i].kind == Kind::Closure &&
+                    !xphage::fntype::is_c_callback_type(csig.params[i].name))
+                    return unsup("extern pulse '" + callee +
+                                 "' taking a closure parameter of type '" +
+                                 csig.params[i].name +
+                                 "' (only pulse() -> int crosses, as a task box)");
         } else if (Codegen::is_libm_helper(callee)) {
             sym = callee;
         } else {
