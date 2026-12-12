@@ -1,0 +1,8 @@
+~link "task"
+pulse main() -> int {
+    atom h = task_spawn(|| -> int { return 1 })
+    beam task_join(h)
+    beam task_join(h)
+    beam "unreachable"
+    return 0
+}
