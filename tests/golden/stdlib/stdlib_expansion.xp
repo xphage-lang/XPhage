@@ -1,0 +1,205 @@
+// Stdlib expansion: higher-order core/collections helpers, string
+// additions, io/os/json/math additions. Expected output computed by
+// an independent Python oracle (see run_golden.sh entry).
+~link "core"
+~link "collections"
+~link "string"
+~link "io"
+~link "os"
+~link "json"
+~link "math"
+
+pulse join_ints(v: ref Vec<int>) -> str {
+    shadow out = ""
+    for i in 0..v.len() {
+        if i > 0 { out = out + "," }
+        out = out + int_to_str(v.get(i))
+    }
+    return out
+}
+
+pulse main() -> int {
+    // ---- core higher-order
+    atom some: Option<int> = Option.Some(21)
+    atom none: Option<int> = Option.None
+    atom mapped: Option<str> = option_map(some, |x: int| -> str { return int_to_str(x * 2) })
+    beam "omap=" + fmt_of(option_unwrap_or(mapped, "none"))
+    atom mapped_none: Option<str> = option_map(none, |x: int| -> str { return int_to_str(x) })
+    beam "omap_none=" + fmt_of(option_is_none(mapped_none))
+    atom chained: Option<int> = option_and_then(some, |x: int| -> Option<int> {
+        if x > 10 { return Option.Some(x + 1) }
+        return Option.None
+    })
+    beam "oand=" + fmt_of(option_unwrap_or(chained, 0))
+    beam "ofilter=" + fmt_of(option_unwrap_or(option_filter(some, |x| x % 2 == 1), 0))
+    beam "ofilter_out=" + fmt_of(option_is_none(option_filter(some, |x| x % 2 == 0)))
+    atom oor: Option<int> = option_or_else(none, || -> Option<int> { return Option.Some(9) })
+    beam "oor_else=" + fmt_of(option_unwrap_or(oor, 0))
+    atom nested: Option<Option<int>> = Option.Some(Option.Some(5))
+    beam "oflatten=" + fmt_of(option_unwrap_or(option_flatten(nested), 0))
+    atom ok: Result<int, str> = Result.Ok(10)
+    atom err: Result<int, str> = Result.Err("boom")
+    atom rmap: Result<str, str> = result_map(ok, |x: int| -> str { return int_to_str(x + 1) })
+    beam "rmap=" + fmt_of(result_unwrap_or(rmap, "err"))
+    atom rmap_err: Result<int, int> = result_map_err(err, |e: str| -> int { return e.len() })
+    beam "rmap_err=" + fmt_of(result_is_err(rmap_err))
+    atom rand: Result<int, str> = result_and_then(ok, |x: int| -> Result<int, str> { return Result.Ok(x * 3) })
+    beam "rand=" + fmt_of(result_unwrap_or(rand, 0))
+    atom ror: Result<int, str> = result_or_else(err, |e: str| -> Result<int, str> { return Result.Ok(e.len()) })
+    beam "ror_else=" + fmt_of(result_unwrap_or(ror, 0))
+
+    // ---- collections higher-order
+    shadow v: Vec<int> = spawn Vec<int> { }
+    v.push(5) v.push(2) v.push(8) v.push(2) v.push(9) v.push(1)
+    atom strs: Vec<str> = vec_map(v, |x: int| -> str { return int_to_str(x * 10) })
+    beam "vmap=" + fmt_of(str_join(strs, ","))
+    beam "vfilter=" + fmt_of(join_ints(vec_filter(v, |x| x % 2 == 0)))
+    beam "vfold=" + fmt_of(vec_fold(v, 100, |acc, x| acc + x))
+    atom folded_str: str = vec_fold(v, "", |acc, x| -> str { return acc + int_to_str(x) })
+    beam "vfold_str=" + fmt_of(folded_str)
+    beam "vreduce=" + fmt_of(option_unwrap_or(vec_reduce(v, |a, b| a + b), 0))
+    shadow empty: Vec<int> = spawn Vec<int> { }
+    beam "vreduce_empty=" + fmt_of(option_is_none(vec_reduce(empty, |a, b| a + b)))
+    beam "vany=" + fmt_of(vec_any(v, |x| x > 8)) + " vany_no=" + fmt_of(vec_any(v, |x| x > 99))
+    beam "vall=" + fmt_of(vec_all(v, |x| x > 0)) + " vall_no=" + fmt_of(vec_all(v, |x| x > 1))
+    beam "vfind=" + fmt_of(option_unwrap_or(vec_find(v, |x| x > 6), 0))
+    beam "vpos=" + fmt_of(option_unwrap_or(vec_position(v, |x| x == 8), 0 - 1))
+    beam "vtake=" + fmt_of(join_ints(vec_take(v, 3))) + " vtake_over=" + fmt_of(join_ints(vec_take(v, 99)))
+    atom dropped_all = vec_drop(v, 99)
+    beam "vdrop=" + fmt_of(join_ints(vec_drop(v, 4))) + " vdrop_over=" + fmt_of(dropped_all.len())
+    beam "vtake_while=" + fmt_of(join_ints(vec_take_while(v, |x| x < 8)))
+    beam "vdrop_while=" + fmt_of(join_ints(vec_drop_while(v, |x| x < 8)))
+    atom parts = vec_partition(v, |x| x % 2 == 0)
+    beam "vpartition=" + fmt_of(join_ints(parts.0)) + "|" + fmt_of(join_ints(parts.1))
+    shadow w: Vec<str> = spawn Vec<str> { }
+    w.push("a") w.push("b")
+    atom zipped: Vec<(int, str)> = vec_zip(v, w)
+    atom zip1 = zipped.get(1)
+    beam "vzip=" + fmt_of(zipped.len()) + " " + int_to_str(zip1.0) + zip1.1
+    atom enumerated: Vec<(int, int)> = vec_enumerate(vec_take(v, 3))
+    atom enum2 = enumerated.get(2)
+    beam "venum=" + int_to_str(enum2.0) + ":" + int_to_str(enum2.1)
+    beam "vsort_by=" + fmt_of(join_ints(vec_sort_by(v, |a, b| b - a)))
+    beam "vsorted_desc=" + fmt_of(join_ints(vec_sorted_desc(v)))
+    atom vmin: Option<int> = vec_min_by(v, |a: int, b: int| a - b)
+    beam "vmin_by=" + fmt_of(option_unwrap_or(vmin, 0))
+    atom vmax: Option<int> = vec_max_by(v, |a: int, b: int| a - b)
+    beam "vmax_by=" + fmt_of(option_unwrap_or(vmax, 0))
+    atom chunks = vec_chunk(v, 4)
+    beam "vchunk=" + fmt_of(chunks.len()) + " " + fmt_of(join_ints(chunks.get(0))) + "|" + fmt_of(join_ints(chunks.get(1)))
+    beam "vflatten=" + fmt_of(join_ints(vec_flatten(chunks)))
+    atom first3 = vec_take(v, 3)
+    atom flat: Vec<int> = vec_flat_map(first3, |x: int| -> Vec<int> {
+        shadow pair: Vec<int> = spawn Vec<int> { }
+        pair.push(x)
+        pair.push(x * 100)
+        return pair
+    })
+    beam "vflat_map=" + fmt_of(join_ints(flat))
+    beam "vunique=" + fmt_of(join_ints(vec_unique(v)))
+    shadow floats: Vec<float> = spawn Vec<float> { }
+    floats.push(1.5) floats.push(2.25)
+    beam "vsum_float=" + fmt_of(vec_sum_float(floats))
+    beam "vproduct=" + fmt_of(vec_product_int(vec_take(v, 3))) + " vproduct_empty=" + fmt_of(vec_product_int(empty))
+    atom sorted = vec_sorted(v)
+    beam "vbinsearch=" + fmt_of(option_unwrap_or(vec_binary_search(sorted, 8), 0 - 1))
+    beam "vbinsearch_miss=" + fmt_of(option_is_none(vec_binary_search(sorted, 7)))
+    shadow m: Map<str, int> = spawn Map<str, int> { }
+    m.set("a", 1) m.set("b", 2)
+    atom doubled: Map<str, int> = map_map_values(m, |x| x * 2)
+    beam "map_values=" + fmt_of(doubled.get("a")) + "," + fmt_of(doubled.get("b"))
+
+    // ---- string additions
+    atom kv = str_split_once("key=value=more", "=")
+    probe kv {
+        diverge Option.Some(pair) -> beam "split_once=" + pair.0 + "|" + pair.1
+        diverge Option.None -> beam "split_once=none"
+    }
+    atom kv2 = str_rsplit_once("a/b/c", "/")
+    probe kv2 {
+        diverge Option.Some(pair) -> beam "rsplit_once=" + pair.0 + "|" + pair.1
+        diverge Option.None -> beam "rsplit_once=none"
+    }
+    beam "split_once_miss=" + fmt_of(option_is_none(str_split_once("abc", "x")))
+    beam "strip_prefix=" + fmt_of(option_unwrap_or(str_strip_prefix("hello world", "hello "), "?"))
+    beam "strip_suffix=" + fmt_of(option_unwrap_or(str_strip_suffix("file.txt", ".txt"), "?"))
+    beam "strip_miss=" + fmt_of(option_is_none(str_strip_prefix("abc", "x")))
+    beam "common_prefix=" + fmt_of(str_common_prefix("flower", "flow"))
+    beam "capitalize=" + fmt_of(str_capitalize("hello")) + " " + fmt_of(str_capitalize("")) + "x"
+    beam "hexdigit=" + fmt_of(char_is_hexdigit('f')) + " " + fmt_of(char_is_hexdigit('g'))
+    beam "url_encode=" + fmt_of(str_url_encode("a b+c/d?e=f&g~h"))
+    atom accented = "h\u{e9}llo"
+    beam "url_encode_utf8=" + fmt_of(str_url_encode(accented))
+    atom decoded = str_url_decode("a%20b%2Bc%2Fd")
+    beam "url_decode=" + fmt_of(result_unwrap_or(decoded, "err"))
+    beam "url_decode_plus=" + fmt_of(result_unwrap_or(str_url_decode("a+b"), "err"))
+    beam "url_decode_bad=" + fmt_of(result_is_err(str_url_decode("a%2"))) + " " + fmt_of(result_is_err(str_url_decode("a%zz")))
+    atom roundtrip = str_url_decode(str_url_encode("h\u{e9}llo w\u{f6}rld!"))
+    beam "url_roundtrip=" + fmt_of(result_unwrap_or(roundtrip, "err"))
+    beam "radix16=" + fmt_of(result_unwrap_or(str_parse_int_radix("ff", 16), 0 - 1))
+    beam "radix2=" + fmt_of(result_unwrap_or(str_parse_int_radix("-1010", 2), 0))
+    beam "radix36=" + fmt_of(result_unwrap_or(str_parse_int_radix("z", 36), 0 - 1))
+    beam "radix_bad=" + fmt_of(result_is_err(str_parse_int_radix("8", 8))) + " " + fmt_of(result_is_err(str_parse_int_radix("10", 1)))
+    beam "to_radix=" + fmt_of(int_to_str_radix(255, 16)) + " " + fmt_of(int_to_str_radix(0 - 10, 2)) + " " + fmt_of(int_to_str_radix(0, 36)) + " " + fmt_of(int_to_str_radix(35, 36))
+    beam "lev=" + fmt_of(str_levenshtein("kitten", "sitting")) + " " + fmt_of(str_levenshtein("", "abc")) + " " + fmt_of(str_levenshtein("same", "same"))
+
+    // ---- io additions (lexical paths + line files in temp dir)
+    atom win_path = "C:" + char_to_str(cast(92, char)) + "win"
+    beam "abs=" + fmt_of(path_is_absolute("/etc/hosts")) + " " + fmt_of(path_is_absolute("rel/path")) + " " + fmt_of(path_is_absolute("C:/win")) + " " + fmt_of(path_is_absolute(win_path))
+    beam "with_ext=" + fmt_of(path_with_extension("a/b.txt", "md")) + " " + fmt_of(path_with_extension("a/b.txt", ".md")) + " " + fmt_of(path_with_extension("a/b", "txt")) + " " + fmt_of(path_with_extension(".gitignore", "bak")) + " " + fmt_of(path_with_extension("a/b.txt", ""))
+    atom tmp = io_temp_dir()
+    atom lines_path = path_join(tmp, "xphage_stdlib_expansion_lines.txt")
+    shadow lines: Vec<str> = spawn Vec<str> { }
+    lines.push("one") lines.push("two")
+    atom wrote = io_write_lines(lines_path, lines)
+    beam "write_lines=" + fmt_of(result_is_ok(wrote))
+    atom appended = io_append_line(lines_path, "three")
+    beam "append_line=" + fmt_of(result_is_ok(appended))
+    atom read_back = io_read_lines(lines_path)
+    probe read_back {
+        diverge Result.Ok(got) -> beam "read_lines=" + fmt_of(str_join(got, ","))
+        diverge Result.Err(e) -> beam "read_lines=err"
+    }
+    atom removed = io_delete(lines_path)
+    beam "cleanup=" + fmt_of(result_is_ok(removed))
+
+    // ---- os additions
+    beam "leap=" + fmt_of(os_is_leap_year(2024)) + " " + fmt_of(os_is_leap_year(1900)) + " " + fmt_of(os_is_leap_year(2000)) + " " + fmt_of(os_is_leap_year(2023))
+    beam "weekday_epoch=" + fmt_of(os_weekday(0)) + " " + fmt_of(os_weekday_name(0))
+    beam "weekday_2026=" + fmt_of(os_weekday_name(1767225600000))
+    beam "duration=" + fmt_of(os_format_duration_ms(0)) + "|" + fmt_of(os_format_duration_ms(250)) + "|" + fmt_of(os_format_duration_ms(45000)) + "|" + fmt_of(os_format_duration_ms(3900000)) + "|" + fmt_of(os_format_duration_ms(90061000)) + "|" + fmt_of(os_format_duration_ms(0 - 90000))
+
+    // ---- json additions
+    atom doc = result_unwrap(json_parse("{\"users\": [{\"name\": \"nahid\"}, {\"name\": \"aeon\"}], \"count\": 2}"))
+    atom name = json_at_path(doc, "users.1.name")
+    probe name {
+        diverge Option.Some(v) -> beam "json_path=" + fmt_of(option_unwrap_or(json_as_string(v), "?"))
+        diverge Option.None -> beam "json_path=none"
+    }
+    beam "json_path_miss=" + fmt_of(option_is_none(json_at_path(doc, "users.9.name"))) + " " + fmt_of(option_is_none(json_at_path(doc, "count.x")))
+    atom self_path = json_at_path(doc, "")
+    probe self_path {
+        diverge Option.Some(v) -> beam "json_path_empty=" + fmt_of(json_kind(v))
+        diverge Option.None -> beam "json_path_empty=none"
+    }
+    atom a_obj = result_unwrap(json_parse("{\"a\": 1, \"b\": 2}"))
+    atom b_obj = result_unwrap(json_parse("{\"b\": 3, \"c\": 4}"))
+    atom merged = json_merge(a_obj, b_obj)
+    probe merged {
+        diverge Option.Some(v) -> beam "json_merge=" + fmt_of(json_stringify(v))
+        diverge Option.None -> beam "json_merge=none"
+    }
+    beam "json_merge_bad=" + fmt_of(option_is_none(json_merge(a_obj, json_number(1.0))))
+
+    // ---- math additions
+    atom zero = 0.0
+    atom nan = zero / zero
+    atom inf = 1.0 / zero
+    beam "float_class=" + fmt_of(float_is_nan(nan)) + " " + fmt_of(float_is_infinite(inf)) + " " + fmt_of(float_is_finite(1.5)) + " " + fmt_of(float_is_finite(nan)) + " " + fmt_of(float_is_infinite(1.5))
+    beam "hypot=" + fmt_of(hypot(3.0, 4.0)) + " " + fmt_of(hypot(0.0, 0.0)) + " " + fmt_of(hypot(5.0, 12.0))
+    beam "isqrt=" + fmt_of(option_unwrap_or(math_isqrt(17), 0 - 1)) + " " + fmt_of(option_unwrap_or(math_isqrt(16), 0 - 1)) + " " + fmt_of(option_unwrap_or(math_isqrt(0), 0 - 1)) + " " + fmt_of(option_is_none(math_isqrt(0 - 4)))
+    shadow gv: Vec<int> = spawn Vec<int> { }
+    gv.push(12) gv.push(18) gv.push(30)
+    beam "gcd_all=" + fmt_of(gcd_all(gv))
+    return 0
+}
