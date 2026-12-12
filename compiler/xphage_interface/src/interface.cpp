@@ -823,7 +823,7 @@ static Program resolve_module(const std::string& name,
 // names are resolved here.
 static const std::unordered_set<std::string>& stdlib_module_names() {
     static const std::unordered_set<std::string> names = {
-        "core", "io", "math", "string", "collections", "net", "os", "crypt", "ai", "solver", "json", "task", "gfx"
+        "core", "io", "math", "string", "collections", "net", "os", "crypt", "ai", "solver", "json", "task", "gfx", "csv"
     };
     return names;
 }
