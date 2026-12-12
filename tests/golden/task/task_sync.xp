@@ -1,0 +1,57 @@
+~link "task"
+
+pulse main() -> int {
+    // Atomic counter under contention: exact total, no lost updates
+    atom counter = task_atomic(0)
+    shadow handles: Vec<int> = spawn Vec<int> {}
+    shadow t = 0
+    while t < 8 {
+        handles.push(task_spawn(|| -> int {
+            shadow i = 0
+            while i < 1000 { task_atomic_add(counter, 1)  i += 1 }
+            return 0
+        }))
+        t += 1
+    }
+    shadow j = 0
+    while j < handles.len() { task_join(handles.get(j))  j += 1 }
+    beam task_atomic_get(counter)
+    // swap returns old, cas only on match, add returns new
+    beam task_atomic_swap(counter, 10)
+    beam task_atomic_cas(counter, 10, 20)
+    beam task_atomic_cas(counter, 10, 30)
+    beam task_atomic_add(counter, 5)
+    task_atomic_set(counter, 1)
+    beam task_atomic_get(counter)
+    task_atomic_free(counter)
+
+    // Mutex-guarded read-modify-write: get+1+set is not atomic
+    // by itself; holding the mutex across it makes the total exact
+    atom m = task_mutex()
+    atom cell = task_atomic(0)
+    atom bump = || -> int {
+        return task_with_lock(m, || -> int {
+            atom next = task_atomic_get(cell) + 1
+            task_atomic_set(cell, next)
+            return next
+        })
+    }
+    shadow workers: Vec<int> = spawn Vec<int> {}
+    shadow w = 0
+    while w < 4 {
+        workers.push(task_spawn(|| -> int {
+            shadow i = 0
+            shadow last = 0
+            while i < 500 { last = bump()  i += 1 }
+            return last
+        }))
+        w += 1
+    }
+    shadow k = 0
+    while k < workers.len() { task_join(workers.get(k))  k += 1 }
+    beam bump()
+    beam task_atomic_get(cell)
+    task_atomic_free(cell)
+    task_mutex_free(m)
+    return 0
+}
