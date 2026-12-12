@@ -1,0 +1,226 @@
+// gfx -- window + basic 2D/3D drawing, written in XPhage
+//
+//     ~link "gfx"
+//
+//     if gfx_open("hello", 640, 480) {
+//         while gfx_poll() {
+//             gfx_clear(gfx_color(20, 20, 40, 255))
+//             gfx_rect(100, 100, 200, 120, gfx_color(255, 80, 80, 255))
+//             gfx_circle(400, 200, 60, gfx_color(80, 200, 255, 255))
+//             gfx_present()
+//             gfx_delay(16)
+//         }
+//         gfx_close()
+//     } else {
+//         beam gfx_last_error()
+//     }
+//
+// The library is SDL2 (window, 2D renderer, keyboard/mouse
+// events) plus OpenGL for basic 3D triangles, BOTH loaded at
+// runtime by xprt (dlopen/LoadLibrary -- the same pattern as
+// OpenSSL for crypt/TLS). There is no link-time dependency: a
+// program using gfx builds and starts anywhere, and on a machine
+// without SDL2, gfx_available() is false, gfx_open returns false
+// and gfx_last_error() names what to install -- never a
+// dynamic-loader failure. Install: libsdl2-2.0-0 (Debian/Ubuntu),
+// brew install sdl2 (macOS), SDL2.dll next to the program
+// (Windows). For headless testing SDL's dummy video driver works
+// (SDL_VIDEODRIVER=dummy): window, renderer and pixel readback
+// all function without a display.
+//
+// Honest scope: this is a basic drawing binding, not a game
+// engine and not Fusion UI (the .xui GPU framework is still
+// roadmap). One window at a time, called from the main task
+// (SDL's requirement). 2D: clear/rect/line/point/circle/present,
+// keyboard + mouse state, pixel readback. 3D: gfx_open_3d plus
+// immediate-mode colored triangles in normalized device
+// coordinates (-1..1, no matrices/camera/shaders/textures yet --
+// gfx_project_* below does simple perspective projection in
+// XPhage for wireframe-style 3D over the 2D renderer). No text
+// rendering (no SDL_ttf), no image loading, no audio yet.
+//
+// Colors are packed ints 0xRRGGBBAA: gfx_color(r, g, b, a)
+// builds one (channels clamped 0-255), gfx_color_r/g/b/a unpack.
+
+~link "core"
+~link "math"
+
+extern "C" {
+    pulse xprt_gfx_available() -> int
+    pulse xprt_gfx_last_error() -> str
+    pulse xprt_gfx_open(title: str, w: int, h: int, gl: int) -> int
+    pulse xprt_gfx_close() -> void
+    pulse xprt_gfx_poll() -> int
+    pulse xprt_gfx_key_down(scancode: int) -> int
+    pulse xprt_gfx_mouse_x() -> int
+    pulse xprt_gfx_mouse_y() -> int
+    pulse xprt_gfx_mouse_down() -> int
+    pulse xprt_gfx_clear(color: int) -> void
+    pulse xprt_gfx_rect(x: int, y: int, w: int, h: int, color: int) -> void
+    pulse xprt_gfx_line(x1: int, y1: int, x2: int, y2: int, color: int) -> void
+    pulse xprt_gfx_point(x: int, y: int, color: int) -> void
+    pulse xprt_gfx_present() -> void
+    pulse xprt_gfx_read_pixel(x: int, y: int) -> int
+    pulse xprt_gfx_gl_clear(color: int) -> void
+    pulse xprt_gfx_gl_vertex(x: float, y: float, z: float, color: int) -> void
+    pulse xprt_gfx_gl_present() -> void
+    pulse xprt_gfx_gl_read_pixel(x: int, y: int) -> int
+    pulse xprt_gfx_delay(ms: int) -> void
+    pulse xprt_gfx_ticks() -> int
+}
+
+// ============================================================ colors
+
+pulse gfx_color(r: int, g: int, b: int, a: int) -> int {
+    atom rr = clamp_int(r, 0, 255)
+    atom gg = clamp_int(g, 0, 255)
+    atom bb = clamp_int(b, 0, 255)
+    atom aa = clamp_int(a, 0, 255)
+    return (rr << 24) | (gg << 16) | (bb << 8) | aa
+}
+pulse gfx_color_r(color: int) -> int { return (color >> 24) & 255 }
+pulse gfx_color_g(color: int) -> int { return (color >> 16) & 255 }
+pulse gfx_color_b(color: int) -> int { return (color >> 8) & 255 }
+pulse gfx_color_a(color: int) -> int { return color & 255 }
+
+// Common colors, packed.
+atom gfx_black: int = 0x000000FF
+atom gfx_white: int = 0xFFFFFFFF
+atom gfx_red: int = 0xFF0000FF
+atom gfx_green: int = 0x00FF00FF
+atom gfx_blue: int = 0x0000FFFF
+
+// SDL scancodes for the keys games ask about most (the full set
+// is SDL's SDL_SCANCODE_* numbering; gfx_key_down takes any).
+atom gfx_key_escape: int = 41
+atom gfx_key_space: int = 44
+atom gfx_key_arrow_left: int = 80
+atom gfx_key_arrow_right: int = 79
+atom gfx_key_arrow_up: int = 82
+atom gfx_key_arrow_down: int = 81
+atom gfx_key_w: int = 26
+atom gfx_key_a: int = 4
+atom gfx_key_s: int = 22
+atom gfx_key_d: int = 7
+
+// ============================================================ window
+
+// True when SDL2 loads on this machine (no window opened yet).
+pulse gfx_available() -> bool {
+    return xprt_gfx_available() == 1
+}
+
+// Why the last gfx call failed; "" when nothing has failed.
+pulse gfx_last_error() -> str {
+    return xprt_gfx_last_error()
+}
+
+// Open the (single) window with a 2D renderer. False + error
+// message when SDL2 or a display is unavailable.
+pulse gfx_open(title: str, w: int, h: int) -> bool {
+    return xprt_gfx_open(title, w, h, 0) == 1
+}
+
+// Open the window with an OpenGL context for gfx_3d_* drawing.
+pulse gfx_open_3d(title: str, w: int, h: int) -> bool {
+    return xprt_gfx_open(title, w, h, 1) == 1
+}
+
+pulse gfx_close() {
+    xprt_gfx_close()
+}
+
+// Pump events; false when the user closed the window or pressed
+// Escape. Call once per frame.
+pulse gfx_poll() -> bool {
+    return xprt_gfx_poll() == 1
+}
+
+pulse gfx_key_down(scancode: int) -> bool {
+    return xprt_gfx_key_down(scancode) == 1
+}
+
+pulse gfx_mouse_x() -> int { return xprt_gfx_mouse_x() }
+pulse gfx_mouse_y() -> int { return xprt_gfx_mouse_y() }
+// Mouse button bitmask (1 = left, 2 = middle, 4 = right).
+pulse gfx_mouse_down() -> int { return xprt_gfx_mouse_down() }
+
+pulse gfx_delay(ms: int) {
+    xprt_gfx_delay(ms)
+}
+// Milliseconds since SDL initialised (frame timing).
+pulse gfx_ticks() -> int { return xprt_gfx_ticks() }
+
+// ============================================================ 2D drawing
+
+pulse gfx_clear(color: int) {
+    xprt_gfx_clear(color)
+}
+
+pulse gfx_rect(x: int, y: int, w: int, h: int, color: int) {
+    xprt_gfx_rect(x, y, w, h, color)
+}
+
+pulse gfx_line(x1: int, y1: int, x2: int, y2: int, color: int) {
+    xprt_gfx_line(x1, y1, x2, y2, color)
+}
+
+pulse gfx_point(x: int, y: int, color: int) {
+    xprt_gfx_point(x, y, color)
+}
+
+// Filled circle, drawn as scanline rects in XPhage over the
+// rect primitive (no extra native code).
+pulse gfx_circle(cx: int, cy: int, radius: int, color: int) {
+    shadow dy = -radius
+    while dy <= radius {
+        atom half = cast(sqrt(cast(radius * radius - dy * dy, float)), int)
+        xprt_gfx_rect(cx - half, cy + dy, half * 2 + 1, 1, color)
+        dy += 1
+    }
+}
+
+// Show the frame drawn since the last present.
+pulse gfx_present() {
+    xprt_gfx_present()
+}
+
+// Packed color of one pixel of the current frame, -1 when it
+// cannot be read (no window, or a renderer without readback).
+// This is what makes headless drawing tests possible.
+pulse gfx_read_pixel(x: int, y: int) -> int {
+    return xprt_gfx_read_pixel(x, y)
+}
+
+// ============================================================ 3D (OpenGL)
+
+// Clear the GL frame; vertices sent after this accumulate until
+// gfx_3d_present. Coordinates are normalized device coordinates:
+// x/y in -1..1 (origin centre, y up), z depth -1..1.
+pulse gfx_3d_clear(color: int) {
+    xprt_gfx_gl_clear(color)
+}
+
+// One colored vertex; every three form a triangle.
+pulse gfx_3d_vertex(x: float, y: float, z: float, color: int) {
+    xprt_gfx_gl_vertex(x, y, z, color)
+}
+
+pulse gfx_3d_present() {
+    xprt_gfx_gl_present()
+}
+
+pulse gfx_3d_read_pixel(x: int, y: int) -> int {
+    return xprt_gfx_gl_read_pixel(x, y)
+}
+
+// Simple perspective projection for wireframe 3D over the 2D
+// renderer: point (x, y, z) with the camera at z = -distance
+// projects to screen (cx + x*scale/(z+distance), cy - ...).
+// Pure math -- testable without a display.
+pulse gfx_project_x(x: float, z: float, cx: float, scale: float, distance: float) -> float {
+    return cx + x * scale / (z + distance)
+}
+pulse gfx_project_y(y: float, z: float, cy: float, scale: float, distance: float) -> float {
+    return cy - y * scale / (z + distance)
+}
