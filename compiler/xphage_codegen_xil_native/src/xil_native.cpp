@@ -49,7 +49,8 @@ VType vt_unsupported(const std::string& n) { VType t; t.kind = Kind::Unsupported
 VType vt_closure(const std::string& fn_type) { VType t; t.kind = Kind::Closure; t.name = fn_type; return t; }
 bool scalar_kind(Kind k) {
     return k == Kind::Int || k == Kind::Float || k == Kind::Bool ||
-           k == Kind::Str || k == Kind::Char || k == Kind::Closure;
+           k == Kind::Str || k == Kind::Char || k == Kind::Closure ||
+           k == Kind::Ptr;
 }
 
 std::string strip_ownership(std::string t) {
@@ -83,6 +84,10 @@ VType type_from_name(const std::string& raw) {
     if (t == "void") return vt_simple(Kind::Void);
     if (xphage::fntype::is_fn_type(t)) return vt_closure(t);
     if (t.rfind("$env:", 0) == 0) return vt_simple(Kind::Ptr);
+    // Raw pointer (FFI): one machine word, passed in a general
+    // register exactly like int -- the extern ABI needs nothing more.
+    if (t.compare(0, 5, "*mut ") == 0 || t.compare(0, 7, "*const ") == 0)
+        return vt_simple(Kind::Ptr);
     return vt_unsupported(t);
 }
 
@@ -995,9 +1000,17 @@ struct FnGen {
                 break;
             }
             case IROpcode::Load:
-                if (!ins.operands.empty()) note_type(ins.dest, operand_type(ins.operands[0]));
+                // A raw-pointer deref carries its pointee type in
+                // ins.ty; other loads (self snapshot) keep the
+                // operand's type.
+                if (!ins.ty.empty()) note_type(ins.dest, type_from_name(ins.ty));
+                else if (!ins.operands.empty()) note_type(ins.dest, operand_type(ins.operands[0]));
                 break;
-            case IROpcode::AddrOf: case IROpcode::GEPAddr:
+            case IROpcode::AddrOf:
+                // Address of a plain variable: one word (the slot
+                // address), the FFI out-parameter shape.
+                note_type(ins.dest, vt_simple(Kind::Ptr)); break;
+            case IROpcode::GEPAddr:
                 note_type(ins.dest, vt_unsupported("address-of value")); break;
             case IROpcode::Spawn:
                 note_type(ins.dest, vt_unsupported("constructed value '" + ins.extra + "'")); break;
@@ -1172,6 +1185,8 @@ struct FnGen {
             if (have.kind == Kind::Ptr || have.kind == Kind::Int) return true;
             return unsup("conversion from " + type_desc(have) + " to pointer");
         }
+        if (have.kind == Kind::Ptr && want.kind == Kind::Int)
+            return true; // ptr -> int: the word itself, no code needed
         if (have.kind == Kind::Closure || have.kind == Kind::Ptr)
             return unsup("conversion from " + type_desc(have) + " to " + type_desc(want));
         if (want.kind == Kind::Str) {
