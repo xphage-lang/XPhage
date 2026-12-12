@@ -1,0 +1,22 @@
+~link "gfx"
+// Native gfx: exact color math, plus whichever honest window
+// path this machine supports (oracle and native run in the same
+// environment, so they must agree). Headless dummy-driver
+// drawing is covered by the golden suite; a display is not
+// faked here.
+pulse main() -> int {
+    beam gfx_color(255, 128, 0, 255)
+    beam gfx_color_r(gfx_color(10, 20, 30, 40))
+    beam gfx_available()
+    if gfx_open("native", 320, 240) {
+        gfx_clear(gfx_blue)
+        gfx_rect(10, 10, 100, 50, gfx_red)
+        gfx_present()
+        beam gfx_read_pixel(20, 20) == gfx_red
+        gfx_close()
+        beam "drawn"
+    } else {
+        beam "absent"
+    }
+    return 0
+}
