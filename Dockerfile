@@ -20,7 +20,7 @@
 # ============================================================
 
 # ── Build stage ───────────────────────────────────────────────
-FROM ubuntu:24.04 AS build
+FROM ubuntu:26.04 AS build
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -78,7 +78,7 @@ RUN mkdir -p /tmp/smoke && cd /tmp/smoke \
        fi
 
 # ── Runtime stage ─────────────────────────────────────────────
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 ARG XPHAGE_VERSION=0.1.1
 LABEL org.opencontainers.image.title="XPhage"
