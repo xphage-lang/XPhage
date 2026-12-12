@@ -23,14 +23,13 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
-## [0.1.1] - 2026-12-12
-
-XPhage v0.1.1 builds on the first stable release (v0.1.0) with the
-release's biggest language gap closed — closures and function
-values — a new native codegen backend that needs neither LLVM nor
-a C++ compiler for the programs it supports, a real `crypt`
-module, stronger memory-safety checking, and diagnostics that
-teach. The honest limits are stated under Known gaps; nothing
+The next release (0.1.1, not yet tagged) builds on the first
+stable release (v0.1.0) with the release's biggest language gap
+closed — closures and function values — a new native codegen
+backend that needs neither LLVM nor a C++ compiler for the
+programs it supports, a real `crypt` module, OS-thread
+concurrency (`task`), a basic graphics binding (`gfx`), stronger
+memory-safety checking, and diagnostics that teach. The honest limits are stated under Known gaps; nothing
 below is claimed beyond what the test suites verify.
 
 ### Added
@@ -94,6 +93,55 @@ below is claimed beyond what the test suites verify.
   silent failures became hard errors (including `=>` probe arms,
   which now work or are rejected loudly, never dropped).
 
+
+- **Concurrency: the `task` module** (`~link "task"`), OS-thread
+  tasks built on closures — `task_spawn(f: pulse() -> int)` /
+  `task_join`, bounded int channels (`task_channel`/`task_send`/
+  `task_recv` -> `Option`/`task_close`, backpressure included),
+  an atomic int (`task_atomic`/`get`/`set`/`add`/`swap`/`cas`),
+  a closure-guarded mutex (`task_mutex`/`task_with_lock`, the
+  unlock cannot be forgotten), `task_map_int`, `task_current_id`
+  and `task_yield`. Written in XPhage over `xprt_task_*`
+  primitives (pthread on POSIX, Win32 CreateThread/SRWLOCK/
+  condition variables on Windows — no winpthread dependency);
+  identical on the transpiler, XIL and LLVM backends and on
+  xil-native for the scalar surface (golden `tests/golden/task/`,
+  native case `24_task`). Handles are generation-checked:
+  double-join, self-join, send-after-close, recursive lock and
+  use-after-free panic by name. This is threads, not async/await:
+  no event loop, futures, cancellation or async I/O (see Known
+  gaps). Runtime thread-safety that came with it: string and
+  closure-environment refcounts are atomic, the io/os/net/crypt
+  result slots are per-task (thread-local), and OpenSSL loading
+  is once-only under a lock, so concurrent stdlib calls do not
+  corrupt each other.
+- **Graphics: the `gfx` module** (`~link "gfx"`), a window +
+  basic 2D/3D drawing binding over SDL2 and OpenGL loaded at
+  runtime by xprt (the OpenSSL pattern — no link-time
+  dependency; without SDL2, `gfx_available()` is false and
+  `gfx_last_error()` names what to install): packed-int colors,
+  `gfx_open`/`gfx_poll`/`gfx_close`, clear/rect/line/point/
+  circle/present with pixel readback, keyboard/mouse state,
+  `gfx_open_3d` with immediate-mode colored GL triangles, and
+  perspective-projection helpers. Golden tests draw headlessly
+  through SDL's dummy video driver and assert exact pixels where
+  SDL2 is present (honest absent path where it is not); the GL
+  triangle is verified under Xvfb. Not an engine and not Fusion
+  UI: one window, main task only, no text/images/audio/shaders
+  yet.
+- **FFI fix + verified status:** the LLVM backend now forwards
+  `-L`/`-l` user-library flags like the other backends (an
+  `extern "C"` call into a user library previously failed to
+  link only on LLVM). The verified extern-"C" matrix — what
+  works on transpiler/XIL/LLVM/xil-native, including the libc
+  name-collision limit on the C++ backends and raw pointers
+  being unsupported — is documented in `library/README.md`.
+- **`pulse() -> int` closures cross `extern "C"`** as a refcounted
+  box `{ fn(env) -> int, env }` — the C ABI the task primitives
+  are built on, available to user FFI too. Every other closure
+  shape in an extern signature remains a hard compile-time error
+  on every backend, now naming the shape that does cross.
+
 ### Fixed
 
 - LLVM backend printed a spurious module-verify error for
@@ -115,8 +163,8 @@ below is claimed beyond what the test suites verify.
 
 ### Changed
 
-- Golden suite grown to **277 / 278 / 277 checks**
-  (transpiler / LLVM / XIL), all passing, plus the 29-check
+- Golden suite grown to **286 / 287 / 286 checks**
+  (transpiler / LLVM / XIL), all passing, plus the 31-check
   xil-native harness; `make test` now runs the native harness
   on x86_64 Linux (loudly skipped elsewhere).
 - The Docker image ships OpenSSL 3 at runtime so `crypt` and
@@ -134,9 +182,10 @@ below is claimed beyond what the test suites verify.
   is a compile-time error, XP2072 for `ai`); `crypt` is the
   module that became real in this release. Fusion UI (`.xui`)
   remains roadmap.
-- **No concurrency, async runtime, or borrow-checker/lifetime
-  proof yet**; ownership checking covers moves and the borrow
-  rules above, not full aliasing analysis.
+- **No async/await runtime or borrow-checker/lifetime proof
+  yet** (concurrency is OS threads via `task`, see Added);
+  ownership checking covers moves and the borrow rules above,
+  not full aliasing analysis.
 - **Registry signing is not in this compiler release's
   ecosystem yet:** the Ed25519 primitive ships in `crypt`;
   XPM/Spore signing that builds on it follows after this
@@ -145,6 +194,21 @@ below is claimed beyond what the test suites verify.
 - Password hashing (`argon2`/`bcrypt`) and BLAKE3 are not in
   `crypt` (not in OpenSSL's EVP surface); they belong in a
   package with a dedicated dependency.
+
+
+- Concurrency is OS threads only: no async/await scheduler,
+  futures, cancellation, structured concurrency, or async I/O;
+  blocking calls block their task's thread. Channels and atomics
+  carry `int` only. A panic in any task exits the whole process
+  (101); unjoined tasks are terminated unspecifiedly at process
+  exit, so join before `main` returns. Shared mutable captures /
+  globals are unsynchronized data races unless guarded by a task
+  mutex/atomic/channel.
+- Graphics is a basic SDL2/OpenGL binding: one window, main task
+  only, no text rendering, image loading, audio, or
+  matrices/camera/shaders/textures; Fusion UI remains roadmap.
+  Raw pointer types in `extern "C"` signatures are unsupported
+  (see the FFI matrix in `library/README.md`).
 
 ## [0.1.0] - 2026-12-11
 
