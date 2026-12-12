@@ -4,6 +4,7 @@
 // Sits between AST and final codegen (transpiler / LLVM)
 // AeonCoreX Lab
 // ============================================================
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <memory>
