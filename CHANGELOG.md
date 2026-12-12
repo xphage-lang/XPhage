@@ -32,8 +32,8 @@ of the release notes, not an afterthought.
   the same value-copy semantics as the other backends
   (assignment, parameter passing, returns, closure captures and
   container insertion all copy). Structural equality (`==`/`!=`)
-  works on aggregates. The native harness grows to 35 cases,
-  each checked against the transpiler oracle.
+  works on aggregates. The native harness covers the aggregate
+  surface case by case, each checked against the transpiler oracle.
 - Readiness-based async IO in the `net` module:
   `tcp_set_nonblocking`/`tcp_wait`, the listener twins
   `tcp_listener_set_nonblocking`/`tcp_listener_wait`, and
@@ -60,8 +60,7 @@ of the release notes, not an afterthought.
   remainder is that field/global/capture overwrites and
   container `clear`/`remove` still leak the displaced value.
   Verified by an ASan/UBSan/LeakSanitizer C-level runtime test
-  (`make check-xprt`) and a native harness churn case; the
-  harness now runs 37 checks.
+  (`make check-xprt`) and a native harness churn case.
 - Returning a `ref`/`mut_ref` to a local value (or a field or
   element of one, or a spawn temporary) is the new
   `error[XP3005]` with `--explain XP3005`: the borrow would
@@ -82,22 +81,46 @@ of the release notes, not an afterthought.
   preempt running code or interrupt a blocking call.
   Identical output on the transpiler, XIL and native backends
   (golden `tests/golden/task/task_echo.xp`, native case 36).
-- The XIL native backend now emits AArch64 objects for the
-  scalar subset (`--backend=xil-native
-  --target=aarch64-linux-gnu`): int/float/bool/char/str,
-  control flow, calls, globals and `beam`, as real ELF64
-  relocatables (EM_AARCH64, AAPCS64 calling convention,
-  R_AARCH64 relocations) — verified by object/disassembly/
-  link and encoding-regression checks (`make check-aarch64`,
-  22 checks) and by executing the scalar cases under
-  qemu-aarch64 against the transpiler oracle (the same cases
-  also run natively in the Linux ARM64 CI job). Aggregates,
-  closures and enum probe are hard errors naming the subset,
-  variadic C functions are not supported on this target yet
-  (linking uses
+- The XIL native backend now emits AArch64 objects at parity
+  with x86_64 (`--backend=xil-native
+  --target=aarch64-linux-gnu`): scalars, str, aggregates
+  (`Vec`/`Map`/`Set`, forge, enum `probe`, tuples), closures,
+  `ref`/`mut_ref` parameters, `flux` and other globals,
+  control flow, calls and `beam`, as real ELF64 relocatables
+  (EM_AARCH64, AAPCS64 calling convention, R_AARCH64
+  relocations) reusing the same descriptor clone/eq/free
+  runtime as x86_64. The AArch64 harness
+  (`make check-aarch64`) runs the full 42-case native list:
+  object/disassembly/link and encoding-regression checks on
+  any host, and build-and-run execution against the transpiler
+  oracle on a real AArch64 host (the Linux ARM64 CI job).
+  Cross-linking from another host uses
   `$XPHAGE_CROSS_CC`/`$XPHAGE_CROSS_XPRT` or an
   `aarch64-linux-gnu-*` driver, and `--emit=obj` takes the
-  object alone). x86_64 remains the full native backend.
+  object alone.
+- New `regex` standard-library module (`~link "regex"`),
+  written in XPhage: a Thompson NFA engine (Pike VM
+  simulation) with linear-time matching and no catastrophic
+  backtracking, identical on every backend including
+  xil-native. `regex_compile`/`regex_compile_flags` (flags
+  `i`/`m`/`s`) return `Result<Regex, str>`; `regex_find`,
+  `regex_find_all`, `regex_replace_all` (`$0`..`$9`, `$$`),
+  `regex_split` and `regex_escape` cover the usual surface,
+  with capture groups, character classes (including POSIX
+  `[:alpha:]`), alternation and greedy/lazy quantifiers.
+  Backreferences and lookahead are compile errors naming the
+  construct — the stated price of the linear-time guarantee.
+  Byte-oriented indices; ASCII classes and case folding.
+  Golden-checked against Python's `re` for the shared subset.
+- New `datetime` standard-library module
+  (`~link "datetime"`), written in XPhage over the `os` clock:
+  UTC `DateTime`/`Duration`, validated construction
+  (2023-02-29 is an error, never a rollover), ISO 8601
+  parsing and formatting with fixed UTC offsets,
+  strftime-style `datetime_format`, weekday/day-of-year, and
+  duration arithmetic/formatting. There is no timezone
+  database and no local-time guessing; offsets are explicit.
+  Golden-checked against Python's `datetime` (UTC).
 
 ### Fixed
 
@@ -128,6 +151,40 @@ of the release notes, not an afterthought.
 - The XIL backend now stores a `ref T` call result in a value
   register instead of declaring it `const T&`, which made
   binding a ref-returning pulse's result a raw C++ error.
+- The native backend now aliases `ref`/`mut_ref` parameters to
+  the caller's storage on every type (scalar, `str`, closure,
+  aggregate): mutation through a `mut_ref` parameter reaches
+  the caller, as on the other backends. It previously cloned
+  aggregate parameters and copied scalars, so a parser state
+  forge passed by `mut_ref` never advanced for its caller
+  (the `json` module could not parse natively).
+- `flux` module-level mutable state now compiles on the native
+  backend (int/str/u64 globals with initialisers, mutated from
+  any pulse); `emit`/`absorb` remain hard errors there.
+- The native standard-library surface is complete: every
+  `tests/golden/stdlib` program builds and runs natively with
+  output matching its expected file or the transpiler oracle
+  (error-expected programs fail with their named diagnostic).
+  Fixes behind this: the `?` operator now extracts its payload
+  natively (it silently yielded 0); a parameter named `err` no
+  longer collides with an IR lowering placeholder; `Map.set`
+  retains/clones its key as well as its value (a `keys()` vec
+  could double-release str keys); field-reference slots are
+  classified before emission, so a return reached through a
+  loop back edge no longer releases a field address as a
+  `str`; and `result_map`/`result_map_err`/`result_and_then`/
+  `result_or_else` no longer carry an unreachable
+  `cast(0, E)`/`cast(0, T)` default (not a value for `str`).
+  The native harness grows to 43 checks (42 cases plus the
+  unsupported-construct hard error).
+- `ref`/`mut_ref` aliasing is now correct on every backend
+  and argument shape: LLVM previously copied scalar/`str`/
+  handle `mut_ref` parameters (mutations never reached the
+  caller), XIL bound field arguments (`f(p.v)`) to a copy of
+  the field, and closure `mut_ref` parameters were by-value
+  on XIL and xil-native. A mutating collection method through
+  a `ref` field (`p.v.push(x)` where `p: ref P`) is now
+  `error[XP3003]` instead of a raw C++ const error.
 
 
 ## [0.1.1] - 2026-12-12

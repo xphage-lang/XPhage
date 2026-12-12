@@ -9,11 +9,10 @@
 #   linux-std    transpiler-only Makefile build (no LLVM),
 #                golden suite on transpiler + XIL, plus the
 #                xil-native harness.
-#   xil-native is x86_64 ELF64 (Linux) only today, so its
-#   harness runs in the two Linux x86_64 jobs above and
-#   nowhere else: ARM64/macOS/Windows jobs do not fake it
-#   (the backend hard-errors there by design; ARM64 native
-#   codegen is future work).
+#   xil-native emits x86_64 and AArch64 ELF64 (Linux): the
+#   x86_64 harness runs in the two Linux x86_64 jobs above and
+#   the AArch64 harness (full case list, executed) in the
+#   linux-arm64 job. macOS/Windows jobs do not fake it.
 #   linux-arm64  native ARM64 build on ubuntu-24.04-arm
 #                (Googlebook / ARM Linux), LLVM 18 via apt
 #                when available, golden suite per backend.
@@ -93,7 +92,7 @@ jobs:
         run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=xil
       - name: Golden suite (LLVM)
         run: XPHAGE="$PWD/build/llvm/xphage" bash tests/golden/run_golden.sh --backend=llvm
-      # xil-native harness: x86_64 ELF64 only, which this job is.
+      # xil-native harness: this job is x86_64 Linux.
       # Needs build/std/xphage + xprt/libxprt.a (both built above);
       # the harness compares native output against the transpiler
       # oracle and checks unsupported constructs hard-error.
@@ -127,7 +126,7 @@ jobs:
         run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=transpiler
       - name: Golden suite (XIL)
         run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=xil
-      # xil-native harness: x86_64 ELF64 only, which this job is.
+      # xil-native harness: this job is x86_64 Linux.
       # Needs build/std/xphage + xprt/libxprt.a (both built above);
       # the harness compares native output against the transpiler
       # oracle and checks unsupported constructs hard-error.
@@ -198,15 +197,15 @@ jobs:
       - name: Golden suite (LLVM)
         if: steps.llvm.outputs.available == 'true'
         run: XPHAGE="$PWD/build/llvm/xphage" bash tests/golden/run_golden.sh --backend=llvm
-      # AArch64 native scalar subset: this runner is the
-      # execution verifier (no qemu on the dev host). The
-      # script emits AArch64 objects for the scalar cases,
-      # then builds + RUNS each one natively (host cc +
-      # libxprt.a from the Runtime archive step) against the
-      # transpiler oracle, and checks aggregate programs
-      # hard-error. The full x86_64 native harness still runs
-      # only in the Linux x86_64 jobs.
-      - name: XIL native AArch64 subset (object + execution)
+      # AArch64 native backend (full parity case list): this
+      # runner is the execution verifier (no qemu on the dev
+      # host). The script emits AArch64 objects for every
+      # native case, then builds + RUNS each one natively
+      # (host cc + libxprt.a from the Runtime archive step)
+      # against the transpiler oracle, and checks unsupported
+      # programs hard-error. The x86_64 native harness runs in
+      # the Linux x86_64 jobs.
+      - name: XIL native AArch64 (object + execution)
         env:
           XPHAGE_HOME: ${{ github.workspace }}
         run: XPHAGE="$PWD/build/std/xphage" bash tests/native/run_aarch64.sh

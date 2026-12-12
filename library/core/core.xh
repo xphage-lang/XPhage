@@ -546,7 +546,8 @@ pulse result_map<T, U, E>(r: Result<T, E>, f: pulse(T) -> U) -> Result<U, E> {
         diverge Result.Ok(v) -> { return Result.Ok(f(v)) }
         diverge Result.Err(e) -> { return Result.Err(e) }
     }
-    return Result.Err(cast(0, E))
+    // probe above is exhaustive (Ok/Err both return); no trailing
+    // default exists for an arbitrary E (cast(0, str) is not a value).
 }
 
 pulse result_map_err<T, E, F>(r: Result<T, E>, f: pulse(E) -> F) -> Result<T, F> {
@@ -554,7 +555,8 @@ pulse result_map_err<T, E, F>(r: Result<T, E>, f: pulse(E) -> F) -> Result<T, F>
         diverge Result.Ok(v) -> { return Result.Ok(v) }
         diverge Result.Err(e) -> { return Result.Err(f(e)) }
     }
-    return Result.Ok(cast(0, T))
+    // probe above is exhaustive (Ok/Err both return); no trailing
+    // default exists for an arbitrary T (cast(0, str) is not a value).
 }
 
 pulse result_and_then<T, U, E>(r: Result<T, E>, f: pulse(T) -> Result<U, E>) -> Result<U, E> {
@@ -562,7 +564,8 @@ pulse result_and_then<T, U, E>(r: Result<T, E>, f: pulse(T) -> Result<U, E>) -> 
         diverge Result.Ok(v) -> { return f(v) }
         diverge Result.Err(e) -> { return Result.Err(e) }
     }
-    return Result.Err(cast(0, E))
+    // probe above is exhaustive (Ok/Err both return); no trailing
+    // default exists for an arbitrary E (cast(0, str) is not a value).
 }
 
 // The fallback closure runs only when `r` is Err; it receives the error.
@@ -571,5 +574,6 @@ pulse result_or_else<T, E, F>(r: Result<T, E>, fallback: pulse(E) -> Result<T, F
         diverge Result.Ok(v) -> { return Result.Ok(v) }
         diverge Result.Err(e) -> { return fallback(e) }
     }
-    return Result.Ok(cast(0, T))
+    // probe above is exhaustive (Ok/Err both return); no trailing
+    // default exists for an arbitrary T (cast(0, str) is not a value).
 }

@@ -316,8 +316,8 @@ static bool try_llvm_backend(const Program& prog, const CompileConfig& cfg,
 
 
 // ── XIL native backend path (v0.1.1) ─────────────────────────
-// IR -> ELF object directly (x86_64 full, AArch64 scalar
-// subset; no LLVM, no C++ emission),
+// IR -> ELF object directly (x86_64 and AArch64, both at
+// full native parity; no LLVM, no C++ emission),
 // linked with xprt/libxprt.a + libc/libm via the system linker
 // driver. Unsupported constructs are hard errors from codegen —
 // this path never falls back to another backend.
@@ -332,8 +332,8 @@ static bool try_xil_native_backend(const xphage::ir::IRModule& ir_mod,
         res.success = success;
         return true;
     };
-    // Target selection: x86_64 (full backend) or AArch64
-    // (scalar subset, hard errors outside it). Anything else
+    // Target selection: x86_64 or AArch64 (both full native
+    // backends). Anything else
     // is a named error, never a silent fallback.
     bool aarch64 = false;
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -347,8 +347,8 @@ static bool try_xil_native_backend(const xphage::ir::IRModule& ir_mod,
             aarch64 = false;
         else {
             res.errors.push_back("xil-native: target '" + cfg.target_triple +
-                "' is not supported (x86_64 full backend, AArch64 scalar "
-                "subset); use --backend=llvm for other targets");
+                "' is not supported (x86_64 and AArch64 native "
+                "backends); use --backend=llvm for other targets");
             return finish(false);
         }
     }
@@ -870,7 +870,7 @@ static Program resolve_module(const std::string& name,
 // names are resolved here.
 static const std::unordered_set<std::string>& stdlib_module_names() {
     static const std::unordered_set<std::string> names = {
-        "core", "io", "math", "string", "collections", "net", "os", "crypt", "ai", "solver", "json", "task", "gfx", "csv"
+        "core", "io", "math", "string", "collections", "net", "os", "crypt", "ai", "solver", "json", "task", "gfx", "csv", "regex", "datetime"
     };
     return names;
 }

@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# AArch64 xil-native scalar-subset tests.
-# Each listed case must emit an AArch64 ELF64 relocatable object
+# AArch64 xil-native tests: the full native case list (the same
+# cases the x86_64 harness runs — scalars, aggregates, closures,
+# enum probe, ref/mut_ref, flux, collections, task/Echo).
+# Each case must emit an AArch64 ELF64 relocatable object
 # (e_machine = EM_AARCH64) via --target=aarch64-linux-gnu
 # --emit=obj. Where llvm-objdump is available the object must
 # disassemble as AArch64 with a frame prologue and ret; where
 # ld.lld is available one object must link (unresolved libc/xprt
-# symbols ignored: there is no AArch64 sysroot here, so execution
-# is NOT verified by this script — that needs qemu-aarch64 or
-# ARM64 hardware with an AArch64 libxprt.a). Aggregate programs
-# must hard-error naming the scalar subset, with no object.
+# symbols ignored: there is no AArch64 sysroot on an x86_64 host,
+# so execution there is NOT verified by this script — the
+# execution leg below runs on a real AArch64 host, the Linux
+# ARM64 CI runner). Unsupported constructs must hard-error
+# naming the construct, with no object.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$DIR/../.." && pwd)"
@@ -22,8 +25,15 @@ if [ ! -x "$XPHAGE" ]; then echo "compiler not found: $XPHAGE (run make first)";
 
 CASES="01_arith 02_loops_recursion 03_strings 04_float_bool_char
 05_sized_cast 06_globals_compound 07_many_args 08_control
-09_exit_nested 11_toplevel 12_inference 13_extern 14_div_zero
-21_char_methods 23_chained_str"
+09_exit_nested 10_math_link 11_toplevel 12_inference 13_extern
+14_div_zero 15_closures_scalar 16_closures_counter
+17_probe_patterns 18_memory_str_closure 19_div_overflow
+20_mod_zero 21_char_methods 22_crypt_hash 23_chained_str
+24_task 25_gfx 26_extern_pointers 27_vec_collection
+28_forge_struct 29_enum_probe 30_tuple_value
+31_closure_vec_capture 32_closure_vec_store 33_map_set_copy
+34_forge_method_defaults 35_agg_free_churn 36_task_echo
+37_ref_mut_ref 38_flux_global 39_core_map_keys 40_regex 41_datetime 42_ref_field_args"
 
 for name in $CASES; do
     if ! "$XPHAGE" build --backend=xil-native \
@@ -191,7 +201,7 @@ PYEOF
 done
 
 # Execution leg: only on a real AArch64 host (the Linux ARM64 CI
-# runner). Each scalar case is built to a native executable
+# runner). Each case is built to a native executable
 # (host cc + host libxprt.a) and run; stdout and exit code must
 # match the transpiler oracle (or the case's .expected/.exit).
 if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
@@ -232,27 +242,27 @@ else
     echo "  note execution leg skipped: host is $(uname -m), not AArch64 (runs in Linux ARM64 CI)"
 fi
 
-# Outside the scalar subset: hard error, no object, no fallback.
+# Unsupported construct: hard error, no object, no fallback.
 rm -f "$WORK/agg.o"
 if "$XPHAGE" build --backend=xil-native --target=aarch64-linux-gnu \
-        --emit=obj -o "$WORK/agg" "$DIR/cases/27_vec_collection.xp" \
+        --emit=obj -o "$WORK/agg" "$DIR/errors/agg_ordering.xp" \
         >"$WORK/build.log" 2>&1; then
-    echo "  FAIL aggregate case emitted on AArch64 (expected hard error)"
+    echo "  FAIL unsupported case emitted on AArch64 (expected hard error)"
     FAIL=$((FAIL+1))
 elif [ -e "$WORK/agg.o" ]; then
-    echo "  FAIL aggregate case produced an object despite error"
+    echo "  FAIL unsupported case produced an object despite error"
     FAIL=$((FAIL+1))
-elif grep -q "AArch64 native scalar subset" "$WORK/build.log"; then
-    echo "  ok   aggregate case hard-errors naming the scalar subset"
+elif grep -qi "unsupported" "$WORK/build.log"; then
+    echo "  ok   unsupported case hard-errors naming the construct"
     PASS=$((PASS+1))
 else
-    echo "  FAIL aggregate case failed without naming the subset"
+    echo "  FAIL unsupported case failed without naming the construct"
     sed 's/^/      /' "$WORK/build.log"
     FAIL=$((FAIL+1))
 fi
 
 echo
-echo "xil-native AArch64 subset: $PASS passed, $FAIL failed"
+echo "xil-native AArch64: $PASS passed, $FAIL failed"
 if [ "$(uname -m)" != "aarch64" ] && [ "$(uname -m)" != "arm64" ]; then
     echo "note: execution not verified on this host (the AArch64 execution leg runs in Linux ARM64 CI)"
 fi

@@ -1,0 +1,15 @@
+~link "datetime"
+pulse main() {
+    probe datetime_parse_iso8601("2024-04-05T12:34:56.789+06:00") {
+        diverge Result.Ok(dt) -> {
+            beam datetime_format_iso8601(dt) + " " + datetime_weekday_name(dt)
+            beam datetime_format_iso8601(datetime_add_days(dt, 30))
+            beam duration_format(datetime_diff(datetime_add_days(dt, 30), dt))
+        }
+        diverge Result.Err(e) -> beam "ERR " + e
+    }
+    probe datetime_parse_iso8601("2023-02-29") {
+        diverge Result.Ok(dt) -> beam "ok"
+        diverge Result.Err(e) -> beam "ERR " + e
+    }
+}

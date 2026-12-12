@@ -29,8 +29,8 @@ Check it works:
 ```bash
 ./build/llvm/xphage --libs    # lists the standard library modules
 make check                    # golden suite, transpiler backend
-make check BACKEND=llvm       # golden suite, LLVM backend (289 checks)
-make check-native             # xil-native harness (x86_64 Linux)
+make check BACKEND=llvm       # golden suite, LLVM backend (312 checks)
+make check-native             # xil-native harness (x86_64 Linux; AArch64 in CI)
 ```
 
 ## Your first program
@@ -65,8 +65,9 @@ Hello, World!
 
 Choose a backend with `--backend=transpiler|llvm|xil` (all three run the
 same program with the same output), or `--backend=xil-native` on
-x86_64 Linux (XIL IR straight to an ELF binary, no LLVM/C++;
-unsupported constructs are a hard error, never a silent fallback).
+x86_64/AArch64 Linux (XIL IR straight to an ELF binary, no
+LLVM/C++; unsupported constructs are a hard error, never a
+silent fallback).
 Compile to a standalone binary with `xphage build hello.xp`
 (writes `./a.out`). Stuck on an error code? `xphage --explain
 XP3001` explains it in full.

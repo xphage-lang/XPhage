@@ -23,9 +23,9 @@
 
 ## What is XPhage?
 
-**XPhage** is a compiled, statically-typed, multi-paradigm programming language with **three main backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), and a native **LLVM** backend — plus XIL's own native codegen (`--backend=xil-native`, x86_64 Linux, a growing subset). The same program produces the same observable behaviour on the three main backends; the golden test suite (288 / 289 / 288 checks, plus a 31-check xil-native harness) enforces it on every change.
+**XPhage** is a compiled, statically-typed, multi-paradigm programming language with **three main backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), and a native **LLVM** backend — plus XIL's own native codegen (`--backend=xil-native`, x86_64 and AArch64 Linux, at parity across the language and standard-library surface). The same program produces the same observable behaviour on the three main backends; the golden test suite (311 / 312 / 311 checks, plus a 43-check xil-native harness) enforces it on every change.
 
-v0.1.0 is the **first real stable release**. v0.1.2 brings aggregate values and deterministic aggregate freeing to the XIL native backend, an AArch64 native scalar target, readiness-based async IO, Echoes with cooperative cancellation, and stronger borrow/lifetime diagnostics; v0.1.1 added closures/function values, XIL native codegen, a real `crypt` module, OS-thread concurrency (`task`) and a basic graphics binding (`gfx`) — see [`CHANGELOG.md`](CHANGELOG.md). The long-term vision reaches from CLI tools to AI inference to cross-platform GPU UI — this release ships the verified core of that vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
+v0.1.0 is the **first real stable release**. v0.1.2 brings aggregate values and deterministic aggregate freeing to the XIL native backend, an AArch64 native target at parity with x86_64, readiness-based async IO, Echoes with cooperative cancellation, and stronger borrow/lifetime diagnostics; v0.1.1 added closures/function values, XIL native codegen, a real `crypt` module, OS-thread concurrency (`task`) and a basic graphics binding (`gfx`) — see [`CHANGELOG.md`](CHANGELOG.md). The long-term vision reaches from CLI tools to AI inference to cross-platform GPU UI — this release ships the verified core of that vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
 
 ```xphage
 // XPhage — one language, three backends that agree
@@ -653,7 +653,7 @@ xphage --libs                 # list standard library modules
 xphage --version
 ```
 
-Cross-compilation targets (`--target android/ios/web`), LTO/PGO, and DWARF debug flags are roadmap items — they are not in the current driver and are not claimed here. The driver does carry `--backend=xil-native` (XIL IR → x86_64 ELF, no LLVM/C++; x86_64 Linux only, hard error on unsupported constructs) and `xphage --explain XPxxxx` for long-form diagnostics.
+Cross-compilation targets (`--target android/ios/web`), LTO/PGO, and DWARF debug flags are roadmap items — they are not in the current driver and are not claimed here. The driver does carry `--backend=xil-native` (XIL IR → x86_64/AArch64 ELF, no LLVM/C++; Linux, hard error on unsupported constructs) and `xphage --explain XPxxxx` for long-form diagnostics.
 
 ---
 
@@ -665,7 +665,7 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 |-------|----------|--------|
 | **Core language** | Lexer, parser, AST, `forge`/`nexus`/`impl`, `probe`/`diverge`, f-strings, pipeline `\|>`, `flux` + `emit`/`absorb`, tri-modular files + `.xp` + `split` | ✅ Shipped in v0.1.0 |
 | **Type system** | **Full generics** — `pulse largest<T>`, generic forges/enums, trait bounds, typed `Vec<T>`/`Map<K,V>`/`Set<T>`, composite collection storage, `Option`/`Result`, `own`/`ref`/`mut_ref`, `?` propagation | ✅ Shipped in v0.1.0 |
-| **Backends** | C++17 transpiler, XIL (IR → C++), **LLVM native backend** — identical observable semantics, golden-suite enforced; **XIL native** (IR → x86_64 ELF with aggregate values; AArch64 scalar target) | ✅ Shipped in v0.1.2 |
+| **Backends** | C++17 transpiler, XIL (IR → C++), **LLVM native backend** — identical observable semantics, golden-suite enforced; **XIL native** (IR → x86_64/AArch64 ELF with aggregate values and closures) | ✅ Shipped in v0.1.2 |
 | **Standard library** | `core`, `string`, `math`, `io`, `os`, `collections`, `json`, `net`, plus `crypt`, `task` and `gfx` (v0.1.1) — written in XPhage, zero declared-only (`ai`/`solver` remain declared-only) | ✅ Shipped in v0.1.0 / v0.1.1 |
 | **Ecosystem** | XPM (package manager), Spore (registry index + validator + site), xforge (toolchain manager) — all written in XPhage | ✅ Shipped in v0.1.0 |
 | **Distribution** | Multiplatform GitHub Releases, checksum-verified installer, per-platform runtime binary | ✅ Shipped in v0.1.0 |

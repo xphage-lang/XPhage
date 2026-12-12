@@ -275,20 +275,24 @@ public:
     struct CopyOut { Value* incoming; Value* local; Type* ty; };
     std::vector<CopyOut> cur_copyouts_;
 
-    // The struct type a `ref <Forge>` / `mut_ref <Forge>` parameter
-    // aliases, or nullptr when the type string is not a by-reference
-    // forge parameter (plain values, Vec handles — which already share
-    // through their pointer — enums, and primitives all stay by value).
+    // The value type a `ref T` / `mut_ref T` parameter aliases, or
+    // nullptr when the type string is not a by-reference parameter.
+    // Every T qualifies -- forge, enum, tuple, closure, Vec/Map/Set
+    // and str handles, and scalars. (This used to cover forges
+    // only, on the theory that handles "already share through
+    // their pointer" and scalars were by value; both were silent
+    // wrong answers: `mut_ref int`/`mut_ref str` mutations never
+    // reached the caller, and reassigning a `mut_ref Vec` binding
+    // was lost the same way.)
     Type* byref_forge_struct(const std::string& t, bool* is_mut = nullptr) {
         std::string inner;
         bool mut = false;
         if (t.compare(0, 8, "mut_ref ") == 0)      { inner = t.substr(8); mut = true; }
         else if (t.compare(0, 4, "ref ") == 0)     { inner = t.substr(4); }
         else return nullptr;
-        auto it = forge_types.find(inner);
-        if (it == forge_types.end()) return nullptr;
+        if (inner.empty() || inner == "void") return nullptr;
         if (is_mut) *is_mut = mut;
-        return it->second;
+        return xp_type(inner);
     }
     // The LLVM parameter type for a declared parameter type string:
     // `ptr` for a by-reference forge parameter, the value type otherwise.
@@ -331,10 +335,14 @@ public:
             if (p.addr && p.ty == sty) return p.addr;
         }
         Value* v = gen_expr(e);
-        if (v->getType()->isPointerTy()) return v;
+        // A spawn/call-result forge already yields the address of
+        // its storage. A handle value (str/Vec/Map/Set) is itself
+        // a pointer, but the by-reference ABI wants the address
+        // OF the handle, so it still needs the temporary below.
+        if (v->getType()->isPointerTy() && !sty->isPointerTy()) return v;
         if (v->getType() != sty)
-            throw std::runtime_error("argument for a `ref`/`mut_ref` forge parameter "
-                                     "does not evaluate to that forge type");
+            throw std::runtime_error("argument for a `ref`/`mut_ref` parameter "
+                                     "does not evaluate to the parameter type");
         Value* tmp = entry_alloca(sty, "byref.arg");
         B.CreateStore(v, tmp);
         return tmp;

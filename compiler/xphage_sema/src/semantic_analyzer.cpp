@@ -2818,9 +2818,28 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
         std::string bare = bare_type_name(base);
 
         // XP3003: a mutating builtin method on a read-only `ref`
-        // receiver (`v.push(x)` where v: ref Vec<int>).
-        if (obj->kind == NodeKind::Identifier &&
-            obj_type.compare(0, 4, "ref ") == 0) {
+        // receiver (`v.push(x)` where v: ref Vec<int>), including
+        // through a field/index chain rooted at a `ref` parameter
+        // (`p.v.push(x)` where p: ref P) -- that shape used to fall
+        // through to a raw C++ const error on the C++ backends.
+        {
+            const ASTNode* root = obj.get();
+            while (root && (root->kind == NodeKind::MemberExpr ||
+                            root->kind == NodeKind::IndexExpr) &&
+                   !root->children.empty() && root->children[0])
+                root = root->children[0].get();
+            bool ref_rooted = obj_type.compare(0, 4, "ref ") == 0;
+            std::string root_name = obj->value;
+            std::string root_type = obj_type;
+            if (!ref_rooted && root && root->kind == NodeKind::Identifier) {
+                if (auto* rsym = symtab_.lookup(root->value);
+                    rsym && rsym->type.compare(0, 4, "ref ") == 0) {
+                    ref_rooted = true;
+                    root_name = root->value;
+                    root_type = rsym->type;
+                }
+            }
+            if (ref_rooted) {
             static const std::unordered_set<std::string> mutating = {
                 "push", "pop", "set", "clear", "remove", "remove_at",
                 "add", "insert", "sort", "reverse",
@@ -2828,12 +2847,13 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
             if (mutating.count(callee->value)) {
                 error("XP3003", callee->span,
                       "cannot call mutating method `" + callee->value +
-                          "` on `" + obj->value +
+                          "` through `" + root_name +
                           "`, as it is a read-only `ref` parameter",
                       (uint32_t)callee->value.size(),
                       "declare the parameter `mut_ref " +
-                          fntype::strip_qualifiers(obj_type) +
+                          fntype::strip_qualifiers(root_type) +
                           "` if this pulse should change the caller's value");
+            }
             }
         }
 

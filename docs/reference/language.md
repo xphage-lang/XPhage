@@ -104,10 +104,11 @@ pulse main() {
 ## Backends, ownership checks, diagnostics
 
 - Backends: transpiler (default), `--backend=xil`,
-  `--backend=llvm`, and `--backend=xil-native` (XIL IR → x86_64
-  ELF64 directly, no LLVM/C++; x86_64 Linux only, language
-  subset, unsupported constructs are a hard error naming the
-  construct — never a silent fallback).
+  `--backend=llvm`, and `--backend=xil-native` (XIL IR →
+  x86_64/AArch64 ELF64 directly, no LLVM/C++; Linux, full
+  language and standard-library surface, unsupported constructs
+  are a hard error naming the construct — never a silent
+  fallback).
 - Ownership: `own` moves (use-after-move is XP3001), a double
   mutable borrow in one call is XP3002, mutating through a
   read-only `ref` is XP3003; scalars copy and never move.

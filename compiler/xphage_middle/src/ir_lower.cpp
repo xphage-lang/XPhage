@@ -41,6 +41,15 @@ static IRType map_type(const std::string& xp) {
 // `pulse(...) -> ...` for Func, nothing for scalars (their IRType
 // already says everything).
 static std::string preserved_type_name(IRType t, const std::string& xp) {
+    // Borrow qualifiers must survive even on scalars: `mut_ref int`
+    // is how every backend knows the parameter aliases the caller.
+    // Dropping it for I64/F64/Bool/String made closure parameters
+    // (whose IRType is mapped from the stripped type) silently
+    // by-value on XIL and xil-native.
+    if (xp.compare(0, 4, "ref ") == 0 ||
+        xp.compare(0, 8, "mut_ref ") == 0 ||
+        xp.compare(0, 4, "own ") == 0)
+        return xp;
     return (t == IRType::Struct || t == IRType::Func) ? xp : std::string();
 }
 
@@ -688,7 +697,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             //
             // The failure is rebuilt in the FUNCTION's return type, so the
             // error payload is carried through unchanged.
-            if (n.children.empty() || !n.children[0]) return "%err";
+            if (n.children.empty() || !n.children[0]) return "%<lowering-error>";
             std::string subj = lower_expr(*n.children[0], b);
 
             // enum type of the enclosing pulse's return value
@@ -729,7 +738,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             std::string lbl_fail = b.new_lbl("q_fail");
             std::string lbl_ok   = b.new_lbl("q_ok");
             std::string cond = b.new_reg();
-            b.emit(IROpcode::EnumMatch, cond, {subj, errbind}, op_enum + "." + fail_variant, n.span.line);
+            b.emit(IROpcode::EnumMatch, cond, {subj, errbind, "0"}, op_enum + "." + fail_variant, n.span.line);
             b.emit(IROpcode::BrCond, "", {cond, lbl_fail, lbl_ok}, "", n.span.line);
 
             b.cur_blk = &b.cur_fn->new_block(lbl_fail);
@@ -740,7 +749,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
 
             b.cur_blk = &b.cur_fn->new_block(lbl_ok);
             std::string ok_cond = b.new_reg();
-            b.emit(IROpcode::EnumMatch, ok_cond, {subj, valbind}, op_enum + "." + succ_variant, n.span.line);
+            b.emit(IROpcode::EnumMatch, ok_cond, {subj, valbind, "0"}, op_enum + "." + succ_variant, n.span.line);
             return "%" + valbind;
         }
 
@@ -754,7 +763,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             return "%" + n.value;
 
         case NodeKind::BinaryOp: {
-            if (n.children.size() < 2) return "%err";
+            if (n.children.size() < 2) return "%<lowering-error>";
             // `a && b` / `a || b` short-circuit: the right operand is lowered
             // into its OWN block, reached only when the left one does not
             // already decide the result. IR registers are hoisted mutable
@@ -814,7 +823,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
         }
 
         case NodeKind::UnaryOp: {
-            if (n.children.empty()) return "%err";
+            if (n.children.empty()) return "%<lowering-error>";
             if (n.value == "&") {
                 // Address-of a plain variable (sema enforces the
                 // shape): the variable's own register, addressed.
@@ -895,7 +904,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
         }
 
         case NodeKind::CallExpr: {
-            if (n.children.empty()) return "%err";
+            if (n.children.empty()) return "%<lowering-error>";
             // `EnumName.Variant(args...)` (a data-carrying variant
             // construction, e.g. `Status.Error("msg")`) — the callee
             // is a MemberExpr whose own left side is a bare
@@ -1150,15 +1159,15 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             // A non-Vec receiver is rejected by sema (XP2059) before
             // lowering when its type is known there; if a known
             // non-Vec type still reaches lowering, fail with the same
-            // clear message instead of an 'undef'/'%err' register
+            // clear message instead of an 'undef' placeholder register
             // that surfaces as a generated-C++ compile error.
-            if (n.children.size() < 2) return "%err";
+            if (n.children.size() < 2) return "%<lowering-error>";
             std::string obj_type = resolve_expr_type(*n.children[0], b);
             if (obj_type.compare(0, 4, "Vec<") != 0) {
                 if (!obj_type.empty() && obj_type != "auto")
                     throw std::runtime_error("[] indexing is only supported on Vec "
                                              "(use .get(i)); for str use byte_at/char_at/slice");
-                return "%err";
+                return "%<lowering-error>";
             }
             auto& obj_node = n.children[0];
             std::string obj_reg;
@@ -1182,7 +1191,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
         }
 
         case NodeKind::PipelineExpr: {
-            if (n.children.size() < 2) return "%err";
+            if (n.children.size() < 2) return "%<lowering-error>";
             std::string lhs = lower_expr(*n.children[0], b);
             // `x |> f` where f is a closure value (or a named pulse
             // used as one): a closure call with x as the argument.
@@ -1226,7 +1235,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
         }
 
         case NodeKind::AwaitExpr: {
-            if (n.children.empty()) return "%err";
+            if (n.children.empty()) return "%<lowering-error>";
             std::string fut = lower_expr(*n.children[0], b);
             std::string r   = b.new_reg();
             b.emit(IROpcode::Await, r, {fut}, "", n.span.line);
@@ -1234,7 +1243,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
         }
 
         case NodeKind::AssignExpr: {
-            if (n.children.size() < 2) return "%err";
+            if (n.children.size() < 2) return "%<lowering-error>";
             const ASTNode& lhs_node = *n.children[0];
             const std::string& op = n.value;   // "=", "+=", ...
             const bool compound = op.size() >= 2 && op.back() == '=' && op != "==";
@@ -1315,8 +1324,8 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
         case NodeKind::CastExpr: {
             // cast(x, T): a call of the pseudo-function `$cast`; the emitter picks
             // the conversion from the SOURCE type (sign/zero-extend, float -> int
-            // saturates) and the target `ty`. Previously fell to "%undef".
-            if (n.children.empty()) return "%err";
+            // saturates) and the target `ty`. Previously fell to a placeholder register.
+            if (n.children.empty()) return "%<lowering-error>";
             std::string V = lower_expr(*n.children[0], b);
             std::string r = b.new_reg();
             b.emit(IROpcode::Call, r, {V}, "$cast", n.span.line);
@@ -1329,7 +1338,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
 
         case NodeKind::SpawnExpr: {
             // Previously fell through to the default case and lowered
-            // to the literal register name "%undef" — struct
+            // to the literal placeholder register name — struct
             // construction had no XIL representation at all.
             //
             // Lowering strategy (mirrors the AST transpiler's model):
@@ -1399,7 +1408,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
         }
 
         default:
-            return "%undef";
+            return "%<lowering-undef>";
     }
 }
 

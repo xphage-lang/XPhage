@@ -1,0 +1,515 @@
+// datetime -- UTC civil dates, times and durations, written in XPhage
+//
+//     ~link "datetime"
+//
+// Ordinary XPhage over the `os` module's clock primitive
+// (os_time_ms), so the same source runs on every backend. No native
+// code of its own, no declared-only pulses.
+//
+// Conventions
+//   * A DateTime is a UTC instant: civil fields (year..millisecond)
+//     plus epoch_ms, the Unix timestamp in milliseconds. The two
+//     always agree in values produced by this module; construct
+//     values with datetime_new / datetime_from_epoch_ms /
+//     datetime_parse_iso8601 rather than spawning the forge by hand.
+//   * Calendar: proleptic Gregorian (the same civil-date arithmetic
+//     as `os`, exact for negative timestamps). Leap seconds do not
+//     exist here: every day is exactly 86400 seconds, matching Unix
+//     time. datetime_new accepts years 0..9999; instants outside
+//     that range still convert and compare correctly through
+//     epoch_ms, and formatting pads the year to at least 4 digits.
+//   * Fixed UTC offsets are supported where an offset is explicit
+//     (ISO 8601 "+06:00" input, datetime_format_offset output).
+//     There is no timezone database and no local-time guessing: a
+//     named zone needs tzdata, which this module does not pretend
+//     to have.
+//   * Invalid input is a Result Err naming the problem -- never a
+//     panic, never a silently rolled-over date (2023-02-29 is an
+//     error, not March 1).
+
+~link "core"
+~link "string"
+~link "os"
+
+forge DateTime {
+    year: int
+    month: int
+    day: int
+    hour: int
+    minute: int
+    second: int
+    millisecond: int
+    epoch_ms: int
+}
+
+forge Duration {
+    millis: int
+}
+
+// ============================================================ internals
+
+pulse dtx_floor_div(a: int, b: int) -> int {
+    if a >= 0 { return a / b }
+    return 0 - ((0 - a + b - 1) / b)
+}
+
+pulse dtx_pad(v: int, width: int) -> str {
+    shadow sign = ""
+    shadow n = v
+    if n < 0 { sign = "-" n = 0 - n }
+    shadow out = int_to_str(n)
+    while out.len() < width { out = "0" + out }
+    return sign + out
+}
+
+// (year, month, day) packed as year * 10000 + month * 100 + day,
+// from days since 1970-01-01 (civil-from-days, Howard Hinnant).
+pulse dtx_civil_from_days(days: int) -> int {
+    atom z = days + 719468
+    atom era = dtx_floor_div(z, 146097)
+    atom doe = z - era * 146097
+    atom yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    shadow y = yoe + era * 400
+    atom doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    atom mp = (5 * doy + 2) / 153
+    atom d = doy - (153 * mp + 2) / 5 + 1
+    shadow m = mp + 3
+    if mp >= 10 { m = mp - 9 }
+    if m <= 2 { y += 1 }
+    return y * 10000 + m * 100 + d
+}
+
+pulse dtx_days_from_civil(y0: int, m: int, d: int) -> int {
+    shadow y = y0
+    if m <= 2 { y -= 1 }
+    atom era = dtx_floor_div(y, 400)
+    atom yoe = y - era * 400
+    shadow mp = m - 3
+    if m <= 2 { mp = m + 9 }
+    atom doy = (153 * mp + 2) / 5 + d - 1
+    atom doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+pulse dtx_make(epoch_ms: int) -> DateTime {
+    atom days = dtx_floor_div(epoch_ms, 86400000)
+    atom tod = epoch_ms - days * 86400000
+    atom ymd = dtx_civil_from_days(days)
+    return spawn DateTime {
+        year: ymd / 10000, month: (ymd / 100) % 100, day: ymd % 100,
+        hour: tod / 3600000, minute: (tod / 60000) % 60,
+        second: (tod / 1000) % 60, millisecond: tod % 1000,
+        epoch_ms: epoch_ms
+    }
+}
+
+pulse dtx_digits(s: str, a: int, b: int) -> bool {
+    shadow i = a
+    while i < b {
+        atom c = cast(s.byte_at(i), int)
+        if c < 48 || c > 57 { return false }
+        i += 1
+    }
+    return true
+}
+
+pulse dtx_uint(s: str, a: int, b: int) -> int {
+    shadow v = 0
+    shadow i = a
+    while i < b {
+        v = v * 10 + (cast(s.byte_at(i), int) - 48)
+        i += 1
+    }
+    return v
+}
+
+// ============================================================ construction
+
+// The current UTC instant, from the os clock primitive.
+pulse datetime_now_utc() -> DateTime {
+    return dtx_make(os_time_ms())
+}
+
+pulse datetime_from_epoch_ms(epoch_ms: int) -> DateTime {
+    return dtx_make(epoch_ms)
+}
+
+pulse datetime_from_epoch_seconds(epoch_seconds: int) -> DateTime {
+    return dtx_make(epoch_seconds * 1000)
+}
+
+pulse datetime_is_leap_year(year: int) -> bool {
+    if year % 400 == 0 { return true }
+    if year % 100 == 0 { return false }
+    return year % 4 == 0
+}
+
+// Days in the given month, or 0 for a month outside 1..12.
+pulse datetime_days_in_month(year: int, month: int) -> int {
+    if month < 1 || month > 12 { return 0 }
+    if month == 2 {
+        if datetime_is_leap_year(year) { return 29 }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    return 31
+}
+
+// A validated UTC instant. Err names the first invalid field.
+pulse datetime_new(year: int, month: int, day: int, hour: int,
+                   minute: int, second: int, millisecond: int) -> Result<DateTime, str> {
+    if year < 0 || year > 9999 {
+        return Result.Err(f"datetime_new: year {year} outside 0..9999")
+    }
+    if month < 1 || month > 12 {
+        return Result.Err(f"datetime_new: month {month} outside 1..12")
+    }
+    if day < 1 || day > datetime_days_in_month(year, month) {
+        return Result.Err(f"datetime_new: day {day} does not exist in {year}-{month}")
+    }
+    if hour < 0 || hour > 23 {
+        return Result.Err(f"datetime_new: hour {hour} outside 0..23")
+    }
+    if minute < 0 || minute > 59 {
+        return Result.Err(f"datetime_new: minute {minute} outside 0..59")
+    }
+    if second < 0 || second > 59 {
+        return Result.Err(f"datetime_new: second {second} outside 0..59 (no leap seconds)")
+    }
+    if millisecond < 0 || millisecond > 999 {
+        return Result.Err(f"datetime_new: millisecond {millisecond} outside 0..999")
+    }
+    atom days = dtx_days_from_civil(year, month, day)
+    atom ms = days * 86400000 + hour * 3600000 + minute * 60000 +
+              second * 1000 + millisecond
+    return Result.Ok(dtx_make(ms))
+}
+
+// Midnight UTC on a validated date.
+pulse datetime_date(year: int, month: int, day: int) -> Result<DateTime, str> {
+    return datetime_new(year, month, day, 0, 0, 0, 0)
+}
+
+// Parse ISO 8601: "YYYY-MM-DD", optionally followed by 'T' or ' '
+// and "HH:MM" or "HH:MM:SS", an optional fractional part ".fff"
+// (1-3 digits, milliseconds), and an optional zone: 'Z' or a fixed
+// offset "+HH:MM" / "-HH:MM" / "+HHMM" / "+HH". No zone means UTC.
+// The result is always the UTC instant. Anything else is Err.
+pulse datetime_parse_iso8601(s: str) -> Result<DateTime, str> {
+    atom n = s.len()
+    if n < 10 || !dtx_digits(s, 0, 4) || s.byte_at(4) != 45u8 ||
+       !dtx_digits(s, 5, 7) || s.byte_at(7) != 45u8 || !dtx_digits(s, 8, 10) {
+        return Result.Err(f"datetime_parse_iso8601: invalid date in '{s}'")
+    }
+    atom year = dtx_uint(s, 0, 4)
+    atom month = dtx_uint(s, 5, 7)
+    atom day = dtx_uint(s, 8, 10)
+    shadow hour = 0
+    shadow minute = 0
+    shadow second = 0
+    shadow millisecond = 0
+    shadow offset_minutes = 0
+    shadow i = 10
+    if i < n {
+        atom sep = cast(s.byte_at(i), int)
+        if sep != 84 && sep != 32 {
+            return Result.Err(f"datetime_parse_iso8601: expected 'T' in '{s}'")
+        }
+        i += 1
+        if i + 5 > n || !dtx_digits(s, i, i + 2) || s.byte_at(i + 2) != 58u8 ||
+           !dtx_digits(s, i + 3, i + 5) {
+            return Result.Err(f"datetime_parse_iso8601: invalid time in '{s}'")
+        }
+        hour = dtx_uint(s, i, i + 2)
+        minute = dtx_uint(s, i + 3, i + 5)
+        i += 5
+        if i < n && s.byte_at(i) == 58u8 {
+            if i + 3 > n || !dtx_digits(s, i + 1, i + 3) {
+                return Result.Err(f"datetime_parse_iso8601: invalid seconds in '{s}'")
+            }
+            second = dtx_uint(s, i + 1, i + 3)
+            i += 3
+            if i < n && s.byte_at(i) == 46u8 {
+                shadow j = i + 1
+                while j < n && cast(s.byte_at(j), int) >= 48 &&
+                      cast(s.byte_at(j), int) <= 57 { j += 1 }
+                atom frac_len = j - (i + 1)
+                if frac_len < 1 || frac_len > 3 {
+                    return Result.Err(f"datetime_parse_iso8601: fraction must be 1-3 digits in '{s}'")
+                }
+                millisecond = dtx_uint(s, i + 1, j)
+                if frac_len == 1 { millisecond = millisecond * 100 }
+                if frac_len == 2 { millisecond = millisecond * 10 }
+                i = j
+            }
+        }
+    }
+    if i < n {
+        atom z = cast(s.byte_at(i), int)
+        if z == 90 {
+            i += 1
+        } elif z == 43 || z == 45 {
+            shadow sign = 1
+            if z == 45 { sign = 0 - 1 }
+            i += 1
+            if i + 2 > n || !dtx_digits(s, i, i + 2) {
+                return Result.Err(f"datetime_parse_iso8601: invalid offset in '{s}'")
+            }
+            atom oh = dtx_uint(s, i, i + 2)
+            i += 2
+            shadow om = 0
+            if i < n && s.byte_at(i) == 58u8 {
+                if i + 3 > n || !dtx_digits(s, i + 1, i + 3) {
+                    return Result.Err(f"datetime_parse_iso8601: invalid offset in '{s}'")
+                }
+                om = dtx_uint(s, i + 1, i + 3)
+                i += 3
+            } elif i + 2 <= n && dtx_digits(s, i, i + 2) {
+                om = dtx_uint(s, i, i + 2)
+                i += 2
+            }
+            if oh > 23 || om > 59 {
+                return Result.Err(f"datetime_parse_iso8601: offset out of range in '{s}'")
+            }
+            offset_minutes = sign * (oh * 60 + om)
+        } else {
+            return Result.Err(f"datetime_parse_iso8601: unexpected trailing characters in '{s}'")
+        }
+    }
+    if i != n {
+        return Result.Err(f"datetime_parse_iso8601: unexpected trailing characters in '{s}'")
+    }
+    atom base = datetime_new(year, month, day, hour, minute, second, millisecond)
+    probe base {
+        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Ok(dt) -> {
+            return Result.Ok(dtx_make(dt.epoch_ms - offset_minutes * 60000))
+        }
+    }
+    return Result.Err("datetime_parse_iso8601: unreachable")
+}
+
+// ============================================================ formatting
+
+// "YYYY-MM-DDTHH:MM:SS.mmmZ" (UTC, milliseconds always shown so
+// the text round-trips exactly through datetime_parse_iso8601).
+pulse datetime_format_iso8601(dt: DateTime) -> str {
+    return f"{dtx_pad(dt.year, 4)}-{dtx_pad(dt.month, 2)}-{dtx_pad(dt.day, 2)}T{dtx_pad(dt.hour, 2)}:{dtx_pad(dt.minute, 2)}:{dtx_pad(dt.second, 2)}.{dtx_pad(dt.millisecond, 3)}Z"
+}
+
+// The same instant rendered at a fixed UTC offset, e.g.
+// datetime_format_offset(dt, 360) -> "2024-04-05T18:34:56.789+06:00".
+pulse datetime_format_offset(dt: DateTime, offset_minutes: int) -> Result<str, str> {
+    if offset_minutes < -1439 || offset_minutes > 1439 {
+        return Result.Err(f"datetime_format_offset: offset {offset_minutes} minutes outside -1439..1439")
+    }
+    atom local = dtx_make(dt.epoch_ms + offset_minutes * 60000)
+    shadow sign = "+"
+    shadow total = offset_minutes
+    if total < 0 { sign = "-" total = 0 - total }
+    atom oh = total / 60
+    atom om = total % 60
+    return Result.Ok(f"{dtx_pad(local.year, 4)}-{dtx_pad(local.month, 2)}-{dtx_pad(local.day, 2)}T{dtx_pad(local.hour, 2)}:{dtx_pad(local.minute, 2)}:{dtx_pad(local.second, 2)}.{dtx_pad(local.millisecond, 3)}{sign}{dtx_pad(oh, 2)}:{dtx_pad(om, 2)}")
+}
+
+pulse dtx_weekday_name(w: int) -> str {
+    if w == 0 { return "Sunday" }
+    if w == 1 { return "Monday" }
+    if w == 2 { return "Tuesday" }
+    if w == 3 { return "Wednesday" }
+    if w == 4 { return "Thursday" }
+    if w == 5 { return "Friday" }
+    return "Saturday"
+}
+
+pulse dtx_month_name(m: int) -> str {
+    if m == 1 { return "January" }
+    if m == 2 { return "February" }
+    if m == 3 { return "March" }
+    if m == 4 { return "April" }
+    if m == 5 { return "May" }
+    if m == 6 { return "June" }
+    if m == 7 { return "July" }
+    if m == 8 { return "August" }
+    if m == 9 { return "September" }
+    if m == 10 { return "October" }
+    if m == 11 { return "November" }
+    return "December"
+}
+
+// strftime-style formatting (UTC fields). Supported tokens:
+// %Y %m %d %H %M %S %f (milliseconds, 3 digits) %j (day of year,
+// 3 digits) %A %a (weekday name/abbrev) %B %b (month name/abbrev)
+// %p (AM/PM) %I (12-hour) %% (a literal %). An unknown token or a
+// trailing '%' is Err naming the token -- never passed through
+// silently, so a typo cannot hide in output.
+pulse datetime_format(dt: DateTime, pattern: str) -> Result<str, str> {
+    shadow out = ""
+    shadow i = 0
+    atom n = pattern.len()
+    while i < n {
+        atom b = cast(pattern.byte_at(i), int)
+        if b != 37 {
+            out = out + str_slice(pattern, i, i + 1)
+            i += 1
+        } else {
+            if i + 1 >= n {
+                return Result.Err("datetime_format: trailing '%' in pattern")
+            }
+            atom t = cast(pattern.byte_at(i + 1), int)
+            if t == 37 { out = out + "%" }
+            elif t == 89 { out = out + dtx_pad(dt.year, 4) }
+            elif t == 109 { out = out + dtx_pad(dt.month, 2) }
+            elif t == 100 { out = out + dtx_pad(dt.day, 2) }
+            elif t == 72 { out = out + dtx_pad(dt.hour, 2) }
+            elif t == 77 { out = out + dtx_pad(dt.minute, 2) }
+            elif t == 83 { out = out + dtx_pad(dt.second, 2) }
+            elif t == 102 { out = out + dtx_pad(dt.millisecond, 3) }
+            elif t == 106 { out = out + dtx_pad(datetime_day_of_year(dt), 3) }
+            elif t == 65 { out = out + dtx_weekday_name(datetime_weekday(dt)) }
+            elif t == 97 { out = out + str_slice(dtx_weekday_name(datetime_weekday(dt)), 0, 3) }
+            elif t == 66 { out = out + dtx_month_name(dt.month) }
+            elif t == 98 { out = out + str_slice(dtx_month_name(dt.month), 0, 3) }
+            elif t == 112 {
+                if dt.hour < 12 { out = out + "AM" } else { out = out + "PM" }
+            } elif t == 73 {
+                shadow h12 = dt.hour % 12
+                if h12 == 0 { h12 = 12 }
+                out = out + dtx_pad(h12, 2)
+            } else {
+                return Result.Err(f"datetime_format: unknown token '%{str_slice(pattern, i + 1, i + 2)}'")
+            }
+            i += 2
+        }
+    }
+    return Result.Ok(out)
+}
+
+// ============================================================ queries & arithmetic
+
+// Day of the week: 0 = Sunday .. 6 = Saturday (UTC).
+pulse datetime_weekday(dt: DateTime) -> int {
+    atom days = dtx_floor_div(dt.epoch_ms, 86400000)
+    shadow w = (days + 4) % 7
+    if w < 0 { w += 7 }
+    return w
+}
+
+pulse datetime_weekday_name(dt: DateTime) -> str {
+    return dtx_weekday_name(datetime_weekday(dt))
+}
+
+pulse datetime_month_name(dt: DateTime) -> str {
+    return dtx_month_name(dt.month)
+}
+
+// 1-based day within the year (1..366).
+pulse datetime_day_of_year(dt: DateTime) -> int {
+    atom start = dtx_days_from_civil(dt.year, 1, 1)
+    atom here = dtx_days_from_civil(dt.year, dt.month, dt.day)
+    return here - start + 1
+}
+
+pulse datetime_add(dt: DateTime, d: Duration) -> DateTime {
+    return dtx_make(dt.epoch_ms + d.millis)
+}
+
+pulse datetime_add_ms(dt: DateTime, ms: int) -> DateTime {
+    return dtx_make(dt.epoch_ms + ms)
+}
+
+pulse datetime_add_seconds(dt: DateTime, seconds: int) -> DateTime {
+    return dtx_make(dt.epoch_ms + seconds * 1000)
+}
+
+pulse datetime_add_days(dt: DateTime, days: int) -> DateTime {
+    return dtx_make(dt.epoch_ms + days * 86400000)
+}
+
+// a - b as a Duration (negative when a is before b).
+pulse datetime_diff(a: DateTime, b: DateTime) -> Duration {
+    return spawn Duration { millis: a.epoch_ms - b.epoch_ms }
+}
+
+// -1 / 0 / 1 as a is before / equal to / after b.
+pulse datetime_compare(a: DateTime, b: DateTime) -> int {
+    if a.epoch_ms < b.epoch_ms { return 0 - 1 }
+    if a.epoch_ms > b.epoch_ms { return 1 }
+    return 0
+}
+
+// ============================================================ durations
+
+pulse duration_ms(ms: int) -> Duration {
+    return spawn Duration { millis: ms }
+}
+
+pulse duration_seconds(seconds: int) -> Duration {
+    return spawn Duration { millis: seconds * 1000 }
+}
+
+pulse duration_minutes(minutes: int) -> Duration {
+    return spawn Duration { millis: minutes * 60000 }
+}
+
+pulse duration_hours(hours: int) -> Duration {
+    return spawn Duration { millis: hours * 3600000 }
+}
+
+pulse duration_days(days: int) -> Duration {
+    return spawn Duration { millis: days * 86400000 }
+}
+
+pulse duration_add(a: Duration, b: Duration) -> Duration {
+    return spawn Duration { millis: a.millis + b.millis }
+}
+
+pulse duration_sub(a: Duration, b: Duration) -> Duration {
+    return spawn Duration { millis: a.millis - b.millis }
+}
+
+pulse duration_negate(a: Duration) -> Duration {
+    return spawn Duration { millis: 0 - a.millis }
+}
+
+// Whole units, truncated toward zero (so -90s is -1 minute).
+pulse duration_total_seconds(d: Duration) -> int { return d.millis / 1000 }
+pulse duration_total_minutes(d: Duration) -> int { return d.millis / 60000 }
+pulse duration_total_hours(d: Duration) -> int { return d.millis / 3600000 }
+pulse duration_total_days(d: Duration) -> int { return d.millis / 86400000 }
+
+// "1d 2h 3m 4s" style: every nonzero unit from days down to
+// seconds, plus milliseconds when there is a sub-second part or
+// the duration is under a second. Zero is "0ms"; negatives get a
+// leading '-'. Stable, log-friendly output.
+pulse duration_format(d: Duration) -> str {
+    if d.millis == 0 { return "0ms" }
+    shadow sign = ""
+    shadow total = d.millis
+    if total < 0 { sign = "-" total = 0 - total }
+    atom days = total / 86400000
+    atom hours = (total % 86400000) / 3600000
+    atom minutes = (total % 3600000) / 60000
+    atom seconds = (total % 60000) / 1000
+    atom millis = total % 1000
+    shadow out = sign
+    shadow first = true
+    if days > 0 { out = out + f"{days}d" first = false }
+    if hours > 0 {
+        if !first { out = out + " " }
+        out = out + f"{hours}h" first = false
+    }
+    if minutes > 0 {
+        if !first { out = out + " " }
+        out = out + f"{minutes}m" first = false
+    }
+    if seconds > 0 {
+        if !first { out = out + " " }
+        out = out + f"{seconds}s" first = false
+    }
+    if millis > 0 || first {
+        if !first { out = out + " " }
+        out = out + f"{millis}ms"
+    }
+    return out
+}

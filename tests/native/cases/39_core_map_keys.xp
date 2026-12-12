@@ -1,0 +1,34 @@
+// Native stdlib surface: option_ok_or (a parameter named `err`
+// must not collide with lowering placeholders), the `?`
+// operator payload, result_and_then with a str error type, and
+// Map keys()/map_map_values (str keys are retained into the map).
+~link "core"
+~link "collections"
+~link "string"
+pulse parse(s: str) -> Result<int, str> {
+    if s == "7" { return Result.Ok(7) }
+    return Result.Err("not a number")
+}
+pulse doubled(s: str) -> Result<int, str> {
+    atom n = parse(s)?
+    return Result.Ok(n * 2)
+}
+pulse main() {
+    beam result_unwrap_or(doubled("7"), 0)
+    beam result_unwrap_or(doubled("x"), -1)
+    atom some: Option<int> = Option.Some(97)
+    atom none: Option<int> = Option.None
+    beam result_unwrap_or(option_ok_or(some, "missing"), 0)
+    beam result_unwrap_or(option_ok_or(none, "missing"), 0 - 1)
+    atom ok: Result<int, str> = Result.Ok(10)
+    atom chained: Result<int, str> = result_and_then(ok, |x: int| -> Result<int, str> { return Result.Ok(x * 3) })
+    beam result_unwrap_or(chained, 0)
+    shadow m: Map<str, int> = spawn Map<str, int> { }
+    m.set("a", 1) m.set("b", 2)
+    atom keys = m.keys()
+    beam keys.len()
+    atom doubled_map: Map<str, int> = map_map_values(m, |x| x * 2)
+    beam doubled_map.get("a")
+    beam doubled_map.get("b")
+    beam m.get("a")
+}

@@ -1,0 +1,22 @@
+~link "regex"
+pulse main() {
+    probe regex_compile("(\\w+)@(\\w+)\\.com") {
+        diverge Result.Ok(re) -> {
+            probe regex_find(re, "mail a@b.com ok") {
+                diverge Option.Some(m) -> beam m.text + " " + m.groups.get(0) + " " + m.groups.get(1)
+                diverge Option.None -> beam "none"
+            }
+            beam regex_replace_all(re, "a@b.com c@d.com", "$2/$1")
+        }
+        diverge Result.Err(e) -> beam "ERR " + e
+    }
+    probe regex_compile("[0-9]{2,4}?") {
+        diverge Result.Ok(re) -> {
+            atom ms = regex_find_all(re, "x12345y67")
+            shadow out = ""
+            for i in 0..ms.len() { out = out + "[" + ms.get(i).text + "]" }
+            beam out
+        }
+        diverge Result.Err(e) -> beam "ERR " + e
+    }
+}

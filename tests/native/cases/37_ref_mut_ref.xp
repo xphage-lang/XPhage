@@ -1,0 +1,31 @@
+// ref/mut_ref parameters alias the caller's storage on every
+// type: scalar, str, Vec and forge mutation reaches the caller,
+// and a ref parameter forwarded to another pulse still aliases.
+forge Counter { n: int }
+pulse inc_int(x: mut_ref int) { x = x + 1 }
+pulse inc_float(x: mut_ref float) { x = x + 0.5 }
+pulse shout(s: mut_ref str) { s = s + "!" }
+pulse push_nine(v: mut_ref Vec<int>) { v.push(9) }
+pulse bump(c: mut_ref Counter) { c.n = c.n + 10 }
+pulse bump_twice(c: mut_ref Counter) { bump(c) bump(c) }
+pulse read_n(c: ref Counter) -> int { return c.n }
+pulse main() {
+    shadow n = 5
+    inc_int(n)
+    beam n
+    shadow f = 1.25
+    inc_float(f)
+    beam f
+    shadow s = "hi"
+    shout(s)
+    beam s
+    shadow v: Vec<int> = spawn Vec<int> { }
+    v.push(1)
+    push_nine(v)
+    beam v.len()
+    beam v.get(1)
+    atom c: Counter = spawn Counter { n: 1 }
+    bump_twice(c)
+    beam read_n(c)
+    beam c.n
+}

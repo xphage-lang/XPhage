@@ -3572,7 +3572,15 @@ std::string xil_fn_cpp_type(const std::string& fn_type) {
     std::string out = "std::function<" + xil_cpp_type_from_string(r) + "(";
     for (size_t i = 0; i < ps.size(); i++) {
         if (i) out += ", ";
-        out += xil_cpp_type_from_string(ps[i]);
+        // Borrow qualifiers are part of the closure ABI: a
+        // `pulse(mut_ref int) -> void` value must bind to the
+        // caller's storage, exactly like a named pulse parameter.
+        if (ps[i].compare(0, 8, "mut_ref ") == 0)
+            out += xil_cpp_type_from_string(ps[i].substr(8)) + "&";
+        else if (ps[i].compare(0, 4, "ref ") == 0)
+            out += "const " + xil_cpp_type_from_string(ps[i].substr(4)) + "&";
+        else
+            out += xil_cpp_type_from_string(ps[i]);
     }
     return out + ")>";
 }
@@ -3622,6 +3630,13 @@ std::string xil_cpp_type_from_string(const std::string& e) {
 // name) to a C++ type string. Prefer the concrete type_name whenever
 // it's populated (IRType::Struct is otherwise lossy — see log §8).
 std::string xil_cpp_type(IRType t, const std::string& type_name) {
+    // Borrow qualifiers win over the bare IRType: `mut_ref int`
+    // arrives as I64 + type_name and must become `long long&`,
+    // not `long long` (which silently copied).
+    if (type_name.compare(0, 8, "mut_ref ") == 0)
+        return xil_cpp_type_from_string(type_name.substr(8)) + "&";
+    if (type_name.compare(0, 4, "ref ") == 0)
+        return "const " + xil_cpp_type_from_string(type_name.substr(4)) + "&";
     switch (t) {
         case IRType::Void:   return "void";
         case IRType::I64:    return "long long";
@@ -3646,9 +3661,9 @@ std::string xil_cpp_type(IRType t, const std::string& type_name) {
             // output as a bare `ref` identifier (which did not compile): `ref` is a
             // const reference, `mut_ref` a mutable reference, `own` a plain value.
             if (type_name.compare(0, 4, "ref ") == 0)
-                return "const " + xil_cpp_type(t, type_name.substr(4)) + "&";
+                return "const " + xil_cpp_type_from_string(type_name.substr(4)) + "&";
             if (type_name.compare(0, 8, "mut_ref ") == 0)
-                return xil_cpp_type(t, type_name.substr(8)) + "&";
+                return xil_cpp_type_from_string(type_name.substr(8)) + "&";
             if (type_name.compare(0, 4, "own ") == 0)
                 return xil_cpp_type(t, type_name.substr(4));
             if (type_name.compare(0, 5, "*mut ") == 0)
@@ -3812,6 +3827,11 @@ struct FunctionRegistry {
     // name -> which parameter positions are `pulse() -> int` task
     // closures (boxed with _xp_task_box at the call site).
     std::unordered_map<std::string, std::vector<bool>> extern_closure_params;
+    // name -> per-parameter borrow kind: 0 value, 1 ref, 2 mut_ref.
+    // A ref/mut_ref argument that is a field access must bind to
+    // the real field, not the GEP scratch register holding a copy
+    // of it (mutations through the copy were silently lost).
+    std::unordered_map<std::string, std::vector<int>> ref_params;
 };
 
 // A register's inferred C++ type, discovered during the
@@ -4445,6 +4465,21 @@ private:
                 const IRParam* field2 = find_field(obj_struct2, ins.extra);
                 if (!field2) return;
                 std::string ct2 = xil_cpp_type(field2->type, field2->type_name);
+                // A field of a `ref` parameter is const in C++:
+                // &p.field has type const Field*. Declaring the
+                // register Field* made every read-only collection
+                // method through a ref forge field (p.v.get(i))
+                // fail C++ compilation. Mutating methods there are
+                // XP3003 in sema, so the const pointer is only ever
+                // read through.
+                std::string base_name = strip_pct(ins.operands[0]);
+                for (auto& prm : fn_.params) {
+                    if (prm.name == base_name &&
+                        prm.type_name.compare(0, 4, "ref ") == 0) {
+                        ct2 = "const " + ct2;
+                        break;
+                    }
+                }
                 if (!ct2.empty()) set_reg_type(ins.dest, ct2 + "*", field2->type_name);
                 return;
             }
@@ -4693,6 +4728,48 @@ private:
         return v;
     }
 
+    // The real lvalue expression for an operand produced by GEP
+    // (a field access), recursing through nested field accesses:
+    // a.b.v, not the scratch register that read a copy of it.
+    // Returns "" when the operand is not a field access.
+    std::string lvalue_expr(const std::string& v, int depth = 0) {
+        if (depth > 32 || !is_percent_ref(v)) return "";
+        auto it = gep_lvalue_.find(strip_pct(v));
+        if (it == gep_lvalue_.end()) return "";
+        std::string obj = it->second.first;
+        std::string field = it->second.second;
+        std::string obj_expr = lvalue_expr(obj, depth + 1);
+        bool obj_is_ptr = false;
+        if (obj_expr.empty()) {
+            obj_expr = ref(obj);
+            std::string obj_name = strip_pct(obj);
+            auto rit = reg_types_.find(obj_name);
+            if (rit != reg_types_.end() && !rit->second.cpp_type.empty() &&
+                rit->second.cpp_type.back() == '*')
+                obj_is_ptr = true;
+            else if (is_param(obj_name)) {
+                for (auto& prm : fn_.params)
+                    if (prm.name == obj_name && prm.type == IRType::Ptr)
+                        obj_is_ptr = true;
+            }
+        }
+        bool numeric = !field.empty() &&
+            std::all_of(field.begin(), field.end(),
+                        [](unsigned char c){ return std::isdigit(c); });
+        if (numeric) return "std::get<" + field + ">(" + obj_expr + ")";
+        return obj_expr + (obj_is_ptr ? "->" : ".") + xil_cpp_name(field);
+    }
+
+    // Argument rendering for a ref/mut_ref parameter: bind to the
+    // real field when the argument is a field access.
+    std::string ref_arg(const std::string& v, bool borrowed) {
+        if (borrowed) {
+            std::string lv = lvalue_expr(v);
+            if (!lv.empty()) return lv;
+        }
+        return ref(v);
+    }
+
     void emit_instr(const IRInstr& ins, std::ostringstream& s) {
         auto d = [&]() -> std::string { return cpp_reg(strip_pct(ins.dest)); };
         // True if ins.dest actually got a hoisted declaration in
@@ -4770,7 +4847,8 @@ private:
 
             case IROpcode::AddrOf: {
                 if (ins.operands.empty()) return;
-                s << "    " << d() << " = &" << ref(ins.operands[0]) << ";\n";
+                s << "    " << d() << " = &" << ref_arg(ins.operands[0], true)
+                  << ";\n";
                 return;
             }
 
@@ -5013,9 +5091,12 @@ private:
                             args << ".c_str()";
                     }
                 } else {
+                    auto rp_it = funcs_.ref_params.find(callee);
                     for (size_t i = 0; i < ins.operands.size(); i++) {
                         if (i) args << ", ";
-                        args << ref(ins.operands[i]);
+                        bool borrowed = rp_it != funcs_.ref_params.end() &&
+                            i < rp_it->second.size() && rp_it->second[i] != 0;
+                        args << ref_arg(ins.operands[i], borrowed);
                     }
                 }
                 std::string call_expr;
@@ -5466,8 +5547,16 @@ private:
                 expr << ")](";
                 for (size_t i = 0; i < ps.size(); i++) {
                     if (i) expr << ", ";
-                    expr << xil_cpp_type_from_string(ps[i])
-                         << " _xp_a" << i;
+                    // Borrowed closure parameters stay references
+                    // through the wrapper lambda, or the lifted
+                    // body would mutate the wrapper's copy.
+                    if (ps[i].compare(0, 8, "mut_ref ") == 0)
+                        expr << xil_cpp_type_from_string(ps[i].substr(8)) << "&";
+                    else if (ps[i].compare(0, 4, "ref ") == 0)
+                        expr << "const " << xil_cpp_type_from_string(ps[i].substr(4)) << "&";
+                    else
+                        expr << xil_cpp_type_from_string(ps[i]);
+                    expr << " _xp_a" << i;
                 }
                 expr << ") -> " << xil_cpp_type_from_string(r) << " { ";
                 if (r != "void") expr << "return ";
@@ -5497,7 +5586,10 @@ private:
                 expr << "_xp_f(";
                 for (size_t i = 1; i < ins.operands.size(); i++) {
                     if (i > 1) expr << ", ";
-                    expr << ref(ins.operands[i]);
+                    bool borrowed = i - 1 < ps.size() &&
+                        (ps[i - 1].compare(0, 4, "ref ") == 0 ||
+                         ps[i - 1].compare(0, 8, "mut_ref ") == 0);
+                    expr << ref_arg(ins.operands[i], borrowed);
                 }
                 expr << "); }()";
                 if (r != "void" && dest_declared())
@@ -5562,6 +5654,15 @@ FunctionRegistry build_function_registry(const IRModule& mod) {
         reg.rets[fn.name] = {fn.ret_type, fn.ret_type_name};
         reg.is_signature_only[fn.name] = fn.is_signature_only;
         reg.is_extern[fn.name] = fn.is_extern;
+        {
+            std::vector<int> rp;
+            for (auto& prm : fn.params) {
+                if (prm.type_name.compare(0, 8, "mut_ref ") == 0) rp.push_back(2);
+                else if (prm.type_name.compare(0, 4, "ref ") == 0) rp.push_back(1);
+                else rp.push_back(0);
+            }
+            reg.ref_params[fn.name] = std::move(rp);
+        }
         if (fn.is_extern) {
             std::vector<bool> str_params;
             for (auto& p : fn.params) str_params.push_back(p.type == IRType::String);

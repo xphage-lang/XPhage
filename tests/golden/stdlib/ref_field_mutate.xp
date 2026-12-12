@@ -1,0 +1,9 @@
+forge P { v: Vec<int> }
+pulse bad(p: ref P) { p.v.push(9) }
+pulse main() {
+    shadow v: Vec<int> = spawn Vec<int> { }
+    v.push(1)
+    shadow p = spawn P { v: v }
+    bad(p)
+    beam p.v.len()
+}

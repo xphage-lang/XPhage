@@ -2,8 +2,8 @@
 
 Status: v0.1.2. Everything described as working in this manual is
 covered by the golden test suite (`tests/golden/`, currently
-288 transpiler / 289 LLVM / 288 XIL checks, all passing, plus the
-31-check xil-native harness in `tests/native/`) or by
+311 transpiler / 312 LLVM / 311 XIL checks, all passing, plus the
+43-check xil-native harness in `tests/native/`) or by
 `library/README.md`'s measured module status. Features that are not
 implemented are marked **roadmap** and are not usable today.
 
@@ -31,7 +31,7 @@ make xprt                           # runtime archive
 # Choose a backend explicitly
 ./build/llvm/xphage --backend=llvm hello.xp
 ./build/llvm/xphage --backend=xil hello.xp
-./build/std/xphage --backend=xil-native hello.xp   # x86_64 Linux only
+./build/std/xphage --backend=xil-native hello.xp   # x86_64/AArch64 Linux
 
 # Explain a diagnostic code
 ./build/std/xphage --explain XP3001
@@ -287,8 +287,7 @@ closure, but never touches the outer binding — so there are no
 dangling references. Higher-order helpers (`map`/`filter`-style)
 are ordinary XPhage pulses taking a `pulse(...)` parameter.
 Golden-tested in `tests/golden/closures/` on the transpiler, XIL
-and LLVM backends; scalar-capture closures also run on
-xil-native.
+and LLVM backends; closures also run on xil-native.
 
 ### cast / sizeof
 
@@ -354,8 +353,8 @@ int (`task_atomic`, `task_atomic_add` returns the new value,
 the unlock cannot be forgotten), and `task_map_int`. Misuse
 (double-join, self-join, send-after-close, recursive lock,
 use-after-free) panics by name. Identical on transpiler, XIL and
-LLVM; xil-native covers the scalar surface (`task_recv_or`
-instead of the `Option`-returning `task_recv`). This is threads,
+LLVM and xil-native (including the `Option`-returning
+`task_recv`). This is threads,
 not async/await: blocking calls block their task, there is no
 event loop, futures, cancellation or async I/O, a panic in any
 task exits the process (101), and unjoined tasks die
@@ -390,7 +389,7 @@ this manual until tests prove them.
 
 Imported with `~link "<name>"` — the only form; there are no path-style
 imports (`~link io/file` does not exist). Module names: `core`, `string`,
-`math`, `io`, `os`, `collections`, `json`, `net`, `crypt`, `task`, `gfx`, `ai`, `solver`.
+`math`, `io`, `os`, `collections`, `json`, `net`, `crypt`, `task`, `gfx`, `csv`, `regex`, `datetime`, `ai`, `solver`.
 Full, measured status: `library/README.md`.
 
 | Module | `~link` | Status / key exports |
@@ -398,7 +397,10 @@ Full, measured status: `library/README.md`.
 | Core | `"core"` | `Option`, `Result`, `Ordering`/`cmp_*`, `Default`/`Clone`/`Display`/`Debug`, checked numeric helpers, `fmt_*` |
 | IO | `"io"` | `io_read`, `io_write`, `io_exists`, path helpers, `input`, `println`; fallible calls return `Result<_, IoError>` |
 | Math | `"math"` | libm via `extern "C"` (`sqrt`, `pow`, `sin`, …), min/max/clamp, gcd/lcm, `Vec<float>` statistics returning `Option`, explicit-state `Rng` |
-| String | `"string"` | `str_trim/upper/lower/split/join/replace`, `str_parse_*` returning `Result` (ASCII only; no regex) |
+| String | `"string"` | `str_trim/upper/lower/split/join/replace`, `str_parse_*` returning `Result` (ASCII only) |
+| Regex | `"regex"` | Thompson NFA (Pike VM) in XPhage: `regex_compile`/`regex_find`/`regex_find_all`/`regex_replace_all`/`regex_split`, captures, classes incl. POSIX, flags `i`/`m`/`s`; linear-time matching, no backreferences/lookahead (compile errors by name) |
+| DateTime | `"datetime"` | UTC `DateTime`/`Duration` in XPhage over the `os` clock: ISO 8601 parse/format with fixed offsets, strftime-style `datetime_format`, weekday/day-of-year, arithmetic; no timezone database |
+| CSV | `"csv"` | RFC 4180 `csv_parse`/`csv_stringify` + header records, `Result<_, str>` |
 | JSON | `"json"` | `json_parse` -> `Result<Json, JsonError>` (position + message), `json_stringify` / `json_stringify_pretty` (sorted keys), constructors/builders, `Option` accessors, `json_equal`; numbers are `float` with the documented 6-significant-digit rule |
 | Collections | `"collections"` | Typed generic helpers over builtin `Vec`/`Map`/`Set`: `map_get` (returns `Option`), `set_union/intersect/diff`, `vec_sorted/dedup`, `freq_of`, `group_pairs` |
 | OS | `"os"` | `os_platform`, `os_env_get/set`, process/cwd, UTC time, program arguments (`os_argc`/`os_arg`/`os_args`; index 0 is the program name). No signals yet |
@@ -432,7 +434,7 @@ xphage --emit=ast <file>       Dump AST
 xphage --emit=llvm <file>      Emit LLVM IR (LLVM build only)
 xphage --backend=llvm <file>   Compile + run via the LLVM backend
 xphage --backend=xil  <file>   Compile + run via the XIL backend
-xphage --backend=xil-native <file>  XIL native (x86_64 ELF, no LLVM/C++)
+xphage --backend=xil-native <file>  XIL native (x86_64/AArch64 ELF, no LLVM/C++)
 xphage --explain XP3001        Long-form diagnostic explanation
 xphage --explain               List explainable diagnostic codes
 xphage --libs                  List stdlib modules

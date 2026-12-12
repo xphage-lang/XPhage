@@ -1,0 +1,28 @@
+// flux is module-level mutable state: int/str/u64 globals with
+// initialisers, mutated from pulses and from main.
+flux counter: int = 0
+flux label: str = "start"
+flux state: u64 = 88172645463325252u64
+pulse bump() -> int {
+    counter = counter + 1
+    return counter
+}
+pulse next_u64() -> u64 {
+    shadow x = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    return x
+}
+pulse main() {
+    beam label
+    label = "running"
+    beam label
+    bump()
+    bump()
+    beam bump()
+    beam counter
+    beam next_u64()
+    beam next_u64()
+}

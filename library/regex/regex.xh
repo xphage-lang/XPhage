@@ -1,0 +1,1015 @@
+// regex -- regular expressions, written in XPhage
+//
+//     ~link "regex"
+//
+// A Thompson NFA engine (Pike VM simulation) implemented in
+// ordinary XPhage over the `str` primitives, so the same source
+// runs on every backend -- transpiler, XIL, LLVM and xil-native.
+// No native code, no POSIX regex dependency (which would not exist
+// on Windows), no declared-only pulses.
+//
+// Why an NFA and not backtracking: matching time is linear in the
+// text length for a fixed pattern. There is no catastrophic
+// backtracking -- a pattern like (a+)+$ against a long run of 'a's
+// followed by 'b' finishes immediately instead of hanging. The
+// price of that guarantee is the usual one: no backreferences and
+// no lookahead/lookbehind, which are rejected at compile time by
+// name rather than silently mis-matched.
+//
+// Syntax
+//   literals          any byte except the metacharacters below
+//   .                 any byte except '\n' (any byte with flag s)
+//   ^  $              start/end of text ($ also matches just
+//                     before a final '\n'; with flag m, at line
+//                     boundaries)
+//   [abc] [a-z] [^a-z]  character classes, ranges, negation;
+//                     escapes and POSIX classes [:alpha:] etc.
+//                     work inside; ']' first is a literal ']',
+//                     '-' first/last is a literal '-'
+//   \d \w \s          ASCII digit / word [A-Za-z0-9_] / whitespace
+//   \D \W \S          their complements
+//   \n \r \t \f \v \0  control characters; \xHH hex byte;
+//                     \<punctuation> the literal punctuation byte
+//   ( ... )           capturing group (numbered from 1)
+//   (?: ... )         non-capturing group
+//   a|b               alternation (left branch preferred)
+//   a* a+ a?          greedy repetition; append '?' for lazy
+//   a{m} a{m,} a{m,n} bounded repetition (m, n <= 1000), lazy too
+// Flags (regex_compile_flags): i = ASCII case-insensitive,
+// m = multiline anchors, s = dot matches newline. Unknown flags
+// are a compile error.
+//
+// Semantics
+//   * Leftmost-first, like PCRE/Python: the earliest start wins;
+//     at that start, alternation and greedy/lazy order decide.
+//   * Byte-oriented: indices are byte offsets (the same indexing
+//     as str.len()/byte_at). UTF-8 text matches byte-wise -- a
+//     literal multi-byte character in the pattern matches its
+//     bytes in the text; '.' and classes see single bytes, and
+//     \d/\w/\s and case folding are ASCII-only.
+//   * A group that did not participate has text "" and
+//     start/end -1 in RegexMatch. A repeated group keeps its last
+//     iteration, as in Python.
+//   * Compile errors are Result Err with the byte position in the
+//     pattern. Matching never panics on text content.
+
+~link "core"
+~link "string"
+
+forge Regex {
+    pattern: str
+    ops: Vec<int>
+    arg1: Vec<int>
+    arg2: Vec<int>
+    class_ranges: Vec<int>
+    class_start: Vec<int>
+    class_len: Vec<int>
+    class_neg: Vec<int>
+    group_count: int
+    flags: int
+}
+
+forge RegexMatch {
+    text: str
+    start: int
+    end: int
+    groups: Vec<str>
+    group_starts: Vec<int>
+    group_ends: Vec<int>
+}
+
+// Instruction opcodes.
+atom RGX_OP_CHAR: int = 0
+atom RGX_OP_ANY: int = 1
+atom RGX_OP_CLASS: int = 2
+atom RGX_OP_SPLIT: int = 3
+atom RGX_OP_JMP: int = 4
+atom RGX_OP_SAVE: int = 5
+atom RGX_OP_BOL: int = 6
+atom RGX_OP_EOL: int = 7
+atom RGX_OP_MATCH: int = 8
+
+// AST node kinds.
+atom RGX_N_EMPTY: int = 0
+atom RGX_N_CHAR: int = 1
+atom RGX_N_ANY: int = 2
+atom RGX_N_CLASS: int = 3
+atom RGX_N_BOL: int = 4
+atom RGX_N_EOL: int = 5
+atom RGX_N_CONCAT: int = 6
+atom RGX_N_ALT: int = 7
+atom RGX_N_STAR: int = 8
+atom RGX_N_PLUS: int = 9
+atom RGX_N_QUEST: int = 10
+atom RGX_N_REPEAT: int = 11
+atom RGX_N_GROUP: int = 12
+
+forge RgxParser {
+    pattern: str
+    pos: int
+    groups: int
+    error: str
+    kind: Vec<int>
+    left: Vec<int>
+    right: Vec<int>
+    a: Vec<int>
+    b: Vec<int>
+    c: Vec<int>
+    class_ranges: Vec<int>
+    class_start: Vec<int>
+    class_len: Vec<int>
+    class_neg: Vec<int>
+}
+
+pulse rgx_node(p: mut_ref RgxParser, kind: int, left: int, right: int,
+               a: int, b: int, c: int) -> int {
+    p.kind.push(kind) p.left.push(left) p.right.push(right)
+    p.a.push(a) p.b.push(b) p.c.push(c)
+    return p.kind.len() - 1
+}
+
+pulse rgx_fail(p: mut_ref RgxParser, msg: str) -> int {
+    if p.error == "" {
+        p.error = f"regex: {msg} at pattern byte {p.pos}"
+    }
+    return 0 - 1
+}
+
+pulse rgx_peek(p: ref RgxParser) -> int {
+    if p.pos >= p.pattern.len() { return 0 - 1 }
+    return cast(p.pattern.byte_at(p.pos), int)
+}
+
+pulse rgx_peek_at(p: ref RgxParser, off: int) -> int {
+    if p.pos + off >= p.pattern.len() { return 0 - 1 }
+    return cast(p.pattern.byte_at(p.pos + off), int)
+}
+
+pulse rgx_is_digit(b: int) -> bool { return b >= 48 && b <= 57 }
+pulse rgx_is_alpha(b: int) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+// Range-set helpers: a class is a run of (lo, hi) byte pairs in
+// class_ranges, located by class_start/class_len. Integers, not a
+// packed str, so byte 0 is an ordinary range endpoint.
+pulse rgx_add_range(ranges: mut_ref Vec<int>, lo: int, hi: int) {
+    ranges.push(lo) ranges.push(hi)
+}
+
+// The range set for \d \w \s, appended to `ranges`.
+pulse rgx_escape_class_ranges(ranges: mut_ref Vec<int>, kind: int) {
+    if kind == 100 {
+        rgx_add_range(ranges, 48, 57)
+    } elif kind == 119 {
+        rgx_add_range(ranges, 48, 57)
+        rgx_add_range(ranges, 65, 90)
+        rgx_add_range(ranges, 95, 95)
+        rgx_add_range(ranges, 97, 122)
+    } else {
+        rgx_add_range(ranges, 9, 13)
+        rgx_add_range(ranges, 32, 32)
+    }
+}
+
+// `start` is where this class's pairs begin in p.class_ranges.
+pulse rgx_make_class(p: mut_ref RgxParser, start: int, neg: int) -> int {
+    p.class_start.push(start)
+    p.class_len.push(p.class_ranges.len() - start)
+    p.class_neg.push(neg)
+    return rgx_node(p, RGX_N_CLASS, 0 - 1, 0 - 1, p.class_start.len() - 1, 0, 0)
+}
+
+// Parse an escape after the backslash (p.pos is just past it).
+// Returns the byte value, -2 when class ranges were appended to
+// p.class_ranges (\d and friends), or -1 on error.
+pulse rgx_escape(p: mut_ref RgxParser) -> int {
+    atom b = rgx_peek(p)
+    if b < 0 { return rgx_fail(p, "trailing backslash") }
+    p.pos += 1
+    if b == 100 || b == 119 || b == 115 {
+        rgx_escape_class_ranges(p.class_ranges, b)
+        return 0 - 2
+    }
+    if b == 68 || b == 87 || b == 83 {
+        // Complement of \d \w \s as explicit ranges.
+        if b == 68 {
+            rgx_add_range(p.class_ranges, 0, 47)
+            rgx_add_range(p.class_ranges, 58, 255)
+        } elif b == 87 {
+            rgx_add_range(p.class_ranges, 0, 47)
+            rgx_add_range(p.class_ranges, 58, 64)
+            rgx_add_range(p.class_ranges, 91, 94)
+            rgx_add_range(p.class_ranges, 96, 96)
+            rgx_add_range(p.class_ranges, 123, 255)
+        } else {
+            rgx_add_range(p.class_ranges, 0, 8)
+            rgx_add_range(p.class_ranges, 14, 31)
+            rgx_add_range(p.class_ranges, 33, 255)
+        }
+        return 0 - 2
+    }
+    if b == 110 { return 10 }
+    if b == 114 { return 13 }
+    if b == 116 { return 9 }
+    if b == 102 { return 12 }
+    if b == 118 { return 11 }
+    if b == 48 { return 0 }
+    if b == 120 {
+        shadow v = 0
+        shadow k = 0
+        while k < 2 {
+            atom h = rgx_peek(p)
+            shadow d = 0 - 1
+            if h >= 48 && h <= 57 { d = h - 48 }
+            if h >= 65 && h <= 70 { d = h - 55 }
+            if h >= 97 && h <= 102 { d = h - 87 }
+            if d < 0 { return rgx_fail(p, "\\x needs two hex digits") }
+            v = v * 16 + d
+            p.pos += 1
+            k += 1
+        }
+        return v
+    }
+    if b >= 49 && b <= 57 {
+        return rgx_fail(p, "backreferences are not supported (NFA engine)")
+    }
+    if rgx_is_alpha(b) {
+        return rgx_fail(p, f"unknown escape '\\{str_slice(p.pattern, p.pos - 1, p.pos)}'")
+    }
+    return b
+}
+
+// POSIX class [:alpha:] etc. p.pos is at the inner '['.
+// Returns true when recognised (ranges appended), false when this
+// is not a POSIX class, and sets p.error for an unknown name.
+pulse rgx_posix_class(p: mut_ref RgxParser) -> bool {
+    if rgx_peek_at(p, 1) != 58 { return false }
+    shadow i = p.pos + 2
+    shadow name = ""
+    while i < p.pattern.len() {
+        atom b = cast(p.pattern.byte_at(i), int)
+        if b == 58 { break }
+        if !rgx_is_alpha(b) { return false }
+        name = name + str_slice(p.pattern, i, i + 1)
+        i += 1
+    }
+    if i + 1 >= p.pattern.len() || cast(p.pattern.byte_at(i + 1), int) != 93 {
+        return false
+    }
+    shadow known = true
+    if name == "alpha" {
+        rgx_add_range(p.class_ranges, 65, 90) rgx_add_range(p.class_ranges, 97, 122)
+    } elif name == "digit" {
+        rgx_add_range(p.class_ranges, 48, 57)
+    } elif name == "alnum" {
+        rgx_add_range(p.class_ranges, 48, 57) rgx_add_range(p.class_ranges, 65, 90)
+        rgx_add_range(p.class_ranges, 97, 122)
+    } elif name == "space" {
+        rgx_add_range(p.class_ranges, 9, 13) rgx_add_range(p.class_ranges, 32, 32)
+    } elif name == "upper" {
+        rgx_add_range(p.class_ranges, 65, 90)
+    } elif name == "lower" {
+        rgx_add_range(p.class_ranges, 97, 122)
+    } elif name == "xdigit" {
+        rgx_add_range(p.class_ranges, 48, 57) rgx_add_range(p.class_ranges, 65, 70)
+        rgx_add_range(p.class_ranges, 97, 102)
+    } elif name == "punct" {
+        rgx_add_range(p.class_ranges, 33, 47) rgx_add_range(p.class_ranges, 58, 64)
+        rgx_add_range(p.class_ranges, 91, 96) rgx_add_range(p.class_ranges, 123, 126)
+    } elif name == "word" {
+        rgx_escape_class_ranges(p.class_ranges, 119)
+    } elif name == "blank" {
+        rgx_add_range(p.class_ranges, 9, 9) rgx_add_range(p.class_ranges, 32, 32)
+    } elif name == "cntrl" {
+        rgx_add_range(p.class_ranges, 0, 31) rgx_add_range(p.class_ranges, 127, 127)
+    } elif name == "print" {
+        rgx_add_range(p.class_ranges, 32, 126)
+    } elif name == "graph" {
+        rgx_add_range(p.class_ranges, 33, 126)
+    } elif name == "ascii" {
+        rgx_add_range(p.class_ranges, 0, 127)
+    } else {
+        known = false
+    }
+    if !known {
+        rgx_fail(p, f"unknown POSIX class '[:{name}:]'")
+        return true
+    }
+    p.pos = i + 2
+    return true
+}
+
+// Parse "[...]" (p.pos at '[') into a class node.
+pulse rgx_parse_class(p: mut_ref RgxParser) -> int {
+    p.pos += 1
+    shadow neg = 0
+    if rgx_peek(p) == 94 { neg = 1 p.pos += 1 }
+    atom start = p.class_ranges.len()
+    shadow first = true
+    while true {
+        atom b = rgx_peek(p)
+        if b < 0 { return rgx_fail(p, "unterminated character class") }
+        if b == 93 && !first {
+            p.pos += 1
+            break
+        }
+        first = false
+        if b == 91 && rgx_posix_class(p) {
+            if p.error != "" { return 0 - 1 }
+        } else {
+            shadow lo = 0
+            if b == 92 {
+                p.pos += 1
+                lo = rgx_escape(p)
+                if lo == 0 - 1 { return 0 - 1 }
+            } else {
+                lo = b
+                p.pos += 1
+            }
+            if lo >= 0 {
+                if rgx_peek(p) == 45 && rgx_peek_at(p, 1) != 93 &&
+                   rgx_peek_at(p, 1) >= 0 {
+                    p.pos += 1
+                    shadow hi = 0
+                    if rgx_peek(p) == 92 {
+                        p.pos += 1
+                        hi = rgx_escape(p)
+                        if hi < 0 {
+                            if p.error == "" {
+                                rgx_fail(p, "bad character range end")
+                            }
+                            return 0 - 1
+                        }
+                    } else {
+                        hi = rgx_peek(p)
+                        p.pos += 1
+                    }
+                    if hi < lo {
+                        return rgx_fail(p, "character range is reversed")
+                    }
+                    rgx_add_range(p.class_ranges, lo, hi)
+                } else {
+                    rgx_add_range(p.class_ranges, lo, lo)
+                }
+            }
+        }
+    }
+    return rgx_make_class(p, start, neg)
+}
+
+pulse rgx_parse_atom(p: mut_ref RgxParser) -> int {
+    atom b = rgx_peek(p)
+    if b < 0 { return rgx_fail(p, "unexpected end of pattern") }
+    if b == 40 {
+        p.pos += 1
+        shadow group = 0
+        if rgx_peek(p) == 63 {
+            if rgx_peek_at(p, 1) == 58 {
+                p.pos += 2
+            } else {
+                return rgx_fail(p, "lookahead and other (?...) constructs are not supported (NFA engine)")
+            }
+        } else {
+            p.groups += 1
+            group = p.groups
+        }
+        atom inner = rgx_parse_alt(p)
+        if inner < 0 { return 0 - 1 }
+        if rgx_peek(p) != 41 {
+            return rgx_fail(p, "missing closing ')'")
+        }
+        p.pos += 1
+        return rgx_node(p, RGX_N_GROUP, inner, 0 - 1, group, 0, 0)
+    }
+    if b == 91 { return rgx_parse_class(p) }
+    if b == 46 {
+        p.pos += 1
+        return rgx_node(p, RGX_N_ANY, 0 - 1, 0 - 1, 0, 0, 0)
+    }
+    if b == 94 {
+        p.pos += 1
+        return rgx_node(p, RGX_N_BOL, 0 - 1, 0 - 1, 0, 0, 0)
+    }
+    if b == 36 {
+        p.pos += 1
+        return rgx_node(p, RGX_N_EOL, 0 - 1, 0 - 1, 0, 0, 0)
+    }
+    if b == 92 {
+        p.pos += 1
+        atom start = p.class_ranges.len()
+        atom v = rgx_escape(p)
+        if v == 0 - 1 { return 0 - 1 }
+        if v == 0 - 2 { return rgx_make_class(p, start, 0) }
+        return rgx_node(p, RGX_N_CHAR, 0 - 1, 0 - 1, v, 0, 0)
+    }
+    if b == 42 || b == 43 || b == 63 {
+        return rgx_fail(p, "quantifier has nothing to repeat")
+    }
+    p.pos += 1
+    return rgx_node(p, RGX_N_CHAR, 0 - 1, 0 - 1, b, 0, 0)
+}
+
+// If a {m} / {m,} / {m,n} quantifier starts at p.pos, consume it
+// and return min * 100000 + (max + 1) (max -1 = unbounded).
+// Return -1 when '{' does not start a quantifier (it is a literal),
+// -2 on a malformed quantifier (error set).
+pulse rgx_parse_brace(p: mut_ref RgxParser) -> int {
+    shadow i = p.pos + 1
+    shadow min = 0
+    shadow digits = 0
+    while i < p.pattern.len() && rgx_is_digit(cast(p.pattern.byte_at(i), int)) {
+        min = min * 10 + (cast(p.pattern.byte_at(i), int) - 48)
+        if min > 100000 { return rgx_fail(p, "repeat count too large (max 1000)") - 1 }
+        i += 1
+        digits += 1
+    }
+    if digits == 0 { return 0 - 1 }
+    shadow max = min
+    if i < p.pattern.len() && cast(p.pattern.byte_at(i), int) == 44 {
+        i += 1
+        shadow mdigits = 0
+        shadow mval = 0
+        while i < p.pattern.len() && rgx_is_digit(cast(p.pattern.byte_at(i), int)) {
+            mval = mval * 10 + (cast(p.pattern.byte_at(i), int) - 48)
+            if mval > 100000 { return rgx_fail(p, "repeat count too large (max 1000)") - 1 }
+            i += 1
+            mdigits += 1
+        }
+        if mdigits == 0 { max = 0 - 1 } else { max = mval }
+    }
+    if i >= p.pattern.len() || cast(p.pattern.byte_at(i), int) != 125 {
+        return rgx_fail(p, "malformed {m,n} quantifier") - 1
+    }
+    if min > 1000 || max > 1000 {
+        return rgx_fail(p, "repeat count too large (max 1000)") - 1
+    }
+    if max >= 0 && max < min {
+        return rgx_fail(p, "repeat range is reversed") - 1
+    }
+    p.pos = i + 1
+    return min * 100000 + (max + 1)
+}
+
+pulse rgx_parse_repeat(p: mut_ref RgxParser) -> int {
+    atom node = rgx_parse_atom(p)
+    if node < 0 { return 0 - 1 }
+    atom b = rgx_peek(p)
+    shadow kind = 0 - 1
+    shadow min = 0
+    shadow max = 0
+    if b == 42 { kind = RGX_N_STAR p.pos += 1 }
+    elif b == 43 { kind = RGX_N_PLUS p.pos += 1 }
+    elif b == 63 { kind = RGX_N_QUEST p.pos += 1 }
+    elif b == 123 {
+        atom packed = rgx_parse_brace(p)
+        if packed == 0 - 2 { return 0 - 1 }
+        if packed >= 0 {
+            kind = RGX_N_REPEAT
+            min = packed / 100000
+            max = (packed % 100000) - 1
+        }
+    }
+    if kind < 0 { return node }
+    shadow greedy = 1
+    if rgx_peek(p) == 63 { greedy = 0 p.pos += 1 }
+    atom next_b = rgx_peek(p)
+    if next_b == 42 || next_b == 43 || next_b == 63 {
+        return rgx_fail(p, "multiple quantifiers on one atom")
+    }
+    if kind == RGX_N_REPEAT {
+        return rgx_node(p, kind, node, 0 - 1, min, max, greedy)
+    }
+    return rgx_node(p, kind, node, 0 - 1, greedy, 0, 0)
+}
+
+pulse rgx_parse_concat(p: mut_ref RgxParser) -> int {
+    shadow node = rgx_node(p, RGX_N_EMPTY, 0 - 1, 0 - 1, 0, 0, 0)
+    shadow have = false
+    while true {
+        atom b = rgx_peek(p)
+        if b < 0 || b == 124 || b == 41 { break }
+        atom piece = rgx_parse_repeat(p)
+        if piece < 0 { return 0 - 1 }
+        if have {
+            node = rgx_node(p, RGX_N_CONCAT, node, piece, 0, 0, 0)
+        } else {
+            node = piece
+            have = true
+        }
+    }
+    return node
+}
+
+pulse rgx_parse_alt(p: mut_ref RgxParser) -> int {
+    shadow node = rgx_parse_concat(p)
+    if node < 0 { return 0 - 1 }
+    while rgx_peek(p) == 124 {
+        p.pos += 1
+        atom rhs = rgx_parse_concat(p)
+        if rhs < 0 { return 0 - 1 }
+        node = rgx_node(p, RGX_N_ALT, node, rhs, 0, 0, 0)
+    }
+    return node
+}
+
+// ============================================================ compiler (AST -> NFA program)
+
+forge RgxBuilder {
+    ops: Vec<int>
+    arg1: Vec<int>
+    arg2: Vec<int>
+    error: str
+}
+
+pulse rgx_emit(bd: mut_ref RgxBuilder, op: int, a1: int, a2: int) -> int {
+    if bd.ops.len() >= 100000 && bd.error == "" {
+        bd.error = "regex: compiled pattern too large (repeat expansion over 100000 instructions)"
+    }
+    bd.ops.push(op) bd.arg1.push(a1) bd.arg2.push(a2)
+    return bd.ops.len() - 1
+}
+
+pulse rgx_emit_optional(p: ref RgxParser, bd: mut_ref RgxBuilder,
+                        child: int, remaining: int, greedy: int) {
+    if remaining <= 0 { return }
+    atom split = rgx_emit(bd, RGX_OP_SPLIT, 0, 0)
+    if greedy == 1 {
+        bd.arg1.set(split, bd.ops.len())
+        rgx_emit_node(p, bd, child)
+        rgx_emit_optional(p, bd, child, remaining - 1, greedy)
+        bd.arg2.set(split, bd.ops.len())
+    } else {
+        bd.arg2.set(split, bd.ops.len())
+        rgx_emit_node(p, bd, child)
+        rgx_emit_optional(p, bd, child, remaining - 1, greedy)
+        bd.arg1.set(split, bd.ops.len())
+    }
+}
+
+pulse rgx_emit_node(p: ref RgxParser, bd: mut_ref RgxBuilder, node: int) {
+    atom kind = p.kind.get(node)
+    atom left = p.left.get(node)
+    if kind == RGX_N_EMPTY {
+        return
+    } elif kind == RGX_N_CHAR {
+        rgx_emit(bd, RGX_OP_CHAR, p.a.get(node), 0)
+    } elif kind == RGX_N_ANY {
+        rgx_emit(bd, RGX_OP_ANY, 0, 0)
+    } elif kind == RGX_N_CLASS {
+        rgx_emit(bd, RGX_OP_CLASS, p.a.get(node), 0)
+    } elif kind == RGX_N_BOL {
+        rgx_emit(bd, RGX_OP_BOL, 0, 0)
+    } elif kind == RGX_N_EOL {
+        rgx_emit(bd, RGX_OP_EOL, 0, 0)
+    } elif kind == RGX_N_CONCAT {
+        rgx_emit_node(p, bd, left)
+        rgx_emit_node(p, bd, p.right.get(node))
+    } elif kind == RGX_N_ALT {
+        atom split = rgx_emit(bd, RGX_OP_SPLIT, 0, 0)
+        bd.arg1.set(split, bd.ops.len())
+        rgx_emit_node(p, bd, left)
+        atom jmp = rgx_emit(bd, RGX_OP_JMP, 0, 0)
+        bd.arg2.set(split, bd.ops.len())
+        rgx_emit_node(p, bd, p.right.get(node))
+        bd.arg1.set(jmp, bd.ops.len())
+    } elif kind == RGX_N_GROUP {
+        atom group = p.a.get(node)
+        if group > 0 { rgx_emit(bd, RGX_OP_SAVE, group * 2, 0) }
+        rgx_emit_node(p, bd, left)
+        if group > 0 { rgx_emit(bd, RGX_OP_SAVE, group * 2 + 1, 0) }
+    } elif kind == RGX_N_STAR {
+        atom split = rgx_emit(bd, RGX_OP_SPLIT, 0, 0)
+        if p.a.get(node) == 1 {
+            bd.arg1.set(split, bd.ops.len())
+            rgx_emit_node(p, bd, left)
+            rgx_emit(bd, RGX_OP_JMP, split, 0)
+            bd.arg2.set(split, bd.ops.len())
+        } else {
+            bd.arg2.set(split, bd.ops.len())
+            rgx_emit_node(p, bd, left)
+            rgx_emit(bd, RGX_OP_JMP, split, 0)
+            bd.arg1.set(split, bd.ops.len())
+        }
+    } elif kind == RGX_N_PLUS {
+        atom body = bd.ops.len()
+        rgx_emit_node(p, bd, left)
+        atom split = rgx_emit(bd, RGX_OP_SPLIT, 0, 0)
+        if p.a.get(node) == 1 {
+            bd.arg1.set(split, body)
+            bd.arg2.set(split, bd.ops.len())
+        } else {
+            bd.arg1.set(split, bd.ops.len())
+            bd.arg2.set(split, body)
+        }
+    } elif kind == RGX_N_QUEST {
+        rgx_emit_optional(p, bd, left, 1, p.a.get(node))
+    } elif kind == RGX_N_REPEAT {
+        atom min = p.a.get(node)
+        atom max = p.b.get(node)
+        atom greedy = p.c.get(node)
+        shadow i = 0
+        while i < min {
+            rgx_emit_node(p, bd, left)
+            i += 1
+        }
+        if max < 0 {
+            // Unbounded tail is a star of the child.
+            atom split = rgx_emit(bd, RGX_OP_SPLIT, 0, 0)
+            if greedy == 1 {
+                bd.arg1.set(split, bd.ops.len())
+                rgx_emit_node(p, bd, left)
+                rgx_emit(bd, RGX_OP_JMP, split, 0)
+                bd.arg2.set(split, bd.ops.len())
+            } else {
+                bd.arg2.set(split, bd.ops.len())
+                rgx_emit_node(p, bd, left)
+                rgx_emit(bd, RGX_OP_JMP, split, 0)
+                bd.arg1.set(split, bd.ops.len())
+            }
+        } else {
+            rgx_emit_optional(p, bd, left, max - min, greedy)
+        }
+    }
+}
+
+// Compile with flags: any of "i" (ASCII case-insensitive),
+// "m" (multiline ^ $), "s" (. matches newline). Err names the
+// problem and the pattern byte position.
+pulse regex_compile_flags(pattern: str, flags: str) -> Result<Regex, str> {
+    shadow flag_bits = 0
+    for i in 0..flags.len() {
+        atom f = cast(flags.byte_at(i), int)
+        if f == 105 { flag_bits = flag_bits | 1 }
+        elif f == 109 { flag_bits = flag_bits | 2 }
+        elif f == 115 { flag_bits = flag_bits | 4 }
+        else {
+            return Result.Err(f"regex: unknown flag '{str_slice(flags, i, i + 1)}' (supported: i, m, s)")
+        }
+    }
+    shadow empty_ints: Vec<int> = spawn Vec<int> { }
+    shadow p = spawn RgxParser {
+        pattern: pattern, pos: 0, groups: 0, error: "",
+        kind: empty_ints, left: empty_ints, right: empty_ints,
+        a: empty_ints, b: empty_ints, c: empty_ints,
+        class_ranges: empty_ints, class_start: empty_ints,
+        class_len: empty_ints, class_neg: empty_ints
+    }
+    atom root = rgx_parse_alt(p)
+    if root < 0 || p.error != "" {
+        if p.error != "" { return Result.Err(p.error) }
+        return Result.Err("regex: invalid pattern")
+    }
+    if p.pos != pattern.len() {
+        return Result.Err(f"regex: unexpected '{str_slice(pattern, p.pos, p.pos + 1)}' at pattern byte {p.pos}")
+    }
+    shadow bd = spawn RgxBuilder {
+        ops: empty_ints, arg1: empty_ints, arg2: empty_ints, error: ""
+    }
+    rgx_emit(bd, RGX_OP_SAVE, 0, 0)
+    rgx_emit_node(p, bd, root)
+    rgx_emit(bd, RGX_OP_SAVE, 1, 0)
+    rgx_emit(bd, RGX_OP_MATCH, 0, 0)
+    if bd.error != "" { return Result.Err(bd.error) }
+    return Result.Ok(spawn Regex {
+        pattern: pattern, ops: bd.ops, arg1: bd.arg1, arg2: bd.arg2,
+        class_ranges: p.class_ranges, class_start: p.class_start,
+        class_len: p.class_len, class_neg: p.class_neg,
+        group_count: p.groups, flags: flag_bits
+    })
+}
+
+pulse regex_compile(pattern: str) -> Result<Regex, str> {
+    return regex_compile_flags(pattern, "")
+}
+
+// ============================================================ Pike VM
+
+forge RgxThreads {
+    pcs: Vec<int>
+    caps: Vec<Vec<int>>
+}
+
+pulse rgx_fold(b: int) -> int {
+    if b >= 65 && b <= 90 { return b + 32 }
+    if b >= 97 && b <= 122 { return b - 32 }
+    return b
+}
+
+pulse rgx_class_matches(re: ref Regex, class_idx: int, byte: int) -> bool {
+    atom start = re.class_start.get(class_idx)
+    atom count = re.class_len.get(class_idx)
+    shadow inside = false
+    shadow i = 0
+    while i < count {
+        atom lo = re.class_ranges.get(start + i)
+        atom hi = re.class_ranges.get(start + i + 1)
+        if byte >= lo && byte <= hi { inside = true }
+        if (re.flags & 1) != 0 {
+            atom folded = rgx_fold(byte)
+            if folded >= lo && folded <= hi { inside = true }
+        }
+        i += 2
+    }
+    if re.class_neg.get(class_idx) == 1 { return !inside }
+    return inside
+}
+
+pulse rgx_op_matches(re: ref Regex, pc: int, byte: int) -> bool {
+    atom op = re.ops.get(pc)
+    if op == RGX_OP_CHAR {
+        atom want = re.arg1.get(pc)
+        if byte == want { return true }
+        if (re.flags & 1) != 0 && rgx_fold(byte) == want { return true }
+        return false
+    }
+    if op == RGX_OP_ANY {
+        if (re.flags & 4) != 0 { return true }
+        return byte != 10
+    }
+    if op == RGX_OP_CLASS {
+        return rgx_class_matches(re, re.arg1.get(pc), byte)
+    }
+    return false
+}
+
+pulse rgx_at_bol(re: ref Regex, text: str, pos: int) -> bool {
+    if pos == 0 { return true }
+    if (re.flags & 2) != 0 && cast(text.byte_at(pos - 1), int) == 10 {
+        return true
+    }
+    return false
+}
+
+pulse rgx_at_eol(re: ref Regex, text: str, pos: int) -> bool {
+    atom n = text.len()
+    if pos == n { return true }
+    if cast(text.byte_at(pos), int) == 10 {
+        if (re.flags & 2) != 0 { return true }
+        if pos == n - 1 { return true }
+    }
+    return false
+}
+
+// Epsilon closure: add pc (and everything reachable without
+// consuming input) to the thread list in priority order. The
+// visited stamp keeps one thread per pc per position -- the
+// highest-priority one; a lower-priority thread at the same pc
+// has identical futures, so dropping it cannot change whether a
+// match exists, only which captures a worse match would report.
+pulse rgx_add_thread(re: ref Regex, text: str, pos: int, pc: int,
+                     caps: Vec<int>, list: mut_ref RgxThreads,
+                     visited: mut_ref Vec<int>, gen: int) {
+    if visited.get(pc) == gen { return }
+    visited.set(pc, gen)
+    atom op = re.ops.get(pc)
+    if op == RGX_OP_JMP {
+        rgx_add_thread(re, text, pos, re.arg1.get(pc), caps, list, visited, gen)
+    } elif op == RGX_OP_SPLIT {
+        rgx_add_thread(re, text, pos, re.arg1.get(pc), caps, list, visited, gen)
+        rgx_add_thread(re, text, pos, re.arg2.get(pc), caps, list, visited, gen)
+    } elif op == RGX_OP_SAVE {
+        shadow next_caps = caps
+        next_caps.set(re.arg1.get(pc), pos)
+        rgx_add_thread(re, text, pos, pc + 1, next_caps, list, visited, gen)
+    } elif op == RGX_OP_BOL {
+        if rgx_at_bol(re, text, pos) {
+            rgx_add_thread(re, text, pos, pc + 1, caps, list, visited, gen)
+        }
+    } elif op == RGX_OP_EOL {
+        if rgx_at_eol(re, text, pos) {
+            rgx_add_thread(re, text, pos, pc + 1, caps, list, visited, gen)
+        }
+    } else {
+        list.pcs.push(pc)
+        list.caps.push(caps)
+    }
+}
+
+// Search from start_pos. Returns capture slots (2 per group plus
+// group 0), or an empty Vec for no match. full_only anchors the
+// match to start_pos..text.len() exactly.
+pulse rgx_search(re: ref Regex, text: str, start_pos: int, full_only: bool) -> Vec<int> {
+    shadow none: Vec<int> = spawn Vec<int> { }
+    if start_pos < 0 || start_pos > text.len() { return none }
+    shadow visited: Vec<int> = spawn Vec<int> { }
+    for i in 0..re.ops.len() { visited.push(0) }
+    shadow empty_caps: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    shadow clist = spawn RgxThreads { pcs: none, caps: empty_caps }
+    shadow nlist = spawn RgxThreads { pcs: none, caps: empty_caps }
+    shadow matched: Vec<int> = spawn Vec<int> { }
+    shadow gen = 1
+    shadow clist_gen = gen
+    gen += 1
+    shadow pos = start_pos
+    while pos <= text.len() {
+        if matched.len() == 0 && (!full_only || pos == start_pos) {
+            shadow caps: Vec<int> = spawn Vec<int> { }
+            for i in 0..(re.group_count + 1) * 2 { caps.push(0 - 1) }
+            rgx_add_thread(re, text, pos, 0, caps, clist, visited, clist_gen)
+        }
+        if clist.pcs.len() == 0 && matched.len() > 0 { break }
+        if clist.pcs.len() == 0 && full_only { break }
+        atom nlist_gen = gen
+        gen += 1
+        shadow t = 0
+        while t < clist.pcs.len() {
+            atom pc = clist.pcs.get(t)
+            atom op = re.ops.get(pc)
+            if op == RGX_OP_MATCH {
+                if !full_only || pos == text.len() {
+                    matched = clist.caps.get(t)
+                    break
+                }
+            } elif pos < text.len() &&
+                   rgx_op_matches(re, pc, cast(text.byte_at(pos), int)) {
+                rgx_add_thread(re, text, pos + 1, pc + 1,
+                               clist.caps.get(t), nlist, visited, nlist_gen)
+            }
+            t += 1
+        }
+        clist = nlist
+        clist_gen = nlist_gen
+        shadow fresh_pcs: Vec<int> = spawn Vec<int> { }
+        shadow fresh_caps: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+        nlist = spawn RgxThreads { pcs: fresh_pcs, caps: fresh_caps }
+        pos += 1
+    }
+    return matched
+}
+
+pulse rgx_make_match(re: ref Regex, text: str, caps: ref Vec<int>) -> RegexMatch {
+    shadow groups: Vec<str> = spawn Vec<str> { }
+    shadow starts: Vec<int> = spawn Vec<int> { }
+    shadow ends: Vec<int> = spawn Vec<int> { }
+    shadow g = 1
+    while g <= re.group_count {
+        atom s = caps.get(g * 2)
+        atom e = caps.get(g * 2 + 1)
+        starts.push(s)
+        ends.push(e)
+        if s >= 0 && e >= s {
+            groups.push(str_slice(text, s, e))
+        } else {
+            groups.push("")
+        }
+        g += 1
+    }
+    return spawn RegexMatch {
+        text: str_slice(text, caps.get(0), caps.get(1)),
+        start: caps.get(0), end: caps.get(1),
+        groups: groups, group_starts: starts, group_ends: ends
+    }
+}
+
+// ============================================================ public matching API
+
+// The leftmost-first match in text, or None.
+pulse regex_find(re: Regex, text: str) -> Option<RegexMatch> {
+    atom caps = rgx_search(re, text, 0, false)
+    if caps.len() == 0 { return Option.None }
+    return Option.Some(rgx_make_match(re, text, caps))
+}
+
+// The leftmost-first match at or after byte offset `from`.
+pulse regex_find_from(re: Regex, text: str, from: int) -> Option<RegexMatch> {
+    atom caps = rgx_search(re, text, from, false)
+    if caps.len() == 0 { return Option.None }
+    return Option.Some(rgx_make_match(re, text, caps))
+}
+
+pulse regex_is_match(re: Regex, text: str) -> bool {
+    return rgx_search(re, text, 0, false).len() > 0
+}
+
+// True only when the pattern matches the whole text.
+pulse regex_full_match(re: Regex, text: str) -> bool {
+    return rgx_search(re, text, 0, true).len() > 0
+}
+
+// Every non-overlapping match, left to right. An empty match
+// advances the search by one byte (Python's finditer rule), so
+// "a*" on "baab" yields "", "aa", "", "".
+pulse regex_find_all(re: Regex, text: str) -> Vec<RegexMatch> {
+    shadow out: Vec<RegexMatch> = spawn Vec<RegexMatch> { }
+    shadow pos = 0
+    while pos <= text.len() {
+        atom caps = rgx_search(re, text, pos, false)
+        if caps.len() == 0 { break }
+        atom m = rgx_make_match(re, text, caps)
+        out.push(m)
+        if m.end > m.start {
+            pos = m.end
+        } else {
+            pos = m.end + 1
+        }
+    }
+    return out
+}
+
+// Capture group `index` of a match: 0 is the whole match,
+// 1..group_count the groups. None when out of range or the group
+// did not participate.
+pulse regex_group(m: RegexMatch, index: int) -> Option<str> {
+    if index == 0 { return Option.Some(m.text) }
+    if index < 1 || index > m.groups.len() { return Option.None }
+    if m.group_starts.get(index - 1) < 0 { return Option.None }
+    return Option.Some(m.groups.get(index - 1))
+}
+
+// Replace every match. In the replacement, $0 is the whole match,
+// $1..$9 a capture group ("" when it did not participate), and $$
+// a literal $. A '$' before anything else is a literal '$'.
+pulse rgx_expand_replacement(m: RegexMatch, replacement: str) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < replacement.len() {
+        atom b = cast(replacement.byte_at(i), int)
+        if b == 36 && i + 1 < replacement.len() {
+            atom next = cast(replacement.byte_at(i + 1), int)
+            if next == 36 {
+                out = out + "$"
+                i += 2
+            } elif next >= 48 && next <= 57 {
+                probe regex_group(m, next - 48) {
+                    diverge Option.Some(v) -> { out = out + v }
+                    diverge Option.None -> { }
+                }
+                i += 2
+            } else {
+                out = out + "$"
+                i += 1
+            }
+        } else {
+            out = out + str_slice(replacement, i, i + 1)
+            i += 1
+        }
+    }
+    return out
+}
+
+pulse regex_replace_all(re: Regex, text: str, replacement: str) -> str {
+    atom matches = regex_find_all(re, text)
+    shadow out = ""
+    shadow pos = 0
+    for i in 0..matches.len() {
+        atom m = matches.get(i)
+        out = out + str_slice(text, pos, m.start)
+        out = out + rgx_expand_replacement(m, replacement)
+        pos = m.end
+    }
+    out = out + str_slice_from(text, pos)
+    return out
+}
+
+// Split text at every match. Capture groups are not included in
+// the result (unlike Python's re.split); empty pieces at the ends
+// are kept, so ",a," split on "," is ["", "a", ""].
+pulse regex_split(re: Regex, text: str) -> Vec<str> {
+    atom matches = regex_find_all(re, text)
+    shadow out: Vec<str> = spawn Vec<str> { }
+    shadow last = 0
+    for i in 0..matches.len() {
+        atom m = matches.get(i)
+        out.push(str_slice(text, last, m.start))
+        last = m.end
+    }
+    out.push(str_slice_from(text, last))
+    return out
+}
+
+// Escape a literal string for use inside a pattern.
+pulse regex_escape(text: str) -> str {
+    shadow out = ""
+    for i in 0..text.len() {
+        atom b = cast(text.byte_at(i), int)
+        if b == 10 { out = out + "\\n" }
+        elif b == 13 { out = out + "\\r" }
+        elif b == 9 { out = out + "\\t" }
+        elif rgx_is_alpha(b) || rgx_is_digit(b) || b == 95 || b >= 128 || b == 32 {
+            out = out + str_slice(text, i, i + 1)
+        } else {
+            out = out + "\\" + str_slice(text, i, i + 1)
+        }
+    }
+    return out
+}
+
+// Convenience one-shots: compile + match, Err on a bad pattern.
+pulse regex_is_match_pattern(pattern: str, text: str) -> Result<bool, str> {
+    atom compiled = regex_compile(pattern)
+    probe compiled {
+        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Ok(re) -> { return Result.Ok(regex_is_match(re, text)) }
+    }
+    return Result.Err("regex: unreachable")
+}
+
+pulse regex_find_pattern(pattern: str, text: str) -> Result<Option<RegexMatch>, str> {
+    atom compiled = regex_compile(pattern)
+    probe compiled {
+        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Ok(re) -> { return Result.Ok(regex_find(re, text)) }
+    }
+    return Result.Err("regex: unreachable")
+}

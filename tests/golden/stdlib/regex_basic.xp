@@ -1,0 +1,138 @@
+pulse show(pattern: str, text: str) {
+    probe regex_compile(pattern) {
+        diverge Result.Err(e) -> beam pattern + " ERR " + e
+        diverge Result.Ok(re) -> {
+            probe regex_find(re, text) {
+                diverge Option.None -> beam pattern + " on " + text + " = none"
+                diverge Option.Some(m) -> {
+                    shadow g = ""
+                    for i in 0..m.groups.len() { g = g + " [" + m.groups.get(i) + "]" }
+                    beam pattern + " on " + text + " = " + m.text + " " + int_to_str(m.start) + ".." + int_to_str(m.end) + g
+                }
+            }
+        }
+    }
+}
+// regex module: Thompson NFA matching, captures, classes,
+// alternation/greedy/lazy priority, flags, find_all/replace/
+// split, compile errors. Expectations cross-checked against
+// Python re for the shared syntax subset.
+~link "regex"
+pulse must(pattern: str) -> Regex {
+    probe regex_compile(pattern) {
+        diverge Result.Ok(re) -> { return re }
+        diverge Result.Err(e) -> { beam "COMPILE ERR " + e }
+    }
+    probe regex_compile("x") {
+        diverge Result.Ok(re) -> { return re }
+        diverge Result.Err(e) -> { beam e }
+    }
+    return must("x")
+}
+pulse show_all(pattern: str, text: str) {
+    atom ms = regex_find_all(must(pattern), text)
+    shadow out = pattern + " / " + text + " =>"
+    for i in 0..ms.len() {
+        atom m = ms.get(i)
+        out = out + " [" + m.text + "@" + int_to_str(m.start) + "]"
+    }
+    beam out
+}
+pulse main() {
+    show_all("a*", "baab")
+    show_all("\\d+", "a12b345c")
+    show_all("", "ab")
+    show_all("x*", "ab")
+    beam "replace=" + regex_replace_all(must("(\\w+)@(\\w+)"), "a@b c@d", "$2.$1 $$ $0 $9 $x")
+    beam "replace_empty=" + regex_replace_all(must("a*"), "baab", "-")
+    atom parts = regex_split(must("\\s*,\\s*"), "a, b ,c,,d")
+    shadow sp = "split="
+    for i in 0..parts.len() { sp = sp + "[" + parts.get(i) + "]" }
+    beam sp
+    atom parts2 = regex_split(must("a*"), "baab")
+    shadow sp2 = "split2="
+    for i in 0..parts2.len() { sp2 = sp2 + "[" + parts2.get(i) + "]" }
+    beam sp2
+    beam "escape=" + regex_escape("a+b.c (d) [e] $^")
+    beam "full1=" + bool_to_str(regex_full_match(must("a|ab"), "ab"))
+    beam "full2=" + bool_to_str(regex_full_match(must("a+"), "aab"))
+    probe regex_compile_flags("hello", "i") {
+        diverge Result.Ok(re) -> beam "casei=" + bool_to_str(regex_is_match(re, "say HELLO"))
+        diverge Result.Err(e) -> beam e
+    }
+    probe regex_compile_flags("[a-f]+", "i") {
+        diverge Result.Ok(re) -> {
+            probe regex_find(re, "xxAbCdExx") {
+                diverge Option.Some(m) -> beam "caseclass=" + m.text
+                diverge Option.None -> beam "caseclass=none"
+            }
+        }
+        diverge Result.Err(e) -> beam e
+    }
+    probe regex_compile_flags("^b", "m") {
+        diverge Result.Ok(re) -> beam "multi=" + bool_to_str(regex_is_match(re, "a\nb"))
+        diverge Result.Err(e) -> beam e
+    }
+    beam "nomulti=" + bool_to_str(regex_is_match(must("^b"), "a\nb"))
+    probe regex_compile_flags("a.b", "s") {
+        diverge Result.Ok(re) -> beam "dotall=" + bool_to_str(regex_is_match(re, "a\nb"))
+        diverge Result.Err(e) -> beam e
+    }
+    beam "nodotall=" + bool_to_str(regex_is_match(must("a.b"), "a\nb"))
+    beam "dollar_nl=" + bool_to_str(regex_is_match(must("b$"), "ab\n"))
+    probe regex_find(must("(a)|(b)"), "b") {
+        diverge Option.Some(m) -> {
+            shadow s = "altgroup text=" + m.text
+            probe regex_group(m, 1) {
+                diverge Option.Some(v) -> { s = s + " g1=" + v }
+                diverge Option.None -> { s = s + " g1=none" }
+            }
+            probe regex_group(m, 2) {
+                diverge Option.Some(v) -> { s = s + " g2=" + v }
+                diverge Option.None -> { s = s + " g2=none" }
+            }
+            beam s
+        }
+        diverge Option.None -> beam "altgroup none"
+    }
+    probe regex_find(must("(ab){2,3}?"), "ababab") {
+        diverge Option.Some(m) -> beam "lazyrep=" + m.text + " g1=" + m.groups.get(0)
+        diverge Option.None -> beam "lazyrep none"
+    }
+    probe regex_find(must("[]a]+"), "]a]b") {
+        diverge Option.Some(m) -> beam "classbracket=" + m.text
+        diverge Option.None -> beam "classbracket none"
+    }
+    probe regex_find(must("[a-]+"), "a-a-b") {
+        diverge Option.Some(m) -> beam "classdash=" + m.text
+        diverge Option.None -> beam "classdash none"
+    }
+    probe regex_compile_flags("a", "x") {
+        diverge Result.Ok(re) -> beam "badflag ok"
+        diverge Result.Err(e) -> beam "badflag=" + e
+    }
+
+    show("a+", "baab")
+    show("(a+)(b*)", "aabbb")
+    show("a|ab", "ab")
+    show("(a|ab)(c|bcd)", "abcd")
+    show("[0-9]{2,4}", "x12345y")
+    show("[0-9]{2,4}?", "x12345y")
+    show("^b", "ab")
+    show("b$", "ab")
+    show("\\w+@\\w+\\.com", "mail me a@b.com ok")
+    show("(a+)+$", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaab")
+    show("a*?", "aaa")
+    show("[^a-c]+", "abcXYZabc")
+    show("(?:ab)+", "xabababy")
+    show("colou?r", "color colour")
+    show("a{3}", "aaaa")
+    show("[[:alpha:]]+", "123abc456")
+    show("\\d", "abc")
+    show("(", "x")
+    show("a**", "x")
+    show("\\1", "x")
+    show("(?=a)b", "ab")
+    show("[z-a]", "x")
+    show("a{2,1}", "x")
+}

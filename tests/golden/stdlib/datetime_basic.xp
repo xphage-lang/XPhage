@@ -1,0 +1,62 @@
+// datetime module: ISO 8601 parse/format, fixed offsets,
+// weekday/day-of-year, arithmetic, durations, strict errors.
+// Epoch values cross-checked against Python datetime (UTC).
+~link "datetime"
+pulse show(s: str) {
+    probe datetime_parse_iso8601(s) {
+        diverge Result.Ok(dt) -> beam s + " => " + datetime_format_iso8601(dt) + " epoch=" + int_to_str(dt.epoch_ms) + " " + datetime_weekday_name(dt) + " doy=" + int_to_str(datetime_day_of_year(dt))
+        diverge Result.Err(e) -> beam s + " => ERR " + e
+    }
+}
+pulse main() {
+    show("1970-01-01")
+    show("1970-01-01T00:00:00Z")
+    show("1969-12-31T23:59:59.999Z")
+    show("2024-02-29")
+    show("2023-02-29")
+    show("1900-02-29")
+    show("2000-02-29")
+    show("2024-04-05T12:34:56.789+06:00")
+    show("2024-04-05 12:34")
+    show("2024-04-05T12:34:56-0530")
+    show("2024-04-05T12:34:56.7Z")
+    show("2024-13-01")
+    show("2024-04-05T24:00:00")
+    show("2024-04-05T12:34:60")
+    show("2024-04-05T12:34:56.7890")
+    show("garbage")
+    show("2024-04-05T12:34:56+24:00")
+    atom epoch = datetime_from_epoch_ms(1712345678789)
+    beam "epoch=" + datetime_format_iso8601(epoch)
+    probe datetime_format(epoch, "%A %d %B %Y %I:%M:%S %p doy=%j ms=%f %%") {
+        diverge Result.Ok(s) -> beam "fmt=" + s
+        diverge Result.Err(e) -> beam "fmt ERR " + e
+    }
+    probe datetime_format(epoch, "%Q") {
+        diverge Result.Ok(s) -> beam "badfmt=" + s
+        diverge Result.Err(e) -> beam "badfmt ERR " + e
+    }
+    probe datetime_format_offset(epoch, 360) {
+        diverge Result.Ok(s) -> beam "offset=" + s
+        diverge Result.Err(e) -> beam "offset ERR " + e
+    }
+    probe datetime_format_offset(epoch, 0 - 300) {
+        diverge Result.Ok(s) -> beam "offset2=" + s
+        diverge Result.Err(e) -> beam "offset2 ERR " + e
+    }
+    atom later = datetime_add_days(epoch, 30)
+    beam "plus30=" + datetime_format_iso8601(later)
+    beam "diff=" + duration_format(datetime_diff(later, epoch))
+    beam "dur1=" + duration_format(duration_add(duration_days(1), duration_hours(2)))
+    beam "dur2=" + duration_format(duration_ms(0 - 90061))
+    beam "dur3=" + duration_format(duration_ms(0))
+    beam "dur4=" + duration_format(duration_ms(250))
+    beam "compare=" + int_to_str(datetime_compare(epoch, later)) + " " + int_to_str(datetime_compare(later, epoch)) + " " + int_to_str(datetime_compare(epoch, epoch))
+    beam "leap=" + bool_to_str(datetime_is_leap_year(2024)) + " " + bool_to_str(datetime_is_leap_year(1900)) + " dim=" + int_to_str(datetime_days_in_month(2024, 2)) + " " + int_to_str(datetime_days_in_month(2024, 13))
+    probe datetime_new(2024, 2, 30, 0, 0, 0, 0) {
+        diverge Result.Ok(dt) -> beam "new ok"
+        diverge Result.Err(e) -> beam "new ERR " + e
+    }
+    atom neg = datetime_from_epoch_ms(0 - 1)
+    beam "neg=" + datetime_format_iso8601(neg) + " " + datetime_weekday_name(neg)
+}

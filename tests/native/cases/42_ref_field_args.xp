@@ -1,0 +1,21 @@
+// ref/mut_ref arguments (identifier, field, closure parameter)
+// alias the caller storage on every backend.
+forge P { v: Vec<int> n: int s: str }
+pulse bump(n: mut_ref int) { n += 1 }
+pulse sets(s: mut_ref str) { s = s + "!" }
+pulse pushv(v: mut_ref Vec<int>) { v.push(9) }
+pulse main() {
+    shadow x = 41
+    bump(x)
+    shadow s = "hi"
+    sets(s)
+    shadow v: Vec<int> = spawn Vec<int> { }
+    pushv(v)
+    shadow p = spawn P { v: v, n: x, s: s }
+    bump(p.n)
+    sets(p.s)
+    pushv(p.v)
+    atom f = |n: mut_ref int| -> void { n += 10 }
+    f(x)
+    beam f"x={x} s={s} vlen={v.len()} pn={p.n} ps={p.s} pvlen={p.v.len()}"
+}

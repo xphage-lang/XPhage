@@ -55,7 +55,7 @@ R"(Usage:
   )" << prog << R"( --emit=llvm <files...>       Emit LLVM IR  [Phase 4]
   )" << prog << R"( --backend=llvm <files...>    LLVM native   [Phase 4]
   )" << prog << R"( --backend=xil  <files...>    XIL backend (IR-based C++ codegen)
-  )" << prog << R"( --backend=xil-native <files...>  XIL native (IR -> ELF, x86_64 full / AArch64 scalar subset via --target, no LLVM/C++)
+  )" << prog << R"( --backend=xil-native <files...>  XIL native (IR -> ELF, x86_64 / AArch64 via --target, no LLVM/C++)
   )" << prog << R"( --explain XP3001             Explain a diagnostic code
   )" << prog << R"( --libs                       List stdlib modules
   )" << prog << R"( --version                    Show version

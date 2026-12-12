@@ -172,7 +172,7 @@ check: $(BIN) xprt
 check-xprt:
 	bash tests/xprt/run_agg_free.sh
 
-# AArch64 native scalar subset: object emission + ELF/disassembly/
+# AArch64 native backend: object emission + ELF/disassembly/
 # link verification (execution needs qemu-aarch64 or ARM64 host).
 check-aarch64:
 	$(MAKE) --no-print-directory LLVM=0 all
