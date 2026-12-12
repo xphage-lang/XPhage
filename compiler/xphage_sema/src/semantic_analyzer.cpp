@@ -1251,6 +1251,23 @@ bool SemanticAnalyzer::check_assignable(const std::string& expected, const std::
     // not be second-guessed here. Without this, `f("hi")` through a
     // closure `pulse(int) -> int` leaked a raw C++ error.
     if (!fntype::contains_fn_type(expected) && !fntype::contains_fn_type(actual)) {
+        // Raw pointers (FFI): any pointer converts implicitly to
+        // *mut void / *const void, and *mut T to *const T (the C
+        // rules). The reverse -- void* to a typed pointer, or
+        // dropping const -- needs an explicit cast, so it stays an
+        // error here rather than a silent reinterpretation.
+        {
+            std::string e = fntype::strip_qualifiers(expected);
+            std::string a = fntype::strip_qualifiers(actual);
+            auto is_ptr = [](const std::string& t) {
+                return t.compare(0, 5, "*mut ") == 0 || t.compare(0, 7, "*const ") == 0;
+            };
+            if (is_ptr(e) && is_ptr(a)) {
+                if (e == "*mut void" || e == "*const void") return true;
+                if (e.compare(0, 7, "*const ") == 0 &&
+                    a == "*mut " + e.substr(7)) return true;
+            }
+        }
         auto category = [](const std::string& t_in) {
             std::string t = fntype::strip_qualifiers(t_in);
             if (t == "str" || t == "string") return std::string("str");
@@ -2188,6 +2205,32 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
             if (expr->children.empty()) return "auto";
             std::string t = check_expr(expr->children[0]);
             if (expr->value == "!" || expr->value == "not") return "bool";
+            if (expr->value == "&") {
+                // Address-of a plain local variable: the FFI
+                // out-parameter shape (`sqlite3_open(name, &db)`).
+                // Anything else (a temporary, a field, an index)
+                // has no stable address in the value-semantics
+                // model, so it is a hard error, not a guess.
+                if (expr->children[0]->kind != NodeKind::Identifier)
+                    error("XP2064", expr->span,
+                          "address-of needs a plain variable",
+                          1, "bind the value to a `shadow` variable first, "
+                             "then take its address: &db");
+                std::string base = fntype::strip_qualifiers(t);
+                if (base.empty() || base == "auto") return "auto";
+                return "*mut " + base;
+            }
+            if (expr->value == "*") {
+                std::string base = fntype::strip_qualifiers(t);
+                if (base.compare(0, 5, "*mut ") == 0) return base.substr(5);
+                if (base.compare(0, 7, "*const ") == 0) return base.substr(7);
+                if (base != "auto" && !base.empty())
+                    error("XP2064", expr->span,
+                          "cannot dereference a value of type `" + t + "`",
+                          1, "only a raw pointer (*mut T / *const T) can be "
+                             "dereferenced");
+                return "auto";
+            }
             return t;
         }
 
@@ -2198,6 +2241,29 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
                       "a closure cannot be cast",
                       4, "closures convert only by being called; wrap it in another "
                          "closure with the signature you want");
+            // Raw-pointer casts: pointer<->integer and
+            // pointer<->pointer are the FFI reinterpretations and
+            // are allowed explicitly. Pointer<->float/str/bool has
+            // no meaning on any backend -- reject it here instead
+            // of leaking a backend error or a miscompile.
+            {
+                auto is_ptr = [](const std::string& t) {
+                    return t.compare(0, 5, "*mut ") == 0 || t.compare(0, 7, "*const ") == 0;
+                };
+                auto is_int = [](const std::string& t) {
+                    return t == "int" || t == "i8" || t == "i16" || t == "i32" ||
+                           t == "i64" || t == "isize" || t == "u8" || t == "u16" ||
+                           t == "u32" || t == "u64" || t == "usize" || t == "byte";
+                };
+                std::string to = fntype::strip_qualifiers(expr->extra);
+                std::string fr = fntype::strip_qualifiers(from);
+                if ((is_ptr(to) && !is_ptr(fr) && !is_int(fr) && fr != "auto") ||
+                    (is_ptr(fr) && !is_ptr(to) && !is_int(to)))
+                    error("XP2064", expr->span,
+                          "cannot cast between `" + from + "` and `" + expr->extra + "`",
+                          4, "a raw pointer casts only to/from an integer or "
+                             "another raw pointer");
+            }
             return expr->extra.empty() ? "auto" : expr->extra;
         }
 
@@ -3046,6 +3112,22 @@ std::string SemanticAnalyzer::check_binary_op(const ASTNodePtr& n) {
             error("XP2064", n->span,
                   "operator `" + op + "` is not defined for a closure",
                   (uint32_t)op.size(), "call the closure to get a value you can compute with");
+    }
+    // Raw pointers compare (==/!=/</<=/>/>=) but do not do
+    // arithmetic: offset through an explicit integer cast so the
+    // byte arithmetic is visible at the call site.
+    {
+        auto is_ptr = [](const std::string& t) {
+            std::string s = fntype::strip_qualifiers(t);
+            return s.compare(0, 5, "*mut ") == 0 || s.compare(0, 7, "*const ") == 0;
+        };
+        if (!cmp && op != "&&" && op != "||" && op != "and" && op != "or" &&
+            (is_ptr(lt) || is_ptr(rt)))
+            error("XP2064", n->span,
+                  "operator `" + op + "` is not defined for a raw pointer",
+                  (uint32_t)op.size(),
+                  "cast to int, do the byte arithmetic, and cast back: "
+                  "cast(cast(p, int) + 8, *mut void)");
     }
     if (cmp || op == "&&" || op == "||" || op == "and" || op == "or") return "bool";
     if (lt == "str" && rt == "str" && op == "+") return "str";
