@@ -1,6 +1,6 @@
 # XPhage Language Manual
 
-Status: v0.1.1. Everything described as working in this manual is
+Status: v0.1.2. Everything described as working in this manual is
 covered by the golden test suite (`tests/golden/`, currently
 288 transpiler / 289 LLVM / 288 XIL checks, all passing, plus the
 31-check xil-native harness in `tests/native/`) or by
