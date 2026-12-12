@@ -1,0 +1,6 @@
+beam "Hello, world!"
+shadow name = "XPhage"
+pulse greet(who: str) -> str {
+    return "Hello, " + who + "!"
+}
+beam greet(name)
