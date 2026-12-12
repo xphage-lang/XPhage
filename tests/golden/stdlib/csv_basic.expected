@@ -1,0 +1,26 @@
+simple=[a]|[b]|[c] / [1]|[2]|[3]
+no_trailing=[a]|[b]
+empty=
+crlf=[a]|[b] / [c]|[d]
+quoted=[a,b]|[c"d]|[e]
+quoted_newline=[line1
+line2]|[x]
+empty_fields=[a]|[]|[c]|[] / []|[]|[]
+spaces=[ a ]|[ b ]
+blank_line=[a] / [] / [b]
+only_comma=[]|[]
+err_unterminated=ERR: csv_parse: unterminated quoted field
+err_quote_in_unquoted=ERR: csv_parse: quote inside unquoted field
+err_after_quote=ERR: csv_parse: unexpected character after closing quote
+stringify_len=48
+roundtrip=[name]|[note] / [nahid]|[a,b "quoted"
+next] / [plain]|[]
+escape=plain "a,b" "say ""hi"""
+tsv=[a]|[b] / [1]|[2]
+semi=[a;b]
+semi_roundtrip=[name]|[note] / [nahid]|[a,b "quoted"
+next] / [plain]|[]
+records=2 nahid 1
+records_bad=ERR: csv_parse_records: record field count differs from header
+records_dup=ERR: csv_parse_records: duplicate header name
+records_stringify=[name]|[age] / [nahid]|[]
