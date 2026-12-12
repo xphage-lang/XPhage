@@ -1151,6 +1151,18 @@ ASTNodePtr Parser::parse_prefix() {
         n->children.push_back(parse_expr(Prec::Unary));
         return n;
     }
+    if (check(AMPERSAND)) {    // address-of (FFI out-parameters)
+        advance();
+        auto n = span_node(NodeKind::UnaryOp, "&");
+        n->children.push_back(parse_expr(Prec::Unary));
+        return n;
+    }
+    if (check(STAR)) {         // dereference a raw pointer (FFI)
+        advance();
+        auto n = span_node(NodeKind::UnaryOp, "*");
+        n->children.push_back(parse_expr(Prec::Unary));
+        return n;
+    }
 
     // Lambda: |params| body  or  |x: int| expr. In prefix position
     // `||` can only be an empty parameter list (binary `||` is
