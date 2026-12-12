@@ -1,6 +1,6 @@
 # XPhage Standard Library
 
-Thirteen canonical modules — the twelve below plus `core` (`library/core/core.xh`,
+Fourteen canonical modules — the thirteen below plus `core` (`library/core/core.xh`,
 covered in its own section at the end) — laid out the way Rust lays out its
 own standard library: one directory per module, one `.xh` per module
 declaring its public signatures:
@@ -18,6 +18,7 @@ library/
 ├── crypt/crypt.xh
 ├── task/task.xh
 ├── gfx/gfx.xh
+├── csv/csv.xh
 ├── ai/ai.xh
 └── solver/solver.xh
 ```
@@ -27,7 +28,7 @@ package, not a built-in stdlib module.
 
 ## How `~link` resolves a module
 
-`~link "math"` (or any of the other twelve names above) is resolved by the
+`~link "math"` (or any of the other thirteen names above) is resolved by the
 compiler at compile time:
 
 1. The `.xh` file at `library/<name>/<name>.xh` is located and parsed,
@@ -35,7 +36,7 @@ compiler at compile time:
 2. Its declarations (function signatures, `forge` types, `atom`
    constants) are merged into the program being compiled.
 3. What the declarations DO depends on the module. `core`, `string`,
-   `math`, `io`, `os`, `collections` and `json` are written in XPhage: the `.xh`
+   `math`, `io`, `os`, `collections`, `json` and `csv` are written in XPhage: the `.xh`
    merged in step 2 *is* the implementation (math's elementary functions
    are libm and io/os/net's syscalls are xprt primitives, both reached
    through `extern "C"` blocks in the module source). `crypt` is
@@ -65,8 +66,9 @@ error, XP2072, if called — not silently wrong behavior).
 | **string** | Written in XPhage (`string/string.xh`), same source on every backend: search, slicing (byte and character indices), case (ASCII), trim, reverse, repeat, `str_split`/`split_lines`/`split_words` returning `Vec<str>`, join, replace, padding with a `char`, `str_parse_int/float/bool` returning `Result`, `str_to_*` (panic on bad input), number formatting (`float_to_str_prec`, hex, binary), hex <-> UTF-8, `char_*` classifiers. ~416 value-checked cases in the golden suite | Regular expressions were removed from the language core (they need a regex engine; a package). No Unicode case/class tables (ASCII only) |
 | **io** | Written in XPhage (`io/io.xh`), same source on every backend, over `extern "C"` syscall primitives in xprt (`xprt_fs_*`): file read/write/append/copy/move/delete/size, directory create/list, temp file/dir, console I/O (`print`/`println`/`eprint`/`eprintln`/`input`), and lexical path utilities (join/basename/dirname/extension/stem/normalize/absolute). Every fallible call returns `Result<_, IoError>` (forge defined here, shared with `os`): never ""/false for failure. Golden tests exercise the full surface including error kinds, with self-cleaning temp trees | Streaming/buffered readers, file watching, permissions. The environment helpers that used to be declared here moved to `os` (`os_env_*`) |
 | **os** | Written in XPhage (`os/os.xh`), same source on every backend, over `extern "C"` primitives in xprt (`xprt_sys_*`): platform/arch/hostname/username/cpu count, process (pid/ppid/exit/exec/exec_detach/sleep), cwd/chdir, home/config/temp dirs, environment (`os_env_get` -> `Option`, `os_env_set` -> `Result`), program arguments (`os_argc`/`os_arg` -> `Option`/`os_args`; index 0 is the program name as invoked, captured by the generated entry point into xprt on every backend), and UTC time (ms/ns timestamps, civil-date conversion both ways with validation, `os_date`/`os_time`/`os_datetime` in UTC). Linux /proc-backed values (os_name, cpu model, RAM, uptime) are parsed in XPhage. Threads/Mutex/atomics live in `task` (below), not here. Removed, deliberately: signals (need a handler story), `term_*`/`COLOR_*` (presentation sugar, no terminal model) | Local (non-UTC) time — needs a timezone story |
-| **collections** | Written in XPhage (`collections/collections.xh`), same source on every backend: 36 typed generic helpers over the builtin `Vec`/`Map`/`Set` types and their methods — `map_get` (returns `Option`, never a silent default) / `map_get_or` / `map_put` / `map_remove` (previous value as `Option`), `map_merge_into`, set algebra (`set_union` / `set_intersect` / `set_diff` / `set_is_subset` / `set_equals`), `vec_contains` / `vec_index_of` / `vec_count` / `vec_sorted` / `vec_reversed` / `vec_dedup`, `vec_sum_int` / `vec_min_int` / `vec_max_int`, counting (`freq_of`) and grouping without closures (`group_pairs`, parallel key/value Vecs). The builtin method surface is converged on all three backends: Map `set`/`get`/`get_or`/`has`/`remove` (count)/`len`/`clear`/`is_empty`/`keys`/`values`, Set `add`/`has`/`remove`/`len`/`clear`/`is_empty`/`to_vec`, Vec `set`/`clear`/`is_empty`/`remove_at`/`pop`. `Map.get` on a missing key panics identically everywhere. Enumeration order is **unspecified** (sorted on the C++ backends, hash order on LLVM); `keys()[i]` pairs with `values()[i]`, and sorted variants (`map_keys_sorted`, `set_to_sorted_vec`, `vec_sorted`) give deterministic order. Keys/elements: int-family, bool, char, or str — float keys are a compile-time error on every backend. The LLVM runtime Map/Set is an open-addressing hash table in xprt | The entire legacy string-handle API (all `vec_*`/`map_*`/`set_*` handle functions, `queue_*`, `stack_*`, `range`/`zip`/`enumerate`/`take`/`drop`/`chunk`) — removed with its transpiler prelude and analyzer seeding; calling those names is now an undeclared-identifier error. Higher-order helpers (`vec_map`, `vec_filter`, `vec_reduce`, `vec_each`, `vec_sort_by`, `partition`, `take_while`, `drop_while`, `option_map`, `result_map`) — not provided yet; closures/function values now exist, so these are ordinary pulses waiting to be written, and user code can define its own today. No separate queue type (a Vec with `remove_at(0)` covers the pattern) |
+| **collections** | Written in XPhage (`collections/collections.xh`), same source on every backend: 36 typed generic helpers over the builtin `Vec`/`Map`/`Set` types and their methods — `map_get` (returns `Option`, never a silent default) / `map_get_or` / `map_put` / `map_remove` (previous value as `Option`), `map_merge_into`, set algebra (`set_union` / `set_intersect` / `set_diff` / `set_is_subset` / `set_equals`), `vec_contains` / `vec_index_of` / `vec_count` / `vec_sorted` / `vec_reversed` / `vec_dedup`, `vec_sum_int` / `vec_min_int` / `vec_max_int`, counting (`freq_of`) and grouping without closures (`group_pairs`, parallel key/value Vecs). The builtin method surface is converged on all three backends: Map `set`/`get`/`get_or`/`has`/`remove` (count)/`len`/`clear`/`is_empty`/`keys`/`values`, Set `add`/`has`/`remove`/`len`/`clear`/`is_empty`/`to_vec`, Vec `set`/`clear`/`is_empty`/`remove_at`/`pop`. `Map.get` on a missing key panics identically everywhere. Enumeration order is **unspecified** (sorted on the C++ backends, hash order on LLVM); `keys()[i]` pairs with `values()[i]`, and sorted variants (`map_keys_sorted`, `set_to_sorted_vec`, `vec_sorted`) give deterministic order. Keys/elements: int-family, bool, char, or str — float keys are a compile-time error on every backend. The LLVM runtime Map/Set is an open-addressing hash table in xprt | The entire legacy string-handle API (all `vec_*`/`map_*`/`set_*` handle functions, `queue_*`, `stack_*`, `range`/`zip`/`enumerate`/`take`/`drop`/`chunk`) — removed with its transpiler prelude and analyzer seeding; calling those names is now an undeclared-identifier error. Higher-order helpers are provided now that closures are first-class values: `vec_map`/`vec_filter`/`vec_fold`/`vec_reduce`/`vec_any`/`vec_all`/`vec_find`/`vec_position`/`vec_take`/`vec_drop`/`vec_take_while`/`vec_drop_while`/`vec_partition`/`vec_zip`/`vec_enumerate`/`vec_sort_by`/`vec_sorted_desc`/`vec_min_by`/`vec_max_by`/`vec_chunk`/`vec_flatten`/`vec_flat_map`/`vec_unique`/`vec_binary_search`/`map_map_values`, plus `option_map`/`option_and_then`/`option_filter`/`option_or_else`/`option_flatten` and `result_map`/`result_map_err`/`result_and_then`/`result_or_else` in `core`. When a closure changes the element type, annotate its return type and give the binding a type (the compiler does not infer a fresh type parameter from a closure body alone). No separate queue type (a Vec with `remove_at(0)` covers the pattern) |
 | **json** | Written in XPhage (`json/json.xh`), same source on every backend: full JSON grammar — `json_parse` -> `Result<Json, JsonError>` (byte position + message; all escapes incl. `\uXXXX` surrogate pairs; invalid input is always an `Err`, never a panic or partial value), `json_stringify` (compact) / `json_stringify_pretty` (2-space), constructors, builders (`json_push`/`json_set`, functional), `Option` accessors (`json_get`/`json_at`/`json_len`/`json_keys`/`json_as_*`), and deep `json_equal`. Object keys are NOT order-preserved (Map-backed); the serializer emits keys sorted for determinism, and duplicate keys keep the last value. Numbers are `float`: integral values in `int` range print as integers and round-trip exactly; other numbers print with the language's 6-significant-digit float rendering, so round-trip is exact for the value the printed text denotes (see the module header for the full rule, incl. `-0.0` -> `0` and non-finite -> `null`). Representation: composite `Json` variants hold their children directly — `Arr(Vec<Json>)` / `Obj(Map<str, Json>)` — with `json_array(Vec<Json>)` / `json_object(Map<str, Json>)` constructors and direct navigation via `json_at`/`json_get`. (An earlier version stored children as canonical serialized text because the LLVM backend's collection slots held one word per element and could not store enum/forge elements; composite collection storage — enums/forges as Vec elements, Map values, Set elements and Map keys, with structural key comparison — has since landed on all three backends, and the module migrated to the natural representation with every observable behaviour preserved.) Oracle: Python's `json` module (`tests/gen/gen_json_tests.py`), identical on all three backends | — |
+| **csv** | Written in XPhage (`csv/csv.xh`), same source on every backend, no native code: RFC 4180 `csv_parse` -> `Result<Vec<Vec<str>>, str>` (quoted fields with embedded delimiter/newlines/doubled quotes, CRLF or LF records, strict errors for unterminated quotes, quotes inside unquoted fields, and characters after a closing quote — never a partial parse), `csv_stringify` (quotes exactly when required, CRLF records), header records (`csv_parse_records` -> `Vec<Map<str, str>>`, duplicate headers and field-count mismatches are `Err`; `csv_stringify_records`), `csv_escape_field`, and single-ASCII-byte delimiter variants (`csv_parse_delim`/`csv_stringify_delim`, e.g. tab/semicolon). A blank line parses as a record with one empty field. Golden suite checks valid input against Python's `csv` module and the strict-error contract on all three backends | No streaming reader, no dialect sniffing, no type inference (fields stay `str`) |
 | **net** | Written in XPhage (`net/net.xh`), same source on every backend, over `extern "C"` socket primitives in xprt (`xprt_net_*`, POSIX sockets on Linux/macOS and Winsock2 on Windows — no libcurl): blocking TCP (`tcp_connect`/`tcp_listen`/`tcp_accept`/`tcp_send`/`tcp_send_all`/`tcp_recv`/`tcp_recv_exact`, per-socket timeouts, local/peer address getters), UDP (`udp_bind`/`udp_socket`/`udp_send_to`/`udp_recv_from` with the sender address in the returned `UdpPacket`), `dns_resolve`, a full HTTP client (`http_get`/`http_post`/`http_put`/`http_patch`/`http_delete`/`http_request_full`: custom headers, request bodies, chunked decoding, `http_header` lookup) and a blocking HTTP server (`http_server_listen`/`http_server_accept` -> `HttpExchange`, `http_respond`/`http_respond_text`/`http_respond_json`, `http_query_param`; one connection at a time, malformed requests get 400), and TLS/HTTPS via OpenSSL loaded at runtime by xprt (`tls_connect`/`tls_accept`/`https_get`/`https_post`/`https_server_accept`; verification on by default, `*_insecure` explicit; kind 13 tls_error when OpenSSL is absent or verification fails). Every fallible call returns `Result<_, IoError>` with the network kinds 9-13 (connection_refused / timed_out / host_not_found / connection_closed / tls_error, defined in `io` where the shared kind table lives). EOF contract: `tcp_recv` returns `Ok("")` exactly at peer close; `tcp_recv_exact` makes an early EOF an `Err(connection_closed)`. Payloads are binary-safe (explicit-length sends, exact-byte receives; embedded NULs round-trip over TCP/UDP/TLS/HTTP bodies). Also: `url_parse`/`http_get_url`/`https_get_url`, `http_request_follow` (redirects), and `http_server_serve_concurrent` (one OS task per exchange). Golden tests are single-process loopback pairs (listen on 127.0.0.1:0, connect to self through the backlog, accept, exchange) — no external network. Removed, deliberately (all were declared-only in the old stub): WebSocket (not implemented; its callbacks can now be closures, but the protocol work has not been done), the global HTTP configuration setters, `http_download`/`http_upload` (composable from `io` + `http_get`), the `url_*` helpers and the `json_*` helpers the stub declared here (JSON lives in `json`), and `dns_reverse` | — |
 | **crypt** | Written in XPhage (`crypt/crypt.xh`), same source on every backend, over `extern "C"` primitives in xprt (`xprt_crypt_*`) that load OpenSSL's EVP layer (libcrypto) at runtime — never hand-rolled crypto, no `-lssl`/`-lcrypto` link dependency, loud panic naming the install when OpenSSL 3/4 is absent: SHA-256/512 (SHA-1/MD5 legacy), HMAC-SHA256, streamed file SHA-256, AES-256-GCM (hex key/IV, ciphertext‖tag hex, `""` on authentication failure), RSA 2048–8192 PEM keys with OAEP-SHA256 encryption and PSS-SHA256 signatures, Ed25519 sign/verify (raw hex keys — the registry-signing primitive), X25519 shared secret, secure random bytes/int (rejection-sampled, no modulo bias)/token, UUID v4/v7, and hex/base64/base64url/base32 encoding (no OpenSSL needed). Binary values are hex; `str` payloads truncate at NUL like io/net. Golden suite: published hash/HMAC/encoding vectors, RFC 8032 Ed25519 and RFC 7748 X25519 vectors, deterministic AES-GCM ciphertext, RSA roundtrips, identical on all three backends | Removed, deliberately (all were declared-only in the old stub; none is declared now): `argon2_*`/`bcrypt_*` (password hashing is not in OpenSSL 3.0's EVP surface — a dedicated KDF dependency, a package) and `hash_blake3` (not an OpenSSL digest) |
 | **task** | Written in XPhage (`task/task.xh`), same source on every backend, over `extern "C"` primitives in xprt (`xprt_task_*`: pthread on POSIX, Win32 CreateThread + SRWLOCK + condition variables on Windows, no winpthread dependency): OS-thread tasks from `pulse() -> int` closures (`task_spawn`/`task_join`, the int is the result; `task_map_int`, `task_current_id`, `task_yield`), bounded int channels with backpressure (`task_channel`/`task_send`/`task_recv` -> `Option`/`task_recv_or`/`task_close`), an atomic int (`task_atomic`/`get`/`set`/`add`/`swap`/`cas`), and a closure-guarded mutex (`task_mutex`/`task_with_lock` — the unlock cannot be forgotten, not recursive). Handles are generation-checked: double-join, self-join, send-after-close, recursive lock and use-after-free panic by name. Runtime thread-safety: string/closure-env refcounts are atomic, io/os/net/crypt result slots are per-task (thread-local), OpenSSL loading is once-only under a lock. Golden suite: deterministic join/channel/atomic/mutex results (no timing assertions) plus concurrent-crypt vector checks, identical on all three backends; xil-native covers the scalar surface (native case `24_task`) | This is threads, not async/await: no event loop, futures, cancellation, structured concurrency or async I/O — blocking calls block their task. Channels/atomics carry `int` only. A panic in any task exits the process (101); unjoined tasks die unspecifiedly at exit. Shared mutable captures/globals are unsynchronized unless guarded |
@@ -82,6 +84,21 @@ by default, so calling it is XP2072 rather than a linker error.
 need no link-time dependency at all — POSIX sockets/Winsock2 and
 runtime-loaded OpenSSL in xprt sufficed.)
 
+Recent additions across existing modules (all XPhage source, identical on
+every backend, golden-checked against a Python oracle): `string` gained
+`str_split_once`/`str_rsplit_once`, `str_strip_prefix`/`str_strip_suffix`,
+`str_common_prefix`, `str_capitalize`, `char_is_hexdigit`,
+`str_url_encode`/`str_url_decode` (RFC 3986 component form, `+` stays a
+plus), `str_parse_int_radix`/`int_to_str_radix` (bases 2-36) and
+`str_levenshtein` (byte-wise). `io` gained `path_is_absolute`,
+`path_with_extension`, `io_write_lines` and `io_append_line`. `os` gained
+`os_is_leap_year`, `os_weekday`/`os_weekday_name` (UTC) and
+`os_format_duration_ms`. `json` gained `json_at_path` (dotted
+key/index navigation returning `Option`) and `json_merge` (shallow,
+`None` unless both sides are objects). `math` gained
+`float_is_nan`/`float_is_infinite`/`float_is_finite`, overflow-scaled
+`hypot`, `math_isqrt` (`Option`, `None` on negative) and `gcd_all`.
+
 ## Reusing existing C/C++/Rust code
 
 XPhage is not limited to its own standard library. Any C-ABI-compatible
@@ -91,7 +108,7 @@ boundary, or a Rust `cdylib`/`staticlib` exporting functions as
 
 ```xphage
 extern "C" {
-    pulse sqlite3_open(filename: str, db: *mut void) -> int
+    pulse sqlite3_open(filename: str, db: *mut *mut void) -> int
     pulse my_rust_function(a: int, b: int) -> int
 }
 ```
@@ -122,17 +139,29 @@ LLVM and xil-native):
 | `str` param (`const char*`) and `str` return | ✓ | ✓ | ✓ | ✓ |
 | `pulse() -> int` closure parameter (task box, above) | ✓ | ✓ | ✓ | ✓ |
 | user library via `-L<dir> -l<name>` | ✓ | ✓ | ✓ | ✓ |
-| libc symbol whose name collides with a C++ header declaration (`labs`, `getenv`, `malloc`, …) | ✗ generated C++ redeclares it with XPhage widths and the C++ compiler rejects the conflict | ✗ same | ✓ | ✓ |
-| raw pointer types (`*mut void` params/returns) | ✗ | ✗ | ✗ (miscompiles — do not use) | hard error naming the construct |
+| libc symbol whose name collides with a C++ header declaration (`labs`, `getenv`, …) at a different width | ✗ generated C++ redeclares it with XPhage widths and the C++ compiler rejects the conflict | ✗ same | ✓ | ✓ |
+| raw pointer types (`*mut T` / `*const T` params, returns, locals) | ✓ | ✓ | ✓ | ✓ |
 | structs by value, other closure shapes, closure returns | hard error | hard error | hard error | hard error |
 
-So: wrap libc functions whose names collide (or call them from
-LLVM/xil-native), keep pointers inside your C wrapper and pass
-int handles across (the pattern every stdlib module uses), and
-treat `*mut void` in an extern signature as unsupported until
-the pointer ABI lands (see `docs/STDLIB_ROADMAP.md`, item 0.8).
-The sqlite3 example above is therefore aspirational in its
-pointer parameter — today it needs a C shim exposing int handles.
+Raw pointers are the FFI escape hatch, with explicit rules:
+`cast(p, int)` / `cast(addr, *mut void)` / `cast(p, *mut int)`
+reinterpret between pointers and integers (casting a pointer
+to/from `float`/`str`/`bool` is XP2064); any pointer converts
+implicitly to `*mut void`/`*const void`, and `*mut T` to
+`*const T`, while dropping const or typing a `void*` needs a
+cast; pointers compare with `==`/`!=`/`<`/`<=`/`>`/`>=` but do
+no arithmetic (XP2064 — cast to `int`, offset in bytes, cast
+back, so the arithmetic is visible). `&variable` takes the
+address of a plain local (the out-parameter shape:
+`sqlite3_open(name, &db)` with `db: *mut void`), and `*p`
+dereferences a typed pointer for reading. There is no
+assignment through a dereference, no address-of a field/index/
+temporary, and no lifetime tracking: a raw pointer is exactly
+as unsafe as in C, and the stdlib modules themselves still use
+int handles over xprt primitives rather than exposing pointers.
+Wrap libc functions whose names collide at a different width
+(or call them from LLVM/xil-native, which have no C++ header
+surface).
 
 ## core (new) -- Option<T> and Result<T, E>, written in XPhage
 
@@ -142,8 +171,9 @@ a signature list backed by the compiler's C++ prelude, so every backend (C++,
 XIL, LLVM) compiles the same code and behaves the same. It is also what the
 `?` operator is defined on, and `panic(msg)` (always available, exits 101) is
 what its `*_unwrap` / `*_expect` use. `collections` depends on it and loads it
-for you. See the header of `core/core.xh` for what is deliberately absent
-(`option_map` and friends are not provided yet — closures now exist, so they can be written as ordinary pulses; user code can define its own today).
+for you. See the header of `core/core.xh` for what is deliberately absent.
+`option_map`/`result_map`/`and_then` and friends are provided at the end
+of `core.xh` now that closures are first-class values.
 
 core also provides: `Ordering` and comparison (`cmp_int` / `cmp_float` /
 `cmp_str`, `partial_cmp_float` for NaN, `min_*` / `max_*` / `clamp_*`, and the
@@ -177,8 +207,9 @@ XPhage source (with `extern "C"` primitives) rather than prelude code.
 | crypt | 33 public pulses + 2 forges (over 21 `xprt_crypt_*` primitives) | all | XPhage source over runtime-loaded OpenSSL EVP; golden suite: published vectors + RFC 8032/7748 + RSA/AES roundtrips on all three backends; argon2/bcrypt/blake3 declarations removed, not implemented (see the crypt row above) |
 | task | 21 public pulses (over 20 `xprt_task_*` primitives) | all | XPhage source; golden suite (deterministic spawn/join/channel/atomic/mutex + panic-by-name cases) on all three backends, scalar surface on xil-native; threads, not async/await (see the task row above) |
 | gfx | 44 public pulses + 15 color/key atoms (over 21 `xprt_gfx_*` + 13 `xprt_vk_*` primitives) | all | XPhage source over runtime-loaded SDL2/OpenGL; golden helpers + headless dummy-driver pixel checks (absent-path accepted where SDL2 is not installed), GL verified under Xvfb locally; Vulkan compute verified on SwiftShader locally and lavapipe in CI |
-| json | 61 | all | XPhage source; golden suite exercises parse/serialize/builders/accessors and error positions on all three backends |
+| csv | 7 public pulses | all | XPhage source, no native code; golden suite vs Python `csv` oracle + strict-error cases on all three backends |
+| json | 63 | all | XPhage source; golden suite exercises parse/serialize/builders/accessors and error positions on all three backends |
 | ai | 95 | 0 | declared only; calling one is XP2072 (verified in the golden suite) |
 | solver | 0 pulses (one data forge) | 0 | declared only; placeholder so `~link "solver"` resolves |
 
-LLVM has none of ai. (`core`, `string`, `math`, `io`, `os`, `collections`, `json`, `net`, `crypt`, `task` and `gfx` are XPhage source and run on all three backends.)
+LLVM has none of ai. (`core`, `string`, `math`, `io`, `os`, `collections`, `json`, `csv`, `net`, `crypt`, `task` and `gfx` are XPhage source and run on all three backends.)
