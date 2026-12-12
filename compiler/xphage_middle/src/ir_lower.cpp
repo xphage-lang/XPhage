@@ -9,6 +9,7 @@
 #include "xphage/version.hpp"
 #include "../../xphage_lexer/include/lexer.hpp"
 #include "../../xphage_parse/include/parser.hpp"
+#include <algorithm>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
