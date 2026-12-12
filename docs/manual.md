@@ -343,11 +343,31 @@ Container bindings have value semantics on every backend, and
 runtime boxes are freed deterministically. This is not yet a
 lifetime/aliasing proof — see `xphage --explain XP3001`.
 
+### Concurrency: tasks (OS threads)
+
+`~link "task"` spawns real OS threads running `pulse() -> int`
+closures: `task_spawn` / `task_join` (the int is the result),
+bounded int channels with backpressure (`task_channel`,
+`task_send`, `task_recv` -> `Option`, `task_close`), an atomic
+int (`task_atomic`, `task_atomic_add` returns the new value,
+`task_atomic_cas`), a closure-guarded mutex (`task_with_lock` —
+the unlock cannot be forgotten), and `task_map_int`. Misuse
+(double-join, self-join, send-after-close, recursive lock,
+use-after-free) panics by name. Identical on transpiler, XIL and
+LLVM; xil-native covers the scalar surface (`task_recv_or`
+instead of the `Option`-returning `task_recv`). This is threads,
+not async/await: blocking calls block their task, there is no
+event loop, futures, cancellation or async I/O, a panic in any
+task exits the process (101), and unjoined tasks die
+unspecifiedly at process exit — join before `main` returns.
+Shared mutable captures/globals need a mutex/atomic/channel.
+
 ### async / await
 
 A trivial `async pulse` + `await` compiles and runs on the C++ backend,
 but async is not covered by the golden suite and has no runtime scheduler
 story yet — treat it as **experimental**, not a documented feature.
+For concurrency today, use tasks (above).
 
 ### yield — NOT working
 
@@ -357,7 +377,7 @@ story yet — treat it as **experimental**, not a documented feature.
 
 ### Not documented as working
 
-`quantum` (threads), `vortex`, `glob` results, and `scan` appeared in
+`quantum`, `vortex`, `glob` results, and `scan` appeared in
 earlier versions of this manual with usage claims that could not be
 verified against the current compiler (a `quantum { ... }` block produces
 no observable execution; `glob` returns a value whose element access does
@@ -370,7 +390,7 @@ this manual until tests prove them.
 
 Imported with `~link "<name>"` — the only form; there are no path-style
 imports (`~link io/file` does not exist). Module names: `core`, `string`,
-`math`, `io`, `os`, `collections`, `json`, `net`, `crypt`, `ai`, `solver`.
+`math`, `io`, `os`, `collections`, `json`, `net`, `crypt`, `task`, `gfx`, `ai`, `solver`.
 Full, measured status: `library/README.md`.
 
 | Module | `~link` | Status / key exports |
@@ -381,9 +401,11 @@ Full, measured status: `library/README.md`.
 | String | `"string"` | `str_trim/upper/lower/split/join/replace`, `str_parse_*` returning `Result` (ASCII only; no regex) |
 | JSON | `"json"` | `json_parse` -> `Result<Json, JsonError>` (position + message), `json_stringify` / `json_stringify_pretty` (sorted keys), constructors/builders, `Option` accessors, `json_equal`; numbers are `float` with the documented 6-significant-digit rule |
 | Collections | `"collections"` | Typed generic helpers over builtin `Vec`/`Map`/`Set`: `map_get` (returns `Option`), `set_union/intersect/diff`, `vec_sorted/dedup`, `freq_of`, `group_pairs` |
-| OS | `"os"` | `os_platform`, `os_env_get/set`, process/cwd, UTC time, program arguments (`os_argc`/`os_arg`/`os_args`; index 0 is the program name). No threads/mutex/signals (removed — they need function values) |
+| OS | `"os"` | `os_platform`, `os_env_get/set`, process/cwd, UTC time, program arguments (`os_argc`/`os_arg`/`os_args`; index 0 is the program name). No signals yet |
+| Task | `"task"` | OS-thread concurrency: `task_spawn`/`task_join`, bounded int channels, atomic int, closure-guarded mutex, `task_map_int` (threads, not async/await) |
 | Network | `"net"` | TCP/UDP sockets, HTTP client + server, TLS/HTTPS (OpenSSL loaded at runtime, verification on by default); fallible calls return `Result<_, IoError>` |
 | Cryptography | `"crypt"` | **Real since v0.1.1** — SHA-256/512 (SHA-1/MD5 legacy), HMAC-SHA256, AES-256-GCM, RSA OAEP/PSS, Ed25519, X25519, secure random, UUID v4/v7, hex/base64/base32; OpenSSL EVP loaded at runtime, never hand-rolled, loud panic if OpenSSL 3/4 is absent. `argon2_*`/`bcrypt_*`/`hash_blake3` were removed, not declared |
+| Graphics | `"gfx"` | Window + 2D drawing + basic GL triangles over SDL2/OpenGL loaded at runtime (no link dependency; `gfx_available()`/`gfx_last_error()` when SDL2 is absent); packed-int colors, keyboard/mouse, pixel readback. Basic binding, not Fusion UI |
 | AI/ML | `"ai"` | **Declared only** — no implementation yet |
 | Solver | `"solver"` | **Declared only** — placeholder |
 
@@ -433,7 +455,7 @@ Implemented and golden-tested on every change:
 | LLVM | AST → LLVM IR → native binary (build with `make LLVM=1 LLVM_ROOT=<dir>`) |
 
 Roadmap (not implemented): Fusion UI GPU backends, ARM64 XIL
-native codegen, concurrency/async runtime, generic nexuses with
+native codegen, async/await runtime, generic nexuses with
 associated types, dynamic dispatch (`dyn`), NPU/GPU `accelerate`,
 bare-metal/no-std mode, self-hosting. `ai` and `solver` remain
 declared-only. See `docs/STDLIB_ROADMAP.md` for the measured
