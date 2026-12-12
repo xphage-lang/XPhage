@@ -389,3 +389,48 @@ pulse path_absolute(p: str) -> Result<str, IoError> {
     if st != 0 { return Result.Err(iox_fail(st, "working directory")) }
     return Result.Ok(path_normalize(path_join(xprt_fs_result(), p)))
 }
+
+// ============================================================ path / lines additions
+
+// True for a POSIX absolute path ("/...") or a Windows drive path
+// ("C:/..." or "C:\..."). Lexical only; touches no filesystem.
+pulse path_is_absolute(p: str) -> bool {
+    if p.len() > 0 && p.byte_at(0) == 47u8 { return true }
+    if p.len() >= 3 && p.byte_at(1) == 58u8 &&
+       (p.byte_at(2) == 47u8 || p.byte_at(2) == 92u8) {
+        atom c = p.byte_at(0)
+        return (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+    }
+    return false
+}
+
+// The same path with its extension replaced. `ext` may be given
+// with or without the leading dot; "" removes the extension. A
+// leading-dot file (".gitignore") has no extension, so one is added.
+pulse path_with_extension(p: str, ext: str) -> str {
+    shadow suffix = ext
+    if suffix.len() > 0 && suffix.byte_at(0) != 46u8 { suffix = "." + suffix }
+    atom dir = path_dirname(p)
+    atom stem = path_stem(p)
+    if dir == "" || dir == "." {
+        if p.len() > 0 && p.byte_at(0) == 47u8 { return "/" + stem + suffix }
+        return stem + suffix
+    }
+    return path_join(dir, stem + suffix)
+}
+
+// Write `lines` joined with "\n" plus a final newline when there is
+// at least one line (the inverse of io_read_lines). Returns the
+// byte count written, like io_write.
+pulse io_write_lines(path: str, lines: ref Vec<str>) -> Result<int, IoError> {
+    shadow content = ""
+    for i in 0..lines.len() {
+        content = content + lines.get(i) + "\n"
+    }
+    return io_write(path, content)
+}
+
+// Append one line plus its newline, creating the file if needed.
+pulse io_append_line(path: str, line: str) -> Result<int, IoError> {
+    return io_append(path, line + "\n")
+}
