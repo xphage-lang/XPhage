@@ -224,3 +224,44 @@ pulse gfx_project_x(x: float, z: float, cx: float, scale: float, distance: float
 pulse gfx_project_y(y: float, z: float, cy: float, scale: float, distance: float) -> float {
     return cy - y * scale / (z + distance)
 }
+
+// ── Vulkan (runtime-loaded loader, enumeration + compute) ────
+// The Vulkan loader (libvulkan.so.1 / vulkan-1.dll / MoltenVK)
+// is loaded at runtime like SDL2: no link-time dependency, and
+// absence is a clear false + gfx_vk_last_error(), never a crash.
+// Honest subset: instance/device enumeration and a compute
+// buffer multiplied on-device by an embedded SPIR-V shader.
+// No swapchain/rendering, no custom shaders yet.
+extern "C" pulse xprt_vk_available() -> int
+extern "C" pulse xprt_vk_last_error() -> str
+extern "C" pulse xprt_vk_init() -> int
+extern "C" pulse xprt_vk_shutdown()
+extern "C" pulse xprt_vk_device_count() -> int
+extern "C" pulse xprt_vk_device_name(index: int) -> str
+extern "C" pulse xprt_vk_device_type(index: int) -> int
+extern "C" pulse xprt_vk_api_version() -> str
+extern "C" pulse xprt_vk_buffer_new(count: int) -> int
+extern "C" pulse xprt_vk_buffer_set(handle: int, index: int, value: int)
+extern "C" pulse xprt_vk_buffer_get(handle: int, index: int) -> int
+extern "C" pulse xprt_vk_compute_mul(handle: int, factor: int) -> int
+extern "C" pulse xprt_vk_buffer_free(handle: int)
+
+pulse gfx_vk_available() -> bool { return xprt_vk_available() == 1 }
+pulse gfx_vk_last_error() -> str { return xprt_vk_last_error() }
+pulse gfx_vk_init() -> bool { return xprt_vk_init() == 1 }
+pulse gfx_vk_shutdown() { xprt_vk_shutdown() }
+pulse gfx_vk_device_count() -> int { return xprt_vk_device_count() }
+pulse gfx_vk_device_name(index: int) -> str { return xprt_vk_device_name(index) }
+pulse gfx_vk_device_type(index: int) -> int { return xprt_vk_device_type(index) }
+pulse gfx_vk_api_version() -> str { return xprt_vk_api_version() }
+pulse gfx_vk_buffer_new(count: int) -> int { return xprt_vk_buffer_new(count) }
+pulse gfx_vk_buffer_set(handle: int, index: int, value: int) {
+    xprt_vk_buffer_set(handle, index, value)
+}
+pulse gfx_vk_buffer_get(handle: int, index: int) -> int {
+    return xprt_vk_buffer_get(handle, index)
+}
+pulse gfx_vk_compute_mul(handle: int, factor: int) -> bool {
+    return xprt_vk_compute_mul(handle, factor) == 1
+}
+pulse gfx_vk_buffer_free(handle: int) { xprt_vk_buffer_free(handle) }
