@@ -106,7 +106,7 @@
 // Not here, and why (all of these were declared-only in the old
 // stub; none is declared now):
 //   * WebSocket -- needs the upgrade handshake and framing;
-//     callbacks need function values the language does not have.
+//     not implemented yet (callbacks can now be closures; the protocol work has not been done).
 //   * Cookies, redirects, connection reuse / keep-alive --
 //     Connection: close per exchange is the v0.1.0 model.
 //   * WebSocket (ws_*) -- needs the upgrade handshake, framing and
