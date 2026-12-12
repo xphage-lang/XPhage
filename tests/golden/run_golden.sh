@@ -821,6 +821,52 @@ check_eq "ai declared-only call is XP2072" "$(err_code "$DIR/stage6/err_ai_decla
 check_eq "removed crypt argon2 is XP2002 (not declared)" "$(err_code "$DIR/stage6/err_crypt_removed.xp")" "XP2002"
 check_eq "--explain XP2072 prints the declared-only explanation" "$("$XPHAGE" --explain XP2072 2>/dev/null | head -1)" "error[XP2072]: declared-only stdlib module function"
 
+section "Task: OS-thread concurrency (spawn/join, bounded channel, atomic, mutex)"
+check_eq "task spawn/join, snapshot+str capture, spawn-many, task_map_int" "$(run "$DIR/task/task_basic.xp")" "42
+42
+11
+99
+6
+105
+385
+30
+0"
+check_eq "task channel: bounded producer/consumer, close+drain, many producers" "$(run "$DIR/task/task_channel.xp")" "55
+0
+-1
+5050
+100
+-2"
+check_eq "task atomic contention + swap/cas, mutex-guarded read-modify-write" "$(run "$DIR/task/task_sync.xp")" "8000
+8000
+true
+false
+25
+1
+2001
+2001"
+check_eq "task concurrent crypt: per-task result slots, known SHA-256 vectors" "$(run "$DIR/task/task_concurrent_stdlib.xp")" "3"
+check_eq "task double join panics by name" "$(run_stderr "$DIR/task/task_panic_double_join.xp")" "panic: task_join: unknown or already-joined task handle"
+check_eq "task send on closed channel panics by name" "$(run_stderr "$DIR/task/task_panic_send_closed.xp")" "panic: task_send: channel is closed"
+check_eq "task recursive mutex lock panics by name" "$(run_stderr "$DIR/task/task_panic_recursive_mutex.xp")" "panic: task_with_lock: mutex already held by this task (task mutexes are not recursive)"
+
+section "Gfx: SDL2/OpenGL runtime-loaded (color/projection helpers, headless dummy-driver drawing)"
+check_eq "gfx color packing/clamping, projection math, no-window safety" "$(run "$DIR/gfx/gfx_helpers.xp")" "4286578943
+4278190335
+10
+20
+30
+40
+4278190335
+4294967295
+185
+95
+172.5
+false
+-1
+helpers-ok"
+check_eq "gfx headless draw: exact pixels when SDL2 present, honest absent path otherwise" "$(run "$DIR/gfx/gfx_draw.xp" | sed -E 's/^(drawn-ok|absent)$/gfx-path-ok/')" "gfx-path-ok"
+
 echo "══════════════════════════════════════════════"
 printf "  ${G}PASS${X}: %-3d   ${R}FAIL${X}: %-3d   Total: %d\n" "$PASS" "$FAIL" "$((PASS+FAIL))"
 
