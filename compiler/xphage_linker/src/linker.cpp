@@ -35,6 +35,8 @@ static const std::unordered_map<std::string, StdlibModule> STDLIB_MODULES = {
     { "net",         { "", "xprt (xprt_net_*)", "TCP/UDP sockets + minimal HTTP/1.0 client, Result<_, IoError>; XPhage source in library/net" } },
     { "os",          { "", "xprt (xprt_sys_*)", "platform/env/process/argv/UTC time; XPhage source in library/os" } },
     { "crypt",       { "", "xprt (xprt_crypt_*, OpenSSL EVP loaded at runtime)", "hash/HMAC, AES-256-GCM, RSA OAEP/PSS, Ed25519, X25519, secure random, UUID, hex/base64/base32; XPhage source in library/crypt" } },
+    { "task",        { "", "xprt (xprt_task_*, OS threads)", "spawn/join OS-thread tasks from pulse() -> int closures, bounded int channels, atomic int, closure-guarded mutex; XPhage source in library/task" } },
+    { "gfx",         { "", "xprt (xprt_gfx_*, SDL2 + OpenGL loaded at runtime)", "window + 2D drawing + basic GL triangles via runtime-loaded SDL2 (no link-time dependency); XPhage source in library/gfx" } },
     { "ai",          { "", "", "DECLARED ONLY — signatures, no implementation yet (needs a model runtime); library/ai" } },
     { "solver",      { "", "", "DECLARED ONLY — signatures, no implementation yet; library/solver" } },
 };
