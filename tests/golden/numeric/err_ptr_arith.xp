@@ -1,0 +1,6 @@
+extern "C" pulse malloc(n: usize) -> *mut void
+pulse main() -> int {
+    atom p = malloc(8)
+    atom q = p + 8
+    return 0
+}
