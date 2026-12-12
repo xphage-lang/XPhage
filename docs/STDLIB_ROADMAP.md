@@ -43,7 +43,7 @@ platform-abstraction layer under `std/src/sys`. XPhage follows the same split:
 | 0.5 | numeric types `u8 i32 u64 f32 usize` ..., byte, `char` | **done** (`docs/NUMERIC_TYPES.md`) |
 | 0.6 | function values / closures (`\|x\| x * 2` parses; analyzer rejects `x`) | **done** (v0.1.1: `pulse(T) -> U` values, by-value snapshot captures) |
 | 0.7 | iterator protocol (`for-in` on Map yields a raw pair; XIL/LLVM lack `for-in` over Vec) | open |
-| 0.8 | FFI: C-ABI integer widths, no clash with libc header declarations | **done** for integer/float widths and `str` marshalling; pointers/structs by value still open |
+| 0.8 | FFI: C-ABI integer widths, no clash with libc header declarations | **done** for integer/float widths and `str` marshalling; raw pointers done (see library/README.md FFI matrix); structs by value still open |
 | 0.9 | dynamic dispatch (`dyn`) | open, needs design |
 | 0.10 | backend parity: XIL (2 known failures: multi-field variants; several Option/Result instantiations in one program), LLVM Map/Set, forge-payload enums, Vec ownership | **done** (XIL failures fixed; LLVM Map/Set runtime shipped; forge-payload enums work on LLVM; suite fully green on all three backends) |
 | 0.11 | `string` module written in XPhage on the `str`/`char` primitives (replaces the C++ prelude and sema whitelist; all backends) | **done** (`library/string/string.xh`, ~416 value-checked cases) |
