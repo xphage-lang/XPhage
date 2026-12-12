@@ -170,6 +170,64 @@ suites verify.
   works on transpiler/XIL/LLVM/xil-native, including the libc
   name-collision limit on the C++ backends and raw pointers
   being unsupported — is documented in `library/README.md`.
+- **Standard library expansion.** A new `csv` module
+  (`~link "csv"`): RFC 4180 parsing to `Result<Vec<Vec<str>>, str>`
+  (quoted fields, embedded newlines, doubled quotes; malformed
+  input is a named `Err`, never a partial parse), stringifying
+  with quoting exactly when required, header records as
+  `Vec<Map<str, str>>`, and delimiter variants for TSV/semicolon
+  data — written in XPhage, no native code, checked against
+  Python's `csv` module. Higher-order helpers now that closures
+  are first-class: `vec_map`/`vec_filter`/`vec_fold`/`vec_reduce`/
+  `vec_any`/`vec_all`/`vec_find`/`vec_position`/`vec_take`/
+  `vec_drop`/`vec_take_while`/`vec_drop_while`/`vec_partition`/
+  `vec_zip`/`vec_enumerate`/`vec_sort_by`/`vec_sorted_desc`/
+  `vec_min_by`/`vec_max_by`/`vec_chunk`/`vec_flatten`/
+  `vec_flat_map`/`vec_unique`/`vec_binary_search`/
+  `map_map_values` in `collections`, and `option_map`/
+  `option_and_then`/`option_filter`/`option_or_else`/
+  `option_flatten`/`result_map`/`result_map_err`/
+  `result_and_then`/`result_or_else` in `core` (when a closure
+  changes the element type, annotate its return type and the
+  binding). Plus: `str_split_once`/`str_rsplit_once`,
+  `str_strip_prefix`/`str_strip_suffix`, `str_common_prefix`,
+  `str_capitalize`, `str_url_encode`/`str_url_decode`,
+  radix parse/format (bases 2-36) and `str_levenshtein` in
+  `string`; `path_is_absolute`, `path_with_extension`,
+  `io_write_lines`, `io_append_line` in `io`;
+  `os_is_leap_year`, `os_weekday`/`os_weekday_name`,
+  `os_format_duration_ms` in `os`; `json_at_path` and
+  `json_merge` in `json`; `float_is_nan`/`float_is_infinite`/
+  `float_is_finite`, `hypot`, `math_isqrt` and `gcd_all` in
+  `math`. Identical on the transpiler, XIL and LLVM backends
+  (golden `tests/golden/stdlib/stdlib_expansion.xp` and
+  `csv_basic.xp`, Python-oracle expected output). Regular
+  expressions remain a package, not language core, as before.
+- **Raw-pointer FFI.** `*mut T` / `*const T` now work in extern
+  signatures, locals and returns on every backend (transpiler,
+  XIL, LLVM and xil-native): implicit conversion to
+  `*mut void`/`*const void` and `*mut T` to `*const T`,
+  explicit `cast` between pointers and integers and between
+  pointer types, pointer comparison, `&variable` address-of for
+  out-parameters (`sqlite3_open(name, &db)`), and `*p`
+  dereference for reading a typed pointer. The unsafe edges are
+  hard errors, never silent: pointer arithmetic and
+  pointer-to-float/str/bool casts are XP2064 (offset through an
+  explicit integer cast), dropping const or typing a `void*`
+  needs a cast, and address-of takes a plain variable only.
+  This fixes three backend bugs the work exposed: XIL spliced
+  the XPhage pointer spelling into generated C++ (extern pointer
+  signatures did not compile there at all), LLVM cast
+  pointer-to-int emitted an invalid bitcast and segfaulted, and
+  LLVM `p == q` on raw pointers was emitted as a string content
+  compare over foreign memory. Golden
+  `tests/golden/numeric/ffi_pointers.xp` (libc
+  malloc/memset/memcpy/memcmp) plus native case
+  `26_extern_pointers` verify identical behaviour everywhere.
+  Still not here: assignment through a dereference,
+  address-of fields/indices/temporaries, structs by value in
+  extern signatures, and any lifetime tracking — a raw pointer
+  is as unsafe as in C.
 - **`pulse() -> int` closures cross `extern "C"`** as a refcounted
   box `{ fn(env) -> int, env }` — the C ABI the task primitives
   are built on, available to user FFI too. Every other closure
@@ -178,6 +236,17 @@ suites verify.
 
 ### Fixed
 
+- XIL backend: top-level statements separated by a pulse
+  declaration (`beam "hi"`, a `pulse` definition, then more
+  statements) lowered to two functions both named `main`, and
+  the generated C++ did not compile. They now form one implicit
+  main, matching the transpiler and LLVM backends.
+- Transpiler backend: chained `Map.get` on a temporary receiver
+  (`rows.get(0).get(key)`) silently returned a wrong value — the
+  generated C++ took an iterator from one temporary map and
+  compared it with another temporary's `end()`. The receiver is
+  now bound once in both transpiler emission paths; XIL and LLVM
+  were already correct.
 - LLVM backend printed a spurious module-verify error for
   `pulse main() -> int` despite a correct exit code; the
   generated `main` now returns `i32` properly.
@@ -197,8 +266,8 @@ suites verify.
 
 ### Changed
 
-- Golden suite grown to **288 / 289 / 288 checks**
-  (transpiler / LLVM / XIL), all passing, plus the 31-check
+- Golden suite grown to **294 / 295 / 294 checks**
+  (transpiler / LLVM / XIL), all passing, plus the 32-check
   xil-native harness; `make test` now runs the native harness
   on x86_64 Linux (loudly skipped elsewhere).
 - The Docker image ships OpenSSL 3 at runtime so `crypt` and
@@ -253,8 +322,10 @@ suites verify.
 - Graphics is a basic SDL2/OpenGL binding: one window, main task
   only, no text rendering, image loading, audio, or
   matrices/camera/shaders/textures; Fusion UI remains roadmap.
-  Raw pointer types in `extern "C"` signatures are unsupported
-  (see the FFI matrix in `library/README.md`).
+  Raw pointers (see Added) carry no lifetime tracking and do
+  not support assignment through a dereference or structs by
+  value in extern signatures (see the FFI matrix in
+  `library/README.md`).
 
 ## [0.1.0] - 2026-12-11
 
