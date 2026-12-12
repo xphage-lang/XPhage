@@ -1,0 +1,27 @@
+~link "gfx"
+~link "os"
+
+// Headless drawing: SDL's dummy video driver gives a real
+// window + software renderer + pixel readback with no display.
+// On a machine without SDL2 the honest absent path runs instead;
+// the golden check accepts either, but a drawn frame must have
+// exactly the right pixels.
+pulse main() -> int {
+    os_env_set("SDL_VIDEODRIVER", "dummy")
+    if gfx_open("golden", 320, 240) {
+        gfx_clear(gfx_color(0, 0, 255, 255))
+        gfx_rect(10, 10, 100, 50, gfx_color(255, 0, 0, 255))
+        gfx_circle(200, 100, 30, gfx_color(0, 255, 0, 255))
+        gfx_line(0, 200, 319, 200, gfx_white)
+        gfx_present()
+        atom ok = gfx_read_pixel(20, 20) == gfx_red
+            && gfx_read_pixel(200, 100) == gfx_color(0, 255, 0, 255)
+            && gfx_read_pixel(300, 220) == gfx_blue
+            && gfx_poll()
+        gfx_close()
+        if ok { beam "drawn-ok" } else { beam "drawn-bad" }
+    } else {
+        beam "absent"
+    }
+    return 0
+}
