@@ -131,6 +131,17 @@ inline bool split_fn_type(const std::string& t,
     return true;
 }
 
+// The one closure shape with a C ABI: `pulse() -> int`, passed to
+// an `extern "C"` pulse as a pointer to a refcounted box
+// { int64_t (*fn)(void* env); void* env; } (the task module's
+// spawn/mutex primitives are built on it). Every other closure
+// type in an extern signature is a hard backend error.
+inline bool is_c_callback_type(const std::string& t) {
+    std::vector<std::string> params;
+    std::string ret;
+    return split_fn_type(t, params, ret) && params.empty() && ret == "int";
+}
+
 // Canonical spelling: "pulse(int, str) -> bool".
 inline std::string make_fn_type(const std::vector<std::string>& params,
                                 const std::string& ret) {
