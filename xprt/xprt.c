@@ -81,6 +81,110 @@
   #define xprt_sleep_ms(ms) usleep((useconds_t)((ms)*1000))
 #endif
 
+
+// ─────────────────────────────────────────────────────────────
+// Threading primitives (task module) + thread-safety basics
+//
+// Real OS threads: pthread on POSIX, Win32 (CreateThread +
+// SRWLOCK + CONDITION_VARIABLE, kernel32 only -- no winpthread
+// link dependency) on Windows. This block is the only place
+// that knows which; everything below uses xp_mutex_t/xp_cond_t.
+//
+// Thread-safety contract for the rest of xprt:
+//   * XpStr / closure-env refcounts are ATOMIC (below), so a
+//     value captured by a spawned closure can be retained and
+//     released from several tasks without corrupting the count.
+//     The string/env CONTENTS are immutable after creation
+//     except a captured `shadow` slot, whose mutation is the
+//     program's own data race to avoid (use task atomic /
+//     channel / mutex) -- exactly like a mutable global.
+//   * The fs/net/crypt scratch slots (result, errmsg, last
+//     kind, peer, result2) are THREAD-LOCAL: each task has its
+//     own, so io/os/net/crypt calls from concurrent tasks do
+//     not overwrite each other's results.
+//   * OpenSSL loading (TLS + crypt) is mutex-guarded once-only;
+//     TLS handle allocation is mutex-guarded. One socket/TLS
+//     handle used from two tasks at once is the program's race
+//     (the OS calls themselves are thread-safe; interleaving is
+//     unspecified).
+//   * EventBus handlers and Flux objects are NOT synchronized:
+//     register/subscribe before spawning, or guard with a task
+//     mutex. Program arguments are read-only after init.
+//   * panic (xprt_panic) exits the whole process (101) from
+//     whichever task panics; there is no per-task unwinding.
+// ─────────────────────────────────────────────────────────────
+#ifndef _WIN32
+  #include <pthread.h>
+  #include <sched.h>
+#endif
+#ifdef _MSC_VER
+  #define XP_TLS __declspec(thread)
+#else
+  #define XP_TLS _Thread_local
+#endif
+
+/* Atomic int64 helpers (refcounts, task atomics). */
+static int64_t xp_atomic_add(int64_t* p, int64_t d) {
+#ifdef _MSC_VER
+    return (int64_t)InterlockedAdd64((volatile LONG64*)p, (LONG64)d);
+#else
+    return __atomic_add_fetch(p, d, __ATOMIC_ACQ_REL);
+#endif
+}
+static int64_t xp_atomic_load(int64_t* p) {
+#ifdef _MSC_VER
+    return (int64_t)InterlockedCompareExchange64((volatile LONG64*)p, 0, 0);
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+static int64_t xp_atomic_swap(int64_t* p, int64_t v) {
+#ifdef _MSC_VER
+    return (int64_t)InterlockedExchange64((volatile LONG64*)p, (LONG64)v);
+#else
+    return __atomic_exchange_n(p, v, __ATOMIC_ACQ_REL);
+#endif
+}
+static int xp_atomic_cas(int64_t* p, int64_t expected, int64_t desired) {
+#ifdef _MSC_VER
+    return InterlockedCompareExchange64((volatile LONG64*)p,
+                                        (LONG64)desired, (LONG64)expected) == (LONG64)expected;
+#else
+    return __atomic_compare_exchange_n(p, &expected, desired, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+#endif
+}
+
+#ifdef _WIN32
+typedef SRWLOCK xp_mutex_t;
+#define XP_MUTEX_INIT SRWLOCK_INIT
+static void xp_mutex_init(xp_mutex_t* m) { InitializeSRWLock(m); }
+static void xp_mutex_lock(xp_mutex_t* m) { AcquireSRWLockExclusive(m); }
+static void xp_mutex_unlock(xp_mutex_t* m) { ReleaseSRWLockExclusive(m); }
+typedef CONDITION_VARIABLE xp_cond_t;
+static void xp_cond_init(xp_cond_t* c) { InitializeConditionVariable(c); }
+static void xp_cond_wait(xp_cond_t* c, xp_mutex_t* m) {
+    SleepConditionVariableSRW(c, m, INFINITE, 0);
+}
+static void xp_cond_signal(xp_cond_t* c) { WakeConditionVariable(c); }
+static void xp_cond_broadcast(xp_cond_t* c) { WakeAllConditionVariable(c); }
+#else
+typedef pthread_mutex_t xp_mutex_t;
+#define XP_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+static void xp_mutex_init(xp_mutex_t* m) { pthread_mutex_init(m, NULL); }
+static void xp_mutex_lock(xp_mutex_t* m) { pthread_mutex_lock(m); }
+static void xp_mutex_unlock(xp_mutex_t* m) { pthread_mutex_unlock(m); }
+typedef pthread_cond_t xp_cond_t;
+static void xp_cond_init(xp_cond_t* c) { pthread_cond_init(c, NULL); }
+static void xp_cond_wait(xp_cond_t* c, xp_mutex_t* m) { pthread_cond_wait(c, m); }
+static void xp_cond_signal(xp_cond_t* c) { pthread_cond_signal(c); }
+static void xp_cond_broadcast(xp_cond_t* c) { pthread_cond_broadcast(c); }
+#endif
+
+/* Guards one-time OpenSSL loading (TLS + crypt) and TLS handle
+   allocation, so first use from several tasks at once is safe. */
+static xp_mutex_t xp_load_mutex = XP_MUTEX_INIT;
+
 // ─────────────────────────────────────────────────────────────
 // XpStr
 // ─────────────────────────────────────────────────────────────
@@ -303,11 +407,11 @@ void xprt_str_free(XpStr* s) {
 }
 
 void xprt_str_retain(XpStr* s) {
-    if (s) s->refcount++;
+    if (s) xp_atomic_add(&s->refcount, 1);
 }
 
 void xprt_str_release(XpStr* s) {
-    if (s && --s->refcount <= 0) xprt_str_free(s);
+    if (s && xp_atomic_add(&s->refcount, -1) <= 0) xprt_str_free(s);
 }
 
 /* Closure environment blocks with a header (see xprt.h):
@@ -322,13 +426,13 @@ void* xprt_env_alloc_dtor(int64_t bytes, void (*dtor)(void* env)) {
 void* xprt_env_alloc(int64_t bytes) { return xprt_env_alloc_dtor(bytes, NULL); }
 
 void xprt_env_retain(void* env) {
-    if (env) ((XpEnvHeader*)env)[-1].refcount++;
+    if (env) xp_atomic_add(&((XpEnvHeader*)env)[-1].refcount, 1);
 }
 
 void xprt_env_release(void* env) {
     if (!env) return;
     XpEnvHeader* h = &((XpEnvHeader*)env)[-1];
-    if (--h->refcount <= 0) {
+    if (xp_atomic_add(&h->refcount, -1) <= 0) {
         if (h->dtor) h->dtor(env);
         free(h);
     }
@@ -338,7 +442,7 @@ void xprt_closure_retain(void* box) { xprt_env_retain(box); }
 void xprt_closure_release(void* box) {
     if (!box) return;
     XpEnvHeader* h = &((XpEnvHeader*)box)[-1];
-    if (--h->refcount <= 0) {
+    if (xp_atomic_add(&h->refcount, -1) <= 0) {
         void* env = ((void**)box)[1];
         xprt_env_release(env);
         free(h);
@@ -1190,8 +1294,8 @@ _Noreturn void xprt_panic(XpStr* msg) {
 //     read back with xprt_fs_result(). The slot is consumed
 //     immediately by the XPhage wrapper (it copies into an
 //     XPhage str at the call site), so no state is observable
-//     across calls. Single-threaded scratch, like the rest of
-//     xprt's stdlib support.
+//     across calls. Thread-local scratch: each task (OS thread) has
+//     its own slot, so concurrent io/net/crypt calls are safe.
 //   * xprt_fs_errmsg() returns the libc message (strerror) for
 //     the most recent failed fs/sys call, "" if none.
 // ─────────────────────────────────────────────────────────────
@@ -1205,10 +1309,10 @@ _Noreturn void xprt_panic(XpStr* msg) {
 #include <fcntl.h>
 #include <errno.h>
 
-static char*   xp_result_buf = NULL;
-static size_t  xp_result_cap = 0;
-static char    xp_errmsg_buf[256] = "";
-static int64_t xp_last_kind = 0;
+static XP_TLS char*   xp_result_buf = NULL;
+static XP_TLS size_t  xp_result_cap = 0;
+static XP_TLS char    xp_errmsg_buf[256] = "";
+static XP_TLS int64_t xp_last_kind = 0;
 
 static void xp_result_setn(const char* s, size_t n) {
     if (xp_result_cap < n + 1) {
@@ -1718,7 +1822,7 @@ const char* xprt_sys_read_line(const char* prompt) {
   #define MSG_NOSIGNAL 0
 #endif
 
-static char xp_net_peer_buf[128] = "";
+static XP_TLS char xp_net_peer_buf[128] = "";
 
 const char* xprt_net_last_peer(void) { return xp_net_peer_buf; }
 
@@ -2354,7 +2458,7 @@ static void* xp_dl_sym(xp_dl_t h, const char* n) { return dlsym(h, n); }
     do { xp_ossl.name = (void*)xp_dl_sym(lib, #name); \
          if (!xp_ossl.name) ok = 0; } while (0)
 
-static int64_t xp_tls_load(void) {
+static int64_t xp_tls_load_locked(void) {
     if (xp_ossl.loaded) return 0;
     if (xp_ossl.tried)
         return xp_net_fail(13, "OpenSSL library not found (install OpenSSL 3 or 4: libssl3/libssl4 / brew openssl@3 or openssl@4 / MSYS2 openssl)");
@@ -2412,6 +2516,13 @@ static int64_t xp_tls_load(void) {
     return 0;
 }
 
+static int64_t xp_tls_load(void) {
+    xp_mutex_lock(&xp_load_mutex);
+    int64_t r = xp_tls_load_locked();
+    xp_mutex_unlock(&xp_load_mutex);
+    return r;
+}
+
 /* kind-13 failure with the OpenSSL error queue text when present. */
 static int64_t xp_tls_fail(const char* what) {
     char detail[256] = "";
@@ -2429,15 +2540,18 @@ static int64_t xp_tls_fail(const char* what) {
 static struct { xp_ssl* ssl; xp_ssl_ctx* ctx; int64_t fd; } xp_tls_slots[XP_TLS_MAX];
 
 static int xp_tls_alloc(xp_ssl* ssl, xp_ssl_ctx* ctx, int64_t fd) {
-    for (int i = 0; i < XP_TLS_MAX; i++) {
+    int found = 0;
+    xp_mutex_lock(&xp_load_mutex);
+    for (int i = 0; i < XP_TLS_MAX && !found; i++) {
         if (!xp_tls_slots[i].ssl) {
             xp_tls_slots[i].ssl = ssl;
             xp_tls_slots[i].ctx = ctx;
             xp_tls_slots[i].fd = fd;
-            return i + 1;
+            found = i + 1;
         }
     }
-    return 0;
+    xp_mutex_unlock(&xp_load_mutex);
+    return found;
 }
 static int xp_tls_slot(int64_t h) {
     if (h < 1 || h > XP_TLS_MAX || !xp_tls_slots[h - 1].ssl) return -1;
@@ -2624,8 +2738,8 @@ int64_t xprt_tls_available(void) {
  * signatures are hex (PEM for RSA). Plaintext/message/data
  * are C strings, so they truncate at NUL like io/net str.
  * ───────────────────────────────────────────────────────────── */
-static char*  xp_result2_buf = NULL;
-static size_t xp_result2_cap = 0;
+static XP_TLS char*  xp_result2_buf = NULL;
+static XP_TLS size_t xp_result2_cap = 0;
 static void xp_result2_setn(const char* s, size_t n) {
     if (xp_result2_cap < n + 1) {
         size_t cap = n + 64;
@@ -2744,7 +2858,7 @@ static int64_t xp_crypt_fail(int64_t kind, const char* what) {
     return kind;
 }
 
-static int64_t xp_crypto_load(void) {
+static int64_t xp_crypto_load_locked(void) {
     if (xp_crypto.loaded) return 0;
     if (xp_crypto.tried)
         return xp_crypt_fail(8, "OpenSSL libcrypto not found (install OpenSSL 3 or 4: libssl3/libssl4 / brew openssl@3 or openssl@4 / MSYS2 openssl)");
@@ -2809,6 +2923,13 @@ static int64_t xp_crypto_load(void) {
         return xp_crypt_fail(8, "OpenSSL libcrypto found but missing required symbols (need OpenSSL 3.x or 4.x)");
     xp_crypto.loaded = 1;
     return 0;
+}
+
+static int64_t xp_crypto_load(void) {
+    xp_mutex_lock(&xp_load_mutex);
+    int64_t r = xp_crypto_load_locked();
+    xp_mutex_unlock(&xp_load_mutex);
+    return r;
 }
 
 /* hex helpers (encoding only) */
@@ -3412,4 +3533,721 @@ int64_t xprt_crypt_rand_token(int64_t n) {
     free(buf); free(out);
     xp_errmsg_buf[0] = '\0';
     return 0;
+}
+
+// ─────────────────────────────────────────────────────────────
+// TASK primitives (task stdlib module): OS threads, bounded
+// channels, atomic int, mutex. See xprt.h for the contract.
+//
+// Handle tables: one per kind, guarded by xp_task_table_mutex.
+// A handle encodes (generation << 32) | (slot + 1); freeing or
+// joining bumps the slot generation, so a stale handle never
+// aliases a later object. Channel/atomic/mutex objects are
+// heap-allocated and intentionally NOT freed on *_free (the
+// slot is released and the object marked dead): another task
+// may be blocked inside send/recv/with_lock holding the object
+// pointer, and waking it to a named panic is defined behaviour
+// where freeing under it would be use-after-free. The leak is
+// one small object per freed handle, bounded by the number of
+// handles a program creates and frees.
+// ─────────────────────────────────────────────────────────────
+typedef int64_t (*XpTaskFn)(void* env);
+static void xp_task_panic(const char* msg) { xprt_panic(xprt_str_new(msg)); }
+
+static XP_TLS int64_t xp_task_tls_id = -1;
+static int64_t xp_task_next_id = 0; /* atomic; main task is 0 */
+int64_t xprt_task_current_id(void) {
+    if (xp_task_tls_id < 0)
+        xp_task_tls_id = xp_atomic_add(&xp_task_next_id, 1) - 1;
+    return xp_task_tls_id;
+}
+void xprt_task_yield(void) {
+#ifdef _WIN32
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+
+typedef struct {
+    void* box;              /* closure box, retained by spawn */
+    int64_t result;
+    int state;              /* 0 running, 1 done, 2 joining */
+    int64_t owner_id;       /* task id of the spawned thread */
+#ifdef _WIN32
+    HANDLE thread;
+#else
+    pthread_t thread;
+#endif
+} XpTask;
+
+static xp_mutex_t xp_task_table_mutex = XP_MUTEX_INIT;
+#define XP_TASK_TABLE(T) \
+    static T** xp_##T##_slots = NULL; \
+    static int64_t* xp_##T##_gens = NULL; \
+    static int64_t xp_##T##_count = 0, xp_##T##_cap = 0
+
+/* Caller holds xp_task_table_mutex. Returns the encoded handle. */
+#define XP_TASK_TABLE_PUT(T, obj)                                       \
+    do {                                                                \
+        int64_t idx_ = -1;                                              \
+        for (int64_t i_ = 0; i_ < xp_##T##_count; i_++)                \
+            if (!xp_##T##_slots[i_]) { idx_ = i_; break; }              \
+        if (idx_ < 0) {                                                 \
+            if (xp_##T##_count == xp_##T##_cap) {                       \
+                int64_t ncap_ = xp_##T##_cap ? xp_##T##_cap * 2 : 16;   \
+                xp_##T##_slots = (T**)realloc(xp_##T##_slots,           \
+                    (size_t)ncap_ * sizeof(T*));                        \
+                xp_##T##_gens = (int64_t*)realloc(xp_##T##_gens,        \
+                    (size_t)ncap_ * sizeof(int64_t));                   \
+                if (!xp_##T##_slots || !xp_##T##_gens)                  \
+                    xp_task_panic("task: out of memory");               \
+                for (int64_t i_ = xp_##T##_cap; i_ < ncap_; i_++) {     \
+                    xp_##T##_slots[i_] = NULL; xp_##T##_gens[i_] = 1;   \
+                }                                                       \
+                xp_##T##_cap = ncap_;                                   \
+            }                                                           \
+            idx_ = xp_##T##_count++;                                    \
+        }                                                               \
+        xp_##T##_slots[idx_] = (obj);                                   \
+        handle = (xp_##T##_gens[idx_] << 32) | (idx_ + 1);              \
+    } while (0)
+
+/* Caller holds xp_task_table_mutex. NULL for a stale handle. */
+#define XP_TASK_TABLE_GET(T, handle)                                    \
+    (((handle) > 0 && ((handle) & 0xffffffffLL) >= 1 &&                 \
+      ((handle) & 0xffffffffLL) <= xp_##T##_count &&                    \
+      xp_##T##_gens[((handle) & 0xffffffffLL) - 1] == ((handle) >> 32)) \
+        ? xp_##T##_slots[((handle) & 0xffffffffLL) - 1] : NULL)
+
+/* Caller holds xp_task_table_mutex. Releases the slot. */
+#define XP_TASK_TABLE_DEL(T, handle)                                    \
+    do {                                                                \
+        int64_t idx_ = ((handle) & 0xffffffffLL) - 1;                   \
+        xp_##T##_slots[idx_] = NULL;                                    \
+        xp_##T##_gens[idx_]++;                                          \
+    } while (0)
+
+XP_TASK_TABLE(XpTask);
+
+static void xp_task_run(XpTask* t) {
+    t->owner_id = xprt_task_current_id();
+    void** box = (void**)t->box;
+    XpTaskFn fn = (XpTaskFn)box[0];
+    int64_t r = fn(box[1]);
+    xprt_closure_release(t->box);
+    xp_mutex_lock(&xp_task_table_mutex);
+    t->result = r;
+    t->state = 1;
+    xp_mutex_unlock(&xp_task_table_mutex);
+}
+#ifdef _WIN32
+static DWORD WINAPI xp_task_thread_proc(LPVOID p) { xp_task_run((XpTask*)p); return 0; }
+#else
+static void* xp_task_thread_proc(void* p) { xp_task_run((XpTask*)p); return NULL; }
+#endif
+
+int64_t xprt_task_spawn(void* closure_box) {
+    if (!closure_box || !((void**)closure_box)[0])
+        xp_task_panic("task_spawn: empty closure (it was never assigned a value)");
+    (void)xprt_task_current_id(); /* main task claims id 0 first */
+    XpTask* t = (XpTask*)calloc(1, sizeof(XpTask));
+    if (!t) xp_task_panic("task_spawn: out of memory");
+    t->box = closure_box;
+    t->owner_id = -1;
+    xprt_closure_retain(closure_box);
+    xp_mutex_lock(&xp_task_table_mutex);
+    int64_t handle;
+    XP_TASK_TABLE_PUT(XpTask, t);
+    xp_mutex_unlock(&xp_task_table_mutex);
+#ifdef _WIN32
+    t->thread = CreateThread(NULL, 0, xp_task_thread_proc, t, 0, NULL);
+    int ok = t->thread != NULL;
+#else
+    int ok = pthread_create(&t->thread, NULL, xp_task_thread_proc, t) == 0;
+#endif
+    if (!ok) {
+        xp_mutex_lock(&xp_task_table_mutex);
+        XP_TASK_TABLE_DEL(XpTask, handle);
+        xp_mutex_unlock(&xp_task_table_mutex);
+        xprt_closure_release(closure_box);
+        free(t);
+        xp_task_panic("task_spawn: could not create an OS thread");
+    }
+    return handle;
+}
+
+int64_t xprt_task_join(int64_t handle) {
+    xp_mutex_lock(&xp_task_table_mutex);
+    XpTask* t = XP_TASK_TABLE_GET(XpTask, handle);
+    if (!t) {
+        xp_mutex_unlock(&xp_task_table_mutex);
+        xp_task_panic("task_join: unknown or already-joined task handle");
+    }
+    if (t->state == 2) {
+        xp_mutex_unlock(&xp_task_table_mutex);
+        xp_task_panic("task_join: another task is already joining this handle");
+    }
+    if (t->owner_id >= 0 && t->owner_id == xprt_task_current_id()) {
+        xp_mutex_unlock(&xp_task_table_mutex);
+        xp_task_panic("task_join: a task cannot join itself");
+    }
+    t->state = 2;
+    xp_mutex_unlock(&xp_task_table_mutex);
+#ifdef _WIN32
+    WaitForSingleObject(t->thread, INFINITE);
+    CloseHandle(t->thread);
+#else
+    pthread_join(t->thread, NULL);
+#endif
+    int64_t r = t->result;
+    xp_mutex_lock(&xp_task_table_mutex);
+    XP_TASK_TABLE_DEL(XpTask, handle);
+    xp_mutex_unlock(&xp_task_table_mutex);
+    free(t);
+    return r;
+}
+
+/* ── bounded channel of int ─────────────────────────────────── */
+typedef struct {
+    xp_mutex_t mutex;
+    xp_cond_t not_empty, not_full;
+    int64_t* buf;
+    int64_t cap, head, len;
+    int closed, dead;
+} XpTaskChannel;
+XP_TASK_TABLE(XpTaskChannel);
+static XP_TLS int64_t xp_task_recv_ok_tls = 0;
+int64_t xprt_task_recv_ok(void) { return xp_task_recv_ok_tls; }
+
+static XpTaskChannel* xp_task_channel_of(int64_t handle, const char* what) {
+    xp_mutex_lock(&xp_task_table_mutex);
+    XpTaskChannel* c = XP_TASK_TABLE_GET(XpTaskChannel, handle);
+    xp_mutex_unlock(&xp_task_table_mutex);
+    if (!c) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "%s: unknown or freed channel handle", what);
+        xp_task_panic(msg);
+    }
+    return c;
+}
+
+int64_t xprt_task_channel(int64_t capacity) {
+    if (capacity < 1)
+        xp_task_panic("task_channel: capacity must be at least 1");
+    XpTaskChannel* c = (XpTaskChannel*)calloc(1, sizeof(XpTaskChannel));
+    if (!c) xp_task_panic("task_channel: out of memory");
+    c->buf = (int64_t*)malloc((size_t)capacity * sizeof(int64_t));
+    if (!c->buf) xp_task_panic("task_channel: out of memory");
+    c->cap = capacity;
+    xp_mutex_init(&c->mutex);
+    xp_cond_init(&c->not_empty);
+    xp_cond_init(&c->not_full);
+    xp_mutex_lock(&xp_task_table_mutex);
+    int64_t handle;
+    XP_TASK_TABLE_PUT(XpTaskChannel, c);
+    xp_mutex_unlock(&xp_task_table_mutex);
+    return handle;
+}
+
+void xprt_task_send(int64_t handle, int64_t value) {
+    XpTaskChannel* c = xp_task_channel_of(handle, "task_send");
+    xp_mutex_lock(&c->mutex);
+    while (c->len == c->cap && !c->closed && !c->dead)
+        xp_cond_wait(&c->not_full, &c->mutex);
+    if (c->dead) { xp_mutex_unlock(&c->mutex); xp_task_panic("task_send: channel was freed"); }
+    if (c->closed) { xp_mutex_unlock(&c->mutex); xp_task_panic("task_send: channel is closed"); }
+    c->buf[(c->head + c->len) % c->cap] = value;
+    c->len++;
+    xp_cond_signal(&c->not_empty);
+    xp_mutex_unlock(&c->mutex);
+}
+
+int64_t xprt_task_recv(int64_t handle) {
+    XpTaskChannel* c = xp_task_channel_of(handle, "task_recv");
+    xp_mutex_lock(&c->mutex);
+    while (c->len == 0 && !c->closed && !c->dead)
+        xp_cond_wait(&c->not_empty, &c->mutex);
+    if (c->dead) { xp_mutex_unlock(&c->mutex); xp_task_panic("task_recv: channel was freed"); }
+    if (c->len == 0) { /* closed and drained */
+        xp_mutex_unlock(&c->mutex);
+        xp_task_recv_ok_tls = 0;
+        return 0;
+    }
+    int64_t v = c->buf[c->head];
+    c->head = (c->head + 1) % c->cap;
+    c->len--;
+    xp_task_recv_ok_tls = 1;
+    xp_cond_signal(&c->not_full);
+    xp_mutex_unlock(&c->mutex);
+    return v;
+}
+
+void xprt_task_close(int64_t handle) {
+    XpTaskChannel* c = xp_task_channel_of(handle, "task_close");
+    xp_mutex_lock(&c->mutex);
+    c->closed = 1;
+    xp_cond_broadcast(&c->not_empty);
+    xp_cond_broadcast(&c->not_full);
+    xp_mutex_unlock(&c->mutex);
+}
+
+void xprt_task_channel_free(int64_t handle) {
+    XpTaskChannel* c = xp_task_channel_of(handle, "task_channel_free");
+    xp_mutex_lock(&xp_task_table_mutex);
+    XP_TASK_TABLE_DEL(XpTaskChannel, handle);
+    xp_mutex_unlock(&xp_task_table_mutex);
+    xp_mutex_lock(&c->mutex);
+    c->dead = 1;
+    xp_cond_broadcast(&c->not_empty);
+    xp_cond_broadcast(&c->not_full);
+    xp_mutex_unlock(&c->mutex);
+    /* object intentionally leaked: see the table comment above */
+}
+
+/* ── atomic int ─────────────────────────────────────────────── */
+typedef struct { int64_t value; int64_t dead; } XpTaskAtomic;
+XP_TASK_TABLE(XpTaskAtomic);
+
+static XpTaskAtomic* xp_task_atomic_of(int64_t handle, const char* what) {
+    xp_mutex_lock(&xp_task_table_mutex);
+    XpTaskAtomic* a = XP_TASK_TABLE_GET(XpTaskAtomic, handle);
+    xp_mutex_unlock(&xp_task_table_mutex);
+    if (!a || xp_atomic_load(&a->dead)) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "%s: unknown or freed atomic handle", what);
+        xp_task_panic(msg);
+    }
+    return a;
+}
+
+int64_t xprt_task_atomic_new(int64_t initial) {
+    XpTaskAtomic* a = (XpTaskAtomic*)calloc(1, sizeof(XpTaskAtomic));
+    if (!a) xp_task_panic("task_atomic: out of memory");
+    a->value = initial;
+    xp_mutex_lock(&xp_task_table_mutex);
+    int64_t handle;
+    XP_TASK_TABLE_PUT(XpTaskAtomic, a);
+    xp_mutex_unlock(&xp_task_table_mutex);
+    return handle;
+}
+int64_t xprt_task_atomic_get(int64_t h) {
+    return xp_atomic_load(&xp_task_atomic_of(h, "task_atomic_get")->value);
+}
+void xprt_task_atomic_set(int64_t h, int64_t v) {
+    xp_atomic_swap(&xp_task_atomic_of(h, "task_atomic_set")->value, v);
+}
+int64_t xprt_task_atomic_add(int64_t h, int64_t d) {
+    return xp_atomic_add(&xp_task_atomic_of(h, "task_atomic_add")->value, d);
+}
+int64_t xprt_task_atomic_swap(int64_t h, int64_t v) {
+    return xp_atomic_swap(&xp_task_atomic_of(h, "task_atomic_swap")->value, v);
+}
+int64_t xprt_task_atomic_cas(int64_t h, int64_t expected, int64_t desired) {
+    return xp_atomic_cas(&xp_task_atomic_of(h, "task_atomic_cas")->value,
+                         expected, desired) ? 1 : 0;
+}
+void xprt_task_atomic_free(int64_t h) {
+    XpTaskAtomic* a = xp_task_atomic_of(h, "task_atomic_free");
+    xp_mutex_lock(&xp_task_table_mutex);
+    XP_TASK_TABLE_DEL(XpTaskAtomic, h);
+    xp_mutex_unlock(&xp_task_table_mutex);
+    xp_atomic_swap(&a->dead, 1); /* object leaked: see table comment */
+}
+
+/* ── mutex (closure-guarded: the lock cannot be forgotten) ──── */
+typedef struct {
+    xp_mutex_t mutex;
+    int64_t owner; /* task id of holder, -1 when free (atomic) */
+    int64_t dead;
+} XpTaskMutex;
+XP_TASK_TABLE(XpTaskMutex);
+
+static XpTaskMutex* xp_task_mutex_of(int64_t handle, const char* what) {
+    xp_mutex_lock(&xp_task_table_mutex);
+    XpTaskMutex* m = XP_TASK_TABLE_GET(XpTaskMutex, handle);
+    xp_mutex_unlock(&xp_task_table_mutex);
+    if (!m || xp_atomic_load(&m->dead)) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "%s: unknown or freed mutex handle", what);
+        xp_task_panic(msg);
+    }
+    return m;
+}
+
+int64_t xprt_task_mutex_new(void) {
+    XpTaskMutex* m = (XpTaskMutex*)calloc(1, sizeof(XpTaskMutex));
+    if (!m) xp_task_panic("task_mutex: out of memory");
+    xp_mutex_init(&m->mutex);
+    m->owner = -1;
+    xp_mutex_lock(&xp_task_table_mutex);
+    int64_t handle;
+    XP_TASK_TABLE_PUT(XpTaskMutex, m);
+    xp_mutex_unlock(&xp_task_table_mutex);
+    return handle;
+}
+
+int64_t xprt_task_with_lock(int64_t handle, void* closure_box) {
+    if (!closure_box || !((void**)closure_box)[0])
+        xp_task_panic("task_with_lock: empty closure (it was never assigned a value)");
+    XpTaskMutex* m = xp_task_mutex_of(handle, "task_with_lock");
+    int64_t me = xprt_task_current_id();
+    if (xp_atomic_load(&m->owner) == me)
+        xp_task_panic("task_with_lock: mutex already held by this task (task mutexes are not recursive)");
+    xprt_closure_retain(closure_box);
+    xp_mutex_lock(&m->mutex);
+    if (xp_atomic_load(&m->dead)) {
+        xp_mutex_unlock(&m->mutex);
+        xprt_closure_release(closure_box);
+        xp_task_panic("task_with_lock: mutex was freed");
+    }
+    xp_atomic_swap(&m->owner, me);
+    void** box = (void**)closure_box;
+    int64_t r = ((XpTaskFn)box[0])(box[1]);
+    xp_atomic_swap(&m->owner, -1);
+    xp_mutex_unlock(&m->mutex);
+    xprt_closure_release(closure_box);
+    return r;
+}
+
+void xprt_task_mutex_free(int64_t handle) {
+    XpTaskMutex* m = xp_task_mutex_of(handle, "task_mutex_free");
+    if (xp_atomic_load(&m->owner) == xprt_task_current_id())
+        xp_task_panic("task_mutex_free: mutex is held by this task");
+    xp_mutex_lock(&xp_task_table_mutex);
+    XP_TASK_TABLE_DEL(XpTaskMutex, handle);
+    xp_mutex_unlock(&xp_task_table_mutex);
+    xp_atomic_swap(&m->dead, 1); /* object leaked: see table comment */
+}
+
+// ─────────────────────────────────────────────────────────────
+// GFX primitives (gfx stdlib module): SDL2 window + 2D renderer
+// + events, OpenGL basic triangles, BOTH loaded at runtime
+// (the OpenSSL pattern): no -lSDL2/-lGL link dependency, and a
+// machine without SDL2 gets gfx_available() == 0 plus a named
+// error instead of a dynamic-loader failure at program start.
+// One window at a time, main task only (SDL requirement).
+// ─────────────────────────────────────────────────────────────
+typedef struct { int32_t x, y, w, h; } XpSdlRect;
+static struct {
+    int tried, loaded;
+    int (*Init)(uint32_t);
+    void (*Quit)(void);
+    void* (*CreateWindow)(const char*, int, int, int, int, uint32_t);
+    void* (*CreateRenderer)(void*, int, uint32_t);
+    void (*DestroyRenderer)(void*);
+    void (*DestroyWindow)(void*);
+    int (*SetRenderDrawColor)(void*, uint8_t, uint8_t, uint8_t, uint8_t);
+    int (*RenderClear)(void*);
+    void (*RenderPresent)(void*);
+    int (*RenderFillRect)(void*, const XpSdlRect*);
+    int (*RenderDrawLine)(void*, int, int, int, int);
+    int (*RenderDrawPoint)(void*, int, int);
+    int (*RenderReadPixels)(void*, const XpSdlRect*, uint32_t, void*, int);
+    int (*PollEvent)(void*);
+    uint32_t (*GetMouseState)(int*, int*);
+    void (*Delay)(uint32_t);
+    uint32_t (*GetTicks)(void);
+    const char* (*GetError)(void);
+    void* (*GL_CreateContext)(void*);
+    void (*GL_SwapWindow)(void*);
+    int (*GL_SetAttribute)(int, int);
+} xp_sdl;
+static struct {
+    int tried, loaded;
+    void (*ClearColor)(float, float, float, float);
+    void (*Clear)(uint32_t);
+    void (*Begin)(uint32_t);
+    void (*End)(void);
+    void (*Color3f)(float, float, float);
+    void (*Vertex3f)(float, float, float);
+    void (*Flush)(void);
+    void (*ReadPixels)(int, int, int, int, uint32_t, uint32_t, void*);
+} xp_gl;
+
+static XP_TLS char xp_gfx_err[256] = "";
+static void* xp_gfx_window = NULL;
+static void* xp_gfx_renderer = NULL;
+static void* xp_gfx_glctx = NULL;
+static int xp_gfx_gl_mode = 0;
+static int xp_gfx_quit = 0;
+static uint8_t xp_gfx_keys[512];
+static int64_t xp_gfx_w = 0, xp_gfx_h = 0;
+
+static int64_t xp_gfx_fail(const char* msg) {
+    const char* sdl_err = (xp_sdl.loaded && xp_sdl.GetError) ? xp_sdl.GetError() : "";
+    if (sdl_err && sdl_err[0])
+        snprintf(xp_gfx_err, sizeof xp_gfx_err, "%s: %s", msg, sdl_err);
+    else
+        snprintf(xp_gfx_err, sizeof xp_gfx_err, "%s", msg);
+    return 0;
+}
+const char* xprt_gfx_last_error(void) { return xp_gfx_err; }
+
+#define XP_SDL_SYM(name) \
+    do { xp_sdl.name = (void*)xp_dl_sym(lib, "SDL_" #name); \
+         if (!xp_sdl.name) ok = 0; } while (0)
+static int xp_sdl_load_locked(void) {
+    if (xp_sdl.loaded) return 1;
+    if (xp_sdl.tried) return 0;
+    xp_sdl.tried = 1;
+    static const char* names[] = {
+#ifdef _WIN32
+        "SDL2.dll",
+#elif defined(__APPLE__)
+        "libSDL2-2.0.0.dylib", "/opt/homebrew/lib/libSDL2-2.0.0.dylib",
+        "/usr/local/lib/libSDL2-2.0.0.dylib", "libSDL2.dylib",
+#else
+        "libSDL2-2.0.so.0", "libSDL2.so",
+#endif
+        NULL
+    };
+    xp_dl_t lib = NULL;
+    for (int i = 0; names[i] && !lib; i++) lib = xp_dl_open(names[i]);
+    if (!lib) {
+        snprintf(xp_gfx_err, sizeof xp_gfx_err,
+                 "SDL2 library not found (install SDL2: libsdl2-2.0-0 / brew sdl2 / SDL2.dll next to the program)");
+        return 0;
+    }
+    int ok = 1;
+    XP_SDL_SYM(Init); XP_SDL_SYM(Quit); XP_SDL_SYM(CreateWindow);
+    XP_SDL_SYM(CreateRenderer); XP_SDL_SYM(DestroyRenderer);
+    XP_SDL_SYM(DestroyWindow); XP_SDL_SYM(SetRenderDrawColor);
+    XP_SDL_SYM(RenderClear); XP_SDL_SYM(RenderPresent);
+    XP_SDL_SYM(RenderFillRect); XP_SDL_SYM(RenderDrawLine);
+    XP_SDL_SYM(RenderDrawPoint); XP_SDL_SYM(RenderReadPixels);
+    XP_SDL_SYM(PollEvent); XP_SDL_SYM(GetMouseState);
+    XP_SDL_SYM(Delay); XP_SDL_SYM(GetTicks); XP_SDL_SYM(GetError);
+    XP_SDL_SYM(GL_CreateContext); XP_SDL_SYM(GL_SwapWindow);
+    XP_SDL_SYM(GL_SetAttribute);
+    if (!ok) {
+        snprintf(xp_gfx_err, sizeof xp_gfx_err,
+                 "SDL2 library found but missing required symbols (need SDL 2.x)");
+        return 0;
+    }
+    xp_sdl.loaded = 1;
+    return 1;
+}
+static int xp_sdl_load(void) {
+    xp_mutex_lock(&xp_load_mutex);
+    int r = xp_sdl_load_locked();
+    xp_mutex_unlock(&xp_load_mutex);
+    return r;
+}
+int64_t xprt_gfx_available(void) { return xp_sdl_load() ? 1 : 0; }
+
+#define XP_GL_SYM(name) \
+    do { xp_gl.name = (void*)xp_dl_sym(lib, "gl" #name); \
+         if (!xp_gl.name) ok = 0; } while (0)
+static int xp_gl_load_locked(void) {
+    if (xp_gl.loaded) return 1;
+    if (xp_gl.tried) return 0;
+    xp_gl.tried = 1;
+    static const char* names[] = {
+#ifdef _WIN32
+        "opengl32.dll",
+#elif defined(__APPLE__)
+        "/System/Library/Frameworks/OpenGL.framework/OpenGL",
+#else
+        "libGL.so.1", "libGL.so",
+#endif
+        NULL
+    };
+    xp_dl_t lib = NULL;
+    for (int i = 0; names[i] && !lib; i++) lib = xp_dl_open(names[i]);
+    if (!lib) {
+        snprintf(xp_gfx_err, sizeof xp_gfx_err,
+                 "OpenGL library not found (install Mesa/libGL, or use the 2D gfx_open)");
+        return 0;
+    }
+    int ok = 1;
+    XP_GL_SYM(ClearColor); XP_GL_SYM(Clear); XP_GL_SYM(Begin);
+    XP_GL_SYM(End); XP_GL_SYM(Color3f); XP_GL_SYM(Vertex3f);
+    XP_GL_SYM(Flush); XP_GL_SYM(ReadPixels);
+    if (!ok) {
+        snprintf(xp_gfx_err, sizeof xp_gfx_err,
+                 "OpenGL library found but missing required symbols");
+        return 0;
+    }
+    xp_gl.loaded = 1;
+    return 1;
+}
+static int xp_gl_load(void) {
+    xp_mutex_lock(&xp_load_mutex);
+    int r = xp_gl_load_locked();
+    xp_mutex_unlock(&xp_load_mutex);
+    return r;
+}
+
+int64_t xprt_gfx_open(const char* title, int64_t w, int64_t h, int64_t gl) {
+    if (xp_gfx_window) return xp_gfx_fail("gfx_open: a window is already open (gfx_close first)");
+    if (w < 1 || h < 1) return xp_gfx_fail("gfx_open: width and height must be at least 1");
+    if (!xp_sdl_load()) return 0;
+    if (gl && !xp_gl_load()) return 0;
+    if (xp_sdl.Init(0x20 /* SDL_INIT_VIDEO */) != 0)
+        return xp_gfx_fail("gfx_open: SDL_Init failed (no display?)");
+    uint32_t flags = 0x4 /* SDL_WINDOW_SHOWN */;
+    if (gl) {
+        flags |= 0x2; /* SDL_WINDOW_OPENGL */
+        xp_sdl.GL_SetAttribute(17 /* SDL_GL_CONTEXT_MAJOR_VERSION */, 2);
+        xp_sdl.GL_SetAttribute(18 /* SDL_GL_CONTEXT_MINOR_VERSION */, 1);
+    }
+    xp_gfx_window = xp_sdl.CreateWindow(title ? title : "XPhage",
+                                        0x2fff0000, 0x2fff0000,
+                                        (int)w, (int)h, flags);
+    if (!xp_gfx_window) {
+        int64_t r = xp_gfx_fail("gfx_open: SDL_CreateWindow failed");
+        xp_sdl.Quit();
+        return r;
+    }
+    xp_gfx_w = w; xp_gfx_h = h; xp_gfx_gl_mode = gl ? 1 : 0;
+    xp_gfx_quit = 0;
+    memset(xp_gfx_keys, 0, sizeof xp_gfx_keys);
+    if (gl) {
+        xp_gfx_glctx = xp_sdl.GL_CreateContext(xp_gfx_window);
+        if (!xp_gfx_glctx) {
+            int64_t r = xp_gfx_fail("gfx_open: SDL_GL_CreateContext failed");
+            xprt_gfx_close();
+            return r;
+        }
+    } else {
+        xp_gfx_renderer = xp_sdl.CreateRenderer(xp_gfx_window, -1, 0);
+        if (!xp_gfx_renderer) {
+            int64_t r = xp_gfx_fail("gfx_open: SDL_CreateRenderer failed");
+            xprt_gfx_close();
+            return r;
+        }
+    }
+    xp_gfx_err[0] = '\0';
+    return 1;
+}
+
+void xprt_gfx_close(void) {
+    if (!xp_sdl.loaded) return;
+    if (xp_gfx_renderer) { xp_sdl.DestroyRenderer(xp_gfx_renderer); xp_gfx_renderer = NULL; }
+    if (xp_gfx_window) { xp_sdl.DestroyWindow(xp_gfx_window); xp_gfx_window = NULL; }
+    xp_gfx_glctx = NULL;
+    xp_gfx_w = xp_gfx_h = 0;
+}
+
+int64_t xprt_gfx_poll(void) {
+    if (!xp_gfx_window) return 0;
+    /* SDL_Event is a 56-byte union; type is the first uint32.
+       Keyboard: keysym.scancode is the int32 at byte 16. */
+    uint8_t ev[64];
+    while (xp_sdl.PollEvent(ev)) {
+        uint32_t type;
+        memcpy(&type, ev, 4);
+        if (type == 0x100 /* SDL_QUIT */) xp_gfx_quit = 1;
+        else if (type == 0x300 || type == 0x301) { /* KEYDOWN/KEYUP */
+            int32_t sc;
+            memcpy(&sc, ev + 16, 4);
+            if (sc >= 0 && sc < 512)
+                xp_gfx_keys[sc] = (type == 0x300) ? 1 : 0;
+            if (type == 0x300 && sc == 41 /* SDL_SCANCODE_ESCAPE */)
+                xp_gfx_quit = 1;
+        }
+    }
+    return xp_gfx_quit ? 0 : 1;
+}
+int64_t xprt_gfx_key_down(int64_t scancode) {
+    if (scancode < 0 || scancode >= 512) return 0;
+    return xp_gfx_keys[scancode] ? 1 : 0;
+}
+int64_t xprt_gfx_mouse_x(void) {
+    if (!xp_sdl.loaded) return 0;
+    int x = 0, y = 0; xp_sdl.GetMouseState(&x, &y); return x;
+}
+int64_t xprt_gfx_mouse_y(void) {
+    if (!xp_sdl.loaded) return 0;
+    int x = 0, y = 0; xp_sdl.GetMouseState(&x, &y); return y;
+}
+int64_t xprt_gfx_mouse_down(void) {
+    if (!xp_sdl.loaded) return 0;
+    return (int64_t)xp_sdl.GetMouseState(NULL, NULL);
+}
+
+static void xp_gfx_set_color(int64_t color) {
+    xp_sdl.SetRenderDrawColor(xp_gfx_renderer,
+        (uint8_t)(color >> 24), (uint8_t)(color >> 16),
+        (uint8_t)(color >> 8), (uint8_t)color);
+}
+void xprt_gfx_clear(int64_t color) {
+    if (!xp_gfx_renderer) return;
+    xp_gfx_set_color(color);
+    xp_sdl.RenderClear(xp_gfx_renderer);
+}
+void xprt_gfx_rect(int64_t x, int64_t y, int64_t w, int64_t h, int64_t color) {
+    if (!xp_gfx_renderer) return;
+    xp_gfx_set_color(color);
+    XpSdlRect r = { (int32_t)x, (int32_t)y, (int32_t)w, (int32_t)h };
+    xp_sdl.RenderFillRect(xp_gfx_renderer, &r);
+}
+void xprt_gfx_line(int64_t x1, int64_t y1, int64_t x2, int64_t y2, int64_t color) {
+    if (!xp_gfx_renderer) return;
+    xp_gfx_set_color(color);
+    xp_sdl.RenderDrawLine(xp_gfx_renderer, (int)x1, (int)y1, (int)x2, (int)y2);
+}
+void xprt_gfx_point(int64_t x, int64_t y, int64_t color) {
+    if (!xp_gfx_renderer) return;
+    xp_gfx_set_color(color);
+    xp_sdl.RenderDrawPoint(xp_gfx_renderer, (int)x, (int)y);
+}
+void xprt_gfx_present(void) {
+    if (xp_gfx_renderer) xp_sdl.RenderPresent(xp_gfx_renderer);
+}
+int64_t xprt_gfx_read_pixel(int64_t x, int64_t y) {
+    if (!xp_gfx_renderer) return -1;
+    uint32_t px = 0;
+    XpSdlRect r = { (int32_t)x, (int32_t)y, 1, 1 };
+    /* SDL_PIXELFORMAT_ABGR8888 (0x16762004) lands in the register
+       as 0xAABBGGRR on little-endian; repack to 0xRRGGBBAA. */
+    if (xp_sdl.RenderReadPixels(xp_gfx_renderer, &r, 0x16762004u, &px, 4) != 0)
+        return -1;
+    return (int64_t)(((px & 0xffu) << 24) | ((px & 0xff00u) << 8) |
+                     ((px >> 8) & 0xff00u) | (px >> 24));
+}
+
+/* GL triangles, immediate mode: clear begins the batch, each
+   vertex emits, present ends/flushes/swaps. Reading a pixel
+   after the vertices and before present is well-defined. */
+void xprt_gfx_gl_clear(int64_t color) {
+    if (!xp_gl.loaded || !xp_gfx_glctx) return;
+    xp_gl.ClearColor((float)((color >> 24) & 0xff) / 255.0f,
+                     (float)((color >> 16) & 0xff) / 255.0f,
+                     (float)((color >> 8) & 0xff) / 255.0f,
+                     (float)(color & 0xff) / 255.0f);
+    xp_gl.Clear(0x4000 /* GL_COLOR_BUFFER_BIT */);
+    xp_gl.Begin(0x0004 /* GL_TRIANGLES */);
+}
+void xprt_gfx_gl_vertex(double x, double y, double z, int64_t color) {
+    if (!xp_gl.loaded || !xp_gfx_glctx) return;
+    xp_gl.Color3f((float)((color >> 24) & 0xff) / 255.0f,
+                  (float)((color >> 16) & 0xff) / 255.0f,
+                  (float)((color >> 8) & 0xff) / 255.0f);
+    xp_gl.Vertex3f((float)x, (float)y, (float)z);
+}
+void xprt_gfx_gl_present(void) {
+    if (!xp_gl.loaded || !xp_gfx_glctx) return;
+    xp_gl.End();
+    xp_gl.Flush();
+    xp_sdl.GL_SwapWindow(xp_gfx_window);
+}
+int64_t xprt_gfx_gl_read_pixel(int64_t x, int64_t y) {
+    if (!xp_gl.loaded || !xp_gfx_glctx) return -1;
+    uint8_t px[4] = {0, 0, 0, 0};
+    /* GL origin is bottom-left; flip y to match 2D coordinates. */
+    xp_gl.ReadPixels((int)x, (int)(xp_gfx_h - 1 - y), 1, 1,
+                     0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */, px);
+    return ((int64_t)px[0] << 24) | ((int64_t)px[1] << 16) |
+           ((int64_t)px[2] << 8) | (int64_t)px[3];
+}
+void xprt_gfx_delay(int64_t ms) {
+    if (ms <= 0) return;
+    if (xp_sdl_load()) xp_sdl.Delay((uint32_t)ms);
+    else xprt_sleep_ms(ms);
+}
+int64_t xprt_gfx_ticks(void) {
+    if (!xp_sdl_load()) return 0;
+    return (int64_t)xp_sdl.GetTicks();
 }
