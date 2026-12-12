@@ -5,7 +5,7 @@
 > procedure and working rules. Everything it describes as pending
 > has since landed: v0.1.0 shipped 2026-12-11 (the first real
 > stable release, with XPM/Spore/xforge and a real `net` module),
-> and the upcoming v0.1.1 adds closures/function values, XIL
+> and v0.1.1 adds closures/function values, XIL
 > native codegen, `crypt`, `task` concurrency and `gfx` graphics.
 > For the current state see `CHANGELOG.md` (`[Unreleased]`),
 > `library/README.md` and `RELEASING.md`. The checkpoint-zip
