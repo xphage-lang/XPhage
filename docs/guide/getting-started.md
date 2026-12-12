@@ -29,7 +29,7 @@ Check it works:
 ```bash
 ./build/llvm/xphage --libs    # lists the standard library modules
 make check                    # golden suite, transpiler backend
-make check BACKEND=llvm       # golden suite, LLVM backend (278 checks)
+make check BACKEND=llvm       # golden suite, LLVM backend (288 checks)
 make check-native             # xil-native harness (x86_64 Linux)
 ```
 
@@ -77,7 +77,10 @@ Import a module with `~link "<name>"` — the only import form. Working
 modules (implemented in XPhage, all main backends): `core`, `string`,
 `math`, `io`, `os`, `collections`, `json`, `net` (TCP/UDP, HTTP,
 TLS), `crypt` (hashing/HMAC/AES-GCM/RSA/Ed25519/X25519/random/
-UUID/encoding via runtime-loaded OpenSSL). Declared-only stubs
+UUID/encoding via runtime-loaded OpenSSL), `task` (OS-thread
+concurrency: spawn/join, channels, atomic int, mutex) and `gfx`
+(window + 2D/GL drawing and Vulkan enumeration/compute over
+runtime-loaded SDL2/OpenGL/Vulkan). Declared-only stubs
 (signatures exist, calling them is a compile-time error): `ai`,
 `solver`.
 
@@ -107,7 +110,8 @@ types and `char`: `docs/NUMERIC_TYPES.md`.
   live in their publishers' own git repositories, pinned by
   commit and SHA-256. See the book, Chapters 14–15.
 - Closures/function values, command-line argument access
-  (`os_argc`/`os_arg`/`os_args`) and networking are all in.
+  (`os_argc`/`os_arg`/`os_args`), networking, OS-thread
+  concurrency (`task`) and basic graphics (`gfx`) are all in.
 
 ## What does not exist yet
 
