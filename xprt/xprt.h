@@ -382,6 +382,26 @@ int64_t xprt_gfx_gl_read_pixel(int64_t x, int64_t y);
 void    xprt_gfx_delay(int64_t ms);
 int64_t xprt_gfx_ticks(void);
 
+// ── Vulkan primitives (gfx module, runtime-loaded) ──────────
+// libvulkan/vulkan-1.dll loaded at runtime like SDL2/OpenSSL:
+// no link-time dependency. Subset: instance + physical-device
+// enumeration and a compute buffer multiplied on-device by an
+// embedded SPIR-V shader (push-constant factor). No swapchain/
+// rendering yet. Status 1 ok / 0 fail (xprt_vk_last_error()).
+int64_t xprt_vk_available(void);
+const char* xprt_vk_last_error(void);
+int64_t xprt_vk_init(void);
+void    xprt_vk_shutdown(void);
+int64_t xprt_vk_device_count(void);
+const char* xprt_vk_device_name(int64_t index);
+int64_t xprt_vk_device_type(int64_t index);
+const char* xprt_vk_api_version(void);
+int64_t xprt_vk_buffer_new(int64_t count);
+void    xprt_vk_buffer_set(int64_t handle, int64_t index, int64_t value);
+int64_t xprt_vk_buffer_get(int64_t handle, int64_t index);
+int64_t xprt_vk_compute_mul(int64_t handle, int64_t factor);
+void    xprt_vk_buffer_free(int64_t handle);
+
 // ── GC / arena (Phase 8+) ────────────────────────────────────
 void    xprt_gc_collect(void);
 
