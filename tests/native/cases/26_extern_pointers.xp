@@ -1,0 +1,38 @@
+// Raw-pointer FFI: *mut T / *const T in extern signatures, locals
+// and casts, identical on transpiler / XIL / LLVM (and xil-native,
+// tests/native/cases/26_extern_pointers.xp). libc malloc/memset/
+// memcpy/memcmp are the foreign side; no user library needed.
+extern "C" {
+    pulse malloc(n: usize) -> *mut void
+    pulse free(p: *mut void) -> void
+    pulse memset(p: *mut void, v: i32, n: usize) -> *mut void
+    pulse memcpy(dst: *mut void, src: *const void, n: usize) -> *mut void
+    pulse memcmp(a: *const void, b: *const void, n: usize) -> i32
+}
+pulse main() -> int {
+    shadow p: *mut void = cast(0, *mut void)
+    beam cast(p, int) == 0
+    p = malloc(16)
+    beam cast(p, int) != 0
+    memset(p, 65, 4)
+    atom q = malloc(16)
+    memcpy(q, p, 4)
+    beam memcmp(p, q, 4)
+    beam p == q
+    beam p != q
+    atom typed: *mut int = cast(p, *mut int)
+    beam typed == cast(p, *mut int)
+    atom offset: *mut void = cast(cast(p, int) + 8, *mut void)
+    memset(offset, 66, 4)
+    beam memcmp(offset, p, 4) != 0
+    shadow local = 2718
+    atom lp: *mut int = &local
+    beam *lp
+    atom cell: *mut int = cast(malloc(8), *mut int)
+    memset(cell, 0, 8)
+    beam *cell
+    free(cell)
+    free(p)
+    free(q)
+    return 0
+}
