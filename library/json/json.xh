@@ -804,3 +804,93 @@ pulse jsonx_parse_object(p: mut_ref JsonParser) -> Result<Json, JsonError> {
     }
     return Result.Err(jsonx_err(p, "unterminated object"))
 }
+
+// ============================================================ path / merge additions
+
+// Navigate by a dotted path: object keys and array indices mixed,
+// e.g. json_at_path(doc, "users.0.name"). An empty path returns the
+// value itself. None when any step is absent, out of range, or the
+// wrong kind -- never a panic. Keys containing a literal dot cannot
+// be addressed this way; use json_get for those.
+pulse json_at_path(v: ref Json, path: str) -> Option<Json> {
+    if path == "" { return Option.Some(v) }
+    atom parts = str_split(path, ".")
+    shadow cur: Json = v
+    for i in 0..parts.len() {
+        atom part = parts.get(i)
+        atom kind = json_kind(cur)
+        if kind == "object" {
+            atom next = json_get(cur, part)
+            probe next {
+                diverge Option.Some(x) -> { cur = x }
+                diverge Option.None -> { return Option.None }
+            }
+        } elif kind == "array" {
+            atom idx = str_parse_int(part)
+            probe idx {
+                diverge Result.Ok(n) -> {
+                    atom next = json_at(cur, n)
+                    probe next {
+                        diverge Option.Some(x) -> { cur = x }
+                        diverge Option.None -> { return Option.None }
+                    }
+                }
+                diverge Result.Err(e) -> { return Option.None }
+            }
+        } else {
+            return Option.None
+        }
+    }
+    return Option.Some(cur)
+}
+
+// Shallow merge of two objects: keys in `b` win. None when either
+// side is not an object -- merging anything else would be guessing.
+// Neither input is modified.
+pulse json_merge(a: ref Json, b: ref Json) -> Option<Json> {
+    if json_kind(a) != "object" || json_kind(b) != "object" {
+        return Option.None
+    }
+    shadow out = json_object_empty()
+    atom akeys = json_keys(a)
+    probe akeys {
+        diverge Option.Some(keys) -> {
+            for i in 0..keys.len() {
+                atom k = keys.get(i)
+                atom val = json_get(a, k)
+                probe val {
+                    diverge Option.Some(x) -> {
+                        atom merged = json_set(out, k, x)
+                        probe merged {
+                            diverge Option.Some(m) -> { out = m }
+                            diverge Option.None -> { return Option.None }
+                        }
+                    }
+                    diverge Option.None -> { return Option.None }
+                }
+            }
+        }
+        diverge Option.None -> { return Option.None }
+    }
+    atom bkeys = json_keys(b)
+    probe bkeys {
+        diverge Option.Some(keys) -> {
+            for i in 0..keys.len() {
+                atom k = keys.get(i)
+                atom val = json_get(b, k)
+                probe val {
+                    diverge Option.Some(x) -> {
+                        atom merged = json_set(out, k, x)
+                        probe merged {
+                            diverge Option.Some(m) -> { out = m }
+                            diverge Option.None -> { return Option.None }
+                        }
+                    }
+                    diverge Option.None -> { return Option.None }
+                }
+            }
+        }
+        diverge Option.None -> { return Option.None }
+    }
+    return Option.Some(out)
+}
