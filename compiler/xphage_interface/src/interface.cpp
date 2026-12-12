@@ -303,7 +303,8 @@ static bool try_llvm_backend(const Program& prog, const CompileConfig& cfg,
     std::string xprt_lib = find_xprt_lib();
 
     bool linked = xphage::codegen_llvm::link_binary(
-        {obj_path}, xprt_lib, exe_path(cfg.output_path), cfg.verbose);
+        {obj_path}, xprt_lib, exe_path(cfg.output_path), cfg.verbose,
+        cfg.link_libs);
     if (!linked) {
         res.errors.push_back("Link failed. Object: " + obj_path);
         return finish(false);
@@ -822,7 +823,7 @@ static Program resolve_module(const std::string& name,
 // names are resolved here.
 static const std::unordered_set<std::string>& stdlib_module_names() {
     static const std::unordered_set<std::string> names = {
-        "core", "io", "math", "string", "collections", "net", "os", "crypt", "ai", "solver", "json"
+        "core", "io", "math", "string", "collections", "net", "os", "crypt", "ai", "solver", "json", "task", "gfx"
     };
     return names;
 }
