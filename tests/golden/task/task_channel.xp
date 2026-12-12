@@ -1,0 +1,54 @@
+~link "task"
+
+pulse main() -> int {
+    // Bounded channel (capacity 2 < 5 values: the producer blocks
+    // until the consumer drains -- backpressure, deterministic sum)
+    atom ch = task_channel(2)
+    atom prod = task_spawn(|| -> int {
+        shadow i = 1
+        while i <= 5 { task_send(ch, i * i)  i += 1 }
+        task_close(ch)
+        return 0
+    })
+    shadow sum = 0
+    shadow done = false
+    while !done {
+        probe task_recv(ch) {
+            diverge Option.Some(v) -> { sum += v }
+            diverge Option.None -> { done = true }
+        }
+    }
+    beam sum
+    beam task_join(prod)
+    // recv_or fallback on the closed, drained channel
+    beam task_recv_or(ch, -1)
+    task_channel_free(ch)
+
+    // Many producers, one consumer: sum is order-independent
+    atom ch2 = task_channel(4)
+    shadow handles: Vec<int> = spawn Vec<int> {}
+    shadow t = 0
+    while t < 4 {
+        atom start = t * 25
+        handles.push(task_spawn(|| -> int {
+            shadow i = 1
+            while i <= 25 { task_send(ch2, start + i)  i += 1 }
+            return 0
+        }))
+        t += 1
+    }
+    shadow total = 0
+    shadow received = 0
+    while received < 100 {
+        total += task_recv_or(ch2, 0)
+        received += 1
+    }
+    shadow j = 0
+    while j < handles.len() { task_join(handles.get(j))  j += 1 }
+    beam total
+    beam received
+    task_close(ch2)
+    beam task_recv_or(ch2, -2)
+    task_channel_free(ch2)
+    return 0
+}
