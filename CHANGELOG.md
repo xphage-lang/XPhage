@@ -23,6 +23,8 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-12
+
 ### Added
 
 - The XIL native backend (`--backend=xil-native`) now compiles
