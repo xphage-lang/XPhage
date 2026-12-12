@@ -65,6 +65,10 @@ check_eq_only() {
 err_code() { run "$@" | sed 's/\x1b\[[0-9;]*m//g' | grep -o 'XP[0-9]\{4\}' | head -1; }
 section() { echo -e "\n${C}── $1 ──${X}"; }
 
+section "Implicit main (top-level statements, pulse declarations interleaved)"
+check_eq "top-level beam + pulse + beam (one implicit main)" "$(run "$DIR/implicit_main.xp")" "Hello, world!
+Hello, XPhage!"
+
 section "Calculator (3 file formats)"
 CALC_EXP="calc=42
 sq(7)=49
@@ -427,6 +431,17 @@ check_eq "impl Ord for u8/i32 through a generic bound; i64/f64/byte aliases" "$(
 check_eq "extern "C" with exact-width i32 / usize signatures" "$(run "$DIR/numeric/ffi_widths.xp")" "65
 true
 5"
+check_eq "extern \"C\" raw pointers (*mut/*const, casts, compare; libc malloc/memcpy)" "$(run "$DIR/numeric/ffi_pointers.xp")" "true
+true
+0
+false
+true
+true
+true
+2718
+0"
+check_eq "XP2064 raw-pointer arithmetic is a hard error" "$(err_code "$DIR/numeric/err_ptr_arith.xp")" "XP2064"
+check_eq "XP2064 raw-pointer cast to float is a hard error" "$(err_code "$DIR/numeric/err_ptr_cast.xp")" "XP2064"
 check_eq "generic T: Numeric arithmetic wraps per concrete type after monomorphization" "$(run "$DIR/numeric/generic_numeric.xp")" "44
 3.75
 7
@@ -598,6 +613,8 @@ check_eq "os: argv values from harness-supplied arguments" "$OS_ARGS_GOT" "$OS_A
 section "stdlib: collections (typed generic helpers in XPhage over builtin Vec/Map/Set; Python oracle)"
 check_file "collections: method surface — Map/Set/Vec ops, overwrite, remove counts, clear/is_empty (15 checks)" "$DIR/stdlib/collections_map_set.xp" "$DIR/stdlib/collections_map_set.expected"
 check_file "collections: freq/group/set-algebra/dedup scenario via the module (35 checks)" "$DIR/stdlib/collections_typed.xp" "$DIR/stdlib/collections_typed.expected"
+check_file "stdlib expansion: higher-order core/collections, string/io/os/json/math additions (Python oracle)" "$DIR/stdlib/stdlib_expansion.xp" "$DIR/stdlib/stdlib_expansion.expected"
+check_file "csv: RFC 4180 parse/stringify/records + strict errors (Python csv oracle)" "$DIR/stdlib/csv_basic.xp" "$DIR/stdlib/csv_basic.expected"
 check_file "json: parse/stringify/round-trip corpus (Python json oracle, 38 docs)" "$DIR/stdlib/json_docs.xp" "$DIR/stdlib/json_docs.expected"
 check_file "json: accessors/builders/equality/number formatting (54 checks)" "$DIR/stdlib/json_access.xp" "$DIR/stdlib/json_access.expected"
 check_file "json: error corpus — position + message per invalid document (31 cases)" "$DIR/stdlib/json_errors.xp" "$DIR/stdlib/json_errors.expected"
