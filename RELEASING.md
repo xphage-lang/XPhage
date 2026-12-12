@@ -215,16 +215,17 @@ exists; `llvm@18` is 18.1.8. The backend is verified on LLVM
 18.1.3 and 23.1.7 with guards covering 16–23, but CI/release
 still pin 18.1.x — see "LLVM version support" below.)
 
-**Intel macOS gets no LLVM backend.** Homebrew publishes no
-Intel macOS bottles for `llvm@18` (checked 2026-12-10 via
-formulae.brew.sh: bottles are `arm64_*` + Linux only; the same
-holds for `llvm@22` and `llvm` 23.1.7), so `brew install
-llvm@18` on an Intel Mac would build LLVM from source for
-hours. The `x86_64-apple-darwin` artifact is therefore
-transpiler+XIL only, built **natively** on the free
-`macos-15-intel` runner (available until ~Aug 2027; after that
-GitHub has no Intel runners at any tier, and x86_64 macOS
-support would need cross-compilation or dropping). arm64 uses
+**macOS is arm64-only.** macOS x86_64 (Intel) support was
+dropped 2026-12-12: GitHub's macOS Intel runners are heading
+for retirement, Apple has moved on from Intel Macs, and the
+Intel leg cost disproportionate build time/compute and
+maintenance for a shrinking platform, so macOS focuses on
+arm64. No Intel CI job, no
+`x86_64-apple-darwin` release archive (five archives from the
+next release), and `scripts/install.sh` refuses Intel Macs with
+a clear message. (Context: Homebrew publishes no Intel macOS
+bottles for `llvm@18`, so the Intel artifact was transpiler+XIL
+only, and GitHub's Intel runners end ~Aug 2027.) arm64 uses
 `macos-15`. Labels are pinned explicitly, never `-latest`:
 GitHub retired the `macos-14` image on 2026-11-02 (jobs on it
 fail to start), `macos-latest` is a moving target (now
@@ -304,7 +305,6 @@ reconstructed at release time from memory or commit messages.
      ARM64, including Googlebook laptops via their Debian
      Linux terminal and ARM Linux generally),
      `aarch64-apple-darwin` (macos-15, arm64),
-     `x86_64-apple-darwin` (macos-15-intel, native Intel),
      `x86_64-pc-windows-gnu` (windows-2022, UCRT64/GCC via
      MSYS2), `aarch64-pc-windows-gnullvm` (windows-11-arm,
      CLANGARM64 clang/libc++ via MSYS2).
@@ -315,9 +315,7 @@ reconstructed at release time from memory or commit messages.
      Homebrew `llvm@18` (macOS arm64), MSYS2 pacman
      `mingw-w64-ucrt-x86_64-llvm` / `mingw-w64-clang-aarch64-llvm`
      (Windows x86_64 / ARM64; 23.1.7 as of
-     2026-12-10, floating — see the Windows section). The x86_64 macOS artifact
-     is built **without** LLVM (Homebrew ships no Intel macOS
-     bottles for llvm@18 — see the macOS section above);
+     2026-12-10, floating — see the Windows section).
      if any platform's LLVM build fails, that job falls back to
      transpiler+XIL **with a loud warning**. Either way,
      `BUILD-INFO` inside the archive and the release notes
@@ -423,5 +421,5 @@ Two honest seams:
   written carefully but not executed (no Windows in the dev
   environment).
 - Windows generated-program linking (see the linker table).
-- macOS x86_64 artifact: built natively on macos-15-intel
-  (transpiler+XIL only — no Intel Homebrew LLVM bottles).
+- macOS x86_64 (Intel): support dropped 2026-12-12 (user
+  decision); five release archives from the next release.
