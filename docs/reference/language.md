@@ -1,6 +1,6 @@
 # XPhage Language Reference
 
-Status: v0.1.1. This reference lists only what the current
+Status: v0.1.2. This reference lists only what the current
 compiler implements and the golden suite (`tests/golden/`) tests. Anything
 not listed here is not part of the working language today.
 
