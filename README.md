@@ -297,13 +297,16 @@ All implemented stdlib modules are `.xh` files — written in XPhage, not C++ �
 ~link "string"       // search/slice/case/trim/split/join/replace, Result-returning parsing (no regex)
 ~link "math"         // libm trig/exp/log/pow/sqrt, Vec2/Vec3, Vec<float> statistics, explicit-state Rng
 ~link "io"           // file/dir/path/console I/O — Result<_, IoError> everywhere
-~link "os"           // platform, env, process, argv, UTC time (no threads/mutex/signals yet)
+~link "os"           // platform, env, process, argv, UTC time (no signals yet)
 ~link "collections"  // typed generic helpers over builtin Vec/Map/Set
 ~link "json"         // full JSON parse/serialize, Result<Json, JsonError>
 ~link "net"          // blocking TCP/UDP, DNS, HTTP/HTTPS client + server (no WebSocket yet)
+~link "task"         // OS-thread tasks: spawn/join, bounded channels, atomic int, mutex
+~link "gfx"          // window + 2D/GL-triangle drawing via runtime-loaded SDL2/OpenGL
+~link "crypt"        // SHA/HMAC/AES-GCM/RSA/Ed25519/X25519 via runtime-loaded OpenSSL
 ```
 
-On the roadmap, declared as signature-only stubs today: `crypt` (needs OpenSSL integration), `ai` (needs a model runtime), `solver`. Calling them is a clean error, never silently wrong behaviour.
+On the roadmap, declared as signature-only stubs today: `ai` (needs a model runtime), `solver`. Calling them is a clean error, never silently wrong behaviour.
 
 ### io
 
@@ -661,10 +664,10 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 | **Core language** | Lexer, parser, AST, `forge`/`nexus`/`impl`, `probe`/`diverge`, f-strings, pipeline `\|>`, `flux` + `emit`/`absorb`, tri-modular files + `.xp` + `split` | ✅ Shipped in v0.1.0 |
 | **Type system** | **Full generics** — `pulse largest<T>`, generic forges/enums, trait bounds, typed `Vec<T>`/`Map<K,V>`/`Set<T>`, composite collection storage, `Option`/`Result`, `own`/`ref`/`mut_ref`, `?` propagation | ✅ Shipped in v0.1.0 |
 | **Backends** | C++17 transpiler, XIL (IR → C++), **LLVM native backend** — identical observable semantics, golden-suite enforced; **XIL native** (IR → x86_64 ELF) added in v0.1.1 | ✅ Shipped in v0.1.0 / v0.1.1 |
-| **Standard library** | `core`, `string`, `math`, `io`, `os`, `collections`, `json`, `net`, `crypt` (v0.1.1) — written in XPhage, zero declared-only (`ai`/`solver` remain declared-only) | ✅ Shipped in v0.1.0 / v0.1.1 |
+| **Standard library** | `core`, `string`, `math`, `io`, `os`, `collections`, `json`, `net`, `crypt` (v0.1.1), `task` (since v0.1.1) — written in XPhage, zero declared-only (`ai`/`solver` remain declared-only) | ✅ Shipped in v0.1.0 / v0.1.1+ |
 | **Ecosystem** | XPM (package manager), Spore (registry index + validator + site), xforge (toolchain manager) — all written in XPhage | ✅ Shipped in v0.1.0 |
 | **Distribution** | Multiplatform GitHub Releases, checksum-verified installer, per-platform runtime binary | ✅ Shipped in v0.1.0 |
-| **Language completeness** | Closures/function values and `crypt` shipped in v0.1.1; async runtime, threads/signals, `ai` (model runtime), async networking remain | 🔜 Roadmap (partial) |
+| **Language completeness** | Closures/function values and `crypt` shipped in v0.1.1; OS-thread concurrency (`task` module) since; async/await runtime, signals, `ai` (model runtime), async networking remain | 🔜 Roadmap (partial) |
 | **Fusion UI** | GPU backends — Vulkan (Android/Linux), Metal (iOS/macOS), WebGPU (Web), OpenGL fallback; the `.xui` layer already exists in the compiler | 🔜 Roadmap |
 | **NPU/GPU Compute** | `accelerate` keyword, SIMD auto-vectorization, GPU kernels | 🔜 Roadmap |
 | **Bare Metal** | no-std, OS kernel mode, interrupt handlers, hardware registers, page tables | 🔜 Roadmap |
@@ -676,7 +679,7 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 |----------|--------|
 | CLI tools & automation | ✅ **Ready** — argv, env, process execution, file I/O |
 | Data processing | ✅ **Ready** — typed collections, JSON, statistics |
-| Backend / networking | 🟡 **Partial** — blocking TCP/UDP + HTTP/HTTPS client and server (OpenSSL); no async yet |
+| Backend / networking | 🟡 **Partial** — blocking TCP/UDP + HTTP/HTTPS client and server (OpenSSL), one OS-thread task per connection via `task`; no async I/O yet |
 | AI/ML inference | 🔜 Roadmap — `ai` module is declared-only |
 | Desktop GUI app | 🔜 Roadmap — Fusion UI |
 | Web app (WASM) | 🔜 Roadmap |
@@ -804,7 +807,7 @@ make check BACKEND=xil
 
 **Areas that need help:**
 - Fusion UI GPU backends (Vulkan / Metal / WebGPU)
-- Closures/function values and the async runtime
+- The async/await runtime (OS-thread concurrency via `task` has landed)
 - `crypt` (OpenSSL) and `ai` (model runtime) implementations
 - Language Server Protocol implementation
 - Standard library expansion
