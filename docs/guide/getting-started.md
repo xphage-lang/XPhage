@@ -111,7 +111,8 @@ types and `char`: `docs/NUMERIC_TYPES.md`.
 
 ## What does not exist yet
 
-- Fusion UI (the `.xui` GPU framework), concurrency/async
-  runtime, ARM64 xil-native codegen, and the `ai`/`solver`
+- Fusion UI (the `.xui` GPU framework), an async/await
+  runtime (OS-thread tasks via `~link "task"` exist), ARM64
+  xil-native codegen, and the `ai`/`solver`
   implementations — roadmap, stated plainly in CHANGELOG.md's
   Known gaps.
