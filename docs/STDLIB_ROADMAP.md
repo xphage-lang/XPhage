@@ -1,6 +1,6 @@
 # X-Phage standard library roadmap
 
-> **Status note (upcoming v0.1.1):** this roadmap is kept as the
+> **Status note (v0.1.1):** this roadmap is kept as the
 > historical prerequisite record — the tables below describe the
 > tree as it was when they were measured, not as it is now. Since
 > then, `net`, `crypt`, `task` (OS-thread concurrency) and `gfx`
@@ -41,7 +41,7 @@ platform-abstraction layer under `std/src/sys`. X-Phage follows the same split:
 | 0.3 | impls on primitives (`impl Ord for int`), methods on primitive receivers | **done** (receiver type must be statically known; `int::f()` cannot yet be written directly in source, only reached through `T::f()`) |
 | 0.4 | generic nexus (`From<T>`), associated types (`Iterator::Item`) | open |
 | 0.5 | numeric types `u8 i32 u64 f32 usize` ..., byte, `char` | **done** (`docs/NUMERIC_TYPES.md`) |
-| 0.6 | function values / closures (`\|x\| x * 2` parses; analyzer rejects `x`) | **done** (upcoming v0.1.1: `pulse(T) -> U` values, by-value snapshot captures) |
+| 0.6 | function values / closures (`\|x\| x * 2` parses; analyzer rejects `x`) | **done** (v0.1.1: `pulse(T) -> U` values, by-value snapshot captures) |
 | 0.7 | iterator protocol (`for-in` on Map yields a raw pair; XIL/LLVM lack `for-in` over Vec) | open |
 | 0.8 | FFI: C-ABI integer widths, no clash with libc header declarations | **done** for integer/float widths and `str` marshalling; pointers/structs by value still open |
 | 0.9 | dynamic dispatch (`dyn`) | open, needs design |
