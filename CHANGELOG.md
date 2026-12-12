@@ -29,8 +29,9 @@ closed — closures and function values — a new native codegen
 backend that needs neither LLVM nor a C++ compiler for the
 programs it supports, a real `crypt` module, OS-thread
 concurrency (`task`), a basic graphics binding (`gfx`), stronger
-memory-safety checking, and diagnostics that teach. The honest limits are stated under Known gaps; nothing
-below is claimed beyond what the test suites verify.
+memory-safety checking, and diagnostics that teach. The honest
+limits are stated under Known gaps; nothing below is claimed
+beyond what the test suites verify.
 
 ### Added
 
@@ -92,8 +93,6 @@ below is claimed beyond what the test suites verify.
   `error[XPxxxx]` codes with spans, carets and help lines;
   silent failures became hard errors (including `=>` probe arms,
   which now work or are rejected loudly, never dropped).
-
-
 - **Concurrency: the `task` module** (`~link "task"`), OS-thread
   tasks built on closures — `task_spawn(f: pulse() -> int)` /
   `task_join`, bounded int channels (`task_channel`/`task_send`/
@@ -227,8 +226,6 @@ below is claimed beyond what the test suites verify.
 - Password hashing (`argon2`/`bcrypt`) and BLAKE3 are not in
   `crypt` (not in OpenSSL's EVP surface); they belong in a
   package with a dedicated dependency.
-
-
 - Concurrency is OS threads only: no async/await scheduler,
   futures, cancellation, structured concurrency, or async I/O;
   blocking calls block their task's thread. Channels and atomics
