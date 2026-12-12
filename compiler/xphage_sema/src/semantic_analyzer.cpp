@@ -161,7 +161,7 @@ std::string stdlib_module_for(const std::string& name) {
         {"hash_", "crypt"}, {"aes_", "crypt"}, {"rsa_", "crypt"},
         {"ed25519_", "crypt"}, {"x25519_", "crypt"},
         {"base64_", "crypt"}, {"base32_", "crypt"}, {"hex_", "crypt"},
-        {"crypt_", "crypt"},
+        {"crypt_", "crypt"}, {"task_", "task"}, {"gfx_", "gfx"},
         {"tensor_", "ai"}, {"nn_", "ai"}, {"loss_", "ai"},
         {"model_", "ai"}, {"llm_", "ai"}, {"vecdb_", "ai"},
         {"robot_", "ai"},
