@@ -10,7 +10,7 @@
 // value from here / from the VERSION file — never hard-code a
 // version string anywhere else.
 //
-// v0.1.1 is the current release; v0.1.0 was the first real stable release. All earlier version
+// v0.1.2 is the current release; v0.1.0 was the first real stable release. All earlier version
 // numbers that appeared in this tree (v1.0–v4.x, the 3.x line)
 // were internal stub milestones, never shipped releases — see
 // HISTORY.md.
@@ -18,6 +18,6 @@
 
 namespace xphage {
 
-inline constexpr const char* VERSION = "0.1.1";
+inline constexpr const char* VERSION = "0.1.2";
 
 } // namespace xphage
