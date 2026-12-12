@@ -57,7 +57,11 @@ detect_triple() {
     esac
     case "$os" in
         Linux)  echo "$arch-unknown-linux-gnu" ;;
-        Darwin) echo "$arch-apple-darwin" ;;
+        Darwin)
+            if [ "$arch" != "aarch64" ]; then
+                die "macOS x86_64 (Intel) is no longer supported (dropped 2026-12-12); macOS archives are arm64-only — build from source if you need Intel"
+            fi
+            echo "$arch-apple-darwin" ;;
         *) die "unsupported OS: $os (on Windows use scripts/install.ps1)" ;;
     esac
 }
