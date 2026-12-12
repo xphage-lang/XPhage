@@ -864,3 +864,178 @@ pulse hex_to_str(h: str) -> Result<str, str> {
     }
     return Result.Ok(out)
 }
+
+// ============================================================ splitting / affixes
+
+// Split at the FIRST occurrence of `delim`: Some((before, after)),
+// or None when `delim` does not occur (including an empty delim).
+pulse str_split_once(s: str, delim: str) -> Option<(str, str)> {
+    if delim.len() == 0 { return Option.None }
+    atom at = str_find(s, delim)
+    if at < 0 { return Option.None }
+    return Option.Some((str_slice(s, 0, at), str_slice_from(s, at + delim.len())))
+}
+
+// Split at the LAST occurrence of `delim`.
+pulse str_rsplit_once(s: str, delim: str) -> Option<(str, str)> {
+    if delim.len() == 0 { return Option.None }
+    atom at = str_find_last(s, delim)
+    if at < 0 { return Option.None }
+    return Option.Some((str_slice(s, 0, at), str_slice_from(s, at + delim.len())))
+}
+
+// Some(remainder) when `s` starts with `prefix`, else None. An empty
+// prefix always matches and returns the whole string.
+pulse str_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if !str_starts_with(s, prefix) { return Option.None }
+    return Option.Some(str_slice_from(s, prefix.len()))
+}
+
+pulse str_strip_suffix(s: str, suffix: str) -> Option<str> {
+    if !str_ends_with(s, suffix) { return Option.None }
+    return Option.Some(str_slice_to(s, s.len() - suffix.len()))
+}
+
+// Longest common byte prefix of `a` and `b` (may split a UTF-8
+// sequence when the inputs diverge inside one; compare whole
+// characters first if that matters).
+pulse str_common_prefix(a: str, b: str) -> str {
+    shadow n = a.len()
+    if b.len() < n { n = b.len() }
+    shadow i = 0
+    while i < n && a.byte_at(i) == b.byte_at(i) { i += 1 }
+    return str_slice(a, 0, i)
+}
+
+// First character upper-cased (ASCII), the rest unchanged.
+pulse str_capitalize(s: str) -> str {
+    if s.len() == 0 { return s }
+    atom first = str_char_at(s, 0)
+    return str_upper(first) + str_slice_from(s, first.len())
+}
+
+pulse char_is_hexdigit(c: char) -> bool {
+    return char_is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// ============================================================ percent-encoding (URL)
+
+// RFC 3986 percent-encoding: unreserved bytes (A-Z a-z 0-9 - _ . ~)
+// pass through; every other byte becomes %XX with uppercase hex.
+// This is the component form: a space becomes %20, never '+'.
+pulse str_url_encode(s: str) -> str {
+    shadow out = ""
+    for i in 0..s.len() {
+        atom b = cast(s.byte_at(i), int)
+        atom unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+        if unreserved {
+            out = out + str_slice(s, i, i + 1)
+        } else {
+            out = out + "%" + str_upper(strx_hex_digit(b / 16)) + str_upper(strx_hex_digit(b % 16))
+        }
+    }
+    return out
+}
+
+// Inverse of str_url_encode. '+' is a literal plus (component form,
+// not application/x-www-form-urlencoded). Err on a malformed %XX
+// escape or when the decoded bytes are not valid UTF-8.
+pulse str_url_decode(s: str) -> Result<str, str> {
+    shadow raw = ""
+    shadow i = 0
+    while i < s.len() {
+        if s.byte_at(i) == 37u8 {
+            if i + 2 >= s.len() { return Result.Err("str_url_decode: truncated % escape") }
+            atom hi = strx_hex_value(s.byte_at(i + 1))
+            atom lo = strx_hex_value(s.byte_at(i + 2))
+            if hi < 0 || lo < 0 { return Result.Err("str_url_decode: invalid % escape") }
+            raw = raw + str_from_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            raw = raw + str_slice(s, i, i + 1)
+            i += 1
+        }
+    }
+    if !str_is_utf8(raw) { return Result.Err("str_url_decode: decoded bytes are not valid UTF-8") }
+    return Result.Ok(raw)
+}
+
+// ============================================================ radix numbers
+
+// Parse an integer in base `radix` (2..36, digits 0-9 then a-z,
+// case-insensitive, optional leading sign). Err when the radix is
+// out of range, a digit is invalid for the radix, or the value does
+// not fit the 64-bit range. No 0x/0b prefix handling: strip it with
+// str_strip_prefix first if wanted.
+pulse str_parse_int_radix(s: str, radix: int) -> Result<int, str> {
+    if radix < 2 || radix > 36 { return Result.Err("str_parse_int_radix: radix must be 2..36") }
+    atom n = s.len()
+    shadow i = 0
+    shadow negative = false
+    if i < n && (s.byte_at(i) == 45u8 || s.byte_at(i) == 43u8) {
+        negative = s.byte_at(i) == 45u8
+        i += 1
+    }
+    if i >= n { return Result.Err("invalid integer: no digits") }
+    atom min_int = -9223372036854775807 - 1
+    shadow acc = 0
+    while i < n {
+        atom byte = cast(s.byte_at(i), int)
+        shadow d = -1
+        if byte >= 48 && byte <= 57 { d = byte - 48 }
+        elif byte >= 97 && byte <= 122 { d = byte - 87 }
+        elif byte >= 65 && byte <= 90 { d = byte - 55 }
+        if d < 0 || d >= radix { return Result.Err("invalid integer: digit out of range for radix") }
+        if acc < (min_int + d) / radix { return Result.Err("integer out of range") }
+        acc = acc * radix - d
+        i += 1
+    }
+    if negative { return Result.Ok(acc) }
+    if acc == min_int { return Result.Err("integer out of range") }
+    return Result.Ok(0 - acc)
+}
+
+// Format `v` in base `radix` (2..36, lowercase digits, '-' for
+// negatives, no prefix). Panics on a radix outside 2..36.
+pulse int_to_str_radix(v: int, radix: int) -> str {
+    if radix < 2 || radix > 36 { panic("int_to_str_radix: radix must be 2..36") }
+    if v == 0 { return "0" }
+    shadow out = ""
+    shadow m = v
+    while m != 0 {
+        shadow d = m % radix
+        if d < 0 { d = 0 - d }
+        atom digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+        out = digits.slice(d, d + 1) + out
+        m = m / radix
+    }
+    if v < 0 { return "-" + out }
+    return out
+}
+
+// ============================================================ edit distance
+
+// Levenshtein distance over bytes: insertions, deletions and
+// substitutions each cost 1. (Byte-wise, so a multi-byte UTF-8
+// character counts as its bytes.)
+pulse str_levenshtein(a: str, b: str) -> int {
+    atom n = a.len()
+    atom m = b.len()
+    shadow prev: Vec<int> = spawn Vec<int> { }
+    for j in 0..m + 1 { prev.push(j) }
+    for i in 1..n + 1 {
+        shadow cur: Vec<int> = spawn Vec<int> { }
+        cur.push(i)
+        for j in 1..m + 1 {
+            shadow cost = 1
+            if a.byte_at(i - 1) == b.byte_at(j - 1) { cost = 0 }
+            shadow best = prev.get(j) + 1
+            if cur.get(j - 1) + 1 < best { best = cur.get(j - 1) + 1 }
+            if prev.get(j - 1) + cost < best { best = prev.get(j - 1) + cost }
+            cur.push(best)
+        }
+        prev = cur
+    }
+    return prev.get(m)
+}
