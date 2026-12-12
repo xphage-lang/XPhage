@@ -1,5 +1,17 @@
 # Next session: how to resume, and what to do (step by step)
 
+> **HISTORICAL / INTERNAL — do not follow as current instructions.**
+> This file is a pre-v0.1.0 working note kept for its restore
+> procedure and working rules. Everything it describes as pending
+> has since landed: v0.1.0 shipped 2026-12-11 (the first real
+> stable release, with XPM/Spore/xforge and a real `net` module),
+> and the upcoming v0.1.1 adds closures/function values, XIL
+> native codegen, `crypt`, `task` concurrency and `gfx` graphics.
+> For the current state see `CHANGELOG.md` (`[Unreleased]`),
+> `library/README.md` and `RELEASING.md`. The checkpoint-zip
+> workflow below is obsolete — the project lives on GitHub under
+> the `xphage-lang` organisation.
+
 > **SUPERSEDED — kept for the restore procedure and working rules only.**
 > All seven tasks in section E are **complete** (LLVM `ref`/`mut_ref` forge
 > parameters; `math`, `io`/`os` and typed `collections` rewritten in XPhage;
