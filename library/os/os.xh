@@ -563,3 +563,64 @@ pulse os_env_set(key: str, val: str) -> Result<bool, IoError> {
 pulse os_env_has(key: str) -> bool {
     return xprt_sys_env_get(key) == 0
 }
+
+// ============================================================ calendar / duration additions
+
+// Gregorian leap-year rule (the same rule the civil-date conversion
+// uses internally).
+pulse os_is_leap_year(year: int) -> bool {
+    return osx_is_leap(year)
+}
+
+// Day of the week for a millisecond timestamp (UTC): 0 = Sunday
+// through 6 = Saturday. 1970-01-01 was a Thursday.
+pulse os_weekday(ms: int) -> int {
+    atom days = osx_floor_div(ms, 86400000)
+    shadow w = (days + 4) % 7
+    if w < 0 { w += 7 }
+    return w
+}
+
+pulse os_weekday_name(ms: int) -> str {
+    atom w = os_weekday(ms)
+    if w == 0 { return "Sunday" }
+    if w == 1 { return "Monday" }
+    if w == 2 { return "Tuesday" }
+    if w == 3 { return "Wednesday" }
+    if w == 4 { return "Thursday" }
+    if w == 5 { return "Friday" }
+    return "Saturday"
+}
+
+// Human-readable duration: the largest two units, e.g. "1h 5m",
+// "2d 3h", "45s", "250ms". Negative durations get a leading '-';
+// zero is "0ms". Sub-second remainder is shown only below one
+// second, so the output is stable for logging and tests.
+pulse os_format_duration_ms(ms: int) -> str {
+    if ms == 0 { return "0ms" }
+    shadow sign = ""
+    shadow total = ms
+    if total < 0 {
+        sign = "-"
+        total = 0 - total
+    }
+    atom days = total / 86400000
+    atom hours = (total % 86400000) / 3600000
+    atom minutes = (total % 3600000) / 60000
+    atom seconds = (total % 60000) / 1000
+    atom millis = total % 1000
+    if days > 0 {
+        if hours > 0 { return f"{sign}{days}d {hours}h" }
+        return f"{sign}{days}d"
+    }
+    if hours > 0 {
+        if minutes > 0 { return f"{sign}{hours}h {minutes}m" }
+        return f"{sign}{hours}h"
+    }
+    if minutes > 0 {
+        if seconds > 0 { return f"{sign}{minutes}m {seconds}s" }
+        return f"{sign}{minutes}m"
+    }
+    if seconds > 0 { return f"{sign}{seconds}s" }
+    return f"{sign}{millis}ms"
+}
