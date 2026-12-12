@@ -25,7 +25,7 @@
 
 **XPhage** is a compiled, statically-typed, multi-paradigm programming language with **three main backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), and a native **LLVM** backend — plus XIL's own native codegen (`--backend=xil-native`, x86_64 Linux, a growing subset). The same program produces the same observable behaviour on the three main backends; the golden test suite (288 / 289 / 288 checks, plus a 31-check xil-native harness) enforces it on every change.
 
-v0.1.0 is the **first real stable release**. v0.1.1 adds closures/function values, XIL native codegen, a real `crypt` module, OS-thread concurrency (`task`) and a basic graphics binding (`gfx`) — see [`CHANGELOG.md`](CHANGELOG.md). The long-term vision reaches from CLI tools to AI inference to cross-platform GPU UI — this release ships the verified core of that vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
+v0.1.0 is the **first real stable release**. v0.1.2 brings aggregate values and deterministic aggregate freeing to the XIL native backend, an AArch64 native scalar target, readiness-based async IO, Echoes with cooperative cancellation, and stronger borrow/lifetime diagnostics; v0.1.1 added closures/function values, XIL native codegen, a real `crypt` module, OS-thread concurrency (`task`) and a basic graphics binding (`gfx`) — see [`CHANGELOG.md`](CHANGELOG.md). The long-term vision reaches from CLI tools to AI inference to cross-platform GPU UI — this release ships the verified core of that vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
 
 ```xphage
 // XPhage — one language, three backends that agree
@@ -582,16 +582,16 @@ Release archives cover five platforms — Linux x86_64/ARM64, macOS arm64 (Intel
 Toolchains are managed by **xforge** ([xphage-lang/xforge](https://github.com/xphage-lang/xforge), also written in XPhage):
 
 ```bash
-xforge install 0.1.1   # install a toolchain version
+xforge install 0.1.2   # install a toolchain version
 xforge list            # installed toolchains (* = current)
-xforge use 0.1.1       # set the global default
+xforge use 0.1.2       # set the global default
 xforge current         # print the global default version
 ```
 
 **Verify:**
 
 ```bash
-xphage --version   # XPhage Language v0.1.1
+xphage --version   # XPhage Language v0.1.2
 xpm version        # xpm 0.1.0
 ```
 
@@ -665,11 +665,11 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 |-------|----------|--------|
 | **Core language** | Lexer, parser, AST, `forge`/`nexus`/`impl`, `probe`/`diverge`, f-strings, pipeline `\|>`, `flux` + `emit`/`absorb`, tri-modular files + `.xp` + `split` | ✅ Shipped in v0.1.0 |
 | **Type system** | **Full generics** — `pulse largest<T>`, generic forges/enums, trait bounds, typed `Vec<T>`/`Map<K,V>`/`Set<T>`, composite collection storage, `Option`/`Result`, `own`/`ref`/`mut_ref`, `?` propagation | ✅ Shipped in v0.1.0 |
-| **Backends** | C++17 transpiler, XIL (IR → C++), **LLVM native backend** — identical observable semantics, golden-suite enforced; **XIL native** (IR → x86_64 ELF, x86_64 Linux subset) new in v0.1.1 | ✅ Shipped in v0.1.0 / v0.1.1 |
+| **Backends** | C++17 transpiler, XIL (IR → C++), **LLVM native backend** — identical observable semantics, golden-suite enforced; **XIL native** (IR → x86_64 ELF with aggregate values; AArch64 scalar target) | ✅ Shipped in v0.1.2 |
 | **Standard library** | `core`, `string`, `math`, `io`, `os`, `collections`, `json`, `net`, plus `crypt`, `task` and `gfx` (v0.1.1) — written in XPhage, zero declared-only (`ai`/`solver` remain declared-only) | ✅ Shipped in v0.1.0 / v0.1.1 |
 | **Ecosystem** | XPM (package manager), Spore (registry index + validator + site), xforge (toolchain manager) — all written in XPhage | ✅ Shipped in v0.1.0 |
 | **Distribution** | Multiplatform GitHub Releases, checksum-verified installer, per-platform runtime binary | ✅ Shipped in v0.1.0 |
-| **Language completeness** | Closures/function values, `crypt`, OS-thread concurrency (`task`) and basic graphics (`gfx`, incl. Vulkan enumeration/compute — no swapchain yet) land in v0.1.1; async/await runtime, signals, `ai` (model runtime), async networking remain | 🔜 Roadmap (partial) |
+| **Language completeness** | Closures/function values, `crypt`, OS-thread concurrency (`task`) and basic graphics (`gfx`, incl. Vulkan enumeration/compute — no swapchain yet) land in v0.1.1; a full async/await runtime, signals and `ai` (model runtime) remain; readiness-based async IO and Echoes ship in v0.1.2 | 🔜 Roadmap (partial) |
 | **Fusion UI** | GPU backends — Vulkan (Android/Linux), Metal (iOS/macOS), WebGPU (Web), OpenGL fallback; the `.xui` layer already exists in the compiler | 🔜 Roadmap |
 | **NPU/GPU Compute** | `accelerate` keyword, SIMD auto-vectorization, GPU kernels | 🔜 Roadmap |
 | **Bare Metal** | no-std, OS kernel mode, interrupt handlers, hardware registers, page tables | 🔜 Roadmap |
@@ -692,11 +692,11 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 
 ## Ecosystem
 
-The compiler is at v0.1.1; every tool is in its own repository under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
+The compiler is at v0.1.2; every tool is in its own repository under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
 
 | Tool | Description | Status |
 |------|-------------|--------|
-| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler, backends (transpiler / XIL / XIL native / LLVM), standard library | ✅ v0.1.1 |
+| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler, backends (transpiler / XIL / XIL native / LLVM), standard library | ✅ v0.1.2 |
 | [`xpm`](https://github.com/xphage-lang/XPM) | Package manager — written in XPhage | ✅ v0.1.0 |
 | [`Spore`](https://github.com/xphage-lang/Spore) | Registry index + validator + discovery site ([xphage-lang.github.io/Spore](https://xphage-lang.github.io/Spore)) | ✅ v0.1.0 |
 | [`xforge`](https://github.com/xphage-lang/xforge) | Toolchain installer + version manager — written in XPhage | ✅ v0.1.0 |
