@@ -1,6 +1,6 @@
 # Getting Started with XPhage
 
-Status: v0.1.1. Install with **xforge** (the rustup-style toolchain
+Status: v0.1.2. Install with **xforge** (the rustup-style toolchain
 manager, which installs the compiler plus XPM), from a GitHub
 Release archive, or via the Docker image (`aeoncorex/xphage`) —
 see README.md. Building from source, below, also works. The
