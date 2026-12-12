@@ -51,6 +51,13 @@ public:
                 if (p && p->kind == NodeKind::FieldDecl) str_params.push_back(p->extra == "str");
             }
             extern_str_params_[n->value] = std::move(str_params);
+            std::vector<bool> closure_params;
+            for (auto& p : n->children) {
+                if (p && p->kind == NodeKind::FieldDecl)
+                    closure_params.push_back(
+                        fntype::is_c_callback_type(p->extra));
+            }
+            extern_closure_params_[n->value] = std::move(closure_params);
             if (n->extra2 == "str") extern_str_return_.insert(n->value);
         };
         for (auto& n : prog) {
@@ -183,6 +190,35 @@ public:
         // every backend. Declared here (not via xprt.h) because
         // generated code does not include the runtime header.
         hdr << "extern \"C\" void xprt_args_init(int argc, char** argv);\n";
+        hdr << R"XP_TASK_BOX(
+// -- task closure box: the C ABI of a `pulse() -> int` value crossing
+// an extern "C" boundary (task_spawn / task_with_lock). The box is
+// { int64 (*fn)(void* env), void* env }, refcounted like every
+// closure box (xprt_env_alloc header); the env holds the
+// std::function and its destructor runs when the last release
+// frees it. The callee retains the box if it keeps it (spawn
+// does, releasing after the task finishes). An empty closure
+// becomes nullptr, which the xprt task primitives panic on by name.
+#include <new>
+extern "C" void* xprt_env_alloc(long long bytes);
+extern "C" void* xprt_env_alloc_dtor(long long bytes, void (*dtor)(void*));
+static long long _xp_task_trampoline(void* env) {
+    return (*(std::function<long long()>*)env)();
+}
+static void _xp_task_env_dtor(void* env) {
+    ((std::function<long long()>*)env)->~function();
+}
+static void* _xp_task_box(std::function<long long()> f) {
+    if (!f) return nullptr;
+    void* env = xprt_env_alloc_dtor(
+        (long long)sizeof(std::function<long long()>), &_xp_task_env_dtor);
+    new (env) std::function<long long()>(std::move(f));
+    void** box = (void**)xprt_env_alloc(16);
+    box[0] = (void*)&_xp_task_trampoline;
+    box[1] = env;
+    return box;
+}
+)XP_TASK_BOX";
 
         // stdlib link headers (unconditional: generated Vec/Map/Set
         // code needs <algorithm> regardless of which modules are
@@ -723,6 +759,9 @@ private:
     // `str`-typed (and therefore need .c_str() at the call site,
     // since extern "C" functions take const char* not std::string).
     std::unordered_map<std::string, std::vector<bool>> extern_str_params_;
+    // Per extern function name, which positional parameters are
+    // `pulse() -> int` task closures (boxed at the call site).
+    std::unordered_map<std::string, std::vector<bool>> extern_closure_params_;
     // Declared XPhage type string for a local variable, keyed by its
     // (un-mangled) source name — e.g. "Vec<int>", "Map<str, int>".
     // Populated in emit_var_decl (from an explicit annotation, or —
@@ -1680,6 +1719,10 @@ private:
         // The C-ABI-correct mapping is `const char*` for parameters
         // and return values alike; call sites add .c_str() / wrap
         // the result back into std::string (see CallExpr handling).
+        if (fntype::contains_fn_type(n.extra2))
+            throw std::runtime_error("extern pulse `" + n.value +
+                "` returns a closure: closures have no C ABI return "
+                "(only a `pulse() -> int` parameter crosses, as a task box)");
         std::string ret = n.extra2 == "str" ? "const char*"
                          : n.extra2.empty()  ? "void"
                          : cpp_type(n.extra2);
@@ -1697,7 +1740,14 @@ private:
         for (auto& param : n.children) {
             if (!param) continue;
             if (!first) s << ", ";
+            if (fntype::contains_fn_type(param->extra) &&
+                !fntype::is_c_callback_type(param->extra))
+                throw std::runtime_error("extern pulse `" + n.value +
+                    "` takes a closure parameter of type `" + param->extra +
+                    "`: only `pulse() -> int` crosses an extern boundary "
+                    "(as a task box); wrap other shapes in a plain pulse");
             std::string t = param->extra == "str" ? "const char*"
+                           : fntype::is_c_callback_type(param->extra) ? "void*"
                            : param->extra.empty()  ? "auto"
                            : cpp_type(param->extra);
             s << t;
@@ -2940,7 +2990,13 @@ private:
                     bool needs_cstr = is_extern_call &&
                         param_idx < extern_params_it->second.size() &&
                         extern_params_it->second[param_idx];
-                    s << arg << (needs_cstr ? ".c_str()" : "");
+                    auto closure_it = extern_closure_params_.find(callee_name);
+                    bool needs_box = is_extern_call &&
+                        closure_it != extern_closure_params_.end() &&
+                        param_idx < closure_it->second.size() &&
+                        closure_it->second[param_idx];
+                    if (needs_box) s << "_xp_task_box(" << arg << ")";
+                    else s << arg << (needs_cstr ? ".c_str()" : "");
                 }
                 s << ")";
                 return wrap_return ? "std::string(" + s.str() + ")" : s.str();
@@ -3723,6 +3779,9 @@ struct FunctionRegistry {
     // name -> which parameter positions are str-typed (need .c_str()
     // at the call site).
     std::unordered_map<std::string, std::vector<bool>> extern_str_params;
+    // name -> which parameter positions are `pulse() -> int` task
+    // closures (boxed with _xp_task_box at the call site).
+    std::unordered_map<std::string, std::vector<bool>> extern_closure_params;
 };
 
 // A register's inferred C++ type, discovered during the
@@ -4881,10 +4940,18 @@ private:
                     auto& str_params = funcs_.extern_str_params.count(callee)
                                       ? funcs_.extern_str_params.at(callee)
                                       : std::vector<bool>{};
+                    auto& closure_params =
+                        funcs_.extern_closure_params.count(callee)
+                            ? funcs_.extern_closure_params.at(callee)
+                            : std::vector<bool>{};
                     for (size_t i = 0; i < ins.operands.size(); i++) {
                         if (i) args << ", ";
+                        bool box = i < closure_params.size() && closure_params[i];
+                        if (box) args << "_xp_task_box(";
                         args << ref(ins.operands[i]);
-                        if (i < str_params.size() && str_params[i]) args << ".c_str()";
+                        if (box) args << ")";
+                        else if (i < str_params.size() && str_params[i])
+                            args << ".c_str()";
                     }
                 } else {
                     for (size_t i = 0; i < ins.operands.size(); i++) {
@@ -5440,6 +5507,11 @@ FunctionRegistry build_function_registry(const IRModule& mod) {
             std::vector<bool> str_params;
             for (auto& p : fn.params) str_params.push_back(p.type == IRType::String);
             reg.extern_str_params[fn.name] = std::move(str_params);
+            std::vector<bool> closure_params;
+            for (auto& p : fn.params)
+                closure_params.push_back(
+                    fntype::is_c_callback_type(p.type_name));
+            reg.extern_closure_params[fn.name] = std::move(closure_params);
         }
     }
     return reg;
@@ -5772,6 +5844,35 @@ TranspilerResult transpile_ir(const xphage::ir::IRModule& mod,
         // module's os_argc/os_arg/os_args read the same values on
         // every backend.
         s << "extern \"C\" void xprt_args_init(int argc, char** argv);\n\n";
+        s << R"XP_TASK_BOX(
+// -- task closure box: the C ABI of a `pulse() -> int` value crossing
+// an extern "C" boundary (task_spawn / task_with_lock). The box is
+// { int64 (*fn)(void* env), void* env }, refcounted like every
+// closure box (xprt_env_alloc header); the env holds the
+// std::function and its destructor runs when the last release
+// frees it. The callee retains the box if it keeps it (spawn
+// does, releasing after the task finishes). An empty closure
+// becomes nullptr, which the xprt task primitives panic on by name.
+#include <new>
+extern "C" void* xprt_env_alloc(long long bytes);
+extern "C" void* xprt_env_alloc_dtor(long long bytes, void (*dtor)(void*));
+static long long _xp_task_trampoline(void* env) {
+    return (*(std::function<long long()>*)env)();
+}
+static void _xp_task_env_dtor(void* env) {
+    ((std::function<long long()>*)env)->~function();
+}
+static void* _xp_task_box(std::function<long long()> f) {
+    if (!f) return nullptr;
+    void* env = xprt_env_alloc_dtor(
+        (long long)sizeof(std::function<long long()>), &_xp_task_env_dtor);
+    new (env) std::function<long long()>(std::move(f));
+    void** box = (void**)xprt_env_alloc(16);
+    box[0] = (void*)&_xp_task_trampoline;
+    box[1] = env;
+    return box;
+}
+)XP_TASK_BOX";
         s << "// -- beam shows a bool as true/false (language book), never 1/0.\n"
              "inline const char* _xp_show(bool b) { return b ? \"true\" : \"false\"; }\n"
              "template <class T> inline const T& _xp_show(const T& v) { return v; }\n\n"
@@ -6045,12 +6146,15 @@ TranspilerResult transpile_ir(const xphage::ir::IRModule& mod,
                         "extern pulse '" + fn.name +
                         "' returns a closure, which has no C ABI");
                 for (auto& prm : fn.params)
-                    if (prm.type == IRType::Func ||
-                        fntype::contains_fn_type(prm.type_name))
+                    if ((prm.type == IRType::Func ||
+                         fntype::contains_fn_type(prm.type_name)) &&
+                        !fntype::is_c_callback_type(prm.type_name))
                         throw std::runtime_error(
                             "extern pulse '" + fn.name +
-                            "' takes a closure parameter, which has no "
-                            "C ABI (wrap the call in a plain pulse)");
+                            "' takes a closure parameter of type '" +
+                            prm.type_name + "': only `pulse() -> int` "
+                            "crosses an extern boundary (as a task box); "
+                            "wrap other shapes in a plain pulse");
                 // `str` has no defined C ABI (implementation-defined
                 // std::string layout varies between standard library
                 // vendors/versions) — the C-ABI-correct mapping is
@@ -6078,7 +6182,9 @@ TranspilerResult transpile_ir(const xphage::ir::IRModule& mod,
                     if (!first) s << ", ";
                     std::string pt = p.type == IRType::String
                                     ? "const char*"
-                                    : xil_cpp_type(p.type, p.type_name);
+                                    : fntype::is_c_callback_type(p.type_name)
+                                        ? "void*"
+                                        : xil_cpp_type(p.type, p.type_name);
                     if (pt.empty()) pt = "auto&&";
                     s << pt;
                     first = false;
