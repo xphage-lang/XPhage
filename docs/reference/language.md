@@ -59,7 +59,7 @@ general registry variable; neither is accurate.)
 
 ## Standard library imports
 
-The only import form is `~link "<module>"` with one of the eleven module
+The only import form is `~link "<module>"` with one of the thirteen module
 names. There are no path-style imports: `~link io/file`, `~link core/types`,
 `~link net/http` and similar do not exist and never did in the working
 compiler.
@@ -74,6 +74,8 @@ compiler.
 ~link "json"         // JSON parse/serialize, Result<Json, JsonError> (XPhage source)
 ~link "net"          // TCP/UDP, HTTP client+server, TLS (XPhage source)
 ~link "crypt"        // hashing/HMAC/AES-GCM/RSA/Ed25519/X25519/random/UUID/encoding (XPhage source over runtime-loaded OpenSSL)
+~link "task"         // OS-thread tasks/channels/atomic/mutex (XPhage source; threads, not async/await)
+~link "gfx"          // window + 2D/GL drawing, Vulkan enumeration/compute (XPhage source over runtime-loaded SDL2/OpenGL/Vulkan; no swapchain yet)
 ~link "ai"           // DECLARED ONLY — no implementation yet (XP2072)
 ~link "solver"       // DECLARED ONLY — placeholder
 ```
