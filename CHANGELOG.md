@@ -23,15 +23,15 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
-The next release (0.1.1, not yet tagged) builds on the first
-stable release (v0.1.0) with the release's biggest language gap
-closed — closures and function values — a new native codegen
-backend that needs neither LLVM nor a C++ compiler for the
-programs it supports, a real `crypt` module, OS-thread
-concurrency (`task`), a basic graphics binding (`gfx`), stronger
-memory-safety checking, and diagnostics that teach. The honest
-limits are stated under Known gaps; nothing below is claimed
-beyond what the test suites verify.
+This release builds on v0.1.0, the first stable release, with
+the language's biggest gap closed — closures and function
+values — a new native codegen backend that needs neither LLVM
+nor a C++ compiler for the programs it supports, a real `crypt`
+module, OS-thread concurrency (`task`), a basic graphics
+binding (`gfx`), stronger memory-safety checking, and
+diagnostics that teach. The honest limits are stated under
+Known gaps; nothing below is claimed beyond what the test
+suites verify.
 
 ### Added
 
