@@ -55,9 +55,9 @@
 //   * `option_none()` / `result_ok(x)` -- the missing type argument cannot be
 //     inferred from the arguments; write `Option.None` / `Result.Ok(x)` where
 //     the expected type is known (a return, a typed let, a call argument).
-//   * option_map / result_map / and_then -- need function values, which the
-//     language does not support yet (lambda parameters are rejected by the
-//     analyzer). Use `probe`.
+//   * option_map / result_map / and_then -- not provided yet. Closures
+//     exist now, so these can be ordinary pulses; until they land, use
+//     `probe` or define your own.
 
 enum Option<T> {
     Some(T)
