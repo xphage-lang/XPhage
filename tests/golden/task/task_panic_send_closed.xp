@@ -1,0 +1,9 @@
+~link "task"
+pulse main() -> int {
+    atom ch = task_channel(1)
+    task_close(ch)
+    beam "before"
+    task_send(ch, 1)
+    beam "unreachable"
+    return 0
+}
