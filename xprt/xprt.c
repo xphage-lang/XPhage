@@ -4252,3 +4252,486 @@ int64_t xprt_gfx_ticks(void) {
     if (!xp_sdl_load()) return 0;
     return (int64_t)xp_sdl.GetTicks();
 }
+
+// ─────────────────────────────────────────────────────────────
+// Vulkan primitives (gfx module): runtime-loaded loader
+// (libvulkan.so.1 / vulkan-1.dll / libvulkan.dylib via MoltenVK),
+// instance + device enumeration, and a compute buffer whose
+// elements are multiplied on-device by an embedded SPIR-V
+// shader. No swapchain/rendering yet -- stated, not stubbed.
+// ─────────────────────────────────────────────────────────────
+typedef void* XpVkHandle;
+static struct {
+    int tried, loaded;
+    int32_t (*CreateInstance)(const void*, const void*, XpVkHandle*);
+    void (*DestroyInstance)(XpVkHandle, const void*);
+    int32_t (*EnumeratePhysicalDevices)(XpVkHandle, uint32_t*, XpVkHandle*);
+    void (*GetPhysicalDeviceProperties)(XpVkHandle, void*);
+    void (*GetPhysicalDeviceQueueFamilyProperties)(XpVkHandle, uint32_t*, void*);
+    void (*GetPhysicalDeviceMemoryProperties)(XpVkHandle, void*);
+    int32_t (*CreateDevice)(XpVkHandle, const void*, const void*, XpVkHandle*);
+    void (*DestroyDevice)(XpVkHandle, const void*);
+    void (*GetDeviceQueue)(XpVkHandle, uint32_t, uint32_t, XpVkHandle*);
+    int32_t (*CreateBuffer)(XpVkHandle, const void*, const void*, XpVkHandle*);
+    void (*DestroyBuffer)(XpVkHandle, XpVkHandle, const void*);
+    void (*GetBufferMemoryRequirements)(XpVkHandle, XpVkHandle, void*);
+    int32_t (*AllocateMemory)(XpVkHandle, const void*, const void*, XpVkHandle*);
+    void (*FreeMemory)(XpVkHandle, XpVkHandle, const void*);
+    int32_t (*BindBufferMemory)(XpVkHandle, XpVkHandle, XpVkHandle, uint64_t);
+    int32_t (*MapMemory)(XpVkHandle, XpVkHandle, uint64_t, uint64_t, uint32_t, void**);
+    void (*UnmapMemory)(XpVkHandle, XpVkHandle);
+    int32_t (*CreateShaderModule)(XpVkHandle, const void*, const void*, XpVkHandle*);
+    void (*DestroyShaderModule)(XpVkHandle, XpVkHandle, const void*);
+    int32_t (*CreateDescriptorSetLayout)(XpVkHandle, const void*, const void*, XpVkHandle*);
+    void (*DestroyDescriptorSetLayout)(XpVkHandle, XpVkHandle, const void*);
+    int32_t (*CreateDescriptorPool)(XpVkHandle, const void*, const void*, XpVkHandle*);
+    void (*DestroyDescriptorPool)(XpVkHandle, XpVkHandle, const void*);
+    int32_t (*AllocateDescriptorSets)(XpVkHandle, const void*, XpVkHandle*);
+    void (*UpdateDescriptorSets)(XpVkHandle, uint32_t, const void*, uint32_t, const void*);
+    int32_t (*CreatePipelineLayout)(XpVkHandle, const void*, const void*, XpVkHandle*);
+    void (*DestroyPipelineLayout)(XpVkHandle, XpVkHandle, const void*);
+    int32_t (*CreateComputePipelines)(XpVkHandle, XpVkHandle, uint32_t, const void*, const void*, XpVkHandle*);
+    void (*DestroyPipeline)(XpVkHandle, XpVkHandle, const void*);
+    int32_t (*CreateCommandPool)(XpVkHandle, const void*, const void*, XpVkHandle*);
+    void (*DestroyCommandPool)(XpVkHandle, XpVkHandle, const void*);
+    int32_t (*AllocateCommandBuffers)(XpVkHandle, const void*, XpVkHandle*);
+    int32_t (*BeginCommandBuffer)(XpVkHandle, const void*);
+    int32_t (*EndCommandBuffer)(XpVkHandle);
+    void (*CmdBindPipeline)(XpVkHandle, uint32_t, XpVkHandle);
+    void (*CmdBindDescriptorSets)(XpVkHandle, uint32_t, XpVkHandle, uint32_t, uint32_t, const XpVkHandle*, uint32_t, const uint32_t*);
+    void (*CmdPushConstants)(XpVkHandle, XpVkHandle, uint32_t, uint32_t, uint32_t, const void*);
+    void (*CmdDispatch)(XpVkHandle, uint32_t, uint32_t, uint32_t);
+    int32_t (*QueueSubmit)(XpVkHandle, uint32_t, const void*, XpVkHandle);
+    int32_t (*QueueWaitIdle)(XpVkHandle);
+    int32_t (*EnumerateInstanceVersion)(uint32_t*); /* optional */
+} xp_vk;
+
+static XP_TLS char xp_vk_err[256] = "";
+static XpVkHandle xp_vk_instance = NULL;
+static XpVkHandle xp_vk_phys[16];
+static int xp_vk_nphys = 0;
+static XpVkHandle xp_vk_device = NULL;
+static XpVkHandle xp_vk_queue = NULL;
+static uint32_t xp_vk_queue_family = 0;
+static int xp_vk_phys_index = -1;
+static char xp_vk_name_buf[256] = "";
+static char xp_vk_version_buf[32] = "";
+
+static int64_t xp_vk_fail(const char* what, int32_t result) {
+    snprintf(xp_vk_err, sizeof xp_vk_err, "%s (VkResult %d)", what, (int)result);
+    return 0;
+}
+const char* xprt_vk_last_error(void) { return xp_vk_err; }
+
+#define XP_VK_SYM(name) \
+    do { xp_vk.name = (void*)xp_dl_sym(lib, "vk" #name); \
+         if (!xp_vk.name) ok = 0; } while (0)
+static int xp_vk_load_locked(void) {
+    if (xp_vk.loaded) return 1;
+    if (xp_vk.tried) return 0;
+    xp_vk.tried = 1;
+    static const char* names[] = {
+#ifdef _WIN32
+        "vulkan-1.dll",
+#elif defined(__APPLE__)
+        "libvulkan.1.dylib", "libvulkan.dylib",
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+        "/usr/local/lib/libvulkan.1.dylib",
+#else
+        "libvulkan.so.1", "libvulkan.so",
+#endif
+        NULL
+    };
+    xp_dl_t lib = NULL;
+    for (int i = 0; names[i] && !lib; i++) lib = xp_dl_open(names[i]);
+    if (!lib) {
+        snprintf(xp_vk_err, sizeof xp_vk_err,
+                 "Vulkan loader not found (install libvulkan1 / Vulkan runtime / MoltenVK)");
+        return 0;
+    }
+    int ok = 1;
+    XP_VK_SYM(CreateInstance); XP_VK_SYM(DestroyInstance);
+    XP_VK_SYM(EnumeratePhysicalDevices);
+    XP_VK_SYM(GetPhysicalDeviceProperties);
+    XP_VK_SYM(GetPhysicalDeviceQueueFamilyProperties);
+    XP_VK_SYM(GetPhysicalDeviceMemoryProperties);
+    XP_VK_SYM(CreateDevice); XP_VK_SYM(DestroyDevice);
+    XP_VK_SYM(GetDeviceQueue); XP_VK_SYM(CreateBuffer);
+    XP_VK_SYM(DestroyBuffer); XP_VK_SYM(GetBufferMemoryRequirements);
+    XP_VK_SYM(AllocateMemory); XP_VK_SYM(FreeMemory);
+    XP_VK_SYM(BindBufferMemory); XP_VK_SYM(MapMemory);
+    XP_VK_SYM(UnmapMemory); XP_VK_SYM(CreateShaderModule);
+    XP_VK_SYM(DestroyShaderModule);
+    XP_VK_SYM(CreateDescriptorSetLayout);
+    XP_VK_SYM(DestroyDescriptorSetLayout);
+    XP_VK_SYM(CreateDescriptorPool); XP_VK_SYM(DestroyDescriptorPool);
+    XP_VK_SYM(AllocateDescriptorSets); XP_VK_SYM(UpdateDescriptorSets);
+    XP_VK_SYM(CreatePipelineLayout); XP_VK_SYM(DestroyPipelineLayout);
+    XP_VK_SYM(CreateComputePipelines); XP_VK_SYM(DestroyPipeline);
+    XP_VK_SYM(CreateCommandPool); XP_VK_SYM(DestroyCommandPool);
+    XP_VK_SYM(AllocateCommandBuffers); XP_VK_SYM(BeginCommandBuffer);
+    XP_VK_SYM(EndCommandBuffer); XP_VK_SYM(CmdBindPipeline);
+    XP_VK_SYM(CmdBindDescriptorSets); XP_VK_SYM(CmdPushConstants);
+    XP_VK_SYM(CmdDispatch); XP_VK_SYM(QueueSubmit);
+    XP_VK_SYM(QueueWaitIdle);
+    xp_vk.EnumerateInstanceVersion =
+        (void*)xp_dl_sym(lib, "vkEnumerateInstanceVersion");
+    if (!ok) {
+        snprintf(xp_vk_err, sizeof xp_vk_err,
+                 "Vulkan loader found but missing required symbols");
+        return 0;
+    }
+    xp_vk.loaded = 1;
+    return 1;
+}
+static int xp_vk_load(void) {
+    xp_mutex_lock(&xp_load_mutex);
+    int r = xp_vk_load_locked();
+    xp_mutex_unlock(&xp_load_mutex);
+    return r;
+}
+int64_t xprt_vk_available(void) { return xp_vk_load() ? 1 : 0; }
+
+int64_t xprt_vk_init(void) {
+    if (xp_vk_instance) return 1;
+    if (!xp_vk_load()) return 0;
+    struct { uint32_t sType; const void* pNext; const char* app;
+             uint32_t appVer; const char* engine; uint32_t engineVer;
+             uint32_t apiVer; } app = { 0, NULL, "XPhage", 1, "XPhage", 1,
+                                        (1u << 22) /* Vulkan 1.0 */ };
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             const void* appInfo; uint32_t layerCount;
+             const char* const* layers; uint32_t extCount;
+             const char* const* exts; } ci =
+        { 1, NULL, 0, &app, 0, NULL, 0, NULL };
+    int32_t r = xp_vk.CreateInstance(&ci, NULL, &xp_vk_instance);
+    if (r != 0) {
+        xp_vk_instance = NULL;
+        if (r == -9)
+            snprintf(xp_vk_err, sizeof xp_vk_err,
+                     "Vulkan instance creation failed: no compatible driver/ICD installed (VkResult -9)");
+        else
+            xp_vk_fail("Vulkan instance creation failed", r);
+        return 0;
+    }
+    uint32_t n = 16;
+    r = xp_vk.EnumeratePhysicalDevices(xp_vk_instance, &n, xp_vk_phys);
+    if (r != 0 && r != 5 /* VK_INCOMPLETE */) {
+        xp_vk_fail("Vulkan device enumeration failed", r);
+        xprt_vk_shutdown();
+        return 0;
+    }
+    xp_vk_nphys = (int)n;
+    xp_vk_err[0] = '\0';
+    return 1;
+}
+
+void xprt_vk_shutdown(void) {
+    if (xp_vk_device) { xp_vk.DestroyDevice(xp_vk_device, NULL); xp_vk_device = NULL; }
+    if (xp_vk_instance) { xp_vk.DestroyInstance(xp_vk_instance, NULL); xp_vk_instance = NULL; }
+    xp_vk_nphys = 0;
+    xp_vk_phys_index = -1;
+    xp_vk_queue = NULL;
+}
+int64_t xprt_vk_device_count(void) {
+    if (!xp_vk_instance && !xprt_vk_init()) return 0;
+    return xp_vk_nphys;
+}
+const char* xprt_vk_device_name(int64_t index) {
+    if (index < 0 || index >= xp_vk_nphys) return "";
+    uint8_t props[1024];
+    memset(props, 0, sizeof props);
+    xp_vk.GetPhysicalDeviceProperties(xp_vk_phys[index], props);
+    /* deviceName is char[256] at offset 20 */
+    memcpy(xp_vk_name_buf, props + 20, 255);
+    xp_vk_name_buf[255] = '\0';
+    return xp_vk_name_buf;
+}
+int64_t xprt_vk_device_type(int64_t index) {
+    if (index < 0 || index >= xp_vk_nphys) return -1;
+    uint8_t props[1024];
+    memset(props, 0, sizeof props);
+    xp_vk.GetPhysicalDeviceProperties(xp_vk_phys[index], props);
+    uint32_t t;
+    memcpy(&t, props + 16, 4);
+    return (int64_t)t;
+}
+const char* xprt_vk_api_version(void) {
+    if (!xp_vk_load() || !xp_vk.EnumerateInstanceVersion) return "";
+    uint32_t v = 0;
+    if (xp_vk.EnumerateInstanceVersion(&v) != 0) return "";
+    snprintf(xp_vk_version_buf, sizeof xp_vk_version_buf, "%u.%u.%u",
+             v >> 22, (v >> 12) & 0x3ff, v & 0xfff);
+    return xp_vk_version_buf;
+}
+
+/* Logical device on the first physical device with a compute
+   queue; created lazily by the first compute buffer. */
+static int xp_vk_ensure_device(void) {
+    if (xp_vk_device) return 1;
+    if (!xp_vk_instance && !xprt_vk_init()) return 0;
+    for (int i = 0; i < xp_vk_nphys; i++) {
+        uint32_t nq = 0;
+        xp_vk.GetPhysicalDeviceQueueFamilyProperties(xp_vk_phys[i], &nq, NULL);
+        if (nq == 0 || nq > 64) continue;
+        uint8_t qprops[64 * 24];
+        xp_vk.GetPhysicalDeviceQueueFamilyProperties(xp_vk_phys[i], &nq, qprops);
+        for (uint32_t q = 0; q < nq; q++) {
+            uint32_t flags;
+            memcpy(&flags, qprops + q * 24, 4);
+            if (!(flags & 0x2 /* VK_QUEUE_COMPUTE_BIT */)) continue;
+            float prio = 1.0f;
+            struct { uint32_t sType; const void* pNext; uint32_t flags;
+                     uint32_t family; uint32_t count;
+                     const float* priorities; } qci =
+                { 2, NULL, 0, q, 1, &prio };
+            struct { uint32_t sType; const void* pNext; uint32_t flags;
+                     uint32_t queueCount; const void* queues;
+                     uint32_t layerCount; const char* const* layers;
+                     uint32_t extCount; const char* const* exts;
+                     const void* features; } dci =
+                { 3, NULL, 0, 1, &qci, 0, NULL, 0, NULL, NULL };
+            int32_t r = xp_vk.CreateDevice(xp_vk_phys[i], &dci, NULL,
+                                           &xp_vk_device);
+            if (r != 0) return (int)xp_vk_fail("Vulkan device creation failed", r);
+            xp_vk_phys_index = i;
+            xp_vk_queue_family = q;
+            xp_vk.GetDeviceQueue(xp_vk_device, q, 0, &xp_vk_queue);
+            return 1;
+        }
+    }
+    snprintf(xp_vk_err, sizeof xp_vk_err,
+             "no Vulkan device with a compute queue (devices found: %d)",
+             xp_vk_nphys);
+    return 0;
+}
+
+/* Compute buffers: host-visible storage buffers of int32, with
+   a host mirror so set/get are plain memory accesses and the
+   dispatch uploads, runs, and downloads. */
+#define XP_VK_MAX_BUFFERS 64
+static struct {
+    int64_t count;
+    int32_t* host;
+    XpVkHandle buffer, memory;
+} xp_vk_buffers[XP_VK_MAX_BUFFERS];
+
+int64_t xprt_vk_buffer_new(int64_t count) {
+    if (count < 1) {
+        snprintf(xp_vk_err, sizeof xp_vk_err, "vk buffer: count must be at least 1");
+        return 0;
+    }
+    if (!xp_vk_ensure_device()) return 0;
+    int slot = -1;
+    for (int i = 0; i < XP_VK_MAX_BUFFERS; i++)
+        if (!xp_vk_buffers[i].host) { slot = i; break; }
+    if (slot < 0) {
+        snprintf(xp_vk_err, sizeof xp_vk_err, "vk buffer: too many live buffers");
+        return 0;
+    }
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint64_t size; uint32_t usage; uint32_t sharing;
+             uint32_t qfCount; const uint32_t* qf; } bci =
+        { 12, NULL, 0, (uint64_t)count * 4, 0x20 /* STORAGE_BUFFER */,
+          0, 0, NULL };
+    XpVkHandle buffer = NULL, memory = NULL;
+    int32_t r = xp_vk.CreateBuffer(xp_vk_device, &bci, NULL, &buffer);
+    if (r != 0) return xp_vk_fail("Vulkan buffer creation failed", r);
+    struct { uint64_t size; uint64_t alignment; uint32_t typeBits; } req;
+    xp_vk.GetBufferMemoryRequirements(xp_vk_device, buffer, &req);
+    uint8_t memprops[1024];
+    memset(memprops, 0, sizeof memprops);
+    xp_vk.GetPhysicalDeviceMemoryProperties(xp_vk_phys[xp_vk_phys_index],
+                                            memprops);
+    uint32_t type_count;
+    memcpy(&type_count, memprops, 4);
+    int type_index = -1;
+    for (uint32_t i = 0; i < type_count && i < 32; i++) {
+        uint32_t pflags;
+        memcpy(&pflags, memprops + 4 + i * 8, 4);
+        if ((req.typeBits & (1u << i)) &&
+            (pflags & 0x2 /* HOST_VISIBLE */) &&
+            (pflags & 0x4 /* HOST_COHERENT */)) { type_index = (int)i; break; }
+    }
+    if (type_index < 0) {
+        xp_vk.DestroyBuffer(xp_vk_device, buffer, NULL);
+        snprintf(xp_vk_err, sizeof xp_vk_err,
+                 "no host-visible coherent Vulkan memory type");
+        return 0;
+    }
+    struct { uint32_t sType; const void* pNext; uint64_t size;
+             uint32_t typeIndex; } mai = { 5, NULL, req.size,
+                                           (uint32_t)type_index };
+    r = xp_vk.AllocateMemory(xp_vk_device, &mai, NULL, &memory);
+    if (r != 0) {
+        xp_vk.DestroyBuffer(xp_vk_device, buffer, NULL);
+        return xp_vk_fail("Vulkan memory allocation failed", r);
+    }
+    r = xp_vk.BindBufferMemory(xp_vk_device, buffer, memory, 0);
+    if (r != 0) {
+        xp_vk.FreeMemory(xp_vk_device, memory, NULL);
+        xp_vk.DestroyBuffer(xp_vk_device, buffer, NULL);
+        return xp_vk_fail("Vulkan buffer bind failed", r);
+    }
+    xp_vk_buffers[slot].count = count;
+    xp_vk_buffers[slot].host = (int32_t*)calloc((size_t)count, 4);
+    xp_vk_buffers[slot].buffer = buffer;
+    xp_vk_buffers[slot].memory = memory;
+    return slot + 1;
+}
+void xprt_vk_buffer_set(int64_t handle, int64_t index, int64_t value) {
+    if (handle < 1 || handle > XP_VK_MAX_BUFFERS) return;
+    if (!xp_vk_buffers[handle - 1].host) return;
+    if (index < 0 || index >= xp_vk_buffers[handle - 1].count) return;
+    xp_vk_buffers[handle - 1].host[index] = (int32_t)value;
+}
+int64_t xprt_vk_buffer_get(int64_t handle, int64_t index) {
+    if (handle < 1 || handle > XP_VK_MAX_BUFFERS) return 0;
+    if (!xp_vk_buffers[handle - 1].host) return 0;
+    if (index < 0 || index >= xp_vk_buffers[handle - 1].count) return 0;
+    return xp_vk_buffers[handle - 1].host[index];
+}
+void xprt_vk_buffer_free(int64_t handle) {
+    if (handle < 1 || handle > XP_VK_MAX_BUFFERS) return;
+    if (!xp_vk_buffers[handle - 1].host) return;
+    if (xp_vk_device) {
+        xp_vk.DestroyBuffer(xp_vk_device, xp_vk_buffers[handle - 1].buffer, NULL);
+        xp_vk.FreeMemory(xp_vk_device, xp_vk_buffers[handle - 1].memory, NULL);
+    }
+    free(xp_vk_buffers[handle - 1].host);
+    memset(&xp_vk_buffers[handle - 1], 0, sizeof xp_vk_buffers[0]);
+}
+
+/* Embedded SPIR-V (hand-assembled, no shader compiler needed):
+     layout(local_size_x=64) in;
+     layout(std430,binding=0) buffer Buf { int data[]; };
+     layout(push_constant) uniform PC { int factor; int count; };
+     void main(){ uint i=gl_GlobalInvocationID.x;
+                  if(int(i)<count) data[i]*=factor; } */
+static const uint32_t xp_vk_mul_spirv[] = {
+0x7230203, 0x10000, 0x0, 0x28, 0x0, 0x20011, 0x1, 0x3000e, 0x0, 0x1, 0x8000f, 0x5, 0x16, 0x6e69616d, 0x0, 0x10, 0xa, 0xd, 0x60010, 0x16, 0x11, 0x40, 0x1, 0x1, 0x40047, 0x10, 0xb, 0x1c, 0x40047, 0x7, 0x6, 0x4, 0x30047, 0x8, 0x2, 0x50048, 0x8, 0x0, 0x23, 0x0, 0x40047, 0xa, 0x22, 0x0, 0x40047, 0xa, 0x21, 0x0, 0x30047, 0xb, 0x2, 0x50048, 0xb, 0x0, 0x23, 0x0, 0x50048, 0xb, 0x1, 0x23, 0x4, 0x20013, 0x1, 0x20014, 0x2, 0x40015, 0x3, 0x20, 0x1, 0x40015, 0x4, 0x20, 0x0, 0x30021, 0x5, 0x1, 0x3001d, 0x7, 0x3, 0x3001e, 0x8, 0x7, 0x40020, 0x9, 0xc, 0x8, 0x4003b, 0x9, 0xa, 0xc, 0x4001e, 0xb, 0x3, 0x3, 0x40020, 0xc, 0x9, 0xb, 0x4003b, 0xc, 0xd, 0x9, 0x40017, 0xe, 0x4, 0x3, 0x40020, 0xf, 0x1, 0xe, 0x4003b, 0xf, 0x10, 0x1, 0x4002b, 0x3, 0x11, 0x0, 0x4002b, 0x3, 0x12, 0x1, 0x40020, 0x14, 0xc, 0x3, 0x40020, 0x15, 0x9, 0x3, 0x50036, 0x1, 0x16, 0x0, 0x5, 0x200f8, 0x17, 0x4003d, 0xe, 0x18, 0x10, 0x50051, 0x4, 0x19, 0x18, 0x0, 0x4007c, 0x3, 0x1a, 0x19, 0x50041, 0x15, 0x1b, 0xd, 0x12, 0x4003d, 0x3, 0x1c, 0x1b, 0x500b1, 0x2, 0x1d, 0x1a, 0x1c, 0x300f7, 0x1f, 0x0, 0x400fa, 0x1d, 0x1e, 0x1f, 0x200f8, 0x1e, 0x60041, 0x14, 0x20, 0xa, 0x11, 0x19, 0x4003d, 0x3, 0x21, 0x20, 0x50041, 0x15, 0x22, 0xd, 0x11, 0x4003d, 0x3, 0x23, 0x22, 0x50084, 0x3, 0x24, 0x21, 0x23, 0x3003e, 0x20, 0x24, 0x200f9, 0x1f, 0x200f8, 0x1f, 0x100fd, 0x10038};
+
+int64_t xprt_vk_compute_mul(int64_t handle, int64_t factor) {
+    if (handle < 1 || handle > XP_VK_MAX_BUFFERS ||
+        !xp_vk_buffers[handle - 1].host) {
+        snprintf(xp_vk_err, sizeof xp_vk_err, "vk compute: unknown buffer handle");
+        return 0;
+    }
+    if (!xp_vk_ensure_device()) return 0;
+    int64_t count = xp_vk_buffers[handle - 1].count;
+    /* upload */
+    void* mapped = NULL;
+    int32_t r = xp_vk.MapMemory(xp_vk_device,
+                                xp_vk_buffers[handle - 1].memory,
+                                0, (uint64_t)count * 4, 0, &mapped);
+    if (r != 0) return xp_vk_fail("Vulkan memory map failed", r);
+    memcpy(mapped, xp_vk_buffers[handle - 1].host, (size_t)count * 4);
+    xp_vk.UnmapMemory(xp_vk_device, xp_vk_buffers[handle - 1].memory);
+
+    XpVkHandle shader = NULL, set_layout = NULL, pool = NULL, set = NULL;
+    XpVkHandle layout = NULL, pipeline = NULL, cmd_pool = NULL, cmd = NULL;
+    int64_t ok = 0;
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             size_t codeSize; const uint32_t* code; } smci =
+        { 16, NULL, 0, sizeof xp_vk_mul_spirv, xp_vk_mul_spirv };
+    r = xp_vk.CreateShaderModule(xp_vk_device, &smci, NULL, &shader);
+    if (r != 0) { xp_vk_fail("Vulkan shader module creation failed", r); goto done; }
+    struct { uint32_t binding; uint32_t type; uint32_t count;
+             uint32_t stages; const void* samplers; } binding =
+        { 0, 7 /* STORAGE_BUFFER */, 1, 0x20 /* COMPUTE */, NULL };
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t bindingCount; const void* bindings; } slci =
+        { 32, NULL, 0, 1, &binding };
+    r = xp_vk.CreateDescriptorSetLayout(xp_vk_device, &slci, NULL, &set_layout);
+    if (r != 0) { xp_vk_fail("Vulkan descriptor layout failed", r); goto done; }
+    struct { uint32_t type; uint32_t count; } pool_size = { 7, 1 };
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t maxSets; uint32_t poolSizeCount;
+             const void* poolSizes; } dpci = { 33, NULL, 0, 1, 1, &pool_size };
+    r = xp_vk.CreateDescriptorPool(xp_vk_device, &dpci, NULL, &pool);
+    if (r != 0) { xp_vk_fail("Vulkan descriptor pool failed", r); goto done; }
+    struct { uint32_t sType; const void* pNext; XpVkHandle pool;
+             uint32_t setCount; const XpVkHandle* layouts; } dsai =
+        { 34, NULL, pool, 1, &set_layout };
+    r = xp_vk.AllocateDescriptorSets(xp_vk_device, &dsai, &set);
+    if (r != 0) { xp_vk_fail("Vulkan descriptor set allocation failed", r); goto done; }
+    struct { XpVkHandle buffer; uint64_t offset; uint64_t range; } dbi =
+        { xp_vk_buffers[handle - 1].buffer, 0, (uint64_t)count * 4 };
+    struct { uint32_t sType; const void* pNext; XpVkHandle dstSet;
+             uint32_t dstBinding; uint32_t dstArrayElement;
+             uint32_t descriptorCount; uint32_t descriptorType;
+             const void* imageInfo; const void* bufferInfo;
+             const void* texelView; } write =
+        { 35, NULL, set, 0, 0, 1, 7, NULL, &dbi, NULL };
+    xp_vk.UpdateDescriptorSets(xp_vk_device, 1, &write, 0, NULL);
+    struct { uint32_t stages; uint32_t offset; uint32_t size; } pcr =
+        { 0x20, 0, 8 };
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t setLayoutCount; const XpVkHandle* setLayouts;
+             uint32_t pushRangeCount; const void* pushRanges; } plci =
+        { 30, NULL, 0, 1, &set_layout, 1, &pcr };
+    r = xp_vk.CreatePipelineLayout(xp_vk_device, &plci, NULL, &layout);
+    if (r != 0) { xp_vk_fail("Vulkan pipeline layout failed", r); goto done; }
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t stage; XpVkHandle module; const char* name;
+             const void* spec; } stage =
+        { 18, NULL, 0, 0x20, shader, "main", NULL };
+    /* stage is a 48-byte struct by value at offset 24 (its
+       pointer members force 8-byte alignment) */
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t pad; uint8_t stage[48]; XpVkHandle layout;
+             XpVkHandle base; int32_t baseIndex; } cpci;
+    memset(&cpci, 0, sizeof cpci);
+    cpci.sType = 29;
+    memcpy(cpci.stage, &stage, sizeof stage);
+    cpci.layout = layout;
+    cpci.baseIndex = -1;
+    r = xp_vk.CreateComputePipelines(xp_vk_device, NULL, 1, &cpci, NULL,
+                                     &pipeline);
+    if (r != 0) { xp_vk_fail("Vulkan compute pipeline failed", r); goto done; }
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t family; } cpoci = { 39, NULL, 0x2 /* RESET */, xp_vk_queue_family };
+    r = xp_vk.CreateCommandPool(xp_vk_device, &cpoci, NULL, &cmd_pool);
+    if (r != 0) { xp_vk_fail("Vulkan command pool failed", r); goto done; }
+    struct { uint32_t sType; const void* pNext; XpVkHandle pool;
+             uint32_t level; uint32_t count; } cbai =
+        { 40, NULL, cmd_pool, 0, 1 };
+    r = xp_vk.AllocateCommandBuffers(xp_vk_device, &cbai, &cmd);
+    if (r != 0) { xp_vk_fail("Vulkan command buffer allocation failed", r); goto done; }
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             const void* inheritance; } cbbi = { 42, NULL, 0, NULL };
+    r = xp_vk.BeginCommandBuffer(cmd, &cbbi);
+    if (r != 0) { xp_vk_fail("Vulkan command begin failed", r); goto done; }
+    xp_vk.CmdBindPipeline(cmd, 1 /* COMPUTE */, pipeline);
+    xp_vk.CmdBindDescriptorSets(cmd, 1, layout, 0, 1, &set, 0, NULL);
+    struct { int32_t factor; int32_t count; } pc =
+        { (int32_t)factor, (int32_t)count };
+    xp_vk.CmdPushConstants(cmd, layout, 0x20, 0, 8, &pc);
+    xp_vk.CmdDispatch(cmd, (uint32_t)((count + 63) / 64), 1, 1);
+    r = xp_vk.EndCommandBuffer(cmd);
+    if (r != 0) { xp_vk_fail("Vulkan command end failed", r); goto done; }
+    struct { uint32_t sType; const void* pNext; uint32_t waitCount;
+             const XpVkHandle* waits; const uint32_t* waitStages;
+             uint32_t cmdCount; const XpVkHandle* cmds;
+             uint32_t signalCount; const XpVkHandle* signals; } submit =
+        { 4, NULL, 0, NULL, NULL, 1, &cmd, 0, NULL };
+    r = xp_vk.QueueSubmit(xp_vk_queue, 1, &submit, NULL);
+    if (r != 0) { xp_vk_fail("Vulkan queue submit failed", r); goto done; }
+    r = xp_vk.QueueWaitIdle(xp_vk_queue);
+    if (r != 0) { xp_vk_fail("Vulkan queue wait failed", r); goto done; }
+    /* download */
+    r = xp_vk.MapMemory(xp_vk_device, xp_vk_buffers[handle - 1].memory,
+                        0, (uint64_t)count * 4, 0, &mapped);
+    if (r != 0) { xp_vk_fail("Vulkan memory map failed", r); goto done; }
+    memcpy(xp_vk_buffers[handle - 1].host, mapped, (size_t)count * 4);
+    xp_vk.UnmapMemory(xp_vk_device, xp_vk_buffers[handle - 1].memory);
+    ok = 1;
+done:
+    if (cmd_pool) xp_vk.DestroyCommandPool(xp_vk_device, cmd_pool, NULL);
+    if (pipeline) xp_vk.DestroyPipeline(xp_vk_device, pipeline, NULL);
+    if (layout) xp_vk.DestroyPipelineLayout(xp_vk_device, layout, NULL);
+    if (pool) xp_vk.DestroyDescriptorPool(xp_vk_device, pool, NULL);
+    if (set_layout) xp_vk.DestroyDescriptorSetLayout(xp_vk_device, set_layout, NULL);
+    if (shader) xp_vk.DestroyShaderModule(xp_vk_device, shader, NULL);
+    return ok;
+}
