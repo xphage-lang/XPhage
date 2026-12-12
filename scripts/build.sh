@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# X-Phage compiler build script (CMake)
+# XPhage compiler build script (CMake)
 #
 #   scripts/build.sh              transpiler + XIL backends
 #   scripts/build.sh --llvm       + LLVM native backend (LLVM 16-23;
@@ -127,7 +127,7 @@ success "Build complete! Binary: $BIN"
 SMOKE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/xphage-smoke.XXXXXX")"
 trap 'rm -rf "$SMOKE_DIR"' EXIT
 cat > "$SMOKE_DIR/smoke.xp" <<'EOF'
-beam "Hello from X-Phage v0.1.1"
+beam "Hello from XPhage v0.1.1"
 atom x: int = 42
 beam f"x = {x}"
 EOF

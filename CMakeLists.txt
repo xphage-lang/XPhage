@@ -1,5 +1,5 @@
 # ============================================================
-# X-Phage Compiler — CMakeLists.txt
+# XPhage Compiler — CMakeLists.txt
 # Backends: C++17 transpiler, XIL, XIL native (x86_64 ELF64,
 # no LLVM/C++), LLVM native (optional)
 # ============================================================
@@ -8,7 +8,7 @@ cmake_minimum_required(VERSION 3.18)
 # file at the repository root (mirrored in include/xphage/version.hpp).
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" XPHAGE_VERSION)
 string(STRIP "${XPHAGE_VERSION}" XPHAGE_VERSION)
-project(X-Phage VERSION ${XPHAGE_VERSION} LANGUAGES C CXX)
+project(XPhage VERSION ${XPHAGE_VERSION} LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD   11)
 set(CMAKE_CXX_STANDARD 17)
@@ -352,7 +352,7 @@ endif()
 # ── Summary ──────────────────────────────────────────────────
 message(STATUS "")
 message(STATUS "  ╔═══════════════════════════════════════╗")
-message(STATUS "  ║  X-Phage Compiler v${XPHAGE_VERSION}              ║")
+message(STATUS "  ║  XPhage Compiler v${XPHAGE_VERSION}              ║")
 message(STATUS "  ║  Build  : ${CMAKE_BUILD_TYPE}                     ")
 message(STATUS "  ║  LLVM   : ${ENABLE_LLVM}                    ")
 message(STATUS "  ║  xprt   : ON (always built)           ║")

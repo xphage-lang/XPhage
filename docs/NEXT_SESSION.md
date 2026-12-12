@@ -29,7 +29,7 @@ Only the files you upload and the files in `/mnt/user-data/outputs` survive. So:
 small verified steps, and save a checkpoint zip after every finished step.
 
 ## A. What to upload at the start of a session
-1. The newest checkpoint zip (`X-Phage-v3_5_0-checkpoint-2.zip` or newer).
+1. The newest checkpoint zip (`XPhage-v3_5_0-checkpoint-2.zip` or newer).
 2. `llvm-18-dev_18_1_8-18_b1_amd64_2.deb` (the LLVM headers/libs the LLVM backend builds against).
 3. `xphage-book.md` and `xphage-ecosystem-specification.md` (language reference; not inside the zip).
 4. This file, and paste the prompt in section F.
@@ -39,7 +39,7 @@ small verified steps, and save a checkpoint zip after every finished step.
 mkdir -p /home/claude/latest /home/claude/llvm18 /home/claude/work
 cd /home/claude/latest && unzip -q /mnt/user-data/uploads/<the checkpoint zip>
 cd /home/claude/llvm18 && dpkg-deb -x /mnt/user-data/uploads/llvm-18-dev_*.deb .
-cd /home/claude/latest/X-Phage
+cd /home/claude/latest/XPhage
 timeout 280 make LLVM=1 LLVM_ROOT=/home/claude/llvm18/usr -j1     # if it times out, run it again: make resumes
 make xprt                                                          # builds xprt/libxprt.a (LLVM backend runtime)
 for be in transpiler llvm xil; do
@@ -54,7 +54,7 @@ To run a scratch program: use a directory that has `library/` and `xprt/` copied
 `XPHAGE_HOME=<that dir> <tree>/build/llvm/xphage prog.xp --backend=transpiler|xil|llvm`.
 
 ## C. Working rules that avoid repeating this session's problems
-- **Checkpoint after every finished step**: `cd /home/claude/latest && zip -qr /mnt/user-data/outputs/<name>.zip X-Phage -x "X-Phage/build/*" "X-Phage/xprt/libxprt.a" "*/a.out" "*/a.out_gen.cpp" "*/a.out_xil_gen.cpp" "*/a.out.o" "*/*.o"`. Update `XPHAGE_SESSION_REPORT.md` (top section) and `CHANGELOG.md` first.
+- **Checkpoint after every finished step**: `cd /home/claude/latest && zip -qr /mnt/user-data/outputs/<name>.zip XPhage -x "XPhage/build/*" "XPhage/xprt/libxprt.a" "*/a.out" "*/a.out_gen.cpp" "*/a.out_xil_gen.cpp" "*/a.out.o" "*/*.o"`. Update `XPHAGE_SESSION_REPORT.md` (top section) and `CHANGELOG.md` first.
 - Every change must pass the golden suite on ALL THREE backends (or be listed as a known failure). A feature is "done" only with a
   value-checked test whose expected output was computed independently (a Python oracle, see `tests/gen/gen_string_tests.py`),
   not copied from the compiler's own output.
@@ -151,7 +151,7 @@ is `~link "<module>"` for the module names listed in `library/README.md`). State
 
 ## F. Prompt to paste (after uploading the files in section A)
 ```
-Resume the X-Phage work. I uploaded the latest checkpoint zip, the LLVM 18 .deb, the book and the ecosystem spec.
+Resume the XPhage work. I uploaded the latest checkpoint zip, the LLVM 18 .deb, the book and the ecosystem spec.
 1) Follow docs/NEXT_SESSION.md sections B and C exactly: restore the toolchain, run the golden suite on all three backends, and
    tell me the three pass counts BEFORE changing anything (expect 138/138, 138/138, 136/138).
 2) Then do Task 1 from section E. Verify on all three backends with independently computed expected values.

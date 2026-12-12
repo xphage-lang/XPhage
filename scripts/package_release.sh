@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================
-# X-Phage release packaging (modelled on Rust's distribution)
+# XPhage release packaging (modelled on Rust's distribution)
 #
 # Produces one self-contained archive per target triple:
 #   xphage-<version>-<triple>.tar.gz      (unix)

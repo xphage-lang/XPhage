@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================
 // xphage/version.hpp — the single source of truth for the
-// X-Phage product version in compiled code.
+// XPhage product version in compiled code.
 //
 // The version lives in the VERSION file at the repository root;
 // this constant MUST be kept in sync with it. Everything that

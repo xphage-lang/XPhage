@@ -1,5 +1,5 @@
 // ============================================================
-// xprt.h — X-Phage Runtime Library
+// xprt.h — XPhage Runtime Library
 // Provides: string ops, EventBus, Flux, proc, env
 // Compiled as a static C library; called from LLVM IR
 // AeonCoreX Lab
@@ -207,6 +207,10 @@ void    xprt_bypass(const char* cmd);
 // most recent failure via xprt_fs_errmsg(). write/append/copy
 // instead return bytes (>= 0) on success or -kind on failure.
 const char* xprt_fs_result(void);
+/* Binary-safe result-slot readback (embedded NULs included). */
+int64_t xprt_fs_result_len(void);
+int64_t xprt_fs_result_byte(int64_t i);
+const char* xprt_byte_str(int64_t v);
 const char* xprt_fs_errmsg(void);
 int64_t xprt_fs_last_kind(void);
 int64_t xprt_fs_read(const char* path);
@@ -266,12 +270,14 @@ int64_t xprt_net_local_port(int64_t fd);
 int64_t xprt_net_local_addr(int64_t fd);
 int64_t xprt_net_peer_addr(int64_t fd);
 int64_t xprt_net_send(int64_t fd, const char* data);
+int64_t xprt_net_send_len(int64_t fd, const char* data, int64_t len);
 int64_t xprt_net_recv(int64_t fd, int64_t max);
 int64_t xprt_net_close(int64_t fd);
 int64_t xprt_net_set_timeouts(int64_t fd, int64_t recv_ms, int64_t send_ms);
 int64_t xprt_net_udp_socket(void);
 int64_t xprt_net_udp_bind(const char* host, int64_t port);
 int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const char* data);
+int64_t xprt_net_udp_send_to_len(int64_t fd, const char* host, int64_t port, const char* data, int64_t len);
 int64_t xprt_net_udp_recv_from(int64_t fd, int64_t max);
 int64_t xprt_sys_pid(void);
 int64_t xprt_sys_ppid(void);

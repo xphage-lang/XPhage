@@ -1,5 +1,5 @@
 # ============================================================
-# X-Phage release — multiplatform binaries via GitHub Releases
+# XPhage release — multiplatform binaries via GitHub Releases
 # (modelled on Rust's distribution; see RELEASING.md)
 #
 # Trigger: push a tag v<version> (matching the VERSION file),

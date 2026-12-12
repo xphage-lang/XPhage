@@ -1,4 +1,4 @@
-// 🧠 X-Phage Memory Vault: Ghost Memory Allocation
+// 🧠 XPhage Memory Vault: Ghost Memory Allocation
 // File: samples/memory_vault.xh
 
 #define MAX_SHADOW_CACHE "512MB"

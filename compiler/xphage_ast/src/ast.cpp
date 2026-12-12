@@ -248,7 +248,7 @@ void print_node(const ASTNode& node, std::ostream& out,
 }
 
 void print_ast(const Program& prog, std::ostream& out, int indent_size) {
-    out << "; X-Phage AST dump — " << prog.size() << " top-level node(s)\n\n";
+    out << "; XPhage AST dump — " << prog.size() << " top-level node(s)\n\n";
     for (auto& n : prog)
         if (n) print_node(*n, out, 0, indent_size);
 }

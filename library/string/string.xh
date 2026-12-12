@@ -26,6 +26,12 @@
 
 ~link "core"
 
+extern "C" {
+    // One non-zero byte as a 1-byte str (runtime primitive; byte 0
+    // is built from a NUL char in str_from_byte below).
+    pulse xprt_byte_str(v: int) -> str
+}
+
 // ============================================================ chars (ASCII)
 
 pulse char_is_digit(c: char) -> bool {
@@ -71,6 +77,15 @@ pulse char_to_digit(c: char) -> Option<int> {
 // The one-character string for `c`.
 pulse char_to_str(c: char) -> str {
     return f"{c}"
+}
+
+// The one-BYTE string for byte value `v` (0-255) -- the inverse
+// of byte_at, for building binary payloads (net sends/receives
+// them whole). Panics outside 0-255, like an out-of-range index.
+pulse str_from_byte(v: int) -> str {
+    if v < 0 || v > 255 { panic("str_from_byte: byte value out of range") }
+    if v == 0 { return char_to_str(cast(0, char)) }
+    return xprt_byte_str(v)
 }
 
 // ============================================================ private helpers

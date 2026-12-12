@@ -1,5 +1,5 @@
 # ============================================================
-# xprt — X-Phage Runtime Static Library
+# xprt — XPhage Runtime Static Library
 # Compiled as C (not C++) — called from LLVM-generated code
 # ============================================================
 cmake_minimum_required(VERSION 3.18)

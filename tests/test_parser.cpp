@@ -1,5 +1,5 @@
 // ============================================================
-// X-Phage Parser Tests
+// XPhage Parser Tests
 // ============================================================
 #include "xphage/ast.hpp"
 #include "lexer.hpp"
@@ -194,7 +194,7 @@ probe counter {
 }
 
 int main() {
-    std::cout << "=== X-Phage Parser Tests ===\n";
+    std::cout << "=== XPhage Parser Tests ===\n";
     test_atom_decl();
     test_shadow_decl();
     test_pulse_decl();

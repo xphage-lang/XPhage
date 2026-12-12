@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// X-Phage IR — Intermediate Representation
+// XPhage IR — Intermediate Representation
 // Sits between AST and final codegen (transpiler / LLVM)
 // AeonCoreX Lab
 // ============================================================
@@ -71,7 +71,7 @@ enum class IROpcode {
     GEPAddr,
     // Conversions
     Trunc, ZExt, SExt, FPToI, IToFP, Bitcast,
-    // X-Phage-specific
+    // XPhage-specific
     Beam, Bypass, Spawn, Emit, Absorb,
     Quantum, Chronos, Await, Yield, Proc, Env,
     // enum pattern matching (probe/diverge on an enum subject) —
@@ -165,7 +165,7 @@ struct IRBlock {
 struct IRParam {
     std::string name;
     IRType      type = IRType::Auto;
-    // Concrete X-Phage type name, populated when type == IRType::Struct
+    // Concrete XPhage type name, populated when type == IRType::Struct
     // (or whenever the generic enum tag alone would be lossy for C++
     // codegen, e.g. "AppConfig", "Result", "Server"). Empty when the
     // param's type is fully described by `type` already (I64, F64, ...).
@@ -175,7 +175,7 @@ struct IRParam {
 struct IRFunction {
     std::string            name;
     IRType                 ret_type  = IRType::Void;
-    // Concrete X-Phage return type name, mirrors IRParam::type_name.
+    // Concrete XPhage return type name, mirrors IRParam::type_name.
     // Needed because IRType::Struct alone can't tell a C++ emitter
     // whether a function returns AppConfig, Result, Server, etc.
     std::string            ret_type_name;
@@ -216,7 +216,7 @@ struct IRFunction {
 struct IRGlobal {
     std::string name;
     IRType      type = IRType::Auto;
-    // Concrete X-Phage type name when type == IRType::Struct.
+    // Concrete XPhage type name when type == IRType::Struct.
     std::string type_name;
     std::string init_value;
     bool        is_const = false;

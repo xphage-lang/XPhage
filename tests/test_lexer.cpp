@@ -1,5 +1,5 @@
 // ============================================================
-// X-Phage Lexer Tests
+// XPhage Lexer Tests
 // ============================================================
 #include "xphage/ast.hpp"
 #include "lexer.hpp"
@@ -129,7 +129,7 @@ void test_comments_stripped() {
 }
 
 int main() {
-    std::cout << "=== X-Phage Lexer Tests ===\n";
+    std::cout << "=== XPhage Lexer Tests ===\n";
     test_keywords();
     test_phase2_keywords();
     test_phase3_keywords();

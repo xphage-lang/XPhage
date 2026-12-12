@@ -1,5 +1,5 @@
 // ============================================================
-// X-Phage Section Detector
+// XPhage Section Detector
 // Classifies AST nodes → Logic / UI / Execution
 // AeonCoreX Lab
 // ============================================================
@@ -465,7 +465,7 @@ static std::string block_to_src(const ASTNode& blk, int ind) {
 
 std::string SectionDetector::emit_xh(const Program& nodes, const std::string& orig) {
     std::ostringstream out;
-    out << "// X-Phage Logic Layer — generated from: " << orig << "\n";
+    out << "// XPhage Logic Layer — generated from: " << orig << "\n";
     out << "// AeonCoreX Lab\n\n";
     for (auto& n : nodes) { if (n) out << node_to_source(*n, 0) << "\n"; }
     return out.str();
@@ -473,7 +473,7 @@ std::string SectionDetector::emit_xh(const Program& nodes, const std::string& or
 
 std::string SectionDetector::emit_xui(const Program& nodes, const std::string& orig) {
     std::ostringstream out;
-    out << "// X-Phage UI Layer — generated from: " << orig << "\n";
+    out << "// XPhage UI Layer — generated from: " << orig << "\n";
     out << "// AeonCoreX Lab\n\n";
     for (auto& n : nodes) { if (n) out << node_to_source(*n, 0) << "\n"; }
     return out.str();
@@ -483,7 +483,7 @@ std::string SectionDetector::emit_xp0(const Program& nodes,
                                        const std::vector<std::string>& links,
                                        const std::string& orig) {
     std::ostringstream out;
-    out << "// X-Phage Execution Layer — generated from: " << orig << "\n";
+    out << "// XPhage Execution Layer — generated from: " << orig << "\n";
     out << "// AeonCoreX Lab\n\n";
     for (auto& l : links) out << "~link \"" << l << "\"\n";
     if (!links.empty()) out << "\n";

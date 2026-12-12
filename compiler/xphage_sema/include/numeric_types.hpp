@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// X-Phage numeric typing
+// XPhage numeric typing
 //
 // Sized numeric types (language extension; the book defines only int/float):
 //

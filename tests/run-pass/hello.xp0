@@ -1,4 +1,4 @@
 // run-pass: basic output
 pulse main {
-    beam "Hello from X-Phage v0.1.0!"
+    beam "Hello from XPhage v0.1.0!"
 }

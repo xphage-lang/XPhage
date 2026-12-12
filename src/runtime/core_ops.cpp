@@ -1,5 +1,5 @@
 // ============================================================
-// X-Phage Core Operations
+// XPhage Core Operations
 // Stdlib primitives available to generated C++ programs
 // AeonCoreX Lab
 // ============================================================

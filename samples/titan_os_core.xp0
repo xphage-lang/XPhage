@@ -1,4 +1,4 @@
-// 👑 X-Phage Main: Titan OS Kernel Simulation
+// 👑 XPhage Main: Titan OS Kernel Simulation
 // File: samples/titan_os_core.xp0
 
 ~link "quantum_compute.xh"

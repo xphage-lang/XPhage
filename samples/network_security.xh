@@ -1,4 +1,4 @@
-// 🛡️ X-Phage Security Library: Network & Memory Encryption
+// 🛡️ XPhage Security Library: Network & Memory Encryption
 // File: samples/network_security.xh
 
 #define ENCRYPTION_STRENGTH "RSA_4096"

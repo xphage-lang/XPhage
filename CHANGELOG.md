@@ -147,6 +147,22 @@ suites verify.
   runner's Android NDK clang and verified to be an ARM64 Android
   ELF. Cross-compilation only — no emulator/device execution,
   and the compiler itself is not built for Android.
+- **Binary-safe networking + URL/redirect/concurrent server.**
+  `net` payloads are no longer truncated at NUL bytes: sends pass
+  explicit lengths to the runtime and receives reconstruct the
+  exact bytes, so binary data round-trips whole over TCP, UDP,
+  TLS and HTTP bodies (build payloads with the new
+  `str_from_byte` in `string`; inspect with `.len()`/`.byte_at`).
+  The LLVM runtime's `str` slice/trim/case/replace are likewise
+  length-aware now. New in `net`: `url_parse` (http/https,
+  IPv6 hosts, fragments stripped), `http_get_url` /
+  `https_get_url`, `http_request_follow` (301/302/303/307/308,
+  absolute or relative `Location`, caller-set limit), and
+  `http_server_serve_concurrent` (one OS task per exchange,
+  bounded serve loop). Golden `tests/golden/stdlib/net_binary.xp`
+  verifies all of it identically on the transpiler, XIL and LLVM
+  backends. Still not here: WebSocket, cookies, keep-alive /
+  connection reuse, and async I/O.
 - **FFI fix + verified status:** the LLVM backend now forwards
   `-L`/`-l` user-library flags like the other backends (an
   `extern "C"` call into a user library previously failed to
@@ -181,7 +197,7 @@ suites verify.
 
 ### Changed
 
-- Golden suite grown to **287 / 288 / 287 checks**
+- Golden suite grown to **288 / 289 / 288 checks**
   (transpiler / LLVM / XIL), all passing, plus the 31-check
   xil-native harness; `make test` now runs the native harness
   on x86_64 Linux (loudly skipped elsewhere).

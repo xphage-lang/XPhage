@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// X-Phage Runtime
+// XPhage Runtime
 // Phases 1-3: Core runtime + Flux<T> + EventBus
 // AeonCoreX Lab
 // ============================================================

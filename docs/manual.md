@@ -1,8 +1,8 @@
-# X-Phage Language Manual
+# XPhage Language Manual
 
 Status: v0.1.1. Everything described as working in this manual is
 covered by the golden test suite (`tests/golden/`, currently
-287 transpiler / 288 LLVM / 287 XIL checks, all passing, plus the
+288 transpiler / 289 LLVM / 288 XIL checks, all passing, plus the
 31-check xil-native harness in `tests/native/`) or by
 `library/README.md`'s measured module status. Features that are not
 implemented are marked **roadmap** and are not usable today.
@@ -59,7 +59,7 @@ atom  x: int   = 42          // immutable binding
 shadow y: float = 3.14       // mutable binding
 const MAX: int = 1000        // constant
 flux counter: int = 0        // module-level mutable state
-global APP_NAME = "X-Phage"  // module-level string constant
+global APP_NAME = "XPhage"  // module-level string constant
 ```
 
 Module-level mutable state is `flux` only: `global` is a string-typed
@@ -67,7 +67,7 @@ constant, and top-level `atom`/`shadow` are not visible inside functions.
 
 ### Types
 
-| X-Phage | Notes |
+| XPhage | Notes |
 |---------|-------|
 | `int` | 64-bit signed (alias of `i64`) |
 | `float` | 64-bit float (alias of `f64`) |
@@ -403,7 +403,7 @@ Full, measured status: `library/README.md`.
 | Collections | `"collections"` | Typed generic helpers over builtin `Vec`/`Map`/`Set`: `map_get` (returns `Option`), `set_union/intersect/diff`, `vec_sorted/dedup`, `freq_of`, `group_pairs` |
 | OS | `"os"` | `os_platform`, `os_env_get/set`, process/cwd, UTC time, program arguments (`os_argc`/`os_arg`/`os_args`; index 0 is the program name). No signals yet |
 | Task | `"task"` | OS-thread concurrency: `task_spawn`/`task_join`, bounded int channels, atomic int, closure-guarded mutex, `task_map_int` (threads, not async/await) |
-| Network | `"net"` | TCP/UDP sockets, HTTP client + server, TLS/HTTPS (OpenSSL loaded at runtime, verification on by default); fallible calls return `Result<_, IoError>` |
+| Network | `"net"` | TCP/UDP sockets, HTTP client + server (incl. `url_parse`/`http_get_url`/`https_get_url`, `http_request_follow` redirects, `http_server_serve_concurrent` one-task-per-exchange), TLS/HTTPS (OpenSSL loaded at runtime, verification on by default); payloads are binary-safe (embedded NULs round-trip); fallible calls return `Result<_, IoError>` |
 | Cryptography | `"crypt"` | **Real in v0.1.1** — SHA-256/512 (SHA-1/MD5 legacy), HMAC-SHA256, AES-256-GCM, RSA OAEP/PSS, Ed25519, X25519, secure random, UUID v4/v7, hex/base64/base32; OpenSSL EVP loaded at runtime, never hand-rolled, loud panic if OpenSSL 3/4 is absent. `argon2_*`/`bcrypt_*`/`hash_blake3` were removed, not declared |
 | Graphics | `"gfx"` | Window + 2D drawing + basic GL triangles over SDL2/OpenGL loaded at runtime (no link dependency; `gfx_available()`/`gfx_last_error()` when SDL2 is absent); packed-int colors, keyboard/mouse, pixel readback; Vulkan enumeration + compute buffer (`gfx_vk_*`, runtime-loaded loader, named error without a driver; no swapchain/rendering or custom shaders yet). Basic binding, not Fusion UI |
 | AI/ML | `"ai"` | **Declared only** — no implementation yet |

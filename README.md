@@ -23,7 +23,7 @@
 
 ## What is XPhage?
 
-**XPhage** is a compiled, statically-typed, multi-paradigm programming language with **three main backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), and a native **LLVM** backend — plus XIL's own native codegen (`--backend=xil-native`, x86_64 Linux, a growing subset). The same program produces the same observable behaviour on the three main backends; the golden test suite (287 / 288 / 287 checks, plus a 31-check xil-native harness) enforces it on every change.
+**XPhage** is a compiled, statically-typed, multi-paradigm programming language with **three main backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), and a native **LLVM** backend — plus XIL's own native codegen (`--backend=xil-native`, x86_64 Linux, a growing subset). The same program produces the same observable behaviour on the three main backends; the golden test suite (288 / 289 / 288 checks, plus a 31-check xil-native harness) enforces it on every change.
 
 v0.1.0 is the **first real stable release**. v0.1.1 adds closures/function values, XIL native codegen, a real `crypt` module, OS-thread concurrency (`task`) and a basic graphics binding (`gfx`) — see [`CHANGELOG.md`](CHANGELOG.md). The long-term vision reaches from CLI tools to AI inference to cross-platform GPU UI — this release ships the verified core of that vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
 
@@ -300,7 +300,7 @@ All implemented stdlib modules are `.xh` files — written in XPhage, not C++ �
 ~link "os"           // platform, env, process, argv, UTC time (no signals yet)
 ~link "collections"  // typed generic helpers over builtin Vec/Map/Set
 ~link "json"         // full JSON parse/serialize, Result<Json, JsonError>
-~link "net"          // blocking TCP/UDP, DNS, HTTP/HTTPS client + server (no WebSocket yet)
+~link "net"          // blocking TCP/UDP, DNS, HTTP/HTTPS client + server, binary-safe (no WebSocket yet)
 ~link "task"         // OS-thread tasks: spawn/join, bounded channels, atomic int, mutex
 ~link "gfx"          // window + 2D/GL-triangle drawing via runtime-loaded SDL2/OpenGL
 ~link "crypt"        // SHA/HMAC/AES-GCM/RSA/Ed25519/X25519 via runtime-loaded OpenSSL
@@ -397,7 +397,7 @@ probe echo_once() {
 }
 ```
 
-Also included: UDP datagrams, `dns_resolve`, per-socket timeouts, a full HTTP client (`http_get`, `http_post`, `http_request_full` — methods, headers, bodies, chunked decoding) a blocking HTTP server (`http_server_listen`, `http_server_accept`, `http_respond_json`), and TLS/HTTPS via OpenSSL loaded at runtime (`https_get`, `https_post`, `https_server_accept`; certificate verification on by default, `*_insecure` is explicit opt-in). No WebSocket yet — a roadmap item, removed from the old stub rather than faked.
+Also included: UDP datagrams, `dns_resolve`, per-socket timeouts, a full HTTP client (`http_get`, `http_post`, `http_request_full` — methods, headers, bodies, chunked decoding), URL parsing and fetching (`url_parse`, `http_get_url`, `https_get_url`), redirect following (`http_request_follow`), a blocking HTTP server (`http_server_listen`, `http_server_accept`, `http_respond_json`) with a concurrent variant (`http_server_serve_concurrent` — one OS task per exchange), and TLS/HTTPS via OpenSSL loaded at runtime (`https_get`, `https_post`, `https_server_accept`; certificate verification on by default, `*_insecure` is explicit opt-in). Payloads are binary-safe: embedded NUL bytes round-trip whole over TCP, UDP, TLS and HTTP bodies. No WebSocket, cookies or keep-alive yet — roadmap items, removed from the old stub rather than faked.
 
 ### crypt — real in v0.1.1; ai — roadmap
 
@@ -591,7 +591,7 @@ xforge current         # print the global default version
 **Verify:**
 
 ```bash
-xphage --version   # X-Phage Language v0.1.1
+xphage --version   # XPhage Language v0.1.1
 xpm version        # xpm 0.1.0
 ```
 

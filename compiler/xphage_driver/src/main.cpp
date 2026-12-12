@@ -20,7 +20,7 @@ using namespace xphage::interface;
 
 static void print_version() {
     std::cout
-        << "\033[1;36mX-Phage Language v" << xphage::VERSION << "\033[0m\n"
+        << "\033[1;36mXPhage Language v" << xphage::VERSION << "\033[0m\n"
         << "  Phases 1-4 + Single-file .xp + Smart Tri-Modular\n"
         << "  LLVM: "
         << (xphage::codegen_llvm::is_available()

@@ -1,4 +1,4 @@
-# Getting Started with X-Phage
+# Getting Started with XPhage
 
 Status: v0.1.1. Install with **xforge** (the rustup-style toolchain
 manager, which installs the compiler plus XPM), from a GitHub
@@ -29,7 +29,7 @@ Check it works:
 ```bash
 ./build/llvm/xphage --libs    # lists the standard library modules
 make check                    # golden suite, transpiler backend
-make check BACKEND=llvm       # golden suite, LLVM backend (288 checks)
+make check BACKEND=llvm       # golden suite, LLVM backend (289 checks)
 make check-native             # xil-native harness (x86_64 Linux)
 ```
 
@@ -53,7 +53,7 @@ Run it from a directory containing `library/` and `xprt/` (copy them from
 the compiler tree), or set `XPHAGE_HOME` to the tree:
 
 ```bash
-XPHAGE_HOME=/path/to/X-Phage ./build/llvm/xphage hello.xp
+XPHAGE_HOME=/path/to/XPhage ./build/llvm/xphage hello.xp
 ```
 
 Output:
@@ -75,8 +75,8 @@ XP3001` explains it in full.
 
 Import a module with `~link "<name>"` — the only import form. Working
 modules (implemented in XPhage, all main backends): `core`, `string`,
-`math`, `io`, `os`, `collections`, `json`, `net` (TCP/UDP, HTTP,
-TLS), `crypt` (hashing/HMAC/AES-GCM/RSA/Ed25519/X25519/random/
+`math`, `io`, `os`, `collections`, `json`, `net` (TCP/UDP, HTTP/HTTPS,
+URL fetch + redirects, concurrent server, binary-safe payloads), `crypt` (hashing/HMAC/AES-GCM/RSA/Ed25519/X25519/random/
 UUID/encoding via runtime-loaded OpenSSL), `task` (OS-thread
 concurrency: spawn/join, channels, atomic int, mutex) and `gfx`
 (window + 2D/GL drawing and Vulkan enumeration/compute over

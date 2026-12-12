@@ -1,9 +1,9 @@
-// X-Phage Phase 4 — LLVM Native Backend Demo
+// XPhage Phase 4 — LLVM Native Backend Demo
 // Compile: xphage --backend=llvm phase4_llvm.xp0
 // Emit IR:  xphage --emit=llvm phase4_llvm.xp0
 // Emit obj: xphage --emit=obj  phase4_llvm.xp0
 
-beam "X-Phage Phase 4 — LLVM Native Backend"
+beam "XPhage Phase 4 — LLVM Native Backend"
 beam "No C++ intermediate. Direct AST → LLVM IR → binary."
 
 // Pure numeric computation — LLVM can fully optimise this

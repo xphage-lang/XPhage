@@ -1,6 +1,6 @@
-# X-Phage history
+# XPhage history
 
-X-Phage has not had a stable release yet.
+XPhage has not had a stable release yet.
 
 Version numbers used during early development — v1.0 through v3.4, the
 3.5.x/3.6.0-dev line, and v4.x strings that appear in older files — were

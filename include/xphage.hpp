@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// X-Phage Master Header
+// XPhage Master Header
 // Include this in all compiler/runtime translation units.
 // ============================================================
 #include "xphage/ast.hpp"

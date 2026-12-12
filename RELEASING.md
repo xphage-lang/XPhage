@@ -1,6 +1,6 @@
-# Releasing X-Phage
+# Releasing XPhage
 
-How X-Phage is distributed as multiplatform binaries, modelled on
+How XPhage is distributed as multiplatform binaries, modelled on
 how Rust does it — adapted to what a small open-source project can
 run for free on GitHub.
 
@@ -27,7 +27,7 @@ and the rustup distribution design notes on
 
 The transferable principles, and our equivalents:
 
-| Rust | X-Phage |
+| Rust | XPhage |
 |---|---|
 | rustup (installer + toolchain manager) | `scripts/install.sh` / `install.ps1` for fetching; **xforge** as the toolchain manager |
 | `rust-<version>-<triple>.tar.gz` on a static host | `xphage-<version>-<triple>.tar.gz` / `.zip` as **GitHub Release assets** (free hosting, no server to run) |
@@ -66,8 +66,8 @@ The two library pieces map onto Rust's split like this:
 
 - **`library/*.xh` — stdlib source, platform-independent.**
   Rust ships `std` as prebuilt `.rlib`s per target inside the
-  sysroot, because Rust programs link std as a binary. X-Phage's
-  stdlib is X-Phage source that is compiled *together with* user
+  sysroot, because Rust programs link std as a binary. XPhage's
+  stdlib is XPhage source that is compiled *together with* user
   code (via `~link`), so the same source ships in every archive
   unchanged — no per-target std build exists or is needed.
 - **`xprt/libxprt.a` — the runtime, a real platform binary.**

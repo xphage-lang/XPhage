@@ -1,5 +1,5 @@
 # ============================================================
-# X-Phage CI — build + golden suite on free GitHub-hosted
+# XPhage CI — build + golden suite on free GitHub-hosted
 # runners (free for public repos).
 #
 #   linux-llvm   Makefile build with LLVM 18 (apt llvm-18-dev,

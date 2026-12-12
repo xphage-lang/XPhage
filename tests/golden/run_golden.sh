@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# X-Phage Golden Test Suite
+# XPhage Golden Test Suite
 # Verifies: single-file .xp / Tri-Modular / Mixed combos
 # all produce IDENTICAL output. Declaration order independence.
 # AeonCoreX Lab
@@ -568,6 +568,7 @@ check_file "net: UDP loopback datagrams + timeout + bad host"        "$DIR/stdli
 check_file "net: HTTP/1.0 client — parser + socket-pair round trip"  "$DIR/stdlib/net_http.xp"   "$DIR/stdlib/net_http.expected"
 check_file "net: HTTP server + full client (POST/headers/query/404/400/chunked)" "$DIR/stdlib/net_http_server.xp" "$DIR/stdlib/net_http_server.expected"
 check_file "net: TLS/HTTPS via OpenSSL (verified CA, sysCA reject, XPhage HTTPS server)" "$DIR/stdlib/net_tls.xp" "$DIR/stdlib/net_tls.expected"
+check_file "net: binary-safe TCP/UDP, URL parse, redirects, concurrent server" "$DIR/stdlib/net_binary.xp" "$DIR/stdlib/net_binary.expected"
 check_file "os: platform/env/process invariants"                     "$DIR/stdlib/os_basics.xp"  "$DIR/stdlib/os_basics.expected"
 check_file "os: UTC date arithmetic (Python oracle, 29 checks)"      "$DIR/stdlib/os_dates.xp"   "$DIR/stdlib/os_dates.expected"
 # argv: the harness's run() compiles and executes with no extra

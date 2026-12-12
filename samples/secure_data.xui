@@ -1,4 +1,4 @@
-// 🛡️ X-Phage UI: Security & Memory Monitor
+// 🛡️ XPhage UI: Security & Memory Monitor
 // File: samples/secure_data.xui
 
 @NeuralComposition(MemoryShield) {

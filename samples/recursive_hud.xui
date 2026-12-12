@@ -1,4 +1,4 @@
-// 🛸 X-Phage UI: Recursive Neural HUD
+// 🛸 XPhage UI: Recursive Neural HUD
 // File: samples/recursive_hud.xui
 
 @NeuralComposition(NeuralHUD) {

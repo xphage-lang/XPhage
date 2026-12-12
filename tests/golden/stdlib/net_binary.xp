@@ -1,0 +1,121 @@
+// net: binary-safe payloads (embedded NUL / high bytes over TCP
+// and UDP), URL parsing, redirect following, and the concurrent
+// HTTP server (one task per exchange) -- single-process loopback.
+~link "net"
+~link "task"
+
+pulse main() {
+    // binary payload: 0,1,127,128,255,0,'A'
+    shadow payload = ""
+    shadow vals: Vec<int> = spawn Vec<int> { }
+    vals.push(0); vals.push(1); vals.push(127); vals.push(128); vals.push(255); vals.push(0); vals.push(65)
+    shadow i = 0
+    while i < vals.len() { payload = payload + str_from_byte(vals.get(i)); i += 1 }
+    beam f"payload len {payload.len()}"
+    probe tcp_listen("127.0.0.1", 0) {
+        diverge Result.Err(e) -> beam f"listen err {e.kind}"
+        diverge Result.Ok(listener) -> {
+            probe tcp_listener_port(listener) {
+                diverge Result.Err(e) -> beam "port err"
+                diverge Result.Ok(port) -> {
+                    probe tcp_connect("127.0.0.1", port) {
+                        diverge Result.Err(e) -> beam "connect err"
+                        diverge Result.Ok(client) -> {
+                            probe tcp_send_all(client, payload) {
+                                diverge Result.Ok(n) -> beam f"sent {n}"
+                                diverge Result.Err(e) -> beam f"send err {e.kind} {e.message}"
+                            }
+                            probe tcp_accept(listener) {
+                                diverge Result.Err(e) -> beam "accept err"
+                                diverge Result.Ok(server) -> {
+                                    probe tcp_recv_exact(server, 7) {
+                                        diverge Result.Err(e) -> beam f"recv err {e.kind} {e.message}"
+                                        diverge Result.Ok(got) -> {
+                                            beam f"got len {got.len()}"
+                                            shadow j = 0
+                                            shadow same = true
+                                            while j < 7 {
+                                                if cast(got.byte_at(j), int) != vals.get(j) { same = false }
+                                                j += 1
+                                            }
+                                            beam f"binary_same {same}"
+                                        }
+                                    }
+                                    tcp_close(server)
+                                }
+                            }
+                            tcp_close(client)
+                        }
+                    }
+                    // UDP binary
+                    probe udp_bind("127.0.0.1", 0) {
+                        diverge Result.Ok(u) -> {
+                            probe udp_local_port(u) {
+                                diverge Result.Ok(up) -> {
+                                    probe udp_send_to(u, "127.0.0.1", up, payload) {
+                                        diverge Result.Ok(n) -> beam f"udp sent {n}"
+                                        diverge Result.Err(e) -> beam f"udp send err {e.kind}"
+                                    }
+                                    probe udp_recv_from(u, 64) {
+                                        diverge Result.Ok(pkt) -> beam f"udp got len {pkt.data.len()} b3 {cast(pkt.data.byte_at(3), int)} b4 {cast(pkt.data.byte_at(4), int)}"
+                                        diverge Result.Err(e) -> beam f"udp recv err {e.kind}"
+                                    }
+                                }
+                                diverge Result.Err(e) -> beam "udp port err"
+                            }
+                            udp_close(u)
+                        }
+                        diverge Result.Err(e) -> beam "udp bind err"
+                    }
+                }
+            }
+            tcp_listener_close(listener)
+        }
+    }
+    // url_parse
+    probe url_parse("https://example.test:8443/a/b?x=1#frag") {
+        diverge Result.Ok(u) -> beam f"url {u.scheme} {u.host} {u.port} {u.path}"
+        diverge Result.Err(e) -> beam f"url err {e.kind}"
+    }
+    probe url_parse("http://[::1]:8080/") {
+        diverge Result.Ok(u) -> beam f"url6 {u.host} {u.port} {u.path}"
+        diverge Result.Err(e) -> beam f"url6 err {e.kind}"
+    }
+    probe url_parse("ftp://x/") {
+        diverge Result.Ok(u) -> beam "urlftp unexpected ok"
+        diverge Result.Err(e) -> beam f"urlftp err {e.kind}"
+    }
+    // concurrent server + redirect follow, server on a task
+    probe http_server_listen("127.0.0.1", 0) {
+        diverge Result.Err(e) -> beam "srv err"
+        diverge Result.Ok(srv) -> {
+            probe http_server_port(srv) {
+                diverge Result.Err(e) -> beam "srv port err"
+                diverge Result.Ok(port) -> {
+                    atom serve_h = task_spawn(|| -> int {
+                        probe http_server_serve_concurrent(srv, |ex: HttpExchange| -> int {
+                            if ex.request.path == "/old" {
+                                shadow hdrs: Vec<str> = spawn Vec<str> { }
+                                hdrs.push("Location: /new")
+                                http_respond(ex.stream, 302, hdrs, "")
+                                return 1
+                            }
+                            http_respond_text(ex.stream, 200, f"hello {ex.request.path}")
+                            return 0
+                        }, 2) {
+                            diverge Result.Ok(n) -> { return n }
+                            diverge Result.Err(e) -> { return 0 - e.kind }
+                        }
+                        return -99
+                    })
+                    probe http_request_follow("127.0.0.1", port, "/old", 5) {
+                        diverge Result.Ok(r) -> beam f"follow {r.status} [{r.body}]"
+                        diverge Result.Err(e) -> beam f"follow err {e.kind} {e.message}"
+                    }
+                    beam f"served {task_join(serve_h)}"
+                }
+            }
+            http_server_close(srv)
+        }
+    }
+}

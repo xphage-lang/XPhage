@@ -1,5 +1,5 @@
 // ============================================================
-// xprt.c — X-Phage Runtime Library
+// xprt.c — XPhage Runtime Library
 // Production implementation: strings, events, flux, proc, env
 // AeonCoreX Lab
 // ============================================================
@@ -265,15 +265,20 @@ int32_t xprt_str_char_at(XpStr* s, int64_t i) {
     if (cp < kMin[k] || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0xFFFD;
     return (int32_t)cp;
 }
+/* Length-explicit copy: str values may contain embedded NUL
+ * bytes (binary payloads), so never route them through a
+ * C-string constructor. */
+static XpStr* xpstr_from_buf(const char* buf, int64_t n) {
+    XpStr* s = xpstr_alloc(n < XP_STR_INITIAL_CAP ? XP_STR_INITIAL_CAP : n);
+    if (n > 0) memcpy(s->data, buf, (size_t)n);
+    s->data[n] = '\0';
+    s->len = n;
+    return s;
+}
 XpStr* xprt_str_slice(XpStr* s, int64_t a, int64_t b) {
     int64_t n = s ? s->len : 0;
     if (a < 0 || b < a || b > n) xp_str_oob("slice", (a < 0 || b < a) ? a : b, n);
-    char* tmp = (char*)malloc((size_t)(b - a) + 1);
-    memcpy(tmp, s ? s->data + a : "", (size_t)(b - a));
-    tmp[b - a] = 0;
-    XpStr* r = xprt_str_new(tmp);
-    free(tmp);
-    return r;
+    return xpstr_from_buf(s ? s->data + a : "", b - a);
 }
 
 XpStr* xprt_str_from_uint(uint64_t v) {
@@ -298,8 +303,8 @@ XpStr* xprt_str_from_bool(int v) {
 }
 
 XpStr* xprt_str_concat(XpStr* a, XpStr* b) {
-    if (!a) return b ? xprt_str_new(b->data) : xprt_str_new("");
-    if (!b) return xprt_str_new(a->data);
+    if (!a) return b ? xpstr_from_buf(b->data, b->len) : xprt_str_new("");
+    if (!b) return xpstr_from_buf(a->data, a->len);
     int64_t n = a->len + b->len;
     XpStr* s = xpstr_alloc(n);
     memcpy(s->data, a->data, (size_t)a->len);
@@ -344,15 +349,18 @@ int xprt_str_cmp(XpStr* a, XpStr* b) {
     return la < lb ? -1 : (la > lb ? 1 : 0);
 }
 int xprt_str_eq_cstr(XpStr* s, const char* c) {
-    if (!s) return !c || !*c;
-    return strcmp(s->data, c) == 0;
+    if (!c) c = "";
+    int64_t n = (int64_t)strlen(c);
+    if (!s) return n == 0;
+    return s->len == n && memcmp(s->data, c, (size_t)n) == 0;
 }
 const char* xprt_str_cstr(XpStr* s) { return s ? s->data : ""; }
 
 XpStr* xprt_str_trim(XpStr* s) {
     if (!s) return xprt_str_new("");
     const char* p = s->data;
-    while (*p && isspace((unsigned char)*p)) p++;
+    const char* end = s->data + s->len;
+    while (p < end && isspace((unsigned char)*p)) p++;
     const char* e = s->data + s->len - 1;
     while (e > p && isspace((unsigned char)*e)) e--;
     int64_t n = (e >= p) ? (e - p + 1) : 0;
@@ -365,7 +373,7 @@ XpStr* xprt_str_trim(XpStr* s) {
 
 XpStr* xprt_str_upper(XpStr* s) {
     if (!s) return xprt_str_new("");
-    XpStr* r = xprt_str_new(s->data);
+    XpStr* r = xpstr_from_buf(s->data, s->len);
     for (int64_t i = 0; i < r->len; i++)
         r->data[i] = (char)toupper((unsigned char)r->data[i]);
     return r;
@@ -373,31 +381,47 @@ XpStr* xprt_str_upper(XpStr* s) {
 
 XpStr* xprt_str_lower(XpStr* s) {
     if (!s) return xprt_str_new("");
-    XpStr* r = xprt_str_new(s->data);
+    XpStr* r = xpstr_from_buf(s->data, s->len);
     for (int64_t i = 0; i < r->len; i++)
         r->data[i] = (char)tolower((unsigned char)r->data[i]);
     return r;
 }
 
+/* Length-aware substring search (embedded NULs included). */
+static const char* xp_mem_find(const char* hay, int64_t hay_len,
+                               const char* needle, int64_t needle_len) {
+    if (needle_len <= 0 || needle_len > hay_len) return NULL;
+    for (int64_t i = 0; i + needle_len <= hay_len; i++)
+        if (memcmp(hay + i, needle, (size_t)needle_len) == 0) return hay + i;
+    return NULL;
+}
 XpStr* xprt_str_replace(XpStr* s, XpStr* from, XpStr* to) {
-    if (!s || !from || from->len == 0) return s ? xprt_str_new(s->data) : xprt_str_new("");
+    if (!s || !from || from->len == 0) return s ? xpstr_from_buf(s->data, s->len) : xprt_str_new("");
+    if (!to) to = &(XpStr){ (char*)"", 0, 0, 0 };
     // Count occurrences
     int64_t count = 0;
     const char* p = s->data;
-    while ((p = strstr(p, from->data)) != NULL) { count++; p += from->len; }
+    int64_t remaining = s->len;
+    const char* hit;
+    while ((hit = xp_mem_find(p, remaining, from->data, from->len)) != NULL) {
+        count++;
+        remaining -= (hit - p) + from->len;
+        p = hit + from->len;
+    }
     int64_t new_len = s->len + count * (to->len - from->len);
     XpStr* r = xpstr_alloc(new_len);
     const char* src = s->data;
+    int64_t src_len = s->len;
     char* dst = r->data;
-    const char* found;
-    while ((found = strstr(src, from->data)) != NULL) {
-        size_t prefix = (size_t)(found - src);
+    while ((hit = xp_mem_find(src, src_len, from->data, from->len)) != NULL) {
+        size_t prefix = (size_t)(hit - src);
         memcpy(dst, src, prefix); dst += prefix;
         memcpy(dst, to->data, (size_t)to->len); dst += to->len;
-        src = found + from->len;
+        src_len -= (int64_t)prefix + from->len;
+        src = hit + from->len;
     }
-    size_t tail = strlen(src);
-    memcpy(dst, src, tail + 1);
+    memcpy(dst, src, (size_t)src_len);
+    dst[src_len] = '\0';
     r->len = new_len;
     return r;
 }
@@ -1311,6 +1335,7 @@ _Noreturn void xprt_panic(XpStr* msg) {
 
 static XP_TLS char*   xp_result_buf = NULL;
 static XP_TLS size_t  xp_result_cap = 0;
+static XP_TLS size_t  xp_result_len = 0;
 static XP_TLS char    xp_errmsg_buf[256] = "";
 static XP_TLS int64_t xp_last_kind = 0;
 
@@ -1323,6 +1348,7 @@ static void xp_result_setn(const char* s, size_t n) {
     }
     memcpy(xp_result_buf, s, n);
     xp_result_buf[n] = '\0';
+    xp_result_len = n;
 }
 static void xp_result_set(const char* s) { xp_result_setn(s ? s : "", s ? strlen(s) : 0); }
 
@@ -1359,6 +1385,24 @@ static int64_t xp_fail(void) {
 int64_t xprt_fs_last_kind(void) { return xp_last_kind; }
 
 const char* xprt_fs_result(void) { return xp_result_buf ? xp_result_buf : ""; }
+/* Binary-safe readback of the result slot: its true byte length
+ * (the slot may hold embedded NUL bytes, which the C-string
+ * readback above cannot carry) and individual bytes. The net
+ * module reconstructs the exact bytes from these. */
+int64_t xprt_fs_result_len(void) { return (int64_t)xp_result_len; }
+int64_t xprt_fs_result_byte(int64_t i) {
+    if (!xp_result_buf || i < 0 || (size_t)i >= xp_result_len) return -1;
+    return (int64_t)(unsigned char)xp_result_buf[i];
+}
+/* One non-zero byte as a 1-char C string (thread-local buffer,
+ * copied by the caller immediately). Byte 0 cannot cross as a
+ * C string; callers construct it from a NUL char instead. */
+const char* xprt_byte_str(int64_t v) {
+    static XP_TLS char buf[2];
+    buf[0] = (char)(v & 0xff);
+    buf[1] = '\0';
+    return buf;
+}
 const char* xprt_fs_errmsg(void) { return xp_errmsg_buf; }
 
 int64_t xprt_fs_read(const char* path) {
@@ -2141,11 +2185,12 @@ int64_t xprt_net_local_port(int64_t fd) {
     return p;
 }
 
-int64_t xprt_net_send(int64_t fd, const char* data) {
+int64_t xprt_net_send_len(int64_t fd, const char* data, int64_t len) {
     int64_t ist = xp_net_init();
     if (ist != 0) return -ist;
     if (!data) data = "";
-    size_t n = strlen(data);
+    if (len < 0) { errno = EINVAL; return -xp_fail(); }
+    size_t n = (size_t)len;
     if (n == 0) return 0;
 #ifdef _WIN32
     /* Winsock send() takes an int length. */
@@ -2155,6 +2200,9 @@ int64_t xprt_net_send(int64_t fd, const char* data) {
     if (w < 0) return -xp_net_sys_fail();
     xp_errmsg_buf[0] = '\0';
     return w;
+}
+int64_t xprt_net_send(int64_t fd, const char* data) {
+    return xprt_net_send_len(fd, data, data ? (int64_t)strlen(data) : 0);
 }
 
 /* > 0: bytes received (also in the result slot). 0: orderly EOF
@@ -2239,18 +2287,19 @@ int64_t xprt_net_udp_bind(const char* host, int64_t port) {
     return (int64_t)fd;
 }
 
-int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const char* data) {
+int64_t xprt_net_udp_send_to_len(int64_t fd, const char* host, int64_t port, const char* data, int64_t len) {
     int64_t ist = xp_net_init();
     if (ist != 0) return -ist;
     struct sockaddr_storage ss; socklen_t sl; int fam;
     int64_t st = xp_net_resolve(host, port, SOCK_DGRAM, 0, &ss, &sl, &fam);
     if (st != 0) return -(int64_t)st;
     if (!data) data = "";
+    if (len < 0) { errno = EINVAL; return -xp_fail(); }
 #ifdef _WIN32
     /* Plain sendto: Winsock has no unconnected-sendto rejection
      * to work around (that is the POSIX sandbox quirk below),
      * and disconnecting a UDP socket is not portable there. */
-    size_t n = strlen(data);
+    size_t n = (size_t)len;
     if (n > 0x7fffffffu) { errno = EINVAL; return -xp_fail(); }
     int64_t w = sendto((xp_sock_t)fd, data, (int)n, 0,
                        (const struct sockaddr*)&ss, sl);
@@ -2280,7 +2329,7 @@ int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const c
     struct sockaddr_storage local;
     socklen_t llen = sizeof(local);
     int have_local = getsockname((xp_sock_t)fd, (struct sockaddr*)&local, &llen) == 0;
-    int64_t w = send((xp_sock_t)fd, data, strlen(data), MSG_NOSIGNAL);
+    int64_t w = send((xp_sock_t)fd, data, (xp_sock_len_t)len, MSG_NOSIGNAL);
     int saved = xp_net_last_error();
     struct sockaddr unspec;
     memset(&unspec, 0, sizeof(unspec));
@@ -2306,6 +2355,10 @@ int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const c
     xp_errmsg_buf[0] = '\0';
     return w;
 #endif
+}
+
+int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const char* data) {
+    return xprt_net_udp_send_to_len(fd, host, port, data, data ? (int64_t)strlen(data) : 0);
 }
 
 /* >= 0: datagram bytes received (data in the result slot, sender
@@ -2686,14 +2739,18 @@ int64_t xprt_tls_read(int64_t h, int64_t max) {
     return -xp_tls_fail("TLS read failed");
 }
 
-int64_t xprt_tls_write(int64_t h, const char* data) {
+int64_t xprt_tls_write_len(int64_t h, const char* data, int64_t nbytes) {
     int i = xp_tls_slot(h);
     if (i < 0) return -xp_net_fail(7, "invalid TLS handle");
-    size_t len = data ? strlen(data) : 0;
+    if (nbytes < 0) return -xp_net_fail(7, "negative TLS write length");
+    size_t len = (size_t)nbytes;
     if (len == 0) return 0;
     int r = xp_ossl.SSL_write(xp_tls_slots[i].ssl, data, (int)len);
     if (r > 0) { xp_errmsg_buf[0] = '\0'; return r; }
     return -xp_tls_fail("TLS write failed");
+}
+int64_t xprt_tls_write(int64_t h, const char* data) {
+    return xprt_tls_write_len(h, data, data ? (int64_t)strlen(data) : 0);
 }
 
 int64_t xprt_tls_close(int64_t h) {

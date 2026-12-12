@@ -1,5 +1,5 @@
 # ============================================================
-# X-Phage — cmake-free build (make only)
+# XPhage — cmake-free build (make only)
 #
 #   make                       transpiler-only compiler  -> build/std/xphage
 #   make LLVM=1 LLVM_ROOT=DIR  + native LLVM backend     -> build/llvm/xphage
@@ -142,7 +142,7 @@ install: $(BIN) xprt
 	install -d $(DESTDIR)$(PREFIX)/include
 	cp -R include/. $(DESTDIR)$(PREFIX)/include/
 	install -m 0644 LICENSE README.md VERSION $(DESTDIR)$(PREFIX)/
-	@echo "installed X-Phage $$(cat VERSION) -> $(DESTDIR)$(PREFIX)"
+	@echo "installed XPhage $$(cat VERSION) -> $(DESTDIR)$(PREFIX)"
 
 $(BIN): $(OBJS)
 	$(CXX) $(OBJS) $(LDLIBS) -o $@

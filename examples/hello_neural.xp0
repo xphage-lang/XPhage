@@ -1,4 +1,4 @@
-// X-Phage Example: BCI + LSL Neural Interface
+// XPhage Example: BCI + LSL Neural Interface
 // Usage: xphage run examples/hello_neural.xp0
 
 ~link neural/bci
@@ -6,7 +6,7 @@
 ~link io/console
 
 pulse main {
-    log_info("X-Phage Neural Interface Demo")
+    log_info("XPhage Neural Interface Demo")
 
     // Connect to OpenBCI Cyton (8ch, 250Hz)
     bci_connect("openbci", "/dev/ttyUSB0")

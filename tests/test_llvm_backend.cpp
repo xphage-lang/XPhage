@@ -1,5 +1,5 @@
 // ============================================================
-// X-Phage LLVM Backend Integration Tests
+// XPhage LLVM Backend Integration Tests
 // Only meaningful when compiled with -DENABLE_LLVM=ON
 // AeonCoreX Lab
 // ============================================================
@@ -173,7 +173,7 @@ void test_optimisation_levels() {
 }
 
 int main() {
-    std::cout << "=== X-Phage LLVM Backend Tests ===\n";
+    std::cout << "=== XPhage LLVM Backend Tests ===\n";
     test_llvm_available();
     test_compile_hello_llvm();
     test_control_flow_llvm();

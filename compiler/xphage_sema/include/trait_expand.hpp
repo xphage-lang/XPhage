@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// X-Phage trait expansion — desugaring for `nexus` / `impl`
+// XPhage trait expansion — desugaring for `nexus` / `impl`
 //
 // A backend-independent AST -> AST pass, run on the fully merged
 // program (after `~link` stdlib resolution and tri-modular merging,

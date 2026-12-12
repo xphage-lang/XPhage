@@ -212,7 +212,7 @@ int main(int argc, char* argv[]) {
     }
 
     if (!cfg.no_color) {
-        std::cout << CYAN << "🧬 X-Phage Test Runner v0.1.0" << NC << "\n";
+        std::cout << CYAN << "🧬 XPhage Test Runner v0.1.0" << NC << "\n";
         std::cout << DIM << "   Tests dir: " << cfg.tests_dir
                   << "  Jobs: " << cfg.jobs << NC << "\n\n";
     }

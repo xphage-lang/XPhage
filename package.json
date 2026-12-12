@@ -1,7 +1,7 @@
 {
   "name": "xphage-lang",
-  "displayName": "X-Phage",
-  "description": "Official syntax highlighting and support for X-Phage (.xp0, .xh, .xui)",
+  "displayName": "XPhage",
+  "description": "Official syntax highlighting and support for XPhage (.xp0, .xh, .xui)",
   "version": "0.1.1",
   "publisher": "AeonCoreX",
   "icon": "assets/vscode-icon-128.png",
@@ -14,7 +14,7 @@
   "contributes": {
     "languages": [{
       "id": "xphage",
-      "aliases": ["X-Phage", "xphage"],
+      "aliases": ["XPhage", "xphage"],
       "extensions": [".xp0", ".xh", ".xui"],
       "configuration": "./language-configuration.json"
     }],

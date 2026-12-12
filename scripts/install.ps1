@@ -1,5 +1,5 @@
 # ============================================================
-# X-Phage installer for Windows (rustup-style; PowerShell
+# XPhage installer for Windows (rustup-style; PowerShell
 # companion to install.sh — same layout, same checks).
 #
 #   irm https://raw.githubusercontent.com/xphage-lang/XPhage/main/scripts/install.ps1 | iex

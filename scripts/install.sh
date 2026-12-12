@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================
-# X-Phage installer (rustup-style, modelled on Rust's flow)
+# XPhage installer (rustup-style, modelled on Rust's flow)
 #
 #   curl -sSf https://raw.githubusercontent.com/xphage-lang/XPhage/main/scripts/install.sh | sh
 #   sh install.sh [VERSION]          # e.g. sh install.sh 0.1.1

@@ -419,7 +419,7 @@ CompileResult compile(const CompileConfig& cfg) {
     if (cfg.emit == EmitKind::AST) {
         std::string out_path = cfg.output_path + ".ast";
         std::ofstream out(out_path);
-        out << "; X-Phage AST — " << cfg.source_path << "\n";
+        out << "; XPhage AST — " << cfg.source_path << "\n";
         std::function<void(const ASTNodePtr&,int)> dump =
             [&](const ASTNodePtr& n, int d) {
                 if (!n) return;
@@ -655,7 +655,7 @@ void start_repl() {
                 << "  :clear  — clear session\n"
                 << "  :dump   — show accumulated source\n"
                 << "  :run    — run accumulated source\n"
-                << "  Any X-Phage expression/statement\n";
+                << "  Any XPhage expression/statement\n";
             continue;
         }
         if (line == ":clear")  { session_src.clear(); std::cout << "[repl] cleared\n"; continue; }
@@ -692,7 +692,7 @@ void start_repl() {
 } // namespace xphage::interface
 
 // ============================================================
-// X-Phage .xp Single-File + Smart Multi-File Compilation
+// XPhage .xp Single-File + Smart Multi-File Compilation
 // Handles: .xp / .xp0 / .xh / .xui / mixed combinations
 // AeonCoreX Lab
 // ============================================================
@@ -1117,7 +1117,7 @@ CompileResult compile_xp(const CompileConfig& cfg) {
     if (cfg.emit == EmitKind::AST) {
         std::string out_path = cfg.output_path + ".ast";
         std::ofstream out(out_path);
-        out << "; X-Phage AST — " << cfg.source_path << "\n";
+        out << "; XPhage AST — " << cfg.source_path << "\n";
         std::function<void(const ASTNodePtr&,int)> dump =
             [&](const ASTNodePtr& n, int d) {
                 if (!n) return;
@@ -1150,7 +1150,7 @@ CompileResult compile_xp(const CompileConfig& cfg) {
     }
 
     // Catch duplicate declarations BEFORE invoking the C++ compiler,
-    // so the error is a clear X-Phage diagnostic, not a cryptic
+    // so the error is a clear XPhage diagnostic, not a cryptic
     // "redefinition of struct X" from the generated C++.
     auto dup_errors = SectionDetector::check_duplicates(merged);
     if (!dup_errors.empty()) {

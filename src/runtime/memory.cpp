@@ -1,5 +1,5 @@
 // ============================================================
-// X-Phage Runtime Memory
+// XPhage Runtime Memory
 // Implementation is in core_ops.cpp (combined TU)
 // This file kept for build-system compatibility
 // AeonCoreX Lab

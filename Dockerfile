@@ -1,5 +1,5 @@
 # ============================================================
-# X-Phage compiler image
+# XPhage compiler image
 #
 # Multi-stage: build with LLVM 18 on Ubuntu 24.04, then ship
 # only the self-contained release tree (bin/xphage + library/
@@ -81,8 +81,8 @@ RUN mkdir -p /tmp/smoke && cd /tmp/smoke \
 FROM ubuntu:24.04
 
 ARG XPHAGE_VERSION=0.1.1
-LABEL org.opencontainers.image.title="X-Phage"
-LABEL org.opencontainers.image.description="X-Phage compiler (transpiler, XIL, XIL native and LLVM backends) with standard library"
+LABEL org.opencontainers.image.title="XPhage"
+LABEL org.opencontainers.image.description="XPhage compiler (transpiler, XIL, XIL native and LLVM backends) with standard library"
 LABEL org.opencontainers.image.version="${XPHAGE_VERSION}"
 LABEL org.opencontainers.image.licenses="AGPL-3.0"
 LABEL org.opencontainers.image.source="https://github.com/xphage-lang/XPhage"

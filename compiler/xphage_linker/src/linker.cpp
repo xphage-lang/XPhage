@@ -1,6 +1,6 @@
 // ============================================================
 // xphage_linker
-// stdlib module linking for X-Phage
+// stdlib module linking for XPhage
 // Note: XPM is a separate repo — zero dependency here
 // AeonCoreX Lab
 // ============================================================
@@ -64,7 +64,7 @@ std::vector<std::string> resolve_headers(const std::vector<std::string>& imports
 }
 
 void list_stdlib_modules() {
-    std::cout << "\n  X-Phage Standard Library Modules\n";
+    std::cout << "\n  XPhage Standard Library Modules\n";
     std::cout << "  ─────────────────────────────────\n";
     for (auto& [name, mod] : STDLIB_MODULES) {
         std::cout << "  ~link \"" << name << "\"\n"

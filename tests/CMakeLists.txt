@@ -1,4 +1,4 @@
-# X-Phage Tests
+# XPhage Tests
 
 add_executable(test_lexer   test_lexer.cpp)
 add_executable(test_parser  test_parser.cpp)

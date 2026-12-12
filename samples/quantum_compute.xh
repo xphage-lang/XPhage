@@ -1,4 +1,4 @@
-// 🌀 X-Phage Logic: High-Performance Quantum Computing
+// 🌀 XPhage Logic: High-Performance Quantum Computing
 // File: samples/quantum_compute.xh
 
 #define SIMULATION_CORE "AEON_V8"

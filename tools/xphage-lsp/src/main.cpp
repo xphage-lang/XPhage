@@ -122,7 +122,7 @@ static std::string make_completion_list(const std::string& prefix) {
     };
 
     for (int i = 0; KEYWORDS[i]; i++)
-        add(KEYWORDS[i], "14", "X-Phage keyword");
+        add(KEYWORDS[i], "14", "XPhage keyword");
 
     for (int i = 0; STDLIB_MODULES[i]; i++)
         add(std::string(STDLIB_MODULES[i]), "9",

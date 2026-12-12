@@ -1,5 +1,5 @@
 // ============================================================
-// X-Phage Lexer
+// XPhage Lexer
 // Complete Phase 1-3 tokenizer with f-strings, all operators
 // AeonCoreX Lab
 // ============================================================

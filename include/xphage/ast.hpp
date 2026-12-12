@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdio>
 // ============================================================
-// X-Phage AST — Token + AST Node Definitions
+// XPhage AST — Token + AST Node Definitions
 // Phases 1-3: Foundation + Type System + Systems Power
 // AeonCoreX Lab
 // ============================================================

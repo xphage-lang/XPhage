@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// X-Phage Semantic Analyzer
+// XPhage Semantic Analyzer
 //
 // A standalone compiler pass, run after parsing and before XIL
 // lowering:

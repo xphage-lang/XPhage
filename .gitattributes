@@ -1,7 +1,7 @@
 # Core Language Registration
-*.xp0 linguist-language=X-Phage
-*.xui linguist-language=X-Phage
-*.xh  linguist-language=X-Phage
+*.xp0 linguist-language=XPhage
+*.xui linguist-language=XPhage
+*.xh  linguist-language=XPhage
 
 # Documentation
 manual.md linguist-documentation
@@ -9,9 +9,9 @@ HISTORY.md linguist-documentation
 CHANGELOG.md linguist-documentation
 
 # 📂 Samples Folder (The Showcase)
-samples/*.xp0 linguist-language=X-Phage
-samples/*.xui linguist-language=X-Phage
-samples/*.xh  linguist-language=X-Phage
+samples/*.xp0 linguist-language=XPhage
+samples/*.xui linguist-language=XPhage
+samples/*.xh  linguist-language=XPhage
 samples/* linguist-detectable=true
 
 # 🧪 Test Suite Configuration

@@ -1,4 +1,4 @@
-// X-Phage Phase 3 — Systems Power: proc, env, async, lambda
+// XPhage Phase 3 — Systems Power: proc, env, async, lambda
 ~link "io"
 ~link "os"
 
@@ -49,6 +49,6 @@ quantum {
 // atom xp_files = glob "examples/*.xp0"
 
 // bypass (system calls)
-bypass "echo 'X-Phage Phase 3 — Systems Power'"
+bypass "echo 'XPhage Phase 3 — Systems Power'"
 
 beam "Phase 3 complete!"

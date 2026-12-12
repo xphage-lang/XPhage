@@ -1,5 +1,5 @@
 # ============================================================
-# X-Phage release packaging for Windows (PowerShell companion
+# XPhage release packaging for Windows (PowerShell companion
 # to package_release.sh; same layout, same naming).
 #
 # Produces xphage-<version>-<triple>.zip (x86_64-pc-windows-gnu

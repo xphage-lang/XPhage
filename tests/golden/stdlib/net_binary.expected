@@ -1,0 +1,11 @@
+payload len 7
+sent 7
+got len 7
+binary_same true
+udp sent 7
+udp got len 7 b3 128 b4 255
+url https example.test 8443 /a/b?x=1
+url6 ::1 8080 /
+urlftp err 7
+follow 200 [hello /new]
+served 2

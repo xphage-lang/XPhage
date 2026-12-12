@@ -1,5 +1,5 @@
 # ============================================================
-# X-Phage compiler build script (Windows, MSYS2)
+# XPhage compiler build script (Windows, MSYS2)
 #
 #   .\scripts\build.ps1              transpiler + XIL + LLVM
 #   .\scripts\build.ps1 -NoLlvm      transpiler + XIL only
@@ -135,7 +135,7 @@ $smoke = Join-Path $env:TEMP "xphage-smoke-$PID"
 New-Item -ItemType Directory -Force $smoke | Out-Null
 try {
     Set-Content -Path (Join-Path $smoke "smoke.xp") -Value @(
-        'beam "Hello from X-Phage v0.1.1"',
+        'beam "Hello from XPhage v0.1.1"',
         'atom x: int = 42',
         'beam f"x = {x}"'
     )

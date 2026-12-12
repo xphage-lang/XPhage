@@ -1,5 +1,5 @@
 // ============================================================
-// X-Phage trait expansion — see trait_expand.hpp
+// XPhage trait expansion — see trait_expand.hpp
 // ============================================================
 #include "../include/trait_expand.hpp"
 #include "xphage/fn_type.hpp"

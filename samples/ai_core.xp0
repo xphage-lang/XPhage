@@ -1,4 +1,4 @@
-// 🧬 X-Phage — AI Neural-Link Script (sample)
+// 🧬 XPhage — AI Neural-Link Script (sample)
 // Author: Nahid Hasan | Project: StreamX-Ultra AI Layer
 
 ~link "net/http.xh"       // API theke model anar jonno
@@ -15,7 +15,7 @@
 }
 
 pulse main() {
-    beam ">> 🚀 Initializing X-Phage Titan AI Engine..."
+    beam ">> 🚀 Initializing XPhage Titan AI Engine..."
     
     // 1. Fusion UI Setup (Z-Plane Rendering)
     window_create("Titan AI Vision", 1920, 1080)

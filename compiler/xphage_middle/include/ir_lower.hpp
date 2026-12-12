@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================
 // xphage_middle — IR Lowering
-// AST → X-Phage Intermediate Representation (XPIR)
+// AST → XPhage Intermediate Representation (XPIR)
 // AeonCoreX Lab
 // ============================================================
 #include "xphage/ast.hpp"

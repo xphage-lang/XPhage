@@ -1,11 +1,11 @@
-// X-Phage Phase 1 — All Foundation Features
+// XPhage Phase 1 — All Foundation Features
 ~link "io"
 ~link "string"
 
 // Variables
 atom PI:    float = 3.14159
 shadow counter: int = 0
-global APP_NAME = "X-Phage Demo"
+global APP_NAME = "XPhage Demo"
 
 // Pulse (function)
 pulse greet(name: str) -> str {

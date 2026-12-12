@@ -1,5 +1,5 @@
 // run-pass: atom + shadow + global
-global APP_NAME = "X-Phage"
+global APP_NAME = "XPhage"
 global VERSION  = "0.1.0"
 
 pulse main {

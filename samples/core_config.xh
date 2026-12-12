@@ -1,4 +1,4 @@
-// 🌌 X-Phage Logic Library: Global Configuration
+// 🌌 XPhage Logic Library: Global Configuration
 // File: samples/core_config.xh
 
 #define APP_NAME "Titan Neural Streamer"

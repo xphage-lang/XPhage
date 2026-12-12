@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================
-// X-Phage Symbol Table
+// XPhage Symbol Table
 //
 // Tracks every declared name (variable, function, type) across
 // nested lexical scopes, for the semantic analyzer to resolve

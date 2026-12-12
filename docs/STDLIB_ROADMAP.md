@@ -1,4 +1,4 @@
-# X-Phage standard library roadmap
+# XPhage standard library roadmap
 
 > **Status note (v0.1.1):** this roadmap is kept as the
 > historical prerequisite record — the tables below describe the
@@ -17,7 +17,7 @@
 
 Rust splits its standard library into `core` (no heap, no OS), `alloc` (heap
 types) and `std` (OS services), with the OS-specific code isolated in a
-platform-abstraction layer under `std/src/sys`. X-Phage follows the same split:
+platform-abstraction layer under `std/src/sys`. XPhage follows the same split:
 
 | layer | needs | contents |
 |---|---|---|
@@ -27,7 +27,7 @@ platform-abstraction layer under `std/src/sys`. X-Phage follows the same split:
 | packages (`xpm`) | - | `net` protocols, `crypt`, `ai`, `solver`, regex, json, http, async runtime - kept out of `std`, as Rust keeps them out |
 
 ## 2. Production-ready gate (every module)
-1. Written in X-Phage (no C++ inlined in the transpiler).
+1. Written in XPhage (no C++ inlined in the transpiler).
 2. Value-level golden tests on all three backends.
 3. Failure is a `Result`, never a silent empty/false/0.
 4. Docs + a runnable example.
