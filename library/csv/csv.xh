@@ -1,0 +1,225 @@
+// csv -- RFC 4180 comma-separated values, written in XPhage
+//
+//     ~link "csv"
+//
+// Ordinary XPhage over the `str` primitives, so the same source runs
+// on every backend. No native code, no declared-only pulses.
+//
+// Conventions
+//   * csv_parse returns Result<Vec<Vec<str>>, str>: one Vec<str> per
+//     record, fields in order. Malformed input is an Err naming the
+//     problem -- never a partial parse, never a panic.
+//   * Quoted fields may contain the delimiter, CR/LF newlines and
+//     doubled quotes ("" is one literal quote), per RFC 4180.
+//   * Record separators are CRLF or LF (a lone CR is also accepted).
+//     A trailing separator does not produce an extra empty record,
+//     and empty input parses to zero records. A blank line in the
+//     middle is a record with one empty field.
+//   * Spaces are part of the field; nothing is trimmed.
+//   * Strict where RFC 4180 is strict: a quote inside an unquoted
+//     field, characters after a closing quote (other than the
+//     delimiter or a record separator), and an unterminated quoted
+//     field are all Err. (Python's csv module is lenient about the
+//     first two; this module would rather name bad data than guess.)
+//   * csv_stringify quotes a field exactly when it contains the
+//     delimiter, a quote, CR or LF, doubles inner quotes, and joins
+//     records with CRLF, ending with a final CRLF (RFC 4180). The
+//     empty table stringifies to "".
+//   * The delimiter is a single byte; csv_parse/csv_stringify use
+//     ',' and the *_delim forms take any other byte (tab for TSV,
+//     ';' for European spreadsheets). A delimiter of '"' or a
+//     newline is rejected: Err from csv_parse_delim, panic from
+//     csv_stringify_delim (a programming error, not bad data).
+
+~link "core"
+~link "string"
+
+// ============================================================ parsing
+
+pulse csv_parse(text: str) -> Result<Vec<Vec<str>>, str> {
+    return csv_parse_delim(text, ',')
+}
+
+pulse csv_parse_delim(text: str, delim: char) -> Result<Vec<Vec<str>>, str> {
+    atom d = cast(delim, int)
+    if d == 34 || d == 10 || d == 13 || d > 127 {
+        return Result.Err("csv_parse: delimiter must be one ASCII byte, not a quote or newline")
+    }
+    shadow rows: Vec<Vec<str>> = spawn Vec<Vec<str>> { }
+    atom n = text.len()
+    shadow i = 0
+    while i < n {
+        shadow row: Vec<str> = spawn Vec<str> { }
+        shadow record_done = false
+        while !record_done {
+            // One field.
+            shadow field = ""
+            if i < n && text.byte_at(i) == 34u8 {
+                // Quoted field.
+                i += 1
+                shadow closed = false
+                while i < n {
+                    atom b = text.byte_at(i)
+                    if b == 34u8 {
+                        if i + 1 < n && text.byte_at(i + 1) == 34u8 {
+                            field = field + "\""
+                            i += 2
+                        } else {
+                            closed = true
+                            i += 1
+                            break
+                        }
+                    } else {
+                        field = field + str_slice(text, i, i + 1)
+                        i += 1
+                    }
+                }
+                if !closed {
+                    return Result.Err("csv_parse: unterminated quoted field")
+                }
+                if i < n && cast(text.byte_at(i), int) != d &&
+                   text.byte_at(i) != 10u8 && text.byte_at(i) != 13u8 {
+                    return Result.Err("csv_parse: unexpected character after closing quote")
+                }
+            } else {
+                while i < n {
+                    atom b = text.byte_at(i)
+                    if cast(b, int) == d || b == 10u8 || b == 13u8 { break }
+                    if b == 34u8 {
+                        return Result.Err("csv_parse: quote inside unquoted field")
+                    }
+                    field = field + str_slice(text, i, i + 1)
+                    i += 1
+                }
+            }
+            row.push(field)
+            if i < n && cast(text.byte_at(i), int) == d {
+                i += 1
+                // A delimiter at end of input/record means a final
+                // empty field, handled by the next loop pass: the
+                // field scan above yields "" and then ends.
+                if i >= n {
+                    row.push("")
+                    record_done = true
+                }
+            } else {
+                // Record separator or end of input.
+                if i < n && text.byte_at(i) == 13u8 {
+                    i += 1
+                    if i < n && text.byte_at(i) == 10u8 { i += 1 }
+                } elif i < n && text.byte_at(i) == 10u8 {
+                    i += 1
+                }
+                record_done = true
+            }
+        }
+        rows.push(row)
+    }
+    return Result.Ok(rows)
+}
+
+// Parse with a header row: each later record becomes a
+// Map<str, str> keyed by the header fields. Err when the input has
+// no header row, a record's field count differs from the header's,
+// or a header name repeats (a Map cannot hold both values, so
+// guessing would silently drop data).
+pulse csv_parse_records(text: str) -> Result<Vec<Map<str, str>>, str> {
+    atom parsed = csv_parse(text)
+    probe parsed {
+        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Ok(rows) -> {
+            if rows.len() == 0 {
+                return Result.Err("csv_parse_records: no header row")
+            }
+            atom header = rows.get(0)
+            for a in 0..header.len() {
+                atom start = a + 1
+                for b in start..header.len() {
+                    if header.get(a) == header.get(b) {
+                        return Result.Err("csv_parse_records: duplicate header name")
+                    }
+                }
+            }
+            shadow out: Vec<Map<str, str>> = spawn Vec<Map<str, str>> { }
+            for r in 1..rows.len() {
+                atom row = rows.get(r)
+                if row.len() != header.len() {
+                    return Result.Err("csv_parse_records: record field count differs from header")
+                }
+                shadow rec: Map<str, str> = spawn Map<str, str> { }
+                for c in 0..header.len() {
+                    rec.set(header.get(c), row.get(c))
+                }
+                out.push(rec)
+            }
+            return Result.Ok(out)
+        }
+    }
+    return Result.Err("csv_parse_records: unreachable")
+}
+
+// ============================================================ writing
+
+// One field, quoted exactly when RFC 4180 requires it.
+pulse csv_escape_field(field: str) -> str {
+    return csvx_escape(field, 44)
+}
+
+pulse csvx_escape(field: str, d: int) -> str {
+    shadow needs = false
+    for i in 0..field.len() {
+        atom b = cast(field.byte_at(i), int)
+        if b == d || b == 34 || b == 10 || b == 13 { needs = true }
+    }
+    if !needs { return field }
+    shadow out = "\""
+    for i in 0..field.len() {
+        if field.byte_at(i) == 34u8 {
+            out = out + "\"\""
+        } else {
+            out = out + str_slice(field, i, i + 1)
+        }
+    }
+    return out + "\""
+}
+
+pulse csv_stringify(rows: ref Vec<Vec<str>>) -> str {
+    return csv_stringify_delim(rows, ',')
+}
+
+pulse csv_stringify_delim(rows: ref Vec<Vec<str>>, delim: char) -> str {
+    atom d = cast(delim, int)
+    if d == 34 || d == 10 || d == 13 || d > 127 {
+        panic("csv_stringify_delim: delimiter must be one ASCII byte, not a quote or newline")
+    }
+    shadow out = ""
+    for r in 0..rows.len() {
+        atom row = rows.get(r)
+        for c in 0..row.len() {
+            if c > 0 { out = out + char_to_str(delim) }
+            out = out + csvx_escape(row.get(c), d)
+        }
+        out = out + "\r\n"
+    }
+    return out
+}
+
+// Header row plus one record per Map, fields in header order. A
+// record missing a header key contributes an empty field; extra
+// keys are not written (the header defines the columns).
+pulse csv_stringify_records(header: ref Vec<str>, records: ref Vec<Map<str, str>>) -> str {
+    shadow rows: Vec<Vec<str>> = spawn Vec<Vec<str>> { }
+    shadow head: Vec<str> = spawn Vec<str> { }
+    for c in 0..header.len() { head.push(header.get(c)) }
+    rows.push(head)
+    for r in 0..records.len() {
+        atom rec = records.get(r)
+        shadow row: Vec<str> = spawn Vec<str> { }
+        for c in 0..header.len() {
+            atom key = header.get(c)
+            if rec.has(key) { row.push(rec.get(key)) } else { row.push("") }
+        }
+        rows.push(row)
+    }
+    return csv_stringify(rows)
+}
