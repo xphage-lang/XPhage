@@ -314,6 +314,74 @@ int64_t xprt_crypt_encode(const char* kind, const char* data);
 int64_t xprt_crypt_decode(const char* kind, const char* data);
 int64_t xprt_crypt_rand_token(int64_t n);
 
+// ── TASK primitives (task stdlib module: OS threads) ────────
+// A spawned task runs a closure box { int64_t (*fn)(void* env);
+// void* env; } -- the C ABI of an XPhage `pulse() -> int` value
+// (see fn_type.hpp is_c_callback_type). xprt_task_spawn retains
+// the box and releases that retain when the task finishes, so
+// the closure (and its captured snapshot) outlives the spawner
+// even if the spawning binding dies first. Handles are opaque
+// int64 ids (generation-encoded: a stale/joined/freed handle is
+// a panic, never a silent alias of a new object). Misuse --
+// joining twice, joining yourself, sending on a closed channel,
+// using a freed channel/atomic/mutex, locking a mutex you
+// already hold -- panics (exit 101) with a named message.
+// Channels are bounded (capacity >= 1): send blocks while full,
+// recv blocks while empty; after close, recv drains the buffer
+// and then reports closed via xprt_task_recv_ok() == 0 (a
+// thread-local flag set by the recv call on the same thread).
+int64_t xprt_task_spawn(void* closure_box);
+int64_t xprt_task_join(int64_t handle);
+int64_t xprt_task_current_id(void);
+void    xprt_task_yield(void);
+int64_t xprt_task_channel(int64_t capacity);
+void    xprt_task_send(int64_t channel, int64_t value);
+int64_t xprt_task_recv(int64_t channel);
+int64_t xprt_task_recv_ok(void);
+void    xprt_task_close(int64_t channel);
+void    xprt_task_channel_free(int64_t channel);
+int64_t xprt_task_atomic_new(int64_t initial);
+int64_t xprt_task_atomic_get(int64_t atomic_);
+void    xprt_task_atomic_set(int64_t atomic_, int64_t value);
+int64_t xprt_task_atomic_add(int64_t atomic_, int64_t delta); // returns the NEW value
+int64_t xprt_task_atomic_swap(int64_t atomic_, int64_t value); // returns the OLD value
+int64_t xprt_task_atomic_cas(int64_t atomic_, int64_t expected, int64_t desired); // 1 if swapped
+void    xprt_task_atomic_free(int64_t atomic_);
+int64_t xprt_task_mutex_new(void);
+int64_t xprt_task_with_lock(int64_t mutex, void* closure_box);
+void    xprt_task_mutex_free(int64_t mutex);
+
+// ── GFX primitives (gfx stdlib module: SDL2 + OpenGL) ───────
+// SDL2 (window, 2D renderer, events) and OpenGL (basic 3D
+// triangles) are loaded at RUNTIME (dlopen/LoadLibrary), like
+// OpenSSL for crypt/TLS: no link-time dependency, and a machine
+// without SDL2 gets a named error from xprt_gfx_last_error(),
+// never a loader failure. One window at a time; call from the
+// main task (SDL's own requirement on several platforms).
+// Colors are packed int64 0xRRGGBBAA. Status calls return 1 on
+// success, 0 on failure (message in xprt_gfx_last_error()).
+int64_t xprt_gfx_available(void);   // 1 if SDL2 loads
+const char* xprt_gfx_last_error(void);
+int64_t xprt_gfx_open(const char* title, int64_t w, int64_t h, int64_t gl);
+void    xprt_gfx_close(void);
+int64_t xprt_gfx_poll(void);        // 1 while running, 0 on quit/escape
+int64_t xprt_gfx_key_down(int64_t scancode);
+int64_t xprt_gfx_mouse_x(void);
+int64_t xprt_gfx_mouse_y(void);
+int64_t xprt_gfx_mouse_down(void);  // button bitmask
+void    xprt_gfx_clear(int64_t color);
+void    xprt_gfx_rect(int64_t x, int64_t y, int64_t w, int64_t h, int64_t color);
+void    xprt_gfx_line(int64_t x1, int64_t y1, int64_t x2, int64_t y2, int64_t color);
+void    xprt_gfx_point(int64_t x, int64_t y, int64_t color);
+void    xprt_gfx_present(void);
+int64_t xprt_gfx_read_pixel(int64_t x, int64_t y); // packed color, -1 if unreadable
+void    xprt_gfx_gl_clear(int64_t color);
+void    xprt_gfx_gl_vertex(double x, double y, double z, int64_t color);
+void    xprt_gfx_gl_present(void);
+int64_t xprt_gfx_gl_read_pixel(int64_t x, int64_t y);
+void    xprt_gfx_delay(int64_t ms);
+int64_t xprt_gfx_ticks(void);
+
 // ── GC / arena (Phase 8+) ────────────────────────────────────
 void    xprt_gc_collect(void);
 
