@@ -23,6 +23,8 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
 This release builds on v0.1.0, the first stable release, with
 the language's biggest gap closed — closures and function
 values — a new native codegen backend that needs neither LLVM
