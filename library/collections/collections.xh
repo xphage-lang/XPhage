@@ -413,3 +413,274 @@ pulse group_pairs<K, V>(keys: ref Vec<K>, vals: ref Vec<V>) -> Map<K, Vec<V>> {
     }
     return out
 }
+
+// ── Higher-order helpers (closures) ──────────────────────────────
+// Closures are first-class values, so map/filter/fold and friends are
+// ordinary generic pulses. Inference note: when the closure changes
+// the element type (vec_map, vec_fold, vec_flat_map, map_map_values),
+// annotate the closure return type and give the binding a type:
+//   atom s: Vec<str> = vec_map(v, |x: int| -> str { return f"{x}" })
+// Same-type closures infer without annotation. Inputs are never
+// modified; every helper returns a fresh Vec/Map.
+
+pulse vec_map<T, U>(v: ref Vec<T>, f: pulse(T) -> U) -> Vec<U> {
+    shadow out: Vec<U> = spawn Vec<U> { }
+    for i in 0..v.len() { out.push(f(v.get(i))) }
+    return out
+}
+
+pulse vec_filter<T>(v: ref Vec<T>, keep: pulse(T) -> bool) -> Vec<T> {
+    shadow out: Vec<T> = spawn Vec<T> { }
+    for i in 0..v.len() {
+        atom x = v.get(i)
+        if keep(x) { out.push(x) }
+    }
+    return out
+}
+
+// Left fold: fold([a,b,c], init, f) is f(f(f(init, a), b), c).
+pulse vec_fold<T, A>(v: ref Vec<T>, init: A, f: pulse(A, T) -> A) -> A {
+    shadow acc = init
+    for i in 0..v.len() { acc = f(acc, v.get(i)) }
+    return acc
+}
+
+// Like vec_fold with the first element as the seed; None on empty.
+pulse vec_reduce<T>(v: ref Vec<T>, f: pulse(T, T) -> T) -> Option<T> {
+    if v.len() == 0 { return Option.None }
+    shadow acc = v.get(0)
+    for i in 1..v.len() { acc = f(acc, v.get(i)) }
+    return Option.Some(acc)
+}
+
+pulse vec_any<T>(v: ref Vec<T>, pred: pulse(T) -> bool) -> bool {
+    for i in 0..v.len() {
+        if pred(v.get(i)) { return true }
+    }
+    return false
+}
+
+pulse vec_all<T>(v: ref Vec<T>, pred: pulse(T) -> bool) -> bool {
+    for i in 0..v.len() {
+        if !pred(v.get(i)) { return false }
+    }
+    return true
+}
+
+// First element satisfying `pred`, or None.
+pulse vec_find<T>(v: ref Vec<T>, pred: pulse(T) -> bool) -> Option<T> {
+    for i in 0..v.len() {
+        atom x = v.get(i)
+        if pred(x) { return Option.Some(x) }
+    }
+    return Option.None
+}
+
+// Index of the first element satisfying `pred`, or None.
+pulse vec_position<T>(v: ref Vec<T>, pred: pulse(T) -> bool) -> Option<int> {
+    for i in 0..v.len() {
+        if pred(v.get(i)) { return Option.Some(i) }
+    }
+    return Option.None
+}
+
+pulse vec_take<T>(v: ref Vec<T>, n: int) -> Vec<T> {
+    shadow out: Vec<T> = spawn Vec<T> { }
+    shadow limit = n
+    if limit > v.len() { limit = v.len() }
+    for i in 0..limit { out.push(v.get(i)) }
+    return out
+}
+
+pulse vec_drop<T>(v: ref Vec<T>, n: int) -> Vec<T> {
+    shadow out: Vec<T> = spawn Vec<T> { }
+    shadow start = n
+    if start < 0 { start = 0 }
+    for i in start..v.len() { out.push(v.get(i)) }
+    return out
+}
+
+pulse vec_take_while<T>(v: ref Vec<T>, pred: pulse(T) -> bool) -> Vec<T> {
+    shadow out: Vec<T> = spawn Vec<T> { }
+    for i in 0..v.len() {
+        atom x = v.get(i)
+        if !pred(x) { return out }
+        out.push(x)
+    }
+    return out
+}
+
+pulse vec_drop_while<T>(v: ref Vec<T>, pred: pulse(T) -> bool) -> Vec<T> {
+    shadow out: Vec<T> = spawn Vec<T> { }
+    shadow dropping = true
+    for i in 0..v.len() {
+        atom x = v.get(i)
+        if dropping && pred(x) {
+            // still in the prefix
+        } else {
+            dropping = false
+            out.push(x)
+        }
+    }
+    return out
+}
+
+// (matching, non-matching), each in input order.
+pulse vec_partition<T>(v: ref Vec<T>, pred: pulse(T) -> bool) -> (Vec<T>, Vec<T>) {
+    shadow yes: Vec<T> = spawn Vec<T> { }
+    shadow no: Vec<T> = spawn Vec<T> { }
+    for i in 0..v.len() {
+        atom x = v.get(i)
+        if pred(x) { yes.push(x) } else { no.push(x) }
+    }
+    return (yes, no)
+}
+
+// Pairs up to the shorter length.
+pulse vec_zip<A, B>(a: ref Vec<A>, b: ref Vec<B>) -> Vec<(A, B)> {
+    shadow out: Vec<(A, B)> = spawn Vec<(A, B)> { }
+    shadow n = a.len()
+    if b.len() < n { n = b.len() }
+    for i in 0..n { out.push((a.get(i), b.get(i))) }
+    return out
+}
+
+pulse vec_enumerate<T>(v: ref Vec<T>) -> Vec<(int, T)> {
+    shadow out: Vec<(int, T)> = spawn Vec<(int, T)> { }
+    for i in 0..v.len() { out.push((i, v.get(i))) }
+    return out
+}
+
+// Sorted copy ordered by `cmp` (negative: a first, 0: equal,
+// positive: b first). Insertion sort, stable.
+pulse vec_sort_by<T>(v: ref Vec<T>, cmp: pulse(T, T) -> int) -> Vec<T> {
+    shadow out: Vec<T> = spawn Vec<T> { }
+    for i in 0..v.len() { out.push(v.get(i)) }
+    for i in 1..out.len() {
+        shadow j = i
+        while j > 0 {
+            atom a = out.get(j - 1)
+            atom b = out.get(j)
+            if cmp(b, a) < 0 {
+                out.set(j - 1, b)
+                out.set(j, a)
+                j = j - 1
+            } else {
+                break
+            }
+        }
+    }
+    return out
+}
+
+pulse vec_sorted_desc<T>(v: ref Vec<T>) -> Vec<T> {
+    shadow out = vec_sorted(v)
+    return vec_reversed(out)
+}
+
+// Smallest/largest element under `cmp`; None on empty. On ties the
+// first such element wins.
+pulse vec_min_by<T>(v: ref Vec<T>, cmp: pulse(T, T) -> int) -> Option<T> {
+    if v.len() == 0 { return Option.None }
+    shadow best = v.get(0)
+    for i in 1..v.len() {
+        atom x = v.get(i)
+        if cmp(x, best) < 0 { best = x }
+    }
+    return Option.Some(best)
+}
+
+pulse vec_max_by<T>(v: ref Vec<T>, cmp: pulse(T, T) -> int) -> Option<T> {
+    if v.len() == 0 { return Option.None }
+    shadow best = v.get(0)
+    for i in 1..v.len() {
+        atom x = v.get(i)
+        if cmp(x, best) > 0 { best = x }
+    }
+    return Option.Some(best)
+}
+
+// Consecutive chunks of at most `size` elements (the last may be
+// shorter). Panics when size < 1: a zero-size chunking has no meaning.
+pulse vec_chunk<T>(v: ref Vec<T>, size: int) -> Vec<Vec<T>> {
+    if size < 1 { panic("vec_chunk: size must be at least 1") }
+    shadow out: Vec<Vec<T>> = spawn Vec<Vec<T>> { }
+    shadow i = 0
+    while i < v.len() {
+        shadow part: Vec<T> = spawn Vec<T> { }
+        shadow j = 0
+        while j < size && i + j < v.len() {
+            part.push(v.get(i + j))
+            j += 1
+        }
+        out.push(part)
+        i += size
+    }
+    return out
+}
+
+pulse vec_flatten<T>(v: ref Vec<Vec<T>>) -> Vec<T> {
+    shadow out: Vec<T> = spawn Vec<T> { }
+    for i in 0..v.len() {
+        atom inner = v.get(i)
+        for j in 0..inner.len() { out.push(inner.get(j)) }
+    }
+    return out
+}
+
+pulse vec_flat_map<T, U>(v: ref Vec<T>, f: pulse(T) -> Vec<U>) -> Vec<U> {
+    shadow out: Vec<U> = spawn Vec<U> { }
+    for i in 0..v.len() {
+        atom inner = f(v.get(i))
+        for j in 0..inner.len() { out.push(inner.get(j)) }
+    }
+    return out
+}
+
+// First occurrence of each distinct element, in input order
+// (unlike vec_dedup, which only removes consecutive repeats).
+pulse vec_unique<T>(v: ref Vec<T>) -> Vec<T> {
+    shadow out: Vec<T> = spawn Vec<T> { }
+    for i in 0..v.len() {
+        atom x = v.get(i)
+        if !vec_contains(out, x) { out.push(x) }
+    }
+    return out
+}
+
+pulse vec_sum_float(v: ref Vec<float>) -> float {
+    shadow total = 0.0
+    for i in 0..v.len() { total += v.get(i) }
+    return total
+}
+
+pulse vec_product_int(v: ref Vec<int>) -> int {
+    shadow total = 1
+    for i in 0..v.len() { total *= v.get(i) }
+    return total
+}
+
+// Binary search in an ascending-sorted Vec: the index of `x`, or
+// None. With duplicates, some matching index is returned.
+pulse vec_binary_search<T>(v: ref Vec<T>, x: T) -> Option<int> {
+    shadow lo = 0
+    shadow hi = v.len() - 1
+    while lo <= hi {
+        atom mid = lo + (hi - lo) / 2
+        atom cur = v.get(mid)
+        if cur == x { return Option.Some(mid) }
+        if cur < x { lo = mid + 1 } else { hi = mid - 1 }
+    }
+    return Option.None
+}
+
+// A new Map with every value transformed; keys unchanged.
+pulse map_map_values<K, V, U>(m: ref Map<K, V>, f: pulse(V) -> U) -> Map<K, U> {
+    shadow out: Map<K, U> = spawn Map<K, U> { }
+    atom keys = m.keys()
+    for i in 0..keys.len() {
+        atom k = keys.get(i)
+        out.set(k, f(m.get(k)))
+    }
+    return out
+}
