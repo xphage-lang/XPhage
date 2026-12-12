@@ -6,9 +6,11 @@ run for free on GitHub.
 
 > Status: the pipeline below is live. v0.1.0 (the first stable
 > release) and the ecosystem tools were published through it on
-> 2026-12-11; v0.1.1 is prepared by bumping `VERSION` +
-> `include/xphage/version.hpp` and writing the `[0.1.1]`
-> CHANGELOG section, then tagging `v0.1.1`.
+> 2026-12-11; v0.1.1 is the upcoming release. Its entries stay
+> under `[Unreleased]` in CHANGELOG.md until the tag is cut —
+> never stamp a version section before the release happens; the
+> post-publish bot commit moves `[Unreleased]` under the dated
+> version heading.
 
 ## The Rust model, and what we took from it
 
@@ -42,7 +44,7 @@ servers/CDN, component-level granularity (`rustup component add`),
 and channels (stable/beta/nightly). We ship whole-toolchain
 archives, checksums only, one channel. Signing is the known gap:
 checksums prove the download matches what CI published, not who
-published it. The stdlib `crypt` module became real in v0.1.1
+published it. The stdlib `crypt` module becomes real in the upcoming v0.1.1
 (Ed25519 sign/verify via OpenSSL), which is the primitive
 registry signing builds on — see the release-order note below;
 release-archive signing itself is still future work.
@@ -280,11 +282,12 @@ as work happens (grouped `Added` / `Changed` / `Fixed` /
 release ships with limitations worth stating) — never
 reconstructed at release time from memory or commit messages.
 
-1. Make sure `CHANGELOG.md` describes this release, either as
-   entries under `[Unreleased]` or as a pre-written, dated
-   `## [<version>]` section (the release-preparation flow;
-   `cut-release.sh` accepts both, and `bump` is a no-op when
-   the version section already exists). If neither exists,
+1. Make sure `CHANGELOG.md` describes this release as entries
+   under `[Unreleased]` — project practice is never to stamp a
+   `## [<version>]` section before the release happens (the
+   post-publish bot does that). `cut-release.sh` also accepts a
+   pre-written section for the repair path, but do not use that
+   to pre-date a release. If neither exists,
    nothing gets published: the workflow's preflight job fails
    in seconds, before any platform build starts. Preview the
    exact release body locally with
