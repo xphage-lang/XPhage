@@ -1,0 +1,31 @@
+~link "task"
+pulse main() -> int {
+    beam task_join(task_spawn(|| -> int { return 42 }))
+    shadow base = 10
+    atom h = task_spawn(|| -> int { return base + 1 })
+    base = 99
+    beam task_join(h)
+    atom ch = task_channel(2)
+    atom prod = task_spawn(|| -> int {
+        shadow i = 1
+        while i <= 5 { task_send(ch, i * i)  i += 1 }
+        task_close(ch)
+        return 0
+    })
+    shadow sum = 0
+    shadow k = 0
+    while k < 5 { sum += task_recv_or(ch, 0)  k += 1 }
+    beam sum
+    beam task_recv_or(ch, -1)
+    beam task_join(prod)
+    atom counter = task_atomic(0)
+    atom a1 = task_spawn(|| -> int { shadow i = 0  while i < 4000 { task_atomic_add(counter, 1)  i += 1 }  return 0 })
+    atom a2 = task_spawn(|| -> int { shadow i = 0  while i < 4000 { task_atomic_add(counter, 1)  i += 1 }  return 0 })
+    task_join(a1)
+    task_join(a2)
+    beam task_atomic_get(counter)
+    atom m = task_mutex()
+    beam task_with_lock(m, || -> int { return task_atomic_add(counter, 7) })
+    beam task_current_id()
+    return 0
+}
