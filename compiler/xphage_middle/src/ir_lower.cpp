@@ -271,6 +271,23 @@ public:
         return *cur_fn;
     }
 
+    // Top-level statements form ONE implicit main, even when pulse
+    // declarations sit between them: begin it once, then resume the
+    // same function (its last block) for later statements. Without
+    // this, `beam "hi"` / `pulse f() {...}` / `beam f()` lowered to
+    // two functions both named main and the generated C++ did not
+    // compile on the XIL backend.
+    int implicit_main_idx = -1;
+    void begin_implicit_main() {
+        if (implicit_main_idx >= 0) {
+            cur_fn  = &mod.functions[(size_t)implicit_main_idx];
+            cur_blk = &cur_fn->blocks.back();
+            return;
+        }
+        begin_function("main", IRType::I64, {}, false);
+        implicit_main_idx = (int)mod.functions.size() - 1;
+    }
+
     IRInstr& emit(IROpcode op, const std::string& dest = "",
                   std::vector<std::string> ops = {}, const std::string& extra = "",
                   uint32_t line = 0) {
@@ -389,8 +406,17 @@ static std::string resolve_expr_type(const ASTNode& n, IRBuilder& b) {
         }
         case NodeKind::UnaryOp: {
             if (n.value == "!" || n.value == "not") return "bool";
-            if (!n.children.empty() && n.children[0])
-                return resolve_expr_type(*n.children[0], b);
+            if (!n.children.empty() && n.children[0]) {
+                std::string inner = resolve_expr_type(*n.children[0], b);
+                if (n.value == "&")
+                    return inner.empty() ? std::string() : "*mut " + inner;
+                if (n.value == "*") {
+                    if (inner.compare(0, 5, "*mut ") == 0) return inner.substr(5);
+                    if (inner.compare(0, 7, "*const ") == 0) return inner.substr(7);
+                    return "";
+                }
+                return inner;
+            }
             return "";
         }
         case NodeKind::CallExpr: {
@@ -789,6 +815,29 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
 
         case NodeKind::UnaryOp: {
             if (n.children.empty()) return "%err";
+            if (n.value == "&") {
+                // Address-of a plain variable (sema enforces the
+                // shape): the variable's own register, addressed.
+                std::string V = lower_expr(*n.children[0], b);
+                std::string r = b.new_reg();
+                b.emit(IROpcode::AddrOf, r, {V}, "", n.span.line);
+                return r;
+            }
+            if (n.value == "*") {
+                // Dereference a raw pointer: a plain load, tagged
+                // with the pointee type so emitters can type the
+                // destination register.
+                std::string V = lower_expr(*n.children[0], b);
+                std::string r = b.new_reg();
+                b.emit(IROpcode::Load, r, {V}, "", n.span.line);
+                std::string src = fntype::strip_qualifiers(
+                    resolve_expr_type(*n.children[0], b));
+                if (src.compare(0, 5, "*mut ") == 0)
+                    b.cur_blk->instrs.back().ty = src.substr(5);
+                else if (src.compare(0, 7, "*const ") == 0)
+                    b.cur_blk->instrs.back().ty = src.substr(7);
+                return r;
+            }
             std::string V = lower_expr(*n.children[0], b);
             std::string r = b.new_reg();
             // Every unary operator (!, -, ~) was previously lowered
@@ -2177,7 +2226,8 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
         if (node->kind == NodeKind::EnumDecl && !node->value.empty()) {
             builder.known_enums[node->value] = node;
         }
-        if ((node->kind == NodeKind::PulseDecl || node->kind == NodeKind::AsyncPulseDecl) &&
+        if ((node->kind == NodeKind::PulseDecl || node->kind == NodeKind::AsyncPulseDecl ||
+             node->kind == NodeKind::ExternDecl) &&
             !node->value.empty() && !node->extra2.empty()) {
             builder.fn_ret_types[node->value] = node->extra2;
             if (!enum_realm_path.empty()) {
@@ -2333,8 +2383,9 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     // plain C++ global initializer. Route it through
                     // the normal implicit-main statement path instead
                     // of silently misclassifying it as a global.
-                    if (builder.cur_fn == nullptr) {
-                        builder.begin_function("main", IRType::I64, {}, false);
+                    if (builder.cur_fn == nullptr ||
+                        builder.cur_fn->name != "main") {
+                        builder.begin_implicit_main();
                     }
                     lower_stmt(*top, builder);
                 }
@@ -2349,8 +2400,9 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                 // since a tuple destructure's initializer is
                 // effectively always a real expression (a function
                 // call in every current use), not a literal.
-                if (builder.cur_fn == nullptr) {
-                    builder.begin_function("main", IRType::I64, {}, false);
+                if (builder.cur_fn == nullptr ||
+                    builder.cur_fn->name != "main") {
+                    builder.begin_implicit_main();
                 }
                 lower_stmt(*top, builder);
                 break;
@@ -2742,8 +2794,9 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
 
             // Top-level statements → wrap in implicit main
             default: {
-                if (builder.cur_fn == nullptr) {
-                    builder.begin_function("main", IRType::I64, {}, false);
+                if (builder.cur_fn == nullptr ||
+                    builder.cur_fn->name != "main") {
+                    builder.begin_implicit_main();
                 }
                 lower_stmt(*top, builder);
                 break;
@@ -2755,8 +2808,10 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
         lower_top(top);
     }
 
-    // Implicit main return 0
-    if (builder.cur_fn && builder.cur_fn->name == "main") {
+    // Implicit main return 0 (resumed even when a pulse declaration
+    // was the last top-level node lowered).
+    if (builder.implicit_main_idx >= 0) {
+        builder.begin_implicit_main();
         builder.emit(IROpcode::Ret, "", {"0"});
     }
 
