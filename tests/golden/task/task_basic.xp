@@ -1,0 +1,47 @@
+~link "task"
+~link "string"
+
+pulse square(x: int) -> int { return x * x }
+pulse answer() -> int { return 42 }
+
+// The closure outlives this pulse: spawn retains it.
+pulse spawn_adder(n: int) -> int {
+    return task_spawn(|| -> int { return n + 100 })
+}
+
+pulse main() -> int {
+    beam task_join(task_spawn(|| -> int { return 42 }))
+    // named pulse as the task body
+    beam task_join(task_spawn(answer))
+    // capture is a snapshot: later mutation is not seen
+    shadow base = 10
+    atom h = task_spawn(|| -> int { return base + 1 })
+    base = 99
+    beam task_join(h)
+    beam base
+    // str capture crosses to the task
+    atom word = "xphage"
+    beam task_join(task_spawn(|| -> int { return str_len(word) }))
+    // closure returned from a pulse, then spawned after its
+    // creating scope has exited
+    beam task_join(spawn_adder(5))
+    // spawn many, join all, results in spawn order
+    shadow handles: Vec<int> = spawn Vec<int> {}
+    shadow i = 1
+    while i <= 10 {
+        atom v = i
+        handles.push(task_spawn(|| -> int { return v * v }))
+        i += 1
+    }
+    shadow sum = 0
+    shadow j = 0
+    while j < handles.len() { sum += task_join(handles.get(j))  j += 1 }
+    beam sum
+    // task_map_int: parallel map, input order preserved
+    shadow inputs: Vec<int> = spawn Vec<int> {}
+    inputs.push(1)  inputs.push(2)  inputs.push(3)  inputs.push(4)
+    atom squares = task_map_int(inputs, square)
+    beam squares.get(0) + squares.get(1) + squares.get(2) + squares.get(3)
+    beam task_current_id()
+    return 0
+}
