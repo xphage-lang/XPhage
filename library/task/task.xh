@@ -1,0 +1,232 @@
+// task -- concurrency on real OS threads, written in XPhage
+//
+//     ~link "task"
+//
+// The model, honestly: this is THREADS, not async/await. There is
+// no event loop, no futures, no cancellation and no async I/O --
+// a task is an OS thread (pthread on POSIX, Win32 CreateThread on
+// Windows) running a closure, and blocking calls (channel recv,
+// socket recv, sleep) block that thread. That is the right tool
+// for CPU-parallel work and for running several blocking
+// connections at once; it is not a green-thread runtime and does
+// not make a single task non-blocking.
+//
+//     atom h = task_spawn(|| -> int { return 42 })
+//     beam task_join(h)          // 42
+//
+// A task body is a `pulse() -> int` closure: captures are the
+// usual snapshot at creation, the int it returns is the join
+// result (return 0 for a task that only does work). The closure
+// is kept alive by the runtime until the task finishes, even if
+// the binding it came from dies first. Handles (task, channel,
+// atomic, mutex) are plain ints; they are generation-checked in
+// the runtime, so joining twice, joining yourself, sending on a
+// closed channel, or using a freed handle panics with a named
+// message instead of silently aliasing a new object.
+//
+// Sharing state between tasks -- the three honest ways:
+//   * task_channel(capacity): a bounded queue of int. Send
+//     blocks while full (backpressure), recv blocks while empty.
+//     task_close wakes everyone: recv drains what is left, then
+//     returns Option.None. Send after close panics.
+//   * task_atomic(initial): one int with atomic get/set/add/
+//     swap/cas. task_atomic_add returns the NEW value.
+//   * task_mutex() + task_with_lock(m, || -> int { ... }): the
+//     closure runs holding the lock and its result is returned,
+//     so the unlock cannot be forgotten. Mutexes are not
+//     recursive; re-locking from the holding task panics.
+// Values other than int cross between tasks by capturing them in
+// the spawn closure (snapshot) or by sending an index/handle and
+// looking the value up -- channels and atomics are int-only in
+// this first version, deliberately: one word, no ownership
+// questions. (A str channel would need the refcount transfer
+// rules spelled out first.)
+//
+// Data races are still possible and are the program's fault, as
+// in C/Rust-unsafe: a captured `shadow` mutated from two tasks,
+// or a mutable top-level `shadow` global touched concurrently,
+// is unsynchronized. What the runtime DOES guarantee: string and
+// closure-environment refcounts are atomic, the io/os/net/crypt
+// result slots are per-task (thread-local), and OpenSSL loading
+// is once-only under a lock -- so ordinary stdlib calls from
+// concurrent tasks do not corrupt each other. One socket/TLS
+// handle used from two tasks at once interleaves unspecifiedly;
+// give each task its own connection (that is the point).
+//
+// Lifecycle: join every task you spawn before main returns --
+// process exit terminates unjoined tasks mid-work, unspecifiedly.
+// A panic in any task exits the whole process with status 101;
+// there is no per-task unwinding or error channel (return an
+// error code as the join result, or send one on a channel).
+// task_current_id() is 0 for the main task and unique per spawned
+// task; task_yield() hints the scheduler; sleeping is os_sleep
+// from ~link "os" (it blocks only the calling task).
+//
+// The only native code is the xprt_task_* primitives in xprt
+// (xprt/xprt.c). `pulse() -> int` is the one closure shape with a
+// C ABI -- it crosses extern "C" as a refcounted box
+// { fn(env) -> int, env } -- which is what spawn and with_lock
+// are built on; every other closure shape in an extern signature
+// is a hard compile-time error on every backend.
+
+~link "core"
+
+extern "C" {
+    pulse xprt_task_spawn(f: pulse() -> int) -> int
+    pulse xprt_task_join(handle: int) -> int
+    pulse xprt_task_current_id() -> int
+    pulse xprt_task_yield() -> void
+    pulse xprt_task_channel(capacity: int) -> int
+    pulse xprt_task_send(channel: int, value: int) -> void
+    pulse xprt_task_recv(channel: int) -> int
+    pulse xprt_task_recv_ok() -> int
+    pulse xprt_task_close(channel: int) -> void
+    pulse xprt_task_channel_free(channel: int) -> void
+    pulse xprt_task_atomic_new(initial: int) -> int
+    pulse xprt_task_atomic_get(atomic_: int) -> int
+    pulse xprt_task_atomic_set(atomic_: int, value: int) -> void
+    pulse xprt_task_atomic_add(atomic_: int, delta: int) -> int
+    pulse xprt_task_atomic_swap(atomic_: int, value: int) -> int
+    pulse xprt_task_atomic_cas(atomic_: int, expected: int, desired: int) -> int
+    pulse xprt_task_atomic_free(atomic_: int) -> void
+    pulse xprt_task_mutex_new() -> int
+    pulse xprt_task_with_lock(mutex: int, f: pulse() -> int) -> int
+    pulse xprt_task_mutex_free(mutex: int) -> void
+}
+
+// ============================================================ tasks
+
+// Run `f` on a new OS thread. Returns the task handle to join.
+pulse task_spawn(f: pulse() -> int) -> int {
+    return xprt_task_spawn(f)
+}
+
+// Block until the task finishes; return its result. Joining the
+// same handle twice, or joining yourself, panics.
+pulse task_join(handle: int) -> int {
+    return xprt_task_join(handle)
+}
+
+// 0 for the main task; unique for every spawned task.
+pulse task_current_id() -> int {
+    return xprt_task_current_id()
+}
+
+// Hint the OS scheduler to run another task first.
+pulse task_yield() {
+    xprt_task_yield()
+}
+
+// Spawn one task per input, join them all, collect the results
+// in input order. `work` receives the input value; because a
+// task body takes no arguments, each spawn captures its input.
+// (Written as an ordinary pulse over task_spawn -- no magic.)
+pulse task_map_int(inputs: Vec<int>, work: pulse(int) -> int) -> Vec<int> {
+    shadow handles: Vec<int> = spawn Vec<int> {}
+    shadow i = 0
+    while i < inputs.len() {
+        atom v = inputs.get(i)
+        handles.push(task_spawn(|| -> int { return work(v) }))
+        i += 1
+    }
+    shadow out: Vec<int> = spawn Vec<int> {}
+    shadow j = 0
+    while j < handles.len() {
+        out.push(task_join(handles.get(j)))
+        j += 1
+    }
+    return out
+}
+
+// ============================================================ channel
+
+// A bounded queue of int; capacity must be at least 1.
+pulse task_channel(capacity: int) -> int {
+    return xprt_task_channel(capacity)
+}
+
+// Blocks while the channel is full. Panics after task_close.
+pulse task_send(channel: int, value: int) {
+    xprt_task_send(channel, value)
+}
+
+// Blocks while the channel is empty. After task_close, drains
+// the remaining values, then returns Option.None.
+pulse task_recv(channel: int) -> Option<int> {
+    atom v = xprt_task_recv(channel)
+    if xprt_task_recv_ok() == 1 { return Option.Some(v) }
+    return Option.None
+}
+
+// Like task_recv, but a closed-and-drained channel yields
+// `fallback` instead of Option.None (handy where the fallback
+// cannot be a real value, and on the xil-native backend, which
+// has no enum values yet).
+pulse task_recv_or(channel: int, fallback: int) -> int {
+    atom v = xprt_task_recv(channel)
+    if xprt_task_recv_ok() == 1 { return v }
+    return fallback
+}
+
+// No more sends; receivers drain and then see Option.None.
+// Blocked senders wake and panic (their value was not sent).
+pulse task_close(channel: int) {
+    xprt_task_close(channel)
+}
+
+// Release the handle. Blocked or later users panic by name.
+// Free only when no task should use the channel again.
+pulse task_channel_free(channel: int) {
+    xprt_task_channel_free(channel)
+}
+
+// ============================================================ atomic int
+
+pulse task_atomic(initial: int) -> int {
+    return xprt_task_atomic_new(initial)
+}
+
+pulse task_atomic_get(atomic_: int) -> int {
+    return xprt_task_atomic_get(atomic_)
+}
+
+pulse task_atomic_set(atomic_: int, value: int) {
+    xprt_task_atomic_set(atomic_, value)
+}
+
+// Atomically add; returns the NEW value.
+pulse task_atomic_add(atomic_: int, delta: int) -> int {
+    return xprt_task_atomic_add(atomic_, delta)
+}
+
+// Atomically replace; returns the OLD value.
+pulse task_atomic_swap(atomic_: int, value: int) -> int {
+    return xprt_task_atomic_swap(atomic_, value)
+}
+
+// Compare-and-swap: replace only if the current value is
+// `expected`; true when the swap happened.
+pulse task_atomic_cas(atomic_: int, expected: int, desired: int) -> bool {
+    return xprt_task_atomic_cas(atomic_, expected, desired) == 1
+}
+
+pulse task_atomic_free(atomic_: int) {
+    xprt_task_atomic_free(atomic_)
+}
+
+// ============================================================ mutex
+
+pulse task_mutex() -> int {
+    return xprt_task_mutex_new()
+}
+
+// Run `f` holding the mutex; return its result. The lock is
+// released even though there is no unlock call to forget.
+// Not recursive: locking again from inside `f` panics.
+pulse task_with_lock(mutex: int, f: pulse() -> int) -> int {
+    return xprt_task_with_lock(mutex, f)
+}
+
+pulse task_mutex_free(mutex: int) {
+    xprt_task_mutex_free(mutex)
+}
