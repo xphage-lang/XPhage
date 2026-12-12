@@ -24,7 +24,8 @@ LLVMResult compile_ir(const xphage::ir::IRModule&, const std::string& o, const L
     LLVMResult r; r.error = "LLVM backend not compiled in"; return r;
 }
 bool link_binary(const std::vector<std::string>&, const std::string&,
-                 const std::string&, bool) { return false; }
+                 const std::string&, bool,
+                 const std::vector<std::string>&) { return false; }
 } // namespace
 
 void XPhageLLVMCompiler::compile_tokens(const std::vector<Token>&, std::string) {
@@ -2456,6 +2457,36 @@ public:
                         continue;
                     }
                     Value* arg = gen_expr(*n.children[i]);
+                    {
+                        auto shc = extern_shapes.find(fn->getName().str());
+                        if (shc != extern_shapes.end() &&
+                            i - 1 < shc->second.closure_param.size() &&
+                            shc->second.closure_param[i - 1]) {
+                            // Box the fat {fn, env} closure value for
+                            // the C ABI: heap box via xprt_env_alloc,
+                            // env retained into it. The callee retains
+                            // the box and releases that retain when
+                            // done (task_spawn / task_with_lock do);
+                            // an empty closure boxes a null fn, which
+                            // the xprt task primitives panic on.
+                            Value* cv = coerce_value(arg, closure_ty());
+                            Value* box = B.CreateCall(
+                                xprt("xprt_env_alloc", opaque_ptr(),
+                                     {B.getInt64Ty()}),
+                                {B.getInt64(16)}, "task.box");
+                            B.CreateStore(B.CreateExtractValue(cv, {0}), box);
+                            Value* env_slot = B.CreateGEP(
+                                B.getInt8Ty(), box, {B.getInt64(8)});
+                            B.CreateStore(B.CreateExtractValue(cv, {1}),
+                                          env_slot);
+                            B.CreateCall(
+                                xprt("xprt_env_retain", B.getVoidTy(),
+                                     {opaque_ptr()}),
+                                {B.CreateExtractValue(cv, {1})});
+                            args.push_back(box);
+                            continue;
+                        }
+                    }
                     if (i - 1 < fn->arg_size())
                         arg = coerce_value(arg, fn->getFunctionType()->getParamType(i-1));
                     // extern "C": an XPhage `str` is an XpStr*, C wants `const char*`
@@ -5350,7 +5381,7 @@ public:
     // linker separately (via xphage.pkg native-deps or a manual
     // -l flag) — this only creates the LLVM-side declaration.
     // extern function -> (which parameters are `str`, is the return `str`)
-    struct ExternShape { std::vector<bool> str_param; bool str_ret = false; };
+    struct ExternShape { std::vector<bool> str_param; std::vector<bool> closure_param; bool str_ret = false; };
     std::unordered_map<std::string, ExternShape> extern_shapes;
 
     Function* gen_extern(const ASTNode& n) {
@@ -5359,15 +5390,22 @@ public:
                 "` returns a closure: closures have no C ABI in the LLVM backend");
         for (auto& c : n.children)
             if (c && c->kind == NodeKind::FieldDecl &&
-                xphage::fntype::contains_fn_type(c->extra))
+                xphage::fntype::contains_fn_type(c->extra) &&
+                !xphage::fntype::is_c_callback_type(c->extra))
                 throw std::runtime_error("extern pulse `" + n.value +
-                    "` takes a closure parameter: closures have no C ABI in the LLVM backend");
+                    "` takes a closure parameter of type `" + c->extra +
+                    "`: only `pulse() -> int` crosses an extern boundary "
+                    "(as a task box) in the LLVM backend");
         if (Function* existing = M.getFunction(n.value)) return existing;
         {
             ExternShape sh;
             sh.str_ret = n.extra2 == "str";
             for (auto& c : n.children)
-                if (c && c->kind == NodeKind::FieldDecl) sh.str_param.push_back(c->extra == "str");
+                if (c && c->kind == NodeKind::FieldDecl) {
+                    sh.str_param.push_back(c->extra == "str");
+                    sh.closure_param.push_back(
+                        xphage::fntype::is_c_callback_type(c->extra));
+                }
             extern_shapes[n.value] = std::move(sh);
         }
 
@@ -5375,7 +5413,11 @@ public:
         std::vector<Type*> param_types;
         for (auto& c : n.children) {
             if (c && c->kind == NodeKind::FieldDecl) {
-                param_types.push_back(xp_type(c->extra));
+                // A `pulse() -> int` parameter crosses as a task box
+                // pointer {fn, env}, built at the call site.
+                param_types.push_back(
+                    xphage::fntype::is_c_callback_type(c->extra)
+                        ? opaque_ptr() : xp_type(c->extra));
             }
         }
         FunctionType* ft = FunctionType::get(ret, param_types, false);
@@ -6430,12 +6472,17 @@ LLVMResult compile_ir(const xphage::ir::IRModule& mod,
 bool link_binary(const std::vector<std::string>& objs,
                  const std::string& xprt_lib,
                  const std::string& output_bin,
-                 bool verbose) {
+                 bool verbose,
+                 const std::vector<std::string>& extra_libs) {
     // Build link command: cc objs... xprt.a -lm -lpthread -o bin
     std::string cmd = "cc";
     for (auto& o : objs) cmd += " \"" + o + "\"";
     if (!xprt_lib.empty()) cmd += " \"" + xprt_lib + "\"";
     cmd += " -lm -lpthread";
+    // User FFI libraries (-L/-l on the command line), as the other
+    // backends already forward them; without this an extern "C"
+    // call into a user library linked on every backend but LLVM.
+    for (auto& lib : extra_libs) cmd += " " + lib;
 #if defined(_WIN32)
     // xprt's net primitives are Winsock2-backed on Windows.
     cmd += " -lws2_32";
