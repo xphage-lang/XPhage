@@ -2851,13 +2851,19 @@ private:
                                 // on LLVM), never std::map::at's
                                 // std::out_of_range abort and never a
                                 // silent default.
+                                // Bind the receiver ONCE: splicing `recv`
+                                // twice evaluates it twice, and when it
+                                // is a temporary (rows.get(0).get(k))
+                                // the iterator and the end() came from
+                                // two different temporaries -- dangling
+                                // iterator, wrong value, no error.
                                 if (method == "get")
-                                    return "[&]{ auto _xp_it = " + recv + ".find(" + cargs.str() +
-                                           "); if (_xp_it == " + recv + ".end()) panic(\"Map.get: key not present\");" +
+                                    return "[&]{ auto&& _xp_m = " + recv + "; auto _xp_it = _xp_m.find(" + cargs.str() +
+                                           "); if (_xp_it == _xp_m.end()) panic(\"Map.get: key not present\");" +
                                            " return _xp_it->second; }()";
                                 if (method == "get_or" && n.children.size() == 3)
-                                    return "[&]{ auto _xp_it = " + recv + ".find(" + emit_expr(n.children[1]) +
-                                           "); return _xp_it == " + recv + ".end() ? (" +
+                                    return "[&]{ auto&& _xp_m = " + recv + "; auto _xp_it = _xp_m.find(" + emit_expr(n.children[1]) +
+                                           "); return _xp_it == _xp_m.end() ? (" +
                                            emit_expr(n.children[2]) + ") : _xp_it->second; }()";
                                 // Parenthesized: this string is spliced
                                 // directly into a larger expression by
@@ -3237,6 +3243,12 @@ private:
                                   to == "u8" || to == "u16" || to == "u32" || to == "u64" || to == "usize";
                     if (to_int && from != n.attrs.end() && (from->second == "float" || from->second == "f32"))
                         return "_xp_f2i<" + cpp_type(to) + ">(" + emit_expr(n.children[0]) + ")";
+                    // Raw-pointer casts: static_cast cannot convert
+                    // pointer<->integer or between unrelated pointers.
+                    bool to_ptr = !to.empty() && to[0] == '*';
+                    bool from_ptr = from != n.attrs.end() && !from->second.empty() && from->second[0] == '*';
+                    if (to_ptr || from_ptr)
+                        return "reinterpret_cast<" + cpp_type(to) + ">(" + emit_expr(n.children[0]) + ")";
                 }
                 return "static_cast<" + cpp_type(n.extra) + ">(" + emit_expr(n.children[0]) + ")";
             }
@@ -3582,6 +3594,14 @@ std::string xil_env_cpp_type(const std::string& type_name) {
 
 std::string xil_cpp_type_from_string(const std::string& e) {
     std::string s = fntype::strip_qualifiers(e);
+    // Raw pointer (FFI): *mut T -> T*, *const T -> const T*, recursively
+    // so *mut *mut void is void**. Without this the XIL path spliced the
+    // XPhage spelling into generated C++ and extern pointer signatures
+    // did not compile at all on --backend=xil.
+    if (s.compare(0, 5, "*mut ") == 0)
+        return xil_cpp_type_from_string(s.substr(5)) + "*";
+    if (s.compare(0, 7, "*const ") == 0)
+        return "const " + xil_cpp_type_from_string(s.substr(7)) + "*";
     if (s == "void") return "void";
     if (s.compare(0, 5, "$env:") == 0) return xil_env_cpp_type(s);
     if (fntype::is_fn_type(s)) return xil_fn_cpp_type(s);
@@ -3625,6 +3645,10 @@ std::string xil_cpp_type(IRType t, const std::string& type_name) {
                 return xil_cpp_type(t, type_name.substr(8)) + "&";
             if (type_name.compare(0, 4, "own ") == 0)
                 return xil_cpp_type(t, type_name.substr(4));
+            if (type_name.compare(0, 5, "*mut ") == 0)
+                return xil_cpp_type_from_string(type_name.substr(5)) + "*";
+            if (type_name.compare(0, 7, "*const ") == 0)
+                return "const " + xil_cpp_type_from_string(type_name.substr(7)) + "*";
             if (auto sc = xil_sized_cpp(type_name); !sc.empty()) return sc;
             if (fntype::is_fn_type(type_name)) return xil_fn_cpp_type(type_name);
             // Builtin Vec<T>/Map<K,V>/Set<T> collection: the mangled
@@ -4603,13 +4627,18 @@ private:
             }
             case IROpcode::Load: {
                 // *ptr — capturing `self` snapshots the receiver.
+                // A raw-pointer operand (*mut int) loads its pointee
+                // type instead of the pointer type itself.
                 note_register(ins.dest);
                 if (!ins.operands.empty()) {
                     auto [ct, sn] = infer_operand_type(ins.operands[0]);
                     (void)ct;
-                    if (!sn.empty())
+                    std::string pointee = sn;
+                    if (sn.compare(0, 5, "*mut ") == 0) pointee = sn.substr(5);
+                    else if (sn.compare(0, 7, "*const ") == 0) pointee = sn.substr(7);
+                    if (!pointee.empty())
                         set_reg_type(ins.dest,
-                                     xil_cpp_type_from_string(sn), sn);
+                                     xil_cpp_type_from_string(pointee), pointee);
                 }
                 return;
             }
@@ -4741,6 +4770,10 @@ private:
                     // float -> integer truncates toward zero and saturates (NaN -> 0)
                     if (xil_is_int_name(ins.ty) && xil_is_float_name(ins.from_ty))
                         s << "    " << d() << " = _xp_f2i<" << to << ">(" << ref(ins.operands[0]) << ");\n";
+                    else if ((!ins.ty.empty() && ins.ty[0] == '*') ||
+                             (!ins.from_ty.empty() && ins.from_ty[0] == '*'))
+                        // Raw-pointer cast (see the AST emission).
+                        s << "    " << d() << " = reinterpret_cast<" << to << ">(" << ref(ins.operands[0]) << ");\n";
                     else
                         s << "    " << d() << " = static_cast<" << to << ">(" << ref(ins.operands[0]) << ");\n";
                     return;
@@ -4867,13 +4900,16 @@ private:
                         // (the LLVM runtime panics identically),
                         // never std::map::at's abort, never a
                         // silent default.
+                        // Receiver bound once (see the AST emission:
+                        // a spliced-twice temporary receiver gave a
+                        // dangling iterator and a wrong value).
                         else if (method == "get")
-                            call_expr = "[&]{ auto _xp_it = " + recv + ".find(" + cargs.str() +
-                                        "); if (_xp_it == " + recv + ".end()) panic(\"Map.get: key not present\");" +
+                            call_expr = "[&]{ auto&& _xp_m = " + recv + "; auto _xp_it = _xp_m.find(" + cargs.str() +
+                                        "); if (_xp_it == _xp_m.end()) panic(\"Map.get: key not present\");" +
                                         " return _xp_it->second; }()";
                         else if (method == "get_or")
-                            call_expr = "[&]{ auto _xp_it = " + recv + ".find(" + ref(ins.operands[1]) +
-                                        "); return _xp_it == " + recv + ".end() ? (" +
+                            call_expr = "[&]{ auto&& _xp_m = " + recv + "; auto _xp_it = _xp_m.find(" + ref(ins.operands[1]) +
+                                        "); return _xp_it == _xp_m.end() ? (" +
                                         ref(ins.operands[2]) + ") : _xp_it->second; }()";
                         else if (method == "has")      call_expr = "(" + recv + ".count(" + cargs.str() + ") > 0)";
                         else if (method == "remove")   call_expr = recv + ".erase(" + cargs.str() + ")";
