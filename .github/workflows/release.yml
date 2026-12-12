@@ -84,7 +84,7 @@ jobs:
           echo "--- release notes ---"
           cat CHANGELOG_NOTES.md
       - name: Upload release notes
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-notes
           path: CHANGELOG_NOTES.md
@@ -438,7 +438,7 @@ jobs:
           Get-ChildItem dist
 
       - name: Upload asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xphage-${{ env.VERSION }}-${{ matrix.triple }}
           path: dist/xphage-*
