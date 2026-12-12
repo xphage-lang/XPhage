@@ -14,7 +14,7 @@
 
 **XPhage** is a compiled, statically-typed, multi-paradigm programming language with **backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), XIL's own native codegen (`--backend=xil-native`, x86_64 Linux, no LLVM or C++ compiler for supported programs), and a native **LLVM** backend. The same program produces the same observable behaviour on each; the golden test suite enforces it on every change.
 
-v0.1.1 builds on v0.1.0, the **first real stable release**. It adds closures and function values, the XIL native backend, a real `crypt` module (hashing, AES-256-GCM, RSA, Ed25519/X25519 via OpenSSL), OS-thread concurrency (`task`), a basic graphics binding (`gfx`), stronger memory-safety checking, an expanded standard library (a new RFC 4180 `csv` module plus higher-order collections, string and core helpers), raw-pointer FFI (`*mut T`/`*const T` in `extern "C"` signatures, `&variable` out-parameters and `*p` reads on every backend), and `xphage --explain XPxxxx` diagnostics — with its limitations stated openly below. It ships the verified core of the vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
+v0.1.2 builds on v0.1.1 and v0.1.0, the **first real stable release**. It adds aggregate values and deterministic aggregate freeing on the XIL native backend, an AArch64 native scalar target, readiness-based async IO, Echoes with cooperative cancellation, and stronger borrow/lifetime diagnostics. v0.1.1 added closures and function values, the XIL native backend, a real `crypt` module (hashing, AES-256-GCM, RSA, Ed25519/X25519 via OpenSSL), OS-thread concurrency (`task`), a basic graphics binding (`gfx`), stronger memory-safety checking, an expanded standard library (a new RFC 4180 `csv` module plus higher-order collections, string and core helpers), raw-pointer FFI (`*mut T`/`*const T` in `extern "C"` signatures, `&variable` out-parameters and `*p` reads on every backend), and `xphage --explain XPxxxx` diagnostics — with its limitations stated openly below. It ships the verified core of the vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
 
 > Version numbers before v0.1.0 (the old v3.x images included) were internal stub milestones, never shipped releases. This image replaces them.
 
@@ -25,8 +25,8 @@ This image contains the full compiler — all backends in one binary — plus th
 ## Quick start
 
 ```bash
-docker pull aeoncorex/xphage:0.1.1
-docker run --rm aeoncorex/xphage:0.1.1 --version
+docker pull aeoncorex/xphage:0.1.2
+docker run --rm aeoncorex/xphage:0.1.2 --version
 ```
 
 Write a program:
@@ -41,28 +41,28 @@ pulse main() {
 Compile and run it in the container, with your current directory mounted at `/workspace`:
 
 ```bash
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.1 /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.2 /workspace/main.xp
 ```
 
 Choose a backend — same program, same behaviour:
 
 ```bash
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.1 --backend=transpiler /workspace/main.xp
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.1 --backend=llvm /workspace/main.xp
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.1 --backend=xil /workspace/main.xp
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.1 --backend=xil-native /workspace/main.xp  # amd64 image only
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.2 --backend=transpiler /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.2 --backend=llvm /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.2 --backend=xil /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.2 --backend=xil-native /workspace/main.xp  # amd64 image only
 ```
 
 Build a native binary inside the container:
 
 ```bash
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.1 build /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.2 build /workspace/main.xp
 ```
 
 Or open the REPL:
 
 ```bash
-docker run --rm -it aeoncorex/xphage:0.1.1 repl
+docker run --rm -it aeoncorex/xphage:0.1.2 repl
 ```
 
 The container runs as a non-root user (`xphage`) with `/workspace` as the working directory and mount point for your code.
@@ -123,7 +123,7 @@ Every language forces you to choose. XPhage refuses.
 | AI/ML built-in | Python + C++ bindings | 🔜 `ai` module — declared, roadmap |
 | Reactive state | Redux + MobX + hooks chaos | ✅ `flux` + `emit`/`absorb` — one keyword |
 
-The design goal is a **medium learning curve** with **Rust-level performance and memory safety** as the long-term bar — ownership without the pain, and compiler diagnostics that teach rather than block. v0.1.1 is an honest step on that road, not the destination.
+The design goal is a **medium learning curve** with **Rust-level performance and memory safety** as the long-term bar — ownership without the pain, and compiler diagnostics that teach rather than block. v0.1.2 is an honest step on that road, not the destination.
 
 ---
 
@@ -131,11 +131,11 @@ The design goal is a **medium learning curve** with **Rust-level performance and
 
 | Tag | Architectures | Meaning |
 |-----|---------------|---------|
-| `0.1.1` | `linux/amd64`, `linux/arm64` | The v0.1.1 release, pinned |
+| `0.1.2` | `linux/amd64`, `linux/arm64` | The v0.1.2 release, pinned |
 | `0.1.0` | `linux/amd64`, `linux/arm64` | The v0.1.0 release, pinned |
 | `latest` | `linux/amd64`, `linux/arm64` | The newest stable release |
 
-Pin the version tag in your own Dockerfiles (`aeoncorex/xphage:0.1.1`) so a future release never changes your build underneath you. Every image is smoke-tested before it is pushed: the workflow runs the built image, checks `--version`, and compiles-and-runs a program — nothing is published unless that passes. Images carry provenance and SBOM attestations.
+Pin the version tag in your own Dockerfiles (`aeoncorex/xphage:0.1.2`) so a future release never changes your build underneath you. Every image is smoke-tested before it is pushed: the workflow runs the built image, checks `--version`, and compiles-and-runs a program — nothing is published unless that passes. Images carry provenance and SBOM attestations.
 
 Native archives for five platforms — Linux x86_64/ARM64, macOS arm64 (Intel macOS support was dropped 2026-12-12), and Windows x86_64/ARM64 — are on [GitHub Releases](https://github.com/xphage-lang/XPhage/releases) if you would rather install the compiler directly.
 
@@ -143,11 +143,11 @@ Native archives for five platforms — Linux x86_64/ARM64, macOS arm64 (Intel ma
 
 ## Ecosystem
 
-The compiler in this image is v0.1.1; the ecosystem tools are in their own repositories under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
+The compiler in this image is v0.1.2; the ecosystem tools are in their own repositories under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
 
 | Tool | Description |
 |------|-------------|
-| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler v0.1.1, backends (transpiler / XIL / XIL native / LLVM), standard library — this image |
+| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler v0.1.2, backends (transpiler / XIL / XIL native / LLVM), standard library — this image |
 | [`xpm`](https://github.com/xphage-lang/XPM) | Package manager — written in XPhage |
 | [`Spore`](https://xphage-lang.github.io/Spore) | Package registry — decentralised, git-based index; every entry pinned by commit and SHA-256, maintainer-approved |
 | [`xforge`](https://github.com/xphage-lang/xforge) | Toolchain installer + version manager — written in XPhage |
@@ -159,12 +159,12 @@ The compiler in this image is v0.1.1; the ecosystem tools are in their own repos
 
 XPhage is a stable, workable compiler — not claimed as full production-ready. Stated plainly:
 
-- **Concurrency is OS threads, not async/await.** The `task` module (v0.1.1) spawns real threads running closures, with bounded channels, an atomic int and a closure-guarded mutex; there is no event loop, futures, cancellation or async I/O yet — blocking calls block their task. Closures and function values are in, so callbacks and higher-order helpers work.
+- **Concurrency is OS threads, not async/await.** The `task` module (v0.1.1) spawns real threads running closures, with bounded channels, an atomic int and a closure-guarded mutex; Echoes add cooperative cancellation and `net` adds readiness-based async IO in v0.1.2; there is still no event loop or async/await runtime, and blocking calls block their task. Closures and function values are in, so callbacks and higher-order helpers work.
 - **Graphics is a basic binding.** `gfx` (v0.1.1) is one window with 2D drawing and basic OpenGL triangles over runtime-loaded SDL2/OpenGL, plus Vulkan device enumeration and a compute buffer — no Vulkan swapchain/rendering, text rendering, image loading or audio yet, and not Fusion UI.
 - **`ai` and `solver` are declared-only** roadmap modules, not implementations. `crypt` is real in v0.1.1 (OpenSSL EVP, loaded at runtime; the image ships OpenSSL 3), as is TLS/HTTPS networking (verification on by default). Password hashing (argon2/bcrypt) and BLAKE3 are not in `crypt`.
 - **The XIL native backend is x86_64 Linux only** and supports a subset of the language; unsupported constructs are a hard error naming the construct, never a silent fallback. On the arm64 image use the transpiler, XIL or LLVM backend.
 - **Fusion UI is roadmap** — the `.xui` layer exists in the compiler, the GPU UI framework does not yet.
-- **Ownership is not yet Rust-level** — `own`/`ref`/`mut_ref` with value semantics, bounds panics, and (v0.1.1) use-after-move / double-mutable-borrow / mutate-through-`ref` errors; no lifetime or aliasing proof yet. Diagnostics carry stable codes with `xphage --explain XPxxxx` long-form help.
+- **Ownership is not yet Rust-level** — `own`/`ref`/`mut_ref` with value semantics, bounds panics, and (v0.1.1) use-after-move / double-mutable-borrow / mutate-through-`ref` errors; place-path borrow checks and a dangling-ref return check (XP3005) ship in v0.1.2, but there is no full lifetime or aliasing proof yet. Diagnostics carry stable codes with `xphage --explain XPxxxx` long-form help.
 - **Programs link with the system C++ compiler** — inside this image that is already handled for you; outside it, `g++`/`clang++` is a prerequisite, the same position Rust is in with the system linker.
 
 | Use Case | Status |
