@@ -23,9 +23,9 @@
 
 ## What is XPhage?
 
-**XPhage** is a compiled, statically-typed, multi-paradigm programming language with **three backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), and a native **LLVM** backend. The same program produces the same observable behaviour on all three; the golden test suite (208 / 209 / 208 checks) enforces it on every change.
+**XPhage** is a compiled, statically-typed, multi-paradigm programming language with **three main backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), and a native **LLVM** backend — plus XIL's own native codegen (`--backend=xil-native`, x86_64 Linux, a growing subset). The same program produces the same observable behaviour on the three main backends; the golden test suite (287 / 288 / 287 checks, plus a 31-check xil-native harness) enforces it on every change.
 
-v0.1.0 is the **first real stable release**. The long-term vision reaches from CLI tools to AI inference to cross-platform GPU UI — this release ships the verified core of that vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
+v0.1.0 is the **first real stable release**; v0.1.1 is the upcoming release (in preparation, not yet tagged), adding closures/function values, XIL native codegen, a real `crypt` module, OS-thread concurrency (`task`) and a basic graphics binding (`gfx`) — see the `[Unreleased]` section of [`CHANGELOG.md`](CHANGELOG.md). The long-term vision reaches from CLI tools to AI inference to cross-platform GPU UI — this release ships the verified core of that vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
 
 ```xphage
 // XPhage — one language, three backends that agree
@@ -180,7 +180,7 @@ pulse largest<T>(a: T, b: T) -> T {
 atom shout: str = "  hello  " |> str_trim |> str_upper   // "HELLO"
 ```
 
-> Closures and function values shipped in v0.1.1: `|x: int| x * 2` is a value of type `pulse(int) -> int`, captures are by value, and callbacks / higher-order helpers (`map`/`filter`-style pulses) are ordinary XPhage. Async/await remains on the roadmap.
+> Closures and function values are supported (new in the upcoming v0.1.1): `|x: int| x * 2` is a value of type `pulse(int) -> int`, captures are by value, and callbacks / higher-order helpers (`map`/`filter`-style pulses) are ordinary XPhage. Async/await remains on the roadmap.
 
 ### Types
 
@@ -399,7 +399,7 @@ probe echo_once() {
 
 Also included: UDP datagrams, `dns_resolve`, per-socket timeouts, a full HTTP client (`http_get`, `http_post`, `http_request_full` — methods, headers, bodies, chunked decoding) a blocking HTTP server (`http_server_listen`, `http_server_accept`, `http_respond_json`), and TLS/HTTPS via OpenSSL loaded at runtime (`https_get`, `https_post`, `https_server_accept`; certificate verification on by default, `*_insecure` is explicit opt-in). No WebSocket yet — a roadmap item, removed from the old stub rather than faked.
 
-### crypt — real since v0.1.1; ai — roadmap
+### crypt — real in the upcoming v0.1.1; ai — roadmap
 
 The `crypt` module is implemented: SHA-256/512, HMAC-SHA256, AES-256-GCM, RSA (OAEP/PSS), Ed25519, X25519, secure random, UUID v4/v7 and hex/base64/base32 encoding, written in XPhage over OpenSSL's EVP layer loaded at runtime — never hand-rolled, and a loud panic naming what to install when OpenSSL 3/4 is absent. Password hashing (`argon2`/`bcrypt`) and BLAKE3 are not in OpenSSL's EVP surface and were removed rather than declared. The `ai` module remains a declared signature surface: tensors/LLM inference need a model runtime, and no example here pretends otherwise.
 
@@ -407,7 +407,7 @@ The `crypt` module is implemented: SHA-256/512, HMAC-SHA256, AES-256-GCM, RSA (O
 
 ## Fusion UI — Roadmap
 
-Fusion UI is XPhage's planned native cross-platform GPU rendering framework — the centrepiece of the roadmap. **The `.xui` layer is real in the compiler today** (layer classification, validation, `split`, sibling discovery); the GPU framework behind it is future work, and no `fusion` program compiles yet. The API below is the **target design**, shown as illustration — not runnable v0.1.0 code.
+Fusion UI is XPhage's planned native cross-platform GPU rendering framework — the centrepiece of the roadmap. **The `.xui` layer is real in the compiler today** (layer classification, validation, `split`, sibling discovery); the GPU framework behind it is future work, and no `fusion` program compiles yet. The API below is the **target design**, shown as illustration — not runnable code today.
 
 **Same `.xui` file → identical pixels everywhere** is the goal:
 
@@ -425,7 +425,7 @@ Same source →  Android  (Vulkan 1.2)
 **No Jetpack Compose. No SwiftUI. No HTML. No JVM. Own GPU engine.**
 
 ```xphage
-// screen.xui — TARGET API (roadmap, not runnable in v0.1.0)
+// screen.xui — TARGET API (roadmap, not runnable today)
 
 flux count:    int = 0
 flux username: str = "Guest"
@@ -575,6 +575,8 @@ curl -sSf https://raw.githubusercontent.com/xphage-lang/XPhage/main/scripts/inst
 irm https://raw.githubusercontent.com/xphage-lang/XPhage/main/scripts/install.ps1 | iex
 ```
 
+Release archives cover five platforms — Linux x86_64/ARM64, macOS arm64 (Intel macOS support was dropped 2026-12-12; build from source there), and Windows x86_64/ARM64.
+
 **Prerequisite:** compiling programs needs a system C++ compiler for the final link (`g++`/`clang++` on Linux/macOS, MinGW-w64 `g++` on Windows) — the same position Rust is in with the system linker. See "the linker reality" in [`RELEASING.md`](RELEASING.md).
 
 Toolchains are managed by **xforge** ([xphage-lang/xforge](https://github.com/xphage-lang/xforge), also written in XPhage):
@@ -651,7 +653,7 @@ xphage --libs                 # list standard library modules
 xphage --version
 ```
 
-Cross-compilation targets (`--target android/ios/web`), LTO/PGO, and DWARF debug flags are roadmap items — they are not in the v0.1.1 driver and are not claimed here. The driver does carry `--backend=xil-native` (XIL IR → x86_64 ELF, no LLVM/C++; x86_64 Linux only, hard error on unsupported constructs) and `xphage --explain XPxxxx` for long-form diagnostics.
+Cross-compilation targets (`--target android/ios/web`), LTO/PGO, and DWARF debug flags are roadmap items — they are not in the current driver and are not claimed here. The driver does carry `--backend=xil-native` (XIL IR → x86_64 ELF, no LLVM/C++; x86_64 Linux only, hard error on unsupported constructs) and `xphage --explain XPxxxx` for long-form diagnostics.
 
 ---
 
@@ -663,11 +665,11 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 |-------|----------|--------|
 | **Core language** | Lexer, parser, AST, `forge`/`nexus`/`impl`, `probe`/`diverge`, f-strings, pipeline `\|>`, `flux` + `emit`/`absorb`, tri-modular files + `.xp` + `split` | ✅ Shipped in v0.1.0 |
 | **Type system** | **Full generics** — `pulse largest<T>`, generic forges/enums, trait bounds, typed `Vec<T>`/`Map<K,V>`/`Set<T>`, composite collection storage, `Option`/`Result`, `own`/`ref`/`mut_ref`, `?` propagation | ✅ Shipped in v0.1.0 |
-| **Backends** | C++17 transpiler, XIL (IR → C++), **LLVM native backend** — identical observable semantics, golden-suite enforced; **XIL native** (IR → x86_64 ELF) added in v0.1.1 | ✅ Shipped in v0.1.0 / v0.1.1 |
-| **Standard library** | `core`, `string`, `math`, `io`, `os`, `collections`, `json`, `net`, `crypt` (v0.1.1), `task` (since v0.1.1) — written in XPhage, zero declared-only (`ai`/`solver` remain declared-only) | ✅ Shipped in v0.1.0 / v0.1.1+ |
+| **Backends** | C++17 transpiler, XIL (IR → C++), **LLVM native backend** — identical observable semantics, golden-suite enforced; **XIL native** (IR → x86_64 ELF, x86_64 Linux subset) new in the upcoming v0.1.1 | ✅ Shipped in v0.1.0; XIL native in upcoming v0.1.1 |
+| **Standard library** | `core`, `string`, `math`, `io`, `os`, `collections`, `json`, `net`, plus `crypt`, `task` and `gfx` in the upcoming v0.1.1 — written in XPhage, zero declared-only (`ai`/`solver` remain declared-only) | ✅ Shipped in v0.1.0; `crypt`/`task`/`gfx` in upcoming v0.1.1 |
 | **Ecosystem** | XPM (package manager), Spore (registry index + validator + site), xforge (toolchain manager) — all written in XPhage | ✅ Shipped in v0.1.0 |
 | **Distribution** | Multiplatform GitHub Releases, checksum-verified installer, per-platform runtime binary | ✅ Shipped in v0.1.0 |
-| **Language completeness** | Closures/function values and `crypt` shipped in v0.1.1; OS-thread concurrency (`task` module) since; async/await runtime, signals, `ai` (model runtime), async networking remain | 🔜 Roadmap (partial) |
+| **Language completeness** | Closures/function values, `crypt`, OS-thread concurrency (`task`) and basic graphics (`gfx`, incl. Vulkan enumeration/compute — no swapchain yet) land in the upcoming v0.1.1; async/await runtime, signals, `ai` (model runtime), async networking remain | 🔜 Roadmap (partial) |
 | **Fusion UI** | GPU backends — Vulkan (Android/Linux), Metal (iOS/macOS), WebGPU (Web), OpenGL fallback; the `.xui` layer already exists in the compiler | 🔜 Roadmap |
 | **NPU/GPU Compute** | `accelerate` keyword, SIMD auto-vectorization, GPU kernels | 🔜 Roadmap |
 | **Bare Metal** | no-std, OS kernel mode, interrupt handlers, hardware registers, page tables | 🔜 Roadmap |
@@ -690,11 +692,11 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 
 ## Ecosystem
 
-The compiler is at v0.1.1; every tool is in its own repository under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
+The compiler's upcoming release is v0.1.1 (v0.1.0 is the latest tagged release); every tool is in its own repository under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
 
 | Tool | Description | Status |
 |------|-------------|--------|
-| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler, backends (transpiler / XIL / XIL native / LLVM), standard library | ✅ v0.1.1 |
+| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler, backends (transpiler / XIL / XIL native / LLVM), standard library | ✅ v0.1.0 released; v0.1.1 upcoming |
 | [`xpm`](https://github.com/xphage-lang/XPM) | Package manager — written in XPhage | ✅ v0.1.0 |
 | [`Spore`](https://github.com/xphage-lang/Spore) | Registry index + validator + discovery site ([xphage-lang.github.io/Spore](https://xphage-lang.github.io/Spore)) | ✅ v0.1.0 |
 | [`xforge`](https://github.com/xphage-lang/xforge) | Toolchain installer + version manager — written in XPhage | ✅ v0.1.0 |
@@ -733,7 +735,9 @@ xphage-lang/              ← GitHub organization
 │   │   ├── collections/collections.xh
 │   │   ├── json/json.xh
 │   │   ├── net/net.xh
-│   │   ├── crypt/crypt.xh             ← real since v0.1.1 (OpenSSL EVP)
+│   │   ├── crypt/crypt.xh             ← real in upcoming v0.1.1 (OpenSSL EVP)
+│   │   ├── task/task.xh               ← OS-thread tasks (upcoming v0.1.1)
+│   │   ├── gfx/gfx.xh                 ← SDL2/OpenGL + Vulkan binding (upcoming v0.1.1)
 │   │   ├── ai/ai.xh                   ← declared only (roadmap)
 │   │   └── solver/solver.xh           ← declared only (roadmap)
 │   ├── xprt/                          ← C runtime (libxprt.a, built per platform)
@@ -808,7 +812,7 @@ make check BACKEND=xil
 **Areas that need help:**
 - Fusion UI GPU backends (Vulkan / Metal / WebGPU)
 - The async/await runtime (OS-thread concurrency via `task` has landed)
-- `crypt` (OpenSSL) and `ai` (model runtime) implementations
+- `ai` (model runtime) implementation; graphics real-device testing (see [`CONTRIBUTING.md`](CONTRIBUTING.md))
 - Language Server Protocol implementation
 - Standard library expansion
 - Documentation and examples
