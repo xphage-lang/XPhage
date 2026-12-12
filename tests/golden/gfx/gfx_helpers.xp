@@ -1,0 +1,23 @@
+~link "gfx"
+
+pulse main() -> int {
+    beam gfx_color(255, 128, 0, 255)
+    beam gfx_color(999, -5, 0, 255)
+    atom c = gfx_color(10, 20, 30, 40)
+    beam gfx_color_r(c)
+    beam gfx_color_g(c)
+    beam gfx_color_b(c)
+    beam gfx_color_a(c)
+    beam gfx_red
+    beam gfx_white
+    // perspective projection helpers (pure math)
+    beam gfx_project_x(1.0, 0.0, 160.0, 100.0, 4.0)
+    beam gfx_project_y(1.0, 0.0, 120.0, 100.0, 4.0)
+    beam gfx_project_x(1.0, 4.0, 160.0, 100.0, 4.0)
+    // safe with no window open, SDL present or not
+    beam gfx_poll()
+    beam gfx_read_pixel(0, 0)
+    gfx_close()
+    beam "helpers-ok"
+    return 0
+}
