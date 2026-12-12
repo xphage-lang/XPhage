@@ -866,6 +866,7 @@ false
 -1
 helpers-ok"
 check_eq "gfx headless draw: exact pixels when SDL2 present, honest absent path otherwise" "$(run "$DIR/gfx/gfx_draw.xp" | sed -E 's/^(drawn-ok|absent)$/gfx-path-ok/')" "gfx-path-ok"
+check_eq "gfx Vulkan: enumeration+compute exact when a driver exists, honest absent path otherwise" "$(run "$DIR/gfx/gfx_vulkan.xp" | sed -E 's/^(vk-ok|vk-absent)$/vk-path-ok/')" "vk-path-ok"
 
 echo "══════════════════════════════════════════════"
 printf "  ${G}PASS${X}: %-3d   ${R}FAIL${X}: %-3d   Total: %d\n" "$PASS" "$FAIL" "$((PASS+FAIL))"
