@@ -23,9 +23,12 @@
 // (invalid_input for a bad port or byte count, other for the rest).
 //
 // Model and contracts
-//   * BLOCKING sockets only. There are no threads, no async, no
-//     callbacks in the language yet, so every call blocks the whole
-//     program until it completes, fails, or times out. A single
+//   * BLOCKING sockets only. There is no async I/O or callbacks:
+//     every call blocks the calling task until it completes, fails,
+//     or times out. Concurrency is OS threads (~link "task"):
+//     spawn one task per connection and each blocking call blocks
+//     only its own task. Give each task its own socket; sharing
+//     one socket between tasks interleaves unspecifiedly. A single
 //     program can still be both ends of a connection: a listening
 //     socket's backlog completes a connect() before accept() is
 //     called, so listen -> connect -> accept works in one process
@@ -82,8 +85,9 @@
 //     decoded, Content-Length is honoured. http_header does
 //     case-insensitive header lookup on a response/request.
 //   * HTTP server: http_server_listen + http_server_accept
-//     (blocking, ONE connection at a time -- no threads/async
-//     yet) yields an HttpExchange {stream, request}; answer with
+//     (blocking; serve connections concurrently by spawning a
+//     task per accepted exchange, ~link "task") yields an
+//     HttpExchange {stream, request}; answer with
 //     http_respond / http_respond_text / http_respond_json, then
 //     tcp_close the stream. Malformed requests get a 400 and an
 //     Err; the server stays usable. http_query_param and
