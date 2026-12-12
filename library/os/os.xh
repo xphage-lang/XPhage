@@ -37,9 +37,10 @@
 //
 // Not here, and why (all were declared-only before; none is declared
 // now):
-//   * Threads (thread_*), Mutex, atomic_* -- REMOVED. They need
-//     first-class function values (spawn takes a callable) and a
-//     thread runtime; the language has neither yet.
+//   * Threads (thread_*), Mutex, atomic_* -- not here: they live
+//     in the `task` module (~link "task": task_spawn/task_join,
+//     channels, task_atomic, task_mutex), built on the closures
+//     that landed in v0.1.1.
 //   * signal_* and the SIG_* constants -- REMOVED. Handlers are
 //     function values; see above.
 //   * term_* and the COLOR_* constants -- REMOVED. Terminal control
