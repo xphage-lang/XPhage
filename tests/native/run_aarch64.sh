@@ -214,7 +214,7 @@ if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
             sed 's/^/      /' "$WORK/build.log"
             FAIL=$((FAIL+1)); continue
         fi
-        native_out="$("$WORK/${name}_exe" 2>/dev/null)"; native_exit=$?
+        native_out="$("$WORK/${name}_exe" 2>"$WORK/native.err")"; native_exit=$?
         if [ -f "$DIR/cases/$name.expected" ]; then
             exp_out="$(cat "$DIR/cases/$name.expected")"; exp_exit=0
             [ -f "$DIR/cases/$name.exit" ] && exp_exit="$(cat "$DIR/cases/$name.exit")"
@@ -235,6 +235,7 @@ if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
             echo "  FAIL $name (executed output/exit mismatch)"
             echo "      expected (exit $exp_exit): $exp_out"
             echo "      got      (exit $native_exit): $native_out"
+            sed 's/^/      stderr: /' "$WORK/native.err"
             FAIL=$((FAIL+1))
         fi
     done

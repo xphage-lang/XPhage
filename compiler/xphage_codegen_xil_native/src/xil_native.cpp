@@ -4990,9 +4990,13 @@ struct FnGenArm {
                 arg_types.push_back(vt_int(64));
             } else if (extern_str_wrap && pt.kind == Kind::Str) {
                 if (!load_operand(ins.operands[i], pt)) return false;
-                stage_x0(0);
-                if (!call_staged("xprt_str_cstr", {vt_simple(Kind::Str)}))
-                    return false;
+                // x0 already holds the XpStr*: call directly.
+                // Staging it in arg_temp(0) first (the previous
+                // shape) overwrote the already-staged first
+                // argument, so an extern with two str parameters
+                // (xprt_crypt_hash) received the second handle
+                // where the first const char* belonged.
+                call_sym("xprt_str_cstr"); // x0 = const char*
                 stage_x0((int)i);
                 arg_types.push_back(vt_int(64));
             } else {
