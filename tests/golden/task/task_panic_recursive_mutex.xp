@@ -1,0 +1,9 @@
+~link "task"
+pulse main() -> int {
+    atom m = task_mutex()
+    beam "before"
+    beam task_with_lock(m, || -> int {
+        return task_with_lock(m, || -> int { return 1 })
+    })
+    return 0
+}
