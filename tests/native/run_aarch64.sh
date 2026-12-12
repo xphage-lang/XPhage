@@ -81,6 +81,115 @@ else
     echo "  note ld.lld link skipped: ld.lld not on PATH"
 fi
 
+# Encoding regressions (no objdump needed: parse .text words,
+# .symtab and .rela.text directly). Each group pins a bug that
+# only AArch64 execution exposed in CI, so a non-ARM64 host
+# catches it too:
+#  prologue: slot zeroing must not clobber x0 (first int/str
+#    argument, or main's argc) before it is stored — no
+#    `mov x0, #0` ahead of the first call, zeroing via xzr.
+#  float: fadd/fsub/fmul/fdiv/fcmp must read d1 as Rm, not d3
+#    (encoding bases once had bit 17 set: Rm=d3, uninitialised).
+#  bitwise-not: `beam ~5` is an int beam, not bool (no and#1,
+#    no xprt_beam_bool relocation, mvn present).
+#  cast-clamp: float->narrow-int casts saturate to the target
+#    width via csel clamps, not to 64 bits then wrap.
+for group in prologue float bitwise-not cast-clamp; do
+    if python3 - "$WORK" "$group" $CASES <<'PYEOF'
+import struct, sys
+work, group, cases = sys.argv[1], sys.argv[2], sys.argv[3:]
+
+def load(name):
+    data = open(f"{work}/{name}.o", "rb").read()
+    shoff = struct.unpack("<Q", data[0x28:0x30])[0]
+    shentsize, shnum, shstrndx = struct.unpack("<HHH", data[0x3A:0x40])
+    secs = []
+    for i in range(shnum):
+        o = shoff + i * shentsize
+        nm, typ = struct.unpack("<II", data[o:o+8])
+        off, size = struct.unpack("<QQ", data[o+24:o+40])
+        link = struct.unpack("<I", data[o+40:o+44])[0]
+        secs.append((nm, typ, off, size, link))
+    shstr = secs[shstrndx]
+    def secname(s):
+        start = shstr[2] + s[0]
+        return data[start:data.index(b"\0", start)].decode()
+    by_name = {secname(s): s for s in secs}
+    text = by_name[".text"]
+    words = list(struct.unpack(f"<{text[3]//4}I",
+                               data[text[2]:text[2]+text[3]]))
+    syms, reloc_syms = {}, set()
+    if ".symtab" in by_name:
+        st = by_name[".symtab"]; strtab = secs[st[4]]
+        names = []
+        for i in range(st[3] // 24):
+            o = st[2] + i * 24
+            nm = struct.unpack("<I", data[o:o+4])[0]
+            value, size = struct.unpack("<QQ", data[o+8:o+24])
+            s = data[strtab[2]+nm:data.index(b"\0", strtab[2]+nm)].decode() \
+                if nm else ""
+            names.append(s)
+            if s: syms[s] = (value, size)
+        if ".rela.text" in by_name:
+            rt = by_name[".rela.text"]
+            for i in range(rt[3] // 24):
+                info = struct.unpack("<Q", data[rt[2]+i*24+8:rt[2]+i*24+16])[0]
+                reloc_syms.add(names[info >> 32])
+    return words, syms, reloc_syms
+
+def fn_words(words, syms, sym):
+    value, size = syms[sym]
+    return words[value//4:(value+size)//4]
+
+if group == "prologue":
+    for case, sym in [("12_inference", "xp_twice"),
+                      ("21_char_methods", "xp_char__is_upper"),
+                      ("11_toplevel", "main")]:
+        words, syms, _ = load(case)
+        pro = []
+        for w in fn_words(words, syms, sym):
+            if w >> 26 == 0x25: break  # bl
+            pro.append(w)
+        assert 0xD2800000 not in pro, \
+            f"{case}/{sym}: mov x0,#0 in prologue clobbers first arg/argc"
+        assert any((w & ~0x1FF000) == 0xF80003BF or w == 0xF900021F
+                   for w in pro), \
+            f"{case}/{sym}: slots not zeroed via xzr"
+elif group == "float":
+    words, _, _ = load("04_float_bool_char")
+    for w, mnem in [(0x1E612800, "fadd d0,d0,d1"),
+                    (0x1E613800, "fsub d0,d0,d1"),
+                    (0x1E610800, "fmul d0,d0,d1"),
+                    (0x1E611800, "fdiv d0,d0,d1"),
+                    (0x1E612000, "fcmp d0,d1")]:
+        assert w in words, f"04_float_bool_char: missing {mnem} ({w:#x})"
+    bad = {0x1E632800, 0x1E633800, 0x1E630800, 0x1E631800, 0x1E632000}
+    for case in cases:
+        words, _, _ = load(case)
+        hit = bad.intersection(words)
+        assert not hit, f"{case}: float op reads d3 ({[hex(h) for h in hit]})"
+elif group == "bitwise-not":
+    words, _, reloc_syms = load("01_arith")
+    assert 0xAA2003E0 in words, "01_arith: missing mvn x0,x0 for ~5"
+    assert 0x92400000 not in words, "01_arith: and x0,x0,#1 (~5 as bool?)"
+    assert "xprt_beam_bool" not in reloc_syms, \
+        "01_arith: beams a bool (~5 inferred bool?)"
+elif group == "cast-clamp":
+    words, _, _ = load("05_sized_cast")
+    for w, what in [(0x9A80C120, "csel gt (i32 max clamp)"),
+                    (0x9A80B120, "csel lt (i32 min clamp)"),
+                    (0x9A808120, "csel hi (u8 max clamp)")]:
+        assert w in words, f"05_sized_cast: missing {what} ({w:#x})"
+PYEOF
+    then
+        echo "  ok   encoding regression: $group"
+        PASS=$((PASS+1))
+    else
+        echo "  FAIL encoding regression: $group"
+        FAIL=$((FAIL+1))
+    fi
+done
+
 # Execution leg: only on a real AArch64 host (the Linux ARM64 CI
 # runner). Each scalar case is built to a native executable
 # (host cc + host libxprt.a) and run; stdout and exit code must

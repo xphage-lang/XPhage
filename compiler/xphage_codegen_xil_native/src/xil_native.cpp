@@ -3254,8 +3254,15 @@ struct FnGenArm {
             }
             case IROpcode::Eq: case IROpcode::Ne: case IROpcode::Lt:
             case IROpcode::Le: case IROpcode::Gt: case IROpcode::Ge:
-            case IROpcode::And: case IROpcode::Or: case IROpcode::Not:
+            case IROpcode::And: case IROpcode::Or:
                 note_type(ins.dest, vt_simple(Kind::Bool));
+                break;
+            case IROpcode::Not:
+                // ~x is bitwise (operand type), !x is bool —
+                // inferring bool for ~x made `beam ~5` beam_bool.
+                note_type(ins.dest, ins.extra == "bitwise"
+                    ? operand_type(ins.operands.empty() ? "" : ins.operands[0])
+                    : vt_simple(Kind::Bool));
                 break;
             case IROpcode::Call: case IROpcode::TailCall: {
                 const std::string& callee = ins.extra;
@@ -3354,10 +3361,31 @@ struct FnGenArm {
             return unsup("conversion to float");
         }
         if (have.kind == Kind::Float) {
-            // fcvtz{s,u} saturates and maps NaN to 0 (the x86_64
-            // path needs explicit sequences for the same result).
+            // fcvtz{s,u} saturates to 64 bits and maps NaN to 0
+            // (the x86_64 path needs explicit sequences for the
+            // same result). For a narrower int target the
+            // saturation must be to the target width, not 64:
+            // clamp before extending, or cast(1.0e30, i32)
+            // saturates to INT64_MAX and sxtw wraps it to -1.
             bool uns = want.kind == Kind::Int && want.uns;
             w(uns ? 0x9E790000u : 0x9E780000u); // fcvtzu/fcvtzs x0, d0
+            if (want.kind == Kind::Int && want.width < 64) {
+                auto csel_x0_x9 = [&](int cond) {
+                    w(0x9A800120u | (cond << 12)); // csel x0, x9, x0, cond
+                };
+                if (want.uns) {
+                    mov_imm64(9, (1ULL << want.width) - 1);
+                    cmp_r(0, 9);
+                    csel_x0_x9(8); // hi: above max -> max
+                } else {
+                    mov_imm64(9, (1ULL << (want.width - 1)) - 1);
+                    cmp_r(0, 9);
+                    csel_x0_x9(12); // gt: above max -> max
+                    mov_imm64(9, (uint64_t)(-(1LL << (want.width - 1))));
+                    cmp_r(0, 9);
+                    csel_x0_x9(11); // lt: below min -> min
+                }
+            }
             if (want.kind == Kind::Int) extend_x0(want.width, want.uns);
             if (want.kind == Kind::Bool) w(0x92400000u); // and x0, x0, #1
             return true;
@@ -3523,9 +3551,11 @@ struct FnGenArm {
         w(0xA9BF7BFDu);            // stp x29, x30, [sp, #-16]!
         w(0x910003FDu);            // mov x29, sp
         if (frame_size > 16) add_imm(31, 31, -(frame_size - 16));
-        // zero all slots
-        mov_imm64(0, 0);
-        for (auto& [n, off] : slot) store_slot(off, 0);
+        // Zero all slots via xzr: x0 still holds the first
+        // integer/str argument (or main's argc), which is only
+        // stored into its slot below — zeroing through x0 here
+        // silently replaced that argument with 0/NULL.
+        for (auto& [n, off] : slot) store_slot(off, 31);
         if (fn.name == "main") {
             // main(argc, argv): x0/x1 staged for xprt_args_init
             store_slot(arg_temp(0), 0);
@@ -3833,10 +3863,13 @@ struct FnGenArm {
             if (!load_operand(ins.operands[1], ft)) return false;
             w(0x1E604001u);              // fmov d1, d0 (rhs)
             load_slot_d(0, arg_temp(0)); // d0 = lhs
-            uint32_t base = ins.op == IROpcode::Add ? 0x1E622800u
-                          : ins.op == IROpcode::Sub ? 0x1E623800u
-                          : ins.op == IROpcode::Mul ? 0x1E620800u
-                                                    : 0x1E621800u;
+            // FP two-source bases have Rm=0; the (1 << 16)
+            // below selects d1. (Bases with bit 17 set made
+            // Rm=d3, so float ops read an uninitialised reg.)
+            uint32_t base = ins.op == IROpcode::Add ? 0x1E602800u
+                          : ins.op == IROpcode::Sub ? 0x1E603800u
+                          : ins.op == IROpcode::Mul ? 0x1E600800u
+                                                    : 0x1E601800u;
             w(base | (1 << 16) | (0 << 5) | 0); // fop d0, d0, d1
             if (ft.f32) { w(0x1E624000u); w(0x1E22C000u); }
             return store_dest(ins.dest, ft);
@@ -3946,7 +3979,7 @@ struct FnGenArm {
             if (!load_operand(ins.operands[1], ft)) return false;
             w(0x1E604001u);              // fmov d1, d0
             load_slot_d(0, arg_temp(0));
-            w(0x1E622000u | (1 << 16));  // fcmp d0, d1
+            w(0x1E602000u | (1 << 16));  // fcmp d0, d1
             // fcmp: NaN sets N=0,Z=0,C=1,V=1. Ordered conds:
             // eq: Z=1; ne: Z=0 (true for NaN, matching x86_64);
             // lt: N=1 (mi, false for NaN); le: ls (C=0 or Z=1);

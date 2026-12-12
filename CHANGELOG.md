@@ -88,11 +88,13 @@ of the release notes, not an afterthought.
   control flow, calls, globals and `beam`, as real ELF64
   relocatables (EM_AARCH64, AAPCS64 calling convention,
   R_AARCH64 relocations) — verified by object/disassembly/
-  link checks (`make check-aarch64`, 18 checks). Aggregates,
+  link and encoding-regression checks (`make check-aarch64`,
+  22 checks) and by executing the scalar cases under
+  qemu-aarch64 against the transpiler oracle (the same cases
+  also run natively in the Linux ARM64 CI job). Aggregates,
   closures and enum probe are hard errors naming the subset,
-  variadic C functions are not supported on this target yet,
-  and execution is not yet verified (it needs an ARM64 host
-  or qemu with an AArch64 `libxprt.a`; linking uses
+  variadic C functions are not supported on this target yet
+  (linking uses
   `$XPHAGE_CROSS_CC`/`$XPHAGE_CROSS_XPRT` or an
   `aarch64-linux-gnu-*` driver, and `--emit=obj` takes the
   object alone). x86_64 remains the full native backend.
