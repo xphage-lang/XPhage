@@ -42,7 +42,7 @@ permissions:
   contents: write
 
 jobs:
-  # Fails the whole run early (before six platform builds) if
+  # Fails the whole run early (before five platform builds) if
   # CHANGELOG.md's [Unreleased] section is empty — an empty
   # release is almost always a forgotten changelog entry, not
   # something to publish — or if the tag does not match the
@@ -125,22 +125,9 @@ jobs:
           # 2026-11-02 (jobs on it fail to start), macos-latest
           # is a moving target (now macos-26), and
           # -large/-xlarge labels are paid larger runners.
-          # macos-15 (arm64) and macos-15-intel (x86_64) are
-          # the safe free standard runners.
-          #
-          # x86_64 macOS builds NATIVELY on macos-15-intel
-          # (available until ~Aug 2027; after that GitHub has
-          # no Intel runners at any tier). It is transpiler+XIL
-          # only: Homebrew publishes NO Intel macOS bottles for
-          # llvm@18 (checked 2026-12-10 via formulae.brew.sh:
-          # arm64_* + Linux bottles only; same for llvm@22 and
-          # llvm 23.1.7), so brew would build LLVM from source
-          # for hours, and Apple Clang cannot substitute (no
-          # llvm-config/headers/libs for embedding). Recorded
-          # honestly in BUILD-INFO and the release notes.
-          - os: macos-15-intel
-            triple: x86_64-apple-darwin
-            llvm: none
+          # macOS is arm64-only: macOS x86_64 (Intel) support was
+          # dropped 2026-12-12 by user decision (five release
+          # archives from the next release).
           - os: macos-15
             triple: aarch64-apple-darwin
             llvm: brew
@@ -249,10 +236,6 @@ jobs:
             mingw-w64-clang-aarch64-cmake
             mingw-w64-clang-aarch64-ninja
             mingw-w64-clang-aarch64-openssl
-
-      - name: Install build tools (macOS x86_64, no LLVM)
-        if: matrix.llvm == 'none'
-        run: brew install cmake ninja openssl@3
 
       # ── Build (LLVM when available; honest fallback) ───────
       - name: Build
