@@ -4,9 +4,16 @@
 #
 #   linux-llvm   Makefile build with LLVM 18 (apt llvm-18-dev,
 #                LLVM_ROOT=/usr), full golden suite on all
-#                three backends, sequentially.
+#                three backends, sequentially, plus the
+#                xil-native harness (tests/native/).
 #   linux-std    transpiler-only Makefile build (no LLVM),
-#                golden suite on transpiler + XIL.
+#                golden suite on transpiler + XIL, plus the
+#                xil-native harness.
+#   xil-native is x86_64 ELF64 (Linux) only today, so its
+#   harness runs in the two Linux x86_64 jobs above and
+#   nowhere else: ARM64/macOS/Windows jobs do not fake it
+#   (the backend hard-errors there by design; ARM64 native
+#   codegen is future work).
 #   linux-arm64  native ARM64 build on ubuntu-24.04-arm
 #                (Googlebook / ARM Linux), LLVM 18 via apt
 #                when available, golden suite per backend.
@@ -83,6 +90,12 @@ jobs:
         run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=xil
       - name: Golden suite (LLVM)
         run: XPHAGE="$PWD/build/llvm/xphage" bash tests/golden/run_golden.sh --backend=llvm
+      # xil-native harness: x86_64 ELF64 only, which this job is.
+      # Needs build/std/xphage + xprt/libxprt.a (both built above);
+      # the harness compares native output against the transpiler
+      # oracle and checks unsupported constructs hard-error.
+      - name: XIL native harness (tests/native)
+        run: XPHAGE="$PWD/build/std/xphage" XPHAGE_HOME="$PWD" bash tests/native/run_native.sh
 
   linux-std:
     name: Linux (transpiler-only, no LLVM)
@@ -102,6 +115,12 @@ jobs:
         run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=transpiler
       - name: Golden suite (XIL)
         run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=xil
+      # xil-native harness: x86_64 ELF64 only, which this job is.
+      # Needs build/std/xphage + xprt/libxprt.a (both built above);
+      # the harness compares native output against the transpiler
+      # oracle and checks unsupported constructs hard-error.
+      - name: XIL native harness (tests/native)
+        run: XPHAGE="$PWD/build/std/xphage" XPHAGE_HOME="$PWD" bash tests/native/run_native.sh
 
   linux-arm64:
     name: Linux ARM64 (LLVM 18 if available, golden)
@@ -167,6 +186,8 @@ jobs:
       - name: Golden suite (LLVM)
         if: steps.llvm.outputs.available == 'true'
         run: XPHAGE="$PWD/build/llvm/xphage" bash tests/golden/run_golden.sh --backend=llvm
+      - name: XIL native harness (skipped here, by design)
+        run: echo "xil-native is x86_64 ELF64 only; its harness runs in the Linux x86_64 jobs, not on ARM64 (no faked pass)"
 
   macos:
     name: macOS arm64 (LLVM 18, smoke)
