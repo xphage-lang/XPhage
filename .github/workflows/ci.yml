@@ -20,16 +20,14 @@
 #   macos        CMake build with Homebrew LLVM 18 on macos-15
 #                (arm64), smoke test per backend (same approach
 #                as release.yml; golden harness is on Linux).
-#   macos-intel  native x86_64 build on macos-15-intel,
-#                transpiler+XIL only (Homebrew ships no Intel
-#                macOS bottles for llvm@18 — see job comment).
+#   (macOS x86_64 (Intel) support was dropped 2026-12-12 by
+#   user decision; macOS is arm64-only.)
 #
 # Runner labels are pinned explicitly, never -latest: GitHub
 # retired the macos-14 image on 2026-11-02 (jobs on it fail to
 # start), macos-latest is a moving target (now macos-26), and
 # -large/-xlarge labels are paid larger runners. macos-15
-# (arm64) and macos-15-intel (x86_64, available until ~Aug
-# 2027) are the safe free standard runners. Same rule for the
+# (arm64) is the safe free standard runner. Same rule for the
 # other OSes (learned 2026-12-10, first real CI run):
 # windows-latest now resolves to windows-2025-vs2026, a moving
 # target; windows-2022 is the pinned free standard runner.
@@ -42,6 +40,11 @@
 #                CLANGARM64 (clang + libc++, aarch64).
 #   docker       builds the Dockerfile and smoke-tests the
 #                image (the only place Docker is exercised).
+#   android      cross-compile check only: xprt runtime +
+#                hello program built for aarch64-linux-android
+#                with the runner's Android NDK clang. No
+#                emulator/device execution, and the compiler
+#                itself is not built for Android.
 #
 # Releases are separate: .github/workflows/release.yml.
 # ============================================================
@@ -72,7 +75,7 @@ jobs:
       - name: Install LLVM 18 + toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18-dev g++ make openssl
+          sudo apt-get install -y llvm-18-dev g++ make openssl libvulkan1 mesa-vulkan-drivers
       # apt llvm-18-dev lays out as /usr/include/llvm-18 +
       # /usr/lib/llvm-18, i.e. LLVM_ROOT=/usr (also the
       # Makefile's auto-detected default).
@@ -96,6 +99,15 @@ jobs:
       # oracle and checks unsupported constructs hard-error.
       - name: XIL native harness (tests/native)
         run: XPHAGE="$PWD/build/std/xphage" XPHAGE_HOME="$PWD" bash tests/native/run_native.sh
+      # Vulkan compute on lavapipe (mesa-vulkan-drivers, CPU
+      # software Vulkan): the golden gfx_vulkan check accepts the
+      # honest absent path, so this step asserts the real
+      # enumeration+compute path actually ran here.
+      - name: Vulkan compute (lavapipe software Vulkan)
+        run: |
+          out=$(XPHAGE_HOME="$PWD" ./build/std/xphage tests/golden/gfx/gfx_vulkan.xp)
+          echo "gfx_vulkan: $out"
+          test "$out" = "vk-ok"
 
   linux-std:
     name: Linux (transpiler-only, no LLVM)
@@ -216,38 +228,6 @@ jobs:
             "$GITHUB_WORKSPACE/build/xphage" --backend=$be hello.xp
           done
 
-  macos-intel:
-    name: macOS x86_64 (transpiler+XIL, smoke)
-    # Native Intel runner (free standard label, available until
-    # ~Aug 2027; after that GitHub has no Intel runners at any
-    # tier). No LLVM here: Homebrew publishes NO Intel macOS
-    # bottles for llvm@18 (checked 2026-12-10 via
-    # formulae.brew.sh: bottles are arm64_* + Linux only; same
-    # for llvm@22 and llvm 23.1.7), so `brew install llvm@18`
-    # would build LLVM from source for hours. Apple Clang is
-    # not a substitute (no llvm-config/headers/libs for
-    # embedding — see RELEASING.md). So this job verifies the
-    # native x86_64 transpiler+XIL build that release.yml ships.
-    runs-on: macos-15-intel
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install build tools
-        run: brew install cmake ninja openssl@3
-      - name: Build (no LLVM)
-        run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DENABLE_LLVM=OFF
-          cmake --build build --parallel
-      - name: Smoke test (transpiler + XIL)
-        run: |
-          ./build/xphage --version
-          mkdir -p /tmp/smoke && cd /tmp/smoke
-          printf 'beam "hello from xphage"\n' > hello.xp
-          for be in transpiler xil; do
-            echo "== backend: $be =="
-            "$GITHUB_WORKSPACE/build/xphage" --backend=$be hello.xp
-          done
 
   windows:
     name: Windows x86_64 (MinGW + MSYS2 LLVM, smoke)
@@ -540,3 +520,41 @@ jobs:
           printf 'beam "hello from docker"\n' > /tmp/dockersmoke/hello.xp
           docker run --rm -v /tmp/dockersmoke:/workspace \
             "xphage:$VERSION" --backend=llvm /workspace/hello.xp
+
+  android:
+    name: Android (NDK cross-compile, aarch64)
+    # Honest scope: cross-compilation only. The xprt runtime
+    # and a hello program using it are built for
+    # aarch64-linux-android24 with the Android NDK clang
+    # preinstalled on the runner, and the output is verified
+    # to be an ARM64 Android ELF. Nothing is executed (no
+    # emulator/device), and the XPhage compiler itself is not
+    # built for Android.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cross-compile xprt + hello for Android (aarch64)
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -1 || true)
+          fi
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "::error::Android NDK not found on runner (ANDROID_NDK_LATEST_HOME=$ANDROID_NDK_LATEST_HOME)"
+            ls /usr/local/lib/android/sdk/ || true
+            exit 1
+          fi
+          echo "NDK: $NDK"
+          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          test -x "$CLANG"
+          "$CLANG" --version
+          mkdir -p /tmp/android-check
+          "$CLANG" -O2 -Ixprt -c xprt/xprt.c -o /tmp/android-check/xprt.o
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" rcs /tmp/android-check/libxprt.a /tmp/android-check/xprt.o
+          printf '#include <stdio.h>\nvoid xprt_println(const char*);\nint main(void){xprt_println("hello from xphage runtime on android");return 0;}\n' > /tmp/android-check/hello.c
+          "$CLANG" -O2 /tmp/android-check/hello.c /tmp/android-check/libxprt.a -o /tmp/android-check/hello -lm
+          file /tmp/android-check/hello
+          file /tmp/android-check/hello | grep -q "ARM aarch64"
+          echo "Android cross-compile OK (not executed: no emulator/device in CI)"
