@@ -55,9 +55,8 @@
 //   * `option_none()` / `result_ok(x)` -- the missing type argument cannot be
 //     inferred from the arguments; write `Option.None` / `Result.Ok(x)` where
 //     the expected type is known (a return, a typed let, a call argument).
-//   * option_map / result_map / and_then -- not provided yet. Closures
-//     exist now, so these can be ordinary pulses; until they land, use
-//     `probe` or define your own.
+//   * option_map / result_map / and_then and friends live at the end
+//     of this file (closures are first-class values).
 
 enum Option<T> {
     Some(T)
@@ -487,4 +486,90 @@ pulse fmt_ordering(o: Ordering) -> str {
         diverge Ordering.Greater -> { return "Greater" }
     }
     return "Equal"
+}
+
+// ---------------------------------------------------------------- higher-order
+// Closures are first-class values, so Option/Result composition is
+// ordinary pulses. Note on inference: when the closure changes the
+// type (option_map / result_map / *_and_then), annotate the closure
+// return type and give the binding a type, e.g.
+//   atom s: Option<str> = option_map(o, |x: int| -> str { return f"{x}" })
+// The compiler does not infer a fresh type parameter from a closure
+// body alone; same-type closures infer without annotation.
+
+pulse option_map<T, U>(o: Option<T>, f: pulse(T) -> U) -> Option<U> {
+    probe o {
+        diverge Option.Some(v) -> { return Option.Some(f(v)) }
+        diverge Option.None -> { return Option.None }
+    }
+    return Option.None
+}
+
+pulse option_and_then<T, U>(o: Option<T>, f: pulse(T) -> Option<U>) -> Option<U> {
+    probe o {
+        diverge Option.Some(v) -> { return f(v) }
+        diverge Option.None -> { return Option.None }
+    }
+    return Option.None
+}
+
+pulse option_filter<T>(o: Option<T>, keep: pulse(T) -> bool) -> Option<T> {
+    probe o {
+        diverge Option.Some(v) -> {
+            if keep(v) { return Option.Some(v) }
+            return Option.None
+        }
+        diverge Option.None -> { return Option.None }
+    }
+    return Option.None
+}
+
+// The fallback closure runs only when `o` is None.
+pulse option_or_else<T>(o: Option<T>, fallback: pulse() -> Option<T>) -> Option<T> {
+    probe o {
+        diverge Option.Some(v) -> { return Option.Some(v) }
+        diverge Option.None -> { return fallback() }
+    }
+    return Option.None
+}
+
+pulse option_flatten<T>(o: Option<Option<T>>) -> Option<T> {
+    probe o {
+        diverge Option.Some(inner) -> { return inner }
+        diverge Option.None -> { return Option.None }
+    }
+    return Option.None
+}
+
+pulse result_map<T, U, E>(r: Result<T, E>, f: pulse(T) -> U) -> Result<U, E> {
+    probe r {
+        diverge Result.Ok(v) -> { return Result.Ok(f(v)) }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+    return Result.Err(cast(0, E))
+}
+
+pulse result_map_err<T, E, F>(r: Result<T, E>, f: pulse(E) -> F) -> Result<T, F> {
+    probe r {
+        diverge Result.Ok(v) -> { return Result.Ok(v) }
+        diverge Result.Err(e) -> { return Result.Err(f(e)) }
+    }
+    return Result.Ok(cast(0, T))
+}
+
+pulse result_and_then<T, U, E>(r: Result<T, E>, f: pulse(T) -> Result<U, E>) -> Result<U, E> {
+    probe r {
+        diverge Result.Ok(v) -> { return f(v) }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+    return Result.Err(cast(0, E))
+}
+
+// The fallback closure runs only when `r` is Err; it receives the error.
+pulse result_or_else<T, E, F>(r: Result<T, E>, fallback: pulse(E) -> Result<T, F>) -> Result<T, F> {
+    probe r {
+        diverge Result.Ok(v) -> { return Result.Ok(v) }
+        diverge Result.Err(e) -> { return fallback(e) }
+    }
+    return Result.Ok(cast(0, T))
 }
