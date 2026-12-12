@@ -1,0 +1,95 @@
+// csv module: RFC 4180 parse/stringify, header records, delimiter
+// variants, strict errors. Valid-input expectations match Python's
+// csv module; the strict-error cases are this module's documented
+// contract (Python is lenient there).
+~link "csv"
+~link "string"
+
+pulse show_rows(rows: ref Vec<Vec<str>>) -> str {
+    shadow out = ""
+    for r in 0..rows.len() {
+        if r > 0 { out = out + " / " }
+        atom row = rows.get(r)
+        for c in 0..row.len() {
+            if c > 0 { out = out + "|" }
+            out = out + "[" + row.get(c) + "]"
+        }
+    }
+    return out
+}
+
+pulse parse_show(text: str) -> str {
+    atom parsed = csv_parse(text)
+    probe parsed {
+        diverge Result.Ok(rows) -> { return show_rows(rows) }
+        diverge Result.Err(e) -> { return "ERR: " + e }
+    }
+    return "unreachable"
+}
+
+pulse main() -> int {
+    beam "simple=" + parse_show("a,b,c\n1,2,3\n")
+    beam "no_trailing=" + parse_show("a,b")
+    beam "empty=" + parse_show("")
+    beam "crlf=" + parse_show("a,b\r\nc,d\r\n")
+    beam "quoted=" + parse_show("\"a,b\",\"c\"\"d\",e\n")
+    beam "quoted_newline=" + parse_show("\"line1\nline2\",x\n")
+    beam "empty_fields=" + parse_show("a,,c,\n,,\n")
+    beam "spaces=" + parse_show(" a , b \n")
+    beam "blank_line=" + parse_show("a\n\nb\n")
+    beam "only_comma=" + parse_show(",")
+    beam "err_unterminated=" + parse_show("\"abc\n")
+    beam "err_quote_in_unquoted=" + parse_show("ab\"c,d\n")
+    beam "err_after_quote=" + parse_show("\"ab\"x,d\n")
+
+    shadow rows: Vec<Vec<str>> = spawn Vec<Vec<str>> { }
+    shadow r1: Vec<str> = spawn Vec<str> { }
+    r1.push("name") r1.push("note")
+    shadow r2: Vec<str> = spawn Vec<str> { }
+    r2.push("nahid") r2.push("a,b \"quoted\"\nnext")
+    shadow r3: Vec<str> = spawn Vec<str> { }
+    r3.push("plain") r3.push("")
+    rows.push(r1) rows.push(r2) rows.push(r3)
+    atom text = csv_stringify(rows)
+    beam "stringify_len=" + int_to_str(text.len())
+    beam "roundtrip=" + parse_show(text)
+    beam "escape=" + csv_escape_field("plain") + " " + csv_escape_field("a,b") + " " + csv_escape_field("say \"hi\"")
+
+    atom tsv = csv_parse_delim("a\tb\n1\t2\n", '\t')
+    probe tsv {
+        diverge Result.Ok(got) -> beam "tsv=" + show_rows(got)
+        diverge Result.Err(e) -> beam "tsv=ERR"
+    }
+    beam "semi=" + parse_show("a;b")
+    atom semi = csv_stringify_delim(rows, ';')
+    atom semi_back = csv_parse_delim(semi, ';')
+    probe semi_back {
+        diverge Result.Ok(got) -> beam "semi_roundtrip=" + show_rows(got)
+        diverge Result.Err(e) -> beam "semi_roundtrip=ERR"
+    }
+
+    atom records = csv_parse_records("name,age\nnahid,30\naeon,1\n")
+    probe records {
+        diverge Result.Ok(got) -> beam "records=" + int_to_str(got.len()) + " " + got.get(0).get("name") + " " + got.get(1).get("age")
+        diverge Result.Err(e) -> beam "records=ERR: " + e
+    }
+    atom bad_records = csv_parse_records("a,b\n1\n")
+    probe bad_records {
+        diverge Result.Ok(got) -> beam "records_bad=ok"
+        diverge Result.Err(e) -> beam "records_bad=ERR: " + e
+    }
+    atom dup_header = csv_parse_records("a,a\n1,2\n")
+    probe dup_header {
+        diverge Result.Ok(got) -> beam "records_dup=ok"
+        diverge Result.Err(e) -> beam "records_dup=ERR: " + e
+    }
+    shadow header: Vec<str> = spawn Vec<str> { }
+    header.push("name") header.push("age")
+    shadow recs: Vec<Map<str, str>> = spawn Vec<Map<str, str>> { }
+    shadow rec: Map<str, str> = spawn Map<str, str> { }
+    rec.set("name", "nahid")
+    recs.push(rec)
+    atom rec_text = csv_stringify_records(header, recs)
+    beam "records_stringify=" + parse_show(rec_text)
+    return 0
+}
