@@ -3933,7 +3933,7 @@ static struct {
     int tried, loaded;
     int (*Init)(uint32_t);
     void (*Quit)(void);
-    void* (*CreateWindow)(const char*, int, int, int, int, uint32_t);
+    void* (*CreateWin)(const char*, int, int, int, int, uint32_t); /* not CreateWindow: windows.h macro */
     void* (*CreateRenderer)(void*, int, uint32_t);
     void (*DestroyRenderer)(void*);
     void (*DestroyWindow)(void*);
@@ -4010,7 +4010,8 @@ static int xp_sdl_load_locked(void) {
         return 0;
     }
     int ok = 1;
-    XP_SDL_SYM(Init); XP_SDL_SYM(Quit); XP_SDL_SYM(CreateWindow);
+    XP_SDL_SYM(Init); XP_SDL_SYM(Quit);
+    xp_sdl.CreateWin = (void*)xp_dl_sym(lib, "SDL_CreateWindow"); if (!xp_sdl.CreateWin) ok = 0;
     XP_SDL_SYM(CreateRenderer); XP_SDL_SYM(DestroyRenderer);
     XP_SDL_SYM(DestroyWindow); XP_SDL_SYM(SetRenderDrawColor);
     XP_SDL_SYM(RenderClear); XP_SDL_SYM(RenderPresent);
@@ -4092,7 +4093,7 @@ int64_t xprt_gfx_open(const char* title, int64_t w, int64_t h, int64_t gl) {
         xp_sdl.GL_SetAttribute(17 /* SDL_GL_CONTEXT_MAJOR_VERSION */, 2);
         xp_sdl.GL_SetAttribute(18 /* SDL_GL_CONTEXT_MINOR_VERSION */, 1);
     }
-    xp_gfx_window = xp_sdl.CreateWindow(title ? title : "XPhage",
+    xp_gfx_window = xp_sdl.CreateWin(title ? title : "XPhage",
                                         0x2fff0000, 0x2fff0000,
                                         (int)w, (int)h, flags);
     if (!xp_gfx_window) {
