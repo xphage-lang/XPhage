@@ -433,7 +433,11 @@ public:
     // Source types worth remembering in var_src: anything whose LLVM
     // type erases information a later use needs.
     bool needs_src(const std::string& t) {
+        // Raw pointers too: they share LLVM's opaque ptr with str,
+        // and == must not become a string content compare.
         return t == "str" || t == "string" ||
+               t.compare(0, 5, "*mut ") == 0 ||
+               t.compare(0, 7, "*const ") == 0 ||
                is_container_src(t) || is_fn_src(t) || is_tuple_src(t) ||
                forge_types.count(base_type_name(t)) ||
                forge_field_types.count(base_type_name(t)) ||
@@ -1668,7 +1672,18 @@ public:
                 // the integer add below produced `add ptr`, which LLVM's own
                 // verifier rejects: every program that joined two strings with
                 // `+` failed to compile on this backend).
-                if (op == "+" && L->getType()->isPointerTy() && R->getType()->isPointerTy())
+                // Raw pointers are also LLVM pointers: without the
+                // source-type check, `p == q` on *mut void values was
+                // emitted as a string content compare over foreign
+                // memory (segfault), and ordering likewise.
+                auto is_raw_ptr_src = [&](const ASTNode& e) {
+                    std::string t = static_src_of(e);
+                    return t.compare(0, 5, "*mut ") == 0 ||
+                           t.compare(0, 7, "*const ") == 0;
+                };
+                bool raw_ptr_cmp = is_raw_ptr_src(*n.children[0]) ||
+                                   is_raw_ptr_src(*n.children[1]);
+                if (op == "+" && !raw_ptr_cmp && L->getType()->isPointerTy() && R->getType()->isPointerTy())
                     return B.CreateCall(xprt_str_concat(), {L, R});
                 if (op == "+") return is_float ? B.CreateFAdd(L,R) : B.CreateAdd(L,R);
                 if (op == "-") return is_float ? B.CreateFSub(L,R) : B.CreateSub(L,R);
@@ -1682,7 +1697,7 @@ public:
                 // literal in the callee and the argument were different
                 // objects (always, across functions) — a silent wrong answer.
                 // A compare against a literal null stays a pointer compare.
-                if ((op == "==" || op == "!=" || op == "eq") &&
+                if ((op == "==" || op == "!=" || op == "eq") && !raw_ptr_cmp &&
                     L->getType()->isPointerTy() && R->getType()->isPointerTy() &&
                     !isa<ConstantPointerNull>(L) && !isa<ConstantPointerNull>(R)) {
                     Value* rc = B.CreateCall(xprt("xprt_str_eq", B.getInt32Ty(),
@@ -1695,7 +1710,7 @@ public:
                 // `<` on two strings either compared ADDRESSES (silently wrong:
                 // `max("pear", "apple")` returned "apple") or asserted inside
                 // LLVM when the operand types differed.
-                if ((op == "<" || op == "<=" || op == ">" || op == ">=") &&
+                if ((op == "<" || op == "<=" || op == ">" || op == ">=") && !raw_ptr_cmp &&
                     L->getType()->isPointerTy() && R->getType()->isPointerTy()) {
                     Value* rc = B.CreateCall(xprt("xprt_str_cmp", B.getInt32Ty(),
                                                   {xpstr_ptr_ty(), xpstr_ptr_ty()}), {L, R});
@@ -1734,6 +1749,32 @@ public:
 
             case NodeKind::UnaryOp: {
                 if (n.children.empty()) return B.getInt64(0);
+                if (n.value == "&") {
+                    // Address-of a plain variable: its alloca.
+                    if (n.children[0]->kind != NodeKind::Identifier)
+                        throw std::runtime_error(
+                            "address-of needs a plain variable (sema XP2064) "
+                            "in the LLVM backend");
+                    Value* slot = lookup(n.children[0]->value);
+                    if (!slot)
+                        throw std::runtime_error(
+                            "address-of unknown variable '" +
+                            n.children[0]->value + "' in the LLVM backend");
+                    return slot;
+                }
+                if (n.value == "*") {
+                    // Dereference a raw pointer: load the pointee.
+                    Value* V = gen_expr(*n.children[0]);
+                    std::string src = static_src_of(*n.children[0]);
+                    std::string pointee;
+                    if (src.compare(0, 5, "*mut ") == 0) pointee = src.substr(5);
+                    else if (src.compare(0, 7, "*const ") == 0) pointee = src.substr(7);
+                    if (pointee.empty() || pointee == "void")
+                        throw std::runtime_error(
+                            "dereference of '" + src + "' has no pointee type "
+                            "in the LLVM backend; cast to a typed pointer first");
+                    return B.CreateLoad(xp_type(pointee), V);
+                }
                 Value* V = gen_expr(*n.children[0]);
                 if (V->getType()->isStructTy())
                     throw std::runtime_error("unary operator `" + n.value +
@@ -2523,6 +2564,13 @@ public:
                                              "(sema XP2064) in the LLVM backend");
                 Type*  to = xp_type(n.extra);
                 if (v->getType() == to) return v;
+                // Raw-pointer casts need ptrtoint/inttoptr: the generic
+                // path below emitted an invalid bitcast for ptr->int
+                // (module verify error, then a segfault at runtime).
+                if (v->getType()->isPointerTy() && to->isIntegerTy())
+                    return B.CreatePtrToInt(v, to);
+                if (v->getType()->isIntegerTy() && to->isPointerTy())
+                    return B.CreateIntToPtr(v, to);
                 if (to->isIntegerTy() || to->isFloatingPointTy()) {
                     auto f = n.attrs.find("from");
                     std::string from = f != n.attrs.end() ? f->second : name_of_llvm(v->getType());
@@ -5423,6 +5471,11 @@ public:
         FunctionType* ft = FunctionType::get(ret, param_types, false);
         Function* fn = Function::Create(ft, Function::ExternalLinkage, n.value, M);
         def_fn(n.value, fn);
+        // Record the return source type like ordinary pulses: an
+        // inferred binding (`atom p = malloc(16)`) needs to know it
+        // holds a *mut void, or a later `p == q` is emitted as a
+        // string content compare over foreign memory.
+        if (!n.extra2.empty()) fn_ret_src_[n.value] = n.extra2;
         return fn;
     }
 
