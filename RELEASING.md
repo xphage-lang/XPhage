@@ -6,10 +6,8 @@ run for free on GitHub.
 
 > Status: the pipeline below is live. v0.1.0 (the first stable
 > release) and the ecosystem tools were published through it on
-> 2026-12-11; v0.1.1 is the upcoming release. Its entries stay
-> under `[Unreleased]` in CHANGELOG.md until the tag is cut —
-> never stamp a version section before the release happens; the
-> post-publish bot commit moves `[Unreleased]` under the dated
+> 2026-12-11. Changelog entries live under `[Unreleased]`;
+> the post-publish bot commit moves them under the dated
 > version heading.
 
 ## The Rust model, and what we took from it
@@ -44,7 +42,7 @@ servers/CDN, component-level granularity (`rustup component add`),
 and channels (stable/beta/nightly). We ship whole-toolchain
 archives, checksums only, one channel. Signing is the known gap:
 checksums prove the download matches what CI published, not who
-published it. The stdlib `crypt` module becomes real in the upcoming v0.1.1
+published it. The stdlib `crypt` module is real in v0.1.1
 (Ed25519 sign/verify via OpenSSL), which is the primitive
 registry signing builds on — see the release-order note below;
 release-archive signing itself is still future work.
@@ -224,7 +222,7 @@ Intel leg cost disproportionate build time/compute and
 maintenance for a shrinking platform, so macOS focuses on
 arm64. No Intel CI job, no
 `x86_64-apple-darwin` release archive (five archives from the
-next release), and `scripts/install.sh` refuses Intel Macs with
+v0.1.1), and `scripts/install.sh` refuses Intel Macs with
 a clear message. (Context: Homebrew publishes no Intel macOS
 bottles for `llvm@18`, so the Intel artifact was transpiler+XIL
 only, and GitHub's Intel runners end ~Aug 2027.) arm64 uses
@@ -283,11 +281,9 @@ release ships with limitations worth stating) — never
 reconstructed at release time from memory or commit messages.
 
 1. Make sure `CHANGELOG.md` describes this release as entries
-   under `[Unreleased]` — project practice is never to stamp a
-   `## [<version>]` section before the release happens (the
-   post-publish bot does that). `cut-release.sh` also accepts a
-   pre-written section for the repair path, but do not use that
-   to pre-date a release. If neither exists,
+   under `[Unreleased]` (the post-publish bot moves them under
+   the dated version heading). `cut-release.sh` also accepts a
+   pre-written section for the repair path. If neither exists,
    nothing gets published: the workflow's preflight job fails
    in seconds, before any platform build starts. Preview the
    exact release body locally with
@@ -425,4 +421,4 @@ Two honest seams:
   environment).
 - Windows generated-program linking (see the linker table).
 - macOS x86_64 (Intel): support dropped 2026-12-12 (user
-  decision); five release archives from the next release.
+  decision); five release archives from v0.1.1.
