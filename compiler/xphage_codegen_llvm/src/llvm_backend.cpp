@@ -2063,6 +2063,26 @@ public:
                             destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
                             return out;
                         }
+                        if (method == "first" || method == "last") {
+                            Value* len = B.CreateCall(
+                                xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {vptr});
+                            Function* curf = B.GetInsertBlock()->getParent();
+                            BasicBlock* empty_bb = BasicBlock::Create(ctx, "vec_first_last_empty", curf);
+                            BasicBlock* ok_bb = BasicBlock::Create(ctx, "vec_first_last_ok", curf);
+                            B.CreateCondBr(B.CreateICmpEQ(len, B.getInt64(0)), empty_bb, ok_bb);
+                            B.SetInsertPoint(empty_bb);
+                            B.CreateCall(xprt("xprt_panic", B.getVoidTy(), {xpstr_ptr_ty()}),
+                                {make_str_literal(method == "first" ? "Vec.first: empty Vec"
+                                                                    : "Vec.last: empty Vec")});
+                            B.CreateUnreachable();
+                            B.SetInsertPoint(ok_bb);
+                            Value* idx = method == "first" ? B.getInt64(0)
+                                                           : B.CreateSub(len, B.getInt64(1));
+                            Value* raw = B.CreateCall(
+                                xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                                {vptr, idx});
+                            return load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                        }
                         throw std::runtime_error("Vec has no method '" + method +
                                                  "' in the LLVM backend yet");
                     }

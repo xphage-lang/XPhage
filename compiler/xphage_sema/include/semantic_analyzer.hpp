@@ -146,6 +146,7 @@ private:
     std::unordered_map<std::string, MethodInfo> method_sigs_; // "Type::method"
     bool has_explicit_main_ = false;
     int realm_depth_ = 0;
+    int loop_depth_ = 0;
     std::vector<int> boundary_stack_;
     int next_boundary_ = 1;
     bool in_field_default_ = false;

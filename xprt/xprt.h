@@ -171,6 +171,21 @@ XpVec*   xprt_hset_to_vec(XpHSet* s);
 XpHSet*  xprt_hset_clone(const XpHSet* s);
 void     xprt_hset_free(XpHSet* s);
 
+/* ── Aggregate deep copy / equality (native backend) ──────────
+   Descriptor grammar (one char per scalar kind, <> nesting):
+     i int/bool/char   f float   s str   k closure   p pointer
+     V<elem>           Vec
+     M<key,value>      Map
+     S<elem>           Set
+     F<f0,f1,...>      forge/tuple block (one word per field)
+     E<v0;v1;...>      enum block (word 0 = tag, then payload;
+                       each vi is a comma list of payload descs)
+   xprt_agg_clone deep-copies per descriptor (str/closure slots
+   retained); xprt_agg_eq is structural equality. A NULL
+   aggregate clones to an empty aggregate of the same shape. */
+void*   xprt_agg_clone(void* v, const char* desc);
+int     xprt_agg_eq(void* a, void* b, const char* desc);
+
 // ── XpMap: string→void* hash map ─────────────────────────────
 typedef void* XpMap;
 XpMap   xprt_map_new(void);
@@ -260,7 +275,9 @@ const char* xprt_arg_get(int64_t i);
 // address of the most recent accept / udp_recv_from goes to a
 // net-private slot read via xprt_net_last_peer(). Failure text
 // via xprt_fs_errmsg(). Sockets are plain fds; all calls are
-// blocking (timeouts via xprt_net_set_timeouts).
+// blocking by default (timeouts via xprt_net_set_timeouts);
+// xprt_net_set_nonblocking + xprt_net_wait give readiness-based
+// async IO on the same sockets.
 const char* xprt_net_last_peer(void);
 int64_t xprt_net_resolve(const char* host);
 int64_t xprt_net_tcp_connect(const char* host, int64_t port);
@@ -274,6 +291,13 @@ int64_t xprt_net_send_len(int64_t fd, const char* data, int64_t len);
 int64_t xprt_net_recv(int64_t fd, int64_t max);
 int64_t xprt_net_close(int64_t fd);
 int64_t xprt_net_set_timeouts(int64_t fd, int64_t recv_ms, int64_t send_ms);
+/* Async IO readiness: set_nonblocking toggles O_NONBLOCK (status
+   0/kind); wait polls one socket for events (1=readable,
+   2=writable) up to timeout_ms (-1 = forever) and returns the
+   ready mask (0 = timeout) or -kind. A nonblocking recv/send/
+   accept that would block fails with kind 10 (timed_out). */
+int64_t xprt_net_set_nonblocking(int64_t fd, int64_t on);
+int64_t xprt_net_wait(int64_t fd, int64_t events, int64_t timeout_ms);
 int64_t xprt_net_udp_socket(void);
 int64_t xprt_net_udp_bind(const char* host, int64_t port);
 int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const char* data);

@@ -1,0 +1,8 @@
+forge Counter { n: int }
+forge Holder { c: Counter }
+pulse both(a: mut_ref Counter, b: mut_ref Counter) { a.n += 1 b.n += 1 }
+pulse main() {
+    shadow h = spawn Holder { c: spawn Counter { n: 0 } }
+    both(h.c, h.c)
+    beam h.c.n
+}

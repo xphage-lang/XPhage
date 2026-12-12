@@ -1,0 +1,11 @@
+nb_listener ok true
+wait_none ok false
+accept_empty err 10 timed_out
+wait_conn ok true
+nb_server ok true
+wait_no_data ok false
+wait_writable ok true
+c_send ok 4
+wait_data ok true
+s_recv ok [ping]
+nb_off ok true

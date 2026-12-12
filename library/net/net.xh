@@ -128,9 +128,14 @@
 //   * dns_reverse -- getnameinfo on an address is available
 //     internally but reverse DNS results are not value-testable;
 //     dns_resolve (forward) is the supported surface.
-//   * Non-blocking mode / select-style multiplexing -- needs a
-//     polling API design; blocking sockets + timeouts + one task
-//     per connection (http_server_serve_concurrent) is the model.
+//   * Async IO is readiness-based: tcp_set_nonblocking +
+//     tcp_wait (and the listener/UDP twins) poll one socket for
+//     readability/writability; a nonblocking accept/recv/send
+//     that would block fails with Err(timed_out). There is no
+//     event loop or futures runtime -- one task per connection
+//     (http_server_serve_concurrent) remains the concurrent
+//     model, and readiness polling serves single-task servers
+//     that multiplex by hand.
 
 ~link "core"
 ~link "io"
@@ -161,6 +166,8 @@ extern "C" {
     pulse xprt_net_recv(fd: int, max: int) -> int
     pulse xprt_net_close(fd: int) -> int
     pulse xprt_net_set_timeouts(fd: int, recv_ms: int, send_ms: int) -> int
+    pulse xprt_net_set_nonblocking(fd: int, on: int) -> int
+    pulse xprt_net_wait(fd: int, events: int, timeout_ms: int) -> int
     pulse xprt_net_udp_socket() -> int
     pulse xprt_net_udp_bind(host: str, port: int) -> int
     pulse xprt_net_udp_send_to_len(fd: int, host: str, port: int, data: str, len: int) -> int
@@ -339,6 +346,46 @@ pulse tcp_set_timeout(s: TcpStream, ms: int) -> Result<bool, IoError> {
     return netx_status(xprt_net_set_timeouts(s.fd, ms, ms), "set timeout")
 }
 
+// Async IO: switch a stream to nonblocking mode (or back).
+// In nonblocking mode tcp_recv/tcp_send/tcp_accept return
+// Err(timed_out) immediately instead of waiting when they would
+// block; pair with tcp_wait to sleep until the socket is ready.
+pulse tcp_set_nonblocking(s: TcpStream, on: bool) -> Result<bool, IoError> {
+    shadow flag = 0
+    if on { flag = 1 }
+    return netx_status(xprt_net_set_nonblocking(s.fd, flag), "set nonblocking")
+}
+
+// Wait until a stream is readable (want_write false) or writable
+// (want_write true), up to timeout_ms (-1 waits forever, 0 polls
+// once). Ok(true) when ready, Ok(false) on timeout. Readiness is
+// a hint: the following recv/send may still report Err(timed_out)
+// or a closed connection, exactly as with poll(2).
+pulse tcp_wait(s: TcpStream, want_write: bool, timeout_ms: int) -> Result<bool, IoError> {
+    shadow events = 1
+    if want_write { events = 2 }
+    atom r = xprt_net_wait(s.fd, events, timeout_ms)
+    if r >= 0 { return Result.Ok(r != 0) }
+    return Result.Err(netx_fail(0 - r, "wait"))
+}
+
+// Nonblocking mode for a listener: tcp_accept then reports
+// Err(timed_out) when no connection is pending.
+pulse tcp_listener_set_nonblocking(l: TcpListener, on: bool) -> Result<bool, IoError> {
+    shadow flag = 0
+    if on { flag = 1 }
+    return netx_status(xprt_net_set_nonblocking(l.fd, flag), "set listener nonblocking")
+}
+
+// Wait until a connection is pending on the listener, up to
+// timeout_ms (-1 forever, 0 polls once). Ok(true) when a
+// tcp_accept will not block, Ok(false) on timeout.
+pulse tcp_listener_wait(l: TcpListener, timeout_ms: int) -> Result<bool, IoError> {
+    atom r = xprt_net_wait(l.fd, 1, timeout_ms)
+    if r >= 0 { return Result.Ok(r != 0) }
+    return Result.Err(netx_fail(0 - r, "listener wait"))
+}
+
 // Closes the stream. Ok(true) on success.
 pulse tcp_close(s: TcpStream) -> Result<bool, IoError> {
     return netx_status(xprt_net_close(s.fd), "close")
@@ -406,6 +453,23 @@ pulse udp_recv_from(u: UdpSocket, max_bytes: int) -> Result<UdpPacket, IoError> 
 // Sets the send and receive timeout (milliseconds) for a socket.
 pulse udp_set_timeout(u: UdpSocket, ms: int) -> Result<bool, IoError> {
     return netx_status(xprt_net_set_timeouts(u.fd, ms, ms), "set timeout")
+}
+
+// Async IO for UDP: nonblocking mode + readiness wait, the
+// tcp_set_nonblocking/tcp_wait twins. A nonblocking
+// udp_recv_from with no datagram pending is Err(timed_out).
+pulse udp_set_nonblocking(u: UdpSocket, on: bool) -> Result<bool, IoError> {
+    shadow flag = 0
+    if on { flag = 1 }
+    return netx_status(xprt_net_set_nonblocking(u.fd, flag), "set udp nonblocking")
+}
+
+pulse udp_wait(u: UdpSocket, want_write: bool, timeout_ms: int) -> Result<bool, IoError> {
+    shadow events = 1
+    if want_write { events = 2 }
+    atom r = xprt_net_wait(u.fd, events, timeout_ms)
+    if r >= 0 { return Result.Ok(r != 0) }
+    return Result.Err(netx_fail(0 - r, "udp wait"))
 }
 
 // Closes the socket. Ok(true) on success.

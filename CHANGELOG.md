@@ -23,6 +23,50 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Added
+
+- The XIL native backend (`--backend=xil-native`) now compiles
+  aggregate values: `Vec`/`Map`/`Set` collections with their
+  methods, forge values with fields and impl methods, enum
+  construction and `probe` payload extraction, and tuples, with
+  the same value-copy semantics as the other backends
+  (assignment, parameter passing, returns, closure captures and
+  container insertion all copy). Structural equality (`==`/`!=`)
+  works on aggregates. The native harness grows to 35 cases,
+  each checked against the transpiler oracle.
+- Readiness-based async IO in the `net` module:
+  `tcp_set_nonblocking`/`tcp_wait`, the listener twins
+  `tcp_listener_set_nonblocking`/`tcp_listener_wait`, and
+  `udp_set_nonblocking`/`udp_wait`. A nonblocking accept,
+  receive or send that would block reports `Err(timed_out)`
+  instead of waiting, so a single task can multiplex sockets
+  by polling readiness; the thread-per-connection model is
+  unchanged.
+- Borrow checking now sees place paths and loops: passing the
+  same field or element (`h.c`, `v[0]`) to both a `ref` and a
+  `mut_ref` parameter of one call is `error[XP3002]`, and
+  moving a value declared outside a loop to an `own` parameter
+  inside the loop is the new `error[XP3004]` (with
+  `--explain XP3004`), since the move would repeat every
+  iteration.
+
+### Fixed
+
+- Beaming an aggregate (`beam v` where `v` is a `Vec`, `Map`,
+  `Set`, forge, enum or tuple) is now the compile-time
+  diagnostic `error[XP2073]` with a help line on every
+  backend, instead of a raw C++ compiler error from the
+  transpiler.
+- `Vec.first()` and `Vec.last()` now work on the transpiler
+  and XIL backends (they previously leaked a raw C++ error);
+  an empty Vec panics with a named message, matching the
+  native backend.
+- The native backend no longer extracts an enum payload
+  before checking the variant tag, which could clone a
+  different variant's payload as the wrong type (for example
+  probing `Result<Listener, MyErr>` for `Err` first).
+
+
 ## [0.1.1] - 2026-12-12
 
 This release builds on v0.1.0, the first stable release, with

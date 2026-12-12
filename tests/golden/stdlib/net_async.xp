@@ -1,0 +1,60 @@
+~link "net"
+
+// net: readiness-based async IO over a loopback pair. The
+// listener and the accepted stream run nonblocking: waits poll
+// with a zero timeout before anything is pending (not ready),
+// then report ready once the peer connects/sends, and a
+// nonblocking accept with nothing pending is Err(timed_out).
+
+pulse show_b(label: str, r: Result<bool, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok {v}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+pulse show_s(label: str, r: Result<str, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok [{v}]"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+
+pulse main() {
+    probe tcp_listen("127.0.0.1", 0) {
+        diverge Result.Err(e) -> beam f"listen err {e.kind}"
+        diverge Result.Ok(l) -> {
+            show_b("nb_listener", tcp_listener_set_nonblocking(l, true))
+            show_b("wait_none", tcp_listener_wait(l, 0))
+            probe tcp_accept(l) {
+                diverge Result.Ok(s) -> beam "accept_empty unexpected ok"
+                diverge Result.Err(e) -> beam f"accept_empty err {e.kind} {io_error_kind_name(e.kind)}"
+            }
+            probe tcp_listener_port(l) {
+                diverge Result.Err(e) -> beam f"port err {e.kind}"
+                diverge Result.Ok(port) -> {
+                    probe tcp_connect("127.0.0.1", port) {
+                        diverge Result.Err(e) -> beam f"connect err {e.kind}"
+                        diverge Result.Ok(client) -> {
+                            show_b("wait_conn", tcp_listener_wait(l, 2000))
+                            probe tcp_accept(l) {
+                                diverge Result.Err(e) -> beam f"accept err {e.kind}"
+                                diverge Result.Ok(server) -> {
+                                    show_b("nb_server", tcp_set_nonblocking(server, true))
+                                    show_b("wait_no_data", tcp_wait(server, false, 0))
+                                    show_b("wait_writable", tcp_wait(server, true, 0))
+                                    probe tcp_send_all(client, "ping") {
+                                        diverge Result.Err(e) -> beam f"c_send err {e.kind}"
+                                        diverge Result.Ok(n) -> beam f"c_send ok {n}"
+                                    }
+                                    show_b("wait_data", tcp_wait(server, false, 2000))
+                                    show_s("s_recv", tcp_recv(server, 64))
+                                    show_b("nb_off", tcp_set_nonblocking(server, false))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -273,6 +273,14 @@ const Explanation kExplanations[] = {
      "is a hard error here, at compile time, rather than a linker "
      "error or a silent stub answer. Remove the call, or implement "
      "the operation in your own code / a package."},
+    {"XP2073", "beaming a non-printable value",
+     "`beam` prints numbers, bool, char and str. Aggregates --\n"
+     "Vec, Map, Set, a forge, an enum, a tuple -- have no direct\n"
+     "printed form, so beaming one is a compile-time error on\n"
+     "every backend rather than a backend-specific failure.\n"
+     "Beam a field or element (`beam p.x`, `beam v.len()`), probe\n"
+     "the value and beam inside the arm, or format the parts you\n"
+     "want into an f-string."},
     {"XP3001", "use of moved value",
      "Passing a value to an `own` parameter moves ownership to the\n"
      "callee; the caller no longer owns it:\n\n"
@@ -288,6 +296,13 @@ const Explanation kExplanations[] = {
      "a write through one is visible through the other mid-call.\n"
      "Split the call into two steps, or bind a copy for one side.\n"
      "Two `ref` borrows (shared reads) are fine."},
+    {"XP3004", "move of a loop-external value inside a loop",
+     "Passing a value declared outside a loop to an `own`\n"
+     "parameter inside the loop moves it on the first iteration;\n"
+     "the second iteration would use a moved value:\n\n"
+     "    while i < 2 { beam consume(scores) }  // XP3004\n\n"
+     "Use `ref T` if the callee only reads it, bind a fresh copy\n"
+     "inside the loop body, or move the declaration into the loop."},
     {"XP3003", "mutation through a read-only ref parameter",
      "`ref T` is a read-only borrow: assigning through it, or\n"
      "calling a mutating method on it, would change the caller's\n"

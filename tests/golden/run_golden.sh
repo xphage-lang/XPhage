@@ -229,6 +229,10 @@ section "Collections and value semantics (backend parity)"
 check_eq "Vec push/len/get"                         "$(run "$DIR/generics/vec_ops_toplevel.xp")" "len=3
 first=10
 last=30"
+check_eq "Vec first/last methods"                   "$(run "$DIR/generics/vec_first_last.xp")"     "7
+9
+alpha
+omega"
 check_eq "Vec by-value param is a real copy"        "$(run "$DIR/generics/vec_copy_semantics.xp")" "inside=3
 outside=1"
 check_eq "generic call type inferred from a computed argument" "$(run "$DIR/generics/computed_arg_inference.xp")" "some -10
@@ -579,6 +583,7 @@ check_file "math: explicit-state splitmix64 Rng (37 checks)"         "$DIR/stdli
 check_file "math: Vec2/Vec3 operations (77 checks)"                  "$DIR/stdlib/math_vec.xp"   "$DIR/stdlib/math_vec.expected"
 check_file "io: files/dirs/paths + Result error kinds"               "$DIR/stdlib/io_files.xp"   "$DIR/stdlib/io_files.expected"
 check_file "net: TCP loopback pair, EOF/timeout/refused/DNS errors"  "$DIR/stdlib/net_tcp.xp"    "$DIR/stdlib/net_tcp.expected"
+check_file "net: nonblocking readiness wait (async IO)"              "$DIR/stdlib/net_async.xp"  "$DIR/stdlib/net_async.expected"
 check_file "net: UDP loopback datagrams + timeout + bad host"        "$DIR/stdlib/net_udp.xp"    "$DIR/stdlib/net_udp.expected"
 check_file "net: HTTP/1.0 client — parser + socket-pair round trip"  "$DIR/stdlib/net_http.xp"   "$DIR/stdlib/net_http.expected"
 check_file "net: HTTP server + full client (POST/headers/query/404/400/chunked)" "$DIR/stdlib/net_http_server.xp" "$DIR/stdlib/net_http_server.expected"
@@ -724,6 +729,9 @@ check_eq "enum inside pulse is XP2070" "$(err_code "$DIR/stage5/err_enum_in_puls
 check_eq "forge inside pulse is XP2070" "$(err_code "$DIR/stage5/err_forge_in_pulse.xp")" "XP2070"
 check_eq "pulse inside pulse is XP2070" "$(err_code "$DIR/stage5/err_pulse_in_pulse.xp")" "XP2070"
 check_eq "use after own move is XP3001" "$(err_code "$DIR/stage5/err_use_after_move.xp")" "XP3001"
+check_eq "field alias double borrow is XP3002"            "$(err_code "$DIR/stage5/err_field_alias_borrow.xp")"       "XP3002"
+check_eq "beaming a Vec is XP2073, not a raw backend error" "$(err_code "$DIR/stage5/err_beam_aggregate.xp")"          "XP2073"
+check_eq "move of loop-external value in loop is XP3004"  "$(err_code "$DIR/stage5/err_move_in_loop.xp")"             "XP3004"
 check_eq "double mut_ref borrow is XP3002" "$(err_code "$DIR/stage5/err_double_mut_borrow.xp")" "XP3002"
 check_eq "mutating field through ref is XP3003" "$(err_code "$DIR/stage5/err_ref_field_mutate.xp")" "XP3003"
 check_eq "mutating Vec through ref is XP3003" "$(err_code "$DIR/stage5/err_ref_vec_mutate.xp")" "XP3003"

@@ -1,0 +1,13 @@
+pulse main() {
+    shadow v: Vec<int> = spawn Vec<int> {}
+    v.push(7)
+    v.push(8)
+    v.push(9)
+    beam v.first()
+    beam v.last()
+    shadow words: Vec<str> = spawn Vec<str> {}
+    words.push("alpha")
+    words.push("omega")
+    beam words.first()
+    beam words.last()
+}

@@ -897,6 +897,257 @@ void xprt_hset_free(XpHSet* s) {
 }
 
 // ─────────────────────────────────────────────────────────────
+// Aggregate deep copy / equality by type descriptor (see xprt.h).
+// The native backend represents Vec/Map/Set as the XpVec/XpHMap/
+// XpHSet pointers above and forge/tuple/enum values as zeroed
+// word blocks (xprt_env_alloc); value semantics copy on every
+// assignment/parameter/return, which is exactly this clone.
+// ─────────────────────────────────────────────────────────────
+static const char* xp_desc_skip(const char* d) {
+    if (!*d) return d;
+    char c = *d++;
+    if (c == 'V' || c == 'M' || c == 'S' || c == 'F' || c == 'E') {
+        if (*d == '<') {
+            int depth = 0;
+            do {
+                if (*d == '<') depth++;
+                else if (*d == '>') depth--;
+                d++;
+            } while (*d && depth > 0);
+        }
+    }
+    return d;
+}
+/* Split the inside of X<...> into top-level comma parts (pointers
+   into the descriptor, not NUL-terminated). Returns count. */
+static int xp_desc_parts(const char* d, const char** starts, int max) {
+    /* d points at '<' */
+    int n = 0;
+    const char* p = d + 1;
+    if (*p == '>') return 0;
+    while (*p && *p != '>' && n < max) {
+        starts[n++] = p;
+        p = xp_desc_skip(p);
+        if (*p == ',') p++;
+    }
+    return n;
+}
+static uint64_t xp_agg_clone_word(uint64_t w, const char* d);
+static int xp_agg_eq_word(uint64_t a, uint64_t b, const char* d);
+
+static int xp_desc_is_agg(const char* d) {
+    return *d == 'V' || *d == 'M' || *d == 'S' || *d == 'F' || *d == 'E';
+}
+/* Words in a flattened composite key/element block for desc. */
+static int64_t xp_desc_key_words(const char* d) {
+    if (*d == 'F') {
+        const char* parts[64];
+        int n = xp_desc_parts(d + 1, parts, 64);
+        return n > 0 ? n : 1;
+    }
+    if (*d == 'E') {
+        /* 1 + max payload count */
+        int best = 0;
+        const char* p = d + 2; /* skip E< */
+        while (*p && *p != '>') {
+            int cnt = 0;
+            while (*p && *p != ';' && *p != '>') {
+                cnt++;
+                p = xp_desc_skip(p);
+                if (*p == ',') p++;
+            }
+            if (cnt > best) best = cnt;
+            if (*p == ';') p++;
+        }
+        return 1 + best;
+    }
+    return 1;
+}
+
+static uint64_t xp_agg_clone_word(uint64_t w, const char* d) {
+    switch (*d) {
+        case 's': xprt_str_retain((XpStr*)(uintptr_t)w); return w;
+        case 'k': xprt_closure_retain((void*)(uintptr_t)w); return w;
+        case 'V': {
+            const char* parts[1];
+            xp_desc_parts(d + 1, parts, 1);
+            XpVec* src = (XpVec*)(uintptr_t)w;
+            XpVec* c = src ? xprt_vec_clone(src) : xprt_vec_new();
+            for (int64_t i = 0; i < c->len; i++)
+                c->data[i] = (void*)(uintptr_t)
+                    xp_agg_clone_word((uint64_t)(uintptr_t)c->data[i], parts[0]);
+            return (uint64_t)(uintptr_t)c;
+        }
+        case 'M': {
+            const char* parts[2];
+            xp_desc_parts(d + 1, parts, 2);
+            XpHMap* src = (XpHMap*)(uintptr_t)w;
+            XpHMap* c;
+            if (src) c = xprt_hmap_clone(src);
+            else if (xp_desc_is_agg(parts[0]))
+                c = xprt_hmap_new_blob(xp_desc_key_words(parts[0]));
+            else c = xprt_hmap_new(*parts[0] == 's');
+            XpVec* keys = xprt_hmap_keys(c);
+            for (int64_t i = 0; i < keys->len; i++) {
+                uint64_t key = (uint64_t)(uintptr_t)keys->data[i];
+                uint64_t val = xprt_hmap_get(c, key);
+                xprt_hmap_remove(c, key);
+                xprt_hmap_set(c, xp_agg_clone_word(key, parts[0]),
+                                 xp_agg_clone_word(val, parts[1]));
+            }
+            xprt_vec_free(keys);
+            return (uint64_t)(uintptr_t)c;
+        }
+        case 'S': {
+            const char* parts[1];
+            xp_desc_parts(d + 1, parts, 1);
+            XpHSet* src = (XpHSet*)(uintptr_t)w;
+            XpHSet* c;
+            if (src) c = xprt_hset_clone(src);
+            else if (xp_desc_is_agg(parts[0]))
+                c = xprt_hset_new_blob(xp_desc_key_words(parts[0]));
+            else c = xprt_hset_new(*parts[0] == 's');
+            XpVec* elems = xprt_hset_to_vec(c);
+            for (int64_t i = 0; i < elems->len; i++) {
+                uint64_t el = (uint64_t)(uintptr_t)elems->data[i];
+                xprt_hset_remove(c, el);
+                xprt_hset_add(c, xp_agg_clone_word(el, parts[0]));
+            }
+            xprt_vec_free(elems);
+            return (uint64_t)(uintptr_t)c;
+        }
+        case 'F': {
+            const char* parts[64];
+            int n = xp_desc_parts(d + 1, parts, 64);
+            int words = n > 0 ? n : 1;
+            uint64_t* src = (uint64_t*)(uintptr_t)w;
+            uint64_t* c = (uint64_t*)xprt_env_alloc(words * 8);
+            for (int i = 0; i < n; i++)
+                c[i] = xp_agg_clone_word(src ? src[i] : 0, parts[i]);
+            return (uint64_t)(uintptr_t)c;
+        }
+        case 'E': {
+            int64_t words = xp_desc_key_words(d);
+            uint64_t* src = (uint64_t*)(uintptr_t)w;
+            uint64_t* c = (uint64_t*)xprt_env_alloc(words * 8);
+            if (!src) return (uint64_t)(uintptr_t)c;
+            c[0] = src[0];
+            /* find this tag's payload descriptors */
+            const char* p = d + 2;
+            int64_t tag = (int64_t)src[0];
+            for (int64_t v = 0; *p && *p != '>'; v++) {
+                int idx = 0;
+                while (*p && *p != ';' && *p != '>') {
+                    if (v == tag)
+                        c[1 + idx] = xp_agg_clone_word(src[1 + idx], p);
+                    idx++;
+                    p = xp_desc_skip(p);
+                    if (*p == ',') p++;
+                }
+                if (*p == ';') p++;
+            }
+            return (uint64_t)(uintptr_t)c;
+        }
+        default: return w; /* i f p and anything scalar */
+    }
+}
+
+static int xp_agg_eq_word(uint64_t a, uint64_t b, const char* d) {
+    switch (*d) {
+        case 's': return xprt_str_cmp((XpStr*)(uintptr_t)a,
+                                       (XpStr*)(uintptr_t)b) == 0;
+        case 'f': {
+            double da, db;
+            memcpy(&da, &a, 8); memcpy(&db, &b, 8);
+            return da == db;
+        }
+        case 'V': {
+            const char* parts[1];
+            xp_desc_parts(d + 1, parts, 1);
+            XpVec* va = (XpVec*)(uintptr_t)a;
+            XpVec* vb = (XpVec*)(uintptr_t)b;
+            int64_t la = va ? va->len : 0, lb = vb ? vb->len : 0;
+            if (la != lb) return 0;
+            for (int64_t i = 0; i < la; i++)
+                if (!xp_agg_eq_word((uint64_t)(uintptr_t)va->data[i],
+                                    (uint64_t)(uintptr_t)vb->data[i], parts[0]))
+                    return 0;
+            return 1;
+        }
+        case 'M': {
+            const char* parts[2];
+            xp_desc_parts(d + 1, parts, 2);
+            XpHMap* ma = (XpHMap*)(uintptr_t)a;
+            XpHMap* mb = (XpHMap*)(uintptr_t)b;
+            if (xprt_hmap_len(ma) != xprt_hmap_len(mb)) return 0;
+            XpVec* keys = xprt_hmap_keys(ma);
+            int ok = 1;
+            for (int64_t i = 0; i < keys->len && ok; i++) {
+                uint64_t key = (uint64_t)(uintptr_t)keys->data[i];
+                if (!xprt_hmap_has(mb, key)) ok = 0;
+                else ok = xp_agg_eq_word(xprt_hmap_get(ma, key),
+                                         xprt_hmap_get(mb, key), parts[1]);
+            }
+            xprt_vec_free(keys);
+            return ok;
+        }
+        case 'S': {
+            XpHSet* sa = (XpHSet*)(uintptr_t)a;
+            XpHSet* sb = (XpHSet*)(uintptr_t)b;
+            if (xprt_hset_len(sa) != xprt_hset_len(sb)) return 0;
+            XpVec* elems = xprt_hset_to_vec(sa);
+            int ok = 1;
+            for (int64_t i = 0; i < elems->len && ok; i++)
+                ok = xprt_hset_has(sb, (uint64_t)(uintptr_t)elems->data[i]);
+            xprt_vec_free(elems);
+            return ok;
+        }
+        case 'F': {
+            const char* parts[64];
+            int n = xp_desc_parts(d + 1, parts, 64);
+            uint64_t* fa = (uint64_t*)(uintptr_t)a;
+            uint64_t* fb = (uint64_t*)(uintptr_t)b;
+            if (!fa || !fb) return fa == fb;
+            for (int i = 0; i < n; i++)
+                if (!xp_agg_eq_word(fa[i], fb[i], parts[i])) return 0;
+            return 1;
+        }
+        case 'E': {
+            uint64_t* ea = (uint64_t*)(uintptr_t)a;
+            uint64_t* eb = (uint64_t*)(uintptr_t)b;
+            if (!ea || !eb) return ea == eb;
+            if (ea[0] != eb[0]) return 0;
+            const char* p = d + 2;
+            int64_t tag = (int64_t)ea[0];
+            for (int64_t v = 0; *p && *p != '>'; v++) {
+                int idx = 0;
+                while (*p && *p != ';' && *p != '>') {
+                    if (v == tag &&
+                        !xp_agg_eq_word(ea[1 + idx], eb[1 + idx], p))
+                        return 0;
+                    idx++;
+                    p = xp_desc_skip(p);
+                    if (*p == ',') p++;
+                }
+                if (*p == ';') p++;
+            }
+            return 1;
+        }
+        default: return a == b;
+    }
+}
+
+void* xprt_agg_clone(void* v, const char* desc) {
+    if (!desc || !*desc) return v;
+    return (void*)(uintptr_t)xp_agg_clone_word((uint64_t)(uintptr_t)v, desc);
+}
+int xprt_agg_eq(void* a, void* b, const char* desc) {
+    if (!desc || !*desc) return a == b;
+    return xp_agg_eq_word((uint64_t)(uintptr_t)a,
+                          (uint64_t)(uintptr_t)b, desc);
+}
+
+// ─────────────────────────────────────────────────────────────
 // XpMap (open-addressing hash map)
 // ─────────────────────────────────────────────────────────────
 typedef struct { char* key; void* val; } XpMapEntry;
@@ -1841,6 +2092,7 @@ const char* xprt_sys_read_line(const char* prompt) {
  * before windows.h (which would otherwise pull in Winsock 1). */
 #else
 #include <sys/socket.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -2255,6 +2507,65 @@ int64_t xprt_net_set_timeouts(int64_t fd, int64_t recv_ms, int64_t send_ms) {
 #endif
     xp_errmsg_buf[0] = '\0';
     return 0;
+}
+
+
+int64_t xprt_net_set_nonblocking(int64_t fd, int64_t on) {
+    int64_t ist = xp_net_init();
+    if (ist != 0) return ist;
+#ifdef _WIN32
+    u_long mode = on ? 1 : 0;
+    if (ioctlsocket((xp_sock_t)fd, FIONBIO, &mode) != 0)
+        return xp_net_sys_fail();
+#else
+    int flags = fcntl((int)fd, F_GETFL, 0);
+    if (flags < 0) return xp_net_sys_fail();
+    int want = on ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+    if (want != flags && fcntl((int)fd, F_SETFL, want) != 0)
+        return xp_net_sys_fail();
+#endif
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
+int64_t xprt_net_wait(int64_t fd, int64_t events, int64_t timeout_ms) {
+    if (events <= 0 || (events & ~3) != 0 || timeout_ms < -1) {
+        errno = EINVAL; return -xp_fail();
+    }
+    int64_t ist = xp_net_init();
+    if (ist != 0) return -ist;
+    int tmo = timeout_ms > 0x7fffffffLL ? 0x7fffffff : (int)timeout_ms;
+#ifdef _WIN32
+    WSAPOLLFD pfd;
+    pfd.fd = (SOCKET)fd;
+    pfd.events = (SHORT)((events & 1 ? POLLRDNORM : 0) |
+                         (events & 2 ? POLLWRNORM : 0));
+    pfd.revents = 0;
+    int r = WSAPoll(&pfd, 1, tmo);
+    if (r < 0) return -xp_net_sys_fail();
+    if (r == 0) return 0;
+    int64_t ready = 0;
+    if (pfd.revents & (POLLRDNORM | POLLHUP | POLLERR)) ready |= 1;
+    if (pfd.revents & (POLLWRNORM | POLLERR)) ready |= 2;
+    return ready & events ? ready : (pfd.revents ? events : 0);
+#else
+    struct pollfd pfd;
+    pfd.fd = (int)fd;
+    pfd.events = (short)((events & 1 ? POLLIN : 0) |
+                         (events & 2 ? POLLOUT : 0));
+    pfd.revents = 0;
+    int r;
+    do { r = poll(&pfd, 1, tmo); } while (r < 0 && errno == EINTR);
+    if (r < 0) return -xp_net_sys_fail();
+    if (r == 0) return 0;
+    int64_t ready = 0;
+    if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) ready |= 1;
+    if (pfd.revents & (POLLOUT | POLLERR)) ready |= 2;
+    /* HUP/ERR wake the waiter even for the other direction so the
+       following recv/send reports the real error instead of the
+       caller waiting forever. */
+    return ready & events ? ready : (pfd.revents ? events : 0);
+#endif
 }
 
 int64_t xprt_net_udp_socket(void) {

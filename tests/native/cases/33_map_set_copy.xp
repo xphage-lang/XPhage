@@ -1,0 +1,24 @@
+// Map/Set + value-copy semantics: assignment and parameter
+// passing copy aggregates, mutation of the copy is invisible.
+pulse add(v: Vec<int>) -> int { v.push(99) return v.len() }
+pulse main() {
+    shadow m: Map<str, int> = spawn Map<str, int> {}
+    m.set("a", 3)
+    beam m.get("a")
+    beam m.has("a")
+    beam m.get_or("z", 9)
+    beam m.len()
+    shadow s: Set<int> = spawn Set<int> {}
+    s.add(5)
+    s.add(5)
+    beam s.len()
+    beam s.has(5)
+    shadow v: Vec<int> = spawn Vec<int> {}
+    v.push(1)
+    beam add(v)
+    beam v.len()
+    shadow w = v
+    w.push(2)
+    beam v.len()
+    beam w.len()
+}

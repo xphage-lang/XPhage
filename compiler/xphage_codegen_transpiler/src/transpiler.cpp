@@ -2829,6 +2829,12 @@ private:
                                            recv + ".pop_back(); return _xp_pv; }()";
                                 if (method == "clear")    return recv + ".clear()";
                                 if (method == "is_empty") return "(" + recv + ".empty())";
+                                if (method == "first")
+                                    return "[&]{ if (" + recv + ".empty()) panic(\"Vec.first: empty Vec\");" +
+                                           " return " + recv + ".front(); }()";
+                                if (method == "last")
+                                    return "[&]{ if (" + recv + ".empty()) panic(\"Vec.last: empty Vec\");" +
+                                           " return " + recv + ".back(); }()";
                                 if (method == "remove_at" && n.children.size() == 2)
                                     return "[&]{ auto _xp_i = (long long)(" + emit_expr(n.children[1]) +
                                            "); if (_xp_i < 0 || _xp_i >= (long long)" + recv + ".size())" +
@@ -4302,7 +4308,7 @@ private:
                     const std::string recv_struct = xil_strip_ownership(recv_struct_raw);
                     if (recv_struct.compare(0, 4, "Vec<") == 0) {
                         std::string elem = recv_struct.substr(4, recv_struct.size() - 5);
-                        if (method == "get" || method == "at" || method == "pop" || method == "remove_at") {
+                        if (method == "get" || method == "at" || method == "pop" || method == "remove_at" || method == "first" || method == "last") {
                             set_reg_type(ins.dest, xil_cpp_type_from_string(elem), elem);
                         } else if ((method == "len" || method == "size")) {
                             set_reg_type(ins.dest, "long long");
@@ -4880,6 +4886,12 @@ private:
                             return;
                         }
                         else if (method == "is_empty") call_expr = "(" + recv + ".empty())";
+                        else if (method == "first")
+                            call_expr = "[&]{ if (" + recv + ".empty()) panic(\"Vec.first: empty Vec\");" +
+                                        " return " + recv + ".front(); }()";
+                        else if (method == "last")
+                            call_expr = "[&]{ if (" + recv + ".empty()) panic(\"Vec.last: empty Vec\");" +
+                                        " return " + recv + ".back(); }()";
                         else if (method == "remove_at") {
                             call_expr = "[&]{ auto _xp_i = (long long)(" + ref(ins.operands[1]) +
                                         "); if (_xp_i < 0 || _xp_i >= (long long)" + recv + ".size())" +

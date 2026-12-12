@@ -14,8 +14,10 @@
 //   probe-literal control flow, calls (user pulses, extern "C",
 //   known signature-only libm/runtime helpers), globals with
 //   constant initializers, beam, return/exit code from main.
-// Unsupported today: forge/enum/tuple/Vec/Map/Set values,
-// methods (implicit self), closures, flux/events/async,
+// Aggregate values (Vec/Map/Set, forge + impl methods, enum
+// probe, tuple) compile with value-copy semantics via the
+// runtime descriptor clone (xprt_agg_clone). Unsupported
+// today: flux/events/async constructs, beam of an aggregate,
 // string literals containing an embedded NUL.
 // ============================================================
 #include "xphage/ir.hpp"

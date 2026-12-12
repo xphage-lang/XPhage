@@ -1,0 +1,4 @@
+pulse main() {
+    shadow v: Vec<int> = spawn Vec<int> {}
+    beam v
+}

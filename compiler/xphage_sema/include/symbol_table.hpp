@@ -81,6 +81,7 @@ struct Symbol {
     // not track moves across branches/loops precisely.
     bool         moved = false;
     Span         moved_at;
+    int          decl_loop_depth = 0; // loop nesting at declaration (XP3004)
     std::optional<FunctionSig> fn_sig; // populated when kind == Function
     // Populated when kind == Type or kind == Enum and the forge/enum
     // is generic (`forge Box<T> { ... }`, `enum Option<T> { ... }`).

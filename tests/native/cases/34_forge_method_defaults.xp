@@ -1,0 +1,26 @@
+// Impl method self mutation, aggregate field default
+// (uninitialised Vec field behaves as empty), enum payload.
+forge Bag { items: Vec<int>   n: int = 7   name: str = "bag" }
+forge Counter { n: int = 0 }
+impl Counter {
+    pulse inc(self) { self.n += 1 }
+    pulse get(self) -> int { return self.n }
+}
+enum Shape { Circle(float), Empty }
+pulse main() {
+    shadow b = spawn Bag {}
+    beam b.n
+    beam b.name
+    b.items.push(5)
+    beam b.items.len()
+    beam b.items.get(0)
+    shadow c = spawn Counter { n: 41 }
+    c.inc()
+    beam c.get()
+    beam c.n
+    atom sh = Shape.Circle(2.5)
+    probe sh {
+        diverge Shape.Circle(r) -> { beam r }
+        diverge Shape.Empty -> { beam 0 }
+    }
+}

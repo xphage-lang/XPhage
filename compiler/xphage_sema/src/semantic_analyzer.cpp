@@ -83,6 +83,7 @@ static std::string literal_type_of(const ASTNode& e) {
 // function-like boundary it lives in (see Symbol::decl_boundary).
 void SemanticAnalyzer::declare_sym(Symbol sym) {
     sym.decl_boundary = current_boundary();
+    sym.decl_loop_depth = loop_depth_;
     symtab_.declare(std::move(sym));
 }
 
@@ -238,25 +239,53 @@ void SemanticAnalyzer::apply_call_ownership(
                is_numeric_type_name(b) || b == "i64" || b == "f64" ||
                b == "double" || b == "byte";
     };
-    // XP3002: the same variable borrowed twice in one call, with at
+    // XP3002: the same place borrowed twice in one call, with at
     // least one mutable/owning borrow — the two borrows alias, so a
     // write through one is visible through the other mid-call.
+    // A "place" is a variable or a field/index path rooted at one
+    // (`h.c`, `v[0]`); overlapping paths (`h` and `h.c`) alias too.
+    auto place_path = [](const ASTNodePtr& n, auto&& self) -> std::string {
+        if (!n) return "";
+        if (n->kind == NodeKind::Identifier) return n->value;
+        if (n->kind == NodeKind::MemberExpr && !n->children.empty()) {
+            std::string base = self(n->children[0], self);
+            return base.empty() ? "" : base + "." + n->value;
+        }
+        if (n->kind == NodeKind::IndexExpr && n->children.size() >= 2) {
+            std::string base = self(n->children[0], self);
+            auto& idx = n->children[1];
+            if (base.empty() || !idx || idx->kind != NodeKind::IntLit) return "";
+            return base + "[" + idx->value + "]";
+        }
+        return "";
+    };
+    auto paths_alias = [](const std::string& a, const std::string& b) {
+        if (a == b) return true;
+        auto is_prefix = [](const std::string& pre, const std::string& full) {
+            return full.size() > pre.size() &&
+                   full.compare(0, pre.size(), pre) == 0 &&
+                   (full[pre.size()] == '.' || full[pre.size()] == '[');
+        };
+        return is_prefix(a, b) || is_prefix(b, a);
+    };
     for (size_t i = 0; i < param_types.size() && i + 1 < call->children.size(); i++) {
         auto& a = call->children[i + 1];
-        if (!a || a->kind != NodeKind::Identifier) continue;
+        std::string pa = place_path(a, place_path);
+        if (pa.empty()) continue;
         std::string qa = qualifier_of(param_types[i]);
         if (qa.empty()) continue;
         for (size_t j = i + 1; j < param_types.size() && j + 1 < call->children.size(); j++) {
             auto& b = call->children[j + 1];
-            if (!b || b->kind != NodeKind::Identifier || b->value != a->value) continue;
+            std::string pb = place_path(b, place_path);
+            if (pb.empty() || !paths_alias(pa, pb)) continue;
             std::string qb = qualifier_of(param_types[j]);
             if (qb.empty()) continue;
             if (qa == "ref" && qb == "ref") continue; // shared reads are fine
             error("XP3002", b->span,
-                  "cannot borrow `" + a->value + "` as `" + qb +
+                  "cannot borrow `" + pb + "` as `" + qb +
                       "` because it is already borrowed as `" + qa +
                       "` in this call",
-                  (uint32_t)a->value.size(),
+                  (uint32_t)pb.size(),
                   "two borrows of the same value in one call alias each other; "
                   "split the call into two steps, or bind a copy for one of them");
         }
@@ -278,6 +307,22 @@ void SemanticAnalyzer::apply_call_ownership(
         if (!sym || sym->kind != SymbolKind::Variable) continue;
         if (sym->is_global_storage) continue;
         if (sym->decl_boundary != current_boundary()) continue;
+        // XP3004: moving a loop-external value inside a loop —
+        // the first iteration moves it, later iterations would
+        // use a moved value. A fresh binding inside the loop, or
+        // a reassignment before the call each iteration, is fine
+        // (reassignment clears `moved`, and the check below only
+        // fires while the value is still the outer one).
+        if (loop_depth_ > sym->decl_loop_depth && !sym->moved) {
+            error("XP3004", a->span,
+                  "move of `" + a->value + "` inside a loop: it is declared "
+                  "outside the loop, so the next iteration would use a "
+                  "moved value",
+                  (uint32_t)a->value.size(),
+                  "pass `ref " + inner + "` if the callee only reads it, "
+                  "bind a copy inside the loop body, or assign a fresh "
+                  "value to `" + a->value + "` before the call");
+        }
         sym->moved = true;
         sym->moved_at = a->span;
     }
@@ -1613,7 +1658,9 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
 
         case NodeKind::WhileStmt: {
             if (!stmt->children.empty()) check_expr(stmt->children[0]);
+            loop_depth_++;
             for (size_t i = 1; i < stmt->children.size(); i++) check_stmt(stmt->children[i]);
+            loop_depth_--;
             break;
         }
 
@@ -1643,11 +1690,13 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                 sym.is_used = true;
                 declare_sym(sym);
             }
+            loop_depth_++;
             for (size_t i = 1; i < stmt->children.size(); i++) {
                 auto& c = stmt->children[i];
                 if (c && c->kind == NodeKind::Block) check_block(c);
                 else if (c) check_stmt(c);
             }
+            loop_depth_--;
             symtab_.pop_scope();
             break;
         }
@@ -1672,6 +1721,18 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                     error("XP2067", stmt->span,
                           "a closure cannot be beamed: it has no printable value",
                           4, "call it and beam the result, e.g. `beam f(21)`");
+                else if (!t.empty() && t != "auto" && t != "str" && t != "bool" &&
+                         t != "char" && !is_numeric_type_name(t) &&
+                         t[0] != '*')
+                    // Aggregates (Vec/Map/Set/forge/enum/tuple) have
+                    // no beam rendering on any backend; without this
+                    // check the transpiler leaked a raw C++ compiler
+                    // error and native reported unsupported.
+                    error("XP2073", stmt->span,
+                          "a value of type `" + t + "` cannot be beamed: "
+                          "only numbers, bool, char and str print directly",
+                          4, "beam a field or element, e.g. `beam v.len()` "
+                             "or `beam p.x`, or build a str with an f-string");
             }
             break;
         }

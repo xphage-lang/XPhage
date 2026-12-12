@@ -30,7 +30,7 @@ using namespace xphage::ir;
 namespace {
 
 // ── Value types ───────────────────────────────────────────────
-enum class Kind { Unknown, Int, Float, Bool, Str, Char, Void, Closure, Ptr, Unsupported };
+enum class Kind { Unknown, Int, Float, Bool, Str, Char, Void, Closure, Ptr, Agg, Unsupported };
 struct VType {
     Kind kind = Kind::Unknown;
     int  width = 64;      // Int: 8/16/32/64
@@ -47,10 +47,14 @@ VType vt_float(bool f32 = false) { VType t; t.kind = Kind::Float; t.f32 = f32; r
 VType vt_simple(Kind k) { VType t; t.kind = k; return t; }
 VType vt_unsupported(const std::string& n) { VType t; t.kind = Kind::Unsupported; t.name = n; return t; }
 VType vt_closure(const std::string& fn_type) { VType t; t.kind = Kind::Closure; t.name = fn_type; return t; }
+VType vt_agg(const std::string& n) { VType t; t.kind = Kind::Agg; t.name = n; return t; }
 bool scalar_kind(Kind k) {
+    // Agg is one machine word too (pointer to the heap block /
+    // XpVec / XpHMap / XpHSet), so it crosses registers, closure
+    // environments and call boundaries exactly like Ptr.
     return k == Kind::Int || k == Kind::Float || k == Kind::Bool ||
            k == Kind::Str || k == Kind::Char || k == Kind::Closure ||
-           k == Kind::Ptr;
+           k == Kind::Ptr || k == Kind::Agg;
 }
 
 std::string strip_ownership(std::string t) {
@@ -88,6 +92,14 @@ VType type_from_name(const std::string& raw) {
     // register exactly like int -- the extern ABI needs nothing more.
     if (t.compare(0, 5, "*mut ") == 0 || t.compare(0, 7, "*const ") == 0)
         return vt_simple(Kind::Ptr);
+    // Aggregate values (v0.1.2 native parity): Vec/Map/Set, tuple,
+    // forge and enum types (incl. monomorphised Name__args and
+    // generic Name<args>) are heap-block pointers. Sema has
+    // already validated the name; layout comes from the module's
+    // type/enum declarations at descriptor-build time.
+    if (!t.empty() && (t[0] == '(' ||
+        std::isalpha((unsigned char)t[0]) || t[0] == '_'))
+        return vt_agg(t);
     return vt_unsupported(t);
 }
 
@@ -101,9 +113,11 @@ VType type_from_ir(IRType t, const std::string& type_name) {
         case IRType::Struct: return type_from_name(type_name);
         case IRType::Ptr:
             if (type_name.rfind("$env:", 0) == 0) return vt_simple(Kind::Ptr);
-            return vt_unsupported("pointer to '" +
-                (type_name.empty() ? std::string("?") : strip_ownership(type_name)) +
-                "' (method self / reference parameter)");
+            // Implicit method self: Ptr to the receiver aggregate.
+            // The word is the aggregate pointer itself (mutation
+            // through self must be visible to the caller).
+            if (!type_name.empty()) return vt_agg(strip_ownership(type_name));
+            return vt_unsupported("pointer with no pointee type");
         case IRType::Array: return vt_unsupported("array");
         case IRType::Func: return vt_closure(type_name);
         case IRType::Auto:
@@ -122,6 +136,7 @@ std::string type_desc(const VType& t) {
         case Kind::Void: return "void";
         case Kind::Closure: return t.name.empty() ? "closure" : t.name;
         case Kind::Ptr: return "pointer";
+        case Kind::Agg: return t.name;
         case Kind::Unsupported: return t.name;
         default: return "unknown";
     }
@@ -802,8 +817,19 @@ struct Codegen {
             if (fn.name == "main" && !sig.ret.known()) sig.ret = vt_int(64);
             if (fn.name != "main" && !sig.ret.known()) sig.ret = vt_simple(Kind::Void);
             for (auto& p : fn.params) sig.params.push_back(type_from_ir(p.type, p.type_name));
-            if (!fns.emplace(fn.name, sig).second)
-                return fail("xil-native: duplicate pulse definition '" + fn.name + "'");
+            auto inserted = fns.emplace(fn.name, sig);
+            if (!inserted.second) {
+                // Duplicate extern/signature-only declarations of
+                // the same runtime helper (io and net both declare
+                // xprt_byte_str) are one symbol, not a conflict.
+                // A duplicate with a body on both sides is.
+                bool existing_decl = inserted.first->second.fn->blocks.empty();
+                bool this_decl = fn.blocks.empty();
+                if (!existing_decl && !this_decl)
+                    return fail("xil-native: duplicate pulse definition '" + fn.name + "'");
+                if (existing_decl && !this_decl)
+                    inserted.first->second = sig;
+            }
         }
         auto main_it = fns.find("main");
         if (main_it == fns.end() || main_it->second.fn->blocks.empty())
@@ -863,7 +889,16 @@ struct Codegen {
             if (!g.init_value.empty() && !init.is_literal)
                 return fail(unsupported("main", "global '" + g.name +
                     "' with non-constant initializer '" + g.init_value + "'"));
-            if (gi.type.kind == Kind::Str) {
+            if (gi.type.kind == Kind::Agg) {
+                // Empty aggregate created in main prologue via
+                // xprt_agg_clone(NULL, desc) (empty shape).
+                if (!g.init_value.empty())
+                    return fail(unsupported("main", "aggregate global '" +
+                        g.name + "' with an initializer"));
+                e.defined.push_back({gi.sym, 4, e.bss_size, 8, false});
+                e.bss_size += 8;
+                agg_globals.push_back({gi.sym, gi.type.name});
+            } else if (gi.type.kind == Kind::Str) {
                 // XpStr* created lazily? No: store pointer slot in .bss and
                 // initialize in main prologue via xprt_str_new. Record it.
                 e.defined.push_back({gi.sym, 4, e.bss_size, 8, false});
@@ -887,7 +922,146 @@ struct Codegen {
         return true;
     }
     std::vector<std::pair<std::string, std::string>> str_globals; // sym, initial text
+    std::vector<std::pair<std::string, std::string>> agg_globals; // sym, type name
 };
+
+
+// ── Aggregate layout / clone descriptors ──────────────────────
+// Descriptor grammar is documented in xprt.h (xprt_agg_clone /
+// xprt_agg_eq). Layout: Vec/Map/Set are the runtime container
+// pointers; forge/tuple are word blocks in field order; enum is
+// [tag][payload...] sized to the widest variant.
+struct AggLayout {
+    const IRTypeDecl* forge = nullptr;
+    const IREnumDecl* enm = nullptr;
+    std::vector<std::string> args;      // Vec/Map/Set/tuple parts
+    std::string kind;                   // Vec Map Set Tuple Forge Enum Unknown
+};
+AggLayout agg_layout(const IRModule& mod, const std::string& raw) {
+    AggLayout L;
+    std::string t = strip_ownership(raw);
+    auto inner_args = [&](const std::string& pre) {
+        std::string in = t.substr(pre.size(), t.size() - pre.size() - 1);
+        return xphage::fntype::split_top_level(in);
+    };
+    if (t.rfind("Vec<", 0) == 0 && t.back() == '>') { L.kind = "Vec"; L.args = inner_args("Vec<"); return L; }
+    if (t.rfind("Map<", 0) == 0 && t.back() == '>') { L.kind = "Map"; L.args = inner_args("Map<"); return L; }
+    if (t.rfind("Set<", 0) == 0 && t.back() == '>') { L.kind = "Set"; L.args = inner_args("Set<"); return L; }
+    if (!t.empty() && t.front() == '(' && t.back() == ')') {
+        L.kind = "Tuple";
+        L.args = xphage::fntype::split_top_level(t.substr(1, t.size() - 2));
+        return L;
+    }
+    for (auto& d : mod.types) if (d.name == t) { L.kind = "Forge"; L.forge = &d; return L; }
+    for (auto& d : mod.enums) if (d.name == t) { L.kind = "Enum"; L.enm = &d; return L; }
+    // Generic spelling Name<args> whose monomorphised decl is
+    // Name__args: try that before giving up.
+    size_t lt = t.find('<');
+    if (lt != std::string::npos && t.back() == '>') {
+        std::string mangled = t.substr(0, lt);
+        for (auto& a : xphage::fntype::split_top_level(
+                 t.substr(lt + 1, t.size() - lt - 2))) {
+            std::string clean;
+            for (char c : a) clean += std::isalnum((unsigned char)c) ? c : '_';
+            mangled += "__" + clean;
+        }
+        AggLayout m = agg_layout(mod, mangled);
+        if (m.kind != "Unknown") return m;
+    }
+    L.kind = "Unknown";
+    return L;
+}
+std::string param_type_name(const IRParam& p) {
+    if (!p.type_name.empty()) return strip_ownership(p.type_name);
+    switch (p.type) {
+        case IRType::I64: return "int";
+        case IRType::F64: return "float";
+        case IRType::Bool: return "bool";
+        case IRType::String: return "str";
+        case IRType::Func: return "pulse() -> int";
+        case IRType::Ptr: return "*mut int";
+        default: return "int";
+    }
+}
+std::string agg_descriptor(const IRModule& mod, const std::string& raw,
+                           int depth = 0) {
+    std::string t = strip_ownership(raw);
+    VType vt = type_from_name(t);
+    switch (vt.kind) {
+        case Kind::Str: return "s";
+        case Kind::Float: return "f";
+        case Kind::Closure: return "k";
+        case Kind::Ptr: return "p";
+        case Kind::Agg: break;
+        default: return "i";
+    }
+    if (depth > 12) return "p"; // recursive type: shallow at the cycle
+    AggLayout L = agg_layout(mod, t);
+    auto join = [&](const std::vector<std::string>& parts) {
+        std::string out;
+        for (size_t i = 0; i < parts.size(); i++) {
+            if (i) out += ",";
+            out += agg_descriptor(mod, parts[i], depth + 1);
+        }
+        return out;
+    };
+    if (L.kind == "Vec" && L.args.size() == 1)
+        return "V<" + agg_descriptor(mod, L.args[0], depth + 1) + ">";
+    if (L.kind == "Map" && L.args.size() == 2)
+        return "M<" + join(L.args) + ">";
+    if (L.kind == "Set" && L.args.size() == 1)
+        return "S<" + agg_descriptor(mod, L.args[0], depth + 1) + ">";
+    if (L.kind == "Tuple") return "F<" + join(L.args) + ">";
+    if (L.kind == "Forge") {
+        std::vector<std::string> fs;
+        for (auto& f : L.forge->fields) fs.push_back(param_type_name(f));
+        return "F<" + join(fs) + ">";
+    }
+    if (L.kind == "Enum") {
+        std::string out = "E<";
+        for (size_t v = 0; v < L.enm->variants.size(); v++) {
+            if (v) out += ";";
+            std::vector<std::string> ps;
+            for (auto& pl : L.enm->variants[v].payload)
+                ps.push_back(param_type_name(pl));
+            out += join(ps);
+        }
+        return out + ">";
+    }
+    return "p"; // opaque handle type: pointer copy
+}
+int agg_block_words(const IRModule& mod, const std::string& raw) {
+    AggLayout L = agg_layout(mod, raw);
+    if (L.kind == "Forge") return std::max<size_t>(1, L.forge->fields.size());
+    if (L.kind == "Tuple") return std::max<size_t>(1, L.args.size());
+    if (L.kind == "Enum") {
+        size_t mx = 0;
+        for (auto& v : L.enm->variants) mx = std::max(mx, v.payload.size());
+        return (int)(1 + mx);
+    }
+    return 1;
+}
+// Field type of a forge/tuple aggregate, "" when unknown.
+std::string agg_field_type(const IRModule& mod, const std::string& raw,
+                           const std::string& field, int* index_out) {
+    AggLayout L = agg_layout(mod, raw);
+    if (L.kind == "Forge") {
+        for (size_t i = 0; i < L.forge->fields.size(); i++)
+            if (L.forge->fields[i].name == field) {
+                if (index_out) *index_out = (int)i;
+                return param_type_name(L.forge->fields[i]);
+            }
+    }
+    if (L.kind == "Tuple") {
+        char* end = nullptr;
+        long idx = std::strtol(field.c_str(), &end, 10);
+        if (end && *end == '\0' && idx >= 0 && idx < (long)L.args.size()) {
+            if (index_out) *index_out = (int)idx;
+            return L.args[idx];
+        }
+    }
+    return "";
+}
 
 struct FnGen {
     Codegen& cg;
@@ -895,6 +1069,10 @@ struct FnGen {
     const FnSig& sig;
     std::unordered_map<std::string, VType> reg_type;   // name -> type
     std::unordered_map<std::string, int32_t> slot;     // name -> rbp disp (locals/params)
+    // GEP result registers: the slot holds the ADDRESS of the
+    // field word inside the aggregate block, so reads dereference
+    // and stores write through (self.n += 1, o.inner.n = 8).
+    std::unordered_set<std::string> field_refs;
     // Closure captures: name -> (env offset, type). A lifted body's
     // first parameter is the environment pointer; capture reads/writes
     // go through it (shared-box semantics), never a local slot.
@@ -949,7 +1127,7 @@ struct FnGen {
         switch (ins.op) {
             case IROpcode::Alloca: {
                 if (ins.extra.rfind("struct:", 0) == 0)
-                    note_type(ins.dest, vt_unsupported("forge/struct value '" + ins.extra.substr(7) + "'"));
+                    note_type(ins.dest, vt_agg(ins.extra.substr(7)));
                 else if (ins.extra.rfind("flux:", 0) == 0)
                     note_type(ins.dest, vt_unsupported("flux value"));
                 else if (ins.extra == "lambda")
@@ -1010,12 +1188,51 @@ struct FnGen {
                 // Address of a plain variable: one word (the slot
                 // address), the FFI out-parameter shape.
                 note_type(ins.dest, vt_simple(Kind::Ptr)); break;
-            case IROpcode::GEPAddr:
-                note_type(ins.dest, vt_unsupported("address-of value")); break;
-            case IROpcode::Spawn:
-                note_type(ins.dest, vt_unsupported("constructed value '" + ins.extra + "'")); break;
-            case IROpcode::EnumMatch:
-                note_type(ins.dest, vt_simple(Kind::Bool)); break;
+            case IROpcode::GEP: case IROpcode::GEPAddr: {
+                if (!ins.operands.empty()) {
+                    VType bt = operand_type(ins.operands[0]);
+                    if (bt.kind == Kind::Agg) {
+                        std::string ft = agg_field_type(cg.mod, bt.name, ins.extra, nullptr);
+                        if (!ft.empty()) note_type(ins.dest, type_from_name(ft));
+                    }
+                }
+                break;
+            }
+            case IROpcode::Spawn: {
+                if (ins.extra == "tuple") {
+                    std::string tt = "(";
+                    for (size_t i = 0; i < ins.operands.size(); i++) {
+                        if (i) tt += ", ";
+                        VType ot = operand_type(ins.operands[i]);
+                        tt += ot.known() ? type_desc(ot) : "int";
+                    }
+                    note_type(ins.dest, vt_agg(tt + ")"));
+                } else {
+                    size_t cc = ins.extra.rfind("::");
+                    if (cc != std::string::npos)
+                        note_type(ins.dest, vt_agg(ins.extra.substr(0, cc)));
+                }
+                break;
+            }
+            case IROpcode::EnumMatch: {
+                note_type(ins.dest, vt_simple(Kind::Bool));
+                // payload binding register type from the enum decl
+                if (ins.operands.size() >= 3 && !ins.operands[1].empty()) {
+                    size_t dot = ins.extra.rfind('.');
+                    if (dot != std::string::npos) {
+                        AggLayout L = agg_layout(cg.mod, ins.extra.substr(0, dot));
+                        std::string var = ins.extra.substr(dot + 1);
+                        long idx = std::strtol(ins.operands[2].c_str(), nullptr, 10);
+                        if (L.enm)
+                            for (auto& v : L.enm->variants)
+                                if (v.name == var && idx >= 0 &&
+                                    idx < (long)v.payload.size())
+                                    note_type(ins.operands[1],
+                                        type_from_name(param_type_name(v.payload[idx])));
+                    }
+                }
+                break;
+            }
             case IROpcode::Proc: case IROpcode::Env:
                 note_type(ins.dest, vt_simple(Kind::Str)); break;
             case IROpcode::MakeClosure: {
@@ -1035,7 +1252,7 @@ struct FnGen {
                 if (bad)
                     note_type(ins.dest, vt_unsupported(
                         "closure capturing a value of type '" + bad_ty +
-                        "' (native closures capture scalar/str/closure values only)"));
+                        "' (native closures capture scalar/str/closure/aggregate values only)"));
                 else
                     note_type(ins.dest, vt_closure(ft));
                 break;
@@ -1057,6 +1274,27 @@ struct FnGen {
     }
     VType call_ret_type(const IRInstr& ins) {
         const std::string& callee = ins.extra;
+        if (callee.rfind("$coll", 0) == 0 && !ins.operands.empty()) {
+            std::string method = callee.substr(callee.find(':') + 1);
+            VType rt = operand_type(ins.operands[0]);
+            AggLayout L = rt.kind == Kind::Agg ? agg_layout(cg.mod, rt.name)
+                                               : AggLayout{};
+            if (method == "len" || method == "size") return vt_int(64);
+            if (method == "has" || method == "is_empty" || method == "add")
+                return vt_simple(Kind::Bool);
+            if (method == "remove") return vt_int(64);
+            if (method == "keys" && L.args.size() == 2)
+                return vt_agg("Vec<" + L.args[0] + ">");
+            if (method == "values" && L.args.size() == 2)
+                return vt_agg("Vec<" + L.args[1] + ">");
+            if (method == "to_vec" && L.args.size() == 1)
+                return vt_agg("Vec<" + L.args[0] + ">");
+            if (L.kind == "Vec" && L.args.size() == 1)
+                return type_from_name(L.args[0]);
+            if (L.kind == "Map" && L.args.size() == 2)
+                return type_from_name(L.args[1]);
+            return vt_simple(Kind::Void);
+        }
         if (callee == "xp_str_len" || callee == "xp_str_char_len_at") return vt_int(64);
         if (callee == "xp_str_byte_at") return vt_int(8, true);
         if (callee == "xp_str_char_at") return vt_simple(Kind::Char);
@@ -1075,6 +1313,10 @@ struct FnGen {
         for (auto& p : fn.params) names.insert(p.name);
         for (auto& blk : fn.blocks) for (auto& ins : blk.instrs) {
             if (!ins.dest.empty()) names.insert(reg_name(ins.dest));
+            // EnumMatch payload binding is a definition too.
+            if (ins.op == IROpcode::EnumMatch && ins.operands.size() >= 2 &&
+                !ins.operands[1].empty())
+                names.insert(reg_name(ins.operands[1]));
             for (auto& o : ins.operands)
                 if (is_reg(o) && !cg.globals.count(reg_name(o)))
                     names.insert(reg_name(o));
@@ -1111,7 +1353,11 @@ struct FnGen {
             }
             auto git = cg.globals.find(n);
             bool is_global = git != cg.globals.end() && !slot.count(n);
-            if (have.kind == Kind::Float) {
+            if (field_refs.count(n) && slot.count(n)) {
+                e().load_slot(0, slot[n]);   // rax = &field word
+                e().load_ptr(0, 0);          // rax = field value
+                if (have.kind == Kind::Float) e().movq_xmm_rax(0);
+            } else if (have.kind == Kind::Float) {
                 if (is_global) { e().load_sym(0, git->second.sym); e().movq_xmm_rax(0); }
                 else e().movsd_load_slot(0, slot[n]);
             } else {
@@ -1182,9 +1428,17 @@ struct FnGen {
             return unsup("conversion from " + type_desc(have) + " to closure");
         }
         if (want.kind == Kind::Ptr) {
-            if (have.kind == Kind::Ptr || have.kind == Kind::Int) return true;
+            if (have.kind == Kind::Ptr || have.kind == Kind::Int ||
+                have.kind == Kind::Agg) return true;
             return unsup("conversion from " + type_desc(have) + " to pointer");
         }
+        if (want.kind == Kind::Agg) {
+            if (have.kind == Kind::Agg || have.kind == Kind::Ptr ||
+                have.kind == Kind::Int) return true;
+            return unsup("conversion from " + type_desc(have) + " to " + want.name);
+        }
+        if (have.kind == Kind::Agg)
+            return unsup("conversion from " + have.name + " to " + type_desc(want));
         if (have.kind == Kind::Ptr && want.kind == Kind::Int)
             return true; // ptr -> int: the word itself, no code needed
         if (have.kind == Kind::Closure || have.kind == Kind::Ptr)
@@ -1317,14 +1571,44 @@ struct FnGen {
             auto it = reg_type.find(n);
             if (it == reg_type.end() || !owned_kind(it->second.kind)) continue;
             if (captures_.count(n)) continue;  // env-owned, not a local slot
+            if (field_refs.count(n)) continue; // slot holds &field, not the value
             e().load_slot(0, disp);
             release_rax(it->second.kind);
             e().mov_imm32(0, 0);
             e().store_slot(disp, 0);
         }
     }
+    // Deep-copy the aggregate pointer in rax per its type
+    // descriptor (value semantics); result in rax.
+    bool clone_agg_rax(const std::string& type_name) {
+        // Direct register call (no arg-temp staging), so callers
+        // may hold staged arguments in arg temps across a clone.
+        std::string desc = agg_descriptor(cg.mod, type_name);
+        e().mov_rr(7, 0);                            // rdi = value
+        std::string sym = e().intern_rodata(desc, true);
+        e().lea_sym(6, sym);                         // rsi = desc
+        e().externs.insert("xprt_agg_clone");
+        e().call_sym("xprt_agg_clone");              // rax = copy
+        return true;
+    }
+    // Copy a value word in rax for storage into an aggregate
+    // slot/element/payload: agg deep-clone, str/closure retain.
+    bool copy_word_rax(VType t) {
+        if (t.kind == Kind::Agg) return clone_agg_rax(t.name);
+        if (owned_kind(t.kind)) retain_rax(t.kind);
+        return true;
+    }
     // Store rax/xmm0 (already converted to t) into dest register/global.
     bool store_dest(const std::string& dest, VType t) {
+        // GEP field reference: write through the field address.
+        if (field_refs.count(reg_name(dest)) && slot.count(reg_name(dest))) {
+            if (owned_kind(t.kind)) retain_rax(t.kind);
+            if (t.kind == Kind::Float) e().movq_rax_xmm(0);
+            e().mov_rr(1, 0);                        // rcx = value
+            e().load_slot(0, slot[reg_name(dest)]);  // rax = &field
+            e().store_ptr_off(0, 0, 1);
+            return true;
+        }
         if (owned_kind(t.kind)) {
             // retain new, release old, then store
             stage_rax(31);
@@ -1467,6 +1751,15 @@ struct FnGen {
                 e().store_slot(arg_temp(0), 7);
                 e().store_slot(arg_temp(1), 6);
                 if (!call_runtime("xprt_args_init", {vt_int(32), vt_int(64)})) return false;
+                for (auto& [gsym, tname] : cg.agg_globals) {
+                    e().mov_imm32(7, 0);
+                    std::string rsym = e().intern_rodata(
+                        agg_descriptor(cg.mod, tname), true);
+                    e().lea_sym(6, rsym);
+                    e().externs.insert("xprt_agg_clone");
+                    e().call_sym("xprt_agg_clone");
+                    e().store_sym(gsym, 0);
+                }
                 for (auto& [gsym, text] : cg.str_globals) {
                     std::string rsym = e().intern_rodata(text, true);
                     e().lea_sym(7, rsym);
@@ -1497,6 +1790,17 @@ struct FnGen {
                     e().load_slot(0, slot[fn.params[i].name]);
                     retain_rax(t.kind);
                 }
+                // Aggregate parameters are copies (value
+                // semantics), except implicit self, whose
+                // mutation must reach the caller.
+                for (size_t i = 0; i < fn.params.size(); i++) {
+                    VType t = sig.params[i];
+                    if (t.kind != Kind::Agg) continue;
+                    if (fn.params[i].name == "self") continue;
+                    e().load_slot(0, slot[fn.params[i].name]);
+                    if (!clone_agg_rax(t.name)) return false;
+                    e().store_slot(slot[fn.params[i].name], 0);
+                }
             }
         }
         for (auto& blk : fn.blocks) {
@@ -1524,12 +1828,46 @@ struct FnGen {
             case IROpcode::Alloca: {
                 VType t = operand_type(ins.dest);
                 if (t.kind == Kind::Unsupported) return unsup(t.name);
-                // slot already zeroed in prologue; on loop re-entry
-                // release the previous iteration's owned value first
                 std::string n = reg_name(ins.dest);
                 if (owned_kind(t.kind) && slot.count(n) && !captures_.count(n)) {
                     e().load_slot(0, slot[n]);
                     release_rax(t.kind);
+                }
+                // struct:<type> is a fresh aggregate value (spawn
+                // target); a plain alloca is a variable slot that
+                // starts zeroed and is stored into next.
+                if (ins.extra.rfind("struct:", 0) == 0 && t.kind == Kind::Agg) {
+                    AggLayout L = agg_layout(cg.mod, t.name);
+                    if (L.kind == "Vec") {
+                        e().externs.insert("xprt_vec_new");
+                        e().call_sym("xprt_vec_new");
+                    } else if (L.kind == "Map" || L.kind == "Set") {
+                        bool is_map = L.kind == "Map";
+                        std::string key_t = L.args.empty() ? "int" : L.args[0];
+                        VType kt = type_from_name(key_t);
+                        if (kt.kind == Kind::Agg) {
+                            // composite key: flattened word block
+                            int kw = agg_block_words(cg.mod, key_t);
+                            // enum key block is tag+payload; forge
+                            // key block is its fields (runtime
+                            // hashes/compares by content)
+                            e().mov_imm32(7, kw);
+                            std::string sym = is_map ? "xprt_hmap_new_blob"
+                                                     : "xprt_hset_new_blob";
+                            e().externs.insert(sym); e().call_sym(sym);
+                        } else {
+                            e().mov_imm32(7, kt.kind == Kind::Str ? 1 : 0);
+                            std::string sym = is_map ? "xprt_hmap_new"
+                                                     : "xprt_hset_new";
+                            e().externs.insert(sym); e().call_sym(sym);
+                        }
+                    } else {
+                        int words = agg_block_words(cg.mod, t.name);
+                        e().mov_imm32(7, words * 8);
+                        e().externs.insert("xprt_env_alloc");
+                        e().call_sym("xprt_env_alloc");
+                    }
+                    return store_dest(ins.dest, t);
                 }
                 e().mov_imm32(0, 0);
                 return store_dest(ins.dest, vt_int(64));
@@ -1547,6 +1885,13 @@ struct FnGen {
             case IROpcode::AddrOf: {
                 if (ins.operands.size() != 1 || !is_reg(ins.operands[0]))
                     return unsup("address-of a non-variable");
+                // Aggregate receiver: self is the aggregate
+                // pointer value itself, not &slot.
+                VType ot = operand_type(ins.operands[0]);
+                if (ot.kind == Kind::Agg) {
+                    if (!load_operand(ins.operands[0], ot)) return false;
+                    return store_dest(ins.dest, ot);
+                }
                 std::string n = reg_name(ins.operands[0]);
                 auto git = cg.globals.find(n);
                 if (git != cg.globals.end() && !slot.count(n)) e().lea_sym(0, git->second.sym);
@@ -1626,13 +1971,10 @@ struct FnGen {
             }
             case IROpcode::MakeClosure: return emit_make_closure(ins);
             case IROpcode::CallClosure: return emit_call_closure(ins);
-            case IROpcode::Spawn:
-                return unsup("construction of '" + ins.extra +
-                             "' (forge/enum/tuple/collection value)");
+            case IROpcode::Spawn: return emit_spawn(ins);
             case IROpcode::GEP: case IROpcode::GEPAddr:
-                return unsup("field access '." + ins.extra + "' on a forge/struct value");
-            case IROpcode::EnumMatch:
-                return unsup("probe/diverge on enum variant '" + ins.extra + "'");
+                return emit_gep(ins);
+            case IROpcode::EnumMatch: return emit_enum_match(ins);
             case IROpcode::Phi:
                 return unsup("phi node (not produced by current IR lowering)");
             case IROpcode::Emit: case IROpcode::Absorb:
@@ -1645,6 +1987,176 @@ struct FnGen {
             default:
                 return unsup("opcode '" + ir_opcode_name(ins.op) + "'");
         }
+    }
+
+
+    // Tuple / enum-variant construction: zeroed word block,
+    // payload words copied in (agg cloned, str/closure retained).
+    bool emit_spawn(const IRInstr& ins) {
+        VType dt = operand_type(ins.dest);
+        if (dt.kind != Kind::Agg)
+            return unsup("construction of '" + ins.extra + "'");
+        int tag = -1;
+        std::vector<std::string> payload_types;
+        if (ins.extra != "tuple") {
+            size_t cc = ins.extra.rfind("::");
+            if (cc == std::string::npos)
+                return unsup("construction of '" + ins.extra + "'");
+            AggLayout L = agg_layout(cg.mod, ins.extra.substr(0, cc));
+            std::string var = ins.extra.substr(cc + 2);
+            if (!L.enm)
+                return unsup("enum construction '" + ins.extra +
+                             "' with no enum declaration in the module");
+            for (size_t v = 0; v < L.enm->variants.size(); v++)
+                if (L.enm->variants[v].name == var) {
+                    tag = (int)v;
+                    for (auto& pl : L.enm->variants[v].payload)
+                        payload_types.push_back(param_type_name(pl));
+                }
+            if (tag < 0)
+                return unsup("enum variant '" + ins.extra + "' not declared");
+        } else {
+            AggLayout L = agg_layout(cg.mod, dt.name);
+            payload_types = L.args;
+        }
+        if (ins.operands.size() > 20)
+            return unsup("construction with more than 20 payload values");
+        for (size_t i = 0; i < ins.operands.size(); i++) {
+            VType pt = i < payload_types.size()
+                ? type_from_name(payload_types[i])
+                : operand_type(ins.operands[i]);
+            if (!pt.known()) pt = vt_int(64);
+            if (!load_operand(ins.operands[i], pt)) return false;
+            if (pt.kind == Kind::Float) stage_xmm0((int)i + 1);
+            else {
+                if (!copy_word_rax(pt)) return false;
+                stage_rax((int)i + 1);
+            }
+        }
+        int words = agg_block_words(cg.mod, dt.name);
+        e().mov_imm32(7, words * 8);
+        e().externs.insert("xprt_env_alloc");
+        e().call_sym("xprt_env_alloc");            // rax = block
+        stage_rax(0);
+        int base = tag >= 0 ? 1 : 0;
+        if (tag >= 0) {
+            e().mov_imm32(1, tag);
+            e().load_slot(0, arg_temp(0));
+            e().store_ptr_off(0, 0, 1);
+        }
+        for (size_t i = 0; i < ins.operands.size(); i++) {
+            e().load_slot(1, arg_temp((int)i + 1));  // rcx = payload
+            e().load_slot(0, arg_temp(0));
+            e().store_ptr_off(0, (int32_t)(8 * (base + (int)i)), 1);
+        }
+        e().load_slot(0, arg_temp(0));
+        return store_dest(ins.dest, dt);
+    }
+
+    // Field access. GEP dest is a field reference (slot holds
+    // &field word); GEPAddr dest holds the field value itself
+    // (aggregate method receiver / $collptr receiver).
+    bool emit_gep(const IRInstr& ins) {
+        if (ins.operands.empty()) return unsup("field access with no object");
+        VType bt = operand_type(ins.operands[0]);
+        if (bt.kind != Kind::Agg)
+            return unsup("field access '." + ins.extra + "' on " + type_desc(bt));
+        int idx = -1;
+        std::string ft = agg_field_type(cg.mod, bt.name, ins.extra, &idx);
+        if (idx < 0)
+            return unsup("field '." + ins.extra + "' of '" + bt.name +
+                         "' (no such field in the module declaration)");
+        if (!load_operand(ins.operands[0], bt)) return false;
+        // rax = aggregate block; field address = rax + idx*8.
+        // Null aggregate (never assigned): panic, never segfault.
+        e().test_rr(0, 0);
+        std::string l_ok = unique_label("gep_ok");
+        e().jcc_label(5, l_ok);
+        {
+            std::string msg = e().intern_rodata(
+                "field access on an empty aggregate value", true);
+            e().lea_sym(7, msg);
+            e().externs.insert("xprt_str_new"); e().call_sym("xprt_str_new");
+            e().mov_rr(7, 0);
+            e().externs.insert("xprt_panic"); e().call_sym("xprt_panic");
+            e().bytes({0x0F, 0x0B});
+        }
+        e().label(l_ok);
+        if (idx > 0) e().alu_imm(0, 0, idx * 8);   // add rax, idx*8
+        // GEP and GEPAddr both yield a field reference natively:
+        // reads dereference to the field value (aggregate method
+        // / $collptr receivers get the aggregate pointer), and a
+        // null-aggregate write-back in $coll handling can store
+        // the created container into the real field.
+        field_refs.insert(reg_name(ins.dest));
+        // store the address directly (store_dest would write
+        // through the field reference we are creating)
+        std::string n = reg_name(ins.dest);
+        if (!slot.count(n)) return unsup("field reference with no storage");
+        e().store_slot(slot[n], 0);
+        return true;
+    }
+
+    // probe/diverge on an enum: compare tag, extract payload
+    // binding (copied: agg cloned, str/closure retained).
+    bool emit_enum_match(const IRInstr& ins) {
+        if (ins.operands.empty()) return unsup("enum probe with no subject");
+        size_t dot = ins.extra.rfind('.');
+        if (dot == std::string::npos)
+            return unsup("enum probe '" + ins.extra + "'");
+        AggLayout L = agg_layout(cg.mod, ins.extra.substr(0, dot));
+        std::string var = ins.extra.substr(dot + 1);
+        if (!L.enm)
+            return unsup("enum probe '" + ins.extra +
+                         "' with no enum declaration in the module");
+        int tag = -1;
+        std::vector<std::string> payload_types;
+        for (size_t v = 0; v < L.enm->variants.size(); v++)
+            if (L.enm->variants[v].name == var) {
+                tag = (int)v;
+                for (auto& pl : L.enm->variants[v].payload)
+                    payload_types.push_back(param_type_name(pl));
+            }
+        if (tag < 0) return unsup("enum variant '" + ins.extra + "' not declared");
+        VType st = operand_type(ins.operands[0]);
+        if (!load_operand(ins.operands[0],
+                          st.kind == Kind::Agg ? st : vt_int(64)))
+            return false;
+        stage_rax(0);                               // subject block
+        e().test_rr(0, 0);
+        std::string l_null = unique_label("enm_null");
+        std::string l_done = unique_label("enm_done");
+        e().jcc_label(4, l_null);                   // je: empty -> no match
+        e().load_ptr(0, 0);                         // rax = tag
+        e().alu_imm(7, 0, tag);                     // cmp rax, tag
+        e().setcc(4, 0); e().movzx_byte(0);         // sete
+        stage_rax(1);                               // match flag
+        // Payload binding extraction, only on a tag match: the
+        // payload word of a different variant has a different
+        // type, so cloning it as this variant's payload would
+        // dereference garbage (Result<Listener, MyErr> probing
+        // Err first cloned the Listener block as an MyErr).
+        std::string l_skip = unique_label("enm_skip");
+        if (ins.operands.size() >= 3 && !ins.operands[1].empty()) {
+            e().load_slot(0, arg_temp(1));
+            e().test_rr(0, 0);
+            e().jcc_label(4, l_skip);               // je: no match
+            long idx = std::strtol(ins.operands[2].c_str(), nullptr, 10);
+            VType pt = idx >= 0 && idx < (long)payload_types.size()
+                ? type_from_name(payload_types[idx]) : vt_int(64);
+            e().load_slot(0, arg_temp(0));
+            e().load_ptr_off(0, 0, (int32_t)(8 * (1 + idx)));
+            if (pt.kind == Kind::Float) e().movq_xmm_rax(0);
+            else if (!copy_word_rax(pt)) return false;
+            if (!store_dest(ins.operands[1], pt)) return false;
+            e().label(l_skip);
+        }
+        e().load_slot(0, arg_temp(1));
+        e().jmp_label(l_done);
+        e().label(l_null);
+        e().mov_imm32(0, 0);
+        e().label(l_done);
+        return store_dest(ins.dest, vt_simple(Kind::Bool));
     }
 
     // Closure value: a refcounted box {fn ptr, env ptr} plus a
@@ -1670,10 +2182,15 @@ struct FnGen {
             VType ct = type_from_name(caps[i].second);
             if (!scalar_kind(ct.kind))
                 return unsup("closure capturing a value of type '" + caps[i].second +
-                             "' (native closures capture scalar/str/closure values only)");
+                             "' (native closures capture scalar/str/closure/aggregate values only)");
             if (!load_operand(ins.operands[i], ct)) return false;
             if (ct.kind == Kind::Float) stage_xmm0((int)i);
-            else stage_rax((int)i);
+            else {
+                // Captures snapshot: aggregates are copied.
+                if (ct.kind == Kind::Agg && !clone_agg_rax(ct.name))
+                    return false;
+                stage_rax((int)i);
+            }
         }
         // retain str/closure captures into the env
         for (size_t i = 0; i < caps.size(); i++) {
@@ -1718,13 +2235,13 @@ struct FnGen {
             VType vt = type_from_name(pt);
             if (!scalar_kind(vt.kind))
                 return unsup("closure parameter of type '" + pt +
-                             "' (native closures take scalar/str/closure parameters only)");
+                             "' (native closures take scalar/str/closure/aggregate parameters only)");
             arg_types.push_back(vt);
         }
         VType rt = type_from_name(r.empty() ? "void" : r);
         if (rt.kind != Kind::Void && !scalar_kind(rt.kind))
             return unsup("closure returning '" + r +
-                         "' (native closures return scalar/str/closure values only)");
+                         "' (native closures return scalar/str/closure/aggregate values only)");
         // callee box, empty guard, fn/env extraction
         if (!load_operand(ins.operands[0], vt_closure(ins.extra))) return false;
         stage_rax(29);                                     // box
@@ -1781,6 +2298,8 @@ struct FnGen {
             // The returned str/closure carries one owned reference
             // to the caller, retained before frame slots release.
             if (owned_kind(want.kind)) retain_rax(want.kind);
+            if (want.kind == Kind::Agg && !clone_agg_rax(want.name))
+                return false;
             stage_rax(31);
             release_all_owned_slots();
             e().load_slot(0, arg_temp(31));
@@ -1829,6 +2348,10 @@ struct FnGen {
             VType dst_reg_type = is_reg(dst) ? operand_type(dst) : VType{};
             (void)dst_reg_type;
             if (!load_operand(src, dt)) return false;
+            // Assignment copies aggregates (value semantics):
+            // q = p then q.x = 9 leaves p unchanged.
+            if (dt.kind == Kind::Agg && !clone_agg_rax(dt.name))
+                return false;
             return store_dest(dst, dt);
         }
         // compound: dst = dst <op> src, computed in ins.ty if given
@@ -1982,6 +2505,26 @@ struct FnGen {
         if (ins.operands.size() != 2) return unsup("comparison with bad operands");
         VType a = operand_type(ins.operands[0]);
         VType b = operand_type(ins.operands[1]);
+        if (a.kind == Kind::Agg || b.kind == Kind::Agg) {
+            if (ins.op != IROpcode::Eq && ins.op != IROpcode::Ne)
+                return unsup("ordering comparison on aggregate value '" +
+                             (a.kind == Kind::Agg ? a.name : b.name) + "'");
+            VType at = a.kind == Kind::Agg ? a : b;
+            if (!load_operand(ins.operands[0], at)) return false;
+            stage_rax(0);
+            if (!load_operand(ins.operands[1], at)) return false;
+            stage_rax(1);
+            e().load_slot(7, arg_temp(0));           // rdi = lhs
+            e().load_slot(6, arg_temp(1));           // rsi = rhs
+            std::string rsym = e().intern_rodata(
+                agg_descriptor(cg.mod, at.name), true);
+            e().lea_sym(2, rsym);                    // rdx = desc
+            e().externs.insert("xprt_agg_eq");
+            e().call_sym("xprt_agg_eq");
+            e().extend_rax(32, false);
+            if (ins.op == IROpcode::Ne) e().alu_imm(6, 0, 1);
+            return store_dest(ins.dest, vt_simple(Kind::Bool));
+        }
         // string comparison via xprt_str_cmp
         if (a.kind == Kind::Str || b.kind == Kind::Str) {
             // probe patterns carry the literal unquoted (diverge "b" -> operand b)
@@ -2062,10 +2605,153 @@ struct FnGen {
         return store_dest(ins.dest, vt_simple(Kind::Bool));
     }
 
+
+    // Vec/Map/Set method ($coll:/$collptr:) via xprt containers.
+    // Elements/values are copied in (agg clone, str/closure
+    // retain); a null receiver (uninitialised aggregate field,
+    // which other backends default-construct) is created empty
+    // and written back to the receiver slot/field.
+    bool emit_coll(const IRInstr& ins) {
+        std::string method = ins.extra.substr(ins.extra.find(':') + 1);
+        if (ins.operands.empty()) return unsup("collection method with no receiver");
+        VType rt = operand_type(ins.operands[0]);
+        if (rt.kind != Kind::Agg)
+            return unsup("collection method '" + method + "' on " + type_desc(rt));
+        AggLayout L = agg_layout(cg.mod, rt.name);
+        if (L.kind != "Vec" && L.kind != "Map" && L.kind != "Set")
+            return unsup("collection method '" + method + "' on '" + rt.name + "'");
+        // argument types by method shape
+        std::vector<VType> arg_types;
+        auto elem_t = [&] { return L.args.empty() ? vt_int(64)
+                                                  : type_from_name(L.args[0]); };
+        auto val_t = [&] { return L.args.size() < 2 ? vt_int(64)
+                                                    : type_from_name(L.args[1]); };
+        bool copy_arg2 = false; // element/value copied into container
+        if (method == "push" || method == "add") {
+            arg_types = {elem_t()}; copy_arg2 = true;
+        } else if (method == "get" || method == "at" || method == "remove_at") {
+            arg_types = {L.kind == "Map" ? elem_t() : vt_int(64)};
+        } else if (method == "set") {
+            arg_types = L.kind == "Map" ? std::vector<VType>{elem_t(), val_t()}
+                                        : std::vector<VType>{vt_int(64), elem_t()};
+            copy_arg2 = true;
+        } else if (method == "get_or") {
+            arg_types = {elem_t(), val_t()}; copy_arg2 = true;
+        } else if (method == "has" || method == "remove") {
+            arg_types = {elem_t()};
+        }
+        if (ins.operands.size() - 1 != arg_types.size() &&
+            !(method == "len" || method == "size" || method == "pop" ||
+              method == "clear" || method == "is_empty" ||
+              method == "first" || method == "last" ||
+              method == "keys" || method == "values" || method == "to_vec"))
+            return unsup("collection method '" + method + "' with " +
+                         std::to_string(ins.operands.size() - 1) + " arguments");
+        // receiver, null-ensured
+        if (!load_operand(ins.operands[0], rt)) return false;
+        e().test_rr(0, 0);
+        std::string l_ok = unique_label("coll_ok");
+        std::string l_ready = unique_label("coll_ready");
+        e().jcc_label(5, l_ok);
+        if (!clone_agg_rax(rt.name)) return false;   // empty shape
+        stage_rax(20);
+        if (is_reg(ins.operands[0])) {
+            e().load_slot(0, arg_temp(20));
+            if (!store_dest(ins.operands[0], rt)) return false;
+        }
+        e().jmp_label(l_ready);
+        e().label(l_ok);
+        stage_rax(20);
+        e().label(l_ready);
+        // stage arguments into temps 21..
+        for (size_t i = 0; i < arg_types.size(); i++) {
+            VType at = arg_types[i];
+            if (!load_operand(ins.operands[i + 1], at)) return false;
+            if (at.kind == Kind::Float) stage_xmm0(21 + (int)i);
+            else {
+                bool is_value = copy_arg2 &&
+                    ((method == "push" || method == "add") ||
+                     (method == "set" && i == 1) ||
+                     (method == "get_or" && i == 1));
+                if (is_value && !copy_word_rax(at)) return false;
+                stage_rax(21 + (int)i);
+            }
+        }
+        // move receiver+args to call staging temps 0..
+        e().load_slot(0, arg_temp(20)); stage_rax(0);
+        for (size_t i = 0; i < arg_types.size(); i++) {
+            e().load_slot(0, arg_temp(21 + (int)i));
+            stage_rax(1 + (int)i);
+        }
+        std::vector<VType> call_types(arg_types.size() + 1, vt_int(64));
+        VType dest_t = call_ret_type(ins);
+        std::string sym;
+        bool void_result = false;
+        bool returns_arg = false; // set returns the stored value
+        if (L.kind == "Vec") {
+            if (method == "push") { sym = "xprt_vec_push"; void_result = true; }
+            else if (method == "get" || method == "at") sym = "xprt_vec_get";
+            else if (method == "set") { sym = "xprt_vec_set"; returns_arg = true; }
+            else if (method == "len" || method == "size") sym = "xprt_vec_len";
+            else if (method == "pop") sym = "xprt_vec_pop";
+            else if (method == "clear") { sym = "xprt_vec_clear"; void_result = true; }
+            else if (method == "is_empty") sym = "xprt_vec_len";
+            else if (method == "remove_at") sym = "xprt_vec_remove_at";
+            else if (method == "first" || method == "last") {
+                // index = 0 / len-1, then vec_get (bounds panic
+                // on empty, matching get's contract)
+                if (!call_runtime("xprt_vec_len", {vt_int(64)})) return false;
+                if (method == "last") e().alu_imm(5, 0, 1); // sub rax,1
+                else e().mov_imm32(0, 0);
+                stage_rax(1);
+                sym = "xprt_vec_get";
+                call_types = {vt_int(64), vt_int(64)};
+            }
+        } else if (L.kind == "Map") {
+            if (method == "set") { sym = "xprt_hmap_set"; returns_arg = true; }
+            else if (method == "get") sym = "xprt_hmap_get";
+            else if (method == "get_or") sym = "xprt_hmap_get_or";
+            else if (method == "has") sym = "xprt_hmap_has";
+            else if (method == "remove") sym = "xprt_hmap_remove";
+            else if (method == "len" || method == "size") sym = "xprt_hmap_len";
+            else if (method == "clear") { sym = "xprt_hmap_clear"; void_result = true; }
+            else if (method == "is_empty") sym = "xprt_hmap_len";
+            else if (method == "keys") sym = "xprt_hmap_keys";
+            else if (method == "values") sym = "xprt_hmap_values";
+        } else { // Set
+            if (method == "add") sym = "xprt_hset_add";
+            else if (method == "has") sym = "xprt_hset_has";
+            else if (method == "remove") sym = "xprt_hset_remove";
+            else if (method == "len" || method == "size") sym = "xprt_hset_len";
+            else if (method == "clear") { sym = "xprt_hset_clear"; void_result = true; }
+            else if (method == "is_empty") sym = "xprt_hset_len";
+            else if (method == "to_vec") sym = "xprt_hset_to_vec";
+        }
+        if (sym.empty())
+            return unsup("collection method '" + method + "' on '" + rt.name + "'");
+        if (!call_runtime(sym, call_types)) return false;
+        if (method == "is_empty") {
+            e().test_rr(0, 0); e().setcc(4, 0); e().movzx_byte(0);
+        }
+        if (dest_t.kind == Kind::Bool && method != "is_empty") {
+            e().extend_rax(32, false);
+            e().test_rr(0, 0); e().setcc(5, 0); e().movzx_byte(0);
+        }
+        if (returns_arg) e().load_slot(0, arg_temp(2));
+        if (void_result) e().mov_imm32(0, 0);
+        if (!ins.dest.empty()) {
+            VType st = dest_t.known() ? dest_t : vt_int(64);
+            if (st.kind == Kind::Float) e().movq_xmm_rax(0);
+            return store_dest(ins.dest, st);
+        }
+        return true;
+    }
+
     bool emit_call_instr(const IRInstr& ins) {
         const std::string& callee = ins.extra;
-        if (callee.rfind("$coll", 0) == 0 || callee.rfind("$tuple", 0) == 0)
-            return unsup("collection/tuple operation '" + callee + "'");
+        if (callee.rfind("$coll", 0) == 0) return emit_coll(ins);
+        if (callee.rfind("$tuple", 0) == 0)
+            return unsup("tuple operation '" + callee + "'");
         if (callee == "$cast") {
             if (ins.operands.size() != 1) return unsup("cast with bad operands");
             VType target = type_from_name(ins.ty);
