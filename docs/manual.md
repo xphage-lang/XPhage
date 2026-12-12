@@ -334,7 +334,7 @@ pulse mutate(data: mut_ref str)     { /* can write */ }
 
 `ref`/`mut_ref` work for `Vec` and `forge` parameters on all three
 main backends (forge parameters use copy-in/copy-out on LLVM).
-The checker also enforces the model (new in the upcoming v0.1.1): passing a value
+The checker also enforces the model (new in v0.1.1): passing a value
 to an `own` parameter **moves** it (using it afterwards is error
 XP3001), borrowing the same variable twice in one call with a
 `mut_ref`/`own` borrow is XP3002, and mutating through a
@@ -404,7 +404,7 @@ Full, measured status: `library/README.md`.
 | OS | `"os"` | `os_platform`, `os_env_get/set`, process/cwd, UTC time, program arguments (`os_argc`/`os_arg`/`os_args`; index 0 is the program name). No signals yet |
 | Task | `"task"` | OS-thread concurrency: `task_spawn`/`task_join`, bounded int channels, atomic int, closure-guarded mutex, `task_map_int` (threads, not async/await) |
 | Network | `"net"` | TCP/UDP sockets, HTTP client + server, TLS/HTTPS (OpenSSL loaded at runtime, verification on by default); fallible calls return `Result<_, IoError>` |
-| Cryptography | `"crypt"` | **Real in the upcoming v0.1.1** — SHA-256/512 (SHA-1/MD5 legacy), HMAC-SHA256, AES-256-GCM, RSA OAEP/PSS, Ed25519, X25519, secure random, UUID v4/v7, hex/base64/base32; OpenSSL EVP loaded at runtime, never hand-rolled, loud panic if OpenSSL 3/4 is absent. `argon2_*`/`bcrypt_*`/`hash_blake3` were removed, not declared |
+| Cryptography | `"crypt"` | **Real in v0.1.1** — SHA-256/512 (SHA-1/MD5 legacy), HMAC-SHA256, AES-256-GCM, RSA OAEP/PSS, Ed25519, X25519, secure random, UUID v4/v7, hex/base64/base32; OpenSSL EVP loaded at runtime, never hand-rolled, loud panic if OpenSSL 3/4 is absent. `argon2_*`/`bcrypt_*`/`hash_blake3` were removed, not declared |
 | Graphics | `"gfx"` | Window + 2D drawing + basic GL triangles over SDL2/OpenGL loaded at runtime (no link dependency; `gfx_available()`/`gfx_last_error()` when SDL2 is absent); packed-int colors, keyboard/mouse, pixel readback; Vulkan enumeration + compute buffer (`gfx_vk_*`, runtime-loaded loader, named error without a driver; no swapchain/rendering or custom shaders yet). Basic binding, not Fusion UI |
 | AI/ML | `"ai"` | **Declared only** — no implementation yet |
 | Solver | `"solver"` | **Declared only** — placeholder |
