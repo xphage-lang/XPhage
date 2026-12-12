@@ -537,3 +537,62 @@ pulse vec3_refract(v: Vec3, normal: Vec3, eta: float) -> Vec3 {
         z: eta * v.z - f * normal.z
     }
 }
+
+// ============================================================ float class / integer roots
+
+// IEEE classification without needing INF/NAN constants: NaN is the
+// only value unequal to itself, and infinity is the only nonzero
+// magnitude that doubling cannot change... except overflow, so the
+// check is x - x: 0 for finite, NaN for both NaN and infinity.
+pulse float_is_nan(x: float) -> bool {
+    return x != x
+}
+
+pulse float_is_infinite(x: float) -> bool {
+    return x == x && (x - x) != 0.0
+}
+
+pulse float_is_finite(x: float) -> bool {
+    return x == x && (x - x) == 0.0
+}
+
+// sqrt(a*a + b*b) computed without intermediate overflow for large
+// magnitudes (scaled by the larger component).
+pulse hypot(a: float, b: float) -> float {
+    shadow x = abs(a)
+    shadow y = abs(b)
+    if x < y {
+        atom t = x
+        x = y
+        y = t
+    }
+    if x == 0.0 { return 0.0 }
+    atom r = y / x
+    return x * sqrt(1.0 + r * r)
+}
+
+// Integer square root: the largest r with r*r <= n. None for
+// negative n (never a silent 0).
+pulse math_isqrt(n: int) -> Option<int> {
+    if n < 0 { return Option.None }
+    if n < 2 { return Option.Some(n) }
+    shadow lo = 1
+    shadow hi = n / 2 + 1
+    while lo < hi {
+        atom mid = lo + (hi - lo + 1) / 2
+        if mid <= n / mid {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    return Option.Some(lo)
+}
+
+// Greatest common divisor of a Vec (0 for an empty Vec, matching
+// gcd(0, 0)); signs are ignored, as in gcd.
+pulse gcd_all(v: ref Vec<int>) -> int {
+    shadow acc = 0
+    for i in 0..v.len() { acc = gcd(acc, v.get(i)) }
+    return acc
+}
