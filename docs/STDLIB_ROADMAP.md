@@ -1,13 +1,17 @@
 # X-Phage standard library roadmap
 
-> **v0.1.1 status note:** this roadmap is kept as the historical
-> prerequisite record. Since it was written, `net` and `crypt`
-> became real modules, closures/function values shipped, and
-> XPM/Spore/xforge were built and released. Current measured
-> status lives in `library/README.md`; `ai` and `solver`
-> remain declared-only.
-
-Status as measured on this tree (golden suite: transpiler 171/171, llvm 172/172, xil 171/171 — all green).
+> **Status note (upcoming v0.1.1):** this roadmap is kept as the
+> historical prerequisite record — the tables below describe the
+> tree as it was when they were measured, not as it is now. Since
+> then, `net`, `crypt`, `task` (OS-thread concurrency) and `gfx`
+> (basic SDL2/OpenGL + Vulkan binding) became real modules,
+> closures/function values landed, and XPM/Spore/xforge were built
+> and released. Current measured status lives in
+> `library/README.md`; `ai` and `solver` remain declared-only, and
+> there is still no async/await runtime.
+>
+> Historical measurement at the time of writing: golden suite
+> transpiler 171/171, llvm 172/172, xil 171/171 — all green.
 
 ## 1. Layering (modelled on Rust's `library/`)
 
@@ -37,7 +41,7 @@ platform-abstraction layer under `std/src/sys`. X-Phage follows the same split:
 | 0.3 | impls on primitives (`impl Ord for int`), methods on primitive receivers | **done** (receiver type must be statically known; `int::f()` cannot yet be written directly in source, only reached through `T::f()`) |
 | 0.4 | generic nexus (`From<T>`), associated types (`Iterator::Item`) | open |
 | 0.5 | numeric types `u8 i32 u64 f32 usize` ..., byte, `char` | **done** (`docs/NUMERIC_TYPES.md`) |
-| 0.6 | function values / closures (`\|x\| x * 2` parses; analyzer rejects `x`) | open |
+| 0.6 | function values / closures (`\|x\| x * 2` parses; analyzer rejects `x`) | **done** (upcoming v0.1.1: `pulse(T) -> U` values, by-value snapshot captures) |
 | 0.7 | iterator protocol (`for-in` on Map yields a raw pair; XIL/LLVM lack `for-in` over Vec) | open |
 | 0.8 | FFI: C-ABI integer widths, no clash with libc header declarations | **done** for integer/float widths and `str` marshalling; pointers/structs by value still open |
 | 0.9 | dynamic dispatch (`dyn`) | open, needs design |
@@ -49,6 +53,9 @@ platform-abstraction layer under `std/src/sys`. X-Phage follows the same split:
 ## 4. Module order after Phase 0
 `core` complete (**done**) -> typed collections over the builtin Vec/Map/Set
 (**done** — the string-handle API was replaced, not the builtin types) ->
-`io`/`os` with `Result` (**done**) -> `sync`/`thread` (blocked on function
-values, 0.6) -> `net` (declared-only stub today) -> packages (XPM/Spore, not
-yet built). Current module-by-module status: `library/README.md`.
+`io`/`os` with `Result` (**done**) -> `sync`/`thread` (**done** as the
+`task` module, once closures landed) -> `net` (**done** — blocking
+TCP/UDP, HTTP/HTTPS client and server) -> packages (XPM/Spore/xforge,
+**built and released**). `crypt` and `gfx` also landed after this
+roadmap was written. Current module-by-module status:
+`library/README.md`.
