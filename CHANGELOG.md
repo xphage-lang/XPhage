@@ -170,8 +170,8 @@ suites verify.
   `extern "C"` call into a user library previously failed to
   link only on LLVM). The verified extern-"C" matrix — what
   works on transpiler/XIL/LLVM/xil-native, including the libc
-  name-collision limit on the C++ backends and raw pointers
-  being unsupported — is documented in `library/README.md`.
+  name-collision limit on the C++ backends — is documented in
+  `library/README.md`.
 - **Standard library expansion.** A new `csv` module
   (`~link "csv"`): RFC 4180 parsing to `Result<Vec<Vec<str>>, str>`
   (quoted fields, embedded newlines, doubled quotes; malformed
