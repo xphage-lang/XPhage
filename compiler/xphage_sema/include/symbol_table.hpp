@@ -82,6 +82,10 @@ struct Symbol {
     bool         moved = false;
     Span         moved_at;
     int          decl_loop_depth = 0; // loop nesting at declaration (XP3004)
+    bool         is_parameter = false; // pulse/closure parameter or self:
+                                       // its storage outlives the call
+                                       // (caller-owned), unlike a local
+                                       // (XP3005 return-ref-to-local)
     std::optional<FunctionSig> fn_sig; // populated when kind == Function
     // Populated when kind == Type or kind == Enum and the forge/enum
     // is generic (`forge Box<T> { ... }`, `enum Option<T> { ... }`).

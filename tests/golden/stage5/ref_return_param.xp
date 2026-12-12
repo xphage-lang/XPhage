@@ -1,0 +1,7 @@
+pulse first_ref(v: ref Vec<int>) -> ref Vec<int> { return v }
+pulse main() {
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    xs.push(7)
+    shadow r = first_ref(xs)
+    beam r.get(0)
+}

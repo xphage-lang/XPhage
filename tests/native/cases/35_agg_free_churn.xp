@@ -1,0 +1,47 @@
+// Aggregate deterministic free: churn nested aggregates through
+// every aliasing path (field read, Vec.get temp, method self,
+// parameter, return, probe payload, closure capture) in a loop.
+// Owned slots are freed on overwrite/return; aliasing temps must
+// not be freed. Output must match the transpiler oracle exactly,
+// and the loop allocates enough that a leak would grow RSS
+// visibly while a double free would corrupt or crash.
+~link "core"
+forge Inner { v: int = 0   name: str = "" }
+forge Outer { inner: Inner   xs: Vec<int> }
+impl Outer {
+    pulse total(self) -> int { return self.inner.v + self.xs.len() }
+}
+pulse make(n: int) -> Outer {
+    shadow o = spawn Outer { inner: spawn Inner { v: n   name: "x" } }
+    shadow i = 0
+    while i < 50 { o.xs.push(i)  i += 1 }
+    return o
+}
+pulse take(o: Outer) -> int { return o.total() }
+pulse main() {
+    shadow sum = 0
+    shadow iter = 0
+    while iter < 3000 {
+        shadow o = make(iter)
+        shadow q = o
+        q.inner.v = q.inner.v + 1
+        shadow inner = o.inner
+        shadow xs = o.xs
+        shadow vs: Vec<Outer> = spawn Vec<Outer> {}
+        vs.push(o)
+        shadow got = vs.get(0)
+        sum += take(o) + inner.v + xs.len() + got.inner.v
+        sum += vs.get(0).inner.v + make(1).inner.v + q.inner.v
+        atom f = || -> int { return o.inner.v }
+        sum += f()
+        shadow e: Option<Outer> = Option.Some(o)
+        probe e {
+            diverge Option.Some(p) -> { sum += p.inner.v }
+            diverge Option.None -> { sum += 1000000 }
+        }
+        o = make(2)
+        sum += o.inner.v
+        iter += 1
+    }
+    beam sum
+}

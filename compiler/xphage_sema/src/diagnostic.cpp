@@ -281,6 +281,26 @@ const Explanation kExplanations[] = {
      "Beam a field or element (`beam p.x`, `beam v.len()`), probe\n"
      "the value and beam inside the arm, or format the parts you\n"
      "want into an f-string."},
+    {"XP2074", "unsupported Map key / Set element type",
+     "Map keys and Set elements must have a sound hash and\n"
+     "ordering on every backend: int-family, bool, char, str,\n"
+     "or a forge/enum/tuple of those. Float keys have no sound\n"
+     "equality (NaN), and container keys (Vec/Map/Set) cannot\n"
+     "be hashed by content in the runtime tables. Key by an\n"
+     "int or str derived from the value instead:\n\n"
+     "    shadow m: Map<str, int> = spawn Map<str, int> {}"},
+    {"XP2075", "tuple index out of range",
+     "Tuple elements are read positionally (t.0, t.1, ...) and\n"
+     "the index must exist. The message states how many\n"
+     "elements the tuple has. For a forge, read fields by name;\n"
+     "for a Vec, use .get(i) (bounds-checked at runtime)."},
+    {"XP2076", "closure shape cannot cross an extern boundary",
+     "Only one closure shape has a C ABI: a `pulse() -> int`\n"
+     "parameter, passed as a refcounted task box (the shape\n"
+     "the task module is built on). Other closure parameters\n"
+     "and closure returns cannot cross `extern \"C\"`. Wrap the\n"
+     "work in a `pulse() -> int` closure that captures what it\n"
+     "needs, or pass plain data across."},
     {"XP3001", "use of moved value",
      "Passing a value to an `own` parameter moves ownership to the\n"
      "callee; the caller no longer owns it:\n\n"
@@ -309,6 +329,19 @@ const Explanation kExplanations[] = {
      "value behind a signature that promises not to. Declare the\n"
      "parameter `mut_ref T` if mutation is intended, or bind a\n"
      "local copy with `shadow`."},
+    {"XP3005", "returning a ref to a local value",
+     "A `ref`/`mut_ref` return borrows storage owned by someone\n"
+     "else. A local is destroyed when the pulse returns, so a\n"
+     "ref to it (or to a field/element of it, or to a spawn\n"
+     "temporary) would dangle:\n\n"
+     "    pulse bad() -> ref Vec<int> {\n"
+     "        shadow xs: Vec<int> = spawn Vec<int> {}\n"
+     "        return xs        // XP3005: xs dies here\n"
+     "    }\n\n"
+     "Return the value itself (`-> Vec<int>`) so the caller\n"
+     "owns a copy, or take the value as a parameter and return\n"
+     "a ref to that — parameter and global storage outlives\n"
+     "the call, so those refs are fine."},
 };
 
 } // namespace

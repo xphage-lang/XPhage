@@ -1,10 +1,14 @@
 #pragma once
 // ============================================================
 // xphage_codegen_xil_native — XIL native backend (v0.1.1)
-// IR -> x86_64 ELF64 relocatable object, emitted directly:
-// no LLVM, no C++ intermediate, no external assembler.
-// The object is linked with xprt/libxprt.a + libc/libm by the
-// system linker driver (cc), the same way Rust uses a linker.
+// IR -> ELF64 relocatable object, emitted directly: no LLVM,
+// no C++ intermediate, no external assembler. x86_64 is the
+// full backend; AArch64 emission covers the scalar subset
+// (int/float/bool/char/str, control flow, calls, globals,
+// beam) and hard-errors by name on aggregates, closures and
+// the rest — never a silent fallback. The object is linked
+// with xprt/libxprt.a + libc/libm by the system (or cross)
+// linker driver, the same way Rust uses a linker.
 //
 // Supported subset (anything else is a HARD ERROR naming the
 // construct — never a silent fallback to another backend):
@@ -26,8 +30,11 @@
 
 namespace xphage::codegen_xil_native {
 
+enum class NativeTarget { X86_64, AArch64 };
+
 struct NativeConfig {
     bool verbose = false;
+    NativeTarget target = NativeTarget::X86_64;
 };
 
 struct NativeResult {
@@ -58,7 +65,10 @@ std::vector<std::string> verify_ir(const xphage::ir::IRModule& mod);
 xphage::ir::IRModule canonicalize_ir(xphage::ir::IRModule mod);
 
 // Canonicalize -> verify (hard error on any diagnostic) ->
-// x86_64 codegen -> ELF64 relocatable object at output_obj.
+// codegen for cfg.target -> ELF64 relocatable object at
+// output_obj. Emission is host-independent (cross-emitting an
+// AArch64 object from an x86_64 host works); linking/running
+// the result needs the target's toolchain/runtime.
 // Only functions reachable from main are emitted, so an unused
 // stdlib pulse using an unsupported construct does not block a
 // program that never calls it; a reachable unsupported construct

@@ -316,7 +316,8 @@ static bool try_llvm_backend(const Program& prog, const CompileConfig& cfg,
 
 
 // ── XIL native backend path (v0.1.1) ─────────────────────────
-// IR -> x86_64 ELF object directly (no LLVM, no C++ emission),
+// IR -> ELF object directly (x86_64 full, AArch64 scalar
+// subset; no LLVM, no C++ emission),
 // linked with xprt/libxprt.a + libc/libm via the system linker
 // driver. Unsupported constructs are hard errors from codegen —
 // this path never falls back to another backend.
@@ -331,15 +332,31 @@ static bool try_xil_native_backend(const xphage::ir::IRModule& ir_mod,
         res.success = success;
         return true;
     };
-    if (!cfg.target_triple.empty() &&
-        cfg.target_triple.find("x86_64") == std::string::npos) {
-        res.errors.push_back("xil-native: target '" + cfg.target_triple +
-            "' is not supported (x86_64 ELF only today); use --backend=llvm for other targets");
-        return finish(false);
+    // Target selection: x86_64 (full backend) or AArch64
+    // (scalar subset, hard errors outside it). Anything else
+    // is a named error, never a silent fallback.
+    bool aarch64 = false;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    aarch64 = true; // native host default; --target overrides
+#endif
+    if (!cfg.target_triple.empty()) {
+        if (cfg.target_triple.find("aarch64") != std::string::npos ||
+            cfg.target_triple.find("arm64") != std::string::npos)
+            aarch64 = true;
+        else if (cfg.target_triple.find("x86_64") != std::string::npos)
+            aarch64 = false;
+        else {
+            res.errors.push_back("xil-native: target '" + cfg.target_triple +
+                "' is not supported (x86_64 full backend, AArch64 scalar "
+                "subset); use --backend=llvm for other targets");
+            return finish(false);
+        }
     }
     std::string obj_path = cfg.output_path + ".o";
     xphage::codegen_xil_native::NativeConfig ncfg;
     ncfg.verbose = cfg.verbose;
+    ncfg.target = aarch64 ? xphage::codegen_xil_native::NativeTarget::AArch64
+                          : xphage::codegen_xil_native::NativeTarget::X86_64;
     auto nr = xphage::codegen_xil_native::compile_ir(ir_mod, obj_path, ncfg);
     if (!nr.success) {
         res.errors.push_back(nr.error);
@@ -356,7 +373,37 @@ static bool try_xil_native_backend(const xphage::ir::IRModule& ir_mod,
             "run `make xprt` in a source checkout");
         return finish(false);
     }
-    std::string cc = "cc \"" + obj_path + "\" \"" + xprt_lib + "\" -o \"" +
+    // Linking: host cc for x86_64. For AArch64, a cross driver
+    // is required ($XPHAGE_CROSS_CC, else aarch64-linux-gnu-cc /
+    // -gcc on PATH) plus an AArch64 build of libxprt.a
+    // ($XPHAGE_CROSS_XPRT). Without them the object is still
+    // emitted and the error says exactly what is missing —
+    // use --emit=obj to take the object alone.
+    std::string driver = "cc";
+    bool host_is_aarch64 = false;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    host_is_aarch64 = true;
+#endif
+    if (aarch64 && !host_is_aarch64) {
+        const char* env_cc = std::getenv("XPHAGE_CROSS_CC");
+        const char* env_xprt = std::getenv("XPHAGE_CROSS_XPRT");
+        if (env_xprt && *env_xprt) xprt_lib = env_xprt;
+        if (env_cc && *env_cc) driver = env_cc;
+        else if (std::system("command -v aarch64-linux-gnu-cc >/dev/null 2>&1") == 0)
+            driver = "aarch64-linux-gnu-cc";
+        else if (std::system("command -v aarch64-linux-gnu-gcc >/dev/null 2>&1") == 0)
+            driver = "aarch64-linux-gnu-gcc";
+        else {
+            res.errors.push_back(
+                "xil-native: AArch64 object emitted at " + obj_path +
+                ", but no AArch64 cross linker found (set "
+                "XPHAGE_CROSS_CC and XPHAGE_CROSS_XPRT to an AArch64 "
+                "libxprt.a, install aarch64-linux-gnu-gcc, or use "
+                "--emit=obj to take the object alone)");
+            return finish(false);
+        }
+    }
+    std::string cc = driver + " \"" + obj_path + "\" \"" + xprt_lib + "\" -o \"" +
                      cfg.output_path + "\" -lm -lpthread";
     for (auto& lib : cfg.link_libs) cc += " " + lib;
     if (cfg.verbose) std::cout << "[link] " << cc << "\n";

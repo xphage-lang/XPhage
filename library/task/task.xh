@@ -3,13 +3,15 @@
 //     ~link "task"
 //
 // The model, honestly: this is THREADS, not async/await. There is
-// no event loop, no futures, no cancellation and no async I/O --
-// a task is an OS thread (pthread on POSIX, Win32 CreateThread on
-// Windows) running a closure, and blocking calls (channel recv,
-// socket recv, sleep) block that thread. That is the right tool
-// for CPU-parallel work and for running several blocking
-// connections at once; it is not a green-thread runtime and does
-// not make a single task non-blocking.
+// no event loop and no async I/O -- a task is an OS thread
+// (pthread on POSIX, Win32 CreateThread on Windows) running a
+// closure, and blocking calls (channel recv, socket recv, sleep)
+// block that thread. That is the right tool for CPU-parallel work
+// and for running several blocking connections at once; it is not
+// a green-thread runtime and does not make a single task
+// non-blocking. The Echo handle at the bottom of this file is
+// built on these threads (poll/wait plus cooperative
+// cancellation); it is not an async runtime either.
 //
 //     atom h = task_spawn(|| -> int { return 42 })
 //     beam task_join(h)          // 42
@@ -229,4 +231,109 @@ pulse task_with_lock(mutex: int, f: pulse() -> int) -> int {
 
 pulse task_mutex_free(mutex: int) {
     xprt_task_mutex_free(mutex)
+}
+
+// ============================================================ echo
+//
+// An Echo is a handle to a task that produces one int --
+// named for how the result echoes back when the pulse finishes:
+//
+//     atom f = echo_spawn(|| -> int { return 42 })
+//     beam echo_poll(f)    // false until the task finishes
+//     beam echo_wait(f)    // blocks; 42. Safe to wait twice.
+//
+//     atom g = echo_spawn_cancellable(|token: int| -> int {
+//         while echo_cancelled(token) == false { task_yield() }
+//         return 0 - 1
+//     })
+//     echo_cancel(g)       // sets the flag; g's work sees it
+//     beam echo_wait(g)    // -1
+//
+// Honest limits: an Echo is a thread plus shared atomic state,
+// not an async runtime -- there is no event loop, no async I/O,
+// and no timeout wait (poll in a loop with your own sleep if you
+// need one). Cancellation is COOPERATIVE only: echo_cancel
+// sets a flag the work must poll with echo_cancelled(token);
+// it cannot preempt running code or interrupt a blocking call
+// (channel/socket recv, sleep), and work that never checks the
+// flag simply runs to completion. echo_cancel returns false
+// when the echo had already finished, true when the flag was
+// set before completion was observed -- the work may still
+// finish normally. A panic in the work exits the whole process
+// (status 101), exactly like any task. Copying an Echo copies
+// the handle (the copies share the same task/state);
+// echo_free waits for completion, then releases the state --
+// free each Echo once, after which no copy may be used.
+
+forge Echo {
+    task: int = 0
+    done: int = 0
+    result: int = 0
+    cancel: int = 0
+    joined: int = 0
+}
+
+// Spawn cancellable work: it receives the cancellation token to
+// poll with echo_cancelled(token).
+pulse echo_spawn_cancellable(work: pulse(int) -> int) -> Echo {
+    atom done = task_atomic(0)
+    atom result = task_atomic(0)
+    atom cancel = task_atomic(0)
+    atom joined = task_atomic(0)
+    atom h = task_spawn(|| -> int {
+        atom r = work(cancel)
+        task_atomic_set(result, r)
+        task_atomic_set(done, 1)
+        return r
+    })
+    return spawn Echo { task: h   done: done   result: result   cancel: cancel   joined: joined }
+}
+
+// Spawn plain work with no cancellation token.
+pulse echo_spawn(work: pulse() -> int) -> Echo {
+    return echo_spawn_cancellable(|token: int| -> int { return work() })
+}
+
+// True once the work has finished (its result is ready).
+pulse echo_poll(f: Echo) -> bool {
+    return task_atomic_get(f.done) == 1
+}
+
+// Block until the work finishes; return its result. Waiting
+// more than once (or from several tasks) returns the same
+// result: exactly one waiter joins the task, the rest observe
+// the shared state.
+pulse echo_wait(f: Echo) -> int {
+    if echo_poll(f) { return task_atomic_get(f.result) }
+    if task_atomic_cas(f.joined, 0, 1) {
+        atom r = task_join(f.task)
+        task_atomic_set(f.result, r)
+        task_atomic_set(f.done, 1)
+        return r
+    }
+    while echo_poll(f) == false { task_yield() }
+    return task_atomic_get(f.result)
+}
+
+// Request cooperative cancellation. False if already finished.
+pulse echo_cancel(f: Echo) -> bool {
+    if echo_poll(f) { return false }
+    task_atomic_set(f.cancel, 1)
+    return true
+}
+
+// Inside cancellable work: has cancellation been requested?
+pulse echo_cancelled(token: int) -> bool {
+    return task_atomic_get(token) == 1
+}
+
+// Wait for completion, then release the shared state. Free
+// each echo once; using any copy afterwards panics by name
+// (generation-checked atomic handles).
+pulse echo_free(f: Echo) {
+    echo_wait(f)
+    task_atomic_free(f.done)
+    task_atomic_free(f.result)
+    task_atomic_free(f.cancel)
+    task_atomic_free(f.joined)
 }

@@ -1,0 +1,4 @@
+pulse main() {
+    atom t = (1, 2)
+    beam t.5
+}

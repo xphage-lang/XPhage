@@ -116,7 +116,7 @@ endif
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS)) $(BUILD)/xprt/xprt.o
 BIN  := $(BUILD)/xphage
 
-.PHONY: all xprt check check-native test clean install
+.PHONY: all xprt check check-xprt check-native check-aarch64 test clean install
 all: $(BIN)
 
 # ── Install: stage the self-contained release tree ─────────────
@@ -166,6 +166,17 @@ xprt/libxprt.a: xprt/xprt.c xprt/xprt.h
 
 check: $(BIN) xprt
 	XPHAGE=$(abspath $(BIN)) bash tests/golden/run_golden.sh --backend=$(BACKEND)
+
+# Runtime C-level test: xprt_agg_free under ASan/UBSan+LSan
+# where available (tests/xprt/).
+check-xprt:
+	bash tests/xprt/run_agg_free.sh
+
+# AArch64 native scalar subset: object emission + ELF/disassembly/
+# link verification (execution needs qemu-aarch64 or ARM64 host).
+check-aarch64:
+	$(MAKE) --no-print-directory LLVM=0 all
+	XPHAGE=$(abspath build/std/xphage) bash tests/native/run_aarch64.sh
 
 # XIL native backend harness: each case is built natively and with
 # the transpiler (independent oracle); stdout + exit code must match,

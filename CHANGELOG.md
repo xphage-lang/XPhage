@@ -49,6 +49,53 @@ of the release notes, not an afterthought.
   inside the loop is the new `error[XP3004]` (with
   `--explain XP3004`), since the move would repeat every
   iteration.
+- The native backend now frees aggregate values
+  deterministically: a slot the frame uniquely owns (a binding,
+  a non-`self` parameter, a call/probe result) is deep-freed
+  with the new runtime `xprt_agg_free` — the exact inverse of
+  the descriptor clone — when it is overwritten and before
+  return. Aliasing shapes (field/index reads, method `self`,
+  container `get` results, closure captures) are never freed
+  by the frame, so there is no double-free path; the honest
+  remainder is that field/global/capture overwrites and
+  container `clear`/`remove` still leak the displaced value.
+  Verified by an ASan/UBSan/LeakSanitizer C-level runtime test
+  (`make check-xprt`) and a native harness churn case; the
+  harness now runs 37 checks.
+- Returning a `ref`/`mut_ref` to a local value (or a field or
+  element of one, or a spawn temporary) is the new
+  `error[XP3005]` with `--explain XP3005`: the borrow would
+  dangle when the pulse returns (it previously reached the
+  transpiler as a C++ reference to a dead local). Returning a
+  ref to a parameter or a global remains fine. This is one
+  teaching check, not a lifetime system — refs forwarded
+  through other calls are not tracked yet.
+- Echoes in the `task` module — named for how the result
+  echoes back when the pulse finishes: `echo_spawn` /
+  `echo_spawn_cancellable` return an `Echo` handle with
+  `echo_poll`, `echo_wait` (safe to wait twice or from
+  several tasks) and cooperative cancellation
+  (`echo_cancel` + `echo_cancelled(token)` inside the
+  work), plus `echo_free`. An Echo is an OS thread plus
+  shared atomic state — there is still no event loop, no
+  async I/O and no timeout wait, and cancellation cannot
+  preempt running code or interrupt a blocking call.
+  Identical output on the transpiler, XIL and native backends
+  (golden `tests/golden/task/task_echo.xp`, native case 36).
+- The XIL native backend now emits AArch64 objects for the
+  scalar subset (`--backend=xil-native
+  --target=aarch64-linux-gnu`): int/float/bool/char/str,
+  control flow, calls, globals and `beam`, as real ELF64
+  relocatables (EM_AARCH64, AAPCS64 calling convention,
+  R_AARCH64 relocations) — verified by object/disassembly/
+  link checks (`make check-aarch64`, 18 checks). Aggregates,
+  closures and enum probe are hard errors naming the subset,
+  variadic C functions are not supported on this target yet,
+  and execution is not yet verified (it needs an ARM64 host
+  or qemu with an AArch64 `libxprt.a`; linking uses
+  `$XPHAGE_CROSS_CC`/`$XPHAGE_CROSS_XPRT` or an
+  `aarch64-linux-gnu-*` driver, and `--emit=obj` takes the
+  object alone). x86_64 remains the full native backend.
 
 ### Fixed
 
@@ -65,6 +112,20 @@ of the release notes, not an afterthought.
   before checking the variant tag, which could clone a
   different variant's payload as the wrong type (for example
   probing `Result<Listener, MyErr>` for `Err` first).
+- Three more raw backend failures are now named diagnostics
+  with `--explain` entries on every backend: an unsupported
+  Map key / Set element type (float, or a `Vec`/`Map`/`Set`
+  container key, which previously hashed by pointer on the
+  LLVM/native tables while the C++ backends compared by
+  content) is `error[XP2074]`; a tuple index out of range
+  (`t.5` on a 2-tuple, previously a raw C++ `tuple_element`
+  error) is `error[XP2075]`; and a closure shape that cannot
+  cross an `extern "C"` boundary (only a `pulse() -> int`
+  parameter crosses, as a task box) is `error[XP2076]`,
+  reported at the declaration.
+- The XIL backend now stores a `ref T` call result in a value
+  register instead of declaring it `const T&`, which made
+  binding a ref-returning pulse's result a raw C++ error.
 
 
 ## [0.1.1] - 2026-12-12
@@ -154,7 +215,7 @@ suites verify.
   native case `24_task`). Handles are generation-checked:
   double-join, self-join, send-after-close, recursive lock and
   use-after-free panic by name. This is threads, not async/await:
-  no event loop, futures, cancellation or async I/O (see Known
+  no event loop, echos, cancellation or async I/O (see Known
   gaps). Runtime thread-safety that came with it: string and
   closure-environment refcounts are atomic, the io/os/net/crypt
   result slots are per-task (thread-local), and OpenSSL loading
@@ -340,7 +401,7 @@ suites verify.
   subset of the language (see Added): collections, forge/enum
   values and most of the stdlib are hard errors there today —
   use `--backend=xil` or `--backend=llvm` for those programs.
-  ARM64 native codegen is future work.
+  ARM64 native codegen is echo work.
 - **`ai` and `solver` remain declared-only stubs** (calling one
   is a compile-time error, XP2072 for `ai`); `crypt` is the
   module that became real in this release. Fusion UI (`.xui`)
@@ -358,7 +419,7 @@ suites verify.
   `crypt` (not in OpenSSL's EVP surface); they belong in a
   package with a dedicated dependency.
 - Concurrency is OS threads only: no async/await scheduler,
-  futures, cancellation, structured concurrency, or async I/O;
+  echos, cancellation, structured concurrency, or async I/O;
   blocking calls block their task's thread. Channels and atomics
   carry `int` only. A panic in any task exits the whole process
   (101); unjoined tasks are terminated unspecifiedly at process

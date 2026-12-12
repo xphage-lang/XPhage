@@ -3938,7 +3938,18 @@ public:
             if (is_capture(reg)) continue;  // bound to env slot below
             auto& rt = reg_types_[reg];
             if (!rt.resolved && !used_as_operand.count(reg)) continue;
-            s << "    " << rt.cpp_type << " " << cpp_reg(reg) << "{};\n";
+            // A register is value storage: a `ref T` return type
+            // must not declare it `const T&` (unassignable, and
+            // the binding copies under value semantics anyway).
+            std::string storage_type = rt.cpp_type;
+            if (!storage_type.empty() && storage_type.back() == '&') {
+                storage_type.pop_back();
+                while (!storage_type.empty() && storage_type.back() == ' ')
+                    storage_type.pop_back();
+                if (storage_type.compare(0, 6, "const ") == 0)
+                    storage_type = storage_type.substr(6);
+            }
+            s << "    " << storage_type << " " << cpp_reg(reg) << "{};\n";
         }
         // Lifted closure body: bind each capture name as a
         // reference to its environment slot, so reads, writes,

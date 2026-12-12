@@ -1,0 +1,32 @@
+~link "task"
+
+// Echo handle over OS threads: poll/wait + cooperative
+// cancellation. The cancellable work can only finish after the
+// flag is set, so every line below is deterministic.
+pulse main() {
+    atom f = echo_spawn_cancellable(|token: int| -> int {
+        shadow spins = 0
+        while echo_cancelled(token) == false {
+            spins += 1
+            task_yield()
+        }
+        return 0 - 7
+    })
+    beam echo_poll(f)
+    beam echo_cancel(f)
+    beam echo_wait(f)
+    beam echo_poll(f)
+    beam echo_wait(f)
+    beam echo_cancel(f)
+    echo_free(f)
+    atom g = echo_spawn(|| -> int { return 42 })
+    beam echo_wait(g)
+    beam echo_poll(g)
+    echo_free(g)
+    // A copied handle shares the same task/state.
+    atom h = echo_spawn(|| -> int { return 5 })
+    atom h2 = h
+    beam echo_wait(h2)
+    beam echo_wait(h)
+    echo_free(h)
+}

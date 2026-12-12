@@ -182,9 +182,17 @@ void     xprt_hset_free(XpHSet* s);
                        each vi is a comma list of payload descs)
    xprt_agg_clone deep-copies per descriptor (str/closure slots
    retained); xprt_agg_eq is structural equality. A NULL
-   aggregate clones to an empty aggregate of the same shape. */
+   aggregate clones to an empty aggregate of the same shape.
+   xprt_agg_free is the exact inverse of xprt_agg_clone: it
+   releases str/closure slots, recursively frees nested
+   aggregates, then frees the container/block itself. It is
+   NULL-safe. The caller must own the value uniquely (every
+   slot in it was copied in by clone/copy semantics); freeing
+   a value that aliases another owner's slots is a double
+   free. `p` (raw pointer / opaque) slots are never freed. */
 void*   xprt_agg_clone(void* v, const char* desc);
 int     xprt_agg_eq(void* a, void* b, const char* desc);
+void    xprt_agg_free(void* v, const char* desc);
 
 // ── XpMap: string→void* hash map ─────────────────────────────
 typedef void* XpMap;

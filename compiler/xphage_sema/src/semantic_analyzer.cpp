@@ -178,6 +178,13 @@ std::string stdlib_module_for(const std::string& name) {
 void SemanticAnalyzer::error(const std::string& code, const Span& span,
                               const std::string& msg, uint32_t underline_len,
                               std::optional<std::string> help) {
+    // One fault, one diagnostic: the same check can legitimately
+    // run at two sites for one construct (a binding annotation
+    // and its spawn type both validate `Map<float, int>`).
+    for (auto& prev : diags_)
+        if (prev.code == code && prev.message == msg &&
+            prev.span.file == span.file && prev.span.line == span.line)
+            return;
     Diagnostic d;
     d.code = code;
     d.severity = Severity::Error;
@@ -754,6 +761,39 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
     }
 }
 
+// XP2076: the only closure shape with a C ABI is a
+// `pulse() -> int` parameter (a refcounted task box). Any other
+// closure type in an extern signature — a parameter of another
+// shape, a closure nested in a container, or a closure return —
+// was a raw backend exception, with a different message per
+// backend. Name it at the declaration, once.
+void SemanticAnalyzer::check_extern_decl(const ASTNodePtr& n) {
+    for (auto& c : n->children) {
+        if (!c || c->kind != NodeKind::FieldDecl || c->extra.empty()) continue;
+        validate_type_string(c->extra, c->span, "parameter");
+        std::string t = fntype::strip_qualifiers(c->extra);
+        if (fntype::contains_fn_type(t) && !fntype::is_c_callback_type(t))
+            error("XP2076", c->span,
+                  "extern pulse `" + n->value +
+                      "` takes a closure parameter of type `" + c->extra +
+                      "`: only `pulse() -> int` crosses an extern boundary",
+                  (uint32_t)c->value.size(),
+                  "wrap the work in a `pulse() -> int` closure that "
+                  "captures what it needs (the task module's shape), "
+                  "or pass plain data across and call back in XPhage");
+    }
+    if (!n->extra2.empty()) {
+        validate_type_string(n->extra2, n->span, "return type");
+        if (fntype::contains_fn_type(fntype::strip_qualifiers(n->extra2)))
+            error("XP2076", n->span,
+                  "extern pulse `" + n->value +
+                      "` returns a closure: closures have no C ABI return",
+                  (uint32_t)n->value.size(),
+                  "return plain data, or have the C side call a "
+                  "`pulse() -> int` callback parameter instead");
+    }
+}
+
 // ── Pass 2: body checking ─────────────────────────────────────────
 void SemanticAnalyzer::check_program(const Program& prog) {
     for (auto& n : prog) {
@@ -797,7 +837,10 @@ void SemanticAnalyzer::check_program(const Program& prog) {
                         if (p) validate_type_string(p->extra, p->span, "enum payload");
             continue;
         } else if (n->kind == NodeKind::Block) {
-            // extern block — no body to check (declarations only)
+            // extern block — no body to check, but the declared
+            // signatures are validated (XP2076).
+            for (auto& c : n->children)
+                if (c && c->kind == NodeKind::ExternDecl) check_extern_decl(c);
             continue;
         } else if (n->kind == NodeKind::ForgeDecl) {
             for (auto& f : n->children) {
@@ -837,8 +880,11 @@ void SemanticAnalyzer::check_program(const Program& prog) {
                       "field or a Vec, or use a named pulse");
             }
             continue;
+        } else if (n->kind == NodeKind::ExternDecl) {
+            check_extern_decl(n);
+            continue;
         } else if (n->kind == NodeKind::NexusDecl ||
-                   n->kind == NodeKind::ExternDecl || n->kind == NodeKind::UseDecl ||
+                   n->kind == NodeKind::UseDecl ||
                    n->kind == NodeKind::LinkStmt) {
             continue; // declarations already handled in pass 1; nothing
                       // further to check at top level for these kinds
@@ -1157,6 +1203,7 @@ void SemanticAnalyzer::check_pulse_body(const ASTNodePtr& pulse_decl, const std:
         self_sym.type = self_type;
         self_sym.declared_at = pulse_decl->span;
         self_sym.is_used = true;
+        self_sym.is_parameter = true;
         declare_sym(self_sym);
     }
 
@@ -1170,6 +1217,7 @@ void SemanticAnalyzer::check_pulse_body(const ASTNodePtr& pulse_decl, const std:
                            ? ((c->value == "self" && !self_type.empty()) ? self_type : std::string("auto"))
                            : c->extra;
             sym.declared_at = c->span;
+            sym.is_parameter = true;
             sym.is_used = true; // parameters aren't flagged unused — a
                                  // function signature often needs a
                                  // parameter present even if a
@@ -1240,6 +1288,31 @@ void SemanticAnalyzer::validate_type_string(const std::string& type_str, const S
         error("XP2064", span,
               "a closure cannot be a Set element: closures have no equality or ordering",
               3, "store closures in a Vec instead: `Vec<pulse(int) -> int>`");
+    }
+    // XP2074: Map key / Set element types with no sound hash or
+    // ordering on every backend. Float keys were a raw backend
+    // exception; container keys (Vec/Map/Set) silently hashed by
+    // pointer word on the LLVM/native hash tables while the C++
+    // backends compared by content — same program, different
+    // answer. Name it here, once, for every backend. (Forge/enum/
+    // tuple keys of scalar fields are supported; a generic K is
+    // the monomorphizer's business.)
+    if ((base == "Map" && args.size() == 2) ||
+        (base == "Set" && args.size() == 1)) {
+        std::string k = fntype::strip_qualifiers(args[0]);
+        bool bad = k == "float" || k == "double" || k == "f32" ||
+                   k == "f64" || k == "void" ||
+                   k.rfind("Vec<", 0) == 0 || k.rfind("Map<", 0) == 0 ||
+                   k.rfind("Set<", 0) == 0;
+        if (bad && !fntype::contains_fn_type(k)) {
+            error("XP2074", span,
+                  std::string(base == "Map" ? "Map key type `" : "Set element type `") +
+                      k + "` is not supported",
+                  (uint32_t)base.size(),
+                  "keys/elements are int-family, bool, char, str, or a "
+                  "forge/enum/tuple of those; key by an int or str "
+                  "derived from the value instead");
+        }
     }
     for (auto& a : args) validate_type_string(a, span, what);
     std::vector<std::string> params;
@@ -1708,6 +1781,51 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                 if (!current_fn_ret_.empty())
                     check_assignable(current_fn_ret_, ret_type, stmt->children[0]->span,
                                      "return value");
+                // XP3005: returning a `ref`/`mut_ref` to a local.
+                // The borrow would dangle the moment this pulse
+                // returns (the transpiler emitted a C++ reference
+                // to a dead local: warning, then segfault). A ref
+                // rooted at a parameter or a global is fine — that
+                // storage is caller-/process-owned. This is one
+                // teaching check, not a lifetime system: it does
+                // not track refs forwarded through other calls.
+                bool ref_ret = current_fn_ret_.compare(0, 4, "ref ") == 0 ||
+                               current_fn_ret_.compare(0, 8, "mut_ref ") == 0;
+                if (ref_ret) {
+                    auto& e = stmt->children[0];
+                    const ASTNode* root = e.get();
+                    while (root && (root->kind == NodeKind::MemberExpr ||
+                                    root->kind == NodeKind::IndexExpr) &&
+                           !root->children.empty())
+                        root = root->children[0].get();
+                    std::string inner =
+                        fntype::strip_qualifiers(current_fn_ret_);
+                    if (root && root->kind == NodeKind::Identifier) {
+                        auto* sym = symtab_.lookup(root->value);
+                        if (sym && sym->kind == SymbolKind::Variable &&
+                            !sym->is_parameter && !sym->is_global_storage &&
+                            sym->decl_boundary == current_boundary())
+                            error("XP3005", e->span,
+                                  "cannot return a `" +
+                                      current_fn_ret_.substr(
+                                          0, current_fn_ret_.size() -
+                                                 inner.size() - 1) +
+                                      "` to local `" + root->value +
+                                      "`: it is destroyed when this pulse returns",
+                                  (uint32_t)root->value.size(),
+                                  "return the value itself (`-> " + inner +
+                                      "`) so the caller owns a copy, or take "
+                                      "the value as a parameter and return a "
+                                      "ref to that");
+                    } else if (e->kind == NodeKind::SpawnExpr) {
+                        error("XP3005", e->span,
+                              "cannot return a ref to a temporary value: "
+                              "it is destroyed when this pulse returns",
+                              5,
+                              "return the value itself (`-> " + inner +
+                                  "`) so the caller owns it");
+                    }
+                }
             }
             if (!return_types_stack_.empty())
                 return_types_stack_.back().push_back(ret_type);
@@ -2136,6 +2254,11 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
             // Field values get their declared field types as expected
             // types, so `spawn Handler { run: |x| x + 1 }` infers the
             // lambda's signature from the field.
+            // The spawned type itself is validated too: an
+            // unannotated `spawn Map<float, int> {}` must meet
+            // XP2074 here, not a raw backend error.
+            if (!expr->value.empty())
+                validate_type_string(expr->value, expr->span, "spawn");
             std::string base;
             auto targs = split_type_args(expr->value, base);
             std::string bare = bare_type_name(base);
@@ -2213,6 +2336,26 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
                 auto elems = tuple_elem_types(obj_type);
                 size_t idx = (size_t)std::stoul(expr->value);
                 if (idx < elems.size()) return elems[idx];
+                // XP2075: previously fell through as "auto" and
+                // leaked a raw C++ tuple_element error (or a
+                // backend exception) for `t.5` on a 2-tuple.
+                if (!elems.empty())
+                    error("XP2075", expr->span,
+                          "tuple index ." + expr->value +
+                              " is out of range: `" + obj_type +
+                              "` has " + std::to_string(elems.size()) +
+                              " element(s)",
+                          (uint32_t)expr->value.size() + 1,
+                          "valid indices are .0 to ." +
+                              std::to_string(elems.size() - 1));
+                else if (!obj_type.empty() && obj_type != "auto")
+                    error("XP2075", expr->span,
+                          "numeric member ." + expr->value +
+                              " on a value of type `" + obj_type +
+                              "`, which is not a tuple",
+                          (uint32_t)expr->value.size() + 1,
+                          "tuple elements are read as t.0, t.1, ...; "
+                          "forge fields by name, Vec elements with .get(i)");
                 return "auto";
             }
             std::string base;
@@ -3408,6 +3551,7 @@ std::string SemanticAnalyzer::check_lambda(const ASTNodePtr& expr,
         sym.type = param_types[i];
         sym.declared_at = params[i]->span;
         sym.is_used = true;
+        sym.is_parameter = true;
         declare_sym(sym);
     }
 

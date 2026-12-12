@@ -1137,6 +1137,89 @@ static int xp_agg_eq_word(uint64_t a, uint64_t b, const char* d) {
     }
 }
 
+/* Inverse of xp_agg_clone_word: release/free every slot the
+   clone retained/copied, then the container/block. Only safe
+   on a uniquely-owned value (see xprt.h). Forge/tuple/enum
+   blocks come from xprt_env_alloc (refcount 0, never retained
+   as aggregate slots), so xprt_env_release frees them. */
+static void xp_agg_free_word(uint64_t w, const char* d) {
+    switch (*d) {
+        case 's': xprt_str_release((XpStr*)(uintptr_t)w); return;
+        case 'k': xprt_closure_release((void*)(uintptr_t)w); return;
+        case 'V': {
+            const char* parts[1];
+            xp_desc_parts(d + 1, parts, 1);
+            XpVec* v = (XpVec*)(uintptr_t)w;
+            if (!v) return;
+            for (int64_t i = 0; i < v->len; i++)
+                xp_agg_free_word((uint64_t)(uintptr_t)v->data[i], parts[0]);
+            xprt_vec_free(v);
+            return;
+        }
+        case 'M': {
+            const char* parts[2];
+            xp_desc_parts(d + 1, parts, 2);
+            XpHMap* m = (XpHMap*)(uintptr_t)w;
+            if (!m) return;
+            XpVec* keys = xprt_hmap_keys(m);
+            for (int64_t i = 0; i < keys->len; i++) {
+                uint64_t key = (uint64_t)(uintptr_t)keys->data[i];
+                xp_agg_free_word(xprt_hmap_get(m, key), parts[1]);
+                xp_agg_free_word(key, parts[0]);
+            }
+            xprt_vec_free(keys);
+            xprt_hmap_free(m);
+            return;
+        }
+        case 'S': {
+            const char* parts[1];
+            xp_desc_parts(d + 1, parts, 1);
+            XpHSet* s = (XpHSet*)(uintptr_t)w;
+            if (!s) return;
+            XpVec* elems = xprt_hset_to_vec(s);
+            for (int64_t i = 0; i < elems->len; i++)
+                xp_agg_free_word((uint64_t)(uintptr_t)elems->data[i], parts[0]);
+            xprt_vec_free(elems);
+            xprt_hset_free(s);
+            return;
+        }
+        case 'F': {
+            const char* parts[64];
+            int n = xp_desc_parts(d + 1, parts, 64);
+            uint64_t* b = (uint64_t*)(uintptr_t)w;
+            if (!b) return;
+            for (int i = 0; i < n; i++)
+                xp_agg_free_word(b[i], parts[i]);
+            xprt_env_release(b);
+            return;
+        }
+        case 'E': {
+            uint64_t* b = (uint64_t*)(uintptr_t)w;
+            if (!b) return;
+            const char* p = d + 2;
+            int64_t tag = (int64_t)b[0];
+            for (int64_t v = 0; *p && *p != '>'; v++) {
+                int idx = 0;
+                while (*p && *p != ';' && *p != '>') {
+                    if (v == tag)
+                        xp_agg_free_word(b[1 + idx], p);
+                    idx++;
+                    p = xp_desc_skip(p);
+                    if (*p == ',') p++;
+                }
+                if (*p == ';') p++;
+            }
+            xprt_env_release(b);
+            return;
+        }
+        default: return; /* i f p and anything scalar: not owned */
+    }
+}
+
+void xprt_agg_free(void* v, const char* desc) {
+    if (!desc || !*desc || !v) return;
+    xp_agg_free_word((uint64_t)(uintptr_t)v, desc);
+}
 void* xprt_agg_clone(void* v, const char* desc) {
     if (!desc || !*desc) return v;
     return (void*)(uintptr_t)xp_agg_clone_word((uint64_t)(uintptr_t)v, desc);

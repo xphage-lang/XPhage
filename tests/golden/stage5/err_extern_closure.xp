@@ -1,0 +1,2 @@
+extern "C" { pulse ext_cb(f: pulse(int) -> int) -> int }
+pulse main() { beam ext_cb(|x: int| x + 1) }

@@ -651,7 +651,7 @@ check_eq "[] indexing on a str receiver is an analyzer error" "$(err_code "$DIR/
 check_eq "removed string-handle names are analyzer errors (no link)"   "$(err_code "$DIR/stdlib/collections_removed_nolink.xp")" "XP2002"
 check_eq "removed string-handle names are analyzer errors (with link)" "$(err_code "$DIR/stdlib/collections_removed_link.xp")" "XP2002"
 check_eq "collections helpers without ~link are analyzer errors"       "$(err_code "$DIR/stdlib/collections_nolink.xp")" "XP2002"
-check_eq "float Map keys rejected on every backend" "$(run "$DIR/stdlib/collections_float_key.xp" | sed 's/\x1b\[[0-9;]*m//g' | grep -o "Map key type 'float' is not supported" | head -1)" "Map key type 'float' is not supported"
+check_eq "float Map keys are XP2074 on every backend" "$(err_code "$DIR/stdlib/collections_float_key.xp")" "XP2074"
 section "stdlib: composite collection elements (Option D boxing on LLVM; structural enum/forge keys; C++ value semantics at element boundaries)"
 check_file "composite: Vec<forge> push/get/set/remove_at/pop + get-copy semantics" "$DIR/stdlib/composite_vec_forge.xp" "$DIR/stdlib/composite_vec_forge.expected"
 check_file "composite: Vec<enum> + Vec<enum with forge payload>, probe readback" "$DIR/stdlib/composite_vec_enum.xp" "$DIR/stdlib/composite_vec_enum.expected"
@@ -743,6 +743,13 @@ check_eq "~link typo near stdlib module is XP2071" "$(err_code "$DIR/stage5/err_
 check_eq "package ~link names are left alone" "$(run "$DIR/stage5/package_links.xp")" "1"
 check_eq "malformed f-string interpolation is XP1000" "$(err_code "$DIR/stage5/err_fstring_bad_interp.xp")" "XP1000"
 check_eq "--explain XP3001 prints the move explanation" "$("$XPHAGE" --explain XP3001 2>/dev/null | head -1)" "error[XP3001]: use of moved value"
+check_eq "returning a ref to a local is XP3005" "$(err_code "$DIR/stage5/err_return_ref_local.xp")" "XP3005"
+check_eq "returning a ref to a parameter is fine" "$(run "$DIR/stage5/ref_return_param.xp")" "7"
+check_eq "Vec Map key is XP2074" "$(err_code "$DIR/stage5/err_map_vec_key.xp")" "XP2074"
+check_eq "float Set element is XP2074" "$(err_code "$DIR/stage5/err_set_float_elem.xp")" "XP2074"
+check_eq "tuple index out of range is XP2075" "$(err_code "$DIR/stage5/err_tuple_index.xp")" "XP2075"
+check_eq "extern closure shape is XP2076" "$(err_code "$DIR/stage5/err_extern_closure.xp")" "XP2076"
+check_eq "--explain XP3005 prints the dangling-ref explanation" "$("$XPHAGE" --explain XP3005 2>/dev/null | head -1)" "error[XP3005]: returning a ref to a local value"
 
 
 section "Stage 6: crypt stdlib + existing gaps (char methods, chained calls, probe bindings, enum/forge ==, f-string Map key, float %, mutable globals)"
@@ -875,6 +882,16 @@ check_eq "task concurrent crypt: per-task result slots, known SHA-256 vectors" "
 check_eq "task double join panics by name" "$(run_stderr "$DIR/task/task_panic_double_join.xp")" "panic: task_join: unknown or already-joined task handle"
 check_eq "task send on closed channel panics by name" "$(run_stderr "$DIR/task/task_panic_send_closed.xp")" "panic: task_send: channel is closed"
 check_eq "task recursive mutex lock panics by name" "$(run_stderr "$DIR/task/task_panic_recursive_mutex.xp")" "panic: task_with_lock: mutex already held by this task (task mutexes are not recursive)"
+check_eq "echo poll/wait/cancel (cooperative, deterministic)" "$(run "$DIR/task/task_echo.xp")" "false
+true
+-7
+true
+-7
+false
+42
+true
+5
+5"
 
 section "Gfx: SDL2/OpenGL runtime-loaded (color/projection helpers, headless dummy-driver drawing)"
 check_eq "gfx color packing/clamping, projection math, no-window safety" "$(run "$DIR/gfx/gfx_helpers.xp")" "4286578943

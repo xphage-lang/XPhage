@@ -1,0 +1,4 @@
+pulse main() {
+    shadow m: Map<Vec<int>, int> = spawn Map<Vec<int>, int> {}
+    beam m.len()
+}

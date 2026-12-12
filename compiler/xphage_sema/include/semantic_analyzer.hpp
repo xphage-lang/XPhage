@@ -129,6 +129,9 @@ private:
     // Type-string validation shared by every declaration site:
     // nexus-as-type anywhere inside, closure as Map key / Set element.
     void validate_type_string(const std::string& type_str, const Span& span, const char* what);
+    // XP2076: closure shapes in an extern "C" signature (only a
+    // `pulse() -> int` parameter crosses, as a task box).
+    void check_extern_decl(const ASTNodePtr& n);
     void declare_sym(Symbol sym);
     int current_boundary() const { return boundary_stack_.empty() ? 0 : boundary_stack_.back(); }
 

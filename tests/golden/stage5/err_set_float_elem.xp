@@ -1,0 +1,5 @@
+pulse main() {
+    shadow s: Set<float> = spawn Set<float> {}
+    s.add(1.5)
+    beam s.has(1.5)
+}
