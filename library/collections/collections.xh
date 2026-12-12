@@ -69,10 +69,10 @@
 //     loops over snapshot Vecs cover the same ground.
 //   * Higher-order names (vec_map, vec_filter, vec_reduce, vec_each,
 //     vec_sort_by, option_map, result_map, flatten, partition,
-//     take_while, drop_while) -- these need first-class function
-//     values, which the language does not have yet. Grouping is
-//     provided without closures as group_pairs (parallel key/value
-//     Vecs) and counting as freq_of.
+//     take_while, drop_while) -- not provided yet. Closures exist
+//     now, so these can be ordinary pulses, and user code can define
+//     its own today. Grouping is provided as group_pairs (parallel
+//     key/value Vecs) and counting as freq_of.
 //
 // Every pulse below has a body -- there are no declared-only
 // functions in this module.
