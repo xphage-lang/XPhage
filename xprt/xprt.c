@@ -3399,7 +3399,7 @@ int64_t xprt_net_tcp_connect(const char* host, int64_t port) {
 #ifdef __DragonFly__
             /* The reset can lag connect() by a scheduling quantum
              * there; give it a brief window to surface. */
-            int poll_ms = 25;
+            int poll_ms = 250;
 #else
             int poll_ms = 0;
 #endif
