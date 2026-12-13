@@ -149,6 +149,11 @@ B=$(run "$DIR/realm_test/realm.xh" "$DIR/realm_test/realm.xp0")
 check_eq "single .xp"  "$A" "$REALM_EXP"
 check_eq ".xh + .xp0"  "$B" "$REALM_EXP"
 check_eq "A == B"       "$A" "$B"
+check_eq "same member name in two realms" \
+    "$(run "$DIR/realm_test/same_name.xp")" "7
+60
+7
+60"
 
 echo ""
 section "Generics (monomorphization)"
