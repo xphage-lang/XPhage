@@ -35,6 +35,14 @@ of the release notes, not an afterthought.
   `impl Geometry::Vector2 { ... }` receiver outside the realm
   also parses now — it previously sent the parser into a
   no-progress loop that exhausted memory.
+- Same member name in two different realms (`Geo::Vec2` /
+  `Geo::make` and `Physics::Vec2` / `Physics::make`) no longer
+  reports a duplicate definition: declaration collection,
+  duplicate detection and call resolution key on the
+  realm-qualified name, unqualified calls inside a realm
+  resolve to that realm's own member, and a genuine duplicate
+  inside one realm still errors. Guarded by the new golden
+  case `realm_test/same_name.xp` on every backend.
 
 ## [0.1.3] - 2026-12-13
 
