@@ -1749,9 +1749,9 @@ public:
             }
         }
         pop_scope();
-        std::string err; raw_string_ostream es(err);
-        if (verifyFunction(*fn, &es))
-            errs() << "[xphage llvm] verify error in closure '" << lname << "': " << err << "\n";
+        // No verifyFunction: diagnostic only, module verified once
+        // before emission; LLVM 23 on Windows segfaults inside it
+        // for some generated functions (see gen_pulse).
         scopes = saved_scopes;
         self_forge_ = saved_self;
         cur_copyouts_ = saved_copyouts;
@@ -4080,10 +4080,7 @@ public:
         B.SetInsertPoint(entry);
         Value* res = emit_clone_body(fn->getArg(0), bt);
         B.CreateRet(res);
-        std::string err;
-        raw_string_ostream es(err);
-        if (verifyFunction(*fn, &es))
-            errs() << "[xphage llvm] verify error in clone fn for '" << bt << "': " << err << "\n";
+        // No verifyFunction here (see gen_pulse).
         B.restoreIP(saved_ip);
         return fn;
     }
@@ -4344,10 +4341,7 @@ public:
         B.SetInsertPoint(entry);
         emit_destroy_body(fn->getArg(0), bt);
         if (!xp_has_terminator(B.GetInsertBlock())) B.CreateRetVoid();
-        std::string err;
-        raw_string_ostream es(err);
-        if (verifyFunction(*fn, &es))
-            errs() << "[xphage llvm] verify error in destroy fn for '" << bt << "': " << err << "\n";
+        // No verifyFunction here (see gen_pulse).
         B.restoreIP(saved_ip);
         return fn;
     }
@@ -4527,10 +4521,7 @@ public:
         B.SetInsertPoint(entry);
         Value* res = emit_eq_body(fn->getArg(0), fn->getArg(1), bt);
         B.CreateRet(res);
-        std::string err;
-        raw_string_ostream es(err);
-        if (verifyFunction(*fn, &es))
-            errs() << "[xphage llvm] verify error in eq fn for '" << bt << "': " << err << "\n";
+        // No verifyFunction here (see gen_pulse).
         B.restoreIP(saved_ip);
         return fn;
     }
