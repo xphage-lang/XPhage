@@ -3925,7 +3925,15 @@ static int64_t xp_tls_load_locked(void) {
         "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
         "libssl.4.dylib", "libssl.3.dylib", "libssl.dylib",
 #else
-        "libssl.so.4", "libssl.so.3", "libssl.so", "libssl.so.1.1",
+        "libssl.so.4", "libssl.so.3",
+        /* OpenBSD ports OpenSSL lives in eopensslNN dirs; base
+         * libssl.so there is LibreSSL. */
+        "/usr/local/lib/eopenssl36/libssl.so",
+        "/usr/local/lib/eopenssl35/libssl.so",
+        "/usr/local/lib/eopenssl34/libssl.so",
+        "/usr/local/lib/eopenssl33/libssl.so",
+        "/usr/local/lib/eopenssl32/libssl.so",
+        "libssl.so", "libssl.so.1.1",
 #endif
         NULL
     };
@@ -4329,7 +4337,13 @@ static int64_t xp_crypto_load_locked(void) {
         "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
         "libcrypto.4.dylib", "libcrypto.3.dylib", "libcrypto.dylib",
 #else
-        "libcrypto.so.4", "libcrypto.so.3", "libcrypto.so",
+        "libcrypto.so.4", "libcrypto.so.3",
+        "/usr/local/lib/eopenssl36/libcrypto.so",
+        "/usr/local/lib/eopenssl35/libcrypto.so",
+        "/usr/local/lib/eopenssl34/libcrypto.so",
+        "/usr/local/lib/eopenssl33/libcrypto.so",
+        "/usr/local/lib/eopenssl32/libcrypto.so",
+        "libcrypto.so",
 #endif
         NULL
     };
