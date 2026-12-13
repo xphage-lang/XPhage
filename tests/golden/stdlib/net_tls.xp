@@ -66,7 +66,7 @@ pulse client_mode(args: Vec<str>) {
         shadow attempt1 = 0
         while attempt1 < 10 && !served1 {
             os_sleep(500)
-            probe https_request_ca("localhost", port1, "GET", "/", h1, "", cert) {
+            probe https_request_ca("127.0.0.1", port1, "GET", "/", h1, "", cert) {
                 diverge Result.Ok(r) -> { beam f"https_ca {r.status} [{r.body}]"; served1 = true }
                 diverge Result.Err(e) -> {
                     if e.kind != 9 {
@@ -93,7 +93,7 @@ pulse client_mode(args: Vec<str>) {
     os_exec_detach(f"(printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nhello'; sleep 10) | openssl s_server -accept 18444 -cert {cert} -key {key} -naccept 1 -quiet >/dev/null 2>&1")
     os_sleep(700)
     shadow h2: Vec<str> = spawn Vec<str> { }
-    probe https_request_full("localhost", 18444, "GET", "/", h2, "") {
+    probe https_request_full("127.0.0.1", 18444, "GET", "/", h2, "") {
         diverge Result.Ok(r) -> beam f"https_sysca unexpected ok {r.status}"
         diverge Result.Err(e) -> beam f"https_sysca err {e.kind} {io_error_kind_name(e.kind)}"
     }
@@ -107,7 +107,7 @@ pulse client_mode(args: Vec<str>) {
     shadow served = false
     while attempt < 8 && !served {
         os_sleep(500)
-        probe https_request_ca("localhost", 18445, "POST", "/secure", h3, "{\"a\":1}", cert) {
+        probe https_request_ca("127.0.0.1", 18445, "POST", "/secure", h3, "{\"a\":1}", cert) {
             diverge Result.Ok(r) -> { beam f"https_srv {r.status} [{r.body}]"; served = true }
             diverge Result.Err(e) -> {
                 if attempt == 7 { beam f"https_srv err {e.kind} {io_error_kind_name(e.kind)}" }
