@@ -3396,7 +3396,16 @@ int64_t xprt_net_tcp_connect(const char* host, int64_t port) {
             pfd.fd = fd;
             pfd.events = POLLIN;
             pfd.revents = 0;
-            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLERR)) {
+#ifdef __DragonFly__
+            /* The reset can lag connect() by a scheduling quantum
+             * there; give it a brief window to surface. */
+            int poll_ms = 25;
+#else
+            int poll_ms = 0;
+#endif
+            if (poll(&pfd, 1, poll_ms) > 0
+                && (pfd.revents & (POLLERR | POLLHUP))
+                && !(pfd.revents & POLLIN)) {
                 saved = ECONNRESET;
                 xp_net_close_sock(fd);
                 continue;
@@ -4050,8 +4059,20 @@ int64_t xprt_tls_client_connect(const char* host, int64_t port,
         return -xp_tls_fail("TLS session creation failed");
     }
     xp_ossl.SSL_set_fd(ssl, (int)fd);
-    /* SNI: SSL_CTRL_SET_TLSEXT_HOSTNAME = 55, type 0. */
-    xp_ossl.SSL_ctrl(ssl, 55, 0, (void*)host);
+    /* SNI: SSL_CTRL_SET_TLSEXT_HOSTNAME = 55, type 0. SNI is a
+     * DNS name, never an IP literal (LibreSSL servers reject IP
+     * SNI); hostname verification still checks IP SANs. */
+    {
+        int is_ip = 1;
+        for (const char* c = host; *c; c++) {
+            if (!((*c >= '0' && *c <= '9') || *c == '.' || *c == ':'
+                  || (*c >= 'a' && *c <= 'f') || (*c >= 'A' && *c <= 'F'))) {
+                is_ip = 0;
+                break;
+            }
+        }
+        if (!is_ip) xp_ossl.SSL_ctrl(ssl, 55, 0, (void*)host);
+    }
     if (verify) xp_ossl.SSL_set1_host(ssl, host);
     if (xp_ossl.SSL_connect(ssl) != 1) {
         int64_t k = xp_tls_fail("TLS handshake failed");
