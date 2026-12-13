@@ -41,12 +41,15 @@ of the release notes, not an afterthought.
 
 - Benchmark suite in `benchmarks/`: fib, loop sum, Vec push/sum,
   Map ops, string build, and HTTP keep-alive throughput, each
-  with equivalent C (and Rust, when `rustc` is available)
-  programs printing an identical checksum. `run_benchmarks.py`
-  builds every backend variant, verifies the checksums agree,
-  and reports median wall times; measured results and
-  methodology are in `benchmarks/RESULTS.md`. No Rust numbers
-  are reported for machines without `rustc`.
+  with equivalent C and Rust programs printing an identical
+  checksum. `run_benchmarks.py` builds every backend variant,
+  verifies the checksums agree, and reports median wall times;
+  measured results and methodology are in
+  `benchmarks/RESULTS.md`, including the Rust column measured
+  with rustc 1.100.1 (stable) on the same machine and run as
+  the XPhage and C numbers. Scalar backends are in the C/Rust
+  range; the ordered-Map and string-append-copy gaps are
+  documented plainly in `benchmarks/README.md`.
 
 - WebSocket client and server in `net` (RFC 6455): `ws_connect` /
   `wss_connect` and `ws_server_accept` / `wss_server_accept` over
