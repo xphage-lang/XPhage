@@ -1,0 +1,43 @@
+# ============================================================
+# XPhage on DragonFly BSD — separate workflow per BSD platform
+# (user direction 2026-12-13: the BSDs are different
+# platforms, not one target, each with its own badge).
+#
+# DragonFly BSD is x86_64-only; DPorts provides gmake+bash.
+# GitHub has no native BSD runners, so this boots a real
+# DragonFly BSD system under QEMU (vmactions) on ubuntu-24.04 and
+# builds + runs there: execution-verified, not compile-only.
+# x86_64 also runs the full golden suite (transpiler);
+# aarch64 runs the smoke program (QEMU emulation budget).
+# ============================================================
+name: DragonFly BSD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dragonflybsd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dragonflybsd-x86-64:
+    name: DragonFly BSD x86_64 (VM execution)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test in a real DragonFly BSD VM
+        uses: vmactions/dragonflybsd-vm@v1
+        with:
+          arch: x86_64
+          usesh: true
+          prepare: |
+            pkg install -y gmake bash
+          run: |
+            sh scripts/bsd-smoke.sh full

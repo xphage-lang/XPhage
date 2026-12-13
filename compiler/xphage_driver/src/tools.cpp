@@ -898,6 +898,150 @@ const char* LSP_MODULES[] = {
     nullptr
 };
 
+
+// ── Multi-file workspace (Stage 4) ───────────────────────────
+// Hover/definition/workspace-symbols search, in order: the
+// current document, other open documents, tri-modular siblings
+// on disk (same basename .xh/.xui/.xp0/.xp), and the stdlib
+// modules the current document ~links (resolved through
+// $XPHAGE_HOME/library, ./library, or beside the executable's
+// tree via the document path walk-up). Declarations come from
+// the real analyzer, so signatures match the compiler's view.
+struct LspDecl {
+    std::string uri;
+    xphage::interface::SourceDeclaration decl;
+};
+std::string path_to_uri(const std::string& path) {
+    std::string out = "file://";
+    for (char c : path) {
+        if (c == ' ') out += "%20";
+        else out += c;
+    }
+    return out;
+}
+std::vector<std::string> linked_modules(const std::string& text) {
+    std::vector<std::string> out;
+    for (auto& line : split_lines(text)) {
+        std::string t = trim(line);
+        if (t.rfind("~link", 0) != 0) continue;
+        size_t a = t.find('"'), b = t.rfind('"');
+        if (a != std::string::npos && b > a)
+            out.push_back(t.substr(a + 1, b - a - 1));
+    }
+    return out;
+}
+std::string library_root_for(const std::string& doc_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (const char* home = std::getenv("XPHAGE_HOME")) {
+        fs::path cand = fs::path(home) / "library";
+        if (fs::is_directory(cand, ec)) return cand.string();
+    }
+    if (fs::is_directory("library", ec)) return "library";
+    fs::path dir = fs::path(doc_path).parent_path();
+    for (int i = 0; i < 6 && !dir.empty(); i++) {
+        fs::path cand = dir / "library";
+        if (fs::is_directory(cand, ec)) return cand.string();
+        if (dir == dir.parent_path()) break;
+        dir = dir.parent_path();
+    }
+    return "";
+}
+std::vector<LspDecl> workspace_declarations(
+        const std::map<std::string, std::string>& docs,
+        const std::string& cur_uri) {
+    namespace fs = std::filesystem;
+    std::vector<LspDecl> out;
+    auto add_doc = [&](const std::string& uri, const std::string& text) {
+        auto analysis = xphage::interface::analyze_source(
+            uri_to_path(uri), text);
+        for (auto& d : analysis.declarations)
+            out.push_back({uri, d});
+    };
+    // Current document first, then other open documents.
+    auto cur = docs.find(cur_uri);
+    if (cur != docs.end()) add_doc(cur->first, cur->second);
+    for (auto& kv : docs)
+        if (kv.first != cur_uri) add_doc(kv.first, kv.second);
+    if (cur == docs.end()) return out;
+    std::string cur_path = uri_to_path(cur_uri);
+    // Tri-modular siblings on disk.
+    {
+        fs::path p(cur_path);
+        std::string stem = p.stem().string();
+        fs::path dir = p.parent_path();
+        for (const char* ext : {".xh", ".xui", ".xp0", ".xp"}) {
+            fs::path sib = dir / (stem + ext);
+            std::error_code ec;
+            if (sib.string() == cur_path) continue;
+            if (!fs::is_regular_file(sib, ec)) continue;
+            std::string uri = path_to_uri(
+                fs::absolute(sib, ec).string());
+            if (docs.count(uri)) continue;
+            add_doc(uri, read_all(sib.string()));
+        }
+    }
+    // ~link stdlib modules.
+    std::string root = library_root_for(cur_path);
+    if (!root.empty()) {
+        for (auto& mod : linked_modules(cur->second)) {
+            fs::path f = fs::path(root) / mod / (mod + ".xh");
+            std::error_code ec;
+            if (!fs::is_regular_file(f, ec)) continue;
+            add_doc(path_to_uri(fs::absolute(f, ec).string()),
+                    read_all(f.string()));
+        }
+    }
+    return out;
+}
+int lsp_symbol_kind(const std::string& kind) {
+    if (kind == "pulse") return 12;        // Function
+    if (kind == "forge") return 23;        // Struct
+    if (kind == "enum") return 10;         // Enum
+    if (kind == "nexus") return 11;        // Interface
+    if (kind == "const" || kind == "atom") return 14; // Constant
+    return 13;                             // Variable
+}
+std::string lsp_range_json(int line0, int col0, int len) {
+    if (line0 < 0) line0 = 0;
+    if (col0 < 0) col0 = 0;
+    return "{\"start\":{\"line\":" + std::to_string(line0) +
+           ",\"character\":" + std::to_string(col0) +
+           "},\"end\":{\"line\":" + std::to_string(line0) +
+           ",\"character\":" + std::to_string(col0 + len) + "}}";
+}
+// Apply one incremental change (range + text) to a document.
+// LSP columns are UTF-16 code units; XPhage sources here are
+// treated byte-wise, which is exact for ASCII and a documented
+// approximation past it (full-sync clients still work: a change
+// with no range replaces the whole document).
+std::string apply_change(const std::string& text, const Json& change) {
+    const Json* range = change.get("range");
+    std::string insert = change.get_str("text");
+    if (!range) return insert;
+    const Json* start = range->get("start");
+    const Json* end = range->get("end");
+    if (!start || !end) return insert;
+    auto offset_of = [&](int line0, int col0) -> size_t {
+        size_t off = 0;
+        int line = 0;
+        while (line < line0 && off < text.size()) {
+            if (text[off] == '\n') line++;
+            off++;
+        }
+        size_t line_end = text.find('\n', off);
+        if (line_end == std::string::npos) line_end = text.size();
+        size_t target = off + (col0 > 0 ? (size_t)col0 : 0);
+        return std::min(target, line_end);
+    };
+    size_t a = offset_of(start->get_int("line"),
+                         start->get_int("character"));
+    size_t b = offset_of(end->get_int("line"),
+                         end->get_int("character"));
+    if (b < a) std::swap(a, b);
+    return text.substr(0, a) + insert + text.substr(b);
+}
+
 } // namespace
 
 int cmd_lsp(const std::vector<std::string>& args) {
@@ -966,10 +1110,13 @@ int cmd_lsp(const std::vector<std::string>& args) {
         if (method == "initialize") {
             lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + json_dump_id(msg) +
                 ",\"result\":{\"capabilities\":{"
-                "\"textDocumentSync\":1,"
+                "\"textDocumentSync\":{\"openClose\":true,\"change\":2},"
                 "\"completionProvider\":{\"triggerCharacters\":[\".\",\"~\"]},"
                 "\"hoverProvider\":true,"
-                "\"definitionProvider\":true},"
+                "\"definitionProvider\":true,"
+                "\"documentSymbolProvider\":true,"
+                "\"workspaceSymbolProvider\":true,"
+                "\"documentFormattingProvider\":true},"
                 "\"serverInfo\":{\"name\":\"xphage-lsp\",\"version\":\"" +
                 std::string(xphage::VERSION) + "\"}}}");
         } else if (method == "shutdown") {
@@ -991,8 +1138,12 @@ int cmd_lsp(const std::vector<std::string>& args) {
             if (td && changes && changes->type == Json::Arr &&
                 !changes->arr.empty()) {
                 std::string uri = td->get_str("uri");
-                // Full sync (textDocumentSync: 1): last change wins.
-                docs[uri] = changes->arr.back().get_str("text");
+                // Incremental sync (change: 2): apply each ranged
+                // edit in order; a rangeless change replaces all.
+                std::string text = docs.count(uri) ? docs[uri] : "";
+                for (auto& ch : changes->arr)
+                    text = apply_change(text, ch);
+                docs[uri] = text;
                 publish(uri);
             }
         } else if (method == "textDocument/didClose" && params) {
@@ -1054,11 +1205,10 @@ int cmd_lsp(const std::vector<std::string>& args) {
             int line0 = pos ? pos->get_int("line") : 0;
             int col0 = pos ? pos->get_int("character") : 0;
             std::string word = word_at(text, line0, col0);
-            auto analysis = xphage::interface::analyze_source(
-                uri_to_path(uri), text);
-            const xphage::interface::SourceDeclaration* found = nullptr;
-            for (auto& d : analysis.declarations)
-                if (d.name == word) { found = &d; break; }
+            const LspDecl* found = nullptr;
+            auto decls = workspace_declarations(docs, uri);
+            for (auto& d : decls)
+                if (d.decl.name == word) { found = &d; break; }
             if (!found) {
                 lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + json_dump_id(msg) +
                          ",\"result\":null}");
@@ -1066,20 +1216,77 @@ int cmd_lsp(const std::vector<std::string>& args) {
                 lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + json_dump_id(msg) +
                     ",\"result\":{\"contents\":{\"kind\":\"markdown\","
                     "\"value\":\"```xphage\\n" +
-                    json_escape(found->signature) + "\\n```\"}}}");
+                    json_escape(found->decl.signature) + "\\n```\"}}}");
             } else {
-                int dline = (int)found->line - 1;
-                int dcol = (int)found->col - 1;
-                if (dline < 0) dline = 0;
-                if (dcol < 0) dcol = 0;
                 lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + json_dump_id(msg) +
-                    ",\"result\":{\"uri\":\"" + json_escape(uri) +
-                    "\",\"range\":{\"start\":{\"line\":" +
-                    std::to_string(dline) + ",\"character\":" +
-                    std::to_string(dcol) + "},\"end\":{\"line\":" +
-                    std::to_string(dline) + ",\"character\":" +
-                    std::to_string(dcol + (int)found->name.size()) + "}}}}");
+                    ",\"result\":{\"uri\":\"" + json_escape(found->uri) +
+                    "\",\"range\":" +
+                    lsp_range_json((int)found->decl.line - 1,
+                                   (int)found->decl.col - 1,
+                                   (int)found->decl.name.size()) + "}}");
             }
+        } else if (method == "textDocument/documentSymbol" && params) {
+            const Json* td = params->get("textDocument");
+            std::string uri = td ? td->get_str("uri") : "";
+            std::string text = docs.count(uri) ? docs[uri] : "";
+            auto analysis = xphage::interface::analyze_source(
+                uri_to_path(uri), text);
+            std::string items = "[";
+            bool first = true;
+            for (auto& d : analysis.declarations) {
+                if (!first) items += ",";
+                first = false;
+                std::string range = lsp_range_json(
+                    (int)d.line - 1, (int)d.col - 1, (int)d.name.size());
+                items += "{\"name\":\"" + json_escape(d.name) +
+                         "\",\"detail\":\"" + json_escape(d.signature) +
+                         "\",\"kind\":" +
+                         std::to_string(lsp_symbol_kind(d.kind)) +
+                         ",\"range\":" + range +
+                         ",\"selectionRange\":" + range + "}";
+            }
+            items += "]";
+            lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + json_dump_id(msg) +
+                     ",\"result\":" + items + "}");
+        } else if (method == "workspace/symbol" && params) {
+            std::string query = params->get_str("query");
+            std::string cur_uri = docs.empty() ? "" : docs.begin()->first;
+            auto decls = workspace_declarations(docs, cur_uri);
+            std::string items = "[";
+            bool first = true;
+            for (auto& d : decls) {
+                if (!query.empty() &&
+                    d.decl.name.find(query) == std::string::npos)
+                    continue;
+                if (!first) items += ",";
+                first = false;
+                items += "{\"name\":\"" + json_escape(d.decl.name) +
+                         "\",\"kind\":" +
+                         std::to_string(lsp_symbol_kind(d.decl.kind)) +
+                         ",\"location\":{\"uri\":\"" +
+                         json_escape(d.uri) + "\",\"range\":" +
+                         lsp_range_json((int)d.decl.line - 1,
+                                        (int)d.decl.col - 1,
+                                        (int)d.decl.name.size()) + "}}";
+            }
+            items += "]";
+            lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + json_dump_id(msg) +
+                     ",\"result\":" + items + "}");
+        } else if (method == "textDocument/formatting" && params) {
+            const Json* td = params->get("textDocument");
+            std::string uri = td ? td->get_str("uri") : "";
+            std::string text = docs.count(uri) ? docs[uri] : "";
+            std::string formatted = format_source(text);
+            auto lines = split_lines(text);
+            int last = lines.empty() ? 0 : (int)lines.size() - 1;
+            int last_col = lines.empty() ? 0 : (int)lines.back().size();
+            std::string edit =
+                "[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+                "\"end\":{\"line\":" + std::to_string(last) +
+                ",\"character\":" + std::to_string(last_col) +
+                "}},\"newText\":\"" + json_escape(formatted) + "\"}]";
+            lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + json_dump_id(msg) +
+                     ",\"result\":" + edit + "}");
         } else if (is_request) {
             lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + json_dump_id(msg) +
                 ",\"error\":{\"code\":-32601,\"message\":\"method not found: " +

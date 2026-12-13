@@ -1,0 +1,59 @@
+# ============================================================
+# XPhage on OpenBSD — separate workflow per BSD platform
+# (user direction 2026-12-13: the BSDs are different
+# platforms, not one target, each with its own badge).
+#
+# OpenBSD FAQ/ports: system clang; gmake+bash from packages.
+# GitHub has no native BSD runners, so this boots a real
+# OpenBSD system under QEMU (vmactions) on ubuntu-24.04 and
+# builds + runs there: execution-verified, not compile-only.
+# x86_64 also runs the full golden suite (transpiler);
+# aarch64 runs the smoke program (QEMU emulation budget).
+# ============================================================
+name: OpenBSD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openbsd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  openbsd-x86-64:
+    name: OpenBSD x86_64 (VM execution)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test in a real OpenBSD VM
+        uses: vmactions/openbsd-vm@v1
+        with:
+          arch: x86_64
+          usesh: true
+          prepare: |
+            pkg_add gmake bash
+          run: |
+            sh scripts/bsd-smoke.sh full
+
+  openbsd-aarch64:
+    name: OpenBSD aarch64 (VM execution)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test in a real OpenBSD VM
+        uses: vmactions/openbsd-vm@v1
+        with:
+          arch: aarch64
+          usesh: true
+          prepare: |
+            pkg_add gmake bash
+          run: |
+            sh scripts/bsd-smoke.sh 

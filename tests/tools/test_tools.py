@@ -161,6 +161,68 @@ resp = lsp.recv()
 check("lsp go-to-definition", resp["result"]["range"]["start"]["line"] == 0,
       json.dumps(resp))
 
+# Incremental sync: ranged edit breaks then fixes the call.
+lsp.send({"jsonrpc": "2.0", "method": "textDocument/didChange",
+          "params": {"textDocument": {"uri": uri, "version": 3},
+                     "contentChanges": [{"range": {
+                         "start": {"line": 1, "character": 22},
+                         "end": {"line": 1, "character": 23}},
+                         "text": "x"}]}})
+note = lsp.recv()
+check("lsp incremental change diagnostics",
+      len(note["params"]["diagnostics"]) >= 1, json.dumps(note))
+lsp.send({"jsonrpc": "2.0", "method": "textDocument/didChange",
+          "params": {"textDocument": {"uri": uri, "version": 4},
+                     "contentChanges": [{"range": {
+                         "start": {"line": 1, "character": 22},
+                         "end": {"line": 1, "character": 23}},
+                         "text": "d"}]}})
+note = lsp.recv()
+check("lsp incremental fix clears diagnostics",
+      note["params"]["diagnostics"] == [], json.dumps(note))
+
+lsp.send({"jsonrpc": "2.0", "id": 6, "method": "textDocument/documentSymbol",
+          "params": {"textDocument": {"uri": uri}}})
+resp = lsp.recv()
+names = [i["name"] for i in resp["result"]]
+check("lsp document symbols", "add" in names and "main" in names, str(names))
+
+lsp.send({"jsonrpc": "2.0", "id": 7, "method": "workspace/symbol",
+          "params": {"query": "add"}})
+resp = lsp.recv()
+check("lsp workspace symbols",
+      any(i["name"] == "add" for i in resp["result"]), json.dumps(resp))
+
+lsp.send({"jsonrpc": "2.0", "id": 8, "method": "textDocument/formatting",
+          "params": {"textDocument": {"uri": uri}, "options": {}}})
+resp = lsp.recv()
+check("lsp formatting edit",
+      len(resp["result"]) == 1 and "pulse add" in resp["result"][0]["newText"],
+      json.dumps(resp)[:200])
+
+# Tri-modular sibling definition: geo.xp0 calls a pulse declared
+# in geo.xh on disk (not opened).
+with tempfile.TemporaryDirectory() as td:
+    open(os.path.join(td, "geo.xh"), "w").write(
+        "forge Vec2 { x: int = 0  y: int = 0 }\n"
+        "pulse vec_len2(v: Vec2) -> int { return v.x * v.x + v.y * v.y }\n")
+    xp0 = os.path.join(td, "geo.xp0")
+    src = "pulse main() {\n    beam vec_len2(spawn Vec2 { x: 3  y: 4 })\n}\n"
+    open(xp0, "w").write(src)
+    suri = "file://" + xp0
+    lsp.send({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+              "params": {"textDocument": {"uri": suri, "languageId": "xphage",
+                                          "version": 1, "text": src}}})
+    lsp.recv()  # diagnostics (single-file view)
+    lsp.send({"jsonrpc": "2.0", "id": 9, "method": "textDocument/definition",
+              "params": {"textDocument": {"uri": suri},
+                         "position": {"line": 1, "character": 10}}})
+    resp = lsp.recv()
+    check("lsp sibling definition crosses .xp0 -> .xh",
+          resp["result"]["uri"].endswith("geo.xh")
+          and resp["result"]["range"]["start"]["line"] == 1,
+          json.dumps(resp))
+
 lsp.send({"jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": None})
 resp = lsp.recv()
 check("lsp shutdown", resp["result"] is None)

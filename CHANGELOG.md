@@ -96,6 +96,25 @@ of the release notes, not an afterthought.
   classes stay ASCII. The Thompson NFA/Pike VM and its
   linear-time guarantee are unchanged.
 
+- Tooling and platforms, stage 4 of the next release. The
+  language server (`xphage lsp`) now does incremental document
+  sync, document and workspace symbols, formatting, and
+  hover/definition across tri-modular siblings and `~link`
+  stdlib modules. Capsid, the official IDE, ships its editor
+  core in its own repository (xphage-lang/capsid): Tauri +
+  Monaco shell, compiler/LSP/XPM brain, tri-modular explorer,
+  backend selector, Run/Build, with an Astro docs site.
+  BSD support: separate CI workflow and README badge per
+  platform — FreeBSD, OpenBSD, and NetBSD (x86_64 + aarch64)
+  and DragonFly BSD (x86_64) build and run in real QEMU VMs
+  (x86_64 runs the full golden suite); GhostBSD and
+  HardenedBSD are verified on their FreeBSD base (hardening
+  flags for the latter) without claiming execution on those
+  systems themselves; CheriBSD is a Morello hybrid
+  cross-compile gate with a purecap audit report, no
+  execution claimed. `os_platform()` names the BSDs, and the
+  LLVM backend targets BSD triples.
+
 ### Changed
 
 - Regex `\xHH` now means codepoint U+00HH, not a raw byte,

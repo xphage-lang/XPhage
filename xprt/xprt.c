@@ -2347,6 +2347,16 @@ XpStr* xprt_os_platform(void) {
     return xprt_str_new("macos");
 #elif defined(_WIN32)
     return xprt_str_new("windows");
+#elif defined(__CHERI__)
+    return xprt_str_new("cheribsd");
+#elif defined(__FreeBSD__)
+    return xprt_str_new("freebsd");
+#elif defined(__OpenBSD__)
+    return xprt_str_new("openbsd");
+#elif defined(__NetBSD__)
+    return xprt_str_new("netbsd");
+#elif defined(__DragonFly__)
+    return xprt_str_new("dragonflybsd");
 #elif defined(__EMSCRIPTEN__)
     return xprt_str_new("web");
 #else
@@ -2778,6 +2788,16 @@ const char* xprt_sys_platform(void) {
     return "macos";
 #elif defined(_WIN32)
     return "windows";
+#elif defined(__CHERI__)
+    return "cheribsd";
+#elif defined(__FreeBSD__)
+    return "freebsd";
+#elif defined(__OpenBSD__)
+    return "openbsd";
+#elif defined(__NetBSD__)
+    return "netbsd";
+#elif defined(__DragonFly__)
+    return "dragonflybsd";
 #elif defined(__EMSCRIPTEN__)
     return "web";
 #else

@@ -98,6 +98,8 @@ jobs:
       # oracle and checks unsupported constructs hard-error.
       - name: XIL native harness (tests/native)
         run: XPHAGE="$PWD/build/std/xphage" XPHAGE_HOME="$PWD" bash tests/native/run_native.sh
+      - name: Tooling tests (fmt/doc/LSP protocol)
+        run: python3 tests/tools/test_tools.py "$PWD/build/std/xphage"
       # Vulkan compute on lavapipe (mesa-vulkan-drivers, CPU
       # software Vulkan): the golden gfx_vulkan check accepts the
       # honest absent path, so this step asserts the real

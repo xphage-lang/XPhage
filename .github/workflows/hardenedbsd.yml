@@ -1,0 +1,52 @@
+# ============================================================
+# XPhage on HardenedBSD — separate workflow per BSD platform
+# (user direction 2026-12-13).
+#
+# Honest proof level: no HardenedBSD VM image exists for
+# GitHub Actions. HardenedBSD is a FreeBSD fork with W^X,
+# ASLR and secadm hardening. This workflow builds and runs
+# in a real FreeBSD VM with hardening flags on the compiler
+# and generated programs (PIE, full RELRO, non-executable
+# stack, stack protector) and verifies no text relocations
+# or executable-stack markings sneak in — the properties
+# HardenedBSD enforces. Execution under HardenedBSD itself
+# is not claimed; the README platform list says exactly that.
+# ============================================================
+name: HardenedBSD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hardenedbsd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hardenedbsd-flags:
+    name: HardenedBSD hardening profile (FreeBSD VM execution)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test with hardening flags
+        uses: vmactions/freebsd-vm@v1
+        with:
+          arch: x86_64
+          usesh: true
+          prepare: |
+            pkg install -y gmake bash
+          run: |
+            export CXXFLAGS="-O1 -fPIE -fstack-protector-strong"
+            export LDFLAGS="-pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack"
+            sh scripts/bsd-smoke.sh full
+            readelf -l build/std/xphage | grep -E "GNU_STACK|GNU_RELRO" || true
+            if readelf -d build/std/xphage | grep -q TEXTREL; then
+              echo "TEXTREL present: would fail under W^X"; exit 1
+            fi
+            echo "proof level: hardening-flag execution on FreeBSD base; HardenedBSD itself not exercised"

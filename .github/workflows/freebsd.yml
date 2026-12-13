@@ -1,0 +1,59 @@
+# ============================================================
+# XPhage on FreeBSD — separate workflow per BSD platform
+# (user direction 2026-12-13: the BSDs are different
+# platforms, not one target, each with its own badge).
+#
+# FreeBSD handbook: system clang/clang++ + gmake for the GNU Makefile.
+# GitHub has no native BSD runners, so this boots a real
+# FreeBSD system under QEMU (vmactions) on ubuntu-24.04 and
+# builds + runs there: execution-verified, not compile-only.
+# x86_64 also runs the full golden suite (transpiler);
+# aarch64 runs the smoke program (QEMU emulation budget).
+# ============================================================
+name: FreeBSD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freebsd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  freebsd-x86-64:
+    name: FreeBSD x86_64 (VM execution)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test in a real FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          arch: x86_64
+          usesh: true
+          prepare: |
+            pkg install -y gmake bash
+          run: |
+            sh scripts/bsd-smoke.sh full
+
+  freebsd-aarch64:
+    name: FreeBSD aarch64 (VM execution)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test in a real FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          arch: aarch64
+          usesh: true
+          prepare: |
+            pkg install -y gmake bash
+          run: |
+            sh scripts/bsd-smoke.sh 

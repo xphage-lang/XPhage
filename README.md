@@ -5,9 +5,16 @@
 <br>
 
 [![CI](https://github.com/xphage-lang/XPhage/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/xphage-lang/XPhage/actions/workflows/ci.yml)
+[![FreeBSD](https://github.com/xphage-lang/XPhage/actions/workflows/freebsd.yml/badge.svg?branch=main)](https://github.com/xphage-lang/XPhage/actions/workflows/freebsd.yml)
+[![OpenBSD](https://github.com/xphage-lang/XPhage/actions/workflows/openbsd.yml/badge.svg?branch=main)](https://github.com/xphage-lang/XPhage/actions/workflows/openbsd.yml)
+[![NetBSD](https://github.com/xphage-lang/XPhage/actions/workflows/netbsd.yml/badge.svg?branch=main)](https://github.com/xphage-lang/XPhage/actions/workflows/netbsd.yml)
+[![DragonFly BSD](https://github.com/xphage-lang/XPhage/actions/workflows/dragonflybsd.yml/badge.svg?branch=main)](https://github.com/xphage-lang/XPhage/actions/workflows/dragonflybsd.yml)
+[![GhostBSD](https://github.com/xphage-lang/XPhage/actions/workflows/ghostbsd.yml/badge.svg?branch=main)](https://github.com/xphage-lang/XPhage/actions/workflows/ghostbsd.yml)
+[![HardenedBSD](https://github.com/xphage-lang/XPhage/actions/workflows/hardenedbsd.yml/badge.svg?branch=main)](https://github.com/xphage-lang/XPhage/actions/workflows/hardenedbsd.yml)
+[![CheriBSD](https://github.com/xphage-lang/XPhage/actions/workflows/cheribsd.yml/badge.svg?branch=main)](https://github.com/xphage-lang/XPhage/actions/workflows/cheribsd.yml)
 [![Latest Release](https://img.shields.io/github/v/release/xphage-lang/XPhage?style=flat&label=release&color=6C63FF)](https://github.com/xphage-lang/XPhage/releases/latest)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-00B8D4?style=flat)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-E040FB?style=flat)](https://github.com/xphage-lang/XPhage/releases)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20BSD-E040FB?style=flat)](https://github.com/xphage-lang/XPhage/releases)
 [![LLVM](https://img.shields.io/badge/LLVM-18%20%7C%2023%20verified-262D3A?style=flat)](RELEASING.md)
 [![Backends](https://img.shields.io/badge/backends-transpiler%20%7C%20LLVM%20%7C%20XIL-F97316?style=flat)](CHANGELOG.md)
 

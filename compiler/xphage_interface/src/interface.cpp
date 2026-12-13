@@ -115,6 +115,12 @@ static std::string detect_target() {
     return "aarch64-pc-windows-msvc";
   #elif defined(__APPLE__)
     return "arm64-apple-macosx11.0";
+  #elif defined(__FreeBSD__)
+    return "aarch64-unknown-freebsd";
+  #elif defined(__OpenBSD__)
+    return "aarch64-unknown-openbsd";
+  #elif defined(__NetBSD__)
+    return "aarch64-unknown-netbsd";
   #else
     return "aarch64-linux-gnu";
   #endif
@@ -125,6 +131,14 @@ static std::string detect_target() {
     return "x86_64-pc-windows-msvc";
   #elif defined(__APPLE__)
     return "x86_64-apple-macosx10.15";
+  #elif defined(__FreeBSD__)
+    return "x86_64-unknown-freebsd";
+  #elif defined(__OpenBSD__)
+    return "x86_64-unknown-openbsd";
+  #elif defined(__NetBSD__)
+    return "x86_64-unknown-netbsd";
+  #elif defined(__DragonFly__)
+    return "x86_64-unknown-dragonfly";
   #else
     return "x86_64-linux-gnu";
   #endif

@@ -1,0 +1,63 @@
+# ============================================================
+# XPhage on CheriBSD — separate workflow per BSD platform
+# (user direction 2026-12-13). CheriBSD is different: CHERI
+# capability pointers, hybrid vs purecap ABI.
+#
+# Honest proof level: cross-compile audit only. This uses
+# the official CTSRD Docker SDK (QEMU Morello purecap image
+# from the CHERI FAQ) to cross-compile the XPhage runtime
+# (xprt) for Morello: hybrid ABI must compile clean (the
+# gate), purecap is audited and reported in the job summary
+# (capability-pointer issues are findings, not hidden).
+# No CheriBSD execution is claimed until the QEMU VM leg is
+# wired; the README platform list says exactly that.
+# ============================================================
+name: CheriBSD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cheribsd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cheribsd-audit:
+    name: CheriBSD Morello cross-compile audit (hybrid gate, purecap report)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cross-compile xprt with the CTSRD CheriBSD SDK
+        run: |
+          docker pull ctsrd/cheribsd-sdk-qemu-morello-purecap:latest
+          docker run --rm -v "$PWD:/work" -w /work \
+            ctsrd/cheribsd-sdk-qemu-morello-purecap:latest \
+            sh -c '
+              set -eu
+              SDK=/opt/cheri/output/morello-sdk/bin
+              ls "$SDK" | head
+              CLANG="$SDK/clang"
+              echo "== hybrid ABI (gate)"
+              "$CLANG" --target=aarch64-unknown-freebsd \
+                -march=morello -mabi=aapcs \
+                -c xprt/xprt.c -I xprt -o /tmp/xprt_hybrid.o
+              echo "hybrid: OK"
+              echo "== purecap ABI (audit, reported not gated)"
+              if "$CLANG" --target=aarch64-unknown-freebsd \
+                   -march=morello+c64 -mabi=purecap \
+                   -c xprt/xprt.c -I xprt -o /tmp/xprt_purecap.o \
+                   2>/tmp/purecap.log; then
+                echo "purecap: OK"
+              else
+                echo "purecap: findings (see log)"
+                head -50 /tmp/purecap.log
+              fi
+            '
+          echo "proof level: Morello hybrid cross-compile; purecap audit; no CheriBSD execution claimed" >> "$GITHUB_STEP_SUMMARY"
