@@ -2934,10 +2934,10 @@ int64_t xprt_sys_uptime_ms(void) {
     struct timeval boot;
     size_t len = sizeof(boot);
     if (sysctlbyname("kern.boottime", &boot, &len, NULL, 0) == 0) {
-        struct timeval now;
-        gettimeofday(&now, NULL);
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
         int64_t ms = (int64_t)(now.tv_sec - boot.tv_sec) * 1000
-                   + (int64_t)(now.tv_usec - boot.tv_usec) / 1000;
+                   + (int64_t)(now.tv_nsec / 1000 - boot.tv_usec) / 1000;
         if (ms >= 0) return ms;
     }
 #endif
