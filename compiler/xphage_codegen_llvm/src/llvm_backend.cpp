@@ -6391,7 +6391,7 @@ public:
     Function* gen_pulse(const ASTNode& n, const std::string& receiver = "") {
         std::string  name   = n.value.empty() ? "main" : n.value;
         if (std::getenv("XPHAGE_LLVM_DEBUG"))
-            errs() << "[llvm-debug] pulse " << receiver << "::" << name << "\n";
+            errs() << "[llvm-debug] pulse " << receiver << "::" << name << "\n"; errs().flush();
         struct CurFnGuard {
             std::string& m; std::string saved;
             CurFnGuard(std::string& mm, const std::string& v)
@@ -6634,6 +6634,8 @@ public:
             else B.CreateRet(Constant::getNullValue(ret));
         }
 
+        if (std::getenv("XPHAGE_LLVM_DEBUG"))
+            { errs() << "[llvm-debug] done " << name << "\n"; errs().flush(); }
         // Verify
         std::string err;
         raw_string_ostream es(err);
