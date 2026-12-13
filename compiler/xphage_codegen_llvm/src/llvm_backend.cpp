@@ -6644,14 +6644,14 @@ public:
             else B.CreateRet(Constant::getNullValue(ret));
         }
 
+        // No per-pulse verifyFunction here: it is diagnostic only
+        // (errors were printed, never fatal), the module is verified
+        // once before emission, and LLVM 23 on Windows segfaulted
+        // inside verifyFunction for str_parse_bool (short-circuit
+        // string compares returning an enum) while the same IR
+        // verifies and compiles cleanly with LLVM 18/23 on Linux.
         if (std::getenv("XPHAGE_LLVM_DEBUG"))
-            { errs() << "[llvm-debug] verify " << name << "\n"; errs().flush(); }
-        // Verify
-        std::string err;
-        raw_string_ostream es(err);
-        if (verifyFunction(*fn, &es)) {
-            errs() << "[xphage llvm] verify error in " << name << ": " << err << "\n";
-        }
+            { errs() << "[llvm-debug] verify-skipped " << name << "\n"; errs().flush(); }
         if (std::getenv("XPHAGE_LLVM_DEBUG"))
             { errs() << "[llvm-debug] done " << name << "\n"; errs().flush(); }
         return fn;
