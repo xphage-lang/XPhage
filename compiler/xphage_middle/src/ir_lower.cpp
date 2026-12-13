@@ -144,6 +144,11 @@ public:
     // type (which enum the operand is, so its tag can be tested). Filled by
     // a pre-pass so it does not depend on declaration order.
     std::unordered_map<std::string, std::string> fn_ret_types;
+    // Every declared pulse name, bare and realm-qualified, so an
+    // unqualified call inside a realm (`make()` inside
+    // `Geo::via_unqualified`) can be qualified to that realm's own
+    // member when one exists.
+    std::unordered_set<std::string> known_fns;
     // "Type::method" -> declared return type, so `atom c = obj.method(x)` can
     // track c's type exactly like `atom c = f(x)` does via fn_ret_types.
     std::unordered_map<std::string, std::string> method_ret_types;
@@ -442,6 +447,18 @@ static std::string resolve_expr_type(const ASTNode& n, IRBuilder& b) {
                 const std::string& cn = callee.value;
                 if (cn == "xp_str_len" || cn == "xp_str_char_len_at") return "int";
                 if (cn == "xp_str_slice") return "str";
+                // Unqualified call inside a realm: that realm's
+                // own member's return type wins over a same-named
+                // member of another realm (bare key is last-wins).
+                if (b.cur_fn) {
+                    std::string cur = b.cur_fn->name;
+                    for (size_t cc = cur.rfind("::"); cc != std::string::npos;
+                         cc = cur.rfind("::", cc - 1)) {
+                        auto qit = b.fn_ret_types.find(cur.substr(0, cc + 2) + cn);
+                        if (qit != b.fn_ret_types.end()) return qit->second;
+                        if (cc == 0) break;
+                    }
+                }
                 auto it = b.fn_ret_types.find(cn);
                 if (it != b.fn_ret_types.end()) return it->second;
                 auto uit = b.use_aliases.find(cn);
@@ -1128,6 +1145,22 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                  n.children[0]->kind == NodeKind::PathExpr) &&
                 !fn.empty() && fn[0] == '%') {
                 fn = fn.substr(1);
+            }
+            // Unqualified call inside a realm resolves to that
+            // realm's own member: the enclosing pulse's name is
+            // already qualified (`Geo::via_unqualified`), so try
+            // its realm prefix (innermost outward) before the
+            // bare name. Same-named members in other realms are
+            // distinct pulses and must not be called by mistake.
+            if (n.children[0]->kind == NodeKind::Identifier &&
+                fn.find("::") == std::string::npos && b.cur_fn) {
+                std::string cur = b.cur_fn->name;
+                for (size_t cc = cur.rfind("::"); cc != std::string::npos;
+                     cc = cur.rfind("::", cc - 1)) {
+                    std::string candidate = cur.substr(0, cc + 2) + fn;
+                    if (b.known_fns.count(candidate)) { fn = candidate; break; }
+                    if (cc == 0) break;
+                }
             }
             std::vector<std::string> args;
             for (size_t i = 1; i < n.children.size(); i++) {
@@ -2249,16 +2282,24 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
     collect_enums = [&](const ASTNodePtr& node) {
         if (!node) return;
         if (node->kind == NodeKind::EnumDecl && !node->value.empty()) {
-            builder.known_enums[node->value] = node;
-        }
-        if ((node->kind == NodeKind::PulseDecl || node->kind == NodeKind::AsyncPulseDecl ||
-             node->kind == NodeKind::ExternDecl) &&
-            !node->value.empty() && !node->extra2.empty()) {
-            builder.fn_ret_types[node->value] = node->extra2;
+            if (builder.known_enums.find(node->value) == builder.known_enums.end())
+                builder.known_enums[node->value] = node;
             if (!enum_realm_path.empty()) {
                 std::string q;
                 for (auto& r : enum_realm_path) q += r + "::";
-                builder.fn_ret_types[q + node->value] = node->extra2;
+                builder.known_enums[q + node->value] = node;
+            }
+        }
+        if ((node->kind == NodeKind::PulseDecl || node->kind == NodeKind::AsyncPulseDecl ||
+             node->kind == NodeKind::ExternDecl) &&
+            !node->value.empty()) {
+            builder.known_fns.insert(node->value);
+            std::string q;
+            for (auto& r : enum_realm_path) q += r + "::";
+            if (!q.empty()) builder.known_fns.insert(q + node->value);
+            if (!node->extra2.empty()) {
+                builder.fn_ret_types[node->value] = node->extra2;
+                if (!q.empty()) builder.fn_ret_types[q + node->value] = node->extra2;
             }
         }
         const bool is_realm = node->kind == NodeKind::RealmDecl;
@@ -2558,7 +2599,8 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                         continue;
                     }
                     if (member->kind == NodeKind::ForgeDecl ||
-                        member->kind == NodeKind::NexusDecl) {
+                        member->kind == NodeKind::NexusDecl ||
+                        member->kind == NodeKind::EnumDecl) {
                         auto qualified = std::make_shared<ASTNode>(*member);
                         qualified->value = prefix + "::" + member->value;
                         lower_top(qualified);
