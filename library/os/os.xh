@@ -31,9 +31,9 @@
 //     runtime before any user code runs, on every backend.
 //   * os_name / os_cpu_model / os_total_ram_mb / os_free_ram_mb /
 //     os_uptime_ms read the Linux /proc and /etc/os-release files
-//     (through `io`). On a platform without them: os_name falls back
-//     to os_platform(), the rest return Err(other) saying which file
-//     was needed. Identical on every backend on the same machine.
+//     (through `io`); on the BSDs and macOS the runtime answers
+//     from sysctl (hw.model / hw.physmem / kern.boottime) instead.
+//     Identical on every backend on the same machine.
 //
 // Not here, and why (all were declared-only before; none is declared
 // now):
@@ -69,6 +69,9 @@ extern "C" {
     pulse xprt_sys_hostname() -> int
     pulse xprt_sys_username() -> int
     pulse xprt_sys_cpu_count() -> int
+    pulse xprt_sys_cpu_model() -> int
+    pulse xprt_sys_ram_mb(want_free: int) -> int
+    pulse xprt_sys_uptime_ms() -> int
     pulse xprt_sys_time_ms() -> int
     pulse xprt_sys_time_ns() -> int
     pulse xprt_sys_pid() -> int
@@ -146,7 +149,13 @@ pulse os_name() -> str {
 pulse os_cpu_model() -> Result<str, IoError> {
     probe io_read("/proc/cpuinfo") {
         diverge Result.Ok(content) -> { return osx_cpu_model_of(content) }
-        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Err(e) -> {
+            // No /proc (BSD/macOS): sysctl via the runtime.
+            if xprt_sys_cpu_model() == 0 {
+                return Result.Ok(xprt_fs_result())
+            }
+            return Result.Err(e)
+        }
     }
     return Result.Err(io_error(8, "unreachable"))
 }
@@ -251,18 +260,38 @@ pulse osx_ram_mb(key: str) -> Result<int, IoError> {
 }
 
 pulse os_total_ram_mb() -> Result<int, IoError> {
-    return osx_ram_mb("MemTotal:")
+    probe osx_ram_mb("MemTotal:") {
+        diverge Result.Ok(v) -> { return Result.Ok(v) }
+        diverge Result.Err(e) -> {
+            atom mb = xprt_sys_ram_mb(0)
+            if mb >= 0 { return Result.Ok(mb) }
+            return Result.Err(e)
+        }
+    }
+    return Result.Err(io_error(8, "unreachable"))
 }
 
 pulse os_free_ram_mb() -> Result<int, IoError> {
-    return osx_ram_mb("MemAvailable:")
+    probe osx_ram_mb("MemAvailable:") {
+        diverge Result.Ok(v) -> { return Result.Ok(v) }
+        diverge Result.Err(e) -> {
+            atom mb = xprt_sys_ram_mb(1)
+            if mb >= 0 { return Result.Ok(mb) }
+            return Result.Err(e)
+        }
+    }
+    return Result.Err(io_error(8, "unreachable"))
 }
 
 // Milliseconds since boot, from /proc/uptime.
 pulse os_uptime_ms() -> Result<int, IoError> {
     probe io_read("/proc/uptime") {
         diverge Result.Ok(content) -> { return osx_uptime_of(content) }
-        diverge Result.Err(e) -> { return Result.Err(e) }
+        diverge Result.Err(e) -> {
+            atom ms = xprt_sys_uptime_ms()
+            if ms >= 0 { return Result.Ok(ms) }
+            return Result.Err(e)
+        }
     }
     return Result.Err(io_error(8, "unreachable"))
 }

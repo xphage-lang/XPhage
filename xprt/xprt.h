@@ -330,6 +330,9 @@ int64_t xprt_sys_is_64bit(void);
 int64_t xprt_sys_hostname(void);
 int64_t xprt_sys_username(void);
 int64_t xprt_sys_cpu_count(void);
+int64_t xprt_sys_cpu_model(void);
+int64_t xprt_sys_ram_mb(int64_t want_free);
+int64_t xprt_sys_uptime_ms(void);
 int64_t xprt_sys_time_ms(void);
 int64_t xprt_sys_time_ns(void);
 /* Program arguments: the generated entry point calls

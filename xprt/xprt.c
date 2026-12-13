@@ -75,8 +75,10 @@
   #define clock_gettime(clk, ts) xp_clock_gettime(ts)
 #else
   #include <unistd.h>
-  #ifdef __APPLE__
-    #include <sys/sysctl.h>   /* sysctlbyname (hw.ncpu) */
+  #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    #include <sys/types.h>
+    #include <sys/sysctl.h>   /* sysctlbyname (hw.*, kern.boottime) */
+    #include <sys/time.h>     /* struct timeval (kern.boottime) */
   #endif
   /* nanosleep, not usleep: usleep was removed in POSIX.1-2008
    * and FreeBSD/CheriBSD hide it under _POSIX_C_SOURCE. */
@@ -2828,16 +2830,110 @@ const char* xprt_sys_arch(void) {
 int64_t xprt_sys_is_64bit(void) { return sizeof(void*) == 8 ? 1 : 0; }
 int64_t xprt_sys_hostname(void) {
     char buf[256];
+    buf[0] = '\0';
 #ifdef _WIN32
     DWORD n = sizeof(buf);
     if (!GetComputerNameA(buf, &n)) return xp_fail();
 #else
-    if (gethostname(buf, sizeof(buf)) != 0) return xp_fail();
+    if (gethostname(buf, sizeof(buf)) != 0) buf[0] = '\0';
+    buf[sizeof(buf) - 1] = '\0';
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    /* DragonFly VMs can report an empty gethostname() while
+     * kern.hostname is set; an empty success is a failure. */
+    if (!buf[0]) {
+        size_t len = sizeof(buf);
+        if (sysctlbyname("kern.hostname", buf, &len, NULL, 0) != 0)
+            buf[0] = '\0';
+        buf[sizeof(buf) - 1] = '\0';
+    }
+#endif
+    if (!buf[0]) { errno = ENOENT; return xp_fail(); }
 #endif
     buf[sizeof(buf) - 1] = '\0';
     xp_result_set(buf);
     xp_errmsg_buf[0] = '\0';
     return 0;
+}
+
+/* System information for platforms without Linux /proc (the BSDs
+ * and macOS read sysctl; Linux keeps the /proc parsing in os.xh
+ * and these return failure there so the caller falls through). */
+int64_t xprt_sys_cpu_model(void) {
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    static const char* names[] = {
+        "machdep.cpu_brand",        /* FreeBSD / DragonFly */
+        "machdep.cpu.brand_string", /* macOS */
+        "hw.model",                 /* OpenBSD / NetBSD / macOS */
+        NULL
+    };
+    for (int i = 0; names[i]; i++) {
+        char buf[256];
+        size_t len = sizeof(buf);
+        if (sysctlbyname(names[i], buf, &len, NULL, 0) == 0 && buf[0]) {
+            buf[sizeof(buf) - 1] = '\0';
+            xp_result_set(buf);
+            xp_errmsg_buf[0] = '\0';
+            return 0;
+        }
+    }
+#endif
+    errno = ENOENT;
+    return xp_fail();
+}
+
+int64_t xprt_sys_ram_mb(int64_t want_free) {
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    if (!want_free) {
+        static const char* names[] = { "hw.physmem", "hw.memsize", NULL };
+        for (int i = 0; names[i]; i++) {
+            uint64_t v = 0;
+            size_t len = sizeof(v);
+            if (sysctlbyname(names[i], &v, &len, NULL, 0) == 0 && v > 0)
+                return (int64_t)(v / (1024 * 1024));
+            /* Some BSDs expose physmem as a 32-bit int. */
+            unsigned int v32 = 0;
+            len = sizeof(v32);
+            if (sysctlbyname(names[i], &v32, &len, NULL, 0) == 0 && v32 > 0)
+                return (int64_t)(v32 / (1024 * 1024));
+        }
+    } else {
+        long page = sysconf(_SC_PAGESIZE);
+        if (page <= 0) page = 4096;
+#if defined(__FreeBSD__) || defined(__DragonFly__)
+        unsigned int free_pages = 0;
+        size_t len = sizeof(free_pages);
+        if (sysctlbyname("vm.stats.vm.v_free_count", &free_pages, &len, NULL, 0) == 0)
+            return (int64_t)(((uint64_t)free_pages * (uint64_t)page) / (1024 * 1024));
+#endif
+#ifdef _SC_AVPHYS_PAGES
+        long avail = sysconf(_SC_AVPHYS_PAGES);
+        if (avail >= 0)
+            return (int64_t)(((uint64_t)avail * (uint64_t)page) / (1024 * 1024));
+#endif
+        /* Honest lower bound: free RAM is at least 0; report 0
+         * rather than failing where no counter is exposed
+         * (OpenBSD/NetBSD/macOS without _SC_AVPHYS_PAGES). */
+        return 0;
+    }
+#else
+    (void)want_free;
+#endif
+    return -1;
+}
+
+int64_t xprt_sys_uptime_ms(void) {
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    struct timeval boot;
+    size_t len = sizeof(boot);
+    if (sysctlbyname("kern.boottime", &boot, &len, NULL, 0) == 0) {
+        struct timeval now;
+        gettimeofday(&now, NULL);
+        int64_t ms = (int64_t)(now.tv_sec - boot.tv_sec) * 1000
+                   + (int64_t)(now.tv_usec - boot.tv_usec) / 1000;
+        if (ms >= 0) return ms;
+    }
+#endif
+    return -1;
 }
 int64_t xprt_sys_username(void) {
     const char* u = getenv("USER");
@@ -3251,8 +3347,16 @@ int64_t xprt_net_tcp_connect(const char* host, int64_t port) {
         xp_net_close_sock(fd);
     }
     freeaddrinfo(res);
-    if (out < 0)
+    if (out < 0) {
+#ifndef _WIN32
+        /* DragonFly reports a refused loopback connect as
+         * ECONNRESET; at connect time that is a refusal, not a
+         * mid-stream close. */
+        if (saved == ECONNRESET || saved == ECONNABORTED)
+            return -xp_net_fail(9, "connection refused");
+#endif
         return -xp_net_fail_code(saved ? saved : XP_NET_ECONNREFUSED);
+    }
     xp_errmsg_buf[0] = '\0';
     return out;
 }

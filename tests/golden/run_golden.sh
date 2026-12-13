@@ -29,9 +29,13 @@ export XPHAGE_HOME="${XPHAGE_HOME:-$(cd "$DIR/../.." && pwd)}"
 
 # stdout only / stderr only (the compiler's own progress lines are filtered as
 # in run()). Needed where the two streams are asserted separately, e.g. panic.
-run_stdout() { "$XPHAGE" "$@" $BACKEND_FLAG 2>/dev/null | grep -v "^\[ok\]" | grep -v "^\[xp " | grep -v "^\[multi\]"; }
+run_stdout() { "$XPHAGE" "$@" $BACKEND_FLAG 2>/dev/null | grep -av "^\[ok\]" | grep -av "^\[xp " | grep -av "^\[multi\]"; }
 run_stderr() { "$XPHAGE" "$@" $BACKEND_FLAG 2>&1 >/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep '^panic:'; }
-run() { "$XPHAGE" "$@" $BACKEND_FLAG 2>&1 | grep -v "^\[ok\]" | grep -v "^\[xp " | grep -v "^\[multi\]"; }
+# grep -a: program output may contain NUL bytes (io tests); BSD grep
+# otherwise reports "Binary file matches" instead of the output.
+# The NetBSD linker warns about the compatibility cabs() symbol on
+# stderr; that is toolchain noise, not program output.
+run() { "$XPHAGE" "$@" $BACKEND_FLAG 2>&1 | grep -av "^\[ok\]" | grep -av "^\[xp " | grep -av "^\[multi\]" | grep -av "reference to compatibility" | grep -av "^ld: .* in function"; }
 
 check_eq() {
     local name="$1" got="$2" exp="$3"
