@@ -2848,6 +2848,26 @@ const char* xprt_sys_arch(void) {
 #endif
 }
 int64_t xprt_sys_is_64bit(void) { return sizeof(void*) == 8 ? 1 : 0; }
+/* sysctlbyname exists on FreeBSD/NetBSD/DragonFly/macOS but not
+ * OpenBSD, which only has sysctl() with numeric MIBs. Map the
+ * names this file uses. */
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+static int xp_sysctlbyname(const char* name, void* oldp, size_t* oldlenp) {
+#ifdef __OpenBSD__
+    int mib[2];
+    if (strcmp(name, "kern.hostname") == 0) { mib[0] = CTL_KERN; mib[1] = KERN_HOSTNAME; }
+    else if (strcmp(name, "kern.boottime") == 0) { mib[0] = CTL_KERN; mib[1] = KERN_BOOTTIME; }
+    else if (strcmp(name, "hw.model") == 0) { mib[0] = CTL_HW; mib[1] = HW_MODEL; }
+    else if (strcmp(name, "hw.physmem") == 0) { mib[0] = CTL_HW; mib[1] = HW_PHYSMEM64; }
+    else if (strcmp(name, "hw.ncpu") == 0) { mib[0] = CTL_HW; mib[1] = HW_NCPU; }
+    else return -1;
+    return sysctl(mib, 2, oldp, oldlenp, NULL, 0);
+#else
+    return sysctlbyname(name, oldp, oldlenp, NULL, 0);
+#endif
+}
+#endif
+
 int64_t xprt_sys_hostname(void) {
     char buf[256];
     buf[0] = '\0';
@@ -2862,7 +2882,7 @@ int64_t xprt_sys_hostname(void) {
      * kern.hostname is set; an empty success is a failure. */
     if (!buf[0]) {
         size_t len = sizeof(buf);
-        if (sysctlbyname("kern.hostname", buf, &len, NULL, 0) != 0)
+        if (xp_sysctlbyname("kern.hostname", buf, &len) != 0)
             buf[0] = '\0';
         buf[sizeof(buf) - 1] = '\0';
     }
@@ -2889,7 +2909,7 @@ int64_t xprt_sys_cpu_model(void) {
     for (int i = 0; names[i]; i++) {
         char buf[256];
         size_t len = sizeof(buf);
-        if (sysctlbyname(names[i], buf, &len, NULL, 0) == 0 && buf[0]) {
+        if (xp_sysctlbyname(names[i], buf, &len) == 0 && buf[0]) {
             buf[sizeof(buf) - 1] = '\0';
             xp_result_set(buf);
             xp_errmsg_buf[0] = '\0';
@@ -2908,12 +2928,12 @@ int64_t xprt_sys_ram_mb(int64_t want_free) {
         for (int i = 0; names[i]; i++) {
             uint64_t v = 0;
             size_t len = sizeof(v);
-            if (sysctlbyname(names[i], &v, &len, NULL, 0) == 0 && v > 0)
+            if (xp_sysctlbyname(names[i], &v, &len) == 0 && v > 0)
                 return (int64_t)(v / (1024 * 1024));
             /* Some BSDs expose physmem as a 32-bit int. */
             unsigned int v32 = 0;
             len = sizeof(v32);
-            if (sysctlbyname(names[i], &v32, &len, NULL, 0) == 0 && v32 > 0)
+            if (xp_sysctlbyname(names[i], &v32, &len) == 0 && v32 > 0)
                 return (int64_t)(v32 / (1024 * 1024));
         }
     } else {
@@ -2922,7 +2942,7 @@ int64_t xprt_sys_ram_mb(int64_t want_free) {
 #if defined(__FreeBSD__) || defined(__DragonFly__)
         unsigned int free_pages = 0;
         size_t len = sizeof(free_pages);
-        if (sysctlbyname("vm.stats.vm.v_free_count", &free_pages, &len, NULL, 0) == 0)
+        if (xp_sysctlbyname("vm.stats.vm.v_free_count", &free_pages, &len) == 0)
             return (int64_t)(((uint64_t)free_pages * (uint64_t)page) / (1024 * 1024));
 #endif
 #ifdef _SC_AVPHYS_PAGES
@@ -2945,7 +2965,7 @@ int64_t xprt_sys_uptime_ms(void) {
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
     struct timeval boot;
     size_t len = sizeof(boot);
-    if (sysctlbyname("kern.boottime", &boot, &len, NULL, 0) == 0) {
+    if (xp_sysctlbyname("kern.boottime", &boot, &len) == 0) {
         struct timespec now;
         clock_gettime(CLOCK_REALTIME, &now);
         int64_t ms = (int64_t)(now.tv_sec - boot.tv_sec) * 1000
@@ -2979,7 +2999,7 @@ int64_t xprt_sys_cpu_count(void) {
      * headers under _POSIX_C_SOURCE; hw.ncpu is the native way. */
     int ncpu = 0;
     size_t len = sizeof(ncpu);
-    if (sysctlbyname("hw.ncpu", &ncpu, &len, NULL, 0) == 0 && ncpu > 0)
+    if (xp_sysctlbyname("hw.ncpu", &ncpu, &len) == 0 && ncpu > 0)
         return (int64_t)ncpu;
     return 1;
 #elif defined(_SC_NPROCESSORS_ONLN)
