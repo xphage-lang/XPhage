@@ -5,6 +5,14 @@
 // ============================================================
 #define _DEFAULT_SOURCE   /* useconds_t, popen */
 #define _POSIX_C_SOURCE 200809L
+#if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+  /* _POSIX_C_SOURCE alone hides BSD extensions this file uses
+   * (sysctlbyname, gettimeofday, u_int in sys/sysctl.h). */
+  #define __BSD_VISIBLE 1
+#endif
+#ifdef __NetBSD__
+  #define _NETBSD_SOURCE
+#endif
 #ifdef __APPLE__
   /* Without this, _POSIX_C_SOURCE hides Darwin extensions this
    * file uses (NI_MAXHOST/NI_MAXSERV, _SC_NPROCESSORS_ONLN). */
