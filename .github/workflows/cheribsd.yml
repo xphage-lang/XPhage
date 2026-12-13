@@ -42,16 +42,24 @@ jobs:
             sh -c '
               set -eu
               SDK=/opt/cheri/output/morello-sdk/bin
-              ls "$SDK" | head
               CLANG="$SDK/clang"
+              echo "== SDK layout"
+              ls /opt/cheri/output/ || true
+              find /opt/cheri/output -maxdepth 4 -name "stdio.h" 2>/dev/null | head
+              find /opt/cheri/output -maxdepth 5 -name "*.cfg" 2>/dev/null | head
+              # Sysroot = the tree containing usr/include/stdio.h
+              # for the Morello rootfs shipped in the SDK image.
+              SYSROOT=$(find /opt/cheri/output -path "*/usr/include/stdio.h" 2>/dev/null | head -1 | sed "s|/usr/include/stdio.h||")
+              echo "sysroot: $SYSROOT"
+              test -n "$SYSROOT"
               echo "== hybrid ABI (gate)"
               "$CLANG" --target=aarch64-unknown-freebsd \
-                -march=morello -mabi=aapcs \
+                --sysroot="$SYSROOT" -march=morello -mabi=aapcs \
                 -c xprt/xprt.c -I xprt -o /tmp/xprt_hybrid.o
               echo "hybrid: OK"
               echo "== purecap ABI (audit, reported not gated)"
               if "$CLANG" --target=aarch64-unknown-freebsd \
-                   -march=morello+c64 -mabi=purecap \
+                   --sysroot="$SYSROOT" -march=morello+c64 -mabi=purecap \
                    -c xprt/xprt.c -I xprt -o /tmp/xprt_purecap.o \
                    2>/tmp/purecap.log; then
                 echo "purecap: OK"
