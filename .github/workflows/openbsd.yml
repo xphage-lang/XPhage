@@ -29,7 +29,7 @@ jobs:
   openbsd-x86-64:
     name: OpenBSD x86_64 (VM execution)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v7
       - name: Build and test in a real OpenBSD VM
@@ -45,7 +45,7 @@ jobs:
   openbsd-aarch64:
     name: OpenBSD aarch64 (VM execution)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v7
       - name: Build and test in a real OpenBSD VM

@@ -553,6 +553,10 @@ jobs:
     name: x86_64-unknown-dragonfly
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    # The DragonFly VM image download (anyvm-org) is currently
+    # unreliable; do not block the whole release on it. If the
+    # job succeeds its archive is included like the others.
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
         with:
@@ -582,7 +586,7 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [preflight, build, build-bsd-freebsd, build-bsd-openbsd, build-bsd-netbsd, build-bsd-dragonfly]
+    needs: [preflight, build, build-bsd-freebsd, build-bsd-openbsd, build-bsd-netbsd]
     runs-on: ubuntu-24.04
     steps:
       - name: Download all assets
