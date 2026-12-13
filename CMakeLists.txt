@@ -56,7 +56,10 @@ include_directories(
 )
 
 # ── Platform libs ─────────────────────────────────────────────
-if(UNIX AND NOT APPLE)
+if(CMAKE_SYSTEM_NAME MATCHES "FreeBSD|OpenBSD|NetBSD|DragonFly")
+    # BSD system clang/libc++ has no libstdc++fs.
+    set(PLATFORM_LIBS pthread m)
+elseif(UNIX AND NOT APPLE)
     set(PLATFORM_LIBS pthread stdc++fs m)
 elseif(APPLE)
     set(PLATFORM_LIBS pthread "-framework Foundation" m)
