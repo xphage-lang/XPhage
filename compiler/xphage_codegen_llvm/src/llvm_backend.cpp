@@ -1011,7 +1011,7 @@ public:
                !set_elem_type(t).empty();
     }
     static bool is_float_key(const std::string& t) {
-        return t == "float" || t == "double" || t == "f32";
+        return t == "float" || t == "double" || t == "f32" || t == "f64";
     }
     // The source type a collection method call evaluates to, when it is
     // itself a container (the only case a binding needs to remember):
@@ -1643,10 +1643,24 @@ public:
                         return n.value == "!=" ? B.CreateNot(eq) : eq;
                     }
                 }
+                if (n.value == "<" || n.value == "<=" ||
+                    n.value == ">" || n.value == ">=") {
+                    std::string src = static_src_of(*n.children[0]);
+                    if (src.empty()) src = static_src_of(*n.children[1]);
+                    std::string bt = base_type_name(src);
+                    if (!bt.empty() && (is_composite_src(bt) || is_container_src(bt))) {
+                        Value* rc = cmp_value(L, R, bt);
+                        Value* zero = B.getInt32(0);
+                        if (n.value == "<")  return B.CreateICmpSLT(rc, zero);
+                        if (n.value == "<=") return B.CreateICmpSLE(rc, zero);
+                        if (n.value == ">")  return B.CreateICmpSGT(rc, zero);
+                        return B.CreateICmpSGE(rc, zero);
+                    }
+                }
                 if (L->getType()->isStructTy() || R->getType()->isStructTy())
                     throw std::runtime_error("operator `" + n.value +
                         "` on a composite value is not supported in the LLVM backend "
-                        "(only == and != compare forge/enum/tuple values)");
+                        "(only comparison operators compare forge/enum/tuple values)");
                 const std::string& op = n.value;
                 {   // sized operands: the typer recorded the type both sides share
                     auto ot = n.attrs.find("opty");
@@ -2816,8 +2830,8 @@ public:
                             "' is not supported (keys are int-family, bool, char, or str)");
                     if (is_composite_src(kv.first))
                         return B.CreateCall(
-                            xprt("xprt_hmap_new_blob", opaque_ptr(), {B.getInt64Ty()}),
-                            {B.getInt64(field_words_of(kv.first))}, "map");
+                            xprt("xprt_hmap_new_blob_desc", opaque_ptr(), {opaque_ptr()}),
+                            {make_cstr(key_descriptor(kv.first))}, "map");
                     return B.CreateCall(
                         xprt("xprt_hmap_new", opaque_ptr(), {B.getInt64Ty()}),
                         {B.getInt64(kv.first == "str" ? 1 : 0)}, "map");
@@ -3202,6 +3216,111 @@ public:
         B.CreateBr(cond_bb);
         B.SetInsertPoint(end_bb);
     }
+    // Key-layout descriptor for a composite value's flattened box
+    // (xprt grammar: F<..> inline fields, E<..> tag+inline payload,
+    // s str by content, B<inner> boxed nested composite word).
+    // Nested forges/enums/tuples are flattened inline in this
+    // backend, so their descriptors inline too. Recursive types
+    // cannot be keys (sema XP2074 rejects containers/closures/
+    // floats inside keys; a by-value cycle has no finite layout),
+    // the visiting set only keeps this total.
+    std::string key_descriptor(const std::string& src) {
+        std::unordered_set<std::string> visiting;
+        return key_descriptor_rec(src, visiting);
+    }
+    std::string key_descriptor_rec(const std::string& src,
+                                   std::unordered_set<std::string>& visiting) {
+        std::string bt = base_type_name(trim_ws(src));
+        if (bt == "str" || bt == "string") return "s";
+        if (is_float_key(bt)) return "f";
+        if (bt == "u8" || bt == "u16" || bt == "u32" || bt == "u64" ||
+            bt == "usize" || bt == "byte") return "u";
+        if (is_fn_src(bt)) return "k";
+        if (std::string e = vec_elem_type(bt); !e.empty())
+            return "V<" + word_descriptor_rec(e, visiting) + ">";
+        if (auto kv = map_kv_type(bt); !kv.first.empty())
+            return "M<" + word_descriptor_rec(kv.first, visiting) + "," +
+                   word_descriptor_rec(kv.second, visiting) + ">";
+        if (std::string e = set_elem_type(bt); !e.empty())
+            return "S<" + word_descriptor_rec(e, visiting) + ">";
+        if (is_tuple_src(bt)) {
+            std::string out = "F<";
+            auto elems = tuple_elem_types(bt);
+            for (size_t i = 0; i < elems.size(); i++) {
+                if (i) out += ",";
+                out += key_descriptor_rec(elems[i], visiting);
+            }
+            return out + ">";
+        }
+        if (!visiting.insert(bt).second) return "p";
+        std::string out;
+        if (auto fit = forge_field_types.find(bt); fit != forge_field_types.end()) {
+            out = "F<";
+            for (size_t i = 0; i < fit->second.size(); i++) {
+                if (i) out += ",";
+                out += key_descriptor_rec(fit->second[i], visiting);
+            }
+            out += ">";
+        } else {
+            auto dit = enum_decls.find(bt);
+            if (dit != enum_decls.end() && !enum_types.count(bt)) gen_enum(*dit->second);
+            auto eit = enum_types.find(bt);
+            if (eit != enum_types.end()) {
+                out = "E<";
+                unsigned best = 0;
+                for (size_t v = 0; v < eit->second.variants.size(); v++) {
+                    if (v) out += ";";
+                    auto& fts = eit->second.variants[v].field_types;
+                    unsigned w = 0;
+                    for (size_t i = 0; i < fts.size(); i++) {
+                        if (i) out += ",";
+                        out += key_descriptor_rec(fts[i], visiting);
+                        w += field_words_of(fts[i]);
+                    }
+                    best = std::max(best, w);
+                }
+                // field_words_of pads a fieldless enum to tag+1 word;
+                // a dummy payload word (zeroed in the box) keeps the
+                // descriptor width equal to the flattened layout.
+                if (best == 0 && !eit->second.variants.empty()) out += "i";
+                out += ">";
+            } else out = "i";
+        }
+        visiting.erase(bt);
+        return out;
+    }
+    // Descriptor for one container SLOT word of type src: composites
+    // sit in slots as box pointers, everything else as itself.
+    std::string word_descriptor_rec(const std::string& src,
+                                    std::unordered_set<std::string>& visiting) {
+        std::string bt = base_type_name(trim_ws(src));
+        if (is_composite_src(bt))
+            return "B<" + key_descriptor_rec(bt, visiting) + ">";
+        return key_descriptor_rec(bt, visiting);
+    }
+    // Ordering comparison (< <= > >=) on composite/container
+    // values, matching the C++ backends' lexicographic operators.
+    Value* cmp_value(Value* a, Value* b, const std::string& src) {
+        std::string bt = base_type_name(src);
+        if (is_fn_src(bt))
+            throw std::runtime_error("ordering comparison on a closure value "
+                                     "is not supported (sema XP2064) in the LLVM backend");
+        if (is_container_src(bt)) {
+            std::unordered_set<std::string> visiting;
+            std::string desc = key_descriptor_rec(bt, visiting);
+            return B.CreateCall(xprt("xprt_agg_cmp", B.getInt32Ty(),
+                                     {opaque_ptr(), opaque_ptr(), opaque_ptr()}),
+                                {a, b, make_cstr(desc)}, "vcmp");
+        }
+        Value* ba = B.CreateIntToPtr(store_element_raw(a, bt), opaque_ptr());
+        Value* bb = B.CreateIntToPtr(store_element_raw(b, bt), opaque_ptr());
+        Value* rc = B.CreateCall(xprt("xprt_key_cmp", B.getInt32Ty(),
+                                      {opaque_ptr(), opaque_ptr(), opaque_ptr()}),
+                                 {ba, bb, make_cstr(key_descriptor(bt))}, "vcmp");
+        B.CreateCall(xprt("free", B.getVoidTy(), {opaque_ptr()}), {ba});
+        B.CreateCall(xprt("free", B.getVoidTy(), {opaque_ptr()}), {bb});
+        return rc;
+    }
     // A fresh Set handle with the storage mode Set<elem_src> requires
     // (blob mode for composite elements, content mode for str, plain
     // slot mode otherwise) — shared by SpawnExpr and deep_clone_value.
@@ -3212,8 +3331,8 @@ public:
                 "cannot be Set elements (sema XP2064)");
         if (is_composite_src(elem_src))
             return B.CreateCall(
-                xprt("xprt_hset_new_blob", opaque_ptr(), {B.getInt64Ty()}),
-                {B.getInt64(field_words_of(elem_src))}, "set");
+                xprt("xprt_hset_new_blob_desc", opaque_ptr(), {opaque_ptr()}),
+                {make_cstr(key_descriptor(elem_src))}, "set");
         return B.CreateCall(
             xprt("xprt_hset_new", opaque_ptr(), {B.getInt64Ty()}),
             {B.getInt64(elem_src == "str" ? 1 : 0)}, "set");

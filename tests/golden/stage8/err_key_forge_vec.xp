@@ -1,0 +1,5 @@
+forge K { xs: Vec<int> = spawn Vec<int> {} }
+pulse main() {
+    shadow s: Set<K> = spawn Set<K> {}
+    beam s.len()
+}

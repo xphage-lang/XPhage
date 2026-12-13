@@ -1,0 +1,8 @@
+pulse greet(name: str) -> str { return "hi " + name }
+pulse twice<T>(x: T) -> T { return x }
+pulse main() {
+    beam greet("nahid")
+    beam twice(21)
+    shadow u = spawn User { name: "n" }
+    beam u.name
+}

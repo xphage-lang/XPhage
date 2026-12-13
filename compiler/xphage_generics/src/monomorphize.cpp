@@ -1695,6 +1695,118 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
         for (auto& nm : names) emit_spec(nm);
     }
 
+
+    // XP2074 backstop for generic-instantiated keys: sema checks
+    // Map<K, V> with K unresolved and cannot flag it; after
+    // specialization the concrete key type is visible in the
+    // specialized declaration. A float/container/closure key (or
+    // one nested inside a forge/enum/tuple key) must be diagnosed
+    // here, never hashed by identity on one backend and by
+    // content on another.
+    {
+        std::unordered_map<std::string, std::vector<std::string>> decl_fields;
+        std::function<void(const ASTNodePtr&)> collect_decls =
+            [&](const ASTNodePtr& n) {
+                if (!n) return;
+                if ((n->kind == NodeKind::ForgeDecl ||
+                     n->kind == NodeKind::EnumDecl) && !n->value.empty()) {
+                    std::vector<std::string> fs;
+                    for (auto& c : n->children) {
+                        if (!c) continue;
+                        if (c->kind == NodeKind::FieldDecl) fs.push_back(c->extra);
+                        else if (c->kind == NodeKind::EnumVariant)
+                            for (auto& pay : c->children)
+                                if (pay) fs.push_back(pay->extra);
+                    }
+                    decl_fields[n->value] = fs;
+                }
+                for (auto& c : n->children) collect_decls(c);
+            };
+        for (auto& n : result.program) collect_decls(n);
+
+        auto split_args = [](const std::string& t, std::string& base) {
+            size_t lt = t.find('<');
+            if (lt == std::string::npos || t.empty() || t.back() != '>') {
+                base = t; return std::vector<std::string>{};
+            }
+            base = t.substr(0, lt);
+            return fntype::split_top_level(t.substr(lt + 1, t.size() - lt - 2));
+        };
+        std::function<bool(const std::string&, std::unordered_set<std::string>&)>
+        key_bad = [&](const std::string& raw,
+                      std::unordered_set<std::string>& visiting) -> bool {
+            std::string t = fntype::strip_qualifiers(fntype::trim(raw));
+            if (t == "float" || t == "double" || t == "f32" || t == "f64" ||
+                t == "void" || fntype::contains_fn_type(t) ||
+                t.rfind("*mut", 0) == 0 || t.rfind("*const", 0) == 0)
+                return true;
+            if (t.size() >= 2 && t.front() == '(' && t.back() == ')')
+                for (auto& e : fntype::split_top_level(t.substr(1, t.size() - 2)))
+                    if (key_bad(e, visiting)) return true;
+            std::string base;
+            auto args = split_args(t, base);
+            size_t cc = base.rfind("::");
+            if (cc != std::string::npos) base = base.substr(cc + 2);
+            base = fntype::trim(base);
+            if (base == "Vec" || base == "Map" || base == "Set") return true;
+            if (!visiting.insert(t).second) return false;
+            bool bad = false;
+            auto it = decl_fields.find(base);
+            if (it != decl_fields.end())
+                for (auto& f : it->second)
+                    if (key_bad(f, visiting)) { bad = true; break; }
+            visiting.erase(t);
+            return bad;
+        };
+        std::unordered_set<std::string> reported;
+        std::function<void(const std::string&, const ASTNode&)> check_type =
+            [&](const std::string& raw, const ASTNode& at) {
+                std::string t = fntype::strip_qualifiers(fntype::trim(raw));
+                if (t.empty()) return;
+                if (t.size() >= 2 && t.front() == '(' && t.back() == ')') {
+                    for (auto& e : fntype::split_top_level(t.substr(1, t.size() - 2)))
+                        check_type(e, at);
+                    return;
+                }
+                std::vector<std::string> ps; std::string r;
+                if (fntype::split_fn_type(t, ps, r)) {
+                    for (auto& x : ps) check_type(x, at);
+                    check_type(r, at);
+                    return;
+                }
+                std::string base;
+                auto args = split_args(t, base);
+                base = fntype::trim(base);
+                if ((base == "Map" && args.size() == 2) ||
+                    (base == "Set" && args.size() == 1)) {
+                    std::unordered_set<std::string> visiting;
+                    if (key_bad(args[0], visiting) &&
+                        reported.insert(t).second) {
+                        result.errors.push_back({
+                            "error[XP2074]: " +
+                            std::string(base == "Map" ? "Map key type `"
+                                                      : "Set element type `") +
+                            fntype::trim(args[0]) +
+                            "` is not supported (after generic instantiation)\n"
+                            "  = help: keys/elements are int-family, bool, "
+                            "char, str, or a forge/enum/tuple of those (no "
+                            "float, container, or closure anywhere inside)",
+                            at.span.line});
+                        result.ok = false;
+                    }
+                }
+                for (auto& a : args) check_type(a, at);
+            };
+        std::function<void(const ASTNodePtr&)> walk = [&](const ASTNodePtr& n) {
+            if (!n) return;
+            check_type(n->extra, *n);
+            check_type(n->extra2, *n);
+            if (n->kind == NodeKind::SpawnExpr) check_type(n->value, *n);
+            for (auto& c : n->children) walk(c);
+        };
+        for (auto& n : result.program) walk(n);
+    }
+
     return result;
 }
 

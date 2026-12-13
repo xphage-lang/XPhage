@@ -1,6 +1,0 @@
-forge P { x: int }
-pulse main() {
-    atom a = spawn P { x: 1 }
-    atom b = spawn P { x: 2 }
-    beam a < b
-}

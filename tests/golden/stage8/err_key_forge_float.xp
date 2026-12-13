@@ -1,0 +1,5 @@
+forge K { x: float = 0.0 }
+pulse main() {
+    shadow m: Map<K, int> = spawn Map<K, int> {}
+    beam m.len()
+}

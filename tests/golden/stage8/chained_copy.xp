@@ -1,0 +1,23 @@
+// Chained calls on call results; a mutating method on a get()
+// result mutates the copy, never the element in the container.
+forge Counter { n: int = 0 }
+impl Counter {
+    pulse get(self) -> int { return self.n }
+    pulse bump(self) -> int {
+        self.n = self.n + 1
+        return self.n
+    }
+    pulse dup(self) -> Counter { return spawn Counter { n: self.n * 2 } }
+}
+pulse make() -> Counter { return spawn Counter { n: 21 } }
+pulse main() {
+    beam make().dup().dup().get()
+    shadow v: Vec<Counter> = spawn Vec<Counter> {}
+    v.push(spawn Counter { n: 3 })
+    beam v.get(0).get()
+    beam v.get(0).bump()
+    beam v.get(0).get()
+    shadow c = spawn Counter { n: 10 }
+    beam c.bump()
+    beam c.get()
+}

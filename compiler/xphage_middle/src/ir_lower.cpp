@@ -992,6 +992,22 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                         // (`self.log(...)` from a default method, the most
                         // ordinary use of nexus default methods) did not compile.
                         obj_ptr = lower_expr(*obj_node, b);
+                    } else if (obj_node->kind == NodeKind::CallExpr) {
+                        // Receiver is a call result: value semantics
+                        // say the method mutates a COPY (v.get(0).bump()
+                        // must not mutate the element in v — the C++
+                        // backends copy on get). Some lowerings hand
+                        // back an aliasing register for a call result
+                        // (native $coll get), so store into a fresh
+                        // slot first: Store clones aggregates, giving
+                        // every backend the same copy.
+                        std::string obj_reg = lower_expr(*obj_node, b);
+                        std::string tmp = b.new_reg();
+                        b.emit(IROpcode::Alloca, tmp, {}, obj_type, n.span.line);
+                        b.emit(IROpcode::Store, "", {obj_reg, tmp},
+                               "method_receiver_copy", n.span.line);
+                        obj_ptr = b.new_reg();
+                        b.emit(IROpcode::AddrOf, obj_ptr, {tmp}, "", n.span.line);
                     } else {
                         std::string obj_reg = lower_expr(*obj_node, b);
                         obj_ptr = b.new_reg();

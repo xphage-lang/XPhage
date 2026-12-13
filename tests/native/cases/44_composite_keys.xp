@@ -1,0 +1,35 @@
+// Composite Map keys / Set elements with str inside: hashing and
+// equality are by content on every backend, never by pointer.
+forge Key { name: str = ""  n: int = 0 }
+forge Outer { inner: Key = spawn Key {}  tag: str = "" }
+enum Label { Named(str)  Plain }
+pulse put<K>(m: Map<K, int>, k: K, v: int) -> int {
+    m.set(k, v)
+    return m.get(k)
+}
+pulse main() {
+    shadow m: Map<Key, int> = spawn Map<Key, int> {}
+    m.set(spawn Key { name: "a"  n: 1 }, 10)
+    m.set(spawn Key { name: "a"  n: 2 }, 20)
+    beam m.get(spawn Key { name: "a"  n: 1 })
+    beam m.has(spawn Key { name: "a"  n: 2 })
+    beam m.has(spawn Key { name: "b"  n: 1 })
+    m.set(spawn Key { name: "a"  n: 1 }, 11)
+    beam m.len()
+    beam m.get(spawn Key { name: "a"  n: 1 })
+    shadow e: Map<Label, int> = spawn Map<Label, int> {}
+    e.set(Label.Named("x"), 7)
+    beam e.get(Label.Named("x"))
+    beam e.has(Label.Plain)
+    shadow o: Map<Outer, int> = spawn Map<Outer, int> {}
+    o.set(spawn Outer { inner: spawn Key { name: "k"  n: 3 }  tag: "t" }, 5)
+    beam o.get(spawn Outer { inner: spawn Key { name: "k"  n: 3 }  tag: "t" })
+    beam o.has(spawn Outer { inner: spawn Key { name: "k"  n: 4 }  tag: "t" })
+    shadow s: Set<Key> = spawn Set<Key> {}
+    s.add(spawn Key { name: "z"  n: 1 })
+    beam s.has(spawn Key { name: "z"  n: 1 })
+    beam s.add(spawn Key { name: "z"  n: 1 })
+    beam s.len()
+    shadow g: Map<Key, int> = spawn Map<Key, int> {}
+    beam put(g, spawn Key { name: "g"  n: 9 }, 42)
+}

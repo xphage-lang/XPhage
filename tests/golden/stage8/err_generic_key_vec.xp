@@ -1,0 +1,9 @@
+pulse put<K>(k: K) -> int {
+    shadow m: Map<K, int> = spawn Map<K, int> {}
+    m.set(k, 1)
+    return m.get(k)
+}
+pulse main() {
+    shadow v: Vec<int> = spawn Vec<int> {}
+    beam put(v)
+}

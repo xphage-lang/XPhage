@@ -46,7 +46,7 @@ public:
     // Runs the full analysis over a top-level program (the merged
     // AST that interface.cpp already produces — after stdlib
     // resolution, after `~link` merging, before transpile/lower).
-    AnalysisResult analyze(const Program& prog);
+    AnalysisResult analyze(Program& prog);
 
 private:
     SymbolTable    symtab_;
@@ -68,6 +68,11 @@ private:
     // between top-level functions resolve correctly (matching how
     // every real compiler handles top-level declarations — order
     // in the source doesn't matter for visibility).
+    // Tri-modular signature/body split: a signature-only pulse
+    // (.xh) plus a same-name pulse with a body (.xp0) is ONE
+    // definition. Merges (drops the signature) before collection;
+    // a signature that disagrees with the body is XP2021.
+    void merge_signature_decls(std::vector<ASTNodePtr>& decls);
     void collect_declarations(const Program& prog);
     void collect_one_declaration(const ASTNodePtr& n);
 

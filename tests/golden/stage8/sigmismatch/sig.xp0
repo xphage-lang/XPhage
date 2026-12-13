@@ -1,0 +1,2 @@
+pulse greet(name: int) -> str { return "hi" }
+pulse main() { beam greet(1) }

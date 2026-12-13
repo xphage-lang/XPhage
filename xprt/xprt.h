@@ -149,6 +149,16 @@ typedef void XpHMap;
 typedef void XpHSet;
 XpHMap*  xprt_hmap_new(int64_t str_key);
 XpHMap*  xprt_hmap_new_blob(int64_t key_words);   // composite keys: slot points to key_words flattened words, hashed/compared by content
+/* Descriptor-aware blob keys: the slot points to the key's word
+   block and `desc` describes its layout (see xprt_agg_clone
+   grammar, plus B<inner> for a word that points to a nested
+   block). Hashing/equality follow the descriptor, so a str
+   field hashes by CONTENT, not by pointer — the plain blob
+   mode above compared raw words and could not find a forge/enum
+   key with a str field unless the identical string object was
+   reused. */
+XpHMap*  xprt_hmap_new_blob_desc(const char* desc);
+XpHSet*  xprt_hset_new_blob_desc(const char* desc);
 void     xprt_hmap_set(XpHMap* m, uint64_t key, uint64_t val);
 int      xprt_hmap_has(XpHMap* m, uint64_t key);
 uint64_t xprt_hmap_get(XpHMap* m, uint64_t key);
@@ -192,6 +202,14 @@ void     xprt_hset_free(XpHSet* s);
    free. `p` (raw pointer / opaque) slots are never freed. */
 void*   xprt_agg_clone(void* v, const char* desc);
 int     xprt_agg_eq(void* a, void* b, const char* desc);
+/* Lexicographic ordering per descriptor (forge fields in
+   declaration order, enum tag then payload, str by content,
+   containers element-wise): <0, 0, >0. Matches the C++
+   backends' generated operator<. */
+int     xprt_agg_cmp(void* a, void* b, const char* desc);
+/* Ordering over a composite key block by key-layout descriptor
+   (the xprt_hmap_new_blob_desc grammar). */
+int     xprt_key_cmp(void* a, void* b, const char* desc);
 void    xprt_agg_free(void* v, const char* desc);
 /* Free one owned word per its descriptor (the element/value
    half of xprt_agg_free: "s" releases, "V<...>" frees the Vec,

@@ -143,6 +143,54 @@ int main(void) {
         if (failures) return 1;
     }
 
+    /* Descriptor-aware blob keys: forge block F<s,i> keyed by str
+       CONTENT (a different string object with equal text finds
+       the entry), nested B<F<s,i>> and enum E<s;> layouts, plus
+       aggregate/key ordering. */
+    for (int iter = 0; iter < 2000; iter++) {
+        XpHMap* km = xprt_hmap_new_blob_desc("F<s,i>");
+        uint64_t* k1 = (uint64_t*)xprt_env_alloc(2 * 8);
+        k1[0] = (uint64_t)(uintptr_t)owned_str("alpha");
+        k1[1] = 1;
+        xprt_hmap_set(km, (uint64_t)(uintptr_t)k1, 10);
+        uint64_t* k2 = (uint64_t*)xprt_env_alloc(2 * 8);
+        k2[0] = (uint64_t)(uintptr_t)owned_str("alpha");
+        k2[1] = 1;
+        CHECK(xprt_hmap_has(km, (uint64_t)(uintptr_t)k2));
+        CHECK(xprt_hmap_get(km, (uint64_t)(uintptr_t)k2) == 10);
+        uint64_t* k3 = (uint64_t*)xprt_env_alloc(2 * 8);
+        k3[0] = (uint64_t)(uintptr_t)owned_str("beta");
+        k3[1] = 1;
+        CHECK(!xprt_hmap_has(km, (uint64_t)(uintptr_t)k3));
+        CHECK(xprt_key_cmp(k1, k3, "F<s,i>") < 0);
+        CHECK(xprt_key_cmp(k3, k1, "F<s,i>") > 0);
+        CHECK(xprt_key_cmp(k1, k2, "F<s,i>") == 0);
+        CHECK(xprt_agg_cmp(k1, k3, "F<s,i>") < 0);
+        /* clone keeps descriptor mode */
+        XpHMap* kc = xprt_hmap_clone(km);
+        CHECK(xprt_hmap_get(kc, (uint64_t)(uintptr_t)k2) == 10);
+        xprt_hmap_free(kc);
+        xprt_hmap_free(km);
+        xprt_agg_free(k1, "F<s,i>");
+        xprt_agg_free(k2, "F<s,i>");
+        xprt_agg_free(k3, "F<s,i>");
+
+        XpHSet* ks = xprt_hset_new_blob_desc("E<s;>");
+        uint64_t* e1 = (uint64_t*)xprt_env_alloc(2 * 8);
+        e1[0] = 0;
+        e1[1] = (uint64_t)(uintptr_t)owned_str("named");
+        CHECK(xprt_hset_add(ks, (uint64_t)(uintptr_t)e1) == 1);
+        uint64_t* e2 = (uint64_t*)xprt_env_alloc(2 * 8);
+        e2[0] = 0;
+        e2[1] = (uint64_t)(uintptr_t)owned_str("named");
+        CHECK(xprt_hset_has(ks, (uint64_t)(uintptr_t)e2));
+        CHECK(xprt_hset_add(ks, (uint64_t)(uintptr_t)e2) == 0);
+        xprt_hset_free(ks);
+        xprt_agg_free(e1, "E<s;>");
+        xprt_agg_free(e2, "E<s;>");
+        if (failures) return 1;
+    }
+
     /* NULL / scalar / pointer descriptors are no-ops. */
     xprt_agg_free(NULL, nested);
     xprt_agg_free((void*)(uintptr_t)42, "i");

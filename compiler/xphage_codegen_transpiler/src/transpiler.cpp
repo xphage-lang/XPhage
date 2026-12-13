@@ -1580,6 +1580,9 @@ private:
                 s << "        if (!(" << f << " == o." << f << ")) return " << f << " < o." << f << ";\n";
             }
             s << "        return false;\n    }\n";
+            s << "    bool operator>(const " << nm << "& o) const { return o < *this; }\n";
+            s << "    bool operator<=(const " << nm << "& o) const { return !(o < *this); }\n";
+            s << "    bool operator>=(const " << nm << "& o) const { return !(*this < o); }\n";
         }
         s << "};\n";
         return s.str();
@@ -1601,13 +1604,13 @@ private:
             if (v && v->kind == NodeKind::EnumVariant) variants.push_back(v.get());
         }
         s << "struct " << name << " {\n";
-        s << "    enum class Tag {";
+        s << "    enum class XpTag {";
         for (size_t i = 0; i < variants.size(); i++) {
             if (i) s << ", ";
             s << cpp_name(variants[i]->value);
         }
         s << "};\n";
-        s << "    Tag tag;\n";
+        s << "    XpTag xp_tag;\n";
         s << "    std::variant<";
         for (size_t i = 0; i < variants.size(); i++) {
             if (i) s << ", ";
@@ -1635,7 +1638,7 @@ private:
                 s << cpp_type(v->children[j]->extra) << " a" << j;
             }
             s << ") {\n";
-            s << "        " << name << " r; r.tag = Tag::" << vname << ";\n";
+            s << "        " << name << " r; r.xp_tag = XpTag::" << vname << ";\n";
             s << "        r.payload = " << name << "::payload_t(std::in_place_index<" << i << ">";
             if (v->children.empty()) {
                 s << ");\n";
@@ -1677,15 +1680,21 @@ private:
             // std::function payloads cannot be compared; sema rejects
             // comparing/keying such enums (XP2064), so tag-only
             // operators exist solely to keep the struct well-formed.
-            s << "    bool operator==(const " << name << "& o) const { return tag == o.tag; }\n";
+            s << "    bool operator==(const " << name << "& o) const { return xp_tag == o.xp_tag; }\n";
             s << "    bool operator!=(const " << name << "& o) const { return !(*this == o); }\n";
-            s << "    bool operator<(const " << name << "& o) const { return tag < o.tag; }\n";
+            s << "    bool operator<(const " << name << "& o) const { return xp_tag < o.xp_tag; }\n";
+            s << "    bool operator>(const " << name << "& o) const { return o < *this; }\n";
+            s << "    bool operator<=(const " << name << "& o) const { return !(o < *this); }\n";
+            s << "    bool operator>=(const " << name << "& o) const { return !(*this < o); }\n";
         } else {
-            s << "    bool operator==(const " << name << "& o) const { return tag == o.tag && payload == o.payload; }\n";
+            s << "    bool operator==(const " << name << "& o) const { return xp_tag == o.xp_tag && payload == o.payload; }\n";
             s << "    bool operator!=(const " << name << "& o) const { return !(*this == o); }\n";
             s << "    bool operator<(const " << name << "& o) const {\n";
-            s << "        if (tag != o.tag) return tag < o.tag;\n";
+            s << "        if (xp_tag != o.xp_tag) return xp_tag < o.xp_tag;\n";
             s << "        return payload < o.payload;\n    }\n";
+            s << "    bool operator>(const " << name << "& o) const { return o < *this; }\n";
+            s << "    bool operator<=(const " << name << "& o) const { return !(o < *this); }\n";
+            s << "    bool operator>=(const " << name << "& o) const { return !(*this < o); }\n";
         }
         s << "};\n";
         return s.str();
@@ -2340,7 +2349,7 @@ private:
                 std::string variant_name = arm->value.substr(dot + 1);
                 std::string cpp_enum = cpp_name(enum_name);
                 std::string cpp_variant = cpp_name(variant_name);
-                s << "if (" << tmp << ".tag == " << cpp_enum << "::Tag::" << cpp_variant << ") {\n";
+                s << "if (" << tmp << ".xp_tag == " << cpp_enum << "::XpTag::" << cpp_variant << ") {\n";
                 indent_level_++;
                 auto bit = arm->attrs.find("bindings");
                 if (bit != arm->attrs.end() && !bit->second.empty()) {
@@ -3315,11 +3324,11 @@ private:
                     o << "static_assert(std::is_same_v<std::variant_alternative_t<" << T << "::idx_Err, " << T << "::payload_t>, "
                       << "std::variant_alternative_t<" << RET << "::idx_Err, " << RET << "::payload_t>>, "
                       << "\"`?` cannot convert the error type: the operand's error type differs from this pulse's\"); "
-                      << "if (" << q << ".tag == " << T << "::Tag::Err) return " << RET
+                      << "if (" << q << ".xp_tag == " << T << "::XpTag::Err) return " << RET
                       << "::make_Err(std::get<" << T << "::idx_Err>(" << q << ".payload)); "
                       << "std::get<" << T << "::idx_Ok>(std::move(" << q << ".payload)); })";
                 } else {
-                    o << "if (" << q << ".tag == " << T << "::Tag::None) return " << RET << "::make_None(); "
+                    o << "if (" << q << ".xp_tag == " << T << "::XpTag::None) return " << RET << "::make_None(); "
                       << "std::get<" << T << "::idx_Some>(std::move(" << q << ".payload)); })";
                 }
                 return o.str();
@@ -5453,7 +5462,7 @@ private:
                 // no separator at all, so enum_name ended up empty
                 // and variant_name ended up holding the *entire*
                 // "Status.Ok" string — producing malformed C++ like
-                // `::Tag::Status.Ok`. EnumRegistry::variant_index is
+                // `::XpTag::Status.Ok`. EnumRegistry::variant_index is
                 // keyed with "::" (to match Spawn/construction), so
                 // the lookup key is rebuilt with "::" after parsing
                 // the "." form apart.
@@ -5466,8 +5475,8 @@ private:
                 std::string cpp_enum   = xil_cpp_name(enum_name);
                 std::string cpp_variant = xil_cpp_name(variant_name);
                 std::string lookup_key = enum_name + "::" + variant_name;
-                s << "    " << d() << " = (" << subj << ".tag == " << cpp_enum
-                  << "::Tag::" << cpp_variant << ");\n";
+                s << "    " << d() << " = (" << subj << ".xp_tag == " << cpp_enum
+                  << "::XpTag::" << cpp_variant << ");\n";
                 // A binding name means this variant is data-carrying
                 // and the pattern wants its payload bound to a new
                 // local — e.g. `diverge Status.Error(msg) -> ...`
@@ -5772,6 +5781,9 @@ std::string emit_struct_decl(const IRTypeDecl& td) {
             s << "        if (!(" << fn << " == o." << fn << ")) return " << fn << " < o." << fn << ";\n";
         }
         s << "        return false;\n    }\n";
+        s << "    bool operator>(const " << nm << "& o) const { return o < *this; }\n";
+        s << "    bool operator<=(const " << nm << "& o) const { return !(o < *this); }\n";
+        s << "    bool operator>=(const " << nm << "& o) const { return !(*this < o); }\n";
     }
     s << "};\n\n";
     return s.str();
@@ -5817,13 +5829,13 @@ std::string emit_enum_decl(const IREnumDecl& ed) {
     std::ostringstream s;
     std::string name = xil_cpp_name(ed.name);
     s << "struct " << name << " {\n";
-    s << "    enum class Tag {";
+    s << "    enum class XpTag {";
     for (size_t i = 0; i < ed.variants.size(); i++) {
         if (i) s << ", ";
         s << xil_cpp_name(ed.variants[i].name);
     }
     s << "};\n";
-    s << "    Tag tag;\n";
+    s << "    XpTag xp_tag;\n";
     s << "    std::variant<";
     for (size_t i = 0; i < ed.variants.size(); i++) {
         if (i) s << ", ";
@@ -5840,7 +5852,7 @@ std::string emit_enum_decl(const IREnumDecl& ed) {
             s << (pt.empty() ? "std::string" : pt) << " a" << j;
         }
         s << ") {\n";
-        s << "        " << name << " r; r.tag = Tag::" << vname << ";\n";
+        s << "        " << name << " r; r.xp_tag = XpTag::" << vname << ";\n";
         s << "        r.payload = " << name << "::payload_t(std::in_place_index<" << i << ">";
         if (v.payload.empty()) {
             s << ");\n";
@@ -5873,15 +5885,21 @@ std::string emit_enum_decl(const IREnumDecl& ed) {
                 closure_payload = true;
     if (closure_payload) {
         // Tag-only: closure payloads have no equality/ordering.
-        s << "    bool operator==(const " << name << "& o) const { return tag == o.tag; }\n";
+        s << "    bool operator==(const " << name << "& o) const { return xp_tag == o.xp_tag; }\n";
         s << "    bool operator!=(const " << name << "& o) const { return !(*this == o); }\n";
-        s << "    bool operator<(const " << name << "& o) const { return tag < o.tag; }\n";
+        s << "    bool operator<(const " << name << "& o) const { return xp_tag < o.xp_tag; }\n";
+        s << "    bool operator>(const " << name << "& o) const { return o < *this; }\n";
+        s << "    bool operator<=(const " << name << "& o) const { return !(o < *this); }\n";
+        s << "    bool operator>=(const " << name << "& o) const { return !(*this < o); }\n";
     } else {
-        s << "    bool operator==(const " << name << "& o) const { return tag == o.tag && payload == o.payload; }\n";
+        s << "    bool operator==(const " << name << "& o) const { return xp_tag == o.xp_tag && payload == o.payload; }\n";
         s << "    bool operator!=(const " << name << "& o) const { return !(*this == o); }\n";
         s << "    bool operator<(const " << name << "& o) const {\n";
-        s << "        if (tag != o.tag) return tag < o.tag;\n";
+        s << "        if (xp_tag != o.xp_tag) return xp_tag < o.xp_tag;\n";
         s << "        return payload < o.payload;\n    }\n";
+        s << "    bool operator>(const " << name << "& o) const { return o < *this; }\n";
+        s << "    bool operator<=(const " << name << "& o) const { return !(o < *this); }\n";
+        s << "    bool operator>=(const " << name << "& o) const { return !(*this < o); }\n";
     }
     s << "};\n\n";
     return s.str();

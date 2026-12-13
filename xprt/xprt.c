@@ -675,9 +675,29 @@ typedef struct {
     // is stable. Boxes are never freed (process-lifetime policy,
     // like every other runtime allocation).
     int64_t key_words;
+    /* Descriptor-aware blob mode: key_desc describes the layout
+       of the pointed-to key block (grammar at xp_key_hash_words:
+       F<..> inline fields, E<..> tag+inline payload, B<inner> a
+       word pointing to a nested block, s a str word hashed by
+       content). Takes precedence over key_words. Owned copy. */
+    char*   key_desc;
 } XpHTable;
 
+static uint64_t xp_key_hash_words(const uint64_t* w, const char* d);
+static int xp_key_eq_words(const uint64_t* a, const uint64_t* b, const char* d);
+static char* xp_strdup0(const char* s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char* c = (char*)malloc(n);
+    memcpy(c, s, n);
+    return c;
+}
+
 static uint64_t xp_h_hash(const XpHTable* t, uint64_t key) {
+    if (t->key_desc) {
+        if (!key) return 0x9E3779B97F4A7C15ULL;
+        return xp_key_hash_words((const uint64_t*)(uintptr_t)key, t->key_desc);
+    }
     if (t->key_words > 0) {
         const uint64_t* w = (const uint64_t*)(uintptr_t)key;
         uint64_t h = 14695981039346656037ULL;
@@ -705,6 +725,12 @@ static uint64_t xp_h_hash(const XpHTable* t, uint64_t key) {
     return h ^ (h >> 31);
 }
 static int xp_h_eq(const XpHTable* t, uint64_t a, uint64_t b) {
+    if (t->key_desc) {
+        if (a == b) return 1;
+        if (!a || !b) return 0;
+        return xp_key_eq_words((const uint64_t*)(uintptr_t)a,
+                               (const uint64_t*)(uintptr_t)b, t->key_desc);
+    }
     if (t->key_words > 0) {
         if (a == b) return 1;
         if (!a || !b) return 0;
@@ -730,6 +756,7 @@ static void xp_h_init(XpHTable* t, int str_key, int64_t key_words) {
     t->used = 0;
     t->str_key = str_key;
     t->key_words = key_words;
+    t->key_desc = NULL;
     t->e = (XpHEnt*)calloc((size_t)t->cap, sizeof(XpHEnt));
 }
 static int64_t xp_h_find(const XpHTable* t, uint64_t key) {
@@ -815,6 +842,12 @@ XpHMap* xprt_hmap_new_blob(int64_t key_words) {
     xp_h_init(t, 0, key_words);
     return t;
 }
+XpHMap* xprt_hmap_new_blob_desc(const char* desc) {
+    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    xp_h_init(t, 0, 0);
+    t->key_desc = xp_strdup0(desc);
+    return t;
+}
 void xprt_hmap_set(XpHMap* m, uint64_t key, uint64_t val) {
     if (m) xp_h_put((XpHTable*)m, key, val);
 }
@@ -849,12 +882,14 @@ XpHMap* xprt_hmap_clone(const XpHMap* m) {
     const XpHTable* src = (const XpHTable*)m;
     XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
     xp_h_init(t, src->str_key, src->key_words);
+    t->key_desc = xp_strdup0(src->key_desc);
     xp_h_clone_into(src, t);
     return t;
 }
 void xprt_hmap_free(XpHMap* m) {
     if (!m) return;
     XpHTable* t = (XpHTable*)m;
+    free(t->key_desc);
     free(t->e);
     free(t);
 }
@@ -867,6 +902,12 @@ XpHSet* xprt_hset_new(int64_t str_elem) {
 XpHSet* xprt_hset_new_blob(int64_t key_words) {
     XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
     xp_h_init(t, 0, key_words);
+    return t;
+}
+XpHSet* xprt_hset_new_blob_desc(const char* desc) {
+    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    xp_h_init(t, 0, 0);
+    t->key_desc = xp_strdup0(desc);
     return t;
 }
 int xprt_hset_add(XpHSet* s, uint64_t elem) {
@@ -886,12 +927,14 @@ XpHSet* xprt_hset_clone(const XpHSet* s) {
     const XpHTable* src = (const XpHTable*)s;
     XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
     xp_h_init(t, src->str_key, src->key_words);
+    t->key_desc = xp_strdup0(src->key_desc);
     xp_h_clone_into(src, t);
     return t;
 }
 void xprt_hset_free(XpHSet* s) {
     if (!s) return;
     XpHTable* t = (XpHTable*)s;
+    free(t->key_desc);
     free(t->e);
     free(t);
 }
@@ -906,7 +949,7 @@ void xprt_hset_free(XpHSet* s) {
 static const char* xp_desc_skip(const char* d) {
     if (!*d) return d;
     char c = *d++;
-    if (c == 'V' || c == 'M' || c == 'S' || c == 'F' || c == 'E') {
+    if (c == 'V' || c == 'M' || c == 'S' || c == 'F' || c == 'E' || c == 'B') {
         if (*d == '<') {
             int depth = 0;
             do {
@@ -964,6 +1007,274 @@ static int64_t xp_desc_key_words(const char* d) {
     return 1;
 }
 
+
+/* ── Descriptor-aware composite-key hashing/equality/ordering ──
+   Key descriptor grammar (describes the layout of the word block
+   a composite Map key / Set element slot points to):
+     i f p k   one scalar/pointer word
+     s         one XpStr* word, hashed/compared by CONTENT
+     B<inner>  one word pointing to a nested block laid out as
+               `inner` (native backend: nested forge/enum fields
+               are block pointers)
+     F<a,b,..> fields laid out inline in order (LLVM backend
+               flattens nested forges; the top level of both
+               backends is the block contents)
+     E<p0;p1>  tag word, then the active variant's payload inline
+               (payload descriptors comma-separated per variant,
+               variants semicolon-separated)
+     V<e> M<k,v> S<e>  container handle word (identity; sema
+               XP2074 rejects containers inside keys, so this is
+               only a total-function fallback)
+   Widths: F sums field widths, E is 1 + widest payload, every
+   other form is one word. */
+static int64_t xp_key_width(const char* d) {
+    if (*d == 'F') {
+        const char* parts[64];
+        int n = xp_desc_parts(d + 1, parts, 64);
+        int64_t w = 0;
+        for (int i = 0; i < n; i++) w += xp_key_width(parts[i]);
+        return w > 0 ? w : 1;
+    }
+    if (*d == 'E') {
+        int64_t best = 0;
+        const char* p = d + 2;
+        while (*p && *p != '>') {
+            int64_t w = 0;
+            while (*p && *p != ';' && *p != '>') {
+                w += xp_key_width(p);
+                p = xp_desc_skip(p);
+                if (*p == ',') p++;
+            }
+            if (w > best) best = w;
+            if (*p == ';') p++;
+        }
+        return 1 + best;
+    }
+    return 1;
+}
+static uint64_t xp_hash_mix(uint64_t h, uint64_t x) {
+    h ^= x + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+    return h * 1099511628211ULL;
+}
+static uint64_t xp_str_hash_word(uint64_t w) {
+    const XpStr* s = (const XpStr*)(uintptr_t)w;
+    uint64_t h = 14695981039346656037ULL;
+    if (s) {
+        h = xp_hash_mix(h, (uint64_t)s->len);
+        for (int64_t i = 0; i < s->len; i++) {
+            h ^= (uint8_t)s->data[i];
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+static uint64_t xp_key_hash_words(const uint64_t* w, const char* d) {
+    uint64_t h = 14695981039346656037ULL;
+    switch (*d) {
+        case 's': return xp_str_hash_word(w ? w[0] : 0);
+        case 'B': {
+            const uint64_t* inner = w ? (const uint64_t*)(uintptr_t)w[0] : NULL;
+            if (!inner) return xp_hash_mix(h, 0);
+            const char* parts[1];
+            xp_desc_parts(d + 1, parts, 1);
+            return xp_key_hash_words(inner, parts[0]);
+        }
+        case 'F': {
+            const char* parts[64];
+            int n = xp_desc_parts(d + 1, parts, 64);
+            int64_t off = 0;
+            for (int i = 0; i < n; i++) {
+                h = xp_hash_mix(h, xp_key_hash_words(w ? w + off : NULL, parts[i]));
+                off += xp_key_width(parts[i]);
+            }
+            return h;
+        }
+        case 'E': {
+            int64_t tag = w ? (int64_t)w[0] : 0;
+            h = xp_hash_mix(h, (uint64_t)tag);
+            const char* p = d + 2;
+            for (int64_t v = 0; *p && *p != '>'; v++) {
+                int64_t off = 1;
+                while (*p && *p != ';' && *p != '>') {
+                    if (v == tag)
+                        h = xp_hash_mix(h, xp_key_hash_words(w ? w + off : NULL, p));
+                    off += xp_key_width(p);
+                    p = xp_desc_skip(p);
+                    if (*p == ',') p++;
+                }
+                if (*p == ';') p++;
+            }
+            return h;
+        }
+        default: return xp_hash_mix(h, w ? w[0] : 0);
+    }
+}
+static int xp_key_eq_words(const uint64_t* a, const uint64_t* b, const char* d) {
+    switch (*d) {
+        case 's': return xprt_str_cmp((XpStr*)(uintptr_t)(a ? a[0] : 0),
+                                       (XpStr*)(uintptr_t)(b ? b[0] : 0)) == 0;
+        case 'f': {
+            double da = 0, db = 0;
+            uint64_t wa = a ? a[0] : 0, wb = b ? b[0] : 0;
+            memcpy(&da, &wa, 8); memcpy(&db, &wb, 8);
+            return da == db;
+        }
+        case 'B': {
+            const uint64_t* ia = a ? (const uint64_t*)(uintptr_t)a[0] : NULL;
+            const uint64_t* ib = b ? (const uint64_t*)(uintptr_t)b[0] : NULL;
+            if (!ia || !ib) return ia == ib;
+            const char* parts[1];
+            xp_desc_parts(d + 1, parts, 1);
+            return xp_key_eq_words(ia, ib, parts[0]);
+        }
+        case 'F': {
+            const char* parts[64];
+            int n = xp_desc_parts(d + 1, parts, 64);
+            int64_t off = 0;
+            for (int i = 0; i < n; i++) {
+                if (!xp_key_eq_words(a ? a + off : NULL, b ? b + off : NULL, parts[i]))
+                    return 0;
+                off += xp_key_width(parts[i]);
+            }
+            return 1;
+        }
+        case 'E': {
+            int64_t ta = a ? (int64_t)a[0] : 0, tb = b ? (int64_t)b[0] : 0;
+            if (ta != tb) return 0;
+            const char* p = d + 2;
+            for (int64_t v = 0; *p && *p != '>'; v++) {
+                int64_t off = 1;
+                while (*p && *p != ';' && *p != '>') {
+                    if (v == ta && !xp_key_eq_words(a ? a + off : NULL,
+                                                     b ? b + off : NULL, p))
+                        return 0;
+                    off += xp_key_width(p);
+                    p = xp_desc_skip(p);
+                    if (*p == ',') p++;
+                }
+                if (*p == ';') p++;
+            }
+            return 1;
+        }
+        default: return (a ? a[0] : 0) == (b ? b[0] : 0);
+    }
+}
+static int xp_key_cmp_words(const uint64_t* a, const uint64_t* b, const char* d) {
+    switch (*d) {
+        case 's': return xprt_str_cmp((XpStr*)(uintptr_t)(a ? a[0] : 0),
+                                       (XpStr*)(uintptr_t)(b ? b[0] : 0));
+        case 'f': {
+            double da = 0, db = 0;
+            uint64_t wa = a ? a[0] : 0, wb = b ? b[0] : 0;
+            memcpy(&da, &wa, 8); memcpy(&db, &wb, 8);
+            if (da < db) return -1;
+            if (db < da) return 1;
+            return 0; /* equal, or NaN on a side: matches C++ < fall-through */
+        }
+        case 'B': {
+            const uint64_t* ia = a ? (const uint64_t*)(uintptr_t)a[0] : NULL;
+            const uint64_t* ib = b ? (const uint64_t*)(uintptr_t)b[0] : NULL;
+            if (!ia || !ib) return ia == ib ? 0 : (ia ? 1 : -1);
+            const char* parts[1];
+            xp_desc_parts(d + 1, parts, 1);
+            return xp_key_cmp_words(ia, ib, parts[0]);
+        }
+        case 'F': {
+            const char* parts[64];
+            int n = xp_desc_parts(d + 1, parts, 64);
+            int64_t off = 0;
+            for (int i = 0; i < n; i++) {
+                int c = xp_key_cmp_words(a ? a + off : NULL, b ? b + off : NULL, parts[i]);
+                if (c) return c;
+                off += xp_key_width(parts[i]);
+            }
+            return 0;
+        }
+        case 'E': {
+            int64_t ta = a ? (int64_t)a[0] : 0, tb = b ? (int64_t)b[0] : 0;
+            if (ta != tb) return ta < tb ? -1 : 1;
+            const char* p = d + 2;
+            for (int64_t v = 0; *p && *p != '>'; v++) {
+                int64_t off = 1;
+                while (*p && *p != ';' && *p != '>') {
+                    if (v == ta) {
+                        int c = xp_key_cmp_words(a ? a + off : NULL,
+                                                  b ? b + off : NULL, p);
+                        if (c) return c;
+                    }
+                    off += xp_key_width(p);
+                    p = xp_desc_skip(p);
+                    if (*p == ',') p++;
+                }
+                if (*p == ';') p++;
+            }
+            return 0;
+        }
+        case 'p': case 'k': case 'u': case 'V': case 'M': case 'S': {
+            uint64_t wa = a ? a[0] : 0, wb = b ? b[0] : 0;
+            return wa == wb ? 0 : (wa < wb ? -1 : 1);
+        }
+        default: {
+            int64_t wa = a ? (int64_t)a[0] : 0, wb = b ? (int64_t)b[0] : 0;
+            return wa == wb ? 0 : (wa < wb ? -1 : 1);
+        }
+    }
+}
+int xprt_key_cmp(void* a, void* b, const char* desc) {
+    if (!desc || !*desc) return a == b ? 0 : (a < b ? -1 : 1);
+    return xp_key_cmp_words((const uint64_t*)a, (const uint64_t*)b, desc);
+}
+/* Convert a native aggregate descriptor (nested forge/enum words
+   are block pointers) into the key-layout descriptor for a table
+   whose key slot points at that block. Caller frees. */
+typedef struct { char* buf; size_t len; size_t cap; } XpStrBuf;
+static void xp_sb_putc(XpStrBuf* b, char c) {
+    if (b->len + 2 > b->cap) {
+        b->cap = b->cap ? b->cap * 2 : 64;
+        b->buf = (char*)realloc(b->buf, b->cap);
+    }
+    b->buf[b->len++] = c;
+    b->buf[b->len] = 0;
+}
+static void xp_key_desc_from_agg_rec(XpStrBuf* out, const char* d, int top) {
+    if (*d == 'F' || *d == 'E') {
+        if (!top) { xp_sb_putc(out, 'B'); xp_sb_putc(out, '<'); }
+        xp_sb_putc(out, *d);
+        xp_sb_putc(out, '<');
+        const char* p = d + 2;
+        int first = 1;
+        while (*p && *p != '>') {
+            if (*p == ';') { xp_sb_putc(out, ';'); p++; first = 1; continue; }
+            if (!first) xp_sb_putc(out, ',');
+            first = 0;
+            xp_key_desc_from_agg_rec(out, p, 0);
+            p = xp_desc_skip(p);
+            if (*p == ',') p++;
+        }
+        xp_sb_putc(out, '>');
+        if (!top) xp_sb_putc(out, '>');
+        return;
+    }
+    if (*d == 'V' || *d == 'M' || *d == 'S') {
+        xp_sb_putc(out, *d);
+        xp_sb_putc(out, '<');
+        const char* parts[2];
+        int n = xp_desc_parts(d + 1, parts, 2);
+        for (int i = 0; i < n; i++) {
+            if (i) xp_sb_putc(out, ',');
+            xp_key_desc_from_agg_rec(out, parts[i], 0);
+        }
+        xp_sb_putc(out, '>');
+        return;
+    }
+    xp_sb_putc(out, *d ? *d : 'i');
+}
+static char* xp_key_desc_from_agg(const char* agg) {
+    XpStrBuf b = { NULL, 0, 0 };
+    xp_key_desc_from_agg_rec(&b, agg, 1);
+    return b.buf;
+}
+
 static uint64_t xp_agg_clone_word(uint64_t w, const char* d) {
     switch (*d) {
         case 's': xprt_str_retain((XpStr*)(uintptr_t)w); return w;
@@ -984,8 +1295,11 @@ static uint64_t xp_agg_clone_word(uint64_t w, const char* d) {
             XpHMap* src = (XpHMap*)(uintptr_t)w;
             XpHMap* c;
             if (src) c = xprt_hmap_clone(src);
-            else if (xp_desc_is_agg(parts[0]))
-                c = xprt_hmap_new_blob(xp_desc_key_words(parts[0]));
+            else if (xp_desc_is_agg(parts[0])) {
+                char* kd = xp_key_desc_from_agg(parts[0]);
+                c = xprt_hmap_new_blob_desc(kd);
+                free(kd);
+            }
             else c = xprt_hmap_new(*parts[0] == 's');
             XpVec* keys = xprt_hmap_keys(c);
             for (int64_t i = 0; i < keys->len; i++) {
@@ -1004,8 +1318,11 @@ static uint64_t xp_agg_clone_word(uint64_t w, const char* d) {
             XpHSet* src = (XpHSet*)(uintptr_t)w;
             XpHSet* c;
             if (src) c = xprt_hset_clone(src);
-            else if (xp_desc_is_agg(parts[0]))
-                c = xprt_hset_new_blob(xp_desc_key_words(parts[0]));
+            else if (xp_desc_is_agg(parts[0])) {
+                char* kd = xp_key_desc_from_agg(parts[0]);
+                c = xprt_hset_new_blob_desc(kd);
+                free(kd);
+            }
             else c = xprt_hset_new(*parts[0] == 's');
             XpVec* elems = xprt_hset_to_vec(c);
             for (int64_t i = 0; i < elems->len; i++) {
@@ -1228,6 +1545,139 @@ int xprt_agg_eq(void* a, void* b, const char* desc) {
     if (!desc || !*desc) return a == b;
     return xp_agg_eq_word((uint64_t)(uintptr_t)a,
                           (uint64_t)(uintptr_t)b, desc);
+}
+
+
+/* Lexicographic ordering by aggregate descriptor: forge fields in
+   declaration order, enum tag then active payload, str by content,
+   Vec element-wise then length, Map/Set by their sorted entries
+   (the C++ backends' std::map/std::set operator< semantics). */
+static int xp_agg_cmp_word(uint64_t a, uint64_t b, const char* d);
+static void xp_sort_words(uint64_t* w, int64_t n, const char* d) {
+    for (int64_t i = 1; i < n; i++) {
+        uint64_t x = w[i];
+        int64_t j = i - 1;
+        while (j >= 0 && xp_agg_cmp_word(w[j], x, d) > 0) { w[j + 1] = w[j]; j--; }
+        w[j + 1] = x;
+    }
+}
+static int xp_agg_cmp_word(uint64_t a, uint64_t b, const char* d) {
+    switch (*d) {
+        case 's': return xprt_str_cmp((XpStr*)(uintptr_t)a, (XpStr*)(uintptr_t)b);
+        case 'f': {
+            double da, db;
+            memcpy(&da, &a, 8); memcpy(&db, &b, 8);
+            if (da < db) return -1;
+            if (db < da) return 1;
+            return 0;
+        }
+        case 'V': {
+            const char* parts[1];
+            xp_desc_parts(d + 1, parts, 1);
+            XpVec* va = (XpVec*)(uintptr_t)a;
+            XpVec* vb = (XpVec*)(uintptr_t)b;
+            int64_t la = va ? va->len : 0, lb = vb ? vb->len : 0;
+            int64_t n = la < lb ? la : lb;
+            for (int64_t i = 0; i < n; i++) {
+                int c = xp_agg_cmp_word((uint64_t)(uintptr_t)va->data[i],
+                                         (uint64_t)(uintptr_t)vb->data[i], parts[0]);
+                if (c) return c;
+            }
+            return la == lb ? 0 : (la < lb ? -1 : 1);
+        }
+        case 'M': {
+            const char* parts[2];
+            xp_desc_parts(d + 1, parts, 2);
+            XpHMap* ma = (XpHMap*)(uintptr_t)a;
+            XpHMap* mb = (XpHMap*)(uintptr_t)b;
+            XpVec* ka = xprt_hmap_keys(ma);
+            XpVec* kb = xprt_hmap_keys(mb);
+            int64_t la = ka->len, lb = kb->len;
+            uint64_t* wa = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)(la > 0 ? la : 1));
+            uint64_t* wb = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)(lb > 0 ? lb : 1));
+            for (int64_t i = 0; i < la; i++) wa[i] = (uint64_t)(uintptr_t)ka->data[i];
+            for (int64_t i = 0; i < lb; i++) wb[i] = (uint64_t)(uintptr_t)kb->data[i];
+            xp_sort_words(wa, la, parts[0]);
+            xp_sort_words(wb, lb, parts[0]);
+            int64_t n = la < lb ? la : lb;
+            int r = 0;
+            for (int64_t i = 0; i < n && !r; i++) {
+                r = xp_agg_cmp_word(wa[i], wb[i], parts[0]);
+                if (!r) r = xp_agg_cmp_word(xprt_hmap_get(ma, wa[i]),
+                                             xprt_hmap_get(mb, wb[i]), parts[1]);
+            }
+            if (!r) r = la == lb ? 0 : (la < lb ? -1 : 1);
+            free(wa); free(wb);
+            xprt_vec_free(ka); xprt_vec_free(kb);
+            return r;
+        }
+        case 'S': {
+            const char* parts[1];
+            xp_desc_parts(d + 1, parts, 1);
+            XpVec* ea = xprt_hset_to_vec((XpHSet*)(uintptr_t)a);
+            XpVec* eb = xprt_hset_to_vec((XpHSet*)(uintptr_t)b);
+            int64_t la = ea->len, lb = eb->len;
+            uint64_t* wa = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)(la > 0 ? la : 1));
+            uint64_t* wb = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)(lb > 0 ? lb : 1));
+            for (int64_t i = 0; i < la; i++) wa[i] = (uint64_t)(uintptr_t)ea->data[i];
+            for (int64_t i = 0; i < lb; i++) wb[i] = (uint64_t)(uintptr_t)eb->data[i];
+            xp_sort_words(wa, la, parts[0]);
+            xp_sort_words(wb, lb, parts[0]);
+            int64_t n = la < lb ? la : lb;
+            int r = 0;
+            for (int64_t i = 0; i < n && !r; i++)
+                r = xp_agg_cmp_word(wa[i], wb[i], parts[0]);
+            if (!r) r = la == lb ? 0 : (la < lb ? -1 : 1);
+            free(wa); free(wb);
+            xprt_vec_free(ea); xprt_vec_free(eb);
+            return r;
+        }
+        case 'F': {
+            const char* parts[64];
+            int n = xp_desc_parts(d + 1, parts, 64);
+            uint64_t* fa = (uint64_t*)(uintptr_t)a;
+            uint64_t* fb = (uint64_t*)(uintptr_t)b;
+            if (!fa || !fb) return fa == fb ? 0 : (fa ? 1 : -1);
+            for (int i = 0; i < n; i++) {
+                int c = xp_agg_cmp_word(fa[i], fb[i], parts[i]);
+                if (c) return c;
+            }
+            return 0;
+        }
+        case 'E': {
+            uint64_t* ea = (uint64_t*)(uintptr_t)a;
+            uint64_t* eb = (uint64_t*)(uintptr_t)b;
+            if (!ea || !eb) return ea == eb ? 0 : (ea ? 1 : -1);
+            if (ea[0] != eb[0]) return (int64_t)ea[0] < (int64_t)eb[0] ? -1 : 1;
+            const char* p = d + 2;
+            int64_t tag = (int64_t)ea[0];
+            for (int64_t v = 0; *p && *p != '>'; v++) {
+                int idx = 0;
+                while (*p && *p != ';' && *p != '>') {
+                    if (v == tag) {
+                        int c = xp_agg_cmp_word(ea[1 + idx], eb[1 + idx], p);
+                        if (c) return c;
+                    }
+                    idx++;
+                    p = xp_desc_skip(p);
+                    if (*p == ',') p++;
+                }
+                if (*p == ';') p++;
+            }
+            return 0;
+        }
+        case 'p': case 'k': case 'u':
+            return a == b ? 0 : (a < b ? -1 : 1);
+        default: {
+            int64_t wa = (int64_t)a, wb = (int64_t)b;
+            return wa == wb ? 0 : (wa < wb ? -1 : 1);
+        }
+    }
+}
+int xprt_agg_cmp(void* a, void* b, const char* desc) {
+    if (!desc || !*desc) return a == b ? 0 : (a < b ? -1 : 1);
+    return xp_agg_cmp_word((uint64_t)(uintptr_t)a,
+                            (uint64_t)(uintptr_t)b, desc);
 }
 
 void xprt_word_free(uint64_t w, const char* desc) {

@@ -23,6 +23,23 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Added
+
+- Tri-modular signature/body split works as one definition: a
+  signature-only pulse in `.xh` plus its body in `.xp0` merges
+  instead of failing as a duplicate (`XP2010`). A signature that
+  disagrees with the definition on async-ness, type parameters,
+  parameter types, or return type is the new `error[XP2021]`
+  (see `--explain XP2021`). Two bodies remain a duplicate, and a
+  signature with no body remains declared-only.
+- Aggregate ordering comparisons (`<`, `<=`, `>`, `>=`) work on
+  every backend for forge, enum, tuple, `Vec`, `Map`, and `Set`
+  values: lexicographic by field/variant payload/element, the
+  same order the C++ backends' generated operators define. The
+  native backends previously hard-errored on aggregate ordering
+  and the LLVM backend could not compile it; the C++ backends
+  were also missing `>`, `<=`, and `>=`.
+
 ### Fixed
 
 - The root `Dockerfile` is current with v0.1.2 again: the
@@ -58,6 +75,29 @@ of the release notes, not an afterthought.
   LeakSanitizer runtime test (`make check-xprt`) and a native
   churn case checked against the transpiler oracle. The LLVM
   backend still uses process-lifetime allocation for aggregates.
+
+- Composite `Map` keys and `Set` elements containing a `str`
+  (a forge field, an enum payload, nested inside either) now
+  hash and compare by content on the LLVM and native backends.
+  They previously compared the string pointer word, so an equal
+  key built from a different string object was not found
+  (`Map.get: key not present`). The runtime hash tables gained a
+  descriptor-aware blob mode for this.
+- `error[XP2074]` now covers the whole key type: a float,
+  container, closure, or raw pointer anywhere inside a
+  forge/enum/tuple `Map` key or `Set` element is diagnosed, as
+  is a generic key that instantiates to one of those
+  (`put<Vec<int>>` with a `Map<K, int>` inside). Previously such
+  keys hashed by identity on some backends and by content on
+  others.
+- A mutating method call on a call result mutates a copy on
+  every backend: `v.get(0).bump()` no longer mutates the element
+  stored in `v` on the native backends (the C++ backends already
+  copied). Chained calls such as `make().dup().get()` are
+  covered by golden tests on all backends.
+- An enum named `Tag` compiles on the C++ backends; the
+  generated discriminant type/field are now `XpTag`/`xp_tag`
+  and cannot collide with user type names.
 
 ### Changed
 

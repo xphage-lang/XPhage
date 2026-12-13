@@ -761,6 +761,46 @@ check_eq "float Set element is XP2074" "$(err_code "$DIR/stage5/err_set_float_el
 check_eq "tuple index out of range is XP2075" "$(err_code "$DIR/stage5/err_tuple_index.xp")" "XP2075"
 check_eq "extern closure shape is XP2076" "$(err_code "$DIR/stage5/err_extern_closure.xp")" "XP2076"
 check_eq "--explain XP3005 prints the dangling-ref explanation" "$("$XPHAGE" --explain XP3005 2>/dev/null | head -1)" "error[XP3005]: returning a ref to a local value"
+check_eq "aggregate ordering forge/enum/Vec all operators" "$(run "$DIR/stage8/agg_ordering.xp")" "true
+true
+true
+false
+true
+true
+true
+true
+true
+true
+true"
+check_eq "composite keys with str inside hash by content" "$(run "$DIR/stage8/composite_keys.xp")" "10
+true
+false
+2
+11
+7
+false
+5
+false
+true
+false
+1
+42"
+check_eq "chained calls + get() receiver copy semantics" "$(run "$DIR/stage8/chained_copy.xp")" "84
+3
+4
+3
+11
+11"
+check_eq "enum named Tag" "$(run "$DIR/stage8/enum_tag.xp")" "x
+true"
+check_eq "forge key with float field is XP2074" "$(err_code "$DIR/stage8/err_key_forge_float.xp")" "XP2074"
+check_eq "forge Set element with Vec field is XP2074" "$(err_code "$DIR/stage8/err_key_forge_vec.xp")" "XP2074"
+check_eq "generic-instantiated Vec key is XP2074" "$(err_code "$DIR/stage8/err_generic_key_vec.xp")" "XP2074"
+check_eq "tri-modular signature in .xh + body in .xp0" "$(run "$DIR/stage8/sigsplit/sig.xh" "$DIR/stage8/sigsplit/sig.xp0")" "hi nahid
+21
+n"
+check_eq "signature/body mismatch is XP2021" "$(err_code "$DIR/stage8/sigmismatch/sig.xh" "$DIR/stage8/sigmismatch/sig.xp0")" "XP2021"
+check_eq "--explain XP2021 prints the signature explanation" "$("$XPHAGE" --explain XP2021 2>/dev/null | head -1)" "error[XP2021]: signature does not match its definition"
 
 
 section "Stage 6: crypt stdlib + existing gaps (char methods, chained calls, probe bindings, enum/forge ==, f-string Map key, float %, mutable globals)"

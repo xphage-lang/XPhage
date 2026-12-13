@@ -5,6 +5,7 @@
 #include <sstream>
 #include <unordered_set>
 #include <algorithm>
+#include <functional>
 
 namespace xphage::sema {
 
@@ -455,8 +456,124 @@ std::string SemanticAnalyzer::ref_origin_of(const ASTNodePtr& expr) {
     }
 }
 
+
+namespace {
+// Normal form for signature comparison: whitespace and canonical
+// aliases (int/i64, float/f64, byte/u8, string/str) do not differ.
+std::string sig_norm_type(const std::string& t) {
+    std::string out;
+    size_t i = 0;
+    while (i < t.size()) {
+        size_t j = i;
+        while (j < t.size() && (std::isalnum((unsigned char)t[j]) || t[j] == '_')) j++;
+        if (j == i) {
+            if (t[i] != ' ' && t[i] != '\t') out += t[i];
+            i++;
+            continue;
+        }
+        std::string w = t.substr(i, j - i);
+        if (w == "i64") w = "int";
+        else if (w == "f64") w = "float";
+        else if (w == "byte") w = "u8";
+        else if (w == "string") w = "str";
+        out += w;
+        i = j;
+    }
+    return out;
+}
+bool pulse_has_body(const ASTNode& n) {
+    for (auto& c : n.children)
+        if (c && c->kind == NodeKind::Block) return true;
+    return false;
+}
+bool is_pulse_decl(const ASTNodePtr& n) {
+    return n && (n->kind == NodeKind::PulseDecl ||
+                 n->kind == NodeKind::AsyncPulseDecl) && !n->value.empty();
+}
+// "" when signature and body agree, else a human-readable mismatch.
+std::string signature_mismatch(const ASTNode& sig, const ASTNode& body) {
+    if ((sig.kind == NodeKind::AsyncPulseDecl) !=
+        (body.kind == NodeKind::AsyncPulseDecl))
+        return "one is `async` and the other is not";
+    std::string sr = sig.extra2.empty() ? "void" : sig.extra2;
+    std::string br = body.extra2.empty() ? "void" : body.extra2;
+    if (sig_norm_type(sr) != sig_norm_type(br))
+        return "return type `" + sr + "` in the signature, `" + br +
+               "` in the definition";
+    std::vector<std::pair<std::string, std::string>> stp, btp;
+    std::vector<std::string> sp, bp;
+    for (auto& c : sig.children) {
+        if (!c) continue;
+        if (c->kind == NodeKind::TypeParamDecl) stp.push_back({c->value, c->extra});
+        else if (c->kind == NodeKind::FieldDecl) sp.push_back(c->extra);
+    }
+    for (auto& c : body.children) {
+        if (!c) continue;
+        if (c->kind == NodeKind::TypeParamDecl) btp.push_back({c->value, c->extra});
+        else if (c->kind == NodeKind::FieldDecl) bp.push_back(c->extra);
+    }
+    if (stp.size() != btp.size())
+        return "type parameter count differs (" + std::to_string(stp.size()) +
+               " in the signature, " + std::to_string(btp.size()) +
+               " in the definition)";
+    for (size_t i = 0; i < stp.size(); i++)
+        if (stp[i].first != btp[i].first ||
+            sig_norm_type(stp[i].second) != sig_norm_type(btp[i].second))
+            return "type parameter `" + stp[i].first + "` in the signature, `" +
+                   btp[i].first + "` in the definition";
+    if (sp.size() != bp.size())
+        return "parameter count differs (" + std::to_string(sp.size()) +
+               " in the signature, " + std::to_string(bp.size()) +
+               " in the definition)";
+    for (size_t i = 0; i < sp.size(); i++)
+        if (sig_norm_type(sp[i]) != sig_norm_type(bp[i]))
+            return "parameter " + std::to_string(i + 1) + " is `" + sp[i] +
+                   "` in the signature, `" + bp[i] + "` in the definition";
+    return "";
+}
+} // namespace
+
+void SemanticAnalyzer::merge_signature_decls(std::vector<ASTNodePtr>& decls) {
+    // Realm-nested declarations merge within their own scope.
+    for (auto& n : decls)
+        if (n && n->kind == NodeKind::RealmDecl)
+            merge_signature_decls(n->children);
+    std::vector<ASTNodePtr> kept;
+    kept.reserve(decls.size());
+    for (auto& n : decls) {
+        if (is_pulse_decl(n) && !pulse_has_body(*n)) {
+            // Find a same-name definition with a body in this scope.
+            ASTNodePtr body;
+            for (auto& m : decls)
+                if (m != n && is_pulse_decl(m) && m->value == n->value &&
+                    pulse_has_body(*m)) { body = m; break; }
+            if (body) {
+                std::string mismatch = signature_mismatch(*n, *body);
+                if (!mismatch.empty()) {
+                    Diagnostic d;
+                    d.code = "XP2021";
+                    d.severity = Severity::Error;
+                    d.message = "the signature of `" + n->value +
+                                "` does not match its definition: " + mismatch;
+                    d.span = n->span;
+                    d.underline_len = (uint32_t)n->value.size();
+                    d.has_secondary = true;
+                    d.secondary_span = body->span;
+                    d.secondary_label = "definition of `" + n->value + "` here";
+                    d.help = "make the .xh signature and the .xp0 definition "
+                             "agree exactly, or keep only the definition";
+                    diags_.push_back(std::move(d));
+                }
+                continue; // merged: the definition is the one declaration
+            }
+        }
+        kept.push_back(n);
+    }
+    decls = std::move(kept);
+}
+
 // ── Top-level entry point ─────────────────────────────────────────
-AnalysisResult SemanticAnalyzer::analyze(const Program& prog) {
+AnalysisResult SemanticAnalyzer::analyze(Program& prog) {
     diags_.clear();
     enum_decl_nodes_.clear();
     current_fn_name_.clear();
@@ -479,6 +596,7 @@ AnalysisResult SemanticAnalyzer::analyze(const Program& prog) {
             n->value == "main")
             has_explicit_main_ = true;
 
+    merge_signature_decls(prog);
     for (auto& n : prog) collect_impls(n);
     collect_declarations(prog);
     check_program(prog);
@@ -1420,17 +1538,66 @@ void SemanticAnalyzer::validate_type_string(const std::string& type_str, const S
     if ((base == "Map" && args.size() == 2) ||
         (base == "Set" && args.size() == 1)) {
         std::string k = fntype::strip_qualifiers(args[0]);
-        bool bad = k == "float" || k == "double" || k == "f32" ||
-                   k == "f64" || k == "void" ||
-                   k.rfind("Vec<", 0) == 0 || k.rfind("Map<", 0) == 0 ||
-                   k.rfind("Set<", 0) == 0;
+        // Recursive: a forge/enum/tuple key is only as hashable as
+        // its fields. A float/container/closure anywhere inside
+        // (forge field, enum payload, tuple element, generic
+        // argument substituted into one of those) has no sound
+        // hash/ordering on every backend — the descriptor tables
+        // would hash a container handle by identity while the C++
+        // backends compare by content. An unresolved generic
+        // parameter is not flagged here; the monomorphizer checks
+        // the instantiated type.
+        std::function<bool(const std::string&, std::unordered_set<std::string>&)>
+        key_bad = [&](const std::string& raw,
+                      std::unordered_set<std::string>& visiting) -> bool {
+            std::string t = fntype::strip_qualifiers(fntype::trim(raw));
+            if (t == "float" || t == "double" || t == "f32" || t == "f64" ||
+                t == "void" || fntype::contains_fn_type(t) ||
+                t.rfind("*mut", 0) == 0 || t.rfind("*const", 0) == 0)
+                return true;
+            for (auto& e : tuple_elem_types(t))
+                if (key_bad(e, visiting)) return true;
+            std::string b;
+            auto targs = split_type_args(t, b);
+            b = bare_type_name(b);
+            if (b == "Vec" || b == "Map" || b == "Set") return true;
+            if (!visiting.insert(t).second) return false; // by-value cycle: other checks own it
+            bool bad = false;
+            if (auto fit = forge_fields_.find(b); fit != forge_fields_.end()) {
+                std::vector<std::string> params;
+                auto pit = forge_tparams_.find(b);
+                if (pit != forge_tparams_.end()) params = pit->second;
+                for (auto& f : fit->second)
+                    if (key_bad(substitute_type_words(f.second, params, targs),
+                                visiting)) { bad = true; break; }
+            } else if (auto eit = enum_decl_nodes_.find(b);
+                       eit != enum_decl_nodes_.end()) {
+                std::vector<std::string> params;
+                for (auto& c : eit->second->children)
+                    if (c && c->kind == NodeKind::TypeParamDecl)
+                        params.push_back(c->value);
+                for (auto& v : eit->second->children) {
+                    if (!v || v->kind != NodeKind::EnumVariant) continue;
+                    for (auto& pay : v->children)
+                        if (pay && key_bad(substitute_type_words(
+                                               pay->extra, params, targs),
+                                           visiting)) { bad = true; break; }
+                    if (bad) break;
+                }
+            }
+            visiting.erase(t);
+            return bad;
+        };
+        std::unordered_set<std::string> visiting;
+        bool bad = key_bad(k, visiting);
         if (bad && !fntype::contains_fn_type(k)) {
             error("XP2074", span,
                   std::string(base == "Map" ? "Map key type `" : "Set element type `") +
                       k + "` is not supported",
                   (uint32_t)base.size(),
                   "keys/elements are int-family, bool, char, str, or a "
-                  "forge/enum/tuple of those; key by an int or str "
+                  "forge/enum/tuple of those (no float, container, or "
+                  "closure anywhere inside); key by an int or str "
                   "derived from the value instead");
         }
     }

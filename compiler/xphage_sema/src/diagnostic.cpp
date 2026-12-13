@@ -109,8 +109,8 @@ const Explanation kExplanations[] = {
     {"XP2010", "duplicate definition",
      "The same name is defined twice at the top level. Rename one\n"
      "definition, or remove the duplicate. (A signature-only pulse\n"
-     "in .xh plus its body in .xp0 is also a duplicate: .xh carries\n"
-     "full definitions.)"},
+     "in .xh plus its body in .xp0 is one definition, not a\n"
+     "duplicate; two bodies are.)"},
     {"XP2011", "conflicting declaration",
      "A declaration conflicts with an earlier one of the same name\n"
      "(for example a forge and a pulse sharing a name). Rename one."},
@@ -149,6 +149,16 @@ const Explanation kExplanations[] = {
     {"XP2019", "no such variant, method, or associated function",
      "The named enum variant, method, or associated function does\n"
      "not exist on that type. Check the spelling and the type."},
+    {"XP2021", "signature does not match its definition",
+     "A signature-only pulse (the .xh declaration) and the pulse\n"
+     "with a body (the .xp0 definition) must agree on async-ness,\n"
+     "type parameters, parameter types, and return type. Make them\n"
+     "match exactly, or delete the signature and keep only the\n"
+     "definition:\n\n"
+     "    // logic.xh\n"
+     "    pulse greet(name: str) -> str\n"
+     "    // main.xp0\n"
+     "    pulse greet(name: str) -> str { return \"hi \" + name }"},
     {"XP2020", "shadowing a previous declaration (warning)",
      "A new binding reuses a name already declared in the same\n"
      "scope. This is allowed, but the earlier binding becomes\n"

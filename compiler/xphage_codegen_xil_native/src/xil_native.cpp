@@ -1042,6 +1042,7 @@ std::string agg_descriptor(const IRModule& mod, const std::string& raw,
         case Kind::Closure: return "k";
         case Kind::Ptr: return "p";
         case Kind::Agg: break;
+        case Kind::Int: return vt.uns ? "u" : "i";
         default: return "i";
     }
     if (depth > 12) return "p"; // recursive type: shallow at the cycle
@@ -1078,6 +1079,48 @@ std::string agg_descriptor(const IRModule& mod, const std::string& raw,
         return out + ">";
     }
     return "p"; // opaque handle type: pointer copy
+}
+// Key-layout descriptor for a composite Map key / Set element:
+// the aggregate descriptor with nested forge/enum words wrapped
+// in B<..> (they are block pointers in the native layout), so
+// the runtime hashes/compares str fields by content.
+std::string key_descriptor_from_agg(const std::string& d, size_t& pos, bool top) {
+    if (pos >= d.size()) return "i";
+    char c = d[pos];
+    if (c=='F' || c=='E') {
+        pos += 2; // letter + '<'
+        std::string inner;
+        bool first = true;
+        while (pos < d.size() && d[pos] != '>') {
+            if (d[pos] == ';') { inner += ';'; pos++; first = true; continue; }
+            if (!first) inner += ',';
+            first = false;
+            inner += key_descriptor_from_agg(d, pos, false);
+            if (pos < d.size() && d[pos] == ',') pos++;
+        }
+        pos++; // '>'
+        std::string out = std::string(1,c) + "<" + inner + ">";
+        return top ? out : "B<" + out + ">";
+    }
+    if (c=='V' || c=='M' || c=='S') {
+        pos += 2;
+        std::string inner; bool first = true;
+        while (pos < d.size() && d[pos] != '>') {
+            if (!first) inner += ',';
+            first = false;
+            inner += key_descriptor_from_agg(d, pos, false);
+            if (pos < d.size() && d[pos] == ',') pos++;
+        }
+        pos++;
+        return std::string(1,c) + "<" + inner + ">";
+    }
+    pos++;
+    return std::string(1,c);
+}
+std::string key_descriptor(const IRModule& mod, const std::string& raw) {
+    std::string agg = agg_descriptor(mod, raw);
+    size_t pos = 0;
+    return key_descriptor_from_agg(agg, pos, true);
 }
 int agg_block_words(const IRModule& mod, const std::string& raw) {
     AggLayout L = agg_layout(mod, raw);
@@ -2084,14 +2127,13 @@ struct FnGen {
                         std::string key_t = L.args.empty() ? "int" : L.args[0];
                         VType kt = type_from_name(key_t);
                         if (kt.kind == Kind::Agg) {
-                            // composite key: flattened word block
-                            int kw = agg_block_words(cg.mod, key_t);
-                            // enum key block is tag+payload; forge
-                            // key block is its fields (runtime
-                            // hashes/compares by content)
-                            e().mov_imm32(7, kw);
-                            std::string sym = is_map ? "xprt_hmap_new_blob"
-                                                     : "xprt_hset_new_blob";
+                            // composite key: descriptor-aware blob
+                            // table (str fields hash by content)
+                            std::string rsym = e().intern_rodata(
+                                key_descriptor(cg.mod, key_t), true);
+                            e().lea_sym(7, rsym);
+                            std::string sym = is_map ? "xprt_hmap_new_blob_desc"
+                                                     : "xprt_hset_new_blob_desc";
                             e().externs.insert(sym); e().call_sym(sym);
                         } else {
                             e().mov_imm32(7, kt.kind == Kind::Str ? 1 : 0);
@@ -2759,9 +2801,6 @@ struct FnGen {
         VType a = operand_type(ins.operands[0]);
         VType b = operand_type(ins.operands[1]);
         if (a.kind == Kind::Agg || b.kind == Kind::Agg) {
-            if (ins.op != IROpcode::Eq && ins.op != IROpcode::Ne)
-                return unsup("ordering comparison on aggregate value '" +
-                             (a.kind == Kind::Agg ? a.name : b.name) + "'");
             VType at = a.kind == Kind::Agg ? a : b;
             if (!load_operand(ins.operands[0], at)) return false;
             stage_rax(0);
@@ -2772,10 +2811,19 @@ struct FnGen {
             std::string rsym = e().intern_rodata(
                 agg_descriptor(cg.mod, at.name), true);
             e().lea_sym(2, rsym);                    // rdx = desc
-            e().externs.insert("xprt_agg_eq");
-            e().call_sym("xprt_agg_eq");
+            bool eq_op = ins.op == IROpcode::Eq || ins.op == IROpcode::Ne;
+            std::string sym = eq_op ? "xprt_agg_eq" : "xprt_agg_cmp";
+            e().externs.insert(sym);
+            e().call_sym(sym);
             e().extend_rax(32, false);
-            if (ins.op == IROpcode::Ne) e().alu_imm(6, 0, 1);
+            if (eq_op) {
+                if (ins.op == IROpcode::Ne) e().alu_imm(6, 0, 1);
+            } else {
+                e().alu_imm(7, 0, 0); // cmp rax,0
+                int cc = ins.op == IROpcode::Lt ? 12 : ins.op == IROpcode::Le ? 14
+                       : ins.op == IROpcode::Gt ? 15 : 13;
+                e().setcc(cc, 0); e().movzx_byte(0);
+            }
             return store_dest(ins.dest, vt_simple(Kind::Bool));
         }
         // string comparison via xprt_str_cmp
@@ -4175,9 +4223,11 @@ struct FnGenArm {
                         std::string key_t = L.args.empty() ? "int" : L.args[0];
                         VType kt = type_from_name(key_t);
                         if (kt.kind == Kind::Agg) {
-                            mov_imm64(0, (uint64_t)agg_block_words(cg.mod, key_t));
-                            call_sym(is_map ? "xprt_hmap_new_blob"
-                                            : "xprt_hset_new_blob");
+                            std::string rsym = e().intern_rodata(
+                                key_descriptor(cg.mod, key_t), true);
+                            lea_sym(0, rsym);
+                            call_sym(is_map ? "xprt_hmap_new_blob_desc"
+                                            : "xprt_hset_new_blob_desc");
                         } else {
                             mov_imm64(0, kt.kind == Kind::Str ? 1 : 0);
                             call_sym(is_map ? "xprt_hmap_new" : "xprt_hset_new");
@@ -4767,9 +4817,6 @@ struct FnGenArm {
         VType a = operand_type(ins.operands[0]);
         VType b = operand_type(ins.operands[1]);
         if (a.kind == Kind::Agg || b.kind == Kind::Agg) {
-            if (ins.op != IROpcode::Eq && ins.op != IROpcode::Ne)
-                return unsup("ordering comparison on aggregate value '" +
-                             (a.kind == Kind::Agg ? a.name : b.name) + "'");
             VType at = a.kind == Kind::Agg ? a : b;
             if (!load_operand(ins.operands[0], at)) return false;
             stage_x0(0);
@@ -4780,11 +4827,19 @@ struct FnGenArm {
             std::string rsym = e().intern_rodata(
                 agg_descriptor(cg.mod, at.name), true);
             lea_sym(2, rsym);                    // x2 = desc
-            call_sym("xprt_agg_eq");
+            bool eq_op = ins.op == IROpcode::Eq || ins.op == IROpcode::Ne;
+            call_sym(eq_op ? "xprt_agg_eq" : "xprt_agg_cmp");
             extend_x0(32, false);
-            if (ins.op == IROpcode::Ne) {
-                mov_imm64(1, 1);
-                alu_r(0xCA000000u, 0, 0, 1);     // eor x0, x0, x1
+            if (eq_op) {
+                if (ins.op == IROpcode::Ne) {
+                    mov_imm64(1, 1);
+                    alu_r(0xCA000000u, 0, 0, 1);     // eor x0, x0, x1
+                }
+            } else {
+                cmp_imm0(0);
+                int cond = ins.op == IROpcode::Lt ? 11 : ins.op == IROpcode::Le ? 13
+                         : ins.op == IROpcode::Gt ? 12 : 10;
+                cset(0, cond);
             }
             return store_dest(ins.dest, vt_simple(Kind::Bool));
         }

@@ -1,0 +1,4 @@
+flux event_count: int = 0
+absorb "login" { event_count = event_count + 1 }
+emit "login" {}
+beam event_count

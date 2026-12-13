@@ -1,0 +1,10 @@
+// An enum named Tag must not collide with generated code.
+enum Tag { Named(str)  Plain }
+pulse main() {
+    shadow t = Tag.Named("x")
+    probe t {
+        diverge Tag.Named(s) -> beam s
+        diverge Tag.Plain -> beam "plain"
+    }
+    beam Tag.Plain == Tag.Plain
+}

@@ -1,0 +1,23 @@
+// Aggregate ordering: forge fields lexicographic, enum tag then
+// payload, Vec element-wise. All four operators, every backend.
+forge P { x: int = 0  name: str = "" }
+enum E { A(int)  B(str)  C }
+pulse main() {
+    beam spawn P { x: 1 } < spawn P { x: 2 }
+    beam spawn P { x: 1  name: "b" } > spawn P { x: 1  name: "a" }
+    beam spawn P { x: 1  name: "a" } <= spawn P { x: 1  name: "a" }
+    beam spawn P { x: 2 } >= spawn P { x: 3 }
+    beam E.A(1) < E.B("a")
+    beam E.A(2) > E.A(1)
+    beam E.B("b") > E.B("a")
+    beam E.C >= E.C
+    shadow a: Vec<int> = spawn Vec<int> {}
+    a.push(1)
+    a.push(2)
+    shadow b: Vec<int> = spawn Vec<int> {}
+    b.push(1)
+    b.push(3)
+    beam a < b
+    beam b > a
+    beam a <= a
+}
