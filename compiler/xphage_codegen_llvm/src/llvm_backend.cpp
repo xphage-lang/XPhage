@@ -204,6 +204,9 @@ public:
         temp_scopes_.pop_back();
         bool any = false;
         for (auto& t : temps) if (!t.transferred) any = true;
+        if (std::getenv("XPHAGE_LLVM_DEBUG"))
+            { errs() << "[llvm-debug] pop temps=" << temps.size()
+                     << " any=" << any << "\n"; errs().flush(); }
         if (!any) return;
         BasicBlock* bb = B.GetInsertBlock();
         if (!bb) return;
@@ -5257,6 +5260,8 @@ public:
 
     // ── Statement codegen ─────────────────────────────────────
     void gen_stmt(const ASTNode& n, Function* fn) {
+        if (std::getenv("XPHAGE_LLVM_DEBUG"))
+            { errs() << "[llvm-debug] stmt " << (int)n.kind << " " << n.value << "\n"; errs().flush(); }
         push_temp_scope();
         gen_stmt_inner(n, fn);
         pop_temp_scope();
