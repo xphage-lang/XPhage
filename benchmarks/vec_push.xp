@@ -1,0 +1,19 @@
+pulse main() {
+    shadow total = 0
+    shadow round = 0
+    while round < 20 {
+        shadow v: Vec<int> = spawn Vec<int> { }
+        shadow i = 0
+        while i < 1000000 {
+            v.push(i)
+            i += 1
+        }
+        shadow j = 0
+        while j < v.len() {
+            total += v.get(j) % 13
+            j += 1
+        }
+        round += 1
+    }
+    beam total
+}

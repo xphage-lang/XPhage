@@ -1,0 +1,62 @@
+~link "net"
+// Loopback keep-alive throughput: one server task answering
+// 2000 sequential requests on one connection. Prints total
+// response bytes so the work is value-checked.
+pulse main() {
+    probe http_server_listen("127.0.0.1", 0) {
+        diverge Result.Err(e) -> beam f"listen err {e.kind}"
+        diverge Result.Ok(srv) -> {
+            probe http_server_port(srv) {
+                diverge Result.Err(e) -> beam f"port err {e.kind}"
+                diverge Result.Ok(port) -> {
+                    atom serve_h = task_spawn(|| -> int {
+                        probe http_server_accept(srv) {
+                            diverge Result.Ok(ex) -> {
+                                shadow stream = ex.stream
+                                shadow req = ex.request
+                                shadow n = 0
+                                shadow done = false
+                                while !done {
+                                    shadow hdrs: Vec<str> = spawn Vec<str> { }
+                                    http_respond_keep_alive(stream, 200, hdrs, "hello world")
+                                    n += 1
+                                    if n >= 2000 {
+                                        done = true
+                                    } else {
+                                        probe http_read_request(stream) {
+                                            diverge Result.Ok(r2) -> { req = r2 }
+                                            diverge Result.Err(e) -> { done = true }
+                                        }
+                                    }
+                                }
+                                tcp_close(stream)
+                                return n
+                            }
+                            diverge Result.Err(e) -> { return 0 - 1 }
+                        }
+                        return 0
+                    })
+                    probe http_connect("127.0.0.1", port) {
+                        diverge Result.Err(e) -> beam f"conn err {e.kind}"
+                        diverge Result.Ok(c) -> {
+                            shadow conn = c
+                            shadow total = 0
+                            shadow i = 0
+                            while i < 2000 {
+                                probe http_connection_get(conn, "/bench", 1700000000) {
+                                    diverge Result.Ok(r) -> { total += r.body.len() }
+                                    diverge Result.Err(e) -> { total = 0 - 1 }
+                                }
+                                i += 1
+                            }
+                            beam total
+                            http_connection_close(conn)
+                        }
+                    }
+                    task_join(serve_h)
+                    http_server_close(srv)
+                }
+            }
+        }
+    }
+}

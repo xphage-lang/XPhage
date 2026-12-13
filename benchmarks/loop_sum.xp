@@ -1,0 +1,9 @@
+pulse main() {
+    shadow sum = 0
+    shadow i = 0
+    while i < 100000000 {
+        sum += i % 7
+        i += 1
+    }
+    beam sum
+}
