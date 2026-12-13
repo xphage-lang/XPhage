@@ -356,14 +356,8 @@ jobs:
           # ws2_32 linking on Windows, not just hello.
           for be in transpiler xil llvm; do
             echo "== net backend: $be =="
-            if [ "$be" = "llvm" ]; then
-              echo "== emit llvm net_tcp =="
-              XPHAGE_LLVM_DEBUG=1 "$XPHAGE_HOME/bin/xphage.exe" --emit=llvm \
-                "$REPO/tests/golden/stdlib/net_tcp.xp"
-              echo "== emit ok, run net_tcp =="
-            fi
             "$XPHAGE_HOME/bin/xphage.exe" --backend=$be \
-              "$REPO/tests/golden/stdlib/net_tcp.xp" > net_tcp.out 2>&1 || { echo "net_tcp failed rc=$?"; cat net_tcp.out; exit 1; }
+              "$REPO/tests/golden/stdlib/net_tcp.xp" > net_tcp.out 2>&1
             cat net_tcp.out
             grep -q "s_recv ok \[hello server\]" net_tcp.out
             grep -q "s_timeout err 10 timed_out" net_tcp.out
@@ -493,14 +487,8 @@ jobs:
           # ws2_32 linking on Windows, not just hello.
           for be in transpiler xil llvm; do
             echo "== net backend: $be =="
-            if [ "$be" = "llvm" ]; then
-              echo "== emit llvm net_tcp =="
-              XPHAGE_LLVM_DEBUG=1 "$XPHAGE_HOME/bin/xphage.exe" --emit=llvm \
-                "$REPO/tests/golden/stdlib/net_tcp.xp"
-              echo "== emit ok, run net_tcp =="
-            fi
             "$XPHAGE_HOME/bin/xphage.exe" --backend=$be \
-              "$REPO/tests/golden/stdlib/net_tcp.xp" > net_tcp.out 2>&1 || { echo "net_tcp failed rc=$?"; cat net_tcp.out; exit 1; }
+              "$REPO/tests/golden/stdlib/net_tcp.xp" > net_tcp.out 2>&1
             cat net_tcp.out
             grep -q "s_recv ok \[hello server\]" net_tcp.out
             grep -q "s_timeout err 10 timed_out" net_tcp.out

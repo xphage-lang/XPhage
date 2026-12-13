@@ -204,9 +204,6 @@ public:
         temp_scopes_.pop_back();
         bool any = false;
         for (auto& t : temps) if (!t.transferred) any = true;
-        if (std::getenv("XPHAGE_LLVM_DEBUG"))
-            { errs() << "[llvm-debug] pop temps=" << temps.size()
-                     << " any=" << any << "\n"; errs().flush(); }
         if (!any) return;
         BasicBlock* bb = B.GetInsertBlock();
         if (!bb) return;
@@ -232,11 +229,7 @@ public:
         }
         for (size_t i = temps.size(); i-- > 0;) {
             if (temps[i].transferred) continue;
-            if (std::getenv("XPHAGE_LLVM_DEBUG"))
-                { errs() << "[llvm-debug] destroy-temp " << temps[i].src << "\n"; errs().flush(); }
             destroy_value(temps[i].v, temps[i].src);
-            if (std::getenv("XPHAGE_LLVM_DEBUG"))
-                { errs() << "[llvm-debug] destroyed-temp " << temps[i].src << "\n"; errs().flush(); }
         }
         if (cloned) B.Insert(cloned);
     }
@@ -1758,8 +1751,7 @@ public:
         }
         pop_scope();
         // No verifyFunction: diagnostic only, module verified once
-        // before emission; LLVM 23 on Windows segfaults inside it
-        // for some generated functions (see gen_pulse).
+        // before emission (see gen_pulse).
         scopes = saved_scopes;
         self_forge_ = saved_self;
         cur_copyouts_ = saved_copyouts;
@@ -4337,8 +4329,6 @@ public:
     }
     Function* destroy_fn_for(const std::string& src) {
         std::string bt = base_type_name(src);
-        if (std::getenv("XPHAGE_LLVM_DEBUG"))
-            { errs() << "[llvm-debug] destroy-fn " << bt << "\n"; errs().flush(); }
         auto it = destroy_fns_.find(bt);
         if (it != destroy_fns_.end()) return it->second;
         Type* ty = xp_type(bt);
@@ -5261,8 +5251,6 @@ public:
 
     // ── Statement codegen ─────────────────────────────────────
     void gen_stmt(const ASTNode& n, Function* fn) {
-        if (std::getenv("XPHAGE_LLVM_DEBUG"))
-            { errs() << "[llvm-debug] stmt " << (int)n.kind << " " << n.value << "\n"; errs().flush(); }
         push_temp_scope();
         gen_stmt_inner(n, fn);
         pop_temp_scope();
@@ -6399,8 +6387,6 @@ public:
     // ── Pulse (function) codegen ──────────────────────────────
     Function* gen_pulse(const ASTNode& n, const std::string& receiver = "") {
         std::string  name   = n.value.empty() ? "main" : n.value;
-        if (std::getenv("XPHAGE_LLVM_DEBUG"))
-            errs() << "[llvm-debug] pulse " << receiver << "::" << name << "\n"; errs().flush();
         struct CurFnGuard {
             std::string& m; std::string saved;
             CurFnGuard(std::string& mm, const std::string& v)
@@ -6629,8 +6615,6 @@ public:
         }
 
         gen_block(*body, fn);
-        if (std::getenv("XPHAGE_LLVM_DEBUG"))
-            { errs() << "[llvm-debug] body-done " << name << "\n"; errs().flush(); }
         pop_scope();
 
         // Add implicit return if block didn't terminate. The null
@@ -6645,16 +6629,9 @@ public:
             else B.CreateRet(Constant::getNullValue(ret));
         }
 
-        // No per-pulse verifyFunction here: it is diagnostic only
-        // (errors were printed, never fatal), the module is verified
-        // once before emission, and LLVM 23 on Windows segfaulted
-        // inside verifyFunction for str_parse_bool (short-circuit
-        // string compares returning an enum) while the same IR
-        // verifies and compiles cleanly with LLVM 18/23 on Linux.
-        if (std::getenv("XPHAGE_LLVM_DEBUG"))
-            { errs() << "[llvm-debug] verify-skipped " << name << "\n"; errs().flush(); }
-        if (std::getenv("XPHAGE_LLVM_DEBUG"))
-            { errs() << "[llvm-debug] done " << name << "\n"; errs().flush(); }
+        // No per-pulse verifyFunction here: it was diagnostic only
+        // (errors printed, never fatal) and the module is verified
+        // once before emission.
         return fn;
     }
 
@@ -6977,9 +6954,6 @@ public:
         }
         for (auto& top : prog) {
             if (!top) continue;
-            if (std::getenv("XPHAGE_LLVM_DEBUG"))
-                { errs() << "[llvm-debug] top " << (int)top->kind << " "
-                         << top->value << "\n"; errs().flush(); }
             switch (top->kind) {
                 case NodeKind::ForgeDecl:
                 case NodeKind::EnumDecl:
