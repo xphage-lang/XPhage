@@ -1,0 +1,80 @@
+// Realm-qualified forge/enum types on xil-native: parameter,
+// return, field, local, generic argument, ref parameter and
+// nested-realm shapes must resolve exactly like the oracle
+// backend (regression case: a realm-qualified forge parameter
+// once hard-errored as an unsupported construct natively).
+realm Geometry {
+    const PI: float = 3.14159
+
+    forge Vector2 {
+        x: float = 0.0
+        y: float = 0.0
+    }
+
+    enum Shape { Circle(float)   Square(float) }
+
+    impl Vector2 {
+        len_sq() -> float { return self.x * self.x + self.y * self.y }
+    }
+
+    pulse length_sq(v: Geometry::Vector2) -> float {
+        return v.x * v.x + v.y * v.y
+    }
+
+    pulse make(x: float, y: float) -> Geometry::Vector2 {
+        return spawn Geometry::Vector2 { x: x   y: y }
+    }
+
+    pulse area(s: Geometry::Shape) -> float {
+        probe s {
+            diverge Shape.Circle(r) -> return PI * r * r
+            diverge Shape.Square(a) -> return a * a
+        }
+    }
+
+    pulse square() -> Geometry::Shape {
+        return Shape.Square(5.0)
+    }
+
+    pulse bump(v: mut_ref Geometry::Vector2) {
+        v.x = v.x + 10.0
+    }
+}
+
+realm App {
+    realm Models {
+        forge User { name: str = ""   score: int = 0 }
+    }
+
+    pulse rank(u: App::Models::User) -> str {
+        if u.score >= 100 { return "champion" }
+        return "player"
+    }
+}
+
+forge Holder { v: Geometry::Vector2 }
+
+use Geometry::area
+
+pulse total(vs: Vec<Geometry::Vector2>) -> float {
+    return vs[0].x + vs[1].y
+}
+
+atom v: Geometry::Vector2 = Geometry::make(3.0, 4.0)
+beam f"len_sq={Geometry::length_sq(v)}"
+beam v.len_sq()
+beam area(Geometry::square())
+
+atom h = spawn Holder { v: spawn Geometry::Vector2 { x: 3.0   y: 4.0 } }
+beam h.v.x + h.v.y
+
+atom vs: Vec<Geometry::Vector2> = spawn Vec<Geometry::Vector2> {}
+vs.push(spawn Geometry::Vector2 { x: 3.0   y: 4.0 })
+vs.push(spawn Geometry::Vector2 { x: 1.0   y: 2.0 })
+beam total(vs)
+
+Geometry::bump(v)
+beam v.x
+
+atom u = spawn App::Models::User { name: "Nahid"   score: 150 }
+beam App::rank(u)
