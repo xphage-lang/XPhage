@@ -23,6 +23,19 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Fixed
+
+- Realm-qualified types on the native backend: a forge or enum
+  declared in a realm (`Geometry::Vector2`, `Geometry::Shape`)
+  now resolves in parameter, return, field, local,
+  generic-argument and `mut_ref` positions on `xil-native`
+  (x86_64 and AArch64), matching the other backends instead of
+  hard-erroring as an unsupported construct; guarded by the new
+  native regression case `48_realm_qualified`. An
+  `impl Geometry::Vector2 { ... }` receiver outside the realm
+  also parses now — it previously sent the parser into a
+  no-progress loop that exhausted memory.
+
 ## [0.1.3] - 2026-12-13
 
 ### Added
