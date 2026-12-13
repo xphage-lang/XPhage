@@ -358,7 +358,7 @@ jobs:
             echo "== net backend: $be =="
             if [ "$be" = "llvm" ]; then
               echo "== emit llvm net_tcp =="
-              "$XPHAGE_HOME/bin/xphage.exe" --emit=llvm \
+              XPHAGE_LLVM_DEBUG=1 "$XPHAGE_HOME/bin/xphage.exe" --emit=llvm \
                 "$REPO/tests/golden/stdlib/net_tcp.xp"
               echo "== emit ok, run net_tcp =="
             fi
@@ -495,7 +495,7 @@ jobs:
             echo "== net backend: $be =="
             if [ "$be" = "llvm" ]; then
               echo "== emit llvm net_tcp =="
-              "$XPHAGE_HOME/bin/xphage.exe" --emit=llvm \
+              XPHAGE_LLVM_DEBUG=1 "$XPHAGE_HOME/bin/xphage.exe" --emit=llvm \
                 "$REPO/tests/golden/stdlib/net_tcp.xp"
               echo "== emit ok, run net_tcp =="
             fi

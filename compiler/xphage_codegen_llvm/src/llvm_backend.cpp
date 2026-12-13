@@ -6390,6 +6390,8 @@ public:
     // ── Pulse (function) codegen ──────────────────────────────
     Function* gen_pulse(const ASTNode& n, const std::string& receiver = "") {
         std::string  name   = n.value.empty() ? "main" : n.value;
+        if (std::getenv("XPHAGE_LLVM_DEBUG"))
+            errs() << "[llvm-debug] pulse " << receiver << "::" << name << "\n";
         struct CurFnGuard {
             std::string& m; std::string saved;
             CurFnGuard(std::string& mm, const std::string& v)
