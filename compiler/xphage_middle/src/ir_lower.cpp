@@ -649,6 +649,23 @@ static std::string lower_name_ref(const std::string& name, IRBuilder& b) {
     return "%" + name;
 }
 
+// Qualify a bare enum name with the enclosing pulse's realm
+// (`Shape` inside `Geometry::area` -> `Geometry::Shape`) when
+// that realm declares it: IR enum declarations carry the
+// qualified name, so probe/spawn extras must too, and two
+// realms may declare same-named enums.
+static std::string qualify_enum_name(const std::string& en, IRBuilder& b) {
+    if (en.find("::") != std::string::npos || !b.cur_fn) return en;
+    std::string cur = b.cur_fn->name;
+    for (size_t cc = cur.rfind("::"); cc != std::string::npos;
+         cc = cur.rfind("::", cc - 1)) {
+        std::string candidate = cur.substr(0, cc + 2) + en;
+        if (b.known_enums.count(candidate)) return candidate;
+        if (cc == 0) break;
+    }
+    return en;
+}
+
 static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
     switch (n.kind) {
         case NodeKind::IntLit:
@@ -945,7 +962,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                     }
                     std::string r = b.new_reg();
                     b.emit(IROpcode::Spawn, r, args,
-                           n.children[0]->children[0]->value + "::" + n.children[0]->value,
+                           qualify_enum_name(n.children[0]->children[0]->value, b) + "::" + n.children[0]->value,
                            n.span.line);
                     return r;
                 }
@@ -1188,7 +1205,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                 if (eit != b.known_enums.end()) {
                     std::string r = b.new_reg();
                     b.emit(IROpcode::Spawn, r, {},
-                           n.children[0]->value + "::" + n.value, n.span.line);
+                           qualify_enum_name(n.children[0]->value, b) + "::" + n.value, n.span.line);
                     return r;
                 }
             }
@@ -1897,7 +1914,8 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                     // The matched variant's AST node, for payload types.
                     const ASTNode* variant_node = nullptr;
                     {
-                        std::string en = arm->value.substr(0, dot), vn = arm->value.substr(dot + 1);
+                        std::string en = qualify_enum_name(arm->value.substr(0, dot), b),
+                                    vn = arm->value.substr(dot + 1);
                         auto eit = b.known_enums.find(en);
                         if (eit != b.known_enums.end()) {
                             for (auto& vv : eit->second->children) {
@@ -1918,7 +1936,9 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                         std::string c = first_emitted ? cond : b.new_reg();
                         first_emitted = false;
                         b.emit(IROpcode::EnumMatch, c, {subj, ir_name, std::to_string(j)},
-                               arm->value, arm->span.line);
+                               qualify_enum_name(arm->value.substr(0, dot), b) +
+                                   arm->value.substr(dot),
+                               arm->span.line);
                         SavedBind sb; sb.src = binds[j];
                         auto prev = b.var_types.find(binds[j]);
                         sb.had_type = prev != b.var_types.end();
