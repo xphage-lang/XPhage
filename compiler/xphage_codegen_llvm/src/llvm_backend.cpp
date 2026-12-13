@@ -205,15 +205,26 @@ public:
         BasicBlock* bb = B.GetInsertBlock();
         if (!bb) return;
         // Destroy before a terminator (return/break) already
-        // emitted by the statement; otherwise at the insert point.
-        IRBuilderBase::InsertPoint saved = B.saveIP();
-        if (Instruction* term = bb->getTerminator())
-            B.SetInsertPoint(term);
+        // emitted by the statement; otherwise at the insert
+        // point. A destroy may itself branch (conditional
+        // element destruction), so the terminator is lifted out
+        // and re-emitted after the destroys in whatever merge
+        // block they end in — inserting branching destroys
+        // before a live terminator would leave two terminators
+        // in the original block (malformed IR; LLVM 23 codegen
+        // segfaulted on it where LLVM 18 only complained).
+        Instruction* term = bb->getTerminator();
+        Instruction* cloned = nullptr;
+        if (term) {
+            cloned = term->clone();
+            term->eraseFromParent();
+            B.SetInsertPoint(bb);
+        }
         for (size_t i = temps.size(); i-- > 0;) {
             if (temps[i].transferred) continue;
             destroy_value(temps[i].v, temps[i].src);
         }
-        B.restoreIP(saved);
+        if (cloned) B.Insert(cloned);
     }
     // (global, initialiser expression) for each top-level `flux` when the program has
     // an explicit main; stored at the top of main's body.
@@ -5798,6 +5809,8 @@ public:
                 cur_copyouts_.clear();
                 auto outer_owned = cur_owned_;
                 bool outer_owned_active = owned_active_;
+                auto outer_temps = temp_scopes_;
+                temp_scopes_.clear();
                 cur_owned_.clear(); owned_active_ = true;
                 if (!n.children.empty() && n.children[0])
                     gen_block(*n.children[0], hfn);
@@ -5807,6 +5820,7 @@ public:
                 }
                 cur_owned_ = outer_owned;
                 owned_active_ = outer_owned_active;
+                temp_scopes_ = outer_temps;
                 cur_copyouts_ = std::move(outer_copyouts);
                 pop_scope();
                 scopes = saved_scopes;
