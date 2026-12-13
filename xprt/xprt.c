@@ -2565,6 +2565,13 @@ const char* xprt_byte_str(int64_t v) {
 const char* xprt_fs_errmsg(void) { return xp_errmsg_buf; }
 
 int64_t xprt_fs_read(const char* path) {
+    /* NetBSD happily fread()s a directory (raw dir entries);
+     * reading a directory is an error on every platform. */
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        errno = EISDIR;
+        return xp_fail();
+    }
     FILE* f = fopen(path, "rb");
     if (!f) return xp_fail();
     size_t cap = 65536, len = 0;

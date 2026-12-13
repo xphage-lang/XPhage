@@ -41,4 +41,9 @@ jobs:
             pkg install -y gmake bash gcc13 openssl
             hostname dragonflybsd-vm || true
           run: |
+            which openssl; openssl version || true
+            (printf 'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello'; sleep 8) | openssl s_server -accept 18443 -cert tests/golden/stdlib/tls_test_cert.pem -key tests/golden/stdlib/tls_test_key.pem -naccept 1 > /tmp/sserver.log 2>&1 &
+            sleep 2
+            printf 'GET / HTTP/1.0\r\n\r\n' | openssl s_client -connect localhost:18443 -CAfile tests/golden/stdlib/tls_test_cert.pem -verify_return_error -quiet || true
+            cat /tmp/sserver.log || true
             CXX=g++13 CC=gcc13 sh scripts/bsd-smoke.sh full
