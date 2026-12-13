@@ -23,6 +23,17 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Fixed
+
+- The root `Dockerfile` is current with v0.1.2 again: the
+  `XPHAGE_VERSION` defaults and header examples said 0.1.1, so a
+  plain `docker build .` failed the version-match guard (CI and
+  the Docker workflow pass the build argument, which is why the
+  release image built). The build-stage smoke test now runs the
+  XIL native backend on AArch64 as well as x86_64, matching the
+  AArch64 native parity shipped in v0.1.2, and `DOCKERHUB.md`
+  no longer calls the native backend x86_64-only.
+
 ## [0.1.2] - 2026-12-12
 
 ### Added

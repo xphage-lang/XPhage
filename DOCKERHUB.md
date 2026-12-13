@@ -50,7 +50,7 @@ Choose a backend — same program, same behaviour:
 docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.2 --backend=transpiler /workspace/main.xp
 docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.2 --backend=llvm /workspace/main.xp
 docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.2 --backend=xil /workspace/main.xp
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.2 --backend=xil-native /workspace/main.xp  # amd64 image only
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.1.2 --backend=xil-native /workspace/main.xp  # x86_64/AArch64 native codegen, no LLVM/C++
 ```
 
 Build a native binary inside the container:
@@ -162,7 +162,7 @@ XPhage is a stable, workable compiler — not claimed as full production-ready. 
 - **Concurrency is OS threads, not async/await.** The `task` module (v0.1.1) spawns real threads running closures, with bounded channels, an atomic int and a closure-guarded mutex; Echoes add cooperative cancellation and `net` adds readiness-based async IO in v0.1.2; there is still no event loop or async/await runtime, and blocking calls block their task. Closures and function values are in, so callbacks and higher-order helpers work.
 - **Graphics is a basic binding.** `gfx` (v0.1.1) is one window with 2D drawing and basic OpenGL triangles over runtime-loaded SDL2/OpenGL, plus Vulkan device enumeration and a compute buffer — no Vulkan swapchain/rendering, text rendering, image loading or audio yet, and not Fusion UI.
 - **`ai` and `solver` are declared-only** roadmap modules, not implementations. `crypt` is real in v0.1.1 (OpenSSL EVP, loaded at runtime; the image ships OpenSSL 3), as is TLS/HTTPS networking (verification on by default). Password hashing (argon2/bcrypt) and BLAKE3 are not in `crypt`.
-- **The XIL native backend is x86_64 Linux only** and supports a subset of the language; unsupported constructs are a hard error naming the construct, never a silent fallback. On the arm64 image use the transpiler, XIL or LLVM backend.
+- **The XIL native backend targets x86_64 and AArch64 Linux** (at parity since v0.1.2, including aggregates, closures and the standard library surface) and supports a subset of the language; unsupported constructs are a hard error naming the construct, never a silent fallback — use the transpiler, XIL or LLVM backend for those.
 - **Fusion UI is roadmap** — the `.xui` layer exists in the compiler, the GPU UI framework does not yet.
 - **Ownership is not yet Rust-level** — `own`/`ref`/`mut_ref` with value semantics, bounds panics, and (v0.1.1) use-after-move / double-mutable-borrow / mutate-through-`ref` errors; place-path borrow checks and a dangling-ref return check (XP3005) ship in v0.1.2, but there is no full lifetime or aliasing proof yet. Diagnostics carry stable codes with `xphage --explain XPxxxx` long-form help.
 - **Programs link with the system C++ compiler** — inside this image that is already handled for you; outside it, `g++`/`clang++` is a prerequisite, the same position Rust is in with the system linker.
@@ -171,7 +171,7 @@ XPhage is a stable, workable compiler — not claimed as full production-ready. 
 |----------|--------|
 | CLI tools & automation | ✅ **Ready** — argv, env, process execution, file I/O |
 | Data processing | ✅ **Ready** — typed collections, JSON, statistics |
-| Backend / networking | 🟡 **Partial** — blocking TCP/UDP + HTTP/HTTPS client and server (OpenSSL), one OS-thread task per connection via `task`; no async I/O yet |
+| Backend / networking | 🟡 **Partial** — blocking TCP/UDP + HTTP/HTTPS client and server (OpenSSL), one OS-thread task per connection via `task`, readiness-based async IO (`tcp_wait` and friends) since v0.1.2; no event loop yet |
 | AI/ML inference | 🔜 Roadmap — `ai` module is declared-only |
 | Desktop GUI / mobile / web | 🔜 Roadmap — Fusion UI |
 
