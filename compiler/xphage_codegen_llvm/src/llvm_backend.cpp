@@ -6637,14 +6637,14 @@ public:
             else B.CreateRet(Constant::getNullValue(ret));
         }
 
-        if (std::getenv("XPHAGE_LLVM_DEBUG"))
-            { errs() << "[llvm-debug] done " << name << "\n"; errs().flush(); }
         // Verify
         std::string err;
         raw_string_ostream es(err);
         if (verifyFunction(*fn, &es)) {
             errs() << "[xphage llvm] verify error in " << name << ": " << err << "\n";
         }
+        if (std::getenv("XPHAGE_LLVM_DEBUG"))
+            { errs() << "[llvm-debug] done " << name << "\n"; errs().flush(); }
         return fn;
     }
 
@@ -6967,6 +6967,9 @@ public:
         }
         for (auto& top : prog) {
             if (!top) continue;
+            if (std::getenv("XPHAGE_LLVM_DEBUG"))
+                { errs() << "[llvm-debug] top " << (int)top->kind << " "
+                         << top->value << "\n"; errs().flush(); }
             switch (top->kind) {
                 case NodeKind::ForgeDecl:
                 case NodeKind::EnumDecl:
