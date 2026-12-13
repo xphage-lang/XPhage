@@ -78,7 +78,15 @@
   #ifdef __APPLE__
     #include <sys/sysctl.h>   /* sysctlbyname (hw.ncpu) */
   #endif
-  #define xprt_sleep_ms(ms) usleep((useconds_t)((ms)*1000))
+  /* nanosleep, not usleep: usleep was removed in POSIX.1-2008
+   * and FreeBSD/CheriBSD hide it under _POSIX_C_SOURCE. */
+  static void xprt_sleep_ms_impl(int64_t ms) {
+      struct timespec ts;
+      ts.tv_sec = (time_t)(ms / 1000);
+      ts.tv_nsec = (long)((ms % 1000) * 1000000);
+      nanosleep(&ts, NULL);
+  }
+  #define xprt_sleep_ms(ms) xprt_sleep_ms_impl(ms)
 #endif
 
 
