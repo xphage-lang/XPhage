@@ -33,7 +33,7 @@ CASES="01_arith 02_loops_recursion 03_strings 04_float_bool_char
 28_forge_struct 29_enum_probe 30_tuple_value
 31_closure_vec_capture 32_closure_vec_store 33_map_set_copy
 34_forge_method_defaults 35_agg_free_churn 36_task_echo
-37_ref_mut_ref 38_flux_global 39_core_map_keys 40_regex 41_datetime 42_ref_field_args 43_displaced_churn 44_composite_keys 45_agg_ordering 46_echo_typed 47_ws_loopback"
+37_ref_mut_ref 38_flux_global 39_core_map_keys 40_regex 41_datetime 42_ref_field_args 43_displaced_churn 44_composite_keys 45_agg_ordering 46_echo_typed 47_ws_loopback 48_realm_qualified"
 
 for name in $CASES; do
     if ! "$XPHAGE" build --backend=xil-native \
