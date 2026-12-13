@@ -1,0 +1,27 @@
+// Same member name in two different realms: collision avoidance
+// is the realm's whole point, so Geo::Vec2/make/total and
+// Physics::Vec2/make/total are four distinct declarations, not
+// duplicate definitions. Unqualified calls inside a realm
+// resolve to that realm's own member.
+realm Geo {
+    forge Vec2 { x: int = 0   y: int = 0 }
+    enum Kind { Flat   Round }
+    pulse make() -> Geo::Vec2 { return spawn Geo::Vec2 { x: 3   y: 4 } }
+    pulse total(v: Geo::Vec2) -> int { return v.x + v.y }
+    pulse via_unqualified() -> int { atom v = make() return total(v) }
+}
+
+realm Physics {
+    forge Vec2 { x: int = 0   y: int = 0   z: int = 0 }
+    enum Kind { Flat   Round }
+    pulse make() -> Physics::Vec2 {
+        return spawn Physics::Vec2 { x: 10   y: 20   z: 30 }
+    }
+    pulse total(v: Physics::Vec2) -> int { return v.x + v.y + v.z }
+    pulse via_unqualified() -> int { atom v = make() return total(v) }
+}
+
+beam Geo::total(Geo::make())
+beam Physics::total(Physics::make())
+beam Geo::via_unqualified()
+beam Physics::via_unqualified()
