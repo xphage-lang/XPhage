@@ -4,7 +4,12 @@
 // AeonCoreX Lab
 // ============================================================
 #define _DEFAULT_SOURCE   /* useconds_t, popen */
-#define _POSIX_C_SOURCE 200809L
+#ifndef __OpenBSD__
+  /* OpenBSD: _POSIX_C_SOURCE hides BSD types (u_long in
+   * sys/sysctl.h) and no feature macro restores them; the
+   * default visibility there is what this file needs. */
+  #define _POSIX_C_SOURCE 200809L
+#endif
 #if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
   /* _POSIX_C_SOURCE alone hides BSD extensions this file uses
    * (sysctlbyname, gettimeofday, u_int in sys/sysctl.h). */
@@ -12,12 +17,6 @@
 #endif
 #ifdef __NetBSD__
   #define _NETBSD_SOURCE
-#endif
-#ifdef __OpenBSD__
-  /* OpenBSD sys/cdefs.h forces __BSD_VISIBLE 0 when only
-   * _POSIX_C_SOURCE is defined, hiding u_long in sys/sysctl.h;
-   * _XOPEN_SOURCE restores BSD visibility. */
-  #define _XOPEN_SOURCE 700
 #endif
 #ifdef __APPLE__
   /* Without this, _POSIX_C_SOURCE hides Darwin extensions this
