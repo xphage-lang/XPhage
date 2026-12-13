@@ -624,18 +624,51 @@ void SemanticAnalyzer::collect_impls(const ASTNodePtr& n) {
         impl_registry_[n->value].insert(n->extra);
     }
     if (n->kind == NodeKind::ForgeDecl && !n->value.empty()) {
+        // Register under the realm-qualified name as well as the
+        // bare name: two realms may each declare a forge with the
+        // same member name (`Geo::Vec2` and `Physics::Vec2`), and
+        // keying fields by the bare name alone merged the second
+        // declaration's fields into the first. The bare entry is
+        // kept for unqualified references, first declaration wins.
+        std::string qname = n->value;
+        if (!realm_stack_.empty()) {
+            std::string q;
+            for (auto& r : realm_stack_) q += r + "::";
+            qname = q + n->value;
+        }
         forge_names_.insert(n->value);
+        forge_names_.insert(qname);
+        const bool bare_free = forge_fields_.find(n->value) == forge_fields_.end();
         for (auto& f : n->children) {
             if (!f) continue;
-            if (f->kind == NodeKind::TypeParamDecl) forge_tparams_[n->value].push_back(f->value);
-            else if (f->kind == NodeKind::FieldDecl && !f->value.empty())
-                forge_fields_[n->value][f->value] = f->extra.empty() ? "auto" : f->extra;
+            if (f->kind == NodeKind::TypeParamDecl) {
+                forge_tparams_[qname].push_back(f->value);
+                if (bare_free) forge_tparams_[n->value].push_back(f->value);
+            } else if (f->kind == NodeKind::FieldDecl && !f->value.empty()) {
+                forge_fields_[qname][f->value] = f->extra.empty() ? "auto" : f->extra;
+                if (bare_free)
+                    forge_fields_[n->value][f->value] = f->extra.empty() ? "auto" : f->extra;
+            }
         }
+        if (forge_fields_.find(qname) == forge_fields_.end())
+            forge_fields_[qname] = {};
+        if (bare_free && forge_fields_.find(n->value) == forge_fields_.end())
+            forge_fields_[n->value] = {};
     }
     if (n->kind == NodeKind::RealmDecl && !n->value.empty()) realm_names_.insert(n->value);
     if (n->kind == NodeKind::ImplDecl && !n->extra.empty()) {
-        // bare receiver name: `Zoo::Lion` -> `Lion`, `Box<T>` -> `Box`
-        std::string recv = n->extra.substr(0, n->extra.find('<'));
+        // bare receiver name: `Zoo::Lion` -> `Lion`, `Box<T>` -> `Box`.
+        // The qualified receiver (`Geo::Vec2`, from the impl's own
+        // spelling or the enclosing realm) is registered too, so
+        // same-named forges in different realms keep separate
+        // method tables; the bare entry is first-declaration-wins.
+        std::string recv_full = n->extra.substr(0, n->extra.find('<'));
+        if (recv_full.find("::") == std::string::npos && !realm_stack_.empty()) {
+            std::string q;
+            for (auto& r : realm_stack_) q += r + "::";
+            recv_full = q + recv_full;
+        }
+        std::string recv = recv_full;
         size_t cc = recv.rfind("::");
         if (cc != std::string::npos) recv = recv.substr(cc + 2);
         std::vector<std::string> impl_tparams;
@@ -647,7 +680,10 @@ void SemanticAnalyzer::collect_impls(const ASTNodePtr& n) {
             bool has_self = false;
             for (auto& c : m->children)
                 if (c && c->kind == NodeKind::FieldDecl && c->value == "self") has_self = true;
-            if (m->kind == NodeKind::PulseDecl && !has_self) assoc_fns_[recv].insert(m->value);
+            if (m->kind == NodeKind::PulseDecl && !has_self) {
+                assoc_fns_[recv_full].insert(m->value);
+                assoc_fns_[recv].insert(m->value);
+            }
             MethodInfo info;
             info.type_params = impl_tparams;
             info.is_assoc = (m->kind == NodeKind::PulseDecl && !has_self);
@@ -655,7 +691,9 @@ void SemanticAnalyzer::collect_impls(const ASTNodePtr& n) {
             for (auto& c : m->children)
                 if (c && c->kind == NodeKind::FieldDecl && c->value != "self")
                     info.sig.param_types.push_back(c->extra.empty() ? "auto" : c->extra);
-            method_sigs_[recv + "::" + m->value] = std::move(info);
+            method_sigs_[recv_full + "::" + m->value] = info;
+            if (method_sigs_.find(recv + "::" + m->value) == method_sigs_.end())
+                method_sigs_[recv + "::" + m->value] = std::move(info);
         }
     }
     if (n->kind == NodeKind::NexusDecl && !n->value.empty()) {
@@ -722,11 +760,29 @@ void SemanticAnalyzer::collect_declarations(const Program& prog) {
 void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
     if (!n) return;
 
+    // Realm-qualified declaration name (`Geo::make`, `Geo::Vec2`):
+    // duplicate detection and registration key on the qualified
+    // name, so two realms may each declare a member with the same
+    // name — that collision avoidance is the realm's whole point.
+    // A bare alias is also registered (first declaration wins) so
+    // unqualified and `use`-brought references keep resolving.
+    std::string qprefix;
+    for (auto& r : realm_stack_) qprefix += r + "::";
+    const std::string qname = qprefix + n->value;
+    auto declare_with_alias = [&](const Symbol& sym, const std::string& bare) {
+        symtab_.declare(sym);
+        if (!qprefix.empty() && !symtab_.lookup_local(bare)) {
+            Symbol alias = sym;
+            alias.name = bare;
+            symtab_.declare(alias);
+        }
+    };
+
     switch (n->kind) {
         case NodeKind::PulseDecl:
         case NodeKind::AsyncPulseDecl: {
             if (n->value.empty()) break; // anonymous pulse — nothing to register
-            if (auto* existing = symtab_.lookup_local(n->value)) {
+            if (auto* existing = symtab_.lookup_local(qname)) {
                 // A builtin placeholder (seeded by seed_builtins(),
                 // identifiable by its line-0 declared_at — no real
                 // source location ever has line 0) is not a genuine
@@ -751,7 +807,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
                 }
             }
             Symbol sym;
-            sym.name = n->value;
+            sym.name = qname;
             sym.kind = SymbolKind::Function;
             sym.type = n->extra2.empty() ? "void" : n->extra2;
             sym.declared_at = n->span;
@@ -766,7 +822,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
                 }
             }
             sym.fn_sig = std::move(sig);
-            symtab_.declare(sym);
+            declare_with_alias(sym, n->value);
             // A signature-only pulse whose declaration lives in the
             // ai/solver stdlib module is declared-only: record it so
             // a call site gets XP2072 (see check_call). A user pulse
@@ -791,7 +847,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
         case NodeKind::ForgeDecl:
         case NodeKind::NexusDecl: {
             if (n->value.empty()) break;
-            if (auto* existing = symtab_.lookup_local(n->value)) {
+            if (auto* existing = symtab_.lookup_local(qname)) {
                 Diagnostic d;
                 d.code = "XP2011";
                 d.severity = Severity::Error;
@@ -805,7 +861,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
                 break;
             }
             Symbol sym;
-            sym.name = n->value;
+            sym.name = qname;
             sym.kind = SymbolKind::Type;
             sym.declared_at = n->span;
             for (auto& c : n->children) {
@@ -813,13 +869,13 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
                     sym.type_params.push_back({c->value, c->extra});
                 }
             }
-            symtab_.declare(sym);
+            declare_with_alias(sym, n->value);
             break;
         }
 
         case NodeKind::EnumDecl: {
             if (n->value.empty()) break;
-            if (auto* existing = symtab_.lookup_local(n->value)) {
+            if (auto* existing = symtab_.lookup_local(qname)) {
                 Diagnostic d;
                 d.code = "XP2011";
                 d.severity = Severity::Error;
@@ -833,7 +889,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
                 break;
             }
             Symbol sym;
-            sym.name = n->value;
+            sym.name = qname;
             sym.kind = SymbolKind::Enum;
             sym.declared_at = n->span;
             for (auto& c : n->children) {
@@ -841,8 +897,10 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
                     sym.type_params.push_back({c->value, c->extra});
                 }
             }
-            symtab_.declare(sym);
-            enum_decl_nodes_[n->value] = n.get();
+            declare_with_alias(sym, n->value);
+            enum_decl_nodes_[qname] = n.get();
+            if (enum_decl_nodes_.find(n->value) == enum_decl_nodes_.end())
+                enum_decl_nodes_[n->value] = n.get();
             // Each variant's arity/payload-type validation happens at
             // the actual construction site (check_call /
             // check_member, see below) rather than here — collection
@@ -858,7 +916,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
         case NodeKind::FluxDecl: {
             if (n->value.empty()) break;
             Symbol sym;
-            sym.name = n->value;
+            sym.name = qname;
             sym.kind = SymbolKind::Variable;
             sym.type = n->extra.empty() ? "auto" : n->extra;
             sym.declared_at = n->span;
@@ -866,7 +924,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
                                                                   // but still assignable,
                                                                   // same as a global
             sym.is_global_storage = true; // real file-scope storage on every backend
-            symtab_.declare(sym);
+            declare_with_alias(sym, n->value);
             break;
         }
 
@@ -879,7 +937,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
             // only walks top-level nodes.
             if (n->value.empty()) break;
             Symbol sym;
-            sym.name = n->value;
+            sym.name = qname;
             sym.kind = SymbolKind::Variable;
             // An explicit annotation (`atom u: User = ...`) always
             // wins; absent one, fall back to inferring from the
@@ -920,7 +978,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
                 sym.is_global_storage = scalar &&
                     (n->children.empty() || is_pure_literal_expr(n->children[0]));
             }
-            symtab_.declare(sym);
+            declare_with_alias(sym, n->value);
             break;
         }
 
@@ -950,7 +1008,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
         case NodeKind::ExternDecl: {
             if (n->value.empty()) break;
             Symbol sym;
-            sym.name = n->value;
+            sym.name = qname;
             sym.kind = SymbolKind::Function;
             sym.type = n->extra2.empty() ? "void" : n->extra2;
             sym.declared_at = n->span;
@@ -990,7 +1048,9 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
             // scope, and fully qualified name resolution (Geometry::
             // length_sq) is left to the C++ compiler's own namespace
             // lookup as a deliberate scope limitation of this pass.
+            realm_stack_.push_back(n->value);
             for (auto& c : n->children) collect_one_declaration(c);
+            realm_stack_.pop_back();
             break;
         }
 
@@ -1040,7 +1100,9 @@ void SemanticAnalyzer::check_program(const Program& prog) {
             check_pulse_body(n);
         } else if (n->kind == NodeKind::RealmDecl) {
             realm_depth_++;
+            realm_stack_.push_back(n->value);
             check_program(n->children);
+            realm_stack_.pop_back();
             realm_depth_--;
         } else if (n->kind == NodeKind::ImplDecl) {
             // Previously fell to the final `else` branch below and
@@ -2551,7 +2613,8 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
             std::string base;
             auto targs = split_type_args(expr->value, base);
             std::string bare = bare_type_name(base);
-            auto fit = forge_fields_.find(bare);
+            auto fit = forge_fields_.find(base);
+            if (fit == forge_fields_.end()) fit = forge_fields_.find(bare);
             std::vector<std::string> tparams;
             auto tpit = forge_tparams_.find(bare);
             if (tpit != forge_tparams_.end()) tparams = tpit->second;
@@ -2650,7 +2713,8 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
             std::string base;
             auto targs = split_type_args(fntype::strip_qualifiers(obj_type), base);
             std::string bare = bare_type_name(base);
-            auto fit = forge_fields_.find(bare);
+            auto fit = forge_fields_.find(base);
+            if (fit == forge_fields_.end()) fit = forge_fields_.find(bare);
             if (fit != forge_fields_.end()) {
                 auto it = fit->second.find(expr->value);
                 if (it != fit->second.end()) {
@@ -3234,7 +3298,8 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
 
         // A real impl method wins over a same-named closure field
         // (the field is still reachable by binding it first).
-        auto mit = method_sigs_.find(bare + "::" + callee->value);
+        auto mit = method_sigs_.find(base + "::" + callee->value);
+        if (mit == method_sigs_.end()) mit = method_sigs_.find(bare + "::" + callee->value);
         if (mit != method_sigs_.end() && !mit->second.is_assoc) {
             auto& sig = mit->second.sig;
             if (sig.param_types.size() != n->children.size() - 1)
@@ -3257,7 +3322,8 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
         }
 
         // Closure stored in a forge field: `obj.handler(x)`.
-        auto fit = forge_fields_.find(bare);
+        auto fit = forge_fields_.find(base);
+            if (fit == forge_fields_.end()) fit = forge_fields_.find(bare);
         if (fit != forge_fields_.end()) {
             auto it = fit->second.find(callee->value);
             if (it != fit->second.end()) {
@@ -3331,7 +3397,8 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
         auto mit = method_sigs_.find(head + "::" + last);
         const FunctionSig* sig = nullptr;
         if (mit != method_sigs_.end() && mit->second.is_assoc) sig = &mit->second.sig;
-        else if (auto* sym = symtab_.lookup(last)) {
+        else if (auto* sym = symtab_.lookup(callee->value) ? symtab_.lookup(callee->value)
+                                                           : symtab_.lookup(last)) {
             if (sym->kind == SymbolKind::Function) { sym->is_used = true; sig = sym->fn_sig ? &*sym->fn_sig : nullptr; }
         }
         if (sig) {
@@ -3354,8 +3421,16 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
         return "auto";
     }
 
-    // Plain identifier callee.
-    auto* sym = symtab_.lookup(callee->value);
+    // Plain identifier callee. Inside a realm, an unqualified
+    // call resolves to that realm's own member first (same-named
+    // members in other realms must not shadow it), then outward.
+    Symbol* sym = nullptr;
+    for (size_t depth = realm_stack_.size(); depth > 0 && !sym; depth--) {
+        std::string q;
+        for (size_t i = 0; i < depth; i++) q += realm_stack_[i] + "::";
+        sym = symtab_.lookup(q + callee->value);
+    }
+    if (!sym) sym = symtab_.lookup(callee->value);
     if (!sym) {
         if (!current_decl_name_.empty() && callee->value == current_decl_name_) {
             error("XP2066", callee->span,
