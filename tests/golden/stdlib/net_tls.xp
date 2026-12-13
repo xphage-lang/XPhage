@@ -53,7 +53,7 @@ pulse client_mode(args: Vec<str>) {
     atom cert = fixture("tls_test_cert.pem")
     atom key = fixture("tls_test_key.pem")
     // 1. Verified HTTPS client vs openssl s_server subprocess.
-    os_exec_detach(f"printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nhello' | openssl s_server -accept 18443 -cert {cert} -key {key} -naccept 1 -quiet >/dev/null 2>&1")
+    os_exec_detach(f"(printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nhello'; sleep 10) | openssl s_server -accept 18443 -cert {cert} -key {key} -naccept 1 -quiet >/dev/null 2>&1")
     shadow h1: Vec<str> = spawn Vec<str> { }
     // Retry while the subprocess starts (slow BSD VMs); a refused
     // connection does not consume the server's single accept.
@@ -74,7 +74,7 @@ pulse client_mode(args: Vec<str>) {
     }
     os_sleep(300)
     // 2. System-CA verification must reject the self-signed cert.
-    os_exec_detach(f"printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nhello' | openssl s_server -accept 18444 -cert {cert} -key {key} -naccept 1 -quiet >/dev/null 2>&1")
+    os_exec_detach(f"(printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nhello'; sleep 10) | openssl s_server -accept 18444 -cert {cert} -key {key} -naccept 1 -quiet >/dev/null 2>&1")
     os_sleep(700)
     shadow h2: Vec<str> = spawn Vec<str> { }
     probe https_request_full("localhost", 18444, "GET", "/", h2, "") {
