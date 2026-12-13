@@ -6628,6 +6628,8 @@ public:
         }
 
         gen_block(*body, fn);
+        if (std::getenv("XPHAGE_LLVM_DEBUG"))
+            { errs() << "[llvm-debug] body-done " << name << "\n"; errs().flush(); }
         pop_scope();
 
         // Add implicit return if block didn't terminate. The null
@@ -6642,6 +6644,8 @@ public:
             else B.CreateRet(Constant::getNullValue(ret));
         }
 
+        if (std::getenv("XPHAGE_LLVM_DEBUG"))
+            { errs() << "[llvm-debug] verify " << name << "\n"; errs().flush(); }
         // Verify
         std::string err;
         raw_string_ostream es(err);
