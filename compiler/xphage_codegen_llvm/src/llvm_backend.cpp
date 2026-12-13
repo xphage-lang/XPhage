@@ -202,6 +202,9 @@ public:
         if (temp_scopes_.empty()) return;
         std::vector<TempValue> temps = std::move(temp_scopes_.back());
         temp_scopes_.pop_back();
+        bool any = false;
+        for (auto& t : temps) if (!t.transferred) any = true;
+        if (!any) return;
         BasicBlock* bb = B.GetInsertBlock();
         if (!bb) return;
         // Destroy before a terminator (return/break) already
