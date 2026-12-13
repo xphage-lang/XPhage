@@ -228,7 +228,11 @@ public:
         }
         for (size_t i = temps.size(); i-- > 0;) {
             if (temps[i].transferred) continue;
+            if (std::getenv("XPHAGE_LLVM_DEBUG"))
+                { errs() << "[llvm-debug] destroy-temp " << temps[i].src << "\n"; errs().flush(); }
             destroy_value(temps[i].v, temps[i].src);
+            if (std::getenv("XPHAGE_LLVM_DEBUG"))
+                { errs() << "[llvm-debug] destroyed-temp " << temps[i].src << "\n"; errs().flush(); }
         }
         if (cloned) B.Insert(cloned);
     }
@@ -4329,6 +4333,8 @@ public:
     }
     Function* destroy_fn_for(const std::string& src) {
         std::string bt = base_type_name(src);
+        if (std::getenv("XPHAGE_LLVM_DEBUG"))
+            { errs() << "[llvm-debug] destroy-fn " << bt << "\n"; errs().flush(); }
         auto it = destroy_fns_.find(bt);
         if (it != destroy_fns_.end()) return it->second;
         Type* ty = xp_type(bt);
