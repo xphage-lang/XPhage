@@ -13,6 +13,12 @@
 #ifdef __NetBSD__
   #define _NETBSD_SOURCE
 #endif
+#ifdef __OpenBSD__
+  /* OpenBSD sys/cdefs.h forces __BSD_VISIBLE 0 when only
+   * _POSIX_C_SOURCE is defined, hiding u_long in sys/sysctl.h;
+   * _XOPEN_SOURCE restores BSD visibility. */
+  #define _XOPEN_SOURCE 700
+#endif
 #ifdef __APPLE__
   /* Without this, _POSIX_C_SOURCE hides Darwin extensions this
    * file uses (NI_MAXHOST/NI_MAXSERV, _SC_NPROCESSORS_ONLN). */
