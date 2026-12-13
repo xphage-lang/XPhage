@@ -638,7 +638,8 @@ void SemanticAnalyzer::collect_impls(const ASTNodePtr& n) {
         }
         forge_names_.insert(n->value);
         forge_names_.insert(qname);
-        const bool bare_free = forge_fields_.find(n->value) == forge_fields_.end();
+        const bool bare_free = qname != n->value &&
+            forge_fields_.find(n->value) == forge_fields_.end();
         for (auto& f : n->children) {
             if (!f) continue;
             if (f->kind == NodeKind::TypeParamDecl) {
