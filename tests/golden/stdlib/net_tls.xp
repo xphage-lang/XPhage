@@ -53,24 +53,40 @@ pulse client_mode(args: Vec<str>) {
     atom cert = fixture("tls_test_cert.pem")
     atom key = fixture("tls_test_key.pem")
     // 1. Verified HTTPS client vs openssl s_server subprocess.
-    os_exec_detach(f"(printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nhello'; sleep 10) | openssl s_server -accept 18443 -cert {cert} -key {key} -naccept 1 -quiet >/dev/null 2>&1")
-    shadow h1: Vec<str> = spawn Vec<str> { }
     // Retry while the subprocess starts (slow BSD VMs); a refused
-    // connection does not consume the server's single accept.
-    shadow attempt1 = 0
+    // connection does not consume the server's single accept. If
+    // the handshake itself fails (LibreSSL s_server on DragonFly),
+    // respawn on a fresh port and try again.
+    shadow h1: Vec<str> = spawn Vec<str> { }
+    shadow round1 = 0
     shadow served1 = false
-    while attempt1 < 10 && !served1 {
-        os_sleep(500)
-        probe https_request_ca("localhost", 18443, "GET", "/", h1, "", cert) {
-            diverge Result.Ok(r) -> { beam f"https_ca {r.status} [{r.body}]"; served1 = true }
-            diverge Result.Err(e) -> {
-                if e.kind != 9 || attempt1 == 9 {
-                    beam f"https_ca err {e.kind} {io_error_kind_name(e.kind)}"
-                    served1 = true
+    while round1 < 3 && !served1 {
+        atom port1 = 18450 + round1
+        os_exec_detach(f"(printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nhello'; sleep 10) | openssl s_server -accept {port1} -cert {cert} -key {key} -naccept 1 -quiet >/dev/null 2>&1")
+        shadow attempt1 = 0
+        while attempt1 < 10 && !served1 {
+            os_sleep(500)
+            probe https_request_ca("localhost", port1, "GET", "/", h1, "", cert) {
+                diverge Result.Ok(r) -> { beam f"https_ca {r.status} [{r.body}]"; served1 = true }
+                diverge Result.Err(e) -> {
+                    if e.kind != 9 {
+                        if round1 == 2 {
+                            beam f"https_ca err {e.kind} {io_error_kind_name(e.kind)}"
+                            served1 = true
+                        } else {
+                            attempt1 = 10
+                        }
+                    } else {
+                        if attempt1 == 9 && round1 == 2 {
+                            beam f"https_ca err {e.kind} {io_error_kind_name(e.kind)}"
+                            served1 = true
+                        }
+                    }
                 }
             }
+            attempt1 += 1
         }
-        attempt1 += 1
+        round1 += 1
     }
     os_sleep(300)
     // 2. System-CA verification must reject the self-signed cert.

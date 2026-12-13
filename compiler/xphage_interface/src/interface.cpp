@@ -235,20 +235,20 @@ static std::string xprt_link_suffix() {
 // Generated-C++ compile+link command, shared by every backend
 // path (single-file, XIL, multi-file). Windows: g++ (MSYS2 /
 // gcc-compat clang wrapper) and an .exe output name; POSIX:
-// c++ and the output path as given. -Wno-parentheses-equality:
-// the transpiler fully parenthesizes comparisons, so clang
-// (the CLANGARM64 g++ wrapper) otherwise floods the user with
-// dozens of warnings about generated code they did not write;
-// GCC accepts the flag silently.
+// c++ and the output path as given. -w: warnings about
+// generated code the user did not write (parentheses-equality,
+// unused insert().second, integer overflow in wrap tests,
+// C-linkage forge returns on clang/FreeBSD) are noise; the
+// compiler's own diagnostics are the user-facing ones.
 static std::string cxx_link_cmd(const std::string& cpp_out,
                                 const CompileConfig& cfg) {
     std::string cc;
 #ifdef _WIN32
     cc = "g++ \"" + cpp_out + "\" -o \"" + exe_path(cfg.output_path)
-       + "\" -std=c++17 -fwrapv -Wno-overflow -Wno-parentheses-equality -pthread";
+       + "\" -std=c++17 -fwrapv -w -pthread";
 #else
     cc = "c++ \"" + cpp_out + "\" -o \"" + cfg.output_path
-       + "\" -std=c++17 -fwrapv -Wno-overflow -Wno-parentheses-equality -pthread" XP_FS_LINK_LIB;
+       + "\" -std=c++17 -fwrapv -w -pthread" XP_FS_LINK_LIB;
 #endif
     if (cfg.optimize) cc += " -O3";
     for (auto& lib : cfg.link_libs) cc += " " + lib;

@@ -1,4 +1,5 @@
 ~link "net"
+~link "os"
 ~link "string"
 
 // net: TCP over a single-process loopback pair. The program listens
@@ -84,7 +85,28 @@ pulse main() {
                                     show_b("c_close", tcp_close(client))
                                     show_s("s_eof", tcp_recv(server, 64))
                                     show_i("s_send1", tcp_send_all(server, "x"))
-                                    show_i("s_send2", tcp_send_all(server, "y"))
+                                    // Second send after peer close: some
+                                    // stacks buffer it once before RST
+                                    // (FreeBSD); keep sending until the
+                                    // closed error surfaces.
+                                    shadow send2_done = false
+                                    shadow send2_try = 0
+                                    while !send2_done && send2_try < 20 {
+                                        probe tcp_send_all(server, "y") {
+                                            diverge Result.Ok(v) -> {
+                                                if send2_try == 19 {
+                                                    beam f"s_send2 ok {v}"
+                                                    send2_done = true
+                                                }
+                                            }
+                                            diverge Result.Err(e) -> {
+                                                beam f"s_send2 err {e.kind} {io_error_kind_name(e.kind)}"
+                                                send2_done = true
+                                            }
+                                        }
+                                        send2_try += 1
+                                        if !send2_done { os_sleep(50) }
+                                    }
                                     show_s("s_exact_eof", tcp_recv_exact(server, 4))
                                     show_b("s_close", tcp_close(server))
                                 }

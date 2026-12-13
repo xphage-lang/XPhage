@@ -3355,6 +3355,19 @@ int64_t xprt_net_tcp_connect(const char* host, int64_t port) {
         if (!XP_SOCK_OK(fd)) { saved = xp_net_last_error(); continue; }
         xp_net_no_sigpipe(fd);
         if (connect(fd, ai->ai_addr, (socklen_t)ai->ai_addrlen) == 0) {
+#ifndef _WIN32
+            /* DragonFly can report connect() success to a closed
+             * loopback port and reset immediately after; SO_ERROR
+             * carries the refusal. */
+            int so_err = 0;
+            socklen_t so_len = sizeof(so_err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0
+                && so_err != 0) {
+                saved = so_err;
+                xp_net_close_sock(fd);
+                continue;
+            }
+#endif
             out = (int64_t)fd;
             break;
         }
@@ -3367,7 +3380,7 @@ int64_t xprt_net_tcp_connect(const char* host, int64_t port) {
         /* DragonFly reports a refused loopback connect as
          * ECONNRESET; at connect time that is a refusal, not a
          * mid-stream close. */
-        if (saved == ECONNRESET || saved == ECONNABORTED)
+        if (saved == ECONNRESET || saved == ECONNABORTED || saved == EPIPE)
             return -xp_net_fail(9, "connection refused");
 #endif
         return -xp_net_fail_code(saved ? saved : XP_NET_ECONNREFUSED);
@@ -3645,6 +3658,14 @@ int64_t xprt_net_udp_send_to_len(int64_t fd, const char* host, int64_t port, con
     size_t n = (size_t)len;
     if (n > 0x7fffffffu) { errno = EINVAL; return -xp_fail(); }
     int64_t w = sendto((xp_sock_t)fd, data, (int)n, 0,
+                       (const struct sockaddr*)&ss, sl);
+    if (w < 0) return -xp_net_sys_fail();
+    xp_errmsg_buf[0] = '\0';
+    return w;
+#elif !defined(__linux__)
+    /* Plain sendto on the BSDs/macOS: the connect+disconnect
+     * workaround below loses replies on FreeBSD. */
+    int64_t w = sendto((xp_sock_t)fd, data, (xp_sock_len_t)len, 0,
                        (const struct sockaddr*)&ss, sl);
     if (w < 0) return -xp_net_sys_fail();
     xp_errmsg_buf[0] = '\0';
