@@ -280,6 +280,8 @@ const char* xprt_fs_errmsg(void);
 int64_t xprt_fs_last_kind(void);
 int64_t xprt_fs_read(const char* path);
 int64_t xprt_fs_write(const char* path, const char* content);
+int64_t xprt_fs_write_len(const char* path, const char* content, int64_t len);
+int64_t xprt_fs_append_len(const char* path, const char* content, int64_t len);
 int64_t xprt_fs_append(const char* path, const char* content);
 int64_t xprt_fs_remove(const char* path);
 int64_t xprt_fs_mkdir(const char* path);
@@ -430,6 +432,20 @@ void    xprt_task_atomic_free(int64_t atomic_);
 int64_t xprt_task_mutex_new(void);
 int64_t xprt_task_with_lock(int64_t mutex, void* closure_box);
 void    xprt_task_mutex_free(int64_t mutex);
+// Result slot for typed Echo (task module): one byte string + one
+// double, generation-checked handle like the other task handles.
+// The extern str ABI is const char*, so the value crosses with an
+// explicit length both ways (NUL bytes survive); get_str returns
+// the slot's buffer (valid until free), get_len/get_byte are the
+// exact-bytes readback.
+int64_t xprt_task_slot_new(void);
+void    xprt_task_slot_set_str(int64_t slot, const char* v, int64_t len);
+const char* xprt_task_slot_get_str(int64_t slot);
+int64_t xprt_task_slot_get_len(int64_t slot);
+int64_t xprt_task_slot_get_byte(int64_t slot, int64_t i);
+void    xprt_task_slot_set_float(int64_t slot, double v);
+double  xprt_task_slot_get_float(int64_t slot);
+void    xprt_task_slot_free(int64_t slot);
 
 // ── GFX primitives (gfx stdlib module: SDL2 + OpenGL) ───────
 // SDL2 (window, 2D renderer, events) and OpenGL (basic 3D
@@ -461,6 +477,19 @@ void    xprt_gfx_gl_present(void);
 int64_t xprt_gfx_gl_read_pixel(int64_t x, int64_t y);
 void    xprt_gfx_delay(int64_t ms);
 int64_t xprt_gfx_ticks(void);
+// Images (uncompressed 24/32-bit BMP) and audio (PCM WAV) over
+// the same runtime-loaded SDL2. Handles are slot+generation ints;
+// 0 on failure (message in xprt_gfx_last_error()).
+int64_t xprt_gfx_image_load_bmp(const char* path);
+int64_t xprt_gfx_image_width(int64_t handle);
+int64_t xprt_gfx_image_height(int64_t handle);
+int64_t xprt_gfx_image_draw(int64_t handle, int64_t x, int64_t y);
+void    xprt_gfx_image_free(int64_t handle);
+int64_t xprt_gfx_audio_load_wav(const char* path);
+int64_t xprt_gfx_audio_play(int64_t handle);
+int64_t xprt_gfx_audio_playing(void);
+void    xprt_gfx_audio_stop(void);
+void    xprt_gfx_audio_free(int64_t handle);
 
 // ── Vulkan primitives (gfx module, runtime-loaded) ──────────
 // libvulkan/vulkan-1.dll loaded at runtime like SDL2/OpenSSL:

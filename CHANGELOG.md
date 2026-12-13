@@ -25,6 +25,39 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- WebSocket client and server in `net` (RFC 6455): `ws_connect` /
+  `wss_connect` and `ws_server_accept` / `wss_server_accept` over
+  the existing TCP/TLS transports (TLS is OpenSSL, the handshake
+  SHA-1 and masking randomness come from `crypt`; no hand-rolled
+  crypto). Text/binary messages, fragmentation reassembly,
+  ping/pong (ping is answered automatically), close handshake,
+  and protocol violations (unmasked client frames, masked server
+  frames, bad opcodes, fragmented/oversized control frames) as
+  `Err(invalid_input)`. Messages up to 64 MiB.
+- HTTP keep-alive and cookies in `net`: `http_connect` /
+  `https_connect` open a persistent `HttpConnection` whose
+  requests are framed by Content-Length/chunked encoding (never
+  EOF), with leftover bytes buffered for the next response and a
+  server close reported as `connection_closed` on reuse. A
+  `CookieJar` stores `Set-Cookie` headers and sends the matching
+  `Cookie` header (RFC 6265 domain/path/secure/expiry rules;
+  `cookie_parse`, `cookie_jar_store`, `cookie_header`, and the
+  server-side `http_set_cookie_header` / `http_respond_keep_alive`
+  are public).
+- Typed Echo results in `task`: `EchoStr`, `EchoFloat`, and
+  `EchoBool` beside the int `Echo`, with the same
+  spawn/cancellable/poll/wait/cancel/free contract. Str results
+  cross the thread boundary as exact bytes through a
+  generation-checked runtime result slot. Aggregate results are
+  not carried directly (return a handle/index or an encoded str).
+- Graphics text, images, and audio in `gfx`: `gfx_text` draws a
+  built-in 6x9 bitmap font (ASCII printable, integer scales; no
+  TrueType/Unicode shaping), `gfx_image_load_bmp` /
+  `gfx_image_draw` load and blit uncompressed 24/32-bit BMP
+  images, and `gfx_audio_load_wav` / `gfx_audio_play` play PCM
+  8/16-bit WAV through SDL's audio queue. All over the existing
+  runtime-loaded SDL2; PNG/JPEG/MP3/OGG decoders are not claimed.
+
 - Tri-modular signature/body split works as one definition: a
   signature-only pulse in `.xh` plus its body in `.xp0` merges
   instead of failing as a duplicate (`XP2010`). A signature that
@@ -41,6 +74,10 @@ of the release notes, not an afterthought.
   were also missing `>`, `<=`, and `>=`.
 
 ### Fixed
+
+- `io_write` / `io_append` / `io_write_bytes` no longer truncate
+  at the first NUL byte, and `io_read` / `io_read_bytes` return
+  the file's exact bytes: both directions are length-aware now.
 
 - The root `Dockerfile` is current with v0.1.2 again: the
   `XPHAGE_VERSION` defaults and header examples said 0.1.1, so a

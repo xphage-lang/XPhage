@@ -1,0 +1,96 @@
+~link "gfx"
+~link "io"
+~link "os"
+~link "string"
+
+extern "C" pulse xprt_byte_str(v: int) -> str
+
+pulse byte_str(v: int) -> str {
+    if v == 0 { return char_to_str(cast(0, char)) }
+    return xprt_byte_str(v)
+}
+pulse u32le(v: int) -> str {
+    return byte_str(v & 255) + byte_str((v >> 8) & 255) + byte_str((v >> 16) & 255) + byte_str((v >> 24) & 255)
+}
+pulse u16le(v: int) -> str {
+    return byte_str(v & 255) + byte_str((v >> 8) & 255)
+}
+
+// Writes a 2x2 24-bit BMP (red, green / blue, white) and a
+// 0.5s 8kHz 16-bit mono WAV, then exercises text/image/audio
+// headlessly. On a machine without SDL2 the honest absent path
+// prints instead; a present SDL2 must produce exact pixels.
+pulse main() {
+    atom hello = "Hello"
+    beam f"width {gfx_text_width(hello, 1)} {gfx_text_width(hello, 2)} height {gfx_text_height(2)}"
+    // BMP: bottom row first (blue, white), then (red, green); BGR + pad
+    shadow px = ""
+    px = px + byte_str(255) + byte_str(0) + byte_str(0)
+    px = px + byte_str(255) + byte_str(255) + byte_str(255)
+    px = px + byte_str(0) + byte_str(0)
+    px = px + byte_str(0) + byte_str(0) + byte_str(255)
+    px = px + byte_str(0) + byte_str(255) + byte_str(0)
+    px = px + byte_str(0) + byte_str(0)
+    atom bmp = "BM" + u32le(54 + px.len()) + u16le(0) + u16le(0) + u32le(54)
+        + u32le(40) + u32le(2) + u32le(2) + u16le(1) + u16le(24) + u32le(0)
+        + u32le(px.len()) + u32le(2835) + u32le(2835) + u32le(0) + u32le(0) + px
+    io_write_bytes("xp_gfx_test.bmp", bmp)
+    shadow pcm = ""
+    shadow i = 0
+    while i < 4000 {
+        pcm = pcm + byte_str(0) + byte_str(16)
+        i += 1
+    }
+    atom wav = "RIFF" + u32le(36 + pcm.len()) + "WAVE" + "fmt " + u32le(16)
+        + u16le(1) + u16le(1) + u32le(8000) + u32le(16000) + u16le(2) + u16le(16)
+        + "data" + u32le(pcm.len()) + pcm
+    io_write_bytes("xp_gfx_test.wav", wav)
+    os_env_set("SDL_VIDEODRIVER", "dummy")
+    os_env_set("SDL_AUDIODRIVER", "dummy")
+    if gfx_open("golden", 200, 120) {
+        gfx_clear(gfx_black)
+        atom drawn = gfx_text(10, 10, "Hi", gfx_white, 2)
+        gfx_present()
+        shadow found = 0
+        shadow y = 10
+        while y < 28 {
+            shadow x = 10
+            while x < 34 {
+                if gfx_read_pixel(x, y) == gfx_white { found += 1 }
+                x += 1
+            }
+            y += 1
+        }
+        atom img = gfx_image_load_bmp("xp_gfx_test.bmp")
+        gfx_clear(gfx_black)
+        atom drew = gfx_image_draw(img, 20, 30)
+        gfx_present()
+        atom ok = drawn == 26 && found > 10 && img > 0
+            && gfx_image_width(img) == 2 && gfx_image_height(img) == 2 && drew
+            && gfx_read_pixel(20, 30) == gfx_red
+            && gfx_read_pixel(21, 30) == gfx_color(0, 255, 0, 255)
+            && gfx_read_pixel(20, 31) == gfx_blue
+            && gfx_read_pixel(21, 31) == gfx_white
+        gfx_image_free(img)
+        atom bad = gfx_image_load_bmp("xp_gfx_test.wav")
+        beam f"bad_bmp {bad} [{gfx_last_error()}]"
+        gfx_close()
+        if ok { beam "media-ok" } else { beam "media-bad" }
+    } else {
+        beam "absent"
+    }
+    atom snd = gfx_audio_load_wav("xp_gfx_test.wav")
+    if snd > 0 {
+        atom played = gfx_audio_play(snd)
+        atom playing = gfx_audio_playing()
+        gfx_audio_stop()
+        beam f"audio {played} {playing} {gfx_audio_playing()}"
+        gfx_audio_free(snd)
+    } else {
+        beam f"audio absent [{gfx_last_error()}]"
+    }
+    atom bad2 = gfx_audio_load_wav("xp_gfx_test.bmp")
+    beam f"bad_wav {bad2} [{gfx_last_error()}]"
+    io_delete("xp_gfx_test.bmp")
+    io_delete("xp_gfx_test.wav")
+}

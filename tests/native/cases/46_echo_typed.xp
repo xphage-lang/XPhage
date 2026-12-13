@@ -1,0 +1,20 @@
+~link "task"
+pulse main() {
+    shadow a = echo_str_spawn(|| -> str { return "hello echo" })
+    beam echo_str_wait(a)
+    beam echo_str_wait(a)
+    echo_str_free(a)
+    shadow b = echo_float_spawn(|| -> float { return 2.5 * 4.0 - 0.25 })
+    beam echo_float_wait(b)
+    echo_float_free(b)
+    shadow c = echo_bool_spawn(|| -> bool { return 3 > 2 })
+    beam echo_bool_wait(c)
+    echo_bool_free(c)
+    shadow d = echo_str_spawn_cancellable(|token: int| -> str {
+        while echo_cancelled(token) == false { task_yield() }
+        return "cancelled"
+    })
+    beam echo_str_cancel(d)
+    beam echo_str_wait(d)
+    echo_str_free(d)
+}

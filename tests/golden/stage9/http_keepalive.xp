@@ -1,0 +1,73 @@
+~link "net"
+pulse main() {
+    probe http_server_listen("127.0.0.1", 0) {
+        diverge Result.Err(e) -> beam f"listen err {e.kind}"
+        diverge Result.Ok(srv) -> {
+            probe http_server_port(srv) {
+                diverge Result.Err(e) -> beam f"port err {e.kind}"
+                diverge Result.Ok(port) -> {
+                    atom serve_h = task_spawn(|| -> int {
+                        probe http_server_accept(srv) {
+                            diverge Result.Ok(ex) -> {
+                                shadow stream = ex.stream
+                                shadow req = ex.request
+                                shadow hdrs: Vec<str> = spawn Vec<str> { }
+                                hdrs.push("Content-Type: text/plain")
+                                hdrs.push("Set-Cookie: sid=xyz; Path=/")
+                                http_respond_keep_alive(stream, 200, hdrs, f"first {req.path}")
+                                probe http_read_request(stream) {
+                                    diverge Result.Ok(req2) -> {
+                                        shadow cookie = "none"
+                                        probe http_header(req2.headers, "cookie") {
+                                            diverge Option.Some(v) -> { cookie = v }
+                                            diverge Option.None -> { }
+                                        }
+                                        shadow h2: Vec<str> = spawn Vec<str> { }
+                                        // chunked second response, then close
+                                        tcp_send_all(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n6\r\nsecond\r\n0\r\n\r\n")
+                                        probe http_read_request(stream) {
+                                            diverge Result.Ok(req3) -> {
+                                                atom cookie_ok = cookie == "sid=xyz"
+                                                http_respond(stream, 200, h2, f"third {req3.path} cookie_ok={cookie_ok}")
+                                            }
+                                            diverge Result.Err(e) -> beam f"srv3 err {e.kind}"
+                                        }
+                                    }
+                                    diverge Result.Err(e) -> beam f"srv2 err {e.kind}"
+                                }
+                                tcp_close(stream)
+                            }
+                            diverge Result.Err(e) -> beam f"srv err {e.kind}"
+                        }
+                        return 0
+                    })
+                    probe http_connect("127.0.0.1", port) {
+                        diverge Result.Err(e) -> beam f"conn err {e.kind}"
+                        diverge Result.Ok(c) -> {
+                            shadow conn = c
+                            probe http_connection_get(conn, "/one", 1700000000) {
+                                diverge Result.Ok(r) -> beam f"r1 {r.status} [{r.body}] closed={conn.closed}"
+                                diverge Result.Err(e) -> beam f"r1 err {e.kind} {e.message}"
+                            }
+                            probe http_connection_get(conn, "/two", 1700000000) {
+                                diverge Result.Ok(r) -> beam f"r2 {r.status} [{r.body}] closed={conn.closed}"
+                                diverge Result.Err(e) -> beam f"r2 err {e.kind} {e.message}"
+                            }
+                            probe http_connection_get(conn, "/three", 1700000000) {
+                                diverge Result.Ok(r) -> beam f"r3 {r.status} [{r.body}] closed={conn.closed}"
+                                diverge Result.Err(e) -> beam f"r3 err {e.kind} {e.message}"
+                            }
+                            probe http_connection_get(conn, "/four", 1700000000) {
+                                diverge Result.Ok(r) -> beam f"r4 unexpected {r.status}"
+                                diverge Result.Err(e) -> beam f"r4 err {e.kind} {io_error_kind_name(e.kind)}"
+                            }
+                            http_connection_close(conn)
+                        }
+                    }
+                    task_join(serve_h)
+                    http_server_close(srv)
+                }
+            }
+        }
+    }
+}

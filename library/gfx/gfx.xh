@@ -265,3 +265,126 @@ pulse gfx_vk_compute_mul(handle: int, factor: int) -> bool {
     return xprt_vk_compute_mul(handle, factor) == 1
 }
 pulse gfx_vk_buffer_free(handle: int) { xprt_vk_buffer_free(handle) }
+
+// ============================================================ text
+//
+// Built-in 6x9 bitmap font (ASCII printable, rendered with the
+// rect primitive -- no SDL_ttf dependency, works headless).
+// Honest scope: one fixed bitmap face at integer scales, no
+// TrueType, no Unicode shaping; bytes outside 32..126 draw as
+// '?'. Glyph rows are hex bytes (6 bits used), 9 rows per glyph.
+
+pulse gfx_text_width(text: str, scale: int) -> int {
+    shadow sc = scale
+    if sc < 1 { sc = 1 }
+    if text.len() == 0 { return 0 }
+    return text.len() * 7 * sc - sc
+}
+
+pulse gfx_text_height(scale: int) -> int {
+    shadow sc = scale
+    if sc < 1 { sc = 1 }
+    return 9 * sc
+}
+
+pulse gfxx_font_hex() -> str {
+    return "0000000000000000000808080808000800001414000000000000000a0a3f143e14180000001e18180e021c000038283a08160a0600001c1010" +
+        "182e361e00000808000000000000000808080808080400000808040408080800001a0c0c1a0000000000000008083e08080000000000000000" +
+        "080808000000001c000000000000000000000800000204040808101000001c16123a12161c00001c0c0c0c0c0c1e00001c16060408101e0000" +
+        "1c16060c06061c0000040c0c14143e0400001c10101c06061c00000c10103c12121c00001e04040408080800001c16121c12121c00001c1616" +
+        "1e02061c00000000080000000800000000080000000808080000061818060000000000003e003e0000000000300e0e300000001c0604080800" +
+        "080000001c122e2a2e100e00080c1414163e2200001c12121c12121c00000e10101010100e00001c16121212161c00001e10101e10101e0000" +
+        "1e10101e10101000000e10303632120c00001212121e12121200001e08080808081e00000c04040404043c0000121418181416120000101010" +
+        "1010101e00003236362e2a2222000012121a1a16161600001c16323232161c00001c12121c10101000001c16323232161c04001c16161c1412" +
+        "1200001c10101c02021c00003e08080808080800001212121212121c000022121214140c08000022222a2e161616000012140c0c1c16220000" +
+        "22161c0808080800001e02040808101e00000808080808080c00001010080804040200000808080808081800000c1200000000000000000000" +
+        "00000000003f08000000000000000000001c021e161e000010101c1212121c000000000e1010100e000002021e1632161e000000001c123e10" +
+        "1e000008081e08080808000000001e1632161e061c10101c1212121200000000180808081e000000001c0404040408181010161c1c14120000" +
+        "0808080808080e000000003e2a2a2a2a000000001c12121212000000001c1212121c000000001c1212121c101000001e1612161e020200001e" +
+        "18181818000000001c101c061c000000083e0808080e00000000121212161e000000001212140c0c00000000222a2e161400000000120c081c" +
+        "12000000001212140c08081800001e0408001e00000808180808080600000808080808080808000808060808081800000000001a0600000000"
+}
+
+pulse gfxx_hex_val(b: u8) -> int {
+    if b >= 48u8 && b <= 57u8 { return cast(b, int) - 48 }
+    if b >= 97u8 && b <= 102u8 { return cast(b, int) - 87 }
+    return 0
+}
+
+// Draws text with its top-left at (x, y). Returns the width drawn.
+pulse gfx_text(x: int, y: int, text: str, color: int, scale: int) -> int {
+    shadow sc = scale
+    if sc < 1 { sc = 1 }
+    atom font = gfxx_font_hex()
+    shadow i = 0
+    while i < text.len() {
+        shadow code = cast(text.byte_at(i), int)
+        if code < 32 || code > 126 { code = 63 }
+        atom base = (code - 32) * 18
+        shadow row = 0
+        while row < 9 {
+            atom hi = gfxx_hex_val(font.byte_at(base + row * 2))
+            atom lo = gfxx_hex_val(font.byte_at(base + row * 2 + 1))
+            atom bits = hi * 16 + lo
+            shadow col = 0
+            while col < 6 {
+                if (bits >> (5 - col)) & 1 == 1 {
+                    xprt_gfx_rect(x + (i * 7 + col) * sc, y + row * sc, sc, sc, color)
+                }
+                col += 1
+            }
+            row += 1
+        }
+        i += 1
+    }
+    return gfx_text_width(text, sc)
+}
+
+// ============================================================ images + audio
+//
+// Images: uncompressed 24/32-bit BMP (bounds-checked parser in
+// xprt; PNG/JPEG would need a decoder library and are not
+// claimed). Audio: PCM 8/16-bit mono/stereo WAV queued to an
+// SDL audio device (no MP3/OGG, no mixer). Handles are ints;
+// 0 means failure with gfx_last_error() naming it. Image load
+// needs an open window (the texture lives on its renderer);
+// audio does not.
+
+extern "C" {
+    pulse xprt_gfx_image_load_bmp(path: str) -> int
+    pulse xprt_gfx_image_width(handle: int) -> int
+    pulse xprt_gfx_image_height(handle: int) -> int
+    pulse xprt_gfx_image_draw(handle: int, x: int, y: int) -> int
+    pulse xprt_gfx_image_free(handle: int) -> void
+    pulse xprt_gfx_audio_load_wav(path: str) -> int
+    pulse xprt_gfx_audio_play(handle: int) -> int
+    pulse xprt_gfx_audio_playing() -> int
+    pulse xprt_gfx_audio_stop() -> void
+    pulse xprt_gfx_audio_free(handle: int) -> void
+}
+
+// Loads a BMP image; 0 + gfx_last_error() on failure.
+pulse gfx_image_load_bmp(path: str) -> int {
+    return xprt_gfx_image_load_bmp(path)
+}
+pulse gfx_image_width(handle: int) -> int { return xprt_gfx_image_width(handle) }
+pulse gfx_image_height(handle: int) -> int { return xprt_gfx_image_height(handle) }
+// Blits the image with its top-left at (x, y).
+pulse gfx_image_draw(handle: int, x: int, y: int) -> bool {
+    return xprt_gfx_image_draw(handle, x, y) == 1
+}
+pulse gfx_image_free(handle: int) { xprt_gfx_image_free(handle) }
+
+// Loads a PCM WAV sound; 0 + gfx_last_error() on failure.
+pulse gfx_audio_load_wav(path: str) -> int {
+    return xprt_gfx_audio_load_wav(path)
+}
+// Queues the sound on the audio device and starts playback.
+// Sounds of one format queue back-to-back; a different format
+// reopens the device (queued audio is dropped).
+pulse gfx_audio_play(handle: int) -> bool {
+    return xprt_gfx_audio_play(handle) == 1
+}
+pulse gfx_audio_playing() -> bool { return xprt_gfx_audio_playing() == 1 }
+pulse gfx_audio_stop() { xprt_gfx_audio_stop() }
+pulse gfx_audio_free(handle: int) { xprt_gfx_audio_free(handle) }

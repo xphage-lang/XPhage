@@ -1,0 +1,95 @@
+~link "net"
+pulse main() {
+    probe http_server_listen("127.0.0.1", 0) {
+        diverge Result.Err(e) -> beam f"listen err {e.kind}"
+        diverge Result.Ok(srv) -> {
+            probe http_server_port(srv) {
+                diverge Result.Err(e) -> beam f"port err {e.kind}"
+                diverge Result.Ok(port) -> {
+                    atom serve_h = task_spawn(|| -> int {
+                        shadow close_len = -1
+                        probe ws_server_accept(srv) {
+                            diverge Result.Ok(ex) -> {
+                                beam f"srv path {ex.path}"
+                                shadow conn = ex.conn
+                                shadow done = false
+                                while !done {
+                                    probe ws_recv(conn) {
+                                        diverge Result.Ok(m) -> {
+                                            if m.opcode == 8 {
+                                                close_len = m.data.len()
+                                                done = true
+                                            } elif m.opcode == 10 {
+                                                beam f"srv pong [{m.data}]"
+                                            } else {
+                                                ws_send_text(conn, f"echo:{m.data.len()}")
+                                                if m.data.len() < 100 {
+                                                    ws_send_binary(conn, m.data)
+                                                }
+                                            }
+                                        }
+                                        diverge Result.Err(e) -> {
+                                            beam f"srv recv err {e.kind}"
+                                            done = true
+                                        }
+                                    }
+                                }
+                            }
+                            diverge Result.Err(e) -> beam f"srv accept err {e.kind} {e.message}"
+                        }
+                        return close_len
+                    })
+                    probe ws_connect("127.0.0.1", port, "/chat") {
+                        diverge Result.Err(e) -> beam f"ws err {e.kind} {e.message}"
+                        diverge Result.Ok(c) -> {
+                            shadow conn = c
+                            ws_send_text(conn, "hello")
+                            probe ws_recv(conn) {
+                                diverge Result.Ok(m) -> beam f"c1 op{m.opcode} [{m.data}]"
+                                diverge Result.Err(e) -> beam f"c1 err {e.kind} {e.message}"
+                            }
+                            probe ws_recv(conn) {
+                                diverge Result.Ok(m) -> beam f"c2 op{m.opcode} [{m.data}]"
+                                diverge Result.Err(e) -> beam f"c2 err {e.kind}"
+                            }
+                            // binary with NULs, 200 bytes (126 length), 70000 bytes (127 length)
+                            shadow bin = ""
+                            shadow i = 0
+                            while i < 200 {
+                                bin = bin + char_to_str(cast(i % 128, char))
+                                i += 1
+                            }
+                            ws_send_binary(conn, bin)
+                            probe ws_recv(conn) {
+                                diverge Result.Ok(m) -> beam f"c3 op{m.opcode} [{m.data}]"
+                                diverge Result.Err(e) -> beam f"c3 err {e.kind}"
+                            }
+                            shadow big = ""
+                            shadow j = 0
+                            while j < 7000 {
+                                big = big + "0123456789"
+                                j += 1
+                            }
+                            ws_send_text(conn, big)
+                            probe ws_recv(conn) {
+                                diverge Result.Ok(m) -> beam f"c4 op{m.opcode} [{m.data}]"
+                                diverge Result.Err(e) -> beam f"c4 err {e.kind} {e.message}"
+                            }
+                            ws_ping(conn, "pingdata")
+                            // server auto-pongs; our recv surfaces pong op10
+                            // (server also sees nothing; ping handled in ws_recv)
+                            probe ws_recv(conn) {
+                                diverge Result.Ok(m) -> beam f"c5 op{m.opcode} [{m.data}]"
+                                diverge Result.Err(e) -> beam f"c5 err {e.kind}"
+                            }
+                            ws_close(conn, 1000, "bye")
+                        }
+                    }
+                    atom close_len = task_join(serve_h)
+                    beam f"srv close len {close_len}"
+                    http_server_close(srv)
+                }
+            }
+        }
+    }
+}

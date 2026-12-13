@@ -1,0 +1,21 @@
+~link "net"
+pulse main() {
+    shadow jar = cookie_jar_new()
+    atom now = 1700000000
+    atom seen = cookie_jar_store(jar, "Set-Cookie: sid=abc; Path=/; HttpOnly\r\nSet-Cookie: theme=dark; Path=/app; Max-Age=3600\r\nX-Other: 1", "example.test", "/app/page", now)
+    beam f"seen {seen} len {cookie_jar_len(jar)}"
+    beam cookie_header(jar, "example.test", "/app/page", false, now)
+    beam cookie_header(jar, "example.test", "/other", false, now)
+    beam cookie_header(jar, "sub.example.test", "/app/x", false, now)
+    cookie_jar_store(jar, "Set-Cookie: sid=gone; Path=/; Max-Age=0", "example.test", "/", now)
+    beam f"after delete len {cookie_jar_len(jar)}"
+    beam cookie_header(jar, "example.test", "/app/page", false, now + 7200)
+    probe cookie_parse("id=42; Domain=.Example.Test; Secure; SameSite=Lax; Expires=Wed, 21 Oct 2015 07:28:00 GMT", now) {
+        diverge Option.Some(c) -> beam f"{c.name}={c.value} d={c.domain} secure={c.secure} ss={c.same_site} exp={c.expires}"
+        diverge Option.None -> beam "parse none"
+    }
+    shadow c2 = spawn Cookie { name: "n", value: "v", path: "/", domain: "", expires: now + 60, secure: true, http_only: true, same_site: "Strict" }
+    atom hdr = http_set_cookie_header(c2, now)
+    beam f"hdr len {hdr.len()} prefix {hdr.slice(0, 12)}"
+    beam ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+}

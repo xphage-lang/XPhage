@@ -2303,10 +2303,9 @@ int64_t xprt_fs_read(const char* path) {
 }
 
 /* Returns bytes written (>= 0) on success, or -kind on failure. */
-static int64_t xp_fs_write_mode(const char* path, const char* content, const char* mode) {
+static int64_t xp_fs_write_mode_len(const char* path, const char* content, size_t n, const char* mode) {
     FILE* f = fopen(path, mode);
     if (!f) return -xp_fail();
-    size_t n = strlen(content);
     size_t w = n ? fwrite(content, 1, n, f) : 0;
     int bad = (w != n);
     if (fclose(f) != 0) bad = 1;
@@ -2315,10 +2314,16 @@ static int64_t xp_fs_write_mode(const char* path, const char* content, const cha
     return (int64_t)n;
 }
 int64_t xprt_fs_write(const char* path, const char* content) {
-    return xp_fs_write_mode(path, content, "wb");
+    return xp_fs_write_mode_len(path, content, content ? strlen(content) : 0, "wb");
+}
+int64_t xprt_fs_write_len(const char* path, const char* content, int64_t len) {
+    return xp_fs_write_mode_len(path, content, len > 0 ? (size_t)len : 0, "wb");
 }
 int64_t xprt_fs_append(const char* path, const char* content) {
-    return xp_fs_write_mode(path, content, "ab");
+    return xp_fs_write_mode_len(path, content, content ? strlen(content) : 0, "ab");
+}
+int64_t xprt_fs_append_len(const char* path, const char* content, int64_t len) {
+    return xp_fs_write_mode_len(path, content, len > 0 ? (size_t)len : 0, "ab");
 }
 
 int64_t xprt_fs_remove(const char* path) {
@@ -4912,6 +4917,97 @@ void xprt_task_mutex_free(int64_t handle) {
     xp_atomic_swap(&m->dead, 1); /* object leaked: see table comment */
 }
 
+/* ── result slot (typed Echo: one byte string + one double) ── */
+typedef struct {
+    char* str;      /* owned copy, NUL-terminated, len bytes */
+    int64_t len;
+    double num;
+    int64_t dead;
+} XpTaskSlot;
+XP_TASK_TABLE(XpTaskSlot);
+
+static XpTaskSlot* xp_task_slot_of(int64_t handle, const char* what) {
+    xp_mutex_lock(&xp_task_table_mutex);
+    XpTaskSlot* sl = XP_TASK_TABLE_GET(XpTaskSlot, handle);
+    xp_mutex_unlock(&xp_task_table_mutex);
+    if (!sl || xp_atomic_load(&sl->dead)) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "%s: unknown or freed result slot handle", what);
+        xp_task_panic(msg);
+    }
+    return sl;
+}
+
+int64_t xprt_task_slot_new(void) {
+    XpTaskSlot* sl = (XpTaskSlot*)calloc(1, sizeof(XpTaskSlot));
+    if (!sl) xp_task_panic("task_slot: out of memory");
+    xp_mutex_lock(&xp_task_table_mutex);
+    int64_t handle;
+    XP_TASK_TABLE_PUT(XpTaskSlot, sl);
+    xp_mutex_unlock(&xp_task_table_mutex);
+    return handle;
+}
+void xprt_task_slot_set_str(int64_t handle, const char* v, int64_t len) {
+    XpTaskSlot* sl = xp_task_slot_of(handle, "task_slot_set_str");
+    if (len < 0) len = 0;
+    char* copy = (char*)malloc((size_t)len + 1);
+    if (!copy) xp_task_panic("task_slot_set_str: out of memory");
+    if (len > 0 && v) memcpy(copy, v, (size_t)len);
+    copy[len] = '\0';
+    xp_mutex_lock(&xp_task_table_mutex);
+    char* old = sl->str;
+    sl->str = copy;
+    sl->len = len;
+    xp_mutex_unlock(&xp_task_table_mutex);
+    free(old);
+}
+const char* xprt_task_slot_get_str(int64_t handle) {
+    XpTaskSlot* sl = xp_task_slot_of(handle, "task_slot_get_str");
+    xp_mutex_lock(&xp_task_table_mutex);
+    const char* v = sl->str ? sl->str : "";
+    xp_mutex_unlock(&xp_task_table_mutex);
+    return v;
+}
+int64_t xprt_task_slot_get_len(int64_t handle) {
+    XpTaskSlot* sl = xp_task_slot_of(handle, "task_slot_get_len");
+    xp_mutex_lock(&xp_task_table_mutex);
+    int64_t n = sl->len;
+    xp_mutex_unlock(&xp_task_table_mutex);
+    return n;
+}
+int64_t xprt_task_slot_get_byte(int64_t handle, int64_t i) {
+    XpTaskSlot* sl = xp_task_slot_of(handle, "task_slot_get_byte");
+    xp_mutex_lock(&xp_task_table_mutex);
+    int64_t b = (sl->str && i >= 0 && i < sl->len)
+        ? (uint8_t)sl->str[i] : 0;
+    xp_mutex_unlock(&xp_task_table_mutex);
+    return b;
+}
+void xprt_task_slot_set_float(int64_t handle, double v) {
+    XpTaskSlot* sl = xp_task_slot_of(handle, "task_slot_set_float");
+    xp_mutex_lock(&xp_task_table_mutex);
+    sl->num = v;
+    xp_mutex_unlock(&xp_task_table_mutex);
+}
+double xprt_task_slot_get_float(int64_t handle) {
+    XpTaskSlot* sl = xp_task_slot_of(handle, "task_slot_get_float");
+    xp_mutex_lock(&xp_task_table_mutex);
+    double v = sl->num;
+    xp_mutex_unlock(&xp_task_table_mutex);
+    return v;
+}
+void xprt_task_slot_free(int64_t handle) {
+    XpTaskSlot* sl = xp_task_slot_of(handle, "task_slot_free");
+    xp_mutex_lock(&xp_task_table_mutex);
+    XP_TASK_TABLE_DEL(XpTaskSlot, handle);
+    char* old = sl->str;
+    sl->str = NULL;
+    sl->len = 0;
+    xp_mutex_unlock(&xp_task_table_mutex);
+    xp_atomic_swap(&sl->dead, 1); /* object leaked: see table comment */
+    free(old);
+}
+
 // ─────────────────────────────────────────────────────────────
 // GFX primitives (gfx stdlib module): SDL2 window + 2D renderer
 // + events, OpenGL basic triangles, BOTH loaded at runtime
@@ -4941,9 +5037,23 @@ static struct {
     void (*Delay)(uint32_t);
     uint32_t (*GetTicks)(void);
     const char* (*GetError)(void);
+    void (*ClearError)(void);
     void* (*GL_CreateContext)(void*);
     void (*GL_SwapWindow)(void*);
     int (*GL_SetAttribute)(int, int);
+    /* Optional (image/audio): loaded when present, not required
+       for the window/drawing surface. */
+    int (*InitSubSystem)(uint32_t);
+    void* (*CreateTexture)(void*, uint32_t, int, int, int);
+    void (*DestroyTexture)(void*);
+    int (*UpdateTexture)(void*, const XpSdlRect*, const void*, int);
+    int (*RenderCopy)(void*, void*, const XpSdlRect*, const XpSdlRect*);
+    uint32_t (*OpenAudioDevice)(const char*, int, const void*, void*, int);
+    void (*CloseAudioDevice)(uint32_t);
+    int (*QueueAudio)(uint32_t, const void*, uint32_t);
+    uint32_t (*GetQueuedAudioSize)(uint32_t);
+    void (*PauseAudioDevice)(uint32_t, int);
+    void (*ClearQueuedAudio)(uint32_t);
 } xp_sdl;
 static struct {
     int tried, loaded;
@@ -4965,6 +5075,16 @@ static int xp_gfx_gl_mode = 0;
 static int xp_gfx_quit = 0;
 static uint8_t xp_gfx_keys[512];
 static int64_t xp_gfx_w = 0, xp_gfx_h = 0;
+
+#define XP_GFX_MAX_IMAGES 64
+#define XP_GFX_MAX_AUDIO 64
+static struct { void* tex; int w, h; int gen; } xp_gfx_images[XP_GFX_MAX_IMAGES];
+static struct {
+    uint8_t* pcm; uint32_t bytes;
+    int freq, channels, bits, gen;
+} xp_gfx_audio[XP_GFX_MAX_AUDIO];
+static uint32_t xp_gfx_audio_dev = 0;
+static int xp_gfx_audio_freq = 0, xp_gfx_audio_ch = 0, xp_gfx_audio_bits = 0;
 
 static int64_t xp_gfx_fail(const char* msg) {
     const char* sdl_err = (xp_sdl.loaded && xp_sdl.GetError) ? xp_sdl.GetError() : "";
@@ -5011,8 +5131,22 @@ static int xp_sdl_load_locked(void) {
     XP_SDL_SYM(RenderDrawPoint); XP_SDL_SYM(RenderReadPixels);
     XP_SDL_SYM(PollEvent); XP_SDL_SYM(GetMouseState);
     XP_SDL_SYM(Delay); XP_SDL_SYM(GetTicks); XP_SDL_SYM(GetError);
+    xp_sdl.ClearError = (void*)xp_dl_sym(lib, "SDL_ClearError");
     XP_SDL_SYM(GL_CreateContext); XP_SDL_SYM(GL_SwapWindow);
     XP_SDL_SYM(GL_SetAttribute);
+    /* Optional image/audio symbols: absence disables only those
+       calls (named error), never the whole gfx surface. */
+    xp_sdl.InitSubSystem = (void*)xp_dl_sym(lib, "SDL_InitSubSystem");
+    xp_sdl.CreateTexture = (void*)xp_dl_sym(lib, "SDL_CreateTexture");
+    xp_sdl.DestroyTexture = (void*)xp_dl_sym(lib, "SDL_DestroyTexture");
+    xp_sdl.UpdateTexture = (void*)xp_dl_sym(lib, "SDL_UpdateTexture");
+    xp_sdl.RenderCopy = (void*)xp_dl_sym(lib, "SDL_RenderCopy");
+    xp_sdl.OpenAudioDevice = (void*)xp_dl_sym(lib, "SDL_OpenAudioDevice");
+    xp_sdl.CloseAudioDevice = (void*)xp_dl_sym(lib, "SDL_CloseAudioDevice");
+    xp_sdl.QueueAudio = (void*)xp_dl_sym(lib, "SDL_QueueAudio");
+    xp_sdl.GetQueuedAudioSize = (void*)xp_dl_sym(lib, "SDL_GetQueuedAudioSize");
+    xp_sdl.PauseAudioDevice = (void*)xp_dl_sym(lib, "SDL_PauseAudioDevice");
+    xp_sdl.ClearQueuedAudio = (void*)xp_dl_sym(lib, "SDL_ClearQueuedAudio");
     if (!ok) {
         snprintf(xp_gfx_err, sizeof xp_gfx_err,
                  "SDL2 library found but missing required symbols (need SDL 2.x)");
@@ -5117,6 +5251,17 @@ int64_t xprt_gfx_open(const char* title, int64_t w, int64_t h, int64_t gl) {
 
 void xprt_gfx_close(void) {
     if (!xp_sdl.loaded) return;
+    for (int i = 0; i < XP_GFX_MAX_IMAGES; i++) {
+        if (xp_gfx_images[i].tex) {
+            if (xp_sdl.DestroyTexture) xp_sdl.DestroyTexture(xp_gfx_images[i].tex);
+            xp_gfx_images[i].tex = NULL;
+            xp_gfx_images[i].gen++;
+        }
+    }
+    if (xp_gfx_audio_dev) {
+        if (xp_sdl.CloseAudioDevice) xp_sdl.CloseAudioDevice(xp_gfx_audio_dev);
+        xp_gfx_audio_dev = 0;
+    }
     if (xp_gfx_renderer) { xp_sdl.DestroyRenderer(xp_gfx_renderer); xp_gfx_renderer = NULL; }
     if (xp_gfx_window) { xp_sdl.DestroyWindow(xp_gfx_window); xp_gfx_window = NULL; }
     xp_gfx_glctx = NULL;
@@ -5243,6 +5388,262 @@ void xprt_gfx_delay(int64_t ms) {
 int64_t xprt_gfx_ticks(void) {
     if (!xp_sdl_load()) return 0;
     return (int64_t)xp_sdl.GetTicks();
+}
+
+/* ── images (BMP) + audio (WAV) ───────────────────────────────
+   Bounded, bounds-checked parsers for the two uncompressed
+   formats that need no decoder library: 24/32-bit BMP images
+   and PCM WAV audio. Anything else is a named failure, never a
+   guess. Handles are slot+generation ints like the task tables. */
+
+static uint16_t xp_rd16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static uint32_t xp_rd32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint8_t* xp_read_file(const char* path, size_t* out_len) {
+    FILE* f = fopen(path ? path : "", "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n < 0 || n > 256 * 1024 * 1024) { fclose(f); return NULL; }
+    uint8_t* buf = (uint8_t*)malloc((size_t)n + 1);
+    if (!buf) { fclose(f); return NULL; }
+    if (n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf); fclose(f); return NULL;
+    }
+    fclose(f);
+    *out_len = (size_t)n;
+    return buf;
+}
+
+int64_t xprt_gfx_image_load_bmp(const char* path) {
+    if (xp_sdl.loaded && xp_sdl.ClearError) xp_sdl.ClearError();
+    if (!xp_gfx_renderer)
+        return xp_gfx_fail("gfx_image_load_bmp: open a window first (gfx_open)");
+    if (!xp_sdl.CreateTexture || !xp_sdl.UpdateTexture)
+        return xp_gfx_fail("gfx_image_load_bmp: SDL2 texture symbols unavailable");
+    size_t n = 0;
+    uint8_t* buf = xp_read_file(path, &n);
+    if (!buf) return xp_gfx_fail("gfx_image_load_bmp: cannot read file");
+    int64_t result = 0;
+    uint8_t* rgba = NULL;
+    do {
+        if (n < 54 || buf[0] != 'B' || buf[1] != 'M') {
+            result = xp_gfx_fail("gfx_image_load_bmp: not a BMP file"); break;
+        }
+        uint32_t data_off = xp_rd32(buf + 10);
+        uint32_t dib = xp_rd32(buf + 14);
+        if (dib < 40) { result = xp_gfx_fail("gfx_image_load_bmp: unsupported BMP header"); break; }
+        int32_t w = (int32_t)xp_rd32(buf + 18);
+        int32_t h = (int32_t)xp_rd32(buf + 22);
+        uint16_t planes = xp_rd16(buf + 26);
+        uint16_t bpp = xp_rd16(buf + 28);
+        uint32_t compression = xp_rd32(buf + 30);
+        int top_down = h < 0;
+        if (h < 0) h = -h;
+        if (planes != 1 || (bpp != 24 && bpp != 32) || compression != 0) {
+            result = xp_gfx_fail("gfx_image_load_bmp: only uncompressed 24/32-bit BMP is supported");
+            break;
+        }
+        if (w < 1 || h < 1 || w > 16384 || h > 16384) {
+            result = xp_gfx_fail("gfx_image_load_bmp: bad image dimensions"); break;
+        }
+        size_t stride = (((size_t)w * bpp + 31) / 32) * 4;
+        if ((size_t)data_off + stride * (size_t)h > n) {
+            result = xp_gfx_fail("gfx_image_load_bmp: truncated pixel data"); break;
+        }
+        rgba = (uint8_t*)malloc((size_t)w * (size_t)h * 4);
+        if (!rgba) { result = xp_gfx_fail("gfx_image_load_bmp: out of memory"); break; }
+        for (int32_t y = 0; y < h; y++) {
+            int32_t src_y = top_down ? y : (h - 1 - y);
+            const uint8_t* row = buf + data_off + (size_t)src_y * stride;
+            uint8_t* dst = rgba + (size_t)y * (size_t)w * 4;
+            for (int32_t x = 0; x < w; x++) {
+                const uint8_t* px = row + (size_t)x * (bpp / 8);
+                dst[x * 4 + 0] = px[2]; /* R */
+                dst[x * 4 + 1] = px[1]; /* G */
+                dst[x * 4 + 2] = px[0]; /* B */
+                dst[x * 4 + 3] = bpp == 32 ? px[3] : 255;
+            }
+        }
+        int slot = -1;
+        for (int i = 0; i < XP_GFX_MAX_IMAGES; i++)
+            if (!xp_gfx_images[i].tex) { slot = i; break; }
+        if (slot < 0) { result = xp_gfx_fail("gfx_image_load_bmp: too many images"); break; }
+        /* SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC */
+        void* tex = xp_sdl.CreateTexture(xp_gfx_renderer, 0x16762004u, 0, w, h);
+        if (!tex) { result = xp_gfx_fail("gfx_image_load_bmp: SDL_CreateTexture failed"); break; }
+        if (xp_sdl.UpdateTexture(tex, NULL, rgba, w * 4) != 0) {
+            if (xp_sdl.DestroyTexture) xp_sdl.DestroyTexture(tex);
+            result = xp_gfx_fail("gfx_image_load_bmp: SDL_UpdateTexture failed");
+            break;
+        }
+        if (xp_gfx_images[slot].gen == 0) xp_gfx_images[slot].gen = 1;
+        xp_gfx_images[slot].tex = tex;
+        xp_gfx_images[slot].w = w;
+        xp_gfx_images[slot].h = h;
+        result = ((int64_t)xp_gfx_images[slot].gen << 32) | (slot + 1);
+        xp_gfx_err[0] = '\0';
+    } while (0);
+    free(rgba);
+    free(buf);
+    return result;
+}
+static int xp_gfx_image_slot(int64_t handle) {
+    int64_t idx = (handle & 0xffffffffLL) - 1;
+    if (idx < 0 || idx >= XP_GFX_MAX_IMAGES) return -1;
+    if (!xp_gfx_images[idx].tex) return -1;
+    if (xp_gfx_images[idx].gen != (handle >> 32)) return -1;
+    return (int)idx;
+}
+int64_t xprt_gfx_image_width(int64_t handle) {
+    int s = xp_gfx_image_slot(handle);
+    return s < 0 ? 0 : xp_gfx_images[s].w;
+}
+int64_t xprt_gfx_image_height(int64_t handle) {
+    int s = xp_gfx_image_slot(handle);
+    return s < 0 ? 0 : xp_gfx_images[s].h;
+}
+int64_t xprt_gfx_image_draw(int64_t handle, int64_t x, int64_t y) {
+    int s = xp_gfx_image_slot(handle);
+    if (s < 0) return xp_gfx_fail("gfx_image_draw: unknown or freed image handle");
+    if (!xp_gfx_renderer || !xp_sdl.RenderCopy)
+        return xp_gfx_fail("gfx_image_draw: no renderer");
+    XpSdlRect dst = { (int32_t)x, (int32_t)y,
+                      xp_gfx_images[s].w, xp_gfx_images[s].h };
+    if (xp_sdl.RenderCopy(xp_gfx_renderer, xp_gfx_images[s].tex, NULL, &dst) != 0)
+        return xp_gfx_fail("gfx_image_draw: SDL_RenderCopy failed");
+    return 1;
+}
+void xprt_gfx_image_free(int64_t handle) {
+    int s = xp_gfx_image_slot(handle);
+    if (s < 0) return;
+    if (xp_sdl.DestroyTexture) xp_sdl.DestroyTexture(xp_gfx_images[s].tex);
+    xp_gfx_images[s].tex = NULL;
+    xp_gfx_images[s].gen++;
+}
+
+int64_t xprt_gfx_audio_load_wav(const char* path) {
+    if (xp_sdl.loaded && xp_sdl.ClearError) xp_sdl.ClearError();
+    if (!xp_sdl_load()) return 0;
+    size_t n = 0;
+    uint8_t* buf = xp_read_file(path, &n);
+    if (!buf) return xp_gfx_fail("gfx_audio_load_wav: cannot read file");
+    int64_t result = 0;
+    do {
+        if (n < 44 || memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) {
+            result = xp_gfx_fail("gfx_audio_load_wav: not a WAV file"); break;
+        }
+        int fmt = -1, channels = 0, freq = 0, bits = 0;
+        const uint8_t* data = NULL;
+        uint32_t data_bytes = 0;
+        size_t pos = 12;
+        while (pos + 8 <= n) {
+            uint32_t chunk = xp_rd32(buf + pos + 4);
+            if (pos + 8 + chunk > n) break;
+            if (memcmp(buf + pos, "fmt ", 4) == 0 && chunk >= 16) {
+                fmt = xp_rd16(buf + pos + 8);
+                channels = xp_rd16(buf + pos + 10);
+                freq = (int)xp_rd32(buf + pos + 12);
+                bits = xp_rd16(buf + pos + 22);
+            } else if (memcmp(buf + pos, "data", 4) == 0) {
+                data = buf + pos + 8;
+                data_bytes = chunk;
+            }
+            pos += 8 + chunk + (chunk & 1);
+        }
+        if (fmt != 1 || (bits != 8 && bits != 16) ||
+            channels < 1 || channels > 2 || freq < 4000 || freq > 192000 ||
+            !data || data_bytes == 0) {
+            result = xp_gfx_fail("gfx_audio_load_wav: only PCM 8/16-bit mono/stereo WAV is supported");
+            break;
+        }
+        int slot = -1;
+        for (int i = 0; i < XP_GFX_MAX_AUDIO; i++)
+            if (!xp_gfx_audio[i].pcm) { slot = i; break; }
+        if (slot < 0) { result = xp_gfx_fail("gfx_audio_load_wav: too many sounds"); break; }
+        uint8_t* pcm = (uint8_t*)malloc(data_bytes);
+        if (!pcm) { result = xp_gfx_fail("gfx_audio_load_wav: out of memory"); break; }
+        memcpy(pcm, data, data_bytes);
+        if (xp_gfx_audio[slot].gen == 0) xp_gfx_audio[slot].gen = 1;
+        xp_gfx_audio[slot].pcm = pcm;
+        xp_gfx_audio[slot].bytes = data_bytes;
+        xp_gfx_audio[slot].freq = freq;
+        xp_gfx_audio[slot].channels = channels;
+        xp_gfx_audio[slot].bits = bits;
+        result = ((int64_t)xp_gfx_audio[slot].gen << 32) | (slot + 1);
+        xp_gfx_err[0] = '\0';
+    } while (0);
+    free(buf);
+    return result;
+}
+static int xp_gfx_audio_slot(int64_t handle) {
+    int64_t idx = (handle & 0xffffffffLL) - 1;
+    if (idx < 0 || idx >= XP_GFX_MAX_AUDIO) return -1;
+    if (!xp_gfx_audio[idx].pcm) return -1;
+    if (xp_gfx_audio[idx].gen != (handle >> 32)) return -1;
+    return (int)idx;
+}
+int64_t xprt_gfx_audio_play(int64_t handle) {
+    if (xp_sdl.loaded && xp_sdl.ClearError) xp_sdl.ClearError();
+    int s = xp_gfx_audio_slot(handle);
+    if (s < 0) return xp_gfx_fail("gfx_audio_play: unknown or freed audio handle");
+    if (!xp_sdl.OpenAudioDevice || !xp_sdl.QueueAudio)
+        return xp_gfx_fail("gfx_audio_play: SDL2 audio symbols unavailable");
+    if (xp_gfx_audio_dev &&
+        (xp_gfx_audio_freq != xp_gfx_audio[s].freq ||
+         xp_gfx_audio_ch != xp_gfx_audio[s].channels ||
+         xp_gfx_audio_bits != xp_gfx_audio[s].bits)) {
+        if (xp_sdl.CloseAudioDevice) xp_sdl.CloseAudioDevice(xp_gfx_audio_dev);
+        xp_gfx_audio_dev = 0;
+    }
+    if (!xp_gfx_audio_dev) {
+        if (xp_sdl.InitSubSystem) xp_sdl.InitSubSystem(0x10 /* SDL_INIT_AUDIO */);
+        else xp_sdl.Init(0x10);
+        /* SDL_AudioSpec: freq, format, channels, silence, samples,
+           padding, size, callback, userdata (32 bytes). */
+        uint8_t spec[32];
+        memset(spec, 0, sizeof spec);
+        int32_t freq = xp_gfx_audio[s].freq;
+        uint16_t format = xp_gfx_audio[s].bits == 16 ? 0x8010 /* AUDIO_S16LSB */
+                                                     : 0x0008 /* AUDIO_U8 */;
+        uint16_t samples = 4096;
+        memcpy(spec, &freq, 4);
+        memcpy(spec + 4, &format, 2);
+        spec[6] = (uint8_t)xp_gfx_audio[s].channels;
+        memcpy(spec + 8, &samples, 2);
+        uint8_t obtained[32];
+        memset(obtained, 0, sizeof obtained);
+        xp_gfx_audio_dev = xp_sdl.OpenAudioDevice(NULL, 0, spec, obtained, 0);
+        if (!xp_gfx_audio_dev)
+            return xp_gfx_fail("gfx_audio_play: SDL_OpenAudioDevice failed (no audio device?)");
+        xp_gfx_audio_freq = xp_gfx_audio[s].freq;
+        xp_gfx_audio_ch = xp_gfx_audio[s].channels;
+        xp_gfx_audio_bits = xp_gfx_audio[s].bits;
+    }
+    if (xp_sdl.QueueAudio(xp_gfx_audio_dev, xp_gfx_audio[s].pcm,
+                          xp_gfx_audio[s].bytes) != 0)
+        return xp_gfx_fail("gfx_audio_play: SDL_QueueAudio failed");
+    if (xp_sdl.PauseAudioDevice) xp_sdl.PauseAudioDevice(xp_gfx_audio_dev, 0);
+    xp_gfx_err[0] = '\0';
+    return 1;
+}
+int64_t xprt_gfx_audio_playing(void) {
+    if (!xp_gfx_audio_dev || !xp_sdl.GetQueuedAudioSize) return 0;
+    return xp_sdl.GetQueuedAudioSize(xp_gfx_audio_dev) > 0 ? 1 : 0;
+}
+void xprt_gfx_audio_stop(void) {
+    if (xp_gfx_audio_dev && xp_sdl.ClearQueuedAudio)
+        xp_sdl.ClearQueuedAudio(xp_gfx_audio_dev);
+}
+void xprt_gfx_audio_free(int64_t handle) {
+    int s = xp_gfx_audio_slot(handle);
+    if (s < 0) return;
+    free(xp_gfx_audio[s].pcm);
+    xp_gfx_audio[s].pcm = NULL;
+    xp_gfx_audio[s].gen++;
 }
 
 // ─────────────────────────────────────────────────────────────

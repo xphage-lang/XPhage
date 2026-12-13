@@ -101,7 +101,12 @@ pulse io_error_kind_name(kind: int) -> str {
 extern "C" {
     pulse xprt_fs_read(path: str) -> int
     pulse xprt_fs_write(path: str, content: str) -> int
+    pulse xprt_fs_write_len(path: str, content: str, len: int) -> int
     pulse xprt_fs_append(path: str, content: str) -> int
+    pulse xprt_fs_append_len(path: str, content: str, len: int) -> int
+    pulse xprt_fs_result_len() -> int
+    pulse xprt_fs_result_byte(i: int) -> int
+    pulse xprt_byte_str(v: int) -> str
     pulse xprt_fs_remove(path: str) -> int
     pulse xprt_fs_mkdir(path: str) -> int
     pulse xprt_fs_mkdir_all(path: str) -> int
@@ -133,9 +138,28 @@ pulse iox_fail(kind: int, path: str) -> IoError {
 
 // ============================================================ files
 
+// The result slot as an exact-bytes str (embedded NULs kept).
+pulse iox_result_str() -> str {
+    atom raw = xprt_fs_result()
+    atom n = xprt_fs_result_len()
+    if raw.len() == n { return raw }
+    shadow out = ""
+    shadow i = 0
+    while i < n {
+        atom b = xprt_fs_result_byte(i)
+        if b == 0 {
+            out = out + char_to_str(cast(0, char))
+        } else {
+            out = out + xprt_byte_str(b)
+        }
+        i += 1
+    }
+    return out
+}
+
 pulse io_read(path: str) -> Result<str, IoError> {
     atom st = xprt_fs_read(path)
-    if st == 0 { return Result.Ok(xprt_fs_result()) }
+    if st == 0 { return Result.Ok(iox_result_str()) }
     return Result.Err(iox_fail(st, path))
 }
 
@@ -146,7 +170,7 @@ pulse io_read_bytes(path: str) -> Result<str, IoError> {
 }
 
 pulse io_write(path: str, content: str) -> Result<int, IoError> {
-    atom r = xprt_fs_write(path, content)
+    atom r = xprt_fs_write_len(path, content, content.len())
     if r >= 0 { return Result.Ok(r) }
     return Result.Err(iox_fail(0 - r, path))
 }
@@ -156,7 +180,7 @@ pulse io_write_bytes(path: str, data: str) -> Result<int, IoError> {
 }
 
 pulse io_append(path: str, content: str) -> Result<int, IoError> {
-    atom r = xprt_fs_append(path, content)
+    atom r = xprt_fs_append_len(path, content, content.len())
     if r >= 0 { return Result.Ok(r) }
     return Result.Err(iox_fail(0 - r, path))
 }

@@ -801,6 +801,35 @@ check_eq "tri-modular signature in .xh + body in .xp0" "$(run "$DIR/stage8/sigsp
 n"
 check_eq "signature/body mismatch is XP2021" "$(err_code "$DIR/stage8/sigmismatch/sig.xh" "$DIR/stage8/sigmismatch/sig.xp0")" "XP2021"
 check_eq "--explain XP2021 prints the signature explanation" "$("$XPHAGE" --explain XP2021 2>/dev/null | head -1)" "error[XP2021]: signature does not match its definition"
+check_eq "typed Echo str/float/bool + cancellation" "$(run "$DIR/stage9/echo_typed.xp")" "hello echo
+hello echo
+9.75
+true
+true
+cancelled"
+check_eq "cookies: jar store/header/domain/path/expiry + RFC6455 accept key" "$(run "$DIR/stage9/cookies.xp")" "seen 2 len 2
+sid=abc; theme=dark
+sid=abc
+sid=abc; theme=dark
+after delete len 1
+
+id=42 d=example.test secure=true ss=Lax exp=1445412480
+hdr len 70 prefix Set-Cookie: 
+s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+check_eq "HTTP keep-alive: framed responses, cookie carried, close reported" "$(run "$DIR/stage9/http_keepalive.xp")" "r1 200 [first /one] closed=false
+r2 200 [second] closed=false
+r3 200 [third /three cookie_ok=true] closed=true
+r4 err 12 connection_closed"
+check_eq "WebSocket loopback: text/binary/large/ping-pong/close" "$(run "$DIR/stage9/ws_loopback.xp")" "srv path /chat
+c1 op1 [echo:5]
+c2 op2 [hello]
+c3 op1 [echo:200]
+c4 op1 [echo:70000]
+c5 op10 [pingdata]
+srv close len 5"
+check_eq "gfx text/image/audio headless exact pixels when SDL2 present" "$(run "$DIR/stage9/gfx_media.xp" | grep -E '^(width|media-ok|absent|audio)' | sed -E 's/^audio.*/audio-ok/; s/^(media-ok|absent)$/media-path-ok/')" "width 34 68 height 18
+media-path-ok
+audio-ok"
 
 
 section "Stage 6: crypt stdlib + existing gaps (char methods, chained calls, probe bindings, enum/forge ==, f-string Map key, float %, mutable globals)"

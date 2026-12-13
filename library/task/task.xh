@@ -39,10 +39,11 @@
 //     recursive; re-locking from the holding task panics.
 // Values other than int cross between tasks by capturing them in
 // the spawn closure (snapshot) or by sending an index/handle and
-// looking the value up -- channels and atomics are int-only in
-// this first version, deliberately: one word, no ownership
-// questions. (A str channel would need the refcount transfer
-// rules spelled out first.)
+// looking the value up -- channels and atomics are int-only,
+// deliberately: one word, no ownership questions. Typed Echo
+// variants at the bottom of this file (EchoStr / EchoFloat /
+// EchoBool beside the int Echo) carry one result of those types
+// back across the boundary through a runtime result slot.
 //
 // Data races are still possible and are the program's fault, as
 // in C/Rust-unsafe: a captured `shadow` mutated from two tasks,
@@ -72,6 +73,7 @@
 // is a hard compile-time error on every backend.
 
 ~link "core"
+~link "string"
 
 extern "C" {
     pulse xprt_task_spawn(f: pulse() -> int) -> int
@@ -94,6 +96,15 @@ extern "C" {
     pulse xprt_task_mutex_new() -> int
     pulse xprt_task_with_lock(mutex: int, f: pulse() -> int) -> int
     pulse xprt_task_mutex_free(mutex: int) -> void
+    pulse xprt_task_slot_new() -> int
+    pulse xprt_task_slot_set_str(slot: int, v: str, len: int) -> void
+    pulse xprt_task_slot_get_str(slot: int) -> str
+    pulse xprt_task_slot_get_len(slot: int) -> int
+    pulse xprt_task_slot_get_byte(slot: int, i: int) -> int
+    pulse xprt_byte_str(v: int) -> str
+    pulse xprt_task_slot_set_float(slot: int, v: float) -> void
+    pulse xprt_task_slot_get_float(slot: int) -> float
+    pulse xprt_task_slot_free(slot: int) -> void
 }
 
 // ============================================================ tasks
@@ -332,6 +343,208 @@ pulse echo_cancelled(token: int) -> bool {
 // (generation-checked atomic handles).
 pulse echo_free(f: Echo) {
     echo_wait(f)
+    task_atomic_free(f.done)
+    task_atomic_free(f.result)
+    task_atomic_free(f.cancel)
+    task_atomic_free(f.joined)
+}
+
+
+// ============================================================ echo (typed results)
+//
+// Echo<T> equivalents for the scalar types that cross the task
+// boundary without ownership questions: EchoStr, EchoFloat and
+// EchoBool beside the int Echo above. (A single generic Echo<T>
+// cannot be written in XPhage today: the work closure shape
+// pulse() -> int is the one with a C ABI, and a generic cast
+// between T and the int word does not type-check for str --
+// these typed variants are the honest equivalent, with the
+// same poll/wait/cancel/free contract.) Aggregate results
+// (Vec/Map/forge) are not carried directly: return a handle or
+// index into shared state, or encode the value as a str.
+// The result slot is a generation-checked runtime handle;
+// str results are copied into the slot (exact bytes, NULs
+// included) and released by echo_*_free after the wait.
+
+// Exact-bytes readback of a result slot (the extern str ABI is
+// a C string; embedded NULs are reconstructed byte by byte).
+pulse taskx_slot_str(slot: int) -> str {
+    atom raw = xprt_task_slot_get_str(slot)
+    atom n = xprt_task_slot_get_len(slot)
+    if raw.len() == n { return raw }
+    shadow out = ""
+    shadow i = 0
+    while i < n {
+        atom b = xprt_task_slot_get_byte(slot, i)
+        if b == 0 {
+            out = out + char_to_str(cast(0, char))
+        } else {
+            out = out + xprt_byte_str(b)
+        }
+        i += 1
+    }
+    return out
+}
+
+forge EchoStr {
+    task: int = 0
+    done: int = 0
+    slot: int = 0
+    cancel: int = 0
+    joined: int = 0
+}
+
+pulse echo_str_spawn_cancellable(work: pulse(int) -> str) -> EchoStr {
+    atom done = task_atomic(0)
+    atom slot = xprt_task_slot_new()
+    atom cancel = task_atomic(0)
+    atom joined = task_atomic(0)
+    atom h = task_spawn(|| -> int {
+        atom r = work(cancel)
+        xprt_task_slot_set_str(slot, r, r.len())
+        task_atomic_set(done, 1)
+        return 0
+    })
+    return spawn EchoStr { task: h   done: done   slot: slot   cancel: cancel   joined: joined }
+}
+
+pulse echo_str_spawn(work: pulse() -> str) -> EchoStr {
+    return echo_str_spawn_cancellable(|token: int| -> str { return work() })
+}
+
+pulse echo_str_poll(f: EchoStr) -> bool {
+    return task_atomic_get(f.done) == 1
+}
+
+pulse echo_str_wait(f: EchoStr) -> str {
+    if echo_str_poll(f) { return taskx_slot_str(f.slot) }
+    if task_atomic_cas(f.joined, 0, 1) {
+        task_join(f.task)
+        task_atomic_set(f.done, 1)
+        return taskx_slot_str(f.slot)
+    }
+    while echo_str_poll(f) == false { task_yield() }
+    return taskx_slot_str(f.slot)
+}
+
+pulse echo_str_cancel(f: EchoStr) -> bool {
+    if echo_str_poll(f) { return false }
+    task_atomic_set(f.cancel, 1)
+    return true
+}
+
+pulse echo_str_free(f: EchoStr) {
+    echo_str_wait(f)
+    task_atomic_free(f.done)
+    xprt_task_slot_free(f.slot)
+    task_atomic_free(f.cancel)
+    task_atomic_free(f.joined)
+}
+
+forge EchoFloat {
+    task: int = 0
+    done: int = 0
+    slot: int = 0
+    cancel: int = 0
+    joined: int = 0
+}
+
+pulse echo_float_spawn_cancellable(work: pulse(int) -> float) -> EchoFloat {
+    atom done = task_atomic(0)
+    atom slot = xprt_task_slot_new()
+    atom cancel = task_atomic(0)
+    atom joined = task_atomic(0)
+    atom h = task_spawn(|| -> int {
+        atom r = work(cancel)
+        xprt_task_slot_set_float(slot, r)
+        task_atomic_set(done, 1)
+        return 0
+    })
+    return spawn EchoFloat { task: h   done: done   slot: slot   cancel: cancel   joined: joined }
+}
+
+pulse echo_float_spawn(work: pulse() -> float) -> EchoFloat {
+    return echo_float_spawn_cancellable(|token: int| -> float { return work() })
+}
+
+pulse echo_float_poll(f: EchoFloat) -> bool {
+    return task_atomic_get(f.done) == 1
+}
+
+pulse echo_float_wait(f: EchoFloat) -> float {
+    if echo_float_poll(f) { return xprt_task_slot_get_float(f.slot) }
+    if task_atomic_cas(f.joined, 0, 1) {
+        task_join(f.task)
+        task_atomic_set(f.done, 1)
+        return xprt_task_slot_get_float(f.slot)
+    }
+    while echo_float_poll(f) == false { task_yield() }
+    return xprt_task_slot_get_float(f.slot)
+}
+
+pulse echo_float_cancel(f: EchoFloat) -> bool {
+    if echo_float_poll(f) { return false }
+    task_atomic_set(f.cancel, 1)
+    return true
+}
+
+pulse echo_float_free(f: EchoFloat) {
+    echo_float_wait(f)
+    task_atomic_free(f.done)
+    xprt_task_slot_free(f.slot)
+    task_atomic_free(f.cancel)
+    task_atomic_free(f.joined)
+}
+
+forge EchoBool {
+    task: int = 0
+    done: int = 0
+    result: int = 0
+    cancel: int = 0
+    joined: int = 0
+}
+
+pulse echo_bool_spawn_cancellable(work: pulse(int) -> bool) -> EchoBool {
+    atom done = task_atomic(0)
+    atom result = task_atomic(0)
+    atom cancel = task_atomic(0)
+    atom joined = task_atomic(0)
+    atom h = task_spawn(|| -> int {
+        atom r = work(cancel)
+        if r { task_atomic_set(result, 1) }
+        task_atomic_set(done, 1)
+        return 0
+    })
+    return spawn EchoBool { task: h   done: done   result: result   cancel: cancel   joined: joined }
+}
+
+pulse echo_bool_spawn(work: pulse() -> bool) -> EchoBool {
+    return echo_bool_spawn_cancellable(|token: int| -> bool { return work() })
+}
+
+pulse echo_bool_poll(f: EchoBool) -> bool {
+    return task_atomic_get(f.done) == 1
+}
+
+pulse echo_bool_wait(f: EchoBool) -> bool {
+    if echo_bool_poll(f) { return task_atomic_get(f.result) == 1 }
+    if task_atomic_cas(f.joined, 0, 1) {
+        task_join(f.task)
+        task_atomic_set(f.done, 1)
+        return task_atomic_get(f.result) == 1
+    }
+    while echo_bool_poll(f) == false { task_yield() }
+    return task_atomic_get(f.result) == 1
+}
+
+pulse echo_bool_cancel(f: EchoBool) -> bool {
+    if echo_bool_poll(f) { return false }
+    task_atomic_set(f.cancel, 1)
+    return true
+}
+
+pulse echo_bool_free(f: EchoBool) {
+    echo_bool_wait(f)
     task_atomic_free(f.done)
     task_atomic_free(f.result)
     task_atomic_free(f.cancel)
