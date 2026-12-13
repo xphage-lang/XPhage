@@ -444,9 +444,69 @@ jobs:
           path: dist/xphage-*
           if-no-files-found: error
 
+
+  # BSD archives: built and smoke-tested inside real BSD VMs
+  # (vmactions QEMU), transpiler+XIL backends (no LLVM archive
+  # claim; BUILD-INFO records exactly that). GhostBSD and
+  # HardenedBSD use the FreeBSD archive (their base); CheriBSD
+  # has no archive yet (cross-compile audit only, see
+  # cheribsd.yml) — stated in the release notes table via
+  # BUILD-INFO, never implied.
+  build-bsd:
+    needs: preflight
+    name: ${{ matrix.triple }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - vm: freebsd-vm
+            triple: x86_64-unknown-freebsd
+            prepare: pkg install -y gmake bash
+            make_env: ""
+          - vm: openbsd-vm
+            triple: x86_64-unknown-openbsd
+            prepare: pkg_add gmake bash
+            make_env: ""
+          - vm: netbsd-vm
+            triple: x86_64-unknown-netbsd
+            prepare: /usr/sbin/pkg_add gmake bash
+            make_env: ""
+          - vm: dragonflybsd-vm
+            triple: x86_64-unknown-dragonfly
+            prepare: pkg install -y gmake bash gcc13
+            make_env: "CXX=g++13 CC=gcc13"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Build + smoke + package in BSD VM
+        uses: vmactions/${{ matrix.vm }}@v1
+        with:
+          arch: x86_64
+          usesh: true
+          prepare: |
+            ${{ matrix.prepare }}
+          run: |
+            ${{ matrix.make_env }} sh scripts/bsd-smoke.sh
+            sh scripts/package_release.sh \
+              --version "${{ needs.preflight.outputs.version }}" \
+              --triple "${{ matrix.triple }}" \
+              --binary build/std/xphage \
+              --backends transpiler,xil \
+              --out dist
+            ls -lh dist
+      - name: Upload asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: xphage-${{ needs.preflight.outputs.version }}-${{ matrix.triple }}
+          path: dist/xphage-*
+          if-no-files-found: error
+
   release:
     name: GitHub Release
-    needs: [preflight, build]
+    needs: [preflight, build, build-bsd]
     runs-on: ubuntu-24.04
     steps:
       - name: Download all assets

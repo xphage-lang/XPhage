@@ -7,7 +7,12 @@ set -eu
 cd "$(dirname "$0")/.."
 MAKE="${MAKE:-gmake}"
 command -v "$MAKE" >/dev/null 2>&1 || MAKE=make
-export CXX="${CXX:-clang++}" CC="${CC:-clang}"
+# FreeBSD/OpenBSD ship clang; NetBSD/DragonFly base is gcc (c++).
+if [ -z "${CXX:-}" ]; then
+    if command -v clang++ >/dev/null 2>&1; then CXX=clang++; CC=clang;
+    else CXX=c++; CC=cc; fi
+fi
+export CXX CC="${CC:-cc}"
 echo "== uname"; uname -a
 echo "== compiler"; $CXX --version | head -1
 "$MAKE" -j2
