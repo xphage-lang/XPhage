@@ -219,7 +219,11 @@ public:
         // before a live terminator would leave two terminators
         // in the original block (malformed IR; LLVM 23 codegen
         // segfaulted on it where LLVM 18 only complained).
-        Instruction* term = bb->getTerminator();
+        // LLVM 23: getTerminator() on an unterminated block is
+        // UB/assert (see xp_has_terminator); guard it. This was
+        // the Windows LLVM 23 segfault: pop_temp_scope runs at
+        // unterminated insert points (probe/if merge blocks).
+        Instruction* term = xp_has_terminator(bb) ? bb->getTerminator() : nullptr;
         Instruction* cloned = nullptr;
         if (term) {
             cloned = term->clone();
