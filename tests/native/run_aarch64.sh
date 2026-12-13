@@ -33,7 +33,7 @@ CASES="01_arith 02_loops_recursion 03_strings 04_float_bool_char
 28_forge_struct 29_enum_probe 30_tuple_value
 31_closure_vec_capture 32_closure_vec_store 33_map_set_copy
 34_forge_method_defaults 35_agg_free_churn 36_task_echo
-37_ref_mut_ref 38_flux_global 39_core_map_keys 40_regex 41_datetime 42_ref_field_args 43_displaced_churn 44_composite_keys 45_agg_ordering 46_echo_typed 47_ws_loopback 48_realm_qualified"
+37_ref_mut_ref 38_flux_global 39_core_map_keys 40_regex 41_datetime 42_ref_field_args 43_displaced_churn 44_composite_keys 45_agg_ordering 46_echo_typed 47_ws_loopback 48_realm_qualified 49_stage1_perf"
 
 for name in $CASES; do
     if ! "$XPHAGE" build --backend=xil-native \
@@ -97,7 +97,9 @@ fi
 # catches it too:
 #  prologue: slot zeroing must not clobber x0 (first int/str
 #    argument, or main's argc) before it is stored — no
-#    `mov x0, #0` ahead of the first call, zeroing via xzr.
+#    `mov x0, #0` ahead of the first call. Zeroing is selective
+#    (only owned or possibly-read-before-def slots, via xzr), so
+#    a prologue may legitimately contain no zeroing store.
 #  float: fadd/fsub/fmul/fdiv/fcmp must read d1 as Rm, not d3
 #    (encoding bases once had bit 17 set: Rm=d3, uninitialised).
 #  bitwise-not: `beam ~5` is an int beam, not bool (no and#1,
@@ -162,9 +164,6 @@ if group == "prologue":
             pro.append(w)
         assert 0xD2800000 not in pro, \
             f"{case}/{sym}: mov x0,#0 in prologue clobbers first arg/argc"
-        assert any((w & ~0x1FF000) == 0xF80003BF or w == 0xF900021F
-                   for w in pro), \
-            f"{case}/{sym}: slots not zeroed via xzr"
 elif group == "float":
     words, _, _ = load("04_float_bool_char")
     for w, mnem in [(0x1E612800, "fadd d0,d0,d1"),

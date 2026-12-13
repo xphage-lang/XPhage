@@ -191,8 +191,13 @@ static xp_mutex_t xp_load_mutex = XP_MUTEX_INIT;
 #define XP_STR_INITIAL_CAP 16
 
 static XpStr* xpstr_alloc(int64_t cap) {
-    XpStr* s = (XpStr*)malloc(sizeof(XpStr));
-    s->data = (char*)malloc((size_t)(cap + 1));
+    /* Header and buffer in one allocation: str copies are
+       independent buffers now, so clone-heavy paths (HTTP
+       header maps) pay one malloc per string, not two. The
+       buffer always sits right after the header; append growth
+       reallocs the whole block and returns the new pointer. */
+    XpStr* s = (XpStr*)malloc(sizeof(XpStr) + (size_t)(cap + 1));
+    s->data = (char*)(s + 1);
     s->data[0] = '\0';
     s->len = 0;
     s->cap = cap;
@@ -320,6 +325,54 @@ XpStr* xprt_str_concat_cstr(XpStr* a, const char* b) {
     return res;
 }
 
+XpStr* xprt_str_clone(XpStr* s) {
+    if (!s) return NULL;
+    return xpstr_from_buf(s->data, s->len);
+}
+
+/* Append a raw byte range (a string literal in generated code):
+   same amortized growth, no temporary XpStr allocation. */
+XpStr* xprt_str_append_cstr(XpStr* a, const char* b, int64_t blen) {
+    if (blen < 0) blen = 0;
+    if (!a) {
+        /* Default (null) str: materialise with growth headroom so
+           a following append loop stays amortized. */
+        int64_t cap = blen < XP_STR_INITIAL_CAP ? XP_STR_INITIAL_CAP
+                                                : blen + blen / 2;
+        XpStr* s = xpstr_alloc(cap);
+        if (blen > 0) memcpy(s->data, b, (size_t)blen);
+        s->data[blen] = '\0';
+        s->len = blen;
+        return s;
+    }
+    int64_t need = a->len + blen;
+    if (need > a->cap) {
+        /* b may point into a's own buffer (s = s + s through
+           append_assign): remember its offset so the source
+           survives a moving realloc. */
+        uintptr_t bp = (uintptr_t)b, dp = (uintptr_t)a->data;
+        int64_t boff = (bp >= dp && bp <= dp + (uintptr_t)a->len)
+                           ? (int64_t)(bp - dp) : -1;
+        int64_t cap = a->cap > 0 ? a->cap : XP_STR_INITIAL_CAP;
+        while (cap < need) cap *= 2;
+        a = (XpStr*)realloc(a, sizeof(XpStr) + (size_t)(cap + 1));
+        a->data = (char*)(a + 1);
+        a->cap = cap;
+        if (boff >= 0) b = a->data + boff;
+    }
+    /* The destination starts at a->len, at or after the end of
+       a self-append source range, so memmove cannot clobber
+       unread source bytes. */
+    if (blen > 0) memmove(a->data + a->len, b, (size_t)blen);
+    a->len = need;
+    a->data[need] = '\0';
+    return a;
+}
+
+XpStr* xprt_str_append_assign(XpStr* a, XpStr* b) {
+    return xprt_str_append_cstr(a, b ? b->data : NULL, b ? b->len : 0);
+}
+
 XpStr* xprt_str_format(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -427,7 +480,9 @@ XpStr* xprt_str_replace(XpStr* s, XpStr* from, XpStr* to) {
 }
 
 void xprt_str_free(XpStr* s) {
-    if (s) { free(s->data); free(s); }
+    if (!s) return;
+    if (s->data != (char*)(s + 1)) free(s->data);
+    free(s);
 }
 
 void xprt_str_retain(XpStr* s) {
@@ -648,22 +703,32 @@ void* xprt_vec_remove_at(XpVec* v, int64_t i) {
 }
 
 // ─────────────────────────────────────────────────────────────
-// XpHMap / XpHSet — open-addressing hash tables for the
-// language's builtin Map<K, V> / Set<T> types (LLVM backend).
-// One shared table implementation: linear probing, tombstones,
-// doubling growth at 70% load (tombstones included). Keys and
+// XpHMap / XpHSet — insertion-ordered hash tables for the
+// language's builtin Map<K, V> / Set<T> types (LLVM and native
+// backends; the C++ backends generate the same semantics as
+// _xp_map / _xp_set). One shared implementation: entries live
+// in a dense array in insertion order (the enumeration order),
+// and a separate open-addressing index (linear probing,
+// tombstones, doubling growth at 70% load) maps key hash to
+// entry position for O(1) lookup. Overwriting keeps the
+// original position; removing leaves a tombstone in the dense
+// array (compacted when tombstones dominate), so a
+// removed-then-reinserted key enumerates at the end. Keys and
 // values are raw 8-byte slots (see xprt.h); in str mode the key
-// slot is an XpStr* hashed/compared by content. Enumeration
-// order is table order — UNSPECIFIED (see xprt.h).
+// slot is an XpStr* hashed/compared by content.
 // ─────────────────────────────────────────────────────────────
 typedef struct { uint64_t key; uint64_t val; uint8_t state; } XpHEnt;
 enum { XP_H_EMPTY = 0, XP_H_FULL = 1, XP_H_TOMB = 2 };
 typedef struct {
-    XpHEnt* e;
-    int64_t cap;
-    int64_t len;
-    int64_t used;      // FULL + TOMB slots; drives growth
-    int     str_key;
+    XpHEnt*  e;        // dense entries in insertion order
+    int64_t  ecap;     // capacity of e
+    int64_t  elen;     // entries in e, tombstones included
+    int64_t* idx;      // hash index: 0 empty, -1 tombstone, else pos+1
+    int64_t  icap;     // capacity of idx (power of two)
+    int64_t  len;      // live entries
+    int64_t  iused;    // non-empty idx slots; drives growth
+    int      str_key;
+    uint64_t seed;     // per-process hash seed, cached at creation
     // Blob-key mode (composite keys: enum/forge values on the LLVM
     // backend): when > 0, the key slot is a POINTER to an array of
     // key_words uint64_t — the value's flattened word representation
@@ -672,8 +737,7 @@ typedef struct {
     // on those words, never on the pointer itself. The pointed-to
     // words are immutable once inserted (generated code only ever
     // reads them back out as fresh values), so rehashing on growth
-    // is stable. Boxes are never freed (process-lifetime policy,
-    // like every other runtime allocation).
+    // is stable.
     int64_t key_words;
     /* Descriptor-aware blob mode: key_desc describes the layout
        of the pointed-to key block (grammar at xp_key_hash_words:
@@ -693,7 +757,30 @@ static char* xp_strdup0(const char* s) {
     return c;
 }
 
-static uint64_t xp_h_hash(const XpHTable* t, uint64_t key) {
+/* Per-process hash seed: string/blob hashes are seeded so a
+   precomputed collision set for the bare FNV hash does not
+   transfer between runs (hash-flooding resistance; this is not
+   a SipHash-grade guarantee). Iteration order is insertion
+   order regardless of the seed, so observable behaviour stays
+   deterministic. */
+static uint64_t xp_hash_seed(void) {
+    static int64_t seed = 0;
+    int64_t cur = xp_atomic_load(&seed);
+    if (cur) return (uint64_t)cur;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t v = (uint64_t)ts.tv_sec * 1000000007ULL
+               ^ (uint64_t)ts.tv_nsec
+               ^ ((uint64_t)(unsigned)getpid() << 32)
+               ^ (uint64_t)(uintptr_t)&seed;
+    v ^= v >> 33; v *= 0xff51afd7ed558ccdULL;
+    v ^= v >> 33; v *= 0xc4ceb9fe1a85ec53ULL;
+    v ^= v >> 33;
+    if (!v) v = 0x9E3779B97F4A7C15ULL;
+    if (xp_atomic_cas(&seed, 0, (int64_t)v)) return v;
+    return (uint64_t)xp_atomic_load(&seed);
+}
+static uint64_t xp_h_hash_raw(const XpHTable* t, uint64_t key) {
     if (t->key_desc) {
         if (!key) return 0x9E3779B97F4A7C15ULL;
         return xp_key_hash_words((const uint64_t*)(uintptr_t)key, t->key_desc);
@@ -750,84 +837,133 @@ static int xp_h_eq(const XpHTable* t, uint64_t a, uint64_t b) {
     }
     return x->len == y->len && memcmp(x->data, y->data, (size_t)x->len) == 0;
 }
+static uint64_t xp_h_hash(const XpHTable* t, uint64_t key) {
+    uint64_t h = xp_h_hash_raw(t, key) ^ t->seed;
+    h ^= h >> 29; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 32;
+    return h;
+}
 static void xp_h_init(XpHTable* t, int str_key, int64_t key_words) {
-    t->cap = 16;
+    t->ecap = 16;
+    t->elen = 0;
+    t->e = (XpHEnt*)malloc((size_t)t->ecap * sizeof(XpHEnt));
+    t->icap = 16;
+    t->idx = (int64_t*)calloc((size_t)t->icap, sizeof(int64_t));
     t->len = 0;
-    t->used = 0;
+    t->iused = 0;
     t->str_key = str_key;
+    t->seed = xp_hash_seed();
     t->key_words = key_words;
     t->key_desc = NULL;
-    t->e = (XpHEnt*)calloc((size_t)t->cap, sizeof(XpHEnt));
 }
+/* Dense position of key, or -1. */
 static int64_t xp_h_find(const XpHTable* t, uint64_t key) {
-    uint64_t mask = (uint64_t)(t->cap - 1);
-    uint64_t idx = xp_h_hash(t, key) & mask;
-    while (t->e[idx].state != XP_H_EMPTY) {
-        if (t->e[idx].state == XP_H_FULL && xp_h_eq(t, t->e[idx].key, key))
-            return (int64_t)idx;
-        idx = (idx + 1) & mask;
+    uint64_t mask = (uint64_t)(t->icap - 1);
+    uint64_t slot = xp_h_hash(t, key) & mask;
+    while (t->idx[slot] != 0) {
+        if (t->idx[slot] > 0) {
+            int64_t pos = t->idx[slot] - 1;
+            if (xp_h_eq(t, t->e[pos].key, key)) return pos;
+        }
+        slot = (slot + 1) & mask;
     }
     return -1;
 }
-static void xp_h_grow(XpHTable* t) {
-    XpHEnt* old = t->e;
-    int64_t oldcap = t->cap;
-    t->cap *= 2;
-    t->e = (XpHEnt*)calloc((size_t)t->cap, sizeof(XpHEnt));
-    t->used = t->len;
-    uint64_t mask = (uint64_t)(t->cap - 1);
-    for (int64_t i = 0; i < oldcap; i++) {
-        if (old[i].state != XP_H_FULL) continue;
-        uint64_t idx = xp_h_hash(t, old[i].key) & mask;
-        while (t->e[idx].state == XP_H_FULL) idx = (idx + 1) & mask;
-        t->e[idx] = old[i];
+static void xp_h_rehash(XpHTable* t, int64_t new_icap) {
+    int64_t* old = t->idx;
+    t->idx = (int64_t*)calloc((size_t)new_icap, sizeof(int64_t));
+    t->icap = new_icap;
+    t->iused = t->len;
+    uint64_t mask = (uint64_t)(t->icap - 1);
+    for (int64_t pos = 0; pos < t->elen; pos++) {
+        if (t->e[pos].state != XP_H_FULL) continue;
+        uint64_t slot = xp_h_hash(t, t->e[pos].key) & mask;
+        while (t->idx[slot] != 0) slot = (slot + 1) & mask;
+        t->idx[slot] = pos + 1;
     }
     free(old);
 }
-// Insert or overwrite. Returns 1 when the key is new.
+/* Drop dense tombstones, preserving insertion order. */
+static void xp_h_compact(XpHTable* t) {
+    int64_t w = 0;
+    for (int64_t r = 0; r < t->elen; r++)
+        if (t->e[r].state == XP_H_FULL) t->e[w++] = t->e[r];
+    t->elen = w;
+    xp_h_rehash(t, t->icap);
+}
+// Insert or overwrite. Returns 1 when the key is new (appended at
+// the end); an overwrite keeps its insertion position.
 static int xp_h_put(XpHTable* t, uint64_t key, uint64_t val) {
-    if ((t->used + 1) * 10 >= t->cap * 7) xp_h_grow(t);
-    uint64_t mask = (uint64_t)(t->cap - 1);
-    uint64_t idx = xp_h_hash(t, key) & mask;
+    if ((t->iused + 1) * 10 >= t->icap * 7) xp_h_rehash(t, t->icap * 2);
+    uint64_t mask = (uint64_t)(t->icap - 1);
+    uint64_t slot = xp_h_hash(t, key) & mask;
     int64_t first_tomb = -1;
-    while (t->e[idx].state != XP_H_EMPTY) {
-        if (t->e[idx].state == XP_H_FULL && xp_h_eq(t, t->e[idx].key, key)) {
-            t->e[idx].val = val;
-            return 0;
-        }
-        if (t->e[idx].state == XP_H_TOMB && first_tomb < 0) first_tomb = (int64_t)idx;
-        idx = (idx + 1) & mask;
+    while (t->idx[slot] != 0) {
+        if (t->idx[slot] > 0) {
+            int64_t pos = t->idx[slot] - 1;
+            if (xp_h_eq(t, t->e[pos].key, key)) {
+                t->e[pos].val = val;
+                return 0;
+            }
+        } else if (first_tomb < 0) first_tomb = (int64_t)slot;
+        slot = (slot + 1) & mask;
     }
-    if (first_tomb >= 0) idx = (uint64_t)first_tomb;
-    else t->used++;
-    t->e[idx].key = key;
-    t->e[idx].val = val;
-    t->e[idx].state = XP_H_FULL;
+    if (t->elen == t->ecap) {
+        if (t->len * 2 < t->elen) {
+            xp_h_compact(t);
+            /* Compaction rebuilt the index; find the insert slot
+               again (the key is known absent). */
+            slot = xp_h_hash(t, key) & mask;
+            first_tomb = -1;
+            while (t->idx[slot] > 0) slot = (slot + 1) & mask;
+        } else {
+            t->ecap *= 2;
+            t->e = (XpHEnt*)realloc(t->e, (size_t)t->ecap * sizeof(XpHEnt));
+        }
+    }
+    int64_t pos = t->elen++;
+    t->e[pos].key = key;
+    t->e[pos].val = val;
+    t->e[pos].state = XP_H_FULL;
     t->len++;
+    if (first_tomb >= 0) slot = (uint64_t)first_tomb;
+    else t->iused++;
+    t->idx[slot] = pos + 1;
     return 1;
 }
-static int xp_h_remove(XpHTable* t, uint64_t key) {
-    int64_t idx = xp_h_find(t, key);
-    if (idx < 0) return 0;
-    t->e[idx].state = XP_H_TOMB;
+static void xp_h_remove_at(XpHTable* t, int64_t pos) {
+    uint64_t key = t->e[pos].key;
+    t->e[pos].state = XP_H_TOMB;
     t->len--;
+    uint64_t mask = (uint64_t)(t->icap - 1);
+    uint64_t slot = xp_h_hash(t, key) & mask;
+    while (t->idx[slot] != 0) {
+        if (t->idx[slot] == pos + 1) { t->idx[slot] = -1; break; }
+        slot = (slot + 1) & mask;
+    }
+    if (t->elen > 64 && t->len * 2 < t->elen) xp_h_compact(t);
+}
+static int xp_h_remove(XpHTable* t, uint64_t key) {
+    int64_t pos = xp_h_find(t, key);
+    if (pos < 0) return 0;
+    xp_h_remove_at(t, pos);
     return 1;
 }
 static void xp_h_clear(XpHTable* t) {
-    for (int64_t i = 0; i < t->cap; i++) t->e[i].state = XP_H_EMPTY;
+    t->elen = 0;
     t->len = 0;
-    t->used = 0;
+    t->iused = 0;
+    memset(t->idx, 0, (size_t)t->icap * sizeof(int64_t));
 }
 static XpVec* xp_h_collect(XpHTable* t, int values) {
     XpVec* v = xprt_vec_new();
     if (!t) return v;   /* null Map/Set = empty */
-    for (int64_t i = 0; i < t->cap; i++)
+    for (int64_t i = 0; i < t->elen; i++)
         if (t->e[i].state == XP_H_FULL)
             xprt_vec_push(v, (void*)(uintptr_t)(values ? t->e[i].val : t->e[i].key));
     return v;
 }
 static void xp_h_clone_into(const XpHTable* src, XpHTable* dst) {
-    for (int64_t i = 0; i < src->cap; i++)
+    for (int64_t i = 0; i < src->elen; i++)
         if (src->e[i].state == XP_H_FULL)
             xp_h_put(dst, src->e[i].key, src->e[i].val);
 }
@@ -890,6 +1026,7 @@ void xprt_hmap_free(XpHMap* m) {
     if (!m) return;
     XpHTable* t = (XpHTable*)m;
     free(t->key_desc);
+    free(t->idx);
     free(t->e);
     free(t);
 }
@@ -935,6 +1072,7 @@ void xprt_hset_free(XpHSet* s) {
     if (!s) return;
     XpHTable* t = (XpHTable*)s;
     free(t->key_desc);
+    free(t->idx);
     free(t->e);
     free(t);
 }
@@ -1277,7 +1415,7 @@ static char* xp_key_desc_from_agg(const char* agg) {
 
 static uint64_t xp_agg_clone_word(uint64_t w, const char* d) {
     switch (*d) {
-        case 's': xprt_str_retain((XpStr*)(uintptr_t)w); return w;
+        case 's': return (uint64_t)(uintptr_t)xprt_str_clone((XpStr*)(uintptr_t)w);
         case 'k': xprt_closure_retain((void*)(uintptr_t)w); return w;
         case 'V': {
             const char* parts[1];
@@ -1294,22 +1432,30 @@ static uint64_t xp_agg_clone_word(uint64_t w, const char* d) {
             xp_desc_parts(d + 1, parts, 2);
             XpHMap* src = (XpHMap*)(uintptr_t)w;
             XpHMap* c;
-            if (src) c = xprt_hmap_clone(src);
+            if (src && xp_desc_is_agg(parts[0])) {
+                char* kd = xp_key_desc_from_agg(parts[0]);
+                c = xprt_hmap_new_blob_desc(kd);
+                free(kd);
+            }
+            else if (src) c = xprt_hmap_new(*parts[0] == 's');
             else if (xp_desc_is_agg(parts[0])) {
                 char* kd = xp_key_desc_from_agg(parts[0]);
                 c = xprt_hmap_new_blob_desc(kd);
                 free(kd);
             }
             else c = xprt_hmap_new(*parts[0] == 's');
-            XpVec* keys = xprt_hmap_keys(c);
-            for (int64_t i = 0; i < keys->len; i++) {
-                uint64_t key = (uint64_t)(uintptr_t)keys->data[i];
-                uint64_t val = xprt_hmap_get(c, key);
-                xprt_hmap_remove(c, key);
-                xprt_hmap_set(c, xp_agg_clone_word(key, parts[0]),
-                                 xp_agg_clone_word(val, parts[1]));
+            /* Clone straight from the source's dense entries in
+               insertion order. The previous snapshot + remove +
+               set dance freed/aliased borrowed key words once
+               str copies stopped being refcounted shares. */
+            if (src) {
+                XpHTable* st = (XpHTable*)src;
+                for (int64_t i = 0; i < st->elen; i++)
+                    if (st->e[i].state == XP_H_FULL)
+                        xp_h_put((XpHTable*)c,
+                                 xp_agg_clone_word(st->e[i].key, parts[0]),
+                                 xp_agg_clone_word(st->e[i].val, parts[1]));
             }
-            xprt_vec_free(keys);
             return (uint64_t)(uintptr_t)c;
         }
         case 'S': {
@@ -1317,20 +1463,25 @@ static uint64_t xp_agg_clone_word(uint64_t w, const char* d) {
             xp_desc_parts(d + 1, parts, 1);
             XpHSet* src = (XpHSet*)(uintptr_t)w;
             XpHSet* c;
-            if (src) c = xprt_hset_clone(src);
+            if (src && xp_desc_is_agg(parts[0])) {
+                char* kd = xp_key_desc_from_agg(parts[0]);
+                c = xprt_hset_new_blob_desc(kd);
+                free(kd);
+            }
+            else if (src) c = xprt_hset_new(*parts[0] == 's');
             else if (xp_desc_is_agg(parts[0])) {
                 char* kd = xp_key_desc_from_agg(parts[0]);
                 c = xprt_hset_new_blob_desc(kd);
                 free(kd);
             }
             else c = xprt_hset_new(*parts[0] == 's');
-            XpVec* elems = xprt_hset_to_vec(c);
-            for (int64_t i = 0; i < elems->len; i++) {
-                uint64_t el = (uint64_t)(uintptr_t)elems->data[i];
-                xprt_hset_remove(c, el);
-                xprt_hset_add(c, xp_agg_clone_word(el, parts[0]));
+            if (src) {
+                XpHTable* st = (XpHTable*)src;
+                for (int64_t i = 0; i < st->elen; i++)
+                    if (st->e[i].state == XP_H_FULL)
+                        xp_h_put((XpHTable*)c,
+                                 xp_agg_clone_word(st->e[i].key, parts[0]), 0);
             }
-            xprt_vec_free(elems);
             return (uint64_t)(uintptr_t)c;
         }
         case 'F': {
@@ -1478,13 +1629,17 @@ static void xp_agg_free_word(uint64_t w, const char* d) {
             xp_desc_parts(d + 1, parts, 2);
             XpHMap* m = (XpHMap*)(uintptr_t)w;
             if (!m) return;
-            XpVec* keys = xprt_hmap_keys(m);
-            for (int64_t i = 0; i < keys->len; i++) {
-                uint64_t key = (uint64_t)(uintptr_t)keys->data[i];
-                xp_agg_free_word(xprt_hmap_get(m, key), parts[1]);
-                xp_agg_free_word(key, parts[0]);
+            /* Free from the dense entries directly: a keys()
+               snapshot borrows the stored key words, so freeing
+               through it freed keys the table still compared
+               against (use-after-free once str copies became
+               independent buffers). */
+            XpHTable* t = (XpHTable*)m;
+            for (int64_t i = 0; i < t->elen; i++) {
+                if (t->e[i].state != XP_H_FULL) continue;
+                xp_agg_free_word(t->e[i].val, parts[1]);
+                xp_agg_free_word(t->e[i].key, parts[0]);
             }
-            xprt_vec_free(keys);
             xprt_hmap_free(m);
             return;
         }
@@ -1493,10 +1648,10 @@ static void xp_agg_free_word(uint64_t w, const char* d) {
             xp_desc_parts(d + 1, parts, 1);
             XpHSet* s = (XpHSet*)(uintptr_t)w;
             if (!s) return;
-            XpVec* elems = xprt_hset_to_vec(s);
-            for (int64_t i = 0; i < elems->len; i++)
-                xp_agg_free_word((uint64_t)(uintptr_t)elems->data[i], parts[0]);
-            xprt_vec_free(elems);
+            XpHTable* t = (XpHTable*)s;
+            for (int64_t i = 0; i < t->elen; i++)
+                if (t->e[i].state == XP_H_FULL)
+                    xp_agg_free_word(t->e[i].key, parts[0]);
             xprt_hset_free(s);
             return;
         }
@@ -1724,8 +1879,7 @@ int xprt_hmap_remove_free(XpHMap* m, uint64_t key,
     if (idx < 0) return 0;
     uint64_t old_key = t->e[idx].key;
     uint64_t old_val = t->e[idx].val;
-    t->e[idx].state = XP_H_TOMB;
-    t->len--;
+    xp_h_remove_at(t, idx);
     xp_agg_free_word(old_val, vdesc);
     xp_agg_free_word(old_key, kdesc);
     return 1;
@@ -1733,7 +1887,7 @@ int xprt_hmap_remove_free(XpHMap* m, uint64_t key,
 void xprt_hmap_clear_free(XpHMap* m, const char* kdesc, const char* vdesc) {
     if (!m) return;
     XpHTable* t = (XpHTable*)m;
-    for (int64_t i = 0; i < t->cap; i++) {
+    for (int64_t i = 0; i < t->elen; i++) {
         if (t->e[i].state != XP_H_FULL) continue;
         xp_agg_free_word(t->e[i].val, vdesc);
         xp_agg_free_word(t->e[i].key, kdesc);
@@ -1757,15 +1911,14 @@ int xprt_hset_remove_free(XpHSet* s, uint64_t elem, const char* desc) {
     int64_t idx = xp_h_find(t, elem);
     if (idx < 0) return 0;
     uint64_t old = t->e[idx].key;
-    t->e[idx].state = XP_H_TOMB;
-    t->len--;
+    xp_h_remove_at(t, idx);
     xp_agg_free_word(old, desc);
     return 1;
 }
 void xprt_hset_clear_free(XpHSet* s, const char* desc) {
     if (!s) return;
     XpHTable* t = (XpHTable*)s;
-    for (int64_t i = 0; i < t->cap; i++)
+    for (int64_t i = 0; i < t->elen; i++)
         if (t->e[i].state == XP_H_FULL)
             xp_agg_free_word(t->e[i].key, desc);
     xp_h_clear(t);

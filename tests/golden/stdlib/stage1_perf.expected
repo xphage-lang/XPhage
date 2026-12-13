@@ -1,0 +1,24 @@
+alias hello!? hello
+param hello!?! hello!?
+mutref hi!? hi
+self abababab 8
+loop 1000 120
+vecstr world!? world
+field tagged! tagged
+default 2 8 1 true
+capture cap captured
+impure ab!
+maporder bac 10
+maporder2 acb 100322
+mapsorted abc
+intorder 301020
+mapcopy acbd 3 4
+mapeq true true
+forgekey xy 2 111
+enumkey 3 11 0
+churn 500 250750
+churn2 333
+setorder acb 3
+setsorted abc
+vec 10000 59985 false
+vecpop 9999 9999

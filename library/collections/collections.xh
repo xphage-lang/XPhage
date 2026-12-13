@@ -9,12 +9,14 @@
 // the prelude, and the analyzer's builtin seeding for them were all
 // removed. Vec<T>, Map<K, V> and Set<T> are real builtin generic types
 // now, with methods, and this module is ordinary XPhage: generic
-// helper pulses on top of those methods, running identically on all
-// three backends. (The LLVM backend's Map/Set are an open-addressing
-// hash table in the xprt runtime; the C++ backends use std::map /
-// std::set. The semantics below are the converged contract.)
+// helper pulses on top of those methods, running identically on
+// every backend. (Map/Set are insertion-ordered hash tables on
+// every backend: the xprt runtime table on LLVM/native, the
+// generated _xp_map/_xp_set on the C++ backends. The semantics
+// below are the converged contract.)
 //
-// Semantics contract (identical on transpiler / LLVM / XIL)
+// Semantics contract (identical on transpiler / XIL / LLVM /
+// xil-native x86_64 and AArch64)
 //   * Plain (unqualified) Vec/Map/Set parameters are COPIES: mutating
 //     the parameter does not affect the caller's value. `ref` reads
 //     the caller's value; `mut_ref` mutates it.
@@ -25,12 +27,13 @@
 //   * Map.set(k, v) overwrites and returns the stored value.
 //     Map.remove(k) returns how many entries were removed (0 or 1).
 //     Set.add(x) returns true iff x was newly inserted.
-//   * Enumeration order is UNSPECIFIED and differs between backends:
-//     keys()/values()/to_vec() snapshot in sorted order on the C++
-//     backends and in hash-table order on LLVM. Within one backend,
-//     keys()[i] always pairs with values()[i]. Code that needs a
-//     deterministic order uses the sorted variants below
-//     (map_keys_sorted, set_to_sorted_vec, vec_sorted).
+//   * Enumeration order is INSERTION order on every backend:
+//     keys()/values()/to_vec() snapshot in the order entries were
+//     first inserted; overwriting a key keeps its position, and
+//     remove + reinsert moves it to the end. keys()[i] always
+//     pairs with values()[i]. Code that needs sorted order uses
+//     the sorted variants below (map_keys_sorted,
+//     set_to_sorted_vec, vec_sorted).
 //   * Keys and elements: Map keys and Set elements may be int-family
 //     (int/i8..i64/u8..u64/uint), bool, char, str, or a composite
 //     (enum/forge) type. Float keys are rejected with a compile-time
@@ -180,8 +183,8 @@ pulse map_merge_into<K, V>(dst: mut_ref Map<K, V>, src: ref Map<K, V>) {
     }
 }
 
-// The map's keys as a Vec, sorted ascending -- the deterministic
-// enumeration. (Enumeration itself is unspecified; see the header.)
+// The map's keys as a Vec, sorted ascending. (Enumeration itself
+// is insertion order; see the header.)
 pulse map_keys_sorted<K, V>(m: ref Map<K, V>) -> Vec<K> {
     atom ks = m.keys()
     return vec_sorted(ks)
@@ -331,8 +334,9 @@ pulse vec_reversed<T>(v: ref Vec<T>) -> Vec<T> {
     return out
 }
 
-// De-duplicated copy of `v` (first occurrence wins; order of the
-// result is unspecified -- it comes from a Set snapshot). T must be
+// De-duplicated copy of `v` (first occurrence wins, and the
+// result keeps first-occurrence order via Set insertion order).
+// T must be
 // a valid Set element type (see the header's key contract).
 pulse vec_dedup<T>(v: ref Vec<T>) -> Vec<T> {
     atom s = set_from_vec(v)

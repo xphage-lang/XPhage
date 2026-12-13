@@ -23,8 +23,72 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Added
+
+- Performance core, stage 1 of the next release. String append
+  is amortized on every backend: `s += rhs` and `s = s + rhs`
+  (identifier, forge field, and Vec element targets) grow the
+  target's buffer geometrically instead of copying the whole
+  string each time, with value semantics unchanged — a copy
+  taken before an append never observes it. A string-literal
+  right-hand side appends straight from read-only data with no
+  temporary allocation on the LLVM/native backends.
+- Map and Set are insertion-ordered hash tables on every
+  backend (transpiler, XIL, LLVM, xil-native x86_64 and
+  AArch64), including composite keys with `str` fields or
+  payloads. Enumeration (`keys()`, `values()`, `to_vec()`) is
+  insertion order everywhere: overwriting a key keeps its
+  position, remove + reinsert moves it to the end, and sorted
+  order is available only through the explicit collections
+  helpers (`map_keys_sorted`, `set_to_sorted_vec`). This
+  replaces the previous split (sorted on the C++ backends,
+  hash-table order on LLVM/native), so code that relied on
+  sorted enumeration must call the sorted helpers. The hash
+  seed is per-process, so precomputed collision sets do not
+  transfer between runs; this is hash-flooding resistance, not
+  a SipHash-grade guarantee.
+- Vec hot paths: the C++ backends generate a realloc-growing
+  Vec for trivially-copyable elements (the C/Rust growth path),
+  and the LLVM/native backends inline Vec push/get/len with
+  the same bounds-panic contract.
+- Native optimizer, first pass (x86_64 and AArch64, shared IR
+  level): block-local integer constant propagation and
+  folding, algebraic identities, dead pure-instruction
+  elimination, temp-destination forwarding, compare-and-branch
+  fusion, immediate arithmetic, signed division/modulo by a
+  constant via magic multiplication (zero and `INT64_MIN / -1`
+  still panic by contract), and selective frame-slot zeroing.
+  It is a bounded pass, not an SSA rewrite, and does not claim
+  LLVM -O3-class code generation.
+
+### Changed
+
+- On the LLVM/native backends, copying a `str` (assignment,
+  parameter, return, container insertion, closure capture) now
+  copies the buffer, matching `std::string` value semantics on
+  the C++ backends, instead of sharing a refcounted buffer.
+  This is what makes in-place append sound; the cost is that
+  string copies are O(n) there, as they already were on the
+  C++ backends.
+
 ### Fixed
 
+- LLVM backend: mutating a default-constructed container field
+  (`bag.items.push(x)`, `bag.m.set(k, v)`, `bag.s.add(x)` on a
+  forge spawned without that field) now materialises the
+  container in place instead of segfaulting or silently
+  dropping the entry, matching the other backends. String
+  `+=` also works on LLVM now; it previously hard-errored.
+- Runtime aggregate clone/free for Map/Set now walks the
+  table's dense entries directly. The previous snapshot-based
+  walk freed borrowed key words the table still compared
+  against once str copies became independent buffers
+  (use-after-free under ASan); clone also preserves insertion
+  order by construction now.
+- LLVM backend: a void closure with a block body no longer
+  asserts inside LLVM 23 (`getTerminator` on an unterminated
+  block); the missed site now uses the same nullable
+  terminator query as the rest of the backend.
 - Realm-qualified types on the native backend: a forge or enum
   declared in a realm (`Geometry::Vector2`, `Geometry::Shape`)
   now resolves in parameter, return, field, local,

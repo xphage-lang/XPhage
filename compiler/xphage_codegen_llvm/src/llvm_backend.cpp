@@ -1155,6 +1155,81 @@ public:
         return xprt("xprt_str_concat", xpstr_ptr_ty(),
                     {xpstr_ptr_ty(), xpstr_ptr_ty()});
     }
+    // ── XpVec inline fast paths ─────────────────────────────
+    // XpVec layout (xprt.h): { void** data; int64 len; int64 cap }.
+    // push/get/len are the hot Vec operations; inlining the
+    // bounds/capacity check and the slot access avoids a runtime
+    // call per element. The slow paths (growth, out-of-range
+    // panic with the exact contract message, null Vec) keep the
+    // runtime call, so semantics are unchanged.
+    Value* vec_field(Value* vptr, int64_t off) {
+        return B.CreateInBoundsGEP(B.getInt8Ty(), vptr, B.getInt64(off));
+    }
+    void vec_push_inline(Value* vptr, Value* slot_word) {
+        Function* curf = B.GetInsertBlock()->getParent();
+        BasicBlock* fast_bb = BasicBlock::Create(ctx, "vec_push_fast", curf);
+        BasicBlock* slow_bb = BasicBlock::Create(ctx, "vec_push_slow", curf);
+        BasicBlock* done_bb = BasicBlock::Create(ctx, "vec_push_done", curf);
+        Value* len = B.CreateLoad(B.getInt64Ty(), vec_field(vptr, 8));
+        Value* cap = B.CreateLoad(B.getInt64Ty(), vec_field(vptr, 16));
+        B.CreateCondBr(B.CreateICmpSLT(len, cap), fast_bb, slow_bb);
+        B.SetInsertPoint(fast_bb);
+        Value* data = B.CreateLoad(opaque_ptr(), vec_field(vptr, 0));
+        B.CreateStore(slot_word,
+                      B.CreateInBoundsGEP(B.getInt64Ty(), data, len));
+        B.CreateStore(B.CreateAdd(len, B.getInt64(1)), vec_field(vptr, 8));
+        B.CreateBr(done_bb);
+        B.SetInsertPoint(slow_bb);
+        B.CreateCall(xprt("xprt_vec_push", B.getVoidTy(),
+                          {opaque_ptr(), opaque_ptr()}),
+                     {vptr, B.CreateIntToPtr(slot_word, opaque_ptr())});
+        B.CreateBr(done_bb);
+        B.SetInsertPoint(done_bb);
+    }
+    // Raw element word (as ptr, matching xprt_vec_get's return).
+    Value* vec_get_inline(Value* vptr, Value* idx,
+                          const char* oob_msg = "Vec.get: index out of range") {
+        Function* curf = B.GetInsertBlock()->getParent();
+        BasicBlock* ok_bb = BasicBlock::Create(ctx, "vec_get_ok", curf);
+        BasicBlock* oob_bb = BasicBlock::Create(ctx, "vec_get_oob", curf);
+        BasicBlock* chk_bb = BasicBlock::Create(ctx, "vec_get_chk", curf);
+        B.CreateCondBr(B.CreateICmpEQ(
+                           vptr, Constant::getNullValue(opaque_ptr())),
+                       oob_bb, chk_bb);
+        B.SetInsertPoint(chk_bb);
+        Value* len = B.CreateLoad(B.getInt64Ty(), vec_field(vptr, 8));
+        Value* in_range = B.CreateAnd(B.CreateICmpSGE(idx, B.getInt64(0)),
+                                      B.CreateICmpSLT(idx, len));
+        B.CreateCondBr(in_range, ok_bb, oob_bb);
+        B.SetInsertPoint(oob_bb);
+        B.CreateCall(xprt("xprt_panic", B.getVoidTy(), {xpstr_ptr_ty()}),
+                     {make_str_literal(oob_msg)});
+        B.CreateUnreachable();
+        B.SetInsertPoint(ok_bb);
+        Value* data = B.CreateLoad(opaque_ptr(), vec_field(vptr, 0));
+        Value* word = B.CreateLoad(
+            B.getInt64Ty(), B.CreateInBoundsGEP(B.getInt64Ty(), data, idx));
+        return B.CreateIntToPtr(word, opaque_ptr());
+    }
+    Value* vec_len_inline(Value* vptr) {
+        Function* curf = B.GetInsertBlock()->getParent();
+        BasicBlock* null_bb = BasicBlock::Create(ctx, "vec_len_null", curf);
+        BasicBlock* load_bb = BasicBlock::Create(ctx, "vec_len_load", curf);
+        BasicBlock* done_bb = BasicBlock::Create(ctx, "vec_len_done", curf);
+        B.CreateCondBr(B.CreateICmpEQ(
+                           vptr, Constant::getNullValue(opaque_ptr())),
+                       null_bb, load_bb);
+        B.SetInsertPoint(null_bb);
+        B.CreateBr(done_bb);
+        B.SetInsertPoint(load_bb);
+        Value* len = B.CreateLoad(B.getInt64Ty(), vec_field(vptr, 8));
+        B.CreateBr(done_bb);
+        B.SetInsertPoint(done_bb);
+        PHINode* phi = B.CreatePHI(B.getInt64Ty(), 2);
+        phi->addIncoming(B.getInt64(0), null_bb);
+        phi->addIncoming(len, load_bb);
+        return phi;
+    }
     FunctionCallee xprt_str_from_int() {
         return xprt("xprt_str_from_int", xpstr_ptr_ty(), {B.getInt64Ty()});
     }
@@ -1173,6 +1248,32 @@ public:
     FunctionCallee xprt_str_eq_cstr() {
         return xprt("xprt_str_eq_cstr", B.getInt1Ty(),
                     {xpstr_ptr_ty(), opaque_ptr()});
+    }
+
+    // Global constant char* for a literal (no XpStr allocation):
+    // the append fast path appends straight from rodata.
+    Value* make_cstr_literal(const std::string& s) {
+        Constant* cstr = ConstantDataArray::getString(ctx, s, true);
+        auto* gv = new GlobalVariable(M, cstr->getType(), true,
+                    GlobalValue::PrivateLinkage, cstr, ".xpcstr");
+        gv->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+        return B.CreateConstGEP2_32(cstr->getType(), gv, 0, 0);
+    }
+    // Append rhs (an AST node) onto cur in place; a string
+    // literal rhs appends from rodata with no temporary XpStr.
+    Value* append_value(Value* cur, const ASTNode& rhs_node) {
+        if (rhs_node.kind == NodeKind::StringLit) {
+            return B.CreateCall(
+                xprt("xprt_str_append_cstr", xpstr_ptr_ty(),
+                     {xpstr_ptr_ty(), opaque_ptr(), B.getInt64Ty()}),
+                {cur, make_cstr_literal(rhs_node.value),
+                 B.getInt64((int64_t)rhs_node.value.size())});
+        }
+        Value* rhs = gen_expr(rhs_node);
+        return B.CreateCall(
+            xprt("xprt_str_append_assign", xpstr_ptr_ty(),
+                 {xpstr_ptr_ty(), xpstr_ptr_ty()}),
+            {cur, rhs});
     }
 
     // ── String literal → global constant + xprt_str_new ──────
@@ -1462,7 +1563,7 @@ public:
             define_param(pdecls[i]->value, params[i], fn->getArg((unsigned)i + 1));
         if (body.kind == NodeKind::Block) {
             gen_block(body, fn);
-            if (!B.GetInsertBlock()->getTerminator()) {
+            if (!xp_has_terminator(B.GetInsertBlock())) {
                 if (ret_ty->isVoidTy()) {
                     emit_copy_outs();
                     emit_owned_releases();
@@ -1883,6 +1984,67 @@ public:
                 if (n.children.size() < 2) return B.getInt64(0);
                 std::string op = n.value;
                 const ASTNode& lhs = *n.children[0];
+                // String append fast path: `s += rhs` and
+                // `s = s + rhs` append in place with geometric
+                // capacity growth (xprt_str_append_assign) instead
+                // of copying the whole string every time. Sound
+                // because str copies are independent buffers (see
+                // deep_clone_value) and the assignment target is
+                // exactly the left operand's slot, so no other
+                // slot observes the mutation. For the `s = s + rhs`
+                // spelling rhs must be pure (no calls/assignments):
+                // the general form reads s before evaluating rhs,
+                // and a rhs that mutated s would observe a
+                // different value through the in-place path. The
+                // `+=` spelling evaluates rhs first on every
+                // backend, so it needs no purity restriction.
+                std::function<bool(const ASTNode&)> pure_expr =
+                    [&](const ASTNode& e) -> bool {
+                    if (e.kind == NodeKind::CallExpr ||
+                        e.kind == NodeKind::AssignExpr ||
+                        e.kind == NodeKind::ProcExpr ||
+                        e.kind == NodeKind::AwaitExpr)
+                        return false;
+                    for (auto& c : e.children)
+                        if (c && !pure_expr(*c)) return false;
+                    return true;
+                };
+                std::function<bool(const ASTNode&, const ASTNode&)> same_place =
+                    [&](const ASTNode& a, const ASTNode& b) -> bool {
+                    if (a.kind != b.kind) return false;
+                    if (a.kind == NodeKind::Identifier)
+                        return a.value == b.value;
+                    if (a.kind == NodeKind::MemberExpr)
+                        return a.value == b.value &&
+                               a.children.size() == 1 && b.children.size() == 1 &&
+                               a.children[0] && b.children[0] &&
+                               same_place(*a.children[0], *b.children[0]);
+                    if (a.kind == NodeKind::IndexExpr)
+                        return a.children.size() == 2 && b.children.size() == 2 &&
+                               a.children[0] && b.children[0] &&
+                               a.children[1] && b.children[1] &&
+                               same_place(*a.children[0], *b.children[0]) &&
+                               a.children[1]->kind == b.children[1]->kind &&
+                               a.children[1]->value == b.children[1]->value &&
+                               (a.children[1]->kind == NodeKind::Identifier ||
+                                a.children[1]->kind == NodeKind::IntLit);
+                    return false;
+                };
+                // The rhs of an append-shaped assignment, or
+                // nullptr: `lhs += rhs`, or `lhs = lhs + rhs`
+                // with pure rhs.
+                auto append_rhs = [&]() -> const ASTNode* {
+                    if (op == "+=") return n.children[1].get();
+                    if (op != "=") return nullptr;
+                    const ASTNode& r = *n.children[1];
+                    if (r.kind != NodeKind::BinaryOp || r.value != "+" ||
+                        r.children.size() != 2 || !r.children[0] ||
+                        !r.children[1])
+                        return nullptr;
+                    if (!same_place(lhs, *r.children[0])) return nullptr;
+                    if (!pure_expr(*r.children[1])) return nullptr;
+                    return r.children[1].get();
+                };
                 // Vec index assignment: v[i] = x / v[i] op= x
                 if (lhs.kind == NodeKind::IndexExpr) {
                     if (lhs.children.size() != 2)
@@ -1895,6 +2057,32 @@ public:
                     Value* idx = gen_expr(*lhs.children[1]);
                     if (!idx->getType()->isIntegerTy(64))
                         idx = B.CreateSExtOrTrunc(idx, B.getInt64Ty());
+                    if (elem == "str" || elem == "string") {
+                        if (const ASTNode* arhs = append_rhs()) {
+                            // The raw element word IS the owned
+                            // XpStr*; append in place and store the
+                            // same pointer back (vec_get bounds-
+                            // checks with the contract panic). A
+                            // non-literal rhs evaluates first (the
+                            // += order); a literal has no effects.
+                            Value* rhs = arhs->kind == NodeKind::StringLit
+                                ? nullptr : gen_expr(*arhs);
+                            Value* cur = vec_get_inline(vptr, idx,
+                                                "Vec.set: index out of range");
+                            Value* val = rhs
+                                ? B.CreateCall(
+                                      xprt("xprt_str_append_assign",
+                                           xpstr_ptr_ty(),
+                                           {xpstr_ptr_ty(), xpstr_ptr_ty()}),
+                                      {cur, rhs})
+                                : append_value(cur, *arhs);
+                            B.CreateCall(
+                                xprt("xprt_vec_set", B.getVoidTy(),
+                                     {opaque_ptr(), B.getInt64Ty(), opaque_ptr()}),
+                                {vptr, idx, val});
+                            return val;
+                        }
+                    }
                     Value* rhs = gen_expr(*n.children[1]);
                     Value* val = rhs;
                     if (op != "=") {
@@ -1965,6 +2153,27 @@ public:
                 }
                 if (!ptr)
                     throw std::runtime_error("assignment target has no storage in the LLVM backend");
+                if (t == xpstr_ptr_ty()) {
+                    if (const ASTNode* arhs = append_rhs()) {
+                        // rhs first (the `+=` evaluation order on
+                        // every backend; the pure `s = s + rhs`
+                        // form cannot observe the difference).
+                        // Ownership of the slot's buffer stays with
+                        // the slot: no clone, no release.
+                        Value* rhs = arhs->kind == NodeKind::StringLit
+                            ? nullptr : gen_expr(*arhs);
+                        Value* cur = B.CreateLoad(t, ptr, name);
+                        Value* val = rhs
+                            ? B.CreateCall(
+                                  xprt("xprt_str_append_assign",
+                                       xpstr_ptr_ty(),
+                                       {xpstr_ptr_ty(), xpstr_ptr_ty()}),
+                                  {cur, rhs})
+                            : append_value(cur, *arhs);
+                        B.CreateStore(val, ptr);
+                        return val;
+                    }
+                }
                 Value* rhs = gen_expr(*n.children[1]);
                 Value* val = rhs;
                 if (op != "=") {
@@ -2037,8 +2246,16 @@ public:
                     // other backends' inference limits.)
                     std::string rsrc = static_src_of(*n.children[0]->children[0]);
                     Value* recv_handle = nullptr;
-                    if (is_container_src(rsrc))
+                    if (is_container_src(rsrc)) {
                         recv_handle = gen_expr(*n.children[0]->children[0]);
+                        const std::string& mname = n.children[0]->value;
+                        if (mname == "push" || mname == "set" ||
+                            mname == "add" || mname == "remove" ||
+                            mname == "remove_at" || mname == "pop" ||
+                            mname == "clear")
+                            recv_handle = materialize_container(
+                                *n.children[0]->children[0], rsrc, recv_handle);
+                    }
                     std::string elem = vec_elem_type(rsrc);
                     if (!elem.empty() && recv_handle) {
                         const std::string& method = n.children[0]->value;
@@ -2053,20 +2270,18 @@ public:
                             if (n.children.size() != 2)
                                 throw std::runtime_error("Vec.push takes exactly 1 argument");
                             Value* item = gen_expr(*n.children[1]);
-                            B.CreateCall(xprt("xprt_vec_push", B.getVoidTy(), {opaque_ptr(), opaque_ptr()}),
-                                         {vptr, B.CreateIntToPtr(store_element(item, elem,
-                                             is_fresh_value_expr(*n.children[1])), opaque_ptr())});
+                            vec_push_inline(vptr, store_element(item, elem,
+                                             is_fresh_value_expr(*n.children[1])));
                             return B.getInt64(0);
                         }
                         if (method == "len" || method == "size") {
-                            return B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {vptr});
+                            return vec_len_inline(vptr);
                         }
                         if (method == "get" || method == "at") {
                             if (n.children.size() != 2)
                                 throw std::runtime_error("Vec.get takes exactly 1 argument");
                             Value* idx = idx_arg(1);
-                            Value* raw = B.CreateCall(
-                                xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {vptr, idx});
+                            Value* raw = vec_get_inline(vptr, idx);
                             return load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
                         }
                         if (method == "set") {
@@ -2758,8 +2973,7 @@ public:
                 Value* idx = gen_expr(*n.children[1]);
                 if (!idx->getType()->isIntegerTy(64))
                     idx = B.CreateSExtOrTrunc(idx, B.getInt64Ty());
-                Value* raw = B.CreateCall(
-                    xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {vptr, idx});
+                Value* raw = vec_get_inline(vptr, idx);
                 return load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
             }
 
@@ -2884,21 +3098,8 @@ public:
                 // are rejected: their identity (NaN, -0.0) has no
                 // converged meaning across backends (the C++ backends
                 // reject them too).
-                if (auto kv = map_kv_type(n.value); !kv.first.empty()) {
-                    if (xphage::fntype::contains_fn_type(kv.first))
-                        throw std::runtime_error("Map key type '" + kv.first +
-                            "' contains a closure: closures cannot be Map keys (sema XP2064)");
-                    if (is_float_key(kv.first))
-                        throw std::runtime_error("Map key type '" + kv.first +
-                            "' is not supported (keys are int-family, bool, char, or str)");
-                    if (is_composite_src(kv.first))
-                        return B.CreateCall(
-                            xprt("xprt_hmap_new_blob_desc", opaque_ptr(), {opaque_ptr()}),
-                            {make_cstr(key_descriptor(kv.first))}, "map");
-                    return B.CreateCall(
-                        xprt("xprt_hmap_new", opaque_ptr(), {B.getInt64Ty()}),
-                        {B.getInt64(kv.first == "str" ? 1 : 0)}, "map");
-                }
+                if (auto kv = map_kv_type(n.value); !kv.first.empty())
+                    return spawn_map_handle(kv);
                 if (std::string se = set_elem_type(n.value); !se.empty()) {
                     if (xphage::fntype::contains_fn_type(se))
                         throw std::runtime_error("Set element type '" + se +
@@ -3225,7 +3426,7 @@ public:
                                    std::unordered_set<std::string>& visiting) {
         // Copying a closure shares its environment (shared-box capture
         // semantics): the "clone" is a refcount retain of the env.
-        // Likewise str is immutable and shared, retained on copy.
+        // Likewise str copies are independent buffers (cloned).
         if (is_fn_src(bt) || bt == "str" || bt == "string") return true;
         if (is_tuple_src(bt)) {
             for (auto& et : tuple_elem_types(bt))
@@ -3387,6 +3588,57 @@ public:
     // A fresh Set handle with the storage mode Set<elem_src> requires
     // (blob mode for composite elements, content mode for str, plain
     // slot mode otherwise) — shared by SpawnExpr and deep_clone_value.
+    Value* spawn_map_handle(const std::pair<std::string, std::string>& kv) {
+        if (xphage::fntype::contains_fn_type(kv.first))
+            throw std::runtime_error("Map key type '" + kv.first +
+                "' contains a closure: closures cannot be Map keys (sema XP2064)");
+        if (is_float_key(kv.first))
+            throw std::runtime_error("Map key type '" + kv.first +
+                "' is not supported (keys are int-family, bool, char, or str)");
+        if (is_composite_src(kv.first))
+            return B.CreateCall(
+                xprt("xprt_hmap_new_blob_desc", opaque_ptr(), {opaque_ptr()}),
+                {make_cstr(key_descriptor(kv.first))}, "map");
+        return B.CreateCall(
+            xprt("xprt_hmap_new", opaque_ptr(), {B.getInt64Ty()}),
+            {B.getInt64(kv.first == "str" ? 1 : 0)}, "map");
+    }
+    // A default (null) container handle — a forge field the spawn
+    // omitted — materialises on first mutating use and is stored
+    // back into its place, matching the C++ backends where the
+    // field is a real empty container. (Before this, Vec.push on
+    // a default field segfaulted and Map.set silently dropped
+    // the entry.) Read-only uses keep the null-as-empty runtime
+    // behaviour.
+    Value* materialize_container(const ASTNode& recv,
+                                 const std::string& rsrc, Value* handle) {
+        Place place = gen_place(recv);
+        if (!place.addr) return handle;
+        Function* curf = B.GetInsertBlock()->getParent();
+        BasicBlock* new_bb = BasicBlock::Create(ctx, "coll_new", curf);
+        BasicBlock* done_bb = BasicBlock::Create(ctx, "coll_ready", curf);
+        BasicBlock* have_bb = B.GetInsertBlock();
+        B.CreateCondBr(B.CreateICmpEQ(
+                           handle, Constant::getNullValue(opaque_ptr())),
+                       new_bb, done_bb);
+        B.SetInsertPoint(new_bb);
+        Value* fresh = nullptr;
+        if (!vec_elem_type(rsrc).empty())
+            fresh = B.CreateCall(xprt("xprt_vec_new", opaque_ptr(), {}), {}, "vec");
+        else if (auto kv = map_kv_type(rsrc); !kv.first.empty())
+            fresh = spawn_map_handle(kv);
+        else if (std::string se = set_elem_type(rsrc); !se.empty())
+            fresh = spawn_set_handle(se);
+        else
+            fresh = handle;
+        B.CreateStore(fresh, place.addr);
+        B.CreateBr(done_bb);
+        B.SetInsertPoint(done_bb);
+        PHINode* phi = B.CreatePHI(opaque_ptr(), 2);
+        phi->addIncoming(handle, have_bb);
+        phi->addIncoming(fresh, new_bb);
+        return phi;
+    }
     Value* spawn_set_handle(const std::string& elem_src) {
         if (xphage::fntype::contains_fn_type(elem_src))
             throw std::runtime_error("Set element type '" + elem_src +
@@ -3488,8 +3740,13 @@ public:
     Value* deep_clone_value(Value* v, const std::string& src) {
         std::string bt = base_type_name(src);
         if (bt == "str" || bt == "string") {
+            // Value semantics: a str copy is an independent buffer
+            // (like std::string on the C++ backends), never a shared
+            // retain — that is what makes the in-place append fast
+            // path (xprt_str_append_assign) sound.
             if (v->getType()->isPointerTy())
-                B.CreateCall(xprt("xprt_str_retain", B.getVoidTy(), {xpstr_ptr_ty()}), {v});
+                return B.CreateCall(
+                    xprt("xprt_str_clone", xpstr_ptr_ty(), {xpstr_ptr_ty()}), {v});
             return v;
         }
         if (is_fn_src(bt)) {

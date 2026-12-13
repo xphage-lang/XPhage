@@ -34,12 +34,13 @@
 //   could not offer.
 //
 // Semantics contract (identical on transpiler / LLVM / XIL)
-//   * Object key order is NOT preserved. Objects are `Map<str, Json>`
-//     inside, and Map enumeration order is unspecified (see the
-//     collections contract), so `json_stringify` emits object keys in
-//     sorted (byte-wise) order for determinism. `json_keys` also
-//     returns sorted keys. Duplicate keys in parsed input: the LAST
-//     occurrence wins (ordinary Map overwrite).
+//   * Object key order is NOT preserved on output. Objects are
+//     `Map<str, Json>` inside (insertion-ordered enumeration, see
+//     the collections contract), and `json_stringify` emits object
+//     keys in sorted (byte-wise) order for determinism.
+//     `json_keys` also returns sorted keys. Duplicate keys in
+//     parsed input: the LAST occurrence wins (ordinary Map
+//     overwrite, keeping the first insertion position).
 //   * Numbers are XPhage `float` (IEEE double). Parsing is exact for
 //     up to 15 significant digits and decimal exponents within +-22
 //     (the `str_parse_float` guarantee), within a few ulp beyond that.

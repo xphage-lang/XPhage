@@ -314,6 +314,510 @@ IRModule canonicalize_ir(IRModule mod) {
     return mod;
 }
 
+// ── Native optimizer, first pass ──────────────────────────────
+// Bounded, semantics-preserving IR cleanup shared by the x86_64
+// and AArch64 emitters (this is not an SSA rewrite):
+//   * block-local integer constant propagation + folding
+//     (arithmetic, bitwise, comparisons, and/or/not, brcond on a
+//     constant), invalidated by any call and by redefinition;
+//   * algebraic identities for plain int arithmetic
+//     (x+0, x*1, x*0, x/1, x%1, x&-1, shifts by 0, ...);
+//   * dead pure-instruction elimination (never Div/Mod: they can
+//     panic; never calls/stores/loads: they can have effects).
+// Sized-integer and float arithmetic are left untouched: their
+// wrapping/rounding rules are the emitters' business, and a
+// wrong fold is a silent wrong answer. Division/modulo by a
+// constant is strength-reduced in the emitters (magic multiply),
+// not here, so the panic contract stays in one place.
+IRModule optimize_ir(IRModule mod) {
+    auto int_lit = [](const std::string& o, int64_t& v) {
+        Literal l = parse_literal(o);
+        if (!l.is_literal || l.type.kind != Kind::Int) return false;
+        // A literal above INT64_MAX is a u64 value whose bit
+        // pattern parse_literal reports as negative: folding or
+        // substituting it as a signed constant would change the
+        // type the emitters infer (beam printed -1 for u64 max).
+        std::string core = o.substr(0, o.find('@'));
+        std::string digits;
+        for (char c : core) if (c != '_') digits += c;
+        if (!digits.empty() && digits[0] != '-' && digits[0] != '+') {
+            __int128 acc = 0;
+            int base = 10;
+            size_t i = 0;
+            if (digits.compare(0, 2, "0x") == 0 ||
+                digits.compare(0, 2, "0X") == 0) { base = 16; i = 2; }
+            else if (digits.compare(0, 2, "0b") == 0 ||
+                     digits.compare(0, 2, "0B") == 0) { base = 2; i = 2; }
+            for (; i < digits.size(); i++) {
+                char c = digits[i];
+                int d = c >= '0' && c <= '9' ? c - '0'
+                      : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                      : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+                if (d < 0 || d >= base) break;
+                acc = acc * base + d;
+                if (acc > (__int128)INT64_MAX) return false;
+            }
+        }
+        v = l.i;
+        return true;
+    };
+    auto plain_int = [](const IRInstr& ins) {
+        return ins.ty.empty() || ins.ty == "int" || ins.ty == "i64";
+    };
+    for (auto& fn : mod.functions) {
+        if (fn.blocks.empty()) continue;
+        for (auto& blk : fn.blocks) {
+            std::unordered_map<std::string, int64_t> konst;
+            std::vector<IRInstr> out;
+            auto subst = [&](std::string& o) {
+                if (!is_reg(o)) return;
+                auto it = konst.find(reg_name(o));
+                if (it != konst.end()) o = std::to_string(it->second);
+            };
+            for (auto ins : blk.instrs) {
+                bool is_call = ins.op == IROpcode::Call ||
+                               ins.op == IROpcode::TailCall ||
+                               ins.op == IROpcode::CallClosure;
+                // Substitute known constants into pure operands.
+                // Call operands are excluded: a ref/mut_ref argument
+                // must keep its slot address, not become a literal.
+                if (!is_call && ins.op != IROpcode::Phi &&
+                    ins.op != IROpcode::AddrOf &&
+                    ins.op != IROpcode::GEP && ins.op != IROpcode::GEPAddr &&
+                    ins.op != IROpcode::EnumMatch) {
+                    size_t n_sub = ins.operands.size();
+                    if (ins.op == IROpcode::Store && n_sub > 1)
+                        n_sub = 1; // operand[1] is the destination
+                    for (size_t i = 0; i < n_sub; i++) subst(ins.operands[i]);
+                }
+                bool folded = false;
+                int64_t fold_val = 0;
+                bool fold_bool = false;
+                bool bool_val = false;
+                if (plain_int(ins) && ins.operands.size() == 2 &&
+                    !ins.dest.empty()) {
+                    int64_t a, b;
+                    bool a_lit = int_lit(ins.operands[0], a);
+                    bool b_lit = int_lit(ins.operands[1], b);
+                    const std::string& op = ins.extra;
+                    bool bitwise = ins.op == IROpcode::Add &&
+                        (op == "&" || op == "|" || op == "^" ||
+                         op == "<<" || op == ">>");
+                    if (a_lit && b_lit &&
+                        (ins.op == IROpcode::Add || ins.op == IROpcode::Sub ||
+                         ins.op == IROpcode::Mul || ins.op == IROpcode::Div ||
+                         ins.op == IROpcode::Mod)) {
+                        uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
+                        bool ok = true;
+                        if (bitwise) {
+                            if (op == "&") fold_val = (int64_t)(ua & ub);
+                            else if (op == "|") fold_val = (int64_t)(ua | ub);
+                            else if (op == "^") fold_val = (int64_t)(ua ^ ub);
+                            else if (op == "<<")
+                                fold_val = (int64_t)(ua << (b & 63));
+                            else fold_val = a >> (b & 63);
+                        } else if (ins.op == IROpcode::Add)
+                            fold_val = (int64_t)(ua + ub);
+                        else if (ins.op == IROpcode::Sub)
+                            fold_val = (int64_t)(ua - ub);
+                        else if (ins.op == IROpcode::Mul)
+                            fold_val = (int64_t)(ua * ub);
+                        else if (b == 0 || (a == INT64_MIN && b == -1))
+                            ok = false; // panic stays a runtime panic
+                        else if (ins.op == IROpcode::Div) fold_val = a / b;
+                        else fold_val = a % b;
+                        folded = ok;
+                    } else if (a_lit && b_lit &&
+                               (ins.op == IROpcode::Eq || ins.op == IROpcode::Ne ||
+                                ins.op == IROpcode::Lt || ins.op == IROpcode::Le ||
+                                ins.op == IROpcode::Gt || ins.op == IROpcode::Ge)) {
+                        fold_bool = true;
+                        bool_val = ins.op == IROpcode::Eq ? a == b
+                                 : ins.op == IROpcode::Ne ? a != b
+                                 : ins.op == IROpcode::Lt ? a < b
+                                 : ins.op == IROpcode::Le ? a <= b
+                                 : ins.op == IROpcode::Gt ? a > b : a >= b;
+                    } else if ((ins.op == IROpcode::And ||
+                                ins.op == IROpcode::Or) && a_lit && b_lit) {
+                        fold_bool = true;
+                        bool_val = ins.op == IROpcode::And
+                            ? (a != 0 && b != 0) : (a != 0 || b != 0);
+                    } else if (!bitwise && ins.op != IROpcode::Div &&
+                               ins.op != IROpcode::Mod &&
+                               (a_lit != b_lit)) {
+                        // Algebraic identities: one constant side.
+                        int64_t c = a_lit ? a : b;
+                        const std::string& x =
+                            a_lit ? ins.operands[1] : ins.operands[0];
+                        const std::string* ident = nullptr;
+                        bool zero_result = false;
+                        if (ins.op == IROpcode::Add && c == 0) ident = &x;
+                        else if (ins.op == IROpcode::Sub && b_lit && c == 0)
+                            ident = &x;
+                        else if (ins.op == IROpcode::Mul && c == 1) ident = &x;
+                        else if (ins.op == IROpcode::Mul && c == 0)
+                            zero_result = true;
+                        if (ident || zero_result) {
+                            IRInstr st;
+                            st.op = IROpcode::Store;
+                            st.dest = ins.dest;
+                            st.operands = {zero_result ? std::string("0")
+                                                       : *ident,
+                                           ins.dest};
+                            st.extra = "=";
+                            st.line = ins.line;
+                            ins = st;
+                            if (zero_result) {
+                                konst[reg_name(ins.operands[1])] = 0;
+                            } else {
+                                konst.erase(reg_name(ins.operands[1]));
+                            }
+                            out.push_back(ins);
+                            continue;
+                        }
+                    } else if (bitwise && b_lit) {
+                        const std::string& x = ins.operands[0];
+                        const std::string* ident = nullptr;
+                        bool zero_result = false;
+                        if (op == "&" && b == -1) ident = &x;
+                        else if (op == "&" && b == 0) zero_result = true;
+                        else if ((op == "|" || op == "^") && b == 0)
+                            ident = &x;
+                        else if ((op == "<<" || op == ">>") && (b & 63) == 0)
+                            ident = &x;
+                        if (ident || zero_result) {
+                            IRInstr st;
+                            st.op = IROpcode::Store;
+                            st.dest = ins.dest;
+                            st.operands = {zero_result ? std::string("0")
+                                                       : *ident,
+                                           ins.dest};
+                            st.extra = "=";
+                            st.line = ins.line;
+                            ins = st;
+                            if (zero_result)
+                                konst[reg_name(ins.operands[1])] = 0;
+                            else
+                                konst.erase(reg_name(ins.operands[1]));
+                            out.push_back(ins);
+                            continue;
+                        }
+                    } else if (ins.op == IROpcode::Div && b_lit && b == 1) {
+                        IRInstr st;
+                        st.op = IROpcode::Store;
+                            st.dest = ins.dest;
+                        st.operands = {ins.operands[0], ins.dest};
+                        st.extra = "=";
+                        st.line = ins.line;
+                        konst.erase(reg_name(ins.dest));
+                        out.push_back(st);
+                        continue;
+                    } else if (ins.op == IROpcode::Mod && b_lit &&
+                               (b == 1 || b == -1)) {
+                        // x % 1 == x % -1 == 0 for every x except
+                        // INT64_MIN % -1, which panics in the
+                        // language: only fold b == 1.
+                        if (b == 1) {
+                            IRInstr st;
+                            st.op = IROpcode::Store;
+                            st.dest = ins.dest;
+                            st.operands = {"0", ins.dest};
+                            st.extra = "=";
+                            st.line = ins.line;
+                            konst[reg_name(ins.dest)] = 0;
+                            out.push_back(st);
+                            continue;
+                        }
+                    }
+                }
+                if (folded || fold_bool) {
+                    IRInstr st;
+                    st.op = IROpcode::Store;
+                            st.dest = ins.dest;
+                    st.operands = {fold_bool
+                                       ? std::string(bool_val ? "true"
+                                                              : "false")
+                                       : std::to_string(fold_val),
+                                   ins.dest};
+                    st.extra = "=";
+                    st.line = ins.line;
+                    if (folded) konst[reg_name(ins.dest)] = fold_val;
+                    else konst.erase(reg_name(ins.dest));
+                    out.push_back(st);
+                    continue;
+                }
+                if (ins.op == IROpcode::BrCond &&
+                    ins.operands.size() == 3) {
+                    int64_t c;
+                    Literal l = parse_literal(ins.operands[0]);
+                    bool known = int_lit(ins.operands[0], c) ||
+                        (l.is_literal && l.type.kind == Kind::Bool &&
+                         (c = l.i, true));
+                    if (known) {
+                        IRInstr br;
+                        br.op = IROpcode::Br;
+                        br.operands = {ins.operands[c != 0 ? 1 : 2]};
+                        br.line = ins.line;
+                        out.push_back(br);
+                        continue;
+                    }
+                }
+                // Invalidation / constant definition tracking.
+                if (is_call) konst.clear();
+                if (!ins.dest.empty()) konst.erase(reg_name(ins.dest));
+                if (ins.op == IROpcode::Store &&
+                    ins.operands.size() == 2) {
+                    bool plain = ins.extra == "=" || ins.extra.empty() ||
+                        (ins.extra != "+=" && ins.extra != "-=" &&
+                         ins.extra != "*=" && ins.extra != "/=" &&
+                         ins.extra != "%=" && ins.extra != "&=" &&
+                         ins.extra != "|=" && ins.extra != "^=" &&
+                         ins.extra != "<<=" && ins.extra != ">>=" &&
+                         ins.extra != "str_append");
+                    int64_t v;
+                    if (plain && int_lit(ins.operands[0], v))
+                        konst[reg_name(ins.operands[1])] = v;
+                    else
+                        konst.erase(reg_name(ins.operands[1]));
+                }
+                if (ins.op == IROpcode::EnumMatch &&
+                    ins.operands.size() >= 2)
+                    konst.erase(reg_name(ins.operands[1]));
+                out.push_back(ins);
+            }
+            blk.instrs = std::move(out);
+        }
+        // Temp-destination forwarding + dead pure-instruction
+        // elimination to a fixpoint. An arithmetic/comparison
+        // temp whose only use is a plain store into a variable
+        // writes the variable directly (sum = sum + x paid a
+        // temp store + reload per loop iteration).
+        for (int round = 0; round < 8; round++) {
+            {
+                std::unordered_map<std::string, int> uses0;
+                std::unordered_set<std::string> store_dsts0;
+                for (auto& blk : fn.blocks) for (auto& ins : blk.instrs) {
+                    for (size_t i = 0; i < ins.operands.size(); i++) {
+                        if (ins.op == IROpcode::Store && i == 1) {
+                            store_dsts0.insert(reg_name(ins.operands[i]));
+                            continue;
+                        }
+                        if (ins.op == IROpcode::EnumMatch && i == 1)
+                            continue;
+                        if (is_reg(ins.operands[i]))
+                            uses0[reg_name(ins.operands[i])]++;
+                    }
+                }
+                for (auto& blk : fn.blocks) {
+                    std::vector<IRInstr> kept;
+                    for (size_t ii = 0; ii < blk.instrs.size(); ii++) {
+                        IRInstr ins = blk.instrs[ii];
+                        bool fwd = (ins.op == IROpcode::Add ||
+                            ins.op == IROpcode::Sub ||
+                            ins.op == IROpcode::Mul ||
+                            ins.op == IROpcode::Div ||
+                            ins.op == IROpcode::Mod ||
+                            ins.op == IROpcode::Eq ||
+                            ins.op == IROpcode::Ne ||
+                            ins.op == IROpcode::Lt ||
+                            ins.op == IROpcode::Le ||
+                            ins.op == IROpcode::Gt ||
+                            ins.op == IROpcode::Ge ||
+                            ins.op == IROpcode::And ||
+                            ins.op == IROpcode::Or ||
+                            ins.op == IROpcode::Not) &&
+                            plain_int(ins) && !ins.dest.empty() &&
+                            uses0[reg_name(ins.dest)] == 1 &&
+                            !store_dsts0.count(reg_name(ins.dest)) &&
+                            ii + 1 < blk.instrs.size() &&
+                            blk.instrs[ii + 1].op == IROpcode::Store &&
+                            blk.instrs[ii + 1].operands.size() == 2 &&
+                            blk.instrs[ii + 1].operands[0] == ins.dest &&
+                            blk.instrs[ii + 1].operands[1] != ins.dest &&
+                            (blk.instrs[ii + 1].extra == "=" ||
+                             blk.instrs[ii + 1].extra.empty() ||
+                             (blk.instrs[ii + 1].extra != "+=" &&
+                              blk.instrs[ii + 1].extra != "-=" &&
+                              blk.instrs[ii + 1].extra != "*=" &&
+                              blk.instrs[ii + 1].extra != "/=" &&
+                              blk.instrs[ii + 1].extra != "%=" &&
+                              blk.instrs[ii + 1].extra != "str_append"));
+                        // String concat must not forward into an
+                        // owned slot directly: the plain store's
+                        // copy-in is what makes the slot own its
+                        // buffer. plain_int + a str literal operand
+                        // is the concat shape; exclude it. (A str
+                        // register operand with plain_int ty cannot
+                        // be valid int arithmetic.)
+                        if (fwd) {
+                            for (auto& o : ins.operands) {
+                                Literal l = parse_literal(o);
+                                if (l.is_literal &&
+                                    l.type.kind == Kind::Str)
+                                    fwd = false;
+                            }
+                        }
+                        if (fwd) {
+                            ins.dest = blk.instrs[ii + 1].operands[1];
+                            kept.push_back(ins);
+                            ii++; // drop the store
+                            continue;
+                        }
+                        kept.push_back(ins);
+                    }
+                    blk.instrs = std::move(kept);
+                }
+            }
+            std::unordered_map<std::string, int> uses;
+            std::unordered_set<std::string> store_dsts;
+            for (auto& blk : fn.blocks) for (auto& ins : blk.instrs) {
+                for (size_t i = 0; i < ins.operands.size(); i++) {
+                    if (ins.op == IROpcode::Store && i == 1) {
+                        store_dsts.insert(reg_name(ins.operands[i]));
+                        continue;
+                    }
+                    if (ins.op == IROpcode::EnumMatch && i == 1) continue;
+                    if (is_reg(ins.operands[i]))
+                        uses[reg_name(ins.operands[i])]++;
+                }
+            }
+            bool changed = false;
+            for (auto& blk : fn.blocks) {
+                std::vector<IRInstr> kept;
+                for (auto& ins : blk.instrs) {
+                    bool pure = ins.op == IROpcode::Add ||
+                        ins.op == IROpcode::Sub || ins.op == IROpcode::Mul ||
+                        ins.op == IROpcode::Eq || ins.op == IROpcode::Ne ||
+                        ins.op == IROpcode::Lt || ins.op == IROpcode::Le ||
+                        ins.op == IROpcode::Gt || ins.op == IROpcode::Ge ||
+                        ins.op == IROpcode::And || ins.op == IROpcode::Or ||
+                        ins.op == IROpcode::Not;
+                    // String concat is an Add with a str operand:
+                    // it allocates, but a dead result is still
+                    // unobservable except for the leak the frame
+                    // release would have freed. Keep it unless the
+                    // operands are plainly integer.
+                    if (pure && ins.op == IROpcode::Add) {
+                        for (auto& o : ins.operands) {
+                            Literal l = parse_literal(o);
+                            if (l.is_literal &&
+                                l.type.kind == Kind::Str)
+                                pure = false;
+                        }
+                        if (!plain_int(ins)) pure = false;
+                    }
+                    if (pure && !ins.dest.empty() &&
+                        !uses.count(reg_name(ins.dest)) &&
+                        !store_dsts.count(reg_name(ins.dest))) {
+                        changed = true;
+                        continue;
+                    }
+                    kept.push_back(ins);
+                }
+                blk.instrs = std::move(kept);
+            }
+            if (!changed) break;
+        }
+    }
+    return mod;
+}
+
+// Signed division by a constant via magic multiplication
+// (Hacker's Delight): q = mulhi(M, n), adjust, arithmetic shift,
+// sign correction. Valid for d not in {0, 1, -1}; those keep the
+// hardware path (0 and INT64_MIN / -1 panic by contract).
+struct DivMagic { int64_t m; int s; };
+DivMagic div_magic_for(int64_t d) {
+    uint64_t ad = d < 0 ? (uint64_t)(-(d + 1)) + 1 : (uint64_t)d;
+    uint64_t t = 0x8000000000000000ULL + (d < 0 ? 1 : 0);
+    uint64_t anc = t - 1 - t % ad;
+    int p = 63;
+    uint64_t q1 = 0x8000000000000000ULL / anc;
+    uint64_t r1 = 0x8000000000000000ULL % anc;
+    uint64_t q2 = 0x8000000000000000ULL / ad;
+    uint64_t r2 = 0x8000000000000000ULL % ad;
+    uint64_t delta;
+    do {
+        p++;
+        q1 *= 2; r1 *= 2; if (r1 >= anc) { q1++; r1 -= anc; }
+        q2 *= 2; r2 *= 2; if (r2 >= ad) { q2++; r2 -= ad; }
+        delta = ad - r2;
+    } while (q1 < delta || (q1 == delta && r1 == 0));
+    int64_t m = (int64_t)(q2 + 1);
+    if (d < 0) m = -m;
+    return {m, p - 64};
+}
+
+// Which frame slots must be zero-initialised in the prologue?
+// Owned str/closure/aggregate slots are read by the frame
+// release at every return, so they always are (must_zero).
+// Any other slot whose every use is preceded by a definition in
+// the entry block, or in the same block as the use, can skip
+// zeroing (recursive fib paid a store per slot per call).
+// Everything else keeps the defined-as-0 behaviour.
+std::unordered_set<std::string> slots_needing_zero(
+        const IRFunction& fn,
+        const std::unordered_set<std::string>& must_zero) {
+    std::unordered_set<std::string> need = must_zero;
+    std::unordered_set<std::string> params;
+    for (auto& p : fn.params) params.insert(p.name);
+    // entry_defs: defined in entry block; entry_first_use_ok:
+    // no entry use before its entry definition.
+    std::unordered_set<std::string> entry_defs;
+    std::unordered_set<std::string> entry_bad;
+    if (!fn.blocks.empty()) {
+        std::unordered_set<std::string> defined = params;
+        for (auto& ins : fn.blocks[0].instrs) {
+            for (size_t i = 0; i < ins.operands.size(); i++) {
+                if (ins.op == IROpcode::Store && i == 1) continue;
+                if (ins.op == IROpcode::EnumMatch && i == 1) continue;
+                if (is_reg(ins.operands[i]) &&
+                    !defined.count(reg_name(ins.operands[i])))
+                    entry_bad.insert(reg_name(ins.operands[i]));
+            }
+            if (!ins.dest.empty()) {
+                defined.insert(reg_name(ins.dest));
+                entry_defs.insert(reg_name(ins.dest));
+            }
+            if (ins.op == IROpcode::Store && ins.operands.size() == 2) {
+                defined.insert(reg_name(ins.operands[1]));
+                entry_defs.insert(reg_name(ins.operands[1]));
+            }
+            if (ins.op == IROpcode::EnumMatch &&
+                ins.operands.size() >= 2) {
+                defined.insert(reg_name(ins.operands[1]));
+                entry_defs.insert(reg_name(ins.operands[1]));
+            }
+        }
+    }
+    // For uses outside entry: safe iff defined in entry (dominates
+    // every block) or defined earlier in the same block.
+    for (size_t bi = 1; bi < fn.blocks.size(); bi++) {
+        std::unordered_set<std::string> defined = entry_defs;
+        for (auto& p : fn.params) defined.insert(p.name);
+        for (auto& ins : fn.blocks[bi].instrs) {
+            for (size_t i = 0; i < ins.operands.size(); i++) {
+                if (ins.op == IROpcode::Store && i == 1) continue;
+                if (ins.op == IROpcode::EnumMatch && i == 1) continue;
+                if (is_reg(ins.operands[i]) &&
+                    !defined.count(reg_name(ins.operands[i])))
+                    need.insert(reg_name(ins.operands[i]));
+            }
+            if (!ins.dest.empty()) defined.insert(reg_name(ins.dest));
+            if (ins.op == IROpcode::Store && ins.operands.size() == 2)
+                defined.insert(reg_name(ins.operands[1]));
+            if (ins.op == IROpcode::EnumMatch &&
+                ins.operands.size() >= 2)
+                defined.insert(reg_name(ins.operands[1]));
+        }
+    }
+    for (auto& n : entry_bad)
+        if (!params.count(n)) need.insert(n);
+    for (auto& n : params) need.erase(n);
+    for (auto& n : must_zero) need.insert(n);
+    return need;
+}
+
 // ── Verifier ──────────────────────────────────────────────────
 std::vector<std::string> verify_ir(const IRModule& mod) {
     std::vector<std::string> errors;
@@ -507,6 +1011,17 @@ struct Emitter {
     void test_rr(int a, int c) { rex(true, c, a); b(0x85); b(0xC0 | ((c & 7) << 3) | (a & 7)); }
     void imul_rr(int dst, int src) { rex(true, dst, src); b(0x0F); b(0xAF); b(0xC0 | ((dst & 7) << 3) | (src & 7)); }
     void idiv_r(int src) { rex(true, 0, src); b(0xF7); b(0xF8 | (src & 7)); } // /7
+    void imul_r(int src) { rex(true, 0, src); b(0xF7); b(0xE8 | (src & 7)); } // /5: rdx:rax = rax*src
+    // imul dst, src, imm32
+    void imul_imm(int dst, int src, int32_t imm) {
+        rex(true, dst, src); b(0x69);
+        b(0xC0 | ((dst & 7) << 3) | (src & 7)); imm32(imm);
+    }
+    // shl/shr/sar dst, imm8 (digit /4 /5 /7)
+    void shift_imm(int digit, int dst, int imm) {
+        rex(true, 0, dst); b(0xC1);
+        b(0xC0 | (digit << 3) | (dst & 7)); b((uint8_t)imm);
+    }
     void div_r(int src) { rex(true, 0, src); b(0xF7); b(0xF0 | (src & 7)); }  // /6
     void cqo() { bytes({0x48, 0x99}); }
     void neg_r(int r) { rex(true, 0, r); b(0xF7); b(0xD8 | (r & 7)); }
@@ -593,6 +1108,20 @@ struct Emitter {
         rex(true, src, dst); b(0x89);
         if (disp >= -128 && disp <= 127) { b(0x40 | ((src & 7) << 3) | (dst & 7)); b((uint8_t)disp); }
         else { b(0x80 | ((src & 7) << 3) | (dst & 7)); imm32(disp); }
+    }
+    // mov dst, [base + idx*8] (idx must not be rsp)
+    void load_indexed(int dst, int base, int idx) {
+        rex(true, dst, base);
+        if (idx >= 8) text[text.size() - 1] |= 0x02; // REX.X
+        b(0x8B); b(0x00 | ((dst & 7) << 3) | 4);
+        b(0xC0 | ((idx & 7) << 3) | (base & 7));
+    }
+    // mov [base + idx*8], src (idx must not be rsp)
+    void store_indexed(int base, int idx, int src) {
+        rex(true, src, base);
+        if (idx >= 8) text[text.size() - 1] |= 0x02; // REX.X
+        b(0x89); b(0x00 | ((src & 7) << 3) | 4);
+        b(0xC0 | ((idx & 7) << 3) | (base & 7));
     }
     // lea reg, [rip + sym] (PC32, addend -4)
     void lea_sym(int reg, const std::string& sym) {
@@ -1414,6 +1943,8 @@ struct FnGen {
         if (callee == "xp_to_string" || callee == "iter_has_next")
             return callee == "xp_to_string" ? vt_simple(Kind::Str) : vt_simple(Kind::Bool);
         if (callee == "$cast") return type_from_name(ins.ty);
+        if (callee == "$str_append_at" || callee == "$str_append_at_ptr")
+            return vt_simple(Kind::Str);
         if (callee == "panic") return vt_simple(Kind::Void);
         auto it = cg.fns.find(callee);
         if (it != cg.fns.end()) return it->second.ret;
@@ -1424,7 +1955,8 @@ struct FnGen {
         std::set<std::string> names;
         for (auto& p : fn.params) names.insert(p.name);
         for (auto& blk : fn.blocks) for (auto& ins : blk.instrs) {
-            if (!ins.dest.empty()) names.insert(reg_name(ins.dest));
+            if (!ins.dest.empty() && !cg.globals.count(reg_name(ins.dest)))
+                names.insert(reg_name(ins.dest));
             // EnumMatch payload binding is a definition too.
             if (ins.op == IROpcode::EnumMatch && ins.operands.size() >= 2 &&
                 !ins.operands[1].empty())
@@ -1659,8 +2191,12 @@ struct FnGen {
         return true;
     }
     // Deterministic ownership (Stage 5): every str/closure slot
-    // store retains the new value and releases the overwritten
-    // one; every such local slot is released before return.
+    // store copies the new value in (str: an independent clone,
+    // matching std::string value semantics on the C++ backends —
+    // a shared refcounted buffer would make in-place string
+    // append observable through aliases; closure: retain) and
+    // releases the overwritten one; every such local slot is
+    // released before return.
     // arg_temp(31) is reserved as the ownership staging slot.
     static bool owned_kind(Kind k) { return k == Kind::Str || k == Kind::Closure; }
     void call_retain_release(Kind k, bool retain) {
@@ -1672,10 +2208,27 @@ struct FnGen {
         e().externs.insert(sym);
         e().call_sym(sym);
     }
-    void retain_rax(Kind k) {
-        stage_rax(31);
-        call_retain_release(k, true);
-        e().load_slot(0, arg_temp(31));
+    // Copy a str/closure word in rax into a fresh owned word:
+    // str clones (result in rax), closure retains (same pointer).
+    void copy_in_rax(Kind k) {
+        if (k == Kind::Str) {
+            e().mov_rr(7, 0);
+            e().externs.insert("xprt_str_clone");
+            e().call_sym("xprt_str_clone");
+        } else {
+            stage_rax(31);
+            call_retain_release(k, true);
+            e().load_slot(0, arg_temp(31));
+        }
+    }
+    // panic(msg) + ud2, the shared runtime panic shape.
+    void emit_panic_msg(const std::string& msg) {
+        std::string sym = e().intern_rodata(msg, true);
+        e().lea_sym(7, sym);
+        e().externs.insert("xprt_str_new"); e().call_sym("xprt_str_new");
+        e().mov_rr(7, 0);
+        e().externs.insert("xprt_panic"); e().call_sym("xprt_panic");
+        e().bytes({0x0F, 0x0B});
     }
     void release_rax(Kind k) { call_retain_release(k, false); }
     // Free the aggregate pointer in rax per its descriptor
@@ -1812,14 +2365,18 @@ struct FnGen {
         return true;
     }
     // Copy a value word in rax for storage into an aggregate
-    // slot/element/payload: agg deep-clone, str/closure retain.
+    // slot/element/payload: agg deep-clone, str clone,
+    // closure retain.
     bool copy_word_rax(VType t) {
         if (t.kind == Kind::Agg) return clone_agg_rax(t.name);
-        if (owned_kind(t.kind)) retain_rax(t.kind);
+        if (owned_kind(t.kind)) copy_in_rax(t.kind);
         return true;
     }
     // Store rax/xmm0 (already converted to t) into dest register/global.
-    bool store_dest(const std::string& dest, VType t) {
+    // plain=true stores the word as-is (no copy-in, no release of
+    // the displaced value): the string-append fast path, where the
+    // slot keeps owning the same (grown) buffer.
+    bool store_dest(const std::string& dest, VType t, bool plain = false) {
         // GEP field reference: write through the field address.
         // The displaced field value is freed/released: field
         // stores copy in (emit_store clones aggregates, retain
@@ -1828,9 +2385,9 @@ struct FnGen {
         // A fresh spawn block's field word is zero (free is
         // NULL-safe), so construction stores are unaffected.
         if (field_refs.count(reg_name(dest)) && slot.count(reg_name(dest))) {
-            if (owned_kind(t.kind)) retain_rax(t.kind);
+            if (!plain && owned_kind(t.kind)) copy_in_rax(t.kind);
             if (t.kind == Kind::Float) e().movq_rax_xmm(0);
-            if (owned_kind(t.kind) || t.kind == Kind::Agg) {
+            if (!plain && (owned_kind(t.kind) || t.kind == Kind::Agg)) {
                 stage_rax(31);
                 e().load_slot(0, slot[reg_name(dest)]); // rax = &field
                 e().load_ptr_off(0, 0, 0);              // rax = old value
@@ -1843,8 +2400,11 @@ struct FnGen {
             e().store_ptr_off(0, 0, 1);
             return true;
         }
-        if (owned_kind(t.kind)) {
-            // retain new, release old, then store
+        if (!plain && owned_kind(t.kind)) {
+            // Copy the new value in FIRST (a str clone reads the
+            // source buffer), then release the displaced value:
+            // self-assignment s = s must not free before cloning.
+            copy_in_rax(t.kind);
             stage_rax(31);
             std::string n0 = reg_name(dest);
             auto cap0 = captures_.find(n0);
@@ -1865,9 +2425,8 @@ struct FnGen {
                 }
             }
             e().load_slot(0, arg_temp(31));
-            retain_rax(t.kind);
         }
-        if (t.kind == Kind::Agg) {
+        if (!plain && t.kind == Kind::Agg) {
             // Overwriting an aggregate frees the displaced value
             // (the new one in rax is a fresh clone or block, never
             // an alias of the old): a uniquely-owned local slot, a
@@ -2004,10 +2563,23 @@ struct FnGen {
         e().push_r(5);                 // push rbp
         e().mov_rr(5, 4);              // mov rbp, rsp
         e().sub_rsp(frame_size);
-        // zero all slots (uninitialized reads are defined as 0,
-        // matching the C++ emitter's value-initialized registers)
-        e().mov_imm32(0, 0);
-        for (auto& [n, disp] : slot) e().store_slot(disp, 0);
+        // Zero the slots that need it (owned slots the frame
+        // release reads, and any slot possibly read before a
+        // definition: uninitialized reads are defined as 0,
+        // matching the C++ emitter's value-initialized
+        // registers). Slots provably defined before every use
+        // skip the store (see slots_needing_zero).
+        {
+            std::unordered_set<std::string> must_zero;
+            for (auto& [n, t] : reg_type)
+                if (owned_kind(t.kind) ||
+                    (t.kind == Kind::Agg && agg_owned_slots.count(n)))
+                    must_zero.insert(n);
+            auto need = slots_needing_zero(fn, must_zero);
+            e().mov_imm32(0, 0);
+            for (auto& [n, disp] : slot)
+                if (need.count(n)) e().store_slot(disp, 0);
+        }
         // parameters from SysV registers / stack
         {
             static const int int_regs[] = {7, 6, 2, 1, 8, 9};
@@ -2032,7 +2604,6 @@ struct FnGen {
                     e().externs.insert("xprt_str_new");
                     e().call_sym("xprt_str_new");
                     e().store_sym(gsym, 0);
-                    retain_rax(Kind::Str);
                 }
             } else {
                 for (size_t i = 0; i < fn.params.size(); i++) {
@@ -2049,14 +2620,18 @@ struct FnGen {
                         else { e().load_slot(0, stack_off); stack_off += 8; e().store_slot(disp, 0); }
                     }
                 }
-                // Owned parameters: retain str/closure params; the
-                // matching release is release_all_owned_slots at ret.
+                // Owned parameters: copy str/closure params in
+                // (str clone stored back, so appending to the
+                // parameter never touches the caller's buffer);
+                // the matching release is release_all_owned_slots
+                // at ret.
                 for (size_t i = 0; i < fn.params.size(); i++) {
                     VType t = sig.params[i];
                     if (!owned_kind(t.kind)) continue;
                     if (i < sig.param_ref.size() && sig.param_ref[i]) continue;
                     e().load_slot(0, slot[fn.params[i].name]);
-                    retain_rax(t.kind);
+                    copy_in_rax(t.kind);
+                    e().store_slot(slot[fn.params[i].name], 0);
                 }
                 // Aggregate parameters are copies (value
                 // semantics), except implicit self, whose
@@ -2072,12 +2647,87 @@ struct FnGen {
                 }
             }
         }
-        for (auto& blk : fn.blocks) {
-            e().label(".L" + sym + "_" + blk.label);
-            for (auto& ins : blk.instrs)
-                if (!emit_instr(ins)) return false;
+        {
+            // Use counts for compare+branch fusion: a comparison
+            // whose only use is the immediately following brcond
+            // branches on the flags directly (no setcc, slot
+            // store, reload, test).
+            std::unordered_map<std::string, int> uses;
+            for (auto& blk : fn.blocks) for (auto& ins : blk.instrs)
+                for (auto& o : ins.operands)
+                    if (is_reg(o)) uses[reg_name(o)]++;
+            for (auto& blk : fn.blocks) {
+                e().label(".L" + sym + "_" + blk.label);
+                for (size_t ii = 0; ii < blk.instrs.size(); ii++) {
+                    const auto& ins = blk.instrs[ii];
+                    bool is_cmp = ins.op == IROpcode::Eq ||
+                        ins.op == IROpcode::Ne || ins.op == IROpcode::Lt ||
+                        ins.op == IROpcode::Le || ins.op == IROpcode::Gt ||
+                        ins.op == IROpcode::Ge;
+                    if (is_cmp && ii + 1 < blk.instrs.size() &&
+                        blk.instrs[ii + 1].op == IROpcode::BrCond &&
+                        blk.instrs[ii + 1].operands.size() == 3 &&
+                        blk.instrs[ii + 1].operands[0] == ins.dest &&
+                        uses[reg_name(ins.dest)] == 1) {
+                        if (emit_compare_branch(ins, blk.instrs[ii + 1],
+                                                sym)) {
+                            if (!err.empty()) return false;
+                            ii++;
+                            continue;
+                        }
+                    }
+                    if (!emit_instr(ins)) return false;
+                }
+            }
         }
         e().defined.push_back({sym, 1, start, e().pos() - start, true});
+        return true;
+    }
+
+    // Compare + conditional branch fused (integer operands only;
+    // returns false when not applicable and the caller emits the
+    // pair normally). Nothing is emitted on the false path.
+    bool emit_compare_branch(const IRInstr& ins, const IRInstr& br,
+                             const std::string& sym) {
+        if (ins.operands.size() != 2) return false;
+        VType a = operand_type(ins.operands[0]);
+        VType b = operand_type(ins.operands[1]);
+        auto int_like = [](VType t) {
+            return t.kind == Kind::Int || t.kind == Kind::Bool ||
+                   t.kind == Kind::Char;
+        };
+        if (!int_like(a) && !int_like(b)) return false;
+        if (a.kind == Kind::Float || b.kind == Kind::Float ||
+            a.kind == Kind::Str || b.kind == Kind::Str ||
+            a.kind == Kind::Agg || b.kind == Kind::Agg)
+            return false;
+        VType it = a.kind == Kind::Int ? a : b.kind == Kind::Int ? b
+                                                                : vt_int(64);
+        Literal rb = parse_literal(ins.operands[1]);
+        bool imm_rhs = rb.is_literal && rb.type.kind == Kind::Int &&
+                       rb.i >= INT32_MIN && rb.i <= INT32_MAX;
+        if (!load_operand(ins.operands[0], it)) return true;
+        if (imm_rhs) {
+            e().alu_imm(7, 0, (int32_t)rb.i);      // cmp rax, imm
+        } else {
+            stage_rax(0);
+            if (!load_operand(ins.operands[1], it)) return true;
+            e().mov_rr(1, 0);
+            e().load_slot(0, arg_temp(0));
+            e().alu_rr(7, 0, 1);                   // cmp rax, rcx
+        }
+        int cc;
+        if (it.uns) {
+            cc = ins.op == IROpcode::Eq ? 4 : ins.op == IROpcode::Ne ? 5
+               : ins.op == IROpcode::Lt ? 2 : ins.op == IROpcode::Le ? 6
+               : ins.op == IROpcode::Gt ? 7 : 3;
+        } else {
+            cc = ins.op == IROpcode::Eq ? 4 : ins.op == IROpcode::Ne ? 5
+               : ins.op == IROpcode::Lt ? 12 : ins.op == IROpcode::Le ? 14
+               : ins.op == IROpcode::Gt ? 15 : 13;
+        }
+        e().jcc_label(cc, ".L" + sym + "_" + br.operands[1]);
+        e().jmp_label(".L" + sym + "_" + br.operands[2]);
         return true;
     }
 
@@ -2278,7 +2928,7 @@ struct FnGen {
 
 
     // Tuple / enum-variant construction: zeroed word block,
-    // payload words copied in (agg cloned, str/closure retained).
+    // payload words copied in (agg/str cloned, closure retained).
     bool emit_spawn(const IRInstr& ins) {
         VType dt = operand_type(ins.dest);
         if (dt.kind != Kind::Agg)
@@ -2385,7 +3035,7 @@ struct FnGen {
     }
 
     // probe/diverge on an enum: compare tag, extract payload
-    // binding (copied: agg cloned, str/closure retained).
+    // binding (copied: agg/str cloned, closure retained).
     bool emit_enum_match(const IRInstr& ins) {
         if (ins.operands.empty()) return unsup("enum probe with no subject");
         size_t dot = ins.extra.rfind('.');
@@ -2479,12 +3129,14 @@ struct FnGen {
                 stage_rax((int)i);
             }
         }
-        // retain str/closure captures into the env
+        // Copy str/closure captures into the env (str snapshot:
+        // the clone is stored back to the staging temp).
         for (size_t i = 0; i < caps.size(); i++) {
             VType ct = type_from_name(caps[i].second);
             if (!owned_kind(ct.kind)) continue;
             e().load_slot(0, arg_temp((int)i));
-            retain_rax(ct.kind);
+            copy_in_rax(ct.kind);
+            e().store_slot(arg_temp((int)i), 0);
         }
         // env = xprt_env_alloc(8*ncaptures)
         e().mov_imm32(7, (int32_t)(8 * caps.size()));
@@ -2590,9 +3242,10 @@ struct FnGen {
             release_all_owned_slots();
             e().movsd_load_slot(0, arg_temp(31));
         } else {
-            // The returned str/closure carries one owned reference
-            // to the caller, retained before frame slots release.
-            if (owned_kind(want.kind)) retain_rax(want.kind);
+            // The returned str/closure carries one owned word to
+            // the caller (str cloned, closure retained) before
+            // frame slots release.
+            if (owned_kind(want.kind)) copy_in_rax(want.kind);
             if (want.kind == Kind::Agg && !clone_agg_rax(want.name))
                 return false;
             stage_rax(31);
@@ -2625,6 +3278,34 @@ struct FnGen {
         return emit_call(sym, {{ins.operands[0], argt}}, false);
     }
 
+    // dst += src in place; a literal src appends from rodata
+    // (xprt_str_append_cstr) with no temporary XpStr allocation.
+    bool emit_str_append_store(const std::string& src,
+                               const std::string& dst) {
+        Literal lit = parse_literal(src);
+        if (lit.is_literal && lit.type.kind == Kind::Str &&
+            lit.s.find('\0') == std::string::npos) {
+            if (!load_operand(dst, vt_simple(Kind::Str))) return false;
+            stage_rax(0);
+            std::string sym = e().intern_rodata(lit.s, true);
+            e().lea_sym(0, sym);
+            stage_rax(1);
+            e().mov_imm64(0, (uint64_t)lit.s.size());
+            stage_rax(2);
+            if (!call_runtime("xprt_str_append_cstr",
+                              {vt_int(64), vt_int(64), vt_int(64)}))
+                return false;
+            return store_dest(dst, vt_simple(Kind::Str), true);
+        }
+        if (!load_operand(src, vt_simple(Kind::Str))) return false;
+        stage_rax(1);
+        if (!load_operand(dst, vt_simple(Kind::Str))) return false;
+        stage_rax(0);
+        if (!call_runtime("xprt_str_append_assign",
+                          {vt_simple(Kind::Str), vt_simple(Kind::Str)}))
+            return false;
+        return store_dest(dst, vt_simple(Kind::Str), true);
+    }
     bool emit_store(const IRInstr& ins) {
         if (ins.operands.size() != 2) return unsup("store with bad operands");
         const std::string& src = ins.operands[0];
@@ -2632,6 +3313,12 @@ struct FnGen {
         VType dt = operand_type(dst);
         if (dt.kind == Kind::Unsupported) return unsup("store to " + dt.name);
         std::string op = ins.extra;
+        if (op == "str_append") {
+            // s += rhs / s = s + rhs (ir_lower): append in place
+            // on the slot's own buffer (amortized growth); the
+            // slot keeps owning the same word, stored plainly.
+            return emit_str_append_store(src, dst);
+        }
         bool compound = op == "+=" || op == "-=" || op == "*=" || op == "/=" ||
                         op == "%=" || op == "&=" || op == "|=" || op == "^=" ||
                         op == "<<=" || op == ">>=";
@@ -2652,15 +3339,8 @@ struct FnGen {
         // compound: dst = dst <op> src, computed in ins.ty if given
         VType ct = !ins.ty.empty() ? type_from_name(ins.ty) : dt;
         if (!ct.known()) ct = operand_type(src);
-        if (ct.kind == Kind::Str && op == "+=") {
-            if (!load_operand(dst, vt_simple(Kind::Str))) return false;
-            stage_rax(0);
-            if (!load_operand(src, vt_simple(Kind::Str))) return false;
-            stage_rax(1);
-            if (!call_runtime("xprt_str_concat", {vt_simple(Kind::Str), vt_simple(Kind::Str)}))
-                return false;
-            return store_dest(dst, vt_simple(Kind::Str));
-        }
+        if (ct.kind == Kind::Str && op == "+=")
+            return emit_str_append_store(src, dst);
         IRInstr fake;
         fake.dest = dst;
         fake.operands = {dst, src};
@@ -2726,6 +3406,65 @@ struct FnGen {
                  : a.kind == Kind::Int ? a
                  : b.kind == Kind::Int ? b : vt_int(64);
         if (rt.kind == Kind::Char) it = vt_int(64);
+        {
+            // Immediate rhs: one instruction, no staging round
+            // trip. Div/mod by a constant use magic multiplication
+            // (signed 64-bit; 0 and -1 keep the hardware path so
+            // the panic contract is unchanged).
+            Literal rb = parse_literal(ins.operands[1]);
+            bool imm = rb.is_literal && rb.type.kind == Kind::Int;
+            VType store_t0 = rt.known() ? rt : it;
+            if (imm && (ins.op == IROpcode::Div || ins.op == IROpcode::Mod) &&
+                it.width == 64 && !it.uns && rb.i != 0 && rb.i != 1 &&
+                rb.i != -1) {
+                if (!load_operand(ins.operands[0], it)) return false;
+                e().mov_rr(6, 0);                  // rsi = n
+                DivMagic mg = div_magic_for(rb.i);
+                e().mov_imm64(1, (uint64_t)mg.m);  // rcx = M
+                e().imul_r(1);                     // rdx:rax = n*M
+                e().mov_rr(0, 2);                  // rax = mulhi
+                if (rb.i > 0 && mg.m < 0) e().alu_rr(0, 0, 6);
+                if (rb.i < 0 && mg.m > 0) e().alu_rr(5, 0, 6);
+                if (mg.s > 0) e().shift_imm(7, 0, mg.s); // sar
+                e().mov_rr(1, 0);
+                e().shift_imm(5, 1, 63);           // sign correction
+                e().alu_rr(0, 0, 1);               // q
+                if (ins.op == IROpcode::Mod) {
+                    e().mov_rr(1, 0);              // rcx = q
+                    if (rb.i >= INT32_MIN && rb.i <= INT32_MAX)
+                        e().imul_imm(1, 1, (int32_t)rb.i);
+                    else {
+                        e().mov_imm64(2, (uint64_t)rb.i);
+                        e().imul_rr(1, 2);
+                    }
+                    e().mov_rr(0, 6);              // rax = n
+                    e().alu_rr(5, 0, 1);           // r = n - q*d
+                }
+                return store_dest(ins.dest, store_t0);
+            }
+            if (imm && rb.i >= INT32_MIN && rb.i <= INT32_MAX &&
+                (ins.op == IROpcode::Add || ins.op == IROpcode::Sub ||
+                 ins.op == IROpcode::Mul || bitwise)) {
+                if (!load_operand(ins.operands[0], it)) return false;
+                int32_t v = (int32_t)rb.i;
+                if (bitwise) {
+                    if (op == "&") e().alu_imm(4, 0, v);
+                    else if (op == "|") e().alu_imm(1, 0, v);
+                    else if (op == "^") e().alu_imm(6, 0, v);
+                    else {
+                        int cnt = (int)(rb.i & (it.width < 64
+                                                    ? it.width - 1 : 63));
+                        e().shift_imm(op == "<<" ? 4
+                                      : (it.uns ? 5 : 7), 0, cnt);
+                    }
+                } else if (ins.op == IROpcode::Add) e().alu_imm(0, 0, v);
+                else if (ins.op == IROpcode::Sub) e().alu_imm(5, 0, v);
+                else e().imul_imm(0, 0, v);
+                if (store_t0.kind == Kind::Int)
+                    e().extend_rax(store_t0.width, store_t0.uns);
+                return store_dest(ins.dest, store_t0);
+            }
+        }
         if (!load_operand(ins.operands[0], it)) return false;
         stage_rax(0);
         if (!load_operand(ins.operands[1], it)) return false;
@@ -2984,6 +3723,65 @@ struct FnGen {
                 stage_rax(21 + (int)i);
             }
         }
+        if (L.kind == "Vec" &&
+            (method == "push" || method == "get" || method == "at" ||
+             method == "len" || method == "size" || method == "is_empty")) {
+            // Inline Vec hot paths (the runtime call per element
+            // dominated vec_push): push stores directly when
+            // len < cap and falls back to xprt_vec_push to grow;
+            // get bounds-checks inline with the shared panic.
+            VType dest_t2 = call_ret_type(ins);
+            if (method == "len" || method == "size" ||
+                method == "is_empty") {
+                e().load_slot(0, arg_temp(20));
+                e().load_ptr_off(0, 0, 8);       // len
+                if (method == "is_empty") {
+                    e().test_rr(0, 0); e().setcc(4, 0); e().movzx_byte(0);
+                }
+            } else if (method == "get" || method == "at") {
+                std::string l_panic = unique_label("vec_get_oob");
+                std::string l_done = unique_label("vec_get_done");
+                e().load_slot(1, arg_temp(20));  // rcx = vec
+                e().load_slot(2, arg_temp(21));  // rdx = idx
+                e().load_ptr_off(0, 1, 8);       // rax = len
+                e().alu_rr(7, 2, 0);             // cmp rdx, rax
+                e().jcc_label(3, l_panic);       // jae (catches < 0)
+                e().load_ptr_off(0, 1, 0);       // rax = data
+                e().load_indexed(0, 0, 2);       // rax = data[idx]
+                e().jmp_label(l_done);
+                e().label(l_panic);
+                emit_panic_msg("Vec.get: index out of range");
+                e().label(l_done);
+            } else { // push
+                std::string l_slow = unique_label("vec_push_slow");
+                std::string l_done = unique_label("vec_push_done");
+                e().load_slot(1, arg_temp(20));  // rcx = vec
+                e().load_ptr_off(0, 1, 8);       // rax = len
+                e().load_ptr_off(2, 1, 16);      // rdx = cap
+                e().alu_rr(7, 0, 2);             // cmp rax, rdx
+                e().jcc_label(3, l_slow);        // jae: grow
+                e().load_ptr_off(6, 1, 0);       // rsi = data
+                e().load_slot(7, arg_temp(21));  // rdi = value
+                e().store_indexed(6, 0, 7);      // data[len] = value
+                e().alu_imm(0, 0, 1);            // len++
+                e().store_ptr_off(1, 8, 0);
+                e().jmp_label(l_done);
+                e().label(l_slow);
+                e().load_slot(0, arg_temp(20)); stage_rax(0);
+                e().load_slot(0, arg_temp(21)); stage_rax(1);
+                if (!call_runtime("xprt_vec_push",
+                                  {vt_int(64), vt_int(64)}))
+                    return false;
+                e().label(l_done);
+                e().mov_imm32(0, 0);
+            }
+            if (!ins.dest.empty()) {
+                VType st = dest_t2.known() ? dest_t2 : vt_int(64);
+                if (st.kind == Kind::Float) e().movq_xmm_rax(0);
+                return store_dest(ins.dest, st);
+            }
+            return true;
+        }
         // move receiver+args to call staging temps 0..
         e().load_slot(0, arg_temp(20)); stage_rax(0);
         for (size_t i = 0; i < arg_types.size(); i++) {
@@ -3126,8 +3924,73 @@ struct FnGen {
         stage_rax(i);
         return true;
     }
+    // v[i] += rhs / v[i] = v[i] + rhs (ir_lower $str_append_at):
+    // append in place on the element word. The receiver is a
+    // Vec<str> value or a field reference to one (the _ptr form);
+    // both load/store through the same paths as emit_coll.
+    bool emit_str_append_at(const IRInstr& ins) {
+        if (ins.operands.size() != 3)
+            return unsup("string append-at with bad operands");
+        VType rt = operand_type(ins.operands[0]);
+        if (rt.kind != Kind::Agg)
+            return unsup("string append-at on " + type_desc(rt));
+        if (!load_operand(ins.operands[0], rt)) return false;
+        e().test_rr(0, 0);
+        std::string l_ok = unique_label("append_at_ok");
+        std::string l_ready = unique_label("append_at_ready");
+        e().jcc_label(5, l_ok);
+        if (!clone_agg_rax(rt.name)) return false;   // empty shape
+        stage_rax(20);
+        if (is_reg(ins.operands[0])) {
+            e().load_slot(0, arg_temp(20));
+            if (!store_dest(ins.operands[0], rt)) return false;
+        }
+        e().jmp_label(l_ready);
+        e().label(l_ok);
+        stage_rax(20);
+        e().label(l_ready);
+        if (!load_operand(ins.operands[1], vt_int(64))) return false;
+        stage_rax(21);
+        if (!load_operand(ins.operands[2], vt_simple(Kind::Str)))
+            return false;
+        stage_rax(22);
+        // bounds check (Vec.set contract: this is an assignment)
+        std::string l_panic = unique_label("append_at_oob");
+        std::string l_in = unique_label("append_at_in");
+        e().load_slot(1, arg_temp(20));  // rcx = vec
+        e().load_slot(2, arg_temp(21));  // rdx = idx
+        e().load_ptr_off(0, 1, 8);       // rax = len
+        e().alu_rr(7, 2, 0);
+        e().jcc_label(3, l_panic);
+        e().jmp_label(l_in);
+        e().label(l_panic);
+        emit_panic_msg("Vec.set: index out of range");
+        e().label(l_in);
+        e().load_slot(1, arg_temp(20));
+        e().load_slot(2, arg_temp(21));
+        e().load_ptr_off(0, 1, 0);       // data
+        e().load_indexed(0, 0, 2);       // element word
+        stage_rax(0);
+        e().load_slot(0, arg_temp(22)); stage_rax(1);
+        if (!call_runtime("xprt_str_append_assign",
+                          {vt_simple(Kind::Str), vt_simple(Kind::Str)}))
+            return false;
+        // store the (possibly reallocated) word back to the element
+        stage_rax(23);
+        e().load_slot(1, arg_temp(20));
+        e().load_slot(2, arg_temp(21));
+        e().load_ptr_off(6, 1, 0);       // rsi = data
+        e().load_slot(7, arg_temp(23));  // rdi = word
+        e().store_indexed(6, 2, 7);
+        e().load_slot(0, arg_temp(23));
+        if (!ins.dest.empty())
+            return store_dest(ins.dest, vt_simple(Kind::Str));
+        return true;
+    }
     bool emit_call_instr(const IRInstr& ins) {
         const std::string& callee = ins.extra;
+        if (callee == "$str_append_at" || callee == "$str_append_at_ptr")
+            return emit_str_append_at(ins);
         if (callee.rfind("$coll", 0) == 0) return emit_coll(ins);
         if (callee.rfind("$tuple", 0) == 0)
             return unsup("tuple operation '" + callee + "'");
@@ -3659,6 +4522,8 @@ struct FnGenArm {
         if (callee == "xp_to_string" || callee == "iter_has_next")
             return callee == "xp_to_string" ? vt_simple(Kind::Str) : vt_simple(Kind::Bool);
         if (callee == "$cast") return type_from_name(ins.ty);
+        if (callee == "$str_append_at" || callee == "$str_append_at_ptr")
+            return vt_simple(Kind::Str);
         if (callee == "panic") return vt_simple(Kind::Void);
         auto it = cg.fns.find(callee);
         if (it != cg.fns.end()) return it->second.ret;
@@ -3668,7 +4533,8 @@ struct FnGenArm {
         std::set<std::string> names;
         for (auto& p : fn.params) names.insert(p.name);
         for (auto& blk : fn.blocks) for (auto& ins : blk.instrs) {
-            if (!ins.dest.empty()) names.insert(reg_name(ins.dest));
+            if (!ins.dest.empty() && !cg.globals.count(reg_name(ins.dest)))
+                names.insert(reg_name(ins.dest));
             if (ins.op == IROpcode::EnumMatch && ins.operands.size() >= 2 &&
                 !ins.operands[1].empty())
                 names.insert(reg_name(ins.operands[1]));
@@ -3821,10 +4687,24 @@ struct FnGenArm {
     }
 
     static bool owned_kind(Kind k) { return k == Kind::Str || k == Kind::Closure; }
-    void retain_x0(Kind k) { // value in x0, preserved
-        stage_x0(31);
-        call_sym(k == Kind::Str ? "xprt_str_retain" : "xprt_closure_retain");
-        load_slot(0, arg_temp(31));
+    // Copy a str/closure word in x0 into a fresh owned word:
+    // str clones (result in x0), closure retains (same pointer).
+    // Identical ownership model to x86_64 (see FnGen::copy_in_rax).
+    void copy_in_x0(Kind k) {
+        if (k == Kind::Str) {
+            call_sym("xprt_str_clone");
+        } else {
+            stage_x0(31);
+            call_sym("xprt_closure_retain");
+            load_slot(0, arg_temp(31));
+        }
+    }
+    // ldr/str xD, [xBase, xIdx, lsl #3]
+    void load_indexed(int d, int base, int idx) {
+        w(0xF8607800u | (idx << 16) | (base << 5) | d);
+    }
+    void store_indexed(int base, int idx, int src) {
+        w(0xF8207800u | (idx << 16) | (base << 5) | src);
     }
     void release_x0(Kind k) {
         call_sym(k == Kind::Str ? "xprt_str_release" : "xprt_closure_release");
@@ -3844,7 +4724,7 @@ struct FnGenArm {
     }
     bool copy_word_x0(VType t) {
         if (t.kind == Kind::Agg) return clone_agg_x0(t.name);
-        if (owned_kind(t.kind)) retain_x0(t.kind);
+        if (owned_kind(t.kind)) copy_in_x0(t.kind);
         return true;
     }
     // Which aggregate slots this frame uniquely owns: identical
@@ -3930,13 +4810,14 @@ struct FnGenArm {
         }
     }
     // Store x0/d0 (converted to t) into dest register/global.
-    bool store_dest(const std::string& dest, VType t) {
+    // plain=true: word as-is, no copy-in/release (append path).
+    bool store_dest(const std::string& dest, VType t, bool plain = false) {
         std::string n = reg_name(dest);
         if (field_refs.count(n) && slot.count(n)) {
             // Displaced field value freed/released (see x86_64).
-            if (owned_kind(t.kind)) retain_x0(t.kind);
+            if (!plain && owned_kind(t.kind)) copy_in_x0(t.kind);
             if (t.kind == Kind::Float) w(0x9E660000u); // fmov x0, d0
-            if (owned_kind(t.kind) || t.kind == Kind::Agg) {
+            if (!plain && (owned_kind(t.kind) || t.kind == Kind::Agg)) {
                 stage_x0(31);
                 load_slot(0, slot[n]);          // x0 = &field
                 load_ptr_off(0, 0, 0);          // x0 = old value
@@ -3949,7 +4830,9 @@ struct FnGenArm {
             store_ptr_off(0, 0, 1);
             return true;
         }
-        if (owned_kind(t.kind)) {
+        if (!plain && owned_kind(t.kind)) {
+            // Copy in first, then release displaced (see x86_64).
+            copy_in_x0(t.kind);
             stage_x0(31);
             auto cap0 = captures_.find(n);
             if (cap0 != captures_.end()) {
@@ -3969,9 +4852,8 @@ struct FnGenArm {
                 }
             }
             load_slot(0, arg_temp(31));
-            retain_x0(t.kind);
         }
-        if (t.kind == Kind::Agg) {
+        if (!plain && t.kind == Kind::Agg) {
             // Displaced aggregate freed (see x86_64 store_dest).
             auto cap0 = captures_.find(n);
             auto git0 = cg.globals.find(n);
@@ -4115,9 +4997,19 @@ struct FnGenArm {
         w(0xA9BF7BFDu);            // stp x29, x30, [sp, #-16]!
         w(0x910003FDu);            // mov x29, sp
         if (frame_size > 16) add_imm(31, 31, -(frame_size - 16));
-        // Zero all slots via xzr: x0 still holds the first
-        // argument (or main's argc), stored into its slot below.
-        for (auto& [n, off] : slot) store_slot(off, 31);
+        // Zero the slots that need it via xzr (see x86_64):
+        // x0 still holds the first argument (or main's argc),
+        // stored into its slot below.
+        {
+            std::unordered_set<std::string> must_zero;
+            for (auto& [n, t] : reg_type)
+                if (owned_kind(t.kind) ||
+                    (t.kind == Kind::Agg && agg_owned_slots.count(n)))
+                    must_zero.insert(n);
+            auto need = slots_needing_zero(fn, must_zero);
+            for (auto& [n, off] : slot)
+                if (need.count(n)) store_slot(off, 31);
+        }
         if (fn.name == "main") {
             store_slot(arg_temp(0), 0);
             store_slot(arg_temp(1), 1);
@@ -4133,7 +5025,6 @@ struct FnGenArm {
                 lea_sym(0, rsym);
                 call_sym("xprt_str_new");
                 store_sym(gsym, 0);
-                retain_x0(Kind::Str);
             }
         } else {
             int n_int = 0, n_float = 0, stack_off = 16; // [x29+16] first stack arg
@@ -4164,7 +5055,8 @@ struct FnGenArm {
                 if (!owned_kind(sig.params[i].kind)) continue;
                 if (i < sig.param_ref.size() && sig.param_ref[i]) continue;
                 load_slot(0, slot[fn.params[i].name]);
-                retain_x0(sig.params[i].kind);
+                copy_in_x0(sig.params[i].kind);
+                store_slot(slot[fn.params[i].name], 0);
             }
             // Aggregate parameters are copies (value semantics),
             // except implicit self and ref/mut_ref parameters,
@@ -4179,12 +5071,80 @@ struct FnGenArm {
                 store_slot(slot[fn.params[i].name], 0);
             }
         }
-        for (auto& blk : fn.blocks) {
-            e().label(".L" + sym + "_" + blk.label);
-            for (auto& ins : blk.instrs)
-                if (!emit_instr(ins)) return false;
+        {
+            // Compare+branch fusion (identical to x86_64).
+            std::unordered_map<std::string, int> uses;
+            for (auto& blk : fn.blocks) for (auto& ins : blk.instrs)
+                for (auto& o : ins.operands)
+                    if (is_reg(o)) uses[reg_name(o)]++;
+            for (auto& blk : fn.blocks) {
+                e().label(".L" + sym + "_" + blk.label);
+                for (size_t ii = 0; ii < blk.instrs.size(); ii++) {
+                    const auto& ins = blk.instrs[ii];
+                    bool is_cmp = ins.op == IROpcode::Eq ||
+                        ins.op == IROpcode::Ne || ins.op == IROpcode::Lt ||
+                        ins.op == IROpcode::Le || ins.op == IROpcode::Gt ||
+                        ins.op == IROpcode::Ge;
+                    if (is_cmp && ii + 1 < blk.instrs.size() &&
+                        blk.instrs[ii + 1].op == IROpcode::BrCond &&
+                        blk.instrs[ii + 1].operands.size() == 3 &&
+                        blk.instrs[ii + 1].operands[0] == ins.dest &&
+                        uses[reg_name(ins.dest)] == 1) {
+                        if (emit_compare_branch(ins, blk.instrs[ii + 1],
+                                                sym)) {
+                            if (!err.empty()) return false;
+                            ii++;
+                            continue;
+                        }
+                    }
+                    if (!emit_instr(ins)) return false;
+                }
+            }
         }
         e().defined.push_back({sym, 1, start, e().pos() - start, true});
+        return true;
+    }
+    // Compare + conditional branch fused (integer operands only;
+    // identical contract to x86_64).
+    bool emit_compare_branch(const IRInstr& ins, const IRInstr& br,
+                             const std::string& sym) {
+        if (ins.operands.size() != 2) return false;
+        VType a = operand_type(ins.operands[0]);
+        VType b = operand_type(ins.operands[1]);
+        auto int_like = [](VType t) {
+            return t.kind == Kind::Int || t.kind == Kind::Bool ||
+                   t.kind == Kind::Char;
+        };
+        if (!int_like(a) && !int_like(b)) return false;
+        if (a.kind == Kind::Float || b.kind == Kind::Float ||
+            a.kind == Kind::Str || b.kind == Kind::Str ||
+            a.kind == Kind::Agg || b.kind == Kind::Agg)
+            return false;
+        VType it = a.kind == Kind::Int ? a : b.kind == Kind::Int ? b
+                                                                : vt_int(64);
+        Literal rb = parse_literal(ins.operands[1]);
+        if (!load_operand(ins.operands[0], it)) return true;
+        if (rb.is_literal && rb.type.kind == Kind::Int) {
+            mov_imm64(1, (uint64_t)rb.i);
+        } else {
+            mov_r(3, 0);                   // x3 = lhs
+            if (!load_operand(ins.operands[1], it)) return true;
+            mov_r(1, 0);                   // x1 = rhs
+            mov_r(0, 3);
+        }
+        cmp_r(0, 1);
+        int cond;
+        if (it.uns) {
+            cond = ins.op == IROpcode::Eq ? 0 : ins.op == IROpcode::Ne ? 1
+                 : ins.op == IROpcode::Lt ? 3 : ins.op == IROpcode::Le ? 9
+                 : ins.op == IROpcode::Gt ? 8 : 2;
+        } else {
+            cond = ins.op == IROpcode::Eq ? 0 : ins.op == IROpcode::Ne ? 1
+                 : ins.op == IROpcode::Lt ? 11 : ins.op == IROpcode::Le ? 13
+                 : ins.op == IROpcode::Gt ? 12 : 10;
+        }
+        jcc_label(cond, ".L" + sym + "_" + br.operands[1]);
+        jmp_label(".L" + sym + "_" + br.operands[2]);
         return true;
     }
     void epilogue() {
@@ -4539,7 +5499,8 @@ struct FnGenArm {
             VType ct = type_from_name(caps[i].second);
             if (!owned_kind(ct.kind)) continue;
             load_slot(0, arg_temp((int)i));
-            retain_x0(ct.kind);
+            copy_in_x0(ct.kind);
+            store_slot(arg_temp((int)i), 0);
         }
         mov_imm64(0, (uint64_t)(8 * caps.size()));
         call_sym("xprt_env_alloc");                    // x0 = env
@@ -4634,7 +5595,7 @@ struct FnGenArm {
             release_all_owned_slots();
             load_slot_d(0, arg_temp(31));
         } else {
-            if (owned_kind(want.kind)) retain_x0(want.kind);
+            if (owned_kind(want.kind)) copy_in_x0(want.kind);
             if (want.kind == Kind::Agg && !clone_agg_x0(want.name))
                 return false;
             stage_x0(31);
@@ -4665,6 +5626,33 @@ struct FnGenArm {
         }
         return emit_call(sym, {{ins.operands[0], argt}});
     }
+    // dst += src in place (identical to x86_64).
+    bool emit_str_append_store(const std::string& src,
+                               const std::string& dst) {
+        Literal lit = parse_literal(src);
+        if (lit.is_literal && lit.type.kind == Kind::Str &&
+            lit.s.find('\0') == std::string::npos) {
+            if (!load_operand(dst, vt_simple(Kind::Str))) return false;
+            stage_x0(0);
+            std::string sym = e().intern_rodata(lit.s, true);
+            lea_sym(0, sym);
+            stage_x0(1);
+            mov_imm64(0, (uint64_t)lit.s.size());
+            stage_x0(2);
+            if (!call_staged("xprt_str_append_cstr",
+                             {vt_int(64), vt_int(64), vt_int(64)}))
+                return false;
+            return store_dest(dst, vt_simple(Kind::Str), true);
+        }
+        if (!load_operand(src, vt_simple(Kind::Str))) return false;
+        stage_x0(1);
+        if (!load_operand(dst, vt_simple(Kind::Str))) return false;
+        stage_x0(0);
+        if (!call_staged("xprt_str_append_assign",
+                         {vt_simple(Kind::Str), vt_simple(Kind::Str)}))
+            return false;
+        return store_dest(dst, vt_simple(Kind::Str), true);
+    }
     bool emit_store(const IRInstr& ins) {
         if (ins.operands.size() != 2) return unsup("store with bad operands");
         const std::string& src = ins.operands[0];
@@ -4672,6 +5660,10 @@ struct FnGenArm {
         VType dt = operand_type(dst);
         if (dt.kind == Kind::Unsupported) return unsup("store to " + dt.name);
         std::string op = ins.extra;
+        if (op == "str_append") {
+            // Append in place on the slot's own buffer (x86_64).
+            return emit_str_append_store(src, dst);
+        }
         bool compound = op == "+=" || op == "-=" || op == "*=" || op == "/=" ||
                         op == "%=" || op == "&=" || op == "|=" || op == "^=" ||
                         op == "<<=" || op == ">>=";
@@ -4685,16 +5677,8 @@ struct FnGenArm {
         }
         VType ct = !ins.ty.empty() ? type_from_name(ins.ty) : dt;
         if (!ct.known()) ct = operand_type(src);
-        if (ct.kind == Kind::Str && op == "+=") {
-            if (!load_operand(dst, vt_simple(Kind::Str))) return false;
-            stage_x0(0);
-            if (!load_operand(src, vt_simple(Kind::Str))) return false;
-            stage_x0(1);
-            if (!call_staged("xprt_str_concat",
-                             {vt_simple(Kind::Str), vt_simple(Kind::Str)}))
-                return false;
-            return store_dest(dst, vt_simple(Kind::Str));
-        }
+        if (ct.kind == Kind::Str && op == "+=")
+            return emit_str_append_store(src, dst);
         IRInstr fake;
         fake.dest = dst;
         fake.operands = {dst, src};
@@ -4756,6 +5740,75 @@ struct FnGenArm {
                  : a.kind == Kind::Int ? a
                  : b.kind == Kind::Int ? b : vt_int(64);
         if (rt.kind == Kind::Char) it = vt_int(64);
+        {
+            // Immediate rhs + magic div/mod (identical to x86_64).
+            Literal rb = parse_literal(ins.operands[1]);
+            bool imm = rb.is_literal && rb.type.kind == Kind::Int;
+            VType store_t0 = rt.known() ? rt : it;
+            if (imm && (ins.op == IROpcode::Div || ins.op == IROpcode::Mod) &&
+                it.width == 64 && !it.uns && rb.i != 0 && rb.i != 1 &&
+                rb.i != -1) {
+                if (!load_operand(ins.operands[0], it)) return false;
+                mov_r(3, 0);                       // x3 = n
+                DivMagic mg = div_magic_for(rb.i);
+                mov_imm64(1, (uint64_t)mg.m);      // x1 = M
+                w(0x9B407C00u | (1 << 16) | (0 << 5) | 0); // smulh x0,x0,x1
+                if (rb.i > 0 && mg.m < 0) alu_r(0x8B000000u, 0, 0, 3);
+                if (rb.i < 0 && mg.m > 0) alu_r(0xCB000000u, 0, 0, 3);
+                if (mg.s > 0)
+                    w(0x93400000u | (mg.s << 16) | (63 << 10) | 0);
+                // asr x0, x0, #s (SBFM)
+                w(0xD3400000u | (63 << 16) | (63 << 10) | (0 << 5) | 1);
+                // lsr x1, x0, #63 (UBFM) — sign correction
+                alu_r(0x8B000000u, 0, 0, 1);       // q
+                if (ins.op == IROpcode::Mod) {
+                    mov_r(1, 0);                   // x1 = q
+                    mov_imm64(2, (uint64_t)rb.i);  // x2 = d
+                    alu_r(0x9B007C00u, 1, 1, 2);   // x1 = q*d
+                    alu_r(0xCB000000u, 0, 3, 1);   // r = n - q*d
+                }
+                return store_dest(ins.dest, store_t0);
+            }
+            if (imm && (ins.op == IROpcode::Add || ins.op == IROpcode::Sub ||
+                        ins.op == IROpcode::Mul || bitwise)) {
+                if (!load_operand(ins.operands[0], it)) return false;
+                if (bitwise && (op == "<<" || op == ">>")) {
+                    int cnt = (int)(rb.i & (it.width < 64
+                                                ? it.width - 1 : 63));
+                    if (op == "<<")
+                        w(0xD3400000u | (((-cnt) & 63) << 16) |
+                          ((63 - cnt) << 10) | 0); // lsl (UBFM)
+                    else if (it.uns)
+                        w(0xD3400000u | (cnt << 16) | (63 << 10) | 0);
+                    else
+                        w(0x93400000u | (cnt << 16) | (63 << 10) | 0);
+                } else if (ins.op == IROpcode::Add && !bitwise) {
+                    if (rb.i >= INT32_MIN && rb.i <= INT32_MAX)
+                        add_imm(0, 0, (int32_t)rb.i);
+                    else {
+                        mov_imm64(1, (uint64_t)rb.i);
+                        alu_r(0x8B000000u, 0, 0, 1);
+                    }
+                } else if (ins.op == IROpcode::Sub) {
+                    if (rb.i >= INT32_MIN + 1 && rb.i <= INT32_MAX)
+                        add_imm(0, 0, -(int32_t)rb.i);
+                    else {
+                        mov_imm64(1, (uint64_t)rb.i);
+                        alu_r(0xCB000000u, 0, 0, 1);
+                    }
+                } else {
+                    mov_imm64(1, (uint64_t)rb.i);
+                    if (bitwise) {
+                        if (op == "&") alu_r(0x8A000000u, 0, 0, 1);
+                        else if (op == "|") alu_r(0xAA000000u, 0, 0, 1);
+                        else alu_r(0xCA000000u, 0, 0, 1);
+                    } else alu_r(0x9B007C00u, 0, 0, 1); // mul
+                }
+                if (store_t0.kind == Kind::Int)
+                    extend_x0(store_t0.width, store_t0.uns);
+                return store_dest(ins.dest, store_t0);
+            }
+        }
         if (!load_operand(ins.operands[0], it)) return false;
         stage_x0(0);
         if (!load_operand(ins.operands[1], it)) return false;
@@ -4961,6 +6014,60 @@ struct FnGenArm {
                 stage_x0(21 + (int)i);
             }
         }
+        if (L.kind == "Vec" &&
+            (method == "push" || method == "get" || method == "at" ||
+             method == "len" || method == "size" || method == "is_empty")) {
+            // Inline Vec hot paths (identical to x86_64).
+            VType dest_t2 = call_ret_type(ins);
+            if (method == "len" || method == "size" ||
+                method == "is_empty") {
+                load_slot(0, arg_temp(20));
+                load_ptr_off(0, 0, 8);           // len
+                if (method == "is_empty") { cmp_imm0(0); cset(0, 0); }
+            } else if (method == "get" || method == "at") {
+                std::string l_panic = unique_label("vec_get_oob");
+                std::string l_done = unique_label("vec_get_done");
+                load_slot(1, arg_temp(20));      // x1 = vec
+                load_slot(2, arg_temp(21));      // x2 = idx
+                load_ptr_off(0, 1, 8);           // x0 = len
+                cmp_r(2, 0);
+                jcc_label(2, l_panic);           // hs (catches < 0)
+                load_ptr_off(0, 1, 0);           // data
+                load_indexed(0, 0, 2);           // data[idx]
+                jmp_label(l_done);
+                e().label(l_panic);
+                panic_msg("Vec.get: index out of range");
+                e().label(l_done);
+            } else { // push
+                std::string l_slow = unique_label("vec_push_slow");
+                std::string l_done = unique_label("vec_push_done");
+                load_slot(1, arg_temp(20));      // x1 = vec
+                load_ptr_off(0, 1, 8);           // x0 = len
+                load_ptr_off(2, 1, 16);          // x2 = cap
+                cmp_r(0, 2);
+                jcc_label(2, l_slow);            // hs: grow
+                load_ptr_off(3, 1, 0);           // x3 = data
+                load_slot(4, arg_temp(21));      // x4 = value
+                store_indexed(3, 0, 4);          // data[len] = value
+                add_imm(0, 0, 1);
+                store_ptr_off(1, 8, 0);
+                jmp_label(l_done);
+                e().label(l_slow);
+                load_slot(0, arg_temp(20)); stage_x0(0);
+                load_slot(0, arg_temp(21)); stage_x0(1);
+                if (!call_staged("xprt_vec_push",
+                                 {vt_int(64), vt_int(64)}))
+                    return false;
+                e().label(l_done);
+                mov_imm64(0, 0);
+            }
+            if (!ins.dest.empty()) {
+                VType st = dest_t2.known() ? dest_t2 : vt_int(64);
+                if (st.kind == Kind::Float) w(0x9E670000u);
+                return store_dest(ins.dest, st);
+            }
+            return true;
+        }
         load_slot(0, arg_temp(20)); stage_x0(0);
         for (size_t i = 0; i < arg_types.size(); i++) {
             load_slot(0, arg_temp(21 + (int)i));
@@ -5054,8 +6161,68 @@ struct FnGenArm {
         return true;
     }
 
+    // v[i] += rhs / v[i] = v[i] + rhs (identical to x86_64).
+    bool emit_str_append_at(const IRInstr& ins) {
+        if (ins.operands.size() != 3)
+            return unsup("string append-at with bad operands");
+        VType rt = operand_type(ins.operands[0]);
+        if (rt.kind != Kind::Agg)
+            return unsup("string append-at on " + type_desc(rt));
+        if (!load_operand(ins.operands[0], rt)) return false;
+        cmp_imm0(0);
+        std::string l_ok = unique_label("append_at_ok");
+        std::string l_ready = unique_label("append_at_ready");
+        jcc_label(1, l_ok); // ne
+        if (!clone_agg_x0(rt.name)) return false;
+        stage_x0(20);
+        if (is_reg(ins.operands[0])) {
+            load_slot(0, arg_temp(20));
+            if (!store_dest(ins.operands[0], rt)) return false;
+        }
+        jmp_label(l_ready);
+        e().label(l_ok);
+        stage_x0(20);
+        e().label(l_ready);
+        if (!load_operand(ins.operands[1], vt_int(64))) return false;
+        stage_x0(21);
+        if (!load_operand(ins.operands[2], vt_simple(Kind::Str)))
+            return false;
+        stage_x0(22);
+        std::string l_panic = unique_label("append_at_oob");
+        std::string l_in = unique_label("append_at_in");
+        load_slot(1, arg_temp(20));
+        load_slot(2, arg_temp(21));
+        load_ptr_off(0, 1, 8);
+        cmp_r(2, 0);
+        jcc_label(2, l_panic); // hs
+        jmp_label(l_in);
+        e().label(l_panic);
+        panic_msg("Vec.set: index out of range");
+        e().label(l_in);
+        load_slot(1, arg_temp(20));
+        load_slot(2, arg_temp(21));
+        load_ptr_off(0, 1, 0);
+        load_indexed(0, 0, 2);
+        stage_x0(0);
+        load_slot(0, arg_temp(22)); stage_x0(1);
+        if (!call_staged("xprt_str_append_assign",
+                         {vt_simple(Kind::Str), vt_simple(Kind::Str)}))
+            return false;
+        stage_x0(23);
+        load_slot(1, arg_temp(20));
+        load_slot(2, arg_temp(21));
+        load_ptr_off(3, 1, 0);           // x3 = data
+        load_slot(4, arg_temp(23));      // x4 = word
+        store_indexed(3, 2, 4);
+        load_slot(0, arg_temp(23));
+        if (!ins.dest.empty())
+            return store_dest(ins.dest, vt_simple(Kind::Str));
+        return true;
+    }
     bool emit_call_instr(const IRInstr& ins) {
         const std::string& callee = ins.extra;
+        if (callee == "$str_append_at" || callee == "$str_append_at_ptr")
+            return emit_str_append_at(ins);
         if (callee.rfind("$coll", 0) == 0) return emit_coll(ins);
         if (callee.rfind("$tuple", 0) == 0)
             return unsup("tuple operation '" + callee + "'");
@@ -5214,7 +6381,7 @@ NativeResult compile_ir(const IRModule& mod_in, const std::string& output_obj,
     res.output_obj = output_obj;
     // Emission is host-independent byte generation for either
     // target; linking/running needs the target toolchain.
-    IRModule mod = canonicalize_ir(mod_in);
+    IRModule mod = optimize_ir(canonicalize_ir(mod_in));
     Codegen cg(mod);
     cg.e.aarch64 = cfg.target == NativeTarget::AArch64;
     if (!cg.analyze()) { res.error = cg.err; return res; }

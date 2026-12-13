@@ -621,6 +621,7 @@ args len 4"
 OS_ARGS_GOT=$( cd "$XPHAGE_HOME" && ./a.out alpha "two words" "" 2>/dev/null )
 check_eq "os: argv values from harness-supplied arguments" "$OS_ARGS_GOT" "$OS_ARGS_FIXED"
 section "stdlib: collections (typed generic helpers in XPhage over builtin Vec/Map/Set; Python oracle)"
+check_file "stage1 perf: string append aliasing, insertion-ordered Map/Set, composite str keys, Vec growth" "$DIR/stdlib/stage1_perf.xp" "$DIR/stdlib/stage1_perf.expected"
 check_file "collections: method surface — Map/Set/Vec ops, overwrite, remove counts, clear/is_empty (15 checks)" "$DIR/stdlib/collections_map_set.xp" "$DIR/stdlib/collections_map_set.expected"
 check_file "collections: freq/group/set-algebra/dedup scenario via the module (35 checks)" "$DIR/stdlib/collections_typed.xp" "$DIR/stdlib/collections_typed.expected"
 check_file "stdlib expansion: higher-order core/collections, string/io/os/json/math additions (Python oracle)" "$DIR/stdlib/stdlib_expansion.xp" "$DIR/stdlib/stdlib_expansion.expected"

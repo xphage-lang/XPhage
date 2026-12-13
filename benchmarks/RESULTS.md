@@ -10,17 +10,17 @@
 
 | Benchmark | xphage-transpiler | xphage-xil | xphage-native | xphage-llvm | c | rust | Checksum |
 |---|---|---|---|---|---|---|---|
-| fib | 10 ms | 9 ms | 45 ms | 12 ms | 6 ms | 12 ms | 2178309 |
-| loop_sum | 147 ms | 155 ms | 409 ms | 150 ms | 146 ms | 163 ms | 299999995 |
-| vec_push | 296 ms | 71 ms | 556 ms | 229 ms | 50 ms | 54 ms | 119999880 |
-| map_ops | 269 ms | 272 ms | 330 ms | 262 ms | 41 ms | 135 ms | 4999970 |
-| string_build | 400 ms | 967 ms | 911 ms | 1286 ms | 2 ms | 4 ms | 2000000 |
+| fib | 8 ms | 7 ms | 25 ms | 11 ms | 6 ms | 12 ms | 2178309 |
+| loop_sum | 149 ms | 150 ms | 203 ms | 31 ms | 148 ms | 166 ms | 299999995 |
+| vec_push | 55 ms | 50 ms | 251 ms | 46 ms | 55 ms | 55 ms | 119999880 |
+| map_ops | 162 ms | 167 ms | 186 ms | 170 ms | 43 ms | 91 ms | 4999970 |
+| string_build | 12 ms | 11 ms | 15 ms | 16 ms | 2 ms | 4 ms | 2000000 |
 
 ## HTTP keep-alive throughput (XPhage only)
 
-- xphage-transpiler: 317 ms for 2000 requests (6315 req/s), checksum 22000
-- xphage-xil: 178 ms for 2000 requests (11206 req/s), checksum 22000
-- xphage-native: 448 ms for 2000 requests (4468 req/s), checksum 22000
-- xphage-llvm: 514 ms for 2000 requests (3891 req/s), checksum 22000
+- xphage-transpiler: 296 ms for 2000 requests (6746 req/s), checksum 22000
+- xphage-xil: 174 ms for 2000 requests (11511 req/s), checksum 22000
+- xphage-native: 617 ms for 2000 requests (3241 req/s), checksum 22000
+- xphage-llvm: 586 ms for 2000 requests (3411 req/s), checksum 22000
 
 Notes: loopback only, one connection, server and client in one process (server on its own task). This measures the keep-alive framing path, not network throughput.

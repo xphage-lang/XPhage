@@ -62,6 +62,22 @@ XpStr*  xprt_str_slice(XpStr* s, int64_t a, int64_t b);
 XpStr*  xprt_str_from_float(double v);
 XpStr*  xprt_str_from_bool(int v);
 XpStr*  xprt_str_concat(XpStr* a, XpStr* b);
+/* Independent copy (value semantics: every owned str slot holds
+   its own buffer, like std::string on the C++ backends — a clone
+   is a copy, never a shared retain). NULL clones to NULL. */
+XpStr*  xprt_str_clone(XpStr* s);
+/* `s = s + rhs` / `s += rhs` fast path: appends rhs to a IN
+   PLACE, growing its capacity geometrically, and returns a.
+   Codegen emits this only when the assignment target is exactly
+   the left operand's slot, so the target's old value is being
+   replaced by the result and no other slot can observe the
+   mutation (value copies are independent buffers; a ref
+   parameter cannot be assigned to, and a mut_ref target is the
+   caller's slot by design). a may be NULL (a default str),
+   rhs may be a itself (s = s + s). The result is owned by the
+   target slot exactly as a was: no retain/release pairing. */
+XpStr*  xprt_str_append_assign(XpStr* a, XpStr* b);
+XpStr*  xprt_str_append_cstr(XpStr* a, const char* b, int64_t blen);
 XpStr*  xprt_str_concat_cstr(XpStr* a, const char* b);
 XpStr*  xprt_str_format(const char* fmt, ...); // f-string helper
 int64_t xprt_str_len(XpStr* s);
@@ -130,19 +146,21 @@ void*   xprt_vec_remove_at(XpVec* v, int64_t i);         // panics when i is out
 _Noreturn void xprt_panic(XpStr* msg);   // print `panic: <msg>` to stderr, exit(101)   // independent copy (by-value parameter semantics)
 
 // ── XpHMap / XpHSet: typed hash containers ──────────────────
-// Open-addressing hash tables backing the language's builtin
-// Map<K, V> / Set<T> types on the LLVM backend (the C++ backends
-// use std::map / std::set). Keys and values are 8-byte slots in
+// Insertion-ordered hash tables backing the language's builtin
+// Map<K, V> / Set<T> types on the LLVM and native backends (the
+// C++ backends use the generated _xp_map / _xp_set, same
+// semantics). Keys and values are 8-byte slots in
 // the same convention as XpVec elements: integers/bools/chars are
 // stored by value, floats as their bit pattern, and pointers
 // (str, Vec, Map, Set, ...) as the pointer itself. A table is
 // created either in "str key" mode — keys are XpStr* and are
 // hashed and compared BY CONTENT — or in integer mode, where the
 // slot bits are the key. Enumeration (xprt_hmap_keys / values /
-// xprt_hset_to_vec) returns entries in table order, which is
-// UNSPECIFIED and differs from the C++ backends' sorted order;
-// callers that need a defined order must sort (the collections
-// module provides sorted variants). xprt_hmap_get on a missing
+// xprt_hset_to_vec) returns entries in INSERTION order on every
+// backend: overwriting a key keeps its original position, and a
+// removed-then-reinserted key moves to the end. Sorted order is
+// available explicitly (the collections module's sorted
+// variants). xprt_hmap_get on a missing
 // key panics via xprt_panic, matching Map.get's contract on the
 // C++ backends.
 typedef void XpHMap;
@@ -190,8 +208,8 @@ void     xprt_hset_free(XpHSet* s);
      F<f0,f1,...>      forge/tuple block (one word per field)
      E<v0;v1;...>      enum block (word 0 = tag, then payload;
                        each vi is a comma list of payload descs)
-   xprt_agg_clone deep-copies per descriptor (str/closure slots
-   retained); xprt_agg_eq is structural equality. A NULL
+   xprt_agg_clone deep-copies per descriptor (str slots copied,
+   closure slots retained); xprt_agg_eq is structural equality. A NULL
    aggregate clones to an empty aggregate of the same shape.
    xprt_agg_free is the exact inverse of xprt_agg_clone: it
    releases str/closure slots, recursively frees nested
@@ -223,7 +241,7 @@ void    xprt_word_free(uint64_t w, const char* desc);
    overwritten Map value and the duplicate incoming Map key /
    Set element, Map/Set remove and clear. Safe under value-copy
    semantics: every escape from a container (get, keys, values,
-   assignment, parameter, return) copies or retains, so the
+   assignment, parameter, return) copies, so the
    container's slot is the unique owner of the displaced word. */
 void    xprt_vec_set_free(XpVec* v, int64_t i, void* item, const char* desc);
 void    xprt_vec_clear_free(XpVec* v, const char* desc);

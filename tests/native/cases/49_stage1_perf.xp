@@ -1,0 +1,213 @@
+~link "collections"
+
+// v0.2.0 Stage 1 performance core: amortized string append with
+// value semantics, insertion-ordered hash Map/Set on every
+// backend, composite str keys, Vec hot paths.
+
+forge Named {
+    name: str
+    n: int
+}
+enum Tag {
+    None
+    Label(str)
+    Num(int)
+}
+forge Bag {
+    items: Vec<int>
+    m: Map<str, int>
+    s: Set<int>
+    label: str
+}
+
+pulse grow(s: mut_ref str) {
+    s += "!"
+    s = s + "?"
+}
+pulse shout(s: str) -> str {
+    shadow t: str = s
+    t += "!"
+    return t
+}
+
+pulse main() {
+    // --- string append aliasing: copies never observe appends
+    shadow s: str = "hello"
+    atom t: str = s
+    s = s + "!"
+    s += "?"
+    beam f"alias {s} {t}"
+    beam f"param {shout(s)} {s}"
+    shadow g: str = "hi"
+    atom g0: str = g
+    grow(g)
+    beam f"mutref {g} {g0}"
+    shadow self_app: str = "ab"
+    self_app = self_app + self_app
+    self_app += self_app
+    beam f"self {self_app} {self_app.len()}"
+    shadow loop_s: str = ""
+    shadow i: int = 0
+    while i < 1000 {
+        loop_s = loop_s + "x"
+        i += 1
+    }
+    beam f"loop {loop_s.len()} {loop_s.byte_at(999)}"
+    // string in Vec: element append vs copied element
+    shadow v: Vec<str> = spawn Vec<str> { }
+    v.push("world")
+    atom u: str = v.get(0)
+    v[0] = v[0] + "!"
+    v[0] += "?"
+    beam f"vecstr {v.get(0)} {u}"
+    // forge str field: copy out, append field, copy unchanged
+    shadow bag: Bag = spawn Bag { }
+    bag.label += "tag"
+    bag.label = bag.label + "ged"
+    atom lab: str = bag.label
+    bag.label += "!"
+    beam f"field {bag.label} {lab}"
+    // default container fields mutate in place
+    bag.items.push(7)
+    bag.items.push(8)
+    bag.m.set("a", 1)
+    bag.s.add(3)
+    beam f"default {bag.items.len()} {bag.items.get(1)} {bag.m.get(\"a\")} {bag.s.has(3)}"
+    // closure capture snapshot
+    shadow cap: str = "cap"
+    atom get_cap = || -> str { return cap }
+    cap += "tured"
+    beam f"capture {get_cap()} {cap}"
+    // impure rhs: general concat path stays correct
+    shadow imp: str = "a"
+    imp = imp + shout("b")
+    beam f"impure {imp}"
+
+    // --- Map insertion order: overwrite keeps position,
+    // remove + reinsert moves to the end
+    shadow m: Map<str, int> = spawn Map<str, int> { }
+    m.set("b", 2)
+    m.set("a", 1)
+    m.set("c", 3)
+    m.set("a", 10)
+    shadow order: str = ""
+    for k in m.keys() { order += k }
+    beam f"maporder {order} {m.get(\"a\")}"
+    m.remove("b")
+    m.set("b", 22)
+    order = ""
+    for k in m.keys() { order += k }
+    shadow vsum: int = 0
+    for val in m.values() { vsum = vsum * 100 + val }
+    beam f"maporder2 {order} {vsum}"
+    atom sorted_keys = map_keys_sorted(m)
+    order = ""
+    for k in sorted_keys { order += k }
+    beam f"mapsorted {order}"
+    // int keys keep insertion order too
+    shadow im: Map<int, str> = spawn Map<int, str> { }
+    im.set(30, "x")
+    im.set(10, "y")
+    im.set(20, "z")
+    shadow isum: int = 0
+    for k in im.keys() { isum = isum * 100 + k }
+    beam f"intorder {isum}"
+    // copy of a map preserves order and is independent
+    shadow m2: Map<str, int> = m
+    m2.set("d", 4)
+    order = ""
+    for k in m2.keys() { order += k }
+    beam f"mapcopy {order} {m.len()} {m2.len()}"
+    // equality is order-independent
+    shadow m3: Map<str, int> = spawn Map<str, int> { }
+    m3.set("c", 3)
+    m3.set("b", 22)
+    m3.set("a", 10)
+    beam f"mapeq {m == m3} {m != m2}"
+    // composite keys with str fields/payloads
+    shadow km: Map<Named, int> = spawn Map<Named, int> { }
+    km.set(spawn Named { name: "x", n: 1 }, 100)
+    km.set(spawn Named { name: "y", n: 2 }, 200)
+    km.set(spawn Named { name: "x", n: 1 }, 111)
+    shadow korder: str = ""
+    for k in km.keys() { korder += k.name }
+    beam f"forgekey {korder} {km.len()} {km.get(spawn Named { name: \"x\", n: 1 })}"
+    shadow tm: Map<Tag, int> = spawn Map<Tag, int> { }
+    tm.set(Tag.Label("one"), 1)
+    tm.set(Tag.Num(2), 2)
+    tm.set(Tag.Label("one"), 11)
+    tm.set(Tag.None, 0)
+    beam f"enumkey {tm.len()} {tm.get(Tag.Label(\"one\"))} {tm.get(Tag.None)}"
+    // hash churn: many keys, remove/reinsert, deterministic sum
+    shadow big: Map<int, int> = spawn Map<int, int> { }
+    shadow j: int = 0
+    while j < 500 {
+        big.set(j * 37 % 1000, j)
+        j += 1
+    }
+    shadow csum: int = 0
+    for k in big.keys() { csum += k }
+    beam f"churn {big.len()} {csum}"
+    j = 0
+    while j < 500 {
+        big.remove(j * 37 % 1000)
+        j += 3
+    }
+    beam f"churn2 {big.len()}"
+
+    // --- Set insertion order
+    shadow st: Set<str> = spawn Set<str> { }
+    st.add("b")
+    st.add("a")
+    st.add("b")
+    st.add("c")
+    st.remove("b")
+    st.add("b")
+    order = ""
+    for e in st.to_vec() { order += e }
+    beam f"setorder {order} {st.len()}"
+    atom sorted_set = set_to_sorted_vec(st)
+    order = ""
+    for e in sorted_set { order += e }
+    beam f"setsorted {order}"
+
+    // --- Vec growth / element ops
+    shadow nums: Vec<int> = spawn Vec<int> { }
+    shadow n: int = 0
+    while n < 10000 {
+        nums.push(n)
+        n += 1
+    }
+    shadow total: int = 0
+    shadow q: int = 0
+    while q < nums.len() {
+        total += nums.get(q) % 13
+        q += 1
+    }
+    beam f"vec {nums.len()} {total} {nums.is_empty()}"
+    beam f"vecpop {nums.pop()} {nums.len()}"
+
+    // --- native optimizer: div/mod by constant (magic multiply),
+    // constant folding, identities, compare+branch fusion.
+    // Expected values follow truncating division on every backend.
+    shadow dsum: int = 0
+    shadow dn: int = -100
+    while dn <= 100 {
+        dsum += dn / 7 * 1000 + dn % 7
+        dsum += dn / -13 * 10 + dn % -13
+        dn += 1
+    }
+    beam f"divmod {dsum}"
+    shadow big_n: int = 9223372036854775807
+    beam f"divbig {big_n / 7} {big_n % 7} {(0 - big_n) / 7} {(0 - big_n) % 7}"
+    shadow cf: int = 2 + 3 * 4
+    shadow ci: int = cf * 1 + 0
+    beam f"fold {cf} {ci} {cf / 1} {cf % 1}"
+    shadow branch_sum: int = 0
+    shadow bi: int = 0
+    while bi < 50 {
+        if bi % 3 == 0 { branch_sum += bi }
+        bi += 1
+    }
+    beam f"branch {branch_sum}"
+}

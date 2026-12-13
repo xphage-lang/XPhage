@@ -1336,6 +1336,61 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                 if (ot != n.attrs.end()) b.cur_blk->instrs.back().ty = ot->second;
                 return r;
             };
+            // String append fast path: `s += rhs` and
+            // `s = s + rhs` (pure rhs) lower to a Store tagged
+            // "str_append" (or a $str_append_at call for a Vec
+            // element), which each backend emits as an in-place
+            // append with geometric capacity growth instead of a
+            // whole-string copy: the C++ backend as `s += rhs`,
+            // the native backend as xprt_str_append_assign. Sound
+            // because str copies are independent buffers on every
+            // backend and the target is exactly the left
+            // operand's slot. The purity restriction on the
+            // `s = s + rhs` spelling matches the LLVM backend:
+            // the general form reads s before evaluating rhs.
+            auto pure_expr = [](const ASTNode& e, auto&& self) -> bool {
+                if (e.kind == NodeKind::CallExpr ||
+                    e.kind == NodeKind::AssignExpr ||
+                    e.kind == NodeKind::ProcExpr ||
+                    e.kind == NodeKind::AwaitExpr)
+                    return false;
+                for (auto& c : e.children)
+                    if (c && !self(*c, self)) return false;
+                return true;
+            };
+            auto same_place = [](const ASTNode& a, const ASTNode& b,
+                                 auto&& self) -> bool {
+                if (a.kind != b.kind) return false;
+                if (a.kind == NodeKind::Identifier)
+                    return a.value == b.value;
+                if (a.kind == NodeKind::MemberExpr)
+                    return a.value == b.value &&
+                           a.children.size() == 1 && b.children.size() == 1 &&
+                           a.children[0] && b.children[0] &&
+                           self(*a.children[0], *b.children[0], self);
+                if (a.kind == NodeKind::IndexExpr)
+                    return a.children.size() == 2 && b.children.size() == 2 &&
+                           a.children[0] && b.children[0] &&
+                           a.children[1] && b.children[1] &&
+                           self(*a.children[0], *b.children[0], self) &&
+                           a.children[1]->kind == b.children[1]->kind &&
+                           a.children[1]->value == b.children[1]->value &&
+                           (a.children[1]->kind == NodeKind::Identifier ||
+                            a.children[1]->kind == NodeKind::IntLit);
+                return false;
+            };
+            const ASTNode* append_rhs_node = nullptr;
+            if (op == "+=") {
+                append_rhs_node = n.children[1].get();
+            } else if (op == "=") {
+                const ASTNode& r = *n.children[1];
+                if (r.kind == NodeKind::BinaryOp && r.value == "+" &&
+                    r.children.size() == 2 && r.children[0] &&
+                    r.children[1] &&
+                    same_place(lhs_node, *r.children[0], same_place) &&
+                    pure_expr(*r.children[1], pure_expr))
+                    append_rhs_node = r.children[1].get();
+            }
             // `v[i] = x` / `v[i] op= x`: write through $coll:set.
             // The old path lowered the lhs IndexExpr to a $coll:get
             // copy and Stored into that temporary, silently losing
@@ -1347,7 +1402,12 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                 if (fntype::strip_qualifiers(obj_type).compare(0, 4, "Vec<") != 0)
                     throw std::runtime_error(
                         "[] assignment is only supported on Vec (use .set(i, x))");
-                std::string rhs = lower_expr(*n.children[1], b);
+                std::string elem_type = fntype::strip_qualifiers(
+                    resolve_expr_type(lhs_node, b));
+                bool str_append = append_rhs_node &&
+                    (elem_type == "str" || elem_type == "string");
+                std::string rhs = lower_expr(
+                    str_append ? *append_rhs_node : *n.children[1], b);
                 auto& obj_node = lhs_node.children[0];
                 std::string obj_reg;
                 bool obj_is_ptr = false;
@@ -1362,6 +1422,14 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                     obj_reg = lower_expr(*obj_node, b);
                 }
                 std::string idx_reg = lower_expr(*lhs_node.children[1], b);
+                if (str_append) {
+                    std::string r = b.new_reg();
+                    b.emit(IROpcode::Call, r, {obj_reg, idx_reg, rhs},
+                           obj_is_ptr ? "$str_append_at_ptr"
+                                      : "$str_append_at",
+                           n.span.line);
+                    return r;
+                }
                 std::string value = rhs;
                 if (compound) {
                     std::string cur = b.new_reg();
@@ -1375,6 +1443,20 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                        (obj_is_ptr ? "$collptr:" : "$coll:") +
                            std::string("set"), n.span.line);
                 return r;
+            }
+            {
+                std::string lhs_type = fntype::strip_qualifiers(
+                    resolve_expr_type(lhs_node, b));
+                if (append_rhs_node &&
+                    (lhs_type == "str" || lhs_type == "string") &&
+                    (lhs_node.kind == NodeKind::Identifier ||
+                     lhs_node.kind == NodeKind::MemberExpr)) {
+                    std::string rhs = lower_expr(*append_rhs_node, b);
+                    std::string lhs = lower_expr(lhs_node, b);
+                    b.emit(IROpcode::Store, "", {rhs, lhs},
+                           "str_append", n.span.line);
+                    return lhs;
+                }
             }
             std::string rhs = lower_expr(*n.children[1], b);
             std::string lhs = lower_expr(lhs_node, b);

@@ -22,6 +22,576 @@
 
 namespace xphage::codegen_transpiler {
 
+// Shared generated-code preamble: _xp_vec / _xp_map / _xp_set and
+// the _xp_hash machinery, emitted verbatim by both the AST
+// transpiler and the XIL emitter so Vec/Map/Set have identical
+// semantics (insertion-ordered enumeration, hash lookup) on the
+// two C++ backends, matching the xprt runtime containers the
+// LLVM/native backends use.
+static const char* xp_containers_preamble() {
+    return R"XP_CONTAINERS(
+// -- Vec/Map/Set containers ------------------------------------------
+// Vec<T> is _xp_vec<T>: geometric growth through realloc for
+// trivially-copyable elements (the C/Rust growth path; std::vector
+// always allocates+copies+frees, which page-faults on large Vecs),
+// move-construction otherwise. Map<K, V> / Set<T> are
+// insertion-ordered hash tables: enumeration (keys()/values()/
+// to_vec(), range-for) is insertion order on every backend,
+// overwriting a key keeps its position, remove + reinsert moves it
+// to the end, and sorted order is available only through the
+// explicit collections helpers. The hash seed is per-process, so
+// precomputed collision sets do not transfer between runs (this is
+// hash-flooding resistance, not a SipHash-grade guarantee).
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <algorithm>
+#include <initializer_list>
+inline uint64_t _xp_hash_mix(uint64_t x) {
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31; return x;
+}
+inline uint64_t _xp_hash_combine(uint64_t h, uint64_t v) {
+    return _xp_hash_mix(h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2)));
+}
+inline uint64_t _xp_hash_seed() {
+    static const uint64_t s = _xp_hash_mix(
+        ((uint64_t)std::random_device{}() << 32) ^
+        (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count());
+    return s;
+}
+template <class T> struct _xp_hash {
+    uint64_t operator()(const T& v) const {
+        if constexpr (std::is_integral_v<T>) {
+            uint64_t bits = std::is_unsigned_v<T> ? (uint64_t)v
+                                                  : (uint64_t)(int64_t)v;
+            return _xp_hash_mix(bits + 0x9e3779b97f4a7c15ULL);
+        } else if constexpr (std::is_floating_point_v<T>) {
+            double d = (double)v;
+            if (d == 0.0) d = 0.0;  // -0.0 hashes as 0.0
+            uint64_t bits;
+            std::memcpy(&bits, &d, sizeof bits);
+            if (d != d) bits = 0x7ff8000000000000ULL;  // canonical NaN
+            return _xp_hash_mix(bits);
+        } else {
+            // Forge/enum: the _xp_hash_value overload emitted with
+            // the type declaration (found by ADL at instantiation).
+            return _xp_hash_value(v);
+        }
+    }
+};
+template <> struct _xp_hash<std::string> {
+    uint64_t operator()(const std::string& v) const {
+        uint64_t h = 1469598103934665603ULL;
+        for (unsigned char c : v) { h ^= c; h *= 1099511628211ULL; }
+        return _xp_hash_mix(h ^ (uint64_t)v.size());
+    }
+};
+template <class A, class B> struct _xp_hash<std::pair<A, B>> {
+    uint64_t operator()(const std::pair<A, B>& v) const {
+        return _xp_hash_combine(_xp_hash<A>{}(v.first),
+                                _xp_hash<B>{}(v.second));
+    }
+};
+template <class... Ts> struct _xp_hash<std::tuple<Ts...>> {
+    uint64_t operator()(const std::tuple<Ts...>& v) const {
+        uint64_t h = 0x243f6a8885a308d3ULL;
+        std::apply([&](const Ts&... e) {
+            ((h = _xp_hash_combine(h, _xp_hash<Ts>{}(e))), ...);
+        }, v);
+        return h;
+    }
+};
+template <> struct _xp_hash<std::monostate> {
+    uint64_t operator()(const std::monostate&) const {
+        return 0x9e3779b97f4a7c15ULL;
+    }
+};
+
+template <class T> class _xp_vec {
+    T* d_ = nullptr;
+    size_t n_ = 0, c_ = 0;
+    void destroy_all() { for (size_t i = 0; i < n_; i++) d_[i].~T(); }
+    void free_storage() {
+        if constexpr (std::is_trivially_copyable_v<T>) std::free(d_);
+        else ::operator delete(d_);
+    }
+    void grow(size_t need) {
+        if (need <= c_) return;
+        size_t nc = c_ ? c_ : 8;
+        while (nc < need) nc += nc / 2 + 1;
+        if constexpr (std::is_trivially_copyable_v<T>) {
+            T* nd = (T*)std::realloc(d_, nc * sizeof(T));
+            if (!nd) std::abort();
+            d_ = nd;
+        } else {
+            T* nd = (T*)::operator new(nc * sizeof(T));
+            for (size_t i = 0; i < n_; i++)
+                new (nd + i) T(std::move(d_[i]));
+            destroy_all();
+            free_storage();
+            d_ = nd;
+        }
+        c_ = nc;
+    }
+    bool aliases(const T& v) const {
+        return d_ && &v >= d_ && &v < d_ + n_;
+    }
+public:
+    using iterator = T*;
+    using const_iterator = const T*;
+    _xp_vec() = default;
+    _xp_vec(std::initializer_list<T> il) {
+        grow(il.size());
+        for (auto& e : il) push_back(e);
+    }
+    template <class It> _xp_vec(It first, It last) {
+        for (auto it = first; it != last; ++it) push_back(*it);
+    }
+    _xp_vec(const _xp_vec& o) {
+        grow(o.n_);
+        for (size_t i = 0; i < o.n_; i++) new (d_ + i) T(o.d_[i]);
+        n_ = o.n_;
+    }
+    _xp_vec(_xp_vec&& o) noexcept : d_(o.d_), n_(o.n_), c_(o.c_) {
+        o.d_ = nullptr; o.n_ = o.c_ = 0;
+    }
+    _xp_vec& operator=(const _xp_vec& o) {
+        if (this == &o) return *this;
+        if (c_ >= o.n_) {
+            // Keep the existing allocation (capacity reuse is the
+            // point: a reassigned Vec in a loop stops reallocating).
+            size_t common = n_ < o.n_ ? n_ : o.n_;
+            for (size_t i = 0; i < common; i++) d_[i] = o.d_[i];
+            for (size_t i = common; i < o.n_; i++)
+                new (d_ + i) T(o.d_[i]);
+            for (size_t i = o.n_; i < n_; i++) d_[i].~T();
+            n_ = o.n_;
+        } else {
+            destroy_all();
+            free_storage();
+            d_ = nullptr; n_ = c_ = 0;
+            grow(o.n_);
+            for (size_t i = 0; i < o.n_; i++) new (d_ + i) T(o.d_[i]);
+            n_ = o.n_;
+        }
+        return *this;
+    }
+    _xp_vec& operator=(_xp_vec&& o) noexcept {
+        if (this == &o) return *this;
+        destroy_all();
+        free_storage();
+        d_ = o.d_; n_ = o.n_; c_ = o.c_;
+        o.d_ = nullptr; o.n_ = o.c_ = 0;
+        return *this;
+    }
+    ~_xp_vec() { destroy_all(); free_storage(); }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    size_t capacity() const { return c_; }
+    void reserve(size_t need) { grow(need); }
+    void clear() { destroy_all(); n_ = 0; }
+    void push_back(const T& v) {
+        if (n_ == c_) {
+            if (aliases(v)) { T tmp = v; grow(n_ + 1); new (d_ + n_) T(std::move(tmp)); n_++; return; }
+            grow(n_ + 1);
+        }
+        new (d_ + n_) T(v);
+        n_++;
+    }
+    void push_back(T&& v) {
+        if (n_ == c_) {
+            if (aliases(v)) { T tmp = std::move(v); grow(n_ + 1); new (d_ + n_) T(std::move(tmp)); n_++; return; }
+            grow(n_ + 1);
+        }
+        new (d_ + n_) T(std::move(v));
+        n_++;
+    }
+    void pop_back() { d_[--n_].~T(); }
+    T& operator[](size_t i) { return d_[i]; }
+    const T& operator[](size_t i) const { return d_[i]; }
+    T& front() { return d_[0]; }
+    const T& front() const { return d_[0]; }
+    T& back() { return d_[n_ - 1]; }
+    const T& back() const { return d_[n_ - 1]; }
+    iterator begin() { return d_; }
+    iterator end() { return d_ + n_; }
+    const_iterator begin() const { return d_; }
+    const_iterator end() const { return d_ + n_; }
+    const_iterator cbegin() const { return d_; }
+    const_iterator cend() const { return d_ + n_; }
+    iterator erase(iterator pos) { return erase(pos, pos + 1); }
+    iterator erase(iterator first, iterator last) {
+        size_t i = (size_t)(first - d_), cnt = (size_t)(last - first);
+        for (size_t j = i + cnt; j < n_; j++)
+            d_[j - cnt] = std::move(d_[j]);
+        for (size_t j = n_ - cnt; j < n_; j++) d_[j].~T();
+        n_ -= cnt;
+        return d_ + i;
+    }
+    bool operator==(const _xp_vec& o) const {
+        return n_ == o.n_ &&
+               std::equal(begin(), end(), o.begin());
+    }
+    bool operator!=(const _xp_vec& o) const { return !(*this == o); }
+    bool operator<(const _xp_vec& o) const {
+        return std::lexicographical_compare(begin(), end(),
+                                            o.begin(), o.end());
+    }
+    bool operator>(const _xp_vec& o) const { return o < *this; }
+    bool operator<=(const _xp_vec& o) const { return !(o < *this); }
+    bool operator>=(const _xp_vec& o) const { return !(*this < o); }
+};
+template <class T> struct _xp_hash<_xp_vec<T>> {
+    uint64_t operator()(const _xp_vec<T>& v) const {
+        uint64_t h = _xp_hash_mix((uint64_t)v.size() + 0x9e3779b97f4a7c15ULL);
+        for (auto& e : v) h = _xp_hash_combine(h, _xp_hash<T>{}(e));
+        return h;
+    }
+};
+
+template <class K, class V> class _xp_map {
+    struct Node { K first; V second; bool live = false; };
+    std::vector<Node> e_;   // insertion order, tombstones included
+    std::vector<int> idx_;  // 0 empty, -1 tombstone, else dense pos + 1
+    size_t live_ = 0, used_ = 0;
+    size_t hash_key(const K& k) const {
+        return (size_t)_xp_hash_mix(_xp_hash<K>{}(k) ^ _xp_hash_seed());
+    }
+    int find_pos(const K& k) const {
+        if (idx_.empty()) return -1;
+        size_t mask = idx_.size() - 1;
+        size_t i = hash_key(k) & mask;
+        while (true) {
+            int s = idx_[i];
+            if (s == 0) return -1;
+            if (s > 0 && e_[(size_t)s - 1].first == k) return s - 1;
+            i = (i + 1) & mask;
+        }
+    }
+    void rehash(size_t ncap) {
+        std::vector<Node> ne;
+        ne.reserve(live_);
+        for (auto& nd : e_) if (nd.live) ne.push_back(std::move(nd));
+        e_ = std::move(ne);
+        idx_.assign(ncap, 0);
+        used_ = 0;
+        size_t mask = ncap - 1;
+        for (size_t p = 0; p < e_.size(); p++) {
+            size_t i = hash_key(e_[p].first) & mask;
+            while (idx_[i] != 0) i = (i + 1) & mask;
+            idx_[i] = (int)p + 1;
+            used_++;
+        }
+    }
+    void ensure_insert() {
+        if (idx_.empty()) { rehash(16); return; }
+        if ((used_ + 1) * 10 > idx_.size() * 7) {
+            // Grow only when live entries demand it; otherwise the
+            // rehash just compacts tombstones away.
+            size_t ncap = idx_.size();
+            while ((live_ + 1) * 10 > ncap * 7) ncap *= 2;
+            rehash(ncap);
+        }
+    }
+    int insert_pos(const K& k) {
+        // Dense position of k, inserting a default value if absent.
+        ensure_insert();
+        size_t mask = idx_.size() - 1;
+        size_t i = hash_key(k) & mask;
+        size_t first_tomb = SIZE_MAX;
+        while (true) {
+            int s = idx_[i];
+            if (s == 0) {
+                size_t slot = first_tomb != SIZE_MAX ? first_tomb : i;
+                if (first_tomb == SIZE_MAX) used_++;
+                e_.push_back(Node{k, V{}, true});
+                idx_[slot] = (int)e_.size();
+                live_++;
+                return (int)e_.size() - 1;
+            }
+            if (s == -1) {
+                if (first_tomb == SIZE_MAX) first_tomb = i;
+            } else if (e_[(size_t)s - 1].first == k) {
+                return s - 1;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    void remove_at(int pos) {
+        size_t mask = idx_.size() - 1;
+        size_t i = hash_key(e_[(size_t)pos].first) & mask;
+        while (idx_[i] != pos + 1) i = (i + 1) & mask;
+        idx_[i] = -1;
+        e_[(size_t)pos].live = false;
+        e_[(size_t)pos].first = K{};
+        e_[(size_t)pos].second = V{};
+        live_--;
+        if (e_.size() > 64 && live_ * 2 < e_.size())
+            rehash(idx_.size());
+    }
+public:
+    template <bool Const> class Iter {
+        using Owner = std::conditional_t<Const, const _xp_map, _xp_map>;
+        Owner* m_ = nullptr;
+        size_t p_ = 0;
+        void skip() {
+            while (m_ && p_ < m_->e_.size() && !m_->e_[p_].live) p_++;
+        }
+    public:
+        Iter() = default;
+        Iter(Owner* m, size_t p) : m_(m), p_(p) { skip(); }
+        auto& operator*() const { return m_->e_[p_]; }
+        auto* operator->() const { return &m_->e_[p_]; }
+        Iter& operator++() { p_++; skip(); return *this; }
+        Iter operator++(int) { Iter t = *this; ++*this; return t; }
+        bool operator==(const Iter& o) const {
+            size_t a = m_ && p_ < m_->e_.size() ? p_ : SIZE_MAX;
+            size_t b = o.m_ && o.p_ < o.m_->e_.size() ? o.p_ : SIZE_MAX;
+            return a == b;
+        }
+        bool operator!=(const Iter& o) const { return !(*this == o); }
+    };
+    using iterator = Iter<false>;
+    using const_iterator = Iter<true>;
+    _xp_map() = default;
+    size_t size() const { return live_; }
+    bool empty() const { return live_ == 0; }
+    void clear() { e_.clear(); idx_.clear(); live_ = used_ = 0; }
+    iterator begin() { return iterator(this, 0); }
+    iterator end() { return iterator(this, e_.size()); }
+    const_iterator begin() const { return const_iterator(this, 0); }
+    const_iterator end() const { return const_iterator(this, e_.size()); }
+    const_iterator cbegin() const { return begin(); }
+    const_iterator cend() const { return end(); }
+    iterator find(const K& k) {
+        int p = find_pos(k);
+        return p < 0 ? end() : iterator(this, (size_t)p);
+    }
+    const_iterator find(const K& k) const {
+        int p = find_pos(k);
+        return p < 0 ? end() : const_iterator(this, (size_t)p);
+    }
+    size_t count(const K& k) const { return find_pos(k) >= 0 ? 1 : 0; }
+    V& operator[](const K& k) { return e_[(size_t)insert_pos(k)].second; }
+    std::pair<iterator, bool> insert(const std::pair<K, V>& kv) {
+        bool existed = find_pos(kv.first) >= 0;
+        int p = insert_pos(kv.first);
+        if (!existed) e_[(size_t)p].second = kv.second;
+        return {iterator(this, (size_t)p), !existed};
+    }
+    size_t erase(const K& k) {
+        int p = find_pos(k);
+        if (p < 0) return 0;
+        remove_at(p);
+        return 1;
+    }
+    bool operator==(const _xp_map& o) const {
+        if (live_ != o.live_) return false;
+        for (auto& nd : e_) {
+            if (!nd.live) continue;
+            int p = o.find_pos(nd.first);
+            if (p < 0 || !(o.e_[(size_t)p].second == nd.second))
+                return false;
+        }
+        return true;
+    }
+    bool operator!=(const _xp_map& o) const { return !(*this == o); }
+    // Ordering is by sorted key sequence (structural, independent
+    // of insertion order), matching the runtime's aggregate cmp.
+    int compare(const _xp_map& o) const {
+        std::vector<const Node*> a, b;
+        for (auto& nd : e_) if (nd.live) a.push_back(&nd);
+        for (auto& nd : o.e_) if (nd.live) b.push_back(&nd);
+        auto by_key = [](const Node* x, const Node* y) {
+            return x->first < y->first;
+        };
+        std::sort(a.begin(), a.end(), by_key);
+        std::sort(b.begin(), b.end(), by_key);
+        size_t n = a.size() < b.size() ? a.size() : b.size();
+        for (size_t i = 0; i < n; i++) {
+            if (!(a[i]->first == b[i]->first))
+                return a[i]->first < b[i]->first ? -1 : 1;
+            if (!(a[i]->second == b[i]->second))
+                return a[i]->second < b[i]->second ? -1 : 1;
+        }
+        return a.size() < b.size() ? -1 : a.size() > b.size() ? 1 : 0;
+    }
+    bool operator<(const _xp_map& o) const { return compare(o) < 0; }
+    bool operator>(const _xp_map& o) const { return compare(o) > 0; }
+    bool operator<=(const _xp_map& o) const { return compare(o) <= 0; }
+    bool operator>=(const _xp_map& o) const { return compare(o) >= 0; }
+};
+template <class K, class V> struct _xp_hash<_xp_map<K, V>> {
+    uint64_t operator()(const _xp_map<K, V>& m) const {
+        // Order-independent: equal maps hash equally regardless of
+        // insertion order.
+        uint64_t h = _xp_hash_mix((uint64_t)m.size() + 0x9e3779b97f4a7c15ULL);
+        for (auto& nd : m)
+            h ^= _xp_hash_combine(_xp_hash<K>{}(nd.first),
+                                  _xp_hash<V>{}(nd.second));
+        return _xp_hash_mix(h);
+    }
+};
+
+template <class T> class _xp_set {
+    struct Node { T value; bool live = false; };
+    std::vector<Node> e_;
+    std::vector<int> idx_;
+    size_t live_ = 0, used_ = 0;
+    size_t hash_key(const T& k) const {
+        return (size_t)_xp_hash_mix(_xp_hash<T>{}(k) ^ _xp_hash_seed());
+    }
+    int find_pos(const T& k) const {
+        if (idx_.empty()) return -1;
+        size_t mask = idx_.size() - 1;
+        size_t i = hash_key(k) & mask;
+        while (true) {
+            int s = idx_[i];
+            if (s == 0) return -1;
+            if (s > 0 && e_[(size_t)s - 1].value == k) return s - 1;
+            i = (i + 1) & mask;
+        }
+    }
+    void rehash(size_t ncap) {
+        std::vector<Node> ne;
+        ne.reserve(live_);
+        for (auto& nd : e_) if (nd.live) ne.push_back(std::move(nd));
+        e_ = std::move(ne);
+        idx_.assign(ncap, 0);
+        used_ = 0;
+        size_t mask = ncap - 1;
+        for (size_t p = 0; p < e_.size(); p++) {
+            size_t i = hash_key(e_[p].value) & mask;
+            while (idx_[i] != 0) i = (i + 1) & mask;
+            idx_[i] = (int)p + 1;
+            used_++;
+        }
+    }
+    void ensure_insert() {
+        if (idx_.empty()) { rehash(16); return; }
+        if ((used_ + 1) * 10 > idx_.size() * 7) {
+            size_t ncap = idx_.size();
+            while ((live_ + 1) * 10 > ncap * 7) ncap *= 2;
+            rehash(ncap);
+        }
+    }
+public:
+    template <bool Const> class Iter {
+        using Owner = std::conditional_t<Const, const _xp_set, _xp_set>;
+        Owner* m_ = nullptr;
+        size_t p_ = 0;
+        void skip() {
+            while (m_ && p_ < m_->e_.size() && !m_->e_[p_].live) p_++;
+        }
+    public:
+        Iter() = default;
+        Iter(Owner* m, size_t p) : m_(m), p_(p) { skip(); }
+        auto& operator*() const { return m_->e_[p_].value; }
+        auto* operator->() const { return &m_->e_[p_].value; }
+        Iter& operator++() { p_++; skip(); return *this; }
+        Iter operator++(int) { Iter t = *this; ++*this; return t; }
+        bool operator==(const Iter& o) const {
+            size_t a = m_ && p_ < m_->e_.size() ? p_ : SIZE_MAX;
+            size_t b = o.m_ && o.p_ < o.m_->e_.size() ? o.p_ : SIZE_MAX;
+            return a == b;
+        }
+        bool operator!=(const Iter& o) const { return !(*this == o); }
+    };
+    using iterator = Iter<false>;
+    using const_iterator = Iter<true>;
+    _xp_set() = default;
+    size_t size() const { return live_; }
+    bool empty() const { return live_ == 0; }
+    void clear() { e_.clear(); idx_.clear(); live_ = used_ = 0; }
+    iterator begin() { return iterator(this, 0); }
+    iterator end() { return iterator(this, e_.size()); }
+    const_iterator begin() const { return const_iterator(this, 0); }
+    const_iterator end() const { return const_iterator(this, e_.size()); }
+    const_iterator cbegin() const { return begin(); }
+    const_iterator cend() const { return end(); }
+    iterator find(const T& k) {
+        int p = find_pos(k);
+        return p < 0 ? end() : iterator(this, (size_t)p);
+    }
+    const_iterator find(const T& k) const {
+        int p = find_pos(k);
+        return p < 0 ? end() : const_iterator(this, (size_t)p);
+    }
+    size_t count(const T& k) const { return find_pos(k) >= 0 ? 1 : 0; }
+    std::pair<iterator, bool> insert(const T& v) {
+        ensure_insert();
+        size_t mask = idx_.size() - 1;
+        size_t i = hash_key(v) & mask;
+        size_t first_tomb = SIZE_MAX;
+        while (true) {
+            int s = idx_[i];
+            if (s == 0) {
+                size_t slot = first_tomb != SIZE_MAX ? first_tomb : i;
+                if (first_tomb == SIZE_MAX) used_++;
+                e_.push_back(Node{v, true});
+                idx_[slot] = (int)e_.size();
+                live_++;
+                return {iterator(this, e_.size() - 1), true};
+            }
+            if (s == -1) {
+                if (first_tomb == SIZE_MAX) first_tomb = i;
+            } else if (e_[(size_t)s - 1].value == v) {
+                return {iterator(this, (size_t)s - 1), false};
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    size_t erase(const T& k) {
+        int p = find_pos(k);
+        if (p < 0) return 0;
+        size_t mask = idx_.size() - 1;
+        size_t i = hash_key(e_[(size_t)p].value) & mask;
+        while (idx_[i] != p + 1) i = (i + 1) & mask;
+        idx_[i] = -1;
+        e_[(size_t)p].live = false;
+        e_[(size_t)p].value = T{};
+        live_--;
+        if (e_.size() > 64 && live_ * 2 < e_.size())
+            rehash(idx_.size());
+        return 1;
+    }
+    bool operator==(const _xp_set& o) const {
+        if (live_ != o.live_) return false;
+        for (auto& nd : e_)
+            if (nd.live && o.find_pos(nd.value) < 0) return false;
+        return true;
+    }
+    bool operator!=(const _xp_set& o) const { return !(*this == o); }
+    int compare(const _xp_set& o) const {
+        std::vector<const T*> a, b;
+        for (auto& nd : e_) if (nd.live) a.push_back(&nd.value);
+        for (auto& nd : o.e_) if (nd.live) b.push_back(&nd.value);
+        auto by_val = [](const T* x, const T* y) { return *x < *y; };
+        std::sort(a.begin(), a.end(), by_val);
+        std::sort(b.begin(), b.end(), by_val);
+        size_t n = a.size() < b.size() ? a.size() : b.size();
+        for (size_t i = 0; i < n; i++)
+            if (!(*a[i] == *b[i])) return *a[i] < *b[i] ? -1 : 1;
+        return a.size() < b.size() ? -1 : a.size() > b.size() ? 1 : 0;
+    }
+    bool operator<(const _xp_set& o) const { return compare(o) < 0; }
+    bool operator>(const _xp_set& o) const { return compare(o) > 0; }
+    bool operator<=(const _xp_set& o) const { return compare(o) <= 0; }
+    bool operator>=(const _xp_set& o) const { return compare(o) >= 0; }
+};
+template <class T> struct _xp_hash<_xp_set<T>> {
+    uint64_t operator()(const _xp_set<T>& s) const {
+        uint64_t h = _xp_hash_mix((uint64_t)s.size() + 0x9e3779b97f4a7c15ULL);
+        for (auto& e : s) h ^= _xp_hash<T>{}(e);
+        return _xp_hash_mix(h);
+    }
+};
+)XP_CONTAINERS";
+}
+
 // ============================================================
 // ASTTranspiler — visitor that emits C++17
 // ============================================================
@@ -256,6 +826,8 @@ static void* _xp_task_box(std::function<long long()> f) {
         // The Phase-1-5 string-handle runtime that used to be emitted
         // here is gone; its names are no longer declared anywhere.)
         hdr << "\n";
+
+        hdr << xp_containers_preamble() << "\n";
 
         // Flux<T> runtime (Phase 2)
         hdr << "// ── Flux<T> reactive state ─────────────────\n";
@@ -1175,13 +1747,13 @@ private:
                     std::vector<std::string> elems = fntype::split_top_level(
                         xp_type.substr(lt + 1, xp_type.size() - lt - 2));
                     if (base == "Vec" && elems.size() == 1) {
-                        return "std::vector<" + cpp_type(elems[0]) + ">";
+                        return "_xp_vec<" + cpp_type(elems[0]) + ">";
                     }
                     if (base == "Set" && elems.size() == 1) {
-                        return "std::set<" + cpp_type(elems[0]) + ">";
+                        return "_xp_set<" + cpp_type(elems[0]) + ">";
                     }
                     if (base == "Map" && elems.size() == 2) {
-                        return "std::map<" + cpp_type(elems[0]) + ", " + cpp_type(elems[1]) + ">";
+                        return "_xp_map<" + cpp_type(elems[0]) + ", " + cpp_type(elems[1]) + ">";
                     }
                     // Arity mismatch — fall through to passthrough below;
                     // downstream will surface a clearer error than guessing.
@@ -1553,6 +2125,7 @@ private:
         // are not part of a value).
         {
             std::vector<std::string> fnames;
+            std::vector<std::string> ftypes;
             for (auto& field : n.children) {
                 if (!field || field->kind != NodeKind::FieldDecl) continue;
                 // std::function has no == or <: a closure-containing
@@ -1560,6 +2133,7 @@ private:
                 // comparing / keying such a value (XP2064).
                 if (fntype::contains_fn_type(field->extra)) continue;
                 fnames.push_back(field_name(field->value));
+                ftypes.push_back(cpp_type(field->extra));
             }
             std::string nm = cpp_name(n.value);
             s << "    bool operator==(const " << nm << "& o) const {";
@@ -1583,9 +2157,17 @@ private:
             s << "    bool operator>(const " << nm << "& o) const { return o < *this; }\n";
             s << "    bool operator<=(const " << nm << "& o) const { return !(o < *this); }\n";
             s << "    bool operator>=(const " << nm << "& o) const { return !(*this < o); }\n";
+            s << "};\n";
+            // Hash for Map/Set keys: field by field, mirroring
+            // equality (closure fields skipped, as above).
+            s << "inline uint64_t _xp_hash_value(const " << nm << "& v) {\n";
+            s << "    uint64_t h = 0x243f6a8885a308d3ULL;\n";
+            for (size_t i = 0; i < fnames.size(); i++)
+                s << "    h = _xp_hash_combine(h, _xp_hash<" << ftypes[i]
+                  << ">{}(v." << fnames[i] << "));\n";
+            s << "    return h;\n}\n";
+            return s.str();
         }
-        s << "};\n";
-        return s.str();
     }
 
     // ── enum → tagged-union C++ struct ────────────────────────
@@ -1697,6 +2279,35 @@ private:
             s << "    bool operator>=(const " << name << "& o) const { return !(*this < o); }\n";
         }
         s << "};\n";
+        // Hash for Map/Set keys: tag + active payload, mirroring
+        // equality. A closure payload hashes by tag only (sema
+        // rejects keying such enums; this keeps the overload
+        // well-formed).
+        s << "inline uint64_t _xp_hash_value(const " << name << "& v) {\n";
+        s << "    uint64_t h = _xp_hash_mix((uint64_t)v.xp_tag + 0x9e3779b97f4a7c15ULL);\n";
+        s << "    switch (v.payload.index()) {\n";
+        for (size_t i = 0; i < variants.size(); i++) {
+            auto& payload = variants[i]->children;
+            bool has_fn = false;
+            for (auto& pay : payload)
+                if (pay && fntype::contains_fn_type(pay->extra)) has_fn = true;
+            s << "        case " << i << ": ";
+            if (payload.empty() || has_fn) {
+                s << "break;\n";
+            } else if (payload.size() == 1) {
+                s << "h = _xp_hash_combine(h, _xp_hash<"
+                  << cpp_type(payload[0]->extra)
+                  << ">{}(std::get<" << i << ">(v.payload))); break;\n";
+            } else {
+                s << "h = _xp_hash_combine(h, _xp_hash<std::tuple<";
+                for (size_t j = 0; j < payload.size(); j++) {
+                    if (j) s << ", ";
+                    s << cpp_type(payload[j]->extra);
+                }
+                s << ">>{}(std::get<" << i << ">(v.payload))); break;\n";
+            }
+        }
+        s << "        default: break;\n    }\n    return h;\n}\n";
         return s.str();
     }
 
@@ -2664,6 +3275,66 @@ private:
             case NodeKind::AssignExpr: {
                 if (n.children.size() < 2) return "/* bad assign */";
                 std::string op = n.value; // =, +=, -=, *=, /=
+                // String append fast path: `s = s + rhs` (pure
+                // rhs, same place) emits `s += rhs` so the
+                // std::string grows amortized instead of copying
+                // whole every iteration. `s += rhs` already emits
+                // the C++ compound form below. The purity rule
+                // matches the other backends (the general form
+                // reads s before evaluating rhs).
+                const ASTNode* append_rhs_node = nullptr;
+                if (op == "=" && n.children[0] && n.children[1]) {
+                    const ASTNode& r = *n.children[1];
+                    std::function<bool(const ASTNode&)> pure =
+                        [&](const ASTNode& e) -> bool {
+                        if (e.kind == NodeKind::CallExpr ||
+                            e.kind == NodeKind::AssignExpr ||
+                            e.kind == NodeKind::ProcExpr ||
+                            e.kind == NodeKind::AwaitExpr)
+                            return false;
+                        for (auto& c : e.children)
+                            if (c && !pure(*c)) return false;
+                        return true;
+                    };
+                    std::function<bool(const ASTNode&, const ASTNode&)> same =
+                        [&](const ASTNode& a, const ASTNode& b) -> bool {
+                        if (a.kind != b.kind) return false;
+                        if (a.kind == NodeKind::Identifier)
+                            return a.value == b.value;
+                        if (a.kind == NodeKind::MemberExpr)
+                            return a.value == b.value &&
+                                   a.children.size() == 1 &&
+                                   b.children.size() == 1 &&
+                                   a.children[0] && b.children[0] &&
+                                   same(*a.children[0], *b.children[0]);
+                        if (a.kind == NodeKind::IndexExpr)
+                            return a.children.size() == 2 &&
+                                   b.children.size() == 2 &&
+                                   a.children[0] && b.children[0] &&
+                                   a.children[1] && b.children[1] &&
+                                   same(*a.children[0], *b.children[0]) &&
+                                   a.children[1]->kind ==
+                                       b.children[1]->kind &&
+                                   a.children[1]->value ==
+                                       b.children[1]->value &&
+                                   (a.children[1]->kind ==
+                                        NodeKind::Identifier ||
+                                    a.children[1]->kind ==
+                                        NodeKind::IntLit);
+                        return false;
+                    };
+                    if (r.kind == NodeKind::BinaryOp && r.value == "+" &&
+                        r.children.size() == 2 && r.children[0] &&
+                        r.children[1] &&
+                        same(*n.children[0], *r.children[0]) &&
+                        pure(*r.children[1]) &&
+                        (strip_ownership(resolve_var_type(*n.children[0])) ==
+                             "str" ||
+                         strip_ownership(resolve_var_type(*r.children[1])) ==
+                             "str" ||
+                         r.children[1]->kind == NodeKind::StringLit))
+                        append_rhs_node = r.children[1].get();
+                }
                 {
                     auto ot = n.attrs.find("opty");
                     if (ot != n.attrs.end() && (op == "<<=" || op == ">>=")) {
@@ -2682,8 +3353,12 @@ private:
                     if (rvt.compare(0, 4, "Vec<") == 0) {
                         std::string recv = emit_expr(idx->children[0]);
                         std::string at = emit_expr(idx->children[1]);
-                        std::string rhs = emit_expr(n.children[1]);
-                        std::string store = op == "="
+                        std::string rhs = append_rhs_node
+                            ? emit_expr_node(*append_rhs_node)
+                            : emit_expr(n.children[1]);
+                        std::string store = append_rhs_node
+                            ? "_xp_v[(size_t)_xp_i] += _xp_rhs;"
+                            : op == "="
                             ? "_xp_v[(size_t)_xp_i] = _xp_rhs;"
                             : (op == "/=" || op == "%=")
                                 ? "_xp_v[(size_t)_xp_i] = _xp_" +
@@ -2703,6 +3378,9 @@ private:
                     return lhs + " = _xp_" + (op == "/=" ? "div" : "mod") + "(" + lhs +
                            ", " + emit_expr(n.children[1]) + ")";
                 }
+                if (append_rhs_node)
+                    return emit_expr(n.children[0]) + " += " +
+                           emit_expr_node(*append_rhs_node);
                 return emit_expr(n.children[0]) + " " + op + " " + emit_expr(n.children[1]);
             }
 
@@ -2895,16 +3573,14 @@ private:
                                 if (method == "clear")    return recv + ".clear()";
                                 if (method == "is_empty") return "(" + recv + ".empty())";
                                 if ((method == "keys" || method == "values") && kv.size() == 2) {
-                                    // Enumeration snapshot: std::map
-                                    // iterates in key order, so this is
-                                    // the sorted order here; the LLVM
-                                    // runtime's hash order is unspecified
-                                    // — the collections module documents
-                                    // enumeration order as unspecified
-                                    // and provides sorted variants.
+                                    // Enumeration snapshot in
+                                    // insertion order (_xp_map dense
+                                    // entries), matching every other
+                                    // backend; sorted order is the
+                                    // explicit collections helpers.
                                     std::string et = cpp_type(method == "keys" ? kv[0] : kv[1]);
                                     std::string part = method == "keys" ? "first" : "second";
-                                    return "[&]{ std::vector<" + et + "> _xp_vs; _xp_vs.reserve(" +
+                                    return "[&]{ _xp_vec<" + et + "> _xp_vs; _xp_vs.reserve(" +
                                            recv + ".size()); for (const auto& _xp_p : " + recv +
                                            ") _xp_vs.push_back(_xp_p." + part + "); return _xp_vs; }()";
                                 }
@@ -2923,7 +3599,7 @@ private:
                                 if (method == "clear")    return recv + ".clear()";
                                 if (method == "is_empty") return "(" + recv + ".empty())";
                                 if (method == "to_vec" && sa.size() == 1)
-                                    return "std::vector<" + cpp_type(sa[0]) + ">(" +
+                                    return "_xp_vec<" + cpp_type(sa[0]) + ">(" +
                                            recv + ".begin(), " + recv + ".end())";
                             }
                             // Unrecognized method name for this kind —
@@ -3096,7 +3772,7 @@ private:
             case NodeKind::RangeExpr: {
                 // Ranges as vectors in expression context
                 if (n.children.size() < 2) return "/* bad range */";
-                return "[&]{ std::vector<long long> _r_; for(long long _i_=" +
+                return "[&]{ _xp_vec<long long> _r_; for(long long _i_=" +
                        emit_expr(n.children[0]) + ";_i_<" + emit_expr(n.children[1]) +
                        ";++_i_) _r_.push_back(_i_); return _r_; }()";
             }
@@ -3212,7 +3888,7 @@ private:
 
             case NodeKind::GlobExpr: {
                 std::string pat = n.children.empty() ? "" : emit_expr(n.children[0]);
-                return "[&]{ std::vector<std::string> _g_;"
+                return "[&]{ _xp_vec<std::string> _g_;"
                        " for(auto& p: std::filesystem::recursive_directory_iterator(\".\"))"
                        "   _g_.push_back(p.path().string());"
                        " return _g_; }()";
@@ -3661,7 +4337,7 @@ std::string xil_cpp_type(IRType t, const std::string& type_name) {
             if (type_name.compare(0, 5, "$env:") == 0)
                 return xil_env_cpp_type(type_name);
             return type_name.empty() ? "void*" : (xil_cpp_name(type_name) + "*");
-        case IRType::Array:  return "std::vector<std::string>";
+        case IRType::Array:  return "_xp_vec<std::string>";
         case IRType::Struct: {
             if (type_name.empty()) return "/*struct*/ auto";
             // Ownership qualifiers are part of the type string (`ref Vec<str>`,
@@ -3708,13 +4384,13 @@ std::string xil_cpp_type(IRType t, const std::string& type_name) {
                         std::vector<std::string> elems =
                             fntype::split_top_level(inner);
                         if (base == "Vec" && elems.size() == 1) {
-                            return "std::vector<" + xil_cpp_type_from_string(elems[0]) + ">";
+                            return "_xp_vec<" + xil_cpp_type_from_string(elems[0]) + ">";
                         }
                         if (base == "Set" && elems.size() == 1) {
-                            return "std::set<" + xil_cpp_type_from_string(elems[0]) + ">";
+                            return "_xp_set<" + xil_cpp_type_from_string(elems[0]) + ">";
                         }
                         if (base == "Map" && elems.size() == 2) {
-                            return "std::map<" + xil_cpp_type_from_string(elems[0]) + ", " +
+                            return "_xp_map<" + xil_cpp_type_from_string(elems[0]) + ", " +
                                    xil_cpp_type_from_string(elems[1]) + ">";
                         }
                         // Arity mismatch — fall through to the generic
@@ -4333,6 +5009,11 @@ private:
                     auto ki = kStrIntrinsics.find(callee);
                     if (ki != kStrIntrinsics.end()) { set_reg_type(ins.dest, ki->second); return; }
                 }
+                if (callee == "$str_append_at" ||
+                    callee == "$str_append_at_ptr") {
+                    set_reg_type(ins.dest, "std::string", "str");
+                    return;
+                }
                 if (callee == "$cast") {
                     std::string t = xil_sized_cpp(ins.ty);
                     if (t.empty()) t = ins.ty == "int" ? "long long" : ins.ty == "float" ? "double"
@@ -4391,10 +5072,10 @@ private:
                             // remove() result failed to compile.
                             set_reg_type(ins.dest, "long long");
                         } else if (method == "keys" && kv.size() == 2) {
-                            set_reg_type(ins.dest, "std::vector<" + xil_cpp_type_from_string(kv[0]) + ">",
+                            set_reg_type(ins.dest, "_xp_vec<" + xil_cpp_type_from_string(kv[0]) + ">",
                                          "Vec<" + kv[0] + ">");
                         } else if (method == "values" && kv.size() == 2) {
-                            set_reg_type(ins.dest, "std::vector<" + xil_cpp_type_from_string(kv[1]) + ">",
+                            set_reg_type(ins.dest, "_xp_vec<" + xil_cpp_type_from_string(kv[1]) + ">",
                                          "Vec<" + kv[1] + ">");
                         }
                     } else if (recv_struct.compare(0, 4, "Set<") == 0) {
@@ -4404,7 +5085,7 @@ private:
                             set_reg_type(ins.dest, "long long");
                         else if (method == "add") set_reg_type(ins.dest, "bool");
                         else if (method == "to_vec")
-                            set_reg_type(ins.dest, "std::vector<" + xil_cpp_type_from_string(elem) + ">",
+                            set_reg_type(ins.dest, "_xp_vec<" + xil_cpp_type_from_string(elem) + ">",
                                          "Vec<" + elem + ">");
                     }
                     return;
@@ -4833,6 +5514,9 @@ private:
                 static const std::unordered_set<std::string> kCompound = {
                     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="};
                 auto assign_text = [&](const std::string& lhs, const std::string& rhs) -> std::string {
+                    // String append fast path (ir_lower): in-place
+                    // += on the std::string, amortized growth.
+                    if (ins.extra == "str_append") return lhs + " += " + rhs;
                     if (!kCompound.count(ins.extra)) return lhs + " = " + rhs;
                     std::string sized = xil_sized_cpp(ins.ty);
                     if (!sized.empty() && (ins.extra == "<<=" || ins.extra == ">>="))
@@ -4887,7 +5571,8 @@ private:
                                            prm.type_name.compare(0, 8, "mut_ref ") == 0;
                             return false;
                         }());
-                    if (src_is_ref && !kCompound.count(ins.extra))
+                    if (src_is_ref && !kCompound.count(ins.extra) &&
+                        ins.extra != "str_append")
                         s << "    " << cpp_reg(dst_name) << " = &"
                           << ref(ins.operands[0]) << ";\n";
                     else
@@ -4945,6 +5630,27 @@ private:
                 // needs genuine C++ member-call syntax (obj.method(...))
                 // rather than a free function call — a shape none of
                 // the branches below produce.
+                if (callee == "$str_append_at" ||
+                    callee == "$str_append_at_ptr") {
+                    // v[i] += rhs / v[i] = v[i] + rhs: append in
+                    // place on the element (bounds-checked with
+                    // the Vec.set panic contract).
+                    if (ins.operands.size() != 3) return;
+                    std::string recv = callee == "$str_append_at_ptr"
+                        ? ("(*" + ref(ins.operands[0]) + ")")
+                        : ref(ins.operands[0]);
+                    std::string call_expr =
+                        "[&]{ auto _xp_i = (long long)(" + ref(ins.operands[1]) +
+                        "); if (_xp_i < 0 || _xp_i >= (long long)" + recv +
+                        ".size()) panic(\"Vec.set: index out of range\"); " +
+                        recv + "[(size_t)_xp_i] += " + ref(ins.operands[2]) +
+                        "; return " + recv + "[(size_t)_xp_i]; }()";
+                    if (dest_declared())
+                        s << "    " << d() << " = " << call_expr << ";\n";
+                    else
+                        s << "    " << call_expr << ";\n";
+                    return;
+                }
                 bool is_coll_ptr = callee.compare(0, 9, "$collptr:") == 0;
                 if (callee.compare(0, 6, "$coll:") == 0 || is_coll_ptr) {
                     std::string method = callee.substr(is_coll_ptr ? 9 : 6);
@@ -5075,12 +5781,11 @@ private:
                         }
                         else if (method == "is_empty") call_expr = "(" + recv + ".empty())";
                         else if ((method == "keys" || method == "values") && recv_args.size() == 2) {
-                            // Enumeration snapshot (key order on
-                            // this backend; unspecified across
-                            // backends — see the AST emission).
+                            // Enumeration snapshot in insertion
+                            // order (see the AST emission).
                             std::string et = xil_cpp_type_from_string(method == "keys" ? recv_args[0] : recv_args[1]);
                             std::string part = method == "keys" ? "first" : "second";
-                            call_expr = "[&]{ std::vector<" + et + "> _xp_vs; _xp_vs.reserve(" +
+                            call_expr = "[&]{ _xp_vec<" + et + "> _xp_vs; _xp_vs.reserve(" +
                                         recv + ".size()); for (const auto& _xp_p : " + recv +
                                         ") _xp_vs.push_back(_xp_p." + part + "); return _xp_vs; }()";
                         }
@@ -5102,7 +5807,7 @@ private:
                         }
                         else if (method == "is_empty") call_expr = "(" + recv + ".empty())";
                         else if (method == "to_vec" && recv_args.size() == 1)
-                            call_expr = "std::vector<" + xil_cpp_type_from_string(recv_args[0]) + ">(" +
+                            call_expr = "_xp_vec<" + xil_cpp_type_from_string(recv_args[0]) + ">(" +
                                         recv + ".begin(), " + recv + ".end())";
                         else call_expr = recv + "." + method + "(" + cargs.str() + ")";
                     } else {
@@ -5790,9 +6495,21 @@ std::string emit_struct_decl(const IRTypeDecl& td) {
         s << "    bool operator>(const " << nm << "& o) const { return o < *this; }\n";
         s << "    bool operator<=(const " << nm << "& o) const { return !(o < *this); }\n";
         s << "    bool operator>=(const " << nm << "& o) const { return !(*this < o); }\n";
+        s << "};\n";
+        // Hash for Map/Set keys: field by field, mirroring
+        // equality (closure fields skipped, as above). Mirrors
+        // the AST backend's emit_forge.
+        s << "inline uint64_t _xp_hash_value(const " << nm << "& v) {\n";
+        s << "    uint64_t h = 0x243f6a8885a308d3ULL;\n";
+        for (auto* f : cmp_fields) {
+            std::string ft = xil_cpp_type(f->type, f->type_name);
+            if (ft.empty()) ft = "std::string";
+            s << "    h = _xp_hash_combine(h, _xp_hash<" << ft
+              << ">{}(v." << xil_cpp_name(f->name) << "));\n";
+        }
+        s << "    return h;\n}\n\n";
+        return s.str();
     }
-    s << "};\n\n";
-    return s.str();
 }
 
 // A single payload-carrying variant's storage type: 0 payload slots
@@ -5907,7 +6624,28 @@ std::string emit_enum_decl(const IREnumDecl& ed) {
         s << "    bool operator<=(const " << name << "& o) const { return !(o < *this); }\n";
         s << "    bool operator>=(const " << name << "& o) const { return !(*this < o); }\n";
     }
-    s << "};\n\n";
+    s << "};\n";
+    // Hash for Map/Set keys: tag + active payload, mirroring
+    // equality (closure payload: tag only). Mirrors the AST
+    // backend's emit_enum.
+    s << "inline uint64_t _xp_hash_value(const " << name << "& v) {\n";
+    s << "    uint64_t h = _xp_hash_mix((uint64_t)v.xp_tag + 0x9e3779b97f4a7c15ULL);\n";
+    s << "    switch (v.payload.index()) {\n";
+    for (size_t i = 0; i < ed.variants.size(); i++) {
+        auto& v = ed.variants[i];
+        bool has_fn = false;
+        for (auto& pl : v.payload)
+            if (fntype::contains_fn_type(pl.type_name)) has_fn = true;
+        s << "        case " << i << ": ";
+        if (v.payload.empty() || has_fn) {
+            s << "break;\n";
+        } else {
+            s << "h = _xp_hash_combine(h, _xp_hash<"
+              << enum_variant_storage_type(v)
+              << ">{}(std::get<" << i << ">(v.payload))); break;\n";
+        }
+    }
+    s << "        default: break;\n    }\n    return h;\n}\n\n";
     return s.str();
 }
 
@@ -6115,6 +6853,7 @@ static void* _xp_task_box(std::function<long long()> f) {
     return box;
 }
 )XP_TASK_BOX";
+        s << xp_containers_preamble() << "\n";
         s << "// -- beam shows a bool as true/false (language book), never 1/0.\n"
              "inline const char* _xp_show(bool b) { return b ? \"true\" : \"false\"; }\n"
              "template <class T> inline const T& _xp_show(const T& v) { return v; }\n\n"
