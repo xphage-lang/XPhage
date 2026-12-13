@@ -109,6 +109,6 @@ pulse main() {
     }
     beam f"tempdir_is_dir {io_is_dir(io_temp_dir())}"
     print("P")
-    println("L")
+    beam "L"
     eprint("")
 }

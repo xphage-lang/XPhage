@@ -1701,6 +1701,91 @@ std::string agg_field_type(const IRModule& mod, const std::string& raw,
     return "";
 }
 
+
+// ── FFI struct-by-value layout (extern "C" forge params/returns) ──
+// Sema (XP2077) guarantees a forge crossing an extern boundary has
+// only C-representable fields. The layout here is the C struct
+// layout; the descriptor drives xprt_ffi_pack/unpack between the
+// native word block and a C-layout buffer, and the flattened
+// field list drives SysV/AAPCS64 classification in the emitters.
+struct FfiField { int off; int size; bool is_float; bool f32 = false; };
+struct FfiLayout {
+    bool ok = false;
+    int size = 0;
+    int align = 1;
+    std::string desc;
+    std::vector<FfiField> fields; // flattened, absolute offsets
+};
+inline bool ffi_scalar(const std::string& t, int& size, bool& is_float,
+                       char& code) {
+    is_float = false;
+    if (t == "i8" || t == "u8" || t == "byte" || t == "bool") {
+        size = 1; code = 'a'; return true;
+    }
+    if (t == "i16" || t == "u16") { size = 2; code = 'b'; return true; }
+    if (t == "i32" || t == "u32" || t == "char") {
+        size = 4; code = 'c'; return true;
+    }
+    if (t == "f32") { size = 4; is_float = true; code = 'd'; return true; }
+    if (t == "float" || t == "f64") {
+        size = 8; is_float = true; code = 'f'; return true;
+    }
+    if (t == "int" || t == "i64" || t == "u64" || t == "isize" ||
+        t == "usize" || (!t.empty() && t[0] == '*')) {
+        size = 8; code = 'e'; return true;
+    }
+    return false;
+}
+inline bool ffi_layout_rec(const IRModule& mod, const std::string& raw,
+                           int base_off, FfiLayout& out, int depth) {
+    if (depth > 16) return false;
+    AggLayout L = agg_layout(mod, raw);
+    if (L.kind != "Forge" || L.forge->fields.empty()) return false;
+    std::string desc = "F<";
+    int off = 0, align = 1;
+    bool first = true;
+    for (auto& f : L.forge->fields) {
+        std::string ft = param_type_name(f);
+        int fsize; bool ffloat; char code;
+        std::string fdesc;
+        std::vector<FfiField> sub_fields;
+        int sub_align = 1;
+        if (ffi_scalar(ft, fsize, ffloat, code)) {
+            fdesc = std::string(1, code);
+            sub_align = fsize;
+        } else {
+            FfiLayout sub;
+            if (!ffi_layout_rec(mod, ft, 0, sub, depth + 1)) return false;
+            fsize = sub.size; sub_align = sub.align; fdesc = sub.desc;
+            sub_fields = sub.fields;
+        }
+        if (sub_align > align) align = sub_align;
+        off = (off + sub_align - 1) / sub_align * sub_align;
+        if (sub_fields.empty()) {
+            out.fields.push_back({base_off + off, fsize, ffloat, ft == "f32"});
+        } else {
+            for (auto& sf : sub_fields)
+                out.fields.push_back({base_off + off + sf.off, sf.size,
+                                      sf.is_float, sf.f32});
+        }
+        if (!first) desc += ",";
+        first = false;
+        desc += fdesc;
+        off += fsize;
+    }
+    desc += ">";
+    out.align = align;
+    out.size = (off + align - 1) / align * align;
+    out.desc = desc;
+    out.ok = true;
+    return true;
+}
+inline FfiLayout ffi_layout(const IRModule& mod, const std::string& raw) {
+    FfiLayout out;
+    ffi_layout_rec(mod, raw, 0, out, 0);
+    return out;
+}
+
 struct FnGen {
     Codegen& cg;
     const IRFunction& fn;
@@ -2349,6 +2434,13 @@ struct FnGen {
                         auto it = cg.fns.find(ins.extra);
                         owning = it != cg.fns.end() && it->second.fn &&
                                  !it->second.fn->blocks.empty();
+                        // An extern forge return is a fresh block
+                        // this backend allocates and unpacks into
+                        // (struct-by-value FFI): uniquely owned.
+                        if (it != cg.fns.end() && it->second.fn &&
+                            it->second.fn->is_extern &&
+                            it->second.ret.kind == Kind::Agg)
+                            owning = true;
                         // pop/remove_at transfer the element out of
                         // the container: this slot is its unique
                         // owner now (every escape copies/retains).
@@ -2584,14 +2676,20 @@ struct FnGen {
         }(), variadic_al);
     }
     bool emit_call_staged(const std::string& sym, const std::vector<VType>& arg_types,
-                          bool variadic_al, int indirect_temp = -1) {
+                          bool variadic_al, int indirect_temp = -1,
+                          const std::vector<bool>& force_stack = {}) {
         static const int int_regs[] = {7, 6, 2, 1, 8, 9}; // rdi rsi rdx rcx r8 r9
         int n_int = 0, n_float = 0;
         struct Placement { bool is_float; int reg; int stack_off; };
         std::vector<Placement> places;
         int stack_bytes = 0;
-        for (auto& t : arg_types) {
-            if (t.kind == Kind::Float) {
+        for (size_t ai = 0; ai < arg_types.size(); ai++) {
+            auto& t = arg_types[ai];
+            if (ai < force_stack.size() && force_stack[ai]) {
+                // MEMORY-class struct eightbyte (SysV): always stack.
+                places.push_back({t.kind == Kind::Float, -1, stack_bytes});
+                stack_bytes += 8;
+            } else if (t.kind == Kind::Float) {
                 if (n_float < 8) places.push_back({true, n_float++, -1});
                 else { places.push_back({true, -1, stack_bytes}); stack_bytes += 8; }
             } else {
@@ -4083,6 +4181,238 @@ struct FnGen {
             return store_dest(ins.dest, vt_simple(Kind::Str));
         return true;
     }
+    // Extern call with a forge parameter and/or return
+    // (struct-by-value FFI, SysV AMD64 classification): marshal
+    // each forge into a C-layout buffer (xprt_ffi_pack), pass its
+    // eightbytes in integer/SSE registers when they fit (the
+    // whole struct goes on the stack when MEMORY class or when
+    // registers run out, per SysV), sret pointer first for a
+    // MEMORY return, then unpack the returned eightbytes into a
+    // fresh forge block. Buffer pointers live in arg temps
+    // 48.. (params), 60 (return buffer), 61 (return block).
+    bool emit_extern_struct_call(const IRInstr& ins, const FnSig& csig,
+                                 const IRFunction& cfn,
+                                 const std::string& sym) {
+        auto classes_of = [](const FfiLayout& L) {
+            std::vector<int> cls; // 0 INTEGER, 1 SSE
+            int words = (L.size + 7) / 8;
+            for (int w = 0; w < words; w++) {
+                bool any = false, all_float = true;
+                for (auto& f : L.fields) {
+                    if (f.off / 8 != w) continue;
+                    any = true;
+                    if (!f.is_float) all_float = false;
+                }
+                cls.push_back(any && all_float ? 1 : 0);
+            }
+            return cls;
+        };
+        std::vector<FfiLayout> layouts(csig.params.size());
+        for (size_t i = 0; i < csig.params.size(); i++) {
+            if (csig.params[i].kind != Kind::Agg) continue;
+            layouts[i] = ffi_layout(cg.mod, csig.params[i].name);
+            if (!layouts[i].ok)
+                return unsup("extern pulse '" + ins.extra +
+                             "' taking aggregate parameter of type '" +
+                             csig.params[i].name + "' (no C ABI layout)");
+        }
+        bool ret_agg = csig.ret.kind == Kind::Agg;
+        FfiLayout ret_layout;
+        if (ret_agg) {
+            ret_layout = ffi_layout(cg.mod, csig.ret.name);
+            if (!ret_layout.ok)
+                return unsup("extern pulse '" + ins.extra +
+                             "' returning aggregate of type '" +
+                             csig.ret.name + "' (no C ABI layout)");
+        }
+        auto alloc_buf = [&](int size, int temp) {
+            e().mov_imm32(7, (size + 7) / 8 * 8);
+            e().externs.insert("xprt_env_alloc");
+            e().call_sym("xprt_env_alloc");
+            stage_rax(temp);
+        };
+        auto free_buf = [&](int temp) {
+            e().load_slot(7, arg_temp(temp));
+            e().externs.insert("xprt_env_release");
+            e().call_sym("xprt_env_release");
+        };
+        // Marshal struct arguments; allocate the return buffer.
+        for (size_t i = 0; i < csig.params.size(); i++) {
+            if (csig.params[i].kind != Kind::Agg) continue;
+            alloc_buf(layouts[i].size, 48 + (int)i);
+            if (!load_operand(ins.operands[i], csig.params[i]))
+                return false;
+            stage_rax(0);
+            std::string dsym = e().intern_rodata(layouts[i].desc, true);
+            e().lea_sym(0, dsym);
+            stage_rax(1);
+            e().load_slot(0, arg_temp(48 + (int)i));
+            stage_rax(2);
+            if (!call_runtime("xprt_ffi_pack",
+                              {vt_int(64), vt_int(64), vt_int(64)}))
+                return false;
+        }
+        bool ret_memory = ret_agg && ret_layout.size > 16;
+        if (ret_agg) alloc_buf(ret_layout.size, 60);
+        // Stage the expanded argument list.
+        std::vector<VType> arg_types;
+        std::vector<bool> force_stack;
+        int stage = 0;
+        int n_int = 0, n_float = 0;
+        auto push_stage = [&](VType t, bool force) {
+            arg_types.push_back(t);
+            force_stack.push_back(force);
+            stage++;
+        };
+        if (ret_memory) {
+            e().load_slot(0, arg_temp(60));
+            stage_rax(stage);
+            push_stage(vt_int(64), false);
+            n_int++;
+        }
+        for (size_t i = 0; i < csig.params.size(); i++) {
+            VType pt = csig.params[i];
+            bool is_ref = i < csig.param_ref.size() && csig.param_ref[i];
+            if (pt.kind == Kind::Agg && !is_ref) {
+                auto cls = classes_of(layouts[i]);
+                int need_int = 0, need_float = 0;
+                for (int c : cls) (c ? need_float : need_int)++;
+                bool memory = layouts[i].size > 16 ||
+                              n_int + need_int > 6 ||
+                              n_float + need_float > 8;
+                if (!memory) { n_int += need_int; n_float += need_float; }
+                for (size_t w = 0; w < cls.size(); w++) {
+                    if (stage > 30)
+                        return unsup("extern call with too many "
+                                     "expanded struct arguments");
+                    e().load_slot(0, arg_temp(48 + (int)i));
+                    e().load_ptr_off(0, 0, (int32_t)(w * 8));
+                    if (cls[w] == 1 && !memory) {
+                        e().movq_xmm_rax(0);
+                        stage_xmm0(stage);
+                        push_stage(vt_float(), false);
+                    } else {
+                        stage_rax(stage);
+                        push_stage(vt_int(64), memory);
+                    }
+                }
+            } else if (is_ref) {
+                if (pt.kind == Kind::Str || pt.kind == Kind::Agg ||
+                    pt.kind == Kind::Closure)
+                    return unsup("extern pulse '" + ins.extra +
+                                 "' taking a ref/mut_ref parameter of "
+                                 "type '" + cfn.params[i].type_name +
+                                 "' (no C ABI)");
+                if (!stage_ref_arg(ins.operands[i], pt, stage))
+                    return false;
+                push_stage(vt_int(64), false);
+                n_int++;
+            } else if (pt.kind == Kind::Str) {
+                if (!load_operand(ins.operands[i], pt)) return false;
+                e().mov_rr(7, 0);
+                e().externs.insert("xprt_str_cstr");
+                e().call_sym("xprt_str_cstr");
+                stage_rax(stage);
+                push_stage(vt_int(64), false);
+                n_int++;
+            } else {
+                if (!load_operand(ins.operands[i], pt)) return false;
+                if (pt.kind == Kind::Float) {
+                    if (pt.f32) e().cvtsd2ss_xmm0();
+                    stage_xmm0(stage);
+                    push_stage(pt, false);
+                    n_float++;
+                } else {
+                    stage_rax(stage);
+                    push_stage(pt, false);
+                    n_int++;
+                }
+            }
+            if (stage > 31)
+                return unsup("extern call with too many expanded "
+                             "struct arguments");
+        }
+        if (!emit_call_staged(sym, arg_types, true, -1, force_stack))
+            return false;
+        auto free_params = [&]() {
+            for (size_t i = 0; i < csig.params.size(); i++)
+                if (csig.params[i].kind == Kind::Agg) free_buf(48 + (int)i);
+        };
+        if (ret_agg) {
+            if (!ret_memory) {
+                auto cls = classes_of(ret_layout);
+                // Return registers are assigned per class: INTEGER
+                // eightbytes in rax then rdx, SSE eightbytes in
+                // xmm0 then xmm1 (a lone SSE second eightbyte is
+                // in xmm0, not xmm1). Save rax/xmm0 first: capturing
+                // one eightbyte must not clobber the other.
+                stage_rax(62);
+                e().movq_rax_xmm(0);
+                stage_rax(63);
+                int int_idx = 0, sse_idx = 0;
+                for (size_t w = 0; w < cls.size(); w++) {
+                    if (cls[w] == 1) {
+                        if (sse_idx == 0) e().load_slot(0, arg_temp(63));
+                        else { e().movsd_rr(0, 1); e().movq_rax_xmm(0); }
+                        sse_idx++;
+                    } else {
+                        if (int_idx == 0) e().load_slot(0, arg_temp(62));
+                        else e().mov_rr(0, 2); // rdx
+                        int_idx++;
+                    }
+                    stage_rax(62 + 2); // temp 64: value to store
+                    e().load_slot(1, arg_temp(60));
+                    e().load_slot(0, arg_temp(64));
+                    e().store_ptr_off(1, (int32_t)(w * 8), 0);
+                }
+            }
+            // Fresh empty forge block, unpack into it.
+            e().mov_imm32(7, 0);
+            std::string adesc = agg_descriptor(cg.mod, csig.ret.name);
+            std::string asym = e().intern_rodata(adesc, true);
+            e().lea_sym(6, asym);
+            e().externs.insert("xprt_agg_clone");
+            e().call_sym("xprt_agg_clone");
+            stage_rax(61);
+            e().load_slot(0, arg_temp(60));
+            stage_rax(0);
+            std::string dsym = e().intern_rodata(ret_layout.desc, true);
+            e().lea_sym(0, dsym);
+            stage_rax(1);
+            e().load_slot(0, arg_temp(61));
+            stage_rax(2);
+            if (!call_runtime("xprt_ffi_unpack",
+                              {vt_int(64), vt_int(64), vt_int(64)}))
+                return false;
+            free_buf(60);
+            free_params();
+            if (ins.dest.empty()) {
+                e().load_slot(0, arg_temp(61));
+                free_agg_rax(csig.ret.name);
+                return true;
+            }
+            e().load_slot(0, arg_temp(61));
+            return store_dest(ins.dest, csig.ret, false, true);
+        }
+        // Scalar/void/str return: preserve it across buffer frees.
+        VType rt = csig.ret;
+        if (rt.kind == Kind::Str) {
+            stage_rax(0);
+            if (!call_runtime("xprt_str_new", {vt_int(64)})) return false;
+        }
+        if (rt.kind == Kind::Float && rt.f32) e().cvtss2sd_xmm0();
+        if (rt.kind == Kind::Float) stage_xmm0(62);
+        else stage_rax(62);
+        free_params();
+        if (ins.dest.empty()) return true;
+        if (rt.kind == Kind::Float) e().movsd_load_slot(0, arg_temp(62));
+        else e().load_slot(0, arg_temp(62));
+        if (rt.kind == Kind::Int) e().extend_rax(rt.width, rt.uns);
+        if (rt.kind == Kind::Bool) { e().alu_imm(4, 0, 1); }
+        if (rt.kind == Kind::Void) e().mov_imm32(0, 0);
+        return store_dest(ins.dest, rt.known() ? rt : vt_int(64),
+                          false, owned_kind(rt.kind));
+    }
     bool emit_call_instr(const IRInstr& ins) {
         const std::string& callee = ins.extra;
         if (callee == "$str_append_at" || callee == "$str_append_at_ptr")
@@ -4197,6 +4527,41 @@ struct FnGen {
             return unsup("call to signature-only pulse '" + callee +
                          "' (no native implementation mapped)");
         }
+        // Struct-by-value extern call: SysV classification path.
+        if (callee.rfind("xp_agg_box__", 0) == 0 ||
+            callee.rfind("xp_agg_unbox__", 0) == 0 ||
+            callee.rfind("xp_agg_box_free__", 0) == 0) {
+            // EchoAgg<T> intrinsics: the aggregate already is a
+            // heap block word here, so box/unbox are descriptor
+            // deep clones and the handle is the block pointer.
+            if (!load_operand(ins.operands[0],
+                              callee.rfind("xp_agg_box__", 0) == 0
+                                  ? csig.params[0] : vt_int(64)))
+                return false;
+            if (callee.rfind("xp_agg_box_free__", 0) == 0) {
+                free_agg_rax(csig.params[1].name);
+                e().mov_imm64(0, 0);
+                if (!ins.dest.empty())
+                    return store_dest(ins.dest, vt_int(64), false);
+                return true;
+            }
+            std::string t = callee.rfind("xp_agg_unbox__", 0) == 0
+                ? csig.ret.name : csig.params[0].name;
+            if (!clone_agg_rax(t)) return false;
+            if (!ins.dest.empty()) {
+                if (callee.rfind("xp_agg_unbox__", 0) == 0)
+                    return store_dest(ins.dest, csig.ret, false, true);
+                return store_dest(ins.dest, vt_int(64), false);
+            }
+            return true;
+        }
+        if (cfn.is_extern) {
+            bool any_agg = csig.ret.kind == Kind::Agg;
+            for (auto& pt : csig.params)
+                if (pt.kind == Kind::Agg) any_agg = true;
+            if (any_agg)
+                return emit_extern_struct_call(ins, csig, cfn, sym);
+        }
         // stage arguments (extern str params pass const char*)
         if ((int)ins.operands.size() > 24)
             return unsup("call with more than 24 arguments");
@@ -4222,8 +4587,12 @@ struct FnGen {
                 arg_types.push_back(vt_int(64));
             } else {
                 if (!load_operand(ins.operands[i], pt)) return false;
-                if (pt.kind == Kind::Float) stage_xmm0((int)i);
-                else stage_rax((int)i);
+                if (pt.kind == Kind::Float) {
+                    // Extern f32 crosses as single-precision bits
+                    // in xmm; the native word holds a double.
+                    if (cfn.is_extern && pt.f32) e().cvtsd2ss_xmm0();
+                    stage_xmm0((int)i);
+                } else stage_rax((int)i);
                 arg_types.push_back(pt);
             }
         }
@@ -4234,6 +4603,8 @@ struct FnGen {
                 stage_rax(0);
                 if (!call_runtime("xprt_str_new", {vt_int(64)})) return false;
             }
+            if (cfn.is_extern && rt.kind == Kind::Float && rt.f32)
+                e().cvtss2sd_xmm0();
             if (rt.kind == Kind::Int) e().extend_rax(rt.width, rt.uns);
             if (rt.kind == Kind::Bool) { e().alu_imm(4, 0, 1); }
             if (rt.kind == Kind::Void) e().mov_imm32(0, 0);
@@ -4880,6 +5251,13 @@ struct FnGenArm {
                         auto it = cg.fns.find(ins.extra);
                         owning = it != cg.fns.end() && it->second.fn &&
                                  !it->second.fn->blocks.empty();
+                        // An extern forge return is a fresh block
+                        // this backend allocates and unpacks into
+                        // (struct-by-value FFI): uniquely owned.
+                        if (it != cg.fns.end() && it->second.fn &&
+                            it->second.fn->is_extern &&
+                            it->second.ret.kind == Kind::Agg)
+                            owning = true;
                         // pop/remove_at transfer the element out of
                         // the container: this slot is its unique
                         // owner now (every escape copies/retains).
@@ -5053,12 +5431,17 @@ struct FnGenArm {
     // Call with args staged in arg temps 0..n-1 (types given);
     // indirect_temp >= 0 calls through the fn pointer staged there.
     bool call_staged(const std::string& sym, const std::vector<VType>& arg_types,
-                     int indirect_temp = -1) {
+                     int indirect_temp = -1,
+                     const std::vector<bool>& force_stack = {}) {
         int n_int = 0, n_float = 0, stack_bytes = 0;
         struct Place { bool is_float; int reg; int stack_off; };
         std::vector<Place> places;
-        for (auto& t : arg_types) {
-            if (t.kind == Kind::Float) {
+        for (size_t ai = 0; ai < arg_types.size(); ai++) {
+            auto& t = arg_types[ai];
+            if (ai < force_stack.size() && force_stack[ai]) {
+                places.push_back({t.kind == Kind::Float, -1, stack_bytes});
+                stack_bytes += 8;
+            } else if (t.kind == Kind::Float) {
                 if (n_float < 8) places.push_back({true, n_float++, -1});
                 else { places.push_back({true, -1, stack_bytes}); stack_bytes += 8; }
             } else {
@@ -6381,6 +6764,233 @@ struct FnGenArm {
             return store_dest(ins.dest, vt_simple(Kind::Str));
         return true;
     }
+    // Extern call with a forge parameter and/or return
+    // (struct-by-value FFI, AAPCS64): HFA in s/d registers,
+    // <=16-byte composites in x registers (whole struct on the
+    // stack when registers run out), >16 bytes by pointer to a
+    // copy, >16-byte return through x8 (sret). Marshal through
+    // C-layout buffers like the x86_64 path; buffer pointers in
+    // arg temps 48.. (params), 60 (return buffer), 61 (block).
+    bool emit_extern_struct_call(const IRInstr& ins, const FnSig& csig,
+                                 const IRFunction& cfn,
+                                 const std::string& sym) {
+        auto is_hfa = [](const FfiLayout& L) {
+            if (L.fields.empty() || L.fields.size() > 4) return false;
+            for (auto& f : L.fields)
+                if (!f.is_float || f.f32 != L.fields[0].f32) return false;
+            return true;
+        };
+        std::vector<FfiLayout> layouts(csig.params.size());
+        for (size_t i = 0; i < csig.params.size(); i++) {
+            if (csig.params[i].kind != Kind::Agg) continue;
+            layouts[i] = ffi_layout(cg.mod, csig.params[i].name);
+            if (!layouts[i].ok)
+                return unsup("extern pulse '" + ins.extra +
+                             "' taking aggregate parameter of type '" +
+                             csig.params[i].name + "' (no C ABI layout)");
+        }
+        bool ret_agg = csig.ret.kind == Kind::Agg;
+        FfiLayout ret_layout;
+        if (ret_agg) {
+            ret_layout = ffi_layout(cg.mod, csig.ret.name);
+            if (!ret_layout.ok)
+                return unsup("extern pulse '" + ins.extra +
+                             "' returning aggregate of type '" +
+                             csig.ret.name + "' (no C ABI layout)");
+        }
+        auto alloc_buf = [&](int size, int temp) {
+            mov_imm64(0, (uint64_t)((size + 7) / 8 * 8));
+            call_sym("xprt_env_alloc");
+            stage_x0(temp);
+        };
+        auto free_buf = [&](int temp) {
+            load_slot(0, arg_temp(temp));
+            call_sym("xprt_env_release");
+        };
+        for (size_t i = 0; i < csig.params.size(); i++) {
+            if (csig.params[i].kind != Kind::Agg) continue;
+            alloc_buf(layouts[i].size, 48 + (int)i);
+            if (!load_operand(ins.operands[i], csig.params[i]))
+                return false;
+            stage_x0(0);
+            std::string dsym = e().intern_rodata(layouts[i].desc, true);
+            lea_sym(0, dsym);
+            stage_x0(1);
+            load_slot(0, arg_temp(48 + (int)i));
+            stage_x0(2);
+            if (!call_staged("xprt_ffi_pack",
+                             {vt_int(64), vt_int(64), vt_int(64)}))
+                return false;
+        }
+        bool ret_sret = ret_agg && ret_layout.size > 16 &&
+                        !is_hfa(ret_layout);
+        if (ret_agg) alloc_buf(ret_layout.size, 60);
+        std::vector<VType> arg_types;
+        std::vector<bool> force_stack;
+        int stage = 0, n_int = 0, n_float = 0;
+        auto push_stage = [&](VType t, bool force) {
+            arg_types.push_back(t);
+            force_stack.push_back(force);
+            stage++;
+        };
+        for (size_t i = 0; i < csig.params.size(); i++) {
+            VType pt = csig.params[i];
+            bool is_ref = i < csig.param_ref.size() && csig.param_ref[i];
+            if (pt.kind == Kind::Agg && !is_ref) {
+                const FfiLayout& L = layouts[i];
+                if (is_hfa(L)) {
+                    int cnt = (int)L.fields.size();
+                    bool memory = n_float + cnt > 8;
+                    if (!memory) n_float += cnt;
+                    for (int k = 0; k < cnt; k++) {
+                        if (stage > 30)
+                            return unsup("extern call with too many "
+                                         "expanded struct arguments");
+                        load_slot(1, arg_temp(48 + (int)i));
+                        int off = L.fields[k].off;
+                        if (L.fields[k].f32) {
+                            // ldr w0, [x1, #off]
+                            w(0xB9400000u | ((uint32_t)(off / 4) << 10) |
+                              (1 << 5) | 0);
+                        } else {
+                            load_ptr_off(0, 1, off);
+                        }
+                        stage_x0(stage);
+                        push_stage(vt_float(L.fields[k].f32), memory);
+                    }
+                } else if (L.size > 16) {
+                    load_slot(0, arg_temp(48 + (int)i));
+                    stage_x0(stage);
+                    push_stage(vt_int(64), false);
+                    n_int++;
+                } else {
+                    int words = (L.size + 7) / 8;
+                    bool memory = n_int + words > 8;
+                    if (!memory) n_int += words;
+                    for (int k = 0; k < words; k++) {
+                        if (stage > 30)
+                            return unsup("extern call with too many "
+                                         "expanded struct arguments");
+                        load_slot(1, arg_temp(48 + (int)i));
+                        load_ptr_off(0, 1, k * 8);
+                        stage_x0(stage);
+                        push_stage(vt_int(64), memory);
+                    }
+                }
+            } else if (is_ref) {
+                if (pt.kind == Kind::Str || pt.kind == Kind::Agg ||
+                    pt.kind == Kind::Closure)
+                    return unsup("extern pulse '" + ins.extra +
+                                 "' taking a ref/mut_ref parameter of "
+                                 "type '" + cfn.params[i].type_name +
+                                 "' (no C ABI)");
+                if (!stage_ref_arg(ins.operands[i], pt, stage))
+                    return false;
+                push_stage(vt_int(64), false);
+                n_int++;
+            } else if (pt.kind == Kind::Str) {
+                if (!load_operand(ins.operands[i], pt)) return false;
+                call_sym("xprt_str_cstr");
+                stage_x0(stage);
+                push_stage(vt_int(64), false);
+                n_int++;
+            } else {
+                if (!load_operand(ins.operands[i], pt)) return false;
+                if (pt.kind == Kind::Float) {
+                    if (pt.f32) w(0x1E624000u); // fcvt s0, d0
+                    stage_d0(stage);
+                    push_stage(pt, false);
+                    n_float++;
+                } else {
+                    stage_x0(stage);
+                    push_stage(pt, false);
+                    n_int++;
+                }
+            }
+            if (stage > 31)
+                return unsup("extern call with too many expanded "
+                             "struct arguments");
+        }
+        if (ret_sret) load_slot(8, arg_temp(60)); // x8 = sret
+        if (!call_staged(sym, arg_types, -1, force_stack)) return false;
+        auto free_params = [&]() {
+            for (size_t i = 0; i < csig.params.size(); i++)
+                if (csig.params[i].kind == Kind::Agg) free_buf(48 + (int)i);
+        };
+        if (ret_agg) {
+            if (!ret_sret) {
+                if (is_hfa(ret_layout)) {
+                    for (size_t k = 0; k < ret_layout.fields.size(); k++) {
+                        load_slot(1, arg_temp(60));
+                        int off = ret_layout.fields[k].off;
+                        if (ret_layout.fields[k].f32) {
+                            // str sK, [x1, #off]
+                            w(0xBD000000u | ((uint32_t)(off / 4) << 10) |
+                              (1 << 5) | (uint32_t)k);
+                        } else {
+                            // str dK, [x1, #off]
+                            w(0xFD000000u | ((uint32_t)(off / 8) << 10) |
+                              (1 << 5) | (uint32_t)k);
+                        }
+                    }
+                } else {
+                    int words = (ret_layout.size + 7) / 8;
+                    for (int k = 0; k < words; k++) {
+                        stage_x0(62 + k); // x0, then x1 via mov below
+                        if (k == 0) mov_r(0, 1);
+                    }
+                    for (int k = 0; k < words; k++) {
+                        load_slot(1, arg_temp(60));
+                        load_slot(0, arg_temp(62 + k));
+                        store_ptr_off(1, k * 8, 0);
+                    }
+                }
+            }
+            mov_imm64(0, 0);
+            std::string adesc = agg_descriptor(cg.mod, csig.ret.name);
+            std::string asym = e().intern_rodata(adesc, true);
+            lea_sym(1, asym);
+            call_sym("xprt_agg_clone");
+            stage_x0(61);
+            load_slot(0, arg_temp(60));
+            stage_x0(0);
+            std::string dsym = e().intern_rodata(ret_layout.desc, true);
+            lea_sym(0, dsym);
+            stage_x0(1);
+            load_slot(0, arg_temp(61));
+            stage_x0(2);
+            if (!call_staged("xprt_ffi_unpack",
+                             {vt_int(64), vt_int(64), vt_int(64)}))
+                return false;
+            free_buf(60);
+            free_params();
+            if (ins.dest.empty()) {
+                load_slot(0, arg_temp(61));
+                // free the fresh block (agg descriptor)
+                std::string fdesc = agg_descriptor(cg.mod, csig.ret.name);
+                std::string fsym = e().intern_rodata(fdesc, true);
+                lea_sym(1, fsym);
+                call_sym("xprt_agg_free");
+                return true;
+            }
+            load_slot(0, arg_temp(61));
+            return store_dest(ins.dest, csig.ret, false, true);
+        }
+        VType rt = csig.ret;
+        if (rt.kind == Kind::Str) call_sym("xprt_str_new");
+        if (rt.kind == Kind::Float && rt.f32) w(0x1E22C000u); // fcvt d0, s0
+        if (rt.kind == Kind::Float) stage_d0(62);
+        else stage_x0(62);
+        free_params();
+        if (ins.dest.empty()) return true;
+        if (rt.kind == Kind::Float) load_slot_d(0, arg_temp(62));
+        else load_slot(0, arg_temp(62));
+        if (rt.kind == Kind::Int) extend_x0(rt.width, rt.uns);
+        if (rt.kind == Kind::Bool) { cmp_imm0(0); cset(0, 1); }
+        if (rt.kind == Kind::Void) mov_imm64(0, 0);
+        return store_dest(ins.dest, rt.known() ? rt : vt_int(64),
+                          false, owned_kind(rt.kind));
+    }
     bool emit_call_instr(const IRInstr& ins) {
         const std::string& callee = ins.extra;
         if (callee == "$str_append_at" || callee == "$str_append_at_ptr")
@@ -6489,6 +7099,38 @@ struct FnGenArm {
             return unsup("call to signature-only pulse '" + callee +
                          "' (no native implementation mapped)");
         }
+        if (callee.rfind("xp_agg_box__", 0) == 0 ||
+            callee.rfind("xp_agg_unbox__", 0) == 0 ||
+            callee.rfind("xp_agg_box_free__", 0) == 0) {
+            // EchoAgg<T> intrinsics (see x86 path).
+            if (!load_operand(ins.operands[0],
+                              callee.rfind("xp_agg_box__", 0) == 0
+                                  ? csig.params[0] : vt_int(64)))
+                return false;
+            if (callee.rfind("xp_agg_box_free__", 0) == 0) {
+                free_agg_x0(csig.params[1].name);
+                mov_imm64(0, 0);
+                if (!ins.dest.empty())
+                    return store_dest(ins.dest, vt_int(64), false);
+                return true;
+            }
+            std::string t = callee.rfind("xp_agg_unbox__", 0) == 0
+                ? csig.ret.name : csig.params[0].name;
+            if (!clone_agg_x0(t)) return false;
+            if (!ins.dest.empty()) {
+                if (callee.rfind("xp_agg_unbox__", 0) == 0)
+                    return store_dest(ins.dest, csig.ret, false, true);
+                return store_dest(ins.dest, vt_int(64), false);
+            }
+            return true;
+        }
+        if (cfn.is_extern) {
+            bool any_agg = csig.ret.kind == Kind::Agg;
+            for (auto& pt : csig.params)
+                if (pt.kind == Kind::Agg) any_agg = true;
+            if (any_agg)
+                return emit_extern_struct_call(ins, csig, cfn, sym);
+        }
         if ((int)ins.operands.size() > 24)
             return unsup("call with more than 24 arguments");
         std::vector<VType> arg_types;
@@ -6517,8 +7159,10 @@ struct FnGenArm {
                 arg_types.push_back(vt_int(64));
             } else {
                 if (!load_operand(ins.operands[i], pt)) return false;
-                if (pt.kind == Kind::Float) stage_d0((int)i);
-                else stage_x0((int)i);
+                if (pt.kind == Kind::Float) {
+                    if (cfn.is_extern && pt.f32) w(0x1E624000u);
+                    stage_d0((int)i);
+                } else stage_x0((int)i);
                 arg_types.push_back(pt);
             }
         }
@@ -6528,6 +7172,8 @@ struct FnGenArm {
             if (extern_str_wrap && rt.kind == Kind::Str) {
                 call_sym("xprt_str_new"); // x0 = const char* -> XpStr*
             }
+            if (cfn.is_extern && rt.kind == Kind::Float && rt.f32)
+                w(0x1E22C000u); // fcvt d0, s0
             if (rt.kind == Kind::Int) extend_x0(rt.width, rt.uns);
             if (rt.kind == Kind::Bool) { cmp_imm0(0); cset(0, 1); }
             if (rt.kind == Kind::Void) mov_imm64(0, 0);

@@ -233,6 +233,12 @@ void    xprt_agg_free(void* v, const char* desc);
    half of xprt_agg_free: "s" releases, "V<...>" frees the Vec,
    scalars are no-ops). NULL-safe. */
 void    xprt_word_free(uint64_t w, const char* desc);
+/* FFI struct-by-value marshal between a native forge word block
+   and the equivalent C struct layout (descriptor grammar in
+   xprt.c). Used by the xil-native backend's extern calls. */
+int64_t xprt_ffi_size(const char* desc);
+void    xprt_ffi_pack(void* block, const char* desc, void* buf);
+void    xprt_ffi_unpack(void* buf, const char* desc, void* block);
 
 /* Displaced-element freeing container operations (native
    backend): identical semantics to the plain operations, but

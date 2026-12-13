@@ -1,0 +1,24 @@
+// libc name collisions in extern "C" declarations: labs/getenv/
+// abs/strlen/malloc/free at XPhage widths conflict with the libc
+// declarations in the C++ headers generated code includes. The
+// C++ backends declare them under an `_xp_extern_` alias bound to
+// the real symbol by asm label, so all backends agree (this used
+// to compile only on LLVM/xil-native).
+extern "C" {
+    pulse labs(v: i64) -> i64
+    pulse getenv(name: str) -> str
+    pulse abs(v: i32) -> i32
+    pulse strlen(s: str) -> usize
+    pulse malloc(n: usize) -> *mut void
+    pulse free(p: *mut void) -> void
+}
+pulse main() {
+    beam labs(0 - 5)
+    beam abs(0 - 7)
+    beam strlen("hello")
+    beam getenv("HOME") != ""
+    atom p = malloc(16)
+    beam cast(p, int) != 0
+    free(p)
+    beam "ok"
+}

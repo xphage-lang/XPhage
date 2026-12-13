@@ -1,0 +1,8 @@
+// A forge with a str field has no C ABI layout: XP2077.
+forge Named { name: str = ""  x: i32 = 0 }
+extern "C" {
+    pulse named_sum(n: Named) -> i32
+}
+pulse main() {
+    beam 1
+}

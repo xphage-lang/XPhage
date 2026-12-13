@@ -550,3 +550,91 @@ pulse echo_bool_free(f: EchoBool) {
     task_atomic_free(f.cancel)
     task_atomic_free(f.joined)
 }
+
+// ============================================================ echo (aggregate results)
+//
+// EchoAgg<T> carries an aggregate result (forge, Vec, Map, Set,
+// enum, tuple, str, scalar) back across the task boundary, with
+// the same spawn/poll/wait/cancel/free contract as the typed
+// variants above. The work closure's result is boxed into
+// runtime-owned storage (xp_agg_box, a compiler intrinsic every
+// backend implements: a deep copy in a heap box, named by an int
+// handle); echo_agg_wait deep-copies out of the box, so waiting
+// twice yields two independent values, and echo_agg_free
+// destroys the boxed original. The explicit type argument is
+// required at spawn (generic inference does not read T back out
+// of a closure return type):
+//
+//     atom e = echo_agg_spawn<Vec<str>>(|| -> Vec<str> { ... })
+//     atom v = echo_agg_wait(e)
+//     echo_agg_free(e)
+//
+// The three xp_agg_* pulses are compiler intrinsics: their
+// bodies here are never called (every backend intercepts calls
+// to their monomorphised names); they exist so the generic
+// signatures type-check and monomorphise like ordinary pulses.
+pulse xp_agg_box<T>(v: T) -> int {
+    panic("xp_agg_box is a compiler intrinsic")
+    return 0
+}
+pulse xp_agg_unbox<T>(h: int) -> T {
+    panic("xp_agg_unbox is a compiler intrinsic")
+}
+pulse xp_agg_box_free<T>(h: int, witness: ref T) {
+    panic("xp_agg_box_free is a compiler intrinsic")
+}
+
+forge EchoAgg<T> {
+    task: int = 0
+    done: int = 0
+    slot: int = 0
+    cancel: int = 0
+    joined: int = 0
+}
+
+pulse echo_agg_spawn_cancellable<T>(work: pulse(int) -> T) -> EchoAgg<T> {
+    atom done = task_atomic(0)
+    atom slot = task_atomic(0)
+    atom cancel = task_atomic(0)
+    atom joined = task_atomic(0)
+    atom h = task_spawn(|| -> int {
+        atom r = work(cancel)
+        task_atomic_set(slot, xp_agg_box(r))
+        task_atomic_set(done, 1)
+        return 0
+    })
+    return spawn EchoAgg<T> { task: h   done: done   slot: slot   cancel: cancel   joined: joined }
+}
+
+pulse echo_agg_spawn<T>(work: pulse() -> T) -> EchoAgg<T> {
+    return echo_agg_spawn_cancellable<T>(|token: int| -> T { return work() })
+}
+
+pulse echo_agg_poll<T>(f: EchoAgg<T>) -> bool {
+    return task_atomic_get(f.done) == 1
+}
+
+pulse echo_agg_wait<T>(f: EchoAgg<T>) -> T {
+    if task_atomic_cas(f.joined, 0, 1) {
+        task_join(f.task)
+        task_atomic_set(f.done, 1)
+    } else {
+        while echo_agg_poll(f) == false { task_yield() }
+    }
+    return xp_agg_unbox<T>(task_atomic_get(f.slot))
+}
+
+pulse echo_agg_cancel<T>(f: EchoAgg<T>) -> bool {
+    if echo_agg_poll(f) { return false }
+    task_atomic_set(f.cancel, 1)
+    return true
+}
+
+pulse echo_agg_free<T>(f: EchoAgg<T>) {
+    atom sample = echo_agg_wait(f)
+    xp_agg_box_free(task_atomic_get(f.slot), sample)
+    task_atomic_free(f.done)
+    task_atomic_free(f.slot)
+    task_atomic_free(f.cancel)
+    task_atomic_free(f.joined)
+}

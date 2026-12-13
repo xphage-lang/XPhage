@@ -17,41 +17,61 @@
 // name rather than silently mis-matched.
 //
 // Syntax
-//   literals          any byte except the metacharacters below
-//   .                 any byte except '\n' (any byte with flag s)
+//   literals          any Unicode codepoint except the
+//                     metacharacters below
+//   .                 any codepoint except '\n' (any with flag s)
 //   ^  $              start/end of text ($ also matches just
 //                     before a final '\n'; with flag m, at line
 //                     boundaries)
-//   [abc] [a-z] [^a-z]  character classes, ranges, negation;
-//                     escapes and POSIX classes [:alpha:] etc.
-//                     work inside; ']' first is a literal ']',
+//   \b  \B            word boundary / not a word boundary
+//                     (Unicode \w on exactly one side)
+//   [abc] [a-z] [^a-z]  character classes, codepoint ranges,
+//                     negation; escapes and POSIX classes
+//                     [:alpha:] etc. work inside (POSIX classes
+//                     are ASCII); ']' first is a literal ']',
 //                     '-' first/last is a literal '-'
-//   \d \w \s          ASCII digit / word [A-Za-z0-9_] / whitespace
+//   \d \w \s          Unicode digit (category Nd) / word
+//                     (categories L, M, N, Pc and '_') /
+//                     whitespace, per Unicode 15.0 tables below
 //   \D \W \S          their complements
-//   \n \r \t \f \v \0  control characters; \xHH hex byte;
-//                     \<punctuation> the literal punctuation byte
+//   \n \r \t \f \v \0  control characters; \xHH codepoint
+//                     U+00HH; \uXXXX and \u{XXXXXX} codepoints;
+//                     \<punctuation> the literal punctuation
 //   ( ... )           capturing group (numbered from 1)
 //   (?: ... )         non-capturing group
 //   a|b               alternation (left branch preferred)
 //   a* a+ a?          greedy repetition; append '?' for lazy
 //   a{m} a{m,} a{m,n} bounded repetition (m, n <= 1000), lazy too
-// Flags (regex_compile_flags): i = ASCII case-insensitive,
-// m = multiline anchors, s = dot matches newline. Unknown flags
-// are a compile error.
+// Flags (regex_compile_flags): i = case-insensitive (simple
+// folding: ASCII, Latin-1, Greek, Cyrillic), m = multiline
+// anchors, s = dot matches newline. Unknown flags are a
+// compile error.
 //
 // Semantics
 //   * Leftmost-first, like PCRE/Python: the earliest start wins;
 //     at that start, alternation and greedy/lazy order decide.
-//   * Byte-oriented: indices are byte offsets (the same indexing
-//     as str.len()/byte_at). UTF-8 text matches byte-wise -- a
-//     literal multi-byte character in the pattern matches its
-//     bytes in the text; '.' and classes see single bytes, and
-//     \d/\w/\s and case folding are ASCII-only.
+//   * Unicode codepoint matching over UTF-8 text: '.' and
+//     classes see whole codepoints, never single bytes of a
+//     multi-byte character, and a quantifier repeats a
+//     codepoint. Match start/end and group offsets are BYTE
+//     offsets into the text (the same indexing as
+//     str.len()/byte_at/str_slice), so slicing with them is
+//     exact. regex_find_from takes a byte offset; an offset
+//     inside a multi-byte character starts the search at the
+//     next character boundary.
+//   * Invalid UTF-8 bytes are single units distinct from every
+//     codepoint: a literal invalid byte in the pattern matches
+//     the same byte in the text, '.' matches it, and \d/\w/\s
+//     do not. Matching never panics on text content.
+//   * No grapheme-cluster or normalization handling: a
+//     combining mark is its own codepoint (it is \w, category
+//     M), and precomposed vs decomposed forms do not match
+//     each other.
 //   * A group that did not participate has text "" and
 //     start/end -1 in RegexMatch. A repeated group keeps its last
 //     iteration, as in Python.
 //   * Compile errors are Result Err with the byte position in the
-//     pattern. Matching never panics on text content.
+//     pattern.
 
 ~link "core"
 ~link "string"
@@ -88,6 +108,7 @@ atom RGX_OP_SAVE: int = 5
 atom RGX_OP_BOL: int = 6
 atom RGX_OP_EOL: int = 7
 atom RGX_OP_MATCH: int = 8
+atom RGX_OP_BOUNDARY: int = 9
 
 // AST node kinds.
 atom RGX_N_EMPTY: int = 0
@@ -103,6 +124,7 @@ atom RGX_N_PLUS: int = 9
 atom RGX_N_QUEST: int = 10
 atom RGX_N_REPEAT: int = 11
 atom RGX_N_GROUP: int = 12
+atom RGX_N_BOUNDARY: int = 13
 
 forge RgxParser {
     pattern: str
@@ -145,6 +167,35 @@ pulse rgx_peek_at(p: ref RgxParser, off: int) -> int {
     return cast(p.pattern.byte_at(p.pos + off), int)
 }
 
+// Decode one UTF-8 unit at byte pos: returns cp * 8 + byte_len.
+// A valid sequence yields its codepoint; an invalid byte yields
+// 0x110000 + byte (distinct from every codepoint, so it matches
+// only the same invalid byte) with length 1. Overlong forms,
+// surrogates and values past U+10FFFF are invalid byte by byte.
+pulse rgx_decode(text: str, pos: int) -> int {
+    atom b0 = cast(text.byte_at(pos), int)
+    if b0 < 128 { return b0 * 8 + 1 }
+    shadow need = 0
+    shadow cp = 0
+    shadow min_cp = 0
+    if b0 >= 194 && b0 <= 223 { need = 1 cp = b0 - 192 min_cp = 128 }
+    elif b0 >= 224 && b0 <= 239 { need = 2 cp = b0 - 224 min_cp = 2048 }
+    elif b0 >= 240 && b0 <= 244 { need = 3 cp = b0 - 240 min_cp = 65536 }
+    else { return (1114112 + b0) * 8 + 1 }
+    if pos + need >= text.len() { return (1114112 + b0) * 8 + 1 }
+    shadow i = 1
+    while i <= need {
+        atom bx = cast(text.byte_at(pos + i), int)
+        if bx < 128 || bx > 191 { return (1114112 + b0) * 8 + 1 }
+        cp = cp * 64 + (bx - 128)
+        i += 1
+    }
+    if cp < min_cp || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        return (1114112 + b0) * 8 + 1
+    }
+    return cp * 8 + need + 1
+}
+
 pulse rgx_is_digit(b: int) -> bool { return b >= 48 && b <= 57 }
 pulse rgx_is_alpha(b: int) -> bool {
     return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
@@ -157,23 +208,274 @@ pulse rgx_add_range(ranges: mut_ref Vec<int>, lo: int, hi: int) {
     ranges.push(lo) ranges.push(hi)
 }
 
-// The range set for \d \w \s, appended to `ranges`.
+// The range set for \d \w \s, appended to `ranges` in sorted
+// order. Generated from Unicode 15.0 category tables: \d is
+// category Nd, \w is categories L/M/N/Pc plus '_', \s is the
+// Unicode whitespace set.
 pulse rgx_escape_class_ranges(ranges: mut_ref Vec<int>, kind: int) {
     if kind == 100 {
-        rgx_add_range(ranges, 48, 57)
+        rgx_add_range(ranges, 48, 57) rgx_add_range(ranges, 1632, 1641) rgx_add_range(ranges, 1776, 1785) rgx_add_range(ranges, 1984, 1993)
+        rgx_add_range(ranges, 2406, 2415) rgx_add_range(ranges, 2534, 2543) rgx_add_range(ranges, 2662, 2671) rgx_add_range(ranges, 2790, 2799)
+        rgx_add_range(ranges, 2918, 2927) rgx_add_range(ranges, 3046, 3055) rgx_add_range(ranges, 3174, 3183) rgx_add_range(ranges, 3302, 3311)
+        rgx_add_range(ranges, 3430, 3439) rgx_add_range(ranges, 3558, 3567) rgx_add_range(ranges, 3664, 3673) rgx_add_range(ranges, 3792, 3801)
+        rgx_add_range(ranges, 3872, 3881) rgx_add_range(ranges, 4160, 4169) rgx_add_range(ranges, 4240, 4249) rgx_add_range(ranges, 6112, 6121)
+        rgx_add_range(ranges, 6160, 6169) rgx_add_range(ranges, 6470, 6479) rgx_add_range(ranges, 6608, 6617) rgx_add_range(ranges, 6784, 6793)
+        rgx_add_range(ranges, 6800, 6809) rgx_add_range(ranges, 6992, 7001) rgx_add_range(ranges, 7088, 7097) rgx_add_range(ranges, 7232, 7241)
+        rgx_add_range(ranges, 7248, 7257) rgx_add_range(ranges, 42528, 42537) rgx_add_range(ranges, 43216, 43225) rgx_add_range(ranges, 43264, 43273)
+        rgx_add_range(ranges, 43472, 43481) rgx_add_range(ranges, 43504, 43513) rgx_add_range(ranges, 43600, 43609) rgx_add_range(ranges, 44016, 44025)
+        rgx_add_range(ranges, 65296, 65305) rgx_add_range(ranges, 66720, 66729) rgx_add_range(ranges, 68912, 68921) rgx_add_range(ranges, 69734, 69743)
+        rgx_add_range(ranges, 69872, 69881) rgx_add_range(ranges, 69942, 69951) rgx_add_range(ranges, 70096, 70105) rgx_add_range(ranges, 70384, 70393)
+        rgx_add_range(ranges, 70736, 70745) rgx_add_range(ranges, 70864, 70873) rgx_add_range(ranges, 71248, 71257) rgx_add_range(ranges, 71360, 71369)
+        rgx_add_range(ranges, 71472, 71481) rgx_add_range(ranges, 71904, 71913) rgx_add_range(ranges, 72016, 72025) rgx_add_range(ranges, 72784, 72793)
+        rgx_add_range(ranges, 73040, 73049) rgx_add_range(ranges, 73120, 73129) rgx_add_range(ranges, 73552, 73561) rgx_add_range(ranges, 92768, 92777)
+        rgx_add_range(ranges, 92864, 92873) rgx_add_range(ranges, 93008, 93017) rgx_add_range(ranges, 120782, 120831) rgx_add_range(ranges, 123200, 123209)
+        rgx_add_range(ranges, 123632, 123641) rgx_add_range(ranges, 124144, 124153) rgx_add_range(ranges, 125264, 125273) rgx_add_range(ranges, 130032, 130041)
     } elif kind == 119 {
-        rgx_add_range(ranges, 48, 57)
-        rgx_add_range(ranges, 65, 90)
-        rgx_add_range(ranges, 95, 95)
-        rgx_add_range(ranges, 97, 122)
+        rgx_add_range(ranges, 48, 57) rgx_add_range(ranges, 65, 90) rgx_add_range(ranges, 95, 95) rgx_add_range(ranges, 97, 122)
+        rgx_add_range(ranges, 170, 170) rgx_add_range(ranges, 178, 179) rgx_add_range(ranges, 181, 181) rgx_add_range(ranges, 185, 186)
+        rgx_add_range(ranges, 188, 190) rgx_add_range(ranges, 192, 214) rgx_add_range(ranges, 216, 246) rgx_add_range(ranges, 248, 705)
+        rgx_add_range(ranges, 710, 721) rgx_add_range(ranges, 736, 740) rgx_add_range(ranges, 748, 748) rgx_add_range(ranges, 750, 750)
+        rgx_add_range(ranges, 768, 884) rgx_add_range(ranges, 886, 887) rgx_add_range(ranges, 890, 893) rgx_add_range(ranges, 895, 895)
+        rgx_add_range(ranges, 902, 902) rgx_add_range(ranges, 904, 906) rgx_add_range(ranges, 908, 908) rgx_add_range(ranges, 910, 929)
+        rgx_add_range(ranges, 931, 1013) rgx_add_range(ranges, 1015, 1153) rgx_add_range(ranges, 1155, 1327) rgx_add_range(ranges, 1329, 1366)
+        rgx_add_range(ranges, 1369, 1369) rgx_add_range(ranges, 1376, 1416) rgx_add_range(ranges, 1425, 1469) rgx_add_range(ranges, 1471, 1471)
+        rgx_add_range(ranges, 1473, 1474) rgx_add_range(ranges, 1476, 1477) rgx_add_range(ranges, 1479, 1479) rgx_add_range(ranges, 1488, 1514)
+        rgx_add_range(ranges, 1519, 1522) rgx_add_range(ranges, 1552, 1562) rgx_add_range(ranges, 1568, 1641) rgx_add_range(ranges, 1646, 1747)
+        rgx_add_range(ranges, 1749, 1756) rgx_add_range(ranges, 1759, 1768) rgx_add_range(ranges, 1770, 1788) rgx_add_range(ranges, 1791, 1791)
+        rgx_add_range(ranges, 1808, 1866) rgx_add_range(ranges, 1869, 1969) rgx_add_range(ranges, 1984, 2037) rgx_add_range(ranges, 2042, 2042)
+        rgx_add_range(ranges, 2045, 2045) rgx_add_range(ranges, 2048, 2093) rgx_add_range(ranges, 2112, 2139) rgx_add_range(ranges, 2144, 2154)
+        rgx_add_range(ranges, 2160, 2183) rgx_add_range(ranges, 2185, 2190) rgx_add_range(ranges, 2200, 2273) rgx_add_range(ranges, 2275, 2403)
+        rgx_add_range(ranges, 2406, 2415) rgx_add_range(ranges, 2417, 2435) rgx_add_range(ranges, 2437, 2444) rgx_add_range(ranges, 2447, 2448)
+        rgx_add_range(ranges, 2451, 2472) rgx_add_range(ranges, 2474, 2480) rgx_add_range(ranges, 2482, 2482) rgx_add_range(ranges, 2486, 2489)
+        rgx_add_range(ranges, 2492, 2500) rgx_add_range(ranges, 2503, 2504) rgx_add_range(ranges, 2507, 2510) rgx_add_range(ranges, 2519, 2519)
+        rgx_add_range(ranges, 2524, 2525) rgx_add_range(ranges, 2527, 2531) rgx_add_range(ranges, 2534, 2545) rgx_add_range(ranges, 2548, 2553)
+        rgx_add_range(ranges, 2556, 2556) rgx_add_range(ranges, 2558, 2558) rgx_add_range(ranges, 2561, 2563) rgx_add_range(ranges, 2565, 2570)
+        rgx_add_range(ranges, 2575, 2576) rgx_add_range(ranges, 2579, 2600) rgx_add_range(ranges, 2602, 2608) rgx_add_range(ranges, 2610, 2611)
+        rgx_add_range(ranges, 2613, 2614) rgx_add_range(ranges, 2616, 2617) rgx_add_range(ranges, 2620, 2620) rgx_add_range(ranges, 2622, 2626)
+        rgx_add_range(ranges, 2631, 2632) rgx_add_range(ranges, 2635, 2637) rgx_add_range(ranges, 2641, 2641) rgx_add_range(ranges, 2649, 2652)
+        rgx_add_range(ranges, 2654, 2654) rgx_add_range(ranges, 2662, 2677) rgx_add_range(ranges, 2689, 2691) rgx_add_range(ranges, 2693, 2701)
+        rgx_add_range(ranges, 2703, 2705) rgx_add_range(ranges, 2707, 2728) rgx_add_range(ranges, 2730, 2736) rgx_add_range(ranges, 2738, 2739)
+        rgx_add_range(ranges, 2741, 2745) rgx_add_range(ranges, 2748, 2757) rgx_add_range(ranges, 2759, 2761) rgx_add_range(ranges, 2763, 2765)
+        rgx_add_range(ranges, 2768, 2768) rgx_add_range(ranges, 2784, 2787) rgx_add_range(ranges, 2790, 2799) rgx_add_range(ranges, 2809, 2815)
+        rgx_add_range(ranges, 2817, 2819) rgx_add_range(ranges, 2821, 2828) rgx_add_range(ranges, 2831, 2832) rgx_add_range(ranges, 2835, 2856)
+        rgx_add_range(ranges, 2858, 2864) rgx_add_range(ranges, 2866, 2867) rgx_add_range(ranges, 2869, 2873) rgx_add_range(ranges, 2876, 2884)
+        rgx_add_range(ranges, 2887, 2888) rgx_add_range(ranges, 2891, 2893) rgx_add_range(ranges, 2901, 2903) rgx_add_range(ranges, 2908, 2909)
+        rgx_add_range(ranges, 2911, 2915) rgx_add_range(ranges, 2918, 2927) rgx_add_range(ranges, 2929, 2935) rgx_add_range(ranges, 2946, 2947)
+        rgx_add_range(ranges, 2949, 2954) rgx_add_range(ranges, 2958, 2960) rgx_add_range(ranges, 2962, 2965) rgx_add_range(ranges, 2969, 2970)
+        rgx_add_range(ranges, 2972, 2972) rgx_add_range(ranges, 2974, 2975) rgx_add_range(ranges, 2979, 2980) rgx_add_range(ranges, 2984, 2986)
+        rgx_add_range(ranges, 2990, 3001) rgx_add_range(ranges, 3006, 3010) rgx_add_range(ranges, 3014, 3016) rgx_add_range(ranges, 3018, 3021)
+        rgx_add_range(ranges, 3024, 3024) rgx_add_range(ranges, 3031, 3031) rgx_add_range(ranges, 3046, 3058) rgx_add_range(ranges, 3072, 3084)
+        rgx_add_range(ranges, 3086, 3088) rgx_add_range(ranges, 3090, 3112) rgx_add_range(ranges, 3114, 3129) rgx_add_range(ranges, 3132, 3140)
+        rgx_add_range(ranges, 3142, 3144) rgx_add_range(ranges, 3146, 3149) rgx_add_range(ranges, 3157, 3158) rgx_add_range(ranges, 3160, 3162)
+        rgx_add_range(ranges, 3165, 3165) rgx_add_range(ranges, 3168, 3171) rgx_add_range(ranges, 3174, 3183) rgx_add_range(ranges, 3192, 3198)
+        rgx_add_range(ranges, 3200, 3203) rgx_add_range(ranges, 3205, 3212) rgx_add_range(ranges, 3214, 3216) rgx_add_range(ranges, 3218, 3240)
+        rgx_add_range(ranges, 3242, 3251) rgx_add_range(ranges, 3253, 3257) rgx_add_range(ranges, 3260, 3268) rgx_add_range(ranges, 3270, 3272)
+        rgx_add_range(ranges, 3274, 3277) rgx_add_range(ranges, 3285, 3286) rgx_add_range(ranges, 3293, 3294) rgx_add_range(ranges, 3296, 3299)
+        rgx_add_range(ranges, 3302, 3311) rgx_add_range(ranges, 3313, 3315) rgx_add_range(ranges, 3328, 3340) rgx_add_range(ranges, 3342, 3344)
+        rgx_add_range(ranges, 3346, 3396) rgx_add_range(ranges, 3398, 3400) rgx_add_range(ranges, 3402, 3406) rgx_add_range(ranges, 3412, 3427)
+        rgx_add_range(ranges, 3430, 3448) rgx_add_range(ranges, 3450, 3455) rgx_add_range(ranges, 3457, 3459) rgx_add_range(ranges, 3461, 3478)
+        rgx_add_range(ranges, 3482, 3505) rgx_add_range(ranges, 3507, 3515) rgx_add_range(ranges, 3517, 3517) rgx_add_range(ranges, 3520, 3526)
+        rgx_add_range(ranges, 3530, 3530) rgx_add_range(ranges, 3535, 3540) rgx_add_range(ranges, 3542, 3542) rgx_add_range(ranges, 3544, 3551)
+        rgx_add_range(ranges, 3558, 3567) rgx_add_range(ranges, 3570, 3571) rgx_add_range(ranges, 3585, 3642) rgx_add_range(ranges, 3648, 3662)
+        rgx_add_range(ranges, 3664, 3673) rgx_add_range(ranges, 3713, 3714) rgx_add_range(ranges, 3716, 3716) rgx_add_range(ranges, 3718, 3722)
+        rgx_add_range(ranges, 3724, 3747) rgx_add_range(ranges, 3749, 3749) rgx_add_range(ranges, 3751, 3773) rgx_add_range(ranges, 3776, 3780)
+        rgx_add_range(ranges, 3782, 3782) rgx_add_range(ranges, 3784, 3790) rgx_add_range(ranges, 3792, 3801) rgx_add_range(ranges, 3804, 3807)
+        rgx_add_range(ranges, 3840, 3840) rgx_add_range(ranges, 3864, 3865) rgx_add_range(ranges, 3872, 3891) rgx_add_range(ranges, 3893, 3893)
+        rgx_add_range(ranges, 3895, 3895) rgx_add_range(ranges, 3897, 3897) rgx_add_range(ranges, 3902, 3911) rgx_add_range(ranges, 3913, 3948)
+        rgx_add_range(ranges, 3953, 3972) rgx_add_range(ranges, 3974, 3991) rgx_add_range(ranges, 3993, 4028) rgx_add_range(ranges, 4038, 4038)
+        rgx_add_range(ranges, 4096, 4169) rgx_add_range(ranges, 4176, 4253) rgx_add_range(ranges, 4256, 4293) rgx_add_range(ranges, 4295, 4295)
+        rgx_add_range(ranges, 4301, 4301) rgx_add_range(ranges, 4304, 4346) rgx_add_range(ranges, 4348, 4680) rgx_add_range(ranges, 4682, 4685)
+        rgx_add_range(ranges, 4688, 4694) rgx_add_range(ranges, 4696, 4696) rgx_add_range(ranges, 4698, 4701) rgx_add_range(ranges, 4704, 4744)
+        rgx_add_range(ranges, 4746, 4749) rgx_add_range(ranges, 4752, 4784) rgx_add_range(ranges, 4786, 4789) rgx_add_range(ranges, 4792, 4798)
+        rgx_add_range(ranges, 4800, 4800) rgx_add_range(ranges, 4802, 4805) rgx_add_range(ranges, 4808, 4822) rgx_add_range(ranges, 4824, 4880)
+        rgx_add_range(ranges, 4882, 4885) rgx_add_range(ranges, 4888, 4954) rgx_add_range(ranges, 4957, 4959) rgx_add_range(ranges, 4969, 4988)
+        rgx_add_range(ranges, 4992, 5007) rgx_add_range(ranges, 5024, 5109) rgx_add_range(ranges, 5112, 5117) rgx_add_range(ranges, 5121, 5740)
+        rgx_add_range(ranges, 5743, 5759) rgx_add_range(ranges, 5761, 5786) rgx_add_range(ranges, 5792, 5866) rgx_add_range(ranges, 5870, 5880)
+        rgx_add_range(ranges, 5888, 5909) rgx_add_range(ranges, 5919, 5940) rgx_add_range(ranges, 5952, 5971) rgx_add_range(ranges, 5984, 5996)
+        rgx_add_range(ranges, 5998, 6000) rgx_add_range(ranges, 6002, 6003) rgx_add_range(ranges, 6016, 6099) rgx_add_range(ranges, 6103, 6103)
+        rgx_add_range(ranges, 6108, 6109) rgx_add_range(ranges, 6112, 6121) rgx_add_range(ranges, 6128, 6137) rgx_add_range(ranges, 6155, 6157)
+        rgx_add_range(ranges, 6159, 6169) rgx_add_range(ranges, 6176, 6264) rgx_add_range(ranges, 6272, 6314) rgx_add_range(ranges, 6320, 6389)
+        rgx_add_range(ranges, 6400, 6430) rgx_add_range(ranges, 6432, 6443) rgx_add_range(ranges, 6448, 6459) rgx_add_range(ranges, 6470, 6509)
+        rgx_add_range(ranges, 6512, 6516) rgx_add_range(ranges, 6528, 6571) rgx_add_range(ranges, 6576, 6601) rgx_add_range(ranges, 6608, 6618)
+        rgx_add_range(ranges, 6656, 6683) rgx_add_range(ranges, 6688, 6750) rgx_add_range(ranges, 6752, 6780) rgx_add_range(ranges, 6783, 6793)
+        rgx_add_range(ranges, 6800, 6809) rgx_add_range(ranges, 6823, 6823) rgx_add_range(ranges, 6832, 6862) rgx_add_range(ranges, 6912, 6988)
+        rgx_add_range(ranges, 6992, 7001) rgx_add_range(ranges, 7019, 7027) rgx_add_range(ranges, 7040, 7155) rgx_add_range(ranges, 7168, 7223)
+        rgx_add_range(ranges, 7232, 7241) rgx_add_range(ranges, 7245, 7293) rgx_add_range(ranges, 7296, 7304) rgx_add_range(ranges, 7312, 7354)
+        rgx_add_range(ranges, 7357, 7359) rgx_add_range(ranges, 7376, 7378) rgx_add_range(ranges, 7380, 7418) rgx_add_range(ranges, 7424, 7957)
+        rgx_add_range(ranges, 7960, 7965) rgx_add_range(ranges, 7968, 8005) rgx_add_range(ranges, 8008, 8013) rgx_add_range(ranges, 8016, 8023)
+        rgx_add_range(ranges, 8025, 8025) rgx_add_range(ranges, 8027, 8027) rgx_add_range(ranges, 8029, 8029) rgx_add_range(ranges, 8031, 8061)
+        rgx_add_range(ranges, 8064, 8116) rgx_add_range(ranges, 8118, 8124) rgx_add_range(ranges, 8126, 8126) rgx_add_range(ranges, 8130, 8132)
+        rgx_add_range(ranges, 8134, 8140) rgx_add_range(ranges, 8144, 8147) rgx_add_range(ranges, 8150, 8155) rgx_add_range(ranges, 8160, 8172)
+        rgx_add_range(ranges, 8178, 8180) rgx_add_range(ranges, 8182, 8188) rgx_add_range(ranges, 8255, 8256) rgx_add_range(ranges, 8276, 8276)
+        rgx_add_range(ranges, 8304, 8305) rgx_add_range(ranges, 8308, 8313) rgx_add_range(ranges, 8319, 8329) rgx_add_range(ranges, 8336, 8348)
+        rgx_add_range(ranges, 8400, 8432) rgx_add_range(ranges, 8450, 8450) rgx_add_range(ranges, 8455, 8455) rgx_add_range(ranges, 8458, 8467)
+        rgx_add_range(ranges, 8469, 8469) rgx_add_range(ranges, 8473, 8477) rgx_add_range(ranges, 8484, 8484) rgx_add_range(ranges, 8486, 8486)
+        rgx_add_range(ranges, 8488, 8488) rgx_add_range(ranges, 8490, 8493) rgx_add_range(ranges, 8495, 8505) rgx_add_range(ranges, 8508, 8511)
+        rgx_add_range(ranges, 8517, 8521) rgx_add_range(ranges, 8526, 8526) rgx_add_range(ranges, 8528, 8585) rgx_add_range(ranges, 9312, 9371)
+        rgx_add_range(ranges, 9450, 9471) rgx_add_range(ranges, 10102, 10131) rgx_add_range(ranges, 11264, 11492) rgx_add_range(ranges, 11499, 11507)
+        rgx_add_range(ranges, 11517, 11517) rgx_add_range(ranges, 11520, 11557) rgx_add_range(ranges, 11559, 11559) rgx_add_range(ranges, 11565, 11565)
+        rgx_add_range(ranges, 11568, 11623) rgx_add_range(ranges, 11631, 11631) rgx_add_range(ranges, 11647, 11670) rgx_add_range(ranges, 11680, 11686)
+        rgx_add_range(ranges, 11688, 11694) rgx_add_range(ranges, 11696, 11702) rgx_add_range(ranges, 11704, 11710) rgx_add_range(ranges, 11712, 11718)
+        rgx_add_range(ranges, 11720, 11726) rgx_add_range(ranges, 11728, 11734) rgx_add_range(ranges, 11736, 11742) rgx_add_range(ranges, 11744, 11775)
+        rgx_add_range(ranges, 11823, 11823) rgx_add_range(ranges, 12293, 12295) rgx_add_range(ranges, 12321, 12335) rgx_add_range(ranges, 12337, 12341)
+        rgx_add_range(ranges, 12344, 12348) rgx_add_range(ranges, 12353, 12438) rgx_add_range(ranges, 12441, 12442) rgx_add_range(ranges, 12445, 12447)
+        rgx_add_range(ranges, 12449, 12538) rgx_add_range(ranges, 12540, 12543) rgx_add_range(ranges, 12549, 12591) rgx_add_range(ranges, 12593, 12686)
+        rgx_add_range(ranges, 12690, 12693) rgx_add_range(ranges, 12704, 12735) rgx_add_range(ranges, 12784, 12799) rgx_add_range(ranges, 12832, 12841)
+        rgx_add_range(ranges, 12872, 12879) rgx_add_range(ranges, 12881, 12895) rgx_add_range(ranges, 12928, 12937) rgx_add_range(ranges, 12977, 12991)
+        rgx_add_range(ranges, 13312, 19903) rgx_add_range(ranges, 19968, 42124) rgx_add_range(ranges, 42192, 42237) rgx_add_range(ranges, 42240, 42508)
+        rgx_add_range(ranges, 42512, 42539) rgx_add_range(ranges, 42560, 42610) rgx_add_range(ranges, 42612, 42621) rgx_add_range(ranges, 42623, 42737)
+        rgx_add_range(ranges, 42775, 42783) rgx_add_range(ranges, 42786, 42888) rgx_add_range(ranges, 42891, 42954) rgx_add_range(ranges, 42960, 42961)
+        rgx_add_range(ranges, 42963, 42963) rgx_add_range(ranges, 42965, 42969) rgx_add_range(ranges, 42994, 43047) rgx_add_range(ranges, 43052, 43052)
+        rgx_add_range(ranges, 43056, 43061) rgx_add_range(ranges, 43072, 43123) rgx_add_range(ranges, 43136, 43205) rgx_add_range(ranges, 43216, 43225)
+        rgx_add_range(ranges, 43232, 43255) rgx_add_range(ranges, 43259, 43259) rgx_add_range(ranges, 43261, 43309) rgx_add_range(ranges, 43312, 43347)
+        rgx_add_range(ranges, 43360, 43388) rgx_add_range(ranges, 43392, 43456) rgx_add_range(ranges, 43471, 43481) rgx_add_range(ranges, 43488, 43518)
+        rgx_add_range(ranges, 43520, 43574) rgx_add_range(ranges, 43584, 43597) rgx_add_range(ranges, 43600, 43609) rgx_add_range(ranges, 43616, 43638)
+        rgx_add_range(ranges, 43642, 43714) rgx_add_range(ranges, 43739, 43741) rgx_add_range(ranges, 43744, 43759) rgx_add_range(ranges, 43762, 43766)
+        rgx_add_range(ranges, 43777, 43782) rgx_add_range(ranges, 43785, 43790) rgx_add_range(ranges, 43793, 43798) rgx_add_range(ranges, 43808, 43814)
+        rgx_add_range(ranges, 43816, 43822) rgx_add_range(ranges, 43824, 43866) rgx_add_range(ranges, 43868, 43881) rgx_add_range(ranges, 43888, 44010)
+        rgx_add_range(ranges, 44012, 44013) rgx_add_range(ranges, 44016, 44025) rgx_add_range(ranges, 44032, 55203) rgx_add_range(ranges, 55216, 55238)
+        rgx_add_range(ranges, 55243, 55291) rgx_add_range(ranges, 63744, 64109) rgx_add_range(ranges, 64112, 64217) rgx_add_range(ranges, 64256, 64262)
+        rgx_add_range(ranges, 64275, 64279) rgx_add_range(ranges, 64285, 64296) rgx_add_range(ranges, 64298, 64310) rgx_add_range(ranges, 64312, 64316)
+        rgx_add_range(ranges, 64318, 64318) rgx_add_range(ranges, 64320, 64321) rgx_add_range(ranges, 64323, 64324) rgx_add_range(ranges, 64326, 64433)
+        rgx_add_range(ranges, 64467, 64829) rgx_add_range(ranges, 64848, 64911) rgx_add_range(ranges, 64914, 64967) rgx_add_range(ranges, 65008, 65019)
+        rgx_add_range(ranges, 65024, 65039) rgx_add_range(ranges, 65056, 65071) rgx_add_range(ranges, 65075, 65076) rgx_add_range(ranges, 65101, 65103)
+        rgx_add_range(ranges, 65136, 65140) rgx_add_range(ranges, 65142, 65276) rgx_add_range(ranges, 65296, 65305) rgx_add_range(ranges, 65313, 65338)
+        rgx_add_range(ranges, 65343, 65343) rgx_add_range(ranges, 65345, 65370) rgx_add_range(ranges, 65382, 65470) rgx_add_range(ranges, 65474, 65479)
+        rgx_add_range(ranges, 65482, 65487) rgx_add_range(ranges, 65490, 65495) rgx_add_range(ranges, 65498, 65500) rgx_add_range(ranges, 65536, 65547)
+        rgx_add_range(ranges, 65549, 65574) rgx_add_range(ranges, 65576, 65594) rgx_add_range(ranges, 65596, 65597) rgx_add_range(ranges, 65599, 65613)
+        rgx_add_range(ranges, 65616, 65629) rgx_add_range(ranges, 65664, 65786) rgx_add_range(ranges, 65799, 65843) rgx_add_range(ranges, 65856, 65912)
+        rgx_add_range(ranges, 65930, 65931) rgx_add_range(ranges, 66045, 66045) rgx_add_range(ranges, 66176, 66204) rgx_add_range(ranges, 66208, 66256)
+        rgx_add_range(ranges, 66272, 66299) rgx_add_range(ranges, 66304, 66339) rgx_add_range(ranges, 66349, 66378) rgx_add_range(ranges, 66384, 66426)
+        rgx_add_range(ranges, 66432, 66461) rgx_add_range(ranges, 66464, 66499) rgx_add_range(ranges, 66504, 66511) rgx_add_range(ranges, 66513, 66517)
+        rgx_add_range(ranges, 66560, 66717) rgx_add_range(ranges, 66720, 66729) rgx_add_range(ranges, 66736, 66771) rgx_add_range(ranges, 66776, 66811)
+        rgx_add_range(ranges, 66816, 66855) rgx_add_range(ranges, 66864, 66915) rgx_add_range(ranges, 66928, 66938) rgx_add_range(ranges, 66940, 66954)
+        rgx_add_range(ranges, 66956, 66962) rgx_add_range(ranges, 66964, 66965) rgx_add_range(ranges, 66967, 66977) rgx_add_range(ranges, 66979, 66993)
+        rgx_add_range(ranges, 66995, 67001) rgx_add_range(ranges, 67003, 67004) rgx_add_range(ranges, 67072, 67382) rgx_add_range(ranges, 67392, 67413)
+        rgx_add_range(ranges, 67424, 67431) rgx_add_range(ranges, 67456, 67461) rgx_add_range(ranges, 67463, 67504) rgx_add_range(ranges, 67506, 67514)
+        rgx_add_range(ranges, 67584, 67589) rgx_add_range(ranges, 67592, 67592) rgx_add_range(ranges, 67594, 67637) rgx_add_range(ranges, 67639, 67640)
+        rgx_add_range(ranges, 67644, 67644) rgx_add_range(ranges, 67647, 67669) rgx_add_range(ranges, 67672, 67702) rgx_add_range(ranges, 67705, 67742)
+        rgx_add_range(ranges, 67751, 67759) rgx_add_range(ranges, 67808, 67826) rgx_add_range(ranges, 67828, 67829) rgx_add_range(ranges, 67835, 67867)
+        rgx_add_range(ranges, 67872, 67897) rgx_add_range(ranges, 67968, 68023) rgx_add_range(ranges, 68028, 68047) rgx_add_range(ranges, 68050, 68099)
+        rgx_add_range(ranges, 68101, 68102) rgx_add_range(ranges, 68108, 68115) rgx_add_range(ranges, 68117, 68119) rgx_add_range(ranges, 68121, 68149)
+        rgx_add_range(ranges, 68152, 68154) rgx_add_range(ranges, 68159, 68168) rgx_add_range(ranges, 68192, 68222) rgx_add_range(ranges, 68224, 68255)
+        rgx_add_range(ranges, 68288, 68295) rgx_add_range(ranges, 68297, 68326) rgx_add_range(ranges, 68331, 68335) rgx_add_range(ranges, 68352, 68405)
+        rgx_add_range(ranges, 68416, 68437) rgx_add_range(ranges, 68440, 68466) rgx_add_range(ranges, 68472, 68497) rgx_add_range(ranges, 68521, 68527)
+        rgx_add_range(ranges, 68608, 68680) rgx_add_range(ranges, 68736, 68786) rgx_add_range(ranges, 68800, 68850) rgx_add_range(ranges, 68858, 68903)
+        rgx_add_range(ranges, 68912, 68921) rgx_add_range(ranges, 69216, 69246) rgx_add_range(ranges, 69248, 69289) rgx_add_range(ranges, 69291, 69292)
+        rgx_add_range(ranges, 69296, 69297) rgx_add_range(ranges, 69373, 69415) rgx_add_range(ranges, 69424, 69460) rgx_add_range(ranges, 69488, 69509)
+        rgx_add_range(ranges, 69552, 69579) rgx_add_range(ranges, 69600, 69622) rgx_add_range(ranges, 69632, 69702) rgx_add_range(ranges, 69714, 69749)
+        rgx_add_range(ranges, 69759, 69818) rgx_add_range(ranges, 69826, 69826) rgx_add_range(ranges, 69840, 69864) rgx_add_range(ranges, 69872, 69881)
+        rgx_add_range(ranges, 69888, 69940) rgx_add_range(ranges, 69942, 69951) rgx_add_range(ranges, 69956, 69959) rgx_add_range(ranges, 69968, 70003)
+        rgx_add_range(ranges, 70006, 70006) rgx_add_range(ranges, 70016, 70084) rgx_add_range(ranges, 70089, 70092) rgx_add_range(ranges, 70094, 70106)
+        rgx_add_range(ranges, 70108, 70108) rgx_add_range(ranges, 70113, 70132) rgx_add_range(ranges, 70144, 70161) rgx_add_range(ranges, 70163, 70199)
+        rgx_add_range(ranges, 70206, 70209) rgx_add_range(ranges, 70272, 70278) rgx_add_range(ranges, 70280, 70280) rgx_add_range(ranges, 70282, 70285)
+        rgx_add_range(ranges, 70287, 70301) rgx_add_range(ranges, 70303, 70312) rgx_add_range(ranges, 70320, 70378) rgx_add_range(ranges, 70384, 70393)
+        rgx_add_range(ranges, 70400, 70403) rgx_add_range(ranges, 70405, 70412) rgx_add_range(ranges, 70415, 70416) rgx_add_range(ranges, 70419, 70440)
+        rgx_add_range(ranges, 70442, 70448) rgx_add_range(ranges, 70450, 70451) rgx_add_range(ranges, 70453, 70457) rgx_add_range(ranges, 70459, 70468)
+        rgx_add_range(ranges, 70471, 70472) rgx_add_range(ranges, 70475, 70477) rgx_add_range(ranges, 70480, 70480) rgx_add_range(ranges, 70487, 70487)
+        rgx_add_range(ranges, 70493, 70499) rgx_add_range(ranges, 70502, 70508) rgx_add_range(ranges, 70512, 70516) rgx_add_range(ranges, 70656, 70730)
+        rgx_add_range(ranges, 70736, 70745) rgx_add_range(ranges, 70750, 70753) rgx_add_range(ranges, 70784, 70853) rgx_add_range(ranges, 70855, 70855)
+        rgx_add_range(ranges, 70864, 70873) rgx_add_range(ranges, 71040, 71093) rgx_add_range(ranges, 71096, 71104) rgx_add_range(ranges, 71128, 71133)
+        rgx_add_range(ranges, 71168, 71232) rgx_add_range(ranges, 71236, 71236) rgx_add_range(ranges, 71248, 71257) rgx_add_range(ranges, 71296, 71352)
+        rgx_add_range(ranges, 71360, 71369) rgx_add_range(ranges, 71424, 71450) rgx_add_range(ranges, 71453, 71467) rgx_add_range(ranges, 71472, 71483)
+        rgx_add_range(ranges, 71488, 71494) rgx_add_range(ranges, 71680, 71738) rgx_add_range(ranges, 71840, 71922) rgx_add_range(ranges, 71935, 71942)
+        rgx_add_range(ranges, 71945, 71945) rgx_add_range(ranges, 71948, 71955) rgx_add_range(ranges, 71957, 71958) rgx_add_range(ranges, 71960, 71989)
+        rgx_add_range(ranges, 71991, 71992) rgx_add_range(ranges, 71995, 72003) rgx_add_range(ranges, 72016, 72025) rgx_add_range(ranges, 72096, 72103)
+        rgx_add_range(ranges, 72106, 72151) rgx_add_range(ranges, 72154, 72161) rgx_add_range(ranges, 72163, 72164) rgx_add_range(ranges, 72192, 72254)
+        rgx_add_range(ranges, 72263, 72263) rgx_add_range(ranges, 72272, 72345) rgx_add_range(ranges, 72349, 72349) rgx_add_range(ranges, 72368, 72440)
+        rgx_add_range(ranges, 72704, 72712) rgx_add_range(ranges, 72714, 72758) rgx_add_range(ranges, 72760, 72768) rgx_add_range(ranges, 72784, 72812)
+        rgx_add_range(ranges, 72818, 72847) rgx_add_range(ranges, 72850, 72871) rgx_add_range(ranges, 72873, 72886) rgx_add_range(ranges, 72960, 72966)
+        rgx_add_range(ranges, 72968, 72969) rgx_add_range(ranges, 72971, 73014) rgx_add_range(ranges, 73018, 73018) rgx_add_range(ranges, 73020, 73021)
+        rgx_add_range(ranges, 73023, 73031) rgx_add_range(ranges, 73040, 73049) rgx_add_range(ranges, 73056, 73061) rgx_add_range(ranges, 73063, 73064)
+        rgx_add_range(ranges, 73066, 73102) rgx_add_range(ranges, 73104, 73105) rgx_add_range(ranges, 73107, 73112) rgx_add_range(ranges, 73120, 73129)
+        rgx_add_range(ranges, 73440, 73462) rgx_add_range(ranges, 73472, 73488) rgx_add_range(ranges, 73490, 73530) rgx_add_range(ranges, 73534, 73538)
+        rgx_add_range(ranges, 73552, 73561) rgx_add_range(ranges, 73648, 73648) rgx_add_range(ranges, 73664, 73684) rgx_add_range(ranges, 73728, 74649)
+        rgx_add_range(ranges, 74752, 74862) rgx_add_range(ranges, 74880, 75075) rgx_add_range(ranges, 77712, 77808) rgx_add_range(ranges, 77824, 78895)
+        rgx_add_range(ranges, 78912, 78933) rgx_add_range(ranges, 82944, 83526) rgx_add_range(ranges, 92160, 92728) rgx_add_range(ranges, 92736, 92766)
+        rgx_add_range(ranges, 92768, 92777) rgx_add_range(ranges, 92784, 92862) rgx_add_range(ranges, 92864, 92873) rgx_add_range(ranges, 92880, 92909)
+        rgx_add_range(ranges, 92912, 92916) rgx_add_range(ranges, 92928, 92982) rgx_add_range(ranges, 92992, 92995) rgx_add_range(ranges, 93008, 93017)
+        rgx_add_range(ranges, 93019, 93025) rgx_add_range(ranges, 93027, 93047) rgx_add_range(ranges, 93053, 93071) rgx_add_range(ranges, 93760, 93846)
+        rgx_add_range(ranges, 93952, 94026) rgx_add_range(ranges, 94031, 94087) rgx_add_range(ranges, 94095, 94111) rgx_add_range(ranges, 94176, 94177)
+        rgx_add_range(ranges, 94179, 94180) rgx_add_range(ranges, 94192, 94193) rgx_add_range(ranges, 94208, 100343) rgx_add_range(ranges, 100352, 101589)
+        rgx_add_range(ranges, 101632, 101640) rgx_add_range(ranges, 110576, 110579) rgx_add_range(ranges, 110581, 110587) rgx_add_range(ranges, 110589, 110590)
+        rgx_add_range(ranges, 110592, 110882) rgx_add_range(ranges, 110898, 110898) rgx_add_range(ranges, 110928, 110930) rgx_add_range(ranges, 110933, 110933)
+        rgx_add_range(ranges, 110948, 110951) rgx_add_range(ranges, 110960, 111355) rgx_add_range(ranges, 113664, 113770) rgx_add_range(ranges, 113776, 113788)
+        rgx_add_range(ranges, 113792, 113800) rgx_add_range(ranges, 113808, 113817) rgx_add_range(ranges, 113821, 113822) rgx_add_range(ranges, 118528, 118573)
+        rgx_add_range(ranges, 118576, 118598) rgx_add_range(ranges, 119141, 119145) rgx_add_range(ranges, 119149, 119154) rgx_add_range(ranges, 119163, 119170)
+        rgx_add_range(ranges, 119173, 119179) rgx_add_range(ranges, 119210, 119213) rgx_add_range(ranges, 119362, 119364) rgx_add_range(ranges, 119488, 119507)
+        rgx_add_range(ranges, 119520, 119539) rgx_add_range(ranges, 119648, 119672) rgx_add_range(ranges, 119808, 119892) rgx_add_range(ranges, 119894, 119964)
+        rgx_add_range(ranges, 119966, 119967) rgx_add_range(ranges, 119970, 119970) rgx_add_range(ranges, 119973, 119974) rgx_add_range(ranges, 119977, 119980)
+        rgx_add_range(ranges, 119982, 119993) rgx_add_range(ranges, 119995, 119995) rgx_add_range(ranges, 119997, 120003) rgx_add_range(ranges, 120005, 120069)
+        rgx_add_range(ranges, 120071, 120074) rgx_add_range(ranges, 120077, 120084) rgx_add_range(ranges, 120086, 120092) rgx_add_range(ranges, 120094, 120121)
+        rgx_add_range(ranges, 120123, 120126) rgx_add_range(ranges, 120128, 120132) rgx_add_range(ranges, 120134, 120134) rgx_add_range(ranges, 120138, 120144)
+        rgx_add_range(ranges, 120146, 120485) rgx_add_range(ranges, 120488, 120512) rgx_add_range(ranges, 120514, 120538) rgx_add_range(ranges, 120540, 120570)
+        rgx_add_range(ranges, 120572, 120596) rgx_add_range(ranges, 120598, 120628) rgx_add_range(ranges, 120630, 120654) rgx_add_range(ranges, 120656, 120686)
+        rgx_add_range(ranges, 120688, 120712) rgx_add_range(ranges, 120714, 120744) rgx_add_range(ranges, 120746, 120770) rgx_add_range(ranges, 120772, 120779)
+        rgx_add_range(ranges, 120782, 120831) rgx_add_range(ranges, 121344, 121398) rgx_add_range(ranges, 121403, 121452) rgx_add_range(ranges, 121461, 121461)
+        rgx_add_range(ranges, 121476, 121476) rgx_add_range(ranges, 121499, 121503) rgx_add_range(ranges, 121505, 121519) rgx_add_range(ranges, 122624, 122654)
+        rgx_add_range(ranges, 122661, 122666) rgx_add_range(ranges, 122880, 122886) rgx_add_range(ranges, 122888, 122904) rgx_add_range(ranges, 122907, 122913)
+        rgx_add_range(ranges, 122915, 122916) rgx_add_range(ranges, 122918, 122922) rgx_add_range(ranges, 122928, 122989) rgx_add_range(ranges, 123023, 123023)
+        rgx_add_range(ranges, 123136, 123180) rgx_add_range(ranges, 123184, 123197) rgx_add_range(ranges, 123200, 123209) rgx_add_range(ranges, 123214, 123214)
+        rgx_add_range(ranges, 123536, 123566) rgx_add_range(ranges, 123584, 123641) rgx_add_range(ranges, 124112, 124153) rgx_add_range(ranges, 124896, 124902)
+        rgx_add_range(ranges, 124904, 124907) rgx_add_range(ranges, 124909, 124910) rgx_add_range(ranges, 124912, 124926) rgx_add_range(ranges, 124928, 125124)
+        rgx_add_range(ranges, 125127, 125142) rgx_add_range(ranges, 125184, 125259) rgx_add_range(ranges, 125264, 125273) rgx_add_range(ranges, 126065, 126123)
+        rgx_add_range(ranges, 126125, 126127) rgx_add_range(ranges, 126129, 126132) rgx_add_range(ranges, 126209, 126253) rgx_add_range(ranges, 126255, 126269)
+        rgx_add_range(ranges, 126464, 126467) rgx_add_range(ranges, 126469, 126495) rgx_add_range(ranges, 126497, 126498) rgx_add_range(ranges, 126500, 126500)
+        rgx_add_range(ranges, 126503, 126503) rgx_add_range(ranges, 126505, 126514) rgx_add_range(ranges, 126516, 126519) rgx_add_range(ranges, 126521, 126521)
+        rgx_add_range(ranges, 126523, 126523) rgx_add_range(ranges, 126530, 126530) rgx_add_range(ranges, 126535, 126535) rgx_add_range(ranges, 126537, 126537)
+        rgx_add_range(ranges, 126539, 126539) rgx_add_range(ranges, 126541, 126543) rgx_add_range(ranges, 126545, 126546) rgx_add_range(ranges, 126548, 126548)
+        rgx_add_range(ranges, 126551, 126551) rgx_add_range(ranges, 126553, 126553) rgx_add_range(ranges, 126555, 126555) rgx_add_range(ranges, 126557, 126557)
+        rgx_add_range(ranges, 126559, 126559) rgx_add_range(ranges, 126561, 126562) rgx_add_range(ranges, 126564, 126564) rgx_add_range(ranges, 126567, 126570)
+        rgx_add_range(ranges, 126572, 126578) rgx_add_range(ranges, 126580, 126583) rgx_add_range(ranges, 126585, 126588) rgx_add_range(ranges, 126590, 126590)
+        rgx_add_range(ranges, 126592, 126601) rgx_add_range(ranges, 126603, 126619) rgx_add_range(ranges, 126625, 126627) rgx_add_range(ranges, 126629, 126633)
+        rgx_add_range(ranges, 126635, 126651) rgx_add_range(ranges, 127232, 127244) rgx_add_range(ranges, 130032, 130041) rgx_add_range(ranges, 131072, 173791)
+        rgx_add_range(ranges, 173824, 177977) rgx_add_range(ranges, 177984, 178205) rgx_add_range(ranges, 178208, 183969) rgx_add_range(ranges, 183984, 191456)
+        rgx_add_range(ranges, 194560, 195101) rgx_add_range(ranges, 196608, 201546) rgx_add_range(ranges, 201552, 205743) rgx_add_range(ranges, 917760, 917999)
     } else {
-        rgx_add_range(ranges, 9, 13)
-        rgx_add_range(ranges, 32, 32)
+        rgx_add_range(ranges, 9, 13) rgx_add_range(ranges, 28, 32) rgx_add_range(ranges, 133, 133) rgx_add_range(ranges, 160, 160)
+        rgx_add_range(ranges, 5760, 5760) rgx_add_range(ranges, 8192, 8202) rgx_add_range(ranges, 8232, 8233) rgx_add_range(ranges, 8239, 8239)
+        rgx_add_range(ranges, 8287, 8287) rgx_add_range(ranges, 12288, 12288)
     }
+}
+
+// Complement of \d \w \s over every unit the matcher can see
+// (codepoints 0..U+10FFFF plus the invalid-byte units
+// 0x110000..0x1100FF), appended to `ranges`.
+pulse rgx_escape_class_complement(ranges: mut_ref Vec<int>, kind: int) {
+    shadow pos_ranges: Vec<int> = spawn Vec<int> { }
+    rgx_escape_class_ranges(pos_ranges, kind)
+    shadow next = 0
+    shadow i = 0
+    while i < pos_ranges.len() {
+        atom lo = pos_ranges.get(i)
+        atom hi = pos_ranges.get(i + 1)
+        if lo > next { rgx_add_range(ranges, next, lo - 1) }
+        if hi + 1 > next { next = hi + 1 }
+        i += 2
+    }
+    if next <= 1114367 { rgx_add_range(ranges, next, 1114367) }
 }
 
 // `start` is where this class's pairs begin in p.class_ranges.
 pulse rgx_make_class(p: mut_ref RgxParser, start: int, neg: int) -> int {
+    // Sort this class's (lo, hi) pairs by lo so the matcher can
+    // binary-search (a \w class has 800 ranges). Insertion sort:
+    // classes are small except the generated tables, which are
+    // already sorted, so this is near-linear in practice.
+    shadow i = start + 2
+    while i < p.class_ranges.len() {
+        atom lo = p.class_ranges.get(i)
+        atom hi = p.class_ranges.get(i + 1)
+        shadow j = i - 2
+        while j >= start && p.class_ranges.get(j) > lo {
+            p.class_ranges.set(j + 2, p.class_ranges.get(j))
+            p.class_ranges.set(j + 3, p.class_ranges.get(j + 1))
+            j -= 2
+        }
+        p.class_ranges.set(j + 2, lo)
+        p.class_ranges.set(j + 3, hi)
+        i += 2
+    }
     p.class_start.push(start)
     p.class_len.push(p.class_ranges.len() - start)
     p.class_neg.push(neg)
@@ -181,53 +483,69 @@ pulse rgx_make_class(p: mut_ref RgxParser, start: int, neg: int) -> int {
 }
 
 // Parse an escape after the backslash (p.pos is just past it).
-// Returns the byte value, -2 when class ranges were appended to
-// p.class_ranges (\d and friends), or -1 on error.
+// Returns the codepoint value, -2 when class ranges were appended
+// to p.class_ranges (\d and friends), or -1 on error. \b inside
+// a class is the backspace codepoint; outside a class the atom
+// parser handles \b/\B before calling this.
 pulse rgx_escape(p: mut_ref RgxParser) -> int {
     atom b = rgx_peek(p)
     if b < 0 { return rgx_fail(p, "trailing backslash") }
+    if b >= 128 {
+        atom packed = rgx_decode(p.pattern, p.pos)
+        p.pos += packed % 8
+        return packed / 8
+    }
     p.pos += 1
     if b == 100 || b == 119 || b == 115 {
         rgx_escape_class_ranges(p.class_ranges, b)
         return 0 - 2
     }
     if b == 68 || b == 87 || b == 83 {
-        // Complement of \d \w \s as explicit ranges.
-        if b == 68 {
-            rgx_add_range(p.class_ranges, 0, 47)
-            rgx_add_range(p.class_ranges, 58, 255)
-        } elif b == 87 {
-            rgx_add_range(p.class_ranges, 0, 47)
-            rgx_add_range(p.class_ranges, 58, 64)
-            rgx_add_range(p.class_ranges, 91, 94)
-            rgx_add_range(p.class_ranges, 96, 96)
-            rgx_add_range(p.class_ranges, 123, 255)
-        } else {
-            rgx_add_range(p.class_ranges, 0, 8)
-            rgx_add_range(p.class_ranges, 14, 31)
-            rgx_add_range(p.class_ranges, 33, 255)
-        }
+        rgx_escape_class_complement(p.class_ranges, b + 32)
         return 0 - 2
     }
+    if b == 98 { return 8 }
     if b == 110 { return 10 }
     if b == 114 { return 13 }
     if b == 116 { return 9 }
     if b == 102 { return 12 }
     if b == 118 { return 11 }
     if b == 48 { return 0 }
-    if b == 120 {
+    if b == 120 || b == 117 {
+        // \xHH (exactly two), \uXXXX (exactly four),
+        // \u{XXXXXX} (one to six, braced).
+        shadow want = 2
+        if b == 117 { want = 4 }
+        shadow braced = false
+        if b == 117 && rgx_peek(p) == 123 {
+            braced = true
+            p.pos += 1
+        }
         shadow v = 0
         shadow k = 0
-        while k < 2 {
+        while true {
+            if braced && rgx_peek(p) == 125 { break }
+            if !braced && k >= want { break }
+            if k >= 6 { return rgx_fail(p, "\\u{...} takes at most six hex digits") }
             atom h = rgx_peek(p)
             shadow d = 0 - 1
             if h >= 48 && h <= 57 { d = h - 48 }
             if h >= 65 && h <= 70 { d = h - 55 }
             if h >= 97 && h <= 102 { d = h - 87 }
-            if d < 0 { return rgx_fail(p, "\\x needs two hex digits") }
+            if d < 0 {
+                if b == 120 { return rgx_fail(p, "\\x needs two hex digits") }
+                return rgx_fail(p, "\\u needs hex digits (\\uXXXX or \\u{XXXXXX})")
+            }
             v = v * 16 + d
             p.pos += 1
             k += 1
+        }
+        if braced {
+            if k == 0 { return rgx_fail(p, "\\u{} needs at least one hex digit") }
+            p.pos += 1
+        }
+        if v > 1114111 || (v >= 55296 && v <= 57343) {
+            return rgx_fail(p, "escape is not a Unicode scalar value")
         }
         return v
     }
@@ -324,8 +642,9 @@ pulse rgx_parse_class(p: mut_ref RgxParser) -> int {
                 lo = rgx_escape(p)
                 if lo == 0 - 1 { return 0 - 1 }
             } else {
-                lo = b
-                p.pos += 1
+                atom packed = rgx_decode(p.pattern, p.pos)
+                lo = packed / 8
+                p.pos += packed % 8
             }
             if lo >= 0 {
                 if rgx_peek(p) == 45 && rgx_peek_at(p, 1) != 93 &&
@@ -342,8 +661,9 @@ pulse rgx_parse_class(p: mut_ref RgxParser) -> int {
                             return 0 - 1
                         }
                     } else {
-                        hi = rgx_peek(p)
-                        p.pos += 1
+                        atom packed_hi = rgx_decode(p.pattern, p.pos)
+                        hi = packed_hi / 8
+                        p.pos += packed_hi % 8
                     }
                     if hi < lo {
                         return rgx_fail(p, "character range is reversed")
@@ -395,6 +715,18 @@ pulse rgx_parse_atom(p: mut_ref RgxParser) -> int {
         p.pos += 1
         return rgx_node(p, RGX_N_EOL, 0 - 1, 0 - 1, 0, 0, 0)
     }
+    if b == 92 && (rgx_peek_at(p, 1) == 98 || rgx_peek_at(p, 1) == 66) {
+        // \b / \B: a boundary node carrying a \w class index the
+        // VM tests on both sides of the position.
+        shadow neg = 0
+        if rgx_peek_at(p, 1) == 66 { neg = 1 }
+        p.pos += 2
+        atom bstart = p.class_ranges.len()
+        rgx_escape_class_ranges(p.class_ranges, 119)
+        atom cls = rgx_make_class(p, bstart, 0)
+        return rgx_node(p, RGX_N_BOUNDARY, 0 - 1, 0 - 1,
+                        p.a.get(cls), neg, 0)
+    }
     if b == 92 {
         p.pos += 1
         atom start = p.class_ranges.len()
@@ -406,8 +738,9 @@ pulse rgx_parse_atom(p: mut_ref RgxParser) -> int {
     if b == 42 || b == 43 || b == 63 {
         return rgx_fail(p, "quantifier has nothing to repeat")
     }
-    p.pos += 1
-    return rgx_node(p, RGX_N_CHAR, 0 - 1, 0 - 1, b, 0, 0)
+    atom packed = rgx_decode(p.pattern, p.pos)
+    p.pos += packed % 8
+    return rgx_node(p, RGX_N_CHAR, 0 - 1, 0 - 1, packed / 8, 0, 0)
 }
 
 // If a {m} / {m,} / {m,n} quantifier starts at p.pos, consume it
@@ -558,6 +891,8 @@ pulse rgx_emit_node(p: ref RgxParser, bd: mut_ref RgxBuilder, node: int) {
         rgx_emit(bd, RGX_OP_ANY, 0, 0)
     } elif kind == RGX_N_CLASS {
         rgx_emit(bd, RGX_OP_CLASS, p.a.get(node), 0)
+    } elif kind == RGX_N_BOUNDARY {
+        rgx_emit(bd, RGX_OP_BOUNDARY, p.a.get(node), p.b.get(node))
     } elif kind == RGX_N_BOL {
         rgx_emit(bd, RGX_OP_BOL, 0, 0)
     } elif kind == RGX_N_EOL {
@@ -690,65 +1025,103 @@ forge RgxThreads {
     caps: Vec<Vec<int>>
 }
 
-pulse rgx_fold(b: int) -> int {
-    if b >= 65 && b <= 90 { return b + 32 }
-    if b >= 97 && b <= 122 { return b - 32 }
-    return b
+// Simple case folding (swap case) for flag i: ASCII, Latin-1
+// letters, Greek and Cyrillic. Not full Unicode folding
+// (no multi-codepoint folds like ß -> ss).
+pulse rgx_fold(cp: int) -> int {
+    if cp >= 65 && cp <= 90 { return cp + 32 }
+    if cp >= 97 && cp <= 122 { return cp - 32 }
+    if cp >= 192 && cp <= 222 && cp != 215 { return cp + 32 }
+    if cp >= 224 && cp <= 254 && cp != 247 { return cp - 32 }
+    if cp == 376 { return 255 }
+    if cp == 255 { return 376 }
+    if cp >= 913 && cp <= 929 { return cp + 32 }
+    if cp >= 931 && cp <= 937 { return cp + 32 }
+    if cp >= 945 && cp <= 961 { return cp - 32 }
+    if cp >= 963 && cp <= 969 { return cp - 32 }
+    if cp == 962 { return 931 }
+    if cp >= 1024 && cp <= 1039 { return cp + 80 }
+    if cp >= 1040 && cp <= 1071 { return cp + 32 }
+    if cp >= 1072 && cp <= 1103 { return cp - 32 }
+    if cp >= 1104 && cp <= 1119 { return cp - 80 }
+    return cp
 }
 
-pulse rgx_class_matches(re: ref Regex, class_idx: int, byte: int) -> bool {
+// Ranges are sorted by lo (rgx_make_class), so binary search.
+pulse rgx_ranges_contain(re: ref Regex, class_idx: int, cp: int) -> bool {
     atom start = re.class_start.get(class_idx)
-    atom count = re.class_len.get(class_idx)
-    shadow inside = false
-    shadow i = 0
-    while i < count {
-        atom lo = re.class_ranges.get(start + i)
-        atom hi = re.class_ranges.get(start + i + 1)
-        if byte >= lo && byte <= hi { inside = true }
-        if (re.flags & 1) != 0 {
-            atom folded = rgx_fold(byte)
-            if folded >= lo && folded <= hi { inside = true }
+    atom count = re.class_len.get(class_idx) / 2
+    shadow lo_i = 0
+    shadow hi_i = count - 1
+    while lo_i <= hi_i {
+        atom mid = (lo_i + hi_i) / 2
+        atom rlo = re.class_ranges.get(start + mid * 2)
+        atom rhi = re.class_ranges.get(start + mid * 2 + 1)
+        if cp < rlo {
+            hi_i = mid - 1
+        } elif cp > rhi {
+            lo_i = mid + 1
+        } else {
+            return true
         }
-        i += 2
+    }
+    return false
+}
+
+pulse rgx_class_matches(re: ref Regex, class_idx: int, cp: int) -> bool {
+    shadow inside = rgx_ranges_contain(re, class_idx, cp)
+    if !inside && (re.flags & 1) != 0 {
+        inside = rgx_ranges_contain(re, class_idx, rgx_fold(cp))
     }
     if re.class_neg.get(class_idx) == 1 { return !inside }
     return inside
 }
 
-pulse rgx_op_matches(re: ref Regex, pc: int, byte: int) -> bool {
+pulse rgx_op_matches(re: ref Regex, pc: int, cp: int) -> bool {
     atom op = re.ops.get(pc)
     if op == RGX_OP_CHAR {
         atom want = re.arg1.get(pc)
-        if byte == want { return true }
-        if (re.flags & 1) != 0 && rgx_fold(byte) == want { return true }
+        if cp == want { return true }
+        if (re.flags & 1) != 0 && rgx_fold(cp) == want { return true }
         return false
     }
     if op == RGX_OP_ANY {
         if (re.flags & 4) != 0 { return true }
-        return byte != 10
+        return cp != 10
     }
     if op == RGX_OP_CLASS {
-        return rgx_class_matches(re, re.arg1.get(pc), byte)
+        return rgx_class_matches(re, re.arg1.get(pc), cp)
     }
     return false
 }
 
-pulse rgx_at_bol(re: ref Regex, text: str, pos: int) -> bool {
+pulse rgx_at_bol(re: ref Regex, cps: ref Vec<int>, pos: int) -> bool {
     if pos == 0 { return true }
-    if (re.flags & 2) != 0 && cast(text.byte_at(pos - 1), int) == 10 {
+    if (re.flags & 2) != 0 && cps.get(pos - 1) == 10 {
         return true
     }
     return false
 }
 
-pulse rgx_at_eol(re: ref Regex, text: str, pos: int) -> bool {
-    atom n = text.len()
+pulse rgx_at_eol(re: ref Regex, cps: ref Vec<int>, pos: int) -> bool {
+    atom n = cps.len()
     if pos == n { return true }
-    if cast(text.byte_at(pos), int) == 10 {
+    if cps.get(pos) == 10 {
         if (re.flags & 2) != 0 { return true }
         if pos == n - 1 { return true }
     }
     return false
+}
+
+pulse rgx_at_boundary(re: ref Regex, cps: ref Vec<int>, pos: int,
+                      class_idx: int, neg: int) -> bool {
+    shadow before = false
+    shadow after = false
+    if pos > 0 { before = rgx_ranges_contain(re, class_idx, cps.get(pos - 1)) }
+    if pos < cps.len() { after = rgx_ranges_contain(re, class_idx, cps.get(pos)) }
+    shadow is_boundary = before != after
+    if neg == 1 { return !is_boundary }
+    return is_boundary
 }
 
 // Epsilon closure: add pc (and everything reachable without
@@ -757,28 +1130,32 @@ pulse rgx_at_eol(re: ref Regex, text: str, pos: int) -> bool {
 // highest-priority one; a lower-priority thread at the same pc
 // has identical futures, so dropping it cannot change whether a
 // match exists, only which captures a worse match would report.
-pulse rgx_add_thread(re: ref Regex, text: str, pos: int, pc: int,
+pulse rgx_add_thread(re: ref Regex, cps: ref Vec<int>, pos: int, pc: int,
                      caps: Vec<int>, list: mut_ref RgxThreads,
                      visited: mut_ref Vec<int>, gen: int) {
     if visited.get(pc) == gen { return }
     visited.set(pc, gen)
     atom op = re.ops.get(pc)
     if op == RGX_OP_JMP {
-        rgx_add_thread(re, text, pos, re.arg1.get(pc), caps, list, visited, gen)
+        rgx_add_thread(re, cps, pos, re.arg1.get(pc), caps, list, visited, gen)
     } elif op == RGX_OP_SPLIT {
-        rgx_add_thread(re, text, pos, re.arg1.get(pc), caps, list, visited, gen)
-        rgx_add_thread(re, text, pos, re.arg2.get(pc), caps, list, visited, gen)
+        rgx_add_thread(re, cps, pos, re.arg1.get(pc), caps, list, visited, gen)
+        rgx_add_thread(re, cps, pos, re.arg2.get(pc), caps, list, visited, gen)
     } elif op == RGX_OP_SAVE {
         shadow next_caps = caps
         next_caps.set(re.arg1.get(pc), pos)
-        rgx_add_thread(re, text, pos, pc + 1, next_caps, list, visited, gen)
+        rgx_add_thread(re, cps, pos, pc + 1, next_caps, list, visited, gen)
     } elif op == RGX_OP_BOL {
-        if rgx_at_bol(re, text, pos) {
-            rgx_add_thread(re, text, pos, pc + 1, caps, list, visited, gen)
+        if rgx_at_bol(re, cps, pos) {
+            rgx_add_thread(re, cps, pos, pc + 1, caps, list, visited, gen)
         }
     } elif op == RGX_OP_EOL {
-        if rgx_at_eol(re, text, pos) {
-            rgx_add_thread(re, text, pos, pc + 1, caps, list, visited, gen)
+        if rgx_at_eol(re, cps, pos) {
+            rgx_add_thread(re, cps, pos, pc + 1, caps, list, visited, gen)
+        }
+    } elif op == RGX_OP_BOUNDARY {
+        if rgx_at_boundary(re, cps, pos, re.arg1.get(pc), re.arg2.get(pc)) {
+            rgx_add_thread(re, cps, pos, pc + 1, caps, list, visited, gen)
         }
     } else {
         list.pcs.push(pc)
@@ -786,12 +1163,40 @@ pulse rgx_add_thread(re: ref Regex, text: str, pos: int, pc: int,
     }
 }
 
-// Search from start_pos. Returns capture slots (2 per group plus
-// group 0), or an empty Vec for no match. full_only anchors the
-// match to start_pos..text.len() exactly.
+// Decode text into codepoints plus the byte offset of each
+// (offsets has one extra entry: the end). Returns offsets;
+// cps is filled through the mut_ref.
+pulse rgx_decode_all(text: str, cps: mut_ref Vec<int>) -> Vec<int> {
+    shadow offsets: Vec<int> = spawn Vec<int> { }
+    shadow pos = 0
+    while pos < text.len() {
+        atom packed = rgx_decode(text, pos)
+        offsets.push(pos)
+        cps.push(packed / 8)
+        pos += packed % 8
+    }
+    offsets.push(text.len())
+    return offsets
+}
+
+// Search from byte offset start_pos (an offset inside a
+// multi-byte character starts at the next boundary). Returns
+// capture slots as BYTE offsets (2 per group plus group 0), or
+// an empty Vec for no match. full_only anchors the match to
+// start_pos..text.len() exactly. The VM itself runs on
+// codepoint indices; caps are converted at the end.
 pulse rgx_search(re: ref Regex, text: str, start_pos: int, full_only: bool) -> Vec<int> {
     shadow none: Vec<int> = spawn Vec<int> { }
     if start_pos < 0 || start_pos > text.len() { return none }
+    shadow cps: Vec<int> = spawn Vec<int> { }
+    atom offsets = rgx_decode_all(text, cps)
+    shadow start_cp = cps.len()
+    shadow oi = 0
+    while oi < offsets.len() {
+        if offsets.get(oi) >= start_pos { start_cp = oi break }
+        oi += 1
+    }
+    if full_only && offsets.get(start_cp) != start_pos { return none }
     shadow visited: Vec<int> = spawn Vec<int> { }
     for i in 0..re.ops.len() { visited.push(0) }
     shadow empty_caps: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
@@ -801,12 +1206,12 @@ pulse rgx_search(re: ref Regex, text: str, start_pos: int, full_only: bool) -> V
     shadow gen = 1
     shadow clist_gen = gen
     gen += 1
-    shadow pos = start_pos
-    while pos <= text.len() {
-        if matched.len() == 0 && (!full_only || pos == start_pos) {
+    shadow pos = start_cp
+    while pos <= cps.len() {
+        if matched.len() == 0 && (!full_only || pos == start_cp) {
             shadow caps: Vec<int> = spawn Vec<int> { }
             for i in 0..(re.group_count + 1) * 2 { caps.push(0 - 1) }
-            rgx_add_thread(re, text, pos, 0, caps, clist, visited, clist_gen)
+            rgx_add_thread(re, cps, pos, 0, caps, clist, visited, clist_gen)
         }
         if clist.pcs.len() == 0 && matched.len() > 0 { break }
         if clist.pcs.len() == 0 && full_only { break }
@@ -817,13 +1222,13 @@ pulse rgx_search(re: ref Regex, text: str, start_pos: int, full_only: bool) -> V
             atom pc = clist.pcs.get(t)
             atom op = re.ops.get(pc)
             if op == RGX_OP_MATCH {
-                if !full_only || pos == text.len() {
+                if !full_only || pos == cps.len() {
                     matched = clist.caps.get(t)
                     break
                 }
-            } elif pos < text.len() &&
-                   rgx_op_matches(re, pc, cast(text.byte_at(pos), int)) {
-                rgx_add_thread(re, text, pos + 1, pc + 1,
+            } elif pos < cps.len() &&
+                   rgx_op_matches(re, pc, cps.get(pos)) {
+                rgx_add_thread(re, cps, pos + 1, pc + 1,
                                clist.caps.get(t), nlist, visited, nlist_gen)
             }
             t += 1
@@ -835,7 +1240,16 @@ pulse rgx_search(re: ref Regex, text: str, start_pos: int, full_only: bool) -> V
         nlist = spawn RgxThreads { pcs: fresh_pcs, caps: fresh_caps }
         pos += 1
     }
-    return matched
+    if matched.len() == 0 { return matched }
+    shadow byte_caps: Vec<int> = spawn Vec<int> { }
+    shadow ci = 0
+    while ci < matched.len() {
+        atom v = matched.get(ci)
+        if v < 0 { byte_caps.push(0 - 1) }
+        else { byte_caps.push(offsets.get(v)) }
+        ci += 1
+    }
+    return byte_caps
 }
 
 pulse rgx_make_match(re: ref Regex, text: str, caps: ref Vec<int>) -> RegexMatch {
@@ -888,8 +1302,8 @@ pulse regex_full_match(re: Regex, text: str) -> bool {
 }
 
 // Every non-overlapping match, left to right. An empty match
-// advances the search by one byte (Python's finditer rule), so
-// "a*" on "baab" yields "", "aa", "", "".
+// advances the search by one codepoint (Python's finditer rule),
+// so "a*" on "baab" yields "", "aa", "", "".
 pulse regex_find_all(re: Regex, text: str) -> Vec<RegexMatch> {
     shadow out: Vec<RegexMatch> = spawn Vec<RegexMatch> { }
     shadow pos = 0
@@ -900,6 +1314,8 @@ pulse regex_find_all(re: Regex, text: str) -> Vec<RegexMatch> {
         out.push(m)
         if m.end > m.start {
             pos = m.end
+        } elif m.end < text.len() {
+            pos = m.end + (rgx_decode(text, m.end) % 8)
         } else {
             pos = m.end + 1
         }

@@ -125,9 +125,7 @@ extern "C" {
     pulse xprt_sys_temp_dir() -> str
     pulse xprt_sys_read_line(prompt: str) -> str
     pulse xprt_print(msg: str) -> void
-    pulse xprt_println(msg: str) -> void
     pulse xprt_eprint(msg: str) -> void
-    pulse xprt_eprintln(msg: str) -> void
 }
 
 // The IoError for a failed primitive call, with the path it operated
@@ -272,21 +270,18 @@ pulse io_temp_dir() -> str {
 }
 
 // ============================================================ console
+//
+// `beam` is the one canonical way to print a value with a
+// newline; there is deliberately no println/eprintln duplicate.
+// print/eprint below write a str exactly as given (no newline)
+// for prompts and partial lines.
 
 pulse print(msg: str) -> void {
     xprt_print(msg)
 }
 
-pulse println(msg: str) -> void {
-    xprt_println(msg)
-}
-
 pulse eprint(msg: str) -> void {
     xprt_eprint(msg)
-}
-
-pulse eprintln(msg: str) -> void {
-    xprt_eprintln(msg)
 }
 
 // Prints the prompt, reads one line (without the newline).

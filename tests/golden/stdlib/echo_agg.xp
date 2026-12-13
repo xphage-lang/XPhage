@@ -1,0 +1,42 @@
+// EchoAgg<T>: aggregate results (Vec<str>, forge, Map) across
+// the task boundary; wait twice yields independent copies.
+~link "task"
+forge Point { x: int = 0  name: str = ""  items: Vec<int> }
+pulse main() {
+    atom e = echo_agg_spawn<Vec<str>>(|| -> Vec<str> {
+        shadow v: Vec<str> = spawn Vec<str> {}
+        v.push("hello")
+        v.push("world")
+        return v
+    })
+    atom a = echo_agg_wait(e)
+    beam a.len()
+    beam a.get(0)
+    atom b = echo_agg_wait(e)
+    b.push("third")
+    beam b.len()
+    beam a.len()
+    echo_agg_free(e)
+    atom e2 = echo_agg_spawn<Point>(|| -> Point {
+        shadow p = spawn Point { x: 7  name: "pt" }
+        p.items.push(11)
+        p.items.push(22)
+        return p
+    })
+    atom pt = echo_agg_wait(e2)
+    beam pt.x
+    beam pt.name
+    beam pt.items.len()
+    beam pt.items.get(1)
+    echo_agg_free(e2)
+    atom e3 = echo_agg_spawn_cancellable<Map<str, int>>(|token: int| -> Map<str, int> {
+        shadow m: Map<str, int> = spawn Map<str, int> {}
+        m.set("answer", 42)
+        return m
+    })
+    beam echo_agg_poll(e3) || true
+    atom mm = echo_agg_wait(e3)
+    beam mm.get("answer")
+    echo_agg_free(e3)
+    beam "done"
+}

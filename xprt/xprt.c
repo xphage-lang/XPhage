@@ -1835,6 +1835,109 @@ int xprt_agg_cmp(void* a, void* b, const char* desc) {
                             (uint64_t)(uintptr_t)b, desc);
 }
 
+
+/* ── FFI struct-by-value marshal (native backend) ─────────────
+   Descriptor grammar for a C-representable forge (sema XP2077
+   guarantees the shape): F<field,...> where a field is
+     a 1-byte (i8/u8/bool)   b 2-byte (i16/u16)
+     c 4-byte int/char       d f32 (word holds a double)
+     e 8-byte int/pointer    f f64
+     F<...> nested forge (the block word points to its block)
+   Layout is the C struct layout: each field at its natural
+   alignment, struct size rounded up to the widest alignment.
+   pack writes the native word block into a C-layout buffer;
+   unpack is the inverse into a preallocated empty block
+   (nested blocks allocated when null). */
+static int64_t xp_ffi_align(const char* d, int64_t* size_out);
+static int64_t xp_ffi_field_size(const char* d, int64_t* align_out) {
+    switch (*d) {
+        case 'a': *align_out = 1; return 1;
+        case 'b': *align_out = 2; return 2;
+        case 'c': case 'd': *align_out = 4; return 4;
+        case 'e': case 'f': *align_out = 8; return 8;
+        case 'F': return xp_ffi_align(d, align_out);
+        default: *align_out = 8; return 8;
+    }
+}
+static int64_t xp_ffi_align(const char* d, int64_t* size_out) {
+    /* d at 'F': returns alignment, *size_out = struct size. */
+    const char* parts[64];
+    int n = xp_desc_parts(d + 1, parts, 64);
+    int64_t off = 0, align = 1;
+    for (int i = 0; i < n; i++) {
+        int64_t fa; int64_t fs = xp_ffi_field_size(parts[i], &fa);
+        if (fa > align) align = fa;
+        off = (off + fa - 1) / fa * fa + fs;
+    }
+    *size_out = (off + align - 1) / align * align;
+    return align;
+}
+int64_t xprt_ffi_size(const char* desc) {
+    int64_t size = 8;
+    if (desc && *desc == 'F') xp_ffi_align(desc, &size);
+    return size;
+}
+static void xp_ffi_pack_block(const uint64_t* block, const char* d,
+                              unsigned char* buf) {
+    const char* parts[64];
+    int n = xp_desc_parts(d + 1, parts, 64);
+    int64_t off = 0;
+    for (int i = 0; i < n; i++) {
+        int64_t fa; int64_t fs = xp_ffi_field_size(parts[i], &fa);
+        off = (off + fa - 1) / fa * fa;
+        uint64_t w = block ? block[i] : 0;
+        if (*parts[i] == 'F') {
+            xp_ffi_pack_block((const uint64_t*)(uintptr_t)w, parts[i],
+                              buf + off);
+        } else if (*parts[i] == 'd') {
+            double dv; memcpy(&dv, &w, 8);
+            float fv = (float)dv;
+            memcpy(buf + off, &fv, 4);
+        } else {
+            memcpy(buf + off, &w, (size_t)fs);
+        }
+        off += fs;
+    }
+}
+void xprt_ffi_pack(void* block, const char* desc, void* buf) {
+    memset(buf, 0, (size_t)xprt_ffi_size(desc));
+    xp_ffi_pack_block((const uint64_t*)block, desc,
+                      (unsigned char*)buf);
+}
+static void xp_ffi_unpack_block(const unsigned char* buf, const char* d,
+                                uint64_t* block) {
+    const char* parts[64];
+    int n = xp_desc_parts(d + 1, parts, 64);
+    int64_t off = 0;
+    for (int i = 0; i < n; i++) {
+        int64_t fa; int64_t fs = xp_ffi_field_size(parts[i], &fa);
+        off = (off + fa - 1) / fa * fa;
+        if (*parts[i] == 'F') {
+            if (!block[i]) {
+                const char* sub[64];
+                int sn = xp_desc_parts(parts[i] + 1, sub, 64);
+                block[i] = (uint64_t)(uintptr_t)
+                    xprt_env_alloc(8 * (sn > 0 ? sn : 1));
+            }
+            xp_ffi_unpack_block(buf + off, parts[i],
+                                (uint64_t*)(uintptr_t)block[i]);
+        } else if (*parts[i] == 'd') {
+            float fv; memcpy(&fv, buf + off, 4);
+            double dv = (double)fv;
+            memcpy(&block[i], &dv, 8);
+        } else {
+            uint64_t w = 0;
+            memcpy(&w, buf + off, (size_t)fs);
+            block[i] = w;
+        }
+        off += fs;
+    }
+}
+void xprt_ffi_unpack(void* buf, const char* desc, void* block) {
+    xp_ffi_unpack_block((const unsigned char*)buf, desc,
+                        (uint64_t*)block);
+}
+
 void xprt_word_free(uint64_t w, const char* desc) {
     if (!desc || !*desc) return;
     xp_agg_free_word(w, desc);

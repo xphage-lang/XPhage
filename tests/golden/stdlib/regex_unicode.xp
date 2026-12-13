@@ -1,0 +1,48 @@
+~link "regex"
+pulse show(pat: str, text: str) {
+    probe regex_compile(pat) {
+        diverge Result.Err(e) -> beam f"err {e}"
+        diverge Result.Ok(re) -> {
+            probe regex_find(re, text) {
+                diverge Option.None -> beam "none"
+                diverge Option.Some(m) -> beam f"[{m.start},{m.end}) {m.text}"
+            }
+        }
+    }
+}
+pulse main() {
+    show("h.llo", "héllo")
+    show(".", "é")
+    show("^.$", "é")
+    show("^..$", "éx")
+    show("\\w+", "  বাংলা123 x")
+    show("\\d+", "বছর ২০২৬ সাল")
+    show("\\s", "a b")
+    show("[é-ü]+", "aéêüo")
+    show("[^a]+", "aaéébb")
+    show("\\u{1F600}", "x😀y")
+    show("\\u00e9", "café")
+    show("\\xE9", "café")
+    show("\\b\\w+\\b", "  héllo wörld")
+    show("(\\w+)@(\\w+)", "user@বাংলা")
+    show("\\D+", "123abc৪৫৬")
+    show("\\W+", "abc !@# def")
+    probe regex_compile_flags("É", "i") {
+        diverge Result.Err(e) -> beam e
+        diverge Result.Ok(re) -> beam regex_is_match(re, "é")
+    }
+    probe regex_compile_flags("[α-ω]+", "i") {
+        diverge Result.Err(e) -> beam e
+        diverge Result.Ok(re) -> beam regex_is_match(re, "ΑΒΓ")
+    }
+    probe regex_compile("a*") {
+        diverge Result.Err(e) -> beam e
+        diverge Result.Ok(re) -> {
+            atom all = regex_find_all(re, "béa")
+            beam all.len()
+            for i in 0..all.len() { beam f"{all.get(i).start}-{all.get(i).end}" }
+        }
+    }
+    show("\\pL", "x")
+    show("[z-a]", "x")
+}

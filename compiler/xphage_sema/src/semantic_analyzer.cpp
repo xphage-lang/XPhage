@@ -1163,6 +1163,73 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
 // was a raw backend exception, with a different message per
 // backend. Name it at the declaration, once.
 void SemanticAnalyzer::check_extern_decl(const ASTNodePtr& n) {
+    // XP2077: struct-by-value FFI is supported for a forge whose
+    // fields are recursively C-representable (sized integers,
+    // int/float/f32, bool, char, raw pointers, nested forges).
+    // Anything else in an extern signature -- a str/Vec/Map/Set/
+    // enum/closure field, a container or tuple parameter/return --
+    // has no C layout the backends could agree on; it used to
+    // pass a std::string-bearing C++ struct on the transpiler and
+    // segfault on LLVM/native. Name it at the declaration.
+    std::function<bool(const std::string&, bool, int)> ffi_ok =
+        [&](const std::string& t_in, bool top, int depth) -> bool {
+        if (depth > 16) return false;
+        std::string t = fntype::strip_qualifiers(t_in);
+        static const char* scalars[] = {
+            "int", "float", "bool", "char", "void",
+            "i8", "i16", "i32", "i64", "isize",
+            "u8", "u16", "u32", "u64", "usize", "byte",
+            "f32", "f64",
+        };
+        for (auto* sc : scalars) if (t == sc) return true;
+        if (top && t == "str") return true;
+        if (!t.empty() && t[0] == '*') return true;
+        // Forge (possibly generic): every field must be FFI-safe,
+        // with type parameters substituted by the arguments.
+        std::string base = t.substr(0, t.find('<'));
+        auto fit = forge_fields_.find(base);
+        if (fit == forge_fields_.end()) {
+            size_t cc = base.rfind("::");
+            if (cc != std::string::npos)
+                fit = forge_fields_.find(base.substr(cc + 2));
+        }
+        if (fit == forge_fields_.end() || fit->second.empty()) return false;
+        std::vector<std::string> args;
+        size_t lt = t.find('<');
+        if (lt != std::string::npos && t.back() == '>')
+            args = fntype::split_top_level(t.substr(lt + 1, t.size() - lt - 2));
+        std::vector<std::string> tparams;
+        auto tpit = forge_tparams_.find(base);
+        if (tpit != forge_tparams_.end()) tparams = tpit->second;
+        for (auto& [fname, ftype] : fit->second) {
+            std::string ft = ftype;
+            for (size_t i = 0; i < tparams.size() && i < args.size(); i++)
+                if (ft == tparams[i]) ft = args[i];
+            if (!ffi_ok(ft, false, depth + 1)) return false;
+        }
+        return true;
+    };
+    auto check_ffi_type = [&](const std::string& t, const ASTNodePtr& at,
+                              const char* what) {
+        std::string bare = fntype::strip_qualifiers(t);
+        if (fntype::contains_fn_type(bare)) return; // XP2076 below
+        if (!ffi_ok(t, true, 0))
+            error("XP2077", at->span,
+                  "extern pulse `" + n->value + "` has a " + what +
+                      " of type `" + t +
+                      "`, which has no C ABI layout",
+                  (uint32_t)n->value.size(),
+                  "struct-by-value FFI needs a forge whose fields are "
+                  "recursively sized integers, int/float/f32, bool, "
+                  "char, raw pointers or nested forges; pass str/Vec/"
+                  "Map/Set/enum values as handles, indices or encoded "
+                  "str instead");
+    };
+    for (auto& c : n->children) {
+        if (c && c->kind == NodeKind::FieldDecl && !c->extra.empty())
+            check_ffi_type(c->extra, c, "parameter");
+    }
+    if (!n->extra2.empty()) check_ffi_type(n->extra2, n, "return type");
     for (auto& c : n->children) {
         if (!c || c->kind != NodeKind::FieldDecl || c->extra.empty()) continue;
         validate_type_string(c->extra, c->span, "parameter");
@@ -3678,7 +3745,12 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
         }
         auto suggestion = symtab_.suggest_similar(callee->value, SymbolKind::Function);
         std::optional<std::string> help;
-        if (suggestion.has_value()) {
+        if (callee->value == "println" || callee->value == "eprintln") {
+            // Removed in favour of the one canonical output form.
+            help = "`" + callee->value + "` was removed: `beam` is the "
+                   "canonical way to print a value with a newline "
+                   "(print/eprint write a str without one)";
+        } else if (suggestion.has_value()) {
             help = "did you mean `" + *suggestion + "`?";
         } else if (std::string mod = stdlib_module_for(callee->value); !mod.empty()) {
             help = "`" + callee->value + "` is provided by the standard library `" +

@@ -449,6 +449,18 @@ true
 true
 2718
 0"
+check_eq "extern \"C\" libc name collisions (labs/getenv/abs/strlen/malloc) agree on all backends" "$(run "$DIR/numeric/ffi_libc_collision.xp")" "5
+7
+5
+true
+true
+ok"
+check_eq "extern \"C\" struct-by-value (libc div/ldiv returns, complex param)" "$(run "$DIR/numeric/ffi_struct.xp")" "3
+2
+14
+2
+5"
+check_eq "XP2077 forge with str field in extern signature is a hard error" "$(err_code "$DIR/numeric/err_ffi_struct_str.xp")" "XP2077"
 check_eq "XP2064 raw-pointer arithmetic is a hard error" "$(err_code "$DIR/numeric/err_ptr_arith.xp")" "XP2064"
 check_eq "XP2064 raw-pointer cast to float is a hard error" "$(err_code "$DIR/numeric/err_ptr_cast.xp")" "XP2064"
 check_eq "generic T: Numeric arithmetic wraps per concrete type after monomorphization" "$(run "$DIR/numeric/generic_numeric.xp")" "44
@@ -626,6 +638,7 @@ check_file "collections: method surface — Map/Set/Vec ops, overwrite, remove c
 check_file "collections: freq/group/set-algebra/dedup scenario via the module (35 checks)" "$DIR/stdlib/collections_typed.xp" "$DIR/stdlib/collections_typed.expected"
 check_file "stdlib expansion: higher-order core/collections, string/io/os/json/math additions (Python oracle)" "$DIR/stdlib/stdlib_expansion.xp" "$DIR/stdlib/stdlib_expansion.expected"
 check_file "csv: RFC 4180 parse/stringify/records + strict errors (Python csv oracle)" "$DIR/stdlib/csv_basic.xp" "$DIR/stdlib/csv_basic.expected"
+check_file "regex Unicode: codepoint matching, \d\w\s tables, \u, \b, byte offsets" "$DIR/stdlib/regex_unicode.xp" "$DIR/stdlib/regex_unicode.expected"
 check_file "regex: NFA matching/captures/classes/flags/replace/split + compile errors (Python re oracle)" "$DIR/stdlib/regex_basic.xp" "$DIR/stdlib/regex_basic.expected"
 check_file "datetime: ISO 8601/offsets/weekday/arithmetic/durations + strict errors (Python datetime oracle)" "$DIR/stdlib/datetime_basic.xp" "$DIR/stdlib/datetime_basic.expected"
 check_eq "ref/mut_ref identifier/field/closure arguments alias caller storage" "$(run "$DIR/stdlib/ref_field_args.xp")" "x=52 s=hi! vlen=1 pn=43 ps=hi!! pvlen=2"
@@ -813,6 +826,17 @@ hello echo
 true
 true
 cancelled"
+check_eq "EchoAgg<T> aggregate results (Vec/forge/Map, wait-twice independent)" "$(run "$DIR/stdlib/echo_agg.xp")" "2
+hello
+3
+2
+7
+pt
+2
+22
+true
+42
+done"
 check_eq "cookies: jar store/header/domain/path/expiry + RFC6455 accept key" "$(run "$DIR/stage9/cookies.xp")" "seen 2 len 2
 sid=abc; theme=dark
 sid=abc

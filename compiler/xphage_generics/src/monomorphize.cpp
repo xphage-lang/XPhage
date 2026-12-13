@@ -104,7 +104,11 @@ void substitute_types_in_subtree(const ASTNodePtr& n,
     // strings; in captures only the type after each entry's first
     // colon is a type — a captured variable may share a type
     // parameter's name and must not be renamed.
-    for (const char* key : {"fn_type", "pulse_value"}) {
+    // "type_args" too: an explicit `f<T>(x)` inside a generic body
+    // names the enclosing type parameter, which must become the
+    // concrete type in the specialization or the call mangles to
+    // f__T (EchoAgg's xp_agg_unbox<T> hit exactly this).
+    for (const char* key : {"fn_type", "pulse_value", "type_args"}) {
         auto it = n->attrs.find(key);
         if (it != n->attrs.end()) it->second = substitute_type_string(it->second, subst);
     }

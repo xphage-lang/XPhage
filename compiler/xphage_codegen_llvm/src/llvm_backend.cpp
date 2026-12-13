@@ -3096,6 +3096,58 @@ public:
                         "(not a declared pulse, and not a runtime function this backend provides)");
                 }
 
+                {
+                    // EchoAgg<T> intrinsics (library/task/task.xh):
+                    // box deep-copies into a heap slot named by an
+                    // int handle; unbox deep-copies out; box_free
+                    // destroys the boxed original and releases it.
+                    std::string cname = fn->getName().str();
+                    if (cname.rfind("xp_agg_box__", 0) == 0 ||
+                        cname.rfind("xp_agg_unbox__", 0) == 0 ||
+                        cname.rfind("xp_agg_box_free__", 0) == 0) {
+                        auto strip_ref = [](std::string t) {
+                            if (t.compare(0, 8, "mut_ref ") == 0) return t.substr(8);
+                            if (t.compare(0, 4, "ref ") == 0) return t.substr(4);
+                            return t;
+                        };
+                        Value* a0 = gen_expr(*n.children[1]);
+                        if (cname.rfind("xp_agg_box__", 0) == 0 &&
+                            cname.rfind("xp_agg_box_free__", 0) != 0) {
+                            std::string t = fn_param_src_[cname][0];
+                            Value* clone = deep_clone_value(
+                                coerce_value(a0, xp_type(t)), t);
+                            uint64_t sz = M.getDataLayout()
+                                .getTypeAllocSize(xp_type(t));
+                            Value* slot = B.CreateCall(
+                                xprt("xprt_env_alloc", opaque_ptr(),
+                                     {B.getInt64Ty()}),
+                                {B.getInt64(sz)}, "aggbox");
+                            B.CreateStore(clone, slot);
+                            return B.CreatePtrToInt(slot, B.getInt64Ty());
+                        }
+                        if (cname.rfind("xp_agg_unbox__", 0) == 0) {
+                            std::string t = fn_ret_src_[cname];
+                            Value* slot = B.CreateIntToPtr(
+                                coerce_value(a0, B.getInt64Ty()),
+                                opaque_ptr());
+                            Value* v = B.CreateLoad(xp_type(t), slot);
+                            return deep_clone_value(v, t);
+                        }
+                        std::string t = strip_ref(fn_param_src_[cname][1]);
+                        Value* slot = B.CreateIntToPtr(
+                            coerce_value(a0, B.getInt64Ty()), opaque_ptr());
+                        Value* v = B.CreateLoad(xp_type(t), slot);
+                        destroy_value(v, t);
+                        B.CreateCall(xprt("xprt_env_release", B.getVoidTy(),
+                                          {opaque_ptr()}), {slot});
+                        return B.getInt64(0);
+                    }
+                }
+                {
+                    auto shf = extern_shapes.find(fn->getName().str());
+                    if (shf != extern_shapes.end() && shf->second.struct_ffi)
+                        return gen_extern_struct_call(fn, shf->second, n);
+                }
                 std::vector<Value*> args;
                 for (size_t i = 1; i < n.children.size(); i++) {
                     if (!n.children[i]) continue;
@@ -6333,8 +6385,169 @@ public:
     // object. The actual `.a`/`.so`/`.lib` must be supplied to the
     // linker separately (via xphage.pkg native-deps or a manual
     // -l flag) — this only creates the LLVM-side declaration.
+    // ── Struct-by-value FFI classification ─────────────────────
+    // Sema (XP2077) guarantees a forge crossing an extern boundary
+    // has only C-representable fields. Passing the LLVM struct
+    // type directly does NOT implement the C ABI (LLVM leaves
+    // aggregate argument/return lowering to the frontend), so
+    // extern declarations use coerced types per target:
+    //   x86_64 SysV: eightbytes in INTEGER (i64) / SSE (double)
+    //     registers; >16 bytes MEMORY (byval param, sret return).
+    //   AArch64 AAPCS64: HFA in SIMD registers ([N x float] /
+    //     [N x double]); <=16 bytes in x registers (i64 /
+    //     [2 x i64]); >16 bytes by pointer (byval / sret).
+    //   Windows x64: 1/2/4/8-byte structs in an integer register;
+    //     any other size by pointer (byval / sret).
+    // Other targets hard-error by name for struct FFI.
+    struct FfiFieldInfo { int off; int size; bool is_float; bool f32; };
+    struct FfiInfo {
+        bool ok = false;
+        int size = 0;
+        std::vector<FfiFieldInfo> fields;
+    };
+    bool ffi_layout_rec(const std::string& t_in, int base, FfiInfo& out,
+                        int depth) {
+        if (depth > 16) return false;
+        std::string t = xphage::fntype::strip_qualifiers(t_in);
+        std::string resolved = resolve_type_name(base_type_name(t));
+        auto fit = forge_field_types.find(resolved);
+        if (fit == forge_field_types.end() || fit->second.empty())
+            return false;
+        int off = 0, align = 1;
+        for (auto& ft : fit->second) {
+            std::string f = xphage::fntype::strip_qualifiers(ft);
+            int fsize = 0, falign = 1;
+            bool is_float = false, f32 = false;
+            if (f == "i8" || f == "u8" || f == "byte" || f == "bool") {
+                fsize = 1;
+            } else if (f == "i16" || f == "u16") {
+                fsize = 2; falign = 2;
+            } else if (f == "i32" || f == "u32" || f == "char") {
+                fsize = 4; falign = 4;
+            } else if (f == "f32") {
+                fsize = 4; falign = 4; is_float = true; f32 = true;
+            } else if (f == "float" || f == "f64") {
+                fsize = 8; falign = 8; is_float = true;
+            } else if (f == "int" || f == "i64" || f == "u64" ||
+                       f == "isize" || f == "usize" ||
+                       (!f.empty() && f[0] == '*')) {
+                fsize = 8; falign = 8;
+            } else {
+                FfiInfo sub;
+                if (!ffi_layout_rec(f, 0, sub, depth + 1)) return false;
+                // sub alignment = widest field alignment, capped 8
+                int salign = 1;
+                for (auto& sf : sub.fields)
+                    salign = std::max(salign, std::min(sf.size, 8));
+                fsize = sub.size; falign = salign;
+                off = (off + falign - 1) / falign * falign;
+                for (auto& sf : sub.fields)
+                    out.fields.push_back(
+                        {base + off + sf.off, sf.size, sf.is_float, sf.f32});
+                if (falign > align) align = falign;
+                off += fsize;
+                continue;
+            }
+            off = (off + falign - 1) / falign * falign;
+            out.fields.push_back({base + off, fsize, is_float, f32});
+            if (falign > align) align = falign;
+            off += fsize;
+        }
+        out.size = (off + align - 1) / align * align;
+        out.ok = true;
+        return true;
+    }
+    FfiInfo ffi_layout_of(const std::string& t) {
+        FfiInfo out;
+        ffi_layout_rec(t, 0, out, 0);
+        return out;
+    }
+    bool is_forge_src(const std::string& t) {
+        return forge_types.count(
+                   resolve_type_name(base_type_name(
+                       xphage::fntype::strip_qualifiers(t)))) > 0;
+    }
+    std::string target_triple_str() {
+#if LLVM_VERSION_MAJOR >= 21
+        return M.getTargetTriple().str();
+#else
+        return M.getTargetTriple();
+#endif
+    }
+    // Coerced LLVM types for one struct param/return. Sets
+    // by_pointer when the ABI passes a pointer to a copy
+    // (byval param / sret return).
+    std::vector<Type*> ffi_coerced(const FfiInfo& L, bool& by_pointer,
+                                   const std::string& fname) {
+        by_pointer = false;
+        std::string triple = target_triple_str();
+        bool windows = triple.find("windows") != std::string::npos ||
+                       triple.find("mingw") != std::string::npos;
+        bool aarch64 = triple.find("aarch64") != std::string::npos ||
+                       triple.find("arm64") != std::string::npos;
+        bool x86_64 = triple.find("x86_64") != std::string::npos;
+        if (windows && x86_64) {
+            if (L.size == 1 || L.size == 2 || L.size == 4 || L.size == 8)
+                return {B.getInt64Ty()};
+            by_pointer = true;
+            return {opaque_ptr()};
+        }
+        if (aarch64) {
+            // HFA: 1-4 fields, all the same float type.
+            bool hfa = L.fields.size() >= 1 && L.fields.size() <= 4;
+            for (auto& f : L.fields)
+                if (!f.is_float || f.f32 != L.fields[0].f32) hfa = false;
+            if (hfa) {
+                Type* elem = L.fields[0].f32 ? (Type*)B.getFloatTy()
+                                             : (Type*)B.getDoubleTy();
+                return {ArrayType::get(elem, L.fields.size())};
+            }
+            if (L.size <= 8) return {B.getInt64Ty()};
+            if (L.size <= 16)
+                return {ArrayType::get(B.getInt64Ty(), 2)};
+            by_pointer = true;
+            return {opaque_ptr()};
+        }
+        if (x86_64) {
+            if (L.size > 16) {
+                by_pointer = true;
+                return {opaque_ptr()};
+            }
+            std::vector<Type*> out;
+            int words = (L.size + 7) / 8;
+            for (int w = 0; w < words; w++) {
+                bool any = false, all_float = true;
+                for (auto& f : L.fields) {
+                    if (f.off / 8 != w) continue;
+                    any = true;
+                    if (!f.is_float) all_float = false;
+                }
+                out.push_back(any && all_float ? (Type*)B.getDoubleTy()
+                                               : (Type*)B.getInt64Ty());
+            }
+            return out;
+        }
+        throw std::runtime_error(
+            "extern pulse `" + fname +
+            "` passes a forge by value, which is not supported on "
+            "target `" + triple + "` yet (x86_64 SysV, AArch64 and "
+            "Windows x64 classification are implemented)");
+    }
     // extern function -> (which parameters are `str`, is the return `str`)
-    struct ExternShape { std::vector<bool> str_param; std::vector<bool> closure_param; bool str_ret = false; };
+    struct ExternShape {
+        std::vector<bool> str_param;
+        std::vector<bool> closure_param;
+        bool str_ret = false;
+        // Struct-by-value FFI (see ffi_coerced): source types and
+        // the coerced LLVM types each forge param/return expands to.
+        bool struct_ffi = false;
+        std::vector<std::string> param_src;
+        std::string ret_src;
+        std::vector<std::vector<Type*>> param_coerced;
+        std::vector<bool> param_by_pointer;
+        std::vector<Type*> ret_coerced;
+        bool ret_by_pointer = false;
+    };
     std::unordered_map<std::string, ExternShape> extern_shapes;
 
     Function* gen_extern(const ASTNode& n) {
@@ -6350,31 +6563,97 @@ public:
                     "`: only `pulse() -> int` crosses an extern boundary "
                     "(as a task box) in the LLVM backend");
         if (Function* existing = M.getFunction(n.value)) return existing;
+        ExternShape sh;
         {
-            ExternShape sh;
             sh.str_ret = n.extra2 == "str";
+            sh.ret_src = n.extra2;
             for (auto& c : n.children)
                 if (c && c->kind == NodeKind::FieldDecl) {
                     sh.str_param.push_back(c->extra == "str");
                     sh.closure_param.push_back(
                         xphage::fntype::is_c_callback_type(c->extra));
+                    sh.param_src.push_back(c->extra);
                 }
-            extern_shapes[n.value] = std::move(sh);
+            sh.struct_ffi = is_forge_src(n.extra2);
+            for (auto& ps : sh.param_src)
+                if (is_forge_src(ps)) sh.struct_ffi = true;
         }
 
-        Type* ret = xp_type(n.extra2);
         std::vector<Type*> param_types;
-        for (auto& c : n.children) {
-            if (c && c->kind == NodeKind::FieldDecl) {
-                // A `pulse() -> int` parameter crosses as a task box
-                // pointer {fn, env}, built at the call site.
-                param_types.push_back(
-                    xphage::fntype::is_c_callback_type(c->extra)
-                        ? opaque_ptr() : xp_type(c->extra));
+        Type* ret = nullptr;
+        if (sh.struct_ffi) {
+            // Struct-by-value: coerced types per target ABI.
+            if (is_forge_src(n.extra2)) {
+                FfiInfo L = ffi_layout_of(n.extra2);
+                if (!L.ok)
+                    throw std::runtime_error(
+                        "extern pulse `" + n.value + "` returns forge `" +
+                        n.extra2 + "` with no C ABI layout (XP2077)");
+                sh.ret_coerced = ffi_coerced(L, sh.ret_by_pointer, n.value);
+                if (sh.ret_by_pointer) {
+                    param_types.push_back(opaque_ptr()); // sret
+                    ret = B.getVoidTy();
+                } else if (sh.ret_coerced.size() == 1) {
+                    ret = sh.ret_coerced[0];
+                } else {
+                    ret = StructType::get(ctx, sh.ret_coerced);
+                }
+            } else {
+                ret = xp_type(n.extra2);
+            }
+            for (auto& ps : sh.param_src) {
+                if (is_forge_src(ps)) {
+                    FfiInfo L = ffi_layout_of(ps);
+                    if (!L.ok)
+                        throw std::runtime_error(
+                            "extern pulse `" + n.value +
+                            "` takes forge `" + ps +
+                            "` with no C ABI layout (XP2077)");
+                    bool by_ptr = false;
+                    auto coerced = ffi_coerced(L, by_ptr, n.value);
+                    sh.param_coerced.push_back(coerced);
+                    sh.param_by_pointer.push_back(by_ptr);
+                    for (auto* t : coerced) param_types.push_back(t);
+                } else {
+                    sh.param_coerced.push_back({});
+                    sh.param_by_pointer.push_back(false);
+                    param_types.push_back(
+                        xphage::fntype::is_c_callback_type(ps)
+                            ? opaque_ptr() : xp_type(ps));
+                }
+            }
+        } else {
+            ret = xp_type(n.extra2);
+            for (auto& c : n.children) {
+                if (c && c->kind == NodeKind::FieldDecl) {
+                    // A `pulse() -> int` parameter crosses as a task box
+                    // pointer {fn, env}, built at the call site.
+                    param_types.push_back(
+                        xphage::fntype::is_c_callback_type(c->extra)
+                            ? opaque_ptr() : xp_type(c->extra));
+                }
             }
         }
         FunctionType* ft = FunctionType::get(ret, param_types, false);
+        extern_shapes[n.value] = sh;
         Function* fn = Function::Create(ft, Function::ExternalLinkage, n.value, M);
+        if (sh.struct_ffi) {
+            unsigned idx = 0;
+            if (sh.ret_by_pointer) {
+                fn->addParamAttr(idx, Attribute::getWithStructRetType(
+                    ctx, xp_type(n.extra2)));
+                idx++;
+            }
+            for (size_t i = 0; i < sh.param_src.size(); i++) {
+                if (is_forge_src(sh.param_src[i]) &&
+                    sh.param_by_pointer[i]) {
+                    fn->addParamAttr(idx, Attribute::getWithByValType(
+                        ctx, xp_type(sh.param_src[i])));
+                }
+                idx += sh.param_coerced[i].empty()
+                           ? 1 : (unsigned)sh.param_coerced[i].size();
+            }
+        }
         def_fn(n.value, fn);
         // Record the return source type like ordinary pulses: an
         // inferred binding (`atom p = malloc(16)`) needs to know it
@@ -6382,6 +6661,125 @@ public:
         // string content compare over foreign memory.
         if (!n.extra2.empty()) fn_ret_src_[n.value] = n.extra2;
         return fn;
+    }
+
+
+    // Call an extern pulse with forge param/return through the
+    // coerced ABI types recorded in its ExternShape.
+    Value* gen_extern_struct_call(Function* fn, const ExternShape& sh,
+                                  const ASTNode& n) {
+        std::vector<Value*> args;
+        Value* sret_buf = nullptr;
+        unsigned fn_idx = 0;
+        if (sh.ret_by_pointer) {
+            sret_buf = entry_alloca(xp_type(sh.ret_src), "ffi.sret");
+            args.push_back(sret_buf);
+            fn_idx++;
+        }
+        for (size_t i = 0; i < sh.param_src.size(); i++) {
+            const ASTNode& anode = *n.children[i + 1];
+            if (is_forge_src(sh.param_src[i])) {
+                Type* sty = xp_type(sh.param_src[i]);
+                Value* v = coerce_value(gen_expr(anode), sty);
+                if (sh.param_by_pointer[i]) {
+                    Value* tmp = entry_alloca(sty, "ffi.byval");
+                    B.CreateStore(v, tmp);
+                    args.push_back(tmp);
+                    fn_idx++;
+                } else {
+                    // Stage the struct in a word buffer, load the
+                    // coerced register values out of it.
+                    Value* buf = entry_alloca(
+                        ArrayType::get(B.getInt64Ty(), 2), "ffi.arg");
+                    B.CreateStore(
+                        ConstantAggregateZero::get(
+                            ArrayType::get(B.getInt64Ty(), 2)), buf);
+                    B.CreateStore(v, buf);
+                    for (size_t w = 0; w < sh.param_coerced[i].size(); w++) {
+                        Type* ct = sh.param_coerced[i][w];
+                        if (ct->isArrayTy()) {
+                            args.push_back(B.CreateLoad(ct, buf));
+                        } else {
+                            Value* gep = B.CreateGEP(
+                                B.getInt64Ty(), buf,
+                                {B.getInt64((int64_t)w)});
+                            args.push_back(B.CreateLoad(ct, gep));
+                        }
+                        fn_idx++;
+                    }
+                }
+                continue;
+            }
+            Value* arg = gen_expr(anode);
+            if (i < sh.closure_param.size() && sh.closure_param[i]) {
+                Value* cv = coerce_value(arg, closure_ty());
+                Value* box = B.CreateCall(
+                    xprt("xprt_env_alloc", opaque_ptr(), {B.getInt64Ty()}),
+                    {B.getInt64(16)}, "task.box");
+                B.CreateStore(B.CreateExtractValue(cv, {0}), box);
+                Value* env_slot = B.CreateGEP(B.getInt8Ty(), box,
+                                              {B.getInt64(8)});
+                B.CreateStore(B.CreateExtractValue(cv, {1}), env_slot);
+                B.CreateCall(xprt("xprt_env_retain", B.getVoidTy(),
+                                  {opaque_ptr()}),
+                             {B.CreateExtractValue(cv, {1})});
+                args.push_back(box);
+                fn_idx++;
+                continue;
+            }
+            if (fn_idx < fn->arg_size())
+                arg = coerce_value(
+                    arg, fn->getFunctionType()->getParamType(fn_idx));
+            if (i < sh.str_param.size() && sh.str_param[i] &&
+                arg->getType()->isPointerTy())
+                arg = B.CreateCall(
+                    xprt("xprt_str_cstr", B.getPtrTy(), {xpstr_ptr_ty()}),
+                    {arg});
+            args.push_back(arg);
+            fn_idx++;
+        }
+        CallInst* call = B.CreateCall(fn, args);
+        {
+            unsigned idx = 0;
+            if (sh.ret_by_pointer) {
+                call->addParamAttr(idx, Attribute::getWithStructRetType(
+                    ctx, xp_type(sh.ret_src)));
+                idx++;
+            }
+            for (size_t i = 0; i < sh.param_src.size(); i++) {
+                if (is_forge_src(sh.param_src[i]) &&
+                    sh.param_by_pointer[i])
+                    call->addParamAttr(idx, Attribute::getWithByValType(
+                        ctx, xp_type(sh.param_src[i])));
+                idx += sh.param_coerced[i].empty()
+                           ? 1 : (unsigned)sh.param_coerced[i].size();
+            }
+        }
+        if (is_forge_src(sh.ret_src)) {
+            Type* sty = xp_type(sh.ret_src);
+            if (sh.ret_by_pointer) return B.CreateLoad(sty, sret_buf);
+            Value* buf = entry_alloca(
+                ArrayType::get(B.getInt64Ty(), 2), "ffi.ret");
+            B.CreateStore(ConstantAggregateZero::get(
+                              ArrayType::get(B.getInt64Ty(), 2)), buf);
+            if (sh.ret_coerced.size() == 1) {
+                B.CreateStore(call, buf);
+            } else {
+                for (size_t w = 0; w < sh.ret_coerced.size(); w++) {
+                    Value* word = B.CreateExtractValue(call, {(unsigned)w});
+                    Value* gep = B.CreateGEP(B.getInt64Ty(), buf,
+                                             {B.getInt64((int64_t)w)});
+                    B.CreateStore(word, gep);
+                }
+            }
+            return B.CreateLoad(sty, buf);
+        }
+        if (fn->getReturnType()->isVoidTy()) return B.getInt64(0);
+        if (sh.str_ret)
+            return B.CreateCall(
+                xprt("xprt_str_new", xpstr_ptr_ty(), {B.getPtrTy()}),
+                {call});
+        return call;
     }
 
     // ── Pulse (function) codegen ──────────────────────────────
@@ -7314,6 +7712,17 @@ LLVMResult compile_ast(const Program& ast,
 
     LLVMContext ctx;
     auto mod = std::make_unique<Module>("xphage", ctx);
+    // The target triple must be on the module before codegen:
+    // struct-by-value FFI classification reads it in gen_extern.
+    {
+        std::string triple0 = cfg.target_triple.empty()
+            ? sys::getDefaultTargetTriple() : cfg.target_triple;
+#if LLVM_VERSION_MAJOR >= 21
+        mod->setTargetTriple(llvm::Triple(triple0));
+#else
+        mod->setTargetTriple(triple0);
+#endif
+    }
 
     // Codegen
     try {

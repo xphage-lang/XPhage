@@ -595,6 +595,26 @@ template <class T> struct _xp_hash<_xp_set<T>> {
 // ============================================================
 // ASTTranspiler — visitor that emits C++17
 // ============================================================
+
+// Extern (FFI) declarations in generated C++ are renamed to
+// `_xp_extern_<symbol>` with an asm label naming the real symbol.
+// Declaring the symbol under its real name collides with the C++
+// standard library headers the generated code includes whenever
+// the widths differ from libc's (`labs(i64)`, `getenv(str) -> str`,
+// `malloc` returning a typed pointer, ...): the C++ compiler
+// rejects the conflicting redeclaration, so those programs only
+// compiled on LLVM/xil-native. The asm label keeps the link
+// against the exact external symbol while the C++-visible name
+// can never collide with a header declaration. Generated code is
+// always compiled with g++/clang++ (MinGW on Windows), both of
+// which support asm labels on function declarations.
+inline std::string extern_cpp_name(const std::string& symbol) {
+    return "_xp_extern_" + symbol;
+}
+inline std::string extern_asm_label(const std::string& symbol) {
+    return " __asm__(\"" + symbol + "\")";
+}
+
 class ASTTranspiler {
 public:
     explicit ASTTranspiler(const TranspilerConfig& cfg) : cfg_(cfg) {}
@@ -2463,15 +2483,13 @@ private:
                          : n.extra2.empty()  ? "void"
                          : cpp_type(n.extra2);
         std::string abi = n.extra.empty() ? "C" : n.extra;
-        // Deliberately NOT cpp_name(n.value) here: an extern symbol's
-        // name must match the external library's exported symbol
-        // exactly. If it happens to collide with a C++ keyword, the
-        // fix is for the user to pick a different name in their
-        // `extern` declaration (or rely on a C ABI wrapper), not for
-        // the compiler to silently rename it — that would break the
-        // link against the real symbol.
+        // The C++-visible name is `_xp_extern_<symbol>` and an asm
+        // label binds it to the real external symbol (see
+        // extern_cpp_name): declaring e.g. `labs`/`getenv` under
+        // their real names at XPhage widths conflicts with the
+        // libc declarations in the headers generated code includes.
         s << "extern \"" << abi << "\" " << ret << " "
-          << n.value << "(";
+          << extern_cpp_name(n.value) << "(";
         bool first = true;
         for (auto& param : n.children) {
             if (!param) continue;
@@ -2489,7 +2507,7 @@ private:
             s << t;
             first = false;
         }
-        s << ");";
+        s << ")" << extern_asm_label(n.value) << ";";
         return s.str();
     }
 
@@ -3354,6 +3372,15 @@ private:
                 return emit_fstring(n.value, &n.children);
             case NodeKind::Identifier:
                 if (n.attrs.count("pulse_value")) return emit_pulse_value(n);
+                // An extern name used as a value refers to the
+                // `_xp_extern_` alias declaration (emit_extern) --
+                // unless a local/parameter/global of the same name
+                // shadows it (core's pow_int(base, exp) beside
+                // libm exp is the case that bit).
+                if (extern_str_params_.count(n.value) &&
+                    !var_types_.count(n.value) &&
+                    !global_types_.count(n.value))
+                    return extern_cpp_name(n.value);
                 return ident_cpp(n.value);
             case NodeKind::PathExpr: {
                 if (n.attrs.count("pulse_value")) return emit_pulse_value(n);
@@ -3843,6 +3870,34 @@ private:
                                              n.children[0]->kind == NodeKind::Identifier;
                 if (callee_is_identifier) callee_name = n.children[0]->value;
 
+                // xp_agg_box/unbox/box_free: compiler intrinsics
+                // behind EchoAgg<T> (library/task/task.xh). Their
+                // declared bodies panic and are never called; the
+                // box is a heap copy named by an int handle, unbox
+                // copies out (wait-twice independence), box_free
+                // destroys the boxed original. T for unbox is the
+                // declared return type; for box_free it is the
+                // witness argument's tracked type.
+                if (callee_is_identifier && n.children.size() >= 2 &&
+                    (callee_name.rfind("xp_agg_box__", 0) == 0 ||
+                     callee_name.rfind("xp_agg_unbox__", 0) == 0 ||
+                     callee_name.rfind("xp_agg_box_free__", 0) == 0)) {
+                    std::string arg0 = emit_expr(n.children[1]);
+                    if (callee_name.rfind("xp_agg_box_free__", 0) == 0 &&
+                        n.children.size() >= 3) {
+                        std::string wt = resolve_var_type(*n.children[2]);
+                        return "(delete reinterpret_cast<" + cpp_type(wt) +
+                               "*>(" + arg0 + "), 0LL)";
+                    }
+                    if (callee_name.rfind("xp_agg_unbox__", 0) == 0) {
+                        auto rit = fn_ret_xp_.find(callee_name);
+                        std::string rt = rit != fn_ret_xp_.end() ? rit->second : "";
+                        return "(*reinterpret_cast<" + cpp_type(rt) +
+                               "*>(" + arg0 + "))";
+                    }
+                    return "reinterpret_cast<long long>(new auto(" + arg0 + "))";
+                }
+
                 // Calling an extern "C" function whose signature uses
                 // `str` (mapped to const char* in the declaration —
                 // see emit_extern) needs adaptation at the call site:
@@ -3857,7 +3912,8 @@ private:
                 bool wrap_return = is_extern_call && extern_str_return_.count(callee_name) > 0;
 
                 if (n.children.empty()) {
-                    std::string call = n.value + "()";
+                    std::string call = (is_extern_call
+                        ? extern_cpp_name(n.value) : n.value) + "()";
                     return wrap_return ? "std::string(" + call + ")" : call;
                 }
                 std::ostringstream s;
@@ -3867,8 +3923,10 @@ private:
                     // must be too — this used to emit the raw name,
                     // which for `abs` would have called libc++'s
                     // ::abs instead of the renamed xp_abs pulse.
-                    // Extern calls keep the real symbol name.
-                    s << (is_extern_call ? callee_name : ident_cpp(callee_name));
+                    // Extern calls use the `_xp_extern_` alias bound
+                    // to the real symbol by asm label (emit_extern).
+                    s << (is_extern_call ? extern_cpp_name(callee_name)
+                                         : ident_cpp(callee_name));
                 } else {
                     s << emit_expr(n.children[0]);
                 }
@@ -4715,6 +4773,8 @@ struct FunctionRegistry {
     // the real field, not the GEP scratch register holding a copy
     // of it (mutations through the copy were silently lost).
     std::unordered_map<std::string, std::vector<int>> ref_params;
+    // name -> parameter type_names (xp_agg_* intrinsic T lookup).
+    std::unordered_map<std::string, std::vector<std::string>> param_type_names;
 };
 
 // A register's inferred C++ type, discovered during the
@@ -6074,7 +6134,42 @@ private:
                     }
                 }
                 std::string call_expr;
-                if (callee == "fstring_format") {
+                if (callee.rfind("xp_agg_box__", 0) == 0 ||
+                    callee.rfind("xp_agg_unbox__", 0) == 0 ||
+                    callee.rfind("xp_agg_box_free__", 0) == 0) {
+                    // EchoAgg<T> intrinsics (see AST backend): heap
+                    // copy named by an int handle; unbox copies out;
+                    // box_free destroys the boxed original. T from
+                    // the callee's recorded signature.
+                    auto strip_ref = [](std::string t) {
+                        if (t.compare(0, 8, "mut_ref ") == 0) return t.substr(8);
+                        if (t.compare(0, 4, "ref ") == 0) return t.substr(4);
+                        return t;
+                    };
+                    std::string arg0 = ins.operands.empty()
+                        ? "0" : ref(ins.operands[0]);
+                    if (callee.rfind("xp_agg_box_free__", 0) == 0) {
+                        std::string wt;
+                        auto pit = funcs_.param_type_names.find(callee);
+                        if (pit != funcs_.param_type_names.end() &&
+                            pit->second.size() >= 2)
+                            wt = strip_ref(pit->second[1]);
+                        call_expr = "(delete reinterpret_cast<" +
+                            xil_cpp_type(IRType::Struct, wt) + "*>(" +
+                            arg0 + "), 0LL)";
+                    } else if (callee.rfind("xp_agg_unbox__", 0) == 0) {
+                        std::string rt;
+                        auto rit = funcs_.rets.find(callee);
+                        if (rit != funcs_.rets.end()) rt = rit->second.second;
+                        call_expr = "(*reinterpret_cast<" +
+                            xil_cpp_type(IRType::Struct, rt) + "*>(" +
+                            arg0 + "))";
+                    } else {
+                        call_expr =
+                            "reinterpret_cast<long long>(new auto(" +
+                            arg0 + "))";
+                    }
+                } else if (callee == "fstring_format") {
                     // ins.operands[0] is the raw (unquoted, unescaped)
                     // f-string source text — a real interpolation
                     // pass belongs in the lexer/parser; XIL emission
@@ -6097,7 +6192,7 @@ private:
                     // expects std::string semantics.
                     bool wrap_return = funcs_.rets.count(callee) &&
                                         funcs_.rets.at(callee).first == IRType::String;
-                    call_expr = callee + "(" + args.str() + ")";
+                    call_expr = extern_cpp_name(callee) + "(" + args.str() + ")";
                     if (wrap_return) call_expr = "std::string(" + call_expr + ")";
                 } else {
                     call_expr = xil_cpp_name(callee) + "(" + args.str() + ")";
@@ -6654,6 +6749,9 @@ FunctionRegistry build_function_registry(const IRModule& mod) {
                 else rp.push_back(0);
             }
             reg.ref_params[fn.name] = std::move(rp);
+            std::vector<std::string> ptn;
+            for (auto& prm : fn.params) ptn.push_back(prm.type_name);
+            reg.param_type_names[fn.name] = std::move(ptn);
         }
         if (fn.is_extern) {
             std::vector<bool> str_params;
@@ -7372,14 +7470,13 @@ static void* _xp_task_box(std::function<long long()> f) {
                                  ? "const char*"
                                  : xil_cpp_type(fn.ret_type, fn.ret_type_name);
                 if (ret.empty()) ret = "void";
-                // Deliberately NOT xil_cpp_name(fn.name) here: an
-                // extern symbol's name must match the external
-                // library's exported symbol exactly (no "::"
-                // mangling, no C++-keyword rewriting) — this mirrors
-                // emit_extern()'s identical reasoning on the AST
-                // path. Renaming it would silently break the link
-                // against the real C/Rust symbol.
-                s << "extern \"" << fn.extern_abi << "\" " << ret << " " << fn.name << "(";
+                // `_xp_extern_<symbol>` + asm label, mirroring
+                // emit_extern() on the AST path: the real name at
+                // XPhage widths (labs/getenv/...) conflicts with
+                // libc header declarations; the asm label keeps
+                // the link against the exact external symbol.
+                s << "extern \"" << fn.extern_abi << "\" " << ret << " "
+                  << extern_cpp_name(fn.name) << "(";
                 bool first = true;
                 for (auto& p : fn.params) {
                     if (!first) s << ", ";
@@ -7392,7 +7489,7 @@ static void* _xp_task_box(std::function<long long()> f) {
                     s << pt;
                     first = false;
                 }
-                s << ");\n";
+                s << ")" << extern_asm_label(fn.name) << ";\n";
                 continue;
             }
             std::string ret = xil_cpp_type(fn.ret_type, fn.ret_type_name);

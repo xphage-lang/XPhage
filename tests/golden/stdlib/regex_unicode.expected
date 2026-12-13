@@ -1,0 +1,25 @@
+[0,6) héllo
+[0,2) é
+[0,2) é
+[0,3) éx
+[2,20) বাংলা123
+[10,22) ২০২৬
+[1,3)  
+[1,7) éêü
+[2,8) éébb
+[1,5) 😀
+[3,5) é
+[3,5) é
+[2,8) héllo
+[0,20) user@বাংলা
+[3,6) abc
+[3,8)  !@# 
+true
+true
+4
+0-0
+1-1
+3-4
+4-4
+err regex: unknown escape '\p' at pattern byte 2
+err regex: character range is reversed at pattern byte 4

@@ -61,7 +61,48 @@ of the release notes, not an afterthought.
   It is a bounded pass, not an SSA rewrite, and does not claim
   LLVM -O3-class code generation.
 
+- Language gaps, stage 3 of the next release. `EchoAgg<T>`
+  carries an aggregate result (forge, `Vec`, `Map`, `Set`,
+  enum, tuple) back across the task boundary with the same
+  spawn/cancellable/poll/wait/cancel/free contract as the
+  typed Echo variants: `echo_agg_spawn<Vec<str>>(...)` (the
+  explicit type argument is required; generic inference does
+  not read `T` back out of a closure return type), the result
+  is boxed in runtime-owned storage, `echo_agg_wait` copies
+  out so waiting twice yields two independent values, and
+  `echo_agg_free` destroys the boxed original. Identical on
+  transpiler, XIL, LLVM, and xil-native.
+- FFI struct-by-value: a forge whose fields are recursively
+  sized integers, `int`/`float`/`f32`, `bool`, `char`, raw
+  pointers, or nested forges can now be passed to and
+  returned from `extern "C"` pulses by value on every
+  backend, with the equivalent C struct's layout classified
+  per target ABI (SysV AMD64 eightbytes, AAPCS64 HFA and
+  register/stack rules, Windows x64 size classes; by-pointer
+  with sret/byval past the register classes). A forge with
+  `str`/`Vec`/`Map`/`Set`/enum/closure fields, an empty
+  forge, or a container/tuple extern parameter or return is
+  the new hard error `error[XP2077]` (see `--explain
+  XP2077`). Guarded by golden cases against libc
+  `div`/`ldiv`/`cabs`.
+- Regex is Unicode: matching is over codepoints in UTF-8
+  text, so `.`, literals, classes and ranges see whole
+  characters; `\d` is Unicode category Nd, `\w` is
+  L/M/N/Pc plus `_`, `\s` is Unicode whitespace (Unicode
+  15.0 tables), with `\uXXXX` / `\u{XXXXXX}` escapes and
+  `\b`/`\B` word boundaries. Match and group offsets stay
+  byte offsets. Invalid UTF-8 bytes are distinct units that
+  only `.`, negated classes, and literal bytes match; POSIX
+  classes stay ASCII. The Thompson NFA/Pike VM and its
+  linear-time guarantee are unchanged.
+
 ### Changed
+
+- Regex `\xHH` now means codepoint U+00HH, not a raw byte,
+  and case-insensitive matching folds simple swap-case for
+  ASCII, Latin-1, Greek, and Cyrillic. Patterns that relied
+  on byte semantics for non-ASCII text will match
+  differently; ASCII patterns are unchanged.
 
 - On the LLVM/native backends, copying a `str` (assignment,
   parameter, return, container insertion, closure capture) now
@@ -165,6 +206,33 @@ of the release notes, not an afterthought.
   constructed enum subject (`probe Shape.Circle(2)`) compiles
   now, matching the other backends.
 
+- FFI libc name collisions on the C++ backends: declaring
+  e.g. `labs` or `getenv` in `extern "C"` at XPhage widths
+  no longer redeclares the libc symbol at a conflicting width
+  in generated C++; extern declarations are emitted under an
+  `_xp_extern_` alias bound to the real symbol by asm label,
+  matching LLVM/native. Guarded by the golden case
+  `numeric/ffi_libc_collision.xp`.
+- xil-native scalar `f32` extern parameters and returns now
+  convert between the native double word and single
+  precision at the C boundary (x86_64 and AArch64); they
+  previously crossed unconverted and read back as garbage.
+- An explicit generic type argument naming the enclosing
+  type parameter (`f<T>(x)` inside a generic body) is
+  substituted during monomorphisation instead of mangling
+  to `f__T`.
+
+### Removed
+
+- `println` and `eprintln` are removed from the `io`
+  module: `beam` is the one canonical newline output,
+  `print`/`eprint` write an exact `str` with no trailing
+  newline, and calling the removed names errors with a help
+  line naming the replacement. The official `cli`, `test`,
+  and `log` packages and the XPhage Book were updated to
+  match (package patch releases to follow; existing package
+  releases are immutable).
+
 ### Known gaps
 
 - Ownership provenance is a proven subset, not a full
@@ -176,6 +244,22 @@ of the release notes, not an afterthought.
   environment on the native backend. Panic and `?`
   early-return paths may leak temporaries on
   the LLVM backend; normal paths are deterministic.
+
+- `datetime` still has no timezone database and no
+  local-time guessing: fixed UTC offsets only where explicit.
+  A named zone needs embeddable, updatable tzdata with the
+  same behaviour on every platform; reading the host's
+  zoneinfo would break Windows parity, so this stays
+  deferred rather than half-shipped.
+- Regex has no grapheme clusters and no normalization
+  (precomposed and decomposed forms do not match each
+  other), and case folding is simple swap-case for
+  ASCII/Latin-1/Greek/Cyrillic only — no multi-codepoint
+  folds such as ß→ss.
+- `echo_agg_spawn` needs its explicit type argument
+  (`echo_agg_spawn<Vec<str>>(...)`); generic inference does
+  not yet read a type parameter back out of a closure
+  return type.
 
 ## [0.1.3] - 2026-12-13
 

@@ -311,6 +311,15 @@ const Explanation kExplanations[] = {
      "and closure returns cannot cross `extern \"C\"`. Wrap the\n"
      "work in a `pulse() -> int` closure that captures what it\n"
      "needs, or pass plain data across."},
+    {"XP2077", "type has no C ABI layout for extern",
+     "Struct-by-value FFI works for a forge whose fields are\n"
+     "recursively C-representable: sized integers, int/float/\n"
+     "f32, bool, char, raw pointers and nested forges, laid out\n"
+     "exactly as the equivalent C struct on every backend\n"
+     "(SysV x86_64, AAPCS64 and Windows x64 classification).\n"
+     "A str/Vec/Map/Set/enum/closure field, or a container or\n"
+     "tuple parameter/return, has no such layout. Pass a handle,\n"
+     "an index, or an encoded str across instead."},
     {"XP3001", "use of moved value",
      "Passing a value to an `own` parameter moves ownership to the\n"
      "callee; the caller no longer owns it:\n\n"
