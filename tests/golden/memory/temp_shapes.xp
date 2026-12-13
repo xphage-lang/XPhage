@@ -1,0 +1,21 @@
+forge Bag { items: Vec<str> = spawn Vec<str> {} }
+enum Shape { Circle(int), Flat }
+pulse make() -> Bag { shadow b: Bag = spawn Bag {}
+    b.items.push("x")
+    return b }
+pulse byval(b: Bag) -> int { return b.items.len() }
+pulse byref(b: ref Bag) -> int { return b.items.len() }
+pulse byown(b: own Bag) -> int { return b.items.len() }
+pulse main() {
+    beam "lit" + "eral"
+    beam byval(make())
+    beam byref(make())
+    beam byown(make())
+    beam make().items.len()
+    if make().items.len() == 1 && make().items.len() == 1 { beam 1 }
+    for x in make().items { beam x }
+    probe Shape.Circle(2) {
+        diverge Shape.Circle(r) -> { beam r }
+        diverge Shape.Flat -> { beam 0 }
+    }
+}

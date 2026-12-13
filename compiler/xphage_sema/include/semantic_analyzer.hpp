@@ -114,6 +114,11 @@ private:
     // ref/mut_ref (the result borrows whichever ref argument
     // rooted at a local) and through bindings (Symbol::ref_origin).
     std::string ref_origin_of(const ASTNodePtr& expr);
+    // XP3006 provenance: if `expr` is rooted at borrowed storage
+    // (a ref/mut_ref parameter, `self`, a field/element of one, a
+    // ref binding or ref-returning call rooted at one), return
+    // the borrowed root's name; "" when owned here or unprovable.
+    std::string borrowed_origin_of(const ASTNodePtr& expr);
     std::string check_call(const ASTNodePtr& n, const std::string& expected = "");
     std::string check_assign(const ASTNodePtr& n);
     std::string check_binary_op(const ASTNodePtr& n);

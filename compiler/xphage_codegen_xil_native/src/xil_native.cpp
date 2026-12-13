@@ -1450,6 +1450,21 @@ struct Codegen {
                         if (is_reg(o) && globals.count(reg_name(o)))
                             used.insert(reg_name(o));
         }
+        // Globals stored by __xp_init_globals (aggregate/computed
+        // flux initializers) get their real value there; creating
+        // the empty shape in the main prologue first would only
+        // leak it when the initializer overwrites the slot.
+        std::unordered_set<std::string> init_stored;
+        {
+            auto iit = fns.find("__xp_init_globals");
+            if (iit != fns.end() && iit->second.fn)
+                for (auto& blk : iit->second.fn->blocks)
+                    for (auto& ins : blk.instrs)
+                        if (ins.op == IROpcode::Store &&
+                            ins.extra == "global_init" &&
+                            ins.operands.size() == 2)
+                            init_stored.insert(reg_name(ins.operands[1]));
+        }
         for (auto& gname : used) {
             auto& gi = globals[gname];
             const IRGlobal& g = *gi.g;
@@ -1475,13 +1490,15 @@ struct Codegen {
                         g.name + "' with an initializer"));
                 e.defined.push_back({gi.sym, 4, e.bss_size, 8, false});
                 e.bss_size += 8;
-                agg_globals.push_back({gi.sym, gi.type.name});
+                if (!init_stored.count(gname))
+                    agg_globals.push_back({gi.sym, gi.type.name});
             } else if (gi.type.kind == Kind::Str) {
                 // XpStr* created lazily? No: store pointer slot in .bss and
                 // initialize in main prologue via xprt_str_new. Record it.
                 e.defined.push_back({gi.sym, 4, e.bss_size, 8, false});
                 e.bss_size += 8;
-                str_globals.push_back({gi.sym, init.is_literal ? init.s : std::string()});
+                if (!init_stored.count(gname))
+                    str_globals.push_back({gi.sym, init.is_literal ? init.s : std::string()});
             } else if (init.is_literal && (init.i != 0 || init.f != 0.0)) {
                 while (e.data.size() % 8) e.data.push_back(0);
                 e.defined.push_back({gi.sym, 3, e.data.size(), 8, false});
@@ -1703,6 +1720,11 @@ struct FnGen {
     // Aggregate slots this frame uniquely owns (see
     // classify_agg_slots): freed on overwrite and before return.
     std::unordered_set<std::string> agg_owned_slots;
+    // Snapshot slots (keys/values/to_vec result): the Vec handle
+    // is uniquely owned but its elements alias the container's,
+    // so only the handle is freed (xprt_vec_free), never the
+    // elements.
+    std::unordered_set<std::string> agg_handle_slots;
     std::string env_param_;
     int32_t frame_size = 0;
     std::string err;
@@ -1968,7 +1990,7 @@ struct FnGen {
         int32_t disp = 0;
         for (auto& n : names) { disp -= 8; slot[n] = disp; }
         // arg-temp area below locals for call argument staging
-        frame_size = (int32_t)((-disp + 64 * 8 + 15) / 16 * 16); // 64 arg-temp slots (32+ = ref temporaries)
+        frame_size = (int32_t)((-disp + 80 * 8 + 15) / 16 * 16); // 80 arg-temp slots (32+ = ref temporaries, 64+ = string-literal temporaries)
         return true;
     }
     int32_t arg_temp(int i) const { return -(int32_t)(slot.size() * 8) - 8 * (i + 1); }
@@ -2020,6 +2042,11 @@ struct FnGen {
                 e().lea_sym(7, sym);                 // rdi = cstr
                 e().externs.insert("xprt_str_new");
                 e().call_sym("xprt_str_new");        // rax = XpStr*
+                if (lit_depth_ > 0 && lit_temps_.size() < 16) {
+                    int t = 64 + (int)lit_temps_.size();
+                    stage_rax(t);
+                    lit_temps_.push_back(t);
+                }
                 have = vt_simple(Kind::Str);
             } else if (lit.type.kind == Kind::Float) {
                 uint64_t bits; double d = lit.f;
@@ -2231,10 +2258,30 @@ struct FnGen {
         e().bytes({0x0F, 0x0B});
     }
     void release_rax(Kind k) { call_retain_release(k, false); }
+    // String-literal temporaries: load_operand materialises an
+    // inline literal operand as a fresh XpStr. Every consumer
+    // clones or borrows it (store/call-arg/container copy-in,
+    // beam/compare/lookup borrow, return clones), so the
+    // original is released at the end of the instruction that
+    // materialised it instead of leaking per evaluation.
+    std::vector<int> lit_temps_;
+    int lit_depth_ = 0;
+    void release_lit_temps() {
+        for (int t : lit_temps_) {
+            e().load_slot(0, arg_temp(t));
+            release_rax(Kind::Str);
+        }
+        lit_temps_.clear();
+    }
     // Free the aggregate pointer in rax per its descriptor
     // (xprt_agg_free, the inverse of the clone that produced
     // every owned aggregate). Clobbers rax/rdi/rsi only, so the
     // staged return value in arg_temp(31) survives it.
+    void free_handle_rax() {
+        e().mov_rr(7, 0);
+        e().externs.insert("xprt_vec_free");
+        e().call_sym("xprt_vec_free");
+    }
     void free_agg_rax(const std::string& type_name) {
         std::string desc = agg_descriptor(cg.mod, type_name);
         e().mov_rr(7, 0);                            // rdi = value
@@ -2271,6 +2318,13 @@ struct FnGen {
     // uniquely owns the displaced word.
     void classify_agg_slots() {
         std::unordered_map<std::string, bool> all_owning;
+        std::unordered_map<std::string, bool> all_handle;
+        auto note_handle = [&](const std::string& name, bool handle) {
+            if (name.empty()) return;
+            auto it = all_handle.find(name);
+            if (it == all_handle.end()) all_handle[name] = handle;
+            else it->second = it->second && handle;
+        };
         auto note = [&](const std::string& name, bool owning) {
             if (name.empty()) return;
             auto it = all_owning.find(name);
@@ -2310,6 +2364,11 @@ struct FnGen {
                     default: break;
                 }
                 note(reg_name(ins.dest), owning);
+                note_handle(reg_name(ins.dest),
+                    ins.op == IROpcode::Call &&
+                    (ins.extra == "$coll:keys" || ins.extra == "$coll:values" ||
+                     ins.extra == "$coll:to_vec" || ins.extra == "$collptr:keys" ||
+                     ins.extra == "$collptr:values" || ins.extra == "$collptr:to_vec"));
             }
             if (ins.op == IROpcode::EnumMatch &&
                 ins.operands.size() >= 2 && !ins.operands[1].empty())
@@ -2323,6 +2382,7 @@ struct FnGen {
                     ins.extra == "<<=" || ins.extra == ">>=";
                 // Plain store clones aggregates (emit_store).
                 note(reg_name(ins.operands[1]), !compound);
+                note_handle(reg_name(ins.operands[1]), false);
             }
         }
         for (auto& [name, owning] : all_owning) {
@@ -2331,6 +2391,14 @@ struct FnGen {
             auto it = reg_type.find(name);
             if (it != reg_type.end() && it->second.kind == Kind::Agg)
                 agg_owned_slots.insert(name);
+        }
+        for (auto& [name, handle] : all_handle) {
+            if (!handle || !slot.count(name) || captures_.count(name))
+                continue;
+            auto it = reg_type.find(name);
+            if (it != reg_type.end() && it->second.kind == Kind::Agg &&
+                !agg_owned_slots.count(name))
+                agg_handle_slots.insert(name);
         }
     }
     void release_all_owned_slots() {
@@ -2346,6 +2414,10 @@ struct FnGen {
                        agg_owned_slots.count(n)) {
                 e().load_slot(0, disp);
                 free_agg_rax(it->second.name);
+            } else if (it->second.kind == Kind::Agg &&
+                       agg_handle_slots.count(n)) {
+                e().load_slot(0, disp);
+                free_handle_rax();
             } else continue;
             e().mov_imm32(0, 0);
             e().store_slot(disp, 0);
@@ -2376,7 +2448,8 @@ struct FnGen {
     // plain=true stores the word as-is (no copy-in, no release of
     // the displaced value): the string-append fast path, where the
     // slot keeps owning the same (grown) buffer.
-    bool store_dest(const std::string& dest, VType t, bool plain = false) {
+    bool store_dest(const std::string& dest, VType t, bool plain = false,
+                    bool fresh = false) {
         // GEP field reference: write through the field address.
         // The displaced field value is freed/released: field
         // stores copy in (emit_store clones aggregates, retain
@@ -2385,7 +2458,7 @@ struct FnGen {
         // A fresh spawn block's field word is zero (free is
         // NULL-safe), so construction stores are unaffected.
         if (field_refs.count(reg_name(dest)) && slot.count(reg_name(dest))) {
-            if (!plain && owned_kind(t.kind)) copy_in_rax(t.kind);
+            if (!plain && !fresh && owned_kind(t.kind)) copy_in_rax(t.kind);
             if (t.kind == Kind::Float) e().movq_rax_xmm(0);
             if (!plain && (owned_kind(t.kind) || t.kind == Kind::Agg)) {
                 stage_rax(31);
@@ -2401,10 +2474,15 @@ struct FnGen {
             return true;
         }
         if (!plain && owned_kind(t.kind)) {
+            // fresh=true: rax already carries a uniquely-owned
+            // word (concat/call result); cloning it would orphan
+            // the original. Displaced release still applies.
+            if (!fresh) {
             // Copy the new value in FIRST (a str clone reads the
             // source buffer), then release the displaced value:
             // self-assignment s = s must not free before cloning.
             copy_in_rax(t.kind);
+            }
             stage_rax(31);
             std::string n0 = reg_name(dest);
             auto cap0 = captures_.find(n0);
@@ -2439,7 +2517,9 @@ struct FnGen {
             auto git0 = cg.globals.find(n0);
             bool owned_slot = agg_owned_slots.count(n0) && slot.count(n0) &&
                               !captures_.count(n0) && !field_refs.count(n0);
-            if (owned_slot || cap0 != captures_.end() ||
+            bool handle_slot = agg_handle_slots.count(n0) && slot.count(n0) &&
+                               !captures_.count(n0) && !field_refs.count(n0);
+            if (owned_slot || handle_slot || cap0 != captures_.end() ||
                 (git0 != cg.globals.end() && !slot.count(n0))) {
                 stage_rax(31);
                 if (cap0 != captures_.end()) {
@@ -2448,12 +2528,15 @@ struct FnGen {
                                      "' without an environment");
                     e().load_slot(0, slot[env_param_]);
                     e().load_ptr_off(0, 0, cap0->second.first);
-                } else if (owned_slot) {
+                } else if (owned_slot || handle_slot) {
                     e().load_slot(0, slot[n0]);
                 } else {
                     e().load_sym(0, git0->second.sym);
                 }
-                free_agg_rax(t.name);
+                if (handle_slot && !owned_slot && cap0 == captures_.end())
+                    free_handle_rax();
+                else
+                    free_agg_rax(t.name);
                 e().load_slot(0, arg_temp(31));
             }
         }
@@ -2573,7 +2656,7 @@ struct FnGen {
             std::unordered_set<std::string> must_zero;
             for (auto& [n, t] : reg_type)
                 if (owned_kind(t.kind) ||
-                    (t.kind == Kind::Agg && agg_owned_slots.count(n)))
+                    (t.kind == Kind::Agg && (agg_owned_slots.count(n) || agg_handle_slots.count(n))))
                     must_zero.insert(n);
             auto need = slots_needing_zero(fn, must_zero);
             e().mov_imm32(0, 0);
@@ -2738,6 +2821,17 @@ struct FnGen {
     }
 
     bool emit_instr(const IRInstr& ins) {
+        lit_temps_.clear();
+        lit_depth_++;
+        bool ok = emit_instr_inner(ins);
+        lit_depth_--;
+        // Ret releases its literal temporaries before the
+        // epilogue (emit_ret); Br/BrCond carry no str literal.
+        if (ok && ins.op != IROpcode::Ret) release_lit_temps();
+        else lit_temps_.clear();
+        return ok;
+    }
+    bool emit_instr_inner(const IRInstr& ins) {
         switch (ins.op) {
             case IROpcode::Nop: {
                 if (ins.extra == "unknown_stmt")
@@ -3221,7 +3315,7 @@ struct FnGen {
             if (rt.kind == Kind::Int) e().extend_rax(rt.width, rt.uns);
             if (rt.kind == Kind::Bool) e().alu_imm(4, 0, 1);
             if (rt.kind == Kind::Void) e().mov_imm32(0, 0);
-            return store_dest(ins.dest, rt.known() ? rt : vt_int(64));
+            return store_dest(ins.dest, rt.known() ? rt : vt_int(64), false, owned_kind(rt.kind));
         }
         return true;
     }
@@ -3230,6 +3324,7 @@ struct FnGen {
         VType ret = sig.ret;
         if (ins.operands.empty() || ins.operands[0] == "void") {
             release_all_owned_slots();
+            release_lit_temps();
             if (fn.name == "main" || ret.kind == Kind::Int) e().mov_imm32(0, 0);
             emit_epilogue();
             return true;
@@ -3250,6 +3345,7 @@ struct FnGen {
                 return false;
             stage_rax(31);
             release_all_owned_slots();
+            release_lit_temps();
             e().load_slot(0, arg_temp(31));
         }
         emit_epilogue();
@@ -3372,7 +3468,7 @@ struct FnGen {
             stage_rax(1);
             if (!call_runtime("xprt_str_concat", {vt_simple(Kind::Str), vt_simple(Kind::Str)}))
                 return false;
-            return store_dest(ins.dest, vt_simple(Kind::Str));
+            return store_dest(ins.dest, vt_simple(Kind::Str), false, true);
         }
         bool is_float = !bitwise &&
             (a.kind == Kind::Float || b.kind == Kind::Float || rt.kind == Kind::Float);
@@ -4027,7 +4123,7 @@ struct FnGen {
                 default: return unsup("f-string interpolation of " + type_desc(t));
             }
             if (!emit_call(sym, {{ins.operands[0], argt}}, false)) return false;
-            return store_dest(ins.dest, vt_simple(Kind::Str));
+            return store_dest(ins.dest, vt_simple(Kind::Str), false, true);
         }
         if (callee.rfind("xp_str_", 0) == 0) {
             // str primitives lowered to xp_str_* helpers; xprt has
@@ -4040,7 +4136,7 @@ struct FnGen {
             if (!emit_call(sym, args, false)) return false;
             VType rt = call_ret_type(ins);
             if (rt.kind == Kind::Int) e().extend_rax(rt.width, rt.uns);
-            return store_dest(ins.dest, rt);
+            return store_dest(ins.dest, rt, false, rt.kind == Kind::Str);
         }
         if (callee == "iter_has_next") {
             if (ins.operands.size() != 2) return unsup("for-loop bound check with bad operands");
@@ -4141,7 +4237,7 @@ struct FnGen {
             if (rt.kind == Kind::Int) e().extend_rax(rt.width, rt.uns);
             if (rt.kind == Kind::Bool) { e().alu_imm(4, 0, 1); }
             if (rt.kind == Kind::Void) e().mov_imm32(0, 0);
-            return store_dest(ins.dest, rt.known() ? rt : vt_int(64));
+            return store_dest(ins.dest, rt.known() ? rt : vt_int(64), false, owned_kind(rt.kind));
         }
         return true;
     }
@@ -4175,6 +4271,11 @@ struct FnGenArm {
     std::unordered_set<std::string> ref_params_;
     std::unordered_map<std::string, std::pair<int32_t, VType>> captures_;
     std::unordered_set<std::string> agg_owned_slots;
+    // Snapshot slots (keys/values/to_vec result): the Vec handle
+    // is uniquely owned but its elements alias the container's,
+    // so only the handle is freed (xprt_vec_free), never the
+    // elements.
+    std::unordered_set<std::string> agg_handle_slots;
     std::string env_param_;
     int32_t frame_size = 0;
     int label_counter = 0;
@@ -4544,7 +4645,7 @@ struct FnGenArm {
         }
         int32_t idx = 0;
         for (auto& n : names) slot[n] = -(16 + 8 * (idx++ + 1));
-        int32_t bytes = 32 + (int32_t)(names.size() + 64) * 8;
+        int32_t bytes = 32 + (int32_t)(names.size() + 80) * 8; // 64+ = string-literal temporaries
         frame_size = (bytes + 15) / 16 * 16;
     }
 
@@ -4670,6 +4771,11 @@ struct FnGenArm {
                 std::string sym = e().intern_rodata(lit.s, true);
                 lea_sym(0, sym);
                 call_sym("xprt_str_new"); // x0 = XpStr*
+                if (lit_depth_ > 0 && lit_temps_.size() < 16) {
+                    int t = 64 + (int)lit_temps_.size();
+                    stage_x0(t);
+                    lit_temps_.push_back(t);
+                }
                 have = vt_simple(Kind::Str);
             } else if (lit.type.kind == Kind::Float) {
                 double d = lit.f;
@@ -4709,6 +4815,18 @@ struct FnGenArm {
     void release_x0(Kind k) {
         call_sym(k == Kind::Str ? "xprt_str_release" : "xprt_closure_release");
     }
+    // String-literal temporaries (see x86_64 FnGen): released at
+    // the end of the instruction that materialised them.
+    std::vector<int> lit_temps_;
+    int lit_depth_ = 0;
+    void release_lit_temps() {
+        for (int t : lit_temps_) {
+            load_slot(0, arg_temp(t));
+            release_x0(Kind::Str);
+        }
+        lit_temps_.clear();
+    }
+    void free_handle_x0() { call_sym("xprt_vec_free"); }
     void free_agg_x0(const std::string& type_name) {
         std::string desc = agg_descriptor(cg.mod, type_name);
         std::string sym = e().intern_rodata(desc, true);
@@ -4731,6 +4849,13 @@ struct FnGenArm {
     // classification to x86_64 (see FnGen::classify_agg_slots).
     void classify_agg_slots() {
         std::unordered_map<std::string, bool> all_owning;
+        std::unordered_map<std::string, bool> all_handle;
+        auto note_handle = [&](const std::string& name, bool handle) {
+            if (name.empty()) return;
+            auto it = all_handle.find(name);
+            if (it == all_handle.end()) all_handle[name] = handle;
+            else it->second = it->second && handle;
+        };
         auto note = [&](const std::string& name, bool owning) {
             if (name.empty()) return;
             auto it = all_owning.find(name);
@@ -4770,6 +4895,11 @@ struct FnGenArm {
                     default: break;
                 }
                 note(reg_name(ins.dest), owning);
+                note_handle(reg_name(ins.dest),
+                    ins.op == IROpcode::Call &&
+                    (ins.extra == "$coll:keys" || ins.extra == "$coll:values" ||
+                     ins.extra == "$coll:to_vec" || ins.extra == "$collptr:keys" ||
+                     ins.extra == "$collptr:values" || ins.extra == "$collptr:to_vec"));
             }
             if (ins.op == IROpcode::EnumMatch &&
                 ins.operands.size() >= 2 && !ins.operands[1].empty())
@@ -4782,6 +4912,7 @@ struct FnGenArm {
                     ins.extra == "|=" || ins.extra == "^=" ||
                     ins.extra == "<<=" || ins.extra == ">>=";
                 note(reg_name(ins.operands[1]), !compound);
+                note_handle(reg_name(ins.operands[1]), false);
             }
         }
         for (auto& [name, owning] : all_owning) {
@@ -4790,6 +4921,14 @@ struct FnGenArm {
             auto it = reg_type.find(name);
             if (it != reg_type.end() && it->second.kind == Kind::Agg)
                 agg_owned_slots.insert(name);
+        }
+        for (auto& [name, handle] : all_handle) {
+            if (!handle || !slot.count(name) || captures_.count(name))
+                continue;
+            auto it = reg_type.find(name);
+            if (it != reg_type.end() && it->second.kind == Kind::Agg &&
+                !agg_owned_slots.count(name))
+                agg_handle_slots.insert(name);
         }
     }
     void release_all_owned_slots() {
@@ -4805,17 +4944,22 @@ struct FnGenArm {
                        agg_owned_slots.count(n)) {
                 load_slot(0, off);
                 free_agg_x0(it->second.name);
+            } else if (it->second.kind == Kind::Agg &&
+                       agg_handle_slots.count(n)) {
+                load_slot(0, off);
+                free_handle_x0();
             } else continue;
             store_slot(off, 31); // xzr
         }
     }
     // Store x0/d0 (converted to t) into dest register/global.
     // plain=true: word as-is, no copy-in/release (append path).
-    bool store_dest(const std::string& dest, VType t, bool plain = false) {
+    bool store_dest(const std::string& dest, VType t, bool plain = false,
+                    bool fresh = false) {
         std::string n = reg_name(dest);
         if (field_refs.count(n) && slot.count(n)) {
             // Displaced field value freed/released (see x86_64).
-            if (!plain && owned_kind(t.kind)) copy_in_x0(t.kind);
+            if (!plain && !fresh && owned_kind(t.kind)) copy_in_x0(t.kind);
             if (t.kind == Kind::Float) w(0x9E660000u); // fmov x0, d0
             if (!plain && (owned_kind(t.kind) || t.kind == Kind::Agg)) {
                 stage_x0(31);
@@ -4831,8 +4975,10 @@ struct FnGenArm {
             return true;
         }
         if (!plain && owned_kind(t.kind)) {
+            if (!fresh) {
             // Copy in first, then release displaced (see x86_64).
             copy_in_x0(t.kind);
+            }
             stage_x0(31);
             auto cap0 = captures_.find(n);
             if (cap0 != captures_.end()) {
@@ -4859,7 +5005,9 @@ struct FnGenArm {
             auto git0 = cg.globals.find(n);
             bool owned_slot = agg_owned_slots.count(n) && slot.count(n) &&
                               !captures_.count(n) && !field_refs.count(n);
-            if (owned_slot || cap0 != captures_.end() ||
+            bool handle_slot = agg_handle_slots.count(n) && slot.count(n) &&
+                               !captures_.count(n) && !field_refs.count(n);
+            if (owned_slot || handle_slot || cap0 != captures_.end() ||
                 (git0 != cg.globals.end() && !slot.count(n))) {
                 stage_x0(31);
                 if (cap0 != captures_.end()) {
@@ -4868,12 +5016,15 @@ struct FnGenArm {
                                      "' without an environment");
                     load_slot(0, slot[env_param_]);
                     load_ptr_off(0, 0, cap0->second.first);
-                } else if (owned_slot) {
+                } else if (owned_slot || handle_slot) {
                     load_slot(0, slot[n]);
                 } else {
                     load_sym(0, git0->second.sym);
                 }
-                free_agg_x0(t.name);
+                if (handle_slot && !owned_slot && cap0 == captures_.end())
+                    free_handle_x0();
+                else
+                    free_agg_x0(t.name);
                 load_slot(0, arg_temp(31));
             }
         }
@@ -5004,7 +5155,7 @@ struct FnGenArm {
             std::unordered_set<std::string> must_zero;
             for (auto& [n, t] : reg_type)
                 if (owned_kind(t.kind) ||
-                    (t.kind == Kind::Agg && agg_owned_slots.count(n)))
+                    (t.kind == Kind::Agg && (agg_owned_slots.count(n) || agg_handle_slots.count(n))))
                     must_zero.insert(n);
             auto need = slots_needing_zero(fn, must_zero);
             for (auto& [n, off] : slot)
@@ -5154,6 +5305,15 @@ struct FnGenArm {
     }
 
     bool emit_instr(const IRInstr& ins) {
+        lit_temps_.clear();
+        lit_depth_++;
+        bool ok = emit_instr_inner(ins);
+        lit_depth_--;
+        if (ok && ins.op != IROpcode::Ret) release_lit_temps();
+        else lit_temps_.clear();
+        return ok;
+    }
+    bool emit_instr_inner(const IRInstr& ins) {
         switch (ins.op) {
             case IROpcode::Nop:
                 if (ins.extra == "unknown_stmt")
@@ -5573,7 +5733,7 @@ struct FnGenArm {
             if (rt.kind == Kind::Int) extend_x0(rt.width, rt.uns);
             if (rt.kind == Kind::Bool) { cmp_imm0(0); cset(0, 1); }
             if (rt.kind == Kind::Void) mov_imm64(0, 0);
-            return store_dest(ins.dest, rt.known() ? rt : vt_int(64));
+            return store_dest(ins.dest, rt.known() ? rt : vt_int(64), false, owned_kind(rt.kind));
         }
         return true;
     }
@@ -5582,6 +5742,7 @@ struct FnGenArm {
         VType ret = sig.ret;
         if (ins.operands.empty() || ins.operands[0] == "void") {
             release_all_owned_slots();
+            release_lit_temps();
             mov_imm64(0, 0);
             epilogue();
             return true;
@@ -5600,6 +5761,7 @@ struct FnGenArm {
                 return false;
             stage_x0(31);
             release_all_owned_slots();
+            release_lit_temps();
             load_slot(0, arg_temp(31));
         }
         epilogue();
@@ -5708,7 +5870,7 @@ struct FnGenArm {
             if (!call_staged("xprt_str_concat",
                              {vt_simple(Kind::Str), vt_simple(Kind::Str)}))
                 return false;
-            return store_dest(ins.dest, vt_simple(Kind::Str));
+            return store_dest(ins.dest, vt_simple(Kind::Str), false, true);
         }
         bool is_float = !bitwise &&
             (a.kind == Kind::Float || b.kind == Kind::Float || rt.kind == Kind::Float);
@@ -6258,7 +6420,7 @@ struct FnGenArm {
                 default: return unsup("f-string interpolation of " + type_desc(t));
             }
             if (!emit_call(sym, {{ins.operands[0], argt}})) return false;
-            return store_dest(ins.dest, vt_simple(Kind::Str));
+            return store_dest(ins.dest, vt_simple(Kind::Str), false, true);
         }
         if (callee.rfind("xp_str_", 0) == 0) {
             std::string sym = "xprt_" + callee.substr(3);
@@ -6269,7 +6431,7 @@ struct FnGenArm {
             if (!emit_call(sym, args)) return false;
             VType rt = call_ret_type(ins);
             if (rt.kind == Kind::Int) extend_x0(rt.width, rt.uns);
-            return store_dest(ins.dest, rt);
+            return store_dest(ins.dest, rt, false, rt.kind == Kind::Str);
         }
         if (callee == "iter_has_next") {
             if (ins.operands.size() != 2) return unsup("for-loop bound check with bad operands");
@@ -6369,7 +6531,7 @@ struct FnGenArm {
             if (rt.kind == Kind::Int) extend_x0(rt.width, rt.uns);
             if (rt.kind == Kind::Bool) { cmp_imm0(0); cset(0, 1); }
             if (rt.kind == Kind::Void) mov_imm64(0, 0);
-            return store_dest(ins.dest, rt.known() ? rt : vt_int(64));
+            return store_dest(ins.dest, rt.known() ? rt : vt_int(64), false, owned_kind(rt.kind));
         }
         return true;
     }

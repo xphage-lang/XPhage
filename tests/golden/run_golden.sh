@@ -997,6 +997,54 @@ helpers-ok"
 check_eq "gfx headless draw: exact pixels when SDL2 present, honest absent path otherwise" "$(run "$DIR/gfx/gfx_draw.xp" | sed -E 's/^(drawn-ok|absent)$/gfx-path-ok/')" "gfx-path-ok"
 check_eq "gfx Vulkan: enumeration+compute exact when a driver exists, honest absent path otherwise" "$(run "$DIR/gfx/gfx_vulkan.xp" | sed -E 's/^(vk-ok|vk-absent)$/vk-path-ok/')" "vk-path-ok"
 
+section "Memory safety depth (Stage 2: realm siblings, aggregate flux, escape copies, deterministic free shapes)"
+check_eq "realm siblings: same-name const/forge/impl, qualified enum + impl outside, realm flux" "$(run "$DIR/memory/realm_siblings.xp")" "10
+20
+3
+6
+6
+12
+9
+0
+3
+2
+5
+geo
+1"
+check_eq "aggregate flux globals (Vec + forge + computed scalar)" "$(run "$DIR/memory/flux_aggregate.xp")" "2
+5
+5
+hi
+42"
+check_eq "escape copies: field/global/capture/by-value copy, ref-to-field return" "$(run "$DIR/memory/escape_copies.xp")" "1
+1
+11
+3
+2
+1"
+check_eq "Map clone independence, get/index receiver copy, remove/clear" "$(run "$DIR/memory/map_clone_remove.xp")" "1
+1
+2
+1
+0
+0
+1
+0
+1
+1"
+check_eq "temporary shapes: concat, by-value/ref/own fresh arg, receiver, condition, direct probe" "$(run "$DIR/memory/temp_shapes.xp")" "literal
+1
+1
+1
+1
+1
+x
+2"
+check_eq "XP3006 own from ref parameter" "$(err_code "$DIR/memory/err_own_ref.xp")" "XP3006"
+check_eq "XP3006 own from field of ref parameter" "$(err_code "$DIR/memory/err_own_field.xp")" "XP3006"
+check_eq "XP3006 returning borrowed value as own" "$(err_code "$DIR/memory/err_own_return.xp")" "XP3006"
+check_eq "XP3005 returning ref to local field" "$(err_code "$DIR/memory/err_return_local_field.xp")" "XP3005"
+
 echo "══════════════════════════════════════════════"
 printf "  ${G}PASS${X}: %-3d   ${R}FAIL${X}: %-3d   Total: %d\n" "$PASS" "$FAIL" "$((PASS+FAIL))"
 

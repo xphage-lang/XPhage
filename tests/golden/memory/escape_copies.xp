@@ -1,0 +1,23 @@
+forge Holder { items: Vec<int> = spawn Vec<int> {} }
+flux stored: Vec<int> = spawn Vec<int> {}
+pulse stash_field(h: mut_ref Holder, v: ref Vec<int>) { h.items = v }
+pulse stash_global(v: ref Vec<int>) { stored = v }
+pulse byval(v: Vec<int>) -> int { v.push(9)
+    return v.len() }
+pulse field_ref(h: ref Holder) -> ref Vec<int> { return h.items }
+pulse main() {
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    xs.push(1)
+    shadow h: Holder = spawn Holder {}
+    stash_field(h, xs)
+    stash_global(xs)
+    atom f = |x: int| x + xs.len()
+    xs.push(2)
+    beam h.items.len()
+    beam stored.len()
+    beam f(10)
+    beam byval(xs)
+    beam xs.len()
+    shadow fr: ref Vec<int> = field_ref(h)
+    beam fr.len()
+}

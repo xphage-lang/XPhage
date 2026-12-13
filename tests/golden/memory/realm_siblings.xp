@@ -1,0 +1,52 @@
+realm Geo {
+    const LIMIT: int = 10
+    forge Vec2 { x: int = 0
+        y: int = 0 }
+    impl Vec2 { pulse sum(self) -> int { return self.x + self.y } }
+    enum Shape { Circle(int), Square(int), Flat }
+    forge Bag { n: int = 0
+        label: str = "geo" }
+    flux bag: Bag = spawn Bag {}
+    flux items: Vec<int> = spawn Vec<int> {}
+    pulse make() -> Bag { return spawn Bag { n: 3 } }
+    pulse get(b: Bag) -> int { return b.n }
+    pulse limit() -> int { return LIMIT }
+    pulse bump() { bag.n = bag.n + 5
+        items.push(1) }
+}
+realm Physics {
+    const LIMIT: int = 20
+    forge Vec2 { x: int = 0
+        y: int = 0
+        z: int = 0 }
+    impl Vec2 { pulse sum(self) -> int { return self.x + self.y + self.z } }
+    pulse limit() -> int { return LIMIT }
+}
+impl Geo::Vec2 { pulse double_sum(self) -> int { return (self.x + self.y) * 2 } }
+pulse area(s: Geo::Shape) -> int {
+    probe s {
+        diverge Geo::Shape::Circle(r) -> { return r * r * 3 }
+        diverge Geo::Shape::Square(q) -> { return q * q }
+        diverge Geo::Shape::Flat -> { return 0 }
+    }
+    return -1
+}
+pulse main() {
+    beam Geo::limit()
+    beam Physics::limit()
+    shadow a: Geo::Vec2 = spawn Geo::Vec2 { x: 1, y: 2 }
+    shadow b: Physics::Vec2 = spawn Physics::Vec2 { x: 1, y: 2, z: 3 }
+    beam a.sum()
+    beam b.sum()
+    beam a.double_sum()
+    beam area(Geo::Shape::Circle(2))
+    beam area(Geo::Shape.Square(3))
+    beam area(Geo::Shape::Flat)
+    beam Geo::get(Geo::make())
+    Geo::items.push(1)
+    Geo::bump()
+    beam Geo::items.len()
+    beam Geo::bag.n
+    beam Geo::bag.label
+    beam Geo::items[0]
+}

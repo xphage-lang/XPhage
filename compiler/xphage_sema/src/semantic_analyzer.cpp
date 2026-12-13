@@ -328,7 +328,21 @@ void SemanticAnalyzer::apply_call_ownership(
         for (auto& tp : current_fn_tparams_) if (inner == tp) abstract = true;
         if (abstract) continue;
         auto& a = call->children[i + 1];
-        if (!a || a->kind != NodeKind::Identifier) continue;
+        if (!a) continue;
+        // XP3006: moving borrowed storage into `own`. The callee
+        // owns and frees it; the caller still owns it too.
+        if (std::string origin = borrowed_origin_of(a); !origin.empty()) {
+            error("XP3006", a->span,
+                  "cannot move borrowed value `" + origin +
+                      "` into an `own` parameter: this pulse only "
+                      "borrows it, so it cannot give ownership away",
+                  (uint32_t)origin.size(),
+                  "pass `ref " + inner + "` if the callee only reads "
+                  "it, or bind a copy first (`shadow copy = " + origin +
+                      "`) and move the copy");
+            continue;
+        }
+        if (a->kind != NodeKind::Identifier) continue;
         auto* sym = symtab_.lookup(a->value);
         if (!sym || sym->kind != SymbolKind::Variable) continue;
         if (sym->is_global_storage) continue;
@@ -456,6 +470,88 @@ std::string SemanticAnalyzer::ref_origin_of(const ASTNodePtr& expr) {
     }
 }
 
+
+// ── XP3006 provenance ─────────────────────────────────────────────
+// The mirror image of XP3005: which BORROWED storage does this
+// expression alias, if any? An `own` parameter takes ownership
+// and frees the value; feeding it a ref/mut_ref parameter (or a
+// field/element/ref-binding/call result rooted at one) moves
+// the caller's value out from under them — on the LLVM backend
+// that was a double free / segfault, not a diagnostic. Only
+// provable shapes are tracked; unprovable returns "" (no error).
+// A value copy (`shadow copy = v`) is owned here and fine: only
+// ref-typed bindings carry borrowed provenance.
+std::string SemanticAnalyzer::borrowed_origin_of(const ASTNodePtr& expr) {
+    if (!expr) return "";
+    auto is_ref_type = [](const std::string& t) {
+        return t.compare(0, 4, "ref ") == 0 ||
+               t.compare(0, 8, "mut_ref ") == 0;
+    };
+    switch (expr->kind) {
+        case NodeKind::Identifier: {
+            auto* sym = symtab_.lookup(expr->value);
+            if (!sym || sym->kind != SymbolKind::Variable) return "";
+            if (!sym->borrowed_origin.empty()) return sym->borrowed_origin;
+            if (sym->is_parameter &&
+                (expr->value == "self" || is_ref_type(sym->type)))
+                return expr->value;
+            return "";
+        }
+        case NodeKind::MemberExpr:
+        case NodeKind::IndexExpr:
+            return expr->children.empty() ? ""
+                                          : borrowed_origin_of(expr->children[0]);
+        case NodeKind::CallExpr: {
+            // A call returning ref/mut_ref borrows whichever
+            // ref argument (or method receiver) it forwards.
+            if (expr->children.empty() || !expr->children[0]) return "";
+            auto& callee = expr->children[0];
+            std::vector<std::string> params;
+            std::string ret;
+            bool have_sig = false;
+            bool method = false;
+            if (callee->kind == NodeKind::Identifier) {
+                if (auto* sym = symtab_.lookup(callee->value)) {
+                    if (sym->fn_sig) {
+                        params = sym->fn_sig->param_types;
+                        ret = sym->fn_sig->return_type;
+                        have_sig = true;
+                    } else if (fntype::is_fn_type(sym->type)) {
+                        have_sig = fntype::split_fn_type(sym->type, params, ret);
+                    }
+                }
+            } else if (callee->kind == NodeKind::MemberExpr) {
+                method = true;
+                bool any = false, all_ref = true;
+                std::string suffix = "::" + callee->value;
+                for (auto& [key, info] : method_sigs_) {
+                    if (key.size() < suffix.size() ||
+                        key.compare(key.size() - suffix.size(),
+                                    suffix.size(), suffix) != 0)
+                        continue;
+                    any = true;
+                    if (!is_ref_type(info.sig.return_type)) all_ref = false;
+                    else { params = info.sig.param_types; ret = info.sig.return_type; }
+                }
+                have_sig = any && all_ref;
+            }
+            if (!have_sig || !is_ref_type(ret)) return "";
+            if (method && !callee->children.empty()) {
+                std::string o = borrowed_origin_of(callee->children[0]);
+                if (!o.empty()) return o;
+            }
+            for (size_t i = 0; i < params.size() &&
+                               i + 1 < expr->children.size(); i++) {
+                if (!is_ref_type(params[i])) continue;
+                std::string o = borrowed_origin_of(expr->children[i + 1]);
+                if (!o.empty()) return o;
+            }
+            return "";
+        }
+        default:
+            return "";
+    }
+}
 
 namespace {
 // Normal form for signature comparison: whitespace and canonical
@@ -1124,9 +1220,26 @@ void SemanticAnalyzer::check_program(const Program& prog) {
                 if (c && c->kind == NodeKind::TypeParamDecl) fn_type_params_[c->value] = c->extra;
             struct RestoreTP { std::unordered_map<std::string, std::string>& m, saved;
                                ~RestoreTP() { m = saved; } } restore_tp{fn_type_params_, saved_tparams};
+            // The receiver's self type is realm-qualified when the
+            // impl sits inside a realm and spells the receiver bare:
+            // `impl Vec2` inside `realm Physics` is Physics::Vec2,
+            // whose fields differ from Geo::Vec2's. Passing the bare
+            // name made field checks resolve against the first
+            // same-named forge collected (XP2019 on Physics' `z`).
+            std::string self_type = n->extra;
+            if (!realm_stack_.empty() &&
+                self_type.find("::") == std::string::npos &&
+                !self_type.empty()) {
+                std::string q;
+                for (auto& r : realm_stack_) q += r + "::";
+                // Generic receiver `Box<T>`: qualify the head only.
+                size_t lt = self_type.find('<');
+                self_type = q + self_type.substr(0, lt) +
+                    (lt == std::string::npos ? "" : self_type.substr(lt));
+            }
             for (auto& method : n->children) {
                 if (method && method->kind != NodeKind::TypeParamDecl)
-                    check_pulse_body(method, n->extra);
+                    check_pulse_body(method, self_type);
             }
         } else if (n->kind == NodeKind::EnumDecl) {
             // Payload types are validated (a closure payload is fine;
@@ -2012,8 +2125,27 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                     if (!stmt->children.empty() && stmt->children[0] &&
                         (sym.type.compare(0, 4, "ref ") == 0 ||
                          sym.type.compare(0, 8, "mut_ref ") == 0 ||
-                         stmt->children[0]->kind == NodeKind::CallExpr))
+                         stmt->children[0]->kind == NodeKind::CallExpr)) {
                         sym.ref_origin = ref_origin_of(stmt->children[0]);
+                        sym.borrowed_origin =
+                            borrowed_origin_of(stmt->children[0]);
+                    }
+                    // `shadow x: own T = <borrowed>` is the same
+                    // move as passing it to an own parameter.
+                    if (sym.type.compare(0, 4, "own ") == 0 &&
+                        !stmt->children.empty() && stmt->children[0]) {
+                        if (std::string origin =
+                                borrowed_origin_of(stmt->children[0]);
+                            !origin.empty())
+                            error("XP3006", stmt->children[0]->span,
+                                  "cannot move borrowed value `" + origin +
+                                      "` into an `own` binding: this pulse "
+                                      "only borrows it, so it cannot take "
+                                      "ownership of it",
+                                  (uint32_t)origin.size(),
+                                  "bind a copy instead (`shadow copy = " +
+                                      origin + "`), which this pulse owns");
+                    }
                     declare_sym(sym);
                 }
             }
@@ -2147,6 +2279,21 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                 // (`shadow r = ident(xs); return r`). A ref rooted
                 // at a ref/mut_ref parameter, `self`, or a global
                 // is fine — that storage is caller-/process-owned.
+                if (current_fn_ret_.compare(0, 4, "own ") == 0) {
+                    if (std::string origin =
+                            borrowed_origin_of(stmt->children[0]);
+                        !origin.empty())
+                        error("XP3006", stmt->children[0]->span,
+                              "cannot return borrowed value `" + origin +
+                                  "` as `own`: this pulse only borrows "
+                                  "it, so it cannot give ownership away",
+                              (uint32_t)origin.size(),
+                              "return a copy (bind `shadow copy = " +
+                                  origin + "` and return that), or "
+                                  "declare the return as `ref " +
+                                  fntype::strip_qualifiers(current_fn_ret_) +
+                                  "`");
+                }
                 bool ref_ret = current_fn_ret_.compare(0, 4, "ref ") == 0 ||
                                current_fn_ret_.compare(0, 8, "mut_ref ") == 0;
                 if (ref_ret) {
@@ -2526,6 +2673,29 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
         }
 
         case NodeKind::PathExpr: {
+            // Realm::Enum::Variant (fieldless construction outside
+            // the realm): the head path names the enum.
+            {
+                size_t cc0 = expr->value.rfind("::");
+                if (cc0 != std::string::npos) {
+                    std::string enum_name = expr->value.substr(0, cc0);
+                    std::string variant = expr->value.substr(cc0 + 2);
+                    auto eit = enum_decl_nodes_.find(enum_name);
+                    if (eit != enum_decl_nodes_.end()) {
+                        bool found = false;
+                        for (auto& v : eit->second->children)
+                            if (v && v->kind == NodeKind::EnumVariant &&
+                                v->value == variant)
+                                found = true;
+                        if (!found)
+                            error("XP2019", expr->span,
+                                  "enum `" + enum_name + "` has no variant `" +
+                                      variant + "`",
+                                  (uint32_t)variant.size());
+                        return enum_name;
+                    }
+                }
+            }
             // Realm::pulse or Type::assoc_fn used as a value.
             size_t cc = expr->value.rfind("::");
             std::string last = cc == std::string::npos ? expr->value
@@ -2550,7 +2720,12 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
                 expr->attrs["pulse_kind"] = "assoc";
                 return fn_type;
             }
-            if (auto* sym = symtab_.lookup(last)) {
+            // Qualified name first: Geo::LIMIT and Physics::LIMIT
+            // are different consts; the bare alias is first-declared
+            // and must not answer for a qualified path.
+            if (auto* sym = symtab_.lookup(expr->value)
+                                ? symtab_.lookup(expr->value)
+                                : symtab_.lookup(last)) {
                 if (sym->kind == SymbolKind::Function && sym->fn_sig &&
                     !sym->fn_sig->is_extern && !sym->fn_sig->is_async &&
                     sym->fn_sig->type_params.empty()) {
@@ -2652,8 +2827,10 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
         case NodeKind::MemberExpr: {
             if (expr->children.empty() || !expr->children[0]) return "auto";
             auto& obj = expr->children[0];
-            // EnumName.Variant (fieldless construction).
-            if (obj->kind == NodeKind::Identifier) {
+            // EnumName.Variant (fieldless construction), including a
+            // realm-qualified enum: Geo::Shape.Flat.
+            if (obj->kind == NodeKind::Identifier ||
+                obj->kind == NodeKind::PathExpr) {
                 auto eit = enum_decl_nodes_.find(obj->value);
                 auto* osym = symtab_.lookup(obj->value);
                 if (eit != enum_decl_nodes_.end() &&
@@ -3121,7 +3298,8 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
     if (callee->kind == NodeKind::MemberExpr && !callee->children.empty() &&
         callee->children[0]) {
         auto& obj = callee->children[0];
-        if (obj->kind == NodeKind::Identifier) {
+        if (obj->kind == NodeKind::Identifier ||
+            obj->kind == NodeKind::PathExpr) {
             auto eit = enum_decl_nodes_.find(obj->value);
             auto* osym = symtab_.lookup(obj->value);
             if (eit != enum_decl_nodes_.end() &&
@@ -3388,8 +3566,64 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
         return "auto";
     }
 
-    // Path callee: Realm::pulse(...) / Type::assoc(...).
+    // Path callee: Realm::pulse(...) / Type::assoc(...) /
+    // Realm::Enum::Variant(...) construction outside the realm.
     if (callee->kind == NodeKind::PathExpr) {
+        {
+            size_t cc0 = callee->value.rfind("::");
+            if (cc0 != std::string::npos) {
+                std::string enum_name = callee->value.substr(0, cc0);
+                std::string variant_name = callee->value.substr(cc0 + 2);
+                auto eit = enum_decl_nodes_.find(enum_name);
+                if (eit != enum_decl_nodes_.end()) {
+                    const ASTNode* variant = nullptr;
+                    for (auto& v : eit->second->children)
+                        if (v && v->kind == NodeKind::EnumVariant &&
+                            v->value == variant_name)
+                            variant = v.get();
+                    if (!variant) {
+                        error("XP2019", callee->span,
+                              "enum `" + enum_name + "` has no variant `" +
+                                  variant_name + "`",
+                              (uint32_t)variant_name.size());
+                        for (size_t i = 1; i < n->children.size(); i++)
+                            check_expr(n->children[i]);
+                        return enum_name;
+                    }
+                    if (variant->children.size() != n->children.size() - 1)
+                        error("XP2004", n->span,
+                              "variant `" + callee->value + "` takes " +
+                                  std::to_string(variant->children.size()) +
+                                  " argument(s) but " +
+                                  std::to_string(n->children.size() - 1) +
+                                  " were supplied",
+                              (uint32_t)variant_name.size());
+                    std::string ebase;
+                    auto targs = split_type_args(
+                        fntype::strip_qualifiers(expected), ebase);
+                    std::vector<std::string> tparams;
+                    for (auto& c : eit->second->children)
+                        if (c && c->kind == NodeKind::TypeParamDecl)
+                            tparams.push_back(c->value);
+                    for (size_t i = 1; i < n->children.size(); i++) {
+                        std::string want;
+                        if (i - 1 < variant->children.size() &&
+                            variant->children[i - 1])
+                            want = substitute_type_words(
+                                variant->children[i - 1]->extra, tparams, targs);
+                        std::string got = check_expr(n->children[i], want);
+                        if (!want.empty())
+                            check_assignable(want, got, n->children[i]->span,
+                                             "argument");
+                    }
+                    if (!expected.empty() &&
+                        (ebase == enum_name ||
+                         bare_type_name(ebase) == bare_type_name(enum_name)))
+                        return expected;
+                    return enum_name;
+                }
+            }
+        }
         size_t cc = callee->value.rfind("::");
         std::string last = cc == std::string::npos ? callee->value
                                                    : callee->value.substr(cc + 2);
@@ -3679,6 +3913,22 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
         if (auto* sym = symtab_.lookup(target->value)) {
             sym->moved = false;
             sym->ref_origin = ref_origin_of(n->children[1]);
+            sym->borrowed_origin =
+                (sym->type.compare(0, 4, "ref ") == 0 ||
+                 sym->type.compare(0, 8, "mut_ref ") == 0 ||
+                 n->children[1]->kind == NodeKind::CallExpr)
+                    ? borrowed_origin_of(n->children[1]) : std::string();
+            if (sym->type.compare(0, 4, "own ") == 0) {
+                if (std::string origin = borrowed_origin_of(n->children[1]);
+                    !origin.empty())
+                    error("XP3006", n->children[1]->span,
+                          "cannot move borrowed value `" + origin +
+                              "` into an `own` binding: this pulse only "
+                              "borrows it, so it cannot take ownership "
+                              "of it",
+                          (uint32_t)origin.size(),
+                          "assign a copy instead, which this pulse owns");
+            }
             // Storing a ref to a local into a global escapes the
             // pulse exactly like returning it (XP3005).
             if (sym->is_global_storage && !sym->ref_origin.empty() &&

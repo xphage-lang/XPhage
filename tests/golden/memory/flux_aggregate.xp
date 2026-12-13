@@ -1,0 +1,16 @@
+forge Bag { n: int = 0
+    label: str = "hi" }
+flux items: Vec<int> = spawn Vec<int> {}
+flux bag: Bag = spawn Bag {}
+flux total: int = 40 + 2
+pulse add(x: int) { items.push(x)
+    bag.n = bag.n + x }
+pulse main() {
+    add(2)
+    add(3)
+    beam items.len()
+    beam items[0] + items[1]
+    beam bag.n
+    beam bag.label
+    beam total
+}

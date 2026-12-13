@@ -362,6 +362,23 @@ const Explanation kExplanations[] = {
      "return a ref to that — `ref`/`mut_ref` parameter, `self`\n"
      "and global storage outlives the call, so those refs are\n"
      "fine."},
+    {"XP3006", "moving a borrowed value into `own`",
+     "An `own` parameter takes ownership: the callee owns the\n"
+     "value and frees it. A `ref`/`mut_ref` parameter (or `self`,\n"
+     "or a field/element/ref binding rooted at one) is only\n"
+     "borrowed from the caller, so moving it into `own` would\n"
+     "free the caller's value out from under them:\n\n"
+     "    pulse take(v: own Vec<int>) -> int { ... }\n"
+     "    pulse fwd(v: ref Vec<int>) -> int {\n"
+     "        return take(v)   // XP3006: v is borrowed\n"
+     "    }\n\n"
+     "Provenance is tracked through fields, elements, ref\n"
+     "bindings and calls returning a ref, so forwarding the\n"
+     "borrow does not hide it. The same rule covers returning a\n"
+     "borrowed value as `own` and binding it to an `own` name.\n\n"
+     "Pass `ref` if the callee only reads the value, or bind a\n"
+     "copy first (`shadow copy = v`) and move the copy — a copy\n"
+     "is owned by this pulse, so giving it away is fine."},
 };
 
 } // namespace

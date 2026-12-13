@@ -642,19 +642,44 @@ public:
         // Pre-pass: record every `enum Name { ... }` declaration
         // (walking into realms too) before any expression emission
         // happens — see enum_decls_'s own comment for why.
-        std::function<void(const ASTNodePtr&)> collect_enum;
-        collect_enum = [&](const ASTNodePtr& n) {
+        std::function<void(const ASTNodePtr&, const std::string&)> collect_enum;
+        collect_enum = [&](const ASTNodePtr& n, const std::string& prefix) {
             if (!n) return;
             if (n->kind == NodeKind::EnumDecl && !n->value.empty()) {
-                enum_decls_[n->value] = n.get();
+                // Qualified key first (Geo::Shape vs Physics::Shape
+                // are different enums); bare alias first-wins for
+                // unqualified references inside the realm.
+                enum_decls_[prefix + n->value] = n.get();
+                if (!enum_decls_.count(n->value))
+                    enum_decls_[n->value] = n.get();
+            }
+            if ((n->kind == NodeKind::FluxDecl || n->kind == NodeKind::ConstDecl ||
+                 n->kind == NodeKind::AtomDecl || n->kind == NodeKind::ShadowDecl ||
+                 n->kind == NodeKind::GlobalDecl) && !n->value.empty()) {
+                std::string gt = n->kind == NodeKind::GlobalDecl
+                                     ? std::string("str") : n->extra;
+                if (!gt.empty()) {
+                    global_types_[prefix + n->value] = strip_ownership(gt);
+                    if (!global_types_.count(n->value))
+                        global_types_[n->value] = strip_ownership(gt);
+                }
+                if (n->kind == NodeKind::FluxDecl) {
+                    flux_vars_.insert(prefix + n->value);
+                    flux_vars_.insert(n->value);
+                }
             }
             if ((n->kind == NodeKind::PulseDecl || n->kind == NodeKind::AsyncPulseDecl) &&
                 !n->value.empty() && !n->extra2.empty()) {
-                fn_ret_xp_[n->value] = n->extra2;
+                fn_ret_xp_[prefix + n->value] = n->extra2;
+                if (!fn_ret_xp_.count(n->value))
+                    fn_ret_xp_[n->value] = n->extra2;
             }
-            for (auto& c : n->children) collect_enum(c);
+            std::string child_prefix = prefix;
+            if (n->kind == NodeKind::RealmDecl && !n->value.empty())
+                child_prefix = prefix + n->value + "::";
+            for (auto& c : n->children) collect_enum(c, child_prefix);
         };
-        for (auto& n : prog) collect_enum(n);
+        for (auto& n : prog) collect_enum(n, "");
 
         // Pre-pass: record every `impl Type { ... }` / `impl Nexus
         // for Type { ... }` block's methods, keyed by the receiver
@@ -662,35 +687,54 @@ public:
         // emit_forge() so it can declare each method as a real struct
         // member before emit_impl()'s out-of-line definitions try to
         // attach to it. Also walks into realms.
-        std::function<void(const ASTNodePtr&)> collect_impl_methods;
-        collect_impl_methods = [&](const ASTNodePtr& n) {
+        std::function<void(const ASTNodePtr&, const std::string&)> collect_impl_methods;
+        collect_impl_methods = [&](const ASTNodePtr& n, const std::string& prefix) {
             if (!n) return;
             if (n->kind == NodeKind::ImplDecl && !n->extra.empty()) {
+                // Key by the realm-qualified receiver: `impl Vec2`
+                // inside Geo and inside Physics are different
+                // method tables, and `impl Geo::Vec2` written
+                // outside the realm must attach to Geo's forge
+                // (previously keyed "Geo::Vec2" while emit_forge
+                // looked up bare "Vec2", so the method was never
+                // declared in the struct and C++ rejected it).
+                std::string recv = n->extra;
+                if (recv.find("::") == std::string::npos)
+                    recv = prefix + recv;
                 for (auto& method : n->children) {
-                    if (method) impl_methods_[n->extra].push_back(method.get());
+                    if (method) impl_methods_[recv].push_back(method.get());
                 }
             }
-            for (auto& c : n->children) collect_impl_methods(c);
+            std::string child_prefix = prefix;
+            if (n->kind == NodeKind::RealmDecl && !n->value.empty())
+                child_prefix = prefix + n->value + "::";
+            for (auto& c : n->children) collect_impl_methods(c, child_prefix);
         };
-        for (auto& n : prog) collect_impl_methods(n);
+        for (auto& n : prog) collect_impl_methods(n, "");
 
         // Pre-pass: record every `forge Type { field: FieldType, ...
         // }` declaration's field types into struct_fields_ — see its
         // own comment above for why.
-        std::function<void(const ASTNodePtr&)> collect_struct_fields;
-        collect_struct_fields = [&](const ASTNodePtr& n) {
+        std::function<void(const ASTNodePtr&, const std::string&)> collect_struct_fields;
+        collect_struct_fields = [&](const ASTNodePtr& n, const std::string& prefix) {
             if (!n) return;
             if (n->kind == NodeKind::ForgeDecl && !n->value.empty()) {
                 for (auto& field : n->children) {
                     if (field && field->kind == NodeKind::FieldDecl &&
                         !field->value.empty() && !field->extra.empty()) {
-                        struct_fields_[n->value + "::" + field->value] = field->extra;
+                        struct_fields_[prefix + n->value + "::" + field->value] = field->extra;
+                        std::string bare_key = n->value + "::" + field->value;
+                        if (!struct_fields_.count(bare_key))
+                            struct_fields_[bare_key] = field->extra;
                     }
                 }
             }
-            for (auto& c : n->children) collect_struct_fields(c);
+            std::string child_prefix = prefix;
+            if (n->kind == NodeKind::RealmDecl && !n->value.empty())
+                child_prefix = prefix + n->value + "::";
+            for (auto& c : n->children) collect_struct_fields(c, child_prefix);
         };
-        for (auto& n : prog) collect_struct_fields(n);
+        for (auto& n : prog) collect_struct_fields(n, "");
 
         // Pre-pass: a C++ struct cannot have a data member and a member
         // function with the same name, but XPhage allows both (the
@@ -1006,12 +1050,12 @@ static void* _xp_task_box(std::function<long long()> f) {
                 globals << ";\n";
                 var_types_[n->value] = strip_ownership(n->extra);
             }
-            if (n->kind == NodeKind::FluxDecl) {
-                globals << "static Flux<" << cpp_type(n->extra) << "> " << cpp_name(n->value);
-                if (!n->children.empty())
-                    globals << "{" << emit_expr(n->children[0]) << "}";
-                globals << ";\n";
-            }
+            // FluxDecl is deferred (see below): an aggregate flux
+            // (`flux items: Vec<int> = spawn Vec<int> {}` or a forge
+            // value) needs the forge/container types and pulse
+            // forward declarations emitted first — emitting it here,
+            // before the Types section, produced "‘Bag’ was not
+            // declared" and a capture-default lambda at file scope.
             // `atom NAME: type = literal` at module/top level (not
             // inside any function) is a module-level constant — e.g.
             // the stdlib's `atom PI: float = 3.14159...` in math.xh.
@@ -1253,6 +1297,24 @@ static void* _xp_task_box(std::function<long long()> f) {
         }
         if (has_forward) hdr << "\n";
 
+        // Deferred flux globals: types and pulse signatures now
+        // exist, so aggregate/computed initializers compile. Pulse
+        // bodies (below) see the declarations.
+        {
+            std::ostringstream flux_sec;
+            for (auto& n : prog) {
+                if (!n || n->kind != NodeKind::FluxDecl) continue;
+                global_scope_ = true;
+                flux_sec << "static " << emit_flux_decl(*n) << "\n";
+                global_scope_ = false;
+                if (!n->extra.empty())
+                    var_types_[n->value] = strip_ownership(n->extra);
+            }
+            if (flux_sec.str().size() > 0)
+                hdr << "// ── Flux globals ─────────────────────────────\n"
+                    << flux_sec.str() << "\n";
+        }
+
         // Main body — ONLY declarations (pulses, impls, absorbs)
         // Regular statements are collected into main() below
         std::ostringstream body;
@@ -1359,6 +1421,30 @@ private:
         return t;
     }
     std::unordered_map<std::string, std::string> var_types_;
+    // Module-level globals by qualified and bare name -> declared
+    // type, and the subset declared `flux` (storage Flux<T>, so a
+    // method receiver / field base / index base is `<name>.value`).
+    // A local/parameter shadowing a flux name erases the bare entry
+    // for the enclosing pulse (saved/restored in emit_pulse).
+    std::unordered_map<std::string, std::string> global_types_;
+    std::unordered_set<std::string> flux_vars_;
+    // True while emitting a file/namespace-scope initializer, where
+    // a spawn lambda may not use a capture-default.
+    bool global_scope_ = false;
+    bool is_flux_ref(const ASTNode& n) {
+        if (n.kind == NodeKind::PathExpr) return flux_vars_.count(n.value) > 0;
+        if (n.kind != NodeKind::Identifier) return false;
+        std::string q;
+        for (auto& r : realm_stack_) q += r + "::";
+        if (!q.empty() && flux_vars_.count(q + n.value)) return true;
+        return flux_vars_.count(n.value) > 0;
+    }
+    // Receiver text for a method/field/index base: flux globals
+    // dereference to their stored value.
+    std::string recv_expr(const ASTNode& n) {
+        std::string e = emit_expr_node(n);
+        return is_flux_ref(n) ? e + ".value" : e;
+    }
     // Closure capture renaming: inside a lambda body, a captured
     // name reads/writes its environment slot
     // (std::get<i>(*_xp_env)); a parameter or local of the same name
@@ -1393,7 +1479,21 @@ private:
             if (auto it = n.attrs.find("pulse_value"); it != n.attrs.end())
                 return it->second;
             auto it = var_types_.find(n.value);
-            return it != var_types_.end() ? it->second : std::string();
+            if (it != var_types_.end()) return it->second;
+            std::string q;
+            for (auto& r : realm_stack_) q += r + "::";
+            if (!q.empty()) {
+                auto git = global_types_.find(q + n.value);
+                if (git != global_types_.end()) return git->second;
+            }
+            auto git = global_types_.find(n.value);
+            return git != global_types_.end() ? git->second : std::string();
+        }
+        if (n.kind == NodeKind::PathExpr) {
+            if (auto it = n.attrs.find("pulse_value"); it != n.attrs.end())
+                return it->second;
+            auto git = global_types_.find(n.value);
+            return git != global_types_.end() ? git->second : std::string();
         }
         if (n.kind == NodeKind::LambdaExpr) {
             auto it = n.attrs.find("fn_type");
@@ -1422,12 +1522,16 @@ private:
                 }
                 return "";
             }
-            std::string bare = strip_ownership(obj_type);
-            size_t lt = bare.find('<');
-            if (lt != std::string::npos) bare = bare.substr(0, lt);
-            size_t cc = bare.rfind("::");
-            if (cc != std::string::npos) bare = bare.substr(cc + 2);
-            auto it = struct_fields_.find(bare + "::" + n.value);
+            std::string full = strip_ownership(obj_type);
+            size_t lt = full.find('<');
+            if (lt != std::string::npos) full = full.substr(0, lt);
+            auto it = struct_fields_.find(full + "::" + n.value);
+            if (it == struct_fields_.end()) {
+                size_t cc = full.rfind("::");
+                std::string bare = cc == std::string::npos ? full
+                                                           : full.substr(cc + 2);
+                it = struct_fields_.find(bare + "::" + n.value);
+            }
             return it != struct_fields_.end() ? strip_ownership(it->second) : std::string();
         }
         return "";
@@ -1560,6 +1664,9 @@ private:
     // while testing a generic bound-check scenario that happened to
     // need a real `impl Nexus for Type`.
     std::unordered_map<std::string, std::vector<const ASTNode*>> impl_methods_;
+    // Realm nesting while emitting (emit_realm pushes): lets
+    // emit_forge key its method lookup by the qualified name.
+    std::vector<std::string> realm_stack_;
     // Every declared forge's field types, keyed "Type::field" ->
     // declared field type string — the AST-backend counterpart of
     // ir_lower.cpp's IRBuilder::known_struct_fields (see its own
@@ -2008,6 +2115,10 @@ private:
         // Parameters of the enclosing function are removed again after
         // the body so they cannot leak into an unrelated later function
         // that reuses the same parameter name with a different type.
+        auto saved_flux_vars = flux_vars_;
+        for (auto& child : n.children)
+            if (child && child->kind == NodeKind::FieldDecl)
+                flux_vars_.erase(child->value);
         std::vector<std::pair<std::string, std::pair<bool, std::string>>> saved_params;
         for (auto& child : n.children) {
             if (child && child->kind == NodeKind::FieldDecl &&
@@ -2072,6 +2183,7 @@ private:
             s << "\n" << indent(1) << "});\n}";
         }
         rename_scopes_.pop_back();
+        flux_vars_ = saved_flux_vars;
         cur_fn_ret_xp_ = saved_ret_xp;
         cur_fn_is_main_ = saved_is_main;
         for (auto& sp : saved_params) {
@@ -2099,7 +2211,11 @@ private:
         // definitions (emitted separately, after every struct) have
         // no in-class declaration to attach to and fail to compile.
         // See impl_methods_'s own comment for how this gap was found.
-        auto mit = impl_methods_.find(n.value);
+        std::string qname;
+        for (auto& r : realm_stack_) qname += r + "::";
+        qname += n.value;
+        auto mit = impl_methods_.find(qname);
+        if (mit == impl_methods_.end()) mit = impl_methods_.find(n.value);
         if (mit != impl_methods_.end()) {
             for (auto* method : mit->second) {
                 std::string ret = method->extra2.empty() ? "void" : cpp_type(method->extra2);
@@ -2384,7 +2500,37 @@ private:
         std::ostringstream s;
         std::string rname = cpp_name(n.value);
         s << "namespace " << rname << " {\n";
+        realm_stack_.push_back(n.value);
+        // Declaration order inside a realm must not decide whether
+        // the program compiles: an aggregate flux needs its forge
+        // type, a flux initializer may call a realm pulse, and a
+        // pulse body may read the flux. Emit in passes — const/atom,
+        // types, pulse signatures, flux, then bodies/impls —
+        // preserving source order within each pass.
+        auto pass_of = [](NodeKind k) {
+            switch (k) {
+                case NodeKind::ConstDecl: case NodeKind::AtomDecl: return 0;
+                case NodeKind::ForgeDecl: case NodeKind::NexusDecl:
+                case NodeKind::EnumDecl: case NodeKind::RealmDecl: return 1;
+                case NodeKind::FluxDecl: return 3;
+                default: return 4;
+            }
+        };
+        for (int pass = 0; pass <= 4; pass++)
         for (auto& child : n.children) {
+            if (!child) continue;
+            if (pass == 2) {
+                // Pulse signatures only (bodies in pass 4).
+                if ((child->kind == NodeKind::PulseDecl ||
+                     child->kind == NodeKind::AsyncPulseDecl)) {
+                    bool has_body = false;
+                    for (auto& c : child->children)
+                        if (c && c->kind == NodeKind::Block) { has_body = true; break; }
+                    if (has_body) s << emit_pulse_signature(*child) << ";\n";
+                }
+                continue;
+            }
+            if (pass_of(child->kind) != pass) continue;
             if (!child) continue;
             switch (child->kind) {
                 case NodeKind::ForgeDecl:
@@ -2408,7 +2554,9 @@ private:
                     s << "static " << emit_var_decl(*child, true) << "\n";
                     break;
                 case NodeKind::FluxDecl:
+                    global_scope_ = true;
                     s << "static " << emit_flux_decl(*child) << "\n";
+                    global_scope_ = false;
                     break;
                 case NodeKind::ImplDecl:
                     s << emit_impl(*child) << "\n";
@@ -2425,6 +2573,7 @@ private:
                     break;
             }
         }
+        realm_stack_.pop_back();
         s << "} // namespace " << rname << "\n";
         return s.str();
     }
@@ -2953,12 +3102,12 @@ private:
             // Detected the same way MemberExpr/CallExpr detect
             // variant-construction: checking whether the pattern's
             // prefix (before the first '.') names a known enum.
-            size_t dot = arm->value.find('.');
+            size_t dot = arm->value.rfind('.');
             std::string enum_name = (dot == std::string::npos) ? "" : arm->value.substr(0, dot);
             bool is_enum_pattern = !enum_name.empty() && enum_decls_.count(enum_name) > 0;
             if (is_enum_pattern) {
                 std::string variant_name = arm->value.substr(dot + 1);
-                std::string cpp_enum = cpp_name(enum_name);
+                std::string cpp_enum = cpp_type(enum_name);
                 std::string cpp_variant = cpp_name(variant_name);
                 s << "if (" << tmp << ".xp_tag == " << cpp_enum << "::XpTag::" << cpp_variant << ") {\n";
                 indent_level_++;
@@ -3208,6 +3357,14 @@ private:
                 return ident_cpp(n.value);
             case NodeKind::PathExpr: {
                 if (n.attrs.count("pulse_value")) return emit_pulse_value(n);
+                // Realm::Enum::Variant (fieldless construction).
+                {
+                    size_t cc = n.value.rfind("::");
+                    if (cc != std::string::npos &&
+                        enum_decls_.count(n.value.substr(0, cc)))
+                        return cpp_type(n.value.substr(0, cc)) + "::make_" +
+                               cpp_name(n.value.substr(cc + 2)) + "()";
+                }
                 // Realm::member — sanitize each segment independently
                 // so it matches any C++-reserved-keyword renaming
                 // applied to the realm/namespace declaration itself.
@@ -3351,7 +3508,7 @@ private:
                     auto& idx = n.children[0];
                     std::string rvt = resolve_var_type(*idx->children[0]);
                     if (rvt.compare(0, 4, "Vec<") == 0) {
-                        std::string recv = emit_expr(idx->children[0]);
+                        std::string recv = recv_expr(*idx->children[0]);
                         std::string at = emit_expr(idx->children[1]);
                         std::string rhs = append_rhs_node
                             ? emit_expr_node(*append_rhs_node)
@@ -3379,8 +3536,15 @@ private:
                            ", " + emit_expr(n.children[1]) + ")";
                 }
                 if (append_rhs_node)
-                    return emit_expr(n.children[0]) + " += " +
+                    return recv_expr(*n.children[0]) + " += " +
                            emit_expr_node(*append_rhs_node);
+                // Compound assignment writes the stored value
+                // (Flux<T> has no operator+=); a plain whole
+                // assignment writes the Flux itself so observers
+                // are notified.
+                if (op != "=")
+                    return recv_expr(*n.children[0]) + " " + op + " " +
+                           emit_expr(n.children[1]);
                 return emit_expr(n.children[0]) + " " + op + " " + emit_expr(n.children[1]);
             }
 
@@ -3404,7 +3568,11 @@ private:
                     size_t cc = bare.rfind("::");
                     if (cc != std::string::npos) bare = bare.substr(cc + 2);
                     bool has_method = false;
-                    auto mit = impl_methods_.find(bare);
+                    std::string full_recv = strip_ownership(obj_type);
+                    { size_t lt2 = full_recv.find('<');
+                      if (lt2 != std::string::npos) full_recv = full_recv.substr(0, lt2); }
+                    auto mit = impl_methods_.find(full_recv);
+                    if (mit == impl_methods_.end()) mit = impl_methods_.find(bare);
                     if (mit != impl_methods_.end())
                         for (auto* m : mit->second)
                             if (m && m->value == n.children[0]->value) has_method = true;
@@ -3425,9 +3593,10 @@ private:
                 if (!n.children.empty() && n.children[0] &&
                     n.children[0]->kind == NodeKind::MemberExpr &&
                     !n.children[0]->children.empty() &&
-                    n.children[0]->children[0]->kind == NodeKind::Identifier &&
+                    (n.children[0]->children[0]->kind == NodeKind::Identifier ||
+                     n.children[0]->children[0]->kind == NodeKind::PathExpr) &&
                     enum_decls_.count(n.children[0]->children[0]->value)) {
-                    std::string enum_name = cpp_name(n.children[0]->children[0]->value);
+                    std::string enum_name = cpp_type(n.children[0]->children[0]->value);
                     std::string variant_name = cpp_name(n.children[0]->value);
                     std::ostringstream args;
                     for (size_t i = 1; i < n.children.size(); i++) {
@@ -3435,6 +3604,26 @@ private:
                         args << emit_expr(n.children[i]);
                     }
                     return enum_name + "::make_" + variant_name + "(" + args.str() + ")";
+                }
+                // Realm::Enum::Variant(args...) — path-spelled
+                // construction outside the realm.
+                if (!n.children.empty() && n.children[0] &&
+                    n.children[0]->kind == NodeKind::PathExpr) {
+                    size_t cc = n.children[0]->value.rfind("::");
+                    if (cc != std::string::npos &&
+                        enum_decls_.count(n.children[0]->value.substr(0, cc))) {
+                        std::string enum_name =
+                            cpp_type(n.children[0]->value.substr(0, cc));
+                        std::string variant_name =
+                            cpp_name(n.children[0]->value.substr(cc + 2));
+                        std::ostringstream args;
+                        for (size_t i = 1; i < n.children.size(); i++) {
+                            if (i > 1) args << ", ";
+                            args << emit_expr(n.children[i]);
+                        }
+                        return enum_name + "::make_" + variant_name +
+                               "(" + args.str() + ")";
+                    }
                 }
                 // obj.method(args...) where obj is a tracked local
                 // variable whose declared type is a builtin
@@ -3476,7 +3665,7 @@ private:
                                           : vt.compare(0, 4, "Map<") == 0 ? "Map"
                                           : vt.compare(0, 4, "Set<") == 0 ? "Set" : "";
                         if (!kind.empty()) {
-                            std::string recv = emit_expr(n.children[0]->children[0]);
+                            std::string recv = recv_expr(*n.children[0]->children[0]);
                             std::string method = n.children[0]->value;
                             std::ostringstream cargs;
                             for (size_t i = 1; i < n.children.size(); i++) {
@@ -3621,7 +3810,11 @@ private:
                         if (lt != std::string::npos) bare = bare.substr(0, lt);
                         size_t cc = bare.rfind("::");
                         if (cc != std::string::npos) bare = bare.substr(cc + 2);
-                        auto mit = impl_methods_.find(bare);
+                        std::string full_recv = strip_ownership(obj_type);
+                        { size_t lt2 = full_recv.find('<');
+                          if (lt2 != std::string::npos) full_recv = full_recv.substr(0, lt2); }
+                        auto mit = impl_methods_.find(full_recv);
+                        if (mit == impl_methods_.end()) mit = impl_methods_.find(bare);
                         if (mit != impl_methods_.end())
                             for (auto* m : mit->second)
                                 if (m && m->value == n.children[0]->value)
@@ -3711,7 +3904,7 @@ private:
                 {
                     std::string rvt = resolve_var_type(*n.children[0]);
                     if (rvt.compare(0, 4, "Vec<") == 0) {
-                        std::string recv = emit_expr(n.children[0]);
+                        std::string recv = recv_expr(*n.children[0]);
                         return "[&]{ auto _xp_i = (long long)(" + emit_expr(n.children[1]) +
                                "); if (_xp_i < 0 || _xp_i >= (long long)" + recv + ".size())" +
                                " panic(\"Vec.get: index out of range\");" +
@@ -3735,9 +3928,10 @@ private:
                 // doesn't compile — Status is a type, not a value with
                 // an "Ok" member) since enum support didn't exist on
                 // this backend at all.
-                if (n.children[0]->kind == NodeKind::Identifier &&
+                if ((n.children[0]->kind == NodeKind::Identifier ||
+                     n.children[0]->kind == NodeKind::PathExpr) &&
                     enum_decls_.count(n.children[0]->value)) {
-                    return cpp_name(n.children[0]->value) + "::make_" + cpp_name(n.value) + "()";
+                    return cpp_type(n.children[0]->value) + "::make_" + cpp_name(n.value) + "()";
                 }
                 // Tuple positional access: point.0, point.1 — n.value
                 // is a purely-numeric index (see parse_member's
@@ -3751,8 +3945,8 @@ private:
                     return "std::get<" + n.value + ">(" + emit_expr(n.children[0]) + ")";
                 }
                 if (&n == callee_member_)
-                    return emit_expr(n.children[0]) + "." + cpp_name(n.value);   // a method name
-                return emit_expr(n.children[0]) + "." + field_name(n.value);
+                    return recv_expr(*n.children[0]) + "." + cpp_name(n.value);   // a method name
+                return recv_expr(*n.children[0]) + "." + field_name(n.value);
             }
 
             case NodeKind::PipelineExpr: {
@@ -3899,7 +4093,7 @@ private:
                 // (designated initializers are C++20-only)
                 std::ostringstream s;
                 std::string sname = cpp_type(n.value); // handles Realm::Type per-segment too
-                s << "[&]{ " << sname << " _xp_s_{}; ";
+                s << (global_scope_ ? "[]{ " : "[&]{ ") << sname << " _xp_s_{}; ";
                 for (auto& child : n.children) {
                     if (!child) continue;
                     std::string fname = child->attrs.count("field")
@@ -4492,6 +4686,10 @@ struct EnumRegistry {
 struct GlobalRegistry {
     // name (without '%') -> (IRType, type_name)
     std::unordered_map<std::string, std::pair<IRType, std::string>> types;
+    // Names declared `flux`: storage is Flux<T>, so a value read /
+    // method receiver / field base is `<name>.value`; only a plain
+    // whole assignment writes the Flux itself (observer notify).
+    std::unordered_set<std::string> flux;
 };
 
 struct FunctionRegistry {
@@ -5410,13 +5608,20 @@ private:
     }
 
     // ── Phase 2: instruction -> C++ statement ──────────────────
-    std::string ref(const std::string& v) {
+    std::string ref(const std::string& v, bool flux_value = true) {
         // Render an operand for use inside an expression: strip the
         // '%' SSA marker for registers/globals, pass literals through
-        // unchanged.
+        // unchanged. A flux global's value lives in `.value` (its
+        // storage is Flux<T>); reading/mutating through the Flux
+        // wrapper itself has no push/field/index members. The one
+        // exception is a plain whole assignment, which writes the
+        // Flux so observers are notified (flux_value=false there).
         if (is_percent_ref(v)) {
             std::string name = strip_pct(v);
             if (is_ref_reg(name)) return "(*" + cpp_reg(name) + ")";
+            if (flux_value && globals_.flux.count(name) &&
+                !is_param(name) && !is_capture(name))
+                return cpp_reg(name) + ".value";
             return cpp_reg(name);
         }
         std::string typed;
@@ -5580,7 +5785,13 @@ private:
                                                    ref(ins.operands[0])) << ";\n";
                     return;
                 }
-                s << "    " << assign_text(ref(dst), ref(ins.operands[0])) << ";\n";
+                {
+                    bool plain_whole = !kCompound.count(ins.extra) &&
+                                       ins.extra != "str_append" &&
+                                       ins.extra != "global_init";
+                    s << "    " << assign_text(ref(dst, !plain_whole),
+                                               ref(ins.operands[0])) << ";\n";
+                }
                 return;
             }
 
@@ -6065,7 +6276,17 @@ private:
                 } else if (ins.operands[0] == "0" && fn_.name == "main") {
                     s << "    return 0;\n";
                 } else {
-                    s << "    return " << ref(ins.operands[0]) << ";\n";
+                    // Returning a ref/mut_ref: return the real
+                    // place (h.items), not the GEP scratch register
+                    // that holds a copy — `return r0;` returned a
+                    // reference to a local and segfaulted.
+                    bool ref_ret =
+                        fn_.ret_type_name.compare(0, 4, "ref ") == 0 ||
+                        fn_.ret_type_name.compare(0, 8, "mut_ref ") == 0;
+                    s << "    return "
+                      << (ref_ret ? ref_arg(ins.operands[0], true)
+                                  : ref(ins.operands[0]))
+                      << ";\n";
                 }
                 return;
             }
@@ -6414,6 +6635,7 @@ GlobalRegistry build_global_registry(const IRModule& mod) {
     GlobalRegistry reg;
     for (auto& g : mod.globals) {
         reg.types[g.name] = {g.type, g.type_name};
+        if (g.is_flux) reg.flux.insert(g.name);
     }
     return reg;
 }

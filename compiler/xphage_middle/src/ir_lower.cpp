@@ -149,6 +149,80 @@ public:
     // `Geo::via_unqualified`) can be qualified to that realm's own
     // member when one exists.
     std::unordered_set<std::string> known_fns;
+    // Realm-qualified global names (Geo::LIMIT, Physics::LIMIT):
+    // a bare reference inside a realm pulse resolves to that
+    // realm's own global, exactly like unqualified pulse calls.
+    std::unordered_set<std::string> known_globals;
+    // Declared type of every module-level global (flux/const/atom/
+    // shadow/global), keyed by qualified name and by bare name
+    // (first declaration wins for the bare key). Method dispatch on
+    // a global receiver (`items.push(x)` where items is a flux
+    // Vec) resolves through this; locals/params in var_types win.
+    std::unordered_map<std::string, std::string> global_types;
+    // Flux globals whose initializer is not a pure literal (an
+    // aggregate spawn, a call, ...): lowered into a synthesized
+    // __xp_init_globals() run at main entry, in declaration order,
+    // instead of being squeezed into IRGlobal::init_value (which
+    // only holds a literal's text and produced invalid C++ /
+    // a native hard error for aggregate flux).
+    struct PendingGlobalInit {
+        std::string name;       // qualified global name
+        std::string type;       // declared XPhage type
+        ASTNodePtr  init;
+    };
+    std::vector<PendingGlobalInit> pending_global_inits;
+    // Every declared forge/enum name, bare and realm-qualified.
+    // A type written bare inside its own realm (`spawn Bag`,
+    // `flux bag: Bag`, `pulse get(b: Bag) -> Bag`) names the
+    // realm sibling; lowering must qualify it, or the C++/native
+    // backends look for a top-level `Bag` that does not exist
+    // (the transpiler got away with it via C++ namespaces).
+    std::unordered_set<std::string> known_types;
+    // Qualify bare sibling type names in a type string against a
+    // realm prefix ("Geo" or "Geo::Inner"): Vec<Bag> -> Vec<Geo::Bag>,
+    // ref Bag -> ref Geo::Bag. Already-qualified names and names
+    // that are not realm siblings pass through unchanged.
+    std::string qualify_type(const std::string& t,
+                             const std::string& prefix) const {
+        if (prefix.empty() || t.empty()) return t;
+        std::string out;
+        size_t i = 0;
+        while (i < t.size()) {
+            if (!(std::isalnum((unsigned char)t[i]) || t[i] == '_')) {
+                out += t[i++]; continue;
+            }
+            size_t j = i;
+            while (j < t.size() &&
+                   (std::isalnum((unsigned char)t[j]) || t[j] == '_')) j++;
+            std::string w = t.substr(i, j - i);
+            bool qualified_already =
+                out.size() >= 2 && out.compare(out.size() - 2, 2, "::") == 0;
+            if (!qualified_already && known_types.count(prefix + "::" + w))
+                out += prefix + "::" + w;
+            else
+                out += w;
+            i = j;
+        }
+        return out;
+    }
+    // Qualify against the enclosing function's realm (innermost
+    // outward, so a method Geo::Bag::sum resolves Geo siblings).
+    std::string qualify_type_here(const std::string& t) const {
+        if (!cur_fn) return t;
+        std::string cur = cur_fn->name;
+        for (size_t cc = cur.rfind("::"); cc != std::string::npos;
+             cc = cur.rfind("::", cc - 1)) {
+            std::string q = qualify_type(t, cur.substr(0, cc));
+            if (q != t) return q;
+            if (cc == 0) break;
+        }
+        return t;
+    }
+    static std::string realm_prefix_of(const std::string& qualified) {
+        size_t cc = qualified.rfind("::");
+        return cc == std::string::npos ? std::string()
+                                       : qualified.substr(0, cc);
+    }
     // "Type::method" -> declared return type, so `atom c = obj.method(x)` can
     // track c's type exactly like `atom c = f(x)` does via fn_ret_types.
     std::unordered_map<std::string, std::string> method_ret_types;
@@ -338,14 +412,29 @@ static std::string resolve_expr_type(const ASTNode& n, IRBuilder& b) {
             auto pv = n.attrs.find("pulse_value");
             if (pv != n.attrs.end()) return pv->second;
             auto vit = b.var_types.find(n.value);
-            return vit != b.var_types.end() ? vit->second : std::string();
+            if (vit != b.var_types.end()) return vit->second;
+            // A bare global inside a realm pulse is that realm's
+            // member (Geo::items vs Physics::items may differ).
+            if (b.cur_fn) {
+                std::string cur = b.cur_fn->name;
+                for (size_t cc = cur.rfind("::"); cc != std::string::npos;
+                     cc = cur.rfind("::", cc - 1)) {
+                    auto git = b.global_types.find(cur.substr(0, cc + 2) + n.value);
+                    if (git != b.global_types.end()) return git->second;
+                    if (cc == 0) break;
+                }
+            }
+            auto git = b.global_types.find(n.value);
+            return git != b.global_types.end() ? git->second : std::string();
         }
         case NodeKind::PathExpr: {
             auto pv = n.attrs.find("pulse_value");
-            return pv != n.attrs.end() ? pv->second : std::string();
+            if (pv != n.attrs.end()) return pv->second;
+            auto git = b.global_types.find(n.value);
+            return git != b.global_types.end() ? git->second : std::string();
         }
         case NodeKind::SpawnExpr:
-            return n.value;
+            return b.qualify_type_here(n.value);
         case NodeKind::CastExpr:
             return fntype::strip_qualifiers(n.extra);
         case NodeKind::MemberExpr: {
@@ -646,6 +735,21 @@ static std::string lower_name_ref(const std::string& name, IRBuilder& b) {
     if (bit != b.binding_aliases.end()) return "%" + bit->second;
     auto uit = b.use_aliases.find(name);
     if (uit != b.use_aliases.end()) return "%" + uit->second;
+    // Bare global reference inside a realm pulse/method resolves
+    // to that realm's own const/flux/atom (Geo::LIMIT), not the
+    // first same-named global in another realm. A parameter/local
+    // of the same name shadows it (var_types tracks those).
+    if (name.find("::") == std::string::npos && b.cur_fn &&
+        !b.var_types.count(name)) {
+        std::string cur = b.cur_fn->name;
+        for (size_t cc = cur.rfind("::"); cc != std::string::npos;
+             cc = cur.rfind("::", cc - 1)) {
+            std::string candidate = cur.substr(0, cc + 2) + name;
+            if (b.known_globals.count(candidate))
+                return "%" + candidate;
+            if (cc == 0) break;
+        }
+    }
     return "%" + name;
 }
 
@@ -787,15 +891,25 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             return "%" + valbind;
         }
 
-        case NodeKind::PathExpr:
+        case NodeKind::PathExpr: {
             // Realm::pulse / Type::assoc_fn used as a closure value.
             if (n.attrs.count("pulse_value")) return lower_pulse_value(n, b);
+            // Realm::Enum::Variant fieldless construction.
+            {
+                size_t cc = n.value.rfind("::");
+                if (cc != std::string::npos &&
+                    b.known_enums.count(n.value.substr(0, cc))) {
+                    std::string r = b.new_reg();
+                    b.emit(IROpcode::Spawn, r, {}, n.value, n.span.line);
+                    return r;
+                }
+            }
             // Realm::path (e.g. "Geometry::length_sq", "App::rank")
             // uses the same "%"-prefixed value-reference convention
             // as a plain Identifier; the qualified name itself was
             // already assembled by the parser.
             return "%" + n.value;
-
+        }
         case NodeKind::BinaryOp: {
             if (n.children.size() < 2) return "%<lowering-error>";
             // `a && b` / `a || b` short-circuit: the right operand is lowered
@@ -953,7 +1067,8 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             // "construct with no arguments".
             if (n.children[0]->kind == NodeKind::MemberExpr &&
                 !n.children[0]->children.empty() &&
-                n.children[0]->children[0]->kind == NodeKind::Identifier) {
+                (n.children[0]->children[0]->kind == NodeKind::Identifier ||
+                 n.children[0]->children[0]->kind == NodeKind::PathExpr)) {
                 auto eit = b.known_enums.find(n.children[0]->children[0]->value);
                 if (eit != b.known_enums.end()) {
                     std::vector<std::string> args;
@@ -963,6 +1078,21 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                     std::string r = b.new_reg();
                     b.emit(IROpcode::Spawn, r, args,
                            qualify_enum_name(n.children[0]->children[0]->value, b) + "::" + n.children[0]->value,
+                           n.span.line);
+                    return r;
+                }
+            }
+            // Realm::Enum::Variant(args...) path construction.
+            if (n.children[0]->kind == NodeKind::PathExpr) {
+                size_t cc = n.children[0]->value.rfind("::");
+                if (cc != std::string::npos &&
+                    b.known_enums.count(n.children[0]->value.substr(0, cc))) {
+                    std::vector<std::string> args;
+                    for (size_t i = 1; i < n.children.size(); i++) {
+                        if (n.children[i]) args.push_back(lower_expr(*n.children[i], b));
+                    }
+                    std::string r = b.new_reg();
+                    b.emit(IROpcode::Spawn, r, args, n.children[0]->value,
                            n.span.line);
                     return r;
                 }
@@ -1107,6 +1237,22 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                         obj_reg = b.new_reg();
                         b.emit(IROpcode::GEPAddr, obj_reg, {base_reg}, obj_node->value, n.span.line);
                         obj_is_ptr = true;
+                    } else if (obj_node->kind == NodeKind::CallExpr ||
+                               obj_node->kind == NodeKind::IndexExpr) {
+                        // Receiver is a call/index result: value
+                        // semantics say the method mutates a COPY
+                        // (m.get(k).push(x) must not mutate the
+                        // stored Vec — the C++ backends copy on
+                        // get). Native $coll get hands back an
+                        // aliasing register, so store into a fresh
+                        // slot first: Store clones aggregates,
+                        // giving every backend the same copy (the
+                        // impl-method receiver above does the same).
+                        std::string src_reg = lower_expr(*obj_node, b);
+                        obj_reg = b.new_reg();
+                        b.emit(IROpcode::Alloca, obj_reg, {}, obj_type, n.span.line);
+                        b.emit(IROpcode::Store, "", {src_reg, obj_reg},
+                               "method_receiver_copy", n.span.line);
                     } else {
                         obj_reg = lower_expr(*obj_node, b);
                     }
@@ -1200,7 +1346,8 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             // named "Ok", which is meaningless (Status is a type, not
             // a value) and would never have produced working code —
             // enum support had no representation anywhere before this.
-            if (n.children[0]->kind == NodeKind::Identifier) {
+            if (n.children[0]->kind == NodeKind::Identifier ||
+                n.children[0]->kind == NodeKind::PathExpr) {
                 auto eit = b.known_enums.find(n.children[0]->value);
                 if (eit != b.known_enums.end()) {
                     std::string r = b.new_reg();
@@ -1501,7 +1648,8 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             // name (e.g. "Result", "AppConfig") so the C++ emitter's
             // pre-declaration pass can size/type this register
             // correctly instead of defaulting to int via bare `auto`.
-            b.emit(IROpcode::Alloca, r, {}, "struct:" + n.value, n.span.line);
+            std::string spawn_type = b.qualify_type_here(n.value);
+            b.emit(IROpcode::Alloca, r, {}, "struct:" + spawn_type, n.span.line);
             for (auto& child : n.children) {
                 if (!child) continue;
                 std::string fname = child->attrs.count("field")
@@ -1512,14 +1660,14 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                 b.emit(IROpcode::Store, "", {val, field_reg}, fname, child->span.line);
             }
             // Fields the spawn did not mention take their declared default.
-            auto ord = b.known_struct_field_order.find(n.value);
+            auto ord = b.known_struct_field_order.find(spawn_type);
             if (ord != b.known_struct_field_order.end()) {
                 std::unordered_set<std::string> given;
                 for (auto& child : n.children)
                     if (child && child->attrs.count("field")) given.insert(child->attrs.at("field"));
                 for (auto& fname : ord->second) {
                     if (given.count(fname)) continue;
-                    auto dit = b.known_struct_defaults.find(n.value + "::" + fname);
+                    auto dit = b.known_struct_defaults.find(spawn_type + "::" + fname);
                     if (dit == b.known_struct_defaults.end()) continue;
                     std::string val = lower_expr(*dit->second, b);
                     std::string field_reg = b.new_reg();
@@ -1588,10 +1736,10 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
             // The initializer is lowered BEFORE the new binding is
             // declared, so `shadow n = n + 1` (and a closure
             // capturing an outer `n`) reads the outer n.
-            std::string type = n.extra;
+            std::string type = b.qualify_type_here(n.extra);
             if (type.empty() && !n.children.empty() && n.children[0]) {
                 if (n.children[0]->kind == NodeKind::SpawnExpr)
-                    type = n.children[0]->value;
+                    type = b.qualify_type_here(n.children[0]->value);
                 else
                     type = init_type_of(*n.children[0], b);
             }
@@ -1651,10 +1799,11 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
             std::string val;
             bool has_init = !n.children.empty() && n.children[0];
             if (has_init) val = lower_expr(*n.children[0], b);
+            std::string ftype = b.qualify_type_here(n.extra);
             std::string uniq = b.declare_local(
-                n.value, fntype::strip_qualifiers(n.extra));
+                n.value, fntype::strip_qualifiers(ftype));
             std::string r = "%" + uniq;
-            b.emit(IROpcode::Alloca, r, {}, "flux:" + n.extra, n.span.line);
+            b.emit(IROpcode::Alloca, r, {}, "flux:" + ftype, n.span.line);
             if (has_init)
                 b.emit(IROpcode::Store, "", {val, r}, "flux_init", n.span.line);
             break;
@@ -2042,7 +2191,9 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                     }
                     if (first_emitted) {
                         // No bindings at all: still need the tag test.
-                        b.emit(IROpcode::EnumMatch, cond, {subj, ""}, arm->value, arm->span.line);
+                        b.emit(IROpcode::EnumMatch, cond, {subj, ""},
+                               qualify_enum_name(arm->value.substr(0, dot), b) +
+                                   arm->value.substr(dot), arm->span.line);
                     }
                     b.emit(IROpcode::BrCond, "", {cond, lbl_arm, lbl_next});
                     b.cur_blk = &b.cur_fn->new_block(lbl_arm);
@@ -2379,6 +2530,25 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
     // whole program (walking into realms too, since an enum can be
     // declared inside one) before any expression lowering happens —
     // see IRBuilder::known_enums for why this needs to run first.
+    {
+        std::vector<std::string> tp;
+        std::function<void(const ASTNodePtr&)> collect_types;
+        collect_types = [&](const ASTNodePtr& node) {
+            if (!node) return;
+            if ((node->kind == NodeKind::ForgeDecl ||
+                 node->kind == NodeKind::EnumDecl) && !node->value.empty()) {
+                std::string q;
+                for (auto& r : tp) q += r + "::";
+                builder.known_types.insert(node->value);
+                builder.known_types.insert(q + node->value);
+            }
+            const bool is_realm = node->kind == NodeKind::RealmDecl;
+            if (is_realm) tp.push_back(node->value);
+            for (auto& c : node->children) collect_types(c);
+            if (is_realm) tp.pop_back();
+        };
+        for (auto& top : ast) collect_types(top);
+    }
     std::vector<std::string> enum_realm_path;
     std::function<void(const ASTNodePtr&)> collect_enums;
     collect_enums = [&](const ASTNodePtr& node) {
@@ -2392,6 +2562,23 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                 builder.known_enums[q + node->value] = node;
             }
         }
+        if ((node->kind == NodeKind::ConstDecl || node->kind == NodeKind::AtomDecl ||
+             node->kind == NodeKind::ShadowDecl || node->kind == NodeKind::FluxDecl ||
+             node->kind == NodeKind::GlobalDecl) && !node->value.empty()) {
+            std::string q;
+            for (auto& r : enum_realm_path) q += r + "::";
+            if (!q.empty()) builder.known_globals.insert(q + node->value);
+            std::string gt = node->kind == NodeKind::GlobalDecl
+                                 ? std::string("str")
+                                 : builder.qualify_type(
+                                       node->extra,
+                                       q.empty() ? q : q.substr(0, q.size() - 2));
+            if (!gt.empty()) {
+                builder.global_types[q + node->value] = gt;
+                if (!builder.global_types.count(node->value))
+                    builder.global_types[node->value] = gt;
+            }
+        }
         if ((node->kind == NodeKind::PulseDecl || node->kind == NodeKind::AsyncPulseDecl ||
              node->kind == NodeKind::ExternDecl) &&
             !node->value.empty()) {
@@ -2400,8 +2587,10 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
             for (auto& r : enum_realm_path) q += r + "::";
             if (!q.empty()) builder.known_fns.insert(q + node->value);
             if (!node->extra2.empty()) {
-                builder.fn_ret_types[node->value] = node->extra2;
-                if (!q.empty()) builder.fn_ret_types[q + node->value] = node->extra2;
+                std::string rt = builder.qualify_type(
+                    node->extra2, q.empty() ? q : q.substr(0, q.size() - 2));
+                builder.fn_ret_types[node->value] = rt;
+                if (!q.empty()) builder.fn_ret_types[q + node->value] = rt;
             }
         }
         const bool is_realm = node->kind == NodeKind::RealmDecl;
@@ -2435,7 +2624,10 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     if (method && !method->value.empty()) {
                         builder.known_methods.insert(recv + "::" + method->value);
                         if (!method->extra2.empty())
-                            builder.method_ret_types[recv + "::" + method->value] = method->extra2;
+                            builder.method_ret_types[recv + "::" + method->value] =
+                                builder.qualify_type(
+                                    method->extra2,
+                                    IRBuilder::realm_prefix_of(recv));
                     }
                 }
             }
@@ -2470,7 +2662,10 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                 for (auto& field : node->children) {
                     if (!field || field->kind != NodeKind::FieldDecl || field->value.empty()) continue;
                     if (!field->extra.empty())
-                        builder.known_struct_fields[nm + "::" + field->value] = field->extra;
+                        builder.known_struct_fields[nm + "::" + field->value] =
+                            builder.qualify_type(
+                                field->extra,
+                                IRBuilder::realm_prefix_of(nm));
                     builder.known_struct_field_order[nm].push_back(field->value);
                     if (!field->children.empty() && field->children[0])
                         builder.known_struct_defaults[nm + "::" + field->value] = field->children[0].get();
@@ -2540,8 +2735,10 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     // inside main.
                     IRGlobal g;
                     g.name     = top->value;
-                    g.type     = map_type(top->extra);
-                    g.type_name = preserved_type_name(g.type, top->extra);
+                    std::string qextra = builder.qualify_type(
+                        top->extra, IRBuilder::realm_prefix_of(top->value));
+                    g.type     = map_type(qextra);
+                    g.type_name = preserved_type_name(g.type, qextra);
                     g.is_const = (top->kind == NodeKind::ConstDecl);
                     if (has_init) g.init_value = top->children[0]->value;
                     builder.mod.globals.push_back(g);
@@ -2579,11 +2776,37 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
             case NodeKind::FluxDecl: {
                 IRGlobal g;
                 g.name     = top->value;
-                g.type     = map_type(top->extra);
-                g.type_name = preserved_type_name(g.type, top->extra);
+                std::string qextra = builder.qualify_type(
+                    top->extra, IRBuilder::realm_prefix_of(top->value));
+                g.type     = map_type(qextra);
+                g.type_name = preserved_type_name(g.type, qextra);
                 g.is_flux  = true;
-                if (!top->children.empty() && top->children[0])
-                    g.init_value = top->children[0]->value;
+                if (!top->children.empty() && top->children[0]) {
+                    const ASTNode& init = *top->children[0];
+                    bool pure_literal =
+                        init.kind == NodeKind::IntLit ||
+                        init.kind == NodeKind::FloatLit ||
+                        init.kind == NodeKind::BoolLit ||
+                        init.kind == NodeKind::StringLit ||
+                        init.kind == NodeKind::CharLit ||
+                        init.kind == NodeKind::NullLit ||
+                        (init.kind == NodeKind::UnaryOp &&
+                         !init.children.empty() && init.children[0] &&
+                         (init.children[0]->kind == NodeKind::IntLit ||
+                          init.children[0]->kind == NodeKind::FloatLit));
+                    if (pure_literal) {
+                        // Unary minus: init_value holds the literal
+                        // text only, so fold the sign in here.
+                        g.init_value = init.kind == NodeKind::UnaryOp
+                            ? init.value + init.children[0]->value
+                            : init.value;
+                    } else {
+                        // Aggregate/computed initializer: run it at
+                        // main entry (see pending_global_inits).
+                        builder.pending_global_inits.push_back(
+                            {top->value, qextra, top->children[0]});
+                    }
+                }
                 builder.mod.globals.push_back(g);
                 break;
             }
@@ -2596,14 +2819,16 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     if (!field) continue;
                     IRParam f;
                     f.name = field->value;
-                    f.type = map_type(field->extra);
+                    std::string qf = builder.qualify_type(
+                        field->extra, IRBuilder::realm_prefix_of(top->value));
+                    f.type = map_type(qf);
                     // Preserve the concrete struct name for nested
                     // struct fields (e.g. a field of type Address
                     // inside a Person forge) — IRType::Struct alone
                     // is lossy and left GEP-based member access unable
                     // to infer the right C++ type further down the
                     // chain.
-                    f.type_name = preserved_type_name(f.type, field->extra);
+                    f.type_name = preserved_type_name(f.type, qf);
                     td.fields.push_back(std::move(f));
                 }
                 builder.mod.types.push_back(td);
@@ -2620,6 +2845,9 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     for (auto& payload_type : variant->children) {
                         if (!payload_type) continue;
                         IRParam p;
+                        std::string qp = builder.qualify_type(
+                            payload_type->extra,
+                            IRBuilder::realm_prefix_of(top->value));
                         // Payload slots are positional (no source-
                         // level name — a variant declares only
                         // types, e.g. `Error(str)`), so name them
@@ -2627,8 +2855,8 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                         // naming the C++ emitter uses for variant
                         // payload storage.
                         p.name = "_" + std::to_string(v.payload.size());
-                        p.type = map_type(payload_type->extra);
-                        p.type_name = preserved_type_name(p.type, payload_type->extra);
+                        p.type = map_type(qp);
+                        p.type_name = preserved_type_name(p.type, qp);
                         v.payload.push_back(std::move(p));
                     }
                     ed.variants.push_back(std::move(v));
@@ -2692,12 +2920,20 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     if (!member) continue;
                     if (member->kind == NodeKind::ConstDecl ||
                         member->kind == NodeKind::AtomDecl   ||
-                        member->kind == NodeKind::FluxDecl) {
-                        // Left unqualified deliberately — see note
-                        // above. lower_top's ConstDecl/AtomDecl/
-                        // FluxDecl cases already handle these
-                        // correctly once dispatched directly.
-                        lower_top(member);
+                        member->kind == NodeKind::FluxDecl ||
+                        member->kind == NodeKind::GlobalDecl) {
+                        // Qualified declaration (Geo::LIMIT vs
+                        // Physics::LIMIT are distinct globals; the
+                        // old unqualified lowering emitted two C++
+                        // globals with one name on XIL and silently
+                        // aliased them on native). Bare references
+                        // inside the realm resolve back through
+                        // known_globals in lower_name_ref, and
+                        // qualified references (Geo::LIMIT) name
+                        // the same global directly.
+                        auto qualified = std::make_shared<ASTNode>(*member);
+                        qualified->value = prefix + "::" + member->value;
+                        lower_top(qualified);
                         continue;
                     }
                     if (member->kind == NodeKind::ForgeDecl ||
@@ -2730,7 +2966,8 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                         // e.g. "Geometry::Vector2::method" matching
                         // how the type itself was declared above.
                         auto qualified = std::make_shared<ASTNode>(*member);
-                        qualified->extra = prefix + "::" + member->extra;
+                        if (member->extra.find("::") == std::string::npos)
+                            qualified->extra = prefix + "::" + member->extra;
                         lower_top(qualified);
                         continue;
                     }
@@ -2745,7 +2982,9 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
             case NodeKind::PulseDecl:
             case NodeKind::AsyncPulseDecl: {
                 std::string   fn_name   = top->value.empty() ? "main" : top->value;
-                IRType        ret       = map_type(top->extra2);
+                std::string   fn_prefix = IRBuilder::realm_prefix_of(fn_name);
+                std::string   qret      = builder.qualify_type(top->extra2, fn_prefix);
+                IRType        ret       = map_type(qret);
                 std::vector<IRParam> params;
                 bool has_body = false;
                 for (auto& c : top->children) {
@@ -2753,15 +2992,16 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     if (c->kind == NodeKind::FieldDecl) {
                         IRParam p;
                         p.name = c->value;
-                        p.type = map_type(c->extra);
-                        p.type_name = preserved_type_name(p.type, c->extra);
+                        std::string qp = builder.qualify_type(c->extra, fn_prefix);
+                        p.type = map_type(qp);
+                        p.type_name = preserved_type_name(p.type, qp);
                         params.push_back(std::move(p));
                     } else if (c->kind == NodeKind::Block) {
                         has_body = true;
                     }
                 }
                 bool is_async = (top->kind == NodeKind::AsyncPulseDecl);
-                std::string ret_type_name = preserved_type_name(ret, top->extra2);
+                std::string ret_type_name = preserved_type_name(ret, qret);
                 builder.begin_function(fn_name, ret, params, is_async, ret_type_name);
 
                 if (!has_body) {
@@ -2800,7 +3040,8 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                 builder.self_is_ptr = false;
                 for (auto& c : top->children) {
                     if (!c || c->kind != NodeKind::FieldDecl || c->value.empty() || c->extra.empty()) continue;
-                    std::string pty = c->extra;
+                    std::string pty = builder.qualify_type(
+                        c->extra, IRBuilder::realm_prefix_of(fn_name));
                     for (;;) {   // ownership qualifiers change passing, not the type
                         if (pty.compare(0, 4, "own ") == 0)          pty = pty.substr(4);
                         else if (pty.compare(0, 4, "ref ") == 0)     pty = pty.substr(4);
@@ -2880,8 +3121,10 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                 for (auto& method : top->children) {
                     if (!method) continue;
                     std::string mname = top->extra + "::" + method->value;
-                    IRType      mret  = map_type(method->extra2);
-                    std::string mret_type_name = preserved_type_name(mret, method->extra2);
+                    std::string mprefix = IRBuilder::realm_prefix_of(top->extra);
+                    std::string qmret = builder.qualify_type(method->extra2, mprefix);
+                    IRType      mret  = map_type(qmret);
+                    std::string mret_type_name = preserved_type_name(mret, qmret);
                     std::vector<IRParam> mparams;
                     IRParam self_p; self_p.name = "self"; self_p.type = IRType::Ptr;
                     self_p.type_name = top->extra; // implicit self, receiver's realm/type name
@@ -2902,8 +3145,9 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                         if (p->value == "self") continue;
                         IRParam mp;
                         mp.name = p->value;
-                        mp.type = map_type(p->extra);
-                        mp.type_name = preserved_type_name(mp.type, p->extra);
+                        std::string qp = builder.qualify_type(p->extra, mprefix);
+                        mp.type = map_type(qp);
+                        mp.type_name = preserved_type_name(mp.type, qp);
                         mparams.push_back(std::move(mp));
                     }
                     builder.begin_function(mname, mret, mparams, false, mret_type_name);
@@ -2975,6 +3219,52 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
 
     for (auto& top : ast) {
         lower_top(top);
+    }
+
+    // Flux globals with aggregate/computed initializers: lower
+    // them into __xp_init_globals() in declaration order and call
+    // it first thing in main (explicit or implicit), so every
+    // backend (XIL C++, native) initializes them before user code
+    // runs — the same contract the LLVM backend's pending-init
+    // prologue and the transpiler's deferred global emission give.
+    if (!builder.pending_global_inits.empty()) {
+        auto pending = builder.pending_global_inits;
+        builder.pending_global_inits.clear();
+        builder.begin_function("__xp_init_globals", IRType::Void, {}, false);
+        auto saved_var_types = builder.var_types;
+        for (auto& p : pending) {
+            // Bare references in the initializer resolve against
+            // the global's own realm, as they would in source.
+            std::string saved_name = builder.cur_fn->name;
+            size_t cc = p.name.rfind("::");
+            if (cc != std::string::npos)
+                builder.cur_fn->name = p.name.substr(0, cc) + "::__xp_init_globals";
+            std::string v = lower_expr(*p.init, builder);
+            builder.cur_fn->name = saved_name;
+            builder.emit(IROpcode::Store, "", {v, "%" + p.name},
+                         "global_init");
+        }
+        builder.emit(IROpcode::Ret, "", {"void"});
+        builder.var_types = std::move(saved_var_types);
+        builder.cur_fn = nullptr;
+        builder.cur_blk = nullptr;
+        // Call it at main entry; create the implicit main if the
+        // program has none (declarations only).
+        IRFunction* main_fn = nullptr;
+        for (auto& f : builder.mod.functions)
+            if (f.name == "main" && !f.blocks.empty()) { main_fn = &f; break; }
+        if (!main_fn) {
+            builder.begin_implicit_main();
+            main_fn = builder.cur_fn;
+            builder.cur_fn = nullptr;
+            builder.cur_blk = nullptr;
+        }
+        IRInstr call;
+        call.op = IROpcode::Call;
+        call.dest = "%__xp_init_result";
+        call.extra = "__xp_init_globals";
+        main_fn->blocks[0].instrs.insert(
+            main_fn->blocks[0].instrs.begin(), call);
     }
 
     // Implicit main return 0 (resumed even when a pulse declaration

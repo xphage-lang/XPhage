@@ -1,0 +1,29 @@
+pulse main() {
+    shadow m: Map<str, Vec<str>> = spawn Map<str, Vec<str>> {}
+    shadow v: Vec<str> = spawn Vec<str> {}
+    v.push("a")
+    m.set("k", v)
+    shadow m2: Map<str, Vec<str>> = m
+    m2.get("k").push("b")
+    beam m.get("k").len()
+    beam m2.get("k").len()
+    shadow w: Vec<str> = m2.get("k")
+    w.push("c")
+    beam w.len()
+    beam m2.get("k").len()
+    m.remove("k")
+    beam m.len()
+    m2.clear()
+    beam m2.len()
+    shadow s: Set<str> = spawn Set<str> {}
+    s.add("one")
+    s.add("one")
+    beam s.len()
+    s.remove("one")
+    beam s.len()
+    shadow vv: Vec<Vec<str>> = spawn Vec<Vec<str>> {}
+    vv.push(v)
+    vv[0].push("z")
+    beam vv[0].len()
+    beam v.len()
+}

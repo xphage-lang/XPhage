@@ -171,6 +171,50 @@ public:
     struct OwnedSlot { Value* slot; Type* ty; std::string src; };
     std::vector<OwnedSlot> cur_owned_;
     bool owned_active_ = false;
+    // Statement temporaries: fresh owned values an expression
+    // creates that no owned slot/container/return takes over
+    // (a discarded `v.set(0, a)` result clone, `m.get(k).len()`
+    // receiver clone, a literal argument, `make().field`).
+    // gen_expr records them in the innermost temp scope;
+    // gen_stmt destroys what remains at statement end. Consumers
+    // that take ownership without cloning (binding/field/
+    // container store of a fresh value, return, own argument)
+    // mark the temp transferred. This is the deterministic-free
+    // parity the native backend gets from slot classification:
+    // aggregate temporaries no longer live to process exit.
+    struct TempValue { Value* v; std::string src; bool transferred = false;
+                       const ASTNode* node = nullptr; };
+    std::vector<std::vector<TempValue>> temp_scopes_;
+    void mark_temp_transferred(Value* v) {
+        if (!v) return;
+        for (auto& scope : temp_scopes_)
+            for (auto& t : scope)
+                if (t.v == v) t.transferred = true;
+    }
+    void mark_temp_transferred_node(const ASTNode* node) {
+        if (!node) return;
+        for (auto& scope : temp_scopes_)
+            for (auto& t : scope)
+                if (t.node == node) t.transferred = true;
+    }
+    void push_temp_scope() { temp_scopes_.emplace_back(); }
+    void pop_temp_scope() {
+        if (temp_scopes_.empty()) return;
+        std::vector<TempValue> temps = std::move(temp_scopes_.back());
+        temp_scopes_.pop_back();
+        BasicBlock* bb = B.GetInsertBlock();
+        if (!bb) return;
+        // Destroy before a terminator (return/break) already
+        // emitted by the statement; otherwise at the insert point.
+        IRBuilderBase::InsertPoint saved = B.saveIP();
+        if (Instruction* term = bb->getTerminator())
+            B.SetInsertPoint(term);
+        for (size_t i = temps.size(); i-- > 0;) {
+            if (temps[i].transferred) continue;
+            destroy_value(temps[i].v, temps[i].src);
+        }
+        B.restoreIP(saved);
+    }
     // (global, initialiser expression) for each top-level `flux` when the program has
     // an explicit main; stored at the top of main's body.
     std::vector<std::pair<GlobalVariable*, const ASTNode*>> pending_flux_inits_;
@@ -374,7 +418,10 @@ public:
     // not an addressable forge place.
     Place gen_place(const ASTNode& n) {
         Place p;
-        if (n.kind == NodeKind::Identifier) {
+        if (n.kind == NodeKind::Identifier || n.kind == NodeKind::PathExpr) {
+            // PathExpr: a realm-qualified global place
+            // (Geo::bag.label, Geo::bag.n = ...) names the same
+            // storage an Identifier would inside the realm.
             Value* slot = lookup(n.value);
             if (!slot) return p;
             auto sit = self_forge_.find(n.value);
@@ -496,7 +543,12 @@ public:
             case NodeKind::PathExpr: {
                 std::string pv = attr("pulse_value");
                 if (!pv.empty()) return pv;
-                return "";
+                // Realm::Enum::Variant fieldless construction.
+                size_t cc = e.value.rfind("::");
+                if (cc != std::string::npos &&
+                    enum_types.count(e.value.substr(0, cc)))
+                    return e.value.substr(0, cc);
+                return lookup_src(e.value);
             }
             case NodeKind::LambdaExpr: return attr("fn_type");
             case NodeKind::StringLit:
@@ -505,7 +557,7 @@ public:
             case NodeKind::FloatLit: return attr("ty").empty() ? "float" : attr("ty");
             case NodeKind::IntLit: return attr("ty").empty() ? "int" : attr("ty");
             case NodeKind::CharLit: return "char";
-            case NodeKind::SpawnExpr: return e.value;
+            case NodeKind::SpawnExpr: return resolve_type_name(e.value);
             case NodeKind::CastExpr: return e.extra;
             case NodeKind::PropagateExpr: return propagate_ok_type(e);
             case NodeKind::AwaitExpr:
@@ -525,10 +577,12 @@ public:
             }
             case NodeKind::MemberExpr: {
                 if (e.children.empty() || !e.children[0]) return "";
-                // Enum variant value: Handler.None
-                if (e.children[0]->kind == NodeKind::Identifier &&
-                    enum_types.count(e.children[0]->value) && !lookup(e.children[0]->value))
-                    return e.children[0]->value;
+                // Enum variant value: Handler.None / Geo::Shape.Flat
+                if ((e.children[0]->kind == NodeKind::Identifier ||
+                     e.children[0]->kind == NodeKind::PathExpr) &&
+                    enum_types.count(resolve_type_name(e.children[0]->value)) &&
+                    !lookup(e.children[0]->value))
+                    return resolve_type_name(e.children[0]->value);
                 std::string bsrc = static_src_of(*e.children[0]);
                 if (!e.value.empty() && std::isdigit((unsigned char)e.value[0])) {
                     auto elems = tuple_elem_types(bsrc);
@@ -572,9 +626,18 @@ public:
                 if (e.children.empty() || !e.children[0]) return "";
                 const ASTNode& c = *e.children[0];
                 if (c.kind == NodeKind::MemberExpr && !c.children.empty() && c.children[0] &&
-                    c.children[0]->kind == NodeKind::Identifier &&
-                    enum_types.count(c.children[0]->value) && !lookup(c.children[0]->value))
-                    return c.children[0]->value;
+                    (c.children[0]->kind == NodeKind::Identifier ||
+                     c.children[0]->kind == NodeKind::PathExpr) &&
+                    enum_types.count(resolve_type_name(c.children[0]->value)) &&
+                    !lookup(c.children[0]->value))
+                    return resolve_type_name(c.children[0]->value);
+                // Realm::Enum::Variant(args...) path construction.
+                if (c.kind == NodeKind::PathExpr) {
+                    size_t cc = c.value.rfind("::");
+                    if (cc != std::string::npos &&
+                        enum_types.count(c.value.substr(0, cc)))
+                        return c.value.substr(0, cc);
+                }
                 {
                     std::vector<std::string> ps; std::string r;
                     if (xphage::fntype::split_fn_type(static_src_of(c), ps, r)) return r;
@@ -848,6 +911,57 @@ public:
         return t;
     }
 
+    // Qualify bare realm-sibling type names inside a type string
+    // against an explicit realm prefix: Vec<Bag> in Geo becomes
+    // Vec<Geo::Bag>. Source-type strings (var_src, field types,
+    // return types) must carry the qualified name, or member /
+    // method resolution looks up a top-level Bag that does not
+    // exist. Already-qualified and non-sibling names pass through.
+    std::string qualify_src(const std::string& t,
+                            const std::string& prefix) {
+        if (prefix.empty() || t.empty()) return t;
+        auto known = [&](const std::string& q) {
+            return forge_types.count(q) || enum_types.count(q) ||
+                   enum_decls.count(q) || forge_decls.count(q);
+        };
+        std::string out;
+        size_t i = 0;
+        while (i < t.size()) {
+            if (!(std::isalnum((unsigned char)t[i]) || t[i] == '_')) {
+                out += t[i++]; continue;
+            }
+            size_t j = i;
+            while (j < t.size() &&
+                   (std::isalnum((unsigned char)t[j]) || t[j] == '_')) j++;
+            std::string w = t.substr(i, j - i);
+            bool qualified_already =
+                out.size() >= 2 && out.compare(out.size() - 2, 2, "::") == 0;
+            if (!qualified_already && known(prefix + "::" + w))
+                out += prefix + "::" + w;
+            else
+                out += w;
+            i = j;
+        }
+        return out;
+    }
+    // Qualify against the enclosing function's realm, innermost
+    // outward (a method Geo::Bag::sum resolves Geo siblings).
+    std::string qualify_src_here(const std::string& t) {
+        std::string cur = cur_fn_name_;
+        for (size_t cc = cur.rfind("::"); cc != std::string::npos;
+             cc = cur.rfind("::", cc - 1)) {
+            std::string q = qualify_src(t, cur.substr(0, cc));
+            if (q != t) return q;
+            if (cc == 0) break;
+        }
+        return t;
+    }
+    static std::string realm_prefix_of(const std::string& qualified) {
+        size_t cc = qualified.rfind("::");
+        return cc == std::string::npos ? std::string()
+                                       : qualified.substr(0, cc);
+    }
+
     Type* xp_type(const std::string& t_in) {
         std::string t = xphage::fntype::strip_qualifiers(t_in);
         // Closure: fat pointer {fn, env}.
@@ -923,7 +1037,26 @@ public:
     void push_scope() { scopes.push_back({}); }
     void pop_scope()  { scopes.pop_back(); }
 
-    Value* lookup(const std::string& name) {
+    // Bare global reference inside a realm pulse/method resolves
+    // to that realm's own const/flux/atom (Geo::LIMIT), not the
+    // first same-named global in another realm. An inner-scope
+    // local/parameter of the same name shadows it.
+    std::string resolve_var_name(const std::string& name) {
+        if (name.find("::") != std::string::npos || scopes.empty())
+            return name;
+        for (int i = (int)scopes.size() - 1; i >= 1; i--)
+            if (scopes[i].vars.count(name)) return name;
+        std::string cur = cur_fn_name_;
+        for (size_t cc = cur.rfind("::"); cc != std::string::npos;
+             cc = cur.rfind("::", cc - 1)) {
+            std::string cand = cur.substr(0, cc + 2) + name;
+            if (scopes[0].vars.count(cand)) return cand;
+            if (cc == 0) break;
+        }
+        return name;
+    }
+    Value* lookup(const std::string& name_in) {
+        std::string name = resolve_var_name(name_in);
         for (int i = (int)scopes.size()-1; i >= 0; i--) {
             auto it = scopes[i].vars.find(name);
             if (it != scopes[i].vars.end()) return it->second;
@@ -931,7 +1064,8 @@ public:
         return nullptr;
     }
 
-    Type* lookup_type(const std::string& name) {
+    Type* lookup_type(const std::string& name_in) {
+        std::string name = resolve_var_name(name_in);
         for (int i = (int)scopes.size()-1; i >= 0; i--) {
             auto it = scopes[i].var_types.find(name);
             if (it != scopes[i].var_types.end()) return it->second;
@@ -998,9 +1132,10 @@ public:
         return a;
     }
     void def_var_src(const std::string& n, const std::string& src) {
-        scopes.back().var_src[n] = src;
+        scopes.back().var_src[n] = qualify_src_here(src);
     }
-    std::string lookup_src(const std::string& n) {
+    std::string lookup_src(const std::string& n_in) {
+        std::string n = resolve_var_name(n_in);
         for (int i = (int)scopes.size()-1; i >= 0; i--) {
             // A name defined in an inner scope WITHOUT a recorded source
             // type must not inherit an outer variable's, so stop at the
@@ -1544,6 +1679,8 @@ public:
         auto saved_loops = loop_stack;
         auto saved_owned = cur_owned_;
         bool saved_owned_active = owned_active_;
+        auto saved_temps = temp_scopes_;
+        temp_scopes_.clear();
         cur_owned_.clear(); owned_active_ = true;
         scopes = {saved_scopes.empty() ? Scope() : saved_scopes[0]};
         self_forge_.clear();
@@ -1575,8 +1712,10 @@ public:
                 }
             }
         } else {
+            push_temp_scope();
             if (ret_ty->isVoidTy()) {
                 gen_expr(body);
+                pop_temp_scope();
                 emit_copy_outs();
                 emit_owned_releases();
                 B.CreateRetVoid();
@@ -1584,6 +1723,9 @@ public:
                 Value* v = gen_expr(body);
                 if (!is_fresh_value_expr(body))
                     v = deep_clone_value(coerce_value(v, ret_ty), ret);
+                else
+                    mark_temp_transferred(v);
+                pop_temp_scope();
                 emit_copy_outs();
                 emit_owned_releases();
                 B.CreateRet(coerce_value(v, ret_ty));
@@ -1599,6 +1741,7 @@ public:
         loop_stack = saved_loops;
         cur_owned_ = saved_owned;
         owned_active_ = saved_owned_active;
+        temp_scopes_ = saved_temps;
         B.restoreIP(saved_ip);
         return make_closure_value(fn, env);
     }
@@ -1722,6 +1865,54 @@ public:
 
     // ── Expression codegen ────────────────────────────────────
     Value* gen_expr(const ASTNode& n) {
+        Value* v = gen_expr_inner(n);
+        // Record fresh owned temporaries for statement-end
+        // destruction (see TempValue). Aliasing reads (identifier,
+        // field, index of a place) are not tracked: they borrow.
+        // IndexExpr is tracked: Vec indexing deep-clones the
+        // element (load_element), so the result is fresh owned.
+        if (v && !temp_scopes_.empty() && owned_active_) {
+            bool track = false;
+            switch (n.kind) {
+                case NodeKind::StringLit:
+                case NodeKind::FStringLit:
+                case NodeKind::SpawnExpr:
+                case NodeKind::TupleExpr:
+                case NodeKind::IndexExpr:
+                    track = true;
+                    break;
+                case NodeKind::BinaryOp:
+                    track = n.value == "+" &&
+                            (static_src_of(n) == "str" ||
+                             v->getType() == xpstr_ptr_ty());
+                    break;
+                case NodeKind::MemberExpr:
+                case NodeKind::PathExpr:
+                    track = is_fresh_value_expr(n);
+                    break;
+                case NodeKind::CallExpr:
+                    // User/method/snapshot results are fresh owned;
+                    // runtime-intrinsic and extern str results are
+                    // fresh allocations whose binding clone is a
+                    // copy, so the original is a temp either way.
+                    track = true;
+                    break;
+                default:
+                    break;
+            }
+            if (track) {
+                std::string src = static_src_of(n);
+                if (src.empty() && (n.kind == NodeKind::StringLit ||
+                                    n.kind == NodeKind::FStringLit ||
+                                    n.kind == NodeKind::BinaryOp))
+                    src = "str";
+                if (!src.empty() && type_needs_destroy(src))
+                    temp_scopes_.back().push_back({v, src, false, &n});
+            }
+        }
+        return v;
+    }
+    Value* gen_expr_inner(const ASTNode& n) {
         switch (n.kind) {
             case NodeKind::CharLit:
                 return B.getInt32(std::stoul(n.value));
@@ -1770,6 +1961,19 @@ public:
 
             case NodeKind::PathExpr: {
                 if (n.attrs.count("pulse_value")) return gen_pulse_value(n);
+                // Realm::Enum::Variant fieldless construction.
+                {
+                    size_t cc = n.value.rfind("::");
+                    if (cc != std::string::npos) {
+                        if (Value* ev = gen_enum_construct(
+                                n.value.substr(0, cc),
+                                n.value.substr(cc + 2), {}))
+                            return ev;
+                    }
+                }
+                // Qualified global value (Geo::LIMIT).
+                if (Value* ptr = lookup(n.value))
+                    return B.CreateLoad(lookup_type(n.value), ptr, n.value);
                 throw std::runtime_error("path `" + n.value +
                     "` used as a value is not supported by the LLVM backend");
             }
@@ -1785,6 +1989,8 @@ public:
                     v = coerce_value(v, t);
                     if (!is_fresh_value_expr(*c))
                         v = deep_clone_value(v, static_src_of(*c));
+                    else
+                        mark_temp_transferred_node(c.get());
                     ets.push_back(t); vals.push_back(coerce_value(v, t));
                 }
                 Value* out = Constant::getNullValue(StructType::get(ctx, ets));
@@ -2195,6 +2401,8 @@ public:
                 } else if (!is_fresh_value_expr(*n.children[1])) {
                     if (lhs_src.empty() && t == xpstr_ptr_ty()) lhs_src = "str";
                     val = deep_clone_value(coerce_value(val, t), lhs_src);
+                } else {
+                    mark_temp_transferred_node(n.children[1].get());
                 }
                 if (op != "=" && t == xpstr_ptr_ty())
                     val = deep_clone_value(coerce_value(val, t), "str");
@@ -2217,11 +2425,23 @@ public:
                 // enum; anything else falls through to normal call handling.
                 if (n.children[0] && n.children[0]->kind == NodeKind::MemberExpr &&
                     !n.children[0]->children.empty() && n.children[0]->children[0] &&
-                    n.children[0]->children[0]->kind == NodeKind::Identifier) {
+                    (n.children[0]->children[0]->kind == NodeKind::Identifier ||
+                     n.children[0]->children[0]->kind == NodeKind::PathExpr)) {
                     std::vector<ASTNodePtr> cargs(n.children.begin() + 1, n.children.end());
                     if (Value* ev = gen_enum_construct(n.children[0]->children[0]->value,
                                                        n.children[0]->value, cargs)) {
                         return ev;
+                    }
+                }
+                // Realm::Enum::Variant(args...) path construction.
+                if (n.children[0] && n.children[0]->kind == NodeKind::PathExpr) {
+                    size_t cc = n.children[0]->value.rfind("::");
+                    if (cc != std::string::npos) {
+                        std::vector<ASTNodePtr> cargs(n.children.begin() + 1, n.children.end());
+                        if (Value* ev = gen_enum_construct(
+                                n.children[0]->value.substr(0, cc),
+                                n.children[0]->value.substr(cc + 2), cargs))
+                            return ev;
                     }
                 }
                 // Method call on a Vec<T> receiver: `xs.push(x)`, `xs.get(i)`,
@@ -2408,8 +2628,20 @@ public:
                         auto key_slot_raw = [&](size_t i) {
                             return store_element_raw(gen_expr(*n.children[i]), kt);
                         };
-                        auto free_raw_key = [&](Value* ks) {
-                            if (is_composite_src(kt))
+                        auto free_raw_key = [&](Value* ks, size_t i = 1) {
+                            // A fresh lookup key (literal, call
+                            // result, spawn) is a temporary this
+                            // expression owns: destroy it. A
+                            // borrowed key only frees its
+                            // composite lookup box.
+                            if (i < n.children.size() && n.children[i] &&
+                                is_fresh_value_expr(*n.children[i])) {
+                                // Destroyed here; the statement
+                                // temp tracker must not repeat it.
+                                mark_temp_transferred_node(n.children[i].get());
+                                destroy_element_slot(ks, kt);
+                            }
+                            else if (is_composite_src(kt))
                                 B.CreateCall(xprt("free", B.getVoidTy(), {opaque_ptr()}),
                                              {B.CreateIntToPtr(ks, opaque_ptr())});
                         };
@@ -2494,6 +2726,16 @@ public:
                         }
                         if (method == "remove") {
                             Value* ks = key_slot_raw(1);
+                            // Record the stored key slot before the
+                            // remove drops it, destroy it after.
+                            Value* keys_snap = nullptr;
+                            std::pair<Value*, Value*> stored_key{
+                                B.getInt1(false), B.getInt64(0)};
+                            if (type_needs_destroy(kt)) {
+                                keys_snap = B.CreateCall(
+                                    xprt("xprt_hmap_keys", opaque_ptr(), {opaque_ptr()}), {hptr});
+                                stored_key = find_stored_slot(keys_snap, ks, kt);
+                            }
                             Value* had = B.CreateCall(
                                 xprt("xprt_hmap_has", B.getInt32Ty(),
                                      {opaque_ptr(), B.getInt64Ty()}), {hptr, ks});
@@ -2513,6 +2755,9 @@ public:
                             Value* r = B.CreateCall(
                                 xprt("xprt_hmap_remove", B.getInt32Ty(),
                                      {opaque_ptr(), B.getInt64Ty()}), {hptr, ks});
+                            destroy_found_slot(stored_key, kt);
+                            if (keys_snap)
+                                B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {keys_snap});
                             free_raw_key(ks);
                             return B.CreateZExt(r, B.getInt64Ty());
                         }
@@ -2521,6 +2766,19 @@ public:
                                 xprt("xprt_hmap_len", B.getInt64Ty(), {opaque_ptr()}), {hptr});
                         }
                         if (method == "clear") {
+                            if (type_needs_destroy(kt)) {
+                                Value* keys = B.CreateCall(
+                                    xprt("xprt_hmap_keys", opaque_ptr(), {opaque_ptr()}), {hptr});
+                                Value* klen = B.CreateCall(
+                                    xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {keys});
+                                emit_index_loop(klen, [&](Value* i) {
+                                    Value* raw = B.CreateCall(
+                                        xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                                        {keys, i});
+                                    destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), kt);
+                                });
+                                B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {keys});
+                            }
                             if (type_needs_destroy(vt)) {
                                 Value* vals = B.CreateCall(
                                     xprt("xprt_hmap_values", opaque_ptr(), {opaque_ptr()}), {hptr});
@@ -2569,8 +2827,13 @@ public:
                         auto elem_slot_raw = [&](size_t i) {
                             return store_element_raw(gen_expr(*n.children[i]), se);
                         };
-                        auto free_raw_elem = [&](Value* ks) {
-                            if (is_composite_src(se))
+                        auto free_raw_elem = [&](Value* ks, size_t i = 1) {
+                            if (i < n.children.size() && n.children[i] &&
+                                is_fresh_value_expr(*n.children[i])) {
+                                mark_temp_transferred_node(n.children[i].get());
+                                destroy_element_slot(ks, se);
+                            }
+                            else if (is_composite_src(se))
                                 B.CreateCall(xprt("free", B.getVoidTy(), {opaque_ptr()}),
                                              {B.CreateIntToPtr(ks, opaque_ptr())});
                         };
@@ -2602,15 +2865,23 @@ public:
                             return B.CreateICmpNE(r, B.getInt32(0));
                         }
                         if (method == "remove") {
-                            // The stored element slot cannot be
-                            // retrieved through the runtime API, so a
-                            // removed str/composite element leaks
-                            // (documented limitation); the lookup
-                            // clone itself is borrowed and freed.
                             Value* es = elem_slot_raw(1);
+                            // Record the stored element slot before
+                            // the remove drops it, destroy after.
+                            Value* elems_snap = nullptr;
+                            std::pair<Value*, Value*> stored_elem{
+                                B.getInt1(false), B.getInt64(0)};
+                            if (type_needs_destroy(se)) {
+                                elems_snap = B.CreateCall(
+                                    xprt("xprt_hset_to_vec", opaque_ptr(), {opaque_ptr()}), {hptr});
+                                stored_elem = find_stored_slot(elems_snap, es, se);
+                            }
                             Value* r = B.CreateCall(
                                 xprt("xprt_hset_remove", B.getInt32Ty(),
                                      {opaque_ptr(), B.getInt64Ty()}), {hptr, es});
+                            destroy_found_slot(stored_elem, se);
+                            if (elems_snap)
+                                B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {elems_snap});
                             free_raw_elem(es);
                             return B.CreateZExt(r, B.getInt64Ty());
                         }
@@ -2983,8 +3254,11 @@ public:
                 // used as a value. Only when the object is an Identifier
                 // naming a registered enum AND no variable of that name
                 // shadows it.
-                if (n.children[0] && n.children[0]->kind == NodeKind::Identifier &&
-                    enum_types.count(n.children[0]->value) && !lookup(n.children[0]->value)) {
+                if (n.children[0] &&
+                    (n.children[0]->kind == NodeKind::Identifier ||
+                     n.children[0]->kind == NodeKind::PathExpr) &&
+                    enum_types.count(resolve_type_name(n.children[0]->value)) &&
+                    !lookup(n.children[0]->value)) {
                     if (Value* ev = gen_enum_construct(n.children[0]->value, n.value, {})) return ev;
                 }
                 // A field of a forge place — `r.val`, `self.n`, `h.c.n`,
@@ -3109,17 +3383,19 @@ public:
                             "' is not supported (elements are int-family, bool, char, or str)");
                     return spawn_set_handle(se);
                 }
-                // spawn TypeName { field: val, ... }
-                if (!forge_types.count(n.value))
+                // spawn TypeName { field: val, ... } — a bare type
+                // inside its realm names the realm sibling.
+                std::string spawn_name = resolve_type_name(n.value);
+                if (!forge_types.count(spawn_name))
                     throw std::runtime_error("spawn of unknown forge '" + n.value +
                                              "' in the LLVM backend");
-                StructType* st = forge_types.at(n.value);
-                Value* alloca  = entry_alloca(st, n.value + "_spawn");
+                StructType* st = forge_types.at(spawn_name);
+                Value* alloca  = entry_alloca(st, spawn_name + "_spawn");
                 // Zero first: omitted fields without defaults are the
                 // type's default (an empty closure for a closure field,
                 // which the empty-closure guard then panics on).
                 B.CreateStore(Constant::getNullValue(st), alloca);
-                auto& fields   = forge_fields.at(n.value);
+                auto& fields   = forge_fields.at(spawn_name);
                 for (auto& child : n.children) {
                     if (!child) continue;
                     std::string fname = child->attrs.count("field")
@@ -3148,10 +3424,12 @@ public:
                             Type* ft = st->getElementType(i);
                             val = coerce_value(val, ft);
                             {
-                                auto tit = forge_field_types.find(n.value);
+                                auto tit = forge_field_types.find(spawn_name);
                                 if (tit != forge_field_types.end() && i < tit->second.size() &&
                                     !is_fresh_value_expr(*child))
                                     val = deep_clone_value(val, tit->second[i]);
+                                else
+                                    mark_temp_transferred_node(child.get());
                             }
                             B.CreateStore(coerce_value(val, ft), gep);
                         }
@@ -3162,7 +3440,7 @@ public:
                     std::unordered_set<std::string> given;
                     for (auto& child : n.children)
                         if (child && child->attrs.count("field")) given.insert(child->attrs.at("field"));
-                    auto dit = forge_defaults.find(n.value);
+                    auto dit = forge_defaults.find(spawn_name);
                     if (dit != forge_defaults.end()) {
                         for (size_t i = 0; i < fields.size(); i++) {
                             if (given.count(fields[i])) continue;
@@ -3170,10 +3448,12 @@ public:
                             if (fd == dit->second.end()) continue;
                             Value* val = coerce_value(gen_expr(*fd->second), st->getElementType(i));
                             {
-                                auto tit = forge_field_types.find(n.value);
+                                auto tit = forge_field_types.find(spawn_name);
                                 if (tit != forge_field_types.end() && i < tit->second.size() &&
                                     !is_fresh_value_expr(*fd->second))
                                     val = deep_clone_value(val, tit->second[i]);
+                                else
+                                    mark_temp_transferred_node(fd->second);
                             }
                             B.CreateStore(coerce_value(val, st->getElementType(i)),
                                           B.CreateStructGEP(st, alloca, (unsigned)i));
@@ -3707,7 +3987,9 @@ public:
     // hole this closes by construction.
     Value* store_element(Value* v, const std::string& src, bool fresh = false) {
         // A fresh call/spawn/tuple value already carries its owned
-        // reference; cloning it would orphan the original.
+        // reference; cloning it would orphan the original. The
+        // container takes ownership of the fresh value.
+        if (fresh) mark_temp_transferred(v);
         return store_element_raw(fresh ? v : deep_clone_value(v, src), src);
     }
     // Inverse of store_element: the slot a container holds -> the
@@ -3829,28 +4111,36 @@ public:
             return c;
         }
         if (auto kv = map_kv_type(bt); !kv.first.empty()) {
-            Value* c = B.CreateCall(xprt("xprt_hmap_clone", opaque_ptr(), {opaque_ptr()}),
+            if (!type_needs_deep_clone(kv.first) &&
+                !type_needs_deep_clone(kv.second))
+                return B.CreateCall(xprt("xprt_hmap_clone", opaque_ptr(), {opaque_ptr()}),
                                     {v}, "map_dclone");
-            if (type_needs_deep_clone(kv.second)) {
-                Value* keys = B.CreateCall(xprt("xprt_hmap_keys", opaque_ptr(), {opaque_ptr()}), {c});
-                Value* len = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {keys});
-                const std::string vt = kv.second;
-                emit_index_loop(len, [&](Value* i) {
-                    Value* kraw = B.CreateCall(
-                        xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {keys, i});
-                    Value* ks = B.CreatePtrToInt(kraw, B.getInt64Ty());
-                    Value* vs = B.CreateCall(
-                        xprt("xprt_hmap_get", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {c, ks});
-                    Value* dv = deep_clone_value(load_element_raw(vs, vt), vt);
-                    B.CreateCall(xprt("xprt_hmap_set", B.getVoidTy(),
-                                      {opaque_ptr(), B.getInt64Ty(), B.getInt64Ty()}),
-                                 {c, ks, store_element_raw(dv, vt)});
-                });
-                // The keys snapshot is a temporary Vec of borrowed
-                // key slots: free its handle/array, never the keys.
-                B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {keys});
-            }
-            return c;
+            // Rebuild into a fresh map with deep-cloned keys AND
+            // values. xprt_hmap_clone shallow-copies key slots, so
+            // a cloned map shared its keys with the source: neither
+            // could destroy them (the Map key leak), and destroying
+            // both would double-free. A rebuilt map uniquely owns
+            // every key and value, exactly like the Set rebuild.
+            Value* nm = spawn_map_handle(kv);
+            Value* keys = B.CreateCall(xprt("xprt_hmap_keys", opaque_ptr(), {opaque_ptr()}), {v});
+            Value* len = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {keys});
+            const std::string kt = kv.first;
+            const std::string vt = kv.second;
+            emit_index_loop(len, [&](Value* i) {
+                Value* kraw = B.CreateCall(
+                    xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {keys, i});
+                Value* ks = B.CreatePtrToInt(kraw, B.getInt64Ty());
+                Value* vs = B.CreateCall(
+                    xprt("xprt_hmap_get", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {v, ks});
+                Value* dk = deep_clone_value(load_element_raw(ks, kt), kt);
+                Value* dv = deep_clone_value(load_element_raw(vs, vt), vt);
+                B.CreateCall(xprt("xprt_hmap_set", B.getVoidTy(),
+                                  {opaque_ptr(), B.getInt64Ty(), B.getInt64Ty()}),
+                             {nm, store_element_raw(dk, kt),
+                              store_element_raw(dv, vt)});
+            });
+            B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {keys});
+            return nm;
         }
         if (std::string se = set_elem_type(bt); !se.empty()) {
             if (!type_needs_deep_clone(se))
@@ -3960,6 +4250,69 @@ public:
             B.CreateCall(xprt("free", B.getVoidTy(), {opaque_ptr()}),
                          {B.CreateIntToPtr(slot, opaque_ptr())});
     }
+    // Find the stored slot in a keys/elements snapshot equal to a
+    // lookup slot. Map/Set remove must destroy the STORED key/
+    // element (uniquely owned by the container), which the
+    // runtime remove API does not hand back; the snapshot borrows
+    // the slots, so recording the matching slot word and
+    // destroying it after the remove is the ownership transfer.
+    // Returns {found, slot}.
+    std::pair<Value*, Value*> find_stored_slot(Value* snap, Value* lookup_slot,
+                                               const std::string& src) {
+        std::string bt = base_type_name(src);
+        Value* found_slot = entry_alloca(B.getInt64Ty(), "stored_slot");
+        Value* found_flag = entry_alloca(B.getInt1Ty(), "stored_found");
+        B.CreateStore(B.getInt64(0), found_slot);
+        B.CreateStore(B.getInt1(false), found_flag);
+        Value* len = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {snap});
+        emit_index_loop(len, [&](Value* i) {
+            Value* raw = B.CreateCall(
+                xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {snap, i});
+            Value* slot = B.CreatePtrToInt(raw, B.getInt64Ty());
+            Value* eq;
+            if (bt == "str" || bt == "string") {
+                Value* rc = B.CreateCall(
+                    xprt("xprt_str_cmp", B.getInt32Ty(), {xpstr_ptr_ty(), xpstr_ptr_ty()}),
+                    {B.CreateIntToPtr(slot, xpstr_ptr_ty()),
+                     B.CreateIntToPtr(lookup_slot, xpstr_ptr_ty())});
+                eq = B.CreateICmpEQ(rc, B.getInt32(0));
+            } else if (is_composite_src(bt)) {
+                Value* rc = B.CreateCall(
+                    xprt("xprt_key_cmp", B.getInt32Ty(),
+                         {opaque_ptr(), opaque_ptr(), opaque_ptr()}),
+                    {B.CreateIntToPtr(slot, opaque_ptr()),
+                     B.CreateIntToPtr(lookup_slot, opaque_ptr()),
+                     make_cstr(key_descriptor(bt))});
+                eq = B.CreateICmpEQ(rc, B.getInt32(0));
+            } else {
+                eq = B.CreateICmpEQ(slot, lookup_slot);
+            }
+            Function* curf = B.GetInsertBlock()->getParent();
+            BasicBlock* hit_bb = BasicBlock::Create(ctx, "stored_hit", curf);
+            BasicBlock* next_bb = BasicBlock::Create(ctx, "stored_next", curf);
+            B.CreateCondBr(eq, hit_bb, next_bb);
+            B.SetInsertPoint(hit_bb);
+            B.CreateStore(slot, found_slot);
+            B.CreateStore(B.getInt1(true), found_flag);
+            B.CreateBr(next_bb);
+            B.SetInsertPoint(next_bb);
+        });
+        return {B.CreateLoad(B.getInt1Ty(), found_flag),
+                B.CreateLoad(B.getInt64Ty(), found_slot)};
+    }
+    // Destroy a recorded stored slot if it was found.
+    void destroy_found_slot(std::pair<Value*, Value*> found,
+                            const std::string& src) {
+        if (!type_needs_destroy(src)) return;
+        Function* curf = B.GetInsertBlock()->getParent();
+        BasicBlock* del_bb = BasicBlock::Create(ctx, "stored_destroy", curf);
+        BasicBlock* done_bb = BasicBlock::Create(ctx, "stored_done", curf);
+        B.CreateCondBr(found.first, del_bb, done_bb);
+        B.SetInsertPoint(del_bb);
+        destroy_element_slot(found.second, src);
+        B.CreateBr(done_bb);
+        B.SetInsertPoint(done_bb);
+    }
     Function* destroy_fn_for(const std::string& src) {
         std::string bt = base_type_name(src);
         auto it = destroy_fns_.find(bt);
@@ -4033,11 +4386,22 @@ public:
         }
         if (auto kv = map_kv_type(bt); !kv.first.empty()) {
             guard_null([&] {
+                // Keys and values are uniquely owned (clone
+                // rebuilds deep-cloning both), so destroy both.
+                // Snapshots borrow the slots; the map is dying, so
+                // destroying through them is the ownership transfer.
+                if (type_needs_destroy(kv.first)) {
+                    Value* keys = B.CreateCall(xprt("xprt_hmap_keys", opaque_ptr(), {opaque_ptr()}), {v});
+                    Value* len = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {keys});
+                    const std::string kt = kv.first;
+                    emit_index_loop(len, [&](Value* i) {
+                        Value* raw = B.CreateCall(
+                            xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {keys, i});
+                        destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), kt);
+                    });
+                    B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {keys});
+                }
                 if (type_needs_destroy(kv.second)) {
-                    // Values snapshot: borrowed slots, destroyed
-                    // here because the map itself is dying. Keys
-                    // are shared with clones (shallow key slots)
-                    // and are deliberately not destroyed.
                     Value* vals = B.CreateCall(xprt("xprt_hmap_values", opaque_ptr(), {opaque_ptr()}), {v});
                     Value* len = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {vals});
                     const std::string vt = kv.second;
@@ -4355,6 +4719,10 @@ public:
     // caller's slot after the call so this frame does not also
     // destroy the value the callee now owns.
     void transfer_own_arg(const ASTNode* arg_node, const std::string& param_src) {
+        // A fresh temporary moved into `own` is owned by the
+        // callee now; the caller's statement must not destroy it.
+        if (param_src.compare(0, 4, "own ") == 0)
+            mark_temp_transferred_node(arg_node);
         if (!arg_node || arg_node->kind != NodeKind::Identifier) return;
         if (param_src.compare(0, 4, "own ") != 0) return;
         Value* slot = lookup(arg_node->value);
@@ -4379,13 +4747,38 @@ public:
     bool is_fresh_value_expr(const ASTNode& e) {
         // Call results already carry one owned reference (return
         // sites clone/retain), spawn/tuple fields are cloned at
-        // construction. A lambda env / string literal starts at
-        // refcount 0, so landing it in an owned slot must retain
-        // via deep_clone_value instead. Runtime intrinsics
-        // (xp_str_slice and friends, extern "C" str returns) also
-        // hand back a refcount-0 XpStr, unlike a user pulse.
-        if (e.kind == NodeKind::SpawnExpr || e.kind == NodeKind::TupleExpr)
+        // construction. A string literal / f-string / concat is a
+        // fresh XpStr allocation this expression uniquely owns:
+        // str clone is a DEEP COPY (xprt_str_clone), so cloning a
+        // literal into an owned slot leaked the original. A lambda
+        // env starts at refcount 0 and is retained by clone, so it
+        // is not fresh. Runtime intrinsics (xp_str_slice and
+        // friends, extern "C" str returns) hand back a refcount-0
+        // XpStr whose clone is likewise a copy — not fresh here
+        // because their other callers expect the clone.
+        if (e.kind == NodeKind::SpawnExpr || e.kind == NodeKind::TupleExpr ||
+            e.kind == NodeKind::StringLit || e.kind == NodeKind::FStringLit)
             return true;
+        if (e.kind == NodeKind::BinaryOp && e.value == "+" &&
+            static_src_of(e) == "str")
+            return true;
+        // Enum construction (Enum.Variant / Realm::Enum::Variant):
+        // payload fields were cloned at construction, the value
+        // itself is fresh.
+        if (e.kind == NodeKind::MemberExpr && !e.children.empty() &&
+            e.children[0] &&
+            (e.children[0]->kind == NodeKind::Identifier ||
+             e.children[0]->kind == NodeKind::PathExpr) &&
+            enum_types.count(resolve_type_name(e.children[0]->value)) &&
+            !lookup(e.children[0]->value))
+            return true;
+        if (e.kind == NodeKind::PathExpr) {
+            size_t cc = e.value.rfind("::");
+            if (cc != std::string::npos &&
+                enum_types.count(e.value.substr(0, cc)))
+                return true;
+            return false;
+        }
         if (e.kind != NodeKind::CallExpr) return false;
         if (!e.children.empty() && e.children[0] &&
             e.children[0]->kind == NodeKind::Identifier) {
@@ -4649,6 +5042,8 @@ public:
             Value* av = gen_expr(*args[i]);
             if (!is_fresh_value_expr(*args[i]))
                 av = deep_clone_value(av, v->field_types[i]);
+            else
+                mark_temp_transferred_node(args[i].get());
             vals.push_back(av);
         }
 
@@ -4685,7 +5080,9 @@ public:
         if (is_and) B.CreateCondBr(L, rhs_bb, end_bb);
         else        B.CreateCondBr(L, end_bb, rhs_bb);
         B.SetInsertPoint(rhs_bb);
+        push_temp_scope();
         Value* R = to_i1(gen_expr(*n.children[1]));
+        pop_temp_scope();
         // The right operand can itself create blocks (a nested `&&`, or a
         // `?`), so the phi's incoming edge is the block we END in.
         BasicBlock* rhs_end = B.GetInsertBlock();
@@ -4846,6 +5243,11 @@ public:
 
     // ── Statement codegen ─────────────────────────────────────
     void gen_stmt(const ASTNode& n, Function* fn) {
+        push_temp_scope();
+        gen_stmt_inner(n, fn);
+        pop_temp_scope();
+    }
+    void gen_stmt_inner(const ASTNode& n, Function* fn) {
         if (!B.GetInsertBlock()) return;
         if (xp_has_terminator(B.GetInsertBlock())) {
             // After a return, skip (dead code)
@@ -5090,6 +5492,8 @@ public:
                         init = coerce_value(init, ty);
                         bool fresh = !n.children.empty() && n.children[0] &&
                                      is_fresh_value_expr(*n.children[0]);
+                        if (!aliasing && fresh)
+                            mark_temp_transferred_node(n.children[0].get());
                         if (!aliasing && !fresh) init = deep_clone_value(init, bt);
                         if (!aliasing) release_owned_slot(alloca);
                         B.CreateStore(coerce_value(init, ty), alloca);
@@ -5284,6 +5688,8 @@ public:
                     {
                         auto rit = fn_ret_src_.find(fn->getName().str());
                         bool fresh = is_fresh_value_expr(*n.children[0]);
+                        if (fresh)
+                            mark_temp_transferred_node(n.children[0].get());
                         // Returning an owned local directly transfers
                         // it: null the slot so frame-exit releases
                         // destroy everything except the result.
@@ -5491,10 +5897,13 @@ public:
         if (!elif_blocks.empty())    first_next = elif_blocks[0];
         else if (else_block)         first_next = else_block;
 
-        // Emit if
+        // Emit if (condition temporaries die with the condition:
+        // they do not dominate the merge block)
+        push_temp_scope();
         Value* cond = gen_expr(*n.children[0]);
         if (!cond->getType()->isIntegerTy(1))
             cond = B.CreateICmpNE(cond, B.getInt64(0));
+        pop_temp_scope();
         BasicBlock* then = BasicBlock::Create(ctx,"then",fn);
         B.CreateCondBr(cond, then, first_next);
         B.SetInsertPoint(then);
@@ -5511,9 +5920,11 @@ public:
                 BasicBlock* nxt = (ei+1 < elif_blocks.size())
                                    ? elif_blocks[ei+1] : else_or_merge;
                 B.SetInsertPoint(cur_elif);
+                push_temp_scope();
                 Value* ec = gen_expr(*n.children[i]->children[0]);
                 if (!ec->getType()->isIntegerTy(1))
                     ec = B.CreateICmpNE(ec, B.getInt64(0));
+                pop_temp_scope();
                 BasicBlock* ethen = BasicBlock::Create(ctx,"elif_then",fn);
                 B.CreateCondBr(ec, ethen, nxt);
                 B.SetInsertPoint(ethen);
@@ -5538,9 +5949,11 @@ public:
         loop_stack.push_back({cond_bb, end_bb});
         B.CreateBr(cond_bb);
         B.SetInsertPoint(cond_bb);
+        push_temp_scope();
         Value* c = gen_expr(*n.children[0]);
         if (!c->getType()->isIntegerTy(1))
             c = B.CreateICmpNE(c, B.getInt64(0));
+        pop_temp_scope();
         B.CreateCondBr(c, body_bb, end_bb);
         B.SetInsertPoint(body_bb);
         gen_block(*n.children[1], fn);
@@ -5666,6 +6079,16 @@ public:
                 st_ty = subj->getType();
                 slot_ptr = entry_alloca(st_ty, "probe_subj");
                 B.CreateStore(subj, slot_ptr);
+            } else if (subj->getType()->isPointerTy()) {
+                // Direct construction (`probe Shape.Circle(2)`)
+                // yields a pointer to the fresh enum alloca; the
+                // subject's static source type names the enum.
+                std::string ssrc = base_type_name(static_src_of(*n.children[0]));
+                auto eit = enum_types.find(ssrc);
+                if (eit != enum_types.end()) {
+                    st_ty = eit->second.type;
+                    slot_ptr = subj;
+                }
             }
             std::string ename;
             if (auto* sty = st_ty ? dyn_cast<StructType>(st_ty) : nullptr) {
@@ -5857,12 +6280,14 @@ public:
             // payload naming this forge can still be sized and stored.
             std::vector<std::string> fts;
             for (auto& f : n.children)
-                if (f && f->kind == NodeKind::FieldDecl) fts.push_back(f->extra);
+                if (f && f->kind == NodeKind::FieldDecl)
+                    fts.push_back(qualify_src(f->extra, realm_prefix_of(n.value)));
             forge_field_types[n.value] = std::move(fts);
         }
         for (auto& f : n.children) {
             if (!f || f->kind != NodeKind::FieldDecl) continue;
-            field_types.push_back(xp_type(f->extra));
+            field_types.push_back(xp_type(
+                qualify_src(f->extra, realm_prefix_of(n.value))));
             field_names.push_back(f->value);
             if (!f->children.empty() && f->children[0])
                 forge_defaults[n.value][f->value] = f->children[0].get();
@@ -6099,9 +6524,12 @@ public:
 
         if (is_main && !pending_flux_inits_.empty()) {
             for (auto& [g, init] : pending_flux_inits_) {
+                push_temp_scope();
                 Value* v = gen_expr(*init);
                 Type* gt = g->getValueType();
+                if (is_fresh_value_expr(*init)) mark_temp_transferred(v);
                 B.CreateStore(coerce_value(v, gt), g);
+                pop_temp_scope();
             }
             pending_flux_inits_.clear();
         }
@@ -6241,17 +6669,18 @@ public:
                 continue;
             }
             if (top->kind == NodeKind::ConstDecl || top->kind == NodeKind::AtomDecl ||
-                top->kind == NodeKind::FluxDecl) {
-                // Left unqualified deliberately, matching
-                // ir_lower.cpp's own identical choice — see its
-                // comment on this exact point for the full reasoning
-                // (in-realm references resolve unqualified; this
-                // backend has no separate qualified-lookup path for
-                // these three kinds the way it now does for
-                // PulseDecl/PathExpr calls, so keeping the unqualified
-                // name is what keeps existing in-realm references
-                // working without new resolution machinery here too).
-                out.push_back(top);
+                top->kind == NodeKind::ShadowDecl ||
+                top->kind == NodeKind::FluxDecl ||
+                top->kind == NodeKind::GlobalDecl) {
+                // Qualified declaration (Geo::LIMIT vs
+                // Physics::LIMIT are distinct globals; unqualified
+                // lowering aliased them by declaration order).
+                // Bare references inside the realm resolve back
+                // through resolve_var_name, qualified references
+                // name the same global directly.
+                auto qualified = std::make_shared<ASTNode>(*top);
+                qualified->value = prefix + "::" + top->value;
+                out.push_back(qualified);
                 continue;
             }
             if (top->kind == NodeKind::ForgeDecl || top->kind == NodeKind::NexusDecl ||
@@ -6264,7 +6693,8 @@ public:
             }
             if (top->kind == NodeKind::ImplDecl) {
                 auto qualified = std::make_shared<ASTNode>(*top);
-                qualified->extra = prefix + "::" + top->extra;
+                if (top->extra.find("::") == std::string::npos)
+                    qualified->extra = prefix + "::" + top->extra;
                 out.push_back(qualified);
                 continue;
             }
@@ -6320,7 +6750,9 @@ public:
                 forge_decls[top->value] = top.get();
                 std::vector<std::string> fts;
                 for (auto& f : top->children)
-                    if (f && f->kind == NodeKind::FieldDecl) fts.push_back(f->extra);
+                    if (f && f->kind == NodeKind::FieldDecl)
+                        fts.push_back(qualify_src(f->extra,
+                                                  realm_prefix_of(top->value)));
                 forge_field_types[top->value] = std::move(fts);
             }
         }
@@ -6463,13 +6895,14 @@ public:
         if (!implicit_main) {
             for (auto& top : prog) {
                 if (!top || top->kind != NodeKind::FluxDecl) continue;
-                Type* ty = xp_type(top->extra);
+                Type* ty = xp_type(qualify_src(top->extra, realm_prefix_of(top->value)));
                 auto* g = new GlobalVariable(M, ty, /*isConstant=*/false,
                     GlobalValue::InternalLinkage, Constant::getNullValue(ty),
                     "flux." + top->value);
                 scopes[0].vars[top->value] = g;
                 scopes[0].var_types[top->value] = ty;
-                if (needs_src(top->extra)) scopes[0].var_src[top->value] = top->extra;
+                if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
+                    qualify_src(top->extra, realm_prefix_of(top->value));
                 if (!top->children.empty() && top->children[0])
                     pending_flux_inits_.push_back({g, top->children[0].get()});
             }
@@ -6495,7 +6928,7 @@ public:
                              top->kind != NodeKind::AtomDecl &&
                              top->kind != NodeKind::ShadowDecl)) continue;
                 if (top->extra.empty()) continue;
-                Type* ty = xp_type(top->extra);
+                Type* ty = xp_type(qualify_src(top->extra, realm_prefix_of(top->value)));
                 if (!ty->isIntegerTy() && !ty->isFloatingPointTy() &&
                     !ty->isPointerTy()) continue;
                 auto* g = new GlobalVariable(M, ty, /*isConstant=*/false,
@@ -6504,7 +6937,8 @@ public:
                      : top->kind == NodeKind::ShadowDecl ? "shadow." : "atom.") + top->value);
                 scopes[0].vars[top->value] = g;
                 scopes[0].var_types[top->value] = ty;
-                if (needs_src(top->extra)) scopes[0].var_src[top->value] = top->extra;
+                if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
+                    qualify_src(top->extra, realm_prefix_of(top->value));
                 precreated_globals_.insert(top->value);
                 if (!top->children.empty() && top->children[0])
                     pending_flux_inits_.push_back({g, top->children[0].get()});
@@ -6588,7 +7022,7 @@ public:
                     // AtomDecl case has the SpawnExpr type inference these
                     // need; under an explicit main those still hit the
                     // "has no storage" hard error, as before.
-                    Type* aty = top->extra.empty() ? nullptr : xp_type(top->extra);
+                    Type* aty = top->extra.empty() ? nullptr : xp_type(qualify_src(top->extra, realm_prefix_of(top->value)));
                     bool scalar_const = aty && (aty->isIntegerTy() ||
                                                 aty->isFloatingPointTy() ||
                                                 aty->isPointerTy());
@@ -6602,7 +7036,8 @@ public:
                         "atom." + top->value);
                     scopes[0].vars[top->value] = g;
                     scopes[0].var_types[top->value] = aty;
-                    if (needs_src(top->extra)) scopes[0].var_src[top->value] = top->extra;
+                    if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
+                    qualify_src(top->extra, realm_prefix_of(top->value));
                     if (!top->children.empty() && top->children[0]) {
                         Value* v = gen_expr(*top->children[0]);
                         B.CreateStore(coerce_value(deep_clone_value(
@@ -6613,7 +7048,7 @@ public:
                 }
 
                 case NodeKind::ShadowDecl: {
-                    Type* aty = top->extra.empty() ? nullptr : xp_type(top->extra);
+                    Type* aty = top->extra.empty() ? nullptr : xp_type(qualify_src(top->extra, realm_prefix_of(top->value)));
                     bool scalar_global = aty && (aty->isIntegerTy() ||
                                                 aty->isFloatingPointTy() ||
                                                 aty->isPointerTy());
@@ -6627,7 +7062,8 @@ public:
                         "shadow." + top->value);
                     scopes[0].vars[top->value] = g;
                     scopes[0].var_types[top->value] = aty;
-                    if (needs_src(top->extra)) scopes[0].var_src[top->value] = top->extra;
+                    if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
+                    qualify_src(top->extra, realm_prefix_of(top->value));
                     if (!top->children.empty() && top->children[0]) {
                         Value* v = gen_expr(*top->children[0]);
                         B.CreateStore(coerce_value(v, aty), g);
@@ -6680,13 +7116,14 @@ public:
                     // every case, including the ones that already
                     // happened to work under the old local-alloca
                     // behavior purely by coincidence.
-                    Type* ty = xp_type(top->extra);
+                    Type* ty = xp_type(qualify_src(top->extra, realm_prefix_of(top->value)));
                     auto* g = new GlobalVariable(M, ty, /*isConstant=*/false,
                         GlobalValue::InternalLinkage, Constant::getNullValue(ty),
                         "const." + top->value);
                     scopes[0].vars[top->value] = g;
                     scopes[0].var_types[top->value] = ty;
-                if (needs_src(top->extra)) scopes[0].var_src[top->value] = top->extra;
+                if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
+                    qualify_src(top->extra, realm_prefix_of(top->value));
                     if (!top->children.empty() && top->children[0] && implicit_main) {
                         Value* v = gen_expr(*top->children[0]);
                         B.CreateStore(coerce_value(deep_clone_value(
@@ -6738,13 +7175,14 @@ public:
                     // initializer expression (if any) is stored into
                     // it as a normal instruction in main's body, same
                     // as the alloca version already did.
-                    Type* ty = xp_type(top->extra);
+                    Type* ty = xp_type(qualify_src(top->extra, realm_prefix_of(top->value)));
                     auto* g = new GlobalVariable(M, ty, /*isConstant=*/false,
                         GlobalValue::InternalLinkage, Constant::getNullValue(ty),
                         "flux." + top->value);
                     scopes[0].vars[top->value] = g;
                     scopes[0].var_types[top->value] = ty;
-                if (needs_src(top->extra)) scopes[0].var_src[top->value] = top->extra;
+                if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
+                    qualify_src(top->extra, realm_prefix_of(top->value));
                     if (!top->children.empty() && top->children[0]) {
                         Value* v = gen_expr(*top->children[0]);
                         B.CreateStore(coerce_value(deep_clone_value(

@@ -94,6 +94,14 @@ struct Symbol {
     // or provenance unknown. Set from the initializer/assignment
     // expression; see SemanticAnalyzer::ref_origin_of.
     std::string  ref_origin;
+    // Borrowed provenance (XP3006): when this binding is a
+    // ref/mut_ref parameter, `self`, or a ref binding/call result
+    // rooted at one, the name of that borrowed root. Moving such
+    // a value into an `own` parameter (or returning it as `own`)
+    // would take ownership of the caller's storage — the callee
+    // frees it and the caller frees it again. Empty = owned here
+    // (local, by-value/own parameter copy, global) or unknown.
+    std::string  borrowed_origin;
     std::optional<FunctionSig> fn_sig; // populated when kind == Function
     // Populated when kind == Type or kind == Enum and the forge/enum
     // is generic (`forge Box<T> { ... }`, `enum Option<T> { ... }`).

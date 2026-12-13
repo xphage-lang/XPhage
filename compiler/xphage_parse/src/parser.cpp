@@ -1007,9 +1007,23 @@ ASTNodePtr Parser::parse_probe_stmt() {
         // pattern and then fail expecting '->' where '.' appeared.
         if (check(IDENTIFIER)) {
             std::string pat = advance().value;
+            // Realm-qualified enum pattern outside the realm:
+            // Geo::Shape::Circle(r) or Geo::Shape.Circle(r). Both
+            // normalise to "Geo::Shape.Circle" (qualified enum name,
+            // dot, variant) — the shape every backend's probe
+            // emission splits at the last dot.
+            while (check(COLON_COLON)) {
+                advance();
+                if (!check(IDENTIFIER)) break;
+                std::string seg = advance().value;
+                if (check(COLON_COLON) || check(DOT)) pat += "::" + seg;
+                else pat += "." + seg;
+            }
             if (check(DOT)) {
                 advance();
                 if (check(IDENTIFIER)) pat += "." + advance().value;
+            }
+            if (pat.find('.') != std::string::npos) {
                 if (check(LPAREN)) {
                     advance();
                     std::vector<std::string> bindings;

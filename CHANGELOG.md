@@ -107,6 +107,75 @@ of the release notes, not an afterthought.
   resolve to that realm's own member, and a genuine duplicate
   inside one realm still errors. Guarded by the new golden
   case `realm_test/same_name.xp` on every backend.
+- Memory safety depth, stage 2 of the next release. Realm
+  siblings are fully qualified on every backend: same-name
+  `const`, forge, and `impl` methods in two realms resolve to
+  their own realm (native previously returned the second
+  realm's const for both, XIL generated a C++ redefinition),
+  qualified enum construction and probe patterns work outside
+  the realm (`Geo::Shape::Circle(2)`, `Geo::Shape.Square(3)`,
+  `Geo::Shape::Flat`), `impl Geo::Vec2` outside the realm
+  attaches to Geo's forge on the transpiler too, and a bare
+  sibling type inside its realm (`pulse make() -> Bag`) now
+  resolves on XIL, native, and LLVM, not only through C++
+  namespaces. Aggregate `flux` globals work on every backend:
+  `flux items: Vec<int> = spawn Vec<int> {}` and forge-valued
+  flux can be mutated from pulses and read through qualified
+  names inside and outside their realm, and computed scalar
+  flux initializers (`flux total: int = 40 + 2`) run in
+  declaration order before `main` on the IR backends.
+  Guarded by the new golden cases under `tests/golden/memory/`
+  and native case `50_memory_safety`.
+- Borrowed-to-`own` moves are rejected with the new
+  `error[XP3006]` (see `--explain XP3006`): passing a `ref` /
+  `mut_ref` parameter, its field or element, a binding rooted
+  at one, or a `ref`-returning call into an `own` parameter,
+  `own` binding, or `own` return previously stole the
+  caller's storage (the LLVM backend segfaulted on the
+  double-free). Binding a copy first and moving the copy
+  remains allowed, as do the value-copy escapes: storing a
+  `ref` into a field or `flux` global, capturing it in a
+  closure, and passing it by value all copy, and returning a
+  `ref` to a field of a `ref` parameter is proven sound
+  (XP3005 still rejects returning a `ref` to a local's field).
+- LLVM deterministic free reaches native parity for
+  temporaries: statement temporaries (discarded `set`/`get`
+  result clones, method-receiver clones, string literals and
+  concatenations, fresh arguments, condition and probe-subject
+  temporaries) are destroyed at statement end instead of
+  living to process exit, Map keys are deep-cloned and
+  destroyed with their map (clone, `remove`, and `clear`
+  included — the Stage 1 Map-key leak), and `Set.remove`
+  destroys the stored element. A 100-iteration churn program
+  mixing forge returns, `Map<str, Vec<str>>`, `Set<str>`, and
+  `Vec<Vec<str>>` went from 94,000 leaked bytes in 2,000
+  allocations to LeakSanitizer-clean under ASan/UBSan.
+- Native deterministic free: string-literal temporaries are
+  released at the end of the instruction that materialised
+  them (x86_64 and AArch64), and fresh string results
+  (concatenation, call returns, slice/`xp_to_string`) transfer
+  into their slot without an orphaning clone. The same churn
+  program went from 34,300 leaked bytes in 700 allocations to
+  LeakSanitizer-clean. Collection method receivers that are
+  call/index results now mutate a copy on the IR backends
+  (`m.get(k).push(x)` no longer mutates the stored Vec on
+  native, matching the C++ and LLVM backends), and XIL
+  returning a `ref` to a field emits the real place instead of
+  a dangling scratch register. LLVM `probe` on a directly
+  constructed enum subject (`probe Shape.Circle(2)`) compiles
+  now, matching the other backends.
+
+### Known gaps
+
+- Ownership provenance is a proven subset, not a full
+  lifetime/aliasing proof: a `ref` stored into a container or
+  field and read back loses its provenance, and unprovable
+  shapes are allowed rather than rejected. XPhage does not
+  yet claim Rust-level memory safety.
+- Aggregate closure captures still leak with their
+  environment on the native backend. Panic and `?`
+  early-return paths may leak temporaries on
+  the LLVM backend; normal paths are deterministic.
 
 ## [0.1.3] - 2026-12-13
 
