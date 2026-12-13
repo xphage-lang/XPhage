@@ -1230,6 +1230,97 @@ int xprt_agg_eq(void* a, void* b, const char* desc) {
                           (uint64_t)(uintptr_t)b, desc);
 }
 
+void xprt_word_free(uint64_t w, const char* desc) {
+    if (!desc || !*desc) return;
+    xp_agg_free_word(w, desc);
+}
+
+/* ── Displaced-element freeing (see xprt.h) ─────────────────── */
+void xprt_vec_set_free(XpVec* v, int64_t i, void* item, const char* desc) {
+    if (!v || i < 0 || i >= v->len)
+        xprt_panic(xprt_str_new("Vec.set: index out of range"));
+    void* old = v->data[i];
+    v->data[i] = item;              /* store first: self-set safe */
+    if (old != item)
+        xp_agg_free_word((uint64_t)(uintptr_t)old, desc);
+}
+void xprt_vec_clear_free(XpVec* v, const char* desc) {
+    if (!v) return;
+    for (int64_t i = 0; i < v->len; i++)
+        xp_agg_free_word((uint64_t)(uintptr_t)v->data[i], desc);
+    v->len = 0;
+}
+void xprt_hmap_set_free(XpHMap* m, uint64_t key, uint64_t val,
+                        const char* kdesc, const char* vdesc) {
+    if (!m) return;
+    XpHTable* t = (XpHTable*)m;
+    int64_t idx = xp_h_find(t, key);
+    if (idx >= 0) {
+        uint64_t old_val = t->e[idx].val;
+        t->e[idx].val = val;        /* store first: self-set safe */
+        if (old_val != val) xp_agg_free_word(old_val, vdesc);
+        /* The stored key keeps its slot; the incoming duplicate
+           key copy is displaced and freed. */
+        if (t->e[idx].key != key) xp_agg_free_word(key, kdesc);
+        return;
+    }
+    xp_h_put(t, key, val);
+}
+int xprt_hmap_remove_free(XpHMap* m, uint64_t key,
+                          const char* kdesc, const char* vdesc) {
+    if (!m) return 0;
+    XpHTable* t = (XpHTable*)m;
+    int64_t idx = xp_h_find(t, key);
+    if (idx < 0) return 0;
+    uint64_t old_key = t->e[idx].key;
+    uint64_t old_val = t->e[idx].val;
+    t->e[idx].state = XP_H_TOMB;
+    t->len--;
+    xp_agg_free_word(old_val, vdesc);
+    xp_agg_free_word(old_key, kdesc);
+    return 1;
+}
+void xprt_hmap_clear_free(XpHMap* m, const char* kdesc, const char* vdesc) {
+    if (!m) return;
+    XpHTable* t = (XpHTable*)m;
+    for (int64_t i = 0; i < t->cap; i++) {
+        if (t->e[i].state != XP_H_FULL) continue;
+        xp_agg_free_word(t->e[i].val, vdesc);
+        xp_agg_free_word(t->e[i].key, kdesc);
+    }
+    xp_h_clear(t);
+}
+int xprt_hset_add_free(XpHSet* s, uint64_t elem, const char* desc) {
+    if (!s) return 0;
+    XpHTable* t = (XpHTable*)s;
+    int64_t idx = xp_h_find(t, elem);
+    if (idx >= 0) {
+        /* Already present: the incoming copy is displaced. */
+        if (t->e[idx].key != elem) xp_agg_free_word(elem, desc);
+        return 0;
+    }
+    return xp_h_put(t, elem, 0);
+}
+int xprt_hset_remove_free(XpHSet* s, uint64_t elem, const char* desc) {
+    if (!s) return 0;
+    XpHTable* t = (XpHTable*)s;
+    int64_t idx = xp_h_find(t, elem);
+    if (idx < 0) return 0;
+    uint64_t old = t->e[idx].key;
+    t->e[idx].state = XP_H_TOMB;
+    t->len--;
+    xp_agg_free_word(old, desc);
+    return 1;
+}
+void xprt_hset_clear_free(XpHSet* s, const char* desc) {
+    if (!s) return;
+    XpHTable* t = (XpHTable*)s;
+    for (int64_t i = 0; i < t->cap; i++)
+        if (t->e[i].state == XP_H_FULL)
+            xp_agg_free_word(t->e[i].key, desc);
+    xp_h_clear(t);
+}
+
 // ─────────────────────────────────────────────────────────────
 // XpMap (open-addressing hash map)
 // ─────────────────────────────────────────────────────────────

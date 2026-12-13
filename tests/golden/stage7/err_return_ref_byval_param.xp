@@ -1,0 +1,2 @@
+pulse bad(v: Vec<int>) -> ref Vec<int> { return v }
+pulse main() { beam 1 }

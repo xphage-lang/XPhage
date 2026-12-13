@@ -251,9 +251,18 @@ void SemanticAnalyzer::apply_call_ownership(
     // write through one is visible through the other mid-call.
     // A "place" is a variable or a field/index path rooted at one
     // (`h.c`, `v[0]`); overlapping paths (`h` and `h.c`) alias too.
-    auto place_path = [](const ASTNodePtr& n, auto&& self) -> std::string {
+    auto place_path = [this](const ASTNodePtr& n, auto&& self) -> std::string {
         if (!n) return "";
-        if (n->kind == NodeKind::Identifier) return n->value;
+        if (n->kind == NodeKind::Identifier) {
+            // A binding holding a forwarded ref aliases its origin:
+            // `shadow r = ident(xs)` then f(mut_ref xs, ref r) is
+            // the same double borrow as f(mut_ref xs, ref xs).
+            if (auto* sym = symtab_.lookup(n->value);
+                sym && !sym->ref_origin.empty() &&
+                sym->ref_origin != "<temporary>")
+                return sym->ref_origin;
+            return n->value;
+        }
         if (n->kind == NodeKind::MemberExpr && !n->children.empty()) {
             std::string base = self(n->children[0], self);
             return base.empty() ? "" : base + "." + n->value;
@@ -261,7 +270,12 @@ void SemanticAnalyzer::apply_call_ownership(
         if (n->kind == NodeKind::IndexExpr && n->children.size() >= 2) {
             std::string base = self(n->children[0], self);
             auto& idx = n->children[1];
-            if (base.empty() || !idx || idx->kind != NodeKind::IntLit) return "";
+            if (base.empty() || !idx) return "";
+            // Literal and plain-name indices are provably the same
+            // place when written identically (`v[0]`/`v[0]`,
+            // `v[i]`/`v[i]`); a computed index proves nothing.
+            if (idx->kind != NodeKind::IntLit &&
+                idx->kind != NodeKind::Identifier) return "";
             return base + "[" + idx->value + "]";
         }
         return "";
@@ -290,11 +304,15 @@ void SemanticAnalyzer::apply_call_ownership(
             if (qa == "ref" && qb == "ref") continue; // shared reads are fine
             error("XP3002", b->span,
                   "cannot borrow `" + pb + "` as `" + qb +
-                      "` because it is already borrowed as `" + qa +
+                      "` because `" + pa + "` is already borrowed as `" + qa +
                       "` in this call",
                   (uint32_t)pb.size(),
-                  "two borrows of the same value in one call alias each other; "
-                  "split the call into two steps, or bind a copy for one of them");
+                  "`" + pa + "` and `" + pb + "` are the same place, so the "
+                  "two borrows alias: a write through the `" +
+                      std::string(qa == "ref" ? qb : qa) +
+                      "` borrow is visible through the other mid-call; "
+                  "split the call into two steps, or bind a copy for one side "
+                  "(`shadow copy = " + pa + "`) and pass that instead");
         }
     }
     // XP3001 setup: passing a local to an `own` parameter moves it.
@@ -332,6 +350,108 @@ void SemanticAnalyzer::apply_call_ownership(
         }
         sym->moved = true;
         sym->moved_at = a->span;
+    }
+}
+
+
+// ── XP3005 provenance ─────────────────────────────────────────────
+// Which dying storage does this expression borrow, if any? Only
+// provable shapes are tracked — anything unprovable returns ""
+// (no error) rather than guessing, so valid programs never break:
+//   local / by-value-or-own parameter / field-or-element of one
+//   spawn temporary
+//   binding whose initializer had a provable origin (ref_origin)
+//   call returning ref/mut_ref whose ref/mut_ref argument (or, for
+//     a method, whose receiver) has a provable origin — the
+//     forwarded-ref shape: `return ident(xs)` dangles exactly
+//     like `return xs`, and previously aborted at runtime.
+// A ref/mut_ref parameter, `self`, and globals borrow storage
+// that outlives the call: origin "". This is a provenance check,
+// not a lifetime system: refs stored into containers/fields and
+// read back, or forwarded through a value-typed binding, lose
+// their provenance and are a stated limit (see CHANGELOG).
+std::string SemanticAnalyzer::ref_origin_of(const ASTNodePtr& expr) {
+    if (!expr) return "";
+    auto is_ref_type = [](const std::string& t) {
+        return t.compare(0, 4, "ref ") == 0 ||
+               t.compare(0, 8, "mut_ref ") == 0;
+    };
+    switch (expr->kind) {
+        case NodeKind::Identifier: {
+            auto* sym = symtab_.lookup(expr->value);
+            if (!sym || sym->kind != SymbolKind::Variable) return "";
+            if (!sym->ref_origin.empty()) return sym->ref_origin;
+            if (sym->is_global_storage) return "";
+            if (sym->decl_boundary != current_boundary()) return "";
+            if (sym->is_parameter) {
+                // Only a ref/mut_ref parameter (or self, which
+                // aliases the caller's aggregate) outlives the
+                // call. A by-value/own parameter is this pulse's
+                // own copy and dies with it.
+                if (expr->value == "self" || is_ref_type(sym->type))
+                    return "";
+                return expr->value;
+            }
+            return expr->value;
+        }
+        case NodeKind::MemberExpr:
+        case NodeKind::IndexExpr:
+            return expr->children.empty() ? ""
+                                          : ref_origin_of(expr->children[0]);
+        case NodeKind::SpawnExpr:
+            return "<temporary>";
+        case NodeKind::CallExpr: {
+            if (expr->children.empty() || !expr->children[0]) return "";
+            auto& callee = expr->children[0];
+            std::vector<std::string> params;
+            std::string ret;
+            bool have_sig = false;
+            bool method = false;
+            if (callee->kind == NodeKind::Identifier) {
+                if (auto* sym = symtab_.lookup(callee->value)) {
+                    if (sym->fn_sig) {
+                        params = sym->fn_sig->param_types;
+                        ret = sym->fn_sig->return_type;
+                        have_sig = true;
+                    } else if (fntype::is_fn_type(sym->type)) {
+                        have_sig = fntype::split_fn_type(sym->type, params, ret);
+                    }
+                }
+            } else if (callee->kind == NodeKind::MemberExpr) {
+                // Method call: the receiver type is not recorded
+                // on the node, so accept a signature only when
+                // every impl method of this name agrees it
+                // returns a ref; otherwise provenance is
+                // unprovable and we stay silent.
+                method = true;
+                bool any = false, all_ref = true;
+                std::string suffix = "::" + callee->value;
+                for (auto& [key, info] : method_sigs_) {
+                    if (key.size() < suffix.size() ||
+                        key.compare(key.size() - suffix.size(),
+                                    suffix.size(), suffix) != 0)
+                        continue;
+                    any = true;
+                    if (!is_ref_type(info.sig.return_type)) all_ref = false;
+                    else { params = info.sig.param_types; ret = info.sig.return_type; }
+                }
+                have_sig = any && all_ref;
+            }
+            if (!have_sig || !is_ref_type(ret)) return "";
+            if (method && !callee->children.empty()) {
+                std::string o = ref_origin_of(callee->children[0]);
+                if (!o.empty()) return o;
+            }
+            for (size_t i = 0; i < params.size() &&
+                               i + 1 < expr->children.size(); i++) {
+                if (!is_ref_type(params[i])) continue;
+                std::string o = ref_origin_of(expr->children[i + 1]);
+                if (!o.empty()) return o;
+            }
+            return "";
+        }
+        default:
+            return "";
     }
 }
 
@@ -1656,6 +1776,14 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                     }
                     sym.declared_at = stmt->span;
                     sym.is_mutable = (stmt->kind == NodeKind::ShadowDecl);
+                    // XP3005 provenance: a binding initialised from
+                    // a ref to a local (directly or forwarded
+                    // through a call) borrows that local.
+                    if (!stmt->children.empty() && stmt->children[0] &&
+                        (sym.type.compare(0, 4, "ref ") == 0 ||
+                         sym.type.compare(0, 8, "mut_ref ") == 0 ||
+                         stmt->children[0]->kind == NodeKind::CallExpr))
+                        sym.ref_origin = ref_origin_of(stmt->children[0]);
                     declare_sym(sym);
                 }
             }
@@ -1781,49 +1909,43 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                 if (!current_fn_ret_.empty())
                     check_assignable(current_fn_ret_, ret_type, stmt->children[0]->span,
                                      "return value");
-                // XP3005: returning a `ref`/`mut_ref` to a local.
-                // The borrow would dangle the moment this pulse
-                // returns (the transpiler emitted a C++ reference
-                // to a dead local: warning, then segfault). A ref
-                // rooted at a parameter or a global is fine — that
-                // storage is caller-/process-owned. This is one
-                // teaching check, not a lifetime system: it does
-                // not track refs forwarded through other calls.
+                // XP3005: returning a `ref`/`mut_ref` to storage
+                // that dies with this pulse — a local, a by-value
+                // parameter copy, a spawn temporary, or any of
+                // those forwarded through a call returning a ref
+                // (`return ident(xs)`) or through a binding
+                // (`shadow r = ident(xs); return r`). A ref rooted
+                // at a ref/mut_ref parameter, `self`, or a global
+                // is fine — that storage is caller-/process-owned.
                 bool ref_ret = current_fn_ret_.compare(0, 4, "ref ") == 0 ||
                                current_fn_ret_.compare(0, 8, "mut_ref ") == 0;
                 if (ref_ret) {
                     auto& e = stmt->children[0];
-                    const ASTNode* root = e.get();
-                    while (root && (root->kind == NodeKind::MemberExpr ||
-                                    root->kind == NodeKind::IndexExpr) &&
-                           !root->children.empty())
-                        root = root->children[0].get();
-                    std::string inner =
-                        fntype::strip_qualifiers(current_fn_ret_);
-                    if (root && root->kind == NodeKind::Identifier) {
-                        auto* sym = symtab_.lookup(root->value);
-                        if (sym && sym->kind == SymbolKind::Variable &&
-                            !sym->is_parameter && !sym->is_global_storage &&
-                            sym->decl_boundary == current_boundary())
+                    std::string origin = ref_origin_of(e);
+                    if (!origin.empty()) {
+                        std::string inner =
+                            fntype::strip_qualifiers(current_fn_ret_);
+                        std::string qual = current_fn_ret_.substr(
+                            0, current_fn_ret_.size() - inner.size() - 1);
+                        if (origin == "<temporary>")
                             error("XP3005", e->span,
-                                  "cannot return a `" +
-                                      current_fn_ret_.substr(
-                                          0, current_fn_ret_.size() -
-                                                 inner.size() - 1) +
-                                      "` to local `" + root->value +
-                                      "`: it is destroyed when this pulse returns",
-                                  (uint32_t)root->value.size(),
+                                  "cannot return a `" + qual +
+                                      "` to a temporary value: it is "
+                                      "destroyed when this pulse returns",
+                                  5,
+                                  "return the value itself (`-> " + inner +
+                                      "`) so the caller owns it");
+                        else
+                            error("XP3005", e->span,
+                                  "cannot return a `" + qual + "` to `" +
+                                      origin +
+                                      "`: it is destroyed when this pulse "
+                                      "returns, so the borrow would dangle",
+                                  (uint32_t)origin.size(),
                                   "return the value itself (`-> " + inner +
                                       "`) so the caller owns a copy, or take "
-                                      "the value as a parameter and return a "
-                                      "ref to that");
-                    } else if (e->kind == NodeKind::SpawnExpr) {
-                        error("XP3005", e->span,
-                              "cannot return a ref to a temporary value: "
-                              "it is destroyed when this pulse returns",
-                              5,
-                              "return the value itself (`-> " + inner +
-                                  "`) so the caller owns it");
+                                      "the value as a `ref " + inner +
+                                      "` parameter and return a ref to that");
                     }
                 }
             }
@@ -3308,9 +3430,26 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
     std::string got = check_expr(n->children[1], compound ? "" : target_type);
     if (!compound && target_known)
         check_assignable(target_type, got, n->children[1]->span, "assignment");
-    // A plain reassignment gives a moved `shadow` a fresh value.
+    // A plain reassignment gives a moved `shadow` a fresh value,
+    // and re-roots its ref provenance at the new value.
     if (!compound && target && target->kind == NodeKind::Identifier) {
-        if (auto* sym = symtab_.lookup(target->value)) sym->moved = false;
+        if (auto* sym = symtab_.lookup(target->value)) {
+            sym->moved = false;
+            sym->ref_origin = ref_origin_of(n->children[1]);
+            // Storing a ref to a local into a global escapes the
+            // pulse exactly like returning it (XP3005).
+            if (sym->is_global_storage && !sym->ref_origin.empty() &&
+                (sym->type.compare(0, 4, "ref ") == 0 ||
+                 sym->type.compare(0, 8, "mut_ref ") == 0))
+                error("XP3005", n->children[1]->span,
+                      "cannot store a ref to `" + sym->ref_origin +
+                          "` in global `" + target->value +
+                          "`: the local is destroyed when this pulse "
+                          "returns, so the borrow would dangle",
+                      (uint32_t)sym->ref_origin.size(),
+                      "store the value itself in the global so it owns "
+                      "a copy");
+        }
     }
     return target_type;
 }

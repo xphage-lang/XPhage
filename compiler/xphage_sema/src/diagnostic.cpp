@@ -311,11 +311,15 @@ const Explanation kExplanations[] = {
      "before the call, or assign a fresh value first. Scalars\n"
      "(int, float, bool, char) copy and never move."},
     {"XP3002", "double mutable borrow in one call",
-     "The same variable is borrowed twice in one call and at\n"
-     "least one borrow is `mut_ref`/`own`, so the borrows alias:\n"
-     "a write through one is visible through the other mid-call.\n"
-     "Split the call into two steps, or bind a copy for one side.\n"
-     "Two `ref` borrows (shared reads) are fine."},
+     "The same place is borrowed twice in one call and at least\n"
+     "one borrow is `mut_ref`/`own`, so the borrows alias: a\n"
+     "write through one is visible through the other mid-call.\n"
+     "A place is a variable or a field/index path rooted at one\n"
+     "(`h.c`, `v[0]`, `v[i]`), and overlapping paths (`h` and\n"
+     "`h.c`) alias too, as does a binding holding a forwarded\n"
+     "ref to the same value. Split the call into two steps, or\n"
+     "bind a copy for one side. Two `ref` borrows (shared reads)\n"
+     "are fine."},
     {"XP3004", "move of a loop-external value inside a loop",
      "Passing a value declared outside a loop to an `own`\n"
      "parameter inside the loop moves it on the first iteration;\n"
@@ -338,10 +342,16 @@ const Explanation kExplanations[] = {
      "        shadow xs: Vec<int> = spawn Vec<int> {}\n"
      "        return xs        // XP3005: xs dies here\n"
      "    }\n\n"
+     "Forwarding does not help: `return ident(xs)`, where ident\n"
+     "returns a ref to its parameter, dangles exactly like\n"
+     "`return xs`, and so does returning a ref to a by-value\n"
+     "parameter (this pulse's own copy). Provenance is tracked\n"
+     "through calls and bindings.\n\n"
      "Return the value itself (`-> Vec<int>`) so the caller\n"
-     "owns a copy, or take the value as a parameter and return\n"
-     "a ref to that — parameter and global storage outlives\n"
-     "the call, so those refs are fine."},
+     "owns a copy, or take the value as a `ref` parameter and\n"
+     "return a ref to that — `ref`/`mut_ref` parameter, `self`\n"
+     "and global storage outlives the call, so those refs are\n"
+     "fine."},
 };
 
 } // namespace

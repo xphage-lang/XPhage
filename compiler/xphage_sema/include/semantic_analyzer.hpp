@@ -100,6 +100,15 @@ private:
     void note_value_use(Symbol* sym, const Span& span);
     void apply_call_ownership(const std::vector<std::string>& param_types,
                               const ASTNodePtr& call);
+    // XP3005 provenance: if `expr` evaluates to a ref borrowing
+    // storage that dies when the current pulse returns, return
+    // the root local's name ("<temporary>" for a spawn/call
+    // temporary); "" when it borrows a ref/mut_ref parameter,
+    // `self`, a global, or provenance is not provable. Tracks
+    // refs forwarded through calls whose return type is
+    // ref/mut_ref (the result borrows whichever ref argument
+    // rooted at a local) and through bindings (Symbol::ref_origin).
+    std::string ref_origin_of(const ASTNodePtr& expr);
     std::string check_call(const ASTNodePtr& n, const std::string& expected = "");
     std::string check_assign(const ASTNodePtr& n);
     std::string check_binary_op(const ASTNodePtr& n);

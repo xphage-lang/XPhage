@@ -1,0 +1,67 @@
+// Displaced-element churn: container set/clear/remove, duplicate
+// Map key / Set element, field/global/capture overwrite and
+// pop/remove_at ownership transfer, in a loop. Values are checked
+// exactly; on the native backend the displaced words are freed
+// deterministically (a double free would corrupt or crash, a leak
+// would grow RSS across the loop).
+forge Holder { xs: Vec<str>   name: str = "" }
+flux g_name: str = "init"
+pulse main() {
+    shadow sum = 0
+    shadow iter = 0
+    while iter < 2000 {
+        shadow v: Vec<Vec<str>> = spawn Vec<Vec<str>> {}
+        shadow a: Vec<str> = spawn Vec<str> {}
+        a.push("alpha")
+        a.push("beta")
+        v.push(a)
+        shadow b: Vec<str> = spawn Vec<str> {}
+        b.push("gamma")
+        v.set(0, b)
+        sum += v.get(0).len()
+        shadow popped = v.pop()
+        sum += popped.len() + popped.get(0).len()
+        v.push(a)
+        v.clear()
+        sum += v.len()
+        shadow m: Map<str, Vec<str>> = spawn Map<str, Vec<str>> {}
+        m.set("k", a)
+        m.set("k", b)
+        sum += m.get("k").len()
+        m.remove("k")
+        sum += m.len()
+        m.set("x", a)
+        m.clear()
+        sum += m.len()
+        shadow s: Set<str> = spawn Set<str> {}
+        s.add("one")
+        s.add("one")
+        s.add("two")
+        sum += s.len()
+        s.remove("one")
+        sum += s.len()
+        s.clear()
+        sum += s.len()
+        shadow h = spawn Holder { xs: a   name: "first" }
+        h.xs = b
+        h.name = "second"
+        sum += h.xs.len() + h.name.len()
+        g_name = "alpha"
+        g_name = "beta"
+        sum += g_name.len()
+        shadow cap: Vec<str> = spawn Vec<str> {}
+        atom f = || -> int {
+            cap = a
+            cap = b
+            return cap.len()
+        }
+        sum += f()
+        shadow w: Vec<Vec<str>> = spawn Vec<Vec<str>> {}
+        w.push(a)
+        w.push(b)
+        shadow removed = w.remove_at(0)
+        sum += removed.len() + w.len()
+        iter += 1
+    }
+    beam sum
+}

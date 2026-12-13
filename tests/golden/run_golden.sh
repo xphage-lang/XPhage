@@ -749,6 +749,13 @@ check_eq "malformed f-string interpolation is XP1000" "$(err_code "$DIR/stage5/e
 check_eq "--explain XP3001 prints the move explanation" "$("$XPHAGE" --explain XP3001 2>/dev/null | head -1)" "error[XP3001]: use of moved value"
 check_eq "returning a ref to a local is XP3005" "$(err_code "$DIR/stage5/err_return_ref_local.xp")" "XP3005"
 check_eq "returning a ref to a parameter is fine" "$(run "$DIR/stage5/ref_return_param.xp")" "7"
+check_eq "forwarded ref to a local is XP3005" "$(err_code "$DIR/stage7/err_forwarded_ref_local.xp")" "XP3005"
+check_eq "forwarded ref through a binding is XP3005" "$(err_code "$DIR/stage7/err_forwarded_ref_binding.xp")" "XP3005"
+check_eq "returning a ref to a by-value parameter copy is XP3005" "$(err_code "$DIR/stage7/err_return_ref_byval_param.xp")" "XP3005"
+check_eq "forwarded ref to a parameter is fine" "$(run "$DIR/stage7/ref_forwarded_param.xp")" "9
+9"
+check_eq "same-index double borrow v[i]/v[i] is XP3002" "$(err_code "$DIR/stage7/err_borrow_same_index.xp")" "XP3002"
+check_eq "displaced-element churn totals" "$(run "$DIR/stage7/displaced_churn.xp")" "52000"
 check_eq "Vec Map key is XP2074" "$(err_code "$DIR/stage5/err_map_vec_key.xp")" "XP2074"
 check_eq "float Set element is XP2074" "$(err_code "$DIR/stage5/err_set_float_elem.xp")" "XP2074"
 check_eq "tuple index out of range is XP2075" "$(err_code "$DIR/stage5/err_tuple_index.xp")" "XP2075"

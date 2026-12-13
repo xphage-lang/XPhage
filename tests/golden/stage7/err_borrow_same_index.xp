@@ -1,0 +1,8 @@
+pulse both(a: mut_ref int, b: ref int) { a += b }
+pulse main() {
+    shadow v: Vec<int> = spawn Vec<int> {}
+    v.push(3)
+    shadow i = 0
+    both(v[i], v[i])
+    beam v.get(0)
+}

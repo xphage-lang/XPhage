@@ -83,9 +83,17 @@ struct Symbol {
     Span         moved_at;
     int          decl_loop_depth = 0; // loop nesting at declaration (XP3004)
     bool         is_parameter = false; // pulse/closure parameter or self:
-                                       // its storage outlives the call
-                                       // (caller-owned), unlike a local
-                                       // (XP3005 return-ref-to-local)
+                                       // a ref/mut_ref parameter's storage
+                                       // outlives the call (caller-owned),
+                                       // unlike a local or a by-value/own
+                                       // parameter copy (XP3005)
+    // Ref provenance (XP3005 forwarded-ref tracking): when this
+    // binding holds a ref/mut_ref result, the name of the local
+    // (or by-value parameter copy) it ultimately borrows from,
+    // or "<temporary>". Empty = borrows parameter/global storage
+    // or provenance unknown. Set from the initializer/assignment
+    // expression; see SemanticAnalyzer::ref_origin_of.
+    std::string  ref_origin;
     std::optional<FunctionSig> fn_sig; // populated when kind == Function
     // Populated when kind == Type or kind == Enum and the forge/enum
     // is generic (`forge Box<T> { ... }`, `enum Option<T> { ... }`).

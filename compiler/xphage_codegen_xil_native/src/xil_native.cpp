@@ -1668,9 +1668,11 @@ struct FnGen {
     //               aggregate captures still leak with the env)
     // A slot with any non-owning definition is never freed
     // here: leaking is recoverable, a double free is not.
-    // Field/global/capture overwrites also still leak the old
-    // value (a field-reference temp may alias it); container
-    // clear/remove/set-overwrite leak the displaced elements.
+    // Field/global/capture overwrites and container
+    // clear/remove/set-overwrite free the displaced value in
+    // store_dest / the xprt *_free container operations: every
+    // escape from those slots copies or retains, so the slot
+    // uniquely owns the displaced word.
     void classify_agg_slots() {
         std::unordered_map<std::string, bool> all_owning;
         auto note = [&](const std::string& name, bool owning) {
@@ -1697,6 +1699,16 @@ struct FnGen {
                         auto it = cg.fns.find(ins.extra);
                         owning = it != cg.fns.end() && it->second.fn &&
                                  !it->second.fn->blocks.empty();
+                        // pop/remove_at transfer the element out of
+                        // the container: this slot is its unique
+                        // owner now (every escape copies/retains).
+                        // get/first/last alias a live element and
+                        // stay non-owning.
+                        if (ins.extra == "$coll:pop" ||
+                            ins.extra == "$collptr:pop" ||
+                            ins.extra == "$coll:remove_at" ||
+                            ins.extra == "$collptr:remove_at")
+                            owning = true;
                         break;
                     }
                     default: break;
@@ -1766,9 +1778,23 @@ struct FnGen {
     // Store rax/xmm0 (already converted to t) into dest register/global.
     bool store_dest(const std::string& dest, VType t) {
         // GEP field reference: write through the field address.
+        // The displaced field value is freed/released: field
+        // stores copy in (emit_store clones aggregates, retain
+        // below for str/closure), and every escape from a field
+        // copies or retains, so the field slot uniquely owns it.
+        // A fresh spawn block's field word is zero (free is
+        // NULL-safe), so construction stores are unaffected.
         if (field_refs.count(reg_name(dest)) && slot.count(reg_name(dest))) {
             if (owned_kind(t.kind)) retain_rax(t.kind);
             if (t.kind == Kind::Float) e().movq_rax_xmm(0);
+            if (owned_kind(t.kind) || t.kind == Kind::Agg) {
+                stage_rax(31);
+                e().load_slot(0, slot[reg_name(dest)]); // rax = &field
+                e().load_ptr_off(0, 0, 0);              // rax = old value
+                if (t.kind == Kind::Agg) free_agg_rax(t.name);
+                else release_rax(t.kind);
+                e().load_slot(0, arg_temp(31));
+            }
             e().mov_rr(1, 0);                        // rcx = value
             e().load_slot(0, slot[reg_name(dest)]);  // rax = &field
             e().store_ptr_off(0, 0, 1);
@@ -1799,16 +1825,32 @@ struct FnGen {
             retain_rax(t.kind);
         }
         if (t.kind == Kind::Agg) {
-            // Overwriting a uniquely-owned aggregate slot frees
-            // the old value (the new one in rax is a fresh clone
-            // or block, never an alias of the old). Field/global/
-            // capture destinations keep leaking the old value: a
-            // field-reference temp may still alias it.
+            // Overwriting an aggregate frees the displaced value
+            // (the new one in rax is a fresh clone or block, never
+            // an alias of the old): a uniquely-owned local slot, a
+            // global, or a closure capture slot. Every escape
+            // from those slots copies, so each uniquely owns its
+            // aggregate. A non-owned local slot (aliasing shape:
+            // get result, self, field read) is never freed here.
             std::string n0 = reg_name(dest);
-            if (agg_owned_slots.count(n0) && slot.count(n0) &&
-                !captures_.count(n0) && !field_refs.count(n0)) {
+            auto cap0 = captures_.find(n0);
+            auto git0 = cg.globals.find(n0);
+            bool owned_slot = agg_owned_slots.count(n0) && slot.count(n0) &&
+                              !captures_.count(n0) && !field_refs.count(n0);
+            if (owned_slot || cap0 != captures_.end() ||
+                (git0 != cg.globals.end() && !slot.count(n0))) {
                 stage_rax(31);
-                e().load_slot(0, slot[n0]);
+                if (cap0 != captures_.end()) {
+                    if (env_param_.empty() || !slot.count(env_param_))
+                        return unsup("closure capture '" + n0 +
+                                     "' without an environment");
+                    e().load_slot(0, slot[env_param_]);
+                    e().load_ptr_off(0, 0, cap0->second.first);
+                } else if (owned_slot) {
+                    e().load_slot(0, slot[n0]);
+                } else {
+                    e().load_sym(0, git0->second.sym);
+                }
                 free_agg_rax(t.name);
                 e().load_slot(0, arg_temp(31));
             }
@@ -2946,6 +2988,34 @@ struct FnGen {
         }
         if (sym.empty())
             return unsup("collection method '" + method + "' on '" + rt.name + "'");
+        // Displaced-element freeing: set/clear/remove/add-duplicate
+        // free the word the container stops owning, per descriptor
+        // (xprt *_free variants), instead of leaking it.
+        {
+            std::vector<std::string> descs;
+            auto elem_desc = [&] {
+                return agg_descriptor(cg.mod,
+                                      L.args.empty() ? "int" : L.args[0]);
+            };
+            auto val_desc = [&] {
+                return agg_descriptor(cg.mod,
+                                      L.args.size() < 2 ? "int" : L.args[1]);
+            };
+            if (sym == "xprt_vec_set") { sym = "xprt_vec_set_free"; descs = {elem_desc()}; }
+            else if (sym == "xprt_vec_clear") { sym = "xprt_vec_clear_free"; descs = {elem_desc()}; }
+            else if (sym == "xprt_hmap_set") { sym = "xprt_hmap_set_free"; descs = {elem_desc(), val_desc()}; }
+            else if (sym == "xprt_hmap_remove") { sym = "xprt_hmap_remove_free"; descs = {elem_desc(), val_desc()}; }
+            else if (sym == "xprt_hmap_clear") { sym = "xprt_hmap_clear_free"; descs = {elem_desc(), val_desc()}; }
+            else if (sym == "xprt_hset_add") { sym = "xprt_hset_add_free"; descs = {elem_desc()}; }
+            else if (sym == "xprt_hset_remove") { sym = "xprt_hset_remove_free"; descs = {elem_desc()}; }
+            else if (sym == "xprt_hset_clear") { sym = "xprt_hset_clear_free"; descs = {elem_desc()}; }
+            for (auto& d : descs) {
+                std::string rsym = e().intern_rodata(d, true);
+                e().lea_sym(0, rsym);
+                stage_rax((int)call_types.size());
+                call_types.push_back(vt_int(64));
+            }
+        }
         if (!call_runtime(sym, call_types)) return false;
         if (method == "is_empty") {
             e().test_rr(0, 0); e().setcc(4, 0); e().movzx_byte(0);
@@ -3757,6 +3827,16 @@ struct FnGenArm {
                         auto it = cg.fns.find(ins.extra);
                         owning = it != cg.fns.end() && it->second.fn &&
                                  !it->second.fn->blocks.empty();
+                        // pop/remove_at transfer the element out of
+                        // the container: this slot is its unique
+                        // owner now (every escape copies/retains).
+                        // get/first/last alias a live element and
+                        // stay non-owning.
+                        if (ins.extra == "$coll:pop" ||
+                            ins.extra == "$collptr:pop" ||
+                            ins.extra == "$coll:remove_at" ||
+                            ins.extra == "$collptr:remove_at")
+                            owning = true;
                         break;
                     }
                     default: break;
@@ -3805,8 +3885,17 @@ struct FnGenArm {
     bool store_dest(const std::string& dest, VType t) {
         std::string n = reg_name(dest);
         if (field_refs.count(n) && slot.count(n)) {
+            // Displaced field value freed/released (see x86_64).
             if (owned_kind(t.kind)) retain_x0(t.kind);
             if (t.kind == Kind::Float) w(0x9E660000u); // fmov x0, d0
+            if (owned_kind(t.kind) || t.kind == Kind::Agg) {
+                stage_x0(31);
+                load_slot(0, slot[n]);          // x0 = &field
+                load_ptr_off(0, 0, 0);          // x0 = old value
+                if (t.kind == Kind::Agg) free_agg_x0(t.name);
+                else release_x0(t.kind);
+                load_slot(0, arg_temp(31));
+            }
             mov_r(1, 0);                        // x1 = value
             load_slot(0, slot[n]);              // x0 = &field
             store_ptr_off(0, 0, 1);
@@ -3834,12 +3923,29 @@ struct FnGenArm {
             load_slot(0, arg_temp(31));
             retain_x0(t.kind);
         }
-        if (t.kind == Kind::Agg && agg_owned_slots.count(n) &&
-            slot.count(n) && !captures_.count(n) && !field_refs.count(n)) {
-            stage_x0(31);
-            load_slot(0, slot[n]);
-            free_agg_x0(t.name);
-            load_slot(0, arg_temp(31));
+        if (t.kind == Kind::Agg) {
+            // Displaced aggregate freed (see x86_64 store_dest).
+            auto cap0 = captures_.find(n);
+            auto git0 = cg.globals.find(n);
+            bool owned_slot = agg_owned_slots.count(n) && slot.count(n) &&
+                              !captures_.count(n) && !field_refs.count(n);
+            if (owned_slot || cap0 != captures_.end() ||
+                (git0 != cg.globals.end() && !slot.count(n))) {
+                stage_x0(31);
+                if (cap0 != captures_.end()) {
+                    if (env_param_.empty() || !slot.count(env_param_))
+                        return unsup("closure capture '" + n +
+                                     "' without an environment");
+                    load_slot(0, slot[env_param_]);
+                    load_ptr_off(0, 0, cap0->second.first);
+                } else if (owned_slot) {
+                    load_slot(0, slot[n]);
+                } else {
+                    load_sym(0, git0->second.sym);
+                }
+                free_agg_x0(t.name);
+                load_slot(0, arg_temp(31));
+            }
         }
         auto cap_it = captures_.find(n);
         if (cap_it != captures_.end()) {
@@ -4849,6 +4955,32 @@ struct FnGenArm {
         }
         if (sym.empty())
             return unsup("collection method '" + method + "' on '" + rt.name + "'");
+        // Displaced-element freeing (identical to x86_64).
+        {
+            std::vector<std::string> descs;
+            auto elem_desc = [&] {
+                return agg_descriptor(cg.mod,
+                                      L.args.empty() ? "int" : L.args[0]);
+            };
+            auto val_desc = [&] {
+                return agg_descriptor(cg.mod,
+                                      L.args.size() < 2 ? "int" : L.args[1]);
+            };
+            if (sym == "xprt_vec_set") { sym = "xprt_vec_set_free"; descs = {elem_desc()}; }
+            else if (sym == "xprt_vec_clear") { sym = "xprt_vec_clear_free"; descs = {elem_desc()}; }
+            else if (sym == "xprt_hmap_set") { sym = "xprt_hmap_set_free"; descs = {elem_desc(), val_desc()}; }
+            else if (sym == "xprt_hmap_remove") { sym = "xprt_hmap_remove_free"; descs = {elem_desc(), val_desc()}; }
+            else if (sym == "xprt_hmap_clear") { sym = "xprt_hmap_clear_free"; descs = {elem_desc(), val_desc()}; }
+            else if (sym == "xprt_hset_add") { sym = "xprt_hset_add_free"; descs = {elem_desc()}; }
+            else if (sym == "xprt_hset_remove") { sym = "xprt_hset_remove_free"; descs = {elem_desc()}; }
+            else if (sym == "xprt_hset_clear") { sym = "xprt_hset_clear_free"; descs = {elem_desc()}; }
+            for (auto& d : descs) {
+                std::string rsym = e().intern_rodata(d, true);
+                lea_sym(0, rsym);
+                stage_x0((int)call_types.size());
+                call_types.push_back(vt_int(64));
+            }
+        }
         if (!call_staged(sym, call_types)) return false;
         if (method == "is_empty") {
             cmp_imm0(0); cset(0, 0); // eq

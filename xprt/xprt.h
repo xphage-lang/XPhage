@@ -193,6 +193,30 @@ void     xprt_hset_free(XpHSet* s);
 void*   xprt_agg_clone(void* v, const char* desc);
 int     xprt_agg_eq(void* a, void* b, const char* desc);
 void    xprt_agg_free(void* v, const char* desc);
+/* Free one owned word per its descriptor (the element/value
+   half of xprt_agg_free: "s" releases, "V<...>" frees the Vec,
+   scalars are no-ops). NULL-safe. */
+void    xprt_word_free(uint64_t w, const char* desc);
+
+/* Displaced-element freeing container operations (native
+   backend): identical semantics to the plain operations, but
+   the value a container stops owning is freed deterministically
+   per its descriptor instead of leaking — Vec.set/clear, the
+   overwritten Map value and the duplicate incoming Map key /
+   Set element, Map/Set remove and clear. Safe under value-copy
+   semantics: every escape from a container (get, keys, values,
+   assignment, parameter, return) copies or retains, so the
+   container's slot is the unique owner of the displaced word. */
+void    xprt_vec_set_free(XpVec* v, int64_t i, void* item, const char* desc);
+void    xprt_vec_clear_free(XpVec* v, const char* desc);
+void    xprt_hmap_set_free(XpHMap* m, uint64_t key, uint64_t val,
+                           const char* kdesc, const char* vdesc);
+int     xprt_hmap_remove_free(XpHMap* m, uint64_t key,
+                              const char* kdesc, const char* vdesc);
+void    xprt_hmap_clear_free(XpHMap* m, const char* kdesc, const char* vdesc);
+int     xprt_hset_add_free(XpHSet* s, uint64_t elem, const char* desc);
+int     xprt_hset_remove_free(XpHSet* s, uint64_t elem, const char* desc);
+void    xprt_hset_clear_free(XpHSet* s, const char* desc);
 
 // ── XpMap: string→void* hash map ─────────────────────────────
 typedef void* XpMap;

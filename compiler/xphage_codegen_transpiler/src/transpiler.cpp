@@ -3962,12 +3962,13 @@ public:
             // must not declare it `const T&` (unassignable, and
             // the binding copies under value semantics anyway).
             std::string storage_type = rt.cpp_type;
-            if (!storage_type.empty() && storage_type.back() == '&') {
+            if (is_ref_reg(reg)) {
+                // Pointer storage for a ref/mut_ref register
+                // (see is_ref_reg): `const T&` -> `const T*`.
                 storage_type.pop_back();
                 while (!storage_type.empty() && storage_type.back() == ' ')
                     storage_type.pop_back();
-                if (storage_type.compare(0, 6, "const ") == 0)
-                    storage_type = storage_type.substr(6);
+                storage_type += "*";
             }
             s << "    " << storage_type << " " << cpp_reg(reg) << "{};\n";
         }
@@ -4068,6 +4069,21 @@ private:
     bool is_param(const std::string& reg) const {
         for (auto& p : fn_.params) if (p.name == reg) return true;
         return false;
+    }
+
+    // A non-parameter register whose inferred type is a reference
+    // (`const T&` / `T&` — the result of a ref/mut_ref-returning
+    // call, or a binding initialised from one) is stored as a
+    // POINTER (`const T*` / `T*`): hoisted declarations cannot
+    // initialise a C++ reference, and value storage would copy
+    // the referent — returning that copy as a ref dangles, and
+    // mutations through a mut_ref binding would be lost. Uses
+    // dereference (ref()), assignments take the address.
+    bool is_ref_reg(const std::string& reg) const {
+        if (is_param(reg) || is_capture(reg) || is_global(reg)) return false;
+        auto it = reg_types_.find(reg);
+        return it != reg_types_.end() && !it->second.cpp_type.empty() &&
+               it->second.cpp_type.back() == '&';
     }
 
     // A register name that collides with a module-level global (most
@@ -4705,7 +4721,11 @@ private:
         // Render an operand for use inside an expression: strip the
         // '%' SSA marker for registers/globals, pass literals through
         // unchanged.
-        if (is_percent_ref(v)) return cpp_reg(strip_pct(v));
+        if (is_percent_ref(v)) {
+            std::string name = strip_pct(v);
+            if (is_ref_reg(name)) return "(*" + cpp_reg(name) + ")";
+            return cpp_reg(name);
+        }
         std::string typed;
         if (xil_typed_literal(v, typed)) return typed;
         // A bare integer literal needs a suffix, mirroring the AST
@@ -4839,6 +4859,28 @@ private:
                               xil_cpp_name(git->second.second);
                     s << "    " << assign_text(lhs_text,
                                          ref(ins.operands[0])) << ";\n";
+                    return;
+                }
+                if (is_ref_reg(dst_name)) {
+                    // Ref/mut_ref binding: a ref-typed source
+                    // rebinds the pointer; a value source assigns
+                    // through it (compound always through).
+                    std::string src_name = is_percent_ref(ins.operands[0])
+                        ? strip_pct(ins.operands[0]) : "";
+                    bool src_is_ref = is_ref_reg(src_name) ||
+                        (is_param(src_name) && [&] {
+                            for (auto& prm : fn_.params)
+                                if (prm.name == src_name)
+                                    return prm.type_name.compare(0, 4, "ref ") == 0 ||
+                                           prm.type_name.compare(0, 8, "mut_ref ") == 0;
+                            return false;
+                        }());
+                    if (src_is_ref && !kCompound.count(ins.extra))
+                        s << "    " << cpp_reg(dst_name) << " = &"
+                          << ref(ins.operands[0]) << ";\n";
+                    else
+                        s << "    " << assign_text(ref(dst),
+                                                   ref(ins.operands[0])) << ";\n";
                     return;
                 }
                 s << "    " << assign_text(ref(dst), ref(ins.operands[0])) << ";\n";
@@ -5060,7 +5102,11 @@ private:
                         // instruction.
                         call_expr = recv + "." + method + "(" + cargs.str() + ")";
                     }
-                    if (dest_declared()) s << "    " << d() << " = " << call_expr << ";\n";
+                    if (dest_declared())
+                        s << "    " << d() << " = "
+                          << (is_ref_reg(strip_pct(ins.dest))
+                                  ? "&(" + call_expr + ")" : call_expr)
+                          << ";\n";
                     else                 s << "    " << call_expr << ";\n";
                     return;
                 }
@@ -5128,7 +5174,11 @@ private:
                 } else {
                     call_expr = xil_cpp_name(callee) + "(" + args.str() + ")";
                 }
-                if (dest_declared()) s << "    " << d() << " = " << call_expr << ";\n";
+                if (dest_declared())
+                    s << "    " << d() << " = "
+                      << (is_ref_reg(strip_pct(ins.dest))
+                              ? "&(" + call_expr + ")" : call_expr)
+                      << ";\n";
                 else                 s << "    " << call_expr << ";\n";
                 return;
             }
@@ -5863,7 +5913,15 @@ std::string emit_global_decl(const IRGlobal& g) {
     s << "#endif\n";
     if (g.is_flux) {
         s << "Flux<" << ct << "> " << cname;
-        if (!g.init_value.empty()) s << "(" << g.init_value << ")";
+        if (!g.init_value.empty()) {
+            // Same raw-string init_value convention as below:
+            // a str flux initialiser needs its quotes back
+            // (`flux label: str = "start"` emitted Flux<...>(start)).
+            if (ct == "std::string" && g.init_value.front() != '"')
+                s << "(\"" << g.init_value << "\")";
+            else
+                s << "(" << g.init_value << ")";
+        }
         s << ";\n";
         return s.str();
     }

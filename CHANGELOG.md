@@ -38,6 +38,35 @@ of the release notes, not an afterthought.
   `scripts/cut-release.sh` now fails preflight when a Dockerfile
   `XPHAGE_VERSION` default disagrees with the release tag.
 
+- Returning a `ref`/`mut_ref` forwarded through another call is
+  now `error[XP3005]` when the borrow ultimately roots at a
+  local: `return ident(xs)`, returning a binding initialised
+  from such a call, and returning a ref to a by-value/`own`
+  parameter copy all previously compiled and dangled at runtime.
+  Provenance is tracked through calls returning `ref`/`mut_ref`
+  and through bindings; a ref rooted at a `ref`/`mut_ref`
+  parameter, `self`, or a global remains fine. This is a
+  provenance check, not a lifetime system: a ref stored into a
+  container or field and read back loses its provenance.
+- The native backend (x86_64 and AArch64) now frees displaced
+  aggregate/str values deterministically instead of leaking
+  them: `Vec.set`/`clear`, `Map.set` overwrite (including the
+  duplicate incoming key), `Map.remove`/`clear`, duplicate
+  `Set.add`, `Set.remove`/`clear`, and field, global and
+  closure-capture overwrites. `Vec.pop`/`remove_at` transfer
+  ownership to the receiving slot. Verified by the ASan/UBSan/
+  LeakSanitizer runtime test (`make check-xprt`) and a native
+  churn case checked against the transpiler oracle. The LLVM
+  backend still uses process-lifetime allocation for aggregates.
+
+### Changed
+
+- Borrow diagnostics teach place paths: `error[XP3002]` names
+  both aliased places (`h.c`, `v[i]` — identical name indices
+  now count as the same place) and suggests binding a copy of
+  the exact place; a binding holding a forwarded ref counts as
+  borrowing its origin. `--explain XP3002`/`XP3005` updated.
+
 ## [0.1.2] - 2026-12-12
 
 ### Added

@@ -92,6 +92,57 @@ int main(void) {
     CHECK(xprt_hset_len((XpHSet*)scopy) == 2);
     xprt_agg_free(scopy, "S<s>");
 
+    /* Displaced-element freeing: set/clear/remove/duplicate
+       operations free the word the container stops owning.
+       Under ASan/LSan any leak or double free here fails. */
+    for (int iter = 0; iter < 5000; iter++) {
+        XpVec* dv = xprt_vec_new();
+        xprt_vec_push(dv, (void*)(uintptr_t)owned_str("a"));
+        xprt_vec_set_free(dv, 0, (void*)(uintptr_t)owned_str("b"), "s");
+        xprt_vec_push(dv, (void*)(uintptr_t)owned_str("c"));
+        xprt_vec_clear_free(dv, "s");
+        CHECK(xprt_vec_len(dv) == 0);
+        xprt_vec_free(dv);
+
+        XpHMap* dm = xprt_hmap_new(1);
+        XpVec* inner1 = xprt_vec_new();
+        xprt_vec_push(inner1, owned_str("x"));
+        xprt_hmap_set_free(dm, (uint64_t)(uintptr_t)owned_str("k"),
+                           (uint64_t)(uintptr_t)inner1, "s", "V<s>");
+        XpVec* inner2 = xprt_vec_new();
+        xprt_vec_push(inner2, owned_str("y"));
+        /* overwrite: old value + duplicate incoming key freed */
+        xprt_hmap_set_free(dm, (uint64_t)(uintptr_t)owned_str("k"),
+                           (uint64_t)(uintptr_t)inner2, "s", "V<s>");
+        CHECK(xprt_hmap_len(dm) == 1);
+        XpStr* lookup_k = xprt_str_new("k");
+        CHECK(xprt_hmap_remove_free(dm,
+                  (uint64_t)(uintptr_t)lookup_k, "s", "V<s>") == 1);
+        xprt_str_release(lookup_k);
+        xprt_hmap_set_free(dm, (uint64_t)(uintptr_t)owned_str("z"),
+                           (uint64_t)(uintptr_t)owned_str("w"), "s", "s");
+        xprt_hmap_clear_free(dm, "s", "s");
+        CHECK(xprt_hmap_len(dm) == 0);
+        xprt_hmap_free(dm);
+
+        XpHSet* ds = xprt_hset_new(1);
+        CHECK(xprt_hset_add_free(ds,
+                  (uint64_t)(uintptr_t)owned_str("one"), "s") == 1);
+        /* duplicate: incoming copy freed, set unchanged */
+        CHECK(xprt_hset_add_free(ds,
+                  (uint64_t)(uintptr_t)owned_str("one"), "s") == 0);
+        CHECK(xprt_hset_len(ds) == 1);
+        XpStr* lookup_one = xprt_str_new("one");
+        CHECK(xprt_hset_remove_free(ds,
+                  (uint64_t)(uintptr_t)lookup_one, "s") == 1);
+        xprt_str_release(lookup_one);
+        xprt_hset_add_free(ds, (uint64_t)(uintptr_t)owned_str("two"), "s");
+        xprt_hset_clear_free(ds, "s");
+        CHECK(xprt_hset_len(ds) == 0);
+        xprt_hset_free(ds);
+        if (failures) return 1;
+    }
+
     /* NULL / scalar / pointer descriptors are no-ops. */
     xprt_agg_free(NULL, nested);
     xprt_agg_free((void*)(uintptr_t)42, "i");

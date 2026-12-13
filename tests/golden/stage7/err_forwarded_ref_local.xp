@@ -1,0 +1,7 @@
+pulse ident(v: ref Vec<int>) -> ref Vec<int> { return v }
+pulse bad() -> ref Vec<int> {
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    xs.push(7)
+    return ident(xs)
+}
+pulse main() { shadow r = bad() beam r.get(0) }
