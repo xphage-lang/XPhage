@@ -62,7 +62,7 @@ pulse client_mode(args: Vec<str>) {
     shadow served1 = false
     while round1 < 3 && !served1 {
         atom port1 = 18450 + round1
-        os_exec_detach(f"(printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nhello'; sleep 10) | PATH=/usr/local/bin:$PATH $(command -v eopenssl36 || command -v eopenssl35 || command -v eopenssl34 || command -v openssl) s_server -tls1_2 -accept {port1} -cert {cert} -key {key} -naccept 1 -quiet >/dev/null 2>&1")
+        os_exec_detach(f"(sleep 1; printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nhello'; sleep 10) | PATH=/usr/local/bin:$PATH $(command -v eopenssl36 || command -v eopenssl35 || command -v eopenssl34 || command -v openssl) s_server -tls1_2 -accept {port1} -cert {cert} -key {key} -naccept 1 -quiet >/dev/null 2>&1")
         shadow attempt1 = 0
         while attempt1 < 10 && !served1 {
             os_sleep(500)
@@ -90,7 +90,7 @@ pulse client_mode(args: Vec<str>) {
     }
     os_sleep(300)
     // 2. System-CA verification must reject the self-signed cert.
-    os_exec_detach(f"(printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nhello'; sleep 10) | PATH=/usr/local/bin:$PATH $(command -v eopenssl36 || command -v eopenssl35 || command -v eopenssl34 || command -v openssl) s_server -tls1_2 -accept 18444 -cert {cert} -key {key} -naccept 1 -quiet >/dev/null 2>&1")
+    os_exec_detach(f"(sleep 1; printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\nConnection: close\\r\\n\\r\\nhello'; sleep 10) | PATH=/usr/local/bin:$PATH $(command -v eopenssl36 || command -v eopenssl35 || command -v eopenssl34 || command -v openssl) s_server -tls1_2 -accept 18444 -cert {cert} -key {key} -naccept 1 -quiet >/dev/null 2>&1")
     os_sleep(700)
     shadow h2: Vec<str> = spawn Vec<str> { }
     probe https_request_full("127.0.0.1", 18444, "GET", "/", h2, "") {
