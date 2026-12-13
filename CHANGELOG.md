@@ -105,18 +105,15 @@ of the release notes, not an afterthought.
   at the first NUL byte, and `io_read` / `io_read_bytes` return
   the file's exact bytes: both directions are length-aware now.
 
-- The root `Dockerfile` is current with v0.1.2 again: the
-  `XPHAGE_VERSION` defaults and header examples said 0.1.1, so a
-  plain `docker build .` failed the version-match guard (CI and
-  the Docker workflow pass the build argument, which is why the
-  release image built). The build-stage smoke test now runs the
-  XIL native backend on AArch64 as well as x86_64, matching the
-  AArch64 native parity shipped in v0.1.2, and `DOCKERHUB.md`
-  no longer calls the native backend x86_64-only. The image
-  smoke test also exercises the `regex`, `datetime` and Echo
+- The Docker image build is guarded against version drift: the
+  root `Dockerfile` `XPHAGE_VERSION` defaults and header
+  examples track the release version, the build-stage smoke
+  test runs the XIL native backend on AArch64 as well as
+  x86_64 and exercises the `regex`, `datetime` and Echo
   (`task`) modules on every backend, and
-  `scripts/cut-release.sh` now fails preflight when a Dockerfile
-  `XPHAGE_VERSION` default disagrees with the release tag.
+  `scripts/cut-release.sh` fails release preflight when a
+  Dockerfile `XPHAGE_VERSION` default disagrees with the
+  release tag.
 
 - Returning a `ref`/`mut_ref` forwarded through another call is
   now `error[XP3005]` when the borrow ultimately roots at a
@@ -169,6 +166,27 @@ of the release notes, not an afterthought.
   now count as the same place) and suggests binding a copy of
   the exact place; a binding holding a forwarded ref counts as
   borrowing its origin. `--explain XP3002`/`XP3005` updated.
+
+### Known gaps
+
+- Ownership checking is a provenance check, not a lifetime
+  system: there is no full lifetime or aliasing proof, and a
+  ref stored into a container or field and read back loses its
+  provenance. Rust-level memory safety remains the goal, not a
+  claim made for this release.
+- Echo results carry `int`, `str`, `float`, or `bool`;
+  aggregate results are returned as a handle, index, or encoded
+  `str`.
+- Graphics text uses a built-in bitmap font, images are
+  uncompressed BMP, and audio is PCM WAV; TrueType/Unicode
+  shaping and PNG/JPEG/MP3/OGG decoding are not included.
+- Repeated string append (`s = s + "x"`) copies the string and
+  is quadratic; `Map` is an ordered map, not a hash map. Both
+  costs are measured in `benchmarks/RESULTS.md`.
+- The XIL native backend has no optimization pass yet and
+  hard-errors on unsupported constructs, naming the construct.
+- The language server uses full document sync; hover and
+  go-to-definition resolve declarations in the current file.
 
 ## [0.1.2] - 2026-12-12
 

@@ -23,9 +23,9 @@
 
 ## What is XPhage?
 
-**XPhage** is a compiled, statically-typed, multi-paradigm programming language with **three main backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), and a native **LLVM** backend — plus XIL's own native codegen (`--backend=xil-native`, x86_64 and AArch64 Linux, at parity across the language and standard-library surface). The same program produces the same observable behaviour on the three main backends; the golden test suite (311 / 312 / 311 checks, plus a 43-check xil-native harness) enforces it on every change.
+**XPhage** is a compiled, statically-typed, multi-paradigm programming language with **three main backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), and a native **LLVM** backend — plus XIL's own native codegen (`--backend=xil-native`, x86_64 and AArch64 Linux, at parity across the language and standard-library surface). The same program produces the same observable behaviour on the three main backends; the golden test suite (332 / 333 / 332 checks, plus a 48-check xil-native harness and a 54-check AArch64 harness) enforces it on every change.
 
-v0.1.0 is the **first real stable release**. v0.1.2 brings aggregate values and deterministic aggregate freeing to the XIL native backend, an AArch64 native target at parity with x86_64, readiness-based async IO, Echoes with cooperative cancellation, and stronger borrow/lifetime diagnostics; v0.1.1 added closures/function values, XIL native codegen, a real `crypt` module, OS-thread concurrency (`task`) and a basic graphics binding (`gfx`) — see [`CHANGELOG.md`](CHANGELOG.md). The long-term vision reaches from CLI tools to AI inference to cross-platform GPU UI — this release ships the verified core of that vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
+v0.1.0 is the **first real stable release**. v0.1.3 adds WebSocket, HTTP keep-alive and cookies, typed Echo results, graphics text/image/audio, the `xphage fmt` / `doc` / `lsp` tooling subcommands, a tri-modular signature/body split, chained method calls on call results, and measured benchmarks against C and Rust. v0.1.2 brought aggregate values and deterministic aggregate freeing to the XIL native backend, an AArch64 native target at parity with x86_64, readiness-based async IO, Echoes with cooperative cancellation, and stronger borrow/lifetime diagnostics; v0.1.1 added closures/function values, XIL native codegen, a real `crypt` module, OS-thread concurrency (`task`) and a basic graphics binding (`gfx`) — see [`CHANGELOG.md`](CHANGELOG.md). The long-term vision reaches from CLI tools to AI inference to cross-platform GPU UI — this release ships the verified core of that vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
 
 ```xphage
 // XPhage — one language, three backends that agree
@@ -294,15 +294,18 @@ All implemented stdlib modules are `.xh` files — written in XPhage, not C++ �
 
 ```xphage
 ~link "core"         // Option/Result, Ordering/cmp, Default/Clone/Display/Debug, checked numerics, fmt
-~link "string"       // search/slice/case/trim/split/join/replace, Result-returning parsing (no regex)
+~link "string"       // search/slice/case/trim/split/join/replace, Result-returning parsing
+~link "regex"        // linear-time Thompson NFA, captures, flags i/m/s
+~link "datetime"     // UTC ISO 8601 parse/format, fixed offsets
+~link "csv"          // RFC 4180 parse/stringify
 ~link "math"         // libm trig/exp/log/pow/sqrt, Vec2/Vec3, Vec<float> statistics, explicit-state Rng
 ~link "io"           // file/dir/path/console I/O — Result<_, IoError> everywhere
 ~link "os"           // platform, env, process, argv, UTC time (no signals yet)
 ~link "collections"  // typed generic helpers over builtin Vec/Map/Set
 ~link "json"         // full JSON parse/serialize, Result<Json, JsonError>
-~link "net"          // blocking TCP/UDP, DNS, HTTP/HTTPS client + server, binary-safe (no WebSocket yet)
-~link "task"         // OS-thread tasks: spawn/join, bounded channels, atomic int, mutex
-~link "gfx"          // window + 2D/GL-triangle drawing via runtime-loaded SDL2/OpenGL
+~link "net"          // TCP/UDP, DNS, HTTP/HTTPS, WebSocket, keep-alive, cookies, binary-safe
+~link "task"         // OS-thread tasks, channels, atomic int, mutex, typed Echoes
+~link "gfx"          // window, 2D/GL drawing, bitmap text, BMP images, WAV audio (SDL2)
 ~link "crypt"        // SHA/HMAC/AES-GCM/RSA/Ed25519/X25519 via runtime-loaded OpenSSL
 ```
 
@@ -397,7 +400,7 @@ probe echo_once() {
 }
 ```
 
-Also included: UDP datagrams, `dns_resolve`, per-socket timeouts, a full HTTP client (`http_get`, `http_post`, `http_request_full` — methods, headers, bodies, chunked decoding), URL parsing and fetching (`url_parse`, `http_get_url`, `https_get_url`), redirect following (`http_request_follow`), a blocking HTTP server (`http_server_listen`, `http_server_accept`, `http_respond_json`) with a concurrent variant (`http_server_serve_concurrent` — one OS task per exchange), and TLS/HTTPS via OpenSSL loaded at runtime (`https_get`, `https_post`, `https_server_accept`; certificate verification on by default, `*_insecure` is explicit opt-in). Payloads are binary-safe: embedded NUL bytes round-trip whole over TCP, UDP, TLS and HTTP bodies. No WebSocket, cookies or keep-alive yet — roadmap items, removed from the old stub rather than faked.
+Also included: UDP datagrams, `dns_resolve`, per-socket timeouts, a full HTTP client (`http_get`, `http_post`, `http_request_full` — methods, headers, bodies, chunked decoding), URL parsing and fetching (`url_parse`, `http_get_url`, `https_get_url`), redirect following (`http_request_follow`), a blocking HTTP server (`http_server_listen`, `http_server_accept`, `http_respond_json`) with a concurrent variant (`http_server_serve_concurrent` — one OS task per exchange), and TLS/HTTPS via OpenSSL loaded at runtime (`https_get`, `https_post`, `https_server_accept`; certificate verification on by default, `*_insecure` is explicit opt-in). Payloads are binary-safe: embedded NUL bytes round-trip whole over TCP, UDP, TLS and HTTP bodies. WebSocket client and server (`ws_connect` / `ws_server_accept`, RFC 6455, with `wss_*` TLS variants), persistent HTTP keep-alive connections (`http_connect` / `https_connect`), and a `CookieJar` with RFC 6265 domain/path/secure/expiry rules ship in v0.1.3.
 
 ### crypt — real in v0.1.1; ai — roadmap
 
@@ -582,17 +585,17 @@ Release archives cover five platforms — Linux x86_64/ARM64, macOS arm64 (Intel
 Toolchains are managed by **xforge** ([xphage-lang/xforge](https://github.com/xphage-lang/xforge), also written in XPhage):
 
 ```bash
-xforge install 0.1.2   # install a toolchain version
+xforge install 0.1.3   # install a toolchain version
 xforge list            # installed toolchains (* = current)
-xforge use 0.1.2       # set the global default
+xforge use 0.1.3       # set the global default
 xforge current         # print the global default version
 ```
 
 **Verify:**
 
 ```bash
-xphage --version   # XPhage Language v0.1.2
-xpm version        # xpm 0.1.0
+xphage --version   # XPhage Language v0.1.3
+xpm version        # xpm 0.1.6
 ```
 
 **First project:**
@@ -648,6 +651,9 @@ xphage --emit=ast main.xp     # AST dump
 xphage --emit=llvm main.xp    # LLVM IR (LLVM build)
 
 # Tools
+xphage fmt main.xp            # formatter (--check for CI)
+xphage doc --check-examples main.xh   # API docs from /// comments
+xphage lsp                    # language server (stdio)
 xphage repl
 xphage --libs                 # list standard library modules
 xphage --version
@@ -665,11 +671,11 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 |-------|----------|--------|
 | **Core language** | Lexer, parser, AST, `forge`/`nexus`/`impl`, `probe`/`diverge`, f-strings, pipeline `\|>`, `flux` + `emit`/`absorb`, tri-modular files + `.xp` + `split` | ✅ Shipped in v0.1.0 |
 | **Type system** | **Full generics** — `pulse largest<T>`, generic forges/enums, trait bounds, typed `Vec<T>`/`Map<K,V>`/`Set<T>`, composite collection storage, `Option`/`Result`, `own`/`ref`/`mut_ref`, `?` propagation | ✅ Shipped in v0.1.0 |
-| **Backends** | C++17 transpiler, XIL (IR → C++), **LLVM native backend** — identical observable semantics, golden-suite enforced; **XIL native** (IR → x86_64/AArch64 ELF with aggregate values and closures) | ✅ Shipped in v0.1.2 |
-| **Standard library** | `core`, `string`, `math`, `io`, `os`, `collections`, `json`, `net`, plus `crypt`, `task` and `gfx` (v0.1.1) — written in XPhage, zero declared-only (`ai`/`solver` remain declared-only) | ✅ Shipped in v0.1.0 / v0.1.1 |
+| **Backends** | C++17 transpiler, XIL (IR → C++), **LLVM native backend** — identical observable semantics, golden-suite enforced; **XIL native** (IR → x86_64/AArch64 ELF with aggregate values and closures) | ✅ Shipped in v0.1.2, hardened in v0.1.3 |
+| **Standard library** | `core`, `string`, `math`, `io`, `os`, `collections`, `json`, `net`, `crypt`, `task`, `gfx`, `csv`, `regex`, `datetime` — written in XPhage (`ai`/`solver` remain declared-only) | ✅ Shipped, expanded through v0.1.3 |
 | **Ecosystem** | XPM (package manager), Spore (registry index + validator + site), xforge (toolchain manager) — all written in XPhage | ✅ Shipped in v0.1.0 |
 | **Distribution** | Multiplatform GitHub Releases, checksum-verified installer, per-platform runtime binary | ✅ Shipped in v0.1.0 |
-| **Language completeness** | Closures/function values, `crypt`, OS-thread concurrency (`task`) and basic graphics (`gfx`, incl. Vulkan enumeration/compute — no swapchain yet) land in v0.1.1; a full async/await runtime, signals and `ai` (model runtime) remain; readiness-based async IO and Echoes ship in v0.1.2 | 🔜 Roadmap (partial) |
+| **Language completeness** | Closures/function values, `crypt`, OS-thread concurrency (`task`) and basic graphics (`gfx`, incl. Vulkan enumeration/compute — no swapchain yet) land in v0.1.1; a full async/await runtime, signals and `ai` (model runtime) remain; readiness-based async IO and Echoes ship in v0.1.2; WebSocket/keep-alive/cookies, typed Echoes, gfx text/image/audio and fmt/doc/lsp tooling ship in v0.1.3 | 🔜 Roadmap (partial) |
 | **Fusion UI** | GPU backends — Vulkan (Android/Linux), Metal (iOS/macOS), WebGPU (Web), OpenGL fallback; the `.xui` layer already exists in the compiler | 🔜 Roadmap |
 | **NPU/GPU Compute** | `accelerate` keyword, SIMD auto-vectorization, GPU kernels | 🔜 Roadmap |
 | **Bare Metal** | no-std, OS kernel mode, interrupt handlers, hardware registers, page tables | 🔜 Roadmap |
@@ -681,7 +687,7 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 |----------|--------|
 | CLI tools & automation | ✅ **Ready** — argv, env, process execution, file I/O |
 | Data processing | ✅ **Ready** — typed collections, JSON, statistics |
-| Backend / networking | 🟡 **Partial** — blocking TCP/UDP + HTTP/HTTPS client and server (OpenSSL), one OS-thread task per connection via `task`; no async I/O yet |
+| Backend / networking | 🟡 **Partial** — TCP/UDP + HTTP/HTTPS client and server (OpenSSL), WebSocket, keep-alive, cookies, readiness-based async IO, one OS-thread task per connection via `task`; no event-loop async/await runtime yet |
 | AI/ML inference | 🔜 Roadmap — `ai` module is declared-only |
 | Desktop GUI app | 🔜 Roadmap — Fusion UI |
 | Web app (WASM) | 🔜 Roadmap |
@@ -692,19 +698,19 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 
 ## Ecosystem
 
-The compiler is at v0.1.2; every tool is in its own repository under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
+The compiler is at v0.1.3; every tool is in its own repository under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
 
 | Tool | Description | Status |
 |------|-------------|--------|
-| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler, backends (transpiler / XIL / XIL native / LLVM), standard library | ✅ v0.1.2 |
-| [`xpm`](https://github.com/xphage-lang/XPM) | Package manager — written in XPhage | ✅ v0.1.0 |
+| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler, backends (transpiler / XIL / XIL native / LLVM), standard library, `fmt`/`doc`/`lsp` subcommands | ✅ v0.1.3 |
+| [`xpm`](https://github.com/xphage-lang/XPM) | Package manager — written in XPhage | ✅ v0.1.6 |
 | [`Spore`](https://github.com/xphage-lang/Spore) | Registry index + validator + discovery site ([xphage-lang.github.io/Spore](https://xphage-lang.github.io/Spore)) | ✅ v0.1.0 |
-| [`xforge`](https://github.com/xphage-lang/xforge) | Toolchain installer + version manager — written in XPhage | ✅ v0.1.0 |
-| `xphage-lsp` | Language Server Protocol — in-tree under `tools/` | 🔄 In progress |
-| `xphage-fmt` | Code formatter — in-tree under `src/tools/` | 🔄 In progress |
-| `xphage-doc` | Documentation generator — in-tree under `tools/` | 🔄 In progress |
+| [`xforge`](https://github.com/xphage-lang/xforge) | Toolchain installer + version manager — written in XPhage | ✅ v0.1.1 |
+| `xphage lsp` | Language Server Protocol — compiler subcommand ([docs/tooling.md](docs/tooling.md)) | ✅ v0.1.3 |
+| `xphage fmt` | Code formatter — compiler subcommand | ✅ v0.1.3 |
+| `xphage doc` | Documentation generator — compiler subcommand | ✅ v0.1.3 |
 | `xphage-test` | Test runner — in-tree under `tools/` | 🔄 In progress |
-| VS Code Extension | Syntax highlighting for `.xp0`/`.xh`/`.xui` (`package.json` in-tree) | 🔄 In progress |
+| [VS Code extension](https://github.com/xphage-lang/vscode-xphage) | Highlighting, diagnostics, completion, hover, definition, formatting for `.xp`/`.xh`/`.xui`/`.xp0` (install from the repository; not yet on the Marketplace) | ✅ v0.1.0 |
 
 ---
 

@@ -1,9 +1,9 @@
 # XPhage Language Manual
 
-Status: v0.1.2. Everything described as working in this manual is
+Status: v0.1.3. Everything described as working in this manual is
 covered by the golden test suite (`tests/golden/`, currently
-311 transpiler / 312 LLVM / 311 XIL checks, all passing, plus the
-43-check xil-native harness in `tests/native/`) or by
+332 transpiler / 333 LLVM / 332 XIL checks, all passing, plus the
+48-check xil-native harness and 54-check AArch64 harness in `tests/native/`) or by
 `library/README.md`'s measured module status. Features that are not
 implemented are marked **roadmap** and are not usable today.
 
@@ -356,7 +356,7 @@ use-after-free) panics by name. Identical on transpiler, XIL and
 LLVM and xil-native (including the `Option`-returning
 `task_recv`). This is threads,
 not async/await: blocking calls block their task, there is no
-event loop, futures, cancellation or async I/O, a panic in any
+event loop or async/await runtime, a panic in any
 task exits the process (101), and unjoined tasks die
 unspecifiedly at process exit — join before `main` returns.
 Shared mutable captures/globals need a mutex/atomic/channel.
@@ -404,10 +404,10 @@ Full, measured status: `library/README.md`.
 | JSON | `"json"` | `json_parse` -> `Result<Json, JsonError>` (position + message), `json_stringify` / `json_stringify_pretty` (sorted keys), constructors/builders, `Option` accessors, `json_equal`; numbers are `float` with the documented 6-significant-digit rule |
 | Collections | `"collections"` | Typed generic helpers over builtin `Vec`/`Map`/`Set`: `map_get` (returns `Option`), `set_union/intersect/diff`, `vec_sorted/dedup`, `freq_of`, `group_pairs` |
 | OS | `"os"` | `os_platform`, `os_env_get/set`, process/cwd, UTC time, program arguments (`os_argc`/`os_arg`/`os_args`; index 0 is the program name). No signals yet |
-| Task | `"task"` | OS-thread concurrency: `task_spawn`/`task_join`, bounded int channels, atomic int, closure-guarded mutex, `task_map_int` (threads, not async/await) |
-| Network | `"net"` | TCP/UDP sockets, HTTP client + server (incl. `url_parse`/`http_get_url`/`https_get_url`, `http_request_follow` redirects, `http_server_serve_concurrent` one-task-per-exchange), TLS/HTTPS (OpenSSL loaded at runtime, verification on by default); payloads are binary-safe (embedded NULs round-trip); fallible calls return `Result<_, IoError>` |
+| Task | `"task"` | OS-thread concurrency: `task_spawn`/`task_join`, bounded int channels, atomic int, closure-guarded mutex, `task_map_int`, Echoes with cooperative cancellation and typed `EchoStr`/`EchoFloat`/`EchoBool` results (threads, not async/await) |
+| Network | `"net"` | TCP/UDP sockets, HTTP client + server (incl. `url_parse`/`http_get_url`/`https_get_url`, `http_request_follow` redirects, `http_server_serve_concurrent` one-task-per-exchange), TLS/HTTPS (OpenSSL loaded at runtime, verification on by default), WebSocket client/server (RFC 6455, `ws_*`/`wss_*`), HTTP keep-alive connections and a `CookieJar` (RFC 6265 rules), readiness-based async IO; payloads are binary-safe (embedded NULs round-trip); fallible calls return `Result<_, IoError>` |
 | Cryptography | `"crypt"` | **Real in v0.1.1** — SHA-256/512 (SHA-1/MD5 legacy), HMAC-SHA256, AES-256-GCM, RSA OAEP/PSS, Ed25519, X25519, secure random, UUID v4/v7, hex/base64/base32; OpenSSL EVP loaded at runtime, never hand-rolled, loud panic if OpenSSL 3/4 is absent. `argon2_*`/`bcrypt_*`/`hash_blake3` were removed, not declared |
-| Graphics | `"gfx"` | Window + 2D drawing + basic GL triangles over SDL2/OpenGL loaded at runtime (no link dependency; `gfx_available()`/`gfx_last_error()` when SDL2 is absent); packed-int colors, keyboard/mouse, pixel readback; Vulkan enumeration + compute buffer (`gfx_vk_*`, runtime-loaded loader, named error without a driver; no swapchain/rendering or custom shaders yet). Basic binding, not Fusion UI |
+| Graphics | `"gfx"` | Window + 2D drawing + basic GL triangles over SDL2/OpenGL loaded at runtime (no link dependency; `gfx_available()`/`gfx_last_error()` when SDL2 is absent); packed-int colors, keyboard/mouse, pixel readback, bitmap-font text (`gfx_text`), BMP image load/blit, PCM WAV audio; Vulkan enumeration + compute buffer (`gfx_vk_*`, runtime-loaded loader, named error without a driver; no swapchain/rendering or custom shaders yet). Basic binding, not Fusion UI |
 | AI/ML | `"ai"` | **Declared only** — no implementation yet |
 | Solver | `"solver"` | **Declared only** — placeholder |
 
@@ -437,6 +437,9 @@ xphage --backend=xil  <file>   Compile + run via the XIL backend
 xphage --backend=xil-native <file>  XIL native (x86_64/AArch64 ELF, no LLVM/C++)
 xphage --explain XP3001        Long-form diagnostic explanation
 xphage --explain               List explainable diagnostic codes
+xphage fmt [--check] <files>   Format (idempotent, stdlib style)
+xphage doc [--check-examples] <files>  API docs from /// comments
+xphage lsp                     Language server over stdio
 xphage --libs                  List stdlib modules
 xphage -O <file>               Optimised build
 xphage -v <file>               Verbose
@@ -453,11 +456,10 @@ Implemented and golden-tested on every change:
 |---|---|
 | Transpiler (AST) | AST → C++17 → g++ → native binary |
 | XIL | AST → XPIR → C++17 → native binary |
-| XIL native | AST → XPIR → x86_64 ELF64 object → native binary (no LLVM, no C++; x86_64 Linux only, subset of the language — unsupported constructs are a hard error naming the construct, never a silent fallback; `tests/native/`) |
+| XIL native | AST → XPIR → x86_64/AArch64 ELF64 object → native binary (no LLVM, no C++; Linux, subset of the language — unsupported constructs are a hard error naming the construct, never a silent fallback; `tests/native/`) |
 | LLVM | AST → LLVM IR → native binary (build with `make LLVM=1 LLVM_ROOT=<dir>`) |
 
-Roadmap (not implemented): Fusion UI GPU backends, ARM64 XIL
-native codegen, async/await runtime, generic nexuses with
+Roadmap (not implemented): Fusion UI GPU backends, async/await runtime, generic nexuses with
 associated types, dynamic dispatch (`dyn`), NPU/GPU `accelerate`,
 bare-metal/no-std mode, self-hosting. `ai` and `solver` remain
 declared-only. See `docs/STDLIB_ROADMAP.md` for the measured
