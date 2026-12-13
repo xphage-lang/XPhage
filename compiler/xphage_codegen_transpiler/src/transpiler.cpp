@@ -4545,7 +4545,10 @@ private:
                     if (all_known) set_reg_type(ins.dest, tup);
                     return;
                 }
-                size_t sep = ins.extra.find("::");
+                // Realm-qualified enum extra is
+                // "Geometry::Shape::Square": enum name is all
+                // but the last segment.
+                size_t sep = ins.extra.rfind("::");
                 std::string enum_name = (sep == std::string::npos) ? ins.extra
                                                                      : ins.extra.substr(0, sep);
                 if (enums_.decls.count(enum_name)) {
@@ -5437,7 +5440,10 @@ private:
                 // "EnumName::VariantName" needs to become
                 // "EnumName::make_VariantName", not a flattened
                 // "EnumName_VariantName" identifier.
-                size_t sep = ins.extra.find("::");
+                // Realm-qualified enum: extra is
+                // "Geometry::Shape::Square" — the variant is the
+                // last segment, the enum name everything before it.
+                size_t sep = ins.extra.rfind("::");
                 if (sep == std::string::npos) return;
                 std::string enum_name   = xil_cpp_name(ins.extra.substr(0, sep));
                 std::string variant_name = xil_cpp_name(ins.extra.substr(sep + 2));
