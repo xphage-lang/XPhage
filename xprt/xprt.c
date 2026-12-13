@@ -3367,6 +3367,15 @@ int64_t xprt_net_tcp_connect(const char* host, int64_t port) {
                 xp_net_close_sock(fd);
                 continue;
             }
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLERR)) {
+                saved = ECONNRESET;
+                xp_net_close_sock(fd);
+                continue;
+            }
 #endif
             out = (int64_t)fd;
             break;
