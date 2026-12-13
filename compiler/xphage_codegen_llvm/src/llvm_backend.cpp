@@ -255,6 +255,10 @@ public:
     // alloca holding the struct itself. Scoped to the function being
     // generated (see the guard in gen_pulse).
     std::unordered_map<std::string, std::string> self_forge_;
+    // Pulse currently being generated (qualified name), so a bare
+    // realm-member type or pulse name used inside its realm
+    // resolves to that realm's member.
+    std::string cur_fn_name_;
 
     // ── By-reference forge parameters (`ref Rng` / `mut_ref Rng`) ──
     // A forge passed by value is a struct value; a forge passed via
@@ -805,6 +809,45 @@ public:
     }
 
     // ── Type helpers ──────────────────────────────────────────
+    // Resolve a bare type name written inside a realm to the
+    // realm-qualified declaration (`Shape` inside
+    // `Geometry::area` -> `Geometry::Shape`); two realms may
+    // declare same-named types, so the enclosing pulse's realm
+    // wins, then a unique suffix match.
+    std::string resolve_type_name(const std::string& t) {
+        if (forge_types.count(t) || enum_types.count(t) ||
+            enum_decls.count(t) || forge_decls.count(t)) return t;
+        if (t.find("::") != std::string::npos) return t;
+        auto known = [&](const std::string& q) {
+            return forge_types.count(q) || enum_types.count(q) ||
+                   enum_decls.count(q) || forge_decls.count(q);
+        };
+        std::string cur = cur_fn_name_;
+        for (size_t cc = cur.rfind("::"); cc != std::string::npos;
+             cc = cur.rfind("::", cc - 1)) {
+            std::string cand = cur.substr(0, cc + 2) + t;
+            if (known(cand)) return cand;
+            if (cc == 0) break;
+        }
+        std::string found;
+        auto scan = [&](const auto& m) {
+            for (auto& kv : m) {
+                const std::string& k = kv.first;
+                if (k.size() > t.size() + 2 &&
+                    k.compare(k.size() - t.size(), t.size(), t) == 0 &&
+                    k.compare(k.size() - t.size() - 2, 2, "::") == 0) {
+                    if (!found.empty() && found != k) { found = ""; return false; }
+                    found = k;
+                }
+            }
+            return true;
+        };
+        if (scan(forge_types) && scan(enum_types) &&
+            scan(enum_decls) && scan(forge_decls) && !found.empty())
+            return found;
+        return t;
+    }
+
     Type* xp_type(const std::string& t_in) {
         std::string t = xphage::fntype::strip_qualifiers(t_in);
         // Closure: fat pointer {fn, env}.
@@ -833,8 +876,11 @@ public:
         // LLVM's opaque-pointer model means the pointee type doesn't
         // need to be resolved here — any pointer is just `ptr`.
         if (t.size() > 1 && t[0] == '*')                    return opaque_ptr();
-        if (forge_types.count(t))                          return forge_types.at(t);
-        if (enum_types.count(t))                           return enum_types.at(t).type;
+        {
+            std::string rt = resolve_type_name(t);
+            if (forge_types.count(rt))                     return forge_types.at(rt);
+            if (enum_types.count(rt))                      return enum_types.at(rt).type;
+        }
         if (!vec_elem_type(t).empty())                     return opaque_ptr();
         // Map<K, V> / Set<T> are runtime handles (XpHMap/XpHSet),
         // like Vec: one opaque pointer, element types tracked
@@ -899,6 +945,23 @@ public:
             if (it != scopes[i].fns.end()) return it->second;
         }
         if (auto* f = M.getFunction(name)) return f;
+        // Unqualified call inside a realm resolves to that
+        // realm's member pulse (`make(...)` inside `Geo::via`
+        // -> `Geo::make`), even when another realm declares a
+        // same-named pulse.
+        if (name.find("::") == std::string::npos) {
+            std::string cur = cur_fn_name_;
+            for (size_t cc = cur.rfind("::"); cc != std::string::npos;
+                 cc = cur.rfind("::", cc - 1)) {
+                std::string cand = cur.substr(0, cc + 2) + name;
+                for (int i = (int)scopes.size()-1; i >= 0; i--) {
+                    auto it = scopes[i].fns.find(cand);
+                    if (it != scopes[i].fns.end()) return it->second;
+                }
+                if (auto* f = M.getFunction(cand)) return f;
+                if (cc == 0) break;
+            }
+        }
         // Renamed pulses (`abs` -> xp_abs) live under their symbol
         // name in the module; the registry above normally finds
         // them first, this is the fallback for a missed entry.
@@ -4307,8 +4370,10 @@ public:
     // "load through a pointer when a struct is expected" work unchanged.
     // Returns nullptr when `enum_name` is not a registered enum, so the
     // caller can fall through to ordinary call/member handling.
-    Value* gen_enum_construct(const std::string& enum_name, const std::string& vname,
+    Value* gen_enum_construct(const std::string& enum_name_in, const std::string& vname,
                               const std::vector<ASTNodePtr>& args) {
+        // Bare enum name inside its realm resolves qualified.
+        std::string enum_name = resolve_type_name(enum_name_in);
         auto eit = enum_types.find(enum_name);
         if (eit == enum_types.end()) return nullptr;
         const EnumInfo& e = eit->second;
@@ -5629,6 +5694,13 @@ public:
     // ── Pulse (function) codegen ──────────────────────────────
     Function* gen_pulse(const ASTNode& n, const std::string& receiver = "") {
         std::string  name   = n.value.empty() ? "main" : n.value;
+        struct CurFnGuard {
+            std::string& m; std::string saved;
+            CurFnGuard(std::string& mm, const std::string& v)
+                : m(mm), saved(mm) { m = v; }
+            ~CurFnGuard() { m = saved; }
+        } cur_fn_guard(cur_fn_name_,
+                       receiver.empty() ? name : receiver + "::" + name);
         std::string  ret_tn = n.extra2;
         bool is_main = (name == "main");
 
@@ -5926,6 +5998,7 @@ public:
                 continue;
             }
             if (top->kind == NodeKind::ForgeDecl || top->kind == NodeKind::NexusDecl ||
+                top->kind == NodeKind::EnumDecl ||
                 top->kind == NodeKind::PulseDecl || top->kind == NodeKind::AsyncPulseDecl) {
                 auto qualified = std::make_shared<ASTNode>(*top);
                 qualified->value = prefix + "::" + top->value;
@@ -6022,6 +6095,7 @@ public:
             if (top->kind == NodeKind::PulseDecl ||
                 top->kind == NodeKind::AsyncPulseDecl) {
                 std::string nm = top->value.empty() ? "main" : top->value;
+                cur_fn_name_ = nm;
                 // Create forward decl. Parameter types MUST be computed
                 // exactly as gen_pulse computes them (param_llvm_type),
                 // or a by-reference forge parameter makes this
