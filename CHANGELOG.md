@@ -23,6 +23,8 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-13
+
 ### Added
 
 - Tooling subcommands in the compiler binary: `xphage fmt`
