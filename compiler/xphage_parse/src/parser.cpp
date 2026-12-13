@@ -780,8 +780,23 @@ ASTNodePtr Parser::parse_impl_decl() {
         return check(IDENTIFIER) || check(TYPE_INT) || check(TYPE_FLOAT) ||
                check(TYPE_BOOL) || check(TYPE_STR);
     };
+    // A realm-qualified name (`impl Geo::Vec2`, `impl Geo::Noisy
+    // for Geo::Vec2`) keeps its full `A::B::C` path as the flat
+    // type/nexus name, matching parse_type_name everywhere else.
+    // Without consuming the `::` segments the parser stopped at
+    // the first `::`, expected `{`, and the method loop below
+    // spun on the unconsumed token until it ran out of memory.
+    auto consume_qualified_suffix = [&](std::string base) -> std::string {
+        while (check(COLON_COLON)) {
+            advance();
+            base += "::";
+            if (at_type_name()) base += advance().value;
+            else break;
+        }
+        return base;
+    };
     std::string first_ident;
-    if (at_type_name()) first_ident = advance().value;
+    if (at_type_name()) first_ident = consume_qualified_suffix(advance().value);
     // A generic receiver type repeats its type parameter(s) in angle
     // brackets here: `impl<T> Box<T> { ... }` — first_ident is "Box",
     // and this consumes the trailing "<T>" to produce the full
@@ -802,7 +817,8 @@ ASTNodePtr Parser::parse_impl_decl() {
         advance();
         node->value = first_ident; // nexus name
         if (at_type_name()) {
-            node->extra = consume_generic_suffix(advance().value); // type name
+            node->extra = consume_generic_suffix(
+                consume_qualified_suffix(advance().value)); // type name
         }
     } else {
         node->extra = consume_generic_suffix(first_ident); // inherent impl: first_ident IS the type name
@@ -821,8 +837,13 @@ ASTNodePtr Parser::parse_impl_decl() {
         // meant it silently ate each method's own name instead: not
         // a single impl method body in the language was ever parsed
         // with its real name intact.
+        size_t pos_before_method = pos_;
         auto method = parse_method_decl();
         if (method) node->children.push_back(method);
+        match(SEMICOLON);
+        // Same no-progress guard as parse_nexus_decl: an
+        // unrecognised token must not spin this loop forever.
+        if (ensure_progress_or_recover(pos_before_method, "impl method list")) break;
     }
     expect(R_BRACE, "Expected '}'");
     return node;
