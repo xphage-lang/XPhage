@@ -499,7 +499,7 @@ jobs:
           arch: x86_64
           usesh: true
           prepare: |
-            pkg_add gmake bash
+            pkg_add gmake bash 'openssl--%3.5'
           run: |
             sh scripts/bsd-smoke.sh
             sh scripts/package_release.sh \
@@ -563,7 +563,7 @@ jobs:
           arch: x86_64
           usesh: true
           prepare: |
-            pkg install -y gmake bash gcc13
+            pkg install -y gmake bash gcc13 openssl && hostname dragonflybsd-vm || true
           run: |
             CXX=g++13 CC=gcc13 sh scripts/bsd-smoke.sh
             sh scripts/package_release.sh \

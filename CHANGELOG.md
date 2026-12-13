@@ -25,7 +25,7 @@ of the release notes, not an afterthought.
 
 ### Added
 
-- Performance core, stage 1 of the next release. String append
+- Performance core. String append
   is amortized on every backend: `s += rhs` and `s = s + rhs`
   (identifier, forge field, and Vec element targets) grow the
   target's buffer geometrically instead of copying the whole
@@ -61,7 +61,7 @@ of the release notes, not an afterthought.
   It is a bounded pass, not an SSA rewrite, and does not claim
   LLVM -O3-class code generation.
 
-- Language gaps, stage 3 of the next release. `EchoAgg<T>`
+- Language gaps closed. `EchoAgg<T>`
   carries an aggregate result (forge, `Vec`, `Map`, `Set`,
   enum, tuple) back across the task boundary with the same
   spawn/cancellable/poll/wait/cancel/free contract as the
@@ -96,7 +96,7 @@ of the release notes, not an afterthought.
   classes stay ASCII. The Thompson NFA/Pike VM and its
   linear-time guarantee are unchanged.
 
-- Tooling and platforms, stage 4 of the next release. The
+- Tooling and platforms. The
   language server (`xphage lsp`) now does incremental document
   sync, document and workspace symbols, formatting, and
   hover/definition across tri-modular siblings and `~link`
@@ -167,7 +167,7 @@ of the release notes, not an afterthought.
   resolve to that realm's own member, and a genuine duplicate
   inside one realm still errors. Guarded by the new golden
   case `realm_test/same_name.xp` on every backend.
-- Memory safety depth, stage 2 of the next release. Realm
+- Memory safety depth. Realm
   siblings are fully qualified on every backend: same-name
   `const`, forge, and `impl` methods in two realms resolve to
   their own realm (native previously returned the second
