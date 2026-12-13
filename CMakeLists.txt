@@ -320,11 +320,14 @@ target_link_libraries(xphage_interface PRIVATE
     xphage_runtime xphage_linker xprt ${PLATFORM_LIBS})
 
 # ── Main binary ───────────────────────────────────────────────
-add_executable(xphage compiler/xphage_driver/src/main.cpp)
+add_executable(xphage compiler/xphage_driver/src/main.cpp
+                      compiler/xphage_driver/src/tools.cpp)
 target_include_directories(xphage PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_interface/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_linker/include)
+    ${CMAKE_SOURCE_DIR}/compiler/xphage_linker/include
+    ${CMAKE_SOURCE_DIR}/compiler/xphage_driver/include
+    ${CMAKE_SOURCE_DIR}/compiler/xphage_sema/include)
 target_link_libraries(xphage PRIVATE
     xphage_interface xphage_runtime xphage_linker xprt ${PLATFORM_LIBS})
 

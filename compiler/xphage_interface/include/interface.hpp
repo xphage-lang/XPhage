@@ -108,6 +108,37 @@ inline std::string run_command(const std::string& path) {
 #endif
 }
 
+// ── Source analysis for tools (LSP) ──────────────────────────
+// Lex + parse + stdlib ~link resolution + real semantic analysis
+// of one in-memory source buffer, without codegen. Diagnostics
+// carry the file/line/col of the buffer's own declarations;
+// diagnostics whose span file is a stdlib module are dropped
+// (the editor cannot fix those from this buffer). `declarations`
+// lists the buffer's own top-level names for completion/hover/
+// go-to-definition.
+struct SourceDiagnostic {
+    std::string code;      // "XP2001" / "XP1000"
+    std::string message;
+    uint32_t    line = 1;  // 1-based
+    uint32_t    col  = 1;  // 1-based
+    uint32_t    length = 1;
+    bool        is_error = true;
+};
+struct SourceDeclaration {
+    std::string name;
+    std::string kind;      // pulse / forge / enum / nexus / atom / ...
+    std::string signature; // one-line human signature
+    uint32_t    line = 1;
+    uint32_t    col  = 1;
+};
+struct SourceAnalysis {
+    std::vector<SourceDiagnostic>  diagnostics;
+    std::vector<SourceDeclaration> declarations;
+};
+SourceAnalysis analyze_source(const std::string& path,
+                              const std::string& source_text,
+                              const std::string& library_path = "");
+
 CompileResult compile(const CompileConfig& cfg);
 int           run_file(const std::string& path);
 void          start_repl();

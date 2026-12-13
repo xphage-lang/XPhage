@@ -936,6 +936,104 @@ static Program resolve_stdlib_links(const Program& prog,
     return extra;
 }
 
+
+SourceAnalysis analyze_source(const std::string& path,
+                              const std::string& source_text,
+                              const std::string& library_path) {
+    SourceAnalysis out;
+    xphage::lexer::Lexer lexer(source_text, path);
+    auto tokens = lexer.tokenize();
+    for (auto& e : lexer.errors())
+        out.diagnostics.push_back({"XP1000", e.message, e.line, e.col, 1, true});
+    if (lexer.has_errors()) return out;
+    xphage::parse::Parser parser(tokens, path);
+    auto ast = parser.parse();
+    for (auto& e : parser.errors())
+        out.diagnostics.push_back({"XP1000", e.message, e.line, e.col, 1, true});
+    if (parser.has_errors()) return out;
+
+    // The buffer's own declarations (before stdlib merging).
+    auto sig_of = [](const ASTNodePtr& n) {
+        std::string sig;
+        switch (n->kind) {
+            case NodeKind::PulseDecl:
+            case NodeKind::AsyncPulseDecl: {
+                sig = (n->kind == NodeKind::AsyncPulseDecl ? "async pulse " : "pulse ")
+                    + n->value + "(";
+                bool first = true;
+                for (auto& c : n->children) {
+                    if (c->kind != NodeKind::FieldDecl) continue;
+                    if (!first) sig += ", ";
+                    first = false;
+                    sig += c->value;
+                    if (!c->extra.empty()) sig += ": " + c->extra;
+                }
+                sig += ")";
+                if (!n->extra2.empty()) sig += " -> " + n->extra2;
+                break;
+            }
+            case NodeKind::ForgeDecl: sig = "forge " + n->value; break;
+            case NodeKind::EnumDecl:  sig = "enum " + n->value; break;
+            case NodeKind::NexusDecl: sig = "nexus " + n->value; break;
+            case NodeKind::RealmDecl: sig = "realm " + n->value; break;
+            default:
+                sig = n->value;
+                if (!n->extra.empty()) sig += ": " + n->extra;
+                break;
+        }
+        return sig;
+    };
+    std::function<void(const Program&)> collect = [&](const Program& prog) {
+        for (auto& n : prog) {
+            if (!n || n->value.empty()) continue;
+            const char* kind = nullptr;
+            switch (n->kind) {
+                case NodeKind::PulseDecl:      kind = "pulse"; break;
+                case NodeKind::AsyncPulseDecl: kind = "pulse"; break;
+                case NodeKind::ForgeDecl:      kind = "forge"; break;
+                case NodeKind::EnumDecl:       kind = "enum"; break;
+                case NodeKind::NexusDecl:      kind = "nexus"; break;
+                case NodeKind::RealmDecl:      kind = "realm"; break;
+                case NodeKind::AtomDecl:       kind = "atom"; break;
+                case NodeKind::ShadowDecl:     kind = "shadow"; break;
+                case NodeKind::ConstDecl:      kind = "const"; break;
+                case NodeKind::GlobalDecl:     kind = "global"; break;
+                case NodeKind::FluxDecl:       kind = "flux"; break;
+                default: break;
+            }
+            if (kind)
+                out.declarations.push_back({n->value, kind, sig_of(n),
+                                            n->span.line, n->span.col});
+            if (n->kind == NodeKind::RealmDecl) collect(n->children);
+        }
+    };
+    collect(ast);
+
+    std::vector<std::string> link_errors;
+    auto stdlib_decls = resolve_stdlib_links(ast, library_path, link_errors);
+    for (auto& e : link_errors)
+        out.diagnostics.push_back({"XP2071", e, 1, 1, 1, true});
+    if (!stdlib_decls.empty())
+        ast.insert(ast.begin(), stdlib_decls.begin(), stdlib_decls.end());
+
+    xphage::sema::canonicalize_type_names(ast);
+    xphage::sema::expand_traits(ast);
+    xphage::sema::SemanticAnalyzer analyzer(source_text);
+    auto analysis = analyzer.analyze(ast);
+    for (auto& d : analysis.diagnostics) {
+        // Only the buffer's own file: stdlib spans are not the
+        // editor user's to fix from here.
+        if (!d.span.file.empty() && d.span.file != path) continue;
+        out.diagnostics.push_back({
+            d.code, d.message,
+            d.span.line ? d.span.line : 1,
+            d.span.col ? d.span.col : 1,
+            d.underline_len ? d.underline_len : 1,
+            d.severity == xphage::diag::Severity::Error});
+    }
+    return out;
+}
+
 ProjectLayerAnalysis analyze_xp_layers(const std::string& xp_path) {
     ProjectLayerAnalysis result;
 

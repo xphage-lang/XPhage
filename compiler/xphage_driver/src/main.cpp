@@ -7,6 +7,7 @@
 #include "../../xphage_linker/include/linker.hpp"
 #include "../../xphage_codegen_llvm/include/codegen_llvm.hpp"
 #include "../../xphage_sema/include/diagnostic.hpp"
+#include "../include/tools.hpp"
 #include "xphage/version.hpp"
 #include <iostream>
 #include <vector>
@@ -49,6 +50,9 @@ R"(Usage:
 
   # Tools:
   )" << prog << R"( repl                         Interactive REPL
+  )" << prog << R"( fmt [--check] <files...>     Format sources (semicolon-less style)
+  )" << prog << R"( doc [--out=DIR] <files...>   API docs HTML + index.json from /// comments
+  )" << prog << R"( lsp                          Language server (stdio JSON-RPC)
   )" << prog << R"( --emit=cpp  <files...>       Emit generated C++
   )" << prog << R"( --emit=ir   <files...>       Emit XPIR text
   )" << prog << R"( --emit=ast  <files...>       Dump AST
@@ -213,6 +217,13 @@ int main(int argc, char* argv[]) {
     if (cmd == "--version" || cmd == "-V") { print_version(); return 0; }
     if (cmd == "--help"    || cmd == "-h") { print_usage(argv[0]); return 0; }
     if (cmd == "repl")                     { start_repl(); return 0; }
+    if (cmd == "fmt" || cmd == "doc" || cmd == "lsp") {
+        std::vector<std::string> tool_args;
+        for (int i = 2; i < argc; i++) tool_args.push_back(argv[i]);
+        if (cmd == "fmt") return xphage::tools::cmd_fmt(tool_args);
+        if (cmd == "doc") return xphage::tools::cmd_doc(tool_args);
+        return xphage::tools::cmd_lsp(tool_args);
+    }
     if (cmd == "--libs")   { xphage::linker::list_stdlib_modules(); return 0; }
     if (cmd == "--explain" || cmd.rfind("--explain=", 0) == 0) {
         std::string code = cmd == "--explain"

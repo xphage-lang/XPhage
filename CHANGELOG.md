@@ -25,6 +25,20 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Tooling subcommands in the compiler binary: `xphage fmt`
+  (idempotent formatter, semicolon-less stdlib style, `--check`
+  for CI), `xphage doc` (API HTML + `index.json` from `///`
+  doc comments, with `--check-examples` compiling and running
+  fenced examples against pinned `// expect:` output), and
+  `xphage lsp` (Language Server Protocol over stdio: live
+  diagnostics from the real semantic analyzer, completion,
+  hover, go-to-definition). They live in the compiler because
+  each needs compiler internals; ecosystem tools remain
+  separate repositories treating the compiler as an external
+  binary, and the docs output is static files a registry can
+  fetch as-is. The old unbuilt `tools/xphage-lsp` and
+  `tools/xphage-doc` stubs are removed. See `docs/tooling.md`.
+
 - Benchmark suite in `benchmarks/`: fib, loop sum, Vec push/sum,
   Map ops, string build, and HTTP keep-alive throughput, each
   with equivalent C (and Rust, when `rustc` is available)
