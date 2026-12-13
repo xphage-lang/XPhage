@@ -53,6 +53,21 @@ fi
 # "v" (## [0.1.0] - 2026-12-10), matching the VERSION file's spelling.
 version="${tag#v}"
 
+# Dockerfile preflight: the root Dockerfile's XPHAGE_VERSION
+# defaults must match the release version. They went stale at
+# v0.1.2 (still 0.1.1) because nothing checked them — CI and the
+# Docker workflow pass the build argument, so only a plain
+# `docker build .` failed. Fail here, in preflight, instead.
+if [ -f Dockerfile ]; then
+	docker_versions=$(grep -o 'ARG XPHAGE_VERSION=[^ ]*' Dockerfile | cut -d= -f2 | sort -u)
+	for dv in $docker_versions; do
+		if [ "$dv" != "$version" ]; then
+			echo "Dockerfile ARG XPHAGE_VERSION=$dv does not match release version $version — update the Dockerfile defaults and header examples before tagging." >&2
+			exit 1
+		fi
+	done
+fi
+
 # Extract everything between "## [Unreleased]" and the next "## [" heading,
 # HTML comment block (the "<!-- ## [X.Y.Z] -->" template at the end of the
 # file), or end of file — whichever comes first. Deliberately tolerant of

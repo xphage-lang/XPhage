@@ -64,16 +64,40 @@ RUN mkdir -p /tmp/smoke && cd /tmp/smoke \
         '        diverge Result.Err(e) -> beam "parse error"' \
         '    }' \
         '}' > smoke.xp \
+    && printf '%s\n' \
+        '~link "regex"' \
+        '~link "datetime"' \
+        '~link "task"' \
+        'pulse main() {' \
+        '    probe regex_compile("[0-9]+") {' \
+        '        diverge Result.Ok(re) -> {' \
+        '            probe regex_find(re, "abc42") {' \
+        '                diverge Option.Some(m) -> beam m.text' \
+        '                diverge Option.None -> beam "no match"' \
+        '            }' \
+        '        }' \
+        '        diverge Result.Err(e) -> beam e' \
+        '    }' \
+        '    probe datetime_parse_iso8601("2024-04-05T12:34:56Z") {' \
+        '        diverge Result.Ok(dt) -> beam datetime_format_iso8601(dt)' \
+        '        diverge Result.Err(e) -> beam e' \
+        '    }' \
+        '    atom g = echo_spawn(|| -> int { return 42 })' \
+        '    beam echo_wait(g)' \
+        '    echo_free(g)' \
+        '}' > features.xp \
     && /stage/opt/xphage/bin/xphage --version \
     && for be in transpiler xil llvm; do \
          echo "== backend: $be"; \
          /stage/opt/xphage/bin/xphage --backend=$be smoke.xp || exit 1; \
+         /stage/opt/xphage/bin/xphage --backend=$be features.xp || exit 1; \
        done \
     && case "$(uname -m)" in \
          x86_64|aarch64) \
            echo "== backend: xil-native ($(uname -m))"; \
            printf '%s\n' 'pulse main() { beam 6 * 7 }' > native.xp; \
-           /stage/opt/xphage/bin/xphage --backend=xil-native native.xp || exit 1 ;; \
+           /stage/opt/xphage/bin/xphage --backend=xil-native native.xp || exit 1; \
+           /stage/opt/xphage/bin/xphage --backend=xil-native features.xp || exit 1 ;; \
          *) \
            echo "== backend: xil-native SKIPPED (x86_64/AArch64 only; this image is $(uname -m))" ;; \
        esac

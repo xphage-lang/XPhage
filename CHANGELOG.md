@@ -32,7 +32,11 @@ of the release notes, not an afterthought.
   release image built). The build-stage smoke test now runs the
   XIL native backend on AArch64 as well as x86_64, matching the
   AArch64 native parity shipped in v0.1.2, and `DOCKERHUB.md`
-  no longer calls the native backend x86_64-only.
+  no longer calls the native backend x86_64-only. The image
+  smoke test also exercises the `regex`, `datetime` and Echo
+  (`task`) modules on every backend, and
+  `scripts/cut-release.sh` now fails preflight when a Dockerfile
+  `XPHAGE_VERSION` default disagrees with the release tag.
 
 ## [0.1.2] - 2026-12-12
 

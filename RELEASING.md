@@ -290,8 +290,13 @@ reconstructed at release time from memory or commit messages.
    `bash scripts/cut-release.sh notes v0.1.1`.
 2. Bump the version: `VERSION` file **and**
    `include/xphage/version.hpp` (the single source of truth pair;
-   CMake reads `VERSION`). The tag must match `VERSION` or
-   preflight fails.
+   CMake reads `VERSION`), plus the root `Dockerfile`
+   `ARG XPHAGE_VERSION` defaults and header examples and the
+   `DOCKERHUB.md` tag table/examples. The tag must match
+   `VERSION` or preflight fails; `scripts/cut-release.sh` also
+   fails preflight when a Dockerfile `XPHAGE_VERSION` default
+   disagrees with the tag, so a stale Dockerfile cannot ship
+   silently again (it did at v0.1.2).
 3. Commit, then tag and push:
    `git tag v0.1.1 && git push origin v0.1.1`
 4. `.github/workflows/release.yml` runs automatically:
