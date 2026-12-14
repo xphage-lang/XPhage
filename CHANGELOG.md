@@ -25,6 +25,25 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Compiler-native declarative `.xui` lowering with a flux
+  reactive observer. A `.xui` file with `fusion Name { ... }`
+  screens (Orbit/OrbitH/Signal/Mesh/Scaffold, Vision/Trigger/
+  Input/Toggle/Slider/Image/Spacer/Divider, weave() chains,
+  atom styles, `flux` + `emit`/`absorb`) is lowered by the
+  compiler itself to Fusion engine builder-API calls — no
+  prototype tool in the build — so
+  `xphage build examples/widgets.xui <Fusion engine modules>`
+  builds directly on every backend, synthesizing a screenshot
+  main only when the build has no main of its own. The
+  compiler tracks which flux variables each bound
+  `Vision(f"...{count}...")` template depends on and inlines a
+  re-render of exactly the dependent bound nodes at each flux
+  assignment in an absorb handler: bound views re-render on
+  flux change with no hand-written or generated update pulse.
+  Unlowerable vocabulary (strand, Canvas/Layer, `.elevation`,
+  Toggle/Slider flux bindings, Image file paths) and a `.xui`
+  build without the engine modules are hard `XP2100` errors
+  naming the construct, never silent approximations.
 - Performance core. String append
   is amortized on every backend: `s += rhs` and `s = s + rhs`
   (identifier, forge field, and Vec element targets) grow the
@@ -133,6 +152,12 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
+- Negative literal global initializers (`shadow x: int = -1`,
+  likewise `atom`/`const`) now agree on every backend: the IR
+  lowering kept only the operator text, so XIL emitted
+  `= -;` and xil-native hard-errored while the transpiler and
+  LLVM backends worked. Surfaced by the .xui lowering's
+  bound-node globals.
 - Bitwise/shift operator precedence: `&`, `^`, and `|` now bind
   tighter than `==`/`!=` (with `&` tighter than `^` tighter than
   `|`), and shifts bind looser than `+`/`-`, so `a & 1 == 0` is
