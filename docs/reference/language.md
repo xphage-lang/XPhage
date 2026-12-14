@@ -75,7 +75,7 @@ compiler.
 ~link "net"          // TCP/UDP, HTTP client+server, TLS (XPhage source)
 ~link "crypt"        // hashing/HMAC/AES-GCM/RSA/Ed25519/X25519/random/UUID/encoding (XPhage source over runtime-loaded OpenSSL)
 ~link "task"         // OS-thread tasks/channels/atomic/mutex (XPhage source; threads, not async/await)
-~link "gfx"          // window + 2D/GL drawing, Vulkan enumeration/compute (XPhage source over runtime-loaded SDL2/OpenGL/Vulkan; no swapchain yet)
+~link "gfx"          // window + 2D/GL drawing, Vulkan enumeration/compute/offscreen rendering with custom SPIR-V shaders (XPhage source over runtime-loaded SDL2/OpenGL/Vulkan; no window swapchain yet)
 ~link "ai"           // DECLARED ONLY — no implementation yet (XP2072)
 ~link "solver"       // DECLARED ONLY — placeholder
 ```
