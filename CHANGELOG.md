@@ -23,6 +23,8 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-14
+
 ### Added
 
 - Lysogen: the native backend formerly called xil-native is
