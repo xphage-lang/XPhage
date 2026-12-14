@@ -539,10 +539,12 @@ jobs:
     # aarch64-linux-android24 with the Android NDK clang
     # preinstalled on the runner, and the output is verified
     # to be an ARM64 Android ELF. Nothing is executed (no
-    # emulator/device), and the XPhage compiler itself is not
-    # built for Android.
+    # emulator/device). The compiler archives are also built
+    # here (pinned NDK, same as release) and uploaded as an
+    # artifact so a fixed archive can replace a release asset
+    # without re-cutting the whole release.
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Cross-compile xprt + hello for Android (aarch64)
@@ -569,6 +571,22 @@ jobs:
           file /tmp/android-check/hello
           file /tmp/android-check/hello | grep -q "ARM aarch64"
           echo "Android cross-compile OK (not executed: no emulator/device in CI)"
+      - name: Install Android NDK r27c (pinned, same as release)
+        run: |
+          curl -fsSL -o /tmp/ndk.zip \
+            https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          unzip -q /tmp/ndk.zip -d "$HOME/android-ndk"
+          echo "ANDROID_NDK_HOME=$HOME/android-ndk/android-ndk-r27c" >> "$GITHUB_ENV"
+      - name: Build Android compiler archives (aarch64 + x86_64)
+        run: |
+          sh scripts/build_android.sh aarch64 x86_64
+          ls -lh dist/
+      - name: Upload Android archives artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xphage-android-archives
+          path: dist/xphage-*-linux-android.tar.gz
+          if-no-files-found: error
 
   wasm:
     name: WASM (wasm32-wasi, Node WASI smoke)
