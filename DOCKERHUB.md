@@ -138,7 +138,7 @@ The design goal is a **medium learning curve** with **Rust-level performance and
 
 Pin the version tag in your own Dockerfiles (`aeoncorex/xphage:0.2.1`) so a future release never changes your build underneath you. Every image is smoke-tested before it is pushed: the workflow runs the built image, checks `--version`, and compiles-and-runs a program — nothing is published unless that passes. Images carry provenance and SBOM attestations.
 
-Native archives for five platforms — Linux x86_64/ARM64, macOS arm64 (Intel macOS support was dropped 2026-12-12), and Windows x86_64/ARM64 — are on [GitHub Releases](https://github.com/xphage-lang/XPhage/releases) if you would rather install the compiler directly.
+Native archives — Linux x86_64/ARM64, macOS arm64 (Intel macOS support was dropped 2026-12-12), Windows x86_64/ARM64, FreeBSD/OpenBSD/NetBSD x86_64 and aarch64, DragonFly BSD x86_64, Android aarch64/x86_64, and a `wasm32-wasi` runtime archive — are on [GitHub Releases](https://github.com/xphage-lang/XPhage/releases) if you would rather install the compiler directly.
 
 ---
 
