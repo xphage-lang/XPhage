@@ -142,11 +142,11 @@ Prec Parser::token_prec(TokenType t) {
         case LSHIFT_EQ: case RSHIFT_EQ: return Prec::Assign;
         case PIPE_GT:                  return Prec::Pipeline;
         case PIPE_PIPE:                return Prec::Or;
-        case PIPE:                     return Prec::Or;     // bitwise OR
-        case CARET:                    return Prec::Equality; // bitwise XOR
+        case PIPE:                     return Prec::BitOr;  // bitwise OR
+        case CARET:                    return Prec::BitXor; // bitwise XOR
         case AND_AND:                  return Prec::And;
-        case AMPERSAND:                return Prec::And;    // bitwise AND
-        case LSHIFT: case RSHIFT:      return Prec::Add;    // bit shifts
+        case AMPERSAND:                return Prec::BitAnd; // bitwise AND
+        case LSHIFT: case RSHIFT:      return Prec::Shift;  // bit shifts
         case EQ_EQ:   case BANG_EQ:    return Prec::Equality;
         case LT: case GT:
         case LT_EQ:   case GT_EQ:      return Prec::Compare;
@@ -1148,7 +1148,8 @@ ASTNodePtr Parser::parse_strand_decl() {
 // ══════════════════════════════════════════════════════════════
 // PRATT EXPRESSION PARSER
 // Precedence climbing: assign → pipeline → or → and → eq →
-//   cmp → range → add → mul → unary → call/postfix → primary
+//   cmp → range → bitor → bitxor → bitand → shift → add → mul →
+//   unary → call/postfix → primary
 // ══════════════════════════════════════════════════════════════
 
 ASTNodePtr Parser::parse_expr(Prec min_prec) {
