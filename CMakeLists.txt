@@ -305,7 +305,8 @@ endif()
 # ── Interface (pipeline driver) ───────────────────────────────
 add_library(xphage_interface STATIC
     compiler/xphage_interface/src/interface.cpp
-    compiler/xphage_interface/src/section_detector.cpp)
+    compiler/xphage_interface/src/section_detector.cpp
+    compiler/xphage_interface/src/xui_lower.cpp)
 target_include_directories(xphage_interface PUBLIC
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_interface/include
