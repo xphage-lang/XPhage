@@ -1,0 +1,6 @@
+// Tri-modular shape of the same rule: the .xh logic layer links
+// "string" itself; the .xp0 entry does not.
+~link "string"
+pulse shout(s: str) -> str {
+    return str_upper(s)
+}
