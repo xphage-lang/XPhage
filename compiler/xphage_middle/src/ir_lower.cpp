@@ -2740,7 +2740,30 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     g.type     = map_type(qextra);
                     g.type_name = preserved_type_name(g.type, qextra);
                     g.is_const = (top->kind == NodeKind::ConstDecl);
-                    if (has_init) g.init_value = top->children[0]->value;
+                    if (has_init) {
+                        // init_value is literal text: a unary/binary
+                        // op node carries only the operator in
+                        // ->value, so render the whole literal
+                        // expression (e.g. -1, not "-"). FluxDecl
+                        // below folds the sign the same way; without
+                        // this, `shadow x: int = -1` emitted
+                        // `= -;` on XIL and hard-errored on
+                        // xil-native while transpiler/LLVM worked.
+                        std::function<std::string(const ASTNode&)> lit =
+                            [&](const ASTNode& n) -> std::string {
+                            if (n.kind == NodeKind::UnaryOp &&
+                                !n.children.empty() && n.children[0])
+                                return n.value + lit(*n.children[0]);
+                            if (n.kind == NodeKind::BinaryOp &&
+                                n.children.size() == 2 &&
+                                n.children[0] && n.children[1])
+                                return "(" + lit(*n.children[0]) + " " +
+                                       n.value + " " +
+                                       lit(*n.children[1]) + ")";
+                            return n.value;
+                        };
+                        g.init_value = lit(*top->children[0]);
+                    }
                     builder.mod.globals.push_back(g);
                 } else {
                     // Computed atom: initializer depends on executable
