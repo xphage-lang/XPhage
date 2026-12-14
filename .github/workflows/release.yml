@@ -128,7 +128,7 @@ jobs:
           # macOS is arm64-only: macOS x86_64 (Intel) support was
           # dropped 2026-12-12 by user decision (five release
           # archives from the next release).
-          - os: macos-15
+          - os: macos-26
             triple: aarch64-apple-darwin
             llvm: brew
           # windows-2022 pinned (free standard runner):

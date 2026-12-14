@@ -226,7 +226,10 @@ v0.1.1), and `scripts/install.sh` refuses Intel Macs with
 a clear message. (Context: Homebrew publishes no Intel macOS
 bottles for `llvm@18`, so the Intel artifact was transpiler+XIL
 only, and GitHub's Intel runners end ~Aug 2027.) arm64 uses
-`macos-15`. Labels are pinned explicitly, never `-latest`:
+`macos-26` (moved from `macos-15` on 2026-12-15 after six
+consecutive macOS arm64 capacity cancellations blocked the
+v0.2.2 release; the shipped binary's minimum macOS version is
+set by the runner SDK). Labels are pinned explicitly, never `-latest`:
 GitHub retired the `macos-14` image on 2026-11-02 (jobs on it
 fail to start), `macos-latest` is a moving target (now
 `macos-26`), and `-large`/`-xlarge` labels are paid larger
@@ -308,7 +311,7 @@ reconstructed at release time from memory or commit messages.
      `aarch64-unknown-linux-gnu` (ubuntu-24.04-arm — Linux
      ARM64, including Googlebook laptops via their Debian
      Linux terminal and ARM Linux generally),
-     `aarch64-apple-darwin` (macos-15, arm64),
+     `aarch64-apple-darwin` (macos-26, arm64),
      `x86_64-pc-windows-gnu` (windows-2022, UCRT64/GCC via
      MSYS2), `aarch64-pc-windows-gnullvm` (windows-11-arm,
      CLANGARM64 clang/libc++ via MSYS2).
