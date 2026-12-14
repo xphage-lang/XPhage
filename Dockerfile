@@ -9,14 +9,14 @@
 # (see RELEASING.md, "the linker reality").
 #
 # Build:
-#   docker build -t xphage:0.2.0 .
-#   docker build --build-arg XPHAGE_VERSION=0.2.0 -t xphage:0.2.0 .
+#   docker build -t xphage:0.2.1 .
+#   docker build --build-arg XPHAGE_VERSION=0.2.1 -t xphage:0.2.1 .
 #   (XPHAGE_VERSION must match the VERSION file or the build fails)
 #
 # Run:
-#   docker run --rm xphage:0.2.0 --version
-#   docker run --rm -v "$PWD":/workspace xphage:0.2.0 /workspace/main.xp
-#   docker run --rm -it -v "$PWD":/workspace xphage:0.2.0 repl
+#   docker run --rm xphage:0.2.1 --version
+#   docker run --rm -v "$PWD":/workspace xphage:0.2.1 /workspace/main.xp
+#   docker run --rm -it -v "$PWD":/workspace xphage:0.2.1 repl
 # ============================================================
 
 # ── Build stage ───────────────────────────────────────────────
@@ -41,7 +41,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY . .
 
-ARG XPHAGE_VERSION=0.2.0
+ARG XPHAGE_VERSION=0.2.1
 RUN test "$(cat VERSION)" = "$XPHAGE_VERSION" || { \
         echo "error: XPHAGE_VERSION=$XPHAGE_VERSION does not match VERSION file ($(cat VERSION))" >&2; \
         exit 1; }
@@ -94,20 +94,20 @@ RUN mkdir -p /tmp/smoke && cd /tmp/smoke \
        done \
     && case "$(uname -m)" in \
          x86_64|aarch64) \
-           echo "== backend: xil-native ($(uname -m))"; \
+           echo "== backend: lysogen ($(uname -m))"; \
            printf '%s\n' 'pulse main() { beam 6 * 7 }' > native.xp; \
-           /stage/opt/xphage/bin/xphage --backend=xil-native native.xp || exit 1; \
-           /stage/opt/xphage/bin/xphage --backend=xil-native features.xp || exit 1 ;; \
+           /stage/opt/xphage/bin/xphage --backend=lysogen native.xp || exit 1; \
+           /stage/opt/xphage/bin/xphage --backend=lysogen features.xp || exit 1 ;; \
          *) \
-           echo "== backend: xil-native SKIPPED (x86_64/AArch64 only; this image is $(uname -m))" ;; \
+           echo "== backend: lysogen SKIPPED (x86_64/AArch64 only; this image is $(uname -m))" ;; \
        esac
 
 # ── Runtime stage ─────────────────────────────────────────────
 FROM ubuntu:24.04
 
-ARG XPHAGE_VERSION=0.2.0
+ARG XPHAGE_VERSION=0.2.1
 LABEL org.opencontainers.image.title="XPhage"
-LABEL org.opencontainers.image.description="XPhage compiler (transpiler, XIL, XIL native and LLVM backends) with standard library"
+LABEL org.opencontainers.image.description="XPhage compiler (transpiler, XIL, Lysogen and LLVM backends) with standard library"
 LABEL org.opencontainers.image.version="${XPHAGE_VERSION}"
 LABEL org.opencontainers.image.licenses="AGPL-3.0"
 LABEL org.opencontainers.image.source="https://github.com/xphage-lang/XPhage"
@@ -115,7 +115,7 @@ LABEL org.opencontainers.image.source="https://github.com/xphage-lang/XPhage"
 ENV DEBIAN_FRONTEND=noninteractive
 
 # g++ is required at RUN time: generated programs finish their
-# link with the system C++ compiler (the xil-native backend
+# link with the system C++ compiler (the lysogen backend
 # links with cc instead, which g++ pulls in). The libraries
 # cover the compiler binary's own dynamic dependencies (LLVM
 # is static) plus libssl3t64: the crypt module and TLS load
