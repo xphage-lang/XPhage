@@ -182,6 +182,86 @@ static void stamp_file(const ASTNodePtr& n, const std::string& file) {
 
 Program Parser::parse() {
     Program stmts;
+    // File-scope realm declaration (package style), only at the
+    // start of the file (leading ~link lines may precede it):
+    //     realm AeonCoreX::Capsid
+    //     pulse main() -> int { ... }
+    // Everything after the declaration belongs to the nested
+    // realm AeonCoreX > Capsid, exactly as if the file were
+    // wrapped in `realm AeonCoreX { realm Capsid { ... } }`.
+    // ~link lines inside are hoisted to the top level (stdlib
+    // resolution is a top-level pass; a link is not a realm
+    // member). A realm main becomes the entry point (see
+    // interface.cpp synthesize_realm_main).
+    {
+        size_t scan = pos_;
+        while (scan < tokens_.size() && tokens_[scan].type == SEMICOLON) scan++;
+        // Skip leading ~link "..." lines for the detection only.
+        while (scan + 1 < tokens_.size() && tokens_[scan].type == LINK) {
+            scan += 2;
+            while (scan < tokens_.size() && tokens_[scan].type == SEMICOLON) scan++;
+        }
+        bool file_realm = false;
+        if (scan + 1 < tokens_.size() && tokens_[scan].type == REALM &&
+            tokens_[scan + 1].type == IDENTIFIER) {
+            size_t q = scan + 2;
+            while (q + 1 < tokens_.size() &&
+                   tokens_[q].type == COLON_COLON &&
+                   tokens_[q + 1].type == IDENTIFIER) q += 2;
+            // No '{' after the path: file-scope form. (With '{'
+            // it is the ordinary block realm, handled below.)
+            file_realm = q >= tokens_.size() ||
+                         tokens_[q].type != L_BRACE;
+        }
+        if (file_realm) {
+            // Leading ~link lines first, as ordinary top-level.
+            while (true) {
+                while (match(SEMICOLON)) {}
+                if (!check(LINK)) break;
+                auto link = parse_stmt();
+                if (link) stmts.push_back(link);
+            }
+            uint32_t ln = peek().line;
+            advance(); // consume 'realm'
+            std::vector<std::string> path;
+            path.push_back(expect(IDENTIFIER,
+                "Expected realm name after 'realm'").value);
+            while (match(COLON_COLON))
+                path.push_back(expect(IDENTIFIER,
+                    "Expected realm name after '::'").value);
+            match(SEMICOLON);
+            Program body;
+            while (!check(END_OF_FILE)) {
+                size_t pos_before = pos_;
+                try {
+                    auto stmt = parse_stmt();
+                    if (stmt) {
+                        if (stmt->kind == NodeKind::LinkStmt)
+                            stmts.push_back(stmt); // hoisted
+                        else
+                            body.push_back(stmt);
+                    }
+                } catch (...) {
+                    sync_to_next_stmt();
+                }
+                if (pos_ == pos_before && !check(END_OF_FILE)) {
+                    error("Unable to parse token: '" + peek().value + "'");
+                    advance();
+                }
+            }
+            ASTNodePtr node;
+            for (size_t i = path.size(); i-- > 0;) {
+                auto realm = std::make_shared<ASTNode>(
+                    NodeKind::RealmDecl, path[i], ln);
+                if (node) realm->children.push_back(node);
+                else realm->children = body;
+                node = realm;
+            }
+            stmts.push_back(node);
+            for (auto& st : stmts) stamp_file(st, file_);
+            return stmts;
+        }
+    }
     while (!check(END_OF_FILE)) {
         size_t pos_before = pos_;
         try {
@@ -707,14 +787,42 @@ ASTNodePtr Parser::parse_enum_decl() {
 // declarations under a named scope, accessed via Name::member
 ASTNodePtr Parser::parse_realm_decl() {
     uint32_t ln = peek().line; advance(); // consume 'realm'
-    auto node = std::make_shared<ASTNode>(NodeKind::RealmDecl, "", ln);
-    if (check(IDENTIFIER)) node->value = advance().value;
-    expect(L_BRACE, "Expected '{'");
+    // Qualified path: `realm AeonCoreX::Capsid { ... }` is the
+    // nested realm AeonCoreX > Capsid, same as nesting blocks.
+    std::vector<std::string> path;
+    if (check(IDENTIFIER)) path.push_back(advance().value);
+    while (check(COLON_COLON)) {
+        advance();
+        if (check(IDENTIFIER)) path.push_back(advance().value);
+        else error("Expected realm name after '::'");
+    }
+    if (!check(L_BRACE)) {
+        // File-scope form reached anywhere but the file start
+        // (parse() handles that case before the statement loop).
+        error("file-scope realm declaration (`realm " +
+              (path.empty() ? std::string("Name") : path[0]) +
+              "::...` without a block) must be the first "
+              "declaration in the file; use `realm Name { ... }` "
+              "for a block realm here");
+        match(SEMICOLON);
+        return std::make_shared<ASTNode>(NodeKind::RealmDecl,
+                                         path.empty() ? "" : path[0], ln);
+    }
+    advance(); // consume '{'
+    Program body;
     while (!check(R_BRACE) && !check(END_OF_FILE)) {
         auto stmt = parse_stmt();
-        if (stmt) node->children.push_back(stmt);
+        if (stmt) body.push_back(stmt);
     }
     expect(R_BRACE, "Expected '}'");
+    ASTNodePtr node;
+    for (size_t i = path.size(); i-- > 0;) {
+        auto realm = std::make_shared<ASTNode>(NodeKind::RealmDecl, path[i], ln);
+        if (node) realm->children.push_back(node);
+        else realm->children = body;
+        node = realm;
+    }
+    if (!node) node = std::make_shared<ASTNode>(NodeKind::RealmDecl, "", ln);
     return node;
 }
 
