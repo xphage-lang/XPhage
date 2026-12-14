@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Lysogen: the native backend formerly called xil-native is
+  renamed **Lysogen** (`--backend=lysogen`; the old spelling
+  remains an alias). It now emits **XCU**, XPhage's own
+  relocatable object format (`--emit=xcu`, spec in
+  `docs/xcu-format.md`), and the **Lysogen linker**
+  (`xphage link`) links XCU objects with ELF objects/archives
+  into a Linux x86_64 executable itself — PLT/GOT, copy
+  relocations, TLS and archive pulling included, no cc/ld.
+  `--emit=obj` still writes an ELF object for interop.
+  AArch64 linking still needs a cross toolchain (stated
+  limit); AArch64 XCU emission works.
+
 - Benchmarks now include Kotlin (JVM) equivalents of every
   program plus a big-program log-analytics benchmark
   (300k records; XPhage + Kotlin twins, identical checksum),
@@ -77,6 +89,13 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
+- Ownership moved-state is now branch-aware: `if c { take(xs) }
+  else { xs.len() }` compiles (the linear walk reported a false
+  XP3001 in the else branch), while use after a move on any
+  reachable path — both branches, a `probe` arm, or a loop body —
+  is still XP3001, and reassigning in the moving branch clears
+  it. This is a deeper proven subset, still not a full
+  lifetime/aliasing proof.
 - Vec element slots are fixed 8-byte words on every target.
   The runtime allocated `sizeof(void*)` per slot, which is
   half the slot width on 32-bit targets (wasm32): Vec growth

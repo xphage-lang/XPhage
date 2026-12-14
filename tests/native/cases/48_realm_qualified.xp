@@ -1,4 +1,4 @@
-// Realm-qualified forge/enum types on xil-native: parameter,
+// Realm-qualified forge/enum types on Lysogen: parameter,
 // return, field, local, generic argument, ref parameter and
 // nested-realm shapes must resolve exactly like the oracle
 // backend (regression case: a realm-qualified forge parameter

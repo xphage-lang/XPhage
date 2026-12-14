@@ -232,6 +232,36 @@ void SemanticAnalyzer::note_value_use(Symbol* sym, const Span& span) {
           "assign a fresh value to `" + sym->name + "` first");
 }
 
+SemanticAnalyzer::MovedState SemanticAnalyzer::snapshot_moved() {
+    MovedState state;
+    symtab_.for_each_visible([&](Symbol* sym) {
+        if (sym->kind == SymbolKind::Variable)
+            state.push_back({sym, sym->moved, sym->moved_at});
+    });
+    return state;
+}
+
+void SemanticAnalyzer::restore_moved(const MovedState& state) {
+    for (auto& e : state) {
+        e.sym->moved = e.moved;
+        e.sym->moved_at = e.moved_at;
+    }
+}
+
+// Join branch end-states into the live symbols: moved if moved on
+// any path. moved_at keeps the first path that moved it, so the
+// XP3001 message still names a real move site.
+void SemanticAnalyzer::join_moved(const MovedState& entry,
+                                  const std::vector<MovedState>& ends) {
+    restore_moved(entry);
+    for (auto& end : ends)
+        for (auto& e : end)
+            if (e.moved && !e.sym->moved) {
+                e.sym->moved = true;
+                e.sym->moved_at = e.moved_at;
+            }
+}
+
 void SemanticAnalyzer::apply_call_ownership(
         const std::vector<std::string>& param_types, const ASTNodePtr& call) {
     if (!call) return;
@@ -2267,12 +2297,27 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
         case NodeKind::IfStmt:
         case NodeKind::ElifStmt: {
             if (!stmt->children.empty()) check_expr(stmt->children[0]);
+            // Branch-aware moved state: the then-branch and each
+            // elif/else alternative start from the same entry
+            // state; afterwards a value is moved if any reachable
+            // path moved it. Without an else, the not-taken path
+            // (entry state) joins too.
+            MovedState entry = snapshot_moved();
+            std::vector<MovedState> ends;
+            bool has_else = false;
             for (size_t i = 1; i < stmt->children.size(); i++) {
-                if (stmt->children[i] && stmt->children[i]->kind == NodeKind::Block)
+                if (!stmt->children[i]) continue;
+                if (stmt->children[i]->kind == NodeKind::ElseStmt)
+                    has_else = true;
+                restore_moved(entry);
+                if (stmt->children[i]->kind == NodeKind::Block)
                     check_block(stmt->children[i]);
                 else
                     check_stmt(stmt->children[i]);
+                ends.push_back(snapshot_moved());
             }
+            if (!has_else) ends.push_back(entry);
+            join_moved(entry, ends);
             break;
         }
 
@@ -2292,9 +2337,14 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
 
         case NodeKind::WhileStmt: {
             if (!stmt->children.empty()) check_expr(stmt->children[0]);
+            // The body may run zero or more times: join the entry
+            // state with the body-end state (XP3004 separately
+            // guards moving a loop-external value inside).
+            MovedState entry = snapshot_moved();
             loop_depth_++;
             for (size_t i = 1; i < stmt->children.size(); i++) check_stmt(stmt->children[i]);
             loop_depth_--;
+            join_moved(entry, {entry, snapshot_moved()});
             break;
         }
 
@@ -2314,6 +2364,7 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                 else if (!stmt->children.empty() && stmt->children[0] &&
                          stmt->children[0]->kind == NodeKind::RangeExpr) var_type = "int";
             }
+            MovedState entry = snapshot_moved();
             symtab_.push_scope();
             if (!stmt->value.empty()) {
                 Symbol sym;
@@ -2331,7 +2382,9 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                 else if (c) check_stmt(c);
             }
             loop_depth_--;
+            MovedState end = snapshot_moved();
             symtab_.pop_scope();
+            join_moved(entry, {entry, end});
             break;
         }
 
@@ -2598,9 +2651,17 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
             if (!stmt->children.empty() && stmt->children[0]) {
                 subject_type = check_expr(stmt->children[0]);
             }
+            // Each arm starts from the entry moved state; join all
+            // arm ends afterwards (plus entry when no wildcard arm
+            // guarantees a match).
+            MovedState probe_entry = snapshot_moved();
+            std::vector<MovedState> probe_ends;
+            bool has_wildcard = false;
             for (size_t i = 1; i < stmt->children.size(); i++) {
                 auto& arm = stmt->children[i];
                 if (!arm) continue;
+                if (arm->value == "_") has_wildcard = true;
+                restore_moved(probe_entry);
                 symtab_.push_scope();
                 auto bit = arm->attrs.find("bindings");
                 if (bit != arm->attrs.end() && !bit->second.empty()) {
@@ -2655,8 +2716,11 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                     if (c && c->kind == NodeKind::Block) check_block(c);
                     else if (c) check_expr(c);
                 }
+                probe_ends.push_back(snapshot_moved());
                 symtab_.pop_scope();
             }
+            if (!has_wildcard) probe_ends.push_back(probe_entry);
+            join_moved(probe_entry, probe_ends);
             break;
         }
 

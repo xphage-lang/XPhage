@@ -16,7 +16,7 @@
 // below are the converged contract.)
 //
 // Semantics contract (identical on transpiler / XIL / LLVM /
-// xil-native x86_64 and AArch64)
+// Lysogen x86_64 and AArch64)
 //   * Plain (unqualified) Vec/Map/Set parameters are COPIES: mutating
 //     the parameter does not affect the caller's value. `ref` reads
 //     the caller's value; `mut_ref` mutates it.

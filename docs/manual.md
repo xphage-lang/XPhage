@@ -3,7 +3,7 @@
 Status: v0.2.0. Everything described as working in this manual is
 covered by the golden test suite (`tests/golden/`, currently
 332 transpiler / 333 LLVM / 332 XIL checks, all passing, plus the
-48-check xil-native harness and 54-check AArch64 harness in `tests/native/`) or by
+48-check Lysogen harness and 54-check AArch64 harness in `tests/native/`) or by
 `library/README.md`'s measured module status. Features that are not
 implemented are marked **roadmap** and are not usable today.
 
@@ -31,7 +31,7 @@ make xprt                           # runtime archive
 # Choose a backend explicitly
 ./build/llvm/xphage --backend=llvm hello.xp
 ./build/llvm/xphage --backend=xil hello.xp
-./build/std/xphage --backend=xil-native hello.xp   # x86_64/AArch64 Linux
+./build/std/xphage --backend=lysogen hello.xp   # x86_64/AArch64 Linux
 ./build/llvm/xphage build --backend=llvm --target=wasm32-wasi hello.xp
 # WebAssembly/WASI module (hello.wasm). Needs wasi-sdk
 # (XPHAGE_WASI_SDK) and the wasm32 runtime archive
@@ -325,7 +325,7 @@ closure, but never touches the outer binding — so there are no
 dangling references. Higher-order helpers (`map`/`filter`-style)
 are ordinary XPhage pulses taking a `pulse(...)` parameter.
 Golden-tested in `tests/golden/closures/` on the transpiler, XIL
-and LLVM backends; closures also run on xil-native.
+and LLVM backends; closures also run on Lysogen.
 
 ### cast / sizeof
 
@@ -391,7 +391,7 @@ int (`task_atomic`, `task_atomic_add` returns the new value,
 the unlock cannot be forgotten), and `task_map_int`. Misuse
 (double-join, self-join, send-after-close, recursive lock,
 use-after-free) panics by name. Identical on transpiler, XIL and
-LLVM and xil-native (including the `Option`-returning
+LLVM and Lysogen (including the `Option`-returning
 `task_recv`). This is threads,
 not async/await: blocking calls block their task, there is no
 event loop or async/await runtime, a panic in any
@@ -472,7 +472,7 @@ xphage --emit=ast <file>       Dump AST
 xphage --emit=llvm <file>      Emit LLVM IR (LLVM build only)
 xphage --backend=llvm <file>   Compile + run via the LLVM backend
 xphage --backend=xil  <file>   Compile + run via the XIL backend
-xphage --backend=xil-native <file>  XIL native (x86_64/AArch64 ELF, no LLVM/C++)
+xphage --backend=lysogen <file>  Lysogen (x86_64/AArch64 ELF, no LLVM/C++)
 xphage --explain XP3001        Long-form diagnostic explanation
 xphage --explain               List explainable diagnostic codes
 xphage fmt [--check] <files>   Format (idempotent, stdlib style)
@@ -494,7 +494,7 @@ Implemented and golden-tested on every change:
 |---|---|
 | Transpiler (AST) | AST → C++17 → g++ → native binary |
 | XIL | AST → XPIR → C++17 → native binary |
-| XIL native | AST → XPIR → x86_64/AArch64 ELF64 object → native binary (no LLVM, no C++; Linux, subset of the language — unsupported constructs are a hard error naming the construct, never a silent fallback; `tests/native/`) |
+| Lysogen | AST → XPIR → x86_64/AArch64 ELF64 object → native binary (no LLVM, no C++; Linux, subset of the language — unsupported constructs are a hard error naming the construct, never a silent fallback; `tests/native/`) |
 | LLVM | AST → LLVM IR → native binary (build with `make LLVM=1 LLVM_ROOT=<dir>`) |
 
 Roadmap (not implemented): Fusion UI GPU backends, async/await runtime, generic nexuses with

@@ -260,11 +260,11 @@ jobs:
               -DENABLE_LLVM=OFF \
               && cmake --build build --parallel || exit 1
           fi
-          # xil-native (IR -> x86_64 ELF, no LLVM/C++) is always
+          # Lysogen (IR -> x86_64 ELF, no LLVM/C++) is always
           # built in; it only runs on x86_64 Linux, so only that
           # archive records it in BUILD-INFO.
           if [ "${{ matrix.triple }}" = "x86_64-unknown-linux-gnu" ]; then
-            BACKENDS="$BACKENDS,xil-native"
+            BACKENDS="$BACKENDS,Lysogen"
           fi
           echo "BACKENDS=$BACKENDS" >> "$GITHUB_ENV"
           echo "Built backends: $BACKENDS"
@@ -318,9 +318,9 @@ jobs:
               "$GITHUB_WORKSPACE/$BIN" --backend=llvm hello.xp ;;
           esac
           case ",$BACKENDS," in
-            *,xil-native,*)
-              echo "== backend: xil-native =="
-              "$GITHUB_WORKSPACE/$BIN" --backend=xil-native hello.xp ;;
+            *,Lysogen,*)
+              echo "== backend: Lysogen =="
+              "$GITHUB_WORKSPACE/$BIN" --backend=lysogen hello.xp ;;
           esac
 
       # Windows smoke runs the STAGED tree (release layout):
@@ -408,8 +408,8 @@ jobs:
             esac
           done
           case ",$BACKENDS," in
-            *,xil-native,*)
-              echo "== xil-native harness =="
+            *,Lysogen,*)
+              echo "== Lysogen harness =="
               XPHAGE="$PWD/build/xphage" bash tests/native/run_native.sh ;;
           esac
 

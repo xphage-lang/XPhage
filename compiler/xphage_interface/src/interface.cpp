@@ -17,7 +17,8 @@
 #include "../../xphage_generics/include/monomorphize.hpp"
 #include "../../xphage_codegen_transpiler/include/codegen_transpiler.hpp"
 #include "../../xphage_codegen_llvm/include/codegen_llvm.hpp"
-#include "../../xphage_codegen_xil_native/include/codegen_xil_native.hpp"
+#include "../../xphage_codegen_lysogen/include/codegen_lysogen.hpp"
+#include "../../xphage_lysogen/include/lysogen.hpp"
 
 #include <fstream>
 #include <sstream>
@@ -375,26 +376,27 @@ static bool try_llvm_backend(const Program& prog, const CompileConfig& cfg,
 }
 
 
-// ── XIL native backend path (v0.1.1) ─────────────────────────
-// IR -> ELF object directly (x86_64 and AArch64, both at
-// full native parity; no LLVM, no C++ emission),
-// linked with xprt/libxprt.a + libc/libm via the system linker
-// driver. Unsupported constructs are hard errors from codegen —
-// this path never falls back to another backend.
-static bool try_xil_native_backend(const xphage::ir::IRModule& ir_mod,
+// ── Lysogen backend path ─────────────────────────────────────
+// IR -> XCU object directly (x86_64 and AArch64, both at full
+// native parity; no LLVM, no C++ emission). On Linux x86_64 the
+// Lysogen linker links the XCU object with xprt/libxprt.a into
+// an executable itself — no cc/ld. Other hosts/targets emit an
+// ELF object and use the system linker driver (AArch64 cross
+// included), stated in the error when no driver exists.
+// --emit=xcu writes the XCU object alone; --emit=obj writes an
+// ELF object for interop. Unsupported constructs are hard
+// errors from codegen — never a silent backend fallback.
+static bool try_lysogen_backend(const xphage::ir::IRModule& ir_mod,
                                    const CompileConfig& cfg,
                                    CompileResult& res,
                                    std::chrono::steady_clock::time_point t0) {
-    if (cfg.backend != Backend::XilNative) return false;
+    if (cfg.backend != Backend::Lysogen) return false;
     auto finish = [&](bool success) {
         auto t1 = std::chrono::steady_clock::now();
         res.elapsed_ms = std::chrono::duration<double,std::milli>(t1-t0).count();
         res.success = success;
         return true;
     };
-    // Target selection: x86_64 or AArch64 (both full native
-    // backends). Anything else
-    // is a named error, never a silent fallback.
     bool aarch64 = false;
 #if defined(__aarch64__) || defined(_M_ARM64)
     aarch64 = true; // native host default; --target overrides
@@ -406,39 +408,74 @@ static bool try_xil_native_backend(const xphage::ir::IRModule& ir_mod,
         else if (cfg.target_triple.find("x86_64") != std::string::npos)
             aarch64 = false;
         else {
-            res.errors.push_back("xil-native: target '" + cfg.target_triple +
+            res.errors.push_back("lysogen: target '" + cfg.target_triple +
                 "' is not supported (x86_64 and AArch64 native "
                 "backends); use --backend=llvm for other targets");
             return finish(false);
         }
     }
-    std::string obj_path = cfg.output_path + ".o";
-    xphage::codegen_xil_native::NativeConfig ncfg;
+    bool own_linker = false;
+#if defined(__linux__) && defined(__x86_64__)
+    own_linker = !aarch64;
+#endif
+    bool want_xcu = cfg.emit == EmitKind::Xcu || own_linker;
+    if (cfg.emit == EmitKind::Object) want_xcu = false;
+    std::string obj_path = cfg.output_path + (want_xcu ? ".xcu" : ".o");
+    xphage::codegen_lysogen::NativeConfig ncfg;
     ncfg.verbose = cfg.verbose;
-    ncfg.target = aarch64 ? xphage::codegen_xil_native::NativeTarget::AArch64
-                          : xphage::codegen_xil_native::NativeTarget::X86_64;
-    auto nr = xphage::codegen_xil_native::compile_ir(ir_mod, obj_path, ncfg);
+    ncfg.target = aarch64 ? xphage::codegen_lysogen::NativeTarget::AArch64
+                          : xphage::codegen_lysogen::NativeTarget::X86_64;
+    ncfg.format = want_xcu ? xphage::codegen_lysogen::ObjectFormat::Xcu
+                           : xphage::codegen_lysogen::ObjectFormat::Elf;
+    auto nr = xphage::codegen_lysogen::compile_ir(ir_mod, obj_path, ncfg);
     if (!nr.success) {
         res.errors.push_back(nr.error);
         return finish(false);
     }
-    if (cfg.emit == EmitKind::Object) {
+    if (cfg.emit == EmitKind::Object || cfg.emit == EmitKind::Xcu) {
         res.output_path = obj_path;
         return finish(true);
     }
     std::string xprt_lib = find_xprt_lib();
     if (xprt_lib.empty()) {
-        res.errors.push_back("xil-native: cannot find xprt runtime archive "
+        res.errors.push_back("lysogen: cannot find xprt runtime archive "
             "(xprt/libxprt.a under $XPHAGE_HOME, the install tree, or ./) — "
             "run `make xprt` in a source checkout");
         return finish(false);
     }
-    // Linking: host cc for x86_64. For AArch64, a cross driver
-    // is required ($XPHAGE_CROSS_CC, else aarch64-linux-gnu-cc /
-    // -gcc on PATH) plus an AArch64 build of libxprt.a
-    // ($XPHAGE_CROSS_XPRT). Without them the object is still
-    // emitted and the error says exactly what is missing —
-    // use --emit=obj to take the object alone.
+    if (own_linker) {
+        xphage::lysogen::LinkOptions lopts;
+        lopts.output_path = cfg.output_path;
+        lopts.verbose = cfg.verbose;
+        lopts.needed = {"libc.so.6", "libm.so.6"};
+        std::vector<std::string> inputs = {obj_path, xprt_lib};
+        for (auto& lib : cfg.link_libs) {
+            if (lib.size() > 2 && lib.rfind("-l", 0) == 0) {
+                std::string soname = "lib" + lib.substr(2) + ".so";
+                if (soname != "libm.so" && soname != "libpthread.so" &&
+                    soname != "libc.so")
+                    lopts.needed.push_back(soname);
+            } else if (lib.size() > 2 && lib.rfind("-L", 0) == 0) {
+                lopts.lib_dirs.insert(lopts.lib_dirs.begin(), lib.substr(2));
+            } else if (lib.find(".a") != std::string::npos ||
+                       lib.find(".o") != std::string::npos ||
+                       lib.find(".xcu") != std::string::npos) {
+                inputs.push_back(lib);
+            } else {
+                res.errors.push_back("lysogen: unsupported link argument '" +
+                                     lib + "' for the Lysogen linker");
+                return finish(false);
+            }
+        }
+        auto lr = xphage::lysogen::link_executable(inputs, lopts);
+        if (!lr.success) {
+            res.errors.push_back(lr.error + " (object: " + obj_path + ")");
+            return finish(false);
+        }
+        res.output_path = cfg.output_path;
+        return finish(true);
+    }
+    // System linker driver path (non-Linux-x86_64 hosts/targets).
     std::string driver = "cc";
     bool host_is_aarch64 = false;
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -455,11 +492,11 @@ static bool try_xil_native_backend(const xphage::ir::IRModule& ir_mod,
             driver = "aarch64-linux-gnu-gcc";
         else {
             res.errors.push_back(
-                "xil-native: AArch64 object emitted at " + obj_path +
+                "lysogen: AArch64 object emitted at " + obj_path +
                 ", but no AArch64 cross linker found (set "
                 "XPHAGE_CROSS_CC and XPHAGE_CROSS_XPRT to an AArch64 "
                 "libxprt.a, install aarch64-linux-gnu-gcc, or use "
-                "--emit=obj to take the object alone)");
+                "--emit=xcu to take the XCU object alone)");
             return finish(false);
         }
     }
@@ -468,7 +505,7 @@ static bool try_xil_native_backend(const xphage::ir::IRModule& ir_mod,
     for (auto& lib : cfg.link_libs) cc += " " + lib;
     if (cfg.verbose) std::cout << "[link] " << cc << "\n";
     if (std::system(cc.c_str()) != 0) {
-        res.errors.push_back("xil-native: link failed. Object: " + obj_path);
+        res.errors.push_back("lysogen: link failed. Object: " + obj_path);
         return finish(false);
     }
     res.output_path = cfg.output_path;
@@ -686,7 +723,7 @@ CompileResult compile(const CompileConfig& cfg) {
 
     // 6. Code generation
     if (try_llvm_backend(ast, cfg, res, t0)) return res;
-    if (try_xil_native_backend(ir_mod, cfg, res, t0)) return res;
+    if (try_lysogen_backend(ir_mod, cfg, res, t0)) return res;
 
     std::string target = cfg.target_triple.empty() ? detect_target() : cfg.target_triple;
     if (cfg.verbose) std::cout << "[codegen] target: " << target << "\n";
@@ -1463,7 +1500,7 @@ CompileResult compile_xp(const CompileConfig& cfg) {
     }
 
     if (try_llvm_backend(merged, cfg, res, t0)) return res;
-    if (try_xil_native_backend(ir_mod, cfg, res, t0)) return res;
+    if (try_lysogen_backend(ir_mod, cfg, res, t0)) return res;
 
     // ── XIL backend path (multi-file / Tri-Modular merge) ──────
     // Mirrors the Backend::XIL branch in compile_xp() above, reusing
@@ -1718,7 +1755,7 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
     // the golden test suite. ir_mod is computed lazily here (rather
     // than always, like compile_xp() does) since most callers use
     // the default AST-based transpiler and don't need it.
-    if (base_cfg.backend == Backend::XIL || base_cfg.backend == Backend::XilNative) {
+    if (base_cfg.backend == Backend::XIL || base_cfg.backend == Backend::Lysogen) {
         std::string mod_name = base_cfg.output_path.substr(
             base_cfg.output_path.find_last_of("/\\") + 1);
         auto ir_mod = xphage::middle::lower_to_ir(merged, mod_name);
@@ -1733,7 +1770,7 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
             return res;
         }
 
-        if (try_xil_native_backend(ir_mod, base_cfg, res, t0)) return res;
+        if (try_lysogen_backend(ir_mod, base_cfg, res, t0)) return res;
 
         auto trx = xphage::codegen_transpiler::transpile_ir(ir_mod, cpp_out, tcfg);
         if (!trx.success) { res.errors.push_back("XIL transpiler: " + trx.error); return res; }

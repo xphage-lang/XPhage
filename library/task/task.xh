@@ -173,7 +173,7 @@ pulse task_recv(channel: int) -> Option<int> {
 
 // Like task_recv, but a closed-and-drained channel yields
 // `fallback` instead of Option.None (handy where the fallback
-// cannot be a real value, and on the xil-native backend, which
+// cannot be a real value, and on the Lysogen backend, which
 // has no enum values yet).
 pulse task_recv_or(channel: int, fallback: int) -> int {
     atom v = xprt_task_recv(channel)

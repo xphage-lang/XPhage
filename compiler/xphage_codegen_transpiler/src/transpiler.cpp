@@ -603,7 +603,7 @@ template <class T> struct _xp_hash<_xp_set<T>> {
 // the widths differ from libc's (`labs(i64)`, `getenv(str) -> str`,
 // `malloc` returning a typed pointer, ...): the C++ compiler
 // rejects the conflicting redeclaration, so those programs only
-// compiled on LLVM/xil-native. The asm label keeps the link
+// compiled on LLVM/Lysogen. The asm label keeps the link
 // against the exact external symbol while the C++-visible name
 // can never collide with a header declaration. Generated code is
 // always compiled with g++/clang++ (MinGW on Windows), both of

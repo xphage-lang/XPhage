@@ -418,7 +418,7 @@ Two honest seams:
 - The release workflow ran end to end for v0.1.0 (six archives
   + SHA256SUMS, bump commit back). The v0.1.1 additions to it —
   the pre-written `[<version>]` CHANGELOG flow and the
-  xil-native backend recording/smoke/harness on the x86_64
+  Lysogen backend recording/smoke/harness on the x86_64
   Linux leg — are verified locally; the tagged run is their
   first CI proof.
 - `scripts/install.ps1` and `scripts/package_release.ps1` are

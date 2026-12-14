@@ -1144,6 +1144,13 @@ check_eq "XP2100 strand not lowered yet" "$(err_code "$DIR/xui/err_strand.xui" "
 check_eq "XP2100 Toggle flux binding not lowered yet" "$(err_code "$DIR/xui/err_flux_binding.xui" "$DIR/xui/engine_stub.xp")" "XP2100"
 check_eq "negative literal globals (shadow/atom/flux) agree" "$(run "$DIR/xui/neg_global.xp")" "-1 -42 -7
 5"
+section "Stage 1b: branch-aware moved state"
+check_eq "move in if-branch, use in else-branch is fine" "$(run "$DIR/stage10/branch_move_else_ok.xp")" "1
+9"
+check_eq "move in both branches, use after is XP3001" "$(err_code "$DIR/stage10/err_branch_move_use_after.xp")" "XP3001"
+check_eq "move + reassign in branch, use after is fine" "$(run "$DIR/stage10/branch_move_reassign_ok.xp")" "1
+1"
+
 check_eq "XP2100 .xui without Fusion engine modules" "$(err_code "$DIR/xui/screen.xui")" "XP2100"
 
 echo "══════════════════════════════════════════════"

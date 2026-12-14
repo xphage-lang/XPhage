@@ -4,7 +4,7 @@
 //
 // A Thompson NFA engine (Pike VM simulation) implemented in
 // ordinary XPhage over the `str` primitives, so the same source
-// runs on every backend -- transpiler, XIL, LLVM and xil-native.
+// runs on every backend -- transpiler, XIL, LLVM and Lysogen.
 // No native code, no POSIX regex dependency (which would not exist
 // on Windows), no declared-only pulses.
 //

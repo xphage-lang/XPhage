@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AArch64 xil-native tests: the full native case list (the same
+# AArch64 lysogen tests: the full native case list (the same
 # cases the x86_64 harness runs — scalars, aggregates, closures,
 # enum probe, ref/mut_ref, flux, collections, task/Echo).
 # Each case must emit an AArch64 ELF64 relocatable object
@@ -36,7 +36,7 @@ CASES="01_arith 02_loops_recursion 03_strings 04_float_bool_char
 37_ref_mut_ref 38_flux_global 39_core_map_keys 40_regex 41_datetime 42_ref_field_args 43_displaced_churn 44_composite_keys 45_agg_ordering 46_echo_typed 47_ws_loopback 48_realm_qualified 49_stage1_perf 50_memory_safety"
 
 for name in $CASES; do
-    if ! "$XPHAGE" build --backend=xil-native \
+    if ! "$XPHAGE" build --backend=lysogen \
             --target=aarch64-linux-gnu --emit=obj \
             -o "$WORK/$name" "$DIR/cases/$name.xp" >"$WORK/build.log" 2>&1; then
         echo "  FAIL $name (AArch64 emit failed)"; sed 's/^/      /' "$WORK/build.log"
@@ -205,7 +205,7 @@ done
 # match the transpiler oracle (or the case's .expected/.exit).
 if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
     for name in $CASES; do
-        if ! "$XPHAGE" build --backend=xil-native \
+        if ! "$XPHAGE" build --backend=lysogen \
                 --target=aarch64-linux-gnu \
                 -o "$WORK/${name}_exe" "$DIR/cases/$name.xp" \
                 >"$WORK/build.log" 2>&1; then
@@ -244,7 +244,7 @@ fi
 
 # Unsupported construct: hard error, no object, no fallback.
 rm -f "$WORK/agg.o"
-if "$XPHAGE" build --backend=xil-native --target=aarch64-linux-gnu \
+if "$XPHAGE" build --backend=lysogen --target=aarch64-linux-gnu \
         --emit=obj -o "$WORK/agg" "$DIR/errors/event_emit.xp" \
         >"$WORK/build.log" 2>&1; then
     echo "  FAIL unsupported case emitted on AArch64 (expected hard error)"
@@ -262,7 +262,7 @@ else
 fi
 
 echo
-echo "xil-native AArch64: $PASS passed, $FAIL failed"
+echo "lysogen AArch64: $PASS passed, $FAIL failed"
 if [ "$(uname -m)" != "aarch64" ] && [ "$(uname -m)" != "arm64" ]; then
     echo "note: execution not verified on this host (the AArch64 execution leg runs in Linux ARM64 CI)"
 fi

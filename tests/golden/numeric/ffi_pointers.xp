@@ -1,5 +1,5 @@
 // Raw-pointer FFI: *mut T / *const T in extern signatures, locals
-// and casts, identical on transpiler / XIL / LLVM (and xil-native,
+// and casts, identical on transpiler / XIL / LLVM (and Lysogen,
 // tests/native/cases/26_extern_pointers.xp). libc malloc/memset/
 // memcpy/memcmp are the foreign side; no user library needed.
 extern "C" {

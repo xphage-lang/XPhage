@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# XIL native backend tests (--backend=xil-native).
+# Lysogen backend tests (--backend=lysogen).
 # Each case in cases/*.xp is built with the transpiler backend
-# (independent oracle) and with xil-native; stdout and exit code
+# (independent oracle) and with lysogen; stdout and exit code
 # must match exactly. A case with a sibling .expected file is
 # compared against that instead (used where the oracle backend
 # itself cannot build the program, e.g. mutable globals / extern
@@ -26,7 +26,7 @@ if [ ! -f "$ROOT/xprt/libxprt.a" ]; then echo "xprt/libxprt.a missing (run make 
 for src in "$DIR"/cases/*.xp; do
     name="$(basename "$src" .xp)"
     # native build + run
-    if ! "$XPHAGE" build --backend=xil-native -o "$WORK/${name}_native" "$src" >"$WORK/build.log" 2>&1; then
+    if ! "$XPHAGE" build --backend=lysogen -o "$WORK/${name}_native" "$src" >"$WORK/build.log" 2>&1; then
         echo -e "  ${R}✗${X} $name (native build failed)"; sed 's/^/      /' "$WORK/build.log"
         FAIL=$((FAIL+1)); continue
     fi
@@ -58,7 +58,7 @@ done
 for src in "$DIR"/errors/*.xp; do
     name="$(basename "$src" .xp)"
     rm -f "$WORK/${name}_native"
-    if "$XPHAGE" build --backend=xil-native -o "$WORK/${name}_native" "$src" >"$WORK/build.log" 2>&1; then
+    if "$XPHAGE" build --backend=lysogen -o "$WORK/${name}_native" "$src" >"$WORK/build.log" 2>&1; then
         echo -e "  ${R}✗${X} errors/$name (built successfully; expected hard error)"
         FAIL=$((FAIL+1)); continue
     fi
@@ -76,6 +76,20 @@ for src in "$DIR"/errors/*.xp; do
     fi
 done
 
+# XCU object format + Lysogen linker as a standalone tool:
+# --emit=xcu writes an XCU object (magic XCU\0), and
+# `xphage link` links it with libxprt.a without cc/ld.
+first_case="$(ls "$DIR"/cases/*.xp | head -1)"
+if "$XPHAGE" build --backend=lysogen --emit=xcu -o "$WORK/xcu_probe" "$first_case" >"$WORK/build.log" 2>&1 \
+   && python3 -c "import sys; d=open(sys.argv[1],'rb').read(6); assert d[:4]==b'XCU\\x00' and d[4]==1, d" "$WORK/xcu_probe.xcu" \
+   && "$XPHAGE" link -o "$WORK/xcu_linked" "$WORK/xcu_probe.xcu" "$ROOT/xprt/libxprt.a" >>"$WORK/build.log" 2>&1 \
+   && "$WORK/xcu_linked" >"$WORK/xcu.out" 2>&1; then
+    echo -e "  ${G}✓${X} xcu object + lysogen link subcommand"; PASS=$((PASS+1))
+else
+    echo -e "  ${R}✗${X} xcu object + lysogen link subcommand"; sed 's/^/      /' "$WORK/build.log"
+    FAIL=$((FAIL+1))
+fi
+
 echo
-echo "xil-native: $PASS passed, $FAIL failed"
+echo "lysogen: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

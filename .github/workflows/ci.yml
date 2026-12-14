@@ -5,11 +5,11 @@
 #   linux-llvm   Makefile build with LLVM 18 (apt llvm-18-dev,
 #                LLVM_ROOT=/usr), full golden suite on all
 #                three backends, sequentially, plus the
-#                xil-native harness (tests/native/).
+#                Lysogen harness (tests/native/).
 #   linux-std    transpiler-only Makefile build (no LLVM),
 #                golden suite on transpiler + XIL, plus the
-#                xil-native harness.
-#   xil-native emits x86_64 and AArch64 ELF64 (Linux): the
+#                Lysogen harness.
+#   Lysogen emits x86_64 and AArch64 ELF64 (Linux): the
 #   x86_64 harness runs in the two Linux x86_64 jobs above and
 #   the AArch64 harness (full case list, executed) in the
 #   linux-arm64 job. macOS/Windows jobs do not fake it.
@@ -92,11 +92,11 @@ jobs:
         run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=xil
       - name: Golden suite (LLVM)
         run: XPHAGE="$PWD/build/llvm/xphage" bash tests/golden/run_golden.sh --backend=llvm
-      # xil-native harness: this job is x86_64 Linux.
+      # Lysogen harness: this job is x86_64 Linux.
       # Needs build/std/xphage + xprt/libxprt.a (both built above);
       # the harness compares native output against the transpiler
       # oracle and checks unsupported constructs hard-error.
-      - name: XIL native harness (tests/native)
+      - name: Lysogen harness (tests/native)
         run: XPHAGE="$PWD/build/std/xphage" XPHAGE_HOME="$PWD" bash tests/native/run_native.sh
       - name: Tooling tests (fmt/doc/LSP protocol)
         run: python3 tests/tools/test_tools.py "$PWD/build/std/xphage"
@@ -128,11 +128,11 @@ jobs:
         run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=transpiler
       - name: Golden suite (XIL)
         run: XPHAGE="$PWD/build/std/xphage" bash tests/golden/run_golden.sh --backend=xil
-      # xil-native harness: this job is x86_64 Linux.
+      # Lysogen harness: this job is x86_64 Linux.
       # Needs build/std/xphage + xprt/libxprt.a (both built above);
       # the harness compares native output against the transpiler
       # oracle and checks unsupported constructs hard-error.
-      - name: XIL native harness (tests/native)
+      - name: Lysogen harness (tests/native)
         run: XPHAGE="$PWD/build/std/xphage" XPHAGE_HOME="$PWD" bash tests/native/run_native.sh
 
   linux-arm64:
@@ -207,7 +207,7 @@ jobs:
       # against the transpiler oracle, and checks unsupported
       # programs hard-error. The x86_64 native harness runs in
       # the Linux x86_64 jobs.
-      - name: XIL native AArch64 (object + execution)
+      - name: Lysogen AArch64 (object + execution)
         env:
           XPHAGE_HOME: ${{ github.workspace }}
         run: XPHAGE="$PWD/build/std/xphage" bash tests/native/run_aarch64.sh

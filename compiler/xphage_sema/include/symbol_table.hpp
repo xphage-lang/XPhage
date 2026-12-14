@@ -139,6 +139,12 @@ public:
 
     Scope* parent() const { return parent_; }
     const std::unordered_map<std::string, Symbol>& symbols() const { return symbols_; }
+    // Mutable iteration over this scope's own symbols (ownership
+    // branch-join snapshots in the analyzer). unordered_map is
+    // node-based, so Symbol* stays valid across later declares.
+    template <typename F> void for_each_symbol(F&& f) {
+        for (auto& [name, sym] : symbols_) f(&sym);
+    }
 
 private:
     Scope* parent_;
@@ -163,6 +169,10 @@ public:
     }
 
     void declare(Symbol sym) { current()->declare(std::move(sym)); }
+    // Visit every symbol in every scope on the current chain.
+    template <typename F> void for_each_visible(F&& f) {
+        for (Scope* s = current(); s; s = s->parent()) s->for_each_symbol(f);
+    }
     Symbol* lookup(const std::string& name) { return current()->lookup(name); }
     Symbol* lookup_local(const std::string& name) { return current()->lookup_local(name); }
 

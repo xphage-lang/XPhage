@@ -1,5 +1,5 @@
 // Negative literal global initializers must agree on every
-// backend (XIL once emitted `= -;`, xil-native hard-errored).
+// backend (XIL once emitted `= -;`, Lysogen hard-errored).
 shadow bound_node: int = -1
 atom offset: int = -42
 flux temperature: int = -7

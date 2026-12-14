@@ -104,7 +104,7 @@ pulse main() {
 ## Backends, ownership checks, diagnostics
 
 - Backends: transpiler (default), `--backend=xil`,
-  `--backend=llvm`, and `--backend=xil-native` (XIL IR →
+  `--backend=llvm`, and `--backend=lysogen` (XIL IR →
   x86_64/AArch64 ELF64 directly, no LLVM/C++; Linux, full
   language and standard-library surface, unsupported constructs
   are a hard error naming the construct — never a silent

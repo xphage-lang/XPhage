@@ -16,10 +16,10 @@
 #   make test                  golden suite, all built backends,
 #                              sequentially (transpiler + xil, plus
 #                              llvm when build/llvm/xphage exists),
-#                              then the xil-native harness on
+#                              then the lysogen harness on
 #                              x86_64 Linux (loudly skipped elsewhere:
 #                              the native backend is ELF64/x86_64 only)
-#   make check-native          xil-native harness only (tests/native/)
+#   make check-native          lysogen harness only (tests/native/)
 #   make install               stage the release tree under
 #                              $(DESTDIR)$(PREFIX) (default /usr/local)
 #   make clean                 remove build/ and a.out* outputs
@@ -189,6 +189,7 @@ check: $(BIN) xprt
 # where available (tests/xprt/).
 check-xprt:
 	bash tests/xprt/run_agg_free.sh
+	bash tests/xprt/run_sanitizer_golden.sh
 
 # AArch64 native backend: object emission + ELF/disassembly/
 # link verification (execution needs qemu-aarch64 or ARM64 host).
@@ -196,7 +197,7 @@ check-aarch64:
 	$(MAKE) --no-print-directory LLVM=0 all
 	XPHAGE=$(abspath build/std/xphage) bash tests/native/run_aarch64.sh
 
-# XIL native backend harness: each case is built natively and with
+# Lysogen backend harness: each case is built natively and with
 # the transpiler (independent oracle); stdout + exit code must match,
 # and unsupported constructs must hard-error with no binary produced.
 # The native backend emits x86_64 ELF64 only, so on other hosts this
@@ -204,10 +205,10 @@ check-aarch64:
 check-native: xprt
 	$(MAKE) --no-print-directory LLVM=0 all
 	@if [ "$$(uname -s)-$$(uname -m)" = "Linux-x86_64" ]; then \
-		echo "== xil-native harness =="; \
+		echo "== lysogen harness =="; \
 		XPHAGE=$(abspath build/std/xphage) bash tests/native/run_native.sh; \
 	else \
-		echo "== xil-native SKIPPED (needs x86_64 Linux; this host is $$(uname -s)-$$(uname -m)) =="; \
+		echo "== lysogen SKIPPED (needs x86_64 Linux; this host is $$(uname -s)-$$(uname -m)) =="; \
 	fi
 
 # Full golden suite across every backend this tree can run.

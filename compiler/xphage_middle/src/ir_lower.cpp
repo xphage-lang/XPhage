@@ -45,7 +45,7 @@ static std::string preserved_type_name(IRType t, const std::string& xp) {
     // is how every backend knows the parameter aliases the caller.
     // Dropping it for I64/F64/Bool/String made closure parameters
     // (whose IRType is mapped from the stripped type) silently
-    // by-value on XIL and xil-native.
+    // by-value on XIL and Lysogen.
     if (xp.compare(0, 4, "ref ") == 0 ||
         xp.compare(0, 8, "mut_ref ") == 0 ||
         xp.compare(0, 4, "own ") == 0)
@@ -2748,7 +2748,7 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                         // below folds the sign the same way; without
                         // this, `shadow x: int = -1` emitted
                         // `= -;` on XIL and hard-errored on
-                        // xil-native while transpiler/LLVM worked.
+                        // Lysogen while transpiler/LLVM worked.
                         std::function<std::string(const ASTNode&)> lit =
                             [&](const ASTNode& n) -> std::string {
                             if (n.kind == NodeKind::UnaryOp &&

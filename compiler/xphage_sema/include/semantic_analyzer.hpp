@@ -103,6 +103,19 @@ private:
     // through a `ref` parameter. Deliberately simple/linear — the
     // compiler teaches rather than blocks (medium learning curve).
     void note_value_use(Symbol* sym, const Span& span);
+    // Branch-aware moved state (Stage 1b): snapshot the moved flag
+    // of every visible variable before a branch, restore it for
+    // each alternative branch, then join — a value counts as moved
+    // after the branch point if ANY reachable path moved it (and
+    // was not reassigned on that path). This removes the linear
+    // walk's false positive (`if c { take(xs) } else { xs.len() }`)
+    // while keeping use-after-possibly-moved an XP3001.
+    struct MovedEntry { Symbol* sym; bool moved; Span moved_at; };
+    using MovedState = std::vector<MovedEntry>;
+    MovedState snapshot_moved();
+    void restore_moved(const MovedState& state);
+    void join_moved(const MovedState& entry,
+                    const std::vector<MovedState>& ends);
     void apply_call_ownership(const std::vector<std::string>& param_types,
                               const ASTNodePtr& call);
     // XP3005 provenance: if `expr` evaluates to a ref borrowing

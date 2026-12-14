@@ -1,8 +1,11 @@
 #pragma once
 // ============================================================
-// xphage_codegen_xil_native — XIL native backend (v0.1.1)
-// IR -> ELF64 relocatable object, emitted directly: no LLVM,
-// no C++ intermediate, no external assembler. x86_64 is the
+// Lysogen — XPhage's own native backend (formerly xil-native).
+// IR -> XCU relocatable object (docs/xcu-format.md), emitted
+// directly: no LLVM, no C++ intermediate, no external
+// assembler; the Lysogen linker links it without cc/ld.
+// ELF64 objects remain available via --emit=obj for interop.
+// x86_64 is the
 // full backend; AArch64 emission covers the scalar subset
 // (int/float/bool/char/str, control flow, calls, globals,
 // beam) and hard-errors by name on aggregates, closures and
@@ -28,13 +31,15 @@
 #include <string>
 #include <vector>
 
-namespace xphage::codegen_xil_native {
+namespace xphage::codegen_lysogen {
 
 enum class NativeTarget { X86_64, AArch64 };
 
+enum class ObjectFormat { Xcu, Elf };
 struct NativeConfig {
     bool verbose = false;
     NativeTarget target = NativeTarget::X86_64;
+    ObjectFormat format = ObjectFormat::Xcu;
 };
 
 struct NativeResult {
@@ -65,7 +70,7 @@ std::vector<std::string> verify_ir(const xphage::ir::IRModule& mod);
 xphage::ir::IRModule canonicalize_ir(xphage::ir::IRModule mod);
 
 // Canonicalize -> verify (hard error on any diagnostic) ->
-// codegen for cfg.target -> ELF64 relocatable object at
+// codegen for cfg.target -> XCU (or ELF) relocatable object at
 // output_obj. Emission is host-independent (cross-emitting an
 // AArch64 object from an x86_64 host works); linking/running
 // the result needs the target's toolchain/runtime.
@@ -77,4 +82,4 @@ NativeResult compile_ir(const xphage::ir::IRModule& mod,
                         const std::string& output_obj,
                         const NativeConfig& cfg = {});
 
-} // namespace xphage::codegen_xil_native
+} // namespace xphage::codegen_lysogen

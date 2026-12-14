@@ -6,6 +6,7 @@
 #include "../../xphage_interface/include/interface.hpp"
 #include "../../xphage_linker/include/linker.hpp"
 #include "../../xphage_codegen_llvm/include/codegen_llvm.hpp"
+#include "../../xphage_lysogen/include/lysogen.hpp"
 #include "../../xphage_sema/include/diagnostic.hpp"
 #include "../include/tools.hpp"
 #include "xphage/version.hpp"
@@ -59,7 +60,9 @@ R"(Usage:
   )" << prog << R"( --emit=llvm <files...>       Emit LLVM IR  [Phase 4]
   )" << prog << R"( --backend=llvm <files...>    LLVM native   [Phase 4]
   )" << prog << R"( --backend=xil  <files...>    XIL backend (IR-based C++ codegen)
-  )" << prog << R"( --backend=xil-native <files...>  XIL native (IR -> ELF, x86_64 / AArch64 via --target, no LLVM/C++)
+  )" << prog << R"( --backend=lysogen <files...>  Lysogen native backend (IR -> XCU object + own linker, x86_64 / AArch64 via --target, no LLVM/C++)
+  )" << prog << R"( --emit=xcu <files...>         Emit Lysogen XCU object only
+  )" << prog << R"( link -o <out> <objs...>     Lysogen linker: XCU/ELF objects + archives -> executable
   )" << prog << R"( build --backend=llvm --target=wasm32-wasi <files...>
                          WebAssembly/WASI module (.wasm; needs
                          XPHAGE_WASI_SDK + wasm32 xprt archive;
@@ -257,6 +260,42 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    if (cmd == "link") {
+        // Lysogen linker: xphage link -o <out> [--entry=main]
+        //   <file.xcu|file.o|lib.a ...> [-lfoo] [-Ldir]
+        xphage::lysogen::LinkOptions lopts;
+        lopts.needed = {"libc.so.6", "libm.so.6"};
+        std::vector<std::string> inputs;
+        for (int i = 2; i < argc; i++) {
+            std::string a = argv[i];
+            if (a == "-o" && i + 1 < argc) lopts.output_path = argv[++i];
+            else if (a.rfind("-o", 0) == 0 && a.size() > 2) lopts.output_path = a.substr(2);
+            else if (a.rfind("--entry=", 0) == 0) lopts.entry = a.substr(8);
+            else if (a == "-v" || a == "--verbose") lopts.verbose = true;
+            else if (a.rfind("-l", 0) == 0 && a.size() > 2) {
+                std::string soname = "lib" + a.substr(2) + ".so";
+                if (soname != "libm.so" && soname != "libpthread.so" &&
+                    soname != "libc.so")
+                    lopts.needed.push_back(soname);
+            } else if (a.rfind("-L", 0) == 0 && a.size() > 2) {
+                lopts.lib_dirs.insert(lopts.lib_dirs.begin(), a.substr(2));
+            } else inputs.push_back(a);
+        }
+        if (inputs.empty() || lopts.output_path.empty()) {
+            std::cerr << "\033[1;31m[error]\033[0m usage: " << argv[0]
+                      << " link -o <out> <objs/archives...> [-lfoo]\n";
+            return 1;
+        }
+        auto lr = xphage::lysogen::link_executable(inputs, lopts);
+        if (!lr.success) {
+            std::cerr << "\033[1;31m[error]\033[0m " << lr.error << "\n";
+            return 1;
+        }
+        std::cout << "\033[1;32m[ok]\033[0m " << lopts.output_path
+                  << "  (lysogen link)\n";
+        return 0;
+    }
+
     if (cmd == "split") {
         SplitConfig scfg;
         for (int i = 2; i < argc; i++) {
@@ -298,12 +337,13 @@ int main(int argc, char* argv[]) {
         if (a == "--emit=ast")  { cfg.emit = EmitKind::AST;        continue; }
         if (a == "--emit=llvm") { cfg.emit = EmitKind::LLVMir;  cfg.backend = Backend::LLVM; continue; }
         if (a == "--emit=obj")  { cfg.emit = EmitKind::Object;
-                                  if (cfg.backend != Backend::XilNative) cfg.backend = Backend::LLVM;
+                                  if (cfg.backend != Backend::Lysogen) cfg.backend = Backend::LLVM;
                                   continue; }
         if (a == "--backend=llvm")       { cfg.backend = Backend::LLVM;       continue; }
         if (a == "--backend=transpiler") { cfg.backend = Backend::Transpiler; continue; }
         if (a == "--backend=xil")        { cfg.backend = Backend::XIL;        continue; }
-        if (a == "--backend=xil-native") { cfg.backend = Backend::XilNative;  continue; }
+        if (a == "--backend=lysogen" || a == "--backend=xil-native") { cfg.backend = Backend::Lysogen;  continue; }
+        if (a == "--emit=xcu")  { cfg.emit = EmitKind::Xcu; cfg.backend = Backend::Lysogen; continue; }
         if (a == "-o" && i+1 < argc)  { cfg.output_path = argv[++i]; continue; }
         if (a.size()>3 && a.substr(0,3)=="-o") { cfg.output_path = a.substr(3); continue; }
         if (a.size()>9 && a.substr(0,9)=="--target=") { cfg.target_triple = a.substr(9); continue; }

@@ -3,7 +3,7 @@
 // declarations in the C++ headers generated code includes. The
 // C++ backends declare them under an `_xp_extern_` alias bound to
 // the real symbol by asm label, so all backends agree (this used
-// to compile only on LLVM/xil-native).
+// to compile only on LLVM/Lysogen).
 extern "C" {
     pulse labs(v: i64) -> i64
     pulse getenv(name: str) -> str

@@ -1,6 +1,6 @@
 // ============================================================
-// xphage_codegen_xil_native — XIL native backend (v0.1.1)
-// IR -> x86_64 machine code -> ELF64 relocatable object.
+// Lysogen backend (formerly xil-native).
+// IR -> machine code -> XCU relocatable object (ELF on request).
 // Correctness first: every IR register/parameter/global gets an
 // 8-byte stack (or .bss/.data) slot; no register allocation.
 // Values: int/bool/char/sized ints in the slot as i64 (sized
@@ -8,7 +8,8 @@
 // float as f64 bits (f32 kept rounded to single precision),
 // str as XpStr* (xprt runtime). SysV AMD64 calling convention.
 // ============================================================
-#include "../include/codegen_xil_native.hpp"
+#include "../include/codegen_lysogen.hpp"
+#include "../../xphage_lysogen/include/lysogen.hpp"
 #include "xphage/fn_type.hpp"
 #include <algorithm>
 #include <cctype>
@@ -24,7 +25,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace xphage::codegen_xil_native {
+namespace xphage::codegen_lysogen {
 using namespace xphage::ir;
 
 namespace {
@@ -1159,13 +1160,13 @@ struct Emitter {
             std::memcpy(&w, &text[f.offset], 4);
             if (f.kind == 0) { // B imm26
                 if (imm < -(1LL << 25) || imm >= (1LL << 25)) {
-                    err = "xil-native: AArch64 branch out of range (function too large)";
+                    err = "lysogen: AArch64 branch out of range (function too large)";
                     return;
                 }
                 w |= (uint32_t)(imm & 0x3ffffff);
             } else { // B.cond imm19
                 if (imm < -(1LL << 18) || imm >= (1LL << 18)) {
-                    err = "xil-native: AArch64 conditional branch out of range (function too large)";
+                    err = "lysogen: AArch64 conditional branch out of range (function too large)";
                     return;
                 }
                 w |= (uint32_t)((imm & 0x7ffff) << 5);
@@ -1318,6 +1319,69 @@ bool write_elf(const std::string& path, Emitter& e, std::string& err,
     return true;
 }
 
+// XCU emission from the same Emitter state write_elf uses:
+// sections .text/.rodata/.data/.bss, defined + extern symbols,
+// relocations mapped to architecture-neutral XCU types.
+bool write_xcu_obj(const std::string& path, Emitter& e, std::string& err,
+                   bool aarch64) {
+    lysogen::LinkObject obj;
+    obj.arch = aarch64 ? lysogen::XCU_AARCH64 : lysogen::XCU_X86_64;
+    auto add_sec = [&](const char* name, uint8_t kind, uint32_t align,
+                       const std::vector<uint8_t>& data, uint64_t bss) {
+        lysogen::LinkSection s;
+        s.name = name; s.kind = kind; s.align = align;
+        s.data = data; s.bss_size = bss;
+        obj.sections.push_back(std::move(s));
+    };
+    add_sec(".text", lysogen::XCU_TEXT, 16, e.text, 0);
+    add_sec(".rodata", lysogen::XCU_RODATA, 8, e.rodata, 0);
+    add_sec(".data", lysogen::XCU_DATA, 8, e.data, 0);
+    add_sec(".bss", lysogen::XCU_BSS, 8, {}, e.bss_size);
+    std::unordered_map<std::string, uint32_t> sym_index;
+    for (auto& d : e.defined) {
+        lysogen::LinkSymbol s;
+        s.name = d.name;
+        s.section = (int32_t)d.section - 1;  // Emitter: 1=.text..
+        s.value = d.value; s.size = d.size; s.global = d.global;
+        s.is_object = d.section != 1;
+        sym_index[s.name] = (uint32_t)obj.symbols.size();
+        obj.symbols.push_back(std::move(s));
+    }
+    for (auto& x : e.externs) {
+        if (sym_index.count(x)) continue;
+        lysogen::LinkSymbol s;
+        s.name = x; s.section = -1; s.global = true;
+        sym_index[s.name] = (uint32_t)obj.symbols.size();
+        obj.symbols.push_back(std::move(s));
+    }
+    for (auto& r : e.relocs) {
+        auto it = sym_index.find(r.symbol);
+        if (it == sym_index.end()) {
+            err = "internal: reloc to unknown symbol " + r.symbol;
+            return false;
+        }
+        uint32_t type = 0;
+        if (aarch64) {
+            if (r.type == 283) type = lysogen::XCU_R_CALL26;
+            else if (r.type == 275) type = lysogen::XCU_R_ADR_PG_HI21;
+            else if (r.type == 277) type = lysogen::XCU_R_ADD_LO12;
+            else if (r.type == 286) type = lysogen::XCU_R_LDST64_LO12;
+        } else {
+            if (r.type == 2) type = lysogen::XCU_R_PC32;
+            else if (r.type == 4) type = lysogen::XCU_R_PLT32;
+            else if (r.type == 1) type = lysogen::XCU_R_ABS64;
+        }
+        if (!type) {
+            err = "internal: unmapped relocation type " +
+                  std::to_string(r.type);
+            return false;
+        }
+        obj.relocs.push_back({0, (uint64_t)r.offset, type, it->second,
+                              r.addend});
+    }
+    return lysogen::write_xcu(path, obj, err);
+}
+
 std::string mangle(const std::string& name) {
     if (name == "main") return "main";
     std::string out = "xp_";
@@ -1371,7 +1435,7 @@ struct Codegen {
 
     bool fail(const std::string& msg) { if (err.empty()) err = msg; return false; }
     std::string unsupported(const std::string& fn, const std::string& what) {
-        return "xil-native: unsupported construct in pulse '" + fn + "': " + what +
+        return "lysogen: unsupported construct in pulse '" + fn + "': " + what +
                " (no fallback to another backend; use --backend=xil or --backend=llvm for this program)";
     }
 
@@ -1403,14 +1467,14 @@ struct Codegen {
                 bool existing_decl = inserted.first->second.fn->blocks.empty();
                 bool this_decl = fn.blocks.empty();
                 if (!existing_decl && !this_decl)
-                    return fail("xil-native: duplicate pulse definition '" + fn.name + "'");
+                    return fail("lysogen: duplicate pulse definition '" + fn.name + "'");
                 if (existing_decl && !this_decl)
                     inserted.first->second = sig;
             }
         }
         auto main_it = fns.find("main");
         if (main_it == fns.end() || main_it->second.fn->blocks.empty())
-            return fail("xil-native: no 'main' pulse (and no top-level statements) to use as entry point");
+            return fail("lysogen: no 'main' pulse (and no top-level statements) to use as entry point");
         // reachability from main through Call extra names
         std::vector<std::string> work = {"main"};
         while (!work.empty()) {
@@ -7209,7 +7273,7 @@ NativeResult compile_ir(const IRModule& mod_in, const std::string& output_obj,
         auto verrs = verify_ir(live);
         if (!verrs.empty()) {
             std::ostringstream ss;
-            ss << "xil-native: IR verification failed (" << verrs.size() << " error(s)):";
+            ss << "lysogen: IR verification failed (" << verrs.size() << " error(s)):";
             for (auto& v : verrs) ss << "\n  " << v;
             res.error = ss.str();
             return res;
@@ -7233,13 +7297,16 @@ NativeResult compile_ir(const IRModule& mod_in, const std::string& output_obj,
     }
     std::string err;
     cg.e.resolve_fixups(err);
-    if (!err.empty()) { res.error = "xil-native: " + err; return res; }
-    uint16_t machine = cfg.target == NativeTarget::AArch64 ? 183 : 62;
-    if (!write_elf(output_obj, cg.e, err, machine)) {
-        res.error = "xil-native: " + err; return res;
+    if (!err.empty()) { res.error = "lysogen: " + err; return res; }
+    bool aarch64 = cfg.target == NativeTarget::AArch64;
+    bool wrote = cfg.format == ObjectFormat::Xcu
+                     ? write_xcu_obj(output_obj, cg.e, err, aarch64)
+                     : write_elf(output_obj, cg.e, err, aarch64 ? 183 : 62);
+    if (!wrote) {
+        res.error = "lysogen: " + err; return res;
     }
     res.success = true;
     return res;
 }
 
-} // namespace xphage::codegen_xil_native
+} // namespace xphage::codegen_lysogen

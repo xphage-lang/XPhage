@@ -54,7 +54,7 @@ string each time, and the gap shows).
   copies, so building by repeated `s = s + "x"` is quadratic,
   while C and Rust append amortized. That is a real,
   documented gap, not a benchmark artifact.
-- xil-native has no optimization pass yet; its numbers are the
+- Lysogen has no optimization pass yet; its numbers are the
   unoptimized baseline.
 - Rust numbers appear only when `rustc` was actually present
   for the run, with its version recorded in RESULTS.md.

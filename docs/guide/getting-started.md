@@ -30,7 +30,7 @@ Check it works:
 ./build/llvm/xphage --libs    # lists the standard library modules
 make check                    # golden suite, transpiler backend
 make check BACKEND=llvm       # golden suite, LLVM backend (333 checks)
-make check-native             # xil-native harness (x86_64 Linux; AArch64 in CI)
+make check-native             # Lysogen harness (x86_64 Linux; AArch64 in CI)
 ```
 
 ## Your first program
@@ -64,7 +64,7 @@ Hello, World!
 ```
 
 Choose a backend with `--backend=transpiler|llvm|xil` (all three run the
-same program with the same output), or `--backend=xil-native` on
+same program with the same output), or `--backend=lysogen` on
 x86_64/AArch64 Linux (XIL IR straight to an ELF binary, no
 LLVM/C++; unsupported constructs are a hard error, never a
 silent fallback).
@@ -118,6 +118,6 @@ types and `char`: `docs/NUMERIC_TYPES.md`.
 
 - Fusion UI (the `.xui` GPU framework), an async/await
   runtime (OS-thread tasks via `~link "task"` exist), ARM64
-  xil-native codegen, and the `ai`/`solver`
+  Lysogen codegen, and the `ai`/`solver`
   implementations — roadmap, stated plainly in CHANGELOG.md's
   Known gaps.

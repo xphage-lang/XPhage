@@ -1,6 +1,6 @@
 // Struct-by-value FFI against libc: div_t/ldiv_t returns and a
 // double-complex (HFA/SSE eightbytes) parameter, identical on
-// transpiler, XIL, LLVM and xil-native (SysV/AAPCS64/Win64
+// transpiler, XIL, LLVM and Lysogen (SysV/AAPCS64/Win64
 // classification; XP2077 rejects non-C-representable forges).
 forge Div { quot: i32 = 0  rem: i32 = 0 }
 forge LDiv { quot: int = 0  rem: int = 0 }
