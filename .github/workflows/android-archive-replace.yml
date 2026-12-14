@@ -50,6 +50,10 @@ jobs:
               echo "::error::$f still needs libc++_shared.so"
               exit 1
             fi
+            if strings "$BIN" | grep -q "lstdc++fs"; then
+              echo "::error::$f still links -lstdc++fs (GCC-only, absent on Android)"
+              exit 1
+            fi
           done
       - name: Update SHA256SUMS for the replaced archives
         run: |
@@ -102,6 +106,19 @@ jobs:
           )
           if "Android archives now link libc++ statically" not in body:
               body = body.replace("### Fixed\n", "### Fixed\n\n" + fixed, 1)
+          fixed2 = (
+              "- Android/Termux: generated programs no longer link "
+              "the GCC-only `-lstdc++fs`, which Android clang/libc++ "
+              "does not ship — `xphage run hello.xp` on a phone "
+              "failed at the final link with `ld.lld: unable to "
+              "find library -lstdc++fs`. `__ANDROID__` now joins "
+              "the macOS/BSD exclusion in the transpiler and LLVM "
+              "link lines and in CMake platform libs. The Android "
+              "archives were replaced again with this fix; "
+              "`SHA256SUMS` was updated to match.\n\n"
+          )
+          if "no longer link the GCC-only" not in body:
+              body = body.replace("### Fixed\n", "### Fixed\n\n" + fixed2, 1)
           p.write_text(body)
           print("notes updated", len(body))
           PY
