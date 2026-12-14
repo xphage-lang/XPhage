@@ -101,7 +101,7 @@ jobs:
               "installed binary does not run.\n\n"
           )
           if "Android archives now link libc++ statically" not in body:
-              body = body.replace("### Fixed\n\n", "### Fixed\n\n" + fixed, 1)
+              body = body.replace("### Fixed\n", "### Fixed\n\n" + fixed, 1)
           p.write_text(body)
           print("notes updated", len(body))
           PY
