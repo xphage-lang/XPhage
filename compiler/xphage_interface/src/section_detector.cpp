@@ -124,15 +124,19 @@ static std::string expr_to_src(const ASTNodePtr& e, int ind) {
         case NodeKind::FStringLit:return "f\"" + e->value + "\"";
         case NodeKind::Identifier:return e->value;
         case NodeKind::PathExpr:  return e->value;
+        // Parenthesise every operator expression: the AST grouping
+        // is the meaning, and re-emitting bare text would let
+        // precedence regroup it on reparse (`a & (1 == 0)`,
+        // `(a + b) * c` in a split file must stay grouped).
         case NodeKind::BinaryOp:
             if (e->children.size() < 2) return e->value;
-            return expr_to_src(e->children[0]) + " " + e->value + " " + expr_to_src(e->children[1]);
+            return "(" + expr_to_src(e->children[0]) + " " + e->value + " " + expr_to_src(e->children[1]) + ")";
         case NodeKind::UnaryOp:
             if (e->children.empty()) return e->value;
-            return e->value + expr_to_src(e->children[0]);
+            return "(" + e->value + expr_to_src(e->children[0]) + ")";
         case NodeKind::AssignExpr:
             if (e->children.size() < 2) return "/* assign */";
-            return expr_to_src(e->children[0]) + " " + e->value + " " + expr_to_src(e->children[1]);
+            return "(" + expr_to_src(e->children[0]) + " " + e->value + " " + expr_to_src(e->children[1]) + ")";
         case NodeKind::CallExpr: {
             if (e->children.empty()) return "()";
             std::ostringstream s;
@@ -152,10 +156,10 @@ static std::string expr_to_src(const ASTNodePtr& e, int ind) {
             return expr_to_src(e->children[0]) + "[" + expr_to_src(e->children[1]) + "]";
         case NodeKind::PipelineExpr:
             if (e->children.size() < 2) return "/* pipe */";
-            return expr_to_src(e->children[0]) + " |> " + expr_to_src(e->children[1]);
+            return "(" + expr_to_src(e->children[0]) + " |> " + expr_to_src(e->children[1]) + ")";
         case NodeKind::RangeExpr:
             if (e->children.size() < 2) return "/* range */";
-            return expr_to_src(e->children[0]) + ".." + expr_to_src(e->children[1]);
+            return "(" + expr_to_src(e->children[0]) + ".." + expr_to_src(e->children[1]) + ")";
         case NodeKind::LambdaExpr: {
             std::ostringstream s;
             s << "|";
