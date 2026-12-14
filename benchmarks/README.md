@@ -1,7 +1,7 @@
 # XPhage benchmarks
 
 Measured performance of the XPhage backends against equivalent
-C and Rust programs. Numbers live in
+C, Rust and Kotlin (JVM) programs. Numbers live in
 [RESULTS.md](RESULTS.md) and are regenerated, never edited by
 hand; the committed results include the Rust column, measured
 with the `rustc` version recorded in that file:
@@ -20,10 +20,16 @@ python3 benchmarks/run_benchmarks.py --runs 5 --out benchmarks/RESULTS.md
 | `vec_push` | 20 rounds of 1M `Vec` pushes + indexed sum |
 | `map_ops` | 10 rounds of 100k `Map` inserts + lookups |
 | `string_build` | 200 rounds of building a 10k string by append |
+| `big_program` | Log analytics over 300k generated records: forge records in a Vec, per-category Map aggregation, word-frequency counting, sorted-key report building (XPhage + Kotlin twins) |
 | `http_throughput` | 2000 keep-alive requests on one loopback connection (XPhage only) |
 
 Each program prints a checksum; the runner refuses to report a
-row where variants disagree. The C and Rust programs are the
+row where variants disagree. Kotlin variants (`.kt`) build with
+`kotlinc -include-runtime` and run on the JVM when both are
+installed; their wall times include JVM startup, which the
+results header states. The Kotlin programs use `Long` (XPhage
+`int` is 64-bit), `ArrayList`/`HashMap`, and the direct
+`s = s + "x"` string equivalent. The C and Rust programs are the
 direct equivalents (the C Map baseline is a small
 open-addressing hash table, since C has no standard hash map,
 and the Rust baseline uses `HashMap`; the C string baseline
