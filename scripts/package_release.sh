@@ -40,6 +40,16 @@
 #                    actually running the binary with
 #                    --backend=llvm. Never claim a backend that
 #                    was not built.
+#
+#   --triple wasm32-wasi
+#                    cross-target archive: NO compiler binary
+#                    (the compiler itself is not a wasm module);
+#                    stages library/, include/ and the wasm32
+#                    runtime archive xprt/libxprt-wasm32.a (run
+#                    `make xprt-wasm WASI_SDK=<dir>` first) for
+#                    use with a host xphage binary:
+#                      xphage build --backend=llvm \
+#                        --target=wasm32-wasi app.xp
 # ============================================================
 set -eu
 
@@ -95,7 +105,17 @@ trap 'rm -rf "$STAGE_PARENT"' EXIT INT TERM
 STAGE="$STAGE_PARENT/$NAME"
 mkdir -p "$STAGE"
 
-if [ -n "$STAGED_DIR" ]; then
+if [ "$TRIPLE" = "wasm32-wasi" ]; then
+    [ -f xprt/libxprt-wasm32.a ] || { echo "error: xprt/libxprt-wasm32.a missing (run: make xprt-wasm WASI_SDK=<wasi-sdk dir>)" >&2; exit 1; }
+    mkdir -p "$STAGE/xprt"
+    cp -R library "$STAGE/library"
+    cp xprt/libxprt-wasm32.a "$STAGE/xprt/libxprt-wasm32.a"
+    cp xprt/xprt.h "$STAGE/xprt/xprt.h"
+    cp -R include "$STAGE/include"
+    cp LICENSE README.md VERSION "$STAGE"/
+    BIN_IN_STAGE=""
+    [ -n "$BACKENDS" ] || BACKENDS="llvm-cross-target"
+elif [ -n "$STAGED_DIR" ]; then
     # Archive an install tree produced by make/cmake install.
     cp -R "$STAGED_DIR"/. "$STAGE"/
     BIN_IN_STAGE=$(ls "$STAGE"/bin/xphage "$STAGE"/bin/xphage.exe 2>/dev/null | head -1 || true)
@@ -146,7 +166,10 @@ fi
     echo "name = \"xphage\""
     echo "version = \"$VERSION\""
     echo "target = \"$TRIPLE\""
-    echo "backends = \"$BACKENDS\""
+        echo "backends = \"$BACKENDS\""
+    if [ "$TRIPLE" = "wasm32-wasi" ]; then
+        echo "note = \"cross-target runtime + stdlib only; no compiler binary in this archive — build with a host xphage: xphage build --backend=llvm --target=wasm32-wasi (needs wasi-sdk, XPHAGE_WASI_SDK)\""
+    fi
     if git rev-parse --short HEAD >/dev/null 2>&1; then
         echo "commit = \"$(git rev-parse HEAD)\""
     fi
