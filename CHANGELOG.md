@@ -89,6 +89,13 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
+- A build that lists stdlib module files explicitly (as xpm
+  does) alongside a program that also `~link`s them no longer
+  merges each module twice: explicit `library/<mod>/<mod>.xh`
+  files seed the loaded-module set, so `~link "os"` +
+  `~link "net"` with both files listed compiles instead of
+  failing with duplicate definitions.
+
 - Ownership moved-state is now branch-aware: `if c { take(xs) }
   else { xs.len() }` compiles (the linear walk reported a false
   XP3001 in the else branch), while use after a move on any

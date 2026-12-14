@@ -1151,6 +1151,8 @@ check_eq "move in both branches, use after is XP3001" "$(err_code "$DIR/stage10/
 check_eq "move + reassign in branch, use after is fine" "$(run "$DIR/stage10/branch_move_reassign_ok.xp")" "1
 1"
 
+check_eq "explicit stdlib files + ~link merge once" "$(run "$DIR/../../library/os/os.xh" "$DIR/../../library/net/net.xh" "$DIR/stage10/explicit_stdlib_link.xp")" "true
+OK"
 check_eq "XP2100 .xui without Fusion engine modules" "$(err_code "$DIR/xui/screen.xui")" "XP2100"
 
 echo "══════════════════════════════════════════════"

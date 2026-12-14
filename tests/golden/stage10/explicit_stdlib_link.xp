@@ -1,0 +1,6 @@
+~link "os"
+~link "net"
+pulse main() {
+    beam os_pid() > 0
+    beam http_status_text(200)
+}

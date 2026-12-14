@@ -1061,6 +1061,21 @@ static Program resolve_stdlib_links(const Program& prog,
                                      std::vector<std::string>& errors) {
     Program extra;
     std::unordered_set<std::string> loaded;
+    // A build may list stdlib module files explicitly (xpm passes
+    // the resolved .xh files alongside the entry). Those modules
+    // are already in the program: seed `loaded` from declaration
+    // span paths shaped .../library/<mod>/<mod>.xh so ~link does
+    // not merge a second copy (duplicate-definition errors).
+    for (auto& n : prog) {
+        if (!n || n->span.file.empty()) continue;
+        const std::string& f = n->span.file;
+        for (auto& mod : stdlib_module_names()) {
+            std::string suffix = "/library/" + mod + "/" + mod + ".xh";
+            if (f.size() >= suffix.size() &&
+                f.compare(f.size() - suffix.size(), suffix.size(), suffix) == 0)
+                loaded.insert(mod);
+        }
+    }
     std::string root; // computed lazily, only if a stdlib ~link is actually present
     bool root_computed = false;
 
