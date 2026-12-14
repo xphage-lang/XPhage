@@ -1,0 +1,5 @@
+pulse main() -> int {
+    shadow t = spawn AeonCoreX::Capsid::Tab { title: "main.xp" }
+    beam f"capsid {AeonCoreX::Capsid::version()} tab={t.title}"
+    return 0
+}
