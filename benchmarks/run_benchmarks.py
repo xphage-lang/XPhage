@@ -14,6 +14,10 @@ Variants:
   xphage-native      xphage build --backend=xil-native
   c                  cc -O2
   rust               rustc -O (only when rustc is installed)
+  kotlin             kotlinc -include-runtime, run on the JVM
+                     (only when kotlinc + java are installed;
+                     wall time includes JVM startup, stated in
+                     the results header)
 
 Usage:
   python3 benchmarks/run_benchmarks.py [--runs N] [--out FILE]
@@ -33,7 +37,8 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH = os.path.join(ROOT, "benchmarks")
-PROGRAMS = ["fib", "loop_sum", "vec_push", "map_ops", "string_build"]
+PROGRAMS = ["fib", "loop_sum", "vec_push", "map_ops", "string_build",
+            "big_program"]
 HTTP_PROGRAM = "http_throughput"
 
 
@@ -43,11 +48,12 @@ def build(cmd, cwd, env):
 
 
 def time_runs(binary, runs, cwd):
+    cmd = binary if isinstance(binary, list) else [binary]
     times = []
     output = None
     for _ in range(runs):
         t0 = time.perf_counter()
-        r = subprocess.run([binary], cwd=cwd, capture_output=True, text=True)
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
         times.append(time.perf_counter() - t0)
         if r.returncode != 0:
             return None, r.stdout + r.stderr
@@ -78,6 +84,11 @@ def variants(work, env):
         out.append(("c", lambda src, dst: ["cc", "-O2", "-o", dst, src]))
     if shutil.which("rustc"):
         out.append(("rust", lambda src, dst: ["rustc", "-O", "-o", dst, src]))
+    if shutil.which("kotlinc") and shutil.which("java"):
+        out.append(("kotlin",
+                    lambda src, dst: ["kotlinc", src,
+                                      "-include-runtime",
+                                      "-d", dst + ".jar"]))
     return out
 
 
@@ -88,6 +99,8 @@ def source_for(variant, program):
         return os.path.join(BENCH, program + ".c")
     if variant == "rust":
         return os.path.join(BENCH, program + ".rs")
+    if variant == "kotlin":
+        return os.path.join(BENCH, program + ".kt")
     return None
 
 
@@ -126,6 +139,21 @@ def main():
     else:
         emit("- Rust: rustc not available on this machine; no Rust "
              "numbers are reported (not estimated).")
+    if shutil.which("kotlinc") and shutil.which("java"):
+        kv = subprocess.run(["kotlinc", "-version"],
+                            capture_output=True, text=True)
+        jv = subprocess.run(["java", "-version"],
+                            capture_output=True, text=True)
+        kline = (kv.stderr or kv.stdout).strip().splitlines()
+        jline = (jv.stderr or jv.stdout).strip().splitlines()
+        emit(f"- Kotlin: {kline[0] if kline else 'kotlinc'} "
+             f"(`kotlinc -include-runtime`, "
+             f"{jline[0] if jline else 'java'}; JVM startup is "
+             "included in every Kotlin wall time)")
+    else:
+        emit("- Kotlin: kotlinc/java not available on this "
+             "machine; no Kotlin numbers are reported "
+             "(not estimated).")
     emit(f"- Method: each variant built once, run {args.runs} times, "
          "median wall time reported; every variant must print the "
          "identical checksum or the row is marked as disagreeing.")
@@ -144,6 +172,9 @@ def main():
         checksums = set()
         for variant, cmd_fn in vs:
             src = source_for(variant, program)
+            if not src or not os.path.exists(src):
+                cells.append("—")
+                continue
             dst = os.path.join(work, f"{program}-{variant}")
             ok, log = build(cmd_fn(src, dst), work, env)
             if not ok:
@@ -152,7 +183,9 @@ def main():
                 print(f"{program}/{variant} build failed:\n{log}",
                       file=sys.stderr)
                 continue
-            result, err = time_runs(dst, args.runs, work)
+            run_cmd = (["java", "-jar", dst + ".jar"]
+                       if variant == "kotlin" else dst)
+            result, err = time_runs(run_cmd, args.runs, work)
             if result is None:
                 cells.append("run failed")
                 failures += 1
