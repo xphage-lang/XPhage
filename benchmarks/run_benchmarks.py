@@ -11,7 +11,7 @@ Variants:
   xphage-transpiler  xphage build -O3 --backend=transpiler
   xphage-xil         xphage build -O3 --backend=xil
   xphage-llvm        xphage build -O3 --backend=llvm (LLVM build)
-  xphage-native      xphage build --backend=xil-native
+  xphage-lysogen      xphage build --backend=lysogen
   c                  cc -O2
   rust               rustc -O (only when rustc is installed)
   kotlin             kotlinc -include-runtime, run on the JVM
@@ -73,9 +73,9 @@ def variants(work, env):
         out.append(("xphage-xil",
                     lambda src, dst: [xphage, "build", "-O3",
                                       "--backend=xil", "-o", dst, src]))
-        out.append(("xphage-native",
+        out.append(("xphage-lysogen",
                     lambda src, dst: [xphage, "build",
-                                      "--backend=xil-native", "-o", dst, src]))
+                                      "--backend=lysogen", "-o", dst, src]))
     if os.path.exists(xphage_llvm):
         out.append(("xphage-llvm",
                     lambda src, dst: [xphage_llvm, "build", "-O3",
@@ -159,7 +159,7 @@ def main():
          "identical checksum or the row is marked as disagreeing.")
     emit("- XPhage variants use `-O3` where the backend takes it "
          "(transpiler/XIL pass -O3 to the C++ compiler, LLVM uses "
-         "opt level 3); xil-native has no optimization flag.")
+         "opt level 3); Lysogen has no optimization flag.")
     emit()
 
     work = tempfile.mkdtemp(prefix="xphage-bench-")
