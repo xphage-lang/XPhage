@@ -69,7 +69,9 @@ R"(Usage:
 File Extensions:
   .xp   → Single file (all layers — beginner friendly)
   .xh   → Logic Layer   (declarations, forge, nexus)
-  .xui  → UI Layer      (fusion components, strands)
+  .xui  → UI Layer      (declarative fusion screens, lowered
+                         by the compiler; add Fusion engine
+                         modules to the build)
   .xp0  → Execution Layer (entry, logic bodies, events)
 )";
 }
