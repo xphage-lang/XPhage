@@ -23,6 +23,8 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
 ### Added
 
 - Performance core. String append
