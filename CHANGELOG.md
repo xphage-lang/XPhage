@@ -102,6 +102,13 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
+- macOS linking of generated programs: extern asm labels now
+  carry the Mach-O leading underscore on Apple platforms
+  (`_xprt_sys_pid`), where the bare ELF spelling left every
+  `xprt_*` reference undefined at link time. Verified by
+  cross-compiling the generated declaration to a Mach-O
+  object and checking the undefined symbol spelling.
+
 - A build that lists stdlib module files explicitly (as xpm
   does) alongside a program that also `~link`s them no longer
   merges each module twice: explicit `library/<mod>/<mod>.xh`

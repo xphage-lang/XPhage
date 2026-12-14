@@ -615,7 +615,12 @@ inline std::string extern_cpp_name(const std::string& symbol) {
     return "_xp_extern_" + symbol;
 }
 inline std::string extern_asm_label(const std::string& symbol) {
-    return " __asm__(\"" + symbol + "\")";
+    // Mach-O symbols carry a leading underscore; an asm label
+    // naming the bare symbol links on ELF but is undefined on
+    // macOS (every xprt_* reference failed to link there).
+    // The generated code selects the spelling per platform.
+    return " __asm__(\n#if defined(__APPLE__)\n\"_"
+         + symbol + "\"\n#else\n\"" + symbol + "\"\n#endif\n)";
 }
 
 class ASTTranspiler {
