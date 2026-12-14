@@ -47,7 +47,7 @@ Install via xforge or a release archive (see README.md), or build from source as
 |-----------|-------|---------|
 | `.xp` | Single file | All layers in one file |
 | `.xh` | Logic layer | Declarations: `forge`, `nexus`, `pulse`, constants |
-| `.xui` | UI layer | Fusion UI components (**roadmap** — Fusion UI is not implemented) |
+| `.xui` | UI layer | Declarative Fusion UI screens (`fusion Name { ... }`), lowered by the compiler to the Fusion engine builder API; flux-bound `Vision` re-renders via the compiler dependency observer |
 | `.xp0` | Execution layer | Entry point + full execution |
 
 ---
