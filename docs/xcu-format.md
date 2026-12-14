@@ -8,7 +8,8 @@ objects — XPhage's own relocatable object format — which the
 `cc`/`ld`.
 
 ```sh
-xphage build --backend=lysogen app.xp     # XCU + own linker (Linux x86_64)
+xphage build --backend=lysogen app.xp     # XCU + own linker (Linux x86_64/AArch64)
+xphage build --backend=lysogen --target=aarch64-linux-gnu app.xp  # cross, own linker (needs target libxprt.a: XPHAGE_CROSS_XPRT)
 xphage --emit=xcu app.xp                  # app.xcu only
 xphage link -o app app.xcu xprt/libxprt.a # standalone linker
 xphage --emit=obj --backend=lysogen app.xp  # ELF object (interop)
@@ -60,11 +61,21 @@ addend (i64). Types are architecture-neutral:
 | 9 | ADD_LO12 | AArch64 ADD imm12 |
 | 10 | LDST64_LO12 | AArch64 LDR/STR imm12 |
 | 11 | GOTPCREL | GOT slot + A − P |
+| 12 | GOT_PAGE | AArch64 ADRP to GOT slot |
+| 13 | GOT_LO12 | AArch64 LDR GOT slot imm12 |
+| 14 | PREL32 | S + A − P (`.eh_frame`) |
+| 15–17 | LDST32/16/8_LO12 | AArch64 LDR/STR imm12 (scaled) |
+| 18–19 | TPREL_HI12/LO12 | AArch64 TLS local-exec offset |
+| 20–21 | TLSIE_GOT_PAGE/LO12 | AArch64 TLS initial-exec GOT slot |
+| 22–25 | TPREL_LDST*_LO12 | AArch64 TLS local-exec LDST imm12 |
+| 26 | TLSIE_GOTPCREL | x86_64 TLS initial-exec GOT slot |
+| 27 | JUMP26 | AArch64 B (tail call) |
+| 28 | LDST128_LO12 | AArch64 LDR/STR imm12 (16-byte) |
 
 ## Lysogen linker
 
 `xphage link -o <out> <inputs...> [-lfoo] [-Ldir]
-[--entry=main]` links XCU objects, ELF64 relocatable objects
+[--entry=main] [--interp=PATH]` links XCU objects, ELF64 relocatable objects
 and `ar` archives (members pulled only when they define a
 currently-undefined symbol, rescanned to fixpoint) into a
 dynamically linked ELF64 executable:
@@ -76,21 +87,27 @@ dynamically linked ELF64 executable:
   any `-l` libraries;
 - copy relocations for undefined data symbols (e.g. `stderr`),
   sized from the shared libraries found via `-L`/system dirs;
-- TLS: `PT_TLS` segment from `.tdata`/`.tbss`, `TPOFF32`
-  local-exec offsets;
+- TLS: `PT_TLS` segment from `.tdata`/`.tbss`, local-exec
+  offsets (`TPOFF32` on x86_64, `TPREL` on AArch64) and
+  initial-exec GOT slots (`TLS_TPREL64` dynamic relocations);
 - common symbols allocated in `.bss`.
 
 ### Honest limits
 
-- The linker targets **Linux x86_64** executables (ET_EXEC,
-  glibc). AArch64 XCU objects are emitted by the backend, but
-  linking them still needs a cross toolchain until the
-  AArch64 linker target lands; macOS/Windows/BSD Lysogen
-  builds emit ELF objects and use the system linker driver.
+- The linker targets **Linux x86_64 and AArch64** executables
+  (ET_EXEC, glibc; architecture taken from the inputs, which
+  must all agree — mixed inputs are a hard error). Cross
+  builds need a target-architecture `libxprt.a`
+  (`XPHAGE_CROSS_XPRT`) and, for copy-relocation sizing, the
+  target sysroot lib dir via `-L`. macOS/Windows/BSD/Android/
+  musl Lysogen builds emit ELF objects and use the system
+  linker driver.
 - No DWARF/debug info, no section headers in the output
   (program headers only), no `--gc-sections`, no linker
   scripts, no version-script/`DT_VERNEED` emission (copy
   relocations bind unversioned, which glibc accepts for the
   symbols xprt uses).
-- `GOTPCREL` to a defined symbol is a named error, not a
-  silent wrong address.
+- GOT/TLSIE relocations to *local* symbols are a named error,
+  not a silent wrong address. An undefined data symbol whose
+  copy-relocation size cannot be found in the `-L` libraries
+  is likewise a hard error naming the symbol.
