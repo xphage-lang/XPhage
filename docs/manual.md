@@ -245,6 +245,37 @@ username = "Alice"
 `flux` is the language's only module-level mutable state. (Automatic UI
 re-rendering on assignment belongs to Fusion UI, which is **roadmap**.)
 
+### realm (namespaces)
+
+```xphage
+realm Geometry {
+    forge Vector2 { x: float = 0.0   y: float = 0.0 }
+    pulse length_sq(v: Geometry::Vector2) -> float {
+        return v.x * v.x + v.y * v.y
+    }
+}
+beam Geometry::length_sq(spawn Geometry::Vector2 { x: 3.0   y: 4.0 })
+```
+
+A file may instead start with a file-scope realm declaration
+(package style) — every declaration in the file then belongs
+to that nested realm, and a `pulse main` inside it is the
+program entry point:
+
+```xphage
+realm AeonCoreX::Capsid
+
+pulse main() -> int {
+    beam "hello from AeonCoreX::Capsid"
+    return 0
+}
+```
+
+`~link` lines may precede or follow the declaration; members
+are reached from other files as `AeonCoreX::Capsid::<name>`.
+`realm AeonCoreX::Capsid { ... }` is the block spelling of the
+same nesting. See `templates/capsid/`.
+
 ### emit / absorb (event bus)
 
 Covered by the golden suite (`tests/golden/events/`):
