@@ -1,0 +1,13 @@
+// Fixture for gfx_vk_compute_spirv_file: adds the push value
+// to every element. vk_add.spv beside this file is the
+// compiled SPIR-V (hand-assembled from the same template as
+// the embedded multiply shader, OpIMul -> OpIAdd; regenerate
+// with: glslangValidator -V vk_add.comp -o vk_add.spv).
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Buf { int data[]; };
+layout(push_constant) uniform PC { int push; int count; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (int(i) < count) data[i] += push;
+}
