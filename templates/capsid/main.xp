@@ -1,0 +1,18 @@
+// Capsid project template — package-style realm declaration:
+// the whole file belongs to AeonCoreX::Capsid, and the realm
+// main below is the program entry point. Split into more files
+// by repeating the same first line in each; members are reached
+// from outside as AeonCoreX::Capsid::<name>.
+realm AeonCoreX::Capsid
+
+forge Editor {
+    title: str = "Capsid"
+}
+
+pulse main() -> int {
+    shadow editor = spawn Editor { }
+    shadow tabs = spawn Vec<str> { }
+    tabs.push("main.xp")
+    beam f"{editor.title}: {tabs.len()} tab(s) open"
+    return 0
+}
