@@ -71,3 +71,42 @@ pulse weave_height(e: mut_ref Fusion, id: int, h: int) -> int { return id }
 pulse weave_fill_width(e: mut_ref Fusion, id: int) -> int { return id }
 pulse weave_fill_height(e: mut_ref Fusion, id: int) -> int { return id }
 pulse weave_font_scale(e: mut_ref Fusion, id: int, scale: int) -> int { return id }
+atom FUSION_THEME_SURFACE: int = 1
+atom FUSION_THEME_PRIMARY: int = 2
+atom FUSION_THEME_BACKGROUND: int = 3
+atom FUSION_THEME_BORDER: int = 4
+atom FUSION_THEME_ERROR: int = 5
+atom FUSION_THEME_SUCCESS: int = 6
+atom FUSION_FONT_TITLE: int = 20
+atom FUSION_WEIGHT_SEMIBOLD: int = 600
+atom FUSION_OVERLAY_DIALOG: int = 0
+atom FUSION_OVERLAY_SHEET: int = 1
+pulse fusion_divider(e: mut_ref Fusion) -> int { return stub_node(e, "divider") }
+pulse fusion_checkbox(e: mut_ref Fusion, label: str, initial: int, action: int) -> int { return stub_node(e, f"tick:{label}") }
+pulse fusion_radio(e: mut_ref Fusion, label: str, group: int, initial: int, action: int) -> int { return stub_node(e, f"choice:{label}") }
+pulse fusion_progress(e: mut_ref Fusion, min_v: int, max_v: int, value: int) -> int { return stub_node(e, f"pulsebar:{value}") }
+pulse fusion_chip(e: mut_ref Fusion, label: str, selected: int, action: int) -> int { return stub_node(e, f"tag:{label}") }
+pulse fusion_avatar(e: mut_ref Fusion, initials: str, size: int) -> int { return stub_node(e, f"halo:{initials}") }
+pulse fusion_badge(e: mut_ref Fusion, text: str) -> int { return stub_node(e, f"beacon:{text}") }
+pulse fusion_search_field(e: mut_ref Fusion, placeholder: str, action: int) -> int { return stub_node(e, f"probe:{placeholder}") }
+pulse fusion_app_bar(e: mut_ref Fusion, title: str) -> int { return stub_node(e, f"beambar:{title}") }
+pulse fusion_tabs(e: mut_ref Fusion, base_action: int) -> int { return stub_node(e, f"navorbit:{base_action}") }
+pulse fusion_tabs_add(e: mut_ref Fusion, bar: int, label: str) -> int { return stub_node(e, f"tab:{label}") }
+pulse fusion_lazy_list(e: mut_ref Fusion, row_h: int, action: int) -> int { return stub_node(e, f"stream:{row_h}") }
+pulse fusion_lazy_add(e: mut_ref Fusion, list: int, label: str, sub: str) -> int { return stub_node(e, f"row:{label}") }
+pulse fusion_overlay(e: mut_ref Fusion, mode: int, dismissible: int) -> int { return stub_node(e, f"veil:{mode}") }
+pulse fusion_overlay_show(e: mut_ref Fusion, id: int) -> int { e.log.push(f"show {id}") return id }
+pulse fusion_menu(e: mut_ref Fusion, base_action: int) -> int { return stub_node(e, f"fan:{base_action}") }
+pulse fusion_menu_add(e: mut_ref Fusion, menu: int, label: str) -> int { return stub_node(e, f"menu:{label}") }
+pulse weave_font_size(e: mut_ref Fusion, id: int, px: int) -> int { return id }
+pulse weave_font_weight(e: mut_ref Fusion, id: int, weight: int) -> int { return id }
+pulse weave_letter_spacing(e: mut_ref Fusion, id: int, px: int) -> int { return id }
+pulse weave_typography(e: mut_ref Fusion, id: int, px: int, weight: int) -> int { return id }
+pulse weave_shadow(e: mut_ref Fusion, id: int, dx: int, dy: int, blur: int, alpha: int) -> int { return id }
+pulse weave_elevation(e: mut_ref Fusion, id: int, level: int) -> int { return id }
+pulse weave_alpha(e: mut_ref Fusion, id: int, alpha: int) -> int { return id }
+pulse weave_rotate(e: mut_ref Fusion, id: int, centidegrees: int) -> int { return id }
+pulse weave_scale(e: mut_ref Fusion, id: int, milli: int) -> int { return id }
+pulse weave_translate(e: mut_ref Fusion, id: int, dx: int, dy: int) -> int { return id }
+pulse weave_disabled(e: mut_ref Fusion, id: int, disabled: int) -> int { return id }
+pulse weave_theme_role(e: mut_ref Fusion, id: int, role: int) -> int { return id }
