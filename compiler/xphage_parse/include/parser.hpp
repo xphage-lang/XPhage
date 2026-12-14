@@ -17,7 +17,10 @@ struct ParseError {
     uint32_t    col  = 0;
 };
 
-// Pratt parser precedence levels
+// Pratt parser precedence levels (low → high). Bitwise operators bind
+// tighter than comparison/equality — `a & 1 == 0` is `(a & 1) == 0`,
+// as in Rust/Python, NOT the C grouping `a & (1 == 0)`. Shifts bind
+// looser than `+`/`-` (`1 << 1 + 1` is `1 << 2`) and tighter than `&`.
 enum class Prec {
     None = 0,
     Assign,     // =  +=  -=  *=  /=
@@ -27,9 +30,13 @@ enum class Prec {
     Equality,   // == !=
     Compare,    // < > <= >=
     Range,      // ..
+    BitOr,      // |
+    BitXor,     // ^
+    BitAnd,     // &
+    Shift,      // << >>
     Add,        // + -
     Mul,        // * / %
-    Unary,      // ! -  (prefix)
+    Unary,      // ! - ~ & *  (prefix)
     Call,       // () [] . ? (postfix)
     Primary,
 };
