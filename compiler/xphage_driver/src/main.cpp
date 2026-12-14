@@ -60,6 +60,11 @@ R"(Usage:
   )" << prog << R"( --backend=llvm <files...>    LLVM native   [Phase 4]
   )" << prog << R"( --backend=xil  <files...>    XIL backend (IR-based C++ codegen)
   )" << prog << R"( --backend=xil-native <files...>  XIL native (IR -> ELF, x86_64 / AArch64 via --target, no LLVM/C++)
+  )" << prog << R"( build --backend=llvm --target=wasm32-wasi <files...>
+                         WebAssembly/WASI module (.wasm; needs
+                         XPHAGE_WASI_SDK + wasm32 xprt archive;
+                         --export=<pulse> exports a pulse to the
+                         host, e.g. for a browser shell)
   )" << prog << R"( --explain XP3001             Explain a diagnostic code
   )" << prog << R"( --libs                       List stdlib modules
   )" << prog << R"( --version                    Show version
@@ -306,6 +311,22 @@ int main(int argc, char* argv[]) {
         // FFI native-library linking: forwarded verbatim to the
         // final C++ link step (e.g. -lnative_demo, -L/path/to/libs,
         // or a direct .a/.so/.lib path).
+        if (a.size()>9 && a.substr(0,9)=="--export=") {
+            // Export a pulse symbol from a wasm module so a host
+            // shell (browser JS) can call it after _start.
+            std::string sym = a.substr(9);
+            bool ok = !sym.empty();
+            for (char c : sym)
+                if (!(c=='_' || (c>='a'&&c<='z') || (c>='A'&&c<='Z') ||
+                      (c>='0'&&c<='9'))) ok = false;
+            if (!ok) {
+                std::cerr << "\033[1;31m[error]\033[0m invalid --export name: "
+                          << sym << "\n";
+                return 1;
+            }
+            cfg.link_libs.push_back("-Wl,--export=" + sym);
+            continue;
+        }
         if (a.size()>2 && a.substr(0,2)=="-l") { cfg.link_libs.push_back(a); continue; }
         if (a.size()>2 && a.substr(0,2)=="-L") { cfg.link_libs.push_back(a); continue; }
         if (a.size()>4 && (a.substr(a.size()-2)==".a" || a.substr(a.size()-3)==".so")) {
