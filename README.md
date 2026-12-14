@@ -14,7 +14,7 @@
 [![CheriBSD](https://github.com/xphage-lang/XPhage/actions/workflows/cheribsd.yml/badge.svg?branch=main)](https://github.com/xphage-lang/XPhage/actions/workflows/cheribsd.yml)
 [![Latest Release](https://img.shields.io/github/v/release/xphage-lang/XPhage?style=flat&label=release&color=6C63FF)](https://github.com/xphage-lang/XPhage/releases/latest)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-00B8D4?style=flat)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20BSD-E040FB?style=flat)](https://github.com/xphage-lang/XPhage/releases)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20BSD%20%7C%20Android%20%7C%20WASM-E040FB?style=flat)](https://github.com/xphage-lang/XPhage/releases)
 [![LLVM](https://img.shields.io/badge/LLVM-18%20%7C%2023%20verified-262D3A?style=flat)](RELEASING.md)
 [![Backends](https://img.shields.io/badge/backends-transpiler%20%7C%20LLVM%20%7C%20XIL-F97316?style=flat)](CHANGELOG.md)
 
@@ -32,7 +32,7 @@
 
 **XPhage** is a compiled, statically-typed, multi-paradigm programming language with **three main backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), and a native **LLVM** backend — plus Lysogen, XPhage's own native backend (`--backend=lysogen`, x86_64 and AArch64 Linux, at parity across the language and standard-library surface). The same program produces the same observable behaviour on the three main backends; the golden test suite (332 / 333 / 332 checks, plus a 48-check Lysogen harness and a 54-check AArch64 harness) enforces it on every change.
 
-v0.1.0 is the **first real stable release**. v0.2.0 brings amortized string append, insertion-ordered hash Map/Set, deeper memory safety (XP3006, realm-sibling qualification, deterministic-free parity), EchoAgg aggregate results, FFI struct-by-value, Unicode regex, Capsid the official IDE (editor core), BSD platform support, and removes println/eprintln so beam is canonical; v0.1.3 adds WebSocket, HTTP keep-alive and cookies, typed Echo results, graphics text/image/audio, the `xphage fmt` / `doc` / `lsp` tooling subcommands, a tri-modular signature/body split, chained method calls on call results, and measured benchmarks against C and Rust. v0.1.2 brought aggregate values and deterministic aggregate freeing to the Lysogen backend, an AArch64 native target at parity with x86_64, readiness-based async IO, Echoes with cooperative cancellation, and stronger borrow/lifetime diagnostics; v0.1.1 added closures/function values, Lysogen codegen, a real `crypt` module, OS-thread concurrency (`task`) and a basic graphics binding (`gfx`) — see [`CHANGELOG.md`](CHANGELOG.md). The long-term vision reaches from CLI tools to AI inference to cross-platform GPU UI — this release ships the verified core of that vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
+v0.1.0 is the **first real stable release**. v0.2.1 adds compiler-native declarative `.xui` lowering with a flux reactive observer, the `wasm32-wasi` target, Lysogen with the XCU object format and its own linker, file-scope realm declarations, Android and BSD aarch64 release archives, branch-aware ownership checking, and Kotlin benchmark equivalents; v0.2.0 brings amortized string append, insertion-ordered hash Map/Set, deeper memory safety (XP3006, realm-sibling qualification, deterministic-free parity), EchoAgg aggregate results, FFI struct-by-value, Unicode regex, Capsid the official IDE (editor core), BSD platform support, and removes println/eprintln so beam is canonical; v0.1.3 adds WebSocket, HTTP keep-alive and cookies, typed Echo results, graphics text/image/audio, the `xphage fmt` / `doc` / `lsp` tooling subcommands, a tri-modular signature/body split, chained method calls on call results, and measured benchmarks against C and Rust. v0.1.2 brought aggregate values and deterministic aggregate freeing to the Lysogen backend, an AArch64 native target at parity with x86_64, readiness-based async IO, Echoes with cooperative cancellation, and stronger borrow/lifetime diagnostics; v0.1.1 added closures/function values, Lysogen codegen, a real `crypt` module, OS-thread concurrency (`task`) and a basic graphics binding (`gfx`) — see [`CHANGELOG.md`](CHANGELOG.md). The long-term vision reaches from CLI tools to AI inference to cross-platform GPU UI — this release ships the verified core of that vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
 
 ```xphage
 // XPhage — one language, three backends that agree
@@ -586,23 +586,23 @@ curl -sSf https://raw.githubusercontent.com/xphage-lang/XPhage/main/scripts/inst
 irm https://raw.githubusercontent.com/xphage-lang/XPhage/main/scripts/install.ps1 | iex
 ```
 
-Release archives cover five platforms — Linux x86_64/ARM64, macOS arm64 (Intel macOS support was dropped 2026-12-12; build from source there), and Windows x86_64/ARM64.
+Release archives cover Linux x86_64/ARM64, macOS arm64 (Intel macOS support was dropped 2026-12-12; build from source there), Windows x86_64/ARM64, FreeBSD/OpenBSD/NetBSD x86_64 and aarch64, DragonFly BSD x86_64, Android aarch64/x86_64, and a `wasm32-wasi` runtime archive (no compiler binary — a host compiler cross-builds to it). GhostBSD/HardenedBSD use the FreeBSD archive; CheriBSD is audit-only.
 
 **Prerequisite:** compiling programs needs a system C++ compiler for the final link (`g++`/`clang++` on Linux/macOS, MinGW-w64 `g++` on Windows) — the same position Rust is in with the system linker. See "the linker reality" in [`RELEASING.md`](RELEASING.md).
 
 Toolchains are managed by **xforge** ([xphage-lang/xforge](https://github.com/xphage-lang/xforge), also written in XPhage):
 
 ```bash
-xforge install 0.2.0   # install a toolchain version
+xforge install 0.2.1   # install a toolchain version
 xforge list            # installed toolchains (* = current)
-xforge use 0.2.0       # set the global default
+xforge use 0.2.1       # set the global default
 xforge current         # print the global default version
 ```
 
 **Verify:**
 
 ```bash
-xphage --version   # XPhage Language v0.2.0
+xphage --version   # XPhage Language v0.2.1
 xpm version        # xpm 0.1.6
 ```
 
@@ -710,11 +710,11 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 
 ## Ecosystem
 
-The compiler is at v0.2.0; every tool is in its own repository under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
+The compiler is at v0.2.1; every tool is in its own repository under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
 
 | Tool | Description | Status |
 |------|-------------|--------|
-| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler, backends (transpiler / XIL / Lysogen / LLVM), standard library, `fmt`/`doc`/`lsp` subcommands | ✅ v0.2.0 |
+| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler, backends (transpiler / XIL / Lysogen / LLVM), standard library, `fmt`/`doc`/`lsp` subcommands | ✅ v0.2.1 |
 | [`xpm`](https://github.com/xphage-lang/XPM) | Package manager — written in XPhage | ✅ v0.1.6 |
 | [`Spore`](https://github.com/xphage-lang/Spore) | Registry index + validator + discovery site ([xphage-lang.github.io/Spore](https://xphage-lang.github.io/Spore)) | ✅ v0.1.0 |
 | [`xforge`](https://github.com/xphage-lang/xforge) | Toolchain installer + version manager — written in XPhage | ✅ v0.1.1 |
