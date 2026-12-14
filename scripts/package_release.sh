@@ -35,6 +35,9 @@
 #   --staged-dir DIR archive an already-installed tree (the
 #                    output of `make install` / `cmake --install`
 #                    with the release layout) instead of staging.
+#   --xprt-lib PATH  runtime archive to stage (default:
+#                    xprt/libxprt.a in the repo; cross builds
+#                    pass their target archive)
 #   --backends LIST  comma list recorded in BUILD-INFO, e.g.
 #                    "transpiler,llvm,xil". Default: probed by
 #                    actually running the binary with
@@ -62,6 +65,7 @@ TRIPLE=""
 BINARY=""
 STAGED_DIR=""
 BACKENDS=""
+XPRT_LIB=""
 OUT="dist"
 
 while [ $# -gt 0 ]; do
@@ -71,6 +75,7 @@ while [ $# -gt 0 ]; do
         --binary)     BINARY=$2; shift 2 ;;
         --staged-dir) STAGED_DIR=$2; shift 2 ;;
         --backends)   BACKENDS=$2; shift 2 ;;
+        --xprt-lib)   XPRT_LIB=$2; shift 2 ;;
         --out)        OUT=$2; shift 2 ;;
         -h|--help)    sed -n '2,45p' "$0"; exit 0 ;;
         *) echo "error: unknown arg: $1" >&2; exit 2 ;;
@@ -126,7 +131,8 @@ else
         elif [ -x build/std/xphage ]; then BINARY=build/std/xphage;
         else echo "error: no compiler binary found (build first, or pass --binary)" >&2; exit 1; fi
     fi
-    [ -f xprt/libxprt.a ] || { echo "error: xprt/libxprt.a missing (run: make xprt)" >&2; exit 1; }
+    [ -n "$XPRT_LIB" ] || XPRT_LIB=xprt/libxprt.a
+    [ -f "$XPRT_LIB" ] || { echo "error: runtime archive $XPRT_LIB missing (run: make xprt, or pass --xprt-lib)" >&2; exit 1; }
     mkdir -p "$STAGE/bin" "$STAGE/xprt"
     case "$TRIPLE" in
         *windows*) BIN_NAME=xphage.exe ;;
@@ -135,7 +141,7 @@ else
     cp "$BINARY" "$STAGE/bin/$BIN_NAME"
     chmod +x "$STAGE/bin/$BIN_NAME"
     cp -R library "$STAGE/library"
-    cp xprt/libxprt.a "$STAGE/xprt/libxprt.a"
+    cp "$XPRT_LIB" "$STAGE/xprt/libxprt.a"
     cp xprt/xprt.h "$STAGE/xprt/xprt.h"
     cp -R include "$STAGE/include"
     cp LICENSE README.md VERSION "$STAGE"/
@@ -167,6 +173,10 @@ fi
     echo "version = \"$VERSION\""
     echo "target = \"$TRIPLE\""
         echo "backends = \"$BACKENDS\""
+    case "$TRIPLE" in
+        *-linux-android)
+            echo "note = \"Android (bionic, API 24+) compiler archive: transpiler+XIL+Lysogen codegen, no LLVM backend in this build; compiling programs needs a C++ compiler on device (Termux clang++) for the final link; execution proof on a real device is stated in the release notes, never implied\"" ;;
+    esac
     if [ "$TRIPLE" = "wasm32-wasi" ]; then
         echo "note = \"cross-target runtime + stdlib only; no compiler binary in this archive — build with a host xphage: xphage build --backend=llvm --target=wasm32-wasi (needs wasi-sdk, XPHAGE_WASI_SDK)\""
     fi

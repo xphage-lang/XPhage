@@ -87,6 +87,19 @@ of the release notes, not an afterthought.
   build without the engine modules are hard `XP2100` errors
   naming the construct, never silent approximations.
 
+- Android compiler archives and BSD aarch64 archives join the
+  release matrix: `aarch64-linux-android` (phones) and
+  `x86_64-linux-android` (emulator) cross-compiled with the
+  NDK (`scripts/build_android.sh`, API 24+, transpiler+XIL+
+  Lysogen codegen, no LLVM backend in that build — BUILD-INFO
+  states it), and `aarch64-unknown-freebsd/openbsd/netbsd`
+  built and smoke-tested in real BSD VMs like their x86_64
+  twins. DragonFly stays x86_64-only; GhostBSD/HardenedBSD
+  use the FreeBSD archive; CheriBSD remains audit-only.
+  `scripts/install.sh` detects Android/Termux. Android
+  execution proof on a real device is stated in the release
+  notes at whatever level was reached, never implied.
+
 ### Fixed
 
 - A build that lists stdlib module files explicitly (as xpm

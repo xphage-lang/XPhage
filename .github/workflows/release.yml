@@ -584,6 +584,140 @@ jobs:
           path: dist/xphage-*
           if-no-files-found: error
 
+
+  # BSD aarch64 archives (Stage 4c): same VM build+smoke+package
+  # as x86_64, arch: aarch64. FreeBSD/OpenBSD/NetBSD support
+  # aarch64; DragonFly is x86_64-only. GhostBSD/HardenedBSD use
+  # the FreeBSD archive (their base), aarch64 included;
+  # CheriBSD remains cross-compile audit only, no archive.
+  build-bsd-freebsd-aarch64:
+    needs: preflight
+    name: aarch64-unknown-freebsd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Build + smoke + package in BSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          arch: aarch64
+          usesh: true
+          prepare: |
+            pkg install -y gmake bash
+          run: |
+            sh scripts/bsd-smoke.sh
+            sh scripts/package_release.sh \
+              --version "${{ needs.preflight.outputs.version }}" \
+              --triple "aarch64-unknown-freebsd" \
+              --binary build/std/xphage \
+              --backends transpiler,xil \
+              --out dist
+            ls -lh dist
+      - name: Upload asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: xphage-${{ needs.preflight.outputs.version }}-aarch64-unknown-freebsd
+          path: dist/xphage-*
+          if-no-files-found: error
+
+  build-bsd-openbsd-aarch64:
+    needs: preflight
+    name: aarch64-unknown-openbsd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Build + smoke + package in BSD VM
+        uses: vmactions/openbsd-vm@v1
+        with:
+          arch: aarch64
+          usesh: true
+          prepare: |
+            pkg_add gmake bash 'openssl--%3.5'
+          run: |
+            sh scripts/bsd-smoke.sh
+            sh scripts/package_release.sh \
+              --version "${{ needs.preflight.outputs.version }}" \
+              --triple "aarch64-unknown-openbsd" \
+              --binary build/std/xphage \
+              --backends transpiler,xil \
+              --out dist
+            ls -lh dist
+      - name: Upload asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: xphage-${{ needs.preflight.outputs.version }}-aarch64-unknown-openbsd
+          path: dist/xphage-*
+          if-no-files-found: error
+
+  build-bsd-netbsd-aarch64:
+    needs: preflight
+    name: aarch64-unknown-netbsd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Build + smoke + package in BSD VM
+        uses: vmactions/netbsd-vm@v1
+        with:
+          arch: aarch64
+          usesh: true
+          prepare: |
+            /usr/sbin/pkg_add gmake bash
+          run: |
+            sh scripts/bsd-smoke.sh
+            sh scripts/package_release.sh \
+              --version "${{ needs.preflight.outputs.version }}" \
+              --triple "aarch64-unknown-netbsd" \
+              --binary build/std/xphage \
+              --backends transpiler,xil \
+              --out dist
+            ls -lh dist
+      - name: Upload asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: xphage-${{ needs.preflight.outputs.version }}-aarch64-unknown-netbsd
+          path: dist/xphage-*
+          if-no-files-found: error
+
+  # Android compiler archives (Stage 4b): NDK cross-compile
+  # (scripts/build_android.sh), aarch64 for phones + x86_64 for
+  # the emulator. Transpiler+XIL+Lysogen codegen, no LLVM
+  # backend in this build (BUILD-INFO says so). Proof level:
+  # cross-compile + package here; execution proof is a real
+  # device/emulator run, stated in the release notes.
+  build-android:
+    needs: preflight
+    name: Android (aarch64 + x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Install Android NDK r27c (pinned)
+        run: |
+          curl -fsSL -o /tmp/ndk.zip \
+            https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          unzip -q /tmp/ndk.zip -d "$HOME/android-ndk"
+          echo "ANDROID_NDK_HOME=$HOME/android-ndk/android-ndk-r27c" >> "$GITHUB_ENV"
+      - name: Cross-compile + package Android archives
+        run: |
+          sh scripts/build_android.sh aarch64 x86_64
+          ls -lh dist/
+      - name: Upload assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: xphage-${{ needs.preflight.outputs.version }}-android
+          path: dist/xphage-*
+          if-no-files-found: error
+
   # WASM cross-target archive: wasm32 runtime + stdlib source,
   # no compiler binary (the compiler is not a wasm module).
   # BUILD-INFO says exactly that. Built + smoke-tested here so
@@ -628,7 +762,7 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [preflight, build, build-bsd-freebsd, build-bsd-openbsd, build-bsd-netbsd, build-wasm]
+    needs: [preflight, build, build-bsd-freebsd, build-bsd-openbsd, build-bsd-netbsd, build-bsd-freebsd-aarch64, build-bsd-openbsd-aarch64, build-bsd-netbsd-aarch64, build-android, build-wasm]
     runs-on: ubuntu-24.04
     steps:
       - name: Download all assets

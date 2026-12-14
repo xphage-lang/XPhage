@@ -50,12 +50,15 @@ die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 detect_triple() {
     os=$(uname -s); arch=$(uname -m)
+    # Android/Termux reports uname -s = Linux; uname -o says Android.
+    if [ "$(uname -o 2>/dev/null)" = "Android" ]; then os=Android; fi
     case "$arch" in
         x86_64|amd64) arch=x86_64 ;;
         arm64|aarch64) arch=aarch64 ;;
         *) die "unsupported architecture: $arch" ;;
     esac
     case "$os" in
+        Android) echo "$arch-linux-android" ;;
         Linux)  echo "$arch-unknown-linux-gnu" ;;
         Darwin)
             if [ "$arch" != "aarch64" ]; then
