@@ -1128,7 +1128,7 @@ after events:
   [9] spacer
   [10] Your name
   [11] Wi-Fi
-  [12] signal
+  [12] divider
   [13] slider
   [14] orbit_h
   [15] image7

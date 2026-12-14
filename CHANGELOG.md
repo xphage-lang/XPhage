@@ -103,6 +103,22 @@ of the release notes, not an afterthought.
   loudly with a named error. No window surface/swapchain yet:
   presentation is not claimed.
 
+### Known gaps
+
+- Memory safety is deeper but still not a full lifetime/aliasing
+  proof, and is not claimed as Rust-level yet.
+- Lysogen own-linking proof levels: Linux execution is
+  harness/CI-verified; the AArch64 musl/Android/BSD legs are
+  structural checks until run on target systems. macOS, Windows,
+  DragonFly and x86_64 BSD/Android builds still use the system
+  linker driver.
+- Vulkan has no window surface/swapchain yet (offscreen rendering
+  and compute only), and Fusion UI has no release yet — it ships
+  when a stable version builds real Android and web apps.
+- `.xui` vocabulary outside the lowering (for example `strand`,
+  Canvas/Layer, Toggle/Slider flux bindings) remains a hard
+  `XP2100` error naming the construct.
+
 ## [0.2.1] - 2026-12-14
 
 ### Added

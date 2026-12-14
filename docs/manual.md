@@ -1,6 +1,6 @@
 # XPhage Language Manual
 
-Status: v0.2.1. Everything described as working in this manual is
+Status: v0.2.2. Everything described as working in this manual is
 covered by the golden test suite (`tests/golden/`, currently
 332 transpiler / 333 LLVM / 332 XIL checks, all passing, plus the
 48-check Lysogen harness and 54-check AArch64 harness in `tests/native/`) or by
@@ -461,12 +461,39 @@ Full, measured status: `library/README.md`.
 
 ---
 
-## Fusion UI — roadmap
+## Fusion UI and declarative `.xui`
 
-Fusion UI (the `fusion` block syntax, GPU backends) is **not implemented**.
-It is a future package, not part of the standard library, and no `fusion`
-program compiles today. Earlier versions of this manual showed Fusion UI
-code as if it worked; it does not.
+Fusion UI is XPhage's own GPU UI framework (no JVM, no Compose, no
+HTML), developed in its own repository
+([xphage-lang/fusion-ui](https://github.com/xphage-lang/fusion-ui))
+and not part of the standard library. The compiler lowers
+declarative `.xui` screens natively: a `fusion Name { ... }` block
+with `Scaffold` slots, `Orbit`/`OrbitH`/`Signal`/`Mesh` layout,
+`Vision`/`Trigger`/`Input`/`Toggle`/`Slider`/`Image`/`Spacer`/
+`Divider`, `weave()` modifier chains, `atom` styles and
+`flux` + `emit`/`absorb` compiles directly to Fusion engine
+builder-API calls on every backend, and the compiler's dependency
+observer re-renders exactly the flux-bound `Vision` nodes whose
+flux changed — no hand-written update pulse.
+
+The professional vocabulary (v0.2.2, XPhage-style) adds `forge`
+components with props, `probe`/`diverge` conditional rendering,
+`repeat` list rendering, `BeamBar` (app bar), `NavOrbit`
+(tabs/bottom navigation), `Stream` (lazy virtualised list),
+`Veil` (dialog), `Rise` (bottom sheet), `Fan` (menu), `Tick`
+(checkbox), `Choice` (radio), `PulseBar` (progress), `Tag`
+(chip), `Halo` (avatar), `Beacon` (badge), `Probe` (search
+field) and `Glyph` (vector icon), plus weave modifiers
+`.type(...)`, `.font_size()`, `.font_weight()`,
+`.letter_spacing()`, `.theme(...)`, `.shadow()`, `.elevation()`,
+`.alpha()`, `.rotate()`, `.scale()`, `.translate()`,
+`.disabled()`, `.keyboard()` and `.multiline()`. `Divider`
+lowers to the real engine divider. Vocabulary the lowering
+cannot express yet is a hard `XP2100` error naming the
+construct, never a silent approximation. XPM builds full `.xui`
+apps (`xpm new --template=fusion`, then `xpm run`) against the
+`fusion-ui` package. There is no Fusion release yet: it ships
+when a stable version builds real Android and web apps.
 
 ---
 
@@ -504,10 +531,10 @@ Implemented and golden-tested on every change:
 |---|---|
 | Transpiler (AST) | AST → C++17 → g++ → native binary |
 | XIL | AST → XPIR → C++17 → native binary |
-| Lysogen | AST → XPIR → x86_64/AArch64 ELF64 object → native binary (no LLVM, no C++; Linux, subset of the language — unsupported constructs are a hard error naming the construct, never a silent fallback; `tests/native/`) |
+| Lysogen | AST → XPIR → XCU object → native binary (no LLVM, no C++; own linker for x86_64 Linux glibc/musl and AArch64 Linux glibc/musl, Android, FreeBSD, NetBSD and OpenBSD — macOS/Windows/DragonFly and x86_64 BSD/Android use the system linker driver; unsupported constructs are a hard error naming the construct, never a silent fallback; `tests/native/`) |
 | LLVM | AST → LLVM IR → native binary (build with `make LLVM=1 LLVM_ROOT=<dir>`) |
 
-Roadmap (not implemented): Fusion UI GPU backends, async/await runtime, generic nexuses with
+Roadmap (not implemented): Vulkan/Metal/D3D12/WebGPU Fusion backends and a Vulkan window swapchain, async/await runtime, generic nexuses with
 associated types, dynamic dispatch (`dyn`), NPU/GPU `accelerate`,
 bare-metal/no-std mode, self-hosting. `ai` and `solver` remain
 declared-only. See `docs/STDLIB_ROADMAP.md` for the measured
