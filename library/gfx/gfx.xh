@@ -225,13 +225,37 @@ pulse gfx_project_y(y: float, z: float, cy: float, scale: float, distance: float
     return cy - y * scale / (z + distance)
 }
 
-// ── Vulkan (runtime-loaded loader, enumeration + compute) ────
+// ── Vulkan (runtime-loaded loader) ───────────────────────────
 // The Vulkan loader (libvulkan.so.1 / vulkan-1.dll / MoltenVK)
 // is loaded at runtime like SDL2: no link-time dependency, and
 // absence is a clear false + gfx_vk_last_error(), never a crash.
-// Honest subset: instance/device enumeration and a compute
-// buffer multiplied on-device by an embedded SPIR-V shader.
-// No swapchain/rendering, no custom shaders yet.
+// Subset: instance/device enumeration, compute buffers
+// (embedded multiply shader, or your own SPIR-V compute shader
+// from a .spv file), and offscreen rendering (a render target
+// with clear color + colored triangles, embedded shaders or
+// your own SPIR-V fragment shader, with pixel readback).
+// No window surface/swapchain yet: presenting to a window is
+// not claimed, offscreen rendering is the supported core.
+//
+// Custom compute shader contract (gfx_vk_compute_spirv_file):
+// entry point "main", binding 0 = storage buffer of int32 (the
+// gfx_vk_buffer), push constants {int push; int count}. You
+// choose the workgroup count; the shader's local size is its
+// own. Example GLSL:
+//   layout(local_size_x=64) in;
+//   layout(std430,binding=0) buffer Buf { int data[]; };
+//   layout(push_constant) uniform PC { int push; int count; };
+//   void main(){ uint i=gl_GlobalInvocationID.x;
+//                if(int(i)<count) data[i]+=push; }
+// Compile with: glslangValidator -V shader.comp -o shader.spv
+//
+// Custom fragment shader contract
+// (gfx_vk_target_fragment_file): entry point "main", input
+// location 0 = vec4 color (interpolated), output location 0 =
+// vec4. Example GLSL:
+//   layout(location=0) in vec4 color;
+//   layout(location=0) out vec4 outColor;
+//   void main(){ outColor = color; }
 extern "C" pulse xprt_vk_available() -> int
 extern "C" pulse xprt_vk_last_error() -> str
 extern "C" pulse xprt_vk_init() -> int
@@ -244,7 +268,15 @@ extern "C" pulse xprt_vk_buffer_new(count: int) -> int
 extern "C" pulse xprt_vk_buffer_set(handle: int, index: int, value: int)
 extern "C" pulse xprt_vk_buffer_get(handle: int, index: int) -> int
 extern "C" pulse xprt_vk_compute_mul(handle: int, factor: int) -> int
+extern "C" pulse xprt_vk_compute_spirv_file(handle: int, path: str, groups_x: int, push_value: int) -> int
 extern "C" pulse xprt_vk_buffer_free(handle: int)
+extern "C" pulse xprt_vk_target_new(w: int, h: int) -> int
+extern "C" pulse xprt_vk_target_clear(handle: int, color: int)
+extern "C" pulse xprt_vk_target_triangle(handle: int, x1: float, y1: float, x2: float, y2: float, x3: float, y3: float, color: int) -> int
+extern "C" pulse xprt_vk_target_fragment_file(handle: int, path: str) -> int
+extern "C" pulse xprt_vk_target_render(handle: int) -> int
+extern "C" pulse xprt_vk_target_pixel(handle: int, x: int, y: int) -> int
+extern "C" pulse xprt_vk_target_free(handle: int)
 
 pulse gfx_vk_available() -> bool { return xprt_vk_available() == 1 }
 pulse gfx_vk_last_error() -> str { return xprt_vk_last_error() }
@@ -264,7 +296,41 @@ pulse gfx_vk_buffer_get(handle: int, index: int) -> int {
 pulse gfx_vk_compute_mul(handle: int, factor: int) -> bool {
     return xprt_vk_compute_mul(handle, factor) == 1
 }
+// Run your own SPIR-V compute shader (.spv file) over the
+// buffer; see the contract above. False + gfx_vk_last_error()
+// when the file is missing/not SPIR-V or the driver rejects it.
+pulse gfx_vk_compute_spirv_file(handle: int, path: str, groups_x: int, push_value: int) -> bool {
+    return xprt_vk_compute_spirv_file(handle, path, groups_x, push_value) == 1
+}
 pulse gfx_vk_buffer_free(handle: int) { xprt_vk_buffer_free(handle) }
+
+// Offscreen render target (0 = failure + gfx_vk_last_error()).
+// Draw order: clear color, then triangles in submission order.
+// Coordinates are Vulkan NDC: x -1 (left) .. 1 (right),
+// y -1 (top) .. 1 (bottom). Colors are packed gfx_color ints.
+// After gfx_vk_target_render, gfx_vk_target_pixel reads the
+// rendered frame (-1 before render / out of bounds).
+pulse gfx_vk_target_new(w: int, h: int) -> int {
+    return xprt_vk_target_new(w, h)
+}
+pulse gfx_vk_target_clear(handle: int, color: int) {
+    xprt_vk_target_clear(handle, color)
+}
+pulse gfx_vk_target_triangle(handle: int, x1: float, y1: float, x2: float, y2: float, x3: float, y3: float, color: int) -> bool {
+    return xprt_vk_target_triangle(handle, x1, y1, x2, y2, x3, y3, color) == 1
+}
+// Use your own SPIR-V fragment shader (.spv file) instead of
+// the embedded pass-through; see the contract above.
+pulse gfx_vk_target_fragment_file(handle: int, path: str) -> bool {
+    return xprt_vk_target_fragment_file(handle, path) == 1
+}
+pulse gfx_vk_target_render(handle: int) -> bool {
+    return xprt_vk_target_render(handle) == 1
+}
+pulse gfx_vk_target_pixel(handle: int, x: int, y: int) -> int {
+    return xprt_vk_target_pixel(handle, x, y)
+}
+pulse gfx_vk_target_free(handle: int) { xprt_vk_target_free(handle) }
 
 // ============================================================ text
 //
