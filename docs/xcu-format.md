@@ -90,7 +90,12 @@ dynamically linked ELF64 executable:
 - TLS: `PT_TLS` segment from `.tdata`/`.tbss`, local-exec
   offsets (`TPOFF32` on x86_64, `TPREL` on AArch64) and
   initial-exec GOT slots (`TLS_TPREL64` dynamic relocations);
-- common symbols allocated in `.bss`.
+- common symbols allocated in `.bss`;
+- AArch64 outline-atomic helpers (`__aarch64_cas*`/`swp*`/
+  `ldadd*`/`ldclr*`/`ldeor*`/`ldset*`, sizes 1/2/4/8, all
+  orderings) synthesized as LL/SC loops — no libgcc archive
+  needed; unknown `__aarch64_*` helpers are a hard error
+  naming the libgcc-archive workaround.
 
 ### Honest limits
 
