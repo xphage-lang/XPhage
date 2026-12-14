@@ -23,6 +23,8 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-14
+
 ### Added
 
 - `.xui` professional vocabulary, XPhage-style (not a Compose
