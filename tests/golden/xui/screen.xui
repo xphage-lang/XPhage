@@ -1,0 +1,57 @@
+// Declarative .xui lowered by the compiler itself (no prototype
+// tool): flux-bound Vision re-renders through the compiler's
+// dependency observer when absorb handlers mutate flux.
+~link "fusion-ui"
+
+flux title: str = "Fusion"
+flux count: int = 0
+flux wifi: int = 1
+
+atom card = weave()
+    .fill_width()
+    .corner_radius(16)
+    .padding(14, 16)
+    .background("#1A1A2E")
+
+fusion Home {
+    Scaffold {
+        top_bar: OrbitH(weave().background("#6C63FF").padding(12, 16)) {
+            Vision(f"{title} Home").font_scale(2).color("#FFFFFF")
+            Spacer(weight: 1)
+            Vision(f"WiFi {wifi}")
+        }
+        content: Orbit(weave().padding(16, 20).gap(14)) {
+            Signal(card) {
+                Orbit {
+                    Vision("Settings").color("#6C63FF")
+                    Spacer(8)
+                    Input("Your name") { absorb "name_changed" }.fill_width()
+                    Toggle("Wi-Fi", true) {
+                        absorb "wifi_toggled" { wifi = wifi + 1 }
+                    }.fill_width()
+                    Divider()
+                    Slider(0, 100, 65) { absorb "brightness" }.fill_width()
+                }
+            }
+            OrbitH {
+                Image(seed: 7).width(120).height(80).corner_radius(12)
+                Spacer(14)
+                Vision(f"Count: {count}").font_scale(2)
+            }.align(center)
+            Mesh(cols: 2, gap: 12) {
+                Signal(card) { Vision("Users: 1,234") }
+                Signal(card) { Vision("Rating: 4.9") }
+            }
+        }
+        bottom_bar: OrbitH {
+            Trigger("-") { emit "decrement" }
+            Spacer(weight: 1)
+            Trigger("+") { emit "increment" }
+        }
+    }
+}
+
+absorb "increment" { count = count + 1 }
+absorb "decrement" {
+    if count > 0 { count = count - 1 }
+}
