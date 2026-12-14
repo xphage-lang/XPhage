@@ -375,7 +375,17 @@ The checker also enforces the model (new in v0.1.1): passing a value
 to an `own` parameter **moves** it (using it afterwards is error
 XP3001), borrowing the same variable twice in one call with a
 `mut_ref`/`own` borrow is XP3002, and mutating through a
-read-only `ref` parameter is XP3003. Scalars copy and never move.
+read-only `ref` parameter is XP3003. Moving a loop-external
+value inside a loop is XP3004, returning a `ref`/`mut_ref` to a
+local, by-value parameter, temporary or forwarded borrow is
+XP3005, and moving a borrowed value — including a local
+`ref`/`mut_ref` binding — into an `own` parameter, binding or
+return is XP3006. Borrows cannot be stored (XP3007):
+`ref`/`mut_ref` may appear only at a parameter, return or
+local-binding boundary, never in a forge field, enum payload,
+global, generic argument (e.g. `Vec<ref int>`) or tuple
+element; stored `own` and function types that take or return
+`ref` are allowed. Scalars copy and never move.
 Container bindings have value semantics on every backend, and
 runtime boxes are freed deterministically. This is not yet a
 lifetime/aliasing proof — see `xphage --explain XP3001`.

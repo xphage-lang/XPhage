@@ -13,14 +13,18 @@
 // symbols (PLT/GOT for calls, copy relocations for data);
 // TLS (TPOFF32) is supported for the executable's own block.
 //
-// Scope today, stated plainly: the linker targets Linux
-// x86_64 and AArch64 executables (ET_EXEC, glibc dynamic
-// linking; the architecture is taken from the input objects,
-// which must all agree). ELF objects are inputs, never the
-// backend's own output format any more (except --emit=obj
-// compatibility, which still writes ELF). Other operating
-// systems and Android (bionic) are not linker targets: those
-// builds keep using the system/cross linker driver.
+// Scope today, stated plainly: the linker targets ELF
+// executables (ET_EXEC) for Linux glibc/musl and Android
+// (bionic), FreeBSD, NetBSD and OpenBSD. AArch64 is supported
+// for every one of those platforms; x86_64 is supported for
+// Linux glibc/musl (other x86_64 platforms keep using the
+// system/cross linker driver, and an explicit own-linker
+// request for them is a hard error). The architecture is
+// taken from the input objects, which must all agree. ELF
+// objects are inputs, never the backend's own output format
+// any more (except --emit=obj compatibility, which still
+// writes ELF). macOS (Mach-O) and Windows (PE) are not ELF
+// targets and keep using the system linker driver.
 // ============================================================
 #include <cstdint>
 #include <string>
@@ -119,19 +123,46 @@ bool read_elf_reloc(const std::vector<uint8_t>& bytes,
                     const std::string& origin, LinkObject& obj,
                     std::string& err);
 
+// Target operating system / libc ABI for the synthesized
+// _start, PT_INTERP, DT_NEEDED defaults, EI_OSABI and PT_NOTE.
+enum class LinkPlatform {
+    LinuxGlibc,
+    LinuxMusl,
+    Android,
+    FreeBSD,
+    NetBSD,
+    OpenBSD,
+};
+// Parse "linux-gnu"/"glibc", "linux-musl"/"musl", "android",
+// "freebsd", "netbsd", "openbsd" (also full target triples
+// containing those names). Returns false for anything else.
+bool parse_link_platform(const std::string& name, LinkPlatform& out);
+const char* link_platform_name(LinkPlatform platform);
+
 struct LinkOptions {
     std::string output_path;
     std::string entry = "main";       // program entry symbol
-    std::vector<std::string> needed;  // DT_NEEDED sonames
-    // PT_INTERP; empty = the glibc loader for the input
-    // architecture (/lib64/ld-linux-x86-64.so.2 or
-    // /lib/ld-linux-aarch64.so.1).
+    LinkPlatform platform = LinkPlatform::LinuxGlibc;
+    // DT_NEEDED sonames. Empty = the platform defaults
+    // (OpenBSD: versioned libc/libm sonames discovered in
+    // lib_dirs, a hard error when absent — OpenBSD sonames
+    // are release-specific and are never invented). Non-empty
+    // = the exact DT_NEEDED list, replacing the defaults.
+    std::vector<std::string> needed;
+    // Extra DT_NEEDED sonames appended after the defaults
+    // (or after `needed`), de-duplicated. -lfoo lands here.
+    std::vector<std::string> extra_needed;
+    // PT_INTERP; empty = the platform loader for the input
+    // architecture.
     std::string interp;
     // Directories searched for shared libraries to size copy
     // relocations (undefined data symbols). Both architectures'
     // standard dirs are listed; when cross-linking, add the
     // target sysroot with -L so copy sizes come from the target
     // libc, not the host's.
+    // User-supplied -L dirs (target sysroot). OpenBSD versioned
+    // soname discovery searches only these, never host dirs.
+    std::vector<std::string> sysroot_lib_dirs;
     std::vector<std::string> lib_dirs = {
         "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu",
         "/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
@@ -145,8 +176,9 @@ struct LinkResult {
 };
 
 // Link XCU/ELF objects and ar archives (.a) into an ELF64
-// Linux executable for the inputs' architecture (x86_64 or
-// AArch64; mixed-architecture inputs are a hard error).
+// executable for opts.platform and the inputs' architecture
+// (x86_64 or AArch64; mixed-architecture inputs are a hard
+// error).
 // Archive members are pulled only when they define a
 // currently-undefined symbol (classic linker rule), rescanned
 // until fixpoint.

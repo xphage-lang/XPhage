@@ -1,0 +1,7 @@
+pulse give() -> own Vec<int> {
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    xs.push(1)
+    shadow r: ref Vec<int> = xs
+    return r
+}
+pulse main() { beam give().len() }

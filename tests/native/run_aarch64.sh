@@ -207,7 +207,12 @@ done
 # `xphage link` alone into an AArch64 ELF executable — no cross
 # toolchain. Undefined xprt symbols become PLT entries, so the
 # result is checked structurally (e_machine, PT_INTERP, AArch64
-# dynamic relocation types), not executed here. Mixed-arch
+# dynamic relocation types), not executed here. The same XCU
+# object must also own-link for every other AArch64 ELF
+# platform (musl, Android, FreeBSD, NetBSD, OpenBSD) with the
+# platform PT_INTERP, EI_OSABI, PT_NOTE, DT_NEEDED sonames and
+# entry symbol; those legs are structural only on this host —
+# execution proof needs the target OS/device. Mixed-arch
 # inputs must hard-error naming both architectures.
 if "$XPHAGE" build --backend=lysogen --target=aarch64-linux-gnu \
         --emit=xcu -o "$WORK/ownlink" "$DIR/cases/02_loops_recursion.xp" \
@@ -270,6 +275,152 @@ else
     echo "  FAIL mixed-architecture link failed without naming it"
     sed 's/^/      /' "$WORK/build.log"
     FAIL=$((FAIL+1))
+fi
+
+
+# Own-linker platform matrix (structural): one AArch64 XCU
+# object, every supported AArch64 ELF platform.
+for plat in linux-musl android freebsd netbsd openbsd; do
+    extra=""
+    [ "$plat" = openbsd ] && extra="--needed=libc.so.102.2 --needed=libm.so.10.1"
+    if "$XPHAGE" link --platform=$plat $extra \
+            -o "$WORK/plat_$plat" "$WORK/ownlink.xcu" \
+            >"$WORK/build.log" 2>&1 &&
+       python3 - "$WORK/plat_$plat" "$plat" <<'PYEOF'
+import struct, sys
+path, plat = sys.argv[1], sys.argv[2]
+d = open(path, "rb").read()
+assert d[:4] == b"\x7fELF" and d[4] == 2, "not ELF64"
+assert struct.unpack("<H", d[16:18])[0] == 2, "not ET_EXEC"
+assert struct.unpack("<H", d[18:20])[0] == 183, "not EM_AARCH64"
+phoff = struct.unpack("<Q", d[32:40])[0]
+phentsize, phnum = struct.unpack("<HH", d[54:58])
+segs = []
+for i in range(phnum):
+    o = phoff + i * phentsize
+    ptype, _f = struct.unpack("<II", d[o:o+8])
+    off, va, _pa, filesz = struct.unpack("<QQQQ", d[o+8:o+40])
+    segs.append((ptype, off, va, filesz))
+def v2o(v):
+    for ptype, off, va, filesz in segs:
+        if ptype == 1 and va <= v < va + filesz:
+            return off + (v - va)
+    raise AssertionError(f"vaddr {v:#x} not in a LOAD")
+interp = note = dyn = None
+for ptype, off, va, filesz in segs:
+    if ptype == 3: interp = d[off:off+filesz].rstrip(b"\0").decode()
+    if ptype == 4: note = d[off:off+filesz]
+    if ptype == 2: dyn = (off, filesz)
+tags = {}
+off, filesz = dyn
+for o in range(off, off + filesz, 16):
+    tag, val = struct.unpack("<qQ", d[o:o+16])
+    if tag == 0: break
+    tags.setdefault(tag, []).append(val)
+strtab = v2o(tags[5][0]); symtab = v2o(tags[6][0])
+hashtab = v2o(tags[4][0])
+nsym = struct.unpack("<I", d[hashtab+4:hashtab+8])[0]
+def cstr(o): return d[o:d.index(b"\0", o)].decode()
+needed = [cstr(strtab + v) for v in tags.get(1, [])]
+undef, defined = set(), set()
+for i in range(nsym):
+    o = symtab + i * 24
+    nm = struct.unpack("<I", d[o:o+4])[0]
+    if not nm: continue
+    shndx = struct.unpack("<H", d[o+6:o+8])[0]
+    (defined if shndx else undef).add(cstr(strtab + nm))
+rela_off = v2o(tags[7][0])
+types = {struct.unpack("<Q", d[o+8:o+16])[0] & 0xffffffff
+         for o in range(rela_off, rela_off + tags[8][0], 24)}
+assert types <= {257, 1024, 1025, 1026, 1030}, types
+assert 1026 in types, "no JUMP_SLOT relocs"
+want = {
+  "linux-musl": ("/lib/ld-musl-aarch64.so.1", 0,
+                 ["libc.musl-aarch64.so.1"], {"__libc_start_main"}, None),
+  "android": ("/system/bin/linker64", 0,
+              ["libc.so", "libm.so", "libdl.so"], {"__libc_init"}, None),
+  "freebsd": ("/libexec/ld-elf.so.1", 9,
+              ["libc.so.7", "libm.so.5", "libthr.so.3"],
+              {"__libc_start1"}, (b"FreeBSD\0", {1: 1300000, 2: 0})),
+  "netbsd": ("/libexec/ld.elf_so", 2,
+             ["libc.so.12", "libm.so.0", "libpthread.so.1"],
+             {"_rtld_setup", "_libc_init", "exit"},
+             (b"NetBSD\0", {1: 900000000})),
+  "openbsd": ("/usr/libexec/ld.so", 12,
+              ["libc.so.102.2", "libm.so.10.1"],
+              {"_csu_finish", "exit"}, (b"OpenBSD\0", {1: 0})),
+}[plat]
+want_interp, want_osabi, want_needed, want_undef, want_note = want
+assert interp == want_interp, f"interp={interp}"
+assert d[7] == want_osabi, f"EI_OSABI={d[7]}"
+assert needed == want_needed, f"needed={needed}"
+assert want_undef <= undef, f"undef={sorted(undef)}"
+assert "__libc_start_main" not in undef or plat == "linux-musl", undef
+if want_note is None:
+    assert note is None, "unexpected PT_NOTE"
+else:
+    owner, want_notes = want_note
+    assert note is not None, "missing PT_NOTE"
+    got = {}
+    o = 0
+    while o + 12 <= len(note):
+        namesz, descsz, ntype = struct.unpack("<III", note[o:o+12])
+        name = note[o+12:o+12+namesz]
+        desc_off = o + 12 + ((namesz + 3) & ~3)
+        desc = struct.unpack("<I", note[desc_off:desc_off+4])[0]
+        assert name == owner, f"note owner={name}"
+        got[ntype] = desc
+        o = desc_off + ((descsz + 3) & ~3)
+    assert got == want_notes, f"notes={got}"
+if plat == "netbsd":
+    assert {"environ", "__progname", "__ps_strings"} <= defined, defined
+PYEOF
+    then
+        echo "  ok   own linker platform: AArch64 $plat (interp/OSABI/note/needed/entry, structural)"
+        PASS=$((PASS+1))
+    else
+        echo "  FAIL own linker platform: AArch64 $plat"
+        sed 's/^/      /' "$WORK/build.log"
+        FAIL=$((FAIL+1))
+    fi
+done
+# OpenBSD without versioned sonames or a sysroot must hard-error
+# naming the requirement (sonames are never invented); with a
+# sysroot -L dir they are discovered.
+if "$XPHAGE" link --platform=openbsd -o "$WORK/plat_openbsd_bad" \
+        "$WORK/ownlink.xcu" >"$WORK/build.log" 2>&1; then
+    echo "  FAIL OpenBSD link without sonames succeeded (expected hard error)"
+    FAIL=$((FAIL+1))
+elif grep -q "versioned" "$WORK/build.log"; then
+    mkdir -p "$WORK/sysroot"
+    touch "$WORK/sysroot/libc.so.102.2" "$WORK/sysroot/libm.so.10.1"
+    if "$XPHAGE" link --platform=openbsd -L"$WORK/sysroot" \
+            -o "$WORK/plat_openbsd_sysroot" "$WORK/ownlink.xcu" \
+            >"$WORK/build.log" 2>&1; then
+        echo "  ok   own linker platform: OpenBSD sonames required, discovered from sysroot -L"
+        PASS=$((PASS+1))
+    else
+        echo "  FAIL OpenBSD sysroot soname discovery"
+        sed 's/^/      /' "$WORK/build.log"; FAIL=$((FAIL+1))
+    fi
+else
+    echo "  FAIL OpenBSD link failed without naming versioned sonames"
+    sed 's/^/      /' "$WORK/build.log"; FAIL=$((FAIL+1))
+fi
+# x86_64 non-Linux own-linker request must hard-error naming it.
+if "$XPHAGE" build --backend=lysogen --target=x86_64-linux-gnu \
+        --emit=xcu -o "$WORK/plat_x86" "$DIR/cases/02_loops_recursion.xp" \
+        >"$WORK/build.log" 2>&1 &&
+   "$XPHAGE" link --platform=freebsd -o "$WORK/plat_x86_exe" \
+        "$WORK/plat_x86.xcu" >"$WORK/build.log" 2>&1; then
+    echo "  FAIL x86_64 FreeBSD own-link succeeded (expected hard error)"
+    FAIL=$((FAIL+1))
+elif grep -qi "AArch64 only" "$WORK/build.log"; then
+    echo "  ok   own linker platform: x86_64 FreeBSD hard-errors (AArch64 only)"
+    PASS=$((PASS+1))
+else
+    echo "  FAIL x86_64 FreeBSD link failed without naming the limit"
+    sed 's/^/      /' "$WORK/build.log"; FAIL=$((FAIL+1))
 fi
 
 # Execution leg: only on a real AArch64 host (the Linux ARM64 CI

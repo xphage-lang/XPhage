@@ -13,6 +13,8 @@ Variants:
   xphage-llvm        xphage build -O3 --backend=llvm (LLVM build)
   xphage-lysogen      xphage build --backend=lysogen
   c                  cc -O2
+  cpp                c++ -O2 -std=c++17 (std::vector /
+                     std::unordered_map / std::string twins)
   rust               rustc -O (only when rustc is installed)
   kotlin             kotlinc -include-runtime, run on the JVM
                      (only when kotlinc + java are installed;
@@ -82,6 +84,9 @@ def variants(work, env):
                                       "--backend=llvm", "-o", dst, src]))
     if shutil.which("cc"):
         out.append(("c", lambda src, dst: ["cc", "-O2", "-o", dst, src]))
+    if shutil.which("c++"):
+        out.append(("cpp", lambda src, dst: ["c++", "-O2", "-std=c++17",
+                                             "-o", dst, src]))
     if shutil.which("rustc"):
         out.append(("rust", lambda src, dst: ["rustc", "-O", "-o", dst, src]))
     if shutil.which("kotlinc") and shutil.which("java"):
@@ -97,6 +102,8 @@ def source_for(variant, program):
         return os.path.join(BENCH, program + ".xp")
     if variant == "c":
         return os.path.join(BENCH, program + ".c")
+    if variant == "cpp":
+        return os.path.join(BENCH, program + ".cpp")
     if variant == "rust":
         return os.path.join(BENCH, program + ".rs")
     if variant == "kotlin":
@@ -133,6 +140,15 @@ def main():
     cc = subprocess.run(["cc", "--version"], capture_output=True, text=True)
     if cc.returncode == 0:
         emit(f"- C compiler: {cc.stdout.splitlines()[0]} (`cc -O2`)")
+    if shutil.which("c++"):
+        cxx = subprocess.run(["c++", "--version"],
+                             capture_output=True, text=True)
+        if cxx.returncode == 0:
+            emit(f"- C++ compiler: {cxx.stdout.splitlines()[0]} "
+                 "(`c++ -O2 -std=c++17`)")
+    else:
+        emit("- C++: c++ not available on this machine; no C++ "
+             "numbers are reported (not estimated).")
     if shutil.which("rustc"):
         rv = subprocess.run(["rustc", "--version"], capture_output=True, text=True)
         emit(f"- Rust: {rv.stdout.strip()} (`rustc -O`)")

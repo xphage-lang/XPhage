@@ -260,8 +260,18 @@ template <class K, class V> class _xp_map {
     std::vector<Node> e_;   // insertion order, tombstones included
     std::vector<int> idx_;  // 0 empty, -1 tombstone, else dense pos + 1
     size_t live_ = 0, used_ = 0;
+    // Per-process seed cached in the table (Stage B): calling
+    // _xp_hash_seed() per operation paid the function-local
+    // static's initialization-guard check on every hash. Copies
+    // and moves carry seed_ with idx_, so a copied table's index
+    // stays valid. The finalizer is the same one-multiply mix
+    // the xprt runtime containers use (xp_h_hash), so Map/Set
+    // hashing costs the same shape on every backend.
+    uint64_t seed_ = _xp_hash_seed();
     size_t hash_key(const K& k) const {
-        return (size_t)_xp_hash_mix(_xp_hash<K>{}(k) ^ _xp_hash_seed());
+        uint64_t h = _xp_hash<K>{}(k) ^ seed_;
+        h ^= h >> 29; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 32;
+        return (size_t)h;
     }
     int find_pos(const K& k) const {
         if (idx_.empty()) return -1;
@@ -276,7 +286,7 @@ template <class K, class V> class _xp_map {
     }
     void rehash(size_t ncap) {
         std::vector<Node> ne;
-        ne.reserve(live_);
+        ne.reserve(ncap / 2);
         for (auto& nd : e_) if (nd.live) ne.push_back(std::move(nd));
         e_ = std::move(ne);
         idx_.assign(ncap, 0);
@@ -444,8 +454,11 @@ template <class T> class _xp_set {
     std::vector<Node> e_;
     std::vector<int> idx_;
     size_t live_ = 0, used_ = 0;
+    uint64_t seed_ = _xp_hash_seed();  // cached; see _xp_map
     size_t hash_key(const T& k) const {
-        return (size_t)_xp_hash_mix(_xp_hash<T>{}(k) ^ _xp_hash_seed());
+        uint64_t h = _xp_hash<T>{}(k) ^ seed_;
+        h ^= h >> 29; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 32;
+        return (size_t)h;
     }
     int find_pos(const T& k) const {
         if (idx_.empty()) return -1;
@@ -460,7 +473,7 @@ template <class T> class _xp_set {
     }
     void rehash(size_t ncap) {
         std::vector<Node> ne;
-        ne.reserve(live_);
+        ne.reserve(ncap / 2);
         for (auto& nd : e_) if (nd.live) ne.push_back(std::move(nd));
         e_ = std::move(ne);
         idx_.assign(ncap, 0);

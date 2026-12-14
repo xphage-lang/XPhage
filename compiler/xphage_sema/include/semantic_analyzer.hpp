@@ -159,8 +159,16 @@ private:
                           const Span& span, const char* context,
                           const std::vector<std::string>& abstract_names = {});
     // Type-string validation shared by every declaration site:
-    // nexus-as-type anywhere inside, closure as Map key / Set element.
-    void validate_type_string(const std::string& type_str, const Span& span, const char* what);
+    // nexus-as-type anywhere inside, closure as Map key / Set element,
+    // and XP3007 stored borrows. `borrow_boundary` is true only where
+    // a top-level ref/mut_ref is a passing/binding qualifier (a
+    // parameter, return type, or local binding annotation); stored
+    // positions (forge field, enum payload, global/flux/const,
+    // generic argument, tuple element, spawn/cast type) reject it.
+    // A function type re-opens the boundary for its own parameters
+    // and return type wherever the closure itself is stored.
+    void validate_type_string(const std::string& type_str, const Span& span,
+                              const char* what, bool borrow_boundary = false);
     // XP2076: closure shapes in an extern "C" signature (only a
     // `pulse() -> int` parameter crosses, as a task box).
     void check_extern_decl(const ASTNodePtr& n);

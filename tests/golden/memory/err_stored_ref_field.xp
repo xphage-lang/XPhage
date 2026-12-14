@@ -1,0 +1,2 @@
+forge Holder { items: ref Vec<int> }
+pulse main() { beam 1 }

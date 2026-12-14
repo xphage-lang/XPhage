@@ -1,0 +1,2 @@
+pulse f(m: Map<str, Vec<mut_ref int>>) -> int { return m.len() }
+pulse main() { beam 1 }

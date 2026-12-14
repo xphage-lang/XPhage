@@ -62,7 +62,7 @@ R"(Usage:
   )" << prog << R"( --backend=xil  <files...>    XIL backend (IR-based C++ codegen)
   )" << prog << R"( --backend=lysogen <files...>  Lysogen native backend (IR -> XCU object + own linker, x86_64 / AArch64 via --target, no LLVM/C++)
   )" << prog << R"( --emit=xcu <files...>         Emit Lysogen XCU object only
-  )" << prog << R"( link -o <out> <objs...>     Lysogen linker: XCU/ELF objects + archives -> Linux executable (x86_64/AArch64 from inputs; --interp=PATH overrides loader)
+  )" << prog << R"( link -o <out> <objs...>     Lysogen linker: XCU/ELF objects + archives -> ELF executable (x86_64/AArch64 from inputs; --platform=linux-gnu|linux-musl|android|freebsd|netbsd|openbsd, --interp=PATH, --needed=SONAME)
   )" << prog << R"( build --backend=llvm --target=wasm32-wasi <files...>
                          WebAssembly/WASI module (.wasm; needs
                          XPHAGE_WASI_SDK + wasm32 xprt archive;
@@ -262,9 +262,9 @@ int main(int argc, char* argv[]) {
 
     if (cmd == "link") {
         // Lysogen linker: xphage link -o <out> [--entry=main]
+        //   [--platform=...] [--needed=SONAME]
         //   <file.xcu|file.o|lib.a ...> [-lfoo] [-Ldir]
         xphage::lysogen::LinkOptions lopts;
-        lopts.needed = {"libc.so.6", "libm.so.6"};
         std::vector<std::string> inputs;
         for (int i = 2; i < argc; i++) {
             std::string a = argv[i];
@@ -272,14 +272,27 @@ int main(int argc, char* argv[]) {
             else if (a.rfind("-o", 0) == 0 && a.size() > 2) lopts.output_path = a.substr(2);
             else if (a.rfind("--entry=", 0) == 0) lopts.entry = a.substr(8);
             else if (a.rfind("--interp=", 0) == 0) lopts.interp = a.substr(9);
+            else if (a.rfind("--platform=", 0) == 0) {
+                if (!xphage::lysogen::parse_link_platform(
+                        a.substr(11), lopts.platform)) {
+                    std::cerr << "\033[1;31m[error]\033[0m unknown "
+                                 "--platform '" << a.substr(11)
+                              << "' (linux-gnu, linux-musl, android, "
+                                 "freebsd, netbsd, openbsd)\n";
+                    return 1;
+                }
+            }
+            else if (a.rfind("--needed=", 0) == 0)
+                lopts.needed.push_back(a.substr(9));
             else if (a == "-v" || a == "--verbose") lopts.verbose = true;
             else if (a.rfind("-l", 0) == 0 && a.size() > 2) {
-                std::string soname = "lib" + a.substr(2) + ".so";
-                if (soname != "libm.so" && soname != "libpthread.so" &&
-                    soname != "libc.so")
-                    lopts.needed.push_back(soname);
+                std::string name = a.substr(2);
+                if (name != "c" && name != "m" && name != "pthread" &&
+                    name != "thr" && name != "dl")
+                    lopts.extra_needed.push_back("lib" + name + ".so");
             } else if (a.rfind("-L", 0) == 0 && a.size() > 2) {
                 lopts.lib_dirs.insert(lopts.lib_dirs.begin(), a.substr(2));
+                lopts.sysroot_lib_dirs.push_back(a.substr(2));
             } else inputs.push_back(a);
         }
         if (inputs.empty() || lopts.output_path.empty()) {
@@ -368,6 +381,7 @@ int main(int argc, char* argv[]) {
             cfg.link_libs.push_back("-Wl,--export=" + sym);
             continue;
         }
+        if (a.size()>9 && a.substr(0,9)=="--needed=") { cfg.link_libs.push_back(a); continue; }
         if (a.size()>2 && a.substr(0,2)=="-l") { cfg.link_libs.push_back(a); continue; }
         if (a.size()>2 && a.substr(0,2)=="-L") { cfg.link_libs.push_back(a); continue; }
         if (a.size()>4 && (a.substr(a.size()-2)==".a" || a.substr(a.size()-3)==".so")) {

@@ -1,0 +1,16 @@
+forge Holder {
+    items: own Vec<int> = spawn Vec<int> {}
+    measure: pulse(ref Vec<int>) -> int
+}
+pulse take(v: own Vec<int>) -> int { return v.len() }
+pulse len_of(v: ref Vec<int>) -> int { return v.len() }
+pulse main() {
+    shadow h: Holder = spawn Holder { measure: |v: ref Vec<int>| v.len() }
+    h.items.push(4)
+    shadow r: ref Vec<int> = h.items
+    beam h.measure(r)
+    beam len_of(r)
+    shadow copy = h.items
+    beam take(copy)
+    beam h.items.len()
+}

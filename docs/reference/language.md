@@ -111,7 +111,15 @@ pulse main() {
   fallback).
 - Ownership: `own` moves (use-after-move is XP3001), a double
   mutable borrow in one call is XP3002, mutating through a
-  read-only `ref` is XP3003; scalars copy and never move.
+  read-only `ref` is XP3003, moving a loop-external value in a
+  loop is XP3004, returning a borrow of a local/temporary is
+  XP3005, moving a borrowed value (including a local
+  `ref`/`mut_ref` binding) into `own` is XP3006, and storing a
+  borrow is XP3007: `ref`/`mut_ref` are boundary/binding
+  qualifiers only, so forge fields, enum payloads, globals,
+  generic arguments and tuple elements cannot hold them
+  (`own` storage and function types taking/returning `ref`
+  remain allowed). Scalars copy and never move.
 - Diagnostics: `error[XPxxxx]` with span/carets/help;
   `xphage --explain XPxxxx` prints the long-form explanation,
   `xphage --explain` lists the codes.

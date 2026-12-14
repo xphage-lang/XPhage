@@ -1,0 +1,2 @@
+flux stored: ref Vec<int> = spawn Vec<int> {}
+pulse main() { beam stored.len() }

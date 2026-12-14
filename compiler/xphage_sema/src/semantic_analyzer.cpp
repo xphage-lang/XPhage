@@ -522,9 +522,21 @@ std::string SemanticAnalyzer::borrowed_origin_of(const ASTNodePtr& expr) {
             auto* sym = symtab_.lookup(expr->value);
             if (!sym || sym->kind != SymbolKind::Variable) return "";
             if (!sym->borrowed_origin.empty()) return sym->borrowed_origin;
-            if (sym->is_parameter &&
-                (expr->value == "self" || is_ref_type(sym->type)))
+            if (expr->value == "self" || is_ref_type(sym->type)) {
+                // A ref/mut_ref-typed binding is borrowed storage
+                // wherever it points -- a local, a field, a global,
+                // a temporary, or a forwarded ref. Its origin may
+                // be owned by this pulse (so borrowed_origin is
+                // empty), but the binding itself still cannot give
+                // ownership away: `shadow r: ref Vec<int> = xs`
+                // followed by `take(r)` into `own` is XP3006, not
+                // a silent backend-dependent copy/free. Name the
+                // proven root when there is one.
+                if (!sym->ref_origin.empty() &&
+                    sym->ref_origin != "<temporary>")
+                    return sym->ref_origin;
                 return expr->value;
+            }
             return "";
         }
         case NodeKind::MemberExpr:
@@ -1266,7 +1278,7 @@ void SemanticAnalyzer::check_extern_decl(const ASTNodePtr& n) {
     if (!n->extra2.empty()) check_ffi_type(n->extra2, n, "return type");
     for (auto& c : n->children) {
         if (!c || c->kind != NodeKind::FieldDecl || c->extra.empty()) continue;
-        validate_type_string(c->extra, c->span, "parameter");
+        validate_type_string(c->extra, c->span, "parameter", true);
         std::string t = fntype::strip_qualifiers(c->extra);
         if (fntype::contains_fn_type(t) && !fntype::is_c_callback_type(t))
             error("XP2076", c->span,
@@ -1279,7 +1291,7 @@ void SemanticAnalyzer::check_extern_decl(const ASTNodePtr& n) {
                   "or pass plain data across and call back in XPhage");
     }
     if (!n->extra2.empty()) {
-        validate_type_string(n->extra2, n->span, "return type");
+        validate_type_string(n->extra2, n->span, "return type", true);
         if (fntype::contains_fn_type(fntype::strip_qualifiers(n->extra2)))
             error("XP2076", n->span,
                   "extern pulse `" + n->value +
@@ -1377,7 +1389,7 @@ void SemanticAnalyzer::check_program(const Program& prog) {
             continue;
         } else if (n->kind == NodeKind::GlobalDecl || n->kind == NodeKind::ConstDecl ||
                    n->kind == NodeKind::FluxDecl) {
-            validate_type_string(n->extra, n->span, "variable");
+            validate_type_string(n->extra, n->span, "global variable");
             // A closure-valued global/const/flux has no consistent
             // storage story across backends yet (the transpiler's
             // global is a std::string, flux is reactive state, const
@@ -1398,8 +1410,21 @@ void SemanticAnalyzer::check_program(const Program& prog) {
         } else if (n->kind == NodeKind::ExternDecl) {
             check_extern_decl(n);
             continue;
-        } else if (n->kind == NodeKind::NexusDecl ||
-                   n->kind == NodeKind::UseDecl ||
+        } else if (n->kind == NodeKind::NexusDecl) {
+            // Method signatures are boundaries (top-level borrows
+            // are fine), but a stored borrow nested inside one is
+            // XP3007 even if no impl ever provides the method.
+            // Default-method bodies are checked through impls.
+            for (auto& m : n->children) {
+                if (!m || (m->kind != NodeKind::MethodDecl &&
+                           m->kind != NodeKind::PulseDecl)) continue;
+                validate_type_string(m->extra2, m->span, "return type", true);
+                for (auto& c : m->children)
+                    if (c && c->kind == NodeKind::FieldDecl && c->value != "self")
+                        validate_type_string(c->extra, c->span, "parameter", true);
+            }
+            continue;
+        } else if (n->kind == NodeKind::UseDecl ||
                    n->kind == NodeKind::LinkStmt) {
             continue; // declarations already handled in pass 1; nothing
                       // further to check at top level for these kinds
@@ -1699,7 +1724,7 @@ void SemanticAnalyzer::check_pulse_body(const ASTNodePtr& pulse_decl, const std:
                          ~RestoreFnTP() { m = saved; } } restore_fn_tp{fn_type_params_, fn_type_params_};
     for (auto& c : pulse_decl->children)
         if (c && c->kind == NodeKind::TypeParamDecl) fn_type_params_[c->value] = c->extra;
-    validate_type_string(pulse_decl->extra2, pulse_decl->span, "return type");
+    validate_type_string(pulse_decl->extra2, pulse_decl->span, "return type", true);
     for (auto& c : pulse_decl->children)
         if (c && c->kind == NodeKind::TypeParamDecl) check_bound_names(c);
 
@@ -1724,7 +1749,7 @@ void SemanticAnalyzer::check_pulse_body(const ASTNodePtr& pulse_decl, const std:
 
     for (auto& c : pulse_decl->children) {
         if (c && c->kind == NodeKind::FieldDecl && !c->value.empty()) {
-            if (c->value != "self") validate_type_string(c->extra, c->span, "parameter");
+            if (c->value != "self") validate_type_string(c->extra, c->span, "parameter", true);
             Symbol sym;
             sym.name = c->value;
             sym.kind = SymbolKind::Variable;
@@ -1784,9 +1809,33 @@ void SemanticAnalyzer::check_not_nexus_type(const std::string& type_str, const S
 }
 
 void SemanticAnalyzer::validate_type_string(const std::string& type_str, const Span& span,
-                                            const char* what) {
+                                            const char* what, bool borrow_boundary) {
     if (type_str.empty()) return;
     check_not_nexus_type(type_str, span, what);
+    std::string trimmed = fntype::trim(type_str);
+    // XP3007: a borrow cannot be stored. `ref`/`mut_ref` are
+    // boundary qualifiers -- they describe how a value crosses a
+    // pulse boundary or how a local binding aliases storage -- not
+    // a storable type. Stored borrows (forge field, enum payload,
+    // global/flux/const, Vec/Map/Set element, tuple element) had
+    // no agreed meaning: the C++ backends leaked raw reference /
+    // variant errors while LLVM silently stored a pointer, so the
+    // same program compiled on one backend and failed on another.
+    // Reject the shape once, here, for every backend. `own T` is
+    // owned storage and stays legal in stored positions.
+    const bool is_borrow = trimmed.compare(0, 4, "ref ") == 0 ||
+                           trimmed.compare(0, 8, "mut_ref ") == 0;
+    if (is_borrow && !borrow_boundary) {
+        error("XP3007", span,
+              std::string(what) + " type `" + trimmed +
+                  "` stores a borrow: `ref`/`mut_ref` cannot be stored",
+              (uint32_t)trimmed.size(),
+              "store the owned value instead (`" +
+                  fntype::strip_qualifiers(trimmed) +
+                  "`, which copies under XPhage value semantics), or "
+                  "keep the borrow at a pulse boundary: a `ref` "
+                  "parameter, a `ref` return, or a local `ref` binding");
+    }
     std::string t = fntype::strip_qualifiers(type_str);
     // A closure has no equality or ordering, so it cannot be a Map
     // key or a Set element — on any backend, ever. Say so here
@@ -1878,14 +1927,16 @@ void SemanticAnalyzer::validate_type_string(const std::string& type_str, const S
                   "derived from the value instead");
         }
     }
-    for (auto& a : args) validate_type_string(a, span, what);
+    // Nested positions are stored positions, except a function
+    // type's own parameters/return, which are boundaries again.
+    for (auto& a : args) validate_type_string(a, span, "generic argument");
     std::vector<std::string> params;
     std::string ret;
     if (fntype::split_fn_type(t, params, ret)) {
-        for (auto& p : params) validate_type_string(p, span, what);
-        validate_type_string(ret, span, what);
+        for (auto& p : params) validate_type_string(p, span, "parameter", true);
+        validate_type_string(ret, span, "return type", true);
     }
-    for (auto& e : tuple_elem_types(t)) validate_type_string(e, span, what);
+    for (auto& e : tuple_elem_types(t)) validate_type_string(e, span, "tuple element");
 }
 
 namespace {
@@ -2145,7 +2196,7 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
     switch (stmt->kind) {
         case NodeKind::AtomDecl:
         case NodeKind::ShadowDecl: {
-            validate_type_string(stmt->extra, stmt->span, "variable");
+            validate_type_string(stmt->extra, stmt->span, "variable", true);
             std::string init_type;
             if (!stmt->children.empty() && stmt->children[0]) {
                 // The annotation is the lambda's expected type:
@@ -3105,6 +3156,8 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
         }
 
         case NodeKind::CastExpr: {
+            if (!expr->extra.empty())
+                validate_type_string(expr->extra, expr->span, "cast");
             std::string from = expr->children.empty() ? "auto" : check_expr(expr->children[0]);
             if (fntype::contains_fn_type(expr->extra) || fntype::contains_fn_type(from))
                 error("XP2064", expr->span,
@@ -4305,7 +4358,7 @@ std::string SemanticAnalyzer::check_lambda(const ASTNodePtr& expr,
         } else if (!p->extra.empty() && i < expected_params.size()) {
             check_assignable(expected_params[i], p->extra, p->span, "closure parameter");
         }
-        validate_type_string(t, p->span, "parameter");
+        validate_type_string(t, p->span, "parameter", true);
         p->extra = t;
         param_types.push_back(t);
     }
@@ -4316,7 +4369,7 @@ std::string SemanticAnalyzer::check_lambda(const ASTNodePtr& expr,
     const bool infer_ret = ret.empty();
     if (!expr->extra2.empty() && has_expected_fn && expected_ret != "auto")
         check_assignable(expected_ret, expr->extra2, expr->span, "closure return type");
-    if (!ret.empty()) validate_type_string(ret, expr->span, "return type");
+    if (!ret.empty()) validate_type_string(ret, expr->span, "return type", true);
 
     // Check the body with the closure as the enclosing function:
     // `?` and bare `return` mean the closure's return type.

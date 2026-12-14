@@ -30,4 +30,50 @@ check memory_loops "$ROOT/tests/golden/stage5/memory_loops.xp" "500000
 200010000
 320000"
 check displaced_churn "$ROOT/tests/golden/stage7/displaced_churn.xp" "52000"
+check escape_copies "$ROOT/tests/golden/memory/escape_copies.xp" "1
+1
+11
+3
+2
+1"
+check flux_aggregate "$ROOT/tests/golden/memory/flux_aggregate.xp" "2
+5
+5
+hi
+42"
+check map_clone_remove "$ROOT/tests/golden/memory/map_clone_remove.xp" "1
+1
+2
+1
+0
+0
+1
+0
+1
+1"
+check realm_siblings "$ROOT/tests/golden/memory/realm_siblings.xp" "10
+20
+3
+6
+6
+12
+9
+0
+3
+2
+5
+geo
+1"
+check temp_shapes "$ROOT/tests/golden/memory/temp_shapes.xp" "literal
+1
+1
+1
+1
+1
+x
+2"
+check stored_own_and_fn "$ROOT/tests/golden/memory/stored_own_and_fn.xp" "1
+1
+1
+1"
 exit $fail

@@ -1,0 +1,2 @@
+pulse f(pair: (ref Vec<int>, int)) -> int { return pair.1 }
+pulse main() { beam 1 }

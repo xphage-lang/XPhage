@@ -1,0 +1,4 @@
+pulse main() {
+    shadow xs: Vec<ref Vec<int>> = spawn Vec<ref Vec<int>> {}
+    beam xs.len()
+}

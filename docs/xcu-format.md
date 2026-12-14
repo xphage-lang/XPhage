@@ -8,8 +8,8 @@ objects — XPhage's own relocatable object format — which the
 `cc`/`ld`.
 
 ```sh
-xphage build --backend=lysogen app.xp     # XCU + own linker (Linux x86_64/AArch64)
-xphage build --backend=lysogen --target=aarch64-linux-gnu app.xp  # cross, own linker (needs target libxprt.a: XPHAGE_CROSS_XPRT)
+xphage build --backend=lysogen app.xp     # XCU + own linker
+xphage build --backend=lysogen --target=aarch64-unknown-freebsd app.xp  # cross, own linker (needs target libxprt.a: XPHAGE_CROSS_XPRT)
 xphage --emit=xcu app.xp                  # app.xcu only
 xphage link -o app app.xcu xprt/libxprt.a # standalone linker
 xphage --emit=obj --backend=lysogen app.xp  # ELF object (interop)
@@ -75,16 +75,40 @@ addend (i64). Types are architecture-neutral:
 ## Lysogen linker
 
 `xphage link -o <out> <inputs...> [-lfoo] [-Ldir]
-[--entry=main] [--interp=PATH]` links XCU objects, ELF64 relocatable objects
+[--entry=main] [--interp=PATH]
+[--platform=linux-gnu|linux-musl|android|freebsd|netbsd|openbsd]
+[--needed=SONAME]` links XCU objects, ELF64 relocatable objects
 and `ar` archives (members pulled only when they define a
 currently-undefined symbol, rescanned to fixpoint) into a
-dynamically linked ELF64 executable:
+dynamically linked ELF64 executable. `--target=` on a Lysogen
+build selects the platform automatically.
 
-- synthesized `_start` calling `__libc_start_main`, with
-  `.init_array`/`.fini_array` walkers;
+| Platform | Arch | Loader (`PT_INTERP`) | Default `DT_NEEDED` | Entry |
+|---|---|---|---|---|
+| Linux glibc | x86_64, AArch64 | `/lib64/ld-linux-x86-64.so.2`, `/lib/ld-linux-aarch64.so.1` | `libc.so.6`, `libm.so.6` | `__libc_start_main` |
+| Linux musl | x86_64, AArch64 | `/lib/ld-musl-x86_64.so.1`, `/lib/ld-musl-aarch64.so.1` | `libc.musl-*.so.1` | `__libc_start_main` |
+| Android | AArch64 | `/system/bin/linker64` | `libc.so`, `libm.so`, `libdl.so` | `__libc_init` |
+| FreeBSD | AArch64 | `/libexec/ld-elf.so.1` | `libc.so.7`, `libm.so.5`, `libthr.so.3` | `__libc_start1` |
+| NetBSD | AArch64 | `/libexec/ld.elf_so` | `libc.so.12`, `libm.so.0`, `libpthread.so.1` | synthesized CRT (`_rtld_setup`, `_libc_init`) |
+| OpenBSD | AArch64 | `/usr/libexec/ld.so` | versioned `libc.so.*`/`libm.so.*` (see below) | `_csu_finish` |
+
+- synthesized platform `_start` (table above), with
+  `.preinit_array`/`.init_array`/`.fini_array` handling:
+  Linux walkers run from the start path (init forward, fini
+  reverse, sentinel entries skipped); on Android/BSD the
+  dynamic linker runs the arrays via `DT_INIT_ARRAY` /
+  `DT_FINI_ARRAY` (FreeBSD gated by the `NT_FREEBSD_NOINIT_TAG`
+  note; Android fini registered through Bionic's structors
+  array). Priority-suffixed array sections sort by priority.
+  Linker-defined symbols (`_DYNAMIC`, `__executable_start`,
+  `__{preinit,init,fini}_array_{start,end}`, and on NetBSD
+  `environ`/`__progname`/`__ps_strings`) are emitted defined.
+  BSD identity `PT_NOTE`s and `EI_OSABI` are emitted
+  (FreeBSD minimum 13.0, NetBSD minimum 9.0);
 - PLT/GOT with `JUMP_SLOT`/`GLOB_DAT` dynamic relocations,
-  `DT_BIND_NOW`, SysV hash, `DT_NEEDED` for libc/libm plus
-  any `-l` libraries;
+  `DT_BIND_NOW`, `DT_DEBUG`, SysV hash, platform `DT_NEEDED`
+  defaults plus any `-l` libraries (`--needed=SONAME`
+  replaces the defaults exactly);
 - copy relocations for undefined data symbols (e.g. `stderr`),
   sized from the shared libraries found via `-L`/system dirs;
 - TLS: `PT_TLS` segment from `.tdata`/`.tbss`, local-exec
@@ -99,14 +123,29 @@ dynamically linked ELF64 executable:
 
 ### Honest limits
 
-- The linker targets **Linux x86_64 and AArch64** executables
-  (ET_EXEC, glibc; architecture taken from the inputs, which
-  must all agree — mixed inputs are a hard error). Cross
-  builds need a target-architecture `libxprt.a`
+- The linker targets ELF executables (ET_EXEC; architecture
+  taken from the inputs, which must all agree — mixed inputs
+  are a hard error): **AArch64 for Linux glibc/musl, Android,
+  FreeBSD, NetBSD and OpenBSD; x86_64 for Linux glibc/musl**.
+  x86_64 BSD/Android, DragonFly, macOS (Mach-O) and Windows
+  (PE) Lysogen builds emit ELF objects and use the system
+  linker driver; an explicit own-linker request for x86_64
+  BSD/Android is a hard error naming the limit. Cross builds
+  need a target-architecture/platform `libxprt.a`
   (`XPHAGE_CROSS_XPRT`) and, for copy-relocation sizing, the
-  target sysroot lib dir via `-L`. macOS/Windows/BSD/Android/
-  musl Lysogen builds emit ELF objects and use the system
-  linker driver.
+  target sysroot lib dir via `-L`.
+- OpenBSD `DT_NEEDED` sonames are versioned per release and
+  are never invented: pass `--needed=libc.so.<major>.<minor>`
+  (and libm), or add the target sysroot lib dir with `-L` and
+  they are discovered there; otherwise linking is a hard
+  error naming the requirement.
+- Proof levels, stated plainly: Linux x86_64 execution is
+  verified by the native harness on every run; Linux AArch64
+  execution runs in the ARM64 CI leg. The musl/Android/BSD
+  AArch64 legs are verified structurally (loader, OSABI,
+  notes, sonames, entry symbols, relocation types) in
+  `tests/native/run_aarch64.sh`; execution on those operating
+  systems needs a target device/VM and is not claimed here.
 - No DWARF/debug info, no section headers in the output
   (program headers only), no `--gc-sections`, no linker
   scripts, no version-script/`DT_VERNEED` emission (copy

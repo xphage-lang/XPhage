@@ -1,10 +1,14 @@
 // Lysogen linker: XCU + ELF64 relocatable objects and ar
-// archives -> dynamically linked ELF64 Linux executable
-// (x86_64 or AArch64, taken from the inputs). No cc/ld is
-// invoked. See lysogen.hpp for scope and limits.
+// archives -> dynamically linked ELF64 executable for Linux
+// glibc/musl, Android, FreeBSD, NetBSD or OpenBSD (AArch64
+// for every platform, x86_64 for Linux; architecture taken
+// from the inputs). No cc/ld is invoked. See lysogen.hpp
+// for scope and limits.
 #include "lysogen.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -399,6 +403,73 @@ uint32_t sysv_hash(const std::string& name) {
 
 } // namespace
 
+bool parse_link_platform(const std::string& name, LinkPlatform& out) {
+    auto has = [&](const char* sub) {
+        return name.find(sub) != std::string::npos;
+    };
+    if (has("freebsd")) { out = LinkPlatform::FreeBSD; return true; }
+    if (has("netbsd")) { out = LinkPlatform::NetBSD; return true; }
+    if (has("openbsd")) { out = LinkPlatform::OpenBSD; return true; }
+    if (has("android")) { out = LinkPlatform::Android; return true; }
+    if (has("musl")) { out = LinkPlatform::LinuxMusl; return true; }
+    if (has("linux") || has("glibc") || has("gnu")) {
+        out = LinkPlatform::LinuxGlibc; return true;
+    }
+    return false;
+}
+const char* link_platform_name(LinkPlatform platform) {
+    switch (platform) {
+        case LinkPlatform::LinuxGlibc: return "linux-gnu";
+        case LinkPlatform::LinuxMusl: return "linux-musl";
+        case LinkPlatform::Android: return "android";
+        case LinkPlatform::FreeBSD: return "freebsd";
+        case LinkPlatform::NetBSD: return "netbsd";
+        case LinkPlatform::OpenBSD: return "openbsd";
+    }
+    return "unknown";
+}
+
+namespace {
+
+// Highest versioned soname "<prefix>.so.<n>[.<n>...]" found in
+// dirs (OpenBSD libc/libm), or "" when none is present.
+std::string find_versioned_soname(const std::vector<std::string>& dirs,
+                                  const std::string& prefix) {
+    std::string best;
+    std::vector<long> best_ver;
+    for (auto& dir : dirs) {
+        std::error_code ec;
+        for (auto& e : std::filesystem::directory_iterator(dir, ec)) {
+            std::string name = e.path().filename().string();
+            std::string head = prefix + ".so.";
+            if (name.rfind(head, 0) != 0) continue;
+            std::string rest = name.substr(head.size());
+            std::vector<long> ver;
+            bool ok = !rest.empty();
+            size_t at = 0;
+            while (ok && at < rest.size()) {
+                size_t dot = rest.find('.', at);
+                std::string part = rest.substr(
+                    at, dot == std::string::npos ? dot : dot - at);
+                if (part.empty() ||
+                    !std::all_of(part.begin(), part.end(),
+                                 [](unsigned char c) { return std::isdigit(c); }))
+                    ok = false;
+                else {
+                    ver.push_back(std::stol(part));
+                    at = dot == std::string::npos ? rest.size() : dot + 1;
+                }
+            }
+            if (ok && (best.empty() || ver > best_ver)) {
+                best = name; best_ver = ver;
+            }
+        }
+    }
+    return best;
+}
+
+} // namespace
+
 LinkResult link_executable(const std::vector<std::string>& inputs,
                            const LinkOptions& opts) {
     LinkResult result;
@@ -441,10 +512,73 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
                         " but " + o.origin + " is " + arch_name(o.arch) +
                         " (for a cross build, point XPHAGE_CROSS_XPRT "
                         "at a target-architecture libxprt.a)");
+    const LinkPlatform platform = opts.platform;
+    const bool linux_platform =
+        platform == LinkPlatform::LinuxGlibc ||
+        platform == LinkPlatform::LinuxMusl;
+    if (!aarch64 && !linux_platform)
+        return fail(std::string("lysogen link: platform '") +
+                    link_platform_name(platform) +
+                    "' is supported by the Lysogen linker on "
+                    "AArch64 only; x86_64 " +
+                    link_platform_name(platform) +
+                    " builds use the system linker driver");
     const std::string interp =
         !opts.interp.empty() ? opts.interp
-        : aarch64 ? "/lib/ld-linux-aarch64.so.1"
-                  : "/lib64/ld-linux-x86-64.so.2";
+        : platform == LinkPlatform::Android ? "/system/bin/linker64"
+        : platform == LinkPlatform::FreeBSD ? "/libexec/ld-elf.so.1"
+        : platform == LinkPlatform::NetBSD ? "/libexec/ld.elf_so"
+        : platform == LinkPlatform::OpenBSD ? "/usr/libexec/ld.so"
+        : platform == LinkPlatform::LinuxMusl
+            ? (aarch64 ? "/lib/ld-musl-aarch64.so.1"
+                       : "/lib/ld-musl-x86_64.so.1")
+            : (aarch64 ? "/lib/ld-linux-aarch64.so.1"
+                       : "/lib64/ld-linux-x86-64.so.2");
+    const uint8_t osabi =
+        platform == LinkPlatform::FreeBSD ? 9
+        : platform == LinkPlatform::NetBSD ? 2
+        : platform == LinkPlatform::OpenBSD ? 12 : 0;
+    // PT_NOTE identity notes. FreeBSD also gets the NOINIT
+    // note: the synthesized CRT does not call _init/.init_array
+    // itself, rtld does (via DT_INIT/DT_INIT_ARRAY). Descriptor
+    // versions are stated minimums: FreeBSD 13.0, NetBSD 9.0.
+    std::vector<uint8_t> note_bytes;
+    {
+        auto note = [&](const char* owner, uint32_t type, uint32_t desc) {
+            std::string name = std::string(owner) + '\0';
+            auto put32 = [&](uint32_t v) {
+                for (int i = 0; i < 4; i++)
+                    note_bytes.push_back((uint8_t)(v >> (8 * i)));
+            };
+            put32((uint32_t)name.size()); put32(4); put32(type);
+            note_bytes.insert(note_bytes.end(), name.begin(), name.end());
+            while (note_bytes.size() % 4) note_bytes.push_back(0);
+            put32(desc);
+        };
+        if (platform == LinkPlatform::FreeBSD) {
+            note("FreeBSD", 1, 1300000);  // NT_FREEBSD_ABI_TAG
+            note("FreeBSD", 2, 0);        // NT_FREEBSD_NOINIT_TAG
+        } else if (platform == LinkPlatform::NetBSD) {
+            note("NetBSD", 1, 900000000);
+        } else if (platform == LinkPlatform::OpenBSD) {
+            note("OpenBSD", 1, 0);
+        }
+    }
+    // Symbols the linker itself defines (addresses assigned at
+    // layout): startup code and libc reference these, so they
+    // are never undefined/copy-relocated and never pull archive
+    // members. NetBSD's CRT-owned environ/__progname/
+    // __ps_strings are synthesized the same way.
+    std::set<std::string> linker_defined = {
+        "_DYNAMIC", "__executable_start",
+        "__preinit_array_start", "__preinit_array_end",
+        "__init_array_start", "__init_array_end",
+        "__fini_array_start", "__fini_array_end"};
+    if (platform == LinkPlatform::NetBSD) {
+        linker_defined.insert("environ");
+        linker_defined.insert("__progname");
+        linker_defined.insert("__ps_strings");
+    }
 
     // Symbol resolution with archive pulling to fixpoint.
     std::unordered_map<std::string, GlobalDef> globals;
@@ -494,7 +628,7 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
             for (auto& r : o.relocs) {
                 auto& s = o.symbols[r.symbol];
                 if (s.section < 0 && !s.common && !globals.count(s.name) &&
-                    !s.name.empty())
+                    !s.name.empty() && !linker_defined.count(s.name))
                     undef.insert(s.name);
             }
         if (!globals.count(opts.entry)) undef.insert(opts.entry);
@@ -558,7 +692,8 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
             auto& s = o.symbols[r.symbol];
             if (s.name.empty()) continue;
             bool defined = s.section >= 0 || s.common ||
-                           globals.count(s.name);
+                           globals.count(s.name) ||
+                           linker_defined.count(s.name);
             if (defined && s.section >= 0 && !s.global && !s.weak &&
                 (r.type == XCU_R_GOTPCREL || r.type == XCU_R_GOT_PAGE ||
                  r.type == XCU_R_GOT_LO12 ||
@@ -597,8 +732,23 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
             if (s.is_object) u.is_object = true;
             if (s.is_tls) u.is_tls = true;
         }
-    // __libc_start_main is always needed by _start.
-    undefs["__libc_start_main"].via_call = true;
+    // Platform entry symbols always needed by _start.
+    switch (platform) {
+        case LinkPlatform::LinuxGlibc:
+        case LinkPlatform::LinuxMusl:
+            undefs["__libc_start_main"].via_call = true; break;
+        case LinkPlatform::Android:
+            undefs["__libc_init"].via_call = true; break;
+        case LinkPlatform::FreeBSD:
+            undefs["__libc_start1"].via_call = true; break;
+        case LinkPlatform::NetBSD:
+            undefs["_rtld_setup"].via_call = true;
+            undefs["_libc_init"].via_call = true;
+            undefs["exit"].via_call = true; break;
+        case LinkPlatform::OpenBSD:
+            undefs["_csu_finish"].via_call = true;
+            undefs["exit"].via_call = true; break;
+    }
 
     // AArch64 outline-atomic helpers (__aarch64_cas8_acq_rel
     // and friends, emitted by gcc/clang -moutline-atomics) live
@@ -697,7 +847,42 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     }
 
     std::vector<std::string> needed = opts.needed;
-    if (needed.empty()) needed = {"libc.so.6", "libm.so.6"};
+    if (needed.empty()) {
+        switch (platform) {
+            case LinkPlatform::LinuxGlibc:
+                needed = {"libc.so.6", "libm.so.6"}; break;
+            case LinkPlatform::LinuxMusl:
+                needed = {aarch64 ? "libc.musl-aarch64.so.1"
+                                  : "libc.musl-x86_64.so.1"}; break;
+            case LinkPlatform::Android:
+                needed = {"libc.so", "libm.so", "libdl.so"}; break;
+            case LinkPlatform::FreeBSD:
+                needed = {"libc.so.7", "libm.so.5", "libthr.so.3"}; break;
+            case LinkPlatform::NetBSD:
+                needed = {"libc.so.12", "libm.so.0",
+                          "libpthread.so.1"}; break;
+            case LinkPlatform::OpenBSD: {
+                // OpenBSD sonames are versioned per release and
+                // are never invented: discover them in the
+                // sysroot lib dirs, or require --needed.
+                std::string libc = find_versioned_soname(opts.sysroot_lib_dirs, "libc");
+                std::string libm = find_versioned_soname(opts.sysroot_lib_dirs, "libm");
+                if (libc.empty() || libm.empty())
+                    return fail(
+                        "lysogen link: OpenBSD target needs versioned "
+                        "libc/libm sonames for the target release: pass "
+                        "--needed=libc.so.<major>.<minor> "
+                        "--needed=libm.so.<major>.<minor>, or add the "
+                        "target sysroot lib dir with -L so they can be "
+                        "discovered (not found under the -L dirs)");
+                needed = {libc, libm};
+                break;
+            }
+        }
+    }
+    for (auto& extra : opts.extra_needed)
+        if (std::find(needed.begin(), needed.end(), extra) == needed.end())
+            needed.push_back(extra);
     std::vector<std::string> plt_syms, copy_syms, got_syms, tlsie_syms,
         abs64_syms;
     for (auto& [name, u] : undefs) {
@@ -748,7 +933,7 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
             if (r.type != XCU_R_ABS64) continue;
             auto& s = o.symbols[r.symbol];
             if (s.section < 0 && !s.common && !globals.count(s.name) &&
-                !s.name.empty())
+                !linker_defined.count(s.name) && !s.name.empty())
                 abs64_dyn_count++;
         }
     // GOT slots: PLT jump slots first, then GOT-only undefined,
@@ -786,104 +971,341 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
                 placed.push_back(p);
             }
     };
-    // init/fini arrays first within data so bounds are contiguous:
-    // collect them as their own groups by name.
-    auto collect_named = [&](const std::string& name) {
+    // preinit/init/fini arrays first within data so bounds are
+    // contiguous. Priority-suffixed sections (.init_array.00001)
+    // sort ascending by priority; the unsuffixed section is
+    // priority 65535 (last), matching the ELF linker-script
+    // convention. Fini execution order is reverse, applied by
+    // the walker / rtld.
+    auto collect_named = [&](const std::string& base) {
+        struct Cand { int obj, sec; long prio; };
+        std::vector<Cand> cands;
         for (size_t oi = 0; oi < objects.size(); oi++)
             for (size_t si = 0; si < objects[oi].sections.size(); si++) {
-                auto& s = objects[oi].sections[si];
-                if (s.name != name || s.size() == 0) continue;
-                if (sec_placed[oi][si] >= 0) continue;
-                PlacedSection p;
-                p.obj = (int)oi; p.sec = (int)si; p.kind = s.kind;
-                p.size = s.size(); p.align = std::max(s.align, 8u);
-                p.name = s.name;
-                sec_placed[oi][si] = (int)placed.size();
-                placed.push_back(p);
+                auto& sec = objects[oi].sections[si];
+                if (sec.size() == 0 || sec_placed[oi][si] >= 0) continue;
+                long prio;
+                if (sec.name == base) prio = 65535;
+                else if (sec.name.rfind(base + ".", 0) == 0) {
+                    std::string suffix = sec.name.substr(base.size() + 1);
+                    if (suffix.empty() ||
+                        !std::all_of(suffix.begin(), suffix.end(),
+                                     [](unsigned char c) {
+                                         return std::isdigit(c);
+                                     }))
+                        continue;
+                    prio = std::stol(suffix);
+                } else continue;
+                cands.push_back({(int)oi, (int)si, prio});
             }
+        std::stable_sort(cands.begin(), cands.end(),
+                         [](const Cand& a, const Cand& b) {
+                             return a.prio < b.prio;
+                         });
+        for (auto& c : cands) {
+            auto& sec = objects[c.obj].sections[c.sec];
+            PlacedSection pl;
+            pl.obj = c.obj; pl.sec = c.sec; pl.kind = sec.kind;
+            pl.size = sec.size(); pl.align = std::max(sec.align, 8u);
+            pl.name = sec.name;
+            sec_placed[c.obj][c.sec] = (int)placed.size();
+            placed.push_back(pl);
+        }
     };
 
-    // Synthesized _start + init/fini walkers (bytes patched later).
-    // _start (offsets recorded for fixups):
-    //  0: 31 ED                xor ebp,ebp
-    //  2: 5E                   pop rsi
-    //  3: 48 89 E2             mov rdx,rsp
-    //  6: 48 83 E4 F0          and rsp,-16
-    // 10: 50                   push rax
-    // 11: 54                   push rsp
-    // 12: 4C 8D 05 <fini>      lea r8,[rip+fini]
-    // 19: 48 8D 0D <init>      lea rcx,[rip+init]
-    // 26: 48 8D 3D <main>      lea rdi,[rip+main]
-    // 33: E8 <plt>             call __libc_start_main@plt
-    // 38: F4                   hlt
-    // init walker at 39, fini walker after it (same shape).
-    auto walker = [](std::vector<uint8_t>& code) {
-        // push rbx; lea rbx,[rip+start]; lea rax,[rip+end];
-        // loop: cmp rbx,rax; jae done; call [rbx]; add rbx,8; jmp loop
-        // done: pop rbx; ret
-        size_t base = code.size();
-        code.insert(code.end(), {0x53,                       // push rbx
-                                 0x48, 0x8D, 0x1D, 0, 0, 0, 0,  // lea rbx
-                                 0x48, 0x8D, 0x05, 0, 0, 0, 0,  // lea rax
-                                 0x48, 0x39, 0xC3,              // cmp rbx,rax
-                                 0x73, 0x07,                    // jae +7
-                                 0xFF, 0x13,                    // call [rbx]
-                                 0x48, 0x83, 0xC3, 0x08,        // add rbx,8
-                                 0xEB, 0xF2,                    // jmp loop
-                                 0x5B, 0xC3});                  // pop rbx; ret
-        return base;
-    };
+    // Synthesized _start + init/fini walkers. Fixups are
+    // recorded as (offset, kind, target) and patched after
+    // layout; targets are "@main", "@init_walker",
+    // "@fini_walker", "@structors", "@environ", "@__progname",
+    // "@__ps_strings", "@empty", "@preinit_array_start" etc.,
+    // or a PLT symbol name. Init walkers run forward, fini
+    // walkers in reverse; both skip 0/1 sentinel entries and
+    // call a defined _init/_fini when the platform start path
+    // (not rtld) is responsible for them.
+    struct StartFixup { size_t offset; int kind; std::string target; };
+    // kind: 0 = x86 rel32 field, 1 = AArch64 adrp/add pair,
+    //       2 = AArch64 bl
+    std::vector<StartFixup> start_fixups;
     std::vector<uint8_t> start_code;
     size_t init_off = 0, fini_off = 0;
+    const bool rtld_arrays = !linux_platform;
+    const bool has_init_fn = globals.count("_init") != 0;
+    const bool has_fini_fn = globals.count("_fini") != 0;
     if (!aarch64) {
+        // Linux glibc/musl x86_64 _start (see lysogen.hpp):
+        //   mov r9,rdx (rtld_fini); xor ebp,ebp; pop rsi (argc)
+        //   mov rdx,rsp (argv); and rsp,-16; push rax; push rsp
+        //   lea r8,[fini]; lea rcx,[init]; lea rdi,[main]
+        //   call __libc_start_main@plt; hlt
         start_code = {
-            0x49, 0x89, 0xD1,  // mov r9, rdx (rtld_fini)
+            0x49, 0x89, 0xD1,  // mov r9, rdx
             0x31, 0xED, 0x5E, 0x48, 0x89, 0xE2, 0x48, 0x83, 0xE4, 0xF0,
             0x50, 0x54,
-            0x4C, 0x8D, 0x05, 0, 0, 0, 0,
-            0x48, 0x8D, 0x0D, 0, 0, 0, 0,
-            0x48, 0x8D, 0x3D, 0, 0, 0, 0,
-            0xE8, 0, 0, 0, 0,
+            0x4C, 0x8D, 0x05, 0, 0, 0, 0,   // lea r8, fini
+            0x48, 0x8D, 0x0D, 0, 0, 0, 0,   // lea rcx, init
+            0x48, 0x8D, 0x3D, 0, 0, 0, 0,   // lea rdi, main
+            0xE8, 0, 0, 0, 0,               // call plt
             0xF4};
-        init_off = walker(start_code);
-        fini_off = walker(start_code);
+        start_fixups.push_back({18, 0, "@fini_walker"});
+        start_fixups.push_back({25, 0, "@init_walker"});
+        start_fixups.push_back({32, 0, "@main"});
+        start_fixups.push_back({37, 0, "__libc_start_main"});
+        auto walker = [&](bool fini) {
+            size_t base = start_code.size();
+            // push rbx; push r12; sub rsp,8 (call alignment)
+            start_code.insert(start_code.end(),
+                              {0x53, 0x41, 0x54, 0x48, 0x83, 0xEC, 0x08});
+            if (!fini && has_init_fn && !rtld_arrays) {
+                start_fixups.push_back({start_code.size() + 1, 0, "_init"});
+                start_code.insert(start_code.end(), {0xE8, 0, 0, 0, 0});
+            }
+            // lea rbx,[start]; lea r12,[end]
+            start_fixups.push_back({start_code.size() + 3, 0,
+                                    fini ? "@fini_array_start"
+                                         : "@init_array_start"});
+            start_code.insert(start_code.end(),
+                              {0x48, 0x8D, 0x1D, 0, 0, 0, 0});
+            start_fixups.push_back({start_code.size() + 3, 0,
+                                    fini ? "@fini_array_end"
+                                         : "@init_array_end"});
+            start_code.insert(start_code.end(),
+                              {0x4C, 0x8D, 0x25, 0, 0, 0, 0});
+            if (!fini) {
+                // loop: cmp rbx,r12; jae done; mov rcx,[rbx];
+                // test rcx,rcx; jz next; cmp rcx,1; je next;
+                // call rcx; next: add rbx,8; jmp loop
+                // done: add rsp,8; pop r12; pop rbx; ret
+                start_code.insert(start_code.end(), {
+                    0x4C, 0x39, 0xE3,              // cmp rbx,r12
+                    0x73, 0x16,                    // jae done (+22)
+                    0x48, 0x8B, 0x0B,              // mov rcx,[rbx]
+                    0x48, 0x85, 0xC9,              // test rcx,rcx
+                    0x74, 0x08,                    // jz next (+8)
+                    0x48, 0x83, 0xF9, 0x01,        // cmp rcx,1
+                    0x74, 0x03,                    // je next (+3)
+                    0xFF, 0xD1,                    // call rcx
+                    0x48, 0x83, 0xC3, 0x08,        // next: add rbx,8
+                    0xEB, 0xE4,                    // jmp loop (-28)
+                    0x48, 0x83, 0xC4, 0x08,        // done: add rsp,8
+                    0x41, 0x5C, 0x5B, 0xC3});      // pop r12; pop rbx; ret
+            } else {
+                // loop: cmp rbx,r12; jae done; sub r12,8;
+                // mov rcx,[r12]; test rcx,rcx; jz loop;
+                // cmp rcx,1; je loop; call rcx; jmp loop
+                // done: [call _fini]; add rsp,8; pop r12; pop rbx; ret
+                start_code.insert(start_code.end(), {
+                    0x4C, 0x39, 0xE3,              // cmp rbx,r12
+                    0x73, 0x18,                    // jae done (+24)
+                    0x49, 0x83, 0xEC, 0x08,        // sub r12,8
+                    0x49, 0x8B, 0x0C, 0x24,        // mov rcx,[r12]
+                    0x48, 0x85, 0xC9,              // test rcx,rcx
+                    0x74, 0xED,                    // jz loop (-19)
+                    0x48, 0x83, 0xF9, 0x01,        // cmp rcx,1
+                    0x74, 0xE8,                    // je loop (-24)
+                    0xFF, 0xD1,                    // call rcx
+                    0xEB, 0xE2});                  // jmp loop (-30)
+                if (has_fini_fn && !rtld_arrays) {
+                    start_fixups.push_back({start_code.size() + 1, 0, "_fini"});
+                    start_code.insert(start_code.end(), {0xE8, 0, 0, 0, 0});
+                }
+                start_code.insert(start_code.end(), {
+                    0x48, 0x83, 0xC4, 0x08, 0x41, 0x5C, 0x5B, 0xC3});
+            }
+            return base;
+        };
+        init_off = walker(false);
+        fini_off = walker(true);
     } else {
-        // AArch64 _start: x0 holds rtld_fini at entry (psABI).
-        //   mov x29,#0; mov x30,#0; mov x5,x0 (rtld_fini)
-        //   ldr x1,[sp] (argc); add x2,sp,#8 (argv)
-        //   adrp/add x3,init; adrp/add x4,fini; mov x6,sp
-        //   adrp/add x0,main; bl __libc_start_main@plt; brk #0
-        // then init/fini walkers (x19/x20 callee-saved cursor):
-        //   stp x29,x30,[sp,#-32]!; stp x19,x20,[sp,#16]
-        //   adrp/add x19,start; adrp/add x20,end
-        //   loop: cmp x19,x20; b.hs done; ldr x11,[x19];
-        //         blr x11; add x19,x19,#8; b loop
-        //   done: ldp x19,x20,[sp,#16]; ldp x29,x30,[sp],#32; ret
         auto w32 = [&](uint32_t w) {
             for (int i = 0; i < 4; i++)
                 start_code.push_back((uint8_t)(w >> (8 * i)));
         };
-        w32(0xD280001D); w32(0xD280001E); w32(0xAA0003E5);
-        w32(0xF94003E1); w32(0x910023E2);
-        w32(0x90000003); w32(0x91000063);   // x3 = init (patched)
-        w32(0x90000004); w32(0x91000084);   // x4 = fini (patched)
-        w32(0x910003E6);
-        w32(0x90000000); w32(0x91000000);   // x0 = main (patched)
-        w32(0x94000000);                    // bl plt (patched)
-        w32(0xD4200000);
-        auto walker_arm = [&]() {
+        auto mov_reg = [&](int d, int src) {
+            w32(0xAA0003E0u | ((uint32_t)src << 16) | (uint32_t)d);
+        };
+        auto mov_zero = [&](int d) { w32(0xD2800000u | (uint32_t)d); };
+        auto adrp_add = [&](int d, const std::string& target) {
+            start_fixups.push_back({start_code.size(), 1, target});
+            w32(0x90000000u | (uint32_t)d);
+            w32(0x91000000u | ((uint32_t)d << 5) | (uint32_t)d);
+        };
+        auto bl = [&](const std::string& target) {
+            start_fixups.push_back({start_code.size(), 2, target});
+            w32(0x94000000u);
+        };
+        // Local branch labels for the NetBSD/OpenBSD stubs.
+        std::map<std::string, size_t> labels;
+        struct BranchFix { size_t offset; std::string label; int kind; };
+        // kind: 0 = b.cond/cbz imm19, 1 = b imm26
+        std::vector<BranchFix> branch_fixes;
+        auto label = [&](const std::string& n) {
+            labels[n] = start_code.size();
+        };
+        auto b_cond = [&](uint32_t base, const std::string& n) {
+            branch_fixes.push_back({start_code.size(), n, 0});
+            w32(base);
+        };
+        auto b_always = [&](const std::string& n) {
+            branch_fixes.push_back({start_code.size(), n, 1});
+            w32(0x14000000u);
+        };
+        mov_zero(29); mov_zero(30);  // fp, lr
+        switch (platform) {
+            case LinkPlatform::LinuxGlibc:
+            case LinkPlatform::LinuxMusl:
+                // x0 = rtld_fini at entry; __libc_start_main(
+                // main, argc, argv, init, fini, rtld_fini, sp)
+                mov_reg(5, 0);
+                w32(0xF94003E1);  // ldr x1,[sp] (argc)
+                w32(0x910023E2);  // add x2,sp,#8 (argv)
+                adrp_add(3, "@init_walker");
+                adrp_add(4, "@fini_walker");
+                w32(0x910003E6);  // mov x6,sp
+                adrp_add(0, "@main");
+                bl("__libc_start_main");
+                break;
+            case LinkPlatform::Android:
+                // __libc_init(sp, NULL, main, &structors)
+                w32(0x910003E0);  // mov x0,sp
+                mov_zero(1);
+                adrp_add(2, "@main");
+                adrp_add(3, "@structors");
+                bl("__libc_init");
+                break;
+            case LinkPlatform::FreeBSD:
+                // Entry: x0 -> {argc, argv...}, x2 = cleanup.
+                // __libc_start1(argc, argv, env, cleanup, main)
+                mov_reg(3, 2);            // cleanup
+                w32(0x91002001);          // add x1,x0,#8 (argv)
+                w32(0xF9400000);          // ldr x0,[x0] (argc)
+                // add x2,x1,x0,lsl #3; add x2,x2,#8 (env)
+                w32(0x8B000C22); w32(0x91002042);
+                adrp_add(4, "@main");
+                bl("__libc_start1");
+                break;
+            case LinkPlatform::OpenBSD: {
+                // Entry: x2 = cleanup, stack = {argc, argv...}.
+                // environp = _csu_finish(argv, env, cleanup);
+                // exit(main(argc, argv, *environp))
+                w32(0xA9BD53F3);  // stp x19,x20,[sp,#-48]!
+                w32(0xA9015BF5);  // stp x21,x22,[sp,#16]
+                w32(0xF9401BF3);  // ldr x19,[sp,#48] (argc)
+                w32(0x9100E3F4);  // add x20,sp,#56 (argv)
+                w32(0x91000669);  // add x9,x19,#1
+                w32(0x8B090E95);  // add x21,x20,x9,lsl #3 (env)
+                mov_reg(22, 2);   // cleanup
+                mov_reg(0, 20); mov_reg(1, 21); mov_reg(2, 22);
+                bl("_csu_finish");
+                b_cond(0xB4000000, "openbsd_env");  // cbz x0
+                w32(0xF9400015);  // ldr x21,[x0] (*environp)
+                label("openbsd_env");
+                mov_reg(0, 19); mov_reg(1, 20); mov_reg(2, 21);
+                bl("@main");
+                bl("exit");
+                break;
+            }
+            case LinkPlatform::NetBSD: {
+                // Entry: x0 = cleanup, x1 = obj, x2 = ps_strings,
+                // stack = {argc, argv...}. Synthesized CRT:
+                // environ/__progname/__ps_strings, _rtld_setup,
+                // _libc_init, exit(main(argc, argv, environ)).
+                w32(0xA9BD53F3);  // stp x19,x20,[sp,#-48]!
+                w32(0xA9015BF5);  // stp x21,x22,[sp,#16]
+                w32(0xA90263F7);  // stp x23,x24,[sp,#32]
+                mov_reg(19, 0); mov_reg(20, 1); mov_reg(21, 2);
+                w32(0xF9401BF6);  // ldr x22,[sp,#48] (argc)
+                w32(0x9100E3F7);  // add x23,sp,#56 (argv)
+                w32(0x910006C9);  // add x9,x22,#1
+                w32(0x8B090EF8);  // add x24,x23,x9,lsl #3 (env)
+                adrp_add(9, "@environ");
+                w32(0xF9000138);  // str x24,[x9]
+                adrp_add(9, "@__ps_strings");
+                w32(0xF9000135);  // str x21,[x9]
+                // __progname = basename(argv[0]) or ""
+                b_cond(0xB4000016, "netbsd_empty");  // cbz x22
+                w32(0xF94002E9);  // ldr x9,[x23]
+                b_cond(0xB4000009, "netbsd_empty");  // cbz x9
+                mov_reg(10, 9);
+                label("netbsd_scan");
+                w32(0x3840152B);  // ldrb w11,[x9],#1
+                b_cond(0x3400000B, "netbsd_done");   // cbz w11
+                w32(0x7100BD7F);  // cmp w11,#'/'
+                b_cond(0x54000001, "netbsd_scan");   // b.ne scan
+                mov_reg(10, 9);
+                b_always("netbsd_scan");
+                label("netbsd_done");
+                adrp_add(9, "@__progname");
+                w32(0xF900012A);  // str x10,[x9]
+                b_always("netbsd_start");
+                label("netbsd_empty");
+                adrp_add(10, "@empty");
+                adrp_add(9, "@__progname");
+                w32(0xF900012A);  // str x10,[x9]
+                label("netbsd_start");
+                mov_reg(0, 19); mov_reg(1, 20);
+                bl("_rtld_setup");
+                bl("_libc_init");
+                mov_reg(0, 22); mov_reg(1, 23); mov_reg(2, 24);
+                bl("@main");
+                bl("exit");
+                break;
+            }
+        }
+        w32(0xD4200000);  // brk #0 (unreachable)
+        auto walker_arm = [&](bool fini) {
             size_t base = start_code.size();
-            w32(0xA9BE7BFD); w32(0xA90153F3);
-            w32(0x90000013); w32(0x91000273);  // x19 = start
-            w32(0x90000014); w32(0x91000294);  // x20 = end
-            w32(0xEB14027F); w32(0x540000A2);  // cmp; b.hs done
-            w32(0xF940026B); w32(0xD63F0160);  // ldr x11; blr x11
-            w32(0x91002273); w32(0x17FFFFFB);  // add; b loop
-            w32(0xA94153F3); w32(0xA8C27BFD); w32(0xD65F03C0);
+            w32(0xA9BE7BFD);  // stp x29,x30,[sp,#-32]!
+            w32(0xA90153F3);  // stp x19,x20,[sp,#16]
+            if (!fini && has_init_fn && !rtld_arrays) bl("_init");
+            adrp_add(19, fini ? "@fini_array_start" : "@init_array_start");
+            adrp_add(20, fini ? "@fini_array_end" : "@init_array_end");
+            if (!fini) {
+                // loop: cmp x19,x20; b.hs done; ldr x11,[x19];
+                // cbz x11,next; cmp x11,#1; b.eq next; blr x11;
+                // next: add x19,x19,#8; b loop
+                w32(0xEB14027F);  // cmp x19,x20
+                w32(0x54000102);  // b.hs done (+8)
+                w32(0xF940026B);  // ldr x11,[x19]
+                w32(0xB400008B);  // cbz x11,next (+4)
+                w32(0xF100057F);  // cmp x11,#1
+                w32(0x54000040);  // b.eq next (+3)
+                w32(0xD63F0160);  // blr x11
+                w32(0x91002273);  // next: add x19,x19,#8
+                w32(0x17FFFFF8);  // b loop (-8)
+            } else {
+                // loop: cmp x19,x20; b.hs done; sub x20,x20,#8;
+                // ldr x11,[x20]; cbz x11,loop; cmp x11,#1;
+                // b.eq loop; blr x11; b loop
+                w32(0xEB14027F);  // cmp x19,x20
+                w32(0x54000102);  // b.hs done (+8)
+                w32(0xD1002294);  // sub x20,x20,#8
+                w32(0xF940028B);  // ldr x11,[x20]
+                w32(0xB4FFFF8B);  // cbz x11,loop (-4)
+                w32(0xF100057F);  // cmp x11,#1
+                w32(0x54FFFF40);  // b.eq loop (-6)
+                w32(0xD63F0160);  // blr x11
+                w32(0x17FFFFF8);  // b loop (-8)
+                if (has_fini_fn && !rtld_arrays) bl("_fini");
+            }
+            w32(0xA94153F3);  // ldp x19,x20,[sp,#16]
+            w32(0xA8C27BFD);  // ldp x29,x30,[sp],#32
+            w32(0xD65F03C0);  // ret
             return base;
         };
-        init_off = walker_arm();
-        fini_off = walker_arm();
+        init_off = walker_arm(false);
+        fini_off = walker_arm(true);
+        for (auto& bf : branch_fixes) {
+            int64_t diff = (int64_t)labels[bf.label] - (int64_t)bf.offset;
+            uint32_t insn = 0;
+            for (int i = 0; i < 4; i++)
+                insn |= (uint32_t)start_code[bf.offset + i] << (8 * i);
+            if (bf.kind == 0)
+                insn |= (uint32_t)((diff / 4) & 0x7FFFF) << 5;
+            else
+                insn |= (uint32_t)((diff / 4) & 0x3FFFFFF);
+            for (int i = 0; i < 4; i++)
+                start_code[bf.offset + i] = (uint8_t)(insn >> (8 * i));
+        }
     }
 
     // Dynamic symbol table contents.
@@ -898,6 +1320,7 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     for (auto& n : got_syms) add_dynsym(n);
     for (auto& n : tlsie_syms) add_dynsym(n);
     for (auto& n : abs64_syms) add_dynsym(n);
+    for (auto& n : linker_defined) add_dynsym(n);
     std::map<std::string, int> dynsym_index;
     for (size_t i = 0; i < dynsym_names.size(); i++)
         dynsym_index[dynsym_names[i]] = (int)i;
@@ -915,6 +1338,13 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
 
     // Sizes of synthesized RX pieces.
     uint64_t interp_size = interp.size() + 1;
+    uint64_t note_size = note_bytes.size();
+    // Synthesized RW data: Android structors + sentinel arrays
+    // (64 bytes) or NetBSD environ/__progname/__ps_strings
+    // slots + empty string (32 bytes).
+    uint64_t synth_data_size =
+        platform == LinkPlatform::Android ? 64
+        : platform == LinkPlatform::NetBSD ? 32 : 0;
     uint64_t hash_size = (2 + 251 + dynsym_names.size()) * 4;
     uint64_t dynsym_size = dynsym_names.size() * 24;
     // x86_64 PLT has a PLT0 resolver stub; AArch64 entries are
@@ -932,6 +1362,8 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     size_t text_begin = 0, text_end = placed.size();
     collect(XCU_RODATA);
     size_t rodata_end = placed.size();
+    collect_named(".preinit_array");
+    size_t preinit_end = placed.size();
     collect_named(".init_array");
     size_t init_end = placed.size();
     collect_named(".fini_array");
@@ -946,7 +1378,7 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     size_t bss_end = placed.size();
 
     // Assign addresses. RX segment at BASE; RW on next page after RX.
-    uint64_t phnum = 6;  // PHDR, INTERP, LOAD RX, LOAD RW, DYNAMIC, TLS
+    uint64_t phnum = note_size ? 7 : 6;  // + NOTE when present
     uint64_t cur = BASE + 64 + phnum * 56;
     auto place = [&](uint64_t& cursor, uint64_t size, uint64_t align) {
         cursor = align_up(cursor, align);
@@ -955,6 +1387,7 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
         return at;
     };
     uint64_t interp_addr = place(cur, interp_size, 1);
+    uint64_t note_addr = place(cur, note_size, 4);
     uint64_t hash_addr = place(cur, hash_size, 8);
     uint64_t dynsym_addr = place(cur, dynsym_size, 8);
     uint64_t dynstr_addr = place(cur, dynstr.size(), 1);
@@ -980,10 +1413,17 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     cur = rw_base;
     uint64_t got_size = 8 * (3 + all_got.size());
     uint64_t got_addr = place(cur, got_size, 8);
-    uint64_t dynamic_size = 16 * (needed.size() + 16);
+    uint64_t dynamic_size = 16 * (needed.size() + 24);
     uint64_t dynamic_addr = place(cur, dynamic_size, 8);
+    uint64_t synth_data_addr = place(cur, synth_data_size, 8);
+    uint64_t preinit_array_addr = align_up(cur, 8),
+             preinit_array_end = preinit_array_addr;
+    for (size_t i = rodata_end; i < preinit_end; i++) {
+        placed[i].addr = place(cur, placed[i].size, placed[i].align);
+        preinit_array_end = placed[i].addr + placed[i].size;
+    }
     uint64_t init_array_addr = align_up(cur, 8), init_array_end = init_array_addr;
-    for (size_t i = rodata_end; i < init_end; i++) {
+    for (size_t i = preinit_end; i < init_end; i++) {
         placed[i].addr = place(cur, placed[i].size, placed[i].align);
         init_array_end = placed[i].addr + placed[i].size;
     }
@@ -1029,8 +1469,11 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
         int p = sec_placed[oi][si];
         return p >= 0 ? placed[p].addr : 0;
     };
+    std::map<std::string, uint64_t> linker_defined_addr;
     std::function<bool(const std::string&, uint64_t&)> symbol_addr =
         [&](const std::string& name, uint64_t& out) -> bool {
+        auto lit = linker_defined_addr.find(name);
+        if (lit != linker_defined_addr.end()) { out = lit->second; return true; }
         auto sit = synth_addr.find(name);
         if (sit != synth_addr.end()) { out = sit->second; return true; }
         auto it = globals.find(name);
@@ -1043,6 +1486,40 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     };
     uint64_t entry_addr = 0;
     symbol_addr(opts.entry, entry_addr);
+    {
+        auto defined_or = [&](const std::string& name, uint64_t fallback) {
+            auto it = globals.find(name);
+            if (it != globals.end() && !it->second.is_copy) {
+                uint64_t a = 0;
+                // Resolve without the linker-defined map (not yet
+                // filled for this name) via section placement.
+                auto& g = it->second;
+                if (g.common) return g.addr;
+                if (g.obj >= 0) {
+                    auto& sym = objects[g.obj].symbols[g.sym];
+                    return section_addr(g.obj, sym.section) + sym.value;
+                }
+                (void)a;
+            }
+            return fallback;
+        };
+        linker_defined_addr["_DYNAMIC"] = dynamic_addr;
+        linker_defined_addr["__executable_start"] = BASE;
+        linker_defined_addr["__preinit_array_start"] = preinit_array_addr;
+        linker_defined_addr["__preinit_array_end"] = preinit_array_end;
+        linker_defined_addr["__init_array_start"] = init_array_addr;
+        linker_defined_addr["__init_array_end"] = init_array_end;
+        linker_defined_addr["__fini_array_start"] = fini_array_addr;
+        linker_defined_addr["__fini_array_end"] = fini_array_end;
+        if (platform == LinkPlatform::NetBSD) {
+            linker_defined_addr["environ"] =
+                defined_or("environ", synth_data_addr);
+            linker_defined_addr["__progname"] =
+                defined_or("__progname", synth_data_addr + 8);
+            linker_defined_addr["__ps_strings"] =
+                defined_or("__ps_strings", synth_data_addr + 16);
+        }
+    }
 
     // ── Build output image ───────────────────────────────────
     uint64_t file_size = (rw_base - BASE) + rw_filesz;
@@ -1123,32 +1600,63 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     auto plt_entry = [&](const std::string& name) -> uint64_t {
         return plt_addr + 16 * ((aarch64 ? 0 : 1) + plt_index[name]);
     };
-    if (!aarch64) {
-        rel32(start_addr + 18, start_addr + fini_off);
-        rel32(start_addr + 25, start_addr + init_off);
-        rel32(start_addr + 32, entry_addr);
-        rel32(start_addr + 37, plt_entry("__libc_start_main"));
-        rel32(start_addr + init_off + 4, init_array_addr);
-        rel32(start_addr + init_off + 11, init_array_end);
-        rel32(start_addr + fini_off + 4, fini_array_addr);
-        rel32(start_addr + fini_off + 11, fini_array_end);
-    } else {
-        std::string e;
-        auto chk = [&](const std::string& err) {
-            if (e.empty()) e = err;
+    {
+        auto target_addr = [&](const std::string& t) -> uint64_t {
+            if (t == "@main") return entry_addr;
+            if (t == "@init_walker") return start_addr + init_off;
+            if (t == "@fini_walker") return start_addr + fini_off;
+            if (t == "@structors") return synth_data_addr;
+            if (t == "@empty") return synth_data_addr + 24;
+            if (t == "@environ") return linker_defined_addr["environ"];
+            if (t == "@__progname") return linker_defined_addr["__progname"];
+            if (t == "@__ps_strings")
+                return linker_defined_addr["__ps_strings"];
+            if (t == "@preinit_array_start") return preinit_array_addr;
+            if (t == "@preinit_array_end") return preinit_array_end;
+            if (t == "@init_array_start") return init_array_addr;
+            if (t == "@init_array_end") return init_array_end;
+            if (t == "@fini_array_start") return fini_array_addr;
+            if (t == "@fini_array_end") return fini_array_end;
+            if (t == "_init" || t == "_fini") {
+                uint64_t a = 0; symbol_addr(t, a); return a;
+            }
+            return plt_entry(t);
         };
-        chk(patch_adrp_add(start_addr + 20, start_addr + init_off));
-        chk(patch_adrp_add(start_addr + 28, start_addr + fini_off));
-        chk(patch_adrp_add(start_addr + 40, entry_addr));
-        chk(patch_call26(start_addr + 48,
-                         plt_entry("__libc_start_main")));
-        chk(patch_adrp_add(start_addr + init_off + 8, init_array_addr));
-        chk(patch_adrp_add(start_addr + init_off + 16, init_array_end));
-        chk(patch_adrp_add(start_addr + fini_off + 8, fini_array_addr));
-        chk(patch_adrp_add(start_addr + fini_off + 16, fini_array_end));
+        std::string e;
+        for (auto& fx : start_fixups) {
+            uint64_t at_addr = start_addr + fx.offset;
+            uint64_t target = target_addr(fx.target);
+            if (fx.kind == 0) rel32(at_addr, target);
+            else if (fx.kind == 1) {
+                std::string err = patch_adrp_add(at_addr, target);
+                if (e.empty()) e = err;
+            } else {
+                std::string err = patch_call26(at_addr, target);
+                if (e.empty()) e = err;
+            }
+        }
         if (!e.empty())
             return fail("lysogen link: _start fixup failed: " + e);
     }
+    // Synthesized RW data contents.
+    if (platform == LinkPlatform::Android) {
+        // structors {preinit, init, fini}: dynamic __libc_init
+        // only consumes fini_array; preinit/init point at an
+        // empty sentinel array (the dynamic linker has already
+        // run DT_INIT_ARRAY). fini is {-1, fini_walker, 0}:
+        // Bionic's call_array skips the -1 head and stops at 0.
+        uint64_t empty_arr = synth_data_addr + 24;
+        uint64_t fini_arr = synth_data_addr + 40;
+        put_u64(synth_data_addr, empty_arr);
+        put_u64(synth_data_addr + 8, empty_arr);
+        put_u64(synth_data_addr + 16, fini_arr);
+        put_u64(empty_arr, (uint64_t)-1);
+        put_u64(empty_arr + 8, 0);
+        put_u64(fini_arr, (uint64_t)-1);
+        put_u64(fini_arr + 8, start_addr + fini_off);
+        put_u64(fini_arr + 16, 0);
+    }
+    if (note_size) put_bytes(note_addr, note_bytes.data(), note_size);
 
     if (!aarch64) {
         // PLT: PLT0 push GOT[1]; jmp GOT[2]; entries jmp *GOT[i].
@@ -1225,9 +1733,16 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
         bool is_tlsie = std::find(tlsie_syms.begin(), tlsie_syms.end(),
                                   name) != tlsie_syms.end();
         bool defined_tls = is_tlsie && defined_tlsie.count(name);
-        img[at(o) + 4] = 0x10 | (is_tlsie ? 6 : is_copy ? 1 : 2);
+        bool is_linker_defined = linker_defined_addr.count(name) != 0;
+        img[at(o) + 4] = 0x10 | (is_tlsie ? 6
+                                 : (is_copy || is_linker_defined) ? 1 : 2);
         img[at(o) + 5] = 0;
-        if (is_copy) {
+        if (is_linker_defined) {
+            put_u16(o + 6, 1);
+            put_u64(o + 8, linker_defined_addr[name]);
+            put_u64(o + 16, name == "environ" || name == "__progname" ||
+                                    name == "__ps_strings" ? 8 : 0);
+        } else if (is_copy) {
             put_u16(o + 6, 1);  // defined (section index nominal)
             put_u64(o + 8, globals[name].addr);
             put_u64(o + 16, globals[name].copy_size);
@@ -1284,7 +1799,7 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
                 if (r.type != XCU_R_ABS64) continue;
                 auto& s = ob.symbols[r.symbol];
                 if (s.section >= 0 || s.common || globals.count(s.name) ||
-                    s.name.empty())
+                    linker_defined.count(s.name) || s.name.empty())
                     continue;
                 int p = sec_placed[oi][r.section];
                 if (p < 0) continue;
@@ -1314,6 +1829,30 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
         dyn(23, rela_addr);                                  // JMPREL
         dyn(24, 0);                                          // BIND_NOW
         dyn(30, 0x8);                                        // FLAGS BIND_NOW
+        dyn(21, 0);                                          // DEBUG (rtld fills)
+        if (preinit_array_end > preinit_array_addr) {
+            dyn(32, preinit_array_addr);                     // PREINIT_ARRAY
+            dyn(33, preinit_array_end - preinit_array_addr);
+        }
+        if (rtld_arrays) {
+            // rtld/ld.so runs the executable's arrays (FreeBSD:
+            // gated by the NOINIT note; Android: init only, fini
+            // is registered by __libc_init via structors).
+            if (has_init_fn) {
+                uint64_t a = 0; symbol_addr("_init", a); dyn(12, a);  // INIT
+            }
+            if (init_array_end > init_array_addr) {
+                dyn(25, init_array_addr);                    // INIT_ARRAY
+                dyn(27, init_array_end - init_array_addr);
+            }
+            if (fini_array_end > fini_array_addr) {
+                dyn(26, fini_array_addr);                    // FINI_ARRAY
+                dyn(28, fini_array_end - fini_array_addr);
+            }
+            if (has_fini_fn) {
+                uint64_t a = 0; symbol_addr("_fini", a); dyn(13, a);  // FINI
+            }
+        }
         dyn(0, 0);
     }
 
@@ -1494,7 +2033,7 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     }
 
     // ── ELF header + program headers ─────────────────────────
-    uint8_t ident[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t ident[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, osabi, 0, 0, 0, 0, 0, 0, 0, 0};
     put_bytes(BASE, ident, 16);
     put_u16(BASE + 16, 2);       // ET_EXEC
     put_u16(BASE + 18, aarch64 ? 183 : 62);  // EM_AARCH64 / EM_X86_64
@@ -1518,12 +2057,15 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
         put_u64(o + 32, filesz); put_u64(o + 40, memsz);
         put_u64(o + 48, align);
     };
-    phdr(0, 6, 4, 64, BASE + 64, phnum * 56, phnum * 56, 8);          // PHDR
-    phdr(1, 3, 4, interp_addr - BASE, interp_addr, interp_size, interp_size, 1);  // INTERP
-    phdr(2, 1, 5, 0, BASE, rx_end - BASE, rx_end - BASE, 0x1000);      // LOAD RX
-    phdr(3, 1, 6, rw_base - BASE, rw_base, rw_filesz, rw_memsz, 0x1000);  // LOAD RW
-    phdr(4, 2, 6, dynamic_addr - BASE, dynamic_addr, dynamic_size, dynamic_size, 8);  // DYNAMIC
-    phdr(5, 7, 4, tls_addr - BASE, tls_addr, tls_filesz, tls_memsz, tls_align);  // TLS
+    int phi = 0;
+    phdr(phi++, 6, 4, 64, BASE + 64, phnum * 56, phnum * 56, 8);      // PHDR
+    phdr(phi++, 3, 4, interp_addr - BASE, interp_addr, interp_size, interp_size, 1);  // INTERP
+    if (note_size)
+        phdr(phi++, 4, 4, note_addr - BASE, note_addr, note_size, note_size, 4);  // NOTE
+    phdr(phi++, 1, 5, 0, BASE, rx_end - BASE, rx_end - BASE, 0x1000);  // LOAD RX
+    phdr(phi++, 1, 6, rw_base - BASE, rw_base, rw_filesz, rw_memsz, 0x1000);  // LOAD RW
+    phdr(phi++, 2, 6, dynamic_addr - BASE, dynamic_addr, dynamic_size, dynamic_size, 8);  // DYNAMIC
+    phdr(phi++, 7, 4, tls_addr - BASE, tls_addr, tls_filesz, tls_memsz, tls_align);  // TLS
 
     std::ofstream f(opts.output_path, std::ios::binary);
     if (!f) return fail("lysogen link: cannot write " + opts.output_path);
@@ -1534,7 +2076,8 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     std::string chmod_cmd = "chmod +x \"" + opts.output_path + "\"";
     (void)std::system(chmod_cmd.c_str());
     if (opts.verbose)
-        std::cerr << "[lysogen] linked " << objects.size() << " objects, "
+        std::cerr << "[lysogen] linked " << objects.size() << " objects ("
+                  << link_platform_name(platform) << "), "
                   << plt_syms.size() << " PLT symbols, " << copy_syms.size()
                   << " copy relocs -> " << opts.output_path << "\n";
     result.success = true;

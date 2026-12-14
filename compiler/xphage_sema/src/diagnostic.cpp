@@ -397,7 +397,28 @@ const Explanation kExplanations[] = {
      "borrowed value as `own` and binding it to an `own` name.\n\n"
      "Pass `ref` if the callee only reads the value, or bind a\n"
      "copy first (`shadow copy = v`) and move the copy — a copy\n"
-     "is owned by this pulse, so giving it away is fine."},
+     "is owned by this pulse, so giving it away is fine. A local\n"
+     "`ref`/`mut_ref` binding is borrowed storage too, even when\n"
+     "it borrows a local: it cannot be moved into `own` either."},
+    {"XP3007", "stored borrow: `ref`/`mut_ref` cannot be stored",
+     "`ref` and `mut_ref` are boundary qualifiers: they say how a\n"
+     "value is borrowed across a pulse boundary (a parameter, a\n"
+     "return type) or aliased by a local binding. They are not a\n"
+     "storable type, so a forge field, enum payload, global/flux/\n"
+     "const, container element or tuple element cannot hold one:\n\n"
+     "    forge Holder { items: ref Vec<int> }   // XP3007\n"
+     "    shadow xs: Vec<ref int> = spawn Vec<ref int> {}  // XP3007\n\n"
+     "A stored borrow has no owner and no lifetime the compiler\n"
+     "can check, and the backends disagreed about it (raw C++\n"
+     "reference errors on some, a silently stored pointer on\n"
+     "others). Store the owned value instead -- `Vec<int>` copies\n"
+     "under XPhage value semantics, and `own Vec<int>` spells the\n"
+     "owned storage explicitly -- or keep the borrow at the\n"
+     "boundary where it belongs: pass `ref Vec<int>` as a\n"
+     "parameter, return `ref Vec<int>`, or bind it locally with\n"
+     "`shadow r: ref Vec<int> = xs`. A closure type may still\n"
+     "take and return borrows (`pulse(ref Vec<int>) -> int`)\n"
+     "wherever the closure itself is stored."},
 };
 
 } // namespace
