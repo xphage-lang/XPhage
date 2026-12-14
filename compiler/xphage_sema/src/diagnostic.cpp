@@ -320,6 +320,16 @@ const Explanation kExplanations[] = {
      "A str/Vec/Map/Set/enum/closure field, or a container or\n"
      "tuple parameter/return, has no such layout. Pass a handle,\n"
      "an index, or an encoded str across instead."},
+    {"XP2100", "declarative .xui lowering error",
+     "A declarative .xui screen (fusion Name { ... }) is lowered\n"
+     "by the compiler to Fusion builder-API calls. XP2100 covers\n"
+     "the whole lowering: unknown components or weave modifiers,\n"
+     "vision-book vocabulary the engine cannot lower yet (strand,\n"
+     "Canvas, Layer, .elevation, Toggle/Slider flux bindings,\n"
+     "Image file paths), absorb bodies outside the flux-assignment\n"
+     "subset, and a .xui build with no Fusion engine modules. The\n"
+     "message names the exact construct and the supported spelling;\n"
+     "nothing is silently dropped or approximated."},
     {"XP3001", "use of moved value",
      "Passing a value to an `own` parameter moves ownership to the\n"
      "callee; the caller no longer owns it:\n\n"
