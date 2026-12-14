@@ -42,10 +42,27 @@ for abi in $ABIS; do
     BUILD_DIR="build/android-$abi"
     echo "== $triple (API $API, NDK clang)"
     # Bionic has pthread in libc: -lpthread does not exist.
+    # -static-libstdc++ is load-bearing: NDK clang++ otherwise
+    # links libc++_shared.so dynamically, which is neither an
+    # Android system library nor in the archive, so the binary
+    # cannot start on a device/Termux at all (v0.2.1 bug:
+    # install.sh "installed binary does not run"). Static
+    # libc++ leaves only bionic system libs in DT_NEEDED.
     make LLVM=0 BUILD="$BUILD_DIR" \
         CXX="$CLANG_DIR/$target-clang++" \
         CC="$CLANG_DIR/$target-clang" \
-        LDLIBS="-lm -ldl" -j"$(nproc 2>/dev/null || echo 4)"
+        LDLIBS="-static-libstdc++ -lm -ldl" -j"$(nproc 2>/dev/null || echo 4)"
+    # Guard the exact failure above: every DT_NEEDED entry must
+    # be an Android system library. Anything else (notably
+    # libc++_shared.so) means the archive cannot run on device.
+    for lib in $("$CLANG_DIR/llvm-readelf" -d "$BUILD_DIR/xphage" \
+            | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p'); do
+        case "$lib" in
+            libc.so|libm.so|libdl.so) ;;
+            *) echo "error: $BUILD_DIR/xphage needs non-system library $lib (will not run on Android/Termux)" >&2; exit 1 ;;
+        esac
+    done
+    echo "DT_NEEDED OK (Android system libraries only)"
     "$CLANG_DIR/$target-clang" -O2 -Ixprt -c xprt/xprt.c -o "$BUILD_DIR/xprt_lib.o"
     "$CLANG_DIR/llvm-ar" rcs "$BUILD_DIR/libxprt.a" "$BUILD_DIR/xprt_lib.o"
     file "$BUILD_DIR/xphage" || true
