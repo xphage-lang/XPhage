@@ -1,0 +1,6 @@
+strand fade_in { tween(alpha: 0.0 -> 1.0, duration: 300) }
+fusion Bad {
+    Orbit {
+        Vision("x")
+    }
+}
