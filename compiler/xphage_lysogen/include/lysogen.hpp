@@ -14,12 +14,13 @@
 // TLS (TPOFF32) is supported for the executable's own block.
 //
 // Scope today, stated plainly: the linker targets Linux
-// x86_64 executables (ET_EXEC, glibc dynamic linking).
-// AArch64 XCU objects are emitted by the backend; linking
-// them still needs a cross toolchain until the AArch64
-// linker target lands. ELF objects are inputs, never the
+// x86_64 and AArch64 executables (ET_EXEC, glibc dynamic
+// linking; the architecture is taken from the input objects,
+// which must all agree). ELF objects are inputs, never the
 // backend's own output format any more (except --emit=obj
-// compatibility, which still writes ELF).
+// compatibility, which still writes ELF). Other operating
+// systems and Android (bionic) are not linker targets: those
+// builds keep using the system/cross linker driver.
 // ============================================================
 #include <cstdint>
 #include <string>
@@ -48,6 +49,23 @@ enum XcuRelocType : uint32_t {
     XCU_R_ADD_LO12 = 9,      // AArch64 ADD imm12
     XCU_R_LDST64_LO12 = 10,  // AArch64 LDR/STR imm12 (8-byte)
     XCU_R_GOTPCREL = 11,     // GOT entry address, PC-relative
+    XCU_R_GOT_PAGE = 12,     // AArch64 ADRP to GOT slot page
+    XCU_R_GOT_LO12 = 13,     // AArch64 LDR x,[x,lo12] GOT slot
+    XCU_R_PREL32 = 14,       // S + A - P (32-bit, .eh_frame)
+    XCU_R_LDST32_LO12 = 15,  // AArch64 LDR/STR imm12 (4-byte)
+    XCU_R_LDST16_LO12 = 16,  // AArch64 LDR/STR imm12 (2-byte)
+    XCU_R_LDST8_LO12 = 17,   // AArch64 LDR/STR imm12 (1-byte)
+    XCU_R_TPREL_HI12 = 18,   // AArch64 TLSLE ADD imm12 hi (<<12)
+    XCU_R_TPREL_LO12 = 19,   // AArch64 TLSLE ADD imm12 lo
+    XCU_R_TLSIE_GOT_PAGE = 20,   // AArch64 ADRP to TLSIE GOT slot
+    XCU_R_TLSIE_GOT_LO12 = 21,   // AArch64 LDR GOTTPREL slot
+    XCU_R_TPREL_LDST64_LO12 = 22,  // AArch64 TLSLE LDST lo12 /8
+    XCU_R_TPREL_LDST32_LO12 = 23,  // AArch64 TLSLE LDST lo12 /4
+    XCU_R_TPREL_LDST16_LO12 = 24,  // AArch64 TLSLE LDST lo12 /2
+    XCU_R_TPREL_LDST8_LO12 = 25,   // AArch64 TLSLE LDST lo12 /1
+    XCU_R_TLSIE_GOTPCREL = 26,     // x86_64 GOTTPOFF (TLSIE slot)
+    XCU_R_JUMP26 = 27,       // AArch64 B (tail call)
+    XCU_R_LDST128_LO12 = 28, // AArch64 LDR/STR imm12 (16-byte)
 };
 
 struct LinkSection {
@@ -105,11 +123,18 @@ struct LinkOptions {
     std::string output_path;
     std::string entry = "main";       // program entry symbol
     std::vector<std::string> needed;  // DT_NEEDED sonames
-    std::string interp = "/lib64/ld-linux-x86-64.so.2";
+    // PT_INTERP; empty = the glibc loader for the input
+    // architecture (/lib64/ld-linux-x86-64.so.2 or
+    // /lib/ld-linux-aarch64.so.1).
+    std::string interp;
     // Directories searched for shared libraries to size copy
-    // relocations (undefined data symbols).
+    // relocations (undefined data symbols). Both architectures'
+    // standard dirs are listed; when cross-linking, add the
+    // target sysroot with -L so copy sizes come from the target
+    // libc, not the host's.
     std::vector<std::string> lib_dirs = {
         "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu",
+        "/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
         "/lib64", "/usr/lib64"};
     bool verbose = false;
 };
@@ -120,9 +145,11 @@ struct LinkResult {
 };
 
 // Link XCU/ELF objects and ar archives (.a) into an ELF64
-// x86_64 executable. Archive members are pulled only when they
-// define a currently-undefined symbol (classic linker rule),
-// rescanned until fixpoint.
+// Linux executable for the inputs' architecture (x86_64 or
+// AArch64; mixed-architecture inputs are a hard error).
+// Archive members are pulled only when they define a
+// currently-undefined symbol (classic linker rule), rescanned
+// until fixpoint.
 LinkResult link_executable(const std::vector<std::string>& inputs,
                            const LinkOptions& opts);
 
