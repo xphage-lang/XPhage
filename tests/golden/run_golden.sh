@@ -337,6 +337,10 @@ check_eq "declarations inside a loop body reuse one stack slot (1M iterations)" 
 499999500000"
 check_eq "XPhage-source Vec algorithms (index loop, str ==)" "$(run "$DIR/stdlib/vec_algorithm_in_xphage.xp")" "total=12
 count=2"
+check_eq "~link in non-entry module (helper links math, entry does not)" "$(run "$DIR/stdlib/multi_link/helper.xp" "$DIR/stdlib/multi_link/main.xp")" "5"
+check_eq "~link in non-entry module, entry listed first" "$(run "$DIR/stdlib/multi_link/main.xp" "$DIR/stdlib/multi_link/helper.xp")" "5"
+check_eq "~link in .xh logic layer, .xp0 entry does not link" "$(run "$DIR/stdlib/multi_link/lib.xh" "$DIR/stdlib/multi_link/app.xp0")" "NAHID"
+check_eq "XP2071 stdlib typo in non-entry module" "$(err_code "$DIR/stdlib/multi_link/typo.xp" "$DIR/stdlib/multi_link/main.xp")" "XP2071"
 
 section "nexus: contracts, implicit self, default methods, Self, multiple bounds"
 # Language book Chapter 8. A nexus is a compile-time contract: it is checked by
@@ -433,6 +437,20 @@ check_eq "sized struct fields/params/returns, typed range loops, u64 hash, compo
 191
 78
 78"
+check_eq "bitwise/shift precedence: a & 1 == 0 is (a & 1) == 0, & > ^ > |, shift looser than +" "$(run "$DIR/numeric/bitwise_precedence.xp")" "even
+b-odd
+true
+true
+4
+4
+10
+7
+4
+3
+2
+true
+4
+254"
 check_eq "Vec<u8> and Vec<f32> element types" "$(run "$DIR/numeric/collections_f32.xp")" "432
 255
 3.75"
