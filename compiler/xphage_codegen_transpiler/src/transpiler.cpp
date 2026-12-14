@@ -1145,6 +1145,29 @@ static void* _xp_task_box(std::function<long long()> f) {
             if (fwd.str().size() > 0) types_sec << fwd.str() << "\n";
         }
         {
+            // Extern (FFI) declarations BEFORE type definitions:
+            // realm pulse bodies are emitted with the types and
+            // may call externs (stdlib sqrt/log/... from a
+            // file-scope realm main), so the declarations must
+            // precede them. Signatures name scalar/str types or
+            // forward-declared forges, which a declaration needs
+            // only by name.
+            std::ostringstream extern_fwd;
+            for (auto& n : prog) {
+                if (!n) continue;
+                if (n->kind == NodeKind::ExternDecl) {
+                    extern_fwd << emit_extern(*n) << "\n";
+                } else if (n->kind == NodeKind::Block && is_extern_block(*n)) {
+                    for (auto& c : n->children) {
+                        if (c && c->kind == NodeKind::ExternDecl)
+                            extern_fwd << emit_extern(*c) << "\n";
+                    }
+                }
+            }
+            if (extern_fwd.str().size() > 0)
+                types_sec << extern_fwd.str() << "\n";
+        }
+        {
             // Definitions in DEPENDENCY order, not raw source order.
             // The forward declarations above only remove the ordering
             // constraint for DECLARATIONS naming a type (the case the
@@ -1265,28 +1288,8 @@ static void* _xp_task_box(std::function<long long()> f) {
             hdr << uses_sec.str() << "\n";
         }
 
-        // ── extern "ABI" FFI declarations (C/Rust/native libs) ────
-        // Emitted early so every function below can call them.
-        // A single `extern "C" pulse f(...)` produces an ExternDecl
-        // node directly; `extern "C" { pulse a... pulse b... }`
-        // wraps multiple ExternDecl children in a Block — detect
-        // and unwrap that form here too.
-        std::ostringstream extern_sec;
-        for (auto& n : prog) {
-            if (!n) continue;
-            if (n->kind == NodeKind::ExternDecl) {
-                extern_sec << emit_extern(*n) << "\n";
-            } else if (n->kind == NodeKind::Block && is_extern_block(*n)) {
-                for (auto& c : n->children) {
-                    if (c && c->kind == NodeKind::ExternDecl)
-                        extern_sec << emit_extern(*c) << "\n";
-                }
-            }
-        }
-        if (extern_sec.str().size() > 0) {
-            hdr << "// ── External (FFI) declarations ───────────────\n";
-            hdr << extern_sec.str() << "\n";
-        }
+        // Extern (FFI) declarations were emitted with the types
+        // above (before realm pulse bodies that may call them).
 
         // ── Forward declarations AFTER types ──────────────────
         // Pulses WITH a body get a forward decl here too (the
@@ -2023,7 +2026,10 @@ private:
     std::string emit_pulse_signature(const ASTNode& n) {
         std::ostringstream s;
         bool is_async = (n.kind == NodeKind::AsyncPulseDecl);
-        bool is_main  = (n.value.empty() || n.value == "main");
+        // Only a TOP-LEVEL main is the C entry point; a realm
+        // main (AeonCoreX::Capsid::main) is an ordinary pulse.
+        bool is_main  = realm_stack_.empty() &&
+                        (n.value.empty() || n.value == "main");
         std::string ret;
         bool ret_is_auto = (n.extra2 == "auto");
         if (is_main) {
@@ -2125,7 +2131,8 @@ private:
     std::string emit_pulse(const ASTNode& n) {
         std::ostringstream s;
         bool is_async = (n.kind == NodeKind::AsyncPulseDecl);
-        bool is_main  = (n.value.empty() || n.value == "main");
+        bool is_main  = realm_stack_.empty() &&
+                        (n.value.empty() || n.value == "main");
         s << emit_pulse_signature(n) << " ";
         // Register each typed parameter so method-dispatch inside the
         // body can recognise a Vec/Map/Set receiver (`v.push(x)` ->
