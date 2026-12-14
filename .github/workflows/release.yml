@@ -84,7 +84,7 @@ jobs:
           echo "--- release notes ---"
           cat CHANGELOG_NOTES.md
       - name: Upload release notes
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-notes
           path: CHANGELOG_NOTES.md
@@ -438,7 +438,7 @@ jobs:
           Get-ChildItem dist
 
       - name: Upload asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xphage-${{ env.VERSION }}-${{ matrix.triple }}
           path: dist/xphage-*
@@ -478,7 +478,7 @@ jobs:
               --out dist
             ls -lh dist
       - name: Upload asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xphage-${{ needs.preflight.outputs.version }}-x86_64-unknown-freebsd
           path: dist/xphage-*
@@ -510,7 +510,7 @@ jobs:
               --out dist
             ls -lh dist
       - name: Upload asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xphage-${{ needs.preflight.outputs.version }}-x86_64-unknown-openbsd
           path: dist/xphage-*
@@ -542,7 +542,7 @@ jobs:
               --out dist
             ls -lh dist
       - name: Upload asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xphage-${{ needs.preflight.outputs.version }}-x86_64-unknown-netbsd
           path: dist/xphage-*
@@ -578,7 +578,7 @@ jobs:
               --out dist
             ls -lh dist
       - name: Upload asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xphage-${{ needs.preflight.outputs.version }}-x86_64-unknown-dragonfly
           path: dist/xphage-*
@@ -616,7 +616,7 @@ jobs:
               --out dist
             ls -lh dist
       - name: Upload asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xphage-${{ needs.preflight.outputs.version }}-aarch64-unknown-freebsd
           path: dist/xphage-*
@@ -648,7 +648,7 @@ jobs:
               --out dist
             ls -lh dist
       - name: Upload asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xphage-${{ needs.preflight.outputs.version }}-aarch64-unknown-openbsd
           path: dist/xphage-*
@@ -680,7 +680,7 @@ jobs:
               --out dist
             ls -lh dist
       - name: Upload asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xphage-${{ needs.preflight.outputs.version }}-aarch64-unknown-netbsd
           path: dist/xphage-*
@@ -712,7 +712,7 @@ jobs:
           sh scripts/build_android.sh aarch64 x86_64
           ls -lh dist/
       - name: Upload assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xphage-${{ needs.preflight.outputs.version }}-android
           path: dist/xphage-*
@@ -754,7 +754,7 @@ jobs:
             --out dist
           ls -lh dist
       - name: Upload asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xphage-${{ needs.preflight.outputs.version }}-wasm32-wasi
           path: dist/xphage-*
