@@ -1,0 +1,15 @@
+// File-scope realm declaration (package style): the whole file
+// belongs to AeonCoreX::Capsid, ~link still resolves, and the
+// realm main is the entry point.
+realm AeonCoreX::Capsid
+
+~link "math"
+
+forge Editor { title: str = "Capsid" tabs: int = 0 }
+pulse greet() -> str { return "hello from AeonCoreX::Capsid" }
+pulse main() -> int {
+    shadow e = spawn Editor { }
+    e.tabs = 3
+    beam f"{greet()} title={e.title} tabs={e.tabs} sqrt={sqrt(81.0)}"
+    return 0
+}
