@@ -1091,6 +1091,55 @@ check_eq "XP3006 own from field of ref parameter" "$(err_code "$DIR/memory/err_o
 check_eq "XP3006 returning borrowed value as own" "$(err_code "$DIR/memory/err_own_return.xp")" "XP3006"
 check_eq "XP3005 returning ref to local field" "$(err_code "$DIR/memory/err_return_local_field.xp")" "XP3005"
 
+
+section "Declarative .xui lowering + flux observer (compiler-native, stub engine)"
+XUI_EXP="root=0 count=0 wifi=1
+count=1 wifi=2
+after events:
+  [0] orbit
+  [1] orbit_h
+  [2] Fusion Home
+  [3] spacer_w
+  [4] WiFi 2
+  [5] orbit
+  [6] signal
+  [7] orbit
+  [8] Settings
+  [9] spacer
+  [10] Your name
+  [11] Wi-Fi
+  [12] signal
+  [13] slider
+  [14] orbit_h
+  [15] image7
+  [16] spacer
+  [17] Count: 1
+  [18] orbit
+  [19] orbit_h
+  [20] signal
+  [21] Users: 1,234
+  [22] signal
+  [23] Rating: 4.9
+  [24] orbit_h
+  [25] -
+  [26] spacer_w
+  [27] +
+  log set_text Count: 1
+  log set_text Count: 2
+  log set_text Count: 1
+  log set_text WiFi 2"
+# The set_text log is the observer proof: count mutations re-render
+# only the Count Vision, wifi only the WiFi Vision, and the title
+# Vision (depends on title alone) is never re-rendered. There is
+# no update pulse in the lowered program to call.
+check_eq ".xui screen + stub engine + driver (flux observer, dependency-selective)" "$(run "$DIR/xui/screen.xui" "$DIR/xui/engine_stub.xp" "$DIR/xui/driver.xp0")" "$XUI_EXP"
+check_eq "XP2100 unknown .xui component" "$(err_code "$DIR/xui/err_unknown.xui" "$DIR/xui/engine_stub.xp")" "XP2100"
+check_eq "XP2100 strand not lowered yet" "$(err_code "$DIR/xui/err_strand.xui" "$DIR/xui/engine_stub.xp")" "XP2100"
+check_eq "XP2100 Toggle flux binding not lowered yet" "$(err_code "$DIR/xui/err_flux_binding.xui" "$DIR/xui/engine_stub.xp")" "XP2100"
+check_eq "negative literal globals (shadow/atom/flux) agree" "$(run "$DIR/xui/neg_global.xp")" "-1 -42 -7
+5"
+check_eq "XP2100 .xui without Fusion engine modules" "$(err_code "$DIR/xui/screen.xui")" "XP2100"
+
 echo "══════════════════════════════════════════════"
 printf "  ${G}PASS${X}: %-3d   ${R}FAIL${X}: %-3d   Total: %d\n" "$PASS" "$FAIL" "$((PASS+FAIL))"
 
