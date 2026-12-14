@@ -25,7 +25,8 @@ LLVMResult compile_ir(const xphage::ir::IRModule&, const std::string& o, const L
 }
 bool link_binary(const std::vector<std::string>&, const std::string&,
                  const std::string&, bool,
-                 const std::vector<std::string>&) { return false; }
+                 const std::vector<std::string>&,
+                 const std::string&) { return false; }
 } // namespace
 
 void XPhageLLVMCompiler::compile_tokens(const std::vector<Token>&, std::string) {
@@ -1268,8 +1269,23 @@ public:
     // XPhage name, so call sites resolve unchanged; an
     // `extern "C"` pulse named abs keeps the real symbol
     // (gen_extern does not come through here).
-    static std::string pulse_symbol_name(const std::string& name) {
-        return name == "abs" ? "xp_abs" : name;
+    std::string pulse_symbol_name(const std::string& name) {
+        if (name == "abs") return "xp_abs";
+        // WASI: wasi-libc's crt1 entry (_start -> __main_void)
+        // calls __main_argc_argv(argc, argv), which is what clang
+        // renames a C main(int, char**) to for wasm32-wasi. A
+        // plain @main(i32, ptr) does not bind there — wasm-ld
+        // leaves an undefined-weak stub that traps at startup —
+        // so the entry pulse carries the wasi-libc name on
+        // wasm*-wasi targets. Calls to main from XPhage code
+        // resolve through the registry, not the symbol name.
+        if (name == "main") {
+            std::string triple = target_triple_str();
+            if (triple.find("wasm") != std::string::npos &&
+                triple.find("wasi") != std::string::npos)
+                return "__main_argc_argv";
+        }
+        return name;
     }
 
     // ── xprt function declarations (lazy) ─────────────────────
@@ -1333,13 +1349,13 @@ public:
         B.CreateStore(B.CreateAdd(len, B.getInt64(1)), vec_field(vptr, 8));
         B.CreateBr(done_bb);
         B.SetInsertPoint(slow_bb);
-        B.CreateCall(xprt("xprt_vec_push", B.getVoidTy(),
-                          {opaque_ptr(), opaque_ptr()}),
-                     {vptr, B.CreateIntToPtr(slot_word, opaque_ptr())});
+        B.CreateCall(xprt("xprt_vec_push_word", B.getVoidTy(),
+                          {opaque_ptr(), B.getInt64Ty()}),
+                     {vptr, slot_word});
         B.CreateBr(done_bb);
         B.SetInsertPoint(done_bb);
     }
-    // Raw element word (as ptr, matching xprt_vec_get's return).
+    // Raw element word (matching xprt_vec_get_word's return).
     Value* vec_get_inline(Value* vptr, Value* idx,
                           const char* oob_msg = "Vec.get: index out of range") {
         Function* curf = B.GetInsertBlock()->getParent();
@@ -1360,9 +1376,11 @@ public:
         B.CreateUnreachable();
         B.SetInsertPoint(ok_bb);
         Value* data = B.CreateLoad(opaque_ptr(), vec_field(vptr, 0));
-        Value* word = B.CreateLoad(
+        // Return the raw 8-byte slot word itself (not a pointer):
+        // on wasm32 an inttoptr/ptrtoint round-trip would truncate
+        // int/float element values to 32 bits.
+        return B.CreateLoad(
             B.getInt64Ty(), B.CreateInBoundsGEP(B.getInt64Ty(), data, idx));
-        return B.CreateIntToPtr(word, opaque_ptr());
     }
     Value* vec_len_inline(Value* vptr) {
         Function* curf = B.GetInsertBlock()->getParent();
@@ -2290,8 +2308,10 @@ public:
                             // += order); a literal has no effects.
                             Value* rhs = arhs->kind == NodeKind::StringLit
                                 ? nullptr : gen_expr(*arhs);
-                            Value* cur = vec_get_inline(vptr, idx,
-                                                "Vec.set: index out of range");
+                            Value* cur = B.CreateIntToPtr(
+                                vec_get_inline(vptr, idx,
+                                               "Vec.set: index out of range"),
+                                xpstr_ptr_ty());
                             Value* val = rhs
                                 ? B.CreateCall(
                                       xprt("xprt_str_append_assign",
@@ -2300,9 +2320,9 @@ public:
                                       {cur, rhs})
                                 : append_value(cur, *arhs);
                             B.CreateCall(
-                                xprt("xprt_vec_set", B.getVoidTy(),
-                                     {opaque_ptr(), B.getInt64Ty(), opaque_ptr()}),
-                                {vptr, idx, val});
+                                xprt("xprt_vec_set_word", B.getVoidTy(),
+                                     {opaque_ptr(), B.getInt64Ty(), B.getInt64Ty()}),
+                                {vptr, idx, B.CreatePtrToInt(val, B.getInt64Ty())});
                             return val;
                         }
                     }
@@ -2310,9 +2330,9 @@ public:
                     Value* val = rhs;
                     if (op != "=") {
                         Value* raw = B.CreateCall(
-                            xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                            xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}),
                             {vptr, idx});
-                        Value* cur = load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                        Value* cur = load_element(raw, elem);
                         std::string bop = op.substr(0, op.size() - 1);
                         auto ot = n.attrs.find("opty");
                         Value* tv = ot != n.attrs.end() ? typed_binop(bop, ot->second, cur, rhs) : nullptr;
@@ -2343,15 +2363,14 @@ public:
                         B.CreateCondBr(in_range, del_bb, set_bb);
                         B.SetInsertPoint(del_bb);
                         Value* old_raw = B.CreateCall(
-                            xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                            xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}),
                             {vptr, idx});
-                        destroy_element_slot(B.CreatePtrToInt(old_raw, B.getInt64Ty()), elem);
+                        destroy_element_slot(old_raw, elem);
                         B.CreateBr(set_bb);
                         B.SetInsertPoint(set_bb);
                     }
-                    B.CreateCall(xprt("xprt_vec_set", B.getVoidTy(),
-                                      {opaque_ptr(), B.getInt64Ty(), opaque_ptr()}),
-                                 {vptr, idx, B.CreateIntToPtr(slot, opaque_ptr())});
+                    B.CreateCall(xprt("xprt_vec_set_word", B.getVoidTy(), {opaque_ptr(), B.getInt64Ty(), B.getInt64Ty()}),
+                                 {vptr, idx, slot});
                     return load_element(slot, elem);
                 }
                 std::string name;
@@ -2519,7 +2538,7 @@ public:
                                 throw std::runtime_error("Vec.get takes exactly 1 argument");
                             Value* idx = idx_arg(1);
                             Value* raw = vec_get_inline(vptr, idx);
-                            return load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                            return load_element(raw, elem);
                         }
                         if (method == "set") {
                             if (n.children.size() != 3)
@@ -2540,16 +2559,15 @@ public:
                                 B.CreateCondBr(in_range, del_bb, set_bb);
                                 B.SetInsertPoint(del_bb);
                                 Value* old_raw = B.CreateCall(
-                                    xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                                    xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}),
                                     {vptr, sidx});
-                                destroy_element_slot(B.CreatePtrToInt(old_raw, B.getInt64Ty()), elem);
+                                destroy_element_slot(old_raw, elem);
                                 B.CreateBr(set_bb);
                                 B.SetInsertPoint(set_bb);
                             }
-                            B.CreateCall(xprt("xprt_vec_set", B.getVoidTy(),
-                                              {opaque_ptr(), B.getInt64Ty(), opaque_ptr()}),
+                            B.CreateCall(xprt("xprt_vec_set_word", B.getVoidTy(), {opaque_ptr(), B.getInt64Ty(), B.getInt64Ty()}),
                                          {vptr, sidx,
-                                          B.CreateIntToPtr(slot, opaque_ptr())});
+                                          slot});
                             // Like the C++ backends' assignment
                             // expression, set evaluates to the stored
                             // value.
@@ -2561,9 +2579,9 @@ public:
                                     xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {vptr});
                                 emit_index_loop(len, [&](Value* i) {
                                     Value* raw = B.CreateCall(
-                                        xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                                        xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}),
                                         {vptr, i});
-                                    destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                                    destroy_element_slot(raw, elem);
                                 });
                             }
                             B.CreateCall(xprt("xprt_vec_clear", B.getVoidTy(), {opaque_ptr()}), {vptr});
@@ -2582,9 +2600,9 @@ public:
                                 // through remove_at(len-1) would report
                                 // the wrong operation.
                                 Value* rawp = B.CreateCall(
-                                    xprt("xprt_vec_pop", opaque_ptr(), {opaque_ptr()}), {vptr});
-                                Value* out = load_element(B.CreatePtrToInt(rawp, B.getInt64Ty()), elem);
-                                destroy_element_slot(B.CreatePtrToInt(rawp, B.getInt64Ty()), elem);
+                                    xprt("xprt_vec_pop_word", B.getInt64Ty(), {opaque_ptr()}), {vptr});
+                                Value* out = load_element(rawp, elem);
+                                destroy_element_slot(rawp, elem);
                                 return out;
                             }
                             Value* idx;
@@ -2594,10 +2612,10 @@ public:
                                 idx = idx_arg(1);
                             }
                             Value* raw = B.CreateCall(
-                                xprt("xprt_vec_remove_at", opaque_ptr(),
+                                xprt("xprt_vec_remove_at_word", B.getInt64Ty(),
                                      {opaque_ptr(), B.getInt64Ty()}), {vptr, idx});
-                            Value* out = load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
-                            destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                            Value* out = load_element(raw, elem);
+                            destroy_element_slot(raw, elem);
                             return out;
                         }
                         if (method == "first" || method == "last") {
@@ -2616,9 +2634,9 @@ public:
                             Value* idx = method == "first" ? B.getInt64(0)
                                                            : B.CreateSub(len, B.getInt64(1));
                             Value* raw = B.CreateCall(
-                                xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                                xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}),
                                 {vptr, idx});
-                            return load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                            return load_element(raw, elem);
                         }
                         throw std::runtime_error("Vec has no method '" + method +
                                                  "' in the LLVM backend yet");
@@ -2790,9 +2808,9 @@ public:
                                     xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {keys});
                                 emit_index_loop(klen, [&](Value* i) {
                                     Value* raw = B.CreateCall(
-                                        xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                                        xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}),
                                         {keys, i});
-                                    destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), kt);
+                                    destroy_element_slot(raw, kt);
                                 });
                                 B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {keys});
                             }
@@ -2803,9 +2821,9 @@ public:
                                     xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {vals});
                                 emit_index_loop(len, [&](Value* i) {
                                     Value* raw = B.CreateCall(
-                                        xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                                        xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}),
                                         {vals, i});
-                                    destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), vt);
+                                    destroy_element_slot(raw, vt);
                                 });
                                 B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {vals});
                             }
@@ -2914,9 +2932,9 @@ public:
                                     xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {elems});
                                 emit_index_loop(len, [&](Value* i) {
                                     Value* raw = B.CreateCall(
-                                        xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                                        xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}),
                                         {elems, i});
-                                    destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), se);
+                                    destroy_element_slot(raw, se);
                                 });
                                 B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {elems});
                             }
@@ -3299,7 +3317,7 @@ public:
 
             case NodeKind::IndexExpr: {
                 // `v[i]` is exactly `v.get(i)` for a Vec receiver —
-                // including the bounds contract (xprt_vec_get panics on
+                // including the bounds contract (xprt_vec_get_word panics on
                 // an out-of-range or negative index, identically on
                 // every backend). Any other receiver is a hard error.
                 if (n.children.size() != 2 || !n.children[0] || !n.children[1])
@@ -3314,7 +3332,7 @@ public:
                 if (!idx->getType()->isIntegerTy(64))
                     idx = B.CreateSExtOrTrunc(idx, B.getInt64Ty());
                 Value* raw = vec_get_inline(vptr, idx);
-                return load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                return load_element(raw, elem);
             }
 
             case NodeKind::MemberExpr: {
@@ -4040,7 +4058,7 @@ public:
         if (is_composite_src(bt)) {
             unsigned W = std::max(1u, field_words_of(bt));
             auto* arr_ty = ArrayType::get(B.getInt64Ty(), W);
-            Value* box = B.CreateIntToPtr(slot, opaque_ptr());
+            Value* box = slot;
             return load_field(box, arr_ty, 0, bt);
         }
         return from_slot(slot, bt);
@@ -4167,11 +4185,10 @@ public:
                 Value* len = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {c});
                 emit_index_loop(len, [&](Value* i) {
                     Value* raw = B.CreateCall(
-                        xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {c, i});
-                    Value* ev = deep_clone_value(load_element_raw(B.CreatePtrToInt(raw, B.getInt64Ty()), e), e);
-                    B.CreateCall(xprt("xprt_vec_set", B.getVoidTy(),
-                                      {opaque_ptr(), B.getInt64Ty(), opaque_ptr()}),
-                                 {c, i, B.CreateIntToPtr(store_element_raw(ev, e), opaque_ptr())});
+                        xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {c, i});
+                    Value* ev = deep_clone_value(load_element_raw(raw, e), e);
+                    B.CreateCall(xprt("xprt_vec_set_word", B.getVoidTy(), {opaque_ptr(), B.getInt64Ty(), B.getInt64Ty()}),
+                                 {c, i, store_element_raw(ev, e)});
                 });
             }
             return c;
@@ -4194,8 +4211,8 @@ public:
             const std::string vt = kv.second;
             emit_index_loop(len, [&](Value* i) {
                 Value* kraw = B.CreateCall(
-                    xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {keys, i});
-                Value* ks = B.CreatePtrToInt(kraw, B.getInt64Ty());
+                    xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {keys, i});
+                Value* ks = kraw;
                 Value* vs = B.CreateCall(
                     xprt("xprt_hmap_get", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {v, ks});
                 Value* dk = deep_clone_value(load_element_raw(ks, kt), kt);
@@ -4220,8 +4237,8 @@ public:
             Value* len = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {elems});
             emit_index_loop(len, [&](Value* i) {
                 Value* raw = B.CreateCall(
-                    xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {elems, i});
-                Value* ev = deep_clone_value(load_element_raw(B.CreatePtrToInt(raw, B.getInt64Ty()), se), se);
+                    xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {elems, i});
+                Value* ev = deep_clone_value(load_element_raw(raw, se), se);
                 B.CreateCall(xprt("xprt_hset_add", B.getInt32Ty(), {opaque_ptr(), B.getInt64Ty()}),
                              {ns, store_element_raw(ev, se)});
             });
@@ -4314,7 +4331,7 @@ public:
         destroy_value(load_element_raw(slot, bt), bt);
         if (is_composite_src(bt))
             B.CreateCall(xprt("free", B.getVoidTy(), {opaque_ptr()}),
-                         {B.CreateIntToPtr(slot, opaque_ptr())});
+                         {slot});
     }
     // Find the stored slot in a keys/elements snapshot equal to a
     // lookup slot. Map/Set remove must destroy the STORED key/
@@ -4333,8 +4350,8 @@ public:
         Value* len = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {snap});
         emit_index_loop(len, [&](Value* i) {
             Value* raw = B.CreateCall(
-                xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {snap, i});
-            Value* slot = B.CreatePtrToInt(raw, B.getInt64Ty());
+                xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {snap, i});
+            Value* slot = raw;
             Value* eq;
             if (bt == "str" || bt == "string") {
                 Value* rc = B.CreateCall(
@@ -4346,7 +4363,7 @@ public:
                 Value* rc = B.CreateCall(
                     xprt("xprt_key_cmp", B.getInt32Ty(),
                          {opaque_ptr(), opaque_ptr(), opaque_ptr()}),
-                    {B.CreateIntToPtr(slot, opaque_ptr()),
+                    {slot,
                      B.CreateIntToPtr(lookup_slot, opaque_ptr()),
                      make_cstr(key_descriptor(bt))});
                 eq = B.CreateICmpEQ(rc, B.getInt32(0));
@@ -4439,8 +4456,8 @@ public:
                     Value* len = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {v});
                     emit_index_loop(len, [&](Value* i) {
                         Value* raw = B.CreateCall(
-                            xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {v, i});
-                        destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), e);
+                            xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {v, i});
+                        destroy_element_slot(raw, e);
                     });
                 }
                 B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {v});
@@ -4459,8 +4476,8 @@ public:
                     const std::string kt = kv.first;
                     emit_index_loop(len, [&](Value* i) {
                         Value* raw = B.CreateCall(
-                            xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {keys, i});
-                        destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), kt);
+                            xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {keys, i});
+                        destroy_element_slot(raw, kt);
                     });
                     B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {keys});
                 }
@@ -4470,8 +4487,8 @@ public:
                     const std::string vt = kv.second;
                     emit_index_loop(len, [&](Value* i) {
                         Value* raw = B.CreateCall(
-                            xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {vals, i});
-                        destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), vt);
+                            xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {vals, i});
+                        destroy_element_slot(raw, vt);
                     });
                     B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {vals});
                 }
@@ -4486,8 +4503,8 @@ public:
                     Value* len = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {elems});
                     emit_index_loop(len, [&](Value* i) {
                         Value* raw = B.CreateCall(
-                            xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}), {elems, i});
-                        destroy_element_slot(B.CreatePtrToInt(raw, B.getInt64Ty()), se);
+                            xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {elems, i});
+                        destroy_element_slot(raw, se);
                     });
                     B.CreateCall(xprt("xprt_vec_free", B.getVoidTy(), {opaque_ptr()}), {elems});
                 }
@@ -4604,12 +4621,10 @@ public:
             // Only walk elements when lengths match (else b.get panics).
             Value* n = B.CreateSelect(B.CreateICmpEQ(la, lb), la, B.getInt64(0));
             emit_index_loop(n, [&](Value* i) {
-                Value* ra = B.CreateCall(xprt("xprt_vec_get", opaque_ptr(),
-                                              {opaque_ptr(), B.getInt64Ty()}), {a, i});
-                Value* rb = B.CreateCall(xprt("xprt_vec_get", opaque_ptr(),
-                                              {opaque_ptr(), B.getInt64Ty()}), {b, i});
-                Value* ev = eq_value(load_element_raw(B.CreatePtrToInt(ra, B.getInt64Ty()), e),
-                                     load_element_raw(B.CreatePtrToInt(rb, B.getInt64Ty()), e), e);
+                Value* ra = B.CreateCall(xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {a, i});
+                Value* rb = B.CreateCall(xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {b, i});
+                Value* ev = eq_value(load_element_raw(ra, e),
+                                     load_element_raw(rb, e), e);
                 B.CreateStore(B.CreateAnd(B.CreateLoad(B.getInt1Ty(), res), ev), res);
             });
             return B.CreateLoad(B.getInt1Ty(), res);
@@ -4623,9 +4638,8 @@ public:
             Value* n = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {keys});
             const std::string vt = kv.second;
             emit_index_loop(n, [&](Value* i) {
-                Value* kraw = B.CreateCall(xprt("xprt_vec_get", opaque_ptr(),
-                                                {opaque_ptr(), B.getInt64Ty()}), {keys, i});
-                Value* ks = B.CreatePtrToInt(kraw, B.getInt64Ty());
+                Value* kraw = B.CreateCall(xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {keys, i});
+                Value* ks = kraw;
                 Value* has = B.CreateCall(xprt("xprt_hmap_has", B.getInt32Ty(),
                                                {opaque_ptr(), B.getInt64Ty()}), {b, ks});
                 Function* fn = B.GetInsertBlock()->getParent();
@@ -4657,11 +4671,10 @@ public:
             Value* elems = B.CreateCall(xprt("xprt_hset_to_vec", opaque_ptr(), {opaque_ptr()}), {a});
             Value* n = B.CreateCall(xprt("xprt_vec_len", B.getInt64Ty(), {opaque_ptr()}), {elems});
             emit_index_loop(n, [&](Value* i) {
-                Value* raw = B.CreateCall(xprt("xprt_vec_get", opaque_ptr(),
-                                               {opaque_ptr(), B.getInt64Ty()}), {elems, i});
+                Value* raw = B.CreateCall(xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}), {elems, i});
                 Value* has = B.CreateCall(xprt("xprt_hset_has", B.getInt32Ty(),
                                                {opaque_ptr(), B.getInt64Ty()}),
-                                          {b, B.CreatePtrToInt(raw, B.getInt64Ty())});
+                                          {b, raw});
                 B.CreateStore(B.CreateAnd(B.CreateLoad(B.getInt1Ty(), res),
                                           B.CreateICmpNE(has, B.getInt32(0))), res);
             });
@@ -6101,9 +6114,9 @@ public:
             {
                 Value* i2 = B.CreateLoad(B.getInt64Ty(), idx_var);
                 Value* raw = B.CreateCall(
-                    xprt("xprt_vec_get", opaque_ptr(), {opaque_ptr(), B.getInt64Ty()}),
+                    xprt("xprt_vec_get_word", B.getInt64Ty(), {opaque_ptr(), B.getInt64Ty()}),
                     {B.CreateLoad(opaque_ptr(), snap), i2});
-                Value* ev = load_element(B.CreatePtrToInt(raw, B.getInt64Ty()), elem);
+                Value* ev = load_element(raw, elem);
                 ensure_owned(loop_var, ET, elem);
                 release_owned_slot(loop_var);
                 B.CreateStore(coerce_value(ev, ET), loop_var);
@@ -7281,7 +7294,8 @@ public:
             // into this entry block (they append after this call).
             FunctionType* mft = FunctionType::get(B.getInt32Ty(),
                 {B.getInt32Ty(), opaque_ptr()}, false);
-            implicit_main = Function::Create(mft, Function::ExternalLinkage, "main", M);
+            implicit_main = Function::Create(mft, Function::ExternalLinkage,
+                                             pulse_symbol_name("main"), M);
             implicit_entry = BasicBlock::Create(ctx, "entry", implicit_main);
             B.SetInsertPoint(implicit_entry);
             def_fn("main", implicit_main);
@@ -7859,7 +7873,35 @@ bool link_binary(const std::vector<std::string>& objs,
                  const std::string& xprt_lib,
                  const std::string& output_bin,
                  bool verbose,
-                 const std::vector<std::string>& extra_libs) {
+                 const std::vector<std::string>& extra_libs,
+                 const std::string& target_triple) {
+    // WASI target: link with the wasi-sdk clang driver (crt1 +
+    // wasi-libc + emulated getpid/signal/process-clocks/pthread
+    // stubs xprt is built against). The SDK is located via
+    // $XPHAGE_WASI_SDK / $WASI_SDK_PATH; xprt_lib must be the
+    // wasm32 runtime archive (xprt/libxprt-wasm32.a, built by
+    // `make xprt-wasm`), which the interface resolves.
+    if (target_triple.find("wasm") != std::string::npos) {
+        std::string sdk;
+        if (const char* e = std::getenv("XPHAGE_WASI_SDK")) sdk = e;
+        else if (const char* e = std::getenv("WASI_SDK_PATH")) sdk = e;
+        if (sdk.empty()) {
+            errs() << "[xphage link] wasm target needs the wasi-sdk: "
+                      "set XPHAGE_WASI_SDK (or WASI_SDK_PATH) to its "
+                      "install directory\n";
+            return false;
+        }
+        std::string cmd = "\"" + sdk + "/bin/clang\" --target=wasm32-wasi";
+        for (auto& o : objs) cmd += " \"" + o + "\"";
+        if (!xprt_lib.empty()) cmd += " \"" + xprt_lib + "\"";
+        cmd += " -lwasi-emulated-getpid -lwasi-emulated-signal"
+               " -lwasi-emulated-process-clocks -lwasi-emulated-pthread"
+               " -lm";
+        for (auto& lib : extra_libs) cmd += " " + lib;
+        cmd += " -o \"" + output_bin + "\"";
+        if (verbose) errs() << "[xphage link] " << cmd << "\n";
+        return std::system(cmd.c_str()) == 0;
+    }
     // Build link command: cc objs... xprt.a -lm -lpthread -o bin
     std::string cmd = "cc";
     for (auto& o : objs) cmd += " \"" + o + "\"";
