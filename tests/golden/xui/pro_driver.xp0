@@ -1,0 +1,17 @@
+pulse main() -> int {
+    shadow e = fusion_new(420, 760)
+    atom root = build_Pro(e)
+    fusion_set_root(e, root)
+    beam f"root={root} save={ACTION_SAVE} home={ACTION_NAV_HOME} profile={ACTION_NAV_PROFILE}"
+    shadow i = 0
+    while i < e.text.len() {
+        beam f"  [{i}] {e.text[i]}"
+        i += 1
+    }
+    shadow j = 0
+    while j < e.log.len() {
+        beam f"  log {e.log[j]}"
+        j += 1
+    }
+    return 0
+}
