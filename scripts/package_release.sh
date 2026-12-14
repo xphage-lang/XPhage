@@ -171,9 +171,12 @@ case "$TRIPLE" in
         if tar --version 2>/dev/null | grep -q GNU; then
             tar --owner=0 --group=0 --numeric-owner \
                 -czf "$ARCHIVE" -C "$STAGE_PARENT" "$NAME"
+        elif tar --uid 0 --gid 0 --uname root --gname root \
+                -czf "$ARCHIVE" -C "$STAGE_PARENT" "$NAME" 2>/dev/null; then
+            :
         else
-            tar --uid 0 --gid 0 --uname root --gname root \
-                -czf "$ARCHIVE" -C "$STAGE_PARENT" "$NAME"
+            # OpenBSD tar: no long options at all.
+            tar -czf "$ARCHIVE" -C "$STAGE_PARENT" "$NAME"
         fi
         ;;
 esac
