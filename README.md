@@ -644,6 +644,10 @@ xphage models.xh app.xui main.xp0
 xphage build main.xp
 xphage build -O2 main.xp -o bin/app
 
+# Build a WebAssembly (WASI) module — needs wasi-sdk
+# (XPHAGE_WASI_SDK) + the wasm32 runtime archive
+xphage build --backend=llvm --target=wasm32-wasi main.xp
+
 # Choose a backend — same program, same behaviour
 xphage --backend=transpiler main.xp
 xphage --backend=llvm main.xp
@@ -667,7 +671,7 @@ xphage --libs                 # list standard library modules
 xphage --version
 ```
 
-Cross-compilation targets (`--target android/ios/web`), LTO/PGO, and DWARF debug flags are roadmap items — they are not in the current driver and are not claimed here. The driver does carry `--backend=xil-native` (XIL IR → x86_64/AArch64 ELF, no LLVM/C++; Linux, hard error on unsupported constructs) and `xphage --explain XPxxxx` for long-form diagnostics.
+WebAssembly cross-compilation ships as `--backend=llvm --target=wasm32-wasi` (WASI module; needs wasi-sdk and the wasm32 runtime archive from the `wasm32-wasi` release asset — networking/subprocesses are explicit sandbox errors). Other cross-compilation targets (`--target android/ios`), LTO/PGO, and DWARF debug flags are roadmap items — they are not in the current driver and are not claimed here. The driver does carry `--backend=xil-native` (XIL IR → x86_64/AArch64 ELF, no LLVM/C++; Linux, hard error on unsupported constructs) and `xphage --explain XPxxxx` for long-form diagnostics.
 
 ---
 
@@ -698,7 +702,7 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 | Backend / networking | 🟡 **Partial** — TCP/UDP + HTTP/HTTPS client and server (OpenSSL), WebSocket, keep-alive, cookies, readiness-based async IO, one OS-thread task per connection via `task`; no event-loop async/await runtime yet |
 | AI/ML inference | 🔜 Roadmap — `ai` module is declared-only |
 | Desktop GUI app | 🔜 Roadmap — Fusion UI |
-| Web app (WASM) | 🔜 Roadmap |
+| Web app (WASM) | 🟡 **Partial** — `wasm32-wasi` target + Fusion web demo (software rasteriser frames in the browser); WebGPU path is roadmap |
 | Android / iOS mobile | 🔜 Roadmap — Fusion UI |
 | OS kernel / embedded | 🔜 Roadmap — bare metal |
 
