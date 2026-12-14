@@ -584,9 +584,51 @@ jobs:
           path: dist/xphage-*
           if-no-files-found: error
 
+  # WASM cross-target archive: wasm32 runtime + stdlib source,
+  # no compiler binary (the compiler is not a wasm module).
+  # BUILD-INFO says exactly that. Built + smoke-tested here so
+  # the shipped runtime archive is the one that passed.
+  build-wasm:
+    needs: preflight
+    name: wasm32-wasi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Install LLVM 18 + toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18-dev g++ make curl xz-utils
+      - name: Install wasi-sdk 25.0 (pinned)
+        run: |
+          curl -fsSL -o /tmp/wasi-sdk.tar.gz \
+            https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-linux.tar.gz
+          mkdir -p "$HOME/wasi-sdk"
+          tar -xzf /tmp/wasi-sdk.tar.gz -C "$HOME/wasi-sdk" --strip-components=1
+          echo "XPHAGE_WASI_SDK=$HOME/wasi-sdk" >> "$GITHUB_ENV"
+      - name: Build compiler + wasm32 runtime, smoke, package
+        run: |
+          make LLVM=1 LLVM_ROOT=/usr -j"$(nproc)"
+          make xprt
+          make xprt-wasm WASI_SDK="$XPHAGE_WASI_SDK"
+          XPHAGE="$PWD/build/llvm/xphage" bash tests/wasm/run_wasm.sh
+          sh scripts/package_release.sh \
+            --version "${{ needs.preflight.outputs.version }}" \
+            --triple wasm32-wasi \
+            --out dist
+          ls -lh dist
+      - name: Upload asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: xphage-${{ needs.preflight.outputs.version }}-wasm32-wasi
+          path: dist/xphage-*
+          if-no-files-found: error
+
   release:
     name: GitHub Release
-    needs: [preflight, build, build-bsd-freebsd, build-bsd-openbsd, build-bsd-netbsd]
+    needs: [preflight, build, build-bsd-freebsd, build-bsd-openbsd, build-bsd-netbsd, build-wasm]
     runs-on: ubuntu-24.04
     steps:
       - name: Download all assets
