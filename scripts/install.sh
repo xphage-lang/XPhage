@@ -213,9 +213,13 @@ if [ "$SET_DEFAULT" = 1 ] || [ ! -f "$XFORGE_HOME/current" ]; then
     info "default toolchain set to $VERSION"
 fi
 
-# Verify the installed binary runs.
-"$TC/bin/xphage" --version >/dev/null 2>&1 \
-    || die "installed binary does not run: $TC/bin/xphage"
+# Verify the installed binary runs. Show the real error (e.g.
+# the Android linker's "library not found") instead of hiding
+# it — a bare "does not run" is undiagnosable from a report.
+if ! ver_out=$("$TC/bin/xphage" --version 2>&1); then
+    printf '%s\n' "$ver_out" >&2
+    die "installed binary does not run: $TC/bin/xphage"
+fi
 
 info "xphage $VERSION installed (backends: $BACKENDS)"
 echo ""
