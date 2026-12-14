@@ -670,15 +670,18 @@ void xprt_flux_free(XpFlux f) {
 XpVec* xprt_vec_new(void) {
     XpVec* v = (XpVec*)malloc(sizeof(XpVec));
     v->cap = 8; v->len = 0;
-    v->data = (void**)malloc(sizeof(void*) * 8);
+    v->data = (uint64_t*)malloc(sizeof(uint64_t) * 8);
     return v;
 }
-void xprt_vec_push(XpVec* v, void* item) {
+void xprt_vec_push_word(XpVec* v, uint64_t item) {
     if (v->len == v->cap) {
         v->cap *= 2;
-        v->data = (void**)realloc(v->data, sizeof(void*) * (size_t)v->cap);
+        v->data = (uint64_t*)realloc(v->data, sizeof(uint64_t) * (size_t)v->cap);
     }
     v->data[v->len++] = item;
+}
+void xprt_vec_push(XpVec* v, void* item) {
+    xprt_vec_push_word(v, (uint64_t)(uintptr_t)item);
 }
 void*   xprt_vec_get(XpVec* v, int64_t i) {
     // Bounds contract, identical on every backend: an out-of-range index
@@ -688,9 +691,19 @@ void*   xprt_vec_get(XpVec* v, int64_t i) {
     // same message around their std::vector access.
     if (!v || i < 0 || i >= v->len)
         xprt_panic(xprt_str_new("Vec.get: index out of range"));
+    return (void*)(uintptr_t)v->data[i];
+}
+uint64_t xprt_vec_get_word(XpVec* v, int64_t i) {
+    if (!v || i < 0 || i >= v->len)
+        xprt_panic(xprt_str_new("Vec.get: index out of range"));
     return v->data[i];
 }
 void*   xprt_vec_pop(XpVec* v) {
+    if (!v || v->len == 0)
+        xprt_panic(xprt_str_new("Vec.pop: empty Vec"));
+    return (void*)(uintptr_t)v->data[--v->len];
+}
+uint64_t xprt_vec_pop_word(XpVec* v) {
     if (!v || v->len == 0)
         xprt_panic(xprt_str_new("Vec.pop: empty Vec"));
     return v->data[--v->len];
@@ -706,20 +719,31 @@ XpVec* xprt_vec_clone(const XpVec* v) {
     XpVec* c = (XpVec*)malloc(sizeof(XpVec));
     c->cap = v->cap > 0 ? v->cap : 8;
     c->len = v->len;
-    c->data = (void**)malloc(sizeof(void*) * (size_t)c->cap);
+    c->data = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)c->cap);
     for (int64_t i = 0; i < v->len; i++) c->data[i] = v->data[i];
     return c;
 }
-void xprt_vec_set(XpVec* v, int64_t i, void* item) {
+void xprt_vec_set_word(XpVec* v, int64_t i, uint64_t item) {
     if (!v || i < 0 || i >= v->len)
         xprt_panic(xprt_str_new("Vec.set: index out of range"));
     v->data[i] = item;
+}
+void xprt_vec_set(XpVec* v, int64_t i, void* item) {
+    xprt_vec_set_word(v, i, (uint64_t)(uintptr_t)item);
 }
 void xprt_vec_clear(XpVec* v) { if (v) v->len = 0; }
 void* xprt_vec_remove_at(XpVec* v, int64_t i) {
     if (!v || i < 0 || i >= v->len)
         xprt_panic(xprt_str_new("Vec.remove_at: index out of range"));
-    void* item = v->data[i];
+    uint64_t item = v->data[i];
+    for (int64_t j = i + 1; j < v->len; j++) v->data[j - 1] = v->data[j];
+    v->len--;
+    return (void*)(uintptr_t)item;
+}
+uint64_t xprt_vec_remove_at_word(XpVec* v, int64_t i) {
+    if (!v || i < 0 || i >= v->len)
+        xprt_panic(xprt_str_new("Vec.remove_at: index out of range"));
+    uint64_t item = v->data[i];
     for (int64_t j = i + 1; j < v->len; j++) v->data[j - 1] = v->data[j];
     v->len--;
     return item;
@@ -982,7 +1006,7 @@ static XpVec* xp_h_collect(XpHTable* t, int values) {
     if (!t) return v;   /* null Map/Set = empty */
     for (int64_t i = 0; i < t->elen; i++)
         if (t->e[i].state == XP_H_FULL)
-            xprt_vec_push(v, (void*)(uintptr_t)(values ? t->e[i].val : t->e[i].key));
+            xprt_vec_push_word(v, values ? t->e[i].val : t->e[i].key);
     return v;
 }
 static void xp_h_clone_into(const XpHTable* src, XpHTable* dst) {
@@ -1446,8 +1470,7 @@ static uint64_t xp_agg_clone_word(uint64_t w, const char* d) {
             XpVec* src = (XpVec*)(uintptr_t)w;
             XpVec* c = src ? xprt_vec_clone(src) : xprt_vec_new();
             for (int64_t i = 0; i < c->len; i++)
-                c->data[i] = (void*)(uintptr_t)
-                    xp_agg_clone_word((uint64_t)(uintptr_t)c->data[i], parts[0]);
+                c->data[i] = xp_agg_clone_word(c->data[i], parts[0]);
             return (uint64_t)(uintptr_t)c;
         }
         case 'M': {
@@ -1560,8 +1583,8 @@ static int xp_agg_eq_word(uint64_t a, uint64_t b, const char* d) {
             int64_t la = va ? va->len : 0, lb = vb ? vb->len : 0;
             if (la != lb) return 0;
             for (int64_t i = 0; i < la; i++)
-                if (!xp_agg_eq_word((uint64_t)(uintptr_t)va->data[i],
-                                    (uint64_t)(uintptr_t)vb->data[i], parts[0]))
+                if (!xp_agg_eq_word(va->data[i],
+                                    vb->data[i], parts[0]))
                     return 0;
             return 1;
         }
@@ -1574,7 +1597,7 @@ static int xp_agg_eq_word(uint64_t a, uint64_t b, const char* d) {
             XpVec* keys = xprt_hmap_keys(ma);
             int ok = 1;
             for (int64_t i = 0; i < keys->len && ok; i++) {
-                uint64_t key = (uint64_t)(uintptr_t)keys->data[i];
+                uint64_t key = keys->data[i];
                 if (!xprt_hmap_has(mb, key)) ok = 0;
                 else ok = xp_agg_eq_word(xprt_hmap_get(ma, key),
                                          xprt_hmap_get(mb, key), parts[1]);
@@ -1589,7 +1612,7 @@ static int xp_agg_eq_word(uint64_t a, uint64_t b, const char* d) {
             XpVec* elems = xprt_hset_to_vec(sa);
             int ok = 1;
             for (int64_t i = 0; i < elems->len && ok; i++)
-                ok = xprt_hset_has(sb, (uint64_t)(uintptr_t)elems->data[i]);
+                ok = xprt_hset_has(sb, elems->data[i]);
             xprt_vec_free(elems);
             return ok;
         }
@@ -1643,7 +1666,7 @@ static void xp_agg_free_word(uint64_t w, const char* d) {
             XpVec* v = (XpVec*)(uintptr_t)w;
             if (!v) return;
             for (int64_t i = 0; i < v->len; i++)
-                xp_agg_free_word((uint64_t)(uintptr_t)v->data[i], parts[0]);
+                xp_agg_free_word(v->data[i], parts[0]);
             xprt_vec_free(v);
             return;
         }
@@ -1757,8 +1780,8 @@ static int xp_agg_cmp_word(uint64_t a, uint64_t b, const char* d) {
             int64_t la = va ? va->len : 0, lb = vb ? vb->len : 0;
             int64_t n = la < lb ? la : lb;
             for (int64_t i = 0; i < n; i++) {
-                int c = xp_agg_cmp_word((uint64_t)(uintptr_t)va->data[i],
-                                         (uint64_t)(uintptr_t)vb->data[i], parts[0]);
+                int c = xp_agg_cmp_word(va->data[i],
+                                         vb->data[i], parts[0]);
                 if (c) return c;
             }
             return la == lb ? 0 : (la < lb ? -1 : 1);
@@ -1773,8 +1796,8 @@ static int xp_agg_cmp_word(uint64_t a, uint64_t b, const char* d) {
             int64_t la = ka->len, lb = kb->len;
             uint64_t* wa = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)(la > 0 ? la : 1));
             uint64_t* wb = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)(lb > 0 ? lb : 1));
-            for (int64_t i = 0; i < la; i++) wa[i] = (uint64_t)(uintptr_t)ka->data[i];
-            for (int64_t i = 0; i < lb; i++) wb[i] = (uint64_t)(uintptr_t)kb->data[i];
+            for (int64_t i = 0; i < la; i++) wa[i] = ka->data[i];
+            for (int64_t i = 0; i < lb; i++) wb[i] = kb->data[i];
             xp_sort_words(wa, la, parts[0]);
             xp_sort_words(wb, lb, parts[0]);
             int64_t n = la < lb ? la : lb;
@@ -1797,8 +1820,8 @@ static int xp_agg_cmp_word(uint64_t a, uint64_t b, const char* d) {
             int64_t la = ea->len, lb = eb->len;
             uint64_t* wa = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)(la > 0 ? la : 1));
             uint64_t* wb = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)(lb > 0 ? lb : 1));
-            for (int64_t i = 0; i < la; i++) wa[i] = (uint64_t)(uintptr_t)ea->data[i];
-            for (int64_t i = 0; i < lb; i++) wb[i] = (uint64_t)(uintptr_t)eb->data[i];
+            for (int64_t i = 0; i < la; i++) wa[i] = ea->data[i];
+            for (int64_t i = 0; i < lb; i++) wb[i] = eb->data[i];
             xp_sort_words(wa, la, parts[0]);
             xp_sort_words(wb, lb, parts[0]);
             int64_t n = la < lb ? la : lb;
@@ -1970,15 +1993,15 @@ void xprt_word_free(uint64_t w, const char* desc) {
 void xprt_vec_set_free(XpVec* v, int64_t i, void* item, const char* desc) {
     if (!v || i < 0 || i >= v->len)
         xprt_panic(xprt_str_new("Vec.set: index out of range"));
-    void* old = v->data[i];
-    v->data[i] = item;              /* store first: self-set safe */
-    if (old != item)
-        xp_agg_free_word((uint64_t)(uintptr_t)old, desc);
+    uint64_t old = v->data[i];
+    v->data[i] = (uint64_t)(uintptr_t)item; /* store first: self-set safe */
+    if (old != (uint64_t)(uintptr_t)item)
+        xp_agg_free_word(old, desc);
 }
 void xprt_vec_clear_free(XpVec* v, const char* desc) {
     if (!v) return;
     for (int64_t i = 0; i < v->len; i++)
-        xp_agg_free_word((uint64_t)(uintptr_t)v->data[i], desc);
+        xp_agg_free_word(v->data[i], desc);
     v->len = 0;
 }
 void xprt_hmap_set_free(XpHMap* m, uint64_t key, uint64_t val,
@@ -2096,6 +2119,9 @@ void xprt_map_free(XpMap mp) {
 // proc / env / bypass / chronos / math
 // ─────────────────────────────────────────────────────────────
 XpStr* xprt_proc(const char* cmd) {
+#ifdef __wasi__
+    (void)cmd; return xprt_str_new(""); /* no subprocess in the WASI sandbox */
+#else
     if (!cmd) return xprt_str_new("");
     FILE* fp = popen(cmd, "r");
     if (!fp) return xprt_str_new("");
@@ -2113,6 +2139,7 @@ XpStr* xprt_proc(const char* cmd) {
     if (result->len > 0 && result->data[result->len-1] == '\n')
         result->data[--result->len] = '\0';
     return result;
+#endif
 }
 
 XpStr* xprt_env_get(const char* key) {
@@ -2121,7 +2148,11 @@ XpStr* xprt_env_get(const char* key) {
 }
 
 void xprt_bypass(const char* cmd) {
+#ifdef __wasi__
+    (void)cmd; /* no subprocess in the WASI sandbox */
+#else
     if (cmd) system(cmd);
+#endif
 }
 
 void xprt_chronos(int64_t ms) {
@@ -2489,10 +2520,12 @@ _Noreturn void xprt_panic(XpStr* msg) {
 // ─────────────────────────────────────────────────────────────
 #include <sys/stat.h>
 #include <sys/types.h>
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasi__)
 #include <sys/wait.h>
-#include <dirent.h>
 #include <pwd.h>
+#endif
+#ifndef _WIN32
+#include <dirent.h>
 #endif
 #include <fcntl.h>
 #include <errno.h>
@@ -2980,7 +3013,7 @@ int64_t xprt_sys_username(void) {
     if (!u || !*u) u = getenv("LOGNAME");
 #ifdef _WIN32
     if (!u || !*u) u = getenv("USERNAME");
-#else
+#elif !defined(__wasi__)
     if (!u || !*u) {
         struct passwd* pw = getpwuid(getuid());
         if (pw) u = pw->pw_name;
@@ -3057,11 +3090,16 @@ int64_t xprt_sys_ppid(void) {
         CloseHandle(snap);
     }
     return ppid;
+#elif defined(__wasi__)
+    return -1; /* WASI has no process tree */
 #else
     return (int64_t)getppid();
 #endif
 }
 int64_t xprt_sys_exec(const char* cmd) {
+#ifdef __wasi__
+    (void)cmd; return -1; /* no subprocess in the WASI sandbox */
+#else
     if (!cmd) return -1;
     int rc = system(cmd);
     if (rc == -1) return -1;
@@ -3071,9 +3109,10 @@ int64_t xprt_sys_exec(const char* cmd) {
     if (WIFEXITED(rc)) return (int64_t)WEXITSTATUS(rc);
     return -1;
 #endif
+#endif
 }
 int64_t xprt_sys_exec_detach(const char* cmd) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__wasi__)
     (void)cmd;
     return -1;
 #else
@@ -3136,9 +3175,11 @@ const char* xprt_sys_read_line(const char* prompt) {
 //     an Err (connection_closed), never a SIGPIPE process kill.
 //     Windows has no SIGPIPE, so there is nothing to suppress.
 // ─────────────────────────────────────────────────────────────
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__wasi__)
 /* winsock2.h / ws2tcpip.h are included at the top of this file,
- * before windows.h (which would otherwise pull in Winsock 1). */
+ * before windows.h (which would otherwise pull in Winsock 1).
+ * WASI has no sockets: the xprt_net_* stubs below report kind 8
+ * with a named message instead of pretending to connect. */
 #else
 #include <sys/socket.h>
 #include <poll.h>
@@ -3166,6 +3207,9 @@ const char* xprt_sys_read_line(const char* prompt) {
 #ifndef MSG_NOSIGNAL
   #define MSG_NOSIGNAL 0
 #endif
+#ifndef MSG_DONTWAIT
+  #define MSG_DONTWAIT 0
+#endif
 
 static XP_TLS char xp_net_peer_buf[128] = "";
 
@@ -3178,6 +3222,32 @@ static int64_t xp_net_fail(int64_t kind, const char* msg) {
     return kind;
 }
 
+#ifdef __wasi__
+typedef int xp_sock_t;
+static int xp_net_close_sock(xp_sock_t s) { (void)s; return 0; }
+static int64_t xp_net_unavailable(void) {
+    return -xp_net_fail(8, "networking is not available in the WASI sandbox");
+}
+int64_t xprt_net_resolve(const char* host) { (void)host; return xp_net_unavailable(); }
+int64_t xprt_net_tcp_connect(const char* host, int64_t port) { (void)host; (void)port; return xp_net_unavailable(); }
+int64_t xprt_net_tcp_listen(const char* host, int64_t port) { (void)host; (void)port; return xp_net_unavailable(); }
+int64_t xprt_net_accept(int64_t fd) { (void)fd; return xp_net_unavailable(); }
+int64_t xprt_net_local_port(int64_t fd) { (void)fd; return xp_net_unavailable(); }
+int64_t xprt_net_local_addr(int64_t fd) { (void)fd; return xp_net_unavailable(); }
+int64_t xprt_net_peer_addr(int64_t fd) { (void)fd; return xp_net_unavailable(); }
+int64_t xprt_net_send(int64_t fd, const char* data) { (void)fd; (void)data; return xp_net_unavailable(); }
+int64_t xprt_net_send_len(int64_t fd, const char* data, int64_t len) { (void)fd; (void)data; (void)len; return xp_net_unavailable(); }
+int64_t xprt_net_recv(int64_t fd, int64_t max) { (void)fd; (void)max; return xp_net_unavailable(); }
+int64_t xprt_net_close(int64_t fd) { (void)fd; return 0; }
+int64_t xprt_net_set_timeouts(int64_t fd, int64_t r, int64_t w) { (void)fd; (void)r; (void)w; return xp_net_unavailable(); }
+int64_t xprt_net_set_nonblocking(int64_t fd, int64_t on) { (void)fd; (void)on; return xp_net_unavailable(); }
+int64_t xprt_net_wait(int64_t fd, int64_t events, int64_t timeout_ms) { (void)fd; (void)events; (void)timeout_ms; return xp_net_unavailable(); }
+int64_t xprt_net_udp_socket(void) { return xp_net_unavailable(); }
+int64_t xprt_net_udp_bind(const char* host, int64_t port) { (void)host; (void)port; return xp_net_unavailable(); }
+int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const char* data) { (void)fd; (void)host; (void)port; (void)data; return xp_net_unavailable(); }
+int64_t xprt_net_udp_send_to_len(int64_t fd, const char* host, int64_t port, const char* data, int64_t len) { (void)fd; (void)host; (void)port; (void)data; (void)len; return xp_net_unavailable(); }
+int64_t xprt_net_udp_recv_from(int64_t fd, int64_t max) { (void)fd; (void)max; return xp_net_unavailable(); }
+#else
 /* ── Platform layer ──────────────────────────────────────────
  * xp_sock_t is the native socket handle; the public int64 fd
  * carries it unchanged. xp_net_last_error() / xp_net_fail_code()
@@ -3404,11 +3474,18 @@ int64_t xprt_net_tcp_connect(const char* host, int64_t port) {
             int poll_ms = 0;
 #endif
             if (poll(&pfd, 1, poll_ms) > 0
-                && (pfd.revents & (POLLERR | POLLHUP))
-                && !(pfd.revents & POLLIN)) {
-                saved = ECONNRESET;
-                xp_net_close_sock(fd);
-                continue;
+                && (pfd.revents & (POLLERR | POLLHUP))) {
+                /* POLLIN can ride along with the reset on
+                 * DragonFly; peek to tell a dead socket (EOF /
+                 * ECONNRESET, no data) from a live peer that
+                 * already sent bytes. */
+                char peek;
+                ssize_t pr = recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+                if (pr <= 0) {
+                    saved = ECONNRESET;
+                    xp_net_close_sock(fd);
+                    continue;
+                }
             }
 #endif
             out = (int64_t)fd;
@@ -3843,6 +3920,7 @@ int64_t xprt_net_udp_recv_from(int64_t fd, int64_t max) {
     xp_errmsg_buf[0] = '\0';
     return r;
 }
+#endif /* !__wasi__ net implementation */
 
 /* ─────────────────────────────────────────────────────────────
  * TLS via OpenSSL — NEVER hand-rolled crypto.
@@ -3865,7 +3943,7 @@ int64_t xprt_net_udp_recv_from(int64_t fd, int64_t max) {
  * is verified against the system CA store (or a caller CA
  * file), and the hostname is checked (SSL_set1_host).
  * ───────────────────────────────────────────────────────────── */
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasi__)
 #include <dlfcn.h>
 #endif
 
@@ -3908,6 +3986,12 @@ static xp_dl_t xp_dl_open(const char* n) { return LoadLibraryA(n); }
 static void* xp_dl_sym(xp_dl_t h, const char* n) {
     return (void*)GetProcAddress(h, n);
 }
+#elif defined(__wasi__)
+/* No dynamic loading in the WASI sandbox: TLS/crypt/gfx/Vulkan
+ * runtime loading fails through their existing loud paths. */
+typedef void* xp_dl_t;
+static xp_dl_t xp_dl_open(const char* n) { (void)n; return NULL; }
+static void* xp_dl_sym(xp_dl_t h, const char* n) { (void)h; (void)n; return NULL; }
 #else
 typedef void* xp_dl_t;
 static xp_dl_t xp_dl_open(const char* n) { return dlopen(n, RTLD_NOW | RTLD_GLOBAL); }
