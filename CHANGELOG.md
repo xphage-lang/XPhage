@@ -135,6 +135,13 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
+- Android/Termux: generated programs no longer link the
+  GCC-only `-lstdc++fs`, which Android clang/libc++ does not
+  ship — `xphage run hello.xp` on a phone failed at the final
+  link with `ld.lld: unable to find library -lstdc++fs`.
+  `__ANDROID__` now joins the macOS/BSD exclusion in the
+  transpiler and LLVM link lines and in CMake platform libs.
+
 - Android archives now link libc++ statically: the v0.2.1
   Android compiler dynamically needed `libc++_shared.so`,
   which is neither an Android system library nor shipped in
