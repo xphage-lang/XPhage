@@ -62,7 +62,7 @@ R"(Usage:
   )" << prog << R"( --backend=xil  <files...>    XIL backend (IR-based C++ codegen)
   )" << prog << R"( --backend=lysogen <files...>  Lysogen native backend (IR -> XCU object + own linker, x86_64 / AArch64 via --target, no LLVM/C++)
   )" << prog << R"( --emit=xcu <files...>         Emit Lysogen XCU object only
-  )" << prog << R"( link -o <out> <objs...>     Lysogen linker: XCU/ELF objects + archives -> executable
+  )" << prog << R"( link -o <out> <objs...>     Lysogen linker: XCU/ELF objects + archives -> Linux executable (x86_64/AArch64 from inputs; --interp=PATH overrides loader)
   )" << prog << R"( build --backend=llvm --target=wasm32-wasi <files...>
                          WebAssembly/WASI module (.wasm; needs
                          XPHAGE_WASI_SDK + wasm32 xprt archive;
@@ -271,6 +271,7 @@ int main(int argc, char* argv[]) {
             if (a == "-o" && i + 1 < argc) lopts.output_path = argv[++i];
             else if (a.rfind("-o", 0) == 0 && a.size() > 2) lopts.output_path = a.substr(2);
             else if (a.rfind("--entry=", 0) == 0) lopts.entry = a.substr(8);
+            else if (a.rfind("--interp=", 0) == 0) lopts.interp = a.substr(9);
             else if (a == "-v" || a == "--verbose") lopts.verbose = true;
             else if (a.rfind("-l", 0) == 0 && a.size() > 2) {
                 std::string soname = "lib" + a.substr(2) + ".so";
