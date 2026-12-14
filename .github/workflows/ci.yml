@@ -100,11 +100,12 @@ jobs:
         run: XPHAGE="$PWD/build/std/xphage" XPHAGE_HOME="$PWD" bash tests/native/run_native.sh
       - name: Tooling tests (fmt/doc/LSP protocol)
         run: python3 tests/tools/test_tools.py "$PWD/build/std/xphage"
-      # Vulkan compute on lavapipe (mesa-vulkan-drivers, CPU
-      # software Vulkan): the golden gfx_vulkan check accepts the
-      # honest absent path, so this step asserts the real
-      # enumeration+compute path actually ran here.
-      - name: Vulkan compute (lavapipe software Vulkan)
+      # Vulkan on lavapipe (mesa-vulkan-drivers, CPU software
+      # Vulkan): the golden gfx_vulkan check accepts the honest
+      # absent path, so this step asserts the real path actually
+      # ran here — enumeration, embedded + custom SPIR-V compute,
+      # and offscreen rendering with exact pixel readback.
+      - name: Vulkan compute + rendering (lavapipe software Vulkan)
         run: |
           out=$(XPHAGE_HOME="$PWD" ./build/std/xphage tests/golden/gfx/gfx_vulkan.xp)
           echo "gfx_vulkan: $out"
