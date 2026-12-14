@@ -482,6 +482,68 @@ static Program resolve_stdlib_links(const Program& prog,
                                      const std::string& configured_library_path,
                                      std::vector<std::string>& errors);
 
+// Realm entry point: a `pulse main` inside a realm (the usual
+// shape with a file-scope `realm AeonCoreX::Capsid` package
+// declaration) is the program entry when the build has no
+// top-level main. Synthesize the top-level main forwarding to
+// it, before semantic analysis, so every backend sees the same
+// program. Exactly one realm main may exist; more than one is
+// an error naming them, never a silent pick. A top-level main
+// always wins (realm mains are then ordinary pulses).
+static bool synthesize_realm_main(Program& prog,
+                                  std::vector<std::string>& errors) {
+    for (auto& n : prog) {
+        if (n && (n->kind == NodeKind::PulseDecl ||
+                  n->kind == NodeKind::AsyncPulseDecl) &&
+            n->value == "main")
+            return true; // top-level main wins
+    }
+    std::vector<std::string> mains;
+    std::string main_ret;
+    std::function<void(const ASTNodePtr&, const std::string&)> walk =
+        [&](const ASTNodePtr& n, const std::string& prefix) {
+            if (!n || n->kind != NodeKind::RealmDecl) return;
+            std::string here = prefix.empty() ? n->value
+                                              : prefix + "::" + n->value;
+            for (auto& c : n->children) {
+                if (!c) continue;
+                if (c->kind == NodeKind::RealmDecl) walk(c, here);
+                else if ((c->kind == NodeKind::PulseDecl ||
+                          c->kind == NodeKind::AsyncPulseDecl) &&
+                         c->value == "main") {
+                    mains.push_back(here + "::main");
+                    main_ret = c->extra2;
+                }
+            }
+        };
+    for (auto& n : prog) walk(n, "");
+    if (mains.empty()) return true;
+    if (mains.size() > 1) {
+        std::string list;
+        for (auto& m : mains) list += (list.empty() ? "" : ", ") + m;
+        errors.push_back(
+            "error: multiple realm entry points (" + list +
+            ") and no top-level `pulse main` — keep one realm "
+            "main, or add a top-level main that calls the one "
+            "you want");
+        return false;
+    }
+    std::string src = (main_ret.empty() || main_ret == "void")
+        ? "pulse main() -> int { " + mains[0] + "() return 0 }\n"
+        : "pulse main() -> int { return " + mains[0] + "() }\n";
+    xphage::lexer::Lexer lexer(src, "<realm-main>");
+    auto tokens = lexer.tokenize();
+    xphage::parse::Parser parser(tokens, "<realm-main>");
+    auto main_ast = parser.parse();
+    if (parser.has_errors() || main_ast.empty()) {
+        errors.push_back("error: internal: synthesized realm main "
+                         "failed to parse");
+        return false;
+    }
+    prog.insert(prog.end(), main_ast.begin(), main_ast.end());
+    return true;
+}
+
 CompileResult compile(const CompileConfig& cfg) {
     // Declarative .xui (fusion Name { ... }) lowers in the
     // compiler; route through the multi-file path, which also
@@ -528,6 +590,7 @@ CompileResult compile(const CompileConfig& cfg) {
         ast.insert(ast.begin(), stdlib_decls.begin(), stdlib_decls.end());
     }
     if (!res.errors.empty()) return res;
+    if (!synthesize_realm_main(ast, res.errors)) return res;
 
     // 4. AST dump
     if (cfg.emit == EmitKind::AST) {
@@ -1281,6 +1344,7 @@ CompileResult compile_xp(const CompileConfig& cfg) {
         ast.insert(ast.begin(), stdlib_decls.begin(), stdlib_decls.end());
     }
     if (!res.errors.empty()) return res;
+    if (!synthesize_realm_main(ast, res.errors)) return res;
 
     // ── Semantic Analysis ────────────────────────────────────────
     // A standalone pass (Parser → AST → Semantic Analyzer → Verified
@@ -1564,6 +1628,8 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
             }
         }
     }
+
+    if (!synthesize_realm_main(merged, res.errors)) return res;
 
     if (base_cfg.verbose)
         std::cout << "[multi] L:" << logic_nodes.size()
