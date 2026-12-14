@@ -1,0 +1,6 @@
+flux dark: bool = true
+fusion Bad {
+    Orbit {
+        Toggle(dark) { absorb "t" }
+    }
+}
