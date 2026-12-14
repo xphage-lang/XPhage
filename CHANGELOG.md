@@ -30,7 +30,10 @@ of the release notes, not an afterthought.
   is taken from the input objects (mixed-architecture inputs
   are a hard error); AArch64 PLT/GOT, copy relocations, TLS
   local-exec (`TPREL`) and initial-exec GOT slots, and
-  `JUMP26`/`LDST128` relocations are supported, so
+  `JUMP26`/`LDST128` relocations are supported, and
+  outline-atomic helpers (`__aarch64_cas8_acq_rel` and
+  friends) are synthesized by the linker so no libgcc
+  archive is needed, so
   `xphage build --backend=lysogen --target=aarch64-linux-gnu`
   cross-links from an x86_64 host given a target-architecture
   `libxprt.a` (`XPHAGE_CROSS_XPRT`) and the target sysroot lib
