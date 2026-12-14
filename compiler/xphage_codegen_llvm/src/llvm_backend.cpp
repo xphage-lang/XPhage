@@ -7197,9 +7197,14 @@ public:
             if (top->kind == NodeKind::ForgeDecl) gen_forge(*top);
         }
 
-        // Pass 2: forward-declare all pulses so mutual recursion works
+        // Pass 2: forward-declare all pulses so mutual recursion works.
+        // Extern declarations too: a realm pulse body (file-scope
+        // `realm AeonCoreX::Capsid` main calling stdlib sqrt) is
+        // generated in Pass 3 order, which the section split may
+        // place before the extern block. gen_extern is idempotent.
         for (auto& top : prog) {
             if (!top) continue;
+            if (top->kind == NodeKind::ExternDecl) gen_extern(*top);
             if (top->kind == NodeKind::PulseDecl ||
                 top->kind == NodeKind::AsyncPulseDecl) {
                 std::string nm = top->value.empty() ? "main" : top->value;
