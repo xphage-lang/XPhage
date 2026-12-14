@@ -23,6 +23,34 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Added
+
+- Lysogen linker: **AArch64 Linux executables** are now linked
+  by XPhage's own linker — no cross toolchain. The architecture
+  is taken from the input objects (mixed-architecture inputs
+  are a hard error); AArch64 PLT/GOT, copy relocations, TLS
+  local-exec (`TPREL`) and initial-exec GOT slots, and
+  `JUMP26`/`LDST128` relocations are supported, so
+  `xphage build --backend=lysogen --target=aarch64-linux-gnu`
+  cross-links from an x86_64 host given a target-architecture
+  `libxprt.a` (`XPHAGE_CROSS_XPRT`) and the target sysroot lib
+  dir via `-L` for copy-relocation sizing. `xphage link` also
+  gains `--interp=PATH`. Undefined data symbols whose copy size
+  cannot be found, and GOT relocations to local symbols, are
+  hard errors naming the symbol. macOS/Windows/BSD/Android/
+  musl builds still use the system linker driver.
+- Vulkan (`gfx` module): **custom SPIR-V shaders and offscreen
+  rendering**. `gfx_vk_compute_spirv_file` runs a caller-supplied
+  `.spv` compute shader over a compute buffer (documented
+  binding/push-constant contract), and render targets
+  (`gfx_vk_target_new`/`clear`/`triangle`/`render`/`pixel`)
+  draw colored triangles through a real graphics pipeline —
+  embedded vertex/fragment shaders, or a caller-supplied SPIR-V
+  fragment shader via `gfx_vk_target_fragment_file` — with
+  exact pixel readback. Missing or invalid shader files fail
+  loudly with a named error. No window surface/swapchain yet:
+  presentation is not claimed.
+
 ## [0.2.1] - 2026-12-14
 
 ### Added
