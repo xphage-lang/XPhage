@@ -417,7 +417,7 @@ The `crypt` module is implemented: SHA-256/512, HMAC-SHA256, AES-256-GCM, RSA (O
 
 ## Fusion UI — Roadmap
 
-Fusion UI is XPhage's planned native cross-platform GPU rendering framework — the centrepiece of the roadmap. **The `.xui` layer is real in the compiler today** (layer classification, validation, `split`, sibling discovery); the GPU framework behind it is future work, and no `fusion` program compiles yet. The API below is the **target design**, shown as illustration — not runnable code today.
+Fusion UI is XPhage's planned native cross-platform GPU rendering framework — the centrepiece of the roadmap. **The `.xui` layer is real in the compiler today** (layer classification, validation, `split`, sibling discovery, and compiler-native lowering of declarative `fusion` screens to the Fusion engine builder API, with a flux dependency observer re-rendering bound `Vision` text on flux change); the full GPU framework behind it is still future work. The API below is the **target design**; the declarative subset (`fusion`/`Orbit`/`Vision`/`Trigger`/`flux`/`emit`/`absorb`, weave chains) compiles today when the Fusion engine modules are part of the build.
 
 **Same `.xui` file → identical pixels everywhere** is the goal:
 
@@ -435,7 +435,8 @@ Same source →  Android  (Vulkan 1.2)
 **No Jetpack Compose. No SwiftUI. No HTML. No JVM. Own GPU engine.**
 
 ```xphage
-// screen.xui — TARGET API (roadmap, not runnable today)
+// screen.xui — TARGET API (declarative subset compiles today;
+// strand/elevation below are not lowered yet)
 
 flux count:    int = 0
 flux username: str = "Guest"
