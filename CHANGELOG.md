@@ -40,7 +40,6 @@ of the release notes, not an afterthought.
   error naming them); `realm AeonCoreX::Capsid { ... }` is
   also accepted as the block spelling. Ships with a Capsid
   project template (`templates/capsid/`) using the form.
-
 - WebAssembly target: `xphage build --backend=llvm
   --target=wasm32-wasi app.xp` cross-builds a WASI module
   (needs wasi-sdk via `XPHAGE_WASI_SDK` and the wasm32 runtime
@@ -56,7 +55,6 @@ of the release notes, not an afterthought.
   threads). The `wasm32-wasi` release archive ships the
   runtime + stdlib source only — no compiler binary, stated
   in its BUILD-INFO; a host compiler does the cross-build.
-
 - Compiler-native declarative `.xui` lowering with a flux
   reactive observer. A `.xui` file with `fusion Name { ... }`
   screens (Orbit/OrbitH/Signal/Mesh/Scaffold, Vision/Trigger/
@@ -76,6 +74,43 @@ of the release notes, not an afterthought.
   Toggle/Slider flux bindings, Image file paths) and a `.xui`
   build without the engine modules are hard `XP2100` errors
   naming the construct, never silent approximations.
+
+### Fixed
+
+- Vec element slots are fixed 8-byte words on every target.
+  The runtime allocated `sizeof(void*)` per slot, which is
+  half the slot width on 32-bit targets (wasm32): Vec growth
+  wrote out of bounds. Codegen now uses word-sized runtime
+  entry points (`xprt_vec_push_word` etc.) so int/float
+  elements are never truncated through a 32-bit pointer.
+- DragonFly BSD: connecting to a closed loopback port could
+  report success and reset immediately after, so a refused
+  HTTP connect surfaced as `connection_closed` (12) instead
+  of `connection_refused` (9). Connect now checks SO_ERROR
+  and the pending reset, and a reset at connect time maps
+  to kind 9 on every POSIX platform.
+- Negative literal global initializers (`shadow x: int = -1`,
+  likewise `atom`/`const`) now agree on every backend: the IR
+  lowering kept only the operator text, so XIL emitted
+  `= -;` and xil-native hard-errored while the transpiler and
+  LLVM backends worked. Surfaced by the .xui lowering's
+  bound-node globals.
+- Bitwise/shift operator precedence: `&`, `^`, and `|` now bind
+  tighter than `==`/`!=` (with `&` tighter than `^` tighter than
+  `|`), and shifts bind looser than `+`/`-`, so `a & 1 == 0` is
+  `(a & 1) == 0` on every backend instead of `a & (1 == 0)`.
+  The `split` re-serialiser now parenthesises operator
+  expressions so explicit grouping survives a split round-trip.
+- `~link` now resolves in every file of a multi-file build, not
+  only a single-file entry: a library module (or `.xh` logic
+  layer) can link the standard library module it uses itself,
+  modules still load at most once per compile, and a stdlib
+  typo in a non-entry module is XP2071 like anywhere else.
+
+## [0.2.0] - 2026-12-14
+
+### Added
+
 - Performance core. String append
   is amortized on every backend: `s += rhs` and `s = s + rhs`
   (identifier, forge field, and Vec element targets) grow the
@@ -111,7 +146,6 @@ of the release notes, not an afterthought.
   still panic by contract), and selective frame-slot zeroing.
   It is a bounded pass, not an SSA rewrite, and does not claim
   LLVM -O3-class code generation.
-
 - Language gaps closed. `EchoAgg<T>`
   carries an aggregate result (forge, `Vec`, `Map`, `Set`,
   enum, tuple) back across the task boundary with the same
@@ -146,7 +180,6 @@ of the release notes, not an afterthought.
   only `.`, negated classes, and literal bytes match; POSIX
   classes stay ASCII. The Thompson NFA/Pike VM and its
   linear-time guarantee are unchanged.
-
 - Tooling and platforms. The
   language server (`xphage lsp`) now does incremental document
   sync, document and workspace symbols, formatting, and
@@ -173,7 +206,6 @@ of the release notes, not an afterthought.
   ASCII, Latin-1, Greek, and Cyrillic. Patterns that relied
   on byte semantics for non-ASCII text will match
   differently; ASCII patterns are unchanged.
-
 - On the LLVM/native backends, copying a `str` (assignment,
   parameter, return, container insertion, closure capture) now
   copies the buffer, matching `std::string` value semantics on
@@ -184,35 +216,6 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
-- Vec element slots are fixed 8-byte words on every target.
-  The runtime allocated `sizeof(void*)` per slot, which is
-  half the slot width on 32-bit targets (wasm32): Vec growth
-  wrote out of bounds. Codegen now uses word-sized runtime
-  entry points (`xprt_vec_push_word` etc.) so int/float
-  elements are never truncated through a 32-bit pointer.
-- DragonFly BSD: connecting to a closed loopback port could
-  report success and reset immediately after, so a refused
-  HTTP connect surfaced as `connection_closed` (12) instead
-  of `connection_refused` (9). Connect now checks SO_ERROR
-  and the pending reset, and a reset at connect time maps
-  to kind 9 on every POSIX platform.
-- Negative literal global initializers (`shadow x: int = -1`,
-  likewise `atom`/`const`) now agree on every backend: the IR
-  lowering kept only the operator text, so XIL emitted
-  `= -;` and xil-native hard-errored while the transpiler and
-  LLVM backends worked. Surfaced by the .xui lowering's
-  bound-node globals.
-- Bitwise/shift operator precedence: `&`, `^`, and `|` now bind
-  tighter than `==`/`!=` (with `&` tighter than `^` tighter than
-  `|`), and shifts bind looser than `+`/`-`, so `a & 1 == 0` is
-  `(a & 1) == 0` on every backend instead of `a & (1 == 0)`.
-  The `split` re-serialiser now parenthesises operator
-  expressions so explicit grouping survives a split round-trip.
-- `~link` now resolves in every file of a multi-file build, not
-  only a single-file entry: a library module (or `.xh` logic
-  layer) can link the standard library module it uses itself,
-  modules still load at most once per compile, and a stdlib
-  typo in a non-entry module is XP2071 like anywhere else.
 - LLVM backend: mutating a default-constructed container field
   (`bag.items.push(x)`, `bag.m.set(k, v)`, `bag.s.add(x)` on a
   forge spawned without that field) now materialises the
@@ -304,7 +307,6 @@ of the release notes, not an afterthought.
   a dangling scratch register. LLVM `probe` on a directly
   constructed enum subject (`probe Shape.Circle(2)`) compiles
   now, matching the other backends.
-
 - FFI libc name collisions on the C++ backends: declaring
   e.g. `labs` or `getenv` in `extern "C"` at XPhage widths
   no longer redeclares the libc symbol at a conflicting width
@@ -343,7 +345,6 @@ of the release notes, not an afterthought.
   environment on the native backend. Panic and `?`
   early-return paths may leak temporaries on
   the LLVM backend; normal paths are deterministic.
-
 - `datetime` still has no timezone database and no
   local-time guessing: fixed UTC offsets only where explicit.
   A named zone needs embeddable, updatable tzdata with the
