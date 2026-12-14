@@ -7,11 +7,15 @@
 # --emit=obj. Where llvm-objdump is available the object must
 # disassemble as AArch64 with a frame prologue and ret; where
 # ld.lld is available one object must link (unresolved libc/xprt
-# symbols ignored: there is no AArch64 sysroot on an x86_64 host,
-# so execution there is NOT verified by this script — the
-# execution leg below runs on a real AArch64 host, the Linux
-# ARM64 CI runner). Unsupported constructs must hard-error
-# naming the construct, with no object.
+# symbols ignored). The Lysogen linker itself must also link
+# an AArch64 XCU object into an AArch64 ELF executable (own
+# linker, no cross toolchain) on any host, and must hard-error
+# on mixed-architecture inputs. Execution is NOT verified on
+# an x86_64 host by this script — the execution leg below
+# runs on a real AArch64 host (the Linux ARM64 CI runner),
+# where the same own-linker path produces the executables.
+# Unsupported constructs must hard-error naming the construct,
+# with no object.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$DIR/../.." && pwd)"
@@ -199,10 +203,80 @@ PYEOF
     fi
 done
 
+# Own-linker leg (any host): an AArch64 XCU object links with
+# `xphage link` alone into an AArch64 ELF executable — no cross
+# toolchain. Undefined xprt symbols become PLT entries, so the
+# result is checked structurally (e_machine, PT_INTERP, AArch64
+# dynamic relocation types), not executed here. Mixed-arch
+# inputs must hard-error naming both architectures.
+if "$XPHAGE" build --backend=lysogen --target=aarch64-linux-gnu \
+        --emit=xcu -o "$WORK/ownlink" "$DIR/cases/02_loops_recursion.xp" \
+        >"$WORK/build.log" 2>&1 &&
+   "$XPHAGE" link -o "$WORK/ownlink_exe" "$WORK/ownlink.xcu" \
+        >"$WORK/build.log" 2>&1 &&
+   python3 - "$WORK/ownlink_exe" <<'PYEOF'
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+assert d[:4] == b"\x7fELF" and d[4] == 2, "not ELF64"
+assert struct.unpack("<H", d[16:18])[0] == 2, "not ET_EXEC"
+assert struct.unpack("<H", d[18:20])[0] == 183, "not EM_AARCH64"
+phoff = struct.unpack("<Q", d[32:40])[0]
+phentsize, phnum = struct.unpack("<HH", d[54:58])
+interp = None; dyn = None
+for i in range(phnum):
+    o = phoff + i * phentsize
+    ptype, _flags = struct.unpack("<II", d[o:o+8])
+    off, _va, _pa, filesz = struct.unpack("<QQQQ", d[o+8:o+40])
+    if ptype == 3: interp = d[off:off+filesz].rstrip(b"\0").decode()
+    if ptype == 2: dyn = (off, filesz)
+assert interp == "/lib/ld-linux-aarch64.so.1", f"interp={interp}"
+# Walk PT_DYNAMIC for DT_RELA/DT_RELASZ; every dynamic reloc
+# type must be an AArch64 type (COPY/GLOB_DAT/JUMP_SLOT/...).
+tags = {}
+off, filesz = dyn
+for o in range(off, off + filesz, 16):
+    tag, val = struct.unpack("<qQ", d[o:o+16])
+    if tag == 0: break
+    tags[tag] = val
+rela_va, relasz = tags[7], tags[8]
+# ET_EXEC image is loaded at 0x400000 with file offset = va-0x400000
+# for the RX segment holding .rela.dyn.
+rela_off = rela_va - 0x400000
+types = set()
+for o in range(rela_off, rela_off + relasz, 24):
+    info = struct.unpack("<Q", d[o+8:o+16])[0]
+    types.add(info & 0xffffffff)
+assert types and types <= {257, 1024, 1025, 1026, 1030}, types
+assert 1026 in types, "no R_AARCH64_JUMP_SLOT dynamic relocs"
+PYEOF
+then
+    echo "  ok   own linker: AArch64 XCU -> AArch64 ELF executable (interp + JUMP_SLOT relocs)"
+    PASS=$((PASS+1))
+else
+    echo "  FAIL own linker AArch64 link"; sed 's/^/      /' "$WORK/build.log"
+    FAIL=$((FAIL+1))
+fi
+if "$XPHAGE" build --backend=lysogen --target=x86_64-linux-gnu \
+        --emit=xcu -o "$WORK/ownlink_x86" "$DIR/cases/02_loops_recursion.xp" \
+        >"$WORK/build.log" 2>&1 &&
+   "$XPHAGE" link -o "$WORK/mixed_exe" "$WORK/ownlink.xcu" \
+        "$WORK/ownlink_x86.xcu" >"$WORK/build.log" 2>&1; then
+    echo "  FAIL mixed-architecture link succeeded (expected hard error)"
+    FAIL=$((FAIL+1))
+elif grep -qi "mixed architectures" "$WORK/build.log"; then
+    echo "  ok   own linker: mixed-architecture inputs hard-error"
+    PASS=$((PASS+1))
+else
+    echo "  FAIL mixed-architecture link failed without naming it"
+    sed 's/^/      /' "$WORK/build.log"
+    FAIL=$((FAIL+1))
+fi
+
 # Execution leg: only on a real AArch64 host (the Linux ARM64 CI
-# runner). Each case is built to a native executable
-# (host cc + host libxprt.a) and run; stdout and exit code must
-# match the transpiler oracle (or the case's .expected/.exit).
+# runner). Each case is built to a native executable by the
+# Lysogen linker itself (XCU + host libxprt.a, no cc/ld) and
+# run; stdout and exit code must match the transpiler oracle
+# (or the case's .expected/.exit).
 if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
     for name in $CASES; do
         if ! "$XPHAGE" build --backend=lysogen \
