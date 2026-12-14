@@ -7920,7 +7920,7 @@ bool link_binary(const std::vector<std::string>& objs,
     // xprt's net primitives are Winsock2-backed on Windows.
     cmd += " -lws2_32";
 #endif
-#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__) && !defined(__DragonFly__)
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__) && !defined(__DragonFly__)
     // libstdc++fs is GCC-only; Apple Clang/libc++ has no such
     // library (see XP_FS_LINK_LIB in interface.cpp).
     cmd += " -lstdc++fs";
