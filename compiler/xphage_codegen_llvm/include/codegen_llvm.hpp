@@ -60,7 +60,8 @@ bool link_binary(const std::vector<std::string>& objs,
                  const std::string&              xprt_lib,
                  const std::string&              output_bin,
                  bool                            verbose = false,
-                 const std::vector<std::string>& extra_libs = {});
+                 const std::vector<std::string>& extra_libs = {},
+                 const std::string&              target_triple = "");
 
 bool        is_available();
 std::string llvm_version_str();
