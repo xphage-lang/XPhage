@@ -1,0 +1,93 @@
+// Big-program benchmark: log analytics over 300k generated
+// records — LCG generation, forge records in a Vec, per-category
+// aggregation in a Map, word-frequency counting, sorted-key
+// report building by string append. The Kotlin twin
+// (big_program.kt) runs the identical algorithm and must print
+// the identical checksum.
+~link "collections"
+~link "string"
+
+forge Record {
+    ts: int = 0
+    category: int = 0
+    word: str = ""
+    value: int = 0
+}
+
+pulse lcg_next(state: int) -> int {
+    // 64-bit LCG (Knuth constants), overflow wraps.
+    return state * 6364136223846793005 + 1442695040888963407
+}
+
+pulse main() {
+    shadow words = spawn Vec<str> { }
+    words.push("alpha") words.push("bravo") words.push("capsid")
+    words.push("delta") words.push("echo") words.push("flux")
+    words.push("gamma") words.push("harbor") words.push("ion")
+    words.push("jade") words.push("karma") words.push("lumen")
+    words.push("mesa") words.push("nova") words.push("onyx")
+    words.push("phage")
+
+    shadow records = spawn Vec<Record> { }
+    shadow state = 88172645463325252
+    shadow i = 0
+    while i < 300000 {
+        state = lcg_next(state)
+        shadow r = state
+        if r < 0 { r = 0 - r }
+        shadow rec = spawn Record { }
+        rec.ts = i
+        rec.category = r % 24
+        rec.word = words.get((r / 24) % 16)
+        rec.value = (r / 384) % 1000
+        records.push(rec)
+        i += 1
+    }
+
+    shadow cat_total = spawn Map<int, int> { }
+    shadow cat_count = spawn Map<int, int> { }
+    shadow word_freq = spawn Map<str, int> { }
+    shadow grand = 0
+    shadow j = 0
+    while j < records.len() {
+        shadow rec = records.get(j)
+        if cat_total.has(rec.category) {
+            cat_total.set(rec.category, cat_total.get(rec.category) + rec.value)
+            cat_count.set(rec.category, cat_count.get(rec.category) + 1)
+        } else {
+            cat_total.set(rec.category, rec.value)
+            cat_count.set(rec.category, 1)
+        }
+        if word_freq.has(rec.word) {
+            word_freq.set(rec.word, word_freq.get(rec.word) + 1)
+        } else {
+            word_freq.set(rec.word, 1)
+        }
+        grand += rec.value
+        j += 1
+    }
+
+    shadow report = ""
+    shadow cats = map_keys_sorted(cat_total)
+    shadow k = 0
+    while k < cats.len() {
+        shadow c = cats.get(k)
+        report += f"cat{c}={cat_total.get(c)}/{cat_count.get(c)};"
+        k += 1
+    }
+    shadow wkeys = map_keys_sorted(word_freq)
+    shadow m = 0
+    while m < wkeys.len() {
+        shadow w = wkeys.get(m)
+        report += f"{w}={word_freq.get(w)};"
+        m += 1
+    }
+
+    shadow checksum = grand
+    shadow n = 0
+    while n < report.len() {
+        checksum = checksum * 31 + cast(report.byte_at(n), int)
+        n += 1
+    }
+    beam f"records={records.len()} grand={grand} report_len={report.len()} checksum={checksum}"
+}
