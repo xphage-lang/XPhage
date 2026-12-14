@@ -104,6 +104,14 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
+- Android archives now link libc++ statically: the v0.2.1
+  Android compiler dynamically needed `libc++_shared.so`,
+  which is neither an Android system library nor shipped in
+  the archive, so it could not start on a device or in
+  Termux. The Android build now fails if the binary needs
+  any non-system library, and `install.sh` prints the real
+  loader error when the installed binary does not run.
+
 - macOS linking of generated programs: extern asm labels now
   carry the Mach-O leading underscore on Apple platforms
   (`_xprt_sys_pid`), where the bare ELF spelling left every
