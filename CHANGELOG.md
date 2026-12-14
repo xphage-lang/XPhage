@@ -23,6 +23,16 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Fixed
+
+- Explicit stdlib files plus `~link` merge once on Windows too:
+  the already-loaded check now normalises backslash span paths
+  (`D:\...\library\crypt\crypt.xh`) and relative paths
+  (`library/os/os.xh`) before matching, instead of merging a
+  second copy and failing with XP2010 duplicate definitions.
+  This unblocks building XPM (and any explicit-stdlib build) on
+  Windows with the released compiler.
+
 ## [0.2.2] - 2026-12-14
 
 ### Added

@@ -1144,7 +1144,16 @@ static Program resolve_stdlib_links(const Program& prog,
     // not merge a second copy (duplicate-definition errors).
     for (auto& n : prog) {
         if (!n || n->span.file.empty()) continue;
-        const std::string& f = n->span.file;
+        // Windows span paths use backslashes (explicit stdlib files
+        // passed as D:\...\library\crypt\crypt.xh); normalise so
+        // the suffix check below matches on every platform —
+        // without this, ~link merged a second copy on Windows and
+        // every explicit-stdlib build failed XP2010.
+        std::string f = n->span.file;
+        for (auto& c : f) if (c == '\\') c = '/';
+        // A relative explicit path (library/os/os.xh) has no
+        // leading slash for the suffix to anchor on.
+        if (f.empty() || f[0] != '/') f = "/" + f;
         for (auto& mod : stdlib_module_names()) {
             std::string suffix = "/library/" + mod + "/" + mod + ".xh";
             if (f.size() >= suffix.size() &&
