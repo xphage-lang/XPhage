@@ -153,6 +153,33 @@ of the release notes, not an afterthought.
   modules still load at most once per compile, and a stdlib
   typo in a non-entry module is XP2071 like anywhere else.
 
+### Changed
+
+- Map/Set hot path: single seeded splitmix hash with 50% load
+  growth. Measured `map_ops` (median of 5, same machine,
+  checksum identical): 113 ms transpiler against C 41 ms,
+  Rust 98 ms and Kotlin 401 ms in the rerun recorded in
+  `benchmarks/RESULTS.md` — improved, still behind C/Rust,
+  stated plainly.
+
+### Known gaps
+
+- No Rust-level lifetime/aliasing proof yet: ownership
+  checking is a deeper proven subset (branch-aware moved
+  state, forwarded-ref and borrowed-to-`own` diagnostics),
+  not a full proof.
+- The Lysogen linker targets Linux x86_64; AArch64 XCU
+  emission works but AArch64 linking still needs a cross
+  toolchain. Android archives are NDK cross-compiled
+  (transpiler+XIL+Lysogen codegen, no LLVM backend in that
+  build) and real-device execution proof is stated at the
+  level reached, never implied. CheriBSD remains audit-only.
+- `datetime` has no time-zone database (UTC + fixed offset),
+  regex has no grapheme clusters, `EchoAgg` needs an explicit
+  type, and FFI is C-shape only. WASM sandbox limits
+  (networking, subprocesses, dlopen-backed TLS/crypt/gfx) are
+  explicit errors.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
