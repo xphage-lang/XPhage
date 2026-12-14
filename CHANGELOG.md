@@ -25,6 +25,22 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- WebAssembly target: `xphage build --backend=llvm
+  --target=wasm32-wasi app.xp` cross-builds a WASI module
+  (needs wasi-sdk via `XPHAGE_WASI_SDK` and the wasm32 runtime
+  archive, `make xprt-wasm` or the `wasm32-wasi` release
+  archive). Programs run under any WASI host (Node, wasmtime,
+  browsers with a WASI shim) with stdout, exit codes and
+  preopened-directory file IO; declarative `.xui` + flux apps
+  build and run the same way. Wasm builds default to -O2.
+  Sandbox limits are explicit errors, never silent stubs:
+  networking reports IoError kind 8, and subprocesses /
+  dlopen-backed TLS, crypt and gfx fail loudly. Threads use
+  wasi-libc's emulated pthread (spawn does not create real
+  threads). The `wasm32-wasi` release archive ships the
+  runtime + stdlib source only — no compiler binary, stated
+  in its BUILD-INFO; a host compiler does the cross-build.
+
 - Compiler-native declarative `.xui` lowering with a flux
   reactive observer. A `.xui` file with `fusion Name { ... }`
   screens (Orbit/OrbitH/Signal/Mesh/Scaffold, Vision/Trigger/
@@ -152,6 +168,18 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
+- Vec element slots are fixed 8-byte words on every target.
+  The runtime allocated `sizeof(void*)` per slot, which is
+  half the slot width on 32-bit targets (wasm32): Vec growth
+  wrote out of bounds. Codegen now uses word-sized runtime
+  entry points (`xprt_vec_push_word` etc.) so int/float
+  elements are never truncated through a 32-bit pointer.
+- DragonFly BSD: connecting to a closed loopback port could
+  report success and reset immediately after, so a refused
+  HTTP connect surfaced as `connection_closed` (12) instead
+  of `connection_refused` (9). Connect now checks SO_ERROR
+  and the pending reset, and a reset at connect time maps
+  to kind 9 on every POSIX platform.
 - Negative literal global initializers (`shadow x: int = -1`,
   likewise `atom`/`const`) now agree on every backend: the IR
   lowering kept only the operator text, so XIL emitted
