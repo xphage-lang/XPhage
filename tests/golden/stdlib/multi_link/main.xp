@@ -1,0 +1,4 @@
+// Entry file: deliberately no ~link — helper.xp brings "math".
+pulse main() {
+    beam hyp(3.0, 4.0)
+}
