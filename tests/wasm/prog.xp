@@ -1,0 +1,26 @@
+~link "io"
+~link "math"
+~link "collections"
+flux counter: int = 0
+forge Point { x: int y: int }
+pulse main() -> int {
+    shadow v = spawn Vec<int> { }
+    shadow i = 0
+    while i < 10000 { v.push(i) i += 1 }
+    shadow total = 0
+    shadow j = 0
+    while j < v.len() { total += v[j] % 7 j += 1 }
+    counter = total
+    shadow m = spawn Map<str, int> { }
+    m.set("alpha", 1)
+    atom alpha = m.get("alpha")
+    shadow p = spawn Point { x: 3, y: 4 }
+    shadow s = "xphage"
+    s += "-wasm"
+    beam f"s={s} total={total} counter={counter} alpha={alpha} dist2={p.x * p.x + p.y * p.y} sqrt={sqrt(144.0)}"
+    probe io_write("out.txt", "written by wasm") {
+        diverge Result.Ok(w) -> beam "io_write done"
+        diverge Result.Err(e) -> beam f"io_write err {e.kind}"
+    }
+    return 0
+}
