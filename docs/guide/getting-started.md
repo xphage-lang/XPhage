@@ -80,7 +80,7 @@ modules (implemented in XPhage, all main backends): `core`, `string`,
 URL fetch + redirects, concurrent server, binary-safe payloads), `crypt` (hashing/HMAC/AES-GCM/RSA/Ed25519/X25519/random/
 UUID/encoding via runtime-loaded OpenSSL), `task` (OS-thread
 concurrency: spawn/join, channels, atomic int, mutex) and `gfx`
-(window + 2D/GL drawing and Vulkan enumeration/compute over
+(window + 2D/GL drawing and Vulkan enumeration/compute/offscreen rendering over
 runtime-loaded SDL2/OpenGL/Vulkan). Declared-only stubs
 (signatures exist, calling them is a compile-time error): `ai`,
 `solver`.
