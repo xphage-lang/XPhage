@@ -20,7 +20,7 @@
 # ============================================================
 
 # ── Build stage ───────────────────────────────────────────────
-FROM ubuntu:24.04 AS build
+FROM ubuntu:26.04 AS build
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -103,7 +103,7 @@ RUN mkdir -p /tmp/smoke && cd /tmp/smoke \
        esac
 
 # ── Runtime stage ─────────────────────────────────────────────
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 ARG XPHAGE_VERSION=0.2.3
 LABEL org.opencontainers.image.title="XPhage"
