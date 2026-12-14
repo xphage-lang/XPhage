@@ -6225,9 +6225,14 @@ void xprt_gfx_audio_free(int64_t handle) {
 // ─────────────────────────────────────────────────────────────
 // Vulkan primitives (gfx module): runtime-loaded loader
 // (libvulkan.so.1 / vulkan-1.dll / libvulkan.dylib via MoltenVK),
-// instance + device enumeration, and a compute buffer whose
-// elements are multiplied on-device by an embedded SPIR-V
-// shader. No swapchain/rendering yet -- stated, not stubbed.
+// instance + device enumeration, compute buffers (embedded
+// multiply shader or a caller-supplied SPIR-V compute shader),
+// and offscreen graphics rendering: a render target with a
+// clear color and colored triangles (embedded vertex/fragment
+// shaders, or a caller-supplied SPIR-V fragment shader), read
+// back to host pixels. No window surface/swapchain yet --
+// presentation needs a platform surface, which is stated, not
+// stubbed; offscreen rendering is the verifiable core.
 // ─────────────────────────────────────────────────────────────
 typedef void* XpVkHandle;
 static struct {
@@ -6272,6 +6277,24 @@ static struct {
     void (*CmdDispatch)(XpVkHandle, uint32_t, uint32_t, uint32_t);
     int32_t (*QueueSubmit)(XpVkHandle, uint32_t, const void*, XpVkHandle);
     int32_t (*QueueWaitIdle)(XpVkHandle);
+    int32_t (*CreateImage)(XpVkHandle, const void*, const void*, XpVkHandle*);
+    void (*DestroyImage)(XpVkHandle, XpVkHandle, const void*);
+    void (*GetImageMemoryRequirements)(XpVkHandle, XpVkHandle, void*);
+    int32_t (*BindImageMemory)(XpVkHandle, XpVkHandle, XpVkHandle, uint64_t);
+    int32_t (*CreateImageView)(XpVkHandle, const void*, const void*, XpVkHandle*);
+    void (*DestroyImageView)(XpVkHandle, XpVkHandle, const void*);
+    int32_t (*CreateRenderPass)(XpVkHandle, const void*, const void*, XpVkHandle*);
+    void (*DestroyRenderPass)(XpVkHandle, XpVkHandle, const void*);
+    int32_t (*CreateFramebuffer)(XpVkHandle, const void*, const void*, XpVkHandle*);
+    void (*DestroyFramebuffer)(XpVkHandle, XpVkHandle, const void*);
+    int32_t (*CreateGraphicsPipelines)(XpVkHandle, XpVkHandle, uint32_t, const void*, const void*, XpVkHandle*);
+    void (*CmdBeginRenderPass)(XpVkHandle, const void*, uint32_t);
+    void (*CmdEndRenderPass)(XpVkHandle);
+    void (*CmdDraw)(XpVkHandle, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*CmdSetViewport)(XpVkHandle, uint32_t, uint32_t, const void*);
+    void (*CmdSetScissor)(XpVkHandle, uint32_t, uint32_t, const void*);
+    void (*CmdBindVertexBuffers)(XpVkHandle, uint32_t, uint32_t, const XpVkHandle*, const uint64_t*);
+    void (*CmdCopyImageToBuffer)(XpVkHandle, XpVkHandle, uint32_t, XpVkHandle, uint32_t, const void*);
     int32_t (*EnumerateInstanceVersion)(uint32_t*); /* optional */
 } xp_vk;
 
@@ -6283,6 +6306,9 @@ static XpVkHandle xp_vk_device = NULL;
 static XpVkHandle xp_vk_queue = NULL;
 static uint32_t xp_vk_queue_family = 0;
 static int xp_vk_phys_index = -1;
+static int xp_vk_has_graphics = 0;
+static void xp_vk_free_all_buffers(void);
+static void xp_vk_free_all_targets(void);
 static char xp_vk_name_buf[256] = "";
 static char xp_vk_version_buf[32] = "";
 
@@ -6343,6 +6369,16 @@ static int xp_vk_load_locked(void) {
     XP_VK_SYM(CmdBindDescriptorSets); XP_VK_SYM(CmdPushConstants);
     XP_VK_SYM(CmdDispatch); XP_VK_SYM(QueueSubmit);
     XP_VK_SYM(QueueWaitIdle);
+    XP_VK_SYM(CreateImage); XP_VK_SYM(DestroyImage);
+    XP_VK_SYM(GetImageMemoryRequirements); XP_VK_SYM(BindImageMemory);
+    XP_VK_SYM(CreateImageView); XP_VK_SYM(DestroyImageView);
+    XP_VK_SYM(CreateRenderPass); XP_VK_SYM(DestroyRenderPass);
+    XP_VK_SYM(CreateFramebuffer); XP_VK_SYM(DestroyFramebuffer);
+    XP_VK_SYM(CreateGraphicsPipelines);
+    XP_VK_SYM(CmdBeginRenderPass); XP_VK_SYM(CmdEndRenderPass);
+    XP_VK_SYM(CmdDraw); XP_VK_SYM(CmdSetViewport);
+    XP_VK_SYM(CmdSetScissor); XP_VK_SYM(CmdBindVertexBuffers);
+    XP_VK_SYM(CmdCopyImageToBuffer);
     xp_vk.EnumerateInstanceVersion =
         (void*)xp_dl_sym(lib, "vkEnumerateInstanceVersion");
     if (!ok) {
@@ -6396,11 +6432,14 @@ int64_t xprt_vk_init(void) {
 }
 
 void xprt_vk_shutdown(void) {
+    xp_vk_free_all_buffers();
+    xp_vk_free_all_targets();
     if (xp_vk_device) { xp_vk.DestroyDevice(xp_vk_device, NULL); xp_vk_device = NULL; }
     if (xp_vk_instance) { xp_vk.DestroyInstance(xp_vk_instance, NULL); xp_vk_instance = NULL; }
     xp_vk_nphys = 0;
     xp_vk_phys_index = -1;
     xp_vk_queue = NULL;
+    xp_vk_has_graphics = 0;
 }
 int64_t xprt_vk_device_count(void) {
     if (!xp_vk_instance && !xprt_vk_init()) return 0;
@@ -6434,39 +6473,47 @@ const char* xprt_vk_api_version(void) {
     return xp_vk_version_buf;
 }
 
-/* Logical device on the first physical device with a compute
-   queue; created lazily by the first compute buffer. */
+/* Logical device, created lazily by the first compute buffer
+   or render target. Prefers a queue family with both graphics
+   and compute (rendering + compute on one queue); falls back
+   to compute-only, in which case rendering fails loudly. */
 static int xp_vk_ensure_device(void) {
     if (xp_vk_device) return 1;
     if (!xp_vk_instance && !xprt_vk_init()) return 0;
-    for (int i = 0; i < xp_vk_nphys; i++) {
-        uint32_t nq = 0;
-        xp_vk.GetPhysicalDeviceQueueFamilyProperties(xp_vk_phys[i], &nq, NULL);
-        if (nq == 0 || nq > 64) continue;
-        uint8_t qprops[64 * 24];
-        xp_vk.GetPhysicalDeviceQueueFamilyProperties(xp_vk_phys[i], &nq, qprops);
-        for (uint32_t q = 0; q < nq; q++) {
-            uint32_t flags;
-            memcpy(&flags, qprops + q * 24, 4);
-            if (!(flags & 0x2 /* VK_QUEUE_COMPUTE_BIT */)) continue;
-            float prio = 1.0f;
-            struct { uint32_t sType; const void* pNext; uint32_t flags;
-                     uint32_t family; uint32_t count;
-                     const float* priorities; } qci =
-                { 2, NULL, 0, q, 1, &prio };
-            struct { uint32_t sType; const void* pNext; uint32_t flags;
-                     uint32_t queueCount; const void* queues;
-                     uint32_t layerCount; const char* const* layers;
-                     uint32_t extCount; const char* const* exts;
-                     const void* features; } dci =
-                { 3, NULL, 0, 1, &qci, 0, NULL, 0, NULL, NULL };
-            int32_t r = xp_vk.CreateDevice(xp_vk_phys[i], &dci, NULL,
-                                           &xp_vk_device);
-            if (r != 0) return (int)xp_vk_fail("Vulkan device creation failed", r);
-            xp_vk_phys_index = i;
-            xp_vk_queue_family = q;
-            xp_vk.GetDeviceQueue(xp_vk_device, q, 0, &xp_vk_queue);
-            return 1;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < xp_vk_nphys; i++) {
+            uint32_t nq = 0;
+            xp_vk.GetPhysicalDeviceQueueFamilyProperties(xp_vk_phys[i], &nq, NULL);
+            if (nq == 0 || nq > 64) continue;
+            uint8_t qprops[64 * 24];
+            xp_vk.GetPhysicalDeviceQueueFamilyProperties(xp_vk_phys[i], &nq, qprops);
+            for (uint32_t q = 0; q < nq; q++) {
+                uint32_t flags;
+                memcpy(&flags, qprops + q * 24, 4);
+                int compute = (flags & 0x2) != 0;   /* COMPUTE */
+                int graphics = (flags & 0x1) != 0;  /* GRAPHICS */
+                if (!compute) continue;
+                if (pass == 0 && !graphics) continue;
+                float prio = 1.0f;
+                struct { uint32_t sType; const void* pNext; uint32_t flags;
+                         uint32_t family; uint32_t count;
+                         const float* priorities; } qci =
+                    { 2, NULL, 0, q, 1, &prio };
+                struct { uint32_t sType; const void* pNext; uint32_t flags;
+                         uint32_t queueCount; const void* queues;
+                         uint32_t layerCount; const char* const* layers;
+                         uint32_t extCount; const char* const* exts;
+                         const void* features; } dci =
+                    { 3, NULL, 0, 1, &qci, 0, NULL, 0, NULL, NULL };
+                int32_t r = xp_vk.CreateDevice(xp_vk_phys[i], &dci, NULL,
+                                               &xp_vk_device);
+                if (r != 0) return (int)xp_vk_fail("Vulkan device creation failed", r);
+                xp_vk_phys_index = i;
+                xp_vk_queue_family = q;
+                xp_vk_has_graphics = graphics;
+                xp_vk.GetDeviceQueue(xp_vk_device, q, 0, &xp_vk_queue);
+                return 1;
+            }
         }
     }
     snprintf(xp_vk_err, sizeof xp_vk_err,
@@ -6570,6 +6617,73 @@ void xprt_vk_buffer_free(int64_t handle) {
     free(xp_vk_buffers[handle - 1].host);
     memset(&xp_vk_buffers[handle - 1], 0, sizeof xp_vk_buffers[0]);
 }
+static void xp_vk_free_all_buffers(void) {
+    for (int i = 1; i <= XP_VK_MAX_BUFFERS; i++) xprt_vk_buffer_free(i);
+}
+
+/* First memory type in typeBits with all required flags, or
+   -1. required=0 accepts any type in the mask. */
+static int xp_vk_memory_type(uint32_t type_bits, uint32_t required) {
+    uint8_t memprops[1024];
+    memset(memprops, 0, sizeof memprops);
+    xp_vk.GetPhysicalDeviceMemoryProperties(xp_vk_phys[xp_vk_phys_index],
+                                            memprops);
+    uint32_t type_count;
+    memcpy(&type_count, memprops, 4);
+    for (uint32_t i = 0; i < type_count && i < 32; i++) {
+        uint32_t pflags;
+        memcpy(&pflags, memprops + 4 + i * 8, 4);
+        if ((type_bits & (1u << i)) && (pflags & required) == required)
+            return (int)i;
+    }
+    return -1;
+}
+
+/* Load a SPIR-V module from a file: size must be a nonzero
+   multiple of 4 and the magic must match; anything else is a
+   loud error naming the file, never a silent no-op. Caller
+   frees *out_words. */
+static int xp_vk_load_spirv(const char* path, uint32_t** out_words,
+                            size_t* out_bytes) {
+    *out_words = NULL; *out_bytes = 0;
+    if (!path || !*path) {
+        snprintf(xp_vk_err, sizeof xp_vk_err, "vk shader: empty path");
+        return 0;
+    }
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        snprintf(xp_vk_err, sizeof xp_vk_err,
+                 "vk shader: cannot open SPIR-V file '%s'", path);
+        return 0;
+    }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size <= 0 || size % 4 != 0 || size > 64 * 1024 * 1024) {
+        fclose(f);
+        snprintf(xp_vk_err, sizeof xp_vk_err,
+                 "vk shader: '%s' is not a SPIR-V module (size %ld)",
+                 path, size);
+        return 0;
+    }
+    uint32_t* words = (uint32_t*)malloc((size_t)size);
+    if (!words || fread(words, 1, (size_t)size, f) != (size_t)size) {
+        free(words); fclose(f);
+        snprintf(xp_vk_err, sizeof xp_vk_err,
+                 "vk shader: cannot read SPIR-V file '%s'", path);
+        return 0;
+    }
+    fclose(f);
+    if (words[0] != 0x07230203u) {
+        free(words);
+        snprintf(xp_vk_err, sizeof xp_vk_err,
+                 "vk shader: '%s' has no SPIR-V magic (compile GLSL/HLSL "
+                 "to .spv first, e.g. glslangValidator -V)", path);
+        return 0;
+    }
+    *out_words = words; *out_bytes = (size_t)size;
+    return 1;
+}
 
 /* Embedded SPIR-V (hand-assembled, no shader compiler needed):
      layout(local_size_x=64) in;
@@ -6580,7 +6694,13 @@ void xprt_vk_buffer_free(int64_t handle) {
 static const uint32_t xp_vk_mul_spirv[] = {
 0x7230203, 0x10000, 0x0, 0x28, 0x0, 0x20011, 0x1, 0x3000e, 0x0, 0x1, 0x8000f, 0x5, 0x16, 0x6e69616d, 0x0, 0x10, 0xa, 0xd, 0x60010, 0x16, 0x11, 0x40, 0x1, 0x1, 0x40047, 0x10, 0xb, 0x1c, 0x40047, 0x7, 0x6, 0x4, 0x30047, 0x8, 0x2, 0x50048, 0x8, 0x0, 0x23, 0x0, 0x40047, 0xa, 0x22, 0x0, 0x40047, 0xa, 0x21, 0x0, 0x30047, 0xb, 0x2, 0x50048, 0xb, 0x0, 0x23, 0x0, 0x50048, 0xb, 0x1, 0x23, 0x4, 0x20013, 0x1, 0x20014, 0x2, 0x40015, 0x3, 0x20, 0x1, 0x40015, 0x4, 0x20, 0x0, 0x30021, 0x5, 0x1, 0x3001d, 0x7, 0x3, 0x3001e, 0x8, 0x7, 0x40020, 0x9, 0xc, 0x8, 0x4003b, 0x9, 0xa, 0xc, 0x4001e, 0xb, 0x3, 0x3, 0x40020, 0xc, 0x9, 0xb, 0x4003b, 0xc, 0xd, 0x9, 0x40017, 0xe, 0x4, 0x3, 0x40020, 0xf, 0x1, 0xe, 0x4003b, 0xf, 0x10, 0x1, 0x4002b, 0x3, 0x11, 0x0, 0x4002b, 0x3, 0x12, 0x1, 0x40020, 0x14, 0xc, 0x3, 0x40020, 0x15, 0x9, 0x3, 0x50036, 0x1, 0x16, 0x0, 0x5, 0x200f8, 0x17, 0x4003d, 0xe, 0x18, 0x10, 0x50051, 0x4, 0x19, 0x18, 0x0, 0x4007c, 0x3, 0x1a, 0x19, 0x50041, 0x15, 0x1b, 0xd, 0x12, 0x4003d, 0x3, 0x1c, 0x1b, 0x500b1, 0x2, 0x1d, 0x1a, 0x1c, 0x300f7, 0x1f, 0x0, 0x400fa, 0x1d, 0x1e, 0x1f, 0x200f8, 0x1e, 0x60041, 0x14, 0x20, 0xa, 0x11, 0x19, 0x4003d, 0x3, 0x21, 0x20, 0x50041, 0x15, 0x22, 0xd, 0x11, 0x4003d, 0x3, 0x23, 0x22, 0x50084, 0x3, 0x24, 0x21, 0x23, 0x3003e, 0x20, 0x24, 0x200f9, 0x1f, 0x200f8, 0x1f, 0x100fd, 0x10038};
 
-int64_t xprt_vk_compute_mul(int64_t handle, int64_t factor) {
+/* Shared compute dispatch: binding 0 is the int32 storage
+   buffer, push constants are {int32 push; int32 count}. The
+   embedded multiply shader and caller-supplied SPIR-V both use
+   exactly this contract. */
+static int64_t xp_vk_dispatch(int64_t handle, const uint32_t* spirv,
+                              size_t spirv_bytes, uint32_t groups_x,
+                              int64_t push_value) {
     if (handle < 1 || handle > XP_VK_MAX_BUFFERS ||
         !xp_vk_buffers[handle - 1].host) {
         snprintf(xp_vk_err, sizeof xp_vk_err, "vk compute: unknown buffer handle");
@@ -6602,7 +6722,7 @@ int64_t xprt_vk_compute_mul(int64_t handle, int64_t factor) {
     int64_t ok = 0;
     struct { uint32_t sType; const void* pNext; uint32_t flags;
              size_t codeSize; const uint32_t* code; } smci =
-        { 16, NULL, 0, sizeof xp_vk_mul_spirv, xp_vk_mul_spirv };
+        { 16, NULL, 0, spirv_bytes, spirv };
     r = xp_vk.CreateShaderModule(xp_vk_device, &smci, NULL, &shader);
     if (r != 0) { xp_vk_fail("Vulkan shader module creation failed", r); goto done; }
     struct { uint32_t binding; uint32_t type; uint32_t count;
@@ -6674,9 +6794,9 @@ int64_t xprt_vk_compute_mul(int64_t handle, int64_t factor) {
     xp_vk.CmdBindPipeline(cmd, 1 /* COMPUTE */, pipeline);
     xp_vk.CmdBindDescriptorSets(cmd, 1, layout, 0, 1, &set, 0, NULL);
     struct { int32_t factor; int32_t count; } pc =
-        { (int32_t)factor, (int32_t)count };
+        { (int32_t)push_value, (int32_t)count };
     xp_vk.CmdPushConstants(cmd, layout, 0x20, 0, 8, &pc);
-    xp_vk.CmdDispatch(cmd, (uint32_t)((count + 63) / 64), 1, 1);
+    xp_vk.CmdDispatch(cmd, groups_x, 1, 1);
     r = xp_vk.EndCommandBuffer(cmd);
     if (r != 0) { xp_vk_fail("Vulkan command end failed", r); goto done; }
     struct { uint32_t sType; const void* pNext; uint32_t waitCount;
@@ -6702,5 +6822,538 @@ done:
     if (pool) xp_vk.DestroyDescriptorPool(xp_vk_device, pool, NULL);
     if (set_layout) xp_vk.DestroyDescriptorSetLayout(xp_vk_device, set_layout, NULL);
     if (shader) xp_vk.DestroyShaderModule(xp_vk_device, shader, NULL);
+    return ok;
+}
+
+int64_t xprt_vk_compute_mul(int64_t handle, int64_t factor) {
+    if (handle < 1 || handle > XP_VK_MAX_BUFFERS ||
+        !xp_vk_buffers[handle - 1].host) {
+        snprintf(xp_vk_err, sizeof xp_vk_err, "vk compute: unknown buffer handle");
+        return 0;
+    }
+    uint32_t groups = (uint32_t)((xp_vk_buffers[handle - 1].count + 63) / 64);
+    return xp_vk_dispatch(handle, xp_vk_mul_spirv,
+                          sizeof xp_vk_mul_spirv, groups, factor);
+}
+
+/* Caller-supplied SPIR-V compute shader. Contract: entry point
+   "main", binding 0 = storage buffer of int32 (the buffer),
+   push constants {int32 push; int32 count}. groups_x is the
+   workgroup count in X (the shader's local size is its own).
+   A missing/invalid file or a shader the driver rejects is a
+   loud 0 + gfx_vk_last_error(), never a silent skip. */
+int64_t xprt_vk_compute_spirv_file(int64_t handle, const char* path,
+                                   int64_t groups_x, int64_t push_value) {
+    if (groups_x < 1 || groups_x > 65535) {
+        snprintf(xp_vk_err, sizeof xp_vk_err,
+                 "vk compute: groups_x must be 1..65535");
+        return 0;
+    }
+    uint32_t* words = NULL;
+    size_t bytes = 0;
+    if (!xp_vk_load_spirv(path, &words, &bytes)) return 0;
+    int64_t ok = xp_vk_dispatch(handle, words, bytes,
+                                (uint32_t)groups_x, push_value);
+    free(words);
+    return ok;
+}
+
+/* ── Offscreen rendering ─────────────────────────────────────
+   A render target is a host-side description (size, clear
+   color, colored triangles in Vulkan NDC: x -1..1 left..right,
+   y -1..1 top..bottom) plus, after xprt_vk_target_render(),
+   the read-back RGBA pixels. Rendering builds a real graphics
+   pipeline (embedded vertex shader; embedded fragment shader
+   or a caller-supplied SPIR-V fragment shader with entry
+   "main", input location 0 = vec4 color, output location 0 =
+   vec4), draws into an R8G8B8A8 image, copies it to a staging
+   buffer, and maps it back. No surface/swapchain: presenting
+   to a window is not claimed. */
+static const uint32_t xp_vk_vert_spirv[] = {
+    0x07230203, 0x00010000, 0x00000000, 0x00000016, 0x00000000, 0x00020011, 0x00000001, 0x0003000e,
+    0x00000000, 0x00000001, 0x0009000f, 0x00000000, 0x0000000f, 0x6e69616d, 0x00000000, 0x00000007,
+    0x00000009, 0x0000000b, 0x0000000c, 0x00040047, 0x00000007, 0x0000001e, 0x00000000, 0x00040047,
+    0x00000009, 0x0000001e, 0x00000001, 0x00040047, 0x0000000c, 0x0000001e, 0x00000000, 0x00040047,
+    0x0000000b, 0x0000000b, 0x00000000, 0x00020013, 0x00000001, 0x00030016, 0x00000003, 0x00000020,
+    0x00040017, 0x00000004, 0x00000003, 0x00000002, 0x00040017, 0x00000005, 0x00000003, 0x00000004,
+    0x00040020, 0x00000006, 0x00000001, 0x00000004, 0x0004003b, 0x00000006, 0x00000007, 0x00000001,
+    0x00040020, 0x00000008, 0x00000001, 0x00000005, 0x0004003b, 0x00000008, 0x00000009, 0x00000001,
+    0x00040020, 0x0000000a, 0x00000003, 0x00000005, 0x0004003b, 0x0000000a, 0x0000000b, 0x00000003,
+    0x0004003b, 0x0000000a, 0x0000000c, 0x00000003, 0x0004002b, 0x00000003, 0x0000000d, 0x00000000,
+    0x0004002b, 0x00000003, 0x0000000e, 0x3f800000, 0x00030021, 0x00000002, 0x00000001, 0x00050036,
+    0x00000001, 0x0000000f, 0x00000000, 0x00000002, 0x000200f8, 0x00000010, 0x0004003d, 0x00000004,
+    0x00000011, 0x00000007, 0x0004003d, 0x00000005, 0x00000012, 0x00000009, 0x00050051, 0x00000003,
+    0x00000014, 0x00000011, 0x00000000, 0x00050051, 0x00000003, 0x00000015, 0x00000011, 0x00000001,
+    0x00070050, 0x00000005, 0x00000013, 0x00000014, 0x00000015, 0x0000000d, 0x0000000e, 0x0003003e,
+    0x0000000b, 0x00000013, 0x0003003e, 0x0000000c, 0x00000012, 0x000100fd, 0x00010038,
+};
+static const uint32_t xp_vk_frag_spirv[] = {
+    0x07230203, 0x00010000, 0x00000000, 0x0000000c, 0x00000000, 0x00020011, 0x00000001, 0x0003000e,
+    0x00000000, 0x00000001, 0x0007000f, 0x00000004, 0x00000008, 0x6e69616d, 0x00000000, 0x00000005,
+    0x00000007, 0x00030010, 0x00000008, 0x00000007, 0x00040047, 0x00000005, 0x0000001e, 0x00000000,
+    0x00040047, 0x00000007, 0x0000001e, 0x00000000, 0x00020013, 0x00000001, 0x00030016, 0x00000002,
+    0x00000020, 0x00040017, 0x00000003, 0x00000002, 0x00000004, 0x00040020, 0x00000004, 0x00000001,
+    0x00000003, 0x0004003b, 0x00000004, 0x00000005, 0x00000001, 0x00040020, 0x00000006, 0x00000003,
+    0x00000003, 0x0004003b, 0x00000006, 0x00000007, 0x00000003, 0x00030021, 0x00000009, 0x00000001,
+    0x00050036, 0x00000001, 0x00000008, 0x00000000, 0x00000009, 0x000200f8, 0x0000000a, 0x0004003d,
+    0x00000003, 0x0000000b, 0x00000005, 0x0003003e, 0x00000007, 0x0000000b, 0x000100fd, 0x00010038,
+};
+
+#define XP_VK_MAX_TARGETS 16
+static struct {
+    int w, h;
+    float clear_rgba[4];
+    float* verts;          /* 6 floats per vertex: x y r g b a */
+    size_t vert_count, vert_cap;
+    char* frag_path;       /* NULL = embedded fragment shader */
+    uint8_t* pixels;       /* RGBA after render, else NULL */
+} xp_vk_targets[XP_VK_MAX_TARGETS];
+
+static int xp_vk_target_slot(int64_t handle) {
+    if (handle < 1 || handle > XP_VK_MAX_TARGETS) return -1;
+    return xp_vk_targets[handle - 1].w > 0 ? (int)(handle - 1) : -1;
+}
+static void xp_vk_unpack_color(int64_t color, float rgba[4]) {
+    rgba[0] = (float)((color >> 24) & 255) / 255.0f;
+    rgba[1] = (float)((color >> 16) & 255) / 255.0f;
+    rgba[2] = (float)((color >> 8) & 255) / 255.0f;
+    rgba[3] = (float)(color & 255) / 255.0f;
+}
+
+int64_t xprt_vk_target_new(int64_t w, int64_t h) {
+    if (w < 1 || h < 1 || w > 8192 || h > 8192) {
+        snprintf(xp_vk_err, sizeof xp_vk_err,
+                 "vk target: size must be 1..8192 in each dimension");
+        return 0;
+    }
+    if (!xp_vk_ensure_device()) return 0;
+    if (!xp_vk_has_graphics) {
+        snprintf(xp_vk_err, sizeof xp_vk_err,
+                 "vk target: device has no graphics queue "
+                 "(compute-only device)");
+        return 0;
+    }
+    for (int i = 0; i < XP_VK_MAX_TARGETS; i++) {
+        if (xp_vk_targets[i].w != 0) continue;
+        memset(&xp_vk_targets[i], 0, sizeof xp_vk_targets[i]);
+        xp_vk_targets[i].w = (int)w;
+        xp_vk_targets[i].h = (int)h;
+        xp_vk_targets[i].clear_rgba[3] = 1.0f;
+        xp_vk_err[0] = '\0';
+        return i + 1;
+    }
+    snprintf(xp_vk_err, sizeof xp_vk_err, "vk target: too many live targets");
+    return 0;
+}
+void xprt_vk_target_clear(int64_t handle, int64_t color) {
+    int s = xp_vk_target_slot(handle);
+    if (s < 0) return;
+    xp_vk_unpack_color(color, xp_vk_targets[s].clear_rgba);
+}
+int64_t xprt_vk_target_triangle(int64_t handle,
+                                double x1, double y1, double x2, double y2,
+                                double x3, double y3, int64_t color) {
+    int s = xp_vk_target_slot(handle);
+    if (s < 0) {
+        snprintf(xp_vk_err, sizeof xp_vk_err, "vk target: unknown handle");
+        return 0;
+    }
+    float rgba[4];
+    xp_vk_unpack_color(color, rgba);
+    double xs[3] = {x1, x2, x3}, ys[3] = {y1, y2, y3};
+    if (xp_vk_targets[s].vert_count + 3 > xp_vk_targets[s].vert_cap) {
+        size_t cap = xp_vk_targets[s].vert_cap
+                         ? xp_vk_targets[s].vert_cap * 2 : 48;
+        float* nv = (float*)realloc(xp_vk_targets[s].verts,
+                                    cap * 6 * sizeof(float));
+        if (!nv) {
+            snprintf(xp_vk_err, sizeof xp_vk_err, "vk target: out of memory");
+            return 0;
+        }
+        xp_vk_targets[s].verts = nv;
+        xp_vk_targets[s].vert_cap = cap;
+    }
+    for (int i = 0; i < 3; i++) {
+        float* v = xp_vk_targets[s].verts +
+                   xp_vk_targets[s].vert_count * 6;
+        v[0] = (float)xs[i]; v[1] = (float)ys[i];
+        v[2] = rgba[0]; v[3] = rgba[1]; v[4] = rgba[2]; v[5] = rgba[3];
+        xp_vk_targets[s].vert_count++;
+    }
+    return 1;
+}
+int64_t xprt_vk_target_fragment_file(int64_t handle, const char* path) {
+    int s = xp_vk_target_slot(handle);
+    if (s < 0) {
+        snprintf(xp_vk_err, sizeof xp_vk_err, "vk target: unknown handle");
+        return 0;
+    }
+    uint32_t* words = NULL;
+    size_t bytes = 0;
+    if (!xp_vk_load_spirv(path, &words, &bytes)) return 0;
+    free(words);
+    free(xp_vk_targets[s].frag_path);
+    size_t n = strlen(path) + 1;
+    xp_vk_targets[s].frag_path = (char*)malloc(n);
+    if (!xp_vk_targets[s].frag_path) return 0;
+    memcpy(xp_vk_targets[s].frag_path, path, n);
+    return 1;
+}
+void xprt_vk_target_free(int64_t handle) {
+    int s = xp_vk_target_slot(handle);
+    if (s < 0) return;
+    free(xp_vk_targets[s].verts);
+    free(xp_vk_targets[s].frag_path);
+    free(xp_vk_targets[s].pixels);
+    memset(&xp_vk_targets[s], 0, sizeof xp_vk_targets[s]);
+}
+static void xp_vk_free_all_targets(void) {
+    for (int i = 1; i <= XP_VK_MAX_TARGETS; i++) xprt_vk_target_free(i);
+}
+int64_t xprt_vk_target_pixel(int64_t handle, int64_t x, int64_t y) {
+    int s = xp_vk_target_slot(handle);
+    if (s < 0 || !xp_vk_targets[s].pixels) return -1;
+    if (x < 0 || y < 0 || x >= xp_vk_targets[s].w ||
+        y >= xp_vk_targets[s].h)
+        return -1;
+    const uint8_t* p = xp_vk_targets[s].pixels +
+                       ((size_t)y * xp_vk_targets[s].w + x) * 4;
+    return ((int64_t)p[0] << 24) | ((int64_t)p[1] << 16) |
+           ((int64_t)p[2] << 8) | p[3];
+}
+
+/* Buffer + bound memory; required memory flags (0 = any). */
+static int xp_vk_create_buffer(uint64_t size, uint32_t usage,
+                               uint32_t required,
+                               XpVkHandle* out_buffer,
+                               XpVkHandle* out_memory) {
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint64_t size; uint32_t usage; uint32_t sharing;
+             uint32_t qfCount; const uint32_t* qf; } bci =
+        { 12, NULL, 0, size, usage, 0, 0, NULL };
+    XpVkHandle buffer = NULL, memory = NULL;
+    int32_t r = xp_vk.CreateBuffer(xp_vk_device, &bci, NULL, &buffer);
+    if (r != 0) return (int)xp_vk_fail("Vulkan buffer creation failed", r);
+    struct { uint64_t size; uint64_t alignment; uint32_t typeBits; } req;
+    xp_vk.GetBufferMemoryRequirements(xp_vk_device, buffer, &req);
+    int type_index = xp_vk_memory_type(req.typeBits, required);
+    if (type_index < 0) {
+        xp_vk.DestroyBuffer(xp_vk_device, buffer, NULL);
+        snprintf(xp_vk_err, sizeof xp_vk_err,
+                 "no Vulkan memory type for buffer (flags %u)", required);
+        return 0;
+    }
+    struct { uint32_t sType; const void* pNext; uint64_t size;
+             uint32_t typeIndex; } mai =
+        { 5, NULL, req.size, (uint32_t)type_index };
+    r = xp_vk.AllocateMemory(xp_vk_device, &mai, NULL, &memory);
+    if (r != 0) {
+        xp_vk.DestroyBuffer(xp_vk_device, buffer, NULL);
+        return (int)xp_vk_fail("Vulkan memory allocation failed", r);
+    }
+    r = xp_vk.BindBufferMemory(xp_vk_device, buffer, memory, 0);
+    if (r != 0) {
+        xp_vk.FreeMemory(xp_vk_device, memory, NULL);
+        xp_vk.DestroyBuffer(xp_vk_device, buffer, NULL);
+        return (int)xp_vk_fail("Vulkan buffer bind failed", r);
+    }
+    *out_buffer = buffer;
+    *out_memory = memory;
+    return 1;
+}
+static int xp_vk_shader_module(const uint32_t* words, size_t bytes,
+                               XpVkHandle* out) {
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             size_t codeSize; const uint32_t* code; } smci =
+        { 16, NULL, 0, bytes, words };
+    int32_t r = xp_vk.CreateShaderModule(xp_vk_device, &smci, NULL, out);
+    if (r != 0)
+        return (int)xp_vk_fail("Vulkan shader module creation failed "
+                               "(driver rejected the SPIR-V)", r);
+    return 1;
+}
+
+int64_t xprt_vk_target_render(int64_t handle) {
+    int s = xp_vk_target_slot(handle);
+    if (s < 0) {
+        snprintf(xp_vk_err, sizeof xp_vk_err, "vk target: unknown handle");
+        return 0;
+    }
+    if (!xp_vk_ensure_device()) return 0;
+    if (!xp_vk_has_graphics) {
+        snprintf(xp_vk_err, sizeof xp_vk_err,
+                 "vk target: device has no graphics queue");
+        return 0;
+    }
+    const uint32_t W = (uint32_t)xp_vk_targets[s].w;
+    const uint32_t H = (uint32_t)xp_vk_targets[s].h;
+    const uint32_t FORMAT = 37; /* VK_FORMAT_R8G8B8A8_UNORM */
+    XpVkHandle image = NULL, image_mem = NULL, view = NULL;
+    XpVkHandle render_pass = NULL, framebuffer = NULL;
+    XpVkHandle vert_mod = NULL, frag_mod = NULL, layout = NULL;
+    XpVkHandle pipeline = NULL, cmd_pool = NULL, cmd = NULL;
+    XpVkHandle vbuf = NULL, vbuf_mem = NULL;
+    XpVkHandle staging = NULL, staging_mem = NULL;
+    uint32_t* frag_words = NULL;
+    size_t frag_bytes = 0;
+    int64_t ok = 0;
+    int32_t r;
+
+    /* Color image: optimal tiling, device-local if available. */
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t imageType; uint32_t format;
+             uint32_t ew, eh, ed; uint32_t mipLevels, arrayLayers;
+             uint32_t samples; uint32_t tiling; uint32_t usage;
+             uint32_t sharing; uint32_t qfCount; const uint32_t* qf;
+             uint32_t initialLayout; } ici =
+        { 14, NULL, 0, 1 /*2D*/, FORMAT, W, H, 1, 1, 1, 1, 0 /*OPTIMAL*/,
+          0x10 /*COLOR_ATTACHMENT*/ | 0x1 /*TRANSFER_SRC*/, 0, 0, NULL,
+          0 /*UNDEFINED*/ };
+    r = xp_vk.CreateImage(xp_vk_device, &ici, NULL, &image);
+    if (r != 0) { xp_vk_fail("Vulkan image creation failed", r); goto done; }
+    {
+        struct { uint64_t size; uint64_t alignment; uint32_t typeBits; } req;
+        xp_vk.GetImageMemoryRequirements(xp_vk_device, image, &req);
+        int ti = xp_vk_memory_type(req.typeBits, 0x1 /*DEVICE_LOCAL*/);
+        if (ti < 0) ti = xp_vk_memory_type(req.typeBits, 0);
+        if (ti < 0) {
+            snprintf(xp_vk_err, sizeof xp_vk_err,
+                     "no Vulkan memory type for render image");
+            goto done;
+        }
+        struct { uint32_t sType; const void* pNext; uint64_t size;
+                 uint32_t typeIndex; } mai =
+            { 5, NULL, req.size, (uint32_t)ti };
+        r = xp_vk.AllocateMemory(xp_vk_device, &mai, NULL, &image_mem);
+        if (r != 0) { xp_vk_fail("Vulkan image memory allocation failed", r); goto done; }
+        r = xp_vk.BindImageMemory(xp_vk_device, image, image_mem, 0);
+        if (r != 0) { xp_vk_fail("Vulkan image bind failed", r); goto done; }
+    }
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             XpVkHandle image; uint32_t viewType; uint32_t format;
+             uint32_t comp[4];
+             uint32_t aspect, baseMip, levelCount, baseLayer, layerCount;
+           } ivci =
+        { 15, NULL, 0, image, 1 /*2D*/, FORMAT, {0, 0, 0, 0},
+          0x1 /*COLOR*/, 0, 1, 0, 1 };
+    r = xp_vk.CreateImageView(xp_vk_device, &ivci, NULL, &view);
+    if (r != 0) { xp_vk_fail("Vulkan image view creation failed", r); goto done; }
+
+    /* Render pass: clear -> store, final layout transfer-src. */
+    struct { uint32_t flags, format, samples, loadOp, storeOp,
+             stencilLoadOp, stencilStoreOp, initialLayout,
+             finalLayout; } att =
+        { 0, FORMAT, 1, 1 /*LOAD_CLEAR*/, 0 /*STORE*/,
+          2 /*DONT_CARE*/, 1 /*DONT_CARE*/, 0 /*UNDEFINED*/,
+          6 /*TRANSFER_SRC_OPTIMAL*/ };
+    struct { uint32_t attachment, layout; } att_ref =
+        { 0, 2 /*COLOR_ATTACHMENT_OPTIMAL*/ };
+    struct { uint32_t flags, bindPoint, inputCount;
+             const void* inputs; uint32_t colorCount;
+             const void* colors; const void* resolves;
+             const void* depth; uint32_t preserveCount;
+             const uint32_t* preserves; } subpass =
+        { 0, 0 /*GRAPHICS*/, 0, NULL, 1, &att_ref, NULL, NULL, 0, NULL };
+    struct { uint32_t src, dst, srcStage, dstStage, srcAccess,
+             dstAccess, flags; } deps[2] = {
+        { ~0u /*EXTERNAL*/, 0, 0x400 /*COLOR_ATTACHMENT_OUTPUT*/,
+          0x400, 0, 0x100 /*COLOR_ATTACHMENT_WRITE*/, 0 },
+        { 0, ~0u, 0x400, 0x1000 /*TRANSFER*/,
+          0x100, 0x800 /*TRANSFER_READ*/, 0 },
+    };
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t attCount; const void* atts;
+             uint32_t subCount; const void* subs;
+             uint32_t depCount; const void* deps; } rpci =
+        { 38, NULL, 0, 1, &att, 1, &subpass, 2, deps };
+    r = xp_vk.CreateRenderPass(xp_vk_device, &rpci, NULL, &render_pass);
+    if (r != 0) { xp_vk_fail("Vulkan render pass creation failed", r); goto done; }
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             XpVkHandle renderPass; uint32_t attCount;
+             const XpVkHandle* atts; uint32_t w, h, layers; } fbci =
+        { 37, NULL, 0, render_pass, 1, &view, W, H, 1 };
+    r = xp_vk.CreateFramebuffer(xp_vk_device, &fbci, NULL, &framebuffer);
+    if (r != 0) { xp_vk_fail("Vulkan framebuffer creation failed", r); goto done; }
+
+    if (!xp_vk_shader_module(xp_vk_vert_spirv, sizeof xp_vk_vert_spirv,
+                             &vert_mod))
+        goto done;
+    if (xp_vk_targets[s].frag_path) {
+        if (!xp_vk_load_spirv(xp_vk_targets[s].frag_path,
+                              &frag_words, &frag_bytes))
+            goto done;
+        if (!xp_vk_shader_module(frag_words, frag_bytes, &frag_mod))
+            goto done;
+    } else if (!xp_vk_shader_module(xp_vk_frag_spirv,
+                                    sizeof xp_vk_frag_spirv, &frag_mod)) {
+        goto done;
+    }
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t setLayoutCount; const XpVkHandle* setLayouts;
+             uint32_t pushRangeCount; const void* pushRanges; } plci =
+        { 30, NULL, 0, 0, NULL, 0, NULL };
+    r = xp_vk.CreatePipelineLayout(xp_vk_device, &plci, NULL, &layout);
+    if (r != 0) { xp_vk_fail("Vulkan pipeline layout failed", r); goto done; }
+
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t stage; XpVkHandle module; const char* name;
+             const void* spec; } stages[2] = {
+        { 18, NULL, 0, 0x1 /*VERTEX*/, vert_mod, "main", NULL },
+        { 18, NULL, 0, 0x10 /*FRAGMENT*/, frag_mod, "main", NULL },
+    };
+    struct { uint32_t binding, stride, inputRate; } vbind =
+        { 0, 24, 0 /*VERTEX*/ };
+    struct { uint32_t location, binding, format, offset; } vattrs[2] = {
+        { 0, 0, 103 /*R32G32_SFLOAT*/, 0 },
+        { 1, 0, 109 /*R32G32B32A32_SFLOAT*/, 8 },
+    };
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t bindCount; const void* binds;
+             uint32_t attrCount; const void* attrs; } vinput =
+        { 19, NULL, 0, 1, &vbind, 2, vattrs };
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t topology, restart; } iasm =
+        { 20, NULL, 0, 3 /*TRIANGLE_LIST*/, 0 };
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t vpCount; const void* vps;
+             uint32_t scCount; const void* scs; } vpstate =
+        { 22, NULL, 0, 1, NULL, 1, NULL };
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t depthClamp, discard, polygonMode, cullMode,
+             frontFace, depthBias; float biasConst, biasClamp,
+             biasSlope, lineWidth; } raster =
+        { 23, NULL, 0, 0, 0, 0 /*FILL*/, 0 /*CULL_NONE*/, 0, 0,
+          0, 0, 0, 1.0f };
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t samples, sampleShading; float minShading;
+             const uint32_t* sampleMask; uint32_t alphaCoverage,
+             alphaOne; } msaa =
+        { 24, NULL, 0, 1, 0, 1.0f, NULL, 0, 0 };
+    struct { uint32_t blendEnable, srcColor, dstColor, colorOp,
+             srcAlpha, dstAlpha, alphaOp, writeMask; } blend_att =
+        { 0, 0, 0, 0, 0, 0, 0, 0xF };
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t logicOpEnable, logicOp, attCount;
+             const void* atts; float constants[4]; } blend =
+        { 26, NULL, 0, 0, 0, 1, &blend_att, {0, 0, 0, 0} };
+    uint32_t dyn_states[2] = { 0 /*VIEWPORT*/, 1 /*SCISSOR*/ };
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t count; const uint32_t* states; } dynstate =
+        { 27, NULL, 0, 2, dyn_states };
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t stageCount; const void* stages;
+             const void* vinput; const void* iasm; const void* tess;
+             const void* vp; const void* raster; const void* msaa;
+             const void* depth; const void* blend; const void* dyn;
+             XpVkHandle layout; XpVkHandle renderPass; uint32_t subpass;
+             XpVkHandle base; int32_t baseIndex; } gpci =
+        { 28, NULL, 0, 2, stages, &vinput, &iasm, NULL, &vpstate,
+          &raster, &msaa, NULL, &blend, &dynstate, layout, render_pass,
+          0, NULL, -1 };
+    r = xp_vk.CreateGraphicsPipelines(xp_vk_device, NULL, 1, &gpci,
+                                      NULL, &pipeline);
+    if (r != 0) { xp_vk_fail("Vulkan graphics pipeline failed", r); goto done; }
+
+    /* Vertex + staging buffers (host-visible coherent). */
+    if (xp_vk_targets[s].vert_count > 0) {
+        if (!xp_vk_create_buffer(
+                xp_vk_targets[s].vert_count * 24, 0x80 /*VERTEX_BUFFER*/,
+                0x2 /*HOST_VISIBLE*/ | 0x4 /*HOST_COHERENT*/,
+                &vbuf, &vbuf_mem))
+            goto done;
+        void* mapped = NULL;
+        r = xp_vk.MapMemory(xp_vk_device, vbuf_mem, 0,
+                            xp_vk_targets[s].vert_count * 24, 0, &mapped);
+        if (r != 0) { xp_vk_fail("Vulkan memory map failed", r); goto done; }
+        memcpy(mapped, xp_vk_targets[s].verts,
+               xp_vk_targets[s].vert_count * 24);
+        xp_vk.UnmapMemory(xp_vk_device, vbuf_mem);
+    }
+    if (!xp_vk_create_buffer((uint64_t)W * H * 4, 0x2 /*TRANSFER_DST*/,
+                             0x2 | 0x4, &staging, &staging_mem))
+        goto done;
+
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             uint32_t family; } cpoci =
+        { 39, NULL, 0x2 /*RESET*/, xp_vk_queue_family };
+    r = xp_vk.CreateCommandPool(xp_vk_device, &cpoci, NULL, &cmd_pool);
+    if (r != 0) { xp_vk_fail("Vulkan command pool failed", r); goto done; }
+    struct { uint32_t sType; const void* pNext; XpVkHandle pool;
+             uint32_t level, count; } cbai = { 40, NULL, cmd_pool, 0, 1 };
+    r = xp_vk.AllocateCommandBuffers(xp_vk_device, &cbai, &cmd);
+    if (r != 0) { xp_vk_fail("Vulkan command buffer allocation failed", r); goto done; }
+    struct { uint32_t sType; const void* pNext; uint32_t flags;
+             const void* inheritance; } cbbi = { 42, NULL, 0, NULL };
+    r = xp_vk.BeginCommandBuffer(cmd, &cbbi);
+    if (r != 0) { xp_vk_fail("Vulkan command begin failed", r); goto done; }
+    struct { float rgba[4]; } clear;
+    memcpy(clear.rgba, xp_vk_targets[s].clear_rgba, sizeof clear.rgba);
+    struct { uint32_t sType; const void* pNext; XpVkHandle renderPass;
+             XpVkHandle framebuffer; int32_t ox, oy; uint32_t ew, eh;
+             uint32_t clearCount; const void* clears; } rpbi =
+        { 43, NULL, render_pass, framebuffer, 0, 0, W, H, 1, &clear };
+    xp_vk.CmdBeginRenderPass(cmd, &rpbi, 0 /*INLINE*/);
+    xp_vk.CmdBindPipeline(cmd, 0 /*GRAPHICS*/, pipeline);
+    struct { float x, y, w, h, minDepth, maxDepth; } viewport =
+        { 0, 0, (float)W, (float)H, 0, 1 };
+    xp_vk.CmdSetViewport(cmd, 0, 1, &viewport);
+    struct { int32_t ox, oy; uint32_t ew, eh; } scissor = { 0, 0, W, H };
+    xp_vk.CmdSetScissor(cmd, 0, 1, &scissor);
+    if (vbuf) {
+        uint64_t offset = 0;
+        xp_vk.CmdBindVertexBuffers(cmd, 0, 1, &vbuf, &offset);
+        xp_vk.CmdDraw(cmd, (uint32_t)xp_vk_targets[s].vert_count, 1, 0, 0);
+    }
+    xp_vk.CmdEndRenderPass(cmd);
+    struct { uint64_t bufferOffset; uint32_t rowLength, imageHeight;
+             uint32_t aspect, mip, baseLayer, layerCount;
+             int32_t ox, oy, oz; uint32_t ew, eh, ed; } copy_region =
+        { 0, 0, 0, 0x1 /*COLOR*/, 0, 0, 1, 0, 0, 0, W, H, 1 };
+    xp_vk.CmdCopyImageToBuffer(cmd, image, 6 /*TRANSFER_SRC_OPTIMAL*/,
+                               staging, 1, &copy_region);
+    r = xp_vk.EndCommandBuffer(cmd);
+    if (r != 0) { xp_vk_fail("Vulkan command end failed", r); goto done; }
+    struct { uint32_t sType; const void* pNext; uint32_t waitCount;
+             const XpVkHandle* waits; const uint32_t* waitStages;
+             uint32_t cmdCount; const XpVkHandle* cmds;
+             uint32_t signalCount; const XpVkHandle* signals; } submit =
+        { 4, NULL, 0, NULL, NULL, 1, &cmd, 0, NULL };
+    r = xp_vk.QueueSubmit(xp_vk_queue, 1, &submit, NULL);
+    if (r != 0) { xp_vk_fail("Vulkan queue submit failed", r); goto done; }
+    r = xp_vk.QueueWaitIdle(xp_vk_queue);
+    if (r != 0) { xp_vk_fail("Vulkan queue wait failed", r); goto done; }
+    {
+        void* mapped = NULL;
+        r = xp_vk.MapMemory(xp_vk_device, staging_mem, 0,
+                            (uint64_t)W * H * 4, 0, &mapped);
+        if (r != 0) { xp_vk_fail("Vulkan memory map failed", r); goto done; }
+        free(xp_vk_targets[s].pixels);
+        xp_vk_targets[s].pixels = (uint8_t*)malloc((size_t)W * H * 4);
+        if (xp_vk_targets[s].pixels)
+            memcpy(xp_vk_targets[s].pixels, mapped, (size_t)W * H * 4);
+        xp_vk.UnmapMemory(xp_vk_device, staging_mem);
+        if (!xp_vk_targets[s].pixels) {
+            snprintf(xp_vk_err, sizeof xp_vk_err, "vk target: out of memory");
+            goto done;
+        }
+    }
+    xp_vk_err[0] = '\0';
+    ok = 1;
+done:
+    free(frag_words);
+    if (cmd_pool) xp_vk.DestroyCommandPool(xp_vk_device, cmd_pool, NULL);
+    if (pipeline) xp_vk.DestroyPipeline(xp_vk_device, pipeline, NULL);
+    if (layout) xp_vk.DestroyPipelineLayout(xp_vk_device, layout, NULL);
+    if (vert_mod) xp_vk.DestroyShaderModule(xp_vk_device, vert_mod, NULL);
+    if (frag_mod) xp_vk.DestroyShaderModule(xp_vk_device, frag_mod, NULL);
+    if (framebuffer) xp_vk.DestroyFramebuffer(xp_vk_device, framebuffer, NULL);
+    if (render_pass) xp_vk.DestroyRenderPass(xp_vk_device, render_pass, NULL);
+    if (view) xp_vk.DestroyImageView(xp_vk_device, view, NULL);
+    if (image) xp_vk.DestroyImage(xp_vk_device, image, NULL);
+    if (image_mem) xp_vk.FreeMemory(xp_vk_device, image_mem, NULL);
+    if (vbuf) xp_vk.DestroyBuffer(xp_vk_device, vbuf, NULL);
+    if (vbuf_mem) xp_vk.FreeMemory(xp_vk_device, vbuf_mem, NULL);
+    if (staging) xp_vk.DestroyBuffer(xp_vk_device, staging, NULL);
+    if (staging_mem) xp_vk.FreeMemory(xp_vk_device, staging_mem, NULL);
     return ok;
 }
