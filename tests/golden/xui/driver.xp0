@@ -1,0 +1,28 @@
+// Drives the lowered screen: absorb dispatch mutates flux and
+// the compiler observer re-renders only dependent bound Vision.
+pulse dump(e: ref Fusion, label: str) {
+    beam label
+    shadow i = 0
+    while i < e.text.len() {
+        beam f"  [{i}] {e.text[i]}"
+        i += 1
+    }
+    shadow j = 0
+    while j < e.log.len() {
+        beam f"  log {e.log[j]}"
+        j += 1
+    }
+}
+pulse main() -> int {
+    shadow e = fusion_new(420, 760)
+    atom root = build_Home(e)
+    fusion_set_root(e, root)
+    beam f"root={root} count={count} wifi={wifi}"
+    absorb_event(e, ACTION_INCREMENT)
+    absorb_event(e, ACTION_INCREMENT)
+    absorb_event(e, ACTION_DECREMENT)
+    absorb_event(e, ACTION_WIFI_TOGGLED)
+    beam f"count={count} wifi={wifi}"
+    dump(e, "after events:")
+    return 0
+}
