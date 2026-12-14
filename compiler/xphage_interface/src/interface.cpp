@@ -378,11 +378,13 @@ static bool try_llvm_backend(const Program& prog, const CompileConfig& cfg,
 
 // ── Lysogen backend path ─────────────────────────────────────
 // IR -> XCU object directly (x86_64 and AArch64, both at full
-// native parity; no LLVM, no C++ emission). On Linux x86_64 the
-// Lysogen linker links the XCU object with xprt/libxprt.a into
-// an executable itself — no cc/ld. Other hosts/targets emit an
-// ELF object and use the system linker driver (AArch64 cross
-// included), stated in the error when no driver exists.
+// native parity; no LLVM, no C++ emission). For Linux glibc
+// targets (either architecture, cross included) the Lysogen
+// linker links the XCU object with a target-architecture
+// xprt/libxprt.a into an executable itself — no cc/ld. Other
+// hosts/targets (macOS, Windows, BSD, Android, musl) emit an
+// ELF object and use the system linker driver, stated in the
+// error when no driver exists.
 // --emit=xcu writes the XCU object alone; --emit=obj writes an
 // ELF object for interop. Unsupported constructs are hard
 // errors from codegen — never a silent backend fallback.
@@ -414,10 +416,23 @@ static bool try_lysogen_backend(const xphage::ir::IRModule& ir_mod,
             return finish(false);
         }
     }
-    bool own_linker = false;
-#if defined(__linux__) && defined(__x86_64__)
-    own_linker = !aarch64;
+    // The Lysogen linker emits Linux glibc ELF for both
+    // architectures from any host; it is used whenever the
+    // target is Linux glibc. Android (bionic) and musl keep
+    // the system/cross driver: their loader and libc differ.
+    bool host_linux = false;
+#if defined(__linux__) && !defined(__ANDROID__)
+    host_linux = true;
 #endif
+    bool own_linker;
+    if (cfg.target_triple.empty()) {
+        own_linker = host_linux;
+    } else {
+        own_linker =
+            cfg.target_triple.find("linux") != std::string::npos &&
+            cfg.target_triple.find("android") == std::string::npos &&
+            cfg.target_triple.find("musl") == std::string::npos;
+    }
     bool want_xcu = cfg.emit == EmitKind::Xcu || own_linker;
     if (cfg.emit == EmitKind::Object) want_xcu = false;
     std::string obj_path = cfg.output_path + (want_xcu ? ".xcu" : ".o");
@@ -437,6 +452,18 @@ static bool try_lysogen_backend(const xphage::ir::IRModule& ir_mod,
         return finish(true);
     }
     std::string xprt_lib = find_xprt_lib();
+    // Cross-architecture builds need a target-architecture
+    // runtime archive; XPHAGE_CROSS_XPRT names it explicitly
+    // (the Lysogen linker hard-errors on a mixed-architecture
+    // archive rather than producing a broken executable).
+    bool host_is_aarch64 = false;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    host_is_aarch64 = true;
+#endif
+    if (aarch64 != host_is_aarch64) {
+        const char* env_xprt = std::getenv("XPHAGE_CROSS_XPRT");
+        if (env_xprt && *env_xprt) xprt_lib = env_xprt;
+    }
     if (xprt_lib.empty()) {
         res.errors.push_back("lysogen: cannot find xprt runtime archive "
             "(xprt/libxprt.a under $XPHAGE_HOME, the install tree, or ./) — "
@@ -475,16 +502,10 @@ static bool try_lysogen_backend(const xphage::ir::IRModule& ir_mod,
         res.output_path = cfg.output_path;
         return finish(true);
     }
-    // System linker driver path (non-Linux-x86_64 hosts/targets).
+    // System linker driver path (non-Linux-glibc hosts/targets).
     std::string driver = "cc";
-    bool host_is_aarch64 = false;
-#if defined(__aarch64__) || defined(_M_ARM64)
-    host_is_aarch64 = true;
-#endif
     if (aarch64 && !host_is_aarch64) {
         const char* env_cc = std::getenv("XPHAGE_CROSS_CC");
-        const char* env_xprt = std::getenv("XPHAGE_CROSS_XPRT");
-        if (env_xprt && *env_xprt) xprt_lib = env_xprt;
         if (env_cc && *env_cc) driver = env_cc;
         else if (std::system("command -v aarch64-linux-gnu-cc >/dev/null 2>&1") == 0)
             driver = "aarch64-linux-gnu-cc";
