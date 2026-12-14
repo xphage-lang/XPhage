@@ -213,12 +213,26 @@ const std::map<std::string, ModSpec>& modifier_table() {
         {"size",          {{"int0", "int0"}, "weave_size"}},
         {"align",         {{"align"}, "weave_align"}},
         {"justify",       {{"align"}, "weave_justify"}},
+        {"font_size",     {{"int1"}, "weave_font_size"}},
+        {"font_weight",   {{"int1"}, "weave_font_weight"}},
+        {"letter_spacing",{{"int0"}, "weave_letter_spacing"}},
+        {"type",          {{"type", "weightname?"}, "weave_typography"}},
+        {"shadow",        {{"int0", "int0", "int0", "int0"}, "weave_shadow"}},
+        {"elevation",     {{"int0"}, "weave_elevation"}},
+        {"alpha",         {{"int0"}, "weave_alpha"}},
+        {"rotate",        {{"int0"}, "weave_rotate"}},
+        {"scale",         {{"int1"}, "weave_scale"}},
+        {"translate",     {{"int0", "int0"}, "weave_translate"}},
+        {"disabled",      {{"bool"}, "weave_disabled"}},
+        {"theme",         {{"theme"}, "weave_theme_role"}},
+        {"keyboard",      {{"kbtype"}, "weave_keyboard_type"}},
+        {"multiline",     {{"bool"}, "weave_multiline"}},
     };
     return t;
 }
 const std::set<std::string>& unsupported_modifiers() {
     static const std::set<std::string> s = {
-        "elevation", "alpha", "rotate", "scale", "clip", "scrollable_v",
+        "clip", "scrollable_v",
         "scrollable_h", "clickable", "focusable", "border_width",
         "border_color", "min_width", "max_width", "min_height",
         "max_height", "aspect_ratio", "offset", "padding_h", "padding_v"};
@@ -266,6 +280,57 @@ Modifier make_modifier(const std::string& name, const std::vector<Value>& values
                      std::to_string(minimum) + ", got " + std::to_string(v.num),
                      tok.line, tok.col);
             mod.args.push_back(std::to_string(v.num));
+        } else if (kind == "bool") {
+            if (v.kind != Value::Bool)
+                fail("modifier ." + name + " argument must be true or false",
+                     tok.line, tok.col);
+            mod.args.push_back(v.boolean ? "1" : "0");
+        } else if (kind == "theme") {
+            static const std::map<std::string, std::string> roles = {
+                {"surface", "FUSION_THEME_SURFACE"},
+                {"primary", "FUSION_THEME_PRIMARY"},
+                {"background", "FUSION_THEME_BACKGROUND"},
+                {"border", "FUSION_THEME_BORDER"},
+                {"error", "FUSION_THEME_ERROR"},
+                {"success", "FUSION_THEME_SUCCESS"}};
+            auto r = v.kind == Value::Ident ? roles.find(v.text) : roles.end();
+            if (r == roles.end())
+                fail("modifier .theme argument must be one of surface, "
+                     "primary, background, border, error, success",
+                     tok.line, tok.col);
+            mod.args.push_back(r->second);
+        } else if (kind == "type") {
+            static const std::map<std::string, std::string> sizes = {
+                {"caption", "12"}, {"body", "14"}, {"subtitle", "16"},
+                {"title", "20"}, {"headline", "28"}, {"display", "36"}};
+            auto z = v.kind == Value::Ident ? sizes.find(v.text) : sizes.end();
+            if (z == sizes.end())
+                fail("modifier .type argument must be one of caption, "
+                     "body, subtitle, title, headline, display",
+                     tok.line, tok.col);
+            mod.args.push_back(z->second);
+        } else if (kind == "weightname") {
+            static const std::map<std::string, std::string> weights = {
+                {"regular", "400"}, {"medium", "500"},
+                {"semibold", "600"}, {"bold", "700"}};
+            auto w = v.kind == Value::Ident ? weights.find(v.text)
+                                            : weights.end();
+            if (w == weights.end())
+                fail("modifier .type weight must be one of regular, "
+                     "medium, semibold, bold", tok.line, tok.col);
+            mod.args.push_back(w->second);
+        } else if (kind == "kbtype") {
+            static const std::map<std::string, std::string> kbs = {
+                {"text", "FUSION_KB_TEXT"}, {"email", "FUSION_KB_EMAIL"},
+                {"number", "FUSION_KB_NUMBER"},
+                {"password", "FUSION_KB_PASSWORD"},
+                {"phone", "FUSION_KB_PHONE"}, {"url", "FUSION_KB_URL"}};
+            auto k = v.kind == Value::Ident ? kbs.find(v.text) : kbs.end();
+            if (k == kbs.end())
+                fail("modifier .keyboard argument must be one of text, "
+                     "email, number, password, phone, url",
+                     tok.line, tok.col);
+            mod.args.push_back(k->second);
         } else if (kind == "hex") {
             if (v.kind != Value::Str || !is_hex_color(v.text))
                 fail("modifier ." + name + " argument must be a colour like "
@@ -281,6 +346,8 @@ Modifier make_modifier(const std::string& name, const std::vector<Value>& values
     }
     if (name == "padding" && mod.args.size() == 1)
         mod.args.push_back(mod.args[0]);
+    if (name == "type" && mod.args.size() == 1)
+        mod.args.push_back("400");
     return mod;
 }
 
@@ -290,14 +357,20 @@ const std::set<std::string>& containers() {
     return s;
 }
 const std::set<std::string>& leaves() {
+    // Canonical .xui vocabulary is XPhage-style (pulse/forge/
+    // atom/shadow/beam/probe/flux family), not a Compose clone:
+    // Tick=checkbox, Choice=radio, PulseBar=progress, Tag=chip,
+    // Halo=avatar, Beacon=badge, Probe=search field.
     static const std::set<std::string> s = {"Vision", "Trigger", "Spacer",
-        "Input", "TextField", "Toggle", "Slider", "Image", "Divider"};
+        "Input", "TextField", "Toggle", "Slider", "Image", "Divider",
+        "Tick", "Choice", "PulseBar", "Tag", "Halo", "Beacon", "Probe", "Glyph"};
     return s;
 }
 std::string event_block_kind(const std::string& name) {
     if (name == "Trigger") return "emit";
     if (name == "Input" || name == "TextField" || name == "Toggle" ||
-        name == "Slider") return "absorb";
+        name == "Slider" || name == "Tick" || name == "Choice" ||
+        name == "Tag" || name == "Probe") return "absorb";
     return "";
 }
 
@@ -305,6 +378,11 @@ struct Parser {
     std::vector<Tok> toks;
     size_t pos = 0;
     std::map<std::string, std::vector<Modifier>> styles;
+    // forge components: reusable .xui building blocks with props,
+    // e.g. forge Card(title: str) { Signal { Vision(title) } }
+    struct Component { std::vector<std::string> params; NodePtr root; };
+    std::map<std::string, Component> components;
+    std::set<std::string> component_params; // while parsing a forge body
     Program prog;
     std::map<std::string, size_t> flux_index;
 
@@ -464,10 +542,13 @@ struct Parser {
     std::string as_str(const std::string& owner, const std::string& key,
                        const Value& v) {
         if (v.kind == Value::FStr) return resolve_template(v.tok);
-        if (v.kind == Value::Ident)
+        if (v.kind == Value::Ident) {
+            if (component_params.count(v.text))
+                return std::string("\x01") + v.text; // forge prop marker
             err(owner + " argument '" + key + "': '" + v.text +
                 "' looks like a flux binding, which is not lowered yet; "
                 "use a literal here", v.tok);
+        }
         if (v.kind != Value::Str)
             err(owner + " argument '" + key + "' must be a string", v.tok);
         return v.text;
@@ -608,6 +689,102 @@ struct Parser {
                 node->iargs["width"] = as_int(name, "width", named["width"], 1);
             if (named.count("height"))
                 node->iargs["height"] = as_int(name, "height", named["height"], 1);
+        } else if (name == "Tick" || name == "Tag") {
+            // Tick("Wi-Fi", true) checkbox / Tag("Bangla", true) chip.
+            no_extra(name, named, {"label", "on", "action"}, tok);
+            node->sargs["label"] = ""; node->iargs["on"] = 0;
+            std::vector<Value> rest = pos;
+            if (!rest.empty() && (rest[0].kind == Value::Str ||
+                                  rest[0].kind == Value::FStr ||
+                                  rest[0].kind == Value::Ident)) {
+                node->sargs["label"] = as_str(name, "label", rest[0]);
+                rest.erase(rest.begin());
+            } else if (named.count("label")) {
+                node->sargs["label"] = as_str(name, "label", named["label"]);
+            }
+            if (!rest.empty()) {
+                if (rest[0].kind != Value::Bool)
+                    err(name + " second argument is the initial state: " +
+                        name + "(\"Label\", true)", rest[0].tok);
+                node->iargs["on"] = rest[0].boolean ? 1 : 0;
+                rest.erase(rest.begin());
+            }
+            if (!rest.empty())
+                err(name + " takes " + name + "(\"Label\", true) plus an absorb block", tok);
+            if (named.count("on")) {
+                if (named["on"].kind != Value::Bool)
+                    err(name + " argument 'on' must be true or false", named["on"].tok);
+                node->iargs["on"] = named["on"].boolean ? 1 : 0;
+            }
+            action();
+        } else if (name == "Choice") {
+            // Choice("Dark", group: 1, on: true) -- one per group.
+            no_extra(name, named, {"label", "group", "on", "action"}, tok);
+            node->iargs["group"] = named.count("group")
+                ? as_int(name, "group", named["group"], 0) : 0;
+            node->iargs["on"] = 0;
+            if (pos.size() > 1)
+                err("Choice takes Choice(\"Label\", group: 1, on: true)", tok);
+            Value v = !pos.empty() ? pos[0] : need(name, named, "label", tok);
+            node->sargs["label"] = as_str(name, "label", v);
+            if (named.count("on")) {
+                if (named["on"].kind != Value::Bool)
+                    err("Choice argument 'on' must be true or false", named["on"].tok);
+                node->iargs["on"] = named["on"].boolean ? 1 : 0;
+            }
+            action();
+        } else if (name == "PulseBar") {
+            // PulseBar(0, 100, 65) / PulseBar(value: 65) / PulseBar()
+            // indeterminate. Ring form: .size(48, 48).
+            no_extra(name, named, {"min", "max", "value"}, tok);
+            node->iargs["min"] = 0; node->iargs["max"] = 100;
+            node->iargs["value"] = -1;
+            if (pos.size() == 3) {
+                node->iargs["min"] = as_int(name, "min", pos[0]);
+                node->iargs["max"] = as_int(name, "max", pos[1]);
+                node->iargs["value"] = as_int(name, "value", pos[2]);
+            } else if (!pos.empty()) {
+                err("PulseBar takes PulseBar(min, max, value), "
+                    "PulseBar(value: 65) or PulseBar() indeterminate", tok);
+            }
+            if (named.count("min")) node->iargs["min"] = as_int(name, "min", named["min"]);
+            if (named.count("max")) node->iargs["max"] = as_int(name, "max", named["max"]);
+            if (named.count("value")) node->iargs["value"] = as_int(name, "value", named["value"]);
+            if (node->iargs["max"] <= node->iargs["min"])
+                err("PulseBar max must be greater than min", tok);
+        } else if (name == "Halo") {
+            no_extra(name, named, {"initials", "size"}, tok);
+            if (pos.size() > 1)
+                err("Halo takes Halo(\"NH\", size: 48)", tok);
+            Value v = !pos.empty() ? pos[0] : need(name, named, "initials", tok);
+            node->sargs["label"] = as_str(name, "initials", v);
+            node->iargs["size"] = named.count("size")
+                ? as_int(name, "size", named["size"], 24) : 48;
+        } else if (name == "Beacon") {
+            no_extra(name, named, {"text"}, tok);
+            if (pos.size() > 1)
+                err("Beacon takes Beacon(\"3\")", tok);
+            Value v = !pos.empty() ? pos[0] : need(name, named, "text", tok);
+            node->sargs["label"] = as_str(name, "text", v);
+        } else if (name == "Probe") {
+            // Probe("Search...") -- search field with clear zone.
+            no_extra(name, named, {"placeholder", "action"}, tok);
+            if (pos.size() > 1)
+                err("Probe takes one placeholder: Probe(\"Search...\") "
+                    "{ absorb \"on_search\" }", tok);
+            Value v = !pos.empty() ? pos[0]
+                                   : need(name, named, "placeholder", tok);
+            node->sargs["placeholder"] = as_str(name, "placeholder", v);
+            action();
+        } else if (name == "Glyph") {
+            // Glyph("search", size: 24) -- vector icon, no icon font.
+            no_extra(name, named, {"name", "size"}, tok);
+            if (pos.size() > 1)
+                err("Glyph takes Glyph(\"search\", size: 24)", tok);
+            Value v = !pos.empty() ? pos[0] : need(name, named, "name", tok);
+            node->sargs["label"] = as_str(name, "name", v);
+            node->iargs["size"] = named.count("size")
+                ? as_int(name, "size", named["size"], 16) : 24;
         } else if (name == "Divider") {
             no_extra(name, named, {}, tok);
             if (!pos.empty())
@@ -669,6 +846,23 @@ struct Parser {
         while (accept_punct(";")) {}
         expect_punct("}", "to close " + name + " event block");
     }
+    NodePtr clone_node(NodePtr src,
+                       const std::map<std::string, std::string>& subst) {
+        auto out = std::make_shared<Node>(*src);
+        for (auto& kv : out->sargs) {
+            if (!kv.second.empty() && kv.second[0] == '\x01') {
+                auto it = subst.find(kv.second.substr(1));
+                if (it != subst.end()) kv.second = it->second;
+            }
+        }
+        out->children.clear();
+        for (auto& c : src->children)
+            out->children.push_back(clone_node(c, subst));
+        out->slots.clear();
+        for (auto& sl : src->slots)
+            out->slots.push_back({sl.first, clone_node(sl.second, subst)});
+        return out;
+    }
     NodePtr parse_node() {
         Tok tok = next();
         if (tok.kind != "ident")
@@ -683,6 +877,119 @@ struct Parser {
                 "; not lowered", tok);
         auto node = std::make_shared<Node>();
         node->kind = name; node->line = tok.line;
+        if (name == "probe") {
+            // Conditional rendering, XPhage-style:
+            //   probe show_details { Vision("...") }
+            //   probe ready { Vision("Go") } diverge { Vision("Wait") }
+            // Evaluated at build time from flux; bound Vision
+            // templates inside still re-render via the observer.
+            Tok cond = next();
+            if (cond.kind != "ident" || !flux_known(cond.text))
+                err("probe needs a flux condition: probe show_details { ... } "
+                    "(declare it first: flux show_details: bool = true)", cond);
+            node->kind = "ProbeIf";
+            node->sargs["cond"] = cond.text;
+            node->iargs["cond_int"] =
+                prog.flux[flux_index[cond.text]].second.type == "int" ? 1 : 0;
+            expect_punct("{", "to open probe block");
+            node->children = parse_children("probe", tok);
+            if (peek().kind == "ident" && peek().text == "diverge") {
+                next();
+                expect_punct("{", "to open diverge block");
+                for (auto& c : parse_children("diverge", tok))
+                    node->slots.push_back({"diverge", c});
+            }
+            return node;
+        }
+        if (name == "repeat") {
+            // List rendering (build-time unroll):
+            //   repeat(3) { Vision("Row") }
+            expect_punct("(", "after repeat");
+            Tok count = next();
+            if (count.kind != "int" || count.num < 0 || count.num > 1000)
+                err("repeat takes a count 0..1000: repeat(3) { ... }", count);
+            expect_punct(")", "to close repeat(...)");
+            node->kind = "Repeat";
+            node->iargs["count"] = count.num;
+            expect_punct("{", "to open repeat block");
+            node->children = parse_children("repeat", tok);
+            return node;
+        }
+        if (components.count(name)) {
+            // forge component use: Card("Title") -- props are
+            // positional literals substituted into the body.
+            expect_punct("(", "after " + name);
+            std::vector<Value> positional;
+            std::map<std::string, Value> named;
+            parse_args(name, positional, named);
+            auto pos = plain(positional);
+            auto& comp = components[name];
+            if (!named.empty() || pos.size() != comp.params.size())
+                err(name + " takes " + std::to_string(comp.params.size()) +
+                    " positional prop(s)", tok);
+            std::map<std::string, std::string> subst;
+            for (size_t i = 0; i < comp.params.size(); i++) {
+                if (pos[i].kind == Value::Str) subst[comp.params[i]] = pos[i].text;
+                else if (pos[i].kind == Value::Int)
+                    subst[comp.params[i]] = std::to_string(pos[i].num);
+                else if (pos[i].kind == Value::Bool)
+                    subst[comp.params[i]] = pos[i].boolean ? "true" : "false";
+                else
+                    err(name + " props must be literals", pos[i].tok);
+            }
+            NodePtr cloned = clone_node(comp.root, subst);
+            auto mods = parse_modifiers();
+            cloned->modifiers.insert(cloned->modifiers.end(),
+                                     mods.begin(), mods.end());
+            return cloned;
+        }
+        static const std::set<std::string> pro_containers = {
+            "BeamBar", "NavOrbit", "Stream", "Veil", "Rise", "Fan"};
+        if (pro_containers.count(name)) {
+            // BeamBar("Title") { actions } app bar; NavOrbit { Trigger.. }
+            // tabs/bottom nav; Stream(row_h: 56) { Vision rows } lazy
+            // list; Veil("Title") { ... } dialog; Rise { ... } bottom
+            // sheet; Fan { Trigger.. } menu.
+            if (accept_punct("(")) {
+                std::vector<Value> positional;
+                std::map<std::string, Value> named;
+                parse_args(name, positional, named);
+                take_weave(node, positional);
+                auto pos = plain(positional);
+                if (name == "BeamBar" || name == "Veil") {
+                    no_extra(name, named, {"title"}, tok);
+                    if (pos.size() > 1)
+                        err(name + " takes one title: " + name + "(\"Title\") { ... }", tok);
+                    node->sargs["title"] = !pos.empty()
+                        ? as_str(name, "title", pos[0])
+                        : named.count("title")
+                            ? as_str(name, "title", named["title"]) : "";
+                } else if (name == "Stream") {
+                    no_extra(name, named, {"row_h", "action"}, tok);
+                    if (!pos.empty())
+                        err("Stream arguments are named: Stream(row_h: 56) { Vision(\"Row\") }", tok);
+                    node->iargs["row_h"] = named.count("row_h")
+                        ? as_int(name, "row_h", named["row_h"], 24) : 56;
+                    if (named.count("action"))
+                        node->iargs["action"] = as_int(name, "action", named["action"], 0);
+                } else if (!named.empty() || !pos.empty()) {
+                    err(name + " takes at most one weave() chain; put children in " + name + " { ... }", tok);
+                }
+            }
+            if (name == "Stream" && !node->iargs.count("row_h"))
+                node->iargs["row_h"] = 56;
+            // BeamBar/Veil/Rise children are optional: a bare
+            // BeamBar("Title") is a complete app bar.
+            bool optional_children = name == "BeamBar" ||
+                name == "Veil" || name == "Rise";
+            if (!optional_children || peek().text == "{") {
+                expect_punct("{", "to open " + name + " children");
+                node->children = parse_children(name, tok);
+            }
+            auto mods = parse_modifiers();
+            node->modifiers.insert(node->modifiers.end(), mods.begin(), mods.end());
+            return node;
+        }
         if (containers().count(name) || name == "Mesh") {
             if (accept_punct("(")) {
                 std::vector<Value> positional;
@@ -772,9 +1079,11 @@ struct Parser {
             }
             return node;
         }
-        err("unknown component '" + name + "' (supported: Divider, Image, "
-            "Input, Mesh, Orbit, OrbitH, Scaffold, Signal, Slider, Spacer, "
-            "TextField, Toggle, Trigger, Vision)", tok);
+        err("unknown component '" + name + "' (supported: Beacon, BeamBar, "
+            "Choice, Divider, Fan, Halo, Image, Input, Mesh, NavOrbit, "
+            "Orbit, OrbitH, Probe, PulseBar, Rise, Scaffold, Signal, "
+            "Slider, Spacer, Stream, Tag, TextField, Tick, Toggle, "
+            "Trigger, Veil, Vision; plus probe/repeat and forge components)", tok);
     }
 
     // ── top level ────────────────────────────────────────────
@@ -847,6 +1156,41 @@ struct Parser {
                 expect_punct("(", "after weave");
                 expect_punct(")", "to close weave()");
                 styles[name_tok.text] = parse_modifiers();
+                continue;
+            }
+            if (tok.kind == "ident" && tok.text == "forge") {
+                // forge Card(title: str) { Signal { Vision(title) } }
+                // -- a reusable component with props, XPhage-style.
+                next();
+                Tok name_tok = next();
+                if (name_tok.kind != "ident")
+                    err("expected a component name after 'forge'", name_tok);
+                if (components.count(name_tok.text))
+                    err("duplicate forge component '" + name_tok.text + "'", name_tok);
+                expect_punct("(", "after forge " + name_tok.text);
+                Component comp;
+                if (!accept_punct(")")) {
+                    while (true) {
+                        Tok param = next();
+                        if (param.kind != "ident")
+                            err("forge props are name: type pairs", param);
+                        expect_punct(":", "after forge prop '" + param.text + "'");
+                        Tok type_tok = next();
+                        if (type_tok.kind != "ident")
+                            err("forge prop '" + param.text + "' needs a type (str, int, bool)", type_tok);
+                        comp.params.push_back(param.text);
+                        if (accept_punct(",")) continue;
+                        expect_punct(")", "to close forge props");
+                        break;
+                    }
+                }
+                expect_punct("{", "to open forge " + name_tok.text + " body");
+                for (auto& param : comp.params) component_params.insert(param);
+                comp.root = parse_node();
+                component_params.clear();
+                while (accept_punct(";")) {}
+                expect_punct("}", "to close forge " + name_tok.text);
+                components[name_tok.text] = comp;
                 continue;
             }
             if (tok.kind == "ident" && tok.text == "strand")
@@ -1085,10 +1429,47 @@ std::vector<std::pair<std::string, long long>> assign_actions(Program& prog) {
         }
         return events[ev];
     };
+    // NavOrbit/Fan items emit base+index (fusion_tabs_add /
+    // fusion_menu_add), so their actions form one reserved block.
     for (auto& n : nodes) {
-        if (!n->event.empty()) n->iargs["action"] = event_id(n->event);
+        if (n->kind != "NavOrbit" && n->kind != "Fan") continue;
+        long long base = -1;
+        for (size_t i = 0; i < n->children.size(); i++) {
+            auto& child = n->children[i];
+            if (child->iargs.count("action") && i == 0)
+                base = child->iargs["action"];
+        }
+        if (base < 0) {
+            base = next_id;
+            while (true) {
+                bool clash = false;
+                for (size_t i = 0; i < n->children.size(); i++)
+                    if (used.count(base + (long long)i)) clash = true;
+                if (!clash) break;
+                base++;
+            }
+            next_id = base;
+        }
+        n->iargs["action"] = base;
+        for (size_t i = 0; i < n->children.size(); i++) {
+            auto& child = n->children[i];
+            child->iargs["action"] = base + (long long)i;
+            used.insert(base + (long long)i);
+            if (!child->event.empty() && !events.count(child->event)) {
+                events[child->event] = base + (long long)i;
+                order.push_back({child->event, base + (long long)i});
+            }
+        }
+        while (used.count(next_id)) next_id++;
+    }
+    for (auto& n : nodes) {
+        if (!n->event.empty() && !n->iargs.count("action"))
+            n->iargs["action"] = event_id(n->event);
         else if ((n->kind == "Trigger" || n->kind == "Input" ||
-                  n->kind == "Toggle" || n->kind == "Slider") &&
+                  n->kind == "Toggle" || n->kind == "Slider" ||
+                  n->kind == "Tick" || n->kind == "Choice" ||
+                  n->kind == "Tag" || n->kind == "Probe" ||
+                  n->kind == "Stream") &&
                  !n->iargs.count("action"))
             n->iargs["action"] = fresh();
     }
@@ -1146,6 +1527,9 @@ struct Codegen {
                     child->modifiers.end());
             }
             std::string child_var = emit_node(child, depth);
+            if (child->kind == "Veil" || child->kind == "Rise" ||
+                child->kind == "Fan")
+                continue; // overlay stack owns it, not the tree
             if (weight_each) {
                 child->modifiers = saved;
                 lines.push_back(pad + "weave_weight(e, " + child_var +
@@ -1165,6 +1549,90 @@ struct Codegen {
             lines.push_back(pad + "weave_align(e, " + var + ", FUSION_STRETCH)");
             apply_modifiers(var, node, depth);
             emit_children(var, node->children, depth);
+            return var;
+        }
+        if (node->kind == "ProbeIf" || node->kind == "Repeat") {
+            std::string var = fresh(depth, "fusion_orbit(e)", node);
+            lines.push_back(pad + "weave_align(e, " + var + ", FUSION_STRETCH)");
+            if (node->kind == "Repeat") {
+                for (long long r = 0; r < node->iargs["count"]; r++)
+                    emit_children(var, node->children, depth);
+            } else {
+                for (auto& child : node->children) {
+                    std::string cv = emit_node(child, depth);
+                    std::string cond_expr = node->iargs["cond_int"]
+                        ? node->sargs["cond"] + " != 0" : node->sargs["cond"];
+                    lines.push_back(pad + "if " + cond_expr +
+                        " { fusion_add(e, " + var + ", " + cv +
+                        ") }  // probe");
+                }
+                for (auto& sl : node->slots) {
+                    std::string cv = emit_node(sl.second, depth);
+                    std::string cond_expr = node->iargs["cond_int"]
+                        ? node->sargs["cond"] + " == 0"
+                        : "!" + node->sargs["cond"];
+                    lines.push_back(pad + "if " + cond_expr +
+                        " { fusion_add(e, " + var + ", " + cv +
+                        ") }  // diverge");
+                }
+            }
+            apply_modifiers(var, node, depth);
+            return var;
+        }
+        if (node->kind == "BeamBar") {
+            std::string var = fresh(depth, "fusion_app_bar(e, " +
+                xp_str(node->sargs["title"]) + ")", node);
+            apply_modifiers(var, node, depth);
+            emit_children(var, node->children, depth);
+            return var;
+        }
+        if (node->kind == "NavOrbit" || node->kind == "Fan") {
+            bool tabs = node->kind == "NavOrbit";
+            std::string var = fresh(depth,
+                (tabs ? "fusion_tabs(e, " : "fusion_menu(e, ") +
+                std::to_string(node->iargs["action"]) + ")", node);
+            for (auto& child : node->children) {
+                std::string label = child->sargs.count("label")
+                    ? child->sargs["label"] : "";
+                lines.push_back(pad + (tabs ? "fusion_tabs_add(e, "
+                                            : "fusion_menu_add(e, ") +
+                    var + ", " + xp_str(label) + ")");
+            }
+            apply_modifiers(var, node, depth);
+            return var;
+        }
+        if (node->kind == "Stream") {
+            std::string var = fresh(depth, "fusion_lazy_list(e, " +
+                std::to_string(node->iargs["row_h"]) + ", " +
+                std::to_string(node->iargs["action"]) + ")", node);
+            for (auto& child : node->children) {
+                std::string label = child->sargs.count("text")
+                    ? child->sargs["text"] : "";
+                std::string sub = child->sargs.count("sub")
+                    ? child->sargs["sub"] : "";
+                lines.push_back(pad + "fusion_lazy_add(e, " + var + ", " +
+                    xp_str(label) + ", " + xp_str(sub) + ")");
+            }
+            apply_modifiers(var, node, depth);
+            return var;
+        }
+        if (node->kind == "Veil" || node->kind == "Rise") {
+            bool dialog = node->kind == "Veil";
+            std::string var = fresh(depth,
+                std::string("fusion_overlay(e, ") +
+                (dialog ? "FUSION_OVERLAY_DIALOG" : "FUSION_OVERLAY_SHEET") +
+                ", 1)", node);
+            if (dialog && !node->sargs["title"].empty()) {
+                std::string heading = fresh(depth, "fusion_vision(e, " +
+                    xp_str(node->sargs["title"]) + ")", node, " title");
+                lines.push_back(pad + "weave_typography(e, " + heading +
+                                ", FUSION_FONT_TITLE, FUSION_WEIGHT_SEMIBOLD)");
+                lines.push_back(pad + "fusion_add(e, " + var + ", " +
+                                heading + ")");
+            }
+            emit_children(var, node->children, depth);
+            apply_modifiers(var, node, depth);
+            lines.push_back(pad + "fusion_overlay_show(e, " + var + ")");
             return var;
         }
         if (node->kind == "Mesh") {
@@ -1228,12 +1696,7 @@ struct Codegen {
             return var;
         }
         if (node->kind == "Divider") {
-            std::string var = fresh(depth, "fusion_signal(e)", node);
-            lines.push_back(pad + "weave_height(e, " + var + ", 1)");
-            lines.push_back(pad + "weave_corner_radius(e, " + var + ", 0)");
-            lines.push_back(pad + "weave_background(e, " + var +
-                            ", \"#2A2A3E\")");
-            lines.push_back(pad + "weave_fill_width(e, " + var + ")");
+            std::string var = fresh(depth, "fusion_divider(e)", node);
             apply_modifiers(var, node, depth);
             return var;
         }
@@ -1270,6 +1733,35 @@ struct Codegen {
         } else if (node->kind == "Image") {
             ctor = "fusion_image(e, " + std::to_string(node->iargs["seed"]) +
                    ")";
+        } else if (node->kind == "Tick") {
+            ctor = "fusion_checkbox(e, " + xp_str(node->sargs["label"]) +
+                   ", " + std::to_string(node->iargs["on"]) + ", " +
+                   std::to_string(node->iargs["action"]) + ")";
+        } else if (node->kind == "Choice") {
+            ctor = "fusion_radio(e, " + xp_str(node->sargs["label"]) +
+                   ", " + std::to_string(node->iargs["group"]) + ", " +
+                   std::to_string(node->iargs["on"]) + ", " +
+                   std::to_string(node->iargs["action"]) + ")";
+        } else if (node->kind == "PulseBar") {
+            ctor = "fusion_progress(e, " + std::to_string(node->iargs["min"]) +
+                   ", " + std::to_string(node->iargs["max"]) + ", " +
+                   std::to_string(node->iargs["value"]) + ")";
+        } else if (node->kind == "Tag") {
+            ctor = "fusion_chip(e, " + xp_str(node->sargs["label"]) +
+                   ", " + std::to_string(node->iargs["on"]) + ", " +
+                   std::to_string(node->iargs["action"]) + ")";
+        } else if (node->kind == "Halo") {
+            ctor = "fusion_avatar(e, " + xp_str(node->sargs["label"]) +
+                   ", " + std::to_string(node->iargs["size"]) + ")";
+        } else if (node->kind == "Beacon") {
+            ctor = "fusion_badge(e, " + xp_str(node->sargs["label"]) + ")";
+        } else if (node->kind == "Glyph") {
+            ctor = "fusion_icon(e, " + xp_str(node->sargs["label"]) +
+                   ", " + std::to_string(node->iargs["size"]) + ")";
+        } else if (node->kind == "Probe") {
+            ctor = "fusion_search_field(e, " +
+                   xp_str(node->sargs["placeholder"]) + ", " +
+                   std::to_string(node->iargs["action"]) + ")";
         }
         std::string note;
         if (!node->event.empty())
