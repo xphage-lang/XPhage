@@ -14,7 +14,7 @@
 
 **XPhage** is a compiled, statically-typed, multi-paradigm programming language with **backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), Lysogen, XPhage's own native backend (`--backend=lysogen`, x86_64/AArch64 Linux, no LLVM or C++ compiler for supported programs), and a native **LLVM** backend. The same program produces the same observable behaviour on each; the golden test suite enforces it on every change.
 
-v0.2.0 builds on v0.1.3, v0.1.2, v0.1.1 and v0.1.0, the **first real stable release**. It brings amortized string append, insertion-ordered hash Map/Set, deeper memory safety, EchoAgg aggregate results, FFI struct-by-value, Unicode regex, Capsid the official IDE, and BSD support. v0.1.3 added WebSocket client and server, HTTP keep-alive and cookies, typed Echo results (`EchoStr`/`EchoFloat`/`EchoBool`), graphics text, BMP images and WAV audio, the `xphage fmt` / `doc` / `lsp` tooling subcommands, a tri-modular signature/body split, chained method calls on call results, composite `Map` key fixes, forwarded-ref borrow checking (`XP3005`), deterministic freeing of displaced aggregate values on the native backend, and measured benchmarks against C and Rust. v0.1.2 added aggregate values and deterministic aggregate freeing on the Lysogen backend, an AArch64 native target at parity with x86_64, the complete standard library on the native backend, new `regex` (linear-time Thompson NFA) and `datetime` (ISO 8601 UTC) modules written in XPhage, readiness-based async IO, Echoes with cooperative cancellation, and stronger borrow/lifetime diagnostics. v0.1.1 added closures and function values, the Lysogen backend, a real `crypt` module (hashing, AES-256-GCM, RSA, Ed25519/X25519 via OpenSSL), OS-thread concurrency (`task`), a basic graphics binding (`gfx`), stronger memory-safety checking, an expanded standard library (a new RFC 4180 `csv` module plus higher-order collections, string and core helpers), raw-pointer FFI (`*mut T`/`*const T` in `extern "C"` signatures, `&variable` out-parameters and `*p` reads on every backend), and `xphage --explain XPxxxx` diagnostics — with its limitations stated openly below. It ships the verified core of the vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
+v0.2.1 adds compiler-native declarative `.xui` lowering with a flux reactive observer, the `wasm32-wasi` target, Lysogen/XCU with its own linker, file-scope realms, Android and BSD aarch64 archives, and branch-aware ownership checking. v0.2.0 builds on v0.1.3, v0.1.2, v0.1.1 and v0.1.0, the **first real stable release**. It brings amortized string append, insertion-ordered hash Map/Set, deeper memory safety, EchoAgg aggregate results, FFI struct-by-value, Unicode regex, Capsid the official IDE, and BSD support. v0.1.3 added WebSocket client and server, HTTP keep-alive and cookies, typed Echo results (`EchoStr`/`EchoFloat`/`EchoBool`), graphics text, BMP images and WAV audio, the `xphage fmt` / `doc` / `lsp` tooling subcommands, a tri-modular signature/body split, chained method calls on call results, composite `Map` key fixes, forwarded-ref borrow checking (`XP3005`), deterministic freeing of displaced aggregate values on the native backend, and measured benchmarks against C and Rust. v0.1.2 added aggregate values and deterministic aggregate freeing on the Lysogen backend, an AArch64 native target at parity with x86_64, the complete standard library on the native backend, new `regex` (linear-time Thompson NFA) and `datetime` (ISO 8601 UTC) modules written in XPhage, readiness-based async IO, Echoes with cooperative cancellation, and stronger borrow/lifetime diagnostics. v0.1.1 added closures and function values, the Lysogen backend, a real `crypt` module (hashing, AES-256-GCM, RSA, Ed25519/X25519 via OpenSSL), OS-thread concurrency (`task`), a basic graphics binding (`gfx`), stronger memory-safety checking, an expanded standard library (a new RFC 4180 `csv` module plus higher-order collections, string and core helpers), raw-pointer FFI (`*mut T`/`*const T` in `extern "C"` signatures, `&variable` out-parameters and `*p` reads on every backend), and `xphage --explain XPxxxx` diagnostics — with its limitations stated openly below. It ships the verified core of the vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
 
 > Version numbers before v0.1.0 (the old v3.x images included) were internal stub milestones, never shipped releases. This image replaces them.
 
@@ -25,8 +25,8 @@ This image contains the full compiler — all backends in one binary — plus th
 ## Quick start
 
 ```bash
-docker pull aeoncorex/xphage:0.2.0
-docker run --rm aeoncorex/xphage:0.2.0 --version
+docker pull aeoncorex/xphage:0.2.1
+docker run --rm aeoncorex/xphage:0.2.1 --version
 ```
 
 Write a program:
@@ -41,28 +41,28 @@ pulse main() {
 Compile and run it in the container, with your current directory mounted at `/workspace`:
 
 ```bash
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.0 /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.1 /workspace/main.xp
 ```
 
 Choose a backend — same program, same behaviour:
 
 ```bash
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.0 --backend=transpiler /workspace/main.xp
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.0 --backend=llvm /workspace/main.xp
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.0 --backend=xil /workspace/main.xp
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.0 --backend=lysogen /workspace/main.xp  # x86_64/AArch64 native codegen, no LLVM/C++
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.1 --backend=transpiler /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.1 --backend=llvm /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.1 --backend=xil /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.1 --backend=lysogen /workspace/main.xp  # x86_64/AArch64 native codegen, no LLVM/C++
 ```
 
 Build a native binary inside the container:
 
 ```bash
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.0 build /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.1 build /workspace/main.xp
 ```
 
 Or open the REPL:
 
 ```bash
-docker run --rm -it aeoncorex/xphage:0.2.0 repl
+docker run --rm -it aeoncorex/xphage:0.2.1 repl
 ```
 
 The container runs as a non-root user (`xphage`) with `/workspace` as the working directory and mount point for your code.
@@ -123,7 +123,7 @@ Every language forces you to choose. XPhage refuses.
 | AI/ML built-in | Python + C++ bindings | 🔜 `ai` module — declared, roadmap |
 | Reactive state | Redux + MobX + hooks chaos | ✅ `flux` + `emit`/`absorb` — one keyword |
 
-The design goal is a **medium learning curve** with **Rust-level performance and memory safety** as the long-term bar — ownership without the pain, and compiler diagnostics that teach rather than block. v0.2.0 is an honest step on that road, not the destination.
+The design goal is a **medium learning curve** with **Rust-level performance and memory safety** as the long-term bar — ownership without the pain, and compiler diagnostics that teach rather than block. v0.2.1 is an honest step on that road, not the destination.
 
 ---
 
@@ -131,12 +131,12 @@ The design goal is a **medium learning curve** with **Rust-level performance and
 
 | Tag | Architectures | Meaning |
 |-----|---------------|---------|
-| `0.2.0` | `linux/amd64`, `linux/arm64` | The v0.2.0 release, pinned |
+| `0.2.1` | `linux/amd64`, `linux/arm64` | The v0.2.1 release, pinned |
 | `0.1.2` | `linux/amd64`, `linux/arm64` | The v0.1.2 release, pinned |
 | `0.1.0` | `linux/amd64`, `linux/arm64` | The v0.1.0 release, pinned |
 | `latest` | `linux/amd64`, `linux/arm64` | The newest stable release |
 
-Pin the version tag in your own Dockerfiles (`aeoncorex/xphage:0.2.0`) so a future release never changes your build underneath you. Every image is smoke-tested before it is pushed: the workflow runs the built image, checks `--version`, and compiles-and-runs a program — nothing is published unless that passes. Images carry provenance and SBOM attestations.
+Pin the version tag in your own Dockerfiles (`aeoncorex/xphage:0.2.1`) so a future release never changes your build underneath you. Every image is smoke-tested before it is pushed: the workflow runs the built image, checks `--version`, and compiles-and-runs a program — nothing is published unless that passes. Images carry provenance and SBOM attestations.
 
 Native archives for five platforms — Linux x86_64/ARM64, macOS arm64 (Intel macOS support was dropped 2026-12-12), and Windows x86_64/ARM64 — are on [GitHub Releases](https://github.com/xphage-lang/XPhage/releases) if you would rather install the compiler directly.
 
@@ -144,11 +144,11 @@ Native archives for five platforms — Linux x86_64/ARM64, macOS arm64 (Intel ma
 
 ## Ecosystem
 
-The compiler in this image is v0.2.0; the ecosystem tools are in their own repositories under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
+The compiler in this image is v0.2.1; the ecosystem tools are in their own repositories under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
 
 | Tool | Description |
 |------|-------------|
-| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler v0.2.0, backends (transpiler / XIL / Lysogen / LLVM), standard library — this image |
+| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler v0.2.1, backends (transpiler / XIL / Lysogen / LLVM), standard library — this image |
 | [`xpm`](https://github.com/xphage-lang/XPM) | Package manager — written in XPhage |
 | [`Spore`](https://xphage-lang.github.io/Spore) | Package registry — decentralised, git-based index; every entry pinned by commit and SHA-256, maintainer-approved |
 | [`xforge`](https://github.com/xphage-lang/xforge) | Toolchain installer + version manager — written in XPhage |
