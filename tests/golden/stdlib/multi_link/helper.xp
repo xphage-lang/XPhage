@@ -1,0 +1,7 @@
+// Non-entry module linking the stdlib it uses itself. Before the
+// multi-file ~link fix, compile_multi resolved no ~link at all, so
+// sqrt was XP2002 here unless the entry file linked "math".
+~link "math"
+pulse hyp(a: float, b: float) -> float {
+    return sqrt(a * a + b * b)
+}
