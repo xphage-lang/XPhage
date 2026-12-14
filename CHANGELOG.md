@@ -23,8 +23,6 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-14
-
 ### Added
 
 - Performance core. String append
@@ -135,6 +133,17 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
+- Bitwise/shift operator precedence: `&`, `^`, and `|` now bind
+  tighter than `==`/`!=` (with `&` tighter than `^` tighter than
+  `|`), and shifts bind looser than `+`/`-`, so `a & 1 == 0` is
+  `(a & 1) == 0` on every backend instead of `a & (1 == 0)`.
+  The `split` re-serialiser now parenthesises operator
+  expressions so explicit grouping survives a split round-trip.
+- `~link` now resolves in every file of a multi-file build, not
+  only a single-file entry: a library module (or `.xh` logic
+  layer) can link the standard library module it uses itself,
+  modules still load at most once per compile, and a stdlib
+  typo in a non-entry module is XP2071 like anywhere else.
 - LLVM backend: mutating a default-constructed container field
   (`bag.items.push(x)`, `bag.m.set(k, v)`, `bag.s.add(x)` on a
   forge spawned without that field) now materialises the
