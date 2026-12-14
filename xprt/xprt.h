@@ -128,13 +128,26 @@ void    xprt_flux_free(XpFlux f);
 
 // ── XpVec: dynamic array ─────────────────────────────────────
 typedef struct {
-    void**   data;
+    /* Element slots are fixed 8-byte words on EVERY target
+     * (ints/bools/chars by value, floats bit-cast, pointers as
+     * the pointer value) — generated code loads/stores i64
+     * slots inline. On a 32-bit target (wasm32) sizeof(void*)
+     * is 4, so the array must NOT be void**: that allocated
+     * half the slot width and Vec growth wrote out of bounds. */
+    uint64_t* data;
     int64_t  len;
     int64_t  cap;
 } XpVec;
 
 XpVec*  xprt_vec_new(void);
 void    xprt_vec_push(XpVec* v, void* item);
+/* Word variants: the full 8-byte slot, no pointer truncation
+ * on 32-bit targets. Codegen uses these. */
+void     xprt_vec_push_word(XpVec* v, uint64_t item);
+uint64_t xprt_vec_get_word(XpVec* v, int64_t i);
+uint64_t xprt_vec_pop_word(XpVec* v);
+void     xprt_vec_set_word(XpVec* v, int64_t i, uint64_t item);
+uint64_t xprt_vec_remove_at_word(XpVec* v, int64_t i);
 void*   xprt_vec_get(XpVec* v, int64_t i);               // panics (xprt_panic) when i is out of range
 void*   xprt_vec_pop(XpVec* v);                          // panics when the Vec is empty
 int64_t xprt_vec_len(XpVec* v);
