@@ -220,6 +220,27 @@ static std::string find_xprt_lib() {
     }
     return "";
 }
+// wasm32 runtime archive (make xprt-wasm): same roots as
+// find_xprt_lib, wasm-specific names. $XPHAGE_WASM_XPRT wins.
+static std::string find_wasm_xprt_lib() {
+    namespace fs = std::filesystem;
+    if (const char* env = std::getenv("XPHAGE_WASM_XPRT")) return env;
+    std::vector<fs::path> roots;
+    if (const char* home = std::getenv("XPHAGE_HOME")) roots.emplace_back(home);
+    if (std::string home = exe_relative_home(); !home.empty())
+        roots.emplace_back(home);
+    roots.emplace_back(".");
+    for (const auto& root : roots) {
+        for (const char* rel : {"xprt/libxprt-wasm32.a",
+                                "build/xprt/libxprt-wasm32.a",
+                                "libxprt-wasm32.a"}) {
+            fs::path p = root / rel;
+            std::error_code ec;
+            if (fs::exists(p, ec)) return p.string();
+        }
+    }
+    return "";
+}
 static std::string xprt_link_suffix() {
     std::string lib = find_xprt_lib();
     std::string suffix = lib.empty() ? std::string() : (" \"" + lib + "\"");
@@ -292,12 +313,18 @@ static bool try_llvm_backend(const Program& prog, const CompileConfig& cfg,
     std::string target = cfg.target_triple.empty() ? detect_target() : cfg.target_triple;
     if (cfg.verbose) std::cout << "[codegen] target: " << target << " (LLVM)\n";
 
+    bool is_wasm = target.find("wasm") != std::string::npos;
     xphage::codegen_llvm::LLVMConfig lcfg;
     lcfg.target_triple = target;
-    lcfg.opt_level     = cfg.optimize ? 3 : 0;
+    /* Wasm defaults to -O2 even without -O: at opt_level 0 the
+     * unoptimised IR for large table-building pulses (the Fusion
+     * font table is 6080 Vec pushes) exhausts memory in the
+     * WebAssembly backend, and a .wasm module wants size/speed
+     * optimisation anyway. -O still selects level 3. */
+    lcfg.opt_level     = cfg.optimize ? 3 : (is_wasm ? 2 : 0);
     lcfg.verbose       = cfg.verbose;
     lcfg.emit_llvm_ir  = cfg.emit == EmitKind::LLVMir;
-    lcfg.cpu           = "native";
+    lcfg.cpu           = is_wasm ? "generic" : "native";
 
     std::string obj_path = cfg.output_path + ".o";
     auto lr = xphage::codegen_llvm::compile_ast(prog, obj_path, lcfg);
@@ -317,18 +344,33 @@ static bool try_llvm_backend(const Program& prog, const CompileConfig& cfg,
     }
 
     // Link to binary — xprt archive via the shared lookup
-    // ($XPHAGE_HOME, then exe-relative, then CWD).
-    std::string xprt_lib = find_xprt_lib();
+    // ($XPHAGE_HOME, then exe-relative, then CWD). Wasm targets
+    // link the wasm32 runtime archive into a .wasm module via
+    // the wasi-sdk driver (see link_binary).
+    std::string xprt_lib = is_wasm ? find_wasm_xprt_lib() : find_xprt_lib();
+    if (is_wasm && xprt_lib.empty()) {
+        res.errors.push_back(
+            "wasm target: cannot find the wasm32 xprt runtime archive "
+            "(xprt/libxprt-wasm32.a under $XPHAGE_HOME, the install "
+            "tree, or ./; or set $XPHAGE_WASM_XPRT) — build it with "
+            "`make xprt-wasm WASI_SDK=<wasi-sdk dir>` in a source "
+            "checkout, or use the wasm32-wasi release archive");
+        return finish(false);
+    }
+    std::string out_path = exe_path(cfg.output_path);
+    if (is_wasm && (out_path.size() < 5 ||
+                    out_path.substr(out_path.size() - 5) != ".wasm"))
+        out_path += ".wasm";
 
     bool linked = xphage::codegen_llvm::link_binary(
-        {obj_path}, xprt_lib, exe_path(cfg.output_path), cfg.verbose,
-        cfg.link_libs);
+        {obj_path}, xprt_lib, out_path, cfg.verbose,
+        cfg.link_libs, target);
     if (!linked) {
         res.errors.push_back("Link failed. Object: " + obj_path);
         return finish(false);
     }
 
-    res.output_path = exe_path(cfg.output_path);
+    res.output_path = out_path;
     return finish(true);
 }
 
