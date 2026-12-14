@@ -1,0 +1,11 @@
+// Negative literal global initializers must agree on every
+// backend (XIL once emitted `= -;`, xil-native hard-errored).
+shadow bound_node: int = -1
+atom offset: int = -42
+flux temperature: int = -7
+pulse main() -> int {
+    beam f"{bound_node} {offset} {temperature}"
+    bound_node = 5
+    beam f"{bound_node}"
+    return 0
+}
