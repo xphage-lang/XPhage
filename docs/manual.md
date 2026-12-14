@@ -32,6 +32,13 @@ make xprt                           # runtime archive
 ./build/llvm/xphage --backend=llvm hello.xp
 ./build/llvm/xphage --backend=xil hello.xp
 ./build/std/xphage --backend=xil-native hello.xp   # x86_64/AArch64 Linux
+./build/llvm/xphage build --backend=llvm --target=wasm32-wasi hello.xp
+# WebAssembly/WASI module (hello.wasm). Needs wasi-sdk
+# (XPHAGE_WASI_SDK) and the wasm32 runtime archive
+# (make xprt-wasm / xprt/libxprt-wasm32.a, or the wasm32-wasi
+# release archive). Runs under Node/wasmtime/a browser WASI
+# shim; networking and subprocesses are explicit sandbox
+# errors. --export=<pulse> exports a pulse to the host.
 
 # Explain a diagnostic code
 ./build/std/xphage --explain XP3001
