@@ -600,6 +600,102 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     // __libc_start_main is always needed by _start.
     undefs["__libc_start_main"].via_call = true;
 
+    // AArch64 outline-atomic helpers (__aarch64_cas8_acq_rel
+    // and friends, emitted by gcc/clang -moutline-atomics) live
+    // in libgcc/compiler-rt, not libc: leaving them as dynamic
+    // symbols produces an executable that fails at load. The
+    // linker synthesizes LL/SC implementations instead, so no
+    // libgcc archive is needed. Unknown __aarch64_* helpers
+    // are a hard error (pass the target libgcc.a as an input
+    // archive to resolve them the classic way).
+    std::vector<std::string> synth_helpers;
+    std::map<std::string, std::vector<uint8_t>> synth_code;
+    if (aarch64) {
+        auto build_helper = [](const std::string& name)
+            -> std::vector<uint8_t> {
+            // __aarch64_<op><size>_<order>
+            std::string rest = name.substr(10);
+            static const char* ops[] = {"cas", "swp", "ldadd",
+                                        "ldclr", "ldeor", "ldset"};
+            std::string op;
+            for (auto* o : ops)
+                if (rest.rfind(o, 0) == 0) op = o;
+            if (op.empty()) return {};
+            rest = rest.substr(op.size());
+            if (rest.empty() || rest[0] < '1' || rest[0] > '8')
+                return {};
+            int size = rest[0] - '0';
+            if (size != 1 && size != 2 && size != 4 && size != 8)
+                return {};
+            std::string order = rest.substr(1);
+            bool acq = order == "_acquire" || order == "_acq_rel";
+            bool rel = order == "_release" || order == "_acq_rel";
+            if (!acq && !rel && order != "_relax") return {};
+            uint32_t szbits = size == 1 ? 0 : size == 2 ? 1
+                              : size == 4 ? 2 : 3;
+            bool wide = size == 8;
+            std::vector<uint32_t> w;
+            auto ldxr = [&](int rt, int rn) {
+                w.push_back((szbits << 30) | 0x085F7C00 |
+                            (acq ? 0x8000 : 0) | (rn << 5) | rt);
+            };
+            auto stxr = [&](int rs, int rt, int rn) {
+                w.push_back((szbits << 30) | 0x08007C00 |
+                            (rel ? 0x8000 : 0) | (rs << 16) |
+                            (rn << 5) | rt);
+            };
+            if (op == "cas") {
+                // x0=expected x1=desired x2=ptr -> x0=old
+                ldxr(3, 2);
+                w.push_back((wide ? 0xEB000000u : 0x6B000000u) |
+                            (3 << 5) | 31);          // cmp x3/w3, x0/w0
+                w.push_back(0x54000001 | (5 << 5));  // b.ne done
+                stxr(4, 1, 2);
+                w.push_back(0x35000004 |
+                            ((uint32_t)(-4) & 0x7FFFF) << 5);  // cbnz w4, loop
+                w.push_back(wide ? 0xAA0303E0 : 0x2A0303E0);  // mov x0/w0, x3/w3
+                w.push_back(0xD65F03C0);                      // ret
+                w.push_back(0xD5033F5F);                      // done: clrex
+                w.push_back(wide ? 0xAA0303E0 : 0x2A0303E0);
+                w.push_back(0xD65F03C0);
+            } else {
+                // x0=value x1=ptr -> x0=old
+                ldxr(3, 1);
+                uint32_t alu = op == "swp" ? 0xAA0003E5   // mov x5, x0
+                               : op == "ldadd" ? 0x8B000065
+                               : op == "ldclr" ? 0x8A200065
+                               : op == "ldeor" ? 0xCA000065
+                                               : 0xAA000065;  // ldset orr
+                if (!wide) alu &= 0x7FFFFFFF;
+                if (op == "swp" && !wide) alu = 0x2A0003E5;
+                w.push_back(alu);                             // x5/w5 = new
+                stxr(4, 5, 1);
+                w.push_back(0x35000004 |
+                            ((uint32_t)(-3) & 0x7FFFF) << 5);  // cbnz w4, loop
+                w.push_back(wide ? 0xAA0303E0 : 0x2A0303E0);
+                w.push_back(0xD65F03C0);
+            }
+            std::vector<uint8_t> bytes;
+            for (uint32_t word : w)
+                for (int i = 0; i < 4; i++)
+                    bytes.push_back((uint8_t)(word >> (8 * i)));
+            return bytes;
+        };
+        for (auto it = undefs.begin(); it != undefs.end();) {
+            const std::string& name = it->first;
+            if (name.rfind("__aarch64_", 0) != 0) { ++it; continue; }
+            auto code = build_helper(name);
+            if (code.empty())
+                return fail("lysogen link: undefined compiler helper '" +
+                            name + "' is not synthesized by the Lysogen "
+                            "linker; pass the target libgcc.a as an "
+                            "input archive to resolve it");
+            synth_helpers.push_back(name);
+            synth_code[name] = std::move(code);
+            it = undefs.erase(it);
+        }
+    }
+
     std::vector<std::string> needed = opts.needed;
     if (needed.empty()) needed = {"libc.so.6", "libm.so.6"};
     std::vector<std::string> plt_syms, copy_syms, got_syms, tlsie_syms,
@@ -864,7 +960,17 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     uint64_t dynstr_addr = place(cur, dynstr.size(), 1);
     uint64_t rela_addr = place(cur, rela_size, 8);
     uint64_t plt_addr = place(cur, plt_size, 16);
-    uint64_t start_addr = place(cur, start_code.size(), 16);
+    uint64_t synth_size = 0;
+    for (auto& n : synth_helpers) synth_size += synth_code[n].size();
+    uint64_t start_addr = place(cur, start_code.size() + synth_size, 16);
+    std::map<std::string, uint64_t> synth_addr;
+    {
+        uint64_t at_addr = start_addr + start_code.size();
+        for (auto& n : synth_helpers) {
+            synth_addr[n] = at_addr;
+            at_addr += synth_code[n].size();
+        }
+    }
     for (size_t i = text_begin; i < text_end; i++)
         placed[i].addr = place(cur, placed[i].size, placed[i].align);
     for (size_t i = text_end; i < rodata_end; i++)
@@ -925,6 +1031,8 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     };
     std::function<bool(const std::string&, uint64_t&)> symbol_addr =
         [&](const std::string& name, uint64_t& out) -> bool {
+        auto sit = synth_addr.find(name);
+        if (sit != synth_addr.end()) { out = sit->second; return true; }
         auto it = globals.find(name);
         if (it == globals.end()) return false;
         auto& g = it->second;
@@ -1009,6 +1117,9 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
                                       (int64_t)(field_addr + 4)));
     };
     put_bytes(start_addr, start_code.data(), start_code.size());
+    for (auto& n : synth_helpers)
+        put_bytes(synth_addr[n], synth_code[n].data(),
+                  synth_code[n].size());
     auto plt_entry = [&](const std::string& name) -> uint64_t {
         return plt_addr + 16 * ((aarch64 ? 0 : 1) + plt_index[name]);
     };
@@ -1231,12 +1342,16 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
             // Address-of target: the definition, its copy, or
             // the PLT entry as canonical address for undefined.
             auto addr_target = [&]() -> uint64_t {
-                return defined ? S : plt_entry(sym.name);
+                if (defined) return S;
+                auto sit = synth_addr.find(sym.name);
+                if (sit != synth_addr.end()) return sit->second;
+                return plt_entry(sym.name);
             };
             auto got_slot = [&]() -> uint64_t {
                 return got_addr + 8 * (3 + got_index[sym.name]);
             };
             if (!defined && !plt_index.count(sym.name) &&
+                !synth_addr.count(sym.name) &&
                 (r.type == XCU_R_PC32 || r.type == XCU_R_PLT32 ||
                  r.type == XCU_R_PREL32 || r.type == XCU_R_CALL26 ||
                  r.type == XCU_R_JUMP26 || r.type == XCU_R_LDST128_LO12 ||
