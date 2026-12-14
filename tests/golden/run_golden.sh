@@ -158,6 +158,12 @@ check_eq "same member name in two realms" \
 60
 7
 60"
+check_eq "file-scope realm (package style) + realm main entry" \
+    "$(run "$DIR/realm_test/package_style.xp")" \
+    "hello from AeonCoreX::Capsid title=Capsid tabs=3 sqrt=9"
+check_eq "file-scope realm library + qualified use from app file" \
+    "$(run "$DIR/realm_test/package_lib.xp" "$DIR/realm_test/package_app.xp")" \
+    "capsid 0.1.0 tab=main.xp"
 
 echo ""
 section "Generics (monomorphization)"
