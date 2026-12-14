@@ -1,0 +1,49 @@
+~link "fusion-ui"
+flux show_details: bool = true
+flux count: int = 0
+atom card = weave().fill_width().theme(surface).elevation(2)
+forge ProfileCard(name: str) {
+    Signal(card) {
+        OrbitH {
+            Halo("NH", size: 48)
+            Vision(name).type(subtitle, semibold)
+            Beacon("3")
+        }
+    }
+}
+fusion Pro {
+    Scaffold {
+        top_bar: BeamBar("Fusion") {
+            Trigger("Save") { emit "save" }
+        }
+        content: Orbit {
+            ProfileCard("Nahid")
+            Probe("Search...") { absorb "on_search" }
+            Tag("Bangla", true) { absorb "tag_bn" }
+            Tick("Wi-Fi", true) { absorb "wifi" }
+            Choice("Dark", group: 1, on: true) { absorb "theme_dark" }
+            PulseBar(value: 65)
+            probe show_details {
+                Vision(f"Count: {count}")
+            } diverge {
+                Vision("Hidden")
+            }
+            repeat(2) {
+                Vision("Row")
+            }
+            Stream(row_h: 52) {
+                Vision("Alpha")
+                Vision("Beta")
+            }
+            Veil("Delete?") {
+                Vision("Sure?")
+                Trigger("Delete") { emit "delete" }
+            }
+        }
+        bottom_bar: NavOrbit {
+            Trigger("Home") { emit "nav_home" }
+            Trigger("Profile") { emit "nav_profile" }
+        }
+    }
+}
+absorb "save" { count = count + 1 }
