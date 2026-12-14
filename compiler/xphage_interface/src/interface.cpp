@@ -4,6 +4,7 @@
 // AeonCoreX Lab
 // ============================================================
 #include "../include/interface.hpp"
+#include "../include/xui_lower.hpp"
 #include "xphage/runtime.hpp"
 #include "xphage/version.hpp"
 #include "xphage/ast.hpp"
@@ -440,6 +441,13 @@ static Program resolve_stdlib_links(const Program& prog,
                                      std::vector<std::string>& errors);
 
 CompileResult compile(const CompileConfig& cfg) {
+    // Declarative .xui (fusion Name { ... }) lowers in the
+    // compiler; route through the multi-file path, which also
+    // synthesizes a screenshot main when the build has none.
+    if (cfg.source_path.size() > 4 &&
+        cfg.source_path.substr(cfg.source_path.size() - 4) == ".xui" &&
+        is_declarative_xui(read_file(cfg.source_path)))
+        return compile_multi({cfg.source_path}, cfg);
     auto t0 = std::chrono::steady_clock::now();
     CompileResult res;
 
@@ -780,13 +788,27 @@ static FileLayer detect_layer(const std::string& path) {
 static Program parse_file(const std::string& path, std::vector<std::string>& errors) {
     std::string src = read_file(path);
     if (src.empty()) { errors.push_back("Cannot open: " + path); return {}; }
-    xphage::lexer::Lexer lexer(src, path);
+    std::string parse_path = path;
+    // Compiler-native declarative .xui lowering (xui_lower.hpp):
+    // a .xui file with `fusion Name { ... }` screens lowers to
+    // builder-API source here, before lex/parse, so every
+    // backend and tool sees the same program. Legacy .xui
+    // without a declarative screen parses as before.
+    if (path.size() > 4 && path.substr(path.size() - 4) == ".xui") {
+        auto lowered = lower_xui(path, src);
+        if (lowered.declarative) {
+            if (!lowered.ok) { errors.push_back(lowered.error); return {}; }
+            src = lowered.xp_source;
+            parse_path = path + ".lowered.xp";
+        }
+    }
+    xphage::lexer::Lexer lexer(src, parse_path);
     auto tokens = lexer.tokenize();
     for (auto& e : lexer.errors())
         errors.push_back(path + ":" + std::to_string(e.line) + ":" +
                          std::to_string(e.col) + ": error[XP1000]: " + e.message);
     if (lexer.has_errors()) return {};
-    xphage::parse::Parser parser(tokens, path);
+    xphage::parse::Parser parser(tokens, parse_path);
     auto ast = parser.parse();
     for (auto& e : parser.errors())
         errors.push_back(path + ":" + std::to_string(e.line) + ":" +
@@ -958,7 +980,21 @@ SourceAnalysis analyze_source(const std::string& path,
                               const std::string& source_text,
                               const std::string& library_path) {
     SourceAnalysis out;
-    xphage::lexer::Lexer lexer(source_text, path);
+    // Declarative .xui: analyze the lowered program; a lowering
+    // error is the diagnostic (XP2100 with the .xui line/col).
+    std::string effective_source = source_text;
+    if (path.size() > 4 && path.substr(path.size() - 4) == ".xui") {
+        auto lowered = lower_xui(path, source_text);
+        if (lowered.declarative) {
+            if (!lowered.ok) {
+                out.diagnostics.push_back(
+                    {"XP2100", lowered.error, 1, 1, 1, true});
+                return out;
+            }
+            effective_source = lowered.xp_source;
+        }
+    }
+    xphage::lexer::Lexer lexer(effective_source, path);
     auto tokens = lexer.tokenize();
     for (auto& e : lexer.errors())
         out.diagnostics.push_back({"XP1000", e.message, e.line, e.col, 1, true});
@@ -1035,7 +1071,7 @@ SourceAnalysis analyze_source(const std::string& path,
 
     xphage::sema::canonicalize_type_names(ast);
     xphage::sema::expand_traits(ast);
-    xphage::sema::SemanticAnalyzer analyzer(source_text);
+    xphage::sema::SemanticAnalyzer analyzer(effective_source);
     auto analysis = analyzer.analyze(ast);
     for (auto& d : analysis.diagnostics) {
         // Only the buffer's own file: stdlib spans are not the
@@ -1424,6 +1460,68 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
     merged.insert(merged.end(), logic_nodes.begin(), logic_nodes.end());
     merged.insert(merged.end(), ui_nodes.begin(),    ui_nodes.end());
     merged.insert(merged.end(), exec_nodes.begin(),  exec_nodes.end());
+
+    // Declarative .xui screens in this build (lowered in
+    // parse_file): they target the Fusion engine builder API,
+    // so a build without the engine modules fails here with
+    // the remedy named, not as a cascade of undefined pulses.
+    // When the build has no main of its own, synthesize the
+    // standalone screenshot main; a hand-written .xp0 shell
+    // main always wins and no main is invented.
+    {
+        std::string xui_screen, xui_stem;
+        for (auto& path : paths) {
+            if (path.size() <= 4 ||
+                path.substr(path.size() - 4) != ".xui") continue;
+            auto lowered = lower_xui(path, read_file(path));
+            if (!lowered.declarative || lowered.screens.empty()) continue;
+            if (xui_screen.empty()) {
+                xui_screen = lowered.screens[0];
+                std::string base = path.substr(
+                    path.find_last_of("/\\") == std::string::npos
+                        ? 0 : path.find_last_of("/\\") + 1);
+                xui_stem = base.substr(0, base.size() - 4);
+            }
+        }
+        if (!xui_screen.empty()) {
+            bool has_main = false, has_engine = false;
+            for (auto& n : merged) {
+                if (!n) continue;
+                if ((n->kind == NodeKind::PulseDecl ||
+                     n->kind == NodeKind::AsyncPulseDecl) &&
+                    n->value == "main") has_main = true;
+                if (n->kind == NodeKind::PulseDecl &&
+                    n->value == "fusion_new") has_engine = true;
+            }
+            if (!has_engine) {
+                res.errors.push_back(
+                    "error[XP2100]: declarative .xui lowers to the Fusion "
+                    "engine builder API, but no engine module is in this "
+                    "build (fusion_new not found) — add the Fusion engine "
+                    "modules to the build, e.g. `xphage build app.xui "
+                    "src/fusion.xp src/font.xp src/core.xp src/widgets.xp "
+                    "src/text.xp src/layout.xp src/input.xp "
+                    "src/animation.xp src/render.xp`");
+                return res;
+            }
+            if (!has_main) {
+                std::string main_src =
+                    synthesize_xui_main(xui_screen, xui_stem);
+                xphage::lexer::Lexer lexer(main_src, xui_stem + ".xui");
+                auto tokens = lexer.tokenize();
+                xphage::parse::Parser parser(tokens, xui_stem + ".xui");
+                auto main_ast = parser.parse();
+                if (parser.has_errors()) {
+                    res.errors.push_back(
+                        "error[XP2100]: internal: synthesized .xui main "
+                        "failed to parse");
+                    return res;
+                }
+                merged.insert(merged.end(), main_ast.begin(),
+                              main_ast.end());
+            }
+        }
+    }
 
     if (base_cfg.verbose)
         std::cout << "[multi] L:" << logic_nodes.size()
