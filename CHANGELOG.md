@@ -25,6 +25,22 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Benchmarks now include Kotlin (JVM) equivalents of every
+  program plus a big-program log-analytics benchmark
+  (300k records; XPhage + Kotlin twins, identical checksum),
+  measured in `benchmarks/RESULTS.md` with JVM startup
+  included in the Kotlin wall times and stated there.
+- File-scope realm declaration (package style): a file may
+  start with `realm AeonCoreX::Capsid` (no block) and every
+  declaration in the file belongs to that nested realm, as if
+  wrapped in `realm AeonCoreX { realm Capsid { ... } }`.
+  `~link` lines may precede or follow it. A `pulse main`
+  inside a realm is the program entry point when the build
+  has no top-level main (more than one realm main is an
+  error naming them); `realm AeonCoreX::Capsid { ... }` is
+  also accepted as the block spelling. Ships with a Capsid
+  project template (`templates/capsid/`) using the form.
+
 - WebAssembly target: `xphage build --backend=llvm
   --target=wasm32-wasi app.xp` cross-builds a WASI module
   (needs wasi-sdk via `XPHAGE_WASI_SDK` and the wasm32 runtime
