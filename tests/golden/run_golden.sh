@@ -1096,6 +1096,20 @@ check_eq "XP3006 own from ref parameter" "$(err_code "$DIR/memory/err_own_ref.xp
 check_eq "XP3006 own from field of ref parameter" "$(err_code "$DIR/memory/err_own_field.xp")" "XP3006"
 check_eq "XP3006 returning borrowed value as own" "$(err_code "$DIR/memory/err_own_return.xp")" "XP3006"
 check_eq "XP3005 returning ref to local field" "$(err_code "$DIR/memory/err_return_local_field.xp")" "XP3005"
+check_eq "XP3007 stored ref forge field" "$(err_code "$DIR/memory/err_stored_ref_field.xp")" "XP3007"
+check_eq "XP3007 stored ref enum payload" "$(err_code "$DIR/memory/err_stored_ref_enum.xp")" "XP3007"
+check_eq "XP3007 stored ref Vec element" "$(err_code "$DIR/memory/err_stored_ref_vec.xp")" "XP3007"
+check_eq "XP3007 stored mut_ref nested in Map value" "$(err_code "$DIR/memory/err_stored_ref_map.xp")" "XP3007"
+check_eq "XP3007 stored ref flux" "$(err_code "$DIR/memory/err_stored_ref_flux.xp")" "XP3007"
+check_eq "XP3007 stored ref tuple element" "$(err_code "$DIR/memory/err_stored_ref_tuple.xp")" "XP3007"
+check_eq "XP3006 own from local ref binding" "$(err_code "$DIR/memory/err_own_ref_binding.xp")" "XP3006"
+check_eq "XP3006 own binding from local mut_ref binding" "$(err_code "$DIR/memory/err_own_mut_ref_binding.xp")" "XP3006"
+check_eq "XP3006 returning local ref binding as own" "$(err_code "$DIR/memory/err_own_ref_binding_return.xp")" "XP3006"
+check_eq "stored own + closure taking ref + copy into own are fine" "$(run "$DIR/memory/stored_own_and_fn.xp")" "1
+1
+1
+1"
+check_eq "--explain XP3007 prints the stored-borrow explanation" "$("$XPHAGE" --explain XP3007 2>/dev/null | head -1)" "error[XP3007]: stored borrow: \`ref\`/\`mut_ref\` cannot be stored"
 
 
 section "Declarative .xui lowering + flux observer (compiler-native, stub engine)"
@@ -1139,6 +1153,40 @@ after events:
 # Vision (depends on title alone) is never re-rendered. There is
 # no update pulse in the lowered program to call.
 check_eq ".xui screen + stub engine + driver (flux observer, dependency-selective)" "$(run "$DIR/xui/screen.xui" "$DIR/xui/engine_stub.xp" "$DIR/xui/driver.xp0")" "$XUI_EXP"
+
+XUI_PRO_EXP="root=0 save=3 home=1 profile=2
+  [0] orbit
+  [1] beambar:Fusion
+  [2] Save
+  [3] orbit
+  [4] signal
+  [5] orbit_h
+  [6] halo:NH
+  [7] Nahid
+  [8] beacon:3
+  [9] probe:Search...
+  [10] tag:Bangla
+  [11] tick:Wi-Fi
+  [12] choice:Dark
+  [13] pulsebar:65
+  [14] orbit
+  [15] Count: 0
+  [16] Hidden
+  [17] orbit
+  [18] Row
+  [19] Row
+  [20] stream:52
+  [21] row:Alpha
+  [22] row:Beta
+  [23] veil:0
+  [24] Delete?
+  [25] Sure?
+  [26] Delete
+  [27] navorbit:1
+  [28] tab:Home
+  [29] tab:Profile
+  log show 23"
+check_eq ".xui professional vocabulary (forge/probe/repeat/BeamBar/NavOrbit/Stream/Veil)" "$(run "$DIR/xui/pro.xui" "$DIR/xui/engine_stub.xp" "$DIR/xui/pro_driver.xp0")" "$XUI_PRO_EXP"
 check_eq "XP2100 unknown .xui component" "$(err_code "$DIR/xui/err_unknown.xui" "$DIR/xui/engine_stub.xp")" "XP2100"
 check_eq "XP2100 strand not lowered yet" "$(err_code "$DIR/xui/err_strand.xui" "$DIR/xui/engine_stub.xp")" "XP2100"
 check_eq "XP2100 Toggle flux binding not lowered yet" "$(err_code "$DIR/xui/err_flux_binding.xui" "$DIR/xui/engine_stub.xp")" "XP2100"
