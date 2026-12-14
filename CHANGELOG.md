@@ -227,6 +227,15 @@ of the release notes, not an afterthought.
 
 ### Changed
 
+- Map/Set hot path (Stage 1c, measured on map_ops, checksum
+  unchanged 4999970): a single seeded splitmix per operation
+  instead of two (raw key hash + seeded finalizer), and the
+  index grows at 50% load instead of 70% (twice the index
+  memory for shorter probe chains). Transpiler backend
+  map_ops median 160ms -> 115ms locally; the same fix in the
+  xprt runtime (XIL/Lysogen/LLVM) measures 121ms/152ms.
+  Still behind C/Rust on this benchmark; stated plainly.
+
 - Regex `\xHH` now means codepoint U+00HH, not a raw byte,
   and case-insensitive matching folds simple swap-case for
   ASCII, Latin-1, Greek, and Cyrillic. Patterns that relied

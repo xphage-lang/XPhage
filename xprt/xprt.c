@@ -852,11 +852,10 @@ static uint64_t xp_h_hash_raw(const XpHTable* t, uint64_t key) {
         }
         return h;
     }
-    // splitmix64 finalizer: strong avalanche for integer keys
-    uint64_t h = key + 0x9E3779B97F4A7C15ULL;
-    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
-    return h ^ (h >> 31);
+    // Raw integer key; xp_h_hash applies the single seeded
+    // splitmix finalizer (mixing here too cost a second
+    // splitmix per Map/Set operation, Stage 1c).
+    return key + 0x9E3779B97F4A7C15ULL;
 }
 static int xp_h_eq(const XpHTable* t, uint64_t a, uint64_t b) {
     if (t->key_desc) {
@@ -940,7 +939,7 @@ static void xp_h_compact(XpHTable* t) {
 // Insert or overwrite. Returns 1 when the key is new (appended at
 // the end); an overwrite keeps its insertion position.
 static int xp_h_put(XpHTable* t, uint64_t key, uint64_t val) {
-    if ((t->iused + 1) * 10 >= t->icap * 7) xp_h_rehash(t, t->icap * 2);
+    if ((t->iused + 1) * 2 > t->icap) xp_h_rehash(t, t->icap * 2);
     uint64_t mask = (uint64_t)(t->icap - 1);
     uint64_t slot = xp_h_hash(t, key) & mask;
     int64_t first_tomb = -1;

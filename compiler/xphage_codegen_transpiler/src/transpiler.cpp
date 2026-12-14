@@ -67,14 +67,17 @@ template <class T> struct _xp_hash {
         if constexpr (std::is_integral_v<T>) {
             uint64_t bits = std::is_unsigned_v<T> ? (uint64_t)v
                                                   : (uint64_t)(int64_t)v;
-            return _xp_hash_mix(bits + 0x9e3779b97f4a7c15ULL);
+            // Raw (unmixed): hash_key applies the single seeded
+            // splitmix. Mixing here too cost a second splitmix
+            // per Map/Set operation (Stage 1c).
+            return bits + 0x9e3779b97f4a7c15ULL;
         } else if constexpr (std::is_floating_point_v<T>) {
             double d = (double)v;
             if (d == 0.0) d = 0.0;  // -0.0 hashes as 0.0
             uint64_t bits;
             std::memcpy(&bits, &d, sizeof bits);
             if (d != d) bits = 0x7ff8000000000000ULL;  // canonical NaN
-            return _xp_hash_mix(bits);
+            return bits;
         } else {
             // Forge/enum: the _xp_hash_value overload emitted with
             // the type declaration (found by ADL at instantiation).
@@ -86,7 +89,7 @@ template <> struct _xp_hash<std::string> {
     uint64_t operator()(const std::string& v) const {
         uint64_t h = 1469598103934665603ULL;
         for (unsigned char c : v) { h ^= c; h *= 1099511628211ULL; }
-        return _xp_hash_mix(h ^ (uint64_t)v.size());
+        return h ^ (uint64_t)v.size();
     }
 };
 template <class A, class B> struct _xp_hash<std::pair<A, B>> {
@@ -288,11 +291,11 @@ template <class K, class V> class _xp_map {
     }
     void ensure_insert() {
         if (idx_.empty()) { rehash(16); return; }
-        if ((used_ + 1) * 10 > idx_.size() * 7) {
+        if ((used_ + 1) * 2 > idx_.size()) {
             // Grow only when live entries demand it; otherwise the
             // rehash just compacts tombstones away.
             size_t ncap = idx_.size();
-            while ((live_ + 1) * 10 > ncap * 7) ncap *= 2;
+            while ((live_ + 1) * 2 > ncap) ncap *= 2;
             rehash(ncap);
         }
     }
@@ -472,9 +475,9 @@ template <class T> class _xp_set {
     }
     void ensure_insert() {
         if (idx_.empty()) { rehash(16); return; }
-        if ((used_ + 1) * 10 > idx_.size() * 7) {
+        if ((used_ + 1) * 2 > idx_.size()) {
             size_t ncap = idx_.size();
-            while ((live_ + 1) * 10 > ncap * 7) ncap *= 2;
+            while ((live_ + 1) * 2 > ncap) ncap *= 2;
             rehash(ncap);
         }
     }
