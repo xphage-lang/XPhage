@@ -868,7 +868,11 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
     const std::string qname = qprefix + n->value;
     auto declare_with_alias = [&](const Symbol& sym, const std::string& bare) {
         symtab_.declare(sym);
-        if (!qprefix.empty() && !symtab_.lookup_local(bare)) {
+        // No bare alias for `main`: a realm main
+        // (AeonCoreX::Capsid::main) must not collide with the
+        // top-level entry point of the same bare name.
+        if (!qprefix.empty() && bare != "main" &&
+            !symtab_.lookup_local(bare)) {
             Symbol alias = sym;
             alias.name = bare;
             symtab_.declare(alias);
