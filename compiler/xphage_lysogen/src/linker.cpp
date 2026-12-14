@@ -1,6 +1,7 @@
 // Lysogen linker: XCU + ELF64 relocatable objects and ar
-// archives -> dynamically linked ELF64 x86_64 executable.
-// No cc/ld is invoked. See lysogen.hpp for scope and limits.
+// archives -> dynamically linked ELF64 Linux executable
+// (x86_64 or AArch64, taken from the inputs). No cc/ld is
+// invoked. See lysogen.hpp for scope and limits.
 #include "lysogen.hpp"
 #include <algorithm>
 #include <cstring>
@@ -52,6 +53,11 @@ bool read_elf_reloc(const std::vector<uint8_t>& b,
     uint16_t type = rd16(b, 16), machine = rd16(b, 18);
     if (type != 1) { err = origin + ": ELF is not relocatable (ET_REL)"; return false; }
     obj.origin = origin;
+    if (machine != 62 && machine != 183) {
+        err = origin + ": ELF e_machine " + std::to_string(machine) +
+              " is not x86_64 (62) or AArch64 (183)";
+        return false;
+    }
     obj.arch = machine == 183 ? XCU_AARCH64 : XCU_X86_64;
     uint64_t shoff = rd64(b, 40);
     uint16_t shentsize = rd16(b, 58), shnum = rd16(b, 60);
@@ -178,7 +184,8 @@ bool read_elf_reloc(const std::vector<uint8_t>& b,
                     case 1: mapped = XCU_R_ABS64; break;
                     case 2: mapped = XCU_R_PC32; break;
                     case 4: mapped = XCU_R_PLT32; break;
-                    case 9: case 41: mapped = XCU_R_GOTPCREL; break;
+                    case 9: mapped = XCU_R_TLSIE_GOTPCREL; break;  // GOTTPOFF
+                    case 41: case 42: mapped = XCU_R_GOTPCREL; break;
                     case 10: mapped = XCU_R_ABS32; break;
                     case 11: mapped = XCU_R_ABS32S; break;
                     case 23: mapped = XCU_R_TPOFF32; break;
@@ -190,14 +197,31 @@ bool read_elf_reloc(const std::vector<uint8_t>& b,
                 }
             } else {
                 switch (rtype) {
+                    case 257: mapped = XCU_R_ABS64; break;
+                    case 258: mapped = XCU_R_ABS32; break;
+                    case 261: mapped = XCU_R_PREL32; break;
                     case 275: mapped = XCU_R_ADR_PG_HI21; break;
                     case 277: mapped = XCU_R_ADD_LO12; break;
+                    case 278: mapped = XCU_R_LDST8_LO12; break;
+                    case 282: mapped = XCU_R_JUMP26; break;
                     case 283: mapped = XCU_R_CALL26; break;
+                    case 299: mapped = XCU_R_LDST128_LO12; break;
+                    case 284: mapped = XCU_R_LDST16_LO12; break;
+                    case 285: mapped = XCU_R_LDST32_LO12; break;
                     case 286: mapped = XCU_R_LDST64_LO12; break;
-                    case 257: mapped = XCU_R_ABS64; break;
+                    case 311: mapped = XCU_R_GOT_PAGE; break;
+                    case 312: mapped = XCU_R_GOT_LO12; break;
+                    case 541: mapped = XCU_R_TLSIE_GOT_PAGE; break;
+                    case 542: mapped = XCU_R_TLSIE_GOT_LO12; break;
+                    case 549: mapped = XCU_R_TPREL_HI12; break;
+                    case 551: mapped = XCU_R_TPREL_LO12; break;
+                    case 552: mapped = XCU_R_TPREL_LDST8_LO12; break;
+                    case 554: mapped = XCU_R_TPREL_LDST16_LO12; break;
+                    case 556: mapped = XCU_R_TPREL_LDST32_LO12; break;
+                    case 558: mapped = XCU_R_TPREL_LDST64_LO12; break;
                     default:
                         err = origin + ": unsupported AArch64 relocation type " +
-                              std::to_string(rtype);
+                              std::to_string(rtype) + " in " + sec_names[target];
                         return false;
                 }
             }
@@ -405,12 +429,22 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
         }
     }
     if (objects.empty()) return fail("lysogen link: no input objects");
+    const uint16_t arch = objects[0].arch;
+    const bool aarch64 = arch == XCU_AARCH64;
+    auto arch_name = [](uint16_t a) {
+        return a == XCU_AARCH64 ? "AArch64" : "x86_64";
+    };
     for (auto& o : objects)
-        if (o.arch != XCU_X86_64)
-            return fail("lysogen link: " + o.origin +
-                        " is not x86_64; the Lysogen linker currently "
-                        "targets Linux x86_64 executables (AArch64 XCU "
-                        "objects need a cross toolchain for now)");
+        if (o.arch != arch)
+            return fail("lysogen link: mixed architectures: " +
+                        objects[0].origin + " is " + arch_name(arch) +
+                        " but " + o.origin + " is " + arch_name(o.arch) +
+                        " (for a cross build, point XPHAGE_CROSS_XPRT "
+                        "at a target-architecture libxprt.a)");
+    const std::string interp =
+        !opts.interp.empty() ? opts.interp
+        : aarch64 ? "/lib/ld-linux-aarch64.so.1"
+                  : "/lib64/ld-linux-x86-64.so.2";
 
     // Symbol resolution with archive pulling to fixpoint.
     std::unordered_map<std::string, GlobalDef> globals;
@@ -481,6 +515,14 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
                               ? read_xcu(m.bytes, pa.origin + "(" + m.name + ")", o, err)
                               : read_elf_reloc(m.bytes, pa.origin + "(" + m.name + ")", o, err);
                 if (!ok) return fail("lysogen link: " + err);
+                if (o.arch != arch)
+                    return fail("lysogen link: mixed architectures: " +
+                                objects[0].origin + " is " +
+                                arch_name(arch) + " but " + o.origin +
+                                " is " + arch_name(o.arch) +
+                                " (for a cross build, point "
+                                "XPHAGE_CROSS_XPRT at a "
+                                "target-architecture libxprt.a)");
                 objects.push_back(std::move(o));
                 if (!scan_object((int)objects.size() - 1, err)) return fail(err);
                 result.pulled_members.push_back(pa.origin + "(" + m.name + ")");
@@ -493,62 +535,139 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     if (!globals.count(opts.entry))
         return fail("lysogen link: entry symbol '" + opts.entry + "' not defined");
 
-    // Classify undefined symbols: PLT (calls), copy (data), GOT.
+    // Classify undefined symbols: PLT (calls), copy (data
+    // addressed directly), GOT (data addressed via GOT), TLSIE
+    // GOT slots, and ABS64 dynamic relocations (pointers to
+    // undefined symbols stored in data).
     struct UndefInfo {
-        bool via_plt = false, via_pc32 = false, via_got = false;
+        bool via_call = false;   // PLT32 / CALL26
+        bool via_addr = false;   // PC32 / ADR_PG_HI21 address-of
+        bool via_got = false;    // GOTPCREL / GOT_PAGE+LO12
+        bool via_tlsie = false;  // TLSIE GOT slot
+        bool via_abs64 = false;  // ABS64 stored pointer
         bool is_object = false;
+        bool is_tls = false;
     };
     std::map<std::string, UndefInfo> undefs;
+    // Defined symbols reached through a GOT/TLSIE slot (static
+    // GOT fill / TLS_TPREL64 dynamic reloc respectively).
+    std::set<std::string> defined_got, defined_tlsie;
+    uint64_t abs64_dyn_count = 0;
     for (auto& o : objects)
         for (auto& r : o.relocs) {
             auto& s = o.symbols[r.symbol];
-            if (s.section >= 0 || s.common || globals.count(s.name) ||
-                s.name.empty())
+            if (s.name.empty()) continue;
+            bool defined = s.section >= 0 || s.common ||
+                           globals.count(s.name);
+            if (defined && s.section >= 0 && !s.global && !s.weak &&
+                (r.type == XCU_R_GOTPCREL || r.type == XCU_R_GOT_PAGE ||
+                 r.type == XCU_R_GOT_LO12 ||
+                 r.type == XCU_R_TLSIE_GOT_PAGE ||
+                 r.type == XCU_R_TLSIE_GOT_LO12 ||
+                 r.type == XCU_R_TLSIE_GOTPCREL))
+                return fail("lysogen link: GOT/TLSIE relocation to "
+                            "local symbol '" + s.name + "' in " +
+                            o.origin + " is not supported yet");
+            if (defined) {
+                if (r.type == XCU_R_GOTPCREL || r.type == XCU_R_GOT_PAGE ||
+                    r.type == XCU_R_GOT_LO12)
+                    defined_got.insert(s.name);
+                if (r.type == XCU_R_TLSIE_GOT_PAGE ||
+                    r.type == XCU_R_TLSIE_GOT_LO12 ||
+                    r.type == XCU_R_TLSIE_GOTPCREL)
+                    defined_tlsie.insert(s.name);
                 continue;
+            }
             auto& u = undefs[s.name];
-            if (r.type == XCU_R_PLT32) u.via_plt = true;
-            if (r.type == XCU_R_PC32) u.via_pc32 = true;
-            if (r.type == XCU_R_GOTPCREL) u.via_got = true;
+            switch (r.type) {
+                case XCU_R_PLT32: case XCU_R_CALL26: case XCU_R_JUMP26:
+                    u.via_call = true; break;
+                case XCU_R_PC32: case XCU_R_ADR_PG_HI21:
+                    u.via_addr = true; break;
+                case XCU_R_GOTPCREL: case XCU_R_GOT_PAGE:
+                case XCU_R_GOT_LO12:
+                    u.via_got = true; break;
+                case XCU_R_TLSIE_GOT_PAGE: case XCU_R_TLSIE_GOT_LO12:
+                case XCU_R_TLSIE_GOTPCREL:
+                    u.via_tlsie = true; break;
+                case XCU_R_ABS64:
+                    u.via_abs64 = true; break;
+                default: break;  // lo12 halves pair with the above
+            }
             if (s.is_object) u.is_object = true;
+            if (s.is_tls) u.is_tls = true;
         }
     // __libc_start_main is always needed by _start.
-    undefs["__libc_start_main"].via_plt = true;
+    undefs["__libc_start_main"].via_call = true;
 
     std::vector<std::string> needed = opts.needed;
     if (needed.empty()) needed = {"libc.so.6", "libm.so.6"};
-    std::vector<std::string> plt_syms, copy_syms, got_syms;
+    std::vector<std::string> plt_syms, copy_syms, got_syms, tlsie_syms,
+        abs64_syms;
     for (auto& [name, u] : undefs) {
         bool want_copy = false;
         uint64_t copy_size = 0;
-        if (u.via_pc32 && !u.via_plt) {
+        if (u.via_addr && !u.via_call && !u.via_got) {
             for (auto& soname : needed) {
                 copy_size = dyn_symbol_size(soname, opts.lib_dirs, name);
                 if (copy_size) break;
             }
-            if (copy_size && (u.is_object || true)) want_copy = true;
-            // A PC32 reference to a function (lea fn) also lands
-            // here; copy-relocating a function is wrong, so only
-            // copy when the input marked it OBJECT or the name is
-            // a known libc data object pattern. XCU externs carry
-            // no type: codegen emits PLT32 for calls and PC32 for
-            // data, so PC32-only + found-in-libc means data.
-            if (!u.is_object && copy_size == 0) want_copy = false;
+            if (copy_size) want_copy = true;
+            // An address-of reference to a function (lea fn /
+            // adrp+add fn) also lands here; copy-relocating a
+            // function is wrong, and XCU externs carry no type,
+            // so address-of + found-in-libc (with a size) means
+            // data, and address-of + not found means the PLT
+            // entry is the canonical address. But an ELF OBJECT
+            // symbol whose size cannot be found is data we
+            // cannot copy-relocate: hard error, never a silent
+            // PLT address standing in for the object.
+            if (!copy_size && u.is_object)
+                return fail("lysogen link: undefined data symbol '" +
+                            name + "' needs a copy relocation but its "
+                            "size was not found in the needed "
+                            "libraries under the -L search dirs (when "
+                            "cross-linking, add the target sysroot "
+                            "lib dir with -L)");
         }
         if (want_copy) {
             copy_syms.push_back(name);
             GlobalDef g; g.is_copy = true; g.copy_size = copy_size;
             globals[name] = g;
-        } else {
+        } else if (u.via_call || u.via_addr) {
             plt_syms.push_back(name);
         }
         if (u.via_got) got_syms.push_back(name);
+        if (u.via_tlsie) tlsie_syms.push_back(name);
+        if (u.via_abs64 && !want_copy &&
+            std::find(plt_syms.begin(), plt_syms.end(), name) ==
+                plt_syms.end())
+            abs64_syms.push_back(name);
     }
-    // GOT slots also for PLT symbols (jump slots live in .got).
+    for (auto& name : defined_tlsie) tlsie_syms.push_back(name);
+    // ABS64 dynamic relocs: undefined (post copy-resolution)
+    // symbols only; count exactly what emission below writes.
+    for (auto& o : objects)
+        for (auto& r : o.relocs) {
+            if (r.type != XCU_R_ABS64) continue;
+            auto& s = o.symbols[r.symbol];
+            if (s.section < 0 && !s.common && !globals.count(s.name) &&
+                !s.name.empty())
+                abs64_dyn_count++;
+        }
+    // GOT slots: PLT jump slots first, then GOT-only undefined,
+    // then defined-symbol GOT slots, then TLSIE slots.
     std::map<std::string, int> plt_index, got_index;
     for (size_t i = 0; i < plt_syms.size(); i++) plt_index[plt_syms[i]] = (int)i;
     std::vector<std::string> all_got = plt_syms;
-    for (auto& g : got_syms)
-        if (!plt_index.count(g)) all_got.push_back(g);
+    auto add_got = [&](const std::string& n) {
+        if (!got_index.count(n) &&
+            std::find(all_got.begin(), all_got.end(), n) == all_got.end())
+            all_got.push_back(n);
+    };
+    for (auto& g : got_syms) add_got(g);
+    for (auto& g : defined_got) add_got(g);
+    for (auto& g : tlsie_syms) add_got(g);
     for (size_t i = 0; i < all_got.size(); i++) got_index[all_got[i]] = (int)i;
 
     // ── Layout ───────────────────────────────────────────────
@@ -618,26 +737,71 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
                                  0x5B, 0xC3});                  // pop rbx; ret
         return base;
     };
-    std::vector<uint8_t> start_code = {
-        0x49, 0x89, 0xD1,  // mov r9, rdx (rtld_fini from dynamic linker)
-        0x31, 0xED, 0x5E, 0x48, 0x89, 0xE2, 0x48, 0x83, 0xE4, 0xF0,
-        0x50, 0x54,
-        0x4C, 0x8D, 0x05, 0, 0, 0, 0,
-        0x48, 0x8D, 0x0D, 0, 0, 0, 0,
-        0x48, 0x8D, 0x3D, 0, 0, 0, 0,
-        0xE8, 0, 0, 0, 0,
-        0xF4};
-    size_t init_off = walker(start_code);
-    size_t fini_off = walker(start_code);
+    std::vector<uint8_t> start_code;
+    size_t init_off = 0, fini_off = 0;
+    if (!aarch64) {
+        start_code = {
+            0x49, 0x89, 0xD1,  // mov r9, rdx (rtld_fini)
+            0x31, 0xED, 0x5E, 0x48, 0x89, 0xE2, 0x48, 0x83, 0xE4, 0xF0,
+            0x50, 0x54,
+            0x4C, 0x8D, 0x05, 0, 0, 0, 0,
+            0x48, 0x8D, 0x0D, 0, 0, 0, 0,
+            0x48, 0x8D, 0x3D, 0, 0, 0, 0,
+            0xE8, 0, 0, 0, 0,
+            0xF4};
+        init_off = walker(start_code);
+        fini_off = walker(start_code);
+    } else {
+        // AArch64 _start: x0 holds rtld_fini at entry (psABI).
+        //   mov x29,#0; mov x30,#0; mov x5,x0 (rtld_fini)
+        //   ldr x1,[sp] (argc); add x2,sp,#8 (argv)
+        //   adrp/add x3,init; adrp/add x4,fini; mov x6,sp
+        //   adrp/add x0,main; bl __libc_start_main@plt; brk #0
+        // then init/fini walkers (x19/x20 callee-saved cursor):
+        //   stp x29,x30,[sp,#-32]!; stp x19,x20,[sp,#16]
+        //   adrp/add x19,start; adrp/add x20,end
+        //   loop: cmp x19,x20; b.hs done; ldr x11,[x19];
+        //         blr x11; add x19,x19,#8; b loop
+        //   done: ldp x19,x20,[sp,#16]; ldp x29,x30,[sp],#32; ret
+        auto w32 = [&](uint32_t w) {
+            for (int i = 0; i < 4; i++)
+                start_code.push_back((uint8_t)(w >> (8 * i)));
+        };
+        w32(0xD280001D); w32(0xD280001E); w32(0xAA0003E5);
+        w32(0xF94003E1); w32(0x910023E2);
+        w32(0x90000003); w32(0x91000063);   // x3 = init (patched)
+        w32(0x90000004); w32(0x91000084);   // x4 = fini (patched)
+        w32(0x910003E6);
+        w32(0x90000000); w32(0x91000000);   // x0 = main (patched)
+        w32(0x94000000);                    // bl plt (patched)
+        w32(0xD4200000);
+        auto walker_arm = [&]() {
+            size_t base = start_code.size();
+            w32(0xA9BE7BFD); w32(0xA90153F3);
+            w32(0x90000013); w32(0x91000273);  // x19 = start
+            w32(0x90000014); w32(0x91000294);  // x20 = end
+            w32(0xEB14027F); w32(0x540000A2);  // cmp; b.hs done
+            w32(0xF940026B); w32(0xD63F0160);  // ldr x11; blr x11
+            w32(0x91002273); w32(0x17FFFFFB);  // add; b loop
+            w32(0xA94153F3); w32(0xA8C27BFD); w32(0xD65F03C0);
+            return base;
+        };
+        init_off = walker_arm();
+        fini_off = walker_arm();
+    }
 
     // Dynamic symbol table contents.
     std::vector<std::string> dynsym_names = {""};
-    for (auto& n : plt_syms) dynsym_names.push_back(n);
-    for (auto& n : copy_syms) dynsym_names.push_back(n);
-    for (auto& n : got_syms)
-        if (!plt_index.count(n) &&
-            std::find(copy_syms.begin(), copy_syms.end(), n) == copy_syms.end())
+    auto add_dynsym = [&](const std::string& n) {
+        if (std::find(dynsym_names.begin(), dynsym_names.end(), n) ==
+            dynsym_names.end())
             dynsym_names.push_back(n);
+    };
+    for (auto& n : plt_syms) add_dynsym(n);
+    for (auto& n : copy_syms) add_dynsym(n);
+    for (auto& n : got_syms) add_dynsym(n);
+    for (auto& n : tlsie_syms) add_dynsym(n);
+    for (auto& n : abs64_syms) add_dynsym(n);
     std::map<std::string, int> dynsym_index;
     for (size_t i = 0; i < dynsym_names.size(); i++)
         dynsym_index[dynsym_names[i]] = (int)i;
@@ -654,12 +818,18 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     for (auto& n : needed) intern_dyn(n);
 
     // Sizes of synthesized RX pieces.
-    uint64_t interp_size = opts.interp.size() + 1;
+    uint64_t interp_size = interp.size() + 1;
     uint64_t hash_size = (2 + 251 + dynsym_names.size()) * 4;
     uint64_t dynsym_size = dynsym_names.size() * 24;
-    uint64_t plt_size = 16 * (1 + plt_syms.size());
+    // x86_64 PLT has a PLT0 resolver stub; AArch64 entries are
+    // self-contained (adrp/ldr/add/br) with BIND_NOW, no PLT0.
+    uint64_t plt_size = 16 * ((aarch64 ? 0 : 1) + plt_syms.size());
+    uint64_t got_dyn_count = 0;  // GLOB_DAT slots (undef GOT-only)
+    for (auto& n : got_syms)
+        if (!plt_index.count(n)) got_dyn_count++;
     uint64_t rela_count = plt_syms.size() + copy_syms.size() +
-                          (all_got.size() - plt_syms.size());
+                          got_dyn_count + tlsie_syms.size() +
+                          abs64_dyn_count;
     uint64_t rela_size = rela_count * 24;
 
     collect(XCU_TEXT);
@@ -783,6 +953,49 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
         for (int i = 0; i < 8; i++) img[at(addr) + i] = (v >> (8 * i)) & 0xff;
     };
     auto put_i32 = [&](uint64_t addr, int32_t v) { put_u32(addr, (uint32_t)v); };
+    auto get_u32 = [&](uint64_t addr) -> uint32_t {
+        uint32_t v = 0;
+        for (int i = 0; i < 4; i++) v |= (uint32_t)img[at(addr) + i] << (8 * i);
+        return v;
+    };
+    // AArch64 instruction patchers; each returns "" or an error.
+    auto patch_adrp = [&](uint64_t pc, uint64_t target) -> std::string {
+        int64_t diff = (int64_t)(target & ~0xfffull) -
+                       (int64_t)(pc & ~0xfffull);
+        int64_t imm21 = diff >> 12;
+        if (imm21 < -(1 << 20) || imm21 >= (1 << 20))
+            return "ADRP target out of range";
+        uint32_t insn = get_u32(pc) & 0x9F00001Fu;
+        insn |= ((uint32_t)(imm21 & 3) << 29) |
+                ((uint32_t)((imm21 >> 2) & 0x7FFFF) << 5);
+        put_u32(pc, insn);
+        return "";
+    };
+    auto patch_imm12 = [&](uint64_t pc, uint64_t value,
+                           uint32_t scale) -> std::string {
+        uint64_t lo = value & 0xFFF;
+        if (lo % scale) return "lo12 target misaligned for scale";
+        uint32_t insn = get_u32(pc) & ~(0xFFFu << 10);
+        insn |= (uint32_t)(lo / scale) << 10;
+        put_u32(pc, insn);
+        return "";
+    };
+    auto patch_call26 = [&](uint64_t pc, uint64_t target) -> std::string {
+        int64_t diff = (int64_t)target - (int64_t)pc;
+        if (diff & 3) return "CALL26 target misaligned";
+        int64_t imm26 = diff >> 2;
+        if (imm26 < -(1 << 25) || imm26 >= (1 << 25))
+            return "CALL26 target out of range (+/-128 MiB)";
+        uint32_t insn = get_u32(pc) & 0xFC000000u;
+        insn |= (uint32_t)(imm26 & 0x3FFFFFF);
+        put_u32(pc, insn);
+        return "";
+    };
+    auto patch_adrp_add = [&](uint64_t pc, uint64_t target) -> std::string {
+        std::string e = patch_adrp(pc, target);
+        if (!e.empty()) return e;
+        return patch_imm12(pc + 4, target, 1);
+    };
 
     // Section contents.
     for (auto& p : placed) {
@@ -796,20 +1009,38 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
                                       (int64_t)(field_addr + 4)));
     };
     put_bytes(start_addr, start_code.data(), start_code.size());
-    rel32(start_addr + 18, start_addr + fini_off);
-    rel32(start_addr + 25, start_addr + init_off);
-    rel32(start_addr + 32, entry_addr);
     auto plt_entry = [&](const std::string& name) -> uint64_t {
-        return plt_addr + 16 * (1 + plt_index[name]);
+        return plt_addr + 16 * ((aarch64 ? 0 : 1) + plt_index[name]);
     };
-    rel32(start_addr + 37, plt_entry("__libc_start_main"));
-    rel32(start_addr + init_off + 4, init_array_addr);
-    rel32(start_addr + init_off + 11, init_array_end);
-    rel32(start_addr + fini_off + 4, fini_array_addr);
-    rel32(start_addr + fini_off + 11, fini_array_end);
+    if (!aarch64) {
+        rel32(start_addr + 18, start_addr + fini_off);
+        rel32(start_addr + 25, start_addr + init_off);
+        rel32(start_addr + 32, entry_addr);
+        rel32(start_addr + 37, plt_entry("__libc_start_main"));
+        rel32(start_addr + init_off + 4, init_array_addr);
+        rel32(start_addr + init_off + 11, init_array_end);
+        rel32(start_addr + fini_off + 4, fini_array_addr);
+        rel32(start_addr + fini_off + 11, fini_array_end);
+    } else {
+        std::string e;
+        auto chk = [&](const std::string& err) {
+            if (e.empty()) e = err;
+        };
+        chk(patch_adrp_add(start_addr + 20, start_addr + init_off));
+        chk(patch_adrp_add(start_addr + 28, start_addr + fini_off));
+        chk(patch_adrp_add(start_addr + 40, entry_addr));
+        chk(patch_call26(start_addr + 48,
+                         plt_entry("__libc_start_main")));
+        chk(patch_adrp_add(start_addr + init_off + 8, init_array_addr));
+        chk(patch_adrp_add(start_addr + init_off + 16, init_array_end));
+        chk(patch_adrp_add(start_addr + fini_off + 8, fini_array_addr));
+        chk(patch_adrp_add(start_addr + fini_off + 16, fini_array_end));
+        if (!e.empty())
+            return fail("lysogen link: _start fixup failed: " + e);
+    }
 
-    // PLT: PLT0 push GOT[1]; jmp GOT[2]; entries jmp *GOT[i].
-    {
+    if (!aarch64) {
+        // PLT: PLT0 push GOT[1]; jmp GOT[2]; entries jmp *GOT[i].
         uint8_t plt0[16] = {0xFF, 0x35, 0, 0, 0, 0,   // push [rip+got1]
                             0xFF, 0x25, 0, 0, 0, 0,   // jmp [rip+got2]
                             0x0F, 0x1F, 0x40, 0x00};
@@ -828,8 +1059,33 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
             // GOT slot initially points back to push instruction.
             put_u64(got_addr + 8 * (3 + got_index[plt_syms[i]]), entry + 6);
         }
+    } else {
+        // AArch64 PLT entry: adrp x16,got; ldr x17,[x16,lo12];
+        // add x16,x16,lo12; br x17. BIND_NOW resolves the jump
+        // slot before _start runs, so no resolver stub is needed.
+        for (size_t i = 0; i < plt_syms.size(); i++) {
+            uint64_t entry = plt_addr + 16 * i;
+            uint64_t slot = got_addr + 8 * (3 + got_index[plt_syms[i]]);
+            put_u32(entry, 0x90000010);       // adrp x16, slot page
+            put_u32(entry + 4, 0xF9400211);   // ldr x17, [x16, lo12]
+            put_u32(entry + 8, 0x91000210);   // add x16, x16, lo12
+            put_u32(entry + 12, 0xD61F0220);  // br x17
+            std::string e = patch_adrp(entry, slot);
+            if (e.empty()) e = patch_imm12(entry + 4, slot, 8);
+            if (e.empty()) e = patch_imm12(entry + 8, slot, 1);
+            if (!e.empty())
+                return fail("lysogen link: PLT fixup failed: " + e);
+        }
     }
-    put_bytes(interp_addr, opts.interp.c_str(), interp_size);
+    // Defined-symbol GOT slots are filled statically (ET_EXEC:
+    // the address is final); TLSIE slots are left for the
+    // TLS_TPREL64 dynamic relocation.
+    for (auto& name : defined_got) {
+        uint64_t addr = 0;
+        if (symbol_addr(name, addr))
+            put_u64(got_addr + 8 * (3 + got_index[name]), addr);
+    }
+    put_bytes(interp_addr, interp.c_str(), interp_size);
     put_bytes(dynstr_addr, dynstr.data(), dynstr.size());
 
     // Hash table (SysV): nbucket, nchain, buckets, chains.
@@ -855,19 +1111,34 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
         put_u32(o, dynstr_off[name]);
         bool is_copy = std::find(copy_syms.begin(), copy_syms.end(), name) !=
                        copy_syms.end();
-        img[at(o) + 4] = 0x10 | (is_copy ? 1 : 2);  // GLOBAL OBJECT/FUNC
+        bool is_tlsie = std::find(tlsie_syms.begin(), tlsie_syms.end(),
+                                  name) != tlsie_syms.end();
+        bool defined_tls = is_tlsie && defined_tlsie.count(name);
+        img[at(o) + 4] = 0x10 | (is_tlsie ? 6 : is_copy ? 1 : 2);
         img[at(o) + 5] = 0;
         if (is_copy) {
             put_u16(o + 6, 1);  // defined (section index nominal)
             put_u64(o + 8, globals[name].addr);
             put_u64(o + 16, globals[name].copy_size);
+        } else if (defined_tls) {
+            uint64_t addr = 0;
+            symbol_addr(name, addr);
+            put_u16(o + 6, 1);
+            put_u64(o + 8, addr);
+            auto git = globals.find(name);
+            uint64_t sz = 0;
+            if (git != globals.end() && git->second.obj >= 0)
+                sz = objects[git->second.obj]
+                         .symbols[git->second.sym].size;
+            put_u64(o + 16, sz);
         } else {
             put_u16(o + 6, 0);
             put_u64(o + 8, 0);
             put_u64(o + 16, 0);
         }
     }
-    // Dynamic relocations.
+    // Dynamic relocations. Jump slots first: DT_JMPREL points
+    // at the start of .rela.dyn and DT_PLTRELSZ covers them.
     {
         uint64_t o = rela_addr;
         auto rela = [&](uint64_t off, uint32_t sym, uint32_t type, int64_t add) {
@@ -876,16 +1147,40 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
             put_u64(o + 16, (uint64_t)add);
             o += 24;
         };
+        // Dynamic relocation type numbers per architecture.
+        const uint32_t R_COPY = aarch64 ? 1024 : 5;
+        const uint32_t R_GLOB_DAT = aarch64 ? 1025 : 6;
+        const uint32_t R_JUMP_SLOT = aarch64 ? 1026 : 7;
+        const uint32_t R_ABS64 = aarch64 ? 257 : 1;
+        const uint32_t R_TLS_TPREL64 = aarch64 ? 1030 : 17;
         for (auto& name : plt_syms)
             rela(got_addr + 8 * (3 + got_index[name]), dynsym_index[name],
-                 7 /* JUMP_SLOT */, 0);
+                 R_JUMP_SLOT, 0);
         for (auto& name : got_syms) {
             if (plt_index.count(name)) continue;
             rela(got_addr + 8 * (3 + got_index[name]), dynsym_index[name],
-                 6 /* GLOB_DAT */, 0);
+                 R_GLOB_DAT, 0);
         }
         for (auto& name : copy_syms)
-            rela(globals[name].addr, dynsym_index[name], 5 /* COPY */, 0);
+            rela(globals[name].addr, dynsym_index[name], R_COPY, 0);
+        for (auto& name : tlsie_syms)
+            rela(got_addr + 8 * (3 + got_index[name]), dynsym_index[name],
+                 R_TLS_TPREL64, 0);
+        // Stored pointers to undefined symbols (ABS64 in data).
+        for (size_t oi = 0; oi < objects.size(); oi++) {
+            auto& ob = objects[oi];
+            for (auto& r : ob.relocs) {
+                if (r.type != XCU_R_ABS64) continue;
+                auto& s = ob.symbols[r.symbol];
+                if (s.section >= 0 || s.common || globals.count(s.name) ||
+                    s.name.empty())
+                    continue;
+                int p = sec_placed[oi][r.section];
+                if (p < 0) continue;
+                rela(placed[p].addr + r.offset, dynsym_index[s.name],
+                     R_ABS64, r.addend);
+            }
+        }
     }
     // Dynamic section.
     {
@@ -933,29 +1228,56 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
             }
             if (!defined) defined = symbol_addr(sym.name, S);
             int64_t A = r.addend;
+            // Address-of target: the definition, its copy, or
+            // the PLT entry as canonical address for undefined.
+            auto addr_target = [&]() -> uint64_t {
+                return defined ? S : plt_entry(sym.name);
+            };
+            auto got_slot = [&]() -> uint64_t {
+                return got_addr + 8 * (3 + got_index[sym.name]);
+            };
+            if (!defined && !plt_index.count(sym.name) &&
+                (r.type == XCU_R_PC32 || r.type == XCU_R_PLT32 ||
+                 r.type == XCU_R_PREL32 || r.type == XCU_R_CALL26 ||
+                 r.type == XCU_R_JUMP26 || r.type == XCU_R_LDST128_LO12 ||
+                 r.type == XCU_R_ADR_PG_HI21 ||
+                 r.type == XCU_R_ADD_LO12 ||
+                 r.type == XCU_R_LDST64_LO12 ||
+                 r.type == XCU_R_LDST32_LO12 ||
+                 r.type == XCU_R_LDST16_LO12 ||
+                 r.type == XCU_R_LDST8_LO12))
+                return fail("lysogen link: address relocation to "
+                            "undefined symbol '" + sym.name + "' in " +
+                            o.origin + " has no PLT entry");
+            std::string perr;
             switch (r.type) {
-                case XCU_R_PC32: {
-                    uint64_t target = defined ? S : plt_entry(sym.name);
-                    put_i32(place_addr,
-                            (int32_t)((int64_t)target + A - (int64_t)place_addr));
-                    break;
-                }
-                case XCU_R_PLT32: {
-                    uint64_t target = defined ? S : plt_entry(sym.name);
-                    put_i32(place_addr,
-                            (int32_t)((int64_t)target + A - (int64_t)place_addr));
+                case XCU_R_PC32: case XCU_R_PLT32: case XCU_R_PREL32: {
+                    int64_t v = (int64_t)addr_target() + A -
+                                (int64_t)place_addr;
+                    if (v < INT32_MIN || v > INT32_MAX)
+                        return fail("lysogen link: PC32 relocation to '" +
+                                    sym.name + "' out of range in " +
+                                    o.origin);
+                    put_i32(place_addr, (int32_t)v);
                     break;
                 }
                 case XCU_R_ABS64:
-                    put_u64(place_addr, S + (uint64_t)A);
+                    // Undefined: the ABS64 dynamic reloc fills it.
+                    put_u64(place_addr, defined ? S + (uint64_t)A : 0);
                     break;
-                case XCU_R_ABS32:
+                case XCU_R_ABS32: case XCU_R_ABS32S:
+                    if (!defined)
+                        return fail("lysogen link: ABS32 relocation to "
+                                    "undefined symbol '" + sym.name +
+                                    "' in " + o.origin +
+                                    " cannot be resolved dynamically");
                     put_u32(place_addr, (uint32_t)(S + A));
                     break;
-                case XCU_R_ABS32S:
-                    put_i32(place_addr, (int32_t)(S + A));
-                    break;
                 case XCU_R_TPOFF32: {
+                    if (!defined)
+                        return fail("lysogen link: local-exec TLS "
+                                    "relocation to undefined symbol '" +
+                                    sym.name + "' in " + o.origin);
                     // S is the TLS symbol's virtual address; its
                     // offset in the TLS block is S - tls_addr.
                     int64_t off = (int64_t)(S - tls_addr) + A -
@@ -963,26 +1285,96 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
                     put_i32(place_addr, (int32_t)off);
                     break;
                 }
-                case XCU_R_GOTPCREL: {
-                    uint64_t slot;
-                    if (got_index.count(sym.name)) {
-                        slot = got_addr + 8 * (3 + got_index[sym.name]);
-                    } else {
-                        // Defined symbol: no slot allocated; this
-                        // happens for GOTPCREL to locals. Allocate
-                        // on the fly is not possible post-layout.
-                        return fail("lysogen link: GOTPCREL to defined symbol '" +
+                case XCU_R_GOTPCREL: case XCU_R_TLSIE_GOTPCREL: {
+                    if (!got_index.count(sym.name))
+                        return fail("lysogen link: GOT relocation to '" +
                                     sym.name + "' in " + o.origin +
-                                    " is not supported yet");
+                                    " has no GOT slot");
+                    int64_t v = (int64_t)got_slot() + A -
+                                (int64_t)place_addr;
+                    if (v < INT32_MIN || v > INT32_MAX)
+                        return fail("lysogen link: GOTPCREL to '" +
+                                    sym.name + "' out of range in " +
+                                    o.origin);
+                    put_i32(place_addr, (int32_t)v);
+                    break;
+                }
+                case XCU_R_CALL26: case XCU_R_JUMP26:
+                    perr = patch_call26(place_addr, addr_target() + A);
+                    break;
+                case XCU_R_ADR_PG_HI21:
+                    perr = patch_adrp(place_addr, addr_target() + A);
+                    break;
+                case XCU_R_ADD_LO12:
+                    perr = patch_imm12(place_addr, addr_target() + A, 1);
+                    break;
+                case XCU_R_LDST64_LO12:
+                    perr = patch_imm12(place_addr, addr_target() + A, 8);
+                    break;
+                case XCU_R_LDST32_LO12:
+                    perr = patch_imm12(place_addr, addr_target() + A, 4);
+                    break;
+                case XCU_R_LDST16_LO12:
+                    perr = patch_imm12(place_addr, addr_target() + A, 2);
+                    break;
+                case XCU_R_LDST8_LO12:
+                    perr = patch_imm12(place_addr, addr_target() + A, 1);
+                    break;
+                case XCU_R_LDST128_LO12:
+                    perr = patch_imm12(place_addr, addr_target() + A, 16);
+                    break;
+                case XCU_R_GOT_PAGE: case XCU_R_TLSIE_GOT_PAGE:
+                    if (!got_index.count(sym.name))
+                        return fail("lysogen link: GOT relocation to '" +
+                                    sym.name + "' in " + o.origin +
+                                    " has no GOT slot");
+                    perr = patch_adrp(place_addr, got_slot());
+                    break;
+                case XCU_R_GOT_LO12: case XCU_R_TLSIE_GOT_LO12:
+                    if (!got_index.count(sym.name))
+                        return fail("lysogen link: GOT relocation to '" +
+                                    sym.name + "' in " + o.origin +
+                                    " has no GOT slot");
+                    perr = patch_imm12(place_addr, got_slot(), 8);
+                    break;
+                case XCU_R_TPREL_HI12: case XCU_R_TPREL_LO12:
+                case XCU_R_TPREL_LDST64_LO12:
+                case XCU_R_TPREL_LDST32_LO12:
+                case XCU_R_TPREL_LDST16_LO12:
+                case XCU_R_TPREL_LDST8_LO12: {
+                    if (!defined)
+                        return fail("lysogen link: local-exec TLS "
+                                    "relocation to undefined symbol '" +
+                                    sym.name + "' in " + o.origin);
+                    // AArch64 variant-I TLS: TPIDR_EL0 points at
+                    // the 16-byte TCB head; variables follow it.
+                    int64_t tprel = (int64_t)(S - tls_addr) + 16 + A;
+                    if (tprel < 0 || tprel >= (1 << 24))
+                        return fail("lysogen link: TLS offset for '" +
+                                    sym.name + "' out of range in " +
+                                    o.origin);
+                    if (r.type == XCU_R_TPREL_HI12)
+                        perr = patch_imm12(place_addr,
+                                           (uint64_t)(tprel >> 12), 1);
+                    else if (r.type == XCU_R_TPREL_LO12)
+                        perr = patch_imm12(place_addr, (uint64_t)tprel, 1);
+                    else {
+                        uint32_t scale =
+                            r.type == XCU_R_TPREL_LDST64_LO12 ? 8 :
+                            r.type == XCU_R_TPREL_LDST32_LO12 ? 4 :
+                            r.type == XCU_R_TPREL_LDST16_LO12 ? 2 : 1;
+                        perr = patch_imm12(place_addr, (uint64_t)tprel,
+                                           scale);
                     }
-                    put_i32(place_addr,
-                            (int32_t)((int64_t)slot + A - (int64_t)place_addr));
                     break;
                 }
                 default:
                     return fail("lysogen link: unsupported relocation type " +
                                 std::to_string(r.type) + " in " + o.origin);
             }
+            if (!perr.empty())
+                return fail("lysogen link: relocation to '" + sym.name +
+                            "' in " + o.origin + ": " + perr);
         }
     }
 
@@ -990,7 +1382,7 @@ LinkResult link_executable(const std::vector<std::string>& inputs,
     uint8_t ident[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     put_bytes(BASE, ident, 16);
     put_u16(BASE + 16, 2);       // ET_EXEC
-    put_u16(BASE + 18, 62);      // x86_64
+    put_u16(BASE + 18, aarch64 ? 183 : 62);  // EM_AARCH64 / EM_X86_64
     put_u32(BASE + 20, 1);
     put_u64(BASE + 24, start_addr);
     put_u64(BASE + 32, 64);      // phoff
