@@ -1,0 +1,114 @@
+# Replace the Android archives of an existing release with the
+# fixed archives from a CI run artifact, update SHA256SUMS, and
+# note the replacement in the release notes. Used when an
+# Android archive must be repaired without re-cutting the whole
+# release (v0.2.1: libc++_shared.so dynamic-link bug).
+name: Android archive replace
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag whose Android archives to replace"
+        required: true
+        default: "v0.2.1"
+      run_id:
+        description: "CI run id holding the xphage-android-archives artifact"
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  replace:
+    name: Replace Android archives in ${{ inputs.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Download fixed Android archives from CI artifact
+        run: |
+          gh run download "${{ inputs.run_id }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name xphage-android-archives \
+            --dir dist
+          ls -lh dist
+          sha256sum dist/*
+      - name: Verify archives need only Android system libraries
+        run: |
+          set -euo pipefail
+          for f in dist/*-linux-android.tar.gz; do
+            rm -rf /tmp/verify && mkdir /tmp/verify
+            tar -xzf "$f" -C /tmp/verify
+            BIN=$(find /tmp/verify -name xphage -type f | head -1)
+            echo "== $f"
+            readelf -d "$BIN" | grep NEEDED
+            if readelf -d "$BIN" | grep -q "libc++_shared"; then
+              echo "::error::$f still needs libc++_shared.so"
+              exit 1
+            fi
+          done
+      - name: Update SHA256SUMS for the replaced archives
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern SHA256SUMS --dir dist --clobber
+          cd dist
+          for f in *-linux-android.tar.gz; do
+            SUM=$(sha256sum "$f" | cut -d' ' -f1)
+            sed -i "s|^[0-9a-f]*  $f\$|$SUM  $f|" SHA256SUMS
+            grep "  $f\$" SHA256SUMS
+          done
+          cat SHA256SUMS
+      - name: Replace release assets
+        run: |
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
+            dist/*-linux-android.tar.gz dist/SHA256SUMS --clobber
+      - name: Note the replacement in the release notes
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json body --jq .body > /tmp/body.md
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("/tmp/body.md")
+          body = p.read_text()
+          note = (
+              "> **Android archive update:** the Android archives "
+              "(`aarch64-linux-android`, `x86_64-linux-android`) in this "
+              "release were replaced with fixed builds. The first builds "
+              "dynamically needed `libc++_shared.so`, which is not an "
+              "Android system library, so the compiler could not start "
+              "on a device or in Termux. The fixed archives link libc++ "
+              "statically and need only Android system libraries; "
+              "`SHA256SUMS` was updated to match. If you downloaded an "
+              "Android archive before this note, download it again.\n\n"
+          )
+          if "Android archive update" not in body:
+              marker = "Verify downloads against `SHA256SUMS`.\n\n"
+              body = body.replace(marker, marker + note, 1)
+          fixed = (
+              "- Android archives now link libc++ statically: the first "
+              "v0.2.1 Android compiler dynamically needed "
+              "`libc++_shared.so`, which is neither an Android system "
+              "library nor shipped in the archive, so it could not "
+              "start on a device or in Termux. The Android build now "
+              "fails if the binary needs any non-system library, and "
+              "`install.sh` prints the real loader error when the "
+              "installed binary does not run.\n\n"
+          )
+          if "Android archives now link libc++ statically" not in body:
+              body = body.replace("### Fixed\n\n", "### Fixed\n\n" + fixed, 1)
+          p.write_text(body)
+          print("notes updated", len(body))
+          PY
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --notes-file /tmp/body.md
+      - name: Verify live assets
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[] | "\(.name) \(.size) \(.digest)"' \
+            | grep -E "android|SHA256SUMS"
