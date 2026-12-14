@@ -534,9 +534,12 @@ void    xprt_gfx_audio_free(int64_t handle);
 // ── Vulkan primitives (gfx module, runtime-loaded) ──────────
 // libvulkan/vulkan-1.dll loaded at runtime like SDL2/OpenSSL:
 // no link-time dependency. Subset: instance + physical-device
-// enumeration and a compute buffer multiplied on-device by an
-// embedded SPIR-V shader (push-constant factor). No swapchain/
-// rendering yet. Status 1 ok / 0 fail (xprt_vk_last_error()).
+// enumeration, compute buffers (embedded multiply shader or a
+// caller-supplied SPIR-V compute shader from file), and
+// offscreen rendering (render target: clear + colored
+// triangles, embedded shaders or a caller-supplied SPIR-V
+// fragment shader, pixel readback). No window surface/
+// swapchain yet. Status 1 ok / 0 fail (xprt_vk_last_error()).
 int64_t xprt_vk_available(void);
 const char* xprt_vk_last_error(void);
 int64_t xprt_vk_init(void);
@@ -549,7 +552,26 @@ int64_t xprt_vk_buffer_new(int64_t count);
 void    xprt_vk_buffer_set(int64_t handle, int64_t index, int64_t value);
 int64_t xprt_vk_buffer_get(int64_t handle, int64_t index);
 int64_t xprt_vk_compute_mul(int64_t handle, int64_t factor);
+/* Custom SPIR-V compute shader from file. Contract: entry
+   "main", binding 0 = int32 storage buffer, push constants
+   {int32 push; int32 count}; groups_x = X workgroups. */
+int64_t xprt_vk_compute_spirv_file(int64_t handle, const char* path,
+                                   int64_t groups_x, int64_t push_value);
 void    xprt_vk_buffer_free(int64_t handle);
+/* Offscreen render target. Triangles use Vulkan NDC
+   (x -1..1 left..right, y -1..1 top..bottom) and packed
+   0xRRGGBBAA colors. Fragment shader contract: entry "main",
+   input location 0 = vec4 color, output location 0 = vec4.
+   xprt_vk_target_pixel returns packed 0xRRGGBBAA or -1. */
+int64_t xprt_vk_target_new(int64_t w, int64_t h);
+void    xprt_vk_target_clear(int64_t handle, int64_t color);
+int64_t xprt_vk_target_triangle(int64_t handle,
+                                double x1, double y1, double x2, double y2,
+                                double x3, double y3, int64_t color);
+int64_t xprt_vk_target_fragment_file(int64_t handle, const char* path);
+int64_t xprt_vk_target_render(int64_t handle);
+int64_t xprt_vk_target_pixel(int64_t handle, int64_t x, int64_t y);
+void    xprt_vk_target_free(int64_t handle);
 
 // ── GC / arena (Phase 8+) ────────────────────────────────────
 void    xprt_gc_collect(void);
