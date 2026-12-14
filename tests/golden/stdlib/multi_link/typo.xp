@@ -1,0 +1,3 @@
+// A stdlib typo in a non-entry module is XP2071, same as entry.
+~link "maths"
+pulse unused_helper(x: float) -> float { return x }
