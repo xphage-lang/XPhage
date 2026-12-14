@@ -1,8 +1,20 @@
 ~link "gfx"
-// Vulkan: enumeration + compute when a driver/ICD exists
-// (real GPU, lavapipe, SwiftShader); honest absent path with a
-// named error otherwise. Either exact path is accepted by the
-// harness; wrong compute results print vk-bad and fail.
+~link "os"
+// Vulkan: enumeration + compute (embedded and custom SPIR-V
+// shader) + offscreen rendering (embedded and custom fragment
+// shader) when a driver/ICD exists (real GPU, lavapipe,
+// SwiftShader); honest absent path with a named error
+// otherwise. Either exact path is accepted by the harness;
+// wrong results print vk-bad and fail.
+
+pulse fixture(name: str) -> str {
+    probe os_env_get("XPHAGE_HOME") {
+        diverge Option.Some(h) -> { return f"{h}/tests/golden/gfx/{name}" }
+        diverge Option.None -> { return f"tests/golden/gfx/{name}" }
+    }
+    return name
+}
+
 pulse main() {
     shadow ok = gfx_vk_init()
     if !ok {
@@ -12,16 +24,60 @@ pulse main() {
         if buf <= 0 {
             if gfx_vk_device_count() == 0 { beam "vk-absent" } else { beam "vk-bad" }
         } else {
+            shadow good = true
             shadow i = 0
             while i < 100 { gfx_vk_buffer_set(buf, i, i + 1) i += 1 }
             shadow ran = gfx_vk_compute_mul(buf, 3)
             shadow sum = 0
             shadow k = 0
             while k < 100 { sum += gfx_vk_buffer_get(buf, k) k += 1 }
-            if ran && gfx_vk_buffer_get(buf, 0) == 3 && gfx_vk_buffer_get(buf, 99) == 300 && sum == 15150 {
-                beam "vk-ok"
-            } else { beam "vk-bad" }
+            if !ran || gfx_vk_buffer_get(buf, 0) != 3 || gfx_vk_buffer_get(buf, 99) != 300 || sum != 15150 {
+                good = false
+            }
+            // Custom SPIR-V compute shader: data[i] += 7.
+            shadow ran2 = gfx_vk_compute_spirv_file(buf, fixture("vk_add.spv"), 2, 7)
+            if !ran2 || gfx_vk_buffer_get(buf, 0) != 10 || gfx_vk_buffer_get(buf, 99) != 307 {
+                good = false
+            }
+            // Missing shader file: loud failure, named error.
+            if gfx_vk_compute_spirv_file(buf, fixture("vk_missing.spv"), 1, 0) {
+                good = false
+            }
+            if gfx_vk_last_error() == "" { good = false }
             gfx_vk_buffer_free(buf)
+
+            // Offscreen rendering: clear + one triangle, exact
+            // pixel readback (center = triangle, corner = clear).
+            shadow target = gfx_vk_target_new(64, 64)
+            if target <= 0 {
+                good = false
+            } else {
+                gfx_vk_target_clear(target, gfx_color(10, 20, 40, 255))
+                shadow tri = gfx_vk_target_triangle(target,
+                    -0.5, 0.5, 0.5, 0.5, 0.0, -0.5,
+                    gfx_color(255, 80, 80, 255))
+                shadow rendered = gfx_vk_target_render(target)
+                if !tri || !rendered { good = false }
+                if gfx_vk_target_pixel(target, 32, 32) != gfx_color(255, 80, 80, 255) {
+                    good = false
+                }
+                if gfx_vk_target_pixel(target, 0, 0) != gfx_color(10, 20, 40, 255) {
+                    good = false
+                }
+                if gfx_vk_target_pixel(target, 63, 63) != gfx_color(10, 20, 40, 255) {
+                    good = false
+                }
+                // Custom fragment shader swaps red/blue:
+                // triangle (255,80,80) renders as (80,80,255).
+                shadow frag_ok = gfx_vk_target_fragment_file(target, fixture("vk_frag_swap.spv"))
+                shadow rendered2 = gfx_vk_target_render(target)
+                if !frag_ok || !rendered2 { good = false }
+                if gfx_vk_target_pixel(target, 32, 32) != gfx_color(80, 80, 255, 255) {
+                    good = false
+                }
+                gfx_vk_target_free(target)
+            }
+            if good { beam "vk-ok" } else { beam "vk-bad" }
         }
         gfx_vk_shutdown()
     }
