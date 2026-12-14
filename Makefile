@@ -8,6 +8,9 @@
 #                              backend verified on 18.1.3 + 23.1.7,
 #                              version guards cover LLVM 16-23)
 #   make xprt                  runtime archive           -> xprt/libxprt.a
+#   make xprt-wasm WASI_SDK=D  wasm32 runtime archive    -> xprt/libxprt-wasm32.a
+#                              (for --backend=llvm --target=wasm32-wasi;
+#                              D = wasi-sdk install dir)
 #   make check                 golden suite (default backend)
 #   make check BACKEND=xil     golden suite (xil | llvm | transpiler)
 #   make test                  golden suite, all built backends,
@@ -116,7 +119,7 @@ endif
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS)) $(BUILD)/xprt/xprt.o
 BIN  := $(BUILD)/xphage
 
-.PHONY: all xprt check check-xprt check-native check-aarch64 test clean install
+.PHONY: all xprt xprt-wasm check check-xprt check-native check-aarch64 test clean install
 all: $(BIN)
 
 # ── Install: stage the self-contained release tree ─────────────
@@ -158,6 +161,21 @@ $(BUILD)/xprt/xprt.o: xprt/xprt.c
 # The LLVM backend shells out to `cc ... <xprt_lib>`; interface.cpp looks
 # for ./build/xprt/libxprt.a, ./xprt/libxprt.a, ./libxprt.a (relative to
 # the CWD of the run), so keep an archive in xprt/.
+# wasm32-wasi runtime archive. xprt is built against wasi-libc
+# with the emulated getpid/signal/process-clocks/pthread stubs;
+# net/TLS/crypt/gfx/Vulkan report their loud unavailable errors
+# in the sandbox (no sockets, no dlopen, no subprocess).
+WASI_SDK ?=
+xprt-wasm: xprt/libxprt-wasm32.a
+xprt/libxprt-wasm32.a: xprt/xprt.c xprt/xprt.h
+	@if [ -z "$(WASI_SDK)" ]; then echo "make xprt-wasm needs WASI_SDK=<wasi-sdk install dir>"; exit 1; fi
+	@mkdir -p build/xprt-wasm
+	$(WASI_SDK)/bin/clang --target=wasm32-wasi -O2 \
+	    -D_WASI_EMULATED_GETPID -D_WASI_EMULATED_SIGNAL \
+	    -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_PTHREAD \
+	    -Ixprt -c xprt/xprt.c -o build/xprt-wasm/xprt.o
+	$(WASI_SDK)/bin/llvm-ar rcs $@ build/xprt-wasm/xprt.o
+
 xprt: xprt/libxprt.a
 xprt/libxprt.a: xprt/xprt.c xprt/xprt.h
 	@mkdir -p build
