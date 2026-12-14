@@ -68,10 +68,12 @@
 // already excludes it on APPLE for the compiler itself — the
 // generated-program link commands must match (macOS CI smoke,
 // 2026-12-10: first run never reached this step).
-#if defined(__APPLE__) || defined(_WIN32) || defined(__FreeBSD__) || \
-    defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
-  /* BSD system clang/libc++ likewise has no libstdc++fs
-   * (FreeBSD VM CI, 2026-12-13). */
+#if defined(__APPLE__) || defined(_WIN32) || defined(__ANDROID__) || \
+    defined(__FreeBSD__) || defined(__OpenBSD__) || \
+    defined(__NetBSD__) || defined(__DragonFly__)
+  /* BSD and Android/Termux clang/libc++ likewise have no
+   * libstdc++fs (FreeBSD VM CI 2026-12-13; phone Termux
+   * v0.2.1 run 2026-12-14: ld.lld unable to find -lstdc++fs). */
   #define XP_FS_LINK_LIB ""
 #else
   #define XP_FS_LINK_LIB " -lstdc++fs"
