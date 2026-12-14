@@ -569,3 +569,35 @@ jobs:
           file /tmp/android-check/hello
           file /tmp/android-check/hello | grep -q "ARM aarch64"
           echo "Android cross-compile OK (not executed: no emulator/device in CI)"
+
+  wasm:
+    name: WASM (wasm32-wasi, Node WASI smoke)
+    # The host compiler cross-builds to wasm32-wasi via the LLVM
+    # backend; programs run under Node's WASI host. wasi-sdk is
+    # pinned (25.0) — the runtime archive and the final link both
+    # come from it. Sandbox limits are honest: no networking, no
+    # subprocesses, no dlopen (TLS/crypt/gfx report loud errors).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install LLVM 18 + toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18-dev g++ make curl xz-utils
+      - name: Install wasi-sdk 25.0 (pinned)
+        run: |
+          curl -fsSL -o /tmp/wasi-sdk.tar.gz \
+            https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-linux.tar.gz
+          mkdir -p "$HOME/wasi-sdk"
+          tar -xzf /tmp/wasi-sdk.tar.gz -C "$HOME/wasi-sdk" --strip-components=1
+          echo "XPHAGE_WASI_SDK=$HOME/wasi-sdk" >> "$GITHUB_ENV"
+      - name: Build compiler (LLVM backend) + wasm32 runtime
+        run: |
+          make LLVM=1 LLVM_ROOT=/usr -j"$(nproc)"
+          make xprt
+          make xprt-wasm WASI_SDK="$XPHAGE_WASI_SDK"
+      - name: WASM smoke suite (Node WASI)
+        run: |
+          node --version
+          XPHAGE="$PWD/build/llvm/xphage" bash tests/wasm/run_wasm.sh
