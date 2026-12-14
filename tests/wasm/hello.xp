@@ -1,0 +1,4 @@
+pulse main() -> int {
+    beam "hello wasm"
+    return 42
+}
