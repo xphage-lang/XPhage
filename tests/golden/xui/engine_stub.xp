@@ -1,0 +1,73 @@
+// Minimal Fusion engine stub for the .xui golden test: records
+// node texts and every fusion_set_text call, so the test can
+// prove exactly which bound Visions the flux observer
+// re-rendered (dependency selectivity), on every backend.
+atom FUSION_START: int = 0
+atom FUSION_CENTER: int = 1
+atom FUSION_END: int = 2
+atom FUSION_STRETCH: int = 3
+
+forge Fusion {
+    text: Vec<str>
+    log: Vec<str>
+    root: int
+}
+
+pulse stub_node(e: mut_ref Fusion, text: str) -> int {
+    e.text.push(text)
+    return e.text.len() - 1
+}
+pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
+    return spawn Fusion { text: spawn Vec<str> { },
+                          log: spawn Vec<str> { }, root: -1 }
+}
+pulse fusion_set_root(e: mut_ref Fusion, id: int) { e.root = id }
+pulse fusion_add(e: mut_ref Fusion, parent: int, child: int) { }
+pulse fusion_color(hex: str) -> int { return 0 }
+pulse fusion_render(e: mut_ref Fusion, background: int) { }
+pulse fusion_save_png(e: mut_ref Fusion, path: str) -> int { return 1 }
+pulse fusion_orbit(e: mut_ref Fusion) -> int { return stub_node(e, "orbit") }
+pulse fusion_orbit_h(e: mut_ref Fusion) -> int { return stub_node(e, "orbit_h") }
+pulse fusion_signal(e: mut_ref Fusion) -> int { return stub_node(e, "signal") }
+pulse fusion_vision(e: mut_ref Fusion, text: str) -> int {
+    return stub_node(e, text)
+}
+pulse fusion_trigger(e: mut_ref Fusion, label: str, action: int) -> int {
+    return stub_node(e, label)
+}
+pulse fusion_spacer(e: mut_ref Fusion, size: int) -> int {
+    return stub_node(e, "spacer")
+}
+pulse fusion_spacer_weight(e: mut_ref Fusion, weight: int) -> int {
+    return stub_node(e, "spacer_w")
+}
+pulse fusion_text_field(e: mut_ref Fusion, placeholder: str, action: int) -> int {
+    return stub_node(e, placeholder)
+}
+pulse fusion_toggle(e: mut_ref Fusion, label: str, initial: int, action: int) -> int {
+    return stub_node(e, label)
+}
+pulse fusion_slider(e: mut_ref Fusion, min_v: int, max_v: int, value: int, action: int) -> int {
+    return stub_node(e, "slider")
+}
+pulse fusion_image(e: mut_ref Fusion, seed: int) -> int {
+    return stub_node(e, f"image{seed}")
+}
+pulse fusion_set_text(e: mut_ref Fusion, id: int, text: str) {
+    e.text[id] = text
+    e.log.push(f"set_text {text}")
+}
+pulse weave_align(e: mut_ref Fusion, id: int, align: int) -> int { return id }
+pulse weave_justify(e: mut_ref Fusion, id: int, justify: int) -> int { return id }
+pulse weave_weight(e: mut_ref Fusion, id: int, weight: int) -> int { return id }
+pulse weave_gap(e: mut_ref Fusion, id: int, gap: int) -> int { return id }
+pulse weave_padding(e: mut_ref Fusion, id: int, px: int, py: int) -> int { return id }
+pulse weave_background(e: mut_ref Fusion, id: int, hex: str) -> int { return id }
+pulse weave_foreground(e: mut_ref Fusion, id: int, hex: str) -> int { return id }
+pulse weave_corner_radius(e: mut_ref Fusion, id: int, r: int) -> int { return id }
+pulse weave_size(e: mut_ref Fusion, id: int, w: int, h: int) -> int { return id }
+pulse weave_width(e: mut_ref Fusion, id: int, w: int) -> int { return id }
+pulse weave_height(e: mut_ref Fusion, id: int, h: int) -> int { return id }
+pulse weave_fill_width(e: mut_ref Fusion, id: int) -> int { return id }
+pulse weave_fill_height(e: mut_ref Fusion, id: int) -> int { return id }
+pulse weave_font_scale(e: mut_ref Fusion, id: int, scale: int) -> int { return id }
