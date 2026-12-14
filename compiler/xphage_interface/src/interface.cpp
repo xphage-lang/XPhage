@@ -380,16 +380,38 @@ static bool try_llvm_backend(const Program& prog, const CompileConfig& cfg,
 
 // ── Lysogen backend path ─────────────────────────────────────
 // IR -> XCU object directly (x86_64 and AArch64, both at full
-// native parity; no LLVM, no C++ emission). For Linux glibc
-// targets (either architecture, cross included) the Lysogen
-// linker links the XCU object with a target-architecture
-// xprt/libxprt.a into an executable itself — no cc/ld. Other
-// hosts/targets (macOS, Windows, BSD, Android, musl) emit an
-// ELF object and use the system linker driver, stated in the
-// error when no driver exists.
+// native parity; no LLVM, no C++ emission). For ELF platform
+// targets the Lysogen linker links the XCU object with a
+// target-architecture/platform xprt/libxprt.a into an
+// executable itself — no cc/ld: AArch64 for Linux glibc/musl,
+// Android, FreeBSD, NetBSD and OpenBSD; x86_64 for Linux
+// glibc/musl. Other hosts/targets (macOS, Windows, DragonFly,
+// x86_64 BSD/Android) emit an ELF object and use the system
+// linker driver, stated in the error when no driver exists.
 // --emit=xcu writes the XCU object alone; --emit=obj writes an
 // ELF object for interop. Unsupported constructs are hard
 // errors from codegen — never a silent backend fallback.
+static bool host_link_platform(xphage::lysogen::LinkPlatform& out) {
+#if defined(__ANDROID__)
+    out = xphage::lysogen::LinkPlatform::Android; return true;
+#elif defined(__FreeBSD__)
+    out = xphage::lysogen::LinkPlatform::FreeBSD; return true;
+#elif defined(__NetBSD__)
+    out = xphage::lysogen::LinkPlatform::NetBSD; return true;
+#elif defined(__OpenBSD__)
+    out = xphage::lysogen::LinkPlatform::OpenBSD; return true;
+#elif defined(__linux__)
+  #if defined(__GLIBC__)
+    out = xphage::lysogen::LinkPlatform::LinuxGlibc;
+  #else
+    out = xphage::lysogen::LinkPlatform::LinuxMusl;
+  #endif
+    return true;
+#else
+    (void)out; return false;
+#endif
+}
+
 static bool try_lysogen_backend(const xphage::ir::IRModule& ir_mod,
                                    const CompileConfig& cfg,
                                    CompileResult& res,
@@ -418,23 +440,26 @@ static bool try_lysogen_backend(const xphage::ir::IRModule& ir_mod,
             return finish(false);
         }
     }
-    // The Lysogen linker emits Linux glibc ELF for both
-    // architectures from any host; it is used whenever the
-    // target is Linux glibc. Android (bionic) and musl keep
-    // the system/cross driver: their loader and libc differ.
-    bool host_linux = false;
-#if defined(__linux__) && !defined(__ANDROID__)
-    host_linux = true;
-#endif
-    bool own_linker;
+    // The Lysogen linker emits ELF for Linux glibc/musl,
+    // Android, FreeBSD, NetBSD and OpenBSD from any host
+    // (AArch64 for every platform, x86_64 for Linux). macOS,
+    // Windows, DragonFly and x86_64 BSD/Android keep the
+    // system/cross driver.
+    xphage::lysogen::LinkPlatform host_platform;
+    bool have_host_platform = host_link_platform(host_platform);
+    xphage::lysogen::LinkPlatform platform;
+    bool have_platform;
     if (cfg.target_triple.empty()) {
-        own_linker = host_linux;
+        platform = host_platform;
+        have_platform = have_host_platform;
     } else {
-        own_linker =
-            cfg.target_triple.find("linux") != std::string::npos &&
-            cfg.target_triple.find("android") == std::string::npos &&
-            cfg.target_triple.find("musl") == std::string::npos;
+        have_platform = xphage::lysogen::parse_link_platform(
+            cfg.target_triple, platform);
     }
+    bool linux_platform = have_platform &&
+        (platform == xphage::lysogen::LinkPlatform::LinuxGlibc ||
+         platform == xphage::lysogen::LinkPlatform::LinuxMusl);
+    bool own_linker = have_platform && (aarch64 || linux_platform);
     bool want_xcu = cfg.emit == EmitKind::Xcu || own_linker;
     if (cfg.emit == EmitKind::Object) want_xcu = false;
     std::string obj_path = cfg.output_path + (want_xcu ? ".xcu" : ".o");
@@ -454,17 +479,32 @@ static bool try_lysogen_backend(const xphage::ir::IRModule& ir_mod,
         return finish(true);
     }
     std::string xprt_lib = find_xprt_lib();
-    // Cross-architecture builds need a target-architecture
-    // runtime archive; XPHAGE_CROSS_XPRT names it explicitly
-    // (the Lysogen linker hard-errors on a mixed-architecture
-    // archive rather than producing a broken executable).
+    // Cross builds need a target-architecture/platform runtime
+    // archive; XPHAGE_CROSS_XPRT names it explicitly (the
+    // Lysogen linker hard-errors on a mixed-architecture
+    // archive rather than producing a broken executable, and
+    // a wrong-platform archive would bind the wrong libc).
     bool host_is_aarch64 = false;
 #if defined(__aarch64__) || defined(_M_ARM64)
     host_is_aarch64 = true;
 #endif
-    if (aarch64 != host_is_aarch64) {
+    bool cross = aarch64 != host_is_aarch64 ||
+                 (own_linker && have_host_platform &&
+                  platform != host_platform);
+    if (cross) {
         const char* env_xprt = std::getenv("XPHAGE_CROSS_XPRT");
         if (env_xprt && *env_xprt) xprt_lib = env_xprt;
+        else if (own_linker && have_host_platform &&
+                 platform != host_platform) {
+            res.errors.push_back(
+                std::string("lysogen: target platform '") +
+                xphage::lysogen::link_platform_name(platform) +
+                "' needs a target-platform xprt archive: set "
+                "XPHAGE_CROSS_XPRT to a libxprt.a built for that "
+                "platform (and pass the target sysroot lib dir "
+                "with -L for copy-relocation sizing)");
+            return finish(false);
+        }
     }
     if (xprt_lib.empty()) {
         res.errors.push_back("lysogen: cannot find xprt runtime archive "
@@ -476,16 +516,27 @@ static bool try_lysogen_backend(const xphage::ir::IRModule& ir_mod,
         xphage::lysogen::LinkOptions lopts;
         lopts.output_path = cfg.output_path;
         lopts.verbose = cfg.verbose;
-        lopts.needed = {"libc.so.6", "libm.so.6"};
+        lopts.platform = platform;
         std::vector<std::string> inputs = {obj_path, xprt_lib};
         for (auto& lib : cfg.link_libs) {
-            if (lib.size() > 2 && lib.rfind("-l", 0) == 0) {
-                std::string soname = "lib" + lib.substr(2) + ".so";
-                if (soname != "libm.so" && soname != "libpthread.so" &&
-                    soname != "libc.so")
-                    lopts.needed.push_back(soname);
+            if (lib.rfind("--needed=", 0) == 0) {
+                lopts.needed.push_back(lib.substr(9));
+            } else if (lib.size() > 2 && lib.rfind("-l", 0) == 0) {
+                std::string name = lib.substr(2);
+                // Platform defaults already cover these.
+                if (name != "c" && name != "m" && name != "pthread" &&
+                    name != "thr" && name != "dl")
+                    lopts.extra_needed.push_back("lib" + name + ".so");
             } else if (lib.size() > 2 && lib.rfind("-L", 0) == 0) {
                 lopts.lib_dirs.insert(lopts.lib_dirs.begin(), lib.substr(2));
+                lopts.sysroot_lib_dirs.push_back(lib.substr(2));
+            } else if (lib.size() > 3 &&
+                       lib.substr(lib.size() - 3) == ".so") {
+                std::string base = lib.substr(lib.find_last_of('/') + 1);
+                lopts.extra_needed.push_back(base);
+                std::string dir = lib.substr(0, lib.find_last_of('/'));
+                if (!dir.empty() && dir != lib)
+                    lopts.lib_dirs.insert(lopts.lib_dirs.begin(), dir);
             } else if (lib.find(".a") != std::string::npos ||
                        lib.find(".o") != std::string::npos ||
                        lib.find(".xcu") != std::string::npos) {
@@ -504,7 +555,8 @@ static bool try_lysogen_backend(const xphage::ir::IRModule& ir_mod,
         res.output_path = cfg.output_path;
         return finish(true);
     }
-    // System linker driver path (non-Linux-glibc hosts/targets).
+    // System linker driver path (macOS/Windows/DragonFly and
+    // x86_64 BSD/Android hosts/targets).
     std::string driver = "cc";
     if (aarch64 && !host_is_aarch64) {
         const char* env_cc = std::getenv("XPHAGE_CROSS_CC");
@@ -525,7 +577,8 @@ static bool try_lysogen_backend(const xphage::ir::IRModule& ir_mod,
     }
     std::string cc = driver + " \"" + obj_path + "\" \"" + xprt_lib + "\" -o \"" +
                      cfg.output_path + "\" -lm -lpthread";
-    for (auto& lib : cfg.link_libs) cc += " " + lib;
+    for (auto& lib : cfg.link_libs)
+        if (lib.rfind("--needed=", 0) != 0) cc += " " + lib;
     if (cfg.verbose) std::cout << "[link] " << cc << "\n";
     if (std::system(cc.c_str()) != 0) {
         res.errors.push_back("lysogen: link failed. Object: " + obj_path);
@@ -1680,9 +1733,17 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
                     "engine builder API, but no engine module is in this "
                     "build (fusion_new not found) — add the Fusion engine "
                     "modules to the build, e.g. `xphage build app.xui "
-                    "src/fusion.xp src/font.xp src/core.xp src/widgets.xp "
-                    "src/text.xp src/layout.xp src/input.xp "
-                    "src/animation.xp src/render.xp`");
+                    "src/aeoncorex/fusion/fusion.xp "
+                    "src/aeoncorex/fusion/font/font.xp "
+                    "src/aeoncorex/fusion/core/core.xp "
+                    "src/aeoncorex/fusion/widgets/widgets.xp "
+                    "src/aeoncorex/fusion/text/text.xp "
+                    "src/aeoncorex/fusion/layout/layout.xp "
+                    "src/aeoncorex/fusion/input/input.xp "
+                    "src/aeoncorex/fusion/animation/animation.xp "
+                    "src/aeoncorex/fusion/render/render.xp`, or build "
+                    "with XPM (`xpm new myapp --template=fusion`, then "
+                    "`xpm run`), which resolves the engine for you");
                 return res;
             }
             if (!has_main) {
