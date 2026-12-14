@@ -25,23 +25,72 @@ of the release notes, not an afterthought.
 
 ### Added
 
-- Lysogen linker: **AArch64 Linux executables** are now linked
-  by XPhage's own linker — no cross toolchain. The architecture
-  is taken from the input objects (mixed-architecture inputs
-  are a hard error); AArch64 PLT/GOT, copy relocations, TLS
-  local-exec (`TPREL`) and initial-exec GOT slots, and
-  `JUMP26`/`LDST128` relocations are supported, and
-  outline-atomic helpers (`__aarch64_cas8_acq_rel` and
-  friends) are synthesized by the linker so no libgcc
-  archive is needed, so
-  `xphage build --backend=lysogen --target=aarch64-linux-gnu`
-  cross-links from an x86_64 host given a target-architecture
+- `.xui` professional vocabulary, XPhage-style (not a Compose
+  clone): `forge` components with props, `probe`/`diverge`
+  conditional rendering, `repeat` list rendering, `BeamBar`
+  (app bar), `NavOrbit` (tabs/bottom navigation), `Stream`
+  (lazy virtualised list), `Veil` (dialog), `Rise` (bottom
+  sheet), `Fan` (menu), `Tick` (checkbox), `Choice` (radio),
+  `PulseBar` (progress), `Tag` (chip), `Halo` (avatar),
+  `Beacon` (badge), `Probe` (search field), `Glyph` (vector
+  icon), and weave modifiers `.type(caption|body|subtitle|
+  title|headline|display, regular|medium|semibold|bold)`,
+  `.font_size()`, `.font_weight()`, `.letter_spacing()`,
+  `.theme(surface|primary|background|border|error|success)`,
+  `.shadow()`, `.elevation()`, `.alpha()`, `.rotate()`,
+  `.scale()`, `.translate()`, `.disabled()`, `.keyboard()`
+  and `.multiline()`. `Divider` now lowers to the real engine
+  divider. Golden-covered with a stub engine (`tests/golden/xui/pro.xui`).
+
+- Lysogen linker: **AArch64 executables for Linux glibc/musl,
+  Android, FreeBSD, NetBSD and OpenBSD** are now linked by
+  XPhage's own linker — no cross toolchain (x86_64 own-linking
+  covers Linux glibc/musl). The architecture is taken from the
+  input objects (mixed-architecture inputs are a hard error);
+  AArch64 PLT/GOT, copy relocations, TLS local-exec (`TPREL`)
+  and initial-exec GOT slots, and `JUMP26`/`LDST128`
+  relocations are supported, and outline-atomic helpers
+  (`__aarch64_cas8_acq_rel` and friends) are synthesized by
+  the linker so no libgcc archive is needed, so e.g.
+  `xphage build --backend=lysogen --target=aarch64-unknown-freebsd`
+  cross-links from an x86_64 host given a target-platform
   `libxprt.a` (`XPHAGE_CROSS_XPRT`) and the target sysroot lib
-  dir via `-L` for copy-relocation sizing. `xphage link` also
-  gains `--interp=PATH`. Undefined data symbols whose copy size
-  cannot be found, and GOT relocations to local symbols, are
-  hard errors naming the symbol. macOS/Windows/BSD/Android/
-  musl builds still use the system linker driver.
+  dir via `-L` for copy-relocation sizing. Each platform gets
+  its real loader, `DT_NEEDED` sonames, `EI_OSABI`, BSD
+  identity notes and synthesized `_start`
+  (`__libc_start_main` / `__libc_init` / `__libc_start1` /
+  NetBSD CRT / `_csu_finish`), with `.preinit_array` /
+  `.init_array` / `.fini_array` run exactly once (Linux
+  walkers, dynamic-linker arrays elsewhere). `xphage link`
+  gains `--platform=`, `--needed=SONAME` and `--interp=PATH`;
+  OpenBSD's versioned libc/libm sonames are taken from
+  `--needed` or discovered in the sysroot `-L` dir, never
+  invented. Undefined data symbols whose copy size cannot be
+  found, and GOT relocations to local symbols, are hard errors
+  naming the symbol. macOS/Windows/DragonFly and x86_64
+  BSD/Android builds still use the system linker driver.
+  Proof levels: Linux execution is harness/CI-verified; the
+  musl/Android/BSD AArch64 legs are structural checks in
+  `tests/native/run_aarch64.sh` until run on target systems.
+- Memory safety: **stored borrows are rejected (XP3007)** and
+  moving a local `ref`/`mut_ref` binding into `own` is now
+  XP3006 on every backend. `ref`/`mut_ref` are boundary/binding
+  qualifiers only: forge fields, enum payloads, globals,
+  generic arguments (`Vec<ref int>`, `Map<K, ref V>`), tuple
+  elements, spawn/cast types and nested parameter/return types
+  cannot store them — previously these leaked raw backend
+  errors or compiled inconsistently across backends. Stored
+  `own`, boundary `ref`/`mut_ref`, local ref bindings and
+  function types taking/returning `ref` remain allowed.
+  `--explain XP3007` documents the rule. This is still not a
+  full lifetime/aliasing proof, and is not claimed as one.
+- Benchmarks: **C++ twins** (`std::vector` /
+  `std::unordered_map` / `std::string`, `c++ -O2`) join C,
+  Rust and Kotlin for every program including `big_program`,
+  with identical checksums required and measured results in
+  `benchmarks/RESULTS.md`. Generated Map/Set containers cache
+  the hash seed per table and use the runtime's one-multiply
+  hash finalizer (see RESULTS.md for the measured effect).
 - Vulkan (`gfx` module): **custom SPIR-V shaders and offscreen
   rendering**. `gfx_vk_compute_spirv_file` runs a caller-supplied
   `.spv` compute shader over a compute buffer (documented
