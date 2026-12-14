@@ -1439,6 +1439,24 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
         return res;
     }
 
+    // Resolve `~link "math"` etc. from EVERY file in the build, not
+    // just a single-file entry: a library module listed alongside
+    // the entry may link the stdlib it uses itself. This path
+    // previously resolved no ~link at all, so a multi-file library
+    // could not rely on the stdlib and every build had to list
+    // modules by hand (Fusion UI workaround). Runs after the
+    // user-vs-user duplicate check above; a user declaration that
+    // collides with a stdlib one is then caught by semantic
+    // analysis, exactly as in compile_xp(). Modules load at most
+    // once per compile (see resolve_module), so several files
+    // linking the same module merge it a single time.
+    {
+        auto stdlib_decls = resolve_stdlib_links(merged, base_cfg.library_path, res.errors);
+        if (!res.errors.empty()) return res;
+        if (!stdlib_decls.empty())
+            merged.insert(merged.begin(), stdlib_decls.begin(), stdlib_decls.end());
+    }
+
     // ── Semantic Analysis ────────────────────────────────────────
     // Same standalone pass as compile()/compile_xp() — run here on
     // the fully merged (Logic+UI+Execution) program, after the
