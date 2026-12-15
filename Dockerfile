@@ -28,7 +28,12 @@ ENV DEBIAN_FRONTEND=noninteractive
 # /usr/include/llvm-18 + /usr/lib/llvm-18, i.e. LLVM_ROOT=/usr).
 # The -dev packages cover the Makefile's LLVM link line
 # (-lz -lffi and the zstd/xml2/tinfo runtime objects).
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN for i in 1 2 3; do \
+        apt-get -o Acquire::Retries=3 update && break; \
+        [ "$i" = 3 ] && exit 1; \
+        rm -rf /var/lib/apt/lists/*; sleep 20; \
+    done \
+    && apt-get install -y --no-install-recommends \
         build-essential \
         llvm-18-dev \
         zlib1g-dev \
@@ -121,7 +126,12 @@ ENV DEBIAN_FRONTEND=noninteractive
 # is static) plus libssl3t64: the crypt module and TLS load
 # OpenSSL at runtime, so without it they panic loudly naming
 # the missing library.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN for i in 1 2 3; do \
+        apt-get -o Acquire::Retries=3 update && break; \
+        [ "$i" = 3 ] && exit 1; \
+        rm -rf /var/lib/apt/lists/*; sleep 20; \
+    done \
+    && apt-get install -y --no-install-recommends \
         g++ \
         zlib1g \
         libzstd1 \
