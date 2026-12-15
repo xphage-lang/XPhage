@@ -1,0 +1,6 @@
+pulse pick(a: ref Vec<int>, b: ref Vec<int>) -> ref Vec<int> { return a }
+pulse wrap(v: ref Vec<int>) -> ref Vec<int> {
+    shadow local: Vec<int> = spawn Vec<int> {}
+    return pick(local, v)
+}
+pulse main() { shadow xs: Vec<int> = spawn Vec<int> {} shadow a = wrap(xs) beam a.len() }

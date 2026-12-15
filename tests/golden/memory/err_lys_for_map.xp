@@ -1,0 +1,1 @@
+pulse main() { shadow m: Map<str, int> = spawn Map<str, int> {} m.set("a", 1) for k in m { beam k } }

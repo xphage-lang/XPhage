@@ -1,0 +1,8 @@
+pulse take(v: own Vec<int>) -> int { return v.len() }
+pulse main() {
+    shadow vv: Vec<Vec<int>> = spawn Vec<Vec<int>> {}
+    shadow a: Vec<int> = spawn Vec<int> {}
+    a.push(1)
+    vv.push(a)
+    for x in vv { beam take(x) }
+}

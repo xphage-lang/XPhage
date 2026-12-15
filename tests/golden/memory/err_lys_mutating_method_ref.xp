@@ -1,0 +1,7 @@
+forge Counter { n: int = 0 }
+impl Counter {
+    pulse bump(self) { self.n = self.n + 1 }
+    pulse get(self) -> int { return self.n }
+}
+pulse use_ref(c: ref Counter) -> int { c.bump() return c.get() }
+pulse main() { shadow c: Counter = spawn Counter {} beam use_ref(c) }

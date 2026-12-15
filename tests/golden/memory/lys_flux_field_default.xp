@@ -1,0 +1,8 @@
+flux base: int = 40
+forge Holder { f: pulse() -> int = || -> int { return base + 2 } }
+pulse main() {
+    shadow h: Holder = spawn Holder {}
+    beam h.f()
+    base = 100
+    beam h.f()
+}

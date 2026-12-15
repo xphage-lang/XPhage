@@ -473,5 +473,5 @@ int main(int argc, char* argv[]) {
         std::cerr << "\033[1;31m[error]\033[0m no binary to run\n";
         return 1;
     }
-    return std::system(run_command(res.output_path).c_str());
+    return run_program(res.output_path);
 }

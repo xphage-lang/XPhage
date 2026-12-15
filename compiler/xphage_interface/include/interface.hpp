@@ -8,6 +8,10 @@
 #include <string>
 #include <vector>
 #include <cctype>
+#include <cstdlib>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 namespace xphage::interface {
 
@@ -105,6 +109,24 @@ inline std::string run_command(const std::string& path) {
 #else
     if (path.find('/') == std::string::npos) return "./" + path;
     return path;
+#endif
+}
+// Run a generated program and return ITS exit status, decoded.
+// std::system returns a wait-status on POSIX, not an exit code:
+// returning it raw from main() truncates to the low byte, so a
+// panic (exit 101) or a segfaulting program reported success (0).
+// Decode WEXITSTATUS for normal exits and use the shell convention
+// 128+signal for signal deaths. On Windows std::system already
+// returns the child's exit code directly.
+inline int run_program(const std::string& path) {
+    int status = std::system(run_command(path).c_str());
+#ifdef _WIN32
+    return status == -1 ? 1 : status;
+#else
+    if (status == -1) return 1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
 #endif
 }
 

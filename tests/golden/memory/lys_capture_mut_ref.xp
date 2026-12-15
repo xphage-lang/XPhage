@@ -1,0 +1,7 @@
+pulse f(v: mut_ref Vec<int>) -> int {
+    atom g = || -> int { v.push(9) return v.len() }
+    shadow a = g()
+    shadow b = g()
+    return a * 10 + b
+}
+pulse main() { shadow xs: Vec<int> = spawn Vec<int> {} xs.push(3) beam f(xs) beam xs.len() }

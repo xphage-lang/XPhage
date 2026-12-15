@@ -23,6 +23,78 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Added
+
+- Lysogen Memory Model, Phase 1 (Proof Foundation): alias,
+  provenance and escape analysis with per-pulse summaries
+  (return-borrow sources naming the exact parameter/`self`/
+  global/local, parameters mutated/stored/moved, method
+  self-mutation, and a recorded Echo thread-share class),
+  computed by fixpoint iteration with no new syntax and no
+  lifetime annotations. Summary-precise provenance removes
+  false positives (`pick(a, b)` returning `b` borrows only `b`;
+  a pulse returning a global borrows nothing from its
+  arguments) and method provenance now resolves the receiver
+  type instead of guessing from same-named methods. New
+  diagnostics: XP3008 (mutating/moving a container while
+  iterating it, including Map `keys()`/`values()`, and using a
+  borrow after its origin moved) and XP2078 (`for` over a
+  Map/Set/`str`/scalar, suggesting `keys()`/`values()`/
+  `to_vec()`/a range), both with `--explain` entries; XP3001
+  now carries a secondary "moved here" span.
+
+### Fixed
+
+- Closures capturing a `ref`/`mut_ref` parameter now snapshot
+  the value (the qualifier no longer leaks into the capture
+  encoding, which stored a reference to the caller's storage
+  on the transpiler), and moves inside a closure body no
+  longer poison the outer local with a false XP3001.
+- The qualifier lattice is enforced at every boundary:
+  `own`/`mut_ref` may downgrade to `ref`, but a `ref` passed
+  to a `mut_ref` parameter, returned as `mut_ref`, bound to a
+  `mut_ref` name, or assigned to a `mut_ref` target is XP3003
+  instead of a raw backend error or silent copy; calling a
+  mutating method (self-field assignment or a mutating builtin
+  on a self field, per the summary) on a `ref` receiver is
+  XP3003, and an index element (`vv[0]`) as `mut_ref` is
+  XP3003 because element reads are copies.
+- Move sinks are complete: an `own` binding moves its source
+  (XP3001 on reuse, XP3004 for a loop-external source), `own`
+  forge fields (spawn and assignment), `own` enum payloads and
+  `own` container elements reject borrowed storage with
+  XP3006, partial moves (`take(h.items)`, `take(vv[0])`) make
+  only that place XP3001 to reuse while other fields stay
+  usable and a fresh assignment reinitialises it, and a move
+  in a `while` condition is XP3004. Borrowed aliases are
+  detected through `ref` bindings of a parameter (XP3002) and
+  for a method receiver aliased by a `mut_ref`/`own` argument
+  (`c.add_other(c)`). `probe` payload and `for` element
+  bindings carry borrowed provenance (own sink is XP3006, not
+  XP3004), a returning branch no longer poisons the moved
+  state after a branch/probe, a generic `own T` instantiated
+  with a scalar copies instead of moving, `beam` accepts
+  `ref` scalars, and diagnostic de-duplication includes the
+  column so two same-message faults on one line both report.
+
+- Globals and `flux` state referenced from a closure are live
+  on every backend (not snapshot captures), including forge
+  field-default closures; `for` over a `flux` Vec works on the
+  transpiler, a non-mutating method on a `ref` receiver
+  compiles instead of leaking a raw backend error, and the
+  driver now returns the program's real exit status (panic is
+  101, signal death is 128+signal) instead of masking it as 0.
+
+### Known gaps
+
+- Lysogen Phase 1 is provenance analysis, not yet a
+  lifetime/aliasing proof, and is not claimed as one: capsules,
+  generational handles, tri-modular trust zones, compiler data
+  layout, proof-based check elimination and Echo/FFI contract
+  capsules are later phases. Echo thread-sharing is recorded
+  in pulse summaries but not yet checked, so sharing a value
+  across tasks is not yet a compile-time error.
+
 ## [0.2.3] - 2026-12-14
 
 ### Fixed

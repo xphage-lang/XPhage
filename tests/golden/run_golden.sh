@@ -747,8 +747,7 @@ check_eq "closures: sized numeric parameter/capture/return" "$(run "$DIR/closure
 check_eq "closures: top-level closure with implicit main" "$(run "$DIR/closures/closures_toplevel.xp")" "42"
 check_eq "closures: local closure shadows pulse; method wins over closure field" "$(run "$DIR/closures/closures_shadow_method.xp")" "40
 42"
-check_eq "for x in Vec snapshot: mutating original during iteration" "$(run "$DIR/closures/for_vec_snapshot.xp")" "3
-4"
+check_eq "mutating the iterated Vec directly is XP3008 (iterate a snapshot copy instead)" "$(err_code "$DIR/closures/for_vec_snapshot.xp")" "XP3008"
 check_eq "closures: empty closure call stdout stops" "$(run_stdout "$DIR/closures/closures_empty.xp")" "1"
 check_eq "closures: empty closure call panic message" "$(run_stderr "$DIR/closures/closures_empty.xp")" "panic: called an empty closure (it was never assigned a value)"
 check_eq "closures: wrong arity is XP2004" "$(err_code "$DIR/closures/err_arity.xp")" "XP2004"
@@ -1110,6 +1109,74 @@ check_eq "stored own + closure taking ref + copy into own are fine" "$(run "$DIR
 1
 1"
 check_eq "--explain XP3007 prints the stored-borrow explanation" "$("$XPHAGE" --explain XP3007 2>/dev/null | head -1)" "error[XP3007]: stored borrow: \`ref\`/\`mut_ref\` cannot be stored"
+
+section "Lysogen Phase 1: proof foundation (summaries, qualifier lattice, invalidation)"
+check_eq "Lysogen capture of ref parameter snapshots by value" "$(run "$DIR/memory/lys_capture_ref.xp")" "2"
+check_eq "Lysogen capture of mut_ref parameter snapshots, caller untouched" "$(run "$DIR/memory/lys_capture_mut_ref.xp")" "23
+1"
+check_eq "Lysogen move inside closure does not poison outer local" "$(run "$DIR/memory/lys_capture_move_snapshot.xp")" "1
+1
+1"
+check_eq "Lysogen qualifier downgrade own/mut_ref to ref is fine" "$(run "$DIR/memory/lys_qualifier_downgrade.xp")" "1
+1"
+check_eq "Lysogen summary pick(a,b) returning b + global return are not XP3005" "$(run "$DIR/memory/lys_summary_pick_global.xp")" "1
+1"
+check_eq "Lysogen summary recursion converges" "$(run "$DIR/memory/lys_summary_recursion.xp")" "1"
+check_eq "Lysogen method provenance resolves receiver type" "$(run "$DIR/memory/lys_method_provenance.xp")" "1"
+check_eq "Lysogen partial move leaves other fields usable" "$(run "$DIR/memory/lys_partial_other_field.xp")" "1
+2"
+check_eq "Lysogen partial move place reinitialised by assignment" "$(run "$DIR/memory/lys_partial_move_reassign.xp")" "1
+1
+0"
+check_eq "Lysogen iterating a snapshot while mutating the original is fine" "$(run "$DIR/memory/lys_iter_snapshot_ok.xp")" "3
+4
+2"
+check_eq "Lysogen return branch move does not poison join" "$(run "$DIR/memory/lys_terminator_join.xp")" "2
+2"
+check_eq "Lysogen generic own T with T=int copies, does not move" "$(run "$DIR/memory/lys_generic_own_scalar.xp")" "1
+41"
+check_eq "Lysogen beam of ref scalars" "$(run "$DIR/memory/lys_beam_ref_scalar.xp")" "7
+hi
+true"
+check_eq "Lysogen ref passed to mut_ref parameter is XP3003" "$(err_code "$DIR/memory/err_lys_ref_to_mut_ref_call.xp")" "XP3003"
+check_eq "Lysogen ref returned as mut_ref is XP3003" "$(err_code "$DIR/memory/err_lys_ref_to_mut_ref_return.xp")" "XP3003"
+check_eq "Lysogen mut_ref binding from ref is XP3003" "$(err_code "$DIR/memory/err_lys_ref_to_mut_ref_binding.xp")" "XP3003"
+check_eq "Lysogen mut_ref assignment from ref is XP3003" "$(err_code "$DIR/memory/err_lys_ref_to_mut_ref_assign.xp")" "XP3003"
+check_eq "Lysogen mutating method on ref receiver is XP3003" "$(err_code "$DIR/memory/err_lys_mutating_method_ref.xp")" "XP3003"
+check_eq "Lysogen self-field builtin mutation on ref receiver is XP3003" "$(err_code "$DIR/memory/err_lys_mutating_self_builtin_ref.xp")" "XP3003"
+check_eq "Lysogen summary pick(a,b) returning a from local is XP3005" "$(err_code "$DIR/memory/err_lys_summary_pick_local.xp")" "XP3005"
+check_eq "Lysogen method returning ref to self field of local is XP3005" "$(err_code "$DIR/memory/err_lys_method_provenance_local.xp")" "XP3005"
+check_eq "Lysogen own binding moves source, reuse is XP3001" "$(err_code "$DIR/memory/err_lys_own_binding_move.xp")" "XP3001"
+check_eq "Lysogen own binding of loop-external value in loop is XP3004" "$(err_code "$DIR/memory/err_lys_own_binding_loop.xp")" "XP3004"
+check_eq "Lysogen own field spawn from borrowed is XP3006" "$(err_code "$DIR/memory/err_lys_own_field_spawn.xp")" "XP3006"
+check_eq "Lysogen own field assignment from borrowed is XP3006" "$(err_code "$DIR/memory/err_lys_own_field_assign.xp")" "XP3006"
+check_eq "Lysogen own enum payload from borrowed is XP3006" "$(err_code "$DIR/memory/err_lys_own_enum_payload.xp")" "XP3006"
+check_eq "Lysogen partial field move reuse is XP3001" "$(err_code "$DIR/memory/err_lys_partial_field_reuse.xp")" "XP3001"
+check_eq "Lysogen partial index move reuse is XP3001" "$(err_code "$DIR/memory/err_lys_partial_index_reuse.xp")" "XP3001"
+check_eq "Lysogen move in while condition is XP3004" "$(err_code "$DIR/memory/err_lys_while_condition_move.xp")" "XP3004"
+check_eq "Lysogen generic own T with T=Vec moves, reuse is XP3001" "$(err_code "$DIR/memory/err_lys_generic_own_vec.xp")" "XP3001"
+check_eq "Lysogen borrowed alias via ref binding is XP3002" "$(err_code "$DIR/memory/err_lys_alias_ref_binding.xp")" "XP3002"
+check_eq "Lysogen borrowed alias of parameter via ref binding is XP3002" "$(err_code "$DIR/memory/err_lys_alias_param_binding.xp")" "XP3002"
+check_eq "Lysogen receiver alias c.add_other(c) is XP3002" "$(err_code "$DIR/memory/err_lys_alias_receiver.xp")" "XP3002"
+check_eq "Lysogen index element as mut_ref is XP3003" "$(err_code "$DIR/memory/err_lys_index_mut_ref.xp")" "XP3003"
+check_eq "Lysogen mutating container while iterating it is XP3008" "$(err_code "$DIR/memory/err_lys_iter_mutate.xp")" "XP3008"
+check_eq "Lysogen mutating Map while iterating keys() is XP3008" "$(err_code "$DIR/memory/err_lys_iter_map_keys_mutate.xp")" "XP3008"
+check_eq "Lysogen use of borrow after origin moved is XP3008" "$(err_code "$DIR/memory/err_lys_borrow_invalidated.xp")" "XP3008"
+check_eq "Lysogen for over Map is XP2078" "$(err_code "$DIR/memory/err_lys_for_map.xp")" "XP2078"
+check_eq "Lysogen for over Set is XP2078" "$(err_code "$DIR/memory/err_lys_for_set.xp")" "XP2078"
+check_eq "Lysogen for over str is XP2078" "$(err_code "$DIR/memory/err_lys_for_str.xp")" "XP2078"
+check_eq "Lysogen for over int is XP2078" "$(err_code "$DIR/memory/err_lys_for_int.xp")" "XP2078"
+check_eq "Lysogen probe payload into own is XP3006" "$(err_code "$DIR/memory/err_lys_probe_payload_own.xp")" "XP3006"
+check_eq "Lysogen for element into own is XP3006" "$(err_code "$DIR/memory/err_lys_for_element_own.xp")" "XP3006"
+check_eq "--explain XP3008 prints the invalidation explanation" "$("$XPHAGE" --explain XP3008 2>/dev/null | head -1)" "error[XP3008]: invalidated borrow or container iteration"
+check_eq "--explain XP2078 prints the for-iterable explanation" "$("$XPHAGE" --explain XP2078 2>/dev/null | head -1)" "error[XP2078]: for loop over a non-iterable value"
+check_eq "Lysogen flux global in closure is live, not snapshot" "$(run "$DIR/memory/lys_flux_live_closure.xp")" "2
+2
+3"
+check_eq "Lysogen for over flux Vec" "$(run "$DIR/memory/lys_flux_vec_for.xp")" "42"
+check_eq "Lysogen non-mutating method on ref receiver" "$(run "$DIR/memory/lys_ref_receiver_method.xp")" "42"
+check_eq "Lysogen flux in forge field-default closure is live" "$(run "$DIR/memory/lys_flux_field_default.xp")" "42
+102"
 
 
 section "Declarative .xui lowering + flux observer (compiler-native, stub engine)"

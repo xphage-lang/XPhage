@@ -1,0 +1,7 @@
+enum Wrap { Some(own Vec<int>), None }
+pulse f(v: ref Vec<int>) -> int {
+    shadow w: Wrap = Wrap.Some(v)
+    probe w { diverge Wrap.Some(x) -> { return x.len() } diverge Wrap.None -> { return 0 } }
+    return 0
+}
+pulse main() { shadow xs: Vec<int> = spawn Vec<int> {} beam f(xs) }

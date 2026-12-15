@@ -1,0 +1,10 @@
+pulse first(v: ref Vec<int>, n: int) -> ref Vec<int> {
+    if n <= 0 { return v }
+    return first(v, n - 1)
+}
+pulse wrap(v: ref Vec<int>) -> ref Vec<int> {
+    shadow local: Vec<int> = spawn Vec<int> {}
+    shadow other: Vec<int> = spawn Vec<int> {}
+    return first(v, 2)
+}
+pulse main() { shadow xs: Vec<int> = spawn Vec<int> {} xs.push(1) shadow a = wrap(xs) beam a.len() }

@@ -1166,6 +1166,22 @@ static void* _xp_task_box(std::function<long long()> f) {
             if (fwd.str().size() > 0) types_sec << fwd.str() << "\n";
         }
         {
+            // Flux globals are DEFINED after the Types section
+            // (their initializers may need forge types / pulse
+            // signatures), but a forge field default may name one
+            // — `f: pulse(int) -> int = |x| x + counter` resolves
+            // the live global inside the closure — so declare them
+            // here, after the forge forward declarations their
+            // Flux<T> type may name. The definition below therefore
+            // has external linkage (no `static`).
+            std::ostringstream flux_fwd;
+            for (auto& n : prog) {
+                if (!n || n->kind != NodeKind::FluxDecl) continue;
+                flux_fwd << emit_flux_extern_decl(*n);
+            }
+            if (flux_fwd.str().size() > 0) types_sec << flux_fwd.str() << "\n";
+        }
+        {
             // Extern (FFI) declarations BEFORE type definitions:
             // realm pulse bodies are emitted with the types and
             // may call externs (stdlib sqrt/log/... from a
@@ -1343,13 +1359,16 @@ static void* _xp_task_box(std::function<long long()> f) {
 
         // Deferred flux globals: types and pulse signatures now
         // exist, so aggregate/computed initializers compile. Pulse
-        // bodies (below) see the declarations.
+        // bodies (below) see the declarations. No `static`: the
+        // extern forward declaration in the Types section (which
+        // lets forge field defaults name the live global) fixes
+        // external linkage for the definition.
         {
             std::ostringstream flux_sec;
             for (auto& n : prog) {
                 if (!n || n->kind != NodeKind::FluxDecl) continue;
                 global_scope_ = true;
-                flux_sec << "static " << emit_flux_decl(*n) << "\n";
+                flux_sec << emit_flux_decl(*n) << "\n";
                 global_scope_ = false;
                 if (!n->extra.empty())
                     var_types_[n->value] = strip_ownership(n->extra);
@@ -1478,6 +1497,20 @@ private:
     bool is_flux_ref(const ASTNode& n) {
         if (n.kind == NodeKind::PathExpr) return flux_vars_.count(n.value) > 0;
         if (n.kind != NodeKind::Identifier) return false;
+        // A name bound by an enclosing local/parameter (empty
+        // rename) or by a closure environment slot is NOT the flux
+        // global, even when it shares the global's name — appending
+        // `.value` to a snapshot env slot (or a plain local) is a
+        // raw C++ error. The one exception is a local `flux`
+        // declaration, registered with an identity rename (see
+        // emit_stmt's FluxDecl case): that really is Flux<T>
+        // storage and does need `.value`.
+        for (size_t i = rename_scopes_.size(); i-- > 0;) {
+            auto it = rename_scopes_[i].find(n.value);
+            if (it != rename_scopes_[i].end())
+                return it->second == cpp_name(n.value) &&
+                       flux_vars_.count(n.value) > 0;
+        }
         std::string q;
         for (auto& r : realm_stack_) q += r + "::";
         if (!q.empty() && flux_vars_.count(q + n.value)) return true;
@@ -1506,6 +1539,46 @@ private:
     void rename_shadow(const std::string& name) {
         if (!rename_scopes_.empty() && !name.empty())
             rename_scopes_.back()[name] = "";
+    }
+    // True when `name` is bound by an enclosing local, parameter,
+    // or closure environment slot at this emission point.
+    bool is_locally_bound(const std::string& name) {
+        for (auto& scope : rename_scopes_)
+            if (scope.count(name)) return true;
+        return false;
+    }
+    // Declared type of the module-level global `name` visible here
+    // (realm-qualified first, then the bare alias), or "" when no
+    // such global exists. `found` distinguishes a global whose
+    // recorded type is empty from no global at all.
+    std::string global_type_of(const std::string& name, bool* found) {
+        std::string q;
+        for (auto& r : realm_stack_) q += r + "::";
+        if (!q.empty()) {
+            auto it = global_types_.find(q + name);
+            if (it != global_types_.end()) {
+                if (found) *found = true;
+                return it->second;
+            }
+        }
+        auto it = global_types_.find(name);
+        if (found) *found = it != global_types_.end();
+        return it != global_types_.end() ? it->second : std::string();
+    }
+    // Globals (flux or otherwise) are LIVE inside closures, not
+    // snapshot captures: they already have file/namespace-scope
+    // storage every copy of the closure can reach, matching the IR
+    // backends and the shared-global task semantics. Sema may still
+    // list a global in a lambda's captures; the LambdaExpr emitter
+    // drops those entries instead of building an env slot for them
+    // (an env slot also broke flux, whose `.value` dereference then
+    // landed on the snapshot). A local/parameter/outer capture of
+    // the same name is a real capture and is kept.
+    bool is_live_global(const std::string& name) {
+        if (is_locally_bound(name)) return false;
+        bool found = false;
+        global_type_of(name, &found);
+        return found;
     }
     // Resolves an arbitrary expression node's XPhage-level type
     // string, recursing through MemberExpr chains — the AST-backend
@@ -2242,6 +2315,20 @@ private:
         return s.str();
     }
 
+    // A member written with `pulse` and without a `self` parameter
+    // is an associated function (`Type::f()`), not a method: it has
+    // no receiver, so it must not get the `const` qualifier real
+    // methods carry (see emit_impl). Mirrors sema's is_assoc.
+    // (Associated functions are normally lifted to free functions
+    // before codegen; this keeps decl/def in agreement regardless.)
+    static bool impl_member_is_assoc(const ASTNode& method) {
+        if (method.kind != NodeKind::PulseDecl) return false;
+        for (auto& c : method.children)
+            if (c && c->kind == NodeKind::FieldDecl && c->value == "self")
+                return false;
+        return true;
+    }
+
     // ── forge → C++ struct ────────────────────────────────────
     std::string emit_forge(const ASTNode& n) {
         std::ostringstream s;
@@ -2277,7 +2364,16 @@ private:
                     s << t << " " << cpp_name(param->value);
                     first = false;
                 }
-                s << ");\n";
+                // `const` so a method is callable on a `ref`
+                // receiver (`ref Counter` lowers to
+                // `const Counter&`): without it a non-mutating
+                // method on a ref leaked a raw C++ const error.
+                // Mutating methods still mutate — see the self
+                // alias in emit_impl; sema rejects calling one
+                // through a ref (XP3003), so the const here is
+                // never what stops a mutation.
+                s << ")" << (impl_member_is_assoc(*method) ? "" : " const")
+                  << ";\n";
             }
         }
         // Structural equality and ordering, field by field in
@@ -2547,6 +2643,22 @@ private:
         std::string rname = cpp_name(n.value);
         s << "namespace " << rname << " {\n";
         realm_stack_.push_back(n.value);
+        // Forward-declare the realm's forges/enums and flux globals
+        // before any pass: a forge field default may name a realm
+        // flux (live-global closure capture), and the flux's
+        // Flux<T> may name a realm forge. Definitions stay in
+        // their passes below (flux without `static`, matching the
+        // extern declaration's linkage).
+        for (auto& child : n.children) {
+            if (!child || child->value.empty()) continue;
+            if (child->kind == NodeKind::ForgeDecl ||
+                child->kind == NodeKind::EnumDecl)
+                s << "struct " << cpp_name(child->value) << ";\n";
+        }
+        for (auto& child : n.children) {
+            if (!child || child->kind != NodeKind::FluxDecl) continue;
+            s << emit_flux_extern_decl(*child);
+        }
         // Declaration order inside a realm must not decide whether
         // the program compiles: an aggregate flux needs its forge
         // type, a flux initializer may call a realm pulse, and a
@@ -2601,7 +2713,7 @@ private:
                     break;
                 case NodeKind::FluxDecl:
                     global_scope_ = true;
-                    s << "static " << emit_flux_decl(*child) << "\n";
+                    s << emit_flux_decl(*child) << "\n";
                     global_scope_ = false;
                     break;
                 case NodeKind::ImplDecl:
@@ -2684,7 +2796,11 @@ private:
                 s << t << " " << cpp_name(param->value);
                 first = false;
             }
-            s << ") ";
+            // Must match the in-struct declaration in emit_forge:
+            // `const` for real methods (callable on a `ref`
+            // receiver), never for associated functions.
+            s << ")" << (impl_member_is_assoc(*method) ? "" : " const")
+              << " ";
             const ASTNode* body = nullptr;
             bool has_self = false;
             for (auto& child : method->children) {
@@ -2742,7 +2858,20 @@ private:
                 if (has_self) {
                     size_t brace = block_text.find('{');
                     if (brace != std::string::npos) {
-                        block_text.insert(brace + 1, "\n    auto& self = *this;");
+                        // Methods are `const` in C++ so they can be
+                        // called on a `ref` receiver (`const T&`),
+                        // but XPhage mutability is sema's call, not
+                        // C++ const's: a mutating method must still
+                        // mutate the real receiver (not a copy), and
+                        // calling one through a read-only `ref` is
+                        // already XP3003 before codegen. So the
+                        // `self` alias strips the C++ const back off;
+                        // every self-field store / mutating call in
+                        // the body goes through this alias (bare
+                        // field names are not in scope in a method).
+                        block_text.insert(brace + 1,
+                            "\n    auto& self = const_cast<" +
+                            cpp_type(n.extra) + "&>(*this);");
                     }
                 }
                 s << block_text;
@@ -2835,7 +2964,21 @@ private:
             case NodeKind::ShadowDecl:  return emit_var_decl(n, false);
             case NodeKind::TupleDestructure: return emit_tuple_destructure(n);
             case NodeKind::ConstDecl:   return emit_const_decl(n);
-            case NodeKind::FluxDecl:    return emit_flux_decl(n);
+            case NodeKind::FluxDecl: {
+                // A flux declared inside a block is a LOCAL Flux<T>,
+                // not the module global its name may share: register
+                // an identity rename so is_flux_ref still appends
+                // `.value`, while is_live_global treats it as a real
+                // (snapshot) closure capture. The initializer is
+                // emitted first, so it still reads any outer binding.
+                std::string decl = emit_flux_decl(n);
+                if (!rename_scopes_.empty() && !n.value.empty()) {
+                    rename_scopes_.back()[n.value] = cpp_name(n.value);
+                    if (!n.extra.empty())
+                        var_types_[n.value] = strip_ownership(n.extra);
+                }
+                return decl;
+            }
             case NodeKind::GlobalDecl:  return "// global " + n.value + " already declared";
             case NodeKind::IfStmt:      return emit_if(n);
             case NodeKind::WhileStmt:   return emit_while(n);
@@ -2985,6 +3128,17 @@ private:
         return decl + ";";
     }
 
+    // Forward declaration for a module/realm flux global, emitted
+    // before the Types section so forge field defaults (and the
+    // closures in them, which resolve globals live) can name it
+    // while its definition stays deferred. Empty when the flux
+    // has no declared type to declare.
+    std::string emit_flux_extern_decl(const ASTNode& n) {
+        if (n.extra.empty() || n.value.empty()) return "";
+        return "extern Flux<" + cpp_type(strip_ownership(n.extra)) + "> " +
+               cpp_name(n.value) + ";\n";
+    }
+
     // ── beam → std::cout ─────────────────────────────────────
     std::string emit_beam(const ASTNode& n) {
         if (n.children.empty()) return "std::cout << std::endl;";
@@ -3080,7 +3234,10 @@ private:
             // a closure element still shares its environment.
             std::string snap = "_xp_for_snap_" +
                 std::to_string(reinterpret_cast<uintptr_t>(&n));
-            head = "{ auto " + snap + " = " + emit_expr(iterable) +
+            // recv_expr, not emit_expr: a flux Vec's stored value
+            // is `<name>.value`; iterating the Flux<T> wrapper
+            // itself has no begin/end.
+            head = "{ auto " + snap + " = " + recv_expr(*iterable) +
                    "; for (auto " + loop_var + " : " + snap + ") ";
             auto args = coll_args(iter_type);
             if (iter_type.compare(0, 4, "Vec<") == 0 && args.size() == 1)
@@ -4072,8 +4229,21 @@ private:
                 std::vector<std::string> param_types;
                 std::string ret_type;
                 fntype::split_fn_type(ft->second, param_types, ret_type);
-                auto captures = fntype::parse_captures(
+                auto all_captures = fntype::parse_captures(
                     n.attrs.count("captures") ? n.attrs.at("captures") : "");
+                // Module-level globals are live, not captured (see
+                // is_live_global): drop them from the env so the
+                // body resolves the name to the global itself —
+                // with `.value` dereference for flux via
+                // recv_expr/is_flux_ref — instead of a snapshot
+                // slot. Their types are registered below so method
+                // dispatch inside the body still resolves.
+                std::vector<std::pair<std::string, std::string>> captures;
+                std::vector<std::pair<std::string, std::string>> live_globals;
+                for (auto& c : all_captures) {
+                    if (is_live_global(c.first)) live_globals.push_back(c);
+                    else captures.push_back(c);
+                }
                 // Capture values are read in the OUTER context, before
                 // the inner rename scope exists.
                 std::vector<std::string> capture_values;
@@ -4094,6 +4264,12 @@ private:
                     rename_scopes_.back()[captures[i].first] =
                         "std::get<" + std::to_string(i) + ">(*_xp_env)";
                     var_types_[captures[i].first] = strip_ownership(captures[i].second);
+                }
+                for (auto& g : live_globals) {
+                    bool found = false;
+                    std::string gt = global_type_of(g.first, &found);
+                    var_types_[g.first] = strip_ownership(
+                        found && !gt.empty() ? gt : g.second);
                 }
                 for (size_t i = 0; i < params.size(); i++) {
                     rename_shadow(params[i]->value);
@@ -4133,7 +4309,11 @@ private:
                 out << cpp_type(ft->second) << "([_xp_env = std::make_shared<std::tuple<";
                 for (size_t i = 0; i < captures.size(); i++) {
                     if (i) out << ", ";
-                    out << cpp_type(captures[i].second);
+                    // Snapshot semantics: the env owns a copy, so a
+                    // captured `ref`/`mut_ref`/`own` binding must not
+                    // become a C++ reference member aliasing (or
+                    // dangling into) the caller's storage.
+                    out << cpp_type(strip_ownership(captures[i].second));
                 }
                 out << ">>(";
                 for (size_t i = 0; i < capture_values.size(); i++) {
@@ -4803,6 +4983,11 @@ struct FunctionRegistry {
     std::unordered_map<std::string, std::vector<int>> ref_params;
     // name -> parameter type_names (xp_agg_* intrinsic T lookup).
     std::unordered_map<std::string, std::vector<std::string>> param_type_names;
+    // Names of impl methods, whose first parameter is the implicit
+    // `self` receiver pointer (`T*` — see ir_lower.cpp's ImplDecl
+    // lowering). Call emission needs this to tell a receiver
+    // argument apart from an ordinary first argument.
+    std::unordered_set<std::string> method_self;
 };
 
 // A register's inferred C++ type, discovered during the
@@ -5486,7 +5671,22 @@ private:
                 note_register(ins.dest);
                 if (ins.operands.empty()) return;
                 auto [ct, sn] = infer_operand_type(ins.operands[0]);
-                if (!ct.empty()) set_reg_type(ins.dest, ct + "*", sn);
+                if (!ct.empty()) {
+                    // A `ref T` / `mut_ref T` operand's C++ type is a
+                    // reference (`const T&` / `T&`), so its address is
+                    // `const T*` / `T*` — appending "*" to the
+                    // reference spelling declared the invalid
+                    // `const T&*` (non-mutating method on a `ref`
+                    // receiver). Convert the reference to a pointer
+                    // instead, keeping the const a `ref` carries.
+                    std::string pt = ct;
+                    if (pt.back() == '&') {
+                        pt.pop_back();
+                        while (!pt.empty() && pt.back() == ' ')
+                            pt.pop_back();
+                    }
+                    set_reg_type(ins.dest, pt + "*", sn);
+                }
                 return;
             }
             case IROpcode::Spawn: {
@@ -6158,7 +6358,29 @@ private:
                         if (i) args << ", ";
                         bool borrowed = rp_it != funcs_.ref_params.end() &&
                             i < rp_it->second.size() && rp_it->second[i] != 0;
-                        args << ref_arg(ins.operands[i], borrowed);
+                        std::string arg = ref_arg(ins.operands[i], borrowed);
+                        // A method call on a `ref` receiver addresses
+                        // it as `const T*` (AddrOf/GEPAddr keep the
+                        // const), but every impl method's implicit
+                        // self parameter is `T*` so a mutating method
+                        // can write through it. XPhage mutability is
+                        // sema's call, not C++ const's: calling a
+                        // mutating method through a read-only `ref`
+                        // is already XP3003 before codegen, so a
+                        // const receiver here only ever reaches a
+                        // non-mutating method — strip the C++ const
+                        // back off, exactly as the AST backend's
+                        // const method + const_cast self alias does.
+                        if (i == 0 && funcs_.method_self.count(callee)) {
+                            auto [act, asn] =
+                                infer_operand_type(ins.operands[i]);
+                            (void)asn;
+                            if (act.compare(0, 6, "const ") == 0 &&
+                                !act.empty() && act.back() == '*')
+                                arg = "const_cast<" + act.substr(6) +
+                                      ">(" + arg + ")";
+                        }
+                        args << arg;
                     }
                 }
                 std::string call_expr;
@@ -6781,6 +7003,12 @@ FunctionRegistry build_function_registry(const IRModule& mod) {
             for (auto& prm : fn.params) ptn.push_back(prm.type_name);
             reg.param_type_names[fn.name] = std::move(ptn);
         }
+        // Impl methods are named "Type::method" and carry the
+        // implicit receiver as a leading `self` pointer parameter.
+        if (fn.name.find("::") != std::string::npos &&
+            !fn.params.empty() && fn.params[0].name == "self" &&
+            fn.params[0].type == IRType::Ptr)
+            reg.method_self.insert(fn.name);
         if (fn.is_extern) {
             std::vector<bool> str_params;
             for (auto& p : fn.params) str_params.push_back(p.type == IRType::String);

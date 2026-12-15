@@ -1,0 +1,10 @@
+pulse main() {
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    xs.push(1)
+    shadow i = 0
+    while i < 2 {
+        shadow y: own Vec<int> = xs
+        beam y.len()
+        i = i + 1
+    }
+}

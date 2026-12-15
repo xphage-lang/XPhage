@@ -371,24 +371,59 @@ pulse mutate(data: mut_ref str)     { /* can write */ }
 
 `ref`/`mut_ref` work for `Vec` and `forge` parameters on all three
 main backends (forge parameters use copy-in/copy-out on LLVM).
-The checker also enforces the model (new in v0.1.1): passing a value
-to an `own` parameter **moves** it (using it afterwards is error
-XP3001), borrowing the same variable twice in one call with a
-`mut_ref`/`own` borrow is XP3002, and mutating through a
-read-only `ref` parameter is XP3003. Moving a loop-external
-value inside a loop is XP3004, returning a `ref`/`mut_ref` to a
-local, by-value parameter, temporary or forwarded borrow is
-XP3005, and moving a borrowed value — including a local
-`ref`/`mut_ref` binding — into an `own` parameter, binding or
-return is XP3006. Borrows cannot be stored (XP3007):
-`ref`/`mut_ref` may appear only at a parameter, return or
-local-binding boundary, never in a forge field, enum payload,
-global, generic argument (e.g. `Vec<ref int>`) or tuple
-element; stored `own` and function types that take or return
-`ref` are allowed. Scalars copy and never move.
-Container bindings have value semantics on every backend, and
-runtime boxes are freed deterministically. This is not yet a
-lifetime/aliasing proof — see `xphage --explain XP3001`.
+The checker enforces the model — this is Phase 1 (Proof
+Foundation) of the Lysogen Memory Model: alias, provenance and
+escape analysis with a per-pulse summary (where a returned borrow
+comes from, which parameters a pulse mutates, stores or moves,
+and whether a method mutates `self`), computed by the compiler
+with no new syntax and no lifetime annotations in ordinary code.
+Passing a value to an `own` parameter, binding it to an `own`
+name, or storing it in an `own` field/payload/element **moves**
+it (using it afterwards is error XP3001; moving one field or
+element is a partial move — that place is XP3001 to reuse, the
+rest stays usable, and assigning the place a fresh value makes
+it usable again). The qualifier lattice only downgrades:
+`own`/`mut_ref` may be passed as `ref`, but a `ref` cannot
+upgrade to `mut_ref` (XP3003, at a call argument, binding,
+assignment or return) or move into `own` (XP3006). Borrowing
+the same place twice in one call with a `mut_ref`/`own` borrow —
+including through a `ref` binding of the same value, or a method
+receiver aliased by an argument (`c.add_other(c)`) — is XP3002,
+and mutating through a read-only `ref`, including calling a
+method that assigns `self` fields on a `ref` receiver, is
+XP3003. An index element (`vv[0]`) cannot be a `mut_ref`:
+element reads are copies, so writes through it would be lost
+(XP3003). Moving a loop-external value inside a loop — in the
+body or in a `while` condition — is XP3004, returning a
+`ref`/`mut_ref` to a local, by-value parameter, temporary or
+forwarded borrow is XP3005 (summaries make this precise:
+`pick(a, b)` returning `b` borrows only `b`, and a pulse
+returning a global borrows nothing from its arguments), and
+moving a borrowed value — including a local `ref`/`mut_ref`
+binding, a `probe` payload or a `for` element — into an `own`
+parameter, binding, field, payload or return is XP3006.
+Borrows cannot be stored (XP3007): `ref`/`mut_ref` may appear
+only at a parameter, return or local-binding boundary, never in
+a forge field, enum payload, global, generic argument (e.g.
+`Vec<ref int>`) or tuple element; stored `own` and function
+types that take or return `ref` are allowed. Mutating or moving
+a container while iterating it — directly, or while iterating a
+Map's `keys()`/`values()` — and using a borrow after its origin
+moved are XP3008; iterate a snapshot copy instead. `for`
+iterates a Vec or a range only: iterating a Map, Set, `str` or
+scalar is XP2078, with `keys()`/`values()`/`to_vec()` as the
+snapshot spellings. Closures capture by snapshot, including
+captured `ref`/`mut_ref` parameters: the closure owns its copy,
+later changes to the original do not affect it, and moves
+inside a closure never move the outer local. Scalars copy and
+never move (including a generic `own T` instantiated with a
+scalar type). Container bindings have value semantics on every
+backend, and runtime boxes are freed deterministically. This is
+not yet a lifetime/aliasing proof: later Lysogen phases
+(capsules, generational handles, trust zones, layout and
+check elimination, Echo/FFI contracts) are not implemented,
+and Echo thread-sharing is recorded in summaries but not yet
+checked — see `xphage --explain XP3001`.
 
 ### Concurrency: tasks (OS threads)
 

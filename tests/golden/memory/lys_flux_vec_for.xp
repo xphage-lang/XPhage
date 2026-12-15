@@ -1,0 +1,8 @@
+flux items: Vec<int> = spawn Vec<int> {}
+pulse main() {
+    items.push(40)
+    items.push(2)
+    shadow total = 0
+    for x in items { total += x }
+    beam total
+}

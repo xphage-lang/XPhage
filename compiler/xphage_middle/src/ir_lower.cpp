@@ -15,6 +15,7 @@
 #include <unordered_set>
 #include <iostream>
 #include <functional>
+#include <tuple>
 
 namespace xphage::middle {
 
@@ -125,6 +126,12 @@ public:
     // (the golden suite only ever used defaults equal to the zero value).
     std::unordered_map<std::string, std::vector<std::string>> known_struct_field_order;
     std::unordered_map<std::string, const ASTNode*>           known_struct_defaults;
+    // Realm the forge declaring each field default lives in
+    // ("Type::field" -> "Geo" / "Geo::Inner" / ""). A default is
+    // written in the forge's scope, not the spawn site's, so bare
+    // names in it resolve against this realm (see the SpawnExpr
+    // default lowering).
+    std::unordered_map<std::string, std::string>              known_struct_default_realms;
 
     // Best-effort local variable type tracking: name -> declared/
     // inferred type name, populated as Alloca-backed declarations are
@@ -159,6 +166,17 @@ public:
     // a global receiver (`items.push(x)` where items is a flux
     // Vec) resolves through this; locals/params in var_types win.
     std::unordered_map<std::string, std::string> global_types;
+    // Qualified names of the declarations that really have
+    // module-level storage on every backend (sema's
+    // is_global_storage rule): every flux/const/global, plus a
+    // top-level atom/shadow of scalar/str type with a pure-literal
+    // (or absent) initializer. global_types above is NOT this set:
+    // its collecting walk also records locals, so it cannot decide
+    // whether a closure capture names a global. This set can: a
+    // capture that resolves here (and is not shadowed by a local,
+    // parameter or outer capture) is a LIVE global reference, not
+    // a snapshot capture — see lower_lambda.
+    std::unordered_set<std::string> module_globals;
     // Flux globals whose initializer is not a pure literal (an
     // aggregate spawn, a call, ...): lowered into a synthesized
     // __xp_init_globals() run at main entry, in declaration order,
@@ -207,14 +225,12 @@ public:
     }
     // Qualify against the enclosing function's realm (innermost
     // outward, so a method Geo::Bag::sum resolves Geo siblings).
+    // Inside a forge field default the forge's realm is the
+    // enclosing scope instead of the spawn site's function.
     std::string qualify_type_here(const std::string& t) const {
-        if (!cur_fn) return t;
-        std::string cur = cur_fn->name;
-        for (size_t cc = cur.rfind("::"); cc != std::string::npos;
-             cc = cur.rfind("::", cc - 1)) {
-            std::string q = qualify_type(t, cur.substr(0, cc));
+        for (auto& prefix : realm_prefixes_here()) {
+            std::string q = qualify_type(t, prefix);
             if (q != t) return q;
-            if (cc == 0) break;
         }
         return t;
     }
@@ -238,6 +254,25 @@ public:
     // second arm's extraction assignment then failed to compile (or,
     // for same-width types, would silently have read the wrong value).
     std::unordered_map<std::string, std::string> binding_aliases;
+    // Live-global references inside the lifted closure currently
+    // being lowered: bare source name -> qualified module global
+    // ("counter" -> "Geo::counter"). binding_aliases carries the
+    // same mapping so every reference lowers to %Geo::counter —
+    // the real global on XIL/Lysogen, never an env slot — and this
+    // map is what tells a nested closure's capture analysis (and
+    // declare_local's shadowing) that the alias is the global
+    // itself, not a local/capture snapshot. A local declaration of
+    // the same name erases the entry for its scope (declare_local
+    // / pop_scope), so shadowing still captures the local.
+    std::unordered_map<std::string, std::string> live_global_aliases;
+    // True while lowering a forge field default at a spawn site:
+    // the default was written in the forge's scope, so spawn-site
+    // locals/parameters must not resolve (or be captured) inside
+    // it; bare names resolve against isolated_realm (the forge's
+    // realm) and then module globals, exactly as the transpiler's
+    // struct-scope default initializer sees them.
+    bool name_isolation = false;
+    std::string isolated_realm;
     int probe_bind_counter = 0;
     // Innermost-last stack of (continue target, break target) labels for the loops
     // currently being lowered. `break` / `continue` are `goto`s to these. They used
@@ -268,7 +303,8 @@ public:
     // while the transpiler/LLVM kept them apart.
     struct ScopeFrame {
         struct Saved { std::string name; bool had_alias; std::string prev_alias;
-                       bool had_type; std::string prev_type; };
+                       bool had_type; std::string prev_type;
+                       bool had_live; std::string prev_live; };
         std::vector<Saved> saved;
     };
     std::vector<ScopeFrame> scope_frames;
@@ -297,9 +333,15 @@ public:
                 auto ti = var_types.find(name);
                 sv.had_type = ti != var_types.end();
                 if (sv.had_type) sv.prev_type = ti->second;
+                auto li = live_global_aliases.find(name);
+                sv.had_live = li != live_global_aliases.end();
+                if (sv.had_live) sv.prev_live = li->second;
                 frame.saved.push_back(std::move(sv));
             }
         }
+        // The new local shadows any live global of the same name
+        // for the rest of its scope.
+        live_global_aliases.erase(name);
         binding_aliases[name] = uniq;
         if (!type.empty()) var_types[name] = type;
         else var_types.erase(name);
@@ -315,7 +357,67 @@ public:
             else binding_aliases.erase(it->name);
             if (it->had_type) var_types[it->name] = it->prev_type;
             else var_types.erase(it->name);
+            if (it->had_live) live_global_aliases[it->name] = it->prev_live;
+            else live_global_aliases.erase(it->name);
         }
+    }
+
+    // Realm prefixes a bare name resolves against here, innermost
+    // first: the forge's realm inside a field default, otherwise
+    // every enclosing prefix of the current function's qualified
+    // name (Geo::Bag::sum -> Geo::Bag, Geo).
+    std::vector<std::string> realm_prefixes_here() const {
+        std::vector<std::string> out;
+        std::string cur = name_isolation
+            ? isolated_realm
+            : (cur_fn ? realm_prefix_of(cur_fn->name) : std::string());
+        while (!cur.empty()) {
+            out.push_back(cur);
+            cur = realm_prefix_of(cur);
+        }
+        return out;
+    }
+    // The qualified module global a bare `name` refers to here, or
+    // "" when it is not a module global. Resolution order mirrors
+    // lower_name_ref: an existing live-global alias (nested
+    // closure), then a `use Realm::name` import, then the
+    // enclosing realm's own global, then a top-level global.
+    std::string resolve_module_global(const std::string& name) const {
+        auto lit = live_global_aliases.find(name);
+        if (lit != live_global_aliases.end()) return lit->second;
+        if (name.find("::") != std::string::npos)
+            return module_globals.count(name) ? name : std::string();
+        auto uit = use_aliases.find(name);
+        if (uit != use_aliases.end() && module_globals.count(uit->second))
+            return uit->second;
+        for (auto& prefix : realm_prefixes_here()) {
+            std::string candidate = prefix + "::" + name;
+            if (module_globals.count(candidate)) return candidate;
+        }
+        return module_globals.count(name) ? name : std::string();
+    }
+    // True when `name` is bound by an enclosing local, parameter,
+    // probe/for binding or outer closure capture at this point —
+    // i.e. a closure capturing it must snapshot THAT binding, even
+    // when a module global shares the name. var_types is
+    // deliberately not consulted: it leaks across functions (the
+    // implicit main's locals stay in it while a pulse is lowered),
+    // while binding_aliases is cleared per function and parameters
+    // are the current function's own. A live-global alias is not
+    // a local binding; a probe binding that shadows one (alias
+    // differs from the live target) is.
+    bool is_locally_bound(const std::string& name) const {
+        if (name_isolation) return false;
+        auto ait = binding_aliases.find(name);
+        if (ait != binding_aliases.end()) {
+            auto lit = live_global_aliases.find(name);
+            return lit == live_global_aliases.end() ||
+                   ait->second != lit->second;
+        }
+        if (cur_fn)
+            for (auto& prm : cur_fn->params)
+                if (prm.name == name) return true;
+        return false;
     }
 
     explicit IRBuilder(const std::string& name) {
@@ -411,18 +513,23 @@ static std::string resolve_expr_type(const ASTNode& n, IRBuilder& b) {
         case NodeKind::Identifier: {
             auto pv = n.attrs.find("pulse_value");
             if (pv != n.attrs.end()) return pv->second;
+            // Inside a forge field default, spawn-site locals do
+            // not exist: a bare name is the forge-realm/module
+            // global, whatever var_types still holds.
+            if (b.name_isolation) {
+                std::string q = b.resolve_module_global(n.value);
+                if (!q.empty()) {
+                    auto git = b.global_types.find(q);
+                    if (git != b.global_types.end()) return git->second;
+                }
+            }
             auto vit = b.var_types.find(n.value);
             if (vit != b.var_types.end()) return vit->second;
             // A bare global inside a realm pulse is that realm's
             // member (Geo::items vs Physics::items may differ).
-            if (b.cur_fn) {
-                std::string cur = b.cur_fn->name;
-                for (size_t cc = cur.rfind("::"); cc != std::string::npos;
-                     cc = cur.rfind("::", cc - 1)) {
-                    auto git = b.global_types.find(cur.substr(0, cc + 2) + n.value);
-                    if (git != b.global_types.end()) return git->second;
-                    if (cc == 0) break;
-                }
+            for (auto& prefix : b.realm_prefixes_here()) {
+                auto git = b.global_types.find(prefix + "::" + n.value);
+                if (git != b.global_types.end()) return git->second;
             }
             auto git = b.global_types.find(n.value);
             return git != b.global_types.end() ? git->second : std::string();
@@ -539,14 +646,9 @@ static std::string resolve_expr_type(const ASTNode& n, IRBuilder& b) {
                 // Unqualified call inside a realm: that realm's
                 // own member's return type wins over a same-named
                 // member of another realm (bare key is last-wins).
-                if (b.cur_fn) {
-                    std::string cur = b.cur_fn->name;
-                    for (size_t cc = cur.rfind("::"); cc != std::string::npos;
-                         cc = cur.rfind("::", cc - 1)) {
-                        auto qit = b.fn_ret_types.find(cur.substr(0, cc + 2) + cn);
-                        if (qit != b.fn_ret_types.end()) return qit->second;
-                        if (cc == 0) break;
-                    }
+                for (auto& prefix : b.realm_prefixes_here()) {
+                    auto qit = b.fn_ret_types.find(prefix + "::" + cn);
+                    if (qit != b.fn_ret_types.end()) return qit->second;
                 }
                 auto it = b.fn_ret_types.find(cn);
                 if (it != b.fn_ret_types.end()) return it->second;
@@ -731,6 +833,21 @@ static void lower_block(const ASTNode& blk, IRBuilder& b);
 // (a local shadows an imported pulse of the same name), then a
 // `use Realm::name` alias, then the plain name (parameter, global).
 static std::string lower_name_ref(const std::string& name, IRBuilder& b) {
+    // Forge field default: spawn-site locals/parameters do not
+    // exist here; a bare name is the forge-realm/module global
+    // (or a `use` import), never the spawn site's binding.
+    if (b.name_isolation) {
+        std::string q = b.resolve_module_global(name);
+        if (!q.empty()) return "%" + q;
+        auto uit = b.use_aliases.find(name);
+        if (uit != b.use_aliases.end()) return "%" + uit->second;
+        for (auto& prefix : b.realm_prefixes_here()) {
+            std::string candidate = prefix + "::" + name;
+            if (b.known_globals.count(candidate))
+                return "%" + candidate;
+        }
+        return "%" + name;
+    }
     auto bit = b.binding_aliases.find(name);
     if (bit != b.binding_aliases.end()) return "%" + bit->second;
     auto uit = b.use_aliases.find(name);
@@ -738,16 +855,15 @@ static std::string lower_name_ref(const std::string& name, IRBuilder& b) {
     // Bare global reference inside a realm pulse/method resolves
     // to that realm's own const/flux/atom (Geo::LIMIT), not the
     // first same-named global in another realm. A parameter/local
-    // of the same name shadows it (var_types tracks those).
-    if (name.find("::") == std::string::npos && b.cur_fn &&
-        !b.var_types.count(name)) {
-        std::string cur = b.cur_fn->name;
-        for (size_t cc = cur.rfind("::"); cc != std::string::npos;
-             cc = cur.rfind("::", cc - 1)) {
-            std::string candidate = cur.substr(0, cc + 2) + name;
-            if (b.known_globals.count(candidate))
+    // of the same name shadows it (is_locally_bound tracks those;
+    // var_types alone leaks across functions).
+    if (name.find("::") == std::string::npos &&
+        !b.is_locally_bound(name)) {
+        for (auto& prefix : b.realm_prefixes_here()) {
+            std::string candidate = prefix + "::" + name;
+            if (b.known_globals.count(candidate) ||
+                b.module_globals.count(candidate))
                 return "%" + candidate;
-            if (cc == 0) break;
         }
     }
     return "%" + name;
@@ -759,13 +875,10 @@ static std::string lower_name_ref(const std::string& name, IRBuilder& b) {
 // qualified name, so probe/spawn extras must too, and two
 // realms may declare same-named enums.
 static std::string qualify_enum_name(const std::string& en, IRBuilder& b) {
-    if (en.find("::") != std::string::npos || !b.cur_fn) return en;
-    std::string cur = b.cur_fn->name;
-    for (size_t cc = cur.rfind("::"); cc != std::string::npos;
-         cc = cur.rfind("::", cc - 1)) {
-        std::string candidate = cur.substr(0, cc + 2) + en;
+    if (en.find("::") != std::string::npos) return en;
+    for (auto& prefix : b.realm_prefixes_here()) {
+        std::string candidate = prefix + "::" + en;
         if (b.known_enums.count(candidate)) return candidate;
-        if (cc == 0) break;
     }
     return en;
 }
@@ -1316,13 +1429,10 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             // bare name. Same-named members in other realms are
             // distinct pulses and must not be called by mistake.
             if (n.children[0]->kind == NodeKind::Identifier &&
-                fn.find("::") == std::string::npos && b.cur_fn) {
-                std::string cur = b.cur_fn->name;
-                for (size_t cc = cur.rfind("::"); cc != std::string::npos;
-                     cc = cur.rfind("::", cc - 1)) {
-                    std::string candidate = cur.substr(0, cc + 2) + fn;
+                fn.find("::") == std::string::npos) {
+                for (auto& prefix : b.realm_prefixes_here()) {
+                    std::string candidate = prefix + "::" + fn;
                     if (b.known_fns.count(candidate)) { fn = candidate; break; }
-                    if (cc == 0) break;
                 }
             }
             std::vector<std::string> args;
@@ -1669,7 +1779,42 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                     if (given.count(fname)) continue;
                     auto dit = b.known_struct_defaults.find(spawn_type + "::" + fname);
                     if (dit == b.known_struct_defaults.end()) continue;
+                    // The default was written in the forge's scope,
+                    // not the spawn site's: lower it isolated from
+                    // spawn-site locals/parameters/captures, with
+                    // bare names resolving against the forge's
+                    // realm. Without this, `shadow counter = 999`
+                    // at the spawn site leaked into a default
+                    // closure (snapshot-capturing the local) and
+                    // into plain default reads, while the
+                    // transpiler's struct-scope initializer reads
+                    // the live global.
+                    auto saved_aliases = b.binding_aliases;
+                    auto saved_var_types = b.var_types;
+                    auto saved_live = b.live_global_aliases;
+                    auto saved_frames = b.scope_frames;
+                    bool saved_isolation = b.name_isolation;
+                    std::string saved_realm = b.isolated_realm;
+                    bool saved_self_ptr = b.self_is_ptr;
+                    b.binding_aliases.clear();
+                    b.var_types.clear();
+                    b.live_global_aliases.clear();
+                    b.scope_frames.clear();
+                    b.name_isolation = true;
+                    auto rit = b.known_struct_default_realms.find(
+                        spawn_type + "::" + fname);
+                    b.isolated_realm = rit != b.known_struct_default_realms.end()
+                        ? rit->second
+                        : IRBuilder::realm_prefix_of(spawn_type);
+                    b.self_is_ptr = false;
                     std::string val = lower_expr(*dit->second, b);
+                    b.binding_aliases = std::move(saved_aliases);
+                    b.var_types = std::move(saved_var_types);
+                    b.live_global_aliases = std::move(saved_live);
+                    b.scope_frames = std::move(saved_frames);
+                    b.name_isolation = saved_isolation;
+                    b.isolated_realm = std::move(saved_realm);
+                    b.self_is_ptr = saved_self_ptr;
                     std::string field_reg = b.new_reg();
                     b.emit(IROpcode::GEP, field_reg, {r}, fname, n.span.line);
                     b.emit(IROpcode::Store, "", {val, field_reg}, fname, n.span.line);
@@ -2040,9 +2185,14 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                 auto saved_aliases = b.binding_aliases;
                 auto saved_loops = b.loop_stack;
                 auto saved_frames = b.scope_frames;
+                auto saved_live = b.live_global_aliases;
+                bool saved_isolation = b.name_isolation;
+                std::string saved_realm = b.isolated_realm;
                 bool saved_self_ptr = b.self_is_ptr;
                 b.var_types.clear();
                 b.binding_aliases.clear();
+                b.live_global_aliases.clear();
+                b.name_isolation = false;
                 b.loop_stack.clear();
                 b.scope_frames.clear();
                 b.self_is_ptr = false;
@@ -2053,6 +2203,9 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                 b.cur_blk = saved_blk;
                 b.var_types = std::move(saved_var_types);
                 b.binding_aliases = std::move(saved_aliases);
+                b.live_global_aliases = std::move(saved_live);
+                b.name_isolation = saved_isolation;
+                b.isolated_realm = std::move(saved_realm);
                 b.loop_stack = std::move(saved_loops);
                 b.scope_frames = std::move(saved_frames);
                 b.self_is_ptr = saved_self_ptr;
@@ -2265,12 +2418,24 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
 // shadow persists across calls through any copy, while the original
 // local is untouched. See include/xphage/fn_type.hpp for the type
 // syntax and ir.hpp for the MakeClosure/CallClosure encoding.
+//
+// Module-level globals (flux or otherwise) are the exception:
+// they are LIVE inside closures, not snapshot captures. They
+// already have module storage every copy of the closure can
+// reach, so sema listing one in a lambda's captures must not
+// build an env slot for it — the body resolves the name to the
+// global itself (matching the transpiler). A local, parameter or
+// outer capture of the same name is a real capture and snapshots
+// as usual.
 
 struct BuilderState {
     IRFunction* cur_fn;
     IRBlock* cur_blk;
     std::unordered_map<std::string, std::string> var_types;
     std::unordered_map<std::string, std::string> binding_aliases;
+    std::unordered_map<std::string, std::string> live_global_aliases;
+    bool name_isolation;
+    std::string isolated_realm;
     std::vector<std::pair<std::string, std::string>> loop_stack;
     std::vector<IRBuilder::ScopeFrame> scope_frames;
     bool self_is_ptr;
@@ -2278,6 +2443,7 @@ struct BuilderState {
 
 static BuilderState save_state(IRBuilder& b) {
     return {b.cur_fn, b.cur_blk, b.var_types, b.binding_aliases,
+            b.live_global_aliases, b.name_isolation, b.isolated_realm,
             b.loop_stack, b.scope_frames, b.self_is_ptr};
 }
 static void restore_state(IRBuilder& b, BuilderState&& st) {
@@ -2285,6 +2451,9 @@ static void restore_state(IRBuilder& b, BuilderState&& st) {
     b.cur_blk = st.cur_blk;
     b.var_types = std::move(st.var_types);
     b.binding_aliases = std::move(st.binding_aliases);
+    b.live_global_aliases = std::move(st.live_global_aliases);
+    b.name_isolation = st.name_isolation;
+    b.isolated_realm = std::move(st.isolated_realm);
     b.loop_stack = std::move(st.loop_stack);
     b.scope_frames = std::move(st.scope_frames);
     b.self_is_ptr = st.self_is_ptr;
@@ -2311,9 +2480,9 @@ static std::string lower_lambda(const ASTNode& n, IRBuilder& b) {
     std::string ret_type;
     if (!fntype::split_fn_type(fn_type, param_types, ret_type))
         throw std::runtime_error("malformed closure type '" + fn_type + "'");
-    auto captures = fntype::parse_captures(
+    auto all_captures = fntype::parse_captures(
         n.attrs.count("captures") ? n.attrs.at("captures") : "");
-    for (auto& c : captures) c.second = fntype::strip_qualifiers(c.second);
+    for (auto& c : all_captures) c.second = fntype::strip_qualifiers(c.second);
 
     // Parameter names from the FieldDecl children (body is last).
     std::vector<std::string> param_names;
@@ -2324,6 +2493,27 @@ static std::string lower_lambda(const ASTNode& n, IRBuilder& b) {
         throw std::runtime_error(
             "closure parameter count does not match its type '" +
             fn_type + "'");
+
+    // Partition sema's capture list: a name that resolves to a
+    // module-level global here — and is not shadowed by a local,
+    // parameter or outer capture, and is not the closure's own
+    // parameter — is live, not captured. It gets no env slot and
+    // no MakeClosure operand; the body aliases it straight to the
+    // qualified global (below). Everything else snapshots.
+    std::vector<std::pair<std::string, std::string>> captures;
+    // (bare name, qualified global, declared type)
+    std::vector<std::tuple<std::string, std::string, std::string>> live_globals;
+    for (auto& c : all_captures) {
+        std::string qualified;
+        if (c.first != "self" && !b.is_locally_bound(c.first) &&
+            std::find(param_names.begin(), param_names.end(), c.first) ==
+                param_names.end())
+            qualified = b.resolve_module_global(c.first);
+        if (!qualified.empty())
+            live_globals.push_back({c.first, qualified, c.second});
+        else
+            captures.push_back(c);
+    }
 
     // Capture values are read in the OUTER context, before the
     // lifted function's scope exists. Capturing `self` inside a
@@ -2344,6 +2534,7 @@ static std::string lower_lambda(const ASTNode& n, IRBuilder& b) {
     std::string env_name = "_xp_env";
     auto name_taken = [&](const std::string& nm) {
         for (auto& c : captures) if (c.first == nm) return true;
+        for (auto& g : live_globals) if (std::get<0>(g) == nm) return true;
         for (auto& pn : param_names) if (pn == nm) return true;
         return false;
     };
@@ -2374,12 +2565,29 @@ static std::string lower_lambda(const ASTNode& n, IRBuilder& b) {
     BuilderState saved = save_state(b);
     b.var_types.clear();
     b.binding_aliases.clear();
+    b.live_global_aliases.clear();
+    b.name_isolation = false;
     b.loop_stack.clear();
     b.scope_frames.clear();
     b.self_is_ptr = false;
     for (auto& c : captures) {
         b.binding_aliases[c.first] = c.first;  // env slot, by name
         b.var_types[c.first] = c.second;
+    }
+    for (auto& g : live_globals) {
+        // Live global: every reference lowers to the qualified
+        // global itself (%Geo::counter), so reads, writes and
+        // method calls act on module storage. The declared type
+        // is registered so method dispatch still resolves; the
+        // global's own recorded type wins when it has one (the
+        // capture type is the same declaration's, realm-qualified
+        // here where the capture spelling may be bare).
+        b.binding_aliases[std::get<0>(g)] = std::get<1>(g);
+        b.live_global_aliases[std::get<0>(g)] = std::get<1>(g);
+        auto git = b.global_types.find(std::get<1>(g));
+        b.var_types[std::get<0>(g)] =
+            git != b.global_types.end() && !git->second.empty()
+                ? git->second : std::get<2>(g);
     }
     for (size_t i = 0; i < param_names.size(); i++)
         b.var_types[param_names[i]] =
@@ -2600,6 +2808,101 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
     };
     for (auto& top : ast) collect_enums(top);
 
+    // Pre-pass: the module-level globals (see
+    // IRBuilder::module_globals). Only declarations at module or
+    // realm scope count — a local atom/shadow/flux inside a pulse
+    // is not global storage, however the global_types walk above
+    // records it — so this walk descends into realms (and a
+    // top-level unsafe block, which lower_top re-dispatches) and
+    // nowhere else. The atom/shadow rule mirrors sema's
+    // is_global_storage: scalar/str type, pure-literal or absent
+    // initializer; flux/const/global always have real storage.
+    {
+        std::function<bool(const ASTNodePtr&)> pure_literal =
+            [&](const ASTNodePtr& e) -> bool {
+            if (!e) return true;
+            switch (e->kind) {
+                case NodeKind::IntLit: case NodeKind::FloatLit:
+                case NodeKind::BoolLit: case NodeKind::StringLit:
+                case NodeKind::CharLit: case NodeKind::NullLit:
+                    return true;
+                case NodeKind::UnaryOp:
+                    return !e->children.empty() && pure_literal(e->children[0]);
+                case NodeKind::BinaryOp:
+                    return e->children.size() == 2 &&
+                           pure_literal(e->children[0]) &&
+                           pure_literal(e->children[1]);
+                default:
+                    return false;
+            }
+        };
+        std::function<void(const ASTNodePtr&, const std::string&)>
+            collect_module_globals;
+        collect_module_globals = [&](const ASTNodePtr& node,
+                                     const std::string& prefix) {
+            if (!node || node->value.empty()) {
+                if (node && node->kind == NodeKind::UnsafeBlock &&
+                    !node->children.empty() && node->children[0])
+                    for (auto& inner : node->children[0]->children)
+                        collect_module_globals(inner, prefix);
+                return;
+            }
+            switch (node->kind) {
+                case NodeKind::RealmDecl: {
+                    std::string inner = prefix.empty()
+                        ? node->value : prefix + "::" + node->value;
+                    for (auto& c : node->children)
+                        collect_module_globals(c, inner);
+                    break;
+                }
+                case NodeKind::UnsafeBlock:
+                    if (!node->children.empty() && node->children[0])
+                        for (auto& inner : node->children[0]->children)
+                            collect_module_globals(inner, prefix);
+                    break;
+                case NodeKind::FluxDecl:
+                case NodeKind::ConstDecl:
+                case NodeKind::GlobalDecl:
+                    builder.module_globals.insert(
+                        prefix.empty() ? node->value
+                                       : prefix + "::" + node->value);
+                    break;
+                case NodeKind::AtomDecl:
+                case NodeKind::ShadowDecl: {
+                    std::string bt = fntype::strip_qualifiers(node->extra);
+                    if (bt.empty() && !node->children.empty() &&
+                        node->children[0]) {
+                        // Un-annotated: sema infers the literal's type.
+                        switch (node->children[0]->kind) {
+                            case NodeKind::StringLit:
+                            case NodeKind::FStringLit: bt = "str"; break;
+                            case NodeKind::IntLit:   bt = "int"; break;
+                            case NodeKind::FloatLit: bt = "float"; break;
+                            case NodeKind::BoolLit:  bt = "bool"; break;
+                            case NodeKind::CharLit:  bt = "char"; break;
+                            default: break;
+                        }
+                    }
+                    bool scalar = bt == "int" || bt == "float" ||
+                        bt == "bool" || bt == "str" || bt == "char" ||
+                        bt == "i8" || bt == "i16" || bt == "i32" ||
+                        bt == "isize" || bt == "u8" || bt == "u16" ||
+                        bt == "u32" || bt == "u64" || bt == "usize" ||
+                        bt == "f32";
+                    if (scalar && (node->children.empty() ||
+                                   pure_literal(node->children[0])))
+                        builder.module_globals.insert(
+                            prefix.empty() ? node->value
+                                           : prefix + "::" + node->value);
+                    break;
+                }
+                default:
+                    break;
+            }
+        };
+        for (auto& top : ast) collect_module_globals(top, "");
+    }
+
     // Pre-pass: record every `impl Type { ... }` / `impl Nexus for
     // Type { ... }` block's method names into known_methods, keyed
     // "Type::method" — see IRBuilder::known_methods for why. Also
@@ -2667,8 +2970,15 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                                 field->extra,
                                 IRBuilder::realm_prefix_of(nm));
                     builder.known_struct_field_order[nm].push_back(field->value);
-                    if (!field->children.empty() && field->children[0])
+                    if (!field->children.empty() && field->children[0]) {
                         builder.known_struct_defaults[nm + "::" + field->value] = field->children[0].get();
+                        std::string realm;
+                        for (size_t ri = 0; ri < struct_realm_path.size(); ri++) {
+                            if (ri) realm += "::";
+                            realm += struct_realm_path[ri];
+                        }
+                        builder.known_struct_default_realms[nm + "::" + field->value] = realm;
+                    }
                 }
             }
         }
@@ -3056,8 +3366,12 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                 auto saved_aliases = builder.binding_aliases;
                 auto saved_loops = builder.loop_stack;
                 auto saved_frames = builder.scope_frames;
+                auto saved_live = builder.live_global_aliases;
+                bool saved_isolation = builder.name_isolation;
                 bool saved_self_ptr = builder.self_is_ptr;
                 builder.binding_aliases.clear();
+                builder.live_global_aliases.clear();
+                builder.name_isolation = false;
                 builder.loop_stack.clear();
                 builder.scope_frames.clear();
                 builder.self_is_ptr = false;
@@ -3084,6 +3398,8 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     builder.emit(IROpcode::Ret, "", {"void"});
                 builder.var_types = std::move(saved_var_types);
                 builder.binding_aliases = std::move(saved_aliases);
+                builder.live_global_aliases = std::move(saved_live);
+                builder.name_isolation = saved_isolation;
                 builder.loop_stack = std::move(saved_loops);
                 builder.scope_frames = std::move(saved_frames);
                 builder.self_is_ptr = saved_self_ptr;
@@ -3178,8 +3494,12 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     auto saved_aliases = builder.binding_aliases;
                     auto saved_loops = builder.loop_stack;
                     auto saved_frames = builder.scope_frames;
+                    auto saved_live = builder.live_global_aliases;
+                    bool saved_isolation = builder.name_isolation;
                     bool saved_self_ptr = builder.self_is_ptr;
                     builder.binding_aliases.clear();
+                    builder.live_global_aliases.clear();
+                    builder.name_isolation = false;
                     builder.loop_stack.clear();
                     builder.scope_frames.clear();
                     builder.self_is_ptr = true;
@@ -3195,6 +3515,8 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     if (mret == IRType::Void) builder.emit(IROpcode::Ret, "", {"void"});
                     builder.var_types = std::move(saved_var_types);
                     builder.binding_aliases = std::move(saved_aliases);
+                    builder.live_global_aliases = std::move(saved_live);
+                    builder.name_isolation = saved_isolation;
                     builder.loop_stack = std::move(saved_loops);
                     builder.scope_frames = std::move(saved_frames);
                     builder.self_is_ptr = saved_self_ptr;
@@ -3255,6 +3577,12 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
         builder.pending_global_inits.clear();
         builder.begin_function("__xp_init_globals", IRType::Void, {}, false);
         auto saved_var_types = builder.var_types;
+        auto saved_aliases = builder.binding_aliases;
+        auto saved_live = builder.live_global_aliases;
+        bool saved_isolation = builder.name_isolation;
+        builder.binding_aliases.clear();
+        builder.live_global_aliases.clear();
+        builder.name_isolation = false;
         for (auto& p : pending) {
             // Bare references in the initializer resolve against
             // the global's own realm, as they would in source.
@@ -3269,6 +3597,9 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
         }
         builder.emit(IROpcode::Ret, "", {"void"});
         builder.var_types = std::move(saved_var_types);
+        builder.binding_aliases = std::move(saved_aliases);
+        builder.live_global_aliases = std::move(saved_live);
+        builder.name_isolation = saved_isolation;
         builder.cur_fn = nullptr;
         builder.cur_blk = nullptr;
         // Call it at main entry; create the implicit main if the

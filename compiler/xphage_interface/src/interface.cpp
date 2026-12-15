@@ -914,7 +914,7 @@ int run_file(const std::string& path) {
     std::cout << "[iOS] Generated: " << res.output_path << "\n";
     return 0;
 #else
-    return std::system(run_command(res.output_path).c_str());
+    return run_program(res.output_path);
 #endif
 }
 

@@ -1,0 +1,20 @@
+flux stored: Vec<int> = spawn Vec<int> {}
+pulse pick(a: ref Vec<int>, b: ref Vec<int>) -> ref Vec<int> { return b }
+pulse global_ref(v: ref Vec<int>) -> ref Vec<int> { return stored }
+pulse wrap(v: ref Vec<int>) -> ref Vec<int> {
+    shadow local: Vec<int> = spawn Vec<int> {}
+    return pick(local, v)
+}
+pulse wrap2(v: ref Vec<int>) -> ref Vec<int> {
+    shadow local: Vec<int> = spawn Vec<int> {}
+    return global_ref(local)
+}
+pulse main() {
+    stored.push(5)
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    xs.push(1)
+    shadow a = wrap(xs)
+    shadow b = wrap2(xs)
+    beam a.len()
+    beam b.len()
+}

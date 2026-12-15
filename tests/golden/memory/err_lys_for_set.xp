@@ -1,0 +1,1 @@
+pulse main() { shadow s: Set<str> = spawn Set<str> {} s.add("a") for x in s { beam x } }

@@ -109,17 +109,39 @@ pulse main() {
   language and standard-library surface, unsupported constructs
   are a hard error naming the construct — never a silent
   fallback).
-- Ownership: `own` moves (use-after-move is XP3001), a double
-  mutable borrow in one call is XP3002, mutating through a
-  read-only `ref` is XP3003, moving a loop-external value in a
-  loop is XP3004, returning a borrow of a local/temporary is
-  XP3005, moving a borrowed value (including a local
-  `ref`/`mut_ref` binding) into `own` is XP3006, and storing a
-  borrow is XP3007: `ref`/`mut_ref` are boundary/binding
-  qualifiers only, so forge fields, enum payloads, globals,
-  generic arguments and tuple elements cannot hold them
-  (`own` storage and function types taking/returning `ref`
-  remain allowed). Scalars copy and never move.
+- Ownership (Lysogen Memory Model, Phase 1 — Proof Foundation:
+  alias/provenance/escape analysis and per-pulse summaries,
+  no new syntax, no lifetime annotations): `own` moves at a
+  parameter, binding, field, enum payload or element sink
+  (use-after-move is XP3001, including partial field/element
+  moves; other fields stay usable and a fresh assignment
+  reinitialises the place). The qualifier lattice only
+  downgrades (`own`/`mut_ref` to `ref`); `ref` to `mut_ref` is
+  XP3003 (call argument, binding, assignment, return, mutating
+  method on a `ref` receiver, index element as `mut_ref`) and
+  `ref`/`mut_ref` to `own` is XP3006. A double mutable borrow
+  in one call is XP3002 (including through a borrow binding and
+  a receiver aliased by an argument), moving a loop-external
+  value in a loop or `while` condition is XP3004, returning a
+  borrow of a local/temporary is XP3005 (summary-precise:
+  return sources name the exact parameter/self/global/local),
+  moving a borrowed value (including a local `ref`/`mut_ref`
+  binding, `probe` payload or `for` element) into `own` is
+  XP3006, and storing a borrow is XP3007: `ref`/`mut_ref` are
+  boundary/binding qualifiers only, so forge fields, enum
+  payloads, globals, generic arguments and tuple elements
+  cannot hold them (`own` storage and function types
+  taking/returning `ref` remain allowed). Mutating/moving a
+  container while iterating it (including Map
+  `keys()`/`values()`) and using a borrow after its origin
+  moved are XP3008; `for` over a Map/Set/`str`/scalar is
+  XP2078 (use `keys()`/`values()`/`to_vec()`/a range).
+  Closures capture by snapshot, including `ref`/`mut_ref`
+  parameters. Scalars copy and never move. This is not yet a
+  lifetime/aliasing proof; later Lysogen phases (capsules,
+  handles, trust zones, layout, check elimination, Echo/FFI
+  contracts) are not implemented, and Echo thread-sharing is
+  recorded in summaries but not yet checked.
 - Diagnostics: `error[XPxxxx]` with span/carets/help;
   `xphage --explain XPxxxx` prints the long-form explanation,
   `xphage --explain` lists the codes.

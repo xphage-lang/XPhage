@@ -1,0 +1,3 @@
+forge Holder { items: own Vec<int> = spawn Vec<int> {} }
+pulse f(v: ref Vec<int>) -> int { shadow h: Holder = spawn Holder { items: v } return h.items.len() }
+pulse main() { shadow xs: Vec<int> = spawn Vec<int> {} beam f(xs) }

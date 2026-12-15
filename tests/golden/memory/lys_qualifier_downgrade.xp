@@ -1,0 +1,4 @@
+pulse read(v: ref Vec<int>) -> int { return v.len() }
+pulse f(v: mut_ref Vec<int>) -> int { return read(v) }
+pulse take(v: own Vec<int>) -> int { return read(v) }
+pulse main() { shadow xs: Vec<int> = spawn Vec<int> {} xs.push(1) beam f(xs) beam take(xs) }

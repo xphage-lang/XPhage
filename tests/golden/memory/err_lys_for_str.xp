@@ -1,0 +1,1 @@
+pulse main() { shadow s: str = "hi" for c in s { beam c } }

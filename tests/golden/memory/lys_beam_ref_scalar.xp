@@ -1,0 +1,2 @@
+pulse show(v: ref int, s: ref str, b: ref bool) { beam v beam s beam b }
+pulse main() { shadow n = 7 shadow t: str = "hi" shadow f = true show(n, t, f) }

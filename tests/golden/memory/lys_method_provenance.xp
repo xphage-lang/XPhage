@@ -1,0 +1,10 @@
+flux stored: Vec<int> = spawn Vec<int> {}
+forge A { items: Vec<int> = spawn Vec<int> {} }
+forge B { items: Vec<int> = spawn Vec<int> {} }
+impl A { pulse view(self) -> ref Vec<int> { return self.items } }
+impl B { pulse view(self) -> ref Vec<int> { return stored } }
+pulse wrap() -> ref Vec<int> {
+    shadow b: B = spawn B {}
+    return b.view()
+}
+pulse main() { stored.push(1) shadow r = wrap() beam r.len() }

@@ -1,0 +1,1 @@
+pulse main() { for i in 3 { beam i } }

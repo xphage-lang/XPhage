@@ -1,0 +1,11 @@
+forge Counter { n: int }
+impl Counter {
+    pulse double_get(self) -> int { return self.n * 2 }
+    pulse bump(self) { self.n += 1 }
+}
+pulse read(c: ref Counter) -> int { return c.double_get() }
+pulse main() {
+    shadow c: Counter = spawn Counter { n: 20 }
+    c.bump()
+    beam read(c)
+}

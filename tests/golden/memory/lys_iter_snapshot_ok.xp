@@ -1,0 +1,15 @@
+pulse main() {
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    xs.push(1)
+    xs.push(2)
+    shadow snapshot = xs
+    shadow total = 0
+    for x in snapshot { xs.push(x) total = total + x }
+    beam total
+    beam xs.len()
+    shadow m: Map<str, int> = spawn Map<str, int> {}
+    m.set("a", 1)
+    atom ks = m.keys()
+    for k in ks { m.set(k, 2) }
+    beam m.get("a")
+}

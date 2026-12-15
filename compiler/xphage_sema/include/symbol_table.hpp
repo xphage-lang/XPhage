@@ -16,6 +16,7 @@
 #include <vector>
 #include <memory>
 #include <optional>
+#include <map>
 
 namespace xphage::sema {
 
@@ -81,6 +82,19 @@ struct Symbol {
     // not track moves across branches/loops precisely.
     bool         moved = false;
     Span         moved_at;
+    // Lysogen Phase 1 partial moves: places under this root that
+    // were moved individually (`take(h.items)`, `take(vv[0])`),
+    // keyed by place path ("h.items", "vv[0]") with the move span.
+    // Other fields/elements of the root stay usable; using the
+    // whole root, or a moved place (or a sub-place of one), is
+    // XP3001. A plain assignment to the place clears its entry.
+    std::map<std::string, Span> moved_places;
+    // Place path this borrow binding aliases ("xs", "h.items"),
+    // when provable. Moving that place (or an ancestor of it)
+    // invalidates the borrow: a later use is XP3008.
+    std::string  origin_place;
+    bool         borrow_invalidated = false;
+    Span         invalidated_at;
     int          decl_loop_depth = 0; // loop nesting at declaration (XP3004)
     bool         is_parameter = false; // pulse/closure parameter or self:
                                        // a ref/mut_ref parameter's storage

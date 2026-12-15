@@ -1,0 +1,11 @@
+pulse both(a: mut_ref Vec<int>, b: ref Vec<int>) -> int { a.push(1) return b.len() }
+pulse f(v: ref Vec<int>) -> int {
+    shadow r: ref Vec<int> = v
+    shadow w: Vec<int> = spawn Vec<int> {}
+    return both(w, r)
+}
+pulse g(v: mut_ref Vec<int>) -> int {
+    shadow r: ref Vec<int> = v
+    return both(v, r)
+}
+pulse main() { shadow xs: Vec<int> = spawn Vec<int> {} beam g(xs) }

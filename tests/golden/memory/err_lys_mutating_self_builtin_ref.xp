@@ -1,0 +1,4 @@
+forge Bag { items: Vec<int> = spawn Vec<int> {} }
+impl Bag { pulse add(self, x: int) { self.items.push(x) } pulse size(self) -> int { return self.items.len() } }
+pulse use_ref(b: ref Bag) -> int { b.add(1) return b.size() }
+pulse main() { shadow b: Bag = spawn Bag {} beam use_ref(b) }

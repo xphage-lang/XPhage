@@ -320,6 +320,16 @@ const Explanation kExplanations[] = {
      "A str/Vec/Map/Set/enum/closure field, or a container or\n"
      "tuple parameter/return, has no such layout. Pass a handle,\n"
      "an index, or an encoded str across instead."},
+    {"XP2078", "for loop over a non-iterable value",
+     "`for` iterates a Vec or a range (`0..n`) only. A Map, Set,\n"
+     "str or scalar has no iteration order the backends agree on,\n"
+     "so iterating one directly is rejected here instead of\n"
+     "failing (or silently doing nothing) in a backend:\n\n"
+     "    for k in m { ... }        // XP2078: m is a Map\n"
+     "    for k in m.keys() { ... } // snapshot of the keys\n"
+     "    for v in m.values() { ... }\n"
+     "    for x in s.to_vec() { ... }  // Set snapshot\n"
+     "    for i in 0..text.len() { ... text.char_at(i) ... }"},
     {"XP2100", "declarative .xui lowering error",
      "A declarative .xui screen (fusion Name { ... }) is lowered\n"
      "by the compiler to Fusion builder-API calls. XP2100 covers\n"
@@ -338,15 +348,22 @@ const Explanation kExplanations[] = {
      "    beam scores.len()      // XP3001: scores was moved\n\n"
      "Use `ref Vec<int>` if the callee only reads it, bind a copy\n"
      "before the call, or assign a fresh value first. Scalars\n"
-     "(int, float, bool, char) copy and never move."},
+     "(int, float, bool, char) copy and never move. Binding a\n"
+     "value to an `own` name moves it the same way, and moving\n"
+     "one field/element (`take(h.items)`, `take(vv[0])`) is a\n"
+     "partial move: that place is XP3001 to reuse, the remaining\n"
+     "fields stay usable, and assigning the place a fresh value\n"
+     "makes it usable again."},
     {"XP3002", "double mutable borrow in one call",
      "The same place is borrowed twice in one call and at least\n"
      "one borrow is `mut_ref`/`own`, so the borrows alias: a\n"
      "write through one is visible through the other mid-call.\n"
      "A place is a variable or a field/index path rooted at one\n"
      "(`h.c`, `v[0]`, `v[i]`), and overlapping paths (`h` and\n"
-     "`h.c`) alias too, as does a binding holding a forwarded\n"
-     "ref to the same value. Split the call into two steps, or\n"
+     "`h.c`) alias too, as does a borrow binding of the same\n"
+     "value (`shadow r: ref Vec<int> = xs`), and a method\n"
+     "receiver aliased by a `mut_ref`/`own` argument\n"
+     "(`c.add_other(c)`). Split the call into two steps, or\n"
      "bind a copy for one side. Two `ref` borrows (shared reads)\n"
      "are fine."},
     {"XP3004", "move of a loop-external value inside a loop",
@@ -356,10 +373,17 @@ const Explanation kExplanations[] = {
      "    while i < 2 { beam consume(scores) }  // XP3004\n\n"
      "Use `ref T` if the callee only reads it, bind a fresh copy\n"
      "inside the loop body, or move the declaration into the loop."},
-    {"XP3003", "mutation through a read-only ref parameter",
-     "`ref T` is a read-only borrow: assigning through it, or\n"
-     "calling a mutating method on it, would change the caller's\n"
-     "value behind a signature that promises not to. Declare the\n"
+    {"XP3003", "mutation through a read-only ref",
+     "`ref T` is a read-only borrow: assigning through it,\n"
+     "calling a mutating method on it (a builtin like `push`, or\n"
+     "a user method that assigns `self` fields), or upgrading it\n"
+     "to `mut_ref T` — as a call argument, a binding, an\n"
+     "assignment or a return value — would change the caller's\n"
+     "value behind a signature that promises not to. The\n"
+     "qualifier lattice only downgrades: `own`/`mut_ref` may be\n"
+     "passed as `ref`, never the reverse. An index element\n"
+     "(`vv[0]`) cannot be a `mut_ref` either: an element read is\n"
+     "a copy, so writes through it would be lost. Declare the\n"
      "parameter `mut_ref T` if mutation is intended, or bind a\n"
      "local copy with `shadow`."},
     {"XP3005", "returning a ref to a local value",
@@ -419,6 +443,22 @@ const Explanation kExplanations[] = {
      "`shadow r: ref Vec<int> = xs`. A closure type may still\n"
      "take and return borrows (`pulse(ref Vec<int>) -> int`)\n"
      "wherever the closure itself is stored."},
+    {"XP3008", "invalidated borrow or container iteration",
+     "Two shapes invalidate a borrow the compiler is tracking:\n\n"
+     "    for x in xs { xs.push(9) }   // mutating while iterating\n"
+     "    for k in m.keys() { m.set(k, 0) }\n"
+     "    shadow r: ref Vec<int> = xs\n"
+     "    beam take(xs)                // xs moves into `own`\n"
+     "    beam r.len()                 // r's origin is gone\n\n"
+     "Changing a container during iteration (push/pop/set/\n"
+     "remove/clear, a mutating method, a `mut_ref` argument, an\n"
+     "assignment or a move naming the iterated place) makes the\n"
+     "iteration observe a container that no longer matches what\n"
+     "it started over. Collect the changes and apply them after\n"
+     "the loop, iterate a snapshot copy, or build a new\n"
+     "container. Iterating `m.keys()`/`m.values()` counts as\n"
+     "iterating `m`. For a borrow whose origin moved, bind a\n"
+     "copy before the move or re-borrow afterwards."},
 };
 
 } // namespace

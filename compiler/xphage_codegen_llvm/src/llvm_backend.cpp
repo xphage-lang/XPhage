@@ -1581,11 +1581,60 @@ public:
     // mutating a captured shadow persists across calls and copies
     // while the original local is untouched. Environments are heap
     // allocated and not individually freed (like boxes/containers).
+    // Module-level globals (flux or otherwise) are the exception:
+    // they are LIVE inside closures, not snapshot captures — the
+    // body aliases the name straight to the GlobalVariable, so
+    // reads/writes act on module storage (matching the
+    // transpiler). A local, parameter or outer capture of the
+    // same name is a real capture and snapshots as usual.
     Value* make_closure_value(Function* fn, Value* env) {
         Value* out = Constant::getNullValue(closure_ty());
         out = B.CreateInsertValue(out, fn, {0});
         out = B.CreateInsertValue(out, env, {1});
         return out;
+    }
+    // The module-global slot a capture name refers to live, or
+    // nullptr when the name is a real snapshot capture. The
+    // innermost binding decides: a local/parameter/outer-capture
+    // slot (alloca or env GEP) shadows a same-named global, while
+    // a GlobalVariable binding is a live-global alias an outer
+    // closure body installed (nested closures stay live). With no
+    // inner binding, the name must resolve to a scope-0 global —
+    // realm-qualified through resolve_var_name, or through a
+    // `use Realm::name` import. `qualified` receives the scope-0
+    // key the slot is registered under.
+    Value* live_global_slot(const std::string& name,
+                            std::string* qualified) {
+        if (name == "self" || scopes.empty()) return nullptr;
+        for (int i = (int)scopes.size() - 1; i >= 1; i--) {
+            auto it = scopes[i].vars.find(name);
+            if (it == scopes[i].vars.end()) continue;
+            if (!isa<GlobalVariable>(it->second)) return nullptr;
+            // Recover the scope-0 key for type/source lookup.
+            for (auto& [qname, slot] : scopes[0].vars)
+                if (slot == it->second) {
+                    if (qualified) *qualified = qname;
+                    break;
+                }
+            return it->second;
+        }
+        std::string resolved = resolve_var_name(name);
+        auto it = scopes[0].vars.find(resolved);
+        if (it != scopes[0].vars.end() &&
+            isa<GlobalVariable>(it->second)) {
+            if (qualified) *qualified = resolved;
+            return it->second;
+        }
+        auto uit = use_aliases.find(name);
+        if (uit != use_aliases.end()) {
+            auto git = scopes[0].vars.find(uit->second);
+            if (git != scopes[0].vars.end() &&
+                isa<GlobalVariable>(git->second)) {
+                if (qualified) *qualified = uit->second;
+                return git->second;
+            }
+        }
+        return nullptr;
     }
     // Load a captured variable's snapshot value in the OUTER context.
     Value* gen_capture_value(const std::string& name, const std::string& ty) {
@@ -1637,10 +1686,10 @@ public:
         std::string fn_type = ft_it->second;
         std::vector<std::string> params; std::string ret;
         xphage::fntype::split_fn_type(fn_type, params, ret);
-        std::vector<std::pair<std::string, std::string>> caps;
+        std::vector<std::pair<std::string, std::string>> all_caps;
         auto cap_it = n.attrs.find("captures");
         if (cap_it != n.attrs.end())
-            caps = xphage::fntype::parse_captures(cap_it->second);
+            all_caps = xphage::fntype::parse_captures(cap_it->second);
         // Parameter declarations are FieldDecl children; last child body.
         std::vector<const ASTNode*> pdecls;
         for (auto& c : n.children)
@@ -1651,6 +1700,41 @@ public:
         if (n.children.empty() || !n.children.back())
             throw std::runtime_error("lambda without a body in the LLVM backend");
         const ASTNode& body = *n.children.back();
+        // Partition sema's capture list: a name resolving to a
+        // module-level global (and not shadowed by a local,
+        // parameter or outer capture, and not the closure's own
+        // parameter) is live, not captured — no env slot, no
+        // snapshot clone; the body aliases it to the global
+        // itself (below). Everything else snapshots.
+        std::vector<std::pair<std::string, std::string>> caps;
+        struct LiveGlobal {
+            std::string name; std::string qualified; std::string ty;
+            Value* slot; Type* llvm_ty; std::string src;
+        };
+        std::vector<LiveGlobal> live_globals;
+        for (auto& [cname, cty] : all_caps) {
+            bool own_param = false;
+            for (auto& pd : pdecls) if (pd->value == cname) own_param = true;
+            std::string qualified;
+            Value* slot = own_param ? nullptr
+                                    : live_global_slot(cname, &qualified);
+            if (!slot) {
+                caps.push_back({cname, cty});
+                continue;
+            }
+            LiveGlobal lg;
+            lg.name = cname;
+            lg.qualified = qualified;
+            lg.ty = cty;
+            lg.slot = slot;
+            auto tit = scopes[0].var_types.find(qualified);
+            lg.llvm_ty = tit != scopes[0].var_types.end()
+                ? tit->second
+                : xp_type(xphage::fntype::strip_qualifiers(cty));
+            auto sit = scopes[0].var_src.find(qualified);
+            lg.src = sit != scopes[0].var_src.end() ? sit->second : cty;
+            live_globals.push_back(std::move(lg));
+        }
         // Snapshot captures in the outer context first.
         std::vector<Value*> cap_vals;
         std::vector<Type*> cap_tys;
@@ -1731,6 +1815,15 @@ public:
             Value* gep = B.CreateStructGEP(env_ty, env_arg, (unsigned)i);
             def_var(caps[i].first, gep, cap_tys[i]);
             if (needs_src(bt)) def_var_src(caps[i].first, bt);
+        }
+        // Live globals alias the GlobalVariable itself, so every
+        // read/write/method call in the body acts on module
+        // storage. Not registered as owned: the frame does not
+        // own the global's value. Parameters are defined after,
+        // so a parameter of the same name shadows the alias.
+        for (auto& lg : live_globals) {
+            def_var(lg.name, lg.slot, lg.llvm_ty);
+            if (needs_src(lg.src)) def_var_src(lg.name, lg.src);
         }
         for (size_t i = 0; i < pdecls.size(); i++)
             define_param(pdecls[i]->value, params[i], fn->getArg((unsigned)i + 1));
@@ -1876,7 +1969,9 @@ public:
                     args.push_back(tmp);
                 }
             } else {
-                args.push_back(coerce_value(first_arg, sig[1]));
+                args.push_back(coerce_value(
+                    maybe_clone_own_arg(first_arg_node, params[0], first_arg),
+                    sig[1]));
             }
             ai = 1;
         }
@@ -1884,7 +1979,9 @@ public:
             if (Type* sty = byref_forge_struct(params[ai])) {
                 args.push_back(gen_byref_arg(*an, sty));
             } else {
-                args.push_back(coerce_value(gen_expr(*an), sig[ai + 1]));
+                args.push_back(coerce_value(
+                    maybe_clone_own_arg(an, params[ai], gen_expr(*an)),
+                    sig[ai + 1]));
             }
             ai++;
         }
@@ -3028,7 +3125,10 @@ public:
                                     margs.push_back(gen_byref_arg(*n.children[i], sty));
                                     continue;
                                 }
-                                Value* a = gen_expr(*n.children[i]);
+                                Value* a = maybe_clone_own_arg(
+                                    n.children[i].get(),
+                                    param_src_of(mf, margs.size()),
+                                    gen_expr(*n.children[i]));
                                 if (margs.size() < mf->arg_size())
                                     a = coerce_value(a, mf->getFunctionType()->getParamType((unsigned)margs.size()));
                                 margs.push_back(a);
@@ -3175,7 +3275,9 @@ public:
                         args.push_back(gen_byref_arg(*n.children[i], sty));
                         continue;
                     }
-                    Value* arg = gen_expr(*n.children[i]);
+                    Value* arg = maybe_clone_own_arg(
+                        n.children[i].get(), param_src_of(fn, i - 1),
+                        gen_expr(*n.children[i]));
                     {
                         auto shc = extern_shapes.find(fn->getName().str());
                         if (shc != extern_shapes.end() &&
@@ -3280,7 +3382,10 @@ public:
                 if (Type* sty = byref_struct_at(fn, 0))
                     arg = gen_byref_arg(*n.children[0], sty);
                 else if (fn->arg_size() > 0)
-                    arg = coerce_value(arg, fn->getFunctionType()->getParamType(0));
+                    arg = coerce_value(
+                        maybe_clone_own_arg(n.children[0].get(),
+                                            param_src_of(fn, 0), arg),
+                        fn->getFunctionType()->getParamType(0));
                 Value* r = B.CreateCall(fn, {arg});
                 transfer_own_args(fn, {n.children[0].get()}, 0);
                 return fn->getReturnType()->isVoidTy() ? (Value*)B.getInt64(0) : r;
@@ -3533,7 +3638,29 @@ public:
                             if (given.count(fields[i])) continue;
                             auto fd = dit->second.find(fields[i]);
                             if (fd == dit->second.end()) continue;
-                            Value* val = coerce_value(gen_expr(*fd->second), st->getElementType(i));
+                            // The default was written in the forge's
+                            // scope, not the spawn site's: generate
+                            // it with only globals visible and the
+                            // forge's realm as the resolution
+                            // context. Without this, a spawn-site
+                            // local shadowing a global leaked into
+                            // the default (a default closure
+                            // snapshot-captured the local, plain
+                            // reads read it), while the transpiler's
+                            // struct-scope initializer reads the
+                            // live global.
+                            auto saved_scopes = scopes;
+                            auto saved_self = self_forge_;
+                            std::string saved_fn_name = cur_fn_name_;
+                            scopes = {saved_scopes.empty() ? Scope()
+                                                           : saved_scopes[0]};
+                            self_forge_.clear();
+                            cur_fn_name_ = spawn_name;
+                            Value* raw = gen_expr(*fd->second);
+                            scopes = saved_scopes;
+                            self_forge_ = saved_self;
+                            cur_fn_name_ = saved_fn_name;
+                            Value* val = coerce_value(raw, st->getElementType(i));
                             {
                                 auto tit = forge_field_types.find(spawn_name);
                                 if (tit != forge_field_types.end() && i < tit->second.size() &&
@@ -4788,6 +4915,54 @@ public:
             B.CreateStore(Constant::getNullValue(o.ty), o.slot);
         }
     }
+    // Declared source type of fn's parameter `idx` ("" if unknown).
+    std::string param_src_of(Function* fn, size_t idx) {
+        if (!fn) return "";
+        auto it = fn_param_src_.find(fn->getName().str());
+        if (it == fn_param_src_.end() || idx >= it->second.size()) return "";
+        return it->second[idx];
+    }
+    // True when an `own` argument is a place rooted at a slot this
+    // frame owns (a local/parameter binding, or a field chain rooted
+    // at one): sema's move tracking guarantees the place is not read
+    // again before reinitialisation, so the value can truly move —
+    // the callee destroys it and transfer_own_arg nulls the place.
+    bool own_arg_is_frame_move(const ASTNode* arg_node) {
+        const ASTNode* root = arg_node;
+        while (root && root->kind == NodeKind::MemberExpr &&
+               !root->children.empty() && root->children[0])
+            root = root->children[0].get();
+        if (!root || (root->kind != NodeKind::Identifier &&
+                      root->kind != NodeKind::PathExpr))
+            return false;
+        Value* slot = lookup(root->value);
+        return slot && is_owned_slot(slot);
+    }
+    // An `own` argument that is NOT a frame-owned place must be
+    // cloned before the call, matching the other backends' copy
+    // semantics for `own` parameters. The reachable cases are a
+    // closure capture (`take(xs)` / `take(h.items)` inside a lambda:
+    // the env snapshot persists across calls and its destructor
+    // destroys it, so handing the callee the snapshot's own handle
+    // double-frees and poisons later calls), a live global, and a
+    // field of a fresh temporary (`take(make().items)`: statement-end
+    // temp destruction destroys the temporary). Borrowed roots
+    // (`ref`/`mut_ref`/`self`) are rejected by sema (XP3006) before
+    // codegen, so cloning them here is unreachable but harmless.
+    // Fresh values and frame-owned places move as-is.
+    Value* maybe_clone_own_arg(const ASTNode* arg_node,
+                               const std::string& param_src, Value* v) {
+        if (!arg_node || !v) return v;
+        if (param_src.compare(0, 4, "own ") != 0) return v;
+        if (arg_node->kind != NodeKind::Identifier &&
+            arg_node->kind != NodeKind::MemberExpr)
+            return v;
+        if (is_fresh_value_expr(*arg_node)) return v;
+        if (own_arg_is_frame_move(arg_node)) return v;
+        std::string bt = base_type_name(param_src);
+        if (!type_needs_destroy(bt)) return v;
+        return deep_clone_value(coerce_value(v, xp_type(bt)), bt);
+    }
     // An `own` argument transfers ownership to the callee: null the
     // caller's slot after the call so this frame does not also
     // destroy the value the callee now owns.
@@ -4796,12 +4971,34 @@ public:
         // callee now; the caller's statement must not destroy it.
         if (param_src.compare(0, 4, "own ") == 0)
             mark_temp_transferred_node(arg_node);
-        if (!arg_node || arg_node->kind != NodeKind::Identifier) return;
+        if (!arg_node) return;
         if (param_src.compare(0, 4, "own ") != 0) return;
-        Value* slot = lookup(arg_node->value);
-        if (!slot || !is_owned_slot(slot)) return;
-        for (auto& o : cur_owned_)
-            if (o.slot == slot) B.CreateStore(Constant::getNullValue(o.ty), o.slot);
+        if (arg_node->kind == NodeKind::Identifier) {
+            Value* slot = lookup(arg_node->value);
+            if (!slot || !is_owned_slot(slot)) return;
+            for (auto& o : cur_owned_)
+                if (o.slot == slot) B.CreateStore(Constant::getNullValue(o.ty), o.slot);
+            return;
+        }
+        // Partial move: `take(h.items)` hands the field's handle to
+        // the callee, which destroys it, but the parent forge is
+        // still owned here and its destroy walks every field — so
+        // the moved-from field must be nulled in place (destroy is
+        // null-guarded), exactly as a whole-variable move nulls its
+        // slot above. Without this the field buffer is freed twice
+        // (once by the callee's own parameter, once by the parent's
+        // destroy). Only a frame-owned root truly moves: a capture /
+        // global / temporary field was cloned by maybe_clone_own_arg
+        // before the call, so its place must be left intact.
+        // gen_place emits no re-evaluation of the argument, so
+        // resolving the place again after the call is side-effect
+        // free. A later `h.items = ...` reinitialises the place.
+        if (arg_node->kind == NodeKind::MemberExpr &&
+            own_arg_is_frame_move(arg_node)) {
+            Place p = gen_place(*arg_node);
+            if (p.addr && p.ty)
+                B.CreateStore(Constant::getNullValue(p.ty), p.addr);
+        }
     }
     void transfer_own_args(Function* fn,
                            const std::vector<const ASTNode*>& arg_nodes,
@@ -7317,7 +7514,12 @@ public:
         // below is skipped, so the global was never created: every read of the
         // variable fell through to a silent 0. Create all of them here instead,
         // zero-initialised, and queue their initialisers for main's prologue.
-        if (!implicit_main) {
+        // Under an implicit main they are pre-created too (initialisers
+        // still store at the declaration point below, preserving
+        // statement order): a pulse or closure generated before the
+        // declaration must already resolve the live global, exactly
+        // as declaration order does not matter on the other backends.
+        {
             for (auto& top : prog) {
                 if (!top || top->kind != NodeKind::FluxDecl) continue;
                 Type* ty = xp_type(qualify_src(top->extra, realm_prefix_of(top->value)));
@@ -7328,7 +7530,8 @@ public:
                 scopes[0].var_types[top->value] = ty;
                 if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
                     qualify_src(top->extra, realm_prefix_of(top->value));
-                if (!top->children.empty() && top->children[0])
+                precreated_globals_.insert(top->value);
+                if (!implicit_main && !top->children.empty() && top->children[0])
                     pending_flux_inits_.push_back({g, top->children[0].get()});
             }
             // Top-level `const` / `atom` have the same problem `flux` had,
@@ -7365,7 +7568,7 @@ public:
                 if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
                     qualify_src(top->extra, realm_prefix_of(top->value));
                 precreated_globals_.insert(top->value);
-                if (!top->children.empty() && top->children[0])
+                if (!implicit_main && !top->children.empty() && top->children[0])
                     pending_flux_inits_.push_back({g, top->children[0].get()});
             }
         }
@@ -7456,13 +7659,21 @@ public:
                         break;
                     }
                     if (!implicit_main) break;
-                    auto* g = new GlobalVariable(M, aty, /*isConstant=*/false,
-                        GlobalValue::InternalLinkage, Constant::getNullValue(aty),
-                        "atom." + top->value);
-                    scopes[0].vars[top->value] = g;
-                    scopes[0].var_types[top->value] = aty;
-                    if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
-                    qualify_src(top->extra, realm_prefix_of(top->value));
+                    // Reuse the pre-created global (a closure/pulse
+                    // generated earlier may already alias it live);
+                    // only the initialiser store happens here.
+                    auto* g = precreated_globals_.count(top->value)
+                        ? dyn_cast<GlobalVariable>(scopes[0].vars[top->value])
+                        : nullptr;
+                    if (!g) {
+                        g = new GlobalVariable(M, aty, /*isConstant=*/false,
+                            GlobalValue::InternalLinkage, Constant::getNullValue(aty),
+                            "atom." + top->value);
+                        scopes[0].vars[top->value] = g;
+                        scopes[0].var_types[top->value] = aty;
+                        if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
+                        qualify_src(top->extra, realm_prefix_of(top->value));
+                    }
                     if (!top->children.empty() && top->children[0]) {
                         Value* v = gen_expr(*top->children[0]);
                         B.CreateStore(coerce_value(deep_clone_value(
@@ -7482,13 +7693,18 @@ public:
                         break;
                     }
                     if (!implicit_main) break; // pre-created above
-                    auto* g = new GlobalVariable(M, aty, /*isConstant=*/false,
-                        GlobalValue::InternalLinkage, Constant::getNullValue(aty),
-                        "shadow." + top->value);
-                    scopes[0].vars[top->value] = g;
-                    scopes[0].var_types[top->value] = aty;
-                    if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
-                    qualify_src(top->extra, realm_prefix_of(top->value));
+                    auto* g = precreated_globals_.count(top->value)
+                        ? dyn_cast<GlobalVariable>(scopes[0].vars[top->value])
+                        : nullptr;
+                    if (!g) {
+                        g = new GlobalVariable(M, aty, /*isConstant=*/false,
+                            GlobalValue::InternalLinkage, Constant::getNullValue(aty),
+                            "shadow." + top->value);
+                        scopes[0].vars[top->value] = g;
+                        scopes[0].var_types[top->value] = aty;
+                        if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
+                        qualify_src(top->extra, realm_prefix_of(top->value));
+                    }
                     if (!top->children.empty() && top->children[0]) {
                         Value* v = gen_expr(*top->children[0]);
                         B.CreateStore(coerce_value(v, aty), g);
@@ -7542,13 +7758,18 @@ public:
                     // happened to work under the old local-alloca
                     // behavior purely by coincidence.
                     Type* ty = xp_type(qualify_src(top->extra, realm_prefix_of(top->value)));
-                    auto* g = new GlobalVariable(M, ty, /*isConstant=*/false,
-                        GlobalValue::InternalLinkage, Constant::getNullValue(ty),
-                        "const." + top->value);
-                    scopes[0].vars[top->value] = g;
-                    scopes[0].var_types[top->value] = ty;
-                if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
-                    qualify_src(top->extra, realm_prefix_of(top->value));
+                    auto* g = precreated_globals_.count(top->value)
+                        ? dyn_cast<GlobalVariable>(scopes[0].vars[top->value])
+                        : nullptr;
+                    if (!g) {
+                        g = new GlobalVariable(M, ty, /*isConstant=*/false,
+                            GlobalValue::InternalLinkage, Constant::getNullValue(ty),
+                            "const." + top->value);
+                        scopes[0].vars[top->value] = g;
+                        scopes[0].var_types[top->value] = ty;
+                        if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
+                            qualify_src(top->extra, realm_prefix_of(top->value));
+                    }
                     if (!top->children.empty() && top->children[0] && implicit_main) {
                         Value* v = gen_expr(*top->children[0]);
                         B.CreateStore(coerce_value(deep_clone_value(
@@ -7601,13 +7822,18 @@ public:
                     // it as a normal instruction in main's body, same
                     // as the alloca version already did.
                     Type* ty = xp_type(qualify_src(top->extra, realm_prefix_of(top->value)));
-                    auto* g = new GlobalVariable(M, ty, /*isConstant=*/false,
-                        GlobalValue::InternalLinkage, Constant::getNullValue(ty),
-                        "flux." + top->value);
-                    scopes[0].vars[top->value] = g;
-                    scopes[0].var_types[top->value] = ty;
-                if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
-                    qualify_src(top->extra, realm_prefix_of(top->value));
+                    auto* g = precreated_globals_.count(top->value)
+                        ? dyn_cast<GlobalVariable>(scopes[0].vars[top->value])
+                        : nullptr;
+                    if (!g) {
+                        g = new GlobalVariable(M, ty, /*isConstant=*/false,
+                            GlobalValue::InternalLinkage, Constant::getNullValue(ty),
+                            "flux." + top->value);
+                        scopes[0].vars[top->value] = g;
+                        scopes[0].var_types[top->value] = ty;
+                        if (needs_src(qualify_src(top->extra, realm_prefix_of(top->value)))) scopes[0].var_src[top->value] =
+                            qualify_src(top->extra, realm_prefix_of(top->value));
+                    }
                     if (!top->children.empty() && top->children[0]) {
                         Value* v = gen_expr(*top->children[0]);
                         B.CreateStore(coerce_value(deep_clone_value(

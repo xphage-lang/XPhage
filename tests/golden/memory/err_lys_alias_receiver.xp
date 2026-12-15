@@ -1,0 +1,6 @@
+forge Counter { n: int = 0 }
+impl Counter {
+    pulse add_other(self, other: mut_ref Counter) { self.n = self.n + other.n }
+    pulse get(self) -> int { return self.n }
+}
+pulse main() { shadow c: Counter = spawn Counter { n: 1 } c.add_other(c) beam c.get() }

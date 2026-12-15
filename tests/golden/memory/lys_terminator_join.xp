@@ -1,0 +1,9 @@
+pulse take(v: own Vec<int>) -> int { return v.len() }
+pulse f(flag: bool) -> int {
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    xs.push(1)
+    xs.push(2)
+    if flag { return take(xs) }
+    return xs.len()
+}
+pulse main() { beam f(true) beam f(false) }

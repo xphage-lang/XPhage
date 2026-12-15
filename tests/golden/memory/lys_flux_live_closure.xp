@@ -1,0 +1,9 @@
+flux counter: int = 0
+pulse main() {
+    counter = 1
+    atom f = || -> int { counter += 1
+        return counter }
+    beam f()
+    beam counter
+    beam f()
+}

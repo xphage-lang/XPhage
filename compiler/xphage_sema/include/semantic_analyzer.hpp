@@ -30,6 +30,8 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <set>
+#include <map>
 
 namespace xphage::sema {
 
@@ -98,11 +100,82 @@ private:
 
     // ── Specific checks ─────────────────────────────────────────
     void check_identifier(const ASTNodePtr& n);
-    // Ownership teaching checks (Stage 5): XP3001 use-after-move,
-    // XP3002 double mutable borrow in one call, XP3003 mutation
-    // through a `ref` parameter. Deliberately simple/linear — the
-    // compiler teaches rather than blocks (medium learning curve).
+    // Ownership teaching checks: XP3001 use-after-move, XP3002
+    // double mutable borrow in one call, XP3003 mutation through
+    // a `ref`, XP3008 invalidation. Provenance-based, with spans
+    // and help — the compiler teaches rather than blocks (medium
+    // learning curve).
     void note_value_use(Symbol* sym, const Span& span);
+    // ── Lysogen Memory Model, Phase 1 (Proof Foundation) ───────
+    // Per-pulse summary computed from the body before any body is
+    // checked (fixpoint iteration, so recursion/mutual recursion
+    // converge): where a returned borrow comes from, which
+    // parameters the pulse mutates / stores (escapes) / moves,
+    // whether a method mutates `self`, and a coarse thread-share
+    // class for Echo (recorded only in Phase 1 — no new error).
+    // This is alias/provenance information, not a lifetime proof:
+    // no new syntax, no lifetime annotations, and ordinary code
+    // stays exactly as written. Later Lysogen phases (capsules,
+    // handles, trust zones, layout, check elimination) build on
+    // these summaries; none of that is implemented here.
+    struct PulseSummary {
+        bool known = false;          // a body was available to summarise
+        bool returns_borrow = false; // declared return is ref/mut_ref
+        std::set<int> return_param_sources; // param indices the return borrows
+        bool return_self = false;
+        bool return_global = false;
+        bool return_local = false;   // local / by-value copy / temporary
+        bool return_unknown = false; // unprovable: callers stay conservative
+        std::set<int> mutates_params;
+        std::set<int> escapes_params; // stored into field/global/container/closure
+        std::set<int> moves_params;
+        bool mutates_self = false;
+        // 0 = no sharing observed, 1 = snapshot-captured by a
+        // closure, 2 = stored into global/field/container storage.
+        int thread_share = 0;
+    };
+    void compute_summaries(const Program& prog);
+    const PulseSummary* summary_for_call(const ASTNodePtr& callee);
+    struct CallInfo {
+        bool have_sig = false;
+        std::vector<std::string> param_types;
+        std::string return_type;
+        const PulseSummary* summary = nullptr;
+        bool is_method = false;
+        bool mutates_self = false;
+    };
+    CallInfo call_info_of(const ASTNodePtr& call);
+    // Qualifier lattice helpers. Qualifiers: "own" / "mut_ref" /
+    // "ref" / "" (plain value). own/mut_ref may downgrade to ref;
+    // ref -> mut_ref is XP3003 and ref/mut_ref -> own is XP3006.
+    static std::string qualifier_of(const std::string& type);
+    std::string expr_qualifier(const ASTNodePtr& expr);
+    // Place path of an identifier/field/index chain ("h.items",
+    // "vv[0]"), resolving a borrow binding to its origin place;
+    // "" when not a provable place.
+    std::string place_path_of(const ASTNodePtr& expr);
+    std::string root_name_of(const ASTNodePtr& expr);
+    // XP3003/XP3006 when `expr` flows into a sink declared with
+    // qualifier `want` (a parameter, binding, return, field or
+    // payload type). Returns true when an error was reported.
+    bool check_qualifier_flow(const std::string& want_type,
+                              const ASTNodePtr& expr, const char* context);
+    // An `own` sink: XP3006 for borrowed storage, otherwise mark
+    // the source moved (whole value or partial place), XP3004
+    // when a loop-external value moves inside a loop.
+    void apply_own_sink(const std::string& sink_type,
+                        const ASTNodePtr& expr, const char* context);
+    void mark_moved_place(Symbol* root, const std::string& place,
+                          const Span& span);
+    void note_place_use(const ASTNodePtr& expr);
+    // XP3008: mutating/moving/assigning a container root that an
+    // enclosing `for` is iterating (directly, or via keys()/values()).
+    void check_iteration_invalidation(const std::string& root,
+                                      const Span& span, const char* what);
+    // Quiet type inference (no diagnostics, no moved-state
+    // effects) for resolving a method receiver's type.
+    std::string infer_type_quiet(const ASTNodePtr& expr);
+    bool stmt_always_returns(const ASTNodePtr& stmt);
     // Branch-aware moved state (Stage 1b): snapshot the moved flag
     // of every visible variable before a branch, restore it for
     // each alternative branch, then join — a value counts as moved
@@ -110,7 +183,11 @@ private:
     // was not reassigned on that path). This removes the linear
     // walk's false positive (`if c { take(xs) } else { xs.len() }`)
     // while keeping use-after-possibly-moved an XP3001.
-    struct MovedEntry { Symbol* sym; bool moved; Span moved_at; };
+    struct MovedEntry {
+        Symbol* sym; bool moved; Span moved_at;
+        std::map<std::string, Span> moved_places;
+        bool borrow_invalidated; Span invalidated_at;
+    };
     using MovedState = std::vector<MovedEntry>;
     MovedState snapshot_moved();
     void restore_moved(const MovedState& state);
@@ -185,7 +262,17 @@ private:
         FunctionSig sig;
         std::vector<std::string> type_params; // impl<T> receiver parameters
         bool is_assoc = false;
+        PulseSummary summary;
     };
+    std::unordered_map<std::string, PulseSummary> pulse_summaries_;
+    // Enclosing `for` iterations whose container root must not be
+    // mutated/moved in the body (XP3008), innermost last.
+    struct IterFrame { std::string root; std::string place; };
+    std::vector<IterFrame> iter_stack_;
+    // >0 while checking the base chain of a member/index access or
+    // a plain assignment target: the root identifier there is a
+    // place root, not a whole-value use (partial-move rules).
+    int place_root_depth_ = 0;
     std::unordered_map<std::string, MethodInfo> method_sigs_; // "Type::method"
     bool has_explicit_main_ = false;
     int realm_depth_ = 0;
@@ -269,7 +356,9 @@ private:
     // ── Diagnostic helpers ──────────────────────────────────────
     void error(const std::string& code, const Span& span, const std::string& msg,
                uint32_t underline_len = 1,
-               std::optional<std::string> help = std::nullopt);
+               std::optional<std::string> help = std::nullopt,
+               std::optional<Span> secondary = std::nullopt,
+               const std::string& secondary_label = "");
     void warning(const std::string& code, const Span& span, const std::string& msg,
                  uint32_t underline_len = 1,
                  std::optional<std::string> help = std::nullopt);
