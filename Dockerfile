@@ -9,14 +9,14 @@
 # (see RELEASING.md, "the linker reality").
 #
 # Build:
-#   docker build -t xphage:0.2.8 .
-#   docker build --build-arg XPHAGE_VERSION=0.2.8 -t xphage:0.2.8 .
+#   docker build -t xphage:0.2.9 .
+#   docker build --build-arg XPHAGE_VERSION=0.2.9 -t xphage:0.2.9 .
 #   (XPHAGE_VERSION must match the VERSION file or the build fails)
 #
 # Run:
-#   docker run --rm xphage:0.2.8 --version
-#   docker run --rm -v "$PWD":/workspace xphage:0.2.8 /workspace/main.xp
-#   docker run --rm -it -v "$PWD":/workspace xphage:0.2.8 repl
+#   docker run --rm xphage:0.2.9 --version
+#   docker run --rm -v "$PWD":/workspace xphage:0.2.9 /workspace/main.xp
+#   docker run --rm -it -v "$PWD":/workspace xphage:0.2.9 repl
 # ============================================================
 
 # ── Build stage ───────────────────────────────────────────────
@@ -46,7 +46,7 @@ RUN for i in 1 2 3; do \
 WORKDIR /src
 COPY . .
 
-ARG XPHAGE_VERSION=0.2.8
+ARG XPHAGE_VERSION=0.2.9
 RUN test "$(cat VERSION)" = "$XPHAGE_VERSION" || { \
         echo "error: XPHAGE_VERSION=$XPHAGE_VERSION does not match VERSION file ($(cat VERSION))" >&2; \
         exit 1; }
@@ -110,7 +110,7 @@ RUN mkdir -p /tmp/smoke && cd /tmp/smoke \
 # ── Runtime stage ─────────────────────────────────────────────
 FROM ubuntu:24.04
 
-ARG XPHAGE_VERSION=0.2.8
+ARG XPHAGE_VERSION=0.2.9
 LABEL org.opencontainers.image.title="XPhage"
 LABEL org.opencontainers.image.description="XPhage compiler (transpiler, XIL, Lysogen and LLVM backends) with standard library"
 LABEL org.opencontainers.image.version="${XPHAGE_VERSION}"
