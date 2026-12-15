@@ -76,7 +76,6 @@ of the release notes, not an afterthought.
   with a scalar copies instead of moving, `beam` accepts
   `ref` scalars, and diagnostic de-duplication includes the
   column so two same-message faults on one line both report.
-
 - Globals and `flux` state referenced from a closure are live
   on every backend (not snapshot captures), including forge
   field-default closures; `for` over a `flux` Vec works on the

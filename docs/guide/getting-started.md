@@ -1,6 +1,6 @@
 # Getting Started with XPhage
 
-Status: v0.2.3. Install with **xforge** (the rustup-style toolchain
+Status: v0.2.4. Install with **xforge** (the rustup-style toolchain
 manager, which installs the compiler plus XPM), from a GitHub
 Release archive, or via the Docker image (`aeoncorex/xphage`) —
 see README.md. Building from source, below, also works. The
@@ -29,7 +29,7 @@ Check it works:
 ```bash
 ./build/llvm/xphage --libs    # lists the standard library modules
 make check                    # golden suite, transpiler backend
-make check BACKEND=llvm       # golden suite, LLVM backend (333 checks)
+make check BACKEND=llvm       # golden suite, LLVM backend (427 checks)
 make check-native             # Lysogen harness (x86_64 Linux; AArch64 in CI)
 ```
 
