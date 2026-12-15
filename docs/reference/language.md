@@ -1,6 +1,6 @@
 # XPhage Language Reference
 
-Status: v0.2.9. This reference lists only what the current
+Status: v0.3.0. This reference lists only what the current
 compiler implements and the golden suite (`tests/golden/`) tests. Anything
 not listed here is not part of the working language today.
 
@@ -229,7 +229,7 @@ pulse main() {
   single-use aggregate values move instead of cloning on the
   native backend. Overflow wraps for sized integers by
   design, and generation checks stay (no proof removes them
-  yet). The formal core/PGO phase is not implemented yet.
+  yet).
 - Echo and FFI safety (Lysogen Phase 6): `EchoScope`
   (`~link "task"`) is the structured-concurrency nursery —
   `echo_scope_spawn(scope, work)` adds a cancellable child,
@@ -264,6 +264,30 @@ pulse main() {
   exits the process, a closure forwarded through a parameter
   and foreign code behind a contract are trusted boundaries,
   and this is not yet a full Send/Sync proof.
+- Formal core and PGO (Lysogen Phase 7): a small formal core
+  (`docs/formal-core.md`) defines typing/ownership rules and a
+  small-step semantics for `int`/`bool`/`Vec<int>`/`unit`,
+  `probe`, `capsule` and `own`/`ref`/`mut_ref` calls;
+  `make check-formal` steps generated well-typed programs on
+  the abstract machine (progress/preservation invariant after
+  every step) and differentially checks every backend against
+  it. It is a subset with a proof sketch, not a mechanized
+  proof, and no Rust-level proven-safety claim is made.
+  Profile-guided optimization: build a training binary with
+  `--pgo-generate=<profile>`, run a representative workload
+  (the profile is written on exit), then rebuild with
+  `--pgo-use=<profile>` for semantics-preserving Vec presize
+  (`reserve(avg)` after spawn), hot-first literal probe-arm
+  order, and hot-first pulse layout — applied on the shared
+  AST, so all backends agree. `--pgo-use=<profile>
+  --layout-report` prints the allocation/cache report (hot
+  pulses, allocation counters, capsule peak cache lines,
+  presize costs). `Vec.reserve(n)` is available directly on
+  every backend (exact-fit hint; non-positive or below-length
+  is a no-op). Limits: counters count `xprt` allocations
+  only, training pays counter overhead, presize needs one
+  spawn site, arm reorder is literal-arms only, and a stale
+  profile leaves unmatched sites un-guided.
 - Diagnostics: `error[XPxxxx]` with span/carets/help;
   `xphage --explain XPxxxx` prints the long-form explanation,
   `xphage --explain` lists the codes.

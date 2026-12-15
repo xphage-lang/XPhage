@@ -4114,6 +4114,8 @@ struct FnGen {
             arg_types = {elem_t(), val_t()}; copy_arg2 = true;
         } else if (method == "has" || method == "remove") {
             arg_types = {elem_t()};
+        } else if (method == "reserve") {
+            arg_types = {vt_int(64)};
         }
         if (ins.operands.size() - 1 != arg_types.size() &&
             !(method == "len" || method == "size" || method == "pop" ||
@@ -4250,6 +4252,7 @@ struct FnGen {
             else if (method == "len" || method == "size") sym = "xprt_vec_len";
             else if (method == "pop") sym = "xprt_vec_pop";
             else if (method == "clear") { sym = "xprt_vec_clear"; void_result = true; }
+            else if (method == "reserve") { sym = "xprt_vec_reserve"; void_result = true; }
             else if (method == "is_empty") sym = "xprt_vec_len";
             else if (method == "remove_at") sym = "xprt_vec_remove_at";
             else if (method == "first" || method == "last") {
@@ -6931,6 +6934,8 @@ struct FnGenArm {
             arg_types = {elem_t(), val_t()}; copy_arg2 = true;
         } else if (method == "has" || method == "remove") {
             arg_types = {elem_t()};
+        } else if (method == "reserve") {
+            arg_types = {vt_int(64)};
         }
         if (ins.operands.size() - 1 != arg_types.size() &&
             !(method == "len" || method == "size" || method == "pop" ||
@@ -7050,6 +7055,7 @@ struct FnGenArm {
             else if (method == "len" || method == "size") sym = "xprt_vec_len";
             else if (method == "pop") sym = "xprt_vec_pop";
             else if (method == "clear") { sym = "xprt_vec_clear"; void_result = true; }
+            else if (method == "reserve") { sym = "xprt_vec_reserve"; void_result = true; }
             else if (method == "is_empty") sym = "xprt_vec_len";
             else if (method == "remove_at") sym = "xprt_vec_remove_at";
             else if (method == "first" || method == "last") {

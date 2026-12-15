@@ -248,6 +248,11 @@ static XP_TLS XpCapsule* xp_capsule_top = NULL;
 static xp_mutex_t xp_capsule_reg_mutex = XP_MUTEX_INIT;
 static XpChunk*   xp_capsule_registry = NULL; /* all live chunks */
 static int64_t    xp_capsule_live = 0;        /* atomic: chunk count */
+/* PGO counters (defined with the PGO section below). */
+static int64_t xp_pgo_enabled;
+static int64_t xp_pgo_capsule_enter;
+static int64_t xp_pgo_capsule_live_bytes;
+static void xp_pgo_capsule_alloc_bytes(int64_t n);
 
 static void xp_capsule_oom(void) {
     fprintf(stderr, "panic: capsule arena out of memory\n");
@@ -262,6 +267,8 @@ void xprt_capsule_enter(void) {
     c->next_chunk = 64 * 1024;
     c->bytes = 0;
     xp_capsule_top = c;
+    if (xp_atomic_load(&xp_pgo_enabled))
+        xp_atomic_add(&xp_pgo_capsule_enter, 1);
 }
 
 void xprt_capsule_exit(void) {
@@ -278,6 +285,8 @@ void xprt_capsule_exit(void) {
         if (*pp) { *pp = ch->reg_next; xp_atomic_add(&xp_capsule_live, -1); }
     }
     xp_mutex_unlock(&xp_capsule_reg_mutex);
+    if (xp_atomic_load(&xp_pgo_enabled))
+        xp_atomic_add(&xp_pgo_capsule_live_bytes, -c->bytes);
     XpChunk* ch = c->chunks;
     while (ch) { XpChunk* n = ch->next; free(ch); ch = n; }
     free(c);
@@ -318,6 +327,8 @@ void* xprt_capsule_alloc(int64_t bytes) {
     void* p = ch->base + ch->used;
     ch->used += n;
     c->bytes += (int64_t)n;
+    if (xp_atomic_load(&xp_pgo_enabled))
+        xp_pgo_capsule_alloc_bytes((int64_t)n);
     return p;
 }
 
@@ -330,6 +341,93 @@ int64_t xprt_capsule_depth(void) {
     int64_t d = 0;
     for (XpCapsule* c = xp_capsule_top; c; c = c->parent) d++;
     return d;
+}
+
+/* ── Profile-guided optimization counters (Lysogen Phase 7) ──
+   Training builds (--pgo-generate) call xprt_pgo_init once from
+   main and xprt_pgo_hit at each instrumented site (pulse entry,
+   probe arm, Vec spawn/push). Counts live in a small mutex-
+   guarded list keyed by the site string the compiler emitted;
+   an atexit writer dumps them as plain text for --pgo-use.
+   Allocation/cache counters (Vec creations, capsule entries,
+   peak live capsule bytes) ride along so the profile doubles
+   as the allocation report. Until init runs every hook is one
+   predictable branch on xp_pgo_enabled, so ordinary binaries
+   pay nothing measurable. A panic (exit 101 via xprt_panic,
+   which calls exit) still runs atexit, so a training run that
+   panics late still writes the counts gathered so far. */
+typedef struct XpPgoSite {
+    struct XpPgoSite* next;
+    char* key;
+    int64_t count;
+} XpPgoSite;
+static char* xp_pgo_path = NULL;
+static XpPgoSite* xp_pgo_sites = NULL;
+static xp_mutex_t xp_pgo_mutex = XP_MUTEX_INIT;
+static int64_t xp_pgo_vec_new = 0;
+static int64_t xp_pgo_vec_reserve = 0;
+static int64_t xp_pgo_capsule_peak_bytes = 0;
+
+static void xp_pgo_write(void) {
+    if (!xp_pgo_path) return;
+    FILE* f = fopen(xp_pgo_path, "w");
+    if (!f) return;
+    fprintf(f, "# xphage profile v1 (Lysogen Phase 7 PGO)\n");
+    xp_mutex_lock(&xp_pgo_mutex);
+    for (XpPgoSite* s = xp_pgo_sites; s; s = s->next)
+        fprintf(f, "hit %s %lld\n", s->key, (long long)s->count);
+    xp_mutex_unlock(&xp_pgo_mutex);
+    fprintf(f, "alloc|vec_new %lld\n",
+            (long long)xp_atomic_load(&xp_pgo_vec_new));
+    fprintf(f, "alloc|vec_reserve %lld\n",
+            (long long)xp_atomic_load(&xp_pgo_vec_reserve));
+    fprintf(f, "alloc|capsule_enter %lld\n",
+            (long long)xp_atomic_load(&xp_pgo_capsule_enter));
+    fprintf(f, "alloc|capsule_peak_bytes %lld\n",
+            (long long)xp_atomic_load(&xp_pgo_capsule_peak_bytes));
+    fclose(f);
+}
+void xprt_pgo_init(const char* path) {
+    if (!path || xp_atomic_load(&xp_pgo_enabled)) return;
+    xp_pgo_path = strdup(path);
+    if (!xp_pgo_path) return;
+#if defined(__ELF__) && !defined(__wasm__)
+    /* glibc/BSD libc exports __cxa_atexit dynamically; plain
+       atexit lives in libc_nonshared.a, which the Lysogen
+       linker does not pull, so an atexit reference there is an
+       undefined symbol at load time. */
+    extern int __cxa_atexit(void (*)(void*), void*, void*);
+    /* NULL handle: run at process exit, never at dlclose --
+       exactly the profile writer's lifetime. (__dso_handle
+       comes from crtbegin, which Lysogen-linked binaries do
+       not carry.) */
+    __cxa_atexit((void (*)(void*))xp_pgo_write, NULL, NULL);
+#else
+    atexit(xp_pgo_write);
+#endif
+    xp_atomic_swap(&xp_pgo_enabled, 1);
+}
+void xprt_pgo_hit(const char* key) {
+    if (!key || !xp_atomic_load(&xp_pgo_enabled)) return;
+    xp_mutex_lock(&xp_pgo_mutex);
+    for (XpPgoSite* s = xp_pgo_sites; s; s = s->next) {
+        if (strcmp(s->key, key) == 0) { s->count++; xp_mutex_unlock(&xp_pgo_mutex); return; }
+    }
+    XpPgoSite* s = (XpPgoSite*)malloc(sizeof(XpPgoSite));
+    if (s) {
+        s->key = strdup(key);
+        s->count = 1;
+        s->next = xp_pgo_sites;
+        xp_pgo_sites = s;
+    }
+    xp_mutex_unlock(&xp_pgo_mutex);
+}
+static void xp_pgo_capsule_alloc_bytes(int64_t n) {
+    int64_t live = xp_atomic_add(&xp_pgo_capsule_live_bytes, n);
+    int64_t peak = xp_atomic_load(&xp_pgo_capsule_peak_bytes);
+    while (live > peak &&
+           !xp_atomic_cas(&xp_pgo_capsule_peak_bytes, peak, live))
+        peak = xp_atomic_load(&xp_pgo_capsule_peak_bytes);
 }
 
 static int xp_is_arena_ptr(const void* p) {
@@ -848,7 +946,32 @@ XpVec* xprt_vec_new(void) {
                                  sizeof(uint64_t) * XP_VEC_INLINE);
     v->cap = XP_VEC_INLINE; v->len = 0; v->reserved = 0;
     v->data = xp_vec_inline(v);
+    if (xp_atomic_load(&xp_pgo_enabled))
+        xp_atomic_add(&xp_pgo_vec_new, 1);
     return v;
+}
+/* One-allocation capacity growth (Vec.reserve, Lysogen Phase
+   7). Exact-fit to n: the caller (a programmer, or the PGO
+   presize pass with a measured average length) named the size
+   it expects, so no geometric overshoot is added here; pushes
+   past n keep the usual doubling. Inside a capsule the new
+   block bump-allocates from the arena and the old space is
+   reclaimed at capsule exit, exactly like push growth. */
+void xprt_vec_reserve(XpVec* v, int64_t n) {
+    if (!v || n <= v->cap) return;
+    if (xp_atomic_load(&xp_pgo_enabled))
+        xp_atomic_add(&xp_pgo_vec_reserve, 1);
+    if (v->data == xp_vec_inline(v)) {
+        uint64_t* nd = (uint64_t*)xp_alloc(
+            sizeof(uint64_t) * (size_t)n);
+        memcpy(nd, v->data, sizeof(uint64_t) * (size_t)v->len);
+        v->data = nd;
+    } else {
+        v->data = (uint64_t*)xp_realloc(v->data,
+            sizeof(uint64_t) * (size_t)v->cap,
+            sizeof(uint64_t) * (size_t)n);
+    }
+    v->cap = n;
 }
 void xprt_vec_push_word(XpVec* v, uint64_t item) {
     if (v->len == v->cap) {

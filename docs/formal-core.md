@@ -1,0 +1,227 @@
+# The XPhage Formal Core
+
+Phase 7 of the Lysogen Memory Model gives XPhage a small formal
+core: a precisely defined subset of the language with a typing
+discipline, an ownership discipline, and a small-step operational
+semantics. The core is **executable** — `tests/formal/core_spec.py`
+implements the checker and the abstract machine, generates random
+well-typed core programs, checks the safety invariants after every
+machine step, translates each program to `.xp`, and runs it on the
+real backends. The machine's result and every backend's stdout must
+agree (`make check-formal`).
+
+This document is the specification that file implements. Where the
+two disagree, the file is wrong and the disagreement is a bug.
+
+## Honest scope
+
+What this is:
+
+- A Featherweight-style core calculus (in the sense of
+  Featherweight Java): almost every surface feature is omitted so
+  that the safety argument stays small enough to check.
+- A statement of the intended semantics of the constructs it
+  covers, in a form that can be executed and differentially
+  tested against the compiler.
+- A proof *sketch* of progress and preservation for the core,
+  with the invariants machine-checked on generated programs.
+
+What this is not:
+
+- **Not a mechanized proof.** Nothing here is checked by Coq,
+  Lean, or any proof assistant. RustBelt mechanizes the safety
+  argument for a core calculus of Rust (λRust) in Coq/Iris; we
+  have not done that, and this document must not be read as
+  claiming Rust-level proven safety for XPhage.
+- **Not the whole language.** Strings, floats, enums, traits,
+  generics, Echo, FFI, handles, trust zones, and the rest of
+  XPhage are outside the core. Their safety rests on the
+  compiler's checks and the golden/native test suites, not on
+  this document.
+- **Not a verified compiler.** CompCert proves that compilation
+  preserves semantics; XPhage's backends are not verified.
+  Differential testing against the core machine is the substitute
+  we actually run.
+
+## Syntax
+
+Types:
+
+```
+τ ::= int | bool | Vec<int> | unit
+```
+
+Parameter modes (the ownership boundary):
+
+```
+mode ::= plain | own | ref | mut_ref
+```
+
+Expressions (statements are expressions of type `unit`; sequencing
+is explicit):
+
+```
+e ::= n | true | false | x
+    | e ⊕ e            ⊕ ∈ + - * / %  (int → int)
+    | e ⋈ e            ⋈ ∈ == != < <= > >=  (int,int → bool)
+    | e && e | e || e  (short-circuit)
+    | if e { e } else { e }
+    | probe e { diverge p -> { e } … }   p ∈ ℤ | _
+    | let x = e in e
+    | e ; e
+    | x = e
+    | while e { e }
+    | capsule { e }
+    | vec [e, …] | x.push(e) | x.get(e) | x.len()
+    | f(a, …)          a ::= mode x | e   (vec args are variables)
+```
+
+A program is a set of pulses `pulse f(x: mode τ, …) -> τ { e }`
+plus a `main` whose body ends in an `int` result. Helper pulses
+return `int`. There is no recursion in the generated test
+programs (the semantics does not forbid it, but termination of
+the differential test needs the bound).
+
+Surface mapping: `let x = e in e'` is `shadow x = e` followed by
+the body; `vec […]` is `spawn Vec<int>` plus pushes; `capsule`,
+`probe`/`diverge`, `own`/`ref`/`mut_ref`, `push`/`get`/`len` are
+the surface forms unchanged. The translator in `core_spec.py`
+(`to_xp`) is the exact mapping used by the differential test.
+
+## Typing and ownership
+
+Judgements are flow-sensitive. A context Γ maps each variable to
+`(τ, mode, state, region)` where `state ∈ {live, moved}` and
+`region` is the capsule nesting depth at which the binding was
+created. Checking an expression threads Γ: `Γ ⊢ e : τ ⊣ Γ'`.
+
+The rules that carry the safety argument:
+
+- **Use.** `x` may be read only if `state(x) = live`.
+  Reading a moved variable is **XP3001** (use after move).
+- **Move.** Passing a `Vec<int>` variable to an `own` parameter
+  moves it: the argument must be live, and afterwards
+  `state(x) = moved`. Passing to a `plain` parameter copies
+  (value semantics); `ref`/`mut_ref` borrow.
+- **Borrow conflict.** Within one call, a variable may appear at
+  most once among `mut_ref`/`own` arguments, and a `mut_ref`
+  argument excludes any other argument naming the same variable
+  (**XP3002**). This is the core's aliasing rule: during a call,
+  a mutably borrowed cell has exactly one access path.
+- **Write through borrow.** Assignment to, or `push` on, a `ref`
+  parameter is **XP3003**. `mut_ref` and owned locals may be
+  written.
+- **Loop move.** A variable declared outside a `while` may not be
+  moved inside the loop body (**XP3004**): the second iteration
+  would read a moved value. The checker snapshots Γ at loop
+  entry, checks the body, and requires every outer variable live
+  at entry to still be live at body exit; the loop's outgoing Γ
+  is the entry Γ.
+- **Branch join.** `if`/`probe` arms are checked from the same
+  incoming Γ; a variable is live after the join only if it is
+  live at the end of *every* arm.
+- **Capsule escape.** A `Vec<int>` created inside a `capsule`
+  (region deeper than the current depth at the assignment point)
+  may not be assigned to a binding created outside it, nor
+  returned (**XP3009**). Scalars may leave a capsule by copy;
+  the cell they land in keeps its own (outer) region.
+- **Probe.** Arms are tried in order; the first matching arm
+  wins; `_` matches anything, so arms after `_` are unreachable.
+  All arms have the same type.
+
+Arithmetic is 64-bit two's-complement wrapping, matching the
+backends. Division and remainder truncate toward zero.
+
+## Operational semantics
+
+The machine is a small-step abstract machine (CEK-style):
+a configuration is `(control, env, store, kont, regions)` where
+`env` maps variables to store locations, `store` maps locations
+to `(value, τ, region)`, `kont` is a stack of continuation
+frames, and `regions` is the capsule stack. Values are integers,
+booleans, lists of integers (Vec contents), and unit. A moved
+variable's location is removed from `env` — reading it afterwards
+is not a machine state a checked program can reach.
+
+Two outcomes are defined panics, and they are the only ones:
+
+- division or remainder by zero;
+- `get` with an out-of-bounds index.
+
+Everything else a well-typed core program does is defined:
+`&&`/`||` short-circuit, `probe` picks the first matching arm,
+`while` re-evaluates its condition, `capsule` pushes a region
+and frees every cell allocated in it on exit, a call binds
+parameters (copy for `plain`, alias for `ref`/`mut_ref`, move —
+removing the caller's binding — for `own`) and returns the
+callee's value.
+
+## Safety statement
+
+**Invariant (preservation).** In every reachable configuration of
+a well-typed program: every store cell's value has its declared
+type, and every location reachable from the current environment
+or any continuation frame points at a live (not region-freed)
+cell.
+
+**Progress.** A well-typed program that has not finished and has
+not panicked can always take a step. The only stuck states are
+the two defined panics.
+
+Together: a well-typed core program never reads a moved value,
+never touches a freed capsule cell, never writes through a shared
+borrow, and never gets stuck for a type reason. That is the
+core-language content of "memory safety" for the constructs
+covered — no more, and the boundary above stands.
+
+### Proof sketch
+
+By induction on the typing derivation, with the machine invariant
+as the induction hypothesis (Wright–Felleisen syntactic
+soundness: progress + preservation).
+
+- *Variables and moves.* The checker removes a moved variable
+  from the live set (XP3001) and the machine removes its location
+  from `env` at the same point; branch joins and the loop rule
+  (XP3004) ensure no path re-enters a context where the variable
+  is live in Γ but absent in `env`.
+- *Borrows.* XP3002/XP3003 give each mutably borrowed cell a
+  single writer during the call, so the store typing of that
+  cell is preserved by the callee; `ref` cells are never written
+  through the borrow.
+- *Capsules.* Cells allocated in a region are freed exactly when
+  the region pops. XP3009 ensures no outer binding can hold a
+  value whose cell is region-allocated; scalar assignment copies
+  into the outer cell, which keeps its outer region. Hence no
+  reachable location is freed — the invariant's second clause.
+- *Probe/if/while.* First-match arm selection and the join rule
+  keep Γ and `env` in agreement on every path; the loop rule
+  restores the entry context, so the invariant at the loop head
+  is the invariant of every iteration.
+- *Arithmetic/get.* Total except for the two defined panics,
+  which are progress's explicit exception.
+
+The executable check is the part we can run: `core_spec.py`
+asserts the invariant after **every** step of every generated
+program, and the differential leg checks that the real backends
+compute the same result as the machine. A disagreement is a bug
+in the checker, the machine, the translator, or a backend — the
+Phase 7 campaign already found one this way (a wildcard probe arm
+that was not last generated invalid C++ on the transpiler while
+the IR backends ran it; first-match semantics is now what every
+backend implements).
+
+## References
+
+- Wright & Felleisen, "A Syntactic Approach to Type Soundness",
+  *Information and Computation* 115(1), 1994 — progress and
+  preservation as the soundness method.
+- Igarashi, Pierce & Wadler, "Featherweight Java", *ACM TOPLAS*
+  23(3), 2001 — the minimal-core-calculus approach this document
+  follows.
+- Jung, Jourdan, Krebbers & Dreyer, "RustBelt", *POPL 2018* —
+  mechanized safety for a Rust core calculus; cited as the
+  standard we have **not** met.
+- Leroy, "Formal Verification of a Realistic Compiler", *CACM*
+  52(7), 2009 (CompCert) — verified compilation; cited as the
+  standard differential testing substitutes for here.

@@ -22,6 +22,7 @@ python3 benchmarks/run_benchmarks.py --runs 5 --out benchmarks/RESULTS.md
 | `string_build` | 200 rounds of building a 10k string by append |
 | `big_program` | Log analytics over 300k generated records: forge records in a Vec, per-category Map aggregation, word-frequency counting, sorted-key report building (XPhage + C++ + Kotlin twins) |
 | `http_throughput` | 2000 keep-alive requests on one loopback connection (XPhage only) |
+| `probe_dispatch` | 20M probe dispatches hitting the last of 16 literal arms; the PGO benchmark (`--pgo-generate`/`--pgo-use` sorts the hot arm first) |
 
 Each program prints a checksum; the runner refuses to report a
 row where variants disagree. Kotlin variants (`.kt`) build with

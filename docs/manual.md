@@ -1,6 +1,6 @@
 # XPhage Language Manual
 
-Status: v0.2.9. Everything described as working in this manual is
+Status: v0.3.0. Everything described as working in this manual is
 covered by the golden test suite (`tests/golden/`, currently
 426 transpiler / 427 LLVM / 426 XIL checks, all passing, plus the
 52-check Lysogen harness in `tests/native/`) or by
@@ -582,7 +582,7 @@ the proof, so an unproven index keeps its exact panic
 contract on every backend. Fresh single-use aggregate values
 move instead of cloning on the native backend. Sized-integer
 overflow wraps by design; generation checks stay until a
-proof can remove them. The formal core/PGO phase is not implemented yet.
+proof can remove them.
 
 ### Concurrency: tasks (OS threads)
 
@@ -639,6 +639,68 @@ zone. Cancellation stays cooperative, a child panic still
 exits the process, and a closure forwarded through a
 parameter or foreign code behind a contract is a trusted
 boundary — this is not yet a full Send/Sync proof.
+
+### Formal core and profile-guided optimization (Lysogen Phase 7)
+
+The last Lysogen phase adds two things: a formal core for the
+language, and profile-guided layout/allocation (PGO).
+
+The formal core (`docs/formal-core.md`) is a small, precisely
+defined subset of XPhage — `int`/`bool`/`Vec<int>`/`unit`,
+`let`/sequence/assign/`if`/`while`/`probe`/`capsule`, and
+`own`/`ref`/`mut_ref`/`plain` calls — with typing and ownership
+rules (XP3001 use-after-move, XP3002 borrow conflict, XP3003
+write through `ref`, XP3004 move in a loop, XP3009 capsule
+escape) and a small-step operational semantics. It is
+executable: `make check-formal` generates random well-typed
+core programs, steps them on the abstract machine checking the
+progress/preservation invariant after every step, translates
+each program to `.xp`, and requires every backend's output to
+agree with the machine. Honest limits: the core is a subset,
+the proof is a sketch checked by generated programs — not a
+mechanized (proof-assistant) proof — and the backends are
+differentially tested, not verified. XPhage does not claim
+Rust-level proven safety.
+
+PGO is a two-step workflow, the same shape as LLVM/rustc PGO:
+
+```
+xphage build --pgo-generate=app.xprof -o app-train app.xp
+./app-train            # representative workload; writes app.xprof on exit
+xphage build --pgo-use=app.xprof -o app app.xp
+```
+
+The training binary counts pulse entries, probe-arm hits, and
+Vec spawn/push sites, plus runtime allocation counters
+(`vec_new`, `vec_reserve`, capsule entries and peak capsule
+bytes). The guided rebuild applies only semantics-preserving
+transforms, on the shared AST before any backend sees it, so
+every backend gets the same guided program:
+
+- **Vec presize** — a Vec whose average final length in
+  training was large gets a `reserve(avg)` right after its
+  spawn, replacing the growth reallocations with one
+  allocation.
+- **Probe-arm reorder** — literal arms are sorted hot-first
+  (wildcard last), so the common case pays fewer comparisons.
+  First-match semantics is unchanged.
+- **Hot-pulse layout** — top-level pulses are ordered
+  hot-first for instruction-cache locality.
+
+`xphage --pgo-use=app.xprof --layout-report app.xp` is the
+allocation/cache report: hot pulses, allocation counters,
+capsule peak working set in cache lines, probe order with hit
+counts, and each Vec presize with its byte/cache-line cost and
+the growth reallocations it avoids. A stale profile is safe:
+sites that no longer match keep their un-guided form, and a
+profile that matches nothing warns. Limits: allocation
+counters count `xprt` runtime allocations (the C++ backends'
+generated containers are not counted), training needs a
+representative workload and pays counter overhead, presize
+needs a single spawn site per Vec, and arm reorder applies to
+literal arms only. `Vec.reserve(n)` is also available
+directly in code on every backend: exact-fit capacity hint,
+a no-op when `n` is non-positive or below the current length.
 
 ### async / await
 
@@ -744,6 +806,11 @@ xphage --backend=llvm <file>   Compile + run via the LLVM backend
 xphage --backend=xil  <file>   Compile + run via the XIL backend
 xphage --backend=lysogen <file>  Lysogen (x86_64/AArch64 ELF, no LLVM/C++)
 xphage --explain XP3001        Long-form diagnostic explanation
+xphage --allocation-report <file>  Lysogen escape-class report
+xphage --unsafe-report <file>  Lysogen trust-zone unsafe-surface report
+xphage --layout-report <file>  Lysogen layout + check-elimination report
+xphage build --pgo-generate=<profile> <file>  Training binary (writes profile on exit)
+xphage build --pgo-use=<profile> <file>       Profile-guided rebuild (PGO)
 xphage --explain               List explainable diagnostic codes
 xphage fmt [--check] <files>   Format (idempotent, stdlib style)
 xphage doc [--check-examples] <files>  API docs from /// comments

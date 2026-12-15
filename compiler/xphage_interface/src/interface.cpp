@@ -28,6 +28,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <unordered_set>
+#include <algorithm>
+#include <map>
 
 #ifdef __APPLE__
   // Do NOT include <mach-o/dyld.h>: it declares
@@ -694,6 +696,488 @@ static bool synthesize_realm_main(Program& prog,
     return true;
 }
 
+// ── Profile-guided optimization (Lysogen Phase 7) ─────────────
+// Two-step feedback-directed optimization in the Pettis &
+// Hansen / LLVM PGO tradition, adapted to XPhage's shared AST:
+// the transform runs once, after semantic analysis and
+// monomorphization and before IR lowering, so every backend
+// (transpiler, XIL, LLVM, Lysogen native) sees the same
+// instrumented or profile-guided program — backend parity by
+// construction, no per-backend PGO code.
+//
+//   xphage build --pgo-generate=app.xprof main.xp   (training)
+//   ./main                                          (writes profile)
+//   xphage build --pgo-use=app.xprof main.xp        (guided)
+//
+// Training instrumentation counts, per site: pulse entries,
+// probe-arm executions, Vec spawn sites and statement-level
+// Vec.push sites on a named variable. The runtime also records
+// allocation/cache counters (Vec creations, capsule entries,
+// peak live capsule bytes), so the profile doubles as the
+// allocation report. Guided rebuilds apply only decisions the
+// profile proves profitable and that cannot change semantics:
+//   * Vec presizing — a spawn site whose measured average
+//     final length (pushes / spawns) exceeds the 8-element
+//     inline buffer gets one reserve(avg) after the binding,
+//     replacing geometric growth reallocations with a single
+//     allocation sized to the observed working set.
+//   * Probe-arm ordering — literal-pattern arms are sorted by
+//     measured frequency (hot arm first, wildcard last), so
+//     the common case falls through the fewest comparisons.
+//   * Hot-pulse layout — top-level pulses are ordered hot
+//     first (function positioning), keeping hot code together.
+// A stale profile is safe: unmatched sites simply keep their
+// un-guided form, and every decision is reported (with -v, or
+// appended to --layout-report as the allocation/cache report).
+struct PgoProfile {
+    std::map<std::string, long long> hits;   // site key -> count
+    std::map<std::string, long long> alloc;  // counter -> value
+};
+static std::string g_pgo_summary;
+
+static std::string pgo_sanitize(const std::string& s) {
+    std::string out = s;
+    for (auto& c : out)
+        if (c == '|' || c == ' ' || c == '\t' || c == '\n') c = '_';
+    return out.empty() ? std::string("-") : out;
+}
+static std::vector<std::string> pgo_split_key(const std::string& k) {
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (true) {
+        size_t bar = k.find('|', pos);
+        if (bar == std::string::npos) { parts.push_back(k.substr(pos)); break; }
+        parts.push_back(k.substr(pos, bar - pos));
+        pos = bar + 1;
+    }
+    return parts;
+}
+static bool pgo_load_profile(const std::string& path, PgoProfile& prof,
+                             std::string& err) {
+    std::ifstream f(path);
+    if (!f.is_open()) {
+        err = "--pgo-use: cannot open profile '" + path +
+              "' (build a training binary with --pgo-generate=" +
+              path + " and run it first)";
+        return false;
+    }
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        size_t sp = line.rfind(' ');
+        if (sp == std::string::npos) continue;
+        long long count = 0;
+        try { count = std::stoll(line.substr(sp + 1)); }
+        catch (...) { continue; }
+        std::string head = line.substr(0, sp);
+        if (head.rfind("hit ", 0) == 0)
+            prof.hits[head.substr(4)] += count;
+        else if (head.rfind("alloc|", 0) == 0)
+            prof.alloc[head.substr(6)] = count;
+    }
+    if (prof.hits.empty()) {
+        err = "--pgo-use: profile '" + path +
+              "' has no site counts (was the training binary run "
+              "to completion?)";
+        return false;
+    }
+    return true;
+}
+
+static ASTNodePtr pgo_make_call(const std::string& name, ASTNodePtr arg) {
+    auto call = std::make_shared<ASTNode>(NodeKind::CallExpr);
+    call->children.push_back(
+        std::make_shared<ASTNode>(NodeKind::Identifier, name));
+    if (arg) call->children.push_back(arg);
+    auto stmt = std::make_shared<ASTNode>(NodeKind::ExprStmt);
+    stmt->children.push_back(call);
+    return stmt;
+}
+static ASTNodePtr pgo_make_hit(const std::string& key) {
+    return pgo_make_call("xprt_pgo_hit",
+        std::make_shared<ASTNode>(NodeKind::StringLit, key));
+}
+static ASTNodePtr pgo_make_extern(const std::string& name) {
+    auto node = std::make_shared<ASTNode>(NodeKind::ExternDecl, name);
+    node->extra = "C";
+    node->extra2 = "void";
+    auto param = std::make_shared<ASTNode>(NodeKind::FieldDecl, "s");
+    param->extra = "str";
+    param->attrs["index"] = "0";
+    node->attrs["param_0"] = "s";
+    node->attrs["param_type_0"] = "str";
+    node->children.push_back(param);
+    return node;
+}
+static ASTNodePtr pgo_pulse_body(const ASTNodePtr& pulse) {
+    for (auto it = pulse->children.rbegin();
+         it != pulse->children.rend(); ++it)
+        if (*it && (*it)->kind == NodeKind::Block) return *it;
+    return nullptr;
+}
+static bool pgo_is_vec_spawn_decl(const ASTNodePtr& n, std::string& var) {
+    if (!n || (n->kind != NodeKind::AtomDecl &&
+               n->kind != NodeKind::ShadowDecl) || n->value.empty())
+        return false;
+    for (auto& c : n->children)
+        if (c && c->kind == NodeKind::SpawnExpr &&
+            c->value.rfind("Vec<", 0) == 0) {
+            var = n->value;
+            return true;
+        }
+    return false;
+}
+static bool pgo_is_push_stmt(const ASTNodePtr& n, std::string& var) {
+    if (!n || n->kind != NodeKind::ExprStmt || n->children.empty())
+        return false;
+    auto call = n->children[0];
+    if (!call || call->kind != NodeKind::CallExpr ||
+        call->children.empty())
+        return false;
+    auto callee = call->children[0];
+    if (!callee || callee->kind != NodeKind::MemberExpr ||
+        callee->value != "push" || callee->children.empty() ||
+        !callee->children[0] ||
+        callee->children[0]->kind != NodeKind::Identifier)
+        return false;
+    var = callee->children[0]->value;
+    return true;
+}
+static bool pgo_is_literal_pattern(const std::string& p) {
+    if (p == "_" || p == "true" || p == "false") return true;
+    if (p.empty()) return false;
+    if (p[0] == '"' || p[0] == '\'') return true;
+    size_t i = (p[0] == '-') ? 1 : 0;
+    if (i >= p.size()) return false;
+    for (; i < p.size(); i++)
+        if (!std::isdigit((unsigned char)p[i])) return false;
+    return true;
+}
+
+struct PgoCtx {
+    bool generate = false;
+    const PgoProfile* prof = nullptr;
+    std::string summary;
+    long long matched_sites = 0;
+    // (pulse|var) -> number of Vec spawn decls in the program;
+    // presizing needs exactly one, else push attribution to a
+    // spawn site would be a guess.
+    std::map<std::string, int> spawn_decls;
+    std::map<std::string, long long> pulse_hits;  // by name
+};
+
+static std::string pgo_pulse_key(const ASTNodePtr& pulse) {
+    return "pulse|" + pgo_sanitize(pulse->value) + "|" +
+           pgo_sanitize(pulse->span.file) + "|" +
+           std::to_string(pulse->span.line);
+}
+static std::string pgo_arm_key(const ASTNodePtr& arm) {
+    return "arm|" + pgo_sanitize(arm->span.file) + "|" +
+           std::to_string(arm->span.line) + "|" +
+           pgo_sanitize(arm->value);
+}
+
+static void pgo_walk(ASTNodePtr n, const std::string& pulse,
+                     PgoCtx& ctx);
+
+static void pgo_walk_block(ASTNodePtr block, const std::string& pulse,
+                           PgoCtx& ctx) {
+    std::vector<ASTNodePtr> out;
+    for (auto& child : block->children) {
+        std::string var;
+        bool push_stmt = pgo_is_push_stmt(child, var);
+        if (ctx.generate && push_stmt && !pulse.empty())
+            out.push_back(pgo_make_hit("vecpush|" +
+                pgo_sanitize(pulse) + "|" + pgo_sanitize(var)));
+        pgo_walk(child, pulse, ctx);
+        out.push_back(child);
+        if (pgo_is_vec_spawn_decl(child, var) && !pulse.empty()) {
+            if (ctx.generate) {
+                out.push_back(pgo_make_hit("vecspawn|" +
+                    pgo_sanitize(pulse) + "|" + pgo_sanitize(var) +
+                    "|" + pgo_sanitize(child->span.file) + "|" +
+                    std::to_string(child->span.line)));
+            } else if (ctx.prof) {
+                std::string pv = pulse + "|" + var;
+                long long spawns = 0, pushes = 0;
+                for (auto& kv : ctx.prof->hits) {
+                    auto parts = pgo_split_key(kv.first);
+                    if (parts.size() >= 3 && parts[0] == "vecspawn" &&
+                        parts[1] == pgo_sanitize(pulse) &&
+                        parts[2] == pgo_sanitize(var))
+                        spawns += kv.second;
+                    if (parts.size() == 3 && parts[0] == "vecpush" &&
+                        parts[1] == pgo_sanitize(pulse) &&
+                        parts[2] == pgo_sanitize(var))
+                        pushes += kv.second;
+                }
+                if (spawns > 0 && ctx.spawn_decls[pv] == 1) {
+                    long long avg = pushes / spawns;
+                    if (avg > 8) {
+                        long long want = avg > (1 << 24) ? (1 << 24) : avg;
+                        auto member = std::make_shared<ASTNode>(
+                            NodeKind::MemberExpr, "reserve");
+                        member->children.push_back(
+                            std::make_shared<ASTNode>(
+                                NodeKind::Identifier, var));
+                        auto call = std::make_shared<ASTNode>(
+                            NodeKind::CallExpr);
+                        call->children.push_back(member);
+                        call->children.push_back(
+                            std::make_shared<ASTNode>(
+                                NodeKind::IntLit,
+                                std::to_string(want)));
+                        auto stmt = std::make_shared<ASTNode>(
+                            NodeKind::ExprStmt);
+                        stmt->children.push_back(call);
+                        out.push_back(stmt);
+                        ctx.matched_sites++;
+                        int growths = 0;
+                        for (long long c = 8; c < want; c *= 2)
+                            growths++;
+                        ctx.summary +=
+                            "    vec presize: " + pulse + "." + var +
+                            " avg length " + std::to_string(avg) +
+                            " over " + std::to_string(spawns) +
+                            " spawns -> reserve(" +
+                            std::to_string(want) + "), one " +
+                            std::to_string(want * 8) +
+                            "-byte allocation (" +
+                            std::to_string((want * 8 + 63) / 64) +
+                            " cache lines) instead of ~" +
+                            std::to_string(growths) +
+                            " growth reallocations\n";
+                    }
+                }
+            }
+        }
+    }
+    block->children = std::move(out);
+}
+
+static void pgo_walk(ASTNodePtr n, const std::string& pulse,
+                     PgoCtx& ctx) {
+    if (!n) return;
+    if (n->kind == NodeKind::PulseDecl ||
+        n->kind == NodeKind::AsyncPulseDecl) {
+        auto body = pgo_pulse_body(n);
+        if (body) {
+            if (ctx.generate &&
+                n->kind == NodeKind::PulseDecl)
+                body->children.insert(body->children.begin(),
+                                      pgo_make_hit(pgo_pulse_key(n)));
+            pgo_walk_block(body, n->value, ctx);
+        }
+        return;
+    }
+    if (n->kind == NodeKind::Block) {
+        pgo_walk_block(n, pulse, ctx);
+        return;
+    }
+    if (n->kind == NodeKind::ProbeStmt && n->children.size() > 1) {
+        // children[0] is the subject; the rest are arms.
+        std::vector<ASTNodePtr> arms(n->children.begin() + 1,
+                                     n->children.end());
+        bool all_arms = true;
+        for (auto& a : arms)
+            if (!a || a->kind != NodeKind::ProbeArm) all_arms = false;
+        if (all_arms) {
+            if (ctx.generate) {
+                for (auto& arm : arms) {
+                    auto body = pgo_pulse_body(arm);
+                    if (body)
+                        body->children.insert(
+                            body->children.begin(),
+                            pgo_make_hit(pgo_arm_key(arm)));
+                }
+            } else if (ctx.prof) {
+                bool literal = true;
+                std::unordered_set<std::string> seen;
+                for (auto& arm : arms) {
+                    if (!pgo_is_literal_pattern(arm->value) ||
+                        !seen.insert(arm->value).second)
+                        literal = false;
+                }
+                if (literal && arms.size() > 1) {
+                    auto hits_of = [&](const ASTNodePtr& arm) {
+                        auto it = ctx.prof->hits.find(pgo_arm_key(arm));
+                        return it == ctx.prof->hits.end()
+                                   ? 0 : it->second;
+                    };
+                    std::vector<ASTNodePtr> sorted = arms;
+                    std::stable_sort(sorted.begin(), sorted.end(),
+                        [&](const ASTNodePtr& a, const ASTNodePtr& b) {
+                            if (a->value == "_") return false;
+                            if (b->value == "_") return true;
+                            return hits_of(a) > hits_of(b);
+                        });
+                    if (sorted != arms) {
+                        ctx.matched_sites++;
+                        ctx.summary += "    probe order:";
+                        for (auto& arm : sorted)
+                            ctx.summary += " " + arm->value + "(" +
+                                std::to_string(hits_of(arm)) + ")";
+                        ctx.summary +=
+                            "  (hot arm first, wildcard last)\n";
+                        std::copy(sorted.begin(), sorted.end(),
+                                  n->children.begin() + 1);
+                    }
+                }
+            }
+            for (auto& arm : arms) pgo_walk(arm, pulse, ctx);
+            pgo_walk(n->children[0], pulse, ctx);
+            return;
+        }
+    }
+    for (auto& c : n->children) pgo_walk(c, pulse, ctx);
+}
+
+static void pgo_count_spawn_decls(ASTNodePtr n,
+                                  const std::string& pulse,
+                                  PgoCtx& ctx) {
+    if (!n) return;
+    std::string inner = pulse;
+    if (n->kind == NodeKind::PulseDecl ||
+        n->kind == NodeKind::AsyncPulseDecl)
+        inner = n->value;
+    std::string var;
+    if (pgo_is_vec_spawn_decl(n, var) && !inner.empty())
+        ctx.spawn_decls[inner + "|" + var]++;
+    for (auto& c : n->children) pgo_count_spawn_decls(c, inner, ctx);
+}
+
+// Apply --pgo-generate / --pgo-use to the merged program.
+// Returns false (with res.errors filled) on a bad profile or a
+// missing entry point; a no-op returning true when neither flag
+// is set.
+static bool apply_pgo(Program& prog, const CompileConfig& cfg,
+                      CompileResult& res) {
+    g_pgo_summary.clear();
+    if (cfg.pgo_generate.empty() && cfg.pgo_use.empty()) return true;
+    if (!cfg.pgo_generate.empty() && !cfg.pgo_use.empty()) {
+        res.errors.push_back(
+            "--pgo-generate and --pgo-use are separate builds: "
+            "train first, then rebuild with the profile");
+        return false;
+    }
+    PgoCtx ctx;
+    ctx.generate = !cfg.pgo_generate.empty();
+    PgoProfile prof;
+    if (!ctx.generate) {
+        std::string err;
+        if (!pgo_load_profile(cfg.pgo_use, prof, err)) {
+            res.errors.push_back(err);
+            return false;
+        }
+        ctx.prof = &prof;
+        for (auto& kv : prof.hits) {
+            auto parts = pgo_split_key(kv.first);
+            if (parts.size() >= 2 && parts[0] == "pulse")
+                ctx.pulse_hits[parts[1]] += kv.second;
+        }
+    }
+    for (auto& n : prog) pgo_count_spawn_decls(n, "", ctx);
+    for (auto& n : prog) pgo_walk(n, "", ctx);
+
+    if (ctx.generate) {
+        ASTNodePtr main_body;
+        bool have_hit = false, have_init = false;
+        for (auto& n : prog) {
+            if (!n) continue;
+            if (n->kind == NodeKind::ExternDecl &&
+                n->value == "xprt_pgo_hit") have_hit = true;
+            if (n->kind == NodeKind::ExternDecl &&
+                n->value == "xprt_pgo_init") have_init = true;
+            if (n->kind == NodeKind::PulseDecl && n->value == "main")
+                main_body = pgo_pulse_body(n);
+        }
+        if (!main_body) {
+            res.errors.push_back(
+                "--pgo-generate needs a pulse main() entry point "
+                "to arm the profile counters");
+            return false;
+        }
+        main_body->children.insert(
+            main_body->children.begin(),
+            pgo_make_call("xprt_pgo_init",
+                std::make_shared<ASTNode>(NodeKind::StringLit,
+                                         cfg.pgo_generate)));
+        if (!have_init)
+            prog.insert(prog.begin(), pgo_make_extern("xprt_pgo_init"));
+        if (!have_hit)
+            prog.insert(prog.begin(), pgo_make_extern("xprt_pgo_hit"));
+        if (cfg.verbose)
+            std::cout << "[pgo] training build: profile -> "
+                      << cfg.pgo_generate << "\n";
+        return true;
+    }
+
+    // Hot-pulse layout: order top-level pulses by measured
+    // entry count, hot first, in the slots pulses already
+    // occupy (globals and other declarations keep their place;
+    // main stays where it is). Declaration order carries no
+    // semantics in XPhage, so this is pure code layout.
+    {
+        std::vector<size_t> slots;
+        std::vector<ASTNodePtr> pulses;
+        for (size_t i = 0; i < prog.size(); i++) {
+            auto& n = prog[i];
+            if (n && n->kind == NodeKind::PulseDecl &&
+                n->value != "main") {
+                slots.push_back(i);
+                pulses.push_back(n);
+            }
+        }
+        auto hits_of = [&](const ASTNodePtr& p) {
+            auto it = ctx.pulse_hits.find(pgo_sanitize(p->value));
+            return it == ctx.pulse_hits.end() ? 0 : it->second;
+        };
+        std::vector<ASTNodePtr> sorted = pulses;
+        std::stable_sort(sorted.begin(), sorted.end(),
+            [&](const ASTNodePtr& a, const ASTNodePtr& b) {
+                return hits_of(a) > hits_of(b);
+            });
+        if (sorted != pulses) {
+            ctx.matched_sites++;
+            for (size_t i = 0; i < slots.size(); i++)
+                prog[slots[i]] = sorted[i];
+        }
+        std::vector<std::pair<long long, std::string>> hot;
+        for (auto& kv : ctx.pulse_hits) hot.push_back({kv.second, kv.first});
+        std::sort(hot.begin(), hot.end(),
+                  [](auto& a, auto& b) { return a.first > b.first; });
+        std::string head = "  profile-guided layout/allocation "
+                           "(Lysogen Phase 7 PGO, profile: " +
+                           cfg.pgo_use + ")\n";
+        if (!hot.empty()) {
+            head += "    hot pulses:";
+            for (size_t i = 0; i < hot.size() && i < 8; i++)
+                head += " " + hot[i].second + "(" +
+                        std::to_string(hot[i].first) + ")";
+            head += "\n";
+        }
+        for (auto& kv : prof.alloc)
+            head += "    alloc " + kv.first + " = " +
+                    std::to_string(kv.second) + "\n";
+        if (prof.alloc.count("capsule_peak_bytes"))
+            head += "    capsule peak working set: " +
+                std::to_string(
+                    (prof.alloc["capsule_peak_bytes"] + 63) / 64) +
+                " cache lines\n";
+        g_pgo_summary = head + ctx.summary;
+        if (ctx.summary.empty())
+            g_pgo_summary +=
+                "    no presize/arm-order decision met its "
+                "threshold in this profile\n";
+    }
+    if (ctx.matched_sites == 0 && ctx.pulse_hits.empty())
+        res.warnings.push_back(
+            "--pgo-use: profile matched no site in this program "
+            "(stale profile?); building un-guided");
+    if (cfg.verbose) std::cout << g_pgo_summary;
+    return true;
+}
+
 // ── Layout report (Lysogen Phase 5) ───────────────────────────
 // Compiler-controlled data layout, made visible: native word
 // layout per forge/enum, field-access counts from the program
@@ -893,6 +1377,7 @@ static std::string build_layout_report(
     out += "  FFI/serialization contract: declaration order is "
            "the layout; the compiler does not reorder fields, so "
            "extern C structs and stored formats stay stable\n";
+    if (!g_pgo_summary.empty()) out += g_pgo_summary;
     return out;
 }
 
@@ -1027,6 +1512,10 @@ CompileResult compile(const CompileConfig& cfg) {
         if (report_pass_diagnostics(xphage::sema::annotate_numeric_types(ast), res, cfg.emit_warnings))
             return res;
     }
+
+    // Lysogen Phase 7 PGO: instrument or apply the profile on
+    // the shared AST, before any backend sees the program.
+    if (!apply_pgo(ast, cfg, res)) return res;
 
     // 5. IR lowering
     std::string mod_name = cfg.source_path.substr(cfg.source_path.find_last_of("/\\")+1);
@@ -1807,6 +2296,8 @@ CompileResult compile_xp(const CompileConfig& cfg) {
         return res;
     }
 
+    if (!apply_pgo(merged, cfg, res)) return res;
+
     std::string mod_name = cfg.source_path.substr(cfg.source_path.find_last_of("/\\") + 1);
     auto ir_mod = xphage::middle::lower_to_ir(merged, mod_name);
 
@@ -2096,6 +2587,8 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
         if (report_pass_diagnostics(xphage::sema::annotate_numeric_types(merged), res, base_cfg.emit_warnings))
             return res;
     }
+
+    if (!apply_pgo(merged, base_cfg, res)) return res;
 
     if (try_llvm_backend(merged, base_cfg, res, t0)) return res;
 

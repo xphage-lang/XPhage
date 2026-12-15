@@ -1,0 +1,22 @@
+// Vec.reserve (Lysogen Phase 7): capacity hint, exact-fit,
+// non-positive and below-length requests are no-ops, contents
+// and length are untouched. Identical on every backend.
+pulse main() {
+    shadow v: Vec<int> = spawn Vec<int> { }
+    v.reserve(1000)
+    beam v.len()
+    shadow i = 0
+    while i < 500 {
+        v.push(i)
+        i += 1
+    }
+    beam v.len()
+    v.reserve(10)
+    v.reserve(-5)
+    beam v.get(499) + v.get(0)
+    shadow s: Vec<str> = spawn Vec<str> { }
+    s.reserve(4)
+    s.push("hello")
+    beam s.get(0)
+    beam s.len()
+}

@@ -275,7 +275,7 @@ bool lys_contains_index(const ASTNodePtr& n) {
 
 const std::unordered_set<std::string>& lys_mutating_methods() {
     static const std::unordered_set<std::string> mutating = {
-        "push", "pop", "set", "clear", "remove", "remove_at",
+        "push", "pop", "set", "clear", "remove", "remove_at", "reserve",
         "add", "insert", "sort", "reverse",
     };
     return mutating;
@@ -598,9 +598,10 @@ SemanticAnalyzer::CallInfo SemanticAnalyzer::call_info_of(const ASTNodePtr& call
                 info.return_type = targs[0];
             else if (m == "len" || m == "size") info.return_type = "int";
             else if (m == "is_empty") info.return_type = "bool";
-            else if (m == "push" || m == "clear") info.return_type = "void";
+            else if (m == "push" || m == "clear" || m == "reserve") info.return_type = "void";
             else info.have_sig = false;
             if (m == "push") info.param_types = {targs[0]};
+            if (m == "reserve") info.param_types = {"int"};
             if (m == "set") info.param_types = {"int", targs[0]};
             return info;
         }
@@ -1636,9 +1637,10 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                         info.return_type = targs[0];
                     else if (m == "len" || m == "size") info.return_type = "int";
                     else if (m == "is_empty") info.return_type = "bool";
-                    else if (m == "push" || m == "clear") info.return_type = "void";
+                    else if (m == "push" || m == "clear" || m == "reserve") info.return_type = "void";
                     else info.have = false;
                     if (m == "push") info.param_types = {targs[0]};
+                    if (m == "reserve") info.param_types = {"int"};
                     if (m == "set") info.param_types = {"int", targs[0]};
                 } else if (bare == "Map" && targs.size() == 2) {
                     info.have = true;
@@ -6221,7 +6223,7 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                 static const std::vector<std::pair<std::string, int>> vec_methods = {
                     {"push",1},{"get",1},{"at",1},{"set",2},{"pop",0},{"len",0},
                     {"size",0},{"clear",0},{"is_empty",0},{"remove_at",1},
-                    {"first",0},{"last",0}};
+                    {"first",0},{"last",0},{"reserve",1}};
                 static const std::vector<std::pair<std::string, int>> map_methods = {
                     {"set",2},{"get",1},{"get_or",2},{"has",1},{"remove",1},
                     {"len",0},{"size",0},{"clear",0},{"is_empty",0},
@@ -6257,7 +6259,7 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                     m == "first" || m == "last" || m == "set") return targs[0];
                 if (m == "len" || m == "size") return "int";
                 if (m == "is_empty") return "bool";
-                if (m == "push" || m == "clear") return "void";
+                if (m == "push" || m == "clear" || m == "reserve") return "void";
             }
             if (bare == "Map" && targs.size() == 2) {
                 if (m == "get" || m == "get_or" || m == "set") return targs[1];

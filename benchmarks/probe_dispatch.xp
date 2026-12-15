@@ -1,0 +1,38 @@
+// Profile-guided probe-arm ordering benchmark (Lysogen Phase 7).
+// Sixteen literal arms; the workload almost always hits the
+// LAST arm, so the un-guided order pays fifteen failed
+// comparisons per dispatch. A training run
+// (--pgo-generate) records the arm frequencies and the guided
+// rebuild (--pgo-use) sorts the hot arm first.
+pulse classify(n: int) -> int {
+    shadow r = 0
+    probe n {
+        diverge 0 -> { r = 100 }
+        diverge 1 -> { r = 101 }
+        diverge 2 -> { r = 102 }
+        diverge 3 -> { r = 103 }
+        diverge 4 -> { r = 104 }
+        diverge 5 -> { r = 105 }
+        diverge 6 -> { r = 106 }
+        diverge 7 -> { r = 107 }
+        diverge 8 -> { r = 108 }
+        diverge 9 -> { r = 109 }
+        diverge 10 -> { r = 110 }
+        diverge 11 -> { r = 111 }
+        diverge 12 -> { r = 112 }
+        diverge 13 -> { r = 113 }
+        diverge 14 -> { r = 114 }
+        diverge 15 -> { r = 115 }
+        diverge _ -> { r = 999 }
+    }
+    return r
+}
+pulse main() {
+    shadow total = 0
+    shadow i = 0
+    while i < 20000000 {
+        total += classify(15)
+        i += 1
+    }
+    beam total
+}

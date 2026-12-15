@@ -3458,6 +3458,14 @@ private:
             indent_level_--;
             s << indent() << "}\n";
             first = false;
+            // First-match semantics (the IR backends' probe
+            // lowering): a wildcard arm matches everything, so
+            // arms after it are unreachable. Emitting them as
+            // further `else` branches produced invalid C++
+            // ("else without a previous if") — found by the
+            // Phase 7 formal-core differential test, which
+            // generates wildcard arms in any position.
+            if (arm->value == "_") break;
         }
         s << indent() << "}";
         return s.str();
@@ -3960,6 +3968,13 @@ private:
                                            " auto _xp_pv = " + recv + ".back(); " +
                                            recv + ".pop_back(); return _xp_pv; }()";
                                 if (method == "clear")    return recv + ".clear()";
+                                if (method == "reserve" && n.children.size() == 2)
+                                    // Capacity only, never length; a
+                                    // non-positive request is a no-op
+                                    // on every backend (never a huge
+                                    // size_t wrap).
+                                    return "[&]{ auto _xp_n = (long long)(" + emit_expr(n.children[1]) +
+                                           "); if (_xp_n > 0) " + recv + ".reserve((size_t)_xp_n); }()";
                                 if (method == "is_empty") return "(" + recv + ".empty())";
                                 if (method == "first")
                                     return "[&]{ if (" + recv + ".empty()) panic(\"Vec.first: empty Vec\");" +
@@ -6284,6 +6299,15 @@ private:
                         }
                         else if (method == "clear") {
                             s << "    " << recv << ".clear();\n";
+                            return;
+                        }
+                        else if (method == "reserve") {
+                            // Capacity only; non-positive is a
+                            // no-op (same contract as AST/native).
+                            s << "    { auto _xp_n = (long long)("
+                              << ref(ins.operands[1])
+                              << "); if (_xp_n > 0) " << recv
+                              << ".reserve((size_t)_xp_n); }\n";
                             return;
                         }
                         else if (method == "is_empty") call_expr = "(" + recv + ".empty())";

@@ -1411,6 +1411,25 @@ check_eq "XP3017 malformed FFI contract" "$(err_code "$DIR/memory/err_ffi_contra
 check_eq "--unsafe-report shows FFI contract surface" "$("$XPHAGE" --unsafe-report "$DIR/memory/err_ffi_contract.xp" 2>/dev/null | grep -c 'ffi contracts 1')" "1"
 check_eq "--explain XP3016" "$("$XPHAGE" --explain XP3016 2>/dev/null | grep -c 'mutable alias')" "1"
 
+section "Lysogen Phase 7: formal core parity finds + PGO"
+check_eq "Vec.reserve: capacity hint, no-op cases, contents intact" "$(run "$DIR/memory/vec_reserve.xp")" "0
+500
+499
+hello
+1"
+check_eq "probe wildcard not last: first-match, arms after _ unreachable" "$(run "$DIR/control/probe_wildcard_order.xp")" "99
+7"
+# PGO: train, then guided rebuild must print the same result,
+# and the allocation/cache report must name the presize.
+PGO_TMP="$(mktemp -d)"
+"$XPHAGE" build $BACKEND_FLAG --pgo-generate="$PGO_TMP/prof.xprof" -o "$PGO_TMP/train" "$DIR/memory/pgo_train.xp" >/dev/null 2>&1
+PGO_TRAIN_OUT="$("$PGO_TMP/train" 2>/dev/null)"
+"$XPHAGE" build $BACKEND_FLAG --pgo-use="$PGO_TMP/prof.xprof" -o "$PGO_TMP/guided" "$DIR/memory/pgo_train.xp" >/dev/null 2>&1
+PGO_GUIDED_OUT="$("$PGO_TMP/guided" 2>/dev/null)"
+check_eq "PGO train/guided output parity" "$PGO_TRAIN_OUT/$PGO_GUIDED_OUT" "5300/5300"
+check_eq "PGO allocation/cache report names Vec presize" "$("$XPHAGE" --pgo-use="$PGO_TMP/prof.xprof" --layout-report "$DIR/memory/pgo_train.xp" 2>/dev/null | grep -c 'reserve(500)')" "1"
+rm -rf "$PGO_TMP"
+
 echo "══════════════════════════════════════════════"
 printf "  ${G}PASS${X}: %-3d   ${R}FAIL${X}: %-3d   Total: %d\n" "$PASS" "$FAIL" "$((PASS+FAIL))"
 

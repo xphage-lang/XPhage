@@ -2915,6 +2915,7 @@ static void transfer(const FnFacts& ff, IRInstr& ins, Facts& f,
             method == "get_or" || method == "keys" ||
             method == "values" || method == "to_vec" ||
             method == "push" || method == "add" ||
+            method == "reserve" ||
             method == "set" || method == "get_unchecked" ||
             method == "at_unchecked" || method == "get" ||
             method == "at")

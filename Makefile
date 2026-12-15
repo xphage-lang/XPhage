@@ -20,6 +20,10 @@
 #                              x86_64 Linux (loudly skipped elsewhere:
 #                              the native backend is ELF64/x86_64 only)
 #   make check-native          lysogen harness only (tests/native/)
+#   make check-formal          formal core semantics + differential
+#                              (tests/formal/, docs/formal-core.md)
+#   make check-fuzz            frontend fuzz campaign under
+#                              ASan/UBSan (tests/fuzz/)
 #   make install               stage the release tree under
 #                              $(DESTDIR)$(PREFIX) (default /usr/local)
 #   make clean                 remove build/ and a.out* outputs
@@ -119,7 +123,7 @@ endif
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS)) $(BUILD)/xprt/xprt.o
 BIN  := $(BUILD)/xphage
 
-.PHONY: all xprt xprt-wasm check check-xprt check-native check-aarch64 test clean install
+.PHONY: all xprt xprt-wasm check check-xprt check-native check-aarch64 check-formal check-fuzz test clean install
 all: $(BIN)
 
 # ── Install: stage the self-contained release tree ─────────────
@@ -211,6 +215,21 @@ check-native: xprt
 		echo "== lysogen SKIPPED (needs x86_64 Linux; this host is $$(uname -s)-$$(uname -m)) =="; \
 	fi
 
+# Lysogen formal core (Phase 7): executable small-step semantics
+# of the core language (docs/formal-core.md). Random well-typed
+# programs are stepped on the abstract machine with progress +
+# preservation checked at every step, translated to .xp, and run
+# on the real backends; stdout must agree with the machine.
+check-formal: xprt
+	$(MAKE) --no-print-directory LLVM=0 all
+	XPHAGE=$(abspath build/std/xphage) XPHAGE_HOME=$(abspath .) python3 tests/formal/core_spec.py --programs 8
+
+# Frontend fuzz campaign (Phase 7): mutated seed programs fed to
+# an ASan/UBSan-built compiler; crashes, sanitizer reports and
+# timeouts are failures (tests/fuzz/).
+check-fuzz:
+	bash tests/fuzz/run_fuzz.sh
+
 # Full golden suite across every backend this tree can run.
 # Suites MUST run sequentially: the compiler writes ./a.out* into
 # the working directory, so overlapping runs corrupt each other.
@@ -229,6 +248,7 @@ test: xprt
 		echo "== golden: llvm SKIPPED (build/llvm/xphage not built; run: make LLVM=1) =="; \
 	fi
 	$(MAKE) --no-print-directory check-native
+	$(MAKE) --no-print-directory check-formal
 
 clean:
 	rm -rf build build_llvm xprt/libxprt.a

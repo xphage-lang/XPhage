@@ -2647,7 +2647,7 @@ public:
                         if (mname == "push" || mname == "set" ||
                             mname == "add" || mname == "remove" ||
                             mname == "remove_at" || mname == "pop" ||
-                            mname == "clear")
+                            mname == "clear" || mname == "reserve")
                             recv_handle = materialize_container(
                                 *n.children[0]->children[0], rsrc, recv_handle);
                     }
@@ -2724,6 +2724,16 @@ public:
                                 });
                             }
                             B.CreateCall(xprt("xprt_vec_clear", B.getVoidTy(), {opaque_ptr()}), {vptr});
+                            return B.getInt64(0);
+                        }
+                        if (method == "reserve") {
+                            if (n.children.size() != 2)
+                                throw std::runtime_error("Vec.reserve takes exactly 1 argument");
+                            // Capacity only; xprt_vec_reserve
+                            // no-ops on n <= cap (incl. n <= 0).
+                            B.CreateCall(xprt("xprt_vec_reserve", B.getVoidTy(),
+                                              {opaque_ptr(), B.getInt64Ty()}),
+                                         {vptr, idx_arg(1)});
                             return B.getInt64(0);
                         }
                         if (method == "is_empty") {

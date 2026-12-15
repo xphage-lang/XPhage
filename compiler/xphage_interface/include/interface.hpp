@@ -31,6 +31,12 @@ struct CompileConfig {
     bool        allocation_report = false; // print Lysogen Phase 2 report, no codegen
     bool        unsafe_report = false;     // print Lysogen Phase 4 unsafe-surface report, no codegen
     bool        layout_report = false;     // print Lysogen Phase 5 layout report, no codegen
+    // Lysogen Phase 7 profile-guided optimization: generate =
+    // build a training binary that writes this profile file on
+    // exit; use = rebuild guided by a profile a training run
+    // wrote (Vec presizing, probe-arm order, hot-pulse layout).
+    std::string pgo_generate;
+    std::string pgo_use;
     ZoneMode    zone_mode = ZoneMode::Warn; // trust-zone findings: warn (default) / strict (errors) / off
     // Extra linker arguments for FFI / native dependencies, e.g.
     // {"-L/path/to/libs", "-lnative_demo"} or a direct .a/.so path

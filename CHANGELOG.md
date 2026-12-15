@@ -23,6 +23,79 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Added
+
+- Lysogen Memory Model, Phase 7 (Formal Core and PGO) — the
+  final phase of the Lysogen plan. Two halves. (1) A formal
+  core for the language (`docs/formal-core.md`): a small,
+  precisely defined subset (`int`/`bool`/`Vec<int>`/`unit`,
+  `let`/sequence/assign/`if`/`while`/`probe`/`capsule`,
+  `own`/`ref`/`mut_ref`/`plain` calls) with flow-sensitive
+  typing and ownership rules mapped to the existing
+  diagnostics (XP3001 use-after-move, XP3002 borrow conflict,
+  XP3003 write through `ref`, XP3004 move in a loop, XP3009
+  capsule escape) and a small-step operational semantics with
+  progress/preservation stated and proof-sketched. The core is
+  executable (`tests/formal/core_spec.py`, `make
+  check-formal`, part of `make test`): random well-typed core
+  programs are stepped on the abstract machine with the
+  safety invariant checked after every step, translated to
+  `.xp`, and every backend's output must agree with the
+  machine. Campaign evidence: 40 generated programs / 9,106
+  machine steps differentially on transpiler+XIL+Lysogen
+  (plus LLVM), 500 more programs / 122,663 steps
+  machine-only, 6 negative checker cases rejected. (2)
+  Profile-guided layout/allocation: build a training binary
+  with `--pgo-generate=<profile>`, run a representative
+  workload (pulse/probe-arm/Vec site counts plus runtime
+  allocation counters are written to the profile on exit),
+  then rebuild with `--pgo-use=<profile>`. The guided
+  transforms are semantics-preserving and applied on the
+  shared AST before any backend, so all backends agree: Vec
+  presize (`reserve(avg)` after spawn, replacing growth
+  reallocations), hot-first literal probe-arm order (wildcard
+  last, first-match semantics unchanged), and hot-first pulse
+  layout. `--pgo-use=<profile> --layout-report` is the
+  allocation/cache report: hot pulses, allocation counters,
+  capsule peak working set in cache lines, probe order with
+  hit counts, and each presize's byte/cache-line cost.
+  `Vec.reserve(n)` is also available directly on every
+  backend (exact-fit capacity hint; non-positive or
+  below-length is a no-op). A frontend fuzz campaign
+  (`tests/fuzz/`, `make check-fuzz`) mutates golden-suite
+  seeds into an ASan/UBSan-built compiler across AST/IR/C++
+  emit, reports and Lysogen builds: 1,680 mutated programs
+  over three seeds, no crash, timeout or sanitizer report.
+  Measured on Lysogen native (best of five, same machine):
+  PGO probe dispatch 190ms -> 106ms (1.8x, hot arm sorted
+  first), vec push 245ms -> 244ms guided (presize removes
+  ~17 growth reallocations; the push loop dominates, so the
+  win is honestly small); un-guided regression suite
+  unchanged within noise (loop sum 199ms -> 198ms, vec push
+  247ms -> 245ms, capsule loop 17ms -> 17ms, layout SoA
+  448ms -> 441ms, world churn and echo overlapping both
+  sides across repeated runs). Honest limits: the formal
+  core is a subset with a proof sketch checked by generated
+  programs — not a mechanized proof, the backends are
+  differentially tested rather than verified, and no
+  Rust-level proven-safety claim is made; PGO allocation
+  counters count `xprt` runtime allocations only (the C++
+  backends' generated containers are not counted), training
+  pays counter overhead and needs a representative workload,
+  presize needs a single spawn site per Vec, arm reorder is
+  literal-arms only, and a stale profile leaves unmatched
+  sites in their un-guided form.
+
+### Fixed
+
+- Transpiler: a `probe` whose wildcard arm was not last
+  generated invalid C++ ("else without a previous if") while
+  the IR backends ran it. First-match semantics — arms after
+  `_` are unreachable — is now implemented identically on
+  every backend. Found by the Phase 7 formal-core
+  differential test, which generates wildcard arms in any
+  position; golden case `probe_wildcard_order` pins it.
+
 ## [0.2.9] - 2026-12-15
 
 ### Added

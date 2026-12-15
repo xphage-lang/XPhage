@@ -1,0 +1,19 @@
+// Probe first-match semantics (Lysogen Phase 7 formal-core
+// differential find): a wildcard arm matches everything, so
+// arms after it are unreachable on EVERY backend. The
+// transpiler used to emit invalid C++ ("else without a
+// previous if") for this shape while the IR backends ran it.
+pulse main() {
+    shadow x = 0
+    probe 2 {
+        diverge _ -> { x = 99 }
+        diverge 2 -> { x = 2 }
+    }
+    beam x
+    probe 7 {
+        diverge 1 -> { x = 1 }
+        diverge _ -> { x = 7 }
+        diverge 7 -> { x = 70 }
+    }
+    beam x
+}

@@ -803,6 +803,7 @@ private:
         if (recv.rfind("Vec<", 0) == 0 && ga.size() == 1) {
             const std::string& T = ga[0];
             if (m == "push") { out = {{T}, ""}; return true; }
+            if (m == "reserve") { out = {{"int"}, ""}; return true; }
             if (m == "get")  { out = {{""}, T}; return true; }
             if (m == "set")  { out = {{"", T}, ""}; return true; }
             if (m == "pop")  { out = {{}, T}; return true; }

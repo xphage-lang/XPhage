@@ -72,6 +72,8 @@ R"(Usage:
   )" << prog << R"( --allocation-report <files...>  Lysogen escape-class report
   )" << prog << R"( --unsafe-report <files...>    Lysogen trust-zone unsafe-surface report
   )" << prog << R"( --layout-report <files...>    Lysogen layout + check-elimination report
+  )" << prog << R"( --pgo-generate=<file> <files...>  Build training binary (writes profile on exit)
+  )" << prog << R"( --pgo-use=<file> <files...>       Rebuild guided by a training profile (PGO)
   )" << prog << R"( --zone=warn|strict|off        Trust-zone findings (default warn; strict = errors)
   )" << prog << R"( --libs                       List stdlib modules
   )" << prog << R"( --version                    Show version
@@ -354,6 +356,8 @@ int main(int argc, char* argv[]) {
         if (a == "--allocation-report") { cfg.allocation_report = true; continue; }
         if (a == "--unsafe-report") { cfg.unsafe_report = true; continue; }
         if (a == "--layout-report") { cfg.layout_report = true; continue; }
+        if (a.rfind("--pgo-generate=", 0) == 0) { cfg.pgo_generate = a.substr(15); continue; }
+        if (a.rfind("--pgo-use=", 0) == 0) { cfg.pgo_use = a.substr(10); continue; }
         if (a.rfind("--zone=", 0) == 0) {
             std::string zm = a.substr(7);
             if (zm == "warn") cfg.zone_mode = ZoneMode::Warn;

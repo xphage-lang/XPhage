@@ -182,6 +182,20 @@ void    xprt_vec_free(XpVec* v);
 XpVec*  xprt_vec_clone(const XpVec* v);
 void    xprt_vec_set(XpVec* v, int64_t i, void* item);   // panics (xprt_panic) when i is out of range
 void    xprt_vec_clear(XpVec* v);
+/* Grow capacity to at least n elements in one allocation
+ * (Lysogen Phase 7: Vec.reserve / profile-guided presizing).
+ * No-op when n <= cap or n <= 0; length and elements unchanged. */
+void    xprt_vec_reserve(XpVec* v, int64_t n);
+/* Profile-guided optimization runtime (Lysogen Phase 7).
+ * xprt_pgo_init(path) arms training counters and registers an
+ * atexit writer; xprt_pgo_hit(key) counts one execution of the
+ * instrumented site named by key (compiler-generated, e.g.
+ * "pulse|main|main.xp|3"). The profile file is plain text:
+ * one "hit <key> <count>" line per site plus "alloc|<name> <n>"
+ * allocation/cache counters. Both are no-ops until init, so a
+ * non-training binary pays one predictable branch. */
+void    xprt_pgo_init(const char* path);
+void    xprt_pgo_hit(const char* key);
 void*   xprt_vec_remove_at(XpVec* v, int64_t i);         // panics when i is out of range
 _Noreturn void xprt_panic(XpStr* msg);   // print `panic: <msg>` to stderr, exit(101)   // independent copy (by-value parameter semantics)
 

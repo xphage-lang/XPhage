@@ -1,0 +1,30 @@
+// PGO training/guided parity (Lysogen Phase 7): the guided
+// rebuild must print exactly what the training binary prints.
+// The workload hits probe arm 3 and pushes 500 elements into a
+// fresh Vec ten times, so the profile drives both transforms:
+// arm reorder (3 first) and Vec presize (reserve(500)).
+pulse classify(n: int) -> int {
+    shadow r = 0
+    probe n {
+        diverge 1 -> { r = 10 }
+        diverge 2 -> { r = 20 }
+        diverge 3 -> { r = 30 }
+        diverge _ -> { r = 99 }
+    }
+    return r
+}
+pulse main() {
+    shadow total = 0
+    shadow round = 0
+    while round < 10 {
+        shadow v: Vec<int> = spawn Vec<int> { }
+        shadow i = 0
+        while i < 500 {
+            v.push(i)
+            i += 1
+        }
+        total += v.len() + classify(3)
+        round += 1
+    }
+    beam total
+}
