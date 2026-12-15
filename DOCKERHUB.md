@@ -14,7 +14,7 @@
 
 **XPhage** is a compiled, statically-typed, multi-paradigm programming language with **backends that must all agree** — a C++17 transpiler, an IR-based code generator (XIL), Lysogen, XPhage's own native backend (`--backend=lysogen`, x86_64/AArch64 Linux, no LLVM or C++ compiler for supported programs), and a native **LLVM** backend. The same program produces the same observable behaviour on each; the golden test suite enforces it on every change.
 
-v0.2.6 ships Phase 3 of the Lysogen Memory Model (Generational Handle): a new `world` standard-library module — `World<T>` slot table plus `Handle<T>` (slot index + generation + world tag) for graph/scene/entity data, stale and foreign handles rejected through `Option` or a named panic, identical on every backend, no lifetime annotations and not yet a lifetime proof. v0.2.5 shipped Phase 2 (Capsule Ownership: explicit `capsule` arena regions, escape inference with `--allocation-report`, XP3009). v0.2.4 shipped Phase 1 of the Lysogen Memory Model (Proof Foundation): alias, provenance and escape analysis with per-pulse ownership summaries and diagnostics XP3008/XP2078, with no new syntax and no lifetime annotations — provenance analysis, not yet a lifetime proof. v0.2.3 fixes explicit-stdlib + `~link` merging on Windows (backslash and relative paths). v0.2.2 adds the professional `.xui` vocabulary (`forge` components, `probe`/`diverge`, `repeat`, `BeamBar`, `NavOrbit`, `Stream`, `Veil`, `Tick`, `Choice`, `PulseBar`, `Tag`, `Halo`, `Beacon`, `Probe`, `Glyph` and typography/theme weave modifiers), Lysogen AArch64 own-linking for Linux glibc/musl, Android, FreeBSD, NetBSD and OpenBSD, stored-borrow rejection (XP3007), C++ benchmark twins, and Vulkan custom SPIR-V shaders with offscreen rendering. v0.2.1 adds compiler-native declarative `.xui` lowering with a flux reactive observer, the `wasm32-wasi` target, Lysogen/XCU with its own linker, file-scope realms, Android and BSD aarch64 archives, and branch-aware ownership checking. v0.2.0 builds on v0.1.3, v0.1.2, v0.1.1 and v0.1.0, the **first real stable release**. It brings amortized string append, insertion-ordered hash Map/Set, deeper memory safety, EchoAgg aggregate results, FFI struct-by-value, Unicode regex, Capsid the official IDE, and BSD support. v0.1.3 added WebSocket client and server, HTTP keep-alive and cookies, typed Echo results (`EchoStr`/`EchoFloat`/`EchoBool`), graphics text, BMP images and WAV audio, the `xphage fmt` / `doc` / `lsp` tooling subcommands, a tri-modular signature/body split, chained method calls on call results, composite `Map` key fixes, forwarded-ref borrow checking (`XP3005`), deterministic freeing of displaced aggregate values on the native backend, and measured benchmarks against C and Rust. v0.1.2 added aggregate values and deterministic aggregate freeing on the Lysogen backend, an AArch64 native target at parity with x86_64, the complete standard library on the native backend, new `regex` (linear-time Thompson NFA) and `datetime` (ISO 8601 UTC) modules written in XPhage, readiness-based async IO, Echoes with cooperative cancellation, and stronger borrow/lifetime diagnostics. v0.1.1 added closures and function values, the Lysogen backend, a real `crypt` module (hashing, AES-256-GCM, RSA, Ed25519/X25519 via OpenSSL), OS-thread concurrency (`task`), a basic graphics binding (`gfx`), stronger memory-safety checking, an expanded standard library (a new RFC 4180 `csv` module plus higher-order collections, string and core helpers), raw-pointer FFI (`*mut T`/`*const T` in `extern "C"` signatures, `&variable` out-parameters and `*p` reads on every backend), and `xphage --explain XPxxxx` diagnostics — with its limitations stated openly below. It ships the verified core of the vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
+v0.2.7 ships Phase 4 of the Lysogen Memory Model (Tri-Modular Trust Zone): `.xh` Logic and `.xui` UI are restricted capability zones (XP3010–XP3014 warnings by default, `--zone=strict` errors, `--unsafe-report` audit), `.xp0` Engine holds FFI/`unsafe`/ambient authority behind safe signatures, and `.xp` Beginner projects are untouched. v0.2.6 shipped Phase 3 of the Lysogen Memory Model (Generational Handle): a new `world` standard-library module — `World<T>` slot table plus `Handle<T>` (slot index + generation + world tag) for graph/scene/entity data, stale and foreign handles rejected through `Option` or a named panic, identical on every backend, no lifetime annotations and not yet a lifetime proof. v0.2.5 shipped Phase 2 (Capsule Ownership: explicit `capsule` arena regions, escape inference with `--allocation-report`, XP3009). v0.2.4 shipped Phase 1 of the Lysogen Memory Model (Proof Foundation): alias, provenance and escape analysis with per-pulse ownership summaries and diagnostics XP3008/XP2078, with no new syntax and no lifetime annotations — provenance analysis, not yet a lifetime proof. v0.2.3 fixes explicit-stdlib + `~link` merging on Windows (backslash and relative paths). v0.2.2 adds the professional `.xui` vocabulary (`forge` components, `probe`/`diverge`, `repeat`, `BeamBar`, `NavOrbit`, `Stream`, `Veil`, `Tick`, `Choice`, `PulseBar`, `Tag`, `Halo`, `Beacon`, `Probe`, `Glyph` and typography/theme weave modifiers), Lysogen AArch64 own-linking for Linux glibc/musl, Android, FreeBSD, NetBSD and OpenBSD, stored-borrow rejection (XP3007), C++ benchmark twins, and Vulkan custom SPIR-V shaders with offscreen rendering. v0.2.1 adds compiler-native declarative `.xui` lowering with a flux reactive observer, the `wasm32-wasi` target, Lysogen/XCU with its own linker, file-scope realms, Android and BSD aarch64 archives, and branch-aware ownership checking. v0.2.0 builds on v0.1.3, v0.1.2, v0.1.1 and v0.1.0, the **first real stable release**. It brings amortized string append, insertion-ordered hash Map/Set, deeper memory safety, EchoAgg aggregate results, FFI struct-by-value, Unicode regex, Capsid the official IDE, and BSD support. v0.1.3 added WebSocket client and server, HTTP keep-alive and cookies, typed Echo results (`EchoStr`/`EchoFloat`/`EchoBool`), graphics text, BMP images and WAV audio, the `xphage fmt` / `doc` / `lsp` tooling subcommands, a tri-modular signature/body split, chained method calls on call results, composite `Map` key fixes, forwarded-ref borrow checking (`XP3005`), deterministic freeing of displaced aggregate values on the native backend, and measured benchmarks against C and Rust. v0.1.2 added aggregate values and deterministic aggregate freeing on the Lysogen backend, an AArch64 native target at parity with x86_64, the complete standard library on the native backend, new `regex` (linear-time Thompson NFA) and `datetime` (ISO 8601 UTC) modules written in XPhage, readiness-based async IO, Echoes with cooperative cancellation, and stronger borrow/lifetime diagnostics. v0.1.1 added closures and function values, the Lysogen backend, a real `crypt` module (hashing, AES-256-GCM, RSA, Ed25519/X25519 via OpenSSL), OS-thread concurrency (`task`), a basic graphics binding (`gfx`), stronger memory-safety checking, an expanded standard library (a new RFC 4180 `csv` module plus higher-order collections, string and core helpers), raw-pointer FFI (`*mut T`/`*const T` in `extern "C"` signatures, `&variable` out-parameters and `*p` reads on every backend), and `xphage --explain XPxxxx` diagnostics — with its limitations stated openly below. It ships the verified core of the vision: generics, pattern matching, typed collections, a standard library written in XPhage itself, and a complete ecosystem (package manager, registry, toolchain manager) also written in XPhage.
 
 > Version numbers before v0.1.0 (the old v3.x images included) were internal stub milestones, never shipped releases. This image replaces them.
 
@@ -25,8 +25,8 @@ This image contains the full compiler — all backends in one binary — plus th
 ## Quick start
 
 ```bash
-docker pull aeoncorex/xphage:0.2.6
-docker run --rm aeoncorex/xphage:0.2.6 --version
+docker pull aeoncorex/xphage:0.2.7
+docker run --rm aeoncorex/xphage:0.2.7 --version
 ```
 
 Write a program:
@@ -41,28 +41,28 @@ pulse main() {
 Compile and run it in the container, with your current directory mounted at `/workspace`:
 
 ```bash
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.6 /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.7 /workspace/main.xp
 ```
 
 Choose a backend — same program, same behaviour:
 
 ```bash
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.6 --backend=transpiler /workspace/main.xp
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.6 --backend=llvm /workspace/main.xp
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.6 --backend=xil /workspace/main.xp
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.6 --backend=lysogen /workspace/main.xp  # x86_64/AArch64 native codegen, no LLVM/C++
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.7 --backend=transpiler /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.7 --backend=llvm /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.7 --backend=xil /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.7 --backend=lysogen /workspace/main.xp  # x86_64/AArch64 native codegen, no LLVM/C++
 ```
 
 Build a native binary inside the container:
 
 ```bash
-docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.6 build /workspace/main.xp
+docker run --rm -v "$PWD":/workspace aeoncorex/xphage:0.2.7 build /workspace/main.xp
 ```
 
 Or open the REPL:
 
 ```bash
-docker run --rm -it aeoncorex/xphage:0.2.6 repl
+docker run --rm -it aeoncorex/xphage:0.2.7 repl
 ```
 
 The container runs as a non-root user (`xphage`) with `/workspace` as the working directory and mount point for your code.
@@ -137,7 +137,7 @@ The design goal is a **medium learning curve** with **Rust-level performance and
 | `0.1.0` | `linux/amd64`, `linux/arm64` | The v0.1.0 release, pinned |
 | `latest` | `linux/amd64`, `linux/arm64` | The newest stable release |
 
-Pin the version tag in your own Dockerfiles (`aeoncorex/xphage:0.2.6`) so a future release never changes your build underneath you. Every image is smoke-tested before it is pushed: the workflow runs the built image, checks `--version`, and compiles-and-runs a program — nothing is published unless that passes. Images carry provenance and SBOM attestations.
+Pin the version tag in your own Dockerfiles (`aeoncorex/xphage:0.2.7`) so a future release never changes your build underneath you. Every image is smoke-tested before it is pushed: the workflow runs the built image, checks `--version`, and compiles-and-runs a program — nothing is published unless that passes. Images carry provenance and SBOM attestations.
 
 Native archives — Linux x86_64/ARM64, macOS arm64 (Intel macOS support was dropped 2026-12-12), Windows x86_64/ARM64, FreeBSD/OpenBSD/NetBSD x86_64 and aarch64, DragonFly BSD x86_64, Android aarch64/x86_64, and a `wasm32-wasi` runtime archive — are on [GitHub Releases](https://github.com/xphage-lang/XPhage/releases) if you would rather install the compiler directly.
 
