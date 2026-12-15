@@ -1,0 +1,2 @@
+// Top-level execution in the Logic zone: XP3013 (report mode).
+beam "logic top-level"

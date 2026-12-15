@@ -480,7 +480,54 @@ const Explanation kExplanations[] = {
      "Compute a scalar result inside and store that, beam the\n"
      "value inside, or allocate outside the capsule and mutate\n"
      "it there. `xphage --allocation-report` shows how every\n"
-     "aggregate binding was classified."}
+     "aggregate binding was classified."},
+    {"XP3010", "FFI capability outside the Engine zone",
+     "Tri-modular files are trust zones (Lysogen Phase 4). The\n"
+     "Logic (.xh) and UI (.xui) zones may not declare or call\n"
+     "`extern` pulses: foreign code cannot be checked by the\n"
+     "compiler, so it lives in the Engine zone (.xp0), behind a\n"
+     "safe XPhage pulse whose signature crosses the boundary by\n"
+     "copy, `own`, `ref`, or generational handle. The standard\n"
+     "library wraps its own extern surface the same way and is\n"
+     "counted, not warned about, in `xphage --unsafe-report`.\n"
+     "Findings are warnings by default so existing projects keep\n"
+     "building; `--zone=strict` makes them errors."},
+    {"XP3011", "unsafe or raw pointer outside the Engine zone",
+     "`unsafe { ... }` blocks, raw pointer types (`*mut T`,\n"
+     "`*const T`), address-of (`&x`) and dereference (`*p`) are\n"
+     "Engine-zone (.xp0) capabilities. In Logic (.xh) or UI\n"
+     "(.xui) they would let unchecked memory access into the\n"
+     "zones the compiler is meant to prove safe. Move the raw\n"
+     "work into .xp0 and cross back with a copy, `own`, `ref`,\n"
+     "or a generational handle. Warnings by default;\n"
+     "`--zone=strict` promotes them to errors."},
+    {"XP3012", "ambient authority outside the Engine zone",
+     "`bypass`/`proc` (shell), `env` (environment), `glob`\n"
+     "(filesystem) and `ether` (network) are ambient authority:\n"
+     "power a pulse gets without it appearing in its signature.\n"
+     "Logic (.xh) and UI (.xui) zones stay pure and testable, so\n"
+     "these live in Engine (.xp0) and their results cross the\n"
+     "boundary as ordinary data. Warnings by default;\n"
+     "`--zone=strict` promotes them to errors."},
+    {"XP3013", "declaration in the wrong trust zone",
+     "Each tri-modular file has one job: .xh declares logic\n"
+     "(forge, nexus, pulse signatures and bodies), .xui declares\n"
+     "screens and `flux` state, .xp0 executes. Top-level\n"
+     "execution statements in .xh/.xui, or a UI declaration in\n"
+     ".xh, blur that boundary. Move execution into a pulse body\n"
+     "or the .xp0 file, and screens into .xui. This is the coded\n"
+     "form of the long-standing layer warnings; `--zone=strict`\n"
+     "promotes it to an error."},
+    {"XP3014", "mutable alias crosses a trust zone",
+     "Data crosses a zone boundary by value copy, owned transfer\n"
+     "(`own`), immutable share (`ref`), generational handle, or\n"
+     "an Engine-zone FFI capsule. A `mut_ref` return from Logic\n"
+     "(.xh) or UI (.xui), or a `mut_ref` parameter into UI, hands\n"
+     "another zone a mutable alias of data it does not own, so\n"
+     "neither side can prove who mutates what. A `mut_ref`\n"
+     "parameter into Logic is a declared lend and stays legal.\n"
+     "Warnings by default; `--zone=strict` promotes them to\n"
+     "errors."}
 };
 
 } // namespace

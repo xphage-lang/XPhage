@@ -1,0 +1,2 @@
+flux zone_count: int = 0
+pulse zone_render(v: mut_ref Vec<int>) -> int { return v.len() + zone_count }

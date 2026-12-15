@@ -505,9 +505,48 @@ handles never yield two mutable aliases of one slot. Also:
 outstanding handle), `world_handles` (snapshot of live
 handles), `handle_null<T>()`, `handle_is_null`, `handle_eq`.
 The module is ordinary XPhage source, so semantics are
-identical on transpiler, XIL, LLVM and Lysogen. Later Lysogen
-phases (trust zones, layout and check elimination, Echo/FFI
-contracts) are not implemented yet.
+identical on transpiler, XIL, LLVM and Lysogen.
+
+### Trust zones (Lysogen Phase 4)
+
+The tri-modular file types are also trust zones — each zone
+holds only the capability it needs:
+
+| File | Zone | Capability |
+|---|---|---|
+| `.xh` | Logic | Declarations and pure logic. No FFI, no `unsafe`/raw pointers, no shell/env/filesystem/network. |
+| `.xui` | UI | Declarative screens and `flux` state. Same limits as Logic; no mutable alias in or out of a pulse signature. |
+| `.xp0` | Engine | Full capability: `extern` FFI, raw buffers, `unsafe`, platform shell — behind safe pulse signatures. |
+| `.xp` | Beginner | All layers in one file, every capability allowed. |
+
+Data crosses a zone boundary by value copy, `own` transfer,
+immutable `ref` share, generational handle, or an Engine-zone
+FFI capsule. A `mut_ref` parameter into Logic is a declared
+lend and stays legal (the standard library API uses it);
+returning `mut_ref` from Logic/UI, or taking `mut_ref` into
+UI, would hand another zone a mutable alias it does not own.
+
+Findings are coded XP3010 (FFI outside Engine), XP3011
+(`unsafe`/raw pointer), XP3012 (ambient authority:
+`bypass`/`proc`/`env`/`glob`/`ether`), XP3013 (declaration in
+the wrong layer) and XP3014 (mutable alias crossing), each
+with `xphage --explain XP301x`. They are **warnings by
+default** and silent in `.xp`/`.xp0`, so existing projects
+keep building unchanged. When a project is ready to enforce
+the boundary, `--zone=strict` promotes every finding —
+including in `.xp` — to an error; `--zone=off` silences them.
+`xphage --unsafe-report logic.xh app.xui main.xp0` prints the
+unsafe surface per file and zone (extern declarations and
+calls, `unsafe` blocks, raw pointers, ambient authority,
+`flux`, zone-crossing calls) so the trusted surface can be
+audited at a glance. Standard-library modules are that
+trusted implementation layer: their extern surface is counted
+in the report, never warned about, and calling a stdlib
+extern API such as math `sqrt` is ordinary API use. The check
+is syntactic, runs identically before every backend, and adds
+no runtime cost to generated code. Later Lysogen phases
+(layout and check elimination, Echo/FFI contracts) are not
+implemented yet.
 
 ### Concurrency: tasks (OS threads)
 

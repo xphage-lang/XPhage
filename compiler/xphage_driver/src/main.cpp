@@ -70,6 +70,8 @@ R"(Usage:
                          host, e.g. for a browser shell)
   )" << prog << R"( --explain XP3001             Explain a diagnostic code
   )" << prog << R"( --allocation-report <files...>  Lysogen escape-class report
+  )" << prog << R"( --unsafe-report <files...>    Lysogen trust-zone unsafe-surface report
+  )" << prog << R"( --zone=warn|strict|off        Trust-zone findings (default warn; strict = errors)
   )" << prog << R"( --libs                       List stdlib modules
   )" << prog << R"( --version                    Show version
   )" << prog << R"( -O / -O3                     Optimise
@@ -349,6 +351,18 @@ int main(int argc, char* argv[]) {
         if (a == "-O" || a == "-O3")       { cfg.optimize = true; continue; }
         if (a == "--emit=cpp")  { cfg.emit = EmitKind::Transpiled; continue; }
         if (a == "--allocation-report") { cfg.allocation_report = true; continue; }
+        if (a == "--unsafe-report") { cfg.unsafe_report = true; continue; }
+        if (a.rfind("--zone=", 0) == 0) {
+            std::string zm = a.substr(7);
+            if (zm == "warn") cfg.zone_mode = ZoneMode::Warn;
+            else if (zm == "strict") cfg.zone_mode = ZoneMode::Strict;
+            else if (zm == "off") cfg.zone_mode = ZoneMode::Off;
+            else {
+                std::cerr << "\033[1;31m[error]\033[0m --zone expects warn, strict or off, got: " << zm << "\n";
+                return 1;
+            }
+            continue;
+        }
         if (a == "--emit=ir")   { cfg.emit = EmitKind::IR;         continue; }
         if (a == "--emit=ast")  { cfg.emit = EmitKind::AST;        continue; }
         if (a == "--emit=llvm") { cfg.emit = EmitKind::LLVMir;  cfg.backend = Backend::LLVM; continue; }
@@ -437,6 +451,15 @@ int main(int argc, char* argv[]) {
         res = compile_multi(sources, cfg);
     }
 
+    // Warnings first, even on failure: a trust-zone or sema
+    // warning must not vanish because a later stage failed.
+    for (auto& w : res.warnings) {
+        if (w.rfind("\033[", 0) == 0) {
+            std::cerr << w << "\n";
+        } else {
+            std::cerr << "\033[1;33m[warn] " << w << "\033[0m\n";
+        }
+    }
     if (!res.success) {
         for (auto& e : res.errors) {
             // A formatted Diagnostic (from the Semantic Analyzer)
@@ -456,15 +479,8 @@ int main(int argc, char* argv[]) {
         }
         return 1;
     }
-    for (auto& w : res.warnings) {
-        if (w.rfind("\033[", 0) == 0) {
-            std::cerr << w << "\n";
-        } else {
-            std::cerr << "\033[1;33m[warn] " << w << "\033[0m\n";
-        }
-    }
 
-    if (build_only || cfg.emit != EmitKind::Binary) {
+    if (build_only || cfg.unsafe_report || cfg.allocation_report || cfg.emit != EmitKind::Binary) {
         if (cfg.verbose || cfg.emit != EmitKind::Binary)
             std::cout << "\033[1;32m[ok]\033[0m " << res.output_path
                       << "  (" << res.elapsed_ms << " ms)\n";

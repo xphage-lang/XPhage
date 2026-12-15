@@ -1,0 +1,8 @@
+extern "C" pulse abs(x: i32) -> i32
+pulse main() -> int {
+    atom p = spawn ZonePoint { x: 20, y: 22 }
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    zone_bump(xs)
+    beam zone_total(p) + xs.len() + zone_title_len() + cast(abs(-1), int)
+    return 0
+}

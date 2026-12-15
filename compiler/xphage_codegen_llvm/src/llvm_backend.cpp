@@ -6181,6 +6181,15 @@ public:
                 gen_block(n, fn);
                 break;
 
+            case NodeKind::UnsafeBlock:
+                // Transparent trust-boundary marker (Lysogen
+                // Phase 4 zone analysis judges where it may
+                // appear); codegen is the inner block, matching
+                // transpiler/XIL/Lysogen.
+                if (!n.children.empty() && n.children[0])
+                    gen_block(*n.children[0], fn);
+                break;
+
             case NodeKind::CapsuleBlock: {
                 B.CreateCall(xprt("xprt_capsule_enter", B.getVoidTy(), {}));
                 capsule_depth_++;

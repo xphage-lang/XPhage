@@ -5,6 +5,7 @@
 // AeonCoreX — github.com/xphage-lang
 // ============================================================
 #include "xphage/ast.hpp"
+#include "zone.hpp"
 #include <string>
 #include <vector>
 #include <cctype>
@@ -28,6 +29,8 @@ struct CompileConfig {
     bool        verbose       = false;
     bool        emit_warnings = true;
     bool        allocation_report = false; // print Lysogen Phase 2 report, no codegen
+    bool        unsafe_report = false;     // print Lysogen Phase 4 unsafe-surface report, no codegen
+    ZoneMode    zone_mode = ZoneMode::Warn; // trust-zone findings: warn (default) / strict (errors) / off
     // Extra linker arguments for FFI / native dependencies, e.g.
     // {"-L/path/to/libs", "-lnative_demo"} or a direct .a/.so path
     // such as "/path/to/libnative_demo.a". Passed through verbatim

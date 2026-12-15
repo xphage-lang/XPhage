@@ -23,6 +23,55 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Added
+
+- Lysogen Memory Model, Phase 4 (Tri-Modular Trust Zone): the
+  tri-modular file types are now capability zones the compiler
+  verifies. `.xh` (Logic) and `.xui` (UI) are restricted —
+  declaring or calling user `extern` pulses is XP3010,
+  `unsafe` blocks and raw pointers (`*mut T`/`*const T`, `&x`,
+  `*p`) are XP3011, ambient authority (`bypass`/`proc` shell,
+  `env`, `glob`, `ether`) is XP3012, top-level execution or a
+  UI declaration in the wrong layer is XP3013 (the coded form
+  of the old layer warnings, now also covering single-file
+  builds), and a mutable alias crossing the boundary
+  (`mut_ref` returned from Logic/UI, `mut_ref` parameter into
+  UI) is XP3014. `.xp0` (Engine) holds the full capability —
+  FFI, raw buffers, `unsafe`, platform shell — behind safe
+  pulse signatures; data crosses zones by value copy, `own`
+  transfer, immutable `ref` share, generational handle, or an
+  Engine-zone FFI capsule, and a `mut_ref` parameter into
+  Logic remains a declared lend. `.xp` (Beginner) keeps every
+  capability in one file. Migration is deliberately gentle:
+  findings are warnings by default and silent in `.xp`/`.xp0`,
+  so no existing project breaks; `--zone=strict` promotes
+  every finding (including `.xp`) to an error when a project
+  is ready to enforce the boundary, and `--zone=off` silences
+  them. `xphage --unsafe-report <files...>` prints the
+  per-file, per-zone unsafe surface (extern declarations and
+  calls, `unsafe` blocks, raw pointers, ambient authority,
+  `flux`, zone-crossing calls, cross-zone flux writes) for
+  audit; standard-library modules are the trusted
+  implementation layer, counted there and never warned about,
+  and calling a stdlib extern API (e.g. math `sqrt`) is
+  ordinary API use. Each code has `--explain XP301x`, the LSP
+  surfaces Logic/UI findings in the editor, and the check is
+  syntactic and identical before every backend, so generated
+  code and runtime performance are unchanged. Measured
+  before/after: Lysogen native world churn 1490ms -> 1478ms, capsule loop 18ms -> 18ms, loop sum 200ms -> 202ms, vec push 246ms -> 251ms (best of three, same machine; differences are run-to-run noise, the zone check is compile-time only and generated code is unchanged); LLVM world churn 244ms, capsule loop 8ms; compile time for a clean tri-modular program is identical with zone checking on, off and strict (50ms / 50ms / 49ms best of five).
+  This is capability placement, not yet a lifetime/aliasing
+  proof: a safe signature can still wrap a wrong FFI contract
+  inside Engine, and Echo/FFI contracts are a later phase.
+
+### Fixed
+
+- LLVM backend: an `unsafe { ... }` block inside a pulse body
+  now lowers transparently, matching transpiler, XIL and
+  Lysogen. It previously threw "statement kind 43 is not
+  supported by the LLVM backend yet" — found by the Phase 4
+  trust-zone golden tests, which exercise `unsafe` on every
+  backend.
+
 ### Changed
 
 - `world` handle lookup is single-pass: `world_get`,

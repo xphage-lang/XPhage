@@ -1,0 +1,3 @@
+forge ZonePoint { x: int  y: int }
+pulse zone_total(p: ref ZonePoint) -> int { return p.x + p.y }
+pulse zone_bump(v: mut_ref Vec<int>) { v.push(1) }

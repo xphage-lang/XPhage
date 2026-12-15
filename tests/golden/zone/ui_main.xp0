@@ -1,0 +1,6 @@
+pulse main() -> int {
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    xs.push(7)
+    beam zone_render(xs)
+    return 0
+}

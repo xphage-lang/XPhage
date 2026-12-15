@@ -1,0 +1,2 @@
+// Top-level execution in the UI zone: XP3013 (report mode).
+beam "ui top-level"

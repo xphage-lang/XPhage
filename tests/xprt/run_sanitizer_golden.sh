@@ -107,6 +107,21 @@ true
 true
 enemy2
 2"
+# Lysogen Phase 4: clean tri-modular trust-zone program
+# (Logic + UI + Engine with Engine-zone FFI) under sanitizers.
+"$XPHAGE" --emit=cpp "$ROOT/tests/golden/zone/clean_logic.xh" \
+    "$ROOT/tests/golden/zone/clean_ui.xui" \
+    "$ROOT/tests/golden/zone/clean_main.xp0" >/dev/null 2>&1
+if "$CXX" -std=c++17 -g -O1 -fsanitize=address,undefined \
+        -I"$ROOT/xprt" a.out_gen.cpp xprt_asan.o -lpthread -lm \
+        -o zone_clean.asan 2>/dev/null; then
+    out="$(./zone_clean.asan 2>&1)"; rc=$?
+    if [ $rc -ne 0 ] || [ "$out" != "48" ]; then
+        echo "FAIL zone_clean: exit $rc output [$out]"; fail=1
+    else echo "ok zone_clean (ASan/UBSan/LSan clean)"; fi
+else
+    echo "FAIL zone_clean: build"; fail=1
+fi
 # Capsule arena runtime unit test (bump alloc, nesting, growth,
 # bulk exit) under the same sanitizers.
 if "$CC" -std=c11 -g -O1 -fsanitize=address,undefined \

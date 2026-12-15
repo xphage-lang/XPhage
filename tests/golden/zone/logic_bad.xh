@@ -1,0 +1,9 @@
+// Trust-zone findings in the Logic zone: every capability here
+// belongs in Engine (.xp0). Warnings by default, XP3010-XP3014.
+extern "C" pulse abs(x: i32) -> i32
+pulse zone_helper() -> int {
+    unsafe { shadow p: *mut void = cast(0, *mut void) beam cast(p, int) }
+    return cast(abs(-3), int)
+}
+pulse zone_leak(v: mut_ref Vec<int>) -> mut_ref Vec<int> { return v }
+pulse zone_shell() { bypass "true" }

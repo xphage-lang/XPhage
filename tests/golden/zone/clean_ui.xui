@@ -1,0 +1,2 @@
+flux zone_title: str = "Home"
+pulse zone_title_len() -> int { return zone_title.len() }

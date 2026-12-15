@@ -111,6 +111,43 @@ static std::string read_file(const std::string& p) {
     std::ostringstream ss; ss << f.rdbuf(); return ss.str();
 }
 
+// Lysogen Phase 4: run trust-zone analysis over the merged
+// program. Returns false when compilation must stop (strict
+// findings, or --unsafe-report which prints and succeeds).
+// Default Warn mode only surfaces Logic/UI findings; Beginner
+// (.xp) findings appear under Strict, so existing single-file
+// projects are never newly warned or broken.
+static bool apply_zone_analysis(const Program& prog,
+                                const CompileConfig& cfg,
+                                CompileResult& res) {
+    if (cfg.zone_mode == ZoneMode::Off && !cfg.unsafe_report)
+        return true;
+    auto za = analyze_zones(prog);
+    if (cfg.unsafe_report) {
+        std::cout << za.report;
+        res.success = true;
+        return false;
+    }
+    bool any_error = false;
+    for (auto& i : za.issues) {
+        bool restricted_zone = i.zone == Zone::Logic || i.zone == Zone::UI;
+        if (cfg.zone_mode == ZoneMode::Warn && !restricted_zone) continue;
+        std::string where = i.path + ":" + std::to_string(i.line);
+        if (cfg.zone_mode == ZoneMode::Strict) {
+            res.errors.push_back(where + ": error[" + i.code + "]: " +
+                                 i.message +
+                                 " (run `xphage --explain " + i.code +
+                                 "`; --zone=warn downgrades this to a warning)");
+            any_error = true;
+        } else if (cfg.emit_warnings) {
+            res.warnings.push_back(where + ": warning[" + i.code + "]: " +
+                                   i.message +
+                                   " (run `xphage --explain " + i.code + "`)");
+        }
+    }
+    return !any_error;
+}
+
 static std::string detect_target() {
   // The Windows triple must name the toolchain that will link
   // the generated object: MinGW g++ (the shipped Windows build
@@ -704,6 +741,7 @@ CompileResult compile(const CompileConfig& cfg) {
     }
     if (!res.errors.empty()) return res;
     if (!synthesize_realm_main(ast, res.errors)) return res;
+    if (!apply_zone_analysis(ast, cfg, res)) return res;
 
     // 4. AST dump
     if (cfg.emit == EmitKind::AST) {
@@ -1331,6 +1369,15 @@ SourceAnalysis analyze_source(const std::string& path,
             d.underline_len ? d.underline_len : 1,
             d.severity == xphage::diag::Severity::Error});
     }
+    {
+        auto za = analyze_zones(ast);
+        for (auto& i : za.issues) {
+            if (i.path != path) continue;
+            if (i.zone != Zone::Logic && i.zone != Zone::UI) continue;
+            out.diagnostics.push_back(
+                {i.code, i.message, i.line, 1, 1, false});
+        }
+    }
     return out;
 }
 
@@ -1417,42 +1464,6 @@ std::vector<std::string> declared_symbol_names_in_file(const std::string& path) 
     return names;
 }
 
-static void validate_layer(const Program& ast, FileLayer layer,
-                            const std::string& path, std::vector<std::string>& warnings) {
-    if (layer == FileLayer::Logic) {
-        for (auto& n : ast) {
-            if (!n) continue;
-            switch (n->kind) {
-                case NodeKind::BeamStmt: case NodeKind::BypassStmt:
-                case NodeKind::QuantumStmt: case NodeKind::IfStmt:
-                case NodeKind::WhileStmt: case NodeKind::ForStmt:
-                case NodeKind::EmitStmt: case NodeKind::AbsorbStmt:
-                    warnings.push_back("[warn] " + path + ":" + std::to_string(n->span.line) +
-                        " — execution statement in .xh (Logic Layer)");
-                    break;
-                case NodeKind::FusionDecl: case NodeKind::StrandDecl:
-                    warnings.push_back("[warn] " + path + ":" + std::to_string(n->span.line) +
-                        " — UI declaration in .xh (Logic Layer). Use .xui");
-                    break;
-                default: break;
-            }
-        }
-    }
-    if (layer == FileLayer::UI) {
-        for (auto& n : ast) {
-            if (!n) continue;
-            switch (n->kind) {
-                case NodeKind::BeamStmt: case NodeKind::IfStmt:
-                case NodeKind::WhileStmt: case NodeKind::ForStmt:
-                    warnings.push_back("[warn] " + path + ":" + std::to_string(n->span.line) +
-                        " — execution code in .xui (UI Layer). Use .xp0");
-                    break;
-                default: break;
-            }
-        }
-    }
-}
-
 CompileResult compile_xp(const CompileConfig& cfg) {
     auto t0 = std::chrono::steady_clock::now();
     CompileResult res;
@@ -1487,6 +1498,7 @@ CompileResult compile_xp(const CompileConfig& cfg) {
     }
     if (!res.errors.empty()) return res;
     if (!synthesize_realm_main(ast, res.errors)) return res;
+    if (!apply_zone_analysis(ast, cfg, res)) return res;
 
     // ── Semantic Analysis ────────────────────────────────────────
     // A standalone pass (Parser → AST → Semantic Analyzer → Verified
@@ -1693,7 +1705,6 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
         }
         auto ast = parse_file(path, res.errors);
         if (!res.errors.empty()) return res;
-        validate_layer(ast, layer, path, res.warnings);
 
         if (layer == FileLayer::Single) {
             auto split = SectionDetector::split(ast);
@@ -1817,6 +1828,8 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
         if (!stdlib_decls.empty())
             merged.insert(merged.begin(), stdlib_decls.begin(), stdlib_decls.end());
     }
+
+    if (!apply_zone_analysis(merged, base_cfg, res)) return res;
 
     // ── Semantic Analysis ────────────────────────────────────────
     // Same standalone pass as compile()/compile_xp() — run here on

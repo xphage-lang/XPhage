@@ -1341,6 +1341,21 @@ check_eq "explicit stdlib files + ~link merge once" "$(run "$DIR/../../library/o
 OK"
 check_eq "XP2100 .xui without Fusion engine modules" "$(err_code "$DIR/xui/screen.xui")" "XP2100"
 
+section "Lysogen Phase 4: tri-modular trust zone (XP3010-XP3014)"
+zone_codes() { run "$@" | sed 's/\x1b\[[0-9;]*m//g' | grep -o 'XP301[0-9]' | sort -u | tr '\n' ' '; }
+check_eq "clean tri-modular zones run, no findings" "$(run "$DIR/zone/clean_logic.xh" "$DIR/zone/clean_ui.xui" "$DIR/zone/clean_main.xp0")" "48"
+check_eq "clean zones pass --zone=strict" "$("$XPHAGE" build --zone=strict "$DIR/zone/clean_logic.xh" "$DIR/zone/clean_ui.xui" "$DIR/zone/clean_main.xp0" -o /tmp/xphage_zone_clean 2>&1 | grep -c XP301)" "0"
+check_eq "Logic-zone FFI/unsafe/ambient/mut_ref warn XP3010/XP3011/XP3012/XP3014, still runs" "$(zone_codes "$DIR/zone/logic_bad.xh" "$DIR/zone/engine_main.xp0")" "XP3010 XP3011 XP3012 XP3014 "
+check_eq "Logic top-level execution is XP3013 in unsafe report" "$("$XPHAGE" --unsafe-report "$DIR/zone/logic_placement.xh" 2>/dev/null | grep -c 'placement findings 1')" "1"
+check_eq "UI-zone mut_ref param warns XP3014" "$(zone_codes "$DIR/zone/ui_bad.xui" "$DIR/zone/ui_main.xp0")" "XP3014 "
+check_eq "UI top-level execution is XP3013 in unsafe report" "$("$XPHAGE" --unsafe-report "$DIR/zone/ui_placement.xui" 2>/dev/null | grep -c 'placement findings 1')" "1"
+check_eq "--zone=strict promotes Logic findings to errors" "$("$XPHAGE" build --zone=strict "$DIR/zone/logic_bad.xh" "$DIR/zone/engine_main.xp0" -o /tmp/xphage_zone_strict 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -c 'error\[XP301')" "6"
+check_eq "--zone=off silences findings, program runs" "$(run --zone=off "$DIR/zone/logic_bad.xh" "$DIR/zone/engine_main.xp0" | grep -v '^top-level' | tail -1)" "3"
+check_eq "Beginner .xp FFI stays silent by default (no project breaks)" "$(run "$DIR/zone/beginner_ffi.xp")" "5"
+check_eq "Beginner .xp FFI is an error only under --zone=strict" "$("$XPHAGE" build --zone=strict "$DIR/zone/beginner_ffi.xp" -o /tmp/xphage_zone_beginner 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -o 'error\[XP3010\]' | head -1)" "error[XP3010]"
+check_eq "--unsafe-report counts Engine surface, restricted zones clean" "$("$XPHAGE" --unsafe-report "$DIR/zone/clean_logic.xh" "$DIR/zone/clean_ui.xui" "$DIR/zone/clean_main.xp0" 2>/dev/null | grep -c 'restricted Logic/UI zones, excluding stdlib: 0')" "1"
+check_eq "--explain XP3014 teaches zone crossing" "$("$XPHAGE" --explain XP3014 | head -1)" "error[XP3014]: mutable alias crosses a trust zone"
+
 echo "══════════════════════════════════════════════"
 printf "  ${G}PASS${X}: %-3d   ${R}FAIL${X}: %-3d   Total: %d\n" "$PASS" "$FAIL" "$((PASS+FAIL))"
 

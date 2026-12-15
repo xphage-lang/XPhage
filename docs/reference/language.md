@@ -173,9 +173,37 @@ pulse main() {
   `handle_null<T>()`, `handle_is_null`, `handle_eq` complete
   the surface. Values are read by copy. No lifetime
   annotation; identical semantics on every backend (the
-  module is XPhage source). Later Lysogen phases (trust
-  zones, layout, check elimination, Echo/FFI contracts) are
-  not implemented yet.
+  module is XPhage source).
+- Trust zones (Lysogen Phase 4 — Tri-Modular Trust Zone):
+  each file extension is a capability zone. `.xh` (Logic) and
+  `.xui` (UI) are restricted: declaring or calling user
+  `extern` pulses is XP3010, `unsafe` blocks and raw pointers
+  (`*mut T`/`*const T`, `&x`, `*p`) are XP3011, ambient
+  authority (`bypass`/`proc` shell, `env`, `glob`, `ether`)
+  is XP3012, top-level execution or a UI declaration in the
+  wrong layer is XP3013, and a mutable alias crossing the
+  boundary (`mut_ref` returned from Logic/UI, `mut_ref`
+  parameter into UI) is XP3014. `.xp0` (Engine) holds the
+  full capability — FFI, raw buffers, `unsafe`, platform
+  shell — behind safe pulse signatures. Data crosses zones by
+  value copy, `own` transfer, immutable `ref` share,
+  generational handle, or an Engine-zone FFI capsule; a
+  `mut_ref` parameter into Logic is a declared lend and stays
+  legal, as does `flux` state in UI. `.xp` (Beginner) keeps
+  every capability in one file. Findings are warnings by
+  default and silent in `.xp`/`.xp0`, so no existing project
+  breaks; `--zone=strict` promotes every finding (including
+  `.xp`) to an error, `--zone=off` silences them, and
+  `xphage --unsafe-report <files...>` prints the per-file,
+  per-zone unsafe surface (extern declarations/calls, unsafe
+  blocks, raw pointers, ambient authority, flux, zone-crossing
+  calls). Standard-library modules are the trusted
+  implementation layer: their extern surface is counted in
+  the report, never warned about, and calling a stdlib extern
+  API (e.g. math `sqrt`) is ordinary API use. The check is
+  syntactic, runs before every backend, and adds no runtime
+  cost. Later Lysogen phases (layout, check elimination,
+  Echo/FFI contracts) are not implemented yet.
 - Diagnostics: `error[XPxxxx]` with span/carets/help;
   `xphage --explain XPxxxx` prints the long-form explanation,
   `xphage --explain` lists the codes.
