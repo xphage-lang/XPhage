@@ -1428,6 +1428,14 @@ PGO_TRAIN_OUT="$("$PGO_TMP/train" 2>/dev/null)"
 PGO_GUIDED_OUT="$("$PGO_TMP/guided" 2>/dev/null)"
 check_eq "PGO train/guided output parity" "$PGO_TRAIN_OUT/$PGO_GUIDED_OUT" "5300/5300"
 check_eq "PGO allocation/cache report names Vec presize" "$("$XPHAGE" --pgo-use="$PGO_TMP/prof.xprof" --layout-report "$DIR/memory/pgo_train.xp" 2>/dev/null | grep -c 'reserve(500)')" "1"
+# Regression: arm reorder must not resurrect arms after a
+# wildcard (first-match semantics). Found live-verifying the
+# v0.3.0 release archive; guided output changed 149 -> 80.
+"$XPHAGE" build $BACKEND_FLAG --pgo-generate="$PGO_TMP/wild.xprof" -o "$PGO_TMP/wild_train" "$DIR/control/probe_wildcard_order.xp" >/dev/null 2>&1
+PGO_WILD_TRAIN="$("$PGO_TMP/wild_train" 2>/dev/null | tr '\n' ' ')"
+"$XPHAGE" build $BACKEND_FLAG --pgo-use="$PGO_TMP/wild.xprof" -o "$PGO_TMP/wild_guided" "$DIR/control/probe_wildcard_order.xp" >/dev/null 2>&1
+PGO_WILD_GUIDED="$("$PGO_TMP/wild_guided" 2>/dev/null | tr '\n' ' ')"
+check_eq "PGO arm reorder keeps arms after wildcard unreachable" "$PGO_WILD_TRAIN/$PGO_WILD_GUIDED" "99 7 /99 7 "
 rm -rf "$PGO_TMP"
 
 echo "══════════════════════════════════════════════"

@@ -23,6 +23,18 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Fixed
+
+- PGO probe-arm reorder could change program meaning: arms
+  after a wildcard arm are unreachable (first-match
+  semantics), but `--pgo-use` sorted the wildcard last while
+  keeping those arms, resurrecting them. The reorder now
+  drops unreachable arms before sorting the live literal
+  arms. Found by live-verifying the published v0.3.0 release
+  archive (guided output changed 149 -> 80 on a
+  wildcard-first probe); golden regression case added.
+  Everything else in v0.3.0 is unchanged.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

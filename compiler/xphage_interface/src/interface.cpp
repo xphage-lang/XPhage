@@ -991,20 +991,33 @@ static void pgo_walk(ASTNodePtr n, const std::string& pulse,
                             pgo_make_hit(pgo_arm_key(arm)));
                 }
             } else if (ctx.prof) {
+                // First-match semantics: arms after a wildcard
+                // are unreachable. They must be dropped BEFORE
+                // reordering, never sorted back into reach —
+                // moving the wildcard last while keeping them
+                // would change what the program computes (found
+                // by live-verifying the v0.3.0 release archive:
+                // a wildcard-first probe changed result under
+                // --pgo-use).
+                std::vector<ASTNodePtr> live;
+                for (auto& arm : arms) {
+                    live.push_back(arm);
+                    if (arm->value == "_") break;
+                }
                 bool literal = true;
                 std::unordered_set<std::string> seen;
-                for (auto& arm : arms) {
+                for (auto& arm : live) {
                     if (!pgo_is_literal_pattern(arm->value) ||
                         !seen.insert(arm->value).second)
                         literal = false;
                 }
-                if (literal && arms.size() > 1) {
+                if (literal && live.size() > 1) {
                     auto hits_of = [&](const ASTNodePtr& arm) {
                         auto it = ctx.prof->hits.find(pgo_arm_key(arm));
                         return it == ctx.prof->hits.end()
                                    ? 0 : it->second;
                     };
-                    std::vector<ASTNodePtr> sorted = arms;
+                    std::vector<ASTNodePtr> sorted = live;
                     std::stable_sort(sorted.begin(), sorted.end(),
                         [&](const ASTNodePtr& a, const ASTNodePtr& b) {
                             if (a->value == "_") return false;
@@ -1019,8 +1032,10 @@ static void pgo_walk(ASTNodePtr n, const std::string& pulse,
                                 std::to_string(hits_of(arm)) + ")";
                         ctx.summary +=
                             "  (hot arm first, wildcard last)\n";
-                        std::copy(sorted.begin(), sorted.end(),
-                                  n->children.begin() + 1);
+                        n->children.resize(1);
+                        n->children.insert(n->children.end(),
+                                           sorted.begin(),
+                                           sorted.end());
                     }
                 }
             }
