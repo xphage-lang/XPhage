@@ -179,7 +179,14 @@ pulse world_add<T>(w: mut_ref World<T>, value: T) -> Handle<T> {
 // The value (a copy), or Option.None when the handle is stale,
 // foreign, null or out of bounds. This is the safe path.
 pulse world_get<T>(w: ref World<T>, h: Handle<T>) -> Option<T> {
-    if world_alive(w, h) == false { return Option.None }
+    // Single pass: tag/bounds/generation checks inline, then the
+    // slot itself. (Calling world_alive first re-read the slot
+    // and cost a non-inlined call per lookup on the native
+    // backend; measured in benchmarks/world_churn.xp.)
+    if h.tag != w.tag { return Option.None }
+    if h.index < 0 { return Option.None }
+    if h.index >= w.slots.len() { return Option.None }
+    if w.generations[h.index] != h.generation { return Option.None }
     return w.slots[h.index]
 }
 
@@ -201,8 +208,12 @@ pulse world_require<T>(w: ref World<T>, h: Handle<T>) -> T {
 // is not live. The slot's generation is bumped, so every copy
 // of the handle becomes stale immediately and permanently.
 pulse world_remove<T>(w: mut_ref World<T>, h: Handle<T>) -> Option<T> {
-    if world_alive(w, h) == false { return Option.None }
-    atom value = w.slots[h.index]
+    if h.tag != w.tag { return Option.None }
+    if h.index < 0 { return Option.None }
+    if h.index >= w.slots.len() { return Option.None }
+    if w.generations[h.index] != h.generation { return Option.None }
+    atom value: Option<T> = w.slots[h.index]
+    if xp_world_occupied(value) == false { return Option.None }
     w.slots[h.index] = xp_world_none<T>()
     w.generations[h.index] = w.generations[h.index] + 1
     w.free_list.push(h.index)
@@ -213,7 +224,12 @@ pulse world_remove<T>(w: mut_ref World<T>, h: Handle<T>) -> Option<T> {
 // Replace the value in a live slot. Returns false (and changes
 // nothing) for a stale/foreign/null handle.
 pulse world_set<T>(w: mut_ref World<T>, h: Handle<T>, value: T) -> bool {
-    if world_alive(w, h) == false { return false }
+    if h.tag != w.tag { return false }
+    if h.index < 0 { return false }
+    if h.index >= w.slots.len() { return false }
+    if w.generations[h.index] != h.generation { return false }
+    atom slot: Option<T> = w.slots[h.index]
+    if xp_world_occupied(slot) == false { return false }
     w.slots[h.index] = option_some(value)
     return true
 }
@@ -221,8 +237,12 @@ pulse world_set<T>(w: mut_ref World<T>, h: Handle<T>, value: T) -> bool {
 // Transform the value in a live slot through `f`. Returns false
 // (and does not call `f`) for a stale/foreign/null handle.
 pulse world_update<T>(w: mut_ref World<T>, h: Handle<T>, f: pulse(T) -> T) -> bool {
-    if world_alive(w, h) == false { return false }
+    if h.tag != w.tag { return false }
+    if h.index < 0 { return false }
+    if h.index >= w.slots.len() { return false }
+    if w.generations[h.index] != h.generation { return false }
     atom slot: Option<T> = w.slots[h.index]
+    if xp_world_occupied(slot) == false { return false }
     w.slots[h.index] = option_some(f(xp_world_unwrap(slot)))
     return true
 }

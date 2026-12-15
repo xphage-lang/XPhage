@@ -4,6 +4,19 @@
 // remove 8 against one World<int> (slot reuse after round 1).
 // The checksum proves every get resolved the live value and no
 // stale handle leaked through.
+//
+// Measured run time (2026-12-15, this machine, built binaries):
+//   before single-pass lookup: LLVM 309ms, transpiler 714ms,
+//     Lysogen 1967ms; world_get-only loop (1.6M gets):
+//     LLVM 90ms, transpiler 164ms, Lysogen 592ms.
+//   after single-pass lookup (no world_alive call / double
+//     slot read in get/remove/set/update): LLVM 246ms,
+//     transpiler 619ms, Lysogen 1548ms; get-only Lysogen 311ms.
+//   Raw Vec index loop, same shape: Lysogen 24ms, LLVM 17ms --
+//   the native backend's remaining handle overhead is the
+//   non-inlined pulse call + Option copy + generation/bounds
+//   checks, not slot-table access. Inlining and proof-based
+//   generation-check elimination are Phase 5.
 pulse main() {
     shadow w: World<int> = world_new<int>()
     shadow total = 0
