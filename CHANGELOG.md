@@ -23,6 +23,22 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Changed
+
+- `world` handle lookup is single-pass: `world_get`,
+  `world_remove`, `world_set` and `world_update` inline the
+  tag/bounds/generation checks instead of calling
+  `world_alive` and re-reading the slot. Measured churn
+  (`benchmarks/world_churn.xp`): Lysogen 1967ms -> 1548ms
+  (get-only loop 592ms -> 311ms), LLVM 309ms -> 246ms,
+  transpiler 714ms -> 619ms. The native backend's remaining
+  handle overhead is the non-inlined pulse call plus the
+  `Option` copy and checks (a raw Vec index loop of the same
+  shape runs in 24ms on Lysogen); inlining and proof-based
+  generation-check elimination are Phase 5 work.
+
+## [0.2.6] - 2026-12-15
+
 ### Added
 
 - Lysogen Memory Model, Phase 3 (Generational Handle): a new
