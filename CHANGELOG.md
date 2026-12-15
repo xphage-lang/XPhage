@@ -23,6 +23,8 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-15
+
 ### Added
 
 - Lysogen Memory Model, Phase 6 (Echo and FFI Safety):
