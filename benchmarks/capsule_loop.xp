@@ -1,0 +1,17 @@
+pulse main() {
+    shadow total = 0
+    shadow r = 0
+    while r < 2000 {
+        capsule frame {
+            atom users = spawn Vec<str> {}
+            shadow i = 0
+            while i < 200 {
+                users.push("user-name-value")
+                i = i + 1
+            }
+            total = total + users.len() + users[199].len()
+        }
+        r = r + 1
+    }
+    beam total
+}

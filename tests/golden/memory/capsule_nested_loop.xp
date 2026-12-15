@@ -1,0 +1,35 @@
+forge Point { x: int = 0
+    label: str = "" }
+pulse score() -> int {
+    capsule work {
+        atom p = spawn Point { x: 7, label: "origin" }
+        atom f = || -> int { return p.x + p.label.len() }
+        return f()
+    }
+    return 0
+}
+pulse main() {
+    beam score()
+    shadow total = 0
+    shadow i = 0
+    while i < 5 {
+        i = i + 1
+        capsule frame {
+            atom m = spawn Map<str, int> {}
+            m.set("k", i)
+            atom s = spawn Set<str> {}
+            s.add("v")
+            if i == 3 { continue }
+            total = total + m.get("k") + s.len()
+        }
+    }
+    beam total
+    capsule outer {
+        atom a = "outer"
+        capsule inner {
+            atom b = "inner"
+            beam a + "-" + b
+        }
+        beam a
+    }
+}

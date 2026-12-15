@@ -209,6 +209,170 @@ static void xp_cond_broadcast(xp_cond_t* c) { pthread_cond_broadcast(c); }
 static xp_mutex_t xp_load_mutex = XP_MUTEX_INIT;
 
 // ─────────────────────────────────────────────────────────────
+// Capsule arena (Lysogen Memory Model, Phase 2)
+//
+// A capsule is a lexical region whose aggregate allocations
+// (str / Vec / Map / Set / forge / enum / flux blocks created
+// through the xp_alloc wrappers below) are bump-allocated from
+// arena chunks and released in bulk when the capsule exits —
+// no per-object free, no GC, deterministic cleanup at the
+// block boundary. The checker (XP3009) proves no aggregate
+// allocated inside a capsule escapes it, so bulk release can
+// never dangle a live value; scalar results and output cross
+// the boundary freely.
+//
+// Capsules nest (innermost wins) and are thread-local: an Echo
+// task starts with an empty stack. While no capsule is active
+// xp_alloc is plain malloc, so ordinary code is unchanged.
+// xp_free/xp_realloc recognise arena pointers by chunk range
+// (a global registry, so a free on any thread is safe) and
+// become no-op / copy-to-new-block respectively; growth of an
+// arena block therefore never reallocs arena memory, and the
+// abandoned space is reclaimed at capsule exit.
+// ─────────────────────────────────────────────────────────────
+typedef struct XpChunk {
+    struct XpChunk* next;   /* next chunk of the same capsule */
+    struct XpChunk* reg_next; /* global registry list */
+    char*  base;            /* usable start (after this header) */
+    size_t cap;             /* usable bytes */
+    size_t used;            /* bump offset */
+} XpChunk;
+typedef struct XpCapsule {
+    struct XpCapsule* parent;
+    XpChunk* chunks;        /* newest first */
+    size_t   next_chunk;    /* size of the next chunk to add */
+    int64_t  bytes;         /* total bump-allocated bytes */
+} XpCapsule;
+
+static XP_TLS XpCapsule* xp_capsule_top = NULL;
+static xp_mutex_t xp_capsule_reg_mutex = XP_MUTEX_INIT;
+static XpChunk*   xp_capsule_registry = NULL; /* all live chunks */
+static int64_t    xp_capsule_live = 0;        /* atomic: chunk count */
+
+static void xp_capsule_oom(void) {
+    fprintf(stderr, "panic: capsule arena out of memory\n");
+    exit(101);
+}
+
+void xprt_capsule_enter(void) {
+    XpCapsule* c = (XpCapsule*)malloc(sizeof(XpCapsule));
+    if (!c) xp_capsule_oom();
+    c->parent = xp_capsule_top;
+    c->chunks = NULL;
+    c->next_chunk = 64 * 1024;
+    c->bytes = 0;
+    xp_capsule_top = c;
+}
+
+void xprt_capsule_exit(void) {
+    XpCapsule* c = xp_capsule_top;
+    if (!c) return; /* unbalanced exit: nothing to release */
+    xp_capsule_top = c->parent;
+    /* Unregister every chunk before freeing any of them, so a
+       concurrent xp_free range check never sees a chunk whose
+       memory is already gone. */
+    xp_mutex_lock(&xp_capsule_reg_mutex);
+    for (XpChunk* ch = c->chunks; ch; ch = ch->next) {
+        XpChunk** pp = &xp_capsule_registry;
+        while (*pp && *pp != ch) pp = &(*pp)->reg_next;
+        if (*pp) { *pp = ch->reg_next; xp_atomic_add(&xp_capsule_live, -1); }
+    }
+    xp_mutex_unlock(&xp_capsule_reg_mutex);
+    XpChunk* ch = c->chunks;
+    while (ch) { XpChunk* n = ch->next; free(ch); ch = n; }
+    free(c);
+}
+
+/* Bump-allocate `bytes` (16-byte aligned) from the innermost
+   capsule, or malloc when no capsule is active. Never returns
+   NULL: allocation failure is a panic, like other xprt OOM. */
+void* xprt_capsule_alloc(int64_t bytes) {
+    if (bytes < 0) xp_capsule_oom();
+    size_t n = ((size_t)bytes + 15) & ~(size_t)15;
+    if (n == 0) n = 16;
+    XpCapsule* c = xp_capsule_top;
+    if (!c) {
+        void* p = malloc(n);
+        if (!p) xp_capsule_oom();
+        return p;
+    }
+    XpChunk* ch = c->chunks;
+    if (!ch || ch->used + n > ch->cap) {
+        size_t cap = c->next_chunk;
+        if (cap < n) cap = n;
+        if (cap > (size_t)-1 - sizeof(XpChunk) - 16) xp_capsule_oom();
+        ch = (XpChunk*)malloc(sizeof(XpChunk) + 16 + cap);
+        if (!ch) xp_capsule_oom();
+        ch->base = (char*)(((uintptr_t)(ch + 1) + 15) & ~(uintptr_t)15);
+        ch->cap = cap;
+        ch->used = 0;
+        ch->next = c->chunks;
+        c->chunks = ch;
+        if (c->next_chunk < 1024 * 1024) c->next_chunk *= 2;
+        xp_mutex_lock(&xp_capsule_reg_mutex);
+        ch->reg_next = xp_capsule_registry;
+        xp_capsule_registry = ch;
+        xp_atomic_add(&xp_capsule_live, 1);
+        xp_mutex_unlock(&xp_capsule_reg_mutex);
+    }
+    void* p = ch->base + ch->used;
+    ch->used += n;
+    c->bytes += (int64_t)n;
+    return p;
+}
+
+/* Bytes bump-allocated by the innermost capsule (0 outside). */
+int64_t xprt_capsule_bytes(void) {
+    return xp_capsule_top ? xp_capsule_top->bytes : 0;
+}
+/* Nesting depth of capsules on this thread (0 outside). */
+int64_t xprt_capsule_depth(void) {
+    int64_t d = 0;
+    for (XpCapsule* c = xp_capsule_top; c; c = c->parent) d++;
+    return d;
+}
+
+static int xp_is_arena_ptr(const void* p) {
+    if (!p || xp_atomic_load(&xp_capsule_live) == 0) return 0;
+    uintptr_t v = (uintptr_t)p;
+    xp_mutex_lock(&xp_capsule_reg_mutex);
+    int found = 0;
+    for (XpChunk* ch = xp_capsule_registry; ch; ch = ch->reg_next) {
+        uintptr_t lo = (uintptr_t)ch->base;
+        if (v >= lo && v < lo + ch->cap) { found = 1; break; }
+    }
+    xp_mutex_unlock(&xp_capsule_reg_mutex);
+    return found;
+}
+
+/* Core aggregate allocation wrappers. Inside a capsule these
+   bump-allocate; outside they are malloc/calloc exactly as
+   before. xp_free of an arena pointer is a no-op (bulk exit
+   reclaims it); xp_realloc of one copies into a fresh block
+   (arena while a capsule is active, heap otherwise). */
+static void* xp_alloc(size_t n) { return xprt_capsule_alloc((int64_t)n); }
+static void* xp_calloc(size_t n) {
+    void* p = xp_alloc(n);
+    memset(p, 0, n);
+    return p;
+}
+static void xp_free(void* p) {
+    if (p && !xp_is_arena_ptr(p)) free(p);
+}
+static void* xp_realloc(void* p, size_t old_n, size_t new_n) {
+    if (!p) return xp_alloc(new_n);
+    if (!xp_is_arena_ptr(p)) {
+        void* q = realloc(p, new_n);
+        if (!q) xp_capsule_oom();
+        return q;
+    }
+    void* q = xp_alloc(new_n);
+    memcpy(q, p, old_n < new_n ? old_n : new_n);
+    return q;
+}
+
+
+// ─────────────────────────────────────────────────────────────
 // XpStr
 // ─────────────────────────────────────────────────────────────
 #define XP_STR_INITIAL_CAP 16
@@ -219,7 +383,7 @@ static XpStr* xpstr_alloc(int64_t cap) {
        header maps) pay one malloc per string, not two. The
        buffer always sits right after the header; append growth
        reallocs the whole block and returns the new pointer. */
-    XpStr* s = (XpStr*)malloc(sizeof(XpStr) + (size_t)(cap + 1));
+    XpStr* s = (XpStr*)xp_alloc(sizeof(XpStr) + (size_t)(cap + 1));
     s->data = (char*)(s + 1);
     s->data[0] = '\0';
     s->len = 0;
@@ -378,7 +542,8 @@ XpStr* xprt_str_append_cstr(XpStr* a, const char* b, int64_t blen) {
                            ? (int64_t)(bp - dp) : -1;
         int64_t cap = a->cap > 0 ? a->cap : XP_STR_INITIAL_CAP;
         while (cap < need) cap *= 2;
-        a = (XpStr*)realloc(a, sizeof(XpStr) + (size_t)(cap + 1));
+        a = (XpStr*)xp_realloc(a, sizeof(XpStr) + (size_t)(a->cap + 1),
+                                sizeof(XpStr) + (size_t)(cap + 1));
         a->data = (char*)(a + 1);
         a->cap = cap;
         if (boff >= 0) b = a->data + boff;
@@ -504,8 +669,8 @@ XpStr* xprt_str_replace(XpStr* s, XpStr* from, XpStr* to) {
 
 void xprt_str_free(XpStr* s) {
     if (!s) return;
-    if (s->data != (char*)(s + 1)) free(s->data);
-    free(s);
+    if (s->data != (char*)(s + 1)) xp_free(s->data);
+    xp_free(s);
 }
 
 void xprt_str_retain(XpStr* s) {
@@ -520,7 +685,12 @@ void xprt_str_release(XpStr* s) {
    [int64 refcount][void (*dtor)(void*)][captures...]. */
 typedef struct { int64_t refcount; void (*dtor)(void*); } XpEnvHeader;
 void* xprt_env_alloc_dtor(int64_t bytes, void (*dtor)(void* env)) {
-    XpEnvHeader* base = (XpEnvHeader*)calloc(1, sizeof(XpEnvHeader) + (size_t)bytes);
+    /* A destructor-bearing env stays on the heap even inside a
+       capsule: bulk exit must not skip the destructor (the
+       transpiler stores a std::function in such an env). */
+    XpEnvHeader* base = dtor
+        ? (XpEnvHeader*)calloc(1, sizeof(XpEnvHeader) + (size_t)bytes)
+        : (XpEnvHeader*)xp_calloc(sizeof(XpEnvHeader) + (size_t)bytes);
     base->refcount = 0;
     base->dtor = dtor;
     return base + 1;
@@ -536,7 +706,7 @@ void xprt_env_release(void* env) {
     XpEnvHeader* h = &((XpEnvHeader*)env)[-1];
     if (xp_atomic_add(&h->refcount, -1) <= 0) {
         if (h->dtor) h->dtor(env);
-        free(h);
+        xp_free(h);
     }
 }
 
@@ -547,7 +717,7 @@ void xprt_closure_release(void* box) {
     if (xp_atomic_add(&h->refcount, -1) <= 0) {
         void* env = ((void**)box)[1];
         xprt_env_release(env);
-        free(h);
+        xp_free(h);
     }
 }
 
@@ -628,15 +798,15 @@ static void xpflux_notify(XpFluxImpl* fl) {
 }
 
 XpFlux xprt_flux_new_int(int64_t v) {
-    XpFluxImpl* f = (XpFluxImpl*)calloc(1, sizeof(XpFluxImpl));
+    XpFluxImpl* f = (XpFluxImpl*)xp_calloc(sizeof(XpFluxImpl));
     f->tag = 0; f->i = v; return f;
 }
 XpFlux xprt_flux_new_float(double v) {
-    XpFluxImpl* f = (XpFluxImpl*)calloc(1, sizeof(XpFluxImpl));
+    XpFluxImpl* f = (XpFluxImpl*)xp_calloc(sizeof(XpFluxImpl));
     f->tag = 1; f->f = v; return f;
 }
 XpFlux xprt_flux_new_str(XpStr* v) {
-    XpFluxImpl* f = (XpFluxImpl*)calloc(1, sizeof(XpFluxImpl));
+    XpFluxImpl* f = (XpFluxImpl*)xp_calloc(sizeof(XpFluxImpl));
     f->tag = 2; f->s = v ? xprt_str_new(v->data) : xprt_str_new(""); return f;
 }
 void xprt_flux_set_int(XpFlux f, int64_t v) {
@@ -661,22 +831,25 @@ void xprt_flux_subscribe(XpFlux f, XpFluxCb cb) {
 void xprt_flux_free(XpFlux f) {
     XpFluxImpl* fl = (XpFluxImpl*)f;
     if (fl->tag == 2) xprt_str_free(fl->s);
-    free(fl);
+    xp_free(fl);
 }
 
 // ─────────────────────────────────────────────────────────────
 // XpVec
 // ─────────────────────────────────────────────────────────────
 XpVec* xprt_vec_new(void) {
-    XpVec* v = (XpVec*)malloc(sizeof(XpVec));
+    XpVec* v = (XpVec*)xp_alloc(sizeof(XpVec));
     v->cap = 8; v->len = 0;
-    v->data = (uint64_t*)malloc(sizeof(uint64_t) * 8);
+    v->data = (uint64_t*)xp_alloc(sizeof(uint64_t) * 8);
     return v;
 }
 void xprt_vec_push_word(XpVec* v, uint64_t item) {
     if (v->len == v->cap) {
+        int64_t old_cap = v->cap;
         v->cap *= 2;
-        v->data = (uint64_t*)realloc(v->data, sizeof(uint64_t) * (size_t)v->cap);
+        v->data = (uint64_t*)xp_realloc(v->data,
+            sizeof(uint64_t) * (size_t)old_cap,
+            sizeof(uint64_t) * (size_t)v->cap);
     }
     v->data[v->len++] = item;
 }
@@ -709,17 +882,17 @@ uint64_t xprt_vec_pop_word(XpVec* v) {
     return v->data[--v->len];
 }
 int64_t xprt_vec_len(XpVec* v) { return v ? v->len : 0; }  /* null Vec = empty */
-void    xprt_vec_free(XpVec* v) { if (v) { free(v->data); free(v); } }
+void    xprt_vec_free(XpVec* v) { if (v) { xp_free(v->data); xp_free(v); } }
 XpVec* xprt_vec_clone(const XpVec* v) {
     // Shallow copy of the slots. Elements are 8-byte payload slots (ints,
     // bools, doubles bit-cast, or string/other pointers), so copying the
     // slot values gives the callee its own array; pointer elements still
     // alias the same pointee, which matches copying a container of
     // pointer-typed values.
-    XpVec* c = (XpVec*)malloc(sizeof(XpVec));
+    XpVec* c = (XpVec*)xp_alloc(sizeof(XpVec));
     c->cap = v->cap > 0 ? v->cap : 8;
     c->len = v->len;
-    c->data = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)c->cap);
+    c->data = (uint64_t*)xp_alloc(sizeof(uint64_t) * (size_t)c->cap);
     for (int64_t i = 0; i < v->len; i++) c->data[i] = v->data[i];
     return c;
 }
@@ -799,7 +972,7 @@ static int xp_key_eq_words(const uint64_t* a, const uint64_t* b, const char* d);
 static char* xp_strdup0(const char* s) {
     if (!s) return NULL;
     size_t n = strlen(s) + 1;
-    char* c = (char*)malloc(n);
+    char* c = (char*)xp_alloc(n);
     memcpy(c, s, n);
     return c;
 }
@@ -891,9 +1064,9 @@ static uint64_t xp_h_hash(const XpHTable* t, uint64_t key) {
 static void xp_h_init(XpHTable* t, int str_key, int64_t key_words) {
     t->ecap = 16;
     t->elen = 0;
-    t->e = (XpHEnt*)malloc((size_t)t->ecap * sizeof(XpHEnt));
+    t->e = (XpHEnt*)xp_alloc((size_t)t->ecap * sizeof(XpHEnt));
     t->icap = 16;
-    t->idx = (int64_t*)calloc((size_t)t->icap, sizeof(int64_t));
+    t->idx = (int64_t*)xp_calloc((size_t)t->icap * sizeof(int64_t));
     t->len = 0;
     t->iused = 0;
     t->str_key = str_key;
@@ -916,7 +1089,7 @@ static int64_t xp_h_find(const XpHTable* t, uint64_t key) {
 }
 static void xp_h_rehash(XpHTable* t, int64_t new_icap) {
     int64_t* old = t->idx;
-    t->idx = (int64_t*)calloc((size_t)new_icap, sizeof(int64_t));
+    t->idx = (int64_t*)xp_calloc((size_t)new_icap * sizeof(int64_t));
     t->icap = new_icap;
     t->iused = t->len;
     uint64_t mask = (uint64_t)(t->icap - 1);
@@ -926,7 +1099,7 @@ static void xp_h_rehash(XpHTable* t, int64_t new_icap) {
         while (t->idx[slot] != 0) slot = (slot + 1) & mask;
         t->idx[slot] = pos + 1;
     }
-    free(old);
+    xp_free(old);
 }
 /* Drop dense tombstones, preserving insertion order. */
 static void xp_h_compact(XpHTable* t) {
@@ -962,8 +1135,11 @@ static int xp_h_put(XpHTable* t, uint64_t key, uint64_t val) {
             first_tomb = -1;
             while (t->idx[slot] > 0) slot = (slot + 1) & mask;
         } else {
+            int64_t old_ecap = t->ecap;
             t->ecap *= 2;
-            t->e = (XpHEnt*)realloc(t->e, (size_t)t->ecap * sizeof(XpHEnt));
+            t->e = (XpHEnt*)xp_realloc(t->e,
+                (size_t)old_ecap * sizeof(XpHEnt),
+                (size_t)t->ecap * sizeof(XpHEnt));
         }
     }
     int64_t pos = t->elen++;
@@ -1015,17 +1191,17 @@ static void xp_h_clone_into(const XpHTable* src, XpHTable* dst) {
 }
 
 XpHMap* xprt_hmap_new(int64_t str_key) {
-    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    XpHTable* t = (XpHTable*)xp_alloc(sizeof(XpHTable));
     xp_h_init(t, str_key ? 1 : 0, 0);
     return t;
 }
 XpHMap* xprt_hmap_new_blob(int64_t key_words) {
-    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    XpHTable* t = (XpHTable*)xp_alloc(sizeof(XpHTable));
     xp_h_init(t, 0, key_words);
     return t;
 }
 XpHMap* xprt_hmap_new_blob_desc(const char* desc) {
-    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    XpHTable* t = (XpHTable*)xp_alloc(sizeof(XpHTable));
     xp_h_init(t, 0, 0);
     t->key_desc = xp_strdup0(desc);
     return t;
@@ -1062,7 +1238,7 @@ XpVec* xprt_hmap_values(XpHMap* m) { return xp_h_collect((XpHTable*)m, 1); }
 XpHMap* xprt_hmap_clone(const XpHMap* m) {
     if (!m) return NULL;
     const XpHTable* src = (const XpHTable*)m;
-    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    XpHTable* t = (XpHTable*)xp_alloc(sizeof(XpHTable));
     xp_h_init(t, src->str_key, src->key_words);
     t->key_desc = xp_strdup0(src->key_desc);
     xp_h_clone_into(src, t);
@@ -1071,24 +1247,24 @@ XpHMap* xprt_hmap_clone(const XpHMap* m) {
 void xprt_hmap_free(XpHMap* m) {
     if (!m) return;
     XpHTable* t = (XpHTable*)m;
-    free(t->key_desc);
-    free(t->idx);
-    free(t->e);
-    free(t);
+    xp_free(t->key_desc);
+    xp_free(t->idx);
+    xp_free(t->e);
+    xp_free(t);
 }
 
 XpHSet* xprt_hset_new(int64_t str_elem) {
-    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    XpHTable* t = (XpHTable*)xp_alloc(sizeof(XpHTable));
     xp_h_init(t, str_elem ? 1 : 0, 0);
     return t;
 }
 XpHSet* xprt_hset_new_blob(int64_t key_words) {
-    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    XpHTable* t = (XpHTable*)xp_alloc(sizeof(XpHTable));
     xp_h_init(t, 0, key_words);
     return t;
 }
 XpHSet* xprt_hset_new_blob_desc(const char* desc) {
-    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    XpHTable* t = (XpHTable*)xp_alloc(sizeof(XpHTable));
     xp_h_init(t, 0, 0);
     t->key_desc = xp_strdup0(desc);
     return t;
@@ -1108,7 +1284,7 @@ XpVec* xprt_hset_to_vec(XpHSet* s) { return xp_h_collect((XpHTable*)s, 0); }
 XpHSet* xprt_hset_clone(const XpHSet* s) {
     if (!s) return NULL;
     const XpHTable* src = (const XpHTable*)s;
-    XpHTable* t = (XpHTable*)malloc(sizeof(XpHTable));
+    XpHTable* t = (XpHTable*)xp_alloc(sizeof(XpHTable));
     xp_h_init(t, src->str_key, src->key_words);
     t->key_desc = xp_strdup0(src->key_desc);
     xp_h_clone_into(src, t);
@@ -1117,10 +1293,10 @@ XpHSet* xprt_hset_clone(const XpHSet* s) {
 void xprt_hset_free(XpHSet* s) {
     if (!s) return;
     XpHTable* t = (XpHTable*)s;
-    free(t->key_desc);
-    free(t->idx);
-    free(t->e);
-    free(t);
+    xp_free(t->key_desc);
+    xp_free(t->idx);
+    xp_free(t->e);
+    xp_free(t);
 }
 
 // ─────────────────────────────────────────────────────────────

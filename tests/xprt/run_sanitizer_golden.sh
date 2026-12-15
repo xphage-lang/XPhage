@@ -76,4 +76,24 @@ check stored_own_and_fn "$ROOT/tests/golden/memory/stored_own_and_fn.xp" "1
 1
 1
 1"
+check capsule_basic "$ROOT/tests/golden/memory/capsule_basic.xp" "nahid+aeon
+10
+nahid+aeon
+frame
+10"
+check capsule_nested_loop "$ROOT/tests/golden/memory/capsule_nested_loop.xp" "13
+16
+outer-inner
+outer"
+# Capsule arena runtime unit test (bump alloc, nesting, growth,
+# bulk exit) under the same sanitizers.
+if "$CC" -std=c11 -g -O1 -fsanitize=address,undefined \
+        -I"$ROOT/xprt" "$ROOT/tests/xprt/test_capsule_arena.c" \
+        xprt_asan.o -lpthread -lm -o capsule_arena.asan 2>/dev/null; then
+    out="$(./capsule_arena.asan 2>&1)"; rc=$?
+    if [ $rc -ne 0 ]; then echo "FAIL capsule_arena: exit $rc"; echo "$out" | head -20; fail=1
+    else echo "ok capsule_arena (ASan/UBSan/LSan clean)"; fi
+else
+    echo "FAIL capsule_arena: build"; fail=1
+fi
 exit $fail

@@ -280,6 +280,16 @@ public:
     // the keyword landed outside any C++ loop ("continue statement not within a
     // loop") and no early exit from a loop could be written on this backend.
     std::vector<std::pair<std::string, std::string>> loop_stack;
+    // Capsule nesting while lowering (Lysogen Phase 2), and the
+    // capsule depth at each enclosing loop's entry, so break /
+    // continue / return / `?` emit exactly the capsule exits
+    // they cross.
+    int capsule_depth = 0;
+    std::vector<int> loop_capsule_depths;
+    void emit_capsule_exits(int to_depth, uint32_t line = 0) {
+        for (int d = capsule_depth; d > to_depth; d--)
+            emit(IROpcode::CapsuleExit, "", {}, "", line);
+    }
 
     // Closures (Stage 4): lifted-lambda counter, named-pulse wrapper
     // cache ("name|fn_type" -> wrapper function name), and whether
@@ -996,6 +1006,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             std::string fail_val = b.new_reg();
             if (kind == 1) b.emit(IROpcode::Spawn, fail_val, {"%" + errbind}, fn_enum + "::" + fail_variant, n.span.line);
             else           b.emit(IROpcode::Spawn, fail_val, {},              fn_enum + "::" + fail_variant, n.span.line);
+            b.emit_capsule_exits(0, n.span.line);
             b.emit(IROpcode::Ret, "", {fail_val}, "", n.span.line);
 
             b.cur_blk = &b.cur_fn->new_block(lbl_ok);
@@ -1971,18 +1982,23 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
         case NodeKind::ReturnStmt: {
             std::string val = n.children.empty() ? "void" :
                               lower_expr(*n.children[0], b);
+            b.emit_capsule_exits(0, n.span.line);
             b.emit(IROpcode::Ret, "", {val}, "", n.span.line);
             break;
         }
 
         case NodeKind::BreakStmt:
-            if (!b.loop_stack.empty()) b.emit(IROpcode::Br, "", {b.loop_stack.back().second}, "", n.span.line);
-            else                       b.emit(IROpcode::Br, "", {}, "break", n.span.line);
+            if (!b.loop_stack.empty()) {
+                b.emit_capsule_exits(b.loop_capsule_depths.back(), n.span.line);
+                b.emit(IROpcode::Br, "", {b.loop_stack.back().second}, "", n.span.line);
+            } else b.emit(IROpcode::Br, "", {}, "break", n.span.line);
             break;
 
         case NodeKind::ContinueStmt:
-            if (!b.loop_stack.empty()) b.emit(IROpcode::Br, "", {b.loop_stack.back().first}, "", n.span.line);
-            else                       b.emit(IROpcode::Br, "", {}, "continue", n.span.line);
+            if (!b.loop_stack.empty()) {
+                b.emit_capsule_exits(b.loop_capsule_depths.back(), n.span.line);
+                b.emit(IROpcode::Br, "", {b.loop_stack.back().first}, "", n.span.line);
+            } else b.emit(IROpcode::Br, "", {}, "continue", n.span.line);
             break;
 
         case NodeKind::IfStmt: {
@@ -2029,8 +2045,10 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
             b.emit(IROpcode::BrCond, "", {cond, lbl_body, lbl_end});
             b.cur_blk = &b.cur_fn->new_block(lbl_body);
             b.loop_stack.push_back({lbl_cond, lbl_end});
+            b.loop_capsule_depths.push_back(b.capsule_depth);
             lower_block(*n.children[1], b);
             b.loop_stack.pop_back();
+            b.loop_capsule_depths.pop_back();
             b.emit(IROpcode::Br, "", {lbl_cond});
             b.cur_blk = &b.cur_fn->new_block(lbl_end);
             break;
@@ -2112,8 +2130,10 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
             // `continue` must still advance the loop variable, so it
             // targets the step block between body and condition.
             b.loop_stack.push_back({lbl_step, lbl_end});
+            b.loop_capsule_depths.push_back(b.capsule_depth);
             lower_block(*n.children[1], b);
             b.loop_stack.pop_back();
+            b.loop_capsule_depths.pop_back();
             b.emit(IROpcode::Br, "", {lbl_step});
             b.cur_blk = &b.cur_fn->new_block(lbl_step);
             {
@@ -2184,6 +2204,8 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                 auto saved_var_types = b.var_types;
                 auto saved_aliases = b.binding_aliases;
                 auto saved_loops = b.loop_stack;
+                int saved_capsule_depth = b.capsule_depth;
+                auto saved_loop_capsule = b.loop_capsule_depths;
                 auto saved_frames = b.scope_frames;
                 auto saved_live = b.live_global_aliases;
                 bool saved_isolation = b.name_isolation;
@@ -2194,6 +2216,8 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                 b.live_global_aliases.clear();
                 b.name_isolation = false;
                 b.loop_stack.clear();
+                b.capsule_depth = 0;
+                b.loop_capsule_depths.clear();
                 b.scope_frames.clear();
                 b.self_is_ptr = false;
                 b.begin_function(handler_name, IRType::Void, {});
@@ -2207,6 +2231,8 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                 b.name_isolation = saved_isolation;
                 b.isolated_realm = std::move(saved_realm);
                 b.loop_stack = std::move(saved_loops);
+                b.capsule_depth = saved_capsule_depth;
+                b.loop_capsule_depths = std::move(saved_loop_capsule);
                 b.scope_frames = std::move(saved_frames);
                 b.self_is_ptr = saved_self_ptr;
             }
@@ -2397,6 +2423,17 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                 lower_block(*n.children[0], b);
             break;
 
+        // Capsule arena region (Lysogen Phase 2).
+        case NodeKind::CapsuleBlock: {
+            b.emit(IROpcode::CapsuleEnter, "", {}, n.value, n.span.line);
+            b.capsule_depth++;
+            if (!n.children.empty() && n.children[0])
+                lower_block(*n.children[0], b);
+            b.capsule_depth--;
+            b.emit(IROpcode::CapsuleExit, "", {}, n.value, n.span.line);
+            break;
+        }
+
         // extern "C" pulse decls carry no body to lower here; they are
         // registered as external function declarations during the
         // top-level pass (see lower_top_level), so a bare statement-
@@ -2439,12 +2476,15 @@ struct BuilderState {
     std::vector<std::pair<std::string, std::string>> loop_stack;
     std::vector<IRBuilder::ScopeFrame> scope_frames;
     bool self_is_ptr;
+    int capsule_depth;
+    std::vector<int> loop_capsule_depths;
 };
 
 static BuilderState save_state(IRBuilder& b) {
     return {b.cur_fn, b.cur_blk, b.var_types, b.binding_aliases,
             b.live_global_aliases, b.name_isolation, b.isolated_realm,
-            b.loop_stack, b.scope_frames, b.self_is_ptr};
+            b.loop_stack, b.scope_frames, b.self_is_ptr,
+            b.capsule_depth, b.loop_capsule_depths};
 }
 static void restore_state(IRBuilder& b, BuilderState&& st) {
     b.cur_fn = st.cur_fn;
@@ -2457,6 +2497,8 @@ static void restore_state(IRBuilder& b, BuilderState&& st) {
     b.loop_stack = std::move(st.loop_stack);
     b.scope_frames = std::move(st.scope_frames);
     b.self_is_ptr = st.self_is_ptr;
+    b.capsule_depth = st.capsule_depth;
+    b.loop_capsule_depths = std::move(st.loop_capsule_depths);
 }
 
 static std::string fresh_closure_name(IRBuilder& b, const char* base) {
@@ -2568,6 +2610,8 @@ static std::string lower_lambda(const ASTNode& n, IRBuilder& b) {
     b.live_global_aliases.clear();
     b.name_isolation = false;
     b.loop_stack.clear();
+    b.capsule_depth = 0;
+    b.loop_capsule_depths.clear();
     b.scope_frames.clear();
     b.self_is_ptr = false;
     for (auto& c : captures) {

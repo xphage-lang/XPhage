@@ -1,6 +1,6 @@
 # XPhage Language Reference
 
-Status: v0.2.4. This reference lists only what the current
+Status: v0.2.3. This reference lists only what the current
 compiler implements and the golden suite (`tests/golden/`) tests. Anything
 not listed here is not part of the working language today.
 
@@ -31,6 +31,7 @@ not listed here is not part of the working language today.
 | `chronos` | `chronos ms` | Sleep for milliseconds |
 | `emit` / `absorb` | `emit "name" {}` / `absorb "name" { ... }` | Event bus (golden-tested in `tests/golden/events/`) |
 | `own` / `ref` / `mut_ref` | `param: mut_ref T` | Ownership qualifiers on parameters |
+| `capsule` | `capsule request { ... }` | Lexical arena region (Lysogen Phase 2) |
 | `?` | `expr?` | Propagate `Err`/`None` from a `Result`/`Option`-returning pulse |
 | `\|>` | `x \|> f \|> g` | Pipeline: `g(f(x))` |
 | lambda | `\|x: int\| x * 2`, `\|\| -> int { ... }` | Closure value of type `pulse(int) -> int`; captures by value (snapshot; mutated captured `shadow` persists inside the closure, shared between copies) |
@@ -138,10 +139,26 @@ pulse main() {
   XP2078 (use `keys()`/`values()`/`to_vec()`/a range).
   Closures capture by snapshot, including `ref`/`mut_ref`
   parameters. Scalars copy and never move. This is not yet a
-  lifetime/aliasing proof; later Lysogen phases (capsules,
-  handles, trust zones, layout, check elimination, Echo/FFI
-  contracts) are not implemented, and Echo thread-sharing is
-  recorded in summaries but not yet checked.
+  lifetime/aliasing proof, and Echo thread-sharing is recorded
+  in summaries but not yet checked.
+- Capsules (Lysogen Phase 2 — Capsule Ownership):
+  `capsule [name] { ... }` is a lexical arena region.
+  Aggregates allocated inside are bulk-released at capsule
+  exit (fallthrough, `break`, `continue`, scalar `return`);
+  on LLVM/Lysogen they bump-allocate from the runtime arena,
+  on transpiler/XIL the scope frees C++ values
+  deterministically — identical semantics on every backend.
+  An aggregate escaping the capsule is XP3009 (assignment,
+  return or yield to outer storage, storing into an outer
+  container, a storing callee per its summary, an `extern`
+  argument, `task_spawn`, `quantum`/`absorb` inside); scalars,
+  output and compound `str` append cross freely. Capsules
+  nest. `xphage --allocation-report` prints the inferred
+  escape class (no-escape/capsule/caller-escape/global-escape/
+  thread-escape/ffi-escape) and strategy of every aggregate
+  binding. Later Lysogen phases (handles, trust zones,
+  layout, check elimination, Echo/FFI contracts) are not
+  implemented yet.
 - Diagnostics: `error[XPxxxx]` with span/carets/help;
   `xphage --explain XPxxxx` prints the long-form explanation,
   `xphage --explain` lists the codes.

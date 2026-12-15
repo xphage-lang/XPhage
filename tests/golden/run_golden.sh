@@ -1178,6 +1178,28 @@ check_eq "Lysogen non-mutating method on ref receiver" "$(run "$DIR/memory/lys_r
 check_eq "Lysogen flux in forge field-default closure is live" "$(run "$DIR/memory/lys_flux_field_default.xp")" "42
 102"
 
+section "Lysogen Phase 2: capsule ownership (arena region, XP3009 escape)"
+check_eq "capsule basic: arena block, scalar + str-append out, break crossing" "$(run "$DIR/memory/capsule_basic.xp")" "nahid+aeon
+10
+nahid+aeon
+frame
+10"
+check_eq "capsule nested/loop/closure/forge/Map/Set, continue + return crossing" "$(run "$DIR/memory/capsule_nested_loop.xp")" "13
+16
+outer-inner
+outer"
+check_eq "XP3009 aggregate assigned out of capsule" "$(err_code "$DIR/memory/err_capsule_assign.xp")" "XP3009"
+check_eq "XP3009 aggregate returned from capsule" "$(err_code "$DIR/memory/err_capsule_return.xp")" "XP3009"
+check_eq "XP3009 aggregate pushed into outer container" "$(err_code "$DIR/memory/err_capsule_push.xp")" "XP3009"
+check_eq "XP3009 aggregate passed to storing pulse" "$(err_code "$DIR/memory/err_capsule_store_call.xp")" "XP3009"
+check_eq "XP3009 aggregate passed to extern (FFI escape)" "$(err_code "$DIR/memory/err_capsule_extern.xp")" "XP3009"
+check_eq "XP3009 aggregate passed to task_spawn" "$(err_code "$DIR/memory/err_capsule_task.xp")" "XP3009"
+check_eq "XP3009 aggregate assigned to outer-capsule binding" "$(err_code "$DIR/memory/err_capsule_nested_assign.xp")" "XP3009"
+check_eq "XP3009 closure assigned out of capsule" "$(err_code "$DIR/memory/err_capsule_closure_escape.xp")" "XP3009"
+check_eq "--explain XP3009 prints the capsule explanation" "$("$XPHAGE" --explain XP3009 2>/dev/null | head -1)" "error[XP3009]: aggregate escapes its capsule"
+check_eq "--allocation-report classifies capsule bindings" "$("$XPHAGE" --allocation-report "$DIR/memory/capsule_basic.xp" 2>/dev/null | grep -c "capsule  -> arena")" "3"
+
+
 
 section "Declarative .xui lowering + flux observer (compiler-native, stub engine)"
 XUI_EXP="root=0 count=0 wifi=1

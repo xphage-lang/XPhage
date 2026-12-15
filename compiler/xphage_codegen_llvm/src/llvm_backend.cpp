@@ -255,8 +255,44 @@ public:
     std::unordered_map<std::string, std::string> use_aliases;
 
     // Loop stack for break/continue
-    struct LoopInfo { BasicBlock* cond; BasicBlock* end; };
+    struct LoopInfo { BasicBlock* cond; BasicBlock* end; int capsule_depth = 0; };
     std::vector<LoopInfo> loop_stack;
+    // Capsule arena nesting (Lysogen Phase 2); exits are emitted
+    // on every path crossing a capsule boundary.
+    int capsule_depth_ = 0;
+    // Owned slots that existed at each capsule entry. Slots
+    // created inside a capsule hold arena values: at exit they
+    // are nulled (bulk release owns them) and dropped from
+    // cur_owned_, except closure slots, released first so the
+    // env destructor runs while the arena is live.
+    std::vector<std::unordered_set<Value*>> capsule_owned_;
+    void emit_capsule_exit_one(bool pop_state = true, int level = -1) {
+        if (!capsule_owned_.empty()) {
+            size_t idx = level >= 0 ? (size_t)level
+                                    : capsule_owned_.size() - 1;
+            if (idx < capsule_owned_.size()) {
+                auto pre = capsule_owned_[idx];
+                if (pop_state) capsule_owned_.pop_back();
+                std::vector<OwnedSlot> keep;
+                for (auto& o : cur_owned_) {
+                    if (pre.count(o.slot)) { keep.push_back(o); continue; }
+                    if (xphage::fntype::is_fn_type(o.src))
+                        destroy_value(B.CreateLoad(o.ty, o.slot), o.src);
+                    B.CreateStore(Constant::getNullValue(o.ty), o.slot);
+                }
+                if (pop_state) cur_owned_ = std::move(keep);
+            }
+        }
+        B.CreateCall(xprt("xprt_capsule_exit", B.getVoidTy(), {}));
+    }
+    // Crossing exits (break/continue/return/`?`) are alternative
+    // paths to the block-end exit still to be generated: emit
+    // the nulling + exit call without mutating compile-time
+    // owned state.
+    void emit_capsule_exits(int to_depth) {
+        for (int d = capsule_depth_; d > to_depth; d--)
+            emit_capsule_exit_one(false, d - 1);
+    }
 
     // xprt external function cache
     std::unordered_map<std::string, FunctionCallee> xprt_cache;
@@ -1797,6 +1833,10 @@ public:
         auto saved_self = self_forge_;
         auto saved_copyouts = cur_copyouts_;
         auto saved_loops = loop_stack;
+        int saved_capsule_depth = capsule_depth_;
+        auto saved_capsule_owned = capsule_owned_;
+        capsule_depth_ = 0;
+        capsule_owned_.clear();
         auto saved_owned = cur_owned_;
         bool saved_owned_active = owned_active_;
         auto saved_temps = temp_scopes_;
@@ -1867,6 +1907,8 @@ public:
         self_forge_ = saved_self;
         cur_copyouts_ = saved_copyouts;
         loop_stack = saved_loops;
+        capsule_depth_ = saved_capsule_depth;
+        capsule_owned_ = saved_capsule_owned;
         cur_owned_ = saved_owned;
         owned_active_ = saved_owned_active;
         temp_scopes_ = saved_temps;
@@ -5494,6 +5536,7 @@ public:
         }
         emit_copy_outs();   // a `mut_ref` forge param mutated before `?` must reach the caller
         emit_owned_releases();
+        emit_capsule_exits(0);
         B.CreateRet(B.CreateLoad(re.type, rslot, "q_ret_val"));
 
         // Success: the payload is the value of the whole `?` expression.
@@ -5902,6 +5945,7 @@ public:
                     // whatever garbage the caller read.
                     emit_copy_outs();
                     emit_owned_releases();
+                    emit_capsule_exits(0);
                     Type* rt = fn->getReturnType();
                     if (rt->isVoidTy()) B.CreateRetVoid();
                     else B.CreateRet(Constant::getNullValue(rt));
@@ -5981,17 +6025,24 @@ public:
                     }
                     emit_copy_outs();
                     emit_owned_releases();
+                    emit_capsule_exits(0);
                     B.CreateRet(v);
                 }
                 break;
             }
 
             case NodeKind::BreakStmt:
-                if (!loop_stack.empty()) B.CreateBr(loop_stack.back().end);
+                if (!loop_stack.empty()) {
+                    emit_capsule_exits(loop_stack.back().capsule_depth);
+                    B.CreateBr(loop_stack.back().end);
+                }
                 break;
 
             case NodeKind::ContinueStmt:
-                if (!loop_stack.empty()) B.CreateBr(loop_stack.back().cond);
+                if (!loop_stack.empty()) {
+                    emit_capsule_exits(loop_stack.back().capsule_depth);
+                    B.CreateBr(loop_stack.back().cond);
+                }
                 break;
 
             // ── if / elif / else ──────────────────────────────
@@ -6057,6 +6108,10 @@ public:
                 auto saved_scopes = scopes;
                 auto saved_self = self_forge_;
                 auto saved_loops = loop_stack;
+                int saved_capsule_depth = capsule_depth_;
+                auto saved_capsule_owned = capsule_owned_;
+                capsule_depth_ = 0;
+                capsule_owned_.clear();
                 scopes = {saved_scopes.empty() ? Scope() : saved_scopes[0]};
                 self_forge_.clear();
                 loop_stack.clear();
@@ -6085,6 +6140,8 @@ public:
                 scopes = saved_scopes;
                 self_forge_ = saved_self;
                 loop_stack = saved_loops;
+                capsule_depth_ = saved_capsule_depth;
+                capsule_owned_ = saved_capsule_owned;
                 B.restoreIP(saved); // restore builder
 
                 // Register handler at startup
@@ -6123,6 +6180,22 @@ public:
             case NodeKind::Block:
                 gen_block(n, fn);
                 break;
+
+            case NodeKind::CapsuleBlock: {
+                B.CreateCall(xprt("xprt_capsule_enter", B.getVoidTy(), {}));
+                capsule_depth_++;
+                std::unordered_set<Value*> pre;
+                for (auto& o : cur_owned_) pre.insert(o.slot);
+                capsule_owned_.push_back(std::move(pre));
+                if (!n.children.empty() && n.children[0])
+                    gen_block(*n.children[0], fn);
+                capsule_depth_--;
+                if (!xp_has_terminator(B.GetInsertBlock()))
+                    emit_capsule_exit_one();
+                else if (!capsule_owned_.empty())
+                    capsule_owned_.pop_back();
+                break;
+            }
 
             default:
                 throw std::runtime_error("statement kind " +
@@ -6219,7 +6292,7 @@ public:
         BasicBlock* body_bb = BasicBlock::Create(ctx,"while_body",fn);
         BasicBlock* end_bb  = BasicBlock::Create(ctx,"while_end",fn);
 
-        loop_stack.push_back({cond_bb, end_bb});
+        loop_stack.push_back({cond_bb, end_bb, capsule_depth_});
         B.CreateBr(cond_bb);
         B.SetInsertPoint(cond_bb);
         push_temp_scope();
@@ -6263,7 +6336,7 @@ public:
             B.CreateStore(limit, lim_var);
             push_scope();
             def_var(n.value, loop_var, LT);
-            loop_stack.push_back({step_bb, end_bb});
+            loop_stack.push_back({step_bb, end_bb, capsule_depth_});
             B.CreateBr(cond_bb);
             B.SetInsertPoint(cond_bb);
             Value* cur = B.CreateLoad(LT, loop_var, "cur");
@@ -6300,7 +6373,7 @@ public:
             push_scope();
             def_var(n.value, loop_var, ET);
             if (needs_src(elem)) def_var_src(n.value, elem);
-            loop_stack.push_back({step_bb, end_bb});
+            loop_stack.push_back({step_bb, end_bb, capsule_depth_});
             B.CreateBr(cond_bb);
             B.SetInsertPoint(cond_bb);
             Value* idx = B.CreateLoad(B.getInt64Ty(), idx_var, "for_i");
@@ -7606,6 +7679,11 @@ public:
                 case NodeKind::ExternDecl:
                     gen_extern(*top);
                     break;
+
+                case NodeKind::CapsuleBlock: {
+                    if (implicit_main) gen_stmt(*top, implicit_main);
+                    break;
+                }
 
                 case NodeKind::UnsafeBlock: {
                     // Transparent: lower the inner declarations/statements

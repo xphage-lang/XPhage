@@ -1,0 +1,7 @@
+extern "C" pulse puts(s: str) -> int
+pulse main() {
+    capsule work {
+        atom body = "hello"
+        beam puts(body)
+    }
+}

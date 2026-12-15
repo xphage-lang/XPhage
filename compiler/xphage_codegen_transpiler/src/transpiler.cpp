@@ -845,6 +845,22 @@ public:
         // every backend. Declared here (not via xprt.h) because
         // generated code does not include the runtime header.
         hdr << "extern \"C\" void xprt_args_init(int argc, char** argv);\n";
+        hdr << R"XP_CAPSULE_GUARD(
+// -- capsule guard (Lysogen Phase 2): entering a `capsule` block
+// pushes an arena; leaving it by any path (fallthrough, break,
+// continue, return, exception) bulk-releases it. Aggregate
+// values on this backend are C++ values freed deterministically
+// at scope exit; xprt allocations made inside (closure boxes)
+// are arena-backed exactly as on the native backends.
+extern "C" void xprt_capsule_enter(void);
+extern "C" void xprt_capsule_exit(void);
+struct _xp_capsule_guard {
+    _xp_capsule_guard() { xprt_capsule_enter(); }
+    ~_xp_capsule_guard() { xprt_capsule_exit(); }
+    _xp_capsule_guard(const _xp_capsule_guard&) = delete;
+    _xp_capsule_guard& operator=(const _xp_capsule_guard&) = delete;
+};
+)XP_CAPSULE_GUARD";
         hdr << R"XP_TASK_BOX(
 // -- task closure box: the C ABI of a `pulse() -> int` value crossing
 // an extern "C" boundary (task_spawn / task_with_lock). The box is
@@ -1452,6 +1468,7 @@ private:
     TranspilerConfig cfg_;
     std::unordered_set<std::string> imports_;
     int indent_level_ = 0;
+    int capsule_counter_ = 0;
     // Per extern function name, which positional parameters are
     // `str`-typed (and therefore need .c_str() at the call site,
     // since extern "C" functions take const char* not std::string).
@@ -2924,6 +2941,32 @@ private:
         return s.str();
     }
 
+    // ── Capsule block (Lysogen Phase 2) ───────────────────────
+    // A scoped block whose first declaration is the arena guard:
+    // every exit path runs the guard destructor, so the arena
+    // is bulk-released exactly at the capsule boundary.
+    std::string emit_capsule(const ASTNode& n) {
+        std::ostringstream s;
+        s << "{\n";
+        indent_level_++;
+        s << indent() << "_xp_capsule_guard _xp_capsule_"
+          << capsule_counter_++ << ";";
+        if (!n.value.empty()) s << "  // capsule " << n.value;
+        s << "\n";
+        if (!n.children.empty() && n.children[0]) {
+            rename_scopes_.emplace_back();
+            for (auto& child : n.children[0]->children) {
+                if (!child) continue;
+                emit_line_directive(s, *child);
+                s << indent() << emit_stmt(*child) << "\n";
+            }
+            rename_scopes_.pop_back();
+        }
+        indent_level_--;
+        s << indent() << "}";
+        return s.str();
+    }
+
     // ── Source Map: #line directives ──────────────────────────
     // Emits a `#line N "file"` directive immediately before a
     // statement, when that statement carries real source-location
@@ -3007,6 +3050,7 @@ private:
             case NodeKind::RealmDecl:   return emit_realm(n);
             case NodeKind::ExternDecl:  return emit_extern(n);
             case NodeKind::UnsafeBlock: return n.children.empty() ? "{}" : emit_block(*n.children[0]);
+            case NodeKind::CapsuleBlock: return emit_capsule(n);
             default:
                 return "/* unknown stmt kind " + std::to_string((int)n.kind) + " */;";
         }
@@ -6943,6 +6987,14 @@ private:
                 return;
             }
 
+            case IROpcode::CapsuleEnter:
+                s << "    xprt_capsule_enter();";
+                if (!ins.extra.empty()) s << "  // capsule " << ins.extra;
+                s << "\n";
+                return;
+            case IROpcode::CapsuleExit:
+                s << "    xprt_capsule_exit();\n";
+                return;
             case IROpcode::Nop:
             case IROpcode::Unreachable:
             default:
@@ -7400,6 +7452,17 @@ TranspilerResult transpile_ir(const xphage::ir::IRModule& mod,
         // module's os_argc/os_arg/os_args read the same values on
         // every backend.
         s << "extern \"C\" void xprt_args_init(int argc, char** argv);\n\n";
+        s << R"XP_CAPSULE_GUARD(
+// -- capsule guard (Lysogen Phase 2): see the transpiler preamble.
+extern "C" void xprt_capsule_enter(void);
+extern "C" void xprt_capsule_exit(void);
+struct _xp_capsule_guard {
+    _xp_capsule_guard() { xprt_capsule_enter(); }
+    ~_xp_capsule_guard() { xprt_capsule_exit(); }
+    _xp_capsule_guard(const _xp_capsule_guard&) = delete;
+    _xp_capsule_guard& operator=(const _xp_capsule_guard&) = delete;
+};
+)XP_CAPSULE_GUARD";
         s << R"XP_TASK_BOX(
 // -- task closure box: the C ABI of a `pulse() -> int` value crossing
 // an extern "C" boundary (task_spawn / task_with_lock). The box is

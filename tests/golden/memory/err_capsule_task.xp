@@ -1,0 +1,8 @@
+~link "task"
+pulse main() {
+    capsule work {
+        atom body = "hello"
+        atom h = task_spawn(|| -> int { return body.len() })
+        beam task_join(h)
+    }
+}

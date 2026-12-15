@@ -82,6 +82,7 @@ enum TokenType {
 
     // ── Phase 6 Keywords ──────────────────────────────────────
     ENUM,       // enum type declaration
+    CAPSULE,    // capsule [name] { } region block (Lysogen Phase 2)
 
     // ── Fusion UI Components ─────────────────────────────────
     FUSION,     // UI component declaration
@@ -253,6 +254,10 @@ enum class NodeKind {
     YieldStmt,      // yield expr
     ExprStmt,       // standalone expression
     UnsafeBlock,    // unsafe { body }  (raw pointer / FFI block, transparent to codegen)
+    CapsuleBlock,   // capsule [name] { body } — value=name (may be empty),
+                    // children[0]=Block. Aggregate allocations inside are
+                    // arena-backed and bulk-released at block exit;
+                    // XP3009 forbids an aggregate escaping the capsule.
 
     // ── UI Declarations ───────────────────────────────────────
     FusionDecl,     // fusion Name { body }

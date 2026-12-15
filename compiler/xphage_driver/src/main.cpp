@@ -69,6 +69,7 @@ R"(Usage:
                          --export=<pulse> exports a pulse to the
                          host, e.g. for a browser shell)
   )" << prog << R"( --explain XP3001             Explain a diagnostic code
+  )" << prog << R"( --allocation-report <files...>  Lysogen escape-class report
   )" << prog << R"( --libs                       List stdlib modules
   )" << prog << R"( --version                    Show version
   )" << prog << R"( -O / -O3                     Optimise
@@ -347,6 +348,7 @@ int main(int argc, char* argv[]) {
         if (a == "-v" || a == "--verbose") { cfg.verbose  = true; continue; }
         if (a == "-O" || a == "-O3")       { cfg.optimize = true; continue; }
         if (a == "--emit=cpp")  { cfg.emit = EmitKind::Transpiled; continue; }
+        if (a == "--allocation-report") { cfg.allocation_report = true; continue; }
         if (a == "--emit=ir")   { cfg.emit = EmitKind::IR;         continue; }
         if (a == "--emit=ast")  { cfg.emit = EmitKind::AST;        continue; }
         if (a == "--emit=llvm") { cfg.emit = EmitKind::LLVMir;  cfg.backend = Backend::LLVM; continue; }

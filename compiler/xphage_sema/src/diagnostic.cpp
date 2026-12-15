@@ -459,6 +459,28 @@ const Explanation kExplanations[] = {
      "container. Iterating `m.keys()`/`m.values()` counts as\n"
      "iterating `m`. For a borrow whose origin moved, bind a\n"
      "copy before the move or re-borrow afterwards."},
+    {"XP3009", "aggregate escapes its capsule",
+     "A `capsule` block is a memory region: aggregate values\n"
+     "(str, Vec, Map, Set, forge, enum, closure) allocated inside\n"
+     "it live in an arena and are released in bulk when the\n"
+     "capsule ends. Nothing aggregate may escape, or it would\n"
+     "point into released arena memory:\n\n"
+     "    shadow out = \"\"\n"
+     "    capsule request {\n"
+     "        atom body = build_response()\n"
+     "        out = body          // XP3009\n"
+     "    }\n\n"
+     "Scalars and output cross the boundary freely, and compound\n"
+     "str append (`out += body`) copies bytes into the target's\n"
+     "own buffer, so it is allowed. The same rule covers\n"
+     "returning or yielding an aggregate from inside a capsule,\n"
+     "pushing one into an outer container, passing one to a\n"
+     "pulse that stores it, to an extern (FFI) function, or to\n"
+     "a task, and starting `quantum`/`absorb` inside a capsule.\n"
+     "Compute a scalar result inside and store that, beam the\n"
+     "value inside, or allocate outside the capsule and mutate\n"
+     "it there. `xphage --allocation-report` shows how every\n"
+     "aggregate binding was classified."}
 };
 
 } // namespace

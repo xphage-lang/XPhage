@@ -107,6 +107,7 @@ private:
     ASTNodePtr parse_extern_decl();
     ASTNodePtr parse_one_extern_pulse(const std::string& abi, uint32_t ln);
     ASTNodePtr parse_unsafe_block();
+    ASTNodePtr parse_capsule_block();
     ASTNodePtr parse_fusion_decl();
     ASTNodePtr parse_strand_decl();
     ASTNodePtr parse_enum_decl();

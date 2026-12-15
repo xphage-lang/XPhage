@@ -1,0 +1,8 @@
+pulse main() {
+    shadow f: pulse() -> int = || -> int { return 1 }
+    capsule work {
+        atom body = "hello"
+        f = || -> int { return body.len() }
+    }
+    beam f()
+}

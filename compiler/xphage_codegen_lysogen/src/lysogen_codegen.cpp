@@ -1874,6 +1874,13 @@ struct FnGen {
     // so only the handle is freed (xprt_vec_free), never the
     // elements.
     std::unordered_set<std::string> agg_handle_slots;
+    // Capsule arena (Lysogen Phase 2): slots alloca'd inside each
+    // enclosing capsule. At capsule exit they are nulled (the
+    // arena bulk-releases their values, so the frame-exit
+    // deterministic free must see null), except closure slots,
+    // which are released first so the env destructor runs while
+    // the arena is still live.
+    std::vector<std::unordered_set<std::string>> capsule_slots_;
     std::string env_param_;
     int32_t frame_size = 0;
     std::string err;
@@ -2987,6 +2994,18 @@ struct FnGen {
         lit_depth_++;
         bool ok = emit_instr_inner(ins);
         lit_depth_--;
+        // Capsule arena: a str/agg/closure temporary produced
+        // inside a capsule holds an arena pointer; record its
+        // slot so capsule exit nulls it before bulk release
+        // (otherwise the frame-exit release frees arena memory).
+        if (ok && !capsule_slots_.empty() && !ins.dest.empty()) {
+            auto it = reg_type.find(reg_name(ins.dest));
+            if (it != reg_type.end() &&
+                (it->second.kind == Kind::Str ||
+                 it->second.kind == Kind::Agg ||
+                 it->second.kind == Kind::Closure))
+                capsule_slots_.back().insert(reg_name(ins.dest));
+        }
         // Ret releases its literal temporaries before the
         // epilogue (emit_ret); Br/BrCond carry no str literal.
         if (ok && ins.op != IROpcode::Ret) release_lit_temps();
@@ -3004,6 +3023,7 @@ struct FnGen {
                 VType t = operand_type(ins.dest);
                 if (t.kind == Kind::Unsupported) return unsup(t.name);
                 std::string n = reg_name(ins.dest);
+                if (!capsule_slots_.empty()) capsule_slots_.back().insert(n);
                 if (owned_kind(t.kind) && slot.count(n) && !captures_.count(n)) {
                     e().load_slot(0, slot[n]);
                     release_rax(t.kind);
@@ -3106,6 +3126,30 @@ struct FnGen {
             }
             case IROpcode::Ret: return emit_ret(ins);
             case IROpcode::Beam: return emit_beam(ins);
+            case IROpcode::CapsuleEnter:
+                capsule_slots_.emplace_back();
+                return emit_call("xprt_capsule_enter", {}, false);
+            case IROpcode::CapsuleExit: {
+                if (!capsule_slots_.empty()) {
+                    for (auto& n : capsule_slots_.back()) {
+                        if (!slot.count(n) || captures_.count(n)) continue;
+                        auto it = reg_type.find(n);
+                        if (it != reg_type.end() &&
+                            it->second.kind == Kind::Closure) {
+                            e().load_slot(0, slot[n]);
+                            release_rax(Kind::Closure);
+                        }
+                        e().mov_imm32(0, 0);
+                        e().store_slot(slot[n], 0);
+                    }
+                    // A crossing exit (break/return, extra empty)
+                    // is an alternative path to the block-end exit
+                    // still to be emitted: process slots but keep
+                    // the compile-time frame for that exit.
+                    if (!ins.extra.empty()) capsule_slots_.pop_back();
+                }
+                return emit_call("xprt_capsule_exit", {}, false);
+            }
             case IROpcode::Call: case IROpcode::TailCall: return emit_call_instr(ins);
             case IROpcode::Add: case IROpcode::Sub: case IROpcode::Mul:
             case IROpcode::Div: case IROpcode::Mod:
@@ -4711,6 +4755,13 @@ struct FnGenArm {
     // so only the handle is freed (xprt_vec_free), never the
     // elements.
     std::unordered_set<std::string> agg_handle_slots;
+    // Capsule arena (Lysogen Phase 2): slots alloca'd inside each
+    // enclosing capsule. At capsule exit they are nulled (the
+    // arena bulk-releases their values, so the frame-exit
+    // deterministic free must see null), except closure slots,
+    // which are released first so the env destructor runs while
+    // the arena is still live.
+    std::vector<std::unordered_set<std::string>> capsule_slots_;
     std::string env_param_;
     int32_t frame_size = 0;
     int label_counter = 0;
@@ -5756,6 +5807,18 @@ struct FnGenArm {
         lit_depth_++;
         bool ok = emit_instr_inner(ins);
         lit_depth_--;
+        // Capsule arena: a str/agg/closure temporary produced
+        // inside a capsule holds an arena pointer; record its
+        // slot so capsule exit nulls it before bulk release
+        // (otherwise the frame-exit release frees arena memory).
+        if (ok && !capsule_slots_.empty() && !ins.dest.empty()) {
+            auto it = reg_type.find(reg_name(ins.dest));
+            if (it != reg_type.end() &&
+                (it->second.kind == Kind::Str ||
+                 it->second.kind == Kind::Agg ||
+                 it->second.kind == Kind::Closure))
+                capsule_slots_.back().insert(reg_name(ins.dest));
+        }
         if (ok && ins.op != IROpcode::Ret) release_lit_temps();
         else lit_temps_.clear();
         return ok;
@@ -5770,6 +5833,7 @@ struct FnGenArm {
                 VType t = operand_type(ins.dest);
                 if (t.kind == Kind::Unsupported) return unsup(t.name);
                 std::string n = reg_name(ins.dest);
+                if (!capsule_slots_.empty()) capsule_slots_.back().insert(n);
                 if (owned_kind(t.kind) && slot.count(n) && !captures_.count(n)) {
                     load_slot(0, slot[n]);
                     release_x0(t.kind);
@@ -5859,6 +5923,25 @@ struct FnGenArm {
             }
             case IROpcode::Ret: return emit_ret(ins);
             case IROpcode::Beam: return emit_beam(ins);
+            case IROpcode::CapsuleEnter:
+                capsule_slots_.emplace_back();
+                return emit_call("xprt_capsule_enter", {});
+            case IROpcode::CapsuleExit: {
+                if (!capsule_slots_.empty()) {
+                    for (auto& n : capsule_slots_.back()) {
+                        if (!slot.count(n) || captures_.count(n)) continue;
+                        auto it = reg_type.find(n);
+                        if (it != reg_type.end() &&
+                            it->second.kind == Kind::Closure) {
+                            load_slot(0, slot[n]);
+                            release_x0(Kind::Closure);
+                        }
+                        store_slot(slot[n], 31); // xzr
+                    }
+                    if (!ins.extra.empty()) capsule_slots_.pop_back();
+                }
+                return emit_call("xprt_capsule_exit", {});
+            }
             case IROpcode::Call: case IROpcode::TailCall:
                 return emit_call_instr(ins);
             case IROpcode::Add: case IROpcode::Sub: case IROpcode::Mul:

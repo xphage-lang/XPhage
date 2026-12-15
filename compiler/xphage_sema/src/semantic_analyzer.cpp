@@ -85,6 +85,8 @@ static std::string literal_type_of(const ASTNode& e) {
 void SemanticAnalyzer::declare_sym(Symbol sym) {
     sym.decl_boundary = current_boundary();
     sym.decl_loop_depth = loop_depth_;
+    sym.capsule_depth = capsule_depth_;
+    note_alloc_binding(sym);
     symtab_.declare(std::move(sym));
 }
 
@@ -1283,12 +1285,14 @@ namespace {
 
 struct LysSources {
     std::set<int> params;
+    std::set<int> value_params; // by-value/own param copies
     bool self = false;
     bool global = false;
     bool local = false;
     bool unknown = false;
     void merge(const LysSources& o) {
         params.insert(o.params.begin(), o.params.end());
+        value_params.insert(o.value_params.begin(), o.value_params.end());
         self = self || o.self;
         global = global || o.global;
         local = local || o.local;
@@ -1325,6 +1329,7 @@ bool lys_summary_equal(const Summary& a, const Summary& b) {
            a.return_unknown == b.return_unknown &&
            a.mutates_params == b.mutates_params &&
            a.escapes_params == b.escapes_params &&
+           a.stores_params == b.stores_params &&
            a.moves_params == b.moves_params &&
            a.mutates_self == b.mutates_self &&
            a.thread_share == b.thread_share;
@@ -1780,8 +1785,10 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                                 std::string q = qualifier_of(b->type);
                                 if (q == "ref" || q == "mut_ref")
                                     out.params.insert(b->param_idx);
-                                else
+                                else {
                                     out.local = true; // own/by-value copy dies here
+                                    out.value_params.insert(b->param_idx);
+                                }
                                 return out;
                             }
                             case LysBinding::Self: out.self = true; return out;
@@ -1853,6 +1860,8 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
 
         auto note_escape = [&](const LysSources& src, int share) {
             for (int idx : src.params) sum.escapes_params.insert(idx);
+            for (int idx : src.params) sum.stores_params.insert(idx);
+            for (int idx : src.value_params) sum.stores_params.insert(idx);
             if (!src.params.empty() || src.self || src.global)
                 sum.thread_share = std::max(sum.thread_share, share);
         };
@@ -2394,6 +2403,9 @@ AnalysisResult SemanticAnalyzer::analyze(Program& prog) {
     return_types_stack_.clear();
     inferring_lambda_ret_ = 0;
     deferred_propagate_.clear();
+    capsule_depth_ = 0;
+    capsule_names_.clear();
+    alloc_entries_.clear();
     // An explicit `pulse main` means top-level statements do NOT run
     // (every backend drops them), so a top-level closure binding
     // would have no storage — check_stmt rejects it by name.
@@ -2411,6 +2423,7 @@ AnalysisResult SemanticAnalyzer::analyze(Program& prog) {
 
     AnalysisResult result;
     result.diagnostics = diags_;
+    result.allocation_report = build_allocation_report();
     for (auto& d : diags_) {
         if (d.severity == Severity::Error) { result.ok = false; break; }
     }
@@ -3246,6 +3259,16 @@ void SemanticAnalyzer::check_propagate(const ASTNodePtr& expr) {
         deferred_propagate_.push_back(expr);
         return;
     }
+
+    // XP3009: `?` returns early from the enclosing pulse; from
+    // inside a capsule that return carries an aggregate enum
+    // allocated in the arena.
+    if (capsule_depth_ > 0 && !current_fn_ret_.empty() &&
+        !lys_is_scalar(current_fn_ret_) &&
+        qualifier_of(current_fn_ret_) != "ref" &&
+        qualifier_of(current_fn_ret_) != "mut_ref")
+        capsule_escape_error(expr->span,
+            "propagating with `?` from inside a capsule");
 
     // 2. That pulse must itself return a Result-like / Option-like enum.
     TryShape fn_shape = try_shape_of(current_fn_ret_);
@@ -4208,6 +4231,20 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
             std::string ret_type = "void";
             if (!stmt->children.empty() && stmt->children[0]) {
                 ret_type = check_expr(stmt->children[0], current_fn_ret_);
+                // XP3009: an aggregate returned from inside a
+                // capsule would point into the arena after bulk
+                // release. Scalar returns cross freely; a ref
+                // return rooted at a parameter/global is fine
+                // (XP3005 already rejects a ref to a local).
+                if (capsule_depth_ > 0 && !lys_is_scalar(ret_type) &&
+                    ret_type != "auto" && !ret_type.empty() &&
+                    qualifier_of(current_fn_ret_) != "ref" &&
+                    qualifier_of(current_fn_ret_) != "mut_ref")
+                    capsule_escape_error(stmt->children[0]->span,
+                        "returning an aggregate value from inside a "
+                        "capsule");
+                if (capsule_depth_ == 0 && !lys_is_scalar(ret_type))
+                    note_alloc_escape(stmt->children[0], "caller-escape");
                 if (!current_fn_ret_.empty())
                     check_assignable(current_fn_ret_, ret_type, stmt->children[0]->span,
                                      "return value");
@@ -4301,13 +4338,27 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
             break;
         }
 
-        case NodeKind::YieldStmt:
+        case NodeKind::YieldStmt: {
+            for (auto& c : stmt->children) {
+                std::string t = check_expr(c);
+                if (capsule_depth_ > 0 && !lys_is_scalar(t) &&
+                    t != "auto" && !t.empty())
+                    capsule_escape_error(c->span,
+                        "yielding an aggregate value out of a capsule");
+            }
+            break;
+        }
+
         case NodeKind::BypassStmt: {
             for (auto& c : stmt->children) check_expr(c);
             break;
         }
 
         case NodeKind::AbsorbStmt: {
+            if (capsule_depth_ > 0)
+                capsule_escape_error(stmt->span,
+                    "registering an `absorb` handler inside a capsule "
+                    "(the handler outlives the capsule)");
             // An absorb handler is a separate function on every
             // backend: a capture boundary, like a pulse body. A
             // closure inside it may capture handler locals and
@@ -4318,12 +4369,15 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
             const std::string saved_ret = current_fn_ret_;
             current_fn_name_ = "<absorb handler>";
             current_fn_ret_.clear();
+            int saved_capsule_depth = capsule_depth_;
+            capsule_depth_ = 0;
             MovedState absorb_entry = snapshot_moved();
             for (auto& c : stmt->children) {
                 if (c && c->kind == NodeKind::Block) check_block(c);
                 else if (c) check_expr(c);
             }
             restore_moved(absorb_entry);
+            capsule_depth_ = saved_capsule_depth;
             current_fn_name_ = saved_name;
             current_fn_ret_ = saved_ret;
             return_types_stack_.pop_back();
@@ -4340,10 +4394,17 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
         }
 
         case NodeKind::QuantumStmt: {
+            if (capsule_depth_ > 0)
+                capsule_escape_error(stmt->span,
+                    "starting a `quantum` thread inside a capsule "
+                    "(the thread outlives the capsule arena)");
+            int saved_capsule_depth = capsule_depth_;
+            capsule_depth_ = 0;
             for (auto& c : stmt->children) {
                 if (c && c->kind == NodeKind::Block) check_block(c);
                 else if (c) check_expr(c);
             }
+            capsule_depth_ = saved_capsule_depth;
             break;
         }
 
@@ -4373,6 +4434,12 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
             if (!stmt->value.empty()) {
                 if (auto* sym = symtab_.lookup(stmt->value)) {
                     sym->is_used = true;
+                    if (capsule_depth_ > 0 &&
+                        sym->capsule_depth < capsule_depth_ &&
+                        !lys_is_scalar(sym->type))
+                        capsule_escape_error(stmt->span,
+                            "scanning into `" + stmt->value +
+                            "`, which is declared outside the capsule");
                     if (sym->kind == SymbolKind::Variable && !sym->is_mutable)
                         error("XP2030", stmt->span,
                               "cannot scan into `" + stmt->value +
@@ -4405,6 +4472,20 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
 
         case NodeKind::UnsafeBlock: {
             if (!stmt->children.empty() && stmt->children[0]) check_block(stmt->children[0]);
+            break;
+        }
+
+        case NodeKind::CapsuleBlock: {
+            // Lysogen Phase 2: lexical arena region. Bindings
+            // declared inside carry this depth (declare_sym);
+            // XP3009 rejects any aggregate flowing to shallower
+            // storage while the depth is raised.
+            capsule_depth_++;
+            capsule_names_.push_back(stmt->value);
+            if (!stmt->children.empty() && stmt->children[0])
+                check_block(stmt->children[0]);
+            capsule_names_.pop_back();
+            capsule_depth_--;
             break;
         }
 
@@ -5275,7 +5356,167 @@ bool unify_pattern(const std::string& pattern_in, const std::string& concrete_in
 
 } // namespace
 
+
+// ── Lysogen Phase 2: capsule ownership helpers ───────────────
+
+void SemanticAnalyzer::capsule_escape_error(const Span& span,
+                                            const std::string& what) {
+    std::string name = capsule_names_.empty() ? "" : capsule_names_.back();
+    error("XP3009", span,
+          what + " escapes capsule" +
+              (name.empty() ? std::string() : " `" + name + "`") +
+              ": aggregates allocated inside a capsule are released "
+              "in bulk when the capsule ends",
+          7,
+          "compute a scalar result inside the capsule and store "
+          "that, beam the value inside the capsule, or move the "
+          "allocation outside the capsule and mutate it there");
+}
+
+int SemanticAnalyzer::root_capsule_depth(const ASTNodePtr& expr) {
+    std::string root = root_name_of(expr);
+    if (root.empty()) return capsule_depth_;
+    if (auto* sym = symtab_.lookup(root)) return sym->capsule_depth;
+    return 0; // global / unknown: shallower than any capsule
+}
+
+void SemanticAnalyzer::note_alloc_binding(const Symbol& sym) {
+    if (sym.kind != SymbolKind::Variable || sym.is_parameter) return;
+    if (sym.type.empty() || sym.type == "auto" || lys_is_scalar(sym.type))
+        return;
+    // Stdlib bindings are not the user's allocation decisions.
+    if (sym.declared_at.file.find("/library/") != std::string::npos)
+        return;
+    AllocEntry e;
+    e.pulse = current_fn_name_.empty() ? "<top-level>" : current_fn_name_;
+    e.name = sym.name;
+    e.type = fntype::strip_qualifiers(sym.type);
+    e.line = sym.declared_at.line;
+    e.cls = sym.is_global_storage ? "global-escape"
+          : sym.capsule_depth > 0 ? "capsule"
+                                  : "no-escape";
+    alloc_entries_.push_back(std::move(e));
+}
+
+void SemanticAnalyzer::note_alloc_escape(const ASTNodePtr& expr,
+                                         const std::string& cls) {
+    if (!expr) return;
+    std::string root = root_name_of(expr);
+    if (root.empty()) return;
+    // Upgrade the most recent binding of this name in this pulse;
+    // capsule bindings keep their class (escape is XP3009 there).
+    for (auto it = alloc_entries_.rbegin(); it != alloc_entries_.rend(); ++it) {
+        if (it->name == root &&
+            it->pulse == (current_fn_name_.empty() ? "<top-level>"
+                                                  : current_fn_name_)) {
+            if (it->cls == "no-escape") it->cls = cls;
+            return;
+        }
+    }
+}
+
+std::string SemanticAnalyzer::build_allocation_report() const {
+    static const std::unordered_map<std::string, std::string> kStrategy = {
+        {"no-escape",     "deterministic free at scope exit"},
+        {"capsule",       "arena, bulk release at capsule exit"},
+        {"caller-escape", "ownership transfer to caller"},
+        {"global-escape", "owned heap allocation"},
+        {"thread-escape", "owned transfer to task"},
+        {"ffi-escape",    "FFI boundary"},
+    };
+    std::string out = "XPhage allocation report (Lysogen Phase 2)\n";
+    if (alloc_entries_.empty()) {
+        out += "  no aggregate bindings\n";
+        return out;
+    }
+    std::unordered_map<std::string, int> counts;
+    for (auto& e : alloc_entries_) {
+        counts[e.cls]++;
+        out += "  " + e.pulse + "  " + e.name + ": " + e.type +
+               "  line " + std::to_string(e.line) + "  " + e.cls +
+               "  -> " + kStrategy.at(e.cls) + "\n";
+    }
+    out += "  summary:";
+    for (auto& cls : {"no-escape", "capsule", "caller-escape",
+                      "global-escape", "thread-escape", "ffi-escape"})
+        if (counts[cls])
+            out += " " + std::string(cls) + "=" +
+                   std::to_string(counts[cls]);
+    out += "\n";
+    return out;
+}
+
+void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
+    if (!call || call->children.empty() || !call->children[0]) return;
+    auto& callee = call->children[0];
+    std::string callee_name;
+    if (callee->kind == NodeKind::Identifier) callee_name = callee->value;
+    bool thread_spawn = callee_name == "task_spawn" ||
+                        callee_name == "task_with_lock";
+    CallInfo info = call_info_of(call);
+    bool is_extern = false;
+    if (callee->kind == NodeKind::Identifier)
+        if (auto* sym = symtab_.lookup(callee_name))
+            if (sym->fn_sig) is_extern = sym->fn_sig->is_extern;
+
+    // Mutating builtin on a container declared outside the
+    // capsule stores the argument into outer storage.
+    if (capsule_depth_ > 0 && callee->kind == NodeKind::MemberExpr &&
+        !callee->children.empty() &&
+        lys_mutating_methods().count(callee->value) &&
+        root_capsule_depth(callee->children[0]) < capsule_depth_) {
+        for (size_t i = 1; i < call->children.size(); i++) {
+            std::string t = infer_type_quiet(call->children[i]);
+            if (!t.empty() && t != "auto" && !lys_is_scalar(t))
+                capsule_escape_error(call->children[i]->span,
+                    "storing an aggregate value into `" +
+                    root_name_of(callee->children[0]) +
+                    "`, which is declared outside the capsule");
+        }
+    }
+
+    for (size_t i = 1; i < call->children.size(); i++) {
+        auto& arg = call->children[i];
+        size_t pi = i - 1;
+        std::string pt = pi < info.param_types.size()
+                             ? info.param_types[pi] : "";
+        std::string t = pt.empty() ? infer_type_quiet(arg) : pt;
+        if (t.empty() || t == "auto" || lys_is_scalar(t)) continue;
+        if (thread_spawn) {
+            if (capsule_depth_ > 0)
+                capsule_escape_error(arg->span,
+                    "passing an aggregate value to `" + callee_name +
+                    "` inside a capsule (the task outlives the arena)");
+            else
+                note_alloc_escape(arg, "thread-escape");
+            continue;
+        }
+        if (is_extern) {
+            if (capsule_depth_ > 0)
+                capsule_escape_error(arg->span,
+                    "passing an aggregate value to extern `" +
+                    callee_name + "` inside a capsule (FFI escape)");
+            else
+                note_alloc_escape(arg, "ffi-escape");
+            continue;
+        }
+        // A callee whose summary stores this parameter escapes it
+        // beyond the call; inside a capsule that storage would
+        // outlive the arena.
+        if (info.summary && info.summary->known &&
+            info.summary->stores_params.count((int)pi)) {
+            if (capsule_depth_ > 0)
+                capsule_escape_error(arg->span,
+                    "passing an aggregate value to a pulse that "
+                    "stores it beyond the call, inside a capsule");
+            else
+                note_alloc_escape(arg, "global-escape");
+        }
+    }
+}
+
 std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string& expected) {
+    check_capsule_call(n);
     check_assoc_path_call(n);
     // Declared-only stdlib pulses (ai/solver): hard error with a
     // clear diagnostic, never a linker error or silent stub.
@@ -5962,6 +6203,28 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
               "operator `" + n->value + "` is not defined for a closure",
               1, "assign a new closure with `=` instead");
     std::string got = check_expr(n->children[1], compound ? "" : target_type);
+    // XP3009: storing an aggregate into storage declared
+    // outside the innermost capsule. The stored copy is
+    // allocated in the capsule arena and would dangle at bulk
+    // exit. Compound str append is exempt: it copies bytes
+    // into the target's own buffer. Scalar assignment crosses
+    // freely.
+    if (capsule_depth_ > 0 && target &&
+        root_capsule_depth(target) < capsule_depth_ &&
+        !lys_is_scalar(got) && got != "auto" && !got.empty() &&
+        !(compound && fntype::strip_qualifiers(target_type) == "str"))
+        capsule_escape_error(n->children[1]->span,
+            "storing an aggregate value into `" +
+            root_name_of(target) +
+            "`, which is declared outside the capsule");
+    if (capsule_depth_ == 0 && target &&
+        (target->kind == NodeKind::MemberExpr ||
+         target->kind == NodeKind::IndexExpr ||
+         (target->kind == NodeKind::Identifier &&
+          symtab_.lookup(target->value) &&
+          symtab_.lookup(target->value)->is_global_storage)) &&
+        !lys_is_scalar(got))
+        note_alloc_escape(n->children[1], "global-escape");
     if (!compound && target_known) {
         check_assignable(target_type, got, n->children[1]->span, "assignment");
         // Qualifier lattice at assignment: a `mut_ref` target
@@ -6269,6 +6532,11 @@ std::string SemanticAnalyzer::check_lambda(const ASTNodePtr& expr,
     // by then, so clear it at depth > 0.
     if (lambda_depth_ > 0) current_decl_name_.clear();
     lambda_depth_++;
+    // A closure body is a separate boundary: it runs when
+    // called, not where written, so capsule depth resets (the
+    // closure value itself may not escape a capsule, XP3009).
+    int saved_capsule_depth = capsule_depth_;
+    capsule_depth_ = 0;
     size_t deferred_before = deferred_propagate_.size();
     if (infer_ret) inferring_lambda_ret_++;
 
@@ -6393,6 +6661,7 @@ std::string SemanticAnalyzer::check_lambda(const ASTNodePtr& expr,
     symtab_.pop_scope();
     current_fn_name_ = saved_name;
     current_fn_ret_ = saved_ret;
+    capsule_depth_ = saved_capsule_depth;
     lambda_depth_--;
     current_decl_name_ = saved_decl;
 

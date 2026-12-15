@@ -23,6 +23,33 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Added
+
+- Lysogen Memory Model, Phase 2 (Capsule Ownership): explicit
+  `capsule [name] { ... }` lexical arena regions. Aggregates
+  allocated inside a capsule bump-allocate from a runtime arena
+  on the LLVM and Lysogen backends and are released in bulk at
+  capsule exit (fallthrough, `break`, `continue`, scalar
+  `return`); the transpiler and XIL backends free the same
+  values deterministically at the capsule scope boundary, with
+  identical semantics on every backend and no lifetime
+  annotations in ordinary code. The checker proves no aggregate
+  escapes its capsule — assignment, return or yield to outer
+  storage, storing into an outer container, a callee whose
+  summary stores the parameter (by-value parameters included),
+  an `extern` argument, `task_spawn`, and `quantum`/`absorb`
+  inside a capsule are the new diagnostic XP3009, with an
+  `--explain` entry; scalars, output and compound `str` append
+  cross the boundary freely, and capsules nest. Automatic
+  escape inference classifies every aggregate binding
+  (no-escape, capsule, caller-escape, global-escape,
+  thread-escape, ffi-escape) and `xphage --allocation-report`
+  prints the classification with the allocation strategy that
+  follows. This is not yet a lifetime/aliasing proof, and
+  automatic arena placement beyond an explicit capsule is not
+  applied yet: inferred no-escape values keep deterministic
+  scope-exit freeing.
+
 ## [0.2.4] - 2026-12-15
 
 ### Added

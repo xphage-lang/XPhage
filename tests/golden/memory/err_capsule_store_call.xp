@@ -1,0 +1,9 @@
+flux saved: str = ""
+pulse stash(s: str) { saved = s }
+pulse main() {
+    capsule work {
+        atom body = "hello"
+        stash(body)
+    }
+    beam saved
+}

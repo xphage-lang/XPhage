@@ -1,0 +1,8 @@
+pulse main() {
+    shadow out = ""
+    capsule request {
+        atom body = "hello"
+        out = body
+    }
+    beam out
+}

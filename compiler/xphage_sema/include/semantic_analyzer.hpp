@@ -39,6 +39,12 @@ struct AnalysisResult {
     bool                          ok = true;
     std::vector<diag::Diagnostic> diagnostics; // errors AND warnings together;
                                                  // caller filters by severity
+    // Lysogen Phase 2 allocation report: every aggregate binding
+    // classified by inferred escape class (no-escape / capsule /
+    // caller-escape / global-escape / thread-escape /
+    // ffi-escape) with the allocation strategy that follows.
+    // Printed by `xphage --allocation-report`.
+    std::string                   allocation_report;
 };
 
 class SemanticAnalyzer {
@@ -128,6 +134,11 @@ private:
         bool return_unknown = false; // unprovable: callers stay conservative
         std::set<int> mutates_params;
         std::set<int> escapes_params; // stored into field/global/container/closure
+        // Phase 2: parameters (any qualifier, by-value included)
+        // whose value the pulse stores beyond the call. A capsule
+        // argument to such a parameter would be arena-allocated
+        // and stored past capsule exit: XP3009.
+        std::set<int> stores_params;
         std::set<int> moves_params;
         bool mutates_self = false;
         // 0 = no sharing observed, 1 = snapshot-captured by a
@@ -250,6 +261,29 @@ private:
     // `pulse() -> int` parameter crosses, as a task box).
     void check_extern_decl(const ASTNodePtr& n);
     void declare_sym(Symbol sym);
+    // ── Lysogen Phase 2: capsule ownership ────────────────────
+    // `capsule [name] { ... }` is a lexical arena region. The
+    // checker proves no aggregate allocated inside escapes it
+    // (XP3009): assignment/return/yield of an aggregate to
+    // shallower storage, storing into an outer container, a
+    // call whose summary escapes the parameter, an extern (FFI)
+    // aggregate argument, and task/quantum/absorb thread escape
+    // are all rejected with a teaching fix. Scalars and output
+    // cross freely. Escape classification of every aggregate
+    // binding also feeds the allocation report.
+    int capsule_depth_ = 0;
+    std::vector<std::string> capsule_names_;
+    struct AllocEntry {
+        std::string pulse, name, type, cls;
+        uint32_t line = 0;
+    };
+    std::vector<AllocEntry> alloc_entries_;
+    void note_alloc_binding(const Symbol& sym);
+    void note_alloc_escape(const ASTNodePtr& expr, const std::string& cls);
+    std::string build_allocation_report() const;
+    void capsule_escape_error(const Span& span, const std::string& what);
+    void check_capsule_call(const ASTNodePtr& call);
+    int root_capsule_depth(const ASTNodePtr& expr);
     int current_boundary() const { return boundary_stack_.empty() ? 0 : boundary_stack_.back(); }
 
     // Forge field types ("Type" -> field -> type) and impl method

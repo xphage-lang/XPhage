@@ -96,6 +96,11 @@ struct Symbol {
     bool         borrow_invalidated = false;
     Span         invalidated_at;
     int          decl_loop_depth = 0; // loop nesting at declaration (XP3004)
+    // Lysogen Phase 2: capsule nesting depth at declaration
+    // (0 = outside any capsule). An aggregate assigned from a
+    // deeper capsule into a shallower binding escapes the arena
+    // that owns it: XP3009.
+    int          capsule_depth = 0;
     bool         is_parameter = false; // pulse/closure parameter or self:
                                        // a ref/mut_ref parameter's storage
                                        // outlives the call (caller-owned),

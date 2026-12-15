@@ -1,0 +1,8 @@
+pulse make() -> str {
+    capsule work {
+        atom body = "hello"
+        return body
+    }
+    return ""
+}
+pulse main() { beam make() }

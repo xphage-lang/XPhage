@@ -45,7 +45,7 @@ static const std::unordered_map<std::string, TokenType> KEYWORDS = {
     {"lambda",    LAMBDA},   {"proc",      PROC},
     {"glob",      GLOB},     {"env",       ENV},
     // Phase 6
-    {"enum",      ENUM},
+    {"enum",      ENUM},     {"capsule",   CAPSULE},
     // Types
     {"int",       TYPE_INT}, {"float",     TYPE_FLOAT},
     {"bool",      TYPE_BOOL},{"str",       TYPE_STR},

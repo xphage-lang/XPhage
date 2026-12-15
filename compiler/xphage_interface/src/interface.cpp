@@ -755,6 +755,11 @@ CompileResult compile(const CompileConfig& cfg) {
             }
         }
         if (!analysis.ok) return res;
+        if (cfg.allocation_report) {
+            std::cout << analysis.allocation_report;
+            res.success = true;
+            return res;
+        }
     }
 
     // ── Monomorphization ─────────────────────────────────────────
@@ -1522,6 +1527,11 @@ CompileResult compile_xp(const CompileConfig& cfg) {
             }
         }
         if (!analysis.ok) return res;
+        if (cfg.allocation_report) {
+            std::cout << analysis.allocation_report;
+            res.success = true;
+            return res;
+        }
     }
 
     // ── Monomorphization ─────────────────────────────────────────
@@ -1842,6 +1852,11 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
             }
         }
         if (!analysis.ok) return res;
+        if (base_cfg.allocation_report) {
+            std::cout << analysis.allocation_report;
+            res.success = true;
+            return res;
+        }
     }
 
     // ── Monomorphization ─────────────────────────────────────────

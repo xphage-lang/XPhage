@@ -328,6 +328,7 @@ ASTNodePtr Parser::parse_stmt() {
         case YIELD:    return parse_yield_stmt();
         case EXTERN:   return parse_extern_decl();
         case UNSAFE:   return parse_unsafe_block();
+        case CAPSULE:  return parse_capsule_block();
         // Phase 6
         case ENUM:     return parse_enum_decl();
         // Expression statement
@@ -1055,6 +1056,24 @@ ASTNodePtr Parser::parse_unsafe_block() {
     uint32_t ln = peek().line;
     advance(); // consume 'unsafe'
     auto node = std::make_shared<ASTNode>(NodeKind::UnsafeBlock, "", ln);
+    node->children.push_back(parse_block());
+    return node;
+}
+
+// ── capsule [name] { body } ────────────────────────────────────
+// Lysogen Memory Model Phase 2: a lexical memory region. The
+// optional name is documentation for diagnostics and the
+// allocation report (`capsule request { ... }`); it introduces
+// no binding. Aggregate allocations inside the block are
+// arena-backed and released in bulk at block exit on the
+// xprt backends; the checker rejects an aggregate escaping the
+// capsule (XP3009), while scalars and output cross freely.
+ASTNodePtr Parser::parse_capsule_block() {
+    uint32_t ln = peek().line; uint32_t cl = peek().col;
+    advance(); // consume 'capsule'
+    std::string name;
+    if (check(IDENTIFIER)) name = advance().value;
+    auto node = std::make_shared<ASTNode>(NodeKind::CapsuleBlock, name, ln, cl);
     node->children.push_back(parse_block());
     return node;
 }

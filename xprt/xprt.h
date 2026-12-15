@@ -30,6 +30,18 @@ typedef struct {
        by construction (every retain is a deep_clone_value). */
     int64_t  refcount;
 } XpStr;
+/* Capsule arena (Lysogen Memory Model, Phase 2): a lexical
+   region whose aggregate allocations bump-allocate from arena
+   chunks and are released in bulk at exit. Capsules nest and
+   are thread-local. The compiler (XP3009) proves no aggregate
+   allocated inside a capsule escapes it. Outside any capsule
+   allocation is plain malloc, unchanged. */
+void    xprt_capsule_enter(void);
+void    xprt_capsule_exit(void);
+void*   xprt_capsule_alloc(int64_t bytes); /* 16-byte aligned */
+int64_t xprt_capsule_bytes(void);  /* innermost capsule bytes */
+int64_t xprt_capsule_depth(void);  /* nesting depth, this thread */
+
 void    xprt_str_retain(XpStr* s);
 void    xprt_str_release(XpStr* s);  // frees at 0; NULL-safe
 

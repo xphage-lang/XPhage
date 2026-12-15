@@ -1,0 +1,10 @@
+pulse main() {
+    capsule outer {
+        shadow out = ""
+        capsule inner {
+            atom body = "hello"
+            out = body
+        }
+        beam out
+    }
+}

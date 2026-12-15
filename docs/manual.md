@@ -419,11 +419,57 @@ inside a closure never move the outer local. Scalars copy and
 never move (including a generic `own T` instantiated with a
 scalar type). Container bindings have value semantics on every
 backend, and runtime boxes are freed deterministically. This is
-not yet a lifetime/aliasing proof: later Lysogen phases
-(capsules, generational handles, trust zones, layout and
-check elimination, Echo/FFI contracts) are not implemented,
-and Echo thread-sharing is recorded in summaries but not yet
-checked — see `xphage --explain XP3001`.
+not yet a lifetime/aliasing proof — see
+`xphage --explain XP3001`.
+
+### Capsules (Lysogen Phase 2)
+
+A `capsule` block is a lexical memory region for related
+temporary values — a request, a frame, a parse:
+
+```xphage
+pulse handle() {
+    shadow total = 0
+    capsule request {
+        atom users = load_users()
+        atom body = build_response(users)
+        beam body
+        total = body.len()
+    }
+    beam total
+}
+```
+
+The name is optional documentation (`capsule { ... }` also
+works) and introduces no binding. Aggregate values (`str`,
+`Vec`, `Map`, `Set`, forge, enum, closure) allocated inside a
+capsule live in an arena and are released in bulk when the
+capsule ends — by fallthrough, `break`, `continue` or scalar
+`return` — with no per-object free and no garbage collector.
+On the LLVM and Lysogen backends the arena is the runtime
+allocator for those values; on the transpiler and XIL backends
+the same scope frees C++ values deterministically at the
+capsule boundary. Semantics are identical on every backend.
+
+Nothing aggregate may escape a capsule (XP3009): assigning or
+returning one to storage declared outside, pushing one into an
+outer container, passing one to a pulse that stores it beyond
+the call, to an `extern` function, or to `task_spawn`, and
+starting `quantum`/`absorb` inside a capsule are all rejected
+with a teaching fix. Scalars and output cross freely, and
+compound `str` append (`out += body`) copies bytes into the
+target's own buffer, so it is allowed. Capsules nest; an inner
+capsule's aggregates may not escape into the outer capsule
+either. `xphage --allocation-report file.xp` prints how the
+compiler classified every aggregate binding (no-escape,
+capsule, caller-escape, global-escape, thread-escape,
+ffi-escape) and the allocation strategy that follows — the
+automatic escape inference behind the model, with no lifetime
+annotations in ordinary code. Later Lysogen phases
+(generational handles, trust zones, layout and check
+elimination, Echo/FFI contracts) are not implemented yet, and
+Echo thread-sharing is recorded in summaries but not yet
+checked.
 
 ### Concurrency: tasks (OS threads)
 

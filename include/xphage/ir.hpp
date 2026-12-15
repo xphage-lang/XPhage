@@ -96,6 +96,11 @@ enum class IROpcode {
     //   CallClosure: operands = [callee, args...];
     //     extra = the closure's function type "pulse(...) -> ...".
     MakeClosure, CallClosure,
+    // Capsule arena region (Lysogen Phase 2): enter pushes an
+    // arena, exit bulk-releases it. extra = capsule name (may be
+    // empty). Lowering emits exits on every path that crosses
+    // the capsule boundary (break/continue/return/`?`).
+    CapsuleEnter, CapsuleExit,
     // Phi (SSA join)
     Phi,
     // Intrinsics
@@ -130,6 +135,8 @@ inline std::string ir_opcode_name(IROpcode op) {
         case IROpcode::CallClosure: return "callclosure";
         case IROpcode::Phi: return "phi"; case IROpcode::Unreachable: return "unreachable";
         case IROpcode::Nop: return "nop";
+        case IROpcode::CapsuleEnter: return "capsule_enter";
+        case IROpcode::CapsuleExit: return "capsule_exit";
     }
     return "unknown";
 }

@@ -1,0 +1,8 @@
+pulse main() {
+    shadow items = spawn Vec<str> {}
+    capsule work {
+        atom body = "hello"
+        items.push(body)
+    }
+    beam items.len()
+}

@@ -1,0 +1,25 @@
+pulse main() {
+    shadow total = 0
+    shadow out = ""
+    capsule request {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        users.push("aeon")
+        atom body = users[0] + "+" + users[1]
+        beam body
+        total = body.len()
+        out += body
+    }
+    beam total
+    beam out
+    shadow i = 0
+    while i < 3 {
+        capsule frame {
+            atom s = "frame"
+            if i == 1 { i = 10 break }
+            beam s
+        }
+        i = i + 1
+    }
+    beam i
+}
