@@ -23,6 +23,8 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-15
+
 ### Added
 
 - Lysogen Memory Model, Phase 5 (Layout and Check
