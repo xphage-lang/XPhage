@@ -694,6 +694,209 @@ static bool synthesize_realm_main(Program& prog,
     return true;
 }
 
+// ── Layout report (Lysogen Phase 5) ───────────────────────────
+// Compiler-controlled data layout, made visible: native word
+// layout per forge/enum, field-access counts from the program
+// (hot/cold evidence), AoS -> SoA candidates where a Vec<Forge>
+// is swept, the stable FFI layout contract for forges crossing
+// an extern boundary, small string/vector inline storage, SIMD
+// alignment of the element stream, and how many bounds checks
+// the proof pass eliminated. The compiler never reorders
+// fields today: declaration order IS the layout on every
+// backend, which is what makes the FFI/serialization contract
+// stable; the report shows where a split would pay.
+static std::string build_layout_report(
+        const Program& prog,
+        const xphage::ir::IRModule& ir) {
+    using namespace xphage::ir;
+    // Field-access counts + Vec<Forge> use + extern crossings,
+    // from one AST walk.
+    std::unordered_map<std::string, int> member_uses;
+    std::unordered_set<std::string> vec_elems;
+    std::unordered_set<std::string> extern_types;
+    std::function<void(const ASTNodePtr&, bool)> walk =
+        [&](const ASTNodePtr& n, bool in_extern) {
+            if (!n) return;
+            bool ext = in_extern || n->kind == NodeKind::ExternDecl;
+            if (n->kind == NodeKind::MemberExpr && !n->value.empty())
+                member_uses[n->value]++;
+            for (const std::string* s : {&n->value, &n->extra, &n->extra2}) {
+                size_t pos = 0;
+                while ((pos = s->find("Vec<", pos)) != std::string::npos) {
+                    size_t end = s->find_first_of(",>", pos + 4);
+                    if (end != std::string::npos)
+                        vec_elems.insert(s->substr(pos + 4, end - pos - 4));
+                    pos += 4;
+                }
+                if (ext && !s->empty()) extern_types.insert(*s);
+            }
+            for (auto& c : n->children) walk(c, ext);
+        };
+    for (auto& n : prog) walk(n, false);
+
+    auto type_name_of = [](const IRParam& p) {
+        if (!p.type_name.empty()) return p.type_name;
+        switch (p.type) {
+            case IRType::I64: return std::string("int");
+            case IRType::F64: return std::string("float");
+            case IRType::Bool: return std::string("bool");
+            case IRType::String: return std::string("str");
+            case IRType::Ptr: return std::string("*mut int");
+            default: return std::string("auto");
+        }
+    };
+    auto is_scalar = [](const std::string& t) {
+        static const std::unordered_set<std::string> kScalars = {
+            "int", "float", "bool", "char",
+            "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+            "isize", "usize", "f32", "f64"};
+        return kScalars.count(t) > 0 || t.rfind("*", 0) == 0;
+    };
+    // C layout size/align for an FFI-representable field type;
+    // -1 when the type cannot cross an extern boundary.
+    std::function<int(const std::string&, int&)> c_size =
+        [&](const std::string& t, int& align) -> int {
+            align = 8;
+            if (t == "i8" || t == "u8" || t == "bool" || t == "char") {
+                align = 1; return 1;
+            }
+            if (t == "i16" || t == "u16") { align = 2; return 2; }
+            if (t == "i32" || t == "u32" || t == "f32") {
+                align = 4; return 4;
+            }
+            if (t == "int" || t == "float" || t == "i64" || t == "u64" ||
+                t == "isize" || t == "usize" || t == "f64" ||
+                t.rfind("*", 0) == 0)
+                return 8;
+            for (auto& d : ir.types) {
+                if (d.name != t || d.is_abstract) continue;
+                int off = 0, max_align = 1;
+                for (auto& f : d.fields) {
+                    int fa = 8;
+                    int fs = c_size(type_name_of(f), fa);
+                    if (fs < 0) return -1;
+                    off = (off + fa - 1) / fa * fa + fs;
+                    if (fa > max_align) max_align = fa;
+                }
+                align = max_align;
+                return (off + max_align - 1) / max_align * max_align;
+            }
+            return -1;
+        };
+
+    std::string out = "XPhage layout report (Lysogen Phase 5)\n";
+    out += "  native layout: one 8-byte word per field/payload, "
+           "declaration order on every backend (never reordered)\n";
+    bool any = false;
+    for (auto& d : ir.types) {
+        if (d.is_abstract) continue;
+        any = true;
+        int words = d.fields.empty() ? 1 : (int)d.fields.size();
+        int bytes = words * 8;
+        int lines = (bytes + 63) / 64;
+        bool flat = true;
+        for (auto& f : d.fields)
+            if (!is_scalar(type_name_of(f))) flat = false;
+        out += "  forge " + d.name + ": " + std::to_string(bytes) +
+               " bytes (" + std::to_string(words) + " words, " +
+               std::to_string(lines) + " cache line" +
+               (lines == 1 ? "" : "s") + ")" +
+               (flat ? ", flat scalar block (memcpy clone/free)" : "") +
+               "\n";
+        std::vector<std::pair<int, std::string>> hot, cold;
+        for (size_t i = 0; i < d.fields.size(); i++) {
+            auto& f = d.fields[i];
+            int uses = 0;
+            auto it = member_uses.find(f.name);
+            if (it != member_uses.end()) uses = it->second;
+            out += "    +" + std::to_string(i * 8) + " " + f.name +
+                   ": " + type_name_of(f) + "  accesses=" +
+                   std::to_string(uses) + "\n";
+            (uses > 0 ? hot : cold).push_back({uses, f.name});
+        }
+        if (bytes > 64 && !cold.empty() && !hot.empty()) {
+            out += "    hot/cold split candidate: hot {";
+            for (size_t i = 0; i < hot.size(); i++)
+                out += (i ? ", " : "") + hot[i].second;
+            out += "} cold {";
+            for (size_t i = 0; i < cold.size(); i++)
+                out += (i ? ", " : "") + cold[i].second;
+            out += "} — cold fields drag cache lines on every sweep\n";
+        }
+        if (vec_elems.count(d.name) && d.fields.size() >= 3) {
+            out += "    SoA candidate: Vec<" + d.name +
+                   "> is array-of-structs; column layout {";
+            for (size_t i = 0; i < d.fields.size(); i++)
+                out += (i ? ", " : "") + std::string("Vec<") +
+                       type_name_of(d.fields[i]) + "> " +
+                       d.fields[i].name;
+            out += "} streams one field per cache line "
+                   "(unit-stride, SIMD-friendly)\n";
+        }
+        // Stable FFI contract when this forge crosses extern.
+        bool crosses = false;
+        for (auto& s : extern_types)
+            if (s.find(d.name) != std::string::npos) crosses = true;
+        if (crosses) {
+            int align = 8;
+            int sz = c_size(d.name, align);
+            if (sz >= 0) {
+                out += "    FFI layout contract (stable): C struct, " +
+                       std::to_string(sz) + " bytes, align " +
+                       std::to_string(align) + ", fields:";
+                int off = 0;
+                for (auto& f : d.fields) {
+                    int fa = 8;
+                    int fs = c_size(type_name_of(f), fa);
+                    off = (off + fa - 1) / fa * fa;
+                    out += " " + f.name + "@" + std::to_string(off);
+                    off += fs;
+                }
+                out += "\n";
+            }
+        }
+    }
+    for (auto& e : ir.enums) {
+        any = true;
+        size_t mx = 0;
+        bool flat = true;
+        for (auto& v : e.variants) {
+            mx = std::max(mx, v.payload.size());
+            for (auto& pl : v.payload)
+                if (!is_scalar(type_name_of(pl))) flat = false;
+        }
+        int words = 1 + (int)mx;
+        out += "  enum " + e.name + ": " +
+               std::to_string(words * 8) + " bytes (tag + " +
+               std::to_string(mx) + " payload words)" +
+               (flat ? ", flat scalar block (memcpy clone/free)" : "") +
+               "\n";
+    }
+    if (!any) out += "  no forge/enum declarations\n";
+    out += "  runtime layout:\n";
+    out += "    Vec<T>: small-vector inline storage — header + "
+           "first 8 elements in one allocation, element stream "
+           "16-byte aligned (SIMD-friendly); growth moves to its "
+           "own block, clone is one allocation\n";
+    out += "    str: header + inline buffer in one allocation "
+           "(capacity >= 16), copies are independent buffers\n";
+    out += "    World<T>: struct-of-arrays slot table "
+           "(slots/generations/free_list columns; hot generation "
+           "column split from cold free list)\n";
+    auto bce_e = ir.meta.find("bce_eliminated");
+    auto bce_t = ir.meta.find("bce_total_gets");
+    if (bce_e != ir.meta.end() && bce_t != ir.meta.end())
+        out += "  proof-based check elimination: " + bce_e->second +
+               " of " + bce_t->second +
+               " Vec index bounds checks proven redundant and "
+               "removed (the rest keep their panic contract)\n";
+    out += "  FFI/serialization contract: declaration order is "
+           "the layout; the compiler does not reorder fields, so "
+           "extern C structs and stored formats stay stable\n";
+    return out;
+}
+
+
 CompileResult compile(const CompileConfig& cfg) {
     // Declarative .xui (fusion Name { ... }) lowers in the
     // compiler; route through the multi-file path, which also
@@ -829,6 +1032,11 @@ CompileResult compile(const CompileConfig& cfg) {
     std::string mod_name = cfg.source_path.substr(cfg.source_path.find_last_of("/\\")+1);
     auto ir_mod = xphage::middle::lower_to_ir(ast, mod_name);
 
+    if (cfg.layout_report) {
+        std::cout << build_layout_report(ast, ir_mod);
+        res.success = true;
+        return res;
+    }
     if (cfg.emit == EmitKind::IR) {
         std::string ir_text  = xphage::middle::dump_ir(ir_mod);
         std::string out_path = cfg.output_path + ".xpir";
@@ -1602,6 +1810,11 @@ CompileResult compile_xp(const CompileConfig& cfg) {
     std::string mod_name = cfg.source_path.substr(cfg.source_path.find_last_of("/\\") + 1);
     auto ir_mod = xphage::middle::lower_to_ir(merged, mod_name);
 
+    if (cfg.layout_report) {
+        std::cout << build_layout_report(merged, ir_mod);
+        res.success = true;
+        return res;
+    }
     if (cfg.emit == EmitKind::IR) {
         std::string txt = xphage::middle::dump_ir(ir_mod);
         std::string out = cfg.output_path + ".xpir";
@@ -1891,6 +2104,12 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
     // the golden test suite. ir_mod is computed lazily here (rather
     // than always, like compile_xp() does) since most callers use
     // the default AST-based transpiler and don't need it.
+    if (base_cfg.layout_report) {
+        auto ir_mod = xphage::middle::lower_to_ir(merged, "layout");
+        std::cout << build_layout_report(merged, ir_mod);
+        res.success = true;
+        return res;
+    }
     if (base_cfg.backend == Backend::XIL || base_cfg.backend == Backend::Lysogen) {
         std::string mod_name = base_cfg.output_path.substr(
             base_cfg.output_path.find_last_of("/\\") + 1);

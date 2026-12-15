@@ -1,0 +1,41 @@
+// Lysogen Phase 5: proof-based bounds-check elimination.
+// Guarded and counted-loop indexing is proven in range; the
+// values must be identical on every backend whether the check
+// was eliminated (XIL/Lysogen) or kept (transpiler/LLVM).
+pulse guarded(v: ref Vec<int>, i: int) -> int {
+    if i < 0 { return -1 }
+    if i >= v.len() { return -2 }
+    return v[i] + v[i]
+}
+
+pulse main() {
+    shadow v: Vec<int> = spawn Vec<int> {}
+    shadow i = 0
+    while i < 100 {
+        v.push(i + 1)
+        i = i + 1
+    }
+    shadow total = 0
+    shadow k = 0
+    while k < v.len() {
+        total = total + v[k]
+        k = k + 1
+    }
+    beam total
+    beam guarded(v, 0)
+    beam guarded(v, 99)
+    beam guarded(v, 100)
+    beam guarded(v, -5)
+    // A checked access proves the same pair afterwards.
+    beam v[10] + v[10] + v[10]
+    // Map get is a key lookup, never an index: repeated gets of
+    // the same key must stay checked Map gets (no BCE rewrite).
+    shadow m: Map<str, Vec<str>> = spawn Map<str, Vec<str>> {}
+    m.set("k", spawn Vec<str> {})
+    m.get("k").push("b")
+    beam m.get("k").len()
+    beam m.len()
+    shadow mi: Map<int, int> = spawn Map<int, int> {}
+    mi.set(7, 70)
+    beam mi.get(7) + mi.get(7)
+}

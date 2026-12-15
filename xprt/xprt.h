@@ -139,6 +139,20 @@ void    xprt_flux_subscribe(XpFlux f, XpFluxCb cb);
 void    xprt_flux_free(XpFlux f);
 
 // ── XpVec: dynamic array ─────────────────────────────────────
+/* Small-vector inline storage (Lysogen Memory Model, Phase 5):
+ * a fresh Vec is ONE allocation — the 32-byte header followed
+ * immediately by XP_VEC_INLINE element words, with `data`
+ * pointing at that inline buffer (cap == XP_VEC_INLINE). The
+ * header is padded to 32 bytes so the inline words start at a
+ * 16-byte boundary whenever the allocation itself is 16-byte
+ * aligned (capsule arena always; mainstream malloc), keeping
+ * the element stream SIMD-friendly. Growth past the inline
+ * capacity moves `data` to its own allocation; a clone is also
+ * a single allocation (header + cap words). Generated code
+ * addresses data/len/cap at offsets 0/8/16 — those offsets are
+ * a stable layout contract and must not move; the pad word at
+ * offset 24 is reserved. */
+#define XP_VEC_INLINE 8
 typedef struct {
     /* Element slots are fixed 8-byte words on EVERY target
      * (ints/bools/chars by value, floats bit-cast, pointers as
@@ -149,6 +163,7 @@ typedef struct {
     uint64_t* data;
     int64_t  len;
     int64_t  cap;
+    int64_t  reserved; /* pad to 32 bytes: inline data alignment */
 } XpVec;
 
 XpVec*  xprt_vec_new(void);

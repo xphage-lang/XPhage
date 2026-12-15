@@ -837,19 +837,36 @@ void xprt_flux_free(XpFlux f) {
 // ─────────────────────────────────────────────────────────────
 // XpVec
 // ─────────────────────────────────────────────────────────────
+/* Inline element buffer: the words right after the header in
+   the same allocation (see xprt.h, Phase 5 small-vector layout).
+   `data` points here until growth moves it to its own block. */
+static uint64_t* xp_vec_inline(XpVec* v) {
+    return (uint64_t*)((char*)v + sizeof(XpVec));
+}
 XpVec* xprt_vec_new(void) {
-    XpVec* v = (XpVec*)xp_alloc(sizeof(XpVec));
-    v->cap = 8; v->len = 0;
-    v->data = (uint64_t*)xp_alloc(sizeof(uint64_t) * 8);
+    XpVec* v = (XpVec*)xp_alloc(sizeof(XpVec) +
+                                 sizeof(uint64_t) * XP_VEC_INLINE);
+    v->cap = XP_VEC_INLINE; v->len = 0; v->reserved = 0;
+    v->data = xp_vec_inline(v);
     return v;
 }
 void xprt_vec_push_word(XpVec* v, uint64_t item) {
     if (v->len == v->cap) {
         int64_t old_cap = v->cap;
-        v->cap *= 2;
-        v->data = (uint64_t*)xp_realloc(v->data,
-            sizeof(uint64_t) * (size_t)old_cap,
-            sizeof(uint64_t) * (size_t)v->cap);
+        v->cap = old_cap > 0 ? old_cap * 2 : XP_VEC_INLINE;
+        if (v->data == xp_vec_inline(v)) {
+            /* Growing out of the inline buffer: the old words
+               live inside the header allocation, so they are
+               copied, never realloc'd in place. */
+            uint64_t* nd = (uint64_t*)xp_alloc(
+                sizeof(uint64_t) * (size_t)v->cap);
+            memcpy(nd, v->data, sizeof(uint64_t) * (size_t)v->len);
+            v->data = nd;
+        } else {
+            v->data = (uint64_t*)xp_realloc(v->data,
+                sizeof(uint64_t) * (size_t)old_cap,
+                sizeof(uint64_t) * (size_t)v->cap);
+        }
     }
     v->data[v->len++] = item;
 }
@@ -882,18 +899,28 @@ uint64_t xprt_vec_pop_word(XpVec* v) {
     return v->data[--v->len];
 }
 int64_t xprt_vec_len(XpVec* v) { return v ? v->len : 0; }  /* null Vec = empty */
-void    xprt_vec_free(XpVec* v) { if (v) { xp_free(v->data); xp_free(v); } }
+void    xprt_vec_free(XpVec* v) {
+    if (!v) return;
+    /* Inline data shares the header allocation: free it only
+       when growth moved it to its own block. */
+    if (v->data != xp_vec_inline(v)) xp_free(v->data);
+    xp_free(v);
+}
 XpVec* xprt_vec_clone(const XpVec* v) {
     // Shallow copy of the slots. Elements are 8-byte payload slots (ints,
     // bools, doubles bit-cast, or string/other pointers), so copying the
     // slot values gives the callee its own array; pointer elements still
     // alias the same pointee, which matches copying a container of
-    // pointer-typed values.
-    XpVec* c = (XpVec*)xp_alloc(sizeof(XpVec));
-    c->cap = v->cap > 0 ? v->cap : 8;
+    // pointer-typed values. One allocation: header + cap words,
+    // data inline (Phase 5); growth copies out as usual.
+    int64_t cap = v->cap > XP_VEC_INLINE ? v->cap : XP_VEC_INLINE;
+    XpVec* c = (XpVec*)xp_alloc(sizeof(XpVec) +
+                                sizeof(uint64_t) * (size_t)cap);
+    c->cap = cap;
     c->len = v->len;
-    c->data = (uint64_t*)xp_alloc(sizeof(uint64_t) * (size_t)c->cap);
-    for (int64_t i = 0; i < v->len; i++) c->data[i] = v->data[i];
+    c->reserved = 0;
+    c->data = xp_vec_inline(c);
+    memcpy(c->data, v->data, sizeof(uint64_t) * (size_t)v->len);
     return c;
 }
 void xprt_vec_set_word(XpVec* v, int64_t i, uint64_t item) {
@@ -1338,6 +1365,48 @@ static int xp_desc_parts(const char* d, const char** starts, int max) {
 static uint64_t xp_agg_clone_word(uint64_t w, const char* d);
 static int xp_agg_eq_word(uint64_t a, uint64_t b, const char* d);
 
+/* Flat aggregate layout (Phase 5): a forge/tuple/enum whose every
+   field/payload word is a plain scalar (i/f/p/u — no str, closure
+   or nested aggregate to copy or release). Cloning one is a word
+   memcpy and freeing one is releasing the block; the descriptor
+   recursion below is only needed when a word owns something.
+   Returns the block word count, or 0 when not flat. For an enum
+   the inactive payload words are copied too: they are scalar
+   words that are never read (probe reads the active variant) and
+   never freed, so the copy is unobservable. */
+static int64_t xp_desc_flat_words(const char* d) {
+    if (*d == 'F') {
+        const char* parts[64];
+        int n = xp_desc_parts(d + 1, parts, 64);
+        if (n == 0) return 1;
+        if (n >= 64) return 0; /* parts truncated: not proven flat */
+        for (int i = 0; i < n; i++) {
+            char c = *parts[i];
+            if (c != 'i' && c != 'f' && c != 'p' && c != 'u') return 0;
+        }
+        return n;
+    }
+    if (*d == 'E') {
+        int64_t best = 0;
+        const char* p = d + 2;
+        while (*p && *p != '>') {
+            int64_t cnt = 0;
+            while (*p && *p != ';' && *p != '>') {
+                char c = *p;
+                if (c != 'i' && c != 'f' && c != 'p' && c != 'u')
+                    return 0;
+                cnt++;
+                p = xp_desc_skip(p);
+                if (*p == ',') p++;
+            }
+            if (cnt > best) best = cnt;
+            if (*p == ';') p++;
+        }
+        return 1 + best;
+    }
+    return 0;
+}
+
 static int xp_desc_is_agg(const char* d) {
     return *d == 'V' || *d == 'M' || *d == 'S' || *d == 'F' || *d == 'E';
 }
@@ -1706,6 +1775,13 @@ static uint64_t xp_agg_clone_word(uint64_t w, const char* d) {
             return (uint64_t)(uintptr_t)c;
         }
         case 'F': {
+            int64_t flat = xp_desc_flat_words(d);
+            if (flat > 0) {
+                uint64_t* src = (uint64_t*)(uintptr_t)w;
+                uint64_t* c = (uint64_t*)xprt_env_alloc(flat * 8);
+                if (src) memcpy(c, src, (size_t)flat * 8);
+                return (uint64_t)(uintptr_t)c;
+            }
             const char* parts[64];
             int n = xp_desc_parts(d + 1, parts, 64);
             int words = n > 0 ? n : 1;
@@ -1716,6 +1792,13 @@ static uint64_t xp_agg_clone_word(uint64_t w, const char* d) {
             return (uint64_t)(uintptr_t)c;
         }
         case 'E': {
+            int64_t flat = xp_desc_flat_words(d);
+            if (flat > 0) {
+                uint64_t* src = (uint64_t*)(uintptr_t)w;
+                uint64_t* c = (uint64_t*)xprt_env_alloc(flat * 8);
+                if (src) memcpy(c, src, (size_t)flat * 8);
+                return (uint64_t)(uintptr_t)c;
+            }
             int64_t words = xp_desc_key_words(d);
             uint64_t* src = (uint64_t*)(uintptr_t)w;
             uint64_t* c = (uint64_t*)xprt_env_alloc(words * 8);
@@ -1877,10 +1960,14 @@ static void xp_agg_free_word(uint64_t w, const char* d) {
             return;
         }
         case 'F': {
-            const char* parts[64];
-            int n = xp_desc_parts(d + 1, parts, 64);
             uint64_t* b = (uint64_t*)(uintptr_t)w;
             if (!b) return;
+            if (xp_desc_flat_words(d) > 0) {
+                xprt_env_release(b);
+                return;
+            }
+            const char* parts[64];
+            int n = xp_desc_parts(d + 1, parts, 64);
             for (int i = 0; i < n; i++)
                 xp_agg_free_word(b[i], parts[i]);
             xprt_env_release(b);
@@ -1889,6 +1976,10 @@ static void xp_agg_free_word(uint64_t w, const char* d) {
         case 'E': {
             uint64_t* b = (uint64_t*)(uintptr_t)w;
             if (!b) return;
+            if (xp_desc_flat_words(d) > 0) {
+                xprt_env_release(b);
+                return;
+            }
             const char* p = d + 2;
             int64_t tag = (int64_t)b[0];
             for (int64_t v = 0; *p && *p != '>'; v++) {

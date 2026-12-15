@@ -1,0 +1,34 @@
+// Lysogen Phase 5: move elision must preserve value-copy
+// semantics. Fresh single-use values move; named values copy.
+forge Box {
+    n: int
+    items: Vec<int>
+}
+
+pulse make_box(n: int) -> Box {
+    shadow items: Vec<int> = spawn Vec<int> {}
+    items.push(n)
+    items.push(n * 2)
+    return spawn Box { n: n  items: items }
+}
+
+pulse main() {
+    atom a = make_box(21)
+    beam a.n
+    beam a.items[0] + a.items[1]
+    shadow b = a
+    b.n = 99
+    b.items[0] = 99
+    beam a.n
+    beam a.items[0]
+    beam b.n
+    shadow boxes: Vec<Box> = spawn Vec<Box> {}
+    boxes.push(make_box(1))
+    boxes.push(make_box(2))
+    beam boxes[0].n + boxes[1].n
+    beam boxes[1].items[1]
+    shadow c = boxes[0]
+    c.n = 55
+    beam boxes[0].n
+    beam c.n
+}

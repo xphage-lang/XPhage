@@ -1356,6 +1356,44 @@ check_eq "Beginner .xp FFI is an error only under --zone=strict" "$("$XPHAGE" bu
 check_eq "--unsafe-report counts Engine surface, restricted zones clean" "$("$XPHAGE" --unsafe-report "$DIR/zone/clean_logic.xh" "$DIR/zone/clean_ui.xui" "$DIR/zone/clean_main.xp0" 2>/dev/null | grep -c 'restricted Logic/UI zones, excluding stdlib: 0')" "1"
 check_eq "--explain XP3014 teaches zone crossing" "$("$XPHAGE" --explain XP3014 | head -1)" "error[XP3014]: mutable alias crosses a trust zone"
 
+section "Lysogen Phase 5: layout + proof-based check elimination"
+check_eq "small-vector inline storage: growth past 8, clone independence, clear/refill, forge elements" "$(run "$DIR/memory/layout_small_vec.xp")" "20
+0
+49
+64
+361
+0
+999
+361
+19
+0
+42
+12
+33
+3
+777
+p"
+check_eq "guarded/counted-loop indexing identical whether bounds check eliminated or kept; Map get never rewritten" "$(run "$DIR/memory/layout_bce.xp")" "5050
+2
+200
+-2
+-1
+33
+0
+1
+140"
+check_eq "guard does not prove index after shrink through a call: panic contract kept" "$(run_stderr "$DIR/memory/layout_bce_panic.xp")" "panic: Vec.get: index out of range"
+check_eq "move elision preserves value-copy semantics (fresh moves, named copies)" "$(run "$DIR/memory/layout_move_copy.xp")" "21
+63
+21
+21
+99
+3
+4
+1
+55"
+check_eq "--layout-report shows forge layout and check elimination" "$("$XPHAGE" --layout-report "$DIR/memory/layout_bce.xp" 2>/dev/null | grep -c 'proof-based check elimination')" "1"
+
 echo "══════════════════════════════════════════════"
 printf "  ${G}PASS${X}: %-3d   ${R}FAIL${X}: %-3d   Total: %d\n" "$PASS" "$FAIL" "$((PASS+FAIL))"
 

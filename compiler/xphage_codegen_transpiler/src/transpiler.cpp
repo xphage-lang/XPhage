@@ -5560,7 +5560,7 @@ private:
                     const std::string recv_struct = xil_strip_ownership(recv_struct_raw);
                     if (recv_struct.compare(0, 4, "Vec<") == 0) {
                         std::string elem = recv_struct.substr(4, recv_struct.size() - 5);
-                        if (method == "get" || method == "at" || method == "pop" || method == "remove_at" || method == "first" || method == "last") {
+                        if (method == "get" || method == "at" || method == "get_unchecked" || method == "at_unchecked" || method == "pop" || method == "remove_at" || method == "first" || method == "last") {
                             set_reg_type(ins.dest, xil_cpp_type_from_string(elem), elem);
                         } else if ((method == "len" || method == "size")) {
                             set_reg_type(ins.dest, "long long");
@@ -6248,6 +6248,15 @@ private:
                                         "); if (_xp_i < 0 || _xp_i >= (long long)" + recv + ".size())" +
                                         " panic(\"Vec.get: index out of range\");" +
                                         " return " + recv + "[(size_t)_xp_i]; }()";
+                        }
+                        else if (method == "get_unchecked" ||
+                                 method == "at_unchecked") {
+                            // Lysogen Phase 5: the middle-end proof
+                            // pass proved 0 <= index < len here;
+                            // the check is eliminated, not skipped
+                            // on faith.
+                            call_expr = recv + "[(size_t)(long long)(" +
+                                        ref(ins.operands[1]) + ")]";
                         }
                         else if (method == "set")  {
                             // v.set(i, x) evaluates to the stored

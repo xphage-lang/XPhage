@@ -1,0 +1,59 @@
+// Layout benchmark (Lysogen Phase 5): array-of-structs sweep
+// vs struct-of-arrays columns. 50k particles, 20 passes
+// updating x += vx. The AoS form drags every field (including
+// the cold name/health words) through cache and pays the
+// value-copy of the whole particle per element; the SoA
+// form streams only the x and vx columns (unit stride,
+// SIMD-friendly). Both checksums must agree.
+//
+// Measured whole-program run time (2026-12-15, dev machine,
+// Lysogen native): ~0.60s; both checksums print 50039.
+forge Particle {
+    x: int
+    vx: int
+    y: int
+    vy: int
+    health: int
+    name: str
+}
+
+pulse main() {
+    shadow n = 50000
+    shadow ps: Vec<Particle> = spawn Vec<Particle> {}
+    shadow i = 0
+    while i < n {
+        ps.push(spawn Particle { x: i  vx: 1  y: i  vy: 2  health: 100  name: "particle" })
+        i = i + 1
+    }
+    shadow pass = 0
+    while pass < 20 {
+        shadow k = 0
+        while k < ps.len() {
+            shadow p = ps[k]
+            p.x = p.x + p.vx
+            ps[k] = p
+            k = k + 1
+        }
+        pass = pass + 1
+    }
+    beam ps[0].x + ps[n - 1].x
+
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    shadow vxs: Vec<int> = spawn Vec<int> {}
+    shadow j = 0
+    while j < n {
+        xs.push(j)
+        vxs.push(1)
+        j = j + 1
+    }
+    shadow pass2 = 0
+    while pass2 < 20 {
+        shadow k2 = 0
+        while k2 < xs.len() {
+            xs[k2] = xs[k2] + vxs[k2]
+            k2 = k2 + 1
+        }
+        pass2 = pass2 + 1
+    }
+    beam xs[0] + xs[n - 1]
+}

@@ -1874,6 +1874,35 @@ struct FnGen {
     // so only the handle is freed (xprt_vec_free), never the
     // elements.
     std::unordered_set<std::string> agg_handle_slots;
+    // Move elision (Lysogen Phase 5): aggregate temps whose
+    // definition is a fresh uniquely-owned value (call result,
+    // spawn, alloca shape, pop/remove_at transfer) and whose
+    // ONLY use is one consuming store/return/push/payload in
+    // the same block after the definition. The consumer moves
+    // the word instead of cloning it and zeroes the temp slot,
+    // so ownership transfers exactly once — the clone and the
+    // temp's frame-exit free both disappear. Proof obligation:
+    // single use + same block + definition first; anything
+    // else keeps the clone.
+    std::unordered_set<std::string> move_eligible_;
+    std::unordered_map<std::string, std::pair<int,int>> move_def_at_;
+    int cur_block_ = -1;
+    int cur_instr_ = -1;
+    bool move_eligible(const std::string& operand) {
+        if (!is_reg(operand)) return false;
+        std::string n = reg_name(operand);
+        auto it = move_def_at_.find(n);
+        return move_eligible_.count(n) && it != move_def_at_.end() &&
+               it->second.first == cur_block_ &&
+               it->second.second < cur_instr_;
+    }
+    void consume_move(const std::string& operand) {
+        std::string n = reg_name(operand);
+        if (slot.count(n)) {
+            e().mov_imm32(0, 0);
+            e().store_slot(slot[n], 0);
+        }
+    }
     // Capsule arena (Lysogen Phase 2): slots alloca'd inside each
     // enclosing capsule. At capsule exit they are nulled (the
     // arena bulk-releases their values, so the frame-exit
@@ -2563,6 +2592,57 @@ struct FnGen {
                 !agg_owned_slots.count(name))
                 agg_handle_slots.insert(name);
         }
+        // Move-elision candidates (see move_eligible_).
+        {
+            std::unordered_map<std::string, int> uses, defs;
+            for (auto& blk : fn.blocks) for (auto& ins : blk.instrs)
+                for (auto& o : ins.operands)
+                    if (is_reg(o)) uses[reg_name(o)]++;
+            for (int bi = 0; bi < (int)fn.blocks.size(); bi++)
+                for (int ii = 0; ii < (int)fn.blocks[bi].instrs.size(); ii++) {
+                    const auto& ins = fn.blocks[bi].instrs[ii];
+                    if (ins.dest.empty() || !is_reg(ins.dest)) continue;
+                    std::string n = reg_name(ins.dest);
+                    defs[n]++;
+                    bool fresh = false;
+                    switch (ins.op) {
+                        case IROpcode::Alloca:
+                        case IROpcode::Spawn:
+                        case IROpcode::CallClosure:
+                            fresh = true;
+                            break;
+                        case IROpcode::Call: case IROpcode::TailCall: {
+                            auto it = cg.fns.find(ins.extra);
+                            fresh = it != cg.fns.end() && it->second.fn &&
+                                    !it->second.fn->blocks.empty();
+                            if (it != cg.fns.end() && it->second.fn &&
+                                it->second.fn->is_extern &&
+                                it->second.ret.kind == Kind::Agg)
+                                fresh = true;
+                            if (ins.extra == "$coll:pop" ||
+                                ins.extra == "$collptr:pop" ||
+                                ins.extra == "$coll:remove_at" ||
+                                ins.extra == "$collptr:remove_at")
+                                fresh = true;
+                            break;
+                        }
+                        default: break;
+                    }
+                    if (fresh) move_def_at_[n] = {bi, ii};
+                    else move_def_at_.erase(n);
+                }
+            for (auto& [n, at] : move_def_at_) {
+                (void)at;
+                if (defs[n] != 1 || uses[n] != 1) continue;
+                if (!slot.count(n) || captures_.count(n) ||
+                    field_refs.count(n) || cg.globals.count(n))
+                    continue;
+                auto it = reg_type.find(n);
+                if (it == reg_type.end() || it->second.kind != Kind::Agg)
+                    continue;
+                move_eligible_.insert(n);
+            }
+        }
     }
     void release_all_owned_slots() {
         for (auto& [n, disp] : slot) {
@@ -2908,9 +2988,12 @@ struct FnGen {
             for (auto& blk : fn.blocks) for (auto& ins : blk.instrs)
                 for (auto& o : ins.operands)
                     if (is_reg(o)) uses[reg_name(o)]++;
-            for (auto& blk : fn.blocks) {
+            for (size_t bi = 0; bi < fn.blocks.size(); bi++) {
+                auto& blk = fn.blocks[bi];
+                cur_block_ = (int)bi;
                 e().label(".L" + sym + "_" + blk.label);
                 for (size_t ii = 0; ii < blk.instrs.size(); ii++) {
+                    cur_instr_ = (int)ii;
                     const auto& ins = blk.instrs[ii];
                     bool is_cmp = ins.op == IROpcode::Eq ||
                         ins.op == IROpcode::Ne || ins.op == IROpcode::Lt ||
@@ -3266,8 +3349,11 @@ struct FnGen {
             if (!load_operand(ins.operands[i], pt)) return false;
             if (pt.kind == Kind::Float) stage_xmm0((int)i + 1);
             else {
-                if (!copy_word_rax(pt)) return false;
+                bool mv = pt.kind == Kind::Agg &&
+                          move_eligible(ins.operands[i]);
+                if (!mv && !copy_word_rax(pt)) return false;
                 stage_rax((int)i + 1);
+                if (mv) consume_move(ins.operands[i]);
             }
         }
         int words = agg_block_words(cg.mod, dt.name);
@@ -3423,10 +3509,15 @@ struct FnGen {
             if (!load_operand(ins.operands[i], ct)) return false;
             if (ct.kind == Kind::Float) stage_xmm0((int)i);
             else {
-                // Captures snapshot: aggregates are copied.
-                if (ct.kind == Kind::Agg && !clone_agg_rax(ct.name))
+                // Captures snapshot: aggregates are copied (a
+                // fresh single-use temp moves instead).
+                bool mv = ct.kind == Kind::Agg &&
+                          move_eligible(ins.operands[i]);
+                if (ct.kind == Kind::Agg && !mv &&
+                    !clone_agg_rax(ct.name))
                     return false;
                 stage_rax((int)i);
+                if (mv) consume_move(ins.operands[i]);
             }
         }
         // Copy str/closure captures into the env (str snapshot:
@@ -3547,9 +3638,13 @@ struct FnGen {
             // the caller (str cloned, closure retained) before
             // frame slots release.
             if (owned_kind(want.kind)) copy_in_rax(want.kind);
-            if (want.kind == Kind::Agg && !clone_agg_rax(want.name))
+            bool mv = want.kind == Kind::Agg &&
+                      move_eligible(ins.operands[0]);
+            if (want.kind == Kind::Agg && !mv &&
+                !clone_agg_rax(want.name))
                 return false;
             stage_rax(31);
+            if (mv) consume_move(ins.operands[0]);
             release_all_owned_slots();
             release_lit_temps();
             e().load_slot(0, arg_temp(31));
@@ -3633,10 +3728,15 @@ struct FnGen {
             (void)dst_reg_type;
             if (!load_operand(src, dt)) return false;
             // Assignment copies aggregates (value semantics):
-            // q = p then q.x = 9 leaves p unchanged.
-            if (dt.kind == Kind::Agg && !clone_agg_rax(dt.name))
+            // q = p then q.x = 9 leaves p unchanged. A fresh
+            // single-use temp moves instead of cloning (Phase 5
+            // move elision): it has no other observer.
+            bool mv = dt.kind == Kind::Agg && move_eligible(src);
+            if (dt.kind == Kind::Agg && !mv && !clone_agg_rax(dt.name))
                 return false;
-            return store_dest(dst, dt);
+            if (!store_dest(dst, dt)) return false;
+            if (mv) consume_move(src);
+            return true;
         }
         // compound: dst = dst <op> src, computed in ins.ty if given
         VType ct = !ins.ty.empty() ? type_from_name(ins.ty) : dt;
@@ -3971,7 +4071,9 @@ struct FnGen {
         bool copy_arg2 = false; // element/value copied into container
         if (method == "push" || method == "add") {
             arg_types = {elem_t()}; copy_arg2 = true;
-        } else if (method == "get" || method == "at" || method == "remove_at") {
+        } else if (method == "get" || method == "at" ||
+                   method == "get_unchecked" || method == "at_unchecked" ||
+                   method == "remove_at") {
             arg_types = {L.kind == "Map" ? elem_t() : vt_int(64)};
         } else if (method == "set") {
             arg_types = L.kind == "Map" ? std::vector<VType>{elem_t(), val_t()}
@@ -4021,12 +4123,16 @@ struct FnGen {
                     ((method == "push" || method == "add") ||
                      (method == "set" && (i == 1 || L.kind == "Map")) ||
                      (method == "get_or" && i == 1));
-                if (is_value && !copy_word_rax(at)) return false;
+                bool mv = is_value && at.kind == Kind::Agg &&
+                          move_eligible(ins.operands[i + 1]);
+                if (is_value && !mv && !copy_word_rax(at)) return false;
                 stage_rax(21 + (int)i);
+                if (mv) consume_move(ins.operands[i + 1]);
             }
         }
         if (L.kind == "Vec" &&
             (method == "push" || method == "get" || method == "at" ||
+             method == "get_unchecked" || method == "at_unchecked" ||
              method == "len" || method == "size" || method == "is_empty")) {
             // Inline Vec hot paths (the runtime call per element
             // dominated vec_push): push stores directly when
@@ -4040,20 +4146,31 @@ struct FnGen {
                 if (method == "is_empty") {
                     e().test_rr(0, 0); e().setcc(4, 0); e().movzx_byte(0);
                 }
-            } else if (method == "get" || method == "at") {
+            } else if (method == "get" || method == "at" ||
+                       method == "get_unchecked" ||
+                       method == "at_unchecked") {
+                // get_unchecked: the middle-end proof pass
+                // (Lysogen Phase 5) proved 0 <= idx < len here,
+                // so the compare/branch/panic are eliminated.
+                bool unchecked = method == "get_unchecked" ||
+                                 method == "at_unchecked";
                 std::string l_panic = unique_label("vec_get_oob");
                 std::string l_done = unique_label("vec_get_done");
                 e().load_slot(1, arg_temp(20));  // rcx = vec
                 e().load_slot(2, arg_temp(21));  // rdx = idx
-                e().load_ptr_off(0, 1, 8);       // rax = len
-                e().alu_rr(7, 2, 0);             // cmp rdx, rax
-                e().jcc_label(3, l_panic);       // jae (catches < 0)
+                if (!unchecked) {
+                    e().load_ptr_off(0, 1, 8);   // rax = len
+                    e().alu_rr(7, 2, 0);         // cmp rdx, rax
+                    e().jcc_label(3, l_panic);   // jae (catches < 0)
+                }
                 e().load_ptr_off(0, 1, 0);       // rax = data
                 e().load_indexed(0, 0, 2);       // rax = data[idx]
-                e().jmp_label(l_done);
-                e().label(l_panic);
-                emit_panic_msg("Vec.get: index out of range");
-                e().label(l_done);
+                if (!unchecked) {
+                    e().jmp_label(l_done);
+                    e().label(l_panic);
+                    emit_panic_msg("Vec.get: index out of range");
+                    e().label(l_done);
+                }
             } else { // push
                 std::string l_slow = unique_label("vec_push_slow");
                 std::string l_done = unique_label("vec_push_done");
@@ -4755,6 +4872,22 @@ struct FnGenArm {
     // so only the handle is freed (xprt_vec_free), never the
     // elements.
     std::unordered_set<std::string> agg_handle_slots;
+    // Move elision (Lysogen Phase 5, identical proof to
+    // x86_64 FnGen): fresh single-use aggregate temps move
+    // into their one consumer instead of cloning; the temp
+    // slot is zeroed (xzr) so ownership transfers once.
+    std::unordered_set<std::string> move_eligible_;
+    std::unordered_map<std::string, std::pair<int,int>> move_def_at_;
+    int cur_block_ = -1;
+    int cur_instr_ = -1;
+    bool move_eligible(const std::string& operand) {
+        if (!is_reg(operand)) return false;
+        std::string n = reg_name(operand);
+        auto it = move_def_at_.find(n);
+        return move_eligible_.count(n) && it != move_def_at_.end() &&
+               it->second.first == cur_block_ &&
+               it->second.second < cur_instr_;
+    }
     // Capsule arena (Lysogen Phase 2): slots alloca'd inside each
     // enclosing capsule. At capsule exit they are nulled (the
     // arena bulk-releases their values, so the frame-exit
@@ -4827,6 +4960,10 @@ struct FnGenArm {
         if (off >= -256 && off <= 255)
             w(0xF8000000u | (((uint32_t)off & 0x1ff) << 12) | (29 << 5) | s);
         else { slot_addr_x16(off); w(0xF9000000u | (16 << 5) | s); }
+    }
+    void consume_move_body(const std::string& operand) {
+        std::string n = reg_name(operand);
+        if (slot.count(n)) store_slot(slot[n], 31); // xzr
     }
     void load_slot_d(int d, int32_t off) {
         if (off >= -256 && off <= 255)
@@ -5423,6 +5560,57 @@ struct FnGenArm {
                 !agg_owned_slots.count(name))
                 agg_handle_slots.insert(name);
         }
+        // Move-elision candidates (identical to x86_64).
+        {
+            std::unordered_map<std::string, int> uses, defs;
+            for (auto& blk : fn.blocks) for (auto& ins : blk.instrs)
+                for (auto& o : ins.operands)
+                    if (is_reg(o)) uses[reg_name(o)]++;
+            for (int bi = 0; bi < (int)fn.blocks.size(); bi++)
+                for (int ii = 0; ii < (int)fn.blocks[bi].instrs.size(); ii++) {
+                    const auto& ins = fn.blocks[bi].instrs[ii];
+                    if (ins.dest.empty() || !is_reg(ins.dest)) continue;
+                    std::string n = reg_name(ins.dest);
+                    defs[n]++;
+                    bool fresh = false;
+                    switch (ins.op) {
+                        case IROpcode::Alloca:
+                        case IROpcode::Spawn:
+                        case IROpcode::CallClosure:
+                            fresh = true;
+                            break;
+                        case IROpcode::Call: case IROpcode::TailCall: {
+                            auto it = cg.fns.find(ins.extra);
+                            fresh = it != cg.fns.end() && it->second.fn &&
+                                    !it->second.fn->blocks.empty();
+                            if (it != cg.fns.end() && it->second.fn &&
+                                it->second.fn->is_extern &&
+                                it->second.ret.kind == Kind::Agg)
+                                fresh = true;
+                            if (ins.extra == "$coll:pop" ||
+                                ins.extra == "$collptr:pop" ||
+                                ins.extra == "$coll:remove_at" ||
+                                ins.extra == "$collptr:remove_at")
+                                fresh = true;
+                            break;
+                        }
+                        default: break;
+                    }
+                    if (fresh) move_def_at_[n] = {bi, ii};
+                    else move_def_at_.erase(n);
+                }
+            for (auto& [n, at] : move_def_at_) {
+                (void)at;
+                if (defs[n] != 1 || uses[n] != 1) continue;
+                if (!slot.count(n) || captures_.count(n) ||
+                    field_refs.count(n) || cg.globals.count(n))
+                    continue;
+                auto it = reg_type.find(n);
+                if (it == reg_type.end() || it->second.kind != Kind::Agg)
+                    continue;
+                move_eligible_.insert(n);
+            }
+        }
     }
     void release_all_owned_slots() {
         for (auto& [n, off] : slot) {
@@ -5726,9 +5914,12 @@ struct FnGenArm {
             for (auto& blk : fn.blocks) for (auto& ins : blk.instrs)
                 for (auto& o : ins.operands)
                     if (is_reg(o)) uses[reg_name(o)]++;
-            for (auto& blk : fn.blocks) {
+            for (size_t bi = 0; bi < fn.blocks.size(); bi++) {
+                const auto& blk = fn.blocks[bi];
+                cur_block_ = (int)bi;
                 e().label(".L" + sym + "_" + blk.label);
                 for (size_t ii = 0; ii < blk.instrs.size(); ii++) {
+                    cur_instr_ = (int)ii;
                     const auto& ins = blk.instrs[ii];
                     bool is_cmp = ins.op == IROpcode::Eq ||
                         ins.op == IROpcode::Ne || ins.op == IROpcode::Lt ||
@@ -6053,8 +6244,11 @@ struct FnGenArm {
             if (!load_operand(ins.operands[i], pt)) return false;
             if (pt.kind == Kind::Float) stage_d0((int)i + 1);
             else {
-                if (!copy_word_x0(pt)) return false;
+                bool mv = pt.kind == Kind::Agg &&
+                          move_eligible(ins.operands[i]);
+                if (!mv && !copy_word_x0(pt)) return false;
                 stage_x0((int)i + 1);
+                if (mv) consume_move_body(ins.operands[i]);
             }
         }
         int words = agg_block_words(cg.mod, dt.name);
@@ -6180,9 +6374,13 @@ struct FnGenArm {
             if (!load_operand(ins.operands[i], ct)) return false;
             if (ct.kind == Kind::Float) stage_d0((int)i);
             else {
-                if (ct.kind == Kind::Agg && !clone_agg_x0(ct.name))
+                bool mv = ct.kind == Kind::Agg &&
+                          move_eligible(ins.operands[i]);
+                if (ct.kind == Kind::Agg && !mv &&
+                    !clone_agg_x0(ct.name))
                     return false;
                 stage_x0((int)i);
+                if (mv) consume_move_body(ins.operands[i]);
             }
         }
         for (size_t i = 0; i < caps.size(); i++) {
@@ -6287,9 +6485,13 @@ struct FnGenArm {
             load_slot_d(0, arg_temp(31));
         } else {
             if (owned_kind(want.kind)) copy_in_x0(want.kind);
-            if (want.kind == Kind::Agg && !clone_agg_x0(want.name))
+            bool mv = want.kind == Kind::Agg &&
+                      move_eligible(ins.operands[0]);
+            if (want.kind == Kind::Agg && !mv &&
+                !clone_agg_x0(want.name))
                 return false;
             stage_x0(31);
+            if (mv) consume_move_body(ins.operands[0]);
             release_all_owned_slots();
             release_lit_temps();
             load_slot(0, arg_temp(31));
@@ -6363,9 +6565,12 @@ struct FnGenArm {
             if (!dt.known()) dt = operand_type(src);
             if (!dt.known()) return unsup("store to '" + dst + "' of unknown type");
             if (!load_operand(src, dt)) return false;
-            if (dt.kind == Kind::Agg && !clone_agg_x0(dt.name))
+            bool mv = dt.kind == Kind::Agg && move_eligible(src);
+            if (dt.kind == Kind::Agg && !mv && !clone_agg_x0(dt.name))
                 return false;
-            return store_dest(dst, dt);
+            if (!store_dest(dst, dt)) return false;
+            if (mv) consume_move_body(src);
+            return true;
         }
         VType ct = !ins.ty.empty() ? type_from_name(ins.ty) : dt;
         if (!ct.known()) ct = operand_type(src);
@@ -6660,7 +6865,9 @@ struct FnGenArm {
         bool copy_arg2 = false;
         if (method == "push" || method == "add") {
             arg_types = {elem_t()}; copy_arg2 = true;
-        } else if (method == "get" || method == "at" || method == "remove_at") {
+        } else if (method == "get" || method == "at" ||
+                   method == "get_unchecked" || method == "at_unchecked" ||
+                   method == "remove_at") {
             arg_types = {L.kind == "Map" ? elem_t() : vt_int(64)};
         } else if (method == "set") {
             arg_types = L.kind == "Map" ? std::vector<VType>{elem_t(), val_t()}
@@ -6702,12 +6909,16 @@ struct FnGenArm {
                     ((method == "push" || method == "add") ||
                      (method == "set" && (i == 1 || L.kind == "Map")) ||
                      (method == "get_or" && i == 1));
-                if (is_value && !copy_word_x0(at)) return false;
+                bool mv = is_value && at.kind == Kind::Agg &&
+                          move_eligible(ins.operands[i + 1]);
+                if (is_value && !mv && !copy_word_x0(at)) return false;
                 stage_x0(21 + (int)i);
+                if (mv) consume_move_body(ins.operands[i + 1]);
             }
         }
         if (L.kind == "Vec" &&
             (method == "push" || method == "get" || method == "at" ||
+             method == "get_unchecked" || method == "at_unchecked" ||
              method == "len" || method == "size" || method == "is_empty")) {
             // Inline Vec hot paths (identical to x86_64).
             VType dest_t2 = call_ret_type(ins);
@@ -6716,20 +6927,28 @@ struct FnGenArm {
                 load_slot(0, arg_temp(20));
                 load_ptr_off(0, 0, 8);           // len
                 if (method == "is_empty") { cmp_imm0(0); cset(0, 0); }
-            } else if (method == "get" || method == "at") {
+            } else if (method == "get" || method == "at" ||
+                       method == "get_unchecked" ||
+                       method == "at_unchecked") {
+                bool unchecked = method == "get_unchecked" ||
+                                 method == "at_unchecked";
                 std::string l_panic = unique_label("vec_get_oob");
                 std::string l_done = unique_label("vec_get_done");
                 load_slot(1, arg_temp(20));      // x1 = vec
                 load_slot(2, arg_temp(21));      // x2 = idx
-                load_ptr_off(0, 1, 8);           // x0 = len
-                cmp_r(2, 0);
-                jcc_label(2, l_panic);           // hs (catches < 0)
+                if (!unchecked) {
+                    load_ptr_off(0, 1, 8);       // x0 = len
+                    cmp_r(2, 0);
+                    jcc_label(2, l_panic);       // hs (catches < 0)
+                }
                 load_ptr_off(0, 1, 0);           // data
                 load_indexed(0, 0, 2);           // data[idx]
-                jmp_label(l_done);
-                e().label(l_panic);
-                panic_msg("Vec.get: index out of range");
-                e().label(l_done);
+                if (!unchecked) {
+                    jmp_label(l_done);
+                    e().label(l_panic);
+                    panic_msg("Vec.get: index out of range");
+                    e().label(l_done);
+                }
             } else { // push
                 std::string l_slow = unique_label("vec_push_slow");
                 std::string l_done = unique_label("vec_push_done");

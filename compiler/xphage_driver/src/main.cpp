@@ -71,6 +71,7 @@ R"(Usage:
   )" << prog << R"( --explain XP3001             Explain a diagnostic code
   )" << prog << R"( --allocation-report <files...>  Lysogen escape-class report
   )" << prog << R"( --unsafe-report <files...>    Lysogen trust-zone unsafe-surface report
+  )" << prog << R"( --layout-report <files...>    Lysogen layout + check-elimination report
   )" << prog << R"( --zone=warn|strict|off        Trust-zone findings (default warn; strict = errors)
   )" << prog << R"( --libs                       List stdlib modules
   )" << prog << R"( --version                    Show version
@@ -352,6 +353,7 @@ int main(int argc, char* argv[]) {
         if (a == "--emit=cpp")  { cfg.emit = EmitKind::Transpiled; continue; }
         if (a == "--allocation-report") { cfg.allocation_report = true; continue; }
         if (a == "--unsafe-report") { cfg.unsafe_report = true; continue; }
+        if (a == "--layout-report") { cfg.layout_report = true; continue; }
         if (a.rfind("--zone=", 0) == 0) {
             std::string zm = a.substr(7);
             if (zm == "warn") cfg.zone_mode = ZoneMode::Warn;
@@ -480,7 +482,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (build_only || cfg.unsafe_report || cfg.allocation_report || cfg.emit != EmitKind::Binary) {
+    if (build_only || cfg.unsafe_report || cfg.allocation_report || cfg.layout_report || cfg.emit != EmitKind::Binary) {
         if (cfg.verbose || cfg.emit != EmitKind::Binary)
             std::cout << "\033[1;32m[ok]\033[0m " << res.output_path
                       << "  (" << res.elapsed_ms << " ms)\n";

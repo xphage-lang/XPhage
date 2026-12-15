@@ -6,6 +6,8 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 XPHAGE="${XPHAGE:-$ROOT/build/std/xphage}"
+# ~link "world" etc. resolve against <repo>/library.
+export XPHAGE_HOME="${XPHAGE_HOME:-$ROOT}"
 CC="${CC:-cc}"; CXX="${CXX:-c++}"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 cd "$TMP"
@@ -107,6 +109,33 @@ true
 true
 enemy2
 2"
+# Lysogen Phase 5: small-vector inline storage growth/clone/free
+# and move-vs-copy aggregate semantics under sanitizers.
+check layout_small_vec "$ROOT/tests/golden/memory/layout_small_vec.xp" "20
+0
+49
+64
+361
+0
+999
+361
+19
+0
+42
+12
+33
+3
+777
+p"
+check layout_move_copy "$ROOT/tests/golden/memory/layout_move_copy.xp" "21
+63
+21
+21
+99
+3
+4
+1
+55"
 # Lysogen Phase 4: clean tri-modular trust-zone program
 # (Logic + UI + Engine with Engine-zone FFI) under sanitizers.
 "$XPHAGE" --emit=cpp "$ROOT/tests/golden/zone/clean_logic.xh" \

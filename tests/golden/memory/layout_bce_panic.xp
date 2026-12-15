@@ -1,0 +1,20 @@
+// Lysogen Phase 5: a guard does NOT prove an index after the
+// Vec shrinks between the guard and the access. The bounds
+// check must stay (call invalidation) and panic identically
+// on every backend.
+pulse shrink(v: mut_ref Vec<int>) {
+    v.clear()
+}
+
+pulse main() {
+    shadow v: Vec<int> = spawn Vec<int> {}
+    v.push(10)
+    v.push(20)
+    v.push(30)
+    atom i = 2
+    if i < v.len() {
+        shrink(v)
+        beam v[i]
+    }
+    beam "unreachable"
+}

@@ -1,0 +1,50 @@
+// Lysogen Phase 5: small-vector inline storage. A fresh Vec
+// keeps its first 8 elements inline in the header allocation;
+// growth past 8, cloning, clearing and refilling must behave
+// exactly like the heap layout on every backend.
+forge Particle {
+    x: int
+    y: int
+    name: str
+}
+
+pulse main() {
+    shadow v: Vec<int> = spawn Vec<int> {}
+    shadow i = 0
+    while i < 20 {
+        v.push(i * i)
+        i = i + 1
+    }
+    beam v.len()
+    beam v[0]
+    beam v[7]
+    beam v[8]
+    beam v[19]
+    shadow w = v
+    w[0] = 999
+    beam v[0]
+    beam w[0]
+    beam v.pop()
+    beam v.len()
+    v.clear()
+    beam v.len()
+    v.push(41)
+    v.push(1)
+    beam v[0] + v[1]
+
+    // Fresh forge values pushed straight in (move elision on
+    // the native backend must not alias the pushed copy).
+    shadow ps: Vec<Particle> = spawn Vec<Particle> {}
+    shadow j = 0
+    while j < 12 {
+        ps.push(spawn Particle { x: j  y: j * 2  name: "p" })
+        j = j + 1
+    }
+    beam ps.len()
+    beam ps[11].x + ps[11].y
+    shadow q = ps[3]
+    q.x = 777
+    beam ps[3].x
+    beam q.x
+    beam q.name
+}

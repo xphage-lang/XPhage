@@ -15,6 +15,7 @@
 #include <unordered_set>
 #include <iostream>
 #include <functional>
+#include <set>
 #include <tuple>
 
 namespace xphage::middle {
@@ -1385,8 +1386,13 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                         if (n.children[i]) args.push_back(lower_expr(*n.children[i], b));
                     }
                     std::string r = b.new_reg();
+                    // ty carries the receiver type: proof-based
+                    // bounds-check elimination (below) may only
+                    // rewrite Vec get/at, never Map/Set get.
                     b.emit(IROpcode::Call, r, args,
-                           (obj_is_ptr ? "$collptr:" : "$coll:") + method_name, n.span.line);
+                           (obj_is_ptr ? "$collptr:" : "$coll:") + method_name,
+                           n.span.line).ty =
+                        fntype::strip_qualifiers(obj_type);
                     return r;
                 }
             }
@@ -1520,7 +1526,8 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             std::string idx_reg = lower_expr(*n.children[1], b);
             std::string r = b.new_reg();
             b.emit(IROpcode::Call, r, {obj_reg, idx_reg},
-                   (obj_is_ptr ? "$collptr:" : "$coll:") + std::string("get"), n.span.line);
+                   (obj_is_ptr ? "$collptr:" : "$coll:") + std::string("get"),
+                   n.span.line).ty = fntype::strip_qualifiers(obj_type);
             return r;
         }
 
@@ -1703,7 +1710,8 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                     std::string cur = b.new_reg();
                     b.emit(IROpcode::Call, cur, {obj_reg, idx_reg},
                            (obj_is_ptr ? "$collptr:" : "$coll:") +
-                               std::string("get"), n.span.line);
+                               std::string("get"), n.span.line).ty =
+                        fntype::strip_qualifiers(obj_type);
                     value = compound_binary(cur, rhs);
                 }
                 std::string r = b.new_reg();
@@ -2087,7 +2095,8 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
                 start_val = "0";
                 end_val = b.new_reg();
                 b.emit(IROpcode::Call, end_val, {vec_reg}, "$coll:len",
-                       n.span.line);
+                       n.span.line).ty =
+                    fntype::strip_qualifiers(iter_type);
             } else {
                 throw std::runtime_error(
                     "for loop iterable of type '" +
@@ -2123,7 +2132,8 @@ static void lower_stmt(const ASTNode& n, IRBuilder& b) {
             if (!is_range) {
                 std::string elem = b.new_reg();
                 b.emit(IROpcode::Call, elem, {vec_reg, idx},
-                       "$coll:get", n.span.line);
+                       "$coll:get", n.span.line).ty =
+                    fntype::strip_qualifiers(iter_type);
                 b.emit(IROpcode::Store, "", {elem, var},
                        "for_elem", n.span.line);
             }
@@ -2744,6 +2754,422 @@ static std::string lower_pulse_value(const ASTNode& n, IRBuilder& b) {
            n.span.line);
     return r;
 }
+
+// ── Proof-based bounds-check elimination (Lysogen Phase 5) ────
+// A $coll:get / $collptr:get (Vec index read) is rewritten to
+// the *_unchecked form only when this pass PROVES
+// 0 <= index < len(vec) at that point; otherwise the checked
+// form — and its panic contract — stays. No proof, no removal.
+//
+// Proof sources (all conservative, intra-procedural):
+//   * a dominating guard compare against $coll:len of the same
+//     vec identity (`if i >= v.len() { return } ... v[i]`,
+//     `while i < v.len() { v[i] }`), combined with a lower-bound
+//     guard (`i < 0` early-return) or a non-negative index
+//     (constant, len(), or a slot only ever stored non-negative
+//     values such as a counted loop variable);
+//   * an earlier checked get of the same (vec, index) pair on
+//     every path (the check that already succeeded is the proof).
+// Identities normalise field accesses: two gep/gepaddr temps of
+// `w.slots` are the same vec, two gep temps of `h.index` the
+// same index. Facts are killed by a store to the index/vec (or
+// a field of either), by a shrinking container operation
+// (pop/remove_at/clear), by capsule exit, and by ANY other call
+// (unknown aliasing may mutate the vec or the index slot through
+// a reference). push/set keep the upper fact: len only grows or
+// stays. The analysis is a must-analysis over the block CFG
+// (intersection at joins), so a fact holds only when every path
+// establishes it.
+namespace bce {
+
+using Pair = std::pair<std::string, std::string>; // (index id, vec id)
+struct Facts {
+    std::set<Pair> upper;        // index < len(vec)
+    std::set<std::string> lower; // index >= 0
+    bool operator==(const Facts& o) const {
+        return upper == o.upper && lower == o.lower;
+    }
+};
+
+static bool is_reg(const std::string& s) {
+    return !s.empty() && s[0] == '%';
+}
+static std::string reg_name(const std::string& s) {
+    return is_reg(s) ? s.substr(1) : s;
+}
+static bool parse_const(const std::string& s, long long& v) {
+    if (s.empty() || is_reg(s)) return false;
+    char* end = nullptr;
+    v = std::strtoll(s.c_str(), &end, 10);
+    return end && *end == '\0';
+}
+static bool coll_method(const std::string& extra, std::string& method) {
+    if (extra.compare(0, 6, "$coll:") == 0) {
+        method = extra.substr(6);
+        return true;
+    }
+    if (extra.compare(0, 9, "$collptr:") == 0) {
+        method = extra.substr(9);
+        return true;
+    }
+    return false;
+}
+
+struct FnFacts {
+    // reg name -> identity (field temps fold to base.field)
+    std::unordered_map<std::string, std::string> ident;
+    // temp reg name -> defining instruction (for len/compare/add)
+    std::unordered_map<std::string, const IRInstr*> def;
+    std::set<std::string> nonneg; // identities proven >= 0
+
+    std::string id_of(const std::string& operand) const {
+        if (!is_reg(operand)) return operand;
+        auto it = ident.find(reg_name(operand));
+        return it != ident.end() ? it->second : reg_name(operand);
+    }
+    // Vec identity when `operand` is a $coll:len result temp.
+    bool len_vec(const std::string& operand, std::string& vec) const {
+        if (!is_reg(operand)) return false;
+        auto it = def.find(reg_name(operand));
+        if (it == def.end() || it->second->op != IROpcode::Call)
+            return false;
+        std::string m;
+        if (!coll_method(it->second->extra, m)) return false;
+        if (m != "len" && m != "size") return false;
+        // Only a Vec length bounds an index; Map/Set len does not
+        // prove anything about a key lookup.
+        if (it->second->ty.compare(0, 4, "Vec<") != 0) return false;
+        if (it->second->operands.empty()) return false;
+        vec = id_of(it->second->operands[0]);
+        return true;
+    }
+    bool operand_nonneg(const std::string& operand) const {
+        long long v;
+        if (parse_const(operand, v)) return v >= 0;
+        if (!is_reg(operand)) return false;
+        if (nonneg.count(id_of(operand))) return true;
+        std::string vec;
+        return len_vec(operand, vec);
+    }
+};
+
+static void kill_id(Facts& f, const std::string& id) {
+    for (auto it = f.upper.begin(); it != f.upper.end();) {
+        const std::string& idx = it->first;
+        const std::string& vec = it->second;
+        bool hit = idx == id || vec == id ||
+                   idx.compare(0, id.size() + 1, id + ".") == 0 ||
+                   vec.compare(0, id.size() + 1, id + ".") == 0;
+        if (hit) it = f.upper.erase(it);
+        else ++it;
+    }
+    for (auto it = f.lower.begin(); it != f.lower.end();) {
+        if (*it == id ||
+            it->compare(0, id.size() + 1, id + ".") == 0)
+            it = f.lower.erase(it);
+        else ++it;
+    }
+}
+
+// Apply one instruction's effect to `f`. When `mark` is set, a
+// proven get is rewritten in place and counted.
+static void transfer(const FnFacts& ff, IRInstr& ins, Facts& f,
+                     bool mark, int& eliminated, int& total) {
+    std::string method;
+    bool is_coll = ins.op == IROpcode::Call &&
+                   coll_method(ins.extra, method);
+    if (is_coll && (method == "get" || method == "at") &&
+        ins.ty.compare(0, 4, "Vec<") == 0 &&
+        ins.operands.size() >= 2) {
+        std::string vec = ff.id_of(ins.operands[0]);
+        std::string idx = ff.id_of(ins.operands[1]);
+        long long cv;
+        bool idx_const = parse_const(ins.operands[1], cv);
+        bool lower = ff.operand_nonneg(ins.operands[1]) ||
+                     f.lower.count(idx) > 0;
+        bool upper = f.upper.count({idx, vec}) > 0;
+        if (mark) {
+            total++;
+            if (lower && upper && !idx_const) {
+                ins.extra += "_unchecked";
+                eliminated++;
+            } else if (lower && upper && idx_const && cv >= 0) {
+                ins.extra += "_unchecked";
+                eliminated++;
+            }
+        }
+        // The checked get itself proves the pair from here on
+        // (execution only continues past it when in bounds).
+        if (!idx_const) {
+            f.upper.insert({idx, vec});
+            f.lower.insert(idx);
+        }
+        return;
+    }
+    if (is_coll) {
+        // Pure reads keep every fact. push/add/set keep the
+        // upper fact (len grows or is unchanged); shrinking
+        // operations kill facts about that vec.
+        if (method == "len" || method == "size" ||
+            method == "is_empty" || method == "has" ||
+            method == "get_or" || method == "keys" ||
+            method == "values" || method == "to_vec" ||
+            method == "push" || method == "add" ||
+            method == "set" || method == "get_unchecked" ||
+            method == "at_unchecked" || method == "get" ||
+            method == "at")
+            return;
+        if (!ins.operands.empty())
+            kill_id(f, ff.id_of(ins.operands[0]));
+        return;
+    }
+    switch (ins.op) {
+        case IROpcode::Store:
+            if (ins.operands.size() == 2)
+                kill_id(f, ff.id_of(ins.operands[1]));
+            break;
+        case IROpcode::Call:
+        case IROpcode::CallClosure:
+        case IROpcode::TailCall:
+        case IROpcode::CapsuleExit:
+            // Unknown aliasing: the callee may mutate any vec
+            // or index slot reachable through a reference.
+            f.upper.clear();
+            f.lower.clear();
+            break;
+        default:
+            break;
+    }
+}
+
+// Edge facts from a block-final brcond on a compare: what the
+// true/false successor may assume.
+static void edge_facts(const FnFacts& ff, const IRBlock& blk,
+                       Facts& on_true, Facts& on_false) {
+    if (blk.instrs.empty()) return;
+    const IRInstr& last = blk.instrs.back();
+    if (last.op != IROpcode::BrCond || last.operands.empty()) return;
+    if (!is_reg(last.operands[0])) return;
+    auto it = ff.def.find(reg_name(last.operands[0]));
+    if (it == ff.def.end()) return;
+    const IRInstr& cmp = *it->second;
+    if (cmp.operands.size() != 2) return;
+    const std::string& a = cmp.operands[0];
+    const std::string& b = cmp.operands[1];
+    std::string vec;
+    // index ? len(vec)
+    auto upper_on = [&](bool true_branch, const std::string& idx_op,
+                        const std::string& vec_id) {
+        long long cv;
+        if (parse_const(idx_op, cv)) return;
+        (true_branch ? on_true : on_false)
+            .upper.insert({ff.id_of(idx_op), vec_id});
+    };
+    if (ff.len_vec(b, vec)) {
+        if (cmp.op == IROpcode::Lt) upper_on(true, a, vec);
+        else if (cmp.op == IROpcode::Ge) upper_on(false, a, vec);
+    } else if (ff.len_vec(a, vec)) {
+        if (cmp.op == IROpcode::Gt) upper_on(true, b, vec);
+        else if (cmp.op == IROpcode::Le) upper_on(false, b, vec);
+    }
+    // index ? 0  (lower bound)
+    long long cv;
+    auto lower_on = [&](bool true_branch, const std::string& idx_op) {
+        long long c;
+        if (parse_const(idx_op, c)) return;
+        (true_branch ? on_true : on_false).lower.insert(ff.id_of(idx_op));
+    };
+    if (parse_const(b, cv) && cv == 0) {
+        if (cmp.op == IROpcode::Ge) lower_on(true, a);
+        else if (cmp.op == IROpcode::Lt) lower_on(false, a);
+    } else if (parse_const(a, cv) && cv == 0) {
+        if (cmp.op == IROpcode::Le) lower_on(true, b);
+        else if (cmp.op == IROpcode::Gt) lower_on(false, b);
+    }
+}
+
+static void run_function(IRFunction& fn, int& eliminated, int& total) {
+    if (fn.blocks.empty()) return;
+    FnFacts ff;
+    for (auto& p : fn.params) ff.ident[p.name] = p.name;
+    for (auto& blk : fn.blocks)
+        for (auto& ins : blk.instrs) {
+            if (!ins.dest.empty() && is_reg(ins.dest))
+                ff.def[reg_name(ins.dest)] = &ins;
+            if ((ins.op == IROpcode::GEP || ins.op == IROpcode::GEPAddr) &&
+                !ins.dest.empty() && !ins.operands.empty())
+                ff.ident[reg_name(ins.dest)] =
+                    ff.id_of(ins.operands[0]) + "." + ins.extra;
+        }
+    // Non-negative identities: a slot is >= 0 when EVERY store
+    // to it stores a provably non-negative value (constant,
+    // len(), non-negative slot, or non-negative + constant).
+    // Must-analysis: start optimistic, drop on any bad store.
+    {
+        std::set<std::string> cand;
+        for (auto& blk : fn.blocks)
+            for (auto& ins : blk.instrs)
+                if (ins.op == IROpcode::Store && ins.operands.size() == 2 &&
+                    is_reg(ins.operands[1]))
+                    cand.insert(ff.id_of(ins.operands[1]));
+        ff.nonneg = cand;
+        auto src_nonneg = [&](const std::string& src) {
+            if (ff.operand_nonneg(src)) return true;
+            if (!is_reg(src)) return false;
+            auto it = ff.def.find(reg_name(src));
+            if (it == ff.def.end()) return false;
+            const IRInstr& d = *it->second;
+            if (d.op == IROpcode::Add && d.operands.size() == 2) {
+                long long v;
+                if (parse_const(d.operands[1], v) && v >= 0 &&
+                    ff.operand_nonneg(d.operands[0])) return true;
+                if (parse_const(d.operands[0], v) && v >= 0 &&
+                    ff.operand_nonneg(d.operands[1])) return true;
+            }
+            return false;
+        };
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (auto& blk : fn.blocks)
+                for (auto& ins : blk.instrs) {
+                    if (ins.op != IROpcode::Store ||
+                        ins.operands.size() != 2) continue;
+                    std::string dst = ff.id_of(ins.operands[1]);
+                    if (!ff.nonneg.count(dst)) continue;
+                    // Compound store dst += k keeps non-negativity
+                    // for k >= 0; other compounds do not.
+                    bool ok;
+                    if (ins.extra == "+=") {
+                        long long v;
+                        ok = parse_const(ins.operands[0], v) && v >= 0;
+                    } else if (ins.extra == "-=" || ins.extra == "*=" ||
+                               ins.extra == "/=" || ins.extra == "%=" ||
+                               ins.extra == "&=" || ins.extra == "|=" ||
+                               ins.extra == "^=" || ins.extra == "<<=" ||
+                               ins.extra == ">>=") {
+                        ok = false;
+                    } else {
+                        ok = src_nonneg(ins.operands[0]);
+                    }
+                    if (!ok) {
+                        ff.nonneg.erase(dst);
+                        changed = true;
+                    }
+                }
+        }
+        // A slot never stored to in this function (parameter,
+        // field) is not proven: cand only held stored slots,
+        // but a stored slot whose identity is a field of a
+        // parameter could be mutated by a callee between guard
+        // and get — call invalidation covers that. A slot with
+        // no store at all never entered cand.
+    }
+    // CFG + must-analysis.
+    int nb = (int)fn.blocks.size();
+    std::unordered_map<std::string, int> blk_idx;
+    for (int i = 0; i < nb; i++) blk_idx[fn.blocks[i].label] = i;
+    struct Edge { int from; bool is_true; bool is_cond; };
+    std::vector<std::vector<Edge>> preds(nb);
+    for (int i = 0; i < nb; i++) {
+        for (auto& ins : fn.blocks[i].instrs) {
+            // Only the first terminator is a real edge: lowering
+            // emits unreachable instructions after a ret (the
+            // join br of an if whose arm returned), and treating
+            // that br as a path would intersect away the guard
+            // fact the returning arm never reaches the join with.
+            if (ins.op == IROpcode::Ret) break;
+            if (ins.op == IROpcode::Br && !ins.operands.empty()) {
+                auto it = blk_idx.find(ins.operands[0]);
+                if (it != blk_idx.end())
+                    preds[it->second].push_back({i, true, false});
+            } else if (ins.op == IROpcode::BrCond &&
+                       ins.operands.size() >= 3) {
+                auto t = blk_idx.find(ins.operands[1]);
+                auto f = blk_idx.find(ins.operands[2]);
+                if (t != blk_idx.end())
+                    preds[t->second].push_back({i, true, true});
+                if (f != blk_idx.end())
+                    preds[f->second].push_back({i, false, true});
+            }
+            if (ins.op == IROpcode::Br || ins.op == IROpcode::BrCond)
+                break;
+        }
+        // Fall-through to the next block when no terminator.
+        bool has_term = false;
+        for (auto& ins : fn.blocks[i].instrs)
+            if (ins.op == IROpcode::Br || ins.op == IROpcode::BrCond ||
+                ins.op == IROpcode::Ret)
+                has_term = true;
+        if (!has_term && i + 1 < nb)
+            preds[i + 1].push_back({i, true, false});
+    }
+    // Universe for the optimistic initialisation.
+    Facts universe;
+    for (auto& blk : fn.blocks)
+        for (auto& ins : blk.instrs) {
+            std::string m;
+            if (ins.op == IROpcode::Call && coll_method(ins.extra, m) &&
+                (m == "get" || m == "at") && ins.operands.size() >= 2) {
+                universe.upper.insert(
+                    {ff.id_of(ins.operands[1]), ff.id_of(ins.operands[0])});
+                universe.lower.insert(ff.id_of(ins.operands[1]));
+            }
+        }
+    std::vector<Facts> entry(nb, universe), exit_f(nb, universe);
+    entry[0] = Facts{};
+    auto intersect = [](const Facts& a, const Facts& b) {
+        Facts r;
+        for (auto& p : a.upper) if (b.upper.count(p)) r.upper.insert(p);
+        for (auto& s : a.lower) if (b.lower.count(s)) r.lower.insert(s);
+        return r;
+    };
+    for (int iter = 0; iter < 100; iter++) {
+        bool changed = false;
+        for (int i = 0; i < nb; i++) {
+            if (i != 0 && !preds[i].empty()) {
+                Facts acc;
+                bool first = true;
+                for (auto& e : preds[i]) {
+                    Facts ef = exit_f[e.from];
+                    if (e.is_cond) {
+                        Facts on_true, on_false;
+                        edge_facts(ff, fn.blocks[e.from], on_true, on_false);
+                        const Facts& add = e.is_true ? on_true : on_false;
+                        ef.upper.insert(add.upper.begin(), add.upper.end());
+                        ef.lower.insert(add.lower.begin(), add.lower.end());
+                    }
+                    acc = first ? ef : intersect(acc, ef);
+                    first = false;
+                }
+                if (!(acc == entry[i])) { entry[i] = acc; changed = true; }
+            }
+            Facts f = entry[i];
+            int dummy_e = 0, dummy_t = 0;
+            for (auto& ins : fn.blocks[i].instrs)
+                transfer(ff, ins, f, false, dummy_e, dummy_t);
+            if (!(f == exit_f[i])) { exit_f[i] = f; changed = true; }
+        }
+        if (!changed) break;
+    }
+    // Marking pass with the converged entry facts.
+    for (int i = 0; i < nb; i++) {
+        Facts f = entry[i];
+        for (auto& ins : fn.blocks[i].instrs)
+            transfer(ff, ins, f, true, eliminated, total);
+    }
+}
+
+} // namespace bce
+
+static void eliminate_proven_bounds_checks(IRModule& mod) {
+    int eliminated = 0, total = 0;
+    for (auto& fn : mod.functions)
+        bce::run_function(fn, eliminated, total);
+    mod.meta["bce_eliminated"] = std::to_string(eliminated);
+    mod.meta["bce_total_gets"] = std::to_string(total);
+}
+
 
 // ── Module lowering ───────────────────────────────────────────
 IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
@@ -3672,6 +4098,7 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
         builder.emit(IROpcode::Ret, "", {"0"});
     }
 
+    eliminate_proven_bounds_checks(builder.mod);
     return builder.mod;
 }
 

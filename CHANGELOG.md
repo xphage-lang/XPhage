@@ -23,6 +23,55 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Added
+
+- Lysogen Memory Model, Phase 5 (Layout and Check
+  Elimination): the compiler now controls physical layout
+  visibly and removes checks only with proof. Native
+  aggregates stay one 8-byte word per field/payload in
+  declaration order on every backend — fields are never
+  reordered, so a forge crossing an `extern` boundary keeps a
+  stable C layout contract and serialization formats cannot
+  drift. `Vec<T>` gained small-vector inline storage on the
+  native/LLVM runtime: header plus the first 8 elements in
+  one allocation, the element stream 16-byte aligned
+  (SIMD-friendly), growth moving to its own block and clone
+  as a single allocation; `str` already kept header and
+  inline buffer in one allocation (capacity at least 16) and
+  is now documented as that contract. Flat scalar
+  forge/enum blocks clone and free by word copy instead of
+  descriptor recursion. `xphage --layout-report <files...>`
+  prints each forge/enum layout (bytes, cache lines, field
+  offsets with the program's own access counts), hot/cold
+  split candidates for large forges with cold fields,
+  array-of-structs to struct-of-arrays column candidates
+  where a `Vec<Forge>` is swept, the FFI C-layout contract
+  (size, alignment, field offsets) of extern-crossing
+  forges, and the check-elimination count. Bounds-check
+  elimination is proof-based: a middle-end must-analysis
+  proves `0 <= i < v.len()` from a dominating guard, a
+  counted loop, a non-negative index, or an earlier checked
+  access of the same pair, and any intervening call or
+  shrink kills the proof — an unproven index keeps its exact
+  panic contract on every backend (for example
+  `world_get`'s slot read is proven by its own guard, while
+  the generations read stays checked because no proof covers
+  that column). Fresh single-use aggregate values move
+  instead of cloning on the Lysogen native backend (store,
+  return, container push/set, spawn payload, closure
+  capture), preserving value-copy semantics for named values.
+  Measured before/after on Lysogen native (best of five, same
+  machine): world churn 1465ms -> 996ms, vec push 251ms ->
+  253ms, loop sum 203ms -> 200ms, capsule loop 17ms -> 17ms,
+  string build 15ms -> 16ms, map ops 145ms -> 152ms (the
+  last three within run-to-run noise; the win is where
+  aggregate copies and small Vecs dominate). Honest limits:
+  no automatic hot/cold split or SoA transform yet (the
+  report proves the candidate; `World<T>` is already SoA),
+  no automatic SIMD vectorization (layout and alignment are
+  ready), sized-integer overflow wraps by design, and
+  generation checks stay until a proof can remove them.
+
 ## [0.2.7] - 2026-12-15
 
 ### Added

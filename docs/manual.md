@@ -544,9 +544,46 @@ trusted implementation layer: their extern surface is counted
 in the report, never warned about, and calling a stdlib
 extern API such as math `sqrt` is ordinary API use. The check
 is syntactic, runs identically before every backend, and adds
-no runtime cost to generated code. Later Lysogen phases
-(layout and check elimination, Echo/FFI contracts) are not
-implemented yet.
+no runtime cost to generated code.
+
+### Layout and check elimination (Lysogen Phase 5)
+
+The programmer writes meaning; the compiler controls physical
+layout. Native aggregates are one 8-byte word per field or
+payload in declaration order on every backend, and fields are
+never reordered — so a forge crossing an `extern` boundary
+keeps a stable C layout (declaration order with C alignment
+and padding), and a stored serialization format cannot drift
+between compiler versions.
+
+Small values stay inline: a fresh `Vec<T>` keeps its header
+and first 8 elements in one allocation (the element stream is
+16-byte aligned, SIMD-friendly; growth moves to its own block
+and a clone is one allocation), and a `str` keeps its header
+and buffer in one allocation with capacity at least 16.
+`World<T>` is a struct-of-arrays slot table — slots,
+generations and free list are separate columns, so the hot
+generation check streams its own cache lines.
+
+`xphage --layout-report file.xp` makes the layout visible:
+bytes and cache lines per forge/enum, per-field offsets with
+the program's own access counts, hot/cold split candidates
+for large forges with cold fields, array-of-structs to
+struct-of-arrays candidates where a `Vec<Forge>` is swept
+field by field, the stable FFI contract of extern-crossing
+forges, and how many bounds checks were proven redundant.
+
+Check elimination is proof-based, never assumed. A Vec index
+bounds check is removed only when a dominating guard against
+`v.len()`, a counted loop, a non-negative index proof, or an
+earlier checked access of the same pair proves
+`0 <= i < v.len()` — and any intervening call or shrink kills
+the proof, so an unproven index keeps its exact panic
+contract on every backend. Fresh single-use aggregate values
+move instead of cloning on the native backend. Sized-integer
+overflow wraps by design; generation checks stay until a
+proof can remove them. Later Lysogen phases (Echo/FFI
+contracts, formal core/PGO) are not implemented yet.
 
 ### Concurrency: tasks (OS threads)
 

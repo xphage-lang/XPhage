@@ -202,8 +202,35 @@ pulse main() {
   the report, never warned about, and calling a stdlib extern
   API (e.g. math `sqrt`) is ordinary API use. The check is
   syntactic, runs before every backend, and adds no runtime
-  cost. Later Lysogen phases (layout, check elimination,
-  Echo/FFI contracts) are not implemented yet.
+  cost.
+- Layout and check elimination (Lysogen Phase 5): the
+  compiler controls physical layout; the programmer writes
+  meaning. Native aggregates are one 8-byte word per
+  field/payload in declaration order on every backend — fields
+  are never reordered, so a forge crossing an `extern`
+  boundary keeps a stable C layout (declaration order, C
+  alignment/padding) and serialization formats do not drift.
+  `Vec<T>` has small-vector inline storage (header + first 8
+  elements in one allocation, element stream 16-byte aligned;
+  growth moves to its own block, clone is one allocation) and
+  `str` keeps its header and inline buffer in one allocation
+  (capacity at least 16). `World<T>` is a struct-of-arrays
+  slot table (slots/generations/free_list columns).
+  `xphage --layout-report <files...>` prints each forge/enum
+  layout (bytes, cache lines, per-field offsets and access
+  counts), hot/cold split and AoS-to-SoA candidates where the
+  program's own accesses prove them, the FFI layout contract
+  of extern-crossing forges, and the check-elimination count.
+  Bounds checks are eliminated only with proof: a dominating
+  guard against `v.len()`, a counted loop, a non-negative
+  index, or an earlier checked access of the same pair —
+  killed by any intervening call or shrink, so an unproven
+  index keeps its panic contract on every backend. Fresh
+  single-use aggregate values move instead of cloning on the
+  native backend. Overflow wraps for sized integers by
+  design, and generation checks stay (no proof removes them
+  yet). Later Lysogen phases (Echo/FFI contracts, formal
+  core/PGO) are not implemented yet.
 - Diagnostics: `error[XPxxxx]` with span/carets/help;
   `xphage --explain XPxxxx` prints the long-form explanation,
   `xphage --explain` lists the codes.
