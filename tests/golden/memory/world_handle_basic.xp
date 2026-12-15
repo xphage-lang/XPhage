@@ -1,0 +1,29 @@
+~link "world"
+
+forge Player {
+    name: str
+    health: int
+}
+
+pulse main() {
+    shadow world: World<Player> = world_new<Player>()
+    atom player = world_add(world, spawn Player { name: "nahid"  health: 100 })
+    atom enemy = world_add(world, spawn Player { name: "enemy"  health: 50 })
+    beam world_len(world)
+    beam world_require(world, player).health
+    beam world_update(world, player, |p: Player| -> Player {
+        shadow q = p
+        q.health = q.health - 10
+        return q
+    })
+    beam world_require(world, player).health
+    beam option_unwrap_or(world_remove(world, enemy), spawn Player { name: "none"  health: -1 }).health
+    beam world_alive(world, enemy)
+    beam option_is_none(world_get(world, enemy))
+    atom enemy2 = world_add(world, spawn Player { name: "enemy2"  health: 60 })
+    beam enemy2.index == enemy.index
+    beam enemy2.generation == enemy.generation + 1
+    beam option_is_none(world_get(world, enemy))
+    beam world_require(world, enemy2).name
+    beam world_len(world)
+}

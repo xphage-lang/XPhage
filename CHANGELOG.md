@@ -23,6 +23,51 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Added
+
+- Lysogen Memory Model, Phase 3 (Generational Handle): a new
+  standard-library module, `~link "world"`, for graph, scene,
+  entity and UI-node data that tree ownership cannot express.
+  `World<T>` is a dense slot table with free-list reuse and
+  `Handle<T>` a copyable value carrying slot index, generation
+  and a unique world tag — no lifetime annotations, no raw
+  pointers, no GC, no reference counting. `world_add` returns
+  the handle; `world_get` returns `Option<T>`; `world_require`
+  panics naming the handle; `world_remove` returns the removed
+  value as `Option<T>`; `world_set`/`world_update` write
+  through a live handle; `world_alive`, `world_len`,
+  `world_is_empty`, `world_clear`, `world_handles`,
+  `handle_null<T>()`, `handle_is_null` and `handle_eq`
+  complete the surface. Removing a value bumps its slot's
+  generation, so every older handle is stale forever, even
+  after the slot is reused: a stale handle never reads the new
+  occupant (no use-after-free, no silent wrong object), and a
+  handle presented to a different world is rejected the same
+  way through its tag. `Handle<Player>` passed where
+  `Handle<Enemy>` is expected is a compile-time error
+  (XP2013). Values are read by copy, so two handles never
+  yield two mutable aliases of one slot. The module is
+  ordinary XPhage source compiled by every backend, so
+  semantics are identical on transpiler, XIL, LLVM and
+  Lysogen, verified by golden tests (basic, graph cycle,
+  foreign/null, stale/foreign panic, type mismatch) and
+  ASan/UBSan/LSan. Measured churn (200k rounds of
+  add/get/remove x8, `benchmarks/world_churn.xp`): LLVM
+  309ms, transpiler 714ms, Lysogen 1967ms run time. This is
+  not yet a lifetime/aliasing proof: handle fields are
+  visible (XPhage has no field privacy yet), a World is
+  single-threaded aggregate state like a Vec, and check
+  elimination for generation checks is a later phase.
+
+### Fixed
+
+- Transpiler: `Vec`/`Map`/`Set` `len()`/`size()` now emit a
+  signed `(long long)` cast. `len()` is XPhage `int`, but the
+  bare unsigned `.size()` made an untyped countdown binding
+  (`shadow j = v.len() - 1; while j >= 0`) underflow and loop
+  forever instead of terminating; the other backends already
+  treated the result as signed.
+
 ## [0.2.5] - 2026-12-15
 
 ### Added

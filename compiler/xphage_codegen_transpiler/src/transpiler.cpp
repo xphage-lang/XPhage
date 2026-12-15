@@ -3950,7 +3950,7 @@ private:
                                            " panic(\"Vec.set: index out of range\");" +
                                            " auto _xp_pv = " + emit_expr(n.children[2]) + ";" +
                                            " " + recv + "[(size_t)_xp_i] = _xp_pv; return _xp_pv; }()";
-                                if (method == "len" || method == "size")  return recv + ".size()";
+                                if (method == "len" || method == "size")  return "((long long)" + recv + ".size())";
                                 if (method == "pop")
                                     // An empty pop was a segfault here
                                     // (.back() on an empty vector); the
@@ -4014,7 +4014,7 @@ private:
                                 // 0` — a real bug caught by testing.
                                 if (method == "has")    return "(" + recv + ".count(" + cargs.str() + ") > 0)";
                                 if (method == "remove") return recv + ".erase(" + cargs.str() + ")";
-                                if (method == "len" || method == "size")    return recv + ".size()";
+                                if (method == "len" || method == "size")    return "((long long)" + recv + ".size())";
                                 if (method == "clear")    return recv + ".clear()";
                                 if (method == "is_empty") return "(" + recv + ".empty())";
                                 if ((method == "keys" || method == "values") && kv.size() == 2) {
@@ -4040,7 +4040,7 @@ private:
                                 if (method == "add")    return recv + ".insert(" + cargs.str() + ").second";
                                 if (method == "has")    return "(" + recv + ".count(" + cargs.str() + ") > 0)";
                                 if (method == "remove") return recv + ".erase(" + cargs.str() + ")";
-                                if (method == "len" || method == "size")    return recv + ".size()";
+                                if (method == "len" || method == "size")    return "((long long)" + recv + ".size())";
                                 if (method == "clear")    return recv + ".clear()";
                                 if (method == "is_empty") return "(" + recv + ".empty())";
                                 if (method == "to_vec" && sa.size() == 1)

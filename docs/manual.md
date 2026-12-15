@@ -465,11 +465,49 @@ compiler classified every aggregate binding (no-escape,
 capsule, caller-escape, global-escape, thread-escape,
 ffi-escape) and the allocation strategy that follows — the
 automatic escape inference behind the model, with no lifetime
-annotations in ordinary code. Later Lysogen phases
-(generational handles, trust zones, layout and check
-elimination, Echo/FFI contracts) are not implemented yet, and
-Echo thread-sharing is recorded in summaries but not yet
-checked.
+annotations in ordinary code. Echo thread-sharing is recorded
+in summaries but not yet checked.
+
+### Generational handles (Lysogen Phase 3)
+
+Tree ownership cannot express graphs, scenes, entity worlds or
+UI node trees, where objects reference each other in cycles.
+For that, `~link "world"` gives a generational handle: a small
+copyable value (slot index + generation + world tag) naming an
+object owned by a `World<T>` slot table. No lifetime
+annotation, no raw pointer, no GC, no reference counting.
+
+```xphage
+~link "world"
+
+shadow world: World<Player> = world_new<Player>()
+atom player = world_add(world, spawn Player { health: 100 })
+atom maybe = world_get(world, player)     // Option<Player>
+atom p = world_require(world, player)     // panics if stale
+world_update(world, player, |p: Player| -> Player { ... })
+world_remove(world, player)
+atom gone = world_get(world, player)      // Option.None
+```
+
+Removing a value bumps its slot's generation, so every older
+handle to that slot is stale forever — even after the slot is
+reused by a new value. A stale handle never reads the new
+occupant: `world_get` returns `Option.None`, `world_alive`
+returns `false`, `world_set`/`world_update`/`world_remove`
+report failure, and `world_require` panics naming the handle.
+Each world carries a unique tag and every handle carries its
+world's tag, so a handle presented to a different world is
+rejected the same way. `Handle<Player>` cannot be passed where
+`Handle<Enemy>` is expected (XP2013). Values are read by copy;
+use `world_set` or `world_update` to change them, so two
+handles never yield two mutable aliases of one slot. Also:
+`world_len`, `world_is_empty`, `world_clear` (stales every
+outstanding handle), `world_handles` (snapshot of live
+handles), `handle_null<T>()`, `handle_is_null`, `handle_eq`.
+The module is ordinary XPhage source, so semantics are
+identical on transpiler, XIL, LLVM and Lysogen. Later Lysogen
+phases (trust zones, layout and check elimination, Echo/FFI
+contracts) are not implemented yet.
 
 ### Concurrency: tasks (OS threads)
 
@@ -518,7 +556,7 @@ this manual until tests prove them.
 
 Imported with `~link "<name>"` — the only form; there are no path-style
 imports (`~link io/file` does not exist). Module names: `core`, `string`,
-`math`, `io`, `os`, `collections`, `json`, `net`, `crypt`, `task`, `gfx`, `csv`, `regex`, `datetime`, `ai`, `solver`.
+`math`, `io`, `os`, `collections`, `json`, `net`, `crypt`, `task`, `gfx`, `csv`, `regex`, `datetime`, `world`, `ai`, `solver`.
 Full, measured status: `library/README.md`.
 
 | Module | `~link` | Status / key exports |
@@ -537,6 +575,7 @@ Full, measured status: `library/README.md`.
 | Network | `"net"` | TCP/UDP sockets, HTTP client + server (incl. `url_parse`/`http_get_url`/`https_get_url`, `http_request_follow` redirects, `http_server_serve_concurrent` one-task-per-exchange), TLS/HTTPS (OpenSSL loaded at runtime, verification on by default), WebSocket client/server (RFC 6455, `ws_*`/`wss_*`), HTTP keep-alive connections and a `CookieJar` (RFC 6265 rules), readiness-based async IO; payloads are binary-safe (embedded NULs round-trip); fallible calls return `Result<_, IoError>` |
 | Cryptography | `"crypt"` | **Real in v0.1.1** — SHA-256/512 (SHA-1/MD5 legacy), HMAC-SHA256, AES-256-GCM, RSA OAEP/PSS, Ed25519, X25519, secure random, UUID v4/v7, hex/base64/base32; OpenSSL EVP loaded at runtime, never hand-rolled, loud panic if OpenSSL 3/4 is absent. `argon2_*`/`bcrypt_*`/`hash_blake3` were removed, not declared |
 | Graphics | `"gfx"` | Window + 2D drawing + basic GL triangles over SDL2/OpenGL loaded at runtime (no link dependency; `gfx_available()`/`gfx_last_error()` when SDL2 is absent); packed-int colors, keyboard/mouse, pixel readback, bitmap-font text (`gfx_text`), BMP image load/blit, PCM WAV audio; Vulkan enumeration + compute buffers and offscreen rendering (`gfx_vk_*`, runtime-loaded loader, named error without a driver; embedded or custom SPIR-V compute/fragment shaders, render-target pixel readback; no window swapchain yet). Basic binding, not Fusion UI |
+| World | `"world"` | Generational handles (Lysogen Phase 3): `World<T>` slot table + `Handle<T>` (index+generation+world tag), `world_add/get/require/remove/set/update/alive/clear/handles`, stale/foreign handle detection through `Option` or a named panic; XPhage source, identical on every backend |
 | AI/ML | `"ai"` | **Declared only** — no implementation yet |
 | Solver | `"solver"` | **Declared only** — placeholder |
 

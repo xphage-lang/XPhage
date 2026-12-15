@@ -1,0 +1,10 @@
+~link "world"
+pulse main() {
+    shadow w: World<int> = world_new<int>()
+    atom a = world_add(w, 10)
+    world_remove(w, a)
+    atom b = world_add(w, 20)
+    beam "before"
+    beam world_require(w, a)
+    beam "after"
+}

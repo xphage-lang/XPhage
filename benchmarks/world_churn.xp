@@ -1,0 +1,32 @@
+~link "world"
+
+// Generational-handle churn: 200k rounds of add 8 / get 8 /
+// remove 8 against one World<int> (slot reuse after round 1).
+// The checksum proves every get resolved the live value and no
+// stale handle leaked through.
+pulse main() {
+    shadow w: World<int> = world_new<int>()
+    shadow total = 0
+    shadow r = 0
+    while r < 200000 {
+        shadow hs: Vec<Handle<int>> = spawn Vec<Handle<int>> {}
+        shadow i = 0
+        while i < 8 {
+            hs.push(world_add(w, r + i))
+            i = i + 1
+        }
+        shadow j = 0
+        while j < 8 {
+            total = total + option_unwrap_or(world_get(w, hs[j]), -1000000)
+            j = j + 1
+        }
+        shadow k = 0
+        while k < 8 {
+            world_remove(w, hs[k])
+            k = k + 1
+        }
+        r = r + 1
+    }
+    beam total
+    beam world_len(w)
+}

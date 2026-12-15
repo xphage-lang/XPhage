@@ -1,0 +1,9 @@
+~link "world"
+forge Player { health: int }
+forge Enemy { health: int }
+pulse main() {
+    shadow players: World<Player> = world_new<Player>()
+    shadow enemies: World<Enemy> = world_new<Enemy>()
+    atom p = world_add(players, spawn Player { health: 100 })
+    beam world_require(enemies, p).health
+}

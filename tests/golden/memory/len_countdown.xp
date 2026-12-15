@@ -1,0 +1,19 @@
+// len() is a signed int on every backend: a countdown from
+// len() - 1 must terminate, and len() - 5 may go negative.
+// (The transpiler once emitted bare unsigned .size(), so an
+// untyped countdown binding underflowed and looped forever.)
+pulse main() {
+    shadow v: Vec<int> = spawn Vec<int> {}
+    v.push(10)
+    v.push(20)
+    v.push(30)
+    shadow j = v.len() - 1
+    while j >= 0 {
+        beam v[j]
+        j = j - 1
+    }
+    beam v.len() - 5
+    shadow m: Map<str, int> = spawn Map<str, int> {}
+    m.set("a", 1)
+    beam m.len() - 3
+}

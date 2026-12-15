@@ -1,0 +1,29 @@
+~link "world"
+
+// A handle is valid only in the world that issued it, and the
+// null handle is valid nowhere. Both are rejected through the
+// Option/false path, never resolved against another world.
+pulse main() {
+    shadow w1: World<int> = world_new<int>()
+    shadow w2: World<int> = world_new<int>()
+    atom a = world_add(w1, 10)
+    atom b = world_add(w2, 20)
+    beam option_unwrap_or(world_get(w1, a), -1)
+    beam option_unwrap_or(world_get(w2, a), -1)
+    beam option_unwrap_or(world_get(w1, b), -1)
+    beam world_alive(w2, a)
+    beam world_set(w2, a, 99)
+    beam option_unwrap_or(world_get(w1, a), -1)
+    beam option_is_none(world_remove(w2, a))
+    beam world_len(w1)
+    atom n: Handle<int> = handle_null<int>()
+    beam handle_is_null(n)
+    beam world_alive(w1, n)
+    beam option_is_none(world_get(w1, n))
+    beam handle_eq(a, a)
+    beam handle_eq(a, b)
+    beam world_is_empty(w1)
+    world_remove(w1, a)
+    beam world_is_empty(w1)
+    beam option_is_none(world_remove(w1, a))
+}

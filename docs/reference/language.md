@@ -156,9 +156,26 @@ pulse main() {
   nest. `xphage --allocation-report` prints the inferred
   escape class (no-escape/capsule/caller-escape/global-escape/
   thread-escape/ffi-escape) and strategy of every aggregate
-  binding. Later Lysogen phases (handles, trust zones,
-  layout, check elimination, Echo/FFI contracts) are not
-  implemented yet.
+  binding.
+- Generational handles (Lysogen Phase 3, `~link "world"`):
+  `World<T>` is a dense slot table and `Handle<T>` a copyable
+  (index + generation + world tag) value naming a stored
+  object, for graph/scene/entity data that tree ownership
+  cannot express. `world_add` returns the handle;
+  `world_get` returns `Option<T>` (None for a stale, foreign
+  or null handle — a removed slot's generation is bumped, so
+  an old handle never reads the slot's new occupant);
+  `world_require` panics naming the stale/foreign handle;
+  `world_remove` returns the removed value as `Option<T>`;
+  `world_set`/`world_update` write through a live handle and
+  report `false` otherwise; `world_alive`, `world_len`,
+  `world_is_empty`, `world_clear`, `world_handles`,
+  `handle_null<T>()`, `handle_is_null`, `handle_eq` complete
+  the surface. Values are read by copy. No lifetime
+  annotation; identical semantics on every backend (the
+  module is XPhage source). Later Lysogen phases (trust
+  zones, layout, check elimination, Echo/FFI contracts) are
+  not implemented yet.
 - Diagnostics: `error[XPxxxx]` with span/carets/help;
   `xphage --explain XPxxxx` prints the long-form explanation,
   `xphage --explain` lists the codes.

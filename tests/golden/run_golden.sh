@@ -1199,6 +1199,55 @@ check_eq "XP3009 closure assigned out of capsule" "$(err_code "$DIR/memory/err_c
 check_eq "--explain XP3009 prints the capsule explanation" "$("$XPHAGE" --explain XP3009 2>/dev/null | head -1)" "error[XP3009]: aggregate escapes its capsule"
 check_eq "--allocation-report classifies capsule bindings" "$("$XPHAGE" --allocation-report "$DIR/memory/capsule_basic.xp" 2>/dev/null | grep -c "capsule  -> arena")" "3"
 
+section "Lysogen Phase 3: generational handles (world slot table)"
+check_eq "world add/get/update/remove, slot reuse bumps generation, stale stays stale" "$(run "$DIR/memory/world_handle_basic.xp")" "2
+100
+true
+90
+50
+false
+true
+true
+true
+true
+enemy2
+2"
+check_eq "world graph cycle via handles, removal stales edges, clear stales all" "$(run "$DIR/memory/world_handle_graph.xp")" "2
+b
+c
+false
+true
+2
+0
+false
+d
+false"
+check_eq "foreign and null handles rejected through Option/false, never resolved" "$(run "$DIR/memory/world_handle_foreign.xp")" "10
+-1
+-1
+false
+false
+10
+true
+1
+true
+false
+true
+true
+false
+false
+true
+true"
+check_eq "world_require on stale handle: stdout stops at the panic" "$(run_stdout "$DIR/memory/world_require_stale.xp")" "before"
+check_eq "world_require on stale handle: panic names the handle" "$(run_stderr "$DIR/memory/world_require_stale.xp")" "panic: world_require: stale handle (index 0, generation 1) -- the value was removed or never existed in this world"
+check_eq "world_require on foreign handle: panic names both tags" "$(run_stderr "$DIR/memory/world_require_foreign.xp")" "panic: world_require: handle belongs to a different world (handle tag 1, world tag 2)"
+check_eq "Handle<Player> passed to World<Enemy> is XP2013" "$(err_code "$DIR/memory/err_world_handle_type.xp")" "XP2013"
+check_eq "len() countdown terminates, len() - n goes negative (signed int)" "$(run "$DIR/memory/len_countdown.xp")" "30
+20
+10
+-2
+-2"
+
 
 
 section "Declarative .xui lowering + flux observer (compiler-native, stub engine)"

@@ -1,0 +1,44 @@
+~link "world"
+
+// Graph with a cycle: each node holds handles to its neighbours.
+// Tree ownership cannot express this; generational handles can,
+// and removing a node makes every handle to it stale instead of
+// dangling.
+forge Node {
+    name: str
+    edges: Vec<Handle<Node>>
+}
+
+pulse link_nodes(w: mut_ref World<Node>, a: Handle<Node>, b: Handle<Node>) {
+    atom na = world_require(w, a)
+    na.edges.push(b)
+    world_set(w, a, na)
+    atom nb = world_require(w, b)
+    nb.edges.push(a)
+    world_set(w, b, nb)
+}
+
+pulse main() {
+    shadow w: World<Node> = world_new<Node>()
+    atom a = world_add(w, spawn Node { name: "a"  edges: spawn Vec<Handle<Node>> {} })
+    atom b = world_add(w, spawn Node { name: "b"  edges: spawn Vec<Handle<Node>> {} })
+    atom c = world_add(w, spawn Node { name: "c"  edges: spawn Vec<Handle<Node>> {} })
+    link_nodes(w, a, b)
+    link_nodes(w, b, c)
+    link_nodes(w, c, a)
+    atom start = world_require(w, a)
+    beam start.edges.len()
+    beam world_require(w, start.edges[0]).name
+    beam world_require(w, start.edges[1]).name
+    world_remove(w, b)
+    atom after = world_require(w, a)
+    beam world_alive(w, after.edges[0])
+    beam world_alive(w, after.edges[1])
+    beam world_handles(w).len()
+    world_clear(w)
+    beam world_len(w)
+    beam world_alive(w, a)
+    atom d = world_add(w, spawn Node { name: "d"  edges: spawn Vec<Handle<Node>> {} })
+    beam world_require(w, d).name
+    beam world_alive(w, c)
+}

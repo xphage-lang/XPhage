@@ -85,6 +85,28 @@ check capsule_nested_loop "$ROOT/tests/golden/memory/capsule_nested_loop.xp" "13
 16
 outer-inner
 outer"
+check world_handle_graph "$ROOT/tests/golden/memory/world_handle_graph.xp" "2
+b
+c
+false
+true
+2
+0
+false
+d
+false"
+check world_handle_basic "$ROOT/tests/golden/memory/world_handle_basic.xp" "2
+100
+true
+90
+50
+false
+true
+true
+true
+true
+enemy2
+2"
 # Capsule arena runtime unit test (bump alloc, nesting, growth,
 # bulk exit) under the same sanitizers.
 if "$CC" -std=c11 -g -O1 -fsanitize=address,undefined \

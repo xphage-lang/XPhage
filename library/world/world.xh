@@ -1,0 +1,275 @@
+// world -- generational handles for graph / shared-identity data
+// (Lysogen Memory Model, Phase 3).
+//
+//     ~link "world"
+//
+//     shadow world: World<Player> = world_new<Player>()
+//     atom player = world_add(world, spawn Player { health: 100 })
+//     atom maybe = world_get(world, player)        // Option<Player>
+//     atom p = world_require(world, player)        // panics if stale
+//     world_remove(world, player)
+//     atom gone = world_get(world, player)         // Option.None
+//
+// Why: tree ownership (value semantics + capsule) cannot express
+// graphs, scenes, entity worlds or UI node trees, where objects
+// reference each other in cycles and outlive any single scope.
+// The unsafe answer is a raw pointer; the heavy answers are a GC
+// or reference counting. XPhage's answer is a generational
+// handle: a small copyable value (slot index + generation +
+// world tag) naming an object owned by a World<T> slot table.
+//
+// Semantics contract (identical on transpiler / XIL / LLVM /
+// Lysogen, because this module is ordinary XPhage source compiled
+// by every backend -- there is no per-backend implementation and
+// no silent fallback):
+//   * world_add stores the value in a dense slot table and
+//     returns its Handle<T>. Freed slots are reused (free list),
+//     so add/get/remove are O(1) and live values stay dense.
+//   * Removing a value bumps its slot's generation. Every older
+//     handle to that slot is then STALE forever -- even after the
+//     slot is reused by a new value (the ABA problem). A stale
+//     handle never reads the new occupant: world_get returns
+//     Option.None, world_alive returns false, world_set /
+//     world_update / world_remove report failure, and
+//     world_require panics naming the stale handle. There is no
+//     use-after-free path and no silent wrong-object read.
+//   * Each World carries a unique tag (process-wide counter) and
+//     every handle carries its world's tag. A handle presented to
+//     a different world -- even a World of the same element type
+//     -- is rejected the same way (None / false / panic), never
+//     resolved against the other world's slots.
+//   * Handle<T> is typed: a Handle<Player> cannot be passed
+//     where a Handle<Enemy> is expected (compile-time error).
+//     No lifetime annotation is needed anywhere; a handle is a
+//     plain value that may be stored in forges, Vecs and Maps,
+//     captured by closures, and kept across capsule boundaries.
+//   * Values are read by copy (XPhage value semantics):
+//     world_get returns a copy, mutating it does not write back.
+//     Use world_set to replace, or world_update to transform in
+//     place through a closure. This keeps aliasing impossible:
+//     two handles never yield two mutable aliases of one slot.
+//   * Generation 0 is never issued; handle_null<T>() is the
+//     always-invalid handle (index -1, generation 0, tag 0).
+//   * Generations are 64-bit ints and wrap only after 2^63
+//     removals of the same slot; treat that as unreachable, the
+//     same stance the language takes on int overflow elsewhere
+//     (checked_* helpers in core exist where it matters).
+//   * Handle fields are visible (XPhage has no field privacy
+//     yet). Forging a handle by hand gains nothing: index,
+//     generation and tag must all match a live slot, which is
+//     exactly the triple a copied real handle already carries.
+//   * A World is single-threaded state like any other aggregate:
+//     share it across Echo tasks only under the same rules as a
+//     Vec (move it, or guard it); handles themselves are plain
+//     ints and may cross task boundaries freely, but resolving
+//     one needs the world that issued it.
+//
+// Design notes / sources (ideas only, no code copied; see the
+// Lysogen design document, Phase 3 citations): generational
+// indices and the ABA problem, slot maps with versioned keys
+// (O(1) insert/access/remove over a dense Vec, key valid only
+// while versions match), ECS entity identifiers (index +
+// generation, valid only in their issuing world, generation
+// bumped on despawn/recycle).
+
+~link "core"
+
+// A generational handle: slot index + generation + world tag.
+// Copy it freely; it owns nothing.
+forge Handle<T> {
+    index: int = -1
+    generation: int = 0
+    tag: int = 0
+}
+
+// The slot table. `slots` holds the values (None = free slot),
+// `generations` the current generation of each slot,
+// `free_list` the reusable slot indices, `tag` this world's
+// identity, `live` the number of occupied slots.
+forge World<T> {
+    slots: Vec<Option<T>>
+    generations: Vec<int>
+    free_list: Vec<int>
+    tag: int = 0
+    live: int = 0
+}
+
+// Process-wide world identity source. Tags start at 1; tag 0 is
+// reserved for the null handle.
+flux xp_world_next_tag: int = 1
+
+// The always-invalid handle.
+pulse handle_null<T>() -> Handle<T> {
+    return spawn Handle<T> { index: -1  generation: 0  tag: 0 }
+}
+
+pulse handle_is_null<T>(h: Handle<T>) -> bool {
+    return h.tag == 0
+}
+
+// Structural equality: same slot, same generation, same world.
+pulse handle_eq<T>(a: Handle<T>, b: Handle<T>) -> bool {
+    if a.index != b.index { return false }
+    if a.generation != b.generation { return false }
+    return a.tag == b.tag
+}
+
+// A fresh empty world. The element type is named explicitly
+// (world_new<Player>()) because nothing else can infer it.
+pulse world_new<T>() -> World<T> {
+    shadow tag = xp_world_next_tag
+    xp_world_next_tag = xp_world_next_tag + 1
+    return spawn World<T> {
+        slots: spawn Vec<Option<T>> {}
+        generations: spawn Vec<int> {}
+        free_list: spawn Vec<int> {}
+        tag: tag
+        live: 0
+    }
+}
+
+// Typed None: an index assignment cannot infer Option<T> from
+// the slot type on every backend, so name it once here.
+pulse xp_world_none<T>() -> Option<T> {
+    return Option.None
+}
+
+pulse xp_world_occupied<T>(slot: Option<T>) -> bool {
+    probe slot {
+        diverge Option.Some(v) -> { return true }
+        diverge Option.None -> { return false }
+    }
+    return false
+}
+
+pulse xp_world_unwrap<T>(slot: Option<T>) -> T {
+    probe slot {
+        diverge Option.Some(v) -> { return v }
+        diverge Option.None -> { panic("world: internal empty slot") }
+    }
+}
+
+// True when `h` names a live slot of `w`: right world, in
+// bounds, generation still current, slot occupied.
+pulse world_alive<T>(w: ref World<T>, h: Handle<T>) -> bool {
+    if h.tag != w.tag { return false }
+    if h.index < 0 { return false }
+    if h.index >= w.slots.len() { return false }
+    if w.generations[h.index] != h.generation { return false }
+    atom slot: Option<T> = w.slots[h.index]
+    return xp_world_occupied(slot)
+}
+
+// Store `value`, reusing a freed slot when one exists, and
+// return its handle.
+pulse world_add<T>(w: mut_ref World<T>, value: T) -> Handle<T> {
+    if w.free_list.len() > 0 {
+        atom idx = w.free_list.pop()
+        w.slots[idx] = option_some(value)
+        w.live = w.live + 1
+        return spawn Handle<T> { index: idx  generation: w.generations[idx]  tag: w.tag }
+    }
+    atom idx = w.slots.len()
+    w.slots.push(option_some(value))
+    w.generations.push(1)
+    w.live = w.live + 1
+    return spawn Handle<T> { index: idx  generation: 1  tag: w.tag }
+}
+
+// The value (a copy), or Option.None when the handle is stale,
+// foreign, null or out of bounds. This is the safe path.
+pulse world_get<T>(w: ref World<T>, h: Handle<T>) -> Option<T> {
+    if world_alive(w, h) == false { return Option.None }
+    return w.slots[h.index]
+}
+
+// The value (a copy); panics naming the handle when it is not
+// live in this world. Use when absence is a bug, world_get when
+// absence is expected.
+pulse world_require<T>(w: ref World<T>, h: Handle<T>) -> T {
+    if h.tag != w.tag {
+        panic(f"world_require: handle belongs to a different world (handle tag {h.tag}, world tag {w.tag})")
+    }
+    if world_alive(w, h) == false {
+        panic(f"world_require: stale handle (index {h.index}, generation {h.generation}) -- the value was removed or never existed in this world")
+    }
+    atom slot: Option<T> = w.slots[h.index]
+    return xp_world_unwrap(slot)
+}
+
+// Remove and return the value, or Option.None when the handle
+// is not live. The slot's generation is bumped, so every copy
+// of the handle becomes stale immediately and permanently.
+pulse world_remove<T>(w: mut_ref World<T>, h: Handle<T>) -> Option<T> {
+    if world_alive(w, h) == false { return Option.None }
+    atom value = w.slots[h.index]
+    w.slots[h.index] = xp_world_none<T>()
+    w.generations[h.index] = w.generations[h.index] + 1
+    w.free_list.push(h.index)
+    w.live = w.live - 1
+    return value
+}
+
+// Replace the value in a live slot. Returns false (and changes
+// nothing) for a stale/foreign/null handle.
+pulse world_set<T>(w: mut_ref World<T>, h: Handle<T>, value: T) -> bool {
+    if world_alive(w, h) == false { return false }
+    w.slots[h.index] = option_some(value)
+    return true
+}
+
+// Transform the value in a live slot through `f`. Returns false
+// (and does not call `f`) for a stale/foreign/null handle.
+pulse world_update<T>(w: mut_ref World<T>, h: Handle<T>, f: pulse(T) -> T) -> bool {
+    if world_alive(w, h) == false { return false }
+    atom slot: Option<T> = w.slots[h.index]
+    w.slots[h.index] = option_some(f(xp_world_unwrap(slot)))
+    return true
+}
+
+pulse world_len<T>(w: ref World<T>) -> int {
+    return w.live
+}
+
+pulse world_is_empty<T>(w: ref World<T>) -> bool {
+    return w.live == 0
+}
+
+// Remove every value. All outstanding handles become stale
+// (every occupied slot's generation is bumped); slot storage is
+// kept for reuse, so the world stays usable.
+pulse world_clear<T>(w: mut_ref World<T>) {
+    shadow i = 0
+    while i < w.slots.len() {
+        atom slot: Option<T> = w.slots[i]
+        if xp_world_occupied(slot) {
+            w.slots[i] = xp_world_none<T>()
+            w.generations[i] = w.generations[i] + 1
+        }
+        i = i + 1
+    }
+    w.free_list = spawn Vec<int> {}
+    shadow j = w.slots.len() - 1
+    while j >= 0 {
+        w.free_list.push(j)
+        j = j - 1
+    }
+    w.live = 0
+}
+
+// Snapshot of the handles of all live values, in slot order.
+// Handles in the snapshot go stale individually as values are
+// removed; re-check with world_alive / world_get when it
+// matters.
+pulse world_handles<T>(w: ref World<T>) -> Vec<Handle<T>> {
+    shadow out: Vec<Handle<T>> = spawn Vec<Handle<T>> {}
+    shadow i = 0
+    while i < w.slots.len() {
+        atom slot: Option<T> = w.slots[i]
+        if xp_world_occupied(slot) {
+            out.push(spawn Handle<T> { index: i  generation: w.generations[i]  tag: w.tag })
+        }
+        i = i + 1
+    }
+    return out
+}

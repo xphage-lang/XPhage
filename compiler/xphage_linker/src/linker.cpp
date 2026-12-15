@@ -40,6 +40,7 @@ static const std::unordered_map<std::string, StdlibModule> STDLIB_MODULES = {
     { "csv",         { "", "", "RFC 4180 CSV parse/stringify + header records, Result<_, str>; XPhage source in library/csv" } },
     { "regex",       { "", "", "regular expressions: Thompson NFA (Pike VM) in XPhage, captures, classes, flags i/m/s, linear-time matching; library/regex" } },
     { "datetime",    { "", "", "UTC DateTime/Duration, ISO 8601 parse/format, fixed offsets, strftime-style format; XPhage source in library/datetime" } },
+    { "world",       { "", "", "generational handles: World<T> slot table + Handle<T> (index+generation+world tag), stale/foreign handle detection; XPhage source in library/world" } },
     { "ai",          { "", "", "DECLARED ONLY — signatures, no implementation yet (needs a model runtime); library/ai" } },
     { "solver",      { "", "", "DECLARED ONLY — signatures, no implementation yet; library/solver" } },
 };
