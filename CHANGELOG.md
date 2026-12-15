@@ -23,6 +23,8 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-15
+
 ### Added
 
 - Lysogen Memory Model, Phase 2 (Capsule Ownership): explicit
