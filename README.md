@@ -722,7 +722,7 @@ The compiler is at v0.2.3; every tool is in its own repository under the [xphage
 | `xphage fmt` | Code formatter — compiler subcommand | ✅ v0.1.3 |
 | `xphage doc` | Documentation generator — compiler subcommand | ✅ v0.1.3 |
 | `xphage-test` | Test runner — in-tree under `tools/` | 🔄 In progress |
-| [VS Code extension](https://github.com/xphage-lang/vscode-xphage) | Highlighting, diagnostics, completion, hover, definition, formatting for `.xp`/`.xh`/`.xui`/`.xp0` (install from the repository; not yet on the Marketplace) | ✅ v0.1.0 |
+| [VS Code extension](https://github.com/xphage-lang/vscode-xphage) | Highlighting, diagnostics, completion, hover, definition, formatting for `.xp`/`.xh`/`.xui`/`.xp0` (install from [Open VSX](https://open-vsx.org/extension/xphage-lang/vscode-xphage) under the verified `xphage-lang` namespace, or from the GitHub Release `.vsix`) | ✅ v0.1.1 |
 
 ---
 
