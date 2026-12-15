@@ -1,0 +1,6 @@
+~link "task"
+flux counter: int = 0
+pulse main() {
+    atom h = task_spawn(|| -> int { counter += 1 return counter })
+    beam task_join(h)
+}

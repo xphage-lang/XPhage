@@ -1,0 +1,101 @@
+// ffi -- FFI contract guards (Lysogen Memory Model, Phase 6)
+//
+//     ~link "ffi"
+//
+// The compiler side of the boundary is the extern contract:
+//
+//     extern "C" pulse read_buf(p: *mut u8, n: int) -> int
+//         contract { nonnull(p) length(p, n) owner(caller)
+//                    free(none) thread(safe) callback(scoped) }
+//
+// A malformed contract is XP3017, a pointer/callback extern
+// with no contract warns XP3018, and a call site that provably
+// violates its contract (literal null into nonnull, negative
+// length) is XP3017. This module is the runtime side: guards
+// for the parts a contract declares but the compiler cannot
+// prove — above all callback lifetime.
+//
+// Callback lifetime guard: when foreign code STORES a callback
+// (contract callback(stored)) it may call it later, possibly
+// from another thread, possibly after the owner has moved on.
+// Hand foreign code the guarded closure, never the raw work:
+//
+//     atom guard = ffi_callback_new(|| -> int { return 42 })
+//     register_with_c(ffi_callback_fn(guard))
+//     // ... later, deterministic teardown:
+//     ffi_callback_revoke(guard)   // late calls now return -1
+//     unregister_from_c()
+//     ffi_callback_free(guard)
+//
+// Revoke is the lifetime boundary: a call that arrives after
+// revoke does not run the work (its captures may already be
+// freed) and returns -1 instead. A call already running when
+// revoke happens finishes normally — revoke cannot preempt,
+// exactly like Echo cancellation. The alive flag is an atomic,
+// so revoke from one task and a late callback on another are
+// ordered safely. Free releases the guard state; using any
+// copy after free panics by name (generation-checked atomic
+// handles), so free each guard once, after unregistering.
+//
+// Honest limits: the guard cannot stop foreign code that kept
+// a raw pointer and dereferences it anyway, and a contract
+// that lies about the C side (wrong owner/free/thread terms)
+// is still a bug — the contract makes the boundary declared,
+// checked where provable, and auditable in --unsafe-report;
+// it does not verify the foreign implementation.
+
+~link "task"
+
+forge FfiCallback {
+    alive: int = 0
+    work: pulse() -> int
+}
+
+// Wrap `work` in a lifetime guard. The guard starts alive.
+pulse ffi_callback_new(work: pulse() -> int) -> FfiCallback {
+    atom alive = task_atomic(1)
+    return spawn FfiCallback { alive: alive   work: work }
+}
+
+// The closure to hand across the FFI boundary. It runs the
+// work only while the guard is alive; after revoke it
+// returns -1 without touching the work or its captures.
+pulse ffi_callback_fn(guard: FfiCallback) -> pulse() -> int {
+    atom alive = guard.alive
+    atom work = guard.work
+    return || -> int {
+        if task_atomic_get(alive) == 0 { return 0 - 1 }
+        return work()
+    }
+}
+
+// True while the guard still admits calls.
+pulse ffi_callback_alive(guard: FfiCallback) -> bool {
+    return task_atomic_get(guard.alive) == 1
+}
+
+// Close the lifetime boundary: later calls return -1.
+// Returns true when this call performed the revoke, false
+// when the guard was already revoked.
+pulse ffi_callback_revoke(guard: FfiCallback) -> bool {
+    return task_atomic_cas(guard.alive, 1, 0)
+}
+
+// Release the guard state. Revoke (and unregister from the
+// foreign side) first; free each guard once.
+pulse ffi_callback_free(guard: FfiCallback) {
+    task_atomic_free(guard.alive)
+}
+
+// Runtime contract checks for wrapper pulses around an extern
+// call, where the values are only known at run time. Each
+// panics with a named message instead of letting a violated
+// contract reach foreign code.
+pulse ffi_require_len(len: int, capacity: int) {
+    if len < 0 { panic("ffi contract: negative length") }
+    if len > capacity { panic("ffi contract: length exceeds buffer capacity") }
+}
+
+pulse ffi_require_nonnull_word(word: int) {
+    if word == 0 { panic("ffi contract: null pointer where contract declares nonnull") }
+}

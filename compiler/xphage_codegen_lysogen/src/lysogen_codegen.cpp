@@ -3620,9 +3620,40 @@ struct FnGen {
     bool emit_ret(const IRInstr& ins) {
         VType ret = sig.ret;
         if (ins.operands.empty() || ins.operands[0] == "void") {
-            release_all_owned_slots();
-            release_lit_temps();
-            if (fn.name == "main" || ret.kind == Kind::Int) e().mov_imm32(0, 0);
+            // Bare `return` in a value pulse returns the type's
+            // default: 0, "", or a zeroed aggregate block. (The
+            // aggregate/str cases used to return a null word,
+            // which panicked as an empty aggregate at the caller.)
+            if (ret.kind == Kind::Agg) {
+                int words = agg_block_words(cg.mod, ret.name);
+                e().mov_imm32(7, words * 8);
+                e().externs.insert("xprt_env_alloc");
+                e().call_sym("xprt_env_alloc");   // rax = zeroed block
+                stage_rax(31);
+                release_all_owned_slots();
+                release_lit_temps();
+                e().load_slot(0, arg_temp(31));
+            } else if (ret.kind == Kind::Str) {
+                std::string empty = e().intern_rodata("", true);
+                e().lea_sym(7, empty);
+                e().externs.insert("xprt_str_new");
+                e().call_sym("xprt_str_new");
+                stage_rax(31);
+                release_all_owned_slots();
+                release_lit_temps();
+                e().load_slot(0, arg_temp(31));
+            } else {
+                release_all_owned_slots();
+                release_lit_temps();
+                if (fn.name == "main" || ret.kind == Kind::Int ||
+                    ret.kind == Kind::Bool || ret.kind == Kind::Char)
+                    e().mov_imm32(0, 0);
+                if (ret.kind == Kind::Float) {
+                    e().mov_imm32(0, 0);
+                    stage_rax(31);
+                    e().movsd_load_slot(0, arg_temp(31));
+                }
+            }
             emit_epilogue();
             return true;
         }
@@ -6469,9 +6500,32 @@ struct FnGenArm {
     bool emit_ret(const IRInstr& ins) {
         VType ret = sig.ret;
         if (ins.operands.empty() || ins.operands[0] == "void") {
-            release_all_owned_slots();
-            release_lit_temps();
-            mov_imm64(0, 0);
+            // Bare `return` default (see the x86_64 emitter):
+            // zeroed aggregate block / empty str, never null.
+            if (ret.kind == Kind::Agg) {
+                mov_imm64(0, (uint64_t)(agg_block_words(cg.mod, ret.name) * 8));
+                call_sym("xprt_env_alloc");
+                stage_x0(31);
+                release_all_owned_slots();
+                release_lit_temps();
+                load_slot(0, arg_temp(31));
+            } else if (ret.kind == Kind::Str) {
+                std::string empty = e().intern_rodata("", true);
+                lea_sym(0, empty);
+                call_sym("xprt_str_new");
+                stage_x0(31);
+                release_all_owned_slots();
+                release_lit_temps();
+                load_slot(0, arg_temp(31));
+            } else {
+                release_all_owned_slots();
+                release_lit_temps();
+                mov_imm64(0, 0);
+                if (ret.kind == Kind::Float) {
+                    stage_x0(31);
+                    load_slot_d(0, arg_temp(31));
+                }
+            }
             epilogue();
             return true;
         }

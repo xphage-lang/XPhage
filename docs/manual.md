@@ -582,8 +582,7 @@ the proof, so an unproven index keeps its exact panic
 contract on every backend. Fresh single-use aggregate values
 move instead of cloning on the native backend. Sized-integer
 overflow wraps by design; generation checks stay until a
-proof can remove them. Later Lysogen phases (Echo/FFI
-contracts, formal core/PGO) are not implemented yet.
+proof can remove them. The formal core/PGO phase is not implemented yet.
 
 ### Concurrency: tasks (OS threads)
 
@@ -603,6 +602,43 @@ event loop or async/await runtime, a panic in any
 task exits the process (101), and unjoined tasks die
 unspecifiedly at process exit — join before `main` returns.
 Shared mutable captures/globals need a mutex/atomic/channel.
+
+### Echo structured concurrency and FFI safety (Lysogen Phase 6)
+
+`EchoScope` is a nursery: children spawned with
+`echo_scope_spawn(scope, work)` belong to the parent scope,
+and `echo_scope_join(scope)` waits for every child in spawn
+order, frees each one and returns the results — no child
+outlives its parent. `echo_scope_cancel_join(scope)` signals
+cooperative cancellation to all children first, then joins
+and frees them deterministically. The compiler proves the
+sharing side where it can see it: a child touching a mutable
+global or `flux` is XP3015, capturing a `ref`/`mut_ref` alias
+or raw pointer is XP3016; snapshot captures, immutable
+globals, channels, atomics, mutexes and generational handles
+cross freely.
+
+An `extern` pulse may declare its boundary:
+
+```xphage
+extern "C" pulse read_buf(p: *mut u8, n: int) -> int
+    contract { nonnull(p) length(p, n) owner(caller)
+               free(none) thread(safe) callback(scoped) }
+```
+
+A malformed contract, or a call site that provably violates
+it (literal null into `nonnull`, negative length), is XP3017;
+a pointer/callback extern with no contract warns XP3018.
+`~link "ffi"` guards the runtime side: a stored callback
+wrapped with `ffi_callback_new` stops running its work after
+`ffi_callback_revoke` (late calls return -1), and
+`ffi_require_len` / `ffi_require_nonnull_word` check wrapper
+values at run time. `--unsafe-report` counts FFI contracts,
+uncontracted pointer/callback externs and spawn sites per
+zone. Cancellation stays cooperative, a child panic still
+exits the process, and a closure forwarded through a
+parameter or foreign code behind a contract is a trusted
+boundary — this is not yet a full Send/Sync proof.
 
 ### async / await
 
@@ -632,7 +668,7 @@ this manual until tests prove them.
 
 Imported with `~link "<name>"` — the only form; there are no path-style
 imports (`~link io/file` does not exist). Module names: `core`, `string`,
-`math`, `io`, `os`, `collections`, `json`, `net`, `crypt`, `task`, `gfx`, `csv`, `regex`, `datetime`, `world`, `ai`, `solver`.
+`math`, `io`, `os`, `collections`, `json`, `net`, `crypt`, `task`, `gfx`, `csv`, `regex`, `datetime`, `world`, `ffi`, `ai`, `solver`.
 Full, measured status: `library/README.md`.
 
 | Module | `~link` | Status / key exports |
@@ -652,6 +688,7 @@ Full, measured status: `library/README.md`.
 | Cryptography | `"crypt"` | **Real in v0.1.1** — SHA-256/512 (SHA-1/MD5 legacy), HMAC-SHA256, AES-256-GCM, RSA OAEP/PSS, Ed25519, X25519, secure random, UUID v4/v7, hex/base64/base32; OpenSSL EVP loaded at runtime, never hand-rolled, loud panic if OpenSSL 3/4 is absent. `argon2_*`/`bcrypt_*`/`hash_blake3` were removed, not declared |
 | Graphics | `"gfx"` | Window + 2D drawing + basic GL triangles over SDL2/OpenGL loaded at runtime (no link dependency; `gfx_available()`/`gfx_last_error()` when SDL2 is absent); packed-int colors, keyboard/mouse, pixel readback, bitmap-font text (`gfx_text`), BMP image load/blit, PCM WAV audio; Vulkan enumeration + compute buffers and offscreen rendering (`gfx_vk_*`, runtime-loaded loader, named error without a driver; embedded or custom SPIR-V compute/fragment shaders, render-target pixel readback; no window swapchain yet). Basic binding, not Fusion UI |
 | World | `"world"` | Generational handles (Lysogen Phase 3): `World<T>` slot table + `Handle<T>` (index+generation+world tag), `world_add/get/require/remove/set/update/alive/clear/handles`, stale/foreign handle detection through `Option` or a named panic; XPhage source, identical on every backend |
+| FFI | `"ffi"` | FFI contract guards (Lysogen Phase 6): callback lifetime guard (`ffi_callback_new/fn/revoke/alive/free`, late call after revoke returns -1), runtime length/nonnull checks; extern `contract { ... }` clause checked as XP3017/XP3018 |
 | AI/ML | `"ai"` | **Declared only** — no implementation yet |
 | Solver | `"solver"` | **Declared only** — placeholder |
 

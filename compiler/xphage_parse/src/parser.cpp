@@ -1036,6 +1036,51 @@ ASTNodePtr Parser::parse_one_extern_pulse(const std::string& abi, uint32_t ln) {
         node->extra2 = "void";
     }
 
+    // Lysogen Phase 6 — FFI contract clause:
+    //   extern "C" pulse read(p: *mut u8, n: int) -> int
+    //       contract { nonnull(p) length(p, n) owner(caller)
+    //                  free(none) thread(safe) callback(none) }
+    // `contract` is contextual (an ordinary identifier elsewhere,
+    // so existing code naming a pulse/variable `contract` keeps
+    // working). Clauses are stored normalised in
+    // attrs["ffi_contract"] as "name(arg,arg);name(arg)" for the
+    // semantic checker (XP3017/XP3018) and the unsafe-surface
+    // report; codegen ignores them (the contract is a checked
+    // declaration, not a calling-convention change).
+    if (check(IDENTIFIER) && peek().value == "contract") {
+        advance(); // consume 'contract'
+        std::string contract;
+        expect(L_BRACE, "Expected '{' after FFI contract");
+        while (!check(R_BRACE) && !check(END_OF_FILE)) {
+            if (!check(IDENTIFIER)) {
+                error("Expected a contract clause name");
+                advance();
+                continue;
+            }
+            std::string clause = advance().value;
+            std::string args;
+            if (match(LPAREN)) {
+                while (!check(RPAREN) && !check(END_OF_FILE)) {
+                    if (check(IDENTIFIER)) {
+                        if (!args.empty()) args += ",";
+                        args += advance().value;
+                    } else {
+                        error("Expected a contract clause argument");
+                        advance();
+                    }
+                    match(COMMA);
+                }
+                expect(RPAREN, "Expected ')' after contract clause");
+            }
+            if (!contract.empty()) contract += ";";
+            contract += clause + "(" + args + ")";
+            match(SEMICOLON);
+            match(COMMA);
+        }
+        expect(R_BRACE, "Expected '}' after FFI contract");
+        node->attrs["ffi_contract"] = contract;
+    }
+
     match(SEMICOLON);
     // extern declarations never have a body — if one is present
     // by mistake, that's a usage error the user should be told

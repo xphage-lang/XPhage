@@ -69,6 +69,8 @@ struct FileStats {
     int extern_decls = 0, extern_calls = 0, unsafe_blocks = 0;
     int raw_pointers = 0, ambient = 0, flux = 0, quantum = 0;
     int mut_ref_crossings = 0, placement = 0;
+    // Phase 6: FFI contracts + Echo/task spawn surface.
+    int ffi_contracts = 0, ffi_uncontracted = 0, spawn_sites = 0;
     int surface() const {
         return extern_decls + extern_calls + unsafe_blocks +
                raw_pointers + ambient;
@@ -167,8 +169,18 @@ ZoneAnalysis analyze_zones(const Program& prog) {
         const std::string zn = zone_name(z);
 
         switch (n->kind) {
-            case NodeKind::ExternDecl:
+            case NodeKind::ExternDecl: {
                 st.extern_decls++;
+                // Phase 6: contract coverage of the FFI surface.
+                bool risky = is_raw_ptr_type(n->extra2);
+                for (auto& c : n->children)
+                    if (c && c->kind == NodeKind::FieldDecl &&
+                        (is_raw_ptr_type(c->extra) ||
+                         contains(c->extra, "pulse(")))
+                        risky = true;
+                if (n->attrs.count("ffi_contract")) st.ffi_contracts++;
+                else if (risky) st.ffi_uncontracted++;
+                }
                 if (restr)
                     issue("XP3010", n, z,
                         "extern (FFI) declaration `" + n->value +
@@ -219,6 +231,11 @@ ZoneAnalysis analyze_zones(const Program& prog) {
                 if (!n->children.empty() && n->children[0] &&
                     n->children[0]->kind == NodeKind::Identifier)
                     callee = n->children[0]->value;
+                static const std::set<std::string> kSpawnSites = {
+                    "task_spawn", "echo_spawn", "echo_spawn_cancellable",
+                    "echo_str_spawn", "echo_float_spawn", "echo_bool_spawn",
+                    "echo_agg_spawn", "echo_scope_spawn", "task_map_int"};
+                if (kSpawnSites.count(callee)) st.spawn_sites++;
                 if (!callee.empty() &&
                     (extern_names.count(callee) ||
                      (trust && all_extern_names.count(callee)))) {
@@ -358,7 +375,7 @@ ZoneAnalysis analyze_zones(const Program& prog) {
               }), out.issues.end());
 
     // ── Unsafe-surface report ────────────────────────────────
-    std::string r = "XPhage unsafe-surface report (Lysogen Phase 4, "
+    std::string r = "XPhage unsafe-surface report (Lysogen Phase 4+6, "
                     "Tri-Modular Trust Zone)\n";
     int tot_surface = 0, tot_restricted_surface = 0;
     for (auto& [path, st] : files) {
@@ -372,6 +389,11 @@ ZoneAnalysis analyze_zones(const Program& prog) {
              ", ambient authority " + std::to_string(st.ambient) +
              ", flux " + std::to_string(st.flux) +
              ", quantum " + std::to_string(st.quantum) + "\n";
+        r += "  ffi contracts " + std::to_string(st.ffi_contracts) +
+             ", uncontracted pointer/callback externs " +
+             std::to_string(st.ffi_uncontracted) +
+             ", task/Echo spawn sites " +
+             std::to_string(st.spawn_sites) + "\n";
         r += "  unsafe surface " + std::to_string(st.surface()) +
              ", placement findings " + std::to_string(st.placement) +
              ", mut_ref crossings " +

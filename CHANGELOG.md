@@ -23,6 +23,67 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Added
+
+- Lysogen Memory Model, Phase 6 (Echo and FFI Safety):
+  structured concurrency with a compile-time data-race proof
+  and declared FFI contracts. `EchoScope` (`~link "task"`) is
+  the nursery: `echo_scope_spawn(scope, work)` adds a
+  cancellable child to the parent scope,
+  `echo_scope_join(scope)` waits for every child in spawn
+  order, frees each one and returns the results, and
+  `echo_scope_cancel_join(scope)` signals cooperative
+  cancellation to all children first, then joins and frees
+  them deterministically — no child outlives its parent
+  scope. The compiler proves the sharing side where it can
+  see it, with no new annotation: a task/Echo child touching
+  a mutable global or `flux` is XP3015, and capturing a
+  `ref`/`mut_ref` alias or raw pointer from the parent is
+  XP3016, while snapshot captures, immutable globals and
+  consts, channels, atomics, mutexes and generational
+  handles cross freely. An `extern` pulse may declare its
+  boundary with a contract clause —
+  `contract { nonnull(p) length(p, n) owner(caller)
+  free(none) thread(safe) callback(scoped) }` (also
+  `nullable`, `encoding(utf8|bytes|ascii)`,
+  `callback(stored)`) — a malformed contract or a call site
+  that provably violates it (literal null into `nonnull`,
+  negative length) is XP3017, and a pointer/callback extern
+  with no contract warns XP3018 so existing bindings keep
+  building. The new `ffi` module (`~link "ffi"`) guards the
+  runtime side: `ffi_callback_new`/`ffi_callback_fn`/
+  `ffi_callback_revoke`/`ffi_callback_free` give a stored
+  callback a lifetime boundary (a late call after revoke
+  returns -1 without touching the work or its captures),
+  plus `ffi_require_len` / `ffi_require_nonnull_word`
+  wrapper checks. `--unsafe-report` now counts FFI
+  contracts, uncontracted pointer/callback externs and
+  task/Echo spawn sites per file and zone, tying the FFI
+  surface to the Phase 4 trust zones. Measured before/after
+  on Lysogen native (best of five, same machine): loop sum
+  199ms -> 200ms, vec push 246ms -> 248ms, world churn
+  1003ms -> 995ms, capsule loop 17ms -> 17ms, echo
+  spawn/wait 99-109ms both sides across repeated runs — no
+  regression, as Phase 6 is compile-time proof plus library
+  code with no codegen change. ThreadSanitizer on the scope
+  case reports no data races (two pre-existing thread-leak
+  warnings from the task runtime). Honest limits:
+  cancellation is cooperative (a child must poll its
+  token), a panic in a child still exits the process, a
+  closure forwarded through a parameter and foreign code
+  behind a contract are trusted boundaries, and this is not
+  yet a full Send/Sync or lifetime proof.
+
+### Fixed
+
+- Lysogen native: a bare `return` in a pulse returning a
+  forge/enum (or `str`) now returns the type's default — a
+  zeroed aggregate block (or empty string) — instead of a
+  null word that panicked at the caller as an empty
+  aggregate. Found by the Phase 6 backend-parity audit
+  (the golden `bare_return` case); fixed on both the
+  x86_64 and AArch64 emitters.
+
 ## [0.2.8] - 2026-12-15
 
 ### Added

@@ -9,8 +9,8 @@ extern "C" {
     pulse getenv(name: str) -> str
     pulse abs(v: i32) -> i32
     pulse strlen(s: str) -> usize
-    pulse malloc(n: usize) -> *mut void
-    pulse free(p: *mut void) -> void
+    pulse malloc(n: usize) -> *mut void contract { owner(caller) free(caller) thread(safe) callback(none) }
+    pulse free(p: *mut void) -> void contract { nullable(p) owner(callee) free(callee) thread(safe) callback(none) }
 }
 pulse main() {
     beam labs(0 - 5)

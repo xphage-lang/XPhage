@@ -2419,6 +2419,7 @@ AnalysisResult SemanticAnalyzer::analyze(Program& prog) {
     for (auto& n : prog) collect_impls(n);
     collect_declarations(prog);
     compute_summaries(prog);
+    check_echo_ffi_safety(prog);
     check_program(prog);
 
     AnalysisResult result;
@@ -5444,6 +5445,554 @@ std::string SemanticAnalyzer::build_allocation_report() const {
                    std::to_string(counts[cls]);
     out += "\n";
     return out;
+}
+
+// ── Lysogen Phase 6: Echo + FFI safety ───────────────────────
+// Research basis (cited in the Lysogen design doc, section 23):
+// structured concurrency (Smith 2018; OpenJDK JEP 505/525),
+// Send/Sync data-race freedom (Rust Reference), reference
+// capabilities (Pony: only iso/val/tag cross an actor boundary),
+// message passing (Hoare CSP), FFI contracts (Rustonomicon;
+// design-by-contract). Ideas reimplemented in XPhage's own
+// style: snapshot capture is the Send path, immutable globals
+// the Sync path, and the compiler — not annotations — decides.
+//
+// XP3015: a task/Echo child touches a mutable global or flux.
+//   The parent may write it concurrently: that is exactly a
+//   data race (concurrent access, one write, no ordering).
+// XP3016: a task/Echo child captures a ref/mut_ref alias or a
+//   raw pointer from the parent. A snapshot copy would be safe;
+//   an alias into parent storage is mutable sharing.
+// XP3017: an FFI contract is malformed, or a call site provably
+//   violates it (literal null into nonnull, negative length).
+// XP3018: warning — a pointer/callback extern with no contract.
+// Honest limits: a closure forwarded through a parameter, a
+// method call's body, and foreign code behind a contract are
+// trusted boundaries; stdlib modules are the trusted
+// implementation layer (their shared state is synchronized by
+// design), exactly as in the Phase 4 trust zones.
+void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
+    auto is_stdlib_file = [](const std::string& p) {
+        std::string s = p;
+        for (auto& c : s) if (c == '\\') c = '/';
+        auto pos = s.rfind("/library/");
+        if (pos == std::string::npos) return false;
+        std::string rest = s.substr(pos + 9);
+        auto slash = rest.find('/');
+        if (slash == std::string::npos) return false;
+        return rest == rest.substr(0, slash) + "/" +
+                           rest.substr(0, slash) + ".xh";
+    };
+    auto is_raw_ptr = [](const std::string& t) {
+        return t.find("*mut") != std::string::npos ||
+               t.find("*const") != std::string::npos;
+    };
+
+    // Collect pulse bodies and extern declarations (bare names;
+    // realm members also register under their bare name, the
+    // same approximation pass 1 uses).
+    std::unordered_map<std::string, ASTNodePtr> pulses, externs;
+    std::function<void(const ASTNodePtr&)> collect =
+        [&](const ASTNodePtr& n) {
+            if (!n) return;
+            if ((n->kind == NodeKind::PulseDecl ||
+                 n->kind == NodeKind::AsyncPulseDecl) && !n->value.empty())
+                if (!pulses.count(n->value)) pulses[n->value] = n;
+            if (n->kind == NodeKind::ExternDecl && !n->value.empty())
+                if (!externs.count(n->value)) externs[n->value] = n;
+            if (n->kind == NodeKind::RealmDecl ||
+                n->kind == NodeKind::Block ||
+                n->kind == NodeKind::ImplDecl)
+                for (auto& c : n->children) collect(c);
+        };
+    for (auto& n : prog) collect(n);
+
+    // ── FFI contract validation (XP3017 / XP3018) ──
+    struct Clause { std::string name; std::vector<std::string> args; };
+    auto parse_contract = [](const std::string& s) {
+        std::vector<Clause> out;
+        size_t i = 0;
+        while (i < s.size()) {
+            size_t semi = s.find(';', i);
+            std::string part = s.substr(
+                i, semi == std::string::npos ? std::string::npos : semi - i);
+            i = semi == std::string::npos ? s.size() : semi + 1;
+            if (part.empty()) continue;
+            Clause cl;
+            size_t lp = part.find('(');
+            cl.name = part.substr(0, lp);
+            if (lp != std::string::npos && part.back() == ')') {
+                std::string inside = part.substr(lp + 1, part.size() - lp - 2);
+                size_t j = 0;
+                while (j < inside.size()) {
+                    size_t comma = inside.find(',', j);
+                    std::string a = inside.substr(
+                        j, comma == std::string::npos ? std::string::npos
+                                                      : comma - j);
+                    if (!a.empty()) cl.args.push_back(a);
+                    j = comma == std::string::npos ? inside.size() : comma + 1;
+                }
+            }
+            out.push_back(cl);
+        }
+        return out;
+    };
+    std::unordered_map<std::string, std::vector<Clause>> contracts;
+    std::unordered_map<std::string, std::vector<std::string>> extern_params;
+    for (auto& [name, decl] : externs) {
+        std::vector<std::pair<std::string, std::string>> params;
+        for (auto& c : decl->children)
+            if (c && c->kind == NodeKind::FieldDecl)
+                params.push_back({c->value, c->extra});
+        for (auto& p : params) extern_params[name].push_back(p.first);
+        auto param_type = [&](const std::string& pn) -> std::string {
+            for (auto& p : params) if (p.first == pn) return p.second;
+            return "";
+        };
+        auto cit = decl->attrs.find("ffi_contract");
+        if (cit == decl->attrs.end()) {
+            bool risky = is_raw_ptr(decl->extra2);
+            for (auto& p : params)
+                // A callback of the wrong shape is already XP2076;
+                // do not mask it with a contract warning.
+                if (is_raw_ptr(p.second) ||
+                    fntype::is_c_callback_type(
+                        fntype::strip_qualifiers(p.second)))
+                    risky = true;
+            if (risky && !is_stdlib_file(decl->span.file))
+                warning("XP3018", decl->span,
+                        "extern pulse `" + name +
+                            "` crosses a pointer or callback with no "
+                            "FFI contract",
+                        (uint32_t)name.size(),
+                        "declare the boundary, e.g. `contract { "
+                        "nonnull(p) length(p, n) owner(caller) "
+                        "free(none) thread(safe) callback(scoped) }` "
+                        "after the signature");
+            continue;
+        }
+        auto clauses = parse_contract(cit->second);
+        contracts[name] = clauses;
+        auto bad = [&](const std::string& what) {
+            error("XP3017", decl->span,
+                  "FFI contract of extern pulse `" + name + "`: " + what,
+                  (uint32_t)name.size(),
+                  "clauses are nonnull(p), nullable(p), length(p, n), "
+                  "owner(caller|callee|shared), free(caller|callee|"
+                  "none), thread(safe|unsafe|main), callback(scoped|"
+                  "stored|none), encoding(utf8|bytes|ascii)");
+        };
+        for (auto& cl : clauses) {
+            if (cl.name == "nonnull" || cl.name == "nullable") {
+                if (cl.args.size() != 1 || param_type(cl.args[0]).empty())
+                    bad("`" + cl.name + "` must name one parameter");
+                else if (!is_raw_ptr(param_type(cl.args[0])) &&
+                         fntype::strip_qualifiers(param_type(cl.args[0])) != "str")
+                    bad("`" + cl.name + "(" + cl.args[0] +
+                        ")` names a parameter that is not a pointer or str");
+            } else if (cl.name == "length") {
+                if (cl.args.size() != 2)
+                    bad("`length` takes (buffer, length) parameters");
+                else {
+                    std::string bt = param_type(cl.args[0]);
+                    std::string lt = fntype::strip_qualifiers(
+                        param_type(cl.args[1]));
+                    if (bt.empty() || lt.empty())
+                        bad("`length` names an unknown parameter");
+                    else if (!is_raw_ptr(bt) &&
+                             fntype::strip_qualifiers(bt) != "str")
+                        bad("`length` buffer `" + cl.args[0] +
+                            "` is not a pointer or str parameter");
+                    else if (lt != "int" && lt != "usize" && lt != "isize" &&
+                             lt != "u64" && lt != "i64" && lt != "u32" &&
+                             lt != "i32")
+                        bad("`length` count `" + cl.args[1] +
+                            "` is not an integer parameter");
+                }
+            } else if (cl.name == "owner") {
+                if (cl.args.size() != 1 ||
+                    (cl.args[0] != "caller" && cl.args[0] != "callee" &&
+                     cl.args[0] != "shared"))
+                    bad("`owner` must be caller, callee or shared");
+            } else if (cl.name == "free") {
+                if (cl.args.size() != 1 ||
+                    (cl.args[0] != "caller" && cl.args[0] != "callee" &&
+                     cl.args[0] != "none"))
+                    bad("`free` must be caller, callee or none");
+            } else if (cl.name == "thread") {
+                if (cl.args.size() != 1 ||
+                    (cl.args[0] != "safe" && cl.args[0] != "unsafe" &&
+                     cl.args[0] != "main"))
+                    bad("`thread` must be safe, unsafe or main");
+            } else if (cl.name == "callback") {
+                if (cl.args.size() != 1 ||
+                    (cl.args[0] != "scoped" && cl.args[0] != "stored" &&
+                     cl.args[0] != "none"))
+                    bad("`callback` must be scoped, stored or none");
+                else if (cl.args[0] != "none") {
+                    bool has_cb = false;
+                    for (auto& p : params)
+                        if (fntype::contains_fn_type(p.second)) has_cb = true;
+                    if (!has_cb)
+                        bad("`callback(" + cl.args[0] +
+                            ")` but no parameter is a callback");
+                }
+            } else if (cl.name == "encoding") {
+                if (cl.args.size() != 1 ||
+                    (cl.args[0] != "utf8" && cl.args[0] != "bytes" &&
+                     cl.args[0] != "ascii"))
+                    bad("`encoding` must be utf8, bytes or ascii");
+            } else {
+                bad("unknown clause `" + cl.name + "`");
+            }
+        }
+    }
+
+    // ── Echo / task data-race proof (XP3015 / XP3016) ──
+    struct Binding {
+        std::string type;
+        ASTNodePtr lambda; // set when bound directly to a closure literal
+    };
+    using Scope = std::unordered_map<std::string, Binding>;
+    // Spawn callees and the index of their work-closure argument.
+    static const std::unordered_map<std::string, size_t> kSpawn = {
+        {"task_spawn", 0}, {"echo_spawn", 0},
+        {"echo_spawn_cancellable", 0}, {"echo_str_spawn", 0},
+        {"echo_str_spawn_cancellable", 0}, {"echo_float_spawn", 0},
+        {"echo_float_spawn_cancellable", 0}, {"echo_bool_spawn", 0},
+        {"echo_bool_spawn_cancellable", 0}, {"echo_agg_spawn", 0},
+        {"echo_agg_spawn_cancellable", 0}, {"task_map_int", 1},
+        {"echo_scope_spawn", 1},
+    };
+    auto mutable_global = [&](const std::string& name) {
+        auto* sym = symtab_.lookup(name);
+        return sym && sym->kind == SymbolKind::Variable &&
+               sym->is_global_storage && sym->is_mutable;
+    };
+
+    std::function<void(const ASTNodePtr&, Scope, std::set<std::string>&)>
+        walk;
+    // Walk a task body: `enclosing` is the parent scope whose
+    // aliases a closure literal would capture (empty for a named
+    // pulse, whose parameters are its own).
+    std::function<void(const ASTNodePtr&, const Scope&,
+                       std::set<std::string>&)>
+        walk_task = [&](const ASTNodePtr& root, const Scope& enclosing,
+                        std::set<std::string>& visited) {
+            std::set<std::string> declared;
+            std::function<void(const ASTNodePtr&)> rec =
+                [&](const ASTNodePtr& n) {
+                    if (!n) return;
+                    switch (n->kind) {
+                        case NodeKind::FieldDecl:
+                            if (!n->value.empty()) declared.insert(n->value);
+                            break;
+                        case NodeKind::AtomDecl:
+                        case NodeKind::ShadowDecl:
+                            for (auto& c : n->children) rec(c);
+                            if (!n->value.empty()) declared.insert(n->value);
+                            return;
+                        case NodeKind::ForStmt:
+                            if (!n->value.empty()) declared.insert(n->value);
+                            break;
+                        case NodeKind::TupleDestructure:
+                            for (size_t i = 0; i + 1 < n->children.size(); i++)
+                                if (n->children[i] &&
+                                    !n->children[i]->value.empty())
+                                    declared.insert(n->children[i]->value);
+                            if (!n->children.empty()) rec(n->children.back());
+                            return;
+                        case NodeKind::ProbeArm: {
+                            auto it = n->attrs.find("bindings");
+                            if (it != n->attrs.end()) {
+                                std::string s = it->second;
+                                size_t j = 0;
+                                while (j < s.size()) {
+                                    size_t comma = s.find(',', j);
+                                    std::string b = s.substr(
+                                        j, comma == std::string::npos
+                                               ? std::string::npos
+                                               : comma - j);
+                                    size_t colon = b.find(':');
+                                    if (colon != std::string::npos)
+                                        b = b.substr(0, colon);
+                                    if (!b.empty()) declared.insert(b);
+                                    j = comma == std::string::npos
+                                            ? s.size() : comma + 1;
+                                }
+                            }
+                            break;
+                        }
+                        case NodeKind::Identifier: {
+                            if (declared.count(n->value)) return;
+                            auto enc = enclosing.find(n->value);
+                            if (enc != enclosing.end()) {
+                                std::string q = qualifier_of(enc->second.type);
+                                if (q == "ref" || q == "mut_ref" ||
+                                    is_raw_ptr(enc->second.type))
+                                    error("XP3016", n->span,
+                                          "task/Echo child captures `" +
+                                              n->value + "` of type `" +
+                                              enc->second.type +
+                                              "`: a mutable alias or raw "
+                                              "pointer cannot cross into "
+                                              "a child task",
+                                          (uint32_t)n->value.size(),
+                                          "capture a snapshot copy instead "
+                                          "(bind the value with `atom` "
+                                          "first), share immutable data, "
+                                          "or communicate through a "
+                                          "channel, atomic, mutex or "
+                                          "generational handle");
+                                return;
+                            }
+                            if (mutable_global(n->value))
+                                error("XP3015", n->span,
+                                      "task/Echo child touches mutable "
+                                      "global `" + n->value +
+                                          "`: the parent may write it "
+                                          "concurrently (data race)",
+                                      (uint32_t)n->value.size(),
+                                      "pass a snapshot copy into the "
+                                      "child, or share through a "
+                                      "channel, atomic or mutex; "
+                                      "immutable globals and consts "
+                                      "may be read freely");
+                            return;
+                        }
+                        case NodeKind::CallExpr: {
+                            if (!n->children.empty() && n->children[0] &&
+                                n->children[0]->kind ==
+                                    NodeKind::Identifier) {
+                                const std::string& callee =
+                                    n->children[0]->value;
+                                auto sp = kSpawn.find(callee);
+                                if (sp != kSpawn.end()) {
+                                    // Nested spawn: judge its work
+                                    // closure against this task's
+                                    // scope as the parent.
+                                    Scope inner = enclosing;
+                                    for (auto& d : declared)
+                                        inner[d] = Binding{"auto", nullptr};
+                                    size_t ai = 1 + sp->second;
+                                    for (size_t i = 1; i < n->children.size();
+                                         i++) {
+                                        if (i == ai && n->children[i] &&
+                                            n->children[i]->kind ==
+                                                NodeKind::LambdaExpr)
+                                            walk_task(n->children[i], inner,
+                                                      visited);
+                                        else
+                                            rec(n->children[i]);
+                                    }
+                                    return;
+                                }
+                                auto pit = pulses.find(callee);
+                                if (pit != pulses.end() &&
+                                    !is_stdlib_file(pit->second->span.file) &&
+                                    !visited.count(callee)) {
+                                    visited.insert(callee);
+                                    walk_task(pit->second, Scope{},
+                                              visited);
+                                }
+                            }
+                            break;
+                        }
+                        default:
+                            break;
+                    }
+                    for (auto& c : n->children) rec(c);
+                };
+            rec(root);
+        };
+
+    // General walk: find spawn sites and contract call sites.
+    walk = [&](const ASTNodePtr& n, Scope scope,
+               std::set<std::string>& visited) {
+        if (!n) return;
+        if (n->kind == NodeKind::PulseDecl ||
+            n->kind == NodeKind::AsyncPulseDecl) {
+            Scope inner;
+            for (auto& c : n->children) {
+                if (!c) continue;
+                if (c->kind == NodeKind::FieldDecl && !c->value.empty())
+                    inner[c->value] = Binding{c->extra, nullptr};
+                else
+                    walk(c, inner, visited);
+            }
+            return;
+        }
+        if (n->kind == NodeKind::Block) {
+            for (auto& c : n->children) walk(c, scope, visited);
+            return;
+        }
+        if (n->kind == NodeKind::AtomDecl ||
+            n->kind == NodeKind::ShadowDecl) {
+            for (auto& c : n->children) walk(c, scope, visited);
+            return; // binding added by the enclosing block walk below
+        }
+        if (n->kind == NodeKind::LambdaExpr) {
+            Scope inner = scope;
+            for (auto& c : n->children) {
+                if (!c) continue;
+                if (c->kind == NodeKind::FieldDecl && !c->value.empty())
+                    inner[c->value] = Binding{c->extra, nullptr};
+                else
+                    walk(c, inner, visited);
+            }
+            return;
+        }
+        if (n->kind == NodeKind::CallExpr && !n->children.empty() &&
+            n->children[0] &&
+            n->children[0]->kind == NodeKind::Identifier) {
+            const std::string& callee = n->children[0]->value;
+            auto sp = kSpawn.find(callee);
+            if (sp != kSpawn.end()) {
+                size_t ai = 1 + sp->second;
+                for (size_t i = 1; i < n->children.size(); i++) {
+                    auto& arg = n->children[i];
+                    if (i != ai || !arg) {
+                        walk(arg, scope, visited);
+                        continue;
+                    }
+                    if (arg->kind == NodeKind::LambdaExpr) {
+                        std::set<std::string> vis;
+                        walk_task(arg, scope, vis);
+                    } else if (arg->kind == NodeKind::Identifier) {
+                        auto bit = scope.find(arg->value);
+                        if (bit != scope.end() && bit->second.lambda) {
+                            std::set<std::string> vis;
+                            walk_task(bit->second.lambda, scope, vis);
+                        } else {
+                            auto pit = pulses.find(arg->value);
+                            if (pit != pulses.end() &&
+                                !is_stdlib_file(pit->second->span.file)) {
+                                std::set<std::string> vis{arg->value};
+                                walk_task(pit->second, Scope{}, vis);
+                            }
+                            // A closure forwarded through a parameter
+                            // is a trusted boundary (honest limit).
+                        }
+                    } else {
+                        walk(arg, scope, visited);
+                    }
+                }
+                return;
+            }
+            // FFI contract call-site proof (XP3017).
+            auto cit = contracts.find(callee);
+            if (cit != contracts.end()) {
+                auto& pnames = extern_params[callee];
+                auto arg_of = [&](const std::string& pn) -> ASTNodePtr {
+                    for (size_t i = 0; i < pnames.size(); i++)
+                        if (pnames[i] == pn && 1 + i < n->children.size())
+                            return n->children[1 + i];
+                    return nullptr;
+                };
+                for (auto& cl : cit->second) {
+                    if (cl.name == "nonnull" && cl.args.size() == 1) {
+                        auto arg = arg_of(cl.args[0]);
+                        if (arg && (arg->kind == NodeKind::NullLit ||
+                                    (arg->kind == NodeKind::IntLit &&
+                                     arg->value == "0")))
+                            error("XP3017", arg->span,
+                                  "call to extern `" + callee +
+                                      "` passes null for `" + cl.args[0] +
+                                      "`, which its FFI contract "
+                                      "declares nonnull",
+                                  1,
+                                  "pass a live buffer, or change the "
+                                  "contract to nullable(" + cl.args[0] +
+                                      ") if the C side accepts null");
+                    }
+                    if (cl.name == "length" && cl.args.size() == 2) {
+                        auto arg = arg_of(cl.args[1]);
+                        if (arg && arg->kind == NodeKind::UnaryOp &&
+                            arg->value == "-" && !arg->children.empty() &&
+                            arg->children[0] &&
+                            arg->children[0]->kind == NodeKind::IntLit &&
+                            arg->children[0]->value != "0")
+                            error("XP3017", arg->span,
+                                  "call to extern `" + callee +
+                                      "` passes a negative length for `" +
+                                      cl.args[1] +
+                                      "`, violating its FFI contract "
+                                      "length(" + cl.args[0] + ", " +
+                                      cl.args[1] + ")",
+                                  1,
+                                  "lengths crossing FFI must be >= 0 "
+                                  "and within the buffer");
+                    }
+                }
+            }
+        }
+        for (auto& c : n->children) walk(c, scope, visited);
+    };
+
+    // Block walk needs sequential scope: re-walk top level and
+    // pulse bodies through a scope-threading variant. The generic
+    // walk above copies scope per node; declarations are threaded
+    // by handling Block children here via a wrapper: simplest is
+    // to pre-thread by walking with an explicit stack of scopes
+    // is overkill — instead, run walk() and rely on parameter
+    // scope (the ref/mut_ref capture case) plus lambda-literal
+    // bindings recorded during a first sequential pass per pulse.
+    // (Local ref bindings are the remaining case; record them.)
+    std::function<void(const ASTNodePtr&, Scope&)> thread_locals =
+        [&](const ASTNodePtr& n, Scope& scope) {
+            if (!n) return;
+            if (n->kind == NodeKind::Block) {
+                Scope inner = scope;
+                for (auto& c : n->children) thread_locals(c, inner);
+                return;
+            }
+            if ((n->kind == NodeKind::AtomDecl ||
+                 n->kind == NodeKind::ShadowDecl) && !n->value.empty()) {
+                for (auto& c : n->children) thread_locals(c, scope);
+                Binding b;
+                b.type = n->extra;
+                if (!n->children.empty() && n->children[0] &&
+                    n->children[0]->kind == NodeKind::LambdaExpr)
+                    b.lambda = n->children[0];
+                scope[n->value] = b;
+                return;
+            }
+            if (n->kind == NodeKind::CallExpr && !n->children.empty() &&
+                n->children[0] &&
+                n->children[0]->kind == NodeKind::Identifier &&
+                (kSpawn.count(n->children[0]->value) ||
+                 contracts.count(n->children[0]->value))) {
+                std::set<std::string> vis;
+                walk(n, scope, vis);
+                return;
+            }
+            if (n->kind == NodeKind::PulseDecl ||
+                n->kind == NodeKind::AsyncPulseDecl) {
+                Scope inner;
+                for (auto& c : n->children) {
+                    if (!c) continue;
+                    if (c->kind == NodeKind::FieldDecl && !c->value.empty())
+                        inner[c->value] = Binding{c->extra, nullptr};
+                    else
+                        thread_locals(c, inner);
+                }
+                return;
+            }
+            if (n->kind == NodeKind::LambdaExpr) {
+                Scope inner = scope;
+                for (auto& c : n->children) {
+                    if (!c) continue;
+                    if (c->kind == NodeKind::FieldDecl && !c->value.empty())
+                        inner[c->value] = Binding{c->extra, nullptr};
+                    else
+                        thread_locals(c, inner);
+                }
+                return;
+            }
+            for (auto& c : n->children) thread_locals(c, scope);
+        };
+    Scope top;
+    for (auto& n : prog) thread_locals(n, top);
 }
 
 void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {

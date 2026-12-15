@@ -229,8 +229,41 @@ pulse main() {
   single-use aggregate values move instead of cloning on the
   native backend. Overflow wraps for sized integers by
   design, and generation checks stay (no proof removes them
-  yet). Later Lysogen phases (Echo/FFI contracts, formal
-  core/PGO) are not implemented yet.
+  yet). The formal core/PGO phase is not implemented yet.
+- Echo and FFI safety (Lysogen Phase 6): `EchoScope`
+  (`~link "task"`) is the structured-concurrency nursery —
+  `echo_scope_spawn(scope, work)` adds a cancellable child,
+  `echo_scope_join(scope)` waits for every child in spawn
+  order, frees each one and returns the results, and
+  `echo_scope_cancel_join(scope)` signals cooperative
+  cancellation to all children first, then joins and frees
+  them deterministically; no child outlives its parent scope.
+  The compiler proves the sharing side where it can see it:
+  a task/Echo child touching a mutable global or `flux` is
+  XP3015 and capturing a `ref`/`mut_ref` alias or raw pointer
+  from the parent is XP3016, while snapshot captures,
+  immutable globals/consts, channels, atomics, mutexes and
+  generational handles cross freely. An `extern` pulse may
+  declare its boundary with a contract clause —
+  `contract { nonnull(p) length(p, n) owner(caller)
+  free(none) thread(safe) callback(scoped) }` (also
+  `nullable`, `encoding(utf8|bytes|ascii)`,
+  `callback(stored)`) — a malformed contract or a call site
+  that provably violates it (literal null into `nonnull`,
+  negative length) is XP3017, and a pointer/callback extern
+  with no contract warns XP3018. `~link "ffi"` provides the
+  runtime side: `ffi_callback_new`/`ffi_callback_fn`/
+  `ffi_callback_revoke`/`ffi_callback_free` guard a stored
+  callback's lifetime (a late call after revoke returns -1
+  without touching the work), plus `ffi_require_len` /
+  `ffi_require_nonnull_word` wrapper checks.
+  `--unsafe-report` counts FFI contracts, uncontracted
+  pointer/callback externs and task/Echo spawn sites per
+  file and zone. Honest limits: cancellation is cooperative
+  (a child must poll its token), a panic in a child still
+  exits the process, a closure forwarded through a parameter
+  and foreign code behind a contract are trusted boundaries,
+  and this is not yet a full Send/Sync proof.
 - Diagnostics: `error[XPxxxx]` with span/carets/help;
   `xphage --explain XPxxxx` prints the long-form explanation,
   `xphage --explain` lists the codes.

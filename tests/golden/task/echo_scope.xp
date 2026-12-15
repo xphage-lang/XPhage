@@ -1,0 +1,20 @@
+~link "task"
+pulse main() {
+    shadow scope = echo_scope_new()
+    echo_scope_spawn(scope, |token: int| -> int { return 1 })
+    echo_scope_spawn(scope, |token: int| -> int { return 2 })
+    beam echo_scope_len(scope)
+    atom results = echo_scope_join(scope)
+    beam results.get(0) + results.get(1) * 10
+    shadow scope2 = echo_scope_new()
+    echo_scope_spawn(scope2, |token: int| -> int {
+        while echo_cancelled(token) == false { task_yield() }
+        return 0 - 7
+    })
+    echo_scope_spawn(scope2, |token: int| -> int {
+        while echo_cancelled(token) == false { task_yield() }
+        return 0 - 8
+    })
+    atom cancelled = echo_scope_cancel_join(scope2)
+    beam cancelled.get(0) + cancelled.get(1)
+}

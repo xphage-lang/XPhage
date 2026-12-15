@@ -1,0 +1,13 @@
+~link "ffi"
+pulse main() {
+    atom guard = ffi_callback_new(|| -> int { return 42 })
+    atom cb = ffi_callback_fn(guard)
+    beam cb()
+    beam ffi_callback_alive(guard)
+    beam ffi_callback_revoke(guard)
+    beam cb()
+    beam ffi_callback_revoke(guard)
+    ffi_require_len(3, 8)
+    beam 7
+    ffi_callback_free(guard)
+}

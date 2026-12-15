@@ -283,6 +283,20 @@ private:
     std::string build_allocation_report() const;
     void capsule_escape_error(const Span& span, const std::string& what);
     void check_capsule_call(const ASTNodePtr& call);
+    // ── Lysogen Phase 6: Echo + FFI safety ───────────────────
+    // Syntactic proof pass (runs before body checking, identical
+    // for every backend, no runtime cost): a task/Echo child may
+    // not touch a mutable global/flux (XP3015) nor capture a
+    // ref/mut_ref alias or raw pointer from its parent (XP3016)
+    // — snapshot copies, immutable globals, channels, atomics,
+    // mutexes and generational handles are the shareable paths.
+    // Extern FFI contracts are validated (XP3017 malformed or
+    // provably violated at a call site; XP3018 warning when a
+    // pointer/callback extern declares no contract). This is
+    // not a full Send/Sync proof: a closure forwarded through a
+    // parameter and foreign code behind a contract are trusted
+    // boundaries, stated honestly in the docs.
+    void check_echo_ffi_safety(const Program& prog);
     int root_capsule_depth(const ASTNodePtr& expr);
     int current_boundary() const { return boundary_stack_.empty() ? 0 : boundary_stack_.back(); }
 

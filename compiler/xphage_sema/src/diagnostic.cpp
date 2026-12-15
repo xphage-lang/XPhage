@@ -527,7 +527,47 @@ const Explanation kExplanations[] = {
      "neither side can prove who mutates what. A `mut_ref`\n"
      "parameter into Logic is a declared lend and stays legal.\n"
      "Warnings by default; `--zone=strict` promotes them to\n"
-     "errors."}
+     "errors."},
+    {"XP3015", "task/Echo child touches a mutable global",
+     "A child task runs concurrently with its parent. Reading or\n"
+     "writing a mutable global or `flux` from the child races\n"
+     "with any parent access: two threads, one write, no\n"
+     "synchronization ordering (Lysogen Phase 6). Snapshot\n"
+     "captures copy values into the child and are safe;\n"
+     "immutable globals and consts may be read freely. Share\n"
+     "changing state through a channel, atomic, mutex or\n"
+     "generational handle instead. This is a compile-time\n"
+     "proof for the shapes the compiler can see, not a full\n"
+     "Send/Sync type system."},
+    {"XP3016", "mutable alias or raw pointer captured by a task",
+     "Closures capture snapshot copies, so ordinary values cross\n"
+     "into a child task safely. A `ref`/`mut_ref` capture is\n"
+     "different: it aliases the parent's storage, so parent and\n"
+     "child can mutate the same value concurrently. A raw\n"
+     "pointer capture has the same problem with no ownership\n"
+     "at all. Bind a snapshot copy with `atom` first, share\n"
+     "immutable data, or communicate through a channel, atomic,\n"
+     "mutex or generational handle (Lysogen Phase 6)."},
+    {"XP3017", "FFI contract malformed or provably violated",
+     "An extern pulse may declare its boundary:\n"
+     "  contract { nonnull(p) length(p, n) owner(caller)\n"
+     "             free(none) thread(safe) callback(scoped) }\n"
+     "Clauses must name real parameters of the right kind and\n"
+     "use the declared vocabulary (owner/free/thread/callback/\n"
+     "encoding). A call site that provably violates the\n"
+     "contract (literal null into nonnull, negative length) is\n"
+     "the same error. The contract is checked where provable\n"
+     "and auditable in --unsafe-report; it cannot verify the\n"
+     "foreign implementation itself."},
+    {"XP3018", "pointer/callback extern with no FFI contract",
+     "An extern pulse crossing a raw pointer or callback with\n"
+     "no `contract { ... }` clause leaves nullability, length,\n"
+     "ownership, freeing, thread-safety and callback lifetime\n"
+     "undeclared (Lysogen Phase 6). This is a warning so\n"
+     "existing bindings keep building; declare the contract\n"
+     "and wrap the call in a safe pulse (Engine zone or\n"
+     "stdlib), using the `ffi` module's callback guard when\n"
+     "foreign code stores the callback."}
 };
 
 } // namespace

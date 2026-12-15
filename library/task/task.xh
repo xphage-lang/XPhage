@@ -45,10 +45,20 @@
 // EchoBool beside the int Echo) carry one result of those types
 // back across the boundary through a runtime result slot.
 //
-// Data races are still possible and are the program's fault, as
-// in C/Rust-unsafe: a captured `shadow` mutated from two tasks,
-// or a mutable top-level `shadow` global touched concurrently,
-// is unsynchronized. What the runtime DOES guarantee: string and
+// Data-race prevention (Lysogen Phase 6): the compiler proves
+// the sharing side where it can see it. A child touching a
+// mutable global or `flux` is XP3015, and capturing a
+// ref/mut_ref alias or raw pointer from the parent is XP3016.
+// Snapshot captures, immutable globals, channels, atomics,
+// mutexes and generational handles are the shareable paths,
+// and EchoScope below is the structured nursery: children
+// spawned into a scope are joined (or cancelled, then joined)
+// before the scope is left, so no child outlives its parent.
+// What remains the program's fault, as in C/Rust-unsafe: a
+// closure forwarded through a parameter whose captures the
+// compiler cannot see, foreign code behind an FFI contract,
+// and unsynchronized sharing through raw pointers in unsafe
+// code. What the runtime DOES guarantee: string and
 // closure-environment refcounts are atomic, the io/os/net/crypt
 // result slots are per-task (thread-local), and OpenSSL loading
 // is once-only under a lock -- so ordinary stdlib calls from
@@ -58,6 +68,8 @@
 //
 // Lifecycle: join every task you spawn before main returns --
 // process exit terminates unjoined tasks mid-work, unspecifiedly.
+// EchoScope makes that structural: echo_scope_join /
+// echo_scope_cancel_join wait for and free every child.
 // A panic in any task exits the whole process with status 101;
 // there is no per-task unwinding or error channel (return an
 // error code as the join result, or send one on a channel).
@@ -637,4 +649,100 @@ pulse echo_agg_free<T>(f: EchoAgg<T>) {
     task_atomic_free(f.slot)
     task_atomic_free(f.cancel)
     task_atomic_free(f.joined)
+}
+
+// ============================================================ echo scope
+//
+// Structured concurrency (Lysogen Phase 6): an EchoScope is a
+// nursery — a parent capsule for child tasks. Children are
+// spawned into the scope, and the scope cannot be left behind:
+// echo_scope_join waits for every child (in spawn order) and
+// frees each one before returning, so no child outlives its
+// parent scope. echo_scope_cancel_join first signals
+// cooperative cancellation to every child, then joins and
+// frees them all in spawn order — deterministic cleanup, even
+// when the parent is abandoning the work.
+//
+//     shadow scope = echo_scope_new()
+//     echo_scope_spawn(scope, |token: int| -> int { return 1 })
+//     echo_scope_spawn(scope, |token: int| -> int { return 2 })
+//     beam echo_scope_join(scope)        // [1, 2]
+//
+// Each child receives its cancellation token (poll it with
+// echo_cancelled(token)); cancellation is cooperative, exactly
+// like echo_cancel — it cannot preempt running code or
+// interrupt a blocking call. Join a scope exactly once (join
+// frees the children; joining again panics by name through the
+// generation-checked handles). Copying a scope copies the
+// child handles (they share the same tasks), so join through
+// any one copy. The compiler proves the sharing side: a child
+// may capture snapshot copies and read immutable globals, but
+// touching a mutable global/flux is XP3015 and capturing a
+// ref/mut_ref alias or raw pointer is XP3016 — communicate
+// through channels, atomics, mutexes or handles instead.
+
+forge EchoScope {
+    children: Vec<Echo>
+}
+
+pulse echo_scope_new() -> EchoScope {
+    shadow children: Vec<Echo> = spawn Vec<Echo> {}
+    return spawn EchoScope { children: children }
+}
+
+// Spawn cancellable work into the scope; returns the child's
+// index in spawn order.
+pulse echo_scope_spawn(scope: mut_ref EchoScope, work: pulse(int) -> int) -> int {
+    scope.children.push(echo_spawn_cancellable(work))
+    return scope.children.len() - 1
+}
+
+pulse echo_scope_len(scope: ref EchoScope) -> int {
+    return scope.children.len()
+}
+
+// True when every child has finished.
+pulse echo_scope_poll(scope: ref EchoScope) -> bool {
+    shadow i = 0
+    while i < scope.children.len() {
+        if echo_poll(scope.children.get(i)) == false { return false }
+        i += 1
+    }
+    return true
+}
+
+// Signal cooperative cancellation to every unfinished child.
+// Returns how many children were signalled.
+pulse echo_scope_cancel(scope: ref EchoScope) -> int {
+    shadow signalled = 0
+    shadow i = 0
+    while i < scope.children.len() {
+        if echo_cancel(scope.children.get(i)) { signalled += 1 }
+        i += 1
+    }
+    return signalled
+}
+
+// Wait for every child in spawn order, free each one, and
+// return the results in spawn order. No child outlives this
+// call. Join exactly once.
+pulse echo_scope_join(scope: ref EchoScope) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> {}
+    shadow i = 0
+    while i < scope.children.len() {
+        atom child = scope.children.get(i)
+        out.push(echo_wait(child))
+        echo_free(child)
+        i += 1
+    }
+    return out
+}
+
+// Cancel every child, then join and free them all in spawn
+// order. The deterministic cleanup path when the parent no
+// longer needs the work: every child is signalled before any
+// waiting begins, and none outlives this call.
+pulse echo_scope_cancel_join(scope: ref EchoScope) -> Vec<int> {
+    echo_scope_cancel(scope)
+    return echo_scope_join(scope)
 }

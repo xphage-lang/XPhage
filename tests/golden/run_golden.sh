@@ -1394,6 +1394,23 @@ check_eq "move elision preserves value-copy semantics (fresh moves, named copies
 55"
 check_eq "--layout-report shows forge layout and check elimination" "$("$XPHAGE" --layout-report "$DIR/memory/layout_bce.xp" 2>/dev/null | grep -c 'proof-based check elimination')" "1"
 
+section "Lysogen Phase 6: Echo structured concurrency + FFI safety"
+check_eq "echo scope nursery: spawn/join in order, cancel_join deterministic cleanup" "$(run "$DIR/task/echo_scope.xp")" "2
+21
+-15"
+check_eq "ffi callback guard: alive call, revoke, late call returns -1" "$(run "$DIR/task/ffi_callback_guard.xp")" "42
+true
+true
+-1
+false
+7"
+check_eq "echo snapshot capture + immutable const share is legal" "$(run "$DIR/task/echo_snapshot_ok.xp")" "42"
+check_eq "XP3015 child touches mutable global/flux" "$(err_code "$DIR/memory/err_echo_global_race.xp")" "XP3015"
+check_eq "XP3016 child captures mut_ref alias" "$(err_code "$DIR/memory/err_echo_ref_capture.xp")" "XP3016"
+check_eq "XP3017 malformed FFI contract" "$(err_code "$DIR/memory/err_ffi_contract.xp")" "XP3017"
+check_eq "--unsafe-report shows FFI contract surface" "$("$XPHAGE" --unsafe-report "$DIR/memory/err_ffi_contract.xp" 2>/dev/null | grep -c 'ffi contracts 1')" "1"
+check_eq "--explain XP3016" "$("$XPHAGE" --explain XP3016 2>/dev/null | grep -c 'mutable alias')" "1"
+
 echo "══════════════════════════════════════════════"
 printf "  ${G}PASS${X}: %-3d   ${R}FAIL${X}: %-3d   Total: %d\n" "$PASS" "$FAIL" "$((PASS+FAIL))"
 

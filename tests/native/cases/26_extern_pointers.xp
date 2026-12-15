@@ -3,11 +3,11 @@
 // tests/native/cases/26_extern_pointers.xp). libc malloc/memset/
 // memcpy/memcmp are the foreign side; no user library needed.
 extern "C" {
-    pulse malloc(n: usize) -> *mut void
-    pulse free(p: *mut void) -> void
-    pulse memset(p: *mut void, v: i32, n: usize) -> *mut void
-    pulse memcpy(dst: *mut void, src: *const void, n: usize) -> *mut void
-    pulse memcmp(a: *const void, b: *const void, n: usize) -> i32
+    pulse malloc(n: usize) -> *mut void contract { owner(caller) free(caller) thread(safe) callback(none) }
+    pulse free(p: *mut void) -> void contract { nullable(p) owner(callee) free(callee) thread(safe) callback(none) }
+    pulse memset(p: *mut void, v: i32, n: usize) -> *mut void contract { nonnull(p) length(p, n) owner(caller) free(none) thread(safe) callback(none) }
+    pulse memcpy(dst: *mut void, src: *const void, n: usize) -> *mut void contract { nonnull(dst) nonnull(src) length(dst, n) owner(caller) free(none) thread(safe) callback(none) }
+    pulse memcmp(a: *const void, b: *const void, n: usize) -> i32 contract { nonnull(a) nonnull(b) length(a, n) owner(caller) free(none) thread(safe) callback(none) }
 }
 pulse main() -> int {
     shadow p: *mut void = cast(0, *mut void)

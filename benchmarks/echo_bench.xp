@@ -1,0 +1,20 @@
+~link "task"
+pulse work(n: int) -> int {
+    shadow s = 0
+    shadow i = 0
+    while i < n { s += i i += 1 }
+    return s
+}
+pulse main() {
+    shadow total = 0
+    shadow r = 0
+    while r < 200 {
+        atom a = echo_spawn(|| -> int { return work(200000) })
+        atom b = echo_spawn(|| -> int { return work(200000) })
+        total += echo_wait(a) + echo_wait(b)
+        echo_free(a)
+        echo_free(b)
+        r += 1
+    }
+    beam total
+}

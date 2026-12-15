@@ -1,0 +1,8 @@
+~link "task"
+const LIMIT: int = 10
+pulse main() {
+    shadow base = 32
+    atom e = echo_spawn(|| -> int { return base + LIMIT })
+    beam echo_wait(e)
+    echo_free(e)
+}
