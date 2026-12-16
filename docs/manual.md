@@ -648,7 +648,9 @@ The last Lysogen phase adds two things: a formal core for the
 language, and profile-guided layout/allocation (PGO).
 
 The formal core (`docs/formal-core.md`) is a small, precisely
-defined subset of XPhage — `int`/`bool`/`Vec<int>`/`unit`,
+defined subset of XPhage — `int`/`bool`/`str`/`Vec<int>`/`unit`
+and a forge record with scalar fields (widened in v0.3.2, with
+the XP3005 return-origin rule),
 `let`/sequence/assign/`if`/`while`/`probe`/`capsule`, and
 `own`/`ref`/`mut_ref`/`plain` calls — with typing and ownership
 rules (XP3001 use-after-move, XP3002 borrow conflict, XP3003
@@ -709,7 +711,7 @@ so training overhead is a small multiple of the un-guided run
 rather than an order of magnitude — measured per backend in
 `benchmarks/RESULTS.md`.
 
-### Lysogen deepening (unreleased)
+### Lysogen deepening (v0.3.2)
 
 - **Automatic capsule placement.** A loop whose aggregate
   bindings provably never escape the iteration (bounded region
