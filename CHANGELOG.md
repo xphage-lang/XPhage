@@ -23,6 +23,13 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Added
+
+- `.xui` keyed identity and split panels lower natively: the
+  `.key("...")` modifier emits `weave_key`, and
+  `Split(ratio:, min_first:, min_second:, horizontal:)` with
+  exactly two panes emits `fusion_split` (XP2100 otherwise).
+
 ## [0.3.2] - 2026-12-16
 
 Lysogen deepening: the seven phases shipped through v0.3.0 are
