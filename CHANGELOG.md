@@ -23,6 +23,8 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-16
+
 ### Fixed
 
 - PGO probe-arm reorder could change program meaning: arms
