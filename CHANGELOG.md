@@ -23,6 +23,8 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-16
+
 Lysogen deepening: the seven phases shipped through v0.3.0 are
 real but bounded; this cycle closes the measured gaps the
 audit found, without claiming a mechanized proof or Rust-level
