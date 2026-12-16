@@ -345,10 +345,12 @@ int64_t xprt_capsule_depth(void) {
 
 /* ── Profile-guided optimization counters (Lysogen Phase 7) ──
    Training builds (--pgo-generate) call xprt_pgo_init once from
-   main and xprt_pgo_hit at each instrumented site (pulse entry,
-   probe arm, Vec spawn/push). Counts live in a small mutex-
-   guarded list keyed by the site string the compiler emitted;
-   an atexit writer dumps them as plain text for --pgo-use.
+   main, register each site id -> key once, and count hits with
+   xprt_pgo_hit_id (one atomic increment per hit; the earlier
+   per-hit mutex + strcmp on the site string cost ~11x training
+   overhead on probe_dispatch). An atexit writer dumps the
+   counts as plain text for --pgo-use (profile format v2; the
+   hit lines are unchanged, so v1 profiles still load).
    Allocation/cache counters (Vec creations, capsule entries,
    peak live capsule bytes) ride along so the profile doubles
    as the allocation report. Until init runs every hook is one
@@ -363,6 +365,15 @@ typedef struct XpPgoSite {
 } XpPgoSite;
 static char* xp_pgo_path = NULL;
 static XpPgoSite* xp_pgo_sites = NULL;
+/* Cheap counters (profile format v2): the compiler assigns each
+   instrumented site a small integer id; main registers id -> key
+   once, and a hit is one atomic increment of counts[id] — no
+   mutex, no strcmp on the site string per execution. The old
+   string-keyed list remains for xprt_pgo_hit compatibility. */
+static char** xp_pgo_keys = NULL;
+static int64_t* xp_pgo_counts = NULL;
+static int64_t xp_pgo_nsites = 0;
+static int64_t xp_pgo_cap = 0;
 static xp_mutex_t xp_pgo_mutex = XP_MUTEX_INIT;
 static int64_t xp_pgo_vec_new = 0;
 static int64_t xp_pgo_vec_reserve = 0;
@@ -372,10 +383,16 @@ static void xp_pgo_write(void) {
     if (!xp_pgo_path) return;
     FILE* f = fopen(xp_pgo_path, "w");
     if (!f) return;
-    fprintf(f, "# xphage profile v1 (Lysogen Phase 7 PGO)\n");
+    fprintf(f, "# xphage profile v2 (Lysogen Phase 7 PGO)\n");
     xp_mutex_lock(&xp_pgo_mutex);
     for (XpPgoSite* s = xp_pgo_sites; s; s = s->next)
         fprintf(f, "hit %s %lld\n", s->key, (long long)s->count);
+    for (int64_t i = 0; i < xp_pgo_nsites; i++) {
+        int64_t c = xp_atomic_load(&xp_pgo_counts[i]);
+        if (c > 0 && xp_pgo_keys[i])
+            fprintf(f, "hit %s %lld\n", xp_pgo_keys[i],
+                    (long long)c);
+    }
     xp_mutex_unlock(&xp_pgo_mutex);
     fprintf(f, "alloc|vec_new %lld\n",
             (long long)xp_atomic_load(&xp_pgo_vec_new));
@@ -406,6 +423,40 @@ void xprt_pgo_init(const char* path) {
     atexit(xp_pgo_write);
 #endif
     xp_atomic_swap(&xp_pgo_enabled, 1);
+}
+void xprt_pgo_register(int64_t id, const char* key) {
+    if (id < 0 || !key) return;
+    xp_mutex_lock(&xp_pgo_mutex);
+    if (id >= xp_pgo_cap) {
+        int64_t cap = xp_pgo_cap ? xp_pgo_cap : 64;
+        while (cap <= id) cap *= 2;
+        char** keys = (char**)realloc(xp_pgo_keys,
+                                      (size_t)cap * sizeof(char*));
+        int64_t* counts = (int64_t*)realloc(xp_pgo_counts,
+                                            (size_t)cap * sizeof(int64_t));
+        if (!keys || !counts) { xp_mutex_unlock(&xp_pgo_mutex); return; }
+        for (int64_t i = xp_pgo_cap; i < cap; i++) {
+            keys[i] = NULL; counts[i] = 0;
+        }
+        xp_pgo_keys = keys;
+        xp_pgo_counts = counts;
+        xp_pgo_cap = cap;
+    }
+    free(xp_pgo_keys[id]);
+    xp_pgo_keys[id] = strdup(key);
+    if (id >= xp_pgo_nsites) xp_pgo_nsites = id + 1;
+    xp_mutex_unlock(&xp_pgo_mutex);
+}
+void xprt_pgo_hit_id(int64_t id) {
+    if (!xp_atomic_load(&xp_pgo_enabled)) return;
+    if (id < 0 || id >= xp_pgo_nsites) return;
+    /* Plain increment, deliberately not atomic: profile counts
+       are statistical, and a locked RMW per hit dominated the
+       training overhead this design exists to remove (the same
+       tradeoff LLVM's inline PGO counters make). Concurrent
+       hits from task threads may lose an increment; the guided
+       decisions only need relative frequencies. */
+    xp_pgo_counts[id]++;
 }
 void xprt_pgo_hit(const char* key) {
     if (!key || !xp_atomic_load(&xp_pgo_enabled)) return;

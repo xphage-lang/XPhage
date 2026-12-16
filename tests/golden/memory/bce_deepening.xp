@@ -1,0 +1,23 @@
+pulse twice(n: int) -> int { return n * 2 }
+pulse main() {
+    shadow v: Vec<int> = spawn Vec<int> {}
+    shadow i = 0
+    while i < 100 { v.push(i) i = i + 1 }
+    shadow total = 0
+    if 100 <= v.len() {
+        shadow k = 0
+        while k < 100 {
+            total = total + v[k]
+            k = k + 1
+        }
+    }
+    beam total
+    shadow j = 0
+    shadow acc = 0
+    while j < v.len() {
+        acc = acc + twice(j)
+        acc = acc + v[j]
+        j = j + 1
+    }
+    beam acc
+}

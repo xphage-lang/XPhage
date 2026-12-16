@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <map>
+#include <set>
 
 namespace xphage::sema {
 
@@ -121,6 +122,18 @@ struct Symbol {
     // frees it and the caller frees it again. Empty = owned here
     // (local, by-value/own parameter copy, global) or unknown.
     std::string  borrowed_origin;
+    // Container round-trip provenance (bounded Andersen-lite):
+    // ref origins of aggregate values stored into this binding's
+    // elements/fields (`box.push(pick(local))`, `box[0] = r`,
+    // `h.items = r`). Field-insensitive and flow-insensitive
+    // within the pulse, in the inclusion-constraint spirit of
+    // Andersen's points-to analysis: every store adds its value's
+    // origin to the container's set, and a read back out of the
+    // container consults the set. An element read is a value
+    // copy, so returning it as a ref borrows a temporary
+    // (XP3005); the set lets the diagnostic name the local the
+    // stored value was borrowed from when that is provable.
+    std::set<std::string> elem_ref_origins;
     std::optional<FunctionSig> fn_sig; // populated when kind == Function
     // Populated when kind == Type or kind == Enum and the forge/enum
     // is generic (`forge Box<T> { ... }`, `enum Option<T> { ... }`).

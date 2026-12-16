@@ -33,7 +33,7 @@ What this is not:
   argument for a core calculus of Rust (λRust) in Coq/Iris; we
   have not done that, and this document must not be read as
   claiming Rust-level proven safety for XPhage.
-- **Not the whole language.** Strings, floats, enums, traits,
+- **Not the whole language.** Floats, enums, traits,
   generics, Echo, FFI, handles, trust zones, and the rest of
   XPhage are outside the core. Their safety rests on the
   compiler's checks and the golden/native test suites, not on
@@ -48,8 +48,13 @@ What this is not:
 Types:
 
 ```
-τ ::= int | bool | Vec<int> | unit
+τ ::= int | bool | str | Vec<int> | rec | unit
 ```
+
+`rec` is one forge shape, `{a: int, b: bool}` — enough to
+state field read/write and copy semantics without a general
+record calculus. `str` is an owned, copy-semantics string
+(concatenation and length only).
 
 Parameter modes (the ownership boundary):
 
@@ -61,7 +66,10 @@ Expressions (statements are expressions of type `unit`; sequencing
 is explicit):
 
 ```
-e ::= n | true | false | x
+e ::= n | true | false | "…" | x
+    | e + e            (str, str → str)
+    | x.len()          (str → int)
+    | rec { a: e, b: e } | x.a | x.b | x.a = e | x.b = e
     | e ⊕ e            ⊕ ∈ + - * / %  (int → int)
     | e ⋈ e            ⋈ ∈ == != < <= > >=  (int,int → bool)
     | e && e | e || e  (short-circuit)
@@ -78,7 +86,9 @@ e ::= n | true | false | x
 
 A program is a set of pulses `pulse f(x: mode τ, …) -> τ { e }`
 plus a `main` whose body ends in an `int` result. Helper pulses
-return `int`. There is no recursion in the generated test
+return `int`. A pulse may instead declare a borrow return,
+`-> ref τ` / `-> mut_ref τ`, governed by the XP3005 origin rule
+below. There is no recursion in the generated test
 programs (the semantics does not forbid it, but termination of
 the differential test needs the bound).
 
@@ -120,7 +130,16 @@ The rules that carry the safety argument:
 - **Branch join.** `if`/`probe` arms are checked from the same
   incoming Γ; a variable is live after the join only if it is
   live at the end of *every* arm.
-- **Capsule escape.** A `Vec<int>` created inside a `capsule`
+- **Return origin.** A `ref`/`mut_ref` return may only alias
+  storage the caller lent the pulse: a `ref`/`mut_ref`
+  parameter, possibly forwarded through a call that itself
+  returns a borrow of one. Returning a borrow of a local, a
+  `plain`/`own` parameter (a copy this frame owns), a capsule
+  value, or a fresh aggregate is **XP3005** — the borrow would
+  dangle when the frame or region dies. This is the core form
+  of the compiler's container round-trip provenance rule.
+- **Capsule escape.** An aggregate (`Vec<int>`, `str`, `rec`)
+  created inside a `capsule`
   (region deeper than the current depth at the assignment point)
   may not be assigned to a binding created outside it, nor
   returned (**XP3009**). Scalars may leave a capsule by copy;
@@ -139,7 +158,9 @@ a configuration is `(control, env, store, kont, regions)` where
 `env` maps variables to store locations, `store` maps locations
 to `(value, τ, region)`, `kont` is a stack of continuation
 frames, and `regions` is the capsule stack. Values are integers,
-booleans, lists of integers (Vec contents), and unit. A moved
+booleans, strings, lists of integers (Vec contents), records
+`{a, b}`, and unit. Aggregate values copy on bind/assign/pass
+(value semantics); borrows alias the caller's cell. A moved
 variable's location is removed from `env` — reading it afterwards
 is not a machine state a checked program can reach.
 
@@ -204,7 +225,13 @@ soundness: progress + preservation).
 The executable check is the part we can run: `core_spec.py`
 asserts the invariant after **every** step of every generated
 program, and the differential leg checks that the real backends
-compute the same result as the machine. A disagreement is a bug
+compute the same result as the machine. Two fuzz legs guard the
+checker itself: 186 negative-fuzz programs (ill-typed by
+construction — type mismatches, move/borrow/capsule/XP3005
+violations, randomized names and values) must all be rejected,
+and 200 mutation-fuzz programs (generated programs with random
+subexpressions replaced by wrong-typed forms) must either be
+rejected or run without getting stuck. A disagreement is a bug
 in the checker, the machine, the translator, or a backend — the
 Phase 7 campaign already found one this way (a wildcard probe arm
 that was not last generated invalid C++ on the transpiler while

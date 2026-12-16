@@ -1,0 +1,16 @@
+// Container round-trip provenance: a borrow of a local stored
+// into a caller-owned container and read back out is still a
+// borrow of dying storage (the element read is a copy
+// temporary). Returning it as a ref dangled on transpiler/XIL.
+pulse pick(xs: ref Vec<int>) -> ref Vec<int> { return xs }
+pulse make(box: mut_ref Vec<Vec<int>>) -> ref Vec<int> {
+    shadow local: Vec<int> = spawn Vec<int> { }
+    local.push(42)
+    box.push(pick(local))
+    return box[0]
+}
+pulse main() {
+    shadow box: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    shadow r = make(box)
+    beam r.len()
+}

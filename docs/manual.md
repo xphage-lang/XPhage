@@ -2,8 +2,10 @@
 
 Status: v0.3.1. Everything described as working in this manual is
 covered by the golden test suite (`tests/golden/`, currently
-426 transpiler / 427 LLVM / 426 XIL checks, all passing, plus the
-52-check Lysogen harness in `tests/native/`) or by
+483 transpiler / 484 LLVM / 483 XIL checks, all passing; the
+same suite on Lysogen: 483 checks, 477 output-parity plus 6
+named-diagnostic allowlist, plus the 58-check Lysogen harness
+in `tests/native/`) or by
 `library/README.md`'s measured module status. Features that are not
 implemented are marked **roadmap** and are not usable today.
 
@@ -701,6 +703,50 @@ needs a single spawn site per Vec, and arm reorder applies to
 literal arms only. `Vec.reserve(n)` is also available
 directly in code on every backend: exact-fit capacity hint,
 a no-op when `n` is non-positive or below the current length.
+Training counters are compile-time site ids with a plain
+increment per hit (profile format v2; v1 profiles still load),
+so training overhead is a small multiple of the un-guided run
+rather than an order of magnitude — measured per backend in
+`benchmarks/RESULTS.md`.
+
+### Lysogen deepening (unreleased)
+
+- **Automatic capsule placement.** A loop whose aggregate
+  bindings provably never escape the iteration (bounded region
+  inference: no store into outer storage, no free call, no
+  unknown method, no return/break value carrying an aggregate)
+  is wrapped in an implicit capsule, so per-iteration
+  allocation churn becomes arena allocation with bulk release.
+  A profitability bound keeps a single large scalar `Vec` on
+  the heap, where arena growth copies measured slower.
+  `--allocation-report` lists placements, `-v` prints them,
+  and `--no-auto-capsule` opts out. Semantics never change:
+  when in doubt, the loop is not wrapped.
+- **Container round-trip provenance.** Storing a borrow into a
+  container or field and reading it back no longer launders
+  its origin: returning a `ref` to a container element, or to
+  a value stored from a local, is XP3005 on every backend
+  (element reads are copies, so such a borrow would dangle).
+  Owning the element copy remains legal.
+- **Bounds-check elimination, deepened.** A proven index fact
+  now survives a call to a known pulse whose summary proves
+  it cannot mutate the guarded storage (facts about
+  `ref`/`mut_ref` arguments still die), and a counted loop
+  `while k < 100 { v[k] }` under a dominating `100 <= v.len()`
+  proof needs no per-iteration check. The panic contract is
+  unchanged where no proof exists; `--layout-report` counts
+  eliminated vs total checks.
+- **Lysogen register allocation.** Int-like values are cached
+  write-through in callee-saved registers (x86_64 rbx/r12–r15,
+  AArch64 x19–x26) by linear-scan allocation over liveness
+  intervals; the frame slot stays coherent, so spilling is
+  simply not caching. `XPHAGE_NO_REGALLOC=1` disables it for
+  A/B measurement.
+- **Formal core widened.** The core now covers `str`, a forge
+  record with scalar fields, and the XP3005 return-origin
+  rule, with 186 negative-fuzz and 200 mutation-fuzz programs
+  guarding the checker. Still a subset with a proof sketch —
+  not a mechanized proof, no Rust-level claim.
 
 ### async / await
 
@@ -811,6 +857,7 @@ xphage --unsafe-report <file>  Lysogen trust-zone unsafe-surface report
 xphage --layout-report <file>  Lysogen layout + check-elimination report
 xphage build --pgo-generate=<profile> <file>  Training binary (writes profile on exit)
 xphage build --pgo-use=<profile> <file>       Profile-guided rebuild (PGO)
+xphage build --no-auto-capsule <file>  Disable automatic capsule placement
 xphage --explain               List explainable diagnostic codes
 xphage fmt [--check] <files>   Format (idempotent, stdlib style)
 xphage doc [--check-examples] <files>  API docs from /// comments

@@ -15,8 +15,9 @@
 //   Raw Vec index loop, same shape: Lysogen 24ms, LLVM 17ms --
 //   the native backend's remaining handle overhead is the
 //   non-inlined pulse call + Option copy + generation/bounds
-//   checks, not slot-table access. Inlining and proof-based
-//   generation-check elimination are Phase 5.
+//   checks, not slot-table access. Pulse inlining and
+//   proof-based generation-check elimination remain future
+//   work (Phase 5 shipped Vec bounds-check elimination).
 pulse main() {
     shadow w: World<int> = world_new<int>()
     shadow total = 0

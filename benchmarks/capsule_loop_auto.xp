@@ -1,0 +1,21 @@
+// Automatic capsule placement benchmark (v0.3.2): identical
+// workload to capsule_loop.xp but with no explicit capsule.
+// The loop-local Vec<str> never escapes the iteration, so the
+// compiler's bounded region inference wraps the body in an
+// implicit capsule. Build with --no-auto-capsule for the heap
+// baseline; all three variants must print the same checksum.
+pulse main() {
+    shadow total = 0
+    shadow r = 0
+    while r < 2000 {
+        atom users = spawn Vec<str> {}
+        shadow i = 0
+        while i < 200 {
+            users.push("user-name-value")
+            i = i + 1
+        }
+        total = total + users.len() + users[199].len()
+        r = r + 1
+    }
+    beam total
+}

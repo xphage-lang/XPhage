@@ -23,6 +23,110 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+Lysogen deepening: the seven phases shipped through v0.3.0 are
+real but bounded; this cycle closes the measured gaps the
+audit found, without claiming a mechanized proof or Rust-level
+proven safety. Design references (ideas implemented in
+XPhage's own style, no code copied): Tofte & Talpin, region
+inference (POPL 1997) and Tofte & Birkedal (TOPLAS 1998);
+Andersen, program analysis points-to (1994); Gay & Aiken,
+memory management with explicit regions (PLDI 1998);
+Kotzmann et al. escape analysis (VEE 2005); Gupta, flow
+analysis for bounds-check elimination (1993); Wuerthinger et
+al. (PPPJ 2007) and Joyner (CC 2011) on check elimination;
+Poletto & Sarkar, linear scan register allocation (TOPLAS
+1999); LLVM PGO and the rustc PGO book for counter design;
+RustBelt (POPL 2018) as the mechanized standard not claimed.
+
+### Added
+
+- Automatic capsule placement (bounded region inference): a
+  loop whose aggregate bindings provably never escape the
+  iteration is wrapped in an implicit capsule on every
+  backend, with a profitability bound that keeps a single
+  large scalar `Vec` on the heap (arena growth copies
+  measured slower there). `--allocation-report` lists
+  placements, `-v` prints them, `--no-auto-capsule` opts
+  out. Measured (`benchmarks/RESULTS.md`, median of 5):
+  capsule_loop shape without an explicit capsule now matches
+  the explicit-capsule time — Lysogen 32 ms heap baseline to
+  18 ms auto-capsule, LLVM 19 ms to 7 ms; transpiler/XIL
+  unchanged within noise.
+- Linear-scan register allocation in Lysogen native
+  (x86_64 rbx/r12-r15, AArch64 x19-x26): int-like values are
+  cached write-through in callee-saved registers over
+  liveness intervals, the frame slot stays coherent, and
+  single-use temporaries are excluded (caching them measured
+  slower). `XPHAGE_NO_REGALLOC=1` disables it for A/B
+  measurement; an int-heavy loop measured 678 ms without vs
+  607 ms with allocation on the benchmark machine.
+- Formal core widened: `str`, a forge record with scalar
+  fields, and the XP3005 return-origin rule join the core
+  calculus, guarded by 186 negative-fuzz and 200
+  mutation-fuzz programs in `make check-formal` (still a
+  subset with a proof sketch, not a mechanized proof).
+- Golden suite now runs on the Lysogen backend as parity
+  evidence: 483 checks (477 output-parity plus 6
+  named-diagnostic allowlist entries for constructs Lysogen
+  rejects explicitly), alongside 483 transpiler / 483 XIL /
+  484 LLVM and the 58-check native harness.
+- Benchmark suite extended with the Lysogen-deepening
+  programs (capsule_loop explicit/auto/opt-out, world_churn,
+  layout_soa, probe_dispatch PGO legs) per backend in
+  `benchmarks/RESULTS.md`; C/C++/Rust columns re-measured,
+  Kotlin stated absent on this machine, never estimated.
+
+### Changed
+
+- Cheap PGO counters: training instrumentation is now
+  compile-time integer site ids with a plain increment per
+  hit (profile format v2, v1 profiles still load) instead of
+  a string-keyed runtime call per hit. Measured
+  probe_dispatch training run: 2229 ms before (audit
+  baseline, ~11.6x un-guided) to 227-337 ms per backend in
+  `benchmarks/RESULTS.md` (1.17x-1.60x un-guided); guided
+  output is identical to un-guided, including the
+  wildcard-first regression case.
+- Bounds-check elimination deepened: a proven index fact
+  survives a call to a known pulse whose summary proves it
+  cannot mutate the guarded storage (facts about
+  `ref`/`mut_ref` arguments still die, unknown/extern/
+  closure calls still kill everything), and counted-loop
+  propagation proves `v[k]` inside `while k < 100` under a
+  dominating `100 <= v.len()` fact. The panic contract is
+  unchanged where no proof exists.
+
+### Fixed
+
+- Container round-trip provenance hole (Andersen-lite store
+  sets): returning a `ref` to a container element, or to a
+  value stored into a container from a local and read back,
+  is now XP3005 on every backend — element reads are
+  copies, so the borrow dangled (transpiler/XIL segfaulted
+  on the shape). Owning the element copy remains legal, and
+  field round-trips that were sound still compile.
+- Lysogen method call on a `ref` aggregate receiver passed
+  the caller's slot address as `self`, reading the aggregate
+  pointer word as field 0 (garbage result); it now passes
+  the aggregate pointer, matching the other backends.
+- Lysogen `cast(n, char)` for a non-scalar `n` (negative,
+  above U+10FFFF, or a surrogate) now yields U+FFFD on
+  x86_64 and AArch64, matching transpiler/LLVM.
+- Docs drift: README/manual golden counts and Lysogen parity
+  wording now match the measured suite, the stale PGO
+  roadmap line and harness count are corrected, and a stale
+  benchmark comment no longer calls shipped Phase 5 work
+  future work.
+
+### Known gaps
+
+- No mechanized proof, no full region polymorphism, no
+  Polonius-style borrow checker, no Send/Sync proof: the
+  formal core remains a tested subset, and Lysogen still
+  rejects event emit/absorb, non-constant global
+  initializers, and one closure conversion shape with named
+  diagnostics (the golden allowlist above).
+
 ## [0.3.1] - 2026-12-16
 
 ### Fixed

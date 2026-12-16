@@ -1,0 +1,14 @@
+// The mirror image: an element copy is owned here, so moving
+// it into an own sink is fine even when the container itself
+// is borrowed from the caller.
+pulse take(xs: own Vec<int>) -> int { return xs.len() }
+pulse via(box: ref Vec<Vec<int>>) -> int { return take(box[0]) }
+pulse main() {
+    shadow box: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    shadow inner: Vec<int> = spawn Vec<int> { }
+    inner.push(1)
+    inner.push(2)
+    box.push(inner)
+    beam via(box)
+    beam box.len()
+}

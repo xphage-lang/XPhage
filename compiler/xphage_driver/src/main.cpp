@@ -70,6 +70,7 @@ R"(Usage:
                          host, e.g. for a browser shell)
   )" << prog << R"( --explain XP3001             Explain a diagnostic code
   )" << prog << R"( --allocation-report <files...>  Lysogen escape-class report
+  )" << prog << R"( --no-auto-capsule            Disable automatic loop-body arena placement
   )" << prog << R"( --unsafe-report <files...>    Lysogen trust-zone unsafe-surface report
   )" << prog << R"( --layout-report <files...>    Lysogen layout + check-elimination report
   )" << prog << R"( --pgo-generate=<file> <files...>  Build training binary (writes profile on exit)
@@ -354,6 +355,7 @@ int main(int argc, char* argv[]) {
         if (a == "-O" || a == "-O3")       { cfg.optimize = true; continue; }
         if (a == "--emit=cpp")  { cfg.emit = EmitKind::Transpiled; continue; }
         if (a == "--allocation-report") { cfg.allocation_report = true; continue; }
+        if (a == "--no-auto-capsule") { cfg.auto_capsule = false; continue; }
         if (a == "--unsafe-report") { cfg.unsafe_report = true; continue; }
         if (a == "--layout-report") { cfg.layout_report = true; continue; }
         if (a.rfind("--pgo-generate=", 0) == 0) { cfg.pgo_generate = a.substr(15); continue; }

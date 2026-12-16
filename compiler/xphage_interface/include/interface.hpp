@@ -35,6 +35,7 @@ struct CompileConfig {
     // build a training binary that writes this profile file on
     // exit; use = rebuild guided by a profile a training run
     // wrote (Vec presizing, probe-arm order, hot-pulse layout).
+    bool        auto_capsule = true;  // bounded automatic arena placement for loop bodies
     std::string pgo_generate;
     std::string pgo_use;
     ZoneMode    zone_mode = ZoneMode::Warn; // trust-zone findings: warn (default) / strict (errors) / off

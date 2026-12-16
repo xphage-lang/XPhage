@@ -760,6 +760,13 @@ bool SemanticAnalyzer::check_qualifier_flow(const std::string& want_type,
     }
     // want == "own"
     std::string got = expr_qualifier(expr);
+    // An element/tuple-element read is a value copy owned here,
+    // even when the container is borrowed: it may move into own.
+    if (expr->kind == NodeKind::IndexExpr) got = "own";
+    if (expr->kind == NodeKind::MemberExpr && !expr->value.empty() &&
+        std::all_of(expr->value.begin(), expr->value.end(),
+                    [](unsigned char c) { return std::isdigit(c); }))
+        got = "own";
     if (got == "ref" || got == "mut_ref") {
         error("XP3006", expr->span,
               "cannot move borrowed value `" + name + "` into an `own` " +
@@ -1111,10 +1118,14 @@ void SemanticAnalyzer::apply_call_ownership(
 //     conservative rule applies: any ref argument rooted at a
 //     local taints the result.
 // A ref/mut_ref parameter, `self`, and globals borrow storage
-// that outlives the call: origin "". This is a provenance check,
-// not a lifetime system: refs stored into containers/fields and
-// read back, or forwarded through a value-typed binding, lose
-// their provenance and are a stated limit (see CHANGELOG).
+// that outlives the call: origin "". Container round-trips are
+// tracked with a bounded Andersen-lite store set
+// (Symbol::elem_ref_origins): a value borrowed from a local and
+// stored into a container keeps that origin, and reading an
+// element back out yields a copy temporary, so returning it as
+// a ref is XP3005. This is a provenance check, not a lifetime
+// system: provenance forwarded through a value-typed binding
+// whose type carries no qualifier is still a stated limit.
 std::string SemanticAnalyzer::ref_origin_of(const ASTNodePtr& expr) {
     if (!expr) return "";
     switch (expr->kind) {
@@ -1136,10 +1147,35 @@ std::string SemanticAnalyzer::ref_origin_of(const ASTNodePtr& expr) {
             }
             return expr->value;
         }
-        case NodeKind::MemberExpr:
-        case NodeKind::IndexExpr:
-            return expr->children.empty() ? ""
-                                          : ref_origin_of(expr->children[0]);
+        case NodeKind::MemberExpr: {
+            if (expr->children.empty()) return "";
+            // Tuple element access (`t.0`) reads a copy, exactly
+            // like an index read below.
+            bool numeric = !expr->value.empty() &&
+                std::all_of(expr->value.begin(), expr->value.end(),
+                            [](unsigned char c) { return std::isdigit(c); });
+            if (!numeric) return ref_origin_of(expr->children[0]);
+            std::string base = ref_origin_of(expr->children[0]);
+            return base.empty() ? "<temporary>" : base;
+        }
+        case NodeKind::IndexExpr: {
+            if (expr->children.empty()) return "";
+            std::string base = ref_origin_of(expr->children[0]);
+            if (!base.empty()) return base;
+            // Container round-trip: an element read is a value
+            // copy (value semantics), so a ref to it borrows a
+            // temporary even when the container itself is a
+            // ref/mut_ref parameter or a global — returning it
+            // dangled (transpiler/XIL segfault) while Lysogen
+            // happened to keep the copy alive. When a stored
+            // value's borrow origin is provable (elem_ref_origins,
+            // the Andersen-lite store set), name that local.
+            std::string root = root_name_of(expr->children[0]);
+            if (auto* sym = symtab_.lookup(root))
+                for (auto& o : sym->elem_ref_origins)
+                    if (o != "<temporary>") return o;
+            return "<temporary>";
+        }
         case NodeKind::SpawnExpr:
             return "<temporary>";
         case NodeKind::CallExpr: {
@@ -1226,10 +1262,21 @@ std::string SemanticAnalyzer::borrowed_origin_of(const ASTNodePtr& expr) {
             }
             return "";
         }
-        case NodeKind::MemberExpr:
+        case NodeKind::MemberExpr: {
+            if (expr->children.empty()) return "";
+            bool numeric = !expr->value.empty() &&
+                std::all_of(expr->value.begin(), expr->value.end(),
+                            [](unsigned char c) { return std::isdigit(c); });
+            // Tuple element read is a copy: owned here.
+            if (numeric) return "";
+            return borrowed_origin_of(expr->children[0]);
+        }
         case NodeKind::IndexExpr:
-            return expr->children.empty() ? ""
-                                          : borrowed_origin_of(expr->children[0]);
+            // Element read is a value copy, owned by this pulse
+            // even when the container is borrowed: moving it into
+            // an `own` sink moves the copy, not the caller's
+            // element.
+            return "";
         case NodeKind::CallExpr: {
             CallInfo info = call_info_of(expr);
             if (!info.have_sig) return "";
@@ -1807,9 +1854,14 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                     out.global = true; // realm global/const storage
                     return out;
                 case NodeKind::MemberExpr:
-                case NodeKind::IndexExpr:
                     return n->children.empty() ? out
                                                : classify(n->children[0], env);
+                case NodeKind::IndexExpr:
+                    // Element read is a value copy: a ref to it
+                    // borrows a temporary in this pulse, never
+                    // the container's storage.
+                    out.local = true;
+                    return out;
                 case NodeKind::CallExpr: {
                     SigInfo info = sig_of(n, env);
                     if (!info.have) { out.unknown = true; return out; }
@@ -6000,6 +6052,21 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
 void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
     if (!call || call->children.empty() || !call->children[0]) return;
     auto& callee = call->children[0];
+    // Container round-trip provenance: a mutating builtin store
+    // (`box.push(v)`, `m.set(k, v)`, `s.add(v)`) adds the stored
+    // value's ref origin to the receiver binding's Andersen-lite
+    // store set, so a later read back can name the local the
+    // value was borrowed from (see ref_origin_of IndexExpr).
+    if (callee->kind == NodeKind::MemberExpr && !callee->children.empty() &&
+        lys_mutating_methods().count(callee->value)) {
+        std::string root = root_name_of(callee->children[0]);
+        if (auto* sym = symtab_.lookup(root)) {
+            for (size_t i = 1; i < call->children.size(); i++) {
+                std::string o = ref_origin_of(call->children[i]);
+                if (!o.empty()) sym->elem_ref_origins.insert(o);
+            }
+        }
+    }
     std::string callee_name;
     if (callee->kind == NodeKind::Identifier) callee_name = callee->value;
     bool thread_spawn = callee_name == "task_spawn" ||
@@ -6707,6 +6774,18 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
     if (target)
         check_iteration_invalidation(place_path_of(target), target->span,
                                      compound ? "mutate" : "assign to");
+    // Container round-trip provenance: storing into an element
+    // or field (`box[0] = v`, `h.items = v`) adds the value's
+    // ref origin to the root binding's store set.
+    if (!compound && target &&
+        (target->kind == NodeKind::MemberExpr ||
+         target->kind == NodeKind::IndexExpr)) {
+        std::string root = root_name_of(target);
+        if (auto* sym = symtab_.lookup(root)) {
+            std::string o = ref_origin_of(n->children[1]);
+            if (!o.empty()) sym->elem_ref_origins.insert(o);
+        }
+    }
     if (target && target->kind == NodeKind::Identifier) {
         auto* sym = symtab_.lookup(target->value);
         if (!sym) {

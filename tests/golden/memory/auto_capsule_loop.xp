@@ -1,0 +1,31 @@
+// Automatic capsule placement: the loop-local Vec<str> never
+// escapes the iteration, so the compiler wraps the body in an
+// implicit capsule. Output must match the heap behaviour on
+// every backend, with and without --no-auto-capsule.
+pulse main() {
+    shadow total = 0
+    shadow r = 0
+    while r < 50 {
+        atom users = spawn Vec<str> {}
+        shadow i = 0
+        while i < 20 {
+            users.push("user-name-value")
+            i = i + 1
+        }
+        total = total + users.len() + users[19].len()
+        r = r + 1
+    }
+    beam total
+    // Escape shape: the aggregate is stored outside the loop,
+    // so no auto-capsule may be placed here.
+    shadow keep: Vec<Vec<str>> = spawn Vec<Vec<str>> {}
+    shadow k = 0
+    while k < 3 {
+        shadow row: Vec<str> = spawn Vec<str> {}
+        row.push("kept")
+        keep.push(row)
+        k = k + 1
+    }
+    beam keep.len()
+    beam keep[2][0]
+}

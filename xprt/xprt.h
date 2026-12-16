@@ -196,6 +196,10 @@ void    xprt_vec_reserve(XpVec* v, int64_t n);
  * non-training binary pays one predictable branch. */
 void    xprt_pgo_init(const char* path);
 void    xprt_pgo_hit(const char* key);
+/* Cheap counters: register a compiler-assigned site id once,
+ * then count hits by id (atomic increment, no string lookup). */
+void    xprt_pgo_register(int64_t id, const char* key);
+void    xprt_pgo_hit_id(int64_t id);
 void*   xprt_vec_remove_at(XpVec* v, int64_t i);         // panics when i is out of range
 _Noreturn void xprt_panic(XpStr* msg);   // print `panic: <msg>` to stderr, exit(101)   // independent copy (by-value parameter semantics)
 

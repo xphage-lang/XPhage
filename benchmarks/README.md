@@ -23,6 +23,17 @@ python3 benchmarks/run_benchmarks.py --runs 5 --out benchmarks/RESULTS.md
 | `big_program` | Log analytics over 300k generated records: forge records in a Vec, per-category Map aggregation, word-frequency counting, sorted-key report building (XPhage + C++ + Kotlin twins) |
 | `http_throughput` | 2000 keep-alive requests on one loopback connection (XPhage only) |
 | `probe_dispatch` | 20M probe dispatches hitting the last of 16 literal arms; the PGO benchmark (`--pgo-generate`/`--pgo-use` sorts the hot arm first) |
+| `capsule_loop` | 2000 rounds of a 200-element `Vec<str>` inside an explicit `capsule` (arena bulk release per round) |
+| `capsule_loop_auto` | Same workload with no explicit capsule: automatic capsule placement (bounded region inference) vs `--no-auto-capsule` heap baseline |
+| `world_churn` | Generational-handle world slot table churn (add/get/remove over a large entity set) |
+| `layout_soa` | Struct-of-arrays layout / bounds-check-elimination workload |
+
+The Lysogen-deepening programs (`capsule_loop*`, `world_churn`,
+`layout_soa`, `probe_dispatch` PGO legs) are XPhage-only: no
+C/Rust twin exists, so RESULTS.md reports them per backend
+without a cross-language claim. The PGO section reports the
+training run's wall time as instrumentation overhead next to
+the un-guided and guided times.
 
 Each program prints a checksum; the runner refuses to report a
 row where variants disagree. Kotlin variants (`.kt`) build with
@@ -63,8 +74,12 @@ Rust `s = s + "x"` moves and appends in place).
 - `string_build`: XPhage string append is amortized (capacity
   reuse on `s = s + "x"`), like C/C++/Rust; the remaining gap in
   RESULTS.md is per-append overhead, not quadratic copying.
-- Lysogen has no optimization pass yet; its numbers are the
-  unoptimized baseline.
+- Lysogen has no optimization flag; since v0.3.2 it does have
+  linear-scan register allocation (callee-saved write-through
+  cache), proof-based bounds-check elimination with summary
+  survival and counted-loop propagation, and automatic capsule
+  placement. Its numbers are the native backend as shipped,
+  not an `-O` level.
 - Rust numbers appear only when `rustc` was actually present
   for the run, with its version recorded in RESULTS.md.
   Absence is stated, never estimated.

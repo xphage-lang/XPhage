@@ -2774,21 +2774,58 @@ static std::string lower_pulse_value(const ASTNode& n, IRBuilder& b) {
 // `w.slots` are the same vec, two gep temps of `h.index` the
 // same index. Facts are killed by a store to the index/vec (or
 // a field of either), by a shrinking container operation
-// (pop/remove_at/clear), by capsule exit, and by ANY other call
-// (unknown aliasing may mutate the vec or the index slot through
-// a reference). push/set keep the upper fact: len only grows or
-// stays. The analysis is a must-analysis over the block CFG
-// (intersection at joins), so a fact holds only when every path
-// establishes it.
+// (pop/remove_at/clear), and by capsule exit. Calls kill
+// selectively (summary survival): a call to a known pulse whose
+// summary proves it cannot mutate globals keeps facts about
+// caller locals, except facts about identities passed by
+// ref/mut_ref; unknown/extern/closure calls kill everything.
+// Loop check propagation (Gupta; Wuerthinger et al.): a counted
+// loop guard `k < 100` plus a dominating `100 <= v.len()` proof
+// (or a checked v[99]) eliminates v[k] inside the loop — the
+// check is hoisted into the two dominating facts, and the
+// panic contract is preserved exactly. push/set keep the upper
+// fact: len only grows or stays. The analysis is a
+// must-analysis over the block CFG (intersection at joins), so
+// a fact holds only when every path establishes it.
 namespace bce {
 
 using Pair = std::pair<std::string, std::string>; // (index id, vec id)
 struct Facts {
     std::set<Pair> upper;        // index < len(vec)
     std::set<std::string> lower; // index >= 0
+    // Loop check propagation: index < bound (counted-loop guard)
+    // and len(vec) >= n (dominating length proof). Together with
+    // bound <= n they prove index < len(vec) inside the loop.
+    std::set<std::pair<std::string, long long>> below;
+    std::set<std::pair<std::string, long long>> len_at_least;
     bool operator==(const Facts& o) const {
-        return upper == o.upper && lower == o.lower;
+        return upper == o.upper && lower == o.lower &&
+               below == o.below && len_at_least == o.len_at_least;
     }
+    void clear_all() {
+        upper.clear(); lower.clear();
+        below.clear(); len_at_least.clear();
+    }
+};
+
+// Per-pulse summary for fact survival across calls: whether the
+// callee may mutate global storage (transitively), and which
+// parameters alias caller storage (ref/mut_ref).
+struct FnSummary {
+    bool known = false;
+    bool mutates_globals = true;
+    bool kills_all = false; // e.g. unbalanced capsule exit
+    std::vector<char> param_ref;
+};
+static bool is_pure_callee(const std::string& name) {
+    static const std::set<std::string> kPure = {
+        "$cast", "iter_has_next", "xp_to_string",
+        "xp_str_len", "xp_str_char_len_at", "panic"};
+    return kPure.count(name) > 0;
+}
+struct ModuleFacts {
+    std::unordered_map<std::string, FnSummary> fns;
+    std::set<std::string> globals;
 };
 
 static bool is_reg(const std::string& s) {
@@ -2869,11 +2906,48 @@ static void kill_id(Facts& f, const std::string& id) {
             it = f.lower.erase(it);
         else ++it;
     }
+    for (auto it = f.below.begin(); it != f.below.end();) {
+        if (it->first == id ||
+            it->first.compare(0, id.size() + 1, id + ".") == 0)
+            it = f.below.erase(it);
+        else ++it;
+    }
+    for (auto it = f.len_at_least.begin();
+         it != f.len_at_least.end();) {
+        if (it->first == id ||
+            it->first.compare(0, id.size() + 1, id + ".") == 0)
+            it = f.len_at_least.erase(it);
+        else ++it;
+    }
+}
+static std::string fact_root(const std::string& id) {
+    size_t cut = id.find('.');
+    return cut == std::string::npos ? id : id.substr(0, cut);
+}
+static void kill_global_facts(Facts& f, const ModuleFacts& mf) {
+    for (auto it = f.upper.begin(); it != f.upper.end();)
+        if (mf.globals.count(fact_root(it->first)) ||
+            mf.globals.count(fact_root(it->second)))
+            it = f.upper.erase(it);
+        else ++it;
+    for (auto it = f.lower.begin(); it != f.lower.end();)
+        if (mf.globals.count(fact_root(*it))) it = f.lower.erase(it);
+        else ++it;
+    for (auto it = f.below.begin(); it != f.below.end();)
+        if (mf.globals.count(fact_root(it->first)))
+            it = f.below.erase(it);
+        else ++it;
+    for (auto it = f.len_at_least.begin();
+         it != f.len_at_least.end();)
+        if (mf.globals.count(fact_root(it->first)))
+            it = f.len_at_least.erase(it);
+        else ++it;
 }
 
 // Apply one instruction's effect to `f`. When `mark` is set, a
 // proven get is rewritten in place and counted.
-static void transfer(const FnFacts& ff, IRInstr& ins, Facts& f,
+static void transfer(const FnFacts& ff, const ModuleFacts& mf,
+                     IRInstr& ins, Facts& f,
                      bool mark, int& eliminated, int& total) {
     std::string method;
     bool is_coll = ins.op == IROpcode::Call &&
@@ -2888,6 +2962,16 @@ static void transfer(const FnFacts& ff, IRInstr& ins, Facts& f,
         bool lower = ff.operand_nonneg(ins.operands[1]) ||
                      f.lower.count(idx) > 0;
         bool upper = f.upper.count({idx, vec}) > 0;
+        if (!upper) {
+            // Counted-loop propagation: idx < bound and
+            // len(vec) >= bound prove idx < len(vec).
+            for (auto& b : f.below) {
+                if (b.first != idx) continue;
+                for (auto& la : f.len_at_least)
+                    if (la.first == vec && la.second >= b.second)
+                        upper = true;
+            }
+        }
         if (mark) {
             total++;
             if (lower && upper && !idx_const) {
@@ -2903,6 +2987,8 @@ static void transfer(const FnFacts& ff, IRInstr& ins, Facts& f,
         if (!idx_const) {
             f.upper.insert({idx, vec});
             f.lower.insert(idx);
+        } else if (cv >= 0) {
+            f.len_at_least.insert({vec, cv + 1});
         }
         return;
     }
@@ -2930,13 +3016,32 @@ static void transfer(const FnFacts& ff, IRInstr& ins, Facts& f,
                 kill_id(f, ff.id_of(ins.operands[1]));
             break;
         case IROpcode::Call:
+        case IROpcode::TailCall: {
+            // Summary survival: a known pulse that cannot
+            // mutate globals keeps facts about caller locals;
+            // facts about ref/mut_ref arguments die (the callee
+            // aliases that storage), as do global facts when
+            // the callee may mutate globals. Unknown, extern
+            // and signature-only callees kill everything.
+            if (is_pure_callee(ins.extra)) break;
+            auto it = mf.fns.find(ins.extra);
+            if (it == mf.fns.end() || !it->second.known ||
+                it->second.kills_all) {
+                f.clear_all();
+                break;
+            }
+            const FnSummary& sum = it->second;
+            for (size_t i = 0; i < sum.param_ref.size() &&
+                               i < ins.operands.size(); i++)
+                if (sum.param_ref[i])
+                    kill_id(f, ff.id_of(ins.operands[i]));
+            if (sum.mutates_globals) kill_global_facts(f, mf);
+            break;
+        }
         case IROpcode::CallClosure:
-        case IROpcode::TailCall:
         case IROpcode::CapsuleExit:
-            // Unknown aliasing: the callee may mutate any vec
-            // or index slot reachable through a reference.
-            f.upper.clear();
-            f.lower.clear();
+            // Unknown aliasing / arena release.
+            f.clear_all();
             break;
         default:
             break;
@@ -2987,9 +3092,50 @@ static void edge_facts(const FnFacts& ff, const IRBlock& blk,
         if (cmp.op == IROpcode::Le) lower_on(true, b);
         else if (cmp.op == IROpcode::Gt) lower_on(false, b);
     }
+    // Counted-loop guard: index < bound on one edge.
+    auto below_on = [&](bool true_branch, const std::string& idx_op,
+                        long long bound) {
+        long long c;
+        if (parse_const(idx_op, c)) return;
+        (true_branch ? on_true : on_false)
+            .below.insert({ff.id_of(idx_op), bound});
+    };
+    if (parse_const(b, cv)) {
+        if (cmp.op == IROpcode::Lt) below_on(true, a, cv);
+        else if (cmp.op == IROpcode::Le) below_on(true, a, cv + 1);
+        else if (cmp.op == IROpcode::Ge) below_on(false, a, cv);
+        else if (cmp.op == IROpcode::Gt) below_on(false, a, cv + 1);
+    } else if (parse_const(a, cv)) {
+        if (cmp.op == IROpcode::Gt) below_on(true, b, cv);
+        else if (cmp.op == IROpcode::Ge) below_on(true, b, cv + 1);
+        else if (cmp.op == IROpcode::Le) below_on(false, b, cv);
+        else if (cmp.op == IROpcode::Lt) below_on(false, b, cv + 1);
+    }
+    // Dominating length proof: len(vec) >= n on one edge.
+    auto len_on = [&](bool true_branch, const std::string& vec_id,
+                      long long n) {
+        if (n <= 0) return;
+        (true_branch ? on_true : on_false)
+            .len_at_least.insert({vec_id, n});
+    };
+    std::string vec2;
+    if (ff.len_vec(b, vec2) && parse_const(a, cv)) {
+        // cv ? len(vec)
+        if (cmp.op == IROpcode::Le) len_on(true, vec2, cv);
+        else if (cmp.op == IROpcode::Lt) len_on(true, vec2, cv + 1);
+        else if (cmp.op == IROpcode::Gt) len_on(false, vec2, cv);
+        else if (cmp.op == IROpcode::Ge) len_on(false, vec2, cv + 1);
+    } else if (ff.len_vec(a, vec2) && parse_const(b, cv)) {
+        // len(vec) ? cv
+        if (cmp.op == IROpcode::Ge) len_on(true, vec2, cv);
+        else if (cmp.op == IROpcode::Gt) len_on(true, vec2, cv + 1);
+        else if (cmp.op == IROpcode::Lt) len_on(false, vec2, cv);
+        else if (cmp.op == IROpcode::Le) len_on(false, vec2, cv + 1);
+    }
 }
 
-static void run_function(IRFunction& fn, int& eliminated, int& total) {
+static void run_function(IRFunction& fn, const ModuleFacts& mf,
+                         int& eliminated, int& total) {
     if (fn.blocks.empty()) return;
     FnFacts ff;
     for (auto& p : fn.params) ff.ident[p.name] = p.name;
@@ -3107,22 +3253,52 @@ static void run_function(IRFunction& fn, int& eliminated, int& total) {
     }
     // Universe for the optimistic initialisation.
     Facts universe;
-    for (auto& blk : fn.blocks)
-        for (auto& ins : blk.instrs) {
-            std::string m;
-            if (ins.op == IROpcode::Call && coll_method(ins.extra, m) &&
-                (m == "get" || m == "at") && ins.operands.size() >= 2) {
-                universe.upper.insert(
-                    {ff.id_of(ins.operands[1]), ff.id_of(ins.operands[0])});
-                universe.lower.insert(ff.id_of(ins.operands[1]));
+    {
+        std::set<std::string> idxs, vecs;
+        std::set<long long> bounds;
+        for (auto& blk : fn.blocks)
+            for (auto& ins : blk.instrs) {
+                std::string m;
+                if (ins.op == IROpcode::Call &&
+                    coll_method(ins.extra, m) &&
+                    (m == "get" || m == "at") &&
+                    ins.operands.size() >= 2) {
+                    universe.upper.insert({ff.id_of(ins.operands[1]),
+                                           ff.id_of(ins.operands[0])});
+                    universe.lower.insert(ff.id_of(ins.operands[1]));
+                    idxs.insert(ff.id_of(ins.operands[1]));
+                    vecs.insert(ff.id_of(ins.operands[0]));
+                    long long c;
+                    if (parse_const(ins.operands[1], c))
+                        bounds.insert(c + 1);
+                }
+                if ((ins.op == IROpcode::Lt || ins.op == IROpcode::Le ||
+                     ins.op == IROpcode::Gt || ins.op == IROpcode::Ge) &&
+                    ins.operands.size() == 2) {
+                    long long c;
+                    if (parse_const(ins.operands[0], c)) {
+                        bounds.insert(c); bounds.insert(c + 1);
+                    }
+                    if (parse_const(ins.operands[1], c)) {
+                        bounds.insert(c); bounds.insert(c + 1);
+                    }
+                }
             }
-        }
+        for (auto& i : idxs)
+            for (long long b : bounds) universe.below.insert({i, b});
+        for (auto& v : vecs)
+            for (long long b : bounds)
+                universe.len_at_least.insert({v, b});
+    }
     std::vector<Facts> entry(nb, universe), exit_f(nb, universe);
     entry[0] = Facts{};
     auto intersect = [](const Facts& a, const Facts& b) {
         Facts r;
         for (auto& p : a.upper) if (b.upper.count(p)) r.upper.insert(p);
         for (auto& s : a.lower) if (b.lower.count(s)) r.lower.insert(s);
+        for (auto& p : a.below) if (b.below.count(p)) r.below.insert(p);
+        for (auto& p : a.len_at_least)
+            if (b.len_at_least.count(p)) r.len_at_least.insert(p);
         return r;
     };
     for (int iter = 0; iter < 100; iter++) {
@@ -3139,6 +3315,9 @@ static void run_function(IRFunction& fn, int& eliminated, int& total) {
                         const Facts& add = e.is_true ? on_true : on_false;
                         ef.upper.insert(add.upper.begin(), add.upper.end());
                         ef.lower.insert(add.lower.begin(), add.lower.end());
+                        ef.below.insert(add.below.begin(), add.below.end());
+                        ef.len_at_least.insert(add.len_at_least.begin(),
+                                               add.len_at_least.end());
                     }
                     acc = first ? ef : intersect(acc, ef);
                     first = false;
@@ -3148,7 +3327,7 @@ static void run_function(IRFunction& fn, int& eliminated, int& total) {
             Facts f = entry[i];
             int dummy_e = 0, dummy_t = 0;
             for (auto& ins : fn.blocks[i].instrs)
-                transfer(ff, ins, f, false, dummy_e, dummy_t);
+                transfer(ff, mf, ins, f, false, dummy_e, dummy_t);
             if (!(f == exit_f[i])) { exit_f[i] = f; changed = true; }
         }
         if (!changed) break;
@@ -3157,16 +3336,126 @@ static void run_function(IRFunction& fn, int& eliminated, int& total) {
     for (int i = 0; i < nb; i++) {
         Facts f = entry[i];
         for (auto& ins : fn.blocks[i].instrs)
-            transfer(ff, ins, f, true, eliminated, total);
+            transfer(ff, mf, ins, f, true, eliminated, total);
     }
 }
 
 } // namespace bce
 
+static bce::ModuleFacts compute_module_facts(IRModule& mod) {
+    bce::ModuleFacts mf;
+    for (auto& g : mod.globals) mf.globals.insert(g.name);
+    static const std::set<std::string> kMutating = {
+        "push", "pop", "set", "clear", "remove", "remove_at",
+        "reserve", "add", "insert", "sort", "reverse"};
+    std::unordered_map<std::string, IRFunction*> by_name;
+    for (auto& fn : mod.functions) by_name[fn.name] = &fn;
+    for (auto& fn : mod.functions) {
+        bce::FnSummary sum;
+        sum.known = !fn.blocks.empty();
+        sum.mutates_globals = false;
+        for (auto& p : fn.params)
+            sum.param_ref.push_back(
+                (p.type_name.rfind("ref ", 0) == 0 ||
+                 p.type_name.rfind("mut_ref ", 0) == 0) ? 1 : 0);
+        if (sum.known) {
+            // Identity roots, mirroring FnFacts.
+            std::unordered_map<std::string, std::string> ident;
+            std::set<std::string> params;
+            for (auto& p : fn.params) {
+                ident[p.name] = p.name;
+                params.insert(p.name);
+            }
+            auto id_of = [&](const std::string& op) {
+                if (!bce::is_reg(op)) return op;
+                auto it = ident.find(bce::reg_name(op));
+                return it == ident.end() ? bce::reg_name(op)
+                                         : it->second;
+            };
+            for (auto& blk : fn.blocks)
+                for (auto& ins : blk.instrs)
+                    if ((ins.op == IROpcode::GEP ||
+                         ins.op == IROpcode::GEPAddr) &&
+                        !ins.dest.empty() && !ins.operands.empty())
+                        ident[bce::reg_name(ins.dest)] =
+                            id_of(ins.operands[0]) + "." + ins.extra;
+            int capsule_depth = 0;
+            for (auto& blk : fn.blocks)
+                for (auto& ins : blk.instrs) {
+                    if (ins.op == IROpcode::CapsuleEnter)
+                        capsule_depth++;
+                    else if (ins.op == IROpcode::CapsuleExit) {
+                        if (--capsule_depth < 0) sum.kills_all = true;
+                    } else if (ins.op == IROpcode::Store &&
+                               ins.operands.size() == 2) {
+                        std::string root =
+                            bce::fact_root(id_of(ins.operands[1]));
+                        if (mf.globals.count(root))
+                            sum.mutates_globals = true;
+                        // A store through an unknown root (call
+                        // result, deref) may reach a global.
+                        else if (!params.count(root) &&
+                                 ident.find(root) == ident.end() &&
+                                 root.rfind("$", 0) != 0 &&
+                                 id_of(ins.operands[1]).find('.') !=
+                                     std::string::npos)
+                            sum.mutates_globals = true;
+                    } else if (ins.op == IROpcode::CallClosure) {
+                        sum.mutates_globals = true;
+                    } else if (ins.op == IROpcode::Call ||
+                               ins.op == IROpcode::TailCall) {
+                        std::string m;
+                        if (bce::coll_method(ins.extra, m)) {
+                            if (kMutating.count(m) &&
+                                !ins.operands.empty()) {
+                                std::string root = bce::fact_root(
+                                    id_of(ins.operands[0]));
+                                if (mf.globals.count(root))
+                                    sum.mutates_globals = true;
+                            }
+                        } else if (!bce::is_pure_callee(ins.extra) &&
+                                   !by_name.count(ins.extra)) {
+                            sum.mutates_globals = true;
+                        }
+                    }
+                }
+        }
+        mf.fns[fn.name] = sum;
+    }
+    // Transitive closure over the call graph.
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (auto& fn : mod.functions) {
+            auto& sum = mf.fns[fn.name];
+            if (!sum.known) continue;
+            for (auto& blk : fn.blocks)
+                for (auto& ins : blk.instrs) {
+                    if (ins.op != IROpcode::Call &&
+                        ins.op != IROpcode::TailCall) continue;
+                    auto it = mf.fns.find(ins.extra);
+                    if (it == mf.fns.end()) continue;
+                    if ((it->second.mutates_globals ||
+                         !it->second.known) &&
+                        !sum.mutates_globals) {
+                        sum.mutates_globals = true;
+                        changed = true;
+                    }
+                    if (it->second.kills_all && !sum.kills_all) {
+                        sum.kills_all = true;
+                        changed = true;
+                    }
+                }
+        }
+    }
+    return mf;
+}
+
 static void eliminate_proven_bounds_checks(IRModule& mod) {
     int eliminated = 0, total = 0;
+    bce::ModuleFacts mf = compute_module_facts(mod);
     for (auto& fn : mod.functions)
-        bce::run_function(fn, eliminated, total);
+        bce::run_function(fn, mf, eliminated, total);
     mod.meta["bce_eliminated"] = std::to_string(eliminated);
     mod.meta["bce_total_gets"] = std::to_string(total);
 }

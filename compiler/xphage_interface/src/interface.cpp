@@ -30,6 +30,7 @@
 #include <unordered_set>
 #include <algorithm>
 #include <map>
+#include <set>
 
 #ifdef __APPLE__
   // Do NOT include <mach-o/dyld.h>: it declares
@@ -784,29 +785,64 @@ static bool pgo_load_profile(const std::string& path, PgoProfile& prof,
     return true;
 }
 
-static ASTNodePtr pgo_make_call(const std::string& name, ASTNodePtr arg) {
+struct PgoCtx {
+    bool generate = false;
+    const PgoProfile* prof = nullptr;
+    std::string summary;
+    long long matched_sites = 0;
+    // (pulse|var) -> number of Vec spawn decls in the program;
+    // presizing needs exactly one, else push attribution to a
+    // spawn site would be a guess.
+    std::map<std::string, int> spawn_decls;
+    std::map<std::string, long long> pulse_hits;  // by name
+    // Cheap counters: each instrumented site gets a small
+    // integer id at compile time; the training binary registers
+    // id -> key once from main and each hit is one atomic
+    // increment of a counter slot (xprt_pgo_hit_id), never a
+    // mutex + strcmp on the site string. The profile file keeps
+    // the same "hit <key> <count>" lines (format v2 header).
+    std::map<std::string, int> site_ids;
+    std::vector<std::string> site_keys;  // id -> key
+};
+
+static ASTNodePtr pgo_make_call(
+        const std::string& name,
+        std::vector<ASTNodePtr> args) {
     auto call = std::make_shared<ASTNode>(NodeKind::CallExpr);
     call->children.push_back(
         std::make_shared<ASTNode>(NodeKind::Identifier, name));
-    if (arg) call->children.push_back(arg);
+    for (auto& a : args) call->children.push_back(a);
     auto stmt = std::make_shared<ASTNode>(NodeKind::ExprStmt);
     stmt->children.push_back(call);
     return stmt;
 }
-static ASTNodePtr pgo_make_hit(const std::string& key) {
-    return pgo_make_call("xprt_pgo_hit",
-        std::make_shared<ASTNode>(NodeKind::StringLit, key));
+static ASTNodePtr pgo_make_hit(PgoCtx& ctx, const std::string& key) {
+    auto it = ctx.site_ids.find(key);
+    int id;
+    if (it == ctx.site_ids.end()) {
+        id = (int)ctx.site_keys.size();
+        ctx.site_ids[key] = id;
+        ctx.site_keys.push_back(key);
+    } else id = it->second;
+    return pgo_make_call("xprt_pgo_hit_id",
+        {std::make_shared<ASTNode>(NodeKind::IntLit,
+                                  std::to_string(id))});
 }
-static ASTNodePtr pgo_make_extern(const std::string& name) {
+static ASTNodePtr pgo_make_extern(
+        const std::string& name,
+        std::vector<std::pair<std::string, std::string>> params) {
     auto node = std::make_shared<ASTNode>(NodeKind::ExternDecl, name);
     node->extra = "C";
     node->extra2 = "void";
-    auto param = std::make_shared<ASTNode>(NodeKind::FieldDecl, "s");
-    param->extra = "str";
-    param->attrs["index"] = "0";
-    node->attrs["param_0"] = "s";
-    node->attrs["param_type_0"] = "str";
-    node->children.push_back(param);
+    for (size_t i = 0; i < params.size(); i++) {
+        auto param = std::make_shared<ASTNode>(NodeKind::FieldDecl,
+                                               params[i].first);
+        param->extra = params[i].second;
+        param->attrs["index"] = std::to_string(i);
+        node->attrs["param_" + std::to_string(i)] = params[i].first;
+        node->attrs["param_type_" + std::to_string(i)] = params[i].second;
+        node->children.push_back(param);
+    }
     return node;
 }
 static ASTNodePtr pgo_pulse_body(const ASTNodePtr& pulse) {
@@ -854,18 +890,6 @@ static bool pgo_is_literal_pattern(const std::string& p) {
     return true;
 }
 
-struct PgoCtx {
-    bool generate = false;
-    const PgoProfile* prof = nullptr;
-    std::string summary;
-    long long matched_sites = 0;
-    // (pulse|var) -> number of Vec spawn decls in the program;
-    // presizing needs exactly one, else push attribution to a
-    // spawn site would be a guess.
-    std::map<std::string, int> spawn_decls;
-    std::map<std::string, long long> pulse_hits;  // by name
-};
-
 static std::string pgo_pulse_key(const ASTNodePtr& pulse) {
     return "pulse|" + pgo_sanitize(pulse->value) + "|" +
            pgo_sanitize(pulse->span.file) + "|" +
@@ -887,13 +911,13 @@ static void pgo_walk_block(ASTNodePtr block, const std::string& pulse,
         std::string var;
         bool push_stmt = pgo_is_push_stmt(child, var);
         if (ctx.generate && push_stmt && !pulse.empty())
-            out.push_back(pgo_make_hit("vecpush|" +
+            out.push_back(pgo_make_hit(ctx, "vecpush|" +
                 pgo_sanitize(pulse) + "|" + pgo_sanitize(var)));
         pgo_walk(child, pulse, ctx);
         out.push_back(child);
         if (pgo_is_vec_spawn_decl(child, var) && !pulse.empty()) {
             if (ctx.generate) {
-                out.push_back(pgo_make_hit("vecspawn|" +
+                out.push_back(pgo_make_hit(ctx, "vecspawn|" +
                     pgo_sanitize(pulse) + "|" + pgo_sanitize(var) +
                     "|" + pgo_sanitize(child->span.file) + "|" +
                     std::to_string(child->span.line)));
@@ -965,7 +989,7 @@ static void pgo_walk(ASTNodePtr n, const std::string& pulse,
             if (ctx.generate &&
                 n->kind == NodeKind::PulseDecl)
                 body->children.insert(body->children.begin(),
-                                      pgo_make_hit(pgo_pulse_key(n)));
+                                      pgo_make_hit(ctx, pgo_pulse_key(n)));
             pgo_walk_block(body, n->value, ctx);
         }
         return;
@@ -988,7 +1012,7 @@ static void pgo_walk(ASTNodePtr n, const std::string& pulse,
                     if (body)
                         body->children.insert(
                             body->children.begin(),
-                            pgo_make_hit(pgo_arm_key(arm)));
+                            pgo_make_hit(ctx, pgo_arm_key(arm)));
                 }
             } else if (ctx.prof) {
                 // First-match semantics: arms after a wildcard
@@ -1061,6 +1085,340 @@ static void pgo_count_spawn_decls(ASTNodePtr n,
     for (auto& c : n->children) pgo_count_spawn_decls(c, inner, ctx);
 }
 
+// ── Automatic capsule placement (bounded, Lysogen deepening) ──
+// Region inference in the Tofte–Talpin tradition, bounded to
+// the shape the escape analysis can prove today: a loop body
+// whose aggregate bindings are spawned inside the loop and
+// never escape it is wrapped in an implicit capsule, so the
+// per-iteration allocations bump-allocate and bulk-release
+// instead of heap-allocating and freeing deterministically —
+// the capsule_loop shape without writing `capsule`. The proof
+// is deliberately syntactic and conservative (no summary or
+// points-to guessing): any shape that could let an arena value
+// outlive the iteration — storing into an outside container,
+// field or binding, returning it, passing it to a free pulse
+// call (the callee could store it, or allocate-and-escape its
+// own value into the arena), a closure/task/extern, mutating
+// an outside container (its growth would arena-allocate), or
+// compound-appending an outside string — disqualifies the loop
+// and it keeps today's heap behaviour. No new syntax, no
+// lifetime annotations; --no-auto-capsule opts out, and
+// --allocation-report lists the placements.
+struct AutoCapsuleCtx {
+    bool apply = true;
+    std::vector<std::string> placements;
+    std::string pulse;
+    // Aggregate binding names anywhere in the current pulse
+    // (spawn-initialised), so a copy of an outside aggregate
+    // into an outside binding is recognised as an escape.
+    std::set<std::string> pulse_agg_names;
+};
+
+static std::string ac_root_name(const ASTNodePtr& n) {
+    if (!n) return "";
+    if (n->kind == NodeKind::Identifier) return n->value;
+    if ((n->kind == NodeKind::MemberExpr ||
+         n->kind == NodeKind::IndexExpr) && !n->children.empty())
+        return ac_root_name(n->children[0]);
+    return "";
+}
+static bool ac_contains_spawn(const ASTNodePtr& n) {
+    if (!n) return false;
+    if (n->kind == NodeKind::SpawnExpr) return true;
+    for (auto& c : n->children) if (ac_contains_spawn(c)) return true;
+    return false;
+}
+// Does `n` let a loop-local aggregate value flow out? Scalar
+// observations through read-only builtin methods (len/size/...)
+// do not; a bare element/field read might be an aggregate copy
+// allocated in the arena, so it counts.
+static bool ac_escapes(const ASTNodePtr& n,
+                       const std::set<std::string>& agg_inside,
+                       const std::set<std::string>& agg_all,
+                       bool scalar_ctx = false) {
+    if (!n) return false;
+    static const std::set<std::string> kScalarMethods = {
+        "len", "size", "is_empty", "has", "contains", "contains_key"};
+    // In a scalar context (arithmetic/comparison operand) an
+    // element read is a scalar observation, not an escape:
+    // `total += v.get(j) % 13` cannot store the element.
+    if (n->kind == NodeKind::BinaryOp) {
+        for (auto& c : n->children)
+            if (ac_escapes(c, agg_inside, agg_all, true)) return true;
+        return false;
+    }
+    if (scalar_ctx && n->kind == NodeKind::IndexExpr)
+        return n->children.size() >= 2 &&
+               ac_escapes(n->children[1], agg_inside, agg_all);
+    if (n->kind == NodeKind::CallExpr && !n->children.empty() &&
+        n->children[0] && n->children[0]->kind == NodeKind::MemberExpr &&
+        (kScalarMethods.count(n->children[0]->value) ||
+         (scalar_ctx && (n->children[0]->value == "get" ||
+                         n->children[0]->value == "at")))) {
+        for (size_t i = 1; i < n->children.size(); i++)
+            if (ac_escapes(n->children[i], agg_inside, agg_all))
+                return true;
+        return false;
+    }
+    if (n->kind == NodeKind::Identifier)
+        return agg_inside.count(n->value) || agg_all.count(n->value);
+    if (n->kind == NodeKind::SpawnExpr ||
+        n->kind == NodeKind::TupleExpr)
+        return true;  // fresh aggregate allocated in the arena
+    if (n->kind == NodeKind::IndexExpr ||
+        n->kind == NodeKind::MemberExpr) {
+        std::string root = ac_root_name(n);
+        if (agg_inside.count(root) || agg_all.count(root)) return true;
+    }
+    if (n->kind == NodeKind::CallExpr) return true;  // unknown result
+    for (auto& c : n->children)
+        if (ac_escapes(c, agg_inside, agg_all)) return true;
+    return false;
+}
+
+static bool ac_loop_qualifies(const ASTNodePtr& loop,
+                              const AutoCapsuleCtx& ctx,
+                              std::vector<std::string>& bindings) {
+    if (loop->children.size() < 2 || !loop->children[1] ||
+        loop->children[1]->kind != NodeKind::Block)
+        return false;
+    const ASTNodePtr& body = loop->children[1];
+    // Already explicitly capsule-wrapped: nothing to add.
+    if (body->children.size() == 1 && body->children[0] &&
+        body->children[0]->kind == NodeKind::CapsuleBlock)
+        return false;
+    std::set<std::string> declared, agg_inside;
+    bool profitable = false;
+    if (loop->kind == NodeKind::ForStmt && !loop->value.empty())
+        declared.insert(loop->value);
+    std::function<void(const ASTNodePtr&, int)> collect =
+        [&](const ASTNodePtr& n, int nested_loops) {
+            if (!n) return;
+            if (n->kind == NodeKind::PulseDecl ||
+                n->kind == NodeKind::AsyncPulseDecl ||
+                n->kind == NodeKind::LambdaExpr)
+                return;
+            if ((n->kind == NodeKind::AtomDecl ||
+                 n->kind == NodeKind::ShadowDecl) && !n->value.empty()) {
+                declared.insert(n->value);
+                bool spawn = !n->children.empty() &&
+                             ac_contains_spawn(n->children[0]);
+                bool agg_type = n->extra.rfind("Vec<", 0) == 0 ||
+                                n->extra.rfind("Map<", 0) == 0 ||
+                                n->extra.rfind("Set<", 0) == 0;
+                if (spawn || agg_type) {
+                    agg_inside.insert(n->value);
+                    bindings.push_back(n->value);
+                    // Profitability bound: an arena wins on
+                    // allocation churn (many small aggregates /
+                    // strings per iteration), not on one large
+                    // scalar Vec whose growth reallocations
+                    // would copy through the arena (measured:
+                    // vec_push 246ms heap vs 336ms auto-capsule;
+                    // capsule_loop shape 31ms heap vs 18ms
+                    // arena). Require churn evidence: a
+                    // str/aggregate-element container, a
+                    // Map/Set/forge, several aggregate
+                    // bindings, or a spawn inside a nested loop.
+                    std::string ty = n->extra;
+                    if (ty.empty() && spawn) {
+                        std::function<void(const ASTNodePtr&)> find_ty =
+                            [&](const ASTNodePtr& m) {
+                                if (!m || !ty.empty()) return;
+                                if (m->kind == NodeKind::SpawnExpr)
+                                    ty = m->value;
+                                for (auto& c : m->children) find_ty(c);
+                            };
+                        find_ty(n->children[0]);
+                    }
+                    bool scalar_vec =
+                        ty.rfind("Vec<", 0) == 0 &&
+                        ty.find("str") == std::string::npos &&
+                        ty.find('<', 4) == std::string::npos;
+                    if (!scalar_vec || nested_loops > 0)
+                        profitable = true;
+                }
+            }
+            if (n->kind == NodeKind::ForStmt && !n->value.empty())
+                declared.insert(n->value);
+            int inner = nested_loops +
+                ((n->kind == NodeKind::WhileStmt ||
+                  n->kind == NodeKind::ForStmt) ? 1 : 0);
+            for (auto& c : n->children) collect(c, inner);
+        };
+    collect(body, 0);
+    if (agg_inside.empty()) return false;
+    if (!profitable && agg_inside.size() < 2) return false;
+
+    static const std::set<std::string> kBuiltinMethods = {
+        "push", "pop", "set", "clear", "remove", "remove_at",
+        "reserve", "add", "insert", "sort", "reverse", "len",
+        "size", "is_empty", "has", "contains", "contains_key",
+        "get", "at", "get_or", "keys", "values", "to_vec",
+        "upper", "lower", "trim", "split", "starts_with",
+        "ends_with", "replace", "clone", "first", "last"};
+    static const std::set<std::string> kReadOnlyMethods = {
+        "len", "size", "is_empty", "has", "contains",
+        "contains_key", "get", "at", "get_or", "keys", "values",
+        "to_vec", "upper", "lower", "trim", "split",
+        "starts_with", "ends_with", "replace", "clone",
+        "first", "last"};
+    bool ok = true;
+    std::function<void(const ASTNodePtr&)> scan =
+        [&](const ASTNodePtr& n) {
+            if (!n || !ok) return;
+            switch (n->kind) {
+                case NodeKind::CapsuleBlock:
+                case NodeKind::LambdaExpr:
+                case NodeKind::PulseDecl:
+                case NodeKind::AsyncPulseDecl:
+                case NodeKind::QuantumStmt:
+                case NodeKind::VortexStmt:
+                case NodeKind::BypassStmt:
+                case NodeKind::ProcExpr:
+                case NodeKind::YieldStmt:
+                case NodeKind::AwaitExpr:
+                case NodeKind::PropagateExpr:
+                case NodeKind::UnsafeBlock:
+                case NodeKind::EmitStmt:
+                case NodeKind::AbsorbStmt:
+                    ok = false; return;
+                case NodeKind::ReturnStmt:
+                    if (!n->children.empty() && n->children[0] &&
+                        ac_escapes(n->children[0], agg_inside,
+                                   ctx.pulse_agg_names))
+                        ok = false;
+                    break;
+                case NodeKind::AssignExpr: {
+                    if (n->children.size() < 2) { ok = false; return; }
+                    auto& target = n->children[0];
+                    auto& rhs = n->children[1];
+                    bool compound = !n->value.empty() && n->value != "=";
+                    std::string root = ac_root_name(target);
+                    bool target_inside = declared.count(root) > 0;
+                    if (target->kind == NodeKind::Identifier) {
+                        if (!target_inside &&
+                            ac_escapes(rhs, agg_inside,
+                                       ctx.pulse_agg_names))
+                            ok = false;
+                        // `outside_str += ...` grows an outside
+                        // buffer inside the arena.
+                        if (!target_inside && compound &&
+                            (ac_contains_spawn(rhs) ||
+                             rhs->kind == NodeKind::StringLit ||
+                             rhs->kind == NodeKind::FStringLit))
+                            ok = false;
+                    } else {
+                        // Store into a field/element: only into a
+                        // loop-local container.
+                        if (!target_inside) ok = false;
+                    }
+                    break;
+                }
+                case NodeKind::CallExpr: {
+                    if (n->children.empty() || !n->children[0]) {
+                        ok = false; return;
+                    }
+                    auto& callee = n->children[0];
+                    if (callee->kind != NodeKind::MemberExpr) {
+                        // Free pulse/closure/extern call: the
+                        // callee could store an argument or
+                        // allocate-and-escape its own value.
+                        ok = false; return;
+                    }
+                    if (!kBuiltinMethods.count(callee->value)) {
+                        ok = false; return;  // user method: unknown
+                    }
+                    std::string root = callee->children.empty()
+                        ? "" : ac_root_name(callee->children[0]);
+                    if (!declared.count(root) &&
+                        !kReadOnlyMethods.count(callee->value))
+                        ok = false;  // mutating an outside container
+                    break;
+                }
+                default: break;
+            }
+            for (auto& c : n->children) scan(c);
+        };
+    scan(body);
+    return ok;
+}
+
+static void ac_walk(ASTNodePtr n, AutoCapsuleCtx& ctx) {
+    if (!n) return;
+    if (n->kind == NodeKind::PulseDecl ||
+        n->kind == NodeKind::AsyncPulseDecl) {
+        AutoCapsuleCtx inner = ctx;
+        inner.pulse = n->value;
+        inner.pulse_agg_names.clear();
+        std::function<void(const ASTNodePtr&)> collect =
+            [&](const ASTNodePtr& m) {
+                if (!m) return;
+                if ((m->kind == NodeKind::AtomDecl ||
+                     m->kind == NodeKind::ShadowDecl) &&
+                    !m->value.empty() && !m->children.empty() &&
+                    ac_contains_spawn(m->children[0]))
+                    inner.pulse_agg_names.insert(m->value);
+                for (auto& c : m->children) collect(c);
+            };
+        collect(n);
+        for (auto& c : n->children) ac_walk(c, inner);
+        ctx.placements.insert(ctx.placements.end(),
+                              inner.placements.begin(),
+                              inner.placements.end());
+        return;
+    }
+    if (n->kind == NodeKind::WhileStmt ||
+        n->kind == NodeKind::ForStmt) {
+        std::vector<std::string> bindings;
+        if (ac_loop_qualifies(n, ctx, bindings)) {
+            std::string names;
+            for (size_t i = 0; i < bindings.size(); i++)
+                names += (i ? ", " : "") + bindings[i];
+            ctx.placements.push_back(
+                "  auto-capsule: " +
+                (ctx.pulse.empty() ? std::string("<top-level>")
+                                   : ctx.pulse) +
+                " loop at line " + std::to_string(n->span.line) +
+                " (" + names + ") -> arena, bulk release per "
+                "iteration\n");
+            if (ctx.apply) {
+                auto inner = std::make_shared<ASTNode>(
+                    NodeKind::Block);
+                inner->span = n->children[1]->span;
+                inner->children = n->children[1]->children;
+                auto capsule = std::make_shared<ASTNode>(
+                    NodeKind::CapsuleBlock, "auto", n->span.line);
+                capsule->span = n->span;
+                capsule->children.push_back(inner);
+                n->children[1]->children = {capsule};
+            }
+            return;  // outer wrap covers inner loops
+        }
+    }
+    for (auto& c : n->children) ac_walk(c, ctx);
+}
+
+static std::string auto_capsule_report(Program& prog) {
+    AutoCapsuleCtx ctx;
+    ctx.apply = false;
+    for (auto& n : prog) ac_walk(n, ctx);
+    if (ctx.placements.empty()) return "";
+    std::string out = "  automatic capsule placement "
+                      "(bounded region inference):\n";
+    for (auto& p : ctx.placements) out += p;
+    return out;
+}
+static void apply_auto_capsule(Program& prog,
+                               const CompileConfig& cfg) {
+    if (!cfg.auto_capsule) return;
+    AutoCapsuleCtx ctx;
+    ctx.apply = true;
+    for (auto& n : prog) ac_walk(n, ctx);
+    if (cfg.verbose)
+        for (auto& p : ctx.placements) std::cout << "[capsule]" << p;
+}
+
 // Apply --pgo-generate / --pgo-use to the merged program.
 // Returns false (with res.errors filled) on a bad profile or a
 // missing entry point; a no-op returning true when neither flag
@@ -1096,13 +1454,11 @@ static bool apply_pgo(Program& prog, const CompileConfig& cfg,
 
     if (ctx.generate) {
         ASTNodePtr main_body;
-        bool have_hit = false, have_init = false;
+        std::set<std::string> have_extern;
         for (auto& n : prog) {
             if (!n) continue;
-            if (n->kind == NodeKind::ExternDecl &&
-                n->value == "xprt_pgo_hit") have_hit = true;
-            if (n->kind == NodeKind::ExternDecl &&
-                n->value == "xprt_pgo_init") have_init = true;
+            if (n->kind == NodeKind::ExternDecl)
+                have_extern.insert(n->value);
             if (n->kind == NodeKind::PulseDecl && n->value == "main")
                 main_body = pgo_pulse_body(n);
         }
@@ -1112,15 +1468,29 @@ static bool apply_pgo(Program& prog, const CompileConfig& cfg,
                 "to arm the profile counters");
             return false;
         }
-        main_body->children.insert(
-            main_body->children.begin(),
-            pgo_make_call("xprt_pgo_init",
-                std::make_shared<ASTNode>(NodeKind::StringLit,
-                                         cfg.pgo_generate)));
-        if (!have_init)
-            prog.insert(prog.begin(), pgo_make_extern("xprt_pgo_init"));
-        if (!have_hit)
-            prog.insert(prog.begin(), pgo_make_extern("xprt_pgo_hit"));
+        // Arm, then register every site id -> key once; hits
+        // after that are bare counter increments.
+        std::vector<ASTNodePtr> prologue;
+        prologue.push_back(pgo_make_call("xprt_pgo_init",
+            {std::make_shared<ASTNode>(NodeKind::StringLit,
+                                      cfg.pgo_generate)}));
+        for (size_t id = 0; id < ctx.site_keys.size(); id++)
+            prologue.push_back(pgo_make_call("xprt_pgo_register",
+                {std::make_shared<ASTNode>(NodeKind::IntLit,
+                                          std::to_string(id)),
+                 std::make_shared<ASTNode>(NodeKind::StringLit,
+                                          ctx.site_keys[id])}));
+        main_body->children.insert(main_body->children.begin(),
+                                   prologue.begin(), prologue.end());
+        if (!have_extern.count("xprt_pgo_init"))
+            prog.insert(prog.begin(), pgo_make_extern(
+                "xprt_pgo_init", {{"s", "str"}}));
+        if (!have_extern.count("xprt_pgo_register"))
+            prog.insert(prog.begin(), pgo_make_extern(
+                "xprt_pgo_register", {{"id", "int"}, {"s", "str"}}));
+        if (!have_extern.count("xprt_pgo_hit_id"))
+            prog.insert(prog.begin(), pgo_make_extern(
+                "xprt_pgo_hit_id", {{"id", "int"}}));
         if (cfg.verbose)
             std::cout << "[pgo] training build: profile -> "
                       << cfg.pgo_generate << "\n";
@@ -1497,11 +1867,13 @@ CompileResult compile(const CompileConfig& cfg) {
         }
         if (!analysis.ok) return res;
         if (cfg.allocation_report) {
-            std::cout << analysis.allocation_report;
+            std::cout << analysis.allocation_report << auto_capsule_report(ast);
             res.success = true;
             return res;
         }
     }
+
+    apply_auto_capsule(ast, cfg);
 
     // ── Monomorphization ─────────────────────────────────────────
     // Runs after semantic analysis (which validated every generic
@@ -2252,11 +2624,13 @@ CompileResult compile_xp(const CompileConfig& cfg) {
         }
         if (!analysis.ok) return res;
         if (cfg.allocation_report) {
-            std::cout << analysis.allocation_report;
+            std::cout << analysis.allocation_report << auto_capsule_report(ast);
             res.success = true;
             return res;
         }
     }
+
+    apply_auto_capsule(ast, cfg);
 
     // ── Monomorphization ─────────────────────────────────────────
     // See compile()'s identical block for the full rationale.
@@ -2585,11 +2959,13 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
         }
         if (!analysis.ok) return res;
         if (base_cfg.allocation_report) {
-            std::cout << analysis.allocation_report;
+            std::cout << analysis.allocation_report << auto_capsule_report(merged);
             res.success = true;
             return res;
         }
     }
+
+    apply_auto_capsule(merged, base_cfg);
 
     // ── Monomorphization ─────────────────────────────────────────
     // See compile()'s identical block for the full rationale.

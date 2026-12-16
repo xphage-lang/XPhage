@@ -1,0 +1,8 @@
+// An element read is a value copy, so a ref to it borrows a
+// temporary even when the container is a ref parameter.
+pulse get(box: ref Vec<Vec<int>>) -> ref Vec<int> { return box[0] }
+pulse main() {
+    shadow box: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    shadow r = get(box)
+    beam r.len()
+}

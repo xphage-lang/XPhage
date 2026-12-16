@@ -2,8 +2,9 @@
 """XPhage Core — executable formal semantics (Lysogen Phase 7).
 
 This is the executable companion to docs/formal-core.md: a small
-core language (int / bool / Vec<int> / unit, pulses with
-own/ref/mut_ref parameters, capsule blocks, probe) with
+core language (int / bool / str / Vec<int> / forge record with
+scalar fields / unit, pulses with own/ref/mut_ref parameters
+and ref/mut_ref returns, capsule blocks, probe) with
 
   * a flow-sensitive type + ownership checker mirroring the real
     compiler's XP3001/XP3002/XP3009 rules for this subset,
@@ -37,8 +38,12 @@ import sys
 import tempfile
 
 # ------------------------------------------------------------------
-# Core syntax (tuples). Types: 'int' 'bool' 'vec' 'unit'.
-#   ('int', n) ('bool', b) ('unit',) ('var', x)
+# Core syntax (tuples). Types: 'int' 'bool' 'str' 'vec' 'rec'
+# 'unit'. 'rec' is one forge shape: {a: int, b: bool}.
+#   ('int', n) ('bool', b) ('str', s) ('unit',) ('var', x)
+#   ('slen', x)                        -- str length
+#   ('mkrec', a_expr, b_expr) ('field', x, 'a'|'b')
+#   ('setfield', x, 'a'|'b', e)        -- : unit
 #   ('bin', op, a, b)  op in + - * / % == != < <= > >= && ||
 #   ('un', op, a)      op in - !
 #   ('if', c, t, e)
@@ -52,7 +57,9 @@ import tempfile
 #   ('probe', subj, [(pattern, body)])  pattern: int or '_'
 #   ('while', cond, body)               -- : unit
 # A program is (pulses, main) where pulses maps name ->
-# ([(param, ty, mode)], ret_ty, body) and main : int.
+# ([(param, ty, mode)], ret_ty, body[, ret_mode]) and
+# main : int. ret_mode defaults to 'plain'; 'ref'/'mut_ref'
+# returns are checked by the XP3005 origin rule below.
 # ------------------------------------------------------------------
 
 class TypeError_(Exception):
@@ -67,6 +74,14 @@ class Panic(Exception):
     pass
 
 SCALAR = ('int', 'bool', 'unit')
+# Aggregate-ish types: capsule origin tracking and own-move
+# apply exactly as for vec.
+AGG = ('vec', 'str', 'rec')
+
+def pulse_parts(pulse):
+    params, ret, body = pulse[0], pulse[1], pulse[2]
+    ret_mode = pulse[3] if len(pulse) > 3 else 'plain'
+    return params, ret, body, ret_mode
 
 # ------------------------------------------------------------------
 # Type + ownership checker.
@@ -88,15 +103,65 @@ class Checker:
 
     def check_program(self, prog):
         pulses, main = prog
-        for name, (params, ret, body) in pulses.items():
-            env = {p: [ty, 'live', 0, 0] for p, ty, _ in params}
+        for name, pulse in pulses.items():
+            params, ret, body, ret_mode = pulse_parts(pulse)
+            env = {p: [ty,
+                       'borrowed_ro' if m == 'ref' else
+                       'borrowed_rw' if m == 'mut_ref' else 'live',
+                       0, 0]
+                   for p, ty, m in params}
             ty, _ = self.check(body, env, 0)
             if ty != ret:
                 raise TypeError_(
                     f"pulse {name}: body has type {ty}, declared {ret}")
+            if ret_mode in ('ref', 'mut_ref'):
+                modes = {p: m for p, _, m in params}
+                if not self.return_origin_ok(body, modes):
+                    raise TypeError_(
+                        f"XP3005: pulse {name} returns a "
+                        f"{ret_mode} to a local, a plain/own "
+                        f"parameter, or a capsule value")
         ty, _ = self.check(main, {}, 0)
         if ty != 'int':
             raise TypeError_(f"main has type {ty}, expected int")
+
+    def return_origin_ok(self, e, modes):
+        """XP3005 origin rule (bounded): a ref/mut_ref return
+        may only alias storage the caller lent the pulse — a
+        ref/mut_ref parameter, possibly forwarded through a
+        call that itself returns a borrow of one. Locals,
+        plain/own parameters (copies owned by this frame),
+        capsule values and fresh aggregates dangle."""
+        kind = e[0]
+        if kind == 'var':
+            return modes.get(e[1]) in ('ref', 'mut_ref')
+        if kind == 'let':
+            inner = dict(modes)
+            inner[e[1]] = 'local'
+            return self.return_origin_ok(e[4], inner)
+        if kind == 'seq':
+            return self.return_origin_ok(e[2], modes)
+        if kind == 'if':
+            return (self.return_origin_ok(e[2], modes) and
+                    self.return_origin_ok(e[3], modes))
+        if kind == 'probe':
+            return all(self.return_origin_ok(b, modes)
+                       for _, b in e[2])
+        if kind == 'call':
+            if e[1] not in self.pulses:
+                return False
+            _, _, _, callee_mode = pulse_parts(self.pulses[e[1]])
+            if callee_mode not in ('ref', 'mut_ref'):
+                return False
+            # The returned borrow aliases one of the callee's
+            # borrow arguments; every such argument must itself
+            # have a caller-lent origin.
+            borrows = [arg for mode, arg in e[2]
+                       if mode in ('ref', 'mut_ref')]
+            return bool(borrows) and all(
+                self.return_origin_ok(arg, modes)
+                for arg in borrows)
+        return False
 
     def lookup(self, env, x):
         if x not in env:
@@ -115,6 +180,42 @@ class Checker:
             return 'bool', env
         if kind == 'unit':
             return 'unit', env
+        if kind == 'str':
+            return 'str', env
+        if kind == 'slen':
+            binding = self.lookup(env, e[1])
+            if binding[0] != 'str':
+                raise TypeError_(f"slen on non-str {e[1]}")
+            return 'int', env
+        if kind == 'mkrec':
+            at, env = self.check(e[1], env, depth)
+            bt, env = self.check(e[2], env, depth)
+            if at != 'int' or bt != 'bool':
+                raise TypeError_(
+                    f"mkrec fields must be int/bool, got {at}/{bt}")
+            return 'rec', env
+        if kind == 'field':
+            binding = self.lookup(env, e[1])
+            if binding[0] != 'rec':
+                raise TypeError_(f"field of non-rec {e[1]}")
+            if e[2] not in ('a', 'b'):
+                raise TypeError_(f"unknown rec field {e[2]}")
+            return ('int' if e[2] == 'a' else 'bool'), env
+        if kind == 'setfield':
+            binding = self.lookup(env, e[1])
+            if binding[0] != 'rec':
+                raise TypeError_(f"setfield on non-rec {e[1]}")
+            if binding[1] == 'borrowed_ro':
+                raise TypeError_(
+                    f"XP3003: setfield through ref borrow {e[1]}")
+            if e[2] not in ('a', 'b'):
+                raise TypeError_(f"unknown rec field {e[2]}")
+            want = 'int' if e[2] == 'a' else 'bool'
+            rt, env = self.check(e[3], env, depth)
+            if rt != want:
+                raise TypeError_(
+                    f"setfield {e[1]}.{e[2]}: {want} := {rt}")
+            return 'unit', env
         if kind == 'var':
             return self.lookup(env, e[1])[0], env
         if kind == 'un':
@@ -127,6 +228,10 @@ class Checker:
             op = e[1]
             lt, env = self.check(e[2], env, depth)
             rt, env = self.check(e[3], env, depth)
+            if op == '+' and (lt == 'str' or rt == 'str'):
+                if lt != 'str' or rt != 'str':
+                    raise TypeError_("+ needs two str operands")
+                return 'str', env
             if op in ('+', '-', '*', '/', '%'):
                 if lt != 'int' or rt != 'int':
                     raise TypeError_(f"{op} needs int operands")
@@ -136,7 +241,7 @@ class Checker:
                     raise TypeError_(f"{op} needs int operands")
                 return 'bool', env
             if op in ('==', '!='):
-                if lt != rt or lt == 'vec':
+                if lt != rt or lt in ('vec', 'rec'):
                     raise TypeError_(f"{op} needs equal scalar operands")
                 return 'bool', env
             if op in ('&&', '||'):
@@ -165,7 +270,7 @@ class Checker:
             if it != ty:
                 raise TypeError_(
                     f"let {x}: declared {ty}, initializer {it}")
-            origin = depth if ty == 'vec' else 0
+            origin = depth if ty in AGG else 0
             # A vec initializer that is a plain variable copies
             # (value semantics); its origin is the copy's region.
             inner = copy_env(env)
@@ -191,7 +296,7 @@ class Checker:
             if rt != binding[0]:
                 raise TypeError_(
                     f"assign {x}: {binding[0]} := {rt}")
-            if binding[0] == 'vec' and depth > binding[3]:
+            if binding[0] in AGG and depth > binding[3]:
                 # Storing a capsule-allocated vec into an outer
                 # binding is escape (XP3009) when the value was
                 # created inside this capsule. A plain variable
@@ -207,7 +312,7 @@ class Checker:
                     raise TypeError_(
                         f"XP3009: capsule value escapes into {x}")
             env[x][1] = 'live'
-            env[x][2] = depth if binding[0] == 'vec' else 0
+            env[x][2] = depth if binding[0] in AGG else 0
             return 'unit', env
         if kind == 'vec':
             for elem in e[1]:
@@ -243,7 +348,7 @@ class Checker:
             _, name, args = e
             if name not in self.pulses:
                 raise TypeError_(f"call to unknown pulse {name}")
-            params, ret, _ = self.pulses[name]
+            params, ret, _, _rm = pulse_parts(self.pulses[name])
             if len(args) != len(params):
                 raise TypeError_(f"{name}: arity mismatch")
             borrowed = {}
@@ -270,7 +375,7 @@ class Checker:
                     if at != pty:
                         raise TypeError_(
                             f"{name}.{pname}: {at} != {pty}")
-                    if arg[0] == 'var' and pty == 'vec':
+                    if arg[0] == 'var' and pty in AGG:
                         env[arg[1]][1] = 'moved'
                 else:  # plain: copy semantics
                     at, env = self.check(arg, env, depth)
@@ -280,10 +385,10 @@ class Checker:
             return ret, env
         if kind == 'capsule':
             bt, inner_after = self.check(e[1], copy_env(env), depth + 1)
-            if bt == 'vec':
+            if bt in AGG:
                 raise TypeError_(
-                    "XP3009: capsule result is a vec allocated "
-                    "inside the capsule")
+                    "XP3009: capsule result is an aggregate "
+                    "allocated inside the capsule")
             for name in env:
                 if inner_after[name][1] == 'moved':
                     env[name][1] = 'moved'
@@ -333,6 +438,13 @@ class Checker:
 # cell is the identity that borrows alias and moves transfer.
 # ------------------------------------------------------------------
 
+def copy_value(value, ty):
+    if ty == 'vec':
+        return list(value)
+    if ty == 'rec':
+        return dict(value)
+    return value
+
 class Machine:
     def __init__(self, prog):
         self.pulses, main = prog
@@ -371,8 +483,12 @@ class Machine:
                 continue
             ok = (ty == 'int' and type(value) is int or
                   ty == 'bool' and type(value) is bool or
+                  ty == 'str' and type(value) is str or
                   ty == 'vec' and type(value) is list and
                   all(type(v) is int for v in value) or
+                  ty == 'rec' and type(value) is dict and
+                  type(value.get('a')) is int and
+                  type(value.get('b')) is bool or
                   ty == 'unit' and value is None)
             if not ok:
                 raise Stuck(
@@ -425,7 +541,7 @@ class Machine:
             self.control = then_e if value else else_e
         elif tag == 'let':
             _, env, x, ty, body = frame
-            loc = self.alloc(list(value) if ty == 'vec' else value, ty)
+            loc = self.alloc(copy_value(value, ty), ty)
             self.env = dict(env)
             self.env[x] = loc
             self.control = body
@@ -443,7 +559,7 @@ class Machine:
             # with the capsule. Escape of the capsule-allocated
             # value itself is the checker's XP3009 job; the copy
             # that lands here is a fresh value in an outer cell.
-            self.store[loc][0] = list(value) if ty == 'vec' else value
+            self.store[loc][0] = copy_value(value, ty)
             self.env = env
             self.deliver(None)
         elif tag == 'vec_elems':
@@ -456,6 +572,21 @@ class Machine:
             else:
                 self.env = env
                 self.deliver(acc)
+        elif tag == 'mkrec_a':
+            _, env, b_expr = frame
+            self.env = env
+            self.kont.append(('mkrec_b', env, value))
+            self.control = b_expr
+        elif tag == 'mkrec_b':
+            _, env, a_value = frame
+            self.env = env
+            self.deliver({'a': a_value, 'b': value})
+        elif tag == 'setfield':
+            _, env, x, field = frame
+            loc, rec, _ = self.read_var(env, x)
+            rec[field] = value
+            self.env = env
+            self.deliver(None)
         elif tag == 'push':
             _, env, x = frame
             loc, vec, _ = self.read_var(env, x)
@@ -544,7 +675,7 @@ class Machine:
             self.env = caller_env
             self.control = arg
             return
-        params, ret, body = self.pulses[name]
+        params, ret, body, _rm = pulse_parts(self.pulses[name])
         env = {}
         for (pname, pty, pmode), got in zip(params, collected):
             if pmode in ('ref', 'mut_ref'):
@@ -552,7 +683,7 @@ class Machine:
             else:
                 value = got
                 env[pname] = self.alloc(
-                    list(value) if pty == 'vec' else value, pty)
+                    copy_value(value, pty), pty)
         self.env = env
         self.control = body
 
@@ -564,13 +695,27 @@ class Machine:
         env = self.env
         if kind == 'int':
             self.deliver(e[1])
+        elif kind == 'str':
+            self.deliver(e[1])
+        elif kind == 'slen':
+            loc, value, _ = self.read_var(env, e[1])
+            self.deliver(len(value))
+        elif kind == 'mkrec':
+            self.kont.append(('mkrec_a', env, e[2]))
+            self.control = e[1]
+        elif kind == 'field':
+            loc, rec, _ = self.read_var(env, e[1])
+            self.deliver(rec[e[2]])
+        elif kind == 'setfield':
+            self.kont.append(('setfield', env, e[1], e[2]))
+            self.control = e[3]
         elif kind == 'bool':
             self.deliver(e[1])
         elif kind == 'unit':
             self.deliver(None)
         elif kind == 'var':
             loc, value, ty = self.read_var(env, e[1])
-            self.deliver(list(value) if ty == 'vec' else value)
+            self.deliver(copy_value(value, ty))
         elif kind == 'bin':
             if e[1] in ('&&', '||'):
                 # Short-circuit, as in the surface language.
@@ -612,7 +757,7 @@ class Machine:
             loc, vec, _ = self.read_var(env, e[1])
             self.deliver(len(vec))
         elif kind == 'call':
-            params, ret, body = self.pulses[e[1]]
+            params, ret, body, _rm = pulse_parts(self.pulses[e[1]])
             pending = [(mode, arg, param)
                        for (mode, arg), param in zip(e[2], params)]
             # Own-pass of a vec variable moves it: mark the
@@ -621,7 +766,7 @@ class Machine:
             # is poisoned here so any later read is stuck —
             # the checker must have rejected such programs.
             for mode, arg, param in pending:
-                if mode == 'own' and param[1] == 'vec' \
+                if mode == 'own' and param[1] in AGG \
                         and arg[0] == 'var':
                     loc = env[arg[1]]
                     self.kont.append(('move_poison', env, loc))
@@ -705,11 +850,17 @@ class Gen:
         rng = self.rng
         ints = [x for x, t in env.items() if t == 'int']
         vecs = [x for x, t in env.items() if t == 'vec']
+        strs = [x for x, t in env.items() if t == 'str']
+        recs = [x for x, t in env.items() if t == 'rec']
         choices = ['lit']
         if ints:
             choices += ['var', 'var']
         if vecs:
             choices += ['len', 'get']
+        if strs:
+            choices += ['slen']
+        if recs:
+            choices += ['field']
         if depth > 0:
             choices += ['bin', 'bin', 'if', 'probe']
             if allow_call and self.pulse_names:
@@ -721,6 +872,10 @@ class Gen:
             return ('var', rng.choice(ints))
         if c == 'len':
             return ('len', rng.choice(vecs))
+        if c == 'slen':
+            return ('slen', rng.choice(strs))
+        if c == 'field':
+            return ('field', rng.choice(recs), 'a')
         if c == 'get':
             v = rng.choice(vecs)
             # Index guarded by len so the program cannot panic:
@@ -771,7 +926,7 @@ class Gen:
             return ('probe', subj, arms)
         if c == 'call':
             name = rng.choice(self.pulse_names)
-            params, ret, _ = self.pulses[name]
+            params, ret, _, _rm = pulse_parts(self.pulses[name])
             args = []
             for pname, pty, pmode in params:
                 if pty == 'vec':
@@ -824,6 +979,22 @@ class Gen:
                      for _ in range(rng.randint(0, 4))]
             stmts.append(('let', v, 'vec', ('vec', elems), None))
             env[v] = 'vec'
+        if rng.random() < 0.7:
+            x = self.fresh('s')
+            word = rng.choice(['aeon', 'xphage', 'lysogen', 'core'])
+            stmts.append(('let', x, 'str',
+                          ('bin', '+', ('str', word),
+                           ('str', rng.choice(['!', '-x', '42']))),
+                          None))
+            env[x] = 'str'
+        if rng.random() < 0.7:
+            x = self.fresh('r')
+            stmts.append(('let', x, 'rec',
+                          ('mkrec', self.int_expr(env, 1),
+                           ('bool', rng.random() < 0.5)), None))
+            env[x] = 'rec'
+            stmts.append(('setfield', x, 'a',
+                          self.int_expr(env, 1)))
         # Random statement sequence.
         for _ in range(rng.randint(3, 8)):
             c = rng.choice(['push', 'assign', 'while', 'capsule',
@@ -908,7 +1079,8 @@ def fresh_tmp(prefix='_t'):
     return f"{prefix}{_tmp_counter[0]}"
 
 def xp_type(ty, mode='plain'):
-    base = {'int': 'int', 'bool': 'bool', 'vec': 'Vec<int>'}[ty]
+    base = {'int': 'int', 'bool': 'bool', 'vec': 'Vec<int>',
+            'str': 'str', 'rec': 'CoreRec'}[ty]
     if mode in ('own', 'ref', 'mut_ref'):
         return f"{mode} {base}"
     return base
@@ -933,6 +1105,12 @@ def xp_expr(e, indent=1):
         # with a probe-free ternary substitute — XPhage has no
         # ternary, so this path must not be reached.
         raise AssertionError("if in expression position")
+    if kind == 'str':
+        return '"' + e[1] + '"'
+    if kind == 'slen':
+        return f"{e[1]}.len()"
+    if kind == 'field':
+        return f"{e[1]}.{e[2]}"
     if kind == 'len':
         return f"{e[1]}.len()"
     if kind == 'get':
@@ -999,7 +1177,14 @@ def xp_int_expr(e, target, indent):
                 lines.append(f"{pad}shadow {tmp}: Vec<int> = "
                              f"spawn Vec<int> {{ }}")
                 for elem in arg[1]:
-                    lines.append(f"{pad}{tmp}.push({xp_expr(elem, indent)})")
+                    if contains_if_probe(elem):
+                        etmp = fresh_tmp('_t')
+                        lines.append(f"{pad}shadow {etmp} = 0")
+                        lines += xp_int_expr(elem, etmp, indent)
+                        lines.append(f"{pad}{tmp}.push({etmp})")
+                    else:
+                        lines.append(
+                            f"{pad}{tmp}.push({xp_expr(elem, indent)})")
                 args.append(tmp)
             elif contains_if_probe(arg):
                 tmp = fresh_tmp('_t')
@@ -1072,6 +1257,14 @@ def xp_stmt(e, indent):
             lines.append(f"{pad}{e[1]}.push({tmp})")
             return lines
         return [f"{pad}{e[1]}.push({xp_expr(e[2], indent)})"]
+    if kind == 'setfield':
+        if contains_if_probe(e[3]):
+            tmp = fresh_tmp('_t')
+            lines = [f"{pad}shadow {tmp} = 0"]
+            lines += xp_int_expr(e[3], tmp, indent)
+            lines.append(f"{pad}{e[1]}.{e[2]} = {tmp}")
+            return lines
+        return [f"{pad}{e[1]}.{e[2]} = {xp_expr(e[3], indent)}"]
     if kind == 'assign':
         return xp_int_expr(e[2], e[1], indent)
     if kind == 'while':
@@ -1122,6 +1315,25 @@ def xp_let_chain(e, indent, result_target):
                 lines.append(f"{pad}{x} = {init[1]}")
             else:
                 raise AssertionError(f"vec init {init[0]}")
+        elif ty == 'str':
+            lines.append(f"{pad}shadow {x} = {xp_expr(init, indent)}")
+        elif ty == 'rec':
+            if init[0] == 'mkrec':
+                if contains_if_probe(init[1]):
+                    tmp = fresh_tmp('_t')
+                    lines.append(f"{pad}shadow {tmp} = 0")
+                    lines += xp_int_expr(init[1], tmp, indent)
+                    a_expr = tmp
+                else:
+                    a_expr = xp_expr(init[1], indent)
+                lines.append(
+                    f"{pad}shadow {x}: CoreRec = spawn CoreRec "
+                    f"{{ a: {a_expr}, "
+                    f"b: {xp_expr(init[2], indent)} }}")
+            elif init[0] == 'var':
+                lines.append(f"{pad}shadow {x}: CoreRec = {init[1]}")
+            else:
+                raise AssertionError(f"rec init {init[0]}")
         else:
             lines.append(f"{pad}shadow {x} = 0")
             lines += xp_int_expr(init, x, indent)
@@ -1137,7 +1349,13 @@ def xp_let_chain(e, indent, result_target):
 def to_xp(prog):
     pulses, main = prog
     lines = []
-    for name, (params, ret, body) in pulses.items():
+    if 'rec' in repr(prog) or 'mkrec' in repr(prog):
+        lines.append("forge CoreRec {")
+        lines.append("    a: int")
+        lines.append("    b: bool")
+        lines.append("}")
+    for name, pulse in pulses.items():
+        params, ret, body, _rm = pulse_parts(pulse)
         sig = ', '.join(f"{p}: {xp_type(ty, mode)}"
                         for p, ty, mode in params)
         lines.append(f"pulse {name}({sig}) -> int {{")
@@ -1201,6 +1419,211 @@ def run_negative():
     return failures
 
 # ------------------------------------------------------------------
+# Negative fuzz: ill-typed by construction. Each template is
+# instantiated with randomized names/values; the checker must
+# reject every instance. This is the compile-fail half of the
+# soundness evidence: progress/preservation on generated
+# well-typed programs means little if the checker also accepts
+# the ill-typed neighbours.
+# ------------------------------------------------------------------
+
+def negative_templates(rng):
+    x = f"x{rng.randint(0, 999)}"
+    v = f"v{rng.randint(0, 999)}"
+    n = rng.randint(0, 50)
+    consume = {'consume': ([('p', 'vec', 'own')], 'int',
+                           ('len', 'p'))}
+    both_mut = {'both': ([('a', 'vec', 'mut_ref'),
+                          ('b', 'vec', 'mut_ref')], 'int',
+                         ('len', 'a'))}
+    ref_assign = {'f': ([('p', 'vec', 'ref')], 'int',
+                        ('seq', ('assign', 'p', ('vec', [])),
+                         ('len', 'p')))}
+    ref_push = {'f': ([('p', 'vec', 'ref')], 'int',
+                      ('seq', ('push', 'p', ('int', n)),
+                       ('len', 'p')))}
+    ret_local = {'f': ([], 'vec',
+                       ('let', v, 'vec', ('vec', [('int', n)]),
+                        ('var', v)), 'ref')}
+    ret_plain = {'f': ([('p', 'vec', 'plain')], 'vec',
+                       ('var', 'p'), 'ref')}
+    ret_own = {'f': ([('p', 'vec', 'own')], 'vec',
+                     ('var', 'p'), 'mut_ref')}
+    ret_capsule = {'f': ([('p', 'vec', 'ref')], 'vec',
+                         ('capsule', ('var', 'p')), 'ref')}
+    ret_fresh = {'f': ([], 'vec', ('vec', [('int', n)]), 'ref')}
+    return [
+        ("int + bool", ({}, ('bin', '+', ('int', n),
+                             ('bool', True)))),
+        ("str + int", ({}, ('bin', '+', ('str', 'a'),
+                            ('int', n)))),
+        ("if cond int", ({}, ('if', ('int', n), ('int', 1),
+                              ('int', 2)))),
+        ("let type mismatch",
+         ({}, ('let', x, 'int', ('bool', True), ('var', x)))),
+        ("push on int",
+         ({}, ('let', x, 'int', ('int', n),
+               ('seq', ('push', x, ('int', 1)), ('var', x))))),
+        ("get on str",
+         ({}, ('let', x, 'str', ('str', 'abc'),
+               ('get', x, ('int', 0))))),
+        ("len on int",
+         ({}, ('let', x, 'int', ('int', n), ('len', x)))),
+        ("slen on vec",
+         ({}, ('let', v, 'vec', ('vec', []), ('slen', v)))),
+        ("field of int",
+         ({}, ('let', x, 'int', ('int', n), ('field', x, 'a')))),
+        ("setfield wrong type",
+         ({}, ('let', x, 'rec',
+               ('mkrec', ('int', n), ('bool', True)),
+               ('seq', ('setfield', x, 'a', ('bool', False)),
+                ('field', x, 'a'))))),
+        ("mkrec field types",
+         ({}, ('let', x, 'rec',
+               ('mkrec', ('bool', True), ('int', n)),
+               ('field', x, 'a')))),
+        ("use after own-move",
+         (consume, ('let', v, 'vec', ('vec', [('int', n)]),
+                    ('bin', '+',
+                     ('call', 'consume', [('own', ('var', v))]),
+                     ('len', v))))),
+        ("double mut_ref borrow",
+         (both_mut, ('let', v, 'vec', ('vec', []),
+                     ('call', 'both',
+                      [('mut_ref', ('var', v)),
+                       ('mut_ref', ('var', v))])))),
+        ("assign through ref", (ref_assign, ('int', n))),
+        ("push through ref", (ref_push, ('int', n))),
+        ("XP3005 return ref to local", (ret_local, ('int', n))),
+        ("XP3005 return ref to plain param",
+         (ret_plain, ('int', n))),
+        ("XP3005 return mut_ref to own param",
+         (ret_own, ('int', n))),
+        ("XP3005 return ref from capsule",
+         (ret_capsule, ('int', n))),
+        ("XP3005 return ref to fresh vec",
+         (ret_fresh, ('int', n))),
+        ("capsule str result escapes",
+         ({}, ('let', x, 'int',
+               ('capsule', ('bin', '+', ('str', 'a'),
+                            ('str', 'b'))),
+               ('var', x)))),
+        ("capsule rec stored outside",
+         ({}, ('let', x, 'rec',
+               ('mkrec', ('int', 0), ('bool', False)),
+               ('seq', ('capsule',
+                        ('assign', x,
+                         ('mkrec', ('int', n), ('bool', True)))),
+                ('field', x, 'a'))))),
+        ("probe without wildcard",
+         ({}, ('probe', ('int', n), [(1, ('int', 2))]))),
+        ("probe duplicate arm",
+         ({}, ('probe', ('int', n),
+               [(1, ('int', 2)), (1, ('int', 3)),
+                ('_', ('int', 4))]))),
+        ("while cond int",
+         ({}, ('seq', ('while', ('int', n), ('unit',)),
+               ('int', 0)))),
+        ("move inside loop",
+         (consume, ('let', v, 'vec', ('vec', [('int', n)]),
+                    ('seq', ('while', ('bool', False),
+                             ('seq',
+                              ('assign', x,
+                               ('call', 'consume',
+                                [('own', ('var', v))])),
+                              ('unit',))),
+                     ('int', 0))))),
+        ("call arity",
+         (consume, ('call', 'consume', []))),
+        ("call mode mismatch",
+         (consume, ('let', v, 'vec', ('vec', []),
+                    ('call', 'consume',
+                     [('ref', ('var', v))])))),
+        ("unbound variable", ({}, ('var', f"nope{n}"))),
+        ("vec element bool",
+         ({}, ('let', v, 'vec', ('vec', [('bool', True)]),
+               ('len', v)))),
+        ("assign type mismatch",
+         ({}, ('let', x, 'str', ('str', 'a'),
+               ('seq', ('assign', x, ('int', n)),
+                ('slen', x))))),
+    ]
+
+def run_negative_fuzz(rounds=6, seed=20261216):
+    failures = []
+    total = 0
+    for r in range(rounds):
+        rng = random.Random(seed + 7919 * r)
+        for label, prog in negative_templates(rng):
+            total += 1
+            try:
+                Checker(prog[0]).check_program(prog)
+                failures.append(
+                    f"negative fuzz '{label}' round {r}: "
+                    f"checker accepted it")
+            except TypeError_:
+                pass
+    return failures, total
+
+# ------------------------------------------------------------------
+# Mutation fuzz: take a generated well-typed program, replace
+# random subexpressions with wrong-typed forms. If the checker
+# still accepts the mutant, the machine must not get stuck
+# (defined panics and divergence are not progress violations).
+# ------------------------------------------------------------------
+
+_MUTANTS = [('bool', True), ('str', 'mut'), ('vec', []),
+            ('unit',), ('int', 3), ('var', 'nonexistent'),
+            ('len', 'nonexistent'), ('slen', 'nonexistent'),
+            ('mkrec', ('int', 1), ('bool', True)),
+            ('bin', '+', ('bool', True), ('int', 1))]
+
+def mutate(e, rng, prob=0.08):
+    if not isinstance(e, tuple) or not e:
+        return e
+    if rng.random() < prob:
+        return rng.choice(_MUTANTS)
+    out = []
+    for part in e:
+        if isinstance(part, tuple):
+            out.append(mutate(part, rng, prob))
+        elif isinstance(part, list):
+            out.append([mutate(p, rng, prob)
+                        if isinstance(p, tuple) else p
+                        for p in part])
+        else:
+            out.append(part)
+    return tuple(out)
+
+def run_mutation_fuzz(count, seed=20261216):
+    failures = []
+    accepted = 0
+    for i in range(count):
+        rng = random.Random(seed + 104729 + i)
+        prog = Gen(rng).program()
+        pulses, main = prog
+        mutant = (pulses, mutate(main, rng))
+        try:
+            Checker(mutant[0]).check_program(mutant)
+        except (TypeError_, TypeError, ValueError, IndexError, KeyError):
+            # Rejected, including structurally malformed mutants
+            # the checker cannot even walk.
+            continue
+        accepted += 1
+        machine = Machine(mutant)
+        try:
+            machine.run(max_steps=20000)
+        except Panic:
+            pass
+        except Stuck as exc:
+            if 'step limit' in str(exc):
+                continue  # divergence, not a progress violation
+            failures.append(
+                f"mutation {i}: checker accepted but machine "
+                f"stuck: {exc}\n{mutant!r}")
+    return failures, accepted
+
+# ------------------------------------------------------------------
 # Differential test against the real compiler.
 # ------------------------------------------------------------------
 
@@ -1243,6 +1666,10 @@ def main():
     xphage = os.path.abspath(args.xphage)
     backends = [b for b in args.backends.split(',') if b]
     failures = run_negative()
+    neg_failures, neg_total = run_negative_fuzz()
+    failures += neg_failures
+    mut_failures, mut_accepted = run_mutation_fuzz(200)
+    failures += mut_failures
     total_steps = 0
     with tempfile.TemporaryDirectory() as tmpdir:
         for i in range(args.programs):
@@ -1282,7 +1709,10 @@ def main():
           f"held at every step"
           + ("" if args.no_differential else
              f", differential agreement on {','.join(backends)}")
-          + f"; {len(NEGATIVE)} negative checker cases rejected")
+          + f"; {len(NEGATIVE)} negative checker cases + "
+            f"{neg_total} negative-fuzz cases rejected, "
+            f"200 mutation-fuzz programs "
+            f"({mut_accepted} checker-accepted, none stuck)")
     return 0
 
 if __name__ == '__main__':

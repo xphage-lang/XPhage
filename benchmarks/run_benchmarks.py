@@ -247,6 +247,87 @@ def main():
          "one process (server on its own task). This measures the "
          "keep-alive framing path, not network throughput.")
 
+    # Lysogen deepening (v0.3.2): automatic capsule placement,
+    # generational-handle churn, layout, and PGO training cost.
+    # XPhage only — no C/Rust twin exists for these programs, so
+    # no cross-language claim is made. Every variant must print
+    # the identical checksum.
+    emit()
+    emit("## Lysogen deepening (XPhage only)")
+    emit()
+    xphage = os.environ.get("XPHAGE",
+                            os.path.join(ROOT, "build/std/xphage"))
+    xphage_llvm = os.environ.get(
+        "XPHAGE_LLVM", os.path.join(ROOT, "build/llvm/xphage"))
+    backends = []
+    if os.path.exists(xphage):
+        backends += [("transpiler", xphage), ("xil", xphage),
+                     ("lysogen", xphage)]
+    if os.path.exists(xphage_llvm):
+        backends.append(("llvm", xphage_llvm))
+
+    def bench_variant(label, binary, backend, src, extra=()):
+        dst = os.path.join(work, label.replace(" ", "_")
+                           .replace("/", "_"))
+        cmd = [binary, "build", f"--backend={backend}"] + \
+            list(extra) + ["-o", dst, src]
+        ok, log = build(cmd, work, env)
+        if not ok:
+            emit(f"- {label}: build failed")
+            print(f"{label} build failed:\n{log}", file=sys.stderr)
+            return None
+        result, err = time_runs(dst, args.runs, work)
+        if result is None:
+            emit(f"- {label}: run failed")
+            print(f"{label} run failed:\n{err}", file=sys.stderr)
+            return None
+        median, _best, output = result
+        emit(f"- {label}: {median * 1000:.0f} ms, "
+             f"checksum {output}")
+        return median, output
+
+    for backend, binary in backends:
+        bench_variant(
+            f"capsule_loop explicit capsule [{backend}]",
+            binary, backend,
+            os.path.join(BENCH, "capsule_loop.xp"))
+        bench_variant(
+            f"capsule_loop auto-capsule [{backend}]",
+            binary, backend,
+            os.path.join(BENCH, "capsule_loop_auto.xp"))
+        bench_variant(
+            f"capsule_loop --no-auto-capsule [{backend}]",
+            binary, backend,
+            os.path.join(BENCH, "capsule_loop_auto.xp"),
+            extra=("--no-auto-capsule",))
+    for program in ("world_churn", "layout_soa"):
+        for backend, binary in backends:
+            bench_variant(f"{program} [{backend}]", binary,
+                          backend,
+                          os.path.join(BENCH, program + ".xp"))
+    # PGO: un-guided vs training run vs guided, per backend.
+    # The training run writes the profile on exit; its wall time
+    # is the instrumentation overhead being reported.
+    for backend, binary in backends:
+        src = os.path.join(BENCH, "probe_dispatch.xp")
+        unguided = bench_variant(
+            f"probe_dispatch un-guided [{backend}]",
+            binary, backend, src)
+        prof = os.path.join(work, f"probe_{backend}.xprof")
+        training = bench_variant(
+            f"probe_dispatch PGO training run [{backend}]",
+            binary, backend, src,
+            extra=(f"--pgo-generate={prof}",))
+        guided = bench_variant(
+            f"probe_dispatch PGO guided [{backend}]",
+            binary, backend, src,
+            extra=(f"--pgo-use={prof}",))
+        if unguided and training and guided:
+            emit(f"- probe_dispatch [{backend}]: training "
+                 f"overhead {training[0] / unguided[0]:.2f}x "
+                 f"un-guided; guided speedup "
+                 f"{unguided[0] / guided[0]:.2f}x")
+
     if args.out:
         with open(args.out, "w") as f:
             f.write("\n".join(lines) + "\n")

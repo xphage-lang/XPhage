@@ -1850,6 +1850,292 @@ inline FfiLayout ffi_layout(const IRModule& mod, const std::string& raw) {
     return out;
 }
 
+// ── Linear-scan register allocation (Poletto & Sarkar, TOPLAS
+// 1999) ────────────────────────────────────────────────────────
+// Int-like values are cached write-through in callee-saved
+// registers: every store_dest also writes the register, every
+// load_operand reads it, and the frame slot stays coherent for
+// any direct reader (ref staging, capsule nulling, ownership
+// release). Spilling therefore means simply not caching — no
+// spill code, no correctness surface beyond the candidate
+// exclusions at the call sites. Liveness is a block-level
+// must-analysis; intervals are [first,last] over the linearised
+// layout (holes ignored, conservative). The spill heuristic
+// drops the lowest use-density interval, never the loop
+// accumulator a latest-end rule would evict.
+std::unordered_map<std::string, int> linear_scan_allocate(
+        const IRFunction& fn,
+        const std::unordered_set<std::string>& candidates,
+        int max_regs) {
+    std::unordered_map<std::string, int> result;
+    if (candidates.empty() || max_regs <= 0 || fn.blocks.empty())
+        return result;
+    int nb = (int)fn.blocks.size();
+    std::unordered_map<std::string, int> blk_idx;
+    for (int i = 0; i < nb; i++) blk_idx[fn.blocks[i].label] = i;
+    std::vector<int> blk_start(nb), blk_end(nb);
+    int pos = 0;
+    for (int i = 0; i < nb; i++) {
+        blk_start[i] = pos;
+        pos += (int)fn.blocks[i].instrs.size() + 1;
+        blk_end[i] = pos - 1;
+    }
+    auto defs_of = [](const IRInstr& ins,
+                      std::vector<std::string>& out) {
+        if (!ins.dest.empty() && is_reg(ins.dest))
+            out.push_back(reg_name(ins.dest));
+        if (ins.op == IROpcode::Store && ins.operands.size() == 2 &&
+            is_reg(ins.operands[1]))
+            out.push_back(reg_name(ins.operands[1]));
+        if (ins.op == IROpcode::EnumMatch &&
+            ins.operands.size() >= 2 && !ins.operands[1].empty())
+            out.push_back(reg_name(ins.operands[1]));
+    };
+    auto uses_of = [](const IRInstr& ins,
+                      std::vector<std::string>& out) {
+        for (size_t i = 0; i < ins.operands.size(); i++) {
+            if (ins.op == IROpcode::Store && i == 1) {
+                // Plain store dst is a pure def; compound reads.
+                if (ins.extra.size() >= 2 &&
+                    ins.extra.compare(ins.extra.size() - 2, 2,
+                                      "=") == 0 &&
+                    ins.extra != "=")
+                    if (is_reg(ins.operands[i]))
+                        out.push_back(reg_name(ins.operands[i]));
+                continue;
+            }
+            if (ins.op == IROpcode::EnumMatch && i == 1) continue;
+            if (is_reg(ins.operands[i]))
+                out.push_back(reg_name(ins.operands[i]));
+        }
+    };
+    // Block upward-exposed uses and defs; successor edges.
+    std::vector<std::unordered_set<std::string>> buse(nb), bdef(nb);
+    std::vector<std::vector<int>> succ(nb);
+    std::unordered_map<std::string, int> use_count;
+    std::unordered_map<std::string, int> first_pos, last_pos;
+    auto touch = [&](const std::string& n, int at) {
+        auto it = first_pos.find(n);
+        if (it == first_pos.end() || at < it->second)
+            first_pos[n] = at;
+        if (at > last_pos[n]) last_pos[n] = at;
+    };
+    for (auto& prm : fn.params) touch(prm.name, 0);
+    for (int i = 0; i < nb; i++) {
+        std::unordered_set<std::string> defined;
+        if (i == 0)
+            for (auto& prm : fn.params) defined.insert(prm.name);
+        for (size_t j = 0; j < fn.blocks[i].instrs.size(); j++) {
+            const auto& ins = fn.blocks[i].instrs[j];
+            int at = blk_start[i] + (int)j;
+            std::vector<std::string> us, ds;
+            uses_of(ins, us);
+            defs_of(ins, ds);
+            for (auto& u : us) {
+                use_count[u]++;
+                touch(u, at);
+                if (!defined.count(u)) buse[i].insert(u);
+            }
+            for (auto& d : ds) {
+                touch(d, at);
+                defined.insert(d);
+                bdef[i].insert(d);
+            }
+            if (ins.op == IROpcode::Br && !ins.operands.empty()) {
+                auto it = blk_idx.find(ins.operands[0]);
+                if (it != blk_idx.end()) succ[i].push_back(it->second);
+            } else if (ins.op == IROpcode::BrCond &&
+                       ins.operands.size() >= 3) {
+                for (int k = 1; k <= 2; k++) {
+                    auto it = blk_idx.find(ins.operands[k]);
+                    if (it != blk_idx.end())
+                        succ[i].push_back(it->second);
+                }
+            }
+        }
+        bool has_term = false;
+        for (auto& ins : fn.blocks[i].instrs)
+            if (ins.op == IROpcode::Br ||
+                ins.op == IROpcode::BrCond ||
+                ins.op == IROpcode::Ret)
+                has_term = true;
+        if (!has_term && i + 1 < nb) succ[i].push_back(i + 1);
+    }
+    std::vector<std::unordered_set<std::string>> live_in(nb),
+        live_out(nb);
+    for (int iter = 0; iter < 100; iter++) {
+        bool changed = false;
+        for (int i = nb - 1; i >= 0; i--) {
+            std::unordered_set<std::string> out;
+            for (int s2 : succ[i])
+                out.insert(live_in[s2].begin(), live_in[s2].end());
+            std::unordered_set<std::string> in = buse[i];
+            for (auto& n : out)
+                if (!bdef[i].count(n)) in.insert(n);
+            if (in != live_in[i] || out != live_out[i]) {
+                live_in[i] = in;
+                live_out[i] = out;
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+    struct Interval {
+        std::string name;
+        int start, end, uses;
+        double density() const {
+            return (double)uses / (double)(end - start + 1);
+        }
+    };
+    std::vector<Interval> ivs;
+    for (auto& n : candidates) {
+        // Profitability: caching a single-use temporary only
+        // adds a write-through move and a dependency chain
+        // (measured: loop_sum 198ms slot-only vs 272ms caching
+        // every temp). Only values read at least twice can win.
+        if (use_count[n] < 2) continue;
+        int st = first_pos.count(n) ? first_pos[n] : 0;
+        int en = last_pos.count(n) ? last_pos[n] : st;
+        for (int i = 0; i < nb; i++) {
+            if (live_in[i].count(n))
+                st = std::min(st, blk_start[i]);
+            if (live_out[i].count(n))
+                en = std::max(en, blk_end[i]);
+        }
+        ivs.push_back({n, st, en, use_count[n]});
+    }
+    std::sort(ivs.begin(), ivs.end(),
+              [](const Interval& a, const Interval& b) {
+                  return a.start != b.start ? a.start < b.start
+                                            : a.end < b.end;
+              });
+    std::vector<int> free_regs;
+    for (int r = max_regs - 1; r >= 0; r--) free_regs.push_back(r);
+    struct Active { Interval iv; int reg; };
+    std::vector<Active> active;
+    for (auto& iv : ivs) {
+        // Expire intervals that ended before this one starts.
+        for (size_t i = 0; i < active.size();) {
+            if (active[i].iv.end < iv.start) {
+                free_regs.push_back(active[i].reg);
+                active.erase(active.begin() + (long)i);
+            } else i++;
+        }
+        if (!free_regs.empty()) {
+            int r = free_regs.back();
+            free_regs.pop_back();
+            active.push_back({iv, r});
+            result[iv.name] = r;
+            continue;
+        }
+        // Spill the lowest-density interval among active+current.
+        size_t worst = active.size();
+        double worst_d = iv.density();
+        for (size_t i = 0; i < active.size(); i++)
+            if (active[i].iv.density() < worst_d) {
+                worst_d = active[i].iv.density();
+                worst = i;
+            }
+        if (worst == active.size()) continue; // spill current
+        int r = active[worst].reg;
+        result.erase(active[worst].iv.name);
+        active.erase(active.begin() + (long)worst);
+        active.push_back({iv, r});
+        result[iv.name] = r;
+    }
+    return result;
+}
+
+// Candidate exclusions shared by both emitters (see the
+// linear-scan note above): anything whose slot can be written
+// behind the cache's back stays slot-only.
+std::unordered_set<std::string> regalloc_candidates(
+        Codegen& cg, const IRFunction& fn,
+        const std::unordered_map<std::string, VType>& reg_type,
+        const std::unordered_map<std::string, int32_t>& slot,
+        const std::unordered_set<std::string>& field_refs,
+        const std::unordered_map<std::string,
+            std::pair<int32_t, VType>>& captures_,
+        const std::unordered_set<std::string>& ref_params_,
+        const std::string& env_param_) {
+    std::unordered_set<std::string> excluded;
+    for (auto& n : field_refs) excluded.insert(n);
+    for (auto& [n, _] : captures_) excluded.insert(n);
+    for (auto& n : ref_params_) excluded.insert(n);
+    if (!env_param_.empty()) excluded.insert(env_param_);
+    // Read-before-def slots are defined as 0 by prologue
+    // zeroing; a shared register would leak the previous
+    // owner's value, so they stay slot-only.
+    for (auto& n : slots_needing_zero(fn, {}))
+        excluded.insert(n);
+    int capsule_depth = 0;
+    for (auto& blk : fn.blocks)
+        for (auto& ins : blk.instrs) {
+            if (ins.op == IROpcode::CapsuleEnter)
+                capsule_depth++;
+            else if (ins.op == IROpcode::CapsuleExit) {
+                if (capsule_depth > 0) capsule_depth--;
+            } else if (capsule_depth > 0 &&
+                       ins.op == IROpcode::Alloca &&
+                       !ins.dest.empty()) {
+                // Capsule exit zeroes the slot directly.
+                excluded.insert(reg_name(ins.dest));
+            }
+            if ((ins.op == IROpcode::AddrOf ||
+                 ins.op == IROpcode::GEP ||
+                 ins.op == IROpcode::GEPAddr) &&
+                !ins.dest.empty()) {
+                excluded.insert(reg_name(ins.dest));
+                if (!ins.operands.empty() &&
+                    is_reg(ins.operands[0]))
+                    excluded.insert(reg_name(ins.operands[0]));
+            }
+            // A ref/mut_ref argument aliases the slot: the
+            // callee may write through it, staling the cache.
+            if ((ins.op == IROpcode::Call ||
+                 ins.op == IROpcode::TailCall)) {
+                auto it = cg.fns.find(ins.extra);
+                if (it != cg.fns.end())
+                    for (size_t i = 0;
+                         i < it->second.param_ref.size() &&
+                         i < ins.operands.size(); i++)
+                        if (it->second.param_ref[i] &&
+                            is_reg(ins.operands[i]))
+                            excluded.insert(
+                                reg_name(ins.operands[i]));
+            }
+            if (ins.op == IROpcode::CallClosure) {
+                std::vector<std::string> ps;
+                std::string r;
+                if (xphage::fntype::split_fn_type(ins.extra,
+                                                  ps, r))
+                    for (size_t i = 0; i < ps.size() &&
+                         i + 1 < ins.operands.size(); i++)
+                        if ((ps[i].compare(0, 4, "ref ") == 0 ||
+                             ps[i].compare(0, 8,
+                                           "mut_ref ") == 0) &&
+                            is_reg(ins.operands[i + 1]))
+                            excluded.insert(
+                                reg_name(ins.operands[i + 1]));
+            }
+        }
+    std::unordered_set<std::string> candidates;
+    for (auto& [n, t] : reg_type) {
+        if (!t.is_int_like()) continue;
+        if (!slot.count(n) || excluded.count(n)) continue;
+        if (cg.globals.count(n)) {
+            // A param/local shadowing a global has a slot;
+            // a pure global has none (slot check above).
+            bool is_param = false;
+            for (auto& prm : fn.params)
+                if (prm.name == n) is_param = true;
+            if (!is_param) continue;
+        }
+        candidates.insert(n);
+    }
+    return candidates;
+}
+
 struct FnGen {
     Codegen& cg;
     const IRFunction& fn;
@@ -1913,8 +2199,31 @@ struct FnGen {
     std::string env_param_;
     int32_t frame_size = 0;
     std::string err;
+    // Linear-scan allocation: name -> callee-saved hw register
+    // (rbx, r12-r15; never used as scratch in this emitter).
+    std::unordered_map<std::string, int> alloc_regs_;
+    std::vector<int> alloc_save_regs_; // hw regs to save/restore
 
     FnGen(Codegen& c, const IRFunction& f, const FnSig& s) : cg(c), fn(f), sig(s) {}
+
+    void compute_regalloc() {
+        if (std::getenv("XPHAGE_NO_REGALLOC")) return;
+        static const int kHwRegs[] = {3, 12, 13, 14, 15};
+        auto candidates = regalloc_candidates(
+            cg, fn, reg_type, slot, field_refs, captures_,
+            ref_params_, env_param_);
+        auto alloc = linear_scan_allocate(fn, candidates, 5);
+        std::set<int> used;
+        for (auto& [n, r] : alloc) {
+            alloc_regs_[n] = kHwRegs[r];
+            used.insert(kHwRegs[r]);
+        }
+        alloc_save_regs_.assign(used.begin(), used.end());
+        // Save area below the 80 arg temps.
+        if (!alloc_save_regs_.empty())
+            frame_size += (int32_t)(
+                (alloc_save_regs_.size() * 8 + 15) / 16 * 16);
+    }
     Emitter& e() { return cg.e; }
     bool fail(const std::string& m) { if (err.empty()) err = m; return false; }
     bool unsup(const std::string& what) { return fail(cg.unsupported(fn.name, what)); }
@@ -2212,7 +2521,9 @@ struct FnGen {
                 if (is_global) { e().load_sym(0, git->second.sym); e().movq_xmm_rax(0); }
                 else e().movsd_load_slot(0, slot[n]);
             } else {
-                if (is_global) e().load_sym(0, git->second.sym);
+                auto ar = alloc_regs_.find(n);
+                if (ar != alloc_regs_.end()) e().mov_rr(0, ar->second);
+                else if (is_global) e().load_sym(0, git->second.sym);
                 else if (slot.count(n)) e().load_slot(0, slot[n]);
                 else return unsup("register '" + o + "' with no storage");
             }
@@ -2315,6 +2626,23 @@ struct FnGen {
             e().test_rr(0, 0); e().setcc(5, 0); e().movzx_byte(0); // setne
         } else if (want.kind == Kind::Int) {
             e().extend_rax(want.width, want.uns);
+        } else if (want.kind == Kind::Char &&
+                   have.kind != Kind::Char) {
+            // int -> char: a non-scalar value (negative,
+            // > U+10FFFF, or a surrogate) becomes U+FFFD,
+            // matching the transpiler/LLVM cast semantics.
+            std::string l_bad = unique_label("char_bad");
+            std::string l_ok = unique_label("char_ok");
+            e().mov_rr(1, 0);                    // rcx = rax
+            e().alu_imm(5, 1, 0xD800);           // sub rcx, 0xD800
+            e().alu_imm(7, 1, 0x7FF);            // cmp rcx, 0x7FF
+            e().jcc_label(6, l_bad);             // jbe (surrogate)
+            e().alu_imm(7, 0, 0x10FFFF);         // cmp rax, max
+            e().jcc_label(6, l_ok);              // jbe (unsigned:
+                                                 // negatives fail)
+            e().label(l_bad);
+            e().mov_imm32(0, 0xFFFD);
+            e().label(l_ok);
         }
         return true;
     }
@@ -2803,7 +3131,11 @@ struct FnGen {
         auto sit = slot.find(n);
         if (sit == slot.end()) return unsup("register '" + dest + "' with no storage");
         if (t.kind == Kind::Float) e().movsd_store_slot(sit->second, 0);
-        else e().store_slot(sit->second, 0);
+        else {
+            e().store_slot(sit->second, 0);
+            auto ar = alloc_regs_.find(n);
+            if (ar != alloc_regs_.end()) e().mov_rr(ar->second, 0);
+        }
         return true;
     }
 
@@ -2889,12 +3221,16 @@ struct FnGen {
         infer_types();
         allocate_slots();
         classify_agg_slots();
+        compute_regalloc();
         std::string sym = mangle(fn.name);
         size_t start = e().pos();
         e().label(".Lfn_" + sym);
         e().push_r(5);                 // push rbp
         e().mov_rr(5, 4);              // mov rbp, rsp
         e().sub_rsp(frame_size);
+        // Save callee-saved registers the allocator uses.
+        for (size_t i = 0; i < alloc_save_regs_.size(); i++)
+            e().store_slot(arg_temp(80 + (int)i), alloc_save_regs_[i]);
         // Zero the slots that need it (owned slots the frame
         // release reads, and any slot possibly read before a
         // definition: uninitialized reads are defined as 0,
@@ -2978,6 +3314,17 @@ struct FnGen {
                     e().store_slot(slot[fn.params[i].name], 0);
                 }
             }
+        }
+        // Initialise allocated parameter registers from their
+        // slots. Non-parameter names sharing a register are
+        // written by store_dest before any load, and loading
+        // them here would clobber a parameter sharing the
+        // register (linear scan reuses registers across
+        // non-overlapping intervals).
+        for (auto& prm : fn.params) {
+            auto ar = alloc_regs_.find(prm.name);
+            if (ar != alloc_regs_.end())
+                e().load_slot(ar->second, slot[prm.name]);
         }
         {
             // Use counts for compare+branch fusion: a comparison
@@ -3067,6 +3414,8 @@ struct FnGen {
     }
 
     void emit_epilogue() {
+        for (size_t i = 0; i < alloc_save_regs_.size(); i++)
+            e().load_slot(alloc_save_regs_[i], arg_temp(80 + (int)i));
         e().add_rsp(frame_size);
         e().pop_r(5);
         e().b(0xC3); // ret
@@ -3174,19 +3523,25 @@ struct FnGen {
             case IROpcode::AddrOf: {
                 if (ins.operands.size() != 1 || !is_reg(ins.operands[0]))
                     return unsup("address-of a non-variable");
-                // Address of a ref/mut_ref parameter is the
-                // caller's address it already holds.
-                if (ref_params_.count(reg_name(ins.operands[0])) &&
-                    slot.count(reg_name(ins.operands[0]))) {
-                    e().load_slot(0, slot[reg_name(ins.operands[0])]);
-                    return store_dest(ins.dest, vt_int(64));
-                }
                 // Aggregate receiver: self is the aggregate
-                // pointer value itself, not &slot.
+                // pointer value itself, not &slot. This must
+                // precede the ref-parameter case: for a
+                // ref Counter parameter the slot holds the
+                // caller's slot address, and load_operand
+                // dereferences it to the aggregate pointer —
+                // passing the slot address as self read the
+                // pointer word as field 0 (garbage result).
                 VType ot = operand_type(ins.operands[0]);
                 if (ot.kind == Kind::Agg) {
                     if (!load_operand(ins.operands[0], ot)) return false;
                     return store_dest(ins.dest, ot);
+                }
+                // Address of a scalar ref/mut_ref parameter is
+                // the caller's address it already holds.
+                if (ref_params_.count(reg_name(ins.operands[0])) &&
+                    slot.count(reg_name(ins.operands[0]))) {
+                    e().load_slot(0, slot[reg_name(ins.operands[0])]);
+                    return store_dest(ins.dest, vt_int(64));
                 }
                 std::string n = reg_name(ins.operands[0]);
                 auto git = cg.globals.find(n);
@@ -4933,8 +5288,29 @@ struct FnGenArm {
     int32_t frame_size = 0;
     int label_counter = 0;
     std::string err;
+    // Linear-scan allocation: name -> callee-saved hw register
+    // (x19-x26; never used as scratch in this emitter).
+    std::unordered_map<std::string, int> alloc_regs_;
+    std::vector<int> alloc_save_regs_;
 
     FnGenArm(Codegen& c, const IRFunction& f, const FnSig& s) : cg(c), fn(f), sig(s) {}
+
+    void compute_regalloc() {
+        if (std::getenv("XPHAGE_NO_REGALLOC")) return;
+        auto candidates = regalloc_candidates(
+            cg, fn, reg_type, slot, field_refs, captures_,
+            ref_params_, env_param_);
+        auto alloc = linear_scan_allocate(fn, candidates, 8);
+        std::set<int> used;
+        for (auto& [n, r] : alloc) {
+            alloc_regs_[n] = 19 + r;
+            used.insert(19 + r);
+        }
+        alloc_save_regs_.assign(used.begin(), used.end());
+        if (!alloc_save_regs_.empty())
+            frame_size += (int32_t)(
+                (alloc_save_regs_.size() * 8 + 15) / 16 * 16);
+    }
     Emitter& e() { return cg.e; }
     bool fail(const std::string& m) { if (err.empty()) err = m; return false; }
     bool unsup(const std::string& what) {
@@ -5382,6 +5758,22 @@ struct FnGenArm {
             return unsup("conversion from str to " + type_desc(want));
         if (want.kind == Kind::Bool) { cmp_imm0(0); cset(0, 1); }
         else if (want.kind == Kind::Int) extend_x0(want.width, want.uns);
+        else if (want.kind == Kind::Char && have.kind != Kind::Char) {
+            // int -> char: non-scalar becomes U+FFFD (x86_64).
+            std::string l_bad = unique_label("char_bad");
+            std::string l_ok = unique_label("char_ok");
+            mov_imm64(9, 0xD800);
+            alu_r(0xCB000000u, 1, 0, 9);         // sub x1, x0, x9
+            mov_imm64(9, 0x7FF);
+            cmp_r(1, 9);
+            jcc_label(9, l_bad);                 // ls (surrogate)
+            mov_imm64(9, 0x10FFFF);
+            cmp_r(0, 9);
+            jcc_label(9, l_ok);                  // ls (unsigned)
+            e().label(l_bad);
+            mov_imm64(0, 0xFFFD);
+            e().label(l_ok);
+        }
         return true;
     }
 
@@ -5414,7 +5806,9 @@ struct FnGenArm {
                 else if (slot.count(n)) load_slot_d(0, slot[n]);
                 else return unsup("register '" + o + "' with no storage");
             } else {
-                if (is_global) load_sym(0, git->second.sym);
+                auto ar = alloc_regs_.find(n);
+                if (ar != alloc_regs_.end()) mov_r(0, ar->second);
+                else if (is_global) load_sym(0, git->second.sym);
                 else if (slot.count(n)) load_slot(0, slot[n]);
                 else return unsup("register '" + o + "' with no storage");
             }
@@ -5762,7 +6156,11 @@ struct FnGenArm {
         auto sit = slot.find(n);
         if (sit == slot.end()) return unsup("register '" + dest + "' with no storage");
         if (t.kind == Kind::Float) store_slot_d(sit->second, 0);
-        else store_slot(sit->second, 0);
+        else {
+            store_slot(sit->second, 0);
+            auto ar = alloc_regs_.find(n);
+            if (ar != alloc_regs_.end()) mov_r(ar->second, 0);
+        }
         return true;
     }
     // Call with args staged in arg temps 0..n-1 (types given);
@@ -5862,12 +6260,15 @@ struct FnGenArm {
         infer_types();
         allocate_slots();
         classify_agg_slots();
+        compute_regalloc();
         std::string sym = mangle(fn.name);
         size_t start = e().pos();
         e().label(".Lfn_" + sym);
         w(0xA9BF7BFDu);            // stp x29, x30, [sp, #-16]!
         w(0x910003FDu);            // mov x29, sp
         if (frame_size > 16) add_imm(31, 31, -(frame_size - 16));
+        for (size_t i = 0; i < alloc_save_regs_.size(); i++)
+            store_slot(arg_temp(80 + (int)i), alloc_save_regs_[i]);
         // Zero the slots that need it via xzr (see x86_64):
         // x0 still holds the first argument (or main's argc),
         // stored into its slot below.
@@ -5941,6 +6342,11 @@ struct FnGenArm {
                 if (!clone_agg_x0(t.name)) return false;
                 store_slot(slot[fn.params[i].name], 0);
             }
+        }
+        for (auto& prm : fn.params) {
+            auto ar = alloc_regs_.find(prm.name);
+            if (ar != alloc_regs_.end())
+                load_slot(ar->second, slot[prm.name]);
         }
         {
             // Compare+branch fusion (identical to x86_64).
@@ -6022,6 +6428,8 @@ struct FnGenArm {
         return true;
     }
     void epilogue() {
+        for (size_t i = 0; i < alloc_save_regs_.size(); i++)
+            load_slot(alloc_save_regs_[i], arg_temp(80 + (int)i));
         if (frame_size > 16) add_imm(31, 31, frame_size - 16);
         w(0xA8C17BFDu); // ldp x29, x30, [sp], #16
         w(0xD65F03C0u); // ret
@@ -6111,14 +6519,17 @@ struct FnGenArm {
                 if (ins.operands.size() != 1 || !is_reg(ins.operands[0]))
                     return unsup("address-of a non-variable");
                 std::string n = reg_name(ins.operands[0]);
-                if (ref_params_.count(n) && slot.count(n)) {
-                    load_slot(0, slot[n]);
-                    return store_dest(ins.dest, vt_int(64));
-                }
+                // Aggregate receiver first (see x86_64 AddrOf):
+                // a ref aggregate parameter dereferences to the
+                // aggregate pointer; the slot address is not self.
                 VType ot = operand_type(ins.operands[0]);
                 if (ot.kind == Kind::Agg) {
                     if (!load_operand(ins.operands[0], ot)) return false;
                     return store_dest(ins.dest, ot);
+                }
+                if (ref_params_.count(n) && slot.count(n)) {
+                    load_slot(0, slot[n]);
+                    return store_dest(ins.dest, vt_int(64));
                 }
                 auto cap_it = captures_.find(n);
                 if (cap_it != captures_.end()) {
