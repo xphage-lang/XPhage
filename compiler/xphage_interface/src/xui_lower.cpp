@@ -227,6 +227,10 @@ const std::map<std::string, ModSpec>& modifier_table() {
         {"theme",         {{"theme"}, "weave_theme_role"}},
         {"keyboard",      {{"kbtype"}, "weave_keyboard_type"}},
         {"multiline",     {{"bool"}, "weave_multiline"}},
+        // Keyed identity (engine weave_key): state (scroll,
+        // caret, field text, focus) survives keyed
+        // reconciliation across rebuilds.
+        {"key",           {{"str"}, "weave_key"}},
     };
     return t;
 }
@@ -331,6 +335,12 @@ Modifier make_modifier(const std::string& name, const std::vector<Value>& values
                      "email, number, password, phone, url",
                      tok.line, tok.col);
             mod.args.push_back(k->second);
+        } else if (kind == "str") {
+            if (v.kind != Value::Str || v.text.empty())
+                fail("modifier ." + name +
+                     " argument must be a non-empty string like \"editor\"",
+                     tok.line, tok.col);
+            mod.args.push_back(xp_str(v.text));
         } else if (kind == "hex") {
             if (v.kind != Value::Str || !is_hex_color(v.text))
                 fail("modifier ." + name + " argument must be a colour like "
@@ -944,7 +954,8 @@ struct Parser {
             return cloned;
         }
         static const std::set<std::string> pro_containers = {
-            "BeamBar", "NavOrbit", "Stream", "Veil", "Rise", "Fan"};
+            "BeamBar", "NavOrbit", "Stream", "Veil", "Rise", "Fan",
+            "Split"};
         if (pro_containers.count(name)) {
             // BeamBar("Title") { actions } app bar; NavOrbit { Trigger.. }
             // tabs/bottom nav; Stream(row_h: 56) { Vision rows } lazy
@@ -972,12 +983,46 @@ struct Parser {
                         ? as_int(name, "row_h", named["row_h"], 24) : 56;
                     if (named.count("action"))
                         node->iargs["action"] = as_int(name, "action", named["action"], 0);
+                } else if (name == "Split") {
+                    // Split(ratio: 650, min_first: 120,
+                    // min_second: 56) { pane pane } -- resizable
+                    // two-pane divider (engine fusion_split);
+                    // horizontal: true for side-by-side panes.
+                    no_extra(name, named,
+                             {"ratio", "min_first", "min_second",
+                              "horizontal"}, tok);
+                    if (!pos.empty())
+                        err("Split arguments are named: Split(ratio: 650, min_first: 120, min_second: 56) { pane pane }", tok);
+                    node->iargs["ratio"] = named.count("ratio")
+                        ? as_int(name, "ratio", named["ratio"], 50)
+                        : 500;
+                    if (node->iargs["ratio"] > 950)
+                        err("Split argument 'ratio:' must be <= 950 (per-mille)", tok);
+                    node->iargs["min_first"] = named.count("min_first")
+                        ? as_int(name, "min_first", named["min_first"], 0)
+                        : 0;
+                    node->iargs["min_second"] = named.count("min_second")
+                        ? as_int(name, "min_second", named["min_second"], 0)
+                        : 0;
+                    node->iargs["horizontal"] = 0;
+                    if (named.count("horizontal")) {
+                        if (named["horizontal"].kind != Value::Bool)
+                            err("Split argument 'horizontal:' must be true or false", tok);
+                        node->iargs["horizontal"] =
+                            named["horizontal"].boolean ? 1 : 0;
+                    }
                 } else if (!named.empty() || !pos.empty()) {
                     err(name + " takes at most one weave() chain; put children in " + name + " { ... }", tok);
                 }
             }
             if (name == "Stream" && !node->iargs.count("row_h"))
                 node->iargs["row_h"] = 56;
+            if (name == "Split" && !node->iargs.count("ratio")) {
+                node->iargs["ratio"] = 500;
+                node->iargs["min_first"] = 0;
+                node->iargs["min_second"] = 0;
+                node->iargs["horizontal"] = 0;
+            }
             // BeamBar/Veil/Rise children are optional: a bare
             // BeamBar("Title") is a complete app bar.
             bool optional_children = name == "BeamBar" ||
@@ -986,6 +1031,8 @@ struct Parser {
                 expect_punct("{", "to open " + name + " children");
                 node->children = parse_children(name, tok);
             }
+            if (name == "Split" && node->children.size() != 2)
+                err("Split takes exactly two panes: Split { first second }", tok);
             auto mods = parse_modifiers();
             node->modifiers.insert(node->modifiers.end(), mods.begin(), mods.end());
             return node;
@@ -1082,7 +1129,7 @@ struct Parser {
         err("unknown component '" + name + "' (supported: Beacon, BeamBar, "
             "Choice, Divider, Fan, Halo, Image, Input, Mesh, NavOrbit, "
             "Orbit, OrbitH, Probe, PulseBar, Rise, Scaffold, Signal, "
-            "Slider, Spacer, Stream, Tag, TextField, Tick, Toggle, "
+            "Slider, Spacer, Split, Stream, Tag, TextField, Tick, Toggle, "
             "Trigger, Veil, Vision; plus probe/repeat and forge components)", tok);
     }
 
@@ -1577,6 +1624,19 @@ struct Codegen {
                 }
             }
             apply_modifiers(var, node, depth);
+            return var;
+        }
+        if (node->kind == "Split") {
+            std::string var = fresh(depth, "fusion_split(e, " +
+                std::string(node->iargs["horizontal"]
+                                ? "FUSION_SPLIT_HORIZONTAL"
+                                : "FUSION_SPLIT_VERTICAL") +
+                ", " + std::to_string(node->iargs["ratio"]) +
+                ", " + std::to_string(node->iargs["min_first"]) +
+                ", " + std::to_string(node->iargs["min_second"]) + ")",
+                node);
+            apply_modifiers(var, node, depth);
+            emit_children(var, node->children, depth);
             return var;
         }
         if (node->kind == "BeamBar") {
