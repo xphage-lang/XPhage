@@ -1,0 +1,14 @@
+// Event emit/absorb dispatch: 2M synchronous emits to one
+// registered handler that increments a flux counter. The
+// checksum proves every dispatch ran the handler exactly once,
+// in registration order, before emit returned.
+flux hits: int = 0
+pulse main() {
+    absorb "tick" { hits = hits + 1 }
+    shadow i = 0
+    while i < 2000000 {
+        emit "tick" {}
+        i = i + 1
+    }
+    beam hits
+}

@@ -65,28 +65,12 @@ check_eq_only() {
         echo -e "  ${Y}-${X} $1  (skipped: needs backend '$only')"
     fi
 }
-# Lysogen parity allowlist: a check whose program uses a construct
-# the Lysogen backend rejects with a named diagnostic (no silent
-# fallback). On Lysogen the diagnostic itself is the expected
-# result; on every other backend the program output is. This
-# keeps the parity gap explicit and counted, never hidden.
-check_eq_or_lysogen_diag() {
-    local name="$1" got="$2" exp="$3" diag="$4"
-    if [ "$BACKEND" = "lysogen" ]; then
-        case "$got" in
-            *"$diag"*) echo -e "  ${G}✓${X} $name (lysogen: named diagnostic)"; PASS=$((PASS+1));;
-            *) echo -e "  ${R}✗${X} $name"; echo "    expected lysogen diagnostic: $diag"; echo "$got" | sed 's/^/      /'; FAIL=$((FAIL+1));;
-        esac
-    else
-        check_eq "$name" "$got" "$exp"
-    fi
-}
 # Error code (XPnnnn) of the first diagnostic the compiler prints for a program.
 err_code() { run "$@" | sed 's/\x1b\[[0-9;]*m//g' | grep -o 'XP[0-9]\{4\}' | head -1; }
 section() { echo -e "\n${C}── $1 ──${X}"; }
 
 section "Implicit main (top-level statements, pulse declarations interleaved)"
-check_eq_or_lysogen_diag "top-level beam + pulse + beam (one implicit main)" "$(run "$DIR/implicit_main.xp")" "Hello, world!
+check_eq "top-level beam + pulse + beam (one implicit main)" "$(run "$DIR/implicit_main.xp")" "Hello, world!
 Hello, XPhage!" "global 'name' with non-constant initializer"
 
 section "Calculator (3 file formats)"
@@ -120,8 +104,8 @@ purchase: pen
 total=2"
 A=$(run "$DIR/events/events.xp")
 B=$(run "$DIR/events/events.xp0")
-check_eq_or_lysogen_diag "single .xp" "$A" "$EV_EXP" "event emit/absorb"
-check_eq_or_lysogen_diag ".xp0 only"  "$B" "$EV_EXP" "event emit/absorb"
+check_eq "single .xp" "$A" "$EV_EXP"
+check_eq ".xp0 only"  "$B" "$EV_EXP"
 check_eq "A == B"      "$A" "$B"
 
 section "Config Loader (2 formats)"
@@ -156,8 +140,8 @@ MX_EXP="localhost:8080
 requests=2"
 A=$(run "$DIR/mixed_combo/combo_a.xp")
 B=$(run "$DIR/mixed_combo/combo_b.xh" "$DIR/mixed_combo/combo_b.xp0")
-check_eq_or_lysogen_diag "combo_a: all in .xp" "$A" "$MX_EXP" "event emit/absorb"
-check_eq_or_lysogen_diag "combo_b: .xh + .xp0" "$B" "$MX_EXP" "event emit/absorb"
+check_eq "combo_a: all in .xp" "$A" "$MX_EXP"
+check_eq "combo_b: .xh + .xp0" "$B" "$MX_EXP"
 check_eq "A == B" "$A" "$B"
 
 section "Realm/Namespace (2 formats — types, nested realm, use)"
@@ -749,7 +733,7 @@ check_eq "closures: bind/call, counter shared box, pass/return, annotated untype
 20
 42
 101"
-check_eq_or_lysogen_diag "closures: capture snapshot, Vec/forge/Map/enum storage, map/filter, generic higher-order, self capture" "$(run "$DIR/closures/closures_big.xp")" "$(cat "$DIR/closures/closures_big.expected")" "conversion from Box2 to i64"
+check_eq "closures: capture snapshot, Vec/forge/Map/enum storage, map/filter, generic higher-order, self capture" "$(run "$DIR/closures/closures_big.xp")" "$(cat "$DIR/closures/closures_big.expected")"
 check_eq "closures: tuple element + destructure + element assignment" "$(run "$DIR/closures/closures_tuple.xp")" "42
 40
 41
@@ -1434,6 +1418,7 @@ false
 check_eq "echo snapshot capture + immutable const share is legal" "$(run "$DIR/task/echo_snapshot_ok.xp")" "42"
 check_eq "XP3015 child touches mutable global/flux" "$(err_code "$DIR/memory/err_echo_global_race.xp")" "XP3015"
 check_eq "XP3016 child captures mut_ref alias" "$(err_code "$DIR/memory/err_echo_ref_capture.xp")" "XP3016"
+check_eq "XP3016 child captures non-Send forge (raw pointer field)" "$(err_code "$DIR/memory/err_echo_not_send.xp")" "XP3016"
 check_eq "XP3017 malformed FFI contract" "$(err_code "$DIR/memory/err_ffi_contract.xp")" "XP3017"
 check_eq "--unsafe-report shows FFI contract surface" "$("$XPHAGE" --unsafe-report "$DIR/memory/err_ffi_contract.xp" 2>/dev/null | grep -c 'ffi contracts 1')" "1"
 check_eq "--explain XP3016" "$("$XPHAGE" --explain XP3016 2>/dev/null | grep -c 'mutable alias')" "1"

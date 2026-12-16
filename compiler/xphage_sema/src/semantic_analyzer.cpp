@@ -5718,6 +5718,82 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
         {"echo_agg_spawn_cancellable", 0}, {"task_map_int", 1},
         {"echo_scope_spawn", 1},
     };
+    // Structural Send summary (Rust Reference auto-trait shape,
+    // inferred, never annotated): a value may cross into a child
+    // task by snapshot only if its type contains no raw pointer
+    // and no ref/mut_ref anywhere inside — forge/enum fields and
+    // collection elements recurse. Scalars, str, and aggregates
+    // of Send fields are Send. A closure value is a shared
+    // environment box; its captures were judged where the
+    // closure literal was spawned, so the type alone stays Send
+    // (honest limit, same trusted boundary as forwarding).
+    std::unordered_map<std::string, std::vector<std::string>> type_fields;
+    {
+        std::function<void(const ASTNodePtr&)> collect_types =
+            [&](const ASTNodePtr& n) {
+                if (!n) return;
+                if (n->kind == NodeKind::ForgeDecl && !n->value.empty()) {
+                    auto& fields = type_fields[n->value];
+                    for (auto& c : n->children)
+                        if (c && c->kind == NodeKind::FieldDecl &&
+                            !c->extra.empty())
+                            fields.push_back(c->extra);
+                }
+                if (n->kind == NodeKind::EnumDecl && !n->value.empty()) {
+                    auto& fields = type_fields[n->value];
+                    for (auto& v : n->children)
+                        if (v && v->kind == NodeKind::EnumVariant)
+                            for (auto& pay : v->children)
+                                if (pay && !pay->extra.empty())
+                                    fields.push_back(pay->extra);
+                }
+                for (auto& c : n->children) collect_types(c);
+            };
+        for (auto& n : prog) collect_types(n);
+    }
+    std::function<bool(const std::string&, std::set<std::string>&)>
+        type_is_send = [&](const std::string& raw,
+                           std::set<std::string>& seen) -> bool {
+        std::string t = raw;
+        // strip leading/trailing spaces
+        size_t b = t.find_first_not_of(" \t");
+        size_t e = t.find_last_not_of(" \t");
+        t = (b == std::string::npos) ? "" : t.substr(b, e - b + 1);
+        if (t.empty() || t == "auto") return true; // unknown: trusted
+        std::string q = qualifier_of(t);
+        if (q == "ref" || q == "mut_ref") return false;
+        if (q == "own") t = t.substr(4);
+        if (is_raw_ptr(t)) return false;
+        size_t lt = t.find('<');
+        std::string head = lt == std::string::npos ? t : t.substr(0, lt);
+        // generic arguments recurse (Vec<*mut int> is not Send)
+        if (lt != std::string::npos && t.back() == '>') {
+            std::string inner = t.substr(lt + 1, t.size() - lt - 2);
+            int depth = 0;
+            size_t start = 0;
+            for (size_t i = 0; i <= inner.size(); i++) {
+                if (i == inner.size() ||
+                    (inner[i] == ',' && depth == 0)) {
+                    if (!type_is_send(inner.substr(start, i - start),
+                                      seen))
+                        return false;
+                    start = i + 1;
+                } else if (inner[i] == '<') depth++;
+                else if (inner[i] == '>') depth--;
+            }
+        }
+        // bare name for realm-qualified heads
+        std::string bare = head;
+        size_t cc = bare.rfind("::");
+        if (cc != std::string::npos) bare = bare.substr(cc + 2);
+        auto fit = type_fields.find(head);
+        if (fit == type_fields.end()) fit = type_fields.find(bare);
+        if (fit == type_fields.end()) return true; // scalar/str/extern
+        if (!seen.insert(bare).second) return true; // recursive type
+        for (auto& f : fit->second)
+            if (!type_is_send(f, seen)) return false;
+        return true;
+    };
     auto mutable_global = [&](const std::string& name) {
         auto* sym = symtab_.lookup(name);
         return sym && sym->kind == SymbolKind::Variable &&
@@ -5782,14 +5858,19 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
                             auto enc = enclosing.find(n->value);
                             if (enc != enclosing.end()) {
                                 std::string q = qualifier_of(enc->second.type);
+                                std::set<std::string> send_seen;
                                 if (q == "ref" || q == "mut_ref" ||
-                                    is_raw_ptr(enc->second.type))
+                                    is_raw_ptr(enc->second.type) ||
+                                    !type_is_send(enc->second.type,
+                                                  send_seen))
                                     error("XP3016", n->span,
                                           "task/Echo child captures `" +
                                               n->value + "` of type `" +
                                               enc->second.type +
-                                              "`: a mutable alias or raw "
-                                              "pointer cannot cross into "
+                                              "`: a mutable alias, raw "
+                                              "pointer, or a value whose "
+                                              "type contains one (not "
+                                              "Send) cannot cross into "
                                               "a child task",
                                           (uint32_t)n->value.size(),
                                           "capture a snapshot copy instead "
@@ -6005,6 +6086,19 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
                 for (auto& c : n->children) thread_locals(c, scope);
                 Binding b;
                 b.type = n->extra;
+                if (b.type.empty() && !n->children.empty() &&
+                    n->children[0]) {
+                    // Inferred binding: `shadow h = spawn Holder
+                    // {...}` has type Holder even unwritten, so
+                    // the structural Send summary can judge it.
+                    if (n->children[0]->kind == NodeKind::SpawnExpr)
+                        b.type = n->children[0]->value;
+                    else if (n->children[0]->kind ==
+                             NodeKind::Identifier) {
+                        auto src = scope.find(n->children[0]->value);
+                        if (src != scope.end()) b.type = src->second.type;
+                    }
+                }
                 if (!n->children.empty() && n->children[0] &&
                     n->children[0]->kind == NodeKind::LambdaExpr)
                     b.lambda = n->children[0];

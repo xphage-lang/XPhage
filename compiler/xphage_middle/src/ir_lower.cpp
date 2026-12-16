@@ -55,6 +55,36 @@ static std::string preserved_type_name(IRType t, const std::string& xp) {
     return (t == IRType::Struct || t == IRType::Func) ? xp : std::string();
 }
 
+// A top-level declaration with no written type (`shadow name =
+// "XPhage"`) still has a definite type: the literal's. Without
+// this the IR global was `auto` with an unquoted string
+// initializer, which every backend had to guess at — Lysogen
+// rejected it as a non-constant initializer. Binary/unary
+// literal expressions infer from their leaves.
+static std::string infer_literal_type(const ASTNode& n) {
+    switch (n.kind) {
+        case NodeKind::StringLit: return "str";
+        case NodeKind::IntLit:    return "int";
+        case NodeKind::FloatLit:  return "float";
+        case NodeKind::BoolLit:   return "bool";
+        case NodeKind::CharLit:   return "char";
+        case NodeKind::UnaryOp:
+            return n.children.empty() || !n.children[0]
+                       ? std::string()
+                       : infer_literal_type(*n.children[0]);
+        case NodeKind::BinaryOp: {
+            if (n.children.size() != 2 || !n.children[0] || !n.children[1])
+                return std::string();
+            std::string a = infer_literal_type(*n.children[0]);
+            std::string b = infer_literal_type(*n.children[1]);
+            if (a == "str" || b == "str") return "str";
+            if (a == "float" || b == "float") return "float";
+            return a.empty() ? b : a;
+        }
+        default: return std::string();
+    }
+}
+
 // ── IR Builder (SSA register allocator) ──────────────────────
 class IRBuilder {
 public:
@@ -3807,6 +3837,8 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                     g.name     = top->value;
                     std::string qextra = builder.qualify_type(
                         top->extra, IRBuilder::realm_prefix_of(top->value));
+                    if (qextra.empty() && has_init)
+                        qextra = infer_literal_type(*top->children[0]);
                     g.type     = map_type(qextra);
                     g.type_name = preserved_type_name(g.type, qextra);
                     g.is_const = (top->kind == NodeKind::ConstDecl);
@@ -3871,6 +3903,8 @@ IRModule lower_to_ir(const Program& ast, const std::string& module_name) {
                 g.name     = top->value;
                 std::string qextra = builder.qualify_type(
                     top->extra, IRBuilder::realm_prefix_of(top->value));
+                if (qextra.empty() && !top->children.empty() && top->children[0])
+                    qextra = infer_literal_type(*top->children[0]);
                 g.type     = map_type(qextra);
                 g.type_name = preserved_type_name(g.type, qextra);
                 g.is_flux  = true;

@@ -266,6 +266,81 @@ Literal parse_literal(const std::string& v) {
             lit.is_literal = true;
             lit.type = typed.known() ? typed : vt_int(64);
             lit.i = neg ? (int64_t)(0ull - u) : (int64_t)u;
+            return lit;
+        }
+    }
+    // Constant expression: ir_lower renders a pure-literal
+    // binary/unary global initializer as text, e.g. `(40 + 2)`
+    // or `-(1.5 * 2)`. Fold it here (C++ constant-initialization
+    // shape) instead of rejecting the global as non-constant.
+    // Integer arithmetic wraps in int64 like the runtime;
+    // division/modulo by zero is not a constant.
+    {
+        struct Folder {
+            const char* p;
+            bool ok = true;
+            bool is_float = false;
+            void ws() { while (*p == ' ' || *p == '\t') p++; }
+            double expr() {
+                double v = term();
+                for (;;) {
+                    ws();
+                    if (*p == '+') { p++; v += term(); }
+                    else if (*p == '-') { p++; v -= term(); }
+                    else return v;
+                }
+            }
+            double term() {
+                double v = factor();
+                for (;;) {
+                    ws();
+                    if (*p == '*') { p++; v *= factor(); }
+                    else if (*p == '/') {
+                        p++; double d = factor();
+                        if (d == 0) { ok = false; return 0; }
+                        v = is_float ? v / d
+                                     : (double)((int64_t)v / (int64_t)d);
+                    } else if (*p == '%') {
+                        p++; double d = factor();
+                        if (d == 0 || is_float) { ok = false; return 0; }
+                        v = (double)((int64_t)v % (int64_t)d);
+                    } else return v;
+                }
+            }
+            double factor() {
+                ws();
+                if (*p == '-') { p++; return -factor(); }
+                if (*p == '+') { p++; return factor(); }
+                if (*p == '(') {
+                    p++; double v = expr(); ws();
+                    if (*p != ')') { ok = false; return 0; }
+                    p++; return v;
+                }
+                char* end = nullptr;
+                double v = std::strtod(p, &end);
+                if (end == p) { ok = false; return 0; }
+                for (const char* q = p; q < end; q++)
+                    if (*q == '.' || *q == 'e' || *q == 'E')
+                        is_float = true;
+                p = end;
+                return v;
+            }
+        };
+        Folder f{core.c_str()};
+        double v = f.expr();
+        f.ws();
+        if (f.ok && *f.p == '\0' &&
+            (core.find('(') != std::string::npos ||
+             core.find('+') != std::string::npos ||
+             core.find('*') != std::string::npos)) {
+            lit.is_literal = true;
+            if (f.is_float || typed.kind == Kind::Float) {
+                lit.type = typed.known() ? typed : vt_float();
+                lit.f = v;
+            } else {
+                lit.type = typed.known() ? typed : vt_int(64);
+                lit.i = (int64_t)v;
+            }
         }
     }
     return lit;
@@ -1491,6 +1566,10 @@ struct Codegen {
                         std::string lifted = ins.extra.substr(0, ins.extra.find('\n'));
                         if (fns.count(lifted)) work.push_back(lifted);
                     }
+                    // absorb registers its handler function by name;
+                    // it is reachable even though no Call names it.
+                    if (ins.op == IROpcode::Absorb && fns.count(ins.extra))
+                        work.push_back(ins.extra);
                 }
         }
         // globals: only constant-initialized scalar/str globals
@@ -3514,7 +3593,19 @@ struct FnGen {
                 if (ins.operands.size() != 1) return unsup("load with bad operands");
                 VType t = operand_type(ins.dest);
                 if (!t.known()) t = vt_int(64);
-                if (!load_operand(ins.operands[0], vt_int(64))) return false;
+                VType ot = operand_type(ins.operands[0]);
+                // Self snapshot (`load %self`, no pointee type):
+                // the aggregate value IS the block pointer word;
+                // dereferencing would read field 0. The snapshot
+                // copy happens at the capture/store clone.
+                if (ins.ty.empty() && ot.kind == Kind::Agg) {
+                    if (!load_operand(ins.operands[0], ot)) return false;
+                    return store_dest(ins.dest, ot);
+                }
+                VType want = (ot.kind == Kind::Agg || ot.kind == Kind::Ptr ||
+                              ot.kind == Kind::Str || ot.kind == Kind::Closure)
+                                 ? ot : vt_int(64);
+                if (!load_operand(ins.operands[0], want)) return false;
                 e().load_ptr(0, 0);
                 if (t.kind == Kind::Float) e().movq_xmm_rax(0);
                 else if (t.kind == Kind::Int) e().extend_rax(t.width, t.uns);
@@ -3653,7 +3744,7 @@ struct FnGen {
             case IROpcode::Phi:
                 return unsup("phi node (not produced by current IR lowering)");
             case IROpcode::Emit: case IROpcode::Absorb:
-                return unsup("event emit/absorb");
+                return emit_event(ins);
             case IROpcode::Quantum: case IROpcode::Await: case IROpcode::Yield:
                 return unsup("async/quantum construct '" + ir_opcode_name(ins.op) + "'");
             case IROpcode::Trunc: case IROpcode::ZExt: case IROpcode::SExt:
@@ -3664,6 +3755,34 @@ struct FnGen {
         }
     }
 
+    // emit/absorb: synchronous dispatch through the xprt event
+    // bus, matching the transpiler EventBus (handlers run in
+    // registration order, before emit returns). The handler
+    // function takes no arguments; xprt calls it as
+    // handler(event, data), and the extra argument registers
+    // are ignored by a zero-parameter callee on SysV/AAPCS64.
+    bool emit_event(const IRInstr& ins) {
+        if (ins.operands.empty())
+            return unsup("event emit/absorb with no event name");
+        Literal ev = parse_literal(ins.operands[0]);
+        if (!ev.is_literal || ev.type.kind != Kind::Str)
+            return unsup("event emit/absorb with a non-literal event name");
+        std::string sym = e().intern_rodata(ev.s, true);
+        e().lea_sym(7, sym);                 // rdi = event name
+        if (ins.op == IROpcode::Absorb) {
+            if (!cg.fns.count(ins.extra))
+                return unsup("absorb handler '" + ins.extra + "' not found");
+            e().lea_sym(6, mangle(ins.extra)); // rsi = handler
+            e().externs.insert("xprt_absorb");
+            e().call_sym("xprt_absorb");
+        } else {
+            std::string empty = e().intern_rodata("", true);
+            e().lea_sym(6, empty);           // rsi = data ("")
+            e().externs.insert("xprt_emit");
+            e().call_sym("xprt_emit");
+        }
+        return true;
+    }
 
     // Tuple / enum-variant construction: zeroed word block,
     // payload words copied in (agg/str cloned, closure retained).
@@ -6509,7 +6628,16 @@ struct FnGenArm {
                 if (ins.operands.size() != 1) return unsup("load with bad operands");
                 VType t = operand_type(ins.dest);
                 if (!t.known()) t = vt_int(64);
-                if (!load_operand(ins.operands[0], vt_int(64))) return false;
+                VType ot = operand_type(ins.operands[0]);
+                // Self snapshot: see the x86_64 emitter.
+                if (ins.ty.empty() && ot.kind == Kind::Agg) {
+                    if (!load_operand(ins.operands[0], ot)) return false;
+                    return store_dest(ins.dest, ot);
+                }
+                VType want = (ot.kind == Kind::Agg || ot.kind == Kind::Ptr ||
+                              ot.kind == Kind::Str || ot.kind == Kind::Closure)
+                                 ? ot : vt_int(64);
+                if (!load_operand(ins.operands[0], want)) return false;
                 load_ptr_off(0, 0, 0);
                 if (t.kind == Kind::Float) w(0x9E670000u);
                 else if (t.kind == Kind::Int) extend_x0(t.width, t.uns);
@@ -6641,7 +6769,7 @@ struct FnGenArm {
             case IROpcode::Phi:
                 return unsup("phi node (not produced by current IR lowering)");
             case IROpcode::Emit: case IROpcode::Absorb:
-                return unsup("event emit/absorb");
+                return emit_event(ins);
             case IROpcode::Quantum: case IROpcode::Await: case IROpcode::Yield:
                 return unsup("async/quantum construct '" + ir_opcode_name(ins.op) + "'");
             case IROpcode::Trunc: case IROpcode::ZExt: case IROpcode::SExt:
@@ -6650,6 +6778,29 @@ struct FnGenArm {
             default:
                 return unsup("opcode '" + ir_opcode_name(ins.op) + "'");
         }
+    }
+
+// emit/absorb: see the x86_64 emitter — synchronous xprt
+    // event-bus dispatch, registration order.
+    bool emit_event(const IRInstr& ins) {
+        if (ins.operands.empty())
+            return unsup("event emit/absorb with no event name");
+        Literal ev = parse_literal(ins.operands[0]);
+        if (!ev.is_literal || ev.type.kind != Kind::Str)
+            return unsup("event emit/absorb with a non-literal event name");
+        std::string sym = e().intern_rodata(ev.s, true);
+        lea_sym(0, sym);                     // x0 = event name
+        if (ins.op == IROpcode::Absorb) {
+            if (!cg.fns.count(ins.extra))
+                return unsup("absorb handler '" + ins.extra + "' not found");
+            lea_sym(1, mangle(ins.extra));   // x1 = handler
+            call_sym("xprt_absorb");
+        } else {
+            std::string empty = e().intern_rodata("", true);
+            lea_sym(1, empty);               // x1 = data ("")
+            call_sym("xprt_emit");
+        }
+        return true;
     }
 
     bool emit_spawn(const IRInstr& ins) {

@@ -1,0 +1,24 @@
+forge Box2 {
+    v: int
+}
+impl Box2 {
+    pulse make_getter(self) -> pulse() -> int {
+        return || self.v
+    }
+    pulse make_bumper(self) -> pulse(int) -> int {
+        return |d: int| -> int {
+            self.v += d
+            return self.v
+        }
+    }
+}
+pulse main() {
+    shadow b2 = spawn Box2 { v: 50 }
+    atom getter = b2.make_getter()
+    b2.v = 60
+    beam getter()
+    atom bumper = b2.make_bumper()
+    beam bumper(5)
+    beam bumper(5)
+    beam b2.v
+}

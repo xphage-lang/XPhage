@@ -27,6 +27,7 @@ python3 benchmarks/run_benchmarks.py --runs 5 --out benchmarks/RESULTS.md
 | `capsule_loop_auto` | Same workload with no explicit capsule: automatic capsule placement (bounded region inference) vs `--no-auto-capsule` heap baseline |
 | `world_churn` | Generational-handle world slot table churn (add/get/remove over a large entity set) |
 | `layout_soa` | Struct-of-arrays layout / bounds-check-elimination workload |
+| `event_dispatch` | 2M synchronous `emit` dispatches to one `absorb` handler incrementing a flux counter |
 
 The Lysogen-deepening programs (`capsule_loop*`, `world_churn`,
 `layout_soa`, `probe_dispatch` PGO legs) are XPhage-only: no

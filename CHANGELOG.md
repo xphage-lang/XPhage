@@ -30,6 +30,27 @@ of the release notes, not an afterthought.
   `Split(ratio:, min_first:, min_second:, horizontal:)` with
   exactly two panes emits `fusion_split` (XP2100 otherwise).
 
+- Lysogen backend parity: event `emit`/`absorb` now lower
+  natively (synchronous xprt event-bus dispatch, registration
+  order) on x86_64 and AArch64, closing the last named
+  backend rejections — the golden suite no longer needs a
+  Lysogen diagnostic allowlist.
+- Structural Send summary for Echo/task spawns: a snapshot
+  capture whose type contains a raw pointer or ref/mut_ref
+  anywhere inside (forge/enum fields, collection elements)
+  is XP3016, inferred with no annotation.
+
+### Fixed
+
+- Top-level untyped literal declarations (`shadow name =
+  "XPhage"`) carry their literal's type in the IR instead of
+  `auto` with an unquoted initializer, which Lysogen rejected
+  as a non-constant global initializer.
+- Lysogen closure self-capture: `load %self` is an aggregate
+  snapshot (the block pointer word), not a dereference of
+  field 0, so `make_getter`/`make_bumper` shapes compile and
+  snapshot correctly on the native backend.
+
 ## [0.3.2] - 2026-12-16
 
 Lysogen deepening: the seven phases shipped through v0.3.0 are

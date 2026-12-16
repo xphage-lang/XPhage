@@ -1,0 +1,4 @@
+pulse main() {
+    yield 1
+    beam 2
+}

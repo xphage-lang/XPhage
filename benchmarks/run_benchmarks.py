@@ -300,7 +300,7 @@ def main():
             binary, backend,
             os.path.join(BENCH, "capsule_loop_auto.xp"),
             extra=("--no-auto-capsule",))
-    for program in ("world_churn", "layout_soa"):
+    for program in ("world_churn", "layout_soa", "event_dispatch"):
         for backend, binary in backends:
             bench_variant(f"{program} [{backend}]", binary,
                           backend,

@@ -470,7 +470,7 @@ fi
 # Unsupported construct: hard error, no object, no fallback.
 rm -f "$WORK/agg.o"
 if "$XPHAGE" build --backend=lysogen --target=aarch64-linux-gnu \
-        --emit=obj -o "$WORK/agg" "$DIR/errors/event_emit.xp" \
+        --emit=obj -o "$WORK/agg" "$DIR/errors/yield.xp" \
         >"$WORK/build.log" 2>&1; then
     echo "  FAIL unsupported case emitted on AArch64 (expected hard error)"
     FAIL=$((FAIL+1))
