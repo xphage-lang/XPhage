@@ -161,7 +161,15 @@ struct Symbol {
     // store set above: a pushed/stored element whose
     // field closure differs (or is not visible) drops
     // that path, and an unprovable mutation of the Vec
-    // drops the whole map. `elem_field_tracked` separates
+    // drops the whole map. A nested container element
+    // contributes its own element summary under a `*.`
+    // path prefix (`*.score` = every element's element
+    // agrees on `score`), so
+    // `outer.values().get(i).get(k).score(..)` summarises
+    // by the same intersection; the store is a value
+    // copy, so mutating the inner container afterwards
+    // cannot reach the stored snapshot.
+    // `elem_field_tracked` separates
     // a provably-empty/consistent Vec/Map from one whose
     // elements were never visible (a parameter, a call
     // result): only the former may gain summaries by

@@ -1,0 +1,37 @@
+// Region inference for nested Map values()-element
+// closure chains: an inner Map stored in an outer Map
+// contributes its element summary under a `*.` path,
+// merged by intersection, so `outer.values().get(0)`,
+// `outer.get(k)`, an extracted inner Map and an
+// extracted Handler all summarise by the agreed
+// non-storing closure. The store is a value copy: a
+// storing handler set into the inner Map after it was
+// stored in the outer cannot reach the snapshot.
+flux saved: Vec<str> = spawn Vec<str> {}
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse main() {
+    shadow h = spawn Handler { score: |v: Vec<str>| v.len() }
+    shadow inner = spawn Map<str, Handler> {}
+    inner.set("a", h)
+    inner.set("b", h)
+    shadow outer = spawn Map<str, Map<str, Handler>> {}
+    outer.set("x", inner)
+    outer.set("y", inner)
+    shadow vs = outer.values()
+    shadow inners = vs.get(0)
+    shadow a = outer.get("x").get("a")
+    inner.set("c", spawn Handler { score: |v: Vec<str>| { saved = v
+        return v.len() } })
+    beam vs.len()
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam vs.get(0).get("a").score(users)
+        beam outer.values().get(1).get("b").score(users)
+        beam outer.get("y").get("a").score(users)
+        beam inners.get("b").score(users)
+        beam a.score(users)
+    }
+}

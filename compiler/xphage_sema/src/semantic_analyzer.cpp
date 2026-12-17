@@ -11063,20 +11063,22 @@ void SemanticAnalyzer::note_field_lambda_literals(
         }
     } else if (init->kind == NodeKind::CallExpr) {
         // Vec/Map element extraction: `shadow a =
-        // hs.get(0)` / `m.get(k)` / `m.values().get(0)`
-        // holds an element whose closure fields are the
-        // container's element summaries.
+        // hs.get(0)` / `m.get(k)` / `m.values().get(0)` /
+        // `outer.get(k).get(j)` holds an element whose
+        // closure fields are the container's element
+        // summaries (one `*.` level stripped per nested
+        // extraction).
         if (!init->children.empty() && init->children[0] &&
             init->children[0]->kind ==
                 NodeKind::MemberExpr &&
             init->children[0]->value == "get" &&
             !init->children[0]->children.empty() &&
             init->children[0]->children[0]) {
-            if (auto* src = elem_container_symbol(
-                    init->children[0]->children[0]))
-                if (src->elem_field_tracked)
-                    sym.field_lambda_literals =
-                        src->elem_field_lambda_literals;
+            std::map<std::string, ASTNodePtr> summary;
+            if (elem_summary_of(
+                    init->children[0]->children[0],
+                    summary))
+                sym.field_lambda_literals = summary;
             return;
         }
         // Returned receiver: `shadow a = h.me()` /
@@ -11135,6 +11137,29 @@ void SemanticAnalyzer::note_elem_field_literals(
             sym.elem_field_seen = src->elem_field_seen;
             sym.elem_field_lambda_literals =
                 src->elem_field_lambda_literals;
+            return;
+        }
+        // Nested-container extraction: `shadow inners =
+        // vs.get(0)` / `outer.get(k)` holds an element
+        // container whose own element summaries are the
+        // outer summary with one `*.` level stripped.
+        // `seen` is forced: the extracted container may
+        // already hold elements, so a later `set` into
+        // it may only intersect, never adopt afresh and
+        // summarise a pre-existing element by the new
+        // one's closure.
+        if (!init->children.empty() && init->children[0] &&
+            init->children[0]->kind ==
+                NodeKind::MemberExpr &&
+            init->children[0]->value == "get" &&
+            !init->children[0]->children.empty() &&
+            init->children[0]->children[0]) {
+            std::map<std::string, ASTNodePtr> summary;
+            if (elem_summary_of(init, summary)) {
+                sym.elem_field_tracked = true;
+                sym.elem_field_seen = true;
+                sym.elem_field_lambda_literals = summary;
+            }
         }
     }
 }
@@ -11144,6 +11169,21 @@ void SemanticAnalyzer::merge_elem_field_literals(
     if (!sym.elem_field_tracked) return;
     Symbol tmp;
     note_field_lambda_literals(tmp, elem);
+    // Nested container element: its own element summary
+    // joins under a `*.` prefix, so the intersection
+    // below keeps `*.score` only while every stored
+    // inner container agrees on it (an invisible inner
+    // container contributes no `*.` path and drops it).
+    // The store is a value copy, so mutating the inner
+    // container after storing cannot reach the snapshot
+    // this summary describes.
+    {
+        std::map<std::string, ASTNodePtr> inner;
+        if (elem_summary_of(elem, inner))
+            for (auto& kv : inner)
+                tmp.field_lambda_literals["*." + kv.first] =
+                    kv.second;
+    }
     if (!sym.elem_field_seen) {
         // First element into a provably fresh Vec/Map: adopt
         // its field summaries.
@@ -11200,6 +11240,51 @@ Symbol* SemanticAnalyzer::elem_container_symbol(
     return nullptr;
 }
 
+bool SemanticAnalyzer::elem_summary_of(
+    const ASTNodePtr& expr,
+    std::map<std::string, ASTNodePtr>& out) {
+    out.clear();
+    if (!expr) return false;
+    if (auto* sym = elem_container_symbol(expr)) {
+        if (!sym->elem_field_tracked) return false;
+        out = sym->elem_field_lambda_literals;
+        return true;
+    }
+    // `get` extraction from a tracked container: the
+    // extracted element's own element summary is the
+    // container summary with one `*.` level stripped
+    // (paths without the prefix describe the element's
+    // fields, not its elements, and do not carry over).
+    if (expr->kind == NodeKind::CallExpr &&
+        !expr->children.empty() && expr->children[0] &&
+        expr->children[0]->kind ==
+            NodeKind::MemberExpr &&
+        expr->children[0]->value == "get" &&
+        !expr->children[0]->children.empty() &&
+        expr->children[0]->children[0]) {
+        std::map<std::string, ASTNodePtr> outer;
+        if (!elem_summary_of(
+                expr->children[0]->children[0], outer))
+            return false;
+        for (auto& kv : outer)
+            if (kv.first.rfind("*.", 0) == 0)
+                out[kv.first.substr(2)] = kv.second;
+        return true;
+    }
+    // A fresh empty Vec/Map spawn holds no elements, so
+    // its element summary is tracked and empty.
+    if (expr->kind == NodeKind::SpawnExpr &&
+        expr->children.empty()) {
+        std::string base;
+        split_type_args(
+            fntype::strip_qualifiers(expr->value), base);
+        if (bare_type_name(base) == "Vec" ||
+            bare_type_name(base) == "Map")
+            return true;
+    }
+    return false;
+}
+
 ASTNodePtr SemanticAnalyzer::elem_field_lambda_of(
     const ASTNodePtr& get_call,
     const std::string& field_path) {
@@ -11212,13 +11297,12 @@ ASTNodePtr SemanticAnalyzer::elem_field_lambda_of(
         get_call->children[0]->children.empty() ||
         !get_call->children[0]->children[0])
         return nullptr;
-    auto* sym = elem_container_symbol(
-        get_call->children[0]->children[0]);
-    if (!sym || !sym->elem_field_tracked) return nullptr;
-    auto fit =
-        sym->elem_field_lambda_literals.find(field_path);
-    if (fit != sym->elem_field_lambda_literals.end())
-        return fit->second;
+    std::map<std::string, ASTNodePtr> summary;
+    if (!elem_summary_of(
+            get_call->children[0]->children[0], summary))
+        return nullptr;
+    auto fit = summary.find(field_path);
+    if (fit != summary.end()) return fit->second;
     return nullptr;
 }
 

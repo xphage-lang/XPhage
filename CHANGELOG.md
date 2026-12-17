@@ -25,6 +25,22 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for nested Map `values()`-element
+  closure chains: an inner Map stored in an outer Map
+  now contributes its element closure-field summary
+  under a `*.` path prefix, merged by the same
+  intersection (Andersen's element-insensitive
+  abstraction applied recursively through the
+  container read), so `outer.values().get(0).get(k)`,
+  `outer.get(k).get(j)`, an extracted inner Map and
+  an extracted Handler all summarise by the agreed
+  closure, and a non-storing one may read a capsule
+  aggregate. A storing inner element is XP3009
+  through the nested chain, disagreeing inner Maps
+  drop the nested summary, and a storing handler set
+  into the inner Map after it was stored cannot reach
+  the value-copy snapshot.
+
 - Mechanized enum str-payload in the Lean fragment:
   a tagged variant carrying one `str` payload (the
   `StrV(str)` shape) now joins the enum core —

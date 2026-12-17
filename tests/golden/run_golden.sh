@@ -1305,6 +1305,14 @@ check_eq "region inference: Map values()-element closure chain reads capsule agg
 1"
 check_eq "XP3009 capsule aggregate to storing Map values()-element closure" "$(err_code "$DIR/memory/err_capsule_closure_map_values_storing.xp")" "XP3009"
 check_eq "XP3009 pushing storing handler into values() snapshot loses summary" "$(err_code "$DIR/memory/err_capsule_closure_map_values_mixed.xp")" "XP3009"
+check_eq "region inference: nested Map values()-element closure chain reads capsule aggregate" "$(run "$DIR/memory/region_closure_map_values_nested.xp")" "2
+1
+1
+1
+1
+1"
+check_eq "XP3009 capsule aggregate to storing nested Map values()-element closure" "$(err_code "$DIR/memory/err_capsule_closure_map_values_nested_storing.xp")" "XP3009"
+check_eq "XP3009 disagreeing inner Maps lose nested values() summary" "$(err_code "$DIR/memory/err_capsule_closure_map_values_nested_mixed.xp")" "XP3009"
 check_eq "XP3009 element field assignment drops Vec-element closure summary" "$(err_code "$DIR/memory/err_capsule_closure_vec_elem_field_assign.xp")" "XP3009"
 check_eq "XP3009 branch-reassigned closure loses region summary at join" "$(err_code "$DIR/memory/err_capsule_closure_branch_reassign.xp")" "XP3009"
 check_eq "XP3009 method storing self on capsule receiver" "$(err_code "$DIR/memory/err_capsule_storing_method.xp")" "XP3009"

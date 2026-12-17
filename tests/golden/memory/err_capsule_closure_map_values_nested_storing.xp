@@ -1,0 +1,21 @@
+// A storing closure inside the inner Map is a real
+// escape through the nested values() chain too:
+// `vs.get(0).get("a").score(users)` summarises by the
+// inner element's actual field closure, XP3009.
+flux saved: Vec<str> = spawn Vec<str> {}
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse main() {
+    shadow inner = spawn Map<str, Handler> {}
+    inner.set("a", spawn Handler { score: |v: Vec<str>| { saved = v
+        return v.len() } })
+    shadow outer = spawn Map<str, Map<str, Handler>> {}
+    outer.set("x", inner)
+    shadow vs = outer.values()
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam vs.get(0).get("a").score(users)
+    }
+}

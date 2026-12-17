@@ -473,9 +473,18 @@ private:
     // by intersection, and read the visible field lambda
     // behind `hs.get(i).score` / `m.get(k).score` /
     // `m.values().get(i).score` / `shadow a = hs.get(i)`.
+    // Nested containers carry the element-of-element
+    // summary under a `*.` path prefix
+    // (`outer.values().get(i).get(k).score`), merged by
+    // the same intersection; value-copy store semantics
+    // mean a later mutation of the stored inner
+    // container cannot reach the stored snapshot.
     // `elem_container_symbol` resolves the tracked
     // container behind a binding or a Map `values()`
-    // snapshot projection.
+    // snapshot projection; `elem_summary_of` resolves
+    // the element summary behind a binding, a `values()`
+    // projection or a `get` extraction (stripping one
+    // `*.` level), returning false when untracked.
     void note_elem_field_literals(Symbol& sym,
                                   const ASTNodePtr& init);
     void merge_elem_field_literals(Symbol& sym,
@@ -485,6 +494,9 @@ private:
         const std::string& field_path);
     Symbol* elem_container_symbol(
         const ASTNodePtr& expr);
+    bool elem_summary_of(
+        const ASTNodePtr& expr,
+        std::map<std::string, ASTNodePtr>& out);
     // ── Lysogen Phase 6: Echo + FFI safety ───────────────────
     // Syntactic proof pass (runs before body checking, identical
     // for every backend, no runtime cost): a two-bit structural
