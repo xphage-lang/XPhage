@@ -6019,7 +6019,14 @@ theorem cb_guard_example :
    does).  A node whose render respects its dependency
    set (stores agreeing on the deps render alike) is
    proved unchanged by a write outside its deps, which
-   is what makes skipping its re-render sound.  An
+   is what makes skipping its re-render sound.  A
+   batch of writes (`fluxBatch`) lands in full before
+   the batch observer re-renders exactly the nodes
+   depending on a written cell, so no node renders a
+   half-updated store — the glitch of Cooper &
+   Krishnamurthi (ESOP 2006); batch composition,
+   last-write-wins, unwritten cells untouched and
+   disjoint batches commuting are proved.  An
    Echo/task child touching flux is XP3015 — flux is
    unsynchronized shared mutable state — modelled as
    the same checker shape as the zone core: snapshot,
@@ -6246,6 +6253,172 @@ theorem bound_node_rerenders {nodes : List VisionNode}
   by_cases h : changed < s.length
   · simp only [h, ↓reduceIte]; exact fluxSet_get_same h v
   · simp only [h, ↓reduceIte]; exact fluxSet_get_oob h v
+
+/-- A batch of flux writes applied as one step: every
+    assignment lands before the observer re-renders, so
+    a node depending on two written cells renders once
+    from the final store and never from a half-updated
+    one.  That half-updated render is the glitch of
+    Cooper & Krishnamurthi, "Embedding Dynamic Dataflow
+    in a Call-by-Value Language" (ESOP 2006) — a signal
+    recomputed before all of its inputs are up to date;
+    applying the writes first and notifying once is
+    this fragment's glitch-free core, in its own form.
+    Writes apply left to right, so a later write to a
+    cell wins over an earlier one in the same batch. -/
+def fluxBatch (s : FluxStore)
+    (ws : List (Nat × Int)) : FluxStore :=
+  ws.foldl (fun t w => fluxSet t w.1 w.2) s
+
+theorem fluxBatch_nil (s : FluxStore) :
+    fluxBatch s [] = s := rfl
+
+theorem fluxBatch_cons (s : FluxStore) (w : Nat × Int)
+    (ws : List (Nat × Int)) :
+    fluxBatch s (w :: ws) =
+      fluxBatch (fluxSet s w.1 w.2) ws := rfl
+
+theorem fluxBatch_singleton (s : FluxStore) (i : Nat)
+    (v : Int) :
+    fluxBatch s [(i, v)] = fluxSet s i v := rfl
+
+/-- Batches compose: two batches in sequence are one
+    concatenated batch, so grouping writes cannot
+    change the final store. -/
+theorem fluxBatch_append (s : FluxStore)
+    (ws us : List (Nat × Int)) :
+    fluxBatch s (ws ++ us) =
+      fluxBatch (fluxBatch s ws) us := by
+  induction ws generalizing s with
+  | nil => rfl
+  | cons w ws ih =>
+    simp only [List.cons_append, fluxBatch_cons]
+    exact ih _
+
+theorem fluxBatch_length (s : FluxStore)
+    (ws : List (Nat × Int)) :
+    (fluxBatch s ws).length = s.length := by
+  induction ws generalizing s with
+  | nil => rfl
+  | cons w ws ih =>
+    rw [fluxBatch_cons, ih, fluxSet_length]
+
+/-- A cell no write in the batch names reads exactly
+    as before the batch. -/
+theorem fluxBatch_get_of_not_mem {s : FluxStore}
+    {ws : List (Nat × Int)} {i : Nat}
+    (hi : i ∉ ws.map Prod.fst) :
+    fluxGet (fluxBatch s ws) i = fluxGet s i := by
+  induction ws generalizing s with
+  | nil => rfl
+  | cons w ws ih =>
+    rw [fluxBatch_cons,
+      ih (fun h => hi (List.mem_cons_of_mem _ h)),
+      fluxSet_get_other
+        (fun h => hi (by simp [← h]))]
+
+/-- The last write to a cell in a batch is the value
+    read back: earlier writes to it are overwritten
+    before any observer runs. -/
+theorem fluxBatch_get_append_last {s : FluxStore}
+    {ws : List (Nat × Int)} {i : Nat} {v : Int}
+    (hi : i < s.length) :
+    fluxGet (fluxBatch s (ws ++ [(i, v)])) i =
+      some v := by
+  rw [fluxBatch_append, fluxBatch_singleton]
+  exact fluxSet_get_same
+    (by rw [fluxBatch_length]; exact hi) v
+
+/-- A write to a cell outside a batch commutes with
+    the whole batch. -/
+theorem fluxSet_fluxBatch_comm {s : FluxStore}
+    {ws : List (Nat × Int)} {i : Nat} {v : Int}
+    (hi : i ∉ ws.map Prod.fst) :
+    fluxSet (fluxBatch s ws) i v =
+      fluxBatch (fluxSet s i v) ws := by
+  induction ws generalizing s with
+  | nil => rfl
+  | cons w ws ih =>
+    have hwi : w.1 ≠ i :=
+      fun h => hi (by simp [← h])
+    rw [fluxBatch_cons,
+      ih (fun h => hi (List.mem_cons_of_mem _ h)),
+      fluxBatch_cons, fluxSet_comm hwi]
+
+/-- Batches writing disjoint cells commute: their
+    relative order cannot change the final store. -/
+theorem fluxBatch_comm_of_disjoint {s : FluxStore}
+    {ws us : List (Nat × Int)}
+    (hdisj : ∀ w ∈ ws, ∀ u ∈ us, w.1 ≠ u.1) :
+    fluxBatch (fluxBatch s ws) us =
+      fluxBatch (fluxBatch s us) ws := by
+  induction us generalizing s with
+  | nil => rfl
+  | cons u us ih =>
+    have hu : u.1 ∉ ws.map Prod.fst := by
+      intro h
+      obtain ⟨w, hw, hwu⟩ := List.mem_map.mp h
+      exact hdisj w hw u List.mem_cons_self
+        (by rw [hwu])
+    rw [fluxBatch_cons, fluxBatch_cons,
+      fluxSet_fluxBatch_comm hu,
+      ih (fun w hw u' hu' =>
+        hdisj w hw u' (List.mem_cons_of_mem _ hu'))]
+
+/-- The batch observer: exactly the bound nodes
+    depending on at least one written cell re-render,
+    once, after every write has landed. -/
+def observerBatchRerender (nodes : List VisionNode)
+    (ws : List (Nat × Int)) : List VisionNode :=
+  nodes.filter fun n =>
+    decide (∃ w ∈ ws, w.1 ∈ n.deps)
+
+/-- Batch observer exactness: a node re-renders after
+    a batch iff it is bound and depends on a written
+    cell — nothing unrelated, nothing bound missed. -/
+theorem mem_observerBatchRerender
+    {nodes : List VisionNode} {ws : List (Nat × Int)}
+    {n : VisionNode} :
+    n ∈ observerBatchRerender nodes ws ↔
+      n ∈ nodes ∧ ∃ w ∈ ws, w.1 ∈ n.deps := by
+  simp [observerBatchRerender]
+
+/-- Skipping is sound for a batch: a
+    dependency-respecting node depending on no written
+    cell renders the same after the batch, so leaving
+    it alone cannot show stale output. -/
+theorem render_unchanged_of_batch_not_dep
+    {n : VisionNode} (hr : DepRespect n)
+    {ws : List (Nat × Int)}
+    (hnd : ∀ w ∈ ws, w.1 ∉ n.deps) (s : FluxStore) :
+    n.render (fluxBatch s ws) = n.render s := by
+  apply hr
+  intro i hi
+  apply fluxBatch_get_of_not_mem
+  intro hmem
+  obtain ⟨w, hw, hwi⟩ := List.mem_map.mp hmem
+  exact hnd w hw (by rw [hwi]; exact hi)
+
+/-- The batch example: a node bound to both written
+    cells re-renders and renders from the final store
+    (both new values, never a half-updated pair),
+    while a node bound elsewhere is left alone. -/
+theorem flux_batch_example :
+    let both : VisionNode :=
+      ⟨[0, 1], fun s =>
+        (fluxGet s 0).getD 0 + (fluxGet s 1).getD 0⟩
+    let other : VisionNode :=
+      ⟨[2], fun s => (fluxGet s 2).getD 0⟩
+    both ∈ observerBatchRerender [both, other]
+        [(0, 1), (1, 20)] ∧
+    other ∉ observerBatchRerender [both, other]
+        [(0, 1), (1, 20)] ∧
+    both.render (fluxBatch [0, 10, 7]
+        [(0, 1), (1, 20)]) = 21 ∧
+    other.render (fluxBatch [0, 10, 7]
+        [(0, 1), (1, 20)]) = 7 :=
+  ⟨by simp [observerBatchRerender],
+   by simp [observerBatchRerender], rfl, rfl⟩
 
 /-- What an Echo/task child may touch (XP3015):
     snapshot captures, channels and atomics cross;

@@ -191,8 +191,15 @@ What this is:
   whose dependency observer re-renders exactly the
   bound Vision nodes depending on the written cell, a
   dependency-respecting node outside the write is proved
-  unchanged so skipping it cannot show stale output, and
-  an Echo/task child touching flux is the XP3015 checker
+  unchanged so skipping it cannot show stale output; a
+  batch of writes lands in full before the batch observer
+  re-renders exactly the nodes depending on a written
+  cell, so no node renders a half-updated store — the
+  glitch of Cooper & Krishnamurthi, "Embedding Dynamic
+  Dataflow in a Call-by-Value Language" (ESOP 2006) —
+  with batch composition, last-write-wins, unwritten
+  cells untouched and disjoint batches commuting proved;
+  and an Echo/task child touching flux is the XP3015 checker
   core (snapshot/channel/atomic touches cross, flux
   never). A flux cell is a behaviour sampled at
   assignment points (Elliott & Hudak, ICFP 1997) and the
@@ -222,7 +229,7 @@ What this is not:
   handles beyond the `World<int>` core above,
   trust zones beyond the capability-list checker core
   above, tri-modular assembly beyond the signature/merge
-  checker core above, flux beyond the cell/observer/
+  checker core above, flux beyond the cell/observer/batch/
   XP3015 checker core above, and the rest of
   XPhage are outside the core. Their safety rests on the
   compiler's checks and the golden/native test suites, not on

@@ -25,6 +25,21 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Mechanized flux batch-write in the Lean fragment:
+  a batch of `flux` assignments now lands in full
+  before the batch observer re-renders exactly the
+  Vision nodes depending on a written cell, so no
+  node renders a half-updated store — the glitch of
+  Cooper & Krishnamurthi, "Embedding Dynamic Dataflow
+  in a Call-by-Value Language" (ESOP 2006), in this
+  fragment's own form. Batch composition,
+  last-write-wins, unwritten cells untouched,
+  disjoint batches commuting and skipping an
+  unrelated node soundly are proved, machine-checked
+  with no `sorry`; real rendering and the Fusion
+  engine are not modelled, and the fragment is still
+  not a whole-language proof.
+
 - Loan solver exhaustive-probe join: a probe naming
   every variant of an enum, or both bool arms, now
   guarantees some arm runs exactly like a wildcard arm
