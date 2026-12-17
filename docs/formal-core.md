@@ -83,9 +83,16 @@ What this is:
   join-order contract of `echo_scope_join` (futures as
   placeholders for delayed results, subject reduction
   for first-class futures: Ábrahám et al., J. Logic
-  Algebraic Programming 78, 2009); real threads,
-  cooperative cancellation and panic propagation are
-  not modelled. The typing judgment carries a region
+  Algebraic Programming 78, 2009). The cancellation
+  core, `echoCancelJoin`, mirrors
+  `echo_scope_cancel_join`: both `int -> int` children
+  observe the cancelled token (`1`, what
+  `echo_cancelled(token)` polls for) before joining in
+  spawn order, with token delivery and capsule
+  no-escape proved — cancel scopes inherited by nursery
+  children are the Trio design (Smith, Trio
+  documentation, reference-core). Real threads, polling
+  loops and panic propagation are not modelled. The typing judgment carries a region
   bound (the mechanized form of the inferred region
   signatures), and the file proves soundness — progress,
   preservation, and result region within bound — plus
@@ -108,7 +115,8 @@ What this is not:
   safety for XPhage.
 - **Not the whole language.** Floats, enums, traits,
   generics, Echo beyond the two-child nursery core above
-  (typed `EchoAgg` results, cancellation, channels),
+  (typed `EchoAgg` results, channels; cancellation only
+  as the two-child token core above),
   FFI, handles, trust zones, and the rest of
   XPhage are outside the core. Their safety rests on the
   compiler's checks and the golden/native test suites, not on

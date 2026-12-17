@@ -25,6 +25,14 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Mechanized Echo cancellation core: the Lean fragment now
+  covers `echoCancelJoin` — two `int -> int` children both
+  observe the cancelled token before a deterministic
+  spawn-order join, mirroring `echo_scope_cancel_join` —
+  with soundness, token-delivery and capsule no-escape
+  (XP3009) proved, no `sorry`. Real threads, polling and
+  panic propagation remain outside the fragment.
+
 - Loan solver loop-join kill: when a `for` loop over a
   literal non-empty range is guaranteed to run at least
   once, its body definitely reassigns a `mut_ref` loan on
