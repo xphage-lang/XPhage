@@ -140,6 +140,20 @@ of the release notes, not an afterthought.
   and mutually-recursive-builder benchmarks: runtime
   unchanged within noise (signature precision, not
   codegen); see benchmarks/RESULTS.md.
+- Mechanized fragment widened to calls (Lean 4, no
+  `sorry`): first-order pulse calls join the fragment —
+  a one-argument pulse defined and called in place
+  (`own`/`ref`/`mut_ref` argument mode), lexical capture
+  of the defining environment by snapshot, and recursive
+  calls bounded by evaluation fuel. Soundness
+  (progress-or-fuel-exhausted, preservation, region
+  bound) is proved by strong induction on fuel with a
+  step-indexed well-formed call stack; a borrowed call
+  may not return a region deeper than the call site, and
+  neither a fresh aggregate nor a captured capsule
+  binding escapes a capsule through a call. Closures are
+  not first-class values in the fragment yet, and this is
+  still a fragment proof, not whole-language.
 
 ### Fixed
 

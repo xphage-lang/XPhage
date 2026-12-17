@@ -7,9 +7,21 @@ docs/formal-core.md: int/bool/unit scalars, Vec<int>, str
 and a two-field rec forge, aggregates tagged with the
 capsule depth that allocated them, let/sequence/if,
 push/len/concat, field reads, probe on int (first-match
-arms plus wildcard), while with fuel, and capsule blocks.
-While is progress-or-fuel-exhausted: soundness is a
-disjunction with `FuelOut`, never a termination claim.  The
+arms plus wildcard), while with fuel, capsule blocks, and
+first-order pulse calls: `recCall` defines and calls a
+one-argument pulse (plain/`own`/`ref`/`mut_ref` argument
+mode) whose body captures the defining environment by
+snapshot and may call itself with `recur`; recursion is
+bounded by evaluation fuel.  Closures are not first-class
+values in this fragment yet — capture is lexical, through
+the call frame.  While and recursion are
+progress-or-fuel-exhausted: soundness is a disjunction
+with `FuelOut`, never a termination claim.  A `ref`/
+`mut_ref` call may not return a value from a region deeper
+than the call site (the mechanized form of the borrow-
+return origin rule); a frame re-enters at its defining
+capsule depth, so a recursive call inside a capsule still
+allocates its result in the caller's region.  The
 typing judgment carries a region bound — the deepest capsule
 region the result may live in — which is the mechanized form
 of the compiler's inferred region signatures: a fresh
@@ -29,6 +41,19 @@ namespace XPhageCore
 
 inductive Ty where
   | int | bool | vec | str | forge | unit
+  /-- Pulse signature in a context: argument type and region
+      bound, result type and region bound.  No value has
+      this type; it only names a callable frame. -/
+  | fun (ta : Ty) (ba : Nat) (tb : Ty) (bb : Nat)
+  deriving DecidableEq, Repr
+
+def Ty.isFun : Ty → Bool
+  | .fun _ _ _ _ => true
+  | _ => false
+
+/-- Argument mode at a call boundary. -/
+inductive Mode where
+  | own | ref | mutRef
   deriving DecidableEq, Repr
 
 inductive Val where
@@ -77,11 +102,34 @@ inductive Expr where
   | probe (s : Expr) (l1 : Int) (e1 : Expr) (l2 : Int)
       (e2 w : Expr)
   | whileFuel (fuel : Nat) (c b : Expr)
+  /-- Define pulse `f` with parameter `x` and call it once;
+      the body captures the current environment. -/
+  | recCall (mode : Mode) (f x : String) (body arg : Expr)
+  /-- Recursive call of the enclosing pulse `f`. -/
+  | recur (f : String) (arg : Expr)
   deriving Repr
 
 abbrev Env := List (String × Val)
 /-- name, type, region bound of the bound value -/
 abbrev Ctx := List (String × Ty × Nat)
+
+/-- A call frame: the pulse body plus the environment and
+    stack it captured at its definition, and the capsule
+    depth it allocates its result in. -/
+structure Frame where
+  name : String
+  param : String
+  body : Expr
+  capEnv : Env
+  capStack : List Frame
+  depth : Nat
+
+abbrev Stack := List Frame
+
+def lookupFrame : Stack → String → Option Frame
+  | [], _ => none
+  | fr :: rest, f =>
+      if fr.name = f then some fr else lookupFrame rest f
 
 def lookupVal : Env → String → Option Val
   | [], _ => none
@@ -91,84 +139,110 @@ def lookupCtx : Ctx → String → Option (Ty × Nat)
   | [], _ => none
   | (y, t, r) :: rest, x => if y = x then some (t, r) else lookupCtx rest x
 
-/-- Big-step evaluation at capsule depth `d`.  `vecLit`
-    allocates in the current region; `capsule` evaluates its
-    body one region deeper.  Failure (`none`) is getting
-    stuck: unbound variable or a type mismatch. -/
-def eval : Nat → Env → Expr → Option Val
-  | _, _, .litInt n => some (.int n)
-  | _, _, .litBool b => some (.bool b)
-  | _, _, .unit => some .unit
-  | d, _, .vecLit xs => some (.vec d xs)
-  | d, _, .strLit s => some (.str d s)
-  | d, env, .concat a b =>
-      match eval d env a, eval d env b with
+/-- Big-step evaluation.  `fuel` bounds recursive calls
+    (`recur` consumes one); every other construct passes it
+    through, and `whileFuel` carries its own fuel.  `d` is
+    the capsule depth: `vecLit` allocates in the current
+    region, `capsule` evaluates its body one region deeper,
+    a call body allocates at the call depth, and `recur`
+    re-enters the frame at its defining depth.  Failure
+    (`none`) is getting stuck or running out of fuel. -/
+def eval : Nat → Nat → Env → Stack → Expr → Option Val
+  | _, _, _, _, .litInt n => some (.int n)
+  | _, _, _, _, .litBool b => some (.bool b)
+  | _, _, _, _, .unit => some .unit
+  | _, d, _, _, .vecLit xs => some (.vec d xs)
+  | _, d, _, _, .strLit s => some (.str d s)
+  | fuel, d, env, stack, .concat a b =>
+      match eval fuel d env stack a, eval fuel d env stack b with
       | some (.str r x), some (.str q y) =>
           some (.str (max r q) (x ++ y))
       | _, _ => none
-  | d, env, .recLit a b =>
-      match eval d env a, eval d env b with
+  | fuel, d, env, stack, .recLit a b =>
+      match eval fuel d env stack a, eval fuel d env stack b with
       | some (.int n), some (.bool b) => some (.forge d n b)
       | _, _ => none
-  | d, env, .fieldA a =>
-      match eval d env a with
+  | fuel, d, env, stack, .fieldA a =>
+      match eval fuel d env stack a with
       | some (.forge _ n _) => some (.int n)
       | _ => none
-  | d, env, .fieldB a =>
-      match eval d env a with
+  | fuel, d, env, stack, .fieldB a =>
+      match eval fuel d env stack a with
       | some (.forge _ _ b) => some (.bool b)
       | _ => none
-  | _, env, .var x => lookupVal env x
-  | d, env, .add a b =>
-      match eval d env a, eval d env b with
+  | _, _, env, _, .var x => lookupVal env x
+  | fuel, d, env, stack, .add a b =>
+      match eval fuel d env stack a, eval fuel d env stack b with
       | some (.int m), some (.int n) => some (.int (m + n))
       | _, _ => none
-  | d, env, .len a =>
-      match eval d env a with
+  | fuel, d, env, stack, .len a =>
+      match eval fuel d env stack a with
       | some (.vec _ xs) => some (.int xs.length)
       | some (.str _ s) => some (.int s.length)
       | _ => none
-  | d, env, .push a b =>
-      match eval d env a, eval d env b with
+  | fuel, d, env, stack, .push a b =>
+      match eval fuel d env stack a, eval fuel d env stack b with
       | some (.vec r xs), some (.int n) => some (.vec r (xs ++ [n]))
       | _, _ => none
-  | d, env, .ifE c t e =>
-      match eval d env c with
-      | some (.bool true) => eval d env t
-      | some (.bool false) => eval d env e
+  | fuel, d, env, stack, .ifE c t e =>
+      match eval fuel d env stack c with
+      | some (.bool true) => eval fuel d env stack t
+      | some (.bool false) => eval fuel d env stack e
       | _ => none
-  | d, env, .letIn x a b =>
-      match eval d env a with
-      | some v => eval d ((x, v) :: env) b
+  | fuel, d, env, stack, .letIn x a b =>
+      match eval fuel d env stack a with
+      | some v => eval fuel d ((x, v) :: env) stack b
       | none => none
-  | d, env, .seq a b =>
-      match eval d env a with
-      | some _ => eval d env b
+  | fuel, d, env, stack, .seq a b =>
+      match eval fuel d env stack a with
+      | some _ => eval fuel d env stack b
       | none => none
-  | d, env, .capsule a => eval (d + 1) env a
-  | d, env, .probe s l1 e1 l2 e2 w =>
-      match eval d env s with
+  | fuel, d, env, stack, .capsule a =>
+      eval fuel (d + 1) env stack a
+  | fuel, d, env, stack, .probe s l1 e1 l2 e2 w =>
+      match eval fuel d env stack s with
       | some (.int n) =>
-          if n = l1 then eval d env e1
-          else if n = l2 then eval d env e2
-          else eval d env w
+          if n = l1 then eval fuel d env stack e1
+          else if n = l2 then eval fuel d env stack e2
+          else eval fuel d env stack w
       | _ => none
-  | d, env, .whileFuel 0 c _ =>
-      match eval d env c with
+  | fuel, d, env, stack, .whileFuel 0 c _ =>
+      match eval fuel d env stack c with
       | some (.bool false) => some .unit
       | _ => none
-  | d, env, .whileFuel (f + 1) c b =>
-      match eval d env c with
+  | fuel, d, env, stack, .whileFuel (f + 1) c b =>
+      match eval fuel d env stack c with
       | some (.bool false) => some .unit
       | some (.bool true) =>
-          match eval d env b with
-          | some _ => eval d env (.whileFuel f c b)
+          match eval fuel d env stack b with
+          | some _ => eval fuel d env stack (.whileFuel f c b)
           | none => none
       | _ => none
-termination_by _ _ e => sizeOf e
-decreasing_by all_goals (simp_wf; try omega)
+  | fuel, d, env, stack, .recCall _ f x body arg =>
+      match eval fuel d env stack arg with
+      | some v =>
+          eval fuel d ((x, v) :: env)
+            ({ name := f, param := x, body := body,
+               capEnv := env, capStack := stack,
+               depth := d } :: stack) body
+      | none => none
+  | 0, _, _, _, .recur _ _ => none
+  | fuel + 1, d, env, stack, .recur f arg =>
+      match eval (fuel + 1) d env stack arg,
+            lookupFrame stack f with
+      | some v, some fr =>
+          eval fuel fr.depth ((fr.param, v) :: fr.capEnv)
+            (fr :: fr.capStack) fr.body
+      | _, _ => none
+termination_by fuel _ _ _ e => (fuel, sizeOf e)
+decreasing_by
+  all_goals
+    (simp_wf
+     first
+       | (apply Prod.Lex.left; omega)
+       | (apply Prod.Lex.right; omega))
 
-/-- No `whileFuel` anywhere inside: progress is then
+/-- No `whileFuel` or call anywhere inside: progress is then
     unconditional (see `soundness_whileFree`). -/
 def whileFree : Expr → Bool
   | .litInt _ => true
@@ -191,89 +265,167 @@ def whileFree : Expr → Bool
   | .probe s _ e1 _ e2 w =>
       whileFree s && whileFree e1 && whileFree e2 && whileFree w
   | .whileFuel _ _ _ => false
+  | .recCall _ _ _ _ _ => false
+  | .recur _ _ => false
 
-/-- Evaluation ran out of while fuel on the path actually
-    taken.  This is the only way a well-typed program in the
-    fragment fails to produce a value; it is not getting
-    stuck, and no termination claim is made. -/
-inductive FuelOut : Nat → Env → Expr → Prop where
-  | concatL {d : Nat} {env : Env} {a b : Expr} : FuelOut d env a →
-      FuelOut d env (.concat a b)
-  | concatR {a b : Expr} {v : Val} :
-      eval d env a = some v → FuelOut d env b →
-      FuelOut d env (.concat a b)
-  | recLitL {d : Nat} {env : Env} {a b : Expr} : FuelOut d env a →
-      FuelOut d env (.recLit a b)
-  | recLitR {a b : Expr} {v : Val} :
-      eval d env a = some v → FuelOut d env b →
-      FuelOut d env (.recLit a b)
-  | fieldA {d : Nat} {env : Env} {a : Expr} : FuelOut d env a →
-      FuelOut d env (.fieldA a)
-  | fieldB {d : Nat} {env : Env} {a : Expr} : FuelOut d env a →
-      FuelOut d env (.fieldB a)
-  | addL {d : Nat} {env : Env} {a b : Expr} : FuelOut d env a → FuelOut d env (.add a b)
-  | addR {a b : Expr} {v : Val} :
-      eval d env a = some v → FuelOut d env b →
-      FuelOut d env (.add a b)
-  | len {d : Nat} {env : Env} {a : Expr} : FuelOut d env a → FuelOut d env (.len a)
-  | pushL {d : Nat} {env : Env} {a b : Expr} : FuelOut d env a →
-      FuelOut d env (.push a b)
-  | pushR {a b : Expr} {v : Val} :
-      eval d env a = some v → FuelOut d env b →
-      FuelOut d env (.push a b)
-  | ifC {d : Nat} {env : Env} {c t e : Expr} : FuelOut d env c →
-      FuelOut d env (.ifE c t e)
-  | ifT {d : Nat} {env : Env} {c t e : Expr} :
-      eval d env c = some (.bool true) → FuelOut d env t →
-      FuelOut d env (.ifE c t e)
-  | ifE {d : Nat} {env : Env} {c t e : Expr} :
-      eval d env c = some (.bool false) → FuelOut d env e →
-      FuelOut d env (.ifE c t e)
-  | letA {x : String} {a b : Expr} : FuelOut d env a →
-      FuelOut d env (.letIn x a b)
-  | letB {x : String} {a b : Expr} {v : Val} :
-      eval d env a = some v → FuelOut d ((x, v) :: env) b →
-      FuelOut d env (.letIn x a b)
-  | seqL {d : Nat} {env : Env} {a b : Expr} : FuelOut d env a → FuelOut d env (.seq a b)
-  | seqR {a b : Expr} {v : Val} :
-      eval d env a = some v → FuelOut d env b →
-      FuelOut d env (.seq a b)
-  | capsule {d : Nat} {env : Env} {a : Expr} : FuelOut (d + 1) env a →
-      FuelOut d env (.capsule a)
-  | probeS {s e1 e2 w : Expr} {l1 l2 : Int} :
-      FuelOut d env s → FuelOut d env (.probe s l1 e1 l2 e2 w)
-  | probe1 {s e1 e2 w : Expr} {l1 l2 : Int} :
-      eval d env s = some (.int l1) → FuelOut d env e1 →
-      FuelOut d env (.probe s l1 e1 l2 e2 w)
-  | probe2 {s e1 e2 w : Expr} {l1 l2 : Int} :
-      eval d env s = some (.int l2) → l2 ≠ l1 →
-      FuelOut d env e2 → FuelOut d env (.probe s l1 e1 l2 e2 w)
-  | probeW {s e1 e2 w : Expr} {l1 l2 n : Int} :
-      eval d env s = some (.int n) → n ≠ l1 → n ≠ l2 →
-      FuelOut d env w → FuelOut d env (.probe s l1 e1 l2 e2 w)
-  | whileCond {f : Nat} {c b : Expr} : FuelOut d env c →
-      FuelOut d env (.whileFuel f c b)
-  | whileZero {d : Nat} {env : Env} {c b : Expr} :
-      eval d env c = some (.bool true) →
-      FuelOut d env (.whileFuel 0 c b)
-  | whileBody {f : Nat} {c b : Expr} :
-      eval d env c = some (.bool true) → FuelOut d env b →
-      FuelOut d env (.whileFuel (f + 1) c b)
-  | whileSucc {f : Nat} {c b : Expr} {v : Val} :
-      eval d env c = some (.bool true) →
-      eval d env b = some v →
-      FuelOut d env (.whileFuel f c b) →
-      FuelOut d env (.whileFuel (f + 1) c b)
+/-- Evaluation ran out of fuel on the path actually taken:
+    while fuel, or recursion fuel at a `recur`.  This is
+    the only way a well-typed program in the fragment fails
+    to produce a value; it is not getting stuck, and no
+    termination claim is made. -/
+inductive FuelOut : Nat → Nat → Env → Stack → Expr → Prop where
+  | concatL {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.concat a b)
+  | concatR {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} {v : Val} :
+      eval fuel d env stack a = some v →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack (.concat a b)
+  | recLitL {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.recLit a b)
+  | recLitR {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} {v : Val} :
+      eval fuel d env stack a = some v →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack (.recLit a b)
+  | fieldA {fuel d : Nat} {env : Env} {stack : Stack}
+      {a : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.fieldA a)
+  | fieldB {fuel d : Nat} {env : Env} {stack : Stack}
+      {a : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.fieldB a)
+  | addL {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.add a b)
+  | addR {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} {v : Val} :
+      eval fuel d env stack a = some v →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack (.add a b)
+  | len {fuel d : Nat} {env : Env} {stack : Stack}
+      {a : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.len a)
+  | pushL {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.push a b)
+  | pushR {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} {v : Val} :
+      eval fuel d env stack a = some v →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack (.push a b)
+  | ifC {fuel d : Nat} {env : Env} {stack : Stack}
+      {c t e : Expr} : FuelOut fuel d env stack c →
+      FuelOut fuel d env stack (.ifE c t e)
+  | ifT {fuel d : Nat} {env : Env} {stack : Stack}
+      {c t e : Expr} :
+      eval fuel d env stack c = some (.bool true) →
+      FuelOut fuel d env stack t →
+      FuelOut fuel d env stack (.ifE c t e)
+  | ifE {fuel d : Nat} {env : Env} {stack : Stack}
+      {c t e : Expr} :
+      eval fuel d env stack c = some (.bool false) →
+      FuelOut fuel d env stack e →
+      FuelOut fuel d env stack (.ifE c t e)
+  | letA {fuel d : Nat} {env : Env} {stack : Stack}
+      {x : String} {a b : Expr} :
+      FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.letIn x a b)
+  | letB {fuel d : Nat} {env : Env} {stack : Stack}
+      {x : String} {a b : Expr} {v : Val} :
+      eval fuel d env stack a = some v →
+      FuelOut fuel d ((x, v) :: env) stack b →
+      FuelOut fuel d env stack (.letIn x a b)
+  | seqL {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.seq a b)
+  | seqR {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} {v : Val} :
+      eval fuel d env stack a = some v →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack (.seq a b)
+  | capsule {fuel d : Nat} {env : Env} {stack : Stack}
+      {a : Expr} : FuelOut fuel (d + 1) env stack a →
+      FuelOut fuel d env stack (.capsule a)
+  | probeS {fuel d : Nat} {env : Env} {stack : Stack}
+      {s e1 e2 w : Expr} {l1 l2 : Int} :
+      FuelOut fuel d env stack s →
+      FuelOut fuel d env stack (.probe s l1 e1 l2 e2 w)
+  | probe1 {fuel d : Nat} {env : Env} {stack : Stack}
+      {s e1 e2 w : Expr} {l1 l2 : Int} :
+      eval fuel d env stack s = some (.int l1) →
+      FuelOut fuel d env stack e1 →
+      FuelOut fuel d env stack (.probe s l1 e1 l2 e2 w)
+  | probe2 {fuel d : Nat} {env : Env} {stack : Stack}
+      {s e1 e2 w : Expr} {l1 l2 : Int} :
+      eval fuel d env stack s = some (.int l2) → l2 ≠ l1 →
+      FuelOut fuel d env stack e2 →
+      FuelOut fuel d env stack (.probe s l1 e1 l2 e2 w)
+  | probeW {fuel d : Nat} {env : Env} {stack : Stack}
+      {s e1 e2 w : Expr} {l1 l2 n : Int} :
+      eval fuel d env stack s = some (.int n) →
+      n ≠ l1 → n ≠ l2 →
+      FuelOut fuel d env stack w →
+      FuelOut fuel d env stack (.probe s l1 e1 l2 e2 w)
+  | whileCond {fuel d f : Nat} {env : Env} {stack : Stack}
+      {c b : Expr} : FuelOut fuel d env stack c →
+      FuelOut fuel d env stack (.whileFuel f c b)
+  | whileZero {fuel d : Nat} {env : Env} {stack : Stack}
+      {c b : Expr} :
+      eval fuel d env stack c = some (.bool true) →
+      FuelOut fuel d env stack (.whileFuel 0 c b)
+  | whileBody {fuel d f : Nat} {env : Env} {stack : Stack}
+      {c b : Expr} :
+      eval fuel d env stack c = some (.bool true) →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack (.whileFuel (f + 1) c b)
+  | whileSucc {fuel d f : Nat} {env : Env} {stack : Stack}
+      {c b : Expr} {v : Val} :
+      eval fuel d env stack c = some (.bool true) →
+      eval fuel d env stack b = some v →
+      FuelOut fuel d env stack (.whileFuel f c b) →
+      FuelOut fuel d env stack (.whileFuel (f + 1) c b)
+  | recCallArg {fuel d : Nat} {env : Env} {stack : Stack}
+      {mode : Mode} {f x : String} {body arg : Expr} :
+      FuelOut fuel d env stack arg →
+      FuelOut fuel d env stack (.recCall mode f x body arg)
+  | recCallBody {fuel d : Nat} {env : Env} {stack : Stack}
+      {mode : Mode} {f x : String} {body arg : Expr}
+      {v : Val} :
+      eval fuel d env stack arg = some v →
+      FuelOut fuel d ((x, v) :: env)
+        ({ name := f, param := x, body := body,
+           capEnv := env, capStack := stack,
+           depth := d } :: stack) body →
+      FuelOut fuel d env stack (.recCall mode f x body arg)
+  | recurZero {d : Nat} {env : Env} {stack : Stack}
+      {f : String} {arg : Expr} :
+      FuelOut 0 d env stack (.recur f arg)
+  | recurArg {fuel d : Nat} {env : Env} {stack : Stack}
+      {f : String} {arg : Expr} :
+      FuelOut (fuel + 1) d env stack arg →
+      FuelOut (fuel + 1) d env stack (.recur f arg)
+  | recurBody {fuel d : Nat} {env : Env} {stack : Stack}
+      {f : String} {arg : Expr} {v : Val} {fr : Frame} :
+      eval (fuel + 1) d env stack arg = some v →
+      lookupFrame stack f = some fr →
+      FuelOut fuel fr.depth ((fr.param, v) :: fr.capEnv)
+        (fr :: fr.capStack) fr.body →
+      FuelOut (fuel + 1) d env stack (.recur f arg)
 
 /-- Soundness result: a value of the right type within the
     region bound, or fuel exhaustion on the taken path. -/
-abbrev SoundRes (d : Nat) (env : Env) (e : Expr) (ty : Ty)
-    (bound : Nat) : Prop :=
-  (∃ v, eval d env e = some v ∧ v.ty = ty ∧ v.region ≤ bound) ∨
-    FuelOut d env e
+abbrev SoundRes (fuel d : Nat) (env : Env) (stack : Stack)
+    (e : Expr) (ty : Ty) (bound : Nat) : Prop :=
+  (∃ v, eval fuel d env stack e = some v ∧ v.ty = ty ∧
+      v.region ≤ bound) ∨
+    FuelOut fuel d env stack e
 
-theorem fuelOut_contains_while {d : Nat} {env : Env} {e : Expr}
-    (h : FuelOut d env e) : whileFree e = false := by
+theorem fuelOut_contains_while {fuel d : Nat} {env : Env}
+    {stack : Stack} {e : Expr}
+    (h : FuelOut fuel d env stack e) :
+    whileFree e = false := by
   induction h <;> simp [whileFree, *]
 
 /-- `Typed d ctx e ty bound`: at capsule depth `d`, `e` has
@@ -303,7 +455,7 @@ inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
       Typed d ctx a .forge ba →
       Typed d ctx (.fieldB a) .bool 0
   | var {d : Nat} {ctx : Ctx} {x : String} {ty : Ty} {r : Nat} :
-      lookupCtx ctx x = some (ty, r) →
+      lookupCtx ctx x = some (ty, r) → ty.isFun = false →
       Typed d ctx (.var x) ty r
   | add {d : Nat} {ctx : Ctx} {a b : Expr} {ba bb : Nat} :
       Typed d ctx a .int ba → Typed d ctx b .int bb →
@@ -345,18 +497,42 @@ inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
         {bc bb : Nat} :
       Typed d ctx c .bool bc → Typed d ctx b .unit bb →
       Typed d ctx (.whileFuel fuel c b) .unit 0
+  /-- Call: the body is typed with the pulse signature and
+      the parameter in scope, over the captured context.
+      `own` may return the argument's region; a borrowed
+      (`ref`/`mut_ref`) call may not return a region deeper
+      than the call site. -/
+  | recCall {d : Nat} {ctx : Ctx} {mode : Mode}
+        {f x : String} {body arg : Expr}
+        {ta tb : Ty} {barg bb : Nat} :
+      Typed d ctx arg ta barg →
+      Typed d ((f, .fun ta barg tb bb, 0) ::
+        (x, ta, barg) :: ctx) body tb bb →
+      (mode = .own ∨ bb ≤ d) → ta.isFun = false →
+      Typed d ctx (.recCall mode f x body arg) tb bb
+  /-- Recursive call: the argument region must fit the
+      signature's parameter bound. -/
+  | recur {d : Nat} {ctx : Ctx} {f : String} {arg : Expr}
+        {ta tb : Ty} {ba bb barg : Nat} :
+      lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
+      Typed d ctx arg ta barg → barg ≤ ba →
+      Typed d ctx (.recur f arg) tb bb
 
 /-- Environment agrees with the context: every binding is
     present, correctly typed, and within its region bound. -/
 def EnvWF (ctx : Ctx) (env : Env) : Prop :=
   ∀ x ty r, lookupCtx ctx x = some (ty, r) →
+    ty.isFun = false →
     ∃ v, lookupVal env x = some v ∧ v.ty = ty ∧ v.region ≤ r
+
+theorem val_ty_not_fun (v : Val) : v.ty.isFun = false := by
+  cases v <;> rfl
 
 theorem envWF_cons {ctx : Ctx} {env : Env} {x : String}
     {ty : Ty} {r : Nat} {v : Val}
     (h : EnvWF ctx env) (hty : v.ty = ty) (hr : v.region ≤ r) :
     EnvWF ((x, ty, r) :: ctx) ((x, v) :: env) := by
-  intro y ty' r' hy
+  intro y ty' r' hy hfun
   simp only [lookupCtx] at hy
   by_cases hxy : x = y
   · subst hxy
@@ -367,18 +543,178 @@ theorem envWF_cons {ctx : Ctx} {env : Env} {x : String}
     exact ⟨v, by simp [lookupVal], hty, hr⟩
   · have hne : ¬ (x = y) := hxy
     simp only [hne, ite_false] at hy
-    obtain ⟨w, hw, hwt, hwr⟩ := h y ty' r' hy
+    obtain ⟨w, hw, hwt, hwr⟩ := h y ty' r' hy hfun
     exact ⟨w, by simp [lookupVal, hne, hw], hwt, hwr⟩
+
+/-- A pulse signature in the context needs no value. -/
+theorem envWF_cons_fun {ctx : Ctx} {env : Env} {f : String}
+    {ta tb : Ty} {ba bb : Nat}
+    (h : EnvWF ctx env) :
+    EnvWF ((f, .fun ta ba tb bb, 0) :: ctx) env := by
+  intro y ty' r' hy hfun
+  simp only [lookupCtx] at hy
+  by_cases hfy : f = y
+  · subst hfy
+    simp only [ite_true] at hy
+    injection hy with h1
+    injection h1 with h2 _
+    subst h2
+    simp [Ty.isFun] at hfun
+  · have hne : ¬ (f = y) := hfy
+    simp only [hne, ite_false] at hy
+    exact h y ty' r' hy hfun
+
+/-- Step-indexed stack well-formedness: at fuel `n + 1`,
+    every pulse signature in the context resolves to a
+    frame whose body is typed over its captured context,
+    whose captured environment is well-formed, and whose
+    captured stack is well-formed at fuel `n`.  The index
+    is what makes the recursive definition legitimate and
+    matches the fuel `recur` consumes. -/
+def StackWF : Nat → Ctx → Stack → Prop
+  | 0, _, _ => True
+  | n + 1, ctx, stack =>
+      ∀ f ta ba tb bb,
+        lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
+        ∃ fr capCtx, lookupFrame stack f = some fr ∧
+          Typed fr.depth
+            ((f, .fun ta ba tb bb, 0) ::
+              (fr.param, ta, ba) :: capCtx) fr.body tb bb ∧
+          EnvWF capCtx fr.capEnv ∧
+          StackWF n capCtx fr.capStack
+
+theorem stackWF_mono {n : Nat} {ctx : Ctx} {stack : Stack} :
+    StackWF (n + 1) ctx stack → StackWF n ctx stack := by
+  induction n generalizing ctx stack with
+  | zero => intro _; trivial
+  | succ n ih =>
+      intro h f ta ba tb bb hlook
+      obtain ⟨fr, capCtx, hfr, hbody, henv, hcap⟩ :=
+        h f ta ba tb bb hlook
+      exact ⟨fr, capCtx, hfr, hbody, henv, ih hcap⟩
+
+/-- Binding a plain (non-pulse) variable preserves stack
+    well-formedness. -/
+theorem stackWF_cons_var {n : Nat} {ctx : Ctx}
+    {stack : Stack} {x : String} {ta : Ty} {ba : Nat}
+    (hta : ta.isFun = false) (hstack : StackWF n ctx stack) :
+    StackWF n ((x, ta, ba) :: ctx) stack := by
+  cases n with
+  | zero => trivial
+  | succ n =>
+      intro g ga gba gb gbb hlook
+      by_cases hgx : g = x
+      · subst hgx
+        simp only [lookupCtx, ite_true] at hlook
+        injection hlook with h1
+        injection h1 with h2 _
+        rw [h2] at hta
+        simp [Ty.isFun] at hta
+      · have hne : ¬ (x = g) := fun h => hgx h.symm
+        simp only [lookupCtx, hne, ite_false] at hlook
+        exact hstack g ga gba gb gbb hlook
+
+/-- Pushing a call frame preserves stack well-formedness:
+    the new signature resolves to the new frame, older
+    signatures resolve as before (shadowing included). -/
+theorem stackWF_recCall {n d : Nat} {ctx : Ctx} {env : Env}
+    {stack : Stack} {f x : String} {body : Expr}
+    {ta tb : Ty} {ba bb : Nat}
+    (hbody : Typed d ((f, .fun ta ba tb bb, 0) ::
+      (x, ta, ba) :: ctx) body tb bb)
+    (hta : ta.isFun = false) (henv : EnvWF ctx env)
+    (hstack : StackWF n ctx stack) :
+    StackWF n ((f, .fun ta ba tb bb, 0) :: (x, ta, ba) :: ctx)
+      ({ name := f, param := x, body := body, capEnv := env,
+         capStack := stack, depth := d } :: stack) := by
+  cases n with
+  | zero => trivial
+  | succ n =>
+      intro g ga gba gb gbb hlook
+      by_cases hgf : g = f
+      · subst hgf
+        simp only [lookupCtx, ite_true] at hlook
+        injection hlook with h1
+        injection h1 with h2 _
+        injection h2 with h3 h4 h5 h6
+        subst h3; subst h4; subst h5; subst h6
+        exact ⟨{ name := g, param := x, body := body,
+                  capEnv := env, capStack := stack,
+                  depth := d }, ctx,
+          by simp [lookupFrame], hbody, henv,
+          stackWF_mono hstack⟩
+      · have hne : ¬ (f = g) := fun h => hgf h.symm
+        simp only [lookupCtx, hne, ite_false] at hlook
+        by_cases hgx : g = x
+        · subst hgx
+          simp only [ite_true] at hlook
+          injection hlook with h1
+          injection h1 with h2 _
+          rw [h2] at hta
+          simp [Ty.isFun] at hta
+        · have hne2 : ¬ (x = g) := fun h => hgx h.symm
+          simp only [hne2, ite_false] at hlook
+          obtain ⟨fr, capCtx, hfr, hbody', henv', hcap⟩ :=
+            hstack g ga gba gb gbb hlook
+          exact ⟨fr, capCtx,
+            by simp [lookupFrame, hne, hfr], hbody', henv',
+            hcap⟩
+
+/-- The frame a lookup finds really has the looked-up name. -/
+theorem lookupFrame_name {stack : Stack} {f : String}
+    {fr : Frame} (h : lookupFrame stack f = some fr) :
+    fr.name = f := by
+  induction stack with
+  | nil => simp [lookupFrame] at h
+  | cons hd tl ih =>
+      simp only [lookupFrame] at h
+      by_cases hname : hd.name = f
+      · simp only [hname, ite_true] at h
+        injection h with h1
+        rw [← h1]; exact hname
+      · simp only [hname, ite_false] at h
+        exact ih h
+
+/-- Frame eta with a renamed head (the nested stack field
+    defeats definitional eta, so case on the frame). -/
+theorem frame_eta (fr : Frame) (f : String)
+    (hname : fr.name = f) :
+    fr = { name := f, param := fr.param, body := fr.body,
+           capEnv := fr.capEnv, capStack := fr.capStack,
+           depth := fr.depth } := by
+  cases fr with
+  | mk name param body capEnv capStack depth =>
+      simp only [] at hname ⊢
+      rw [← hname]
+
+/-- Re-entering a frame: its own stack, with itself pushed,
+    is well-formed for its body context. -/
+theorem stackWF_recur_frame {n : Nat} {capCtx : Ctx}
+    {f : String} {fr : Frame} {ta tb : Ty} {ba bb : Nat}
+    (hbody : Typed fr.depth
+      ((f, .fun ta ba tb bb, 0) ::
+        (fr.param, ta, ba) :: capCtx) fr.body tb bb)
+    (hta : ta.isFun = false) (henv : EnvWF capCtx fr.capEnv)
+    (hcap : StackWF n capCtx fr.capStack)
+    (hname : fr.name = f) :
+    StackWF n ((f, .fun ta ba tb bb, 0) ::
+      (fr.param, ta, ba) :: capCtx) (fr :: fr.capStack) := by
+  have h := stackWF_recCall hbody hta henv hcap
+  have hfr := frame_eta fr f hname
+  rw [congrArg (· :: fr.capStack) hfr]
+  exact h
 
 /-- Unary construct: propagate fuel exhaustion, else build
     the result from the sub-value. -/
-theorem unary_sound {d : Nat} {env : Env} {a e : Expr}
+theorem unary_sound {fuel d : Nat} {env : Env}
+    {stack : Stack} {a e : Expr}
     {ta ty : Ty} {ba bound : Nat}
-    (h : SoundRes d env a ta ba)
-    (mk : ∀ v, eval d env a = some v → v.ty = ta →
-      v.region ≤ ba → SoundRes d env e ty bound)
-    (prop : FuelOut d env a → FuelOut d env e) :
-    SoundRes d env e ty bound := by
+    (h : SoundRes fuel d env stack a ta ba)
+    (mk : ∀ v, eval fuel d env stack a = some v → v.ty = ta →
+      v.region ≤ ba → SoundRes fuel d env stack e ty bound)
+    (prop : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack e) :
+    SoundRes fuel d env stack e ty bound := by
   cases h with
   | inl h =>
       obtain ⟨v, hv, ht, hr⟩ := h
@@ -386,16 +722,22 @@ theorem unary_sound {d : Nat} {env : Env} {a e : Expr}
   | inr h => exact Or.inr (prop h)
 
 /-- Binary construct, left-to-right like `eval`. -/
-theorem binary_sound {d : Nat} {env : Env} {a b e : Expr}
+theorem binary_sound {fuel d : Nat} {env : Env}
+    {stack : Stack} {a b e : Expr}
     {ta tb ty : Ty} {ba bb bound : Nat}
-    (ha : SoundRes d env a ta ba) (hb : SoundRes d env b tb bb)
-    (mk : ∀ va, eval d env a = some va → va.ty = ta →
-      va.region ≤ ba → ∀ vb, eval d env b = some vb →
-      vb.ty = tb → vb.region ≤ bb → SoundRes d env e ty bound)
-    (propL : FuelOut d env a → FuelOut d env e)
-    (propR : ∀ va, eval d env a = some va → FuelOut d env b →
-      FuelOut d env e) :
-    SoundRes d env e ty bound := by
+    (ha : SoundRes fuel d env stack a ta ba)
+    (hb : SoundRes fuel d env stack b tb bb)
+    (mk : ∀ va, eval fuel d env stack a = some va →
+      va.ty = ta → va.region ≤ ba →
+      ∀ vb, eval fuel d env stack b = some vb →
+      vb.ty = tb → vb.region ≤ bb →
+      SoundRes fuel d env stack e ty bound)
+    (propL : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack e)
+    (propR : ∀ va, eval fuel d env stack a = some va →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack e) :
+    SoundRes fuel d env stack e ty bound := by
   cases ha with
   | inr h => exact Or.inr (propL h)
   | inl ha =>
@@ -408,32 +750,39 @@ theorem binary_sound {d : Nat} {env : Env} {a b e : Expr}
 
 /-- Soundness: progress-or-fuel-exhausted, preservation
     (result type), and region safety (result region within
-    the inferred bound), by induction on the typing
-    derivation — Wright–Felleisen syntactic soundness for
-    this fragment.  Probe branch joins take the max region
-    bound of the arms; while may exhaust its fuel, which is
-    reported as `FuelOut`, never as termination. -/
-theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
-    {e : Expr} {ty : Ty} {bound : Nat}
-    (ht : Typed d ctx e ty bound) (hwf : EnvWF ctx env) :
-    SoundRes d env e ty bound := by
-  revert hwf
-  induction ht generalizing env with
+    the inferred bound), by strong induction on recursion
+    fuel and induction on the typing derivation —
+    Wright–Felleisen syntactic soundness for this fragment.
+    Probe branch joins take the max region bound of the
+    arms; while and recursive calls may exhaust fuel, which
+    is reported as `FuelOut`, never as termination.  A call
+    body runs over its captured environment and stack; a
+    recursive call re-enters the frame at its defining
+    depth with one less fuel, which is where the strong
+    induction hypothesis is used. -/
+theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
+    {env : Env} {stack : Stack} {e : Expr} {ty : Ty}
+    {bound : Nat},
+    Typed d ctx e ty bound → EnvWF ctx env →
+    StackWF fuel ctx stack →
+    SoundRes fuel d env stack e ty bound := by
+  intro fuel
+  induction fuel using Nat.strongRecOn with
+  | ind fuel ihfuel =>
+      intro d ctx env stack e ty bound ht hwf hstack
+      induction ht generalizing env stack with
   | litInt d ctx n =>
-      intro _; exact Or.inl ⟨.int n, by simp [eval], rfl, Nat.zero_le _⟩
+      exact Or.inl ⟨.int n, by simp [eval], rfl, Nat.zero_le _⟩
   | litBool d ctx b =>
-      intro _; exact Or.inl ⟨.bool b, by simp [eval], rfl, Nat.zero_le _⟩
+      exact Or.inl ⟨.bool b, by simp [eval], rfl, Nat.zero_le _⟩
   | unit d ctx =>
-      intro _; exact Or.inl ⟨.unit, by simp [eval], rfl, Nat.zero_le _⟩
+      exact Or.inl ⟨.unit, by simp [eval], rfl, Nat.zero_le _⟩
   | vecLit d ctx xs =>
-      intro _
       exact Or.inl ⟨.vec d xs, by simp [eval], rfl, Nat.le_refl _⟩
   | strLit d ctx s =>
-      intro _
       exact Or.inl ⟨.str d s, by simp [eval], rfl, Nat.le_refl _⟩
   | concat _ _ iha ihb =>
-      intro hwf
-      refine binary_sound (iha hwf) (ihb hwf) ?_
+      refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
         FuelOut.concatL (fun _ hva h => FuelOut.concatR hva h)
       intro va hva hta hra vb hvb htb hrb
       cases va with
@@ -459,8 +808,7 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
       | forge r a b => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | recLit _ _ iha ihb =>
-      intro hwf
-      refine binary_sound (iha hwf) (ihb hwf) ?_
+      refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
         FuelOut.recLitL (fun _ hva h => FuelOut.recLitR hva h)
       intro va hva hta _ vb hvb htb _
       cases va with
@@ -480,8 +828,7 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
       | forge r a b => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | fieldA _ iha =>
-      intro hwf
-      refine unary_sound (iha hwf) ?_ FuelOut.fieldA
+      refine unary_sound (iha hwf hstack) ?_ FuelOut.fieldA
       intro va hva hta _
       cases va with
       | forge r n b =>
@@ -493,8 +840,7 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
       | str r s => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | fieldB _ iha =>
-      intro hwf
-      refine unary_sound (iha hwf) ?_ FuelOut.fieldB
+      refine unary_sound (iha hwf hstack) ?_ FuelOut.fieldB
       intro va hva hta _
       cases va with
       | forge r n b =>
@@ -505,13 +851,11 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
-  | var hlook =>
-      intro hwf
-      obtain ⟨v, hv, hty, hr⟩ := hwf _ _ _ hlook
+  | var hlook hfun =>
+      obtain ⟨v, hv, hty, hr⟩ := hwf _ _ _ hlook hfun
       exact Or.inl ⟨v, by simpa [eval] using hv, hty, hr⟩
   | add _ _ iha ihb =>
-      intro hwf
-      refine binary_sound (iha hwf) (ihb hwf) ?_
+      refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
         FuelOut.addL (fun _ hva h => FuelOut.addR hva h)
       intro va hva hta _ vb hvb htb _
       cases va with
@@ -531,8 +875,7 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
       | forge r a b => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | len _ iha =>
-      intro hwf
-      refine unary_sound (iha hwf) ?_ FuelOut.len
+      refine unary_sound (iha hwf hstack) ?_ FuelOut.len
       intro va hva hta _
       cases va with
       | vec r xs =>
@@ -544,8 +887,7 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
       | forge r a b => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | lenStr _ iha =>
-      intro hwf
-      refine unary_sound (iha hwf) ?_ FuelOut.len
+      refine unary_sound (iha hwf hstack) ?_ FuelOut.len
       intro va hva hta _
       cases va with
       | str r s =>
@@ -557,8 +899,7 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
       | forge r a b => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | push _ _ iha ihb =>
-      intro hwf
-      refine binary_sound (iha hwf) (ihb hwf) ?_
+      refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
         FuelOut.pushL (fun _ hva h => FuelOut.pushR hva h)
       intro va hva hta hra vb hvb htb _
       cases va with
@@ -579,8 +920,7 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
       | forge r a b => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | ifE _ _ _ ihc iht ihe =>
-      intro hwf
-      cases ihc hwf with
+      cases ihc hwf hstack with
       | inr h => exact Or.inr (FuelOut.ifC h)
       | inl hc =>
           obtain ⟨vc, hvc, htc, _⟩ := hc
@@ -588,7 +928,7 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
           | bool b =>
               cases b with
               | true =>
-                  cases iht hwf with
+                  cases iht hwf hstack with
                   | inr h => exact Or.inr (FuelOut.ifT hvc h)
                   | inl ht =>
                       obtain ⟨v, hv, hty, hr⟩ := ht
@@ -596,7 +936,7 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
                         hty, Nat.le_trans hr
                           (Nat.le_max_left _ _)⟩
               | false =>
-                  cases ihe hwf with
+                  cases ihe hwf hstack with
                   | inr h => exact Or.inr (FuelOut.ifE hvc h)
                   | inl he =>
                       obtain ⟨v, hv, hty, hr⟩ := he
@@ -609,37 +949,36 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
           | forge r a b => simp [Val.ty] at htc
           | unit => simp [Val.ty] at htc
   | letIn _ _ iha ihb =>
-      intro hwf
-      cases iha hwf with
+      cases iha hwf hstack with
       | inr h => exact Or.inr (FuelOut.letA h)
       | inl ha =>
           obtain ⟨va, hva, hta, hra⟩ := ha
-          cases ihb (envWF_cons hwf hta hra) with
+          cases ihb (envWF_cons hwf hta hra)
+              (stackWF_cons_var
+                (by rw [← hta]; exact val_ty_not_fun va)
+                hstack) with
           | inr h => exact Or.inr (FuelOut.letB hva h)
           | inl hb =>
               obtain ⟨v, hv, hty, hr⟩ := hb
               exact Or.inl ⟨v, by simp [eval, hva, hv], hty, hr⟩
   | seq _ _ iha ihb =>
-      intro hwf
-      cases iha hwf with
+      cases iha hwf hstack with
       | inr h => exact Or.inr (FuelOut.seqL h)
       | inl ha =>
           obtain ⟨va, hva, _, _⟩ := ha
-          cases ihb hwf with
+          cases ihb hwf hstack with
           | inr h => exact Or.inr (FuelOut.seqR hva h)
           | inl hb =>
               obtain ⟨v, hv, hty, hr⟩ := hb
               exact Or.inl ⟨v, by simp [eval, hva, hv], hty, hr⟩
   | capsule _ hle iha =>
-      intro hwf
-      cases iha hwf with
+      cases iha hwf hstack with
       | inr h => exact Or.inr (FuelOut.capsule h)
       | inl ha =>
           obtain ⟨v, hv, hty, hr⟩ := ha
           exact Or.inl ⟨v, by simpa [eval] using hv, hty, hr⟩
   | probe d ctx s l1 e1 l2 e2 w _ _ _ _ ihs ih1 ih2 ihw =>
-      intro hwf
-      cases ihs hwf with
+      cases ihs hwf hstack with
       | inr h => exact Or.inr (FuelOut.probeS h)
       | inl hs =>
           obtain ⟨vs, hvs, hts, _⟩ := hs
@@ -647,7 +986,7 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
           | int n =>
               by_cases h1 : n = l1
               · subst h1
-                cases ih1 hwf with
+                cases ih1 hwf hstack with
                 | inr h => exact Or.inr (FuelOut.probe1 hvs h)
                 | inl h1' =>
                     obtain ⟨v, hv, hty, hr⟩ := h1'
@@ -657,7 +996,7 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
                         (Nat.le_max_left _ _))⟩
               · by_cases h2 : n = l2
                 · subst h2
-                  cases ih2 hwf with
+                  cases ih2 hwf hstack with
                   | inr h =>
                       exact Or.inr (FuelOut.probe2 hvs h1 h)
                   | inl h2' =>
@@ -667,7 +1006,7 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
                         Nat.le_trans hr (Nat.le_trans
                           (Nat.le_max_right _ _)
                           (Nat.le_max_left _ _))⟩
-                · cases ihw hwf with
+                · cases ihw hwf hstack with
                   | inr h =>
                       exact Or.inr (FuelOut.probeW hvs h1 h2 h)
                   | inl hw =>
@@ -680,14 +1019,13 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
           | str r s => simp [Val.ty] at hts
           | forge r a b => simp [Val.ty] at hts
           | unit => simp [Val.ty] at hts
-  | whileFuel d ctx fuel c b _ _ ihc ihb =>
-      intro hwf
+  | whileFuel d ctx wf c b _ _ ihc ihb =>
       have aux : ∀ f : Nat,
-          SoundRes d env (.whileFuel f c b) .unit 0 := by
+          SoundRes fuel d env stack (.whileFuel f c b) .unit 0 := by
         intro f
         induction f with
         | zero =>
-            cases ihc hwf with
+            cases ihc hwf hstack with
             | inr h => exact Or.inr (FuelOut.whileCond h)
             | inl hc =>
                 obtain ⟨vc, hvc, htc, _⟩ := hc
@@ -706,7 +1044,7 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
                 | forge r a b => simp [Val.ty] at htc
                 | unit => simp [Val.ty] at htc
         | succ f ihf =>
-            cases ihc hwf with
+            cases ihc hwf hstack with
             | inr h => exact Or.inr (FuelOut.whileCond h)
             | inl hc =>
                 obtain ⟨vc, hvc, htc, _⟩ := hc
@@ -718,7 +1056,7 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
                           by simp [eval, hvc], rfl,
                           Nat.zero_le _⟩
                     | true =>
-                        cases ihb hwf with
+                        cases ihb hwf hstack with
                         | inr h =>
                             exact Or.inr
                               (FuelOut.whileBody hvc h)
@@ -738,18 +1076,62 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
                 | str r s => simp [Val.ty] at htc
                 | forge r a b => simp [Val.ty] at htc
                 | unit => simp [Val.ty] at htc
-      exact aux fuel
+      exact aux wf
 
-/-- Unconditional progress for the while-free fragment
-    (everything except `whileFuel`): fuel exhaustion is the
-    only failure mode, and it cannot occur here. -/
-theorem soundness_whileFree {d : Nat} {ctx : Ctx} {env : Env}
+  | recCall harg hbody hmode hta iharg ihbody =>
+      cases iharg hwf hstack with
+      | inr h => exact Or.inr (FuelOut.recCallArg h)
+      | inl ha =>
+          obtain ⟨va, hva, hta', hra⟩ := ha
+          cases ihbody (envWF_cons_fun (envWF_cons hwf hta' hra))
+              (stackWF_recCall hbody hta hwf hstack) with
+          | inr h =>
+              exact Or.inr (FuelOut.recCallBody hva h)
+          | inl hb =>
+              obtain ⟨v, hv, hty, hr⟩ := hb
+              exact Or.inl ⟨v, by simp [eval, hva, hv],
+                hty, hr⟩
+  | recur hlook harg hle iharg =>
+      cases fuel with
+      | zero => exact Or.inr FuelOut.recurZero
+      | succ fuel =>
+          cases iharg hwf hstack with
+          | inr h => exact Or.inr (FuelOut.recurArg h)
+          | inl ha =>
+              obtain ⟨va, hva, hta', hra⟩ := ha
+              obtain ⟨fr, capCtx, hfr, hbody, henv, hcap⟩ :=
+                hstack _ _ _ _ _ hlook
+              have htafun := val_ty_not_fun va
+              rw [hta'] at htafun
+              cases ihfuel fuel (Nat.lt_succ_self fuel)
+                  hbody
+                  (envWF_cons_fun
+                    (envWF_cons henv hta'
+                      (Nat.le_trans hra hle)))
+                  (stackWF_recur_frame hbody htafun henv hcap
+                    (lookupFrame_name hfr))
+                  with
+              | inr h =>
+                  exact Or.inr
+                    (FuelOut.recurBody hva hfr h)
+              | inl hb =>
+                  obtain ⟨v, hv, hty, hr⟩ := hb
+                  exact Or.inl ⟨v,
+                    by simp [eval, hva, hfr, hv], hty, hr⟩
+
+/-- Unconditional progress for the fuel-free fragment
+    (everything except `whileFuel` and calls): fuel
+    exhaustion is the only failure mode, and it cannot
+    occur here, at any recursion fuel. -/
+theorem soundness_whileFree {fuel d : Nat} {ctx : Ctx}
+    {env : Env} {stack : Stack}
     {e : Expr} {ty : Ty} {bound : Nat}
     (ht : Typed d ctx e ty bound) (hwf : EnvWF ctx env)
+    (hstack : StackWF fuel ctx stack)
     (hfree : whileFree e = true) :
-    ∃ v, eval d env e = some v ∧ v.ty = ty ∧
+    ∃ v, eval fuel d env stack e = some v ∧ v.ty = ty ∧
       v.region ≤ bound := by
-  cases soundness ht hwf with
+  cases soundness fuel ht hwf hstack with
   | inl h => exact h
   | inr h =>
       have := fuelOut_contains_while h
@@ -759,29 +1141,34 @@ theorem soundness_whileFree {d : Nat} {ctx : Ctx} {env : Env}
 /-- Probe is first-match: when the scrutinee equals the
     first literal, later arms are not taken, even if the
     second literal is the same. -/
-theorem probe_first_match {d : Nat} {env : Env}
+theorem probe_first_match {fuel d : Nat} {env : Env}
+    {stack : Stack}
     {s e1 e2 w : Expr} {l1 l2 : Int}
-    (hs : eval d env s = some (.int l1)) :
-    eval d env (.probe s l1 e1 l2 e2 w) = eval d env e1 := by
+    (hs : eval fuel d env stack s = some (.int l1)) :
+    eval fuel d env stack (.probe s l1 e1 l2 e2 w) =
+      eval fuel d env stack e1 := by
   simp [eval, hs]
 
 /-- Probe wildcard: a scrutinee matching no literal arm
     takes the wildcard arm. -/
-theorem probe_wildcard {d : Nat} {env : Env}
+theorem probe_wildcard {fuel d : Nat} {env : Env}
+    {stack : Stack}
     {s e1 e2 w : Expr} {l1 l2 n : Int}
-    (hs : eval d env s = some (.int n))
+    (hs : eval fuel d env stack s = some (.int n))
     (h1 : n ≠ l1) (h2 : n ≠ l2) :
-    eval d env (.probe s l1 e1 l2 e2 w) = eval d env w := by
+    eval fuel d env stack (.probe s l1 e1 l2 e2 w) =
+      eval fuel d env stack w := by
   simp [eval, hs, h1, h2]
 
 /-- A while whose condition stays true exhausts any fuel:
     evaluation is `none` (fuel out), which is exactly why
     soundness makes no termination claim. -/
-theorem while_true_exhausts {d : Nat} {env : Env}
+theorem while_true_exhausts {fuel d : Nat} {env : Env}
+    {stack : Stack}
     {c b : Expr} {v : Val}
-    (hc : eval d env c = some (.bool true))
-    (hb : eval d env b = some v) (f : Nat) :
-    eval d env (.whileFuel f c b) = none := by
+    (hc : eval fuel d env stack c = some (.bool true))
+    (hb : eval fuel d env stack b = some v) (f : Nat) :
+    eval fuel d env stack (.whileFuel f c b) = none := by
   induction f with
   | zero => simp [eval, hc]
   | succ f ih => simp [eval, hc, hb, ih]
@@ -791,15 +1178,19 @@ theorem while_true_exhausts {d : Nat} {env : Env}
     inside it (region `d + 1`); the result region is at most
     `d`, or evaluation exhausts while fuel inside.  Scalars
     (region 0) and outer aggregates cross. -/
-theorem capsule_no_escape {d : Nat} {ctx : Ctx} {env : Env}
+theorem capsule_no_escape {fuel d : Nat} {ctx : Ctx}
+    {env : Env} {stack : Stack}
     {a : Expr} {ty : Ty} {bound : Nat}
     (ht : Typed d ctx (.capsule a) ty bound)
-    (hwf : EnvWF ctx env) :
-    (∃ v, eval d env (.capsule a) = some v ∧ v.region ≤ d) ∨
-      FuelOut d env (.capsule a) := by
+    (hwf : EnvWF ctx env)
+    (hstack : StackWF fuel ctx stack) :
+    (∃ v, eval fuel d env stack (.capsule a) = some v ∧
+        v.region ≤ d) ∨
+      FuelOut fuel d env stack (.capsule a) := by
   cases ht with
   | capsule hbody hle =>
-      cases soundness (Typed.capsule hbody hle) hwf with
+      cases soundness fuel (Typed.capsule hbody hle) hwf
+          hstack with
       | inr h => exact Or.inr h
       | inl h =>
           obtain ⟨v, hv, _, hr⟩ := h
@@ -834,6 +1225,77 @@ theorem capsule_fresh_rec_rejected (d : Nat) (ctx : Ctx)
   | capsule hbody hle =>
       cases hbody
       exact Nat.not_succ_le_self d hle
+
+/-- A borrowed call cannot return a deeper region than the
+    call site: the result bound is at most the call depth.
+    This is the typing-rule half of the borrow-return
+    origin rule; `own` has no such bound. -/
+theorem ref_call_bound {d : Nat} {ctx : Ctx} {mode : Mode}
+    {f x : String} {body arg : Expr} {ty : Ty}
+    {bound : Nat}
+    (ht : Typed d ctx (.recCall mode f x body arg) ty bound)
+    (hmode : mode ≠ .own) : bound ≤ d := by
+  cases ht with
+  | recCall _ _ hmode' _ =>
+      cases hmode' with
+      | inl h => exact absurd h hmode
+      | inr h => exact h
+
+/-- A call returning a fresh aggregate inside a capsule is
+    rejected for the same reason a fresh literal is: the
+    body allocates at capsule depth, so its bound is
+    `d + 1`, not `≤ d`.  Calls do not smuggle aggregates
+    out of capsules. -/
+theorem capsule_call_fresh_rejected (d : Nat) (ctx : Ctx)
+    (mode : Mode) (f x : String) (xs : List Int)
+    (arg : Expr) (bound : Nat) :
+    ¬ Typed d ctx
+        (.capsule (.recCall mode f x (.vecLit xs) arg))
+        .vec bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody with
+      | recCall _ hbody' _ _ =>
+          cases hbody'
+          exact Nat.not_succ_le_self d hle
+
+/-- Capture does not smuggle either: a pulse defined inside
+    a capsule capturing a capsule-depth binding and
+    returning it is rejected, because the captured binding
+    keeps its region bound in the body's context. -/
+theorem capsule_capture_rejected (d : Nat)
+    (mode : Mode) (bound : Nat) :
+    ¬ Typed d [("y", .vec, d + 1)]
+        (.capsule (.recCall mode "f" "x" (.var "y")
+          (.litInt 0))) .vec bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody with
+      | recCall _ hbody' _ _ =>
+          cases hbody' with
+          | var hlook _ =>
+              simp [lookupCtx] at hlook
+              obtain ⟨-, rfl⟩ := hlook
+              exact Nat.not_succ_le_self d hle
+
+/-- Lexical capture, concretely: the body reads the
+    captured `y` (snapshot environment) and its parameter. -/
+theorem call_capture_example (fuel : Nat) :
+    eval fuel 0 [("y", .int 10)] []
+        (.recCall .own "f" "x"
+          (.add (.var "x") (.var "y")) (.litInt 5)) =
+      some (.int 15) := by
+  simp [eval, lookupVal]
+
+/-- Recursion with no fuel is fuel exhaustion, not getting
+    stuck: evaluation is `none` and `FuelOut` holds. -/
+theorem recur_zero_fuel {d : Nat} {env : Env}
+    {stack : Stack} {f : String} {arg : Expr} :
+    eval 0 d env stack (.recur f arg) = none ∧
+      FuelOut 0 d env stack (.recur f arg) :=
+  ⟨by simp [eval], FuelOut.recurZero⟩
 
 /- ── Loan liveness (XP3020), mechanized core ──────────────
    Events on one loan along a path: the loan is used, its

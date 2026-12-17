@@ -33,8 +33,18 @@ What this is:
   let/sequence/if, push/len, probe on int (first-match arms
   plus wildcard, join bound the max of the arms), while with
   fuel (progress-or-fuel-exhausted, no termination claim;
-  unconditional progress for the while-free fragment) and
-  capsule blocks. The typing judgment carries a region
+  unconditional progress for the while-free fragment),
+  capsule blocks, and first-order pulse calls: a
+  one-argument pulse defined and called in place with an
+  `own`/`ref`/`mut_ref` argument mode, lexical capture of
+  the defining environment by snapshot, and recursive
+  calls bounded by evaluation fuel (soundness by strong
+  induction on fuel over a step-indexed well-formed call
+  stack; a borrowed call may not return a region deeper
+  than the call site, and a call re-enters at its
+  defining capsule depth). Closures are not first-class
+  values in the mechanized fragment yet — capture is
+  lexical, through the call frame. The typing judgment carries a region
   bound (the mechanized form of the inferred region
   signatures), and the file proves soundness — progress,
   preservation, and result region within bound — plus
@@ -271,6 +281,11 @@ backend implements).
 - Jung, Jourdan, Krebbers & Dreyer, "RustBelt", *POPL 2018* —
   mechanized safety for a Rust core calculus; cited as the
   standard we have **not** met.
+- Micinski, *Type Soundness for STLC* (CIS 352 lecture
+  notes, kmicinski.com/cis352-s26/stlc-formal) — the
+  Lean 4 progress/preservation mechanization pattern for
+  function application, adapted here to first-order
+  calls with region bounds; no code copied.
 - Lean 4 theorem prover (leanprover/lean4) — the proof
   assistant checking `tests/formal/lean/XPhageCore.lean`;
   toolchain pinned in `tests/formal/lean/lean-toolchain`.
