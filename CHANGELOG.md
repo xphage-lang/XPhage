@@ -25,6 +25,20 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal: the Lean fragment now mechanizes the
+  generational-handle core (`World<int>` slot table,
+  `Handle<int>` = index + generation + world tag):
+  add reuses the most recently freed slot, remove bumps
+  the slot generation, and lookup checks tag, bounds,
+  generation and occupancy. Add-then-get, stale-after-
+  remove, ABA safety after slot reuse, foreign/null
+  handle rejection, free-list invariant preservation,
+  soundness and capsule no-escape are machine-checked
+  with no `sorry`. Still a fragment, not whole-language
+  proof; generic element types and `world_set`/`update`
+  are not modelled.
+
+
 - Loan solver while-true / break-after-reassign loop-join
   kill: `while true` joins the guaranteed-loop kill (the
   body runs at least once), and in any guaranteed loop a

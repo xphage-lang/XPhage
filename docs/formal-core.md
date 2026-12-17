@@ -92,7 +92,30 @@ What this is:
   no-escape proved — cancel scopes inherited by nursery
   children are the Trio design (Smith, Trio
   documentation, reference-core). Real threads, polling
-  loops and panic propagation are not modelled. The typing judgment carries a region
+  loops and panic propagation are not modelled. The
+  generational-handle core models `World<int>` and
+  `Handle<int>` (slot index + generation + world tag):
+  add reuses the most recently freed slot (the surface
+  free-list pop) or appends at generation 1, remove
+  clears the slot and bumps its generation, and lookup
+  checks tag, bounds, generation and occupancy in that
+  order. Proved: add-then-get through the issued handle
+  reads back the stored value, remove makes the handle
+  stale at once, ABA safety (remove, re-add into the
+  reused slot, and the old handle still reads nothing
+  while the new handle — same slot, bumped generation —
+  reads the new occupant; generational indices solving
+  the ABA problem of reused slots), a foreign or null
+  handle reads nothing, and the free-list invariant
+  (distinct, in-bounds, empty free slots) is preserved
+  by add/remove. The handle is a plain triple in region
+  0 and may cross a capsule boundary; the world keeps
+  its region through add/remove and a fresh capsule
+  world cannot be the capsule's result. Generic element
+  types, `world_set`/`world_update` and the surface
+  `Option`/panic returns are not modelled; the core
+  threads the updated world as a value and names the
+  issued handle with `worldNextHandle`. The typing judgment carries a region
   bound (the mechanized form of the inferred region
   signatures), and the file proves soundness — progress,
   preservation, and result region within bound — plus
@@ -117,7 +140,8 @@ What this is not:
   generics, Echo beyond the two-child nursery core above
   (typed `EchoAgg` results, channels; cancellation only
   as the two-child token core above),
-  FFI, handles, trust zones, and the rest of
+  FFI, handles beyond the `World<int>` core above,
+  trust zones, and the rest of
   XPhage are outside the core. Their safety rests on the
   compiler's checks and the golden/native test suites, not on
   this document.

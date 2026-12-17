@@ -32,6 +32,19 @@ receive the cancelled token before the join, mirroring
 signalled to every child first, then a deterministic
 join; cancel scopes inherited by nursery children are
 the Trio design, Smith, Trio docs, reference-core),
+a generational-handle core (`World<int>` slot table:
+add reuses the freed slot most recently removed — the
+surface free-list pop — remove bumps the slot generation
+so a stale handle never reads the slot's new occupant,
+the ABA problem generational indices solve, and a handle
+whose world tag differs is rejected identically, null
+handle included; the handle is a plain triple in region
+0, the world aggregate keeps its region through
+add/remove, and `worldNextHandle` names the handle the
+next add issues, the total core form of `world_add`'s
+return value since the core threads the updated world
+as a value; generic element types, `world_set`/`update`
+and the surface `Option`/panic returns are not modelled),
 and first-class closures:
 `lam` builds a closure value capturing its environment
 and call stack by snapshot, `app` applies a closure
@@ -70,6 +83,7 @@ namespace XPhageCore
 
 inductive Ty where
   | int | bool | vec | str | forge | map | set | unit
+  | world | handle
   /-- Pulse signature in a context: argument type and region
       bound, result type and region bound.  No value has
       this type; it only names a callable frame. -/
@@ -118,6 +132,29 @@ inductive Expr where
       as a value; removing an absent element is the
       identity on membership. -/
   | setRemove (s x : Expr)
+  /-- Fresh empty `World<int>` with the given world tag
+      (surface tags come from a process-wide counter
+      starting at 1; tag 0 is the null handle). -/
+  | worldNew (tag : Nat)
+  /-- Total core form of `world_add`: the updated world
+      as a value (the surface form mutates and returns
+      the handle; `worldNextHandle` on the pre-add world
+      names that handle, allocation being deterministic:
+      free-list pop, else append at generation 1). -/
+  | worldAdd (w x : Expr)
+  /-- Total core form of `world_remove`: the updated
+      world; removing a live handle clears its slot,
+      bumps its generation and pushes the slot on the
+      free list, removing a stale/foreign handle is the
+      identity. -/
+  | worldRemove (w h : Expr)
+  /-- Total core form of `world_get`: the stored int,
+      or the default when the handle is stale, foreign,
+      null or out of bounds (surface: `Option.None`). -/
+  | worldGetOr (w h dflt : Expr)
+  /-- The handle the next `worldAdd` on this world
+      issues (see `worldAdd`). -/
+  | worldNextHandle (w : Expr)
   | var (x : String)
   | add (a b : Expr)
   | len (a : Expr)
@@ -198,6 +235,16 @@ mutual
     | forge (region : Nat) (a : Int) (b : Bool)
     | map (region : Nat) (entries : List (String × Int))
     | set (region : Nat) (xs : List Int)
+    /-- `World<int>`: region, world tag, slot table
+        (generation + optional occupant per slot) and
+        the free list (most recently freed first). -/
+    | world (region tag : Nat)
+        (slots : List (Nat × Option Int))
+        (free : List Nat)
+    /-- `Handle<int>`: world tag, slot index and
+        generation — plain ints, region 0, so a handle
+        may cross a capsule boundary the world cannot. -/
+    | handle (tag idx gen : Nat)
     | unit
     | closure (region depth : Nat) (param : String)
         (body : Expr) (capEnv : List (String × Val))
@@ -228,6 +275,8 @@ def Val.ty : Val → Ty
   | .forge _ _ _ => .forge
   | .map _ _ => .map
   | .set _ _ => .set
+  | .world _ _ _ _ => .world
+  | .handle _ _ _ => .handle
   | .unit => .unit
   | .closure _ _ _ _ _ _ ta ba tb bb => .closure ta ba tb bb
 
@@ -239,6 +288,7 @@ def Val.region : Val → Nat
   | .forge r _ _ => r
   | .map r _ => r
   | .set r _ => r
+  | .world r _ _ _ => r
   | .closure r _ _ _ _ _ _ _ _ _ => r
   | _ => 0
 
@@ -476,6 +526,231 @@ theorem setNorm_nodup (xs : List Int) :
   exact aux xs [] (by simp)
 
 
+/-- Slot table of a `World<int>`: per slot, its current
+    generation and occupant. -/
+abbrev Slots := List (Nat × Option Int)
+
+/-- Generational lookup, the surface `world_get` checks
+    in order: world tag, bounds, generation, occupancy.
+    Any mismatch is `none` — a stale handle never reads
+    the slot's new occupant (the ABA problem that
+    generational indices exist to solve: index says
+    where, generation says which occupancy), and a
+    foreign or null handle is rejected identically. -/
+def slotGet (tag : Nat) (slots : Slots)
+    (ht hi hg : Nat) : Option Int :=
+  if ht = tag then
+    match slots[hi]? with
+    | some (g, v) => if g = hg then v else none
+    | none => none
+  else none
+
+/-- Current generation of a slot (0 when out of bounds;
+    only read for in-bounds free slots in practice). -/
+def slotGen (slots : Slots) (i : Nat) : Nat :=
+  (slots[i]?.map Prod.fst).getD 0
+
+/-- The handle the next add issues: free-list pop reuses
+    the most recently freed slot at its (already bumped)
+    generation; otherwise append at generation 1 —
+    exactly the surface `world_add` allocation. -/
+def worldNextHandle (tag : Nat) (slots : Slots)
+    (free : List Nat) : Nat × Nat × Nat :=
+  match free with
+  | idx :: _ => (tag, idx, slotGen slots idx)
+  | [] => (tag, slots.length, 1)
+
+/-- Add: reuse the free-list head, else append. -/
+def worldAddSlots (slots : Slots) (free : List Nat)
+    (x : Int) : Slots × List Nat :=
+  match free with
+  | idx :: rest =>
+      (slots.set idx (slotGen slots idx, some x), rest)
+  | [] => (slots ++ [(1, some x)], [])
+
+/-- Remove: a live handle's slot is cleared, its
+    generation bumped (every copy of the handle is stale
+    from this instant, permanently) and the slot pushed
+    on the free list; anything else is the identity. -/
+def worldRemoveSlots (tag : Nat) (slots : Slots)
+    (free : List Nat) (ht hi hg : Nat) :
+    Slots × List Nat :=
+  match slotGet tag slots ht hi hg with
+  | some _ => (slots.set hi (hg + 1, none), hi :: free)
+  | none => (slots, free)
+
+/-- Free-list invariant every world the fragment builds
+    maintains: free slots are distinct, in bounds and
+    empty. -/
+def WorldWF (slots : Slots) (free : List Nat) : Prop :=
+  free.Nodup ∧ ∀ idx ∈ free, idx < slots.length ∧
+    ∃ g, slots[idx]? = some (g, none)
+
+theorem worldWF_new : WorldWF [] [] :=
+  ⟨List.nodup_nil, fun idx h => by simp at h⟩
+
+/-- A foreign (or null, tag 0 against a real world)
+    handle reads nothing. -/
+theorem slotGet_foreign {tag ht hi hg : Nat}
+    {slots : Slots} (h : ht ≠ tag) :
+    slotGet tag slots ht hi hg = none := by
+  simp [slotGet, h]
+
+/-- A successful read pins down tag, slot and generation:
+    the value came from exactly the occupancy the handle
+    names. -/
+theorem slotGet_some {tag ht hi hg : Nat} {slots : Slots}
+    {v : Int} (h : slotGet tag slots ht hi hg = some v) :
+    ht = tag ∧ slots[hi]? = some (hg, some v) := by
+  unfold slotGet at h
+  by_cases htag : ht = tag
+  · cases hslot : slots[hi]? with
+    | none => simp [htag, hslot] at h
+    | some p =>
+        obtain ⟨g, ov⟩ := p
+        by_cases hg' : g = hg
+        · subst hg'
+          simp [htag, hslot] at h
+          exact ⟨htag, by rw [h]⟩
+        · simp [htag, hslot, hg'] at h
+  · simp [htag] at h
+
+theorem slotGet_live_length {tag hi hg : Nat}
+    {slots : Slots} {v : Int}
+    (h : slotGet tag slots tag hi hg = some v) :
+    hi < slots.length := by
+  have hslot := (slotGet_some h).2
+  exact (List.getElem?_eq_some_iff.mp hslot).1
+
+/-- Add-then-get through the issued handle reads back
+    exactly the stored value, reused slot or fresh. -/
+theorem slotGet_add_next {tag : Nat} {slots : Slots}
+    {free : List Nat} (hwf : WorldWF slots free) (x : Int) :
+    slotGet tag (worldAddSlots slots free x).1
+      (worldNextHandle tag slots free).1
+      (worldNextHandle tag slots free).2.1
+      (worldNextHandle tag slots free).2.2 = some x := by
+  cases free with
+  | nil =>
+      simp [worldAddSlots, worldNextHandle, slotGet]
+  | cons idx rest =>
+      obtain ⟨hlen, g, hslot⟩ := hwf.2 idx (by simp)
+      have hgen : slotGen slots idx = g := by
+        simp [slotGen, hslot]
+      simp [worldAddSlots, worldNextHandle, slotGet,
+        hgen, List.getElem?_set_self hlen]
+
+/-- Remove makes the handle stale at once: reading it
+    afterwards yields nothing, whatever it read before. -/
+theorem slotGet_remove_self {tag ht hi hg : Nat}
+    {slots : Slots} {free : List Nat} :
+    slotGet tag (worldRemoveSlots tag slots free ht hi hg).1
+      ht hi hg = none := by
+  cases hget : slotGet tag slots ht hi hg with
+  | none =>
+      have hrem : worldRemoveSlots tag slots free ht hi hg
+          = (slots, free) := by
+        simp [worldRemoveSlots, hget]
+      rw [hrem]
+      exact hget
+  | some v =>
+      obtain ⟨htag, hslot⟩ := slotGet_some hget
+      have hlen : hi < slots.length :=
+        (List.getElem?_eq_some_iff.mp hslot).1
+      have hrem : worldRemoveSlots tag slots free ht hi hg
+          = (slots.set hi (hg + 1, none), hi :: free) := by
+        simp [worldRemoveSlots, hget]
+      rw [hrem]
+      simp [slotGet, htag, List.getElem?_set_self hlen]
+
+/-- ABA safety, the point of the generation: remove a
+    live handle, add a new value (the freed slot is
+    reused first), and the old handle still reads
+    nothing while the newly issued handle — same slot,
+    generation bumped — reads the new occupant. -/
+theorem slotGet_aba {tag hi hg : Nat} {slots : Slots}
+    {free : List Nat} {x y : Int}
+    (hlive : slotGet tag slots tag hi hg = some x) :
+    let w2 := worldRemoveSlots tag slots free tag hi hg
+    let w3 := worldAddSlots w2.1 w2.2 y
+    slotGet tag w3.1 tag hi hg = none ∧
+    slotGet tag w3.1
+      (worldNextHandle tag w2.1 w2.2).1
+      (worldNextHandle tag w2.1 w2.2).2.1
+      (worldNextHandle tag w2.1 w2.2).2.2 = some y := by
+  have hlen : hi < slots.length :=
+    slotGet_live_length hlive
+  have hgen : slotGen (slots.set hi (hg + 1, none)) hi
+      = hg + 1 := by
+    simp [slotGen, List.getElem?_set_self hlen]
+  have hrem : worldRemoveSlots tag slots free tag hi hg
+      = (slots.set hi (hg + 1, none), hi :: free) := by
+    simp [worldRemoveSlots, hlive]
+  rw [hrem]
+  simp [worldAddSlots, worldNextHandle, slotGet, hgen,
+    List.getElem?_set_self hlen]
+
+/-- Add preserves the free-list invariant. -/
+theorem worldWF_add {slots : Slots} {free : List Nat}
+    (hwf : WorldWF slots free) (x : Int) :
+    WorldWF (worldAddSlots slots free x).1
+      (worldAddSlots slots free x).2 := by
+  cases free with
+  | nil =>
+      refine ⟨List.nodup_nil, fun idx h => ?_⟩
+      simp [worldAddSlots] at h
+  | cons idx rest =>
+      have hadd : worldAddSlots slots (idx :: rest) x
+          = (slots.set idx (slotGen slots idx, some x),
+            rest) := rfl
+      rw [hadd]
+      obtain ⟨hnd, hfree⟩ := hwf
+      rw [List.nodup_cons] at hnd
+      refine ⟨hnd.2, fun j hj => ?_⟩
+      obtain ⟨hlen, g, hslot⟩ := hfree j (List.mem_cons_of_mem _ hj)
+      have hne : j ≠ idx := fun e => hnd.1 (e ▸ hj)
+      refine ⟨by simpa using hlen, g, ?_⟩
+      rw [List.getElem?_set_ne (Ne.symm hne)]
+      exact hslot
+
+/-- Remove preserves the free-list invariant: the freed
+    slot was occupied, so it was not already free. -/
+theorem worldWF_remove {tag ht hi hg : Nat}
+    {slots : Slots} {free : List Nat}
+    (hwf : WorldWF slots free) :
+    WorldWF (worldRemoveSlots tag slots free ht hi hg).1
+      (worldRemoveSlots tag slots free ht hi hg).2 := by
+  cases hget : slotGet tag slots ht hi hg with
+  | none =>
+      simpa [worldRemoveSlots, hget] using hwf
+  | some v =>
+      obtain ⟨htag, hslot⟩ := slotGet_some hget
+      have hlen : hi < slots.length :=
+        (List.getElem?_eq_some_iff.mp hslot).1
+      have hnotin : hi ∉ free := by
+        intro hmem
+        obtain ⟨-, g, hempty⟩ := hwf.2 hi hmem
+        rw [hslot] at hempty
+        simp at hempty
+      have hrem : worldRemoveSlots tag slots free ht hi hg
+          = (slots.set hi (hg + 1, none), hi :: free) := by
+        simp [worldRemoveSlots, hget]
+      rw [hrem]
+      refine ⟨List.nodup_cons.mpr ⟨hnotin, hwf.1⟩,
+        fun j hj => ?_⟩
+      cases hj with
+      | head =>
+          exact ⟨by simpa using hlen, hg + 1,
+            List.getElem?_set_self hlen⟩
+      | tail _ hj =>
+          obtain ⟨hlenj, g, hslotj⟩ := hwf.2 j hj
+          have hne : j ≠ hi := fun e =>
+            hnotin (e ▸ hj)
+          exact ⟨by simpa using hlenj, g, by
+            rw [List.getElem?_set_ne (Ne.symm hne)]
+            exact hslotj⟩
+
+
 def lookupFrame : Stack → String → Option Frame
   | [], _ => none
   | fr :: rest, f =>
@@ -582,6 +857,33 @@ def eval : Nat → Nat → Env → Stack → Expr → Option Val
       | some (.set r xs), some (.int n) =>
           some (.set r (setErase xs n))
       | _, _ => none
+  | _, d, _, _, .worldNew tag => some (.world d tag [] [])
+  | fuel, d, env, stack, .worldAdd w x =>
+      match eval fuel d env stack w, eval fuel d env stack x with
+      | some (.world r tag slots free), some (.int n) =>
+          let w' := worldAddSlots slots free n
+          some (.world r tag w'.1 w'.2)
+      | _, _ => none
+  | fuel, d, env, stack, .worldRemove w h =>
+      match eval fuel d env stack w, eval fuel d env stack h with
+      | some (.world r tag slots free),
+          some (.handle ht hi hg) =>
+          let w' := worldRemoveSlots tag slots free ht hi hg
+          some (.world r tag w'.1 w'.2)
+      | _, _ => none
+  | fuel, d, env, stack, .worldGetOr w h dflt =>
+      match eval fuel d env stack w, eval fuel d env stack h,
+          eval fuel d env stack dflt with
+      | some (.world _ tag slots _),
+          some (.handle ht hi hg), some (.int d0) =>
+          some (.int ((slotGet tag slots ht hi hg).getD d0))
+      | _, _, _ => none
+  | fuel, d, env, stack, .worldNextHandle w =>
+      match eval fuel d env stack w with
+      | some (.world _ tag slots free) =>
+          let h := worldNextHandle tag slots free
+          some (.handle h.1 h.2.1 h.2.2)
+      | _ => none
   | fuel, d, env, stack, .ifE c t e =>
       match eval fuel d env stack c with
       | some (.bool true) => eval fuel d env stack t
@@ -704,6 +1006,11 @@ def whileFree : Expr → Bool
   | .setAdd s x => whileFree s && whileFree x
   | .setHas s x => whileFree s && whileFree x
   | .setRemove s x => whileFree s && whileFree x
+  | .worldNew _ => true
+  | .worldAdd w x => whileFree w && whileFree x
+  | .worldRemove w h => whileFree w && whileFree h
+  | .worldGetOr w h d => whileFree w && whileFree h && whileFree d
+  | .worldNextHandle w => whileFree w
   | .var _ => true
   | .add a b => whileFree a && whileFree b
   | .len a => whileFree a
@@ -859,6 +1166,40 @@ inductive FuelOut : Nat → Nat → Env → Stack → Expr → Prop where
       eval fuel d env stack s = some sv →
       FuelOut fuel d env stack x →
       FuelOut fuel d env stack (.setRemove s x)
+  | worldAddW {fuel d : Nat} {env : Env} {stack : Stack}
+      {w x : Expr} : FuelOut fuel d env stack w →
+      FuelOut fuel d env stack (.worldAdd w x)
+  | worldAddX {fuel d : Nat} {env : Env} {stack : Stack}
+      {w x : Expr} {wv : Val} :
+      eval fuel d env stack w = some wv →
+      FuelOut fuel d env stack x →
+      FuelOut fuel d env stack (.worldAdd w x)
+  | worldRemoveW {fuel d : Nat} {env : Env} {stack : Stack}
+      {w h : Expr} : FuelOut fuel d env stack w →
+      FuelOut fuel d env stack (.worldRemove w h)
+  | worldRemoveH {fuel d : Nat} {env : Env} {stack : Stack}
+      {w h : Expr} {wv : Val} :
+      eval fuel d env stack w = some wv →
+      FuelOut fuel d env stack h →
+      FuelOut fuel d env stack (.worldRemove w h)
+  | worldGetOrW {fuel d : Nat} {env : Env} {stack : Stack}
+      {w h dflt : Expr} : FuelOut fuel d env stack w →
+      FuelOut fuel d env stack (.worldGetOr w h dflt)
+  | worldGetOrH {fuel d : Nat} {env : Env} {stack : Stack}
+      {w h dflt : Expr} {wv : Val} :
+      eval fuel d env stack w = some wv →
+      FuelOut fuel d env stack h →
+      FuelOut fuel d env stack (.worldGetOr w h dflt)
+  | worldGetOrD {fuel d : Nat} {env : Env} {stack : Stack}
+      {w h dflt : Expr} {wv hv : Val} :
+      eval fuel d env stack w = some wv →
+      eval fuel d env stack h = some hv →
+      FuelOut fuel d env stack dflt →
+      FuelOut fuel d env stack (.worldGetOr w h dflt)
+  | worldNextHandle {fuel d : Nat} {env : Env}
+      {stack : Stack} {w : Expr} :
+      FuelOut fuel d env stack w →
+      FuelOut fuel d env stack (.worldNextHandle w)
   | ifC {fuel d : Nat} {env : Env} {stack : Stack}
       {c t e : Expr} : FuelOut fuel d env stack c →
       FuelOut fuel d env stack (.ifE c t e)
@@ -1111,6 +1452,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
       | var x => simpa [eval] using h
       | mapLit entries => simpa [eval] using h
       | setLit xs => simpa [eval] using h
+      | worldNew tag => simpa [eval] using h
       | lam ta ba tb bb x body => simpa [eval] using h
       | concat a b iha ihb =>
           simp only [eval] at h ⊢
@@ -1251,6 +1593,42 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
               | none => simp [hs, hx] at h
               | some vx =>
                   rw [ihs hs, ihx hx]; rw [hs, hx] at h; exact h
+      | worldAdd w x ihw ihx =>
+          simp only [eval] at h ⊢
+          cases hw : eval fuel d env stack w with
+          | none => simp [hw] at h
+          | some vw =>
+              cases hx : eval fuel d env stack x with
+              | none => simp [hw, hx] at h
+              | some vx =>
+                  rw [ihw hw, ihx hx]; rw [hw, hx] at h; exact h
+      | worldRemove w hh ihw ihh =>
+          simp only [eval] at h ⊢
+          cases hw : eval fuel d env stack w with
+          | none => simp [hw] at h
+          | some vw =>
+              cases hhv : eval fuel d env stack hh with
+              | none => simp [hw, hhv] at h
+              | some vh =>
+                  rw [ihw hw, ihh hhv]; rw [hw, hhv] at h; exact h
+      | worldGetOr w hh dflt ihw ihh ihd =>
+          simp only [eval] at h ⊢
+          cases hw : eval fuel d env stack w with
+          | none => simp [hw] at h
+          | some vw =>
+              cases hhv : eval fuel d env stack hh with
+              | none => simp [hw, hhv] at h
+              | some vh =>
+                  cases hd : eval fuel d env stack dflt with
+                  | none => simp [hw, hhv, hd] at h
+                  | some vd =>
+                      rw [ihw hw, ihh hhv, ihd hd]
+                      rw [hw, hhv, hd] at h; exact h
+      | worldNextHandle w ihw =>
+          simp only [eval] at h ⊢
+          cases hw : eval fuel d env stack w with
+          | none => simp [hw] at h
+          | some vw => rw [ihw hw]; rw [hw] at h; exact h
       | ifE c t e ihc iht ihe =>
           simp only [eval] at h ⊢
           cases hc : eval fuel d env stack c with
@@ -1270,6 +1648,8 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
               | set r xs => simp at h
               | unit => simp at h
               | closure _ _ _ _ _ _ _ _ _ _ => simp at h
+              | world _ _ _ _ => simp at h
+              | handle _ _ _ => simp at h
       | letIn x a b iha ihb =>
           simp only [eval] at h ⊢
           cases ha : eval fuel d env stack a with
@@ -1310,6 +1690,8 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
               | set r xs => simp at h
               | unit => simp at h
               | closure _ _ _ _ _ _ _ _ _ _ => simp at h
+              | world _ _ _ _ => simp at h
+              | handle _ _ _ => simp at h
       | whileFuel wf c b ihc ihb =>
           have aux : ∀ (f : Nat) {v : Val},
               eval fuel d env stack (.whileFuel f c b) =
@@ -1350,6 +1732,8 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                     | set r xs => simp at hv
                     | unit => simp at hv
                     | closure _ _ _ _ _ _ _ _ _ _ => simp at hv
+                    | world _ _ _ _ => simp at hv
+                    | handle _ _ _ => simp at hv
           exact aux wf h
       | recCall mode f x body arg ihbody iharg =>
           simp only [eval] at h ⊢
@@ -1397,6 +1781,8 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                       | map r entries => simp at h
                       | set r xs => simp at h
                       | unit => simp at h
+                      | world _ _ _ _ => simp at h
+                      | handle _ _ _ => simp at h
       | echoScope f g ihf ihg =>
           cases fuel with
           | zero => simp [eval] at h
@@ -1443,6 +1829,8 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                           | map r entries => simp at h
                           | set r xs => simp at h
                           | unit => simp at h
+                          | world _ _ _ _ => simp at h
+                          | handle _ _ _ => simp at h
                       | int n => simp at h
                       | bool b => simp at h
                       | vec r xs => simp at h
@@ -1451,6 +1839,8 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                       | map r entries => simp at h
                       | set r xs => simp at h
                       | unit => simp at h
+                      | world _ _ _ _ => simp at h
+                      | handle _ _ _ => simp at h
       | echoCancelJoin f g ihf ihg =>
           cases fuel with
           | zero => simp [eval] at h
@@ -1497,6 +1887,8 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                           | map r entries => simp at h
                           | set r xs => simp at h
                           | unit => simp at h
+                          | world _ _ _ _ => simp at h
+                          | handle _ _ _ => simp at h
                       | int n => simp at h
                       | bool b => simp at h
                       | vec r xs => simp at h
@@ -1505,6 +1897,8 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                       | map r entries => simp at h
                       | set r xs => simp at h
                       | unit => simp at h
+                      | world _ _ _ _ => simp at h
+                      | handle _ _ _ => simp at h
 
 theorem fuelOut_contains_while {fuel d : Nat} {env : Env}
     {stack : Stack} {e : Expr}
@@ -1606,6 +2000,29 @@ inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
   | lenSet {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
       Typed d ctx a .set ba →
       Typed d ctx (.len a) .int 0
+  | worldNew (d : Nat) (ctx : Ctx) (tag : Nat) :
+      Typed d ctx (.worldNew tag) .world d
+  /-- Add/remove keep the world's region bound (like
+      `push` and set add): updating an outer world inside
+      a capsule may cross back out; a fresh capsule world
+      may not.  The handle itself is region 0. -/
+  | worldAdd {d : Nat} {ctx : Ctx} {w x : Expr}
+        {bw bx : Nat} :
+      Typed d ctx w .world bw → Typed d ctx x .int bx →
+      Typed d ctx (.worldAdd w x) .world bw
+  | worldRemove {d : Nat} {ctx : Ctx} {w h : Expr}
+        {bw bh : Nat} :
+      Typed d ctx w .world bw → Typed d ctx h .handle bh →
+      Typed d ctx (.worldRemove w h) .world bw
+  | worldGetOr {d : Nat} {ctx : Ctx} {w h dflt : Expr}
+        {bw bh bd : Nat} :
+      Typed d ctx w .world bw → Typed d ctx h .handle bh →
+      Typed d ctx dflt .int bd →
+      Typed d ctx (.worldGetOr w h dflt) .int 0
+  | worldNextHandle {d : Nat} {ctx : Ctx} {w : Expr}
+        {bw : Nat} :
+      Typed d ctx w .world bw →
+      Typed d ctx (.worldNextHandle w) .handle 0
   | ifE {d : Nat} {ctx : Ctx} {c t e : Expr} {ty : Ty}
         {bc bt be : Nat} :
       Typed d ctx c .bool bc →
@@ -2362,6 +2779,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r xs => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
+          | world _ _ _ _ => simp [Val.ty] at htb
+          | handle _ _ _ => simp [Val.ty] at htb
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
@@ -2370,6 +2789,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
   | recLit _ _ iha ihb =>
       refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
         FuelOut.recLitL (fun _ hva h => FuelOut.recLitR hva h)
@@ -2390,6 +2811,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r xs => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
+          | world _ _ _ _ => simp [Val.ty] at htb
+          | handle _ _ _ => simp [Val.ty] at htb
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
@@ -2398,6 +2821,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
   | fieldA _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.fieldA
       intro va hva hwa
@@ -2414,6 +2839,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
   | fieldB _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.fieldB
       intro va hva hwa
@@ -2430,6 +2857,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
   | var hlook hfun =>
       obtain ⟨v, hv, hw⟩ := envWF_elim hwf _ _ _ hlook hfun
       exact Or.inl ⟨v, by simpa [eval] using hv, hw⟩
@@ -2453,6 +2882,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r xs => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
+          | world _ _ _ _ => simp [Val.ty] at htb
+          | handle _ _ _ => simp [Val.ty] at htb
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
@@ -2461,6 +2892,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
   | len _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.len
       intro va hva hwa
@@ -2477,6 +2910,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
   | lenStr _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.len
       intro va hva hwa
@@ -2493,6 +2928,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
   | push _ _ iha ihb =>
       refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
         FuelOut.pushL (fun _ hva h => FuelOut.pushR hva h)
@@ -2515,6 +2952,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r xs => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
+          | world _ _ _ _ => simp [Val.ty] at htb
+          | handle _ _ _ => simp [Val.ty] at htb
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
@@ -2523,6 +2962,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
   | vecGetOr _ _ _ ihv ihi ihx =>
       refine ternary_sound (ihv hwf hstack) (ihi hwf hstack)
         (ihx hwf hstack) ?_ FuelOut.vecGetOrV
@@ -2550,6 +2991,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | set r' ys => simp [Val.ty] at htx
               | unit => simp [Val.ty] at htx
               | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+              | world _ _ _ _ => simp [Val.ty] at htx
+              | handle _ _ _ => simp [Val.ty] at htx
           | bool b => simp [Val.ty] at hti
           | vec r' ys => simp [Val.ty] at hti
           | str r' s => simp [Val.ty] at hti
@@ -2558,6 +3001,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at hti
           | unit => simp [Val.ty] at hti
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hti
+          | world _ _ _ _ => simp [Val.ty] at hti
+          | handle _ _ _ => simp [Val.ty] at hti
       | int n => simp [Val.ty] at htv
       | bool b => simp [Val.ty] at htv
       | str r s => simp [Val.ty] at htv
@@ -2566,6 +3011,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at htv
       | unit => simp [Val.ty] at htv
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
+      | world _ _ _ _ => simp [Val.ty] at htv
+      | handle _ _ _ => simp [Val.ty] at htv
   | vecSet _ _ _ ihv ihi ihx =>
       refine ternary_sound (ihv hwf hstack) (ihi hwf hstack)
         (ihx hwf hstack) ?_ FuelOut.vecSetV
@@ -2593,6 +3040,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | set r' ys => simp [Val.ty] at htx
               | unit => simp [Val.ty] at htx
               | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+              | world _ _ _ _ => simp [Val.ty] at htx
+              | handle _ _ _ => simp [Val.ty] at htx
           | bool b => simp [Val.ty] at hti
           | vec r' ys => simp [Val.ty] at hti
           | str r' s => simp [Val.ty] at hti
@@ -2601,6 +3050,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at hti
           | unit => simp [Val.ty] at hti
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hti
+          | world _ _ _ _ => simp [Val.ty] at hti
+          | handle _ _ _ => simp [Val.ty] at hti
       | int n => simp [Val.ty] at htv
       | bool b => simp [Val.ty] at htv
       | str r s => simp [Val.ty] at htv
@@ -2609,6 +3060,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at htv
       | unit => simp [Val.ty] at htv
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
+      | world _ _ _ _ => simp [Val.ty] at htv
+      | handle _ _ _ => simp [Val.ty] at htv
   | mapLit d ctx entries =>
       exact Or.inl ⟨.map d entries, by simp [eval], valWF_nonclosure (by simp) rfl
         (Nat.le_refl _)⟩
@@ -2640,6 +3093,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | set r' ys => simp [Val.ty] at htv
               | unit => simp [Val.ty] at htv
               | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
+              | world _ _ _ _ => simp [Val.ty] at htv
+              | handle _ _ _ => simp [Val.ty] at htv
           | int n => simp [Val.ty] at htk
           | bool b => simp [Val.ty] at htk
           | vec r' xs => simp [Val.ty] at htk
@@ -2648,6 +3103,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at htk
           | unit => simp [Val.ty] at htk
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
+          | world _ _ _ _ => simp [Val.ty] at htk
+          | handle _ _ _ => simp [Val.ty] at htk
       | int n => simp [Val.ty] at htm
       | bool b => simp [Val.ty] at htm
       | vec r xs => simp [Val.ty] at htm
@@ -2656,6 +3113,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at htm
       | unit => simp [Val.ty] at htm
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
+      | world _ _ _ _ => simp [Val.ty] at htm
+      | handle _ _ _ => simp [Val.ty] at htm
   | mapGetOr _ _ _ ihm ihk ihd =>
       refine ternary_sound (ihm hwf hstack) (ihk hwf hstack)
         (ihd hwf hstack) ?_ FuelOut.mapGetOrM
@@ -2683,6 +3142,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | set r' ys => simp [Val.ty] at htd
               | unit => simp [Val.ty] at htd
               | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htd
+              | world _ _ _ _ => simp [Val.ty] at htd
+              | handle _ _ _ => simp [Val.ty] at htd
           | int n => simp [Val.ty] at htk
           | bool b => simp [Val.ty] at htk
           | vec r' xs => simp [Val.ty] at htk
@@ -2691,6 +3152,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at htk
           | unit => simp [Val.ty] at htk
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
+          | world _ _ _ _ => simp [Val.ty] at htk
+          | handle _ _ _ => simp [Val.ty] at htk
       | int n => simp [Val.ty] at htm
       | bool b => simp [Val.ty] at htm
       | vec r xs => simp [Val.ty] at htm
@@ -2699,6 +3162,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at htm
       | unit => simp [Val.ty] at htm
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
+      | world _ _ _ _ => simp [Val.ty] at htm
+      | handle _ _ _ => simp [Val.ty] at htm
   | mapHas _ _ ihm ihk =>
       refine binary_sound (ihm hwf hstack) (ihk hwf hstack) ?_
         FuelOut.mapHasM (fun _ hva h => FuelOut.mapHasK hva h)
@@ -2720,6 +3185,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at htk
           | unit => simp [Val.ty] at htk
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
+          | world _ _ _ _ => simp [Val.ty] at htk
+          | handle _ _ _ => simp [Val.ty] at htk
       | int n => simp [Val.ty] at htm
       | bool b => simp [Val.ty] at htm
       | vec r xs => simp [Val.ty] at htm
@@ -2728,6 +3195,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at htm
       | unit => simp [Val.ty] at htm
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
+      | world _ _ _ _ => simp [Val.ty] at htm
+      | handle _ _ _ => simp [Val.ty] at htm
   | lenMap _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.len
       intro va hva hwa
@@ -2744,6 +3213,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
   | setLit d ctx xs =>
       exact Or.inl ⟨.set d (setNorm xs), by simp [eval],
         valWF_nonclosure (by simp) rfl (Nat.le_refl _)⟩
@@ -2770,6 +3241,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at htx
           | unit => simp [Val.ty] at htx
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+          | world _ _ _ _ => simp [Val.ty] at htx
+          | handle _ _ _ => simp [Val.ty] at htx
       | int n => simp [Val.ty] at hts
       | bool b => simp [Val.ty] at hts
       | vec r xs => simp [Val.ty] at hts
@@ -2778,6 +3251,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | map r es => simp [Val.ty] at hts
       | unit => simp [Val.ty] at hts
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
+      | world _ _ _ _ => simp [Val.ty] at hts
+      | handle _ _ _ => simp [Val.ty] at hts
   | setHas _ _ ihs ihx =>
       refine binary_sound (ihs hwf hstack) (ihx hwf hstack) ?_
         FuelOut.setHasS (fun _ hva h => FuelOut.setHasX hva h)
@@ -2799,6 +3274,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at htx
           | unit => simp [Val.ty] at htx
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+          | world _ _ _ _ => simp [Val.ty] at htx
+          | handle _ _ _ => simp [Val.ty] at htx
       | int n => simp [Val.ty] at hts
       | bool b => simp [Val.ty] at hts
       | vec r xs => simp [Val.ty] at hts
@@ -2807,6 +3284,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | map r es => simp [Val.ty] at hts
       | unit => simp [Val.ty] at hts
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
+      | world _ _ _ _ => simp [Val.ty] at hts
+      | handle _ _ _ => simp [Val.ty] at hts
   | setRemove _ _ ihs ihx =>
       refine binary_sound (ihs hwf hstack) (ihx hwf hstack) ?_
         FuelOut.setRemoveS
@@ -2831,6 +3310,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at htx
           | unit => simp [Val.ty] at htx
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+          | world _ _ _ _ => simp [Val.ty] at htx
+          | handle _ _ _ => simp [Val.ty] at htx
       | int n => simp [Val.ty] at hts
       | bool b => simp [Val.ty] at hts
       | vec r xs => simp [Val.ty] at hts
@@ -2839,6 +3320,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | map r es => simp [Val.ty] at hts
       | unit => simp [Val.ty] at hts
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
+      | world _ _ _ _ => simp [Val.ty] at hts
+      | handle _ _ _ => simp [Val.ty] at hts
   | lenSet _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.len
       intro va hva hwa
@@ -2856,6 +3339,162 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | map r es => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
+  | worldNew d ctx tag =>
+      exact Or.inl ⟨.world d tag [] [], by simp [eval],
+        valWF_nonclosure (by simp) rfl (Nat.le_refl _)⟩
+  | worldAdd _ _ ihw ihx =>
+      refine binary_sound (ihw hwf hstack) (ihx hwf hstack) ?_
+        FuelOut.worldAddW
+        (fun _ hva h => FuelOut.worldAddX hva h)
+      intro vw hvw hww vx hvx hwx
+      have htw := valWF_ty hww
+      have hrw := valWF_region hww
+      have htx := valWF_ty hwx
+      cases vw with
+      | world r tag slots free =>
+          cases vx with
+          | int n =>
+              refine Or.inl
+                ⟨.world r tag (worldAddSlots slots free n).1
+                  (worldAddSlots slots free n).2,
+                by simp [eval, hvw, hvx],
+                valWF_nonclosure (by simp) rfl (by
+                  simpa [Val.region] using hrw)⟩
+          | bool b => simp [Val.ty] at htx
+          | vec r' ys => simp [Val.ty] at htx
+          | str r' t => simp [Val.ty] at htx
+          | forge r' a b => simp [Val.ty] at htx
+          | map r' es => simp [Val.ty] at htx
+          | set r' ys => simp [Val.ty] at htx
+          | world r' t' sl' fr' => simp [Val.ty] at htx
+          | handle t' i' g' => simp [Val.ty] at htx
+          | unit => simp [Val.ty] at htx
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+      | int n => simp [Val.ty] at htw
+      | bool b => simp [Val.ty] at htw
+      | vec r xs => simp [Val.ty] at htw
+      | str r t => simp [Val.ty] at htw
+      | forge r a b => simp [Val.ty] at htw
+      | map r es => simp [Val.ty] at htw
+      | set r xs => simp [Val.ty] at htw
+      | handle t i g => simp [Val.ty] at htw
+      | unit => simp [Val.ty] at htw
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htw
+  | worldRemove _ _ ihw ihh =>
+      refine binary_sound (ihw hwf hstack) (ihh hwf hstack) ?_
+        FuelOut.worldRemoveW
+        (fun _ hva h => FuelOut.worldRemoveH hva h)
+      intro vw hvw hww vh hvh hwh
+      have htw := valWF_ty hww
+      have hrw := valWF_region hww
+      have hth := valWF_ty hwh
+      cases vw with
+      | world r tag slots free =>
+          cases vh with
+          | handle ht hi hg =>
+              refine Or.inl
+                ⟨.world r tag
+                  (worldRemoveSlots tag slots free ht hi hg).1
+                  (worldRemoveSlots tag slots free ht hi hg).2,
+                by simp [eval, hvw, hvh],
+                valWF_nonclosure (by simp) rfl (by
+                  simpa [Val.region] using hrw)⟩
+          | int n => simp [Val.ty] at hth
+          | bool b => simp [Val.ty] at hth
+          | vec r' ys => simp [Val.ty] at hth
+          | str r' t => simp [Val.ty] at hth
+          | forge r' a b => simp [Val.ty] at hth
+          | map r' es => simp [Val.ty] at hth
+          | set r' ys => simp [Val.ty] at hth
+          | world r' t' sl' fr' => simp [Val.ty] at hth
+          | unit => simp [Val.ty] at hth
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hth
+      | int n => simp [Val.ty] at htw
+      | bool b => simp [Val.ty] at htw
+      | vec r xs => simp [Val.ty] at htw
+      | str r t => simp [Val.ty] at htw
+      | forge r a b => simp [Val.ty] at htw
+      | map r es => simp [Val.ty] at htw
+      | set r xs => simp [Val.ty] at htw
+      | handle t i g => simp [Val.ty] at htw
+      | unit => simp [Val.ty] at htw
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htw
+  | worldGetOr _ _ _ ihw ihh ihd =>
+      refine ternary_sound (ihw hwf hstack) (ihh hwf hstack)
+        (ihd hwf hstack) ?_ FuelOut.worldGetOrW
+        (fun _ hva h => FuelOut.worldGetOrH hva h)
+        (fun _ _ hva hvb h => FuelOut.worldGetOrD hva hvb h)
+      intro vw hvw hww vh hvh hwh vd hvd hwd
+      have htw := valWF_ty hww
+      have hth := valWF_ty hwh
+      have htd := valWF_ty hwd
+      cases vw with
+      | world r tag slots free =>
+          cases vh with
+          | handle ht hi hg =>
+              cases vd with
+              | int d0 =>
+                  exact Or.inl
+                    ⟨.int ((slotGet tag slots ht hi hg).getD d0),
+                    by simp [eval, hvw, hvh, hvd],
+                    valWF_nonclosure (by simp) rfl
+                      (Nat.zero_le _)⟩
+              | bool b => simp [Val.ty] at htd
+              | vec r' ys => simp [Val.ty] at htd
+              | str r' t => simp [Val.ty] at htd
+              | forge r' a b => simp [Val.ty] at htd
+              | map r' es => simp [Val.ty] at htd
+              | set r' ys => simp [Val.ty] at htd
+              | world r' t' sl' fr' => simp [Val.ty] at htd
+              | handle t' i' g' => simp [Val.ty] at htd
+              | unit => simp [Val.ty] at htd
+              | closure _ _ _ _ _ _ _ _ _ _ =>
+                  simp [Val.ty] at htd
+          | int n => simp [Val.ty] at hth
+          | bool b => simp [Val.ty] at hth
+          | vec r' ys => simp [Val.ty] at hth
+          | str r' t => simp [Val.ty] at hth
+          | forge r' a b => simp [Val.ty] at hth
+          | map r' es => simp [Val.ty] at hth
+          | set r' ys => simp [Val.ty] at hth
+          | world r' t' sl' fr' => simp [Val.ty] at hth
+          | unit => simp [Val.ty] at hth
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hth
+      | int n => simp [Val.ty] at htw
+      | bool b => simp [Val.ty] at htw
+      | vec r xs => simp [Val.ty] at htw
+      | str r t => simp [Val.ty] at htw
+      | forge r a b => simp [Val.ty] at htw
+      | map r es => simp [Val.ty] at htw
+      | set r xs => simp [Val.ty] at htw
+      | handle t i g => simp [Val.ty] at htw
+      | unit => simp [Val.ty] at htw
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htw
+  | worldNextHandle _ ihw =>
+      refine unary_sound (ihw hwf hstack) ?_
+        FuelOut.worldNextHandle
+      intro vw hvw hww
+      have htw := valWF_ty hww
+      cases vw with
+      | world r tag slots free =>
+          exact Or.inl
+            ⟨.handle (worldNextHandle tag slots free).1
+              (worldNextHandle tag slots free).2.1
+              (worldNextHandle tag slots free).2.2,
+            by simp [eval, hvw],
+            valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+      | int n => simp [Val.ty] at htw
+      | bool b => simp [Val.ty] at htw
+      | vec r xs => simp [Val.ty] at htw
+      | str r t => simp [Val.ty] at htw
+      | forge r a b => simp [Val.ty] at htw
+      | map r es => simp [Val.ty] at htw
+      | set r xs => simp [Val.ty] at htw
+      | handle t i g => simp [Val.ty] at htw
+      | unit => simp [Val.ty] at htw
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htw
   | ifE _ _ _ ihc iht ihe =>
       cases ihc hwf hstack with
       | inr h => exact Or.inr (FuelOut.ifC h)
@@ -2887,6 +3526,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r xs => simp [Val.ty] at htc
           | unit => simp [Val.ty] at htc
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
+          | world _ _ _ _ => simp [Val.ty] at htc
+          | handle _ _ _ => simp [Val.ty] at htc
   | letIn _ _ iha ihb =>
       cases iha hwf hstack with
       | inr h => exact Or.inr (FuelOut.letA h)
@@ -2963,6 +3604,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r xs => simp [Val.ty] at hts
           | unit => simp [Val.ty] at hts
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
+          | world _ _ _ _ => simp [Val.ty] at hts
+          | handle _ _ _ => simp [Val.ty] at hts
   | whileFuel d ctx wf c b _ _ ihc ihb =>
       have aux : ∀ f : Nat,
           SoundRes fuel d env stack (.whileFuel f c b) .unit 0 := by
@@ -2991,6 +3634,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                 | set r xs => simp [Val.ty] at htc
                 | unit => simp [Val.ty] at htc
                 | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
+                | world _ _ _ _ => simp [Val.ty] at htc
+                | handle _ _ _ => simp [Val.ty] at htc
         | succ f ihf =>
             cases ihc hwf hstack with
             | inr h => exact Or.inr (FuelOut.whileCond h)
@@ -3028,6 +3673,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                 | set r xs => simp [Val.ty] at htc
                 | unit => simp [Val.ty] at htc
                 | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
+                | world _ _ _ _ => simp [Val.ty] at htc
+                | handle _ _ _ => simp [Val.ty] at htc
       exact aux wf
 
   | recCall harg hbody hmode hta iharg ihbody =>
@@ -3126,6 +3773,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | map r entries => simp [Val.ty] at htf
               | set r xs => simp [Val.ty] at htf
               | unit => simp [Val.ty] at htf
+              | world _ _ _ _ => simp [Val.ty] at htf
+              | handle _ _ _ => simp [Val.ty] at htf
   | echoScope hf hg ihf ihg =>
       cases fuel with
       | zero => exact Or.inr FuelOut.echoZero
@@ -3213,6 +3862,10 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                                       | closure _ _ _ _ _ _ _ _
                                           _ _ =>
                                           simp [Val.ty] at ht2
+                                      | world _ _ _ _ =>
+                                          simp [Val.ty] at ht2
+                                      | handle _ _ _ =>
+                                          simp [Val.ty] at ht2
                               | bool b => simp [Val.ty] at ht1
                               | vec r xs => simp [Val.ty] at ht1
                               | str r s => simp [Val.ty] at ht1
@@ -3225,6 +3878,10 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                               | unit => simp [Val.ty] at ht1
                               | closure _ _ _ _ _ _ _ _ _ _ =>
                                   simp [Val.ty] at ht1
+                              | world _ _ _ _ =>
+                                  simp [Val.ty] at ht1
+                              | handle _ _ _ =>
+                                  simp [Val.ty] at ht1
                       | int n => simp [Val.ty] at htg
                       | bool b => simp [Val.ty] at htg
                       | vec r xs => simp [Val.ty] at htg
@@ -3233,6 +3890,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                       | map r entries => simp [Val.ty] at htg
                       | set r xs => simp [Val.ty] at htg
                       | unit => simp [Val.ty] at htg
+                      | world _ _ _ _ => simp [Val.ty] at htg
+                      | handle _ _ _ => simp [Val.ty] at htg
               | int n => simp [Val.ty] at htf
               | bool b => simp [Val.ty] at htf
               | vec r xs => simp [Val.ty] at htf
@@ -3241,6 +3900,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | map r entries => simp [Val.ty] at htf
               | set r xs => simp [Val.ty] at htf
               | unit => simp [Val.ty] at htf
+              | world _ _ _ _ => simp [Val.ty] at htf
+              | handle _ _ _ => simp [Val.ty] at htf
   | echoCancelJoin hf hg ihf ihg =>
       cases fuel with
       | zero => exact Or.inr FuelOut.echoCancelZero
@@ -3329,6 +3990,10 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                                       | closure _ _ _ _ _ _ _ _
                                           _ _ =>
                                           simp [Val.ty] at ht2
+                                      | world _ _ _ _ =>
+                                          simp [Val.ty] at ht2
+                                      | handle _ _ _ =>
+                                          simp [Val.ty] at ht2
                               | bool b => simp [Val.ty] at ht1
                               | vec r xs => simp [Val.ty] at ht1
                               | str r s => simp [Val.ty] at ht1
@@ -3341,6 +4006,10 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                               | unit => simp [Val.ty] at ht1
                               | closure _ _ _ _ _ _ _ _ _ _ =>
                                   simp [Val.ty] at ht1
+                              | world _ _ _ _ =>
+                                  simp [Val.ty] at ht1
+                              | handle _ _ _ =>
+                                  simp [Val.ty] at ht1
                       | int n => simp [Val.ty] at htg
                       | bool b => simp [Val.ty] at htg
                       | vec r xs => simp [Val.ty] at htg
@@ -3349,6 +4018,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                       | map r entries => simp [Val.ty] at htg
                       | set r xs => simp [Val.ty] at htg
                       | unit => simp [Val.ty] at htg
+                      | world _ _ _ _ => simp [Val.ty] at htg
+                      | handle _ _ _ => simp [Val.ty] at htg
               | int n => simp [Val.ty] at htf
               | bool b => simp [Val.ty] at htf
               | vec r xs => simp [Val.ty] at htf
@@ -3357,6 +4028,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | map r entries => simp [Val.ty] at htf
               | set r xs => simp [Val.ty] at htf
               | unit => simp [Val.ty] at htf
+              | world _ _ _ _ => simp [Val.ty] at htf
+              | handle _ _ _ => simp [Val.ty] at htf
 
 /-- Unconditional progress for the fuel-free fragment
     (everything except `whileFuel`, calls and
@@ -3546,6 +4219,50 @@ theorem set_add_has_remove_example (fuel : Nat) :
       some (.bool true) := by
   refine ⟨?_, ?_, ?_, ?_⟩ <;>
     simp [eval, setNorm, setInsert, setMem, setErase]
+
+/-- A fresh world inside a capsule cannot be the
+    capsule's result (bound `d + 1` is not `≤ d`); its
+    handle, region 0, could cross — the world cannot. -/
+theorem capsule_fresh_world_rejected (d : Nat) (ctx : Ctx)
+    (tag bound : Nat) :
+    ¬ Typed d ctx (.capsule (.worldNew tag)) .world bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- World add/get/remove/re-add, concretely: the issued
+    handle reads the stored value, after remove and
+    re-add (slot reused) the old handle yields the
+    default — never the new occupant — and the new
+    handle reads it. -/
+theorem world_handle_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.letIn "w" (.worldNew 7)
+          (.letIn "h" (.worldNextHandle (.var "w"))
+            (.letIn "w1" (.worldAdd (.var "w") (.litInt 42))
+              (.worldGetOr (.var "w1") (.var "h")
+                (.litInt 0))))) =
+      some (.int 42) ∧
+    eval fuel 0 [] []
+        (.letIn "w" (.worldNew 7)
+          (.letIn "h" (.worldNextHandle (.var "w"))
+            (.letIn "w1" (.worldAdd (.var "w") (.litInt 42))
+              (.letIn "w2"
+                (.worldRemove (.var "w1") (.var "h"))
+                (.letIn "h2" (.worldNextHandle (.var "w2"))
+                  (.letIn "w3"
+                    (.worldAdd (.var "w2") (.litInt 99))
+                    (.add
+                      (.worldGetOr (.var "w3") (.var "h")
+                        (.litInt 0))
+                      (.worldGetOr (.var "w3") (.var "h2")
+                        (.litInt 0))))))))) =
+      some (.int 99) := by
+  constructor <;>
+    simp [eval, lookupVal, worldAddSlots,
+      worldRemoveSlots, worldNextHandle, slotGet, slotGen]
 
 theorem ref_call_bound {d : Nat} {ctx : Ctx} {mode : Mode}
     {f x : String} {body arg : Expr} {ty : Ty}
