@@ -1388,6 +1388,12 @@ check_eq "nested guaranteed-loop join kills old origin" "$(run "$DIR/memory/loan
 3"
 check_eq "XP3020 nested-loop join loan judged against new origin" "$(err_code "$DIR/memory/err_loan_nested_loop_new_origin.xp")" "XP3020"
 check_eq "XP3020 break in inner loop before reassign keeps union" "$(err_code "$DIR/memory/err_loan_nested_loop_break_before.xp")" "XP3020"
+check_eq "exhaustive probe join kills old origin" "$(run "$DIR/memory/loan_exhaustive_probe_join_ok.xp")" "3
+3
+3
+3"
+check_eq "XP3020 exhaustive-probe join loan judged against new origin" "$(err_code "$DIR/memory/err_loan_exhaustive_probe_new_origin.xp")" "XP3020"
+check_eq "XP3020 probe missing a variant keeps union" "$(err_code "$DIR/memory/err_loan_probe_missing_variant.xp")" "XP3020"
 check_eq "capsule outer store/mutation allocates in owner region" "$(run "$DIR/memory/capsule_outer_store.xp")" "101
 101
 49

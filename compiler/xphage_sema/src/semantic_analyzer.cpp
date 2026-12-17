@@ -8751,12 +8751,12 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
             };
             // Must-analysis: loans definitely reassigned on
             // every path through a block (statement-level
-            // plain reassignments; a nested if/else or a
-            // probe with a wildcard arm contributes the
+            // plain reassignments; a nested if/else or an
+            // exhaustive probe contributes the
             // intersection of its branches/arms; a
             // guaranteed-to-run loop contributes its
             // body's definite reassignments, other loops
-            // and a probe without a wildcard contribute
+            // and a non-exhaustive probe contribute
             // nothing, they may not run). Shared by the
             // all-branch join kill and the guaranteed-loop
             // join kill.
@@ -8768,6 +8768,69 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
             // break/continue/yield before the return could
             // reach a loop join with the old origin, so any
             // such exit makes the shape conservative.
+            // A probe guarantees some arm runs when it is
+            // exhaustive: a wildcard arm, both bool arms,
+            // or every variant of one enum named (the
+            // constructor-coverage case of Maranget's
+            // pattern-match exhaustiveness, JFP 2007; no
+            // guards exist to make an arm fail, and a
+            // missing variant keeps the join union).
+            auto probe_exhaustive =
+                [&](const ASTNodePtr& m) -> bool {
+                if (!m || m->children.size() < 2)
+                    return false;
+                bool wild = false, bt = false, bf = false;
+                bool all_bool = true, all_enum = true;
+                std::string enum_name;
+                std::set<std::string> covered;
+                for (size_t i = 1;
+                     i < m->children.size(); i++) {
+                    auto& arm = m->children[i];
+                    if (!arm) continue;
+                    const std::string& v = arm->value;
+                    if (v == "_") wild = true;
+                    if (v == "true") bt = true;
+                    else if (v == "false") bf = true;
+                    else all_bool = false;
+                    size_t dot = v.rfind('.');
+                    if (dot == std::string::npos) {
+                        all_enum = false;
+                    } else {
+                        std::string en =
+                            v.substr(0, dot);
+                        if (enum_name.empty())
+                            enum_name = en;
+                        else if (en != enum_name)
+                            all_enum = false;
+                        covered.insert(
+                            v.substr(dot + 1));
+                    }
+                }
+                if (wild) return true;
+                if (all_bool && bt && bf) return true;
+                if (all_enum && !enum_name.empty()) {
+                    auto it =
+                        enum_decl_nodes_.find(enum_name);
+                    if (it == enum_decl_nodes_.end())
+                        it = enum_decl_nodes_.find(
+                            bare_type_name(enum_name));
+                    if (it != enum_decl_nodes_.end()) {
+                        int variants = 0;
+                        for (auto& c :
+                             it->second->children) {
+                            if (!c || c->kind !=
+                                          NodeKind::
+                                              EnumVariant)
+                                continue;
+                            variants++;
+                            if (!covered.count(c->value))
+                                return false;
+                        }
+                        return variants > 0;
+                    }
+                }
+                return false;
+            };
             std::function<bool(const ASTNodePtr&)>
                 contains_exit =
                 [&](const ASTNodePtr& m) -> bool {
@@ -8829,14 +8892,11 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     return has_else && any;
                 }
                 if (m->kind == NodeKind::ProbeStmt) {
-                    bool has_wildcard = false;
                     bool any = false;
                     for (size_t i = 1;
                          i < m->children.size(); i++) {
                         auto& arm = m->children[i];
                         if (!arm) continue;
-                        if (arm->value == "_")
-                            has_wildcard = true;
                         any = true;
                         bool arm_returns = false;
                         for (auto& c : arm->children) {
@@ -8854,7 +8914,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                         }
                         if (!arm_returns) return false;
                     }
-                    return has_wildcard && any;
+                    return probe_exhaustive(m) && any;
                 }
                 return false;
             };
@@ -9021,9 +9081,11 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                           DefReassign>{};
                 }
                 if (blk->kind == NodeKind::ProbeStmt) {
-                    // Probe-arm join: only a wildcard arm
-                    // guarantees some arm runs, so only
-                    // then does the intersection of the
+                    // Probe-arm join: only an exhaustive
+                    // probe (wildcard, both bool arms, or
+                    // every enum variant) guarantees some
+                    // arm runs, so only then does the
+                    // intersection of the
                     // arms' definite reassignments hold at
                     // the join (the same must-analysis as
                     // if/else; Polonius loan liveness at a
@@ -9033,7 +9095,8 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     // the outer loan of the same name in
                     // its arm, so that arm contributes
                     // nothing for the name.
-                    bool has_wildcard = false;
+                    bool has_wildcard =
+                        probe_exhaustive(blk);
                     std::map<std::string, DefReassign>
                         inter;
                     bool first = true;
@@ -9041,8 +9104,6 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                          i < blk->children.size(); i++) {
                         auto& arm = blk->children[i];
                         if (!arm) continue;
-                        if (arm->value == "_")
-                            has_wildcard = true;
                         std::map<std::string, DefReassign>
                             sub;
                         for (auto& c : arm->children) {
@@ -9319,23 +9380,22 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                 }
                 if (m->kind == NodeKind::ProbeStmt) {
                     // Nested probe join inside a guaranteed
-                    // loop: with a wildcard arm some arm
-                    // always runs, so the loan is definite
+                    // loop: an exhaustive probe always runs
+                    // some arm, so the loan is definite
                     // when every arm reassigns it before
                     // any break/continue targeting the
                     // loop; a returning arm never reaches
                     // the join, a pattern binding shadowing
-                    // the loan contributes nothing, and
-                    // without a wildcard no arm may run.
-                    bool has_wildcard = false;
+                    // the loan contributes nothing, and a
+                    // non-exhaustive probe may run no arm.
+                    bool has_wildcard =
+                        probe_exhaustive(m);
                     bool all_def = m->children.size() >= 2;
                     ExitOrder out;
                     for (size_t i = 1;
                          i < m->children.size(); i++) {
                         auto& arm = m->children[i];
                         if (!arm) continue;
-                        if (arm->value == "_")
-                            has_wildcard = true;
                         bool shadowed = false;
                         auto bit =
                             arm->attrs.find("bindings");
@@ -9582,17 +9642,19 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                         // reassignments; a nested if/else
                         // contributes the intersection of its
                         // branches; loops contribute
-                        // nothing, they may not run). A probe
-                        // with a wildcard arm is the same
-                        // join over its arms: some arm always
-                        // runs, so a loan reassigned in every
-                        // arm is killed at the join and the
-                        // fresh loan's origin is the union of
-                        // the arms' right-hand sides
-                        // (`definite` already intersected the
-                        // arms, pattern shadowing included);
-                        // without a wildcard no arm may run
-                        // and the union stays. Only at
+                        // nothing, they may not run). An
+                        // exhaustive probe (wildcard, both
+                        // bool arms, every enum variant) is
+                        // the same join over its arms: some
+                        // arm always runs, so a loan
+                        // reassigned in every arm is killed
+                        // at the join and the fresh loan's
+                        // origin is the union of the arms'
+                        // right-hand sides (`definite`
+                        // already intersected the arms,
+                        // pattern shadowing included); a
+                        // non-exhaustive probe may run no
+                        // arm and the union stays. Only at
                         // control depth 0 — a nested branch
                         // join still unions conservatively.
                         bool all_branch =
@@ -9627,14 +9689,8 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             }
                             all_branch = has_else;
                         } else if (all_branch) {
-                            bool has_wildcard = false;
-                            for (size_t i = 1;
-                                 i < m->children.size(); i++)
-                                if (m->children[i] &&
-                                    m->children[i]->value ==
-                                        "_")
-                                    has_wildcard = true;
-                            all_branch = has_wildcard;
+                            all_branch =
+                                probe_exhaustive(m);
                             if (all_branch)
                                 branch_defs.push_back(
                                     definite(m));

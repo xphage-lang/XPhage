@@ -25,6 +25,20 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Loan solver exhaustive-probe join: a probe naming
+  every variant of an enum, or both bool arms, now
+  guarantees some arm runs exactly like a wildcard arm
+  (the constructor-coverage case of Maranget's
+  pattern-match exhaustiveness, JFP 2007), so
+  `probe c { diverge Color.Red -> { r = b }
+  diverge Color.Green -> { r = d } }` kills the
+  pre-probe origin at the join and mutating it
+  afterwards is legal, while mutating an arm's new
+  origin stays XP3020. The same exhaustiveness feeds
+  the guaranteed-loop probe join and the returning-arm
+  exclusion; a probe missing a variant keeps the full
+  branch-join union.
+
 - Region inference for Map-value closure chains: the
   element-insensitive closure-field summary (Andersen's
   points-to abstraction) now seeds from a fresh

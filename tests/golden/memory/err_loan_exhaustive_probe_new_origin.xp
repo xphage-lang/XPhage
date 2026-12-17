@@ -1,0 +1,20 @@
+// The exhaustive-probe join kills only the pre-probe
+// origin: mutating an arm's new origin while the loan
+// is live stays XP3020.
+enum Color { Red  Green }
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow d = spawn Vec<int> {}
+    d.push(9)
+    shadow c = Color.Green
+    shadow r: mut_ref Vec<int> = a
+    probe c {
+        diverge Color.Red -> { r = b }
+        diverge Color.Green -> { r = d }
+    }
+    b.push(3)
+    beam r.len()
+}

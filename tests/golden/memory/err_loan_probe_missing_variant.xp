@@ -1,0 +1,17 @@
+// A probe missing a variant (and no wildcard) may run
+// no arm, so the join keeps the full union: mutating
+// the pre-probe origin stays XP3020.
+enum Color { Red  Green }
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow c = Color.Green
+    shadow r: mut_ref Vec<int> = a
+    probe c {
+        diverge Color.Red -> { r = b }
+    }
+    a.push(3)
+    beam r.len()
+}

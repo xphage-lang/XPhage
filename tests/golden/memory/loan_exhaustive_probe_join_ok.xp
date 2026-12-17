@@ -1,0 +1,74 @@
+// Exhaustive probe join: a probe naming every enum
+// variant, or both bool arms, guarantees some arm runs
+// exactly like a wildcard arm, so when every arm
+// reassigns the loan the pre-probe origin is killed at
+// the join — at top level, inside a guaranteed loop,
+// and with a returning arm excluded.
+enum Color { Red  Green }
+pulse enum_join() -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow d = spawn Vec<int> {}
+    d.push(9)
+    shadow c = Color.Green
+    shadow r: mut_ref Vec<int> = a
+    probe c {
+        diverge Color.Red -> { r = b }
+        diverge Color.Green -> { r = d }
+    }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse bool_join(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow d = spawn Vec<int> {}
+    d.push(9)
+    shadow r: mut_ref Vec<int> = a
+    probe c {
+        diverge true -> { r = b }
+        diverge false -> { r = d }
+    }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse loop_join(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow d = spawn Vec<int> {}
+    d.push(9)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..2 {
+        probe c {
+            diverge true -> { r = b }
+            diverge false -> { r = d }
+        }
+    }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse returning_arm(c: Color) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    probe c {
+        diverge Color.Red -> { return 5 }
+        diverge Color.Green -> { r = b }
+    }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse main() {
+    beam enum_join()
+    beam bool_join(true)
+    beam loop_join(false)
+    beam returning_arm(Color.Green)
+}
