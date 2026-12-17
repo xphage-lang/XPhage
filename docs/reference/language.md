@@ -141,7 +141,10 @@ pulse main() {
   loop fixpoints, conditional origins from summary return
   sources); mutating/reassigning the origin while the loan
   is live afterwards, or mutating through a local `mut_ref`
-  loan (a snapshot, so the write would be lost), is XP3020;
+  loan (a snapshot, so the write would be lost), is XP3020
+  (a straight-line `mut_ref` loan reassignment issues a
+  fresh loan judged against the new origin only; a
+  branch/loop reassignment does not split at the join);
   a lambda body is its own liveness region (loans declared
   inside it are judged at mutation points inside it, while
   mutating a captured snapshot does not invalidate an outer

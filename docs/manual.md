@@ -422,7 +422,12 @@ afterwards is XP3020, as is mutating through a local
 `mut_ref` loan — a local borrow binding is a snapshot, not
 an alias, so that write would be silently lost; mutate the
 origin directly or through a `mut_ref` parameter, or bind a
-plain copy. A lambda body is its own liveness region: a loan
+plain copy. A straight-line reassignment of a `mut_ref` loan
+issues a fresh loan at that point, judged against the new
+origin only (mutating the old origin afterwards is legal);
+a reassignment inside a branch or loop does not split, so
+at the join the loan is still judged against the old
+origin. A lambda body is its own liveness region: a loan
 declared inside the body is invalidated by a mutation point
 inside the same body, while mutating a captured origin inside
 the body touches only the snapshot and does not invalidate an

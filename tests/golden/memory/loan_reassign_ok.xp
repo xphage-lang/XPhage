@@ -1,0 +1,16 @@
+// Per-point subset edge: a straight-line reassignment of a
+// mut_ref loan issues a fresh loan at that point, with
+// subset edges from the new origin only. Mutating the old
+// origin afterwards is not judged against the new loan.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    beam r.len()
+    r = b
+    a.push(3)
+    beam r.len()
+    beam a.len()
+}

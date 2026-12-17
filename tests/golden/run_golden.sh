@@ -1245,6 +1245,11 @@ check_eq "XP3020 mutation before loan use in same statement (per-point)" "$(err_
 check_eq "loan use before mutation in same statement stays legal" "$(run "$DIR/memory/loan_same_statement_ok.xp")" "3"
 check_eq "XP3020 loan invalidated by mutation point inside lambda body" "$(err_code "$DIR/memory/err_loan_lambda_body.xp")" "XP3020"
 check_eq "XP3020 lost write through mut_ref loan inside lambda body" "$(err_code "$DIR/memory/err_loan_lambda_lost_write.xp")" "XP3020"
+check_eq "per-point subset: mut_ref loan reassignment splits origin" "$(run "$DIR/memory/loan_reassign_ok.xp")" "1
+1
+2"
+check_eq "XP3020 fresh loan judged against new origin after reassignment" "$(err_code "$DIR/memory/err_loan_reassign_new_origin.xp")" "XP3020"
+check_eq "XP3020 branch reassignment does not split loan at join" "$(err_code "$DIR/memory/err_loan_reassign_branch.xp")" "XP3020"
 check_eq "lambda snapshot capture does not invalidate outer loan" "$(run "$DIR/memory/loan_lambda_ok.xp")" "3
 1
 1"

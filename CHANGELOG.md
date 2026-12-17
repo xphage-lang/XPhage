@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Loan solver per-point subset step: a straight-line
+  reassignment of a `mut_ref` loan issues a fresh loan
+  identity at that point, with subset edges from the new
+  origin only, so mutating the old origin afterwards is
+  legal and mutating the new origin while the fresh loan
+  is live is XP3020. A reassignment inside a branch or
+  loop does not split — at the join the loan may still
+  borrow the old origin and stays judged against it.
+  Subset edges are otherwise still body-wide, not
+  per-point MIR Polonius.
+
 - Region inference for closure fields: a closure-typed
   field initialised from a lambda literal in a `spawn`
   gets an inferred region summary like a let-bound

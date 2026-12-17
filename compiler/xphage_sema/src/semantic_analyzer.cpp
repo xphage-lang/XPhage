@@ -7484,10 +7484,18 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
 // declared inside that body (an outer loan's origin is not
 // touched by mutating the captured snapshot), and a nested
 // lambda capture counts as a use at the capture point.
-// Honest bound: subset edges are body-wide (not per-point
-// as in MIR Polonius) and points are AST statements, not a
-// CFG; anything unprovable (unknown callee) keeps the loan
-// live to the end of its scope.
+// Per-point subset step: a straight-line reassignment of a
+// mut_ref loan issues a fresh loan identity at that point,
+// with subset edges from the new right-hand side only, so
+// mutating the old origin afterwards is not judged against
+// the new loan (and mutating the new origin is). A
+// reassignment inside a branch or loop does not split: the
+// join would need the union of both origins, so the
+// body-wide places stay, conservatively.
+// Honest bound: subset edges are otherwise body-wide (not
+// per-point as in MIR Polonius) and points are AST
+// statements, not a CFG; anything unprovable (unknown
+// callee) keeps the loan live to the end of its scope.
 void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
     struct Origin {
         int id = -1;
@@ -7575,6 +7583,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
             std::map<const ASTNode*, ResolvedPlace> resolved;
             std::map<const ASTNode*, int> use_loan;   // identifier
             std::map<const ASTNode*, int> decl_loan;  // decl node
+            std::map<const ASTNode*, int> assign_loan; // reassign
             std::map<const ASTNode*, int> lambda_depth_of;
             struct FlowSite {
                 int from_origin;   // fresh origin for the value
@@ -7691,20 +7700,17 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     return nullptr;
                 return &it->second.back();
             };
-            auto snapshot = [&]() {
-                std::map<std::string, size_t> snap;
-                for (auto& kv : scope) snap[kv.first] = kv.second.size();
-                return snap;
-            };
-            auto restore = [&](const std::map<std::string, size_t>& snap) {
-                for (auto& kv : scope) {
-                    auto it = snap.find(kv.first);
-                    size_t keep = it == snap.end() ? 0 : it->second;
-                    if (kv.second.size() > keep)
-                        kv.second.resize(keep);
-                }
-            };
+            // Whole-scope snapshot: a branch may also change
+            // a binding's loan identity (reassignment split),
+            // and the join must see the pre-branch identity.
+            auto snapshot = [&]() { return scope; };
+            auto restore =
+                [&](const std::map<std::string,
+                                   std::vector<Binding>>& snap) {
+                    scope = snap;
+                };
             int lambda_depth = 0;
+            int control_depth = 0;
             // Record a value flowing into a placeholder origin
             // (illegal-subset check after subset closure).
             auto record_flow = [&](const ASTNodePtr& expr,
@@ -7771,15 +7777,18 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     case NodeKind::WhileStmt:
                     case NodeKind::ProbeStmt: {
                         if (!m->children.empty()) walk(m->children[0]);
+                        control_depth++;
                         for (size_t i = 1; i < m->children.size(); i++) {
                             auto snap = snapshot();
                             walk(m->children[i]);
                             restore(snap);
                         }
+                        control_depth--;
                         return;
                     }
                     case NodeKind::ForStmt: {
                         if (!m->children.empty()) walk(m->children[0]);
+                        control_depth++;
                         auto snap = snapshot();
                         if (!m->value.empty())
                             scope[m->value].push_back(
@@ -7787,6 +7796,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                         for (size_t i = 1; i < m->children.size(); i++)
                             walk(m->children[i]);
                         restore(snap);
+                        control_depth--;
                         return;
                     }
                     case NodeKind::ProbeArm: {
@@ -7809,6 +7819,8 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     }
                     case NodeKind::LambdaExpr: {
                         auto snap = snapshot();
+                        int saved_control = control_depth;
+                        control_depth = 0;
                         lambda_depth++;
                         lambda_depth_of[m.get()] = lambda_depth;
                         for (auto& c : m->children) {
@@ -7820,6 +7832,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                 walk(c);
                         }
                         lambda_depth--;
+                        control_depth = saved_control;
                         restore(snap);
                         return;
                     }
@@ -7871,6 +7884,48 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                 record_flow(m->children[1],
                                             rit->second.root_placeholder,
                                             m->span, "assignment");
+                            // Per-point subset step: a
+                            // straight-line reassignment of a
+                            // mut_ref loan issues a fresh loan
+                            // at this point, subset edges from
+                            // the new right-hand side only.
+                            // Later uses resolve to the new
+                            // loan; the old loan is killed
+                            // here by liveness. Inside a
+                            // branch/loop the join would need
+                            // both origins, so no split there.
+                            auto& target = m->children[0];
+                            bool plain =
+                                target->kind ==
+                                    NodeKind::Identifier &&
+                                (m->value == "=" ||
+                                 m->value.empty());
+                            if (plain && control_depth == 0 &&
+                                rit != resolved.end() &&
+                                rit->second.root_loan >= 0 &&
+                                loans[rit->second.root_loan].mut) {
+                                Loan loan;
+                                loan.name = target->value;
+                                loan.mut = true;
+                                loan.span = m->span;
+                                loan.lambda_depth = lambda_depth;
+                                loan.origin = new_origin();
+                                size_t edges_before = subset.size();
+                                expr_flows_into(m->children[1],
+                                                loan.origin, false);
+                                if (subset.size() > edges_before) {
+                                    int id = (int)loans.size();
+                                    loans.push_back(std::move(loan));
+                                    assign_loan[m.get()] = id;
+                                    auto sit = scope.find(
+                                        target->value);
+                                    if (sit != scope.end() &&
+                                        !sit->second.empty() &&
+                                        sit->second.back().id ==
+                                            rit->second.binding)
+                                        sit->second.back().loan = id;
+                                }
+                            }
                         }
                         return;
                     }
@@ -8146,6 +8201,14 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                 }
                                 uses_of(*it, live, body_depth,
                                         body_depth);
+                                if ((*it)->kind ==
+                                        NodeKind::ExprStmt &&
+                                    !(*it)->children.empty()) {
+                                    auto al = assign_loan.find(
+                                        (*it)->children[0].get());
+                                    if (al != assign_loan.end())
+                                        live.erase(al->second);
+                                }
                             }
                         } else if (body) {
                             check_mutations(body, {}, body_depth);
@@ -8214,7 +8277,14 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             rit->second.root_loan < 0)
                             check_place(t, t->span, "assigning");
                     }
-                    check_mutations(m->children[1], live_after, depth);
+                    // The fresh loan a reassignment issues
+                    // is not live during its own right-hand
+                    // side.
+                    auto live_rhs = live_after;
+                    auto al = assign_loan.find(m.get());
+                    if (al != assign_loan.end())
+                        live_rhs.erase(al->second);
+                    check_mutations(m->children[1], live_rhs, depth);
                     return;
                 }
                 if (m->kind == NodeKind::CallExpr &&
@@ -8433,6 +8503,16 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             }
                         }
                         uses_of(m, live, 0, 0);
+                        // The fresh loan issued by a
+                        // straight-line reassignment is not
+                        // live before that point.
+                        if (m->kind == NodeKind::ExprStmt &&
+                            !m->children.empty()) {
+                            auto al = assign_loan.find(
+                                m->children[0].get());
+                            if (al != assign_loan.end())
+                                live.erase(al->second);
+                        }
                         return live;
                     }
                 }
