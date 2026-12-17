@@ -496,6 +496,10 @@ private:
     // not an alias) and is named as such.
     void check_loan_liveness(const Program& prog);
     int root_capsule_depth(const ASTNodePtr& expr);
+    // Visible lambda behind a closure-valued expression
+    // (literal, let-bound binding, closure field, maker
+    // call), or nullptr when unresolvable.
+    ASTNodePtr visible_lambda_of(const ASTNodePtr& expr);
     int current_boundary() const { return boundary_stack_.empty() ? 0 : boundary_stack_.back(); }
 
     // Forge field types ("Type" -> field -> type) and impl method
@@ -523,6 +527,12 @@ private:
     bool has_explicit_main_ = false;
     int realm_depth_ = 0;
     int loop_depth_ = 0;
+    // >0 while checking a branch arm, probe arm, loop
+    // body, lambda body or short-circuit right operand:
+    // a closure-field reassignment there may not run, or
+    // may run after the join, so it installs no region
+    // summary (the erase still applies).
+    int cond_depth_ = 0;
     std::vector<int> boundary_stack_;
     int next_boundary_ = 1;
     bool in_field_default_ = false;

@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for closure-field reassignment: a
+  straight-line store of a visible closure into a
+  closure-typed field (directly, nested, from a
+  let-bound closure, into `self`'s field), a whole
+  binding replacement, or a closure binding
+  reassignment installs the new value's region summary,
+  so a non-storing reassigned field closure may read a
+  capsule aggregate; a storing closure installed the
+  same way stays XP3009, and a reassignment inside a
+  branch/probe arm/loop/lambda/short-circuit installs
+  nothing (the other path may hold a different closure
+  at the join).
 - Mechanized enum core in the Lean fragment: a tagged
   variant value with an int payload (the finite-sum /
   variant form of Harper's PFPL ch. 11 and Pierce's
@@ -562,6 +574,12 @@ of the release notes, not an afterthought.
   unchanged. Nested field places on XIL (`w.inner.n = 42`,
   `w.inner.items.push(x)`, `self.inner.items.push(x)`) likewise
   reach the real nested field instead of a scratch copy.
+- Lysogen capsule exit no longer releases a closure env
+  it does not own: calling an outside-capsule closure
+  field inside a capsule recorded the field's env slot
+  for release at capsule exit, double-freeing it (abort
+  when the handler was used afterwards). Only closures
+  produced inside the capsule are released there.
 - Top-level untyped literal declarations (`shadow name =
   "XPhage"`) carry their literal's type in the IR instead of
   `auto` with an unquoted initializer, which Lysogen rejected

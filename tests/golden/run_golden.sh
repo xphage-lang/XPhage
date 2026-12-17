@@ -1340,6 +1340,13 @@ check_eq "returning-branch join exclusion kills old origin" "$(run "$DIR/memory/
 3
 1
 2"
+check_eq "region inference: closure field reassignment installs summary" "$(run "$DIR/memory/region_closure_field_reassign.xp")" "1
+2
+3
+11
+10"
+check_eq "XP3009 storing closure reassigned into field" "$(err_code "$DIR/memory/err_capsule_closure_field_reassign_storing.xp")" "XP3009"
+check_eq "XP3009 branch closure field reassignment installs no summary" "$(err_code "$DIR/memory/err_capsule_closure_field_reassign_branch.xp")" "XP3009"
 check_eq "XP3020 returning-branch join loan judged against reaching new origin" "$(err_code "$DIR/memory/err_loan_returning_new_origin.xp")" "XP3020"
 check_eq "XP3020 break before return keeps union of origins" "$(err_code "$DIR/memory/err_loan_break_before_return.xp")" "XP3020"
 check_eq "guaranteed-loop branch contribution kills old origin" "$(run "$DIR/memory/loan_guaranteed_loop_branch_ok.xp")" "3

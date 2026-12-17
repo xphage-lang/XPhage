@@ -3054,14 +3054,26 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                                 // Re-root the borrow binding.
                                 LysBinding nb = *b;
                                 nb.sources = classify(rhs, env);
+                                nb.lambda =
+                                    visible_lambda(rhs, env);
+                                nb.field_lambdas =
+                                    field_lambdas_of(rhs, env);
                                 nb.receiver_source = -2;
                                 env[target->value] = nb;
                             } else if (b->kind == LysBinding::Local &&
                                        !compound) {
                                 LysBinding nb = *b;
                                 nb.value_sources = classify(rhs, env);
-                                nb.lambda = nullptr; // reassigned
-                                nb.field_lambdas.clear();
+                                // A straight-line reassignment
+                                // installs the new value's
+                                // visible summaries (branch
+                                // environments are copies and
+                                // kill_assigned_summaries
+                                // clears them at the join).
+                                nb.lambda =
+                                    visible_lambda(rhs, env);
+                                nb.field_lambdas =
+                                    field_lambdas_of(rhs, env);
                                 nb.receiver_source = -2;
                                 env[target->value] = nb;
                             }
@@ -3091,6 +3103,20 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                                 lys_erase_field_path(
                                     it->second.field_lambdas,
                                     path);
+                                if (ASTNodePtr lam =
+                                        visible_lambda(
+                                            rhs, env))
+                                    it->second.field_lambdas
+                                        [path] = lam;
+                                else
+                                    for (auto& kv :
+                                         field_lambdas_of(
+                                             rhs, env))
+                                        it->second
+                                            .field_lambdas
+                                            [path + "." +
+                                             kv.first] =
+                                            kv.second;
                                 // A field store may install
                                 // a different closure: the
                                 // binding no longer holds
@@ -5460,10 +5486,12 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                 if (stmt->children[i]->kind == NodeKind::ElseStmt)
                     has_else = true;
                 restore_moved(entry);
+                cond_depth_++;
                 if (stmt->children[i]->kind == NodeKind::Block)
                     check_block(stmt->children[i]);
                 else
                     check_stmt(stmt->children[i]);
+                cond_depth_--;
                 if (!stmt_always_returns(stmt->children[i]))
                     ends.push_back(snapshot_moved());
             }
@@ -5492,6 +5520,7 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
             // like a move in the body: check it at loop depth.
             MovedState entry = snapshot_moved();
             loop_depth_++;
+            cond_depth_++;
             if (!stmt->children.empty()) check_expr(stmt->children[0]);
             // The body may run zero or more times: join the entry
             // state with the body-end state (XP3004 separately
@@ -5500,6 +5529,7 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
             bool body_returns = stmt->children.size() > 1 &&
                 stmt_always_returns(stmt->children[1]);
             for (size_t i = 1; i < stmt->children.size(); i++) check_stmt(stmt->children[i]);
+            cond_depth_--;
             loop_depth_--;
             if (body_returns) join_moved(entry, {entry});
             else join_moved(entry, {entry, snapshot_moved()});
@@ -5600,6 +5630,7 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                 declare_sym(sym);
             }
             loop_depth_++;
+            cond_depth_++;
             if (!iter_place.empty())
                 iter_stack_.push_back({lys_place_root(iter_place), iter_place});
             bool body_returns = stmt->children.size() > 1 &&
@@ -5610,6 +5641,7 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                 else if (c) check_stmt(c);
             }
             if (!iter_place.empty()) iter_stack_.pop_back();
+            cond_depth_--;
             loop_depth_--;
             MovedState end = snapshot_moved();
             symtab_.pop_scope();
@@ -6022,11 +6054,13 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                     }
                 }
                 bool arm_returns = false;
+                cond_depth_++;
                 for (auto& c : arm->children) {
                     if (c && c->kind == NodeKind::Block) check_block(c);
                     else if (c) check_expr(c);
                     if (stmt_always_returns(c)) arm_returns = true;
                 }
+                cond_depth_--;
                 // A returning arm never reaches the join point.
                 if (!arm_returns) probe_ends.push_back(snapshot_moved());
                 symtab_.pop_scope();
@@ -6769,6 +6803,22 @@ int SemanticAnalyzer::root_capsule_depth(const ASTNodePtr& expr) {
     if (root.empty()) return capsule_depth_;
     if (auto* sym = symtab_.lookup(root)) return sym->capsule_depth;
     return 0; // global / unknown: shallower than any capsule
+}
+
+ASTNodePtr SemanticAnalyzer::visible_lambda_of(
+    const ASTNodePtr& expr) {
+    if (!expr) return nullptr;
+    if (expr->kind == NodeKind::LambdaExpr) return expr;
+    if (expr->kind == NodeKind::Identifier) {
+        if (auto* sym = symtab_.lookup(expr->value))
+            return sym->lambda_literal;
+        return nullptr;
+    }
+    if (expr->kind == NodeKind::MemberExpr)
+        return closure_field_lambda_of(expr);
+    if (expr->kind == NodeKind::CallExpr)
+        return returned_lambda_of(expr);
+    return nullptr;
 }
 
 void SemanticAnalyzer::note_alloc_binding(const Symbol& sym) {
@@ -12026,14 +12076,38 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
     if (!compound && target &&
         target->kind == NodeKind::MemberExpr) {
         // Reassigning a closure field may install a
-        // different closure: its region summary no longer
+        // different closure: the old summary no longer
         // applies (other fields keep theirs; reassigning
-        // `o.inner` also kills `inner.score`).
+        // `o.inner` also kills `inner.score`). A
+        // straight-line store of a visible closure (or an
+        // aggregate whose closure fields are visible)
+        // installs the new summary instead; a store
+        // inside a branch/loop/lambda installs nothing,
+        // since the other path may hold a different
+        // closure at the join.
         auto [root, path] = lys_member_path(target);
         if (!root.empty())
-            if (auto* root_sym = symtab_.lookup(root))
+            if (auto* root_sym = symtab_.lookup(root)) {
                 lys_erase_field_path(
                     root_sym->field_lambda_literals, path);
+                if (cond_depth_ == 0) {
+                    if (ASTNodePtr lam =
+                            visible_lambda_of(
+                                n->children[1]))
+                        root_sym->field_lambda_literals
+                            [path] = lam;
+                    else {
+                        Symbol tmp;
+                        note_field_lambda_literals(
+                            tmp, n->children[1]);
+                        for (auto& kv :
+                             tmp.field_lambda_literals)
+                            root_sym->field_lambda_literals
+                                [path + "." + kv.first] =
+                                kv.second;
+                    }
+                }
+            }
     }
     if (!compound && target &&
         (target->kind == NodeKind::MemberExpr ||
@@ -12058,6 +12132,12 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
             // lambda region summary no longer applies.
             sym->lambda_literal = nullptr;
             sym->field_lambda_literals.clear();
+            if (cond_depth_ == 0) {
+                sym->lambda_literal =
+                    visible_lambda_of(n->children[1]);
+                note_field_lambda_literals(
+                    *sym, n->children[1]);
+            }
             sym->moved = false;
             sym->moved_places.clear();
             sym->borrow_invalidated = false;
@@ -12097,7 +12177,12 @@ std::string SemanticAnalyzer::check_binary_op(const ASTNodePtr& n) {
         return "auto";
     }
     std::string lt = check_expr(n->children[0]);
+    const bool short_circuit = n->value == "&&" ||
+        n->value == "||" || n->value == "and" ||
+        n->value == "or";
+    if (short_circuit) cond_depth_++;
     std::string rt = check_expr(n->children[1]);
+    if (short_circuit) cond_depth_--;
     const std::string& op = n->value;
     const bool cmp = op == "==" || op == "!=" || op == "<" || op == "<=" ||
                      op == ">" || op == ">=";
@@ -12265,6 +12350,13 @@ void collect_free_vars(const ASTNodePtr& n,
 
 std::string SemanticAnalyzer::check_lambda(const ASTNodePtr& expr,
                                            const std::string& expected) {
+    // The body may run later or never: a closure-field
+    // reassignment inside it installs no region summary.
+    struct CondGuard {
+        int& depth;
+        explicit CondGuard(int& d) : depth(d) { depth++; }
+        ~CondGuard() { depth--; }
+    } cond_guard(cond_depth_);
     if (expr->children.empty()) return "auto";
     std::vector<ASTNodePtr> params(expr->children.begin(), expr->children.end() - 1);
     ASTNodePtr body = expr->children.back();

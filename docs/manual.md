@@ -627,7 +627,18 @@ or forwarded through another pulse's parameter all resolve
 against the supplied field closure, while mixed return
 paths, a mutated receiver/parameter, a field store before
 the return, or an unknown call stay conservative (XP3009
-for a capsule aggregate). A callee with no inferred summary — an
+for a capsule aggregate). A straight-line reassignment of
+a closure field (`h.score = |v| v.len()`, nested
+`o.inner.score = f`, into `self`'s field inside a method),
+of a whole binding (`g = spawn Handler { ... }`), or of a
+closure binding installs the new value's visible summary,
+so the reassigned field may read a capsule aggregate when
+the installed closure does not store it; a storing closure
+installed the same way stays XP3009. A reassignment inside
+a branch, probe arm, loop, lambda body or short-circuit
+operand installs nothing — the other path may hold a
+different closure at the join — so the summary stays
+conservative there. A callee with no inferred summary — an
 unknown method, foreign code — is an unknown region boundary:
 passing it an aggregate allocated inside a capsule is XP3009
 (it may store the value beyond the call), while scalar

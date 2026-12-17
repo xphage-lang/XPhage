@@ -1,0 +1,23 @@
+// A closure-field reassignment inside a branch installs
+// no summary: the other path may hold a storing
+// closure, so the join stays conservative XP3009 even
+// though the last-checked arm is non-storing.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+flux saved: Vec<str> = spawn Vec<str> {}
+pulse main() {
+    shadow h = spawn Handler { score: |v: Vec<str>| v.len() }
+    shadow c = true
+    if c {
+        h.score = |v: Vec<str>| { saved = v
+            return v.len() }
+    } else {
+        h.score = |v: Vec<str>| v.len()
+    }
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam h.score(users)
+    }
+}

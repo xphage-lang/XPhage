@@ -1,0 +1,17 @@
+// A storing closure reassigned into a closure field
+// keeps its storing summary: passing a capsule
+// aggregate to it is still XP3009.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+flux saved: Vec<str> = spawn Vec<str> {}
+pulse main() {
+    shadow h = spawn Handler { score: |v: Vec<str>| v.len() }
+    h.score = |v: Vec<str>| { saved = v
+        return v.len() }
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam h.score(users)
+    }
+}

@@ -1,0 +1,45 @@
+// Region inference for closure-field reassignment: a
+// straight-line store of a visible closure into a
+// closure-typed field (directly, nested, from a let-bound
+// closure, by replacing the whole binding, or into
+// `self`'s field inside a method) installs that closure's
+// region summary, so a non-storing reassigned field
+// closure may read a capsule aggregate in its own region.
+// A reassignment inside a branch or loop installs
+// nothing (the other path may hold a different closure).
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+forge Outer {
+    inner: Handler
+}
+impl Handler {
+    pulse install(self) -> int {
+        self.score = |v: Vec<str>| v.len() + 10
+        capsule work {
+            atom users = spawn Vec<str> {}
+            users.push("nahid")
+            return self.score(users)
+        }
+        return 0
+    }
+}
+pulse main() {
+    shadow h = spawn Handler { score: |v: Vec<str>| 0 }
+    h.score = |v: Vec<str>| v.len()
+    shadow f = |v: Vec<str>| v.len() + 1
+    shadow o = spawn Outer { inner: spawn Handler { score: |v: Vec<str>| 0 } }
+    o.inner.score = f
+    shadow g = spawn Handler { score: |v: Vec<str>| 0 }
+    g = spawn Handler { score: |v: Vec<str>| v.len() + 2 }
+    shadow m = spawn Handler { score: |v: Vec<str>| 0 }
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam h.score(users)
+        beam o.inner.score(users)
+        beam g.score(users)
+    }
+    beam m.install()
+    beam m.score(spawn Vec<str> {})
+}

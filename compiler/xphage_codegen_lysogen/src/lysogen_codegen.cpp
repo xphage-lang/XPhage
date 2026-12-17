@@ -2275,6 +2275,14 @@ struct FnGen {
     // which are released first so the env destructor runs while
     // the arena is still live.
     std::vector<std::unordered_set<std::string>> capsule_slots_;
+    // Closure slots whose env was produced inside the
+    // capsule (makeclosure / call result): only those are
+    // released at capsule exit. A GEP/load of an existing
+    // closure field or variable is a borrowed copy; the
+    // owner outside the capsule still holds it, and
+    // releasing it here double-freed the env.
+    std::vector<std::unordered_set<std::string>>
+        capsule_closure_owned_;
     std::string env_param_;
     int32_t frame_size = 0;
     std::string err;
@@ -3514,8 +3522,16 @@ struct FnGen {
             if (it != reg_type.end() &&
                 (it->second.kind == Kind::Str ||
                  it->second.kind == Kind::Agg ||
-                 it->second.kind == Kind::Closure))
+                 it->second.kind == Kind::Closure)) {
                 capsule_slots_.back().insert(reg_name(ins.dest));
+                if (it->second.kind == Kind::Closure &&
+                    (ins.op == IROpcode::MakeClosure ||
+                     ins.op == IROpcode::Call ||
+                     ins.op == IROpcode::TailCall ||
+                     ins.op == IROpcode::CallClosure))
+                    capsule_closure_owned_.back().insert(
+                        reg_name(ins.dest));
+            }
         }
         // Ret releases its literal temporaries before the
         // epilogue (emit_ret); Br/BrCond carry no str literal.
@@ -3657,14 +3673,14 @@ struct FnGen {
             case IROpcode::Beam: return emit_beam(ins);
             case IROpcode::CapsuleEnter:
                 capsule_slots_.emplace_back();
+                capsule_closure_owned_.emplace_back();
                 return emit_call("xprt_capsule_enter", {}, false);
             case IROpcode::CapsuleExit: {
                 if (!capsule_slots_.empty()) {
                     for (auto& n : capsule_slots_.back()) {
                         if (!slot.count(n) || captures_.count(n)) continue;
-                        auto it = reg_type.find(n);
-                        if (it != reg_type.end() &&
-                            it->second.kind == Kind::Closure) {
+                        if (capsule_closure_owned_.back()
+                                .count(n)) {
                             e().load_slot(0, slot[n]);
                             release_rax(Kind::Closure);
                         }
@@ -3675,7 +3691,10 @@ struct FnGen {
                     // is an alternative path to the block-end exit
                     // still to be emitted: process slots but keep
                     // the compile-time frame for that exit.
-                    if (!ins.extra.empty()) capsule_slots_.pop_back();
+                    if (!ins.extra.empty()) {
+                        capsule_slots_.pop_back();
+                        capsule_closure_owned_.pop_back();
+                    }
                 }
                 return emit_call("xprt_capsule_exit", {}, false);
             }
@@ -5421,6 +5440,14 @@ struct FnGenArm {
     // which are released first so the env destructor runs while
     // the arena is still live.
     std::vector<std::unordered_set<std::string>> capsule_slots_;
+    // Closure slots whose env was produced inside the
+    // capsule (makeclosure / call result): only those are
+    // released at capsule exit. A GEP/load of an existing
+    // closure field or variable is a borrowed copy; the
+    // owner outside the capsule still holds it, and
+    // releasing it here double-freed the env.
+    std::vector<std::unordered_set<std::string>>
+        capsule_closure_owned_;
     std::string env_param_;
     int32_t frame_size = 0;
     int label_counter = 0;
@@ -6586,8 +6613,16 @@ struct FnGenArm {
             if (it != reg_type.end() &&
                 (it->second.kind == Kind::Str ||
                  it->second.kind == Kind::Agg ||
-                 it->second.kind == Kind::Closure))
+                 it->second.kind == Kind::Closure)) {
                 capsule_slots_.back().insert(reg_name(ins.dest));
+                if (it->second.kind == Kind::Closure &&
+                    (ins.op == IROpcode::MakeClosure ||
+                     ins.op == IROpcode::Call ||
+                     ins.op == IROpcode::TailCall ||
+                     ins.op == IROpcode::CallClosure))
+                    capsule_closure_owned_.back().insert(
+                        reg_name(ins.dest));
+            }
         }
         if (ok && ins.op != IROpcode::Ret) release_lit_temps();
         else lit_temps_.clear();
@@ -6707,20 +6742,23 @@ struct FnGenArm {
             case IROpcode::Beam: return emit_beam(ins);
             case IROpcode::CapsuleEnter:
                 capsule_slots_.emplace_back();
+                capsule_closure_owned_.emplace_back();
                 return emit_call("xprt_capsule_enter", {});
             case IROpcode::CapsuleExit: {
                 if (!capsule_slots_.empty()) {
                     for (auto& n : capsule_slots_.back()) {
                         if (!slot.count(n) || captures_.count(n)) continue;
-                        auto it = reg_type.find(n);
-                        if (it != reg_type.end() &&
-                            it->second.kind == Kind::Closure) {
+                        if (capsule_closure_owned_.back()
+                                .count(n)) {
                             load_slot(0, slot[n]);
                             release_x0(Kind::Closure);
                         }
                         store_slot(slot[n], 31); // xzr
                     }
-                    if (!ins.extra.empty()) capsule_slots_.pop_back();
+                    if (!ins.extra.empty()) {
+                        capsule_slots_.pop_back();
+                        capsule_closure_owned_.pop_back();
+                    }
                 }
                 return emit_call("xprt_capsule_exit", {});
             }
