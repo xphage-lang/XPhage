@@ -134,7 +134,21 @@ What this is:
   the send-after-close panic, the generation-checked
   handle and real threads are not modelled; the atomic
   surface receive is split into `chanHeadOr` + `chanPop`,
-  like `worldNextHandle` splits `world_add`. The typing judgment carries a region
+  like `worldNextHandle` splits `world_add`. The enum
+  core is a tagged variant value with an int payload —
+  the finite-sum / variant form (Harper, Practical
+  Foundations for Programming Languages, ch. 11; Pierce,
+  Types and Programming Languages, ch. 11): construction
+  allocates at the current capsule depth like a forge
+  spawn, so a fresh enum inside a capsule cannot be the
+  capsule's result; `enumTag` reads the tag as a scalar;
+  and `enumProbe` is the one-arm-plus-wildcard case
+  analysis binding the payload on a tag match (the core
+  of the surface `probe` over `Option`/`Result`-style
+  enums), with the join bound the max of the arms.
+  Multi-payload variants, generic payload types and
+  exhaustiveness checking over named variants are not
+  modelled. The typing judgment carries a region
   bound (the mechanized form of the inferred region
   signatures), and the file proves soundness — progress,
   preservation, and result region within bound — plus
