@@ -25,6 +25,27 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Loan solver const-bound while / derived-bound
+  branch join: a `while` whose condition
+  constant-propagates true on entry (`while N > 0`,
+  or a counter declared with a const initializer
+  immediately before the loop, `shadow i = 0` +
+  `while i < N`) now runs at least once in the loan
+  must-analysis exactly like `while true`, and an
+  `if` whose condition is provably true (`if N < M`,
+  counter-init adjacency included) needs no else arm
+  — the same flat-lattice constant propagation
+  (Wegman & Zadeck, TOPLAS 1991) applied to the
+  condition in this AST-point form — so the definite
+  reassignment kills the pre-loop / pre-branch origin
+  at the join and mutating the old origin afterwards
+  is legal; a provably false condition with a plain
+  else arm joins on the else side alone. A counter
+  mutated between declaration and loop, a parameter
+  bound and a break before the reassignment prove
+  nothing and keep the branch-join union; mutating
+  the body's new origin stays XP3020.
+
 - Region inference for nested Map `values()`-element
   closure chains: an inner Map stored in an outer Map
   now contributes its element closure-field summary

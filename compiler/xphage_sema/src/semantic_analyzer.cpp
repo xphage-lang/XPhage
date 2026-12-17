@@ -8508,7 +8508,16 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
 // bounds naming `const` int declarations whose values
 // constant-propagate, Wegman & Zadeck, TOPLAS 1991, in
 // this AST-point form; a mutable `shadow`/`flux` bound
-// proves nothing), or `while true` — the
+// proves nothing), `while true`, or a const-bound
+// `while` whose condition constant-propagates true on
+// entry (`while N > 0`; a counter declared with a
+// const initializer immediately before the loop keeps
+// its value at the first check, `shadow i = 0` +
+// `while i < N` — a mutation in between proves
+// nothing). A const-known `if` condition is the same
+// kill at a branch join: the taken side alone reaches
+// the join, so `if N < M { r = b }` needs no else arm
+// — the
 // body definitely reassigns the loan on every path, and
 // no break/continue can leave the loop before the
 // reassignment (a break after the reassignment is fine:
@@ -8664,6 +8673,64 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
         }
         return false;
     };
+    // Const-bool condition: a comparison over const
+    // ints, a bool literal, or !/&&/|| of those. This
+    // is the same flat-lattice constant propagation
+    // applied to a branch/loop condition: `while N > 0`
+    // and `if N < M` are decided at compile time, so
+    // the body/then-branch definitely runs.
+    std::function<bool(const ASTNodePtr&, const ConstEnv&,
+                       bool&)>
+        eval_const_bool =
+            [&](const ASTNodePtr& e, const ConstEnv& env,
+                bool& out) -> bool {
+        if (!e) return false;
+        if (e->kind == NodeKind::BoolLit) {
+            out = e->value == "true";
+            return e->value == "true" ||
+                   e->value == "false";
+        }
+        if (e->kind == NodeKind::UnaryOp &&
+            e->value == "!" && e->children.size() == 1) {
+            bool v = false;
+            if (!eval_const_bool(e->children[0], env, v))
+                return false;
+            out = !v;
+            return true;
+        }
+        if (e->kind == NodeKind::BinaryOp &&
+            e->children.size() == 2) {
+            if (e->value == "&&" || e->value == "||") {
+                bool a = false, b = false;
+                if (!eval_const_bool(e->children[0], env,
+                                     a) ||
+                    !eval_const_bool(e->children[1], env,
+                                     b))
+                    return false;
+                out = e->value == "&&" ? (a && b)
+                                       : (a || b);
+                return true;
+            }
+            if (e->value == "<" || e->value == "<=" ||
+                e->value == ">" || e->value == ">=" ||
+                e->value == "==" || e->value == "!=") {
+                long long a = 0, b = 0;
+                if (!eval_const_int(e->children[0], env,
+                                    a) ||
+                    !eval_const_int(e->children[1], env,
+                                    b))
+                    return false;
+                out = e->value == "<"    ? a < b
+                      : e->value == "<=" ? a <= b
+                      : e->value == ">"  ? a > b
+                      : e->value == ">=" ? a >= b
+                      : e->value == "==" ? a == b
+                                         : a != b;
+                return true;
+            }
+        }
+        return false;
+    };
     // Top-level consts, order-independent by fixpoint;
     // a name declared with disagreeing values is
     // poisoned to unknown rather than guessed.
@@ -8697,14 +8764,106 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
         }
     }
     std::map<const ASTNode*, bool> range_nonempty;
+    // `while` whose condition constant-propagates true
+    // on entry (const-bound condition, or a counter
+    // declared with a const initializer immediately
+    // before the loop, so nothing can mutate it before
+    // the first condition check): the body runs at
+    // least once exactly like `while true`.
+    std::map<const ASTNode*, bool> while_guaranteed;
+    // `if`/`elif` whose condition constant-propagates:
+    // the taken side is known, so the branch join is
+    // that side's definite reassignments alone (a
+    // derived-bound condition like `if N < M` needs no
+    // else arm to kill the pre-branch origin).
+    std::map<const ASTNode*, std::optional<bool>>
+        if_const;
     std::function<void(const ASTNodePtr&, ConstEnv&)>
         const_scan = [&](const ASTNodePtr& m,
                          ConstEnv& env) {
         if (!m) return;
         if (m->kind == NodeKind::Block) {
             ConstEnv inner = env;
-            for (auto& c : m->children)
+            // Counter-init adjacency: a mutable int
+            // binding declared with a const initializer
+            // immediately before a `while`/`if` still
+            // holds that value at the condition check —
+            // no statement in between can mutate it — so
+            // `shadow i = 0` + `while i < N` is a
+            // const-bound first iteration. Any other
+            // statement in between clears the fact.
+            std::optional<std::pair<std::string,
+                                    long long>>
+                prev_init;
+            for (auto& c : m->children) {
+                if (c && (c->kind ==
+                              NodeKind::WhileStmt ||
+                          c->kind == NodeKind::IfStmt ||
+                          c->kind == NodeKind::ElifStmt) &&
+                    prev_init && !c->children.empty()) {
+                    ConstEnv cond_env = inner;
+                    cond_env[prev_init->first] =
+                        prev_init->second;
+                    bool v = false;
+                    if (eval_const_bool(c->children[0],
+                                        cond_env, v)) {
+                        if (c->kind ==
+                            NodeKind::WhileStmt)
+                            while_guaranteed[c.get()] = v;
+                        else
+                            if_const[c.get()] = v;
+                    }
+                }
                 const_scan(c, inner);
+                prev_init.reset();
+                if (c &&
+                    (c->kind == NodeKind::ShadowDecl ||
+                     c->kind == NodeKind::AtomDecl) &&
+                    !c->value.empty() &&
+                    !c->children.empty()) {
+                    long long v = 0;
+                    // The initializer was scanned (and
+                    // the name poisoned as mutable) by
+                    // const_scan above; evaluate it in
+                    // the env without this binding by
+                    // re-deriving from a copy with the
+                    // name removed when it shadowed a
+                    // const of the same name is not
+                    // attempted — a self-named init is
+                    // simply not a counter fact.
+                    ConstEnv init_env = inner;
+                    init_env.erase(c->value);
+                    if (eval_const_int(c->children[0],
+                                       init_env, v))
+                        prev_init =
+                            std::make_pair(c->value, v);
+                }
+            }
+            return;
+        }
+        if (m->kind == NodeKind::WhileStmt) {
+            bool v = false;
+            if (!m->children.empty() &&
+                eval_const_bool(m->children[0], env, v) &&
+                !while_guaranteed.count(m.get()))
+                while_guaranteed[m.get()] = v;
+            for (auto& c : m->children) {
+                ConstEnv inner = env;
+                const_scan(c, inner);
+            }
+            return;
+        }
+        if (m->kind == NodeKind::IfStmt ||
+            m->kind == NodeKind::ElifStmt) {
+            bool v = false;
+            if (!m->children.empty() &&
+                eval_const_bool(m->children[0], env, v) &&
+                !if_const.count(m.get()))
+                if_const[m.get()] = v;
+            for (auto& c : m->children) {
+                ConstEnv inner = env;
+                const_scan(c, inner);
+            }
             return;
         }
         if (m->kind == NodeKind::PulseDecl ||
@@ -9158,18 +9317,27 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                     const std::string&)>
                 exit_order;
             // A loop guaranteed to run at least once:
-            // `while true`, or `for` over a provably
-            // non-empty range (literal or const-bound,
-            // recorded by const_scan above).
+            // `while true`, a const-bound `while` whose
+            // condition constant-propagates true on
+            // entry (counter-init adjacency included),
+            // or `for` over a provably non-empty range
+            // (literal or const-bound, recorded by
+            // const_scan above).
             auto loop_guaranteed =
                 [&](const ASTNodePtr& m) -> bool {
                 if (!m || m->children.size() < 2)
                     return false;
-                if (m->kind == NodeKind::WhileStmt)
-                    return m->children[0] &&
-                           m->children[0]->kind ==
-                               NodeKind::BoolLit &&
-                           m->children[0]->value == "true";
+                if (m->kind == NodeKind::WhileStmt) {
+                    if (m->children[0] &&
+                        m->children[0]->kind ==
+                            NodeKind::BoolLit &&
+                        m->children[0]->value == "true")
+                        return true;
+                    auto wit =
+                        while_guaranteed.find(m.get());
+                    return wit != while_guaranteed.end() &&
+                           wit->second;
+                }
                 if (m->kind != NodeKind::ForStmt)
                     return false;
                 auto it = range_nonempty.find(m.get());
@@ -9208,6 +9376,33 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                 }
                 if (blk->kind == NodeKind::IfStmt ||
                     blk->kind == NodeKind::ElifStmt) {
+                    // Const-known condition: only the
+                    // taken side reaches the join, so
+                    // its definite reassignments are the
+                    // join's (no else arm needed when
+                    // the condition is provably true; a
+                    // provably false condition with a
+                    // plain else arm is the else side).
+                    {
+                        auto cit =
+                            if_const.find(blk.get());
+                        if (cit != if_const.end() &&
+                            cit->second &&
+                            blk->children.size() >= 2) {
+                            if (*cit->second)
+                                return definite(
+                                    blk->children[1]);
+                            if (blk->kind ==
+                                    NodeKind::IfStmt &&
+                                blk->children.size() ==
+                                    3 &&
+                                blk->children[2] &&
+                                blk->children[2]->kind ==
+                                    NodeKind::ElseStmt)
+                                return definite(
+                                    blk->children[2]);
+                        }
+                    }
                     bool has_else = false;
                     std::map<std::string, DefReassign>
                         inter;
@@ -9844,7 +10039,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                         bool all_branch =
                             control_depth == 0 &&
                             ((m->kind == NodeKind::IfStmt &&
-                              m->children.size() >= 3) ||
+                              m->children.size() >= 2) ||
                              (m->kind ==
                                   NodeKind::ProbeStmt &&
                               m->children.size() >= 2));
@@ -9853,6 +10048,40 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             branch_defs;
                         if (all_branch &&
                             m->kind == NodeKind::IfStmt) {
+                            // Const-known condition: the
+                            // join loan comes from the
+                            // taken side alone.
+                            auto cit =
+                                if_const.find(m.get());
+                            if (cit != if_const.end() &&
+                                cit->second &&
+                                *cit->second) {
+                                if (!branch_returns(
+                                        m->children[1]))
+                                    branch_defs.push_back(
+                                        definite(
+                                            m->children[1]));
+                                all_branch =
+                                    !branch_defs.empty();
+                            } else if (
+                                cit != if_const.end() &&
+                                cit->second &&
+                                !*cit->second &&
+                                m->children.size() == 3 &&
+                                m->children[2] &&
+                                m->children[2]->kind ==
+                                    NodeKind::ElseStmt) {
+                                if (!branch_returns(
+                                        m->children[2]))
+                                    branch_defs.push_back(
+                                        definite(
+                                            m->children[2]));
+                                all_branch =
+                                    !branch_defs.empty();
+                            } else if (
+                                m->children.size() < 3) {
+                                all_branch = false;
+                            } else {
                             bool has_else = false;
                             for (size_t i = 1;
                                  i < m->children.size(); i++) {
@@ -9872,6 +10101,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                         : definite(br));
                             }
                             all_branch = has_else;
+                            }
                         } else if (all_branch) {
                             all_branch =
                                 probe_exhaustive(m);

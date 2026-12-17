@@ -1,0 +1,18 @@
+// A counter mutated between its declaration and the
+// loop proves nothing about the first condition check:
+// the loop may run zero times, the branch-join union
+// stays, and mutating the old origin is XP3020.
+const N: int = 3
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    shadow i = 0
+    i = 9
+    while i < N { r = b
+        i = i + 1 }
+    a.push(3)
+    beam r.len() + a.len()
+}

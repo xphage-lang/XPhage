@@ -1,0 +1,15 @@
+// The const-bound while join kills the pre-loop
+// origin only: mutating the body's new origin while
+// the joined loan is live stays XP3020.
+const N: int = 3
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    while N > 0 { r = b
+        break }
+    b.push(3)
+    beam r.len() + a.len()
+}

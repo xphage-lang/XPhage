@@ -1,0 +1,76 @@
+// Const-bound while / derived-bound branch join: a
+// `while` whose condition constant-propagates true on
+// entry (`while N > 0`, or a counter declared with a
+// const initializer immediately before the loop,
+// `shadow i = 0` + `while i < N`) runs at least once
+// exactly like `while true`, and an `if` whose
+// condition is provably true (`if N < M`, counter-init
+// adjacency included) needs no else arm — in both
+// forms the definite reassignment kills the pre-loop /
+// pre-branch origin at the join and mutating the old
+// origin afterwards is legal.
+const N: int = 3
+const M: int = N + 1
+pulse const_cond() -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    while N > 0 { r = b
+        break }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse counter() -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    shadow i = 0
+    while i < N { r = b
+        i = i + 1 }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse derived_branch() -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    if N < M { r = b }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse counter_branch() -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    shadow i = 1
+    if i < N { r = b }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse false_else() -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow e = spawn Vec<int> {}
+    e.push(7)
+    shadow r: mut_ref Vec<int> = a
+    if N > M { r = e } else { r = b }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse main() {
+    beam const_cond()
+    beam counter()
+    beam derived_branch()
+    beam counter_branch()
+    beam false_else()
+}
