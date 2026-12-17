@@ -277,6 +277,12 @@ void     xprt_hset_free(XpHSet* s);
    a value that aliases another owner's slots is a double
    free. `p` (raw pointer / opaque) slots are never freed. */
 void*   xprt_agg_clone(void* v, const char* desc);
+/* Assign src into the EXISTING forge/enum block dst in place
+   (`self = value` inside a method: the caller's block keeps its
+   identity, its contents become a deep copy of src). The old
+   contents are released per descriptor; alias-safe (src may be
+   dst itself or share slots with it). */
+void    xprt_agg_assign(void* dst, void* src, const char* desc);
 int     xprt_agg_eq(void* a, void* b, const char* desc);
 /* Lexicographic ordering per descriptor (forge fields in
    declaration order, enum tag then payload, str by content,

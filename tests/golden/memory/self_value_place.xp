@@ -1,0 +1,52 @@
+// Bare `self` is the receiver VALUE (return self, shadow c = self,
+// take(self)) while self.field / self.method() / self = value are
+// PLACE uses that must reach the real object. The XIL backend once
+// handed the receiver pointer to value contexts (generated C++ did
+// not compile), and a mut_ref argument naming self must bind the
+// receiver itself, not a snapshot copy.
+forge Inner {
+    items: Vec<int>
+}
+forge Counter {
+    n: int
+    items: Vec<int>
+    inner: Inner
+}
+pulse take(c: Counter) -> int {
+    return c.n
+}
+pulse inc(c: mut_ref Counter) {
+    c.n = c.n + 1
+}
+impl Counter {
+    pulse me(self) -> Counter {
+        return self
+    }
+    pulse copy_me(self) -> Counter {
+        shadow c = self
+        return c
+    }
+    pulse bump(self) -> int {
+        self.n = self.n + 1
+        self.items.push(7)
+        self.inner.items.push(8)
+        inc(self)
+        return take(self)
+    }
+    pulse reset(self) -> int {
+        self = spawn Counter { n: 0, items: spawn Vec<int> {}, inner: spawn Inner { items: spawn Vec<int> {} } }
+        return self.n
+    }
+}
+pulse main() {
+    shadow c = spawn Counter { n: 41, items: spawn Vec<int> {}, inner: spawn Inner { items: spawn Vec<int> {} } }
+    beam c.me().n
+    beam c.copy_me().n
+    beam c.bump()
+    beam c.n
+    beam c.items.len()
+    beam c.inner.items.len()
+    beam c.reset()
+    beam c.n
+    beam c.items.len()
+}

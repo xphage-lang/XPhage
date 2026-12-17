@@ -2182,6 +2182,42 @@ void* xprt_agg_clone(void* v, const char* desc) {
     if (!desc || !*desc) return v;
     return (void*)(uintptr_t)xp_agg_clone_word((uint64_t)(uintptr_t)v, desc);
 }
+/* Release the owned slots inside a forge/enum block without
+   releasing the block itself (the in-place assign below keeps
+   the block). Mirrors the F/E arms of xp_agg_free_word. */
+static void xp_agg_free_contents(uint64_t* b, const char* d) {
+    if (!b || xp_desc_flat_words(d) > 0) return;
+    if (*d == 'F') {
+        const char* parts[64];
+        int n = xp_desc_parts(d + 1, parts, 64);
+        for (int i = 0; i < n; i++)
+            xp_agg_free_word(b[i], parts[i]);
+    } else if (*d == 'E') {
+        const char* p = d + 2;
+        int64_t tag = (int64_t)b[0];
+        for (int64_t v = 0; *p && *p != '>'; v++) {
+            int idx = 0;
+            while (*p && *p != ';' && *p != '>') {
+                if (v == tag)
+                    xp_agg_free_word(b[1 + idx], p);
+                idx++;
+                p = xp_desc_skip(p);
+                if (*p == ',') p++;
+            }
+            if (*p == ';') p++;
+        }
+    }
+}
+void xprt_agg_assign(void* dst, void* src, const char* desc) {
+    if (!dst || !desc || (*desc != 'F' && *desc != 'E')) return;
+    /* Clone first: src may alias dst's own slots. */
+    uint64_t* copy = (uint64_t*)(uintptr_t)
+        xp_agg_clone_word((uint64_t)(uintptr_t)src, desc);
+    xp_agg_free_contents((uint64_t*)dst, desc);
+    int64_t words = xp_desc_key_words(desc);
+    if (copy) memcpy(dst, copy, (size_t)words * 8);
+    xprt_env_release(copy);
+}
 int xprt_agg_eq(void* a, void* b, const char* desc) {
     if (!desc || !*desc) return a == b;
     return xp_agg_eq_word((uint64_t)(uintptr_t)a,

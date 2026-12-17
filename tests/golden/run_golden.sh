@@ -1263,6 +1263,15 @@ check_eq "region inference: returned receiver closure field reads capsule aggreg
 1"
 check_eq "XP3009 capsule aggregate to storing returned-receiver closure field" "$(err_code "$DIR/memory/err_capsule_closure_returned_receiver_storing.xp")" "XP3009"
 check_eq "XP3009 mixed return paths lose returned-receiver summary" "$(err_code "$DIR/memory/err_capsule_closure_returned_receiver_mixed.xp")" "XP3009"
+check_eq "bare self is the receiver value; self places reach the object" "$(run "$DIR/memory/self_value_place.xp")" "41
+41
+43
+43
+1
+1
+0
+0
+0"
 check_eq "region inference: deep closure field chain reads capsule aggregate" "$(run "$DIR/memory/region_closure_deep_field.xp")" "1
 1
 1

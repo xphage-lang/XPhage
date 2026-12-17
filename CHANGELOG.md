@@ -535,6 +535,18 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
+- Bare `self` inside a method is the receiver value on every
+  backend: `return self`, `shadow c = self` and passing `self`
+  as an argument once handed the XIL backend the receiver
+  pointer where the forge value belongs (generated C++ did not
+  compile — this also broke the returned-receiver region test
+  on XIL), a `mut_ref` argument naming `self` must bind the
+  receiver itself rather than a snapshot, and `self = value`
+  now writes through to the caller's object on XIL and Lysogen
+  instead of failing to compile / silently leaving the caller
+  unchanged. Nested field places on XIL (`w.inner.n = 42`,
+  `w.inner.items.push(x)`, `self.inner.items.push(x)`) likewise
+  reach the real nested field instead of a scratch copy.
 - Top-level untyped literal declarations (`shadow name =
   "XPhage"`) carry their literal's type in the IR instead of
   `auto` with an unquoted initializer, which Lysogen rejected

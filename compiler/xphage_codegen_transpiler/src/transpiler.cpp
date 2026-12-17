@@ -5266,6 +5266,13 @@ private:
     // never touching the real struct at all: every SpawnExpr field
     // silently failed to initialize).
     std::unordered_map<std::string, std::pair<std::string,std::string>> gep_lvalue_; // reg -> (object_expr, field)
+    // Load-produced registers: the register holds a snapshot copy
+    // of *operand (bare `self` inside a method loads the receiver;
+    // *p loads the pointee), but as a PLACE it still names
+    // *operand. A ref/mut_ref argument or a Store destination
+    // naming such a register must bind/write *operand itself, not
+    // the snapshot — otherwise inc(self) mutated a throwaway copy.
+    std::unordered_map<std::string, std::string> deref_lvalue_; // reg -> pointer operand
     // Generated registers (%r3, %_q_val0) whose C++ spelling would
     // collide with a parameter/capture of the same source name
     // (a captured variable literally named `r3`): renamed at every
@@ -5936,6 +5943,8 @@ private:
                 // A raw-pointer operand (*mut int) loads its pointee
                 // type instead of the pointer type itself.
                 note_register(ins.dest);
+                if (!ins.dest.empty() && !ins.operands.empty())
+                    deref_lvalue_[strip_pct(ins.dest)] = ins.operands[0];
                 if (!ins.operands.empty()) {
                     auto [ct, sn] = infer_operand_type(ins.operands[0]);
                     (void)ct;
@@ -5999,6 +6008,12 @@ private:
     // Returns "" when the operand is not a field access.
     std::string lvalue_expr(const std::string& v, int depth = 0) {
         if (depth > 32 || !is_percent_ref(v)) return "";
+        auto dit = deref_lvalue_.find(strip_pct(v));
+        if (dit != deref_lvalue_.end()) {
+            std::string inner = lvalue_expr(dit->second, depth + 1);
+            if (inner.empty()) inner = ref(dit->second);
+            return "*" + inner;
+        }
         auto it = gep_lvalue_.find(strip_pct(v));
         if (it == gep_lvalue_.end()) return "";
         std::string obj = it->second.first;
@@ -6083,28 +6098,34 @@ private:
                 // scratch register the GEP's read happened to use —
                 // that scratch register is not the struct at all.
                 std::string dst_name = is_percent_ref(dst) ? strip_pct(dst) : dst;
+                // `self = value` lowers the destination to the
+                // %self pointer place, and `*p = value` to the
+                // Load register naming *p: both write through the
+                // pointer, never into a snapshot register.
+                {
+                    std::string through;
+                    auto dit = deref_lvalue_.find(dst_name);
+                    if (dit != deref_lvalue_.end())
+                        through = "*" + ref(dit->second);
+                    else if (dst_name == "self" && is_param(dst_name)) {
+                        for (auto& prm : fn_.params)
+                            if (prm.name == dst_name && prm.type == IRType::Ptr)
+                                through = "*self";
+                    }
+                    if (!through.empty()) {
+                        s << "    " << assign_text(through,
+                                                   ref(ins.operands[0])) << ";\n";
+                        return;
+                    }
+                }
                 auto git = gep_lvalue_.find(dst_name);
                 if (git != gep_lvalue_.end()) {
-                    std::string obj_name = strip_pct(git->second.first);
-                    bool is_ptr = false;
-                    auto rit2 = reg_types_.find(obj_name);
-                    if (rit2 != reg_types_.end() && !rit2->second.cpp_type.empty() &&
-                        rit2->second.cpp_type.back() == '*') {
-                        is_ptr = true;
-                    } else if (is_param(obj_name)) {
-                        for (auto& p : fn_.params) {
-                            if (p.name == obj_name && p.type == IRType::Ptr) { is_ptr = true; break; }
-                        }
-                    }
-                    bool numeric_field = !git->second.second.empty() &&
-                        std::all_of(git->second.second.begin(),
-                                    git->second.second.end(),
-                                    [](unsigned char c){ return std::isdigit(c); });
-                    std::string lhs_text = numeric_field
-                        ? "std::get<" + git->second.second + ">(" +
-                              ref(git->second.first) + ")"
-                        : ref(git->second.first) + (is_ptr ? "->" : ".") +
-                              xil_cpp_name(git->second.second);
+                    // lvalue_expr recurses through nested field
+                    // accesses (w.inner.n, self.inner.items): the
+                    // one-level spelling wrote into the scratch
+                    // copy the inner GEP read, silently losing
+                    // every nested field store on this backend.
+                    std::string lhs_text = lvalue_expr(dst);
                     s << "    " << assign_text(lhs_text,
                                          ref(ins.operands[0])) << ";\n";
                     return;
@@ -6546,9 +6567,21 @@ private:
                     std::all_of(ins.extra.begin(), ins.extra.end(),
                                 [](unsigned char c){ return std::isdigit(c); });
                 if (is_index) {
+                    std::string lv = lvalue_expr(ins.operands[0]);
                     s << "    " << d() << " = std::get<" << ins.extra << ">("
-                      << ref(ins.operands[0]) << ");\n";
+                      << (lv.empty() ? ref(ins.operands[0]) : lv) << ");\n";
                     return;
+                }
+                {
+                    // Nested field read (w.inner.n): read through
+                    // the real place, not the inner GEP's copy —
+                    // the copy is stale after any nested store.
+                    std::string lv = lvalue_expr(ins.operands[0]);
+                    if (!lv.empty()) {
+                        s << "    " << d() << " = " << lv << "."
+                          << xil_cpp_name(ins.extra) << ";\n";
+                        return;
+                    }
                 }
                 // A pointer-typed object (the implicit `self`
                 // parameter inside a method body is the concrete
@@ -6589,6 +6622,16 @@ private:
                 // GEPAddr's own comment in ir.hpp for the bug this
                 // fixes (a mutating method call through a field
                 // receiver silently mutating a throwaway copy).
+                {
+                    // Nested field address (w.inner.items.push):
+                    // &w.inner.items, not &copy.items.
+                    std::string lv = lvalue_expr(ins.operands[0]);
+                    if (!lv.empty()) {
+                        s << "    " << d() << " = &" << lv << "."
+                          << xil_cpp_name(ins.extra) << ";\n";
+                        return;
+                    }
+                }
                 std::string obj_ref = ref(ins.operands[0]);
                 std::string obj_name = strip_pct(ins.operands[0]);
                 bool is_ptr = false;

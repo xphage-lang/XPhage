@@ -924,6 +924,28 @@ static std::string qualify_enum_name(const std::string& en, IRBuilder& b) {
     return en;
 }
 
+static std::string lower_expr(const ASTNode& n, IRBuilder& b);
+
+// True when `n` is the implicit method receiver itself: inside an
+// impl method `self` is a genuine pointer parameter (IRType::Ptr),
+// while the source language treats bare `self` as the receiver
+// VALUE (return self, shadow c = self, take(self)). A local that
+// shadows the name `self` is an ordinary binding, not the receiver.
+static bool is_receiver_self(const ASTNode& n, IRBuilder& b) {
+    return n.kind == NodeKind::Identifier && n.value == "self" &&
+           b.self_is_ptr && !b.name_isolation &&
+           !b.binding_aliases.count("self");
+}
+
+// Lower a node that is used as a PLACE base (field access, method
+// receiver, GEPAddr base): the receiver stays the pointer register
+// so field provenance (self->field) and mutation reach the real
+// object. Every other node lowers as a value.
+static std::string lower_place_base(const ASTNode& n, IRBuilder& b) {
+    if (is_receiver_self(n, b)) return "%self";
+    return lower_expr(n, b);
+}
+
 static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
     switch (n.kind) {
         case NodeKind::IntLit:
@@ -972,6 +994,21 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             // A named pulse used as a closure value (sema annotated
             // it): materialise the wrapper closure.
             if (n.attrs.count("pulse_value")) return lower_pulse_value(n, b);
+            // Bare `self` as a value: load the receiver. Without
+            // this, `return self` / `shadow c = self` handed the
+            // backends the receiver POINTER where the forge value
+            // belongs (XIL generated `Counter c = self;` and did
+            // not compile). Place contexts (self.field,
+            // self.method(), self = ...) keep the pointer via
+            // lower_place_base / the assignment path. No pointee
+            // type tag: like the closure-capture snapshot, the
+            // native backend reads an untagged load of an
+            // aggregate operand as the aggregate word itself.
+            if (is_receiver_self(n, b)) {
+                std::string r = b.new_reg();
+                b.emit(IROpcode::Load, r, {"%self"}, "", n.span.line);
+                return r;
+            }
             return lower_name_ref(n.value, b);
         }
         case NodeKind::PropagateExpr: {
@@ -1300,17 +1337,17 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                         // this matters: a mutating method call through
                         // this path would otherwise silently mutate
                         // the copy, not the original field).
-                        std::string base_reg = lower_expr(*obj_node->children[0], b);
+                        std::string base_reg = lower_place_base(*obj_node->children[0], b);
                         obj_ptr = b.new_reg();
                         b.emit(IROpcode::GEPAddr, obj_ptr, {base_reg}, obj_node->value, n.span.line);
-                    } else if (obj_node->kind == NodeKind::Identifier && obj_node->value == "self") {
+                    } else if (is_receiver_self(*obj_node, b)) {
                         // Inside a method, `self` IS the receiver pointer (XIL's
                         // implicit-self is a genuine pointer parameter). Taking
                         // its address would pass a `T**` where the callee wants
                         // `T*` — so a method calling another method on `self`
                         // (`self.log(...)` from a default method, the most
                         // ordinary use of nexus default methods) did not compile.
-                        obj_ptr = lower_expr(*obj_node, b);
+                        obj_ptr = "%self";
                     } else if (obj_node->kind == NodeKind::CallExpr) {
                         // Receiver is a call result: value semantics
                         // say the method mutates a COPY (v.get(0).bump()
@@ -1388,7 +1425,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                         // dereference, matching how GEP's own is_ptr
                         // detection already distinguishes pointer vs.
                         // value receivers elsewhere in this file.
-                        std::string base_reg = lower_expr(*obj_node->children[0], b);
+                        std::string base_reg = lower_place_base(*obj_node->children[0], b);
                         obj_reg = b.new_reg();
                         b.emit(IROpcode::GEPAddr, obj_reg, {base_reg}, obj_node->value, n.span.line);
                         obj_is_ptr = true;
@@ -1513,7 +1550,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                     return r;
                 }
             }
-            std::string obj = lower_expr(*n.children[0], b);
+            std::string obj = lower_place_base(*n.children[0], b);
             std::string r   = b.new_reg();
             b.emit(IROpcode::GEP, r, {obj}, n.value, n.span.line);
             return r;
@@ -1546,7 +1583,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                 !obj_node->children.empty() && obj_node->children[0]) {
                 // Field receiver (b.items[i]): address the real field,
                 // exactly as the $coll method-call case above does.
-                std::string base_reg = lower_expr(*obj_node->children[0], b);
+                std::string base_reg = lower_place_base(*obj_node->children[0], b);
                 obj_reg = b.new_reg();
                 b.emit(IROpcode::GEPAddr, obj_reg, {base_reg}, obj_node->value, n.span.line);
                 obj_is_ptr = true;
@@ -1718,7 +1755,7 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                 bool obj_is_ptr = false;
                 if (obj_node->kind == NodeKind::MemberExpr &&
                     !obj_node->children.empty() && obj_node->children[0]) {
-                    std::string base_reg = lower_expr(*obj_node->children[0], b);
+                    std::string base_reg = lower_place_base(*obj_node->children[0], b);
                     obj_reg = b.new_reg();
                     b.emit(IROpcode::GEPAddr, obj_reg, {base_reg},
                            obj_node->value, n.span.line);
@@ -1765,7 +1802,10 @@ static std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                 }
             }
             std::string rhs = lower_expr(*n.children[1], b);
-            std::string lhs = lower_expr(lhs_node, b);
+            // `self = value` writes through the receiver pointer:
+            // the destination is the %self place, not the loaded
+            // snapshot a value use of bare `self` produces.
+            std::string lhs = lower_place_base(lhs_node, b);
             if (compound) {
                 std::string value = compound_binary(lhs, rhs);
                 b.emit(IROpcode::Store, "", {value, lhs}, "", n.span.line);

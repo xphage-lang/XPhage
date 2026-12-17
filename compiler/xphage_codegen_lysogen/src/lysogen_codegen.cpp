@@ -4228,6 +4228,24 @@ struct FnGen {
             // plain store; extra is "=" or the variable/field name
             if (!dt.known()) dt = operand_type(src);
             if (!dt.known()) return unsup("store to '" + dst + "' of unknown type");
+            // `self = value`: dst is the receiver place. The
+            // caller's block keeps its identity and takes a deep
+            // copy of the value; writing the receiver's own slot
+            // instead silently left the caller unchanged.
+            if (dst == "%self" && dt.kind == Kind::Agg) {
+                if (!load_operand(src, dt)) return false;
+                stage_rax(0);
+                if (!load_operand(dst, dt)) return false;
+                stage_rax(1);
+                e().load_slot(7, arg_temp(1));       // rdi = dst block
+                e().load_slot(6, arg_temp(0));       // rsi = src
+                std::string rsym = e().intern_rodata(
+                    agg_descriptor(cg.mod, dt.name), true);
+                e().lea_sym(2, rsym);                // rdx = desc
+                e().externs.insert("xprt_agg_assign");
+                e().call_sym("xprt_agg_assign");
+                return true;
+            }
             // destination may be a pointer register (AddrOf result)
             VType dst_reg_type = is_reg(dst) ? operand_type(dst) : VType{};
             (void)dst_reg_type;
@@ -7183,6 +7201,21 @@ struct FnGenArm {
         if (!compound) {
             if (!dt.known()) dt = operand_type(src);
             if (!dt.known()) return unsup("store to '" + dst + "' of unknown type");
+            // `self = value`: assign into the caller's block in
+            // place (see the x86_64 emit_store).
+            if (dst == "%self" && dt.kind == Kind::Agg) {
+                if (!load_operand(src, dt)) return false;
+                stage_x0(0);
+                if (!load_operand(dst, dt)) return false;
+                stage_x0(1);
+                load_slot(0, arg_temp(1));           // x0 = dst block
+                load_slot(1, arg_temp(0));           // x1 = src
+                std::string rsym = e().intern_rodata(
+                    agg_descriptor(cg.mod, dt.name), true);
+                lea_sym(2, rsym);                    // x2 = desc
+                call_sym("xprt_agg_assign");
+                return true;
+            }
             if (!load_operand(src, dt)) return false;
             bool mv = dt.kind == Kind::Agg && move_eligible(src);
             if (dt.kind == Kind::Agg && !mv && !clone_agg_x0(dt.name))
