@@ -7625,9 +7625,17 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
 // with subset edges from the new right-hand side only, so
 // mutating the old origin afterwards is not judged against
 // the new loan (and mutating the new origin is). A
-// reassignment inside a branch or loop does not split: the
-// join would need the union of both origins, so the
-// body-wide places stay, conservatively.
+// reassignment inside a branch or loop does not split;
+// instead the new right-hand side's origins flow into the
+// loan's origin as subset edges, so at the join the loan's
+// origin is the union of the origins it may borrow on any
+// path (Polonius: an origin is a set of loans, subset
+// edges close transitively and propagate to join points
+// where the origin is live — rust-lang.github.io/polonius
+// loan rules R1-R3, in this AST-point form). Mutating any
+// origin in the union while the loan is live afterwards
+// is XP3020; the pre-branch origin stays in the union
+// even when every branch reassigns (conservative).
 // Honest bound: subset edges are otherwise body-wide (not
 // per-point as in MIR Polonius) and points are AST
 // statements, not a CFG; anything unprovable (unknown
@@ -8028,8 +8036,11 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             // Later uses resolve to the new
                             // loan; the old loan is killed
                             // here by liveness. Inside a
-                            // branch/loop the join would need
-                            // both origins, so no split there.
+                            // branch/loop there is no split:
+                            // the new origins flow into the
+                            // existing loan's origin, so the
+                            // join sees the union of origins
+                            // the loan may borrow.
                             auto& target = m->children[0];
                             bool plain =
                                 target->kind ==
@@ -8061,6 +8072,19 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                             rit->second.binding)
                                         sit->second.back().loan = id;
                                 }
+                            } else if (plain && control_depth > 0 &&
+                                       rit != resolved.end() &&
+                                       rit->second.root_loan >= 0) {
+                                // Branch/loop join union: the
+                                // loan may still borrow its old
+                                // origin (branch not taken) or
+                                // the new one (taken), so both
+                                // flow into its origin.
+                                expr_flows_into(
+                                    m->children[1],
+                                    loans[rit->second.root_loan]
+                                        .origin,
+                                    false);
                             }
                         }
                         return;

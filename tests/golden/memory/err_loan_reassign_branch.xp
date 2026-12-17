@@ -1,7 +1,7 @@
 // A reassignment inside a branch does not split the loan:
-// at the join the loan may still borrow the old origin, so
-// mutating it while the loan is live afterwards stays
-// XP3020 (conservative body-wide places at joins).
+// at the join its origin is the union of old and new, so
+// mutating the old origin while the loan is live afterwards
+// stays XP3020 (the branch may not have been taken).
 pulse main() {
     shadow a = spawn Vec<int> {}
     a.push(1)

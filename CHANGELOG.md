@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Loan solver branch-join union of origins: a loan
+  reassignment inside a branch or loop now flows the new
+  origin into the loan's origin as a subset edge, so at
+  the join the loan is judged against the union of the
+  origins it may borrow on any path. Mutating the new
+  origin after the join while the loan is live is XP3020
+  (previously only the old origin was judged); the
+  pre-branch origin stays in the union even when every
+  branch reassigns. Subset edges are otherwise still
+  body-wide, not per-point MIR Polonius.
+
 - Region inference for closures forwarded through a
   parameter: a pulse that passes an aggregate parameter
   to its closure parameter records a conditional store

@@ -1,0 +1,17 @@
+// Branch-join union does not overreach: mutating an
+// unrelated aggregate after the join is legal while the
+// loan (origin union {a, b}) is live.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow d = spawn Vec<int> {}
+    d.push(9)
+    shadow c = true
+    shadow r: mut_ref Vec<int> = a
+    if c { r = b }
+    d.push(3)
+    beam r.len()
+    beam d.len()
+}

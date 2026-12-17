@@ -144,7 +144,8 @@ pulse main() {
   loan (a snapshot, so the write would be lost), is XP3020
   (a straight-line `mut_ref` loan reassignment issues a
   fresh loan judged against the new origin only; a
-  branch/loop reassignment does not split at the join);
+  branch/loop reassignment joins as the union of old and
+  new origins, both judged at the join);
   a lambda body is its own liveness region (loans declared
   inside it are judged at mutation points inside it, while
   mutating a captured snapshot does not invalidate an outer

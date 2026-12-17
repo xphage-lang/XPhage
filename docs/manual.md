@@ -425,9 +425,13 @@ origin directly or through a `mut_ref` parameter, or bind a
 plain copy. A straight-line reassignment of a `mut_ref` loan
 issues a fresh loan at that point, judged against the new
 origin only (mutating the old origin afterwards is legal);
-a reassignment inside a branch or loop does not split, so
-at the join the loan is still judged against the old
-origin. A lambda body is its own liveness region: a loan
+a reassignment inside a branch or loop does not split;
+instead the new origin flows into the loan's origin, so at
+the join the loan is judged against the union of the
+origins it may borrow on any path — mutating either the
+old or the new origin while it is live afterwards is
+XP3020 (the pre-branch origin stays in the union even when
+every branch reassigns). A lambda body is its own liveness region: a loan
 declared inside the body is invalidated by a mutation point
 inside the same body, while mutating a captured origin inside
 the body touches only the snapshot and does not invalidate an

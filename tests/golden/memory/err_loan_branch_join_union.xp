@@ -1,0 +1,16 @@
+// Branch-join union of origins: after `if c { r = b }` the
+// loan may borrow `a` (branch not taken) or `b` (taken), so
+// its origin at the join is the union {a, b}. Mutating the
+// new origin `b` while the loan is live afterwards is
+// XP3020, exactly like mutating the old origin.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow c = true
+    shadow r: mut_ref Vec<int> = a
+    if c { r = b }
+    b.push(3)
+    beam r.len()
+}
