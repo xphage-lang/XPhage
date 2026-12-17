@@ -1346,6 +1346,12 @@ check_eq "loop-join kill: guaranteed loop reassign kills old origin" "$(run "$DI
 2"
 check_eq "XP3020 loop-join kill: body new origin judged at join" "$(err_code "$DIR/memory/err_loan_loop_join_new_origin.xp")" "XP3020"
 check_eq "XP3020 maybe-zero loop keeps union of origins" "$(err_code "$DIR/memory/err_loan_loop_maybe_zero.xp")" "XP3020"
+check_eq "const-bound range guaranteed-loop join kills old origin" "$(run "$DIR/memory/loan_const_range_join_ok.xp")" "3
+3
+3"
+check_eq "XP3020 empty const-bound range keeps union of origins" "$(err_code "$DIR/memory/err_loan_const_range_empty.xp")" "XP3020"
+check_eq "XP3020 mutable shadow of const bound keeps union of origins" "$(err_code "$DIR/memory/err_loan_const_range_shadowed.xp")" "XP3020"
+check_eq "XP3020 const-bound loop join loan judged against body new origin" "$(err_code "$DIR/memory/err_loan_const_range_new_origin.xp")" "XP3020"
 check_eq "XP3020 break before reassign keeps union of origins" "$(err_code "$DIR/memory/err_loan_loop_break.xp")" "XP3020"
 check_eq "loop-join kill: while true break after reassign kills old origin" "$(run "$DIR/memory/loan_while_true_break_ok.xp")" "1
 2"

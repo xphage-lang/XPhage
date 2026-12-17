@@ -25,6 +25,23 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Loan solver const-bound range guaranteed-loop join:
+  a `for` whose bounds are `const` int declarations
+  (or arithmetic over them, `const M = N + 1`,
+  `for i in N..M`) with lo < hi now runs at least once
+  in the loan must-analysis exactly like a literal
+  non-empty range — constant propagation over a flat
+  constant/unknown lattice (Wegman & Zadeck, "Constant
+  Propagation with Conditional Branches", TOPLAS 1991)
+  in this AST-point form — so its definite
+  reassignment kills the pre-loop origin at the join,
+  in a branch contribution too, and mutating the old
+  origin afterwards is legal. An empty const range, a
+  mutable `shadow`/`flux` bound (even shadowing a
+  const) and a parameter bound prove nothing and keep
+  the branch-join union; mutating the body's new
+  origin stays XP3020.
+
 - Region inference for Map `values()`-element
   closure chains: `m.values()` is a snapshot Vec
   holding exactly the values the Map may hold, so it

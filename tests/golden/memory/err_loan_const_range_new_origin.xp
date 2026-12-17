@@ -1,0 +1,14 @@
+// The const-bound loop-join kill judges the loan
+// against the body's new origin: mutating that origin
+// while the loan is live afterwards is XP3020.
+const N: int = 3
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..N { r = b }
+    b.push(3)
+    beam r.len()
+}

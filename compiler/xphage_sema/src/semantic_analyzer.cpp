@@ -1,4 +1,5 @@
 #include <cctype>
+#include <climits>
 #include "../include/trait_expand.hpp"
 #include "../include/semantic_analyzer.hpp"
 #include "xphage/fn_type.hpp"
@@ -8503,7 +8504,11 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
 // and a loan reassigned on only some paths keeps the
 // full union. The same kill applies at a loop join when
 // the loop is guaranteed to run at least once — a `for`
-// over a literal non-empty range, or `while true` — the
+// over a provably non-empty range (literal bounds, or
+// bounds naming `const` int declarations whose values
+// constant-propagate, Wegman & Zadeck, TOPLAS 1991, in
+// this AST-point form; a mutable `shadow`/`flux` bound
+// proves nothing), or `while true` — the
 // body definitely reassigns the loan on every path, and
 // no break/continue can leave the loop before the
 // reassignment (a break after the reassignment is fine:
@@ -8588,12 +8593,219 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
         return lys_paths_alias("x" + norm(a), "x" + norm(b));
     };
 
+    // Const-bound range guarantee: a `for` over
+    // `lo..hi` runs at least once when both bounds are
+    // compile-time int constants with lo < hi. Bounds
+    // may be literals, `const` declarations (top-level
+    // or local, shadowing respected) and +,-,* over
+    // those — constant propagation over a flat
+    // constant/unknown lattice (Wegman & Zadeck,
+    // "Constant Propagation with Conditional Branches",
+    // TOPLAS 1991), reduced to lexical scope here: a
+    // mutable binding, parameter, loop variable or
+    // unprovable initializer is unknown (bottom), never
+    // guessed. Recorded per ForStmt node before the
+    // loan walk, because the must-analysis asks about a
+    // loop inside a branch before the walk enters it.
+    using ConstEnv =
+        std::map<std::string, std::optional<long long>>;
+    std::function<bool(const ASTNodePtr&, const ConstEnv&,
+                       long long&)>
+        eval_const_int =
+            [&](const ASTNodePtr& e, const ConstEnv& env,
+                long long& out) -> bool {
+        if (!e) return false;
+        if (e->kind == NodeKind::IntLit) {
+            try {
+                size_t used = 0;
+                out = std::stoll(e->value, &used);
+                return used == e->value.size();
+            } catch (...) {
+                return false;
+            }
+        }
+        if (e->kind == NodeKind::Identifier) {
+            auto it = env.find(e->value);
+            if (it == env.end() || !it->second)
+                return false;
+            out = *it->second;
+            return true;
+        }
+        if (e->kind == NodeKind::UnaryOp &&
+            (e->value == "-" || e->value == "+") &&
+            e->children.size() == 1) {
+            long long v = 0;
+            if (!eval_const_int(e->children[0], env, v))
+                return false;
+            if (e->value == "-") {
+                if (v == LLONG_MIN) return false;
+                v = -v;
+            }
+            out = v;
+            return true;
+        }
+        if (e->kind == NodeKind::BinaryOp &&
+            (e->value == "+" || e->value == "-" ||
+             e->value == "*") &&
+            e->children.size() == 2) {
+            long long a = 0, b = 0;
+            if (!eval_const_int(e->children[0], env, a) ||
+                !eval_const_int(e->children[1], env, b))
+                return false;
+            __int128 r = e->value == "+"
+                             ? (__int128)a + b
+                             : e->value == "-"
+                                   ? (__int128)a - b
+                                   : (__int128)a * b;
+            if (r < LLONG_MIN || r > LLONG_MAX)
+                return false;
+            out = (long long)r;
+            return true;
+        }
+        return false;
+    };
+    // Top-level consts, order-independent by fixpoint;
+    // a name declared with disagreeing values is
+    // poisoned to unknown rather than guessed.
+    ConstEnv global_consts;
+    {
+        std::set<std::string> poisoned;
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (auto& n : prog) {
+                if (!n ||
+                    n->kind != NodeKind::ConstDecl ||
+                    n->value.empty() ||
+                    poisoned.count(n->value) ||
+                    n->children.empty())
+                    continue;
+                long long v = 0;
+                if (!eval_const_int(n->children[0],
+                                    global_consts, v))
+                    continue;
+                auto it = global_consts.find(n->value);
+                if (it == global_consts.end()) {
+                    global_consts[n->value] = v;
+                    changed = true;
+                } else if (!it->second ||
+                           *it->second != v) {
+                    global_consts[n->value] = std::nullopt;
+                    poisoned.insert(n->value);
+                    changed = true;
+                }
+            }
+        }
+    }
+    std::map<const ASTNode*, bool> range_nonempty;
+    std::function<void(const ASTNodePtr&, ConstEnv&)>
+        const_scan = [&](const ASTNodePtr& m,
+                         ConstEnv& env) {
+        if (!m) return;
+        if (m->kind == NodeKind::Block) {
+            ConstEnv inner = env;
+            for (auto& c : m->children)
+                const_scan(c, inner);
+            return;
+        }
+        if (m->kind == NodeKind::PulseDecl ||
+            m->kind == NodeKind::AsyncPulseDecl ||
+            m->kind == NodeKind::MethodDecl) {
+            ConstEnv inner = global_consts;
+            for (auto& c : m->children) {
+                if (c && c->kind == NodeKind::FieldDecl &&
+                    !c->value.empty())
+                    inner[c->value] = std::nullopt;
+            }
+            for (auto& c : m->children)
+                const_scan(c, inner);
+            return;
+        }
+        if (m->kind == NodeKind::LambdaExpr) {
+            ConstEnv inner = env;
+            for (auto& c : m->children) {
+                if (c && c->kind == NodeKind::FieldDecl &&
+                    !c->value.empty())
+                    inner[c->value] = std::nullopt;
+            }
+            for (auto& c : m->children)
+                const_scan(c, inner);
+            return;
+        }
+        if (m->kind == NodeKind::ForStmt) {
+            bool nonempty = false;
+            if (!m->children.empty() && m->children[0] &&
+                m->children[0]->kind ==
+                    NodeKind::RangeExpr &&
+                m->children[0]->children.size() >= 2) {
+                long long lo = 0, hi = 0;
+                nonempty =
+                    eval_const_int(
+                        m->children[0]->children[0], env,
+                        lo) &&
+                    eval_const_int(
+                        m->children[0]->children[1], env,
+                        hi) &&
+                    lo < hi;
+            }
+            range_nonempty[m.get()] = nonempty;
+            ConstEnv inner = env;
+            if (!m->value.empty())
+                inner[m->value] = std::nullopt;
+            for (size_t i = 1; i < m->children.size();
+                 i++)
+                const_scan(m->children[i], inner);
+            return;
+        }
+        if (m->kind == NodeKind::ProbeArm) {
+            ConstEnv inner = env;
+            auto bit = m->attrs.find("bindings");
+            if (bit != m->attrs.end()) {
+                std::string cur;
+                for (char ch : bit->second + ",") {
+                    if (ch == ',') {
+                        if (!cur.empty())
+                            inner[cur] = std::nullopt;
+                        cur.clear();
+                    } else cur += ch;
+                }
+            }
+            for (auto& c : m->children)
+                const_scan(c, inner);
+            return;
+        }
+        if ((m->kind == NodeKind::AtomDecl ||
+             m->kind == NodeKind::ShadowDecl ||
+             m->kind == NodeKind::ConstDecl ||
+             m->kind == NodeKind::FluxDecl ||
+             m->kind == NodeKind::GlobalDecl) &&
+            !m->value.empty()) {
+            for (auto& c : m->children)
+                const_scan(c, env);
+            long long v = 0;
+            if (m->kind == NodeKind::ConstDecl &&
+                !m->children.empty() &&
+                eval_const_int(m->children[0], env, v))
+                env[m->value] = v;
+            else
+                env[m->value] = std::nullopt;
+            return;
+        }
+        for (auto& c : m->children) {
+            ConstEnv inner = env;
+            const_scan(c, inner);
+        }
+    };
+
     std::function<void(const ASTNodePtr&)> visit_decl =
         [&](const ASTNodePtr& n) {
         if (!n) return;
         if ((n->kind == NodeKind::PulseDecl ||
              n->kind == NodeKind::AsyncPulseDecl ||
              n->kind == NodeKind::MethodDecl) && !n->value.empty()) {
+            {
+                ConstEnv env = global_consts;
+                const_scan(n, env);
+            }
             std::vector<Origin> origins;
             std::map<std::tuple<int, std::string, bool>, int>
                 place_origin;
@@ -8946,8 +9158,9 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                     const std::string&)>
                 exit_order;
             // A loop guaranteed to run at least once:
-            // `while true`, or `for` over a literal
-            // non-empty range.
+            // `while true`, or `for` over a provably
+            // non-empty range (literal or const-bound,
+            // recorded by const_scan above).
             auto loop_guaranteed =
                 [&](const ASTNodePtr& m) -> bool {
                 if (!m || m->children.size() < 2)
@@ -8957,40 +9170,11 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                            m->children[0]->kind ==
                                NodeKind::BoolLit &&
                            m->children[0]->value == "true";
-                if (m->kind != NodeKind::ForStmt ||
-                    !m->children[0] ||
-                    m->children[0]->kind !=
-                        NodeKind::RangeExpr ||
-                    m->children[0]->children.size() < 2)
+                if (m->kind != NodeKind::ForStmt)
                     return false;
-                auto lit_int = [](const ASTNodePtr& e,
-                                  long long& out) {
-                    if (!e) return false;
-                    bool neg = false;
-                    ASTNodePtr lit = e;
-                    if (e->kind == NodeKind::UnaryOp &&
-                        e->value == "-" &&
-                        !e->children.empty()) {
-                        neg = true;
-                        lit = e->children[0];
-                    }
-                    if (!lit ||
-                        lit->kind != NodeKind::IntLit)
-                        return false;
-                    try {
-                        out = std::stoll(lit->value);
-                    } catch (...) {
-                        return false;
-                    }
-                    if (neg) out = -out;
-                    return true;
-                };
-                long long lo = 0, hi = 0;
-                return lit_int(m->children[0]->children[0],
-                               lo) &&
-                       lit_int(m->children[0]->children[1],
-                               hi) &&
-                       lo < hi;
+                auto it = range_nonempty.find(m.get());
+                return it != range_nonempty.end() &&
+                       it->second;
             };
             // Definite reassignments a guaranteed loop
             // contributes to its enclosing branch/block:
@@ -9781,7 +9965,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     case NodeKind::ForStmt: {
                         if (!m->children.empty()) walk(m->children[0]);
                         // Loop-join kill: a `for` over a
-                        // literal non-empty range runs its
+                        // provably non-empty range runs its
                         // body at least once. When the body
                         // definitely reassigns a loan on
                         // every path and no break/continue

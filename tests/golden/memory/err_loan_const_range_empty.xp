@@ -1,0 +1,15 @@
+// An empty const-bound range guarantees nothing:
+// `for i in 0..Z` with `const Z = 0` may run zero
+// times, so the loan may still borrow the pre-loop
+// origin and mutating it afterwards is XP3020.
+const Z: int = 0
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..Z { r = b }
+    a.push(3)
+    beam r.len()
+}

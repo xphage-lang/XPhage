@@ -1,0 +1,17 @@
+// A mutable binding shadowing a const proves
+// nothing: the local `shadow N = 0` hides the
+// top-level `const N = 3`, so `for i in 0..N` may
+// run zero times and mutating the pre-loop origin
+// afterwards is XP3020.
+const N: int = 3
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow N = 0
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..N { r = b }
+    a.push(3)
+    beam r.len()
+}

@@ -1,0 +1,48 @@
+// Const-bound range guaranteed-loop join: a `for`
+// whose bounds are `const` int declarations (top-level,
+// or derived from another const by arithmetic)
+// with lo < hi runs at least once exactly like a
+// literal non-empty range, so its definite
+// reassignment kills the pre-loop origin at the join
+// and mutating the old origin afterwards is legal.
+const N: int = 3
+const M: int = N + 1
+pulse straight() -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..N { r = b }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse branch(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow e = spawn Vec<int> {}
+    e.push(7)
+    shadow r: mut_ref Vec<int> = a
+    if c {
+        for i in 1..N { r = b }
+    } else { r = e }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse derived() -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    for i in N..M { r = b }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse main() {
+    beam straight()
+    beam branch(true)
+    beam derived()
+}
