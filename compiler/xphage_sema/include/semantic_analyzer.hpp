@@ -237,6 +237,20 @@ private:
         // no visible lambda stays conservative (XP3009).
         int return_param_field_param = -1;
         std::string return_param_field_name;
+        // Self-field closure return summary: a method whose
+        // every return path yields the same closure field
+        // of `self` (`return self.score`, through a
+        // let-bound copy or forwarded from another method's
+        // self-field summary on `self`). The receiver is
+        // the caller's value, so like the parameter-field
+        // summary this is polymorphic in the supplied
+        // closure: at a method call site the receiver's
+        // field lambda decides, and a receiver whose field
+        // has no visible lambda stays conservative
+        // (XP3009). Forwarding through a parameter
+        // (`return h.extract()`) becomes that pulse's
+        // parameter-field summary instead.
+        std::string return_self_field_name;
         // Aggregate return region sources (empty = scalar/none):
         bool return_region_caller = false; // fresh value, caller's region
         std::set<int> return_region_params; // forwarded parameter region

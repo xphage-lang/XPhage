@@ -564,7 +564,17 @@ from another pulse), the summary is parameter-field
 `--allocation-report`), polymorphic in the caller's
 closure: the argument's visible field lambda — from a
 binding or a spawn literal — decides at the call site,
-and a storing or unresolvable field closure is XP3009. A callee with no inferred summary — an
+and a storing or unresolvable field closure is XP3009. The
+method form is the self-field summary
+(`[returns closure field rself.score]`): a method whose
+every return path yields the same closure field of `self`
+(`return self.score`, through a let-bound copy or forwarded
+from another method on `self`) is polymorphic in the
+receiver's closure, the receiver's visible field lambda
+decides at the call site, forwarding through a parameter
+receiver (`return h.extract()`) becomes a parameter-field
+summary, and a storing or unresolvable receiver field is
+XP3009. A callee with no inferred summary — an
 unknown method, foreign code — is an unknown region boundary:
 passing it an aggregate allocated inside a capsule is XP3009
 (it may store the value beyond the call), while scalar

@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for closure self-field returns: a
+  method whose every return path yields the same closure
+  field of `self` (`return self.score`, through a
+  let-bound copy or forwarded from another method on
+  `self`) records a self-field summary polymorphic in
+  the receiver's closure, so a non-storing receiver
+  field closure may read a capsule aggregate while a
+  storing or unresolvable one stays XP3009. Forwarding
+  through a parameter receiver (`return h.extract()`)
+  becomes a parameter-field summary.
+
 - Formal: the Lean fragment now mechanizes the
   generational-handle core (`World<int>` slot table,
   `Handle<int>` = index + generation + world tag):

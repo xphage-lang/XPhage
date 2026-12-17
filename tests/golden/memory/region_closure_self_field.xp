@@ -1,0 +1,37 @@
+// Region inference for closure self-field returns: a method
+// returning the same closure field of `self` on every path
+// (`return self.score`, through a let-bound copy) records a
+// self-field summary polymorphic in the receiver's closure.
+// A non-storing field closure may read a capsule aggregate
+// in its own region — bound from the method call, forwarded
+// through another method on `self`, forwarded through a
+// pulse's parameter receiver, or called directly.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+impl Handler {
+    pulse extract(self) -> pulse(Vec<str>) -> int {
+        shadow f = self.score
+        return f
+    }
+    pulse wrap(self) -> pulse(Vec<str>) -> int {
+        return self.extract()
+    }
+}
+pulse via_param(h: Handler) -> pulse(Vec<str>) -> int {
+    return h.extract()
+}
+pulse main() {
+    shadow h = spawn Handler { score: |v: Vec<str>| v.len() }
+    shadow f = h.extract()
+    shadow g = h.wrap()
+    shadow k = via_param(h)
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+        beam g(users)
+        beam k(users)
+        beam h.extract()(users)
+    }
+}
