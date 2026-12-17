@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Loan solver returning-branch join exclusion: a branch
+  or probe arm that definitely returns never reaches the
+  join, so it is excluded from the all-branch/probe-arm
+  join kill — `if c { return } else { r = b }` (nested
+  forms included) kills the pre-branch origin when every
+  remaining branch reassigns the loan, and mutating the
+  old origin after the join is legal while mutating a
+  reaching branch's new origin stays XP3020. A
+  break/continue that can reach the join with the old
+  origin still blocks the kill.
+
 - Region inference for closure field-of-field returns:
   the parameter-field and self-field summaries now carry
   a field path of up to two segments, so `return

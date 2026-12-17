@@ -449,7 +449,13 @@ applies at a probe join when a wildcard arm guarantees
 some arm runs and every arm reassigns the loan: mutating
 the pre-probe origin after the join is legal, mutating
 any arm's new origin stays XP3020, and a probe without a
-wildcard keeps the full union. A lambda body is its own liveness region: a loan
+wildcard keeps the full union. A branch or arm that
+definitely returns never reaches the join, so it is
+excluded from these kills: `if c { return } else { r = b }`
+and a returning probe arm kill the pre-branch origin when
+every remaining branch reassigns, while a `break`/
+`continue` that can reach the join with the old origin
+blocks the kill. A lambda body is its own liveness region: a loan
 declared inside the body is invalidated by a mutation point
 inside the same body, while mutating a captured origin inside
 the body touches only the snapshot and does not invalidate an

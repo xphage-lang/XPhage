@@ -1,0 +1,16 @@
+// The returning branch is excluded, but the reaching
+// branch's new origin is live at the join: mutating it
+// while the loan is used afterwards is XP3020.
+pulse pick(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    if c { return 0 } else { r = b }
+    b.push(3)
+    return r.len()
+}
+pulse main() {
+    beam pick(false)
+}

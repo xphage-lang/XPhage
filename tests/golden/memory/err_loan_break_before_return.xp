@@ -1,0 +1,20 @@
+// A break that can reach the loop join with the old origin
+// blocks the kill, even beside a returning branch: the
+// pre-loop origin stays live, XP3020.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow c = true
+    shadow d = false
+    shadow r: mut_ref Vec<int> = a
+    while true {
+        if c {
+            if d { break } else { return }
+        } else { r = b }
+        break
+    }
+    a.push(3)
+    beam r.len()
+}

@@ -1,0 +1,47 @@
+// Returning-branch join exclusion: a branch/arm that
+// definitely returns never reaches the join, so when every
+// remaining branch reassigns the loan the pre-branch origin
+// is killed there. Mutating the old origin after the join
+// is legal; the loan is judged against the reaching
+// branches' new origins only.
+pulse pick(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    if c { return 0 } else { r = b }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse nested(c: bool, d: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow e = spawn Vec<int> {}
+    e.push(7)
+    shadow r: mut_ref Vec<int> = a
+    if c {
+        if d { return 0 } else { r = b }
+    } else { r = e }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse main() {
+    beam pick(false)
+    beam nested(true, false)
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow n = 2
+    shadow r: mut_ref Vec<int> = a
+    probe n {
+        diverge 1 -> { return }
+        diverge _ -> { r = b }
+    }
+    a.push(3)
+    beam r.len()
+    beam a.len()
+}

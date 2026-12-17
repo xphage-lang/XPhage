@@ -8564,6 +8564,115 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
             // nothing, they may not run). Shared by the
             // all-branch join kill and the guaranteed-loop
             // join kill.
+            // A branch/arm that definitely returns never
+            // reaches the join, so it is excluded from the
+            // join intersection: every path that does reach
+            // the join is a remaining branch (Polonius join
+            // liveness is over reaching paths only). A
+            // break/continue/yield before the return could
+            // reach a loop join with the old origin, so any
+            // such exit makes the shape conservative.
+            std::function<bool(const ASTNodePtr&)>
+                contains_exit =
+                [&](const ASTNodePtr& m) -> bool {
+                if (!m) return false;
+                if (m->kind == NodeKind::BreakStmt ||
+                    m->kind == NodeKind::ContinueStmt ||
+                    m->kind == NodeKind::YieldStmt)
+                    return true;
+                if (m->kind == NodeKind::WhileStmt ||
+                    m->kind == NodeKind::ForStmt ||
+                    m->kind == NodeKind::LambdaExpr ||
+                    m->kind == NodeKind::PulseDecl ||
+                    m->kind == NodeKind::AsyncPulseDecl ||
+                    m->kind == NodeKind::MethodDecl)
+                    return false;
+                for (auto& c : m->children)
+                    if (contains_exit(c)) return true;
+                return false;
+            };
+            std::function<bool(const ASTNodePtr&)>
+                definitely_returns =
+                [&](const ASTNodePtr& m) -> bool {
+                if (!m) return false;
+                if (m->kind == NodeKind::ReturnStmt)
+                    return true;
+                if (m->kind == NodeKind::Block ||
+                    m->kind == NodeKind::ElseStmt ||
+                    m->kind == NodeKind::CapsuleBlock ||
+                    m->kind == NodeKind::UnsafeBlock) {
+                    for (auto& stmt : m->children) {
+                        if (contains_exit(stmt))
+                            return false;
+                        if (definitely_returns(stmt))
+                            return true;
+                    }
+                    return false;
+                }
+                if (m->kind == NodeKind::IfStmt ||
+                    m->kind == NodeKind::ElifStmt) {
+                    bool has_else = false;
+                    bool any = false;
+                    for (size_t i = 1;
+                         i < m->children.size(); i++) {
+                        auto& br = m->children[i];
+                        if (!br) continue;
+                        if (br->kind ==
+                            NodeKind::ElseStmt)
+                            has_else = true;
+                        any = true;
+                        bool br_returns =
+                            (br->kind ==
+                                 NodeKind::ElifStmt &&
+                             br->children.size() >= 2)
+                                ? definitely_returns(
+                                      br->children[1])
+                                : definitely_returns(br);
+                        if (!br_returns) return false;
+                    }
+                    return has_else && any;
+                }
+                if (m->kind == NodeKind::ProbeStmt) {
+                    bool has_wildcard = false;
+                    bool any = false;
+                    for (size_t i = 1;
+                         i < m->children.size(); i++) {
+                        auto& arm = m->children[i];
+                        if (!arm) continue;
+                        if (arm->value == "_")
+                            has_wildcard = true;
+                        any = true;
+                        bool arm_returns = false;
+                        for (auto& c : arm->children) {
+                            if (!c || c->kind !=
+                                          NodeKind::Block)
+                                continue;
+                            if (contains_exit(c)) {
+                                arm_returns = false;
+                                break;
+                            }
+                            if (definitely_returns(c)) {
+                                arm_returns = true;
+                                break;
+                            }
+                        }
+                        if (!arm_returns) return false;
+                    }
+                    return has_wildcard && any;
+                }
+                return false;
+            };
+            // Does this if-branch (then-block, elif
+            // then-block, or else) definitely return?
+            auto branch_returns =
+                [&](const ASTNodePtr& br) -> bool {
+                if (!br) return false;
+                if (br->kind == NodeKind::ElifStmt &&
+                    br->children.size() >= 2)
+                    return definitely_returns(
+                        br->children[1]);
+                return definitely_returns(br);
+            };
             struct DefReassign {
                 std::string name;
                 int loan = -1;
@@ -8606,6 +8715,10 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                         // one path, the following
                         // elif/else children are
                         // the others.
+                        // A returning branch never
+                        // reaches the join: excluded.
+                        if (branch_returns(br))
+                            continue;
                         auto sub =
                             (br && br->kind ==
                                        NodeKind::ElifStmt &&
@@ -8637,7 +8750,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             inter = keep;
                         }
                     }
-                    return has_else ? inter
+                    return has_else && !first ? inter
                                     : std::map<
                                           std::string,
                                           DefReassign>{};
@@ -8674,6 +8787,25 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             auto part = definite(c);
                             for (auto& kv : part)
                                 sub[kv.first] = kv.second;
+                        }
+                        // A returning arm never reaches
+                        // the join: excluded.
+                        {
+                            bool arm_returns = false;
+                            for (auto& c : arm->children) {
+                                if (!c || c->kind !=
+                                              NodeKind::Block)
+                                    continue;
+                                if (contains_exit(c)) {
+                                    arm_returns = false;
+                                    break;
+                                }
+                                if (definitely_returns(c)) {
+                                    arm_returns = true;
+                                    break;
+                                }
+                            }
+                            if (arm_returns) continue;
                         }
                         auto bit =
                             arm->attrs.find("bindings");
@@ -8870,6 +9002,10 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                 ? exit_order(
                                       br->children[1], name)
                                 : exit_order(br, name);
+                        // A returning branch never
+                        // reaches the loop join either.
+                        if (branch_returns(br))
+                            sub = {false, true};
                         out.exit_before =
                             out.exit_before ||
                             sub.exit_before;
@@ -9029,6 +9165,10 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                 if (br && br->kind ==
                                               NodeKind::ElseStmt)
                                     has_else = true;
+                                // Returning branches never
+                                // reach the join.
+                                if (branch_returns(br))
+                                    continue;
                                 branch_defs.push_back(
                                     (br && br->kind ==
                                                NodeKind::ElifStmt &&
