@@ -1372,6 +1372,12 @@ check_eq "capsule-block nested join kills old origin" "$(run "$DIR/memory/loan_c
 3"
 check_eq "XP3020 capsule join loan judged against new origin" "$(err_code "$DIR/memory/err_loan_capsule_join_new_origin.xp")" "XP3020"
 check_eq "XP3020 break inside capsule before reassign keeps union" "$(err_code "$DIR/memory/err_loan_capsule_break_before.xp")" "XP3020"
+check_eq "nested guaranteed-loop join kills old origin" "$(run "$DIR/memory/loan_nested_loop_join_ok.xp")" "3
+3
+3
+3"
+check_eq "XP3020 nested-loop join loan judged against new origin" "$(err_code "$DIR/memory/err_loan_nested_loop_new_origin.xp")" "XP3020"
+check_eq "XP3020 break in inner loop before reassign keeps union" "$(err_code "$DIR/memory/err_loan_nested_loop_break_before.xp")" "XP3020"
 check_eq "capsule outer store/mutation allocates in owner region" "$(run "$DIR/memory/capsule_outer_store.xp")" "101
 101
 49

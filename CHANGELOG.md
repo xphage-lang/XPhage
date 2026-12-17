@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Loan solver nested guaranteed-loop join: a guaranteed
+  loop inside a guaranteed loop or a branch arm now
+  contributes its definite reassignment to the enclosing
+  join (its exits target it, not the outer loop), so
+  `for i in 0..2 { for j in 0..2 { r = b } }` kills the
+  pre-loop origin at the join and mutating it afterwards
+  is legal, while mutating the new origin stays XP3020.
+  A break inside the inner loop before the reassignment,
+  or an inner loop that may run zero times, keeps the
+  full branch-join union.
+
 - Region inference for Vec-element closure chains:
   when every element a fresh `Vec` may hold agrees on
   a closure field (visible handlers pushed or stored

@@ -1,0 +1,58 @@
+// Nested guaranteed-loop join: a guaranteed loop inside a
+// guaranteed loop (or a branch arm) contributes its
+// definite reassignment to the enclosing join — its exits
+// target it, not the outer loop — so mutating the old
+// origin after the join is legal and the loan is judged
+// against the new origin only.
+pulse nested() -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..2 { for j in 0..2 { r = b } }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse nested_branch(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow e = spawn Vec<int> {}
+    e.push(7)
+    shadow r: mut_ref Vec<int> = a
+    if c { for i in 0..2 { for j in 0..2 { r = b } } } else { r = e }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse nested_break_after() -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    while true {
+        for j in 0..2 { r = b
+            break }
+        break
+    }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse triple() -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..2 { for j in 0..2 { for k in 0..2 { r = b } } }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse main() {
+    beam nested()
+    beam nested_branch(true)
+    beam nested_break_after()
+    beam triple()
+}

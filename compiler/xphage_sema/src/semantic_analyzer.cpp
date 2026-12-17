@@ -9235,8 +9235,22 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     m->kind == NodeKind::YieldStmt)
                     return {true, false};
                 if (m->kind == NodeKind::WhileStmt ||
-                    m->kind == NodeKind::ForStmt ||
-                    m->kind == NodeKind::LambdaExpr ||
+                    m->kind == NodeKind::ForStmt) {
+                    // Nested guaranteed loop: its exits
+                    // target it, not the enclosing loop,
+                    // and it definitely reassigns the loan
+                    // before any of them exactly when the
+                    // loop-join kill applies to it — so
+                    // the enclosing loop sees a definite
+                    // reassignment with no exit before it.
+                    // A loop that may run zero times, or
+                    // break before reassigning, contributes
+                    // nothing.
+                    if (guaranteed_loop_defs(m).count(name))
+                        return {false, true};
+                    return {};
+                }
+                if (m->kind == NodeKind::LambdaExpr ||
                     m->kind == NodeKind::PulseDecl ||
                     m->kind == NodeKind::AsyncPulseDecl ||
                     m->kind == NodeKind::ReturnStmt)

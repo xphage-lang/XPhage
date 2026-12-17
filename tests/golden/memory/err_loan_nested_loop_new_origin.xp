@@ -1,0 +1,13 @@
+// Nested guaranteed-loop join: the fresh join loan is
+// judged against the nested loop's new origin, so
+// mutating it while the loan is live stays XP3020.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..2 { for j in 0..2 { r = b } }
+    b.push(3)
+    beam r.len()
+}

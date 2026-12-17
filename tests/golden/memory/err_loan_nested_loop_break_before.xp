@@ -1,0 +1,19 @@
+// A break inside the inner loop before the reassignment
+// means the inner loop may never reassign: the union of
+// origins reaches the join and mutating the old origin
+// stays XP3020.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..2 {
+        for j in 0..2 {
+            break
+            r = b
+        }
+    }
+    a.push(3)
+    beam r.len()
+}
