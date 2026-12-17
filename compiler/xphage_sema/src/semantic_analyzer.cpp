@@ -6805,6 +6805,25 @@ int SemanticAnalyzer::root_capsule_depth(const ASTNodePtr& expr) {
     return 0; // global / unknown: shallower than any capsule
 }
 
+int SemanticAnalyzer::value_capsule_depth(const ASTNodePtr& expr) {
+    if (!expr) return 0;
+    switch (expr->kind) {
+        case NodeKind::SpawnExpr:
+        case NodeKind::TupleExpr:
+        case NodeKind::CallExpr:
+        case NodeKind::LambdaExpr:
+            return capsule_depth_;
+        case NodeKind::BinaryOp:
+            return expr->value == "+" ? capsule_depth_ : 0;
+        case NodeKind::Identifier:
+        case NodeKind::MemberExpr:
+        case NodeKind::IndexExpr:
+            return root_capsule_depth(expr);
+        default:
+            return 0; // literal / scalar expression
+    }
+}
+
 ASTNodePtr SemanticAnalyzer::visible_lambda_of(
     const ASTNodePtr& expr) {
     if (!expr) return nullptr;
@@ -9109,7 +9128,8 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                : std::map<std::string,
                                           DefReassign>{};
                 }
-                if (blk->kind == NodeKind::UnsafeBlock)
+                if (blk->kind == NodeKind::UnsafeBlock ||
+                    blk->kind == NodeKind::CapsuleBlock)
                     return blk->children.empty()
                                ? out
                                : definite(blk->children[0]);
@@ -9170,7 +9190,9 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                 out[kv.first] = kv.second;
                     }
                     if (stmt->kind ==
-                            NodeKind::UnsafeBlock) {
+                            NodeKind::UnsafeBlock ||
+                        stmt->kind ==
+                            NodeKind::CapsuleBlock) {
                         auto sub = definite(stmt);
                         for (auto& kv : sub)
                             if (!declared.count(kv.first))
@@ -9215,7 +9237,8 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     m->kind == NodeKind::AsyncPulseDecl ||
                     m->kind == NodeKind::ReturnStmt)
                     return {};
-                if (m->kind == NodeKind::UnsafeBlock)
+                if (m->kind == NodeKind::UnsafeBlock ||
+                    m->kind == NodeKind::CapsuleBlock)
                     return m->children.empty()
                                ? ExitOrder{}
                                : exit_order(m->children[0],
@@ -9374,8 +9397,8 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     return {};
                 }
                 // Any other statement: an exit nested in it
-                // (capsule block) may run before any
-                // reassignment it contains.
+                // may run before any reassignment it
+                // contains.
                 ExitOrder out;
                 for (auto& c : m->children) {
                     ExitOrder sub = exit_order(c, name);
@@ -9408,6 +9431,49 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                 for (auto& kv : loop_defs) {
                     ExitOrder eo =
                         exit_order(m->children[1], kv.first);
+                    if (!eo.def || eo.exit_before) continue;
+                    Loan loan;
+                    loan.name = kv.first;
+                    loan.mut = true;
+                    loan.span = m->span;
+                    loan.lambda_depth = lambda_depth;
+                    loan.origin = new_origin();
+                    size_t edges_before = subset.size();
+                    for (auto& rhs : kv.second.rhss)
+                        expr_flows_into(rhs, loan.origin,
+                                        false);
+                    if (subset.size() == edges_before)
+                        continue;
+                    int id = (int)loans.size();
+                    loans.push_back(std::move(loan));
+                    join_loans[m.get()].push_back(id);
+                    auto sit = scope.find(kv.first);
+                    if (sit != scope.end() &&
+                        !sit->second.empty() &&
+                        sit->second.back().id ==
+                            kv.second.binding)
+                        sit->second.back().loan = id;
+                }
+            };
+            // Block-join kill: a capsule/unsafe block is
+            // straight-line, so a loan definitely
+            // reassigned on every path through it (plain
+            // reassignment, nested branch/probe join,
+            // guaranteed loop) is killed at the block
+            // exit and the fresh loan's origin is the
+            // union of the final right-hand sides. The
+            // walk snapshot/restore around the block
+            // would otherwise resurrect the pre-block
+            // origin. Only at control depth 0; inside a
+            // branch/loop the enclosing join's
+            // definite() already accounts for the block.
+            auto issue_block_join =
+                [&](const ASTNodePtr& m) {
+                if (m->children.empty()) return;
+                for (auto& kv : definite(m)) {
+                    ExitOrder eo =
+                        exit_order(m->children[0],
+                                   kv.first);
                     if (!eo.def || eo.exit_before) continue;
                     Loan loan;
                     loan.name = kv.first;
@@ -9471,13 +9537,20 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                 switch (m->kind) {
                     case NodeKind::Block:
                     case NodeKind::ElseStmt:
-                    case NodeKind::CapsuleBlock:
-                    case NodeKind::UnsafeBlock:
                     case NodeKind::QuantumStmt:
                     case NodeKind::VortexStmt: {
                         auto snap = snapshot();
                         for (auto& c : m->children) walk(c);
                         restore(snap);
+                        return;
+                    }
+                    case NodeKind::CapsuleBlock:
+                    case NodeKind::UnsafeBlock: {
+                        auto snap = snapshot();
+                        for (auto& c : m->children) walk(c);
+                        restore(snap);
+                        if (control_depth == 0)
+                            issue_block_join(m);
                         return;
                     }
                     case NodeKind::IfStmt:
@@ -10264,6 +10337,17 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     return;
                 }
                 auto live = live_after;
+                // A block-join loan is issued at the
+                // capsule/unsafe block exit: not live
+                // inside the block (its body is judged
+                // against the pre-block loan).
+                if (m->kind == NodeKind::CapsuleBlock ||
+                    m->kind == NodeKind::UnsafeBlock) {
+                    auto jl = join_loans.find(m.get());
+                    if (jl != join_loans.end())
+                        for (int id : jl->second)
+                            live.erase(id);
+                }
                 for (auto it = m->children.rbegin();
                      it != m->children.rend(); ++it) {
                     check_mutations(*it, live, depth);
@@ -10311,11 +10395,27 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                         return live;
                     }
                     case NodeKind::ElseStmt:
-                    case NodeKind::CapsuleBlock:
-                    case NodeKind::UnsafeBlock:
                     case NodeKind::QuantumStmt:
                     case NodeKind::VortexStmt: {
                         auto live = live_after;
+                        for (auto it = m->children.rbegin();
+                             it != m->children.rend(); ++it)
+                            live = process(*it, live);
+                        return live;
+                    }
+                    case NodeKind::CapsuleBlock:
+                    case NodeKind::UnsafeBlock: {
+                        // A block-join loan is issued at
+                        // the block exit: not live before
+                        // or inside the block. The old
+                        // loan stays live before the block
+                        // exactly when the body uses it
+                        // before reassigning.
+                        auto live = live_after;
+                        auto jl = join_loans.find(m.get());
+                        if (jl != join_loans.end())
+                            for (int id : jl->second)
+                                live.erase(id);
                         for (auto it = m->children.rbegin();
                              it != m->children.rend(); ++it)
                             live = process(*it, live);
@@ -12048,6 +12148,7 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
     // freely.
     if (capsule_depth_ > 0 && target &&
         root_capsule_depth(target) < capsule_depth_ &&
+        value_capsule_depth(n->children[1]) >= capsule_depth_ &&
         !lys_is_scalar(got) && got != "auto" && !got.empty() &&
         !(compound && fntype::strip_qualifiers(target_type) == "str"))
         capsule_escape_error(n->children[1]->span,

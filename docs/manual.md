@@ -458,7 +458,18 @@ a branch or a guaranteed loop definitely reassign on
 every path through them, so they kill the pre-join origin
 at the enclosing join, while a `break` in a probe arm
 before the reassignment, or a probe without a wildcard,
-keeps the full union. The same kill
+keeps the full union. A `capsule` block is straight-line
+for loan purposes, exactly like `unsafe`: a definite
+reassignment inside a capsule in a branch arm, a
+guaranteed loop or a probe arm, a probe inside a capsule,
+or a plain reassignment in a capsule statement kills the
+pre-block origin at the block exit, while a `break`
+inside the capsule before the reassignment keeps the
+full union. Storing an outside-capsule aggregate into
+outside storage inside a capsule (`capsule work { r = b }`
+with both declared outside) is not an escape — only a
+value allocated inside the capsule stored outward is
+XP3009. The same kill
 applies at a probe join when a wildcard arm guarantees
 some arm runs and every arm reassigns the loan: mutating
 the pre-probe origin after the join is legal, mutating

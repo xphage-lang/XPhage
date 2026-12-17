@@ -2573,7 +2573,13 @@ public:
                         throw std::runtime_error("compound assignment `" + op +
                             "` is not supported by the LLVM backend for this operand type");
                     val = tv;
-                } else if (!is_fresh_value_expr(*n.children[1])) {
+                } else if (!is_fresh_value_expr(*n.children[1]) ||
+                           (capsule_depth_ > 0 &&
+                            t == xpstr_ptr_ty())) {
+                    // A fresh str (literal/concat) allocated
+                    // inside a capsule is arena memory: clone
+                    // it (heap, via deep_clone_value) before
+                    // storing, or it dangles at capsule exit.
                     if (lhs_src.empty() && t == xpstr_ptr_ty()) lhs_src = "str";
                     val = deep_clone_value(coerce_value(val, t), lhs_src);
                 } else {
@@ -4256,7 +4262,14 @@ public:
         // reference; cloning it would orphan the original. The
         // container takes ownership of the fresh value.
         if (fresh) mark_temp_transferred(v);
-        return store_element_raw(fresh ? v : deep_clone_value(v, src), src);
+        // Fresh arena values inside a capsule still clone
+        // (heap) before entering a container that may live
+        // outside it.
+        return store_element_raw(
+            fresh && capsule_depth_ == 0
+                ? v
+                : deep_clone_value(v, src),
+            src);
     }
     // Inverse of store_element: the slot a container holds -> the
     // element value, as an independent copy (deep_clone_value), so
@@ -4286,6 +4299,21 @@ public:
     // once per type; recursive occurrences inside it are ordinary
     // calls to the function being generated.
     Value* deep_clone_value(Value* v, const std::string& src) {
+        // A copy made inside a capsule may be stored into
+        // outside-capsule storage (outer slot/field/container
+        // element): allocate it on the heap, never in the
+        // arena bulk-released at capsule exit.
+        bool heap_copy = capsule_depth_ > 0;
+        if (heap_copy)
+            B.CreateCall(xprt("xprt_alloc_heap_push",
+                              B.getVoidTy(), {}));
+        Value* r = deep_clone_value_inner(v, src);
+        if (heap_copy)
+            B.CreateCall(xprt("xprt_alloc_heap_pop",
+                              B.getVoidTy(), {}));
+        return r;
+    }
+    Value* deep_clone_value_inner(Value* v, const std::string& src) {
         std::string bt = base_type_name(src);
         if (bt == "str" || bt == "string") {
             // Value semantics: a str copy is an independent buffer

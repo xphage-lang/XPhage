@@ -496,6 +496,11 @@ private:
     // not an alias) and is named as such.
     void check_loan_liveness(const Program& prog);
     int root_capsule_depth(const ASTNodePtr& expr);
+    // Capsule depth of a value expression: a binding's
+    // declared depth, or the current depth for a fresh
+    // aggregate built here. Only a value at depth >= the
+    // innermost capsule can dangle when stored outward.
+    int value_capsule_depth(const ASTNodePtr& expr);
     // Visible lambda behind a closure-valued expression
     // (literal, let-bound binding, closure field, maker
     // call), or nullptr when unresolvable.

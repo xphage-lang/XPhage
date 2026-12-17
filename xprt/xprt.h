@@ -283,6 +283,11 @@ void*   xprt_agg_clone(void* v, const char* desc);
    contents are released per descriptor; alias-safe (src may be
    dst itself or share slots with it). */
 void    xprt_agg_assign(void* dst, void* src, const char* desc);
+/* Force heap allocation for copies whose target lives
+   outside the active capsule (element/field/store copies);
+   nestable, per-thread. */
+void    xprt_alloc_heap_push(void);
+void    xprt_alloc_heap_pop(void);
 int     xprt_agg_eq(void* a, void* b, const char* desc);
 /* Lexicographic ordering per descriptor (forge fields in
    declaration order, enum tag then payload, str by content,

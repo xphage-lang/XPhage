@@ -25,6 +25,19 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Loan solver capsule-block nested join: a `capsule`
+  block is straight-line for loan purposes like
+  `unsafe`, so a definite reassignment inside a capsule
+  in a branch arm, guaranteed loop or probe arm, a
+  probe inside a capsule, or a plain reassignment in a
+  capsule statement kills the pre-block origin at the
+  block exit (mutating it afterwards is legal, mutating
+  the new origin stays XP3020, a break inside the
+  capsule before the reassignment keeps the union).
+  Storing an outside-capsule aggregate into outside
+  storage inside a capsule is no longer XP3009 — only
+  a value allocated inside the capsule stored outward
+  escapes.
 - Region inference for closure-field reassignment: a
   straight-line store of a visible closure into a
   closure-typed field (directly, nested, from a
@@ -580,6 +593,15 @@ of the release notes, not an afterthought.
   for release at capsule exit, double-freeing it (abort
   when the handler was used afterwards). Only closures
   produced inside the capsule are released there.
+- Lysogen capsule arena no longer dangles outside
+  storage: growing or cloning a heap object inside a
+  capsule (outer Vec push, str append, Map/Set growth,
+  aggregate store into outer storage) allocated in the
+  capsule arena and aborted after bulk release.
+  Allocation now follows the owner's region, and copies
+  whose target lives outside the capsule (container
+  element, field, outer slot/global) allocate on the
+  heap.
 - Top-level untyped literal declarations (`shadow name =
   "XPhage"`) carry their literal's type in the IR instead of
   `auto` with an unquoted initializer, which Lysogen rejected

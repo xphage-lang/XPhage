@@ -3102,6 +3102,28 @@ struct FnGen {
         if (owned_kind(t.kind)) copy_in_rax(t.kind);
         return true;
     }
+    // A copy whose target lives outside the active capsule
+    // (outer container element, outer slot/field store)
+    // must allocate on the heap: an arena copy dangles at
+    // capsule exit. heap_push/pop preserve rax.
+    bool slot_outside_capsule(const std::string& name) {
+        if (capsule_slots_.empty()) return false;
+        for (auto& frame : capsule_slots_)
+            if (frame.count(name)) return false;
+        return true;
+    }
+    void heap_push_rax() {
+        stage_rax(29);
+        e().externs.insert("xprt_alloc_heap_push");
+        e().call_sym("xprt_alloc_heap_push");
+        e().load_slot(0, arg_temp(29));
+    }
+    void heap_pop_rax() {
+        stage_rax(29);
+        e().externs.insert("xprt_alloc_heap_pop");
+        e().call_sym("xprt_alloc_heap_pop");
+        e().load_slot(0, arg_temp(29));
+    }
     // Store rax/xmm0 (already converted to t) into dest register/global.
     // plain=true stores the word as-is (no copy-in, no release of
     // the displaced value): the string-append fast path, where the
@@ -4274,9 +4296,18 @@ struct FnGen {
             // single-use temp moves instead of cloning (Phase 5
             // move elision): it has no other observer.
             bool mv = dt.kind == Kind::Agg && move_eligible(src);
+            // Store into storage outside the capsule (outer
+            // slot/global, or a field whose object may be
+            // outer): the copy allocates on the heap.
+            bool heap_copy = !mv &&
+                (slot_outside_capsule(reg_name(dst)) ||
+                 (!capsule_slots_.empty() &&
+                  field_refs.count(reg_name(dst))));
+            if (heap_copy) heap_push_rax();
             if (dt.kind == Kind::Agg && !mv && !clone_agg_rax(dt.name))
                 return false;
             if (!store_dest(dst, dt)) return false;
+            if (heap_copy) heap_pop_rax();
             if (mv) consume_move(src);
             return true;
         }
@@ -4669,7 +4700,12 @@ struct FnGen {
                      (method == "get_or" && i == 1));
                 bool mv = is_value && at.kind == Kind::Agg &&
                           move_eligible(ins.operands[i + 1]);
+                bool heap_copy = is_value && !mv &&
+                    slot_outside_capsule(
+                        reg_name(ins.operands[0]));
+                if (heap_copy) heap_push_rax();
                 if (is_value && !mv && !copy_word_rax(at)) return false;
+                if (heap_copy) heap_pop_rax();
                 stage_rax(21 + (int)i);
                 if (mv) consume_move(ins.operands[i + 1]);
             }
@@ -6060,6 +6096,24 @@ struct FnGenArm {
         if (owned_kind(t.kind)) copy_in_x0(t.kind);
         return true;
     }
+    bool slot_outside_capsule(const std::string& name) {
+        if (capsule_slots_.empty()) return false;
+        for (auto& frame : capsule_slots_)
+            if (frame.count(name)) return false;
+        return true;
+    }
+    void heap_push_x0() {
+        stage_x0(29);
+        e().externs.insert("xprt_alloc_heap_push");
+        call_sym("xprt_alloc_heap_push");
+        load_slot(0, arg_temp(29));
+    }
+    void heap_pop_x0() {
+        stage_x0(29);
+        e().externs.insert("xprt_alloc_heap_pop");
+        call_sym("xprt_alloc_heap_pop");
+        load_slot(0, arg_temp(29));
+    }
     // Which aggregate slots this frame uniquely owns: identical
     // classification to x86_64 (see FnGen::classify_agg_slots).
     void classify_agg_slots() {
@@ -7256,9 +7310,15 @@ struct FnGenArm {
             }
             if (!load_operand(src, dt)) return false;
             bool mv = dt.kind == Kind::Agg && move_eligible(src);
+            bool heap_copy = !mv &&
+                (slot_outside_capsule(reg_name(dst)) ||
+                 (!capsule_slots_.empty() &&
+                  field_refs.count(reg_name(dst))));
+            if (heap_copy) heap_push_x0();
             if (dt.kind == Kind::Agg && !mv && !clone_agg_x0(dt.name))
                 return false;
             if (!store_dest(dst, dt)) return false;
+            if (heap_copy) heap_pop_x0();
             if (mv) consume_move_body(src);
             return true;
         }
@@ -7603,7 +7663,12 @@ struct FnGenArm {
                      (method == "get_or" && i == 1));
                 bool mv = is_value && at.kind == Kind::Agg &&
                           move_eligible(ins.operands[i + 1]);
+                bool heap_copy = is_value && !mv &&
+                    slot_outside_capsule(
+                        reg_name(ins.operands[0]));
+                if (heap_copy) heap_push_x0();
                 if (is_value && !mv && !copy_word_x0(at)) return false;
+                if (heap_copy) heap_pop_x0();
                 stage_x0(21 + (int)i);
                 if (mv) consume_move_body(ins.operands[i + 1]);
             }

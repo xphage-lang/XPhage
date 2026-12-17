@@ -1,0 +1,70 @@
+// Capsule-block nested join: a capsule block is
+// straight-line for loan purposes, so a definite
+// reassignment inside a capsule in a branch arm, a
+// guaranteed loop, a probe arm, or around a probe
+// contributes to the enclosing join like a plain
+// reassignment. Mutating the old origin after the join
+// is legal; the loan is judged against the new origins.
+// Storing an outer aggregate into outer storage inside
+// a capsule is not an escape (only a capsule-allocated
+// value stored outward is XP3009).
+pulse capsule_branch(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow e = spawn Vec<int> {}
+    e.push(7)
+    shadow r: mut_ref Vec<int> = a
+    if c { capsule work { r = b } } else { capsule work { r = e } }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse capsule_loop() -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..2 { capsule work { r = b } }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse probe_in_capsule(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow e = spawn Vec<int> {}
+    e.push(7)
+    shadow r: mut_ref Vec<int> = a
+    capsule work {
+        probe c {
+            diverge true -> { r = b }
+            diverge _ -> { r = e }
+        }
+    }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse capsule_in_probe(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow e = spawn Vec<int> {}
+    e.push(7)
+    shadow r: mut_ref Vec<int> = a
+    probe c {
+        diverge true -> { capsule work { r = b } }
+        diverge _ -> { capsule work { r = e } }
+    }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse main() {
+    beam capsule_branch(true)
+    beam capsule_loop()
+    beam probe_in_capsule(true)
+    beam capsule_in_probe(true)
+}

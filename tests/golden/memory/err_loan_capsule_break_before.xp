@@ -1,0 +1,21 @@
+// A break inside a capsule before the reassignment
+// keeps the full union of origins at the loop join:
+// mutating the old origin afterwards is XP3020.
+pulse f(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..2 {
+        capsule work {
+            if c { break }
+            r = b
+        }
+    }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse main() {
+    beam f(true)
+}

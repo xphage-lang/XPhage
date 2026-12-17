@@ -1360,6 +1360,18 @@ check_eq "nested-join contribution kills old origin" "$(run "$DIR/memory/loan_ne
 3"
 check_eq "XP3020 break in probe arm before reassign keeps union" "$(err_code "$DIR/memory/err_loan_probe_loop_break_before.xp")" "XP3020"
 check_eq "XP3020 nested probe join loan judged against arm new origin" "$(err_code "$DIR/memory/err_loan_probe_loop_new_origin.xp")" "XP3020"
+check_eq "capsule-block nested join kills old origin" "$(run "$DIR/memory/loan_capsule_join_ok.xp")" "3
+3
+3
+3"
+check_eq "XP3020 capsule join loan judged against new origin" "$(err_code "$DIR/memory/err_loan_capsule_join_new_origin.xp")" "XP3020"
+check_eq "XP3020 break inside capsule before reassign keeps union" "$(err_code "$DIR/memory/err_loan_capsule_break_before.xp")" "XP3020"
+check_eq "capsule outer store/mutation allocates in owner region" "$(run "$DIR/memory/capsule_outer_store.xp")" "101
+101
+49
+hello
+world
+xy"
 check_eq "branch-join union: unrelated mutation stays legal" "$(run "$DIR/memory/loan_branch_join_ok.xp")" "1
 2"
 check_eq "lambda snapshot capture does not invalidate outer loan" "$(run "$DIR/memory/loan_lambda_ok.xp")" "3

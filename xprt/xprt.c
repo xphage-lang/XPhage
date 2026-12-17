@@ -499,7 +499,40 @@ static int xp_is_arena_ptr(const void* p) {
    before. xp_free of an arena pointer is a no-op (bulk exit
    reclaims it); xp_realloc of one copies into a fresh block
    (arena while a capsule is active, heap otherwise). */
-static void* xp_alloc(size_t n) { return xprt_capsule_alloc((int64_t)n); }
+/* Allocation region follows the owner, not the dynamic
+   capsule: growing or cloning a heap (outside-capsule)
+   object inside a capsule must allocate on the heap, or
+   the new block dangles when the arena is bulk-released
+   (outer Vec push / str append / aggregate store inside
+   a capsule). xp_alloc_heap_push forces heap allocation
+   for a copy whose target lives outside the capsule
+   (element/field/store copies the codegen emits). */
+static XP_TLS int xp_alloc_heap_depth = 0;
+void xprt_alloc_heap_push(void) { xp_alloc_heap_depth++; }
+void xprt_alloc_heap_pop(void) {
+    if (xp_alloc_heap_depth > 0) xp_alloc_heap_depth--;
+}
+static void* xp_heap_alloc(size_t n) {
+    void* p = malloc(n ? n : 1);
+    if (!p) xp_capsule_oom();
+    return p;
+}
+static void* xp_alloc(size_t n) {
+    if (xp_alloc_heap_depth > 0) return xp_heap_alloc(n);
+    return xprt_capsule_alloc((int64_t)n);
+}
+static int xp_owner_is_heap(const void* owner) {
+    return owner && !xp_is_arena_ptr((void*)owner);
+}
+static void* xp_alloc_for(const void* owner, size_t n) {
+    if (xp_owner_is_heap(owner)) return xp_heap_alloc(n);
+    return xp_alloc(n);
+}
+static void* xp_calloc_for(const void* owner, size_t n) {
+    void* p = xp_alloc_for(owner, n);
+    memset(p, 0, n);
+    return p;
+}
 static void* xp_calloc(size_t n) {
     void* p = xp_alloc(n);
     memset(p, 0, n);
@@ -518,6 +551,17 @@ static void* xp_realloc(void* p, size_t old_n, size_t new_n) {
     void* q = xp_alloc(new_n);
     memcpy(q, p, old_n < new_n ? old_n : new_n);
     return q;
+}
+static void* xp_realloc_for(const void* owner, void* p,
+                            size_t old_n, size_t new_n) {
+    if (xp_owner_is_heap(owner) && xp_is_arena_ptr(p)) {
+        void* q = xp_heap_alloc(new_n);
+        memcpy(q, p, old_n < new_n ? old_n : new_n);
+        return q;
+    }
+    if (xp_owner_is_heap(owner) && !p)
+        return xp_heap_alloc(new_n);
+    return xp_realloc(p, old_n, new_n);
 }
 
 
@@ -663,6 +707,12 @@ XpStr* xprt_str_concat_cstr(XpStr* a, const char* b) {
 
 XpStr* xprt_str_clone(XpStr* s) {
     if (!s) return NULL;
+    if (xp_owner_is_heap(s)) {
+        xprt_alloc_heap_push();
+        XpStr* c = xpstr_from_buf(s->data, s->len);
+        xprt_alloc_heap_pop();
+        return c;
+    }
     return xpstr_from_buf(s->data, s->len);
 }
 
@@ -691,7 +741,7 @@ XpStr* xprt_str_append_cstr(XpStr* a, const char* b, int64_t blen) {
                            ? (int64_t)(bp - dp) : -1;
         int64_t cap = a->cap > 0 ? a->cap : XP_STR_INITIAL_CAP;
         while (cap < need) cap *= 2;
-        a = (XpStr*)xp_realloc(a, sizeof(XpStr) + (size_t)(a->cap + 1),
+        a = (XpStr*)xp_realloc_for(a, a, sizeof(XpStr) + (size_t)(a->cap + 1),
                                 sizeof(XpStr) + (size_t)(cap + 1));
         a->data = (char*)(a + 1);
         a->cap = cap;
@@ -1013,12 +1063,12 @@ void xprt_vec_reserve(XpVec* v, int64_t n) {
     if (xp_atomic_load(&xp_pgo_enabled))
         xp_atomic_add(&xp_pgo_vec_reserve, 1);
     if (v->data == xp_vec_inline(v)) {
-        uint64_t* nd = (uint64_t*)xp_alloc(
+        uint64_t* nd = (uint64_t*)xp_alloc_for(v,
             sizeof(uint64_t) * (size_t)n);
         memcpy(nd, v->data, sizeof(uint64_t) * (size_t)v->len);
         v->data = nd;
     } else {
-        v->data = (uint64_t*)xp_realloc(v->data,
+        v->data = (uint64_t*)xp_realloc_for(v, v->data,
             sizeof(uint64_t) * (size_t)v->cap,
             sizeof(uint64_t) * (size_t)n);
     }
@@ -1032,12 +1082,12 @@ void xprt_vec_push_word(XpVec* v, uint64_t item) {
             /* Growing out of the inline buffer: the old words
                live inside the header allocation, so they are
                copied, never realloc'd in place. */
-            uint64_t* nd = (uint64_t*)xp_alloc(
+            uint64_t* nd = (uint64_t*)xp_alloc_for(v,
                 sizeof(uint64_t) * (size_t)v->cap);
             memcpy(nd, v->data, sizeof(uint64_t) * (size_t)v->len);
             v->data = nd;
         } else {
-            v->data = (uint64_t*)xp_realloc(v->data,
+            v->data = (uint64_t*)xp_realloc_for(v, v->data,
                 sizeof(uint64_t) * (size_t)old_cap,
                 sizeof(uint64_t) * (size_t)v->cap);
         }
@@ -1088,7 +1138,7 @@ XpVec* xprt_vec_clone(const XpVec* v) {
     // pointer-typed values. One allocation: header + cap words,
     // data inline (Phase 5); growth copies out as usual.
     int64_t cap = v->cap > XP_VEC_INLINE ? v->cap : XP_VEC_INLINE;
-    XpVec* c = (XpVec*)xp_alloc(sizeof(XpVec) +
+    XpVec* c = (XpVec*)xp_alloc_for(v, sizeof(XpVec) +
                                 sizeof(uint64_t) * (size_t)cap);
     c->cap = cap;
     c->len = v->len;
@@ -1265,9 +1315,9 @@ static uint64_t xp_h_hash(const XpHTable* t, uint64_t key) {
 static void xp_h_init(XpHTable* t, int str_key, int64_t key_words) {
     t->ecap = 16;
     t->elen = 0;
-    t->e = (XpHEnt*)xp_alloc((size_t)t->ecap * sizeof(XpHEnt));
+    t->e = (XpHEnt*)xp_alloc_for(t, (size_t)t->ecap * sizeof(XpHEnt));
     t->icap = 16;
-    t->idx = (int64_t*)xp_calloc((size_t)t->icap * sizeof(int64_t));
+    t->idx = (int64_t*)xp_calloc_for(t, (size_t)t->icap * sizeof(int64_t));
     t->len = 0;
     t->iused = 0;
     t->str_key = str_key;
@@ -1290,7 +1340,7 @@ static int64_t xp_h_find(const XpHTable* t, uint64_t key) {
 }
 static void xp_h_rehash(XpHTable* t, int64_t new_icap) {
     int64_t* old = t->idx;
-    t->idx = (int64_t*)xp_calloc((size_t)new_icap * sizeof(int64_t));
+    t->idx = (int64_t*)xp_calloc_for(t, (size_t)new_icap * sizeof(int64_t));
     t->icap = new_icap;
     t->iused = t->len;
     uint64_t mask = (uint64_t)(t->icap - 1);
@@ -1338,7 +1388,7 @@ static int xp_h_put(XpHTable* t, uint64_t key, uint64_t val) {
         } else {
             int64_t old_ecap = t->ecap;
             t->ecap *= 2;
-            t->e = (XpHEnt*)xp_realloc(t->e,
+            t->e = (XpHEnt*)xp_realloc_for(t, t->e,
                 (size_t)old_ecap * sizeof(XpHEnt),
                 (size_t)t->ecap * sizeof(XpHEnt));
         }
@@ -1878,7 +1928,29 @@ static char* xp_key_desc_from_agg(const char* agg) {
     return b.buf;
 }
 
+static uint64_t xp_agg_clone_word_inner(uint64_t w, const char* d);
 static uint64_t xp_agg_clone_word(uint64_t w, const char* d) {
+    /* The clone lives in the source's region: cloning an
+       outside-capsule aggregate inside a capsule (a store
+       into outer storage) allocates on the heap, never in
+       the arena that is about to be bulk-released. */
+    if (w && (*d == 'V' || *d == 'M' || *d == 'S' ||
+              *d == 'F' || *d == 'E')) {
+        if (xp_owner_is_heap((const void*)(uintptr_t)w)) {
+            xprt_alloc_heap_push();
+            uint64_t c = xp_agg_clone_word_inner(w, d);
+            xprt_alloc_heap_pop();
+            return c;
+        }
+        /* Arena source: arena clone, unless an outer
+           heap push (target outside the capsule) is in
+           force — that wins, the copy must outlive the
+           arena. */
+        return xp_agg_clone_word_inner(w, d);
+    }
+    return xp_agg_clone_word_inner(w, d);
+}
+static uint64_t xp_agg_clone_word_inner(uint64_t w, const char* d) {
     switch (*d) {
         case 's': return (uint64_t)(uintptr_t)xprt_str_clone((XpStr*)(uintptr_t)w);
         case 'k': xprt_closure_retain((void*)(uintptr_t)w); return w;
@@ -2210,9 +2282,14 @@ static void xp_agg_free_contents(uint64_t* b, const char* d) {
 }
 void xprt_agg_assign(void* dst, void* src, const char* desc) {
     if (!dst || !desc || (*desc != 'F' && *desc != 'E')) return;
-    /* Clone first: src may alias dst's own slots. */
+    /* Clone first: src may alias dst's own slots. The
+       target block pre-exists (the caller's receiver), so
+       the copy allocates on the heap even inside a
+       capsule. */
+    xprt_alloc_heap_push();
     uint64_t* copy = (uint64_t*)(uintptr_t)
         xp_agg_clone_word((uint64_t)(uintptr_t)src, desc);
+    xprt_alloc_heap_pop();
     xp_agg_free_contents((uint64_t*)dst, desc);
     int64_t words = xp_desc_key_words(desc);
     if (copy) memcpy(dst, copy, (size_t)words * 8);

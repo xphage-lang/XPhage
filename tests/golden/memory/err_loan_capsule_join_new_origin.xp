@@ -1,0 +1,13 @@
+// After a capsule-block nested join the loan is judged
+// against the new origin: mutating it while the loan is
+// live is XP3020.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..2 { capsule work { r = b } }
+    b.push(3)
+    beam r.len()
+}

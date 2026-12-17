@@ -1,0 +1,27 @@
+// Storing/mutating outside-capsule storage inside a
+// capsule: the copy/growth allocates in the owner's
+// region (heap), never in the capsule arena that is
+// bulk-released at exit. Lysogen used to dangle (and
+// abort) on every shape below.
+forge H {
+    name: str
+}
+pulse main() {
+    shadow xs = spawn Vec<int> {}
+    xs.push(1)
+    shadow names = spawn Vec<str> {}
+    shadow h = spawn H { name: "a" }
+    shadow s = "x"
+    capsule work {
+        for i in 0..100 { xs.push(i) }
+        names.push("hello")
+        h.name = "world"
+        s += "y"
+        beam xs.len()
+    }
+    beam xs.len()
+    beam xs.get(50)
+    beam names.get(0)
+    beam h.name
+    beam s
+}
