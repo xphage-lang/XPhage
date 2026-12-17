@@ -8115,8 +8115,47 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                         "mutating through a call");
                     }
                 }
-                for (auto& c : m->children)
-                    check_mutations(c, live_after);
+                // Per-point ordering inside one statement:
+                // children evaluate left to right, so a
+                // mutation is checked against the loans used
+                // after its own program point — uses in later
+                // siblings plus live_after — not merely the
+                // loans live after the whole statement. A use
+                // before the mutation in the same statement
+                // does not make the loan live at the mutation.
+                // Branch nodes are the exception: arms do not
+                // evaluate in sequence, so an arm's mutation
+                // is checked against live_after only, and the
+                // condition against every arm's uses.
+                if (m->kind == NodeKind::IfStmt ||
+                    m->kind == NodeKind::ElifStmt ||
+                    m->kind == NodeKind::ProbeStmt) {
+                    std::set<int> live = live_after;
+                    for (size_t i = 1; i < m->children.size();
+                         i++) {
+                        check_mutations(m->children[i],
+                                        live_after);
+                        uses_of(m->children[i], live, 0);
+                    }
+                    if (!m->children.empty())
+                        check_mutations(m->children[0], live);
+                    return;
+                }
+                if (m->kind == NodeKind::WhileStmt ||
+                    m->kind == NodeKind::ForStmt) {
+                    std::set<int> live = live_after;
+                    for (auto& c : m->children)
+                        uses_of(c, live, 0);
+                    for (auto& c : m->children)
+                        check_mutations(c, live);
+                    return;
+                }
+                auto live = live_after;
+                for (auto it = m->children.rbegin();
+                     it != m->children.rend(); ++it) {
+                    check_mutations(*it, live);
+                    uses_of(*it, live, 0);
+                }
             };
             // Backward liveness over the statement tree, by
             // loan identity.

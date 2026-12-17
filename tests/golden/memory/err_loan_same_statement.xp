@@ -1,0 +1,13 @@
+// XP3020 per-point: the mutation and the loan use are in one
+// statement, mutation first. The loan is dead after the
+// statement, but live at the mutation's program point.
+pulse bump(x: mut_ref Vec<int>) -> int {
+    x.push(9)
+    return x.len()
+}
+pulse main() {
+    shadow v = spawn Vec<int> {}
+    v.push(1)
+    shadow r: ref Vec<int> = v
+    beam bump(v) + r.len()
+}

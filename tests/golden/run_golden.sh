@@ -1232,6 +1232,8 @@ check_eq "shadowed loans dead at mutation stay legal" "$(run "$DIR/memory/loan_s
 4"
 check_eq "XP3020 reborrow chain invalidated via subset edge" "$(err_code "$DIR/memory/err_loan_reborrow_chain.xp")" "XP3020"
 check_eq "XP3020 conditional origin through two calls" "$(err_code "$DIR/memory/err_loan_conditional_two_calls.xp")" "XP3020"
+check_eq "XP3020 mutation before loan use in same statement (per-point)" "$(err_code "$DIR/memory/err_loan_same_statement.xp")" "XP3020"
+check_eq "loan use before mutation in same statement stays legal" "$(run "$DIR/memory/loan_same_statement_ok.xp")" "3"
 check_eq "--explain XP3020 prints the loan explanation" "$("$XPHAGE" --explain XP3020 2>/dev/null | head -1)" "error[XP3020]: loan invalidated while still live"
 check_eq "XP3021 local loan assigned into parameter placeholder" "$(err_code "$DIR/memory/err_loan_placeholder_assign.xp")" "XP3021"
 check_eq "XP3021 local loan stored into parameter field placeholder" "$(err_code "$DIR/memory/err_loan_placeholder_store.xp")" "XP3021"

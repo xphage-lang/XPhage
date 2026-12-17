@@ -154,6 +154,15 @@ of the release notes, not an afterthought.
   binding escapes a capsule through a call. Closures are
   not first-class values in the fragment yet, and this is
   still a fragment proof, not whole-language.
+- Loan solver per-point step (XP3020): program points
+  inside one statement are ordered. A mutation is checked
+  against the loans used after its own point — later
+  siblings in evaluation order plus the loans live after
+  the statement — so `beam bump(v) + r.len()` is XP3020
+  even when the loan is dead after the statement, while
+  `beam r.len() + bump(v)` stays legal. Branch arms are
+  not sequenced against each other. Still AST-point
+  liveness, not a full per-point MIR Polonius solver.
 
 ### Fixed
 
