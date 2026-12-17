@@ -25,6 +25,20 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal: the Lean fragment now mechanizes the bounded
+  int channel core (`task_channel`/`task_send`/
+  `task_recv_or`/`task_close` as a FIFO queue with a
+  capacity bound and a closed flag): send appends only
+  while open and below capacity, close keeps the queue
+  so receivers drain it in order and then see the
+  default. Capacity-bound preservation, closed/full
+  send identity in the total form, FIFO head/drain
+  order, send-then-receive, soundness and capsule
+  no-escape are machine-checked with no `sorry`. Still
+  a fragment, not whole-language proof; blocking, the
+  send-after-close panic and real threads are not
+  modelled.
+
 - Loan solver probe-arm join kill: a `probe` with a
   wildcard arm always runs some arm, so when every arm
   definitely reassigns a `mut_ref` loan the pre-probe

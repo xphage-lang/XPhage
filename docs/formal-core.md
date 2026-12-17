@@ -115,7 +115,26 @@ What this is:
   types, `world_set`/`world_update` and the surface
   `Option`/panic returns are not modelled; the core
   threads the updated world as a value and names the
-  issued handle with `worldNextHandle`. The typing judgment carries a region
+  issued handle with `worldNextHandle`. The bounded
+  channel core models `task_channel`/`task_send`/
+  `task_recv_or`/`task_close` as a FIFO queue with a
+  capacity bound and a closed flag: send appends at the
+  tail only while open and below capacity, close keeps
+  the queue so receivers drain it in order and then see
+  the default — the bounded-buffer channel of Hoare's
+  Communicating Sequential Processes (CACM 1978). Proved:
+  the capacity bound is preserved by any send, send on a
+  closed or full channel is the identity in the total
+  form, sending behind a queued head never changes the
+  next receive, pop commutes with send on a non-full
+  queue (FIFO order, nothing reordered or lost),
+  send-then-receive on an empty channel yields the sent
+  value, and a fresh capsule channel cannot be the
+  capsule's result. The surface blocking on full/empty,
+  the send-after-close panic, the generation-checked
+  handle and real threads are not modelled; the atomic
+  surface receive is split into `chanHeadOr` + `chanPop`,
+  like `worldNextHandle` splits `world_add`. The typing judgment carries a region
   bound (the mechanized form of the inferred region
   signatures), and the file proves soundness — progress,
   preservation, and result region within bound — plus
@@ -138,8 +157,9 @@ What this is not:
   safety for XPhage.
 - **Not the whole language.** Floats, enums, traits,
   generics, Echo beyond the two-child nursery core above
-  (typed `EchoAgg` results, channels; cancellation only
-  as the two-child token core above),
+  (typed `EchoAgg` results; cancellation only as the
+  two-child token core above; channels only as the
+  bounded int queue core above, no thread semantics),
   FFI, handles beyond the `World<int>` core above,
   trust zones, and the rest of
   XPhage are outside the core. Their safety rests on the
