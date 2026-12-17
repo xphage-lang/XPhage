@@ -1,0 +1,13 @@
+// Illegal subset: a local loan handed to a callee whose
+// summary stores that parameter — XP3021.
+forge Bag { held: Vec<int> }
+pulse store(x: mut_ref Bag, y: ref Vec<int>) {
+    x.held = y
+}
+pulse f(x: mut_ref Bag) {
+    shadow v = spawn Vec<int> {}
+    v.push(1)
+    shadow r: ref Vec<int> = v
+    store(x, r)
+}
+pulse main() { beam 1 }

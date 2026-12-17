@@ -1,0 +1,10 @@
+// Illegal subset: a local loan stored into a parameter's
+// field placeholder would outlive the local — XP3021.
+forge Bag { held: Vec<int> }
+pulse f(x: mut_ref Bag) {
+    shadow v = spawn Vec<int> {}
+    v.push(1)
+    shadow r: ref Vec<int> = v
+    x.held = r
+}
+pulse main() { beam 1 }

@@ -1,0 +1,13 @@
+// Illegal subset: a local loan assigned into a mut_ref
+// parameter placeholder would outlive the local — XP3021.
+pulse f(x: mut_ref Vec<int>) {
+    shadow v = spawn Vec<int> {}
+    v.push(1)
+    shadow r: mut_ref Vec<int> = v
+    x = r
+}
+pulse main() {
+    shadow w = spawn Vec<int> {}
+    f(w)
+    beam w.len()
+}

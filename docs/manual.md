@@ -422,7 +422,12 @@ afterwards is XP3020, as is mutating through a local
 `mut_ref` loan — a local borrow binding is a snapshot, not
 an alias, so that write would be silently lost; mutate the
 origin directly or through a `mut_ref` parameter, or bind a
-plain copy. `for`
+plain copy. A local loan flowing into a placeholder origin
+(a `ref`/`mut_ref` parameter, `self`, or a borrow return) —
+returned, assigned/stored into a parameter place, or handed
+to a callee that stores that parameter — is XP3021, an
+illegal subset; placeholder-to-placeholder flow is legal.
+`for`
 iterates a Vec or a range only: iterating a Map, Set, `str` or
 scalar is XP2078, with `keys()`/`values()`/`to_vec()` as the
 snapshot spellings. Closures capture by snapshot, including

@@ -119,6 +119,15 @@ of the release notes, not an afterthought.
   while it is live is now XP3020, and a shadowed origin
   place no longer aliases the outer place. Subset edges
   are body-wide, not per-point MIR Polonius.
+- Loan solver step 2 (XP3021): placeholder origins for
+  `ref`/`mut_ref` parameters, `self` and borrow returns.
+  A local loan flowing into a placeholder — returned,
+  assigned/stored into a parameter place, stored through a
+  placeholder receiver, or handed to a callee whose summary
+  stores/escapes that parameter — is an illegal subset,
+  XP3021 (suppressed where XP3005 already reports the same
+  return). Placeholder-to-placeholder flow and escaping a
+  plain copy stay legal; `--explain XP3021` documents it.
 
 ### Fixed
 

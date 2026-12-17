@@ -1,0 +1,17 @@
+// Placeholder-to-placeholder flow is legal: a borrow of a
+// parameter stored into another parameter and returned.
+forge Bag { held: Vec<int> }
+pulse store(x: mut_ref Bag, y: ref Vec<int>) {
+    x.held = y
+}
+pulse f(x: mut_ref Bag, y: ref Vec<int>) -> ref Vec<int> {
+    store(x, y)
+    return y
+}
+pulse main() {
+    shadow b = spawn Bag { held: spawn Vec<int> {} }
+    shadow v = spawn Vec<int> {}
+    v.push(1)
+    shadow r = f(b, v)
+    beam r.len() + b.held.len()
+}

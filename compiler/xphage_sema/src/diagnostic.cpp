@@ -600,7 +600,19 @@ const Explanation kExplanations[] = {
      "alias, so the write would be silently lost. Use the loan\n"
      "before the mutation, re-borrow after it, mutate the origin\n"
      "directly or through a `mut_ref` parameter, or bind a plain\n"
-     "copy when a snapshot is what you want."}
+     "copy when a snapshot is what you want."},
+    {"XP3021", "local loan flows into a placeholder origin",
+     "A placeholder origin stands for the unknown loans behind\n"
+     "a `ref`/`mut_ref` parameter, `self`, or a borrow return\n"
+     "(the Polonius placeholder rule). A local loan flowing\n"
+     "into a placeholder — returned, assigned or stored into\n"
+     "a parameter place, or handed to a callee that stores\n"
+     "that parameter — would outlive the local storage it\n"
+     "borrows, so it is an illegal subset. Flow between\n"
+     "placeholders (a borrow of one parameter stored into\n"
+     "another, or returned) is legal, as is escaping a plain\n"
+     "copy of the value. No lifetime annotation is written;\n"
+     "the origins are inferred."}
 };
 
 } // namespace

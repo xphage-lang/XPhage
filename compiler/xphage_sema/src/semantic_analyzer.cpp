@@ -7328,7 +7328,14 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
 // fixpoint, reassignment kills. Mutating the origin while
 // the loan is live afterwards, or mutating through a local
 // mut_ref loan (a snapshot copy — the write would be
-// silently lost), is XP3020. Honest bound: subset edges are
+// silently lost), is XP3020. Placeholder origins stand for
+// the unknown loans behind ref/mut_ref parameters, self and
+// a borrow return: a local loan flowing into a placeholder
+// (returned, assigned/stored into a parameter place, or
+// handed to a callee summary that stores/escapes that
+// parameter) is an illegal subset, XP3021 — the Polonius
+// placeholder rule — suppressed where XP3005 already
+// reports the same return. Honest bound: subset edges are
 // body-wide (not per-point as in MIR Polonius) and points
 // are AST statements, not a CFG; anything unprovable
 // (closure capture, unknown callee) keeps the loan live to
@@ -7340,6 +7347,9 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
         std::string suffix;   // ".field", "[0]", "[]" …
         std::string display;  // place as written, for messages
         bool local = false;   // root is a local binding
+        bool placeholder = false;
+        bool borrowed = false; // reached through a loan/call
+        std::string label;    // placeholder name, for messages
     };
     struct Loan {
         std::string name;
@@ -7353,6 +7363,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
         int id = 0;
         int loan = -1;
         bool is_param = false;
+        int placeholder = -1; // placeholder origin id, if any
     };
     struct ResolvedPlace {
         bool ok = false;
@@ -7360,6 +7371,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
         int root_loan = -1;
         bool root_is_param = false;
         bool root_is_local = false;
+        int root_placeholder = -1;
         std::string suffix;
         std::string display;
         std::string root;
@@ -7408,12 +7420,21 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
              n->kind == NodeKind::AsyncPulseDecl ||
              n->kind == NodeKind::MethodDecl) && !n->value.empty()) {
             std::vector<Origin> origins;
-            std::map<std::pair<int, std::string>, int> place_origin;
+            std::map<std::tuple<int, std::string, bool>, int>
+                place_origin;
             std::vector<std::pair<int, int>> subset; // from -> into
             std::vector<Loan> loans;
             std::map<const ASTNode*, ResolvedPlace> resolved;
             std::map<const ASTNode*, int> use_loan;   // identifier
             std::map<const ASTNode*, int> decl_loan;  // decl node
+            struct FlowSite {
+                int from_origin;   // fresh origin for the value
+                int placeholder;   // placeholder it flows into
+                Span span;
+                std::string what;  // "return", "assignment", …
+            };
+            std::vector<FlowSite> flow_sites;
+            int return_placeholder = -1;
             int next_binding = 1;
             std::map<std::string, int> global_binding;
             auto new_origin = [&]() {
@@ -7422,9 +7443,10 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                 origins.push_back(o);
                 return o.id;
             };
-            std::function<int(const ResolvedPlace&)> origin_for_place =
-                [&](const ResolvedPlace& rp) {
-                auto key = std::make_pair(rp.binding, rp.suffix);
+            auto origin_for_place =
+                [&](const ResolvedPlace& rp, bool borrowed) {
+                auto key = std::make_tuple(rp.binding, rp.suffix,
+                                           borrowed);
                 auto it = place_origin.find(key);
                 if (it != place_origin.end()) return it->second;
                 int id = new_origin();
@@ -7432,6 +7454,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                 origins[id].suffix = rp.suffix;
                 origins[id].display = rp.display;
                 origins[id].local = rp.root_is_local;
+                origins[id].borrowed = borrowed;
                 place_origin[key] = id;
                 return id;
             };
@@ -7441,8 +7464,9 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
             // summary return sources name argument expressions
             // (recursively, so conditional origins compose
             // through two calls).
-            std::function<void(const ASTNodePtr&, int)> expr_flows_into =
-                [&](const ASTNodePtr& e, int into) {
+            std::function<void(const ASTNodePtr&, int, bool)>
+                expr_flows_into =
+                [&](const ASTNodePtr& e, int into, bool borrowed) {
                 if (!e) return;
                 auto rit = resolved.find(e.get());
                 if (rit != resolved.end() && rit->second.ok) {
@@ -7476,10 +7500,14 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             sub.display = origins[pid].display + rp.suffix;
                             sub.root_is_local = origins[pid].local;
                             subset.push_back(
-                                {origin_for_place(sub), into});
+                                {origin_for_place(sub, true), into});
                         }
                     } else {
-                        subset.push_back({origin_for_place(rp), into});
+                        subset.push_back(
+                            {origin_for_place(rp, borrowed), into});
+                        if (rp.root_placeholder >= 0)
+                            subset.push_back(
+                                {rp.root_placeholder, into});
                     }
                     return;
                 }
@@ -7492,13 +7520,14 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             if (idx >= 0 &&
                                 (size_t)idx + 1 < e->children.size())
                                 expr_flows_into(e->children[idx + 1],
-                                                into);
+                                                into, true);
                         if (info.summary->return_self &&
                             e->children[0]->kind ==
                                 NodeKind::MemberExpr &&
                             !e->children[0]->children.empty())
                             expr_flows_into(
-                                e->children[0]->children[0], into);
+                                e->children[0]->children[0], into,
+                                true);
                     }
                 }
             };
@@ -7527,6 +7556,19 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                 }
             };
             int lambda_depth = 0;
+            // Record a value flowing into a placeholder origin
+            // (illegal-subset check after subset closure).
+            auto record_flow = [&](const ASTNodePtr& expr,
+                                   int placeholder, const Span& span,
+                                   const std::string& what) {
+                if (!expr || placeholder < 0) return;
+                int fresh = new_origin();
+                size_t before = subset.size();
+                expr_flows_into(expr, fresh, false);
+                if (subset.size() == before) return;
+                subset.push_back({fresh, placeholder});
+                flow_sites.push_back({fresh, placeholder, span, what});
+            };
             std::function<void(const ASTNodePtr&)> walk =
                 [&](const ASTNodePtr& m) {
                 if (!m) return;
@@ -7549,6 +7591,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             rp.root_loan = b->loan;
                             rp.root_is_param = b->is_param;
                             rp.root_is_local = !b->is_param;
+                            rp.root_placeholder = b->placeholder;
                         } else {
                             auto git = global_binding.find(rp.root);
                             if (git == global_binding.end())
@@ -7646,7 +7689,8 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             loan.lambda_depth = lambda_depth;
                             loan.origin = new_origin();
                             size_t edges_before = subset.size();
-                            expr_flows_into(m->children[0], loan.origin);
+                            expr_flows_into(m->children[0],
+                                            loan.origin, false);
                             if (subset.size() > edges_before) {
                                 b.loan = (int)loans.size();
                                 decl_loan[m.get()] = b.loan;
@@ -7657,23 +7701,116 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             scope[m->value].push_back(b);
                         return;
                     }
+                    case NodeKind::ReturnStmt:
+                    case NodeKind::YieldStmt: {
+                        for (auto& c : m->children) walk(c);
+                        if (return_placeholder >= 0 &&
+                            !m->children.empty())
+                            record_flow(m->children[0],
+                                        return_placeholder, m->span,
+                                        "return");
+                        return;
+                    }
+                    case NodeKind::AssignExpr: {
+                        for (auto& c : m->children) walk(c);
+                        if (m->children.size() >= 2) {
+                            auto rit = resolved.find(
+                                m->children[0].get());
+                            if (rit != resolved.end() &&
+                                rit->second.root_placeholder >= 0)
+                                record_flow(m->children[1],
+                                            rit->second.root_placeholder,
+                                            m->span, "assignment");
+                        }
+                        return;
+                    }
+                    case NodeKind::CallExpr: {
+                        for (auto& c : m->children) walk(c);
+                        if (!m->children.empty() && m->children[0]) {
+                            auto& callee = m->children[0];
+                            // Storing builtin/method on a
+                            // placeholder receiver: x.push(r).
+                            if (callee->kind == NodeKind::MemberExpr &&
+                                callee->children.size() >= 1 &&
+                                lys_mutating_methods().count(
+                                    callee->value)) {
+                                auto rit = resolved.find(
+                                    callee->children[0].get());
+                                if (rit != resolved.end() &&
+                                    rit->second.root_placeholder >= 0)
+                                    for (size_t i = 1;
+                                         i < m->children.size(); i++)
+                                        record_flow(
+                                            m->children[i],
+                                            rit->second.root_placeholder,
+                                            m->span, "store");
+                            }
+                            // Callee summary stores/escapes the
+                            // parameter: the argument flows into
+                            // the callee's placeholder.
+                            CallInfo info = call_info_of(m);
+                            if (info.summary && info.summary->known) {
+                                for (size_t i = 1;
+                                     i < m->children.size(); i++) {
+                                    int pi = (int)i - 1;
+                                    const auto& sum = *info.summary;
+                                    if (sum.escapes_params.count(pi) ||
+                                        sum.stores_params.count(pi) ||
+                                        sum.stores_params_into.count(pi)) {
+                                        int ph = new_origin();
+                                        origins[ph].placeholder = true;
+                                        origins[ph].label =
+                                            "stored parameter of `" +
+                                            (callee->kind ==
+                                                 NodeKind::Identifier
+                                                 ? callee->value
+                                                 : callee->value) +
+                                            "`";
+                                        record_flow(m->children[i], ph,
+                                                    m->span, "call");
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
                     default:
                         for (auto& c : m->children) walk(c);
                         return;
                 }
             };
             // Parameters (and self) are bindings in force for
-            // the whole body.
+            // the whole body. A ref/mut_ref parameter (and
+            // self) gets a placeholder origin: the unknown
+            // loans behind it. A borrow return gets one too.
             for (auto& c : n->children) {
                 if (!c || c->kind != NodeKind::FieldDecl ||
                     c->value.empty())
                     continue;
-                scope[c->value].push_back(
-                    Binding{next_binding++, -1, true});
+                Binding b{next_binding++, -1, true, -1};
+                std::string q = qualifier_of(c->extra);
+                if (q == "ref" || q == "mut_ref" ||
+                    c->value == "self") {
+                    b.placeholder = new_origin();
+                    origins[b.placeholder].placeholder = true;
+                    origins[b.placeholder].label =
+                        c->value == "self"
+                            ? std::string("self")
+                            : "parameter `" + c->value + "`";
+                }
+                scope[c->value].push_back(b);
+            }
+            {
+                std::string rq = qualifier_of(n->extra2);
+                if (rq == "ref" || rq == "mut_ref") {
+                    return_placeholder = new_origin();
+                    origins[return_placeholder].placeholder = true;
+                    origins[return_placeholder].label = "return";
+                }
             }
             for (auto& c : n->children)
                 if (c && c->kind == NodeKind::Block) walk(c);
-            if (loans.empty()) return;
+            if (loans.empty() && flow_sites.empty()) return;
 
             // Subset closure (R1–R3 fixpoint): each loan's
             // origin place set is every place origin that flows
@@ -7689,6 +7826,60 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                         if (ed.second == cur &&
                             seen.insert(ed.first).second)
                             work.push_back(ed.first);
+                }
+            }
+
+            // Illegal subset (XP3021): a local place origin in
+            // the subset closure of a value flowing into a
+            // placeholder means a local loan would outlive its
+            // origin. XP3005 already reporting the same line
+            // (return of a local borrow) suppresses the
+            // duplicate.
+            {
+                std::set<std::pair<uint32_t, int>> reported_flow;
+                for (auto& site : flow_sites) {
+                    std::set<int> seen{site.from_origin};
+                    std::vector<int> work{site.from_origin};
+                    const Origin* local_place = nullptr;
+                    while (!work.empty() && !local_place) {
+                        int cur = work.back(); work.pop_back();
+                        if (origins[cur].local &&
+                            origins[cur].borrowed &&
+                            !origins[cur].display.empty()) {
+                            local_place = &origins[cur];
+                            break;
+                        }
+                        for (auto& ed : subset)
+                            if (ed.second == cur &&
+                                seen.insert(ed.first).second)
+                                work.push_back(ed.first);
+                    }
+                    if (!local_place) continue;
+                    bool xp3005_same_line = false;
+                    for (auto& d : diags_)
+                        if (d.code == "XP3005" &&
+                            d.span.file == site.span.file &&
+                            d.span.line == site.span.line)
+                            xp3005_same_line = true;
+                    if (xp3005_same_line) continue;
+                    if (!reported_flow.insert(
+                            {site.span.line, site.placeholder}).second)
+                        continue;
+                    error("XP3021", site.span,
+                          "local loan of `" + local_place->display +
+                          "` flows into placeholder origin `" +
+                          origins[site.placeholder].label +
+                          "` (" + site.what + "): the borrow would "
+                          "outlive `" + local_place->display +
+                          "`, which is destroyed when this pulse "
+                          "returns",
+                          7,
+                          "return or store a borrow of a "
+                          "parameter, self or a global instead, or "
+                          "bind a plain copy of `" +
+                          local_place->display +
+                          "` when the value itself is what should "
+                          "escape");
                 }
             }
 

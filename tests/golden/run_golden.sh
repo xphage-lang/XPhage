@@ -1229,6 +1229,11 @@ check_eq "shadowed loans dead at mutation stay legal" "$(run "$DIR/memory/loan_s
 check_eq "XP3020 reborrow chain invalidated via subset edge" "$(err_code "$DIR/memory/err_loan_reborrow_chain.xp")" "XP3020"
 check_eq "XP3020 conditional origin through two calls" "$(err_code "$DIR/memory/err_loan_conditional_two_calls.xp")" "XP3020"
 check_eq "--explain XP3020 prints the loan explanation" "$("$XPHAGE" --explain XP3020 2>/dev/null | head -1)" "error[XP3020]: loan invalidated while still live"
+check_eq "XP3021 local loan assigned into parameter placeholder" "$(err_code "$DIR/memory/err_loan_placeholder_assign.xp")" "XP3021"
+check_eq "XP3021 local loan stored into parameter field placeholder" "$(err_code "$DIR/memory/err_loan_placeholder_store.xp")" "XP3021"
+check_eq "XP3021 local loan escapes through storing callee" "$(err_code "$DIR/memory/err_loan_placeholder_escape.xp")" "XP3021"
+check_eq "placeholder-to-placeholder flow stays legal" "$(run "$DIR/memory/loan_placeholder_ok.xp")" "2"
+check_eq "--explain XP3021 prints the illegal-subset explanation" "$("$XPHAGE" --explain XP3021 2>/dev/null | head -1)" "error[XP3021]: local loan flows into a placeholder origin"
 
 section "Lysogen Phase 3: generational handles (world slot table)"
 check_eq "world add/get/update/remove, slot reuse bumps generation, stale stays stale" "$(run "$DIR/memory/world_handle_basic.xp")" "2
