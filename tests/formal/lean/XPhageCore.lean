@@ -3,9 +3,10 @@ XPhage formal core — mechanized subset (Lean 4, no Mathlib).
 
 This file machine-checks progress, preservation and capsule
 region safety for a small fragment of the formal core in
-docs/formal-core.md: int/bool/unit scalars, Vec<int>
-aggregates tagged with the capsule depth that allocated
-them, let/sequence/if, push/len, and capsule blocks.  The
+docs/formal-core.md: int/bool/unit scalars, Vec<int>, str
+and a two-field rec forge, aggregates tagged with the
+capsule depth that allocated them, let/sequence/if,
+push/len/concat, field reads, and capsule blocks.  The
 typing judgment carries a region bound — the deepest capsule
 region the result may live in — which is the mechanized form
 of the compiler's inferred region signatures: a fresh
@@ -24,13 +25,15 @@ with `lean XPhageCore.lean`.
 namespace XPhageCore
 
 inductive Ty where
-  | int | bool | vec | unit
+  | int | bool | vec | str | forge | unit
   deriving DecidableEq, Repr
 
 inductive Val where
   | int (n : Int)
   | bool (b : Bool)
   | vec (region : Nat) (xs : List Int)
+  | str (region : Nat) (s : String)
+  | forge (region : Nat) (a : Int) (b : Bool)
   | unit
   deriving Repr
 
@@ -38,12 +41,16 @@ def Val.ty : Val → Ty
   | .int _ => .int
   | .bool _ => .bool
   | .vec _ _ => .vec
+  | .str _ _ => .str
+  | .forge _ _ _ => .forge
   | .unit => .unit
 
 /-- Capsule depth that allocated the value; scalars live in
     region 0 and cross every capsule boundary by copy. -/
 def Val.region : Val → Nat
   | .vec r _ => r
+  | .str r _ => r
+  | .forge r _ _ => r
   | _ => 0
 
 inductive Expr where
@@ -51,6 +58,11 @@ inductive Expr where
   | litBool (b : Bool)
   | unit
   | vecLit (xs : List Int)
+  | strLit (s : String)
+  | concat (a b : Expr)
+  | recLit (a b : Expr)
+  | fieldA (a : Expr)
+  | fieldB (a : Expr)
   | var (x : String)
   | add (a b : Expr)
   | len (a : Expr)
@@ -82,6 +94,24 @@ def eval : Nat → Env → Expr → Option Val
   | _, _, .litBool b => some (.bool b)
   | _, _, .unit => some .unit
   | d, _, .vecLit xs => some (.vec d xs)
+  | d, _, .strLit s => some (.str d s)
+  | d, env, .concat a b =>
+      match eval d env a, eval d env b with
+      | some (.str r x), some (.str q y) =>
+          some (.str (max r q) (x ++ y))
+      | _, _ => none
+  | d, env, .recLit a b =>
+      match eval d env a, eval d env b with
+      | some (.int n), some (.bool b) => some (.forge d n b)
+      | _, _ => none
+  | d, env, .fieldA a =>
+      match eval d env a with
+      | some (.forge _ n _) => some (.int n)
+      | _ => none
+  | d, env, .fieldB a =>
+      match eval d env a with
+      | some (.forge _ _ b) => some (.bool b)
+      | _ => none
   | _, env, .var x => lookupVal env x
   | d, env, .add a b =>
       match eval d env a, eval d env b with
@@ -90,6 +120,7 @@ def eval : Nat → Env → Expr → Option Val
   | d, env, .len a =>
       match eval d env a with
       | some (.vec _ xs) => some (.int xs.length)
+      | some (.str _ s) => some (.int s.length)
       | _ => none
   | d, env, .push a b =>
       match eval d env a, eval d env b with
@@ -122,6 +153,20 @@ inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
       Typed d ctx .unit .unit 0
   | vecLit (d : Nat) (ctx : Ctx) (xs : List Int) :
       Typed d ctx (.vecLit xs) .vec d
+  | strLit (d : Nat) (ctx : Ctx) (s : String) :
+      Typed d ctx (.strLit s) .str d
+  | concat {d : Nat} {ctx : Ctx} {a b : Expr} {ba bb : Nat} :
+      Typed d ctx a .str ba → Typed d ctx b .str bb →
+      Typed d ctx (.concat a b) .str (max ba bb)
+  | recLit {d : Nat} {ctx : Ctx} {a b : Expr} {ba bb : Nat} :
+      Typed d ctx a .int ba → Typed d ctx b .bool bb →
+      Typed d ctx (.recLit a b) .forge d
+  | fieldA {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
+      Typed d ctx a .forge ba →
+      Typed d ctx (.fieldA a) .int 0
+  | fieldB {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
+      Typed d ctx a .forge ba →
+      Typed d ctx (.fieldB a) .bool 0
   | var {d : Nat} {ctx : Ctx} {x : String} {ty : Ty} {r : Nat} :
       lookupCtx ctx x = some (ty, r) →
       Typed d ctx (.var x) ty r
@@ -130,6 +175,9 @@ inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
       Typed d ctx (.add a b) .int 0
   | len {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
       Typed d ctx a .vec ba →
+      Typed d ctx (.len a) .int 0
+  | lenStr {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
+      Typed d ctx a .str ba →
       Typed d ctx (.len a) .int 0
   | push {d : Nat} {ctx : Ctx} {a b : Expr} {ba bb : Nat} :
       Typed d ctx a .vec ba → Typed d ctx b .int bb →
@@ -191,6 +239,75 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
   | litBool d ctx b => intro _; exact ⟨.bool b, rfl, rfl, Nat.zero_le _⟩
   | unit d ctx => intro _; exact ⟨.unit, rfl, rfl, Nat.zero_le _⟩
   | vecLit d ctx xs => intro _; exact ⟨.vec d xs, rfl, rfl, Nat.le_refl _⟩
+  | strLit d ctx s => intro _; exact ⟨.str d s, rfl, rfl, Nat.le_refl _⟩
+  | concat _ _ iha ihb =>
+      intro hwf
+      obtain ⟨va, hva, hta, hra⟩ := iha hwf
+      obtain ⟨vb, hvb, htb, hrb⟩ := ihb hwf
+      cases va with
+      | str r x =>
+          cases vb with
+          | str q y =>
+              refine ⟨.str (max r q) (x ++ y),
+                      by simp [eval, hva, hvb], rfl, ?_⟩
+              show max r q ≤ max _ _
+              exact Nat.max_le.mpr
+                ⟨Nat.le_trans (by simpa [Val.region] using hra)
+                   (Nat.le_max_left _ _),
+                 Nat.le_trans (by simpa [Val.region] using hrb)
+                   (Nat.le_max_right _ _)⟩
+          | int n => simp [Val.ty] at htb
+          | bool b => simp [Val.ty] at htb
+          | vec r' xs => simp [Val.ty] at htb
+          | forge r' a b => simp [Val.ty] at htb
+          | unit => simp [Val.ty] at htb
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+  | recLit _ _ iha ihb =>
+      intro hwf
+      obtain ⟨va, hva, hta, _⟩ := iha hwf
+      obtain ⟨vb, hvb, htb, _⟩ := ihb hwf
+      cases va with
+      | int n =>
+          cases vb with
+          | bool b =>
+              exact ⟨.forge _ n b, by simp [eval, hva, hvb], rfl,
+                     Nat.le_refl _⟩
+          | int m => simp [Val.ty] at htb
+          | vec r xs => simp [Val.ty] at htb
+          | str r s => simp [Val.ty] at htb
+          | forge r a b' => simp [Val.ty] at htb
+          | unit => simp [Val.ty] at htb
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | str r s => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+  | fieldA _ iha =>
+      intro hwf
+      obtain ⟨va, hva, hta, _⟩ := iha hwf
+      cases va with
+      | forge r n b =>
+          exact ⟨.int n, by simp [eval, hva], rfl, Nat.zero_le _⟩
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | str r s => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+  | fieldB _ iha =>
+      intro hwf
+      obtain ⟨va, hva, hta, _⟩ := iha hwf
+      cases va with
+      | forge r n b =>
+          exact ⟨.bool b, by simp [eval, hva], rfl, Nat.zero_le _⟩
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | str r s => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
   | var hlook =>
       intro hwf
       obtain ⟨v, hv, hty, hr⟩ := hwf _ _ _ hlook
@@ -208,9 +325,13 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
           | bool b => simp [Val.ty] at htb
           | vec r xs => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
+          | str r s => simp [Val.ty] at htb
+          | forge r a b => simp [Val.ty] at htb
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
+      | str r s => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
   | len _ iha =>
       intro hwf
       obtain ⟨va, hva, hta, _⟩ := iha hwf
@@ -220,6 +341,20 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
                  Nat.zero_le _⟩
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | str r s => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+  | lenStr _ iha =>
+      intro hwf
+      obtain ⟨va, hva, hta, _⟩ := iha hwf
+      cases va with
+      | str r s =>
+          exact ⟨.int s.length, by simp [eval, hva], rfl,
+                 Nat.zero_le _⟩
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | push _ _ iha ihb =>
       intro hwf
@@ -235,9 +370,13 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
           | bool b => simp [Val.ty] at htb
           | vec r' ys => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
+          | str r s => simp [Val.ty] at htb
+          | forge r a b => simp [Val.ty] at htb
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
+      | str r s => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
   | ifE _ _ _ ihc iht ihe =>
       intro hwf
       obtain ⟨vc, hvc, htc, _⟩ := ihc hwf
@@ -255,6 +394,8 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
       | int n => simp [Val.ty] at htc
       | vec r xs => simp [Val.ty] at htc
       | unit => simp [Val.ty] at htc
+      | str r s => simp [Val.ty] at htc
+      | forge r a b => simp [Val.ty] at htc
   | letIn _ _ iha ihb =>
       intro hwf
       obtain ⟨va, hva, hta, hra⟩ := iha hwf
@@ -290,6 +431,24 @@ theorem capsule_no_escape {d : Nat} {ctx : Ctx} {env : Env}
 theorem capsule_fresh_rejected (d : Nat) (ctx : Ctx) (xs : List Int)
     (bound : Nat) :
     ¬ Typed d ctx (.capsule (.vecLit xs)) .vec bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+theorem capsule_fresh_str_rejected (d : Nat) (ctx : Ctx)
+    (s : String) (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.strLit s)) .str bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+theorem capsule_fresh_rec_rejected (d : Nat) (ctx : Ctx)
+    (a b : Expr) (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.recLit a b)) .forge bound := by
   intro ht
   cases ht with
   | capsule hbody hle =>

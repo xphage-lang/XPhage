@@ -95,6 +95,12 @@ of the release notes, not an afterthought.
   checks it in a `formal-lean` job. This is a mechanized
   proof of the fragment only — not of the whole language or
   compiler, and not a Rust-level proven-safety claim.
+- Mechanized fragment widened (Lean 4): `str` (literal,
+  concat with region bound the max of both sides, len) and a
+  two-field rec forge (construct, field reads) join the
+  fragment, region-tagged like `Vec<int>`, with capsule
+  no-escape and fresh-aggregate rejection proved for both.
+  Still a fragment proof only.
 
 ### Fixed
 

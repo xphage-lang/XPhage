@@ -27,9 +27,10 @@ What this is:
   with the invariants machine-checked on generated programs.
 - A **mechanized proof for a fragment** of the core
   (`tests/formal/lean/XPhageCore.lean`, Lean 4, no Mathlib, no
-  `sorry`): int/bool/unit, `Vec<int>` aggregates tagged with
-  their allocating capsule depth, let/sequence/if, push/len
-  and capsule blocks. The typing judgment carries a region
+  `sorry`): int/bool/unit, `Vec<int>`, `str` (concat/len) and
+  a two-field rec forge (construct/field reads) aggregates
+  tagged with their allocating capsule depth,
+  let/sequence/if, push/len and capsule blocks. The typing judgment carries a region
   bound (the mechanized form of the inferred region
   signatures), and the file proves soundness — progress,
   preservation, and result region within bound — plus
