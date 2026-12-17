@@ -14,7 +14,8 @@ after set is proved), and first-order pulse calls: `recCall` defines and calls a
 one-argument pulse (plain/`own`/`ref`/`mut_ref` argument
 mode) whose body captures the defining environment by
 snapshot and may call itself with `recur`; recursion is
-bounded by evaluation fuel, and first-class closures:
+bounded by evaluation fuel, Echo nursery scope (two int-result children joined in
+spawn order), and first-class closures:
 `lam` builds a closure value capturing its environment
 and call stack by snapshot, `app` applies a closure
 value (let-bound, returned, or passed as an argument —
@@ -111,6 +112,18 @@ inductive Expr where
       (x : String) (body : Expr)
   /-- Apply a closure value; consumes one step of fuel. -/
   | app (f a : Expr)
+  /-- Echo nursery: spawn two child closures
+      (`unit -> int`, snapshot capture — the Send side of
+      the boundary in this fragment), then join them in
+      spawn order; the result is the two child results as
+      a `Vec<int>` allocated at the scope depth.  No child
+      value escapes the scope: only the joined ints do.
+      Deterministic sequential semantics for the join
+      order (the compiler's `echo_scope_join` contract);
+      real threads, cooperative cancellation and panic
+      propagation are not modelled.  Joining consumes one
+      step of fuel, like `app`. -/
+  | echoScope (f g : Expr)
   deriving Repr
 
 abbrev Ctx := List (String × Ty × Nat)
@@ -350,6 +363,22 @@ def eval : Nat → Nat → Env → Stack → Expr → Option Val
           _ _ _ _), some v =>
           eval fuel depth ((param, v) :: capEnv) capStack body
       | _, _ => none
+  | 0, _, _, _, .echoScope _ _ => none
+  | fuel + 1, d, env, stack, .echoScope f g =>
+      match eval (fuel + 1) d env stack f,
+          eval (fuel + 1) d env stack g with
+      | some (.closure _ depth1 param1 body1 capEnv1
+            capStack1 _ _ _ _),
+          some (.closure _ depth2 param2 body2 capEnv2
+            capStack2 _ _ _ _) =>
+          match eval fuel depth1
+                ((param1, .unit) :: capEnv1) capStack1 body1,
+              eval fuel depth2
+                ((param2, .unit) :: capEnv2) capStack2 body2 with
+          | some (.int n), some (.int m) =>
+              some (.vec d [n, m])
+          | _, _ => none
+      | _, _ => none
 termination_by fuel _ _ _ e => (fuel, sizeOf e)
 decreasing_by
   all_goals
@@ -391,6 +420,7 @@ def whileFree : Expr → Bool
   | .recur _ _ => false
   | .lam _ _ _ _ _ _ => true
   | .app _ _ => false
+  | .echoScope _ _ => false
 
 /-- Evaluation ran out of fuel on the path actually taken:
     while fuel, or recursion fuel at a `recur`.  This is
@@ -598,6 +628,54 @@ inductive FuelOut : Nat → Nat → Env → Stack → Expr → Prop where
       FuelOut fuel depth ((param, v) :: capEnv) capStack
         body →
       FuelOut (fuel + 1) d env stack (.app f a)
+  | echoZero {d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr} :
+      FuelOut 0 d env stack (.echoScope f g)
+  | echoSpawnL {fuel d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr} :
+      FuelOut (fuel + 1) d env stack f →
+      FuelOut (fuel + 1) d env stack (.echoScope f g)
+  | echoSpawnR {fuel d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr} {v : Val} :
+      eval (fuel + 1) d env stack f = some v →
+      FuelOut (fuel + 1) d env stack g →
+      FuelOut (fuel + 1) d env stack (.echoScope f g)
+  | echoJoinL {fuel d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr}
+      {region1 depth1 : Nat} {param1 : String}
+      {body1 : Expr} {capEnv1 : Env} {capStack1 : Stack}
+      {ta1 : Ty} {ba1 : Nat} {tb1 : Ty} {bb1 : Nat}
+      {region2 depth2 : Nat} {param2 : String}
+      {body2 : Expr} {capEnv2 : Env} {capStack2 : Stack}
+      {ta2 : Ty} {ba2 : Nat} {tb2 : Ty} {bb2 : Nat} :
+      eval (fuel + 1) d env stack f =
+        some (.closure region1 depth1 param1 body1 capEnv1
+          capStack1 ta1 ba1 tb1 bb1) →
+      eval (fuel + 1) d env stack g =
+        some (.closure region2 depth2 param2 body2 capEnv2
+          capStack2 ta2 ba2 tb2 bb2) →
+      FuelOut fuel depth1 ((param1, .unit) :: capEnv1)
+        capStack1 body1 →
+      FuelOut (fuel + 1) d env stack (.echoScope f g)
+  | echoJoinR {fuel d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr} {n : Int}
+      {region1 depth1 : Nat} {param1 : String}
+      {body1 : Expr} {capEnv1 : Env} {capStack1 : Stack}
+      {ta1 : Ty} {ba1 : Nat} {tb1 : Ty} {bb1 : Nat}
+      {region2 depth2 : Nat} {param2 : String}
+      {body2 : Expr} {capEnv2 : Env} {capStack2 : Stack}
+      {ta2 : Ty} {ba2 : Nat} {tb2 : Ty} {bb2 : Nat} :
+      eval (fuel + 1) d env stack f =
+        some (.closure region1 depth1 param1 body1 capEnv1
+          capStack1 ta1 ba1 tb1 bb1) →
+      eval (fuel + 1) d env stack g =
+        some (.closure region2 depth2 param2 body2 capEnv2
+          capStack2 ta2 ba2 tb2 bb2) →
+      eval fuel depth1 ((param1, .unit) :: capEnv1)
+        capStack1 body1 = some (.int n) →
+      FuelOut fuel depth2 ((param2, .unit) :: capEnv2)
+        capStack2 body2 →
+      FuelOut (fuel + 1) d env stack (.echoScope f g)
 
 theorem fuelOut_eval_none {fuel d : Nat} {env : Env}
     {stack : Stack} {e : Expr}
@@ -858,6 +936,58 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                       | forge r a' b => simp at h
                       | map r entries => simp at h
                       | unit => simp at h
+      | echoScope f g ihf ihg =>
+          cases fuel with
+          | zero => simp [eval] at h
+          | succ fuel =>
+              simp only [eval] at h ⊢
+              cases hf : eval (fuel + 1) d env stack f with
+              | none => simp [hf] at h
+              | some vf =>
+                  cases hg : eval (fuel + 1) d env stack g with
+                  | none => simp [hf, hg] at h
+                  | some vg =>
+                      rw [ihf hf, ihg hg]
+                      rw [hf, hg] at h
+                      cases vf with
+                      | closure r1 depth1 param1 body1 capEnv1
+                          capStack1 ta1 ba1 tb1 bb1 =>
+                          cases vg with
+                          | closure r2 depth2 param2 body2
+                              capEnv2 capStack2 ta2 ba2 tb2
+                              bb2 =>
+                              cases h1 : eval fuel depth1
+                                  ((param1, .unit) :: capEnv1)
+                                  capStack1 body1 with
+                              | none => simp [h1] at h
+                              | some v1 =>
+                                  cases h2 : eval fuel depth2
+                                      ((param2, .unit) ::
+                                        capEnv2)
+                                      capStack2 body2 with
+                                  | none => simp [h1, h2] at h
+                                  | some v2 =>
+                                      have h1' := ihfuel fuel
+                                        (Nat.lt_succ_self fuel) h1
+                                      have h2' := ihfuel fuel
+                                        (Nat.lt_succ_self fuel) h2
+                                      simp only [h1, h2] at h
+                                      simp only [h1', h2']
+                                      exact h
+                          | int n => simp at h
+                          | bool b => simp at h
+                          | vec r xs => simp at h
+                          | str r s => simp at h
+                          | forge r a' b => simp at h
+                          | map r entries => simp at h
+                          | unit => simp at h
+                      | int n => simp at h
+                      | bool b => simp at h
+                      | vec r xs => simp at h
+                      | str r s => simp at h
+                      | forge r a' b => simp at h
+                      | map r entries => simp at h
+                      | unit => simp at h
 
 theorem fuelOut_contains_while {fuel d : Nat} {env : Env}
     {stack : Stack} {e : Expr}
@@ -993,6 +1123,18 @@ inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
       Typed d ctx f (.closure ta ba tb bb) bf →
       Typed d ctx a ta barg → barg ≤ ba →
       Typed d ctx (.app f a) tb bb
+  /-- Echo nursery: both children are `unit -> int`
+      closures (snapshot capture only — no borrowed
+      capture crosses into a child in this fragment, the
+      mechanized shadow of XP3016's ref-alias ban); the
+      joined results form a fresh `Vec<int>` at the scope
+      depth, so a scope inside a capsule cannot be the
+      capsule's result (XP3009 for the joined vector). -/
+  | echoScope {d : Nat} {ctx : Ctx} {f g : Expr}
+        {bf bg : Nat} :
+      Typed d ctx f (.closure .unit 0 .int 0) bf →
+      Typed d ctx g (.closure .unit 0 .int 0) bg →
+      Typed d ctx (.echoScope f g) .vec d
 
 /-- Step-indexed well-formedness, as one recursion on the
     index returning the three predicates together (they
@@ -2200,6 +2342,115 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | forge r a b => simp [Val.ty] at htf
               | map r entries => simp [Val.ty] at htf
               | unit => simp [Val.ty] at htf
+  | echoScope hf hg ihf ihg =>
+      cases fuel with
+      | zero => exact Or.inr FuelOut.echoZero
+      | succ fuel =>
+          cases ihf hwf hstack with
+          | inr h => exact Or.inr (FuelOut.echoSpawnL h)
+          | inl hf' =>
+              obtain ⟨vf, hvf, hwf'⟩ := hf'
+              have htf := valWF_ty hwf'
+              cases vf with
+              | closure region1 depth1 param1 body1 capEnv1
+                  capStack1 ta1 ba1 tb1 bb1 =>
+                  injection htf with g1 g2 g3 g4
+                  subst g1; subst g2; subst g3; subst g4
+                  obtain ⟨capCtx1, hbody1, henv1, hcap1⟩ :=
+                    valWF_closure_elim hwf'
+                  cases ihg hwf hstack with
+                  | inr h =>
+                      exact Or.inr (FuelOut.echoSpawnR hvf h)
+                  | inl hg' =>
+                      obtain ⟨vg, hvg, hwg'⟩ := hg'
+                      have htg := valWF_ty hwg'
+                      cases vg with
+                      | closure region2 depth2 param2 body2
+                          capEnv2 capStack2 ta2 ba2 tb2 bb2 =>
+                          injection htg with g1 g2 g3 g4
+                          subst g1; subst g2; subst g3; subst g4
+                          obtain ⟨capCtx2, hbody2, henv2,
+                            hcap2⟩ :=
+                            valWF_closure_elim hwg'
+                          have hunit : ValWF Val.unit .unit 0 :=
+                            ValWF.nonclosure
+                              (by intro _ _ _ _ _ _ _ _ _ _ h
+                                  cases h)
+                              rfl (Nat.le_refl 0)
+                          cases ihfuel fuel
+                              (Nat.lt_succ_self fuel) hbody1
+                              (envWF_cons henv1 hunit)
+                              (stackWF_cons_var rfl hcap1) with
+                          | inr h =>
+                              exact Or.inr
+                                (FuelOut.echoJoinL hvf hvg h)
+                          | inl hb1 =>
+                              obtain ⟨v1, hv1, hw1⟩ := hb1
+                              have ht1 := valWF_ty hw1
+                              cases v1 with
+                              | int n =>
+                                  cases ihfuel fuel
+                                      (Nat.lt_succ_self fuel)
+                                      hbody2
+                                      (envWF_cons henv2 hunit)
+                                      (stackWF_cons_var rfl
+                                        hcap2) with
+                                  | inr h =>
+                                      exact Or.inr
+                                        (FuelOut.echoJoinR hvf
+                                          hvg hv1 h)
+                                  | inl hb2 =>
+                                      obtain ⟨v2, hv2, hw2⟩ :=
+                                        hb2
+                                      have ht2 := valWF_ty hw2
+                                      cases v2 with
+                                      | int m =>
+                                          exact Or.inl
+                                            ⟨.vec _ [n, m],
+                                              by simp [eval, hvf,
+                                                hvg, hv1, hv2],
+                                              ValWF.nonclosure
+                                                (by intro _ _ _ _ _ _ _ _ _ _ h; cases h)
+                                                rfl (Nat.le_refl _)⟩
+                                      | bool b =>
+                                          simp [Val.ty] at ht2
+                                      | vec r xs =>
+                                          simp [Val.ty] at ht2
+                                      | str r s =>
+                                          simp [Val.ty] at ht2
+                                      | forge r a b =>
+                                          simp [Val.ty] at ht2
+                                      | map r entries =>
+                                          simp [Val.ty] at ht2
+                                      | unit =>
+                                          simp [Val.ty] at ht2
+                                      | closure _ _ _ _ _ _ _ _
+                                          _ _ =>
+                                          simp [Val.ty] at ht2
+                              | bool b => simp [Val.ty] at ht1
+                              | vec r xs => simp [Val.ty] at ht1
+                              | str r s => simp [Val.ty] at ht1
+                              | forge r a b =>
+                                  simp [Val.ty] at ht1
+                              | map r entries =>
+                                  simp [Val.ty] at ht1
+                              | unit => simp [Val.ty] at ht1
+                              | closure _ _ _ _ _ _ _ _ _ _ =>
+                                  simp [Val.ty] at ht1
+                      | int n => simp [Val.ty] at htg
+                      | bool b => simp [Val.ty] at htg
+                      | vec r xs => simp [Val.ty] at htg
+                      | str r s => simp [Val.ty] at htg
+                      | forge r a b => simp [Val.ty] at htg
+                      | map r entries => simp [Val.ty] at htg
+                      | unit => simp [Val.ty] at htg
+              | int n => simp [Val.ty] at htf
+              | bool b => simp [Val.ty] at htf
+              | vec r xs => simp [Val.ty] at htf
+              | str r s => simp [Val.ty] at htf
+              | forge r a b => simp [Val.ty] at htf
+              | map r entries => simp [Val.ty] at htf
+              | unit => simp [Val.ty] at htf
 
 /-- Unconditional progress for the fuel-free fragment
     (everything except `whileFuel`, calls and
@@ -2451,6 +2702,38 @@ theorem app_zero_fuel {d : Nat} {env : Env}
     eval 0 d env stack (.app f a) = none ∧
       FuelOut 0 d env stack (.app f a) :=
   ⟨by simp [eval], FuelOut.appZero⟩
+
+/-- Echo nursery, concretely: children join in spawn
+    order — first child's result first — and the joined
+    vector lives at the scope depth. -/
+theorem echo_scope_join_order_example :
+    eval 1 0 [] []
+        (.echoScope
+          (.lam .unit 0 .int 0 "u" (.litInt 1))
+          (.lam .unit 0 .int 0 "u" (.litInt 2))) =
+      some (.vec 0 [1, 2]) := by
+  simp [eval]
+
+/-- A joined Echo result vector allocated inside a capsule
+    cannot be the capsule's result (XP3009): its bound is
+    the capsule depth `d + 1`, not `≤ d`.  Children do not
+    smuggle their joined results out of a capsule. -/
+theorem capsule_echo_rejected (d : Nat) (ctx : Ctx)
+    (f g : Expr) (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.echoScope f g)) .vec bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- Echo join with no fuel is fuel exhaustion, not getting
+    stuck. -/
+theorem echo_zero_fuel {d : Nat} {env : Env}
+    {stack : Stack} {f g : Expr} :
+    eval 0 d env stack (.echoScope f g) = none ∧
+      FuelOut 0 d env stack (.echoScope f g) :=
+  ⟨by simp [eval], FuelOut.echoZero⟩
 
 /- ── Loan liveness (XP3020), mechanized core ──────────────
    Events on one loan along a path: the loan is used, its

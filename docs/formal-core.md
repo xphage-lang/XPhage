@@ -59,7 +59,21 @@ What this is:
   step-indexed form (`ValWFAt`, Appel–McAllester
   step-indexing) proved at every index, since snapshot
   capture of finite values means the index never runs
-  out; evaluation fuel is the only bound. The typing judgment carries a region
+  out; evaluation fuel is the only bound. The fragment
+  also covers the Echo nursery core: `echoScope` spawns
+  two `unit -> int` child closures (snapshot capture
+  only — no borrowed capture crosses into a child, the
+  mechanized shadow of XP3016's ref-alias ban) and joins
+  them in spawn order, producing the two results as a
+  `Vec<int>` at the scope depth, so a scope inside a
+  capsule cannot be the capsule's result and no child
+  value escapes the scope. That is the deterministic
+  join-order contract of `echo_scope_join` (futures as
+  placeholders for delayed results, subject reduction
+  for first-class futures: Ábrahám et al., J. Logic
+  Algebraic Programming 78, 2009); real threads,
+  cooperative cancellation and panic propagation are
+  not modelled. The typing judgment carries a region
   bound (the mechanized form of the inferred region
   signatures), and the file proves soundness — progress,
   preservation, and result region within bound — plus
@@ -81,7 +95,9 @@ What this is not:
   document must not be read as claiming Rust-level proven
   safety for XPhage.
 - **Not the whole language.** Floats, enums, traits,
-  generics, Echo, FFI, handles, trust zones, and the rest of
+  generics, Echo beyond the two-child nursery core above
+  (typed `EchoAgg` results, cancellation, channels),
+  FFI, handles, trust zones, and the rest of
   XPhage are outside the core. Their safety rests on the
   compiler's checks and the golden/native test suites, not on
   this document.

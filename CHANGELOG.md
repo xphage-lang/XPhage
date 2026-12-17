@@ -25,6 +25,19 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Mechanized fragment: Echo nursery core in the Lean
+  formal core. `echoScope` spawns two `unit -> int`
+  child closures with snapshot capture only (no borrowed
+  capture crosses into a child) and joins them in spawn
+  order, producing the results as a `Vec<int>` at the
+  scope depth; a scope inside a capsule cannot be the
+  capsule's result, and soundness (progress-or-fuel-
+  exhausted, preservation, region bound) covers spawn
+  and join with no `sorry`. Deterministic join-order
+  semantics only — real threads, cooperative
+  cancellation and panic propagation are not modelled,
+  and it is still a fragment proof, not whole-language.
+
 - Loan solver per-point subset step: a straight-line
   reassignment of a `mut_ref` loan issues a fresh loan
   identity at that point, with subset edges from the new
