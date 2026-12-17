@@ -1216,6 +1216,10 @@ check_eq "XP3009 method storing self on capsule receiver" "$(err_code "$DIR/memo
 check_eq "--allocation-report shows inferred region signatures" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "forall r")" "5"
 check_eq "--allocation-report names capsule region and depth" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "region=capsule:first@1")" "2"
 check_eq "--allocation-report shows helper-loop auto-capsule placement" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "auto-capsule:")" "1"
+check_eq "mutually recursive region signatures converge in capsule" "$(run "$DIR/memory/region_mutual.xp")" "1
+1"
+check_eq "--allocation-report mutually recursive result is caller region, not unknown" "$("$XPHAGE" --allocation-report "$DIR/memory/region_mutual.xp" 2>/dev/null | grep -c "Vec<str>@caller")" "2"
+check_eq "--allocation-report per-site region variables" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "site=a")" "6"
 check_eq "loan liveness: dead loan does not block mutation (branch-sensitive)" "$(run "$DIR/memory/loan_liveness.xp")" "1
 2
 2"

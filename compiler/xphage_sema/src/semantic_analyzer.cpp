@@ -1393,7 +1393,9 @@ bool lys_summary_equal(const Summary& a, const Summary& b) {
            a.return_region_params == b.return_region_params &&
            a.return_region_self == b.return_region_self &&
            a.return_region_global == b.return_region_global &&
-           a.return_region_unknown == b.return_region_unknown;
+           a.return_region_unknown == b.return_region_unknown &&
+           a.param_types == b.param_types &&
+           a.return_type == b.return_type;
 }
 
 } // namespace
@@ -2525,21 +2527,63 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
         return sum;
     };
 
-    // Fixpoint: summaries only grow (sets/booleans/thread-share),
-    // so iteration converges; the cap is a safety net, after
-    // which the last (conservative, grown) summaries stand.
+    // Region deepening: mutually recursive pulses generalise
+    // by fixpoint over region signatures (Tofte & Talpin
+    // region inference, TOPLAS 1998: region variables with
+    // generalisation, termination despite polymorphic
+    // recursion; Talpin & Jouvelot, JFP 1992). Every
+    // declaration starts from a bottom summary (known body,
+    // no sources yet) so a not-yet-computed recursive callee
+    // contributes nothing instead of polluting the cycle
+    // with `unknown`, which summaries-only-grow iteration
+    // could never clear. Bare aliases track their claimant
+    // every iteration, not only at the end, so a caller
+    // through an alias sees the growing signature. The cap
+    // bounds iteration; summaries still changing at the cap
+    // are widened to unknown rather than trusted.
+    std::unordered_map<std::string, size_t> alias_claimant;
+    for (size_t i = 0; i < decls.size(); i++) {
+        auto& decl = decls[i];
+        if (!decl.alias_key.empty() && decl.alias_key != decl.key &&
+            !alias_claimant.count(decl.alias_key))
+            alias_claimant[decl.alias_key] = i;
+        PulseSummary bottom;
+        bottom.known = true;
+        bottom.return_type =
+            decl.node->extra2.empty() ? "void" : decl.node->extra2;
+        bottom.decl_file = decl.node->span.file;
+        for (auto& c : decl.node->children)
+            if (c && c->kind == NodeKind::FieldDecl &&
+                !c->value.empty() && c->value != "self")
+                bottom.param_types.push_back(
+                    c->extra.empty() ? "auto" : c->extra);
+        if (!pulse_summaries_.count(decl.key))
+            pulse_summaries_[decl.key] = bottom;
+        if (!decl.method_key.empty()) {
+            auto mit = method_sigs_.find(decl.method_key);
+            if (mit != method_sigs_.end() &&
+                !mit->second.summary.known)
+                mit->second.summary.known = true;
+        }
+    }
+    bool converged = false;
+    std::set<std::string> last_changed;
     for (int iter = 0; iter < 100; iter++) {
         bool changed = false;
-        for (auto& decl : decls) {
+        last_changed.clear();
+        for (size_t di = 0; di < decls.size(); di++) {
+            auto& decl = decls[di];
             PulseSummary next = compute_one(decl);
             auto it = pulse_summaries_.find(decl.key);
             if (it == pulse_summaries_.end() ||
                 !lys_summary_equal(it->second, next)) {
                 pulse_summaries_[decl.key] = next;
                 changed = true;
+                last_changed.insert(decl.key);
             }
-            if (!decl.alias_key.empty() && decl.alias_key != decl.key &&
-                !pulse_summaries_.count(decl.alias_key))
+            if (!decl.alias_key.empty() &&
+                decl.alias_key != decl.key &&
+                alias_claimant[decl.alias_key] == di)
                 pulse_summaries_[decl.alias_key] = next;
             if (!decl.method_key.empty()) {
                 auto mit = method_sigs_.find(decl.method_key);
@@ -2567,7 +2611,26 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                 }
             }
         }
-        if (!changed) break;
+        if (!changed) { converged = true; break; }
+    }
+    if (!converged) {
+        // Widening: a signature still growing at the bound is
+        // not trusted as precise; name it unknown.
+        for (auto& decl : decls) {
+            if (!last_changed.count(decl.key)) continue;
+            auto widen = [](PulseSummary& sum) {
+                sum.return_region_unknown = true;
+                sum.calls_unknown = true;
+                if (sum.returns_borrow) sum.return_unknown = true;
+            };
+            auto it = pulse_summaries_.find(decl.key);
+            if (it != pulse_summaries_.end()) widen(it->second);
+            if (!decl.method_key.empty()) {
+                auto mit = method_sigs_.find(decl.method_key);
+                if (mit != method_sigs_.end())
+                    widen(mit->second.summary);
+            }
+        }
     }
     // Bare aliases must reflect the converged summary of the
     // first declaration that claimed them.
@@ -5738,6 +5801,7 @@ void SemanticAnalyzer::note_alloc_binding(const Symbol& sym) {
     if (sym.declared_at.file.find("/library/") != std::string::npos)
         return;
     AllocEntry e;
+    e.site_var = "a" + std::to_string(alloc_entries_.size());
     e.pulse = current_fn_name_.empty() ? "<top-level>" : current_fn_name_;
     e.name = sym.name;
     e.type = fntype::strip_qualifiers(sym.type);
@@ -5898,7 +5962,8 @@ std::string SemanticAnalyzer::build_allocation_report() const {
         out += "  " + e.pulse + "  " + e.name + ": " + e.type +
                "  line " + std::to_string(e.line) + "  " + e.cls +
                "  -> " + kStrategy.at(e.cls) +
-               "  region=" + e.region + "\n";
+               "  region=" + e.region +
+               "  site=" + e.site_var + "\n";
     }
     out += "  summary:";
     for (auto& cls : {"no-escape", "capsule", "caller-escape",

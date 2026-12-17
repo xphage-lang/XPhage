@@ -1,0 +1,35 @@
+// Mutually recursive builder: build/build2 construct a
+// Vec<str> through each other; the loop churns it inside an
+// auto-capsule. Region summaries must converge across the
+// mutual recursion (caller region, not unknown).
+pulse fill(v: mut_ref Vec<str>, n: int) {
+    shadow i = 0
+    while i < n {
+        v.push("user-name-value")
+        i = i + 1
+    }
+}
+pulse build(n: int) -> Vec<str> {
+    if n <= 0 {
+        atom v = spawn Vec<str> {}
+        fill(v, 200)
+        return v
+    }
+    return build2(n - 1)
+}
+pulse build2(n: int) -> Vec<str> {
+    return build(n)
+}
+pulse score(v: ref Vec<str>) -> int {
+    return v.len() + v[0].len()
+}
+pulse main() {
+    shadow total = 0
+    shadow r = 0
+    while r < 2000 {
+        atom users = build(3)
+        total = total + score(users)
+        r = r + 1
+    }
+    beam total
+}

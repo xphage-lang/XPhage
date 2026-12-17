@@ -32,6 +32,21 @@ region summaries the loop got no auto-capsule (the
 - helper loop auto-capsule [lysogen]: 18 ms; --no-auto-capsule: 31 ms
 - helper loop auto-capsule [llvm]: 7 ms; --no-auto-capsule: 19 ms
 
+## Region deepening: mutually recursive builder (2026-12-17, unreleased)
+
+`benchmarks/recursive_builder.xp`: same 2000x200 Vec<str>
+churn, aggregate built through mutually recursive
+build/build2. Median of 7 runs, checksum 430000 on every
+variant. Before region deepening the mutually recursive
+signature converged to `Vec<str>@caller+unknown`; after
+(bottom-seeded fixpoint, alias tracking, widening at the
+bound) it is `Vec<str>@caller`. Runtime is unchanged
+within noise — this is signature precision, not codegen:
+helper loop transpiler 31.9 -> 32.1 ms, xil 18.0 -> 18.0,
+lysogen 17.1 -> 17.0, llvm 6.7 -> 6.5; recursive builder
+transpiler 31.7 -> 31.3 ms, xil 36.9 -> 36.8, lysogen
+31.3 -> 31.5, llvm 6.8 -> 6.8.
+
 ## HTTP keep-alive throughput (XPhage only)
 
 - xphage-transpiler: 297 ms for 2000 requests (6727 req/s), checksum 22000

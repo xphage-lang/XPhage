@@ -128,6 +128,18 @@ of the release notes, not an afterthought.
   XP3021 (suppressed where XP3005 already reports the same
   return). Placeholder-to-placeholder flow and escaping a
   plain copy stay legal; `--explain XP3021` documents it.
+- Region deepening: mutually recursive pulses generalise
+  their region signatures by bottom-seeded fixpoint (a
+  not-yet-computed recursive callee no longer pollutes the
+  cycle with `unknown`), bare aliases track the growing
+  signature every iteration, and a signature still growing
+  at the iteration bound is widened to unknown instead of
+  trusted. `--allocation-report` now names a
+  per-allocation-site region variable (`site=a0`, `a1`, …)
+  for every aggregate binding. Measured on the helper-loop
+  and mutually-recursive-builder benchmarks: runtime
+  unchanged within noise (signature precision, not
+  codegen); see benchmarks/RESULTS.md.
 
 ### Fixed
 

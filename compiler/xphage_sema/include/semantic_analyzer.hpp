@@ -330,6 +330,10 @@ private:
     struct AllocEntry {
         std::string pulse, name, type, cls;
         std::string region; // capsule name@depth, or caller/global
+        // Per-allocation-site region variable (a0, a1, …):
+        // every site is quantified over its own variable in
+        // the allocation report, Tofte–Talpin style.
+        std::string site_var;
         uint32_t line = 0;
     };
     std::vector<AllocEntry> alloc_entries_;

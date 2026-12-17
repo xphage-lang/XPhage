@@ -1,0 +1,22 @@
+// Mutually recursive region signatures: build/build2
+// generalise by fixpoint to a caller-region result (not
+// unknown), so the capsule call is region-safe.
+pulse build(n: int) -> Vec<str> {
+    if n <= 0 {
+        atom v = spawn Vec<str> {}
+        v.push("x")
+        return v
+    }
+    return build2(n - 1)
+}
+pulse build2(n: int) -> Vec<str> {
+    return build(n)
+}
+pulse main() {
+    capsule c {
+        atom a = build(2)
+        beam a.len()
+    }
+    atom b = build2(1)
+    beam b.len()
+}
