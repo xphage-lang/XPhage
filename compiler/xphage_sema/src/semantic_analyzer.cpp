@@ -10856,14 +10856,21 @@ void SemanticAnalyzer::note_elem_field_literals(
     sym.elem_field_lambda_literals.clear();
     if (!init) return;
     if (init->kind == NodeKind::SpawnExpr) {
-        // A fresh Vec spawn holds no elements yet (the
-        // surface form is `spawn Vec<T> {}`; elements
-        // arrive by push), so element summaries may be
-        // built up by intersection from here.
+        // A fresh Vec/Map spawn holds no elements yet
+        // (the surface forms are `spawn Vec<T> {}` and
+        // `spawn Map<K, V> {}`; elements arrive by
+        // push/set), so element summaries may be built
+        // up by intersection from here. The summary is
+        // element-insensitive (Andersen's points-to
+        // abstraction, DIKU 1994): one field-closure set
+        // for every element the container may hold,
+        // merged by intersection, so a Map value read
+        // back by any key summarises soundly.
         std::string base;
         split_type_args(
             fntype::strip_qualifiers(init->value), base);
-        if (bare_type_name(base) == "Vec" &&
+        if ((bare_type_name(base) == "Vec" ||
+             bare_type_name(base) == "Map") &&
             init->children.empty())
             sym.elem_field_tracked = true;
     } else if (init->kind == NodeKind::Identifier) {
@@ -10883,7 +10890,7 @@ void SemanticAnalyzer::merge_elem_field_literals(
     Symbol tmp;
     note_field_lambda_literals(tmp, elem);
     if (!sym.elem_field_seen) {
-        // First element into a provably fresh Vec: adopt
+        // First element into a provably fresh Vec/Map: adopt
         // its field summaries.
         sym.elem_field_lambda_literals =
             tmp.field_lambda_literals;
@@ -11254,7 +11261,7 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
             }
         }
     }
-    // Vec-element closure-field summaries: a push/store
+    // Vec/Map element closure-field summaries: a push/store
     // merges the element by intersection, element-
     // preserving builtins keep the map, and any other
     // call that may mutate a tracked Vec (unknown or
@@ -11295,6 +11302,10 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
                                m == "reverse" ||
                                m == "contains" ||
                                m == "is_empty" ||
+                               m == "has" ||
+                               m == "get_or" ||
+                               m == "keys" ||
+                               m == "values" ||
                                m == "first" || m == "last") {
                         // Element-preserving read or
                         // removal: remaining elements
@@ -12424,6 +12435,35 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
                 target->children[0]->value))
             merge_elem_field_literals(*root_sym,
                                       n->children[1]);
+    }
+    if (target &&
+        target->kind == NodeKind::MemberExpr) {
+        // `hs[0].score = ..` / `m["a"].score = ..` writes
+        // through an element place: that element may now
+        // hold a different closure than every other
+        // element agreed on, so the element summaries
+        // drop (installing the new field closure for one
+        // element only would summarise reads of the
+        // others by the wrong body).
+        ASTNodePtr node = target;
+        bool through_index = false;
+        while (node &&
+               (node->kind == NodeKind::MemberExpr ||
+                node->kind == NodeKind::IndexExpr) &&
+               !node->children.empty() &&
+               node->children[0]) {
+            if (node->kind == NodeKind::IndexExpr)
+                through_index = true;
+            node = node->children[0];
+        }
+        if (through_index && node &&
+            node->kind == NodeKind::Identifier)
+            if (auto* root_sym =
+                    symtab_.lookup(node->value)) {
+                root_sym->elem_field_tracked = false;
+                root_sym->elem_field_lambda_literals
+                    .clear();
+            }
     }
     if (!compound && target &&
         (target->kind == NodeKind::MemberExpr ||

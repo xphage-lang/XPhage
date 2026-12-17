@@ -25,6 +25,26 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for Map-value closure chains: the
+  element-insensitive closure-field summary (Andersen's
+  points-to abstraction) now seeds from a fresh
+  `spawn Map<K, V> {}` as well as a fresh Vec, so when
+  every value a Map may hold agrees on a closure field
+  (visible handlers `set` by key, merged by
+  intersection), `m.get(k).score` keeps that field's
+  region summary — called in place, extracted as a
+  value (`shadow a = m.get(k)`) or as the field itself,
+  or supplied to a parameter-field pulse — and a
+  non-storing value closure may read a capsule
+  aggregate. A storing value closure is XP3009, values
+  that disagree (even a branch `set`) drop the summary,
+  Map reads (`has`/`get_or`/`keys`/`values`) keep it,
+  and an unprovable mutation of the Map drops it.
+  Writing a closure through an element place
+  (`hs[0].score = ..`) now drops the element summary
+  instead of summarising later reads by the closure
+  every element used to agree on.
+
 - Mechanized Map remove in the Lean fragment:
   `Map<str, int>` gains the total core form of
   `m.remove(k)` (the updated map threaded as a value,

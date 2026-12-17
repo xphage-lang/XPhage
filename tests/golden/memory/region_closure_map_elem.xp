@@ -1,0 +1,32 @@
+// Region inference for Map-value closure chains: every
+// value a fresh Map may hold agrees on the field closure
+// (set by key, extracted value, extracted
+// field, supplied to a parameter-field pulse), so
+// `m.get("a").score(users)` summarises by that closure
+// and a non-storing one may read a capsule aggregate.
+// Map reads (has/get_or/keys/values) keep the summary.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse via(h: Handler) -> pulse(Vec<str>) -> int {
+    return h.score
+}
+pulse main() {
+    shadow h = spawn Handler { score: |v: Vec<str>| v.len() }
+    shadow m = spawn Map<str, Handler> {}
+    m.set("a", h)
+    m.set("b", h)
+    beam m.has("a")
+    beam m.keys().len()
+    beam m.values().len()
+    shadow a = m.get("a")
+    shadow f = m.get("b").score
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam m.get("a").score(users)
+        beam a.score(users)
+        beam f(users)
+        beam via(m.get("b"))(users)
+    }
+}

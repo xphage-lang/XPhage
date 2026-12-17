@@ -1,0 +1,19 @@
+// Writing a storing closure through an element place
+// (`hs[0].score = ..`) drops the element summary: that
+// element no longer holds the closure every element
+// agreed on, XP3009.
+flux saved: Vec<str> = spawn Vec<str> {}
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse main() {
+    shadow hs = spawn Vec<Handler> {}
+    hs.push(spawn Handler { score: |v: Vec<str>| v.len() })
+    hs[0].score = |v: Vec<str>| { saved = v
+        return v.len() }
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam hs.get(0).score(users)
+    }
+}
