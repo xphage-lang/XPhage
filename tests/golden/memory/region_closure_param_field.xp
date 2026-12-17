@@ -1,0 +1,34 @@
+// Region inference for a closure parameter-field return:
+// `extract` returns its parameter's closure field
+// (`return h.score`, through a let-bound copy), recording a
+// parameter-field summary polymorphic in the caller's
+// closure. A non-storing field closure supplied by the
+// caller may read a capsule aggregate in its own region —
+// bound from the call, forwarded through another pulse,
+// stored into another field, called directly, or supplied
+// as a spawn literal argument.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse extract(h: Handler) -> pulse(Vec<str>) -> int {
+    shadow f = h.score
+    return f
+}
+pulse wrap(h: Handler) -> pulse(Vec<str>) -> int {
+    return extract(h)
+}
+pulse main() {
+    shadow h = spawn Handler { score: |v: Vec<str>| v.len() }
+    shadow f = wrap(h)
+    shadow g = spawn Handler { score: extract(h) }
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+        beam g.score(users)
+        beam extract(h)(users)
+        beam wrap(spawn Handler {
+            score: |v: Vec<str>| v.len() + 1
+        })(users)
+    }
+}

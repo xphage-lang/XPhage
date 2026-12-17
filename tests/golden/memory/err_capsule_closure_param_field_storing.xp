@@ -1,0 +1,21 @@
+// The parameter-field summary resolves against the
+// caller's actual field closure: a storing one is a real
+// escape, XP3009.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse extract(h: Handler) -> pulse(Vec<str>) -> int {
+    return h.score
+}
+pulse main() {
+    shadow box = spawn Vec<Vec<str>> {}
+    shadow h = spawn Handler {
+        score: |v: Vec<str>| { box.push(v) return v.len() }
+    }
+    shadow f = extract(h)
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+    }
+}

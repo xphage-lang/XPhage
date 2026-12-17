@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for closure parameter-field returns: a
+  pulse whose every return path yields the same closure
+  field of the same parameter (`return h.score` with `h` a
+  parameter, through a let-bound copy or forwarded from
+  another pulse) records a parameter-field summary
+  polymorphic in the caller's closure, so a non-storing
+  field closure supplied by the caller may read a capsule
+  aggregate in its own region. A storing or unresolvable
+  field closure stays XP3009.
+
 - Mechanized Echo cancellation core: the Lean fragment now
   covers `echoCancelJoin` — two `int -> int` children both
   observe the cancelled token before a deterministic

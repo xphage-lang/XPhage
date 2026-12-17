@@ -554,7 +554,15 @@ a binding (`shadow f = h.score`) and initialising a field
 from a maker call or another closure field keep the same
 summary; a binding or field reassigned on any branch or in
 a loop loses it at the join, since it may hold a different
-closure there. A callee with no inferred summary — an
+closure there. When every return path yields the same
+closure field of the same parameter (`return h.score` with
+`h` a parameter, through a let-bound copy or forwarded
+from another pulse), the summary is parameter-field
+(`[returns closure field r0.score]` in
+`--allocation-report`), polymorphic in the caller's
+closure: the argument's visible field lambda — from a
+binding or a spawn literal — decides at the call site,
+and a storing or unresolvable field closure is XP3009. A callee with no inferred summary — an
 unknown method, foreign code — is an unknown region boundary:
 passing it an aggregate allocated inside a capsule is XP3009
 (it may store the value beyond the call), while scalar

@@ -1236,6 +1236,11 @@ check_eq "region inference: closure field return reads capsule aggregate" "$(run
 1
 1"
 check_eq "XP3009 capsule aggregate to storing closure field return" "$(err_code "$DIR/memory/err_capsule_closure_field_return_storing.xp")" "XP3009"
+check_eq "region inference: closure parameter-field return reads capsule aggregate" "$(run "$DIR/memory/region_closure_param_field.xp")" "1
+1
+1
+2"
+check_eq "XP3009 capsule aggregate to storing closure parameter-field return" "$(err_code "$DIR/memory/err_capsule_closure_param_field_storing.xp")" "XP3009"
 check_eq "XP3009 branch-reassigned closure loses region summary at join" "$(err_code "$DIR/memory/err_capsule_closure_branch_reassign.xp")" "XP3009"
 check_eq "XP3009 method storing self on capsule receiver" "$(err_code "$DIR/memory/err_capsule_storing_method.xp")" "XP3009"
 check_eq "--allocation-report shows inferred region signatures" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "forall r")" "5"

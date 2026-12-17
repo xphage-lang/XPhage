@@ -224,6 +224,19 @@ private:
         // callers stay conservative (XP3009 in a capsule).
         ASTNodePtr return_lambda;
         bool return_lambda_unknown = false;
+        // Parameter-field closure return summary: every
+        // return path yields the same closure field of the
+        // same parameter (`return h.score` where `h` is a
+        // parameter, possibly through a let-bound copy or
+        // forwarded from another pulse's parameter-field
+        // summary). The closure itself is the caller's, so
+        // the summary is polymorphic in it — region/effect
+        // polymorphism in summary form (Talpin & Jouvelot,
+        // JFP 1992): at the call site the argument's field
+        // lambda decides, and an argument whose field has
+        // no visible lambda stays conservative (XP3009).
+        int return_param_field_param = -1;
+        std::string return_param_field_name;
         // Aggregate return region sources (empty = scalar/none):
         bool return_region_caller = false; // fresh value, caller's region
         std::set<int> return_region_params; // forwarded parameter region
@@ -401,6 +414,10 @@ private:
     // Record closure-field lambda literals from a binding
     // initializer (`spawn Forge { f: |..| .. }`, or a copy
     // of a binding that has them) into the symbol.
+    // Visible lambda a call returns: the callee's closure
+    // return summary, resolving a parameter-field summary
+    // against the argument actually supplied.
+    ASTNodePtr returned_lambda_of(const ASTNodePtr& call);
     void note_field_lambda_literals(Symbol& sym,
                                     const ASTNodePtr& init);
     // ── Lysogen Phase 6: Echo + FFI safety ───────────────────

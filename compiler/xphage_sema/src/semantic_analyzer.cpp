@@ -1373,6 +1373,12 @@ struct LysBinding {
     // closures and records are both region values
     // (Tofte & Talpin, POPL 1994).
     std::map<std::string, ASTNodePtr> field_lambdas;
+    // Closure field of a parameter this binding holds
+    // (`shadow f = h.score`, `h` a parameter): parameter
+    // index + field name, -1 when none. Cleared with the
+    // lambda summary on reassignment.
+    int param_field_param = -1;
+    std::string param_field_name;
 };
 
 struct LysDecl {
@@ -1407,6 +1413,10 @@ bool lys_summary_equal(const Summary& a, const Summary& b) {
            a.return_lambda == b.return_lambda &&
            a.return_lambda_unknown ==
                b.return_lambda_unknown &&
+           a.return_param_field_param ==
+               b.return_param_field_param &&
+           a.return_param_field_name ==
+               b.return_param_field_name &&
            a.return_region_caller == b.return_region_caller &&
            a.return_region_params == b.return_region_params &&
            a.return_region_self == b.return_region_self &&
@@ -1619,9 +1629,109 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                 if (const PulseSummary* cs =
                         callee_summary(e->children[0]))
                     if (cs->known &&
-                        !cs->return_lambda_unknown)
-                        return cs->return_lambda;
+                        !cs->return_lambda_unknown) {
+                        if (cs->return_lambda)
+                            return cs->return_lambda;
+                        // Parameter-field summary resolved
+                        // against the supplied argument: a
+                        // binding whose field lambda is
+                        // visible, or a spawn literal.
+                        int pi = cs->return_param_field_param;
+                        if (pi >= 0 &&
+                            (size_t)pi + 1 < e->children.size()) {
+                            const ASTNodePtr& arg =
+                                e->children[pi + 1];
+                            if (arg &&
+                                arg->kind ==
+                                    NodeKind::Identifier) {
+                                if (const LysBinding* src =
+                                        lookup_binding(
+                                            env, arg->value)) {
+                                    auto fit =
+                                        src->field_lambdas.find(
+                                            cs->return_param_field_name);
+                                    if (fit !=
+                                        src->field_lambdas.end())
+                                        return fit->second;
+                                }
+                            } else if (arg &&
+                                       arg->kind ==
+                                           NodeKind::SpawnExpr) {
+                                for (auto& child :
+                                     arg->children) {
+                                    if (!child) continue;
+                                    auto fit = child->attrs.find(
+                                        "field");
+                                    if (fit !=
+                                            child->attrs.end() &&
+                                        fit->second ==
+                                            cs->return_param_field_name)
+                                        return visible_lambda(
+                                            child, env);
+                                }
+                            }
+                        }
+                    }
             return nullptr;
+        };
+        // Parameter-field source of a closure-valued
+        // expression: `h.score` with `h` a parameter, a
+        // let-bound copy of one, or a call forwarding
+        // another pulse's parameter-field summary from a
+        // parameter argument. {-1, ""} when none.
+        std::function<std::pair<int, std::string>(
+            const ASTNodePtr&, const Env&)>
+            param_field_source =
+                [&](const ASTNodePtr& e, const Env& env)
+            -> std::pair<int, std::string> {
+            if (!e) return {-1, ""};
+            if (e->kind == NodeKind::MemberExpr &&
+                !e->children.empty() && e->children[0] &&
+                e->children[0]->kind ==
+                    NodeKind::Identifier) {
+                const LysBinding* src = lookup_binding(
+                    env, e->children[0]->value);
+                if (src && src->kind == LysBinding::Param &&
+                    !src->field_lambdas.count(e->value))
+                    return {src->param_idx, e->value};
+                return {-1, ""};
+            }
+            if (e->kind == NodeKind::Identifier) {
+                const LysBinding* src =
+                    lookup_binding(env, e->value);
+                if (src && src->param_field_param >= 0)
+                    return {src->param_field_param,
+                            src->param_field_name};
+                return {-1, ""};
+            }
+            if (e->kind == NodeKind::CallExpr &&
+                !e->children.empty())
+                if (const PulseSummary* cs =
+                        callee_summary(e->children[0]))
+                    if (cs->known &&
+                        !cs->return_lambda_unknown &&
+                        cs->return_param_field_param >= 0 &&
+                        (size_t)cs->return_param_field_param +
+                                1 <
+                            e->children.size()) {
+                        const ASTNodePtr& arg = e->children
+                            [cs->return_param_field_param + 1];
+                        if (arg &&
+                            arg->kind ==
+                                NodeKind::Identifier) {
+                            const LysBinding* src =
+                                lookup_binding(env,
+                                               arg->value);
+                            if (src &&
+                                src->kind ==
+                                    LysBinding::Param &&
+                                !src->field_lambdas.count(
+                                    cs->return_param_field_name))
+                                return {src->param_idx,
+                                        cs->return_param_field_name};
+                        }
+                    }
+            return {-1, ""};
         };
         // Field lambdas of a spawn literal / copied
         // binding, for a new binding's field map.
@@ -1682,6 +1792,8 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                         if (it != env.end()) {
                             it->second.lambda = nullptr;
                             it->second.field_lambdas.clear();
+                            it->second.param_field_param = -1;
+                            it->second.param_field_name.clear();
                         }
                     }
                 }
@@ -2255,6 +2367,10 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                         b.lambda = visible_lambda(init, env);
                         b.field_lambdas =
                             field_lambdas_of(init, env);
+                        auto pf =
+                            param_field_source(init, env);
+                        b.param_field_param = pf.first;
+                        b.param_field_name = pf.second;
                     }
                     env[n->value] = b;
                     return;
@@ -2288,12 +2404,40 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                         // a forwarded maker call.
                         ASTNodePtr lam =
                             visible_lambda(rexpr, env);
-                        if (!lam || (sum.return_lambda &&
-                                     sum.return_lambda != lam)) {
+                        auto pf =
+                            param_field_source(rexpr, env);
+                        // Every path must agree: the same
+                        // visible lambda, or the same
+                        // parameter field. Mixing the two
+                        // shapes, or differing paths, is
+                        // unknown.
+                        bool ok = false;
+                        if (lam && pf.first < 0)
+                            ok = !sum.return_lambda ||
+                                 sum.return_lambda == lam;
+                        else if (!lam && pf.first >= 0)
+                            ok = sum.return_param_field_param <
+                                     0 ||
+                                 (sum.return_param_field_param ==
+                                      pf.first &&
+                                  sum.return_param_field_name ==
+                                      pf.second);
+                        if (!ok ||
+                            (lam &&
+                             sum.return_param_field_param >= 0) ||
+                            (pf.first >= 0 && sum.return_lambda)) {
                             sum.return_lambda = nullptr;
+                            sum.return_param_field_param = -1;
+                            sum.return_param_field_name.clear();
                             sum.return_lambda_unknown = true;
                         } else if (!sum.return_lambda_unknown) {
-                            sum.return_lambda = lam;
+                            if (lam) sum.return_lambda = lam;
+                            if (pf.first >= 0) {
+                                sum.return_param_field_param =
+                                    pf.first;
+                                sum.return_param_field_name =
+                                    pf.second;
+                            }
                         }
                     }
                     LysSources src = classify(n->children[0], env);
@@ -2879,7 +3023,8 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
         // unknown; callers keep the conservative summary.
         if (fntype::is_fn_type(
                 fntype::strip_qualifiers(ret_type)) &&
-            !sum.return_lambda)
+            !sum.return_lambda &&
+            sum.return_param_field_param < 0)
             sum.return_lambda_unknown = true;
         return sum;
     };
@@ -4730,14 +4875,9 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                                      NodeKind::CallExpr &&
                                  !stmt->children[0]
                                       ->children.empty()) {
-                            if (const PulseSummary* cs =
-                                    summary_for_call(
-                                        stmt->children[0]
-                                            ->children[0]))
-                                if (cs->known &&
-                                    !cs->return_lambda_unknown)
-                                    sym->lambda_literal =
-                                        cs->return_lambda;
+                            sym->lambda_literal =
+                                returned_lambda_of(
+                                    stmt->children[0]);
                         }
                         if (!stmt->children.empty() && stmt->children[0])
                             note_field_lambda_literals(
@@ -4838,14 +4978,9 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                             // returned lambda, summary included
                             // (cleared on reassignment like a
                             // direct literal).
-                            if (const PulseSummary* cs =
-                                    summary_for_call(
-                                        stmt->children[0]
-                                            ->children[0]))
-                                if (cs->known &&
-                                    !cs->return_lambda_unknown)
-                                    sym.lambda_literal =
-                                        cs->return_lambda;
+                            sym.lambda_literal =
+                                returned_lambda_of(
+                                    stmt->children[0]);
                         }
                         note_field_lambda_literals(
                             sym, stmt->children[0]);
@@ -6392,6 +6527,12 @@ std::string SemanticAnalyzer::build_allocation_report() const {
                                 std::to_string(pr.first) + "]";
                 if (sum.return_lambda)
                     line += "  [returns closure]";
+                if (sum.return_param_field_param >= 0)
+                    line += "  [returns closure field r" +
+                            std::to_string(
+                                sum.return_param_field_param) +
+                            "." + sum.return_param_field_name +
+                            "]";
                 if (sum.calls_unknown)
                     line += "  [calls unknown region boundary]";
             }
@@ -9396,6 +9537,66 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
 // — never guessed safe. A closure forwarded through a
 // parameter has no visible body and stays unknown.
 
+ASTNodePtr SemanticAnalyzer::returned_lambda_of(
+    const ASTNodePtr& call) {
+    if (!call || call->kind != NodeKind::CallExpr ||
+        call->children.empty())
+        return nullptr;
+    const PulseSummary* cs =
+        summary_for_call(call->children[0]);
+    if (!cs || !cs->known || cs->return_lambda_unknown)
+        return nullptr;
+    if (cs->return_lambda) return cs->return_lambda;
+    // Parameter-field summary: resolve against the argument
+    // actually supplied — a binding with a visible field
+    // lambda, or a spawn literal whose field is visible.
+    int pi = cs->return_param_field_param;
+    if (pi < 0 || (size_t)pi + 1 >= call->children.size())
+        return nullptr;
+    const ASTNodePtr& arg = call->children[pi + 1];
+    if (!arg) return nullptr;
+    if (arg->kind == NodeKind::Identifier) {
+        if (auto* sym = symtab_.lookup(arg->value)) {
+            auto fit = sym->field_lambda_literals.find(
+                cs->return_param_field_name);
+            if (fit != sym->field_lambda_literals.end())
+                return fit->second;
+        }
+        return nullptr;
+    }
+    if (arg->kind == NodeKind::SpawnExpr) {
+        for (auto& child : arg->children) {
+            if (!child) continue;
+            auto fit = child->attrs.find("field");
+            if (fit == child->attrs.end() ||
+                fit->second != cs->return_param_field_name)
+                continue;
+            if (child->kind == NodeKind::LambdaExpr)
+                return child;
+            if (child->kind == NodeKind::Identifier)
+                if (auto* sym = symtab_.lookup(child->value))
+                    return sym->lambda_literal;
+            if (child->kind == NodeKind::MemberExpr &&
+                !child->children.empty() && child->children[0] &&
+                child->children[0]->kind ==
+                    NodeKind::Identifier)
+                if (auto* sym = symtab_.lookup(
+                        child->children[0]->value)) {
+                    auto fit2 =
+                        sym->field_lambda_literals.find(
+                            child->value);
+                    if (fit2 !=
+                        sym->field_lambda_literals.end())
+                        return fit2->second;
+                }
+            if (child->kind == NodeKind::CallExpr)
+                return returned_lambda_of(child);
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
 void SemanticAnalyzer::note_field_lambda_literals(
     Symbol& sym, const ASTNodePtr& init) {
     if (!init) return;
@@ -9433,13 +9634,10 @@ void SemanticAnalyzer::note_field_lambda_literals(
                        !child->children.empty()) {
                 // Field initialised from a maker call keeps
                 // the closure return summary.
-                if (const PulseSummary* cs =
-                        summary_for_call(child->children[0]))
-                    if (cs->known &&
-                        !cs->return_lambda_unknown &&
-                        cs->return_lambda)
-                        sym.field_lambda_literals
-                            [fit->second] = cs->return_lambda;
+                if (ASTNodePtr lam =
+                        returned_lambda_of(child))
+                    sym.field_lambda_literals[fit->second] =
+                        lam;
             }
         }
     } else if (init->kind == NodeKind::Identifier) {
@@ -9841,10 +10039,7 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
         // Directly called returned closure:
         // `make_reader()(users)` summarises by the maker's
         // closure return summary.
-        if (const PulseSummary* cs =
-                summary_for_call(callee->children[0]))
-            if (cs->known && !cs->return_lambda_unknown)
-                lambda_node = cs->return_lambda;
+        lambda_node = returned_lambda_of(callee);
     }
     else if (callee->kind == NodeKind::Identifier) {
         if (auto* sym = symtab_.lookup(callee_name))
@@ -9982,12 +10177,7 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
                     } else if (cexpr &&
                                cexpr->kind == NodeKind::CallExpr &&
                                !cexpr->children.empty()) {
-                        if (const PulseSummary* cs =
-                                summary_for_call(
-                                    cexpr->children[0]))
-                            if (cs->known &&
-                                !cs->return_lambda_unknown)
-                                supplied = cs->return_lambda;
+                        supplied = returned_lambda_of(cexpr);
                     }
                     else if (cexpr &&
                              cexpr->kind == NodeKind::MemberExpr &&
