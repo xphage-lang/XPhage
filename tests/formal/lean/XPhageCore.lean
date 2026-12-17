@@ -7,8 +7,10 @@ docs/formal-core.md: int/bool/unit scalars, Vec<int>, str
 and a two-field rec forge, aggregates tagged with the
 capsule depth that allocated them, let/sequence/if,
 push/len/concat, field reads, probe on int (first-match
-arms plus wildcard), while with fuel, capsule blocks, and
-first-order pulse calls: `recCall` defines and calls a
+arms plus wildcard), while with fuel, capsule blocks, a
+`Map<str, int>` collection core (literal, set, get-or,
+has, len; set preserves the map's region and lookup
+after set is proved), and first-order pulse calls: `recCall` defines and calls a
 one-argument pulse (plain/`own`/`ref`/`mut_ref` argument
 mode) whose body captures the defining environment by
 snapshot and may call itself with `recur`; recursion is
@@ -40,7 +42,7 @@ with `lean XPhageCore.lean`.
 namespace XPhageCore
 
 inductive Ty where
-  | int | bool | vec | str | forge | unit
+  | int | bool | vec | str | forge | map | unit
   /-- Pulse signature in a context: argument type and region
       bound, result type and region bound.  No value has
       this type; it only names a callable frame. -/
@@ -62,6 +64,7 @@ inductive Val where
   | vec (region : Nat) (xs : List Int)
   | str (region : Nat) (s : String)
   | forge (region : Nat) (a : Int) (b : Bool)
+  | map (region : Nat) (entries : List (String × Int))
   | unit
   deriving Repr
 
@@ -71,6 +74,7 @@ def Val.ty : Val → Ty
   | .vec _ _ => .vec
   | .str _ _ => .str
   | .forge _ _ _ => .forge
+  | .map _ _ => .map
   | .unit => .unit
 
 /-- Capsule depth that allocated the value; scalars live in
@@ -79,7 +83,48 @@ def Val.region : Val → Nat
   | .vec r _ => r
   | .str r _ => r
   | .forge r _ _ => r
+  | .map r _ => r
   | _ => 0
+
+/-- Association-list map core: lookup is first-match. -/
+def mapLookup : List (String × Int) → String → Option Int
+  | [], _ => none
+  | (k, v) :: rest, key =>
+      if k = key then some v else mapLookup rest key
+
+/-- Set replaces an existing key in place, else appends;
+    the map keeps its region (like `push` on a Vec). -/
+def mapSetEntries : List (String × Int) → String → Int →
+    List (String × Int)
+  | [], key, v => [(key, v)]
+  | (k, old) :: rest, key, v =>
+      if k = key then (key, v) :: rest
+      else (k, old) :: mapSetEntries rest key v
+
+theorem mapLookup_set_same (entries : List (String × Int))
+    (key : String) (v : Int) :
+    mapLookup (mapSetEntries entries key v) key = some v := by
+  induction entries with
+  | nil => simp [mapSetEntries, mapLookup]
+  | cons hd tl ih =>
+      obtain ⟨k, old⟩ := hd
+      by_cases h : k = key
+      · subst h; simp [mapSetEntries, mapLookup]
+      · simp [mapSetEntries, mapLookup, h, ih]
+
+theorem mapLookup_set_other (entries : List (String × Int))
+    {key other : String} (h : other ≠ key) (v : Int) :
+    mapLookup (mapSetEntries entries key v) other =
+      mapLookup entries other := by
+  induction entries with
+  | nil => simp [mapSetEntries, mapLookup, Ne.symm h]
+  | cons hd tl ih =>
+      obtain ⟨k, old⟩ := hd
+      by_cases hk : k = key
+      · subst hk; simp [mapSetEntries, mapLookup, Ne.symm h]
+      · by_cases ho : k = other
+        · subst ho; simp [mapSetEntries, mapLookup, hk]
+        · simp [mapSetEntries, mapLookup, hk, ho, ih]
 
 inductive Expr where
   | litInt (n : Int)
@@ -91,6 +136,10 @@ inductive Expr where
   | recLit (a b : Expr)
   | fieldA (a : Expr)
   | fieldB (a : Expr)
+  | mapLit (entries : List (String × Int))
+  | mapSet (m k v : Expr)
+  | mapGetOr (m k dflt : Expr)
+  | mapHas (m k : Expr)
   | var (x : String)
   | add (a b : Expr)
   | len (a : Expr)
@@ -179,10 +228,29 @@ def eval : Nat → Nat → Env → Stack → Expr → Option Val
       match eval fuel d env stack a with
       | some (.vec _ xs) => some (.int xs.length)
       | some (.str _ s) => some (.int s.length)
+      | some (.map _ entries) => some (.int entries.length)
       | _ => none
   | fuel, d, env, stack, .push a b =>
       match eval fuel d env stack a, eval fuel d env stack b with
       | some (.vec r xs), some (.int n) => some (.vec r (xs ++ [n]))
+      | _, _ => none
+  | _, d, _, _, .mapLit entries => some (.map d entries)
+  | fuel, d, env, stack, .mapSet m k v =>
+      match eval fuel d env stack m, eval fuel d env stack k,
+          eval fuel d env stack v with
+      | some (.map r entries), some (.str _ key), some (.int n) =>
+          some (.map r (mapSetEntries entries key n))
+      | _, _, _ => none
+  | fuel, d, env, stack, .mapGetOr m k dflt =>
+      match eval fuel d env stack m, eval fuel d env stack k,
+          eval fuel d env stack dflt with
+      | some (.map _ entries), some (.str _ key), some (.int n) =>
+          some (.int (mapLookup entries key |>.getD n))
+      | _, _, _ => none
+  | fuel, d, env, stack, .mapHas m k =>
+      match eval fuel d env stack m, eval fuel d env stack k with
+      | some (.map _ entries), some (.str _ key) =>
+          some (.bool (mapLookup entries key).isSome)
       | _, _ => none
   | fuel, d, env, stack, .ifE c t e =>
       match eval fuel d env stack c with
@@ -254,6 +322,10 @@ def whileFree : Expr → Bool
   | .recLit a b => whileFree a && whileFree b
   | .fieldA a => whileFree a
   | .fieldB a => whileFree a
+  | .mapLit _ => true
+  | .mapSet m k v => whileFree m && whileFree k && whileFree v
+  | .mapGetOr m k d => whileFree m && whileFree k && whileFree d
+  | .mapHas m k => whileFree m && whileFree k
   | .var _ => true
   | .add a b => whileFree a && whileFree b
   | .len a => whileFree a
@@ -315,6 +387,42 @@ inductive FuelOut : Nat → Nat → Env → Stack → Expr → Prop where
       eval fuel d env stack a = some v →
       FuelOut fuel d env stack b →
       FuelOut fuel d env stack (.push a b)
+  | mapSetM {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k v : Expr} : FuelOut fuel d env stack m →
+      FuelOut fuel d env stack (.mapSet m k v)
+  | mapSetK {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k v : Expr} {mv : Val} :
+      eval fuel d env stack m = some mv →
+      FuelOut fuel d env stack k →
+      FuelOut fuel d env stack (.mapSet m k v)
+  | mapSetV {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k v : Expr} {mv kv : Val} :
+      eval fuel d env stack m = some mv →
+      eval fuel d env stack k = some kv →
+      FuelOut fuel d env stack v →
+      FuelOut fuel d env stack (.mapSet m k v)
+  | mapGetOrM {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k dflt : Expr} : FuelOut fuel d env stack m →
+      FuelOut fuel d env stack (.mapGetOr m k dflt)
+  | mapGetOrK {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k dflt : Expr} {mv : Val} :
+      eval fuel d env stack m = some mv →
+      FuelOut fuel d env stack k →
+      FuelOut fuel d env stack (.mapGetOr m k dflt)
+  | mapGetOrD {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k dflt : Expr} {mv kv : Val} :
+      eval fuel d env stack m = some mv →
+      eval fuel d env stack k = some kv →
+      FuelOut fuel d env stack dflt →
+      FuelOut fuel d env stack (.mapGetOr m k dflt)
+  | mapHasM {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k : Expr} : FuelOut fuel d env stack m →
+      FuelOut fuel d env stack (.mapHas m k)
+  | mapHasK {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k : Expr} {mv : Val} :
+      eval fuel d env stack m = some mv →
+      FuelOut fuel d env stack k →
+      FuelOut fuel d env stack (.mapHas m k)
   | ifC {fuel d : Nat} {env : Env} {stack : Stack}
       {c t e : Expr} : FuelOut fuel d env stack c →
       FuelOut fuel d env stack (.ifE c t e)
@@ -469,6 +577,26 @@ inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
   | push {d : Nat} {ctx : Ctx} {a b : Expr} {ba bb : Nat} :
       Typed d ctx a .vec ba → Typed d ctx b .int bb →
       Typed d ctx (.push a b) .vec ba
+  | mapLit (d : Nat) (ctx : Ctx)
+      (entries : List (String × Int)) :
+      Typed d ctx (.mapLit entries) .map d
+  | mapSet {d : Nat} {ctx : Ctx} {m k v : Expr}
+        {bm bk bv : Nat} :
+      Typed d ctx m .map bm → Typed d ctx k .str bk →
+      Typed d ctx v .int bv →
+      Typed d ctx (.mapSet m k v) .map bm
+  | mapGetOr {d : Nat} {ctx : Ctx} {m k dflt : Expr}
+        {bm bk bd : Nat} :
+      Typed d ctx m .map bm → Typed d ctx k .str bk →
+      Typed d ctx dflt .int bd →
+      Typed d ctx (.mapGetOr m k dflt) .int 0
+  | mapHas {d : Nat} {ctx : Ctx} {m k : Expr}
+        {bm bk : Nat} :
+      Typed d ctx m .map bm → Typed d ctx k .str bk →
+      Typed d ctx (.mapHas m k) .bool 0
+  | lenMap {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
+      Typed d ctx a .map ba →
+      Typed d ctx (.len a) .int 0
   | ifE {d : Nat} {ctx : Ctx} {c t e : Expr} {ty : Ty}
         {bc bt be : Nat} :
       Typed d ctx c .bool bc →
@@ -748,6 +876,46 @@ theorem binary_sound {fuel d : Nat} {env : Env}
           obtain ⟨vb, hvb, htb, hrb⟩ := hb
           exact mk va hva hta hra vb hvb htb hrb
 
+/-- Ternary construct, left-to-right like `eval`
+    (map set / get-or). -/
+theorem ternary_sound {fuel d : Nat} {env : Env}
+    {stack : Stack} {a b c e : Expr}
+    {ta tb tc ty : Ty} {ba bb bc bound : Nat}
+    (ha : SoundRes fuel d env stack a ta ba)
+    (hb : SoundRes fuel d env stack b tb bb)
+    (hc : SoundRes fuel d env stack c tc bc)
+    (mk : ∀ va, eval fuel d env stack a = some va →
+      va.ty = ta → va.region ≤ ba →
+      ∀ vb, eval fuel d env stack b = some vb →
+      vb.ty = tb → vb.region ≤ bb →
+      ∀ vc, eval fuel d env stack c = some vc →
+      vc.ty = tc → vc.region ≤ bc →
+      SoundRes fuel d env stack e ty bound)
+    (propL : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack e)
+    (propM : ∀ va, eval fuel d env stack a = some va →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack e)
+    (propR : ∀ va vb, eval fuel d env stack a = some va →
+      eval fuel d env stack b = some vb →
+      FuelOut fuel d env stack c →
+      FuelOut fuel d env stack e) :
+    SoundRes fuel d env stack e ty bound := by
+  cases ha with
+  | inr h => exact Or.inr (propL h)
+  | inl ha =>
+      obtain ⟨va, hva, hta, hra⟩ := ha
+      cases hb with
+      | inr h => exact Or.inr (propM va hva h)
+      | inl hb =>
+          obtain ⟨vb, hvb, htb, hrb⟩ := hb
+          cases hc with
+          | inr h => exact Or.inr (propR va vb hva hvb h)
+          | inl hc =>
+              obtain ⟨vc, hvc, htc, hrc⟩ := hc
+              exact mk va hva hta hra vb hvb htb hrb
+                vc hvc htc hrc
+
 /-- Soundness: progress-or-fuel-exhausted, preservation
     (result type), and region safety (result region within
     the inferred bound), by strong induction on recursion
@@ -801,11 +969,13 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | bool b => simp [Val.ty] at htb
           | vec r' xs => simp [Val.ty] at htb
           | forge r' a b => simp [Val.ty] at htb
+          | map r entries => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | recLit _ _ iha ihb =>
       refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
@@ -821,11 +991,13 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | vec r xs => simp [Val.ty] at htb
           | str r s => simp [Val.ty] at htb
           | forge r a b' => simp [Val.ty] at htb
+          | map r entries => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | fieldA _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.fieldA
@@ -838,6 +1010,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | fieldB _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.fieldB
@@ -850,6 +1023,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | var hlook hfun =>
       obtain ⟨v, hv, hty, hr⟩ := hwf _ _ _ hlook hfun
@@ -868,11 +1042,13 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | vec r xs => simp [Val.ty] at htb
           | str r s => simp [Val.ty] at htb
           | forge r a b => simp [Val.ty] at htb
+          | map r entries => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | len _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.len
@@ -885,6 +1061,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | bool b => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | lenStr _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.len
@@ -897,6 +1074,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
   | push _ _ iha ihb =>
       refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
@@ -913,9 +1091,118 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | vec r' ys => simp [Val.ty] at htb
           | str r' s => simp [Val.ty] at htb
           | forge r' a b => simp [Val.ty] at htb
+          | map r entries => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
+      | str r s => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+  | mapLit d ctx entries =>
+      exact Or.inl ⟨.map d entries, by simp [eval], rfl,
+        Nat.le_refl _⟩
+  | mapSet _ _ _ ihm ihk ihv =>
+      refine ternary_sound (ihm hwf hstack) (ihk hwf hstack)
+        (ihv hwf hstack) ?_ FuelOut.mapSetM
+        (fun _ h h2 => FuelOut.mapSetK h h2)
+        (fun _ _ h h2 h3 => FuelOut.mapSetV h h2 h3)
+      intro vm hvm htm hrm vk hvk htk _ vv hvv htv _
+      cases vm with
+      | map r entries =>
+          cases vk with
+          | str q key =>
+              cases vv with
+              | int n =>
+                  refine Or.inl
+                    ⟨.map r (mapSetEntries entries key n),
+                      by simp [eval, hvm, hvk, hvv], rfl, ?_⟩
+                  simpa [Val.region] using hrm
+              | bool b => simp [Val.ty] at htv
+              | vec r' xs => simp [Val.ty] at htv
+              | str r' s => simp [Val.ty] at htv
+              | forge r' a b => simp [Val.ty] at htv
+              | map r' es => simp [Val.ty] at htv
+              | unit => simp [Val.ty] at htv
+          | int n => simp [Val.ty] at htk
+          | bool b => simp [Val.ty] at htk
+          | vec r' xs => simp [Val.ty] at htk
+          | forge r' a b => simp [Val.ty] at htk
+          | map r' es => simp [Val.ty] at htk
+          | unit => simp [Val.ty] at htk
+      | int n => simp [Val.ty] at htm
+      | bool b => simp [Val.ty] at htm
+      | vec r xs => simp [Val.ty] at htm
+      | str r s => simp [Val.ty] at htm
+      | forge r a b => simp [Val.ty] at htm
+      | unit => simp [Val.ty] at htm
+  | mapGetOr _ _ _ ihm ihk ihd =>
+      refine ternary_sound (ihm hwf hstack) (ihk hwf hstack)
+        (ihd hwf hstack) ?_ FuelOut.mapGetOrM
+        (fun _ h h2 => FuelOut.mapGetOrK h h2)
+        (fun _ _ h h2 h3 => FuelOut.mapGetOrD h h2 h3)
+      intro vm hvm htm _ vk hvk htk _ vd hvd htd _
+      cases vm with
+      | map r entries =>
+          cases vk with
+          | str q key =>
+              cases vd with
+              | int n =>
+                  exact Or.inl
+                    ⟨.int (mapLookup entries key |>.getD n),
+                      by simp [eval, hvm, hvk, hvd], rfl,
+                      Nat.zero_le _⟩
+              | bool b => simp [Val.ty] at htd
+              | vec r' xs => simp [Val.ty] at htd
+              | str r' s => simp [Val.ty] at htd
+              | forge r' a b => simp [Val.ty] at htd
+              | map r' es => simp [Val.ty] at htd
+              | unit => simp [Val.ty] at htd
+          | int n => simp [Val.ty] at htk
+          | bool b => simp [Val.ty] at htk
+          | vec r' xs => simp [Val.ty] at htk
+          | forge r' a b => simp [Val.ty] at htk
+          | map r' es => simp [Val.ty] at htk
+          | unit => simp [Val.ty] at htk
+      | int n => simp [Val.ty] at htm
+      | bool b => simp [Val.ty] at htm
+      | vec r xs => simp [Val.ty] at htm
+      | str r s => simp [Val.ty] at htm
+      | forge r a b => simp [Val.ty] at htm
+      | unit => simp [Val.ty] at htm
+  | mapHas _ _ ihm ihk =>
+      refine binary_sound (ihm hwf hstack) (ihk hwf hstack) ?_
+        FuelOut.mapHasM (fun _ hva h => FuelOut.mapHasK hva h)
+      intro vm hvm htm _ vk hvk htk _
+      cases vm with
+      | map r entries =>
+          cases vk with
+          | str q key =>
+              exact Or.inl
+                ⟨.bool (mapLookup entries key).isSome,
+                  by simp [eval, hvm, hvk], rfl, Nat.zero_le _⟩
+          | int n => simp [Val.ty] at htk
+          | bool b => simp [Val.ty] at htk
+          | vec r' xs => simp [Val.ty] at htk
+          | forge r' a b => simp [Val.ty] at htk
+          | map r' es => simp [Val.ty] at htk
+          | unit => simp [Val.ty] at htk
+      | int n => simp [Val.ty] at htm
+      | bool b => simp [Val.ty] at htm
+      | vec r xs => simp [Val.ty] at htm
+      | str r s => simp [Val.ty] at htm
+      | forge r a b => simp [Val.ty] at htm
+      | unit => simp [Val.ty] at htm
+  | lenMap _ iha =>
+      refine unary_sound (iha hwf hstack) ?_ FuelOut.len
+      intro va hva hta _
+      cases va with
+      | map r entries =>
+          exact Or.inl ⟨.int entries.length,
+            by simp [eval, hva], rfl, Nat.zero_le _⟩
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
@@ -947,6 +1234,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | vec r xs => simp [Val.ty] at htc
           | str r s => simp [Val.ty] at htc
           | forge r a b => simp [Val.ty] at htc
+          | map r entries => simp [Val.ty] at htc
           | unit => simp [Val.ty] at htc
   | letIn _ _ iha ihb =>
       cases iha hwf hstack with
@@ -1018,6 +1306,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | vec r xs => simp [Val.ty] at hts
           | str r s => simp [Val.ty] at hts
           | forge r a b => simp [Val.ty] at hts
+          | map r entries => simp [Val.ty] at hts
           | unit => simp [Val.ty] at hts
   | whileFuel d ctx wf c b _ _ ihc ihb =>
       have aux : ∀ f : Nat,
@@ -1042,6 +1331,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                 | vec r xs => simp [Val.ty] at htc
                 | str r s => simp [Val.ty] at htc
                 | forge r a b => simp [Val.ty] at htc
+                | map r entries => simp [Val.ty] at htc
                 | unit => simp [Val.ty] at htc
         | succ f ihf =>
             cases ihc hwf hstack with
@@ -1075,6 +1365,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                 | vec r xs => simp [Val.ty] at htc
                 | str r s => simp [Val.ty] at htc
                 | forge r a b => simp [Val.ty] at htc
+                | map r entries => simp [Val.ty] at htc
                 | unit => simp [Val.ty] at htc
       exact aux wf
 
@@ -1230,6 +1521,29 @@ theorem capsule_fresh_rec_rejected (d : Nat) (ctx : Ctx)
     call site: the result bound is at most the call depth.
     This is the typing-rule half of the borrow-return
     origin rule; `own` has no such bound. -/
+theorem capsule_fresh_map_rejected (d : Nat) (ctx : Ctx)
+    (entries : List (String × Int)) (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.mapLit entries)) .map bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- Map set-then-get, concretely: the stored value is read
+    back, and a missing key yields the default. -/
+theorem map_set_get_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.mapGetOr
+          (.mapSet (.mapLit []) (.strLit "a") (.litInt 7))
+          (.strLit "a") (.litInt 0)) =
+      some (.int 7) ∧
+    eval fuel 0 [] []
+        (.mapGetOr (.mapLit [("a", 7)])
+          (.strLit "b") (.litInt 0)) =
+      some (.int 0) := by
+  constructor <;> simp [eval, mapSetEntries, mapLookup]
+
 theorem ref_call_bound {d : Nat} {ctx : Ctx} {mode : Mode}
     {f x : String} {body arg : Expr} {ty : Ty}
     {bound : Nat}

@@ -166,6 +166,15 @@ of the release notes, not an afterthought.
   binding escapes a capsule through a call. Closures are
   not first-class values in the fragment yet, and this is
   still a fragment proof, not whole-language.
+- Mechanized fragment widened to a collection core (Lean 4,
+  no `sorry`): `Map<str, int>` joins the fragment — literal,
+  set, get-or, has and len, region-tagged like `Vec<int>`.
+  Set preserves the map's region bound, lookup after set is
+  proved for the same key and for other keys, and a fresh
+  map inside a capsule is rejected as a capsule result
+  (XP3009). Closures are still not first-class values in
+  the fragment, and this is still a fragment proof, not
+  whole-language.
 - Loan solver per-point step (XP3020): program points
   inside one statement are ordered. A mutation is checked
   against the loans used after its own point — later

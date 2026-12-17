@@ -27,8 +27,11 @@ What this is:
   with the invariants machine-checked on generated programs.
 - A **mechanized proof for a fragment** of the core
   (`tests/formal/lean/XPhageCore.lean`, Lean 4, no Mathlib, no
-  `sorry`): int/bool/unit, `Vec<int>`, `str` (concat/len) and
-  a two-field rec forge (construct/field reads) aggregates
+  `sorry`): int/bool/unit, `Vec<int>`, `str` (concat/len), a
+  two-field rec forge (construct/field reads) and a
+  `Map<str, int>` collection core (literal, set, get-or, has,
+  len; set preserves the map's region, and lookup after set —
+  same key and other key — is proved) aggregates
   tagged with their allocating capsule depth,
   let/sequence/if, push/len, probe on int (first-match arms
   plus wildcard, join bound the max of the arms), while with
