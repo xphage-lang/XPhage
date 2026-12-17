@@ -1261,6 +1261,11 @@ check_eq "per-point subset: mut_ref loan reassignment splits origin" "$(run "$DI
 check_eq "XP3020 fresh loan judged against new origin after reassignment" "$(err_code "$DIR/memory/err_loan_reassign_new_origin.xp")" "XP3020"
 check_eq "XP3020 branch reassignment does not split loan at join" "$(err_code "$DIR/memory/err_loan_reassign_branch.xp")" "XP3020"
 check_eq "XP3020 branch-join union: new origin judged at join" "$(err_code "$DIR/memory/err_loan_branch_join_union.xp")" "XP3020"
+check_eq "all-branch reassign kills old origin at join" "$(run "$DIR/memory/loan_all_branch_reassign_ok.xp")" "1
+2
+1
+3"
+check_eq "XP3020 all-branch reassign: branch new origin judged at join" "$(err_code "$DIR/memory/err_loan_all_branch_new_origin.xp")" "XP3020"
 check_eq "branch-join union: unrelated mutation stays legal" "$(run "$DIR/memory/loan_branch_join_ok.xp")" "1
 2"
 check_eq "lambda snapshot capture does not invalidate outer loan" "$(run "$DIR/memory/loan_lambda_ok.xp")" "3

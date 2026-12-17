@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Loan solver all-branch reassign kill: when every branch
+  of an if/else (elif chains included) reassigns a
+  `mut_ref` loan, the pre-branch origin is killed at the
+  join and a fresh loan is issued there judged against
+  the branches' new origins only, so mutating the old
+  origin after the join is legal (previously XP3020).
+  Mutating any branch's new origin while the loan is
+  live stays XP3020, and a loan reassigned on only some
+  paths keeps the full branch-join union.
+
 - Region inference for returned closures: a pulse whose
   every return path yields the same visible lambda
   literal (directly, through a let-bound binding, or

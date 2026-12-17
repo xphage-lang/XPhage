@@ -430,8 +430,12 @@ instead the new origin flows into the loan's origin, so at
 the join the loan is judged against the union of the
 origins it may borrow on any path — mutating either the
 old or the new origin while it is live afterwards is
-XP3020 (the pre-branch origin stays in the union even when
-every branch reassigns). A lambda body is its own liveness region: a loan
+XP3020. When every branch of an if/else (elif chains
+included) reassigns the loan, the pre-branch origin is
+killed at the join instead: a fresh loan is issued there
+judged against the branches' new origins only, so mutating
+the old origin after the join is legal while mutating any
+branch's new origin stays XP3020. A lambda body is its own liveness region: a loan
 declared inside the body is invalidated by a mutation point
 inside the same body, while mutating a captured origin inside
 the body touches only the snapshot and does not invalidate an

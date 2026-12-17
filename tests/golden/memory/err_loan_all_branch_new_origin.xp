@@ -1,0 +1,16 @@
+// All-branch reassign kill does not overreach: mutating
+// one branch's new origin after the join, while the loan
+// is live, stays XP3020.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow d = spawn Vec<int> {}
+    d.push(9)
+    shadow c = true
+    shadow r: mut_ref Vec<int> = a
+    if c { r = b } else { r = d }
+    d.push(3)
+    beam r.len()
+}

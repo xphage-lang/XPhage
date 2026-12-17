@@ -1,0 +1,26 @@
+// All-branch reassign kill: every branch of the if/else
+// (and of the elif chain) reassigns the loan, so the
+// pre-branch origin is killed at the join. Mutating the
+// old origin after the join is legal; the loan is judged
+// against the branches' new origins only.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow d = spawn Vec<int> {}
+    d.push(9)
+    shadow c = true
+    shadow r: mut_ref Vec<int> = a
+    if c { r = b } else { r = d }
+    a.push(3)
+    beam r.len()
+    beam a.len()
+    shadow e = spawn Vec<int> {}
+    e.push(7)
+    shadow n = 2
+    if n == 1 { r = b } elif n == 2 { r = d } else { r = e }
+    a.push(4)
+    beam r.len()
+    beam a.len()
+}

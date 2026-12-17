@@ -7724,8 +7724,18 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
 // where the origin is live — rust-lang.github.io/polonius
 // loan rules R1-R3, in this AST-point form). Mutating any
 // origin in the union while the loan is live afterwards
-// is XP3020; the pre-branch origin stays in the union
-// even when every branch reassigns (conservative).
+// is XP3020. When every branch of an if/else reassigns
+// the loan (a must-analysis over statement-level plain
+// reassignments, nested if/else by intersection), the
+// pre-branch origin is killed at the join: a fresh loan
+// identity is issued there whose origin is the union of
+// the branches' final right-hand sides only, so mutating
+// the old origin after the join is legal while mutating
+// any branch's new origin stays XP3020 (Polonius loan
+// kill at a join where every incoming edge reassigns).
+// Inside a branch the union still judges conservatively,
+// and a loan reassigned on only some paths keeps the
+// full union.
 // Honest bound: subset edges are otherwise body-wide (not
 // per-point as in MIR Polonius) and points are AST
 // statements, not a CFG; anything unprovable (unknown
@@ -7818,6 +7828,10 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
             std::map<const ASTNode*, int> use_loan;   // identifier
             std::map<const ASTNode*, int> decl_loan;  // decl node
             std::map<const ASTNode*, int> assign_loan; // reassign
+            // Loans issued at an if/else join where every
+            // branch reassigns (old origin killed there).
+            std::map<const ASTNode*, std::vector<int>>
+                join_loans;
             std::map<const ASTNode*, int> lambda_depth_of;
             struct FlowSite {
                 int from_origin;   // fresh origin for the value
@@ -8011,6 +8025,175 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     case NodeKind::WhileStmt:
                     case NodeKind::ProbeStmt: {
                         if (!m->children.empty()) walk(m->children[0]);
+                        // All-branch reassign kill: collect,
+                        // per branch, the loans definitely
+                        // reassigned on every path through
+                        // that branch (statement-level plain
+                        // reassignments; a nested if/else
+                        // contributes the intersection of its
+                        // branches; loops/probe contribute
+                        // nothing, they may not run). Only at
+                        // control depth 0 — a nested branch
+                        // join still unions conservatively.
+                        struct DefReassign {
+                            std::string name;
+                            int loan = -1;
+                            int binding = 0;
+                            std::vector<ASTNodePtr> rhss;
+                        };
+                        std::function<std::map<std::string,
+                                               DefReassign>(
+                            const ASTNodePtr&)>
+                            definite =
+                            [&](const ASTNodePtr& blk)
+                            -> std::map<std::string,
+                                        DefReassign> {
+                            std::map<std::string, DefReassign>
+                                out;
+                            if (!blk) return out;
+                            if (blk->kind == NodeKind::ElseStmt) {
+                                for (auto& c : blk->children) {
+                                    auto sub = definite(c);
+                                    for (auto& kv : sub)
+                                        out[kv.first] = kv.second;
+                                }
+                                return out;
+                            }
+                            if (blk->kind == NodeKind::IfStmt ||
+                                blk->kind == NodeKind::ElifStmt) {
+                                bool has_else = false;
+                                std::map<std::string, DefReassign>
+                                    inter;
+                                bool first = true;
+                                for (size_t i = 1;
+                                     i < blk->children.size();
+                                     i++) {
+                                    auto& br = blk->children[i];
+                                    if (br && br->kind ==
+                                                  NodeKind::ElseStmt)
+                                        has_else = true;
+                                    // Elif is a flattened
+                                    // branch: its then-block is
+                                    // one path, the following
+                                    // elif/else children are
+                                    // the others.
+                                    auto sub =
+                                        (br && br->kind ==
+                                                   NodeKind::ElifStmt &&
+                                         br->children.size() >= 2)
+                                            ? definite(
+                                                  br->children[1])
+                                            : definite(br);
+                                    if (first) {
+                                        inter = sub;
+                                        first = false;
+                                    } else {
+                                        std::map<std::string,
+                                                 DefReassign>
+                                            keep;
+                                        for (auto& kv : inter)
+                                            if (sub.count(kv.first)) {
+                                                keep[kv.first] =
+                                                    kv.second;
+                                                auto& extra =
+                                                    sub.at(kv.first)
+                                                        .rhss;
+                                                keep[kv.first]
+                                                    .rhss.insert(
+                                                        keep[kv.first]
+                                                            .rhss.end(),
+                                                        extra.begin(),
+                                                        extra.end());
+                                            }
+                                        inter = keep;
+                                    }
+                                }
+                                return has_else ? inter
+                                                : std::map<
+                                                      std::string,
+                                                      DefReassign>{};
+                            }
+                            if (blk->kind != NodeKind::Block)
+                                return out;
+                            std::set<std::string> declared;
+                            for (auto& stmt : blk->children) {
+                                if (!stmt) continue;
+                                if ((stmt->kind ==
+                                         NodeKind::AtomDecl ||
+                                     stmt->kind ==
+                                         NodeKind::ShadowDecl ||
+                                     stmt->kind ==
+                                         NodeKind::ConstDecl ||
+                                     stmt->kind ==
+                                         NodeKind::FluxDecl) &&
+                                    !stmt->value.empty()) {
+                                    declared.insert(stmt->value);
+                                    out.erase(stmt->value);
+                                    continue;
+                                }
+                                if (stmt->kind ==
+                                        NodeKind::ExprStmt &&
+                                    !stmt->children.empty() &&
+                                    stmt->children[0]->kind ==
+                                        NodeKind::AssignExpr &&
+                                    stmt->children[0]
+                                            ->children.size() >= 2) {
+                                    auto& asg = stmt->children[0];
+                                    auto& t = asg->children[0];
+                                    if (t->kind ==
+                                            NodeKind::Identifier &&
+                                        !declared.count(t->value) &&
+                                        (asg->value == "=" ||
+                                         asg->value.empty())) {
+                                        if (const Binding* b =
+                                                lookup(t->value))
+                                            if (b->loan >= 0 &&
+                                                loans[b->loan].mut)
+                                                out[t->value] =
+                                                    DefReassign{
+                                                        t->value,
+                                                        b->loan,
+                                                        b->id,
+                                                        {asg->children[1]}};
+                                    }
+                                    continue;
+                                }
+                                if (stmt->kind ==
+                                        NodeKind::IfStmt ||
+                                    stmt->kind ==
+                                        NodeKind::ElifStmt) {
+                                    auto sub = definite(stmt);
+                                    for (auto& kv : sub)
+                                        if (!declared.count(kv.first))
+                                            out[kv.first] = kv.second;
+                                }
+                            }
+                            return out;
+                        };
+                        bool all_branch =
+                            m->kind == NodeKind::IfStmt &&
+                            control_depth == 0 &&
+                            m->children.size() >= 3;
+                        std::vector<std::map<std::string,
+                                             DefReassign>>
+                            branch_defs;
+                        if (all_branch) {
+                            bool has_else = false;
+                            for (size_t i = 1;
+                                 i < m->children.size(); i++) {
+                                auto& br = m->children[i];
+                                if (br && br->kind ==
+                                              NodeKind::ElseStmt)
+                                    has_else = true;
+                                branch_defs.push_back(
+                                    (br && br->kind ==
+                                               NodeKind::ElifStmt &&
+                                     br->children.size() >= 2)
+                                        ? definite(br->children[1])
+                                        : definite(br));
+                            }
+                            all_branch = has_else;
+                        }
                         control_depth++;
                         for (size_t i = 1; i < m->children.size(); i++) {
                             auto snap = snapshot();
@@ -8018,6 +8201,49 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             restore(snap);
                         }
                         control_depth--;
+                        if (all_branch && !branch_defs.empty()) {
+                            // Loans reassigned on every branch:
+                            // issue a fresh loan at the join
+                            // whose origin is the union of the
+                            // branches' final right-hand sides;
+                            // the pre-branch origin is killed.
+                            for (auto& kv : branch_defs[0]) {
+                                bool every = true;
+                                for (size_t i = 1;
+                                     i < branch_defs.size(); i++)
+                                    if (!branch_defs[i].count(
+                                            kv.first) ||
+                                        branch_defs[i]
+                                                .at(kv.first)
+                                                .loan != kv.second.loan)
+                                        every = false;
+                                if (!every) continue;
+                                Loan loan;
+                                loan.name = kv.first;
+                                loan.mut = true;
+                                loan.span = m->span;
+                                loan.lambda_depth = lambda_depth;
+                                loan.origin = new_origin();
+                                size_t edges_before = subset.size();
+                                for (auto& bd : branch_defs)
+                                    for (auto& rhs :
+                                         bd.at(kv.first).rhss)
+                                        expr_flows_into(
+                                            rhs, loan.origin,
+                                            false);
+                                if (subset.size() == edges_before)
+                                    continue;
+                                int id = (int)loans.size();
+                                loans.push_back(std::move(loan));
+                                join_loans[m.get()].push_back(id);
+                                auto sit = scope.find(kv.first);
+                                if (sit != scope.end() &&
+                                    !sit->second.empty() &&
+                                    sit->second.back().id ==
+                                        kv.second.binding)
+                                    sit->second.back().loan = id;
+                            }
+                        }
                         return;
                     }
                     case NodeKind::ForStmt: {
@@ -8602,6 +8828,11 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                         live_after, depth);
                         uses_of(m->children[i], live, depth, depth);
                     }
+                    // A join loan is issued at the join, after
+                    // the condition: not live in it.
+                    auto jl = join_loans.find(m.get());
+                    if (jl != join_loans.end())
+                        for (int id : jl->second) live.erase(id);
                     if (!m->children.empty())
                         check_mutations(m->children[0], live, depth);
                     return;
@@ -8646,6 +8877,16 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                                   live_after);
                             live.insert(branch.begin(), branch.end());
                         }
+                        // A join loan (every branch reassigns)
+                        // is issued at the join: not live
+                        // before the if or in its condition.
+                        // The old loan stays live before the
+                        // if exactly when a branch uses it
+                        // before reassigning.
+                        auto jl = join_loans.find(m.get());
+                        if (jl != join_loans.end())
+                            for (int id : jl->second)
+                                live.erase(id);
                         if (!m->children.empty()) {
                             check_mutations(m->children[0], live, 0);
                             uses_of(m->children[0], live, 0, 0);
