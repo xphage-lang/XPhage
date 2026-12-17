@@ -58,18 +58,20 @@ not modelled, and the atomic surface receive is split
 into `chanHeadOr` + `chanPop`, the value half and the
 threaded-channel half, like `worldNextHandle` splits
 `world_add`), an enum core (a tagged variant value with
-an int payload — the finite-sum / variant form of
+two payloads, an int and a bool — the finite-sum /
+variant form of
 Harper's Practical Foundations for Programming
 Languages ch. 11 and Pierce's Types and Programming
 Languages ch. 11, in this fragment's own form:
 construction allocates at the current capsule depth
 like a forge, `enumTag` reads the tag as a scalar, and
 `enumProbe` is the one-arm-plus-wildcard case analysis
-binding the payload on a tag match, the core of the
-surface `probe` over `Option`/`Result`-style enums;
-multi-payload variants, generic payload types and
-exhaustiveness checking over named variants are not
-modelled), and first-class closures:
+binding both payloads on a tag match, the core of the
+surface `probe` over multi-field variants (a
+one-payload variant is the same shape with a dummy
+second payload); payloads beyond an int and a bool,
+generic payload types and exhaustiveness checking over
+named variants are not modelled), and first-class closures:
 `lam` builds a closure value capturing its environment
 and call stack by snapshot, `app` applies a closure
 value (let-bound, returned, or passed as an argument —
@@ -219,17 +221,19 @@ inductive Expr where
   /-- Total core form of `task_close`: marks closed,
       keeps the queue for draining. -/
   | chanClose (c : Expr)
-  /-- Enum construction: variant `tag` carrying an int
-      payload, allocated at the current capsule depth
-      like a forge spawn. -/
-  | enumLit (tag : Nat) (payload : Expr)
+  /-- Enum construction: variant `tag` carrying two
+      payloads, an int and a bool (the multi-field
+      variant core), allocated at the current capsule
+      depth like a forge spawn. -/
+  | enumLit (tag : Nat) (payload flag : Expr)
   /-- The variant tag as a scalar (region 0). -/
   | enumTag (a : Expr)
   /-- One-arm enum probe: on a tag match the arm runs
-      with the payload bound to `x`; otherwise the
-      wildcard arm runs. The join bound is the max of
-      the arms, like `probe`. -/
-  | enumProbe (s : Expr) (tag : Nat) (x : String)
+      with the int payload bound to `x` and the bool
+      payload bound to `y`; otherwise the wildcard arm
+      runs. The join bound is the max of the arms, like
+      `probe`. -/
+  | enumProbe (s : Expr) (tag : Nat) (x y : String)
       (arm wild : Expr)
   | var (x : String)
   | add (a b : Expr)
@@ -325,8 +329,10 @@ mutual
         (head first) and closed flag. -/
     | chan (region cap : Nat) (queue : List Int)
         (closed : Bool)
-    /-- Enum variant: region, tag and int payload. -/
+    /-- Enum variant: region, tag, int payload and
+        bool payload. -/
     | enum (region tag : Nat) (payload : Int)
+        (flag : Bool)
     | unit
     | closure (region depth : Nat) (param : String)
         (body : Expr) (capEnv : List (String × Val))
@@ -360,7 +366,7 @@ def Val.ty : Val → Ty
   | .world _ _ _ _ => .world
   | .handle _ _ _ => .handle
   | .chan _ _ _ _ => .chan
-  | .enum _ _ _ => .enum
+  | .enum _ _ _ _ => .enum
   | .unit => .unit
   | .closure _ _ _ _ _ _ ta ba tb bb => .closure ta ba tb bb
 
@@ -374,7 +380,7 @@ def Val.region : Val → Nat
   | .set r _ => r
   | .world r _ _ _ => r
   | .chan r _ _ _ => r
-  | .enum r _ _ => r
+  | .enum r _ _ _ => r
   | .closure r _ _ _ _ _ _ _ _ _ => r
   | _ => 0
 
@@ -1052,19 +1058,22 @@ def eval : Nat → Nat → Env → Stack → Expr → Option Val
       | some (.chan r cap q _) =>
           some (.chan r cap q true)
       | _ => none
-  | fuel, d, env, stack, .enumLit tag payload =>
-      match eval fuel d env stack payload with
-      | some (.int n) => some (.enum d tag n)
-      | _ => none
+  | fuel, d, env, stack, .enumLit tag payload flag =>
+      match eval fuel d env stack payload,
+          eval fuel d env stack flag with
+      | some (.int n), some (.bool b) =>
+          some (.enum d tag n b)
+      | _, _ => none
   | fuel, d, env, stack, .enumTag a =>
       match eval fuel d env stack a with
-      | some (.enum _ tag _) => some (.int tag)
+      | some (.enum _ tag _ _) => some (.int tag)
       | _ => none
-  | fuel, d, env, stack, .enumProbe s tag x arm wild =>
+  | fuel, d, env, stack, .enumProbe s tag x y arm wild =>
       match eval fuel d env stack s with
-      | some (.enum _ t n) =>
+      | some (.enum _ t n b) =>
           if t = tag then
-            eval fuel d ((x, .int n) :: env) stack arm
+            eval fuel d ((y, .bool b) :: (x, .int n) :: env)
+              stack arm
           else eval fuel d env stack wild
       | _ => none
   | fuel, d, env, stack, .ifE c t e =>
@@ -1199,9 +1208,10 @@ def whileFree : Expr → Bool
   | .chanHeadOr c d => whileFree c && whileFree d
   | .chanPop c => whileFree c
   | .chanClose c => whileFree c
-  | .enumLit _ payload => whileFree payload
+  | .enumLit _ payload flag =>
+      whileFree payload && whileFree flag
   | .enumTag a => whileFree a
-  | .enumProbe s _ _ arm wild =>
+  | .enumProbe s _ _ _ arm wild =>
       whileFree s && whileFree arm && whileFree wild
   | .var _ => true
   | .add a b => whileFree a && whileFree b
@@ -1414,30 +1424,39 @@ inductive FuelOut : Nat → Nat → Env → Stack → Expr → Prop where
   | chanClose {fuel d : Nat} {env : Env} {stack : Stack}
       {c : Expr} : FuelOut fuel d env stack c →
       FuelOut fuel d env stack (.chanClose c)
-  | enumLit {fuel d : Nat} {env : Env} {stack : Stack}
-      {tag : Nat} {payload : Expr} :
+  | enumLitP {fuel d : Nat} {env : Env} {stack : Stack}
+      {tag : Nat} {payload flag : Expr} :
       FuelOut fuel d env stack payload →
-      FuelOut fuel d env stack (.enumLit tag payload)
+      FuelOut fuel d env stack (.enumLit tag payload flag)
+  | enumLitF {fuel d : Nat} {env : Env} {stack : Stack}
+      {tag : Nat} {payload flag : Expr} {pv : Val} :
+      eval fuel d env stack payload = some pv →
+      FuelOut fuel d env stack flag →
+      FuelOut fuel d env stack (.enumLit tag payload flag)
   | enumTag {fuel d : Nat} {env : Env} {stack : Stack}
       {a : Expr} : FuelOut fuel d env stack a →
       FuelOut fuel d env stack (.enumTag a)
   | enumProbeS {fuel d : Nat} {env : Env} {stack : Stack}
-      {s arm wild : Expr} {tag : Nat} {x : String} :
+      {s arm wild : Expr} {tag : Nat} {x y : String} :
       FuelOut fuel d env stack s →
-      FuelOut fuel d env stack (.enumProbe s tag x arm wild)
+      FuelOut fuel d env stack
+        (.enumProbe s tag x y arm wild)
   | enumProbeArm {fuel d : Nat} {env : Env} {stack : Stack}
-      {s arm wild : Expr} {tag r : Nat} {x : String}
-      {n : Int} :
-      eval fuel d env stack s = some (.enum r tag n) →
-      FuelOut fuel d ((x, .int n) :: env) stack arm →
-      FuelOut fuel d env stack (.enumProbe s tag x arm wild)
+      {s arm wild : Expr} {tag r : Nat} {x y : String}
+      {n : Int} {b : Bool} :
+      eval fuel d env stack s = some (.enum r tag n b) →
+      FuelOut fuel d
+        ((y, .bool b) :: (x, .int n) :: env) stack arm →
+      FuelOut fuel d env stack
+        (.enumProbe s tag x y arm wild)
   | enumProbeWild {fuel d : Nat} {env : Env} {stack : Stack}
-      {s arm wild : Expr} {tag r t : Nat} {x : String}
-      {n : Int} :
-      eval fuel d env stack s = some (.enum r t n) →
+      {s arm wild : Expr} {tag r t : Nat} {x y : String}
+      {n : Int} {b : Bool} :
+      eval fuel d env stack s = some (.enum r t n b) →
       t ≠ tag →
       FuelOut fuel d env stack wild →
-      FuelOut fuel d env stack (.enumProbe s tag x arm wild)
+      FuelOut fuel d env stack
+        (.enumProbe s tag x y arm wild)
   | ifC {fuel d : Nat} {env : Env} {stack : Stack}
       {c t e : Expr} : FuelOut fuel d env stack c →
       FuelOut fuel d env stack (.ifE c t e)
@@ -1896,24 +1915,29 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
           cases hc : eval fuel d env stack c with
           | none => simp [hc] at h
           | some vc => rw [ihc hc]; rw [hc] at h; exact h
-      | enumLit tag payload ihp =>
+      | enumLit tag payload flag ihp ihf =>
           simp only [eval] at h ⊢
           cases hp : eval fuel d env stack payload with
           | none => simp [hp] at h
-          | some vp => rw [ihp hp]; rw [hp] at h; exact h
+          | some vp =>
+              cases hf : eval fuel d env stack flag with
+              | none => simp [hp, hf] at h
+              | some vf =>
+                  rw [ihp hp, ihf hf]; rw [hp, hf] at h
+                  exact h
       | enumTag a iha =>
           simp only [eval] at h ⊢
           cases ha : eval fuel d env stack a with
           | none => simp [ha] at h
           | some va => rw [iha ha]; rw [ha] at h; exact h
-      | enumProbe s tag x arm wild ihs iharm ihwild =>
+      | enumProbe s tag x y arm wild ihs iharm ihwild =>
           simp only [eval] at h ⊢
           cases hs : eval fuel d env stack s with
           | none => simp [hs] at h
           | some vs =>
               rw [ihs hs]; rw [hs] at h
               cases vs with
-              | enum r t n =>
+              | enum r t n b =>
                   by_cases ht : t = tag
                   · simp only [ht, ite_true] at h ⊢
                     exact iharm h
@@ -1950,7 +1974,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
               | set r xs => simp at h
               | unit => simp at h
               | closure _ _ _ _ _ _ _ _ _ _ => simp at h
-              | enum _ _ _ => simp at h
+              | enum _ _ _ _ => simp at h
               | world _ _ _ _ => simp at h
               | handle _ _ _ => simp at h
               | chan _ _ _ _ => simp at h
@@ -1994,7 +2018,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
               | set r xs => simp at h
               | unit => simp at h
               | closure _ _ _ _ _ _ _ _ _ _ => simp at h
-              | enum _ _ _ => simp at h
+              | enum _ _ _ _ => simp at h
               | world _ _ _ _ => simp at h
               | handle _ _ _ => simp at h
               | chan _ _ _ _ => simp at h
@@ -2038,7 +2062,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                     | set r xs => simp at hv
                     | unit => simp at hv
                     | closure _ _ _ _ _ _ _ _ _ _ => simp at hv
-                    | enum _ _ _ => simp at hv
+                    | enum _ _ _ _ => simp at hv
                     | world _ _ _ _ => simp at hv
                     | handle _ _ _ => simp at hv
                     | chan _ _ _ _ => simp at hv
@@ -2092,7 +2116,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                       | world _ _ _ _ => simp at h
                       | handle _ _ _ => simp at h
                       | chan _ _ _ _ => simp at h
-                      | enum _ _ _ => simp at h
+                      | enum _ _ _ _ => simp at h
       | echoScope f g ihf ihg =>
           cases fuel with
           | zero => simp [eval] at h
@@ -2142,7 +2166,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                           | world _ _ _ _ => simp at h
                           | handle _ _ _ => simp at h
                           | chan _ _ _ _ => simp at h
-                          | enum _ _ _ => simp at h
+                          | enum _ _ _ _ => simp at h
                       | int n => simp at h
                       | bool b => simp at h
                       | vec r xs => simp at h
@@ -2154,7 +2178,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                       | world _ _ _ _ => simp at h
                       | handle _ _ _ => simp at h
                       | chan _ _ _ _ => simp at h
-                      | enum _ _ _ => simp at h
+                      | enum _ _ _ _ => simp at h
       | echoCancelJoin f g ihf ihg =>
           cases fuel with
           | zero => simp [eval] at h
@@ -2204,7 +2228,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                           | world _ _ _ _ => simp at h
                           | handle _ _ _ => simp at h
                           | chan _ _ _ _ => simp at h
-                          | enum _ _ _ => simp at h
+                          | enum _ _ _ _ => simp at h
                       | int n => simp at h
                       | bool b => simp at h
                       | vec r xs => simp at h
@@ -2216,7 +2240,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                       | world _ _ _ _ => simp at h
                       | handle _ _ _ => simp at h
                       | chan _ _ _ _ => simp at h
-                      | enum _ _ _ => simp at h
+                      | enum _ _ _ _ => simp at h
 
 theorem fuelOut_contains_while {fuel d : Nat} {env : Env}
     {stack : Stack} {e : Expr}
@@ -2368,22 +2392,24 @@ inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
       a forge spawn): a fresh enum inside a capsule
       cannot be the capsule's result. -/
   | enumLit {d : Nat} {ctx : Ctx} {tag : Nat}
-        {payload : Expr} {bp : Nat} :
+        {payload flag : Expr} {bp bf : Nat} :
       Typed d ctx payload .int bp →
-      Typed d ctx (.enumLit tag payload) .enum d
+      Typed d ctx flag .bool bf →
+      Typed d ctx (.enumLit tag payload flag) .enum d
   | enumTag {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
       Typed d ctx a .enum ba →
       Typed d ctx (.enumTag a) .int 0
-  /-- Case analysis: the arm binds the payload as a
-      scalar (region 0); the join bound is the max of
+  /-- Case analysis: the arm binds both payloads as
+      scalars (region 0); the join bound is the max of
       the arms, like `probe`. -/
   | enumProbe {d : Nat} {ctx : Ctx} {s arm wild : Expr}
-        {tag : Nat} {x : String} {ty : Ty}
+        {tag : Nat} {x y : String} {ty : Ty}
         {bs barm bwild : Nat} :
       Typed d ctx s .enum bs →
-      Typed d ((x, .int, 0) :: ctx) arm ty barm →
+      Typed d ((y, .bool, 0) :: (x, .int, 0) :: ctx)
+        arm ty barm →
       Typed d ctx wild ty bwild →
-      Typed d ctx (.enumProbe s tag x arm wild) ty
+      Typed d ctx (.enumProbe s tag x y arm wild) ty
         (max barm bwild)
   | ifE {d : Nat} {ctx : Ctx} {c t e : Expr} {ty : Ty}
         {bc bt be : Nat} :
@@ -3141,7 +3167,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r xs => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
-          | enum _ _ _ => simp [Val.ty] at htb
+          | enum _ _ _ _ => simp [Val.ty] at htb
           | world _ _ _ _ => simp [Val.ty] at htb
           | handle _ _ _ => simp [Val.ty] at htb
           | chan _ _ _ _ => simp [Val.ty] at htb
@@ -3153,7 +3179,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
-      | enum _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
       | world _ _ _ _ => simp [Val.ty] at hta
       | handle _ _ _ => simp [Val.ty] at hta
       | chan _ _ _ _ => simp [Val.ty] at hta
@@ -3177,7 +3203,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r xs => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
-          | enum _ _ _ => simp [Val.ty] at htb
+          | enum _ _ _ _ => simp [Val.ty] at htb
           | world _ _ _ _ => simp [Val.ty] at htb
           | handle _ _ _ => simp [Val.ty] at htb
           | chan _ _ _ _ => simp [Val.ty] at htb
@@ -3189,7 +3215,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
-      | enum _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
       | world _ _ _ _ => simp [Val.ty] at hta
       | handle _ _ _ => simp [Val.ty] at hta
       | chan _ _ _ _ => simp [Val.ty] at hta
@@ -3209,7 +3235,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
-      | enum _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
       | world _ _ _ _ => simp [Val.ty] at hta
       | handle _ _ _ => simp [Val.ty] at hta
       | chan _ _ _ _ => simp [Val.ty] at hta
@@ -3229,7 +3255,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
-      | enum _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
       | world _ _ _ _ => simp [Val.ty] at hta
       | handle _ _ _ => simp [Val.ty] at hta
       | chan _ _ _ _ => simp [Val.ty] at hta
@@ -3256,7 +3282,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r xs => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
-          | enum _ _ _ => simp [Val.ty] at htb
+          | enum _ _ _ _ => simp [Val.ty] at htb
           | world _ _ _ _ => simp [Val.ty] at htb
           | handle _ _ _ => simp [Val.ty] at htb
           | chan _ _ _ _ => simp [Val.ty] at htb
@@ -3268,7 +3294,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
-      | enum _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
       | world _ _ _ _ => simp [Val.ty] at hta
       | handle _ _ _ => simp [Val.ty] at hta
       | chan _ _ _ _ => simp [Val.ty] at hta
@@ -3288,7 +3314,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
-      | enum _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
       | world _ _ _ _ => simp [Val.ty] at hta
       | handle _ _ _ => simp [Val.ty] at hta
       | chan _ _ _ _ => simp [Val.ty] at hta
@@ -3308,7 +3334,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
-      | enum _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
       | world _ _ _ _ => simp [Val.ty] at hta
       | handle _ _ _ => simp [Val.ty] at hta
       | chan _ _ _ _ => simp [Val.ty] at hta
@@ -3334,7 +3360,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r xs => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
-          | enum _ _ _ => simp [Val.ty] at htb
+          | enum _ _ _ _ => simp [Val.ty] at htb
           | world _ _ _ _ => simp [Val.ty] at htb
           | handle _ _ _ => simp [Val.ty] at htb
           | chan _ _ _ _ => simp [Val.ty] at htb
@@ -3346,7 +3372,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
-      | enum _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
       | world _ _ _ _ => simp [Val.ty] at hta
       | handle _ _ _ => simp [Val.ty] at hta
       | chan _ _ _ _ => simp [Val.ty] at hta
@@ -3377,7 +3403,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | set r' ys => simp [Val.ty] at htx
               | unit => simp [Val.ty] at htx
               | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
-              | enum _ _ _ => simp [Val.ty] at htx
+              | enum _ _ _ _ => simp [Val.ty] at htx
               | world _ _ _ _ => simp [Val.ty] at htx
               | handle _ _ _ => simp [Val.ty] at htx
               | chan _ _ _ _ => simp [Val.ty] at htx
@@ -3389,7 +3415,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at hti
           | unit => simp [Val.ty] at hti
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hti
-          | enum _ _ _ => simp [Val.ty] at hti
+          | enum _ _ _ _ => simp [Val.ty] at hti
           | world _ _ _ _ => simp [Val.ty] at hti
           | handle _ _ _ => simp [Val.ty] at hti
           | chan _ _ _ _ => simp [Val.ty] at hti
@@ -3401,7 +3427,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at htv
       | unit => simp [Val.ty] at htv
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
-      | enum _ _ _ => simp [Val.ty] at htv
+      | enum _ _ _ _ => simp [Val.ty] at htv
       | world _ _ _ _ => simp [Val.ty] at htv
       | handle _ _ _ => simp [Val.ty] at htv
       | chan _ _ _ _ => simp [Val.ty] at htv
@@ -3432,7 +3458,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | set r' ys => simp [Val.ty] at htx
               | unit => simp [Val.ty] at htx
               | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
-              | enum _ _ _ => simp [Val.ty] at htx
+              | enum _ _ _ _ => simp [Val.ty] at htx
               | world _ _ _ _ => simp [Val.ty] at htx
               | handle _ _ _ => simp [Val.ty] at htx
               | chan _ _ _ _ => simp [Val.ty] at htx
@@ -3444,7 +3470,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at hti
           | unit => simp [Val.ty] at hti
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hti
-          | enum _ _ _ => simp [Val.ty] at hti
+          | enum _ _ _ _ => simp [Val.ty] at hti
           | world _ _ _ _ => simp [Val.ty] at hti
           | handle _ _ _ => simp [Val.ty] at hti
           | chan _ _ _ _ => simp [Val.ty] at hti
@@ -3456,7 +3482,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at htv
       | unit => simp [Val.ty] at htv
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
-      | enum _ _ _ => simp [Val.ty] at htv
+      | enum _ _ _ _ => simp [Val.ty] at htv
       | world _ _ _ _ => simp [Val.ty] at htv
       | handle _ _ _ => simp [Val.ty] at htv
       | chan _ _ _ _ => simp [Val.ty] at htv
@@ -3491,7 +3517,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | set r' ys => simp [Val.ty] at htv
               | unit => simp [Val.ty] at htv
               | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
-              | enum _ _ _ => simp [Val.ty] at htv
+              | enum _ _ _ _ => simp [Val.ty] at htv
               | world _ _ _ _ => simp [Val.ty] at htv
               | handle _ _ _ => simp [Val.ty] at htv
               | chan _ _ _ _ => simp [Val.ty] at htv
@@ -3503,7 +3529,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at htk
           | unit => simp [Val.ty] at htk
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
-          | enum _ _ _ => simp [Val.ty] at htk
+          | enum _ _ _ _ => simp [Val.ty] at htk
           | world _ _ _ _ => simp [Val.ty] at htk
           | handle _ _ _ => simp [Val.ty] at htk
           | chan _ _ _ _ => simp [Val.ty] at htk
@@ -3515,7 +3541,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at htm
       | unit => simp [Val.ty] at htm
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
-      | enum _ _ _ => simp [Val.ty] at htm
+      | enum _ _ _ _ => simp [Val.ty] at htm
       | world _ _ _ _ => simp [Val.ty] at htm
       | handle _ _ _ => simp [Val.ty] at htm
       | chan _ _ _ _ => simp [Val.ty] at htm
@@ -3546,7 +3572,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | set r' ys => simp [Val.ty] at htd
               | unit => simp [Val.ty] at htd
               | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htd
-              | enum _ _ _ => simp [Val.ty] at htd
+              | enum _ _ _ _ => simp [Val.ty] at htd
               | world _ _ _ _ => simp [Val.ty] at htd
               | handle _ _ _ => simp [Val.ty] at htd
               | chan _ _ _ _ => simp [Val.ty] at htd
@@ -3558,7 +3584,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at htk
           | unit => simp [Val.ty] at htk
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
-          | enum _ _ _ => simp [Val.ty] at htk
+          | enum _ _ _ _ => simp [Val.ty] at htk
           | world _ _ _ _ => simp [Val.ty] at htk
           | handle _ _ _ => simp [Val.ty] at htk
           | chan _ _ _ _ => simp [Val.ty] at htk
@@ -3570,7 +3596,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at htm
       | unit => simp [Val.ty] at htm
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
-      | enum _ _ _ => simp [Val.ty] at htm
+      | enum _ _ _ _ => simp [Val.ty] at htm
       | world _ _ _ _ => simp [Val.ty] at htm
       | handle _ _ _ => simp [Val.ty] at htm
       | chan _ _ _ _ => simp [Val.ty] at htm
@@ -3595,7 +3621,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at htk
           | unit => simp [Val.ty] at htk
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
-          | enum _ _ _ => simp [Val.ty] at htk
+          | enum _ _ _ _ => simp [Val.ty] at htk
           | world _ _ _ _ => simp [Val.ty] at htk
           | handle _ _ _ => simp [Val.ty] at htk
           | chan _ _ _ _ => simp [Val.ty] at htk
@@ -3607,7 +3633,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at htm
       | unit => simp [Val.ty] at htm
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
-      | enum _ _ _ => simp [Val.ty] at htm
+      | enum _ _ _ _ => simp [Val.ty] at htm
       | world _ _ _ _ => simp [Val.ty] at htm
       | handle _ _ _ => simp [Val.ty] at htm
       | chan _ _ _ _ => simp [Val.ty] at htm
@@ -3627,7 +3653,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
-      | enum _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
       | world _ _ _ _ => simp [Val.ty] at hta
       | handle _ _ _ => simp [Val.ty] at hta
       | chan _ _ _ _ => simp [Val.ty] at hta
@@ -3657,7 +3683,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at htx
           | unit => simp [Val.ty] at htx
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
-          | enum _ _ _ => simp [Val.ty] at htx
+          | enum _ _ _ _ => simp [Val.ty] at htx
           | world _ _ _ _ => simp [Val.ty] at htx
           | handle _ _ _ => simp [Val.ty] at htx
           | chan _ _ _ _ => simp [Val.ty] at htx
@@ -3669,7 +3695,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | map r es => simp [Val.ty] at hts
       | unit => simp [Val.ty] at hts
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
-      | enum _ _ _ => simp [Val.ty] at hts
+      | enum _ _ _ _ => simp [Val.ty] at hts
       | world _ _ _ _ => simp [Val.ty] at hts
       | handle _ _ _ => simp [Val.ty] at hts
       | chan _ _ _ _ => simp [Val.ty] at hts
@@ -3694,7 +3720,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at htx
           | unit => simp [Val.ty] at htx
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
-          | enum _ _ _ => simp [Val.ty] at htx
+          | enum _ _ _ _ => simp [Val.ty] at htx
           | world _ _ _ _ => simp [Val.ty] at htx
           | handle _ _ _ => simp [Val.ty] at htx
           | chan _ _ _ _ => simp [Val.ty] at htx
@@ -3706,7 +3732,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | map r es => simp [Val.ty] at hts
       | unit => simp [Val.ty] at hts
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
-      | enum _ _ _ => simp [Val.ty] at hts
+      | enum _ _ _ _ => simp [Val.ty] at hts
       | world _ _ _ _ => simp [Val.ty] at hts
       | handle _ _ _ => simp [Val.ty] at hts
       | chan _ _ _ _ => simp [Val.ty] at hts
@@ -3734,7 +3760,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r' ys => simp [Val.ty] at htx
           | unit => simp [Val.ty] at htx
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
-          | enum _ _ _ => simp [Val.ty] at htx
+          | enum _ _ _ _ => simp [Val.ty] at htx
           | world _ _ _ _ => simp [Val.ty] at htx
           | handle _ _ _ => simp [Val.ty] at htx
           | chan _ _ _ _ => simp [Val.ty] at htx
@@ -3746,7 +3772,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | map r es => simp [Val.ty] at hts
       | unit => simp [Val.ty] at hts
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
-      | enum _ _ _ => simp [Val.ty] at hts
+      | enum _ _ _ _ => simp [Val.ty] at hts
       | world _ _ _ _ => simp [Val.ty] at hts
       | handle _ _ _ => simp [Val.ty] at hts
       | chan _ _ _ _ => simp [Val.ty] at hts
@@ -3767,7 +3793,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | map r es => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
-      | enum _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
       | world _ _ _ _ => simp [Val.ty] at hta
       | handle _ _ _ => simp [Val.ty] at hta
       | chan _ _ _ _ => simp [Val.ty] at hta
@@ -3803,7 +3829,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | chan _ _ _ _ => simp [Val.ty] at htx
           | unit => simp [Val.ty] at htx
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
-          | enum _ _ _ => simp [Val.ty] at htx
+          | enum _ _ _ _ => simp [Val.ty] at htx
       | int n => simp [Val.ty] at htw
       | bool b => simp [Val.ty] at htw
       | vec r xs => simp [Val.ty] at htw
@@ -3815,7 +3841,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | chan _ _ _ _ => simp [Val.ty] at htw
       | unit => simp [Val.ty] at htw
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htw
-      | enum _ _ _ => simp [Val.ty] at htw
+      | enum _ _ _ _ => simp [Val.ty] at htw
   | worldRemove _ _ ihw ihh =>
       refine binary_sound (ihw hwf hstack) (ihh hwf hstack) ?_
         FuelOut.worldRemoveW
@@ -3846,7 +3872,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | chan _ _ _ _ => simp [Val.ty] at hth
           | unit => simp [Val.ty] at hth
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hth
-          | enum _ _ _ => simp [Val.ty] at hth
+          | enum _ _ _ _ => simp [Val.ty] at hth
       | int n => simp [Val.ty] at htw
       | bool b => simp [Val.ty] at htw
       | vec r xs => simp [Val.ty] at htw
@@ -3858,7 +3884,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | chan _ _ _ _ => simp [Val.ty] at htw
       | unit => simp [Val.ty] at htw
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htw
-      | enum _ _ _ => simp [Val.ty] at htw
+      | enum _ _ _ _ => simp [Val.ty] at htw
   | worldGetOr _ _ _ ihw ihh ihd =>
       refine ternary_sound (ihw hwf hstack) (ihh hwf hstack)
         (ihd hwf hstack) ?_ FuelOut.worldGetOrW
@@ -3891,7 +3917,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | unit => simp [Val.ty] at htd
               | closure _ _ _ _ _ _ _ _ _ _ =>
                   simp [Val.ty] at htd
-              | enum _ _ _ =>
+              | enum _ _ _ _ =>
                   simp [Val.ty] at htd
           | int n => simp [Val.ty] at hth
           | bool b => simp [Val.ty] at hth
@@ -3904,7 +3930,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | chan _ _ _ _ => simp [Val.ty] at hth
           | unit => simp [Val.ty] at hth
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hth
-          | enum _ _ _ => simp [Val.ty] at hth
+          | enum _ _ _ _ => simp [Val.ty] at hth
       | int n => simp [Val.ty] at htw
       | bool b => simp [Val.ty] at htw
       | vec r xs => simp [Val.ty] at htw
@@ -3916,7 +3942,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | chan _ _ _ _ => simp [Val.ty] at htw
       | unit => simp [Val.ty] at htw
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htw
-      | enum _ _ _ => simp [Val.ty] at htw
+      | enum _ _ _ _ => simp [Val.ty] at htw
   | worldNextHandle _ ihw =>
       refine unary_sound (ihw hwf hstack) ?_
         FuelOut.worldNextHandle
@@ -3941,7 +3967,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | chan _ _ _ _ => simp [Val.ty] at htw
       | unit => simp [Val.ty] at htw
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htw
-      | enum _ _ _ => simp [Val.ty] at htw
+      | enum _ _ _ _ => simp [Val.ty] at htw
   | chanNew d ctx cap =>
       exact Or.inl ⟨.chan d cap [] false, by simp [eval],
         valWF_nonclosure (by simp) rfl (Nat.le_refl _)⟩
@@ -3973,7 +3999,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | chan r' c' q' cl' => simp [Val.ty] at htx
           | unit => simp [Val.ty] at htx
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
-          | enum _ _ _ => simp [Val.ty] at htx
+          | enum _ _ _ _ => simp [Val.ty] at htx
       | int n => simp [Val.ty] at htc
       | bool b => simp [Val.ty] at htc
       | vec r xs => simp [Val.ty] at htc
@@ -3985,7 +4011,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | handle t i g => simp [Val.ty] at htc
       | unit => simp [Val.ty] at htc
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
-      | enum _ _ _ => simp [Val.ty] at htc
+      | enum _ _ _ _ => simp [Val.ty] at htc
   | chanHeadOr _ _ ihc ihd =>
       refine binary_sound (ihc hwf hstack) (ihd hwf hstack) ?_
         FuelOut.chanHeadOrC
@@ -4011,7 +4037,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | chan r' c' q' cl' => simp [Val.ty] at htd
           | unit => simp [Val.ty] at htd
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htd
-          | enum _ _ _ => simp [Val.ty] at htd
+          | enum _ _ _ _ => simp [Val.ty] at htd
       | int n => simp [Val.ty] at htc
       | bool b => simp [Val.ty] at htc
       | vec r xs => simp [Val.ty] at htc
@@ -4023,7 +4049,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | handle t i g => simp [Val.ty] at htc
       | unit => simp [Val.ty] at htc
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
-      | enum _ _ _ => simp [Val.ty] at htc
+      | enum _ _ _ _ => simp [Val.ty] at htc
   | chanPop _ ihc =>
       refine unary_sound (ihc hwf hstack) ?_ FuelOut.chanPop
       intro vc hvc hwc
@@ -4046,7 +4072,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | handle t i g => simp [Val.ty] at htc
       | unit => simp [Val.ty] at htc
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
-      | enum _ _ _ => simp [Val.ty] at htc
+      | enum _ _ _ _ => simp [Val.ty] at htc
   | chanClose _ ihc =>
       refine unary_sound (ihc hwf hstack) ?_ FuelOut.chanClose
       intro vc hvc hwc
@@ -4069,7 +4095,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | handle t i g => simp [Val.ty] at htc
       | unit => simp [Val.ty] at htc
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
-      | enum _ _ _ => simp [Val.ty] at htc
+      | enum _ _ _ _ => simp [Val.ty] at htc
   | lenChan _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.len
       intro va hva hwa
@@ -4090,16 +4116,35 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | handle t i g => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
-      | enum _ _ _ => simp [Val.ty] at hta
-  | @enumLit _ _ tag _ _ _ ihp =>
-      refine unary_sound (ihp hwf hstack) ?_ FuelOut.enumLit
-      intro vp hvp hwp
+      | enum _ _ _ _ => simp [Val.ty] at hta
+  | @enumLit _ _ tag _ _ _ _ _ _ ihp ihf =>
+      refine binary_sound (ihp hwf hstack)
+        (ihf hwf hstack) ?_ FuelOut.enumLitP
+        (fun _ hva h => FuelOut.enumLitF hva h)
+      intro vp hvp hwp vf hvf hwf'
       have htp := valWF_ty hwp
+      have htf := valWF_ty hwf'
       cases vp with
       | int n =>
-          exact Or.inl ⟨.enum _ tag n,
-            by simp [eval, hvp],
-            valWF_nonclosure (by simp) rfl (Nat.le_refl _)⟩
+          cases vf with
+          | bool b =>
+              exact Or.inl ⟨.enum _ tag n b,
+                by simp [eval, hvp, hvf],
+                valWF_nonclosure (by simp) rfl
+                  (Nat.le_refl _)⟩
+          | int m => simp [Val.ty] at htf
+          | vec r xs => simp [Val.ty] at htf
+          | str r t => simp [Val.ty] at htf
+          | forge r a b => simp [Val.ty] at htf
+          | map r es => simp [Val.ty] at htf
+          | set r xs => simp [Val.ty] at htf
+          | world r t sl fr => simp [Val.ty] at htf
+          | handle t i g => simp [Val.ty] at htf
+          | chan r cap q closed => simp [Val.ty] at htf
+          | unit => simp [Val.ty] at htf
+          | closure _ _ _ _ _ _ _ _ _ _ =>
+              simp [Val.ty] at htf
+          | enum _ _ _ _ => simp [Val.ty] at htf
       | bool b => simp [Val.ty] at htp
       | vec r xs => simp [Val.ty] at htp
       | str r t => simp [Val.ty] at htp
@@ -4111,13 +4156,13 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | chan r cap q closed => simp [Val.ty] at htp
       | unit => simp [Val.ty] at htp
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htp
-      | enum _ _ _ => simp [Val.ty] at htp
+      | enum _ _ _ _ => simp [Val.ty] at htp
   | enumTag _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.enumTag
       intro va hva hwa
       have hta := valWF_ty hwa
       cases va with
-      | enum r tag n =>
+      | enum r tag n b =>
           exact Or.inl ⟨.int tag,
             by simp [eval, hva],
             valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
@@ -4133,22 +4178,26 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | chan r cap q closed => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
-  | @enumProbe _ _ _ _ _ tag _ _ _ _ _ _ _ _ ihs iharm ihwild =>
+  | @enumProbe _ _ _ _ _ tag _ _ _ _ _ _ _ _ _ ihs iharm ihwild =>
       cases ihs hwf hstack with
       | inr h => exact Or.inr (FuelOut.enumProbeS h)
       | inl hs =>
           obtain ⟨vs, hvs, hws⟩ := hs
           have hts := valWF_ty hws
           cases vs with
-          | enum r t n =>
+          | enum r t n b =>
               by_cases ht : t = tag
               · subst ht
                 cases iharm
-                    (envWF_cons hwf
-                      (valWF_nonclosure (v := .int n)
+                    (envWF_cons
+                      (envWF_cons hwf
+                        (valWF_nonclosure (v := .int n)
+                          (by simp) rfl (Nat.zero_le _)))
+                      (valWF_nonclosure (v := .bool b)
                         (by simp) rfl (Nat.zero_le _)))
                     (stackWF_cons_var (by simp [Ty.isFun])
-                      hstack) with
+                      (stackWF_cons_var (by simp [Ty.isFun])
+                        hstack)) with
                 | inr h =>
                     exact Or.inr
                       (FuelOut.enumProbeArm hvs h)
@@ -4211,7 +4260,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r xs => simp [Val.ty] at htc
           | unit => simp [Val.ty] at htc
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
-          | enum _ _ _ => simp [Val.ty] at htc
+          | enum _ _ _ _ => simp [Val.ty] at htc
           | world _ _ _ _ => simp [Val.ty] at htc
           | handle _ _ _ => simp [Val.ty] at htc
           | chan _ _ _ _ => simp [Val.ty] at htc
@@ -4291,7 +4340,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | set r xs => simp [Val.ty] at hts
           | unit => simp [Val.ty] at hts
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
-          | enum _ _ _ => simp [Val.ty] at hts
+          | enum _ _ _ _ => simp [Val.ty] at hts
           | world _ _ _ _ => simp [Val.ty] at hts
           | handle _ _ _ => simp [Val.ty] at hts
           | chan _ _ _ _ => simp [Val.ty] at hts
@@ -4323,7 +4372,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                 | set r xs => simp [Val.ty] at htc
                 | unit => simp [Val.ty] at htc
                 | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
-                | enum _ _ _ => simp [Val.ty] at htc
+                | enum _ _ _ _ => simp [Val.ty] at htc
                 | world _ _ _ _ => simp [Val.ty] at htc
                 | handle _ _ _ => simp [Val.ty] at htc
                 | chan _ _ _ _ => simp [Val.ty] at htc
@@ -4364,7 +4413,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                 | set r xs => simp [Val.ty] at htc
                 | unit => simp [Val.ty] at htc
                 | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
-                | enum _ _ _ => simp [Val.ty] at htc
+                | enum _ _ _ _ => simp [Val.ty] at htc
                 | world _ _ _ _ => simp [Val.ty] at htc
                 | handle _ _ _ => simp [Val.ty] at htc
                 | chan _ _ _ _ => simp [Val.ty] at htc
@@ -4469,7 +4518,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | world _ _ _ _ => simp [Val.ty] at htf
               | handle _ _ _ => simp [Val.ty] at htf
               | chan _ _ _ _ => simp [Val.ty] at htf
-              | enum _ _ _ => simp [Val.ty] at htf
+              | enum _ _ _ _ => simp [Val.ty] at htf
   | echoScope hf hg ihf ihg =>
       cases fuel with
       | zero => exact Or.inr FuelOut.echoZero
@@ -4563,7 +4612,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                                           simp [Val.ty] at ht2
                                           | chan _ _ _ _ =>
                                           simp [Val.ty] at ht2
-                                      | enum _ _ _ =>
+                                      | enum _ _ _ _ =>
                                           simp [Val.ty] at ht2
                               | bool b => simp [Val.ty] at ht1
                               | vec r xs => simp [Val.ty] at ht1
@@ -4577,7 +4626,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                               | unit => simp [Val.ty] at ht1
                               | closure _ _ _ _ _ _ _ _ _ _ =>
                                   simp [Val.ty] at ht1
-                              | enum _ _ _ =>
+                              | enum _ _ _ _ =>
                                   simp [Val.ty] at ht1
                               | world _ _ _ _ =>
                                   simp [Val.ty] at ht1
@@ -4596,7 +4645,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                       | world _ _ _ _ => simp [Val.ty] at htg
                       | handle _ _ _ => simp [Val.ty] at htg
                       | chan _ _ _ _ => simp [Val.ty] at htg
-                      | enum _ _ _ => simp [Val.ty] at htg
+                      | enum _ _ _ _ => simp [Val.ty] at htg
               | int n => simp [Val.ty] at htf
               | bool b => simp [Val.ty] at htf
               | vec r xs => simp [Val.ty] at htf
@@ -4608,7 +4657,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | world _ _ _ _ => simp [Val.ty] at htf
               | handle _ _ _ => simp [Val.ty] at htf
               | chan _ _ _ _ => simp [Val.ty] at htf
-              | enum _ _ _ => simp [Val.ty] at htf
+              | enum _ _ _ _ => simp [Val.ty] at htf
   | echoCancelJoin hf hg ihf ihg =>
       cases fuel with
       | zero => exact Or.inr FuelOut.echoCancelZero
@@ -4703,7 +4752,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                                           simp [Val.ty] at ht2
                                           | chan _ _ _ _ =>
                                           simp [Val.ty] at ht2
-                                      | enum _ _ _ =>
+                                      | enum _ _ _ _ =>
                                           simp [Val.ty] at ht2
                               | bool b => simp [Val.ty] at ht1
                               | vec r xs => simp [Val.ty] at ht1
@@ -4717,7 +4766,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                               | unit => simp [Val.ty] at ht1
                               | closure _ _ _ _ _ _ _ _ _ _ =>
                                   simp [Val.ty] at ht1
-                              | enum _ _ _ =>
+                              | enum _ _ _ _ =>
                                   simp [Val.ty] at ht1
                               | world _ _ _ _ =>
                                   simp [Val.ty] at ht1
@@ -4736,7 +4785,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                       | world _ _ _ _ => simp [Val.ty] at htg
                       | handle _ _ _ => simp [Val.ty] at htg
                       | chan _ _ _ _ => simp [Val.ty] at htg
-                      | enum _ _ _ => simp [Val.ty] at htg
+                      | enum _ _ _ _ => simp [Val.ty] at htg
               | int n => simp [Val.ty] at htf
               | bool b => simp [Val.ty] at htf
               | vec r xs => simp [Val.ty] at htf
@@ -4748,7 +4797,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | world _ _ _ _ => simp [Val.ty] at htf
               | handle _ _ _ => simp [Val.ty] at htf
               | chan _ _ _ _ => simp [Val.ty] at htf
-              | enum _ _ _ => simp [Val.ty] at htf
+              | enum _ _ _ _ => simp [Val.ty] at htf
 
 /-- Unconditional progress for the fuel-free fragment
     (everything except `whileFuel`, calls and
@@ -5040,8 +5089,8 @@ theorem chan_send_close_drain_example (fuel : Nat) :
     simp [eval, lookupVal, chanSendQ]
 
 theorem capsule_fresh_enum_rejected (d : Nat) (ctx : Ctx)
-    (tag : Nat) (payload : Expr) (bound : Nat) :
-    ¬ Typed d ctx (.capsule (.enumLit tag payload))
+    (tag : Nat) (payload flag : Expr) (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.enumLit tag payload flag))
         .enum bound := by
   intro ht
   cases ht with
@@ -5049,23 +5098,41 @@ theorem capsule_fresh_enum_rejected (d : Nat) (ctx : Ctx)
       cases hbody
       exact Nat.not_succ_le_self d hle
 
-/-- Enum probe, concretely: a tag match binds the
-    payload (the `Some(v)` shape), a different tag takes
-    the wildcard (the `None` shape), and the tag reads
+/-- Enum probe, concretely: a tag match binds both
+    payloads (the multi-field variant shape — the arm
+    adds 1 only when the bool payload is set), a
+    different tag takes the wildcard, and the tag reads
     back as a scalar. -/
 theorem enum_probe_example (fuel : Nat) :
     eval fuel 0 [] []
-        (.enumProbe (.enumLit 1 (.litInt 41)) 1 "v"
-          (.add (.var "v") (.litInt 1)) (.litInt 0)) =
+        (.enumProbe
+          (.enumLit 1 (.litInt 41) (.litBool true)) 1
+          "v" "ok"
+          (.ifE (.var "ok")
+            (.add (.var "v") (.litInt 1)) (.var "v"))
+          (.litInt 0)) =
       some (.int 42) ∧
     eval fuel 0 [] []
-        (.enumProbe (.enumLit 0 (.litInt 41)) 1 "v"
-          (.add (.var "v") (.litInt 1)) (.litInt 0)) =
+        (.enumProbe
+          (.enumLit 1 (.litInt 41) (.litBool false)) 1
+          "v" "ok"
+          (.ifE (.var "ok")
+            (.add (.var "v") (.litInt 1)) (.var "v"))
+          (.litInt 0)) =
+      some (.int 41) ∧
+    eval fuel 0 [] []
+        (.enumProbe
+          (.enumLit 0 (.litInt 41) (.litBool true)) 1
+          "v" "ok"
+          (.ifE (.var "ok")
+            (.add (.var "v") (.litInt 1)) (.var "v"))
+          (.litInt 0)) =
       some (.int 0) ∧
     eval fuel 0 [] []
-        (.enumTag (.enumLit 1 (.litInt 41))) =
+        (.enumTag
+          (.enumLit 1 (.litInt 41) (.litBool true))) =
       some (.int 1) := by
-  refine ⟨?_, ?_, ?_⟩ <;> simp [eval, lookupVal]
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> simp [eval, lookupVal]
 
 theorem ref_call_bound {d : Nat} {ctx : Ctx} {mode : Mode}
     {f x : String} {body arg : Expr} {ty : Ty}

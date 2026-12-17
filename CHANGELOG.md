@@ -25,6 +25,22 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Mechanized multi-payload enum core in the Lean
+  fragment: a variant now carries two payloads, an int
+  and a bool (the finite-sum / variant form of Harper's
+  PFPL ch. 11 and Pierce's TAPL ch. 11, in the
+  fragment's own form) — construction allocates at the
+  current capsule depth like a forge spawn, `enumTag`
+  reads the tag as a scalar, and `enumProbe` binds both
+  payloads on a tag match with the join bound the max
+  of the arms. Soundness (progress-or-fuel-exhausted,
+  preservation, region safety) and capsule no-escape
+  are machine-checked with no `sorry`; payloads beyond
+  an int and a bool, generic payload types and
+  exhaustiveness checking over named variants are not
+  modelled, and the fragment is still not a
+  whole-language proof.
+
 - Loan solver capsule-block nested join: a `capsule`
   block is straight-line for loan purposes like
   `unsafe`, so a definite reassignment inside a capsule

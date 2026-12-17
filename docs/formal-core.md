@@ -135,20 +135,22 @@ What this is:
   handle and real threads are not modelled; the atomic
   surface receive is split into `chanHeadOr` + `chanPop`,
   like `worldNextHandle` splits `world_add`. The enum
-  core is a tagged variant value with an int payload —
-  the finite-sum / variant form (Harper, Practical
-  Foundations for Programming Languages, ch. 11; Pierce,
-  Types and Programming Languages, ch. 11): construction
-  allocates at the current capsule depth like a forge
-  spawn, so a fresh enum inside a capsule cannot be the
-  capsule's result; `enumTag` reads the tag as a scalar;
-  and `enumProbe` is the one-arm-plus-wildcard case
-  analysis binding the payload on a tag match (the core
-  of the surface `probe` over `Option`/`Result`-style
-  enums), with the join bound the max of the arms.
-  Multi-payload variants, generic payload types and
-  exhaustiveness checking over named variants are not
-  modelled. The typing judgment carries a region
+  core is a tagged variant value with two payloads, an
+  int and a bool — the finite-sum / variant form
+  (Harper, Practical Foundations for Programming
+  Languages, ch. 11; Pierce, Types and Programming
+  Languages, ch. 11): construction allocates at the
+  current capsule depth like a forge spawn, so a fresh
+  enum inside a capsule cannot be the capsule's result;
+  `enumTag` reads the tag as a scalar; and `enumProbe`
+  is the one-arm-plus-wildcard case analysis binding
+  both payloads on a tag match (the core of the surface
+  `probe` over multi-field variants; a one-payload
+  variant is the same shape with a dummy second
+  payload), with the join bound the max of the arms.
+  Payloads beyond an int and a bool, generic payload
+  types and exhaustiveness checking over named variants
+  are not modelled. The typing judgment carries a region
   bound (the mechanized form of the inferred region
   signatures), and the file proves soundness — progress,
   preservation, and result region within bound — plus
