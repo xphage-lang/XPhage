@@ -15,7 +15,13 @@ probe on int (first-match
 arms plus wildcard), while with fuel, capsule blocks, a
 `Map<str, int>` collection core (literal, set, get-or,
 has, len; set preserves the map's region and lookup
-after set is proved), and first-order pulse calls: `recCall` defines and calls a
+after set is proved), a `Set<int>` collection core
+(literal normalised to a duplicate-free list, add,
+has, remove, len; add/remove preserve the set's region,
+membership after add/remove and add idempotence are
+proved — the finite-set insert/erase membership laws,
+Nipkow & Paulson, TPHOLs 2005, in this fragment's own
+list form), and first-order pulse calls: `recCall` defines and calls a
 one-argument pulse (plain/`own`/`ref`/`mut_ref` argument
 mode) whose body captures the defining environment by
 snapshot and may call itself with `recur`; recursion is
@@ -57,7 +63,7 @@ with `lean XPhageCore.lean`.
 namespace XPhageCore
 
 inductive Ty where
-  | int | bool | vec | str | forge | map | unit
+  | int | bool | vec | str | forge | map | set | unit
   /-- Pulse signature in a context: argument type and region
       bound, result type and region bound.  No value has
       this type; it only names a callable frame. -/
@@ -92,6 +98,20 @@ inductive Expr where
   | mapSet (m k v : Expr)
   | mapGetOr (m k dflt : Expr)
   | mapHas (m k : Expr)
+  /-- `Set<int>` literal: the element list is normalised
+      (duplicates dropped, first occurrence kept) when
+      the value is built, like the surface spawn plus
+      adds. -/
+  | setLit (xs : List Int)
+  /-- Total core form of `s.add(x)`: the updated set as a
+      value (the surface form mutates and returns whether
+      `x` was new; membership after add is proved). -/
+  | setAdd (s x : Expr)
+  | setHas (s x : Expr)
+  /-- Total core form of `s.remove(x)`: the updated set
+      as a value; removing an absent element is the
+      identity on membership. -/
+  | setRemove (s x : Expr)
   | var (x : String)
   | add (a b : Expr)
   | len (a : Expr)
@@ -158,6 +178,7 @@ mutual
     | str (region : Nat) (s : String)
     | forge (region : Nat) (a : Int) (b : Bool)
     | map (region : Nat) (entries : List (String × Int))
+    | set (region : Nat) (xs : List Int)
     | unit
     | closure (region depth : Nat) (param : String)
         (body : Expr) (capEnv : List (String × Val))
@@ -187,6 +208,7 @@ def Val.ty : Val → Ty
   | .str _ _ => .str
   | .forge _ _ _ => .forge
   | .map _ _ => .map
+  | .set _ _ => .set
   | .unit => .unit
   | .closure _ _ _ _ _ _ ta ba tb bb => .closure ta ba tb bb
 
@@ -197,6 +219,7 @@ def Val.region : Val → Nat
   | .str r _ => r
   | .forge r _ _ => r
   | .map r _ => r
+  | .set r _ => r
   | .closure r _ _ _ _ _ _ _ _ _ => r
   | _ => 0
 
@@ -292,6 +315,148 @@ theorem vecLookup_oob (xs : List Int) {i : Int}
           List.getElem?_eq_none_iff.mpr h]
       · simp [vecLookup, hi]
 
+/-- Set membership test on the element list. -/
+def setMem : List Int → Int → Bool
+  | [], _ => false
+  | y :: rest, x => (y == x) || setMem rest x
+
+theorem setMem_iff {xs : List Int} {x : Int} :
+    setMem xs x = true ↔ x ∈ xs := by
+  induction xs with
+  | nil => simp [setMem]
+  | cons y rest ih =>
+      by_cases h : y = x
+      · subst h; simp [setMem]
+      · have hbeq : (y == x) = false := by
+          simp [h]
+        have h2 : x ≠ y := fun e => h e.symm
+        simp [setMem, hbeq, ih, h2]
+
+/-- Insert keeps the list duplicate-free in effect:
+    an element already present changes nothing (the
+    finite-set insert idempotence law), a new element
+    is appended. -/
+def setInsert (xs : List Int) (x : Int) : List Int :=
+  if setMem xs x then xs else xs ++ [x]
+
+theorem setInsert_mem {xs : List Int} {x y : Int} :
+    y ∈ setInsert xs x ↔ y = x ∨ y ∈ xs := by
+  unfold setInsert
+  by_cases h : setMem xs x = true
+  · simp only [h, ↓reduceIte]
+    constructor
+    · intro hy; exact Or.inr hy
+    · intro hy
+      cases hy with
+      | inl hy =>
+          subst hy; exact setMem_iff.mp h
+      | inr hy => exact hy
+  · have h' : setMem xs x = false := by
+      cases hb : setMem xs x with
+      | false => rfl
+      | true => exact absurd hb h
+    simp only [h', Bool.false_eq_true, ↓reduceIte]
+    simp [List.mem_append, or_comm]
+
+theorem setInsert_idempotent (xs : List Int) (x : Int) :
+    setInsert (setInsert xs x) x = setInsert xs x := by
+  by_cases h : x ∈ xs
+  · have hm : setMem xs x = true := setMem_iff.mpr h
+    simp [setInsert, hm]
+  · have hm : setMem xs x = false := by
+      cases hb : setMem xs x with
+      | false => rfl
+      | true => exact absurd (setMem_iff.mp hb) h
+    have hm2 : setMem (xs ++ [x]) x = true :=
+      setMem_iff.mpr (by simp)
+    simp [setInsert, hm, hm2]
+
+theorem setInsert_nodup {xs : List Int} {x : Int}
+    (h : xs.Nodup) : (setInsert xs x).Nodup := by
+  unfold setInsert
+  by_cases hm : setMem xs x = true
+  · simp only [hm, ↓reduceIte]; exact h
+  · have h' : setMem xs x = false := by
+      cases hb : setMem xs x with
+      | false => rfl
+      | true => exact absurd hb hm
+    simp only [h', Bool.false_eq_true, ↓reduceIte]
+    have hnot : x ∉ xs := by
+      intro hx
+      rw [setMem_iff.mpr hx] at h'
+      exact Bool.noConfusion h'
+    exact List.nodup_append.mpr
+      ⟨h, List.Pairwise.cons (by simp) List.Pairwise.nil, by
+        intro a ha b hb hab
+        simp at hb
+        subst hb
+        exact hnot (hab ▸ ha)⟩
+
+/-- Erase removes every occurrence (the representation
+    is duplicate-free for values the fragment builds,
+    but erase is total on any list). -/
+def setErase (xs : List Int) (x : Int) : List Int :=
+  xs.filter (fun y => !(y == x))
+
+theorem setErase_mem {xs : List Int} {x y : Int} :
+    y ∈ setErase xs x ↔ y ∈ xs ∧ y ≠ x := by
+  simp [setErase]
+
+theorem setErase_not_mem (xs : List Int) (x : Int) :
+    x ∉ setErase xs x := by
+  intro h
+  exact (setErase_mem.mp h).2 rfl
+
+theorem setErase_nodup {xs : List Int} {x : Int}
+    (h : xs.Nodup) : (setErase xs x).Nodup :=
+  h.filter _
+
+/-- Normalise a literal's element list: fold inserts,
+    keeping first occurrences. -/
+def setNorm (xs : List Int) : List Int :=
+  xs.foldl setInsert []
+
+theorem setNorm_mem {xs : List Int} {y : Int} :
+    y ∈ setNorm xs ↔ y ∈ xs := by
+  have aux : ∀ (ys acc : List Int),
+      y ∈ ys.foldl setInsert acc ↔ y ∈ acc ∨ y ∈ ys := by
+    intro ys
+    induction ys with
+    | nil => intro acc; simp
+    | cons z rest ih =>
+        intro acc
+        simp only [List.foldl_cons, ih, setInsert_mem,
+          List.mem_cons]
+        constructor
+        · intro h
+          cases h with
+          | inl h =>
+              cases h with
+              | inl h => exact Or.inr (Or.inl h)
+              | inr h => exact Or.inl h
+          | inr h => exact Or.inr (Or.inr h)
+        · intro h
+          cases h with
+          | inl h => exact Or.inl (Or.inr h)
+          | inr h =>
+              cases h with
+              | inl h => exact Or.inl (Or.inl h)
+              | inr h => exact Or.inr h
+  exact (aux xs []).trans (by simp)
+
+theorem setNorm_nodup (xs : List Int) :
+    (setNorm xs).Nodup := by
+  have aux : ∀ (ys acc : List Int), acc.Nodup →
+      (ys.foldl setInsert acc).Nodup := by
+    intro ys
+    induction ys with
+    | nil => intro acc h; exact h
+    | cons z rest ih =>
+        intro acc h
+        exact ih _ (setInsert_nodup h)
+  exact aux xs [] (by simp)
+
+
 def lookupFrame : Stack → String → Option Frame
   | [], _ => none
   | fr :: rest, f =>
@@ -346,6 +511,7 @@ def eval : Nat → Nat → Env → Stack → Expr → Option Val
       | some (.vec _ xs) => some (.int xs.length)
       | some (.str _ s) => some (.int s.length)
       | some (.map _ entries) => some (.int entries.length)
+      | some (.set _ xs) => some (.int xs.length)
       | _ => none
   | fuel, d, env, stack, .push a b =>
       match eval fuel d env stack a, eval fuel d env stack b with
@@ -380,6 +546,22 @@ def eval : Nat → Nat → Env → Stack → Expr → Option Val
       match eval fuel d env stack m, eval fuel d env stack k with
       | some (.map _ entries), some (.str _ key) =>
           some (.bool (mapLookup entries key).isSome)
+      | _, _ => none
+  | _, d, _, _, .setLit xs => some (.set d (setNorm xs))
+  | fuel, d, env, stack, .setAdd s x =>
+      match eval fuel d env stack s, eval fuel d env stack x with
+      | some (.set r xs), some (.int n) =>
+          some (.set r (setInsert xs n))
+      | _, _ => none
+  | fuel, d, env, stack, .setHas s x =>
+      match eval fuel d env stack s, eval fuel d env stack x with
+      | some (.set _ xs), some (.int n) =>
+          some (.bool (setMem xs n))
+      | _, _ => none
+  | fuel, d, env, stack, .setRemove s x =>
+      match eval fuel d env stack s, eval fuel d env stack x with
+      | some (.set r xs), some (.int n) =>
+          some (.set r (setErase xs n))
       | _, _ => none
   | fuel, d, env, stack, .ifE c t e =>
       match eval fuel d env stack c with
@@ -483,6 +665,10 @@ def whileFree : Expr → Bool
   | .mapSet m k v => whileFree m && whileFree k && whileFree v
   | .mapGetOr m k d => whileFree m && whileFree k && whileFree d
   | .mapHas m k => whileFree m && whileFree k
+  | .setLit _ => true
+  | .setAdd s x => whileFree s && whileFree x
+  | .setHas s x => whileFree s && whileFree x
+  | .setRemove s x => whileFree s && whileFree x
   | .var _ => true
   | .add a b => whileFree a && whileFree b
   | .len a => whileFree a
@@ -613,6 +799,30 @@ inductive FuelOut : Nat → Nat → Env → Stack → Expr → Prop where
       eval fuel d env stack m = some mv →
       FuelOut fuel d env stack k →
       FuelOut fuel d env stack (.mapHas m k)
+  | setAddS {fuel d : Nat} {env : Env} {stack : Stack}
+      {s x : Expr} : FuelOut fuel d env stack s →
+      FuelOut fuel d env stack (.setAdd s x)
+  | setAddX {fuel d : Nat} {env : Env} {stack : Stack}
+      {s x : Expr} {sv : Val} :
+      eval fuel d env stack s = some sv →
+      FuelOut fuel d env stack x →
+      FuelOut fuel d env stack (.setAdd s x)
+  | setHasS {fuel d : Nat} {env : Env} {stack : Stack}
+      {s x : Expr} : FuelOut fuel d env stack s →
+      FuelOut fuel d env stack (.setHas s x)
+  | setHasX {fuel d : Nat} {env : Env} {stack : Stack}
+      {s x : Expr} {sv : Val} :
+      eval fuel d env stack s = some sv →
+      FuelOut fuel d env stack x →
+      FuelOut fuel d env stack (.setHas s x)
+  | setRemoveS {fuel d : Nat} {env : Env} {stack : Stack}
+      {s x : Expr} : FuelOut fuel d env stack s →
+      FuelOut fuel d env stack (.setRemove s x)
+  | setRemoveX {fuel d : Nat} {env : Env} {stack : Stack}
+      {s x : Expr} {sv : Val} :
+      eval fuel d env stack s = some sv →
+      FuelOut fuel d env stack x →
+      FuelOut fuel d env stack (.setRemove s x)
   | ifC {fuel d : Nat} {env : Env} {stack : Stack}
       {c t e : Expr} : FuelOut fuel d env stack c →
       FuelOut fuel d env stack (.ifE c t e)
@@ -815,6 +1025,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
       | strLit s => simpa [eval] using h
       | var x => simpa [eval] using h
       | mapLit entries => simpa [eval] using h
+      | setLit xs => simpa [eval] using h
       | lam ta ba tb bb x body => simpa [eval] using h
       | concat a b iha ihb =>
           simp only [eval] at h ⊢
@@ -928,6 +1139,33 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
               | none => simp [hm, hk] at h
               | some vk =>
                   rw [ihm hm, ihk hk]; rw [hm, hk] at h; exact h
+      | setAdd s x ihs ihx =>
+          simp only [eval] at h ⊢
+          cases hs : eval fuel d env stack s with
+          | none => simp [hs] at h
+          | some vs =>
+              cases hx : eval fuel d env stack x with
+              | none => simp [hs, hx] at h
+              | some vx =>
+                  rw [ihs hs, ihx hx]; rw [hs, hx] at h; exact h
+      | setHas s x ihs ihx =>
+          simp only [eval] at h ⊢
+          cases hs : eval fuel d env stack s with
+          | none => simp [hs] at h
+          | some vs =>
+              cases hx : eval fuel d env stack x with
+              | none => simp [hs, hx] at h
+              | some vx =>
+                  rw [ihs hs, ihx hx]; rw [hs, hx] at h; exact h
+      | setRemove s x ihs ihx =>
+          simp only [eval] at h ⊢
+          cases hs : eval fuel d env stack s with
+          | none => simp [hs] at h
+          | some vs =>
+              cases hx : eval fuel d env stack x with
+              | none => simp [hs, hx] at h
+              | some vx =>
+                  rw [ihs hs, ihx hx]; rw [hs, hx] at h; exact h
       | ifE c t e ihc iht ihe =>
           simp only [eval] at h ⊢
           cases hc : eval fuel d env stack c with
@@ -944,6 +1182,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
               | str r s => simp at h
               | forge r a b => simp at h
               | map r entries => simp at h
+              | set r xs => simp at h
               | unit => simp at h
               | closure _ _ _ _ _ _ _ _ _ _ => simp at h
       | letIn x a b iha ihb =>
@@ -983,6 +1222,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
               | str r s' => simp at h
               | forge r a b => simp at h
               | map r entries => simp at h
+              | set r xs => simp at h
               | unit => simp at h
               | closure _ _ _ _ _ _ _ _ _ _ => simp at h
       | whileFuel wf c b ihc ihb =>
@@ -1022,6 +1262,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                     | str r s => simp at hv
                     | forge r a b' => simp at hv
                     | map r entries => simp at hv
+                    | set r xs => simp at hv
                     | unit => simp at hv
                     | closure _ _ _ _ _ _ _ _ _ _ => simp at hv
           exact aux wf h
@@ -1069,6 +1310,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                       | str r s => simp at h
                       | forge r a' b => simp at h
                       | map r entries => simp at h
+                      | set r xs => simp at h
                       | unit => simp at h
       | echoScope f g ihf ihg =>
           cases fuel with
@@ -1114,6 +1356,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                           | str r s => simp at h
                           | forge r a' b => simp at h
                           | map r entries => simp at h
+                          | set r xs => simp at h
                           | unit => simp at h
                       | int n => simp at h
                       | bool b => simp at h
@@ -1121,6 +1364,7 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                       | str r s => simp at h
                       | forge r a' b => simp at h
                       | map r entries => simp at h
+                      | set r xs => simp at h
                       | unit => simp at h
 
 theorem fuelOut_contains_while {fuel d : Nat} {env : Env}
@@ -1202,6 +1446,26 @@ inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
       Typed d ctx (.mapHas m k) .bool 0
   | lenMap {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
       Typed d ctx a .map ba →
+      Typed d ctx (.len a) .int 0
+  | setLit (d : Nat) (ctx : Ctx) (xs : List Int) :
+      Typed d ctx (.setLit xs) .set d
+  /-- Add keeps the set's region bound (like `push` and
+      map set): updating an outer set inside a capsule
+      may cross back out; a fresh capsule set may not. -/
+  | setAdd {d : Nat} {ctx : Ctx} {s x : Expr}
+        {bs bx : Nat} :
+      Typed d ctx s .set bs → Typed d ctx x .int bx →
+      Typed d ctx (.setAdd s x) .set bs
+  | setHas {d : Nat} {ctx : Ctx} {s x : Expr}
+        {bs bx : Nat} :
+      Typed d ctx s .set bs → Typed d ctx x .int bx →
+      Typed d ctx (.setHas s x) .bool 0
+  | setRemove {d : Nat} {ctx : Ctx} {s x : Expr}
+        {bs bx : Nat} :
+      Typed d ctx s .set bs → Typed d ctx x .int bx →
+      Typed d ctx (.setRemove s x) .set bs
+  | lenSet {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
+      Typed d ctx a .set ba →
       Typed d ctx (.len a) .int 0
   | ifE {d : Nat} {ctx : Ctx} {c t e : Expr} {ty : Ty}
         {bc bt be : Nat} :
@@ -1946,6 +2210,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | vec r' xs => simp [Val.ty] at htb
           | forge r' a b => simp [Val.ty] at htb
           | map r entries => simp [Val.ty] at htb
+          | set r xs => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
       | int n => simp [Val.ty] at hta
@@ -1953,6 +2218,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | vec r xs => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | recLit _ _ iha ihb =>
@@ -1972,6 +2238,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | str r s => simp [Val.ty] at htb
           | forge r a b' => simp [Val.ty] at htb
           | map r entries => simp [Val.ty] at htb
+          | set r xs => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
       | bool b => simp [Val.ty] at hta
@@ -1979,6 +2246,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | fieldA _ iha =>
@@ -1994,6 +2262,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | fieldB _ iha =>
@@ -2009,6 +2278,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | var hlook hfun =>
@@ -2031,6 +2301,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | str r s => simp [Val.ty] at htb
           | forge r a b => simp [Val.ty] at htb
           | map r entries => simp [Val.ty] at htb
+          | set r xs => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
       | bool b => simp [Val.ty] at hta
@@ -2038,6 +2309,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | len _ iha =>
@@ -2053,6 +2325,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | lenStr _ iha =>
@@ -2068,6 +2341,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | vec r xs => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | push _ _ iha ihb =>
@@ -2089,6 +2363,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | str r' s => simp [Val.ty] at htb
           | forge r' a b => simp [Val.ty] at htb
           | map r entries => simp [Val.ty] at htb
+          | set r xs => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
       | int n => simp [Val.ty] at hta
@@ -2096,6 +2371,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | vecGetOr _ _ _ ihv ihi ihx =>
@@ -2122,6 +2398,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | str r' s => simp [Val.ty] at htx
               | forge r' a b => simp [Val.ty] at htx
               | map r' es => simp [Val.ty] at htx
+              | set r' ys => simp [Val.ty] at htx
               | unit => simp [Val.ty] at htx
               | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
           | bool b => simp [Val.ty] at hti
@@ -2129,6 +2406,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | str r' s => simp [Val.ty] at hti
           | forge r' a b => simp [Val.ty] at hti
           | map r' es => simp [Val.ty] at hti
+          | set r' ys => simp [Val.ty] at hti
           | unit => simp [Val.ty] at hti
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hti
       | int n => simp [Val.ty] at htv
@@ -2136,6 +2414,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | str r s => simp [Val.ty] at htv
       | forge r a b => simp [Val.ty] at htv
       | map r entries => simp [Val.ty] at htv
+      | set r xs => simp [Val.ty] at htv
       | unit => simp [Val.ty] at htv
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
   | vecSet _ _ _ ihv ihi ihx =>
@@ -2162,6 +2441,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | str r' s => simp [Val.ty] at htx
               | forge r' a b => simp [Val.ty] at htx
               | map r' es => simp [Val.ty] at htx
+              | set r' ys => simp [Val.ty] at htx
               | unit => simp [Val.ty] at htx
               | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
           | bool b => simp [Val.ty] at hti
@@ -2169,6 +2449,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | str r' s => simp [Val.ty] at hti
           | forge r' a b => simp [Val.ty] at hti
           | map r' es => simp [Val.ty] at hti
+          | set r' ys => simp [Val.ty] at hti
           | unit => simp [Val.ty] at hti
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hti
       | int n => simp [Val.ty] at htv
@@ -2176,6 +2457,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | str r s => simp [Val.ty] at htv
       | forge r a b => simp [Val.ty] at htv
       | map r entries => simp [Val.ty] at htv
+      | set r xs => simp [Val.ty] at htv
       | unit => simp [Val.ty] at htv
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
   | mapLit d ctx entries =>
@@ -2206,6 +2488,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | str r' s => simp [Val.ty] at htv
               | forge r' a b => simp [Val.ty] at htv
               | map r' es => simp [Val.ty] at htv
+              | set r' ys => simp [Val.ty] at htv
               | unit => simp [Val.ty] at htv
               | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
           | int n => simp [Val.ty] at htk
@@ -2213,6 +2496,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | vec r' xs => simp [Val.ty] at htk
           | forge r' a b => simp [Val.ty] at htk
           | map r' es => simp [Val.ty] at htk
+          | set r' ys => simp [Val.ty] at htk
           | unit => simp [Val.ty] at htk
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
       | int n => simp [Val.ty] at htm
@@ -2220,6 +2504,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | vec r xs => simp [Val.ty] at htm
       | str r s => simp [Val.ty] at htm
       | forge r a b => simp [Val.ty] at htm
+      | set r xs => simp [Val.ty] at htm
       | unit => simp [Val.ty] at htm
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
   | mapGetOr _ _ _ ihm ihk ihd =>
@@ -2246,6 +2531,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | str r' s => simp [Val.ty] at htd
               | forge r' a b => simp [Val.ty] at htd
               | map r' es => simp [Val.ty] at htd
+              | set r' ys => simp [Val.ty] at htd
               | unit => simp [Val.ty] at htd
               | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htd
           | int n => simp [Val.ty] at htk
@@ -2253,6 +2539,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | vec r' xs => simp [Val.ty] at htk
           | forge r' a b => simp [Val.ty] at htk
           | map r' es => simp [Val.ty] at htk
+          | set r' ys => simp [Val.ty] at htk
           | unit => simp [Val.ty] at htk
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
       | int n => simp [Val.ty] at htm
@@ -2260,6 +2547,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | vec r xs => simp [Val.ty] at htm
       | str r s => simp [Val.ty] at htm
       | forge r a b => simp [Val.ty] at htm
+      | set r xs => simp [Val.ty] at htm
       | unit => simp [Val.ty] at htm
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
   | mapHas _ _ ihm ihk =>
@@ -2280,6 +2568,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | vec r' xs => simp [Val.ty] at htk
           | forge r' a b => simp [Val.ty] at htk
           | map r' es => simp [Val.ty] at htk
+          | set r' ys => simp [Val.ty] at htk
           | unit => simp [Val.ty] at htk
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
       | int n => simp [Val.ty] at htm
@@ -2287,6 +2576,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | vec r xs => simp [Val.ty] at htm
       | str r s => simp [Val.ty] at htm
       | forge r a b => simp [Val.ty] at htm
+      | set r xs => simp [Val.ty] at htm
       | unit => simp [Val.ty] at htm
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
   | lenMap _ iha =>
@@ -2302,6 +2592,119 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+  | setLit d ctx xs =>
+      exact Or.inl ⟨.set d (setNorm xs), by simp [eval],
+        valWF_nonclosure (by simp) rfl (Nat.le_refl _)⟩
+  | setAdd _ _ ihs ihx =>
+      refine binary_sound (ihs hwf hstack) (ihx hwf hstack) ?_
+        FuelOut.setAddS (fun _ hva h => FuelOut.setAddX hva h)
+      intro vs hvs hws vx hvx hwx
+      have hts := valWF_ty hws
+      have hrs := valWF_region hws
+      have htx := valWF_ty hwx
+      cases vs with
+      | set r xs =>
+          cases vx with
+          | int n =>
+              refine Or.inl ⟨.set r (setInsert xs n),
+                by simp [eval, hvs, hvx],
+                valWF_nonclosure (by simp) rfl (by
+                  simpa [Val.region] using hrs)⟩
+          | bool b => simp [Val.ty] at htx
+          | vec r' ys => simp [Val.ty] at htx
+          | str r' t => simp [Val.ty] at htx
+          | forge r' a b => simp [Val.ty] at htx
+          | map r' es => simp [Val.ty] at htx
+          | set r' ys => simp [Val.ty] at htx
+          | unit => simp [Val.ty] at htx
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+      | int n => simp [Val.ty] at hts
+      | bool b => simp [Val.ty] at hts
+      | vec r xs => simp [Val.ty] at hts
+      | str r t => simp [Val.ty] at hts
+      | forge r a b => simp [Val.ty] at hts
+      | map r es => simp [Val.ty] at hts
+      | unit => simp [Val.ty] at hts
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
+  | setHas _ _ ihs ihx =>
+      refine binary_sound (ihs hwf hstack) (ihx hwf hstack) ?_
+        FuelOut.setHasS (fun _ hva h => FuelOut.setHasX hva h)
+      intro vs hvs hws vx hvx hwx
+      have hts := valWF_ty hws
+      have htx := valWF_ty hwx
+      cases vs with
+      | set r xs =>
+          cases vx with
+          | int n =>
+              exact Or.inl ⟨.bool (setMem xs n),
+                by simp [eval, hvs, hvx],
+                valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+          | bool b => simp [Val.ty] at htx
+          | vec r' ys => simp [Val.ty] at htx
+          | str r' t => simp [Val.ty] at htx
+          | forge r' a b => simp [Val.ty] at htx
+          | map r' es => simp [Val.ty] at htx
+          | set r' ys => simp [Val.ty] at htx
+          | unit => simp [Val.ty] at htx
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+      | int n => simp [Val.ty] at hts
+      | bool b => simp [Val.ty] at hts
+      | vec r xs => simp [Val.ty] at hts
+      | str r t => simp [Val.ty] at hts
+      | forge r a b => simp [Val.ty] at hts
+      | map r es => simp [Val.ty] at hts
+      | unit => simp [Val.ty] at hts
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
+  | setRemove _ _ ihs ihx =>
+      refine binary_sound (ihs hwf hstack) (ihx hwf hstack) ?_
+        FuelOut.setRemoveS
+        (fun _ hva h => FuelOut.setRemoveX hva h)
+      intro vs hvs hws vx hvx hwx
+      have hts := valWF_ty hws
+      have hrs := valWF_region hws
+      have htx := valWF_ty hwx
+      cases vs with
+      | set r xs =>
+          cases vx with
+          | int n =>
+              refine Or.inl ⟨.set r (setErase xs n),
+                by simp [eval, hvs, hvx],
+                valWF_nonclosure (by simp) rfl (by
+                  simpa [Val.region] using hrs)⟩
+          | bool b => simp [Val.ty] at htx
+          | vec r' ys => simp [Val.ty] at htx
+          | str r' t => simp [Val.ty] at htx
+          | forge r' a b => simp [Val.ty] at htx
+          | map r' es => simp [Val.ty] at htx
+          | set r' ys => simp [Val.ty] at htx
+          | unit => simp [Val.ty] at htx
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+      | int n => simp [Val.ty] at hts
+      | bool b => simp [Val.ty] at hts
+      | vec r xs => simp [Val.ty] at hts
+      | str r t => simp [Val.ty] at hts
+      | forge r a b => simp [Val.ty] at hts
+      | map r es => simp [Val.ty] at hts
+      | unit => simp [Val.ty] at hts
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
+  | lenSet _ iha =>
+      refine unary_sound (iha hwf hstack) ?_ FuelOut.len
+      intro va hva hwa
+      have hta := valWF_ty hwa
+      cases va with
+      | set r xs =>
+          exact Or.inl ⟨.int xs.length,
+            by simp [eval, hva],
+            valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | str r t => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | map r es => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | ifE _ _ _ ihc iht ihe =>
@@ -2332,6 +2735,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | str r s => simp [Val.ty] at htc
           | forge r a b => simp [Val.ty] at htc
           | map r entries => simp [Val.ty] at htc
+          | set r xs => simp [Val.ty] at htc
           | unit => simp [Val.ty] at htc
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
   | letIn _ _ iha ihb =>
@@ -2407,6 +2811,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | str r s => simp [Val.ty] at hts
           | forge r a b => simp [Val.ty] at hts
           | map r entries => simp [Val.ty] at hts
+          | set r xs => simp [Val.ty] at hts
           | unit => simp [Val.ty] at hts
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
   | whileFuel d ctx wf c b _ _ ihc ihb =>
@@ -2434,6 +2839,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                 | str r s => simp [Val.ty] at htc
                 | forge r a b => simp [Val.ty] at htc
                 | map r entries => simp [Val.ty] at htc
+                | set r xs => simp [Val.ty] at htc
                 | unit => simp [Val.ty] at htc
                 | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
         | succ f ihf =>
@@ -2470,6 +2876,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                 | str r s => simp [Val.ty] at htc
                 | forge r a b => simp [Val.ty] at htc
                 | map r entries => simp [Val.ty] at htc
+                | set r xs => simp [Val.ty] at htc
                 | unit => simp [Val.ty] at htc
                 | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
       exact aux wf
@@ -2568,6 +2975,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | str r s => simp [Val.ty] at htf
               | forge r a b => simp [Val.ty] at htf
               | map r entries => simp [Val.ty] at htf
+              | set r xs => simp [Val.ty] at htf
               | unit => simp [Val.ty] at htf
   | echoScope hf hg ihf ihg =>
       cases fuel with
@@ -2649,6 +3057,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                                           simp [Val.ty] at ht2
                                       | map r entries =>
                                           simp [Val.ty] at ht2
+                                      | set r xs =>
+                                          simp [Val.ty] at ht2
                                       | unit =>
                                           simp [Val.ty] at ht2
                                       | closure _ _ _ _ _ _ _ _
@@ -2661,6 +3071,8 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                                   simp [Val.ty] at ht1
                               | map r entries =>
                                   simp [Val.ty] at ht1
+                              | set r xs =>
+                                  simp [Val.ty] at ht1
                               | unit => simp [Val.ty] at ht1
                               | closure _ _ _ _ _ _ _ _ _ _ =>
                                   simp [Val.ty] at ht1
@@ -2670,6 +3082,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                       | str r s => simp [Val.ty] at htg
                       | forge r a b => simp [Val.ty] at htg
                       | map r entries => simp [Val.ty] at htg
+                      | set r xs => simp [Val.ty] at htg
                       | unit => simp [Val.ty] at htg
               | int n => simp [Val.ty] at htf
               | bool b => simp [Val.ty] at htf
@@ -2677,6 +3090,7 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | str r s => simp [Val.ty] at htf
               | forge r a b => simp [Val.ty] at htf
               | map r entries => simp [Val.ty] at htf
+              | set r xs => simp [Val.ty] at htf
               | unit => simp [Val.ty] at htf
 
 /-- Unconditional progress for the fuel-free fragment
@@ -2836,6 +3250,37 @@ theorem vec_set_get_example (fuel : Nat) :
       some (.int 7) := by
   refine ⟨?_, ?_, ?_⟩ <;>
     simp [eval, vecLookup, vecSetAt]
+
+theorem capsule_fresh_set_rejected (d : Nat) (ctx : Ctx)
+    (xs : List Int) (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.setLit xs)) .set bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- Set add/has/remove, concretely: a duplicate add is
+    absorbed (the literal normalises), has sees the added
+    element, and remove drops it while keeping the rest. -/
+theorem set_add_has_remove_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.setHas (.setAdd (.setLit [5, 5, 9]) (.litInt 7))
+          (.litInt 7)) =
+      some (.bool true) ∧
+    eval fuel 0 [] []
+        (.len (.setLit [5, 5, 9])) =
+      some (.int 2) ∧
+    eval fuel 0 [] []
+        (.setHas (.setRemove (.setLit [5, 9]) (.litInt 5))
+          (.litInt 5)) =
+      some (.bool false) ∧
+    eval fuel 0 [] []
+        (.setHas (.setRemove (.setLit [5, 9]) (.litInt 5))
+          (.litInt 9)) =
+      some (.bool true) := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;>
+    simp [eval, setNorm, setInsert, setMem, setErase]
 
 theorem ref_call_bound {d : Nat} {ctx : Ctx} {mode : Mode}
     {f x : String} {body arg : Expr} {ty : Ty}

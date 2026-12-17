@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Mechanized fragment: `Set<int>` collection core in the
+  Lean formal core. A set literal normalises to a
+  duplicate-free list; `setAdd`/`setHas`/`setRemove` and
+  `len` are the total core forms of `s.add(x)`/`s.has(x)`/
+  `s.remove(x)`/`s.len()`, add/remove preserve the set's
+  region bound like `push`, and membership after add and
+  remove, add idempotence and normalisation
+  (duplicate-free, membership-preserving) are proved
+  with no `sorry`. Generic element types and the surface
+  add/remove return values are not modelled, and it is
+  still a fragment proof, not whole-language.
+
 - Loan solver all-branch reassign kill: when every branch
   of an if/else (elif chains included) reassigns a
   `mut_ref` loan, the pre-branch origin is killed at the

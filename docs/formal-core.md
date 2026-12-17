@@ -36,7 +36,14 @@ What this is:
   default / is the identity, the surface panic is not
   modelled; set preserves the Vec's region and length,
   and read-over-write — same index and other index,
-  McCarthy's array axioms — is proved) aggregates
+  McCarthy's array axioms — is proved) and a `Set<int>`
+  collection core (literal normalised to a duplicate-free
+  list, add, has, remove, len; add/remove preserve the
+  set's region, and membership after add/remove plus add
+  idempotence — the finite-set insert/erase membership
+  laws, Nipkow & Paulson, TPHOLs 2005 — are proved;
+  generic element types and the surface add/remove
+  return values are not modelled) aggregates
   tagged with their allocating capsule depth,
   let/sequence/if, push/len, probe on int (first-match arms
   plus wildcard, join bound the max of the arms), while with
@@ -322,6 +329,12 @@ backend implements).
   Lean 4 progress/preservation mechanization pattern for
   function application, adapted here to first-order
   calls with region bounds; no code copied.
+- Nipkow & Paulson, "Proof Pearl: Defining Functions
+  over Finite Sets", TPHOLs 2005 — finite sets built by
+  insert over the empty set, with repetition and order
+  ignored; the membership-after-insert/erase laws the
+  `Set<int>` core proves in its own list form, no code
+  copied.
 - Lean 4 theorem prover (leanprover/lean4) — the proof
   assistant checking `tests/formal/lean/XPhageCore.lean`;
   toolchain pinned in `tests/formal/lean/lean-toolchain`.
