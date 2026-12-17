@@ -534,13 +534,20 @@ aggregate, forwarding through another pulse's closure
 parameter stays conditional, and a storing or unresolvable
 closure is XP3009. A pulse whose every return path yields
 the same visible lambda literal (directly, through a
-let-bound binding, or forwarded from another maker) records
+let-bound binding, a closure field — `return h.score`, the
+field initialised from a visible lambda in a `spawn` — or
+forwarded from another maker) records
 a closure return summary (`[returns closure]` in
 `--allocation-report`): the returned closure keeps its
 inferred summary at the call site, whether bound from the
 call, called directly (`make_reader()(users)`), or supplied
 to a forwarding pulse, while differing or unresolvable
-return paths stay unknown. A callee with no inferred summary — an
+return paths stay unknown. Extracting a closure field into
+a binding (`shadow f = h.score`) and initialising a field
+from a maker call or another closure field keep the same
+summary; a binding or field reassigned on any branch or in
+a loop loses it at the join, since it may hold a different
+closure there. A callee with no inferred summary — an
 unknown method, foreign code — is an unknown region boundary:
 passing it an aggregate allocated inside a capsule is XP3009
 (it may store the value beyond the call), while scalar

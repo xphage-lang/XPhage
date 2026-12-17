@@ -1,0 +1,29 @@
+// Region inference for a closure field return: a maker
+// whose every return path yields the same closure field
+// (`return h.score`, the field initialised from a visible
+// lambda in a spawn) records a closure return summary, so
+// the non-storing returned closure may read a capsule
+// aggregate in its own region. Extracting the field into
+// a binding, and initialising another field from the
+// maker call or from the field, keep the same summary.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse make_reader() -> pulse(Vec<str>) -> int {
+    shadow h = spawn Handler { score: |v: Vec<str>| v.len() }
+    return h.score
+}
+pulse main() {
+    shadow f = make_reader()
+    shadow h = spawn Handler { score: make_reader() }
+    shadow g = spawn Handler { score: h.score }
+    shadow extracted = h.score
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+        beam h.score(users)
+        beam g.score(users)
+        beam extracted(users)
+    }
+}

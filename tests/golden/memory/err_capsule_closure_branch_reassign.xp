@@ -1,0 +1,20 @@
+// A closure binding reassigned on one branch may hold a
+// different (here storing) closure at the join, so the
+// pre-branch lambda summary is killed there and the
+// returned closure stays unknown: XP3009 in a capsule.
+pulse make_maybe(flag: bool, box: Vec<Vec<str>>) -> pulse(Vec<str>) -> int {
+    shadow f = |v: Vec<str>| v.len()
+    if flag {
+        f = |v: Vec<str>| { box.push(v) return v.len() }
+    }
+    return f
+}
+pulse main() {
+    shadow box = spawn Vec<Vec<str>> {}
+    shadow f = make_maybe(true, box)
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+    }
+}

@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for closure field returns: a pulse
+  whose every return path yields the same closure field
+  (`return h.score`, the field initialised from a visible
+  lambda in a `spawn`) records a closure return summary,
+  so a non-storing field closure may read a capsule
+  aggregate in its own region. Extracting a closure field
+  into a binding and initialising a field from a maker
+  call or another closure field keep the summary; a
+  storing field closure is XP3009, and a binding or field
+  reassigned on any branch or in a loop loses its summary
+  at the join.
+
 - Mechanized fragment: `Set<int>` collection core in the
   Lean formal core. A set literal normalises to a
   duplicate-free list; `setAdd`/`setHas`/`setRemove` and

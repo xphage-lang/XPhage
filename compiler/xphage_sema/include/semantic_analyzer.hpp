@@ -211,7 +211,8 @@ private:
         // Closure return summary: when the declared return
         // type is a closure type and every return path
         // yields the same visible lambda literal (directly,
-        // through a let-bound binding, or forwarded from a
+        // through a let-bound binding, a closure field
+        // (`return h.score`), or forwarded from a
         // callee with its own closure return summary), the
         // returned closure keeps that literal's inferred
         // region summary at the call site — closures are

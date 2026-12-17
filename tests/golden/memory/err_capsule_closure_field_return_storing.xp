@@ -1,0 +1,21 @@
+// The closure field a maker returns stores its argument
+// into a captured container beyond the call, so the
+// field-return summary resolves to a real escape: XP3009.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse make_storer(box: Vec<Vec<str>>) -> pulse(Vec<str>) -> int {
+    shadow h = spawn Handler {
+        score: |v: Vec<str>| { box.push(v) return v.len() }
+    }
+    return h.score
+}
+pulse main() {
+    shadow box = spawn Vec<Vec<str>> {}
+    shadow f = make_storer(box)
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+    }
+}

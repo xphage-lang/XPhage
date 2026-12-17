@@ -1231,6 +1231,12 @@ check_eq "region inference: returned closure reads capsule aggregate" "$(run "$D
 1"
 check_eq "XP3009 capsule aggregate to storing returned closure" "$(err_code "$DIR/memory/err_capsule_closure_return_storing.xp")" "XP3009"
 check_eq "XP3009 capsule aggregate to mixed-return closure with no summary" "$(err_code "$DIR/memory/err_capsule_closure_return_mixed.xp")" "XP3009"
+check_eq "region inference: closure field return reads capsule aggregate" "$(run "$DIR/memory/region_closure_field_return.xp")" "1
+1
+1
+1"
+check_eq "XP3009 capsule aggregate to storing closure field return" "$(err_code "$DIR/memory/err_capsule_closure_field_return_storing.xp")" "XP3009"
+check_eq "XP3009 branch-reassigned closure loses region summary at join" "$(err_code "$DIR/memory/err_capsule_closure_branch_reassign.xp")" "XP3009"
 check_eq "XP3009 method storing self on capsule receiver" "$(err_code "$DIR/memory/err_capsule_storing_method.xp")" "XP3009"
 check_eq "--allocation-report shows inferred region signatures" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "forall r")" "5"
 check_eq "--allocation-report names capsule region and depth" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "region=capsule:first@1")" "2"
