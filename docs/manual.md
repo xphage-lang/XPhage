@@ -435,7 +435,14 @@ included) reassigns the loan, the pre-branch origin is
 killed at the join instead: a fresh loan is issued there
 judged against the branches' new origins only, so mutating
 the old origin after the join is legal while mutating any
-branch's new origin stays XP3020. A lambda body is its own liveness region: a loan
+branch's new origin stays XP3020. The same kill applies at
+a loop join when the loop is guaranteed to run at least
+once — a `for` over a literal non-empty range — the body
+definitely reassigns the loan on every path, and no
+`break`/`continue` can leave the loop before the
+reassignment: mutating the pre-loop origin after the loop
+is legal, mutating the body's new origin stays XP3020. A
+loop that may run zero times keeps the full union. A lambda body is its own liveness region: a loan
 declared inside the body is invalidated by a mutation point
 inside the same body, while mutating a captured origin inside
 the body touches only the snapshot and does not invalidate an

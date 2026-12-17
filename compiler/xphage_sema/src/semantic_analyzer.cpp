@@ -7912,7 +7912,14 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
 // kill at a join where every incoming edge reassigns).
 // Inside a branch the union still judges conservatively,
 // and a loan reassigned on only some paths keeps the
-// full union.
+// full union. The same kill applies at a loop join when
+// the loop is guaranteed to run at least once — a `for`
+// over a literal non-empty range — the body definitely
+// reassigns the loan on every path, and no break/continue
+// can leave the loop before the reassignment: every path
+// reaching the join has overwritten the loan, so the
+// pre-loop origin is dead there. A loop that may run zero
+// times keeps the full union.
 // Honest bound: subset edges are otherwise body-wide (not
 // per-point as in MIR Polonius) and points are AST
 // statements, not a CFG; anything unprovable (unknown
@@ -8005,8 +8012,10 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
             std::map<const ASTNode*, int> use_loan;   // identifier
             std::map<const ASTNode*, int> decl_loan;  // decl node
             std::map<const ASTNode*, int> assign_loan; // reassign
-            // Loans issued at an if/else join where every
-            // branch reassigns (old origin killed there).
+            // Loans issued at a join where every incoming
+            // path reassigns — all-branch if/else, or a
+            // guaranteed-to-run loop whose body definitely
+            // reassigns (old origin killed there).
             std::map<const ASTNode*, std::vector<int>>
                 join_loans;
             std::map<const ASTNode*, int> lambda_depth_of;
@@ -8149,6 +8158,148 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                 subset.push_back({fresh, placeholder});
                 flow_sites.push_back({fresh, placeholder, span, what});
             };
+            // Must-analysis: loans definitely reassigned on
+            // every path through a block (statement-level
+            // plain reassignments; a nested if/else
+            // contributes the intersection of its branches;
+            // loops/probe contribute nothing, they may not
+            // run). Shared by the all-branch join kill and
+            // the guaranteed-loop join kill.
+            struct DefReassign {
+                std::string name;
+                int loan = -1;
+                int binding = 0;
+                std::vector<ASTNodePtr> rhss;
+            };
+            std::function<std::map<std::string,
+                                   DefReassign>(
+                const ASTNodePtr&)>
+                definite =
+                [&](const ASTNodePtr& blk)
+                -> std::map<std::string,
+                            DefReassign> {
+                std::map<std::string, DefReassign>
+                    out;
+                if (!blk) return out;
+                if (blk->kind == NodeKind::ElseStmt) {
+                    for (auto& c : blk->children) {
+                        auto sub = definite(c);
+                        for (auto& kv : sub)
+                            out[kv.first] = kv.second;
+                    }
+                    return out;
+                }
+                if (blk->kind == NodeKind::IfStmt ||
+                    blk->kind == NodeKind::ElifStmt) {
+                    bool has_else = false;
+                    std::map<std::string, DefReassign>
+                        inter;
+                    bool first = true;
+                    for (size_t i = 1;
+                         i < blk->children.size();
+                         i++) {
+                        auto& br = blk->children[i];
+                        if (br && br->kind ==
+                                      NodeKind::ElseStmt)
+                            has_else = true;
+                        // Elif is a flattened
+                        // branch: its then-block is
+                        // one path, the following
+                        // elif/else children are
+                        // the others.
+                        auto sub =
+                            (br && br->kind ==
+                                       NodeKind::ElifStmt &&
+                             br->children.size() >= 2)
+                                ? definite(
+                                      br->children[1])
+                                : definite(br);
+                        if (first) {
+                            inter = sub;
+                            first = false;
+                        } else {
+                            std::map<std::string,
+                                     DefReassign>
+                                keep;
+                            for (auto& kv : inter)
+                                if (sub.count(kv.first)) {
+                                    keep[kv.first] =
+                                        kv.second;
+                                    auto& extra =
+                                        sub.at(kv.first)
+                                            .rhss;
+                                    keep[kv.first]
+                                        .rhss.insert(
+                                            keep[kv.first]
+                                                .rhss.end(),
+                                            extra.begin(),
+                                            extra.end());
+                                }
+                            inter = keep;
+                        }
+                    }
+                    return has_else ? inter
+                                    : std::map<
+                                          std::string,
+                                          DefReassign>{};
+                }
+                if (blk->kind != NodeKind::Block)
+                    return out;
+                std::set<std::string> declared;
+                for (auto& stmt : blk->children) {
+                    if (!stmt) continue;
+                    if ((stmt->kind ==
+                             NodeKind::AtomDecl ||
+                         stmt->kind ==
+                             NodeKind::ShadowDecl ||
+                         stmt->kind ==
+                             NodeKind::ConstDecl ||
+                         stmt->kind ==
+                             NodeKind::FluxDecl) &&
+                        !stmt->value.empty()) {
+                        declared.insert(stmt->value);
+                        out.erase(stmt->value);
+                        continue;
+                    }
+                    if (stmt->kind ==
+                            NodeKind::ExprStmt &&
+                        !stmt->children.empty() &&
+                        stmt->children[0]->kind ==
+                            NodeKind::AssignExpr &&
+                        stmt->children[0]
+                                ->children.size() >= 2) {
+                        auto& asg = stmt->children[0];
+                        auto& t = asg->children[0];
+                        if (t->kind ==
+                                NodeKind::Identifier &&
+                            !declared.count(t->value) &&
+                            (asg->value == "=" ||
+                             asg->value.empty())) {
+                            if (const Binding* b =
+                                    lookup(t->value))
+                                if (b->loan >= 0 &&
+                                    loans[b->loan].mut)
+                                    out[t->value] =
+                                        DefReassign{
+                                            t->value,
+                                            b->loan,
+                                            b->id,
+                                            {asg->children[1]}};
+                        }
+                        continue;
+                    }
+                    if (stmt->kind ==
+                            NodeKind::IfStmt ||
+                        stmt->kind ==
+                            NodeKind::ElifStmt) {
+                        auto sub = definite(stmt);
+                        for (auto& kv : sub)
+                            if (!declared.count(kv.first))
+                                out[kv.first] = kv.second;
+                    }
+                }
+                return out;
+            };
             std::function<void(const ASTNodePtr&)> walk =
                 [&](const ASTNodePtr& m) {
                 if (!m) return;
@@ -8212,141 +8363,6 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                         // nothing, they may not run). Only at
                         // control depth 0 — a nested branch
                         // join still unions conservatively.
-                        struct DefReassign {
-                            std::string name;
-                            int loan = -1;
-                            int binding = 0;
-                            std::vector<ASTNodePtr> rhss;
-                        };
-                        std::function<std::map<std::string,
-                                               DefReassign>(
-                            const ASTNodePtr&)>
-                            definite =
-                            [&](const ASTNodePtr& blk)
-                            -> std::map<std::string,
-                                        DefReassign> {
-                            std::map<std::string, DefReassign>
-                                out;
-                            if (!blk) return out;
-                            if (blk->kind == NodeKind::ElseStmt) {
-                                for (auto& c : blk->children) {
-                                    auto sub = definite(c);
-                                    for (auto& kv : sub)
-                                        out[kv.first] = kv.second;
-                                }
-                                return out;
-                            }
-                            if (blk->kind == NodeKind::IfStmt ||
-                                blk->kind == NodeKind::ElifStmt) {
-                                bool has_else = false;
-                                std::map<std::string, DefReassign>
-                                    inter;
-                                bool first = true;
-                                for (size_t i = 1;
-                                     i < blk->children.size();
-                                     i++) {
-                                    auto& br = blk->children[i];
-                                    if (br && br->kind ==
-                                                  NodeKind::ElseStmt)
-                                        has_else = true;
-                                    // Elif is a flattened
-                                    // branch: its then-block is
-                                    // one path, the following
-                                    // elif/else children are
-                                    // the others.
-                                    auto sub =
-                                        (br && br->kind ==
-                                                   NodeKind::ElifStmt &&
-                                         br->children.size() >= 2)
-                                            ? definite(
-                                                  br->children[1])
-                                            : definite(br);
-                                    if (first) {
-                                        inter = sub;
-                                        first = false;
-                                    } else {
-                                        std::map<std::string,
-                                                 DefReassign>
-                                            keep;
-                                        for (auto& kv : inter)
-                                            if (sub.count(kv.first)) {
-                                                keep[kv.first] =
-                                                    kv.second;
-                                                auto& extra =
-                                                    sub.at(kv.first)
-                                                        .rhss;
-                                                keep[kv.first]
-                                                    .rhss.insert(
-                                                        keep[kv.first]
-                                                            .rhss.end(),
-                                                        extra.begin(),
-                                                        extra.end());
-                                            }
-                                        inter = keep;
-                                    }
-                                }
-                                return has_else ? inter
-                                                : std::map<
-                                                      std::string,
-                                                      DefReassign>{};
-                            }
-                            if (blk->kind != NodeKind::Block)
-                                return out;
-                            std::set<std::string> declared;
-                            for (auto& stmt : blk->children) {
-                                if (!stmt) continue;
-                                if ((stmt->kind ==
-                                         NodeKind::AtomDecl ||
-                                     stmt->kind ==
-                                         NodeKind::ShadowDecl ||
-                                     stmt->kind ==
-                                         NodeKind::ConstDecl ||
-                                     stmt->kind ==
-                                         NodeKind::FluxDecl) &&
-                                    !stmt->value.empty()) {
-                                    declared.insert(stmt->value);
-                                    out.erase(stmt->value);
-                                    continue;
-                                }
-                                if (stmt->kind ==
-                                        NodeKind::ExprStmt &&
-                                    !stmt->children.empty() &&
-                                    stmt->children[0]->kind ==
-                                        NodeKind::AssignExpr &&
-                                    stmt->children[0]
-                                            ->children.size() >= 2) {
-                                    auto& asg = stmt->children[0];
-                                    auto& t = asg->children[0];
-                                    if (t->kind ==
-                                            NodeKind::Identifier &&
-                                        !declared.count(t->value) &&
-                                        (asg->value == "=" ||
-                                         asg->value.empty())) {
-                                        if (const Binding* b =
-                                                lookup(t->value))
-                                            if (b->loan >= 0 &&
-                                                loans[b->loan].mut)
-                                                out[t->value] =
-                                                    DefReassign{
-                                                        t->value,
-                                                        b->loan,
-                                                        b->id,
-                                                        {asg->children[1]}};
-                                    }
-                                    continue;
-                                }
-                                if (stmt->kind ==
-                                        NodeKind::IfStmt ||
-                                    stmt->kind ==
-                                        NodeKind::ElifStmt) {
-                                    auto sub = definite(stmt);
-                                    for (auto& kv : sub)
-                                        if (!declared.count(kv.first))
-                                            out[kv.first] = kv.second;
-                                }
-                            }
-                            return out;
-                        };
                         bool all_branch =
                             m->kind == NodeKind::IfStmt &&
                             control_depth == 0 &&
@@ -8425,6 +8441,123 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     }
                     case NodeKind::ForStmt: {
                         if (!m->children.empty()) walk(m->children[0]);
+                        // Loop-join kill: a `for` over a
+                        // literal non-empty range runs its
+                        // body at least once. When the body
+                        // definitely reassigns a loan on
+                        // every path and no break/continue
+                        // targeting this loop can leave it
+                        // first, every path reaching the join
+                        // has overwritten the loan, so the
+                        // pre-loop origin is killed there
+                        // (fresh loan, body RHS origins
+                        // only). Only at control depth 0; a
+                        // loop that may run zero times keeps
+                        // the branch-join union.
+                        std::map<std::string, DefReassign>
+                            loop_defs;
+                        bool guaranteed = false;
+                        if (control_depth == 0 &&
+                            m->children.size() >= 2 &&
+                            m->children[0] &&
+                            m->children[0]->kind ==
+                                NodeKind::RangeExpr &&
+                            m->children[0]->children.size() >=
+                                2) {
+                            auto lit_int =
+                                [](const ASTNodePtr& e,
+                                   long long& out) {
+                                if (!e) return false;
+                                if (e->kind ==
+                                    NodeKind::IntLit) {
+                                    try {
+                                        out = std::stoll(
+                                            e->value);
+                                    } catch (...) {
+                                        return false;
+                                    }
+                                    return true;
+                                }
+                                if (e->kind ==
+                                        NodeKind::UnaryOp &&
+                                    e->value == "-" &&
+                                    !e->children.empty() &&
+                                    e->children[0] &&
+                                    e->children[0]->kind ==
+                                        NodeKind::IntLit) {
+                                    try {
+                                        out = -std::stoll(
+                                            e->children[0]
+                                                ->value);
+                                    } catch (...) {
+                                        return false;
+                                    }
+                                    return true;
+                                }
+                                return false;
+                            };
+                            long long lo = 0, hi = 0;
+                            guaranteed =
+                                lit_int(m->children[0]
+                                            ->children[0],
+                                        lo) &&
+                                lit_int(m->children[0]
+                                            ->children[1],
+                                        hi) &&
+                                lo < hi;
+                            if (guaranteed) {
+                                // No break/continue
+                                // targeting this loop (a
+                                // nested loop's own break
+                                // does not leave this one;
+                                // a return never reaches
+                                // the join).
+                                std::function<bool(
+                                    const ASTNodePtr&)>
+                                    early_exit =
+                                    [&](const ASTNodePtr& x)
+                                    -> bool {
+                                    if (!x) return false;
+                                    if (x->kind ==
+                                            NodeKind::
+                                                BreakStmt ||
+                                        x->kind ==
+                                            NodeKind::
+                                                ContinueStmt ||
+                                        x->kind ==
+                                            NodeKind::
+                                                YieldStmt)
+                                        return true;
+                                    if (x->kind ==
+                                            NodeKind::
+                                                WhileStmt ||
+                                        x->kind ==
+                                            NodeKind::
+                                                ForStmt ||
+                                        x->kind ==
+                                            NodeKind::
+                                                LambdaExpr ||
+                                        x->kind ==
+                                            NodeKind::
+                                                PulseDecl)
+                                        return false;
+                                    for (auto& c :
+                                         x->children)
+                                        if (early_exit(c))
+                                            return true;
+                                    return false;
+                                };
+                                for (size_t i = 1;
+                                     i < m->children.size();
+                                     i++)
+                                    if (early_exit(
+                                            m->children[i]))
+                                        guaranteed = false;
+                            }
+                            if (guaranteed)
+                                loop_defs = definite(
+                                    m->children[1]);
+                        }
                         control_depth++;
                         auto snap = snapshot();
                         if (!m->value.empty())
@@ -8434,6 +8567,40 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             walk(m->children[i]);
                         restore(snap);
                         control_depth--;
+                        if (guaranteed) {
+                            for (auto& kv : loop_defs) {
+                                Loan loan;
+                                loan.name = kv.first;
+                                loan.mut = true;
+                                loan.span = m->span;
+                                loan.lambda_depth =
+                                    lambda_depth;
+                                loan.origin = new_origin();
+                                size_t edges_before =
+                                    subset.size();
+                                for (auto& rhs :
+                                     kv.second.rhss)
+                                    expr_flows_into(
+                                        rhs, loan.origin,
+                                        false);
+                                if (subset.size() ==
+                                    edges_before)
+                                    continue;
+                                int id = (int)loans.size();
+                                loans.push_back(
+                                    std::move(loan));
+                                join_loans[m.get()]
+                                    .push_back(id);
+                                auto sit =
+                                    scope.find(kv.first);
+                                if (sit != scope.end() &&
+                                    !sit->second.empty() &&
+                                    sit->second.back().id ==
+                                        kv.second.binding)
+                                    sit->second.back().loan =
+                                        id;
+                            }
+                        }
                         return;
                     }
                     case NodeKind::ProbeArm: {
@@ -9017,6 +9184,15 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                 if (m->kind == NodeKind::WhileStmt ||
                     m->kind == NodeKind::ForStmt) {
                     std::set<int> live = live_after;
+                    // A loop-join loan is issued at the
+                    // join, after the loop: not live in
+                    // the iterable or the body (the body
+                    // is judged against the pre-loop loan's
+                    // union of origins).
+                    auto jl = join_loans.find(m.get());
+                    if (jl != join_loans.end())
+                        for (int id : jl->second)
+                            live.erase(id);
                     for (auto& c : m->children)
                         uses_of(c, live, depth, depth);
                     for (auto& c : m->children)
@@ -9084,6 +9260,16 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     case NodeKind::WhileStmt:
                     case NodeKind::ForStmt: {
                         std::set<int> live = live_after;
+                        // A loop-join loan (guaranteed loop,
+                        // definite reassign) is issued at
+                        // the join: not live before the loop
+                        // or inside it. The pre-loop loan
+                        // stays live exactly when the body
+                        // uses it.
+                        auto jl = join_loans.find(m.get());
+                        if (jl != join_loans.end())
+                            for (int id : jl->second)
+                                live.erase(id);
                         if (!m->children.empty())
                             uses_of(m->children[0], live, 0, 0);
                         for (int iter = 0; iter < 8; iter++) {

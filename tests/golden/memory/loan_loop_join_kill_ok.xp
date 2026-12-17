@@ -1,0 +1,20 @@
+// Loop-join kill: a `for` over a literal non-empty range
+// runs its body at least once, and the body definitely
+// reassigns the loan with no break/continue, so every path
+// reaching the join has overwritten it. The pre-loop
+// origin is killed there: mutating it after the loop is
+// legal, and the loan is judged against the body's new
+// origin only.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..3 {
+        r = b
+    }
+    a.push(3)
+    beam r.len()
+    beam a.len()
+}

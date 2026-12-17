@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Loan solver loop-join kill: when a `for` loop over a
+  literal non-empty range is guaranteed to run at least
+  once, its body definitely reassigns a `mut_ref` loan on
+  every path, and no `break`/`continue` can leave the
+  loop before the reassignment, the pre-loop origin is
+  killed at the join and a fresh loan is issued there
+  judged against the body's new origins only, so mutating
+  the old origin after the loop is legal. Mutating the
+  body's new origin while the loan is live stays XP3020,
+  and a loop that may run zero times keeps the full
+  branch-join union.
+
 - Region inference for closure field returns: a pulse
   whose every return path yields the same closure field
   (`return h.score`, the field initialised from a visible

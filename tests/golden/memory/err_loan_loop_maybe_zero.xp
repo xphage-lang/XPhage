@@ -1,0 +1,17 @@
+// A loop that may run zero times keeps the branch-join
+// union: after `for i in 0..n` the loan may still borrow
+// the pre-loop origin, so mutating it while the loan is
+// live afterwards is XP3020.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow n = 3
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..n {
+        r = b
+    }
+    a.push(3)
+    beam r.len()
+}
