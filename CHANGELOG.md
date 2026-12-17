@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Mechanized fragment: Vec get-or/set core in the Lean
+  formal core. `vecGetOr`/`vecSet` are the total core
+  forms of `v.get(i)`/`v.set(i, n)` (out-of-bounds
+  yields the default / is the identity; the surface
+  panic is not modelled), set keeps the Vec's region
+  bound like `push`, and read-over-write (same index,
+  other index), length preservation and the
+  out-of-bounds case are proved with no `sorry`.
+  Fragment only — not a whole-language proof.
+
 - Loan solver branch-join union of origins: a loan
   reassignment inside a branch or loop now flows the new
   origin into the loan's origin as a subset edge, so at

@@ -6,7 +6,12 @@ region safety for a small fragment of the formal core in
 docs/formal-core.md: int/bool/unit scalars, Vec<int>, str
 and a two-field rec forge, aggregates tagged with the
 capsule depth that allocated them, let/sequence/if,
-push/len/concat, field reads, probe on int (first-match
+push/len/concat, Vec get-or/set (total core forms:
+get-or yields a default out of bounds and set is the
+identity out of bounds — the surface panic is not
+modelled; read-over-write for in-bounds indices is
+proved, McCarthy's array axioms, 1962), field reads,
+probe on int (first-match
 arms plus wildcard), while with fuel, capsule blocks, a
 `Map<str, int>` collection core (literal, set, get-or,
 has, len; set preserves the map's region and lookup
@@ -91,6 +96,15 @@ inductive Expr where
   | add (a b : Expr)
   | len (a : Expr)
   | push (a b : Expr)
+  /-- Total core form of `v.get(i)`: out-of-bounds (or
+      negative) index yields the default instead of the
+      surface panic. -/
+  | vecGetOr (v i dflt : Expr)
+  /-- Total core form of `v.set(i, n)`: in bounds it
+      replaces the element and keeps the Vec's region
+      (like `push`); out of bounds it is the identity
+      instead of the surface panic. -/
+  | vecSet (v i n : Expr)
   | ifE (c t e : Expr)
   | letIn (x : String) (a b : Expr)
   | seq (a b : Expr)
@@ -226,6 +240,58 @@ theorem mapLookup_set_other (entries : List (String × Int))
         · subst ho; simp [mapSetEntries, mapLookup, hk]
         · simp [mapSetEntries, mapLookup, hk, ho, ih]
 
+/-- Vec element lookup by signed index: negative or
+    out-of-bounds is `none` (the get-or default case). -/
+def vecLookup : List Int → Int → Option Int
+  | xs, i => if 0 ≤ i then xs[i.toNat]? else none
+
+/-- Vec element update by signed index: negative or
+    out-of-bounds is the identity. -/
+def vecSetAt : List Int → Int → Int → List Int
+  | xs, i, n => if 0 ≤ i then xs.set i.toNat n else xs
+
+/-- Read-over-write, same index (McCarthy array axiom 1),
+    for an in-bounds index. -/
+theorem vecLookup_set_same (xs : List Int) {i : Int}
+    (hi : 0 ≤ i) (h : i.toNat < xs.length) (n : Int) :
+    vecLookup (vecSetAt xs i n) i = some n := by
+  simp [vecLookup, vecSetAt, hi, List.getElem?_set_self h]
+
+/-- Read-over-write, other index (McCarthy array axiom 2):
+    updating one index leaves every other index's lookup
+    unchanged, in or out of bounds. -/
+theorem vecLookup_set_other (xs : List Int) {i j : Int}
+    (h : j ≠ i) (n : Int) :
+    vecLookup (vecSetAt xs i n) j = vecLookup xs j := by
+  by_cases hi : 0 ≤ i
+  · by_cases hj : 0 ≤ j
+    · have hne : i.toNat ≠ j.toNat := by
+        intro he
+        apply h
+        omega
+      simp [vecLookup, vecSetAt, hi, hj, hne]
+    · simp [vecLookup, hj]
+  · simp [vecLookup, vecSetAt, hi]
+
+/-- Set never changes the length (so `len` after `set` is
+    the length before, unlike `push`). -/
+theorem vecSetAt_length (xs : List Int) (i n : Int) :
+    (vecSetAt xs i n).length = xs.length := by
+  by_cases hi : 0 ≤ i <;> simp [vecSetAt, hi]
+
+/-- Out-of-bounds lookup is `none`: get-or yields its
+    default there. -/
+theorem vecLookup_oob (xs : List Int) {i : Int}
+    (h : i < 0 ∨ xs.length ≤ i.toNat) :
+    vecLookup xs i = none := by
+  cases h with
+  | inl h => simp [vecLookup, Int.not_le.mpr h]
+  | inr h =>
+      by_cases hi : 0 ≤ i
+      · simp [vecLookup, hi,
+          List.getElem?_eq_none_iff.mpr h]
+      · simp [vecLookup, hi]
+
 def lookupFrame : Stack → String → Option Frame
   | [], _ => none
   | fr :: rest, f =>
@@ -285,6 +351,18 @@ def eval : Nat → Nat → Env → Stack → Expr → Option Val
       match eval fuel d env stack a, eval fuel d env stack b with
       | some (.vec r xs), some (.int n) => some (.vec r (xs ++ [n]))
       | _, _ => none
+  | fuel, d, env, stack, .vecGetOr v i dflt =>
+      match eval fuel d env stack v, eval fuel d env stack i,
+          eval fuel d env stack dflt with
+      | some (.vec _ xs), some (.int idx), some (.int d0) =>
+          some (.int ((vecLookup xs idx).getD d0))
+      | _, _, _ => none
+  | fuel, d, env, stack, .vecSet v i n =>
+      match eval fuel d env stack v, eval fuel d env stack i,
+          eval fuel d env stack n with
+      | some (.vec r xs), some (.int idx), some (.int val) =>
+          some (.vec r (vecSetAt xs idx val))
+      | _, _, _ => none
   | _, d, _, _, .mapLit entries => some (.map d entries)
   | fuel, d, env, stack, .mapSet m k v =>
       match eval fuel d env stack m, eval fuel d env stack k,
@@ -409,6 +487,8 @@ def whileFree : Expr → Bool
   | .add a b => whileFree a && whileFree b
   | .len a => whileFree a
   | .push a b => whileFree a && whileFree b
+  | .vecGetOr v i d => whileFree v && whileFree i && whileFree d
+  | .vecSet v i n => whileFree v && whileFree i && whileFree n
   | .ifE c t e => whileFree c && whileFree t && whileFree e
   | .letIn _ a b => whileFree a && whileFree b
   | .seq a b => whileFree a && whileFree b
@@ -469,6 +549,34 @@ inductive FuelOut : Nat → Nat → Env → Stack → Expr → Prop where
       eval fuel d env stack a = some v →
       FuelOut fuel d env stack b →
       FuelOut fuel d env stack (.push a b)
+  | vecGetOrV {fuel d : Nat} {env : Env} {stack : Stack}
+      {v i dflt : Expr} : FuelOut fuel d env stack v →
+      FuelOut fuel d env stack (.vecGetOr v i dflt)
+  | vecGetOrI {fuel d : Nat} {env : Env} {stack : Stack}
+      {v i dflt : Expr} {vv : Val} :
+      eval fuel d env stack v = some vv →
+      FuelOut fuel d env stack i →
+      FuelOut fuel d env stack (.vecGetOr v i dflt)
+  | vecGetOrD {fuel d : Nat} {env : Env} {stack : Stack}
+      {v i dflt : Expr} {vv iv : Val} :
+      eval fuel d env stack v = some vv →
+      eval fuel d env stack i = some iv →
+      FuelOut fuel d env stack dflt →
+      FuelOut fuel d env stack (.vecGetOr v i dflt)
+  | vecSetV {fuel d : Nat} {env : Env} {stack : Stack}
+      {v i n : Expr} : FuelOut fuel d env stack v →
+      FuelOut fuel d env stack (.vecSet v i n)
+  | vecSetI {fuel d : Nat} {env : Env} {stack : Stack}
+      {v i n : Expr} {vv : Val} :
+      eval fuel d env stack v = some vv →
+      FuelOut fuel d env stack i →
+      FuelOut fuel d env stack (.vecSet v i n)
+  | vecSetN {fuel d : Nat} {env : Env} {stack : Stack}
+      {v i n : Expr} {vv iv : Val} :
+      eval fuel d env stack v = some vv →
+      eval fuel d env stack i = some iv →
+      FuelOut fuel d env stack n →
+      FuelOut fuel d env stack (.vecSet v i n)
   | mapSetM {fuel d : Nat} {env : Env} {stack : Stack}
       {m k v : Expr} : FuelOut fuel d env stack m →
       FuelOut fuel d env stack (.mapSet m k v)
@@ -759,6 +867,32 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
               | none => simp [ha, hb] at h
               | some vb =>
                   rw [iha ha, ihb hb]; rw [ha, hb] at h; exact h
+      | vecGetOr ve ie de ihv ihi ihd =>
+          simp only [eval] at h ⊢
+          cases hv : eval fuel d env stack ve with
+          | none => simp [hv] at h
+          | some vv =>
+              cases hi : eval fuel d env stack ie with
+              | none => simp [hv, hi] at h
+              | some vi =>
+                  cases hd : eval fuel d env stack de with
+                  | none => simp [hv, hi, hd] at h
+                  | some vd =>
+                      rw [ihv hv, ihi hi, ihd hd]
+                      rw [hv, hi, hd] at h; exact h
+      | vecSet ve ie ne ihv ihi ihn =>
+          simp only [eval] at h ⊢
+          cases hv : eval fuel d env stack ve with
+          | none => simp [hv] at h
+          | some vv =>
+              cases hi : eval fuel d env stack ie with
+              | none => simp [hv, hi] at h
+              | some vi =>
+                  cases hn : eval fuel d env stack ne with
+                  | none => simp [hv, hi, hn] at h
+                  | some vn =>
+                      rw [ihv hv, ihi hi, ihn hn]
+                      rw [hv, hi, hn] at h; exact h
       | mapSet m k val ihm ihk ihv =>
           simp only [eval] at h ⊢
           cases hm : eval fuel d env stack m with
@@ -1036,6 +1170,19 @@ inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
   | push {d : Nat} {ctx : Ctx} {a b : Expr} {ba bb : Nat} :
       Typed d ctx a .vec ba → Typed d ctx b .int bb →
       Typed d ctx (.push a b) .vec ba
+  | vecGetOr {d : Nat} {ctx : Ctx} {v i dflt : Expr}
+        {bv bi bd : Nat} :
+      Typed d ctx v .vec bv → Typed d ctx i .int bi →
+      Typed d ctx dflt .int bd →
+      Typed d ctx (.vecGetOr v i dflt) .int 0
+  /-- Set keeps the Vec's region bound (like `push` and
+      map set): updating an outer Vec inside a capsule
+      may cross back out; a fresh capsule Vec may not. -/
+  | vecSet {d : Nat} {ctx : Ctx} {v i n : Expr}
+        {bv bi bn : Nat} :
+      Typed d ctx v .vec bv → Typed d ctx i .int bi →
+      Typed d ctx n .int bn →
+      Typed d ctx (.vecSet v i n) .vec bv
   | mapLit (d : Nat) (ctx : Ctx)
       (entries : List (String × Int)) :
       Typed d ctx (.mapLit entries) .map d
@@ -1951,6 +2098,86 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
       | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+  | vecGetOr _ _ _ ihv ihi ihx =>
+      refine ternary_sound (ihv hwf hstack) (ihi hwf hstack)
+        (ihx hwf hstack) ?_ FuelOut.vecGetOrV
+        (fun _ h h2 => FuelOut.vecGetOrI h h2)
+        (fun _ _ h h2 h3 => FuelOut.vecGetOrD h h2 h3)
+      intro vv hvv hwv vi hvi hwi vx hvx hwx
+      have htv := valWF_ty hwv
+      have hrv := valWF_region hwv
+      have hti := valWF_ty hwi
+      have htx := valWF_ty hwx
+      cases vv with
+      | vec r xs =>
+          cases vi with
+          | int idx =>
+              cases vx with
+              | int val =>
+                  refine Or.inl ⟨.int ((vecLookup xs idx).getD val),
+                    by simp [eval, hvv, hvi, hvx],
+                    valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+              | bool b => simp [Val.ty] at htx
+              | vec r' ys => simp [Val.ty] at htx
+              | str r' s => simp [Val.ty] at htx
+              | forge r' a b => simp [Val.ty] at htx
+              | map r' es => simp [Val.ty] at htx
+              | unit => simp [Val.ty] at htx
+              | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+          | bool b => simp [Val.ty] at hti
+          | vec r' ys => simp [Val.ty] at hti
+          | str r' s => simp [Val.ty] at hti
+          | forge r' a b => simp [Val.ty] at hti
+          | map r' es => simp [Val.ty] at hti
+          | unit => simp [Val.ty] at hti
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hti
+      | int n => simp [Val.ty] at htv
+      | bool b => simp [Val.ty] at htv
+      | str r s => simp [Val.ty] at htv
+      | forge r a b => simp [Val.ty] at htv
+      | map r entries => simp [Val.ty] at htv
+      | unit => simp [Val.ty] at htv
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
+  | vecSet _ _ _ ihv ihi ihx =>
+      refine ternary_sound (ihv hwf hstack) (ihi hwf hstack)
+        (ihx hwf hstack) ?_ FuelOut.vecSetV
+        (fun _ h h2 => FuelOut.vecSetI h h2)
+        (fun _ _ h h2 h3 => FuelOut.vecSetN h h2 h3)
+      intro vv hvv hwv vi hvi hwi vx hvx hwx
+      have htv := valWF_ty hwv
+      have hrv := valWF_region hwv
+      have hti := valWF_ty hwi
+      have htx := valWF_ty hwx
+      cases vv with
+      | vec r xs =>
+          cases vi with
+          | int idx =>
+              cases vx with
+              | int val =>
+                  refine Or.inl ⟨.vec r (vecSetAt xs idx val),
+                    by simp [eval, hvv, hvi, hvx],
+                    valWF_nonclosure (by simp) rfl (by simpa [Val.region] using hrv)⟩
+              | bool b => simp [Val.ty] at htx
+              | vec r' ys => simp [Val.ty] at htx
+              | str r' s => simp [Val.ty] at htx
+              | forge r' a b => simp [Val.ty] at htx
+              | map r' es => simp [Val.ty] at htx
+              | unit => simp [Val.ty] at htx
+              | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+          | bool b => simp [Val.ty] at hti
+          | vec r' ys => simp [Val.ty] at hti
+          | str r' s => simp [Val.ty] at hti
+          | forge r' a b => simp [Val.ty] at hti
+          | map r' es => simp [Val.ty] at hti
+          | unit => simp [Val.ty] at hti
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hti
+      | int n => simp [Val.ty] at htv
+      | bool b => simp [Val.ty] at htv
+      | str r s => simp [Val.ty] at htv
+      | forge r a b => simp [Val.ty] at htv
+      | map r entries => simp [Val.ty] at htv
+      | unit => simp [Val.ty] at htv
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
   | mapLit d ctx entries =>
       exact Or.inl ⟨.map d entries, by simp [eval], valWF_nonclosure (by simp) rfl
         (Nat.le_refl _)⟩
@@ -2588,6 +2815,27 @@ theorem map_set_get_example (fuel : Nat) :
           (.strLit "b") (.litInt 0)) =
       some (.int 0) := by
   constructor <;> simp [eval, mapSetEntries, mapLookup]
+
+/-- Vec set-then-get, concretely: the stored element is
+    read back, an untouched index keeps its element, and
+    an out-of-bounds index yields the default. -/
+theorem vec_set_get_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.vecGetOr
+          (.vecSet (.vecLit [10, 20]) (.litInt 1) (.litInt 99))
+          (.litInt 1) (.litInt 0)) =
+      some (.int 99) ∧
+    eval fuel 0 [] []
+        (.vecGetOr
+          (.vecSet (.vecLit [10, 20]) (.litInt 1) (.litInt 99))
+          (.litInt 0) (.litInt 0)) =
+      some (.int 10) ∧
+    eval fuel 0 [] []
+        (.vecGetOr (.vecLit [10, 20]) (.litInt 5)
+          (.litInt 7)) =
+      some (.int 7) := by
+  refine ⟨?_, ?_, ?_⟩ <;>
+    simp [eval, vecLookup, vecSetAt]
 
 theorem ref_call_bound {d : Nat} {ctx : Ctx} {mode : Mode}
     {f x : String} {body arg : Expr} {ty : Ty}

@@ -31,7 +31,12 @@ What this is:
   two-field rec forge (construct/field reads) and a
   `Map<str, int>` collection core (literal, set, get-or, has,
   len; set preserves the map's region, and lookup after set —
-  same key and other key — is proved) aggregates
+  same key and other key — is proved) and a Vec
+  get-or/set core (total forms: out-of-bounds yields the
+  default / is the identity, the surface panic is not
+  modelled; set preserves the Vec's region and length,
+  and read-over-write — same index and other index,
+  McCarthy's array axioms — is proved) aggregates
   tagged with their allocating capsule depth,
   let/sequence/if, push/len, probe on int (first-match arms
   plus wildcard, join bound the max of the arms), while with
