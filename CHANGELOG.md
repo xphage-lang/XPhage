@@ -25,6 +25,23 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Mechanized Map remove in the Lean fragment:
+  `Map<str, int>` gains the total core form of
+  `m.remove(k)` (the updated map threaded as a value,
+  like the Set core; the surface present/absent return
+  is not modelled) — remove preserves the map's region
+  bound, and lookup after remove (same key gone, other
+  keys untouched), remove idempotence and
+  absent-key-remove identity are proved, the finite-map
+  delete laws of Krebbers' stdpp `fin_maps`
+  (`lookup_delete`/`lookup_delete_ne`) in this
+  fragment's own association-list form. Soundness
+  (progress-or-fuel-exhausted, preservation, region
+  safety) and capsule no-escape stay machine-checked
+  with no `sorry`; generic key/value types are not
+  modelled, and the fragment is still not a
+  whole-language proof.
+
 - Loan solver nested guaranteed-loop join: a guaranteed
   loop inside a guaranteed loop or a branch arm now
   contributes its definite reassignment to the enclosing

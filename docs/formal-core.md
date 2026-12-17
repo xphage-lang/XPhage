@@ -30,8 +30,14 @@ What this is:
   `sorry`): int/bool/unit, `Vec<int>`, `str` (concat/len), a
   two-field rec forge (construct/field reads) and a
   `Map<str, int>` collection core (literal, set, get-or, has,
-  len; set preserves the map's region, and lookup after set —
-  same key and other key — is proved) and a Vec
+  remove, len; set and remove preserve the map's region,
+  lookup after set — same key and other key — and lookup
+  after remove — same key gone, other key untouched,
+  remove idempotent, removing an absent key the identity:
+  the finite-map delete laws, Krebbers' stdpp `fin_maps`
+  `lookup_delete`/`lookup_delete_ne`, in association-list
+  form; the surface `remove` return value is not modelled,
+  the core threads the updated map) is proved) and a Vec
   get-or/set core (total forms: out-of-bounds yields the
   default / is the identity, the surface panic is not
   modelled; set preserves the Vec's region and length,

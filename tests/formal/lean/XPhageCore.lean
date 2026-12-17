@@ -14,8 +14,16 @@ proved, McCarthy's array axioms, 1962), field reads,
 probe on int (first-match
 arms plus wildcard), while with fuel, capsule blocks, a
 `Map<str, int>` collection core (literal, set, get-or,
-has, len; set preserves the map's region and lookup
-after set is proved), a `Set<int>` collection core
+has, remove, len; set and remove preserve the map's
+region, lookup after set and lookup after remove —
+same key gone, other keys untouched, remove
+idempotent and removing an absent key the identity —
+are proved: the finite-map delete laws, Krebbers'
+stdpp `fin_maps` (`lookup_delete`,
+`lookup_delete_ne`), in this fragment's own
+association-list form; the surface `remove` returns
+whether the key was present, the core threads the
+updated map as a value like `setAdd`), a `Set<int>` collection core
 (literal normalised to a duplicate-free list, add,
 has, remove, len; add/remove preserve the set's region,
 membership after add/remove and add idempotence are
@@ -163,6 +171,11 @@ inductive Expr where
   | mapSet (m k v : Expr)
   | mapGetOr (m k dflt : Expr)
   | mapHas (m k : Expr)
+  /-- Total core form of `m.remove(k)`: the updated map
+      as a value, every entry for `k` dropped (the
+      surface form mutates and returns whether `k` was
+      present; lookup after remove is proved). -/
+  | mapRemove (m k : Expr)
   /-- `Set<int>` literal: the element list is normalised
       (duplicates dropped, first occurrence kept) when
       the value is built, like the surface spawn plus
@@ -423,6 +436,79 @@ theorem mapLookup_set_other (entries : List (String × Int))
       · by_cases ho : k = other
         · subst ho; simp [mapSetEntries, mapLookup, hk]
         · simp [mapSetEntries, mapLookup, hk, ho, ih]
+
+/-- Remove drops every entry for the key (a surface map
+    holds each key once; a literal with a duplicate key
+    loses both, so lookup after remove is `none`
+    unconditionally); the map keeps its region. -/
+def mapRemoveEntries : List (String × Int) → String →
+    List (String × Int)
+  | [], _ => []
+  | (k, v) :: rest, key =>
+      if k = key then mapRemoveEntries rest key
+      else (k, v) :: mapRemoveEntries rest key
+
+/-- Lookup after remove, same key: gone
+    (stdpp `lookup_delete`). -/
+theorem mapLookup_remove_same
+    (entries : List (String × Int)) (key : String) :
+    mapLookup (mapRemoveEntries entries key) key =
+      none := by
+  induction entries with
+  | nil => rfl
+  | cons hd tl ih =>
+      obtain ⟨k, v⟩ := hd
+      by_cases h : k = key
+      · subst h; simp [mapRemoveEntries, ih]
+      · simp [mapRemoveEntries, mapLookup, h, ih]
+
+/-- Lookup after remove, other key: untouched
+    (stdpp `lookup_delete_ne`). -/
+theorem mapLookup_remove_other
+    (entries : List (String × Int))
+    {key other : String} (h : other ≠ key) :
+    mapLookup (mapRemoveEntries entries key) other =
+      mapLookup entries other := by
+  induction entries with
+  | nil => rfl
+  | cons hd tl ih =>
+      obtain ⟨k, v⟩ := hd
+      by_cases hk : k = key
+      · subst hk
+        simp [mapRemoveEntries, mapLookup, Ne.symm h, ih]
+      · by_cases ho : k = other
+        · subst ho; simp [mapRemoveEntries, mapLookup, hk]
+        · simp [mapRemoveEntries, mapLookup, hk, ho, ih]
+
+/-- Removing the same key twice is removing it once:
+    the second surface `remove` reports absent. -/
+theorem mapRemove_idempotent
+    (entries : List (String × Int)) (key : String) :
+    mapRemoveEntries (mapRemoveEntries entries key) key =
+      mapRemoveEntries entries key := by
+  induction entries with
+  | nil => rfl
+  | cons hd tl ih =>
+      obtain ⟨k, v⟩ := hd
+      by_cases h : k = key
+      · subst h; simp [mapRemoveEntries, ih]
+      · simp [mapRemoveEntries, h, ih]
+
+/-- Removing an absent key is the identity on entries,
+    not only on lookup. -/
+theorem mapRemove_absent
+    {entries : List (String × Int)} {key : String}
+    (h : mapLookup entries key = none) :
+    mapRemoveEntries entries key = entries := by
+  induction entries with
+  | nil => rfl
+  | cons hd tl ih =>
+      obtain ⟨k, v⟩ := hd
+      by_cases hk : k = key
+      · subst hk; simp [mapLookup] at h
+      · have htl : mapLookup tl key = none := by
+          simpa [mapLookup, hk] using h
+        simp [mapRemoveEntries, hk, ih htl]
 
 /-- Vec element lookup by signed index: negative or
     out-of-bounds is `none` (the get-or default case). -/
@@ -993,6 +1079,11 @@ def eval : Nat → Nat → Env → Stack → Expr → Option Val
       | some (.map _ entries), some (.str _ key) =>
           some (.bool (mapLookup entries key).isSome)
       | _, _ => none
+  | fuel, d, env, stack, .mapRemove m k =>
+      match eval fuel d env stack m, eval fuel d env stack k with
+      | some (.map r entries), some (.str _ key) =>
+          some (.map r (mapRemoveEntries entries key))
+      | _, _ => none
   | _, d, _, _, .setLit xs => some (.set d (setNorm xs))
   | fuel, d, env, stack, .setAdd s x =>
       match eval fuel d env stack s, eval fuel d env stack x with
@@ -1194,6 +1285,7 @@ def whileFree : Expr → Bool
   | .mapSet m k v => whileFree m && whileFree k && whileFree v
   | .mapGetOr m k d => whileFree m && whileFree k && whileFree d
   | .mapHas m k => whileFree m && whileFree k
+  | .mapRemove m k => whileFree m && whileFree k
   | .setLit _ => true
   | .setAdd s x => whileFree s && whileFree x
   | .setHas s x => whileFree s && whileFree x
@@ -1344,6 +1436,14 @@ inductive FuelOut : Nat → Nat → Env → Stack → Expr → Prop where
       eval fuel d env stack m = some mv →
       FuelOut fuel d env stack k →
       FuelOut fuel d env stack (.mapHas m k)
+  | mapRemoveM {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k : Expr} : FuelOut fuel d env stack m →
+      FuelOut fuel d env stack (.mapRemove m k)
+  | mapRemoveK {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k : Expr} {mv : Val} :
+      eval fuel d env stack m = some mv →
+      FuelOut fuel d env stack k →
+      FuelOut fuel d env stack (.mapRemove m k)
   | setAddS {fuel d : Nat} {env : Env} {stack : Stack}
       {s x : Expr} : FuelOut fuel d env stack s →
       FuelOut fuel d env stack (.setAdd s x)
@@ -1816,6 +1916,15 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
                       rw [ihm hm, ihk hk, ihd hd]
                       rw [hm, hk, hd] at h; exact h
       | mapHas m k ihm ihk =>
+          simp only [eval] at h ⊢
+          cases hm : eval fuel d env stack m with
+          | none => simp [hm] at h
+          | some vm =>
+              cases hk : eval fuel d env stack k with
+              | none => simp [hm, hk] at h
+              | some vk =>
+                  rw [ihm hm, ihk hk]; rw [hm, hk] at h; exact h
+      | mapRemove m k ihm ihk =>
           simp only [eval] at h ⊢
           cases hm : eval fuel d env stack m with
           | none => simp [hm] at h
@@ -2319,6 +2428,13 @@ inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
         {bm bk : Nat} :
       Typed d ctx m .map bm → Typed d ctx k .str bk →
       Typed d ctx (.mapHas m k) .bool 0
+  /-- Remove keeps the map's region bound (like map
+      set): updating an outer map inside a capsule may
+      cross back out; a fresh capsule map may not. -/
+  | mapRemove {d : Nat} {ctx : Ctx} {m k : Expr}
+        {bm bk : Nat} :
+      Typed d ctx m .map bm → Typed d ctx k .str bk →
+      Typed d ctx (.mapRemove m k) .map bm
   | lenMap {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
       Typed d ctx a .map ba →
       Typed d ctx (.len a) .int 0
@@ -3637,6 +3753,47 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       | world _ _ _ _ => simp [Val.ty] at htm
       | handle _ _ _ => simp [Val.ty] at htm
       | chan _ _ _ _ => simp [Val.ty] at htm
+  | mapRemove _ _ ihm ihk =>
+      refine binary_sound (ihm hwf hstack) (ihk hwf hstack) ?_
+        FuelOut.mapRemoveM
+        (fun _ hva h => FuelOut.mapRemoveK hva h)
+      intro vm hvm hwm vk hvk hwk
+      have htm := valWF_ty hwm
+      have hrm := valWF_region hwm
+      have htk := valWF_ty hwk
+      cases vm with
+      | map r entries =>
+          cases vk with
+          | str q key =>
+              refine Or.inl
+                ⟨.map r (mapRemoveEntries entries key),
+                  by simp [eval, hvm, hvk],
+                  valWF_nonclosure (by simp) rfl (by
+                    simpa [Val.region] using hrm)⟩
+          | int n => simp [Val.ty] at htk
+          | bool b => simp [Val.ty] at htk
+          | vec r' xs => simp [Val.ty] at htk
+          | forge r' a b => simp [Val.ty] at htk
+          | map r' es => simp [Val.ty] at htk
+          | set r' ys => simp [Val.ty] at htk
+          | unit => simp [Val.ty] at htk
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
+          | enum _ _ _ _ => simp [Val.ty] at htk
+          | world _ _ _ _ => simp [Val.ty] at htk
+          | handle _ _ _ => simp [Val.ty] at htk
+          | chan _ _ _ _ => simp [Val.ty] at htk
+      | int n => simp [Val.ty] at htm
+      | bool b => simp [Val.ty] at htm
+      | vec r xs => simp [Val.ty] at htm
+      | str r t => simp [Val.ty] at htm
+      | forge r a b => simp [Val.ty] at htm
+      | set r xs => simp [Val.ty] at htm
+      | unit => simp [Val.ty] at htm
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
+      | enum _ _ _ _ => simp [Val.ty] at htm
+      | world _ _ _ _ => simp [Val.ty] at htm
+      | handle _ _ _ => simp [Val.ty] at htm
+      | chan _ _ _ _ => simp [Val.ty] at htm
   | lenMap _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.len
       intro va hva hwa
@@ -4935,6 +5092,30 @@ theorem map_set_get_example (fuel : Nat) :
           (.strLit "b") (.litInt 0)) =
       some (.int 0) := by
   constructor <;> simp [eval, mapSetEntries, mapLookup]
+
+/-- Map remove, concretely: the removed key reads the
+    default, the other key keeps its value, and
+    removing an absent key changes nothing. -/
+theorem map_remove_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.mapGetOr
+          (.mapRemove (.mapLit [("a", 7), ("b", 9)])
+            (.strLit "a"))
+          (.strLit "a") (.litInt 0)) =
+      some (.int 0) ∧
+    eval fuel 0 [] []
+        (.mapGetOr
+          (.mapRemove (.mapLit [("a", 7), ("b", 9)])
+            (.strLit "a"))
+          (.strLit "b") (.litInt 0)) =
+      some (.int 9) ∧
+    eval fuel 0 [] []
+        (.mapHas
+          (.mapRemove (.mapLit [("a", 7)]) (.strLit "z"))
+          (.strLit "a")) =
+      some (.bool true) := by
+  refine ⟨?_, ?_, ?_⟩ <;>
+    simp [eval, mapRemoveEntries, mapLookup]
 
 /-- Vec set-then-get, concretely: the stored element is
     read back, an untouched index keeps its element, and
