@@ -1,0 +1,22 @@
+// Elements that disagree on the field closure drop the
+// element summary: a later push of a storing handler
+// (even in a branch) means `hs.get(i).score` may be the
+// storing one, XP3009.
+flux saved: Vec<str> = spawn Vec<str> {}
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse main() {
+    shadow hs = spawn Vec<Handler> {}
+    hs.push(spawn Handler { score: |v: Vec<str>| v.len() })
+    shadow c = true
+    if c {
+        hs.push(spawn Handler { score: |v: Vec<str>| { saved = v
+            return v.len() } })
+    }
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam hs.get(0).score(users)
+    }
+}

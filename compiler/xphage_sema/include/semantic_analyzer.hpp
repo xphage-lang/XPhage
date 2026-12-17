@@ -467,6 +467,18 @@ private:
     ASTNodePtr closure_field_lambda_of(const ASTNodePtr& expr);
     void note_field_lambda_literals(Symbol& sym,
                                     const ASTNodePtr& init);
+    // Vec-element closure-field summaries (see
+    // Symbol::elem_field_lambda_literals): seed from a
+    // binding initializer, merge a pushed/stored element
+    // by intersection, and read the visible field lambda
+    // behind `hs.get(i).score` / `shadow a = hs.get(i)`.
+    void note_elem_field_literals(Symbol& sym,
+                                  const ASTNodePtr& init);
+    void merge_elem_field_literals(Symbol& sym,
+                                   const ASTNodePtr& elem);
+    ASTNodePtr elem_field_lambda_of(
+        const ASTNodePtr& get_call,
+        const std::string& field_path);
     // ── Lysogen Phase 6: Echo + FFI safety ───────────────────
     // Syntactic proof pass (runs before body checking, identical
     // for every backend, no runtime cost): a two-bit structural

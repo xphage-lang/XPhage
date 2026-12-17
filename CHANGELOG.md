@@ -25,6 +25,20 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for Vec-element closure chains:
+  when every element a fresh `Vec` may hold agrees on
+  a closure field (visible handlers pushed or stored
+  by index, merged by intersection), `hs.get(0).score`
+  keeps that field's region summary — called in place,
+  extracted as an element (`shadow a = hs.get(0)`) or
+  as the field itself, or supplied to a parameter-field
+  pulse — and a non-storing element closure may read a
+  capsule aggregate. A storing element closure is
+  XP3009, elements that disagree on the field (even a
+  branch push) drop the summary, and an unprovable
+  mutation of the Vec (unknown or mutating callee)
+  drops it too.
+
 - Mechanized multi-payload enum core in the Lean
   fragment: a variant now carries two payloads, an int
   and a bool (the finite-sum / variant form of Harper's

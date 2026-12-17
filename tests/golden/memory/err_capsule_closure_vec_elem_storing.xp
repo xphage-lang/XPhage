@@ -1,0 +1,17 @@
+// A storing closure in a Vec element is a real escape:
+// `hs.get(0).score(users)` summarises by the element's
+// actual field closure, XP3009.
+flux saved: Vec<str> = spawn Vec<str> {}
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse main() {
+    shadow hs = spawn Vec<Handler> {}
+    hs.push(spawn Handler { score: |v: Vec<str>| { saved = v
+        return v.len() } })
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam hs.get(0).score(users)
+    }
+}

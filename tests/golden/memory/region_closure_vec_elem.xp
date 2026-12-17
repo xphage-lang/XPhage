@@ -1,0 +1,28 @@
+// Region inference for Vec-element closure chains: every
+// element a fresh Vec may hold agrees on the field closure
+// (pushed visible handler, extracted element, extracted
+// field, supplied to a parameter-field pulse), so
+// `hs.get(0).score(users)` summarises by that closure and
+// a non-storing one may read a capsule aggregate.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse via(h: Handler) -> pulse(Vec<str>) -> int {
+    return h.score
+}
+pulse main() {
+    shadow h = spawn Handler { score: |v: Vec<str>| v.len() }
+    shadow hs = spawn Vec<Handler> {}
+    hs.push(h)
+    hs.push(h)
+    shadow a = hs.get(0)
+    shadow f = hs.get(1).score
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam hs.get(0).score(users)
+        beam a.score(users)
+        beam f(users)
+        beam via(hs.get(0))(users)
+    }
+}

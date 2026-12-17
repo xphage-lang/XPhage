@@ -1283,6 +1283,12 @@ check_eq "region inference: deep closure field chain reads capsule aggregate" "$
 1
 1"
 check_eq "XP3009 capsule aggregate to storing deep closure field" "$(err_code "$DIR/memory/err_capsule_closure_deep_field_storing.xp")" "XP3009"
+check_eq "region inference: Vec-element closure chain reads capsule aggregate" "$(run "$DIR/memory/region_closure_vec_elem.xp")" "1
+1
+1
+1"
+check_eq "XP3009 capsule aggregate to storing Vec-element closure" "$(err_code "$DIR/memory/err_capsule_closure_vec_elem_storing.xp")" "XP3009"
+check_eq "XP3009 mixed Vec elements lose element closure summary" "$(err_code "$DIR/memory/err_capsule_closure_vec_elem_mixed.xp")" "XP3009"
 check_eq "XP3009 branch-reassigned closure loses region summary at join" "$(err_code "$DIR/memory/err_capsule_closure_branch_reassign.xp")" "XP3009"
 check_eq "XP3009 method storing self on capsule receiver" "$(err_code "$DIR/memory/err_capsule_storing_method.xp")" "XP3009"
 check_eq "--allocation-report shows inferred region signatures" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "forall r")" "5"

@@ -5297,6 +5297,8 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                         if (!stmt->children.empty() && stmt->children[0])
                             note_field_lambda_literals(
                                 *sym, stmt->children[0]);
+                            note_elem_field_literals(
+                                *sym, stmt->children[0]);
                     }
                     if (closure_init && has_explicit_main_ && realm_depth_ == 0) {
                         error("XP2061", stmt->span,
@@ -5381,6 +5383,8 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                                     stmt->children[0]);
                         }
                         note_field_lambda_literals(
+                            sym, stmt->children[0]);
+                        note_elem_field_literals(
                             sym, stmt->children[0]);
                     }
                     // XP3005 provenance: a binding initialised from
@@ -10634,6 +10638,11 @@ ASTNodePtr SemanticAnalyzer::closure_field_lambda_of(
     }
     if (!base || base->kind != NodeKind::CallExpr)
         return nullptr;
+    // Vec-element root: `hs.get(0).score` — every element
+    // the Vec may hold agrees on this field closure.
+    if (ASTNodePtr lam =
+            elem_field_lambda_of(base, field_path))
+        return lam;
     ASTNodePtr supplied = returned_receiver_of(base);
     if (!supplied) return nullptr;
     Symbol tmp;
@@ -10799,6 +10808,24 @@ void SemanticAnalyzer::note_field_lambda_literals(
                             kv.second;
         }
     } else if (init->kind == NodeKind::CallExpr) {
+        // Vec-element extraction: `shadow a = hs.get(0)`
+        // holds an element whose closure fields are the
+        // Vec's element summaries.
+        if (!init->children.empty() && init->children[0] &&
+            init->children[0]->kind ==
+                NodeKind::MemberExpr &&
+            init->children[0]->value == "get" &&
+            !init->children[0]->children.empty() &&
+            init->children[0]->children[0] &&
+            init->children[0]->children[0]->kind ==
+                NodeKind::Identifier) {
+            if (auto* src = symtab_.lookup(
+                    init->children[0]->children[0]->value))
+                if (src->elem_field_tracked)
+                    sym.field_lambda_literals =
+                        src->elem_field_lambda_literals;
+            return;
+        }
         // Returned receiver: `shadow a = h.me()` /
         // `shadow b = pick(h)` holds the supplied value
         // itself, closure fields and summaries included.
@@ -10806,6 +10833,87 @@ void SemanticAnalyzer::note_field_lambda_literals(
                 returned_receiver_of(init))
             note_field_lambda_literals(sym, supplied);
     }
+}
+
+void SemanticAnalyzer::note_elem_field_literals(
+    Symbol& sym, const ASTNodePtr& init) {
+    sym.elem_field_tracked = false;
+    sym.elem_field_seen = false;
+    sym.elem_field_lambda_literals.clear();
+    if (!init) return;
+    if (init->kind == NodeKind::SpawnExpr) {
+        // A fresh Vec spawn holds no elements yet (the
+        // surface form is `spawn Vec<T> {}`; elements
+        // arrive by push), so element summaries may be
+        // built up by intersection from here.
+        std::string base;
+        split_type_args(
+            fntype::strip_qualifiers(init->value), base);
+        if (bare_type_name(base) == "Vec" &&
+            init->children.empty())
+            sym.elem_field_tracked = true;
+    } else if (init->kind == NodeKind::Identifier) {
+        if (auto* src = symtab_.lookup(init->value)) {
+            sym.elem_field_tracked =
+                src->elem_field_tracked;
+            sym.elem_field_seen = src->elem_field_seen;
+            sym.elem_field_lambda_literals =
+                src->elem_field_lambda_literals;
+        }
+    }
+}
+
+void SemanticAnalyzer::merge_elem_field_literals(
+    Symbol& sym, const ASTNodePtr& elem) {
+    if (!sym.elem_field_tracked) return;
+    Symbol tmp;
+    note_field_lambda_literals(tmp, elem);
+    if (!sym.elem_field_seen) {
+        // First element into a provably fresh Vec: adopt
+        // its field summaries.
+        sym.elem_field_lambda_literals =
+            tmp.field_lambda_literals;
+        sym.elem_field_seen = true;
+        return;
+    }
+    // Intersection: a path survives only when the new
+    // element's field is the very same lambda literal
+    // every earlier element agreed on; a differing or
+    // invisible field closure drops the path, so a read
+    // back out can never summarise by the wrong body.
+    for (auto it = sym.elem_field_lambda_literals.begin();
+         it != sym.elem_field_lambda_literals.end();) {
+        auto fit = tmp.field_lambda_literals.find(it->first);
+        if (fit == tmp.field_lambda_literals.end() ||
+            fit->second != it->second)
+            it = sym.elem_field_lambda_literals.erase(it);
+        else
+            ++it;
+    }
+}
+
+ASTNodePtr SemanticAnalyzer::elem_field_lambda_of(
+    const ASTNodePtr& get_call,
+    const std::string& field_path) {
+    if (!get_call ||
+        get_call->kind != NodeKind::CallExpr ||
+        get_call->children.empty() || !get_call->children[0] ||
+        get_call->children[0]->kind !=
+            NodeKind::MemberExpr ||
+        get_call->children[0]->value != "get" ||
+        get_call->children[0]->children.empty() ||
+        !get_call->children[0]->children[0] ||
+        get_call->children[0]->children[0]->kind !=
+            NodeKind::Identifier)
+        return nullptr;
+    auto* sym = symtab_.lookup(
+        get_call->children[0]->children[0]->value);
+    if (!sym || !sym->elem_field_tracked) return nullptr;
+    auto fit =
+        sym->elem_field_lambda_literals.find(field_path);
+    if (fit != sym->elem_field_lambda_literals.end())
+        return fit->second;
+    return nullptr;
 }
 
 SemanticAnalyzer::LambdaRegion
@@ -11129,6 +11237,86 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
             for (size_t i = 1; i < call->children.size(); i++) {
                 std::string o = ref_origin_of(call->children[i]);
                 if (!o.empty()) sym->elem_ref_origins.insert(o);
+            }
+        }
+    }
+    // Vec-element closure-field summaries: a push/store
+    // merges the element by intersection, element-
+    // preserving builtins keep the map, and any other
+    // call that may mutate a tracked Vec (unknown or
+    // mutating callee, mutating method) drops it — a
+    // read back out must never summarise by a closure
+    // some other element may not hold.
+    {
+        bool receiver_tracked_call = false;
+        if (callee->kind == NodeKind::MemberExpr &&
+            !callee->children.empty() &&
+            callee->children[0] &&
+            callee->children[0]->kind ==
+                NodeKind::Identifier) {
+            if (auto* sym = symtab_.lookup(
+                    callee->children[0]->value)) {
+                if (sym->elem_field_tracked) {
+                    receiver_tracked_call = true;
+                    const std::string& m = callee->value;
+                    if ((m == "push" || m == "add") &&
+                        call->children.size() > 1)
+                        merge_elem_field_literals(
+                            *sym, call->children[1]);
+                    else if ((m == "set" ||
+                              m == "insert") &&
+                             call->children.size() > 2)
+                        merge_elem_field_literals(
+                            *sym, call->children[2]);
+                    else if (m == "clear") {
+                        sym->elem_field_lambda_literals
+                            .clear();
+                        sym->elem_field_seen = false;
+                    } else if (m == "get" || m == "len" ||
+                               m == "pop" ||
+                               m == "remove" ||
+                               m == "remove_at" ||
+                               m == "reserve" ||
+                               m == "sort" ||
+                               m == "reverse" ||
+                               m == "contains" ||
+                               m == "is_empty" ||
+                               m == "first" || m == "last") {
+                        // Element-preserving read or
+                        // removal: remaining elements
+                        // still agree.
+                    } else {
+                        sym->elem_field_tracked = false;
+                        sym->elem_field_lambda_literals
+                            .clear();
+                    }
+                }
+            }
+        }
+        if (!receiver_tracked_call) {
+            const PulseSummary* cs =
+                summary_for_call(callee);
+            for (size_t i = 1; i < call->children.size();
+                 i++) {
+                auto& arg = call->children[i];
+                if (!arg ||
+                    arg->kind != NodeKind::Identifier)
+                    continue;
+                auto* sym = symtab_.lookup(arg->value);
+                if (!sym || !sym->elem_field_tracked)
+                    continue;
+                int pi = (int)i - 1;
+                bool safe = cs && cs->known &&
+                    !cs->calls_unknown &&
+                    !cs->mutates_params.count(pi) &&
+                    !cs->escapes_params.count(pi) &&
+                    !cs->stores_params.count(pi) &&
+                    !cs->stores_params_via_closure
+                         .count(pi);
+                if (!safe) {
+                    sym->elem_field_tracked = false;
+                    sym->elem_field_lambda_literals.clear();
+                }
             }
         }
     }
@@ -12211,6 +12399,19 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
             }
     }
     if (!compound && target &&
+        target->kind == NodeKind::IndexExpr &&
+        !target->children.empty() && target->children[0] &&
+        target->children[0]->kind ==
+            NodeKind::Identifier) {
+        // `hs[i] = elem` replaces one element: the
+        // element summaries intersect with the stored
+        // element, like a push.
+        if (auto* root_sym = symtab_.lookup(
+                target->children[0]->value))
+            merge_elem_field_literals(*root_sym,
+                                      n->children[1]);
+    }
+    if (!compound && target &&
         (target->kind == NodeKind::MemberExpr ||
          target->kind == NodeKind::IndexExpr)) {
         std::string place = place_path_of(target);
@@ -12233,10 +12434,15 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
             // lambda region summary no longer applies.
             sym->lambda_literal = nullptr;
             sym->field_lambda_literals.clear();
+            sym->elem_field_tracked = false;
+            sym->elem_field_seen = false;
+            sym->elem_field_lambda_literals.clear();
             if (cond_depth_ == 0) {
                 sym->lambda_literal =
                     visible_lambda_of(n->children[1]);
                 note_field_lambda_literals(
+                    *sym, n->children[1]);
+                note_elem_field_literals(
                     *sym, n->children[1]);
             }
             sym->moved = false;

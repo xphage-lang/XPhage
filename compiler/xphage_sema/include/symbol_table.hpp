@@ -150,6 +150,24 @@ struct Symbol {
     // region summary. Reassigning the field or the whole
     // binding clears the entry.
     std::map<std::string, ASTNodePtr> field_lambda_literals;
+    // Vec-element form of the same summary: when every
+    // element this Vec binding may hold is visible and
+    // agrees on a closure field (`hs.push(spawn Handler
+    // { score: |..| .. })` and no other element shape),
+    // `hs.get(i).score(..)` summarises by that field
+    // closure. Element-insensitive like the Andersen-lite
+    // store set above: a pushed/stored element whose
+    // field closure differs (or is not visible) drops
+    // that path, and an unprovable mutation of the Vec
+    // drops the whole map. `elem_field_tracked` separates
+    // a provably-empty/consistent Vec from one whose
+    // elements were never visible (a parameter, a call
+    // result): only the former may gain summaries by
+    // push.
+    bool elem_field_tracked = false;
+    bool elem_field_seen = false; // an element was merged
+    std::map<std::string, ASTNodePtr>
+        elem_field_lambda_literals;
     std::optional<FunctionSig> fn_sig; // populated when kind == Function
     // Populated when kind == Type or kind == Enum and the forge/enum
     // is generic (`forge Box<T> { ... }`, `enum Option<T> { ... }`).
