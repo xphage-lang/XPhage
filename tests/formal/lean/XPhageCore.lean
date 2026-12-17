@@ -14,9 +14,18 @@ after set is proved), and first-order pulse calls: `recCall` defines and calls a
 one-argument pulse (plain/`own`/`ref`/`mut_ref` argument
 mode) whose body captures the defining environment by
 snapshot and may call itself with `recur`; recursion is
-bounded by evaluation fuel.  Closures are not first-class
-values in this fragment yet — capture is lexical, through
-the call frame.  While and recursion are
+bounded by evaluation fuel, and first-class closures:
+`lam` builds a closure value capturing its environment
+and call stack by snapshot, `app` applies a closure
+value (let-bound, returned, or passed as an argument —
+higher-order application included) consuming one step
+of fuel.  Closure soundness uses a step-indexed logical
+relation (`ValWF`): at index `n + 1` a closure value's
+body is typed over its captured context and its captured
+environment and stack are well-formed at index `n`, the
+index `app` spends — the Appel–McAllester step-indexing
+idea (TOPLAS 2001; Dreyer–Ahmed–Birkedal, LMCS 2011),
+in this fragment's own form.  While and recursion are
 progress-or-fuel-exhausted: soundness is a disjunction
 with `FuelOut`, never a termination claim.  A `ref`/
 `mut_ref` call may not return a value from a region deeper
@@ -47,6 +56,10 @@ inductive Ty where
       bound, result type and region bound.  No value has
       this type; it only names a callable frame. -/
   | fun (ta : Ty) (ba : Nat) (tb : Ty) (bb : Nat)
+  /-- First-class closure type: argument type and region
+      bound, result type and region bound.  Unlike `fun`,
+      values (closures) have this type. -/
+  | closure (ta : Ty) (ba : Nat) (tb : Ty) (bb : Nat)
   deriving DecidableEq, Repr
 
 def Ty.isFun : Ty → Bool
@@ -58,15 +71,87 @@ inductive Mode where
   | own | ref | mutRef
   deriving DecidableEq, Repr
 
-inductive Val where
-  | int (n : Int)
-  | bool (b : Bool)
-  | vec (region : Nat) (xs : List Int)
-  | str (region : Nat) (s : String)
-  | forge (region : Nat) (a : Int) (b : Bool)
-  | map (region : Nat) (entries : List (String × Int))
+
+inductive Expr where
+  | litInt (n : Int)
+  | litBool (b : Bool)
   | unit
+  | vecLit (xs : List Int)
+  | strLit (s : String)
+  | concat (a b : Expr)
+  | recLit (a b : Expr)
+  | fieldA (a : Expr)
+  | fieldB (a : Expr)
+  | mapLit (entries : List (String × Int))
+  | mapSet (m k v : Expr)
+  | mapGetOr (m k dflt : Expr)
+  | mapHas (m k : Expr)
+  | var (x : String)
+  | add (a b : Expr)
+  | len (a : Expr)
+  | push (a b : Expr)
+  | ifE (c t e : Expr)
+  | letIn (x : String) (a b : Expr)
+  | seq (a b : Expr)
+  | capsule (a : Expr)
+  | probe (s : Expr) (l1 : Int) (e1 : Expr) (l2 : Int)
+      (e2 w : Expr)
+  | whileFuel (fuel : Nat) (c b : Expr)
+  /-- Define pulse `f` with parameter `x` and call it once;
+      the body captures the current environment. -/
+  | recCall (mode : Mode) (f x : String) (body arg : Expr)
+  /-- Recursive call of the enclosing pulse `f`. -/
+  | recur (f : String) (arg : Expr)
+  /-- First-class closure: capture the current environment
+      and stack by snapshot; the body runs at the defining
+      capsule depth when applied.  The signature is the
+      elaborated closure type (inference itself is the
+      compiler's region summary, not modelled here). -/
+  | lam (ta : Ty) (ba : Nat) (tb : Ty) (bb : Nat)
+      (x : String) (body : Expr)
+  /-- Apply a closure value; consumes one step of fuel. -/
+  | app (f a : Expr)
   deriving Repr
+
+abbrev Ctx := List (String × Ty × Nat)
+
+/- Values and call frames are mutually recursive: a
+    closure value captures an environment of values and a
+    stack of frames; a frame captures the same.  A closure
+    carries its signature (so `Val.ty` is its closure
+    type), the capsule depth it was defined at (its body
+    allocates there, like a frame), and its region (the
+    defining depth: a closure created inside a capsule
+    cannot be the capsule's result). -/
+mutual
+  inductive Val where
+    | int (n : Int)
+    | bool (b : Bool)
+    | vec (region : Nat) (xs : List Int)
+    | str (region : Nat) (s : String)
+    | forge (region : Nat) (a : Int) (b : Bool)
+    | map (region : Nat) (entries : List (String × Int))
+    | unit
+    | closure (region depth : Nat) (param : String)
+        (body : Expr) (capEnv : List (String × Val))
+        (capStack : List Frame)
+        (ta : Ty) (ba : Nat) (tb : Ty) (bb : Nat)
+
+  /-- A call frame: the pulse body plus the environment and
+      stack it captured at its definition, and the capsule
+      depth it allocates its result in. -/
+  structure Frame where
+    name : String
+    param : String
+    body : Expr
+    capEnv : List (String × Val)
+    capStack : List Frame
+    depth : Nat
+end
+
+abbrev Env := List (String × Val)
+abbrev Stack := List Frame
+
 
 def Val.ty : Val → Ty
   | .int _ => .int
@@ -76,6 +161,7 @@ def Val.ty : Val → Ty
   | .forge _ _ _ => .forge
   | .map _ _ => .map
   | .unit => .unit
+  | .closure _ _ _ _ _ _ ta ba tb bb => .closure ta ba tb bb
 
 /-- Capsule depth that allocated the value; scalars live in
     region 0 and cross every capsule boundary by copy. -/
@@ -84,6 +170,7 @@ def Val.region : Val → Nat
   | .str r _ => r
   | .forge r _ _ => r
   | .map r _ => r
+  | .closure r _ _ _ _ _ _ _ _ _ => r
   | _ => 0
 
 /-- Association-list map core: lookup is first-match. -/
@@ -126,55 +213,6 @@ theorem mapLookup_set_other (entries : List (String × Int))
         · subst ho; simp [mapSetEntries, mapLookup, hk]
         · simp [mapSetEntries, mapLookup, hk, ho, ih]
 
-inductive Expr where
-  | litInt (n : Int)
-  | litBool (b : Bool)
-  | unit
-  | vecLit (xs : List Int)
-  | strLit (s : String)
-  | concat (a b : Expr)
-  | recLit (a b : Expr)
-  | fieldA (a : Expr)
-  | fieldB (a : Expr)
-  | mapLit (entries : List (String × Int))
-  | mapSet (m k v : Expr)
-  | mapGetOr (m k dflt : Expr)
-  | mapHas (m k : Expr)
-  | var (x : String)
-  | add (a b : Expr)
-  | len (a : Expr)
-  | push (a b : Expr)
-  | ifE (c t e : Expr)
-  | letIn (x : String) (a b : Expr)
-  | seq (a b : Expr)
-  | capsule (a : Expr)
-  | probe (s : Expr) (l1 : Int) (e1 : Expr) (l2 : Int)
-      (e2 w : Expr)
-  | whileFuel (fuel : Nat) (c b : Expr)
-  /-- Define pulse `f` with parameter `x` and call it once;
-      the body captures the current environment. -/
-  | recCall (mode : Mode) (f x : String) (body arg : Expr)
-  /-- Recursive call of the enclosing pulse `f`. -/
-  | recur (f : String) (arg : Expr)
-  deriving Repr
-
-abbrev Env := List (String × Val)
-/-- name, type, region bound of the bound value -/
-abbrev Ctx := List (String × Ty × Nat)
-
-/-- A call frame: the pulse body plus the environment and
-    stack it captured at its definition, and the capsule
-    depth it allocates its result in. -/
-structure Frame where
-  name : String
-  param : String
-  body : Expr
-  capEnv : Env
-  capStack : List Frame
-  depth : Nat
-
-abbrev Stack := List Frame
-
 def lookupFrame : Stack → String → Option Frame
   | [], _ => none
   | fr :: rest, f =>
@@ -189,7 +227,7 @@ def lookupCtx : Ctx → String → Option (Ty × Nat)
   | (y, t, r) :: rest, x => if y = x then some (t, r) else lookupCtx rest x
 
 /-- Big-step evaluation.  `fuel` bounds recursive calls
-    (`recur` consumes one); every other construct passes it
+    (`recur` and `app` consume one); every other construct passes it
     through, and `whileFuel` carries its own fuel.  `d` is
     the capsule depth: `vecLit` allocates in the current
     region, `capsule` evaluates its body one region deeper,
@@ -302,6 +340,16 @@ def eval : Nat → Nat → Env → Stack → Expr → Option Val
           eval fuel fr.depth ((fr.param, v) :: fr.capEnv)
             (fr :: fr.capStack) fr.body
       | _, _ => none
+  | _, d, env, stack, .lam ta ba tb bb x body =>
+      some (.closure d d x body env stack ta ba tb bb)
+  | 0, _, _, _, .app _ _ => none
+  | fuel + 1, d, env, stack, .app f a =>
+      match eval (fuel + 1) d env stack f,
+          eval (fuel + 1) d env stack a with
+      | some (.closure _ depth param body capEnv capStack
+          _ _ _ _), some v =>
+          eval fuel depth ((param, v) :: capEnv) capStack body
+      | _, _ => none
 termination_by fuel _ _ _ e => (fuel, sizeOf e)
 decreasing_by
   all_goals
@@ -310,7 +358,9 @@ decreasing_by
        | (apply Prod.Lex.left; omega)
        | (apply Prod.Lex.right; omega))
 
-/-- No `whileFuel` or call anywhere inside: progress is then
+/-- No `whileFuel`, call or application anywhere inside
+    (a `lam` body is not run by creating the closure):
+    progress is then
     unconditional (see `soundness_whileFree`). -/
 def whileFree : Expr → Bool
   | .litInt _ => true
@@ -339,6 +389,8 @@ def whileFree : Expr → Bool
   | .whileFuel _ _ _ => false
   | .recCall _ _ _ _ _ => false
   | .recur _ _ => false
+  | .lam _ _ _ _ _ _ => true
+  | .app _ _ => false
 
 /-- Evaluation ran out of fuel on the path actually taken:
     while fuel, or recursion fuel at a `recur`.  This is
@@ -522,13 +574,290 @@ inductive FuelOut : Nat → Nat → Env → Stack → Expr → Prop where
         (fr :: fr.capStack) fr.body →
       FuelOut (fuel + 1) d env stack (.recur f arg)
 
-/-- Soundness result: a value of the right type within the
-    region bound, or fuel exhaustion on the taken path. -/
-abbrev SoundRes (fuel d : Nat) (env : Env) (stack : Stack)
-    (e : Expr) (ty : Ty) (bound : Nat) : Prop :=
-  (∃ v, eval fuel d env stack e = some v ∧ v.ty = ty ∧
-      v.region ≤ bound) ∨
-    FuelOut fuel d env stack e
+  | appZero {d : Nat} {env : Env} {stack : Stack}
+      {f a : Expr} :
+      FuelOut 0 d env stack (.app f a)
+  | appF {fuel d : Nat} {env : Env} {stack : Stack}
+      {f a : Expr} :
+      FuelOut (fuel + 1) d env stack f →
+      FuelOut (fuel + 1) d env stack (.app f a)
+  | appArg {fuel d : Nat} {env : Env} {stack : Stack}
+      {f a : Expr} {v : Val} :
+      eval (fuel + 1) d env stack f = some v →
+      FuelOut (fuel + 1) d env stack a →
+      FuelOut (fuel + 1) d env stack (.app f a)
+  | appBody {fuel d : Nat} {env : Env} {stack : Stack}
+      {f a : Expr} {v : Val}
+      {region depth : Nat} {param : String} {body : Expr}
+      {capEnv : Env} {capStack : Stack}
+      {ta : Ty} {ba : Nat} {tb : Ty} {bb : Nat} :
+      eval (fuel + 1) d env stack f =
+        some (.closure region depth param body capEnv
+          capStack ta ba tb bb) →
+      eval (fuel + 1) d env stack a = some v →
+      FuelOut fuel depth ((param, v) :: capEnv) capStack
+        body →
+      FuelOut (fuel + 1) d env stack (.app f a)
+
+theorem fuelOut_eval_none {fuel d : Nat} {env : Env}
+    {stack : Stack} {e : Expr}
+    (h : FuelOut fuel d env stack e) :
+    eval fuel d env stack e = none := by
+  induction h with
+  | whileCond hf ih =>
+      rename_i fuel d f env stack c b
+      cases f <;> simp [eval, ih]
+  | _ => simp_all [eval]
+
+/-- More fuel, same result: evaluation is monotone in the
+    step index.  This is what lets an application or
+    recursive call (which spends one step) return a value
+    well-formed at the caller's index. -/
+theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
+    {stack : Stack} {e : Expr} {v : Val},
+    eval fuel d env stack e = some v →
+    eval (fuel + 1) d env stack e = some v := by
+  intro fuel
+  induction fuel using Nat.strongRecOn with
+  | ind fuel ihfuel =>
+      intro d env stack e v h
+      induction e generalizing d env stack v with
+      | litInt n => simpa [eval] using h
+      | litBool b => simpa [eval] using h
+      | unit => simpa [eval] using h
+      | vecLit xs => simpa [eval] using h
+      | strLit s => simpa [eval] using h
+      | var x => simpa [eval] using h
+      | mapLit entries => simpa [eval] using h
+      | lam ta ba tb bb x body => simpa [eval] using h
+      | concat a b iha ihb =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va =>
+              cases hb : eval fuel d env stack b with
+              | none => simp [ha, hb] at h
+              | some vb =>
+                  rw [iha ha, ihb hb]; rw [ha, hb] at h; exact h
+      | recLit a b iha ihb =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va =>
+              cases hb : eval fuel d env stack b with
+              | none => simp [ha, hb] at h
+              | some vb =>
+                  rw [iha ha, ihb hb]; rw [ha, hb] at h; exact h
+      | fieldA a iha =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va => rw [iha ha]; rw [ha] at h; exact h
+      | fieldB a iha =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va => rw [iha ha]; rw [ha] at h; exact h
+      | add a b iha ihb =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va =>
+              cases hb : eval fuel d env stack b with
+              | none => simp [ha, hb] at h
+              | some vb =>
+                  rw [iha ha, ihb hb]; rw [ha, hb] at h; exact h
+      | len a iha =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va => rw [iha ha]; rw [ha] at h; exact h
+      | push a b iha ihb =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va =>
+              cases hb : eval fuel d env stack b with
+              | none => simp [ha, hb] at h
+              | some vb =>
+                  rw [iha ha, ihb hb]; rw [ha, hb] at h; exact h
+      | mapSet m k val ihm ihk ihv =>
+          simp only [eval] at h ⊢
+          cases hm : eval fuel d env stack m with
+          | none => simp [hm] at h
+          | some vm =>
+              cases hk : eval fuel d env stack k with
+              | none => simp [hm, hk] at h
+              | some vk =>
+                  cases hv : eval fuel d env stack val with
+                  | none => simp [hm, hk, hv] at h
+                  | some vv =>
+                      rw [ihm hm, ihk hk, ihv hv]
+                      rw [hm, hk, hv] at h; exact h
+      | mapGetOr m k dflt ihm ihk ihd =>
+          simp only [eval] at h ⊢
+          cases hm : eval fuel d env stack m with
+          | none => simp [hm] at h
+          | some vm =>
+              cases hk : eval fuel d env stack k with
+              | none => simp [hm, hk] at h
+              | some vk =>
+                  cases hd : eval fuel d env stack dflt with
+                  | none => simp [hm, hk, hd] at h
+                  | some vd =>
+                      rw [ihm hm, ihk hk, ihd hd]
+                      rw [hm, hk, hd] at h; exact h
+      | mapHas m k ihm ihk =>
+          simp only [eval] at h ⊢
+          cases hm : eval fuel d env stack m with
+          | none => simp [hm] at h
+          | some vm =>
+              cases hk : eval fuel d env stack k with
+              | none => simp [hm, hk] at h
+              | some vk =>
+                  rw [ihm hm, ihk hk]; rw [hm, hk] at h; exact h
+      | ifE c t e ihc iht ihe =>
+          simp only [eval] at h ⊢
+          cases hc : eval fuel d env stack c with
+          | none => simp [hc] at h
+          | some vc =>
+              rw [ihc hc]; rw [hc] at h
+              cases vc with
+              | bool bb =>
+                  cases bb with
+                  | true => exact iht h
+                  | false => exact ihe h
+              | int n => simp at h
+              | vec r xs => simp at h
+              | str r s => simp at h
+              | forge r a b => simp at h
+              | map r entries => simp at h
+              | unit => simp at h
+              | closure _ _ _ _ _ _ _ _ _ _ => simp at h
+      | letIn x a b iha ihb =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va =>
+              rw [iha ha]; rw [ha] at h; exact ihb h
+      | seq a b iha ihb =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va =>
+              rw [iha ha]; rw [ha] at h; exact ihb h
+      | capsule a iha =>
+          simp only [eval] at h ⊢
+          exact iha h
+      | probe s l1 e1 l2 e2 w ihs ih1 ih2 ihw =>
+          simp only [eval] at h ⊢
+          cases hs : eval fuel d env stack s with
+          | none => simp [hs] at h
+          | some vs =>
+              rw [ihs hs]; rw [hs] at h
+              cases vs with
+              | int n =>
+                  by_cases h1 : n = l1
+                  · simp only [h1, ite_true] at h ⊢
+                    exact ih1 h
+                  · by_cases h2 : n = l2
+                    · subst h2
+                      simp only [h1, ite_true, ite_false] at h ⊢
+                      exact ih2 h
+                    · simp only [h1, h2, ite_false] at h ⊢
+                      exact ihw h
+              | bool b => simp at h
+              | vec r xs => simp at h
+              | str r s' => simp at h
+              | forge r a b => simp at h
+              | map r entries => simp at h
+              | unit => simp at h
+              | closure _ _ _ _ _ _ _ _ _ _ => simp at h
+      | whileFuel wf c b ihc ihb =>
+          have aux : ∀ (f : Nat) {v : Val},
+              eval fuel d env stack (.whileFuel f c b) =
+                some v →
+              eval (fuel + 1) d env stack
+                  (.whileFuel f c b) = some v := by
+            intro f
+            induction f with
+            | zero =>
+                intro v hv
+                simp only [eval] at hv ⊢
+                cases hc : eval fuel d env stack c with
+                | none => simp [hc] at hv
+                | some vc =>
+                    rw [ihc hc]; rw [hc] at hv; exact hv
+            | succ f ihf =>
+                intro v hv
+                simp only [eval] at hv ⊢
+                cases hc : eval fuel d env stack c with
+                | none => simp [hc] at hv
+                | some vc =>
+                    rw [ihc hc]; rw [hc] at hv
+                    cases vc with
+                    | bool bb =>
+                        cases bb with
+                        | false => exact hv
+                        | true =>
+                            cases hb : eval fuel d env stack b with
+                            | none => simp [hb] at hv
+                            | some vb =>
+                                rw [ihb hb]; rw [hb] at hv
+                                exact ihf hv
+                    | int n => simp at hv
+                    | vec r xs => simp at hv
+                    | str r s => simp at hv
+                    | forge r a b' => simp at hv
+                    | map r entries => simp at hv
+                    | unit => simp at hv
+                    | closure _ _ _ _ _ _ _ _ _ _ => simp at hv
+          exact aux wf h
+      | recCall mode f x body arg ihbody iharg =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack arg with
+          | none => simp [ha] at h
+          | some va =>
+              rw [iharg ha]; rw [ha] at h; exact ihbody h
+      | recur f arg iharg =>
+          cases fuel with
+          | zero => simp [eval] at h
+          | succ fuel =>
+              simp only [eval] at h ⊢
+              cases ha : eval (fuel + 1) d env stack arg with
+              | none => simp [ha] at h
+              | some va =>
+                  cases hfr : lookupFrame stack f with
+                  | none => simp [ha, hfr] at h
+                  | some fr =>
+                      rw [iharg ha]
+                      rw [ha, hfr] at h
+                      exact ihfuel fuel (Nat.lt_succ_self fuel) h
+      | app f a ihf iha =>
+          cases fuel with
+          | zero => simp [eval] at h
+          | succ fuel =>
+              simp only [eval] at h ⊢
+              cases hf : eval (fuel + 1) d env stack f with
+              | none => simp [hf] at h
+              | some vf =>
+                  cases ha : eval (fuel + 1) d env stack a with
+                  | none => simp [hf, ha] at h
+                  | some va =>
+                      rw [ihf hf, iha ha]
+                      rw [hf, ha] at h
+                      cases vf with
+                      | closure region depth param body capEnv
+                          capStack ta ba tb bb =>
+                          exact ihfuel fuel
+                            (Nat.lt_succ_self fuel) h
+                      | int n => simp at h
+                      | bool b => simp at h
+                      | vec r xs => simp at h
+                      | str r s => simp at h
+                      | forge r a' b => simp at h
+                      | map r entries => simp at h
+                      | unit => simp at h
 
 theorem fuelOut_contains_while {fuel d : Nat} {env : Env}
     {stack : Stack} {e : Expr}
@@ -645,21 +974,391 @@ inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
       lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
       Typed d ctx arg ta barg → barg ≤ ba →
       Typed d ctx (.recur f arg) tb bb
+  /-- Closure creation: the body is typed over the captured
+      context with the parameter in scope, at the defining
+      depth.  The closure value's region bound is that
+      depth, so a closure created inside a capsule cannot
+      be the capsule's result (XP3009 for closures). -/
+  | lam {d : Nat} {ctx : Ctx} {ta tb : Ty} {ba bb : Nat}
+        {x : String} {body : Expr} :
+      Typed d ((x, ta, ba) :: ctx) body tb bb →
+      Typed d ctx (.lam ta ba tb bb x body)
+        (.closure ta ba tb bb) d
+  /-- Application: the argument region must fit the closure
+      signature's parameter bound; the result bound is the
+      signature's result bound, wherever the closure was
+      created or forwarded through. -/
+  | app {d : Nat} {ctx : Ctx} {f a : Expr}
+        {ta tb : Ty} {ba bb bf barg : Nat} :
+      Typed d ctx f (.closure ta ba tb bb) bf →
+      Typed d ctx a ta barg → barg ≤ ba →
+      Typed d ctx (.app f a) tb bb
 
-/-- Environment agrees with the context: every binding is
-    present, correctly typed, and within its region bound. -/
-def EnvWF (ctx : Ctx) (env : Env) : Prop :=
-  ∀ x ty r, lookupCtx ctx x = some (ty, r) →
-    ty.isFun = false →
-    ∃ v, lookupVal env x = some v ∧ v.ty = ty ∧ v.region ≤ r
+/-- Step-indexed well-formedness, as one recursion on the
+    index returning the three predicates together (they
+    are mutually dependent through closures):
+
+    - `ValWFAt n v ty bound`: `v` has type `ty`, region
+      within `bound`, and — the logical-relation clause —
+      if `v` is a closure and `n = m + 1`, its body is
+      typed over some captured context whose environment
+      and stack are well-formed at index `m`, the index
+      an application spends.  At index 0 only type and
+      region are claimed (no application can run).
+    - `EnvWFAt n ctx env`: every non-pulse binding in
+      `ctx` is present in `env` with a `ValWFAt n` value.
+    - `StackWFAt n ctx stack`: at `n = m + 1`, every
+      pulse signature in `ctx` resolves to a frame whose
+      body is typed over its captured context, whose
+      captured environment is `EnvWFAt m` and captured
+      stack is `StackWFAt m`.
+
+    Step-indexing (Appel–McAllester, TOPLAS 2001;
+    Dreyer–Ahmed–Birkedal, LMCS 2011) is the standard way
+    to make the closure clause a legitimate definition
+    despite closures capturing closures.  In this fragment
+    capture is by snapshot of finite values, so the
+    relation also has a least-fixed-point form (`ValWF`
+    below, a mutual inductive predicate) and every
+    `ValWF` value is in the step-indexed relation at
+    every index (`valWF_at`): the index is never the
+    limiting factor, evaluation fuel is. -/
+def wfAt : Nat → (Val → Ty → Nat → Prop) ×
+    (Ctx → Env → Prop) × (Ctx → Stack → Prop)
+  | 0 =>
+      (fun v ty bound => v.ty = ty ∧ v.region ≤ bound,
+       fun ctx env => ∀ x ty r,
+         lookupCtx ctx x = some (ty, r) →
+         ty.isFun = false →
+         ∃ v, lookupVal env x = some v ∧ v.ty = ty ∧
+           v.region ≤ r,
+       fun _ _ => True)
+  | n + 1 =>
+      let vw : Val → Ty → Nat → Prop := fun v ty bound =>
+        v.ty = ty ∧ v.region ≤ bound ∧
+        ∀ region depth param body capEnv capStack
+            ta ba tb bb,
+          v = .closure region depth param body capEnv
+            capStack ta ba tb bb →
+          ty = .closure ta ba tb bb →
+          ∃ capCtx,
+            Typed depth ((param, ta, ba) :: capCtx) body
+              tb bb ∧
+            (wfAt n).2.1 capCtx capEnv ∧
+            (wfAt n).2.2 capCtx capStack
+      let ew : Ctx → Env → Prop := fun ctx env =>
+        ∀ x ty r, lookupCtx ctx x = some (ty, r) →
+          ty.isFun = false →
+          ∃ v, lookupVal env x = some v ∧ vw v ty r
+      let sw : Ctx → Stack → Prop := fun ctx stack =>
+        ∀ f ta ba tb bb,
+          lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
+          ∃ (fr : Frame), ∃ capCtx,
+            lookupFrame stack f = some fr ∧
+            Typed fr.depth
+              ((f, .fun ta ba tb bb, 0) ::
+                (fr.param, ta, ba) :: capCtx) fr.body tb bb ∧
+            (wfAt n).2.1 capCtx fr.capEnv ∧
+            (wfAt n).2.2 capCtx fr.capStack
+      (vw, ew, sw)
+
+/-- Step-indexed value relation (see `wfAt`). -/
+def ValWFAt (n : Nat) : Val → Ty → Nat → Prop := (wfAt n).1
+
+/-- Step-indexed environment well-formedness. -/
+def EnvWFAt (n : Nat) : Ctx → Env → Prop := (wfAt n).2.1
+
+/-- Step-indexed stack well-formedness. -/
+def StackWFAt (n : Nat) : Ctx → Stack → Prop := (wfAt n).2.2
+
+theorem valWFAt_zero {v : Val} {ty : Ty} {bound : Nat} :
+    ValWFAt 0 v ty bound ↔ v.ty = ty ∧ v.region ≤ bound := by
+  simp [ValWFAt, wfAt]
+
+theorem valWFAt_succ {n : Nat} {v : Val} {ty : Ty}
+    {bound : Nat} :
+    ValWFAt (n + 1) v ty bound ↔
+      v.ty = ty ∧ v.region ≤ bound ∧
+      ∀ region depth param body capEnv capStack ta ba tb bb,
+        v = .closure region depth param body capEnv
+          capStack ta ba tb bb →
+        ty = .closure ta ba tb bb →
+        ∃ capCtx,
+          Typed depth ((param, ta, ba) :: capCtx) body
+            tb bb ∧
+          EnvWFAt n capCtx capEnv ∧
+          StackWFAt n capCtx capStack := by
+  simp [ValWFAt, EnvWFAt, StackWFAt, wfAt]
+
+theorem envWFAt_zero {ctx : Ctx} {env : Env} :
+    EnvWFAt 0 ctx env ↔ ∀ x ty r,
+      lookupCtx ctx x = some (ty, r) →
+      ty.isFun = false →
+      ∃ v, lookupVal env x = some v ∧ v.ty = ty ∧
+        v.region ≤ r := by
+  simp [EnvWFAt, wfAt]
+
+theorem envWFAt_succ {n : Nat} {ctx : Ctx} {env : Env} :
+    EnvWFAt (n + 1) ctx env ↔ ∀ x ty r,
+      lookupCtx ctx x = some (ty, r) →
+      ty.isFun = false →
+      ∃ v, lookupVal env x = some v ∧
+        ValWFAt (n + 1) v ty r := by
+  simp [EnvWFAt, ValWFAt, wfAt]
+
+theorem stackWFAt_zero {ctx : Ctx} {stack : Stack} :
+    StackWFAt 0 ctx stack ↔ True := by
+  simp [StackWFAt, wfAt]
+
+theorem stackWFAt_succ {n : Nat} {ctx : Ctx} {stack : Stack} :
+    StackWFAt (n + 1) ctx stack ↔
+      ∀ f ta ba tb bb,
+        lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
+        ∃ (fr : Frame), ∃ capCtx,
+          lookupFrame stack f = some fr ∧
+          Typed fr.depth
+            ((f, .fun ta ba tb bb, 0) ::
+              (fr.param, ta, ba) :: capCtx) fr.body tb bb ∧
+          EnvWFAt n capCtx fr.capEnv ∧
+          StackWFAt n capCtx fr.capStack := by
+  simp [StackWFAt, EnvWFAt, wfAt]
+
+/- The logical relation, least-fixed-point form: a value
+    is well-formed when it has the right type and region
+    and, if it is a closure, its body is typed over a
+    captured context whose environment and stack are
+    well-formed.  Capture is by snapshot of finite values,
+    so this mutual inductive definition is legitimate and
+    `valWF_at` below shows it lands in the step-indexed
+    relation at every index.  The witness inductives are
+    how the environment/stack clauses avoid nested
+    existentials over the recursive predicates. -/
+mutual
+  inductive ValWF : Val → Ty → Nat → Prop where
+    | nonclosure {v : Val} {ty : Ty} {bound : Nat}
+        (hnot : ∀ region depth param body capEnv capStack
+          ta ba tb bb,
+          v ≠ .closure region depth param body capEnv
+            capStack ta ba tb bb)
+        (hty : v.ty = ty) (hr : v.region ≤ bound) :
+        ValWF v ty bound
+    | closure {region depth : Nat} {param : String}
+        {body : Expr} {capEnv : Env} {capStack : Stack}
+        {capCtx : Ctx} {ta tb : Ty} {ba bb bound : Nat}
+        (hbody : Typed depth ((param, ta, ba) :: capCtx)
+          body tb bb)
+        (henv : EnvWF capCtx capEnv)
+        (hcap : StackWF capCtx capStack)
+        (hr : region ≤ bound) :
+        ValWF (.closure region depth param body capEnv
+            capStack ta ba tb bb)
+          (.closure ta ba tb bb) bound
+  inductive EnvWF : Ctx → Env → Prop where
+    | intro {ctx : Ctx} {env : Env}
+        (h : ∀ x ty r, lookupCtx ctx x = some (ty, r) →
+          ty.isFun = false → EnvWitness env x ty r) :
+        EnvWF ctx env
+  inductive EnvWitness : Env → String → Ty → Nat → Prop where
+    | mk {env : Env} {x : String} {ty : Ty} {r : Nat}
+        (v : Val) (hv : lookupVal env x = some v)
+        (hw : ValWF v ty r) : EnvWitness env x ty r
+  inductive StackWF : Ctx → Stack → Prop where
+    | intro {ctx : Ctx} {stack : Stack}
+        (h : ∀ f ta ba tb bb,
+          lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
+          FrameWitness stack f ta ba tb bb) :
+        StackWF ctx stack
+  inductive FrameWitness :
+      Stack → String → Ty → Nat → Ty → Nat → Prop where
+    | mk {stack : Stack} {f : String}
+        {ta tb : Ty} {ba bb : Nat}
+        (fr : Frame) (capCtx : Ctx)
+        (hfr : lookupFrame stack f = some fr)
+        (hbody : Typed fr.depth
+          ((f, .fun ta ba tb bb, 0) ::
+            (fr.param, ta, ba) :: capCtx) fr.body tb bb)
+        (henv : EnvWF capCtx fr.capEnv)
+        (hcap : StackWF capCtx fr.capStack) :
+        FrameWitness stack f ta ba tb bb
+end
+
+theorem envWF_elim {ctx : Ctx} {env : Env}
+    (h : EnvWF ctx env) :
+    ∀ x ty r, lookupCtx ctx x = some (ty, r) →
+      ty.isFun = false →
+      ∃ v, lookupVal env x = some v ∧ ValWF v ty r := by
+  intro x ty r hx hfun
+  cases h with
+  | intro h =>
+      cases h x ty r hx hfun with
+      | mk v hv hw => exact ⟨v, hv, hw⟩
+
+theorem envWF_intro {ctx : Ctx} {env : Env}
+    (h : ∀ x ty r, lookupCtx ctx x = some (ty, r) →
+      ty.isFun = false →
+      ∃ v, lookupVal env x = some v ∧ ValWF v ty r) :
+    EnvWF ctx env := by
+  apply EnvWF.intro
+  intro x ty r hx hfun
+  obtain ⟨v, hv, hw⟩ := h x ty r hx hfun
+  exact EnvWitness.mk v hv hw
+
+theorem stackWF_elim {ctx : Ctx} {stack : Stack}
+    (h : StackWF ctx stack) :
+    ∀ f ta ba tb bb,
+      lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
+      ∃ (fr : Frame), ∃ capCtx,
+        lookupFrame stack f = some fr ∧
+        Typed fr.depth
+          ((f, .fun ta ba tb bb, 0) ::
+            (fr.param, ta, ba) :: capCtx) fr.body tb bb ∧
+        EnvWF capCtx fr.capEnv ∧
+        StackWF capCtx fr.capStack := by
+  intro f ta ba tb bb hlook
+  cases h with
+  | intro h =>
+      cases h f ta ba tb bb hlook with
+      | mk fr capCtx hfr hbody henv hcap =>
+          exact ⟨fr, capCtx, hfr, hbody, henv, hcap⟩
+
+theorem stackWF_intro {ctx : Ctx} {stack : Stack}
+    (h : ∀ f ta ba tb bb,
+      lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
+      ∃ (fr : Frame), ∃ capCtx,
+        lookupFrame stack f = some fr ∧
+        Typed fr.depth
+          ((f, .fun ta ba tb bb, 0) ::
+            (fr.param, ta, ba) :: capCtx) fr.body tb bb ∧
+        EnvWF capCtx fr.capEnv ∧
+        StackWF capCtx fr.capStack) :
+    StackWF ctx stack := by
+  apply StackWF.intro
+  intro f ta ba tb bb hlook
+  obtain ⟨fr, capCtx, hfr, hbody, henv, hcap⟩ :=
+    h f ta ba tb bb hlook
+  exact FrameWitness.mk fr capCtx hfr hbody henv hcap
+
+theorem valWF_ty {v : Val} {ty : Ty} {bound : Nat}
+    (h : ValWF v ty bound) : v.ty = ty := by
+  cases h with
+  | nonclosure _ hty _ => exact hty
+  | closure _ _ _ _ => rfl
+
+theorem valWF_region {v : Val} {ty : Ty} {bound : Nat}
+    (h : ValWF v ty bound) : v.region ≤ bound := by
+  cases h with
+  | nonclosure _ _ hr => exact hr
+  | closure _ _ _ hr => exact hr
+
+theorem valWF_weaken {v : Val} {ty : Ty}
+    {bound bound' : Nat} (h : ValWF v ty bound)
+    (hle : bound ≤ bound') : ValWF v ty bound' := by
+  cases h with
+  | nonclosure hnot hty hr =>
+      exact ValWF.nonclosure hnot hty
+        (Nat.le_trans hr hle)
+  | closure hbody henv hcap hr =>
+      exact ValWF.closure hbody henv hcap
+        (Nat.le_trans hr hle)
+
+/-- A non-closure value is well-formed from its type and
+    region alone. -/
+theorem valWF_nonclosure {v : Val} {ty : Ty} {bound : Nat}
+    (hnot : ∀ region depth param body capEnv capStack
+      ta ba tb bb,
+      v ≠ .closure region depth param body capEnv
+        capStack ta ba tb bb)
+    (hty : v.ty = ty) (hr : v.region ≤ bound) :
+    ValWF v ty bound :=
+  ValWF.nonclosure hnot hty hr
+
+/-- Closure elimination: a well-formed closure exposes its
+    typed body and captured context. -/
+theorem valWF_closure_elim
+    {region depth : Nat} {param : String} {body : Expr}
+    {capEnv : Env} {capStack : Stack}
+    {ta tb : Ty} {ba bb bound : Nat}
+    (h : ValWF (.closure region depth param body capEnv
+        capStack ta ba tb bb)
+      (.closure ta ba tb bb) bound) :
+    ∃ capCtx,
+      Typed depth ((param, ta, ba) :: capCtx) body tb bb ∧
+      EnvWF capCtx capEnv ∧
+      StackWF capCtx capStack := by
+  cases h with
+  | nonclosure hnot _ _ =>
+      exact absurd rfl
+        (hnot region depth param body capEnv capStack
+          ta ba tb bb)
+  | closure hbody henv hcap _ =>
+      exact ⟨_, hbody, henv, hcap⟩
+
+/-- Every well-formed value/environment/stack is in the
+    step-indexed relation at every index: snapshot capture
+    of finite values means the index never runs out. -/
+theorem wf_at : ∀ (n : Nat),
+    (∀ v ty bound, ValWF v ty bound →
+      ValWFAt n v ty bound) ∧
+    (∀ ctx env, EnvWF ctx env → EnvWFAt n ctx env) ∧
+    (∀ ctx stack, StackWF ctx stack →
+      StackWFAt n ctx stack) := by
+  intro n
+  induction n with
+  | zero =>
+      refine ⟨?_, ?_, ?_⟩
+      · intro v ty bound h
+        exact valWFAt_zero.mpr
+          ⟨valWF_ty h, valWF_region h⟩
+      · intro ctx env h
+        apply envWFAt_zero.mpr
+        intro x ty r hx hfun
+        obtain ⟨v, hv, hw⟩ := envWF_elim h x ty r hx hfun
+        exact ⟨v, hv, valWF_ty hw, valWF_region hw⟩
+      · intro ctx stack _
+        exact stackWFAt_zero.mpr trivial
+  | succ n ih =>
+      obtain ⟨ihv, ihe, ihs⟩ := ih
+      have hv : ∀ v ty bound, ValWF v ty bound →
+          ValWFAt (n + 1) v ty bound := by
+        intro v ty bound h
+        refine valWFAt_succ.mpr
+          ⟨valWF_ty h, valWF_region h, ?_⟩
+        intro region depth param body capEnv capStack
+          ta ba tb bb hv hty
+        subst hv; subst hty
+        obtain ⟨capCtx, hbody, henv, hcap⟩ :=
+          valWF_closure_elim h
+        exact ⟨capCtx, hbody, ihe capCtx capEnv henv,
+          ihs capCtx capStack hcap⟩
+      refine ⟨hv, ?_, ?_⟩
+      · intro ctx env h
+        apply envWFAt_succ.mpr
+        intro x ty r hx hfun
+        obtain ⟨v, hvlook, hw⟩ :=
+          envWF_elim h x ty r hx hfun
+        exact ⟨v, hvlook, hv v ty r hw⟩
+      · intro ctx stack h
+        apply stackWFAt_succ.mpr
+        intro f ta ba tb bb hlook
+        obtain ⟨fr, capCtx, hfr, hbody, henv, hcap⟩ :=
+          stackWF_elim h f ta ba tb bb hlook
+        exact ⟨fr, capCtx, hfr, hbody,
+          ihe capCtx fr.capEnv henv,
+          ihs capCtx fr.capStack hcap⟩
+
+theorem valWF_at (n : Nat) {v : Val} {ty : Ty}
+    {bound : Nat} (h : ValWF v ty bound) :
+    ValWFAt n v ty bound :=
+  (wf_at n).1 v ty bound h
 
 theorem val_ty_not_fun (v : Val) : v.ty.isFun = false := by
   cases v <;> rfl
 
-theorem envWF_cons {ctx : Ctx} {env : Env} {x : String}
-    {ty : Ty} {r : Nat} {v : Val}
-    (h : EnvWF ctx env) (hty : v.ty = ty) (hr : v.region ≤ r) :
+theorem envWF_cons {ctx : Ctx} {env : Env}
+    {x : String} {ty : Ty} {r : Nat} {v : Val}
+    (h : EnvWF ctx env) (hw : ValWF v ty r) :
     EnvWF ((x, ty, r) :: ctx) ((x, v) :: env) := by
+  apply envWF_intro
   intro y ty' r' hy hfun
   simp only [lookupCtx] at hy
   by_cases hxy : x = y
@@ -668,17 +1367,19 @@ theorem envWF_cons {ctx : Ctx} {env : Env} {x : String}
     injection hy with h1
     injection h1 with h2 h3
     subst h2; subst h3
-    exact ⟨v, by simp [lookupVal], hty, hr⟩
+    exact ⟨v, by simp [lookupVal], hw⟩
   · have hne : ¬ (x = y) := hxy
     simp only [hne, ite_false] at hy
-    obtain ⟨w, hw, hwt, hwr⟩ := h y ty' r' hy hfun
-    exact ⟨w, by simp [lookupVal, hne, hw], hwt, hwr⟩
+    obtain ⟨w, hwlook, hwval⟩ :=
+      envWF_elim h y ty' r' hy hfun
+    exact ⟨w, by simp [lookupVal, hne, hwlook], hwval⟩
 
 /-- A pulse signature in the context needs no value. -/
-theorem envWF_cons_fun {ctx : Ctx} {env : Env} {f : String}
-    {ta tb : Ty} {ba bb : Nat}
+theorem envWF_cons_fun {ctx : Ctx} {env : Env}
+    {f : String} {ta tb : Ty} {ba bb : Nat}
     (h : EnvWF ctx env) :
     EnvWF ((f, .fun ta ba tb bb, 0) :: ctx) env := by
+  apply envWF_intro
   intro y ty' r' hy hfun
   simp only [lookupCtx] at hy
   by_cases hfy : f = y
@@ -690,103 +1391,79 @@ theorem envWF_cons_fun {ctx : Ctx} {env : Env} {f : String}
     simp [Ty.isFun] at hfun
   · have hne : ¬ (f = y) := hfy
     simp only [hne, ite_false] at hy
-    exact h y ty' r' hy hfun
+    exact envWF_elim h y ty' r' hy hfun
 
-/-- Step-indexed stack well-formedness: at fuel `n + 1`,
-    every pulse signature in the context resolves to a
-    frame whose body is typed over its captured context,
-    whose captured environment is well-formed, and whose
-    captured stack is well-formed at fuel `n`.  The index
-    is what makes the recursive definition legitimate and
-    matches the fuel `recur` consumes. -/
-def StackWF : Nat → Ctx → Stack → Prop
-  | 0, _, _ => True
-  | n + 1, ctx, stack =>
-      ∀ f ta ba tb bb,
-        lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
-        ∃ fr capCtx, lookupFrame stack f = some fr ∧
-          Typed fr.depth
-            ((f, .fun ta ba tb bb, 0) ::
-              (fr.param, ta, ba) :: capCtx) fr.body tb bb ∧
-          EnvWF capCtx fr.capEnv ∧
-          StackWF n capCtx fr.capStack
-
-theorem stackWF_mono {n : Nat} {ctx : Ctx} {stack : Stack} :
-    StackWF (n + 1) ctx stack → StackWF n ctx stack := by
-  induction n generalizing ctx stack with
-  | zero => intro _; trivial
-  | succ n ih =>
-      intro h f ta ba tb bb hlook
-      obtain ⟨fr, capCtx, hfr, hbody, henv, hcap⟩ :=
-        h f ta ba tb bb hlook
-      exact ⟨fr, capCtx, hfr, hbody, henv, ih hcap⟩
+/-- Soundness result: a value in the logical relation
+    (right type, region within bound, and the closure
+    clause when it is a closure), or fuel exhaustion on
+    the taken path. -/
+abbrev SoundRes (fuel d : Nat) (env : Env) (stack : Stack)
+    (e : Expr) (ty : Ty) (bound : Nat) : Prop :=
+  (∃ v, eval fuel d env stack e = some v ∧
+      ValWF v ty bound) ∨
+    FuelOut fuel d env stack e
 
 /-- Binding a plain (non-pulse) variable preserves stack
     well-formedness. -/
-theorem stackWF_cons_var {n : Nat} {ctx : Ctx}
+theorem stackWF_cons_var {ctx : Ctx}
     {stack : Stack} {x : String} {ta : Ty} {ba : Nat}
-    (hta : ta.isFun = false) (hstack : StackWF n ctx stack) :
-    StackWF n ((x, ta, ba) :: ctx) stack := by
-  cases n with
-  | zero => trivial
-  | succ n =>
-      intro g ga gba gb gbb hlook
-      by_cases hgx : g = x
-      · subst hgx
-        simp only [lookupCtx, ite_true] at hlook
-        injection hlook with h1
-        injection h1 with h2 _
-        rw [h2] at hta
-        simp [Ty.isFun] at hta
-      · have hne : ¬ (x = g) := fun h => hgx h.symm
-        simp only [lookupCtx, hne, ite_false] at hlook
-        exact hstack g ga gba gb gbb hlook
+    (hta : ta.isFun = false) (hstack : StackWF ctx stack) :
+    StackWF ((x, ta, ba) :: ctx) stack := by
+  apply stackWF_intro
+  intro g ga gba gb gbb hlook
+  by_cases hgx : g = x
+  · subst hgx
+    simp only [lookupCtx, ite_true] at hlook
+    injection hlook with h1
+    injection h1 with h2 _
+    rw [h2] at hta
+    simp [Ty.isFun] at hta
+  · have hne : ¬ (x = g) := fun h => hgx h.symm
+    simp only [lookupCtx, hne, ite_false] at hlook
+    exact stackWF_elim hstack g ga gba gb gbb hlook
 
 /-- Pushing a call frame preserves stack well-formedness:
     the new signature resolves to the new frame, older
     signatures resolve as before (shadowing included). -/
-theorem stackWF_recCall {n d : Nat} {ctx : Ctx} {env : Env}
+theorem stackWF_recCall {d : Nat} {ctx : Ctx} {env : Env}
     {stack : Stack} {f x : String} {body : Expr}
     {ta tb : Ty} {ba bb : Nat}
     (hbody : Typed d ((f, .fun ta ba tb bb, 0) ::
       (x, ta, ba) :: ctx) body tb bb)
     (hta : ta.isFun = false) (henv : EnvWF ctx env)
-    (hstack : StackWF n ctx stack) :
-    StackWF n ((f, .fun ta ba tb bb, 0) :: (x, ta, ba) :: ctx)
+    (hstack : StackWF ctx stack) :
+    StackWF ((f, .fun ta ba tb bb, 0) :: (x, ta, ba) :: ctx)
       ({ name := f, param := x, body := body, capEnv := env,
          capStack := stack, depth := d } :: stack) := by
-  cases n with
-  | zero => trivial
-  | succ n =>
-      intro g ga gba gb gbb hlook
-      by_cases hgf : g = f
-      · subst hgf
-        simp only [lookupCtx, ite_true] at hlook
-        injection hlook with h1
-        injection h1 with h2 _
-        injection h2 with h3 h4 h5 h6
-        subst h3; subst h4; subst h5; subst h6
-        exact ⟨{ name := g, param := x, body := body,
-                  capEnv := env, capStack := stack,
-                  depth := d }, ctx,
-          by simp [lookupFrame], hbody, henv,
-          stackWF_mono hstack⟩
-      · have hne : ¬ (f = g) := fun h => hgf h.symm
-        simp only [lookupCtx, hne, ite_false] at hlook
-        by_cases hgx : g = x
-        · subst hgx
-          simp only [ite_true] at hlook
-          injection hlook with h1
-          injection h1 with h2 _
-          rw [h2] at hta
-          simp [Ty.isFun] at hta
-        · have hne2 : ¬ (x = g) := fun h => hgx h.symm
-          simp only [hne2, ite_false] at hlook
-          obtain ⟨fr, capCtx, hfr, hbody', henv', hcap⟩ :=
-            hstack g ga gba gb gbb hlook
-          exact ⟨fr, capCtx,
-            by simp [lookupFrame, hne, hfr], hbody', henv',
-            hcap⟩
+  apply stackWF_intro
+  intro g ga gba gb gbb hlook
+  by_cases hgf : g = f
+  · subst hgf
+    simp only [lookupCtx, ite_true] at hlook
+    injection hlook with h1
+    injection h1 with h2 _
+    injection h2 with h3 h4 h5 h6
+    subst h3; subst h4; subst h5; subst h6
+    exact ⟨{ name := g, param := x, body := body,
+              capEnv := env, capStack := stack,
+              depth := d }, ctx,
+      by simp [lookupFrame], hbody, henv, hstack⟩
+  · have hne : ¬ (f = g) := fun h => hgf h.symm
+    simp only [lookupCtx, hne, ite_false] at hlook
+    by_cases hgx : g = x
+    · subst hgx
+      simp only [ite_true] at hlook
+      injection hlook with h1
+      injection h1 with h2 _
+      rw [h2] at hta
+      simp [Ty.isFun] at hta
+    · have hne2 : ¬ (x = g) := fun h => hgx h.symm
+      simp only [hne2, ite_false] at hlook
+      obtain ⟨fr, capCtx, hfr, hbody', henv', hcap⟩ :=
+        stackWF_elim hstack g ga gba gb gbb hlook
+      exact ⟨fr, capCtx,
+        by simp [lookupFrame, hne, hfr], hbody', henv',
+        hcap⟩
 
 /-- The frame a lookup finds really has the looked-up name. -/
 theorem lookupFrame_name {stack : Stack} {f : String}
@@ -817,15 +1494,15 @@ theorem frame_eta (fr : Frame) (f : String)
 
 /-- Re-entering a frame: its own stack, with itself pushed,
     is well-formed for its body context. -/
-theorem stackWF_recur_frame {n : Nat} {capCtx : Ctx}
+theorem stackWF_recur_frame {capCtx : Ctx}
     {f : String} {fr : Frame} {ta tb : Ty} {ba bb : Nat}
     (hbody : Typed fr.depth
       ((f, .fun ta ba tb bb, 0) ::
         (fr.param, ta, ba) :: capCtx) fr.body tb bb)
     (hta : ta.isFun = false) (henv : EnvWF capCtx fr.capEnv)
-    (hcap : StackWF n capCtx fr.capStack)
+    (hcap : StackWF capCtx fr.capStack)
     (hname : fr.name = f) :
-    StackWF n ((f, .fun ta ba tb bb, 0) ::
+    StackWF ((f, .fun ta ba tb bb, 0) ::
       (fr.param, ta, ba) :: capCtx) (fr :: fr.capStack) := by
   have h := stackWF_recCall hbody hta henv hcap
   have hfr := frame_eta fr f hname
@@ -838,15 +1515,15 @@ theorem unary_sound {fuel d : Nat} {env : Env}
     {stack : Stack} {a e : Expr}
     {ta ty : Ty} {ba bound : Nat}
     (h : SoundRes fuel d env stack a ta ba)
-    (mk : ∀ v, eval fuel d env stack a = some v → v.ty = ta →
-      v.region ≤ ba → SoundRes fuel d env stack e ty bound)
+    (mk : ∀ v, eval fuel d env stack a = some v →
+      ValWF v ta ba → SoundRes fuel d env stack e ty bound)
     (prop : FuelOut fuel d env stack a →
       FuelOut fuel d env stack e) :
     SoundRes fuel d env stack e ty bound := by
   cases h with
   | inl h =>
-      obtain ⟨v, hv, ht, hr⟩ := h
-      exact mk v hv ht hr
+      obtain ⟨v, hv, hw⟩ := h
+      exact mk v hv hw
   | inr h => exact Or.inr (prop h)
 
 /-- Binary construct, left-to-right like `eval`. -/
@@ -856,9 +1533,9 @@ theorem binary_sound {fuel d : Nat} {env : Env}
     (ha : SoundRes fuel d env stack a ta ba)
     (hb : SoundRes fuel d env stack b tb bb)
     (mk : ∀ va, eval fuel d env stack a = some va →
-      va.ty = ta → va.region ≤ ba →
+      ValWF va ta ba →
       ∀ vb, eval fuel d env stack b = some vb →
-      vb.ty = tb → vb.region ≤ bb →
+      ValWF vb tb bb →
       SoundRes fuel d env stack e ty bound)
     (propL : FuelOut fuel d env stack a →
       FuelOut fuel d env stack e)
@@ -869,12 +1546,12 @@ theorem binary_sound {fuel d : Nat} {env : Env}
   cases ha with
   | inr h => exact Or.inr (propL h)
   | inl ha =>
-      obtain ⟨va, hva, hta, hra⟩ := ha
+      obtain ⟨va, hva, hwa⟩ := ha
       cases hb with
       | inr h => exact Or.inr (propR va hva h)
       | inl hb =>
-          obtain ⟨vb, hvb, htb, hrb⟩ := hb
-          exact mk va hva hta hra vb hvb htb hrb
+          obtain ⟨vb, hvb, hwb⟩ := hb
+          exact mk va hva hwa vb hvb hwb
 
 /-- Ternary construct, left-to-right like `eval`
     (map set / get-or). -/
@@ -885,11 +1562,11 @@ theorem ternary_sound {fuel d : Nat} {env : Env}
     (hb : SoundRes fuel d env stack b tb bb)
     (hc : SoundRes fuel d env stack c tc bc)
     (mk : ∀ va, eval fuel d env stack a = some va →
-      va.ty = ta → va.region ≤ ba →
+      ValWF va ta ba →
       ∀ vb, eval fuel d env stack b = some vb →
-      vb.ty = tb → vb.region ≤ bb →
+      ValWF vb tb bb →
       ∀ vc, eval fuel d env stack c = some vc →
-      vc.ty = tc → vc.region ≤ bc →
+      ValWF vc tc bc →
       SoundRes fuel d env stack e ty bound)
     (propL : FuelOut fuel d env stack a →
       FuelOut fuel d env stack e)
@@ -904,17 +1581,16 @@ theorem ternary_sound {fuel d : Nat} {env : Env}
   cases ha with
   | inr h => exact Or.inr (propL h)
   | inl ha =>
-      obtain ⟨va, hva, hta, hra⟩ := ha
+      obtain ⟨va, hva, hwa⟩ := ha
       cases hb with
       | inr h => exact Or.inr (propM va hva h)
       | inl hb =>
-          obtain ⟨vb, hvb, htb, hrb⟩ := hb
+          obtain ⟨vb, hvb, hwb⟩ := hb
           cases hc with
           | inr h => exact Or.inr (propR va vb hva hvb h)
           | inl hc =>
-              obtain ⟨vc, hvc, htc, hrc⟩ := hc
-              exact mk va hva hta hra vb hvb htb hrb
-                vc hvc htc hrc
+              obtain ⟨vc, hvc, hwc⟩ := hc
+              exact mk va hva hwa vb hvb hwb vc hvc hwc
 
 /-- Soundness: progress-or-fuel-exhausted, preservation
     (result type), and region safety (result region within
@@ -927,12 +1603,18 @@ theorem ternary_sound {fuel d : Nat} {env : Env}
     body runs over its captured environment and stack; a
     recursive call re-enters the frame at its defining
     depth with one less fuel, which is where the strong
-    induction hypothesis is used. -/
+    induction hypothesis is used.  A closure value is in
+    the logical relation (`ValWF`, hence `ValWFAt` at
+    every step index); application spends one step and
+    runs the body over the captured environment and
+    stack at the defining depth, so a closure forwarded
+    through bindings or arguments keeps its signature's
+    region bounds. -/
 theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
     {env : Env} {stack : Stack} {e : Expr} {ty : Ty}
     {bound : Nat},
     Typed d ctx e ty bound → EnvWF ctx env →
-    StackWF fuel ctx stack →
+    StackWF ctx stack →
     SoundRes fuel d env stack e ty bound := by
   intro fuel
   induction fuel using Nat.strongRecOn with
@@ -940,25 +1622,30 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
       intro d ctx env stack e ty bound ht hwf hstack
       induction ht generalizing env stack with
   | litInt d ctx n =>
-      exact Or.inl ⟨.int n, by simp [eval], rfl, Nat.zero_le _⟩
+      exact Or.inl ⟨.int n, by simp [eval], valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
   | litBool d ctx b =>
-      exact Or.inl ⟨.bool b, by simp [eval], rfl, Nat.zero_le _⟩
+      exact Or.inl ⟨.bool b, by simp [eval], valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
   | unit d ctx =>
-      exact Or.inl ⟨.unit, by simp [eval], rfl, Nat.zero_le _⟩
+      exact Or.inl ⟨.unit, by simp [eval], valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
   | vecLit d ctx xs =>
-      exact Or.inl ⟨.vec d xs, by simp [eval], rfl, Nat.le_refl _⟩
+      exact Or.inl ⟨.vec d xs, by simp [eval], valWF_nonclosure (by simp) rfl (Nat.le_refl _)⟩
   | strLit d ctx s =>
-      exact Or.inl ⟨.str d s, by simp [eval], rfl, Nat.le_refl _⟩
+      exact Or.inl ⟨.str d s, by simp [eval], valWF_nonclosure (by simp) rfl (Nat.le_refl _)⟩
   | concat _ _ iha ihb =>
       refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
         FuelOut.concatL (fun _ hva h => FuelOut.concatR hva h)
-      intro va hva hta hra vb hvb htb hrb
+      intro va hva hwa vb hvb hwb
+      have hta := valWF_ty hwa
+      have hra := valWF_region hwa
+      have htb := valWF_ty hwb
+      have hrb := valWF_region hwb
       cases va with
       | str r x =>
           cases vb with
           | str q y =>
               refine Or.inl ⟨.str (max r q) (x ++ y),
-                by simp [eval, hva, hvb], rfl, ?_⟩
+                by simp [eval, hva, hvb],
+                valWF_nonclosure (by simp) rfl ?_⟩
               show max r q ≤ max _ _
               exact Nat.max_le.mpr
                 ⟨Nat.le_trans (by simpa [Val.region] using hra)
@@ -971,143 +1658,170 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | forge r' a b => simp [Val.ty] at htb
           | map r entries => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | recLit _ _ iha ihb =>
       refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
         FuelOut.recLitL (fun _ hva h => FuelOut.recLitR hva h)
-      intro va hva hta _ vb hvb htb _
+      intro va hva hwa vb hvb hwb
+      have hta := valWF_ty hwa
+      have htb := valWF_ty hwb
       cases va with
       | int n =>
           cases vb with
           | bool b =>
               exact Or.inl ⟨.forge _ n b,
-                by simp [eval, hva, hvb], rfl, Nat.le_refl _⟩
+                by simp [eval, hva, hvb], valWF_nonclosure (by simp) rfl (Nat.le_refl _)⟩
           | int m => simp [Val.ty] at htb
           | vec r xs => simp [Val.ty] at htb
           | str r s => simp [Val.ty] at htb
           | forge r a b' => simp [Val.ty] at htb
           | map r entries => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | fieldA _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.fieldA
-      intro va hva hta _
+      intro va hva hwa
+      have hta := valWF_ty hwa
       cases va with
       | forge r n b =>
-          exact Or.inl ⟨.int n, by simp [eval, hva], rfl,
-                        Nat.zero_le _⟩
+          exact Or.inl ⟨.int n, by simp [eval, hva], valWF_nonclosure (by simp) rfl
+                        (Nat.zero_le _)⟩
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | fieldB _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.fieldB
-      intro va hva hta _
+      intro va hva hwa
+      have hta := valWF_ty hwa
       cases va with
       | forge r n b =>
-          exact Or.inl ⟨.bool b, by simp [eval, hva], rfl,
-                        Nat.zero_le _⟩
+          exact Or.inl ⟨.bool b, by simp [eval, hva], valWF_nonclosure (by simp) rfl
+                        (Nat.zero_le _)⟩
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | var hlook hfun =>
-      obtain ⟨v, hv, hty, hr⟩ := hwf _ _ _ hlook hfun
-      exact Or.inl ⟨v, by simpa [eval] using hv, hty, hr⟩
+      obtain ⟨v, hv, hw⟩ := envWF_elim hwf _ _ _ hlook hfun
+      exact Or.inl ⟨v, by simpa [eval] using hv, hw⟩
   | add _ _ iha ihb =>
       refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
         FuelOut.addL (fun _ hva h => FuelOut.addR hva h)
-      intro va hva hta _ vb hvb htb _
+      intro va hva hwa vb hvb hwb
+      have hta := valWF_ty hwa
+      have htb := valWF_ty hwb
       cases va with
       | int m =>
           cases vb with
           | int n =>
               exact Or.inl ⟨.int (m + n),
-                by simp [eval, hva, hvb], rfl, Nat.zero_le _⟩
+                by simp [eval, hva, hvb], valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
           | bool b => simp [Val.ty] at htb
           | vec r xs => simp [Val.ty] at htb
           | str r s => simp [Val.ty] at htb
           | forge r a b => simp [Val.ty] at htb
           | map r entries => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | len _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.len
-      intro va hva hta _
+      intro va hva hwa
+      have hta := valWF_ty hwa
       cases va with
       | vec r xs =>
           exact Or.inl ⟨.int xs.length, by simp [eval, hva],
-                        rfl, Nat.zero_le _⟩
+                        valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | lenStr _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.len
-      intro va hva hta _
+      intro va hva hwa
+      have hta := valWF_ty hwa
       cases va with
       | str r s =>
           exact Or.inl ⟨.int s.length, by simp [eval, hva],
-                        rfl, Nat.zero_le _⟩
+                        valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | push _ _ iha ihb =>
       refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
         FuelOut.pushL (fun _ hva h => FuelOut.pushR hva h)
-      intro va hva hta hra vb hvb htb _
+      intro va hva hwa vb hvb hwb
+      have hta := valWF_ty hwa
+      have hra := valWF_region hwa
+      have htb := valWF_ty hwb
       cases va with
       | vec r xs =>
           cases vb with
           | int n =>
               refine Or.inl ⟨.vec r (xs ++ [n]),
-                by simp [eval, hva, hvb], rfl, ?_⟩
-              simpa [Val.region] using hra
+                by simp [eval, hva, hvb], valWF_nonclosure (by simp) rfl (by
+                simpa [Val.region] using hra)⟩
           | bool b => simp [Val.ty] at htb
           | vec r' ys => simp [Val.ty] at htb
           | str r' s => simp [Val.ty] at htb
           | forge r' a b => simp [Val.ty] at htb
           | map r entries => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
       | map r entries => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | mapLit d ctx entries =>
-      exact Or.inl ⟨.map d entries, by simp [eval], rfl,
-        Nat.le_refl _⟩
+      exact Or.inl ⟨.map d entries, by simp [eval], valWF_nonclosure (by simp) rfl
+        (Nat.le_refl _)⟩
   | mapSet _ _ _ ihm ihk ihv =>
       refine ternary_sound (ihm hwf hstack) (ihk hwf hstack)
         (ihv hwf hstack) ?_ FuelOut.mapSetM
         (fun _ h h2 => FuelOut.mapSetK h h2)
         (fun _ _ h h2 h3 => FuelOut.mapSetV h h2 h3)
-      intro vm hvm htm hrm vk hvk htk _ vv hvv htv _
+      intro vm hvm hwm vk hvk hwk vv hvv hwv
+      have htm := valWF_ty hwm
+      have hrm := valWF_region hwm
+      have htk := valWF_ty hwk
+      have htv := valWF_ty hwv
       cases vm with
       | map r entries =>
           cases vk with
@@ -1116,32 +1830,38 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | int n =>
                   refine Or.inl
                     ⟨.map r (mapSetEntries entries key n),
-                      by simp [eval, hvm, hvk, hvv], rfl, ?_⟩
-                  simpa [Val.region] using hrm
+                      by simp [eval, hvm, hvk, hvv], valWF_nonclosure (by simp) rfl (by
+                    simpa [Val.region] using hrm)⟩
               | bool b => simp [Val.ty] at htv
               | vec r' xs => simp [Val.ty] at htv
               | str r' s => simp [Val.ty] at htv
               | forge r' a b => simp [Val.ty] at htv
               | map r' es => simp [Val.ty] at htv
               | unit => simp [Val.ty] at htv
+              | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
           | int n => simp [Val.ty] at htk
           | bool b => simp [Val.ty] at htk
           | vec r' xs => simp [Val.ty] at htk
           | forge r' a b => simp [Val.ty] at htk
           | map r' es => simp [Val.ty] at htk
           | unit => simp [Val.ty] at htk
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
       | int n => simp [Val.ty] at htm
       | bool b => simp [Val.ty] at htm
       | vec r xs => simp [Val.ty] at htm
       | str r s => simp [Val.ty] at htm
       | forge r a b => simp [Val.ty] at htm
       | unit => simp [Val.ty] at htm
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
   | mapGetOr _ _ _ ihm ihk ihd =>
       refine ternary_sound (ihm hwf hstack) (ihk hwf hstack)
         (ihd hwf hstack) ?_ FuelOut.mapGetOrM
         (fun _ h h2 => FuelOut.mapGetOrK h h2)
         (fun _ _ h h2 h3 => FuelOut.mapGetOrD h h2 h3)
-      intro vm hvm htm _ vk hvk htk _ vd hvd htd _
+      intro vm hvm hwm vk hvk hwk vd hvd hwd
+      have htm := valWF_ty hwm
+      have htk := valWF_ty hwk
+      have htd := valWF_ty hwd
       cases vm with
       | map r entries =>
           cases vk with
@@ -1150,67 +1870,77 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
               | int n =>
                   exact Or.inl
                     ⟨.int (mapLookup entries key |>.getD n),
-                      by simp [eval, hvm, hvk, hvd], rfl,
-                      Nat.zero_le _⟩
+                      by simp [eval, hvm, hvk, hvd], valWF_nonclosure (by simp) rfl
+                      (Nat.zero_le _)⟩
               | bool b => simp [Val.ty] at htd
               | vec r' xs => simp [Val.ty] at htd
               | str r' s => simp [Val.ty] at htd
               | forge r' a b => simp [Val.ty] at htd
               | map r' es => simp [Val.ty] at htd
               | unit => simp [Val.ty] at htd
+              | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htd
           | int n => simp [Val.ty] at htk
           | bool b => simp [Val.ty] at htk
           | vec r' xs => simp [Val.ty] at htk
           | forge r' a b => simp [Val.ty] at htk
           | map r' es => simp [Val.ty] at htk
           | unit => simp [Val.ty] at htk
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
       | int n => simp [Val.ty] at htm
       | bool b => simp [Val.ty] at htm
       | vec r xs => simp [Val.ty] at htm
       | str r s => simp [Val.ty] at htm
       | forge r a b => simp [Val.ty] at htm
       | unit => simp [Val.ty] at htm
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
   | mapHas _ _ ihm ihk =>
       refine binary_sound (ihm hwf hstack) (ihk hwf hstack) ?_
         FuelOut.mapHasM (fun _ hva h => FuelOut.mapHasK hva h)
-      intro vm hvm htm _ vk hvk htk _
+      intro vm hvm hwm vk hvk hwk
+      have htm := valWF_ty hwm
+      have htk := valWF_ty hwk
       cases vm with
       | map r entries =>
           cases vk with
           | str q key =>
               exact Or.inl
                 ⟨.bool (mapLookup entries key).isSome,
-                  by simp [eval, hvm, hvk], rfl, Nat.zero_le _⟩
+                  by simp [eval, hvm, hvk], valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
           | int n => simp [Val.ty] at htk
           | bool b => simp [Val.ty] at htk
           | vec r' xs => simp [Val.ty] at htk
           | forge r' a b => simp [Val.ty] at htk
           | map r' es => simp [Val.ty] at htk
           | unit => simp [Val.ty] at htk
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
       | int n => simp [Val.ty] at htm
       | bool b => simp [Val.ty] at htm
       | vec r xs => simp [Val.ty] at htm
       | str r s => simp [Val.ty] at htm
       | forge r a b => simp [Val.ty] at htm
       | unit => simp [Val.ty] at htm
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
   | lenMap _ iha =>
       refine unary_sound (iha hwf hstack) ?_ FuelOut.len
-      intro va hva hta _
+      intro va hva hwa
+      have hta := valWF_ty hwa
       cases va with
       | map r entries =>
           exact Or.inl ⟨.int entries.length,
-            by simp [eval, hva], rfl, Nat.zero_le _⟩
+            by simp [eval, hva], valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
       | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
   | ifE _ _ _ ihc iht ihe =>
       cases ihc hwf hstack with
       | inr h => exact Or.inr (FuelOut.ifC h)
       | inl hc =>
-          obtain ⟨vc, hvc, htc, _⟩ := hc
+          obtain ⟨vc, hvc, hwc⟩ := hc
+          have htc := valWF_ty hwc
           cases vc with
           | bool b =>
               cases b with
@@ -1218,58 +1948,59 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                   cases iht hwf hstack with
                   | inr h => exact Or.inr (FuelOut.ifT hvc h)
                   | inl ht =>
-                      obtain ⟨v, hv, hty, hr⟩ := ht
+                      obtain ⟨v, hv, hw⟩ := ht
                       exact Or.inl ⟨v, by simp [eval, hvc, hv],
-                        hty, Nat.le_trans hr
-                          (Nat.le_max_left _ _)⟩
+                        valWF_weaken hw (Nat.le_max_left _ _)⟩
               | false =>
                   cases ihe hwf hstack with
                   | inr h => exact Or.inr (FuelOut.ifE hvc h)
                   | inl he =>
-                      obtain ⟨v, hv, hty, hr⟩ := he
+                      obtain ⟨v, hv, hw⟩ := he
                       exact Or.inl ⟨v, by simp [eval, hvc, hv],
-                        hty, Nat.le_trans hr
-                          (Nat.le_max_right _ _)⟩
+                        valWF_weaken hw (Nat.le_max_right _ _)⟩
           | int n => simp [Val.ty] at htc
           | vec r xs => simp [Val.ty] at htc
           | str r s => simp [Val.ty] at htc
           | forge r a b => simp [Val.ty] at htc
           | map r entries => simp [Val.ty] at htc
           | unit => simp [Val.ty] at htc
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
   | letIn _ _ iha ihb =>
       cases iha hwf hstack with
       | inr h => exact Or.inr (FuelOut.letA h)
       | inl ha =>
-          obtain ⟨va, hva, hta, hra⟩ := ha
-          cases ihb (envWF_cons hwf hta hra)
+          obtain ⟨va, hva, hwa⟩ := ha
+          have hta := valWF_ty hwa
+          cases ihb (envWF_cons hwf hwa)
               (stackWF_cons_var
                 (by rw [← hta]; exact val_ty_not_fun va)
                 hstack) with
           | inr h => exact Or.inr (FuelOut.letB hva h)
           | inl hb =>
-              obtain ⟨v, hv, hty, hr⟩ := hb
-              exact Or.inl ⟨v, by simp [eval, hva, hv], hty, hr⟩
+              obtain ⟨v, hv, hw⟩ := hb
+              exact Or.inl ⟨v, by simp [eval, hva, hv], hw⟩
   | seq _ _ iha ihb =>
       cases iha hwf hstack with
       | inr h => exact Or.inr (FuelOut.seqL h)
       | inl ha =>
-          obtain ⟨va, hva, _, _⟩ := ha
+          obtain ⟨va, hva, _⟩ := ha
           cases ihb hwf hstack with
           | inr h => exact Or.inr (FuelOut.seqR hva h)
           | inl hb =>
-              obtain ⟨v, hv, hty, hr⟩ := hb
-              exact Or.inl ⟨v, by simp [eval, hva, hv], hty, hr⟩
+              obtain ⟨v, hv, hw⟩ := hb
+              exact Or.inl ⟨v, by simp [eval, hva, hv], hw⟩
   | capsule _ hle iha =>
       cases iha hwf hstack with
       | inr h => exact Or.inr (FuelOut.capsule h)
       | inl ha =>
-          obtain ⟨v, hv, hty, hr⟩ := ha
-          exact Or.inl ⟨v, by simpa [eval] using hv, hty, hr⟩
+          obtain ⟨v, hv, hw⟩ := ha
+          exact Or.inl ⟨v, by simpa [eval] using hv, hw⟩
   | probe d ctx s l1 e1 l2 e2 w _ _ _ _ ihs ih1 ih2 ihw =>
       cases ihs hwf hstack with
       | inr h => exact Or.inr (FuelOut.probeS h)
       | inl hs =>
-          obtain ⟨vs, hvs, hts, _⟩ := hs
+          obtain ⟨vs, hvs, hws⟩ := hs
+          have hts := valWF_ty hws
           cases vs with
           | int n =>
               by_cases h1 : n = l1
@@ -1277,10 +2008,9 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                 cases ih1 hwf hstack with
                 | inr h => exact Or.inr (FuelOut.probe1 hvs h)
                 | inl h1' =>
-                    obtain ⟨v, hv, hty, hr⟩ := h1'
+                    obtain ⟨v, hv, hw⟩ := h1'
                     exact Or.inl ⟨v, by simp [eval, hvs, hv],
-                      hty, Nat.le_trans hr (Nat.le_trans
-                        (Nat.le_max_left _ _)
+                      valWF_weaken hw (Nat.le_trans (Nat.le_max_left _ _)
                         (Nat.le_max_left _ _))⟩
               · by_cases h2 : n = l2
                 · subst h2
@@ -1288,26 +2018,28 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                   | inr h =>
                       exact Or.inr (FuelOut.probe2 hvs h1 h)
                   | inl h2' =>
-                      obtain ⟨v, hv, hty, hr⟩ := h2'
+                      obtain ⟨v, hv, hw⟩ := h2'
                       exact Or.inl ⟨v,
-                        by simp [eval, hvs, h1, hv], hty,
-                        Nat.le_trans hr (Nat.le_trans
+                        by simp [eval, hvs, h1, hv],
+                        valWF_weaken hw (Nat.le_trans
                           (Nat.le_max_right _ _)
                           (Nat.le_max_left _ _))⟩
                 · cases ihw hwf hstack with
                   | inr h =>
                       exact Or.inr (FuelOut.probeW hvs h1 h2 h)
                   | inl hw =>
-                      obtain ⟨v, hv, hty, hr⟩ := hw
+                      obtain ⟨v, hv, hw⟩ := hw
                       exact Or.inl ⟨v,
-                        by simp [eval, hvs, h1, h2, hv], hty,
-                        Nat.le_trans hr (Nat.le_max_right _ _)⟩
+                        by simp [eval, hvs, h1, h2, hv],
+                        valWF_weaken hw
+                          (Nat.le_max_right _ _)⟩
           | bool b => simp [Val.ty] at hts
           | vec r xs => simp [Val.ty] at hts
           | str r s => simp [Val.ty] at hts
           | forge r a b => simp [Val.ty] at hts
           | map r entries => simp [Val.ty] at hts
           | unit => simp [Val.ty] at hts
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
   | whileFuel d ctx wf c b _ _ ihc ihb =>
       have aux : ∀ f : Nat,
           SoundRes fuel d env stack (.whileFuel f c b) .unit 0 := by
@@ -1317,14 +2049,15 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
             cases ihc hwf hstack with
             | inr h => exact Or.inr (FuelOut.whileCond h)
             | inl hc =>
-                obtain ⟨vc, hvc, htc, _⟩ := hc
+                obtain ⟨vc, hvc, hwc⟩ := hc
+                have htc := valWF_ty hwc
                 cases vc with
                 | bool bb =>
                     cases bb with
                     | false =>
                         exact Or.inl ⟨.unit,
-                          by simp [eval, hvc], rfl,
-                          Nat.zero_le _⟩
+                          by simp [eval, hvc], valWF_nonclosure (by simp) rfl
+                          (Nat.zero_le _)⟩
                     | true =>
                         exact Or.inr (FuelOut.whileZero hvc)
                 | int n => simp [Val.ty] at htc
@@ -1333,55 +2066,60 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                 | forge r a b => simp [Val.ty] at htc
                 | map r entries => simp [Val.ty] at htc
                 | unit => simp [Val.ty] at htc
+                | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
         | succ f ihf =>
             cases ihc hwf hstack with
             | inr h => exact Or.inr (FuelOut.whileCond h)
             | inl hc =>
-                obtain ⟨vc, hvc, htc, _⟩ := hc
+                obtain ⟨vc, hvc, hwc⟩ := hc
+                have htc := valWF_ty hwc
                 cases vc with
                 | bool bb =>
                     cases bb with
                     | false =>
                         exact Or.inl ⟨.unit,
-                          by simp [eval, hvc], rfl,
-                          Nat.zero_le _⟩
+                          by simp [eval, hvc], valWF_nonclosure (by simp) rfl
+                          (Nat.zero_le _)⟩
                     | true =>
                         cases ihb hwf hstack with
                         | inr h =>
                             exact Or.inr
                               (FuelOut.whileBody hvc h)
                         | inl hb =>
-                            obtain ⟨vb, hvb, _, _⟩ := hb
+                            obtain ⟨vb, hvb, _⟩ := hb
                             cases ihf with
                             | inr h =>
                                 exact Or.inr
                                   (FuelOut.whileSucc hvc hvb h)
                             | inl hf =>
-                                obtain ⟨v, hv, hty, hr⟩ := hf
+                                obtain ⟨v, hv, hw⟩ := hf
                                 exact Or.inl ⟨v,
                                   by simp [eval, hvc, hvb, hv],
-                                  hty, hr⟩
+                                  hw⟩
                 | int n => simp [Val.ty] at htc
                 | vec r xs => simp [Val.ty] at htc
                 | str r s => simp [Val.ty] at htc
                 | forge r a b => simp [Val.ty] at htc
                 | map r entries => simp [Val.ty] at htc
                 | unit => simp [Val.ty] at htc
+                | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
       exact aux wf
 
   | recCall harg hbody hmode hta iharg ihbody =>
       cases iharg hwf hstack with
       | inr h => exact Or.inr (FuelOut.recCallArg h)
       | inl ha =>
-          obtain ⟨va, hva, hta', hra⟩ := ha
-          cases ihbody (envWF_cons_fun (envWF_cons hwf hta' hra))
+          obtain ⟨va, hva, hwa⟩ := ha
+          have hta' := valWF_ty hwa
+          have hra := valWF_region hwa
+          cases ihbody (envWF_cons_fun (envWF_cons hwf hwa))
               (stackWF_recCall hbody hta hwf hstack) with
           | inr h =>
               exact Or.inr (FuelOut.recCallBody hva h)
           | inl hb =>
-              obtain ⟨v, hv, hty, hr⟩ := hb
+              obtain ⟨v, hv, hw⟩ := hb
               exact Or.inl ⟨v, by simp [eval, hva, hv],
-                hty, hr⟩
+                hw⟩
   | recur hlook harg hle iharg =>
       cases fuel with
       | zero => exact Or.inr FuelOut.recurZero
@@ -1389,16 +2127,18 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           cases iharg hwf hstack with
           | inr h => exact Or.inr (FuelOut.recurArg h)
           | inl ha =>
-              obtain ⟨va, hva, hta', hra⟩ := ha
+              obtain ⟨va, hva, hwa⟩ := ha
+              have hta' := valWF_ty hwa
+              have hra := valWF_region hwa
               obtain ⟨fr, capCtx, hfr, hbody, henv, hcap⟩ :=
-                hstack _ _ _ _ _ hlook
+                stackWF_elim hstack _ _ _ _ _ hlook
               have htafun := val_ty_not_fun va
               rw [hta'] at htafun
               cases ihfuel fuel (Nat.lt_succ_self fuel)
                   hbody
                   (envWF_cons_fun
-                    (envWF_cons henv hta'
-                      (Nat.le_trans hra hle)))
+                    (envWF_cons henv
+                      (valWF_weaken hwa hle)))
                   (stackWF_recur_frame hbody htafun henv hcap
                     (lookupFrame_name hfr))
                   with
@@ -1406,24 +2146,78 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
                   exact Or.inr
                     (FuelOut.recurBody hva hfr h)
               | inl hb =>
-                  obtain ⟨v, hv, hty, hr⟩ := hb
+                  obtain ⟨v, hv, hw⟩ := hb
                   exact Or.inl ⟨v,
-                    by simp [eval, hva, hfr, hv], hty, hr⟩
+                    by simp [eval, hva, hfr, hv], hw⟩
+
+  | lam hbody ihbody =>
+      rename_i d ctx ta tb ba bb x body
+      exact Or.inl
+        ⟨.closure d d x body env stack ta ba tb bb,
+          by simp [eval],
+          ValWF.closure hbody hwf hstack (Nat.le_refl d)⟩
+  | app hf ha hle ihf iha =>
+      cases fuel with
+      | zero => exact Or.inr FuelOut.appZero
+      | succ fuel =>
+          cases ihf hwf hstack with
+          | inr h => exact Or.inr (FuelOut.appF h)
+          | inl hf' =>
+              obtain ⟨vf, hvf, hwf'⟩ := hf'
+              have htf := valWF_ty hwf'
+              cases vf with
+              | closure region depth param body capEnv
+                  capStack ta' ba' tb' bb' =>
+                  injection htf with g1 g2 g3 g4
+                  subst g1; subst g2; subst g3; subst g4
+                  obtain ⟨capCtx, hbody, henv, hcap⟩ :=
+                    valWF_closure_elim hwf'
+                  cases iha hwf hstack with
+                  | inr h =>
+                      exact Or.inr (FuelOut.appArg hvf h)
+                  | inl ha' =>
+                      obtain ⟨va, hva, hwa⟩ := ha'
+                      cases ihfuel fuel
+                          (Nat.lt_succ_self fuel) hbody
+                          (envWF_cons henv
+                            (valWF_weaken hwa hle))
+                          (stackWF_cons_var
+                            (by
+                              have hnf := val_ty_not_fun va
+                              rwa [valWF_ty hwa] at hnf)
+                            hcap) with
+                      | inr h =>
+                          exact Or.inr
+                            (FuelOut.appBody hvf hva h)
+                      | inl hb =>
+                          obtain ⟨v, hv, hw⟩ := hb
+                          exact Or.inl ⟨v,
+                            by simp [eval, hvf, hva, hv], hw⟩
+              | int n => simp [Val.ty] at htf
+              | bool b => simp [Val.ty] at htf
+              | vec r xs => simp [Val.ty] at htf
+              | str r s => simp [Val.ty] at htf
+              | forge r a b => simp [Val.ty] at htf
+              | map r entries => simp [Val.ty] at htf
+              | unit => simp [Val.ty] at htf
 
 /-- Unconditional progress for the fuel-free fragment
-    (everything except `whileFuel` and calls): fuel
+    (everything except `whileFuel`, calls and
+    application): fuel
     exhaustion is the only failure mode, and it cannot
     occur here, at any recursion fuel. -/
 theorem soundness_whileFree {fuel d : Nat} {ctx : Ctx}
     {env : Env} {stack : Stack}
     {e : Expr} {ty : Ty} {bound : Nat}
     (ht : Typed d ctx e ty bound) (hwf : EnvWF ctx env)
-    (hstack : StackWF fuel ctx stack)
+    (hstack : StackWF ctx stack)
     (hfree : whileFree e = true) :
     ∃ v, eval fuel d env stack e = some v ∧ v.ty = ty ∧
       v.region ≤ bound := by
   cases soundness fuel ht hwf hstack with
-  | inl h => exact h
+  | inl h =>
+      obtain ⟨v, hv, hw⟩ := h
+      exact ⟨v, hv, valWF_ty hw, valWF_region hw⟩
   | inr h =>
       have := fuelOut_contains_while h
       rw [hfree] at this
@@ -1474,7 +2268,7 @@ theorem capsule_no_escape {fuel d : Nat} {ctx : Ctx}
     {a : Expr} {ty : Ty} {bound : Nat}
     (ht : Typed d ctx (.capsule a) ty bound)
     (hwf : EnvWF ctx env)
-    (hstack : StackWF fuel ctx stack) :
+    (hstack : StackWF ctx stack) :
     (∃ v, eval fuel d env stack (.capsule a) = some v ∧
         v.region ≤ d) ∨
       FuelOut fuel d env stack (.capsule a) := by
@@ -1484,8 +2278,8 @@ theorem capsule_no_escape {fuel d : Nat} {ctx : Ctx}
           hstack with
       | inr h => exact Or.inr h
       | inl h =>
-          obtain ⟨v, hv, _, hr⟩ := h
-          exact Or.inl ⟨v, hv, Nat.le_trans hr hle⟩
+          obtain ⟨v, hv, hw⟩ := h
+          exact Or.inl ⟨v, hv, Nat.le_trans (valWF_region hw) hle⟩
 
 /-- A fresh aggregate inside a capsule cannot be the capsule's
     result: the typing rule rejects it, because its bound
@@ -1610,6 +2404,53 @@ theorem recur_zero_fuel {d : Nat} {env : Env}
     eval 0 d env stack (.recur f arg) = none ∧
       FuelOut 0 d env stack (.recur f arg) :=
   ⟨by simp [eval], FuelOut.recurZero⟩
+
+/-- A closure created inside a capsule cannot be the
+    capsule's result: its bound is the capsule depth
+    `d + 1`, not `≤ d` (XP3009 for closures). -/
+theorem capsule_closure_rejected (d : Nat) (ctx : Ctx)
+    (ta tb : Ty) (ba bb : Nat) (x : String) (body : Expr)
+    (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.lam ta ba tb bb x body))
+        (.closure ta ba tb bb) bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- First-class closure, concretely: a let-bound closure
+    capturing `y` by snapshot is applied through its
+    binding. -/
+theorem closure_capture_example :
+    eval 1 0 [("y", .int 10)] []
+        (.letIn "f"
+          (.lam .int 0 .int 0 "x"
+            (.add (.var "x") (.var "y")))
+          (.app (.var "f") (.litInt 5))) =
+      some (.int 15) := by
+  simp [eval, lookupVal]
+
+/-- Higher-order application, concretely: a closure is
+    passed as an argument to another closure and applied
+    there. -/
+theorem closure_higher_order_example :
+    eval 2 0 [] []
+        (.app
+          (.lam (.closure .int 0 .int 0) 0 .int 0 "g"
+            (.app (.var "g") (.litInt 3)))
+          (.lam .int 0 .int 0 "x"
+            (.add (.var "x") (.litInt 4)))) =
+      some (.int 7) := by
+  simp [eval, lookupVal]
+
+/-- Application with no fuel is fuel exhaustion, not
+    getting stuck. -/
+theorem app_zero_fuel {d : Nat} {env : Env}
+    {stack : Stack} {f a : Expr} :
+    eval 0 d env stack (.app f a) = none ∧
+      FuelOut 0 d env stack (.app f a) :=
+  ⟨by simp [eval], FuelOut.appZero⟩
 
 /- ── Loan liveness (XP3020), mechanized core ──────────────
    Events on one loan along a path: the loan is used, its

@@ -37,17 +37,29 @@ What this is:
   plus wildcard, join bound the max of the arms), while with
   fuel (progress-or-fuel-exhausted, no termination claim;
   unconditional progress for the while-free fragment),
-  capsule blocks, and first-order pulse calls: a
+  capsule blocks, first-order pulse calls (a
   one-argument pulse defined and called in place with an
   `own`/`ref`/`mut_ref` argument mode, lexical capture of
   the defining environment by snapshot, and recursive
-  calls bounded by evaluation fuel (soundness by strong
-  induction on fuel over a step-indexed well-formed call
-  stack; a borrowed call may not return a region deeper
-  than the call site, and a call re-enters at its
-  defining capsule depth). Closures are not first-class
-  values in the mechanized fragment yet — capture is
-  lexical, through the call frame. The typing judgment carries a region
+  calls bounded by evaluation fuel; a borrowed call may
+  not return a region deeper than the call site, and a
+  call re-enters at its defining capsule depth), and
+  first-class closures: `lam` builds a closure value
+  capturing its environment and call stack by snapshot
+  (its region is its defining capsule depth, so a
+  closure created inside a capsule cannot be the
+  capsule's result), and `app` applies a closure value —
+  let-bound, returned, or passed as an argument,
+  higher-order application included — spending one step
+  of fuel and running the body at the defining depth
+  under the signature's region bounds. Closure
+  soundness is a logical relation (`ValWF`: a closure's
+  body is typed over its captured context, whose
+  environment and stack are well-formed) with its
+  step-indexed form (`ValWFAt`, Appel–McAllester
+  step-indexing) proved at every index, since snapshot
+  capture of finite values means the index never runs
+  out; evaluation fuel is the only bound. The typing judgment carries a region
   bound (the mechanized form of the inferred region
   signatures), and the file proves soundness — progress,
   preservation, and result region within bound — plus

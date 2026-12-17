@@ -25,6 +25,19 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Mechanized fragment: first-class closures in the Lean
+  formal core. A closure value captures its environment
+  and call stack by snapshot, can be let-bound, returned
+  and passed as an argument (higher-order application),
+  and applies at its defining capsule depth under its
+  signature's region bounds; a closure created inside a
+  capsule cannot be the capsule's result. Soundness
+  (progress-or-fuel-exhausted, preservation, region
+  bound) covers closure creation/application via a
+  logical relation, with the step-indexed form proved at
+  every index and no `sorry`. Still a fragment proof,
+  not whole-language.
+
 - `.xui` keyed identity and split panels lower natively: the
   `.key("...")` modifier emits `weave_key`, and
   `Split(ratio:, min_first:, min_second:, horizontal:)` with
