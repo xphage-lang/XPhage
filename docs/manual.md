@@ -444,7 +444,12 @@ before the reassignment (a break after the reassignment
 is fine: that path has overwritten the loan too):
 mutating the pre-loop origin after the loop is legal,
 mutating the body's new origin stays XP3020. A loop that
-may run zero times keeps the full union. A lambda body is its own liveness region: a loan
+may run zero times keeps the full union. The same kill
+applies at a probe join when a wildcard arm guarantees
+some arm runs and every arm reassigns the loan: mutating
+the pre-probe origin after the join is legal, mutating
+any arm's new origin stays XP3020, and a probe without a
+wildcard keeps the full union. A lambda body is its own liveness region: a loan
 declared inside the body is invalidated by a mutation point
 inside the same body, while mutating a captured origin inside
 the body touches only the snapshot and does not invalidate an

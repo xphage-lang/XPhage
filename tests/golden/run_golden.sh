@@ -1293,6 +1293,12 @@ check_eq "loop-join kill: break after reassign in guaranteed for kills old origi
 2"
 check_eq "XP3020 while true break before reassign keeps union of origins" "$(err_code "$DIR/memory/err_loan_while_true_break_before.xp")" "XP3020"
 check_eq "XP3020 while-true join loan judged against body new origin" "$(err_code "$DIR/memory/err_loan_while_true_new_origin.xp")" "XP3020"
+check_eq "probe-arm join kill: every arm reassigns kills old origin" "$(run "$DIR/memory/loan_probe_arm_join_ok.xp")" "1
+2
+1
+3"
+check_eq "XP3020 probe-arm join loan judged against arm new origin" "$(err_code "$DIR/memory/err_loan_probe_arm_new_origin.xp")" "XP3020"
+check_eq "XP3020 probe without wildcard keeps union of origins" "$(err_code "$DIR/memory/err_loan_probe_no_wildcard.xp")" "XP3020"
 check_eq "branch-join union: unrelated mutation stays legal" "$(run "$DIR/memory/loan_branch_join_ok.xp")" "1
 2"
 check_eq "lambda snapshot capture does not invalidate outer loan" "$(run "$DIR/memory/loan_lambda_ok.xp")" "3

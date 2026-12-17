@@ -1,0 +1,19 @@
+// Probe-arm join kill does not overreach: mutating one
+// arm's new origin after the join, while the loan is
+// live, stays XP3020.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow d = spawn Vec<int> {}
+    d.push(9)
+    shadow n = 2
+    shadow r: mut_ref Vec<int> = a
+    probe n {
+        diverge 1 -> { r = b }
+        diverge _ -> { r = d }
+    }
+    d.push(3)
+    beam r.len()
+}

@@ -8498,11 +8498,13 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
             };
             // Must-analysis: loans definitely reassigned on
             // every path through a block (statement-level
-            // plain reassignments; a nested if/else
-            // contributes the intersection of its branches;
-            // loops/probe contribute nothing, they may not
-            // run). Shared by the all-branch join kill and
-            // the guaranteed-loop join kill.
+            // plain reassignments; a nested if/else or a
+            // probe with a wildcard arm contributes the
+            // intersection of its branches/arms; loops and
+            // a probe without a wildcard contribute
+            // nothing, they may not run). Shared by the
+            // all-branch join kill and the guaranteed-loop
+            // join kill.
             struct DefReassign {
                 std::string name;
                 int loan = -1;
@@ -8581,6 +8583,99 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                           std::string,
                                           DefReassign>{};
                 }
+                if (blk->kind == NodeKind::ProbeStmt) {
+                    // Probe-arm join: only a wildcard arm
+                    // guarantees some arm runs, so only
+                    // then does the intersection of the
+                    // arms' definite reassignments hold at
+                    // the join (the same must-analysis as
+                    // if/else; Polonius loan liveness at a
+                    // join is the union of the paths, and a
+                    // loan overwritten on every path is
+                    // dead there). A pattern binding shadows
+                    // the outer loan of the same name in
+                    // its arm, so that arm contributes
+                    // nothing for the name.
+                    bool has_wildcard = false;
+                    std::map<std::string, DefReassign>
+                        inter;
+                    bool first = true;
+                    for (size_t i = 1;
+                         i < blk->children.size(); i++) {
+                        auto& arm = blk->children[i];
+                        if (!arm) continue;
+                        if (arm->value == "_")
+                            has_wildcard = true;
+                        std::map<std::string, DefReassign>
+                            sub;
+                        for (auto& c : arm->children) {
+                            if (!c ||
+                                c->kind != NodeKind::Block)
+                                continue;
+                            auto part = definite(c);
+                            for (auto& kv : part)
+                                sub[kv.first] = kv.second;
+                        }
+                        auto bit =
+                            arm->attrs.find("bindings");
+                        if (bit != arm->attrs.end() &&
+                            !bit->second.empty()) {
+                            size_t start = 0;
+                            const std::string& joined =
+                                bit->second;
+                            while (start <= joined.size()) {
+                                size_t comma = joined.find(
+                                    ',', start);
+                                std::string name =
+                                    joined.substr(
+                                        start,
+                                        comma ==
+                                                std::string::
+                                                    npos
+                                            ? std::string::npos
+                                            : comma - start);
+                                if (!name.empty())
+                                    sub.erase(name);
+                                if (comma ==
+                                    std::string::npos)
+                                    break;
+                                start = comma + 1;
+                            }
+                        }
+                        if (first) {
+                            inter = sub;
+                            first = false;
+                        } else {
+                            std::map<std::string,
+                                     DefReassign>
+                                keep;
+                            for (auto& kv : inter)
+                                if (sub.count(kv.first) &&
+                                    sub.at(kv.first).loan ==
+                                        kv.second.loan &&
+                                    sub.at(kv.first)
+                                            .binding ==
+                                        kv.second.binding) {
+                                    keep[kv.first] =
+                                        kv.second;
+                                    auto& extra =
+                                        sub.at(kv.first)
+                                            .rhss;
+                                    keep[kv.first]
+                                        .rhss.insert(
+                                            keep[kv.first]
+                                                .rhss.end(),
+                                            extra.begin(),
+                                            extra.end());
+                                }
+                            inter = keep;
+                        }
+                    }
+                    return has_wildcard && !first
+                               ? inter
+                               : std::map<std::string,
+                                          DefReassign>{};
+                }
                 if (blk->kind != NodeKind::Block)
                     return out;
                 std::set<std::string> declared;
@@ -8629,7 +8724,9 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     if (stmt->kind ==
                             NodeKind::IfStmt ||
                         stmt->kind ==
-                            NodeKind::ElifStmt) {
+                            NodeKind::ElifStmt ||
+                        stmt->kind ==
+                            NodeKind::ProbeStmt) {
                         auto sub = definite(stmt);
                         for (auto& kv : sub)
                             if (!declared.count(kv.first))
@@ -8840,18 +8937,32 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                         // that branch (statement-level plain
                         // reassignments; a nested if/else
                         // contributes the intersection of its
-                        // branches; loops/probe contribute
-                        // nothing, they may not run). Only at
+                        // branches; loops contribute
+                        // nothing, they may not run). A probe
+                        // with a wildcard arm is the same
+                        // join over its arms: some arm always
+                        // runs, so a loan reassigned in every
+                        // arm is killed at the join and the
+                        // fresh loan's origin is the union of
+                        // the arms' right-hand sides
+                        // (`definite` already intersected the
+                        // arms, pattern shadowing included);
+                        // without a wildcard no arm may run
+                        // and the union stays. Only at
                         // control depth 0 — a nested branch
                         // join still unions conservatively.
                         bool all_branch =
-                            m->kind == NodeKind::IfStmt &&
                             control_depth == 0 &&
-                            m->children.size() >= 3;
+                            ((m->kind == NodeKind::IfStmt &&
+                              m->children.size() >= 3) ||
+                             (m->kind ==
+                                  NodeKind::ProbeStmt &&
+                              m->children.size() >= 2));
                         std::vector<std::map<std::string,
                                              DefReassign>>
                             branch_defs;
-                        if (all_branch) {
+                        if (all_branch &&
+                            m->kind == NodeKind::IfStmt) {
                             bool has_else = false;
                             for (size_t i = 1;
                                  i < m->children.size(); i++) {
@@ -8867,6 +8978,18 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                         : definite(br));
                             }
                             all_branch = has_else;
+                        } else if (all_branch) {
+                            bool has_wildcard = false;
+                            for (size_t i = 1;
+                                 i < m->children.size(); i++)
+                                if (m->children[i] &&
+                                    m->children[i]->value ==
+                                        "_")
+                                    has_wildcard = true;
+                            all_branch = has_wildcard;
+                            if (all_branch)
+                                branch_defs.push_back(
+                                    definite(m));
                         }
                         control_depth++;
                         for (size_t i = 1; i < m->children.size(); i++) {
@@ -9730,6 +9853,17 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                                live_after);
                             live.insert(arm.begin(), arm.end());
                         }
+                        // A probe join loan (every arm
+                        // reassigns, wildcard present) is
+                        // issued at the join: not live
+                        // before the probe or in its
+                        // subject. The old loan stays live
+                        // before the probe exactly when an
+                        // arm uses it before reassigning.
+                        auto jl = join_loans.find(m.get());
+                        if (jl != join_loans.end())
+                            for (int id : jl->second)
+                                live.erase(id);
                         if (!m->children.empty()) {
                             check_mutations(m->children[0], live, 0);
                             uses_of(m->children[0], live, 0, 0);

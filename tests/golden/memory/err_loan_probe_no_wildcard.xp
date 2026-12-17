@@ -1,0 +1,17 @@
+// Without a wildcard arm no arm may run, so the probe join
+// keeps the full union: mutating the pre-probe origin
+// while the loan is live afterwards stays XP3020.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow n = 2
+    shadow r: mut_ref Vec<int> = a
+    probe n {
+        diverge 1 -> { r = b }
+        diverge 2 -> { r = b }
+    }
+    a.push(3)
+    beam r.len()
+}

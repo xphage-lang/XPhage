@@ -1,0 +1,31 @@
+// Probe-arm join kill: a probe with a wildcard arm always
+// runs some arm, so when every arm reassigns the loan the
+// pre-probe origin is killed at the join. Mutating the old
+// origin after the join is legal; the loan is judged
+// against the arms' new origins only.
+enum Color { Red  Green }
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow d = spawn Vec<int> {}
+    d.push(9)
+    shadow n = 2
+    shadow r: mut_ref Vec<int> = a
+    probe n {
+        diverge 1 -> { r = b }
+        diverge _ -> { r = d }
+    }
+    a.push(3)
+    beam r.len()
+    beam a.len()
+    shadow c = Color.Green
+    probe c {
+        diverge Color.Red -> { r = b }
+        diverge _ -> { r = d }
+    }
+    a.push(4)
+    beam r.len()
+    beam a.len()
+}

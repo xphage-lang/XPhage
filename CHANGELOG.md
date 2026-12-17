@@ -25,6 +25,15 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Loan solver probe-arm join kill: a `probe` with a
+  wildcard arm always runs some arm, so when every arm
+  definitely reassigns a `mut_ref` loan the pre-probe
+  origin is killed at the join and the fresh join loan
+  is judged against the arms' new origins only
+  (mutating the old origin after the join is legal,
+  mutating an arm's new origin stays XP3020). A probe
+  without a wildcard keeps the full branch-join union.
+
 - Region inference for closure self-field returns: a
   method whose every return path yields the same closure
   field of `self` (`return self.score`, through a
