@@ -6,7 +6,10 @@ region safety for a small fragment of the formal core in
 docs/formal-core.md: int/bool/unit scalars, Vec<int>, str
 and a two-field rec forge, aggregates tagged with the
 capsule depth that allocated them, let/sequence/if,
-push/len/concat, field reads, and capsule blocks.  The
+push/len/concat, field reads, probe on int (first-match
+arms plus wildcard), while with fuel, and capsule blocks.
+While is progress-or-fuel-exhausted: soundness is a
+disjunction with `FuelOut`, never a termination claim.  The
 typing judgment carries a region bound — the deepest capsule
 region the result may live in — which is the mechanized form
 of the compiler's inferred region signatures: a fresh
@@ -71,6 +74,9 @@ inductive Expr where
   | letIn (x : String) (a b : Expr)
   | seq (a b : Expr)
   | capsule (a : Expr)
+  | probe (s : Expr) (l1 : Int) (e1 : Expr) (l2 : Int)
+      (e2 w : Expr)
+  | whileFuel (fuel : Nat) (c b : Expr)
   deriving Repr
 
 abbrev Env := List (String × Val)
@@ -140,6 +146,135 @@ def eval : Nat → Env → Expr → Option Val
       | some _ => eval d env b
       | none => none
   | d, env, .capsule a => eval (d + 1) env a
+  | d, env, .probe s l1 e1 l2 e2 w =>
+      match eval d env s with
+      | some (.int n) =>
+          if n = l1 then eval d env e1
+          else if n = l2 then eval d env e2
+          else eval d env w
+      | _ => none
+  | d, env, .whileFuel 0 c _ =>
+      match eval d env c with
+      | some (.bool false) => some .unit
+      | _ => none
+  | d, env, .whileFuel (f + 1) c b =>
+      match eval d env c with
+      | some (.bool false) => some .unit
+      | some (.bool true) =>
+          match eval d env b with
+          | some _ => eval d env (.whileFuel f c b)
+          | none => none
+      | _ => none
+termination_by _ _ e => sizeOf e
+decreasing_by all_goals (simp_wf; try omega)
+
+/-- No `whileFuel` anywhere inside: progress is then
+    unconditional (see `soundness_whileFree`). -/
+def whileFree : Expr → Bool
+  | .litInt _ => true
+  | .litBool _ => true
+  | .unit => true
+  | .vecLit _ => true
+  | .strLit _ => true
+  | .concat a b => whileFree a && whileFree b
+  | .recLit a b => whileFree a && whileFree b
+  | .fieldA a => whileFree a
+  | .fieldB a => whileFree a
+  | .var _ => true
+  | .add a b => whileFree a && whileFree b
+  | .len a => whileFree a
+  | .push a b => whileFree a && whileFree b
+  | .ifE c t e => whileFree c && whileFree t && whileFree e
+  | .letIn _ a b => whileFree a && whileFree b
+  | .seq a b => whileFree a && whileFree b
+  | .capsule a => whileFree a
+  | .probe s _ e1 _ e2 w =>
+      whileFree s && whileFree e1 && whileFree e2 && whileFree w
+  | .whileFuel _ _ _ => false
+
+/-- Evaluation ran out of while fuel on the path actually
+    taken.  This is the only way a well-typed program in the
+    fragment fails to produce a value; it is not getting
+    stuck, and no termination claim is made. -/
+inductive FuelOut : Nat → Env → Expr → Prop where
+  | concatL {d : Nat} {env : Env} {a b : Expr} : FuelOut d env a →
+      FuelOut d env (.concat a b)
+  | concatR {a b : Expr} {v : Val} :
+      eval d env a = some v → FuelOut d env b →
+      FuelOut d env (.concat a b)
+  | recLitL {d : Nat} {env : Env} {a b : Expr} : FuelOut d env a →
+      FuelOut d env (.recLit a b)
+  | recLitR {a b : Expr} {v : Val} :
+      eval d env a = some v → FuelOut d env b →
+      FuelOut d env (.recLit a b)
+  | fieldA {d : Nat} {env : Env} {a : Expr} : FuelOut d env a →
+      FuelOut d env (.fieldA a)
+  | fieldB {d : Nat} {env : Env} {a : Expr} : FuelOut d env a →
+      FuelOut d env (.fieldB a)
+  | addL {d : Nat} {env : Env} {a b : Expr} : FuelOut d env a → FuelOut d env (.add a b)
+  | addR {a b : Expr} {v : Val} :
+      eval d env a = some v → FuelOut d env b →
+      FuelOut d env (.add a b)
+  | len {d : Nat} {env : Env} {a : Expr} : FuelOut d env a → FuelOut d env (.len a)
+  | pushL {d : Nat} {env : Env} {a b : Expr} : FuelOut d env a →
+      FuelOut d env (.push a b)
+  | pushR {a b : Expr} {v : Val} :
+      eval d env a = some v → FuelOut d env b →
+      FuelOut d env (.push a b)
+  | ifC {d : Nat} {env : Env} {c t e : Expr} : FuelOut d env c →
+      FuelOut d env (.ifE c t e)
+  | ifT {d : Nat} {env : Env} {c t e : Expr} :
+      eval d env c = some (.bool true) → FuelOut d env t →
+      FuelOut d env (.ifE c t e)
+  | ifE {d : Nat} {env : Env} {c t e : Expr} :
+      eval d env c = some (.bool false) → FuelOut d env e →
+      FuelOut d env (.ifE c t e)
+  | letA {x : String} {a b : Expr} : FuelOut d env a →
+      FuelOut d env (.letIn x a b)
+  | letB {x : String} {a b : Expr} {v : Val} :
+      eval d env a = some v → FuelOut d ((x, v) :: env) b →
+      FuelOut d env (.letIn x a b)
+  | seqL {d : Nat} {env : Env} {a b : Expr} : FuelOut d env a → FuelOut d env (.seq a b)
+  | seqR {a b : Expr} {v : Val} :
+      eval d env a = some v → FuelOut d env b →
+      FuelOut d env (.seq a b)
+  | capsule {d : Nat} {env : Env} {a : Expr} : FuelOut (d + 1) env a →
+      FuelOut d env (.capsule a)
+  | probeS {s e1 e2 w : Expr} {l1 l2 : Int} :
+      FuelOut d env s → FuelOut d env (.probe s l1 e1 l2 e2 w)
+  | probe1 {s e1 e2 w : Expr} {l1 l2 : Int} :
+      eval d env s = some (.int l1) → FuelOut d env e1 →
+      FuelOut d env (.probe s l1 e1 l2 e2 w)
+  | probe2 {s e1 e2 w : Expr} {l1 l2 : Int} :
+      eval d env s = some (.int l2) → l2 ≠ l1 →
+      FuelOut d env e2 → FuelOut d env (.probe s l1 e1 l2 e2 w)
+  | probeW {s e1 e2 w : Expr} {l1 l2 n : Int} :
+      eval d env s = some (.int n) → n ≠ l1 → n ≠ l2 →
+      FuelOut d env w → FuelOut d env (.probe s l1 e1 l2 e2 w)
+  | whileCond {f : Nat} {c b : Expr} : FuelOut d env c →
+      FuelOut d env (.whileFuel f c b)
+  | whileZero {d : Nat} {env : Env} {c b : Expr} :
+      eval d env c = some (.bool true) →
+      FuelOut d env (.whileFuel 0 c b)
+  | whileBody {f : Nat} {c b : Expr} :
+      eval d env c = some (.bool true) → FuelOut d env b →
+      FuelOut d env (.whileFuel (f + 1) c b)
+  | whileSucc {f : Nat} {c b : Expr} {v : Val} :
+      eval d env c = some (.bool true) →
+      eval d env b = some v →
+      FuelOut d env (.whileFuel f c b) →
+      FuelOut d env (.whileFuel (f + 1) c b)
+
+/-- Soundness result: a value of the right type within the
+    region bound, or fuel exhaustion on the taken path. -/
+abbrev SoundRes (d : Nat) (env : Env) (e : Expr) (ty : Ty)
+    (bound : Nat) : Prop :=
+  (∃ v, eval d env e = some v ∧ v.ty = ty ∧ v.region ≤ bound) ∨
+    FuelOut d env e
+
+theorem fuelOut_contains_while {d : Nat} {env : Env} {e : Expr}
+    (h : FuelOut d env e) : whileFree e = false := by
+  induction h <;> simp [whileFree, *]
 
 /-- `Typed d ctx e ty bound`: at capsule depth `d`, `e` has
     type `ty` and its value lives in a region no deeper than
@@ -199,6 +334,17 @@ inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
   | capsule {d : Nat} {ctx : Ctx} {a : Expr} {ty : Ty} {ba : Nat} :
       Typed (d + 1) ctx a ty ba → ba ≤ d →
       Typed d ctx (.capsule a) ty ba
+  | probe (d : Nat) (ctx : Ctx) (s : Expr) (l1 : Int)
+        (e1 : Expr) (l2 : Int) (e2 w : Expr)
+        {ty : Ty} {bs b1 b2 bw : Nat} :
+      Typed d ctx s .int bs → Typed d ctx e1 ty b1 →
+      Typed d ctx e2 ty b2 → Typed d ctx w ty bw →
+      Typed d ctx (.probe s l1 e1 l2 e2 w) ty
+        (max (max b1 b2) bw)
+  | whileFuel (d : Nat) (ctx : Ctx) (fuel : Nat) (c b : Expr)
+        {bc bb : Nat} :
+      Typed d ctx c .bool bc → Typed d ctx b .unit bb →
+      Typed d ctx (.whileFuel fuel c b) .unit 0
 
 /-- Environment agrees with the context: every binding is
     present, correctly typed, and within its region bound. -/
@@ -224,32 +370,78 @@ theorem envWF_cons {ctx : Ctx} {env : Env} {x : String}
     obtain ⟨w, hw, hwt, hwr⟩ := h y ty' r' hy
     exact ⟨w, by simp [lookupVal, hne, hw], hwt, hwr⟩
 
-/-- Soundness: progress (evaluation succeeds), preservation
+/-- Unary construct: propagate fuel exhaustion, else build
+    the result from the sub-value. -/
+theorem unary_sound {d : Nat} {env : Env} {a e : Expr}
+    {ta ty : Ty} {ba bound : Nat}
+    (h : SoundRes d env a ta ba)
+    (mk : ∀ v, eval d env a = some v → v.ty = ta →
+      v.region ≤ ba → SoundRes d env e ty bound)
+    (prop : FuelOut d env a → FuelOut d env e) :
+    SoundRes d env e ty bound := by
+  cases h with
+  | inl h =>
+      obtain ⟨v, hv, ht, hr⟩ := h
+      exact mk v hv ht hr
+  | inr h => exact Or.inr (prop h)
+
+/-- Binary construct, left-to-right like `eval`. -/
+theorem binary_sound {d : Nat} {env : Env} {a b e : Expr}
+    {ta tb ty : Ty} {ba bb bound : Nat}
+    (ha : SoundRes d env a ta ba) (hb : SoundRes d env b tb bb)
+    (mk : ∀ va, eval d env a = some va → va.ty = ta →
+      va.region ≤ ba → ∀ vb, eval d env b = some vb →
+      vb.ty = tb → vb.region ≤ bb → SoundRes d env e ty bound)
+    (propL : FuelOut d env a → FuelOut d env e)
+    (propR : ∀ va, eval d env a = some va → FuelOut d env b →
+      FuelOut d env e) :
+    SoundRes d env e ty bound := by
+  cases ha with
+  | inr h => exact Or.inr (propL h)
+  | inl ha =>
+      obtain ⟨va, hva, hta, hra⟩ := ha
+      cases hb with
+      | inr h => exact Or.inr (propR va hva h)
+      | inl hb =>
+          obtain ⟨vb, hvb, htb, hrb⟩ := hb
+          exact mk va hva hta hra vb hvb htb hrb
+
+/-- Soundness: progress-or-fuel-exhausted, preservation
     (result type), and region safety (result region within
     the inferred bound), by induction on the typing
     derivation — Wright–Felleisen syntactic soundness for
-    this fragment. -/
+    this fragment.  Probe branch joins take the max region
+    bound of the arms; while may exhaust its fuel, which is
+    reported as `FuelOut`, never as termination. -/
 theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
     {e : Expr} {ty : Ty} {bound : Nat}
     (ht : Typed d ctx e ty bound) (hwf : EnvWF ctx env) :
-    ∃ v, eval d env e = some v ∧ v.ty = ty ∧ v.region ≤ bound := by
+    SoundRes d env e ty bound := by
   revert hwf
   induction ht generalizing env with
-  | litInt d ctx n => intro _; exact ⟨.int n, rfl, rfl, Nat.zero_le _⟩
-  | litBool d ctx b => intro _; exact ⟨.bool b, rfl, rfl, Nat.zero_le _⟩
-  | unit d ctx => intro _; exact ⟨.unit, rfl, rfl, Nat.zero_le _⟩
-  | vecLit d ctx xs => intro _; exact ⟨.vec d xs, rfl, rfl, Nat.le_refl _⟩
-  | strLit d ctx s => intro _; exact ⟨.str d s, rfl, rfl, Nat.le_refl _⟩
+  | litInt d ctx n =>
+      intro _; exact Or.inl ⟨.int n, by simp [eval], rfl, Nat.zero_le _⟩
+  | litBool d ctx b =>
+      intro _; exact Or.inl ⟨.bool b, by simp [eval], rfl, Nat.zero_le _⟩
+  | unit d ctx =>
+      intro _; exact Or.inl ⟨.unit, by simp [eval], rfl, Nat.zero_le _⟩
+  | vecLit d ctx xs =>
+      intro _
+      exact Or.inl ⟨.vec d xs, by simp [eval], rfl, Nat.le_refl _⟩
+  | strLit d ctx s =>
+      intro _
+      exact Or.inl ⟨.str d s, by simp [eval], rfl, Nat.le_refl _⟩
   | concat _ _ iha ihb =>
       intro hwf
-      obtain ⟨va, hva, hta, hra⟩ := iha hwf
-      obtain ⟨vb, hvb, htb, hrb⟩ := ihb hwf
+      refine binary_sound (iha hwf) (ihb hwf) ?_
+        FuelOut.concatL (fun _ hva h => FuelOut.concatR hva h)
+      intro va hva hta hra vb hvb htb hrb
       cases va with
       | str r x =>
           cases vb with
           | str q y =>
-              refine ⟨.str (max r q) (x ++ y),
-                      by simp [eval, hva, hvb], rfl, ?_⟩
+              refine Or.inl ⟨.str (max r q) (x ++ y),
+                by simp [eval, hva, hvb], rfl, ?_⟩
               show max r q ≤ max _ _
               exact Nat.max_le.mpr
                 ⟨Nat.le_trans (by simpa [Val.region] using hra)
@@ -268,14 +460,15 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
       | unit => simp [Val.ty] at hta
   | recLit _ _ iha ihb =>
       intro hwf
-      obtain ⟨va, hva, hta, _⟩ := iha hwf
-      obtain ⟨vb, hvb, htb, _⟩ := ihb hwf
+      refine binary_sound (iha hwf) (ihb hwf) ?_
+        FuelOut.recLitL (fun _ hva h => FuelOut.recLitR hva h)
+      intro va hva hta _ vb hvb htb _
       cases va with
       | int n =>
           cases vb with
           | bool b =>
-              exact ⟨.forge _ n b, by simp [eval, hva, hvb], rfl,
-                     Nat.le_refl _⟩
+              exact Or.inl ⟨.forge _ n b,
+                by simp [eval, hva, hvb], rfl, Nat.le_refl _⟩
           | int m => simp [Val.ty] at htb
           | vec r xs => simp [Val.ty] at htb
           | str r s => simp [Val.ty] at htb
@@ -288,10 +481,12 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
       | unit => simp [Val.ty] at hta
   | fieldA _ iha =>
       intro hwf
-      obtain ⟨va, hva, hta, _⟩ := iha hwf
+      refine unary_sound (iha hwf) ?_ FuelOut.fieldA
+      intro va hva hta _
       cases va with
       | forge r n b =>
-          exact ⟨.int n, by simp [eval, hva], rfl, Nat.zero_le _⟩
+          exact Or.inl ⟨.int n, by simp [eval, hva], rfl,
+                        Nat.zero_le _⟩
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
@@ -299,10 +494,12 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
       | unit => simp [Val.ty] at hta
   | fieldB _ iha =>
       intro hwf
-      obtain ⟨va, hva, hta, _⟩ := iha hwf
+      refine unary_sound (iha hwf) ?_ FuelOut.fieldB
+      intro va hva hta _
       cases va with
       | forge r n b =>
-          exact ⟨.bool b, by simp [eval, hva], rfl, Nat.zero_le _⟩
+          exact Or.inl ⟨.bool b, by simp [eval, hva], rfl,
+                        Nat.zero_le _⟩
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
@@ -311,46 +508,49 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
   | var hlook =>
       intro hwf
       obtain ⟨v, hv, hty, hr⟩ := hwf _ _ _ hlook
-      exact ⟨v, hv, hty, hr⟩
+      exact Or.inl ⟨v, by simpa [eval] using hv, hty, hr⟩
   | add _ _ iha ihb =>
       intro hwf
-      obtain ⟨va, hva, hta, _⟩ := iha hwf
-      obtain ⟨vb, hvb, htb, _⟩ := ihb hwf
+      refine binary_sound (iha hwf) (ihb hwf) ?_
+        FuelOut.addL (fun _ hva h => FuelOut.addR hva h)
+      intro va hva hta _ vb hvb htb _
       cases va with
       | int m =>
           cases vb with
           | int n =>
-              exact ⟨.int (m + n), by simp [eval, hva, hvb], rfl,
-                     Nat.zero_le _⟩
+              exact Or.inl ⟨.int (m + n),
+                by simp [eval, hva, hvb], rfl, Nat.zero_le _⟩
           | bool b => simp [Val.ty] at htb
           | vec r xs => simp [Val.ty] at htb
-          | unit => simp [Val.ty] at htb
           | str r s => simp [Val.ty] at htb
           | forge r a b => simp [Val.ty] at htb
+          | unit => simp [Val.ty] at htb
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
-      | unit => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
   | len _ iha =>
       intro hwf
-      obtain ⟨va, hva, hta, _⟩ := iha hwf
+      refine unary_sound (iha hwf) ?_ FuelOut.len
+      intro va hva hta _
       cases va with
       | vec r xs =>
-          exact ⟨.int xs.length, by simp [eval, hva], rfl,
-                 Nat.zero_le _⟩
+          exact Or.inl ⟨.int xs.length, by simp [eval, hva],
+                        rfl, Nat.zero_le _⟩
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
-      | unit => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
   | lenStr _ iha =>
       intro hwf
-      obtain ⟨va, hva, hta, _⟩ := iha hwf
+      refine unary_sound (iha hwf) ?_ FuelOut.len
+      intro va hva hta _
       cases va with
       | str r s =>
-          exact ⟨.int s.length, by simp [eval, hva], rfl,
-                 Nat.zero_le _⟩
+          exact Or.inl ⟨.int s.length, by simp [eval, hva],
+                        rfl, Nat.zero_le _⟩
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
       | vec r xs => simp [Val.ty] at hta
@@ -358,72 +558,252 @@ theorem soundness {d : Nat} {ctx : Ctx} {env : Env}
       | unit => simp [Val.ty] at hta
   | push _ _ iha ihb =>
       intro hwf
-      obtain ⟨va, hva, hta, hra⟩ := iha hwf
-      obtain ⟨vb, hvb, htb, _⟩ := ihb hwf
+      refine binary_sound (iha hwf) (ihb hwf) ?_
+        FuelOut.pushL (fun _ hva h => FuelOut.pushR hva h)
+      intro va hva hta hra vb hvb htb _
       cases va with
       | vec r xs =>
           cases vb with
           | int n =>
-              refine ⟨.vec r (xs ++ [n]), by simp [eval, hva, hvb],
-                      rfl, ?_⟩
+              refine Or.inl ⟨.vec r (xs ++ [n]),
+                by simp [eval, hva, hvb], rfl, ?_⟩
               simpa [Val.region] using hra
           | bool b => simp [Val.ty] at htb
           | vec r' ys => simp [Val.ty] at htb
+          | str r' s => simp [Val.ty] at htb
+          | forge r' a b => simp [Val.ty] at htb
           | unit => simp [Val.ty] at htb
-          | str r s => simp [Val.ty] at htb
-          | forge r a b => simp [Val.ty] at htb
       | int n => simp [Val.ty] at hta
       | bool b => simp [Val.ty] at hta
-      | unit => simp [Val.ty] at hta
       | str r s => simp [Val.ty] at hta
       | forge r a b => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
   | ifE _ _ _ ihc iht ihe =>
       intro hwf
-      obtain ⟨vc, hvc, htc, _⟩ := ihc hwf
-      cases vc with
-      | bool b =>
-          cases b with
-          | true =>
-              obtain ⟨v, hv, hty, hr⟩ := iht hwf
-              exact ⟨v, by simp [eval, hvc, hv], hty,
-                     Nat.le_trans hr (Nat.le_max_left _ _)⟩
-          | false =>
-              obtain ⟨v, hv, hty, hr⟩ := ihe hwf
-              exact ⟨v, by simp [eval, hvc, hv], hty,
-                     Nat.le_trans hr (Nat.le_max_right _ _)⟩
-      | int n => simp [Val.ty] at htc
-      | vec r xs => simp [Val.ty] at htc
-      | unit => simp [Val.ty] at htc
-      | str r s => simp [Val.ty] at htc
-      | forge r a b => simp [Val.ty] at htc
+      cases ihc hwf with
+      | inr h => exact Or.inr (FuelOut.ifC h)
+      | inl hc =>
+          obtain ⟨vc, hvc, htc, _⟩ := hc
+          cases vc with
+          | bool b =>
+              cases b with
+              | true =>
+                  cases iht hwf with
+                  | inr h => exact Or.inr (FuelOut.ifT hvc h)
+                  | inl ht =>
+                      obtain ⟨v, hv, hty, hr⟩ := ht
+                      exact Or.inl ⟨v, by simp [eval, hvc, hv],
+                        hty, Nat.le_trans hr
+                          (Nat.le_max_left _ _)⟩
+              | false =>
+                  cases ihe hwf with
+                  | inr h => exact Or.inr (FuelOut.ifE hvc h)
+                  | inl he =>
+                      obtain ⟨v, hv, hty, hr⟩ := he
+                      exact Or.inl ⟨v, by simp [eval, hvc, hv],
+                        hty, Nat.le_trans hr
+                          (Nat.le_max_right _ _)⟩
+          | int n => simp [Val.ty] at htc
+          | vec r xs => simp [Val.ty] at htc
+          | str r s => simp [Val.ty] at htc
+          | forge r a b => simp [Val.ty] at htc
+          | unit => simp [Val.ty] at htc
   | letIn _ _ iha ihb =>
       intro hwf
-      obtain ⟨va, hva, hta, hra⟩ := iha hwf
-      obtain ⟨v, hv, hty, hr⟩ :=
-        ihb (envWF_cons hwf hta hra)
-      exact ⟨v, by simp [eval, hva, hv], hty, hr⟩
+      cases iha hwf with
+      | inr h => exact Or.inr (FuelOut.letA h)
+      | inl ha =>
+          obtain ⟨va, hva, hta, hra⟩ := ha
+          cases ihb (envWF_cons hwf hta hra) with
+          | inr h => exact Or.inr (FuelOut.letB hva h)
+          | inl hb =>
+              obtain ⟨v, hv, hty, hr⟩ := hb
+              exact Or.inl ⟨v, by simp [eval, hva, hv], hty, hr⟩
   | seq _ _ iha ihb =>
       intro hwf
-      obtain ⟨va, hva, _, _⟩ := iha hwf
-      obtain ⟨v, hv, hty, hr⟩ := ihb hwf
-      exact ⟨v, by simp [eval, hva, hv], hty, hr⟩
+      cases iha hwf with
+      | inr h => exact Or.inr (FuelOut.seqL h)
+      | inl ha =>
+          obtain ⟨va, hva, _, _⟩ := ha
+          cases ihb hwf with
+          | inr h => exact Or.inr (FuelOut.seqR hva h)
+          | inl hb =>
+              obtain ⟨v, hv, hty, hr⟩ := hb
+              exact Or.inl ⟨v, by simp [eval, hva, hv], hty, hr⟩
   | capsule _ hle iha =>
       intro hwf
-      obtain ⟨v, hv, hty, hr⟩ := iha hwf
-      exact ⟨v, hv, hty, hr⟩
+      cases iha hwf with
+      | inr h => exact Or.inr (FuelOut.capsule h)
+      | inl ha =>
+          obtain ⟨v, hv, hty, hr⟩ := ha
+          exact Or.inl ⟨v, by simpa [eval] using hv, hty, hr⟩
+  | probe d ctx s l1 e1 l2 e2 w _ _ _ _ ihs ih1 ih2 ihw =>
+      intro hwf
+      cases ihs hwf with
+      | inr h => exact Or.inr (FuelOut.probeS h)
+      | inl hs =>
+          obtain ⟨vs, hvs, hts, _⟩ := hs
+          cases vs with
+          | int n =>
+              by_cases h1 : n = l1
+              · subst h1
+                cases ih1 hwf with
+                | inr h => exact Or.inr (FuelOut.probe1 hvs h)
+                | inl h1' =>
+                    obtain ⟨v, hv, hty, hr⟩ := h1'
+                    exact Or.inl ⟨v, by simp [eval, hvs, hv],
+                      hty, Nat.le_trans hr (Nat.le_trans
+                        (Nat.le_max_left _ _)
+                        (Nat.le_max_left _ _))⟩
+              · by_cases h2 : n = l2
+                · subst h2
+                  cases ih2 hwf with
+                  | inr h =>
+                      exact Or.inr (FuelOut.probe2 hvs h1 h)
+                  | inl h2' =>
+                      obtain ⟨v, hv, hty, hr⟩ := h2'
+                      exact Or.inl ⟨v,
+                        by simp [eval, hvs, h1, hv], hty,
+                        Nat.le_trans hr (Nat.le_trans
+                          (Nat.le_max_right _ _)
+                          (Nat.le_max_left _ _))⟩
+                · cases ihw hwf with
+                  | inr h =>
+                      exact Or.inr (FuelOut.probeW hvs h1 h2 h)
+                  | inl hw =>
+                      obtain ⟨v, hv, hty, hr⟩ := hw
+                      exact Or.inl ⟨v,
+                        by simp [eval, hvs, h1, h2, hv], hty,
+                        Nat.le_trans hr (Nat.le_max_right _ _)⟩
+          | bool b => simp [Val.ty] at hts
+          | vec r xs => simp [Val.ty] at hts
+          | str r s => simp [Val.ty] at hts
+          | forge r a b => simp [Val.ty] at hts
+          | unit => simp [Val.ty] at hts
+  | whileFuel d ctx fuel c b _ _ ihc ihb =>
+      intro hwf
+      have aux : ∀ f : Nat,
+          SoundRes d env (.whileFuel f c b) .unit 0 := by
+        intro f
+        induction f with
+        | zero =>
+            cases ihc hwf with
+            | inr h => exact Or.inr (FuelOut.whileCond h)
+            | inl hc =>
+                obtain ⟨vc, hvc, htc, _⟩ := hc
+                cases vc with
+                | bool bb =>
+                    cases bb with
+                    | false =>
+                        exact Or.inl ⟨.unit,
+                          by simp [eval, hvc], rfl,
+                          Nat.zero_le _⟩
+                    | true =>
+                        exact Or.inr (FuelOut.whileZero hvc)
+                | int n => simp [Val.ty] at htc
+                | vec r xs => simp [Val.ty] at htc
+                | str r s => simp [Val.ty] at htc
+                | forge r a b => simp [Val.ty] at htc
+                | unit => simp [Val.ty] at htc
+        | succ f ihf =>
+            cases ihc hwf with
+            | inr h => exact Or.inr (FuelOut.whileCond h)
+            | inl hc =>
+                obtain ⟨vc, hvc, htc, _⟩ := hc
+                cases vc with
+                | bool bb =>
+                    cases bb with
+                    | false =>
+                        exact Or.inl ⟨.unit,
+                          by simp [eval, hvc], rfl,
+                          Nat.zero_le _⟩
+                    | true =>
+                        cases ihb hwf with
+                        | inr h =>
+                            exact Or.inr
+                              (FuelOut.whileBody hvc h)
+                        | inl hb =>
+                            obtain ⟨vb, hvb, _, _⟩ := hb
+                            cases ihf with
+                            | inr h =>
+                                exact Or.inr
+                                  (FuelOut.whileSucc hvc hvb h)
+                            | inl hf =>
+                                obtain ⟨v, hv, hty, hr⟩ := hf
+                                exact Or.inl ⟨v,
+                                  by simp [eval, hvc, hvb, hv],
+                                  hty, hr⟩
+                | int n => simp [Val.ty] at htc
+                | vec r xs => simp [Val.ty] at htc
+                | str r s => simp [Val.ty] at htc
+                | forge r a b => simp [Val.ty] at htc
+                | unit => simp [Val.ty] at htc
+      exact aux fuel
+
+/-- Unconditional progress for the while-free fragment
+    (everything except `whileFuel`): fuel exhaustion is the
+    only failure mode, and it cannot occur here. -/
+theorem soundness_whileFree {d : Nat} {ctx : Ctx} {env : Env}
+    {e : Expr} {ty : Ty} {bound : Nat}
+    (ht : Typed d ctx e ty bound) (hwf : EnvWF ctx env)
+    (hfree : whileFree e = true) :
+    ∃ v, eval d env e = some v ∧ v.ty = ty ∧
+      v.region ≤ bound := by
+  cases soundness ht hwf with
+  | inl h => exact h
+  | inr h =>
+      have := fuelOut_contains_while h
+      rw [hfree] at this
+      cases this
+
+/-- Probe is first-match: when the scrutinee equals the
+    first literal, later arms are not taken, even if the
+    second literal is the same. -/
+theorem probe_first_match {d : Nat} {env : Env}
+    {s e1 e2 w : Expr} {l1 l2 : Int}
+    (hs : eval d env s = some (.int l1)) :
+    eval d env (.probe s l1 e1 l2 e2 w) = eval d env e1 := by
+  simp [eval, hs]
+
+/-- Probe wildcard: a scrutinee matching no literal arm
+    takes the wildcard arm. -/
+theorem probe_wildcard {d : Nat} {env : Env}
+    {s e1 e2 w : Expr} {l1 l2 n : Int}
+    (hs : eval d env s = some (.int n))
+    (h1 : n ≠ l1) (h2 : n ≠ l2) :
+    eval d env (.probe s l1 e1 l2 e2 w) = eval d env w := by
+  simp [eval, hs, h1, h2]
+
+/-- A while whose condition stays true exhausts any fuel:
+    evaluation is `none` (fuel out), which is exactly why
+    soundness makes no termination claim. -/
+theorem while_true_exhausts {d : Nat} {env : Env}
+    {c b : Expr} {v : Val}
+    (hc : eval d env c = some (.bool true))
+    (hb : eval d env b = some v) (f : Nat) :
+    eval d env (.whileFuel f c b) = none := by
+  induction f with
+  | zero => simp [eval, hc]
+  | succ f ih => simp [eval, hc, hb, ih]
 
 /-- Capsule escape (XP3009), mechanized: a well-typed capsule
     block at depth `d` never returns an aggregate allocated
     inside it (region `d + 1`); the result region is at most
-    `d`.  Scalars (region 0) and outer aggregates cross. -/
+    `d`, or evaluation exhausts while fuel inside.  Scalars
+    (region 0) and outer aggregates cross. -/
 theorem capsule_no_escape {d : Nat} {ctx : Ctx} {env : Env}
     {a : Expr} {ty : Ty} {bound : Nat}
-    (ht : Typed d ctx (.capsule a) ty bound) (hwf : EnvWF ctx env) :
-    ∃ v, eval d env (.capsule a) = some v ∧ v.region ≤ d := by
+    (ht : Typed d ctx (.capsule a) ty bound)
+    (hwf : EnvWF ctx env) :
+    (∃ v, eval d env (.capsule a) = some v ∧ v.region ≤ d) ∨
+      FuelOut d env (.capsule a) := by
   cases ht with
   | capsule hbody hle =>
-      obtain ⟨v, hv, _, hr⟩ := soundness (Typed.capsule hbody hle) hwf
-      exact ⟨v, hv, Nat.le_trans hr hle⟩
+      cases soundness (Typed.capsule hbody hle) hwf with
+      | inr h => exact Or.inr h
+      | inl h =>
+          obtain ⟨v, hv, _, hr⟩ := h
+          exact Or.inl ⟨v, hv, Nat.le_trans hr hle⟩
 
 /-- A fresh aggregate inside a capsule cannot be the capsule's
     result: the typing rule rejects it, because its bound

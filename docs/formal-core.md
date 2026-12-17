@@ -30,7 +30,11 @@ What this is:
   `sorry`): int/bool/unit, `Vec<int>`, `str` (concat/len) and
   a two-field rec forge (construct/field reads) aggregates
   tagged with their allocating capsule depth,
-  let/sequence/if, push/len and capsule blocks. The typing judgment carries a region
+  let/sequence/if, push/len, probe on int (first-match arms
+  plus wildcard, join bound the max of the arms), while with
+  fuel (progress-or-fuel-exhausted, no termination claim;
+  unconditional progress for the while-free fragment) and
+  capsule blocks. The typing judgment carries a region
   bound (the mechanized form of the inferred region
   signatures), and the file proves soundness — progress,
   preservation, and result region within bound — plus

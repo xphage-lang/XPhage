@@ -101,6 +101,14 @@ of the release notes, not an afterthought.
   fragment, region-tagged like `Vec<int>`, with capsule
   no-escape and fresh-aggregate rejection proved for both.
   Still a fragment proof only.
+- Mechanized fragment widened further (Lean 4): `probe` on
+  int (first-match literal arms plus wildcard; branch-join
+  region bound is the max of the arms) and `while` with fuel.
+  Soundness is now progress-or-fuel-exhausted — a disjunction
+  with a `FuelOut` predicate naming the taken path — with
+  unconditional progress recovered for the while-free
+  fragment and a proof that a true-condition while exhausts
+  any fuel. No termination claim; still a fragment proof.
 
 ### Fixed
 
