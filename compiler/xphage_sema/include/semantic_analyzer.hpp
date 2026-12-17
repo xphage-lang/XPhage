@@ -349,8 +349,9 @@ private:
     // forwarded parameter, or unprovable. Closures live in
     // regions like every other value (Tofte & Talpin, POPL
     // 1994); a let-bound literal whose body is visible gets
-    // a summary, while a closure forwarded through a
-    // parameter stays an unknown boundary.
+    // a summary, as does a closure-typed field initialised
+    // from a literal in a spawn, while a closure forwarded
+    // through a parameter stays an unknown boundary.
     struct LambdaRegion {
         std::set<int> stores_params;
         std::set<int> return_params;
@@ -358,6 +359,11 @@ private:
         bool return_unknown = false;
     };
     LambdaRegion lambda_region_summary(const ASTNodePtr& lambda);
+    // Record closure-field lambda literals from a binding
+    // initializer (`spawn Forge { f: |..| .. }`, or a copy
+    // of a binding that has them) into the symbol.
+    void note_field_lambda_literals(Symbol& sym,
+                                    const ASTNodePtr& init);
     // ── Lysogen Phase 6: Echo + FFI safety ───────────────────
     // Syntactic proof pass (runs before body checking, identical
     // for every backend, no runtime cost): a two-bit structural

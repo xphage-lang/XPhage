@@ -507,7 +507,11 @@ a non-storing closure may read a capsule aggregate in its own
 region, while a closure that stores its parameter beyond the
 call (into a captured container, a storing callee, or a nested
 closure's environment) is XP3009 in a capsule. Reassigning the
-binding invalidates the summary. A callee with no inferred
+binding invalidates the summary. The same holds for a
+closure-typed field initialised from a lambda literal in a
+`spawn` (`h.score(users)` summarises like the closure it
+holds, and copying the whole binding copies the field
+summary); reassigning the field invalidates its summary. A callee with no inferred
 summary — a closure forwarded through a parameter, an unknown
 method, foreign code — is an unknown region boundary: passing
 it an aggregate allocated inside a capsule is XP3009 (it may

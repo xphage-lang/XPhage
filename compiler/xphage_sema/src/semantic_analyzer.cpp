@@ -4391,6 +4391,9 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                         if (!stmt->children.empty() && stmt->children[0] &&
                             stmt->children[0]->kind == NodeKind::LambdaExpr)
                             sym->lambda_literal = stmt->children[0];
+                        if (!stmt->children.empty() && stmt->children[0])
+                            note_field_lambda_literals(
+                                *sym, stmt->children[0]);
                     }
                     if (closure_init && has_explicit_main_ && realm_depth_ == 0) {
                         error("XP2061", stmt->span,
@@ -4449,6 +4452,8 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                             if (auto* src = symtab_.lookup(
                                     stmt->children[0]->value))
                                 sym.lambda_literal = src->lambda_literal;
+                        note_field_lambda_literals(
+                            sym, stmt->children[0]);
                     }
                     // XP3005 provenance: a binding initialised from
                     // a ref to a local (directly or forwarded
@@ -8456,6 +8461,31 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
 // unknown. Anything unprovable marks the parameter stored
 // — never guessed safe. A closure forwarded through a
 // parameter has no visible body and stays unknown.
+
+void SemanticAnalyzer::note_field_lambda_literals(
+    Symbol& sym, const ASTNodePtr& init) {
+    if (!init) return;
+    if (init->kind == NodeKind::SpawnExpr) {
+        for (auto& child : init->children) {
+            if (!child) continue;
+            auto fit = child->attrs.find("field");
+            if (fit == child->attrs.end() || fit->second.empty())
+                continue;
+            if (child->kind == NodeKind::LambdaExpr)
+                sym.field_lambda_literals[fit->second] = child;
+            else if (child->kind == NodeKind::Identifier)
+                if (auto* src = symtab_.lookup(child->value))
+                    if (src->lambda_literal)
+                        sym.field_lambda_literals[fit->second] =
+                            src->lambda_literal;
+        }
+    } else if (init->kind == NodeKind::Identifier) {
+        if (auto* src = symtab_.lookup(init->value))
+            sym.field_lambda_literals =
+                src->field_lambda_literals;
+    }
+}
+
 SemanticAnalyzer::LambdaRegion
 SemanticAnalyzer::lambda_region_summary(const ASTNodePtr& lambda) {
     LambdaRegion out;
@@ -8807,7 +8837,8 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
             enum_decl_nodes_.count(callee->value.substr(0, cc)))
             enum_ctor = true;
     }
-    // A let-bound lambda literal (never reassigned) or a
+    // A let-bound lambda literal (never reassigned), a
+    // closure field initialised from a literal, or a
     // directly called literal has a visible body, so its
     // region summary is inferred like a pulse's. A closure
     // forwarded through a parameter has no visible body and
@@ -8815,9 +8846,23 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
     ASTNodePtr lambda_node;
     if (callee->kind == NodeKind::LambdaExpr)
         lambda_node = callee;
-    else if (callee->kind == NodeKind::Identifier)
+    else if (callee->kind == NodeKind::Identifier) {
         if (auto* sym = symtab_.lookup(callee_name))
             lambda_node = sym->lambda_literal;
+    }
+    else if (callee->kind == NodeKind::MemberExpr &&
+             !callee->children.empty() &&
+             callee->children[0]->kind == NodeKind::Identifier)
+        // Closure-typed field initialised from a literal:
+        // `h.score(users)` summarises like the let-bound
+        // closure it holds.
+        if (auto* sym = symtab_.lookup(
+                callee->children[0]->value)) {
+            auto fit = sym->field_lambda_literals.find(
+                callee->value);
+            if (fit != sym->field_lambda_literals.end())
+                lambda_node = fit->second;
+        }
     LambdaRegion lambda_region;
     if (lambda_node) lambda_region = lambda_region_summary(lambda_node);
     bool known_callee = builtin_method || enum_ctor ||
@@ -9701,6 +9746,17 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
     }
     // A plain assignment to a moved place reinitialises it.
     if (!compound && target &&
+        target->kind == NodeKind::MemberExpr &&
+        !target->children.empty() &&
+        target->children[0]->kind == NodeKind::Identifier) {
+        // Reassigning a closure field may install a
+        // different closure: its region summary no longer
+        // applies (other fields keep theirs).
+        if (auto* root_sym = symtab_.lookup(
+                target->children[0]->value))
+            root_sym->field_lambda_literals.erase(target->value);
+    }
+    if (!compound && target &&
         (target->kind == NodeKind::MemberExpr ||
          target->kind == NodeKind::IndexExpr)) {
         std::string place = place_path_of(target);
@@ -9722,6 +9778,7 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
             // (possibly on only one branch): the inferred
             // lambda region summary no longer applies.
             sym->lambda_literal = nullptr;
+            sym->field_lambda_literals.clear();
             sym->moved = false;
             sym->moved_places.clear();
             sym->borrow_invalidated = false;

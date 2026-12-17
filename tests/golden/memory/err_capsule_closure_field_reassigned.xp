@@ -1,0 +1,15 @@
+// Reassigning a closure field may install a different
+// closure, so the field's inferred region summary is
+// dropped: XP3009 for a capsule aggregate again.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse main() {
+    shadow h = spawn Handler { score: |v: Vec<str>| v.len() }
+    h.score = |v: Vec<str>| v.len() + 1
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam h.score(users)
+    }
+}

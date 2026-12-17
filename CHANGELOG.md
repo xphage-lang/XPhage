@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for closure fields: a closure-typed
+  field initialised from a lambda literal in a `spawn`
+  gets an inferred region summary like a let-bound
+  closure, so a non-storing field closure may read a
+  capsule aggregate in its own region and a storing one
+  is XP3009; copying the whole binding copies the field
+  summary, reassigning the field or the binding drops
+  it. A closure forwarded through a parameter remains an
+  unknown boundary.
+
 - Mechanized fragment: first-class closures in the Lean
   formal core. A closure value captures its environment
   and call stack by snapshot, can be let-bound, returned

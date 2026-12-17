@@ -168,8 +168,10 @@ pulse main() {
   through a parameter, an `extern` argument, `task_spawn`,
   `quantum`/`absorb` inside); scalars, output, compound
   `str` append and outer-region values cross freely.
-  Capsules nest. Pulses and let-bound lambda literals (never
-  reassigned) are region-polymorphic by inference
+  Capsules nest. Pulses, let-bound lambda literals (never
+  reassigned) and closure-typed fields initialised from a
+  lambda literal in a `spawn` (field never reassigned) are
+  region-polymorphic by inference
   (per-parameter regions, inferred result region and storing
   effects, no annotation);
   `xphage --allocation-report` prints the inferred region

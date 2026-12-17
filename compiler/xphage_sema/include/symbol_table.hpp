@@ -142,6 +142,14 @@ struct Symbol {
     // closure value as an unknown boundary. Any reassignment
     // clears it (the new value may be a different closure).
     ASTNodePtr lambda_literal;
+    // Same idea one level down: closure-typed fields
+    // initialised directly from a lambda literal in a
+    // `spawn Forge { field: |..| .. }` (or copied with the
+    // whole binding), field name -> literal. Calling
+    // `h.field(..)` then gets the field closure's inferred
+    // region summary. Reassigning the field or the whole
+    // binding clears the entry.
+    std::map<std::string, ASTNodePtr> field_lambda_literals;
     std::optional<FunctionSig> fn_sig; // populated when kind == Function
     // Populated when kind == Type or kind == Enum and the forge/enum
     // is generic (`forge Box<T> { ... }`, `enum Option<T> { ... }`).

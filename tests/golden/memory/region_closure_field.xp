@@ -1,0 +1,19 @@
+// Region inference for closure fields: a closure-typed
+// field initialised from a lambda literal in a spawn gets
+// an inferred region summary like a let-bound closure, so
+// a non-storing field closure may read a capsule aggregate
+// in its own region. Copying the whole binding copies the
+// field summary.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse main() {
+    shadow h = spawn Handler { score: |v: Vec<str>| v.len() }
+    shadow g = h
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam h.score(users)
+        beam g.score(users)
+    }
+}

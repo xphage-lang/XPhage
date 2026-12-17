@@ -1217,6 +1217,10 @@ check_eq "region inference: let-bound non-storing closure reads capsule aggregat
 2"
 check_eq "XP3009 capsule aggregate to storing summarised closure" "$(err_code "$DIR/memory/err_capsule_closure_storing.xp")" "XP3009"
 check_eq "XP3009 reassigned closure loses inferred region summary" "$(err_code "$DIR/memory/err_capsule_closure_reassigned.xp")" "XP3009"
+check_eq "region inference: closure field reads capsule aggregate" "$(run "$DIR/memory/region_closure_field.xp")" "1
+1"
+check_eq "XP3009 capsule aggregate to storing closure field" "$(err_code "$DIR/memory/err_capsule_closure_field_storing.xp")" "XP3009"
+check_eq "XP3009 reassigned closure field loses region summary" "$(err_code "$DIR/memory/err_capsule_closure_field_reassigned.xp")" "XP3009"
 check_eq "XP3009 method storing self on capsule receiver" "$(err_code "$DIR/memory/err_capsule_storing_method.xp")" "XP3009"
 check_eq "--allocation-report shows inferred region signatures" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "forall r")" "5"
 check_eq "--allocation-report names capsule region and depth" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "region=capsule:first@1")" "2"

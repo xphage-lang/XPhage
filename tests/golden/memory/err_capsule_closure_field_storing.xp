@@ -1,0 +1,17 @@
+// A closure field whose literal stores its parameter
+// beyond the call (into a captured container) still
+// escapes a capsule: XP3009 with the storing summary.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse main() {
+    shadow box = spawn Vec<Vec<str>> {}
+    shadow h = spawn Handler {
+        score: |v: Vec<str>| { box.push(v) return v.len() }
+    }
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam h.score(users)
+    }
+}
