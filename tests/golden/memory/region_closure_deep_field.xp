@@ -1,0 +1,59 @@
+// Region inference for deep closure field chains: field-path
+// summaries are not depth-bounded, so a closure field four
+// segments deep (`w.outer.inner.handler.score`) keeps its
+// summary — called in place, extracted at any depth
+// (`shadow a = o.inner`, `shadow b = pickw(w).outer.inner`),
+// bound from a deep parameter-field return
+// (`return w.outer.inner.handler.score`), supplied deep to a
+// returned receiver (`pick(w.outer.inner.handler).score`) or
+// a parameter-field pulse (`via(w.outer.inner.handler)`), or
+// chained through a returned receiver
+// (`pickw(w).outer.inner.handler.score`). A non-storing deep
+// field closure may read a capsule aggregate in its own
+// region.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+forge Mid {
+    handler: Handler
+}
+forge Outer {
+    inner: Mid
+}
+forge Wrap {
+    outer: Outer
+}
+pulse pick(h: Handler) -> Handler {
+    return h
+}
+pulse pickw(w: Wrap) -> Wrap {
+    return w
+}
+pulse via(h: Handler) -> pulse(Vec<str>) -> int {
+    return h.score
+}
+pulse via_deep(w: Wrap) -> pulse(Vec<str>) -> int {
+    return w.outer.inner.handler.score
+}
+pulse main() {
+    shadow w = spawn Wrap { outer: spawn Outer { inner: spawn Mid { handler: spawn Handler { score: |v: Vec<str>| v.len() } } } }
+    shadow o = w.outer
+    shadow a = o.inner
+    shadow b = pickw(w).outer.inner
+    shadow f = w.outer.inner.handler.score
+    shadow g = via_deep(w)
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam w.outer.inner.handler.score(users)
+        beam o.inner.handler.score(users)
+        beam a.handler.score(users)
+        beam b.handler.score(users)
+        beam f(users)
+        beam g(users)
+        beam pick(w.outer.inner.handler).score(users)
+        beam via(w.outer.inner.handler)(users)
+        beam pickw(w).outer.inner.handler.score(users)
+        beam via_deep(pickw(w))(users)
+    }
+}

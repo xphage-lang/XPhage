@@ -1,0 +1,25 @@
+// A deep field chain resolves against the supplied value's
+// actual closure: a storing one at any depth is a real
+// escape, XP3009.
+flux saved: Vec<str> = spawn Vec<str> {}
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+forge Mid {
+    handler: Handler
+}
+forge Outer {
+    inner: Mid
+}
+forge Wrap {
+    outer: Outer
+}
+pulse main() {
+    shadow w = spawn Wrap { outer: spawn Outer { inner: spawn Mid { handler: spawn Handler { score: |v: Vec<str>| { saved = v
+        return v.len() } } } } }
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam w.outer.inner.handler.score(users)
+    }
+}

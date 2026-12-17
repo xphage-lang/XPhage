@@ -590,15 +590,20 @@ receiver's closure, the receiver's visible field lambda
 decides at the call site, forwarding through a parameter
 receiver (`return h.extract()`) becomes a parameter-field
 summary, and a storing or unresolvable receiver field is
-XP3009. Both field summaries carry a field path of up to
-two segments, so a closure field of a field works the same
-way: `return o.inner.score` is parameter-field
+XP3009. Both field summaries carry a field path of any
+depth, so a closure field of a field — or deeper — works
+the same way: `return o.inner.score` is parameter-field
 (`[returns closure field r0.inner.score]`), `return
-self.inner.score` is self-field, a nested spawn literal
-supplies the visible lambda, extracting `o.inner.score`
-into a binding or calling it in place keeps the summary,
-and reassigning `o.inner` (or `o.inner.score`) kills it.
-Deeper chains stay unresolvable. A method whose every
+self.inner.score` is self-field, `return
+w.outer.inner.handler.score` is parameter-field at four
+segments, a nested spawn literal supplies the visible
+lambda, extracting `o.inner.score` (or an intermediate
+value, `shadow a = o.inner`) into a binding or calling
+the deep field in place keeps the summary, supplying a
+deep extraction to a parameter-field pulse
+(`via(w.outer.inner.handler)`) resolves against it, and
+reassigning any prefix of the path (`o.inner`,
+`w.outer.inner`, or the field itself) kills it. A method whose every
 return path yields exactly `self` and a pulse whose every
 return path yields exactly one parameter (directly, through
 a let-bound copy, or forwarded from another such call)
@@ -606,6 +611,9 @@ record a returned-receiver summary: the result is the
 supplied value itself, so its closure fields keep their
 summaries across the call — `shadow a = h.me()` then
 `a.score(users)`, `pick(h).score(users)` chained directly,
+a deep supplied extraction
+(`pick(w.outer.inner.handler).score(users)`), a deep chain
+above the call (`pickw(w).outer.inner.handler.score(users)`),
 or forwarded through another pulse's parameter all resolve
 against the supplied field closure, while mixed return
 paths, a mutated receiver/parameter, a field store before

@@ -25,6 +25,23 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for deep closure field chains:
+  field-path summaries are no longer depth-bounded, so
+  a closure field four segments deep
+  (`w.outer.inner.handler.score`) keeps its summary —
+  called in place, extracted at any depth
+  (`shadow a = o.inner`, `shadow b =
+  pickw(w).outer.inner`), bound from a deep
+  parameter-field return, supplied deep to a returned
+  receiver or a parameter-field pulse
+  (`pick(w.outer.inner.handler).score(...)`,
+  `via(w.outer.inner.handler)(...)`), or chained
+  through a returned receiver — and a non-storing deep
+  field closure may read a capsule aggregate. A
+  storing deep field closure is still XP3009, and
+  reassigning any prefix of the path kills the
+  summary.
+
 - Formal: the Lean fragment now mechanizes the
   tri-modular assembly and flux cores. Assembly
   (XP2021) accepts only when every body matches a
