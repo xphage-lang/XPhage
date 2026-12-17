@@ -1,0 +1,7 @@
+pulse main() {
+    shadow v = spawn Vec<int> {}
+    v.push(1)
+    shadow r: mut_ref Vec<int> = v
+    r.push(2)
+    beam v.len()
+}

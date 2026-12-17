@@ -587,7 +587,20 @@ const Explanation kExplanations[] = {
      "structurally from fields, elements and captures; no\n"
      "annotation is written. Spawn the closure directly (its\n"
      "captures are then judged as Send), capture immutable\n"
-     "data, or share through a channel, atomic or mutex."}
+     "data, or share through a channel, atomic or mutex."},
+    {"XP3020", "loan invalidated while still live",
+     "A local `ref`/`mut_ref` binding is a loan over its origin\n"
+     "place, live until its last use on each path (Polonius-style\n"
+     "loan liveness: branches join, loops are a fixpoint, so a\n"
+     "borrow used on only one branch does not block mutation on\n"
+     "the other). Mutating or reassigning the origin while the\n"
+     "loan is live afterwards would leave the loan observing\n"
+     "stale storage. Mutating through a local `mut_ref` loan is\n"
+     "also XP3020: a local borrow binding is a snapshot, not an\n"
+     "alias, so the write would be silently lost. Use the loan\n"
+     "before the mutation, re-borrow after it, mutate the origin\n"
+     "directly or through a `mut_ref` parameter, or bind a plain\n"
+     "copy when a snapshot is what you want."}
 };
 
 } // namespace

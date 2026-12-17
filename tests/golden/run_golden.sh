@@ -1216,6 +1216,13 @@ check_eq "XP3009 method storing self on capsule receiver" "$(err_code "$DIR/memo
 check_eq "--allocation-report shows inferred region signatures" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "forall r")" "5"
 check_eq "--allocation-report names capsule region and depth" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "region=capsule:first@1")" "2"
 check_eq "--allocation-report shows helper-loop auto-capsule placement" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "auto-capsule:")" "1"
+check_eq "loan liveness: dead loan does not block mutation (branch-sensitive)" "$(run "$DIR/memory/loan_liveness.xp")" "1
+2
+2"
+check_eq "XP3020 origin mutated while loan live" "$(err_code "$DIR/memory/err_loan_invalidated.xp")" "XP3020"
+check_eq "XP3020 lost write through local mut_ref loan" "$(err_code "$DIR/memory/err_loan_lost_write.xp")" "XP3020"
+check_eq "XP3020 conditional-origin loan invalidated" "$(err_code "$DIR/memory/err_loan_conditional_origin.xp")" "XP3020"
+check_eq "--explain XP3020 prints the loan explanation" "$("$XPHAGE" --explain XP3020 2>/dev/null | head -1)" "error[XP3020]: loan invalidated while still live"
 
 section "Lysogen Phase 3: generational handles (world slot table)"
 check_eq "world add/get/update/remove, slot reuse bumps generation, stale stays stale" "$(run "$DIR/memory/world_handle_basic.xp")" "2

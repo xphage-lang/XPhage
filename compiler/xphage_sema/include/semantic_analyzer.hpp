@@ -357,6 +357,15 @@ private:
     // docs: a closure forwarded through a parameter, foreign
     // code behind a contract, stdlib internals.
     void check_echo_ffi_safety(const Program& prog);
+    // Polonius-style loan liveness (XP3020): each local
+    // ref/mut_ref binding is a loan over an origin place set;
+    // backward liveness over the statement tree (branches join,
+    // loops fixpoint) decides where the loan is live, and a
+    // mutation of the origin at a point where the loan is live
+    // afterwards invalidates it. Mutation through a local
+    // mut_ref loan is a lost write (the binding is a snapshot,
+    // not an alias) and is named as such.
+    void check_loan_liveness(const Program& prog);
     int root_capsule_depth(const ASTNodePtr& expr);
     int current_boundary() const { return boundary_stack_.empty() ? 0 : boundary_stack_.back(); }
 

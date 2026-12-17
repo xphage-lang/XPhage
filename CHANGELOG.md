@@ -69,6 +69,18 @@ of the release notes, not an afterthought.
   that stores `self` is XP3009 instead of a silent trusted
   boundary; values from an outer region and region-relative
   stores into a same-or-deeper target remain legal.
+- Polonius-style loan liveness (XP3020): a local
+  `ref`/`mut_ref` binding is a loan over its origin place
+  set (conditional origins from summary return sources
+  included), live until its last use on each path — backward
+  liveness with branch joins and loop fixpoints, so a borrow
+  used on only one branch does not block mutation on the
+  other. Mutating or reassigning the origin while the loan
+  is live afterwards is XP3020, as is mutating through a
+  local `mut_ref` loan, whose snapshot write would otherwise
+  be silently lost. No new syntax; this is location-sensitive
+  loan liveness, not a full origin/subset solver or a
+  mechanized proof.
 
 ### Fixed
 

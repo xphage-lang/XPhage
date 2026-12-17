@@ -135,7 +135,14 @@ pulse main() {
   taking/returning `ref` remain allowed). Mutating/moving a
   container while iterating it (including Map
   `keys()`/`values()`) and using a borrow after its origin
-  moved are XP3008; `for` over a Map/Set/`str`/scalar is
+  moved are XP3008. A local `ref`/`mut_ref` binding is a
+  loan over its origin place set, live until its last use on
+  each path (Polonius-style loan liveness, branch joins and
+  loop fixpoints, conditional origins from summary return
+  sources); mutating/reassigning the origin while the loan
+  is live afterwards, or mutating through a local `mut_ref`
+  loan (a snapshot, so the write would be lost), is XP3020.
+  `for` over a Map/Set/`str`/scalar is
   XP2078 (use `keys()`/`values()`/`to_vec()`/a range).
   Closures capture by snapshot, including `ref`/`mut_ref`
   parameters. Scalars copy and never move. This is not yet a

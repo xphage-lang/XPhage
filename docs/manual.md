@@ -411,7 +411,18 @@ a forge field, enum payload, global, generic argument (e.g.
 types that take or return `ref` are allowed. Mutating or moving
 a container while iterating it — directly, or while iterating a
 Map's `keys()`/`values()` — and using a borrow after its origin
-moved are XP3008; iterate a snapshot copy instead. `for`
+moved are XP3008; iterate a snapshot copy instead. A local
+`ref`/`mut_ref` binding is a loan over its origin place, live
+until its last use on each path (Polonius-style loan
+liveness: a borrow used on only one branch does not block
+mutation on the other, and a conditional origin from a
+summary-precise call names every possible source place).
+Mutating or reassigning the origin while the loan is live
+afterwards is XP3020, as is mutating through a local
+`mut_ref` loan — a local borrow binding is a snapshot, not
+an alias, so that write would be silently lost; mutate the
+origin directly or through a `mut_ref` parameter, or bind a
+plain copy. `for`
 iterates a Vec or a range only: iterating a Map, Set, `str` or
 scalar is XP2078, with `keys()`/`values()`/`to_vec()` as the
 snapshot spellings. Closures capture by snapshot, including
