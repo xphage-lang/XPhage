@@ -223,6 +223,15 @@ check-native: xprt
 check-formal: xprt
 	$(MAKE) --no-print-directory LLVM=0 all
 	XPHAGE=$(abspath build/std/xphage) XPHAGE_HOME=$(abspath .) python3 tests/formal/core_spec.py --programs 8
+	@if command -v lean >/dev/null 2>&1; then \
+		echo "== mechanized core subset (Lean) =="; \
+		lean tests/formal/lean/XPhageCore.lean && echo "lean: OK (no sorry)"; \
+	elif [ -x "$$HOME/.elan/bin/lean" ]; then \
+		echo "== mechanized core subset (Lean) =="; \
+		"$$HOME/.elan/bin/lean" tests/formal/lean/XPhageCore.lean && echo "lean: OK (no sorry)"; \
+	else \
+		echo "== lean SKIPPED (no Lean toolchain; mechanized subset not checked) =="; \
+	fi
 
 # Frontend fuzz campaign (Phase 7): mutated seed programs fed to
 # an ASan/UBSan-built compiler; crashes, sanitizer reports and

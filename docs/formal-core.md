@@ -25,14 +25,31 @@ What this is:
   tested against the compiler.
 - A proof *sketch* of progress and preservation for the core,
   with the invariants machine-checked on generated programs.
+- A **mechanized proof for a fragment** of the core
+  (`tests/formal/lean/XPhageCore.lean`, Lean 4, no Mathlib, no
+  `sorry`): int/bool/unit, `Vec<int>` aggregates tagged with
+  their allocating capsule depth, let/sequence/if, push/len
+  and capsule blocks. The typing judgment carries a region
+  bound (the mechanized form of the inferred region
+  signatures), and the file proves soundness — progress,
+  preservation, and result region within bound — plus
+  capsule no-escape (XP3009: a capsule never returns an
+  aggregate allocated inside it; a fresh aggregate result is
+  rejected by the typing rule) and the loan-liveness core
+  behind XP3020 (live-after specification, invalidation
+  soundness and completeness on a path, branch join as
+  union). `make check-formal` runs it when a Lean toolchain
+  is present and says so loudly when it is not; CI checks it
+  in the `formal-lean` job.
 
 What this is not:
 
-- **Not a mechanized proof.** Nothing here is checked by Coq,
-  Lean, or any proof assistant. RustBelt mechanizes the safety
-  argument for a core calculus of Rust (λRust) in Coq/Iris; we
-  have not done that, and this document must not be read as
-  claiming Rust-level proven safety for XPhage.
+- **Not a mechanized proof of the language.** Only the
+  fragment above is checked by a proof assistant. RustBelt
+  mechanizes the safety argument for a core calculus of Rust
+  (λRust) in Coq/Iris; we have not done that, and this
+  document must not be read as claiming Rust-level proven
+  safety for XPhage.
 - **Not the whole language.** Floats, enums, traits,
   generics, Echo, FFI, handles, trust zones, and the rest of
   XPhage are outside the core. Their safety rests on the
@@ -249,6 +266,9 @@ backend implements).
 - Jung, Jourdan, Krebbers & Dreyer, "RustBelt", *POPL 2018* —
   mechanized safety for a Rust core calculus; cited as the
   standard we have **not** met.
+- Lean 4 theorem prover (leanprover/lean4) — the proof
+  assistant checking `tests/formal/lean/XPhageCore.lean`;
+  toolchain pinned in `tests/formal/lean/lean-toolchain`.
 - Leroy, "Formal Verification of a Realistic Compiler", *CACM*
   52(7), 2009 (CompCert) — verified compilation; cited as the
   standard differential testing substitutes for here.

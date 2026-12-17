@@ -111,6 +111,23 @@ jobs:
           echo "gfx_vulkan: $out"
           test "$out" = "vk-ok"
 
+  formal-lean:
+    name: Formal core (Lean mechanized subset)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Lean (elan, pinned toolchain)
+        run: |
+          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check mechanized core subset (no sorry)
+        run: |
+          cd tests/formal/lean
+          lean --version
+          lean XPhageCore.lean
+          ! grep -n "sorry" XPhageCore.lean | grep -v "No \`sorry\`"
+
   linux-std:
     name: Linux (transpiler-only, no LLVM)
     runs-on: ubuntu-24.04

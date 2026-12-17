@@ -81,6 +81,20 @@ of the release notes, not an afterthought.
   be silently lost. No new syntax; this is location-sensitive
   loan liveness, not a full origin/subset solver or a
   mechanized proof.
+- Mechanized proof subset (Lean 4): `tests/formal/lean/
+  XPhageCore.lean` machine-checks, with no `sorry`, progress,
+  preservation and region safety for a formal-core fragment
+  (scalars, `Vec<int>` tagged with allocating capsule depth,
+  let/sequence/if, push/len, capsule), capsule no-escape
+  (XP3009), and the loan-liveness core behind XP3020
+  (live-after specification, invalidation soundness and
+  completeness on a path, branch join as union). The typing
+  judgment carries a region bound, the mechanized form of
+  the inferred region signatures. `make check-formal` runs
+  it when Lean is present (loud skip otherwise) and CI
+  checks it in a `formal-lean` job. This is a mechanized
+  proof of the fragment only — not of the whole language or
+  compiler, and not a Rust-level proven-safety claim.
 
 ### Fixed
 
