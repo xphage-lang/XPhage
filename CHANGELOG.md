@@ -25,6 +25,29 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal: the Lean fragment now mechanizes the
+  trust-zone and FFI boundary cores. Trust zones
+  (XP3010–XP3014) are a per-zone capability list —
+  Logic/UI hold no FFI, unsafe/raw-pointer or ambient
+  capability, Engine/Beginner hold them, and no zone
+  exports a mutable alias — with checker soundness
+  (an accepted program uses no capability outside its
+  zone) and completeness (one forbidden use fails the
+  check) machine-checked. The FFI core (XP3017/XP3018)
+  proves a declared contract contradicted by a
+  provable call-site fact (literal null, negative
+  length, child-task call against a main-thread term,
+  stored callback against a scoped term) is a
+  violation, a conforming site is never flagged, a
+  missing contract is its own warning class, and the
+  `ffi_callback_*` guard runs the work only while
+  alive — after revoke a late call returns -1 without
+  touching it, revoke is idempotent and no transition
+  resurrects a revoked or freed guard. No `sorry`.
+  Still a fragment, not whole-language proof; the
+  foreign implementation and a lying contract remain
+  trusted, exactly as on the surface.
+
 - Loan solver returning-branch join exclusion: a branch
   or probe arm that definitely returns never reaches the
   join, so it is excluded from the all-branch/probe-arm

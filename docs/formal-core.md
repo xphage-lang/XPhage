@@ -140,10 +140,26 @@ What this is:
   preservation, and result region within bound — plus
   capsule no-escape (XP3009: a capsule never returns an
   aggregate allocated inside it; a fresh aggregate result is
-  rejected by the typing rule) and the loan-liveness core
+  rejected by the typing rule), the loan-liveness core
   behind XP3020 (live-after specification, invalidation
   soundness and completeness on a path, branch join as
-  union). `make check-formal` runs it when a Lean toolchain
+  union), and two boundary checker cores: trust zones
+  (XP3010–XP3014 — each zone's capability list, Logic/UI
+  holding no FFI/unsafe/ambient capability and no zone
+  exporting a mutable alias, with checker soundness and
+  completeness over a program's capability uses; the
+  sphere of protection of Dennis & Van Horn, CACM 1966)
+  and the FFI boundary (XP3017/XP3018 — a declared
+  contract contradicted by a provable call-site fact is
+  a violation, a conforming site is never flagged, a
+  missing contract on a pointer/callback extern is its
+  own warning class, and the `ffi_callback_*` guard:
+  alive runs the work, revoked returns -1 without
+  touching it, freed is the panic case, revoke is
+  idempotent and no transition resurrects a guard; the
+  declared-specification boundary of VeriFFI, Korkut,
+  Stark & Appel, POPL 2025, with only the XPhage side
+  mechanized). `make check-formal` runs it when a Lean toolchain
   is present and says so loudly when it is not; CI checks it
   in the `formal-lean` job.
 
@@ -160,8 +176,11 @@ What this is not:
   (typed `EchoAgg` results; cancellation only as the
   two-child token core above; channels only as the
   bounded int queue core above, no thread semantics),
-  FFI, handles beyond the `World<int>` core above,
-  trust zones, and the rest of
+  FFI beyond the contract/guard core above (the foreign
+  implementation itself is trusted, never verified),
+  handles beyond the `World<int>` core above,
+  trust zones beyond the capability-list checker core
+  above, and the rest of
   XPhage are outside the core. Their safety rests on the
   compiler's checks and the golden/native test suites, not on
   this document.

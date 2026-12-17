@@ -84,6 +84,25 @@ keeps its region, scalars have bound 0, and a capsule block
 may only return a value whose bound is no deeper than the
 capsule's outside.  That last rule is XP3009.
 
+Two checker cores sit beside the calculus, like the
+loan-liveness core: the trust-zone capability check
+(XP3010–XP3014 — Logic/UI hold no FFI, unsafe or
+ambient capability, Engine/Beginner hold them, and no
+zone exports a mutable alias; checker soundness and
+completeness over a program's capability uses, the
+sphere-of-protection idea of Dennis & Van Horn, CACM
+1966) and the FFI boundary core (XP3017/XP3018 — a
+declared contract contradicted by a provable call-site
+fact is a violation, a conforming site is never
+flagged, a missing contract is its own warning class,
+and the `ffi_callback_*` guard: alive runs the work,
+revoked returns -1 without touching it, freed is the
+panic case, and no transition resurrects a guard; the
+declared-specification boundary of VeriFFI, Korkut,
+Stark & Appel, POPL 2025, with only the XPhage side
+mechanized — foreign code and a lying contract remain
+trusted).
+
 Scope, honestly: this is a mechanized proof for this
 fragment only.  It is not a proof of the whole language, of
 the compiler, or of Rust-level safety (RustBelt, POPL 2018,
@@ -5100,5 +5119,305 @@ theorem liveAfter_branch_join (a b : List Event) :
     (liveAfter a || liveAfter b) = true ↔
     liveAfter a = true ∨ liveAfter b = true := by
   simp [Bool.or_eq_true]
+
+/- ── Trust zones and FFI boundary (XP3010–XP3014,
+   XP3017/XP3018), mechanized core ─────────────────────
+   A file extension is a capability zone (the sphere of
+   protection of Dennis & Van Horn, "Programming
+   Semantics for Multiprogrammed Computations", CACM
+   1966: authority is what a computation's capability
+   list grants, nothing else).  Logic (`.xh`) and UI
+   (`.xui`) hold no FFI, unsafe/raw-pointer or ambient
+   capability; Engine (`.xp0`) holds all of them behind
+   safe pulse signatures; Beginner (`.xp`) keeps every
+   capability in one file.  Data crosses a zone boundary
+   by value copy, `own` transfer, immutable `ref` share,
+   generational handle or an Engine FFI capsule — never
+   by a mutable alias (XP3014).  The checker below is
+   the decidable core of that rule: soundness says a
+   program it accepts uses no capability outside its
+   zone, completeness says a forbidden use is caught.
+
+   The FFI half models the declared boundary, not the
+   foreign implementation: a contract (nonnull, length,
+   thread, callback terms) plus the call-site facts the
+   compiler can prove, in the spirit of VeriFFI
+   (Korkut, Stark & Appel, POPL 2025), where the
+   interface specification is what the two sides are
+   checked against — here only the XPhage side and the
+   runtime callback guard are mechanized.  A pointer or
+   callback extern with no contract is the XP3018 warn
+   case, kept distinct from a violated contract
+   (XP3017).  The callback guard is `ffi_callback_*`:
+   alive runs the work, revoked returns -1 without
+   touching it, freed is the panic case (`none` here);
+   revoke is a one-way boundary, no transition
+   resurrects a revoked or freed guard.  Foreign code
+   that ignores the contract, a lying contract, and a
+   call already running when revoke lands are outside
+   this fragment, as on the surface. -/
+
+inductive Zone where
+  | logic | ui | engine | beginner
+  deriving DecidableEq, Repr
+
+/-- Capabilities a zone may hold.  `mutAlias` is the
+    XP3014 crossing (a `mut_ref` returned from Logic/UI
+    or passed into UI); a declared `mut_ref` lend into
+    Logic is not a crossing and is not modelled here. -/
+inductive Cap where
+  | ffi | unsafePtr | ambient | mutAlias
+  deriving DecidableEq, Repr
+
+/-- The capability list of each zone (XP3010–XP3012,
+    XP3014): restricted zones hold none of these,
+    Engine and Beginner hold the implementation
+    capabilities, and no zone may export a mutable
+    alias across its boundary. -/
+def zoneAllows : Zone → Cap → Bool
+  | .engine, .mutAlias => false
+  | .beginner, .mutAlias => false
+  | .engine, _ => true
+  | .beginner, _ => true
+  | _, _ => false
+
+theorem restricted_no_cap {z : Zone} {c : Cap}
+    (hz : z = .logic ∨ z = .ui) :
+    zoneAllows z c = false := by
+  cases hz with
+  | inl h => subst h; cases c <;> rfl
+  | inr h => subst h; cases c <;> rfl
+
+theorem mutAlias_never_allowed (z : Zone) :
+    zoneAllows z .mutAlias = false := by
+  cases z <;> rfl
+
+theorem engine_holds_impl_caps {c : Cap}
+    (hc : c ≠ .mutAlias) :
+    zoneAllows .engine c = true ∧
+      zoneAllows .beginner c = true := by
+  cases c with
+  | mutAlias => exact absurd rfl hc
+  | _ => exact ⟨rfl, rfl⟩
+
+/-- How data crosses a zone boundary. -/
+inductive Cross where
+  | byValue | ownTransfer | refShare | handle
+  | ffiCapsule | mutAlias
+  deriving DecidableEq, Repr
+
+/-- Every crossing form is legal except the mutable
+    alias: copy, transfer, immutable share, handle and
+    the Engine FFI capsule are the declared routes. -/
+def crossAllowed : Cross → Bool
+  | .mutAlias => false
+  | _ => true
+
+theorem crossAllowed_iff {x : Cross} :
+    crossAllowed x = true ↔ x ≠ .mutAlias := by
+  cases x <;> simp [crossAllowed]
+
+/-- One capability use at a site in some zone. -/
+structure Use where
+  zone : Zone
+  cap : Cap
+  deriving DecidableEq, Repr
+
+/-- The zone checker core: every use in the program
+    must be granted by its zone. -/
+def zoneCheck (prog : List Use) : Bool :=
+  prog.all fun u => zoneAllows u.zone u.cap
+
+/-- Checker soundness: an accepted program contains
+    no use outside its zone's capability list — in
+    particular no FFI/unsafe/ambient use in Logic or
+    UI and no mutable-alias crossing anywhere. -/
+theorem zoneCheck_sound {prog : List Use}
+    (h : zoneCheck prog = true) {u : Use}
+    (hu : u ∈ prog) :
+    zoneAllows u.zone u.cap = true := by
+  unfold zoneCheck at h
+  exact List.all_eq_true.mp h u hu
+
+theorem zoneCheck_no_restricted_cap {prog : List Use}
+    (h : zoneCheck prog = true) {u : Use}
+    (hu : u ∈ prog)
+    (hz : u.zone = .logic ∨ u.zone = .ui) : False := by
+  have h1 := zoneCheck_sound h hu
+  rw [restricted_no_cap hz] at h1
+  exact Bool.false_ne_true h1
+
+/-- Checker completeness: a single forbidden use
+    anywhere in the program makes the check fail, so
+    the XP3010–XP3014 finding is never silently
+    dropped. -/
+theorem zoneCheck_complete {prog : List Use} {u : Use}
+    (hu : u ∈ prog)
+    (hbad : zoneAllows u.zone u.cap = false) :
+    zoneCheck prog = false := by
+  unfold zoneCheck
+  rw [List.all_eq_false]
+  exact ⟨u, hu, by simp [hbad]⟩
+
+/-- The declared FFI boundary terms the compiler
+    checks (XP3017): pointer nonnull, buffer length,
+    thread term and callback term.  Owner/free and
+    encoding terms are auditable declarations with no
+    provable call-site fact, so they are not modelled. -/
+structure Contract where
+  nonnull : Bool
+  length : Bool
+  threadSafe : Bool
+  callbackScoped : Bool
+  deriving DecidableEq, Repr
+
+/-- Call-site facts the compiler can prove: a literal
+    null, a negative length, a call from a child task,
+    a stored callback. -/
+structure CallSite where
+  literalNull : Bool
+  negativeLen : Bool
+  fromChild : Bool
+  storesCallback : Bool
+  deriving DecidableEq, Repr
+
+/-- A provable contract violation (XP3017): the site
+    contradicts a declared term. -/
+def contractViolated (c : Contract) (s : CallSite) :
+    Bool :=
+  (c.nonnull && s.literalNull) ||
+  (c.length && s.negativeLen) ||
+  (!c.threadSafe && s.fromChild) ||
+  (c.callbackScoped && s.storesCallback)
+
+/-- A site that respects every declared term is never
+    flagged: no false XP3017 on a conforming call. -/
+theorem contract_conforming_ok {c : Contract}
+    {s : CallSite}
+    (h1 : c.nonnull = true → s.literalNull = false)
+    (h2 : c.length = true → s.negativeLen = false)
+    (h3 : s.fromChild = true → c.threadSafe = true)
+    (h4 : c.callbackScoped = true →
+      s.storesCallback = false) :
+    contractViolated c s = false := by
+  unfold contractViolated
+  cases hn : c.nonnull <;> cases hl : s.literalNull <;>
+    cases hg : c.length <;> cases hd : s.negativeLen <;>
+    cases ht : c.threadSafe <;> cases hc : s.fromChild <;>
+    cases hk : c.callbackScoped <;>
+    cases hs : s.storesCallback <;>
+    simp_all
+
+theorem contract_null_violation {c : Contract}
+    {s : CallSite} (hc : c.nonnull = true)
+    (hs : s.literalNull = true) :
+    contractViolated c s = true := by
+  simp [contractViolated, hc, hs]
+
+theorem contract_length_violation {c : Contract}
+    {s : CallSite} (hc : c.length = true)
+    (hs : s.negativeLen = true) :
+    contractViolated c s = true := by
+  simp [contractViolated, hc, hs]
+
+theorem contract_thread_violation {c : Contract}
+    {s : CallSite} (hc : c.threadSafe = false)
+    (hs : s.fromChild = true) :
+    contractViolated c s = true := by
+  simp [contractViolated, hc, hs]
+
+theorem contract_callback_violation {c : Contract}
+    {s : CallSite} (hc : c.callbackScoped = true)
+    (hs : s.storesCallback = true) :
+    contractViolated c s = true := by
+  simp [contractViolated, hc, hs]
+
+/-- XP3018 is a warning class of its own: a pointer or
+    callback extern with no contract at all.  It is
+    not a violation — there is no declared term to
+    contradict — so existing bindings keep building. -/
+def contractMissing (hasPtrOrCb : Bool)
+    (c : Option Contract) : Bool :=
+  hasPtrOrCb && c.isNone
+
+theorem contractMissing_not_violation :
+    contractMissing true none = true ∧
+      ∀ c : Contract,
+        contractMissing true (some c) = false := by
+  refine ⟨rfl, fun c => ?_⟩
+  simp [contractMissing]
+
+/-- The runtime callback guard (`ffi_callback_*`). -/
+inductive CbState where
+  | alive | revoked | freed
+  deriving DecidableEq, Repr
+
+/-- Calling through the guard: alive runs the work,
+    revoked returns -1 without touching it, freed is
+    the named panic (`none` in this total form). -/
+def cbCall (st : CbState) (work : Int) : Option Int :=
+  match st with
+  | .alive => some work
+  | .revoked => some (-1)
+  | .freed => none
+
+theorem cbCall_alive (work : Int) :
+    cbCall .alive work = some work := rfl
+
+/-- The lifetime boundary: after revoke, no work
+    value — whatever the captures held — is ever
+    produced by a late call. -/
+theorem cbCall_revoked (work : Int) :
+    cbCall .revoked work = some (-1) := rfl
+
+theorem cbCall_freed (work : Int) :
+    cbCall .freed work = none := rfl
+
+/-- Guard transitions: revoke closes an alive guard
+    (and is idempotent, matching the surface CAS
+    returning false when already revoked), free
+    releases any guard, and nothing resurrects. -/
+inductive CbAction where
+  | revoke | free
+  deriving DecidableEq, Repr
+
+def cbStep : CbState → CbAction → CbState
+  | .alive, .revoke => .revoked
+  | .revoked, .revoke => .revoked
+  | _, .free => .freed
+  | .freed, .revoke => .freed
+
+theorem cbStep_revoke_idempotent (st : CbState) :
+    cbStep (cbStep st .revoke) .revoke =
+      cbStep st .revoke := by
+  cases st <;> rfl
+
+/-- No resurrection: once revoked or freed, no action
+    sequence step returns the guard to alive, so a
+    late call can never run the work again. -/
+theorem cbStep_no_resurrect {st : CbState}
+    (h : st ≠ .alive) (a : CbAction) :
+    cbStep st a ≠ .alive := by
+  cases st with
+  | alive => exact absurd rfl h
+  | revoked => cases a <;> decide
+  | freed => cases a <;> decide
+
+/-- Revoke-then-call, the surface sequence: whatever
+    the work would have returned, the guarded call
+    after revoke is -1. -/
+theorem cb_revoke_then_call (work : Int) :
+    cbCall (cbStep .alive .revoke) work = some (-1) :=
+  rfl
+
+/-- The guard example, mirroring
+    `tests/golden/task/ffi_callback_guard.xp`: alive
+    call yields the work result, revoke, late call
+    yields -1, second revoke changes nothing. -/
+theorem cb_guard_example :
+    cbCall .alive 42 = some 42 ∧
+    cbCall (cbStep .alive .revoke) 42 = some (-1) ∧
+    cbStep (cbStep .alive .revoke) .revoke = .revoked :=
+  ⟨rfl, rfl, rfl⟩
 
 end XPhageCore
