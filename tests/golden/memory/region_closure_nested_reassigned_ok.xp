@@ -1,6 +1,6 @@
-// Reassigning `o.inner` kills the nested field summary:
-// the closure extracted afterwards has no visible body,
-// XP3009.
+// Reassigning `o.inner` with a visible spawn installs
+// the nested field summary, so the closure extracted
+// afterwards may read a capsule aggregate.
 forge Handler {
     score: pulse(Vec<str>) -> int
 }

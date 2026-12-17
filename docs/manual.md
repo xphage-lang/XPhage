@@ -623,7 +623,9 @@ the deep field in place keeps the summary, supplying a
 deep extraction to a parameter-field pulse
 (`via(w.outer.inner.handler)`) resolves against it, and
 reassigning any prefix of the path (`o.inner`,
-`w.outer.inner`, or the field itself) kills it. A method whose every
+`w.outer.inner`, or the field itself) with a visible
+value installs the new summary (below), and with an
+unresolvable value kills it. A method whose every
 return path yields exactly `self` and a pulse whose every
 return path yields exactly one parameter (directly, through
 a let-bound copy, or forwarded from another such call)

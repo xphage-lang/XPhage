@@ -1,6 +1,6 @@
-// Reassigning a closure field may install a different
-// closure, so the field's inferred region summary is
-// dropped: XP3009 for a capsule aggregate again.
+// Straight-line closure-field reassignment installs the
+// new closure's summary: the non-storing replacement may
+// read a capsule aggregate.
 forge Handler {
     score: pulse(Vec<str>) -> int
 }

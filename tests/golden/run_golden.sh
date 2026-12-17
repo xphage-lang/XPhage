@@ -1216,11 +1216,11 @@ check_eq "region inference: let-bound non-storing closure reads capsule aggregat
 1
 2"
 check_eq "XP3009 capsule aggregate to storing summarised closure" "$(err_code "$DIR/memory/err_capsule_closure_storing.xp")" "XP3009"
-check_eq "XP3009 reassigned closure loses inferred region summary" "$(err_code "$DIR/memory/err_capsule_closure_reassigned.xp")" "XP3009"
+check_eq "region inference: reassigned closure installs summary" "$(run "$DIR/memory/region_closure_reassigned.xp")" "2"
 check_eq "region inference: closure field reads capsule aggregate" "$(run "$DIR/memory/region_closure_field.xp")" "1
 1"
 check_eq "XP3009 capsule aggregate to storing closure field" "$(err_code "$DIR/memory/err_capsule_closure_field_storing.xp")" "XP3009"
-check_eq "XP3009 reassigned closure field loses region summary" "$(err_code "$DIR/memory/err_capsule_closure_field_reassigned.xp")" "XP3009"
+check_eq "region inference: reassigned closure field installs summary" "$(run "$DIR/memory/region_closure_field_reassigned_ok.xp")" "2"
 check_eq "region inference: closure forwarded through parameter reads capsule aggregate" "$(run "$DIR/memory/region_closure_param.xp")" "1
 1
 1"
@@ -1252,7 +1252,7 @@ check_eq "region inference: closure field-of-field return reads capsule aggregat
 1
 2"
 check_eq "XP3009 capsule aggregate to storing closure field-of-field return" "$(err_code "$DIR/memory/err_capsule_closure_field_of_field_storing.xp")" "XP3009"
-check_eq "XP3009 reassigned nested field loses region summary" "$(err_code "$DIR/memory/err_capsule_closure_field_of_field_reassigned.xp")" "XP3009"
+check_eq "region inference: reassigned nested field installs summary" "$(run "$DIR/memory/region_closure_nested_reassigned_ok.xp")" "1"
 check_eq "region inference: returned receiver closure field reads capsule aggregate" "$(run "$DIR/memory/region_closure_returned_receiver.xp")" "1
 1
 1
