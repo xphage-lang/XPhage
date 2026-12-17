@@ -1,0 +1,19 @@
+// A storing closure among the Map values is a real
+// escape through the values() snapshot too:
+// `vs.get(0).score(users)` summarises by the value's
+// actual field closure, XP3009.
+flux saved: Vec<str> = spawn Vec<str> {}
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse main() {
+    shadow m = spawn Map<str, Handler> {}
+    m.set("a", spawn Handler { score: |v: Vec<str>| { saved = v
+        return v.len() } })
+    shadow vs = m.values()
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam vs.get(0).score(users)
+    }
+}

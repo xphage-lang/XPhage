@@ -1,0 +1,21 @@
+// Pushing a storing handler into the values()
+// snapshot mixes its elements, so the inherited
+// element summary drops by intersection and
+// `vs.get(0).score` may be the storing one, XP3009.
+flux saved: Vec<str> = spawn Vec<str> {}
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse main() {
+    shadow h = spawn Handler { score: |v: Vec<str>| v.len() }
+    shadow m = spawn Map<str, Handler> {}
+    m.set("a", h)
+    shadow vs = m.values()
+    vs.push(spawn Handler { score: |v: Vec<str>| { saved = v
+        return v.len() } })
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam vs.get(0).score(users)
+    }
+}

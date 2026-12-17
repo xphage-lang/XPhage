@@ -10878,19 +10878,18 @@ void SemanticAnalyzer::note_field_lambda_literals(
                             kv.second;
         }
     } else if (init->kind == NodeKind::CallExpr) {
-        // Vec-element extraction: `shadow a = hs.get(0)`
+        // Vec/Map element extraction: `shadow a =
+        // hs.get(0)` / `m.get(k)` / `m.values().get(0)`
         // holds an element whose closure fields are the
-        // Vec's element summaries.
+        // container's element summaries.
         if (!init->children.empty() && init->children[0] &&
             init->children[0]->kind ==
                 NodeKind::MemberExpr &&
             init->children[0]->value == "get" &&
             !init->children[0]->children.empty() &&
-            init->children[0]->children[0] &&
-            init->children[0]->children[0]->kind ==
-                NodeKind::Identifier) {
-            if (auto* src = symtab_.lookup(
-                    init->children[0]->children[0]->value))
+            init->children[0]->children[0]) {
+            if (auto* src = elem_container_symbol(
+                    init->children[0]->children[0]))
                 if (src->elem_field_tracked)
                     sym.field_lambda_literals =
                         src->elem_field_lambda_literals;
@@ -10937,6 +10936,22 @@ void SemanticAnalyzer::note_elem_field_literals(
             sym.elem_field_lambda_literals =
                 src->elem_field_lambda_literals;
         }
+    } else if (init->kind == NodeKind::CallExpr) {
+        // Map values projection: `shadow vs =
+        // m.values()` is a snapshot Vec holding exactly
+        // the values the Map may hold, so it inherits
+        // the Map's element summaries (Andersen's
+        // element-insensitive abstraction projected
+        // through the container read; a later `m.set`
+        // cannot reach into the snapshot, and a push
+        // into `vs` merges by intersection as usual).
+        if (auto* src = elem_container_symbol(init)) {
+            sym.elem_field_tracked =
+                src->elem_field_tracked;
+            sym.elem_field_seen = src->elem_field_seen;
+            sym.elem_field_lambda_literals =
+                src->elem_field_lambda_literals;
+        }
     }
 }
 
@@ -10969,6 +10984,38 @@ void SemanticAnalyzer::merge_elem_field_literals(
     }
 }
 
+Symbol* SemanticAnalyzer::elem_container_symbol(
+    const ASTNodePtr& expr) {
+    if (!expr) return nullptr;
+    if (expr->kind == NodeKind::Identifier)
+        return symtab_.lookup(expr->value);
+    // `m.values()`: the snapshot Vec's elements are
+    // exactly the Map's values, so the Map binding
+    // carries the element summaries for both. Only a
+    // Map-typed receiver qualifies — a same-named
+    // method on another type is not this projection.
+    if (expr->kind == NodeKind::CallExpr &&
+        expr->children.size() == 1 &&
+        expr->children[0] &&
+        expr->children[0]->kind ==
+            NodeKind::MemberExpr &&
+        expr->children[0]->value == "values" &&
+        !expr->children[0]->children.empty() &&
+        expr->children[0]->children[0] &&
+        expr->children[0]->children[0]->kind ==
+            NodeKind::Identifier) {
+        auto* sym = symtab_.lookup(
+            expr->children[0]->children[0]->value);
+        if (!sym) return nullptr;
+        std::string base;
+        split_type_args(
+            fntype::strip_qualifiers(sym->type), base);
+        if (bare_type_name(base) == "Map")
+            return sym;
+    }
+    return nullptr;
+}
+
 ASTNodePtr SemanticAnalyzer::elem_field_lambda_of(
     const ASTNodePtr& get_call,
     const std::string& field_path) {
@@ -10979,12 +11026,10 @@ ASTNodePtr SemanticAnalyzer::elem_field_lambda_of(
             NodeKind::MemberExpr ||
         get_call->children[0]->value != "get" ||
         get_call->children[0]->children.empty() ||
-        !get_call->children[0]->children[0] ||
-        get_call->children[0]->children[0]->kind !=
-            NodeKind::Identifier)
+        !get_call->children[0]->children[0])
         return nullptr;
-    auto* sym = symtab_.lookup(
-        get_call->children[0]->children[0]->value);
+    auto* sym = elem_container_symbol(
+        get_call->children[0]->children[0]);
     if (!sym || !sym->elem_field_tracked) return nullptr;
     auto fit =
         sym->elem_field_lambda_literals.find(field_path);

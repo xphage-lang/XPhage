@@ -25,6 +25,22 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for Map `values()`-element
+  closure chains: `m.values()` is a snapshot Vec
+  holding exactly the values the Map may hold, so it
+  inherits the Map's element-insensitive closure-field
+  summary (Andersen's points-to abstraction projected
+  through the container read) — `shadow vs =
+  m.values()` then `vs.get(0).score(users)`, an element
+  extracted from `m.values().get(0)`, the extracted
+  field and a parameter-field supply all summarise by
+  the agreed closure, and a non-storing one may read a
+  capsule aggregate. A storing value is XP3009 through
+  the snapshot too, pushing a disagreeing handler into
+  the snapshot drops the summary by intersection, and
+  a storing value set into the Map after the snapshot
+  cannot reach into it.
+
 - Mechanized flux batch-write in the Lean fragment:
   a batch of `flux` assignments now lands in full
   before the batch observer re-renders exactly the

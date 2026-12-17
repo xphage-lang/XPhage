@@ -472,7 +472,10 @@ private:
     // binding initializer, merge a pushed/stored element
     // by intersection, and read the visible field lambda
     // behind `hs.get(i).score` / `m.get(k).score` /
-    // `shadow a = hs.get(i)`.
+    // `m.values().get(i).score` / `shadow a = hs.get(i)`.
+    // `elem_container_symbol` resolves the tracked
+    // container behind a binding or a Map `values()`
+    // snapshot projection.
     void note_elem_field_literals(Symbol& sym,
                                   const ASTNodePtr& init);
     void merge_elem_field_literals(Symbol& sym,
@@ -480,6 +483,8 @@ private:
     ASTNodePtr elem_field_lambda_of(
         const ASTNodePtr& get_call,
         const std::string& field_path);
+    Symbol* elem_container_symbol(
+        const ASTNodePtr& expr);
     // ── Lysogen Phase 6: Echo + FFI safety ───────────────────
     // Syntactic proof pass (runs before body checking, identical
     // for every backend, no runtime cost): a two-bit structural

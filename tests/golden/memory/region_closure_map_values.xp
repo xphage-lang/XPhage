@@ -1,0 +1,36 @@
+// Region inference for Map values()-element closure
+// chains: `m.values()` is a snapshot Vec holding
+// exactly the values the Map may hold, so it inherits
+// the Map's element closure-field summary —
+// `vs.get(0).score`, an element extracted from
+// `m.values().get(0)`, the extracted field and a
+// parameter-field supply all summarise by the agreed
+// non-storing closure. A storing value set into the
+// Map after the snapshot cannot reach into it.
+flux saved: Vec<str> = spawn Vec<str> {}
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse via(h: Handler) -> pulse(Vec<str>) -> int {
+    return h.score
+}
+pulse main() {
+    shadow h = spawn Handler { score: |v: Vec<str>| v.len() }
+    shadow m = spawn Map<str, Handler> {}
+    m.set("a", h)
+    m.set("b", h)
+    shadow vs = m.values()
+    shadow a = m.values().get(0)
+    shadow f = vs.get(1).score
+    m.set("c", spawn Handler { score: |v: Vec<str>| { saved = v
+        return v.len() } })
+    beam vs.len()
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam vs.get(0).score(users)
+        beam a.score(users)
+        beam f(users)
+        beam via(vs.get(0))(users)
+    }
+}
