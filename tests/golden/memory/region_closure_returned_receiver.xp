@@ -1,0 +1,54 @@
+// Region inference for returned receivers: a method whose
+// every return path yields exactly `self` (`return self`,
+// through a let-bound copy or forwarded from another
+// returned-receiver call) and a pulse whose every return
+// path yields exactly one parameter (`return h`) record a
+// returned-receiver summary, so the supplied value's
+// closure fields keep their summaries across the call. A
+// non-storing field closure may read a capsule aggregate
+// in its own region — extracted from a bound returned
+// receiver, called through it, chained directly
+// (`h.me().score(...)`, `pick(h).score(...)`), forwarded
+// through another pulse's parameter, or supplied nested.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+forge Outer {
+    inner: Handler
+}
+impl Handler {
+    pulse me(self) -> Handler {
+        shadow copy = self
+        return copy
+    }
+    pulse wrap(self) -> Handler {
+        return self.me()
+    }
+}
+pulse pick(h: Handler) -> Handler {
+    return h
+}
+pulse via(h: Handler) -> pulse(Vec<str>) -> int {
+    shadow a = pick(h)
+    return a.score
+}
+pulse main() {
+    shadow h = spawn Handler { score: |v: Vec<str>| v.len() }
+    shadow o = spawn Outer { inner: spawn Handler { score: |v: Vec<str>| v.len() + 1 } }
+    shadow a = h.me()
+    shadow b = pick(h)
+    shadow f = a.score
+    shadow g = via(h)
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+        beam a.score(users)
+        beam b.score(users)
+        beam h.me().score(users)
+        beam pick(h).score(users)
+        beam h.wrap().score(users)
+        beam pick(o.inner).score(users)
+        beam g(users)
+    }
+}

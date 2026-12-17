@@ -255,6 +255,19 @@ private:
         // parameter-field summary instead. Also a field
         // path (`self.inner.score`).
         std::string return_self_field_name;
+        // Returned-receiver summary: every return path
+        // yields exactly the receiver (-1) or exactly one
+        // parameter (>= 0), directly, through a let-bound
+        // copy, or forwarded from another returned-receiver
+        // call. -2 = no return seen; differing or
+        // unprovable paths set return_receiver_unknown.
+        // This is stricter than the region sources below
+        // (a by-value parameter return is also caller
+        // region), which is what lets a caller keep the
+        // supplied value's closure-field summaries across
+        // `h.me()` / `pick(h)`.
+        int return_receiver = -2;
+        bool return_receiver_unknown = false;
         // Aggregate return region sources (empty = scalar/none):
         bool return_region_caller = false; // fresh value, caller's region
         std::set<int> return_region_params; // forwarded parameter region
@@ -436,6 +449,22 @@ private:
     // return summary, resolving a parameter-field summary
     // against the argument actually supplied.
     ASTNodePtr returned_lambda_of(const ASTNodePtr& call);
+    // Returned-receiver summary: a call whose every return
+    // path yields exactly the receiver (`return self`) or
+    // exactly one parameter (`return h`), mutating neither
+    // and calling nothing unknown, returns that supplied
+    // value itself — so its closure fields keep their
+    // summaries across the call (`h.me().score`,
+    // `shadow a = pick(h)` then `a.score`). Mixed return
+    // sources, a mutated receiver/parameter or an unknown
+    // call stay conservative. Returns the supplied
+    // receiver/argument expression, or nullptr.
+    ASTNodePtr returned_receiver_of(const ASTNodePtr& call);
+    // Visible lambda behind a closure-field read whose root
+    // is a binding (`h.score`, `o.inner.score`) or a
+    // returned-receiver call (`h.me().score`,
+    // `pick(h).inner.score`).
+    ASTNodePtr closure_field_lambda_of(const ASTNodePtr& expr);
     void note_field_lambda_literals(Symbol& sym,
                                     const ASTNodePtr& init);
     // ── Lysogen Phase 6: Echo + FFI safety ───────────────────

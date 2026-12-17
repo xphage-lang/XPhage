@@ -25,6 +25,22 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for returned receivers: a method
+  whose every return path yields exactly `self` and a
+  pulse whose every return path yields exactly one
+  parameter (directly, through a let-bound copy, or
+  forwarded from another returned-receiver call) now
+  record a returned-receiver summary, so the supplied
+  value's closure fields keep their summaries across
+  the call — `shadow a = h.me()` then `a.score(...)`,
+  `pick(h).score(...)` chained directly, a nested
+  supplied field, or forwarding through another
+  pulse's parameter all resolve against the supplied
+  field closure, and a non-storing one may read a
+  capsule aggregate. Mixed return paths, a mutated
+  receiver/parameter, a field store before the return
+  or an unknown call stay conservative (XP3009).
+
 - Formal: the Lean fragment now mechanizes the
   trust-zone and FFI boundary cores. Trust zones
   (XP3010–XP3014) are a per-zone capability list —

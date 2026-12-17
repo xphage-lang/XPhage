@@ -593,7 +593,19 @@ self.inner.score` is self-field, a nested spawn literal
 supplies the visible lambda, extracting `o.inner.score`
 into a binding or calling it in place keeps the summary,
 and reassigning `o.inner` (or `o.inner.score`) kills it.
-Deeper chains stay unresolvable. A callee with no inferred summary — an
+Deeper chains stay unresolvable. A method whose every
+return path yields exactly `self` and a pulse whose every
+return path yields exactly one parameter (directly, through
+a let-bound copy, or forwarded from another such call)
+record a returned-receiver summary: the result is the
+supplied value itself, so its closure fields keep their
+summaries across the call — `shadow a = h.me()` then
+`a.score(users)`, `pick(h).score(users)` chained directly,
+or forwarded through another pulse's parameter all resolve
+against the supplied field closure, while mixed return
+paths, a mutated receiver/parameter, a field store before
+the return, or an unknown call stay conservative (XP3009
+for a capsule aggregate). A callee with no inferred summary — an
 unknown method, foreign code — is an unknown region boundary:
 passing it an aggregate allocated inside a capsule is XP3009
 (it may store the value beyond the call), while scalar
