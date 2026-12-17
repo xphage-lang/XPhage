@@ -497,12 +497,19 @@ parameter beyond the call or into another parameter's region.
 `pulse fill: forall r0. (mut_ref Vec<str>@r0, int) -> void`.
 The same helper therefore runs unchanged outside a capsule,
 inside any capsule, and inside an automatic-capsule loop.
-A callee with no inferred summary — a closure value, an
-unknown method, foreign code — is an unknown region boundary:
-passing it an aggregate allocated inside a capsule is XP3009
-(it may store the value beyond the call), while scalar
-arguments and values from an outer region cross freely. This
-is summary-based inference over the whole program, not a
+A let-bound lambda literal that is never reassigned gets an
+inferred region summary from its visible body, like a pulse:
+a non-storing closure may read a capsule aggregate in its own
+region, while a closure that stores its parameter beyond the
+call (into a captured container, a storing callee, or a nested
+closure's environment) is XP3009 in a capsule. Reassigning the
+binding invalidates the summary. A callee with no inferred
+summary — a closure forwarded through a parameter, an unknown
+method, foreign code — is an unknown region boundary: passing
+it an aggregate allocated inside a capsule is XP3009 (it may
+store the value beyond the call), while scalar arguments and
+values from an outer region cross freely. This is
+summary-based inference over the whole program, not a
 mechanized proof; closure values forwarded through parameters
 and foreign code behind a contract remain trusted boundaries,
 named as such in the report.

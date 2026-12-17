@@ -1,0 +1,12 @@
+// A summarised closure that stores its parameter beyond
+// the call (into a captured container) still escapes a
+// capsule: XP3009, now with the storing summary named.
+pulse main() {
+    shadow box = spawn Vec<Vec<str>> {}
+    shadow f = |v: Vec<str>| { box.push(v) return v.len() }
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+    }
+}

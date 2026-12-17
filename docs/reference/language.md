@@ -160,12 +160,14 @@ pulse main() {
   An aggregate escaping the capsule is XP3009 (assignment,
   return or yield to outer storage, storing into an outer
   container, a storing callee per its summary, a callee with
-  no inferred region summary such as a closure value, an
-  `extern` argument, `task_spawn`, `quantum`/`absorb`
-  inside); scalars, output, compound `str` append and
-  outer-region values cross freely. Capsules nest. Pulses
-  are region-polymorphic by inference (per-parameter regions,
-  inferred result region and storing effects, no annotation);
+  no inferred region summary such as a closure forwarded
+  through a parameter, an `extern` argument, `task_spawn`,
+  `quantum`/`absorb` inside); scalars, output, compound
+  `str` append and outer-region values cross freely.
+  Capsules nest. Pulses and let-bound lambda literals (never
+  reassigned) are region-polymorphic by inference
+  (per-parameter regions, inferred result region and storing
+  effects, no annotation);
   `xphage --allocation-report` prints the inferred region
   signatures plus the escape class (no-escape/capsule/
   caller-escape/global-escape/thread-escape/ffi-escape),

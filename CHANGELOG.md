@@ -69,6 +69,18 @@ of the release notes, not an afterthought.
   that stores `self` is XP3009 instead of a silent trusted
   boundary; values from an outer region and region-relative
   stores into a same-or-deeper target remain legal.
+- Region inference for closures: a let-bound lambda literal
+  that is never reassigned (or a directly called literal, or
+  an alias copy of such a binding) now gets an inferred
+  region summary from its visible body, like a pulse — a
+  non-storing closure may read a capsule aggregate in its own
+  region, while a closure that stores its parameter beyond
+  the call (captured container, storing/unknown callee,
+  nested-closure capture) is XP3009 in a capsule.
+  Reassignment invalidates the summary, and a closure
+  forwarded through a parameter remains an unknown region
+  boundary. Pulse summaries calling a summarised lambda no
+  longer cross an unknown boundary.
 - Polonius-style loan liveness (XP3020): a local
   `ref`/`mut_ref` binding is a loan over its origin place
   set (conditional origins from summary return sources

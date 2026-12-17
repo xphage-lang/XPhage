@@ -342,6 +342,22 @@ private:
     std::string build_allocation_report() const;
     void capsule_escape_error(const Span& span, const std::string& what);
     void check_capsule_call(const ASTNodePtr& call);
+    // Inferred region summary of a lambda literal, in the
+    // same vocabulary as a pulse summary: which parameters
+    // the body stores beyond the call, and whether an
+    // aggregate result is fresh (caller's region), a
+    // forwarded parameter, or unprovable. Closures live in
+    // regions like every other value (Tofte & Talpin, POPL
+    // 1994); a let-bound literal whose body is visible gets
+    // a summary, while a closure forwarded through a
+    // parameter stays an unknown boundary.
+    struct LambdaRegion {
+        std::set<int> stores_params;
+        std::set<int> return_params;
+        bool return_fresh = false;
+        bool return_unknown = false;
+    };
+    LambdaRegion lambda_region_summary(const ASTNodePtr& lambda);
     // ── Lysogen Phase 6: Echo + FFI safety ───────────────────
     // Syntactic proof pass (runs before body checking, identical
     // for every backend, no runtime cost): a two-bit structural

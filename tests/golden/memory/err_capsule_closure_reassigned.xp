@@ -1,0 +1,12 @@
+// Reassignment invalidates the inferred lambda summary:
+// the binding may hold a different closure, so it is an
+// unknown region boundary again (XP3009 in a capsule).
+pulse main() {
+    shadow f = |v: Vec<str>| v.len()
+    f = |v: Vec<str>| v.len() + 1
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+    }
+}

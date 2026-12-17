@@ -1211,7 +1211,12 @@ check_eq "region polymorphism: helper/method in two capsules + auto-capsule loop
 3
 2
 190"
-check_eq "XP3009 capsule aggregate to closure with no region summary" "$(err_code "$DIR/memory/err_capsule_unknown_call.xp")" "XP3009"
+check_eq "XP3009 capsule aggregate to forwarded closure with no region summary" "$(err_code "$DIR/memory/err_capsule_unknown_call.xp")" "XP3009"
+check_eq "region inference: let-bound non-storing closure reads capsule aggregate" "$(run "$DIR/memory/region_closure.xp")" "1
+1
+2"
+check_eq "XP3009 capsule aggregate to storing summarised closure" "$(err_code "$DIR/memory/err_capsule_closure_storing.xp")" "XP3009"
+check_eq "XP3009 reassigned closure loses inferred region summary" "$(err_code "$DIR/memory/err_capsule_closure_reassigned.xp")" "XP3009"
 check_eq "XP3009 method storing self on capsule receiver" "$(err_code "$DIR/memory/err_capsule_storing_method.xp")" "XP3009"
 check_eq "--allocation-report shows inferred region signatures" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "forall r")" "5"
 check_eq "--allocation-report names capsule region and depth" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "region=capsule:first@1")" "2"

@@ -134,6 +134,14 @@ struct Symbol {
     // (XP3005); the set lets the diagnostic name the local the
     // stored value was borrowed from when that is provable.
     std::set<std::string> elem_ref_origins;
+    // Region inference for closures: when this binding is
+    // initialised directly from a lambda literal (or copied
+    // from such a binding) and never reassigned, the literal
+    // is kept so the capsule checker can infer the closure's
+    // region summary from its body instead of treating every
+    // closure value as an unknown boundary. Any reassignment
+    // clears it (the new value may be a different closure).
+    ASTNodePtr lambda_literal;
     std::optional<FunctionSig> fn_sig; // populated when kind == Function
     // Populated when kind == Type or kind == Enum and the forge/enum
     // is generic (`forge Box<T> { ... }`, `enum Option<T> { ... }`).

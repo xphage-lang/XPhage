@@ -1360,6 +1360,9 @@ struct LysBinding {
     // returned local keeps the region it was built from
     // (`shadow w = v` returns in v's region, not the caller's).
     LysSources value_sources;
+    // Let-bound lambda literal for region-summary inference;
+    // cleared on reassignment.
+    ASTNodePtr lambda;
 };
 
 struct LysDecl {
@@ -1897,6 +1900,30 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                         out.merge(classify(n->children[0], env));
                     return out;
                 case NodeKind::CallExpr: {
+                    // Summarised lambda literal: result region
+                    // is fresh and/or a forwarded argument.
+                    if (!n->children.empty() && n->children[0]) {
+                        ASTNodePtr lambda_node;
+                        auto& c0 = n->children[0];
+                        if (c0->kind == NodeKind::LambdaExpr)
+                            lambda_node = c0;
+                        else if (c0->kind == NodeKind::Identifier)
+                            if (const LysBinding* b =
+                                    lookup_binding(env, c0->value))
+                                lambda_node = b->lambda;
+                        if (lambda_node) {
+                            LambdaRegion lr =
+                                lambda_region_summary(lambda_node);
+                            if (lr.return_fresh) out.local = true;
+                            for (int idx : lr.return_params)
+                                if (idx >= 0 &&
+                                    (size_t)idx + 1 < n->children.size())
+                                    out.merge(classify(
+                                        n->children[idx + 1], env));
+                            if (out.empty()) out.local = true;
+                            return out;
+                        }
+                    }
                     SigInfo info = sig_of(n, env);
                     if (!info.have) { out.unknown = true; return out; }
                     std::string q = qualifier_of(info.return_type);
@@ -2090,6 +2117,13 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                             rb && rb->kind == LysBinding::Param)
                             sum.moves_params.insert(rb->param_idx);
                     }
+                    if (init && init->kind == NodeKind::LambdaExpr)
+                        b.lambda = init;
+                    else if (init &&
+                             init->kind == NodeKind::Identifier)
+                        if (const LysBinding* src =
+                                lookup_binding(env, init->value))
+                            b.lambda = src->lambda;
                     env[n->value] = b;
                     return;
                 }
@@ -2328,6 +2362,7 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                                        !compound) {
                                 LysBinding nb = *b;
                                 nb.value_sources = classify(rhs, env);
+                                nb.lambda = nullptr; // reassigned
                                 env[target->value] = nb;
                             }
                         } else if (is_global_name(target->value)) {
@@ -2376,8 +2411,22 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                     bool thread_call = callee->kind == NodeKind::Identifier &&
                         (callee->value == "task_spawn" ||
                          callee->value == "task_with_lock");
+                    // Let-bound lambda literal: summarised body,
+                    // known region boundary (see
+                    // lambda_region_summary).
+                    ASTNodePtr lambda_node;
+                    if (callee->kind == NodeKind::LambdaExpr)
+                        lambda_node = callee;
+                    else if (callee->kind == NodeKind::Identifier)
+                        if (const LysBinding* b =
+                                lookup_binding(env, callee->value))
+                            lambda_node = b->lambda;
+                    LambdaRegion lambda_region;
+                    if (lambda_node)
+                        lambda_region =
+                            lambda_region_summary(lambda_node);
                     bool known_callee = info.is_enum_ctor || builtin_method ||
-                        panic_call ||
+                        panic_call || lambda_node ||
                         (info.summary && info.summary->known);
                     if (!known_callee || thread_call)
                         sum.calls_unknown = true;
@@ -2425,6 +2474,12 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                         auto& arg = n->children[i];
                         walk(arg, env);
                         size_t pi = i - 1;
+                        if (lambda_node) {
+                            if (lambda_region.stores_params.count(
+                                    (int)pi))
+                                note_escape(classify(arg, env), 1);
+                            continue;
+                        }
                         if (pi >= info.param_types.size()) continue;
                         std::string pq = qualifier_of(info.param_types[pi]);
                         const LysBinding* rb = root_binding(arg, env);
@@ -4333,6 +4388,9 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                     if (auto* sym = symtab_.lookup_local(stmt->value)) {
                         if (sym->type == "auto" && !init_type.empty() && init_type != "auto")
                             sym->type = init_type;
+                        if (!stmt->children.empty() && stmt->children[0] &&
+                            stmt->children[0]->kind == NodeKind::LambdaExpr)
+                            sym->lambda_literal = stmt->children[0];
                     }
                     if (closure_init && has_explicit_main_ && realm_depth_ == 0) {
                         error("XP2061", stmt->span,
@@ -4379,6 +4437,19 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                     }
                     sym.declared_at = stmt->span;
                     sym.is_mutable = (stmt->kind == NodeKind::ShadowDecl);
+                    // Region summary source: a direct lambda
+                    // literal, or a copy of a binding that has
+                    // one (the copy shares the same body).
+                    if (!stmt->children.empty() && stmt->children[0]) {
+                        if (stmt->children[0]->kind ==
+                            NodeKind::LambdaExpr)
+                            sym.lambda_literal = stmt->children[0];
+                        else if (stmt->children[0]->kind ==
+                                 NodeKind::Identifier)
+                            if (auto* src = symtab_.lookup(
+                                    stmt->children[0]->value))
+                                sym.lambda_literal = src->lambda_literal;
+                    }
                     // XP3005 provenance: a binding initialised from
                     // a ref to a local (directly or forwarded
                     // through a call) borrows that local.
@@ -8302,6 +8373,300 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
     for (auto& n : prog) visit_decl(n);
 }
 
+// ── Lambda region summary ───────────────────────────────────
+// Research basis: Tofte & Talpin, POPL 1994 (all runtime
+// values, including closures, live in regions; region
+// inference decides where they may be allocated and when
+// the region may be deallocated) and the ML Kit region
+// inference algorithm (TOPLAS 1998). A lambda literal whose
+// body is visible at the binding site is summarised like a
+// pulse: parameters the body stores beyond the call (into a
+// captured/global container, a field, a storing or unknown
+// callee, or a nested closure's environment) are named, and
+// an aggregate result is fresh, a forwarded parameter, or
+// unknown. Anything unprovable marks the parameter stored
+// — never guessed safe. A closure forwarded through a
+// parameter has no visible body and stays unknown.
+SemanticAnalyzer::LambdaRegion
+SemanticAnalyzer::lambda_region_summary(const ASTNodePtr& lambda) {
+    LambdaRegion out;
+    if (!lambda || lambda->kind != NodeKind::LambdaExpr ||
+        lambda->children.empty())
+        return out;
+    // name -> parameter indices whose value the name may hold
+    std::map<std::string, std::set<int>> alias;
+    std::set<std::string> locals;
+    for (size_t i = 0; i + 1 < lambda->children.size(); i++) {
+        auto& p = lambda->children[i];
+        if (p && !p->value.empty()) {
+            alias[p->value] = {(int)i};
+            locals.insert(p->value);
+        }
+    }
+    static const std::unordered_set<std::string> builtin_methods = {
+        "push", "pop", "set", "clear", "remove", "remove_at",
+        "reserve", "add", "insert", "sort", "reverse", "len",
+        "size", "is_empty", "get", "at", "first", "last", "has",
+        "keys", "values", "to_vec", "clone", "split", "upper",
+        "lower", "trim", "replace", "slice", "contains",
+        "starts_with", "ends_with", "index_of", "byte_at",
+        "char_at",
+    };
+    static const std::unordered_set<std::string> scalar_methods = {
+        "len", "size", "is_empty", "has", "contains",
+        "starts_with", "ends_with", "index_of", "byte_at",
+        "char_at", "remove", "pop", "remove_at",
+    };
+    // Parameter indices whose aggregate value may flow out of
+    // this expression (a scalar read like v.len() flows none).
+    std::function<std::set<int>(const ASTNodePtr&)> value_idx =
+        [&](const ASTNodePtr& n) -> std::set<int> {
+        std::set<int> idx;
+        if (!n) return idx;
+        switch (n->kind) {
+            case NodeKind::Identifier: {
+                auto it = alias.find(n->value);
+                if (it != alias.end()) idx = it->second;
+                return idx;
+            }
+            case NodeKind::MemberExpr:
+            case NodeKind::IndexExpr:
+                return n->children.empty()
+                           ? idx
+                           : value_idx(n->children[0]);
+            case NodeKind::CallExpr: {
+                if (n->children.empty() || !n->children[0])
+                    return idx;
+                auto& callee = n->children[0];
+                if (callee->kind == NodeKind::MemberExpr &&
+                    !callee->children.empty()) {
+                    if (scalar_methods.count(callee->value))
+                        return idx;
+                    return value_idx(callee->children[0]);
+                }
+                const PulseSummary* sum = summary_for_call(callee);
+                if (sum && sum->known) {
+                    for (int pi : sum->return_region_params)
+                        if (pi >= 0 &&
+                            (size_t)pi + 1 < n->children.size()) {
+                            auto sub = value_idx(n->children[pi + 1]);
+                            idx.insert(sub.begin(), sub.end());
+                        }
+                    for (int pi : sum->return_param_sources)
+                        if (pi >= 0 &&
+                            (size_t)pi + 1 < n->children.size()) {
+                            auto sub = value_idx(n->children[pi + 1]);
+                            idx.insert(sub.begin(), sub.end());
+                        }
+                    return idx;
+                }
+                if (callee->kind == NodeKind::LambdaExpr) {
+                    LambdaRegion inner =
+                        lambda_region_summary(callee);
+                    for (int pi : inner.return_params)
+                        if (pi >= 0 &&
+                            (size_t)pi + 1 < n->children.size()) {
+                            auto sub = value_idx(n->children[pi + 1]);
+                            idx.insert(sub.begin(), sub.end());
+                        }
+                    return idx;
+                }
+                return idx;
+            }
+            case NodeKind::SpawnExpr:
+            case NodeKind::TupleExpr:
+            case NodeKind::BinaryOp:
+                for (auto& c : n->children) {
+                    auto sub = value_idx(c);
+                    idx.insert(sub.begin(), sub.end());
+                }
+                return idx;
+            default:
+                return idx;
+        }
+    };
+    auto mark_stored = [&](const std::set<int>& idx) {
+        out.stores_params.insert(idx.begin(), idx.end());
+    };
+    std::function<void(const ASTNodePtr&, bool)> scan =
+        [&](const ASTNodePtr& n, bool in_return) {
+        if (!n) return;
+        switch (n->kind) {
+            case NodeKind::LambdaExpr: {
+                // A nested closure capturing a parameter stores
+                // it in an environment that may outlive the call.
+                std::set<std::string> bound;
+                for (size_t i = 0; i + 1 < n->children.size(); i++)
+                    if (n->children[i])
+                        bound.insert(n->children[i]->value);
+                std::function<void(const ASTNodePtr&)> cap =
+                    [&](const ASTNodePtr& m) {
+                    if (!m) return;
+                    if (m->kind == NodeKind::Identifier) {
+                        if (!bound.count(m->value)) {
+                            auto it = alias.find(m->value);
+                            if (it != alias.end())
+                                mark_stored(it->second);
+                        }
+                        return;
+                    }
+                    if ((m->kind == NodeKind::AtomDecl ||
+                         m->kind == NodeKind::ShadowDecl) &&
+                        !m->value.empty()) {
+                        for (auto& c : m->children) cap(c);
+                        bound.insert(m->value);
+                        return;
+                    }
+                    if (m->kind == NodeKind::MemberExpr) {
+                        if (!m->children.empty()) cap(m->children[0]);
+                        return;
+                    }
+                    for (auto& c : m->children) cap(c);
+                };
+                if (!n->children.empty()) cap(n->children.back());
+                return;
+            }
+            case NodeKind::AtomDecl:
+            case NodeKind::ShadowDecl:
+            case NodeKind::ConstDecl:
+            case NodeKind::FluxDecl: {
+                ASTNodePtr init = n->children.empty()
+                                      ? nullptr
+                                      : n->children[0];
+                if (init) scan(init, false);
+                if (!n->value.empty()) {
+                    locals.insert(n->value);
+                    alias[n->value] =
+                        init ? value_idx(init) : std::set<int>{};
+                }
+                return;
+            }
+            case NodeKind::AssignExpr: {
+                if (n->children.size() < 2) return;
+                auto& target = n->children[0];
+                auto& rhs = n->children[1];
+                scan(rhs, false);
+                std::set<int> val = value_idx(rhs);
+                std::string root = root_name_of(target);
+                if (target->kind == NodeKind::Identifier &&
+                    locals.count(root)) {
+                    // Rebinding a local: it now holds rhs's value.
+                    alias[root] = val;
+                } else if (!val.empty() &&
+                           !(alias.count(root) &&
+                             (target->kind == NodeKind::MemberExpr ||
+                              target->kind == NodeKind::IndexExpr))) {
+                    // Stored into captured/global/other storage.
+                    // (A field/index store into the parameter
+                    // itself mutates the caller's aggregate in
+                    // its own region and is not a store beyond
+                    // the call.)
+                    mark_stored(val);
+                }
+                return;
+            }
+            case NodeKind::ReturnStmt:
+            case NodeKind::YieldStmt: {
+                for (auto& c : n->children) {
+                    scan(c, true);
+                    auto val = value_idx(c);
+                    out.return_params.insert(val.begin(), val.end());
+                    if (c->kind == NodeKind::SpawnExpr ||
+                        c->kind == NodeKind::TupleExpr ||
+                        c->kind == NodeKind::StringLit ||
+                        c->kind == NodeKind::FStringLit)
+                        out.return_fresh = true;
+                }
+                return;
+            }
+            case NodeKind::SpawnExpr:
+            case NodeKind::TupleExpr: {
+                for (auto& c : n->children) scan(c, in_return);
+                if (!in_return) mark_stored(value_idx(n));
+                return;
+            }
+            case NodeKind::CallExpr: {
+                if (n->children.empty() || !n->children[0]) return;
+                auto& callee = n->children[0];
+                if (callee->kind == NodeKind::MemberExpr &&
+                    !callee->children.empty()) {
+                    auto& recv = callee->children[0];
+                    scan(recv, false);
+                    std::set<int> recv_idx = value_idx(recv);
+                    bool builtin =
+                        builtin_methods.count(callee->value) > 0;
+                    if (!recv_idx.empty() && !builtin)
+                        mark_stored(recv_idx); // unknown method on param
+                    for (size_t i = 1; i < n->children.size(); i++) {
+                        scan(n->children[i], false);
+                        // A container store, or any argument to a
+                        // non-builtin method, may keep the value.
+                        if (lys_mutating_methods().count(callee->value) ||
+                            !builtin)
+                            mark_stored(value_idx(n->children[i]));
+                    }
+                    return;
+                }
+                if (callee->kind == NodeKind::LambdaExpr) {
+                    LambdaRegion inner =
+                        lambda_region_summary(callee);
+                    for (size_t i = 1; i < n->children.size(); i++) {
+                        scan(n->children[i], false);
+                        if (inner.stores_params.count((int)i - 1))
+                            mark_stored(value_idx(n->children[i]));
+                    }
+                    return;
+                }
+                const PulseSummary* sum = summary_for_call(callee);
+                bool panic_call =
+                    callee->kind == NodeKind::Identifier &&
+                    callee->value == "panic";
+                for (size_t i = 1; i < n->children.size(); i++) {
+                    scan(n->children[i], false);
+                    if (panic_call) continue;
+                    int pi = (int)i - 1;
+                    if (!sum || !sum->known ||
+                        sum->stores_params.count(pi) ||
+                        sum->stores_params_into.count(pi) ||
+                        sum->escapes_params.count(pi))
+                        mark_stored(value_idx(n->children[i]));
+                }
+                return;
+            }
+            case NodeKind::ForStmt: {
+                if (!n->children.empty()) scan(n->children[0], false);
+                if (!n->value.empty()) {
+                    locals.insert(n->value);
+                    alias[n->value] = n->children.empty()
+                        ? std::set<int>{}
+                        : value_idx(n->children[0]);
+                }
+                for (size_t i = 1; i < n->children.size(); i++)
+                    scan(n->children[i], false);
+                return;
+            }
+            default:
+                for (auto& c : n->children) scan(c, in_return);
+                return;
+        }
+    };
+    ASTNodePtr body = lambda->children.back();
+    if (body && body->kind != NodeKind::Block) {
+        // Expression body: implicit return.
+        scan(body, true);
+        auto val = value_idx(body);
+        out.return_params.insert(val.begin(), val.end());
+        if (body->kind == NodeKind::SpawnExpr ||
+            body->kind == NodeKind::TupleExpr ||
+            body->kind == NodeKind::StringLit ||
+            body->kind == NodeKind::FStringLit)
+            out.return_fresh = true;
+    } else {
+        scan(body, false);
+    }
+    return out;
+}
+
 void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
     if (!call || call->children.empty() || !call->children[0]) return;
     auto& callee = call->children[0];
@@ -8373,8 +8738,21 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
             enum_decl_nodes_.count(callee->value.substr(0, cc)))
             enum_ctor = true;
     }
+    // A let-bound lambda literal (never reassigned) or a
+    // directly called literal has a visible body, so its
+    // region summary is inferred like a pulse's. A closure
+    // forwarded through a parameter has no visible body and
+    // remains an unknown boundary.
+    ASTNodePtr lambda_node;
+    if (callee->kind == NodeKind::LambdaExpr)
+        lambda_node = callee;
+    else if (callee->kind == NodeKind::Identifier)
+        if (auto* sym = symtab_.lookup(callee_name))
+            lambda_node = sym->lambda_literal;
+    LambdaRegion lambda_region;
+    if (lambda_node) lambda_region = lambda_region_summary(lambda_node);
     bool known_callee = builtin_method || enum_ctor ||
-        callee_name == "panic" ||
+        callee_name == "panic" || lambda_node ||
         (info.summary && info.summary->known);
     // Receiver region: a method that stores `self` beyond the
     // call, or an unknown method that may, escapes a receiver
@@ -8456,6 +8834,20 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
                 arg_depth(arg) >= capsule_depth_)
                 capsule_escape_error(arg->span,
                     "passing an aggregate value to a pulse that "
+                    "stores it beyond the call, inside a capsule");
+            else if (capsule_depth_ == 0)
+                note_alloc_escape(arg, "global-escape");
+            continue;
+        }
+        // A summarised lambda that stores this parameter
+        // beyond the call escapes it exactly like a storing
+        // pulse; a non-storing lambda may read/mutate the
+        // capsule aggregate in its own region.
+        if (lambda_node && lambda_region.stores_params.count((int)pi)) {
+            if (capsule_depth_ > 0 &&
+                arg_depth(arg) >= capsule_depth_)
+                capsule_escape_error(arg->span,
+                    "passing an aggregate value to a closure that "
                     "stores it beyond the call, inside a capsule");
             else if (capsule_depth_ == 0)
                 note_alloc_escape(arg, "global-escape");
@@ -9257,6 +9649,10 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
     // and re-roots its ref provenance at the new value.
     if (!compound && target && target->kind == NodeKind::Identifier) {
         if (auto* sym = symtab_.lookup(target->value)) {
+            // Reassignment may install a different closure
+            // (possibly on only one branch): the inferred
+            // lambda region summary no longer applies.
+            sym->lambda_literal = nullptr;
             sym->moved = false;
             sym->moved_places.clear();
             sym->borrow_invalidated = false;

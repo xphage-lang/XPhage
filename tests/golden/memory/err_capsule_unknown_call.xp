@@ -1,11 +1,13 @@
-// A closure value has no inferred region summary: passing a
+// A closure forwarded through a parameter has no visible
+// body, so it has no inferred region summary: passing a
 // capsule-allocated aggregate to it is XP3009, not a silent
-// trusted boundary.
-pulse main() {
-    shadow f = |v: Vec<str>| v.len()
+// trusted boundary. (A let-bound lambda literal does get a
+// summary — see region_closure.xp.)
+pulse apply(f: pulse(Vec<str>) -> int) -> int {
     capsule work {
         atom users = spawn Vec<str> {}
         users.push("nahid")
-        beam f(users)
+        return f(users)
     }
 }
+pulse main() { beam apply(|v: Vec<str>| v.len()) }

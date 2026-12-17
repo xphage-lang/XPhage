@@ -1,0 +1,17 @@
+// Region inference for closures: a let-bound lambda literal
+// (never reassigned) gets an inferred region summary like a
+// pulse, so a non-storing closure may read a capsule
+// aggregate in its own region. An alias copy and a directly
+// called literal summarise the same way.
+pulse score(v: ref Vec<str>) -> int { return v.len() }
+pulse main() {
+    shadow f = |v: Vec<str>| score(v)
+    shadow g = f
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+        beam g(users)
+        beam (|v: Vec<str>| v.len() + 1)(users)
+    }
+}
