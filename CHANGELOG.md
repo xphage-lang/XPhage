@@ -51,6 +51,24 @@ of the release notes, not an afterthought.
   XP3017 (`thread(unsafe)` now parses). A closure forwarded
   through a parameter and foreign code behind a contract
   remain trusted boundaries.
+- Region polymorphism, inferred with no new syntax: every
+  pulse/method gets a region signature (each aggregate
+  parameter quantified over its own region, `self` over
+  `rself`; aggregate result region caller/parameter/self/
+  global/unknown, allocation and storing effects inferred
+  from the body by summary fixpoint). `--allocation-report`
+  prints the signatures, names each binding's capsule region
+  and depth, and names unknown summaries as trusted
+  boundaries. Automatic capsule placement now accepts loops
+  calling region-safe helper pulses/methods (known summary,
+  stores nothing beyond a loop-local target, no global
+  storage, no unknown boundary), so the helper-call loop
+  shape gets the iteration arena. A capsule-allocated
+  aggregate passed to a callee with no inferred region
+  summary (closure value, unknown method) or to a method
+  that stores `self` is XP3009 instead of a silent trusted
+  boundary; values from an outer region and region-relative
+  stores into a same-or-deeper target remain legal.
 
 ### Fixed
 

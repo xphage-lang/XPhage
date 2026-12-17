@@ -465,10 +465,31 @@ capsule's aggregates may not escape into the outer capsule
 either. `xphage --allocation-report file.xp` prints how the
 compiler classified every aggregate binding (no-escape,
 capsule, caller-escape, global-escape, thread-escape,
-ffi-escape) and the allocation strategy that follows — the
-automatic escape inference behind the model, with no lifetime
-annotations in ordinary code. Echo thread-sharing is recorded
-in summaries but not yet checked.
+ffi-escape), the allocation strategy that follows, and each
+binding's region (capsule name and depth) — the automatic
+escape inference behind the model, with no lifetime
+annotations in ordinary code.
+
+Pulses are region-polymorphic by inference: each aggregate
+parameter is quantified over its own region (`self` over
+`rself`), and the compiler infers from the body where an
+aggregate result lives (caller's region for a fresh value, the
+parameter's region for a forwarded one), whether the pulse
+allocates into the caller's region, and whether it stores a
+parameter beyond the call or into another parameter's region.
+`--allocation-report` prints these signatures, e.g.
+`pulse fill: forall r0. (mut_ref Vec<str>@r0, int) -> void`.
+The same helper therefore runs unchanged outside a capsule,
+inside any capsule, and inside an automatic-capsule loop.
+A callee with no inferred summary — a closure value, an
+unknown method, foreign code — is an unknown region boundary:
+passing it an aggregate allocated inside a capsule is XP3009
+(it may store the value beyond the call), while scalar
+arguments and values from an outer region cross freely. This
+is summary-based inference over the whole program, not a
+mechanized proof; closure values forwarded through parameters
+and foreign code behind a contract remain trusted boundaries,
+named as such in the report.
 
 ### Generational handles (Lysogen Phase 3)
 
@@ -727,9 +748,11 @@ rather than an order of magnitude — measured per backend in
 ### Lysogen deepening (v0.3.2)
 
 - **Automatic capsule placement.** A loop whose aggregate
-  bindings provably never escape the iteration (bounded region
-  inference: no store into outer storage, no free call, no
-  unknown method, no return/break value carrying an aggregate)
+  bindings provably never escape the iteration (region
+  inference: no store into outer storage, no unknown or
+  storing callee, no return/break value carrying an aggregate;
+  calls to region-safe helper pulses/methods qualify by their
+  inferred region summary)
   is wrapped in an implicit capsule, so per-iteration
   allocation churn becomes arena allocation with bulk release.
   A profitability bound keeps a single large scalar `Vec` on

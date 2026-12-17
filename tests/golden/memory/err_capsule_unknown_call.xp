@@ -1,0 +1,11 @@
+// A closure value has no inferred region summary: passing a
+// capsule-allocated aggregate to it is XP3009, not a silent
+// trusted boundary.
+pulse main() {
+    shadow f = |v: Vec<str>| v.len()
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+    }
+}

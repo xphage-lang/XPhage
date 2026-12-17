@@ -45,6 +45,30 @@ struct AnalysisResult {
     // ffi-escape) with the allocation strategy that follows.
     // Printed by `xphage --allocation-report`.
     std::string                   allocation_report;
+    // Inferred region summary per pulse/method (region
+    // polymorphism, no annotation): keyed by pulse name,
+    // realm-qualified name, and `Type::method`. The interface
+    // layer consumes this for automatic capsule placement
+    // around loop bodies that call region-safe pulses.
+    struct RegionSummary {
+        bool known = false;        // body was summarised
+        bool calls_unknown = false; // closure/extern/unknown boundary inside
+        bool allocates = false;    // allocates an aggregate in caller's region
+        bool mutates_self = false;
+        bool stores_self = false;
+        int thread_share = 0;      // 2 = touches global storage
+        std::set<int> stores_params;
+        // Parameter stored only into another parameter's (or
+        // self's, key -1) region: safe exactly when that target
+        // region outlives the argument's region.
+        std::map<int, std::set<int>> stores_params_into;
+        std::set<int> mutates_params;
+        std::vector<std::string> param_types;
+        std::string return_type;
+        // caller / param / self / global / unknown / none / mixed
+        std::string return_region = "none";
+    };
+    std::unordered_map<std::string, RegionSummary> region_summaries;
 };
 
 class SemanticAnalyzer {
@@ -144,6 +168,36 @@ private:
         // 0 = no sharing observed, 1 = snapshot-captured by a
         // closure, 2 = stored into global/field/container storage.
         int thread_share = 0;
+        // ── Region polymorphism (inferred, no annotation) ──
+        // Each aggregate parameter is quantified over its own
+        // region variable r<i> (self is rself), assumed live for
+        // the call; the summary states where an aggregate result
+        // lives and whether the body allocates into the caller's
+        // current region. This is the static half of the capsule
+        // model: the runtime arena stack already lets any pulse
+        // allocate into the caller's capsule, and these fields
+        // let the checker and auto-capsule prove that is safe.
+        // A body that calls through a closure value, an extern,
+        // or an unresolved callee crosses an unknown region
+        // boundary: such a callee may store an argument or an
+        // arena allocation beyond the call, so callers stay
+        // conservative (XP3009 in a capsule, no auto-capsule).
+        bool allocates_aggregate = false;
+        bool calls_unknown = false;
+        bool stores_self = false; // method stores self beyond the call
+        // stores_params_into[target] with target -1 = self,
+        // otherwise a parameter index (see RegionSummary).
+        std::map<int, std::set<int>> stores_params_into;
+        // Aggregate return region sources (empty = scalar/none):
+        bool return_region_caller = false; // fresh value, caller's region
+        std::set<int> return_region_params; // forwarded parameter region
+        bool return_region_self = false;
+        bool return_region_global = false;
+        bool return_region_unknown = false;
+        // Signature, for the allocation report's region lines.
+        std::vector<std::string> param_types;
+        std::string return_type;
+        std::string decl_file;
     };
     void compute_summaries(const Program& prog);
     const PulseSummary* summary_for_call(const ASTNodePtr& callee);
@@ -275,6 +329,7 @@ private:
     std::vector<std::string> capsule_names_;
     struct AllocEntry {
         std::string pulse, name, type, cls;
+        std::string region; // capsule name@depth, or caller/global
         uint32_t line = 0;
     };
     std::vector<AllocEntry> alloc_entries_;

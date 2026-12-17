@@ -1356,6 +1356,10 @@ struct LysBinding {
     int param_idx = -1;
     std::string type;
     LysSources sources; // for Borrow bindings
+    // Region sources of a by-value local's initializer, so a
+    // returned local keeps the region it was built from
+    // (`shadow w = v` returns in v's region, not the caller's).
+    LysSources value_sources;
 };
 
 struct LysDecl {
@@ -1380,7 +1384,16 @@ bool lys_summary_equal(const Summary& a, const Summary& b) {
            a.stores_params == b.stores_params &&
            a.moves_params == b.moves_params &&
            a.mutates_self == b.mutates_self &&
-           a.thread_share == b.thread_share;
+           a.thread_share == b.thread_share &&
+           a.allocates_aggregate == b.allocates_aggregate &&
+           a.calls_unknown == b.calls_unknown &&
+           a.stores_self == b.stores_self &&
+           a.stores_params_into == b.stores_params_into &&
+           a.return_region_caller == b.return_region_caller &&
+           a.return_region_params == b.return_region_params &&
+           a.return_region_self == b.return_region_self &&
+           a.return_region_global == b.return_region_global &&
+           a.return_region_unknown == b.return_region_unknown;
 }
 
 } // namespace
@@ -1440,6 +1453,15 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                 std::string q = qualifier_of(n->extra2);
                 sum.returns_borrow = (q == "ref" || q == "mut_ref");
                 sum.return_unknown = sum.returns_borrow;
+                // Extern: unknown region boundary by definition.
+                sum.calls_unknown = true;
+                sum.return_type = n->extra2.empty() ? "void" : n->extra2;
+                sum.decl_file = n->span.file;
+                for (auto& c : n->children)
+                    if (c && c->kind == NodeKind::FieldDecl &&
+                        !c->value.empty() && c->value != "self")
+                        sum.param_types.push_back(
+                            c->extra.empty() ? "auto" : c->extra);
                 pulse_summaries_[realm_prefix + n->value] = sum;
                 if (!pulse_summaries_.count(n->value))
                     pulse_summaries_[n->value] = sum;
@@ -1459,6 +1481,8 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
         std::string ret_type = node->extra2.empty() ? "void" : node->extra2;
         std::string rq = qualifier_of(ret_type);
         sum.returns_borrow = (rq == "ref" || rq == "mut_ref");
+        sum.return_type = ret_type;
+        sum.decl_file = node->span.file;
         bool has_body = false;
         for (auto& c : node->children)
             if (c && c->kind == NodeKind::Block) has_body = true;
@@ -1476,6 +1500,7 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                 continue;
             if (c->value == "self") continue;
             params.push_back({c->value, c->extra.empty() ? "auto" : c->extra});
+            sum.param_types.push_back(params.back().second);
         }
         for (size_t i = 0; i < params.size(); i++) {
             LysBinding b;
@@ -1843,7 +1868,10 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                             case LysBinding::Self: out.self = true; return out;
                             case LysBinding::Global: out.global = true; return out;
                             case LysBinding::Borrow: return b->sources;
-                            case LysBinding::Local: out.local = true; return out;
+                            case LysBinding::Local:
+                                if (!b->value_sources.empty())
+                                    return b->value_sources;
+                                out.local = true; return out;
                         }
                     }
                     if (is_global_name(n->value)) { out.global = true; return out; }
@@ -1859,15 +1887,71 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                 case NodeKind::IndexExpr:
                     // Element read is a value copy: a ref to it
                     // borrows a temporary in this pulse, never
-                    // the container's storage.
+                    // the container's storage. An aggregate
+                    // element copy may still share the
+                    // container's region, so keep both sources.
                     out.local = true;
+                    if (!n->children.empty())
+                        out.merge(classify(n->children[0], env));
                     return out;
                 case NodeKind::CallExpr: {
                     SigInfo info = sig_of(n, env);
                     if (!info.have) { out.unknown = true; return out; }
                     std::string q = qualifier_of(info.return_type);
                     if (q != "ref" && q != "mut_ref") {
-                        out.local = true; // a fresh value copy
+                        // Aggregate result: its region is the
+                        // callee's inferred return region. A
+                        // fresh value lives in the caller's
+                        // region; a forwarded parameter keeps
+                        // that argument's region; an unknown
+                        // callee's result region is unknown,
+                        // never guessed caller-local.
+                        if (lys_is_scalar(info.return_type)) {
+                            out.local = true;
+                            return out;
+                        }
+                        if (info.is_enum_ctor) {
+                            out.local = true;
+                            for (size_t i = 1; i < n->children.size(); i++)
+                                out.merge(classify(n->children[i], env));
+                            return out;
+                        }
+                        if (info.summary && info.summary->known) {
+                            const PulseSummary& cs = *info.summary;
+                            if (cs.return_region_caller) out.local = true;
+                            if (cs.return_region_global) out.global = true;
+                            if (cs.return_region_unknown) out.unknown = true;
+                            auto& ccallee = n->children[0];
+                            if (cs.return_region_self && info.is_method &&
+                                ccallee->kind == NodeKind::MemberExpr &&
+                                !ccallee->children.empty())
+                                out.merge(classify(ccallee->children[0], env));
+                            for (int idx : cs.return_region_params)
+                                if (idx >= 0 &&
+                                    (size_t)idx + 1 < n->children.size())
+                                    out.merge(classify(n->children[idx + 1], env));
+                            if (out.empty()) out.local = true;
+                            return out;
+                        }
+                        // Builtin collection/str method: fresh
+                        // value in the caller's region.
+                        if (info.is_method && !n->children.empty() &&
+                            n->children[0]->kind == NodeKind::MemberExpr) {
+                            std::string rt = type_of(
+                                n->children[0]->children.empty()
+                                    ? nullptr : n->children[0]->children[0],
+                                env);
+                            std::string rbase;
+                            split_type_args(fntype::strip_qualifiers(rt), rbase);
+                            std::string rbare = bare_type_name(rbase);
+                            if (rbare == "Vec" || rbare == "Map" ||
+                                rbare == "Set" ||
+                                fntype::strip_qualifiers(rt) == "str") {
+                                out.local = true;
+                                return out;
+                            }
+                        }
+                        out.unknown = true;
                         return out;
                     }
                     auto& callee = n->children[0];
@@ -1905,17 +1989,54 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                 case NodeKind::AwaitExpr:
                 case NodeKind::PropagateExpr:
                     out.local = true;
+                    if (!n->children.empty())
+                        out.merge(classify(n->children[0], env));
+                    return out;
+                case NodeKind::SpawnExpr:
+                case NodeKind::TupleExpr:
+                    // Fresh aggregate in the caller's region,
+                    // holding its fields/elements by value: a
+                    // parameter field keeps its region too.
+                    out.local = true;
+                    for (auto& c : n->children)
+                        out.merge(classify(c, env));
                     return out;
                 default:
-                    out.local = true; // spawn/tuple/literal/binary: fresh value
+                    out.local = true; // literal/binary: fresh value
                     return out;
             }
         };
 
-        auto note_escape = [&](const LysSources& src, int share) {
+        // Record a store of `src` beyond the current expression.
+        // With a known target region (self, or one parameter)
+        // the store is region-relative: it is safe exactly
+        // when the target outlives the argument. A fresh
+        // spawn/tuple/enum target defers the decision to where
+        // that aggregate itself flows (value_sources tracks it).
+        auto note_escape = [&](const LysSources& src, int share,
+                               const LysSources* target = nullptr,
+                               bool fresh_target = false) {
+            if (src.self && !fresh_target) sum.stores_self = true;
             for (int idx : src.params) sum.escapes_params.insert(idx);
-            for (int idx : src.params) sum.stores_params.insert(idx);
-            for (int idx : src.value_params) sum.stores_params.insert(idx);
+            if (!fresh_target) {
+                int target_idx = -2; // -2 none, -1 self, else param
+                if (target && !target->global && !target->unknown) {
+                    std::set<int> tp = target->params;
+                    tp.insert(target->value_params.begin(),
+                              target->value_params.end());
+                    if (target->self && tp.empty()) target_idx = -1;
+                    else if (!target->self && tp.size() == 1)
+                        target_idx = *tp.begin();
+                }
+                auto record = [&](int idx) {
+                    if (target_idx != -2 && target_idx != idx)
+                        sum.stores_params_into[idx].insert(target_idx);
+                    else
+                        sum.stores_params.insert(idx);
+                };
+                for (int idx : src.params) record(idx);
+                for (int idx : src.value_params) record(idx);
+            }
             if (!src.params.empty() || src.self || src.global)
                 sum.thread_share = std::max(sum.thread_share, share);
         };
@@ -1960,6 +2081,7 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                         b.sources = classify(init, env);
                     } else {
                         b.kind = LysBinding::Local;
+                        if (init) b.value_sources = classify(init, env);
                     }
                     if (init && dq == "own") {
                         if (const LysBinding* rb = root_binding(init, env);
@@ -1985,14 +2107,34 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                 case NodeKind::ReturnStmt: {
                     if (n->children.empty() || !n->children[0]) return;
                     walk(n->children[0], env);
+                    LysSources src = classify(n->children[0], env);
                     if (sum.returns_borrow) {
-                        LysSources src = classify(n->children[0], env);
                         sum.return_param_sources.insert(src.params.begin(),
                                                         src.params.end());
                         sum.return_self = sum.return_self || src.self;
                         sum.return_global = sum.return_global || src.global;
                         sum.return_local = sum.return_local || src.local;
                         sum.return_unknown = sum.return_unknown || src.unknown;
+                    }
+                    // Aggregate return region, inferred from the
+                    // body (no annotation): fresh/local values
+                    // live in the caller's region, a forwarded
+                    // parameter/self/global keeps its region,
+                    // anything unprovable stays unknown.
+                    if (!lys_is_scalar(ret_type)) {
+                        sum.return_region_caller =
+                            sum.return_region_caller || src.local;
+                        sum.return_region_params.insert(
+                            src.params.begin(), src.params.end());
+                        sum.return_region_params.insert(
+                            src.value_params.begin(),
+                            src.value_params.end());
+                        sum.return_region_self =
+                            sum.return_region_self || src.self;
+                        sum.return_region_global =
+                            sum.return_region_global || src.global;
+                        sum.return_region_unknown =
+                            sum.return_region_unknown || src.unknown;
                     }
                     return;
                 }
@@ -2074,6 +2216,7 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                     return;
                 }
                 case NodeKind::LambdaExpr: {
+                    sum.allocates_aggregate = true; // environment box
                     // Captures snapshot by value: a captured
                     // parameter/self escapes into the closure
                     // environment (thread-share class 1), but
@@ -2094,12 +2237,23 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                                         lookup_binding(env, m->value)) {
                                     if (b->kind == LysBinding::Param) {
                                         sum.escapes_params.insert(b->param_idx);
+                                        // The environment box may
+                                        // outlive the call (returned
+                                        // or stored closure), so a
+                                        // captured aggregate counts
+                                        // as stored for region
+                                        // purposes.
+                                        sum.stores_params.insert(b->param_idx);
                                         sum.thread_share =
                                             std::max(sum.thread_share, 1);
                                     } else if (b->kind == LysBinding::Self ||
                                                b->kind == LysBinding::Borrow) {
-                                        for (int idx : b->sources.params)
+                                        if (b->kind == LysBinding::Self)
+                                            sum.stores_self = true;
+                                        for (int idx : b->sources.params) {
                                             sum.escapes_params.insert(idx);
+                                            sum.stores_params.insert(idx);
+                                        }
                                         sum.thread_share =
                                             std::max(sum.thread_share, 1);
                                     }
@@ -2168,6 +2322,11 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                                 LysBinding nb = *b;
                                 nb.sources = classify(rhs, env);
                                 env[target->value] = nb;
+                            } else if (b->kind == LysBinding::Local &&
+                                       !compound) {
+                                LysBinding nb = *b;
+                                nb.value_sources = classify(rhs, env);
+                                env[target->value] = nb;
                             }
                         } else if (is_global_name(target->value)) {
                             note_escape(classify(rhs, env), 2);
@@ -2182,8 +2341,10 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                         // Field/index store: mutates the root, and
                         // the stored value escapes into it.
                         note_mutation_of(target, env);
+                        LysSources tgt = classify(target, env);
                         note_escape(classify(rhs, env),
-                                    root_is_global(target, env) ? 2 : 1);
+                                    root_is_global(target, env) ? 2 : 1,
+                                    &tgt);
                     }
                     return;
                 }
@@ -2191,6 +2352,47 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                     if (n->children.empty() || !n->children[0]) return;
                     auto& callee = n->children[0];
                     SigInfo info = sig_of(n, env);
+                    // Region boundary: a callee with no summarised
+                    // body (closure value, extern, unresolved)
+                    // may store an argument — or its own arena
+                    // allocation — beyond the call. Builtin
+                    // collection/str methods and enum
+                    // construction are known shapes, as is panic.
+                    bool builtin_method = false;
+                    if (info.is_method && callee->kind == NodeKind::MemberExpr &&
+                        !callee->children.empty()) {
+                        std::string rt = type_of(callee->children[0], env);
+                        std::string rbase;
+                        split_type_args(fntype::strip_qualifiers(rt), rbase);
+                        std::string rbare = bare_type_name(rbase);
+                        builtin_method = rbare == "Vec" || rbare == "Map" ||
+                            rbare == "Set" ||
+                            fntype::strip_qualifiers(rt) == "str";
+                    }
+                    bool panic_call = callee->kind == NodeKind::Identifier &&
+                                      callee->value == "panic";
+                    bool thread_call = callee->kind == NodeKind::Identifier &&
+                        (callee->value == "task_spawn" ||
+                         callee->value == "task_with_lock");
+                    bool known_callee = info.is_enum_ctor || builtin_method ||
+                        panic_call ||
+                        (info.summary && info.summary->known);
+                    if (!known_callee || thread_call)
+                        sum.calls_unknown = true;
+                    if (info.summary && info.summary->known &&
+                        info.summary->allocates_aggregate)
+                        sum.allocates_aggregate = true;
+                    if (builtin_method &&
+                        (callee->value == "clone" || callee->value == "keys" ||
+                         callee->value == "values" ||
+                         callee->value == "to_vec" ||
+                         callee->value == "split" ||
+                         callee->value == "upper" ||
+                         callee->value == "lower" ||
+                         callee->value == "trim" ||
+                         callee->value == "replace" ||
+                         callee->value == "slice"))
+                        sum.allocates_aggregate = true;
                     if (info.is_method && callee->kind == NodeKind::MemberExpr &&
                         !callee->children.empty()) {
                         auto& recv = callee->children[0];
@@ -2200,10 +2402,19 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                         if (mutating_builtin || info.mutates_self)
                             note_mutation_of(recv, env);
                         if (mutating_builtin) {
-                            // Stored into the container: escapes.
+                            // Stored into the container: escapes
+                            // into the receiver's region.
+                            LysSources tgt = classify(recv, env);
                             for (size_t i = 1; i < n->children.size(); i++)
-                                note_escape(classify(n->children[i], env), 1);
+                                note_escape(classify(n->children[i], env),
+                                            1, &tgt);
                         }
+                        if (info.summary && info.summary->known &&
+                            info.summary->stores_self)
+                            note_escape(classify(recv, env),
+                                        info.summary->thread_share);
+                        if (!known_callee)
+                            note_escape(classify(recv, env), 1);
                     } else if (callee->kind != NodeKind::Identifier &&
                                callee->kind != NodeKind::PathExpr) {
                         walk(callee, env);
@@ -2216,7 +2427,47 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                         std::string pq = qualifier_of(info.param_types[pi]);
                         const LysBinding* rb = root_binding(arg, env);
                         if (info.is_enum_ctor) {
-                            note_escape(classify(arg, env), 1);
+                            note_escape(classify(arg, env), 1,
+                                        nullptr, true);
+                        } else if (!known_callee || thread_call) {
+                            // Unknown/thread boundary: the callee
+                            // may store the argument beyond the
+                            // call, whatever its qualifier.
+                            if (!lys_is_scalar(info.param_types[pi]))
+                                note_escape(classify(arg, env),
+                                            thread_call ? 2 : 1);
+                            if (pq == "mut_ref") note_mutation_of(arg, env);
+                        } else if (info.summary && info.summary->known &&
+                                   (info.summary->stores_params.count((int)pi) ||
+                                    info.summary->stores_params_into.count((int)pi))) {
+                            // Region effect propagates: storing
+                            // into a storing callee stores here,
+                            // into the target argument's region
+                            // when the callee stores relatively.
+                            if (info.summary->stores_params.count((int)pi))
+                                note_escape(classify(arg, env),
+                                            info.summary->thread_share);
+                            auto iit = info.summary->stores_params_into
+                                           .find((int)pi);
+                            if (iit != info.summary->stores_params_into.end())
+                                for (int tj : iit->second) {
+                                    LysSources tgt;
+                                    if (tj == -1 && info.is_method &&
+                                        callee->kind == NodeKind::MemberExpr &&
+                                        !callee->children.empty())
+                                        tgt = classify(callee->children[0], env);
+                                    else if (tj >= 0 &&
+                                             (size_t)tj + 1 < n->children.size())
+                                        tgt = classify(n->children[tj + 1], env);
+                                    else
+                                        tgt.unknown = true;
+                                    note_escape(classify(arg, env),
+                                                info.summary->thread_share,
+                                                &tgt);
+                                }
+                            if (pq == "mut_ref" &&
+                                info.summary->mutates_params.count((int)pi))
+                                note_mutation_of(arg, env);
                         } else if (pq == "own") {
                             if (rb && rb->kind == LysBinding::Param)
                                 sum.moves_params.insert(rb->param_idx);
@@ -2237,17 +2488,24 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                     return;
                 }
                 case NodeKind::SpawnExpr: {
+                    sum.allocates_aggregate = true;
                     for (auto& c : n->children) {
                         walk(c, env);
-                        note_escape(classify(c, env), 1);
+                        note_escape(classify(c, env), 1, nullptr, true);
                     }
                     return;
                 }
                 case NodeKind::TupleExpr: {
                     for (auto& c : n->children) {
                         walk(c, env);
-                        note_escape(classify(c, env), 1);
+                        note_escape(classify(c, env), 1, nullptr, true);
                     }
+                    return;
+                }
+                case NodeKind::BinaryOp: {
+                    if (n->value == "+" && type_of(n, env) == "str")
+                        sum.allocates_aggregate = true;
+                    for (auto& c : n->children) walk(c, env);
                     return;
                 }
                 case NodeKind::PulseDecl:
@@ -2479,6 +2737,40 @@ AnalysisResult SemanticAnalyzer::analyze(Program& prog) {
     AnalysisResult result;
     result.diagnostics = diags_;
     result.allocation_report = build_allocation_report();
+    {
+        auto export_one = [&](const std::string& key,
+                              const PulseSummary& sum) {
+            AnalysisResult::RegionSummary rs;
+            rs.known = sum.known;
+            rs.calls_unknown = sum.calls_unknown;
+            rs.allocates = sum.allocates_aggregate;
+            rs.mutates_self = sum.mutates_self;
+            rs.stores_self = sum.stores_self;
+            rs.thread_share = sum.thread_share;
+            rs.stores_params = sum.stores_params;
+            rs.stores_params_into = sum.stores_params_into;
+            rs.mutates_params = sum.mutates_params;
+            rs.param_types = sum.param_types;
+            rs.return_type = sum.return_type;
+            int kinds = (sum.return_region_caller ? 1 : 0) +
+                        (!sum.return_region_params.empty() ? 1 : 0) +
+                        (sum.return_region_self ? 1 : 0) +
+                        (sum.return_region_global ? 1 : 0) +
+                        (sum.return_region_unknown ? 1 : 0);
+            rs.return_region = kinds == 0 ? "none"
+                : kinds > 1 ? "mixed"
+                : sum.return_region_caller ? "caller"
+                : !sum.return_region_params.empty() ? "param"
+                : sum.return_region_self ? "self"
+                : sum.return_region_global ? "global" : "unknown";
+            result.region_summaries[key] = std::move(rs);
+        };
+        for (auto& kv : pulse_summaries_) export_one(kv.first, kv.second);
+        for (auto& kv : method_sigs_)
+            if (!result.region_summaries.count(kv.first) ||
+                kv.second.summary.known)
+                export_one(kv.first, kv.second.summary);
+    }
     for (auto& d : diags_) {
         if (d.severity == Severity::Error) { result.ok = false; break; }
     }
@@ -5450,6 +5742,13 @@ void SemanticAnalyzer::note_alloc_binding(const Symbol& sym) {
     e.cls = sym.is_global_storage ? "global-escape"
           : sym.capsule_depth > 0 ? "capsule"
                                   : "no-escape";
+    if (sym.is_global_storage) e.region = "global";
+    else if (sym.capsule_depth > 0) {
+        std::string nm = (size_t)sym.capsule_depth <= capsule_names_.size()
+            ? capsule_names_[sym.capsule_depth - 1] : "";
+        e.region = "capsule:" + (nm.empty() ? std::string("<unnamed>") : nm) +
+                   "@" + std::to_string(sym.capsule_depth);
+    } else e.region = "caller";
     alloc_entries_.push_back(std::move(e));
 }
 
@@ -5480,6 +5779,112 @@ std::string SemanticAnalyzer::build_allocation_report() const {
         {"ffi-escape",    "FFI boundary"},
     };
     std::string out = "XPhage allocation report (Lysogen Phase 2)\n";
+    // Inferred region signatures (region polymorphism): each
+    // aggregate parameter is quantified over its own region
+    // r<i> (self is rself); the result region, allocation and
+    // storing effects are inferred from the body — no lifetime
+    // annotation is written or needed. Unknown summaries
+    // (extern/closure boundaries) are named as trusted
+    // boundaries instead of passing silently. Stdlib pulses
+    // are omitted: they are not the user's region decisions.
+    {
+        auto region_line = [&](const std::string& name,
+                               const PulseSummary& sum, bool is_method) {
+            if (sum.decl_file.find("/library/") != std::string::npos)
+                return;
+            std::string line = "  pulse " + name + ":";
+            std::vector<std::string> vars;
+            if (is_method) vars.push_back("rself");
+            for (size_t i = 0; i < sum.param_types.size(); i++)
+                if (!lys_is_scalar(sum.param_types[i]))
+                    vars.push_back("r" + std::to_string(i));
+            if (!vars.empty()) {
+                line += " forall";
+                for (auto& v : vars) line += " " + v;
+                line += ".";
+            }
+            line += " (";
+            bool first = true;
+            if (is_method) { line += "self@rself"; first = false; }
+            for (size_t i = 0; i < sum.param_types.size(); i++) {
+                if (!first) line += ", ";
+                first = false;
+                line += sum.param_types[i];
+                if (!lys_is_scalar(sum.param_types[i]))
+                    line += "@r" + std::to_string(i);
+            }
+            line += ") -> " +
+                (sum.return_type.empty() ? std::string("void")
+                                         : sum.return_type);
+            if (!lys_is_scalar(sum.return_type)) {
+                std::vector<std::string> srcs;
+                if (sum.return_region_caller) srcs.push_back("caller");
+                for (int idx : sum.return_region_params)
+                    srcs.push_back("r" + std::to_string(idx));
+                if (sum.return_region_self) srcs.push_back("rself");
+                if (sum.return_region_global) srcs.push_back("global");
+                if (sum.return_region_unknown || srcs.empty())
+                    srcs.push_back("unknown");
+                line += "@";
+                for (size_t i = 0; i < srcs.size(); i++)
+                    line += (i ? "+" : "") + srcs[i];
+            }
+            if (!sum.known) line += "  [region unknown: trusted boundary]";
+            else {
+                if (sum.allocates_aggregate) line += "  [allocates]";
+                if (!sum.stores_params.empty()) {
+                    line += "  [stores";
+                    for (int idx : sum.stores_params)
+                        line += " r" + std::to_string(idx);
+                    line += "]";
+                }
+                if (sum.stores_self) line += "  [stores rself]";
+                for (auto& kv : sum.stores_params_into)
+                    for (int tj : kv.second)
+                        line += "  [stores r" + std::to_string(kv.first) +
+                                " into " +
+                                (tj == -1 ? std::string("rself")
+                                          : "r" + std::to_string(tj)) +
+                                "]";
+                if (sum.calls_unknown)
+                    line += "  [calls unknown region boundary]";
+            }
+            out += line + "\n";
+        };
+        std::vector<std::string> names;
+        for (auto& kv : pulse_summaries_) names.push_back(kv.first);
+        std::sort(names.begin(), names.end());
+        std::set<std::string> seen_bare;
+        for (auto& name : names) {
+            // Realm-qualified and bare alias share one summary;
+            // print the qualified name once.
+            size_t cc = name.rfind("::");
+            std::string bare = cc == std::string::npos
+                ? name : name.substr(cc + 2);
+            if (cc == std::string::npos) {
+                bool qualified_exists = false;
+                for (auto& other : names)
+                    if (other.size() > bare.size() + 2 &&
+                        other.compare(other.size() - bare.size(),
+                                      bare.size(), bare) == 0 &&
+                        other[other.size() - bare.size() - 1] == ':' )
+                        qualified_exists = true;
+                if (qualified_exists) continue;
+            }
+            if (!seen_bare.insert(name).second) continue;
+            if (method_sigs_.count(name)) continue; // printed below
+            region_line(name, pulse_summaries_.at(name), false);
+        }
+        std::vector<std::string> mnames;
+        for (auto& kv : method_sigs_) mnames.push_back(kv.first);
+        std::sort(mnames.begin(), mnames.end());
+        for (auto& name : mnames) {
+            auto& mi = method_sigs_.at(name);
+            if (!mi.summary.known && mi.summary.decl_file.empty())
+                continue;
+            region_line(name, mi.summary, !mi.is_assoc);
+        }
+    }
     if (alloc_entries_.empty()) {
         out += "  no aggregate bindings\n";
         return out;
@@ -5489,7 +5894,8 @@ std::string SemanticAnalyzer::build_allocation_report() const {
         counts[e.cls]++;
         out += "  " + e.pulse + "  " + e.name + ": " + e.type +
                "  line " + std::to_string(e.line) + "  " + e.cls +
-               "  -> " + kStrategy.at(e.cls) + "\n";
+               "  -> " + kStrategy.at(e.cls) +
+               "  region=" + e.region + "\n";
     }
     out += "  summary:";
     for (auto& cls : {"no-escape", "capsule", "caller-escape",
@@ -6918,6 +7324,80 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
     bool thread_spawn = callee_name == "task_spawn" ||
                         callee_name == "task_with_lock";
     CallInfo info = call_info_of(call);
+    // Region depth of an argument value: a binding's capsule
+    // depth, or the current depth for a fresh aggregate built
+    // here (spawn/tuple/call/concat/closure). A value from an
+    // outer region outlives this capsule, so handing it to a
+    // storing or unknown callee inside the capsule is safe;
+    // only a value allocated in this capsule can dangle.
+    auto arg_depth = [&](const ASTNodePtr& arg) -> int {
+        if (!arg) return 0;
+        switch (arg->kind) {
+            case NodeKind::SpawnExpr:
+            case NodeKind::TupleExpr:
+            case NodeKind::CallExpr:
+            case NodeKind::LambdaExpr:
+                return capsule_depth_;
+            case NodeKind::BinaryOp:
+                return arg->value == "+" ? capsule_depth_ : 0;
+            case NodeKind::Identifier:
+            case NodeKind::MemberExpr:
+            case NodeKind::IndexExpr:
+                return root_capsule_depth(arg);
+            default:
+                return 0; // literal / scalar expression
+        }
+    };
+    // Known-shape callees that need no region summary: builtin
+    // collection/str methods, enum construction, panic.
+    bool builtin_method = false;
+    bool enum_ctor = false;
+    if (callee->kind == NodeKind::MemberExpr && !callee->children.empty()) {
+        auto& obj = callee->children[0];
+        if ((obj->kind == NodeKind::Identifier ||
+             obj->kind == NodeKind::PathExpr) &&
+            enum_decl_nodes_.count(obj->value))
+            enum_ctor = true;
+        std::string rt = infer_type_quiet(obj);
+        std::string rbase;
+        split_type_args(fntype::strip_qualifiers(rt), rbase);
+        std::string rbare = bare_type_name(rbase);
+        builtin_method = rbare == "Vec" || rbare == "Map" ||
+                         rbare == "Set" ||
+                         fntype::strip_qualifiers(rt) == "str";
+    }
+    if (callee->kind == NodeKind::PathExpr) {
+        size_t cc = callee->value.rfind("::");
+        if (cc != std::string::npos &&
+            enum_decl_nodes_.count(callee->value.substr(0, cc)))
+            enum_ctor = true;
+    }
+    bool known_callee = builtin_method || enum_ctor ||
+        callee_name == "panic" ||
+        (info.summary && info.summary->known);
+    // Receiver region: a method that stores `self` beyond the
+    // call, or an unknown method that may, escapes a receiver
+    // allocated in this capsule.
+    if (capsule_depth_ > 0 && callee->kind == NodeKind::MemberExpr &&
+        !callee->children.empty() && !builtin_method && !enum_ctor) {
+        auto& recv = callee->children[0];
+        std::string rt = infer_type_quiet(recv);
+        if (!rt.empty() && rt != "auto" && !lys_is_scalar(rt) &&
+            arg_depth(recv) >= capsule_depth_) {
+            if (info.summary && info.summary->known &&
+                info.summary->stores_self)
+                capsule_escape_error(recv->span,
+                    "calling method `" + callee->value +
+                    "`, which stores `self` beyond the call, on a "
+                    "value allocated inside a capsule");
+            else if (!known_callee)
+                capsule_escape_error(recv->span,
+                    "calling method `" + callee->value +
+                    "` with no inferred region summary on a value "
+                    "allocated inside a capsule (it may store "
+                    "`self` beyond the call)");
+        }
+    }
     bool is_extern = false;
     if (callee->kind == NodeKind::Identifier)
         if (auto* sym = symtab_.lookup(callee_name))
@@ -6931,7 +7411,8 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
         root_capsule_depth(callee->children[0]) < capsule_depth_) {
         for (size_t i = 1; i < call->children.size(); i++) {
             std::string t = infer_type_quiet(call->children[i]);
-            if (!t.empty() && t != "auto" && !lys_is_scalar(t))
+            if (!t.empty() && t != "auto" && !lys_is_scalar(t) &&
+                arg_depth(call->children[i]) >= capsule_depth_)
                 capsule_escape_error(call->children[i]->span,
                     "storing an aggregate value into `" +
                     root_name_of(callee->children[0]) +
@@ -6966,15 +7447,60 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
         }
         // A callee whose summary stores this parameter escapes it
         // beyond the call; inside a capsule that storage would
-        // outlive the arena.
+        // outlive the arena — unless the value itself comes
+        // from an outer region that outlives the capsule.
         if (info.summary && info.summary->known &&
             info.summary->stores_params.count((int)pi)) {
-            if (capsule_depth_ > 0)
+            if (capsule_depth_ > 0 &&
+                arg_depth(arg) >= capsule_depth_)
                 capsule_escape_error(arg->span,
                     "passing an aggregate value to a pulse that "
                     "stores it beyond the call, inside a capsule");
-            else
+            else if (capsule_depth_ == 0)
                 note_alloc_escape(arg, "global-escape");
+            continue;
+        }
+        // Region-relative store: the callee stores this
+        // argument into self's or another parameter's region.
+        // Safe exactly when that target region is at least as
+        // deep (lives at least as long) as the argument's.
+        if (info.summary && info.summary->known &&
+            info.summary->stores_params_into.count((int)pi) &&
+            capsule_depth_ > 0 && arg_depth(arg) >= capsule_depth_) {
+            for (int tj : info.summary->stores_params_into.at((int)pi)) {
+                int target_depth = 0;
+                if (tj == -1 && callee->kind == NodeKind::MemberExpr &&
+                    !callee->children.empty())
+                    target_depth = arg_depth(callee->children[0]);
+                else if (tj >= 0 && (size_t)tj + 1 < call->children.size())
+                    target_depth = arg_depth(call->children[tj + 1]);
+                if (target_depth < arg_depth(arg))
+                    capsule_escape_error(arg->span,
+                        "passing an aggregate value allocated inside "
+                        "a capsule to a pulse that stores it into "
+                        "storage outside the capsule");
+            }
+            continue;
+        }
+        // Unknown region boundary: a closure value, an extern
+        // without a summarised body, or any callee the summary
+        // pass could not see may store the argument beyond the
+        // call. That was a silent trusted boundary; now it is
+        // XP3009 for a capsule-allocated aggregate, with the
+        // same teaching fix. Scalar arguments, outer-region
+        // values, and calls outside a capsule are unaffected.
+        if (!known_callee && capsule_depth_ > 0 &&
+            arg_depth(arg) >= capsule_depth_) {
+            std::string who = callee_name.empty()
+                ? (callee->kind == NodeKind::MemberExpr
+                       ? "method `" + callee->value + "`"
+                       : std::string("a closure value"))
+                : "`" + callee_name + "`";
+            capsule_escape_error(arg->span,
+                "passing an aggregate value allocated inside a "
+                "capsule to " + who +
+                ", which has no inferred region summary (it may "
+                "store the value beyond the call)");
         }
     }
 }

@@ -1,0 +1,15 @@
+// A method that stores `self` beyond the call escapes a
+// receiver allocated inside a capsule: XP3009.
+flux saved: Vec<str> = spawn Vec<str> {}
+forge Bag { items: Vec<str> }
+impl Bag {
+    pulse stash(self) { saved = self.items }
+}
+pulse main() {
+    capsule work {
+        atom bag = spawn Bag { items: spawn Vec<str> {} }
+        bag.items.push("x")
+        bag.stash()
+    }
+    beam saved.len()
+}

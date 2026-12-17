@@ -1,0 +1,56 @@
+// Region polymorphism (inferred, no annotation): the same
+// helper pulses run outside a capsule, inside two different
+// capsules, and inside an auto-capsule loop. `build` returns a
+// fresh aggregate in the caller's region; `pick` forwards its
+// parameter's region; a method summary carries rself.
+pulse fill(v: mut_ref Vec<str>, n: int) {
+    shadow i = 0
+    while i < n {
+        v.push("user-name-value")
+        i = i + 1
+    }
+}
+pulse score(v: ref Vec<str>) -> int {
+    return v.len() + v[0].len()
+}
+pulse build(n: int) -> Vec<str> {
+    atom v = spawn Vec<str> {}
+    fill(v, n)
+    return v
+}
+pulse pick(v: Vec<str>) -> Vec<str> {
+    return v
+}
+forge Bag { items: Vec<str> }
+impl Bag {
+    pulse add(self, s: str) { self.items.push(s) }
+    pulse total(self) -> int { return self.items.len() }
+}
+pulse main() {
+    atom outside = build(2)
+    beam score(outside)
+    capsule first {
+        atom a = build(3)
+        beam score(a)
+        atom b = pick(a)
+        beam b.len()
+    }
+    capsule second {
+        atom bag = spawn Bag { items: spawn Vec<str> {} }
+        bag.add("x")
+        bag.add("y")
+        beam bag.total()
+    }
+    shadow total = 0
+    shadow r = 0
+    while r < 10 {
+        atom users = spawn Vec<str> {}
+        fill(users, 4)
+        total = total + score(users)
+        r = r + 1
+    }
+    beam total
+}
+// (Regression shape is exercised via stdlib json_at_path in
+// the stdlib expansion golden: a loop assigning a probe
+// payload into an outside aggregate must not auto-capsule.)

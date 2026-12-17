@@ -150,12 +150,17 @@ pulse main() {
   deterministically — identical semantics on every backend.
   An aggregate escaping the capsule is XP3009 (assignment,
   return or yield to outer storage, storing into an outer
-  container, a storing callee per its summary, an `extern`
-  argument, `task_spawn`, `quantum`/`absorb` inside); scalars,
-  output and compound `str` append cross freely. Capsules
-  nest. `xphage --allocation-report` prints the inferred
-  escape class (no-escape/capsule/caller-escape/global-escape/
-  thread-escape/ffi-escape) and strategy of every aggregate
+  container, a storing callee per its summary, a callee with
+  no inferred region summary such as a closure value, an
+  `extern` argument, `task_spawn`, `quantum`/`absorb`
+  inside); scalars, output, compound `str` append and
+  outer-region values cross freely. Capsules nest. Pulses
+  are region-polymorphic by inference (per-parameter regions,
+  inferred result region and storing effects, no annotation);
+  `xphage --allocation-report` prints the inferred region
+  signatures plus the escape class (no-escape/capsule/
+  caller-escape/global-escape/thread-escape/ffi-escape),
+  strategy and capsule region/depth of every aggregate
   binding.
 - Generational handles (Lysogen Phase 3, `~link "world"`):
   `World<T>` is a dense slot table and `Handle<T>` a copyable

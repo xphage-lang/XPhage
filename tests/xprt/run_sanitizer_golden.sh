@@ -83,6 +83,11 @@ check capsule_basic "$ROOT/tests/golden/memory/capsule_basic.xp" "nahid+aeon
 nahid+aeon
 frame
 10"
+check region_poly "$ROOT/tests/golden/memory/region_poly.xp" "17
+18
+3
+2
+190"
 check capsule_nested_loop "$ROOT/tests/golden/memory/capsule_nested_loop.xp" "13
 16
 outer-inner

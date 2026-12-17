@@ -19,6 +19,19 @@
 | string_build | 11 ms | 11 ms | 15 ms | 14 ms | 2 ms | 10 ms | 4 ms | 2000000 |
 | big_program | 77 ms | 89 ms | 283 ms | 169 ms | — | 70 ms | — | records=300000 grand=150092422 report_len=656 checksum=-5320308492902866180 |
 
+## Region polymorphism helper loop (2026-12-17, unreleased)
+
+`benchmarks/capsule_loop_helper.xp`: same 2000x200 Vec<str>
+churn as capsule_loop, with fill/score in helper pulses.
+Median of 7 runs, checksum 430000 on every variant. Before
+region summaries the loop got no auto-capsule (the
+`--no-auto-capsule` column); after, it does.
+
+- helper loop auto-capsule [transpiler]: 33 ms; --no-auto-capsule: 31 ms
+- helper loop auto-capsule [xil]: 18 ms; --no-auto-capsule: 19 ms
+- helper loop auto-capsule [lysogen]: 18 ms; --no-auto-capsule: 31 ms
+- helper loop auto-capsule [llvm]: 7 ms; --no-auto-capsule: 19 ms
+
 ## HTTP keep-alive throughput (XPhage only)
 
 - xphage-transpiler: 297 ms for 2000 requests (6727 req/s), checksum 22000

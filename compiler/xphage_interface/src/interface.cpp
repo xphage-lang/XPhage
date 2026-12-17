@@ -1085,25 +1085,29 @@ static void pgo_count_spawn_decls(ASTNodePtr n,
     for (auto& c : n->children) pgo_count_spawn_decls(c, inner, ctx);
 }
 
-// ── Automatic capsule placement (bounded, Lysogen deepening) ──
-// Region inference in the Tofte–Talpin tradition, bounded to
-// the shape the escape analysis can prove today: a loop body
+// ── Automatic capsule placement (region polymorphism) ────────
+// Region inference in the Tofte–Talpin tradition: a loop body
 // whose aggregate bindings are spawned inside the loop and
 // never escape it is wrapped in an implicit capsule, so the
 // per-iteration allocations bump-allocate and bulk-release
 // instead of heap-allocating and freeing deterministically —
-// the capsule_loop shape without writing `capsule`. The proof
-// is deliberately syntactic and conservative (no summary or
-// points-to guessing): any shape that could let an arena value
-// outlive the iteration — storing into an outside container,
-// field or binding, returning it, passing it to a free pulse
-// call (the callee could store it, or allocate-and-escape its
-// own value into the arena), a closure/task/extern, mutating
-// an outside container (its growth would arena-allocate), or
+// the capsule_loop shape without writing `capsule`. Calls to
+// pulses/methods whose inferred region summary is known,
+// stores no parameter or self, touches no global storage, and
+// crosses no unknown (closure/extern) boundary are
+// region-polymorphic: they allocate into the iteration arena
+// and cannot let an arena value outlive it, so helper-call
+// loops qualify too. Any other shape that could let an arena
+// value outlive the iteration — storing into an outside
+// container, field or binding, returning it, an unknown or
+// storing callee, a closure/task/extern, mutating an outside
+// container (its growth would arena-allocate), or
 // compound-appending an outside string — disqualifies the loop
 // and it keeps today's heap behaviour. No new syntax, no
 // lifetime annotations; --no-auto-capsule opts out, and
-// --allocation-report lists the placements.
+// --allocation-report lists placements and region signatures.
+using RegionSummaries = std::unordered_map<
+    std::string, xphage::sema::AnalysisResult::RegionSummary>;
 struct AutoCapsuleCtx {
     bool apply = true;
     std::vector<std::string> placements;
@@ -1112,7 +1116,41 @@ struct AutoCapsuleCtx {
     // (spawn-initialised), so a copy of an outside aggregate
     // into an outside binding is recognised as an escape.
     std::set<std::string> pulse_agg_names;
+    // Declared types of pulse parameters, for method lookup.
+    std::map<std::string, std::string> pulse_types;
+    const RegionSummaries* regions = nullptr;
+    // Bare method/pulse name -> summary key, "" when ambiguous.
+    std::map<std::string, std::string> unique_by_bare;
 };
+static void ac_init_regions(AutoCapsuleCtx& ctx,
+                            const RegionSummaries& regions) {
+    ctx.regions = &regions;
+    for (auto& kv : regions) {
+        size_t cc = kv.first.rfind("::");
+        if (cc == std::string::npos) continue;
+        std::string bare = kv.first.substr(cc + 2);
+        auto it = ctx.unique_by_bare.find(bare);
+        if (it == ctx.unique_by_bare.end())
+            ctx.unique_by_bare[bare] = kv.first;
+        else if (it->second != kv.first)
+            it->second = "";
+    }
+}
+static bool ac_is_scalar_type(std::string t) {
+    for (const char* q : {"ref ", "mut_ref ", "own "})
+        if (t.rfind(q, 0) == 0) t = t.substr(std::string(q).size());
+    static const std::set<std::string> kScalars = {
+        "bool", "char", "void", "int", "float", "i8", "i16", "i32",
+        "i64", "u8", "u16", "u32", "u64", "f32", "f64", "byte",
+        "double", "usize", "isize"};
+    return kScalars.count(t) > 0;
+}
+static bool ac_region_safe(
+    const xphage::sema::AnalysisResult::RegionSummary* rs) {
+    return rs && rs->known && !rs->calls_unknown &&
+           rs->stores_params.empty() && !rs->stores_self &&
+           rs->thread_share < 2;
+}
 
 static std::string ac_root_name(const ASTNodePtr& n) {
     if (!n) return "";
@@ -1128,6 +1166,49 @@ static bool ac_contains_spawn(const ASTNodePtr& n) {
     for (auto& c : n->children) if (ac_contains_spawn(c)) return true;
     return false;
 }
+// Region summary for a call's callee, or nullptr when the
+// callee is a closure value / unresolved / ambiguous method.
+static const xphage::sema::AnalysisResult::RegionSummary*
+ac_lookup_call(const AutoCapsuleCtx& ctx, const ASTNodePtr& callee,
+               const std::map<std::string, std::string>& types) {
+    if (!ctx.regions || !callee) return nullptr;
+    auto find = [&](const std::string& key)
+        -> const xphage::sema::AnalysisResult::RegionSummary* {
+        auto it = ctx.regions->find(key);
+        return it == ctx.regions->end() ? nullptr : &it->second;
+    };
+    if (callee->kind == NodeKind::Identifier) return find(callee->value);
+    if (callee->kind == NodeKind::PathExpr) {
+        if (auto* rs = find(callee->value)) return rs;
+        size_t cc = callee->value.rfind("::");
+        std::string bare = cc == std::string::npos
+            ? callee->value : callee->value.substr(cc + 2);
+        auto it = ctx.unique_by_bare.find(bare);
+        return it != ctx.unique_by_bare.end() && !it->second.empty()
+            ? find(it->second) : nullptr;
+    }
+    if (callee->kind == NodeKind::MemberExpr && !callee->children.empty()) {
+        std::string root = ac_root_name(callee->children[0]);
+        auto tit = types.find(root);
+        if (tit != types.end()) {
+            std::string t = tit->second;
+            for (const char* q : {"ref ", "mut_ref ", "own "})
+                if (t.rfind(q, 0) == 0) t = t.substr(std::string(q).size());
+            size_t lt = t.find('<');
+            if (lt != std::string::npos) t = t.substr(0, lt);
+            if (auto* rs = find(t + "::" + callee->value)) return rs;
+            size_t cc = t.rfind("::");
+            if (cc != std::string::npos)
+                if (auto* rs = find(t.substr(cc + 2) + "::" +
+                                    callee->value))
+                    return rs;
+        }
+        auto it = ctx.unique_by_bare.find(callee->value);
+        return it != ctx.unique_by_bare.end() && !it->second.empty()
+            ? find(it->second) : nullptr;
+    }
+    return nullptr;
+}
 // Does `n` let a loop-local aggregate value flow out? Scalar
 // observations through read-only builtin methods (len/size/...)
 // do not; a bare element/field read might be an aggregate copy
@@ -1135,6 +1216,8 @@ static bool ac_contains_spawn(const ASTNodePtr& n) {
 static bool ac_escapes(const ASTNodePtr& n,
                        const std::set<std::string>& agg_inside,
                        const std::set<std::string>& agg_all,
+                       const AutoCapsuleCtx& ctx,
+                       const std::map<std::string, std::string>& types,
                        bool scalar_ctx = false) {
     if (!n) return false;
     static const std::set<std::string> kScalarMethods = {
@@ -1144,19 +1227,19 @@ static bool ac_escapes(const ASTNodePtr& n,
     // `total += v.get(j) % 13` cannot store the element.
     if (n->kind == NodeKind::BinaryOp) {
         for (auto& c : n->children)
-            if (ac_escapes(c, agg_inside, agg_all, true)) return true;
+            if (ac_escapes(c, agg_inside, agg_all, ctx, types, true)) return true;
         return false;
     }
     if (scalar_ctx && n->kind == NodeKind::IndexExpr)
         return n->children.size() >= 2 &&
-               ac_escapes(n->children[1], agg_inside, agg_all);
+               ac_escapes(n->children[1], agg_inside, agg_all, ctx, types);
     if (n->kind == NodeKind::CallExpr && !n->children.empty() &&
         n->children[0] && n->children[0]->kind == NodeKind::MemberExpr &&
         (kScalarMethods.count(n->children[0]->value) ||
          (scalar_ctx && (n->children[0]->value == "get" ||
                          n->children[0]->value == "at")))) {
         for (size_t i = 1; i < n->children.size(); i++)
-            if (ac_escapes(n->children[i], agg_inside, agg_all))
+            if (ac_escapes(n->children[i], agg_inside, agg_all, ctx, types))
                 return true;
         return false;
     }
@@ -1170,9 +1253,18 @@ static bool ac_escapes(const ASTNodePtr& n,
         std::string root = ac_root_name(n);
         if (agg_inside.count(root) || agg_all.count(root)) return true;
     }
-    if (n->kind == NodeKind::CallExpr) return true;  // unknown result
+    if (n->kind == NodeKind::CallExpr) {
+        // Region-safe callee with a scalar result: arguments
+        // cannot escape through a non-storing summary, and the
+        // scalar itself is not an arena value.
+        auto* rs = n->children.empty() ? nullptr
+            : ac_lookup_call(ctx, n->children[0], types);
+        if (ac_region_safe(rs) && ac_is_scalar_type(rs->return_type))
+            return false;
+        return true;  // aggregate/unknown result may be arena-owned
+    }
     for (auto& c : n->children)
-        if (ac_escapes(c, agg_inside, agg_all)) return true;
+        if (ac_escapes(c, agg_inside, agg_all, ctx, types)) return true;
     return false;
 }
 
@@ -1188,6 +1280,7 @@ static bool ac_loop_qualifies(const ASTNodePtr& loop,
         body->children[0]->kind == NodeKind::CapsuleBlock)
         return false;
     std::set<std::string> declared, agg_inside;
+    std::map<std::string, std::string> types = ctx.pulse_types;
     bool profitable = false;
     if (loop->kind == NodeKind::ForStmt && !loop->value.empty())
         declared.insert(loop->value);
@@ -1201,12 +1294,51 @@ static bool ac_loop_qualifies(const ASTNodePtr& loop,
             if ((n->kind == NodeKind::AtomDecl ||
                  n->kind == NodeKind::ShadowDecl) && !n->value.empty()) {
                 declared.insert(n->value);
+                if (!n->extra.empty()) types[n->value] = n->extra;
                 bool spawn = !n->children.empty() &&
                              ac_contains_spawn(n->children[0]);
+                if (spawn && types[n->value].empty()) {
+                    std::function<void(const ASTNodePtr&)> find_ty =
+                        [&](const ASTNodePtr& m) {
+                            if (!m || !types[n->value].empty()) return;
+                            if (m->kind == NodeKind::SpawnExpr)
+                                types[n->value] = m->value;
+                            for (auto& c : m->children) find_ty(c);
+                        };
+                    find_ty(n->children[0]);
+                }
+                // A binding built by a region-safe allocating
+                // pulse (`atom row = build()`) is arena-owned
+                // exactly like a spawn inside the loop.
+                bool call_agg = false;
+                if (!n->children.empty() && n->children[0] &&
+                    n->children[0]->kind == NodeKind::CallExpr &&
+                    !n->children[0]->children.empty()) {
+                    auto* rs = ac_lookup_call(
+                        ctx, n->children[0]->children[0], types);
+                    if (ac_region_safe(rs) &&
+                        !ac_is_scalar_type(rs->return_type)) {
+                        call_agg = true;
+                        if (types[n->value].empty())
+                            types[n->value] = rs->return_type;
+                    }
+                }
                 bool agg_type = n->extra.rfind("Vec<", 0) == 0 ||
                                 n->extra.rfind("Map<", 0) == 0 ||
                                 n->extra.rfind("Set<", 0) == 0;
-                if (spawn || agg_type) {
+                // Any aggregate-typed binding, or one copied
+                // from an aggregate, is arena-owned for escape
+                // purposes even when it is not itself the
+                // profitability evidence.
+                bool agg_decl = spawn || agg_type || call_agg ||
+                    (!n->extra.empty() &&
+                     !ac_is_scalar_type(n->extra)) ||
+                    (!n->children.empty() && n->children[0] &&
+                     (agg_inside.count(ac_root_name(n->children[0])) ||
+                      ctx.pulse_agg_names.count(
+                          ac_root_name(n->children[0]))));
+                if (agg_decl) agg_inside.insert(n->value);
+                if (spawn || agg_type || call_agg) {
                     agg_inside.insert(n->value);
                     bindings.push_back(n->value);
                     // Profitability bound: an arena wins on
@@ -1220,7 +1352,7 @@ static bool ac_loop_qualifies(const ASTNodePtr& loop,
                     // str/aggregate-element container, a
                     // Map/Set/forge, several aggregate
                     // bindings, or a spawn inside a nested loop.
-                    std::string ty = n->extra;
+                    std::string ty = types[n->value];
                     if (ty.empty() && spawn) {
                         std::function<void(const ASTNodePtr&)> find_ty =
                             [&](const ASTNodePtr& m) {
@@ -1239,8 +1371,46 @@ static bool ac_loop_qualifies(const ASTNodePtr& loop,
                         profitable = true;
                 }
             }
-            if (n->kind == NodeKind::ForStmt && !n->value.empty())
+            if (n->kind == NodeKind::ForStmt && !n->value.empty()) {
                 declared.insert(n->value);
+                if (!n->children.empty() && n->children[0] &&
+                    (agg_inside.count(ac_root_name(n->children[0])) ||
+                     ctx.pulse_agg_names.count(
+                         ac_root_name(n->children[0]))))
+                    agg_inside.insert(n->value);
+            }
+            if (n->kind == NodeKind::ProbeStmt &&
+                !n->children.empty() && n->children[0]) {
+                // Payload bindings of a loop-local aggregate
+                // subject are arena values: `cur = x` where x
+                // came out of a loop-local Option must count
+                // as an escape, not slip past by name.
+                std::string root = ac_root_name(n->children[0]);
+                bool subject_agg = agg_inside.count(root) ||
+                    ctx.pulse_agg_names.count(root) ||
+                    n->children[0]->kind == NodeKind::CallExpr;
+                if (subject_agg)
+                    for (size_t i = 1; i < n->children.size(); i++) {
+                        auto& arm = n->children[i];
+                        if (!arm) continue;
+                        auto bit = arm->attrs.find("bindings");
+                        if (bit == arm->attrs.end()) continue;
+                        size_t start = 0;
+                        while (start <= bit->second.size()) {
+                            size_t comma = bit->second.find(',', start);
+                            std::string name = bit->second.substr(
+                                start, comma == std::string::npos
+                                           ? std::string::npos
+                                           : comma - start);
+                            if (!name.empty()) {
+                                declared.insert(name);
+                                agg_inside.insert(name);
+                            }
+                            if (comma == std::string::npos) break;
+                            start = comma + 1;
+                        }
+                    }
+            }
             int inner = nested_loops +
                 ((n->kind == NodeKind::WhileStmt ||
                   n->kind == NodeKind::ForStmt) ? 1 : 0);
@@ -1286,7 +1456,7 @@ static bool ac_loop_qualifies(const ASTNodePtr& loop,
                 case NodeKind::ReturnStmt:
                     if (!n->children.empty() && n->children[0] &&
                         ac_escapes(n->children[0], agg_inside,
-                                   ctx.pulse_agg_names))
+                                   ctx.pulse_agg_names, ctx, types))
                         ok = false;
                     break;
                 case NodeKind::AssignExpr: {
@@ -1299,8 +1469,20 @@ static bool ac_loop_qualifies(const ASTNodePtr& loop,
                     if (target->kind == NodeKind::Identifier) {
                         if (!target_inside &&
                             ac_escapes(rhs, agg_inside,
-                                       ctx.pulse_agg_names))
+                                       ctx.pulse_agg_names, ctx, types))
                             ok = false;
+                        // Assigning any aggregate value into an
+                        // outside aggregate binding stores an
+                        // arena copy/buffer beyond the iteration
+                        // (the json_at_path shape: `cur = x`
+                        // inside the loop, returned after it).
+                        if (!target_inside && !compound) {
+                            auto tit = types.find(root);
+                            if (tit != types.end() &&
+                                !tit->second.empty() &&
+                                !ac_is_scalar_type(tit->second))
+                                ok = false;
+                        }
                         // `outside_str += ...` grows an outside
                         // buffer inside the arena.
                         if (!target_inside && compound &&
@@ -1320,20 +1502,63 @@ static bool ac_loop_qualifies(const ASTNodePtr& loop,
                         ok = false; return;
                     }
                     auto& callee = n->children[0];
-                    if (callee->kind != NodeKind::MemberExpr) {
-                        // Free pulse/closure/extern call: the
-                        // callee could store an argument or
-                        // allocate-and-escape its own value.
-                        ok = false; return;
+                    // Builtin collection/str method on a
+                    // loop-local (or read-only outside) receiver.
+                    if (callee->kind == NodeKind::MemberExpr &&
+                        kBuiltinMethods.count(callee->value) &&
+                        !ac_lookup_call(ctx, callee, types)) {
+                        std::string root = callee->children.empty()
+                            ? "" : ac_root_name(callee->children[0]);
+                        if (!declared.count(root) &&
+                            !kReadOnlyMethods.count(callee->value))
+                            ok = false;  // mutating outside container
+                        break;
                     }
-                    if (!kBuiltinMethods.count(callee->value)) {
-                        ok = false; return;  // user method: unknown
+                    // Region-polymorphic call: a pulse/method
+                    // whose inferred summary stores nothing,
+                    // touches no globals, and crosses no unknown
+                    // boundary allocates into the iteration
+                    // arena safely. Mutating an outside
+                    // aggregate through it would arena-allocate
+                    // that aggregate's growth, so a mutated
+                    // mut_ref/own argument (and a mutated
+                    // receiver) must be loop-local.
+                    auto* rs = ac_lookup_call(ctx, callee, types);
+                    if (!ac_region_safe(rs)) { ok = false; return; }
+                    if (callee->kind == NodeKind::MemberExpr &&
+                        !callee->children.empty() && rs->mutates_self) {
+                        std::string root =
+                            ac_root_name(callee->children[0]);
+                        if (!declared.count(root)) ok = false;
                     }
-                    std::string root = callee->children.empty()
-                        ? "" : ac_root_name(callee->children[0]);
-                    if (!declared.count(root) &&
-                        !kReadOnlyMethods.count(callee->value))
-                        ok = false;  // mutating an outside container
+                    // Region-relative stores: the target
+                    // container must be loop-local, or an arena
+                    // argument would be stored outside.
+                    for (auto& kv : rs->stores_params_into)
+                        for (int tj : kv.second) {
+                            std::string root;
+                            if (tj == -1 &&
+                                callee->kind == NodeKind::MemberExpr &&
+                                !callee->children.empty())
+                                root = ac_root_name(callee->children[0]);
+                            else if (tj >= 0 &&
+                                     (size_t)tj + 1 < n->children.size())
+                                root = ac_root_name(n->children[tj + 1]);
+                            if (!declared.count(root)) ok = false;
+                        }
+                    for (size_t i = 1; i < n->children.size(); i++) {
+                        size_t pi = i - 1;
+                        if (pi >= rs->param_types.size()) continue;
+                        const std::string& pt = rs->param_types[pi];
+                        bool own = pt.rfind("own ", 0) == 0;
+                        bool mut = pt.rfind("mut_ref ", 0) == 0 &&
+                                   rs->mutates_params.count((int)pi);
+                        if ((own || mut) && !ac_is_scalar_type(pt)) {
+                            std::string root =
+                                ac_root_name(n->children[i]);
+                            if (!declared.count(root)) ok = false;
+                        }
+                    }
                     break;
                 }
                 default: break;
@@ -1350,15 +1575,33 @@ static void ac_walk(ASTNodePtr n, AutoCapsuleCtx& ctx) {
         n->kind == NodeKind::AsyncPulseDecl) {
         AutoCapsuleCtx inner = ctx;
         inner.pulse = n->value;
+        inner.placements.clear(); // appended back below, not inherited
         inner.pulse_agg_names.clear();
+        inner.pulse_types.clear();
+        for (auto& c : n->children)
+            if (c && c->kind == NodeKind::FieldDecl &&
+                !c->value.empty() && !c->extra.empty())
+                inner.pulse_types[c->value] = c->extra;
         std::function<void(const ASTNodePtr&)> collect =
             [&](const ASTNodePtr& m) {
                 if (!m) return;
                 if ((m->kind == NodeKind::AtomDecl ||
                      m->kind == NodeKind::ShadowDecl) &&
-                    !m->value.empty() && !m->children.empty() &&
-                    ac_contains_spawn(m->children[0]))
-                    inner.pulse_agg_names.insert(m->value);
+                    !m->value.empty()) {
+                    if (!m->extra.empty())
+                        inner.pulse_types[m->value] = m->extra;
+                    if (!m->children.empty() &&
+                        ac_contains_spawn(m->children[0])) {
+                        inner.pulse_agg_names.insert(m->value);
+                        if (inner.pulse_types[m->value].empty() &&
+                            m->children[0]->kind == NodeKind::SpawnExpr)
+                            inner.pulse_types[m->value] =
+                                m->children[0]->value;
+                    }
+                    if (!m->extra.empty() &&
+                        !ac_is_scalar_type(m->extra))
+                        inner.pulse_agg_names.insert(m->value);
+                }
                 for (auto& c : m->children) collect(c);
             };
         collect(n);
@@ -1399,20 +1642,24 @@ static void ac_walk(ASTNodePtr n, AutoCapsuleCtx& ctx) {
     for (auto& c : n->children) ac_walk(c, ctx);
 }
 
-static std::string auto_capsule_report(Program& prog) {
+static std::string auto_capsule_report(
+        Program& prog, const RegionSummaries& regions) {
     AutoCapsuleCtx ctx;
+    ac_init_regions(ctx, regions);
     ctx.apply = false;
     for (auto& n : prog) ac_walk(n, ctx);
     if (ctx.placements.empty()) return "";
     std::string out = "  automatic capsule placement "
-                      "(bounded region inference):\n";
+                      "(region inference):\n";
     for (auto& p : ctx.placements) out += p;
     return out;
 }
 static void apply_auto_capsule(Program& prog,
-                               const CompileConfig& cfg) {
+                               const CompileConfig& cfg,
+                               const RegionSummaries& regions) {
     if (!cfg.auto_capsule) return;
     AutoCapsuleCtx ctx;
+    ac_init_regions(ctx, regions);
     ctx.apply = true;
     for (auto& n : prog) ac_walk(n, ctx);
     if (cfg.verbose)
@@ -1842,11 +2089,13 @@ CompileResult compile(const CompileConfig& cfg) {
     // ── Semantic Analysis ────────────────────────────────────────
     // See compile_xp() for the full rationale — same standalone
     // pass, same diagnostic formatting.
+    RegionSummaries region_summaries;
     {
         xphage::sema::canonicalize_type_names(ast);   // i64/f64/byte -> int/float/u8
         xphage::sema::expand_traits(ast);   // nexus default methods + `Self`
         xphage::sema::SemanticAnalyzer analyzer(src);
         auto analysis = analyzer.analyze(ast);
+        region_summaries = analysis.region_summaries;
         for (auto& d : analysis.diagnostics) {
             std::string source_line;
             if (!d.span.file.empty()) {
@@ -1867,13 +2116,13 @@ CompileResult compile(const CompileConfig& cfg) {
         }
         if (!analysis.ok) return res;
         if (cfg.allocation_report) {
-            std::cout << analysis.allocation_report << auto_capsule_report(ast);
+            std::cout << analysis.allocation_report << auto_capsule_report(ast, region_summaries);
             res.success = true;
             return res;
         }
     }
 
-    apply_auto_capsule(ast, cfg);
+    apply_auto_capsule(ast, cfg, region_summaries);
 
     // ── Monomorphization ─────────────────────────────────────────
     // Runs after semantic analysis (which validated every generic
@@ -2593,11 +2842,13 @@ CompileResult compile_xp(const CompileConfig& cfg) {
     // and a "did you mean" suggestion where possible — instead of
     // letting them through to the generated C++ and surfacing as a
     // g++ error pointing at internal, synthesized code.
+    RegionSummaries region_summaries;
     {
         xphage::sema::canonicalize_type_names(ast);   // i64/f64/byte -> int/float/u8
         xphage::sema::expand_traits(ast);   // nexus default methods + `Self`
         xphage::sema::SemanticAnalyzer analyzer(src);
         auto analysis = analyzer.analyze(ast);
+        region_summaries = analysis.region_summaries;
         for (auto& d : analysis.diagnostics) {
             std::string source_line;
             // Best-effort: read the actual offending line from the
@@ -2624,13 +2875,13 @@ CompileResult compile_xp(const CompileConfig& cfg) {
         }
         if (!analysis.ok) return res;
         if (cfg.allocation_report) {
-            std::cout << analysis.allocation_report << auto_capsule_report(ast);
+            std::cout << analysis.allocation_report << auto_capsule_report(ast, region_summaries);
             res.success = true;
             return res;
         }
     }
 
-    apply_auto_capsule(ast, cfg);
+    apply_auto_capsule(ast, cfg, region_summaries);
 
     // ── Monomorphization ─────────────────────────────────────────
     // See compile()'s identical block for the full rationale.
@@ -2930,6 +3181,7 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
     // structural duplicate check above but before any code
     // generation, so a Mixed-mode build gets the same quality of
     // diagnostics as a single-file one.
+    RegionSummaries region_summaries;
     {
         xphage::sema::SemanticAnalyzer analyzer; // no single source_text — this
                                                    // is a merge of possibly several
@@ -2939,6 +3191,7 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
         xphage::sema::canonicalize_type_names(merged);
         xphage::sema::expand_traits(merged);
         auto analysis = analyzer.analyze(merged);
+        region_summaries = analysis.region_summaries;
         for (auto& d : analysis.diagnostics) {
             std::string source_line;
             if (!d.span.file.empty()) {
@@ -2959,13 +3212,13 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
         }
         if (!analysis.ok) return res;
         if (base_cfg.allocation_report) {
-            std::cout << analysis.allocation_report << auto_capsule_report(merged);
+            std::cout << analysis.allocation_report << auto_capsule_report(merged, region_summaries);
             res.success = true;
             return res;
         }
     }
 
-    apply_auto_capsule(merged, base_cfg);
+    apply_auto_capsule(merged, base_cfg, region_summaries);
 
     // ── Monomorphization ─────────────────────────────────────────
     // See compile()'s identical block for the full rationale.

@@ -1206,6 +1206,16 @@ check_eq "auto-capsule loop churn output matches heap; escape shape not placed" 
 3
 kept"
 check_eq "--allocation-report shows exactly one auto-capsule placement" "$("$XPHAGE" --allocation-report "$DIR/memory/auto_capsule_loop.xp" 2>/dev/null | grep -c "auto-capsule:")" "1"
+check_eq "region polymorphism: helper/method in two capsules + auto-capsule loop" "$(run "$DIR/memory/region_poly.xp")" "17
+18
+3
+2
+190"
+check_eq "XP3009 capsule aggregate to closure with no region summary" "$(err_code "$DIR/memory/err_capsule_unknown_call.xp")" "XP3009"
+check_eq "XP3009 method storing self on capsule receiver" "$(err_code "$DIR/memory/err_capsule_storing_method.xp")" "XP3009"
+check_eq "--allocation-report shows inferred region signatures" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "forall r")" "5"
+check_eq "--allocation-report names capsule region and depth" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "region=capsule:first@1")" "2"
+check_eq "--allocation-report shows helper-loop auto-capsule placement" "$("$XPHAGE" --allocation-report "$DIR/memory/region_poly.xp" 2>/dev/null | grep -c "auto-capsule:")" "1"
 
 section "Lysogen Phase 3: generational handles (world slot table)"
 check_eq "world add/get/update/remove, slot reuse bumps generation, stale stays stale" "$(run "$DIR/memory/world_handle_basic.xp")" "2
