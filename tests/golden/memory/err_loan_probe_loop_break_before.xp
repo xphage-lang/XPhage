@@ -1,0 +1,22 @@
+// A break in a probe arm before the reassignment can leave
+// the guaranteed loop with the old origin, so the nested
+// probe contributes nothing and mutating the old origin
+// after the loop is XP3020.
+pulse f(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow e = spawn Vec<int> {}
+    e.push(7)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..2 {
+        probe c {
+            diverge true -> { break }
+            diverge _ -> { r = e }
+        }
+    }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse main() { beam f(true) }

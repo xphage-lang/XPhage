@@ -449,7 +449,16 @@ loop inside a branch or probe arm contributes the same
 definite reassignment to that branch, so
 `if c { for i in 0..2 { r = b } } else { r = e }` kills
 the pre-branch origin at the join, while a `break` before
-the reassignment inside the loop blocks the contribution. The same kill
+the reassignment inside the loop blocks the contribution.
+Nested joins contribute the same way: a probe with a
+wildcard arm inside a guaranteed loop
+(`for i in 0..2 { probe c { diverge true -> { r = b }
+diverge _ -> { r = e } } }`) and an `unsafe` block inside
+a branch or a guaranteed loop definitely reassign on
+every path through them, so they kill the pre-join origin
+at the enclosing join, while a `break` in a probe arm
+before the reassignment, or a probe without a wildcard,
+keeps the full union. The same kill
 applies at a probe join when a wildcard arm guarantees
 some arm runs and every arm reassigns the loan: mutating
 the pre-probe origin after the join is legal, mutating

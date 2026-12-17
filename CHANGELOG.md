@@ -25,6 +25,19 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Loan solver nested-join contribution: a probe with
+  a wildcard arm inside a guaranteed loop, and an
+  `unsafe` block inside a branch or a guaranteed loop,
+  now contribute their definite reassignment to the
+  enclosing join, so
+  `for i in 0..2 { probe c { diverge true -> { r = b }
+  diverge _ -> { r = e } } }` kills the pre-loop origin
+  at the join and mutating it afterwards is legal,
+  while mutating an arm's new origin stays XP3020. A
+  break in a probe arm before the reassignment, a
+  probe without a wildcard, or a pattern binding
+  shadowing the loan keeps the full branch-join union.
+
 - Region inference for deep closure field chains:
   field-path summaries are no longer depth-bounded, so
   a closure field four segments deep

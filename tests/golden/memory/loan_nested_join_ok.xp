@@ -1,0 +1,69 @@
+// Nested-join contribution: a probe with a wildcard arm
+// inside a guaranteed loop, and an unsafe block inside a
+// branch or a guaranteed loop, contribute their definite
+// reassignment to the enclosing join like a plain
+// reassignment, so mutating the old origin after the join
+// is legal and the loan is judged against the nested
+// join's new origins only.
+pulse probe_in_loop(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow e = spawn Vec<int> {}
+    e.push(7)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..2 {
+        probe c {
+            diverge true -> { r = b }
+            diverge _ -> { r = e }
+        }
+    }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse probe_break_after(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    while true {
+        probe c {
+            diverge true -> { r = b
+                break }
+            diverge _ -> { r = b
+                break }
+        }
+    }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse unsafe_branch(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow e = spawn Vec<int> {}
+    e.push(7)
+    shadow r: mut_ref Vec<int> = a
+    if c { unsafe { r = b } } else { r = e }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse unsafe_loop() -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..2 { unsafe { r = b } }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse main() {
+    beam probe_in_loop(true)
+    beam probe_break_after(false)
+    beam unsafe_branch(true)
+    beam unsafe_loop()
+}

@@ -1,0 +1,21 @@
+// The nested probe join kills the pre-loop origin, but the
+// loan is judged against the arms' new origins: mutating
+// an arm's new origin after the loop is XP3020.
+pulse f(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow e = spawn Vec<int> {}
+    e.push(7)
+    shadow r: mut_ref Vec<int> = a
+    for i in 0..2 {
+        probe c {
+            diverge true -> { r = b }
+            diverge _ -> { r = e }
+        }
+    }
+    b.push(3)
+    return r.len() + b.len()
+}
+pulse main() { beam f(true) }

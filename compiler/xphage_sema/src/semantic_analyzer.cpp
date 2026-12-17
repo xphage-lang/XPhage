@@ -9059,6 +9059,10 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                : std::map<std::string,
                                           DefReassign>{};
                 }
+                if (blk->kind == NodeKind::UnsafeBlock)
+                    return blk->children.empty()
+                               ? out
+                               : definite(blk->children[0]);
                 if (blk->kind != NodeKind::Block)
                     return out;
                 std::set<std::string> declared;
@@ -9116,6 +9120,13 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                 out[kv.first] = kv.second;
                     }
                     if (stmt->kind ==
+                            NodeKind::UnsafeBlock) {
+                        auto sub = definite(stmt);
+                        for (auto& kv : sub)
+                            if (!declared.count(kv.first))
+                                out[kv.first] = kv.second;
+                    }
+                    if (stmt->kind ==
                             NodeKind::WhileStmt ||
                         stmt->kind ==
                             NodeKind::ForStmt) {
@@ -9154,6 +9165,11 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     m->kind == NodeKind::AsyncPulseDecl ||
                     m->kind == NodeKind::ReturnStmt)
                     return {};
+                if (m->kind == NodeKind::UnsafeBlock)
+                    return m->children.empty()
+                               ? ExitOrder{}
+                               : exit_order(m->children[0],
+                                            name);
                 if (m->kind == NodeKind::Block ||
                     m->kind == NodeKind::ElseStmt) {
                     ExitOrder out;
@@ -9210,6 +9226,89 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     out.def = has_else && all_def;
                     return out;
                 }
+                if (m->kind == NodeKind::ProbeStmt) {
+                    // Nested probe join inside a guaranteed
+                    // loop: with a wildcard arm some arm
+                    // always runs, so the loan is definite
+                    // when every arm reassigns it before
+                    // any break/continue targeting the
+                    // loop; a returning arm never reaches
+                    // the join, a pattern binding shadowing
+                    // the loan contributes nothing, and
+                    // without a wildcard no arm may run.
+                    bool has_wildcard = false;
+                    bool all_def = m->children.size() >= 2;
+                    ExitOrder out;
+                    for (size_t i = 1;
+                         i < m->children.size(); i++) {
+                        auto& arm = m->children[i];
+                        if (!arm) continue;
+                        if (arm->value == "_")
+                            has_wildcard = true;
+                        bool shadowed = false;
+                        auto bit =
+                            arm->attrs.find("bindings");
+                        if (bit != arm->attrs.end()) {
+                            size_t start = 0;
+                            const std::string& joined =
+                                bit->second;
+                            while (start <= joined.size()) {
+                                size_t comma = joined.find(
+                                    ',', start);
+                                std::string nm =
+                                    joined.substr(
+                                        start,
+                                        comma ==
+                                                std::string::
+                                                    npos
+                                            ? std::string::npos
+                                            : comma - start);
+                                if (nm == name)
+                                    shadowed = true;
+                                if (comma ==
+                                    std::string::npos)
+                                    break;
+                                start = comma + 1;
+                            }
+                        }
+                        ExitOrder sub;
+                        bool arm_returns = false;
+                        for (auto& c : arm->children) {
+                            if (!c || c->kind !=
+                                          NodeKind::Block)
+                                continue;
+                            if (contains_exit(c)) {
+                                arm_returns = false;
+                                break;
+                            }
+                            if (definitely_returns(c)) {
+                                arm_returns = true;
+                                break;
+                            }
+                        }
+                        if (arm_returns)
+                            sub = {false, true};
+                        else if (!shadowed)
+                            for (auto& c : arm->children) {
+                                if (!c || c->kind !=
+                                              NodeKind::Block)
+                                    continue;
+                                ExitOrder part =
+                                    exit_order(c, name);
+                                sub.exit_before =
+                                    sub.exit_before ||
+                                    part.exit_before;
+                                sub.def =
+                                    sub.def || part.def;
+                            }
+                        out.exit_before =
+                            out.exit_before ||
+                            sub.exit_before;
+                        all_def = all_def && sub.def;
+                    }
+                    out.def = has_wildcard && all_def;
+                    return out;
+                }
                 if (m->kind == NodeKind::ExprStmt &&
                     !m->children.empty() &&
                     m->children[0]->kind ==
@@ -9225,8 +9324,8 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     return {};
                 }
                 // Any other statement: an exit nested in it
-                // (probe arm, capsule block) may run before
-                // any reassignment it contains.
+                // (capsule block) may run before any
+                // reassignment it contains.
                 ExitOrder out;
                 for (auto& c : m->children) {
                     ExitOrder sub = exit_order(c, name);
