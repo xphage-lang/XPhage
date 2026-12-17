@@ -1148,7 +1148,9 @@ static bool ac_is_scalar_type(std::string t) {
 static bool ac_region_safe(
     const xphage::sema::AnalysisResult::RegionSummary* rs) {
     return rs && rs->known && !rs->calls_unknown &&
-           rs->stores_params.empty() && !rs->stores_self &&
+           rs->stores_params.empty() &&
+           rs->stores_params_via_closure.empty() &&
+           !rs->stores_self &&
            rs->thread_share < 2;
 }
 

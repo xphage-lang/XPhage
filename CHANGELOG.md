@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for closures forwarded through a
+  parameter: a pulse that passes an aggregate parameter
+  to its closure parameter records a conditional store
+  (`stores r1 via closure r0` in `--allocation-report`)
+  instead of an unconditional unknown store. At the call
+  site the supplied closure decides — a non-storing
+  literal, let-bound lambda or closure field may read a
+  capsule aggregate in its own region, forwarding through
+  another pulse's closure parameter stays conditional,
+  and a storing or unresolvable closure is XP3009.
+
 - Mechanized fragment: Echo nursery core in the Lean
   formal core. `echoScope` spawns two `unit -> int`
   child closures with snapshot capture only (no borrowed

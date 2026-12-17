@@ -1392,6 +1392,8 @@ bool lys_summary_equal(const Summary& a, const Summary& b) {
            a.calls_unknown == b.calls_unknown &&
            a.stores_self == b.stores_self &&
            a.stores_params_into == b.stores_params_into &&
+           a.stores_params_via_closure ==
+               b.stores_params_via_closure &&
            a.return_region_caller == b.return_region_caller &&
            a.return_region_params == b.return_region_params &&
            a.return_region_self == b.return_region_self &&
@@ -2425,6 +2427,20 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                     if (lambda_node)
                         lambda_region =
                             lambda_region_summary(lambda_node);
+                    // Calling a closure parameter: no visible
+                    // body, but the store effect is conditional
+                    // on the closure the caller supplies
+                    // (stores_params_via_closure), not an
+                    // unconditional unknown store.
+                    int closure_param_idx = -1;
+                    if (!lambda_node &&
+                        callee->kind == NodeKind::Identifier)
+                        if (const LysBinding* b =
+                                lookup_binding(env, callee->value))
+                            if (b->kind == LysBinding::Param &&
+                                b->type.find("pulse(") !=
+                                    std::string::npos)
+                                closure_param_idx = b->param_idx;
                     bool known_callee = info.is_enum_ctor || builtin_method ||
                         panic_call || lambda_node ||
                         (info.summary && info.summary->known);
@@ -2480,6 +2496,26 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                                 note_escape(classify(arg, env), 1);
                             continue;
                         }
+                        if (closure_param_idx >= 0) {
+                            LysSources src = classify(arg, env);
+                            if (src.self) sum.stores_self = true;
+                            if (src.global)
+                                sum.thread_share =
+                                    std::max(sum.thread_share, 1);
+                            for (int idx : src.params) {
+                                sum.escapes_params.insert(idx);
+                                sum.stores_params_via_closure[idx]
+                                    .insert({closure_param_idx,
+                                             (int)pi});
+                            }
+                            for (int idx : src.value_params) {
+                                sum.escapes_params.insert(idx);
+                                sum.stores_params_via_closure[idx]
+                                    .insert({closure_param_idx,
+                                             (int)pi});
+                            }
+                            continue;
+                        }
                         if (pi >= info.param_types.size()) continue;
                         std::string pq = qualifier_of(info.param_types[pi]);
                         const LysBinding* rb = root_binding(arg, env);
@@ -2496,7 +2532,8 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                             if (pq == "mut_ref") note_mutation_of(arg, env);
                         } else if (info.summary && info.summary->known &&
                                    (info.summary->stores_params.count((int)pi) ||
-                                    info.summary->stores_params_into.count((int)pi))) {
+                                    info.summary->stores_params_into.count((int)pi) ||
+                                    info.summary->stores_params_via_closure.count((int)pi))) {
                             // Region effect propagates: storing
                             // into a storing callee stores here,
                             // into the target argument's region
@@ -2521,6 +2558,97 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                                     note_escape(classify(arg, env),
                                                 info.summary->thread_share,
                                                 &tgt);
+                                }
+                            // Conditional store via the
+                            // callee's closure parameter: the
+                            // closure supplied here decides.
+                            // A visible literal/bound lambda is
+                            // summarised; forwarding this
+                            // pulse's own closure parameter
+                            // stays conditional; anything else
+                            // is an unconditional store.
+                            auto vit = info.summary
+                                ->stores_params_via_closure
+                                .find((int)pi);
+                            if (vit != info.summary
+                                           ->stores_params_via_closure
+                                           .end())
+                                for (auto& pr : vit->second) {
+                                    int cpi = pr.first;
+                                    int pos = pr.second;
+                                    ASTNodePtr supplied;
+                                    const LysBinding* fwd = nullptr;
+                                    if (cpi >= 0 &&
+                                        (size_t)cpi + 1 <
+                                            n->children.size()) {
+                                        auto& cexpr =
+                                            n->children[cpi + 1];
+                                        if (cexpr &&
+                                            cexpr->kind ==
+                                                NodeKind::LambdaExpr)
+                                            supplied = cexpr;
+                                        else if (cexpr &&
+                                                 cexpr->kind ==
+                                                     NodeKind::Identifier)
+                                            if (const LysBinding* b =
+                                                    lookup_binding(
+                                                        env,
+                                                        cexpr->value)) {
+                                                supplied = b->lambda;
+                                                if (!supplied &&
+                                                    b->kind ==
+                                                        LysBinding::Param &&
+                                                    b->type.find(
+                                                        "pulse(") !=
+                                                        std::string::npos)
+                                                    fwd = b;
+                                            }
+                                    }
+                                    if (supplied) {
+                                        LambdaRegion lr =
+                                            lambda_region_summary(
+                                                supplied);
+                                        if (lr.stores_params.count(
+                                                pos))
+                                            note_escape(
+                                                classify(arg, env),
+                                                info.summary
+                                                    ->thread_share);
+                                    } else if (fwd) {
+                                        LysSources src =
+                                            classify(arg, env);
+                                        if (src.self)
+                                            sum.stores_self = true;
+                                        for (int idx : src.params) {
+                                            sum.escapes_params
+                                                .insert(idx);
+                                            sum.stores_params_via_closure
+                                                [idx].insert(
+                                                    {fwd->param_idx,
+                                                     pos});
+                                        }
+                                        for (int idx :
+                                             src.value_params) {
+                                            sum.escapes_params
+                                                .insert(idx);
+                                            sum.stores_params_via_closure
+                                                [idx].insert(
+                                                    {fwd->param_idx,
+                                                     pos});
+                                        }
+                                        if (src.params.empty() &&
+                                            src.value_params.empty() &&
+                                            !src.self)
+                                            note_escape(
+                                                classify(arg, env),
+                                                info.summary
+                                                    ->thread_share);
+                                    } else {
+                                        note_escape(
+                                            classify(arg, env),
+                                            info.summary
+                                                ->thread_share);
+                                    }
                                 }
                             if (pq == "mut_ref" &&
                                 info.summary->mutates_params.count((int)pi))
@@ -2870,6 +2998,8 @@ AnalysisResult SemanticAnalyzer::analyze(Program& prog) {
             rs.thread_share = sum.thread_share;
             rs.stores_params = sum.stores_params;
             rs.stores_params_into = sum.stores_params_into;
+            rs.stores_params_via_closure =
+                sum.stores_params_via_closure;
             rs.mutates_params = sum.mutates_params;
             rs.param_types = sum.param_types;
             rs.return_type = sum.return_type;
@@ -5989,6 +6119,12 @@ std::string SemanticAnalyzer::build_allocation_report() const {
                                 (tj == -1 ? std::string("rself")
                                           : "r" + std::to_string(tj)) +
                                 "]";
+                for (auto& kv : sum.stores_params_via_closure)
+                    for (auto& pr : kv.second)
+                        line += "  [stores r" +
+                                std::to_string(kv.first) +
+                                " via closure r" +
+                                std::to_string(pr.first) + "]";
                 if (sum.calls_unknown)
                     line += "  [calls unknown region boundary]";
             }
@@ -8809,6 +8945,32 @@ SemanticAnalyzer::lambda_region_summary(const ASTNodePtr& lambda) {
                         sum->stores_params_into.count(pi) ||
                         sum->escapes_params.count(pi))
                         mark_stored(value_idx(n->children[i]));
+                    else if (sum->stores_params_via_closure
+                                 .count(pi)) {
+                        // Conditional on the closure supplied
+                        // here: a visible literal decides,
+                        // anything else stays stored.
+                        bool safe = true;
+                        for (auto& pr :
+                             sum->stores_params_via_closure
+                                 .at(pi)) {
+                            ASTNodePtr supplied;
+                            if (pr.first >= 0 &&
+                                (size_t)pr.first + 1 <
+                                    n->children.size() &&
+                                n->children[pr.first + 1] &&
+                                n->children[pr.first + 1]->kind ==
+                                    NodeKind::LambdaExpr)
+                                supplied =
+                                    n->children[pr.first + 1];
+                            if (!supplied ||
+                                lambda_region_summary(supplied)
+                                    .stores_params.count(pr.second))
+                                safe = false;
+                        }
+                        if (!safe)
+                            mark_stored(value_idx(n->children[i]));
+                    }
                 }
                 return;
             }
@@ -8921,8 +9083,9 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
     // closure field initialised from a literal, or a
     // directly called literal has a visible body, so its
     // region summary is inferred like a pulse's. A closure
-    // forwarded through a parameter has no visible body and
-    // remains an unknown boundary.
+    // forwarded through a parameter is conditional
+    // (stores_params_via_closure): the closure supplied at
+    // the call site decides below.
     ASTNodePtr lambda_node;
     if (callee->kind == NodeKind::LambdaExpr)
         lambda_node = callee;
@@ -9031,6 +9194,65 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
                     "stores it beyond the call, inside a capsule");
             else if (capsule_depth_ == 0)
                 note_alloc_escape(arg, "global-escape");
+            continue;
+        }
+        // Conditional store through a closure parameter:
+        // the callee passes this argument to its closure
+        // parameter, so the closure supplied here decides.
+        // A visible literal / let-bound lambda / closure
+        // field with a non-storing summary is safe in its
+        // own region; a storing or unresolvable closure is
+        // XP3009 for a capsule aggregate.
+        if (info.summary && info.summary->known &&
+            info.summary->stores_params_via_closure.count(
+                (int)pi)) {
+            bool bad = false;
+            for (auto& pr : info.summary
+                                ->stores_params_via_closure
+                                .at((int)pi)) {
+                ASTNodePtr supplied;
+                if (pr.first >= 0 &&
+                    (size_t)pr.first + 1 < call->children.size()) {
+                    auto& cexpr = call->children[pr.first + 1];
+                    if (cexpr &&
+                        cexpr->kind == NodeKind::LambdaExpr)
+                        supplied = cexpr;
+                    else if (cexpr &&
+                             cexpr->kind == NodeKind::Identifier)
+                        if (auto* sym =
+                                symtab_.lookup(cexpr->value))
+                            supplied = sym->lambda_literal;
+                    else if (cexpr &&
+                             cexpr->kind == NodeKind::MemberExpr &&
+                             !cexpr->children.empty() &&
+                             cexpr->children[0]->kind ==
+                                 NodeKind::Identifier)
+                        if (auto* sym = symtab_.lookup(
+                                cexpr->children[0]->value)) {
+                            auto fit =
+                                sym->field_lambda_literals.find(
+                                    cexpr->value);
+                            if (fit !=
+                                sym->field_lambda_literals.end())
+                                supplied = fit->second;
+                        }
+                }
+                if (!supplied ||
+                    lambda_region_summary(supplied)
+                        .stores_params.count(pr.second))
+                    bad = true;
+            }
+            if (bad) {
+                if (capsule_depth_ > 0 &&
+                    arg_depth(arg) >= capsule_depth_)
+                    capsule_escape_error(arg->span,
+                        "passing an aggregate value to a pulse "
+                        "that forwards it to a closure with no "
+                        "non-storing region summary, inside a "
+                        "capsule");
+                else if (capsule_depth_ == 0)
+                    note_alloc_escape(arg, "global-escape");
+            }
             continue;
         }
         // A summarised lambda that stores this parameter

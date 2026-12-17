@@ -1,0 +1,23 @@
+// Region inference for a closure forwarded through a
+// parameter: `run` passes its aggregate parameter to its
+// closure parameter, so the store effect is conditional
+// on the closure supplied at the call site. A non-storing
+// literal, let-bound lambda, or one forwarded through
+// another pulse's closure parameter may read a capsule
+// aggregate in its own region.
+pulse run(f: pulse(Vec<str>) -> int, users: Vec<str>) -> int {
+    return f(users)
+}
+pulse outer(g: pulse(Vec<str>) -> int, users: Vec<str>) -> int {
+    return run(g, users)
+}
+pulse main() {
+    shadow reader = |v: Vec<str>| v.len()
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam run(|v: Vec<str>| v.len(), users)
+        beam run(reader, users)
+        beam outer(reader, users)
+    }
+}

@@ -62,6 +62,10 @@ struct AnalysisResult {
         // self's, key -1) region: safe exactly when that target
         // region outlives the argument's region.
         std::map<int, std::set<int>> stores_params_into;
+        // Conditional store via a closure parameter (see
+        // PulseSummary::stores_params_via_closure).
+        std::map<int, std::set<std::pair<int, int>>>
+            stores_params_via_closure;
         std::set<int> mutates_params;
         std::vector<std::string> param_types;
         std::string return_type;
@@ -188,6 +192,22 @@ private:
         // stores_params_into[target] with target -1 = self,
         // otherwise a parameter index (see RegionSummary).
         std::map<int, std::set<int>> stores_params_into;
+        // Conditional store through a closure parameter:
+        // stores_params_via_closure[param] holds
+        // (closure_param, arg_position) pairs — the pulse
+        // passes `param` to that closure parameter at that
+        // argument position, so whether `param` is stored
+        // beyond the call depends on the closure the caller
+        // actually supplies. The higher-order form of
+        // region/effect inference (Tofte & Talpin, POPL
+        // 1994: closures are first-class region values, a
+        // function's effect is polymorphic in its closure
+        // argument's effect), in summary form: at a call
+        // site the supplied closure's inferred summary
+        // decides, and an unresolvable closure stays
+        // conservative (XP3009 in a capsule).
+        std::map<int, std::set<std::pair<int, int>>>
+            stores_params_via_closure;
         // Aggregate return region sources (empty = scalar/none):
         bool return_region_caller = false; // fresh value, caller's region
         std::set<int> return_region_params; // forwarded parameter region
@@ -350,8 +370,11 @@ private:
     // regions like every other value (Tofte & Talpin, POPL
     // 1994); a let-bound literal whose body is visible gets
     // a summary, as does a closure-typed field initialised
-    // from a literal in a spawn, while a closure forwarded
-    // through a parameter stays an unknown boundary.
+    // from a literal in a spawn. A closure forwarded
+    // through a parameter is conditional: a pulse passing
+    // an aggregate parameter to its closure parameter
+    // records stores_params_via_closure, and the call
+    // site's supplied closure summary decides.
     struct LambdaRegion {
         std::set<int> stores_params;
         std::set<int> return_params;

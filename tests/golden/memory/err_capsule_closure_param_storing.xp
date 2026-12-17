@@ -1,0 +1,14 @@
+// The closure supplied for the forwarded parameter stores
+// its argument beyond the call, so the conditional store
+// resolves to a real escape: XP3009.
+pulse run(f: pulse(Vec<str>) -> int, users: Vec<str>) -> int {
+    return f(users)
+}
+pulse main() {
+    shadow box = spawn Vec<Vec<str>> {}
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam run(|v: Vec<str>| { box.push(v) return v.len() }, users)
+    }
+}

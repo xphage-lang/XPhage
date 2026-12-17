@@ -1,0 +1,17 @@
+// A closure forwarded from another parameter has no
+// visible body at this call site, so the conditional
+// store stays conservative: XP3009.
+pulse run(f: pulse(Vec<str>) -> int, users: Vec<str>) -> int {
+    return f(users)
+}
+pulse apply(g: pulse(Vec<str>) -> int) -> int {
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        return run(g, users)
+    }
+    return 0
+}
+pulse main() {
+    beam apply(|v: Vec<str>| v.len())
+}

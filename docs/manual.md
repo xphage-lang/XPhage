@@ -516,16 +516,23 @@ binding invalidates the summary. The same holds for a
 closure-typed field initialised from a lambda literal in a
 `spawn` (`h.score(users)` summarises like the closure it
 holds, and copying the whole binding copies the field
-summary); reassigning the field invalidates its summary. A callee with no inferred
-summary — a closure forwarded through a parameter, an unknown
-method, foreign code — is an unknown region boundary: passing
-it an aggregate allocated inside a capsule is XP3009 (it may
-store the value beyond the call), while scalar arguments and
-values from an outer region cross freely. This is
-summary-based inference over the whole program, not a
-mechanized proof; closure values forwarded through parameters
-and foreign code behind a contract remain trusted boundaries,
-named as such in the report.
+summary); reassigning the field invalidates its summary. A
+pulse that passes an aggregate parameter to its own closure
+parameter gets a conditional store summary (`stores r1 via
+closure r0` in `--allocation-report`): at the call site the
+closure actually supplied decides — a non-storing literal,
+let-bound lambda or closure field may read the capsule
+aggregate, forwarding through another pulse's closure
+parameter stays conditional, and a storing or unresolvable
+closure is XP3009. A callee with no inferred summary — an
+unknown method, foreign code — is an unknown region boundary:
+passing it an aggregate allocated inside a capsule is XP3009
+(it may store the value beyond the call), while scalar
+arguments and values from an outer region cross freely. This
+is summary-based inference over the whole program, not a
+mechanized proof; a closure whose body is not visible at the
+call site and foreign code behind a contract remain trusted
+boundaries, named as such in the report.
 
 ### Generational handles (Lysogen Phase 3)
 
