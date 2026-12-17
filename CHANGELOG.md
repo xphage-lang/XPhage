@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Loan solver while-true / break-after-reassign loop-join
+  kill: `while true` joins the guaranteed-loop kill (the
+  body runs at least once), and in any guaranteed loop a
+  `break`/`continue` that can only execute after the loan
+  is definitely reassigned no longer blocks the kill —
+  that path reaches the join with the loan overwritten, so
+  mutating the pre-loop origin after the loop is legal. A
+  break before the reassignment, or a loop that may run
+  zero times, keeps the full branch-join union (XP3020).
+
 - Region inference for closure parameter-field returns: a
   pulse whose every return path yields the same closure
   field of the same parameter (`return h.score` with `h` a

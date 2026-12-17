@@ -1,0 +1,16 @@
+// The while-true join loan is judged against the body's
+// new origin: mutating it while the loan is live
+// afterwards is XP3020.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    while true {
+        r = b
+        break
+    }
+    b.push(3)
+    beam r.len()
+}

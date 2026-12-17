@@ -1282,6 +1282,12 @@ check_eq "loop-join kill: guaranteed loop reassign kills old origin" "$(run "$DI
 check_eq "XP3020 loop-join kill: body new origin judged at join" "$(err_code "$DIR/memory/err_loan_loop_join_new_origin.xp")" "XP3020"
 check_eq "XP3020 maybe-zero loop keeps union of origins" "$(err_code "$DIR/memory/err_loan_loop_maybe_zero.xp")" "XP3020"
 check_eq "XP3020 break before reassign keeps union of origins" "$(err_code "$DIR/memory/err_loan_loop_break.xp")" "XP3020"
+check_eq "loop-join kill: while true break after reassign kills old origin" "$(run "$DIR/memory/loan_while_true_break_ok.xp")" "1
+2"
+check_eq "loop-join kill: break after reassign in guaranteed for kills old origin" "$(run "$DIR/memory/loan_break_after_reassign_ok.xp")" "1
+2"
+check_eq "XP3020 while true break before reassign keeps union of origins" "$(err_code "$DIR/memory/err_loan_while_true_break_before.xp")" "XP3020"
+check_eq "XP3020 while-true join loan judged against body new origin" "$(err_code "$DIR/memory/err_loan_while_true_new_origin.xp")" "XP3020"
 check_eq "branch-join union: unrelated mutation stays legal" "$(run "$DIR/memory/loan_branch_join_ok.xp")" "1
 2"
 check_eq "lambda snapshot capture does not invalidate outer loan" "$(run "$DIR/memory/loan_lambda_ok.xp")" "3

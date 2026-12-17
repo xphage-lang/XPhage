@@ -8055,9 +8055,11 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
 // and a loan reassigned on only some paths keeps the
 // full union. The same kill applies at a loop join when
 // the loop is guaranteed to run at least once — a `for`
-// over a literal non-empty range — the body definitely
-// reassigns the loan on every path, and no break/continue
-// can leave the loop before the reassignment: every path
+// over a literal non-empty range, or `while true` — the
+// body definitely reassigns the loan on every path, and
+// no break/continue can leave the loop before the
+// reassignment (a break after the reassignment is fine:
+// that path has overwritten the loan too): every path
 // reaching the join has overwritten the loan, so the
 // pre-loop origin is dead there. A loop that may run zero
 // times keeps the full union.
@@ -8441,6 +8443,150 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                 }
                 return out;
             };
+            // Order analysis for the loop-join kill: can a
+            // break/continue targeting this loop execute
+            // before `name` is plainly reassigned, and does
+            // every non-exiting path through the node
+            // reassign it? A break after the reassignment
+            // still reaches the join with the loan
+            // overwritten, so only exits before it block
+            // the kill. Nested loops' exits target them,
+            // not this loop; a return never reaches the
+            // join. Anything unprovable (probe arms,
+            // shadowing declarations) stays conservative.
+            struct ExitOrder {
+                bool exit_before = false;
+                bool def = false;
+            };
+            std::function<ExitOrder(const ASTNodePtr&,
+                                    const std::string&)>
+                exit_order =
+                [&](const ASTNodePtr& m,
+                    const std::string& name) -> ExitOrder {
+                if (!m) return {};
+                if (m->kind == NodeKind::BreakStmt ||
+                    m->kind == NodeKind::ContinueStmt ||
+                    m->kind == NodeKind::YieldStmt)
+                    return {true, false};
+                if (m->kind == NodeKind::WhileStmt ||
+                    m->kind == NodeKind::ForStmt ||
+                    m->kind == NodeKind::LambdaExpr ||
+                    m->kind == NodeKind::PulseDecl ||
+                    m->kind == NodeKind::AsyncPulseDecl ||
+                    m->kind == NodeKind::ReturnStmt)
+                    return {};
+                if (m->kind == NodeKind::Block ||
+                    m->kind == NodeKind::ElseStmt) {
+                    ExitOrder out;
+                    for (auto& stmt : m->children) {
+                        if (out.def) break;
+                        if (stmt &&
+                            (stmt->kind ==
+                                 NodeKind::AtomDecl ||
+                             stmt->kind ==
+                                 NodeKind::ShadowDecl ||
+                             stmt->kind ==
+                                 NodeKind::ConstDecl ||
+                             stmt->kind ==
+                                 NodeKind::FluxDecl) &&
+                            stmt->value == name)
+                            break; // shadowed: outer loan
+                                   // never reassigned here
+                        ExitOrder sub =
+                            exit_order(stmt, name);
+                        out.exit_before =
+                            out.exit_before ||
+                            sub.exit_before;
+                        out.def = out.def || sub.def;
+                    }
+                    return out;
+                }
+                if (m->kind == NodeKind::IfStmt ||
+                    m->kind == NodeKind::ElifStmt) {
+                    bool has_else = false;
+                    bool all_def = m->children.size() >= 2;
+                    ExitOrder out;
+                    for (size_t i = 1;
+                         i < m->children.size(); i++) {
+                        auto& br = m->children[i];
+                        if (br && br->kind ==
+                                      NodeKind::ElseStmt)
+                            has_else = true;
+                        ExitOrder sub =
+                            (br && br->kind ==
+                                       NodeKind::ElifStmt &&
+                             br->children.size() >= 2)
+                                ? exit_order(
+                                      br->children[1], name)
+                                : exit_order(br, name);
+                        out.exit_before =
+                            out.exit_before ||
+                            sub.exit_before;
+                        all_def = all_def && sub.def;
+                    }
+                    out.def = has_else && all_def;
+                    return out;
+                }
+                if (m->kind == NodeKind::ExprStmt &&
+                    !m->children.empty() &&
+                    m->children[0]->kind ==
+                        NodeKind::AssignExpr &&
+                    m->children[0]->children.size() >= 2) {
+                    auto& asg = m->children[0];
+                    auto& t = asg->children[0];
+                    if (t->kind == NodeKind::Identifier &&
+                        t->value == name &&
+                        (asg->value == "=" ||
+                         asg->value.empty()))
+                        return {false, true};
+                    return {};
+                }
+                // Any other statement: an exit nested in it
+                // (probe arm, capsule block) may run before
+                // any reassignment it contains.
+                ExitOrder out;
+                for (auto& c : m->children) {
+                    ExitOrder sub = exit_order(c, name);
+                    out.exit_before =
+                        out.exit_before || sub.exit_before;
+                }
+                return out;
+            };
+            // Issue fresh join loans for a guaranteed loop
+            // whose body definitely reassigns each loan
+            // before any exit targeting the loop.
+            auto issue_loop_join =
+                [&](const ASTNodePtr& m,
+                    const std::map<std::string, DefReassign>&
+                        loop_defs) {
+                if (m->children.size() < 2) return;
+                for (auto& kv : loop_defs) {
+                    ExitOrder eo =
+                        exit_order(m->children[1], kv.first);
+                    if (!eo.def || eo.exit_before) continue;
+                    Loan loan;
+                    loan.name = kv.first;
+                    loan.mut = true;
+                    loan.span = m->span;
+                    loan.lambda_depth = lambda_depth;
+                    loan.origin = new_origin();
+                    size_t edges_before = subset.size();
+                    for (auto& rhs : kv.second.rhss)
+                        expr_flows_into(rhs, loan.origin,
+                                        false);
+                    if (subset.size() == edges_before)
+                        continue;
+                    int id = (int)loans.size();
+                    loans.push_back(std::move(loan));
+                    join_loans[m.get()].push_back(id);
+                    auto sit = scope.find(kv.first);
+                    if (sit != scope.end() &&
+                        !sit->second.empty() &&
+                        sit->second.back().id ==
+                            kv.second.binding)
+                        sit->second.back().loan = id;
+                }
+            };
             std::function<void(const ASTNodePtr&)> walk =
                 [&](const ASTNodePtr& m) {
                 if (!m) return;
@@ -8491,7 +8637,6 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     }
                     case NodeKind::IfStmt:
                     case NodeKind::ElifStmt:
-                    case NodeKind::WhileStmt:
                     case NodeKind::ProbeStmt: {
                         if (!m->children.empty()) walk(m->children[0]);
                         // All-branch reassign kill: collect,
@@ -8580,6 +8725,41 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                         }
                         return;
                     }
+                    case NodeKind::WhileStmt: {
+                        if (!m->children.empty()) walk(m->children[0]);
+                        // Loop-join kill, `while true` form:
+                        // the body runs at least once, so
+                        // when it definitely reassigns a
+                        // loan before any break/continue
+                        // targeting the loop, every path
+                        // reaching the join has overwritten
+                        // it and the pre-loop origin is dead
+                        // there. Any other condition may run
+                        // zero times and keeps the union.
+                        // Only at control depth 0.
+                        std::map<std::string, DefReassign>
+                            loop_defs;
+                        bool guaranteed =
+                            control_depth == 0 &&
+                            m->children.size() >= 2 &&
+                            m->children[0] &&
+                            m->children[0]->kind ==
+                                NodeKind::BoolLit &&
+                            m->children[0]->value == "true";
+                        if (guaranteed)
+                            loop_defs =
+                                definite(m->children[1]);
+                        control_depth++;
+                        auto snap = snapshot();
+                        for (size_t i = 1;
+                             i < m->children.size(); i++)
+                            walk(m->children[i]);
+                        restore(snap);
+                        control_depth--;
+                        if (guaranteed)
+                            issue_loop_join(m, loop_defs);
+                        return;
+                    }
                     case NodeKind::ForStmt: {
                         if (!m->children.empty()) walk(m->children[0]);
                         // Loop-join kill: a `for` over a
@@ -8646,55 +8826,6 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                             ->children[1],
                                         hi) &&
                                 lo < hi;
-                            if (guaranteed) {
-                                // No break/continue
-                                // targeting this loop (a
-                                // nested loop's own break
-                                // does not leave this one;
-                                // a return never reaches
-                                // the join).
-                                std::function<bool(
-                                    const ASTNodePtr&)>
-                                    early_exit =
-                                    [&](const ASTNodePtr& x)
-                                    -> bool {
-                                    if (!x) return false;
-                                    if (x->kind ==
-                                            NodeKind::
-                                                BreakStmt ||
-                                        x->kind ==
-                                            NodeKind::
-                                                ContinueStmt ||
-                                        x->kind ==
-                                            NodeKind::
-                                                YieldStmt)
-                                        return true;
-                                    if (x->kind ==
-                                            NodeKind::
-                                                WhileStmt ||
-                                        x->kind ==
-                                            NodeKind::
-                                                ForStmt ||
-                                        x->kind ==
-                                            NodeKind::
-                                                LambdaExpr ||
-                                        x->kind ==
-                                            NodeKind::
-                                                PulseDecl)
-                                        return false;
-                                    for (auto& c :
-                                         x->children)
-                                        if (early_exit(c))
-                                            return true;
-                                    return false;
-                                };
-                                for (size_t i = 1;
-                                     i < m->children.size();
-                                     i++)
-                                    if (early_exit(
-                                            m->children[i]))
-                                        guaranteed = false;
-                            }
                             if (guaranteed)
                                 loop_defs = definite(
                                     m->children[1]);
@@ -8708,40 +8839,8 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             walk(m->children[i]);
                         restore(snap);
                         control_depth--;
-                        if (guaranteed) {
-                            for (auto& kv : loop_defs) {
-                                Loan loan;
-                                loan.name = kv.first;
-                                loan.mut = true;
-                                loan.span = m->span;
-                                loan.lambda_depth =
-                                    lambda_depth;
-                                loan.origin = new_origin();
-                                size_t edges_before =
-                                    subset.size();
-                                for (auto& rhs :
-                                     kv.second.rhss)
-                                    expr_flows_into(
-                                        rhs, loan.origin,
-                                        false);
-                                if (subset.size() ==
-                                    edges_before)
-                                    continue;
-                                int id = (int)loans.size();
-                                loans.push_back(
-                                    std::move(loan));
-                                join_loans[m.get()]
-                                    .push_back(id);
-                                auto sit =
-                                    scope.find(kv.first);
-                                if (sit != scope.end() &&
-                                    !sit->second.empty() &&
-                                    sit->second.back().id ==
-                                        kv.second.binding)
-                                    sit->second.back().loan =
-                                        id;
-                            }
-                        }
+                        if (guaranteed)
+                            issue_loop_join(m, loop_defs);
                         return;
                     }
                     case NodeKind::ProbeArm: {

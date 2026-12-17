@@ -1,0 +1,21 @@
+// While-true loop-join kill: `while true` runs its body at
+// least once, the body definitely reassigns the loan, and
+// the break comes after the reassignment, so every path
+// reaching the join has overwritten it. The pre-loop
+// origin is killed there: mutating it after the loop is
+// legal, and the loan is judged against the body's new
+// origin only.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    while true {
+        r = b
+        break
+    }
+    a.push(3)
+    beam r.len()
+    beam a.len()
+}

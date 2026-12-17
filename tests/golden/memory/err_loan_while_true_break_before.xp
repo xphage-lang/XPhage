@@ -1,0 +1,19 @@
+// A break before the reassignment can leave a `while
+// true` loop with the loan still borrowing the pre-loop
+// origin, so no loop-join kill: mutating that origin
+// while the loan is live afterwards is XP3020.
+pulse main() {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow c = true
+    shadow r: mut_ref Vec<int> = a
+    while true {
+        if c { break }
+        r = b
+        break
+    }
+    a.push(3)
+    beam r.len()
+}
