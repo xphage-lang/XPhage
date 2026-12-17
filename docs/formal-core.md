@@ -154,9 +154,20 @@ What this is:
   `probe` over multi-field variants; a one-payload
   variant is the same shape with a dummy second
   payload), with the join bound the max of the arms.
-  Payloads beyond an int and a bool, generic payload
-  types and exhaustiveness checking over named variants
-  are not modelled. The typing judgment carries a region
+  The str-payload enum core is a tagged variant
+  carrying one `str` payload (the `StrV(str)` shape):
+  construction copies the string into the variant's
+  own allocation at the current capsule depth, so the
+  payload lives in the enum's region (Tofte & Talpin,
+  "Region-based memory management", Information and
+  Computation 1997), a fresh str-payload enum inside a
+  capsule cannot be the capsule's result, and
+  `enumStrProbe` binds the payload as a `str` at the
+  scrutinee's region bound — never region 0 like the
+  scalar payloads — so the payload cannot escape the
+  enum's region either. Payloads beyond int/bool/str,
+  generic payload types and exhaustiveness checking
+  over named variants are not modelled. The typing judgment carries a region
   bound (the mechanized form of the inferred region
   signatures), and the file proves soundness — progress,
   preservation, and result region within bound — plus

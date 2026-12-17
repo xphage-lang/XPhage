@@ -25,6 +25,26 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Mechanized enum str-payload in the Lean fragment:
+  a tagged variant carrying one `str` payload (the
+  `StrV(str)` shape) now joins the enum core —
+  construction copies the string into the variant's
+  own allocation at the current capsule depth, so
+  the payload lives in the enum's region (the region
+  discipline of Tofte & Talpin, "Region-based memory
+  management", Information and Computation 1997), a
+  fresh str-payload enum inside a capsule cannot be
+  the capsule's result, and the probe binds the
+  payload as a `str` at the scrutinee's region
+  bound, never region 0 like the scalar payloads, so
+  the payload cannot escape the enum's region.
+  Soundness (progress-or-fuel, preservation, region
+  bound) is machine-checked with no `sorry`;
+  payloads beyond int/bool/str, generic payload
+  types and exhaustiveness checking over named
+  variants are not modelled, and the fragment is
+  still not a whole-language proof.
+
 - Loan solver const-bound range guaranteed-loop join:
   a `for` whose bounds are `const` int declarations
   (or arithmetic over them, `const M = N + 1`,
