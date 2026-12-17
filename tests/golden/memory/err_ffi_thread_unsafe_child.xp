@@ -1,0 +1,6 @@
+~link "task"
+extern "C" pulse xp_demo_unsafe(n: int) -> int contract { thread(unsafe) }
+pulse main() {
+    atom e = echo_spawn(|| -> int { return xp_demo_unsafe(1) })
+    beam echo_wait(e)
+}

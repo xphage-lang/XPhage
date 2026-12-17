@@ -285,17 +285,22 @@ private:
     void check_capsule_call(const ASTNodePtr& call);
     // ── Lysogen Phase 6: Echo + FFI safety ───────────────────
     // Syntactic proof pass (runs before body checking, identical
-    // for every backend, no runtime cost): a task/Echo child may
-    // not touch a mutable global/flux (XP3015) nor capture a
-    // ref/mut_ref alias or raw pointer from its parent (XP3016)
-    // — snapshot copies, immutable globals, channels, atomics,
-    // mutexes and generational handles are the shareable paths.
-    // Extern FFI contracts are validated (XP3017 malformed or
-    // provably violated at a call site; XP3018 warning when a
-    // pointer/callback extern declares no contract). This is
-    // not a full Send/Sync proof: a closure forwarded through a
-    // parameter and foreign code behind a contract are trusted
-    // boundaries, stated honestly in the docs.
+    // for every backend, no runtime cost): a two-bit structural
+    // Send/Sync summary per type (fields, elements, generic
+    // arguments and closure captures recurse; no annotation).
+    // A task/Echo child may not touch a mutable global/flux
+    // (XP3015, also via methods), capture a non-Send value or a
+    // ref/mut_ref alias (XP3016), or share a non-Sync value —
+    // a mutated closure environment, a concurrently invoked
+    // work closure, a closure-typed field (XP3019). Snapshot
+    // copies, immutable globals, channels, atomics, mutexes
+    // and generational handles are the shareable paths. Extern
+    // FFI contracts are validated (XP3017 malformed, provably
+    // violated, or thread(main|unsafe) called from a child;
+    // XP3018 warning when a pointer/callback extern declares
+    // no contract). Trusted boundaries, stated honestly in the
+    // docs: a closure forwarded through a parameter, foreign
+    // code behind a contract, stdlib internals.
     void check_echo_ffi_safety(const Program& prog);
     int root_capsule_depth(const ASTNodePtr& expr);
     int current_boundary() const { return boundary_stack_.empty() ? 0 : boundary_stack_.back(); }

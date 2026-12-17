@@ -1,0 +1,8 @@
+~link "task"
+pulse f(v: mut_ref Vec<int>) -> int {
+    shadow work = || -> int { return 1 }
+    work = || -> int { v.push(9) return v.len() }
+    atom e = echo_spawn(work)
+    return echo_wait(e)
+}
+pulse main() { shadow xs: Vec<int> = spawn Vec<int> {} beam f(xs) }

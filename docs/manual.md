@@ -613,12 +613,20 @@ and `echo_scope_join(scope)` waits for every child in spawn
 order, frees each one and returns the results — no child
 outlives its parent. `echo_scope_cancel_join(scope)` signals
 cooperative cancellation to all children first, then joins
-and frees them deterministically. The compiler proves the
-sharing side where it can see it: a child touching a mutable
-global or `flux` is XP3015, capturing a `ref`/`mut_ref` alias
-or raw pointer is XP3016; snapshot captures, immutable
-globals, channels, atomics, mutexes and generational handles
-cross freely.
+and frees them deterministically. The compiler derives a two-bit
+Send/Sync summary for every type — fields, collection elements,
+generic arguments and closure captures recurse, no annotation
+is written. A child touching a mutable global or `flux`
+(also through a method call) is XP3015; capturing a non-Send
+value (a raw pointer anywhere inside, an inferred or returned
+aggregate containing one, a generic argument instantiated
+non-Send) or a `ref`/`mut_ref` alias is XP3016; sharing a
+non-Sync value — a closure whose environment mutates captures
+called from several tasks, a `task_map_int`/concurrent-HTTP
+work closure mutating a capture, a closure-typed field — is
+XP3019. Snapshot captures, read-only shared closures,
+immutable globals, channels, atomics, mutexes and
+generational handles cross freely.
 
 An `extern` pulse may declare its boundary:
 
@@ -629,8 +637,10 @@ extern "C" pulse read_buf(p: *mut u8, n: int) -> int
 ```
 
 A malformed contract, or a call site that provably violates
-it (literal null into `nonnull`, negative length), is XP3017;
-a pointer/callback extern with no contract warns XP3018.
+it (literal null into `nonnull`, negative length, or a
+`thread(main)`/`thread(unsafe)` extern called from a child
+task), is XP3017; a pointer/callback extern with no contract
+warns XP3018.
 `~link "ffi"` guards the runtime side: a stored callback
 wrapped with `ffi_callback_new` stops running its work after
 `ffi_callback_revoke` (late calls return -1), and
@@ -639,8 +649,11 @@ values at run time. `--unsafe-report` counts FFI contracts,
 uncontracted pointer/callback externs and spawn sites per
 zone. Cancellation stays cooperative, a child panic still
 exits the process, and a closure forwarded through a
-parameter or foreign code behind a contract is a trusted
-boundary — this is not yet a full Send/Sync proof.
+parameter (or read out of a field/collection and spawned
+directly), foreign code behind a contract, and stdlib
+internals are trusted boundaries — the Send/Sync derivation
+is structural relative to those leaves, not a mechanized
+proof.
 
 ### Formal core and profile-guided optimization (Lysogen Phase 7)
 

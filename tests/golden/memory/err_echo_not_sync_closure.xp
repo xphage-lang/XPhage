@@ -1,0 +1,8 @@
+~link "task"
+pulse main() {
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    atom bump = || -> int { xs.push(1) return xs.len() }
+    atom a = task_spawn(|| -> int { return bump() })
+    atom b = task_spawn(|| -> int { return bump() })
+    beam task_join(a) + task_join(b)
+}

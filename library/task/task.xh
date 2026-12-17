@@ -45,12 +45,17 @@
 // EchoBool beside the int Echo) carry one result of those types
 // back across the boundary through a runtime result slot.
 //
-// Data-race prevention (Lysogen Phase 6): the compiler proves
-// the sharing side where it can see it. A child touching a
-// mutable global or `flux` is XP3015, and capturing a
-// ref/mut_ref alias or raw pointer from the parent is XP3016.
-// Snapshot captures, immutable globals, channels, atomics,
-// mutexes and generational handles are the shareable paths,
+// Data-race prevention (Lysogen Phase 6): the compiler derives
+// a two-bit Send/Sync summary per type (fields, elements,
+// generic arguments, closure captures; no annotation). A child
+// touching a mutable global or `flux` (also via a method) is
+// XP3015, capturing a non-Send value or ref/mut_ref alias is
+// XP3016, and sharing a non-Sync value (a closure environment
+// that mutates captures, a concurrently invoked work closure
+// mutating a capture, a closure-typed field) is XP3019.
+// Snapshot captures, read-only shared closures, immutable
+// globals, channels, atomics, mutexes and generational
+// handles are the shareable paths,
 // and EchoScope below is the structured nursery: children
 // spawned into a scope are joined (or cancelled, then joined)
 // before the scope is left, so no child outlives its parent.

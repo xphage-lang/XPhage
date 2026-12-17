@@ -1,0 +1,7 @@
+~link "task"
+pulse main() {
+    shadow x = 41
+    shadow p = &x
+    atom e = echo_spawn(|| -> int { shadow q = p return 1 })
+    beam echo_wait(e)
+}

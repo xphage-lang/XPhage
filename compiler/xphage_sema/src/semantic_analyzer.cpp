@@ -5544,22 +5544,62 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
 
     // Collect pulse bodies and extern declarations (bare names;
     // realm members also register under their bare name, the
-    // same approximation pass 1 uses).
-    std::unordered_map<std::string, ASTNodePtr> pulses, externs;
-    std::function<void(const ASTNodePtr&)> collect =
-        [&](const ASTNodePtr& n) {
+    // same approximation pass 1 uses). Methods also register
+    // under `Type::name` with their receiver type, so a child
+    // task calling `w.go()` can be followed into the method body
+    // (a flux touch or thread(main) FFI call hidden in a method
+    // is the same race as one written inline).
+    struct PulseInfo {
+        ASTNodePtr node;
+        std::string self_type;
+        std::vector<std::pair<std::string, std::string>> params;
+        std::vector<std::string> tparams;
+        std::string ret;
+    };
+    std::unordered_map<std::string, PulseInfo> pulses;
+    std::unordered_map<std::string, PulseInfo> methods;
+    std::unordered_map<std::string, std::vector<PulseInfo>> methods_by_name;
+    std::unordered_map<std::string, ASTNodePtr> externs;
+    std::function<void(const ASTNodePtr&, const std::string&)> collect =
+        [&](const ASTNodePtr& n, const std::string& self_type) {
             if (!n) return;
             if ((n->kind == NodeKind::PulseDecl ||
-                 n->kind == NodeKind::AsyncPulseDecl) && !n->value.empty())
-                if (!pulses.count(n->value)) pulses[n->value] = n;
+                 n->kind == NodeKind::AsyncPulseDecl ||
+                 n->kind == NodeKind::MethodDecl) && !n->value.empty()) {
+                PulseInfo info;
+                info.node = n;
+                info.self_type = self_type;
+                info.ret = n->extra2;
+                for (auto& c : n->children) {
+                    if (!c) continue;
+                    if (c->kind == NodeKind::FieldDecl && !c->value.empty())
+                        info.params.push_back({c->value, c->extra});
+                    if (c->kind == NodeKind::TypeParamDecl && !c->value.empty())
+                        info.tparams.push_back(c->value);
+                }
+                if (!self_type.empty()) {
+                    std::string key = self_type + "::" + n->value;
+                    if (!methods.count(key)) {
+                        methods[key] = info;
+                        methods_by_name[n->value].push_back(info);
+                    }
+                }
+                if (!pulses.count(n->value)) pulses[n->value] = info;
+            }
             if (n->kind == NodeKind::ExternDecl && !n->value.empty())
                 if (!externs.count(n->value)) externs[n->value] = n;
+            if (n->kind == NodeKind::ImplDecl) {
+                std::string recv = n->extra.substr(0, n->extra.find('<'));
+                size_t cc = recv.rfind("::");
+                if (cc != std::string::npos) recv = recv.substr(cc + 2);
+                for (auto& c : n->children) collect(c, recv);
+                return;
+            }
             if (n->kind == NodeKind::RealmDecl ||
-                n->kind == NodeKind::Block ||
-                n->kind == NodeKind::ImplDecl)
-                for (auto& c : n->children) collect(c);
+                n->kind == NodeKind::Block)
+                for (auto& c : n->children) collect(c, self_type);
         };
-    for (auto& n : prog) collect(n);
+    for (auto& n : prog) collect(n, "");
 
     // ── FFI contract validation (XP3017 / XP3018) ──
     struct Clause { std::string name; std::vector<std::string> args; };
@@ -5702,278 +5742,1026 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
         }
     }
 
-    // ── Echo / task data-race proof (XP3015 / XP3016) ──
+    // ── Echo / task Send+Sync proof (XP3015/16/19, XP3017) ──
+    // Two-bit structural summary per type, inferred, never
+    // annotated (Rust Reference auto-trait shape): Send = a
+    // snapshot may cross into a child task; Sync = sharing is
+    // safe (a closure environment shared between tasks, a work
+    // closure invoked concurrently, an immutable global).
+    // Scalars/str are both; a raw pointer is neither; `ref T`
+    // is Send/Sync iff T is Sync; `mut_ref T` is Send iff T is,
+    // never Sync; collections/tuples/forge/enum iff every part
+    // is, with generic arguments substituted into fields; a
+    // closure type is Send but not Sync (its environment box is
+    // shared by snapshot copies and may mutate captures — a
+    // literal closure is judged by its actual captures below).
+    // A top-level ref/mut_ref capture is XP3016 regardless of
+    // Sync: a detached child may outlive the borrowed frame.
     struct Binding {
         std::string type;
         ASTNodePtr lambda; // set when bound directly to a closure literal
+        std::shared_ptr<std::unordered_map<std::string, Binding>> lambda_scope;
+        bool is_param = false;
     };
     using Scope = std::unordered_map<std::string, Binding>;
-    // Spawn callees and the index of their work-closure argument.
-    static const std::unordered_map<std::string, size_t> kSpawn = {
-        {"task_spawn", 0}, {"echo_spawn", 0},
-        {"echo_spawn_cancellable", 0}, {"echo_str_spawn", 0},
-        {"echo_str_spawn_cancellable", 0}, {"echo_float_spawn", 0},
-        {"echo_float_spawn_cancellable", 0}, {"echo_bool_spawn", 0},
-        {"echo_bool_spawn_cancellable", 0}, {"echo_agg_spawn", 0},
-        {"echo_agg_spawn_cancellable", 0}, {"task_map_int", 1},
-        {"echo_scope_spawn", 1},
+    // Spawn callees, work-closure argument index, and whether
+    // the work closure is invoked concurrently from several
+    // tasks (then its captures must be Sync, not merely Send).
+    struct SpawnSite { size_t arg; bool shared; };
+    static const std::unordered_map<std::string, SpawnSite> kSpawn = {
+        {"task_spawn", {0, false}}, {"echo_spawn", {0, false}},
+        {"echo_spawn_cancellable", {0, false}},
+        {"echo_str_spawn", {0, false}},
+        {"echo_str_spawn_cancellable", {0, false}},
+        {"echo_float_spawn", {0, false}},
+        {"echo_float_spawn_cancellable", {0, false}},
+        {"echo_bool_spawn", {0, false}},
+        {"echo_bool_spawn_cancellable", {0, false}},
+        {"echo_agg_spawn", {0, false}},
+        {"echo_agg_spawn_cancellable", {0, false}},
+        {"task_map_int", {1, true}},
+        {"echo_scope_spawn", {1, false}},
+        {"http_server_serve_concurrent", {1, true}},
     };
-    // Structural Send summary (Rust Reference auto-trait shape,
-    // inferred, never annotated): a value may cross into a child
-    // task by snapshot only if its type contains no raw pointer
-    // and no ref/mut_ref anywhere inside — forge/enum fields and
-    // collection elements recurse. Scalars, str, and aggregates
-    // of Send fields are Send. A closure value is a shared
-    // environment box; its captures were judged where the
-    // closure literal was spawned, so the type alone stays Send
-    // (honest limit, same trusted boundary as forwarding).
-    std::unordered_map<std::string, std::vector<std::string>> type_fields;
+
+    struct TypeDecl {
+        std::vector<std::string> tparams;
+        std::vector<std::pair<std::string, std::string>> fields; // name, type
+    };
+    std::unordered_map<std::string, TypeDecl> type_decls;
     {
         std::function<void(const ASTNodePtr&)> collect_types =
             [&](const ASTNodePtr& n) {
                 if (!n) return;
-                if (n->kind == NodeKind::ForgeDecl && !n->value.empty()) {
-                    auto& fields = type_fields[n->value];
-                    for (auto& c : n->children)
-                        if (c && c->kind == NodeKind::FieldDecl &&
-                            !c->extra.empty())
-                            fields.push_back(c->extra);
-                }
-                if (n->kind == NodeKind::EnumDecl && !n->value.empty()) {
-                    auto& fields = type_fields[n->value];
-                    for (auto& v : n->children)
-                        if (v && v->kind == NodeKind::EnumVariant)
-                            for (auto& pay : v->children)
-                                if (pay && !pay->extra.empty())
-                                    fields.push_back(pay->extra);
+                if ((n->kind == NodeKind::ForgeDecl ||
+                     n->kind == NodeKind::EnumDecl) && !n->value.empty() &&
+                    !type_decls.count(n->value)) {
+                    TypeDecl td;
+                    for (auto& c : n->children) {
+                        if (!c) continue;
+                        if (c->kind == NodeKind::TypeParamDecl)
+                            td.tparams.push_back(c->value);
+                        else if (n->kind == NodeKind::ForgeDecl &&
+                                 c->kind == NodeKind::FieldDecl &&
+                                 !c->extra.empty())
+                            td.fields.push_back({c->value, c->extra});
+                        else if (n->kind == NodeKind::EnumDecl &&
+                                 c->kind == NodeKind::EnumVariant)
+                            for (size_t i = 0; i < c->children.size(); i++)
+                                if (c->children[i] &&
+                                    !c->children[i]->extra.empty())
+                                    td.fields.push_back(
+                                        {c->value + "[" + std::to_string(i) + "]",
+                                         c->children[i]->extra});
+                    }
+                    type_decls[n->value] = td;
                 }
                 for (auto& c : n->children) collect_types(c);
             };
         for (auto& n : prog) collect_types(n);
     }
-    std::function<bool(const std::string&, std::set<std::string>&)>
-        type_is_send = [&](const std::string& raw,
-                           std::set<std::string>& seen) -> bool {
-        std::string t = raw;
-        // strip leading/trailing spaces
-        size_t b = t.find_first_not_of(" \t");
-        size_t e = t.find_last_not_of(" \t");
-        t = (b == std::string::npos) ? "" : t.substr(b, e - b + 1);
-        if (t.empty() || t == "auto") return true; // unknown: trusted
+    // Global/const/flux declared types, for immutable-global
+    // Sync judgement and type inference.
+    std::unordered_map<std::string, std::string> global_types;
+    {
+        std::function<void(const ASTNodePtr&)> collect_globals =
+            [&](const ASTNodePtr& n) {
+                if (!n) return;
+                if ((n->kind == NodeKind::ConstDecl ||
+                     n->kind == NodeKind::FluxDecl ||
+                     n->kind == NodeKind::GlobalDecl ||
+                     n->kind == NodeKind::AtomDecl ||
+                     n->kind == NodeKind::ShadowDecl) &&
+                    !n->value.empty() && !n->extra.empty() &&
+                    !global_types.count(n->value))
+                    global_types[n->value] = n->extra;
+                if (n->kind == NodeKind::RealmDecl ||
+                    n->kind == NodeKind::Block)
+                    for (auto& c : n->children) collect_globals(c);
+            };
+        for (auto& n : prog) collect_globals(n);
+    }
+
+    struct Summary {
+        bool send = true, sync = true;
+        std::string send_why, sync_why;
+    };
+    std::unordered_map<std::string, Summary> summary_memo;
+    std::function<Summary(const std::string&, std::set<std::string>&, bool&)>
+        summarize = [&](const std::string& raw, std::set<std::string>& visiting,
+                        bool& cycle_hit) -> Summary {
+        std::string t = fntype::trim(raw);
+        Summary s;
+        if (t.empty() || t == "auto") return s; // unknown: trusted leaf
+        auto memo = summary_memo.find(t);
+        if (memo != summary_memo.end()) return memo->second;
         std::string q = qualifier_of(t);
-        if (q == "ref" || q == "mut_ref") return false;
-        if (q == "own") t = t.substr(4);
-        if (is_raw_ptr(t)) return false;
-        size_t lt = t.find('<');
-        std::string head = lt == std::string::npos ? t : t.substr(0, lt);
-        // generic arguments recurse (Vec<*mut int> is not Send)
-        if (lt != std::string::npos && t.back() == '>') {
-            std::string inner = t.substr(lt + 1, t.size() - lt - 2);
-            int depth = 0;
-            size_t start = 0;
-            for (size_t i = 0; i <= inner.size(); i++) {
-                if (i == inner.size() ||
-                    (inner[i] == ',' && depth == 0)) {
-                    if (!type_is_send(inner.substr(start, i - start),
-                                      seen))
-                        return false;
-                    start = i + 1;
-                } else if (inner[i] == '<') depth++;
-                else if (inner[i] == '>') depth--;
+        if (q == "ref" || q == "mut_ref" || q == "own") {
+            Summary inner = summarize(fntype::strip_qualifiers(t), visiting,
+                                      cycle_hit);
+            if (q == "own") return inner;
+            if (q == "ref") {
+                s.send = s.sync = inner.sync;
+                if (!inner.sync) {
+                    s.send_why = "`ref` is Send only if its referent is Sync: " +
+                                 inner.sync_why;
+                    s.sync_why = inner.sync_why;
+                }
+            } else {
+                s.send = inner.send;
+                s.send_why = inner.send_why;
+                s.sync = false;
+                s.sync_why = "`mut_ref` is exclusive access and is never Sync";
             }
+            return s;
         }
-        // bare name for realm-qualified heads
-        std::string bare = head;
-        size_t cc = bare.rfind("::");
-        if (cc != std::string::npos) bare = bare.substr(cc + 2);
-        auto fit = type_fields.find(head);
-        if (fit == type_fields.end()) fit = type_fields.find(bare);
-        if (fit == type_fields.end()) return true; // scalar/str/extern
-        if (!seen.insert(bare).second) return true; // recursive type
-        for (auto& f : fit->second)
-            if (!type_is_send(f, seen)) return false;
-        return true;
+        if (fntype::is_fn_type(t)) {
+            s.sync = false;
+            s.sync_why = "a closure environment is shared by snapshot "
+                         "copies and may mutate its captures";
+            return s;
+        }
+        if (is_raw_ptr(t)) {
+            s.send = s.sync = false;
+            s.send_why = s.sync_why =
+                "a raw pointer has no ownership or synchronization";
+            return s;
+        }
+        if (t == "flux" || t.compare(0, 5, "flux ") == 0 ||
+            t.compare(0, 5, "flux<") == 0) {
+            s.send = s.sync = false;
+            s.send_why = s.sync_why =
+                "`flux` is unsynchronized shared mutable state";
+            return s;
+        }
+        auto combine = [&](const std::vector<std::pair<std::string, std::string>>& parts,
+                           const std::string& head) {
+            for (auto& [label, pt] : parts) {
+                Summary p = summarize(pt, visiting, cycle_hit);
+                if (!p.send && s.send) {
+                    s.send = false;
+                    s.send_why = label + " of `" + head + "` is not Send: " +
+                                 p.send_why;
+                }
+                if (!p.sync && s.sync) {
+                    s.sync = false;
+                    s.sync_why = label + " of `" + head + "` is not Sync: " +
+                                 p.sync_why;
+                }
+            }
+        };
+        bool memoize = true;
+        if (t.size() >= 2 && t.front() == '(' && t.back() == ')') {
+            std::vector<std::pair<std::string, std::string>> parts;
+            auto elems = fntype::split_top_level(t.substr(1, t.size() - 2));
+            for (size_t i = 0; i < elems.size(); i++)
+                parts.push_back({"element " + std::to_string(i), elems[i]});
+            combine(parts, t);
+        } else if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
+            std::string inner = t.substr(1, t.size() - 2);
+            size_t semi = inner.rfind(';');
+            if (semi != std::string::npos) inner = inner.substr(0, semi);
+            combine({{"element", inner}}, t);
+        } else {
+            std::string head;
+            auto targs = split_type_args(t, head);
+            std::string bare = bare_type_name(head);
+            auto dit = type_decls.find(head);
+            if (dit == type_decls.end()) dit = type_decls.find(bare);
+            if (dit != type_decls.end()) {
+                if (!visiting.insert(t).second) {
+                    cycle_hit = true; // coinductive: recursive type
+                    return s;
+                }
+                std::vector<std::pair<std::string, std::string>> parts;
+                for (auto& [fname, ftype] : dit->second.fields)
+                    parts.push_back(
+                        {"field `" + fname + "`",
+                         substitute_type_words(ftype, dit->second.tparams, targs)});
+                bool before = cycle_hit;
+                combine(parts, bare);
+                visiting.erase(t);
+                memoize = (cycle_hit == before);
+            } else if (!targs.empty()) {
+                // Vec/Map/Set/Option/Result and unknown generics:
+                // the summary is the conjunction of the arguments.
+                std::vector<std::pair<std::string, std::string>> parts;
+                for (size_t i = 0; i < targs.size(); i++)
+                    parts.push_back({"type argument " + std::to_string(i),
+                                     targs[i]});
+                combine(parts, bare);
+            }
+            // else: scalar/str/unknown opaque or generic parameter:
+            // a trusted leaf (generic instantiation is checked at
+            // spawn-capturing call sites below).
+        }
+        if (memoize && !cycle_hit) summary_memo[t] = s;
+        return s;
+    };
+    auto summary_of = [&](const std::string& t) {
+        std::set<std::string> visiting;
+        bool cycle = false;
+        return summarize(t, visiting, cycle);
     };
     auto mutable_global = [&](const std::string& name) {
         auto* sym = symtab_.lookup(name);
         return sym && sym->kind == SymbolKind::Variable &&
                sym->is_global_storage && sym->is_mutable;
     };
-
-    std::function<void(const ASTNodePtr&, Scope, std::set<std::string>&)>
-        walk;
-    // Walk a task body: `enclosing` is the parent scope whose
-    // aliases a closure literal would capture (empty for a named
-    // pulse, whose parameters are its own).
-    std::function<void(const ASTNodePtr&, const Scope&,
-                       std::set<std::string>&)>
-        walk_task = [&](const ASTNodePtr& root, const Scope& enclosing,
-                        std::set<std::string>& visited) {
-            std::set<std::string> declared;
-            std::function<void(const ASTNodePtr&)> rec =
-                [&](const ASTNodePtr& n) {
-                    if (!n) return;
-                    switch (n->kind) {
-                        case NodeKind::FieldDecl:
-                            if (!n->value.empty()) declared.insert(n->value);
-                            break;
-                        case NodeKind::AtomDecl:
-                        case NodeKind::ShadowDecl:
-                            for (auto& c : n->children) rec(c);
-                            if (!n->value.empty()) declared.insert(n->value);
-                            return;
-                        case NodeKind::ForStmt:
-                            if (!n->value.empty()) declared.insert(n->value);
-                            break;
-                        case NodeKind::TupleDestructure:
-                            for (size_t i = 0; i + 1 < n->children.size(); i++)
-                                if (n->children[i] &&
-                                    !n->children[i]->value.empty())
-                                    declared.insert(n->children[i]->value);
-                            if (!n->children.empty()) rec(n->children.back());
-                            return;
-                        case NodeKind::ProbeArm: {
-                            auto it = n->attrs.find("bindings");
-                            if (it != n->attrs.end()) {
-                                std::string s = it->second;
-                                size_t j = 0;
-                                while (j < s.size()) {
-                                    size_t comma = s.find(',', j);
-                                    std::string b = s.substr(
-                                        j, comma == std::string::npos
-                                               ? std::string::npos
-                                               : comma - j);
-                                    size_t colon = b.find(':');
-                                    if (colon != std::string::npos)
-                                        b = b.substr(0, colon);
-                                    if (!b.empty()) declared.insert(b);
-                                    j = comma == std::string::npos
-                                            ? s.size() : comma + 1;
-                                }
-                            }
-                            break;
-                        }
-                        case NodeKind::Identifier: {
-                            if (declared.count(n->value)) return;
-                            auto enc = enclosing.find(n->value);
-                            if (enc != enclosing.end()) {
-                                std::string q = qualifier_of(enc->second.type);
-                                std::set<std::string> send_seen;
-                                if (q == "ref" || q == "mut_ref" ||
-                                    is_raw_ptr(enc->second.type) ||
-                                    !type_is_send(enc->second.type,
-                                                  send_seen))
-                                    error("XP3016", n->span,
-                                          "task/Echo child captures `" +
-                                              n->value + "` of type `" +
-                                              enc->second.type +
-                                              "`: a mutable alias, raw "
-                                              "pointer, or a value whose "
-                                              "type contains one (not "
-                                              "Send) cannot cross into "
-                                              "a child task",
-                                          (uint32_t)n->value.size(),
-                                          "capture a snapshot copy instead "
-                                          "(bind the value with `atom` "
-                                          "first), share immutable data, "
-                                          "or communicate through a "
-                                          "channel, atomic, mutex or "
-                                          "generational handle");
-                                return;
-                            }
-                            if (mutable_global(n->value))
-                                error("XP3015", n->span,
-                                      "task/Echo child touches mutable "
-                                      "global `" + n->value +
-                                          "`: the parent may write it "
-                                          "concurrently (data race)",
-                                      (uint32_t)n->value.size(),
-                                      "pass a snapshot copy into the "
-                                      "child, or share through a "
-                                      "channel, atomic or mutex; "
-                                      "immutable globals and consts "
-                                      "may be read freely");
-                            return;
-                        }
-                        case NodeKind::CallExpr: {
-                            if (!n->children.empty() && n->children[0] &&
-                                n->children[0]->kind ==
-                                    NodeKind::Identifier) {
-                                const std::string& callee =
-                                    n->children[0]->value;
-                                auto sp = kSpawn.find(callee);
-                                if (sp != kSpawn.end()) {
-                                    // Nested spawn: judge its work
-                                    // closure against this task's
-                                    // scope as the parent.
-                                    Scope inner = enclosing;
-                                    for (auto& d : declared)
-                                        inner[d] = Binding{"auto", nullptr};
-                                    size_t ai = 1 + sp->second;
-                                    for (size_t i = 1; i < n->children.size();
-                                         i++) {
-                                        if (i == ai && n->children[i] &&
-                                            n->children[i]->kind ==
-                                                NodeKind::LambdaExpr)
-                                            walk_task(n->children[i], inner,
-                                                      visited);
-                                        else
-                                            rec(n->children[i]);
-                                    }
+    // Best-effort type of an expression in a scope, for binding
+    // inference: `shadow p = &x`, `shadow h = make()`,
+    // `shadow q = job.work`, `shadow e = xs[0]` must carry a
+    // type the summary can judge, not fall back to trusted.
+    std::function<std::string(const ASTNodePtr&, const Scope&)> infer_type =
+        [&](const ASTNodePtr& e, const Scope& scope) -> std::string {
+        if (!e) return "";
+        switch (e->kind) {
+            case NodeKind::IntLit: return "int";
+            case NodeKind::FloatLit: return "float";
+            case NodeKind::BoolLit: return "bool";
+            case NodeKind::StringLit:
+            case NodeKind::FStringLit: return "str";
+            case NodeKind::CharLit: return "char";
+            case NodeKind::Identifier: {
+                auto it = scope.find(e->value);
+                if (it != scope.end() && !it->second.type.empty())
+                    return it->second.type;
+                auto g = global_types.find(e->value);
+                return g == global_types.end() ? "" : g->second;
+            }
+            case NodeKind::SpawnExpr: return e->value;
+            case NodeKind::LambdaExpr:
+                return "pulse() -> " +
+                       (e->extra2.empty() ? std::string("int") : e->extra2);
+            case NodeKind::UnaryOp: {
+                if (e->children.empty()) return "";
+                std::string inner = infer_type(e->children[0], scope);
+                if (e->value == "&")
+                    return "*mut " + (inner.empty() ? std::string("int") : inner);
+                if (e->value == "*") {
+                    size_t p = inner.find("mut ");
+                    if (p != std::string::npos) return inner.substr(p + 4);
+                    p = inner.find("const ");
+                    if (p != std::string::npos) return inner.substr(p + 6);
+                    return inner;
+                }
+                return inner;
+            }
+            case NodeKind::MemberExpr: {
+                if (e->children.empty()) return "";
+                std::string obj = infer_type(e->children[0], scope);
+                std::string head;
+                auto targs = split_type_args(fntype::strip_qualifiers(obj), head);
+                std::string bare = bare_type_name(head);
+                auto dit = type_decls.find(bare);
+                if (dit != type_decls.end())
+                    for (auto& [fname, ftype] : dit->second.fields)
+                        if (fname == e->value)
+                            return substitute_type_words(ftype, dit->second.tparams,
+                                                         targs);
+                auto fit = forge_fields_.find(bare);
+                if (fit != forge_fields_.end()) {
+                    auto f = fit->second.find(e->value);
+                    if (f != fit->second.end()) {
+                        auto tp = forge_tparams_.find(bare);
+                        return substitute_type_words(
+                            f->second,
+                            tp == forge_tparams_.end()
+                                ? std::vector<std::string>{}
+                                : tp->second,
+                            targs);
+                    }
+                }
+                return "";
+            }
+            case NodeKind::IndexExpr: {
+                if (e->children.empty()) return "";
+                std::string obj = infer_type(e->children[0], scope);
+                std::string head;
+                auto targs = split_type_args(fntype::strip_qualifiers(obj), head);
+                std::string bare = bare_type_name(head);
+                if (bare == "Vec" || bare == "Set")
+                    return targs.empty() ? "" : targs[0];
+                if (bare == "Map") return targs.size() > 1 ? targs[1] : "";
+                if (bare == "str") return "char";
+                return "";
+            }
+            case NodeKind::CallExpr: {
+                if (e->children.empty() || !e->children[0]) return "";
+                auto& callee = e->children[0];
+                if (callee->kind == NodeKind::Identifier) {
+                    auto pit = pulses.find(callee->value);
+                    if (pit != pulses.end()) return pit->second.ret;
+                    auto xit = externs.find(callee->value);
+                    if (xit != externs.end()) return xit->second->extra2;
+                    return "";
+                }
+                if (callee->kind == NodeKind::MemberExpr &&
+                    !callee->children.empty()) {
+                    // Enum construction: Option.Some(x) -> Option<...>
+                    auto& obj = callee->children[0];
+                    if (obj->kind == NodeKind::Identifier &&
+                        type_decls.count(obj->value) &&
+                        !scope.count(obj->value))
+                        return obj->value;
+                    std::string recv = infer_type(obj, scope);
+                    std::string bare = bare_type_name(recv);
+                    auto mit = methods.find(bare + "::" + callee->value);
+                    if (mit != methods.end()) return mit->second.ret;
+                    if (callee->value == "len" || callee->value == "size")
+                        return "int";
+                    if (callee->value == "get" || callee->value == "at" ||
+                        callee->value == "first" || callee->value == "last" ||
+                        callee->value == "pop") {
+                        std::string head;
+                        auto targs = split_type_args(
+                            fntype::strip_qualifiers(recv), head);
+                        return targs.empty() ? "" : targs[0];
+                    }
+                    return "";
+                }
+                return "";
+            }
+            case NodeKind::BinaryOp: {
+                if (e->value == "==" || e->value == "!=" || e->value == "<" ||
+                    e->value == ">" || e->value == "<=" || e->value == ">=" ||
+                    e->value == "&&" || e->value == "||")
+                    return "bool";
+                return e->children.empty() ? ""
+                                           : infer_type(e->children[0], scope);
+            }
+            default: return "";
+        }
+    };
+    auto binding_of = [&](const ASTNodePtr& decl, const Scope& scope) {
+        Binding b;
+        b.type = decl->extra;
+        ASTNodePtr init = decl->children.empty() ? nullptr : decl->children[0];
+        if (b.type.empty() && init) b.type = infer_type(init, scope);
+        if (init && init->kind == NodeKind::LambdaExpr) {
+            b.lambda = init;
+            b.lambda_scope = std::make_shared<Scope>(scope);
+        } else if (init && init->kind == NodeKind::Identifier) {
+            auto src = scope.find(init->value);
+            if (src != scope.end()) {
+                b.lambda = src->second.lambda;
+                b.lambda_scope = src->second.lambda_scope;
+            }
+        }
+        return b;
+    };
+    // Root identifier of a place expression (a.b[0] -> a).
+    std::function<std::string(const ASTNodePtr&)> place_root =
+        [&](const ASTNodePtr& e) -> std::string {
+        if (!e) return "";
+        if (e->kind == NodeKind::Identifier) return e->value;
+        if ((e->kind == NodeKind::MemberExpr ||
+             e->kind == NodeKind::IndexExpr) && !e->children.empty())
+            return place_root(e->children[0]);
+        return "";
+    };
+    // Does this body mutate the named capture (assign to it or a
+    // place under it, call a mutating method on it, or pass it to
+    // a mut_ref parameter)? Names declared inside shadow it.
+    std::function<bool(const ASTNodePtr&, const std::string&)> mutates_name =
+        [&](const ASTNodePtr& root, const std::string& name) {
+        std::set<std::string> declared;
+        bool found = false;
+        std::function<void(const ASTNodePtr&)> rec =
+            [&](const ASTNodePtr& n) {
+                if (!n || found) return;
+                if (n->kind == NodeKind::FieldDecl && n->value == name)
+                    declared.insert(name);
+                if ((n->kind == NodeKind::AtomDecl ||
+                     n->kind == NodeKind::ShadowDecl) && n->value == name) {
+                    for (auto& c : n->children) rec(c);
+                    declared.insert(name);
+                    return;
+                }
+                if (!declared.count(name)) {
+                    if (n->kind == NodeKind::AssignExpr &&
+                        n->children.size() >= 2 &&
+                        place_root(n->children[0]) == name) {
+                        found = true;
+                        return;
+                    }
+                    if (n->kind == NodeKind::CallExpr &&
+                        n->children.size() >= 1 && n->children[0] &&
+                        n->children[0]->kind == NodeKind::MemberExpr &&
+                        lys_mutating_methods().count(n->children[0]->value) &&
+                        !n->children[0]->children.empty() &&
+                        place_root(n->children[0]->children[0]) == name) {
+                        found = true;
+                        return;
+                    }
+                    if (n->kind == NodeKind::CallExpr &&
+                        n->children.size() >= 1 && n->children[0] &&
+                        n->children[0]->kind == NodeKind::Identifier) {
+                        auto pit = pulses.find(n->children[0]->value);
+                        if (pit != pulses.end())
+                            for (size_t i = 1; i < n->children.size(); i++) {
+                                size_t pi = i - 1;
+                                if (pi < pit->second.params.size() &&
+                                    qualifier_of(pit->second.params[pi].second) ==
+                                        "mut_ref" &&
+                                    place_root(n->children[i]) == name) {
+                                    found = true;
                                     return;
                                 }
-                                auto pit = pulses.find(callee);
-                                if (pit != pulses.end() &&
-                                    !is_stdlib_file(pit->second->span.file) &&
-                                    !visited.count(callee)) {
-                                    visited.insert(callee);
-                                    walk_task(pit->second, Scope{},
-                                              visited);
-                                }
                             }
-                            break;
-                        }
-                        default:
-                            break;
                     }
-                    for (auto& c : n->children) rec(c);
-                };
-            rec(root);
+                }
+                for (auto& c : n->children) rec(c);
+            };
+        rec(root);
+        return found;
+    };
+
+    // Judge one captured binding crossing into a child. `shared`
+    // means the capturing closure itself is shared/concurrent,
+    // so a mutated aggregate capture is a Sync failure (XP3019)
+    // even though a snapshot into one child would be Send.
+    std::function<void(const ASTNodePtr&, const Binding&, bool,
+                       const ASTNodePtr&)> judge_capture;
+    std::function<void(const ASTNodePtr&, const Scope&, const Span&,
+                       const std::string&)> judge_closure_shared;
+    judge_capture = [&](const ASTNodePtr& use, const Binding& b, bool shared,
+                        const ASTNodePtr& work_root) {
+        const std::string& name = use->value;
+        if (b.lambda) {
+            // A literal closure captured into a child shares its
+            // environment with the parent: judge its captures.
+            judge_closure_shared(b.lambda,
+                                 b.lambda_scope ? *b.lambda_scope : Scope{},
+                                 use->span, name);
+            return;
+        }
+        std::string q = qualifier_of(b.type);
+        Summary s = summary_of(b.type);
+        if (q == "ref" || q == "mut_ref" || is_raw_ptr(b.type) || !s.send) {
+            error("XP3016", use->span,
+                  "task/Echo child captures `" + name + "` of type `" +
+                      (b.type.empty() ? std::string("auto") : b.type) +
+                      "`: " +
+                      ((q == "ref" || q == "mut_ref")
+                           ? "a `" + q +
+                                 "` alias into parent storage cannot cross "
+                                 "into a child task (the child may outlive "
+                                 "the borrowed frame)"
+                           : "it is not Send (" + s.send_why + ")"),
+                  (uint32_t)name.size(),
+                  "capture a snapshot copy instead (bind the value with "
+                  "`atom` first), share immutable data, or communicate "
+                  "through a channel, atomic, mutex or generational handle");
+            return;
+        }
+        if (!s.sync) {
+            error("XP3019", use->span,
+                  "task/Echo child captures `" + name + "` of type `" +
+                      b.type + "`: it is Send but not Sync (" + s.sync_why +
+                      "), so sharing it with a child races with the parent",
+                  (uint32_t)name.size(),
+                  "spawn the closure directly so its captures are judged "
+                  "as Send, capture scalars or immutable data, or share "
+                  "through a channel, atomic or mutex");
+            return;
+        }
+        if (shared && work_root &&
+            mutates_name(work_root, name)) {
+            error("XP3019", use->span,
+                  "concurrently invoked work closure mutates captured `" +
+                      name + "` of type `" + b.type +
+                      "`: its environment is shared between tasks and is "
+                      "not Sync",
+                  (uint32_t)name.size(),
+                  "capture scalars or immutable data, give each task its "
+                  "own snapshot, or guard the state with a mutex/atomic");
+        }
+    };
+    // A closure value shared between tasks: its environment may
+    // be mutated by concurrent calls, so every capture must be
+    // Sync and unmutated (scalar/str/read-only aggregate pass).
+    judge_closure_shared = [&](const ASTNodePtr& lambda, const Scope& cap_scope,
+                               const Span& span, const std::string& name) {
+        std::set<std::string> declared;
+        std::set<std::string> judged;
+        std::function<void(const ASTNodePtr&)> rec =
+            [&](const ASTNodePtr& n) {
+                if (!n) return;
+                switch (n->kind) {
+                    case NodeKind::FieldDecl:
+                        if (!n->value.empty()) declared.insert(n->value);
+                        break;
+                    case NodeKind::AtomDecl:
+                    case NodeKind::ShadowDecl:
+                        for (auto& c : n->children) rec(c);
+                        if (!n->value.empty()) declared.insert(n->value);
+                        return;
+                    case NodeKind::ForStmt:
+                        if (!n->value.empty()) declared.insert(n->value);
+                        break;
+                    case NodeKind::Identifier: {
+                        if (declared.count(n->value) ||
+                            judged.count(n->value))
+                            return;
+                        judged.insert(n->value);
+                        auto it = cap_scope.find(n->value);
+                        if (it != cap_scope.end()) {
+                            // Reuse capture judgement in shared mode:
+                            // the lambda body is the work root.
+                            ASTNodePtr use = n;
+                            judge_capture(use, it->second, true, lambda);
+                            return;
+                        }
+                        if (mutable_global(n->value))
+                            error("XP3015", n->span,
+                                  "shared closure `" + name +
+                                      "` touches mutable global `" + n->value +
+                                      "`: concurrent calls race on it (data "
+                                      "race)",
+                                  (uint32_t)n->value.size(),
+                                  "share through a channel, atomic or mutex; "
+                                  "immutable globals and consts may be read "
+                                  "freely");
+                        return;
+                    }
+                    default: break;
+                }
+                for (auto& c : n->children) rec(c);
+            };
+        rec(lambda);
+        (void)span;
+    };
+
+    std::function<void(const ASTNodePtr&, const Scope&,
+                       std::set<std::string>&, bool, const std::string&)>
+        walk_task;
+    std::function<void(const PulseInfo&, std::set<std::string>&)> follow_pulse =
+        [&](const PulseInfo& info, std::set<std::string>& visited) {
+            if (is_stdlib_file(info.node->span.file)) return;
+            std::string key = info.self_type + "::" + info.node->value;
+            if (!visited.insert(key).second) return;
+            walk_task(info.node, Scope{}, visited, false, info.self_type);
+        };
+    // Generic pulse whose spawn closure captures a parameter of
+    // type-parameter type: the parameter is trusted inside the
+    // generic body, so judge the concrete argument at call sites.
+    std::unordered_map<std::string,
+                       std::vector<std::pair<size_t, std::string>>>
+        generic_spawn_params;
+    for (auto& [pname, info] : pulses) {
+        if (info.tparams.empty()) continue;
+        std::set<std::string> tps(info.tparams.begin(), info.tparams.end());
+        std::function<void(const ASTNodePtr&)> scan =
+            [&](const ASTNodePtr& n) {
+                if (!n) return;
+                if (n->kind == NodeKind::CallExpr && !n->children.empty() &&
+                    n->children[0] &&
+                    n->children[0]->kind == NodeKind::Identifier) {
+                    auto sp = kSpawn.find(n->children[0]->value);
+                    size_t ai = sp == kSpawn.end() ? 0 : 1 + sp->second.arg;
+                    if (sp != kSpawn.end() && ai < n->children.size() &&
+                        n->children[ai] &&
+                        n->children[ai]->kind == NodeKind::LambdaExpr) {
+                        std::set<std::string> used;
+                        std::function<void(const ASTNodePtr&)> ids =
+                            [&](const ASTNodePtr& m) {
+                                if (!m) return;
+                                if (m->kind == NodeKind::Identifier)
+                                    used.insert(m->value);
+                                for (auto& c : m->children) ids(c);
+                            };
+                        ids(n->children[ai]);
+                        for (size_t i = 0; i < info.params.size(); i++) {
+                            if (!used.count(info.params[i].first)) continue;
+                            for (auto& tp : tps)
+                                if (info.params[i].second == tp ||
+                                    info.params[i].second.find("<" + tp + ">") !=
+                                        std::string::npos ||
+                                    info.params[i].second.find("<" + tp + ",") !=
+                                        std::string::npos ||
+                                    info.params[i].second.find(", " + tp + ">") !=
+                                        std::string::npos)
+                                    generic_spawn_params[pname].push_back({i, tp});
+                        }
+                    }
+                }
+                for (auto& c : n->children) scan(c);
+            };
+        scan(info.node);
+    }
+    std::function<void(const ASTNodePtr&, const Scope&)> check_generic_call =
+        [&](const ASTNodePtr& call, const Scope& scope) {
+            if (!call || call->children.empty() || !call->children[0] ||
+                call->children[0]->kind != NodeKind::Identifier)
+                return;
+            auto git = generic_spawn_params.find(call->children[0]->value);
+            if (git == generic_spawn_params.end()) return;
+            auto pit = pulses.find(call->children[0]->value);
+            if (pit == pulses.end()) return;
+            for (auto& [pi, tp] : git->second) {
+                if (1 + pi >= call->children.size()) continue;
+                auto& arg = call->children[1 + pi];
+                std::string arg_type = infer_type(arg, scope);
+                std::string bound = arg_type;
+                std::string ptype = pit->second.params[pi].second;
+                if (ptype != tp) {
+                    // Vec<T> / Wrap<T>: bind T from the argument's
+                    // matching type argument position.
+                    std::string ph, ah;
+                    auto pargs = split_type_args(ptype, ph);
+                    auto aargs = split_type_args(arg_type, ah);
+                    bound = "";
+                    for (size_t i = 0; i < pargs.size() && i < aargs.size(); i++)
+                        if (fntype::trim(pargs[i]) == tp) bound = aargs[i];
+                }
+                if (bound.empty()) continue;
+                Binding b;
+                b.type = bound;
+                ASTNodePtr use = arg->kind == NodeKind::Identifier
+                                     ? arg
+                                     : call->children[0];
+                // Judge with the argument's span/name shape.
+                if (arg->kind == NodeKind::Identifier)
+                    judge_capture(arg, b, false, nullptr);
+                else {
+                    Summary s = summary_of(bound);
+                    if (!s.send)
+                        error("XP3016", arg->span,
+                              "argument of type `" + bound + "` to `" +
+                                  call->children[0]->value +
+                                  "` is captured by a child task inside it "
+                                  "and is not Send (" +
+                                  s.send_why + ")",
+                              1,
+                              "pass a Send value, or restructure so the "
+                              "child captures a snapshot of safe data");
+                    else if (!s.sync)
+                        error("XP3019", arg->span,
+                              "argument of type `" + bound + "` to `" +
+                                  call->children[0]->value +
+                                  "` is captured by a child task inside it "
+                                  "and is not Sync (" +
+                                  s.sync_why + ")",
+                              1,
+                              "pass scalars or immutable data, or share "
+                              "through a channel, atomic or mutex");
+                }
+                (void)use;
+            }
         };
 
-    // General walk: find spawn sites and contract call sites.
-    walk = [&](const ASTNodePtr& n, Scope scope,
-               std::set<std::string>& visited) {
+    // Walk a task body: `enclosing` is the parent scope whose
+    // bindings a closure literal captures (empty for a named
+    // pulse, whose parameters are its own). Locals declared in
+    // the body are tracked with inferred types so a nested
+    // spawn is judged against real types, not `auto`.
+    walk_task = [&](const ASTNodePtr& root, const Scope& enclosing,
+                    std::set<std::string>& visited, bool shared,
+                    const std::string& self_type) {
+        Scope locals;
+        if (root && (root->kind == NodeKind::PulseDecl ||
+                     root->kind == NodeKind::AsyncPulseDecl ||
+                     root->kind == NodeKind::MethodDecl ||
+                     root->kind == NodeKind::LambdaExpr))
+            for (auto& c : root->children)
+                if (c && c->kind == NodeKind::FieldDecl && !c->value.empty()) {
+                    Binding b;
+                    b.type = c->value == "self" ? self_type : c->extra;
+                    b.is_param = true;
+                    locals[c->value] = b;
+                }
+        // `self` is a local of a named method body, but a
+        // capture when the task body is a closure literal.
+        if (!self_type.empty() && !locals.count("self") && root &&
+            root->kind != NodeKind::LambdaExpr) {
+            Binding b;
+            b.type = self_type;
+            b.is_param = true;
+            locals["self"] = b;
+        }
+        std::function<void(const ASTNodePtr&)> rec =
+            [&](const ASTNodePtr& n) {
+                if (!n) return;
+                switch (n->kind) {
+                    case NodeKind::FieldDecl:
+                        return;
+                    case NodeKind::AtomDecl:
+                    case NodeKind::ShadowDecl: {
+                        for (auto& c : n->children) rec(c);
+                        if (!n->value.empty()) {
+                            Scope merged = enclosing;
+                            for (auto& [k, v] : locals) merged[k] = v;
+                            locals[n->value] = binding_of(n, merged);
+                        }
+                        return;
+                    }
+                    case NodeKind::AssignExpr: {
+                        for (auto& c : n->children) rec(c);
+                        if (n->children.size() >= 2 && n->children[0] &&
+                            n->children[0]->kind == NodeKind::Identifier &&
+                            (n->value == "=" || n->value.empty())) {
+                            Scope merged = enclosing;
+                            for (auto& [k, v] : locals) merged[k] = v;
+                            Binding b;
+                            b.type = infer_type(n->children[1], merged);
+                            if (n->children[1]->kind == NodeKind::LambdaExpr) {
+                                b.lambda = n->children[1];
+                                b.lambda_scope =
+                                    std::make_shared<Scope>(merged);
+                            }
+                            auto old = locals.find(n->children[0]->value);
+                            if (b.type.empty() && old != locals.end())
+                                b.type = old->second.type;
+                            locals[n->children[0]->value] = b;
+                        }
+                        return;
+                    }
+                    case NodeKind::ForStmt: {
+                        for (auto& c : n->children) rec(c);
+                        if (!n->value.empty() && !locals.count(n->value)) {
+                            Binding b;
+                            b.type = "auto";
+                            locals[n->value] = b;
+                        }
+                        return;
+                    }
+                    case NodeKind::TupleDestructure: {
+                        if (!n->children.empty()) rec(n->children.back());
+                        for (size_t i = 0; i + 1 < n->children.size(); i++)
+                            if (n->children[i] &&
+                                !n->children[i]->value.empty())
+                                locals[n->children[i]->value] = Binding{"auto"};
+                        return;
+                    }
+                    case NodeKind::ProbeArm: {
+                        auto it = n->attrs.find("bindings");
+                        if (it != n->attrs.end()) {
+                            std::string s = it->second;
+                            size_t j = 0;
+                            while (j < s.size()) {
+                                size_t comma = s.find(',', j);
+                                std::string b = s.substr(
+                                    j, comma == std::string::npos
+                                           ? std::string::npos
+                                           : comma - j);
+                                size_t colon = b.find(':');
+                                std::string btype = colon == std::string::npos
+                                                        ? "auto"
+                                                        : b.substr(colon + 1);
+                                if (colon != std::string::npos)
+                                    b = b.substr(0, colon);
+                                if (!b.empty())
+                                    locals[b] = Binding{btype};
+                                j = comma == std::string::npos
+                                        ? s.size() : comma + 1;
+                            }
+                        }
+                        break;
+                    }
+                    case NodeKind::Identifier: {
+                        if (locals.count(n->value)) return;
+                        auto enc = enclosing.find(n->value);
+                        if (enc != enclosing.end()) {
+                            judge_capture(n, enc->second, shared, root);
+                            return;
+                        }
+                        if (mutable_global(n->value)) {
+                            error("XP3015", n->span,
+                                  "task/Echo child touches mutable global `" +
+                                      n->value +
+                                      "`: the parent may write it "
+                                      "concurrently (data race)",
+                                  (uint32_t)n->value.size(),
+                                  "pass a snapshot copy into the child, or "
+                                  "share through a channel, atomic or mutex; "
+                                  "immutable globals and consts may be read "
+                                  "freely");
+                            return;
+                        }
+                        auto g = global_types.find(n->value);
+                        if (g != global_types.end()) {
+                            Summary s = summary_of(g->second);
+                            if (!s.sync)
+                                error("XP3019", n->span,
+                                      "task/Echo child reads global `" +
+                                          n->value + "` of type `" + g->second +
+                                          "`, which is not Sync (" +
+                                          s.sync_why + ")",
+                                      (uint32_t)n->value.size(),
+                                      "make the global immutable scalar/str "
+                                      "data, or share through a channel, "
+                                      "atomic or mutex");
+                        }
+                        return;
+                    }
+                    case NodeKind::CallExpr: {
+                        if (n->children.empty() || !n->children[0]) break;
+                        auto& callee = n->children[0];
+                        Scope merged = enclosing;
+                        for (auto& [k, v] : locals) merged[k] = v;
+                        if (callee->kind == NodeKind::Identifier) {
+                            const std::string& cname = callee->value;
+                            auto sp = kSpawn.find(cname);
+                            if (sp != kSpawn.end()) {
+                                size_t ai = 1 + sp->second.arg;
+                                for (size_t i = 1; i < n->children.size(); i++) {
+                                    auto& arg = n->children[i];
+                                    if (i != ai || !arg) {
+                                        rec(arg);
+                                        continue;
+                                    }
+                                    if (arg->kind == NodeKind::LambdaExpr) {
+                                        std::set<std::string> vis = visited;
+                                        walk_task(arg, merged, vis,
+                                                  sp->second.shared, self_type);
+                                    } else if (arg->kind ==
+                                               NodeKind::Identifier) {
+                                        auto bit = merged.find(arg->value);
+                                        if (bit != merged.end() &&
+                                            bit->second.lambda) {
+                                            std::set<std::string> vis = visited;
+                                            walk_task(
+                                                bit->second.lambda,
+                                                bit->second.lambda_scope
+                                                    ? *bit->second.lambda_scope
+                                                    : merged,
+                                                vis, sp->second.shared,
+                                                self_type);
+                                        } else {
+                                            auto pit = pulses.find(arg->value);
+                                            if (pit != pulses.end())
+                                                follow_pulse(pit->second,
+                                                             visited);
+                                            // Forwarded through a parameter:
+                                            // trusted boundary (honest limit).
+                                        }
+                                    } else {
+                                        rec(arg);
+                                    }
+                                }
+                                return;
+                            }
+                            check_generic_call(n, merged);
+                            // FFI thread clause enforcement in a child.
+                            auto xit = externs.find(cname);
+                            if (xit != externs.end() &&
+                                !is_stdlib_file(xit->second->span.file)) {
+                                auto cit = contracts.find(cname);
+                                if (cit != contracts.end()) {
+                                    for (auto& cl : cit->second)
+                                        if (cl.name == "thread" &&
+                                            cl.args.size() == 1 &&
+                                            (cl.args[0] == "main" ||
+                                             cl.args[0] == "unsafe"))
+                                            error(
+                                                "XP3017", callee->span,
+                                                "extern pulse `" + cname +
+                                                    "` declares thread(" +
+                                                    cl.args[0] +
+                                                    ") in its FFI contract but "
+                                                    "is called from a child "
+                                                    "task",
+                                                (uint32_t)cname.size(),
+                                                "call it on the main task, or "
+                                                "declare thread(safe) only if "
+                                                "the foreign code really is "
+                                                "thread-safe");
+                                } else {
+                                    bool risky = is_raw_ptr(xit->second->extra2);
+                                    for (auto& c : xit->second->children)
+                                        if (c && c->kind == NodeKind::FieldDecl &&
+                                            (is_raw_ptr(c->extra) ||
+                                             fntype::is_c_callback_type(
+                                                 fntype::strip_qualifiers(
+                                                     c->extra))))
+                                            risky = true;
+                                    if (risky)
+                                        warning(
+                                            "XP3018", callee->span,
+                                            "extern pulse `" + cname +
+                                                "` crosses a pointer or "
+                                                "callback with no FFI "
+                                                "contract and is called from "
+                                                "a child task, so its "
+                                                "thread-safety is undeclared",
+                                            (uint32_t)cname.size(),
+                                            "declare `contract { ... "
+                                            "thread(safe) }` if the foreign "
+                                            "code is thread-safe");
+                                }
+                            }
+                            auto pit = pulses.find(cname);
+                            if (pit != pulses.end() &&
+                                pit->second.self_type.empty())
+                                follow_pulse(pit->second, visited);
+                        } else if (callee->kind == NodeKind::MemberExpr &&
+                                   !callee->children.empty()) {
+                            // Method call: follow the impl body so a
+                            // flux touch / thread(main) FFI call in a
+                            // method is judged like inline code.
+                            std::string recv_type =
+                                infer_type(callee->children[0], merged);
+                            std::string bare = bare_type_name(recv_type);
+                            auto mit = methods.find(bare + "::" + callee->value);
+                            if (mit != methods.end()) {
+                                follow_pulse(mit->second, visited);
+                            } else {
+                                auto bit = methods_by_name.find(callee->value);
+                                if (bit != methods_by_name.end() &&
+                                    bit->second.size() == 1)
+                                    follow_pulse(bit->second[0], visited);
+                            }
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                for (auto& c : n->children) rec(c);
+            };
+        rec(root);
+    };
+
+    // General walk with sequential scope threading: find spawn
+    // sites, FFI contract call sites and generic instantiations.
+    std::function<void(const ASTNodePtr&, Scope&, const std::string&)>
+        thread_locals = [&](const ASTNodePtr& n, Scope& scope,
+                            const std::string& self_type) {
         if (!n) return;
+        if (n->kind == NodeKind::ImplDecl) {
+            std::string recv = n->extra.substr(0, n->extra.find('<'));
+            size_t cc = recv.rfind("::");
+            if (cc != std::string::npos) recv = recv.substr(cc + 2);
+            for (auto& c : n->children) thread_locals(c, scope, recv);
+            return;
+        }
         if (n->kind == NodeKind::PulseDecl ||
-            n->kind == NodeKind::AsyncPulseDecl) {
+            n->kind == NodeKind::AsyncPulseDecl ||
+            n->kind == NodeKind::MethodDecl) {
             Scope inner;
             for (auto& c : n->children) {
                 if (!c) continue;
-                if (c->kind == NodeKind::FieldDecl && !c->value.empty())
-                    inner[c->value] = Binding{c->extra, nullptr};
-                else
-                    walk(c, inner, visited);
+                if (c->kind == NodeKind::FieldDecl && !c->value.empty()) {
+                    Binding b;
+                    b.type = c->value == "self" ? self_type : c->extra;
+                    b.is_param = true;
+                    inner[c->value] = b;
+                } else {
+                    thread_locals(c, inner, self_type);
+                }
             }
             return;
         }
         if (n->kind == NodeKind::Block) {
-            for (auto& c : n->children) walk(c, scope, visited);
+            Scope inner = scope;
+            for (auto& c : n->children) thread_locals(c, inner, self_type);
             return;
         }
-        if (n->kind == NodeKind::AtomDecl ||
-            n->kind == NodeKind::ShadowDecl) {
-            for (auto& c : n->children) walk(c, scope, visited);
-            return; // binding added by the enclosing block walk below
+        if ((n->kind == NodeKind::AtomDecl ||
+             n->kind == NodeKind::ShadowDecl ||
+             n->kind == NodeKind::ConstDecl ||
+             n->kind == NodeKind::FluxDecl) && !n->value.empty()) {
+            for (auto& c : n->children) thread_locals(c, scope, self_type);
+            scope[n->value] = binding_of(n, scope);
+            return;
+        }
+        if (n->kind == NodeKind::AssignExpr && n->children.size() >= 2) {
+            thread_locals(n->children[1], scope, self_type);
+            if (n->children[0] &&
+                n->children[0]->kind == NodeKind::Identifier &&
+                (n->value == "=" || n->value.empty())) {
+                Binding b;
+                b.type = infer_type(n->children[1], scope);
+                if (n->children[1]->kind == NodeKind::LambdaExpr) {
+                    b.lambda = n->children[1];
+                    b.lambda_scope = std::make_shared<Scope>(scope);
+                } else if (n->children[1]->kind == NodeKind::Identifier) {
+                    auto src = scope.find(n->children[1]->value);
+                    if (src != scope.end()) {
+                        b.lambda = src->second.lambda;
+                        b.lambda_scope = src->second.lambda_scope;
+                    }
+                }
+                auto old = scope.find(n->children[0]->value);
+                if (b.type.empty() && old != scope.end())
+                    b.type = old->second.type;
+                scope[n->children[0]->value] = b;
+            }
+            return;
         }
         if (n->kind == NodeKind::LambdaExpr) {
             Scope inner = scope;
             for (auto& c : n->children) {
                 if (!c) continue;
-                if (c->kind == NodeKind::FieldDecl && !c->value.empty())
-                    inner[c->value] = Binding{c->extra, nullptr};
-                else
-                    walk(c, inner, visited);
+                if (c->kind == NodeKind::FieldDecl && !c->value.empty()) {
+                    Binding b;
+                    b.type = c->extra;
+                    b.is_param = true;
+                    inner[c->value] = b;
+                } else {
+                    thread_locals(c, inner, self_type);
+                }
             }
             return;
         }
@@ -5982,38 +6770,78 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
             n->children[0]->kind == NodeKind::Identifier) {
             const std::string& callee = n->children[0]->value;
             auto sp = kSpawn.find(callee);
+            if (sp != kSpawn.end() && is_stdlib_file(n->span.file)) {
+                // Stdlib internals are the trusted implementation
+                // layer: task_map_int/echo_* forward the caller's
+                // work closure into task_spawn, and that closure
+                // is judged Sync/Send at the user's call site.
+                for (auto& c : n->children) thread_locals(c, scope, self_type);
+                return;
+            }
             if (sp != kSpawn.end()) {
-                size_t ai = 1 + sp->second;
+                size_t ai = 1 + sp->second.arg;
                 for (size_t i = 1; i < n->children.size(); i++) {
                     auto& arg = n->children[i];
                     if (i != ai || !arg) {
-                        walk(arg, scope, visited);
+                        thread_locals(arg, scope, self_type);
                         continue;
+                    }
+                    // EchoAgg result crosses back to the parent:
+                    // its type must be Send/Sync too.
+                    if ((callee == "echo_agg_spawn" ||
+                         callee == "echo_agg_spawn_cancellable") &&
+                        arg->kind == NodeKind::LambdaExpr &&
+                        !arg->extra2.empty()) {
+                        Summary s = summary_of(arg->extra2);
+                        if (!s.send)
+                            error("XP3016", arg->span,
+                                  "Echo result type `" + arg->extra2 +
+                                      "` crosses back from the child task "
+                                      "and is not Send (" +
+                                      s.send_why + ")",
+                                  1,
+                                  "return Send data (scalars, str, "
+                                  "aggregates of Send fields) from the "
+                                  "child");
+                        else if (!s.sync)
+                            error("XP3019", arg->span,
+                                  "Echo result type `" + arg->extra2 +
+                                      "` crosses back from the child task "
+                                      "and is not Sync (" +
+                                      s.sync_why + ")",
+                                  1,
+                                  "return scalars, str, or aggregates "
+                                  "without closure/raw-pointer fields");
                     }
                     if (arg->kind == NodeKind::LambdaExpr) {
                         std::set<std::string> vis;
-                        walk_task(arg, scope, vis);
+                        walk_task(arg, scope, vis, sp->second.shared,
+                                  self_type);
                     } else if (arg->kind == NodeKind::Identifier) {
                         auto bit = scope.find(arg->value);
                         if (bit != scope.end() && bit->second.lambda) {
                             std::set<std::string> vis;
-                            walk_task(bit->second.lambda, scope, vis);
+                            walk_task(bit->second.lambda,
+                                      bit->second.lambda_scope
+                                          ? *bit->second.lambda_scope
+                                          : scope,
+                                      vis, sp->second.shared, self_type);
                         } else {
                             auto pit = pulses.find(arg->value);
-                            if (pit != pulses.end() &&
-                                !is_stdlib_file(pit->second->span.file)) {
-                                std::set<std::string> vis{arg->value};
-                                walk_task(pit->second, Scope{}, vis);
+                            if (pit != pulses.end()) {
+                                std::set<std::string> vis;
+                                follow_pulse(pit->second, vis);
                             }
                             // A closure forwarded through a parameter
                             // is a trusted boundary (honest limit).
                         }
                     } else {
-                        walk(arg, scope, visited);
+                        thread_locals(arg, scope, self_type);
                     }
                 }
                 return;
             }
+            check_generic_call(n, scope);
             // FFI contract call-site proof (XP3017).
             auto cit = contracts.find(callee);
             if (cit != contracts.end()) {
@@ -6061,86 +6889,10 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
                 }
             }
         }
-        for (auto& c : n->children) walk(c, scope, visited);
+        for (auto& c : n->children) thread_locals(c, scope, self_type);
     };
-
-    // Block walk needs sequential scope: re-walk top level and
-    // pulse bodies through a scope-threading variant. The generic
-    // walk above copies scope per node; declarations are threaded
-    // by handling Block children here via a wrapper: simplest is
-    // to pre-thread by walking with an explicit stack of scopes
-    // is overkill — instead, run walk() and rely on parameter
-    // scope (the ref/mut_ref capture case) plus lambda-literal
-    // bindings recorded during a first sequential pass per pulse.
-    // (Local ref bindings are the remaining case; record them.)
-    std::function<void(const ASTNodePtr&, Scope&)> thread_locals =
-        [&](const ASTNodePtr& n, Scope& scope) {
-            if (!n) return;
-            if (n->kind == NodeKind::Block) {
-                Scope inner = scope;
-                for (auto& c : n->children) thread_locals(c, inner);
-                return;
-            }
-            if ((n->kind == NodeKind::AtomDecl ||
-                 n->kind == NodeKind::ShadowDecl) && !n->value.empty()) {
-                for (auto& c : n->children) thread_locals(c, scope);
-                Binding b;
-                b.type = n->extra;
-                if (b.type.empty() && !n->children.empty() &&
-                    n->children[0]) {
-                    // Inferred binding: `shadow h = spawn Holder
-                    // {...}` has type Holder even unwritten, so
-                    // the structural Send summary can judge it.
-                    if (n->children[0]->kind == NodeKind::SpawnExpr)
-                        b.type = n->children[0]->value;
-                    else if (n->children[0]->kind ==
-                             NodeKind::Identifier) {
-                        auto src = scope.find(n->children[0]->value);
-                        if (src != scope.end()) b.type = src->second.type;
-                    }
-                }
-                if (!n->children.empty() && n->children[0] &&
-                    n->children[0]->kind == NodeKind::LambdaExpr)
-                    b.lambda = n->children[0];
-                scope[n->value] = b;
-                return;
-            }
-            if (n->kind == NodeKind::CallExpr && !n->children.empty() &&
-                n->children[0] &&
-                n->children[0]->kind == NodeKind::Identifier &&
-                (kSpawn.count(n->children[0]->value) ||
-                 contracts.count(n->children[0]->value))) {
-                std::set<std::string> vis;
-                walk(n, scope, vis);
-                return;
-            }
-            if (n->kind == NodeKind::PulseDecl ||
-                n->kind == NodeKind::AsyncPulseDecl) {
-                Scope inner;
-                for (auto& c : n->children) {
-                    if (!c) continue;
-                    if (c->kind == NodeKind::FieldDecl && !c->value.empty())
-                        inner[c->value] = Binding{c->extra, nullptr};
-                    else
-                        thread_locals(c, inner);
-                }
-                return;
-            }
-            if (n->kind == NodeKind::LambdaExpr) {
-                Scope inner = scope;
-                for (auto& c : n->children) {
-                    if (!c) continue;
-                    if (c->kind == NodeKind::FieldDecl && !c->value.empty())
-                        inner[c->value] = Binding{c->extra, nullptr};
-                    else
-                        thread_locals(c, inner);
-                }
-                return;
-            }
-            for (auto& c : n->children) thread_locals(c, scope);
-        };
     Scope top;
-    for (auto& n : prog) thread_locals(n, top);
+    for (auto& n : prog) thread_locals(n, top, "");
 }
 
 void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {

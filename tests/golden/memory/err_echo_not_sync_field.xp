@@ -1,0 +1,9 @@
+~link "task"
+forge Job { work: pulse() -> int }
+pulse main() {
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    shadow j = spawn Job { work: || -> int { xs.push(1) return xs.len() } }
+    atom e = echo_spawn(|| -> int { return j.work() })
+    beam echo_wait(e)
+    beam xs.len()
+}

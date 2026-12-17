@@ -1,0 +1,7 @@
+~link "task"
+forge Holder { p: *mut int }
+pulse run<T>(v: T) -> int {
+    atom e = echo_spawn(|| -> int { shadow q = v return 1 })
+    return echo_wait(e)
+}
+pulse main() { shadow x = 41 shadow h = spawn Holder { p: &x } beam run(h) }

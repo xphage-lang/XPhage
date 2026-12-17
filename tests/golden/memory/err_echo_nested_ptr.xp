@@ -1,0 +1,10 @@
+~link "task"
+pulse main() {
+    atom outer = task_spawn(|| -> int {
+        shadow x = 41
+        shadow p = &x
+        atom inner = task_spawn(|| -> int { shadow q = p return 1 })
+        return task_join(inner)
+    })
+    beam task_join(outer)
+}

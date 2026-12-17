@@ -1,0 +1,9 @@
+~link "task"
+flux counter: int = 0
+forge W { n: int }
+impl W { pulse go(self) -> int { counter += 1 return counter } }
+pulse main() {
+    shadow w = spawn W { n: 0 }
+    atom e = echo_spawn(|| -> int { return w.go() })
+    beam echo_wait(e)
+}

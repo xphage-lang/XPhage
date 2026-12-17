@@ -1422,6 +1422,22 @@ check_eq "XP3016 child captures non-Send forge (raw pointer field)" "$(err_code 
 check_eq "XP3017 malformed FFI contract" "$(err_code "$DIR/memory/err_ffi_contract.xp")" "XP3017"
 check_eq "--unsafe-report shows FFI contract surface" "$("$XPHAGE" --unsafe-report "$DIR/memory/err_ffi_contract.xp" 2>/dev/null | grep -c 'ffi contracts 1')" "1"
 check_eq "--explain XP3016" "$("$XPHAGE" --explain XP3016 2>/dev/null | grep -c 'mutable alias')" "1"
+check_eq "send/sync ok: snapshot aggregate, read-only shared closure, generic Wrap, task_map, thread(safe) FFI" "$(run "$DIR/task/send_sync_ok.xp")" "57
+84"
+check_eq "XP3019 shared closure mutates captured Vec (not Sync)" "$(err_code "$DIR/memory/err_echo_not_sync_closure.xp")" "XP3019"
+check_eq "XP3019 forge closure field captured into child (not Sync)" "$(err_code "$DIR/memory/err_echo_not_sync_field.xp")" "XP3019"
+check_eq "XP3019 task_map_int work mutates capture (concurrent, not Sync)" "$(err_code "$DIR/memory/err_task_map_not_sync.xp")" "XP3019"
+check_eq "XP3016 inferred raw-pointer binding captured" "$(err_code "$DIR/memory/err_echo_inferred_ptr.xp")" "XP3016"
+check_eq "XP3016 returned non-Send forge captured" "$(err_code "$DIR/memory/err_echo_returned_not_send.xp")" "XP3016"
+check_eq "XP3016 self capture of non-Send forge in method spawn" "$(err_code "$DIR/memory/err_echo_self_not_send.xp")" "XP3016"
+check_eq "XP3016 nested spawn captures task-local raw pointer" "$(err_code "$DIR/memory/err_echo_nested_ptr.xp")" "XP3016"
+check_eq "XP3016 reassigned closure judged by latest literal" "$(err_code "$DIR/memory/err_echo_reassigned_closure.xp")" "XP3016"
+check_eq "XP3016 generic pulse instantiated with non-Send spawn capture" "$(err_code "$DIR/memory/err_echo_generic_not_send.xp")" "XP3016"
+check_eq "XP3016 concurrent HTTP handler captures mut_ref" "$(err_code "$DIR/memory/err_http_handler_capture.xp")" "XP3016"
+check_eq "XP3015 method called from child touches flux" "$(err_code "$DIR/memory/err_echo_method_flux.xp")" "XP3015"
+check_eq "XP3017 thread(main) FFI called from child via helper" "$(err_code "$DIR/memory/err_ffi_thread_main_child.xp")" "XP3017"
+check_eq "XP3017 thread(unsafe) FFI called from child" "$(err_code "$DIR/memory/err_ffi_thread_unsafe_child.xp")" "XP3017"
+check_eq "--explain XP3019" "$("$XPHAGE" --explain XP3019 2>/dev/null | grep -c 'different questions')" "1"
 
 section "Lysogen Phase 7: formal core parity finds + PGO"
 check_eq "Vec.reserve: capacity hint, no-op cases, contents intact" "$(run "$DIR/memory/vec_reserve.xp")" "0

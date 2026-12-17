@@ -238,19 +238,25 @@ pulse main() {
   `echo_scope_cancel_join(scope)` signals cooperative
   cancellation to all children first, then joins and frees
   them deterministically; no child outlives its parent scope.
-  The compiler proves the sharing side where it can see it:
-  a task/Echo child touching a mutable global or `flux` is
-  XP3015 and capturing a `ref`/`mut_ref` alias or raw pointer
-  from the parent is XP3016, while snapshot captures,
-  immutable globals/consts, channels, atomics, mutexes and
-  generational handles cross freely. An `extern` pulse may
+  The compiler derives a two-bit Send/Sync summary per type
+  (fields, elements, generic arguments and closure captures
+  recurse; no annotation): a task/Echo child touching a
+  mutable global or `flux`, also via a method, is XP3015;
+  capturing a non-Send value or a `ref`/`mut_ref` alias is
+  XP3016; sharing a non-Sync value (mutated closure
+  environment, concurrently invoked work closure mutating a
+  capture, closure-typed field) is XP3019. Snapshot captures,
+  read-only shared closures, immutable globals/consts,
+  channels, atomics, mutexes and generational handles cross
+  freely. An `extern` pulse may
   declare its boundary with a contract clause —
   `contract { nonnull(p) length(p, n) owner(caller)
   free(none) thread(safe) callback(scoped) }` (also
   `nullable`, `encoding(utf8|bytes|ascii)`,
   `callback(stored)`) — a malformed contract or a call site
   that provably violates it (literal null into `nonnull`,
-  negative length) is XP3017, and a pointer/callback extern
+  negative length, `thread(main|unsafe)` called from a child
+  task) is XP3017, and a pointer/callback extern
   with no contract warns XP3018. `~link "ffi"` provides the
   runtime side: `ffi_callback_new`/`ffi_callback_fn`/
   `ffi_callback_revoke`/`ffi_callback_free` guard a stored
@@ -262,8 +268,9 @@ pulse main() {
   file and zone. Honest limits: cancellation is cooperative
   (a child must poll its token), a panic in a child still
   exits the process, a closure forwarded through a parameter
-  and foreign code behind a contract are trusted boundaries,
-  and this is not yet a full Send/Sync proof.
+  and foreign code behind a contract are trusted boundaries;
+  the Send/Sync derivation is structural relative to those
+  leaves, not a mechanized proof.
 - Formal core and PGO (Lysogen Phase 7): a small formal core
   (`docs/formal-core.md`) defines typing/ownership rules and a
   small-step semantics for `int`/`bool`/`Vec<int>`/`unit`,

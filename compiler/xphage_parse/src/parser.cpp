@@ -1061,7 +1061,9 @@ ASTNodePtr Parser::parse_one_extern_pulse(const std::string& abi, uint32_t ln) {
             std::string args;
             if (match(LPAREN)) {
                 while (!check(RPAREN) && !check(END_OF_FILE)) {
-                    if (check(IDENTIFIER)) {
+                    // `thread(unsafe)`: unsafe is a keyword token,
+                    // but a declared contract value here.
+                    if (check(IDENTIFIER) || check(UNSAFE)) {
                         if (!args.empty()) args += ",";
                         args += advance().value;
                     } else {

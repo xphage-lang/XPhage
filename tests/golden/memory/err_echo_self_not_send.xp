@@ -1,0 +1,9 @@
+~link "task"
+forge Counter { p: *mut int }
+impl Counter {
+    pulse run(self) -> int {
+        atom e = echo_spawn(|| -> int { shadow q = self return 1 })
+        return echo_wait(e)
+    }
+}
+pulse main() { shadow x = 1 shadow c = spawn Counter { p: &x } beam c.run() }

@@ -39,6 +39,18 @@ of the release notes, not an afterthought.
   capture whose type contains a raw pointer or ref/mut_ref
   anywhere inside (forge/enum fields, collection elements)
   is XP3016, inferred with no annotation.
+- Send/Sync proof completed to a two-bit structural summary:
+  Sync is judged where sharing really happens (XP3019 — a
+  closure environment mutating captures shared between tasks,
+  `task_map_int`/concurrent-HTTP work closures mutating a
+  capture, closure-typed fields), method calls from a child
+  are followed for mutable-global touches (XP3015), inferred/
+  returned/`self`/nested/reassigned and generic-instantiated
+  captures are judged by their real types (XP3016), and an FFI
+  `thread(main|unsafe)` contract called from a child task is
+  XP3017 (`thread(unsafe)` now parses). A closure forwarded
+  through a parameter and foreign code behind a contract
+  remain trusted boundaries.
 
 ### Fixed
 

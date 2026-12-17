@@ -537,8 +537,9 @@ const Explanation kExplanations[] = {
      "immutable globals and consts may be read freely. Share\n"
      "changing state through a channel, atomic, mutex or\n"
      "generational handle instead. This is a compile-time\n"
-     "proof for the shapes the compiler can see, not a full\n"
-     "Send/Sync type system."},
+     "proof for the shapes the compiler can see; a closure\n"
+     "forwarded through a parameter and foreign code behind\n"
+     "a contract remain trusted boundaries."},
     {"XP3016", "mutable alias or raw pointer captured by a task",
      "Closures capture snapshot copies, so ordinary values cross\n"
      "into a child task safely. A `ref`/`mut_ref` capture is\n"
@@ -567,7 +568,23 @@ const Explanation kExplanations[] = {
      "existing bindings keep building; declare the contract\n"
      "and wrap the call in a safe pulse (Engine zone or\n"
      "stdlib), using the `ffi` module's callback guard when\n"
-     "foreign code stores the callback."}
+     "foreign code stores the callback."},
+    {"XP3019", "value shared with a task is not Sync",
+     "Send and Sync are different questions. A snapshot copy\n"
+     "crossing into one child task must be Send; a value that\n"
+     "stays shared with the parent — a closure environment\n"
+     "called from several tasks, a work closure invoked\n"
+     "concurrently (task_map_int, the concurrent HTTP handler),\n"
+     "a closure-typed field, an immutable global — must be\n"
+     "Sync: safe to share between threads. Closure environments\n"
+     "are shared by snapshot copies and may mutate captures, so\n"
+     "a closure that mutates a captured aggregate or scalar is\n"
+     "not Sync, while one capturing only scalars, str or\n"
+     "read-only data is. The compiler derives both properties\n"
+     "structurally from fields, elements and captures; no\n"
+     "annotation is written. Spawn the closure directly (its\n"
+     "captures are then judged as Send), capture immutable\n"
+     "data, or share through a channel, atomic or mutex."}
 };
 
 } // namespace

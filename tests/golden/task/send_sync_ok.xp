@@ -1,0 +1,14 @@
+~link "task"
+extern "C" pulse abs(n: int) -> int contract { thread(safe) }
+forge Wrap<T> { v: T }
+pulse main() {
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    xs.push(10) xs.push(32)
+    shadow w: Wrap<Vec<int>> = spawn Wrap<Vec<int>> { v: xs }
+    atom reader = || -> int { return xs.len() + xs.get(0) }
+    atom a = task_spawn(|| -> int { return reader() + w.v.get(1) + abs(0 - 1) })
+    atom b = task_spawn(|| -> int { return reader() })
+    beam task_join(a) + task_join(b)
+    shadow doubled = task_map_int(xs, |x: int| -> int { return x * 2 })
+    beam doubled.get(0) + doubled.get(1)
+}

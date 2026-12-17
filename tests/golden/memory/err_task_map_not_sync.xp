@@ -1,0 +1,8 @@
+~link "task"
+pulse main() {
+    shadow xs: Vec<int> = spawn Vec<int> {}
+    xs.push(1)
+    shadow seen: Vec<int> = spawn Vec<int> {}
+    shadow out = task_map_int(xs, |x: int| -> int { seen.push(x) return x })
+    beam out.len()
+}

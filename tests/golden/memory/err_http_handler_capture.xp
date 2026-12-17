@@ -1,0 +1,6 @@
+~link "net"
+pulse serve(srv: HttpServer, v: mut_ref Vec<int>) -> int {
+    atom r = http_server_serve_concurrent(srv, |ex: HttpExchange| -> int { v.push(1) return 0 }, 1)
+    return 0
+}
+pulse main() { beam 1 }
