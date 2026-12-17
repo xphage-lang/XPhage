@@ -7304,32 +7304,65 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
     for (auto& n : prog) thread_locals(n, top, "");
 }
 
-// ── Polonius-style loan liveness (XP3020) ────────────────────
+// ── Polonius-style loan solver (XP3020) ──────────────────────
 // Research basis: Polonius loan analysis (official book,
 // rust-lang.github.io/polonius/rules/loans.html and
 // relations.html) and Matsakis, "Polonius revisited, part 1"
 // (2023). An origin is the set of loans a reference may have
-// come from; a loan flows along the CFG while its origin is
-// live, stops where it is killed, and a live loan that is
-// invalidated by a conflicting access is an error. XPhage
-// specialises that rule to its snapshot-binding semantics:
-// a local ref/mut_ref binding is a loan over an origin place
-// set, live until its last use on each path (backward
-// liveness: branches join by union, loops by fixpoint), and
-// killed by reassignment of the binding. Mutating the origin
-// while the loan is live afterwards, or mutating through a
-// local mut_ref loan (a snapshot copy — the write would be
-// silently lost), is XP3020. This is location-sensitive loan
-// liveness, not a full origin/subset solver: conditional
-// origins through calls use the summary return sources, and
-// anything unprovable (closure capture, unknown callee)
-// keeps the loan live to the end of its scope.
+// come from; subset relations between origins are closed
+// transitively (Polonius rules R1–R3 in our AST-point form),
+// loans flow along program points while their origin is
+// live, stop where killed, and a live loan invalidated by a
+// conflicting access is an error. XPhage specialises that to
+// its snapshot-binding semantics: each local ref/mut_ref
+// binding is a loan with its own origin id; a reborrow or a
+// conditional origin through calls adds a subset edge from
+// the source origin into the loan's origin instead of copying
+// place strings, and the solver closes the subset graph by
+// fixpoint to get each loan's origin place set. Names are
+// resolved to binding identities in a forward scope walk, so
+// a shadowed loan in an inner scope is a distinct loan from
+// the outer one it shadows (and a shadowed origin place does
+// not alias the outer place). Liveness is backward and
+// location-sensitive: branches join by union, loops by
+// fixpoint, reassignment kills. Mutating the origin while
+// the loan is live afterwards, or mutating through a local
+// mut_ref loan (a snapshot copy — the write would be
+// silently lost), is XP3020. Honest bound: subset edges are
+// body-wide (not per-point as in MIR Polonius) and points
+// are AST statements, not a CFG; anything unprovable
+// (closure capture, unknown callee) keeps the loan live to
+// the end of its scope.
 void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
+    struct Origin {
+        int id = -1;
+        int binding = 0;      // binding identity of the root
+        std::string suffix;   // ".field", "[0]", "[]" …
+        std::string display;  // place as written, for messages
+        bool local = false;   // root is a local binding
+    };
     struct Loan {
         std::string name;
-        std::set<std::string> origins; // place paths
+        int origin = -1;      // this loan's origin id
         bool mut = false;
         Span span;
+        int lambda_depth = 0;
+        std::set<int> places; // origin ids, after subset closure
+    };
+    struct Binding {
+        int id = 0;
+        int loan = -1;
+        bool is_param = false;
+    };
+    struct ResolvedPlace {
+        bool ok = false;
+        int binding = 0;
+        int root_loan = -1;
+        bool root_is_param = false;
+        bool root_is_local = false;
+        std::string suffix;
+        std::string display;
+        std::string root;
     };
     // Place path of an expression, "" when not a place. A
     // dynamic index becomes "[]" so it overlaps any element.
@@ -7351,10 +7384,10 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
         }
         return "";
     };
-    auto places_overlap = [](const std::string& a, const std::string& b) {
-        if (a.empty() || b.empty()) return false;
-        if (lys_paths_alias(a, b)) return true;
-        // Dynamic index overlaps a concrete element and vice versa.
+    auto suffixes_overlap = [](const std::string& a,
+                               const std::string& b) {
+        // Same binding: paths overlap when one prefixes the
+        // other at a path boundary, dynamic index wildcards.
         auto norm = [](std::string p) {
             size_t i = 0;
             while ((i = p.find('[', i)) != std::string::npos) {
@@ -7365,7 +7398,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
             }
             return p;
         };
-        return lys_paths_alias(norm(a), norm(b));
+        return lys_paths_alias("x" + norm(a), "x" + norm(b));
     };
 
     std::function<void(const ASTNodePtr&)> visit_decl =
@@ -7374,368 +7407,599 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
         if ((n->kind == NodeKind::PulseDecl ||
              n->kind == NodeKind::AsyncPulseDecl ||
              n->kind == NodeKind::MethodDecl) && !n->value.empty()) {
-            // Collect loans in this body (not nested pulses).
+            std::vector<Origin> origins;
+            std::map<std::pair<int, std::string>, int> place_origin;
+            std::vector<std::pair<int, int>> subset; // from -> into
             std::vector<Loan> loans;
-            std::map<std::string, size_t> loan_by_name;
-            std::function<void(const ASTNodePtr&)> collect =
+            std::map<const ASTNode*, ResolvedPlace> resolved;
+            std::map<const ASTNode*, int> use_loan;   // identifier
+            std::map<const ASTNode*, int> decl_loan;  // decl node
+            int next_binding = 1;
+            std::map<std::string, int> global_binding;
+            auto new_origin = [&]() {
+                Origin o;
+                o.id = (int)origins.size();
+                origins.push_back(o);
+                return o.id;
+            };
+            std::function<int(const ResolvedPlace&)> origin_for_place =
+                [&](const ResolvedPlace& rp) {
+                auto key = std::make_pair(rp.binding, rp.suffix);
+                auto it = place_origin.find(key);
+                if (it != place_origin.end()) return it->second;
+                int id = new_origin();
+                origins[id].binding = rp.binding;
+                origins[id].suffix = rp.suffix;
+                origins[id].display = rp.display;
+                origins[id].local = rp.root_is_local;
+                place_origin[key] = id;
+                return id;
+            };
+            // Origin ids an expression's borrow may come from:
+            // a place (through a loan: the loan origin's places
+            // with the sub-place appended), or a call whose
+            // summary return sources name argument expressions
+            // (recursively, so conditional origins compose
+            // through two calls).
+            std::function<void(const ASTNodePtr&, int)> expr_flows_into =
+                [&](const ASTNodePtr& e, int into) {
+                if (!e) return;
+                auto rit = resolved.find(e.get());
+                if (rit != resolved.end() && rit->second.ok) {
+                    const ResolvedPlace& rp = rit->second;
+                    if (rp.root_loan >= 0) {
+                        // Reborrow: subset edge from each place
+                        // origin of the source loan (suffix
+                        // appended) into this origin. The source
+                        // loan's places are its subset closure so
+                        // far; loans are created in program order
+                        // and a reborrow only names earlier loans.
+                        int src = loans[rp.root_loan].origin;
+                        std::set<int> src_places;
+                        // closure of src over current edges
+                        std::set<int> seen{src};
+                        std::vector<int> work{src};
+                        while (!work.empty()) {
+                            int cur = work.back(); work.pop_back();
+                            if (!origins[cur].display.empty())
+                                src_places.insert(cur);
+                            for (auto& ed : subset)
+                                if (ed.second == cur &&
+                                    seen.insert(ed.first).second)
+                                    work.push_back(ed.first);
+                        }
+                        for (int pid : src_places) {
+                            ResolvedPlace sub;
+                            sub.ok = true;
+                            sub.binding = origins[pid].binding;
+                            sub.suffix = origins[pid].suffix + rp.suffix;
+                            sub.display = origins[pid].display + rp.suffix;
+                            sub.root_is_local = origins[pid].local;
+                            subset.push_back(
+                                {origin_for_place(sub), into});
+                        }
+                    } else {
+                        subset.push_back({origin_for_place(rp), into});
+                    }
+                    return;
+                }
+                if (e->kind == NodeKind::CallExpr &&
+                    !e->children.empty()) {
+                    CallInfo info = call_info_of(e);
+                    if (info.summary && info.summary->known) {
+                        for (int idx :
+                             info.summary->return_param_sources)
+                            if (idx >= 0 &&
+                                (size_t)idx + 1 < e->children.size())
+                                expr_flows_into(e->children[idx + 1],
+                                                into);
+                        if (info.summary->return_self &&
+                            e->children[0]->kind ==
+                                NodeKind::MemberExpr &&
+                            !e->children[0]->children.empty())
+                            expr_flows_into(
+                                e->children[0]->children[0], into);
+                    }
+                }
+            };
+
+            // Forward scope walk: resolve names to binding
+            // identities, create loans and subset edges.
+            std::map<std::string, std::vector<Binding>> scope;
+            auto lookup = [&](const std::string& name)
+                -> const Binding* {
+                auto it = scope.find(name);
+                if (it == scope.end() || it->second.empty())
+                    return nullptr;
+                return &it->second.back();
+            };
+            auto snapshot = [&]() {
+                std::map<std::string, size_t> snap;
+                for (auto& kv : scope) snap[kv.first] = kv.second.size();
+                return snap;
+            };
+            auto restore = [&](const std::map<std::string, size_t>& snap) {
+                for (auto& kv : scope) {
+                    auto it = snap.find(kv.first);
+                    size_t keep = it == snap.end() ? 0 : it->second;
+                    if (kv.second.size() > keep)
+                        kv.second.resize(keep);
+                }
+            };
+            int lambda_depth = 0;
+            std::function<void(const ASTNodePtr&)> walk =
                 [&](const ASTNodePtr& m) {
                 if (!m) return;
                 if (m != n && (m->kind == NodeKind::PulseDecl ||
                                m->kind == NodeKind::AsyncPulseDecl ||
                                m->kind == NodeKind::MethodDecl))
                     return;
-                if ((m->kind == NodeKind::AtomDecl ||
-                     m->kind == NodeKind::ShadowDecl) &&
-                    !m->value.empty() && !m->children.empty()) {
-                    std::string q = qualifier_of(m->extra);
-                    if (q == "ref" || q == "mut_ref") {
-                        Loan loan;
-                        loan.name = m->value;
-                        loan.mut = q == "mut_ref";
-                        loan.span = m->span;
-                        auto& init = m->children[0];
-                        std::string place = place_of(init);
-                        if (!place.empty()) {
-                            std::string root = lys_place_root(place);
-                            auto lit = loan_by_name.find(root);
-                            if (lit != loan_by_name.end() &&
-                                root != m->value) {
-                                // Reborrow: origins of the source loan,
-                                // with any sub-place appended.
-                                std::string suffix =
-                                    place.substr(root.size());
-                                for (auto& o : loans[lit->second].origins)
-                                    loan.origins.insert(o + suffix);
-                            } else {
-                                loan.origins.insert(place);
-                            }
-                        } else if (init &&
-                                   init->kind == NodeKind::CallExpr &&
-                                   !init->children.empty()) {
-                            // Conditional origin: summary return
-                            // sources name the argument places.
-                            CallInfo info = call_info_of(init);
-                            if (info.summary && info.summary->known) {
-                                for (int idx :
-                                     info.summary->return_param_sources)
-                                    if (idx >= 0 &&
-                                        (size_t)idx + 1 <
-                                            init->children.size()) {
-                                        std::string p = place_of(
-                                            init->children[idx + 1]);
-                                        if (!p.empty())
-                                            loan.origins.insert(p);
-                                    }
-                                if (info.summary->return_self &&
-                                    init->children[0]->kind ==
-                                        NodeKind::MemberExpr &&
-                                    !init->children[0]->children.empty()) {
-                                    std::string p = place_of(
-                                        init->children[0]->children[0]);
-                                    if (!p.empty())
-                                        loan.origins.insert(p);
-                                }
-                            }
+                // Record the resolved place of this node under
+                // the scope in force here.
+                {
+                    std::string place = place_of(m);
+                    if (!place.empty()) {
+                        ResolvedPlace rp;
+                        rp.ok = true;
+                        rp.display = place;
+                        rp.root = lys_place_root(place);
+                        rp.suffix = place.substr(rp.root.size());
+                        if (const Binding* b = lookup(rp.root)) {
+                            rp.binding = b->id;
+                            rp.root_loan = b->loan;
+                            rp.root_is_param = b->is_param;
+                            rp.root_is_local = !b->is_param;
+                        } else {
+                            auto git = global_binding.find(rp.root);
+                            if (git == global_binding.end())
+                                git = global_binding.emplace(
+                                    rp.root, -(int)global_binding.size() - 1).first;
+                            rp.binding = git->second;
                         }
-                        if (!loan.origins.empty() &&
-                            !loan_by_name.count(loan.name)) {
-                            loan_by_name[loan.name] = loans.size();
-                            loans.push_back(std::move(loan));
-                        }
+                        resolved[m.get()] = rp;
+                        if (m->kind == NodeKind::Identifier &&
+                            rp.root_loan >= 0)
+                            use_loan[m.get()] = rp.root_loan;
                     }
                 }
-                for (auto& c : m->children) collect(c);
-            };
-            collect(n);
-            if (!loans.empty()) {
-                std::set<std::pair<std::string, uint32_t>> reported;
-                auto report = [&](const Loan& loan, const Span& span,
-                                  const std::string& what,
-                                  const std::string& help) {
-                    if (!reported.insert({loan.name, span.line}).second)
-                        return;
-                    error("XP3020", span, what,
-                          (uint32_t)loan.name.size(), help,
-                          loan.span, "loan `" + loan.name + "` issued here");
-                };
-                // Loan names used in a subtree. A lambda capture
-                // counts as a use at the capture point; nested
-                // pulse bodies are separate boundaries.
-                std::function<void(const ASTNodePtr&,
-                                   std::set<std::string>&)> uses_of =
-                    [&](const ASTNodePtr& m, std::set<std::string>& out) {
-                    if (!m) return;
-                    if (m->kind == NodeKind::PulseDecl ||
-                        m->kind == NodeKind::AsyncPulseDecl ||
-                        m->kind == NodeKind::MethodDecl)
-                        return;
-                    if (m->kind == NodeKind::Identifier &&
-                        loan_by_name.count(m->value))
-                        out.insert(m->value);
-                    if (m->kind == NodeKind::AssignExpr &&
-                        m->children.size() >= 2) {
-                        // Plain assignment target is a kill, not a
-                        // use; compound/field targets read it.
-                        auto& t = m->children[0];
-                        bool plain = t->kind == NodeKind::Identifier &&
-                                     (m->value == "=" || m->value.empty());
-                        if (!plain) uses_of(t, out);
-                        uses_of(m->children[1], out);
+                switch (m->kind) {
+                    case NodeKind::Block:
+                    case NodeKind::ElseStmt:
+                    case NodeKind::CapsuleBlock:
+                    case NodeKind::UnsafeBlock:
+                    case NodeKind::QuantumStmt:
+                    case NodeKind::VortexStmt: {
+                        auto snap = snapshot();
+                        for (auto& c : m->children) walk(c);
+                        restore(snap);
                         return;
                     }
-                    for (auto& c : m->children) uses_of(c, out);
-                };
-                // Check mutations in one expression/statement
-                // against the loans live after it.
-                std::function<void(const ASTNodePtr&,
-                                   const std::set<std::string>&)>
-                    check_mutations =
-                    [&](const ASTNodePtr& m,
-                        const std::set<std::string>& live_after) {
-                    if (!m) return;
-                    if (m->kind == NodeKind::PulseDecl ||
-                        m->kind == NodeKind::AsyncPulseDecl ||
-                        m->kind == NodeKind::MethodDecl ||
-                        m->kind == NodeKind::LambdaExpr)
-                        return;
-                    auto check_place = [&](const std::string& place,
-                                           const Span& span,
-                                           const char* how) {
-                        if (place.empty()) return;
-                        std::string root = lys_place_root(place);
-                        for (auto& loan : loans) {
-                            if (root == loan.name) {
-                                if (loan.mut)
-                                    report(loan, span,
-                                        "mutating through local `mut_ref` "
-                                        "loan `" + loan.name +
-                                        "` would be a lost write: a local "
-                                        "borrow binding is a snapshot, "
-                                        "not an alias of `" +
-                                        *loan.origins.begin() + "`",
-                                        "mutate `" +
-                                        *loan.origins.begin() +
-                                        "` directly, pass it as "
-                                        "`mut_ref` to a pulse, or bind a "
-                                        "plain copy (`shadow copy = " +
-                                        *loan.origins.begin() +
-                                        "`) when a local copy is what "
-                                        "you want");
-                                continue;
-                            }
-                            if (!live_after.count(loan.name)) continue;
-                            for (auto& origin : loan.origins)
-                                if (places_overlap(place, origin))
-                                    report(loan, span,
-                                        std::string(how) + " `" + place +
-                                        "` while loan `" + loan.name +
-                                        "` of `" + origin +
-                                        "` is still live: the loan "
-                                        "would observe stale storage",
-                                        "use `" + loan.name +
-                                        "` before this mutation, "
-                                        "re-borrow after it, or bind a "
-                                        "plain copy before mutating");
-                        }
-                    };
-                    if (m->kind == NodeKind::AssignExpr &&
-                        m->children.size() >= 2) {
-                        auto& t = m->children[0];
-                        bool plain_ident =
-                            t->kind == NodeKind::Identifier &&
-                            (m->value == "=" || m->value.empty());
-                        if (!plain_ident)
-                            check_place(place_of(t), t->span, "mutating");
-                        else if (!loan_by_name.count(t->value))
-                            check_place(place_of(t), t->span, "assigning");
-                        check_mutations(m->children[1], live_after);
-                        return;
-                    }
-                    if (m->kind == NodeKind::CallExpr &&
-                        !m->children.empty() && m->children[0]) {
-                        auto& callee = m->children[0];
-                        CallInfo info = call_info_of(m);
-                        if (callee->kind == NodeKind::MemberExpr &&
-                            !callee->children.empty()) {
-                            bool mutating =
-                                lys_mutating_methods().count(
-                                    callee->value) > 0;
-                            if (!mutating) {
-                                // Unique user method by name.
-                                const PulseSummary* found = nullptr;
-                                bool ambiguous = false;
-                                for (auto& kv : method_sigs_) {
-                                    size_t cc = kv.first.rfind("::");
-                                    if (cc != std::string::npos &&
-                                        kv.first.substr(cc + 2) ==
-                                            callee->value) {
-                                        if (found) ambiguous = true;
-                                        found = &kv.second.summary;
-                                    }
-                                }
-                                if (found && !ambiguous && found->known &&
-                                    found->mutates_self)
-                                    mutating = true;
-                                if (info.summary && info.summary->known &&
-                                    info.summary->mutates_self)
-                                    mutating = true;
-                            }
-                            if (mutating)
-                                check_place(
-                                    place_of(callee->children[0]),
-                                    callee->span, "mutating");
-                        }
+                    case NodeKind::IfStmt:
+                    case NodeKind::ElifStmt:
+                    case NodeKind::WhileStmt:
+                    case NodeKind::ProbeStmt: {
+                        if (!m->children.empty()) walk(m->children[0]);
                         for (size_t i = 1; i < m->children.size(); i++) {
-                            size_t pi = i - 1;
-                            if (pi >= info.param_types.size()) continue;
-                            std::string q =
-                                qualifier_of(info.param_types[pi]);
-                            if (q == "mut_ref")
-                                check_place(place_of(m->children[i]),
-                                            m->children[i]->span,
-                                            "mutating through a call");
-                            // own moves are XP3008 already.
+                            auto snap = snapshot();
+                            walk(m->children[i]);
+                            restore(snap);
                         }
+                        return;
                     }
-                    for (auto& c : m->children)
-                        check_mutations(c, live_after);
-                };
-                // Backward liveness over the statement tree.
-                std::function<std::set<std::string>(
-                    const ASTNodePtr&, std::set<std::string>)>
-                    process = [&](const ASTNodePtr& m,
-                                  std::set<std::string> live_after)
-                    -> std::set<std::string> {
-                    if (!m) return live_after;
-                    switch (m->kind) {
-                        case NodeKind::Block: {
-                            auto live = live_after;
-                            for (auto it = m->children.rbegin();
-                                 it != m->children.rend(); ++it)
-                                live = process(*it, live);
-                            return live;
-                        }
-                        case NodeKind::IfStmt:
-                        case NodeKind::ElifStmt: {
-                            std::set<std::string> live = live_after;
-                            for (size_t i = 1; i < m->children.size(); i++) {
-                                auto branch = process(m->children[i],
-                                                      live_after);
-                                live.insert(branch.begin(), branch.end());
-                            }
-                            if (!m->children.empty()) {
-                                check_mutations(m->children[0], live);
-                                uses_of(m->children[0], live);
-                            }
-                            return live;
-                        }
-                        case NodeKind::ElseStmt:
-                        case NodeKind::CapsuleBlock:
-                        case NodeKind::UnsafeBlock:
-                        case NodeKind::QuantumStmt: {
-                            auto live = live_after;
-                            for (auto it = m->children.rbegin();
-                                 it != m->children.rend(); ++it)
-                                live = process(*it, live);
-                            return live;
-                        }
-                        case NodeKind::WhileStmt:
-                        case NodeKind::ForStmt: {
-                            // Fixpoint: loan live at loop head if
-                            // used in cond/iter, in the body, or
-                            // after the loop (break approximation:
-                            // body live-after includes live_after).
-                            std::set<std::string> live = live_after;
-                            if (!m->children.empty())
-                                uses_of(m->children[0], live);
-                            for (int iter = 0; iter < 8; iter++) {
-                                std::set<std::string> body_live = live;
-                                for (size_t i = m->children.size();
-                                     i-- > 1;)
-                                    body_live = process(m->children[i],
-                                                        body_live);
-                                std::set<std::string> next = live;
-                                next.insert(body_live.begin(),
-                                            body_live.end());
-                                if (next == live) break;
-                                live = next;
-                            }
-                            if (!m->children.empty())
-                                check_mutations(m->children[0], live);
-                            return live;
-                        }
-                        case NodeKind::ProbeStmt: {
-                            std::set<std::string> live = live_after;
-                            for (size_t i = 1; i < m->children.size(); i++) {
-                                auto arm = process(m->children[i],
-                                                   live_after);
-                                live.insert(arm.begin(), arm.end());
-                            }
-                            if (!m->children.empty()) {
-                                check_mutations(m->children[0], live);
-                                uses_of(m->children[0], live);
-                            }
-                            return live;
-                        }
-                        case NodeKind::ProbeArm: {
-                            auto live = live_after;
-                            for (auto it = m->children.rbegin();
-                                 it != m->children.rend(); ++it)
-                                live = process(*it, live);
-                            return live;
-                        }
-                        case NodeKind::AtomDecl:
-                        case NodeKind::ShadowDecl: {
-                            auto live = live_after;
-                            // The loan is issued here: uses before
-                            // the declaration cannot refer to it,
-                            // and its origin read is not a use.
-                            live.erase(m->value);
-                            if (!m->children.empty()) {
-                                check_mutations(m->children[0], live);
-                                std::set<std::string> u;
-                                uses_of(m->children[0], u);
-                                u.erase(m->value);
-                                live.insert(u.begin(), u.end());
-                            }
-                            return live;
-                        }
-                        case NodeKind::ReturnStmt:
-                        case NodeKind::YieldStmt: {
-                            // Nothing after a return on this path.
-                            std::set<std::string> live;
-                            check_mutations(m, live);
-                            uses_of(m, live);
-                            return live;
-                        }
-                        case NodeKind::PulseDecl:
-                        case NodeKind::AsyncPulseDecl:
-                        case NodeKind::MethodDecl:
-                            return live_after;
-                        default: {
-                            check_mutations(m, live_after);
-                            auto live = live_after;
-                            // Plain reassignment kills the loan.
-                            if (m->kind == NodeKind::ExprStmt &&
-                                !m->children.empty() &&
-                                m->children[0]->kind ==
-                                    NodeKind::AssignExpr &&
-                                m->children[0]->children.size() >= 2) {
-                                auto& t = m->children[0]->children[0];
-                                if (t->kind == NodeKind::Identifier &&
-                                    (m->children[0]->value == "=" ||
-                                     m->children[0]->value.empty()))
-                                    live.erase(t->value);
-                            }
-                            uses_of(m, live);
-                            return live;
-                        }
+                    case NodeKind::ForStmt: {
+                        if (!m->children.empty()) walk(m->children[0]);
+                        auto snap = snapshot();
+                        if (!m->value.empty())
+                            scope[m->value].push_back(
+                                Binding{next_binding++, -1, false});
+                        for (size_t i = 1; i < m->children.size(); i++)
+                            walk(m->children[i]);
+                        restore(snap);
+                        return;
                     }
-                };
-                for (auto& c : n->children)
-                    if (c && c->kind == NodeKind::Block)
-                        process(c, {});
+                    case NodeKind::ProbeArm: {
+                        auto snap = snapshot();
+                        auto bit = m->attrs.find("bindings");
+                        if (bit != m->attrs.end()) {
+                            std::string cur;
+                            for (char ch : bit->second + ",") {
+                                if (ch == ',') {
+                                    if (!cur.empty())
+                                        scope[cur].push_back(Binding{
+                                            next_binding++, -1, false});
+                                    cur.clear();
+                                } else cur += ch;
+                            }
+                        }
+                        for (auto& c : m->children) walk(c);
+                        restore(snap);
+                        return;
+                    }
+                    case NodeKind::LambdaExpr: {
+                        auto snap = snapshot();
+                        lambda_depth++;
+                        for (auto& c : m->children) {
+                            if (c && c->kind == NodeKind::FieldDecl &&
+                                !c->value.empty())
+                                scope[c->value].push_back(Binding{
+                                    next_binding++, -1, true});
+                            else
+                                walk(c);
+                        }
+                        lambda_depth--;
+                        restore(snap);
+                        return;
+                    }
+                    case NodeKind::AtomDecl:
+                    case NodeKind::ShadowDecl:
+                    case NodeKind::ConstDecl:
+                    case NodeKind::FluxDecl: {
+                        if (!m->children.empty()) walk(m->children[0]);
+                        Binding b{next_binding++, -1, false};
+                        std::string q = qualifier_of(m->extra);
+                        if ((q == "ref" || q == "mut_ref") &&
+                            !m->value.empty() && !m->children.empty()) {
+                            Loan loan;
+                            loan.name = m->value;
+                            loan.mut = q == "mut_ref";
+                            loan.span = m->span;
+                            loan.lambda_depth = lambda_depth;
+                            loan.origin = new_origin();
+                            size_t edges_before = subset.size();
+                            expr_flows_into(m->children[0], loan.origin);
+                            if (subset.size() > edges_before) {
+                                b.loan = (int)loans.size();
+                                decl_loan[m.get()] = b.loan;
+                                loans.push_back(std::move(loan));
+                            }
+                        }
+                        if (!m->value.empty())
+                            scope[m->value].push_back(b);
+                        return;
+                    }
+                    default:
+                        for (auto& c : m->children) walk(c);
+                        return;
+                }
+            };
+            // Parameters (and self) are bindings in force for
+            // the whole body.
+            for (auto& c : n->children) {
+                if (!c || c->kind != NodeKind::FieldDecl ||
+                    c->value.empty())
+                    continue;
+                scope[c->value].push_back(
+                    Binding{next_binding++, -1, true});
             }
+            for (auto& c : n->children)
+                if (c && c->kind == NodeKind::Block) walk(c);
+            if (loans.empty()) return;
+
+            // Subset closure (R1–R3 fixpoint): each loan's
+            // origin place set is every place origin that flows
+            // into its origin, transitively.
+            for (auto& loan : loans) {
+                std::set<int> seen{loan.origin};
+                std::vector<int> work{loan.origin};
+                while (!work.empty()) {
+                    int cur = work.back(); work.pop_back();
+                    if (!origins[cur].display.empty())
+                        loan.places.insert(cur);
+                    for (auto& ed : subset)
+                        if (ed.second == cur &&
+                            seen.insert(ed.first).second)
+                            work.push_back(ed.first);
+                }
+            }
+
+            std::set<std::pair<int, uint32_t>> reported;
+            auto report = [&](int li, const Span& span,
+                              const std::string& what,
+                              const std::string& help) {
+                const Loan& loan = loans[li];
+                if (!reported.insert({li, span.line}).second) return;
+                error("XP3020", span, what,
+                      (uint32_t)loan.name.size(), help,
+                      loan.span,
+                      "loan `" + loan.name + "` issued here");
+            };
+            // Loans used in a subtree, by resolved identity. A
+            // lambda capture counts as a use at the capture
+            // point; a loan declared inside the lambda does not.
+            std::function<void(const ASTNodePtr&, std::set<int>&, int)>
+                uses_of = [&](const ASTNodePtr& m, std::set<int>& out,
+                              int depth) {
+                if (!m) return;
+                if (m->kind == NodeKind::PulseDecl ||
+                    m->kind == NodeKind::AsyncPulseDecl ||
+                    m->kind == NodeKind::MethodDecl)
+                    return;
+                if (m->kind == NodeKind::LambdaExpr) {
+                    for (auto& c : m->children)
+                        if (!c || c->kind != NodeKind::FieldDecl)
+                            uses_of(c, out, depth + 1);
+                    return;
+                }
+                if (m->kind == NodeKind::Identifier) {
+                    auto it = use_loan.find(m.get());
+                    if (it != use_loan.end() &&
+                        loans[it->second].lambda_depth < depth + 1 &&
+                        (depth == 0 ||
+                         loans[it->second].lambda_depth < depth))
+                        out.insert(it->second);
+                    return;
+                }
+                if (m->kind == NodeKind::AssignExpr &&
+                    m->children.size() >= 2) {
+                    auto& t = m->children[0];
+                    bool plain = t->kind == NodeKind::Identifier &&
+                                 (m->value == "=" || m->value.empty());
+                    if (!plain) uses_of(t, out, depth);
+                    uses_of(m->children[1], out, depth);
+                    return;
+                }
+                for (auto& c : m->children) uses_of(c, out, depth);
+            };
+            // Check mutations in one expression/statement
+            // against the loans live after it.
+            std::function<void(const ASTNodePtr&,
+                               const std::set<int>&)>
+                check_mutations =
+                [&](const ASTNodePtr& m,
+                    const std::set<int>& live_after) {
+                if (!m) return;
+                if (m->kind == NodeKind::PulseDecl ||
+                    m->kind == NodeKind::AsyncPulseDecl ||
+                    m->kind == NodeKind::MethodDecl ||
+                    m->kind == NodeKind::LambdaExpr)
+                    return;
+                auto check_place = [&](const ASTNodePtr& node,
+                                       const Span& span,
+                                       const char* how) {
+                    auto rit = resolved.find(node.get());
+                    if (rit == resolved.end() || !rit->second.ok)
+                        return;
+                    const ResolvedPlace& rp = rit->second;
+                    for (size_t li = 0; li < loans.size(); li++) {
+                        const Loan& loan = loans[li];
+                        if (rp.root_loan == (int)li) {
+                            if (loan.mut && !loan.places.empty()) {
+                                const std::string& origin =
+                                    origins[*loan.places.begin()].display;
+                                report((int)li, span,
+                                    "mutating through local `mut_ref` "
+                                    "loan `" + loan.name +
+                                    "` would be a lost write: a local "
+                                    "borrow binding is a snapshot, "
+                                    "not an alias of `" + origin + "`",
+                                    "mutate `" + origin +
+                                    "` directly, pass it as "
+                                    "`mut_ref` to a pulse, or bind a "
+                                    "plain copy (`shadow copy = " +
+                                    origin + "`) when a local copy is "
+                                    "what you want");
+                            }
+                            continue;
+                        }
+                        if (!live_after.count((int)li)) continue;
+                        for (int pid : loan.places) {
+                            const Origin& o = origins[pid];
+                            if (o.binding == rp.binding &&
+                                suffixes_overlap(o.suffix, rp.suffix))
+                                report((int)li, span,
+                                    std::string(how) + " `" +
+                                    rp.display + "` while loan `" +
+                                    loan.name + "` of `" + o.display +
+                                    "` is still live: the loan "
+                                    "would observe stale storage",
+                                    "use `" + loan.name +
+                                    "` before this mutation, "
+                                    "re-borrow after it, or bind a "
+                                    "plain copy before mutating");
+                        }
+                    }
+                };
+                if (m->kind == NodeKind::AssignExpr &&
+                    m->children.size() >= 2) {
+                    auto& t = m->children[0];
+                    bool plain_ident =
+                        t->kind == NodeKind::Identifier &&
+                        (m->value == "=" || m->value.empty());
+                    if (!plain_ident)
+                        check_place(t, t->span, "mutating");
+                    else {
+                        auto rit = resolved.find(t.get());
+                        if (rit == resolved.end() ||
+                            rit->second.root_loan < 0)
+                            check_place(t, t->span, "assigning");
+                    }
+                    check_mutations(m->children[1], live_after);
+                    return;
+                }
+                if (m->kind == NodeKind::CallExpr &&
+                    !m->children.empty() && m->children[0]) {
+                    auto& callee = m->children[0];
+                    CallInfo info = call_info_of(m);
+                    if (callee->kind == NodeKind::MemberExpr &&
+                        !callee->children.empty()) {
+                        bool mutating =
+                            lys_mutating_methods().count(
+                                callee->value) > 0;
+                        if (!mutating) {
+                            const PulseSummary* found = nullptr;
+                            bool ambiguous = false;
+                            for (auto& kv : method_sigs_) {
+                                size_t cc = kv.first.rfind("::");
+                                if (cc != std::string::npos &&
+                                    kv.first.substr(cc + 2) ==
+                                        callee->value) {
+                                    if (found) ambiguous = true;
+                                    found = &kv.second.summary;
+                                }
+                            }
+                            if (found && !ambiguous && found->known &&
+                                found->mutates_self)
+                                mutating = true;
+                            if (info.summary && info.summary->known &&
+                                info.summary->mutates_self)
+                                mutating = true;
+                        }
+                        if (mutating)
+                            check_place(callee->children[0],
+                                        callee->span, "mutating");
+                    }
+                    for (size_t i = 1; i < m->children.size(); i++) {
+                        size_t pi = i - 1;
+                        if (pi >= info.param_types.size()) continue;
+                        std::string q =
+                            qualifier_of(info.param_types[pi]);
+                        if (q == "mut_ref")
+                            check_place(m->children[i],
+                                        m->children[i]->span,
+                                        "mutating through a call");
+                    }
+                }
+                for (auto& c : m->children)
+                    check_mutations(c, live_after);
+            };
+            // Backward liveness over the statement tree, by
+            // loan identity.
+            std::function<std::set<int>(const ASTNodePtr&,
+                                        std::set<int>)>
+                process = [&](const ASTNodePtr& m,
+                              std::set<int> live_after)
+                -> std::set<int> {
+                if (!m) return live_after;
+                switch (m->kind) {
+                    case NodeKind::Block: {
+                        auto live = live_after;
+                        for (auto it = m->children.rbegin();
+                             it != m->children.rend(); ++it)
+                            live = process(*it, live);
+                        return live;
+                    }
+                    case NodeKind::IfStmt:
+                    case NodeKind::ElifStmt: {
+                        std::set<int> live = live_after;
+                        for (size_t i = 1; i < m->children.size(); i++) {
+                            auto branch = process(m->children[i],
+                                                  live_after);
+                            live.insert(branch.begin(), branch.end());
+                        }
+                        if (!m->children.empty()) {
+                            check_mutations(m->children[0], live);
+                            uses_of(m->children[0], live, 0);
+                        }
+                        return live;
+                    }
+                    case NodeKind::ElseStmt:
+                    case NodeKind::CapsuleBlock:
+                    case NodeKind::UnsafeBlock:
+                    case NodeKind::QuantumStmt:
+                    case NodeKind::VortexStmt: {
+                        auto live = live_after;
+                        for (auto it = m->children.rbegin();
+                             it != m->children.rend(); ++it)
+                            live = process(*it, live);
+                        return live;
+                    }
+                    case NodeKind::WhileStmt:
+                    case NodeKind::ForStmt: {
+                        std::set<int> live = live_after;
+                        if (!m->children.empty())
+                            uses_of(m->children[0], live, 0);
+                        for (int iter = 0; iter < 8; iter++) {
+                            std::set<int> body_live = live;
+                            for (size_t i = m->children.size();
+                                 i-- > 1;)
+                                body_live = process(m->children[i],
+                                                    body_live);
+                            std::set<int> next = live;
+                            next.insert(body_live.begin(),
+                                        body_live.end());
+                            if (next == live) break;
+                            live = next;
+                        }
+                        if (!m->children.empty())
+                            check_mutations(m->children[0], live);
+                        return live;
+                    }
+                    case NodeKind::ProbeStmt: {
+                        std::set<int> live = live_after;
+                        for (size_t i = 1; i < m->children.size(); i++) {
+                            auto arm = process(m->children[i],
+                                               live_after);
+                            live.insert(arm.begin(), arm.end());
+                        }
+                        if (!m->children.empty()) {
+                            check_mutations(m->children[0], live);
+                            uses_of(m->children[0], live, 0);
+                        }
+                        return live;
+                    }
+                    case NodeKind::ProbeArm: {
+                        auto live = live_after;
+                        for (auto it = m->children.rbegin();
+                             it != m->children.rend(); ++it)
+                            live = process(*it, live);
+                        return live;
+                    }
+                    case NodeKind::AtomDecl:
+                    case NodeKind::ShadowDecl:
+                    case NodeKind::ConstDecl:
+                    case NodeKind::FluxDecl: {
+                        auto live = live_after;
+                        // The loan is issued here: uses before
+                        // the declaration cannot refer to it,
+                        // and its origin read is not a use of
+                        // itself (a reborrow source is a use).
+                        auto dit = decl_loan.find(m.get());
+                        if (dit != decl_loan.end())
+                            live.erase(dit->second);
+                        if (!m->children.empty()) {
+                            check_mutations(m->children[0], live);
+                            uses_of(m->children[0], live, 0);
+                        }
+                        return live;
+                    }
+                    case NodeKind::ReturnStmt:
+                    case NodeKind::YieldStmt: {
+                        std::set<int> live;
+                        check_mutations(m, live);
+                        uses_of(m, live, 0);
+                        return live;
+                    }
+                    case NodeKind::PulseDecl:
+                    case NodeKind::AsyncPulseDecl:
+                    case NodeKind::MethodDecl:
+                        return live_after;
+                    default: {
+                        check_mutations(m, live_after);
+                        auto live = live_after;
+                        // Plain reassignment kills the loan.
+                        if (m->kind == NodeKind::ExprStmt &&
+                            !m->children.empty() &&
+                            m->children[0]->kind ==
+                                NodeKind::AssignExpr &&
+                            m->children[0]->children.size() >= 2) {
+                            auto& t = m->children[0]->children[0];
+                            if (t->kind == NodeKind::Identifier &&
+                                (m->children[0]->value == "=" ||
+                                 m->children[0]->value.empty())) {
+                                auto rit = resolved.find(t.get());
+                                if (rit != resolved.end() &&
+                                    rit->second.root_loan >= 0)
+                                    live.erase(rit->second.root_loan);
+                            }
+                        }
+                        uses_of(m, live, 0);
+                        return live;
+                    }
+                }
+            };
+            for (auto& c : n->children)
+                if (c && c->kind == NodeKind::Block)
+                    process(c, {});
             return; // nested pulses visited via outer walk below
         }
         for (auto& c : n->children) visit_decl(c);

@@ -1,0 +1,19 @@
+// Shadowed loans, both dead at the mutations: the inner `r`
+// shadows the outer only inside the branch, so afterwards
+// both origins may mutate.
+pulse main() {
+    shadow v = spawn Vec<int> {}
+    v.push(1)
+    shadow w = spawn Vec<int> {}
+    w.push(2)
+    shadow r: ref Vec<int> = v
+    beam r.len()
+    shadow c = true
+    if c {
+        shadow r: ref Vec<int> = w
+        beam r.len()
+    }
+    v.push(3)
+    w.push(4)
+    beam v.len() + w.len()
+}

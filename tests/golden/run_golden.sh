@@ -1222,6 +1222,12 @@ check_eq "loan liveness: dead loan does not block mutation (branch-sensitive)" "
 check_eq "XP3020 origin mutated while loan live" "$(err_code "$DIR/memory/err_loan_invalidated.xp")" "XP3020"
 check_eq "XP3020 lost write through local mut_ref loan" "$(err_code "$DIR/memory/err_loan_lost_write.xp")" "XP3020"
 check_eq "XP3020 conditional-origin loan invalidated" "$(err_code "$DIR/memory/err_loan_conditional_origin.xp")" "XP3020"
+check_eq "XP3020 shadowed inner loan invalidated (distinct loan identity)" "$(err_code "$DIR/memory/err_loan_shadowed.xp")" "XP3020"
+check_eq "shadowed loans dead at mutation stay legal" "$(run "$DIR/memory/loan_shadowed.xp")" "1
+1
+4"
+check_eq "XP3020 reborrow chain invalidated via subset edge" "$(err_code "$DIR/memory/err_loan_reborrow_chain.xp")" "XP3020"
+check_eq "XP3020 conditional origin through two calls" "$(err_code "$DIR/memory/err_loan_conditional_two_calls.xp")" "XP3020"
 check_eq "--explain XP3020 prints the loan explanation" "$("$XPHAGE" --explain XP3020 2>/dev/null | head -1)" "error[XP3020]: loan invalidated while still live"
 
 section "Lysogen Phase 3: generational handles (world slot table)"

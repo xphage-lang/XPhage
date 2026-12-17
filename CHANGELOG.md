@@ -109,6 +109,16 @@ of the release notes, not an afterthought.
   unconditional progress recovered for the while-free
   fragment and a proof that a true-condition while exhausts
   any fuel. No termination claim; still a fragment proof.
+- Loan solver step 1 (XP3020): loans now carry origin ids
+  and reborrows / conditional origins add subset edges
+  between origins, closed by fixpoint (Polonius R1–R3 in
+  AST-point form) instead of copying place strings;
+  conditional origins compose through two calls. Names
+  resolve to binding identities, so a shadowed loan in an
+  inner scope is a distinct loan — mutating its origin
+  while it is live is now XP3020, and a shadowed origin
+  place no longer aliases the outer place. Subset edges
+  are body-wide, not per-point MIR Polonius.
 
 ### Fixed
 

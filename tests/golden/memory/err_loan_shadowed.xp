@@ -1,0 +1,17 @@
+// Shadowed loan: the inner `r` is a distinct loan from the
+// outer `r`; mutating its origin while it is live is XP3020
+// even though the outer loan is already dead.
+pulse main() {
+    shadow v = spawn Vec<int> {}
+    v.push(1)
+    shadow w = spawn Vec<int> {}
+    w.push(2)
+    shadow r: ref Vec<int> = v
+    beam r.len()
+    shadow c = true
+    if c {
+        shadow r: ref Vec<int> = w
+        w.push(3)
+        beam r.len()
+    }
+}

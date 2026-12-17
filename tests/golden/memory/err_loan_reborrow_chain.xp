@@ -1,0 +1,11 @@
+// Reborrow chain: `s` borrows through loan `r`, so the
+// subset edge r-origin -> s-origin makes `v` an origin of
+// `s`; mutating `v` while `s` is live is XP3020.
+pulse main() {
+    shadow v = spawn Vec<int> {}
+    v.push(1)
+    shadow r: ref Vec<int> = v
+    shadow s: ref Vec<int> = r
+    v.push(2)
+    beam s.len()
+}

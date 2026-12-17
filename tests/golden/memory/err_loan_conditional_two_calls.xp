@@ -1,0 +1,16 @@
+// Conditional origin through two calls: the loan may come
+// from `v`, `w` or `x`; mutating `w` while it is live is
+// XP3020 (subset edges compose through both calls).
+pulse pick(a: ref Vec<int>, b: ref Vec<int>, c: bool) -> ref Vec<int> {
+    if c { return a }
+    return b
+}
+pulse main() {
+    shadow v = spawn Vec<int> {}
+    shadow w = spawn Vec<int> {}
+    shadow x = spawn Vec<int> {}
+    v.push(1) w.push(2) x.push(3)
+    shadow r: ref Vec<int> = pick(pick(v, w, true), x, true)
+    w.push(4)
+    beam r.len()
+}
