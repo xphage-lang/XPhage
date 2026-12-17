@@ -1394,6 +1394,9 @@ bool lys_summary_equal(const Summary& a, const Summary& b) {
            a.stores_params_into == b.stores_params_into &&
            a.stores_params_via_closure ==
                b.stores_params_via_closure &&
+           a.return_lambda == b.return_lambda &&
+           a.return_lambda_unknown ==
+               b.return_lambda_unknown &&
            a.return_region_caller == b.return_region_caller &&
            a.return_region_params == b.return_region_params &&
            a.return_region_self == b.return_region_self &&
@@ -2122,10 +2125,22 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                     if (init && init->kind == NodeKind::LambdaExpr)
                         b.lambda = init;
                     else if (init &&
-                             init->kind == NodeKind::Identifier)
+                             init->kind == NodeKind::Identifier) {
                         if (const LysBinding* src =
                                 lookup_binding(env, init->value))
                             b.lambda = src->lambda;
+                    } else if (init &&
+                               init->kind == NodeKind::CallExpr &&
+                               !init->children.empty()) {
+                        // Forwarded closure return summary:
+                        // `shadow f = make_reader()` keeps the
+                        // maker's returned-lambda summary.
+                        if (const PulseSummary* cs =
+                                callee_summary(init->children[0]))
+                            if (cs->known &&
+                                !cs->return_lambda_unknown)
+                                b.lambda = cs->return_lambda;
+                    }
                     env[n->value] = b;
                     return;
                 }
@@ -2145,6 +2160,39 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                 case NodeKind::ReturnStmt: {
                     if (n->children.empty() || !n->children[0]) return;
                     walk(n->children[0], env);
+                    // Closure return summary (see PulseSummary):
+                    // every return path must yield the same
+                    // visible lambda literal.
+                    if (fntype::is_fn_type(
+                            fntype::strip_qualifiers(ret_type))) {
+                        auto& rexpr = n->children[0];
+                        ASTNodePtr lam;
+                        if (rexpr->kind == NodeKind::LambdaExpr)
+                            lam = rexpr;
+                        else if (rexpr->kind ==
+                                 NodeKind::Identifier) {
+                            if (const LysBinding* src =
+                                    lookup_binding(env,
+                                                   rexpr->value))
+                                lam = src->lambda;
+                        } else if (rexpr->kind ==
+                                       NodeKind::CallExpr &&
+                                   !rexpr->children.empty()) {
+                            if (const PulseSummary* cs =
+                                    callee_summary(
+                                        rexpr->children[0]))
+                                if (cs->known &&
+                                    !cs->return_lambda_unknown)
+                                    lam = cs->return_lambda;
+                        }
+                        if (!lam || (sum.return_lambda &&
+                                     sum.return_lambda != lam)) {
+                            sum.return_lambda = nullptr;
+                            sum.return_lambda_unknown = true;
+                        } else if (!sum.return_lambda_unknown) {
+                            sum.return_lambda = lam;
+                        }
+                    }
                     LysSources src = classify(n->children[0], env);
                     if (sum.returns_borrow) {
                         sum.return_param_sources.insert(src.params.begin(),
@@ -2707,6 +2755,13 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
         Env env = base_env;
         for (auto& c : node->children)
             if (c && c->kind == NodeKind::Block) walk(c, env);
+        // A closure-typed return with no visible returned
+        // lambda (fallthrough or unresolvable paths) stays
+        // unknown; callers keep the conservative summary.
+        if (fntype::is_fn_type(
+                fntype::strip_qualifiers(ret_type)) &&
+            !sum.return_lambda)
+            sum.return_lambda_unknown = true;
         return sum;
     };
 
@@ -4521,6 +4576,21 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                         if (!stmt->children.empty() && stmt->children[0] &&
                             stmt->children[0]->kind == NodeKind::LambdaExpr)
                             sym->lambda_literal = stmt->children[0];
+                        else if (!stmt->children.empty() &&
+                                 stmt->children[0] &&
+                                 stmt->children[0]->kind ==
+                                     NodeKind::CallExpr &&
+                                 !stmt->children[0]
+                                      ->children.empty()) {
+                            if (const PulseSummary* cs =
+                                    summary_for_call(
+                                        stmt->children[0]
+                                            ->children[0]))
+                                if (cs->known &&
+                                    !cs->return_lambda_unknown)
+                                    sym->lambda_literal =
+                                        cs->return_lambda;
+                        }
                         if (!stmt->children.empty() && stmt->children[0])
                             note_field_lambda_literals(
                                 *sym, stmt->children[0]);
@@ -4578,10 +4648,28 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                             NodeKind::LambdaExpr)
                             sym.lambda_literal = stmt->children[0];
                         else if (stmt->children[0]->kind ==
-                                 NodeKind::Identifier)
+                                 NodeKind::Identifier) {
                             if (auto* src = symtab_.lookup(
                                     stmt->children[0]->value))
                                 sym.lambda_literal = src->lambda_literal;
+                        } else if (stmt->children[0]->kind ==
+                                       NodeKind::CallExpr &&
+                                   !stmt->children[0]
+                                        ->children.empty()) {
+                            // Closure return summary: the
+                            // binding holds the maker's
+                            // returned lambda, summary included
+                            // (cleared on reassignment like a
+                            // direct literal).
+                            if (const PulseSummary* cs =
+                                    summary_for_call(
+                                        stmt->children[0]
+                                            ->children[0]))
+                                if (cs->known &&
+                                    !cs->return_lambda_unknown)
+                                    sym.lambda_literal =
+                                        cs->return_lambda;
+                        }
                         note_field_lambda_literals(
                             sym, stmt->children[0]);
                     }
@@ -6125,6 +6213,8 @@ std::string SemanticAnalyzer::build_allocation_report() const {
                                 std::to_string(kv.first) +
                                 " via closure r" +
                                 std::to_string(pr.first) + "]";
+                if (sum.return_lambda)
+                    line += "  [returns closure]";
                 if (sum.calls_unknown)
                     line += "  [calls unknown region boundary]";
             }
@@ -9113,6 +9203,16 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
     ASTNodePtr lambda_node;
     if (callee->kind == NodeKind::LambdaExpr)
         lambda_node = callee;
+    else if (callee->kind == NodeKind::CallExpr &&
+             !callee->children.empty()) {
+        // Directly called returned closure:
+        // `make_reader()(users)` summarises by the maker's
+        // closure return summary.
+        if (const PulseSummary* cs =
+                summary_for_call(callee->children[0]))
+            if (cs->known && !cs->return_lambda_unknown)
+                lambda_node = cs->return_lambda;
+    }
     else if (callee->kind == NodeKind::Identifier) {
         if (auto* sym = symtab_.lookup(callee_name))
             lambda_node = sym->lambda_literal;
@@ -9242,10 +9342,20 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
                         cexpr->kind == NodeKind::LambdaExpr)
                         supplied = cexpr;
                     else if (cexpr &&
-                             cexpr->kind == NodeKind::Identifier)
+                             cexpr->kind == NodeKind::Identifier) {
                         if (auto* sym =
                                 symtab_.lookup(cexpr->value))
                             supplied = sym->lambda_literal;
+                    } else if (cexpr &&
+                               cexpr->kind == NodeKind::CallExpr &&
+                               !cexpr->children.empty()) {
+                        if (const PulseSummary* cs =
+                                summary_for_call(
+                                    cexpr->children[0]))
+                            if (cs->known &&
+                                !cs->return_lambda_unknown)
+                                supplied = cs->return_lambda;
+                    }
                     else if (cexpr &&
                              cexpr->kind == NodeKind::MemberExpr &&
                              !cexpr->children.empty() &&

@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for returned closures: a pulse whose
+  every return path yields the same visible lambda
+  literal (directly, through a let-bound binding, or
+  forwarded from another maker) records a closure return
+  summary (`[returns closure]` in
+  `--allocation-report`), so a non-storing returned
+  closure may read a capsule aggregate in its own region
+  — bound from the call, called directly, or supplied to
+  a forwarding pulse. A storing returned closure is
+  XP3009; differing or unresolvable return paths stay
+  unknown and conservative.
+
 - Mechanized fragment: Vec get-or/set core in the Lean
   formal core. `vecGetOr`/`vecSet` are the total core
   forms of `v.get(i)`/`v.set(i, n)` (out-of-bounds

@@ -1,0 +1,28 @@
+// Region inference for a returned closure: a pulse whose
+// every return path yields the same visible lambda literal
+// (directly, through a let-bound binding, or forwarded
+// from another maker) records a closure return summary
+// (`[returns closure]` in --allocation-report), so the
+// non-storing returned closure may read a capsule
+// aggregate in its own region — bound from the call,
+// called directly, or supplied to a forwarding pulse.
+pulse make_reader() -> pulse(Vec<str>) -> int {
+    shadow f = |v: Vec<str>| v.len()
+    return f
+}
+pulse make_again() -> pulse(Vec<str>) -> int {
+    return make_reader()
+}
+pulse run(f: pulse(Vec<str>) -> int, users: Vec<str>) -> int {
+    return f(users)
+}
+pulse main() {
+    shadow g = make_again()
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam g(users)
+        beam make_reader()(users)
+        beam run(make_reader(), users)
+    }
+}

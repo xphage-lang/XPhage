@@ -1,0 +1,18 @@
+// Differing return paths yield different lambda literals,
+// so no single closure return summary is recorded and the
+// returned closure stays unknown: XP3009 in a capsule,
+// even though both literals here are non-storing.
+pulse make_maybe(flag: bool) -> pulse(Vec<str>) -> int {
+    if flag {
+        return |v: Vec<str>| v.len()
+    }
+    return |v: Vec<str>| v.len() + 1
+}
+pulse main() {
+    shadow f = make_maybe(true)
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+    }
+}

@@ -1,0 +1,15 @@
+// The returned closure stores its argument into a captured
+// container beyond the call, so its closure return
+// summary resolves to a real escape: XP3009.
+pulse make_storer(box: Vec<Vec<str>>) -> pulse(Vec<str>) -> int {
+    return |v: Vec<str>| { box.push(v) return v.len() }
+}
+pulse main() {
+    shadow box = spawn Vec<Vec<str>> {}
+    shadow f = make_storer(box)
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+    }
+}

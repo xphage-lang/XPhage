@@ -208,6 +208,21 @@ private:
         // conservative (XP3009 in a capsule).
         std::map<int, std::set<std::pair<int, int>>>
             stores_params_via_closure;
+        // Closure return summary: when the declared return
+        // type is a closure type and every return path
+        // yields the same visible lambda literal (directly,
+        // through a let-bound binding, or forwarded from a
+        // callee with its own closure return summary), the
+        // returned closure keeps that literal's inferred
+        // region summary at the call site — closures are
+        // first-class region values (Tofte & Talpin, POPL
+        // 1994), so the summary travels with the value
+        // across the return boundary like it travels
+        // through a binding copy. Differing or unresolvable
+        // return paths set return_lambda_unknown and
+        // callers stay conservative (XP3009 in a capsule).
+        ASTNodePtr return_lambda;
+        bool return_lambda_unknown = false;
         // Aggregate return region sources (empty = scalar/none):
         bool return_region_caller = false; // fresh value, caller's region
         std::set<int> return_region_params; // forwarded parameter region
