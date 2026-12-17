@@ -1,0 +1,12 @@
+// Mutating through a local mut_ref loan declared inside a
+// lambda body is a lost write, exactly as in a pulse body.
+pulse main() {
+    shadow v = spawn Vec<int> {}
+    v.push(1)
+    shadow f = |x: int| {
+        shadow r: mut_ref Vec<int> = v
+        r.push(2)
+        return v.len() + x
+    }
+    beam f(0)
+}

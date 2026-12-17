@@ -1,0 +1,18 @@
+// Snapshot capture keeps these legal: a loan used before
+// the mutation inside the lambda body is dead at the
+// mutation point, and mutating a captured origin inside a
+// lambda touches the snapshot, not an outer loan's origin.
+pulse main() {
+    shadow v = spawn Vec<int> {}
+    v.push(1)
+    shadow r: ref Vec<int> = v
+    shadow f = |x: int| {
+        shadow s: ref Vec<int> = v
+        shadow a = s.len()
+        v.push(2)
+        return a + v.len() + x
+    }
+    beam f(0)
+    beam r.len()
+    beam v.len()
+}

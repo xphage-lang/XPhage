@@ -141,9 +141,13 @@ pulse main() {
   loop fixpoints, conditional origins from summary return
   sources); mutating/reassigning the origin while the loan
   is live afterwards, or mutating through a local `mut_ref`
-  loan (a snapshot, so the write would be lost), is XP3020.
-  A local loan flowing into a placeholder origin (parameter,
-  `self`, borrow return) is XP3021 (illegal subset).
+  loan (a snapshot, so the write would be lost), is XP3020;
+  a lambda body is its own liveness region (loans declared
+  inside it are judged at mutation points inside it, while
+  mutating a captured snapshot does not invalidate an outer
+  loan). A local loan flowing into a placeholder origin
+  (parameter, `self`, borrow return) is XP3021 (illegal
+  subset).
   `for` over a Map/Set/`str`/scalar is
   XP2078 (use `keys()`/`values()`/`to_vec()`/a range).
   Closures capture by snapshot, including `ref`/`mut_ref`

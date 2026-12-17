@@ -7443,8 +7443,10 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
 // ── Polonius-style loan solver (XP3020) ──────────────────────
 // Research basis: Polonius loan analysis (official book,
 // rust-lang.github.io/polonius/rules/loans.html and
-// relations.html) and Matsakis, "Polonius revisited, part 1"
-// (2023). An origin is the set of loans a reference may have
+// relations.html), Matsakis, "Polonius revisited, part 1"
+// (2023), and Rust RFC 2229 (closure captures are precise
+// places, judged at the capture point). An origin is the set
+// of loans a reference may have
 // come from; subset relations between origins are closed
 // transitively (Polonius rules R1–R3 in our AST-point form),
 // loans flow along program points while their origin is
@@ -7471,11 +7473,16 @@ void SemanticAnalyzer::check_echo_ffi_safety(const Program& prog) {
 // handed to a callee summary that stores/escapes that
 // parameter) is an illegal subset, XP3021 — the Polonius
 // placeholder rule — suppressed where XP3005 already
-// reports the same return. Honest bound: subset edges are
-// body-wide (not per-point as in MIR Polonius) and points
-// are AST statements, not a CFG; anything unprovable
-// (closure capture, unknown callee) keeps the loan live to
-// the end of its scope.
+// reports the same return. A lambda body is its own
+// liveness region: captures snapshot by value, so a
+// mutation point inside the body invalidates only loans
+// declared inside that body (an outer loan's origin is not
+// touched by mutating the captured snapshot), and a nested
+// lambda capture counts as a use at the capture point.
+// Honest bound: subset edges are body-wide (not per-point
+// as in MIR Polonius) and points are AST statements, not a
+// CFG; anything unprovable (unknown callee) keeps the loan
+// live to the end of its scope.
 void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
     struct Origin {
         int id = -1;
@@ -7563,6 +7570,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
             std::map<const ASTNode*, ResolvedPlace> resolved;
             std::map<const ASTNode*, int> use_loan;   // identifier
             std::map<const ASTNode*, int> decl_loan;  // decl node
+            std::map<const ASTNode*, int> lambda_depth_of;
             struct FlowSite {
                 int from_origin;   // fresh origin for the value
                 int placeholder;   // placeholder it flows into
@@ -7797,6 +7805,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     case NodeKind::LambdaExpr: {
                         auto snap = snapshot();
                         lambda_depth++;
+                        lambda_depth_of[m.get()] = lambda_depth;
                         for (auto& c : m->children) {
                             if (c && c->kind == NodeKind::FieldDecl &&
                                 !c->value.empty())
@@ -8030,12 +8039,15 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                       loan.span,
                       "loan `" + loan.name + "` issued here");
             };
-            // Loans used in a subtree, by resolved identity. A
-            // lambda capture counts as a use at the capture
-            // point; a loan declared inside the lambda does not.
-            std::function<void(const ASTNodePtr&, std::set<int>&, int)>
+            // Loans used in a subtree, by resolved identity,
+            // restricted to loans declared at `only_depth`. A
+            // lambda capture of such a loan counts as a use at
+            // the capture point; a loan declared inside a
+            // nested lambda does not.
+            std::function<void(const ASTNodePtr&, std::set<int>&,
+                               int, int)>
                 uses_of = [&](const ASTNodePtr& m, std::set<int>& out,
-                              int depth) {
+                              int depth, int only_depth) {
                 if (!m) return;
                 if (m->kind == NodeKind::PulseDecl ||
                     m->kind == NodeKind::AsyncPulseDecl ||
@@ -8044,15 +8056,13 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                 if (m->kind == NodeKind::LambdaExpr) {
                     for (auto& c : m->children)
                         if (!c || c->kind != NodeKind::FieldDecl)
-                            uses_of(c, out, depth + 1);
+                            uses_of(c, out, depth + 1, only_depth);
                     return;
                 }
                 if (m->kind == NodeKind::Identifier) {
                     auto it = use_loan.find(m.get());
                     if (it != use_loan.end() &&
-                        loans[it->second].lambda_depth < depth + 1 &&
-                        (depth == 0 ||
-                         loans[it->second].lambda_depth < depth))
+                        loans[it->second].lambda_depth == only_depth)
                         out.insert(it->second);
                     return;
                 }
@@ -8061,25 +8071,83 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     auto& t = m->children[0];
                     bool plain = t->kind == NodeKind::Identifier &&
                                  (m->value == "=" || m->value.empty());
-                    if (!plain) uses_of(t, out, depth);
-                    uses_of(m->children[1], out, depth);
+                    if (!plain) uses_of(t, out, depth, only_depth);
+                    uses_of(m->children[1], out, depth, only_depth);
                     return;
                 }
-                for (auto& c : m->children) uses_of(c, out, depth);
+                for (auto& c : m->children) uses_of(c, out, depth, only_depth);
             };
             // Check mutations in one expression/statement
-            // against the loans live after it.
+            // against the loans live after it. `depth` is the
+            // lambda nesting of the body being checked: only
+            // loans declared at that depth are judged here.
+            // A lambda body is its own loan-liveness region —
+            // captures snapshot by value, so mutating a
+            // captured origin inside the body touches the
+            // snapshot, not an outer loan's origin, while a
+            // loan declared inside the body can be invalidated
+            // by a mutation point inside the same body.
             std::function<void(const ASTNodePtr&,
-                               const std::set<int>&)>
+                               const std::set<int>&, int)>
                 check_mutations =
                 [&](const ASTNodePtr& m,
-                    const std::set<int>& live_after) {
+                    const std::set<int>& live_after, int depth) {
                 if (!m) return;
                 if (m->kind == NodeKind::PulseDecl ||
                     m->kind == NodeKind::AsyncPulseDecl ||
-                    m->kind == NodeKind::MethodDecl ||
-                    m->kind == NodeKind::LambdaExpr)
+                    m->kind == NodeKind::MethodDecl)
                     return;
+                if (m->kind == NodeKind::LambdaExpr) {
+                    auto dit = lambda_depth_of.find(m.get());
+                    int body_depth = dit == lambda_depth_of.end()
+                                         ? depth + 1 : dit->second;
+                    if (!m->children.empty()) {
+                        auto& body = m->children.back();
+                        if (body &&
+                            body->kind == NodeKind::Block) {
+                            std::set<int> live;
+                            for (auto it = body->children.rbegin();
+                                 it != body->children.rend();
+                                 ++it) {
+                                check_mutations(*it, live,
+                                                body_depth);
+                                // Declaration issues the loan;
+                                // plain reassignment kills it.
+                                auto dl = decl_loan.find(it->get());
+                                if (dl != decl_loan.end())
+                                    live.erase(dl->second);
+                                if ((*it)->kind ==
+                                        NodeKind::ExprStmt &&
+                                    !(*it)->children.empty() &&
+                                    (*it)->children[0]->kind ==
+                                        NodeKind::AssignExpr &&
+                                    (*it)->children[0]
+                                            ->children.size() >= 2) {
+                                    auto& t = (*it)->children[0]
+                                                  ->children[0];
+                                    if (t->kind ==
+                                            NodeKind::Identifier &&
+                                        ((*it)->children[0]->value ==
+                                             "=" ||
+                                         (*it)->children[0]->value
+                                             .empty())) {
+                                        auto rit =
+                                            resolved.find(t.get());
+                                        if (rit != resolved.end() &&
+                                            rit->second.root_loan >= 0)
+                                            live.erase(
+                                                rit->second.root_loan);
+                                    }
+                                }
+                                uses_of(*it, live, body_depth,
+                                        body_depth);
+                            }
+                        } else if (body) {
+                            check_mutations(body, {}, body_depth);
+                        }
+                    }
+                    return;
+                }
                 auto check_place = [&](const ASTNodePtr& node,
                                        const Span& span,
                                        const char* how) {
@@ -8089,6 +8157,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     const ResolvedPlace& rp = rit->second;
                     for (size_t li = 0; li < loans.size(); li++) {
                         const Loan& loan = loans[li];
+                        if (loan.lambda_depth != depth) continue;
                         if (rp.root_loan == (int)li) {
                             if (loan.mut && !loan.places.empty()) {
                                 const std::string& origin =
@@ -8140,7 +8209,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             rit->second.root_loan < 0)
                             check_place(t, t->span, "assigning");
                     }
-                    check_mutations(m->children[1], live_after);
+                    check_mutations(m->children[1], live_after, depth);
                     return;
                 }
                 if (m->kind == NodeKind::CallExpr &&
@@ -8205,27 +8274,27 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     for (size_t i = 1; i < m->children.size();
                          i++) {
                         check_mutations(m->children[i],
-                                        live_after);
-                        uses_of(m->children[i], live, 0);
+                                        live_after, depth);
+                        uses_of(m->children[i], live, depth, depth);
                     }
                     if (!m->children.empty())
-                        check_mutations(m->children[0], live);
+                        check_mutations(m->children[0], live, depth);
                     return;
                 }
                 if (m->kind == NodeKind::WhileStmt ||
                     m->kind == NodeKind::ForStmt) {
                     std::set<int> live = live_after;
                     for (auto& c : m->children)
-                        uses_of(c, live, 0);
+                        uses_of(c, live, depth, depth);
                     for (auto& c : m->children)
-                        check_mutations(c, live);
+                        check_mutations(c, live, depth);
                     return;
                 }
                 auto live = live_after;
                 for (auto it = m->children.rbegin();
                      it != m->children.rend(); ++it) {
-                    check_mutations(*it, live);
-                    uses_of(*it, live, 0);
+                    check_mutations(*it, live, depth);
+                    uses_of(*it, live, depth, depth);
                 }
             };
             // Backward liveness over the statement tree, by
@@ -8253,8 +8322,8 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             live.insert(branch.begin(), branch.end());
                         }
                         if (!m->children.empty()) {
-                            check_mutations(m->children[0], live);
-                            uses_of(m->children[0], live, 0);
+                            check_mutations(m->children[0], live, 0);
+                            uses_of(m->children[0], live, 0, 0);
                         }
                         return live;
                     }
@@ -8273,7 +8342,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     case NodeKind::ForStmt: {
                         std::set<int> live = live_after;
                         if (!m->children.empty())
-                            uses_of(m->children[0], live, 0);
+                            uses_of(m->children[0], live, 0, 0);
                         for (int iter = 0; iter < 8; iter++) {
                             std::set<int> body_live = live;
                             for (size_t i = m->children.size();
@@ -8287,7 +8356,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             live = next;
                         }
                         if (!m->children.empty())
-                            check_mutations(m->children[0], live);
+                            check_mutations(m->children[0], live, 0);
                         return live;
                     }
                     case NodeKind::ProbeStmt: {
@@ -8298,8 +8367,8 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             live.insert(arm.begin(), arm.end());
                         }
                         if (!m->children.empty()) {
-                            check_mutations(m->children[0], live);
-                            uses_of(m->children[0], live, 0);
+                            check_mutations(m->children[0], live, 0);
+                            uses_of(m->children[0], live, 0, 0);
                         }
                         return live;
                     }
@@ -8323,16 +8392,16 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                         if (dit != decl_loan.end())
                             live.erase(dit->second);
                         if (!m->children.empty()) {
-                            check_mutations(m->children[0], live);
-                            uses_of(m->children[0], live, 0);
+                            check_mutations(m->children[0], live, 0);
+                            uses_of(m->children[0], live, 0, 0);
                         }
                         return live;
                     }
                     case NodeKind::ReturnStmt:
                     case NodeKind::YieldStmt: {
                         std::set<int> live;
-                        check_mutations(m, live);
-                        uses_of(m, live, 0);
+                        check_mutations(m, live, 0);
+                        uses_of(m, live, 0, 0);
                         return live;
                     }
                     case NodeKind::PulseDecl:
@@ -8340,7 +8409,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     case NodeKind::MethodDecl:
                         return live_after;
                     default: {
-                        check_mutations(m, live_after);
+                        check_mutations(m, live_after, 0);
                         auto live = live_after;
                         // Plain reassignment kills the loan.
                         if (m->kind == NodeKind::ExprStmt &&
@@ -8358,7 +8427,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                     live.erase(rit->second.root_loan);
                             }
                         }
-                        uses_of(m, live, 0);
+                        uses_of(m, live, 0, 0);
                         return live;
                     }
                 }

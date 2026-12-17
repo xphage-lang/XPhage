@@ -422,7 +422,11 @@ afterwards is XP3020, as is mutating through a local
 `mut_ref` loan — a local borrow binding is a snapshot, not
 an alias, so that write would be silently lost; mutate the
 origin directly or through a `mut_ref` parameter, or bind a
-plain copy. A local loan flowing into a placeholder origin
+plain copy. A lambda body is its own liveness region: a loan
+declared inside the body is invalidated by a mutation point
+inside the same body, while mutating a captured origin inside
+the body touches only the snapshot and does not invalidate an
+outer loan. A local loan flowing into a placeholder origin
 (a `ref`/`mut_ref` parameter, `self`, or a borrow return) —
 returned, assigned/stored into a parameter place, or handed
 to a callee that stores that parameter — is XP3021, an

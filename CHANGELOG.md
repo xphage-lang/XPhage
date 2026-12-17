@@ -184,6 +184,17 @@ of the release notes, not an afterthought.
   `beam r.len() + bump(v)` stays legal. Branch arms are
   not sequenced against each other. Still AST-point
   liveness, not a full per-point MIR Polonius solver.
+- Loan solver lambda-body step (XP3020): a lambda body is
+  its own loan-liveness region. A loan declared inside the
+  body is invalidated by a mutation point inside the same
+  body while it is still live afterwards, and mutating
+  through a `mut_ref` loan declared inside the body is the
+  same lost write as in a pulse body — both used to print
+  stale snapshot values silently. Captures snapshot by
+  value, so mutating a captured origin inside the body does
+  not invalidate an outer loan, and a nested lambda capture
+  counts as a use at the capture point. Still AST-point
+  liveness, not a full MIR Polonius solver.
 
 ### Fixed
 

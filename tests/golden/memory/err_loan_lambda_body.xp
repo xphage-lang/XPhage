@@ -1,0 +1,14 @@
+// Loan liveness inside a lambda body: a loan declared in
+// the body is invalidated by a mutation point in the same
+// body while it is still live afterwards (XP3020). This
+// used to print the stale snapshot length silently.
+pulse main() {
+    shadow v = spawn Vec<int> {}
+    v.push(1)
+    shadow f = |x: int| {
+        shadow r: ref Vec<int> = v
+        v.push(2)
+        return r.len() + x
+    }
+    beam f(0)
+}
