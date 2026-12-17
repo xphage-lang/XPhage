@@ -8679,8 +8679,10 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
             // every path through a block (statement-level
             // plain reassignments; a nested if/else or a
             // probe with a wildcard arm contributes the
-            // intersection of its branches/arms; loops and
-            // a probe without a wildcard contribute
+            // intersection of its branches/arms; a
+            // guaranteed-to-run loop contributes its
+            // body's definite reassignments, other loops
+            // and a probe without a wildcard contribute
             // nothing, they may not run). Shared by the
             // all-branch join kill and the guaranteed-loop
             // join kill.
@@ -8799,6 +8801,75 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                 int binding = 0;
                 std::vector<ASTNodePtr> rhss;
             };
+            // Exit-order analysis (defined below, after
+            // `definite`): can a break/continue targeting
+            // a loop execute before a loan is reassigned.
+            struct ExitOrder {
+                bool exit_before = false;
+                bool def = false;
+            };
+            std::function<ExitOrder(const ASTNodePtr&,
+                                    const std::string&)>
+                exit_order;
+            // A loop guaranteed to run at least once:
+            // `while true`, or `for` over a literal
+            // non-empty range.
+            auto loop_guaranteed =
+                [&](const ASTNodePtr& m) -> bool {
+                if (!m || m->children.size() < 2)
+                    return false;
+                if (m->kind == NodeKind::WhileStmt)
+                    return m->children[0] &&
+                           m->children[0]->kind ==
+                               NodeKind::BoolLit &&
+                           m->children[0]->value == "true";
+                if (m->kind != NodeKind::ForStmt ||
+                    !m->children[0] ||
+                    m->children[0]->kind !=
+                        NodeKind::RangeExpr ||
+                    m->children[0]->children.size() < 2)
+                    return false;
+                auto lit_int = [](const ASTNodePtr& e,
+                                  long long& out) {
+                    if (!e) return false;
+                    bool neg = false;
+                    ASTNodePtr lit = e;
+                    if (e->kind == NodeKind::UnaryOp &&
+                        e->value == "-" &&
+                        !e->children.empty()) {
+                        neg = true;
+                        lit = e->children[0];
+                    }
+                    if (!lit ||
+                        lit->kind != NodeKind::IntLit)
+                        return false;
+                    try {
+                        out = std::stoll(lit->value);
+                    } catch (...) {
+                        return false;
+                    }
+                    if (neg) out = -out;
+                    return true;
+                };
+                long long lo = 0, hi = 0;
+                return lit_int(m->children[0]->children[0],
+                               lo) &&
+                       lit_int(m->children[0]->children[1],
+                               hi) &&
+                       lo < hi;
+            };
+            // Definite reassignments a guaranteed loop
+            // contributes to its enclosing branch/block:
+            // the body definitely reassigns the loan and
+            // no break/continue targeting the loop can
+            // leave it first, so every path past the loop
+            // has overwritten the loan (the loop-join
+            // kill, as a branch contribution). A loop
+            // that may run zero times contributes nothing.
+            std::function<std::map<std::string,
+                                   DefReassign>(
+                const ASTNodePtr&)>
+                guaranteed_loop_defs;
             std::function<std::map<std::string,
                                    DefReassign>(
                 const ASTNodePtr&)>
@@ -9043,6 +9114,16 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             if (!declared.count(kv.first))
                                 out[kv.first] = kv.second;
                     }
+                    if (stmt->kind ==
+                            NodeKind::WhileStmt ||
+                        stmt->kind ==
+                            NodeKind::ForStmt) {
+                        auto sub =
+                            guaranteed_loop_defs(stmt);
+                        for (auto& kv : sub)
+                            if (!declared.count(kv.first))
+                                out[kv.first] = kv.second;
+                    }
                 }
                 return out;
             };
@@ -9057,13 +9138,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
             // not this loop; a return never reaches the
             // join. Anything unprovable (probe arms,
             // shadowing declarations) stays conservative.
-            struct ExitOrder {
-                bool exit_before = false;
-                bool def = false;
-            };
-            std::function<ExitOrder(const ASTNodePtr&,
-                                    const std::string&)>
-                exit_order =
+            exit_order =
                 [&](const ASTNodePtr& m,
                     const std::string& name) -> ExitOrder {
                 if (!m) return {};
@@ -9156,6 +9231,19 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     ExitOrder sub = exit_order(c, name);
                     out.exit_before =
                         out.exit_before || sub.exit_before;
+                }
+                return out;
+            };
+            guaranteed_loop_defs =
+                [&](const ASTNodePtr& m)
+                -> std::map<std::string, DefReassign> {
+                std::map<std::string, DefReassign> out;
+                if (!loop_guaranteed(m)) return out;
+                for (auto& kv : definite(m->children[1])) {
+                    ExitOrder eo =
+                        exit_order(m->children[1], kv.first);
+                    if (eo.def && !eo.exit_before)
+                        out[kv.first] = kv.second;
                 }
                 return out;
             };
@@ -9378,11 +9466,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             loop_defs;
                         bool guaranteed =
                             control_depth == 0 &&
-                            m->children.size() >= 2 &&
-                            m->children[0] &&
-                            m->children[0]->kind ==
-                                NodeKind::BoolLit &&
-                            m->children[0]->value == "true";
+                            loop_guaranteed(m);
                         if (guaranteed)
                             loop_defs =
                                 definite(m->children[1]);
@@ -9414,59 +9498,12 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                         // the branch-join union.
                         std::map<std::string, DefReassign>
                             loop_defs;
-                        bool guaranteed = false;
-                        if (control_depth == 0 &&
-                            m->children.size() >= 2 &&
-                            m->children[0] &&
-                            m->children[0]->kind ==
-                                NodeKind::RangeExpr &&
-                            m->children[0]->children.size() >=
-                                2) {
-                            auto lit_int =
-                                [](const ASTNodePtr& e,
-                                   long long& out) {
-                                if (!e) return false;
-                                if (e->kind ==
-                                    NodeKind::IntLit) {
-                                    try {
-                                        out = std::stoll(
-                                            e->value);
-                                    } catch (...) {
-                                        return false;
-                                    }
-                                    return true;
-                                }
-                                if (e->kind ==
-                                        NodeKind::UnaryOp &&
-                                    e->value == "-" &&
-                                    !e->children.empty() &&
-                                    e->children[0] &&
-                                    e->children[0]->kind ==
-                                        NodeKind::IntLit) {
-                                    try {
-                                        out = -std::stoll(
-                                            e->children[0]
-                                                ->value);
-                                    } catch (...) {
-                                        return false;
-                                    }
-                                    return true;
-                                }
-                                return false;
-                            };
-                            long long lo = 0, hi = 0;
-                            guaranteed =
-                                lit_int(m->children[0]
-                                            ->children[0],
-                                        lo) &&
-                                lit_int(m->children[0]
-                                            ->children[1],
-                                        hi) &&
-                                lo < hi;
-                            if (guaranteed)
-                                loop_defs = definite(
-                                    m->children[1]);
-                        }
+                        bool guaranteed =
+                            control_depth == 0 &&
+                            loop_guaranteed(m);
+                        if (guaranteed)
+                            loop_defs = definite(
+                                m->children[1]);
                         control_depth++;
                         auto snap = snapshot();
                         if (!m->value.empty())

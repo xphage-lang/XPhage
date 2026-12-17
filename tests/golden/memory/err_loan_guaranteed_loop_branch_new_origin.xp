@@ -1,0 +1,16 @@
+// The guaranteed-loop branch contribution kills only the
+// pre-branch origin: mutating the loop body's new origin
+// after the join is still XP3020.
+pulse f(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    if c {
+        for i in 0..2 { r = b }
+    } else { r = b }
+    b.push(3)
+    return r.len()
+}
+pulse main() { beam f(true) }

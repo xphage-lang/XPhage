@@ -25,6 +25,19 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Loan solver guaranteed-loop branch contribution: a
+  loop guaranteed to run at least once inside a branch
+  or probe arm (`for` over a literal non-empty range,
+  or `while true` with no break/continue before the
+  reassignment) now contributes its definite
+  reassignment to that branch, so
+  `if c { for i in 0..2 { r = b } } else { r = e }`
+  kills the pre-branch origin at the join and mutating
+  it afterwards is legal, while mutating the loop
+  body's new origin stays XP3020. A break before the
+  reassignment, or a loop that may run zero times,
+  keeps the full branch-join union.
+
 - Region inference for returned receivers: a method
   whose every return path yields exactly `self` and a
   pulse whose every return path yields exactly one

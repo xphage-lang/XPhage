@@ -1,0 +1,55 @@
+// Guaranteed-loop branch contribution: a loop guaranteed
+// to run at least once inside a branch — `for` over a
+// literal non-empty range, or `while true` with the break
+// after the reassignment — definitely reassigns the loan
+// on every path through that branch, so it contributes to
+// the all-branch join kill like a plain reassignment.
+// Mutating the old origin after the join is legal; the
+// loan is judged against the branches' new origins only.
+pulse for_branch(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow e = spawn Vec<int> {}
+    e.push(7)
+    shadow r: mut_ref Vec<int> = a
+    if c {
+        for i in 0..2 { r = b }
+    } else { r = e }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse while_branch(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    if c {
+        while true { r = b
+            break }
+    } else { r = b }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse probe_arm(n: int) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    probe n {
+        diverge 1 -> {
+            for i in 0..2 { r = b }
+        }
+        diverge _ -> { r = b }
+    }
+    a.push(3)
+    return r.len() + a.len()
+}
+pulse main() {
+    beam for_branch(true)
+    beam while_branch(false)
+    beam probe_arm(1)
+}

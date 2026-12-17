@@ -444,7 +444,12 @@ before the reassignment (a break after the reassignment
 is fine: that path has overwritten the loan too):
 mutating the pre-loop origin after the loop is legal,
 mutating the body's new origin stays XP3020. A loop that
-may run zero times keeps the full union. The same kill
+may run zero times keeps the full union. A guaranteed
+loop inside a branch or probe arm contributes the same
+definite reassignment to that branch, so
+`if c { for i in 0..2 { r = b } } else { r = e }` kills
+the pre-branch origin at the join, while a `break` before
+the reassignment inside the loop blocks the contribution. The same kill
 applies at a probe join when a wildcard arm guarantees
 some arm runs and every arm reassigns the loan: mutating
 the pre-probe origin after the join is legal, mutating

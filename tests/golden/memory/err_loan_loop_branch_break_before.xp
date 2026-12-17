@@ -1,0 +1,18 @@
+// A break that can leave the guaranteed loop before the
+// reassignment reaches the branch join with the old
+// origin, so the branch contributes nothing and the full
+// union stays: mutating the old origin is XP3020.
+pulse f(c: bool) -> int {
+    shadow a = spawn Vec<int> {}
+    a.push(1)
+    shadow b = spawn Vec<int> {}
+    b.push(2)
+    shadow r: mut_ref Vec<int> = a
+    if c {
+        while true { break
+            r = b }
+    } else { r = b }
+    a.push(3)
+    return r.len()
+}
+pulse main() { beam f(true) }

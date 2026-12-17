@@ -1322,6 +1322,11 @@ check_eq "returning-branch join exclusion kills old origin" "$(run "$DIR/memory/
 2"
 check_eq "XP3020 returning-branch join loan judged against reaching new origin" "$(err_code "$DIR/memory/err_loan_returning_new_origin.xp")" "XP3020"
 check_eq "XP3020 break before return keeps union of origins" "$(err_code "$DIR/memory/err_loan_break_before_return.xp")" "XP3020"
+check_eq "guaranteed-loop branch contribution kills old origin" "$(run "$DIR/memory/loan_guaranteed_loop_branch_ok.xp")" "3
+3
+3"
+check_eq "XP3020 guaranteed-loop branch loan judged against loop new origin" "$(err_code "$DIR/memory/err_loan_guaranteed_loop_branch_new_origin.xp")" "XP3020"
+check_eq "XP3020 break before loop reassign keeps union of origins" "$(err_code "$DIR/memory/err_loan_loop_branch_break_before.xp")" "XP3020"
 check_eq "branch-join union: unrelated mutation stays legal" "$(run "$DIR/memory/loan_branch_join_ok.xp")" "1
 2"
 check_eq "lambda snapshot capture does not invalidate outer loan" "$(run "$DIR/memory/loan_lambda_ok.xp")" "3
