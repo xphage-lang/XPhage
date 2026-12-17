@@ -159,7 +159,26 @@ What this is:
   idempotent and no transition resurrects a guard; the
   declared-specification boundary of VeriFFI, Korkut,
   Stark & Appel, POPL 2025, with only the XPhage side
-  mechanized). `make check-formal` runs it when a Lean toolchain
+  mechanized), and the tri-modular assembly and flux
+  cores: assembly accepts only when every body matches
+  a declared signature (XP2021) and sibling layers merge
+  with no name collision, with checker soundness and
+  completeness; `flux` is a cell store (read-over-write
+  same/other cell, last assignment wins, distinct-cell
+  assignments commute — McCarthy's array axioms again)
+  whose dependency observer re-renders exactly the
+  bound Vision nodes depending on the written cell, a
+  dependency-respecting node outside the write is proved
+  unchanged so skipping it cannot show stale output, and
+  an Echo/task child touching flux is the XP3015 checker
+  core (snapshot/channel/atomic touches cross, flux
+  never). A flux cell is a behaviour sampled at
+  assignment points (Elliott & Hudak, ICFP 1997) and the
+  observer is the one-step demanded-dependency walk
+  (Hammer et al., Adapton, PLDI 2014). Real rendering,
+  the Fusion engine, emit/absorb order and thread
+  scheduling are not modelled. `make check-formal` runs
+  it when a Lean toolchain
   is present and says so loudly when it is not; CI checks it
   in the `formal-lean` job.
 
@@ -180,7 +199,9 @@ What this is not:
   implementation itself is trusted, never verified),
   handles beyond the `World<int>` core above,
   trust zones beyond the capability-list checker core
-  above, and the rest of
+  above, tri-modular assembly beyond the signature/merge
+  checker core above, flux beyond the cell/observer/
+  XP3015 checker core above, and the rest of
   XPhage are outside the core. Their safety rests on the
   compiler's checks and the golden/native test suites, not on
   this document.

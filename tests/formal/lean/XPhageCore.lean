@@ -5420,4 +5420,318 @@ theorem cb_guard_example :
     cbStep (cbStep .alive .revoke) .revoke = .revoked :=
   ⟨rfl, rfl, rfl⟩
 
+/- ── Tri-modular assembly and flux (XP2021, XP3015),
+   mechanized core ──────────────────────────────────
+   The tri-modular split (.xh Logic declarations, .xui
+   UI, .xp0 Engine bodies) assembles only when every
+   body matches a declared signature exactly (XP2021:
+   "signature does not match its definition") and when
+   sibling layers merge without a name collision.  The
+   two decidable checkers below are that assembly core:
+   soundness says an accepted assembly has no unmatched
+   body and no colliding sibling name, completeness
+   says one unmatched body is caught.  Which file a
+   declaration came from, layer detection by extension
+   and the validate_layer warnings are not modelled.
+
+   `flux` is the language's only module-level mutable
+   state: a cell store read and written by copy, with
+   the compiler dependency observer re-rendering exactly
+   the flux-bound Vision nodes whose flux changed.  A
+   flux cell is a behaviour in the sense of Elliott &
+   Hudak, "Functional Reactive Animation" (ICFP 1997):
+   a time-varying reactive value, here sampled at
+   assignment points rather than continuously; the
+   observer is the demanded-dependency walk of Hammer,
+   Phang, Hicks & Foster, "Adapton: Composable,
+   Demand-Driven Incremental Computation" (PLDI 2014),
+   reduced to its one-step core — a write dirties
+   exactly the nodes whose recorded dependency set
+   contains the written cell, no more (nothing
+   unrelated re-renders) and no less (every bound node
+   does).  A node whose render respects its dependency
+   set (stores agreeing on the deps render alike) is
+   proved unchanged by a write outside its deps, which
+   is what makes skipping its re-render sound.  An
+   Echo/task child touching flux is XP3015 — flux is
+   unsynchronized shared mutable state — modelled as
+   the same checker shape as the zone core: snapshot,
+   channel and atomic touches cross into a child, a
+   flux touch never does.  Real rendering, the Fusion
+   engine, emit/absorb handler order and thread
+   scheduling are not modelled. -/
+
+/-- One declared pulse signature: name, arity and a
+    return-type tag.  Parameter modes and types beyond
+    arity are the surface checker's, not this core's. -/
+structure Sig where
+  name : String
+  arity : Nat
+  ret : Nat
+  deriving DecidableEq, Repr
+
+/-- Tri-modular assembly check (XP2021 core): every
+    body signature must be declared. -/
+def assemblyCheck (sigs bodies : List Sig) : Bool :=
+  bodies.all fun b => decide (b ∈ sigs)
+
+/-- Assembly soundness: an accepted assembly has no
+    body without a matching declaration. -/
+theorem assemblyCheck_sound {sigs bodies : List Sig}
+    (h : assemblyCheck sigs bodies = true) {b : Sig}
+    (hb : b ∈ bodies) : b ∈ sigs := by
+  unfold assemblyCheck at h
+  have := List.all_eq_true.mp h b hb
+  exact of_decide_eq_true this
+
+/-- Assembly completeness: one unmatched body fails
+    the check, so XP2021 is never silently dropped. -/
+theorem assemblyCheck_complete {sigs bodies : List Sig}
+    {b : Sig} (hb : b ∈ bodies) (hbad : b ∉ sigs) :
+    assemblyCheck sigs bodies = false := by
+  unfold assemblyCheck
+  rw [List.all_eq_false]
+  exact ⟨b, hb, by simp [hbad]⟩
+
+/-- Sibling-layer merge check: no name declared in one
+    layer is declared again in the sibling layer. -/
+def mergeCheck (a b : List Sig) : Bool :=
+  a.all fun s => decide (s.name ∉ b.map Sig.name)
+
+/-- Merge soundness: in an accepted merge, no two
+    declarations from opposite layers share a name, so
+    the merged program has no ambiguous symbol. -/
+theorem mergeCheck_sound {a b : List Sig}
+    (h : mergeCheck a b = true) {s t : Sig}
+    (hs : s ∈ a) (ht : t ∈ b) : s.name ≠ t.name := by
+  unfold mergeCheck at h
+  have h1 := of_decide_eq_true
+    (List.all_eq_true.mp h s hs)
+  intro hname
+  apply h1
+  rw [hname]
+  exact List.mem_map.mpr ⟨t, ht, rfl⟩
+
+/-- The flux cell store: module-level cells by index,
+    values read and written by copy. -/
+abbrev FluxStore := List Int
+
+def fluxGet (s : FluxStore) (i : Nat) : Option Int :=
+  s[i]?
+
+/-- Assignment to a flux cell.  Writing past the last
+    declared cell is the identity in this total form;
+    the surface has no such cell to name. -/
+def fluxSet : FluxStore → Nat → Int → FluxStore
+  | [], _, _ => []
+  | _ :: xs, 0, v => v :: xs
+  | x :: xs, i + 1, v => x :: fluxSet xs i v
+
+theorem fluxSet_length (s : FluxStore) (i : Nat)
+    (v : Int) : (fluxSet s i v).length = s.length := by
+  induction s generalizing i with
+  | nil => rfl
+  | cons x xs ih =>
+    cases i with
+    | zero => rfl
+    | succ i => simp [fluxSet, ih]
+
+/-- Read-over-write, same cell: after assignment the
+    cell reads back the assigned value. -/
+theorem fluxSet_get_same {s : FluxStore} {i : Nat}
+    (hi : i < s.length) (v : Int) :
+    fluxGet (fluxSet s i v) i = some v := by
+  induction s generalizing i with
+  | nil => simp at hi
+  | cons x xs ih =>
+    cases i with
+    | zero => rfl
+    | succ i =>
+      simp only [fluxSet, fluxGet, List.getElem?_cons_succ]
+      exact ih (by simpa using hi)
+
+/-- Read-over-write, other cell: assignment never
+    disturbs a different flux cell. -/
+theorem fluxSet_get_other {s : FluxStore} {i j : Nat}
+    (hij : i ≠ j) (v : Int) :
+    fluxGet (fluxSet s i v) j = fluxGet s j := by
+  induction s generalizing i j with
+  | nil => rfl
+  | cons x xs ih =>
+    cases i with
+    | zero =>
+      cases j with
+      | zero => exact absurd rfl hij
+      | succ j => rfl
+    | succ i =>
+      cases j with
+      | zero => rfl
+      | succ j =>
+        simp only [fluxSet, fluxGet,
+          List.getElem?_cons_succ]
+        exact ih (fun h => hij (by rw [h]))
+
+/-- Last assignment wins on the same cell. -/
+theorem fluxSet_set_same (s : FluxStore) (i : Nat)
+    (v w : Int) :
+    fluxSet (fluxSet s i v) i w = fluxSet s i w := by
+  induction s generalizing i with
+  | nil => rfl
+  | cons x xs ih =>
+    cases i with
+    | zero => rfl
+    | succ i => simp [fluxSet, ih]
+
+/-- Assignments to distinct cells commute: the final
+    store does not depend on their order. -/
+theorem fluxSet_comm {s : FluxStore} {i j : Nat}
+    (hij : i ≠ j) (v w : Int) :
+    fluxSet (fluxSet s i v) j w =
+      fluxSet (fluxSet s j w) i v := by
+  induction s generalizing i j with
+  | nil => rfl
+  | cons x xs ih =>
+    cases i with
+    | zero =>
+      cases j with
+      | zero => exact absurd rfl hij
+      | succ j => rfl
+    | succ i =>
+      cases j with
+      | zero => rfl
+      | succ j =>
+        simp only [fluxSet]
+        rw [ih (fun h => hij (by rw [h]))]
+
+/-- A flux-bound Vision node: the flux cells its
+    template reads, and its render as a function of
+    the store. -/
+structure VisionNode where
+  deps : List Nat
+  render : FluxStore → Int
+
+/-- The dependency observer: exactly the bound nodes
+    whose dependency set contains the changed cell
+    re-render. -/
+def observerRerender (nodes : List VisionNode)
+    (changed : Nat) : List VisionNode :=
+  nodes.filter fun n => changed ∈ n.deps
+
+/-- Observer exactness: a node re-renders after a
+    write iff it is bound and depends on the written
+    cell — nothing unrelated, nothing bound missed. -/
+theorem mem_observerRerender {nodes : List VisionNode}
+    {changed : Nat} {n : VisionNode} :
+    n ∈ observerRerender nodes changed ↔
+      n ∈ nodes ∧ changed ∈ n.deps := by
+  simp [observerRerender]
+
+/-- A render respects its dependency set when stores
+    agreeing on every dependency render alike — the
+    property the compiler's dependency recording
+    gives a flux-bound template. -/
+def DepRespect (n : VisionNode) : Prop :=
+  ∀ s t : FluxStore,
+    (∀ i ∈ n.deps, fluxGet s i = fluxGet t i) →
+    n.render s = n.render t
+
+/-- Skipping is sound: a dependency-respecting node
+    that does not depend on the written cell renders
+    the same after the write, so the observer leaving
+    it alone cannot show stale output. -/
+theorem render_unchanged_of_not_dep {n : VisionNode}
+    (hr : DepRespect n) {changed : Nat}
+    (hnd : changed ∉ n.deps) (s : FluxStore)
+    (v : Int) :
+    n.render (fluxSet s changed v) = n.render s := by
+  apply hr
+  intro i hi
+  exact fluxSet_get_other
+    (fun h => hnd (by rw [h]; exact hi)) v
+
+
+/-- Writing past the last declared cell changes
+    nothing observable. -/
+theorem fluxSet_get_oob {s : FluxStore} {i : Nat}
+    (hi : ¬ i < s.length) (v : Int) :
+    fluxGet (fluxSet s i v) i = fluxGet s i := by
+  induction s generalizing i with
+  | nil => rfl
+  | cons x xs ih =>
+    cases i with
+    | zero => simp at hi
+    | succ i =>
+      simp only [fluxSet, fluxGet,
+        List.getElem?_cons_succ]
+      exact ih (by simpa using hi)
+
+/-- Bound nodes see the new value: a node depending
+    on the written cell is re-rendered, and its render
+    is taken from the updated store. -/
+theorem bound_node_rerenders {nodes : List VisionNode}
+    {n : VisionNode} (hn : n ∈ nodes) {changed : Nat}
+    (hd : changed ∈ n.deps) (s : FluxStore) (v : Int) :
+    n ∈ observerRerender nodes changed ∧
+      fluxGet (fluxSet s changed v) changed =
+        if changed < s.length then some v
+        else fluxGet s changed := by
+  refine ⟨mem_observerRerender.mpr ⟨hn, hd⟩, ?_⟩
+  by_cases h : changed < s.length
+  · simp only [h, ↓reduceIte]; exact fluxSet_get_same h v
+  · simp only [h, ↓reduceIte]; exact fluxSet_get_oob h v
+
+/-- What an Echo/task child may touch (XP3015):
+    snapshot captures, channels and atomics cross;
+    flux — unsynchronized shared mutable state —
+    never does. -/
+inductive ChildTouch where
+  | fluxTouch | snapshot | channel | atomic
+  deriving DecidableEq, Repr
+
+def childTouchAllowed : ChildTouch → Bool
+  | .fluxTouch => false
+  | _ => true
+
+/-- The XP3015 checker core over a child's touches. -/
+def childCheck (touches : List ChildTouch) : Bool :=
+  touches.all childTouchAllowed
+
+/-- Checker soundness: an accepted child touches no
+    flux, so no unsynchronized shared mutable state
+    is reached from a child task. -/
+theorem childCheck_no_flux {touches : List ChildTouch}
+    (h : childCheck touches = true)
+    (ht : ChildTouch.fluxTouch ∈ touches) : False := by
+  unfold childCheck at h
+  have := List.all_eq_true.mp h _ ht
+  simp [childTouchAllowed] at this
+
+/-- Checker completeness: one flux touch anywhere in
+    the child fails the check. -/
+theorem childCheck_complete
+    {touches : List ChildTouch}
+    (ht : ChildTouch.fluxTouch ∈ touches) :
+    childCheck touches = false := by
+  unfold childCheck
+  rw [List.all_eq_false]
+  exact ⟨_, ht, by decide⟩
+
+/-- The flux example: two cells, a counter node bound
+    to cell 0 and a label node bound to cell 1.
+    Writing cell 0 re-renders only the counter node,
+    which then renders the new value, while the label
+    node's render is unchanged. -/
+theorem flux_observer_example :
+    let counter : VisionNode :=
+      ⟨[0], fun s => (fluxGet s 0).getD 0⟩
+    let label : VisionNode :=
+      ⟨[1], fun s => (fluxGet s 1).getD 0⟩
+    counter ∈ observerRerender [counter, label] 0 ∧
+    label ∉ observerRerender [counter, label] 0 ∧
+    counter.render (fluxSet [0, 10] 0 1) = 1 ∧
+    label.render (fluxSet [0, 10] 0 1) = 10 :=
+  ⟨by simp [observerRerender], by simp [observerRerender],
+    rfl, rfl⟩
+
+
 end XPhageCore

@@ -25,6 +25,25 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal: the Lean fragment now mechanizes the
+  tri-modular assembly and flux cores. Assembly
+  (XP2021) accepts only when every body matches a
+  declared signature and sibling layers merge with no
+  name collision, with checker soundness and
+  completeness machine-checked. `flux` is a cell store
+  — read-over-write same/other cell, last assignment
+  wins, distinct-cell assignments commute — whose
+  dependency observer re-renders exactly the bound
+  Vision nodes depending on the written cell; a
+  dependency-respecting node outside the write is
+  proved unchanged, so skipping its re-render cannot
+  show stale output, and an Echo/task child touching
+  flux is the XP3015 checker core (snapshot, channel
+  and atomic touches cross, flux never). No `sorry`.
+  Still a fragment, not whole-language proof; real
+  rendering, the Fusion engine, emit/absorb order and
+  thread scheduling are not modelled.
+
 - Loan solver guaranteed-loop branch contribution: a
   loop guaranteed to run at least once inside a branch
   or probe arm (`for` over a literal non-empty range,
