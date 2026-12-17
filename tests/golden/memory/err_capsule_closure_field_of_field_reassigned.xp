@@ -1,0 +1,24 @@
+// Reassigning `o.inner` kills the nested field summary:
+// the closure extracted afterwards has no visible body,
+// XP3009.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+forge Outer {
+    inner: Handler
+}
+pulse via_param(o: Outer) -> pulse(Vec<str>) -> int {
+    return o.inner.score
+}
+pulse main() {
+    shadow o = spawn Outer {
+        inner: spawn Handler { score: |v: Vec<str>| v.len() }
+    }
+    o.inner = spawn Handler { score: |v: Vec<str>| v.len() }
+    shadow f = via_param(o)
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+    }
+}

@@ -235,6 +235,9 @@ private:
         // JFP 1992): at the call site the argument's field
         // lambda decides, and an argument whose field has
         // no visible lambda stays conservative (XP3009).
+        // The name is a field path of up to two segments
+        // (`score`, `inner.score`): a closure field of a
+        // field carries the same summary.
         int return_param_field_param = -1;
         std::string return_param_field_name;
         // Self-field closure return summary: a method whose
@@ -249,7 +252,8 @@ private:
         // has no visible lambda stays conservative
         // (XP3009). Forwarding through a parameter
         // (`return h.extract()`) becomes that pulse's
-        // parameter-field summary instead.
+        // parameter-field summary instead. Also a field
+        // path (`self.inner.score`).
         std::string return_self_field_name;
         // Aggregate return region sources (empty = scalar/none):
         bool return_region_caller = false; // fresh value, caller's region

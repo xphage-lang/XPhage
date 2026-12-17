@@ -1,0 +1,48 @@
+// Region inference for closure field-of-field returns: a
+// pulse returning a parameter's nested closure field
+// (`return o.inner.score`) and a method returning its own
+// nested field (`return self.inner.score`) record field-path
+// summaries polymorphic in the supplied closure. A
+// non-storing nested field closure may read a capsule
+// aggregate in its own region — bound from the call,
+// forwarded through another pulse, supplied as a nested
+// spawn literal, extracted directly, or called in place.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+forge Outer {
+    inner: Handler
+}
+impl Outer {
+    pulse extract(self) -> pulse(Vec<str>) -> int {
+        shadow f = self.inner.score
+        return f
+    }
+}
+pulse via_param(o: Outer) -> pulse(Vec<str>) -> int {
+    return o.inner.score
+}
+pulse wrap(o: Outer) -> pulse(Vec<str>) -> int {
+    return via_param(o)
+}
+pulse main() {
+    shadow o = spawn Outer {
+        inner: spawn Handler { score: |v: Vec<str>| v.len() }
+    }
+    shadow f = o.extract()
+    shadow g = wrap(o)
+    shadow direct = o.inner.score
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+        beam g(users)
+        beam direct(users)
+        beam o.inner.score(users)
+        beam wrap(spawn Outer {
+            inner: spawn Handler {
+                score: |v: Vec<str>| v.len() + 1
+            }
+        })(users)
+    }
+}

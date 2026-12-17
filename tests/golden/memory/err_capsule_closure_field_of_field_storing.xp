@@ -1,0 +1,25 @@
+// The field-of-field summary resolves against the actual
+// nested field closure: a storing one is a real escape,
+// XP3009.
+flux saved: Vec<str> = spawn Vec<str> {}
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+forge Outer {
+    inner: Handler
+}
+pulse via_param(o: Outer) -> pulse(Vec<str>) -> int {
+    return o.inner.score
+}
+pulse main() {
+    shadow o = spawn Outer {
+        inner: spawn Handler { score: |v: Vec<str>| { saved = v
+            return v.len() } }
+    }
+    shadow f = via_param(o)
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam f(users)
+    }
+}

@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for closure field-of-field returns:
+  the parameter-field and self-field summaries now carry
+  a field path of up to two segments, so `return
+  o.inner.score` and `return self.inner.score` (through a
+  let-bound copy or forwarded) are polymorphic in the
+  supplied nested closure — a non-storing one may read a
+  capsule aggregate, supplied from a binding or a nested
+  spawn literal, extracted directly or called in place,
+  while a storing, unresolvable or reassigned-away
+  (`o.inner = ...`) nested field stays XP3009. Deeper
+  chains stay conservative.
+
 - Formal: the Lean fragment now mechanizes the bounded
   int channel core (`task_channel`/`task_send`/
   `task_recv_or`/`task_close` as a FIFO queue with a

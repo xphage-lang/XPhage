@@ -1433,6 +1433,44 @@ bool lys_summary_equal(const Summary& a, const Summary& b) {
            a.return_type == b.return_type;
 }
 
+// Field path of a member chain rooted at an identifier,
+// at most two segments (`h.score`, `o.inner.score`):
+// {root name, "score" / "inner.score"}, {"", ""} for any
+// other shape. Field summaries key on this path, so a
+// closure field of a field carries its summary exactly
+// like a direct field; deeper chains stay conservative.
+std::pair<std::string, std::string>
+lys_member_path(const ASTNodePtr& e) {
+    if (!e || e->kind != NodeKind::MemberExpr ||
+        e->children.empty() || !e->children[0])
+        return {"", ""};
+    const ASTNodePtr& base = e->children[0];
+    if (base->kind == NodeKind::Identifier)
+        return {base->value, e->value};
+    if (base->kind == NodeKind::MemberExpr &&
+        !base->children.empty() && base->children[0] &&
+        base->children[0]->kind == NodeKind::Identifier)
+        return {base->children[0]->value,
+                base->value + "." + e->value};
+    return {"", ""};
+}
+
+// Erase a field path and everything under it from a
+// field-lambda map: reassigning `o.inner` kills
+// `inner.score` too, reassigning `o.inner.score` kills
+// only that path.
+void lys_erase_field_path(
+    std::map<std::string, ASTNodePtr>& m,
+    const std::string& path) {
+    for (auto it = m.begin(); it != m.end();) {
+        if (it->first == path ||
+            it->first.rfind(path + ".", 0) == 0)
+            it = m.erase(it);
+        else
+            ++it;
+    }
+}
+
 } // namespace
 
 void SemanticAnalyzer::compute_summaries(const Program& prog) {
@@ -1597,21 +1635,50 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
         // `h.score`, when `h`'s spawn initialised that
         // field from a visible lambda and it was not
         // reassigned since.
+        std::function<ASTNodePtr(const ASTNodePtr&,
+                                 const Env&)>
+            visible_lambda;
         auto field_lambda_of =
             [&](const ASTNodePtr& e, const Env& env)
             -> ASTNodePtr {
-            if (!e || e->kind != NodeKind::MemberExpr ||
-                e->children.empty() || !e->children[0] ||
-                e->children[0]->kind !=
-                    NodeKind::Identifier)
-                return nullptr;
+            auto [root, path] = lys_member_path(e);
+            if (root.empty()) return nullptr;
             const LysBinding* src =
-                lookup_binding(env, e->children[0]->value);
+                lookup_binding(env, root);
             if (!src) return nullptr;
-            auto fit = src->field_lambdas.find(e->value);
+            auto fit = src->field_lambdas.find(path);
             return fit == src->field_lambdas.end()
                        ? nullptr
                        : fit->second;
+        };
+        // Visible lambda at a field path of a spawn
+        // literal, navigating nested spawns
+        // (`spawn Outer { inner: spawn Handler { ... } }`
+        // at path `inner.score`).
+        std::function<ASTNodePtr(const ASTNodePtr&,
+                                 const std::string&,
+                                 const Env&)>
+            spawn_field_lambda =
+                [&](const ASTNodePtr& spawn,
+                    const std::string& path,
+                    const Env& env) -> ASTNodePtr {
+            if (!spawn ||
+                spawn->kind != NodeKind::SpawnExpr)
+                return nullptr;
+            size_t dot = path.find('.');
+            std::string head = path.substr(0, dot);
+            for (auto& child : spawn->children) {
+                if (!child) continue;
+                auto fit = child->attrs.find("field");
+                if (fit == child->attrs.end() ||
+                    fit->second != head)
+                    continue;
+                if (dot == std::string::npos)
+                    return visible_lambda(child, env);
+                return spawn_field_lambda(
+                    child, path.substr(dot + 1), env);
+            }
+            return nullptr;
         };
         // Summary of a call's callee, resolving a method
         // callee through the receiver's type (the same
@@ -1651,10 +1718,8 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
         // expression shape the summary tracks: a literal,
         // a let-bound binding, a closure field, or a
         // maker's closure return summary.
-        std::function<ASTNodePtr(const ASTNodePtr&,
-                                 const Env&)>
-            visible_lambda =
-                [&](const ASTNodePtr& e, const Env& env)
+        visible_lambda =
+            [&](const ASTNodePtr& e, const Env& env)
             -> ASTNodePtr {
             if (!e) return nullptr;
             if (e->kind == NodeKind::LambdaExpr) return e;
@@ -1701,18 +1766,12 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                             } else if (recv &&
                                        recv->kind ==
                                            NodeKind::SpawnExpr) {
-                                for (auto& child :
-                                     recv->children) {
-                                    if (!child) continue;
-                                    auto fit = child->attrs.find(
-                                        "field");
-                                    if (fit !=
-                                            child->attrs.end() &&
-                                        fit->second ==
-                                            cs->return_self_field_name)
-                                        return visible_lambda(
-                                            child, env);
-                                }
+                                if (ASTNodePtr lam =
+                                        spawn_field_lambda(
+                                            recv,
+                                            cs->return_self_field_name,
+                                            env))
+                                    return lam;
                             }
                         }
                         // Parameter-field summary resolved
@@ -1740,18 +1799,12 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                             } else if (arg &&
                                        arg->kind ==
                                            NodeKind::SpawnExpr) {
-                                for (auto& child :
-                                     arg->children) {
-                                    if (!child) continue;
-                                    auto fit = child->attrs.find(
-                                        "field");
-                                    if (fit !=
-                                            child->attrs.end() &&
-                                        fit->second ==
-                                            cs->return_param_field_name)
-                                        return visible_lambda(
-                                            child, env);
-                                }
+                                if (ASTNodePtr lam =
+                                        spawn_field_lambda(
+                                            arg,
+                                            cs->return_param_field_name,
+                                            env))
+                                    return lam;
                             }
                         }
                     }
@@ -1768,15 +1821,14 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                 [&](const ASTNodePtr& e, const Env& env)
             -> std::pair<int, std::string> {
             if (!e) return {-1, ""};
-            if (e->kind == NodeKind::MemberExpr &&
-                !e->children.empty() && e->children[0] &&
-                e->children[0]->kind ==
-                    NodeKind::Identifier) {
-                const LysBinding* src = lookup_binding(
-                    env, e->children[0]->value);
+            if (e->kind == NodeKind::MemberExpr) {
+                auto [root, path] = lys_member_path(e);
+                if (root.empty()) return {-1, ""};
+                const LysBinding* src =
+                    lookup_binding(env, root);
                 if (src && src->kind == LysBinding::Param &&
-                    !src->field_lambdas.count(e->value))
-                    return {src->param_idx, e->value};
+                    !src->field_lambdas.count(path))
+                    return {src->param_idx, path};
                 return {-1, ""};
             }
             if (e->kind == NodeKind::Identifier) {
@@ -1856,15 +1908,14 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                 [&](const ASTNodePtr& e, const Env& env)
             -> std::string {
             if (!e) return "";
-            if (e->kind == NodeKind::MemberExpr &&
-                !e->children.empty() && e->children[0] &&
-                e->children[0]->kind ==
-                    NodeKind::Identifier) {
-                const LysBinding* src = lookup_binding(
-                    env, e->children[0]->value);
+            if (e->kind == NodeKind::MemberExpr) {
+                auto [root, path] = lys_member_path(e);
+                if (root.empty()) return "";
+                const LysBinding* src =
+                    lookup_binding(env, root);
                 if (src && src->kind == LysBinding::Self &&
-                    !src->field_lambdas.count(e->value))
-                    return e->value;
+                    !src->field_lambdas.count(path))
+                    return path;
                 return "";
             }
             if (e->kind == NodeKind::Identifier) {
@@ -1901,22 +1952,42 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
         };
         // Field lambdas of a spawn literal / copied
         // binding, for a new binding's field map.
+        std::function<void(
+            const ASTNodePtr&, const std::string&,
+            const Env&, std::map<std::string, ASTNodePtr>&)>
+            collect_field_lambdas =
+                [&](const ASTNodePtr& spawn,
+                    const std::string& prefix,
+                    const Env& env,
+                    std::map<std::string, ASTNodePtr>& out) {
+            for (auto& child : spawn->children) {
+                if (!child) continue;
+                auto fit = child->attrs.find("field");
+                if (fit == child->attrs.end() ||
+                    fit->second.empty())
+                    continue;
+                std::string path = prefix.empty()
+                                       ? fit->second
+                                       : prefix + "." +
+                                             fit->second;
+                if (ASTNodePtr lam =
+                        visible_lambda(child, env))
+                    out[path] = lam;
+                // One nesting level: `inner.score` beside
+                // the direct fields.
+                if (prefix.empty() &&
+                    child->kind == NodeKind::SpawnExpr)
+                    collect_field_lambdas(child, path, env,
+                                          out);
+            }
+        };
         auto field_lambdas_of =
             [&](const ASTNodePtr& init, const Env& env)
             -> std::map<std::string, ASTNodePtr> {
             std::map<std::string, ASTNodePtr> out;
             if (!init) return out;
             if (init->kind == NodeKind::SpawnExpr) {
-                for (auto& child : init->children) {
-                    if (!child) continue;
-                    auto fit = child->attrs.find("field");
-                    if (fit == child->attrs.end() ||
-                        fit->second.empty())
-                        continue;
-                    if (ASTNodePtr lam =
-                            visible_lambda(child, env))
-                        out[fit->second] = lam;
-                }
+                collect_field_lambdas(init, "", env, out);
             } else if (init->kind ==
                        NodeKind::Identifier) {
                 if (const LysBinding* src =
@@ -2875,16 +2946,16 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                         // field's summary in this environment.
                         if (!compound &&
                             target->kind ==
-                                NodeKind::MemberExpr &&
-                            !target->children.empty() &&
-                            target->children[0] &&
-                            target->children[0]->kind ==
-                                NodeKind::Identifier) {
-                            auto it = env.find(
-                                target->children[0]->value);
+                                NodeKind::MemberExpr) {
+                            auto [root, path] =
+                                lys_member_path(target);
+                            auto it = root.empty()
+                                          ? env.end()
+                                          : env.find(root);
                             if (it != env.end())
-                                it->second.field_lambdas
-                                    .erase(target->value);
+                                lys_erase_field_path(
+                                    it->second.field_lambdas,
+                                    path);
                         }
                         note_mutation_of(target, env);
                         LysSources tgt = classify(target, env);
@@ -5035,32 +5106,26 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                         else if (!stmt->children.empty() &&
                                  stmt->children[0] &&
                                  stmt->children[0]->kind ==
-                                     NodeKind::MemberExpr &&
-                                 !stmt->children[0]
-                                      ->children.empty() &&
-                                 stmt->children[0]
-                                         ->children[0] &&
-                                 stmt->children[0]
-                                         ->children[0]
-                                         ->kind ==
-                                     NodeKind::Identifier) {
+                                     NodeKind::MemberExpr) {
                             // Closure-field extraction:
-                            // `shadow f = h.score` keeps the
-                            // field closure's summary.
-                            if (auto* src = symtab_.lookup(
-                                    stmt->children[0]
-                                        ->children[0]
-                                        ->value)) {
-                                auto fit =
-                                    src->field_lambda_literals
-                                        .find(stmt->children[0]
-                                                  ->value);
-                                if (fit !=
-                                    src->field_lambda_literals
-                                        .end())
-                                    sym->lambda_literal =
-                                        fit->second;
-                            }
+                            // `shadow f = h.score` (or the
+                            // nested `o.inner.score`) keeps
+                            // the field closure's summary.
+                            auto [root, path] =
+                                lys_member_path(
+                                    stmt->children[0]);
+                            if (!root.empty())
+                                if (auto* src =
+                                        symtab_.lookup(root)) {
+                                    auto fit = src
+                                                   ->field_lambda_literals
+                                                   .find(path);
+                                    if (fit !=
+                                        src->field_lambda_literals
+                                            .end())
+                                        sym->lambda_literal =
+                                            fit->second;
+                                }
                         } else if (!stmt->children.empty() &&
                                  stmt->children[0] &&
                                  stmt->children[0]->kind ==
@@ -5133,34 +5198,28 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                                     stmt->children[0]->value))
                                 sym.lambda_literal = src->lambda_literal;
                         } else if (stmt->children[0]->kind ==
-                                       NodeKind::MemberExpr &&
-                                   !stmt->children[0]
-                                        ->children.empty() &&
-                                   stmt->children[0]
-                                           ->children[0] &&
-                                   stmt->children[0]
-                                           ->children[0]
-                                           ->kind ==
-                                       NodeKind::Identifier) {
+                                       NodeKind::MemberExpr) {
                             // Closure-field extraction:
-                            // `shadow f = h.score` keeps the
-                            // field closure's summary
+                            // `shadow f = h.score` (or the
+                            // nested `o.inner.score`) keeps
+                            // the field closure's summary
                             // (cleared on reassignment like a
                             // direct literal).
-                            if (auto* src = symtab_.lookup(
-                                    stmt->children[0]
-                                        ->children[0]
-                                        ->value)) {
-                                auto fit =
-                                    src->field_lambda_literals
-                                        .find(stmt->children[0]
-                                                  ->value);
-                                if (fit !=
-                                    src->field_lambda_literals
-                                        .end())
-                                    sym.lambda_literal =
-                                        fit->second;
-                            }
+                            auto [root, path] =
+                                lys_member_path(
+                                    stmt->children[0]);
+                            if (!root.empty())
+                                if (auto* src =
+                                        symtab_.lookup(root)) {
+                                    auto fit = src
+                                                   ->field_lambda_literals
+                                                   .find(path);
+                                    if (fit !=
+                                        src->field_lambda_literals
+                                            .end())
+                                        sym.lambda_literal =
+                                            fit->second;
+                                }
                         } else if (stmt->children[0]->kind ==
                                        NodeKind::CallExpr &&
                                    !stmt->children[0]
@@ -10005,30 +10064,52 @@ ASTNodePtr SemanticAnalyzer::returned_lambda_of(
         return nullptr;
     }
     if (arg->kind == NodeKind::SpawnExpr) {
-        for (auto& child : arg->children) {
+        // Navigate a field path (`inner.score`) through
+        // nested spawn literals to the leaf field.
+        const ASTNodePtr* node = &arg;
+        std::string rest = field_name;
+        while (true) {
+            size_t dot = rest.find('.');
+            if (dot == std::string::npos) break;
+            std::string head = rest.substr(0, dot);
+            const ASTNodePtr* next = nullptr;
+            if ((*node)->kind == NodeKind::SpawnExpr)
+                for (auto& child : (*node)->children) {
+                    if (!child) continue;
+                    auto fit = child->attrs.find("field");
+                    if (fit != child->attrs.end() &&
+                        fit->second == head)
+                        next = &child;
+                }
+            if (!next) return nullptr;
+            node = next;
+            rest = rest.substr(dot + 1);
+        }
+        if ((*node)->kind != NodeKind::SpawnExpr)
+            return nullptr;
+        for (auto& child : (*node)->children) {
             if (!child) continue;
             auto fit = child->attrs.find("field");
             if (fit == child->attrs.end() ||
-                fit->second != field_name)
+                fit->second != rest)
                 continue;
             if (child->kind == NodeKind::LambdaExpr)
                 return child;
             if (child->kind == NodeKind::Identifier)
                 if (auto* sym = symtab_.lookup(child->value))
                     return sym->lambda_literal;
-            if (child->kind == NodeKind::MemberExpr &&
-                !child->children.empty() && child->children[0] &&
-                child->children[0]->kind ==
-                    NodeKind::Identifier)
-                if (auto* sym = symtab_.lookup(
-                        child->children[0]->value)) {
-                    auto fit2 =
-                        sym->field_lambda_literals.find(
-                            child->value);
-                    if (fit2 !=
-                        sym->field_lambda_literals.end())
-                        return fit2->second;
-                }
+            if (child->kind == NodeKind::MemberExpr) {
+                auto [root, path] = lys_member_path(child);
+                if (!root.empty())
+                    if (auto* sym = symtab_.lookup(root)) {
+                        auto fit2 =
+                            sym->field_lambda_literals.find(
+                                path);
+                        if (fit2 !=
+                            sym->field_lambda_literals.end())
+                            return fit2->second;
+                    }
+            }
             if (child->kind == NodeKind::CallExpr)
                 return returned_lambda_of(child);
             return nullptr;
@@ -10041,45 +10122,66 @@ void SemanticAnalyzer::note_field_lambda_literals(
     Symbol& sym, const ASTNodePtr& init) {
     if (!init) return;
     if (init->kind == NodeKind::SpawnExpr) {
-        for (auto& child : init->children) {
-            if (!child) continue;
-            auto fit = child->attrs.find("field");
-            if (fit == child->attrs.end() || fit->second.empty())
-                continue;
-            if (child->kind == NodeKind::LambdaExpr)
-                sym.field_lambda_literals[fit->second] = child;
-            else if (child->kind == NodeKind::Identifier) {
-                if (auto* src = symtab_.lookup(child->value))
-                    if (src->lambda_literal)
-                        sym.field_lambda_literals[fit->second] =
-                            src->lambda_literal;
-            } else if (child->kind == NodeKind::MemberExpr &&
-                     !child->children.empty() &&
-                     child->children[0] &&
-                     child->children[0]->kind ==
+        // Direct fields, plus one nesting level keyed by
+        // field path (`inner.score`).
+        std::function<void(const ASTNodePtr&,
+                           const std::string&)>
+            collect = [&](const ASTNodePtr& spawn,
+                          const std::string& prefix) {
+            for (auto& child : spawn->children) {
+                if (!child) continue;
+                auto fit = child->attrs.find("field");
+                if (fit == child->attrs.end() ||
+                    fit->second.empty())
+                    continue;
+                std::string path = prefix.empty()
+                                       ? fit->second
+                                       : prefix + "." +
+                                             fit->second;
+                if (child->kind == NodeKind::LambdaExpr)
+                    sym.field_lambda_literals[path] = child;
+                else if (child->kind ==
                          NodeKind::Identifier) {
-                // Field initialised from another closure
-                // field keeps that field's summary.
-                if (auto* src = symtab_.lookup(
-                        child->children[0]->value)) {
-                    auto fit2 =
-                        src->field_lambda_literals.find(
-                            child->value);
-                    if (fit2 !=
-                        src->field_lambda_literals.end())
-                        sym.field_lambda_literals
-                            [fit->second] = fit2->second;
+                    if (auto* src =
+                            symtab_.lookup(child->value))
+                        if (src->lambda_literal)
+                            sym.field_lambda_literals[path] =
+                                src->lambda_literal;
+                } else if (child->kind ==
+                           NodeKind::MemberExpr) {
+                    // Field initialised from another
+                    // closure field (direct or nested)
+                    // keeps that field's summary.
+                    auto [root, src_path] =
+                        lys_member_path(child);
+                    if (!root.empty())
+                        if (auto* src =
+                                symtab_.lookup(root)) {
+                            auto fit2 = src
+                                            ->field_lambda_literals
+                                            .find(src_path);
+                            if (fit2 !=
+                                src->field_lambda_literals
+                                    .end())
+                                sym.field_lambda_literals
+                                    [path] = fit2->second;
+                        }
+                } else if (child->kind ==
+                               NodeKind::CallExpr &&
+                           !child->children.empty()) {
+                    // Field initialised from a maker call
+                    // keeps the closure return summary.
+                    if (ASTNodePtr lam =
+                            returned_lambda_of(child))
+                        sym.field_lambda_literals[path] =
+                            lam;
                 }
-            } else if (child->kind == NodeKind::CallExpr &&
-                       !child->children.empty()) {
-                // Field initialised from a maker call keeps
-                // the closure return summary.
-                if (ASTNodePtr lam =
-                        returned_lambda_of(child))
-                    sym.field_lambda_literals[fit->second] =
-                        lam;
+                if (prefix.empty() &&
+                    child->kind == NodeKind::SpawnExpr)
+                    collect(child, path);
             }
-        }
+        };
+        collect(init, "");
     } else if (init->kind == NodeKind::Identifier) {
         if (auto* src = symtab_.lookup(init->value))
             sym.field_lambda_literals =
@@ -10485,19 +10587,19 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
         if (auto* sym = symtab_.lookup(callee_name))
             lambda_node = sym->lambda_literal;
     }
-    else if (callee->kind == NodeKind::MemberExpr &&
-             !callee->children.empty() &&
-             callee->children[0]->kind == NodeKind::Identifier)
+    else if (callee->kind == NodeKind::MemberExpr) {
         // Closure-typed field initialised from a literal:
-        // `h.score(users)` summarises like the let-bound
-        // closure it holds.
-        if (auto* sym = symtab_.lookup(
-                callee->children[0]->value)) {
-            auto fit = sym->field_lambda_literals.find(
-                callee->value);
-            if (fit != sym->field_lambda_literals.end())
-                lambda_node = fit->second;
-        }
+        // `h.score(users)` (or nested `o.inner.score(users)`)
+        // summarises like the let-bound closure it holds.
+        auto [root, path] = lys_member_path(callee);
+        if (!root.empty())
+            if (auto* sym = symtab_.lookup(root)) {
+                auto fit =
+                    sym->field_lambda_literals.find(path);
+                if (fit != sym->field_lambda_literals.end())
+                    lambda_node = fit->second;
+            }
+    }
     LambdaRegion lambda_region;
     if (lambda_node) lambda_region = lambda_region_summary(lambda_node);
     bool known_callee = builtin_method || enum_ctor ||
@@ -10620,19 +10722,22 @@ void SemanticAnalyzer::check_capsule_call(const ASTNodePtr& call) {
                         supplied = returned_lambda_of(cexpr);
                     }
                     else if (cexpr &&
-                             cexpr->kind == NodeKind::MemberExpr &&
-                             !cexpr->children.empty() &&
-                             cexpr->children[0]->kind ==
-                                 NodeKind::Identifier)
-                        if (auto* sym = symtab_.lookup(
-                                cexpr->children[0]->value)) {
-                            auto fit =
-                                sym->field_lambda_literals.find(
-                                    cexpr->value);
-                            if (fit !=
-                                sym->field_lambda_literals.end())
-                                supplied = fit->second;
-                        }
+                             cexpr->kind ==
+                                 NodeKind::MemberExpr) {
+                        auto [root, path] =
+                            lys_member_path(cexpr);
+                        if (!root.empty())
+                            if (auto* sym =
+                                    symtab_.lookup(root)) {
+                                auto fit = sym
+                                               ->field_lambda_literals
+                                               .find(path);
+                                if (fit !=
+                                    sym->field_lambda_literals
+                                        .end())
+                                    supplied = fit->second;
+                            }
+                    }
                 }
                 if (!supplied ||
                     lambda_region_summary(supplied)
@@ -11445,15 +11550,16 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
     }
     // A plain assignment to a moved place reinitialises it.
     if (!compound && target &&
-        target->kind == NodeKind::MemberExpr &&
-        !target->children.empty() &&
-        target->children[0]->kind == NodeKind::Identifier) {
+        target->kind == NodeKind::MemberExpr) {
         // Reassigning a closure field may install a
         // different closure: its region summary no longer
-        // applies (other fields keep theirs).
-        if (auto* root_sym = symtab_.lookup(
-                target->children[0]->value))
-            root_sym->field_lambda_literals.erase(target->value);
+        // applies (other fields keep theirs; reassigning
+        // `o.inner` also kills `inner.score`).
+        auto [root, path] = lys_member_path(target);
+        if (!root.empty())
+            if (auto* root_sym = symtab_.lookup(root))
+                lys_erase_field_path(
+                    root_sym->field_lambda_literals, path);
     }
     if (!compound && target &&
         (target->kind == NodeKind::MemberExpr ||

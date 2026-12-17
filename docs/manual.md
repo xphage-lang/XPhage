@@ -579,7 +579,15 @@ receiver's closure, the receiver's visible field lambda
 decides at the call site, forwarding through a parameter
 receiver (`return h.extract()`) becomes a parameter-field
 summary, and a storing or unresolvable receiver field is
-XP3009. A callee with no inferred summary — an
+XP3009. Both field summaries carry a field path of up to
+two segments, so a closure field of a field works the same
+way: `return o.inner.score` is parameter-field
+(`[returns closure field r0.inner.score]`), `return
+self.inner.score` is self-field, a nested spawn literal
+supplies the visible lambda, extracting `o.inner.score`
+into a binding or calling it in place keeps the summary,
+and reassigning `o.inner` (or `o.inner.score`) kills it.
+Deeper chains stay unresolvable. A callee with no inferred summary — an
 unknown method, foreign code — is an unknown region boundary:
 passing it an aggregate allocated inside a capsule is XP3009
 (it may store the value beyond the call), while scalar
