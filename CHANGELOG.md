@@ -25,6 +25,22 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- The orphan rule is enforced: implementing a
+  stdlib nexus (`Display`, `Cmp`, ...) in your own
+  code for a type you do not own — a primitive, a
+  builtin like `Vec<T>`, or a stdlib type — is now
+  rejected by the analyzer as XP2023 with a
+  wrap-it-in-your-own-forge hint and an `--explain`
+  entry, instead of silently competing with an impl
+  the stdlib could add itself. A local nexus or a
+  local forge/enum receiver stays definable, and
+  stdlib impls are exempt. The formal core
+  mechanizes definability by owner (same-owner
+  impls are definable in exactly one package) with
+  no `sorry`. Dependency-package files have no
+  origin in the AST yet and count as local, so that
+  boundary is not yet enforced.
+
 - Formal core: the RC11 weak-memory model is
   mechanized in axiomatic form (Lahav et al., PLDI
   2017) — execution graphs with program order,
@@ -66,9 +82,9 @@ of the release notes, not an afterthought.
   discipline — resolution uniqueness under coherence,
   override-beats-default lookup, conformance failing
   exactly at an uncovered required method, and the
-  orphan shape (stated, not yet enforced) — with no
-  `sorry`. Generic-impl overlap with a concrete impl
-  and orphan enforcement are not yet checked.
+  orphan shape — with no `sorry`. Generic-impl
+  overlap with a concrete impl is not yet checked;
+  orphan enforcement is XP2023 above.
 
 - Formal core: the weak-memory ordering the surface
   actually has is mechanized — runtime atomic loads

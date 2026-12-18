@@ -355,12 +355,22 @@ What this is:
   fails exactly at a required method neither provided
   nor defaulted (XP2015's condition), and the orphan
   shape (nexus or type local, Rust RFC 1023 / Chalk)
-  is stated. The compiler now enforces the overlap
-  half as XP2022 — a duplicate `impl N for T` is
-  rejected by the analyzer instead of leaking a
-  backend redefinition error; orphan enforcement,
-  generic nexuses, associated types and
-  specialization are not modelled or claimed. The recursive-type core mechanizes
+  is stated, with definability by owner: an impl
+  whose nexus and type share one owner is definable
+  in exactly that package, and a package owning
+  neither may not define it. The compiler enforces
+  both halves — the overlap half as XP2022 (a
+  duplicate `impl N for T` is rejected by the
+  analyzer instead of leaking a backend redefinition
+  error) and the orphan half as XP2023 across the
+  boundary the merged AST can see: a stdlib nexus
+  implemented in user code for a primitive, builtin
+  or stdlib type is rejected, while a local nexus or
+  a local forge/enum receiver is definable.
+  Dependency-package files carry no origin in the AST
+  yet and count as local, so that boundary, generic
+  nexuses, associated types and specialization are
+  not modelled or claimed. The recursive-type core mechanizes
   the coinductive visiting-set case: `mu` binds a
   type variable, the summary unfolds it once with
   the bound variable at the optimistic hypothesis

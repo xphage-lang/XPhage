@@ -154,6 +154,14 @@ const Explanation kExplanations[] = {
      "method resolution never has to choose. This type already\n"
      "implements this nexus; merge the methods into the first\n"
      "impl or delete one of the two."},
+    {"XP2023", "orphan impl of a nexus for a type",
+     "An impl may live only where the nexus or the type is\n"
+     "defined. Implementing a stdlib nexus (Display, Cmp, ...)\n"
+     "for a primitive, builtin or stdlib type in your own code\n"
+     "is an orphan: the stdlib could add that impl itself, and\n"
+     "then two impls would compete. Wrap the value in your own\n"
+     "forge and implement the nexus for that, or define your\n"
+     "own nexus for the foreign type."},
     {"XP2021", "signature does not match its definition",
      "A signature-only pulse (the .xh declaration) and the pulse\n"
      "with a body (the .xp0 definition) must agree on async-ness,\n"

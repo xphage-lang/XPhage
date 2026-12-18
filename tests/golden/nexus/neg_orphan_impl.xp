@@ -1,0 +1,10 @@
+// Orphan impl: Display is a stdlib nexus and char is a primitive —
+// neither is defined in this program, so the impl is XP2023 even
+// though core itself has no Display impl for char to collide with.
+~link "core"
+impl Display for char {
+    display() -> str { return "c" }
+}
+pulse main() {
+    beam 'x'.display()
+}

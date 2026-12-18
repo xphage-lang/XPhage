@@ -11015,9 +11015,10 @@ theorem weak_memory_example :
    exactly when coherence holds — one impl per
    (nexus, type) pair, so lookup never chooses (the
    overlap half of trait coherence, Rust RFC 1023 and
-   the Chalk coherence notes; the orphan half, trait
-   or type local to the defining package, is stated
-   here but not yet enforced by the compiler).
+   the Chalk coherence notes; the orphan half — trait
+   or type local to the defining package — is
+   mechanized below and enforced by the compiler as
+   XP2023 across the stdlib boundary).
    Mechanized: under coherence any two impls for the
    same pair in the table are the same impl, so
    resolution is unique; method lookup prefers the
@@ -11027,12 +11028,20 @@ theorem weak_memory_example :
    every required method is provided by the impl or
    covered by a default; and the orphan shape accepts
    exactly the impls with a local nexus or a local
-   type.  The compiler side of coherence is XP2022:
-   a duplicate `impl N for T` is now rejected by the
-   analyzer instead of leaking a backend redefinition
-   error.  Fragment level: generic nexuses, associated
-   types, specialization and orphan enforcement are
-   not modelled or claimed. -/
+   type, and an impl whose nexus and type share one
+   owner is definable in exactly that package.  The
+   compiler side of coherence is XP2022 (a duplicate
+   `impl N for T` is rejected by the analyzer instead
+   of leaking a backend redefinition error) and of
+   the orphan rule XP2023 (a stdlib nexus implemented
+   in user code for a primitive, builtin or stdlib
+   type is rejected; a local nexus or a local
+   forge/enum receiver is definable).  Fragment
+   level: generic nexuses, associated types,
+   specialization and dependency-package orphan
+   origins (the AST carries no package origin yet,
+   so dependency files count as local) are not
+   modelled or claimed. -/
 
 /-- One impl in the table: the nexus and type it
     joins (as ids), and the methods it provides,
@@ -11177,10 +11186,9 @@ theorem not_conforms_iff {required implMethods
 
 /-- The orphan shape: an impl is definable in a
     package exactly when the nexus or the type is
-    local to it.  Stated, not yet enforced — the
-    compiler accepts foreign-foreign impls today,
-    which is safe only while one program is one
-    merged tree. -/
+    local to it.  Enforced by the compiler as XP2023
+    across the boundary it can see — stdlib nexus,
+    foreign receiver, impl in user code. -/
 def orphanOk (nexusLocal tyLocal : Bool) : Bool :=
   nexusLocal || tyLocal
 
@@ -11192,6 +11200,51 @@ theorem orphanOk_iff {nexusLocal tyLocal : Bool} :
 
 theorem orphan_foreign_foreign :
     orphanOk false false = false := rfl
+
+/-- Definability by owner: package `p` may define the
+    impl of a nexus owned by `nexusOwner` for a type
+    owned by `tyOwner` exactly when `p` is one of the
+    two owners — the orphan rule with owners named,
+    where `orphanOk` above is the boolean form. -/
+def orphanAllowed (p nexusOwner tyOwner : Nat) :
+    Prop :=
+  p = nexusOwner ∨ p = tyOwner
+
+theorem orphanAllowed_iff {p nexusOwner tyOwner :
+    Nat} :
+    orphanAllowed p nexusOwner tyOwner ↔
+    orphanOk (p == nexusOwner) (p == tyOwner) =
+      true := by
+  unfold orphanAllowed orphanOk
+  by_cases h1 : p = nexusOwner <;>
+    by_cases h2 : p = tyOwner <;>
+    simp [h1, h2]
+
+/-- A foreign-foreign impl is definable nowhere
+    else: a package owning neither the nexus nor the
+    type may not define it — XP2023's rejection. -/
+theorem orphan_nowhere_else {p nexusOwner tyOwner :
+    Nat} (h1 : p ≠ nexusOwner) (h2 : p ≠ tyOwner) :
+    ¬ orphanAllowed p nexusOwner tyOwner := by
+  rintro (h | h)
+  · exact h1 h
+  · exact h2 h
+
+/-- When nexus and type share one owner — a stdlib
+    nexus for a primitive, both core's — exactly one
+    package may define the impl, so coherence for
+    that pair can never be broken from outside. -/
+theorem orphan_same_owner_unique {p owner : Nat}
+    (h : orphanAllowed p owner owner) : p = owner := by
+  rcases h with h | h <;> exact h
+
+/-- With distinct owners the impl is definable in
+    exactly the two owner packages and no third —
+    the rule confines every impl to the packages
+    that already know both names. -/
+theorem orphan_two_owners {p nexusOwner tyOwner :
+    Nat} (h : orphanAllowed p nexusOwner tyOwner) :
+    p = nexusOwner ∨ p = tyOwner := h
 
 /-- The resolution example: one coherent table, the
     impl's override wins, the default fills the gap,

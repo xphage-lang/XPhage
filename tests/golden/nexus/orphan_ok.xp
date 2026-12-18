@@ -1,0 +1,18 @@
+// Orphan rule, the two legal shapes: a stdlib nexus for a local
+// type, and a local nexus for a foreign (primitive) type.
+~link "core"
+forge Celsius { deg: int = 0 }
+impl Display for Celsius {
+    display() -> str { return f"{self.deg}C" }
+}
+nexus Shout {
+    shout() -> str
+}
+impl Shout for int {
+    shout() -> str { return f"{self}!" }
+}
+pulse main() {
+    atom c = spawn Celsius { deg: 36 }
+    beam c.display()
+    beam 7.shout()
+}

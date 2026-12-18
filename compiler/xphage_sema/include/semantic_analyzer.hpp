@@ -612,6 +612,20 @@ private:
     // second `impl N for T` is rejected by the analyzer instead of
     // leaking a backend redefinition error. Key is realm-qualified.
     std::unordered_set<std::string> seen_nexus_impls_;
+    // Orphan rule (XP2023): where each nexus and each forge/enum
+    // type was declared — in the program's own files (local) or
+    // in a stdlib module (`library/<mod>/<mod>.xh`, foreign).
+    // Bare and realm-qualified names both register. An impl in
+    // user code of a foreign nexus for a foreign receiver
+    // (primitive, builtin, or stdlib type) is an orphan: only
+    // the package that owns the nexus or the type may define
+    // it, so coherence survives across the stdlib boundary.
+    // Dependency-package files carry no origin in the AST yet
+    // and count as local — that boundary is not enforced.
+    std::unordered_set<std::string> local_nexus_names_;
+    std::unordered_set<std::string> stdlib_nexus_names_;
+    std::unordered_set<std::string> local_type_names_;
+    std::unordered_set<std::string> stdlib_type_names_;
     std::vector<std::string> realm_stack_;                        // collect_impls: enclosing realms
     // ── associated (receiver-less) functions: `Type::f()`, `T::f()` ──
     std::unordered_map<std::string, std::unordered_set<std::string>> assoc_fns_; // bare receiver type -> fn names

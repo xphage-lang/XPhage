@@ -11,6 +11,21 @@
 namespace xphage::sema {
 
 using diag::Diagnostic;
+
+// True for .../library/<mod>/<mod>.xh — the trusted stdlib
+// modules, the one foreign origin the merged AST can see
+// (span.file). The trust-zone analysis keys on the same mark.
+static bool is_stdlib_module_path(const std::string& p) {
+    std::string s = p;
+    for (auto& c : s) if (c == '\\') c = '/';
+    auto pos = s.rfind("/library/");
+    if (pos == std::string::npos) return false;
+    std::string rest = s.substr(pos + 9);
+    auto slash = rest.find('/');
+    if (slash == std::string::npos) return false;
+    return rest == rest.substr(0, slash) + "/" +
+                       rest.substr(0, slash) + ".xh";
+}
 using diag::Severity;
 
 SemanticAnalyzer::SemanticAnalyzer(const std::string& source_text)
@@ -3870,10 +3885,27 @@ void SemanticAnalyzer::collect_impls(const ASTNodePtr& n) {
     }
     if (n->kind == NodeKind::NexusDecl && !n->value.empty()) {
         nexus_nodes_[n->value] = n.get();
+        auto& origins = is_stdlib_module_path(n->span.file)
+                            ? stdlib_nexus_names_
+                            : local_nexus_names_;
+        origins.insert(n->value);
         if (!realm_stack_.empty()) {
             std::string q;
             for (auto& r : realm_stack_) q += r + "::";
             nexus_nodes_[q + n->value] = n.get();
+            origins.insert(q + n->value);
+        }
+    }
+    if ((n->kind == NodeKind::ForgeDecl ||
+         n->kind == NodeKind::EnumDecl) && !n->value.empty()) {
+        auto& origins = is_stdlib_module_path(n->span.file)
+                            ? stdlib_type_names_
+                            : local_type_names_;
+        origins.insert(n->value);
+        if (!realm_stack_.empty()) {
+            std::string q;
+            for (auto& r : realm_stack_) q += r + "::";
+            origins.insert(q + n->value);
         }
     }
     const bool is_realm = n->kind == NodeKind::RealmDecl;
@@ -5120,7 +5152,7 @@ void SemanticAnalyzer::check_impl_conformance(const ASTNodePtr& impl) {
 
     // Coherence: exactly one impl per (nexus, type) pair, so
     // resolution is deterministic (the overlap half of trait
-    // coherence; orphan rules are not enforced yet). The receiver
+    // coherence; the orphan half is XP2023 below). The receiver
     // is realm-qualified the same way check_program qualifies the
     // self type, so same-named types in different realms stay
     // distinct. A generic receiver (`Vec<T>`) keys on its written
@@ -5142,6 +5174,48 @@ void SemanticAnalyzer::check_impl_conformance(const ASTNodePtr& impl) {
                   (uint32_t)impl->value.size(),
                   "merge the methods into the first impl or delete one "
                   "of the two; each (nexus, type) pair has exactly one impl");
+            return;
+        }
+    }
+
+    // Orphan rule (XP2023): an impl may live only in a package
+    // that owns the nexus or the receiver type (Rust RFC 1023's
+    // rule, in XPhage's merged-tree form). The foreign origin
+    // the compiler can see is the stdlib: a stdlib nexus
+    // (Display, Cmp, ...) implemented in user code for a
+    // receiver user code does not own — a primitive, a builtin
+    // (`Vec<T>`), a stdlib type, a type parameter — is an
+    // orphan, because the stdlib could add that impl itself
+    // and coherence would break downstream. A local nexus
+    // (even one shadowing a stdlib name) or a local forge/enum
+    // receiver makes the impl definable here; stdlib impls
+    // themselves are the owning package and exempt.
+    // Dependency-package files have no origin in the AST yet
+    // and count as local, so that boundary is not enforced.
+    if (!is_stdlib_module_path(impl->span.file) &&
+        stdlib_nexus_names_.count(impl->value) &&
+        !local_nexus_names_.count(impl->value)) {
+        std::string head = recv.substr(0, recv.find('<'));
+        std::string qhead = head;
+        if (!realm_stack_.empty() &&
+            qhead.find("::") == std::string::npos && !qhead.empty()) {
+            std::string q;
+            for (auto& r : realm_stack_) q += r + "::";
+            qhead = q + qhead;
+        }
+        std::string bare = head;
+        size_t cc = bare.rfind("::");
+        if (cc != std::string::npos) bare = bare.substr(cc + 2);
+        if (!local_type_names_.count(qhead) &&
+            !local_type_names_.count(bare)) {
+            error("XP2023", impl->span,
+                  "orphan `impl " + impl->value + " for " + recv +
+                      "`: neither the nexus nor the type is defined "
+                      "in this program",
+                  (uint32_t)impl->value.size(),
+                  "define the impl where the nexus or the type is "
+                  "defined, or wrap `" + recv + "` in your own forge "
+                  "and implement `" + impl->value + "` for that");
             return;
         }
     }
