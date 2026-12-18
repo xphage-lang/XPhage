@@ -25,6 +25,20 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the weak-memory ordering the surface
+  actually has is mechanized — runtime atomic loads
+  are acquire and add/swap/CAS/`task_atomic_set` are
+  acquire-release, with no relaxed access in the
+  language: a release store synchronizes-with an
+  acquire load that reads from it, that edge feeds
+  happens-before, message passing through an atomic
+  flag orders the guarded plain accesses so they do
+  not race, no store hides between a synchronizing
+  pair, and a relaxed pair is proved never to
+  synchronize — with no `sorry`. Still a fragment:
+  no full promising/RC11 weak-memory model, no real
+  OS threads, and no full DRF-SC theorem is claimed.
+
 - Formal core: a backend preservation subset is
   mechanized — the XIL stack lowering over literals,
   variables, arithmetic and `let` executes to exactly

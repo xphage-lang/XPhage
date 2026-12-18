@@ -10739,4 +10739,273 @@ theorem backend_preservation_example :
       40 :=
   ⟨by decide, by decide⟩
 
+/- ── Weak-memory core: release/acquire synchronization ──
+   The happens-before core above orders plain accesses
+   by program order, spawn, join and mutex edges.  The
+   runtime's atomics add one more synchronizing edge,
+   and it is the only atomic ordering the surface has:
+   `xprt` loads are acquire, add/swap/CAS are
+   acquire-release, and `task_atomic_set` is an
+   acquire-release swap — there is no relaxed access
+   in the language.  This core mechanizes that edge in
+   its release-store / acquire-load form: a release
+   store synchronizes-with an acquire load of the same
+   cell that reads from it (no intervening store to
+   the cell), and synchronizes-with feeds
+   happens-before, so everything before the release
+   happens-before everything after the acquire — the
+   message-passing litmus is ordered, and the plain
+   data accesses it guards do not race.  A relaxed
+   store/load pair creates no such edge, which is why
+   the surface not offering relaxed ordering matters:
+   the local data-race-freedom guarantee (Cho, Lee,
+   Hur & Lahav, "Modular Data-Race-Freedom Guarantees
+   in the Promising Semantics", PLDI 2021; DRF-SC
+   shape after Adve & Hill, ISCA 1990) is stated for
+   programs whose synchronization is acquire/release.
+   Fragment level only: no promising/RC11 weak-memory
+   model, no relaxed atomics in the surface, no real
+   OS threads are claimed. -/
+
+/-- One weak-memory event: plain accesses, atomic
+    accesses with their ordering, and the spawn/join/
+    mutex events of the happens-before core.  Relaxed
+    forms exist in the model only to state that they
+    do not synchronize; the surface does not offer
+    them. -/
+inductive WEvKind where
+  | read (cell : Nat)
+  | write (cell : Nat)
+  | aLoad (cell : Nat)
+  | aStore (cell : Nat)
+  | rLoad (cell : Nat)
+  | rStore (cell : Nat)
+  | spawn (child : Nat)
+  | join (child : Nat)
+  | acquire (mutex : Nat)
+  | release (mutex : Nat)
+  deriving DecidableEq, Repr
+
+structure WEv where
+  tid : Nat
+  kind : WEvKind
+  deriving DecidableEq, Repr
+
+/-- The cell an event accesses, if any. -/
+def wCell : WEvKind → Option Nat
+  | .read c => some c
+  | .write c => some c
+  | .aLoad c => some c
+  | .aStore c => some c
+  | .rLoad c => some c
+  | .rStore c => some c
+  | _ => none
+
+def wIsWrite : WEvKind → Bool
+  | .write _ => true
+  | .aStore _ => true
+  | .rStore _ => true
+  | _ => false
+
+/-- A store to a cell in any ordering — what breaks a
+    reads-from link. -/
+def wIsStoreTo (c : Nat) : WEvKind → Bool
+  | .write c' => c' == c
+  | .aStore c' => c' == c
+  | .rStore c' => c' == c
+  | _ => false
+
+/-- Synchronizes-with: a release store at `i` and an
+    acquire load of the same cell at `j`, the load
+    reading from the store — no other store to the
+    cell in between.  This is the only atomic
+    synchronization edge the surface can create. -/
+def syncWith (evs : List WEv) (i j : Nat) : Prop :=
+  ∃ (a b : WEv) (c : Nat),
+    evs[i]? = some a ∧ evs[j]? = some b ∧
+    a.kind = .aStore c ∧ b.kind = .aLoad c ∧ i < j ∧
+    ∀ k e, i < k → k < j → evs[k]? = some e →
+      wIsStoreTo c e.kind = false
+
+/-- Happens-before with the atomic edge: the closure
+    of program order, spawn, join, mutex
+    release-to-acquire and synchronizes-with. -/
+inductive HBW (evs : List WEv) : Nat → Nat → Prop where
+  | refl (i : Nat) : HBW evs i i
+  | trans {i j k : Nat} :
+      HBW evs i j → HBW evs j k → HBW evs i k
+  | prog {i j : Nat} {a b : WEv}
+      (hi : evs[i]? = some a) (hj : evs[j]? = some b)
+      (htid : a.tid = b.tid) (hlt : i < j) :
+      HBW evs i j
+  | spawn {i j : Nat} {a b : WEv} {child : Nat}
+      (hi : evs[i]? = some a) (hj : evs[j]? = some b)
+      (hkind : a.kind = .spawn child)
+      (htid : b.tid = child) (hlt : i < j) :
+      HBW evs i j
+  | join {i j : Nat} {a b : WEv} {child : Nat}
+      (hi : evs[i]? = some a) (hj : evs[j]? = some b)
+      (hkind : b.kind = .join child)
+      (htid : a.tid = child) (hlt : i < j) :
+      HBW evs i j
+  | mutex {i j : Nat} {a b : WEv} {m : Nat}
+      (hi : evs[i]? = some a) (hj : evs[j]? = some b)
+      (hrel : a.kind = .release m)
+      (hacq : b.kind = .acquire m) (hlt : i < j) :
+      HBW evs i j
+  | sync {i j : Nat} (h : syncWith evs i j) :
+      HBW evs i j
+
+/-- Synchronizes-with goes forward in the execution:
+    a load cannot read from a store that has not
+    happened yet. -/
+theorem syncWith_lt {evs : List WEv} {i j : Nat}
+    (h : syncWith evs i j) : i < j := by
+  obtain ⟨_, _, _, _, _, _, _, hlt, _⟩ := h
+  exact hlt
+
+/-- Happens-before with atomics never goes backward,
+    so it is acyclic and an execution order can
+    respect every edge, atomic ones included. -/
+theorem hbw_le {evs : List WEv} {i j : Nat}
+    (h : HBW evs i j) : i ≤ j := by
+  induction h with
+  | refl i => exact Nat.le_refl i
+  | trans _ _ ih1 ih2 => exact Nat.le_trans ih1 ih2
+  | prog _ _ _ hlt => exact Nat.le_of_lt hlt
+  | spawn _ _ _ _ hlt => exact Nat.le_of_lt hlt
+  | join _ _ _ _ hlt => exact Nat.le_of_lt hlt
+  | mutex _ _ _ _ hlt => exact Nat.le_of_lt hlt
+  | sync h => exact Nat.le_of_lt (syncWith_lt h)
+
+theorem hbw_antisymm {evs : List WEv} {i j : Nat}
+    (h1 : HBW evs i j) (h2 : HBW evs j i) : i = j :=
+  Nat.le_antisymm (hbw_le h1) (hbw_le h2)
+
+/-- Conflicting weak-memory accesses: same cell, at
+    least one a write, different threads.  Atomic
+    accesses conflict in this shape too; what saves
+    them is the ordering, not exemption. -/
+def wConflicting (a b : WEv) : Prop :=
+  a.tid ≠ b.tid ∧
+  ∃ c, wCell a.kind = some c ∧
+    wCell b.kind = some c ∧
+    (wIsWrite a.kind = true ∨
+      wIsWrite b.kind = true)
+
+/-- A data race under weak memory: conflicting
+    accesses with no happens-before order — atomic
+    edges included — in either direction. -/
+def wDataRace (evs : List WEv) (i j : Nat) : Prop :=
+  ∃ a b, evs[i]? = some a ∧ evs[j]? = some b ∧
+    wConflicting a b ∧
+    ¬ HBW evs i j ∧ ¬ HBW evs j i
+
+/-- Ordered conflicting accesses do not race. -/
+theorem hbw_ordered_no_race {evs : List WEv}
+    {i j : Nat} (h : HBW evs i j) :
+    ¬ wDataRace evs i j := by
+  intro hr
+  obtain ⟨_, _, _, _, _, hnot, _⟩ := hr
+  exact hnot h
+
+/-- Message passing: thread 0 writes plain data, then
+    release-stores a flag; thread 1 acquire-loads the
+    flag reading from that store, then reads the data.
+    The data write happens-before the data read, so
+    the guarded plain accesses do not race — the
+    acquire/release pair is what carries the ordering
+    across threads. -/
+theorem message_passing_orders {evs : List WEv}
+    {w s l r : Nat} {we se le re : WEv}
+    (hw : evs[w]? = some we) (hs : evs[s]? = some se)
+    (hl : evs[l]? = some le) (hr : evs[r]? = some re)
+    (ht0 : we.tid = se.tid) (ht1 : le.tid = re.tid)
+    (hws : w < s) (hlr : l < r)
+    (hsw : syncWith evs s l) :
+    HBW evs w r ∧ ¬ wDataRace evs w r := by
+  have h1 : HBW evs w s := .prog hw hs ht0 hws
+  have h2 : HBW evs s l := .sync hsw
+  have h3 : HBW evs l r := .prog hl hr ht1 hlr
+  have hwr : HBW evs w r :=
+    .trans (.trans h1 h2) h3
+  exact ⟨hwr, hbw_ordered_no_race hwr⟩
+
+/-- Read coherence for the atomic cell: an acquire
+    load that synchronizes-with a release store has
+    no other store to the cell between them — it
+    reads the latest store before it, never a stale
+    one overwritten in between. -/
+theorem syncWith_no_intervening_store
+    {evs : List WEv} {i j k : Nat} {e : WEv}
+    {c : Nat} (h : syncWith evs i j)
+    (ha : ∃ a, evs[i]? = some a ∧
+      a.kind = .aStore c)
+    (hik : i < k) (hkj : k < j)
+    (hk : evs[k]? = some e) :
+    wIsStoreTo c e.kind = false := by
+  obtain ⟨a, b, c', hi, _, hak, _, _, hnone⟩ := h
+  obtain ⟨a', hi', hak'⟩ := ha
+  rw [hi] at hi'
+  injection hi' with hEq
+  subst hEq
+  rw [hak] at hak'
+  injection hak' with hc
+  subst hc
+  exact hnone k e hik hkj hk
+
+/-- Relaxed accesses do not synchronize: a relaxed
+    store / relaxed load pair is never a
+    synchronizes-with edge, whatever the execution.
+    The surface offering no relaxed ordering is what
+    keeps every atomic flag a valid message-passing
+    guard. -/
+theorem relaxed_no_sync {evs : List WEv} {i j : Nat}
+    {a b : WEv} {c d : Nat}
+    (hi : evs[i]? = some a) (_hj : evs[j]? = some b)
+    (ha : a.kind = .rStore c) (_hb : b.kind = .rLoad d) :
+    ¬ syncWith evs i j := by
+  intro h
+  obtain ⟨a', b', c', hi', hj', hak, hbk, _, _⟩ := h
+  rw [hi] at hi'
+  injection hi' with hEq
+  subst hEq
+  rw [ha] at hak
+  cases hak
+
+/-- A release store read by a relaxed load does not
+    synchronize either: both sides need their
+    ordering. -/
+theorem relaxed_load_no_sync {evs : List WEv}
+    {i j : Nat} {a b : WEv} {c d : Nat}
+    (_hi : evs[i]? = some a) (hj : evs[j]? = some b)
+    (_ha : a.kind = .aStore c) (hb : b.kind = .rLoad d) :
+    ¬ syncWith evs i j := by
+  intro h
+  obtain ⟨a', b', c', hi', hj', hak, hbk, _, _⟩ := h
+  rw [hj] at hj'
+  injection hj' with hEq
+  subst hEq
+  rw [hb] at hbk
+  cases hbk
+
+/-- The message-passing example: write data (cell 0),
+    release-store flag (cell 1), acquire-load flag,
+    read data — ordered end to end, no race. -/
+theorem weak_memory_example :
+    let evs : List WEv :=
+      [⟨0, .write 0⟩, ⟨0, .aStore 1⟩,
+       ⟨1, .aLoad 1⟩, ⟨1, .read 0⟩]
+    HBW evs 0 3 ∧ ¬ wDataRace evs 0 3 := by
+  intro evs
+  have hsw : syncWith evs 1 2 := by
+    refine ⟨⟨0, .aStore 1⟩, ⟨1, .aLoad 1⟩, 1,
+      rfl, rfl, rfl, rfl, by decide, ?_⟩
+    intro k e hik hkj _
+    omega
+  exact @message_passing_orders evs 0 1 2 3
+    ⟨0, .write 0⟩ ⟨0, .aStore 1⟩ ⟨1, .aLoad 1⟩
+    ⟨1, .read 0⟩ rfl rfl rfl rfl rfl rfl
+    (by decide) (by decide) hsw
+
 end XPhageCore

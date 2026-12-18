@@ -277,10 +277,27 @@ What this is:
   happens-before ordered consistently with the
   execution — the DRF-SC shape (Adve & Hill 1990;
   local DRF for relaxed accesses, Cho et al., PLDI
-  2021) at fragment level. Real OS threads, the
-  weak-memory model, relaxed atomics, lock
-  fairness/deadlock and panic propagation are not
-  modelled, and no full DRF-SC theorem is claimed. The
+  2021) at fragment level. The weak-memory core adds
+  the one atomic ordering the surface actually has —
+  runtime loads are acquire, add/swap/CAS and
+  `task_atomic_set` are acquire-release, and there is
+  no relaxed access in the language: a release store
+  synchronizes-with an acquire load of the same cell
+  that reads from it (no intervening store), that
+  edge feeds happens-before, and the message-passing
+  litmus (plain data write, release flag store,
+  acquire flag load, plain data read) is ordered end
+  to end so the guarded accesses do not race. Read
+  coherence is proved in the same shape (no store to
+  the cell hides between a synchronizing pair), and
+  a relaxed store/load pair is proved never to
+  synchronize — the reason the surface offering no
+  relaxed ordering keeps every atomic flag a valid
+  guard. Real OS threads, a full promising/RC11
+  weak-memory model, relaxed atomics in the surface,
+  lock fairness/deadlock and panic propagation are
+  not modelled, and no full DRF-SC theorem is
+  claimed. The
   generic-parameter core mechanizes the trusted-leaf
   judgement: substitution over type shapes (identity
   and composition laws) and the summary substitution
@@ -429,7 +446,8 @@ What this is not:
   (typed `EchoAgg` results; cancellation only as the
   two-child token core above; channels only as the
   bounded int queue core above, thread semantics
-  only as the interleaving/race and happens-before cores above),
+  only as the interleaving/race, happens-before and
+  release/acquire weak-memory cores above),
   FFI beyond the contract/guard core above (the foreign
   implementation itself is trusted, never verified),
   handles beyond the `World<int>` core above,
