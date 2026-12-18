@@ -338,7 +338,15 @@ What this is:
   message passing's data pair is race-free under
   release/acquire and racy without it. The full
   DRF-SC theorem over arbitrary programs is not
-  claimed. Panic propagation is
+  claimed. The compilation-mapping core mechanizes
+  the x86-TSO side (Owens, Sarkar & Sewell, TPHOLs
+  2009): preserved program order drops only the
+  store-to-load different-location edge, so message
+  passing stale is TSO-forbidden under the
+  plain-`mov` release/acquire mapping and SC-fence
+  store buffering is TSO-forbidden; the
+  store-buffer machine and AArch64 mapping are not
+  modelled. Panic propagation is
   mechanized as abrupt termination (exit 101, no
   unwinding): division/modulo by zero and the
   `INT64_MIN / -1` overflow panic, a panicking

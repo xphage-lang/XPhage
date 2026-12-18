@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the x86-TSO compilation-mapping
+  core is mechanized — preserved program order is
+  program order minus the store-to-load
+  different-location edge (Owens, Sarkar & Sewell),
+  message passing's stale outcome is TSO-forbidden
+  (the plain-`mov` mapping of release/acquire is
+  sound for that shape), SC-fence store buffering
+  is TSO-forbidden, and the dropped store-to-load
+  edge is stated positively — with no `sorry`.
+  The store-buffer machine and the AArch64
+  `ldar`/`stlr` mapping are not modelled.
+
 - Formal core: the DRF-SC core is mechanized —
   the data-race definition (conflicting plain
   accesses, different threads, happens-before

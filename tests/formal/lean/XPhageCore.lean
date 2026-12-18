@@ -14460,4 +14460,155 @@ theorem rcUnsync_is_race {G : RCExec} {a b : Nat}
   ⟨hconf, htid, ha, hb, h1, h2⟩
 
 
+
+/- ── Compilation-mapping core: RC11 to x86-TSO ──
+   The surface's acquire/release atomics compile to
+   plain `mov` on x86_64, because x86-TSO already
+   orders load-load, load-store and store-store;
+   only a store followed by a load to a different
+   location may reorder, through the FIFO store
+   buffer (Owens, Sarkar & Sewell, x86-TSO, TPHOLs
+   2009 / CACM 2010).  An SC store or SC fence is
+   the one case needing a draining instruction
+   (`xchg`/`mfence`-class).  This core mechanizes
+   that mapping axiomatically: preserved program
+   order `ppo` is `po` minus the store-to-load
+   different-location edge, and a TSO execution is
+   one whose `ppo ∪ rf ∪ fr ∪ mo` order is acyclic.
+   Verdicts: message passing's stale outcome is
+   TSO-forbidden (so the plain-`mov` mapping of
+   release/acquire is sound for the shape the
+   surface uses), store buffering's stale outcome
+   is the one reordering TSO allows (its cycle
+   needs exactly the dropped edges), and store
+   buffering with SC fences is TSO-forbidden (the
+   fence restores the store-to-load edge).  Not
+   modelled: the store-buffer machine itself,
+   AArch64 mapping (`ldar`/`stlr`), locked RMWs,
+   non-temporal stores, and compiler reordering
+   above the instruction level. -/
+
+/-- Preserved program order on x86-TSO: all of
+    `po` except a store followed by a load to a
+    different location.  Fences preserve order on
+    both sides — that is what draining means. -/
+def rcTsoPpo (G : RCExec) (a b : Nat) : Prop :=
+  G.po a b ∧
+  ¬ (rcIsWrite (G.lab a) ∧ rcIsRead (G.lab b) ∧
+    (G.lab a).kind ≠ .fence ∧
+    (G.lab b).kind ≠ .fence ∧
+    (G.lab a).loc ≠ (G.lab b).loc)
+
+/-- The TSO global order: preserved program order
+    plus the coherence edges, closed.  A store
+    becomes visible to every thread at one moment
+    (multi-copy atomicity), which is what makes a
+    single global order the right shape. -/
+def rcTsoOrder (G : RCExec) : Nat → Nat → Prop :=
+  RCClos (fun a b => rcTsoPpo G a b ∨ G.rf a b ∨
+    rcFr G a b ∨ G.mo a b)
+
+def rcTsoConsistent (G : RCExec) : Prop :=
+  ∀ a, ¬ rcTsoOrder G a a
+
+/-- Store-to-store program order is preserved:
+    the FIFO buffer drains in order, so a release
+    store cannot pass the data store before it.
+    This is the release half of the `mov` mapping. -/
+theorem rcTso_store_store {G : RCExec} {a b : Nat}
+    (hpo : G.po a b) (hb : (G.lab b).kind = .write) :
+    rcTsoPpo G a b :=
+  ⟨hpo, fun h => by
+    rcases h.2.1 with hr | hr <;> rw [hb] at hr <;>
+      exact absurd hr (by decide)⟩
+
+/-- Load-to-load and load-to-store order is
+    preserved: an acquire load cannot be passed by
+    what follows it.  The acquire half of the
+    mapping. -/
+theorem rcTso_load_first {G : RCExec} {a b : Nat}
+    (hpo : G.po a b)
+    (haw : ¬ rcIsWrite (G.lab a)) :
+    rcTsoPpo G a b :=
+  ⟨hpo, fun h => haw h.1⟩
+
+/-- Message passing stale is TSO-forbidden: data
+    store, flag store, flag load, data load — every
+    program-order edge is store-store or load-load,
+    so plain `mov` for release/acquire cannot
+    produce the stale outcome on x86_64. -/
+theorem rcTsoMp {G : RCExec}
+    (hT : rcTsoConsistent G)
+    {dw fw fr dr init : Nat}
+    (hpo1 : G.po dw fw) (hpo2 : G.po fr dr)
+    (hrf : G.rf fw fr) (hstale : G.rf init dr)
+    (hmo : G.mo init dw)
+    (hfw : (G.lab fw).kind = .write)
+    (hfrw : ¬ rcIsWrite (G.lab fr)) : False := by
+  have e1 : rcTsoOrder G dw fw :=
+    .base (Or.inl (rcTso_store_store hpo1 hfw))
+  have e2 : rcTsoOrder G fw fr :=
+    .base (Or.inr (Or.inl hrf))
+  have e3 : rcTsoOrder G fr dr :=
+    .base (Or.inl (rcTso_load_first hpo2 hfrw))
+  have e4 : rcTsoOrder G dr dw :=
+    .base (Or.inr (Or.inr (Or.inl
+      ⟨init, hstale, hmo⟩)))
+  exact hT dw
+    (.trans (.trans e1 e2) (.trans e3 e4))
+
+/-- Store buffering with SC fences is
+    TSO-forbidden: the fence is neither store nor
+    load, so both its program-order edges are
+    preserved and the cycle closes — the axiomatic
+    shadow of the fence draining the store buffer. -/
+theorem rcTsoSbFence {G : RCExec}
+    (hT : rcTsoConsistent G)
+    {wx f1 rx wy f2 ry ix iy : Nat}
+    (hpo1 : G.po wx f1) (hpo2 : G.po f1 rx)
+    (hpo3 : G.po wy f2) (hpo4 : G.po f2 ry)
+    (hstale1 : G.rf iy rx) (hmo1 : G.mo iy wy)
+    (hstale2 : G.rf ix ry) (hmo2 : G.mo ix wx)
+    (hf1 : (G.lab f1).kind = .fence)
+    (hf2 : (G.lab f2).kind = .fence) : False := by
+  have ppo : ∀ {a b : Nat}, G.po a b →
+      ((G.lab a).kind = .fence ∨
+        (G.lab b).kind = .fence) →
+      rcTsoOrder G a b := by
+    intro a b hpo hf
+    exact .base (Or.inl ⟨hpo, fun h => by
+      rcases hf with hf | hf
+      · exact h.2.2.1 hf
+      · exact h.2.2.2.1 hf⟩)
+  have e1 := ppo hpo1 (Or.inr hf1)
+  have e2 := ppo hpo2 (Or.inl hf1)
+  have e3 : rcTsoOrder G rx wy :=
+    .base (Or.inr (Or.inr (Or.inl
+      ⟨iy, hstale1, hmo1⟩)))
+  have e4 := ppo hpo3 (Or.inr hf2)
+  have e5 := ppo hpo4 (Or.inl hf2)
+  have e6 : rcTsoOrder G ry wx :=
+    .base (Or.inr (Or.inr (Or.inl
+      ⟨ix, hstale2, hmo2⟩)))
+  exact hT wx (.trans
+    (.trans (.trans e1 e2) e3)
+    (.trans (.trans e4 e5) e6))
+
+/-- The one reordering TSO allows, stated
+    positively: a store-to-load program-order edge
+    to a different location is exactly the edge
+    `ppo` drops, which is why relaxed store
+    buffering can go stale on x86_64 while message
+    passing cannot. -/
+theorem rcTso_store_load_dropped {G : RCExec}
+    {a b : Nat} (_hpo : G.po a b)
+    (hwa : rcIsWrite (G.lab a))
+    (hrb : rcIsRead (G.lab b))
+    (hfa : (G.lab a).kind ≠ .fence)
+    (hfb : (G.lab b).kind ≠ .fence)
+    (hloc : (G.lab a).loc ≠ (G.lab b).loc) :
+    ¬ rcTsoPpo G a b :=
+  fun h => h.2 ⟨hwa, hrb, hfa, hfb, hloc⟩
+
+
 end XPhageCore
