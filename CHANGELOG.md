@@ -1454,6 +1454,18 @@ of the release notes, not an afterthought.
   field 0, so `make_getter`/`make_bumper` shapes compile and
   snapshot correctly on the native backend.
 
+### Known gaps
+
+- The Lean 4 formal core is a widened mechanized fragment,
+  not a whole-language proof: DRF-SC candidate acyclicity is
+  a stated hypothesis, IEEE correctly-rounded arithmetic for
+  every operation and binary32 are not modelled, the
+  emitter exact interval construction, variadic and
+  Windows/AAPCS64 ABI, and fundamental-type orphan locality
+  remain outside. No Rust-level proven-safety claim is made.
+- Foreign FFI contracts are trusted at the boundary; a
+  lying contract is outside the proof.
+
 ## [0.3.2] - 2026-12-16
 
 Lysogen deepening: the seven phases shipped through v0.3.0 are
