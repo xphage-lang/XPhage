@@ -611,8 +611,14 @@ What this is not:
   frame slot, so cached and spilled loads agree)
   and interval-expiry register reuse; liveness, the
   spill heuristic and candidate exclusions are not
-  modelled. Control flow beyond structured branch
-  selection, aggregates, calls, floats/SSE, the
+  modelled. The call/aggregate core mechanizes
+  call frame isolation at the watermark (nested
+  calls included) and heap-aggregate field
+  read-over-write, distinct-field/identity
+  independence and clone independence; argument
+  registers, descriptor layout and retain/release
+  counting are not modelled. Control flow beyond
+  structured branch selection, floats/SSE, the
   panic paths themselves, the AArch64 emitter and
   the C++ emitter are outside it. The LLVM core mechanizes the
   corresponding IR-emission subset (`ConstantInt`,

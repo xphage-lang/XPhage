@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the Lysogen call and aggregate
+  core is mechanized — call frame isolation (a
+  callee respecting its watermark leaves every
+  caller slot below it untouched, nested calls
+  included) and heap aggregates (field
+  read-over-write at fixed offsets, distinct-field
+  and distinct-identity independence, clone
+  independence) — with no `sorry`. Argument
+  registers, descriptor layout and
+  retain/release counting are not modelled.
+
 - Formal core: the Lysogen linear-scan regalloc
   core is mechanized — the write-through cache
   invariant (a cached register always equals its

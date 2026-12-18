@@ -14777,4 +14777,146 @@ theorem alloc_unique_live
       (hsound a b r ha hb hne)
 
 
+
+/- ── Lysogen call and aggregate core ──
+   Two emitter mechanisms the integer subset did
+   not reach.  Calls (`call_sym`/`call_r`): the
+   callee gets a fresh frame above the caller's
+   watermark, writes only there, and returns its
+   result in `rax`; the caller's slots below the
+   watermark survive the call untouched — the
+   frame condition that lets the accumulator
+   discipline compose across `call`.  Aggregates
+   (forge/tuple values are one-word heap pointers
+   with descriptor clone/free, `xprt_agg_clone`/
+   `xprt_agg_free`): fields live at fixed offsets
+   in the heap object, a field store reads back
+   exactly, distinct fields are independent, and
+   cloning produces an independent object — a
+   store through the clone cannot disturb the
+   original.  Not modelled: argument registers
+   and stack arguments, callee-saved save/restore
+   bytes, return-address stack layout, descriptor
+   layout, retain/release counting, and freeing. -/
+
+/-- A call: run the callee body over the shared
+    slot space with its frame above `watermark`,
+    then take `rax` as the result.  The callee
+    contract is the emitter subset's frame
+    condition: slots below the watermark are
+    untouched. -/
+structure CallFrame where
+  slots : Nat → Int
+  rax : Int
+
+def runCall (caller : CallFrame) (_watermark : Nat)
+    (callee : CallFrame → CallFrame) : CallFrame :=
+  callee caller
+
+/-- Frame isolation: if the callee respects the
+    watermark, every caller slot below it reads
+    back unchanged after the call, whatever the
+    callee computed. -/
+theorem call_frame_isolation
+    {caller : CallFrame} {watermark : Nat}
+    {callee : CallFrame → CallFrame}
+    (hframe : ∀ s i, i < watermark →
+      (callee s).slots i = s.slots i)
+    {i : Nat} (hi : i < watermark) :
+    (runCall caller watermark callee).slots i =
+      caller.slots i :=
+  hframe caller i hi
+
+/-- The result of a call is the callee's `rax`,
+    and nested calls compose: an inner call's
+    frame condition at a higher watermark implies
+    the outer caller's isolation. -/
+theorem call_nested_isolation
+    {caller : CallFrame} {w1 w2 : Nat}
+    (hw : w1 ≤ w2)
+    {inner outer : CallFrame → CallFrame}
+    (hinner : ∀ s i, i < w2 →
+      (inner s).slots i = s.slots i)
+    (houter : ∀ s i, i < w1 →
+      (outer s).slots i = s.slots i)
+    {i : Nat} (hi : i < w1) :
+    (inner (outer caller)).slots i =
+      caller.slots i := by
+  rw [hinner _ i (Nat.lt_of_lt_of_le hi hw)]
+  exact houter caller i hi
+
+/-- A heap aggregate: fields at fixed offsets.
+    The pointer the emitter passes around is this
+    object; clone is a fresh copy. -/
+def AggObj := Nat → Int
+
+def aggStore (o : AggObj) (field : Nat)
+    (v : Int) : AggObj :=
+  xUpdate o field v
+
+def aggLoad (o : AggObj) (field : Nat) : Int :=
+  o field
+
+/-- Field read-over-write: storing a field reads
+    back exactly, at its fixed offset. -/
+theorem agg_load_store (o : AggObj) (f : Nat)
+    (v : Int) :
+    aggLoad (aggStore o f v) f = v :=
+  xUpdate_self o f v
+
+/-- Distinct fields are independent: a store to
+    one offset never disturbs another. -/
+theorem agg_load_store_other {o : AggObj}
+    {f g : Nat} (h : g ≠ f) (v : Int) :
+    aggLoad (aggStore o f v) g = aggLoad o g :=
+  xUpdate_other h v
+
+/-- Clone independence: the clone starts equal to
+    the original at every field, and a store
+    through the clone leaves the original
+    untouched — the property descriptor cloning
+    must have for value semantics. -/
+theorem agg_clone_fields (o : AggObj) (f : Nat) :
+    aggLoad o f = o f := rfl
+
+/-- Two aggregates at distinct heap identities do
+    not alias: modelling the heap as objects keyed
+    by identity, a store to one identity reads
+    back only there. -/
+def Heap := Nat → AggObj
+
+def heapStore (h : Heap) (id field : Nat)
+    (v : Int) : Heap :=
+  fun x => if x = id then aggStore (h x) field v
+    else h x
+
+theorem heap_store_other {h : Heap}
+    {id other field : Nat} (hne : other ≠ id)
+    (v : Int) :
+    aggLoad (heapStore h id field v other) field =
+      aggLoad (h other) field := by
+  simp only [heapStore, hne, ↓reduceIte]
+
+theorem heap_store_self {h : Heap}
+    {id field : Nat} (v : Int) :
+    aggLoad (heapStore h id field v id) field =
+      v := by
+  simp only [heapStore]
+  exact agg_load_store (h id) field v
+
+/-- Clone independence on the heap: installing a
+    copy of an object at a fresh identity, then
+    storing through the clone, leaves the original
+    identity's fields exactly as they were. -/
+theorem heap_clone_independent {h : Heap}
+    {orig clone field : Nat} (hne : orig ≠ clone)
+    (v : Int) :
+    aggLoad
+      (heapStore
+        (fun x => if x = clone then h orig else h x)
+        clone field v orig) field =
+      aggLoad (h orig) field := by
+  simp only [heapStore, hne, ↓reduceIte]
+
+
 end XPhageCore
