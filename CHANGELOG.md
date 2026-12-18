@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: IEEE 754 specials and rounding —
+  NaN propagation, invalid operations producing
+  NaN, signed-infinity division by zero, NaN
+  unordered in comparisons, and round-to-nearest
+  ties-to-even mechanized on the scaled grid
+  (nearest with error at most half an ulp, exact
+  on the grid, ties to the even neighbour) —
+  with no `sorry`. Exponent range, subnormals
+  and signed zero are not modelled.
+
 - Formal core: store-buffer machine and AArch64
   compilation mapping — the FIFO store buffer is
   mechanized operationally (forwarding, drain

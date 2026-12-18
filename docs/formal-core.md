@@ -658,6 +658,13 @@ What this is not:
   and release/acquire SB forbidden, plain
   store-to-load dropped); coherence protocol
   and `dmb` domains are not modelled.
+  The IEEE 754 core mechanizes the specials
+  (NaN propagation, invalid operations, signed
+  infinity on division by zero, NaN unordered)
+  and ties-to-even nearest rounding on the
+  scaled grid with the half-ulp error bound;
+  exponent range, subnormals, overflow and
+  signed zero are not modelled.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 

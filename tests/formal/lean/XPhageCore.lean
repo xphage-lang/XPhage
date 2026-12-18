@@ -15784,4 +15784,301 @@ theorem rcArm_plain_store_load_dropped
   · exact hfb h
 
 
+
+/- ── IEEE 754 core: specials and rounding ──
+   The float/SSE core modelled exact rationals
+   and stated IEEE 754 rounding, NaN and
+   infinities out.  This core brings the specials
+   in (IEEE 754-2019): finite values are exact
+   rationals, plus positive/negative infinity
+   and NaN.  Arithmetic propagates NaN, opposite
+   infinities sum to NaN, zero times infinity is
+   NaN, division by zero gives signed infinity
+   (zero over zero is NaN), and every comparison
+   with NaN is false, NaN included.  Rounding is
+   round-to-nearest, ties to even — the default
+   rounding direction — mechanized on the scaled
+   integer grid one exponent slice presents:
+   rounding `n / d` to the integer grid picks the
+   nearest grid point, ties to the even one, with
+   error at most half an ulp, and is exact when
+   the value is already on the grid.  Not
+   modelled: binary64 exponent range, subnormals,
+   overflow to infinity, signed zero, NaN
+   payloads, and the directed rounding modes —
+   the specials and the tie rule are the content
+   here, stated honestly. -/
+
+/-- An IEEE-shaped float value: finite exact
+    rational, infinities, NaN. -/
+inductive FVal where
+  | fin (q : Rat)
+  | posInf
+  | negInf
+  | nan
+  deriving DecidableEq, Repr
+
+def fIsNan : FVal → Bool
+  | .nan => true
+  | _ => false
+
+def fNeg : FVal → FVal
+  | .fin q => .fin (-q)
+  | .posInf => .negInf
+  | .negInf => .posInf
+  | .nan => .nan
+
+def fAdd : FVal → FVal → FVal
+  | .nan, _ => .nan
+  | _, .nan => .nan
+  | .posInf, .negInf => .nan
+  | .negInf, .posInf => .nan
+  | .posInf, _ => .posInf
+  | .negInf, _ => .negInf
+  | _, .posInf => .posInf
+  | _, .negInf => .negInf
+  | .fin a, .fin b => .fin (a + b)
+
+def fSub (a b : FVal) : FVal := fAdd a (fNeg b)
+
+def fSign (q : Rat) : Int :=
+  if 0 < q then 1 else if q < 0 then -1 else 0
+
+def fMul : FVal → FVal → FVal
+  | .nan, _ => .nan
+  | _, .nan => .nan
+  | .fin a, .fin b => .fin (a * b)
+  | .fin a, .posInf =>
+      if a = 0 then .nan
+      else if 0 < a then .posInf else .negInf
+  | .fin a, .negInf =>
+      if a = 0 then .nan
+      else if 0 < a then .negInf else .posInf
+  | .posInf, .fin b =>
+      if b = 0 then .nan
+      else if 0 < b then .posInf else .negInf
+  | .negInf, .fin b =>
+      if b = 0 then .nan
+      else if 0 < b then .negInf else .posInf
+  | .posInf, .posInf => .posInf
+  | .negInf, .negInf => .posInf
+  | .posInf, .negInf => .negInf
+  | .negInf, .posInf => .negInf
+
+def fDiv : FVal → FVal → FVal
+  | .nan, _ => .nan
+  | _, .nan => .nan
+  | .fin a, .fin b =>
+      if b = 0 then
+        if a = 0 then .nan
+        else if 0 < a then .posInf else .negInf
+      else .fin (a / b)
+  | .fin _, .posInf => .fin 0
+  | .fin _, .negInf => .fin 0
+  | .posInf, .fin b =>
+      if 0 < b then .posInf
+      else if b < 0 then .negInf else .posInf
+  | .negInf, .fin b =>
+      if 0 < b then .negInf
+      else if b < 0 then .posInf else .negInf
+  | .posInf, .posInf => .nan
+  | .posInf, .negInf => .nan
+  | .negInf, .posInf => .nan
+  | .negInf, .negInf => .nan
+
+/-- IEEE equality: NaN is unequal to everything,
+    itself included; infinities equal only
+    themselves; finite values compare exactly. -/
+def fEq : FVal → FVal → Bool
+  | .fin a, .fin b => a == b
+  | .posInf, .posInf => true
+  | .negInf, .negInf => true
+  | _, _ => false
+
+def fLt : FVal → FVal → Bool
+  | .fin a, .fin b => a < b
+  | .negInf, .fin _ => true
+  | .negInf, .posInf => true
+  | .fin _, .posInf => true
+  | _, _ => false
+
+/-- NaN propagates through every arithmetic
+    operation, on either side. -/
+theorem f_nan_propagates (a : FVal) :
+    fAdd .nan a = .nan ∧ fAdd a .nan = .nan ∧
+    fMul .nan a = .nan ∧ fMul a .nan = .nan ∧
+    fDiv .nan a = .nan ∧ fDiv a .nan = .nan := by
+  cases a <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- The invalid operations produce NaN:
+    opposite infinities, zero times infinity,
+    zero over zero, infinity over infinity. -/
+theorem f_invalid_is_nan :
+    fAdd .posInf .negInf = .nan ∧
+    fSub .posInf .posInf = .nan ∧
+    fMul (.fin 0) .posInf = .nan ∧
+    fMul .negInf (.fin 0) = .nan ∧
+    fDiv (.fin 0) (.fin 0) = .nan ∧
+    fDiv .posInf .posInf = .nan := by
+  refine ⟨rfl, rfl, ?_, ?_, ?_, rfl⟩ <;> rfl
+
+/-- Division by zero is signed infinity, not a
+    panic — the IEEE behaviour the SSE `divsd`
+    implements. -/
+theorem f_div_zero (a : Rat) (ha : 0 < a)
+    (hne : a ≠ 0) (hneg : ¬ (0 : Rat) < -a)
+    (hnne : -a ≠ 0) :
+    fDiv (.fin a) (.fin 0) = .posInf ∧
+    fDiv (.fin (-a)) (.fin 0) = .negInf := by
+  constructor <;> simp [fDiv, ha, hne, hneg, hnne]
+
+/-- Comparisons with NaN are all false. -/
+theorem f_nan_unordered (a : FVal) :
+    fEq .nan a = false ∧ fEq a .nan = false ∧
+    fLt .nan a = false ∧ fLt a .nan = false := by
+  cases a <;> exact ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Finite arithmetic agrees with the exact
+    rational core: no rounding happens until a
+    result must land on the grid. -/
+theorem f_fin_arith (a b : Rat) :
+    fAdd (.fin a) (.fin b) = .fin (a + b) ∧
+    fMul (.fin a) (.fin b) = .fin (a * b) :=
+  ⟨rfl, rfl⟩
+
+/-- Round `n / d` (with `d > 0`) to the integer
+    grid, nearest, ties to even: the scaled form
+    of one binary exponent slice, where `d` is
+    the ulp denominator. -/
+def roundHalfEven (n d : Int) : Int :=
+  let q := n / d
+  let r := n % d
+  if 2 * r < d then q
+  else if d < 2 * r then q + 1
+  else if q % 2 = 0 then q else q + 1
+
+/-- Ties go to the even neighbour, both ways,
+    and non-ties to the nearer one. -/
+theorem roundHalfEven_examples :
+    roundHalfEven 5 2 = 2 ∧
+    roundHalfEven 7 2 = 4 ∧
+    roundHalfEven 9 2 = 4 ∧
+    roundHalfEven 11 2 = 6 ∧
+    roundHalfEven 13 5 = 3 ∧
+    roundHalfEven 12 5 = 2 ∧
+    roundHalfEven (-5) 2 = -2 ∧
+    roundHalfEven (-7) 2 = -4 := by
+  decide
+
+/-- Rounding is exact on the grid: a value
+    already representable is unchanged. -/
+theorem roundHalfEven_exact (q d : Int)
+    (hd : 0 < d) :
+    roundHalfEven (q * d) d = q := by
+  unfold roundHalfEven
+  have hq : q * d / d = q :=
+    Int.mul_ediv_cancel q (by omega)
+  have hr : q * d % d = 0 :=
+    by rw [Int.mul_comm]; exact Int.mul_emod_right d q
+  rw [hq, hr]
+  simp [hd]
+
+def iAbs (x : Int) : Int :=
+  if 0 ≤ x then x else -x
+
+theorem iAbs_of_nonneg {x : Int} (h : 0 ≤ x) :
+    iAbs x = x := if_pos h
+
+theorem iAbs_neg (x : Int) : iAbs (-x) = iAbs x := by
+  unfold iAbs
+  by_cases h : 0 ≤ x
+  · by_cases hx : x = 0
+    · subst hx; rfl
+    · rw [if_pos h, if_neg (by omega : ¬ 0 ≤ -x)]
+      omega
+  · rw [if_neg h, if_pos (by omega : 0 ≤ -x)]
+
+/-- The rounded result is a nearest grid point:
+    its scaled error is at most half an ulp.
+    This is the IEEE nearest-rounding guarantee
+    in scaled-integer form. -/
+theorem roundHalfEven_nearest (n d : Int)
+    (hd : 0 < d) :
+    2 * iAbs (roundHalfEven n d * d - n) ≤ d := by
+  have hdecomp : d * (n / d) + n % d = n :=
+    Int.mul_ediv_add_emod n d
+  have hr0 : 0 ≤ n % d :=
+    Int.emod_nonneg n (by omega)
+  have hrd : n % d < d := Int.emod_lt_of_pos n hd
+  unfold roundHalfEven
+  by_cases h1 : 2 * (n % d) < d
+  · rw [if_pos h1]
+    have he : (n / d) * d - n = -(n % d) := by
+      have := hdecomp
+      have hcomm : (n / d) * d = d * (n / d) :=
+        Int.mul_comm _ _
+      omega
+    rw [he]
+    have : iAbs (-(n % d)) = n % d := by
+      rw [iAbs_neg]
+      exact iAbs_of_nonneg hr0
+    rw [this]; omega
+  · rw [if_neg h1]
+    by_cases h2 : d < 2 * (n % d)
+    · rw [if_pos h2]
+      have he : (n / d + 1) * d - n =
+          d - n % d := by
+        have hcomm : (n / d) * d = d * (n / d) :=
+          Int.mul_comm _ _
+        have hexp : (n / d + 1) * d =
+            (n / d) * d + d := by
+          rw [Int.add_mul, Int.one_mul]
+        omega
+      rw [he]
+      have hnn : 0 ≤ d - n % d := by omega
+      rw [iAbs_of_nonneg hnn]; omega
+    · rw [if_neg h2]
+      have htie : 2 * (n % d) = d := by omega
+      by_cases hq : n / d % 2 = 0
+      · rw [if_pos hq]
+        have he : (n / d) * d - n = -(n % d) := by
+          have hcomm : (n / d) * d = d * (n / d) :=
+            Int.mul_comm _ _
+          omega
+        rw [he, iAbs_neg, iAbs_of_nonneg hr0]
+        omega
+      · rw [if_neg hq]
+        have he : (n / d + 1) * d - n =
+            d - n % d := by
+          have hcomm : (n / d) * d = d * (n / d) :=
+            Int.mul_comm _ _
+          have hexp : (n / d + 1) * d =
+              (n / d) * d + d := by
+            rw [Int.add_mul, Int.one_mul]
+          omega
+        rw [he]
+        have hnn : 0 ≤ d - n % d := by omega
+        rw [iAbs_of_nonneg hnn]; omega
+
+/-- At a tie the chosen neighbour is even —
+    the tie rule itself, not just nearest. -/
+theorem roundHalfEven_tie_even (n d : Int)
+    (hd : 0 < d) (htie : 2 * (n % d) = d) :
+    roundHalfEven n d % 2 = 0 := by
+  unfold roundHalfEven
+  rw [if_neg (by omega), if_neg (by omega)]
+  by_cases hq : n / d % 2 = 0
+  · rw [if_pos hq]; exact hq
+  · rw [if_neg hq]
+    have hmod : n / d % 2 = 1 := by
+      have h0 := Int.emod_nonneg (n / d)
+        (show (2 : Int) ≠ 0 by decide)
+      have h2 := Int.emod_lt_of_pos (n / d)
+        (show (0 : Int) < 2 by decide)
+      omega
+    have hdecomp : 2 * ((n / d) / 2) + n / d % 2 =
+        n / d := Int.mul_ediv_add_emod (n / d) 2
+    omega
+
+
 end XPhageCore
