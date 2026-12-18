@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: store-buffer machine and AArch64
+  compilation mapping — the FIFO store buffer is
+  mechanized operationally (forwarding, drain
+  preserving every load, fence waiting for an
+  empty buffer, flag-after-data FIFO visibility)
+  and the `ldar`/`stlr` mapping axiomatically
+  (message passing stale and release/acquire
+  store buffering forbidden, plain store-to-load
+  not preserved) — with no `sorry`.
+
 - Formal core: DRF-SC deepening — the candidate
   SC order (happens-before plus modification
   order plus from-reads, closed) is mechanized:

@@ -650,6 +650,14 @@ What this is not:
   happens-before-earlier plain write overwrote;
   constructing the one total order for an
   arbitrary program is not claimed.
+  The store-buffer core mechanizes the FIFO
+  buffer operationally (forwarding, drain-all
+  preserving loads, fence readiness, FIFO
+  flag-after-data visibility) and the AArch64
+  `ldar`/`stlr` mapping axiomatically (MP stale
+  and release/acquire SB forbidden, plain
+  store-to-load dropped); coherence protocol
+  and `dmb` domains are not modelled.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 

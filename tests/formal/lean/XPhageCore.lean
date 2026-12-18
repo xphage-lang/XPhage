@@ -15492,4 +15492,296 @@ theorem rcDrfSc_package {G : RCExec}
      hw hr hrf⟩
 
 
+
+/- ── Store-buffer machine and AArch64 mapping ──
+   Two compilation-mapping deepenings.  First the
+   operational machine the x86-TSO axiomatic core
+   abstracts: a FIFO store buffer per thread
+   (Owens, Sarkar & Sewell, x86-TSO, TPHOLs 2009).
+   A store enqueues, the oldest entry drains to
+   memory, a load forwards from the newest own
+   buffered store to its location or reads
+   memory, and a fence may proceed only with an
+   empty buffer.  Mechanized: store-to-load
+   forwarding, independence of other locations,
+   draining everything preserves every load
+   value, and FIFO visibility — a flag store
+   enqueued after a data store cannot reach
+   memory before the data does, which is why
+   message passing cannot go stale on TSO.
+   Second, the AArch64 mapping the earlier cores
+   stated but did not model: acquire loads
+   compile to `ldar`, release stores to `stlr`
+   (Arm, "Memory Systems, Ordering, and Barriers
+   Guide", 102336_0101_01_en: accesses after an
+   `ldar` are observed after it, accesses before
+   an `stlr` are observed before it, and an
+   `stlr` program-ordered before an `ldar` is
+   observed before it — the RCsc pairing).
+   Preserved program order is exactly those
+   edges plus same-location and fence edges;
+   message passing stale and store buffering
+   with release/acquire are forbidden in the
+   resulting order, while a plain store-to-load
+   edge to another location is not preserved —
+   the reordering AArch64 allows and the reason
+   the surface's flags need `ldar`/`stlr`, not
+   plain `ldr`/`str`.  Not modelled: other
+   threads' buffers interacting, cache coherence
+   protocol, `dmb` domains, exclusives/LSE. -/
+
+/-- One thread's store buffer over shared memory:
+    `buf` head is the oldest pending store. -/
+structure SBState where
+  mem : Nat → Int
+  buf : List (Nat × Int)
+
+def sbStore (s : SBState) (loc : Nat) (v : Int) :
+    SBState :=
+  { s with buf := s.buf ++ [(loc, v)] }
+
+/-- The newest buffered value for a location. -/
+def sbLookup : List (Nat × Int) → Nat → Option Int
+  | [], _ => none
+  | (l, v) :: rest, loc =>
+      match sbLookup rest loc with
+      | some x => some x
+      | none => if l = loc then some v else none
+
+def sbLoad (s : SBState) (loc : Nat) : Int :=
+  (sbLookup s.buf loc).getD (s.mem loc)
+
+/-- Drain the oldest store to memory. -/
+def sbDrain (s : SBState) : SBState :=
+  match s.buf with
+  | [] => s
+  | (l, v) :: rest =>
+      { mem := xUpdate s.mem l v, buf := rest }
+
+/-- A fence (`mfence`-class) may proceed only
+    once the buffer has drained. -/
+def sbFenceReady (s : SBState) : Bool :=
+  s.buf.isEmpty
+
+theorem sbLookup_append_self
+    (buf : List (Nat × Int)) (loc : Nat) (v : Int) :
+    sbLookup (buf ++ [(loc, v)]) loc = some v := by
+  induction buf with
+  | nil => simp [sbLookup]
+  | cons hd tl ih =>
+      obtain ⟨l, w⟩ := hd
+      simp only [List.cons_append, sbLookup, ih]
+
+/-- Store-to-load forwarding: a load reads its
+    own thread's newest buffered store. -/
+theorem sbLoad_store_self (s : SBState)
+    (loc : Nat) (v : Int) :
+    sbLoad (sbStore s loc v) loc = v := by
+  simp [sbLoad, sbStore, sbLookup_append_self]
+
+theorem sbLookup_append_other
+    (buf : List (Nat × Int)) {loc other : Nat}
+    (h : other ≠ loc) (v : Int) :
+    sbLookup (buf ++ [(loc, v)]) other =
+      sbLookup buf other := by
+  induction buf with
+  | nil => simp [sbLookup, Ne.symm h]
+  | cons hd tl ih =>
+      obtain ⟨l, w⟩ := hd
+      simp only [List.cons_append, sbLookup, ih]
+
+/-- A buffered store to one location does not
+    change a load from another. -/
+theorem sbLoad_store_other (s : SBState)
+    {loc other : Nat} (h : other ≠ loc) (v : Int) :
+    sbLoad (sbStore s loc v) other =
+      sbLoad s other := by
+  simp [sbLoad, sbStore, sbLookup_append_other _ h]
+
+/-- Draining everything: fold the buffer into
+    memory in FIFO order. -/
+def sbDrainAll (s : SBState) : SBState :=
+  { mem := s.buf.foldl
+      (fun m p => xUpdate m p.1 p.2) s.mem
+    buf := [] }
+
+theorem sbFoldl_load (buf : List (Nat × Int))
+    (mem : Nat → Int) (loc : Nat) :
+    buf.foldl (fun m p => xUpdate m p.1 p.2) mem loc =
+      (sbLookup buf loc).getD (mem loc) := by
+  induction buf generalizing mem with
+  | nil => rfl
+  | cons hd tl ih =>
+      obtain ⟨l, v⟩ := hd
+      simp only [List.foldl_cons, sbLookup]
+      rw [ih]
+      cases hlook : sbLookup tl loc with
+      | some x => rfl
+      | none =>
+          by_cases hl : l = loc
+          · subst hl
+            simp [xUpdate_self]
+          · simp [hl, xUpdate_other (Ne.symm hl)]
+
+/-- Draining the whole buffer preserves every
+    load value: visibility catches up with what
+    forwarding already showed the owner. -/
+theorem sbLoad_drainAll (s : SBState) (loc : Nat) :
+    sbLoad (sbDrainAll s) loc = sbLoad s loc := by
+  show (sbLookup [] loc).getD
+      (s.buf.foldl (fun m p => xUpdate m p.1 p.2)
+        s.mem loc) = _
+  rw [sbFoldl_load]
+  rfl
+
+theorem sbFenceReady_drainAll (s : SBState) :
+    sbFenceReady (sbDrainAll s) = true := rfl
+
+/-- A store makes the fence wait: after enqueue
+    the buffer is non-empty until it drains. -/
+theorem sbStore_not_fenceReady (s : SBState)
+    (loc : Nat) (v : Int) :
+    sbFenceReady (sbStore s loc v) = false := by
+  simp [sbFenceReady, sbStore]
+
+/-- FIFO visibility, the message-passing shape:
+    data enqueued before the flag reaches memory
+    first — after one drain the data is in
+    memory and the flag is not, so no observer
+    can see the flag set with stale data. -/
+theorem sb_fifo_mp (s : SBState) (d f : Int)
+    (hbuf : s.buf = [(0, d), (1, f)]) :
+    (sbDrain s).mem 0 = d ∧
+    (sbDrain s).mem 1 = s.mem 1 ∧
+    (sbDrain (sbDrain s)).mem 1 = f ∧
+    (sbDrain (sbDrain s)).mem 0 = d := by
+  have h1 : sbDrain s =
+      { mem := xUpdate s.mem 0 d, buf := [(1, f)] } := by
+    simp [sbDrain, hbuf]
+  have h2 : sbDrain (sbDrain s) =
+      { mem := xUpdate (xUpdate s.mem 0 d) 1 f,
+        buf := [] } := by
+    rw [h1]; rfl
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · rw [h1]; exact xUpdate_self s.mem 0 d
+  · rw [h1]; exact xUpdate_other (by decide : (1 : Nat) ≠ 0) d
+  · rw [h2]; exact xUpdate_self (xUpdate s.mem 0 d) 1 f
+  · rw [h2]
+    show xUpdate (xUpdate s.mem 0 d) 1 f 0 = d
+    rw [xUpdate_other (by decide : (0 : Nat) ≠ 1) f]
+    exact xUpdate_self s.mem 0 d
+
+/-- AArch64 preserved program order under the
+    `ldar`/`stlr` mapping: an edge into a release
+    store, out of an acquire load, a release
+    store before an acquire load (RCsc pairing),
+    same-location, or either side a fence. -/
+def rcArmPpo (G : RCExec) (a b : Nat) : Prop :=
+  G.po a b ∧
+  ((rcReleases (G.lab b) ∧ rcIsWrite (G.lab b)) ∨
+   (rcAcquires (G.lab a) ∧ rcIsRead (G.lab a)) ∨
+   (rcReleases (G.lab a) ∧ rcIsWrite (G.lab a) ∧
+     rcAcquires (G.lab b) ∧ rcIsRead (G.lab b)) ∨
+   (G.lab a).loc = (G.lab b).loc ∨
+   (G.lab a).kind = .fence ∨
+   (G.lab b).kind = .fence)
+
+def rcArmOrder (G : RCExec) : Nat → Nat → Prop :=
+  RCClos (fun a b => rcArmPpo G a b ∨ G.rf a b ∨
+    rcFr G a b ∨ G.mo a b)
+
+def rcArmConsistent (G : RCExec) : Prop :=
+  ∀ a, ¬ rcArmOrder G a a
+
+/-- Message passing stale is forbidden under the
+    `ldar`/`stlr` mapping: the data store is
+    preserved before the release flag store, the
+    acquire flag load before the data load, and
+    the stale read closes the cycle. -/
+theorem rcArmMp {G : RCExec}
+    (hA : rcArmConsistent G)
+    {dw fw fr dr init : Nat}
+    (hpo1 : G.po dw fw) (hpo2 : G.po fr dr)
+    (hrf : G.rf fw fr) (hstale : G.rf init dr)
+    (hmo : G.mo init dw)
+    (hrel : rcReleases (G.lab fw))
+    (hww : rcIsWrite (G.lab fw))
+    (hacq : rcAcquires (G.lab fr))
+    (hrd : rcIsRead (G.lab fr)) : False := by
+  have e1 : rcArmOrder G dw fw :=
+    .base (Or.inl ⟨hpo1, Or.inl ⟨hrel, hww⟩⟩)
+  have e2 : rcArmOrder G fw fr :=
+    .base (Or.inr (Or.inl hrf))
+  have e3 : rcArmOrder G fr dr :=
+    .base (Or.inl ⟨hpo2, Or.inr (Or.inl
+      ⟨hacq, hrd⟩)⟩)
+  have e4 : rcArmOrder G dr dw :=
+    .base (Or.inr (Or.inr (Or.inl
+      ⟨init, hstale, hmo⟩)))
+  exact hA dw (.trans (.trans e1 e2) (.trans e3 e4))
+
+/-- Store buffering with release stores and
+    acquire loads is forbidden on AArch64: the
+    RCsc `stlr`-before-`ldar` pairing preserves
+    exactly the store-to-load edges plain
+    accesses would lose. -/
+theorem rcArmSbRelAcq {G : RCExec}
+    (hA : rcArmConsistent G)
+    {wx rx wy ry ix iy : Nat}
+    (hpo1 : G.po wx rx) (hpo2 : G.po wy ry)
+    (hstale1 : G.rf iy rx) (hmo1 : G.mo iy wy)
+    (hstale2 : G.rf ix ry) (hmo2 : G.mo ix wx)
+    (hrelx : rcReleases (G.lab wx))
+    (hwwx : rcIsWrite (G.lab wx))
+    (hacqx : rcAcquires (G.lab rx))
+    (hrdx : rcIsRead (G.lab rx))
+    (hrely : rcReleases (G.lab wy))
+    (hwwy : rcIsWrite (G.lab wy))
+    (hacqy : rcAcquires (G.lab ry))
+    (hrdy : rcIsRead (G.lab ry)) : False := by
+  have ppo : ∀ {a b : Nat}, G.po a b →
+      rcReleases (G.lab a) → rcIsWrite (G.lab a) →
+      rcAcquires (G.lab b) → rcIsRead (G.lab b) →
+      rcArmOrder G a b :=
+    fun hpo hr hw ha hrd =>
+      .base (Or.inl ⟨hpo, Or.inr (Or.inr (Or.inl
+        ⟨hr, hw, ha, hrd⟩))⟩)
+  have e1 := ppo hpo1 hrelx hwwx hacqx hrdx
+  have e2 : rcArmOrder G rx wy :=
+    .base (Or.inr (Or.inr (Or.inl
+      ⟨iy, hstale1, hmo1⟩)))
+  have e3 := ppo hpo2 hrely hwwy hacqy hrdy
+  have e4 : rcArmOrder G ry wx :=
+    .base (Or.inr (Or.inr (Or.inl
+      ⟨ix, hstale2, hmo2⟩)))
+  exact hA wx (.trans (.trans e1 e2) (.trans e3 e4))
+
+/-- The plain store-to-load edge to another
+    location is not preserved on AArch64 — the
+    reordering that makes plain `ldr`/`str`
+    insufficient for the surface's flags. -/
+theorem rcArm_plain_store_load_dropped
+    {G : RCExec} {a b : Nat}
+    (_hpo : G.po a b)
+    (hrelb : ¬ (rcReleases (G.lab b) ∧
+      rcIsWrite (G.lab b)))
+    (hacqa : ¬ (rcAcquires (G.lab a) ∧
+      rcIsRead (G.lab a)))
+    (hpair : ¬ (rcReleases (G.lab a) ∧
+      rcIsWrite (G.lab a) ∧
+      rcAcquires (G.lab b) ∧ rcIsRead (G.lab b)))
+    (hloc : (G.lab a).loc ≠ (G.lab b).loc)
+    (hfa : (G.lab a).kind ≠ .fence)
+    (hfb : (G.lab b).kind ≠ .fence) :
+    ¬ rcArmPpo G a b := by
+  intro h
+  rcases h.2 with h | h | h | h | h | h
+  · exact hrelb h
+  · exact hacqa h
+  · exact hpair h
+  · exact hloc h
+  · exact hfa h
+  · exact hfb h
+
+
 end XPhageCore
