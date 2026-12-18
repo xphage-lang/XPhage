@@ -560,8 +560,10 @@ What this is not:
   `mov_imm64`/`load_slot`, `emit_arith`'s staging-slot
   general path and immediate path, `neg_r`, and
   `emit_compare`'s signed integer compare
-  (`cmp`/`setcc`/`movzx`, modelled fused with its
-  byte encoding), and signed div/mod selection
+  (`cmp`/`setcc`/`movzx`, signed and unsigned
+  condition codes, modelled fused with its
+  byte encoding), and signed/unsigned div/mod
+  selection
   (panic guards plus `cqo`/`idiv`, truncating
   semantics, preservation for the non-panicking
   inputs)) is modelled
@@ -575,7 +577,7 @@ What this is not:
   signed/unsigned) is modelled with range and
   boundary theorems. Register allocation, control
   flow, aggregates, calls, floats/SSE, unsigned
-  div/mod, the panic paths themselves, the
+  the panic paths themselves, the
   AArch64 emitter and the C++ emitter
   are outside it. The LLVM core mechanizes the
   corresponding IR-emission subset (`ConstantInt`,

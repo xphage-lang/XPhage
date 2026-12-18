@@ -26,6 +26,14 @@ of the release notes, not an afterthought.
 ### Added
 
 - Formal core: the Lysogen emitter subset now
+  covers the unsigned condition codes (`b`/`ae`/
+  `be`/`a`, comparing unsigned readings) and
+  unsigned div/mod selection (`xor edx, edx;
+  div rcx`, modelled fused), with the sign-boundary
+  behaviour machine-checked (`-1` above `1`
+  unsigned, below it signed) — with no `sorry`.
+
+- Formal core: the Lysogen emitter subset now
   includes sized extension (`extend_rax` for
   8/16/32-bit signed and unsigned): unsigned results
   land in `[0, 2^width)`, signed in

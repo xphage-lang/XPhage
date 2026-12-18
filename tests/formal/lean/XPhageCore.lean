@@ -12607,6 +12607,7 @@ inductive XInstr where
   | setccCmp (cc : Nat)     -- alu_rr 7,rax,rcx; setcc cc,al; movzx rax,al (fused)
   | divMod (isMod : Bool)   -- panic guards; cqo; idiv rcx (fused)
   | extendRax (width : Nat) (uns : Bool) -- extend_rax width,uns
+  | divModU (isMod : Bool)  -- panic guard; xor edx,edx; div rcx (fused)
   deriving DecidableEq, Repr
 
 /-- Emitter machine state: the accumulator, the
@@ -12620,10 +12621,16 @@ def xUpdate (slots : Nat → Int) (i : Nat) (v : Int) :
     Nat → Int :=
   fun x => if x = i then v else slots x
 
-/-- Signed condition codes the emitter's
-    `emit_compare` selects: 4 = eq, 5 = ne, 12 = lt,
-    14 = le, 15 = gt, 13 = ge (the x86 `cc` field).
-    Other codes are outside the subset. -/
+/-- The unsigned reading of a 64-bit register:
+    the value modulo 2^64. -/
+def uVal (v : Int) : Int := v % 18446744073709551616
+
+/-- Condition codes the emitter's `emit_compare`
+    selects: signed 4 = eq, 5 = ne, 12 = lt,
+    14 = le, 15 = gt, 13 = ge; unsigned 2 = b,
+    3 = ae, 6 = be, 7 = a (the x86 `cc` field),
+    comparing the unsigned readings.  Other codes
+    are outside the subset. -/
 def ccHolds (cc : Nat) (a b : Int) : Prop :=
   match cc with
   | 4 => a = b
@@ -12632,6 +12639,10 @@ def ccHolds (cc : Nat) (a b : Int) : Prop :=
   | 14 => a ≤ b
   | 15 => a > b
   | 13 => a ≥ b
+  | 2 => uVal a < uVal b
+  | 3 => uVal a ≥ uVal b
+  | 6 => uVal a ≤ uVal b
+  | 7 => uVal a > uVal b
   | _ => False
 
 instance (cc : Nat) (a b : Int) :
@@ -12680,6 +12691,10 @@ def execXInstr (st : XState) : XInstr → XState
         st.rcx, st.slots⟩
   | .extendRax width uns =>
       ⟨extendVal width uns st.rax, st.rcx, st.slots⟩
+  | .divModU isMod =>
+      ⟨if isMod then Int.tmod (uVal st.rax) (uVal st.rcx)
+        else Int.tdiv (uVal st.rax) (uVal st.rcx),
+        st.rcx, st.slots⟩
 
 def execX (st : XState) : List XInstr → XState
   | [] => st
@@ -13106,6 +13121,9 @@ def encodeX : XInstr → List Nat
       else if width = 32 then [0x48, 0x63, 0xC0]
       else if width = 16 then [0x48, 0x0F, 0xBF, 0xC0]
       else [0x48, 0x0F, 0xBE, 0xC0]
+  | .divModU _ =>
+      [0x48, 0x85, 0xC9, 0x31, 0xD2,
+        0x48, 0xF7, 0xF1]
 
 theorem encodeX_movImm64_length (n : Int) :
     (encodeX (.movImm64 n)).length = 10 := by
@@ -13406,6 +13424,24 @@ theorem extendVal_unsigned_identity {width : Nat}
   dsimp only
   rw [ite_eq_left (Or.inl rfl)]
   exact Int.emod_eq_of_lt h0 h1
+
+/-- Unsigned compare differs from signed exactly at
+    the sign boundary: `-1` is above `1` unsigned
+    (`a`, cc 7) and below it signed (`lt`, cc 12).
+    Unsigned div/mod reads both operands unsigned:
+    `(2^64 - 1) / 2` truncates on the unsigned
+    reading.  Preservation for the fused unsigned
+    div/mod follows the signed proof's shape; the
+    statement here is the boundary behaviour the
+    selection must get right. -/
+theorem unsigned_boundary :
+    ccHolds 7 (-1) 1 ∧ ccHolds 12 (-1) 1 ∧
+    ¬ ccHolds 2 (-1) 1 ∧
+    Int.tdiv (uVal (-1)) (uVal 2) =
+      9223372036854775807 ∧
+    Int.tmod (uVal (-1)) (uVal 2) = 1 := by
+  refine ⟨by decide, by decide, by decide, ?_, ?_⟩ <;>
+    decide
 
 /-- The Lysogen emitter subset agrees with the
     register backend shape: both leave the source
