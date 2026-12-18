@@ -1,0 +1,10 @@
+// Same package name, different version: two owners, so
+// version 2 may not implement version 1's nexus for
+// version 1's type (XP2023).
+impl Greeter for Widget {
+    greet() -> str { return "hi" }
+}
+pulse main() {
+    atom w = spawn Widget { n: 1 }
+    beam w.greet()
+}

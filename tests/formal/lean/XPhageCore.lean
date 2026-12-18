@@ -16587,4 +16587,1205 @@ theorem orphan_dependency_example :
   decide
 
 
+/- ── DRF-SC total-order construction ──
+   The candidate-order core proved race-free
+   comparability and visibility, and stated the
+   remaining step honestly: constructing the one
+   total order.  This core constructs it for a
+   finite event list.  The candidate relation is
+   happens-before plus extended coherence
+   (`hb ∪ eco`, eco carrying rf/mo/fr), closed.
+   An event's rank is its predecessor count in
+   that relation over the finite list; for a
+   duplicate-free list and an irreflexive
+   candidate relation, rank strictly increases
+   along every candidate edge (the predecessor
+   set grows by at least the source event
+   itself).  Ordering by `(rank, event id)` is
+   therefore a strict total order on the listed
+   events extending program order, hb, rf, mo
+   and fr.  The read clause follows: the rf
+   source precedes the read, and any other write
+   to the location that precedes the read is
+   modification-ordered before that source — if
+   it were mo-after, fr would order the read
+   before it, contradiction.  So the rf source
+   is the last preceding write, which is the SC
+   explanation Boehm & Adve (PLDI 2008) promise
+   race-free programs.  Stated boundary: the
+   candidate relation's irreflexivity is a
+   hypothesis here.  Coherence gives hb
+   irreflexivity, but deriving full candidate
+   acyclicity from the surface program semantics
+   (and translating surface executions into
+   graphs) is not claimed by this fragment. -/
+
+/-- The full candidate SC relation: hb plus eco. -/
+def rcScFullRel (G : RCExec) (a b : Nat) : Prop :=
+  rcHb G a b ∨ rcEco G a b
+
+/-- The candidate SC order, closed. -/
+def rcScFullOrder (G : RCExec) : Nat → Nat → Prop :=
+  RCClos (rcScFullRel G)
+
+theorem rcScFullOrder_trans {G : RCExec}
+    {a b c : Nat} (h1 : rcScFullOrder G a b)
+    (h2 : rcScFullOrder G b c) :
+    rcScFullOrder G a c :=
+  .trans h1 h2
+
+theorem rcScFullOrder_of_po {G : RCExec}
+    {a b : Nat} (h : G.po a b) :
+    rcScFullOrder G a b :=
+  .base (Or.inl (.base (Or.inl h)))
+
+theorem rcScFullOrder_of_rf {G : RCExec}
+    {a b : Nat} (h : G.rf a b) :
+    rcScFullOrder G a b :=
+  .base (Or.inr (.base (Or.inl h)))
+
+theorem rcScFullOrder_of_mo {G : RCExec}
+    {a b : Nat} (h : G.mo a b) :
+    rcScFullOrder G a b :=
+  .base (Or.inr (.base (Or.inr (Or.inl h))))
+
+theorem rcScFullOrder_of_fr {G : RCExec}
+    {a b : Nat} (h : rcFr G a b) :
+    rcScFullOrder G a b :=
+  .base (Or.inr (.base (Or.inr (Or.inr h))))
+
+/-- Count monotonicity for boolean predicates. -/
+theorem countP_mono {p q : Nat → Bool}
+    (h : ∀ x, p x = true → q x = true) :
+    ∀ l : List Nat, l.countP p ≤ l.countP q := by
+  intro l
+  induction l with
+  | nil => simp
+  | cons x xs ih =>
+      simp only [List.countP_cons]
+      by_cases hp : p x = true
+      · rw [if_pos hp, if_pos (h x hp)]; omega
+      · have hp' : p x = false := by
+          cases hpx : p x with
+          | false => rfl
+          | true => exact absurd hpx hp
+        rw [if_neg (by simp [hp'])]
+        by_cases hq : q x = true
+        · rw [if_pos hq]; omega
+        · have hq' : q x = false := by
+            cases hqx : q x with
+            | false => rfl
+            | true => exact absurd hqx hq
+          rw [if_neg (by simp [hq'])]; omega
+
+/-- Count strictness: a listed element counted by
+    `q` but not `p`, with `p` implying `q`
+    everywhere, makes the `q` count larger. -/
+theorem countP_strict {p q : Nat → Bool}
+    (h : ∀ x, p x = true → q x = true)
+    {a : Nat} (hpa : p a = false)
+    (hqa : q a = true) :
+    ∀ l : List Nat, l.Nodup → a ∈ l →
+      l.countP p < l.countP q := by
+  intro l
+  induction l with
+  | nil => intro _ hmem; cases hmem
+  | cons x xs ih =>
+      intro hnd hmem
+      have hnd' : xs.Nodup := by
+        cases hnd with
+        | cons _ h => exact h
+      simp only [List.countP_cons]
+      by_cases hxa : x = a
+      · subst hxa
+        rw [if_neg (by simp [hpa]), if_pos hqa]
+        have hmono := countP_mono h xs
+        omega
+      · have hmem' : a ∈ xs := by
+          cases hmem with
+          | head => exact absurd rfl hxa
+          | tail _ h => exact h
+        have ih' := ih hnd' hmem'
+        by_cases hp : p x = true
+        · rw [if_pos hp, if_pos (h x hp)]; omega
+        · have hp' : p x = false := by
+            cases hpx : p x with
+            | false => rfl
+            | true => exact absurd hpx hp
+          rw [if_neg (by simp [hp'])]
+          by_cases hq : q x = true
+          · rw [if_pos hq]; omega
+          · have hq' : q x = false := by
+              cases hqx : q x with
+              | false => rfl
+              | true => exact absurd hqx hq
+            rw [if_neg (by simp [hq'])]; omega
+
+attribute [local instance] Classical.propDecidable
+
+/-- An event's SC rank: how many listed events
+    the candidate order puts before it. -/
+noncomputable def rcScRank (G : RCExec)
+    (evs : List Nat) (a : Nat) : Nat :=
+  evs.countP (fun b => decide (rcScFullOrder G b a))
+
+/-- Rank strictly increases along every candidate
+    edge between listed events, provided the
+    candidate order is irreflexive.  This is the
+    linear-extension step: the predecessor set of
+    the target contains the source's predecessor
+    set plus the source itself. -/
+theorem rcScRank_strict {G : RCExec}
+    {evs : List Nat} (hnd : evs.Nodup)
+    (hirr : ∀ a, ¬ rcScFullOrder G a a)
+    {a b : Nat} (ha : a ∈ evs) (_hb : b ∈ evs)
+    (hab : rcScFullOrder G a b) :
+    rcScRank G evs a < rcScRank G evs b := by
+  unfold rcScRank
+  apply countP_strict _ _ _ evs hnd ha
+  · intro x hx
+    rw [decide_eq_true_eq] at hx ⊢
+    exact rcScFullOrder_trans hx hab
+  · rw [decide_eq_false_iff_not]
+    exact hirr a
+  · rw [decide_eq_true_eq]
+    exact hab
+
+/-- The constructed total order on listed events:
+    rank first, event id as the tie-break. -/
+noncomputable def rcScTotal (G : RCExec)
+    (evs : List Nat) (a b : Nat) : Prop :=
+  rcScRank G evs a < rcScRank G evs b ∨
+  (rcScRank G evs a = rcScRank G evs b ∧ a < b)
+
+/-- The constructed order is total on distinct
+    listed events: one direction always holds. -/
+theorem rcScTotal_total (G : RCExec)
+    (evs : List Nat) {a b : Nat} (hne : a ≠ b) :
+    rcScTotal G evs a b ∨ rcScTotal G evs b a := by
+  unfold rcScTotal
+  rcases Nat.lt_trichotomy (rcScRank G evs a)
+      (rcScRank G evs b) with h | h | h
+  · exact Or.inl (Or.inl h)
+  · rcases Nat.lt_trichotomy a b with hlt | heq | hgt
+    · exact Or.inl (Or.inr ⟨h, hlt⟩)
+    · exact absurd heq hne
+    · exact Or.inr (Or.inr ⟨h.symm, hgt⟩)
+  · exact Or.inr (Or.inl h)
+
+/-- The constructed order is irreflexive and
+    transitive — a strict total order on the
+    listed events once totality above is added. -/
+theorem rcScTotal_irrefl (G : RCExec)
+    (evs : List Nat) (a : Nat) :
+    ¬ rcScTotal G evs a a := by
+  intro h
+  rcases h with h | ⟨_, h⟩ <;> omega
+
+theorem rcScTotal_trans {G : RCExec}
+    {evs : List Nat} {a b c : Nat}
+    (h1 : rcScTotal G evs a b)
+    (h2 : rcScTotal G evs b c) :
+    rcScTotal G evs a c := by
+  rcases h1 with h1 | ⟨h1, h1'⟩ <;>
+    rcases h2 with h2 | ⟨h2, h2'⟩
+  · exact Or.inl (Nat.lt_trans h1 h2)
+  · exact Or.inl (by omega)
+  · exact Or.inl (by omega)
+  · exact Or.inr ⟨by omega, Nat.lt_trans h1' h2'⟩
+
+/-- The constructed order extends program order:
+    the interleaving respects every thread. -/
+theorem rcScTotal_of_po {G : RCExec}
+    {evs : List Nat} (hnd : evs.Nodup)
+    (hirr : ∀ a, ¬ rcScFullOrder G a a)
+    {a b : Nat} (ha : a ∈ evs) (hb : b ∈ evs)
+    (hpo : G.po a b) : rcScTotal G evs a b :=
+  Or.inl (rcScRank_strict hnd hirr ha hb
+    (rcScFullOrder_of_po hpo))
+
+/-- The DRF-SC read clause in the constructed
+    order: the rf source precedes the read, and
+    every other write to the location preceding
+    the read is modification-ordered before that
+    source.  The source is the last preceding
+    write — the SC explanation of the read. -/
+theorem rcDrfSc_total_read_last {G : RCExec}
+    (hG : RCConsistent G)
+    {evs : List Nat} (hnd : evs.Nodup)
+    (hirr : ∀ a, ¬ rcScFullOrder G a a)
+    {w0 r : Nat} (hw0 : w0 ∈ evs) (hr : r ∈ evs)
+    (hrf : G.rf w0 r) :
+    rcScTotal G evs w0 r ∧
+    ∀ w, w ∈ evs → rcIsWrite (G.lab w) →
+      (G.lab w).loc = (G.lab r).loc → w ≠ w0 →
+      rcScTotal G evs w r → G.mo w w0 := by
+  refine ⟨Or.inl (rcScRank_strict hnd hirr hw0 hr
+    (rcScFullOrder_of_rf hrf)), ?_⟩
+  intro w hw hww hloc hne hbefore
+  have hw0w : rcIsWrite (G.lab w0) :=
+    (hG.rf_shape hrf).1
+  have hloc0 : (G.lab w).loc = (G.lab w0).loc := by
+    rw [hloc, (hG.rf_shape hrf).2.2.1]
+  rcases hG.mo_total hww hw0w hloc0 hne with h | h
+  · exact h
+  · -- mo w0 w gives fr r w, so rank r < rank w,
+    -- contradicting w before r in the total order.
+    have hfr : rcScFullOrder G r w :=
+      rcScFullOrder_of_fr ⟨w0, hrf, h⟩
+    have hrank : rcScRank G evs r <
+        rcScRank G evs w :=
+      rcScRank_strict hnd hirr hr hw hfr
+    rcases hbefore with hlt | ⟨heq, _⟩ <;> omega
+
+/-- The DRF-SC package with the constructed order:
+    race-free conflicting plain accesses are
+    comparable in the total order (totality), the
+    order extends program order, and reads see
+    their last preceding write.  Candidate
+    irreflexivity remains the stated hypothesis. -/
+theorem rcDrfSc_total_package {G : RCExec}
+    (hG : RCConsistent G) (hdrf : rcRaceFree G)
+    {evs : List Nat} (hnd : evs.Nodup)
+    (hirr : ∀ a, ¬ rcScFullOrder G a a)
+    {a b : Nat} (ha : a ∈ evs) (hb : b ∈ evs)
+    (hconf : rcConflict G a b)
+    (htid : (G.lab a).tid ≠ (G.lab b).tid)
+    (ha' : (G.lab a).mode = .plain)
+    (hb' : (G.lab b).mode = .plain) :
+    ¬ rcRace G a b ∧
+    (rcScTotal G evs a b ∨ rcScTotal G evs b a) ∧
+    (rcHb G a b ∨ rcHb G b a) :=
+  ⟨hdrf a b,
+   rcScTotal_total G evs hconf.2.1,
+   rcRaceFree_comparable hdrf hconf htid ha' hb'⟩
+
+/- ── IEEE 754 binary64 exponent/subnormal core ──
+   The specials core modelled exact rationals plus
+   NaN/infinities and stated the exponent range and
+   subnormals out.  This core models the binary64
+   encoding itself (IEEE 754-2019): one sign bit,
+   eleven exponent bits, fifty-two trailing
+   significand bits.  Exponent field zero is zero
+   or subnormal (implicit leading zero, fixed
+   exponent emin = −1022); fields 1..2046 are
+   normal (implicit leading one, unbiased
+   exponent field − 1023, so −1022..1023); field
+   2047 is infinity or NaN.  Decoding to a scaled
+   significand/exponent pair makes gradual
+   underflow exact: the largest subnormal and the
+   smallest normal are adjacent scaled integers
+   at exponent −1074, and the smallest positive
+   subnormal is one scaled unit there (2^-1074).
+   Underflow rounding on that grid reuses the
+   ties-to-even core: below half a subnormal ulp
+   rounds to zero, the exact half ties to even
+   zero, three halves round to two ulps.  Not
+   modelled: correctly rounded arithmetic for
+   every operation, NaN payloads/signalling,
+   signed-zero arithmetic, and binary32. -/
+
+/-- A binary64 encoding's fields. -/
+structure F64Bits where
+  sign : Bool
+  exp : Nat
+  frac : Nat
+  deriving DecidableEq, Repr
+
+/-- Field validity: 11 exponent bits, 52
+    trailing significand bits. -/
+def f64Valid (b : F64Bits) : Prop :=
+  b.exp < 2048 ∧ b.frac < 2 ^ 52
+
+inductive F64Class where
+  | zero | subnormal | normal | infinite | nan
+  deriving DecidableEq, Repr
+
+/-- Classification by exponent field, then
+    fraction — the IEEE reserved-field rule. -/
+def f64Class (b : F64Bits) : F64Class :=
+  if b.exp = 0 then
+    if b.frac = 0 then .zero else .subnormal
+  else if b.exp = 2047 then
+    if b.frac = 0 then .infinite else .nan
+  else .normal
+
+theorem f64Class_zero_iff {b : F64Bits} :
+    f64Class b = .zero ↔ b.exp = 0 ∧ b.frac = 0 := by
+  unfold f64Class
+  by_cases he : b.exp = 0
+  · rw [if_pos he]
+    by_cases hf : b.frac = 0
+    · rw [if_pos hf]; simp [he, hf]
+    · rw [if_neg hf]; simp [he, hf]
+  · rw [if_neg he]
+    by_cases he2 : b.exp = 2047
+    · rw [if_pos he2]
+      by_cases hf : b.frac = 0 <;> simp [he, hf]
+    · rw [if_neg he2]; simp [he]
+
+theorem f64Class_subnormal_iff {b : F64Bits} :
+    f64Class b = .subnormal ↔
+      b.exp = 0 ∧ b.frac ≠ 0 := by
+  unfold f64Class
+  by_cases he : b.exp = 0
+  · rw [if_pos he]
+    by_cases hf : b.frac = 0
+    · rw [if_pos hf]; simp [he, hf]
+    · rw [if_neg hf]; simp [he, hf]
+  · rw [if_neg he]
+    by_cases he2 : b.exp = 2047
+    · rw [if_pos he2]
+      by_cases hf : b.frac = 0 <;> simp [he, hf]
+    · rw [if_neg he2]; simp [he]
+
+theorem f64Class_normal_iff {b : F64Bits} :
+    f64Class b = .normal ↔
+      b.exp ≠ 0 ∧ b.exp ≠ 2047 := by
+  unfold f64Class
+  by_cases he : b.exp = 0
+  · rw [if_pos he]
+    by_cases hf : b.frac = 0 <;> simp [he, hf]
+  · rw [if_neg he]
+    by_cases he2 : b.exp = 2047
+    · rw [if_pos he2]
+      by_cases hf : b.frac = 0 <;> simp [he, he2, hf]
+    · rw [if_neg he2]; simp [he, he2]
+
+theorem f64Class_special_iff {b : F64Bits} :
+    (f64Class b = .infinite ∨ f64Class b = .nan) ↔
+      b.exp = 2047 := by
+  unfold f64Class
+  by_cases he : b.exp = 0
+  · rw [if_pos he]
+    by_cases hf : b.frac = 0 <;> simp [he, hf]
+  · rw [if_neg he]
+    by_cases he2 : b.exp = 2047
+    · rw [if_pos he2]
+      by_cases hf : b.frac = 0 <;> simp [he, he2, hf]
+    · rw [if_neg he2]; simp [he, he2]
+
+/-- The unbiased exponent of a normal encoding:
+    field − 1023, ranging over −1022..1023. -/
+def f64Unbiased (b : F64Bits) : Int :=
+  (b.exp : Int) - 1023
+
+theorem f64Unbiased_range {b : F64Bits}
+    (hv : f64Valid b) (hn : f64Class b = .normal) :
+    -1022 ≤ f64Unbiased b ∧ f64Unbiased b ≤ 1023 := by
+  rw [f64Class_normal_iff] at hn
+  unfold f64Unbiased
+  have h1 : 1 ≤ b.exp := Nat.pos_of_ne_zero hn.1
+  have h2 : b.exp ≤ 2046 := by
+    have := hv.1
+    omega
+  constructor <;> omega
+
+/-- Scaled significand: subnormals and zero have
+    no implicit leading one; normals do. -/
+def f64Significand (b : F64Bits) : Nat :=
+  if b.exp = 0 then b.frac else 2 ^ 52 + b.frac
+
+/-- Scaled exponent: value magnitude is
+    significand × 2^exponent for finite encodings.
+    Subnormal/zero fix it at −1074; a normal field
+    `e` gives `e − 1075` (the −1023 bias and the
+    52-bit significand scaling together). -/
+def f64ScaledExp (b : F64Bits) : Int :=
+  if b.exp = 0 then -1074 else (b.exp : Int) - 1075
+
+theorem f64Significand_subnormal {b : F64Bits}
+    (hv : f64Valid b)
+    (hs : f64Class b = .subnormal) :
+    1 ≤ f64Significand b ∧
+    f64Significand b < 2 ^ 52 ∧
+    f64ScaledExp b = -1074 := by
+  rw [f64Class_subnormal_iff] at hs
+  unfold f64Significand f64ScaledExp
+  rw [if_pos hs.1, if_pos hs.1]
+  exact ⟨Nat.pos_of_ne_zero hs.2, hv.2, rfl⟩
+
+theorem f64Significand_normal {b : F64Bits}
+    (hv : f64Valid b) (hn : f64Class b = .normal) :
+    2 ^ 52 ≤ f64Significand b ∧
+    f64Significand b < 2 ^ 53 := by
+  rw [f64Class_normal_iff] at hn
+  unfold f64Significand
+  rw [if_neg hn.1]
+  have hf : b.frac < 2 ^ 52 := hv.2
+  constructor <;> omega
+
+/-- Gradual underflow adjacency: the largest
+    subnormal (field 0, fraction all ones) and
+    the smallest normal (field 1, fraction zero)
+    are consecutive scaled integers at the same
+    scaled exponent — no gap, no overlap. -/
+theorem f64_subnormal_normal_adjacent :
+    f64Class ⟨false, 0, 2 ^ 52 - 1⟩ = .subnormal ∧
+    f64Class ⟨false, 1, 0⟩ = .normal ∧
+    f64Significand ⟨false, 0, 2 ^ 52 - 1⟩ + 1 =
+      f64Significand ⟨false, 1, 0⟩ ∧
+    f64ScaledExp ⟨false, 0, 2 ^ 52 - 1⟩ =
+      f64ScaledExp ⟨false, 1, 0⟩ := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> decide
+
+/-- The smallest positive subnormal is one scaled
+    unit at exponent −1074: 2^-1074, the bottom
+    of the binary64 range. -/
+theorem f64_smallest_subnormal :
+    f64Class ⟨false, 0, 1⟩ = .subnormal ∧
+    f64Significand ⟨false, 0, 1⟩ = 1 ∧
+    f64ScaledExp ⟨false, 0, 1⟩ = -1074 := by
+  refine ⟨?_, ?_, ?_⟩ <;> decide
+
+/-- The largest finite encoding: field 2046,
+    fraction all ones — normal, unbiased exponent
+    1023, significand just below 2^53.  Field
+    2047 is never finite. -/
+theorem f64_largest_finite :
+    f64Class ⟨false, 2046, 2 ^ 52 - 1⟩ = .normal ∧
+    f64Unbiased ⟨false, 2046, 2 ^ 52 - 1⟩ = 1023 ∧
+    f64Class ⟨false, 2047, 0⟩ = .infinite ∧
+    f64Class ⟨false, 2047, 1⟩ = .nan := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> decide
+
+/-- Finite ordering key for non-negative
+    encodings: exponent field major, fraction
+    minor.  It steps by one across the
+    subnormal/normal boundary, matching the
+    scaled-significand adjacency above. -/
+def f64OrderKey (b : F64Bits) : Nat :=
+  b.exp * 2 ^ 52 + b.frac
+
+theorem f64OrderKey_boundary :
+    f64OrderKey ⟨false, 0, 2 ^ 52 - 1⟩ + 1 =
+      f64OrderKey ⟨false, 1, 0⟩ := by
+  decide
+
+theorem f64OrderKey_frac_mono {e f g : Nat}
+    (h : f < g) :
+    f64OrderKey ⟨false, e, f⟩ <
+      f64OrderKey ⟨false, e, g⟩ := by
+  show e * 2 ^ 52 + f < e * 2 ^ 52 + g
+  omega
+
+theorem f64OrderKey_exp_mono {e f g : Nat}
+    (hv : g < 2 ^ 52) (h : e < f) :
+    f64OrderKey ⟨false, e, g⟩ <
+      f64OrderKey ⟨false, f, 0⟩ := by
+  show e * 2 ^ 52 + g < f * 2 ^ 52 + 0
+  have hmul : e * 2 ^ 52 + 2 ^ 52 ≤ f * 2 ^ 52 := by
+    have hle : (e + 1) * 2 ^ 52 ≤ f * 2 ^ 52 :=
+      Nat.mul_le_mul_right _ h
+    omega
+  omega
+
+/-- Underflow rounding on the subnormal grid, in
+    scaled units where the grid spacing is 2:
+    below half an ulp rounds to zero, exactly
+    half ties to even zero, three halves round
+    to two ulps — gradual underflow loses
+    precision, it does not flush early. -/
+theorem f64_underflow_rounding :
+    roundHalfEven 1 4 = 0 ∧
+    roundHalfEven 1 2 = 0 ∧
+    roundHalfEven 3 2 = 2 ∧
+    roundHalfEven 5 2 = 2 ∧
+    roundHalfEven 7 2 = 4 := by
+  decide
+
+/-- A subnormal result is exact on its grid:
+    rounding a scaled subnormal significand at
+    grid spacing one changes nothing. -/
+theorem f64_subnormal_exact {b : F64Bits}
+    (_hs : f64Class b = .subnormal) :
+    roundHalfEven (f64Significand b : Int) 1 =
+      (f64Significand b : Int) := by
+  have h := roundHalfEven_exact
+    (f64Significand b : Int) 1 (by decide)
+  simpa using h
+
+/- ── Liveness control-flow fixpoint core ──
+   The liveness core mechanized the backward
+   equation on a linearised stream and stated
+   control-flow joins and loop fixpoints out.
+   This core brings the CFG form in (Kildall,
+   POPL 1973; Kam & Ullman, Acta Informatica
+   1977): for each node, `in = use ∪ (out − def)`
+   and `out = ⋃ in[succ]`, combined into one
+   monotone operator on live-in sets.  Its least
+   fixpoint is constructed as the intersection of
+   all pre-fixpoints (the Knaster–Tarski shape)
+   and proved to be a fixpoint.  The path
+   characterisation is proved both ways: a
+   variable is live at a node exactly when a CFG
+   path from there reaches a use without an
+   intervening definition — including around a
+   loop back edge, which is where the linear
+   equation alone was insufficient.  Finite
+   iteration from the empty set is sound against
+   the least fixpoint and reaches every path
+   witness within the path's length, so the
+   worklist algorithm the emitter would run
+   computes this fixpoint on a finite CFG.
+   Not modelled: the emitter's exact interval
+   construction, candidate exclusions, and
+   SSA-form liveness. -/
+
+/-- A control-flow graph for liveness: successors,
+    definitions and uses per node. -/
+structure CFG where
+  succ : Nat → List Nat
+  defs : Nat → List Nat
+  uses : Nat → List Nat
+
+/-- Live-in sets as a predicate: node, variable. -/
+abbrev LiveSet := Nat → Nat → Prop
+
+/-- The backward liveness operator:
+    `in[n] = use[n] ∪ (⋃ in[succ] − def[n])`. -/
+def liveOp (cfg : CFG) (X : LiveSet) : LiveSet :=
+  fun n v => v ∈ cfg.uses n ∨
+    (v ∉ cfg.defs n ∧
+      ∃ s, s ∈ cfg.succ n ∧ X s v)
+
+/-- The operator is monotone: larger successor
+    sets give larger live-in sets. -/
+theorem liveOp_mono {cfg : CFG} {X Y : LiveSet}
+    (h : ∀ n v, X n v → Y n v) :
+    ∀ n v, liveOp cfg X n v → liveOp cfg Y n v := by
+  intro n v hv
+  rcases hv with hv | ⟨hdef, s, hs, hX⟩
+  · exact Or.inl hv
+  · exact Or.inr ⟨hdef, s, hs, h s v hX⟩
+
+/-- The least fixpoint, as the intersection of
+    all pre-fixpoints. -/
+def liveFix (cfg : CFG) : LiveSet :=
+  fun n v => ∀ X : LiveSet,
+    (∀ m w, liveOp cfg X m w → X m w) → X n v
+
+/-- The least fixpoint is below every
+    pre-fixpoint, by construction. -/
+theorem liveFix_le {cfg : CFG} {X : LiveSet}
+    (hX : ∀ m w, liveOp cfg X m w → X m w) :
+    ∀ n v, liveFix cfg n v → X n v :=
+  fun n v h => h X hX
+
+/-- The least fixpoint is a pre-fixpoint:
+    one operator step stays inside it. -/
+theorem liveOp_liveFix_le (cfg : CFG) :
+    ∀ n v, liveOp cfg (liveFix cfg) n v →
+      liveFix cfg n v := by
+  intro n v hv X hX
+  apply hX
+  exact liveOp_mono (liveFix_le hX) n v hv
+
+/-- And it is a post-fixpoint: it is below its
+    own operator image, because that image is
+    itself a pre-fixpoint by monotonicity. -/
+theorem liveFix_le_liveOp (cfg : CFG) :
+    ∀ n v, liveFix cfg n v →
+      liveOp cfg (liveFix cfg) n v := by
+  apply liveFix_le
+  intro m w hw
+  exact liveOp_mono (liveOp_liveFix_le cfg) m w hw
+
+/-- So the least fixpoint satisfies the liveness
+    equations exactly, joins and loops included. -/
+theorem liveFix_equation (cfg : CFG) (n v : Nat) :
+    liveFix cfg n v ↔
+      v ∈ cfg.uses n ∨
+      (v ∉ cfg.defs n ∧
+        ∃ s, s ∈ cfg.succ n ∧ liveFix cfg s v) :=
+  ⟨liveFix_le_liveOp cfg n v,
+   liveOp_liveFix_le cfg n v⟩
+
+/-- A use is live at its node. -/
+theorem liveFix_of_use {cfg : CFG} {n v : Nat}
+    (h : v ∈ cfg.uses n) : liveFix cfg n v :=
+  (liveFix_equation cfg n v).mpr (Or.inl h)
+
+/-- Liveness flows backward across a
+    non-defining node from any successor — the
+    join/back-edge step. -/
+theorem liveFix_of_succ {cfg : CFG} {n s v : Nat}
+    (hs : s ∈ cfg.succ n) (hdef : v ∉ cfg.defs n)
+    (hlive : liveFix cfg s v) : liveFix cfg n v :=
+  (liveFix_equation cfg n v).mpr
+    (Or.inr ⟨hdef, s, hs, hlive⟩)
+
+/-- A definition kills liveness unless the node
+    also uses the variable. -/
+theorem liveFix_killed {cfg : CFG} {n v : Nat}
+    (hdef : v ∈ cfg.defs n)
+    (huse : v ∉ cfg.uses n) :
+    ¬ liveFix cfg n v := by
+  intro h
+  rcases (liveFix_equation cfg n v).mp h with
+    h | ⟨hnot, _⟩
+  · exact huse h
+  · exact hnot hdef
+
+/-- The path witness: a CFG path from `n` to a
+    use of `v` with no intervening definition. -/
+inductive LivePath (cfg : CFG) : Nat → Nat → Prop where
+  | here {n v : Nat} : v ∈ cfg.uses n →
+      LivePath cfg n v
+  | step {n s v : Nat} : s ∈ cfg.succ n →
+      v ∉ cfg.defs n → LivePath cfg s v →
+      LivePath cfg n v
+
+/-- Soundness: every path witness is live in the
+    least fixpoint. -/
+theorem liveFix_of_path {cfg : CFG} {n v : Nat}
+    (h : LivePath cfg n v) : liveFix cfg n v := by
+  induction h with
+  | here huse => exact liveFix_of_use huse
+  | step hs hdef _ ih =>
+      exact liveFix_of_succ hs hdef ih
+
+/-- Completeness: the path predicate is itself a
+    pre-fixpoint, so the least fixpoint is below
+    it — liveness always has a path witness. -/
+theorem path_of_liveFix {cfg : CFG} {n v : Nat}
+    (h : liveFix cfg n v) : LivePath cfg n v := by
+  apply liveFix_le _ n v h
+  intro m w hw
+  rcases hw with hw | ⟨hdef, s, hs, hpath⟩
+  · exact .here hw
+  · exact .step hs hdef hpath
+
+/-- The characterisation, packaged. -/
+theorem liveFix_iff_path {cfg : CFG} {n v : Nat} :
+    liveFix cfg n v ↔ LivePath cfg n v :=
+  ⟨path_of_liveFix, liveFix_of_path⟩
+
+/-- Finite iteration from empty: the worklist
+    algorithm's rounds. -/
+def liveIter (cfg : CFG) : Nat → LiveSet
+  | 0 => fun _ _ => False
+  | k + 1 => liveOp cfg (liveIter cfg k)
+
+/-- Every iterate is sound: below the least
+    fixpoint. -/
+theorem liveIter_le_fix (cfg : CFG) :
+    ∀ k n v, liveIter cfg k n v → liveFix cfg n v := by
+  intro k
+  induction k with
+  | zero => intro n v h; cases h
+  | succ k ih =>
+      intro n v h
+      exact liveOp_liveFix_le cfg n v
+        (liveOp_mono ih n v h)
+
+/-- Iteration is monotone in the round count. -/
+theorem liveIter_mono_succ (cfg : CFG) :
+    ∀ k n v, liveIter cfg k n v →
+      liveIter cfg (k + 1) n v := by
+  intro k
+  induction k with
+  | zero => intro n v h; cases h
+  | succ k ih =>
+      intro n v h
+      exact liveOp_mono ih n v h
+
+/-- Every path witness appears within its length
+    in rounds: iteration reaches the fixpoint's
+    content on a finite CFG, one edge per round. -/
+theorem liveIter_of_path {cfg : CFG} :
+    ∀ {n v : Nat}, LivePath cfg n v →
+      ∃ k, liveIter cfg k n v := by
+  intro n v h
+  induction h with
+  | here huse => exact ⟨1, Or.inl huse⟩
+  | step hs hdef _ ih =>
+      obtain ⟨k, hk⟩ := ih
+      exact ⟨k + 1, Or.inr ⟨hdef, _, hs, hk⟩⟩
+
+/-- The loop shape the linear equation could not
+    express: node 1 loops to itself and exits to
+    node 2, which uses `v`; node 1 does not define
+    `v`, so `v` is live at the loop head through
+    the back edge and the exit edge alike. -/
+theorem liveFix_loop_example :
+    let cfg : CFG :=
+      { succ := fun n => if n = 1 then [1, 2] else []
+        defs := fun _ => []
+        uses := fun n => if n = 2 then [7] else [] }
+    liveFix cfg 1 7 ∧ liveFix cfg 2 7 := by
+  constructor
+  · apply liveFix_of_succ (s := 2)
+    · decide
+    · simp
+    · apply liveFix_of_use
+      decide
+  · apply liveFix_of_use
+    decide
+
+/-- And a definition inside the loop kills it:
+    same shape, but node 1 defines `v` and does
+    not use it, so the loop head is not live even
+    though the exit uses `v` — the definition
+    reaches the exit first. -/
+theorem liveFix_loop_killed_example :
+    let cfg : CFG :=
+      { succ := fun n => if n = 1 then [1, 2] else []
+        defs := fun n => if n = 1 then [7] else []
+        uses := fun n => if n = 2 then [7] else [] }
+    ¬ liveFix cfg 1 7 := by
+  apply liveFix_killed <;> decide
+
+/- ── SysV MEMORY-class ABI core ──
+   The call ABI core mechanized scalar argument
+   placement and descriptor layout, and stated
+   MEMORY-class struct eightbytes out.  This core
+   mechanizes the classification itself (System V
+   AMD64 psABI §3.2.3): each eightbyte of an
+   aggregate merges its fields' classes — equal
+   classes stay, NO_CLASS yields, MEMORY absorbs,
+   INTEGER dominates, x87 classes force MEMORY,
+   otherwise SSE — then post-merger cleanup sends
+   the whole argument to memory if any eightbyte
+   is MEMORY, if X87UP is not preceded by X87, if
+   the aggregate exceeds two eightbytes without
+   the vector SSE/SSEUP shape, or if it contains
+   unaligned fields or exceeds eight eightbytes;
+   a stray SSEUP converts to SSE.  Placement:
+   a MEMORY argument goes wholly on the stack in
+   eightbyte-rounded slots, an aggregate that
+   does not fit the remaining registers goes
+   wholly on the stack too (never split), and a
+   MEMORY return uses the hidden sret pointer in
+   the first integer register, returned in rax.
+   Mixed eightbytes are not MEMORY by themselves:
+   `{double, long}` is SSE+INTEGER and rides one
+   register of each bank — the rule naive
+   classifiers get wrong.  Not modelled:
+   variadic `al`, Windows x64 / AAPCS64, C++
+   non-trivial-for-calls invisible references,
+   and the emitter's actual stack emission. -/
+
+/-- The psABI eightbyte classes. -/
+inductive AbiClass where
+  | noClass | integer | sse | sseUp
+  | x87 | x87Up | complexX87 | memory
+  deriving DecidableEq, Repr
+
+/-- The psABI merge of two field classes inside
+    one eightbyte, in rule order. -/
+def abiMerge : AbiClass → AbiClass → AbiClass
+  | .noClass, b => b
+  | a, .noClass => a
+  | .memory, _ => .memory
+  | _, .memory => .memory
+  | .integer, _ => .integer
+  | _, .integer => .integer
+  | .x87, _ => .memory
+  | _, .x87 => .memory
+  | .x87Up, _ => .memory
+  | _, .x87Up => .memory
+  | .complexX87, _ => .memory
+  | _, .complexX87 => .memory
+  | a, _ => a
+
+theorem abiMerge_memory_left (b : AbiClass) :
+    abiMerge .memory b = .memory := by
+  cases b <;> rfl
+
+theorem abiMerge_memory_right (a : AbiClass) :
+    abiMerge a .memory = .memory := by
+  cases a <;> rfl
+
+theorem abiMerge_integer_dominates (b : AbiClass)
+    (hb : b ≠ .memory) :
+    abiMerge .integer b = .integer := by
+  cases b <;> simp_all [abiMerge]
+
+/-- Mixed integer/float fields inside one
+    eightbyte merge to INTEGER, not MEMORY. -/
+theorem abiMerge_int_float :
+    abiMerge .integer .sse = .integer ∧
+    abiMerge .sse .integer = .integer := by
+  decide
+
+/-- The vector shape that may exceed two
+    eightbytes in registers: SSE then SSEUPs. -/
+def abiVectorShape : List AbiClass → Bool
+  | .sse :: rest => rest.all (fun c => c == .sseUp)
+  | _ => false
+
+/-- Post-merger cleanup over the eightbyte class
+    list: does the whole argument go to memory?
+    `size` is bytes, `unaligned` marks unaligned
+    fields. -/
+def abiIsMemory (size : Nat) (unaligned : Bool)
+    (classes : List AbiClass) : Bool :=
+  unaligned ||
+  decide (64 < size) ||
+  classes.any (fun c => c == .memory) ||
+  (match classes with
+   | _ :: .x87Up :: _ =>
+       !(classes.head?.getD .noClass == .x87)
+   | _ => false) ||
+  (decide (16 < size) && !abiVectorShape classes)
+
+/-- Cleanup of a register-bound class list: a
+    stray SSEUP not preceded by SSE/SSEUP becomes
+    SSE (the second eightbyte of `{long, double}`
+    style shapes after merging). -/
+def abiCleanupFrom (prev : Option AbiClass) :
+    List AbiClass → List AbiClass
+  | [] => []
+  | c :: rest =>
+      let c' := if c == .sseUp &&
+          !(prev == some .sse || prev == some .sseUp)
+        then .sse else c
+      c' :: abiCleanupFrom (some c') rest
+
+def abiCleanup (classes : List AbiClass) :
+    List AbiClass :=
+  abiCleanupFrom none classes
+
+/-- Classification result: register eightbytes,
+    or the whole argument in memory. -/
+inductive AbiPlace where
+  | registers (classes : List AbiClass)
+  | memory
+  deriving DecidableEq, Repr
+
+def abiClassify (size : Nat) (unaligned : Bool)
+    (classes : List AbiClass) : AbiPlace :=
+  if abiIsMemory size unaligned classes then
+    .memory
+  else
+    .registers (abiCleanup classes)
+
+/-- Any MEMORY eightbyte sends the whole argument
+    to memory, however small. -/
+theorem abiClassify_memory_eightbyte
+    {size : Nat} {unaligned : Bool}
+    {classes : List AbiClass}
+    (h : .memory ∈ classes) :
+    abiClassify size unaligned classes = .memory := by
+  unfold abiClassify abiIsMemory
+  have hany : classes.any (fun c => c == .memory) =
+      true := by
+    rw [List.any_eq_true]
+    exact ⟨.memory, h, rfl⟩
+  simp [hany]
+
+/-- Unaligned fields force MEMORY. -/
+theorem abiClassify_unaligned
+    {size : Nat} {classes : List AbiClass} :
+    abiClassify size true classes = .memory := by
+  simp [abiClassify, abiIsMemory]
+
+/-- An ordinary aggregate over two eightbytes is
+    MEMORY: `{long, long, long}` goes on the
+    stack even though every eightbyte is INTEGER. -/
+theorem abiClassify_three_longs :
+    abiClassify 24 false
+      [.integer, .integer, .integer] = .memory := by
+  decide
+
+/-- But mixed eightbytes within two are register
+    class: `{double, long}` is SSE+INTEGER. -/
+theorem abiClassify_double_long :
+    abiClassify 16 false [.sse, .integer] =
+      .registers [.sse, .integer] := by
+  decide
+
+/-- The `__m256` vector shape stays in registers
+    at four eightbytes; the same size with an
+    INTEGER eightbyte does not. -/
+theorem abiClassify_vector256 :
+    abiClassify 32 false
+        [.sse, .sseUp, .sseUp, .sseUp] =
+      .registers [.sse, .sseUp, .sseUp, .sseUp] ∧
+    abiClassify 32 false
+        [.sse, .sseUp, .integer, .sseUp] =
+      .memory := by
+  decide
+
+/-- Over eight eightbytes is MEMORY even in
+    vector shape. -/
+theorem abiClassify_oversize :
+    abiClassify 72 false
+      [.sse, .sseUp, .sseUp, .sseUp, .sseUp,
+       .sseUp, .sseUp, .sseUp, .sseUp] = .memory := by
+  decide
+
+/-- Malformed X87UP (not preceded by X87) is
+    MEMORY; the genuine long-double shape is not
+    classified MEMORY by cleanup. -/
+theorem abiClassify_x87up :
+    abiClassify 16 false [.integer, .x87Up] =
+      .memory ∧
+    abiClassify 16 false [.x87, .x87Up] =
+      .registers [.x87, .x87Up] := by
+  decide
+
+/-- A stray SSEUP converts to SSE in cleanup. -/
+theorem abiCleanup_stray_sseup :
+    abiCleanup [.integer, .sseUp] =
+      [.integer, .sse] ∧
+    abiCleanup [.sse, .sseUp] = [.sse, .sseUp] := by
+  decide
+
+/-- Stack bytes for a MEMORY argument: size
+    rounded up to whole eightbytes. -/
+def abiStackBytes (size : Nat) : Nat :=
+  ((size + 7) / 8) * 8
+
+theorem abiStackBytes_examples :
+    abiStackBytes 1 = 8 ∧ abiStackBytes 8 = 8 ∧
+    abiStackBytes 9 = 16 ∧ abiStackBytes 24 = 24 ∧
+    abiStackBytes 25 = 32 := by
+  decide
+
+theorem abiStackBytes_covers (size : Nat) :
+    size ≤ abiStackBytes size ∧
+    abiStackBytes size < size + 8 := by
+  unfold abiStackBytes
+  omega
+
+/-- Register need of a classified aggregate:
+    integer eightbytes and SSE eightbytes counted
+    separately, MEMORY needs none. -/
+def abiRegNeed : AbiPlace → Nat × Nat
+  | .memory => (0, 0)
+  | .registers classes =>
+      (classes.countP (fun c => c == .integer),
+       classes.countP (fun c =>
+         c == .sse || c == .sseUp))
+
+/-- Whole-argument placement against the remaining
+    register banks: if either bank cannot hold
+    every eightbyte of its class, the whole
+    aggregate goes on the stack — it is never
+    split across registers and stack. -/
+def abiPlaceArg (place : AbiPlace)
+    (intLeft sseLeft : Nat) : AbiPlace :=
+  match place with
+  | .memory => .memory
+  | .registers _ =>
+      let need := abiRegNeed place
+      if need.1 ≤ intLeft && need.2 ≤ sseLeft then
+        place
+      else
+        .memory
+
+/-- Two INTEGER eightbytes with one integer
+    register left: whole argument on the stack. -/
+theorem abiPlaceArg_no_split :
+    abiPlaceArg (.registers [.integer, .integer])
+        1 8 = .memory ∧
+    abiPlaceArg (.registers [.integer, .integer])
+        2 0 = .registers [.integer, .integer] ∧
+    abiPlaceArg (.registers [.sse, .integer])
+        1 1 = .registers [.sse, .integer] ∧
+    abiPlaceArg (.registers [.sse, .integer])
+        1 0 = .memory := by
+  decide
+
+/-- Return placement: register classes return in
+    rax/rdx and xmm0/xmm1; a MEMORY return takes
+    the hidden sret pointer as the first integer
+    argument and returns that pointer in rax. -/
+inductive AbiReturn where
+  | registers (classes : List AbiClass)
+  | sret
+  deriving DecidableEq, Repr
+
+def abiReturnOf : AbiPlace → AbiReturn
+  | .memory => .sret
+  | .registers classes => .registers classes
+
+theorem abiReturn_memory_sret :
+    abiReturnOf (abiClassify 24 false
+      [.integer, .integer, .integer]) = .sret ∧
+    abiReturnOf (abiClassify 16 false
+      [.sse, .integer]) =
+      .registers [.sse, .integer] := by
+  decide
+
+/-- The MEMORY package: a three-long aggregate is
+    MEMORY, occupies 24 stack bytes, needs no
+    registers, and returns through sret — while
+    the two-eightbyte mixed aggregate rides
+    registers and returns in them. -/
+theorem abi_memory_package :
+    abiClassify 24 false
+        [.integer, .integer, .integer] = .memory ∧
+    abiStackBytes 24 = 24 ∧
+    abiRegNeed .memory = (0, 0) ∧
+    abiReturnOf .memory = .sret ∧
+    abiClassify 16 false [.sse, .integer] =
+      .registers [.sse, .integer] := by
+  decide
+
+/- ── Orphan identity: versions and re-exports ──
+   The dependency-boundary core modelled package
+   origin as a bare id and stated versioned
+   duplicates and re-export ownership out.  This
+   core models identity itself: a package is
+   identified by publisher, name and version —
+   the manifest fields XPM already carries — not
+   by the directory it was checked out into.
+   Two copies of the same package version are
+   one owner wherever they sit; the same name at
+   two versions is two owners, so an impl in
+   version 2 of a package for version 1's nexus
+   and type is an orphan exactly as a third
+   package's would be; and a re-export (`use`
+   path, realm alias) carries the declaring
+   package's identity unchanged, so re-exporting
+   a foreign nexus or type never makes it local.
+   Locality is nominal and follows the defining
+   package — the coherence rule that lets the
+   orphan check be local while guaranteeing one
+   impl per pair globally.  The compiler now
+   reads origin the same way (manifest identity,
+   not checkout path) with golden fixtures for
+   the same-version copy, the versioned
+   duplicate, and the re-export shapes.  Not
+   modelled: fundamental-type locality
+   (`Vec<Local>`), covered type parameters, and
+   registry signature verification of the
+   manifest fields themselves. -/
+
+/-- Package identity: publisher, name, version.
+    Directory location is deliberately absent. -/
+structure PkgId where
+  publisher : Nat
+  name : Nat
+  version : Nat
+  deriving DecidableEq, Repr
+
+/-- Definability over structured identities:
+    the impl package is the nexus owner or the
+    type owner, identity compared whole. -/
+def orphanDefinableId (implPkg nexusPkg tyPkg :
+    Option PkgId) : Bool :=
+  match implPkg, nexusPkg, tyPkg with
+  | some i, some n, some t => i == n || i == t
+  | _, _, _ => true
+
+theorem orphanId_owner_definable (n t : PkgId) :
+    orphanDefinableId (some n) (some n) (some t) =
+      true ∧
+    orphanDefinableId (some t) (some n) (some t) =
+      true := by
+  constructor <;> simp [orphanDefinableId]
+
+theorem orphanId_third_package {i n t : PkgId}
+    (hn : i ≠ n) (ht : i ≠ t) :
+    orphanDefinableId (some i) (some n) (some t) =
+      false := by
+  simp [orphanDefinableId, hn, ht]
+
+theorem orphanId_definable_iff (i n t : PkgId) :
+    orphanDefinableId (some i) (some n) (some t) =
+        true ↔ i = n ∨ i = t := by
+  simp [orphanDefinableId]
+
+/-- Same package, same version, different
+    checkout: one owner.  Identity has no
+    directory component to disagree on. -/
+theorem orphanId_same_version_one_owner
+    (p : PkgId) (t : PkgId) :
+    orphanDefinableId (some p) (some p) (some t) =
+      true :=
+  (orphanId_owner_definable p t).1
+
+/-- Same name, different version: two owners.
+    Version 2 implementing version 1's nexus for
+    version 1's type is an orphan. -/
+theorem orphanId_versioned_duplicate
+    {pub name v1 v2 : Nat} (hv : v1 ≠ v2) :
+    orphanDefinableId
+        (some ⟨pub, name, v2⟩)
+        (some ⟨pub, name, v1⟩)
+        (some ⟨pub, name, v1⟩) = false := by
+  apply orphanId_third_package <;> intro h
+  · exact hv (congrArg PkgId.version h).symm
+  · exact hv (congrArg PkgId.version h).symm
+
+/-- Same name and version, different publisher:
+    also two owners — identity is the whole
+    triple, never the name alone. -/
+theorem orphanId_publisher_matters
+    {p1 p2 name v : Nat} (hp : p1 ≠ p2) :
+    orphanDefinableId
+        (some ⟨p2, name, v⟩)
+        (some ⟨p1, name, v⟩)
+        (some ⟨p1, name, v⟩) = false := by
+  apply orphanId_third_package <;> intro h
+  · exact hp (congrArg PkgId.publisher h).symm
+  · exact hp (congrArg PkgId.publisher h).symm
+
+/-- A re-export: the importing package names the
+    declaration through its own path, but the
+    owner recorded is the declaring package.
+    Modelled as identity-preserving: the owner
+    after any chain of re-exports is the original
+    owner. -/
+def reexportOwner (owner : PkgId) (_via : PkgId) :
+    PkgId :=
+  owner
+
+theorem reexportOwner_chain (owner a b : PkgId) :
+    reexportOwner (reexportOwner owner a) b =
+      owner := rfl
+
+/-- Re-exporting a foreign nexus and type into
+    the impl package does not make the impl
+    definable there: ownership did not move. -/
+theorem orphanId_reexport_no_transfer
+    {app dep : PkgId} (h : app ≠ dep) :
+    orphanDefinableId (some app)
+        (some (reexportOwner dep app))
+        (some (reexportOwner dep app)) = false :=
+  orphanId_third_package h h
+
+/-- But re-export does not break the owner's own
+    impl either: the declaring package may still
+    define it, however it was re-exported. -/
+theorem orphanId_reexport_owner_still_definable
+    (dep app : PkgId) :
+    orphanDefinableId (some dep)
+        (some (reexportOwner dep app))
+        (some (reexportOwner dep app)) = true :=
+  (orphanId_owner_definable dep dep).1
+
+/-- Coherence with structured identity: two
+    packages definably implementing the same
+    nexus for the same type are each one of the
+    two owners — versioned duplicates and
+    re-exports create no third candidate. -/
+theorem orphanId_definable_owners
+    {i j n t : PkgId}
+    (hi : orphanDefinableId (some i) (some n)
+      (some t) = true)
+    (hj : orphanDefinableId (some j) (some n)
+      (some t) = true) :
+    (i = n ∨ i = t) ∧ (j = n ∨ j = t) :=
+  ⟨(orphanId_definable_iff i n t).mp hi,
+   (orphanId_definable_iff j n t).mp hj⟩
+
+/-- The three fixture shapes in miniature:
+    same-version copy definable, versioned
+    duplicate orphan, re-export orphan. -/
+theorem orphanId_fixture_shapes :
+    orphanDefinableId (some ⟨1, 2, 3⟩)
+        (some ⟨1, 2, 3⟩) (some ⟨1, 2, 3⟩) = true ∧
+    orphanDefinableId (some ⟨1, 2, 4⟩)
+        (some ⟨1, 2, 3⟩) (some ⟨1, 2, 3⟩) = false ∧
+    orphanDefinableId (some ⟨9, 9, 9⟩)
+        (some (reexportOwner ⟨1, 2, 3⟩ ⟨9, 9, 9⟩))
+        (some (reexportOwner ⟨1, 2, 3⟩ ⟨9, 9, 9⟩)) =
+      false := by
+  decide
+
 end XPhageCore

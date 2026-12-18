@@ -1,0 +1,10 @@
+// Same package, same version, second checkout: one owner,
+// so this impl is definable here even though the nexus and
+// type were declared in the other copy.
+impl Greeter for Widget {
+    greet() -> str { return "same-version" }
+}
+pulse main() {
+    atom w = spawn Widget { n: 1 }
+    beam w.greet()
+}

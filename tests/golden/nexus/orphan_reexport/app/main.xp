@@ -1,0 +1,12 @@
+// Re-export through `use` does not transfer ownership:
+// Greeter and Widget still belong to the dep package,
+// so this impl is an orphan (XP2023).
+use Dep::Greeter
+use Dep::Widget
+impl Greeter for Widget {
+    greet() -> str { return "hi" }
+}
+pulse main() {
+    atom w = spawn Widget { n: 1 }
+    beam w.greet()
+}

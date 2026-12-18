@@ -571,6 +571,9 @@ check_eq "orphan rule legal shapes: stdlib nexus/local type, local nexus/primiti
 7!"
 check_eq "XP2023 orphan impl across dependency-package boundary" "$(err_code "$DIR/nexus/orphan_dep/dep/dep.xp" "$DIR/nexus/orphan_dep/app/main.xp")" "XP2023"
 check_eq "dependency nexus for local type is legal" "$(run "$DIR/nexus/orphan_dep/dep/dep.xp" "$DIR/nexus/orphan_dep_ok/app/main.xp")" "gadget"
+check_eq "same package version in a second checkout is one owner" "$(run "$DIR/nexus/orphan_same_version/dep_a/dep.xp" "$DIR/nexus/orphan_same_version/dep_b/main.xp")" "same-version"
+check_eq "XP2023 versioned duplicate is a second owner" "$(err_code "$DIR/nexus/orphan_versioned/dep_v1/dep.xp" "$DIR/nexus/orphan_versioned/dep_v2/main.xp")" "XP2023"
+check_eq "XP2023 re-export via use does not transfer ownership" "$(err_code "$DIR/nexus/orphan_reexport/dep/dep.xp" "$DIR/nexus/orphan_reexport/app/main.xp")" "XP2023"
 
 section "control flow and integer width (bugs found while writing the string module)"
 check_eq "if/elif/else chains pick the right branch (all backends)" "$(run "$DIR/control/elif_else_chains.xp")" "a=101112 b=101112 c=101112 d=10111213"

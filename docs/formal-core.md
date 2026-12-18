@@ -615,9 +615,8 @@ What this is not:
   mechanizes the write-through cache invariant (a
   cached callee-saved register always equals its
   frame slot, so cached and spilled loads agree)
-  and interval-expiry register reuse; liveness, the
-  spill heuristic and candidate exclusions are not
-  modelled. The call/aggregate core mechanizes
+  and interval-expiry register reuse; candidate
+  exclusions are not modelled. The call/aggregate core mechanizes
   call frame isolation at the watermark (nested
   calls included) and heap-aggregate field
   read-over-write, distinct-field/identity
@@ -647,9 +646,18 @@ What this is not:
   comparable in it, plain writes are
   modification-ordered as it orders them, and
   no plain read sees a value a
-  happens-before-earlier plain write overwrote;
-  constructing the one total order for an
-  arbitrary program is not claimed.
+  happens-before-earlier plain write overwrote.
+  The total-order construction then builds the
+  one sequential order for a finite execution
+  (rank by candidate predecessors, ties by event
+  id): total, transitive, extending program
+  order, reads-from, modification order and
+  from-read, with every read seeing the last
+  preceding write to its location in that order.
+  Candidate acyclicity is a stated hypothesis of
+  the construction; deriving it from surface
+  program semantics, and translating surface
+  executions into graphs, are not claimed.
   The store-buffer core mechanizes the FIFO
   buffer operationally (forwarding, drain-all
   preserving loads, fence readiness, FIFO
@@ -662,34 +670,76 @@ What this is not:
   (NaN propagation, invalid operations, signed
   infinity on division by zero, NaN unordered)
   and ties-to-even nearest rounding on the
-  scaled grid with the half-ulp error bound;
-  exponent range, subnormals, overflow and
-  signed zero are not modelled.
+  scaled grid with the half-ulp error bound.
+  The binary64 encoding core adds the exponent
+  fields themselves: classification by reserved
+  field, unbiased exponent range −1022..1023 for
+  normals, scaled significand/exponent decoding,
+  gradual-underflow adjacency (largest subnormal
+  and smallest normal consecutive at exponent
+  −1074, smallest subnormal 2^-1074), the finite
+  ordering key across that boundary, and
+  underflow rounding on the subnormal grid.
+  Correctly rounded arithmetic for every
+  operation, NaN payloads, signed-zero
+  arithmetic and binary32 are not modelled.
   The liveness core mechanizes the backward
   equation (uses live before, definitions kill,
   flow across non-defining instructions), the
   spill-the-latest-ending heuristic with its
   maximality property, spill unobservability,
-  and greedy admission soundness; control-flow
-  joins, loop fixpoints and candidate
-  exclusions are not modelled.
+  and greedy admission soundness. The CFG core
+  adds the control-flow form: the backward
+  operator over successors is monotone, its
+  least fixpoint (intersection of pre-fixpoints)
+  satisfies the liveness equations exactly, and
+  liveness is characterized both ways by a CFG
+  path to a use with no intervening definition —
+  loop back edges included. Finite iteration
+  from empty is sound and reaches every path
+  witness within its length. The emitter's exact
+  interval construction, candidate exclusions
+  and SSA-form liveness are not modelled.
   The call ABI core mechanizes SysV argument
   placement (integer/float banks independent,
   stack overflow in order) and descriptor
   layout (forge offsets as prefix sums, fields
-  disjoint, enum tag plus widest payload);
-  MEMORY-class eightbytes, variadic `al` and
-  other platforms' placement are not modelled.
+  disjoint, enum tag plus widest payload). The
+  MEMORY-class core adds eightbyte classification
+  itself: field-class merging, post-merger
+  cleanup (any MEMORY eightbyte, malformed
+  X87UP, over-two-eightbytes without the vector
+  SSE/SSEUP shape, unaligned fields and
+  over-eight-eightbytes all go to memory; a
+  stray SSEUP converts to SSE), whole-argument
+  stack placement in eightbyte-rounded slots,
+  no splitting when registers run out, and the
+  hidden sret pointer for MEMORY returns. Mixed
+  eightbytes within two (`{double, long}`) stay
+  in registers. Variadic `al`, Windows x64 /
+  AAPCS64 placement and C++ invisible references
+  are not modelled.
   The orphan core now covers the
   dependency-package boundary: origin is the
-  nearest `xpm.toml` ancestor (stdlib its own
-  origin, manifest-less unknown and unenforced),
-  definability is exactly ownership of the
-  nexus or type package, and the compiler
-  enforces XP2023 across that boundary with
-  golden fixtures both ways; versioned
-  duplicates and re-export ownership are not
-  modelled.
+  manifest identity of the nearest `xpm.toml`
+  ancestor — repository (or publisher) plus name
+  and version, falling back to the ancestor
+  directory when the manifest carries no full
+  identity (stdlib its own origin, manifest-less
+  unknown and unenforced). Two copies of the
+  same package version are one owner wherever
+  they sit; the same name at two versions, or
+  under two publishers, is two owners; and a
+  `use` re-export never transfers ownership from
+  the declaring package. Definability is exactly
+  ownership of the nexus or type package, and
+  the compiler enforces XP2023 across that
+  boundary with golden fixtures for the
+  same-version copy, the versioned duplicate and
+  the re-export shapes. Fundamental-type
+  locality (`Vec<Local>`), covered type
+  parameters and registry verification of the
+  manifest fields are not modelled.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 

@@ -28,14 +28,68 @@ static bool is_stdlib_module_path(const std::string& p) {
                        rest.substr(0, slash) + ".xh";
 }
 
+// Package identity from an `xpm.toml` manifest: the
+// [package] repository (or publisher) plus name and
+// version. Identity is the manifest triple, not the
+// checkout directory: two copies of the same package
+// version are one owner wherever they sit, while the
+// same name at two versions — or under two publishers
+// — is two owners, so a versioned duplicate cannot
+// implement the other copy's nexus. Returns "" when
+// the manifest does not carry a full identity, and
+// the caller falls back to the directory.
+static std::string manifest_identity(
+        const std::string& manifest_path) {
+    std::ifstream manifest(manifest_path);
+    if (!manifest.good()) return "";
+    std::string name, version, repository, publisher;
+    bool in_package = false;
+    std::string line;
+    auto trim = [](std::string t) {
+        size_t b = t.find_first_not_of(" \t\r\n");
+        if (b == std::string::npos) return std::string();
+        size_t e = t.find_last_not_of(" \t\r\n");
+        return t.substr(b, e - b + 1);
+    };
+    while (std::getline(manifest, line)) {
+        std::string t = trim(line);
+        if (t.empty() || t[0] == '#') continue;
+        if (t[0] == '[') {
+            in_package = (t == "[package]");
+            continue;
+        }
+        if (!in_package) continue;
+        size_t eq = t.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = trim(t.substr(0, eq));
+        std::string value = trim(t.substr(eq + 1));
+        if (value.size() < 2 || value.front() != '"')
+            continue;
+        size_t close = value.find('"', 1);
+        if (close == std::string::npos) continue;
+        value = value.substr(1, close - 1);
+        if (key == "name") name = value;
+        else if (key == "version") version = value;
+        else if (key == "repository") repository = value;
+        else if (key == "publisher") publisher = value;
+    }
+    const std::string& owner =
+        !repository.empty() ? repository : publisher;
+    if (owner.empty() || name.empty() || version.empty())
+        return "";
+    return "pkg:" + owner + "|" + name + "@" + version;
+}
+
 // Package origin of a source file: "stdlib" for stdlib
-// modules, else the nearest ancestor directory containing
-// an `xpm.toml` manifest (the XPM package root a
-// dependency checkout carries), else "" (unknown).
-// This is the dependency-package boundary the orphan
-// rule needs: files from another package root are
-// foreign even though the merged AST has no package
-// field of its own.
+// modules, else the manifest identity of the nearest
+// ancestor `xpm.toml` (falling back to that ancestor
+// directory when the manifest carries no full
+// identity), else "" (unknown). This is the
+// dependency-package boundary the orphan rule needs:
+// files from another package are foreign even though
+// the merged AST has no package field of its own, and
+// a `use`/re-export path never rewrites the declaring
+// package's origin.
 static std::string package_origin(const std::string& p) {
     if (is_stdlib_module_path(p)) return "stdlib";
     std::string s = p;
@@ -45,12 +99,20 @@ static std::string package_origin(const std::string& p) {
     std::string dir = s.substr(0, slash);
     while (!dir.empty()) {
         std::ifstream manifest(dir + "/xpm.toml");
-        if (manifest.good()) return dir;
+        if (manifest.good()) {
+            std::string identity =
+                manifest_identity(dir + "/xpm.toml");
+            return identity.empty() ? dir : identity;
+        }
         size_t up = dir.rfind('/');
         if (up == std::string::npos) break;
         if (up == 0) {
             std::ifstream root_manifest("/xpm.toml");
-            if (root_manifest.good()) return "/";
+            if (root_manifest.good()) {
+                std::string identity =
+                    manifest_identity("/xpm.toml");
+                return identity.empty() ? "/" : identity;
+            }
             break;
         }
         dir = dir.substr(0, up);

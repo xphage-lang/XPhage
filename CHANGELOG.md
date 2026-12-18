@@ -25,6 +25,53 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Orphan identity is now the manifest triple,
+  not the checkout directory: package origin
+  reads repository (or publisher), name and
+  version from `xpm.toml`, so two copies of the
+  same package version are one owner, the same
+  name at two versions is two owners (XP2023
+  across the versioned duplicate), and a `use`
+  re-export never transfers ownership (XP2023).
+  Golden fixtures cover all three shapes; the
+  identity rule is mechanized in the formal core
+  with no `sorry`.
+
+- Formal core: MEMORY-class ABI — SysV eightbyte
+  classification (field-class merging and
+  post-merger cleanup), whole-argument stack
+  placement, no register/stack splitting, and
+  the hidden sret pointer for MEMORY returns,
+  with mixed eightbytes such as `{double, long}`
+  staying in registers — with no `sorry`.
+
+- Formal core: liveness control-flow fixpoint —
+  the backward CFG operator is monotone, its
+  least fixpoint satisfies the liveness
+  equations, liveness is characterized by a
+  path to a use with no intervening definition
+  (loop back edges included), and finite
+  iteration from empty reaches every witness —
+  with no `sorry`.
+
+- Formal core: IEEE 754 binary64 exponent and
+  subnormal encoding — reserved-field
+  classification, unbiased exponent range,
+  scaled decoding, gradual-underflow adjacency
+  at 2^-1074, the finite ordering key, and
+  underflow rounding on the subnormal grid —
+  with no `sorry`.
+
+- Formal core: DRF-SC total order — the one
+  sequential order is constructed for a finite
+  race-free execution (candidate-predecessor
+  rank, event-id tie-break), extending program
+  order, reads-from, modification order and
+  from-read, with every read seeing the last
+  preceding write to its location — with no
+  `sorry`. Candidate acyclicity remains a stated
+  hypothesis of the construction.
+
 - Orphan rule (XP2023) now crosses the
   dependency-package boundary: package origin is
   the nearest `xpm.toml` ancestor, so an impl in
