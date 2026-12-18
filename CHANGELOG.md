@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: generic bounds and monomorphization
+  are mechanized over the generic-parameter shapes —
+  a bound is a required Send/Sync pair, the
+  instantiation check rejects an argument missing
+  its bound, substitution preserves a summary
+  requirement (the Featherweight Generic Java
+  shape), and monomorphizing over parameter-free
+  arguments leaves no parameter behind — with no
+  `sorry`. Still a fragment: trait method
+  resolution, inference and per-instantiation code
+  generation are not modelled.
 - Formal core: mutually recursive forges are
   mechanized as a Lean mutual inductive block under
   strict positivity — field reads both directions, a

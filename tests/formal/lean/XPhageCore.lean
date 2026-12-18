@@ -10142,4 +10142,183 @@ theorem mutual_forge_example :
       (MWfA.mk MWfB.leaf))
   · exact ⟨rfl, rfl⟩
 
+
+
+/- ── Generic bounds / monomorphization core ──
+   A bounded type parameter (`T: Send`, a nexus bound
+   in surface shape) is a promise checked at every
+   instantiation: the argument type must satisfy the
+   bound, and only then may the generic body be
+   monomorphized — substituted with the argument —
+   and used as a concrete definition.  The soundness
+   content is Featherweight Generic Java's: type
+   substitution preserves typing, so a body checked
+   once against the bound stays checked at every
+   instantiation that honours it (Igarashi, Pierce &
+   Wadler, "Featherweight Java", TOPLAS 2001, and its
+   generic extension), in this fragment's own form
+   over the `GType` shapes and two-bit summary above:
+   a bound is a required Send/Sync pair, satisfaction
+   is read off the summary, the instantiation check
+   is exact (accepts exactly the satisfying
+   arguments), substitution preserves a summary
+   requirement, and a monomorphized body over
+   parameter-free arguments contains no parameter —
+   it is a concrete type, judged on its own.  Trait
+   method resolution, bound inference and code
+   generation per instantiation are not modelled. -/
+
+/-- A bound on a type parameter: the Send/Sync pair
+    the argument's summary must meet.  `(true, false)`
+    is a `Send` bound, `(false, true)` a `Sync`
+    bound, `(true, true)` both, `(false, false)`
+    unbounded. -/
+abbrev GBound := Bool × Bool
+
+/-- Does a summary meet a bound?  Every bit the bound
+    requires, the summary has. -/
+def gMeets (summary bound : Bool × Bool) : Bool :=
+  (!bound.1 || summary.1) && (!bound.2 || summary.2)
+
+theorem gMeets_iff {summary bound : Bool × Bool} :
+    gMeets summary bound = true ↔
+    (bound.1 = true → summary.1 = true) ∧
+    (bound.2 = true → summary.2 = true) := by
+  unfold gMeets
+  cases hb1 : bound.1 <;> cases hb2 : bound.2 <;>
+    cases hs1 : summary.1 <;> cases hs2 : summary.2 <;>
+    simp
+
+/-- Every summary meets the unbounded bound, and a
+    stronger bound's satisfaction implies a weaker
+    one's (bound weakening is free). -/
+theorem gMeets_unbounded (summary : Bool × Bool) :
+    gMeets summary (false, false) = true := by
+  simp [gMeets]
+
+theorem gMeets_weaken {summary b₁ b₂ : Bool × Bool}
+    (h : gMeets summary b₁ = true)
+    (hw : gMeets b₁ b₂ = true) :
+    gMeets summary b₂ = true := by
+  rw [gMeets_iff] at h hw ⊢
+  exact ⟨fun hb => h.1 (hw.1 hb),
+    fun hb => h.2 (hw.2 hb)⟩
+
+/-- The instantiation check: every parameter's
+    argument meets that parameter's bound.  This is
+    the check the compiler runs where a generic is
+    instantiated, before monomorphizing. -/
+def gCheckInst (bounds : Nat → GBound)
+    (σ : Nat → GType) : Prop :=
+  ∀ n, gMeets (gSummary (fun _ => (true, true))
+    (σ n)) (bounds n) = true
+
+/-- A violating argument is rejected: if some
+    parameter's argument misses its bound, the
+    instantiation check does not pass — there is no
+    instantiation that smuggles a raw pointer past a
+    `Send` bound. -/
+theorem gCheckInst_reject {bounds : Nat → GBound}
+    {σ : Nat → GType} {n : Nat}
+    (h : gMeets (gSummary (fun _ => (true, true))
+      (σ n)) (bounds n) = false) :
+    ¬ gCheckInst bounds σ := by
+  intro hcheck
+  rw [hcheck n] at h
+  exact Bool.noConfusion h
+
+/-- The substitution lemma for bounds (FGJ's typing
+    preservation, summary form): a generic body
+    whose summary meets a requirement when each
+    parameter is read at its argument's summary still
+    meets that requirement after monomorphizing
+    substitution — checking the body once against
+    the bounds is checking every instantiation. -/
+theorem gSubst_preserves_meets
+    (env : Nat → Bool × Bool) (σ : Nat → GType)
+    (body : GType) (req : GBound)
+    (h : gMeets
+      (gSummary (fun n => gSummary env (σ n)) body)
+      req = true) :
+    gMeets (gSummary env (gSubst σ body)) req =
+      true := by
+  rw [gSummary_subst]
+  exact h
+
+/-- The bounded-parameter form: if every argument
+    meets its bound, then a body that meets a
+    requirement under the bounds themselves — the
+    worst summaries the bounds allow — meets it at
+    the instantiation.  (Summary bits only improve
+    when an argument beats its bound, and `gMeets`
+    is monotone in the summary; stated here for the
+    one-parameter body that is the parameter in a
+    container, the `Vec<T>` shape.) -/
+theorem gBound_instantiation_meets
+    {bound req : GBound} {arg : GType}
+    (harg : gMeets
+      (gSummary (fun _ => (true, true)) arg)
+      bound = true)
+    (hbody : gMeets bound req = true) :
+    gMeets (gSummary (fun _ => (true, true))
+      (gSubst (fun _ => arg) (.app (.param 0))))
+      req = true := by
+  rw [gApp_summary]
+  exact gMeets_weaken harg hbody
+
+/-- Parameter-free: a concrete type, no parameter
+    left to instantiate. -/
+def gParamFree : GType → Prop
+  | .param _ => False
+  | .ref inner => gParamFree inner
+  | .mutRef inner => gParamFree inner
+  | .app inner => gParamFree inner
+  | .pair a b => gParamFree a ∧ gParamFree b
+  | _ => True
+
+/-- Monomorphization produces a concrete type:
+    substituting parameter-free arguments into any
+    generic body leaves no parameter behind, so the
+    result is judged — and compiled — as an ordinary
+    concrete definition. -/
+theorem gSubst_paramFree {σ : Nat → GType}
+    (hσ : ∀ n, gParamFree (σ n)) (body : GType) :
+    gParamFree (gSubst σ body) := by
+  induction body with
+  | scalar => trivial
+  | rawPtr => trivial
+  | flux => trivial
+  | closure => trivial
+  | syncLeaf => trivial
+  | param n => exact hσ n
+  | ref inner ih => exact ih
+  | mutRef inner ih => exact ih
+  | app inner ih => exact ih
+  | pair a b iha ihb => exact ⟨iha, ihb⟩
+
+/-- Monomorphization is per-instantiation: two
+    different arguments give two concrete bodies,
+    each with its own summary, and neither contains
+    the parameter. -/
+theorem monomorphization_example :
+    gParamFree (gSubst (fun _ => .scalar)
+      (.pair (.app (.param 0)) .scalar)) ∧
+    gSummary (fun _ => (true, true))
+      (gSubst (fun _ => .scalar)
+        (.pair (.app (.param 0)) .scalar)) =
+        (true, true) ∧
+    gSummary (fun _ => (true, true))
+      (gSubst (fun _ => .closure)
+        (.pair (.app (.param 0)) .scalar)) =
+        (true, false) ∧
+    ¬ gCheckInst (fun _ => (true, true))
+      (fun _ => .rawPtr) ∧
+    gCheckInst (fun _ => (true, false))
+      (fun _ => .closure) := by
+  refine ⟨gSubst_paramFree (σ := fun _ => .scalar) (fun _ => trivial) _,
+    rfl, rfl, ?_, ?_⟩
+  · exact gCheckInst_reject (n := 0) rfl
+  · intro n
+    rfl
+
 end XPhageCore

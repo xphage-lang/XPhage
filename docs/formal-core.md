@@ -281,9 +281,19 @@ What this is:
   abstract element type) and parametric identity
   under its stated relation-respect hypothesis are
   the Reynolds (1983) / Wadler ("Theorems for free!",
-  1989) content in this fragment's own form. Bounds
-  on parameters, type-argument inference and
-  monomorphization are not modelled. The recursive-type core mechanizes
+  1989) content in this fragment's own form. The
+  generic bounds/monomorphization core adds bounded
+  parameters on the same shapes: a bound is a required
+  Send/Sync pair read off the summary, the
+  instantiation check rejects any argument missing
+  its bound (no raw pointer past a `Send` bound),
+  substitution preserves a summary requirement — the
+  Featherweight Generic Java typing-preservation
+  shape — bound weakening is free, and
+  monomorphizing over parameter-free arguments leaves
+  no parameter behind, per instantiation. Trait
+  method resolution, type-argument inference and
+  per-instantiation code generation are not modelled. The recursive-type core mechanizes
   the coinductive visiting-set case: `mu` binds a
   type variable, the summary unfolds it once with
   the bound variable at the optimistic hypothesis
@@ -400,7 +410,7 @@ What this is not:
   safety for XPhage.
 - **Not the whole language.** Floats, traits,
   generics beyond the
-  substitution-lemma core above, Echo beyond the two-child nursery core above
+  substitution-lemma and bounds/monomorphization cores above, Echo beyond the two-child nursery core above
   (typed `EchoAgg` results; cancellation only as the
   two-child token core above; channels only as the
   bounded int queue core above, thread semantics
