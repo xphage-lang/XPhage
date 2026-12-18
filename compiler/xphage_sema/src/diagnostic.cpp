@@ -149,10 +149,13 @@ const Explanation kExplanations[] = {
     {"XP2019", "no such variant, method, or associated function",
      "The named enum variant, method, or associated function does\n"
      "not exist on that type. Check the spelling and the type."},
-    {"XP2022", "duplicate impl of a nexus for a type",
+    {"XP2022", "duplicate or overlapping impl of a nexus for a type",
      "Coherence: each (nexus, type) pair has exactly one impl, so\n"
      "method resolution never has to choose. This type already\n"
-     "implements this nexus; merge the methods into the first\n"
+     "implements this nexus — a generic impl (`impl<T> N for\n"
+     "Box<T>`) overlaps a concrete one (`impl N for Box<int>`)\n"
+     "and an alpha-renamed generic (`Box<U>`), because some\n"
+     "type matches both. Merge the methods into the first\n"
      "impl or delete one of the two."},
     {"XP2023", "orphan impl of a nexus for a type",
      "An impl may live only where the nexus or the type is\n"

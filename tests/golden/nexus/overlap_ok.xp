@@ -1,0 +1,13 @@
+// Non-overlapping impls coexist: generic Box<T> and concrete
+// Circle have distinct receiver heads.
+nexus Drawable { bounds() -> str }
+forge Box<T> { v: T }
+forge Circle { r: int }
+impl<T> Drawable for Box<T> { bounds() -> str { return "box" } }
+impl Drawable for Circle { bounds() -> str { return "circle" } }
+pulse main() {
+    atom b = spawn Box<int> { v: 1 }
+    atom c = spawn Circle { r: 2 }
+    beam b.bounds()
+    beam c.bounds()
+}

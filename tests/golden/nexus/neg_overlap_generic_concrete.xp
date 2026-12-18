@@ -1,0 +1,11 @@
+// Overlapping impls: the generic impl already covers Box<int>,
+// so the concrete one would make resolution choose — XP2022,
+// not a backend redefinition error.
+nexus Drawable { bounds() -> str }
+forge Box<T> { v: T }
+impl<T> Drawable for Box<T> { bounds() -> str { return "generic" } }
+impl Drawable for Box<int> { bounds() -> str { return "concrete" } }
+pulse main() {
+    atom b = spawn Box<int> { v: 1 }
+    beam b.bounds()
+}

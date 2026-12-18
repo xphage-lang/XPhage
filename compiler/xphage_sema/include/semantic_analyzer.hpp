@@ -608,10 +608,19 @@ private:
     // (or the built-in `Numeric`).
     void check_bound_names(const ASTNodePtr& type_param);
     std::unordered_map<std::string, const ASTNode*> nexus_nodes_; // nexus name -> its NexusDecl
-    // Coherence (XP2022): (nexus, receiver) pairs already seen, so a
-    // second `impl N for T` is rejected by the analyzer instead of
-    // leaking a backend redefinition error. Key is realm-qualified.
-    std::unordered_set<std::string> seen_nexus_impls_;
+    // Coherence (XP2022): impls already seen, so a second
+    // `impl N for T` — duplicate, alpha-renamed generic, or a
+    // generic impl overlapping a concrete one (`Box<T>` beside
+    // `Box<int>`) — is rejected by the analyzer instead of
+    // leaking a backend redefinition error. The receiver is
+    // realm-qualified; `params` are the impl's type parameters,
+    // which unify with any type in the overlap check.
+    struct SeenNexusImpl {
+        std::string nexus;
+        std::string qrecv;
+        std::vector<std::string> params;
+    };
+    std::vector<SeenNexusImpl> seen_nexus_impls_;
     // Orphan rule (XP2023): where each nexus and each forge/enum
     // type was declared — in the program's own files (local) or
     // in a stdlib module (`library/<mod>/<mod>.xh`, foreign).

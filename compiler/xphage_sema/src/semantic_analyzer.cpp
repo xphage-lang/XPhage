@@ -26,6 +26,77 @@ static bool is_stdlib_module_path(const std::string& p) {
     return rest == rest.substr(0, slash) + "/" +
                        rest.substr(0, slash) + ".xh";
 }
+// Receiver type pattern for the coherence overlap check:
+// a head name (realm-qualified) applied to argument
+// patterns. A bare head naming one of the impl's type
+// parameters unifies with any type; constructors unify
+// componentwise. Unparseable receivers (tuple, ref
+// forms) fall back to exact written-form comparison.
+struct RecvPat {
+    std::string head;
+    std::vector<RecvPat> args;
+    bool ok = false;
+};
+
+static RecvPat parse_recv_pat(const std::string& s,
+                              size_t& pos) {
+    RecvPat out;
+    auto skip = [&]() {
+        while (pos < s.size() &&
+               std::isspace((unsigned char)s[pos])) pos++;
+    };
+    skip();
+    size_t start = pos;
+    while (pos < s.size() &&
+           (std::isalnum((unsigned char)s[pos]) ||
+            s[pos] == '_' || s[pos] == ':')) pos++;
+    if (pos == start) return out;
+    out.head = s.substr(start, pos - start);
+    skip();
+    if (pos < s.size() && s[pos] == '<') {
+        pos++;
+        while (true) {
+            RecvPat arg = parse_recv_pat(s, pos);
+            if (!arg.ok) return RecvPat{};
+            out.args.push_back(std::move(arg));
+            skip();
+            if (pos < s.size() && s[pos] == ',') {
+                pos++;
+                continue;
+            }
+            if (pos < s.size() && s[pos] == '>') {
+                pos++;
+                break;
+            }
+            return RecvPat{};
+        }
+    }
+    out.ok = true;
+    return out;
+}
+
+static bool recv_pats_overlap(
+        const RecvPat& a,
+        const std::vector<std::string>& params_a,
+        const RecvPat& b,
+        const std::vector<std::string>& params_b) {
+    auto is_param = [](const RecvPat& p,
+                       const std::vector<std::string>& ps) {
+        return p.args.empty() &&
+               std::find(ps.begin(), ps.end(), p.head) !=
+                   ps.end();
+    };
+    if (is_param(a, params_a) || is_param(b, params_b))
+        return true;
+    if (a.head != b.head || a.args.size() != b.args.size())
+        return false;
+    for (size_t i = 0; i < a.args.size(); i++)
+        if (!recv_pats_overlap(a.args[i], params_a,
+                               b.args[i], params_b))
+            return false;
+    return true;
+}
+
 using diag::Severity;
 
 SemanticAnalyzer::SemanticAnalyzer(const std::string& source_text)
@@ -5155,9 +5226,13 @@ void SemanticAnalyzer::check_impl_conformance(const ASTNodePtr& impl) {
     // coherence; the orphan half is XP2023 below). The receiver
     // is realm-qualified the same way check_program qualifies the
     // self type, so same-named types in different realms stay
-    // distinct. A generic receiver (`Vec<T>`) keys on its written
-    // form: an identical second generic impl is caught, a generic
-    // impl overlapping a concrete one is not yet.
+    // distinct. Receivers are patterns: a generic impl
+    // (`impl<T> N for Box<T>`) overlaps a concrete one
+    // (`impl N for Box<int>`) and an alpha-renamed generic
+    // (`Box<U>`), because some type matches both and
+    // resolution would have to choose. Bounds on the type
+    // parameters are not consulted — overlap is rejected
+    // conservatively, as coherence requires.
     {
         std::string qrecv = recv;
         if (!realm_stack_.empty() &&
@@ -5166,16 +5241,44 @@ void SemanticAnalyzer::check_impl_conformance(const ASTNodePtr& impl) {
             for (auto& r : realm_stack_) q += r + "::";
             qrecv = q + qrecv;
         }
-        std::string key = impl->value + " for " + qrecv;
-        if (!seen_nexus_impls_.insert(key).second) {
-            error("XP2022", impl->span,
-                  "duplicate `impl " + impl->value + " for " + recv +
-                      "`: this type already implements this nexus",
-                  (uint32_t)impl->value.size(),
-                  "merge the methods into the first impl or delete one "
-                  "of the two; each (nexus, type) pair has exactly one impl");
-            return;
+        std::vector<std::string> impl_params;
+        for (auto& c : impl->children)
+            if (c && c->kind == NodeKind::TypeParamDecl)
+                impl_params.push_back(c->value);
+        size_t pos = 0;
+        RecvPat pat = parse_recv_pat(qrecv, pos);
+        if (pos != qrecv.size()) pat.ok = false;
+        for (auto& seen : seen_nexus_impls_) {
+            if (seen.nexus != impl->value) continue;
+            bool overlap;
+            if (pat.ok) {
+                size_t spos = 0;
+                RecvPat spat = parse_recv_pat(seen.qrecv, spos);
+                if (spos != seen.qrecv.size()) spat.ok = false;
+                overlap = spat.ok
+                    ? recv_pats_overlap(pat, impl_params,
+                                        spat, seen.params)
+                    : seen.qrecv == qrecv;
+            } else {
+                overlap = seen.qrecv == qrecv;
+            }
+            if (overlap) {
+                bool duplicate = seen.qrecv == qrecv;
+                error("XP2022", impl->span,
+                      std::string(duplicate ? "duplicate" : "overlapping") +
+                          " `impl " + impl->value + " for " + recv +
+                          "`: this type already implements this nexus" +
+                          (duplicate ? "" :
+                              " (an earlier impl for `" + seen.qrecv +
+                              "` also applies to some of the same types)"),
+                      (uint32_t)impl->value.size(),
+                      "merge the methods into the first impl or delete one "
+                      "of the two; each (nexus, type) pair has exactly one impl");
+                return;
+            }
         }
+        seen_nexus_impls_.push_back(
+            {impl->value, qrecv, impl_params});
     }
 
     // Orphan rule (XP2023): an impl may live only in a package

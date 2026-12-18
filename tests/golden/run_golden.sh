@@ -562,6 +562,10 @@ check_eq "XP2019 associated function does not exist on the type"  "$(err_code "$
 check_eq "XP2019 T::f() but no bound declares f"                  "$(err_code "$DIR/nexus/neg_assoc_unbounded.xp")" "XP2019"
 check_eq "XP2017 nexus says associated fn, impl wrote a method"   "$(err_code "$DIR/nexus/neg_assoc_vs_method.xp")" "XP2017"
 check_eq "XP2022 duplicate impl of a nexus for a type"             "$(err_code "$DIR/nexus/neg_duplicate_impl.xp")"         "XP2022"
+check_eq "XP2022 generic impl overlaps a concrete impl"            "$(err_code "$DIR/nexus/neg_overlap_generic_concrete.xp")" "XP2022"
+check_eq "XP2022 alpha-renamed generic impls overlap"              "$(err_code "$DIR/nexus/neg_overlap_alpha.xp")"            "XP2022"
+check_eq "non-overlapping generic and concrete impls coexist"      "$(run "$DIR/nexus/overlap_ok.xp")"                        "box
+circle"
 check_eq "XP2023 orphan impl of a stdlib nexus for a primitive"     "$(err_code "$DIR/nexus/neg_orphan_impl.xp")"            "XP2023"
 check_eq "orphan rule legal shapes: stdlib nexus/local type, local nexus/primitive" "$(run "$DIR/nexus/orphan_ok.xp")" "36C
 7!"

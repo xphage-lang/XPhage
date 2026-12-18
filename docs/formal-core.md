@@ -376,7 +376,15 @@ What this is:
   Dependency-package files carry no origin in the AST
   yet and count as local, so that boundary, generic
   nexuses, associated types and specialization are
-  not modelled or claimed. The recursive-type core mechanizes
+  not modelled or claimed. The overlap half now
+  covers generic receivers: patterns (`Box<T>`,
+  `Map<str, int>`) overlap when some concrete type
+  matches both, pattern coherence keeps resolution
+  unique for generic impls, and the compiler rejects
+  generic/concrete and alpha-renamed overlaps as
+  XP2022 instead of leaking a backend redefinition
+  error (bounds on type parameters are not consulted;
+  overlap is rejected conservatively). The recursive-type core mechanizes
   the coinductive visiting-set case: `mu` binds a
   type variable, the summary unfolds it once with
   the bound variable at the optimistic hypothesis

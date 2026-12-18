@@ -11268,6 +11268,104 @@ theorem nexus_resolution_example :
       ⟨1, 7, [(10, 100)]⟩ (by decide) rfl rfl
       (by decide)
 
+/-- A receiver type pattern in application form: a
+    type parameter of the impl, a head constructor,
+    or an application (`Box<T>` is `app (con Box)
+    (param T)`, `Map<str, int>` nests `app`). -/
+inductive TyPat where
+  | param (name : Nat)
+  | con (head : Nat)
+  | app (f a : TyPat)
+  deriving DecidableEq, Repr
+
+/-- A pattern matches a concrete type: a parameter
+    matches anything, constructors match themselves,
+    applications match componentwise. -/
+inductive TyMatch : TyPat → TyPat → Prop where
+  | param (n : Nat) (ty : TyPat) :
+      TyMatch (.param n) ty
+  | con (h : Nat) : TyMatch (.con h) (.con h)
+  | app {f g a b : TyPat} :
+      TyMatch f g → TyMatch a b →
+      TyMatch (.app f a) (.app g b)
+
+/-- Two impl receiver patterns overlap when some
+    concrete type matches both — resolution would
+    have to choose, which coherence forbids. -/
+def TyOverlap (p q : TyPat) : Prop :=
+  ∃ ty, TyMatch p ty ∧ TyMatch q ty
+
+/-- Every type matches itself as a pattern. -/
+theorem tyMatch_refl (ty : TyPat) : TyMatch ty ty := by
+  induction ty with
+  | param n => exact .param n _
+  | con h => exact .con h
+  | app f a ihf iha => exact .app ihf iha
+
+/-- A parameter pattern overlaps every pattern: the
+    blanket-impl case. -/
+theorem tyOverlap_param (n : Nat) (q : TyPat) :
+    TyOverlap (.param n) q :=
+  ⟨q, .param n q, tyMatch_refl q⟩
+
+/-- Distinct head constructors never overlap:
+    `Box<T>` and `Circle` impls coexist. -/
+theorem tyOverlap_con_ne {h h' : Nat} (hne : h ≠ h') :
+    ¬ TyOverlap (.con h) (.con h') := by
+  rintro ⟨ty, hm1, hm2⟩
+  cases hm1
+  cases hm2
+  exact hne rfl
+
+/-- Generic and concrete overlap: `Box<T>` and
+    `Box<int>` share the witness `Box<int>` — the
+    overlap XP2022 now rejects in the compiler
+    instead of leaking a backend error. -/
+theorem tyOverlap_generic_concrete :
+    TyOverlap (.app (.con 1) (.param 0))
+      (.app (.con 1) (.con 2)) :=
+  ⟨.app (.con 1) (.con 2),
+    .app (.con 1) (.param 0 _),
+    tyMatch_refl _⟩
+
+/-- Alpha-renamed generics overlap: `Box<T>` and
+    `Box<U>` are the same impl twice. -/
+theorem tyOverlap_alpha :
+    TyOverlap (.app (.con 1) (.param 0))
+      (.app (.con 1) (.param 1)) :=
+  ⟨.app (.con 1) (.con 2),
+    .app (.con 1) (.param 0 _),
+    .app (.con 1) (.param 1 _)⟩
+
+/-- One impl in the pattern table: nexus and
+    receiver pattern. -/
+structure ImplPat where
+  nexus : Nat
+  recv : TyPat
+  deriving DecidableEq, Repr
+
+/-- Coherence with patterns: distinct impls of one
+    nexus have non-overlapping receivers.  The
+    earlier concrete coherence is the special case
+    (identical receivers overlap by reflexivity). -/
+def CoherentPat (table : List ImplPat) : Prop :=
+  ∀ a ∈ table, ∀ b ∈ table,
+    a.nexus = b.nexus →
+    a = b ∨ ¬ TyOverlap a.recv b.recv
+
+/-- Resolution stays unique with generic impls:
+    under pattern coherence, two impls of one nexus
+    matching one concrete type are the same impl. -/
+theorem resolvePat_unique {table : List ImplPat}
+    (hc : CoherentPat table) {a b : ImplPat}
+    (ha : a ∈ table) (hb : b ∈ table)
+    (hn : a.nexus = b.nexus) {ty : TyPat}
+    (hma : TyMatch a.recv ty)
+    (hmb : TyMatch b.recv ty) : a = b := by
+  rcases hc a ha b hb hn with h | h
+  · exact h
+  · exact absurd ⟨ty, hma, hmb⟩ h
+
 /- ── Backend preservation, second shape: registers ──
    The first preservation core mechanized one backend
    shape, the XIL stack lowering.  A compiler has

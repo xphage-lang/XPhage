@@ -1,0 +1,6 @@
+// Alpha-renamed generic impls are the same impl twice — XP2022.
+nexus Drawable { bounds() -> str }
+forge Box<T> { v: T }
+impl<T> Drawable for Box<T> { bounds() -> str { return "generic" } }
+impl<U> Drawable for Box<U> { bounds() -> str { return "generic2" } }
+pulse main() { beam "x" }

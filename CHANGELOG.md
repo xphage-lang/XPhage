@@ -114,7 +114,7 @@ of the release notes, not an afterthought.
   override-beats-default lookup, conformance failing
   exactly at an uncovered required method, and the
   orphan shape — with no `sorry`. Generic-impl
-  overlap with a concrete impl is not yet checked;
+  overlap is checked (XP2022 above);
   orphan enforcement is XP2023 above.
 
 - Formal core: the weak-memory ordering the surface
@@ -1102,6 +1102,19 @@ of the release notes, not an afterthought.
   liveness, not a full MIR Polonius solver.
 
 ### Fixed
+
+- Fixed: overlapping generic impls leaked a raw
+  backend redefinition error — `impl<T> N for Box<T>`
+  beside `impl N for Box<int>`, alpha-renamed
+  generics (`Box<T>`/`Box<U>`), and blanket impls
+  are now rejected by the analyzer as XP2022
+  (duplicate or overlapping impl) with the earlier
+  impl named. Non-overlapping generic and concrete
+  impls still coexist. The formal core mechanizes
+  receiver-pattern overlap and resolution uniqueness
+  under pattern coherence, with no `sorry`. Bounds
+  on type parameters are not consulted; overlap is
+  rejected conservatively.
 
 - Nested tuple access (`t.0.0`, `u.1.0 = 80`) and
   method calls on a `Vec` reached through a tuple or
