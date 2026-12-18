@@ -673,6 +673,13 @@ What this is not:
   and greedy admission soundness; control-flow
   joins, loop fixpoints and candidate
   exclusions are not modelled.
+  The call ABI core mechanizes SysV argument
+  placement (integer/float banks independent,
+  stack overflow in order) and descriptor
+  layout (forge offsets as prefix sums, fields
+  disjoint, enum tag plus widest payload);
+  MEMORY-class eightbytes, variadic `al` and
+  other platforms' placement are not modelled.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 

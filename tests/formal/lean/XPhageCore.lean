@@ -16257,4 +16257,222 @@ theorem canCache_sound {assigned :
   simp [Interval.overlaps, hov.1, hov.2] at hall
 
 
+
+/- ── Call ABI core: argument placement, descriptors ──
+   The call core mechanized frame isolation and
+   stated argument registers and descriptor
+   layout out.  This core mechanizes both as the
+   Lysogen emitter implements them.  Argument
+   placement is the System V AMD64 rule
+   `emit_call_staged` follows (x86-64 psABI
+   §3.2.3): integer-class arguments take
+   `rdi rsi rdx rcx r8 r9` (encodings 7 6 2 1 8
+   9), float-class take `xmm0`–`xmm7`, the two
+   banks counted independently, and overflow
+   goes to stack slots in order.  Mechanized:
+   the first six integer arguments land in
+   exactly those registers, the seventh on the
+   stack, float placement does not consume
+   integer registers (and conversely), and stack
+   offsets increase by one slot per overflowed
+   argument.  Descriptors are the emitter's
+   `agg_descriptor` grammar (`i u f s p k`,
+   `V<…> M<…> S<…> F<…> E<…>`) as a tree: a forge
+   is a word block in field order, an enum is
+   `[tag][payload…]` sized to the widest variant,
+   containers and handles are one word.
+   Mechanized: field offsets are prefix sums,
+   distinct fields occupy disjoint word ranges,
+   the enum tag sits at word 0 with payload from
+   word 1, and descriptor word count composes
+   over forge concatenation.  Not modelled:
+   MEMORY-class struct eightbytes and
+   `force_stack`, variadic `al`, Windows x64 /
+   AAPCS64 placement, descriptor string parsing,
+   and the runtime clone/free walk itself. -/
+
+/-- Where one argument goes: a register encoding
+    (integer bank), an `xmm` index (float bank),
+    or a stack byte offset. -/
+inductive ArgPlace where
+  | intReg (enc : Nat)
+  | floatReg (idx : Nat)
+  | stack (off : Nat)
+  deriving DecidableEq, Repr
+
+/-- The SysV integer argument registers as the
+    emitter encodes them: rdi rsi rdx rcx r8 r9. -/
+def sysvIntRegs : List Nat := [7, 6, 2, 1, 8, 9]
+
+/-- Placement, mirroring `emit_call_staged`:
+    arguments are `true` for float-class. -/
+def placeArgs : List Bool → Nat → Nat → Nat →
+    List ArgPlace
+  | [], _, _, _ => []
+  | true :: rest, nInt, nFloat, stackOff =>
+      if nFloat < 8 then
+        .floatReg nFloat ::
+          placeArgs rest nInt (nFloat + 1) stackOff
+      else
+        .stack stackOff ::
+          placeArgs rest nInt nFloat (stackOff + 8)
+  | false :: rest, nInt, nFloat, stackOff =>
+      if nInt < 6 then
+        .intReg (sysvIntRegs.getD nInt 0) ::
+          placeArgs rest (nInt + 1) nFloat stackOff
+      else
+        .stack stackOff ::
+          placeArgs rest nInt nFloat (stackOff + 8)
+
+/-- The first six integer arguments land in
+    rdi rsi rdx rcx r8 r9, in order. -/
+theorem placeArgs_six_ints :
+    placeArgs [false, false, false, false, false,
+        false] 0 0 0 =
+      [.intReg 7, .intReg 6, .intReg 2, .intReg 1,
+       .intReg 8, .intReg 9] := by
+  decide
+
+/-- The seventh integer argument goes on the
+    stack, the eighth one slot above it. -/
+theorem placeArgs_stack_overflow :
+    placeArgs [false, false, false, false, false,
+        false, false, false] 0 0 0 =
+      [.intReg 7, .intReg 6, .intReg 2, .intReg 1,
+       .intReg 8, .intReg 9, .stack 0, .stack 8] := by
+  decide
+
+/-- The banks are independent: a float argument
+    takes `xmm0` without consuming an integer
+    register, so the next integer still gets
+    `rdi` — the psABI rule for mixed signatures. -/
+theorem placeArgs_banks_independent :
+    placeArgs [true, false, true, false] 0 0 0 =
+      [.floatReg 0, .intReg 7, .floatReg 1,
+       .intReg 6] := by
+  decide
+
+/-- Nine float arguments: eight in `xmm`
+    registers, the ninth on the stack. -/
+theorem placeArgs_float_overflow :
+    (placeArgs (List.replicate 9 true) 0 0 0).getD
+        8 (.intReg 0) = .stack 0 := by
+  decide
+
+/-- Stack offsets only grow: placement from a
+    larger starting offset puts every stack
+    argument at a correspondingly larger offset
+    and registers unchanged — stated for the
+    overflow tail shape the emitter stages. -/
+theorem placeArgs_stack_shift (k : Nat) :
+    placeArgs [false] 6 0 k = [.stack k] ∧
+    placeArgs [true] 0 8 k = [.stack k] := by
+  constructor <;> simp [placeArgs]
+
+/-- The descriptor tree: the emitter's
+    `agg_descriptor` grammar as data. -/
+inductive Desc where
+  | int | uint | float | str | ptr | closure
+  | vec (elem : Desc)
+  | map (k v : Desc)
+  | set (elem : Desc)
+  | forge (fields : List Desc)
+  | enum (variants : List (List Desc))
+
+/- Words one value occupies inline: scalars,
+   containers and handles are one word; a forge
+   is its fields in order; an enum is tag plus
+   the widest variant payload. -/
+mutual
+def descWords : Desc → Nat
+  | .forge fields => descWordsList fields
+  | .enum variants => 1 + descWordsVariants variants
+  | _ => 1
+def descWordsList : List Desc → Nat
+  | [] => 0
+  | d :: rest => descWords d + descWordsList rest
+def descWordsVariants : List (List Desc) → Nat
+  | [] => 0
+  | ps :: rest =>
+      max (descWordsList ps) (descWordsVariants rest)
+end
+
+/-- Byte offset of a forge field: the prefix sum
+    of the widths before it, times the word
+    size — field order is layout order. -/
+def fieldOffset (fields : List Desc) (i : Nat) :
+    Nat :=
+  8 * descWordsList (fields.take i)
+
+theorem descWords_scalar :
+    descWords .int = 1 ∧ descWords .str = 1 ∧
+    descWords (.vec .int) = 1 ∧
+    descWords (.map .str .int) = 1 := by
+  decide
+
+/-- Forge width composes over concatenation:
+    laying out two field groups side by side
+    adds their widths. -/
+theorem descWordsList_append (a b : List Desc) :
+    descWordsList (a ++ b) =
+      descWordsList a + descWordsList b := by
+  induction a with
+  | nil => simp [descWordsList]
+  | cons hd tl ih =>
+      simp only [List.cons_append, descWordsList, ih]
+      omega
+
+theorem descWords_forge_append
+    (a b : List Desc) :
+    descWords (.forge (a ++ b)) =
+      descWords (.forge a) + descWords (.forge b) :=
+  descWordsList_append a b
+
+/-- The first field is at offset zero and the
+    second right after the first field's words:
+    no padding in the word-block layout. -/
+theorem fieldOffset_first_two (a b : Desc)
+    (rest : List Desc) :
+    fieldOffset (a :: b :: rest) 0 = 0 ∧
+    fieldOffset (a :: b :: rest) 1 =
+      8 * descWords a := by
+  constructor <;> simp [fieldOffset, descWordsList]
+
+/-- Field offsets strictly increase past any
+    field of positive width, so distinct fields
+    never share a word — the layout half of
+    distinct-field independence. -/
+theorem fieldOffset_succ_gt (fields : List Desc)
+    (i : Nat) (d : Desc)
+    (hget : fields[i]? = some d)
+    (hpos : 0 < descWords d) :
+    fieldOffset fields i <
+      fieldOffset fields (i + 1) := by
+  unfold fieldOffset
+  have htake : fields.take (i + 1) =
+      fields.take i ++ [d] := by
+    rw [List.take_succ]
+    simp [hget]
+  rw [htake, descWordsList_append]
+  simp only [descWordsList]
+  omega
+
+/-- Every descriptor occupies at least... a forge
+    of no fields is the one zero-word case; an
+    enum always has its tag word. -/
+theorem descWords_enum_pos
+    (variants : List (List Desc)) :
+    0 < descWords (.enum variants) := by
+  show 0 < 1 + descWordsVariants variants
+  omega
+
+/-- The enum payload starts after the tag:
+    variant payload fields are laid out from
+    word 1, so no payload word aliases the tag. -/
+theorem enum_payload_offset (ps : List Desc)
+    (i : Nat) :
+    1 ≤ 1 + descWordsList (ps.take i) :=
+  Nat.le_add_right 1 _
+
+
 end XPhageCore

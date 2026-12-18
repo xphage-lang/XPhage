@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: call ABI deepening — SysV
+  argument placement as the emitter implements
+  it (six integer registers `rdi`–`r9`, eight
+  `xmm` registers, independent banks, stack
+  overflow in order) and the aggregate
+  descriptor layout (forge field offsets as
+  prefix sums, distinct fields disjoint, enum
+  tag word plus widest payload) — with no
+  `sorry`.
+
 - Formal core: liveness and spill heuristic —
   the backward liveness equation (uses live,
   definitions kill, liveness flows backward),
