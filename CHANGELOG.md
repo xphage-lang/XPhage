@@ -25,6 +25,15 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: `psc` now carries RC11's reflexive
+  `hb?; (fr ∪ mo); hb?` clause, and all-SC IRIW
+  (independent reads of independent writes) is
+  machine-checked forbidden — SC accesses cannot
+  be observed in opposite orders by two readers —
+  with no `sorry`. `psc` is still not RC11's full
+  `pscbase`/`pscF` pair and no DRF-SC theorem is
+  claimed.
+
 - Formal core: the Lysogen emitter subset now
   includes signed div/mod selection — the panic
   guards (`test rcx, rcx`, `cmp rcx, -1` plus the

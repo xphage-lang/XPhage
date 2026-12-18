@@ -12020,8 +12020,9 @@ def rcPsc (G : RCExec) : Nat → Nat → Prop :=
   RCClos (fun a b =>
     (G.lab a).mode = .sc ∧ (G.lab b).mode = .sc ∧
     ((rcHb G a b ∨ G.mo a b ∨ rcFr G a b) ∨
-     ∃ x y, rcHb G a x ∧
-       (rcFr G x y ∨ G.mo x y) ∧ rcHb G y b))
+     ∃ x y, (x = a ∨ rcHb G a x) ∧
+       (rcFr G x y ∨ G.mo x y) ∧
+       (y = b ∨ rcHb G y b)))
 
 /-- RC11 consistency: well-formed `po`/`rf`/`mo` plus
     the four axioms. -/
@@ -12485,14 +12486,14 @@ theorem rcStoreBufferingScFence {G : RCExec}
     (hsc2 : (G.lab f2).mode = .sc) : False := by
   have e1 : rcPsc G f1 f2 :=
     .base ⟨hsc1, hsc2, Or.inr ⟨rx, wy,
-      .base (Or.inl hpo2),
+      Or.inr (.base (Or.inl hpo2)),
       Or.inl ⟨iy, hstale1, hmo1⟩,
-      .base (Or.inl hpo3)⟩⟩
+      Or.inr (.base (Or.inl hpo3))⟩⟩
   have e2 : rcPsc G f2 f1 :=
     .base ⟨hsc2, hsc1, Or.inr ⟨ry, wx,
-      .base (Or.inl hpo4),
+      Or.inr (.base (Or.inl hpo4)),
       Or.inl ⟨ix, hstale2, hmo2⟩,
-      .base (Or.inl hpo1)⟩⟩
+      Or.inr (.base (Or.inl hpo1))⟩⟩
   exact hG.sc_acyclic f1 (.trans e1 e2)
 
 /-- Atomicity, lost-update form: two RMWs cannot
@@ -12507,6 +12508,50 @@ theorem rcAtomicityLostUpdate {G : RCExec}
     (hmo1 : G.mo init r1) (hmo2 : G.mo r1 r2) :
     False :=
   hG.atomicity hk2 hrf2 ⟨hmo1, hmo2⟩
+
+/-- IRIW (independent reads of independent writes),
+    all-SC, is forbidden: two SC writes, one reader
+    sees the first write but not the second, the
+    other reader sees the second but not the first.
+    A `psc` cycle through the `hb?; fr; hb?` clause —
+    the shape that needs the reflexive ends, and
+    the reason SC accesses appear to execute in one
+    global order. -/
+theorem rcIriwSc {G : RCExec}
+    (hG : RCConsistent G)
+    {wx wy rx1 ry0 ry1 rx0 ix iy : Nat}
+    (hpo1 : G.po rx1 ry0) (hpo2 : G.po ry1 rx0)
+    (hrf1 : G.rf wx rx1) (hrf2 : G.rf iy ry0)
+    (hmo1 : G.mo iy wy)
+    (hrf3 : G.rf wy ry1) (hrf4 : G.rf ix rx0)
+    (hmo2 : G.mo ix wx)
+    (hwwx : rcIsWrite (G.lab wx))
+    (hwwy : rcIsWrite (G.lab wy))
+    (hscx : (G.lab wx).mode = .sc)
+    (hscy : (G.lab wy).mode = .sc)
+    (hscrx : (G.lab rx1).mode = .sc)
+    (hscry : (G.lab ry1).mode = .sc) : False := by
+  have hhb1 : rcHb G wx ry0 :=
+    .trans
+      (.base (Or.inr (rcSw_direct hrf1 hwwx
+        (Or.inr (Or.inr hscx))
+        (Or.inr (Or.inr hscrx)))))
+      (.base (Or.inl hpo1))
+  have hhb2 : rcHb G wy rx0 :=
+    .trans
+      (.base (Or.inr (rcSw_direct hrf3 hwwy
+        (Or.inr (Or.inr hscy))
+        (Or.inr (Or.inr hscry)))))
+      (.base (Or.inl hpo2))
+  have e1 : rcPsc G wx wy :=
+    .base ⟨hscx, hscy, Or.inr ⟨ry0, wy,
+      Or.inr hhb1, Or.inl ⟨iy, hrf2, hmo1⟩,
+      Or.inl rfl⟩⟩
+  have e2 : rcPsc G wy wx :=
+    .base ⟨hscy, hscx, Or.inr ⟨rx0, wx,
+      Or.inr hhb2, Or.inl ⟨ix, hrf4, hmo2⟩,
+      Or.inl rfl⟩⟩
+  exact hG.sc_acyclic wx (.trans e1 e2)
 
 /- ── Lysogen x86_64 emitter subset core ──
    The stack and register cores above mechanize

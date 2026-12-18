@@ -314,8 +314,10 @@ What this is:
   by an acquiring read or acquire fence — and `psc`
   includes the fence clause, so message passing
   through fences, release-sequence message passing,
-  store buffering with SC fences and the atomicity
-  lost-update shape are also machine-checked.
+  store buffering with SC fences, the atomicity
+  lost-update shape and all-SC IRIW (independent
+  reads of independent writes, through `psc`'s
+  `hb?; fr; hb?` clause) are also machine-checked.
   Simplifications stated in the core: the release
   sequence's RMW step omits RC11's program-order
   prefix, and `psc` is not RC11's full
