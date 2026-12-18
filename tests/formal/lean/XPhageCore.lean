@@ -14611,4 +14611,170 @@ theorem rcTso_store_load_dropped {G : RCExec}
   fun h => h.2 ⟨hwa, hrb, hfa, hfb, hloc⟩
 
 
+
+/- ── Lysogen regalloc core: write-through cache ──
+   The emitter's linear-scan allocator (Poletto &
+   Sarkar, TOPLAS 1999) caches int-like values
+   write-through in callee-saved registers: every
+   `store_dest` also writes the register, every
+   `load_operand` reads it, and the frame slot
+   stays coherent for any direct reader.  Spilling
+   is simply not caching.  This core mechanizes
+   the invariant that makes that sound, in the
+   equation style of Rideau & Leroy's regalloc
+   validation (CC 2010): a cached register always
+   equals its slot, a store updates both, a load
+   through the cache returns the slot value, and
+   an uncached (spilled) value is read from its
+   slot — so allocation choices cannot change
+   observable values.  It also mechanizes the
+   allocator's other soundness condition: two
+   live intervals assigned the same register do
+   not overlap.  Not modelled: liveness analysis,
+   the spill heuristic, candidate exclusions
+   (field refs, captures, ref params stay
+   slot-only — the side condition the invariant
+   needs), and callee-saved save/restore. -/
+
+/-- Cache state: frame slots plus, per slot, the
+    register copy if the value is cached. -/
+structure CacheState where
+  slots : Nat → Int
+  cache : Nat → Option Int
+
+/-- The write-through invariant: a cached copy
+    always equals its slot. -/
+def CacheCoherent (s : CacheState) : Prop :=
+  ∀ i v, s.cache i = some v → s.slots i = v
+
+/-- `store_dest` with caching: slot and register
+    are written together. -/
+def cacheStore (s : CacheState) (i : Nat)
+    (v : Int) (cached : Bool) : CacheState :=
+  { slots := xUpdate s.slots i v
+    cache := fun x =>
+      if x = i then
+        (if cached then some v else none)
+      else s.cache x }
+
+/-- `load_operand`: the register if cached, the
+    slot otherwise. -/
+def cacheLoad (s : CacheState) (i : Nat) : Int :=
+  match s.cache i with
+  | some v => v
+  | none => s.slots i
+
+theorem xUpdate_self (slots : Nat → Int) (i : Nat)
+    (v : Int) : xUpdate slots i v i = v := by
+  simp [xUpdate]
+
+theorem xUpdate_other {slots : Nat → Int}
+    {i j : Nat} (h : j ≠ i) (v : Int) :
+    xUpdate slots i v j = slots j := by
+  simp [xUpdate, h]
+
+/-- A cached load returns exactly the slot value:
+    the register is an optimization, never a
+    second source of truth. -/
+theorem cacheLoad_eq_slot {s : CacheState}
+    (h : CacheCoherent s) (i : Nat) :
+    cacheLoad s i = s.slots i := by
+  unfold cacheLoad
+  cases hc : s.cache i with
+  | none => rfl
+  | some v => exact (h i v hc).symm
+
+/-- Write-through store preserves coherence,
+    cached or spilled. -/
+theorem cacheStore_coherent {s : CacheState}
+    (h : CacheCoherent s) (i : Nat) (v : Int)
+    (cached : Bool) :
+    CacheCoherent (cacheStore s i v cached) := by
+  intro j w hj
+  by_cases hji : j = i
+  · subst hji
+    cases cached with
+    | true =>
+      simp only [cacheStore, ite_true] at hj
+      rw [Option.some.injEq] at hj
+      show xUpdate s.slots j v j = w
+      rw [xUpdate_self, hj]
+    | false =>
+      simp only [cacheStore, ite_true] at hj
+      cases hj
+  · have hj' : s.cache j = some w := by
+      simpa only [cacheStore, if_neg hji] using hj
+    show xUpdate s.slots i v j = w
+    rw [xUpdate_other hji]
+    exact h j w hj'
+
+/-- Store then load returns the stored value,
+    whether the value was cached or spilled — the
+    allocation decision is unobservable. -/
+theorem cacheStore_load {s : CacheState}
+    (h : CacheCoherent s) (i : Nat) (v : Int)
+    (cached : Bool) :
+    cacheLoad (cacheStore s i v cached) i = v := by
+  rw [cacheLoad_eq_slot (cacheStore_coherent h i v
+    cached)]
+  exact xUpdate_self s.slots i v
+
+/-- A store to one slot does not disturb a load
+    from another, cached or not. -/
+theorem cacheStore_load_other {s : CacheState}
+    (h : CacheCoherent s) {i j : Nat} (hij : j ≠ i)
+    (v : Int) (cached : Bool) :
+    cacheLoad (cacheStore s i v cached) j =
+      s.slots j := by
+  rw [cacheLoad_eq_slot (cacheStore_coherent h i v
+    cached)]
+  exact xUpdate_other hij v
+
+/-- A live interval over the linearised layout,
+    as the allocator computes it: `[first, last]`. -/
+structure Interval where
+  first : Nat
+  last : Nat
+  deriving DecidableEq, Repr
+
+def Interval.overlaps (a b : Interval) : Prop :=
+  a.first ≤ b.last ∧ b.first ≤ a.last
+
+/-- The allocator's register-reuse condition: an
+    interval may take a register only from an
+    interval that has expired — ended before it
+    starts.  Expired intervals never overlap the
+    interval that reuses their register, which is
+    why reuse cannot clobber a live value. -/
+theorem interval_expired_no_overlap
+    {a b : Interval} (h : a.last < b.first) :
+    ¬ a.overlaps b ∧ ¬ b.overlaps a := by
+  constructor <;> intro hov
+  · exact absurd hov.2 (Nat.not_succ_le_self _ ∘
+      Nat.le_trans (Nat.succ_le_of_lt h))
+  · exact absurd hov.1 (Nat.not_succ_le_self _ ∘
+      Nat.le_trans (Nat.succ_le_of_lt h))
+
+/-- Allocation soundness, packaged: if every pair
+    of intervals sharing a register is
+    non-overlapping, then at any program point at
+    most one live interval holds a given register. -/
+theorem alloc_unique_live
+    {alloc : Interval → Option Nat}
+    (hsound : ∀ a b r, alloc a = some r →
+      alloc b = some r → a ≠ b →
+      ¬ a.overlaps b)
+    {a b : Interval} {r p : Nat}
+    (ha : alloc a = some r) (hb : alloc b = some r)
+    (halive : a.first ≤ p ∧ p ≤ a.last)
+    (hblive : b.first ≤ p ∧ p ≤ b.last) :
+    a = b := by
+  by_cases hne : a = b
+  · exact hne
+  · exact absurd
+      ⟨Nat.le_trans halive.1 hblive.2,
+       Nat.le_trans hblive.1 halive.2⟩
+      (hsound a b r ha hb hne)
+
+
 end XPhageCore

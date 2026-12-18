@@ -605,11 +605,16 @@ What this is not:
   arithmetic. Values are mathematical integers (no 2^64
   wrap); sized extension (`extend_rax` 8/16/32
   signed/unsigned) is modelled with range and
-  boundary theorems. Register allocation, control
-  flow, aggregates, calls, floats/SSE, unsigned
-  the panic paths themselves, the
-  AArch64 emitter and the C++ emitter
-  are outside it. The LLVM core mechanizes the
+  boundary theorems. The linear-scan regalloc core
+  mechanizes the write-through cache invariant (a
+  cached callee-saved register always equals its
+  frame slot, so cached and spilled loads agree)
+  and interval-expiry register reuse; liveness, the
+  spill heuristic and candidate exclusions are not
+  modelled. Control flow beyond structured branch
+  selection, aggregates, calls, floats/SSE, the
+  panic paths themselves, the AArch64 emitter and
+  the C++ emitter are outside it. The LLVM core mechanizes the
   corresponding IR-emission subset (`ConstantInt`,
   `CreateLoad`/`CreateStore` over `alloca` slots,
   `CreateAdd`/`CreateSub`/`CreateMul`/`CreateNeg`

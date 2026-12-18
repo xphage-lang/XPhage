@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the Lysogen linear-scan regalloc
+  core is mechanized — the write-through cache
+  invariant (a cached register always equals its
+  frame slot), store/load through the cache
+  returning exactly the slot value cached or
+  spilled, and expired live intervals never
+  overlapping the interval that reuses their
+  register — with no `sorry`. Liveness, the spill
+  heuristic and candidate exclusions are not
+  modelled.
+
 - Formal core: the x86-TSO compilation-mapping
   core is mechanized — preserved program order is
   program order minus the store-to-load
