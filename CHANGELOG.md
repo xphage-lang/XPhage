@@ -25,6 +25,15 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the Lysogen emitter subset now
+  includes sized extension (`extend_rax` for
+  8/16/32-bit signed and unsigned): unsigned results
+  land in `[0, 2^width)`, signed in
+  `[-2^(width-1), 2^(width-1))`, extension is the
+  identity in range and wraps exactly at the
+  boundary, and the encoding follows the emitter's
+  `movzx`/`movsx`/`movsxd` bytes — with no `sorry`.
+
 - Formal core: panic propagation is mechanized as
   abrupt termination — division/modulo by zero and
   `INT64_MIN / -1` panic, a panicking subexpression

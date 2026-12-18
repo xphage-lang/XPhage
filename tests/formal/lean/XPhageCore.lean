@@ -12606,6 +12606,7 @@ inductive XInstr where
   | negRax                  -- neg_r rax
   | setccCmp (cc : Nat)     -- alu_rr 7,rax,rcx; setcc cc,al; movzx rax,al (fused)
   | divMod (isMod : Bool)   -- panic guards; cqo; idiv rcx (fused)
+  | extendRax (width : Nat) (uns : Bool) -- extend_rax width,uns
   deriving DecidableEq, Repr
 
 /-- Emitter machine state: the accumulator, the
@@ -12638,6 +12639,19 @@ instance (cc : Nat) (a b : Int) :
   unfold ccHolds
   split <;> infer_instance
 
+/-- Sized extension of `rax` (`extend_rax`): keep
+    the low `width` bits, zero-extend for unsigned,
+    sign-extend from bit `width - 1` for signed.
+    Widths the emitter emits: 8, 16, 32 (64 is a
+    no-op there and here). -/
+def extendVal (width : Nat) (uns : Bool)
+    (v : Int) : Int :=
+  if width ≥ 64 then v
+  else
+    let m := v % (2 ^ width : Int)
+    if uns ∨ m < 2 ^ (width - 1) then m
+    else m - 2 ^ width
+
 /-- One modelled instruction.  `alu_rr`/`alu_imm`
     digits are the emitter's: 0 = add, 5 = sub; other
     digits are outside the subset and act as the
@@ -12664,6 +12678,8 @@ def execXInstr (st : XState) : XInstr → XState
       ⟨if isMod then Int.tmod st.rax st.rcx
         else Int.tdiv st.rax st.rcx,
         st.rcx, st.slots⟩
+  | .extendRax width uns =>
+      ⟨extendVal width uns st.rax, st.rcx, st.slots⟩
 
 def execX (st : XState) : List XInstr → XState
   | [] => st
@@ -13081,6 +13097,15 @@ def encodeX : XInstr → List Nat
   | .divMod _ =>
       [0x48, 0x85, 0xC9, 0x48, 0x83, 0xF9, 0xFF,
         0x48, 0x99, 0x48, 0xF7, 0xF9]
+  | .extendRax width uns =>
+      if width ≥ 64 then []
+      else if uns then
+        if width = 32 then [0x89, 0xC0]
+        else if width = 16 then [0x0F, 0xB7, 0xC0]
+        else [0x0F, 0xB6, 0xC0]
+      else if width = 32 then [0x48, 0x63, 0xC0]
+      else if width = 16 then [0x48, 0x0F, 0xBF, 0xC0]
+      else [0x48, 0x0F, 0xBE, 0xC0]
 
 theorem encodeX_movImm64_length (n : Int) :
     (encodeX (.movImm64 n)).length = 10 := by
@@ -13289,6 +13314,98 @@ theorem compileXDivMod_preserves (a b : SExpr)
 theorem divMod_truncates :
     Int.tdiv (-7) 2 = -3 ∧ Int.tmod (-7) 2 = -1 := by
   decide
+
+/-- Sized extension lands in range: unsigned results
+    are in `[0, 2^width)`, signed results in
+    `[-2^(width-1), 2^(width-1))` — the invariant
+    every sized store relies on. -/
+theorem twoPow_pos (n : Nat) :
+    0 < (2 : Int) ^ n := by
+  induction n with
+  | zero => decide
+  | succ n ih =>
+      show 0 < (2 : Int) ^ n * 2
+      exact Int.mul_pos ih (by decide)
+
+theorem extendVal_unsigned_range {width : Nat}
+    (hw : width < 64) (v : Int) :
+    0 ≤ extendVal width true v ∧
+    extendVal width true v < 2 ^ width := by
+  unfold extendVal
+  rw [ite_eq_right (by omega : ¬ width ≥ 64)]
+  dsimp only
+  rw [ite_eq_left (Or.inl rfl)]
+  constructor
+  · exact Int.emod_nonneg v (by have h := twoPow_pos width; omega)
+  · have h := twoPow_pos width
+    have h1 := Int.emod_lt v (b := (2 : Int) ^ width)
+      (by omega)
+    rw [Int.natAbs_of_nonneg (by omega :
+      0 ≤ (2 : Int) ^ width)] at h1
+    exact h1
+
+theorem extendVal_signed_range {width : Nat}
+    (hw : 0 < width) (hw64 : width < 64) (v : Int) :
+    -2 ^ (width - 1) ≤ extendVal width false v ∧
+    extendVal width false v < 2 ^ (width - 1) := by
+  unfold extendVal
+  rw [ite_eq_right (by omega : ¬ width ≥ 64)]
+  dsimp only
+  have hmod0 : 0 ≤ v % (2 ^ width : Int) :=
+    Int.emod_nonneg v (by
+      have h := twoPow_pos width; omega)
+  have hmod1 : v % (2 ^ width : Int) < 2 ^ width := by
+    have h := twoPow_pos width
+    have h1 := Int.emod_lt v (b := (2 : Int) ^ width)
+      (by omega)
+    rw [Int.natAbs_of_nonneg (by omega :
+      0 ≤ (2 : Int) ^ width)] at h1
+    exact h1
+  have hpow : (2 : Int) ^ width =
+      2 * 2 ^ (width - 1) := by
+    calc (2 : Int) ^ width
+        = (2 : Int) ^ ((width - 1) + 1) := by
+          rw [Nat.sub_add_cancel hw]
+      _ = (2 : Int) ^ (width - 1) * 2 := rfl
+      _ = 2 * 2 ^ (width - 1) := Int.mul_comm _ _
+  by_cases h : (false = true) ∨
+      v % (2 ^ width : Int) < 2 ^ (width - 1)
+  · rw [ite_eq_left h]
+    have hlt : v % (2 ^ width : Int) <
+        2 ^ (width - 1) := by
+      rcases h with h | h
+      · cases h
+      · exact h
+    have hnn : (0 : Int) ≤ 2 ^ (width - 1) := by
+      have h2 := twoPow_pos (width - 1); omega
+    exact ⟨by omega, hlt⟩
+  · rw [ite_eq_right h]
+    have hge : ¬ v % (2 ^ width : Int) <
+        2 ^ (width - 1) :=
+      fun hh => h (Or.inr hh)
+    constructor <;> omega
+
+/-- Extension is the identity on values already in
+    the unsigned range, and wraps exactly at the
+    boundary: `200` as `i8` is `-56`, `-1` as `u8`
+    is `255`, `2^31` as `i32` is `-2^31`. -/
+theorem extendVal_examples :
+    extendVal 8 false 200 = -56 ∧
+    extendVal 8 true (-1) = 255 ∧
+    extendVal 32 false 2147483648 = -2147483648 ∧
+    extendVal 16 true 65535 = 65535 ∧
+    extendVal 64 false (-5) = -5 := by
+  decide
+
+theorem extendVal_unsigned_identity {width : Nat}
+    (hw : width < 64) {v : Int}
+    (h0 : 0 ≤ v) (h1 : v < 2 ^ width) :
+    extendVal width true v = v := by
+  unfold extendVal
+  rw [ite_eq_right (by omega : ¬ width ≥ 64)]
+  dsimp only
+  rw [ite_eq_left (Or.inl rfl)]
+  exact Int.emod_eq_of_lt h0 h1
 
 /-- The Lysogen emitter subset agrees with the
     register backend shape: both leave the source

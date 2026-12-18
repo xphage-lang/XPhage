@@ -571,7 +571,9 @@ What this is not:
   register shape, and the byte encoding of the modelled
   instructions follows the emitter's REX/opcode/ModRM
   arithmetic. Values are mathematical integers (no 2^64
-  wrap or sized extension); register allocation, control
+  wrap); sized extension (`extend_rax` 8/16/32
+  signed/unsigned) is modelled with range and
+  boundary theorems. Register allocation, control
   flow, aggregates, calls, floats/SSE, unsigned
   div/mod, the panic paths themselves, the
   AArch64 emitter and the C++ emitter
