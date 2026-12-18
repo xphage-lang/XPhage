@@ -1,0 +1,29 @@
+// Region inference for tuple-element closure chains: the
+// element's field summaries key by index path (`0.score`),
+// so `t.0.score(users)`, an extracted element, a direct
+// tuple literal, a tuple stored as a Vec element and a
+// parameter-field pulse supplied `t.0` all summarise by
+// the agreed non-storing closure.
+forge Handler {
+    score: pulse(Vec<str>) -> int
+}
+pulse via(h: Handler) -> pulse(Vec<str>) -> int {
+    return h.score
+}
+pulse main() {
+    shadow h = spawn Handler { score: |v: Vec<str>| v.len() }
+    shadow t = (h, 7)
+    shadow a = t.0
+    shadow ts = spawn Vec<(Handler, int)> {}
+    ts.push(t)
+    capsule work {
+        atom users = spawn Vec<str> {}
+        users.push("nahid")
+        beam t.0.score(users)
+        beam a.score(users)
+        beam (h, 7).0.score(users)
+        beam ts.get(0).0.score(users)
+        beam via(t.0)(users)
+        beam t.1
+    }
+}

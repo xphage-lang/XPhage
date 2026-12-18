@@ -11120,6 +11120,17 @@ ASTNodePtr SemanticAnalyzer::closure_field_lambda_of(
                          : base->value + "." + field_path;
         base = base->children[0];
     }
+    // Direct tuple literal root: `(h, 7).0.score` —
+    // the literal's index-path summaries resolve the
+    // whole path, like a bound tuple's.
+    if (base && base->kind == NodeKind::TupleExpr) {
+        Symbol tmp;
+        note_field_lambda_literals(tmp, base);
+        auto fit = tmp.field_lambda_literals.find(field_path);
+        if (fit != tmp.field_lambda_literals.end())
+            return fit->second;
+        return nullptr;
+    }
     if (!base || base->kind != NodeKind::CallExpr)
         return nullptr;
     // Vec-element root: `hs.get(0).score` — every element
@@ -11245,6 +11256,7 @@ void SemanticAnalyzer::note_field_lambda_literals(
                 else if (child->kind ==
                              NodeKind::MemberExpr ||
                          child->kind == NodeKind::CallExpr ||
+                         child->kind == NodeKind::TupleExpr ||
                          child->kind ==
                              NodeKind::Identifier) {
                     // A nested field supplied by extraction
@@ -11261,6 +11273,39 @@ void SemanticAnalyzer::note_field_lambda_literals(
             }
         };
         collect(init, "");
+    } else if (init->kind == NodeKind::TupleExpr) {
+        // Tuple element closure chains: `shadow t =
+        // (h, 7)` keys the element's field summaries by
+        // index path (`0.score`), exactly the path
+        // `t.0.score` resolves through, and a closure
+        // element itself under its index (`0`). Tuples
+        // are value copies, so the summary describes
+        // the snapshot the binding holds; reassigning
+        // `t.0` erases and reinstalls under the same
+        // path, and a tuple stored as a Vec/Map element
+        // contributes `0.score` to the element summary
+        // like any other field path.
+        for (size_t i = 0; i < init->children.size();
+             i++) {
+            auto& elem = init->children[i];
+            if (!elem) continue;
+            std::string idx = std::to_string(i);
+            if (elem->kind == NodeKind::LambdaExpr) {
+                sym.field_lambda_literals[idx] = elem;
+                continue;
+            }
+            if (elem->kind == NodeKind::Identifier)
+                if (auto* src =
+                        symtab_.lookup(elem->value))
+                    if (src->lambda_literal)
+                        sym.field_lambda_literals[idx] =
+                            src->lambda_literal;
+            Symbol tmp;
+            note_field_lambda_literals(tmp, elem);
+            for (auto& kv : tmp.field_lambda_literals)
+                sym.field_lambda_literals
+                    [idx + "." + kv.first] = kv.second;
+        }
     } else if (init->kind == NodeKind::Identifier) {
         if (auto* src = symtab_.lookup(init->value))
             sym.field_lambda_literals =

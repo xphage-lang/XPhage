@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Region inference for tuple-element closure chains:
+  a tuple element's field summaries key by index path
+  (`0.score`), so `t.0.score(users)`, an extracted
+  element, a direct tuple literal, a tuple stored as
+  a Vec element and a parameter-field pulse supplied
+  `t.0` all summarise by the agreed closure, and a
+  non-storing one may read a capsule aggregate. A
+  storing tuple-element closure is XP3009 through
+  the same path.
+
 - Formal core: the Lean fragment now mechanizes the
   probe exhaustiveness/usefulness core — a wildcard
   arm or every variant named is exhaustive, a missing

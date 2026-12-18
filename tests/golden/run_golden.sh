@@ -1289,6 +1289,13 @@ check_eq "region inference: Vec-element closure chain reads capsule aggregate" "
 1"
 check_eq "XP3009 capsule aggregate to storing Vec-element closure" "$(err_code "$DIR/memory/err_capsule_closure_vec_elem_storing.xp")" "XP3009"
 check_eq "XP3009 mixed Vec elements lose element closure summary" "$(err_code "$DIR/memory/err_capsule_closure_vec_elem_mixed.xp")" "XP3009"
+check_eq "region inference: tuple-element closure chain reads capsule aggregate" "$(run "$DIR/memory/region_closure_tuple_elem.xp")" "1
+1
+1
+1
+1
+7"
+check_eq "XP3009 capsule aggregate to storing tuple-element closure" "$(err_code "$DIR/memory/err_capsule_closure_tuple_elem_storing.xp")" "XP3009"
 check_eq "region inference: Map-value closure chain reads capsule aggregate" "$(run "$DIR/memory/region_closure_map_elem.xp")" "true
 2
 2
