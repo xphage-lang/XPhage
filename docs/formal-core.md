@@ -232,10 +232,26 @@ What this is:
   a child exactly when both bits hold while a
   `ref`/`mut_ref` alias capture never crosses — the
   auto-trait derivation of the Rustonomicon ("Send
-  and Sync") in this fragment's own form. Generic
-  parameters (trusted leaves, judged at
-  instantiation) and thread semantics are not
-  modelled there. The recursive-type core mechanizes
+  and Sync") in this fragment's own form. Thread
+  semantics is not modelled there. The
+  generic-parameter core mechanizes the trusted-leaf
+  judgement: substitution over type shapes (identity
+  and composition laws) and the summary substitution
+  lemma — summarizing an instantiated type is
+  summarizing the generic body with each parameter's
+  summary replaced by its argument's summary — so
+  judging the concrete argument at the instantiation
+  site is exact, neither optimistic nor pessimistic,
+  and a raw-pointer/`flux` instantiation poisons a
+  body that contains the parameter while a safe
+  instantiation crosses. The generic `map` free
+  theorems (length, identity, composition over an
+  abstract element type) and parametric identity
+  under its stated relation-respect hypothesis are
+  the Reynolds (1983) / Wadler ("Theorems for free!",
+  1989) content in this fragment's own form. Bounds
+  on parameters, type-argument inference and
+  monomorphization are not modelled. The recursive-type core mechanizes
   the coinductive visiting-set case: `mu` binds a
   type variable, the summary unfolds it once with
   the bound variable at the optimistic hypothesis
@@ -333,7 +349,8 @@ What this is not:
   document must not be read as claiming Rust-level proven
   safety for XPhage.
 - **Not the whole language.** Floats, enums, traits,
-  generics, Echo beyond the two-child nursery core above
+  generics beyond the
+  substitution-lemma core above, Echo beyond the two-child nursery core above
   (typed `EchoAgg` results; cancellation only as the
   two-child token core above; channels only as the
   bounded int queue core above, no thread semantics),
@@ -581,6 +598,12 @@ backend implements).
   by mixed move/reference bindings), doc.rust-lang.org
   — the place discipline the partial-move core
   mechanizes in its own form; no code copied.
+- Reynolds, "Types, abstraction and parametric
+  polymorphism", 1983, and Wadler, "Theorems for
+  free!", FPCA 1989 — parametricity; the
+  generic-parameter core mechanizes the substitution
+  lemma and free theorems in its own form, no code
+  copied.
 - Maranget, "Warnings for pattern matching",
   *Journal of Functional Programming* 17(3), 2007 —
   usefulness, exhaustiveness and specialization;

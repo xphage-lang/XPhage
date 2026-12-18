@@ -26,6 +26,23 @@ of the release notes, not an afterthought.
 ### Added
 
 - Formal core: the Lean fragment now mechanizes
+  generic parameters — substitution over type shapes
+  with identity and composition laws, and the
+  summary substitution lemma (summarizing an
+  instantiated type is summarizing the generic body
+  with each parameter's summary replaced by its
+  argument's), so judging the argument at the
+  instantiation site is exact and no instantiation
+  smuggles a raw pointer or `flux` past the summary;
+  plus the generic `map` free theorems and
+  parametric identity under its stated
+  relation-respect hypothesis (Reynolds 1983,
+  Wadler 1989, in the fragment's own form) — with no
+  `sorry`. Still a fragment: bounds, inference and
+  monomorphization are not modelled, and this is
+  not a whole-language proof.
+
+- Formal core: the Lean fragment now mechanizes
   recursive types — `mu` binds a type variable and
   the Send/Sync summary unfolds it once under the
   coinductive visiting-set hypothesis `(true,

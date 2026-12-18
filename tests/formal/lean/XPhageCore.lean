@@ -149,8 +149,19 @@ fields/elements by conjunction, a raw pointer or
 is Send but never Sync, `ref T` is Send exactly when
 `T` is Sync and `mut_ref T` never Sync; the auto-trait
 derivation of the Rustonomicon, in this fragment's
-own form, with generic parameters the compiler's
-trusted-leaf case, not modelled there), and the
+own form), and the generic-parameter core
+(substitution over type shapes with identity and
+composition laws, and the summary substitution
+lemma: summarizing an instantiated type is
+summarizing the generic body with each parameter's
+summary replaced by its argument's, so judging the
+argument at the instantiation site is exact and no
+instantiation smuggles a raw pointer or `flux` past
+the summary; plus the generic `map` free theorems
+and parametric identity under its stated
+relation-respect hypothesis — Reynolds 1983,
+Wadler 1989, in this fragment's own form; bounds,
+inference and monomorphization are not modelled), and the
 recursive-type core (`mu` binds a type variable, the
 summary unfolds it once under the coinductive
 visiting-set hypothesis `(true, true)` — structural
@@ -8496,6 +8507,216 @@ theorem recursive_value_example :
     rLength (rMap (· + 1)
       (.cons 1 (.cons 2 .nil))) = 2 :=
   ⟨by decide, by decide⟩
+
+
+
+
+/- ── Generic-parameter core ──
+   A generic pulse or forge is checked once with its
+   type parameter abstract and instantiated at each
+   use site: the compiler treats a bare parameter as
+   a trusted leaf for the Send/Sync summary and
+   judges the concrete argument where the generic is
+   instantiated (a generic `own T` moves exactly
+   when the instantiated `T` is an aggregate — the
+   scalar instantiation copies).  The mechanized
+   content is the substitution lemma: summarizing an
+   instantiated type is summarizing the generic body
+   with each parameter's summary replaced by its
+   argument's summary, so no instantiation can
+   smuggle a raw pointer or `flux` past the summary
+   and no safe instantiation is rejected for the
+   parameter's sake.  That is the parametric reading
+   of generics (Reynolds, "Types, abstraction and
+   parametric polymorphism", 1983; Wadler, "Theorems
+   for free!", FPCA 1989: a generic definition cannot
+   inspect its parameter, so its behaviour is uniform
+   in the instantiation), in this fragment's own
+   form: substitution over type shapes, its identity
+   and composition laws, the summary substitution
+   lemma, and the free theorems for generic `map`
+   over a `Vec` (length preserved, identity and
+   composition — the element type is never inspected).
+   Bounds/traits on parameters, inference of type
+   arguments and monomorphization are not modelled. -/
+
+/-- A type shape with generic parameters: `param n`
+    is the n-th type parameter, `app` is one generic
+    container layer (`Vec<T>`, `Option<T>`, a generic
+    forge instantiation). -/
+inductive GType where
+  | scalar
+  | rawPtr
+  | flux
+  | closure
+  | syncLeaf
+  | param (n : Nat)
+  | ref (inner : GType)
+  | mutRef (inner : GType)
+  | app (inner : GType)
+  | pair (a b : GType)
+  deriving DecidableEq, Repr
+
+/-- Instantiation: replace each parameter by its
+    argument type. -/
+def gSubst (σ : Nat → GType) : GType → GType
+  | .scalar => .scalar
+  | .rawPtr => .rawPtr
+  | .flux => .flux
+  | .closure => .closure
+  | .syncLeaf => .syncLeaf
+  | .param n => σ n
+  | .ref inner => .ref (gSubst σ inner)
+  | .mutRef inner => .mutRef (gSubst σ inner)
+  | .app inner => .app (gSubst σ inner)
+  | .pair a b => .pair (gSubst σ a) (gSubst σ b)
+
+/-- Instantiating with the parameters themselves
+    changes nothing. -/
+theorem gSubst_id (t : GType) :
+    gSubst GType.param t = t := by
+  induction t with
+  | scalar => rfl
+  | rawPtr => rfl
+  | flux => rfl
+  | closure => rfl
+  | syncLeaf => rfl
+  | param n => rfl
+  | ref inner ih => simp [gSubst, ih]
+  | mutRef inner ih => simp [gSubst, ih]
+  | app inner ih => simp [gSubst, ih]
+  | pair a b iha ihb => simp [gSubst, iha, ihb]
+
+/-- Instantiation composes: instantiating a generic
+    definition and then instantiating the result is
+    one instantiation with composed arguments — the
+    nested-generic call-site rule. -/
+theorem gSubst_comp (σ τ : Nat → GType) (t : GType) :
+    gSubst σ (gSubst τ t) =
+    gSubst (fun n => gSubst σ (τ n)) t := by
+  induction t with
+  | scalar => rfl
+  | rawPtr => rfl
+  | flux => rfl
+  | closure => rfl
+  | syncLeaf => rfl
+  | param n => rfl
+  | ref inner ih => simp [gSubst, ih]
+  | mutRef inner ih => simp [gSubst, ih]
+  | app inner ih => simp [gSubst, ih]
+  | pair a b iha ihb => simp [gSubst, iha, ihb]
+
+/-- The two-bit summary with parameters read from an
+    environment: a bare parameter is exactly as
+    Send/Sync as its argument will be — the trusted
+    leaf, made explicit. -/
+def gSummary (env : Nat → Bool × Bool) :
+    GType → Bool × Bool
+  | .scalar => (true, true)
+  | .rawPtr => (false, false)
+  | .flux => (false, false)
+  | .closure => (true, false)
+  | .syncLeaf => (true, true)
+  | .param n => env n
+  | .ref inner =>
+      ((gSummary env inner).2, (gSummary env inner).2)
+  | .mutRef inner =>
+      ((gSummary env inner).1, false)
+  | .app inner => gSummary env inner
+  | .pair a b =>
+      ((gSummary env a).1 && (gSummary env b).1,
+       (gSummary env a).2 && (gSummary env b).2)
+
+/-- The substitution lemma: summarizing an
+    instantiated type is summarizing the generic body
+    with each parameter's summary replaced by its
+    argument's summary.  Judging the argument at the
+    instantiation site is therefore exact — neither
+    optimistic nor pessimistic. -/
+theorem gSummary_subst (env : Nat → Bool × Bool)
+    (σ : Nat → GType) (t : GType) :
+    gSummary env (gSubst σ t) =
+    gSummary (fun n => gSummary env (σ n)) t := by
+  induction t with
+  | scalar => rfl
+  | rawPtr => rfl
+  | flux => rfl
+  | closure => rfl
+  | syncLeaf => rfl
+  | param n => rfl
+  | ref inner ih => simp [gSubst, gSummary, ih]
+  | mutRef inner ih => simp [gSubst, gSummary, ih]
+  | app inner ih => simp [gSubst, gSummary, ih]
+  | pair a b iha ihb =>
+      simp [gSubst, gSummary, iha, ihb]
+
+/-- A generic container crosses exactly when its
+    element argument does, at every instantiation. -/
+theorem gApp_summary (env : Nat → Bool × Bool)
+    (σ : Nat → GType) :
+    gSummary env (gSubst σ (.app (.param 0))) =
+    gSummary env (σ 0) := rfl
+
+/-- No instantiation smuggles poison: instantiating
+    any parameter with a raw pointer (or `flux`)
+    poisons a generic body that actually contains
+    that parameter in a summary-reading position —
+    here, a forge field.  The safe instantiation of
+    the same body crosses freely. -/
+theorem generic_instantiation_example :
+    gSummary (fun _ => (true, true))
+      (gSubst (fun _ => .rawPtr)
+        (.pair .scalar (.app (.param 0)))) =
+        (false, false) ∧
+    gSummary (fun _ => (true, true))
+      (gSubst (fun _ => .flux)
+        (.pair .scalar (.param 0))) =
+        (false, false) ∧
+    gSummary (fun _ => (true, true))
+      (gSubst (fun _ => .scalar)
+        (.pair .scalar (.app (.param 0)))) =
+        (true, true) ∧
+    gSummary (fun _ => (true, true))
+      (gSubst (fun _ => .closure) (.param 0)) =
+        (true, false) :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- The generic `map` free theorems (Wadler): a
+    parametric map cannot inspect elements, so it
+    preserves length, maps identity to identity and
+    composes — for every element type at once, which
+    is why the theorems are stated over an abstract
+    element type here. -/
+theorem gMap_length {α β : Type} (f : α → β)
+    (xs : List α) :
+    (xs.map f).length = xs.length :=
+  List.length_map f
+
+theorem gMap_id {α : Type} (xs : List α) :
+    xs.map id = xs := List.map_id xs
+
+theorem gMap_comp {α β γ : Type} (f : β → γ)
+    (g : α → β) (xs : List α) :
+    xs.map (f ∘ g) = (xs.map g).map f :=
+  (List.map_map).symm
+
+/-- Parametric identity: a relation-respecting
+    generic `T -> T` is the identity on related
+    inputs — Reynolds' abstraction theorem in the
+    one case the fragment needs (a generic pulse
+    returning its parameter unchanged cannot
+    fabricate or transform a value it cannot
+    inspect).  Relation-respect is the hypothesis
+    parametricity supplies; it is stated, not
+    assumed silently. -/
+theorem parametric_id {α : Type}
+    (f : ∀ (γ : Type), γ → γ)
+    (hrel : ∀ (γ δ : Type) (R : γ → δ → Prop)
+      (x : γ) (y : δ), R x y → R (f γ x) (f δ y))
+    (a : α) : f α a = a := by
+  have h := hrel α α (fun x y => x = a ∧ y = a)
+    a a ⟨rfl, rfl⟩
+  exact h.1
 
 
 end XPhageCore
