@@ -49,7 +49,12 @@ What this is:
   idempotence — the finite-set insert/erase membership
   laws, Nipkow & Paulson, TPHOLs 2005 — are proved;
   generic element types and the surface add/remove
-  return values are not modelled) aggregates
+  return values are not modelled; the stdlib
+  collection algebra around them — set
+  union/intersect/diff/subset membership laws,
+  vec filter/fold/take/drop/zip/reverse/contains —
+  is mechanized in the collections core at the end
+  of the file) aggregates
   tagged with their allocating capsule depth,
   let/sequence/if, push/len, probe on int (first-match arms
   plus wildcard, join bound the max of the arms), while with

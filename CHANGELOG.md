@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the remaining collections/stdlib
+  surface is mechanized — set union/intersect/diff
+  membership laws (disjunction/conjunction/negation,
+  diff and intersect partition the first set),
+  subset reflexivity and union/intersect bounds,
+  vec filter (membership, length, conjunction of
+  predicates), fold over concatenation, take/drop
+  split, zip length and first projection, reverse
+  and contains — with no `sorry`. Still a fragment:
+  generic element types beyond `int`, sorting and
+  the string/math stdlib are not modelled.
+
 - Formal core: the generational-handle core now
   mechanizes the write side — `world_set` /
   `world_update` through a live handle write exactly

@@ -9314,4 +9314,239 @@ theorem handle_set_example :
     worldSetSlots 1 w.1 2 0 1 99 = w.1 :=
   ⟨by decide, by decide, by decide, by decide⟩
 
+
+
+/- ── Remaining collections / stdlib core ──
+   The collection cores above cover Vec get/set, Map
+   set/get/remove and Set add/has/remove.  The stdlib
+   surface around them (`library/collections`:
+   `set_union`, `set_intersect`, `set_diff`,
+   `set_is_subset`, `vec_filter`, `vec_fold`,
+   `vec_take`/`vec_drop`, `vec_zip`, `vec_reversed`,
+   `vec_contains`) is the same finite-set / list
+   algebra one level up: membership in a union is
+   disjunction, in an intersection conjunction, in a
+   difference conjunction with negation (the
+   finite-set laws of Nipkow & Paulson, TPHOLs 2005,
+   in this fragment's list form), filter keeps
+   exactly the elements satisfying the predicate,
+   take/drop split a Vec without loss or reordering,
+   and zip pairs up to the shorter length.  Generic
+   element types beyond `int`, sorting order and the
+   string/math stdlib surfaces are not modelled. -/
+
+/-- `set_union`: normalised concatenation. -/
+def setUnion (a b : List Int) : List Int :=
+  setNorm (a ++ b)
+
+theorem setUnion_mem {a b : List Int} {y : Int} :
+    y ∈ setUnion a b ↔ y ∈ a ∨ y ∈ b := by
+  simp [setUnion, setNorm_mem, List.mem_append]
+
+theorem setUnion_nodup (a b : List Int) :
+    (setUnion a b).Nodup :=
+  setNorm_nodup _
+
+/-- Union membership commutes and is idempotent:
+    the algebra does not depend on argument order or
+    repetition, only on membership. -/
+theorem setUnion_mem_comm {a b : List Int} {y : Int} :
+    y ∈ setUnion a b ↔ y ∈ setUnion b a := by
+  simp [setUnion_mem, or_comm]
+
+theorem setUnion_self_mem {a : List Int} {y : Int} :
+    y ∈ setUnion a a ↔ y ∈ a := by
+  simp [setUnion_mem]
+
+/-- `set_intersect`: keep the elements of the first
+    set that the second contains. -/
+def setInter (a b : List Int) : List Int :=
+  a.filter (fun x => setMem b x)
+
+theorem setInter_mem {a b : List Int} {y : Int} :
+    y ∈ setInter a b ↔ y ∈ a ∧ y ∈ b := by
+  simp [setInter, setMem_iff]
+
+theorem setInter_nodup {a b : List Int}
+    (h : a.Nodup) : (setInter a b).Nodup :=
+  h.filter _
+
+/-- `set_diff`: keep the elements of the first set
+    that the second does not contain. -/
+def setDiff (a b : List Int) : List Int :=
+  a.filter (fun x => !setMem b x)
+
+theorem setDiff_mem {a b : List Int} {y : Int} :
+    y ∈ setDiff a b ↔ y ∈ a ∧ y ∉ b := by
+  simp only [setDiff, List.mem_filter]
+  constructor
+  · rintro ⟨hy, hm⟩
+    exact ⟨hy, fun hb =>
+      by rw [setMem_iff.mpr hb] at hm; simp at hm⟩
+  · rintro ⟨hy, hb⟩
+    refine ⟨hy, ?_⟩
+    by_cases hm : setMem b y = true
+    · exact absurd (setMem_iff.mp hm) hb
+    · simpa using hm
+
+/-- Difference and intersection partition the first
+    set: every element is in exactly one of them. -/
+theorem setDiff_inter_partition {a b : List Int}
+    {y : Int} (hy : y ∈ a) :
+    (y ∈ setDiff a b ∧ y ∉ setInter a b) ∨
+    (y ∈ setInter a b ∧ y ∉ setDiff a b) := by
+  by_cases hb : y ∈ b
+  · exact Or.inr ⟨setInter_mem.mpr ⟨hy, hb⟩,
+      fun h => (setDiff_mem.mp h).2 hb⟩
+  · exact Or.inl ⟨setDiff_mem.mpr ⟨hy, hb⟩,
+      fun h => hb (setInter_mem.mp h).2⟩
+
+/-- `set_is_subset`: every element of the first set
+    is in the second. -/
+def setSubset (a b : List Int) : Bool :=
+  a.all (fun x => setMem b x)
+
+theorem setSubset_iff {a b : List Int} :
+    setSubset a b = true ↔
+    ∀ y ∈ a, y ∈ b := by
+  unfold setSubset
+  rw [List.all_eq_true]
+  constructor
+  · intro h y hy
+    exact setMem_iff.mp (h y hy)
+  · intro h y hy
+    exact setMem_iff.mpr (h y hy)
+
+theorem setSubset_refl (a : List Int) :
+    setSubset a a = true :=
+  setSubset_iff.mpr (fun _ hy => hy)
+
+theorem setSubset_union_left (a b : List Int) :
+    setSubset a (setUnion a b) = true :=
+  setSubset_iff.mpr (fun _ hy =>
+    setUnion_mem.mpr (Or.inl hy))
+
+theorem setSubset_inter_left {a b : List Int} :
+    setSubset (setInter a b) a = true :=
+  setSubset_iff.mpr (fun _ hy =>
+    (setInter_mem.mp hy).1)
+
+/-- `vec_filter`: keep exactly the elements the
+    predicate accepts, in order. -/
+def vecFilter (p : Int → Bool) (xs : List Int) :
+    List Int :=
+  xs.filter p
+
+theorem vecFilter_mem {p : Int → Bool}
+    {xs : List Int} {y : Int} :
+    y ∈ vecFilter p xs ↔ y ∈ xs ∧ p y = true := by
+  simp [vecFilter]
+
+theorem vecFilter_length_le (p : Int → Bool)
+    (xs : List Int) :
+    (vecFilter p xs).length ≤ xs.length :=
+  List.length_filter_le p xs
+
+/-- Filtering with a predicate that accepts
+    everything is the identity; filtering twice is
+    filtering by the conjunction. -/
+theorem vecFilter_all {p : Int → Bool}
+    {xs : List Int} (h : ∀ y ∈ xs, p y = true) :
+    vecFilter p xs = xs := by
+  unfold vecFilter
+  exact List.filter_eq_self.mpr h
+
+theorem vecFilter_filter (p q : Int → Bool)
+    (xs : List Int) :
+    vecFilter p (vecFilter q xs) =
+    vecFilter (fun y => q y && p y) xs := by
+  unfold vecFilter
+  rw [List.filter_filter]
+  apply List.filter_congr
+  intro y _
+  simp [Bool.and_comm]
+
+/-- `vec_fold`: left fold over the Vec.  Folding a
+    concatenation is folding the second part from
+    the first part's result — the chunking law. -/
+def vecFold (f : Int → Int → Int) (init : Int)
+    (xs : List Int) : Int :=
+  xs.foldl f init
+
+theorem vecFold_append (f : Int → Int → Int)
+    (init : Int) (xs ys : List Int) :
+    vecFold f init (xs ++ ys) =
+    vecFold f (vecFold f init xs) ys := by
+  simp [vecFold, List.foldl_append]
+
+theorem vecFold_sum (xs : List Int) :
+    vecFold (· + ·) 0 xs = xs.sum := by
+  have aux : ∀ (init : Int) (ys : List Int),
+      ys.foldl (· + ·) init = init + ys.sum := by
+    intro init ys
+    induction ys generalizing init with
+    | nil => simp
+    | cons y ys ih =>
+        simp only [List.foldl_cons, ih, List.sum_cons]
+        omega
+  unfold vecFold
+  rw [aux]
+  simp
+
+/-- `vec_take` / `vec_drop`: the split is lossless
+    and order-preserving, at every split point. -/
+theorem vecTake_drop_append (n : Nat)
+    (xs : List Int) :
+    xs.take n ++ xs.drop n = xs :=
+  List.take_append_drop n xs
+
+theorem vecTake_length (n : Nat) (xs : List Int) :
+    (xs.take n).length = min n xs.length :=
+  List.length_take
+
+/-- `vec_zip`: pairs up to the shorter length, and
+    unzipping the pairs recovers both prefixes. -/
+theorem vecZip_length (xs ys : List Int) :
+    (xs.zip ys).length = min xs.length ys.length :=
+  List.length_zip
+
+theorem vecZip_fst (xs ys : List Int) :
+    (xs.zip ys).map Prod.fst =
+    xs.take ys.length := by
+  induction xs generalizing ys with
+  | nil => simp
+  | cons x xs ih =>
+      cases ys with
+      | nil => rfl
+      | cons y ys =>
+          simp [List.zip_cons_cons, ih]
+
+/-- `vec_reversed` and `vec_contains`: reversal
+    preserves length and membership. -/
+theorem vecReverse_length (xs : List Int) :
+    xs.reverse.length = xs.length :=
+  List.length_reverse
+
+theorem vecReverse_mem {xs : List Int} {y : Int} :
+    y ∈ xs.reverse ↔ y ∈ xs :=
+  List.mem_reverse
+
+theorem vecContains_iff {xs : List Int} {y : Int} :
+    xs.contains y = true ↔ y ∈ xs := by
+  simp
+
+/-- The collections example: union/intersect/diff
+    on concrete sets, filter/fold/zip on a Vec. -/
+theorem collections_example :
+    setSubset [1, 2] (setUnion [1, 2] [2, 3]) =
+        true ∧
+    setInter [1, 2, 3] [2, 3, 4] = [2, 3] ∧
+    setDiff [1, 2, 3] [2] = [1, 3] ∧
+    vecFilter (fun y => y % 2 == 0) [1, 2, 3, 4] =
+        [2, 4] ∧
+    vecFold (· + ·) 0 [1, 2, 3] = 6 ∧
+    ([1, 2, 3].zip [10, 20]).length = 2 :=
+  ⟨by decide, by decide, by decide, by decide,
+   by decide, by decide⟩
+
 end XPhageCore
