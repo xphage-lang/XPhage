@@ -1,6 +1,6 @@
 # XPhage Language Manual
 
-Status: v0.3.2. Everything described as working in this manual is
+Status: v0.3.3. Everything described as working in this manual is
 covered by the golden test suite (`tests/golden/`, currently
 483 transpiler / 484 LLVM / 483 XIL checks, all passing; the
 same suite on Lysogen: 483 checks, 477 output-parity plus 6
