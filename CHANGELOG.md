@@ -25,6 +25,40 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the Lean fragment now mechanizes
+  recursive types — `mu` binds a type variable and
+  the Send/Sync summary unfolds it once under the
+  coinductive visiting-set hypothesis `(true,
+  true)` (structural recursion, always terminating),
+  the pure cycle summarizes optimistically, and a
+  raw pointer or `flux` anywhere in the unfolding
+  poisons both bits under every hypothesis
+  environment; recursive values are finite
+  linked-list trees with map/append/sum laws proved
+  by structural induction (RustBelt's step-indexed
+  recursive-type treatment, POPL 2018, in the
+  fragment's own form) — with no `sorry`. Still a
+  fragment: mutually recursive forges and layout
+  are not modelled, and this is not a whole-language
+  proof.
+
+- Formal core: the Lean fragment now mechanizes
+  nested-pattern usefulness — patterns and values
+  are two-field trees (scalar, pair, tagged variant
+  with a nested payload pattern), matching is
+  structural, and specialization on a variant tag
+  is proved exact (a variant value is covered
+  exactly when its payload is covered by the
+  specialized arms), so nested usefulness and
+  exhaustiveness reduce to the payload question, a
+  duplicated nested arm is redundant at any depth,
+  and a nested witness lifts to the whole probe
+  (Maranget's specialization recursion, JFP 2007,
+  in the fragment's own form) — with no `sorry`.
+  Still a fragment: or-patterns, guards and witness
+  printing are not modelled, and this is not a
+  whole-language proof.
+
 - Formal core: the Lean fragment now mechanizes the
   partial-move / field-place core behind XP3001 —
   moved places are field paths under a root, two

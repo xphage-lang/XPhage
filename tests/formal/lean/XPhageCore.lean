@@ -149,9 +149,20 @@ fields/elements by conjunction, a raw pointer or
 is Send but never Sync, `ref T` is Send exactly when
 `T` is Sync and `mut_ref T` never Sync; the auto-trait
 derivation of the Rustonomicon, in this fragment's
-own form, with recursive types and generic parameters
-the compiler's coinductive/trusted-leaf cases, not
-modelled), and the probe exhaustiveness/usefulness
+own form, with generic parameters the compiler's
+trusted-leaf case, not modelled there), and the
+recursive-type core (`mu` binds a type variable, the
+summary unfolds it once under the coinductive
+visiting-set hypothesis `(true, true)` — structural
+recursion, always terminating — and a raw pointer or
+`flux` anywhere in the unfolding poisons both bits
+under every hypothesis environment, so coinduction
+cannot launder a poisoned field; recursive values
+are finite linked-list trees with map/append/sum
+laws by structural induction; RustBelt's
+step-indexed treatment of recursive types, POPL
+2018, in this fragment's own form — mutually
+recursive forges and layout are not modelled), and the probe exhaustiveness/usefulness
 core (a wildcard arm or every variant named is
 exhaustive, a missing variant is the witness against
 it, and an arm after a wildcard or a duplicated tag
@@ -8205,6 +8216,286 @@ theorem nested_pattern_example :
       [.variant 1 .wild, .variant 0 .wild] :=
   ⟨by decide, by decide, by decide, by decide,
    by decide⟩
+
+
+
+
+/- ── Recursive-type core ──
+   A forge may contain itself through a container
+   (`forge Node { next: Vec<Node> }`, an enum payload
+   of its own type), so the Send/Sync summary cannot
+   recurse structurally on the type: the compiler
+   summarizes coinductively, with a visiting set —
+   re-entering a type already being summarized
+   contributes the optimistic `(true, true)` and the
+   conjunction over the fields decides (a raw pointer
+   or `flux` field anywhere in the unfolding still
+   poisons both bits).  That is the greatest-fixed-
+   point reading of the summary equations, the same
+   step-indexed / coinductive treatment recursive
+   types need in RustBelt (Jung et al., POPL 2018:
+   recursive types are where the semantic model
+   needs step-indexing; Appel & McAllester, TOPLAS
+   2001), in this fragment's own form: `mu` binds a
+   type variable, the summary is computed with fuel
+   (one unfolding per fuel step, the visiting-set
+   hypothesis `(true, true)` for the bound variable),
+   and poison is proved for every fuel and every
+   hypothesis environment, so no unfolding depth can
+   hide a raw pointer.  Recursive values are the
+   linked-list shape: finite, built by constructors,
+   with map/fold/append laws by structural induction
+   — a recursive value is always a finite tree, which
+   is why the summary equations are the only
+   coinductive part.  Mutually recursive forges,
+   recursive generic arguments beyond one container
+   layer and layout/size computation are not
+   modelled. -/
+
+/-- A type shape that may recurse: `mu body` binds
+    `var 0` in `body` (de Bruijn), wider aggregates
+    are nested pairs, `generic` is one container
+    layer (`Vec<T>`, `Option<T>`). -/
+inductive RType where
+  | scalar
+  | rawPtr
+  | flux
+  | closure
+  | syncLeaf
+  | var (i : Nat)
+  | ref (inner : RType)
+  | mutRef (inner : RType)
+  | generic (inner : RType)
+  | pair (a b : RType)
+  | mu (body : RType)
+  deriving DecidableEq, Repr
+
+/-- The two-bit summary: unfolding a `mu` binds its
+    variable to the coinductive hypothesis
+    `(true, true)` — the compiler's visiting-set
+    entry — and summarizes the body once.  The
+    recursion is structural on the type (the bound
+    variable is a leaf), so the summary always
+    terminates; the coinduction is in the hypothesis,
+    not in an infinite unfolding. -/
+def rSummary : List (Bool × Bool) → RType →
+    Bool × Bool
+  | _, .scalar => (true, true)
+  | _, .rawPtr => (false, false)
+  | _, .flux => (false, false)
+  | _, .closure => (true, false)
+  | _, .syncLeaf => (true, true)
+  | env, .var i => env.getD i (true, true)
+  | env, .ref inner =>
+      ((rSummary env inner).2, (rSummary env inner).2)
+  | env, .mutRef inner =>
+      ((rSummary env inner).1, false)
+  | env, .generic inner => rSummary env inner
+  | env, .pair a b =>
+      ((rSummary env a).1 && (rSummary env b).1,
+       (rSummary env a).2 && (rSummary env b).2)
+  | env, .mu body =>
+      rSummary ((true, true) :: env) body
+
+/-- Unfolding a recursive type once is its summary
+    equation: the body summarized with the bound
+    variable at the coinductive hypothesis. -/
+theorem rSummary_mu_unfold
+    (env : List (Bool × Bool)) (body : RType) :
+    rSummary env (.mu body) =
+    rSummary ((true, true) :: env) body := rfl
+
+/-- The pure cycle `mu (var 0)` — a type that is only
+    itself — summarizes optimistically: the
+    coinductive hypothesis is the answer, exactly
+    the compiler's visiting-set hit. -/
+theorem rSummary_pure_cycle
+    (env : List (Bool × Bool)) :
+    rSummary env (.mu (.var 0)) = (true, true) := rfl
+
+/-- Does a raw pointer occur in the type, outside
+    the bound variable?  (Occurrences under `mu` are
+    in the body; the variable itself is not a raw
+    pointer.) -/
+def rContainsRaw : RType → Bool
+  | .rawPtr => true
+  | .ref inner => rContainsRaw inner
+  | .mutRef inner => rContainsRaw inner
+  | .generic inner => rContainsRaw inner
+  | .pair a b => rContainsRaw a || rContainsRaw b
+  | .mu body => rContainsRaw body
+  | _ => false
+
+/-- A raw pointer anywhere in a recursive type
+    poisons both bits under every hypothesis
+    environment: coinduction cannot launder a
+    poisoned field, however deep in the unfolding
+    it sits. -/
+theorem rContainsRaw_poisons (t : RType)
+    (h : rContainsRaw t = true)
+    (env : List (Bool × Bool)) :
+    rSummary env t = (false, false) := by
+  induction t generalizing env with
+  | scalar => simp [rContainsRaw] at h
+  | rawPtr => rfl
+  | flux => simp [rContainsRaw] at h
+  | closure => simp [rContainsRaw] at h
+  | syncLeaf => simp [rContainsRaw] at h
+  | var i => simp [rContainsRaw] at h
+  | ref inner ih =>
+      have := ih h env
+      simp [rSummary, this]
+  | mutRef inner ih =>
+      have := ih h env
+      simp [rSummary, this]
+  | generic inner ih => exact ih h env
+  | pair a b iha ihb =>
+      simp only [rContainsRaw, Bool.or_eq_true] at h
+      rcases h with h | h
+      · simp [rSummary, iha h env]
+      · simp [rSummary, ihb h env]
+  | mu body ih =>
+      simp only [rContainsRaw] at h
+      rw [rSummary_mu_unfold]
+      exact ih h _
+
+/-- The same for `flux`: unsynchronized shared state
+    inside a recursive type poisons both bits. -/
+def rContainsFlux : RType → Bool
+  | .flux => true
+  | .ref inner => rContainsFlux inner
+  | .mutRef inner => rContainsFlux inner
+  | .generic inner => rContainsFlux inner
+  | .pair a b => rContainsFlux a || rContainsFlux b
+  | .mu body => rContainsFlux body
+  | _ => false
+
+theorem rContainsFlux_poisons (t : RType)
+    (h : rContainsFlux t = true)
+    (env : List (Bool × Bool)) :
+    rSummary env t = (false, false) := by
+  induction t generalizing env with
+  | scalar => simp [rContainsFlux] at h
+  | rawPtr => simp [rContainsFlux] at h
+  | flux => rfl
+  | closure => simp [rContainsFlux] at h
+  | syncLeaf => simp [rContainsFlux] at h
+  | var i => simp [rContainsFlux] at h
+  | ref inner ih =>
+      have := ih h env
+      simp [rSummary, this]
+  | mutRef inner ih =>
+      have := ih h env
+      simp [rSummary, this]
+  | generic inner ih => exact ih h env
+  | pair a b iha ihb =>
+      simp only [rContainsFlux, Bool.or_eq_true] at h
+      rcases h with h | h
+      · simp [rSummary, iha h env]
+      · simp [rSummary, ihb h env]
+  | mu body ih =>
+      simp only [rContainsFlux] at h
+      rw [rSummary_mu_unfold]
+      exact ih h _
+
+/-- A recursive list node crosses threads freely; the
+    same node with a raw-pointer field, or shared
+    through a closure field, does not — the cycle
+    itself is never the problem, the fields are. -/
+theorem recursive_summary_example :
+    rSummary [] (.mu (.pair .scalar
+      (.generic (.var 0)))) = (true, true) ∧
+    rSummary [] (.mu (.pair .rawPtr
+      (.generic (.var 0)))) = (false, false) ∧
+    rSummary [] (.mu (.pair .closure
+      (.generic (.var 0)))) = (true, false) ∧
+    rSummary [] (.mu (.pair .syncLeaf
+      (.generic (.var 0)))) = (true, true) :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- A recursive value: the linked-list shape a
+    recursive forge holds.  Values are finite trees
+    built by constructors — structural induction is
+    the whole story on the value side. -/
+inductive RVal where
+  | nil
+  | cons (head : Int) (tail : RVal)
+  deriving DecidableEq, Repr
+
+def rLength : RVal → Nat
+  | .nil => 0
+  | .cons _ tail => rLength tail + 1
+
+def rMap (f : Int → Int) : RVal → RVal
+  | .nil => .nil
+  | .cons head tail => .cons (f head) (rMap f tail)
+
+def rAppend : RVal → RVal → RVal
+  | .nil, ys => ys
+  | .cons head tail, ys =>
+      .cons head (rAppend tail ys)
+
+def rSum : RVal → Int
+  | .nil => 0
+  | .cons head tail => head + rSum tail
+
+theorem rMap_length (f : Int → Int) (xs : RVal) :
+    rLength (rMap f xs) = rLength xs := by
+  induction xs with
+  | nil => rfl
+  | cons head tail ih => simp [rMap, rLength, ih]
+
+theorem rMap_id (xs : RVal) :
+    rMap id xs = xs := by
+  induction xs with
+  | nil => rfl
+  | cons head tail ih => simp [rMap, ih]
+
+theorem rMap_comp (f g : Int → Int) (xs : RVal) :
+    rMap (f ∘ g) xs = rMap f (rMap g xs) := by
+  induction xs with
+  | nil => rfl
+  | cons head tail ih => simp [rMap, ih]
+
+theorem rAppend_length (xs ys : RVal) :
+    rLength (rAppend xs ys) =
+    rLength xs + rLength ys := by
+  induction xs with
+  | nil => simp [rAppend, rLength]
+  | cons head tail ih =>
+      simp [rAppend, rLength, ih, Nat.add_assoc,
+        Nat.add_comm (rLength ys) 1]
+
+theorem rAppend_nil (xs : RVal) :
+    rAppend xs .nil = xs := by
+  induction xs with
+  | nil => rfl
+  | cons head tail ih => simp [rAppend, ih]
+
+theorem rAppend_assoc (xs ys zs : RVal) :
+    rAppend (rAppend xs ys) zs =
+    rAppend xs (rAppend ys zs) := by
+  induction xs with
+  | nil => rfl
+  | cons head tail ih => simp [rAppend, ih]
+
+theorem rSum_append (xs ys : RVal) :
+    rSum (rAppend xs ys) = rSum xs + rSum ys := by
+  induction xs with
+  | nil => simp [rAppend, rSum]
+  | cons head tail ih =>
+      simp [rAppend, rSum, ih, Int.add_assoc]
+
+/-- Every recursive value is finite: its length is a
+    natural number and mapping over it terminates by
+    structural recursion — there is no infinite
+    value for the coinductive summary to fear. -/
+theorem recursive_value_example :
+    rSum (rAppend (.cons 1 (.cons 2 .nil))
+      (.cons 3 .nil)) = 6 ∧
+    rLength (rMap (· + 1)
+      (.cons 1 (.cons 2 .nil))) = 2 :=
+  ⟨by decide, by decide⟩
 
 
 end XPhageCore

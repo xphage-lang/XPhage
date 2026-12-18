@@ -232,11 +232,29 @@ What this is:
   a child exactly when both bits hold while a
   `ref`/`mut_ref` alias capture never crosses — the
   auto-trait derivation of the Rustonomicon ("Send
-  and Sync") in this fragment's own form. Recursive
-  types (the compiler's coinductive visiting-set
-  case), generic parameters (trusted leaves, judged
-  at instantiation) and thread semantics are not
-  modelled. The probe exhaustiveness core mechanizes
+  and Sync") in this fragment's own form. Generic
+  parameters (trusted leaves, judged at
+  instantiation) and thread semantics are not
+  modelled there. The recursive-type core mechanizes
+  the coinductive visiting-set case: `mu` binds a
+  type variable, the summary unfolds it once with
+  the bound variable at the optimistic hypothesis
+  `(true, true)` (the compiler's visiting-set hit;
+  structural recursion on the type, so it always
+  terminates), the pure cycle summarizes
+  optimistically, and a raw pointer or `flux`
+  anywhere in the unfolding poisons both bits under
+  every hypothesis environment — coinduction cannot
+  launder a poisoned field, however deep. Recursive
+  values are finite linked-list trees, with
+  map/append/sum laws by structural induction: the
+  summary equations are the only coinductive part
+  (RustBelt, Jung et al., POPL 2018, is where
+  recursive types force step-indexing in the
+  semantic model; Appel & McAllester, TOPLAS 2001).
+  Mutually recursive forges, recursive generic
+  arguments beyond one container layer and
+  layout/size computation are not modelled. The probe exhaustiveness core mechanizes
   the coverage check the loan solver's join kill reads:
   a wildcard arm or every variant named is exhaustive,
   a missing variant is the witness against
@@ -326,7 +344,7 @@ What this is not:
   above, tri-modular assembly beyond the signature/merge
   checker core above, flux beyond the cell/observer/batch/
   XP3015 checker core above, Send/Sync beyond the
-  summary-algebra core above, exhaustiveness beyond
+  summary-algebra and recursive-type cores above, exhaustiveness beyond
   the flat and nested-pattern cores above, ownership beyond
   the live/moved and partial-move checker cores
   above, and the rest of
