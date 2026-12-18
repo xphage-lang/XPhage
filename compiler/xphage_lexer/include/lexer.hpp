@@ -40,7 +40,9 @@ private:
     // After a backslash: one escape sequence -> a code point. false = unknown escape.
     bool   lex_escape(uint32_t& cp);
     Token  lex_fstring();
-    Token  lex_number();
+    // after_dot: the previous token was '.', so this number is a
+    // tuple positional index (`t.0.0`), never a float literal.
+    Token  lex_number(bool after_dot = false);
     Token  lex_word();
     void   error(const std::string& msg, uint32_t line, uint32_t col);
 };

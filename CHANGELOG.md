@@ -948,6 +948,17 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
+- Nested tuple access (`t.0.0`, `u.1.0 = 80`) and
+  method calls on a `Vec` reached through a tuple or
+  `Vec` element (`pair.0.len()`, `pair.0[0].len()`,
+  `xs[0].len()`) now work identically on the
+  transpiler, XIL, LLVM and Lysogen backends. The
+  lexer merged `0.0` into one float token so nested
+  indices never reached the parser; the transpiler
+  never registered a tuple literal's type string, so
+  `pair.0.len()` was emitted raw on the vector; and
+  the XIL emitter's field-address instruction had no
+  tuple-index form (`&pair.0`, an untyped register).
 - XIL backend: a tuple literal's element access
   (`(h, 7).0.score(users)`) now resolves the element
   type — the tuple register carries its XPhage tuple

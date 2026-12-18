@@ -1641,6 +1641,7 @@ private:
             return "";
         }
         if (n.kind == NodeKind::CallExpr) return init_type_of(n);
+        if (n.kind == NodeKind::TupleExpr) return init_type_of(n);
         if (n.kind == NodeKind::MemberExpr && !n.children.empty() && n.children[0]) {
             std::string obj_type = resolve_var_type(*n.children[0]);
             if (obj_type.empty()) return "";
@@ -1704,6 +1705,30 @@ private:
     // Ok/Some payload type of f's (Result-like/Option-like) return enum.
     // Empty when unknown.
     std::string init_type_of(const ASTNode& e) {
+        // A tuple literal's type string, built from its elements:
+        // without it `atom pair = (xs, 7)` registered no type for
+        // pair, so a method call on a Vec element (`pair.0.len()`)
+        // fell through to raw `.len()` emission on the std::vector.
+        // Mirrors ir_lower's resolve_expr_type TupleExpr case.
+        if (e.kind == NodeKind::TupleExpr) {
+            std::string out = "(";
+            for (size_t i = 0; i < e.children.size(); i++) {
+                if (!e.children[i]) return std::string();
+                std::string et = init_type_of(*e.children[i]);
+                if (et.empty()) et = resolve_var_type(*e.children[i]);
+                if (et.empty()) return std::string();
+                if (i) out += ", ";
+                out += strip_ownership(et);
+            }
+            return out + ")";
+        }
+        if (e.kind == NodeKind::IntLit) return "int";
+        if (e.kind == NodeKind::FloatLit) return "float";
+        if (e.kind == NodeKind::BoolLit) return "bool";
+        if (e.kind == NodeKind::CharLit) return "char";
+        if (e.kind == NodeKind::StringLit || e.kind == NodeKind::FStringLit)
+            return "str";
+        if (e.kind == NodeKind::SpawnExpr) return e.value;
         if (e.kind == NodeKind::LambdaExpr) {
             auto it = e.attrs.find("fn_type");
             return it != e.attrs.end() ? it->second : std::string();
@@ -5705,6 +5730,34 @@ private:
                 auto [obj_ct2, obj_struct2] = infer_operand_type(ins.operands[0]);
                 (void)obj_ct2;
                 if (obj_struct2.empty()) return;
+                // Tuple positional index (`pair.0.len()`,
+                // `pair.0[0]`): pointer to the Nth element type,
+                // mirroring GEP's is_index case above. Without it
+                // the register stayed untyped (`auto r{};`) and the
+                // collection call on it was emitted raw.
+                bool is_index2 = !ins.extra.empty() &&
+                    std::all_of(ins.extra.begin(), ins.extra.end(),
+                                [](unsigned char c){ return std::isdigit(c); });
+                if (is_index2) {
+                    if (obj_struct2.size() >= 2 && obj_struct2.front() == '(' &&
+                        obj_struct2.back() == ')') {
+                        auto elems = fntype::split_top_level(
+                            obj_struct2.substr(1, obj_struct2.size() - 2));
+                        size_t idx = static_cast<size_t>(std::stoul(ins.extra));
+                        if (idx < elems.size()) {
+                            std::string e = elems[idx];
+                            while (!e.empty() && e.front() == ' ') e.erase(0, 1);
+                            IRType et = e == "int" ? IRType::I64 : e == "float" ? IRType::F64
+                                      : e == "bool" ? IRType::Bool : e == "str" ? IRType::String
+                                      : IRType::Struct;
+                            std::string ct = xil_cpp_type(et, et == IRType::Struct ? e : "");
+                            if (!ct.empty())
+                                set_reg_type(ins.dest, ct + "*",
+                                             et == IRType::Struct ? e : "");
+                        }
+                    }
+                    return;
+                }
                 const IRParam* field2 = find_field(obj_struct2, ins.extra);
                 if (!field2) return;
                 std::string ct2 = xil_cpp_type(field2->type, field2->type_name);
@@ -6643,11 +6696,32 @@ private:
                 // receiver silently mutating a throwaway copy).
                 {
                     // Nested field address (w.inner.items.push):
-                    // &w.inner.items, not &copy.items.
+                    // &w.inner.items, not &copy.items. A numeric
+                    // extra is a tuple index: &std::get<N>(place),
+                    // never &place.N (no such member exists).
+                    bool is_index = !ins.extra.empty() &&
+                        std::all_of(ins.extra.begin(), ins.extra.end(),
+                                    [](unsigned char c){ return std::isdigit(c); });
                     std::string lv = lvalue_expr(ins.operands[0]);
                     if (!lv.empty()) {
-                        s << "    " << d() << " = &" << lv << "."
-                          << xil_cpp_name(ins.extra) << ";\n";
+                        if (is_index)
+                            s << "    " << d() << " = &std::get<" << ins.extra
+                              << ">(" << lv << ");\n";
+                        else
+                            s << "    " << d() << " = &" << lv << "."
+                              << xil_cpp_name(ins.extra) << ";\n";
+                        return;
+                    }
+                    if (is_index) {
+                        std::string obj_ref = ref(ins.operands[0]);
+                        std::string obj_name = strip_pct(ins.operands[0]);
+                        auto rit = reg_types_.find(obj_name);
+                        bool is_ptr = rit != reg_types_.end() &&
+                            !rit->second.cpp_type.empty() &&
+                            rit->second.cpp_type.back() == '*';
+                        s << "    " << d() << " = &std::get<" << ins.extra
+                          << ">(" << (is_ptr ? "*" + obj_ref : obj_ref)
+                          << ");\n";
                         return;
                     }
                 }

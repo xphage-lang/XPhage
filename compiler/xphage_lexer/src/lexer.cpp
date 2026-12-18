@@ -281,11 +281,27 @@ static bool lex_suffix_at(const std::string& src, size_t pos, std::string& out) 
     return false;
 }
 
-Token Lexer::lex_number() {
+Token Lexer::lex_number(bool after_dot) {
     uint32_t ln = line_, cl = col_;
     std::string num;
     bool is_float = false;
     std::string suffix;
+
+    // Tuple positional index: in `t.0.0` the number after the first
+    // '.' is an index, and the second '.' starts the next member
+    // access. Without this, `0.0` lexed as one float token, so a
+    // nested tuple access never reached the parser as two indices
+    // (it emitted `t.` plus a stray `0.0;` on every backend).
+    if (after_dot) {
+        while (pos_ < src_.size() &&
+               (isdigit(peek()) || (peek() == '_' && isdigit(peek(1)) && !num.empty()))) {
+            char c = advance();
+            if (c != '_') num += c;
+        }
+        Token t; t.type = NUMBER_INT; t.value = num;
+        t.line = ln; t.col = cl;
+        return t;
+    }
 
     // Hex / binary: normalised to decimal text (unsigned 64-bit; a literal
     // that needs more than 64 bits is left as written and rejected later).
@@ -321,6 +337,7 @@ Token Lexer::lex_number() {
                                   (peek() == '_' && isdigit(peek(1)) && !num.empty()))) {
         if (peek() == '.') {
             if (!isdigit(peek(1))) break; // .. range operator
+            if (is_float) break;          // second '.' is member access
             is_float = true;
         }
         char c = advance();
@@ -419,7 +436,11 @@ std::vector<Token> Lexer::tokenize() {
         if (c == '"') { toks.push_back(lex_string()); continue; }
 
         // ── Number ────────────────────────────────────────────
-        if (isdigit(c)) { toks.push_back(lex_number()); continue; }
+        if (isdigit(c)) {
+            bool after_dot = !toks.empty() && toks.back().type == DOT;
+            toks.push_back(lex_number(after_dot));
+            continue;
+        }
         if (c == '\'') { toks.push_back(lex_char()); continue; }
 
         // ── Identifier / keyword ─────────────────────────────

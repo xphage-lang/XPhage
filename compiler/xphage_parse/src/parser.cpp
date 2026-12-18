@@ -1741,11 +1741,10 @@ ASTNodePtr Parser::parse_member(ASTNodePtr obj) {
         node->value = advance().value;
     } else if (check(NUMBER_INT)) {
         // Tuple positional access: point.0, point.1, ... — lexes as
-        // IDENTIFIER DOT NUMBER_INT (confirmed: number-lexing only
-        // triggers when the *first* character is already a digit, so
-        // the '.' here is tokenized as a standalone DOT by the main
-        // dispatch loop, not merged into a float the way "0.5" would
-        // be — there's no ambiguity to resolve). node->value holds
+        // IDENTIFIER DOT NUMBER_INT. The lexer is told when a number
+        // follows a DOT so a nested access (`t.0.0`) stays two
+        // indices instead of merging into the float token `0.0`.
+        // node->value holds
         // the index as text ("0", "1", ...); codegen (both backends)
         // reads this the same way it reads a named field, just
         // emitting std::get<N> instead of .field_name for a value

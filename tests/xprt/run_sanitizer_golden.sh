@@ -141,6 +141,18 @@ check layout_move_copy "$ROOT/tests/golden/memory/layout_move_copy.xp" "21
 4
 1
 55"
+check nested_tuple_vec_elem "$ROOT/tests/golden/parity/nested_tuple_vec_elem.xp" "1
+2
+3
+5
+80
+9
+2
+1
+2
+2
+1
+7"
 # Lysogen Phase 4: clean tri-modular trust-zone program
 # (Logic + UI + Engine with Engine-zone FFI) under sanitizers.
 "$XPHAGE" --emit=cpp "$ROOT/tests/golden/zone/clean_logic.xh" \

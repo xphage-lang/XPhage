@@ -1,0 +1,33 @@
+// Nested tuple positional access (`t.0.0`) and method calls on a
+// Vec reached through a tuple element / Vec element
+// (`pair.0.len()`, `pair.0[0].len()`, `xs[0].len()`): every
+// backend must produce this same output. Regression case: the
+// lexer merged `0.0` into one float token, the transpiler never
+// registered a tuple literal's type string, and the XIL emitter's
+// GEPAddr had no tuple-index form.
+pulse main() {
+    atom t = ((1, 2), 3)
+    beam t.0.0
+    beam t.0.1
+    beam t.1
+    beam ((4, 5), 6).0.1
+    shadow u = (7, (8, 9))
+    u.1.0 = 80
+    beam u.1.0
+    beam u.1.1
+    shadow xs: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    shadow a: Vec<int> = spawn Vec<int> { }
+    a.push(10)
+    a.push(20)
+    shadow b: Vec<int> = spawn Vec<int> { }
+    b.push(30)
+    xs.push(a)
+    xs.push(b)
+    beam xs[0].len()
+    beam xs.get(1).len()
+    atom pair = (xs, 7)
+    beam pair.0.len()
+    beam pair.0[0].len()
+    beam pair.0.get(1).len()
+    beam pair.1
+}

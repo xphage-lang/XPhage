@@ -738,6 +738,18 @@ check_eq "closures: tuple element + destructure + element assignment" "$(run "$D
 40
 41
 30"
+check_eq "nested tuple .0.0 + Vec-element .len() through tuple/Vec elements" "$(run "$DIR/parity/nested_tuple_vec_elem.xp")" "1
+2
+3
+5
+80
+9
+2
+1
+2
+2
+1
+7"
 check_eq "closures: realm pulse and assoc function as values" "$(run "$DIR/closures/closures_realm_assoc.xp")" "42
 101"
 check_eq "closures: forge field default capturing a global" "$(run "$DIR/closures/closures_field_default.xp")" "42
