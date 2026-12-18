@@ -25,6 +25,23 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: a subset of the real Lysogen x86_64
+  emitter is modelled — the integer instruction
+  selection (`mov_imm64`/`load_slot` operand loads,
+  `emit_arith`'s staging-slot general path and
+  immediate-right-operand path, `neg_r`) with its
+  accumulator discipline. Preservation is proved
+  (`rax` ends holding the source value, frame slots
+  below the watermark untouched), agreement with the
+  register backend shape is proved, and the byte
+  encoding of the modelled instructions follows the
+  emitter's REX/opcode/ModRM arithmetic — with no
+  `sorry`. Still a subset: mathematical integers (no
+  2^64 wrap), and register allocation, control flow,
+  calls, aggregates, floats, div/mod, AArch64 and
+  the LLVM/C++ emitters are not modelled; not a
+  verified compiler.
+
 - The orphan rule is enforced: implementing a
   stdlib nexus (`Display`, `Cmp`, ...) in your own
   code for a type you do not own — a primitive, a

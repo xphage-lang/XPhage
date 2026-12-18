@@ -522,9 +522,21 @@ What this is not:
   source value, every other register below the watermark is
   untouched (the frame condition), the environment is
   restored, and the two backend shapes are proved to agree
-  on every program in the subset. The full instruction sets,
-  control flow, aggregates, calls, and the real LLVM,
-  Lysogen and C++ emitters are outside it.
+  on every program in the subset. The Lysogen emitter core
+  goes one step further: a subset of the real x86_64
+  emitter's integer instruction selection (`load_operand`'s
+  `mov_imm64`/`load_slot`, `emit_arith`'s staging-slot
+  general path and immediate path, `neg_r`) is modelled
+  with its accumulator discipline, preservation is proved
+  (`rax` holds the source value, frame slots below the
+  watermark untouched), it is proved to agree with the
+  register shape, and the byte encoding of the modelled
+  instructions follows the emitter's REX/opcode/ModRM
+  arithmetic. Values are mathematical integers (no 2^64
+  wrap or sized extension); register allocation, control
+  flow, aggregates, calls, floats/SSE, div/mod, the
+  AArch64 emitter, the LLVM emitter and the C++ emitter
+  are outside it.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 

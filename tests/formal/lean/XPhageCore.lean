@@ -11286,10 +11286,12 @@ theorem nexus_resolution_example :
    condition that makes fragments compose), restores
    the environment, and therefore agrees with the
    stack backend on every program in the subset.
-   Still a subset: control flow, aggregates, calls,
-   the full instruction sets and the real LLVM,
-   Lysogen and C++ emitters are not modelled; this is
-   not a verified compiler. -/
+   Still a subset: control flow, aggregates, calls
+   and the full instruction sets are not modelled;
+   the real Lysogen emitter's integer subset is
+   modelled in the next core, the LLVM and C++
+   emitters are not; this is not a verified
+   compiler. -/
 
 /-- Register instructions: constants, variable loads,
     three-address arithmetic, and bind/unbind for
@@ -12119,5 +12121,544 @@ theorem rcSbRelaxed_consistent :
     obtain ⟨h1, h2⟩ := hshape a a h
     rcases h1 with rfl | rfl | rfl | rfl <;>
       rcases h2 with h | h <;> omega
+
+/- ── Lysogen x86_64 emitter subset core ──
+   The stack and register cores above mechanize
+   backend *shapes*.  This core mechanizes a subset
+   of the real emitter: the Lysogen x86_64 integer
+   instruction selection in
+   `compiler/xphage_codegen_lysogen`.  The modelled
+   instructions are the emitter's own, with its
+   accumulator discipline: `load_operand` materializes
+   a literal with `mov_imm64 rax, n` and a variable
+   with `load_slot rax, [rbp+disp]`; `emit_arith`'s
+   general path stages the left operand in a frame
+   slot (`stage_rax`, a `store_slot`), loads the
+   right operand into `rax`, then `mov rcx, rax`,
+   reloads `rax` from the staging slot and applies
+   `alu_rr` (add/sub) or `imul_rr`; its immediate
+   path applies `alu_imm`/`imul_imm` to `rax`
+   directly when the right operand is a literal;
+   `neg_r` negates `rax`.  Compilation below follows
+   that selection exactly over the same source subset
+   as the earlier cores, with frame slots for `let`
+   bindings above a watermark, and preservation is
+   proved: `rax` ends holding the source value and
+   every slot below the watermark is untouched, so
+   the fragment composes inside a real frame.  The
+   byte encoding of the modelled instructions is
+   also given, following the emitter's REX/opcode/
+   ModRM arithmetic, so the model is tied to the
+   bytes the emitter writes.  Still a subset, stated
+   plainly: values are mathematical integers (no
+   2^64 wrap, no sized extension), and register
+   allocation (the linear-scan write-through cache),
+   control flow, calls, aggregates, floats/SSE,
+   div/mod, the AArch64 emitter and the LLVM emitter
+   are not modelled.  This is not a verified
+   compiler; it is the first core whose instructions
+   are the real backend's. -/
+
+/-- The modelled Lysogen x86_64 instructions, named
+    after the emitter methods that write them.
+    Slots are frame-slot indices (the emitter's
+    `[rbp+disp]` displacements, abstracted). -/
+inductive XInstr where
+  | movImm64 (n : Int)      -- mov_imm64 rax, n
+  | loadSlot (i : Nat)      -- load_slot rax, [rbp+disp]
+  | storeSlot (i : Nat)     -- store_slot [rbp+disp], rax
+  | movRcxRax               -- mov_rr rcx, rax
+  | aluRr (digit : Nat)     -- alu_rr digit, rax, rcx
+  | imulRr                  -- imul_rr rax, rcx
+  | aluImm (digit : Nat) (v : Int) -- alu_imm digit, rax, v
+  | imulImm (v : Int)       -- imul_imm rax, rax, v
+  | negRax                  -- neg_r rax
+  deriving DecidableEq, Repr
+
+/-- Emitter machine state: the accumulator, the
+    scratch register and the frame slots. -/
+structure XState where
+  rax : Int
+  rcx : Int
+  slots : Nat → Int
+
+def xUpdate (slots : Nat → Int) (i : Nat) (v : Int) :
+    Nat → Int :=
+  fun x => if x = i then v else slots x
+
+/-- One modelled instruction.  `alu_rr`/`alu_imm`
+    digits are the emitter's: 0 = add, 5 = sub; other
+    digits are outside the subset and act as the
+    identity here (compilation never emits them). -/
+def execXInstr (st : XState) : XInstr → XState
+  | .movImm64 n => ⟨n, st.rcx, st.slots⟩
+  | .loadSlot i => ⟨st.slots i, st.rcx, st.slots⟩
+  | .storeSlot i =>
+      ⟨st.rax, st.rcx, xUpdate st.slots i st.rax⟩
+  | .movRcxRax => ⟨st.rax, st.rax, st.slots⟩
+  | .aluRr 0 => ⟨st.rax + st.rcx, st.rcx, st.slots⟩
+  | .aluRr 5 => ⟨st.rax - st.rcx, st.rcx, st.slots⟩
+  | .aluRr _ => st
+  | .imulRr => ⟨st.rax * st.rcx, st.rcx, st.slots⟩
+  | .aluImm 0 v => ⟨st.rax + v, st.rcx, st.slots⟩
+  | .aluImm 5 v => ⟨st.rax - v, st.rcx, st.slots⟩
+  | .aluImm _ _ => st
+  | .imulImm v => ⟨st.rax * v, st.rcx, st.slots⟩
+  | .negRax => ⟨-st.rax, st.rcx, st.slots⟩
+
+def execX (st : XState) : List XInstr → XState
+  | [] => st
+  | i :: rest => execX (execXInstr st i) rest
+
+theorem execX_append (st : XState)
+    (xs ys : List XInstr) :
+    execX st (xs ++ ys) = execX (execX st xs) ys := by
+  induction xs generalizing st with
+  | nil => rfl
+  | cons i rest ih => exact ih _
+
+/-- Instruction selection, following `emit_arith`:
+    a literal right operand takes the immediate path
+    (one instruction, no staging round trip);
+    otherwise the left operand is staged in the
+    watermark slot while the right is computed, then
+    `mov rcx, rax`, reload, operate.  `slots` maps
+    de Bruijn indices to frame slots, all below the
+    watermark `next`; `let` binds into the watermark
+    slot. -/
+def compileX : SExpr → List Nat → Nat → List XInstr
+  | .lit n, _, _ => [.movImm64 n]
+  | .var i, slots, _ =>
+      if i < slots.length then
+        [.loadSlot (slots.getD i 0)]
+      else [.movImm64 0]
+  | .add a (.lit n), slots, next =>
+      compileX a slots next ++ [.aluImm 0 n]
+  | .sub a (.lit n), slots, next =>
+      compileX a slots next ++ [.aluImm 5 n]
+  | .mul a (.lit n), slots, next =>
+      compileX a slots next ++ [.imulImm n]
+  | .add a b, slots, next =>
+      compileX a slots next ++ [.storeSlot next] ++
+        compileX b slots (next + 1) ++
+        [.movRcxRax, .loadSlot next, .aluRr 0]
+  | .sub a b, slots, next =>
+      compileX a slots next ++ [.storeSlot next] ++
+        compileX b slots (next + 1) ++
+        [.movRcxRax, .loadSlot next, .aluRr 5]
+  | .mul a b, slots, next =>
+      compileX a slots next ++ [.storeSlot next] ++
+        compileX b slots (next + 1) ++
+        [.movRcxRax, .loadSlot next, .imulRr]
+  | .neg a, slots, next =>
+      compileX a slots next ++ [.negRax]
+  | .letIn a b, slots, next =>
+      compileX a slots next ++ [.storeSlot next] ++
+        compileX b (next :: slots) (next + 1)
+
+/-- Preservation for the emitter subset: executing
+    the selected instructions leaves the source value
+    in `rax` and every frame slot below the watermark
+    untouched — the staging slot and `let` slots live
+    at or above the watermark, exactly the frame
+    condition that lets a fragment compose inside a
+    real Lysogen frame. -/
+theorem compileX_preserves (e : SExpr)
+    (env : List Int) (slots : List Nat) (next : Nat)
+    (st : XState)
+    (hlen : slots.length = env.length)
+    (hslots : ∀ s ∈ slots, s < next)
+    (henv : ∀ i, i < env.length →
+      st.slots (slots.getD i 0) = env.getD i 0) :
+    let st' := execX st (compileX e slots next)
+    st'.rax = sEval env e ∧
+    ∀ i, i < next → st'.slots i = st.slots i := by
+  induction e generalizing env slots next st with
+  | lit n =>
+      refine ⟨rfl, fun i _ => rfl⟩
+  | var i =>
+      by_cases hi : i < slots.length
+      · rw [show compileX (.var i) slots next =
+            [.loadSlot (slots.getD i 0)] from by
+          simp [compileX, hi]]
+        exact ⟨henv i (hlen ▸ hi), fun i _ => rfl⟩
+      · have hge : env.length ≤ i := by
+          rw [← hlen]; omega
+        have hget : env.getD i 0 = 0 := by
+          simp [List.getD, hge]
+        rw [show compileX (.var i) slots next =
+            [.movImm64 0] from by
+          simp [compileX, hi]]
+        exact ⟨hget.symm, fun i _ => rfl⟩
+  | neg a ih =>
+      obtain ⟨hrax, hframe⟩ :=
+        ih env slots next st hlen hslots henv
+      rw [show compileX (.neg a) slots next =
+          compileX a slots next ++ [.negRax] from by
+        simp [compileX]]
+      rw [execX_append]
+      refine ⟨?_, ?_⟩
+      · simp [execX, execXInstr, sEval, hrax]
+      · intro i hi
+        simp [execX, execXInstr, hframe i hi]
+  | letIn a b iha ihb =>
+      obtain ⟨hrax, hframe⟩ :=
+        iha env slots next st hlen hslots henv
+      rw [show compileX (.letIn a b) slots next =
+          compileX a slots next ++ [.storeSlot next] ++
+            compileX b (next :: slots) (next + 1) from
+        by simp [compileX]]
+      rw [execX_append, execX_append]
+      obtain ⟨stA, hstA⟩ : ∃ stA, stA =
+          execX st (compileX a slots next) := ⟨_, rfl⟩
+      rw [← hstA] at hrax hframe ⊢
+      have hstore : execX stA [.storeSlot next] =
+          ⟨stA.rax, stA.rcx,
+            xUpdate stA.slots next stA.rax⟩ := rfl
+      rw [hstore]
+      obtain ⟨hrax2, hframe2⟩ :=
+        ihb (sEval env a :: env) (next :: slots)
+          (next + 1)
+          ⟨stA.rax, stA.rcx,
+            xUpdate stA.slots next stA.rax⟩
+          (by simp [hlen])
+          (by
+            intro s hs
+            simp only [List.mem_cons] at hs
+            rcases hs with rfl | hs
+            · omega
+            · exact Nat.lt_succ_of_lt (hslots s hs))
+          (by
+            intro i hi
+            cases i with
+            | zero =>
+                simp only [List.getD_cons_zero]
+                simp only [xUpdate, ↓reduceIte]
+                exact hrax
+            | succ i =>
+                have hi' : i < env.length := by
+                  simp at hi; omega
+                have hslot : slots.getD i 0 < next := by
+                  apply hslots
+                  simp [List.getD,
+                    show i < slots.length from
+                      hlen ▸ hi']
+                simp only [List.getD_cons_succ]
+                rw [show xUpdate stA.slots next stA.rax
+                      (slots.getD i 0) =
+                    stA.slots (slots.getD i 0) from by
+                  simp only [xUpdate, Nat.ne_of_lt hslot,
+                    ↓reduceIte]]
+                rw [hframe _ hslot]
+                exact henv i hi')
+      refine ⟨?_, ?_⟩
+      · simpa [sEval] using hrax2
+      · intro i hi
+        rw [hframe2 i (Nat.lt_succ_of_lt hi)]
+        simp only [xUpdate, Nat.ne_of_lt hi, ↓reduceIte]
+        exact hframe i hi
+  | add a b iha ihb =>
+      rcases b with n | j | ⟨b1, b2⟩ | ⟨b1, b2⟩ |
+        ⟨b1, b2⟩ | b1 | ⟨b1, b2⟩
+      · dsimp only
+        obtain ⟨hrax, hframe⟩ :=
+          iha env slots next st hlen hslots henv
+        rw [show compileX (.add a (.lit n)) slots
+              next =
+            compileX a slots next ++ [.aluImm 0 n] from
+          by simp [compileX]]
+        rw [execX_append]
+        refine ⟨?_, ?_⟩
+        · simp [execX, execXInstr, sEval, hrax]
+        · intro i hi
+          simp [execX, execXInstr, hframe i hi]
+      all_goals
+        dsimp only
+        obtain ⟨hrax, hframe⟩ :=
+          iha env slots next st hlen hslots henv
+        rw [compileX.eq_6 _ _ _ _
+          (by intro n h; cases h)]
+        rw [execX_append, execX_append, execX_append]
+        obtain ⟨stA, hstA⟩ : ∃ stA, stA =
+            execX st (compileX a slots next) := ⟨_, rfl⟩
+        rw [← hstA] at hrax hframe ⊢
+        have hstore : execX stA [.storeSlot next] =
+            ⟨stA.rax, stA.rcx,
+              xUpdate stA.slots next stA.rax⟩ := rfl
+        rw [hstore]
+        obtain ⟨hrax2, hframe2⟩ :=
+          ihb env slots (next + 1)
+            ⟨stA.rax, stA.rcx,
+              xUpdate stA.slots next stA.rax⟩
+            hlen
+            (fun s hs =>
+              Nat.lt_succ_of_lt (hslots s hs))
+            (by
+              intro i hi
+              have hslot : slots.getD i 0 < next := by
+                apply hslots
+                simp [List.getD,
+                  show i < slots.length from
+                    hlen ▸ hi]
+              show xUpdate stA.slots next stA.rax
+                  (slots.getD i 0) = env.getD i 0
+              rw [show xUpdate stA.slots next stA.rax
+                    (slots.getD i 0) =
+                  stA.slots (slots.getD i 0) from by
+                simp only [xUpdate, Nat.ne_of_lt hslot,
+                  ↓reduceIte]]
+              rw [hframe _ hslot]
+              exact henv i hi)
+        generalize execX ⟨stA.rax, stA.rcx,
+              xUpdate stA.slots next stA.rax⟩
+              (compileX _ slots (next + 1)) = stB
+            at hrax2 hframe2 ⊢
+        have hstaged : stB.slots next =
+            sEval env a := by
+          rw [hframe2 next (Nat.lt_succ_self next)]
+          simp only [xUpdate, ↓reduceIte]
+          exact hrax
+        refine ⟨?_, ?_⟩
+        · simp [execX, execXInstr, sEval, hrax2,
+            hstaged]
+        · intro i hi
+          have h1 : (execX stB [.movRcxRax,
+              .loadSlot next, .aluRr 0]).slots i =
+              stB.slots i := rfl
+          rw [h1, hframe2 i (Nat.lt_succ_of_lt hi)]
+          simp only [xUpdate, Nat.ne_of_lt hi,
+            ↓reduceIte]
+          exact hframe i hi
+  | sub a b iha ihb =>
+      rcases b with n | j | ⟨b1, b2⟩ | ⟨b1, b2⟩ |
+        ⟨b1, b2⟩ | b1 | ⟨b1, b2⟩
+      · dsimp only
+        obtain ⟨hrax, hframe⟩ :=
+          iha env slots next st hlen hslots henv
+        rw [show compileX (.sub a (.lit n)) slots
+              next =
+            compileX a slots next ++ [.aluImm 5 n] from
+          by simp [compileX]]
+        rw [execX_append]
+        refine ⟨?_, ?_⟩
+        · simp [execX, execXInstr, sEval, hrax]
+        · intro i hi
+          simp [execX, execXInstr, hframe i hi]
+      all_goals
+        dsimp only
+        obtain ⟨hrax, hframe⟩ :=
+          iha env slots next st hlen hslots henv
+        rw [compileX.eq_7 _ _ _ _
+          (by intro n h; cases h)]
+        rw [execX_append, execX_append, execX_append]
+        obtain ⟨stA, hstA⟩ : ∃ stA, stA =
+            execX st (compileX a slots next) := ⟨_, rfl⟩
+        rw [← hstA] at hrax hframe ⊢
+        have hstore : execX stA [.storeSlot next] =
+            ⟨stA.rax, stA.rcx,
+              xUpdate stA.slots next stA.rax⟩ := rfl
+        rw [hstore]
+        obtain ⟨hrax2, hframe2⟩ :=
+          ihb env slots (next + 1)
+            ⟨stA.rax, stA.rcx,
+              xUpdate stA.slots next stA.rax⟩
+            hlen
+            (fun s hs =>
+              Nat.lt_succ_of_lt (hslots s hs))
+            (by
+              intro i hi
+              have hslot : slots.getD i 0 < next := by
+                apply hslots
+                simp [List.getD,
+                  show i < slots.length from
+                    hlen ▸ hi]
+              show xUpdate stA.slots next stA.rax
+                  (slots.getD i 0) = env.getD i 0
+              rw [show xUpdate stA.slots next stA.rax
+                    (slots.getD i 0) =
+                  stA.slots (slots.getD i 0) from by
+                simp only [xUpdate, Nat.ne_of_lt hslot,
+                  ↓reduceIte]]
+              rw [hframe _ hslot]
+              exact henv i hi)
+        generalize execX ⟨stA.rax, stA.rcx,
+              xUpdate stA.slots next stA.rax⟩
+              (compileX _ slots (next + 1)) = stB
+            at hrax2 hframe2 ⊢
+        have hstaged : stB.slots next =
+            sEval env a := by
+          rw [hframe2 next (Nat.lt_succ_self next)]
+          simp only [xUpdate, ↓reduceIte]
+          exact hrax
+        refine ⟨?_, ?_⟩
+        · simp [execX, execXInstr, sEval, hrax2,
+            hstaged]
+        · intro i hi
+          have h1 : (execX stB [.movRcxRax,
+              .loadSlot next, .aluRr 5]).slots i =
+              stB.slots i := rfl
+          rw [h1, hframe2 i (Nat.lt_succ_of_lt hi)]
+          simp only [xUpdate, Nat.ne_of_lt hi,
+            ↓reduceIte]
+          exact hframe i hi
+  | mul a b iha ihb =>
+      rcases b with n | j | ⟨b1, b2⟩ | ⟨b1, b2⟩ |
+        ⟨b1, b2⟩ | b1 | ⟨b1, b2⟩
+      · dsimp only
+        obtain ⟨hrax, hframe⟩ :=
+          iha env slots next st hlen hslots henv
+        rw [show compileX (.mul a (.lit n)) slots
+              next =
+            compileX a slots next ++ [.imulImm n] from
+          by simp [compileX]]
+        rw [execX_append]
+        refine ⟨?_, ?_⟩
+        · simp [execX, execXInstr, sEval, hrax]
+        · intro i hi
+          simp [execX, execXInstr, hframe i hi]
+      all_goals
+        dsimp only
+        obtain ⟨hrax, hframe⟩ :=
+          iha env slots next st hlen hslots henv
+        rw [compileX.eq_8 _ _ _ _
+          (by intro n h; cases h)]
+        rw [execX_append, execX_append, execX_append]
+        obtain ⟨stA, hstA⟩ : ∃ stA, stA =
+            execX st (compileX a slots next) := ⟨_, rfl⟩
+        rw [← hstA] at hrax hframe ⊢
+        have hstore : execX stA [.storeSlot next] =
+            ⟨stA.rax, stA.rcx,
+              xUpdate stA.slots next stA.rax⟩ := rfl
+        rw [hstore]
+        obtain ⟨hrax2, hframe2⟩ :=
+          ihb env slots (next + 1)
+            ⟨stA.rax, stA.rcx,
+              xUpdate stA.slots next stA.rax⟩
+            hlen
+            (fun s hs =>
+              Nat.lt_succ_of_lt (hslots s hs))
+            (by
+              intro i hi
+              have hslot : slots.getD i 0 < next := by
+                apply hslots
+                simp [List.getD,
+                  show i < slots.length from
+                    hlen ▸ hi]
+              show xUpdate stA.slots next stA.rax
+                  (slots.getD i 0) = env.getD i 0
+              rw [show xUpdate stA.slots next stA.rax
+                    (slots.getD i 0) =
+                  stA.slots (slots.getD i 0) from by
+                simp only [xUpdate, Nat.ne_of_lt hslot,
+                  ↓reduceIte]]
+              rw [hframe _ hslot]
+              exact henv i hi)
+        generalize execX ⟨stA.rax, stA.rcx,
+              xUpdate stA.slots next stA.rax⟩
+              (compileX _ slots (next + 1)) = stB
+            at hrax2 hframe2 ⊢
+        have hstaged : stB.slots next =
+            sEval env a := by
+          rw [hframe2 next (Nat.lt_succ_self next)]
+          simp only [xUpdate, ↓reduceIte]
+          exact hrax
+        refine ⟨?_, ?_⟩
+        · simp [execX, execXInstr, sEval, hrax2,
+            hstaged]
+        · intro i hi
+          have h1 : (execX stB [.movRcxRax,
+              .loadSlot next, .imulRr]).slots i =
+              stB.slots i := rfl
+          rw [h1, hframe2 i (Nat.lt_succ_of_lt hi)]
+          simp only [xUpdate, Nat.ne_of_lt hi,
+            ↓reduceIte]
+          exact hframe i hi
+
+/-- Little-endian two's-complement immediate bytes,
+    the emitter's `imm32`/`imm64` writers. -/
+def immBytes : Nat → Int → List Nat
+  | 0, _ => []
+  | k + 1, n =>
+      (n % 256).toNat :: immBytes k (n / 256)
+
+theorem immBytes_length (k : Nat) (n : Int) :
+    (immBytes k n).length = k := by
+  induction k generalizing n with
+  | zero => rfl
+  | succ k ih => simp [immBytes, ih]
+
+/-- Byte encoding of the modelled instructions,
+    following the emitter's REX/opcode/ModRM
+    arithmetic for `rax`/`rcx`: `mov_imm64` is
+    REX.W + `B8` + imm64, `alu_rr` digit 0/5 is
+    `01`/`29` with ModRM `C8` (rcx into rax),
+    `imul_rr` is `0F AF C1`, `mov_rr rcx, rax` is
+    `89 C1`, `neg_r rax` is `F7 D8`, slot load/store
+    are `8B`/`89` with ModRM `45` and an 8-bit
+    displacement (slot `i` at `-(i+1)*8`, the frame
+    layout abstracted to disp8 range), `alu_imm` is
+    the imm8 form `83` (the emitter's choice for
+    -128..127; the imm32 form is outside), and
+    `imul_imm` is `69 C0` + imm32. -/
+def encodeX : XInstr → List Nat
+  | .movImm64 n => [0x48, 0xB8] ++ immBytes 8 n
+  | .loadSlot i =>
+      [0x48, 0x8B, 0x45, (256 - 8 * (i + 1)) % 256]
+  | .storeSlot i =>
+      [0x48, 0x89, 0x45, (256 - 8 * (i + 1)) % 256]
+  | .movRcxRax => [0x48, 0x89, 0xC1]
+  | .aluRr 0 => [0x48, 0x01, 0xC8]
+  | .aluRr 5 => [0x48, 0x29, 0xC8]
+  | .aluRr _ => []
+  | .imulRr => [0x48, 0x0F, 0xAF, 0xC1]
+  | .aluImm 0 v => [0x48, 0x83, 0xC0, (v % 256).toNat]
+  | .aluImm 5 v => [0x48, 0x83, 0xE8, (v % 256).toNat]
+  | .aluImm _ _ => []
+  | .imulImm v => [0x48, 0x69, 0xC0] ++ immBytes 4 v
+  | .negRax => [0x48, 0xF7, 0xD8]
+
+theorem encodeX_movImm64_length (n : Int) :
+    (encodeX (.movImm64 n)).length = 10 := by
+  simp [encodeX, immBytes_length]
+
+/-- The encoding example: staging-slot store, reload,
+    add and negate write exactly the bytes the
+    emitter's methods write. -/
+theorem encodeX_example :
+    encodeX (.storeSlot 0) = [0x48, 0x89, 0x45, 0xF8] ∧
+    encodeX (.loadSlot 0) = [0x48, 0x8B, 0x45, 0xF8] ∧
+    encodeX .movRcxRax = [0x48, 0x89, 0xC1] ∧
+    encodeX (.aluRr 0) = [0x48, 0x01, 0xC8] ∧
+    encodeX (.aluRr 5) = [0x48, 0x29, 0xC8] ∧
+    encodeX .imulRr = [0x48, 0x0F, 0xAF, 0xC1] ∧
+    encodeX .negRax = [0x48, 0xF7, 0xD8] := by
+  decide
+
+/-- The emitter example: `let x = 6 in x * 7 - 2`
+    selects immediate multiply/subtract and executes
+    to 40 in `rax`. -/
+theorem lysogen_emitter_example :
+    (execX ⟨0, 0, fun _ => 0⟩
+      (compileX (.letIn (.lit 6)
+        (.sub (.mul (.var 0) (.lit 7)) (.lit 2)))
+        [] 0)).rax = 40 := by
+  obtain ⟨hrax, _⟩ := compileX_preserves _ [] [] 0
+    ⟨0, 0, fun _ => 0⟩ rfl (by simp) (by simp)
+  rw [hrax]
+  decide
+/-- The Lysogen emitter subset agrees with the
+    register backend shape: both leave the source
+    value where their calling convention reads it. -/
+theorem lysogen_agrees_register (e : SExpr)
+    (regs : Nat → Int) :
+    (execX ⟨0, 0, fun _ => 0⟩
+      (compileX e [] 0)).rax =
+    (execR ⟨[], regs⟩ (compileR e 0 1)).regs 0 := by
+  obtain ⟨hrax, _⟩ := compileX_preserves e [] [] 0
+    ⟨0, 0, fun _ => 0⟩ rfl (by simp) (by simp)
+  obtain ⟨_, hdst, _⟩ :=
+    compileR_preserves e [] regs 0 1 (by decide)
+  rw [hrax, hdst]
+
 
 end XPhageCore
