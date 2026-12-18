@@ -5766,16 +5766,35 @@ private:
                 note_register(ins.dest);
                 if (ins.extra == "tuple") {
                     std::string tup = "std::tuple<";
+                    // The XPhage tuple type string "(T, U, ...)"
+                    // must ride along as the register's struct
+                    // name: a later positional GEP (`(h, 7).0`)
+                    // reads the element type out of it (see the
+                    // GEP index case).  Without it the element
+                    // register never resolved and was declared
+                    // `auto rN{};` — invalid C++ that only the
+                    // XIL leg of CI caught (tuple-literal
+                    // element access, region_closure_tuple_elem).
+                    std::string xp_tup = "(";
                     bool all_known = true;
                     for (size_t i = 0; i < ins.operands.size(); i++) {
-                        if (i) tup += ", ";
+                        if (i) { tup += ", "; xp_tup += ", "; }
                         auto [ct, sn] = infer_operand_type(ins.operands[i]);
-                        (void)sn;
                         if (ct.empty()) { all_known = false; break; }
                         tup += ct;
+                        // Element XPhage type: the struct/type
+                        // name when known, else the scalar
+                        // spelling the GEP index case maps back.
+                        xp_tup += !sn.empty() ? sn
+                            : ct == "long long"   ? "int"
+                            : ct == "double"      ? "float"
+                            : ct == "bool"        ? "bool"
+                            : ct == "std::string" ? "str"
+                            : ct;
                     }
                     tup += ">";
-                    if (all_known) set_reg_type(ins.dest, tup);
+                    xp_tup += ")";
+                    if (all_known) set_reg_type(ins.dest, tup, xp_tup);
                     return;
                 }
                 // Realm-qualified enum extra is

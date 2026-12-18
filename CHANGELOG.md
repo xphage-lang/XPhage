@@ -831,6 +831,15 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
+- XIL backend: a tuple literal's element access
+  (`(h, 7).0.score(users)`) now resolves the element
+  type — the tuple register carries its XPhage tuple
+  type string so the positional GEP can read the
+  element type out of it, instead of declaring the
+  element register `auto rN{};` (invalid C++). This
+  was the Linux CI failure in the XIL golden leg
+  (616/617, region tuple-element closure chain);
+  the transpiler leg was unaffected.
 - Bare `self` inside a method is the receiver value on every
   backend: `return self`, `shadow c = self` and passing `self`
   as an argument once handed the XIL backend the receiver
