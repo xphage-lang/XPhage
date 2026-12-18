@@ -151,7 +151,13 @@ is Send but never Sync, `ref T` is Send exactly when
 derivation of the Rustonomicon, in this fragment's
 own form, with recursive types and generic parameters
 the compiler's coinductive/trusted-leaf cases, not
-modelled).
+modelled), and the probe exhaustiveness/usefulness
+core (a wildcard arm or every variant named is
+exhaustive, a missing variant is the witness against
+it, and an arm after a wildcard or a duplicated tag
+is redundant — Maranget's usefulness question, JFP
+2007, in the flat constructor case; nested patterns
+are not modelled).
 
 Scope, honestly: this is a mechanized proof for this
 fragment only.  It is not a proof of the whole language, of
@@ -7339,6 +7345,155 @@ theorem send_sync_example :
     isSend (.pair .scalar .closure) = true ∧
     isSync (.pair .scalar .closure) = false :=
   ⟨rfl, rfl, rfl, rfl⟩
+
+
+
+/- ── Probe exhaustiveness / usefulness core ──
+   A probe guarantees some arm runs when it is
+   exhaustive: a wildcard arm, or every variant of
+   the enum named — the constructor-coverage case the
+   loan solver's join kill reads.  Both exhaustiveness
+   and arm redundancy are the one usefulness question
+   (Maranget, "Warnings for pattern matching", JFP
+   2007): a pattern is useful against the arms above
+   it when some value matches it and none of them; a
+   probe is exhaustive exactly when the wildcard is
+   not useful against all its arms, and an arm is
+   redundant exactly when it is not useful against
+   the arms above it.  This core is the flat
+   constructor case (variant tags plus wildcard, no
+   nested patterns, no guards — the surface has none
+   that can make an arm fail); nested-pattern
+   usefulness and witness printing are not modelled. -/
+
+/-- One probe arm pattern: a variant tag, or the
+    wildcard. -/
+inductive Pat where
+  | tag (n : Nat)
+  | wild
+  deriving DecidableEq, Repr
+
+def patMatches : Pat → Nat → Bool
+  | .tag n, v => n == v
+  | .wild, _ => true
+
+/-- Is some arm matching this variant? -/
+def coveredBy (arms : List Pat) (v : Nat) : Bool :=
+  arms.any (fun p => patMatches p v)
+
+/-- Exhaustive over a closed variant set: every
+    variant is covered by some arm. -/
+def exhaustive (variants : List Nat)
+    (arms : List Pat) : Bool :=
+  variants.all (coveredBy arms)
+
+/-- Maranget usefulness, flat case: the candidate
+    matches some variant no earlier arm matches. -/
+def useful (variants : List Nat) (before : List Pat)
+    (cand : Pat) : Bool :=
+  variants.any (fun v =>
+    patMatches cand v && !coveredBy before v)
+
+/-- Exhaustiveness is the wildcard not being useful:
+    the one-question form of the check. -/
+theorem exhaustive_iff_wild_not_useful
+    {variants : List Nat} {arms : List Pat} :
+    exhaustive variants arms = true ↔
+    useful variants arms .wild = false := by
+  unfold exhaustive useful coveredBy patMatches
+  simp [List.all_eq_true, List.any_eq_true]
+
+/-- A wildcard arm makes any probe exhaustive over
+    any variant set. -/
+theorem wild_arm_exhaustive {variants : List Nat}
+    {arms : List Pat} (h : Pat.wild ∈ arms) :
+    exhaustive variants arms = true := by
+  unfold exhaustive coveredBy
+  rw [List.all_eq_true]
+  intro v _
+  rw [List.any_eq_true]
+  exact ⟨.wild, h, rfl⟩
+
+/-- Naming every variant is exhaustive, with no
+    wildcard needed: constructor coverage. -/
+theorem all_variants_named_exhaustive
+    {variants : List Nat}
+    (arms : List Pat)
+    (h : ∀ v ∈ variants, Pat.tag v ∈ arms) :
+    exhaustive variants arms = true := by
+  unfold exhaustive coveredBy
+  rw [List.all_eq_true]
+  intro v hv
+  rw [List.any_eq_true]
+  exact ⟨.tag v, h v hv, by simp [patMatches]⟩
+
+/-- A missing variant is a witness against
+    exhaustiveness: the value no arm accepts. -/
+theorem missing_variant_not_exhaustive
+    {variants : List Nat} {arms : List Pat}
+    {v : Nat} (hv : v ∈ variants)
+    (h : coveredBy arms v = false) :
+    exhaustive variants arms = false := by
+  unfold exhaustive
+  rw [List.all_eq_false]
+  exact ⟨v, hv, by simp [h]⟩
+
+/-- An arm after a wildcard is redundant: not useful
+    against the arms above it, whatever it names. -/
+theorem arm_after_wild_not_useful
+    {variants : List Nat} {before : List Pat}
+    (h : Pat.wild ∈ before) (cand : Pat) :
+    useful variants before cand = false := by
+  unfold useful coveredBy
+  rw [List.any_eq_false]
+  intro v _
+  have hcov : (before.any
+      (fun p => patMatches p v)) = true := by
+    rw [List.any_eq_true]
+    exact ⟨.wild, h, rfl⟩
+  simp [hcov]
+
+/-- A duplicated tag arm is redundant: the first arm
+    already covers everything the second could. -/
+theorem duplicate_tag_not_useful
+    {variants : List Nat} {before : List Pat}
+    {n : Nat} (h : Pat.tag n ∈ before) :
+    useful variants before (.tag n) = false := by
+  unfold useful coveredBy
+  rw [List.any_eq_false]
+  intro v _
+  by_cases hv : n = v
+  · subst hv
+    have hcov : (before.any
+        (fun p => patMatches p n)) = true := by
+      rw [List.any_eq_true]
+      exact ⟨.tag n, h, by simp [patMatches]⟩
+    simp [hcov]
+  · simp [patMatches, hv]
+
+/-- A tag arm naming an uncovered variant is useful:
+    redundancy is decided, not guessed. -/
+theorem uncovered_tag_useful
+    {variants : List Nat} {before : List Pat}
+    {n : Nat} (hn : n ∈ variants)
+    (h : coveredBy before n = false) :
+    useful variants before (.tag n) = true := by
+  unfold useful
+  rw [List.any_eq_true]
+  exact ⟨n, hn, by simp [patMatches, h]⟩
+
+/-- The exhaustiveness example: `Option`-shaped
+    variants 0/1 need both arms or a wildcard; one
+    arm alone leaves variant 1 as the witness, and
+    repeating an arm adds nothing. -/
+theorem exhaustiveness_example :
+    exhaustive [0, 1] [.tag 0, .tag 1] = true ∧
+    exhaustive [0, 1] [.tag 0] = false ∧
+    exhaustive [0, 1] [.tag 0, .wild] = true ∧
+    useful [0, 1] [.tag 0] (.tag 0) = false ∧
+    useful [0, 1] [.tag 0] (.tag 1) = true :=
+  ⟨by decide, by decide, by decide, by decide,
+   by decide⟩
 
 
 end XPhageCore

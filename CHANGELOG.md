@@ -26,6 +26,17 @@ of the release notes, not an afterthought.
 ### Added
 
 - Formal core: the Lean fragment now mechanizes the
+  probe exhaustiveness/usefulness core — a wildcard
+  arm or every variant named is exhaustive, a missing
+  variant is the witness against exhaustiveness, and
+  an arm after a wildcard or a duplicated tag is
+  redundant while an uncovered tag is useful
+  (Maranget's usefulness question, JFP 2007, in the
+  flat constructor case) — with no `sorry`. Still a
+  fragment: nested-pattern usefulness is not
+  modelled, and this is not a whole-language proof.
+
+- Formal core: the Lean fragment now mechanizes the
   Send/Sync structural summary behind XP3016/XP3019 —
   the two-bit summary recurses over fields, collection
   elements and generic arguments by conjunction, a raw

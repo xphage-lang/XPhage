@@ -236,7 +236,17 @@ What this is:
   types (the compiler's coinductive visiting-set
   case), generic parameters (trusted leaves, judged
   at instantiation) and thread semantics are not
-  modelled. A flux cell is a behaviour sampled at
+  modelled. The probe exhaustiveness core mechanizes
+  the coverage check the loan solver's join kill reads:
+  a wildcard arm or every variant named is exhaustive,
+  a missing variant is the witness against
+  exhaustiveness, and redundancy is Maranget's
+  usefulness question (JFP 2007) — an arm after a
+  wildcard or a duplicated tag is not useful against
+  the arms above it, an uncovered tag is — in the flat
+  constructor case; nested-pattern usefulness and
+  witness printing are not modelled. A flux cell is a
+  behaviour sampled at
   assignment points (Elliott & Hudak, ICFP 1997) and the
   observer is the one-step demanded-dependency walk
   (Hammer et al., Adapton, PLDI 2014). Real rendering,
@@ -266,7 +276,8 @@ What this is not:
   above, tri-modular assembly beyond the signature/merge
   checker core above, flux beyond the cell/observer/batch/
   XP3015 checker core above, Send/Sync beyond the
-  summary-algebra core above, and the rest of
+  summary-algebra core above, exhaustiveness beyond
+  the flat constructor core above, and the rest of
   XPhage are outside the core. Their safety rests on the
   compiler's checks and the golden/native test suites, not on
   this document.
