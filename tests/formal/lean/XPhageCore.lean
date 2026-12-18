@@ -9959,4 +9959,187 @@ theorem or_guard_example :
   ⟨by decide, by decide, by decide, by decide,
    by decide⟩
 
+
+
+/- ── Mutually recursive forge core ──
+   Two forges may name each other in their fields
+   (`forge A { b: B }`, `forge B { a: Option<A> }` in
+   surface shape).  In Lean this is a mutual inductive
+   block, and it is only accepted under strict
+   positivity: each forge may occur in the other's
+   constructor only in a strictly positive position,
+   never to the left of an arrow — otherwise the
+   logic itself becomes inconsistent (Lean reference,
+   "Recursive Definitions", mutual inductives and
+   strict positivity), in this fragment's own form.
+   The core pair: `MForgeA` always holds an `MForgeB`;
+   `MForgeB` is a leaf or holds an `MForgeA` back.
+   Every node carries the capsule depth that allocated
+   it, like the main fragment's aggregates.  Field
+   reads go both directions, a well-formed pair (every
+   node at one depth) keeps that depth through every
+   read — capsule depth is preserved, so a sub-forge
+   can never be deeper than its parent — and reads
+   are total (progress) with the result at the same
+   depth (preservation).  Layout, drop glue and
+   generic mutual forges are not modelled. -/
+
+mutual
+  /-- Forge A: a scalar field and the B it holds. -/
+  inductive MForgeA where
+    | mk (depth : Nat) (x : Int) (b : MForgeB)
+  /-- Forge B: a leaf, or a node holding an A back. -/
+  inductive MForgeB where
+    | leaf (depth : Nat) (y : Int)
+    | node (depth : Nat) (y : Int) (a : MForgeA)
+end
+
+mutual
+  def mDepthA : MForgeA → Nat
+    | .mk d _ _ => d
+  def mDepthB : MForgeB → Nat
+    | .leaf d _ => d
+    | .node d _ _ => d
+end
+
+/-- Field reads, both directions. -/
+def mReadB (a : MForgeA) : MForgeB :=
+  match a with
+  | .mk _ _ b => b
+
+def mReadA : MForgeB → Option MForgeA
+  | .leaf _ _ => none
+  | .node _ _ a => some a
+
+def mScalarA : MForgeA → Int
+  | .mk _ x _ => x
+
+def mScalarB : MForgeB → Int
+  | .leaf _ y => y
+  | .node _ y _ => y
+
+mutual
+  /-- Well-formed at depth `d`: this node and every
+      node reachable through fields sit at `d` — the
+      capsule discipline that a forge and everything
+      it holds were allocated in one region. -/
+  inductive MWfA : Nat → MForgeA → Prop where
+    | mk {d : Nat} {x : Int} {b : MForgeB} :
+        MWfB d b → MWfA d (.mk d x b)
+  inductive MWfB : Nat → MForgeB → Prop where
+    | leaf {d : Nat} {y : Int} : MWfB d (.leaf d y)
+    | node {d : Nat} {y : Int} {a : MForgeA} :
+        MWfA d a → MWfB d (.node d y a)
+end
+
+/-- Construction at a depth: a well-formed B wrapped
+    in an A at the same depth is well-formed, and
+    both depths read back as that depth. -/
+theorem mMkA_wf {d : Nat} {x : Int} {b : MForgeB}
+    (h : MWfB d b) : MWfA d (.mk d x b) :=
+  MWfA.mk h
+
+theorem mMkA_depth (d : Nat) (x : Int)
+    (b : MForgeB) :
+    mDepthA (.mk d x b) = d ∧
+    mDepthB (mReadB (.mk d x b)) = mDepthB b :=
+  ⟨rfl, rfl⟩
+
+/-- Preservation, A → B: reading the B field of a
+    well-formed A yields a well-formed B at the same
+    capsule depth — the sub-forge is never deeper
+    than its parent. -/
+theorem mReadB_preserves {d : Nat} {a : MForgeA}
+    (h : MWfA d a) :
+    MWfB d (mReadB a) ∧ mDepthB (mReadB a) = d := by
+  cases h with
+  | mk hb => exact ⟨hb, by cases hb <;> rfl⟩
+
+/-- Preservation, B → A: reading the A field of a
+    well-formed B node yields a well-formed A at the
+    same depth; a leaf has no A to read. -/
+theorem mReadA_preserves {d : Nat} {b : MForgeB}
+    (h : MWfB d b) :
+    (∀ a, mReadA b = some a →
+      MWfA d a ∧ mDepthA a = d) ∧
+    (mDepthB b = d) := by
+  cases h with
+  | leaf => exact ⟨fun a ha => by simp [mReadA] at ha, rfl⟩
+  | node ha =>
+      refine ⟨?_, rfl⟩
+      intro a ha
+      simp only [mReadA, Option.some.injEq] at ha
+      subst ha
+      exact ⟨ha, by cases ha; rfl⟩
+
+/-- Progress: every field read on every value
+    produces a result — scalar reads always, the B
+    read always, the A read exactly on nodes.  No
+    read is stuck. -/
+theorem mReads_progress (a : MForgeA) (b : MForgeB) :
+    (∃ x, mScalarA a = x) ∧
+    (∃ y, mScalarB b = y) ∧
+    (∃ b', mReadB a = b') ∧
+    (mReadA b = none ∨
+      ∃ a', mReadA b = some a') := by
+  refine ⟨⟨_, rfl⟩, ⟨_, rfl⟩, ⟨_, rfl⟩, ?_⟩
+  cases b with
+  | leaf d y => exact Or.inl rfl
+  | node d y a' => exact Or.inr ⟨a', rfl⟩
+
+/-- The round trip A → B → A: when B holds an A
+    back, reading through both fields reaches a
+    well-formed A at the original depth, so mutual
+    field chains never deepen the region. -/
+theorem mRoundTrip_depth {d : Nat} {a a' : MForgeA}
+    (h : MWfA d a) (h' : mReadA (mReadB a) = some a') :
+    MWfA d a' ∧ mDepthA a' = d :=
+  (mReadA_preserves (mReadB_preserves h).1).1 a' h'
+
+-- Size decreases along field reads: the mutual
+-- recursion is structural, so field chains through
+-- a finite value terminate.
+mutual
+  def mSizeA : MForgeA → Nat
+    | .mk _ _ b => mSizeB b + 1
+  def mSizeB : MForgeB → Nat
+    | .leaf _ _ => 1
+    | .node _ _ a => mSizeA a + 1
+end
+
+theorem mReadB_size_lt (a : MForgeA) :
+    mSizeB (mReadB a) < mSizeA a := by
+  cases a
+  simp [mReadB, mSizeA]
+
+theorem mReadA_size_lt {b : MForgeB} {a : MForgeA}
+    (h : mReadA b = some a) :
+    mSizeA a < mSizeB b := by
+  cases b with
+  | leaf d y => simp [mReadA] at h
+  | node d y a' =>
+      simp only [mReadA, Option.some.injEq] at h
+      subst h
+      simp [mSizeB]
+
+/-- The mutual-forge example: A holds B holds A
+    holds a leaf B, all at capsule depth 2; reads
+    both ways keep depth 2 and the scalars read
+    back. -/
+theorem mutual_forge_example :
+    let inner : MForgeA :=
+      .mk 2 10 (.leaf 2 20)
+    let outer : MForgeA :=
+      .mk 2 1 (.node 2 2 inner)
+    MWfA 2 outer ∧
+    mDepthB (mReadB outer) = 2 ∧
+    (match mReadA (mReadB outer) with
+     | some a => mScalarA a = 10 ∧ mDepthA a = 2
+     | none => False) ∧
+    mScalarB (mReadB outer) = 2 := by
+  refine ⟨?_, rfl, ?_, rfl⟩
+  · exact MWfA.mk (MWfB.node
+      (MWfA.mk MWfB.leaf))
+  · exact ⟨rfl, rfl⟩
+
 end XPhageCore

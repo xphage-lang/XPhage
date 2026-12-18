@@ -25,6 +25,15 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: mutually recursive forges are
+  mechanized as a Lean mutual inductive block under
+  strict positivity — field reads both directions, a
+  well-formed pair keeps its capsule depth through
+  every read and round trip, progress and
+  preservation for reads, and size decreasing along
+  field chains — with no `sorry`. Still a fragment:
+  layout, drop glue and generic mutual forges are
+  not modelled.
 - Formal core: or-patterns and guards are mechanized
   over the probe exhaustiveness core — an or-arm
   expands to one row per alternative with coverage

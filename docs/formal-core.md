@@ -300,9 +300,17 @@ What this is:
   (RustBelt, Jung et al., POPL 2018, is where
   recursive types force step-indexing in the
   semantic model; Appel & McAllester, TOPLAS 2001).
-  Mutually recursive forges, recursive generic
-  arguments beyond one container layer and
-  layout/size computation are not modelled. The probe exhaustiveness core mechanizes
+  The mutually recursive forge core mechanizes two
+  forges naming each other as a Lean mutual inductive
+  block under strict positivity: field reads go both
+  directions, a well-formed pair (every node at one
+  capsule depth) keeps that depth through every read
+  and round trip, reads are total (progress) with the
+  result at the same depth (preservation), and size
+  decreases along field reads so chains terminate.
+  Recursive generic arguments beyond one container
+  layer, layout/size computation and drop glue are
+  not modelled. The probe exhaustiveness core mechanizes
   the coverage check the loan solver's join kill reads:
   a wildcard arm or every variant named is exhaustive,
   a missing variant is the witness against
