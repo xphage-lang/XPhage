@@ -318,10 +318,15 @@ What this is:
   lost-update shape and all-SC IRIW (independent
   reads of independent writes, through `psc`'s
   `hb?; fr; hb?` clause) are also machine-checked.
-  Simplifications stated in the core: the release
-  sequence's RMW step omits RC11's program-order
-  prefix, and `psc` is not RC11's full
-  `pscbase`/`pscF` pair. Real OS threads, consume,
+  The SC order is now RC11's full definition —
+  `scb` (`po`, different-location program order
+  sandwiching `hb`, same-location `hb`, `mo`,
+  `fr`), `pscbase` and `pscF` — and all-SC store
+  buffering, all-SC IRIW and SC-fence store
+  buffering are re-proved against it. Simplification
+  stated in the core: the release sequence's RMW
+  step omits RC11's program-order prefix. Real OS
+  threads, consume,
   relaxed/SC atomics in the surface, lock
   fairness/deadlock are not modelled, and no full
   DRF-SC theorem is claimed. Panic propagation is

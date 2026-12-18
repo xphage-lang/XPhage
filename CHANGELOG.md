@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the RC11 SC order is now mechanized
+  in its full form — `scb`, `pscbase` and `pscF`
+  exactly as Lahav et al. (PLDI 2017) define them,
+  replacing the simplified fence clause — and
+  all-SC store buffering, all-SC IRIW and SC-fence
+  store buffering are re-proved forbidden against
+  the full relation, with no `sorry`. The surface
+  still has no SC accesses or fences, so these
+  verdicts describe the model.
+
 - Formal core: structured branch selection is
   mechanized — `if a < b` evaluates exactly one
   branch and the untaken branch's panic does not

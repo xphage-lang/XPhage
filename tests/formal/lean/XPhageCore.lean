@@ -14142,4 +14142,178 @@ theorem ifLt_taken_panic {env : List Int}
     ifLtDiv env a b none e = none := by
   simp [ifLtDiv, h]
 
+
+/- ── RC11 full SC order: scb, pscbase, pscF ──
+   The RC11 core above used a simplified `rcPsc`
+   (hb/mo/fr between SC events plus an hb?;fr/mo;hb?
+   fence clause).  This core replaces that
+   simplification with RC11's actual definition
+   (Lahav, Vafeiadis, Kang, Hur & Dreyer, PLDI
+   2017): the SC-before relation
+   `scb ≜ po ∪ (po|≠loc; hb; po|≠loc) ∪ hb|loc ∪
+   mo ∪ fr`, then
+   `pscbase ≜ ([E_sc] ∪ [F_sc];hb?); scb;
+   ([E_sc] ∪ hb?;[F_sc])`,
+   `pscF ≜ [F_sc];(hb ∪ hb;eco;hb);[F_sc]` and
+   `psc ≜ pscbase ∪ pscF`, acyclic.  The litmus
+   verdicts are re-proved against the full
+   relation: all-SC store buffering and IRIW are
+   `pscbase` cycles, SC-fence store buffering is a
+   `pscF` cycle.  The surface still has no SC
+   accesses or fences, so these verdicts describe
+   the model, stated honestly.  DRF-SC and
+   compilation-mapping correctness are separate
+   cores below; neither is claimed here. -/
+
+/-- SC-before: program order, program order to a
+    different location sandwiching happens-before,
+    same-location happens-before, modification
+    order, and from-reads. -/
+def rcScb (G : RCExec) (a b : Nat) : Prop :=
+  G.po a b ∨
+  (∃ x y, G.po a x ∧
+    (G.lab a).loc ≠ (G.lab x).loc ∧ rcHb G x y ∧
+    G.po y b ∧ (G.lab y).loc ≠ (G.lab b).loc) ∨
+  (rcHb G a b ∧ (G.lab a).loc = (G.lab b).loc) ∨
+  G.mo a b ∨ rcFr G a b
+
+/-- An SC access endpoint (not a fence). -/
+def rcScAccess (G : RCExec) (a : Nat) : Prop :=
+  (G.lab a).mode = .sc ∧ (G.lab a).kind ≠ .fence
+
+/-- An SC fence endpoint. -/
+def rcScFence (G : RCExec) (a : Nat) : Prop :=
+  (G.lab a).mode = .sc ∧ (G.lab a).kind = .fence
+
+/-- `pscbase`: an SC access, or an SC fence
+    happens-before the `scb` source, `scb`, then an
+    SC access or a target happens-before an SC
+    fence. -/
+def rcPscBase (G : RCExec) (a b : Nat) : Prop :=
+  ∃ x y,
+    ((x = a ∧ rcScAccess G a) ∨
+     (rcScFence G a ∧ (x = a ∨ rcHb G a x))) ∧
+    rcScb G x y ∧
+    ((y = b ∧ rcScAccess G b) ∨
+     (rcScFence G b ∧ (y = b ∨ rcHb G y b)))
+
+/-- `pscF`: SC fences ordered by happens-before,
+    possibly through one extended-coherence step. -/
+def rcPscF (G : RCExec) (a b : Nat) : Prop :=
+  rcScFence G a ∧ rcScFence G b ∧
+  (rcHb G a b ∨
+   ∃ x y, rcHb G a x ∧ rcEco G x y ∧ rcHb G y b)
+
+/-- The full RC11 SC order, closed. -/
+def rcPscFull (G : RCExec) : Nat → Nat → Prop :=
+  RCClos (fun a b => rcPscBase G a b ∨ rcPscF G a b)
+
+/-- Consistency with the full SC axiom: the earlier
+    axioms plus `psc` acyclic in its real form. -/
+structure RCConsistentFull (G : RCExec) : Prop
+    extends RCConsistent G where
+  sc_full_acyclic : ∀ a, ¬ rcPscFull G a a
+
+/-- An `scb` edge between two SC accesses is a
+    `pscbase` edge. -/
+theorem rcPscBase_of_scb {G : RCExec} {a b : Nat}
+    (ha : rcScAccess G a) (hb : rcScAccess G b)
+    (h : rcScb G a b) : rcPscFull G a b :=
+  .base (Or.inl ⟨a, b, Or.inl ⟨rfl, ha⟩, h,
+    Or.inl ⟨rfl, hb⟩⟩)
+
+/-- All-SC store buffering is forbidden by the full
+    SC order: a `pscbase` cycle through program
+    order and from-reads. -/
+theorem rcStoreBufferingScFull {G : RCExec}
+    (hG : RCConsistentFull G)
+    {wx ry wy rx ix iy : Nat}
+    (hpo1 : G.po wx ry) (hpo2 : G.po wy rx)
+    (hstale1 : G.rf iy ry) (hmo1 : G.mo iy wy)
+    (hstale2 : G.rf ix rx) (hmo2 : G.mo ix wx)
+    (hwx : rcScAccess G wx) (hry : rcScAccess G ry)
+    (hwy : rcScAccess G wy) (hrx : rcScAccess G rx) :
+    False := by
+  have e1 := rcPscBase_of_scb hwx hry (Or.inl hpo1)
+  have e2 := rcPscBase_of_scb hry hwy
+    (Or.inr (Or.inr (Or.inr (Or.inr
+      ⟨iy, hstale1, hmo1⟩))))
+  have e3 := rcPscBase_of_scb hwy hrx (Or.inl hpo2)
+  have e4 := rcPscBase_of_scb hrx hwx
+    (Or.inr (Or.inr (Or.inr (Or.inr
+      ⟨ix, hstale2, hmo2⟩))))
+  exact hG.sc_full_acyclic wx
+    (.trans (.trans e1 e2) (.trans e3 e4))
+
+/-- All-SC IRIW is forbidden by the full SC order:
+    every access SC, the two readers disagree, and
+    `pscbase` closes the cycle through
+    same-location happens-before, program order and
+    from-reads. -/
+theorem rcIriwScFull {G : RCExec}
+    (hG : RCConsistentFull G)
+    {wx wy rx1 ry0 ry1 rx0 ix iy : Nat}
+    (hpo1 : G.po rx1 ry0) (hpo2 : G.po ry1 rx0)
+    (hrf1 : G.rf wx rx1) (hrf2 : G.rf iy ry0)
+    (hmo1 : G.mo iy wy)
+    (hrf3 : G.rf wy ry1) (hrf4 : G.rf ix rx0)
+    (hmo2 : G.mo ix wx)
+    (hwwx : rcIsWrite (G.lab wx))
+    (hwwy : rcIsWrite (G.lab wy))
+    (hlocx : (G.lab wx).loc = (G.lab rx1).loc)
+    (hlocy : (G.lab wy).loc = (G.lab ry1).loc)
+    (hwx : rcScAccess G wx) (hwy : rcScAccess G wy)
+    (hrx1 : rcScAccess G rx1)
+    (hry0 : rcScAccess G ry0)
+    (hry1 : rcScAccess G ry1)
+    (hrx0 : rcScAccess G rx0) : False := by
+  have hhb1 : rcHb G wx rx1 :=
+    .base (Or.inr (rcSw_direct hrf1 hwwx
+      (Or.inr (Or.inr hwx.1))
+      (Or.inr (Or.inr hrx1.1))))
+  have hhb2 : rcHb G wy ry1 :=
+    .base (Or.inr (rcSw_direct hrf3 hwwy
+      (Or.inr (Or.inr hwy.1))
+      (Or.inr (Or.inr hry1.1))))
+  have e1 := rcPscBase_of_scb hwx hrx1
+    (Or.inr (Or.inr (Or.inl ⟨hhb1, hlocx⟩)))
+  have e2 := rcPscBase_of_scb hrx1 hry0 (Or.inl hpo1)
+  have e3 := rcPscBase_of_scb hry0 hwy
+    (Or.inr (Or.inr (Or.inr (Or.inr
+      ⟨iy, hrf2, hmo1⟩))))
+  have e4 := rcPscBase_of_scb hwy hry1
+    (Or.inr (Or.inr (Or.inl ⟨hhb2, hlocy⟩)))
+  have e5 := rcPscBase_of_scb hry1 hrx0 (Or.inl hpo2)
+  have e6 := rcPscBase_of_scb hrx0 hwx
+    (Or.inr (Or.inr (Or.inr (Or.inr
+      ⟨ix, hrf4, hmo2⟩))))
+  exact hG.sc_full_acyclic wx
+    (.trans (.trans (.trans e1 e2) (.trans e3 e4))
+      (.trans e5 e6))
+
+/-- Store buffering with SC fences is forbidden by
+    `pscF` itself: each fence reaches the other by
+    happens-before through one from-reads step. -/
+theorem rcStoreBufferingScFenceFull {G : RCExec}
+    (hG : RCConsistentFull G)
+    {wx f1 rx wy f2 ry ix iy : Nat}
+    (hpo1 : G.po wx f1) (hpo2 : G.po f1 rx)
+    (hpo3 : G.po wy f2) (hpo4 : G.po f2 ry)
+    (hstale1 : G.rf iy rx) (hmo1 : G.mo iy wy)
+    (hstale2 : G.rf ix ry) (hmo2 : G.mo ix wx)
+    (hf1 : rcScFence G f1) (hf2 : rcScFence G f2) :
+    False := by
+  have e1 : rcPscFull G f1 f2 :=
+    .base (Or.inr ⟨hf1, hf2, Or.inr ⟨rx, wy,
+      .base (Or.inl hpo2),
+      .base (Or.inr (Or.inr ⟨iy, hstale1, hmo1⟩)),
+      .base (Or.inl hpo3)⟩⟩)
+  have e2 : rcPscFull G f2 f1 :=
+    .base (Or.inr ⟨hf2, hf1, Or.inr ⟨ry, wx,
+      .base (Or.inl hpo4),
+      .base (Or.inr (Or.inr ⟨ix, hstale2, hmo2⟩)),
+      .base (Or.inl hpo1)⟩⟩)
+  exact hG.sc_full_acyclic f1 (.trans e1 e2)
+
+
 end XPhageCore
