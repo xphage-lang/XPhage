@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: or-patterns and guards are mechanized
+  over the probe exhaustiveness core — an or-arm
+  expands to one row per alternative with coverage
+  and exhaustiveness equal to the expanded rows, and
+  a guarded arm contributes no coverage: a guarded
+  wildcard neither makes a probe exhaustive, nor
+  rescues a missing witness, nor makes a later arm
+  redundant — with no `sorry`. Still a fragment:
+  nested or-patterns, guard expressions and binding
+  consistency across alternatives are not modelled.
 - Formal core: the Option/Result stdlib combinators
   are mechanized — map/and-then/filter/or-else/
   flatten/unwrap-or for `Option`, map/map-err/

@@ -325,7 +325,17 @@ What this is:
   the payload question, a duplicated nested arm is
   redundant at any depth, and a missing nested case
   lifts to a witness for the whole probe.
-  Or-patterns, guards, range patterns and witness
+  The or-pattern/guard core mechanizes the two arm
+  forms on top of the flat core: an or-arm expands to
+  one row per alternative with coverage and
+  exhaustiveness proved equal to the expanded rows
+  (Maranget's specialization step), and a guarded arm
+  contributes no coverage at all — a guarded wildcard
+  neither makes a probe exhaustive, nor rescues a
+  missing witness, nor makes a later arm redundant,
+  because the guard can always be false. Nested
+  or-patterns, guard expressions, binding consistency
+  across alternatives, range patterns and witness
   printing are not modelled. The ownership
   checker core mechanizes the live/moved discipline:
   use-after-move and double-move are rejected
@@ -395,7 +405,7 @@ What this is not:
   checker core above, flux beyond the cell/observer/batch/
   XP3015 checker core above, Send/Sync beyond the
   summary-algebra and recursive-type cores above, exhaustiveness beyond
-  the flat and nested-pattern cores above, ownership beyond
+  the flat, nested-pattern and or-pattern/guard cores above, ownership beyond
   the live/moved and partial-move checker cores
   above, and the rest of
   XPhage are outside the core. Their safety rests on the

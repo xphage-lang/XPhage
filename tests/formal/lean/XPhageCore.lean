@@ -9775,4 +9775,188 @@ theorem option_result_example :
       none :=
   ⟨rfl, rfl, rfl, rfl⟩
 
+
+
+/- ── Or-pattern / guard core ──
+   An or-pattern arm (`A | B -> ...`) is one arm with
+   several alternatives; a guarded arm (`P if cond ->
+   ...`) may fail at runtime even when its pattern
+   matches.  Maranget's usefulness algorithm expands
+   an or-pattern into one row per alternative during
+   specialization, and a guard contributes no coverage
+   at all: a guarded arm never makes a probe exhaustive
+   and never makes a later arm unreachable, because the
+   guard can always be false (Maranget, "Warnings for
+   pattern matching", JFP 2007; the guard rule as
+   implemented in rustc's match checker), in this
+   fragment's own flat form over the `Pat` core above.
+   Nested or-patterns, guard expressions themselves
+   and binding consistency across alternatives are not
+   modelled. -/
+
+/-- One probe arm: a list of or-alternatives (a plain
+    arm is the one-alternative case) and whether a
+    guard can make it fail. -/
+structure GArm where
+  alts : List Pat
+  guarded : Bool
+  deriving DecidableEq, Repr
+
+/-- Coverage an arm contributes to exhaustiveness: an
+    unguarded arm covers every variant any alternative
+    matches; a guarded arm covers nothing, whatever it
+    names — the guard may be false. -/
+def armCovers (arm : GArm) (v : Nat) : Bool :=
+  if arm.guarded then false
+  else arm.alts.any (fun p => patMatches p v)
+
+def coveredByG (arms : List GArm) (v : Nat) : Bool :=
+  arms.any (fun arm => armCovers arm v)
+
+def exhaustiveG (variants : List Nat)
+    (arms : List GArm) : Bool :=
+  variants.all (coveredByG arms)
+
+/-- Usefulness against guarded/or arms: the candidate
+    (itself an or-pattern, unguarded) matches some
+    variant no earlier arm covers. -/
+def usefulG (variants : List Nat) (before : List GArm)
+    (cand : List Pat) : Bool :=
+  variants.any (fun v =>
+    cand.any (fun p => patMatches p v) &&
+      !coveredByG before v)
+
+/-- Row expansion: the flat pattern rows an arm list
+    is equivalent to — every alternative of every
+    unguarded arm, guarded arms contributing no row. -/
+def expandArms (arms : List GArm) : List Pat :=
+  arms.flatMap (fun arm =>
+    if arm.guarded then [] else arm.alts)
+
+/-- Or-expansion is exact for coverage: covering by
+    or/guard arms is covering by the expanded rows.
+    This is Maranget's specialization step for
+    or-patterns, stated as a coverage equality. -/
+theorem coveredByG_expand (arms : List GArm)
+    (v : Nat) :
+    coveredByG arms v =
+    coveredBy (expandArms arms) v := by
+  unfold coveredByG coveredBy expandArms armCovers
+  rw [List.any_flatMap]
+  refine List.any_congr rfl ?_
+  intro arm
+  by_cases hg : arm.guarded = true
+  · simp [hg]
+  · have hg' : arm.guarded = false := by
+      cases h : arm.guarded with
+      | false => rfl
+      | true => exact absurd h hg
+    simp [hg']
+
+/-- Exhaustiveness over or/guard arms is
+    exhaustiveness over the expanded rows, so the
+    flat core's theorems apply unchanged. -/
+theorem exhaustiveG_expand (variants : List Nat)
+    (arms : List GArm) :
+    exhaustiveG variants arms =
+    exhaustive variants (expandArms arms) := by
+  unfold exhaustiveG exhaustive
+  refine List.all_congr rfl ?_
+  intro v
+  exact coveredByG_expand arms v
+
+/-- An or-arm covers exactly the union of its
+    alternatives: one alternative matching is enough,
+    and no alternative matching is not covered. -/
+theorem or_arm_covers_iff {alts : List Pat}
+    {v : Nat} :
+    armCovers ⟨alts, false⟩ v = true ↔
+    ∃ p ∈ alts, patMatches p v = true := by
+  unfold armCovers
+  simp [List.any_eq_true]
+
+/-- A guard gives no coverage: adding a guarded arm,
+    even a guarded wildcard, changes no variant's
+    coverage, exhaustiveness, or missing witness. -/
+theorem guarded_arm_no_coverage
+    (arms : List GArm) (alts : List Pat) (v : Nat) :
+    coveredByG (⟨alts, true⟩ :: arms) v =
+    coveredByG arms v := by
+  unfold coveredByG armCovers
+  simp
+
+theorem guarded_arm_not_exhaustive
+    {variants : List Nat} {arms : List GArm}
+    (alts : List Pat) :
+    exhaustiveG variants (⟨alts, true⟩ :: arms) =
+    exhaustiveG variants arms := by
+  unfold exhaustiveG
+  refine List.all_congr rfl ?_
+  intro v
+  exact guarded_arm_no_coverage arms alts v
+
+/-- The missing witness survives a guarded arm: if
+    variant `v` was uncovered, a guarded wildcard
+    naming it still leaves it the witness. -/
+theorem guarded_wild_keeps_witness
+    {variants : List Nat} {arms : List GArm}
+    {v : Nat} (hv : v ∈ variants)
+    (h : coveredByG arms v = false) :
+    exhaustiveG variants
+      (⟨[.wild], true⟩ :: arms) = false := by
+  rw [guarded_arm_not_exhaustive]
+  unfold exhaustiveG
+  rw [List.all_eq_false]
+  exact ⟨v, hv, by simp [h]⟩
+
+/-- A guarded arm never makes a later arm redundant:
+    usefulness after a guarded wildcard is usefulness
+    against no arms at all. -/
+theorem guarded_arm_not_redundant
+    {variants : List Nat} {cand : List Pat}
+    (alts : List Pat) :
+    usefulG variants [⟨alts, true⟩] cand =
+    usefulG variants [] cand := by
+  unfold usefulG
+  refine List.any_congr rfl ?_
+  intro v
+  rw [guarded_arm_no_coverage]
+
+/-- An unguarded or-arm naming every variant is
+    exhaustive with no wildcard: or-alternatives
+    count for coverage exactly like separate arms. -/
+theorem or_arm_all_variants_exhaustive
+    {variants : List Nat}
+    (h : ∀ v ∈ variants, Pat.tag v ∈
+      variants.map Pat.tag) :
+    exhaustiveG variants
+      [⟨variants.map Pat.tag, false⟩] = true := by
+  rw [exhaustiveG_expand]
+  have hexp : expandArms
+      [⟨variants.map Pat.tag, false⟩] =
+      variants.map Pat.tag := by simp [expandArms]
+  rw [hexp]
+  exact all_variants_named_exhaustive _ h
+
+/-- The or/guard example: `0 | 1` plus `2` is
+    exhaustive over three variants, `0 | 1` alone
+    leaves `2` uncovered, a guarded wildcard does not
+    rescue it, and the arm after a guarded wildcard
+    is still useful. -/
+theorem or_guard_example :
+    exhaustiveG [0, 1, 2]
+      [⟨[.tag 0, .tag 1], false⟩,
+       ⟨[.tag 2], false⟩] = true ∧
+    exhaustiveG [0, 1, 2]
+      [⟨[.tag 0, .tag 1], false⟩] = false ∧
+    exhaustiveG [0, 1, 2]
+      [⟨[.tag 0, .tag 1], false⟩,
+       ⟨[.wild], true⟩] = false ∧
+    usefulG [0, 1, 2] [⟨[.wild], true⟩]
+      [.tag 2] = true ∧
+    usefulG [0, 1, 2] [⟨[.wild], false⟩]
+      [.tag 2] = false :=
+  ⟨by decide, by decide, by decide, by decide,
+   by decide⟩
+
 end XPhageCore
