@@ -26,6 +26,21 @@ of the release notes, not an afterthought.
 ### Added
 
 - Formal core: the Lean fragment now mechanizes
+  thread semantics — a sequentially consistent cell
+  store, thread actions (read/write/atomic
+  increment), execution under an explicit schedule
+  and the data-race predicate: threads writing
+  disjoint cells commute, so every interleaving
+  ends in the sequential store; read-only sharing
+  and disjoint access never race, a write/read or
+  write/write pair on one cell does, and atomic
+  increments on one cell commute with both landing
+  — with no `sorry`. Still a fragment: real OS
+  threads, weak memory, deadlock and panic
+  propagation are not modelled, and this is not a
+  whole-language proof.
+
+- Formal core: the Lean fragment now mechanizes
   generic parameters — substitution over type shapes
   with identity and composition laws, and the
   summary substitution lemma (summarizing an

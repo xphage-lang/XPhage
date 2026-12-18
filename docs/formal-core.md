@@ -232,8 +232,27 @@ What this is:
   a child exactly when both bits hold while a
   `ref`/`mut_ref` alias capture never crosses — the
   auto-trait derivation of the Rustonomicon ("Send
-  and Sync") in this fragment's own form. Thread
-  semantics is not modelled there. The
+  and Sync") in this fragment's own form. The
+  thread-semantics core mechanizes the interleaving
+  those rules are sound for: a sequentially
+  consistent cell store, thread actions (read /
+  write / atomic increment), execution under an
+  explicit schedule, and the data-race predicate
+  over two threads' access sets. Proved: threads
+  writing disjoint cells commute as whole
+  executions, so every interleaving that runs both
+  to completion ends in the sequential store
+  (schedule independence — the operational content
+  of ownership transfer plus read-only sharing);
+  read-only sharing never races (Sync), disjoint
+  access never races (Send/ownership), a
+  write/read or write/write pair on one cell does
+  race (the predicate is not vacuous — the shape
+  XP3015/XP3016/XP3019 reject), and atomic
+  increments on one cell commute with both landing
+  (the synchronized case). Real OS threads, the
+  weak-memory model, lock fairness/deadlock and
+  panic propagation are not modelled. The
   generic-parameter core mechanizes the trusted-leaf
   judgement: substitution over type shapes (identity
   and composition laws) and the summary substitution
@@ -353,7 +372,8 @@ What this is not:
   substitution-lemma core above, Echo beyond the two-child nursery core above
   (typed `EchoAgg` results; cancellation only as the
   two-child token core above; channels only as the
-  bounded int queue core above, no thread semantics),
+  bounded int queue core above, thread semantics
+  only as the interleaving/race core above),
   FFI beyond the contract/guard core above (the foreign
   implementation itself is trusted, never verified),
   handles beyond the `World<int>` core above,

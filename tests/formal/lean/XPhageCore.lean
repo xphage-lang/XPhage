@@ -207,6 +207,14 @@ place discipline, in this fragment's own form —
 runtime-index places and XP3008 borrow invalidation
 are not modelled).
 
+And the thread-semantics core (interleaving over a
+sequentially consistent cell store: disjoint writers
+commute so every schedule ends in the sequential
+store, read-only/disjoint access never races, a
+write pair on one cell does, atomic increments
+commute — real threads and weak memory are not
+modelled).
+
 Scope, honestly: this is a mechanized proof for this
 fragment only.  It is not a proof of the whole language, of
 the compiler, or of Rust-level safety (RustBelt, POPL 2018,
@@ -8717,6 +8725,432 @@ theorem parametric_id {α : Type}
   have h := hrel α α (fun x y => x = a ∧ y = a)
     a a ⟨rfl, rfl⟩
   exact h.1
+
+
+
+
+/- ── Thread-semantics core ──
+   Echo children and task threads run concurrently:
+   the scheduler may interleave their steps in any
+   order, and the safety claim is that no interleaving
+   is a data race — two accesses to one cell, at
+   least one a write, with no synchronization between
+   them.  XPhage's checker buys that claim before
+   runtime: a value capture crosses into a child only
+   when Send and Sync (XP3016/XP3019, the summary core
+   above), an alias capture never crosses, `flux`
+   never crosses (XP3015), and shared mutation goes
+   through channels/atomics/handles.  This core is
+   the interleaving semantics those rules are sound
+   for, in the fragment's own form: a store of cells,
+   thread actions (read / write / atomic increment),
+   execution under an explicit schedule, and the race
+   predicate over two threads' access sets.  Proved:
+   threads writing disjoint cells commute, so every
+   interleaving of two such threads ends in the
+   sequential store (the diamond property — schedule
+   independence is what ownership transfer means);
+   read-only sharing never races (the Sync case);
+   disjoint access never races (the Send/ownership
+   case); a write/write or write/read pair on one
+   cell does race, so the predicate is not vacuous;
+   and atomic increments commute even on one cell,
+   both landing, in either order (the synchronized
+   case channels/atomics provide).  Real OS threads,
+   the weak-memory model, lock fairness/deadlock and
+   panic propagation are not modelled — the store is
+   sequentially consistent, which is the level the
+   checker's claim is stated at. -/
+
+/-- A shared store: cell index to value. -/
+abbrev TStore := Nat → Int
+
+def tWrite (s : TStore) (c : Nat) (v : Int) :
+    TStore :=
+  fun x => if x = c then v else s x
+
+theorem tWrite_same (s : TStore) (c : Nat) (v : Int) :
+    tWrite s c v c = v := by simp [tWrite]
+
+theorem tWrite_other {s : TStore} {c x : Nat}
+    (h : x ≠ c) (v : Int) :
+    tWrite s c v x = s x := by simp [tWrite, h]
+
+/-- Writes to disjoint cells commute: neither order
+    can observe or clobber the other. -/
+theorem tWrite_comm {a b : Nat} (h : a ≠ b)
+    (s : TStore) (x y : Int) :
+    tWrite (tWrite s a x) b y =
+    tWrite (tWrite s b y) a x := by
+  funext c
+  by_cases hc : c = b
+  · subst hc
+    simp [tWrite, Ne.symm h]
+  · by_cases hc2 : c = a
+    · subst hc2
+      simp [tWrite, h]
+    · simp [tWrite, hc, hc2]
+
+/-- One thread action on the shared store.  A read
+    does not change the store; an atomic increment
+    is one indivisible step. -/
+inductive TAction where
+  | read (c : Nat)
+  | write (c : Nat) (v : Int)
+  | atomicInc (c : Nat)
+  deriving DecidableEq, Repr
+
+def tStep (s : TStore) : TAction → TStore
+  | .read _ => s
+  | .write c v => tWrite s c v
+  | .atomicInc c => tWrite s c (s c + 1)
+
+/-- Cells a thread writes (atomics count as writes
+    for disjointness, reads do not). -/
+def tWriteCells : List TAction → List Nat
+  | [] => []
+  | .read _ :: rest => tWriteCells rest
+  | .write c _ :: rest => c :: tWriteCells rest
+  | .atomicInc c :: rest => c :: tWriteCells rest
+
+/-- Run one thread's actions in order. -/
+def tExec (s : TStore) : List TAction → TStore
+  | [] => s
+  | a :: rest => tExec (tStep s a) rest
+
+theorem tExec_append (s : TStore)
+    (xs ys : List TAction) :
+    tExec s (xs ++ ys) = tExec (tExec s xs) ys := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons a rest ih => exact ih _
+
+/-- Frame: a thread changes only cells it writes.
+    Everything else in the store is untouched,
+    whatever the thread does. -/
+theorem tExec_frame {s : TStore}
+    {xs : List TAction} {c : Nat}
+    (h : c ∉ tWriteCells xs) :
+    tExec s xs c = s c := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons a rest ih =>
+      cases a with
+      | read d => exact ih h
+      | write d v =>
+          simp only [tWriteCells, List.mem_cons,
+            not_or] at h
+          show tExec (tWrite s d v) rest c = s c
+          rw [ih h.2]
+          exact tWrite_other h.1 v
+      | atomicInc d =>
+          simp only [tWriteCells, List.mem_cons,
+            not_or] at h
+          show tExec (tWrite s d (s d + 1)) rest c = s c
+          rw [ih h.2]
+          exact tWrite_other h.1 _
+
+/-- Congruence away from one cell: if two stores
+    agree everywhere except possibly `d`, and a
+    thread never writes `d`, its executions agree
+    everywhere except possibly `d` — a thread cannot
+    observe a difference in a cell it does not write
+    through the cells it does. -/
+theorem tExec_congr_except {s t : TStore} {d : Nat}
+    (hagree : ∀ x, x ≠ d → s x = t x)
+    {ys : List TAction} (hd : d ∉ tWriteCells ys) :
+    ∀ c, c ≠ d → tExec s ys c = tExec t ys c := by
+  induction ys generalizing s t with
+  | nil => intro c hc; exact hagree c hc
+  | cons a rest ih =>
+      intro c hc
+      cases a with
+      | read e => exact ih hagree hd c hc
+      | write e v =>
+          simp only [tWriteCells, List.mem_cons,
+            not_or] at hd
+          apply ih _ hd.2 c hc
+          intro x hx
+          by_cases hxe : x = e
+          · subst hxe
+            simp [tStep, tWrite_same]
+          · simp [tStep, tWrite_other hxe, hagree x hx]
+      | atomicInc e =>
+          simp only [tWriteCells, List.mem_cons,
+            not_or] at hd
+          apply ih _ hd.2 c hc
+          intro x hx
+          by_cases hxe : x = e
+          · subst hxe
+            simp [tStep, tWrite_same, hagree x hx]
+          · simp [tStep, tWrite_other hxe, hagree x hx]
+
+/-- A write to a cell another thread never writes
+    commutes past that thread's whole execution. -/
+theorem tWrite_exec_comm {d : Nat} {ys : List TAction}
+    (hd : d ∉ tWriteCells ys) (s : TStore) (v : Int) :
+    tExec (tWrite s d v) ys =
+    tWrite (tExec s ys) d v := by
+  funext c
+  by_cases hc : c = d
+  · subst hc
+    rw [tExec_frame hd, tWrite_same, tWrite_same]
+  · rw [tWrite_other hc]
+    apply tExec_congr_except _ hd c hc
+    intro x hx
+    exact tWrite_other hx v
+
+/-- An atomic increment of a cell another thread
+    never writes commutes past it too, and the
+    increment reads the pre-thread value because the
+    thread cannot have changed that cell. -/
+theorem tAtomicInc_exec_comm {d : Nat}
+    {ys : List TAction} (hd : d ∉ tWriteCells ys)
+    (s : TStore) :
+    tExec (tWrite s d (s d + 1)) ys =
+    tWrite (tExec s ys) d (s d + 1) :=
+  tWrite_exec_comm hd s (s d + 1)
+
+/-- Two threads writing disjoint cells commute as
+    whole executions: running one then the other, in
+    either order, ends in the same store.  This is
+    the diamond the scheduler cannot break. -/
+theorem tExec_comm_disjoint {xs ys : List TAction}
+    (h : ∀ c ∈ tWriteCells xs,
+      c ∉ tWriteCells ys)
+    (s : TStore) :
+    tExec (tExec s xs) ys =
+    tExec (tExec s ys) xs := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons a rest ih =>
+      have hrest : ∀ c ∈ tWriteCells rest,
+          c ∉ tWriteCells ys := by
+        intro c hc
+        apply h
+        cases a with
+        | read d => exact hc
+        | write d v => exact List.mem_cons_of_mem d hc
+        | atomicInc d => exact List.mem_cons_of_mem d hc
+      cases a with
+      | read d => exact ih hrest s
+      | write d v =>
+          have hd : d ∉ tWriteCells ys :=
+            h d (by simp [tWriteCells])
+          show tExec (tExec (tWrite s d v) rest) ys =
+            tExec (tWrite (tExec s ys) d v) rest
+          rw [ih hrest, tWrite_exec_comm hd]
+      | atomicInc d =>
+          have hd : d ∉ tWriteCells ys :=
+            h d (by simp [tWriteCells])
+          show tExec (tExec (tWrite s d (s d + 1)) rest)
+              ys =
+            tExec (tWrite (tExec s ys) d
+              (tExec s ys d + 1)) rest
+          rw [ih hrest, tAtomicInc_exec_comm hd,
+            tExec_frame hd]
+
+/-- Execution under an explicit schedule: `true`
+    steps the left thread, `false` the right.  A
+    schedule that names an exhausted thread skips. -/
+def tInterleave : List Bool → List TAction →
+    List TAction → TStore → TStore
+  | [], _, _, s => s
+  | true :: sched, a :: xs, ys, s =>
+      tInterleave sched xs ys (tStep s a)
+  | true :: sched, [], ys, s =>
+      tInterleave sched [] ys s
+  | false :: sched, xs, b :: ys, s =>
+      tInterleave sched xs ys (tStep s b)
+  | false :: sched, xs, [], s =>
+      tInterleave sched xs [] s
+
+/-- Schedule independence for disjoint writers:
+    every interleaving that runs both threads to
+    completion ends in the sequential store.  The
+    scheduler's choices are unobservable — that is
+    the operational content of ownership transfer
+    (Send) plus read-only sharing (Sync). -/
+theorem tInterleave_disjoint_eq_sequential :
+    ∀ (sched : List Bool) (xs ys : List TAction)
+      (s : TStore),
+      sched.count true = xs.length →
+      sched.count false = ys.length →
+      (∀ c ∈ tWriteCells xs, c ∉ tWriteCells ys) →
+      tInterleave sched xs ys s =
+      tExec (tExec s xs) ys := by
+  intro sched
+  induction sched with
+  | nil =>
+      intro xs ys s htrue hfalse _
+      cases xs with
+      | nil =>
+          cases ys with
+          | nil => rfl
+          | cons b ys => simp at hfalse
+      | cons a xs => simp at htrue
+  | cons step sched ih =>
+      intro xs ys s htrue hfalse hdisj
+      cases step with
+      | true =>
+          cases xs with
+          | nil => simp at htrue
+          | cons a xs =>
+              simp at htrue
+              have htrue' : sched.count true =
+                  xs.length := by omega
+              have hfalse' : sched.count false =
+                  ys.length := by
+                simpa using hfalse
+              have hrest : ∀ c ∈ tWriteCells xs,
+                  c ∉ tWriteCells ys := by
+                intro c hc
+                apply hdisj
+                cases a with
+                | read d => exact hc
+                | write d v =>
+                    exact List.mem_cons_of_mem d hc
+                | atomicInc d =>
+                    exact List.mem_cons_of_mem d hc
+              show tInterleave sched xs ys (tStep s a) = _
+              rw [ih xs ys _ htrue' hfalse' hrest]
+              rfl
+      | false =>
+          cases ys with
+          | nil => simp at hfalse
+          | cons b ys =>
+              have htrue' : sched.count true =
+                  xs.length := by
+                simpa using htrue
+              simp at hfalse
+              have hfalse' : sched.count false =
+                  ys.length := by omega
+              have hdisj' : ∀ c ∈ tWriteCells xs,
+                  c ∉ tWriteCells ys := by
+                intro c hc hmem
+                exact hdisj c hc
+                  (by cases b with
+                      | read d => exact hmem
+                      | write d v =>
+                          exact List.mem_cons_of_mem d hmem
+                      | atomicInc d =>
+                          exact List.mem_cons_of_mem d hmem)
+              show tInterleave sched xs ys (tStep s b) = _
+              rw [ih xs ys _ htrue' hfalse' hdisj']
+              -- The right head action commutes past
+              -- the whole left thread: disjointness
+              -- is symmetric for the singleton.
+              have hsingle : ∀ c ∈ tWriteCells xs,
+                  c ∉ tWriteCells [b] := by
+                intro c hc hmem
+                cases b with
+                | read d => simp [tWriteCells] at hmem
+                | write d v =>
+                    simp only [tWriteCells,
+                      List.mem_cons, List.not_mem_nil,
+                      or_false] at hmem
+                    subst hmem
+                    exact hdisj c hc (by simp [tWriteCells])
+                | atomicInc d =>
+                    simp only [tWriteCells,
+                      List.mem_cons, List.not_mem_nil,
+                      or_false] at hmem
+                    subst hmem
+                    exact hdisj c hc (by simp [tWriteCells])
+              have hcomm := tExec_comm_disjoint
+                (xs := xs) (ys := [b]) hsingle s
+              simp only [tExec] at hcomm ⊢
+              rw [← hcomm]
+
+/-- One access: cell and whether it writes. -/
+def tAccesses : List TAction → List (Nat × Bool)
+  | [] => []
+  | .read c :: rest => (c, false) :: tAccesses rest
+  | .write c _ :: rest => (c, true) :: tAccesses rest
+  | .atomicInc c :: rest =>
+      (c, true) :: tAccesses rest
+
+/-- A data race between two threads: some cell both
+    access, at least one writing, with no
+    synchronization in the model to order them.
+    (Atomic increments are counted as writes here:
+    the race predicate is about unsynchronized
+    access, and the atomic case is discharged by
+    commutation below, not by hiding the access.) -/
+def tRaces (xs ys : List TAction) : Bool :=
+  (tAccesses xs).any (fun a =>
+    (tAccesses ys).any (fun b =>
+      a.1 == b.1 && (a.2 || b.2)))
+
+/-- Read-only sharing never races: the Sync case. -/
+theorem tRaces_readonly {xs ys : List TAction}
+    (hx : ∀ a ∈ tAccesses xs, a.2 = false)
+    (hy : ∀ b ∈ tAccesses ys, b.2 = false) :
+    tRaces xs ys = false := by
+  unfold tRaces
+  rw [List.any_eq_false]
+  intro a ha
+  simp only [Bool.not_eq_true, List.any_eq_false]
+  intro b hb
+  simp [hx a ha, hy b hb]
+
+/-- Disjoint access never races: the ownership
+    (Send) case, where each cell has one owner. -/
+theorem tRaces_disjoint {xs ys : List TAction}
+    (h : ∀ a ∈ tAccesses xs, ∀ b ∈ tAccesses ys,
+      a.1 ≠ b.1) :
+    tRaces xs ys = false := by
+  unfold tRaces
+  rw [List.any_eq_false]
+  intro a ha
+  simp only [Bool.not_eq_true, List.any_eq_false]
+  intro b hb
+  simp [h a ha b hb]
+
+/-- The race predicate is not vacuous: a write
+    against a read or a write on one cell races.
+    This is the shape XP3015/XP3016/XP3019 reject
+    before runtime. -/
+theorem tRaces_example :
+    tRaces [.write 0 1] [.read 0] = true ∧
+    tRaces [.write 0 1] [.write 0 2] = true ∧
+    tRaces [.read 0] [.read 0] = false ∧
+    tRaces [.write 0 1] [.write 1 2] = false :=
+  ⟨by decide, by decide, by decide, by decide⟩
+
+/-- Atomic increments on one cell commute and both
+    land: the synchronized case, where sharing a
+    cell is safe because the step is indivisible. -/
+theorem tAtomicInc_comm (s : TStore) (c d : Nat) :
+    tStep (tStep s (.atomicInc c)) (.atomicInc d) =
+    tStep (tStep s (.atomicInc d)) (.atomicInc c) := by
+  funext x
+  by_cases hcd : c = d
+  · subst hcd; rfl
+  · by_cases hx : x = c
+    · subst hx
+      simp [tStep, tWrite, hcd]
+    · by_cases hx2 : x = d
+      · subst hx2
+        simp [tStep, tWrite, Ne.symm hcd]
+      · simp [tStep, tWrite, hx, hx2]
+
+theorem tAtomicInc_twice (s : TStore) (c : Nat) :
+    tStep (tStep s (.atomicInc c)) (.atomicInc c) c =
+    s c + 2 := by
+  simp [tStep, tWrite_same]
+  omega
+
+/-- The thread example: two children writing their
+    own cells end in the same store under either
+    schedule, and neither races the other. -/
+theorem thread_example :
+    tInterleave [true, false] [.write 0 1]
+        [.write 1 2] (fun _ => 0) 0 = 1 ∧
+    tInterleave [false, true] [.write 0 1]
+        [.write 1 2] (fun _ => 0) 1 = 2 ∧
+    tRaces [.write 0 1] [.write 1 2] = false :=
+  ⟨by decide, by decide, by decide⟩
 
 
 end XPhageCore
