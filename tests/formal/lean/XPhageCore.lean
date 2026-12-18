@@ -51,8 +51,12 @@ handle included; the handle is a plain triple in region
 add/remove, and `worldNextHandle` names the handle the
 next add issues, the total core form of `world_add`'s
 return value since the core threads the updated world
-as a value; generic element types, `world_set`/`update`
-and the surface `Option`/panic returns are not modelled),
+as a value; generic element types and the surface
+`Option`/panic returns are not modelled; the
+write side (`world_set`/`world_update` through a
+handle, stale/foreign set the identity, ABA write
+rejected, invariant preserved) is mechanized in
+the handle-deepening core at the end of the file),
 a bounded int channel core
 (`task_channel`/`task_send`/`task_recv_or`/`task_close`:
 a FIFO queue with a capacity bound and a closed flag;
@@ -9152,5 +9156,162 @@ theorem thread_example :
     tRaces [.write 0 1] [.write 1 2] = false :=
   ⟨by decide, by decide, by decide⟩
 
+
+
+
+/- ── Generational-handle deepening: set / update ──
+   The handle core above proves add/get/remove.  The
+   surface also has `world_set` / `world_update`:
+   writing through a handle.  The safety content is
+   the same generation check on the write side — a
+   stale handle must not write into the slot's new
+   occupant (the ABA write), a foreign handle must
+   not write at all, and a live set changes exactly
+   the named slot, keeping its generation so the
+   handle stays live.  This core is that write side
+   in the fragment's own form, over the same slot
+   table: set is the identity unless the handle
+   reads live, update is set of a function of the
+   current occupant, and the free-list invariant is
+   preserved because set never frees or allocates. -/
+
+/-- Total core form of `world_set`: write through a
+    live handle, identity for a stale/foreign/null
+    handle (the surface reports failure; the core
+    threads the world).  Generation is unchanged, so
+    the handle stays live after setting. -/
+def worldSetSlots (tag : Nat) (slots : Slots)
+    (ht hi hg : Nat) (y : Int) : Slots :=
+  match slotGet tag slots ht hi hg with
+  | some _ => slots.set hi (hg, some y)
+  | none => slots
+
+/-- Total core form of `world_update`: apply a
+    function to the live occupant, identity
+    otherwise. -/
+def worldUpdateSlots (tag : Nat) (slots : Slots)
+    (ht hi hg : Nat) (f : Int → Int) : Slots :=
+  match slotGet tag slots ht hi hg with
+  | some x => slots.set hi (hg, some (f x))
+  | none => slots
+
+/-- Set through a stale or foreign handle is the
+    identity: the write goes nowhere, in particular
+    not into a reused slot's new occupant. -/
+theorem worldSet_stale_identity {tag ht hi hg : Nat}
+    {slots : Slots} {y : Int}
+    (h : slotGet tag slots ht hi hg = none) :
+    worldSetSlots tag slots ht hi hg y = slots := by
+  simp [worldSetSlots, h]
+
+theorem worldUpdate_stale_identity {tag ht hi hg : Nat}
+    {slots : Slots} {f : Int → Int}
+    (h : slotGet tag slots ht hi hg = none) :
+    worldUpdateSlots tag slots ht hi hg f = slots := by
+  simp [worldUpdateSlots, h]
+
+/-- Get after set through a live handle reads back
+    the written value, and the handle is still live
+    (generation unchanged). -/
+theorem slotGet_set_self {tag hi hg : Nat}
+    {slots : Slots} {x y : Int}
+    (hlive : slotGet tag slots tag hi hg = some x) :
+    slotGet tag (worldSetSlots tag slots tag hi hg y)
+      tag hi hg = some y := by
+  have hlen := slotGet_live_length hlive
+  have hset : worldSetSlots tag slots tag hi hg y =
+      slots.set hi (hg, some y) := by
+    simp [worldSetSlots, hlive]
+  rw [hset]
+  simp [slotGet, List.getElem?_set_self hlen]
+
+/-- Set through one live handle does not disturb a
+    different slot's occupant. -/
+theorem slotGet_set_other {tag hi hj hg : Nat}
+    {slots : Slots} {x y : Int}
+    (hlive : slotGet tag slots tag hi hg = some x)
+    (hne : hj ≠ hi) (gj : Nat) :
+    slotGet tag (worldSetSlots tag slots tag hi hg y)
+      tag hj gj = slotGet tag slots tag hj gj := by
+  have hset : worldSetSlots tag slots tag hi hg y =
+      slots.set hi (hg, some y) := by
+    simp [worldSetSlots, hlive]
+  rw [hset]
+  unfold slotGet
+  rw [List.getElem?_set_ne (Ne.symm hne)]
+
+/-- Update is set of the function applied to the
+    current occupant, for a live handle; and get
+    after update reads the updated value. -/
+theorem slotGet_update_self {tag hi hg : Nat}
+    {slots : Slots} {x : Int} {f : Int → Int}
+    (hlive : slotGet tag slots tag hi hg = some x) :
+    slotGet tag
+      (worldUpdateSlots tag slots tag hi hg f)
+      tag hi hg = some (f x) := by
+  have hlen := slotGet_live_length hlive
+  have hupd : worldUpdateSlots tag slots tag hi hg f =
+      slots.set hi (hg, some (f x)) := by
+    simp [worldUpdateSlots, hlive]
+  rw [hupd]
+  simp [slotGet, List.getElem?_set_self hlen]
+
+/-- The ABA write is rejected: remove a live handle,
+    add a new value into the reused slot, and setting
+    through the old handle leaves the new occupant
+    untouched while the new handle reads it. -/
+theorem worldSet_aba {tag hi hg : Nat}
+    {slots : Slots} {free : List Nat} {x y z : Int}
+    (hlive : slotGet tag slots tag hi hg = some x) :
+    let w2 := worldRemoveSlots tag slots free tag hi hg
+    let w3 := worldAddSlots w2.1 w2.2 y
+    worldSetSlots tag w3.1 tag hi hg z = w3.1 ∧
+    slotGet tag w3.1
+      (worldNextHandle tag w2.1 w2.2).1
+      (worldNextHandle tag w2.1 w2.2).2.1
+      (worldNextHandle tag w2.1 w2.2).2.2 = some y := by
+  have haba := slotGet_aba (free := free) (y := y) hlive
+  refine ⟨worldSet_stale_identity haba.1, haba.2⟩
+
+/-- Set preserves the free-list invariant: it frees
+    nothing, allocates nothing, and a set slot stays
+    occupied at the same generation. -/
+theorem worldWF_set {tag ht hi hg : Nat}
+    {slots : Slots} {free : List Nat} {y : Int}
+    (hwf : WorldWF slots free) :
+    WorldWF (worldSetSlots tag slots ht hi hg y)
+      free := by
+  cases hget : slotGet tag slots ht hi hg with
+  | none =>
+      rw [worldSet_stale_identity hget]; exact hwf
+  | some x =>
+      obtain ⟨htag, hslot⟩ := slotGet_some hget
+      have hlen : hi < slots.length :=
+        (List.getElem?_eq_some_iff.mp hslot).1
+      have hset : worldSetSlots tag slots ht hi hg y =
+          slots.set hi (hg, some y) := by
+        simp [worldSetSlots, hget]
+      rw [hset]
+      refine ⟨hwf.1, fun j hj => ?_⟩
+      obtain ⟨hlenj, g, hslotj⟩ := hwf.2 j hj
+      have hne : j ≠ hi := by
+        intro e
+        subst e
+        rw [hslot] at hslotj
+        simp at hslotj
+      exact ⟨by simpa using hlenj, g, by
+        rw [List.getElem?_set_ne (Ne.symm hne)]; exact hslotj⟩
+
+/-- The handle write example: set and update through
+    the issued handle, stale set after remove. -/
+theorem handle_set_example :
+    let w := worldAddSlots [] [] 10
+    slotGet 1 (worldSetSlots 1 w.1 1 0 1 20) 1 0 1 =
+        some 20 ∧
+    slotGet 1 (worldUpdateSlots 1 w.1 1 0 1 (· + 1))
+        1 0 1 = some 11 ∧
+    worldSetSlots 1 w.1 1 0 2 99 = w.1 ∧
+    worldSetSlots 1 w.1 2 0 1 99 = w.1 :=
+  ⟨by decide, by decide, by decide, by decide⟩
 
 end XPhageCore

@@ -117,11 +117,19 @@ What this is:
   by add/remove. The handle is a plain triple in region
   0 and may cross a capsule boundary; the world keeps
   its region through add/remove and a fresh capsule
-  world cannot be the capsule's result. Generic element
-  types, `world_set`/`world_update` and the surface
-  `Option`/panic returns are not modelled; the core
-  threads the updated world as a value and names the
-  issued handle with `worldNextHandle`. The bounded
+  world cannot be the capsule's result. Generic
+  element types and the surface `Option`/panic
+  returns are not modelled; the core threads the
+  updated world as a value and names the issued
+  handle with `worldNextHandle`. The write side is
+  mechanized too: `world_set`/`world_update` through
+  a live handle write exactly that slot at the same
+  generation (get-after-set/update read back, other
+  slots untouched, free-list invariant preserved),
+  and through a stale or foreign handle are the
+  identity — in particular the ABA write, setting
+  through an old handle after its slot was reused,
+  leaves the new occupant untouched. The bounded
   channel core models `task_channel`/`task_send`/
   `task_recv_or`/`task_close` as a FIFO queue with a
   capacity bound and a closed flag: send appends at the

@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the generational-handle core now
+  mechanizes the write side — `world_set` /
+  `world_update` through a live handle write exactly
+  that slot at the same generation (get-after-set
+  and get-after-update read back, other slots
+  untouched, free-list invariant preserved), and
+  through a stale or foreign handle are the
+  identity, so the ABA write into a reused slot's
+  new occupant is rejected — with no `sorry`.
+  Still a fragment: generic element types and the
+  surface `Option`/panic returns are not modelled.
+
 - Formal core: the Lean fragment now mechanizes
   thread semantics — a sequentially consistent cell
   store, thread actions (read/write/atomic
