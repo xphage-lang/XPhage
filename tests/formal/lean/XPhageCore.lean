@@ -157,7 +157,13 @@ exhaustive, a missing variant is the witness against
 it, and an arm after a wildcard or a duplicated tag
 is redundant — Maranget's usefulness question, JFP
 2007, in the flat constructor case; nested patterns
-are not modelled).
+are not modelled), and the ownership checker core
+(XP3001 use-after-move and double-move rejected,
+reinitialisation restores, branch join live exactly
+when both arms live, loop move kills at the join —
+XP3004 — and the XP3002 aliasing-XOR-mutability call
+conflict; partial moves and field places are not
+modelled).
 
 Scope, honestly: this is a mechanized proof for this
 fragment only.  It is not a proof of the whole language, of
@@ -7494,6 +7500,180 @@ theorem exhaustiveness_example :
     useful [0, 1] [.tag 0] (.tag 1) = true :=
   ⟨by decide, by decide, by decide, by decide,
    by decide⟩
+
+
+
+/- ── Ownership checker core (XP3001/XP3002/XP3004) ──
+   The flow-sensitive live/moved discipline of the
+   formal core, as a checker over operation sequences:
+   reading or moving a moved binding is XP3001,
+   reinitialising it makes it live again, a call's
+   argument modes obey aliasing-XOR-mutability within
+   the call (a `mut_ref` argument excludes every other
+   argument naming the same variable, and a variable
+   appears at most once among `own`/`mut_ref`
+   arguments — XP3002), a branch join keeps a binding
+   live exactly when both arms do, and a loop body
+   that moves an outer binding is XP3004 because the
+   second iteration would read a moved value.  The
+   affine discipline (a value used at most once as
+   owner) is Girard's linear logic read through
+   Rust's ownership rules; partial moves, field
+   places and the loan solver's per-point liveness
+   are the compiler's finer analyses, not modelled
+   here. -/
+
+/-- Live/moved state per binding. -/
+abbrev OwnState := List (String × Bool)
+
+def liveOf : OwnState → String → Bool
+  | [], _ => false
+  | (y, b) :: rest, x => if y = x then b else liveOf rest x
+
+def setLive : OwnState → String → Bool → OwnState
+  | [], x, b => [(x, b)]
+  | (y, b') :: rest, x, b =>
+      if y = x then (y, b) :: rest
+      else (y, b') :: setLive rest x b
+
+theorem liveOf_setLive_same (st : OwnState)
+    (x : String) (b : Bool) :
+    liveOf (setLive st x b) x = b := by
+  induction st with
+  | nil => simp [setLive, liveOf]
+  | cons hd rest ih =>
+      obtain ⟨y, b'⟩ := hd
+      by_cases h : y = x
+      · subst h; simp [setLive, liveOf]
+      · simp [setLive, liveOf, h, ih]
+
+theorem liveOf_setLive_other {st : OwnState}
+    {x y : String} (h : y ≠ x) (b : Bool) :
+    liveOf (setLive st x b) y = liveOf st y := by
+  induction st with
+  | nil => simp [setLive, liveOf, Ne.symm h]
+  | cons hd rest ih =>
+      obtain ⟨z, b'⟩ := hd
+      by_cases hz : z = x
+      · subst hz
+        simp [setLive, liveOf, show z ≠ y from fun e => h e.symm]
+      · by_cases hy : z = y
+        · subst hy; simp [setLive, liveOf, hz]
+        · simp [setLive, liveOf, hz, hy, ih]
+
+/-- One ownership operation on a binding. -/
+inductive OwnOp where
+  | read (x : String)
+  | move (x : String)
+  | reinit (x : String)
+  deriving DecidableEq, Repr
+
+/-- The checker step: `none` is the diagnostic
+    (XP3001 for a read/move of a moved binding). -/
+def ownStep (st : OwnState) : OwnOp → Option OwnState
+  | .read x => if liveOf st x then some st else none
+  | .move x =>
+      if liveOf st x then some (setLive st x false)
+      else none
+  | .reinit x => some (setLive st x true)
+
+def ownRun (st : OwnState) : List OwnOp → Option OwnState
+  | [] => some st
+  | op :: ops =>
+      match ownStep st op with
+      | some st' => ownRun st' ops
+      | none => none
+
+/-- Use after move is rejected, whatever follows. -/
+theorem move_then_read_rejected {st : OwnState}
+    {x : String} (h : liveOf st x = true)
+    (ops : List OwnOp) :
+    ownRun st (.move x :: .read x :: ops) = none := by
+  simp [ownRun, ownStep, h, liveOf_setLive_same]
+
+/-- Double move is rejected the same way. -/
+theorem double_move_rejected {st : OwnState}
+    {x : String} (h : liveOf st x = true)
+    (ops : List OwnOp) :
+    ownRun st (.move x :: .move x :: ops) = none := by
+  simp [ownRun, ownStep, h, liveOf_setLive_same]
+
+/-- Reinitialising a moved binding makes it readable
+    again, and touches no other binding. -/
+theorem reinit_restores {st : OwnState} {x y : String}
+    (h : y ≠ x) :
+    ownRun st [.move x, .reinit x, .read x] =
+      (if liveOf st x then
+        some (setLive (setLive st x false) x true)
+      else none) ∧
+    liveOf (setLive st x true) y = liveOf st y := by
+  constructor
+  · by_cases hx : liveOf st x = true
+    · simp [ownRun, ownStep, hx, liveOf_setLive_same]
+    · simp [ownRun, ownStep, hx]
+  · exact liveOf_setLive_other h true
+
+/-- Branch join: live after the join exactly when
+    live at the end of every arm. -/
+def joinLive (a b : OwnState) (x : String) : Bool :=
+  liveOf a x && liveOf b x
+
+theorem joinLive_iff {a b : OwnState} {x : String} :
+    joinLive a b x = true ↔
+    liveOf a x = true ∧ liveOf b x = true := by
+  simp [joinLive]
+
+/-- Loop rule (XP3004) in core form: a body that
+    moves an outer binding leaves it moved at body
+    exit, so the join with the entry state kills it —
+    the second iteration would read a moved value,
+    which is why the checker rejects the shape. -/
+theorem loop_move_kills_at_join {st : OwnState}
+    {x : String} (h : liveOf st x = true) :
+    joinLive st (setLive st x false) x = false := by
+  simp [joinLive, h, liveOf_setLive_same]
+
+/-- One call argument: binding plus mode. -/
+inductive ArgMode where
+  | plain | own | ref | mutRef
+  deriving DecidableEq, Repr
+
+/-- XP3002 conflict between two arguments of one
+    call: same binding, and at least one side is
+    `mut_ref` or both sides move/borrow mutably
+    (`own`/`mut_ref` at most once).  Shared `ref`
+    arguments never conflict with each other. -/
+def argConflict (a b : String × ArgMode) : Bool :=
+  a.1 == b.1 &&
+  (a.2 == .mutRef || b.2 == .mutRef ||
+   (a.2 == .own && b.2 == .own))
+
+def callOk (args : List (String × ArgMode)) : Bool :=
+  args.all (fun a =>
+    (args.filter (fun b => argConflict a b)).length ≤ 1 &&
+    !(args.any (fun b =>
+      a.1 == b.1 && a.2 == .mutRef &&
+      !(b.2 == .mutRef))))
+
+/-- Two shared borrows of one binding in a call are
+    fine; a `mut_ref` beside anything naming the
+    same binding is not. -/
+theorem borrow_conflict_example :
+    argConflict ("x", .ref) ("x", .ref) = false ∧
+    argConflict ("x", .mutRef) ("x", .ref) = true ∧
+    argConflict ("x", .own) ("x", .own) = true ∧
+    argConflict ("x", .mutRef) ("y", .ref) = false :=
+  ⟨by decide, by decide, by decide, by decide⟩
+
+/-- The ownership example: move, reinitialise, read
+    passes; move then read fails. -/
+theorem ownership_example :
+    ownRun [("x", true)]
+      [.move "x", .reinit "x", .read "x"] =
+        some [("x", true)] ∧
+    ownRun [("x", true)] [.move "x", .read "x"] =
+      none :=
+  ⟨by decide, by decide⟩
 
 
 end XPhageCore
