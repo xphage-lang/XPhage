@@ -25,6 +25,20 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the RC11 model now has fences and
+  release sequences — synchronizes-with is RC11's
+  full form (releasing write or release fence,
+  through the release sequence, read by an acquiring
+  read or acquire fence) and the SC order includes
+  the fence clause. Message passing through fences,
+  release-sequence message passing, store buffering
+  with SC fences and the atomicity lost-update shape
+  are machine-checked, with no `sorry`. The release
+  sequence's RMW step omits RC11's program-order
+  prefix and the SC order is not RC11's full
+  `pscbase`/`pscF` pair; no DRF-SC theorem is
+  claimed.
+
 - Formal core: a subset of the real Lysogen x86_64
   emitter is modelled — the integer instruction
   selection (`mov_imm64`/`load_slot` operand loads,

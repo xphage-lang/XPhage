@@ -11655,7 +11655,7 @@ inductive RCMode where
   deriving DecidableEq, Repr
 
 inductive RCKind where
-  | read | write | rmw
+  | read | write | rmw | fence
   deriving DecidableEq, Repr
 
 /-- One execution-graph event. -/
@@ -11716,23 +11716,62 @@ def rcEco (G : RCExec) : Nat → Nat → Prop :=
   RCClos (fun a b =>
     G.rf a b ∨ G.mo a b ∨ rcFr G a b)
 
-/-- Synchronizes-with, direct form: a releasing write
-    read by an acquiring read. -/
+/-- Release sequence: the write itself, later atomic
+    writes to the same location in the same thread,
+    and RMWs reading from any of those, recursively
+    (RC11's `rs`; the RMW step's program-order prefix
+    is omitted, stated). -/
+inductive RcRs (G : RCExec) : Nat → Nat → Prop where
+  | refl {a : Nat} (hw : rcIsWrite (G.lab a)) :
+      RcRs G a a
+  | poLoc {a b c : Nat} : RcRs G a b → G.po b c →
+      rcIsWrite (G.lab c) →
+      (G.lab c).loc = (G.lab a).loc →
+      (G.lab c).tid = (G.lab a).tid → RcRs G a c
+  | rmw {a b c : Nat} : RcRs G a b → G.rf b c →
+      (G.lab c).kind = .rmw → RcRs G a c
+
+/-- Synchronizes-with, RC11 form: a releasing write
+    (or a release fence program-ordered before the
+    write), through its release sequence, read by an
+    acquiring read (or a read program-ordered before
+    an acquire fence). -/
 def rcSw (G : RCExec) (a b : Nat) : Prop :=
-  G.rf a b ∧ rcIsWrite (G.lab a) ∧
-    rcReleases (G.lab a) ∧ rcAcquires (G.lab b)
+  ∃ w w' r,
+    ((a = w ∧ rcIsWrite (G.lab a) ∧
+        rcReleases (G.lab a)) ∨
+     ((G.lab a).kind = .fence ∧
+        rcReleases (G.lab a) ∧ G.po a w ∧
+        rcIsWrite (G.lab w))) ∧
+    RcRs G w w' ∧ G.rf w' r ∧
+    ((r = b ∧ rcAcquires (G.lab b)) ∨
+     ((G.lab b).kind = .fence ∧
+        rcAcquires (G.lab b) ∧ G.po r b))
+
+/-- The direct release→acquire edge is the
+    one-step case of synchronizes-with. -/
+theorem rcSw_direct {G : RCExec} {a b : Nat}
+    (hrf : G.rf a b) (hw : rcIsWrite (G.lab a))
+    (hrel : rcReleases (G.lab a))
+    (hacq : rcAcquires (G.lab b)) : rcSw G a b :=
+  ⟨a, a, b, Or.inl ⟨rfl, hw, hrel⟩, .refl hw, hrf,
+    Or.inl ⟨rfl, hacq⟩⟩
 
 /-- Happens-before: `(po ∪ sw)+`. -/
 def rcHb (G : RCExec) : Nat → Nat → Prop :=
   RCClos (fun a b => G.po a b ∨ rcSw G a b)
 
-/-- The SC order, simplified form: `hb`, `mo` and
-    `fr` edges whose endpoints are both SC, closed.
-    RC11's fence clauses are not modelled. -/
+/-- The SC order: `hb`, `mo` and `fr` edges whose
+    endpoints are both SC, plus the fence clause —
+    an SC event `hb`-before an `fr`/`mo` edge that is
+    `hb`-before another SC event — closed.  Still not
+    RC11's full `pscbase`/`pscF` pair, stated. -/
 def rcPsc (G : RCExec) : Nat → Nat → Prop :=
   RCClos (fun a b =>
     (G.lab a).mode = .sc ∧ (G.lab b).mode = .sc ∧
-    (rcHb G a b ∨ G.mo a b ∨ rcFr G a b))
+    ((rcHb G a b ∨ G.mo a b ∨ rcFr G a b) ∨
+     ∃ x y, rcHb G a x ∧
+       (rcFr G x y ∨ G.mo x y) ∧ rcHb G y b))
 
 /-- RC11 consistency: well-formed `po`/`rf`/`mo` plus
     the four axioms. -/
@@ -11836,7 +11875,7 @@ theorem rcScPerLocWW {G : RCExec}
       (G.lab y).mode = .sc → G.mo x y →
       rcPsc G x y :=
     fun hx hy hmo =>
-      .base ⟨hx, hy, Or.inr (Or.inl hmo)⟩
+      .base ⟨hx, hy, Or.inl (Or.inr (Or.inl hmo))⟩
   rcases hG.mo_total hwa hwb hloc hne with h | h
   · refine Or.inl ⟨hpsc ha hb h, fun hback => ?_⟩
     exact hG.sc_acyclic a
@@ -11861,7 +11900,7 @@ theorem rcMessagePassing {G : RCExec}
     (hstale : G.rf init dr) (hmo : G.mo init dw) :
     False := by
   have hsw : rcHb G fw fr :=
-    .base (Or.inr ⟨hrf, hww, hrel, hacq⟩)
+    .base (Or.inr (rcSw_direct hrf hww hrel hacq))
   have hhb : rcHb G dw dr :=
     .trans (.trans (.base (Or.inl hpo1)) hsw)
       (.base (Or.inl hpo2))
@@ -11886,9 +11925,9 @@ theorem rcWrc {G : RCExec} (hG : RCConsistent G)
     (hstale : G.rf init rx2) (hmo : G.mo init wx) :
     False := by
   have h1 : rcHb G wx rx :=
-    .base (Or.inr ⟨hrf1, hwwx, hrelx, hacqx⟩)
+    .base (Or.inr (rcSw_direct hrf1 hwwx hrelx hacqx))
   have h2 : rcHb G wy ry :=
-    .base (Or.inr ⟨hrf2, hwwy, hrely, hacqy⟩)
+    .base (Or.inr (rcSw_direct hrf2 hwwy hrely hacqy))
   have hhb : rcHb G wx rx2 :=
     .trans (.trans (.trans h1
       (.base (Or.inl hpo1))) h2)
@@ -11927,17 +11966,17 @@ theorem rcStoreBufferingSc {G : RCExec}
   have hwy := hsc wy (by simp)
   have hry := hsc ry (by simp)
   have e1 : rcPsc G wx rx :=
-    .base ⟨hwx, hrx, Or.inl
-      (.base (Or.inl hpo1))⟩
+    .base ⟨hwx, hrx, Or.inl (Or.inl
+      (.base (Or.inl hpo1)))⟩
   have e2 : rcPsc G rx wy :=
-    .base ⟨hrx, hwy, Or.inr (Or.inr
-      ⟨iy, hstale1, hmo1⟩)⟩
+    .base ⟨hrx, hwy, Or.inl (Or.inr (Or.inr
+      ⟨iy, hstale1, hmo1⟩))⟩
   have e3 : rcPsc G wy ry :=
-    .base ⟨hwy, hry, Or.inl
-      (.base (Or.inl hpo2))⟩
+    .base ⟨hwy, hry, Or.inl (Or.inl
+      (.base (Or.inl hpo2)))⟩
   have e4 : rcPsc G ry wx :=
-    .base ⟨hry, hwx, Or.inr (Or.inr
-      ⟨ix, hstale2, hmo2⟩)⟩
+    .base ⟨hry, hwx, Or.inl (Or.inr (Or.inr
+      ⟨ix, hstale2, hmo2⟩))⟩
   exact hG.sc_acyclic wx
     (.trans (.trans (.trans e1 e2) e3) e4)
 
@@ -12014,10 +12053,12 @@ theorem rcSbRelaxed_consistent :
     | base h =>
         rcases h with h | h
         · exact h
-        · obtain ⟨_, _, hrel, _⟩ := h
-          unfold rcReleases at hrel
-          rw [hlab] at hrel
-          rcases hrel with h | h | h <;> cases h
+        · obtain ⟨_, _, _, hhead, _, _, _⟩ := h
+          rcases hhead with ⟨_, _, hrel⟩ |
+              ⟨_, hrel, _, _⟩ <;>
+            unfold rcReleases at hrel <;>
+            rw [hlab] at hrel <;>
+            rcases hrel with h | h | h <;> cases h
     | trans _ _ ih1 ih2 =>
         rcases ih1 with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
           rcases ih2 with ⟨h1, _⟩ | ⟨h1, _⟩ <;>
@@ -12121,6 +12162,101 @@ theorem rcSbRelaxed_consistent :
     obtain ⟨h1, h2⟩ := hshape a a h
     rcases h1 with rfl | rfl | rfl | rfl <;>
       rcases h2 with h | h <;> omega
+
+
+/-- Message passing through fences: data write,
+    release fence, relaxed flag write, relaxed flag
+    read, acquire fence, data read stale —
+    inconsistent.  The fences synchronize exactly
+    where release/acquire accesses would. -/
+theorem rcMessagePassingFence {G : RCExec}
+    (hG : RCConsistent G)
+    {dw frel fw fr facq dr init : Nat}
+    (hpo1 : G.po dw frel) (hpo2 : G.po frel fw)
+    (hrf : G.rf fw fr) (hpo3 : G.po fr facq)
+    (hpo4 : G.po facq dr)
+    (hfrel : (G.lab frel).kind = .fence)
+    (hrel : rcReleases (G.lab frel))
+    (hfacq : (G.lab facq).kind = .fence)
+    (hacq : rcAcquires (G.lab facq))
+    (hww : rcIsWrite (G.lab fw))
+    (hstale : G.rf init dr) (hmo : G.mo init dw) :
+    False := by
+  have hsw : rcHb G frel facq :=
+    .base (Or.inr ⟨fw, fw, fr,
+      Or.inr ⟨hfrel, hrel, hpo2, hww⟩,
+      .refl hww, hrf,
+      Or.inr ⟨hfacq, hacq, hpo3⟩⟩)
+  have hhb : rcHb G dw dr :=
+    .trans (.trans (.base (Or.inl hpo1)) hsw)
+      (.base (Or.inl hpo4))
+  exact rcCoWR hG hhb hstale hmo
+
+/-- Release sequence: the acquire read reads a later
+    relaxed write in the release write's sequence,
+    and still synchronizes with the release write —
+    message passing stale outcome forbidden. -/
+theorem rcReleaseSequence {G : RCExec}
+    (hG : RCConsistent G)
+    {dw fw fw2 fr dr init : Nat}
+    (hpo1 : G.po dw fw) (hpo2 : G.po fw fw2)
+    (hrf : G.rf fw2 fr) (hpo3 : G.po fr dr)
+    (hrel : rcReleases (G.lab fw))
+    (hacq : rcAcquires (G.lab fr))
+    (hww : rcIsWrite (G.lab fw))
+    (hww2 : rcIsWrite (G.lab fw2))
+    (hloc : (G.lab fw2).loc = (G.lab fw).loc)
+    (htid : (G.lab fw2).tid = (G.lab fw).tid)
+    (hstale : G.rf init dr) (hmo : G.mo init dw) :
+    False := by
+  have hrs : RcRs G fw fw2 :=
+    .poLoc (.refl hww) hpo2 hww2 hloc htid
+  have hsw : rcHb G fw fr :=
+    .base (Or.inr ⟨fw, fw2, fr,
+      Or.inl ⟨rfl, hww, hrel⟩, hrs, hrf,
+      Or.inl ⟨rfl, hacq⟩⟩)
+  have hhb : rcHb G dw dr :=
+    .trans (.trans (.base (Or.inl hpo1)) hsw)
+      (.base (Or.inl hpo3))
+  exact rcCoWR hG hhb hstale hmo
+
+/-- Store buffering with SC fences is forbidden:
+    relaxed accesses, an SC fence on each thread
+    between write and read, both reads stale — a
+    `psc` cycle through the fence clause. -/
+theorem rcStoreBufferingScFence {G : RCExec}
+    (hG : RCConsistent G)
+    {wx f1 rx wy f2 ry ix iy : Nat}
+    (hpo1 : G.po wx f1) (hpo2 : G.po f1 rx)
+    (hpo3 : G.po wy f2) (hpo4 : G.po f2 ry)
+    (hstale1 : G.rf iy rx) (hmo1 : G.mo iy wy)
+    (hstale2 : G.rf ix ry) (hmo2 : G.mo ix wx)
+    (hsc1 : (G.lab f1).mode = .sc)
+    (hsc2 : (G.lab f2).mode = .sc) : False := by
+  have e1 : rcPsc G f1 f2 :=
+    .base ⟨hsc1, hsc2, Or.inr ⟨rx, wy,
+      .base (Or.inl hpo2),
+      Or.inl ⟨iy, hstale1, hmo1⟩,
+      .base (Or.inl hpo3)⟩⟩
+  have e2 : rcPsc G f2 f1 :=
+    .base ⟨hsc2, hsc1, Or.inr ⟨ry, wx,
+      .base (Or.inl hpo4),
+      Or.inl ⟨ix, hstale2, hmo2⟩,
+      .base (Or.inl hpo1)⟩⟩
+  exact hG.sc_acyclic f1 (.trans e1 e2)
+
+/-- Atomicity, lost-update form: two RMWs cannot
+    both read the initial write when modification
+    order places one before the other — the second
+    would have to read its immediate predecessor. -/
+theorem rcAtomicityLostUpdate {G : RCExec}
+    (hG : RCConsistent G)
+    {init r1 r2 : Nat}
+    (hk2 : (G.lab r2).kind = .rmw)
+    (hrf2 : G.rf init r2)
+    (hmo1 : G.mo init r1) (hmo2 : G.mo r1 r2) :
+    False :=
+  hG.atomicity hk2 hrf2 ⟨hmo1, hmo2⟩
 
 /- ── Lysogen x86_64 emitter subset core ──
    The stack and register cores above mechanize

@@ -309,11 +309,17 @@ What this is:
   for writes are derived. The surface offers only
   acquire/release, so the relaxed/SC verdicts
   describe the model, not surface behaviour.
-  Simplifications stated in the core: `sw` is the
-  direct release→`rf`→acquire edge (no fences, no
-  release-sequence chains) and `psc` is `hb`/`mo`/`fr`
-  restricted to SC events (RC11's fence clauses are
-  outside). Real OS threads, fences, consume,
+  `sw` is RC11's full form — releasing write or
+  release fence, through the release sequence, read
+  by an acquiring read or acquire fence — and `psc`
+  includes the fence clause, so message passing
+  through fences, release-sequence message passing,
+  store buffering with SC fences and the atomicity
+  lost-update shape are also machine-checked.
+  Simplifications stated in the core: the release
+  sequence's RMW step omits RC11's program-order
+  prefix, and `psc` is not RC11's full
+  `pscbase`/`pscF` pair. Real OS threads, consume,
   relaxed/SC atomics in the surface, lock
   fairness/deadlock and panic propagation are not
   modelled, and no full DRF-SC theorem is claimed. The
