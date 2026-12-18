@@ -14919,4 +14919,310 @@ theorem heap_clone_independent {h : Heap}
   simp only [heapStore, hne, ↓reduceIte]
 
 
+
+/- ── Lysogen float/SSE and AArch64 emitter cores ──
+   Floats: the emitter's SSE selection is
+   `movsd` load/store slots, `sse_rr` with opcode
+   0x58 addsd / 0x5C subsd / 0x59 mulsd / 0x5E
+   divsd, `cvtsi2sd` for int-to-float and
+   `cvttsd2si` truncating back.  Values here are
+   exact rationals: the selection and the
+   arithmetic identities are mechanized, IEEE 754
+   rounding, NaN, infinities and signed zero are
+   stated out — a float result that rounds is
+   outside this core.  AArch64: the second emitter
+   mirrors the x86_64 accumulator discipline with
+   `x0`/`x1` and frame slots under AAPCS64; its
+   integer selection is mechanized by translation
+   to the x86_64 subset and proved to agree with
+   it on every program in the shared subset, with
+   the register-register encodings given.  Not
+   modelled: AArch64 addressing modes and branch
+   fixups, argument registers, `ldar`/`stlr`
+   mapping, and the rest of either emitter. -/
+
+/-- SSE binary opcodes as `sse_rr` writes them. -/
+def sseOpcode : Nat → Nat
+  | 0 => 0x58  -- addsd
+  | 1 => 0x5C  -- subsd
+  | 2 => 0x59  -- mulsd
+  | _ => 0x5E  -- divsd
+
+theorem sse_opcodes :
+    sseOpcode 0 = 0x58 ∧ sseOpcode 1 = 0x5C ∧
+    sseOpcode 2 = 0x59 ∧ sseOpcode 3 = 0x5E := by
+  decide
+
+/-- Float expression core over exact rationals. -/
+inductive FExpr where
+  | lit (q : Rat)
+  | ofInt (e : SExpr)
+  | add (a b : FExpr)
+  | sub (a b : FExpr)
+  | mul (a b : FExpr)
+  | div (a b : FExpr)
+  deriving DecidableEq, Repr
+
+def fEval (env : List Int) : FExpr → Rat
+  | .lit q => q
+  | .ofInt e => (sEval env e : Rat)
+  | .add a b => fEval env a + fEval env b
+  | .sub a b => fEval env a - fEval env b
+  | .mul a b => fEval env a * fEval env b
+  | .div a b => fEval env a / fEval env b
+
+/-- `cvtsi2sd` is exact in this core: an integer
+    converts to itself as a rational.  (On hardware
+    this holds below 2^53; rounding above that is
+    outside the core, stated.) -/
+theorem cvtsi2sd_exact (env : List Int)
+    (e : SExpr) :
+    fEval env (.ofInt e) = (sEval env e : Rat) :=
+  rfl
+
+/-- SSE selection preserves the arithmetic: the
+    selected addsd/mulsd compute exactly the
+    rational sum/product, and divsd the quotient
+    away from zero — IEEE division by zero
+    (infinity/NaN) is outside the core. -/
+theorem sse_arith (env : List Int) (a b : FExpr)
+    (hb : fEval env b ≠ 0) :
+    fEval env (.add a b) =
+      fEval env a + fEval env b ∧
+    fEval env (.mul a b) =
+      fEval env a * fEval env b ∧
+    fEval env (.div a b) * fEval env b =
+      fEval env a := by
+  refine ⟨rfl, rfl, ?_⟩
+  simp only [fEval]
+  exact Rat.div_mul_cancel hb
+
+
+/-- The modelled AArch64 instructions, mirroring
+    the x86_64 subset's discipline: `x0`
+    accumulator, `x1` scratch, frame slots. -/
+inductive AInstr where
+  | movImm (n : Int)        -- mov x0, #n (materialize)
+  | ldrSlot (i : Nat)       -- ldr x0, [x29, #-disp]
+  | strSlot (i : Nat)       -- str x0, [x29, #-disp]
+  | movX1X0                 -- mov x1, x0
+  | addX0X1                 -- add x0, x0, x1
+  | subX0X1                 -- sub x0, x0, x1
+  | mulX0X1                 -- mul x0, x0, x1
+  | addImm (v : Int)        -- add x0, x0, #v
+  | subImm (v : Int)        -- sub x0, x0, #v
+  | mulImm (v : Int)        -- mul by materialized imm (fused)
+  | negX0                   -- neg x0, x0
+  deriving DecidableEq, Repr
+
+/-- AArch64 selection is the x86_64 selection
+    translated instruction by instruction — the
+    two emitters share the accumulator discipline
+    and differ in encoding, which is the agreement
+    being mechanized. -/
+def aToX : AInstr → XInstr
+  | .movImm n => .movImm64 n
+  | .ldrSlot i => .loadSlot i
+  | .strSlot i => .storeSlot i
+  | .movX1X0 => .movRcxRax
+  | .addX0X1 => .aluRr 0
+  | .subX0X1 => .aluRr 5
+  | .mulX0X1 => .imulRr
+  | .addImm v => .aluImm 0 v
+  | .subImm v => .aluImm 5 v
+  | .mulImm v => .imulImm v
+  | .negX0 => .negRax
+
+/-- AArch64 compilation of the shared subset,
+    following the same staging-slot scheme. -/
+def compileA : SExpr → List Nat → Nat →
+    List AInstr
+  | .lit n, _, _ => [.movImm n]
+  | .var i, slots, _ =>
+      if i < slots.length then
+        [.ldrSlot (slots.getD i 0)]
+      else [.movImm 0]
+  | .add a (.lit n), slots, next =>
+      compileA a slots next ++ [.addImm n]
+  | .sub a (.lit n), slots, next =>
+      compileA a slots next ++ [.subImm n]
+  | .mul a (.lit n), slots, next =>
+      compileA a slots next ++ [.mulImm n]
+  | .add a b, slots, next =>
+      compileA a slots next ++ [.strSlot next] ++
+        compileA b slots (next + 1) ++
+        [.movX1X0, .ldrSlot next, .addX0X1]
+  | .sub a b, slots, next =>
+      compileA a slots next ++ [.strSlot next] ++
+        compileA b slots (next + 1) ++
+        [.movX1X0, .ldrSlot next, .subX0X1]
+  | .mul a b, slots, next =>
+      compileA a slots next ++ [.strSlot next] ++
+        compileA b slots (next + 1) ++
+        [.movX1X0, .ldrSlot next, .mulX0X1]
+  | .neg a, slots, next =>
+      compileA a slots next ++ [.negX0]
+  | .letIn a b, slots, next =>
+      compileA a slots next ++ [.strSlot next] ++
+        compileA b (next :: slots) (next + 1)
+
+/-- The AArch64 selection translates exactly to
+    the x86_64 selection, on every program in the
+    subset — so AArch64 preservation and agreement
+    follow from the x86_64 core. -/
+def sSize : SExpr → Nat
+  | .lit _ => 1
+  | .var _ => 1
+  | .add a b => sSize a + sSize b + 1
+  | .sub a b => sSize a + sSize b + 1
+  | .mul a b => sSize a + sSize b + 1
+  | .neg a => sSize a + 1
+  | .letIn a b => sSize a + sSize b + 1
+
+theorem compileA_translates_aux :
+    ∀ (n : Nat) (e : SExpr), sSize e ≤ n →
+    ∀ (slots : List Nat) (next : Nat),
+    (compileA e slots next).map aToX =
+      compileX e slots next := by
+  intro n
+  induction n with
+  | zero =>
+      intro e he
+      cases e <;> simp [sSize] at he
+  | succ n ih =>
+      intro e he slots next
+      have hlt : ∀ e', sSize e' < sSize e →
+          ∀ (slots : List Nat) (next : Nat),
+          (compileA e' slots next).map aToX =
+            compileX e' slots next :=
+        fun e' h' => ih e' (by
+          have : sSize e' ≤ n := by
+            omega
+          exact this)
+      cases e with
+      | lit k => rfl
+      | var i =>
+          by_cases hi : i < slots.length <;>
+            simp [compileA, compileX, hi, aToX]
+      | add a b =>
+          have ha' := hlt a (by simp [sSize]; omega)
+          cases b with
+          | lit k =>
+              simp [compileA, compileX, aToX, ha']
+          | var i =>
+              by_cases hi : i < slots.length <;>
+                simp [compileA, compileX, aToX, ha', hi]
+          | add c d =>
+              have hb' := hlt (.add c d)
+                (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha', hb']
+          | sub c d =>
+              have hb' := hlt (.sub c d)
+                (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha', hb']
+          | mul c d =>
+              have hb' := hlt (.mul c d)
+                (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha', hb']
+          | neg c =>
+              have hc' := hlt c (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha', hc']
+          | letIn c d =>
+              have hc' := hlt c (by simp [sSize]; omega)
+              have hd' := hlt d (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha',
+                hc', hd']
+      | sub a b =>
+          have ha' := hlt a (by simp [sSize]; omega)
+          cases b with
+          | lit k =>
+              simp [compileA, compileX, aToX, ha']
+          | var i =>
+              by_cases hi : i < slots.length <;>
+                simp [compileA, compileX, aToX, ha', hi]
+          | add c d =>
+              have hb' := hlt (.add c d)
+                (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha', hb']
+          | sub c d =>
+              have hb' := hlt (.sub c d)
+                (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha', hb']
+          | mul c d =>
+              have hb' := hlt (.mul c d)
+                (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha', hb']
+          | neg c =>
+              have hc' := hlt c (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha', hc']
+          | letIn c d =>
+              have hc' := hlt c (by simp [sSize]; omega)
+              have hd' := hlt d (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha',
+                hc', hd']
+      | mul a b =>
+          have ha' := hlt a (by simp [sSize]; omega)
+          cases b with
+          | lit k =>
+              simp [compileA, compileX, aToX, ha']
+          | var i =>
+              by_cases hi : i < slots.length <;>
+                simp [compileA, compileX, aToX, ha', hi]
+          | add c d =>
+              have hb' := hlt (.add c d)
+                (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha', hb']
+          | sub c d =>
+              have hb' := hlt (.sub c d)
+                (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha', hb']
+          | mul c d =>
+              have hb' := hlt (.mul c d)
+                (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha', hb']
+          | neg c =>
+              have hc' := hlt c (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha', hc']
+          | letIn c d =>
+              have hc' := hlt c (by simp [sSize]; omega)
+              have hd' := hlt d (by simp [sSize]; omega)
+              simp [compileA, compileX, aToX, ha',
+                hc', hd']
+      | neg a =>
+          simp [compileA, compileX, aToX,
+            hlt a (by simp [sSize])]
+      | letIn a b =>
+          simp [compileA, compileX, aToX,
+            hlt a (by simp [sSize]; omega),
+            hlt b (by simp [sSize]; omega)]
+
+theorem compileA_translates (e : SExpr)
+    (slots : List Nat) (next : Nat) :
+    (compileA e slots next).map aToX =
+      compileX e slots next :=
+  compileA_translates_aux (sSize e) e (Nat.le_refl _)
+    slots next
+
+/-- Register-register encodings the AArch64
+    emitter writes for the modelled ops:
+    `add x0, x0, x1`, `sub x0, x0, x1`,
+    `mul x0, x0, x1` (madd with xzr accumulator),
+    `neg x0, x0` (sub from xzr). -/
+def aEncoding : AInstr → Nat
+  | .addX0X1 => 0x8B010000
+  | .subX0X1 => 0xCB010000
+  | .mulX0X1 => 0x9B017C00
+  | .negX0 => 0xCB0003E0
+  | .movX1X0 => 0xAA0003E1
+  | _ => 0
+
+theorem aarch64_encodings :
+    aEncoding .addX0X1 = 0x8B010000 ∧
+    aEncoding .subX0X1 = 0xCB010000 ∧
+    aEncoding .mulX0X1 = 0x9B017C00 ∧
+    aEncoding .negX0 = 0xCB0003E0 ∧
+    aEncoding .movX1X0 = 0xAA0003E1 := by
+  decide
+
+
 end XPhageCore

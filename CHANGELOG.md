@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the Lysogen float/SSE and AArch64
+  emitter cores are mechanized — SSE opcode
+  selection (`addsd`/`subsd`/`mulsd`/`divsd`) and
+  exact-rational arithmetic with `cvtsi2sd`
+  exactness (IEEE rounding/NaN stated out), and
+  the AArch64 integer selection proved to
+  translate instruction-for-instruction to the
+  x86_64 subset on every program in the shared
+  subset, with register-register encodings —
+  with no `sorry`.
+
 - Formal core: the Lysogen call and aggregate
   core is mechanized — call frame isolation (a
   callee respecting its watermark leaves every

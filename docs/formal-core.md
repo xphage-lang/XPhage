@@ -617,10 +617,14 @@ What this is not:
   read-over-write, distinct-field/identity
   independence and clone independence; argument
   registers, descriptor layout and retain/release
-  counting are not modelled. Control flow beyond
-  structured branch selection, floats/SSE, the
-  panic paths themselves, the AArch64 emitter and
-  the C++ emitter are outside it. The LLVM core mechanizes the
+  counting are not modelled. The float/SSE core
+  mechanizes opcode selection and exact-rational
+  arithmetic (IEEE rounding/NaN outside it), and
+  the AArch64 integer selection is proved to
+  translate to the x86_64 subset on every program
+  in the shared subset. Control flow beyond
+  structured branch selection, the panic paths
+  themselves and the C++ emitter are outside it. The LLVM core mechanizes the
   corresponding IR-emission subset (`ConstantInt`,
   `CreateLoad`/`CreateStore` over `alloca` slots,
   `CreateAdd`/`CreateSub`/`CreateMul`/`CreateNeg`
