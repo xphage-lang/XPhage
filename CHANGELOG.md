@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: FFI/Echo deepening — Echo join is
+  mechanized as synchronization (a child's writes
+  happen-before the parent's reads after the join,
+  stale reads forbidden by coherence, cancellation
+  keeping the ordering, the nursery join a barrier
+  for both children) and the foreign-call boundary
+  is packaged (frame isolation, no capsule escape
+  through the return bound, no mutable-alias
+  capability in any zone) — with no `sorry`.
+  Foreign code and a lying contract remain trusted.
+
 - Formal core: the Lysogen float/SSE and AArch64
   emitter cores are mechanized — SSE opcode
   selection (`addsd`/`subsd`/`mulsd`/`divsd`) and

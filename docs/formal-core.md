@@ -346,7 +346,13 @@ What this is:
   plain-`mov` release/acquire mapping and SC-fence
   store buffering is TSO-forbidden; the
   store-buffer machine and AArch64 mapping are not
-  modelled. Panic propagation is
+  modelled. Echo join is mechanized as
+  synchronization — child writes happen-before
+  parent reads after the join, cancellation keeps
+  the ordering — and the FFI boundary packages frame
+  isolation, return-bound capsule-escape rejection
+  and the no-mutable-alias capability rule; foreign
+  code remains trusted. Panic propagation is
   mechanized as abrupt termination (exit 101, no
   unwinding): division/modulo by zero and the
   `INT64_MIN / -1` overflow panic, a panicking

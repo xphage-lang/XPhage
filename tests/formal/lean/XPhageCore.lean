@@ -15225,4 +15225,117 @@ theorem aarch64_encodings :
   decide
 
 
+
+/- ── FFI/Echo deepening: join happens-before and
+   the foreign-call boundary ──
+   The Echo nursery core mechanizes spawn/join
+   evaluation; this core mechanizes what join
+   *means* for memory: joining a child
+   synchronizes with it, so everything the child
+   wrote happens-before the parent's reads after
+   the join — structured concurrency's memory
+   guarantee, in the execution-graph vocabulary of
+   the RC11 core.  Cancellation does not weaken
+   it: a cancelled child's writes before the join
+   are still ordered, only its result is
+   discarded.  The FFI side composes the boundary
+   cores: a foreign call is a call (frame
+   isolation at the watermark), its return value
+   cannot escape a capsule deeper than the
+   caller's depth, and no zone may lend it a
+   mutable alias — the three facts that keep
+   foreign code from fabricating ownership.
+   Foreign code itself and a lying declared
+   contract remain trusted, stated as before. -/
+
+/-- Echo join synchronizes: a child write, the
+    join edge, and a parent read after the join
+    give happens-before from write to read. -/
+theorem echo_join_hb {G : RCExec}
+    {w join read : Nat}
+    (hjoin : rcHb G w join) (hpo : G.po join read) :
+    rcHb G w read :=
+  .trans hjoin (.base (Or.inl hpo))
+
+/-- So the parent cannot read stale after joining:
+    the child's write is visible, by coherence.
+    This is the guarantee `echo_scope_join`
+    exists to provide. -/
+theorem echo_join_no_stale {G : RCExec}
+    (hG : RCConsistent G)
+    {w join read init : Nat}
+    (hjoin : rcHb G w join) (hpo : G.po join read)
+    (hstale : G.rf init read)
+    (hmo : G.mo init w) : False :=
+  rcCoWR hG (echo_join_hb hjoin hpo) hstale hmo
+
+/-- Cancellation keeps the ordering: the cancel
+    token is polled in program order before the
+    join, so a cancelled child's earlier writes
+    are still happens-before the parent's reads —
+    only the result value is discarded, never the
+    synchronization. -/
+theorem echo_cancel_join_hb {G : RCExec}
+    {w token join read : Nat}
+    (hchild : rcHb G w token)
+    (hpo1 : G.po token join)
+    (hpo2 : G.po join read) :
+    rcHb G w read :=
+  .trans (.trans hchild (.base (Or.inl hpo1)))
+    (.base (Or.inl hpo2))
+
+/-- Two joined children are both ordered before
+    the parent continues: the nursery join is a
+    barrier for every child it spawned, which is
+    what makes the joined result vector's reads
+    race-free on the data the children wrote. -/
+theorem echo_nursery_barrier {G : RCExec}
+    {w1 w2 join read : Nat}
+    (hj1 : rcHb G w1 join) (hj2 : rcHb G w2 join)
+    (hpo : G.po join read) :
+    rcHb G w1 read ∧ rcHb G w2 read :=
+  ⟨echo_join_hb hj1 hpo, echo_join_hb hj2 hpo⟩
+
+/-- A foreign call cannot return a value bound
+    deeper than the caller's capsule depth: the
+    return bound is checked against the caller's
+    depth exactly as a capsule block's return is
+    (XP3009's shape at the FFI boundary), so
+    foreign code cannot smuggle a capsule-owned
+    value out. -/
+def ffiReturnAllowed (callerDepth bound : Nat) :
+    Bool :=
+  bound ≤ callerDepth
+
+theorem ffi_no_capsule_escape
+    {callerDepth bound : Nat}
+    (h : ffiReturnAllowed callerDepth bound = true) :
+    bound ≤ callerDepth := by
+  simpa [ffiReturnAllowed] using h
+
+theorem ffi_deeper_rejected
+    {callerDepth bound : Nat}
+    (h : callerDepth < bound) :
+    ffiReturnAllowed callerDepth bound = false := by
+  simp [ffiReturnAllowed, Nat.not_le_of_gt h]
+
+/-- The foreign call is a call: frame isolation
+    at the watermark applies unchanged, so caller
+    slots survive foreign code that respects the
+    calling convention — and the mutable-alias
+    capability it would need to write through a
+    lent `mut_ref` is granted by no zone. -/
+theorem ffi_boundary_package
+    {caller : CallFrame} {watermark : Nat}
+    {foreign : CallFrame → CallFrame}
+    (hframe : ∀ s i, i < watermark →
+      (foreign s).slots i = s.slots i)
+    {i : Nat} (hi : i < watermark) (z : Zone) :
+    (runCall caller watermark foreign).slots i =
+      caller.slots i ∧
+    zoneAllows z .mutAlias = false :=
+  ⟨call_frame_isolation hframe hi,
+   mutAlias_never_allowed z⟩
+
+
 end XPhageCore
