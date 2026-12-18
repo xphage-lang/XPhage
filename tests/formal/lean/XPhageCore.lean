@@ -156,8 +156,18 @@ core (a wildcard arm or every variant named is
 exhaustive, a missing variant is the witness against
 it, and an arm after a wildcard or a duplicated tag
 is redundant — Maranget's usefulness question, JFP
-2007, in the flat constructor case; nested patterns
-are not modelled), and the ownership checker core
+2007, in the flat constructor case), and the
+nested-pattern usefulness core (patterns and values
+are two-field trees — scalar, pair, tagged variant
+with a nested payload pattern — matching is
+structural, and specialization on a variant tag is
+exact: a variant value is covered exactly when its
+payload is covered by the specialized arms, so
+nested usefulness/exhaustiveness reduce to the
+payload question and a nested witness lifts;
+Maranget's specialization recursion, JFP 2007, in
+this fragment's own form — or-patterns, guards and
+witness printing are not modelled), and the ownership checker core
 (XP3001 use-after-move and double-move rejected,
 reinitialisation restores, branch join live exactly
 when both arms live, loop move kills at the join —
@@ -7945,6 +7955,256 @@ theorem partial_move_example :
     placeRun [] [.move [0, 1], .read [0, 2],
         .read [1]] = some [[0, 1]] :=
   ⟨by decide, by decide, by decide, by decide⟩
+
+
+
+
+/- ── Nested-pattern usefulness core ──
+   The flat exhaustiveness core above answers
+   Maranget's usefulness question for variant tags.
+   Real probe arms nest: a variant payload is itself
+   matched (`Some(Some(x))`, a forge field that is an
+   enum), and usefulness must recurse into the
+   payload — Maranget's algorithm ("Warnings for
+   pattern matching", JFP 2007) does this by
+   specialization: to ask whether a pattern is
+   useful against the arms above it, split the
+   matrix by the head constructor and recurse on
+   the specialized sub-matrix of payload patterns.
+   This core is that recursion in the fragment's own
+   form: patterns and values are two-field trees
+   (scalar leaves, pairs, tagged variants with one
+   payload — wider constructors are nested pairs),
+   matching is structural, and specialization on a
+   variant tag keeps exactly the arms that can match
+   that tag, replacing each by its payload pattern
+   (a wildcard arm specializes to a wildcard payload
+   pattern).  Proved: specialization is exact (a
+   variant value is covered by the arms exactly when
+   its payload is covered by the specialized arms),
+   so nested usefulness and nested exhaustiveness
+   reduce to the payload question, an arm already
+   present is redundant at any nesting depth, and a
+   nested witness lifts to a witness for the whole
+   probe.  Or-patterns, guards, range patterns and
+   witness printing are not modelled. -/
+
+/-- A nested pattern: wildcard, scalar literal, a
+    two-field (pair/forge) pattern, or a variant
+    pattern whose payload is itself a pattern. -/
+inductive NPat where
+  | wild
+  | lit (n : Nat)
+  | pair (a b : NPat)
+  | variant (tag : Nat) (payload : NPat)
+  deriving DecidableEq, Repr
+
+/-- A nested value of the same shape. -/
+inductive NVal where
+  | scalar (n : Nat)
+  | pair (a b : NVal)
+  | variant (tag : Nat) (payload : NVal)
+  deriving DecidableEq, Repr
+
+/-- Structural matching: constructors must agree,
+    then payloads match recursively. -/
+def nMatches : NPat → NVal → Bool
+  | .wild, _ => true
+  | .lit n, .scalar m => n == m
+  | .pair a b, .pair x y => nMatches a x && nMatches b y
+  | .variant t p, .variant s v =>
+      t == s && nMatches p v
+  | _, _ => false
+
+theorem nMatches_wild (v : NVal) :
+    nMatches .wild v = true := rfl
+
+theorem nMatches_pair_iff {a b : NPat}
+    {x y : NVal} :
+    nMatches (.pair a b) (.pair x y) = true ↔
+    nMatches a x = true ∧ nMatches b y = true := by
+  simp [nMatches]
+
+theorem nMatches_variant_iff {t s : Nat}
+    {p : NPat} {v : NVal} :
+    nMatches (.variant t p) (.variant s v) = true ↔
+    t = s ∧ nMatches p v = true := by
+  simp [nMatches]
+
+/-- Constructor mismatch never matches, whatever the
+    payload pattern: the head constructor decides
+    first, which is what specialization exploits. -/
+theorem nMatches_variant_tag_ne {t s : Nat}
+    (h : t ≠ s) (p : NPat) (v : NVal) :
+    nMatches (.variant t p) (.variant s v) = false := by
+  simp [nMatches, h]
+
+theorem nMatches_shape_mismatch (n : Nat) (a b : NPat) :
+    nMatches (.lit n) (.pair (NVal.scalar n)
+      (NVal.scalar n)) = false ∧
+    nMatches (.pair a b) (.scalar n) = false :=
+  ⟨rfl, rfl⟩
+
+/-- Is some arm matching this nested value? -/
+def nCoveredBy (arms : List NPat) (v : NVal) : Bool :=
+  arms.any (fun p => nMatches p v)
+
+/-- Exhaustive over a finite value universe: every
+    value is covered.  (The universe is the closed
+    constructor set of the scrutinee type, listed.) -/
+def nExhaustive (vals : List NVal)
+    (arms : List NPat) : Bool :=
+  vals.all (nCoveredBy arms)
+
+/-- Maranget usefulness, nested form: the candidate
+    matches some value no earlier arm matches. -/
+def nUseful (vals : List NVal) (before : List NPat)
+    (cand : NPat) : Bool :=
+  vals.any (fun v =>
+    nMatches cand v && !nCoveredBy before v)
+
+theorem nExhaustive_iff_wild_not_useful
+    {vals : List NVal} {arms : List NPat} :
+    nExhaustive vals arms = true ↔
+    nUseful vals arms .wild = false := by
+  unfold nExhaustive nUseful nCoveredBy nMatches
+  simp [List.all_eq_true, List.any_eq_true]
+
+/-- An arm already present is redundant at any
+    nesting depth: everything it matches, its earlier
+    copy already covered. -/
+theorem nDuplicate_not_useful {vals : List NVal}
+    {before : List NPat} {cand : NPat}
+    (h : cand ∈ before) :
+    nUseful vals before cand = false := by
+  unfold nUseful nCoveredBy
+  rw [List.any_eq_false]
+  intro v _
+  by_cases hm : nMatches cand v = true
+  · have hcov : (before.any
+        (fun p => nMatches p v)) = true := by
+      rw [List.any_eq_true]
+      exact ⟨cand, h, hm⟩
+    simp [hcov]
+  · simp [hm]
+
+theorem nArm_after_wild_not_useful {vals : List NVal}
+    {before : List NPat} (h : NPat.wild ∈ before)
+    (cand : NPat) :
+    nUseful vals before cand = false := by
+  unfold nUseful nCoveredBy
+  rw [List.any_eq_false]
+  intro v _
+  have hcov : (before.any
+      (fun p => nMatches p v)) = true := by
+    rw [List.any_eq_true]
+    exact ⟨.wild, h, rfl⟩
+  simp [hcov]
+
+/-- Specialization on a variant tag (Maranget's
+    `S(c, P)`): keep the arms that can match this
+    tag — variant arms with this tag contribute their
+    payload pattern, a wildcard arm contributes a
+    wildcard payload pattern, every other arm is
+    dropped. -/
+def nSpec (tag : Nat) : List NPat → List NPat
+  | [] => []
+  | .wild :: rest => .wild :: nSpec tag rest
+  | .variant t p :: rest =>
+      if t = tag then p :: nSpec tag rest
+      else nSpec tag rest
+  | _ :: rest => nSpec tag rest
+
+/-- Specialization is exact: a variant value is
+    covered by the arms exactly when its payload is
+    covered by the specialized arms.  This is the
+    recursion step that makes nested usefulness a
+    payload question. -/
+theorem nCoveredBy_variant_spec (tag : Nat)
+    (arms : List NPat) (v : NVal) :
+    nCoveredBy arms (.variant tag v) =
+    nCoveredBy (nSpec tag arms) v := by
+  induction arms with
+  | nil => rfl
+  | cons p rest ih =>
+      cases p with
+      | wild =>
+          simp [nCoveredBy, nSpec, nMatches]
+      | lit n =>
+          simp only [nCoveredBy, List.any_cons, nSpec,
+            nMatches, Bool.false_or]
+          exact ih
+      | pair a b =>
+          simp only [nCoveredBy, List.any_cons, nSpec,
+            nMatches, Bool.false_or]
+          exact ih
+      | variant t q =>
+          by_cases ht : t = tag
+          · subst ht
+            have ih' : (rest.any (fun p =>
+                nMatches p (.variant t v))) =
+                (nSpec t rest).any (fun p =>
+                nMatches p v) := ih
+            simp [nCoveredBy, nSpec, nMatches, ih']
+          · have ih' : (rest.any (fun p =>
+                nMatches p (.variant tag v))) =
+                (nSpec tag rest).any (fun p =>
+                nMatches p v) := ih
+            simp only [nCoveredBy, List.any_cons, nSpec,
+              nMatches]
+            simp [ht, ih']
+
+/-- A nested witness lifts: if the payload value is
+    covered by no specialized arm, the whole variant
+    value is covered by no arm — the missing nested
+    case the diagnostic names. -/
+theorem nNested_witness {tag : Nat}
+    {arms : List NPat} {v : NVal}
+    (h : nCoveredBy (nSpec tag arms) v = false) :
+    nCoveredBy arms (.variant tag v) = false := by
+  rw [nCoveredBy_variant_spec]; exact h
+
+/-- Nested exhaustiveness reduces to payload
+    exhaustiveness per tag: if every payload value
+    in the universe is covered by the specialized
+    arms, every variant value over that universe is
+    covered by the arms. -/
+theorem nExhaustive_variant_of_spec {tag : Nat}
+    {arms : List NPat} {vals : List NVal}
+    (h : nExhaustive vals (nSpec tag arms) = true) :
+    nExhaustive (vals.map (.variant tag)) arms =
+      true := by
+  unfold nExhaustive at h ⊢
+  rw [List.all_eq_true] at h ⊢
+  intro w hw
+  rw [List.mem_map] at hw
+  obtain ⟨v, hv, rfl⟩ := hw
+  rw [nCoveredBy_variant_spec]
+  exact h v hv
+
+/-- Two levels of nesting: `Some(Some(_))` against
+    `Some(None)` and `None` — specialization twice
+    decides it, and the doubly-nested arm is useful
+    exactly because the inner payload case is
+    missing.  Tags: 0 = None, 1 = Some. -/
+theorem nested_pattern_example :
+    let someSome : NPat := .variant 1 (.variant 1 .wild)
+    let someNone : NPat := .variant 1 (.variant 0 .wild)
+    let none : NPat := .variant 0 .wild
+    let vals : List NVal :=
+      [.variant 0 (.scalar 0),
+       .variant 1 (.variant 0 (.scalar 0)),
+       .variant 1 (.variant 1 (.scalar 0))]
+    nExhaustive vals [someNone, none] = false ∧
+    nExhaustive vals [someSome, someNone, none] =
+      true ∧
+    nUseful vals [someNone, none] someSome = true ∧
+    nUseful vals [someSome, someNone, none]
+      someSome = false ∧
+    nSpec 1 [someSome, someNone, none] =
+      [.variant 1 .wild, .variant 0 .wild] :=
+  ⟨by decide, by decide, by decide, by decide,
+   by decide⟩
 
 
 end XPhageCore

@@ -244,8 +244,23 @@ What this is:
   usefulness question (JFP 2007) — an arm after a
   wildcard or a duplicated tag is not useful against
   the arms above it, an uncovered tag is — in the flat
-  constructor case; nested-pattern usefulness and
-  witness printing are not modelled. The ownership
+  constructor case. The nested-pattern core
+  mechanizes the recursion into payloads: patterns
+  and values are two-field trees (scalar literal,
+  pair, tagged variant whose payload is itself a
+  pattern), matching is structural, and
+  specialization on a variant tag (Maranget's
+  `S(c, P)`: variant arms with that tag contribute
+  their payload pattern, a wildcard arm a wildcard
+  payload, other arms drop) is proved exact — a
+  variant value is covered by the arms exactly when
+  its payload is covered by the specialized arms —
+  so nested usefulness and exhaustiveness reduce to
+  the payload question, a duplicated nested arm is
+  redundant at any depth, and a missing nested case
+  lifts to a witness for the whole probe.
+  Or-patterns, guards, range patterns and witness
+  printing are not modelled. The ownership
   checker core mechanizes the live/moved discipline:
   use-after-move and double-move are rejected
   (XP3001), reinitialising a moved binding restores
@@ -312,7 +327,7 @@ What this is not:
   checker core above, flux beyond the cell/observer/batch/
   XP3015 checker core above, Send/Sync beyond the
   summary-algebra core above, exhaustiveness beyond
-  the flat constructor core above, ownership beyond
+  the flat and nested-pattern cores above, ownership beyond
   the live/moved and partial-move checker cores
   above, and the rest of
   XPhage are outside the core. Their safety rests on the
@@ -548,6 +563,12 @@ backend implements).
   by mixed move/reference bindings), doc.rust-lang.org
   — the place discipline the partial-move core
   mechanizes in its own form; no code copied.
+- Maranget, "Warnings for pattern matching",
+  *Journal of Functional Programming* 17(3), 2007 —
+  usefulness, exhaustiveness and specialization;
+  the nested-pattern core mechanizes the
+  specialization recursion in its own form, no code
+  copied.
 - Weiss, Gierczak, Patterson, Matsakis & Ahmed,
   "Oxide: The Essence of Rust", arXiv:1903.00982 — a
   source-level formalization of borrow checking proved
