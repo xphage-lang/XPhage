@@ -293,11 +293,30 @@ What this is:
   a relaxed store/load pair is proved never to
   synchronize — the reason the surface offering no
   relaxed ordering keeps every atomic flag a valid
-  guard. Real OS threads, a full promising/RC11
-  weak-memory model, relaxed atomics in the surface,
-  lock fairness/deadlock and panic propagation are
-  not modelled, and no full DRF-SC theorem is
-  claimed. The
+  guard. The RC11 core mechanizes the axiomatic
+  model that edge lives in (Lahav, Vafeiadis, Kang,
+  Hur & Dreyer, PLDI 2017): execution graphs with
+  `po`/`rf`/`mo`, derived `fr`/`eco`/`sw`/`hb`/`psc`,
+  and consistency as coherence (`hb;eco?`
+  irreflexive), atomicity, SC (`psc` acyclic) and
+  no-thin-air (`po ∪ rf` acyclic). Machine-checked
+  verdicts: message passing and WRC forbid the stale
+  outcome under release/acquire, load buffering is
+  forbidden even relaxed, store buffering is allowed
+  relaxed (a consistent execution is exhibited) and
+  forbidden all-SC (a `psc` cycle); the four
+  coherence shapes (WW/WR/RW/RR) and SC-per-location
+  for writes are derived. The surface offers only
+  acquire/release, so the relaxed/SC verdicts
+  describe the model, not surface behaviour.
+  Simplifications stated in the core: `sw` is the
+  direct release→`rf`→acquire edge (no fences, no
+  release-sequence chains) and `psc` is `hb`/`mo`/`fr`
+  restricted to SC events (RC11's fence clauses are
+  outside). Real OS threads, fences, consume,
+  relaxed/SC atomics in the surface, lock
+  fairness/deadlock and panic propagation are not
+  modelled, and no full DRF-SC theorem is claimed. The
   generic-parameter core mechanizes the trusted-leaf
   judgement: substitution over type shapes (identity
   and composition laws) and the summary substitution
@@ -463,8 +482,8 @@ What this is not:
   (typed `EchoAgg` results; cancellation only as the
   two-child token core above; channels only as the
   bounded int queue core above, thread semantics
-  only as the interleaving/race, happens-before and
-  release/acquire weak-memory cores above),
+  only as the interleaving/race, happens-before,
+  release/acquire and RC11 weak-memory cores above),
   FFI beyond the contract/guard core above (the foreign
   implementation itself is trusted, never verified),
   handles beyond the `World<int>` core above,

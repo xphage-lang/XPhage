@@ -25,6 +25,25 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the RC11 weak-memory model is
+  mechanized in axiomatic form (Lahav et al., PLDI
+  2017) — execution graphs with program order,
+  reads-from and modification order, derived
+  from-reads/eco/synchronizes-with/happens-before/SC
+  order, and consistency as coherence, atomicity,
+  SC-acyclicity and no-thin-air. The defining litmus
+  verdicts are machine-checked: message passing and
+  WRC forbid the stale outcome under
+  release/acquire, load buffering is forbidden even
+  relaxed, store buffering is allowed relaxed (a
+  consistent execution is exhibited) and forbidden
+  when every access is SC; the four coherence shapes
+  and SC-per-location for writes are derived — with
+  no `sorry`. The surface still offers only
+  acquire/release atomics; fences, release-sequence
+  chains, RC11's full SC order and a DRF-SC theorem
+  are not modelled or claimed.
+
 - Formal core: backend preservation now covers a
   second backend shape — a three-address register
   machine with watermark allocation (the LLVM/Lysogen

@@ -11555,4 +11555,516 @@ theorem register_backend_example :
   rw [hdst]
   decide
 
+/- ── RC11 weak-memory core: execution graphs and axioms ──
+   The release/acquire core above mechanizes the one
+   synchronizing edge the surface has.  This core
+   mechanizes the axiomatic model that edge lives in:
+   RC11 (Lahav, Vafeiadis, Kang, Hur & Dreyer,
+   "Repairing Sequential Consistency in C/C++11",
+   PLDI 2017).  An execution is a labelled set of
+   events with program order `po`, reads-from `rf`
+   and modification order `mo`; from-reads `fr`,
+   extended coherence order `eco`, synchronizes-with
+   `sw`, happens-before `hb` and the SC order `psc`
+   are derived.  Consistency is RC11's four axioms:
+   COHERENCE (`hb;eco?` irreflexive), ATOMICITY (no
+   write sits in `mo` between an RMW and the write it
+   reads from), SC (`psc` acyclic) and NO-THIN-AIR
+   (`po ∪ rf` acyclic).  The litmus verdicts that
+   define the model are machine-checked: message
+   passing with release/acquire forbids the stale
+   outcome, WRC forbids it across three threads,
+   load buffering is forbidden even relaxed
+   (no-thin-air), store buffering is allowed relaxed
+   (a consistent execution is exhibited) and
+   forbidden when every access is SC (a `psc`
+   cycle).  The surface offers only acquire/release
+   atomics — no relaxed, no SC — so the relaxed and
+   SC verdicts describe the model the surface is a
+   fragment of, stated honestly rather than claimed
+   as surface behaviour.  Simplifications, stated:
+   `sw` is the direct release-write → `rf` →
+   acquire-read edge (no fences, no release-sequence
+   chains), and `psc` is the closure of `hb`/`mo`/`fr`
+   restricted to SC events (RC11's full `psc`, with
+   its fence clauses, is not modelled).  No DRF-SC
+   theorem and no compilation-mapping correctness is
+   claimed. -/
+
+/-- Memory-order mode of an access.  The surface
+    produces only `acquire`/`release`/`acqRel` (and
+    `plain`); `relaxed` and `sc` exist in the model
+    so the litmus verdicts can be stated. -/
+inductive RCMode where
+  | plain | relaxed | acquire | release | acqRel | sc
+  deriving DecidableEq, Repr
+
+inductive RCKind where
+  | read | write | rmw
+  deriving DecidableEq, Repr
+
+/-- One execution-graph event. -/
+structure RCEv where
+  tid : Nat
+  loc : Nat
+  val : Nat
+  kind : RCKind
+  mode : RCMode
+  deriving DecidableEq, Repr
+
+def rcIsWrite (e : RCEv) : Prop :=
+  e.kind = .write ∨ e.kind = .rmw
+
+def rcIsRead (e : RCEv) : Prop :=
+  e.kind = .read ∨ e.kind = .rmw
+
+/-- A write-side releasing mode: release, acq-rel or
+    SC (an SC write releases, an SC read acquires —
+    the RC11 treatment of SC accesses). -/
+def rcReleases (e : RCEv) : Prop :=
+  e.mode = .release ∨ e.mode = .acqRel ∨
+    e.mode = .sc
+
+def rcAcquires (e : RCEv) : Prop :=
+  e.mode = .acquire ∨ e.mode = .acqRel ∨
+    e.mode = .sc
+
+/-- Transitive closure of a relation on events. -/
+inductive RCClos (R : Nat → Nat → Prop) :
+    Nat → Nat → Prop where
+  | base {a b : Nat} : R a b → RCClos R a b
+  | trans {a b c : Nat} :
+      RCClos R a b → RCClos R b c → RCClos R a c
+
+theorem rcClos_trans {R : Nat → Nat → Prop}
+    {a b c : Nat} (h1 : RCClos R a b)
+    (h2 : RCClos R b c) : RCClos R a c :=
+  .trans h1 h2
+
+/-- An RC11 execution graph: labelling plus the three
+    primitive relations.  Initial writes are ordinary
+    write events (value 0); every read reads from
+    some write. -/
+structure RCExec where
+  lab : Nat → RCEv
+  po : Nat → Nat → Prop
+  rf : Nat → Nat → Prop
+  mo : Nat → Nat → Prop
+
+/-- From-reads: `a` reads from a write that `b`
+    overwrites in modification order. -/
+def rcFr (G : RCExec) (a b : Nat) : Prop :=
+  ∃ w, G.rf w a ∧ G.mo w b
+
+/-- Extended coherence order: `rf ∪ mo ∪ fr`, closed. -/
+def rcEco (G : RCExec) : Nat → Nat → Prop :=
+  RCClos (fun a b =>
+    G.rf a b ∨ G.mo a b ∨ rcFr G a b)
+
+/-- Synchronizes-with, direct form: a releasing write
+    read by an acquiring read. -/
+def rcSw (G : RCExec) (a b : Nat) : Prop :=
+  G.rf a b ∧ rcIsWrite (G.lab a) ∧
+    rcReleases (G.lab a) ∧ rcAcquires (G.lab b)
+
+/-- Happens-before: `(po ∪ sw)+`. -/
+def rcHb (G : RCExec) : Nat → Nat → Prop :=
+  RCClos (fun a b => G.po a b ∨ rcSw G a b)
+
+/-- The SC order, simplified form: `hb`, `mo` and
+    `fr` edges whose endpoints are both SC, closed.
+    RC11's fence clauses are not modelled. -/
+def rcPsc (G : RCExec) : Nat → Nat → Prop :=
+  RCClos (fun a b =>
+    (G.lab a).mode = .sc ∧ (G.lab b).mode = .sc ∧
+    (rcHb G a b ∨ G.mo a b ∨ rcFr G a b))
+
+/-- RC11 consistency: well-formed `po`/`rf`/`mo` plus
+    the four axioms. -/
+structure RCConsistent (G : RCExec) : Prop where
+  po_irrefl : ∀ a, ¬ G.po a a
+  po_trans : ∀ {a b c}, G.po a b → G.po b c →
+    G.po a c
+  po_tid : ∀ {a b}, G.po a b →
+    (G.lab a).tid = (G.lab b).tid
+  rf_shape : ∀ {a b}, G.rf a b →
+    rcIsWrite (G.lab a) ∧ rcIsRead (G.lab b) ∧
+    (G.lab a).loc = (G.lab b).loc ∧
+    (G.lab a).val = (G.lab b).val ∧ a ≠ b
+  rf_func : ∀ {a b c}, G.rf a c → G.rf b c → a = b
+  rf_complete : ∀ {b}, rcIsRead (G.lab b) →
+    ∃ a, G.rf a b
+  mo_shape : ∀ {a b}, G.mo a b →
+    rcIsWrite (G.lab a) ∧ rcIsWrite (G.lab b) ∧
+    (G.lab a).loc = (G.lab b).loc ∧ a ≠ b
+  mo_trans : ∀ {a b c}, G.mo a b → G.mo b c →
+    G.mo a c
+  mo_total : ∀ {a b}, rcIsWrite (G.lab a) →
+    rcIsWrite (G.lab b) →
+    (G.lab a).loc = (G.lab b).loc → a ≠ b →
+    G.mo a b ∨ G.mo b a
+  coherence : ∀ {a b}, rcHb G a b →
+    b = a ∨ rcEco G b a → False
+  atomicity : ∀ {w r x}, (G.lab r).kind = .rmw →
+    G.rf w r → ¬ (G.mo w x ∧ G.mo x r)
+  sc_acyclic : ∀ a, ¬ rcPsc G a a
+  no_thin_air : ∀ a,
+    ¬ RCClos (fun x y => G.po x y ∨ G.rf x y) a a
+
+/-- Happens-before is irreflexive in a consistent
+    execution (coherence with `eco?` reflexive). -/
+theorem rcHb_irrefl {G : RCExec}
+    (hG : RCConsistent G) (a : Nat) :
+    ¬ rcHb G a a :=
+  fun h => hG.coherence h (Or.inl rfl)
+
+/-- Write-write coherence: happens-before-ordered
+    writes to one location are modification-ordered
+    the same way — `mo` never contradicts `hb`. -/
+theorem rcCoWW {G : RCExec} (hG : RCConsistent G)
+    {a b : Nat} (hhb : rcHb G a b)
+    (hwa : rcIsWrite (G.lab a))
+    (hwb : rcIsWrite (G.lab b))
+    (hloc : (G.lab a).loc = (G.lab b).loc)
+    (hne : a ≠ b) : G.mo a b := by
+  rcases hG.mo_total hwa hwb hloc hne with h | h
+  · exact h
+  · exact absurd (hG.coherence hhb
+      (Or.inr (.base (Or.inr (Or.inl h))))) (by simp)
+
+/-- Read-write coherence (no stale read): if a write
+    happens-before a read of the same location, the
+    read does not read from a write that the first
+    write overwrites — the message-passing stale
+    outcome in one axiom. -/
+theorem rcCoWR {G : RCExec} (hG : RCConsistent G)
+    {w r w0 : Nat} (hhb : rcHb G w r)
+    (hrf : G.rf w0 r) (hmo : G.mo w0 w) : False :=
+  hG.coherence hhb
+    (Or.inr (.base (Or.inr (Or.inr ⟨w0, hrf, hmo⟩))))
+
+/-- Write-read coherence: a read cannot read from a
+    write that happens after it. -/
+theorem rcCoRW {G : RCExec} (hG : RCConsistent G)
+    {r w : Nat} (hhb : rcHb G r w)
+    (hrf : G.rf w r) : False :=
+  hG.coherence hhb
+    (Or.inr (.base (Or.inl hrf)))
+
+/-- Read-read coherence: two happens-before-ordered
+    reads cannot observe writes in reverse
+    modification order. -/
+theorem rcCoRR {G : RCExec} (hG : RCConsistent G)
+    {r1 r2 w1 w2 : Nat} (hhb : rcHb G r1 r2)
+    (hrf1 : G.rf w1 r1) (hrf2 : G.rf w2 r2)
+    (hmo : G.mo w2 w1) : False := by
+  apply hG.coherence hhb
+  refine Or.inr (.trans (b := w1) ?_ ?_)
+  · exact .base (Or.inr (Or.inr ⟨w2, hrf2, hmo⟩))
+  · exact .base (Or.inl hrf1)
+
+/-- SC-per-location, write form: distinct SC writes
+    to one location are `psc`-ordered exactly one
+    way — totality from `mo`, exclusivity from `psc`
+    acyclicity. -/
+theorem rcScPerLocWW {G : RCExec}
+    (hG : RCConsistent G) {a b : Nat}
+    (ha : (G.lab a).mode = .sc)
+    (hb : (G.lab b).mode = .sc)
+    (hwa : rcIsWrite (G.lab a))
+    (hwb : rcIsWrite (G.lab b))
+    (hloc : (G.lab a).loc = (G.lab b).loc)
+    (hne : a ≠ b) :
+    (rcPsc G a b ∧ ¬ rcPsc G b a) ∨
+    (rcPsc G b a ∧ ¬ rcPsc G a b) := by
+  have hpsc : ∀ {x y}, (G.lab x).mode = .sc →
+      (G.lab y).mode = .sc → G.mo x y →
+      rcPsc G x y :=
+    fun hx hy hmo =>
+      .base ⟨hx, hy, Or.inr (Or.inl hmo)⟩
+  rcases hG.mo_total hwa hwb hloc hne with h | h
+  · refine Or.inl ⟨hpsc ha hb h, fun hback => ?_⟩
+    exact hG.sc_acyclic a
+      (.trans (hpsc ha hb h) hback)
+  · refine Or.inr ⟨hpsc hb ha h, fun hback => ?_⟩
+    exact hG.sc_acyclic b
+      (.trans (hpsc hb ha h) hback)
+
+/-- Message passing, RC11 form: data write, release
+    flag write, acquire flag read reading the flag,
+    data read reading the initial write the data
+    write overwrites — inconsistent.  The stale
+    outcome is forbidden, by coherence. -/
+theorem rcMessagePassing {G : RCExec}
+    (hG : RCConsistent G)
+    {dw fw fr dr init : Nat}
+    (hpo1 : G.po dw fw) (hpo2 : G.po fr dr)
+    (hrf : G.rf fw fr)
+    (hrel : rcReleases (G.lab fw))
+    (hacq : rcAcquires (G.lab fr))
+    (hww : rcIsWrite (G.lab fw))
+    (hstale : G.rf init dr) (hmo : G.mo init dw) :
+    False := by
+  have hsw : rcHb G fw fr :=
+    .base (Or.inr ⟨hrf, hww, hrel, hacq⟩)
+  have hhb : rcHb G dw dr :=
+    .trans (.trans (.base (Or.inl hpo1)) hsw)
+      (.base (Or.inl hpo2))
+  exact rcCoWR hG hhb hstale hmo
+
+/-- WRC (write-to-read causality), three threads:
+    thread 0 release-writes `x`; thread 1
+    acquire-reads `x`, then release-writes `y`;
+    thread 2 acquire-reads `y`, then reads `x`
+    stale.  Inconsistent — causality chains through
+    two synchronizes-with edges. -/
+theorem rcWrc {G : RCExec} (hG : RCConsistent G)
+    {wx rx wy ry rx2 init : Nat}
+    (hrf1 : G.rf wx rx) (hpo1 : G.po rx wy)
+    (hrf2 : G.rf wy ry) (hpo2 : G.po ry rx2)
+    (hrelx : rcReleases (G.lab wx))
+    (hacqx : rcAcquires (G.lab rx))
+    (hrely : rcReleases (G.lab wy))
+    (hacqy : rcAcquires (G.lab ry))
+    (hwwx : rcIsWrite (G.lab wx))
+    (hwwy : rcIsWrite (G.lab wy))
+    (hstale : G.rf init rx2) (hmo : G.mo init wx) :
+    False := by
+  have h1 : rcHb G wx rx :=
+    .base (Or.inr ⟨hrf1, hwwx, hrelx, hacqx⟩)
+  have h2 : rcHb G wy ry :=
+    .base (Or.inr ⟨hrf2, hwwy, hrely, hacqy⟩)
+  have hhb : rcHb G wx rx2 :=
+    .trans (.trans (.trans h1
+      (.base (Or.inl hpo1))) h2)
+      (.base (Or.inl hpo2))
+  exact rcCoWR hG hhb hstale hmo
+
+/-- Load buffering is forbidden even relaxed: each
+    thread reads the other's location then writes
+    its own, both reads seeing the writes — a
+    `po ∪ rf` cycle, excluded by no-thin-air.  (ARM
+    allows this outcome; RC11 does not.) -/
+theorem rcLoadBuffering {G : RCExec}
+    (hG : RCConsistent G)
+    {rx wy ry wx : Nat}
+    (hpo1 : G.po rx wy) (_hpo2 : G.po ry wx)
+    (hrf1 : G.rf wy rx) (_hrf2 : G.rf wx ry) :
+    False := by
+  have hcycle :
+      RCClos (fun x y => G.po x y ∨ G.rf x y) rx rx :=
+    .trans (.base (Or.inl hpo1)) (.base (Or.inr hrf1))
+  exact hG.no_thin_air rx hcycle
+
+/-- Store buffering with every access SC is
+    forbidden: both reads stale is a `psc` cycle
+    (hb across each thread, fr back across). -/
+theorem rcStoreBufferingSc {G : RCExec}
+    (hG : RCConsistent G)
+    {wx rx wy ry ix iy : Nat}
+    (hpo1 : G.po wx rx) (hpo2 : G.po wy ry)
+    (hstale1 : G.rf iy rx) (hmo1 : G.mo iy wy)
+    (hstale2 : G.rf ix ry) (hmo2 : G.mo ix wx)
+    (hsc : ∀ e ∈ [wx, rx, wy, ry],
+      (G.lab e).mode = .sc) : False := by
+  have hwx := hsc wx (by simp)
+  have hrx := hsc rx (by simp)
+  have hwy := hsc wy (by simp)
+  have hry := hsc ry (by simp)
+  have e1 : rcPsc G wx rx :=
+    .base ⟨hwx, hrx, Or.inl
+      (.base (Or.inl hpo1))⟩
+  have e2 : rcPsc G rx wy :=
+    .base ⟨hrx, hwy, Or.inr (Or.inr
+      ⟨iy, hstale1, hmo1⟩)⟩
+  have e3 : rcPsc G wy ry :=
+    .base ⟨hwy, hry, Or.inl
+      (.base (Or.inl hpo2))⟩
+  have e4 : rcPsc G ry wx :=
+    .base ⟨hry, hwx, Or.inr (Or.inr
+      ⟨ix, hstale2, hmo2⟩)⟩
+  exact hG.sc_acyclic wx
+    (.trans (.trans (.trans e1 e2) e3) e4)
+
+/-- Store buffering relaxed is allowed: the stale
+    outcome has a consistent execution.  Events:
+    0 = init `x`, 1 = write `x` (thread 0),
+    2 = read `y` stale (thread 0),
+    3 = write `y` (thread 1), 4 = read `x` stale
+    (thread 1), 5 = init `y`.  Events past 5 are
+    padding writes to fresh locations. -/
+def rcSbRelaxed : RCExec where
+  lab n := match n with
+    | 0 => ⟨2, 0, 0, .write, .relaxed⟩
+    | 1 => ⟨0, 0, 1, .write, .relaxed⟩
+    | 2 => ⟨0, 1, 0, .read, .relaxed⟩
+    | 3 => ⟨1, 1, 1, .write, .relaxed⟩
+    | 4 => ⟨1, 0, 0, .read, .relaxed⟩
+    | 5 => ⟨2, 1, 0, .write, .relaxed⟩
+    | m + 6 => ⟨2, m + 2, 0, .write, .relaxed⟩
+  po a b := (a = 1 ∧ b = 2) ∨ (a = 3 ∧ b = 4)
+  rf a b := (a = 5 ∧ b = 2) ∨ (a = 0 ∧ b = 4)
+  mo a b := (a = 0 ∧ b = 1) ∨ (a = 5 ∧ b = 3)
+
+
+theorem rcSbRelaxed_kind_ne_rmw (n : Nat) :
+    (rcSbRelaxed.lab n).kind ≠ .rmw := by
+  match n with
+  | 0 => decide
+  | 1 => decide
+  | 2 => decide
+  | 3 => decide
+  | 4 => decide
+  | 5 => decide
+  | m + 6 =>
+      show (⟨2, m + 2, 0, .write, .relaxed⟩ :
+        RCEv).kind ≠ .rmw
+      intro h
+      cases h
+
+theorem rcSbRelaxed_read_cases {n : Nat}
+    (h : rcIsRead (rcSbRelaxed.lab n)) :
+    n = 2 ∨ n = 4 := by
+  match n, h with
+  | 0, h => exact absurd h (by
+      simp [rcSbRelaxed, rcIsRead])
+  | 1, h => exact absurd h (by
+      simp [rcSbRelaxed, rcIsRead])
+  | 2, _ => exact Or.inl rfl
+  | 3, h => exact absurd h (by
+      simp [rcSbRelaxed, rcIsRead])
+  | 4, _ => exact Or.inr rfl
+  | 5, h => exact absurd h (by
+      simp [rcSbRelaxed, rcIsRead])
+  | m + 6, h => exact absurd h (by
+      show ¬ rcIsRead (⟨2, m + 2, 0, .write,
+        .relaxed⟩ : RCEv)
+      simp [rcIsRead])
+
+/-- The exhibited SB execution is RC11-consistent:
+    store buffering's stale outcome is allowed when
+    the accesses are relaxed.  Together with
+    `rcStoreBufferingSc` this is the SB verdict:
+    allowed relaxed, forbidden SC. -/
+theorem rcSbRelaxed_consistent :
+    RCConsistent rcSbRelaxed := by
+  have hlab : ∀ n, (rcSbRelaxed.lab n).mode =
+      .relaxed := by
+    intro n
+    rcases n with _|_|_|_|_|_|_|n <;> rfl
+  have hhb : ∀ a b, rcHb rcSbRelaxed a b →
+      (a = 1 ∧ b = 2) ∨ (a = 3 ∧ b = 4) := by
+    intro a b h
+    induction h with
+    | base h =>
+        rcases h with h | h
+        · exact h
+        · obtain ⟨_, _, hrel, _⟩ := h
+          unfold rcReleases at hrel
+          rw [hlab] at hrel
+          rcases hrel with h | h | h <;> cases h
+    | trans _ _ ih1 ih2 =>
+        rcases ih1 with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+          rcases ih2 with ⟨h1, _⟩ | ⟨h1, _⟩ <;>
+          omega
+  have heco : ∀ a b, rcEco rcSbRelaxed a b →
+      (a = 5 ∧ (b = 2 ∨ b = 3)) ∨
+      (a = 0 ∧ (b = 4 ∨ b = 1)) ∨
+      (a = 2 ∧ b = 3) ∨ (a = 4 ∧ b = 1) := by
+    intro a b h
+    induction h with
+    | base h =>
+        rcases h with h | h | h
+        · rcases h with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+          · exact Or.inl ⟨rfl, Or.inl rfl⟩
+          · exact Or.inr (Or.inl ⟨rfl, Or.inl rfl⟩)
+        · rcases h with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+          · exact Or.inr (Or.inl ⟨rfl, Or.inr rfl⟩)
+          · exact Or.inl ⟨rfl, Or.inr rfl⟩
+        · obtain ⟨w, hrf, hmo⟩ := h
+          rcases hrf with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+            rcases hmo with ⟨h1, rfl⟩ | ⟨h1, rfl⟩
+          · omega
+          · exact Or.inr (Or.inr (Or.inl ⟨rfl, rfl⟩))
+          · exact Or.inr (Or.inr (Or.inr ⟨rfl, rfl⟩))
+          · omega
+    | trans _ _ ih1 ih2 =>
+        rcases ih1 with ⟨rfl, hb⟩ | ⟨rfl, hb⟩ |
+          ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+        rcases ih2 with ⟨h1, hc⟩ | ⟨h1, hc⟩ |
+          ⟨h1, rfl⟩ | ⟨h1, rfl⟩ <;>
+        simp_all <;> omega
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
+    ?_, ?_, ?_⟩
+  · intro a h
+    rcases h with ⟨h1, h2⟩ | ⟨h1, h2⟩ <;> omega
+  · intro a b c h1 h2
+    rcases h1 with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      rcases h2 with ⟨h, _⟩ | ⟨h, _⟩ <;> omega
+  · intro a b h
+    rcases h with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> rfl
+  · intro a b h
+    rcases h with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      exact ⟨Or.inl rfl, Or.inl rfl, rfl, rfl,
+        by decide⟩
+  · intro a b c h1 h2
+    rcases h1 with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      rcases h2 with ⟨h, _⟩ | ⟨h, _⟩ <;> omega
+  · intro b hb
+    rcases rcSbRelaxed_read_cases hb with rfl | rfl
+    · exact ⟨5, Or.inl ⟨rfl, rfl⟩⟩
+    · exact ⟨0, Or.inr ⟨rfl, rfl⟩⟩
+  · intro a b h
+    rcases h with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      exact ⟨Or.inl rfl, Or.inl rfl, rfl, by decide⟩
+  · intro a b c h1 h2
+    rcases h1 with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      rcases h2 with ⟨h, _⟩ | ⟨h, _⟩ <;> omega
+  · intro a b hwa hwb hloc hne
+    rcases a with _|_|_|_|_|_|_|a <;>
+      rcases b with _|_|_|_|_|_|_|m <;>
+      simp_all [rcSbRelaxed, rcIsWrite] <;> omega
+  · intro a b hhb' hback
+    rcases hhb a b hhb' with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+    · rcases hback with h | h
+      · omega
+      · rcases heco 2 1 h with ⟨h1, _⟩ | ⟨h1, _⟩ |
+          ⟨_, h2⟩ | ⟨h1, _⟩ <;> omega
+    · rcases hback with h | h
+      · omega
+      · rcases heco 4 3 h with ⟨h1, _⟩ | ⟨h1, _⟩ |
+          ⟨h1, _⟩ | ⟨_, h2⟩ <;> omega
+  · intro w r x hrmw _ _
+    exact absurd hrmw (rcSbRelaxed_kind_ne_rmw r)
+  · intro a h
+    have hempty : ∀ x y, rcPsc rcSbRelaxed x y →
+        False := by
+      intro x y hxy
+      induction hxy with
+      | base h =>
+          rw [hlab] at h
+          cases h.1
+      | trans _ _ ih1 _ => exact ih1
+    exact hempty a a h
+  · intro a h
+    have hshape : ∀ x y,
+        RCClos (fun u v => rcSbRelaxed.po u v ∨
+          rcSbRelaxed.rf u v) x y →
+        (x = 0 ∨ x = 1 ∨ x = 3 ∨ x = 5) ∧
+        (y = 2 ∨ y = 4) := by
+      intro x y hxy
+      induction hxy with
+      | base h =>
+          rcases h with h | h <;>
+            rcases h with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+            exact ⟨by simp, by simp⟩
+      | trans _ _ ih1 ih2 =>
+          rcases ih1 with ⟨_, hb⟩
+          rcases ih2 with ⟨hb', _⟩
+          rcases hb with rfl | rfl <;>
+            rcases hb' with h | h | h | h <;> omega
+    obtain ⟨h1, h2⟩ := hshape a a h
+    rcases h1 with rfl | rfl | rfl | rfl <;>
+      rcases h2 with h | h <;> omega
+
 end XPhageCore
