@@ -162,8 +162,18 @@ are not modelled), and the ownership checker core
 reinitialisation restores, branch join live exactly
 when both arms live, loop move kills at the join —
 XP3004 — and the XP3002 aliasing-XOR-mutability call
-conflict; partial moves and field places are not
-modelled).
+conflict), and the partial-move / field-place core
+(moved places keyed by field path, aliasing exactly
+when one path prefixes the other — the compiler's
+`moved_places` / `lys_paths_alias`: a sibling field
+stays usable after a partial move, the moved place,
+its sub-places, its ancestors and the whole root are
+XP3001, reinitialising the place clears every
+aliasing entry and restores it, and the branch join
+is union of the moved sets; the Rust Reference's
+place discipline, in this fragment's own form —
+runtime-index places and XP3008 borrow invalidation
+are not modelled).
 
 Scope, honestly: this is a mechanized proof for this
 fragment only.  It is not a proof of the whole language, of
@@ -7674,6 +7684,267 @@ theorem ownership_example :
     ownRun [("x", true)] [.move "x", .read "x"] =
       none :=
   ⟨by decide, by decide⟩
+
+
+
+
+/- ── Partial-move / field-place core (XP3001) ──
+   The compiler tracks moved places under a root
+   (`moved_places`, keyed by path: `h.items`, `vv[0]`):
+   moving one field or element leaves the remaining
+   places usable, using the whole root or a moved place
+   (or a sub-place of one, or an ancestor containing
+   one) is XP3001, and assigning the place a fresh
+   value clears its entry.  That is the place discipline
+   of the Rust Reference ("Moved and copied types":
+   fields of a place that can be moved out of are
+   themselves movable places, and moving out
+   deinitialises that location until reinitialised;
+   a partially moved value cannot be used as a whole),
+   in this fragment's own form: a place is a field
+   path (`[]` the whole root, `[0]` its first field,
+   `[0, 1]` a field of that field), two places alias
+   exactly when one path is a prefix of the other
+   (the compiler's `lys_paths_alias`), and the moved
+   set is the list of places moved out so far.  Index
+   places with a runtime index, `Drop`-like cleanup
+   order and borrow invalidation (XP3008) are not
+   modelled here. -/
+
+/-- A place under one root: a field path.  `[]` is the
+    whole root value. -/
+abbrev Place := List Nat
+
+/-- Is the first path a prefix of the second? -/
+def placePrefix : Place → Place → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | a :: as, b :: bs => a == b && placePrefix as bs
+
+theorem placePrefix_refl (p : Place) :
+    placePrefix p p = true := by
+  induction p with
+  | nil => rfl
+  | cons a as ih => simp [placePrefix, ih]
+
+theorem placePrefix_nil (p : Place) :
+    placePrefix [] p = true := rfl
+
+theorem placePrefix_cons_iff {a b : Nat}
+    {as bs : Place} :
+    placePrefix (a :: as) (b :: bs) = true ↔
+    a = b ∧ placePrefix as bs = true := by
+  simp [placePrefix]
+
+/-- Prefix is transitive: a sub-place of a sub-place
+    is a sub-place. -/
+theorem placePrefix_trans {p q r : Place}
+    (hpq : placePrefix p q = true)
+    (hqr : placePrefix q r = true) :
+    placePrefix p r = true := by
+  induction p generalizing q r with
+  | nil => rfl
+  | cons a as ih =>
+      cases q with
+      | nil => simp [placePrefix] at hpq
+      | cons b bs =>
+          cases r with
+          | nil => simp [placePrefix] at hqr
+          | cons c cs =>
+              rw [placePrefix_cons_iff] at hpq hqr ⊢
+              exact ⟨hpq.1.trans hqr.1, ih hpq.2 hqr.2⟩
+
+/-- Two places alias when one contains the other:
+    the compiler's `lys_paths_alias`.  Sibling fields
+    do not alias; a field and its sub-field do. -/
+def placeAlias (p q : Place) : Bool :=
+  placePrefix p q || placePrefix q p
+
+theorem placeAlias_refl (p : Place) :
+    placeAlias p p = true := by
+  simp [placeAlias, placePrefix_refl]
+
+theorem placeAlias_symm (p q : Place) :
+    placeAlias p q = placeAlias q p := by
+  simp [placeAlias, Bool.or_comm]
+
+theorem placeAlias_nil (p : Place) :
+    placeAlias [] p = true := rfl
+
+theorem placeAlias_nil_right (p : Place) :
+    placeAlias p [] = true := by
+  rw [placeAlias_symm]; exact placeAlias_nil p
+
+theorem sibling_fields_not_alias {a b : Nat}
+    (h : a ≠ b) (as bs : Place) :
+    placeAlias (a :: as) (b :: bs) = false := by
+  simp [placeAlias, placePrefix, h, Ne.symm h]
+
+/-- A place is usable when no moved place aliases it:
+    neither it nor anything containing or contained
+    in it was moved out. -/
+def placeUsable (moved : List Place) (p : Place) :
+    Bool :=
+  !(moved.any (fun m => placeAlias m p))
+
+/-- The whole root is usable exactly when nothing was
+    moved out of it: any partial move makes the whole
+    value incomplete (XP3001 whole-value use). -/
+theorem whole_usable_iff {moved : List Place} :
+    placeUsable moved [] = true ↔ moved = [] := by
+  cases moved with
+  | nil => simp [placeUsable]
+  | cons m rest =>
+      simp [placeUsable, placeAlias_nil_right]
+
+theorem placeUsable_nil (p : Place) :
+    placeUsable [] p = true := rfl
+
+/-- After moving one place out, a second place is
+    usable exactly when it does not alias the first:
+    siblings stay usable, the moved place, its
+    sub-places and its ancestors do not. -/
+theorem usable_after_one_move {p q : Place} :
+    placeUsable [p] q = true ↔
+    placeAlias p q = false := by
+  simp [placeUsable]
+
+/-- One partial-move operation on a root. -/
+inductive PlaceOp where
+  | read (p : Place)
+  | move (p : Place)
+  | reinit (p : Place)
+  deriving DecidableEq, Repr
+
+/-- The checker step over the moved set: `none` is
+    the XP3001 diagnostic.  Reinitialising a place
+    clears every moved entry aliasing it, exactly
+    the compiler's assignment clearing. -/
+def placeStep (moved : List Place) :
+    PlaceOp → Option (List Place)
+  | .read p =>
+      if placeUsable moved p then some moved else none
+  | .move p =>
+      if placeUsable moved p then some (p :: moved)
+      else none
+  | .reinit p =>
+      some (moved.filter (fun m => !placeAlias m p))
+
+def placeRun (moved : List Place) :
+    List PlaceOp → Option (List Place)
+  | [] => some moved
+  | op :: ops =>
+      match placeStep moved op with
+      | some moved' => placeRun moved' ops
+      | none => none
+
+/-- Moving a field out, then reading it, its
+    sub-place, its ancestor or the whole root, is
+    XP3001; reading a sibling field is fine. -/
+theorem partial_move_rejections {p : Place}
+    (ops : List PlaceOp) :
+    placeRun [] (.move p :: .read p :: ops) = none ∧
+    placeRun [] (.move p :: .read [] :: ops) = none := by
+  constructor <;>
+    simp [placeRun, placeStep, placeUsable,
+      placeAlias_refl, placeAlias_nil_right]
+
+theorem partial_move_sibling_ok {a b : Nat}
+    (h : a ≠ b) (as bs : Place) :
+    placeRun [] [.move (a :: as), .read (b :: bs)] =
+      some [a :: as] := by
+  simp [placeRun, placeStep, placeUsable,
+    sibling_fields_not_alias h]
+
+theorem partial_move_subplace_rejected
+    {p q : Place} (h : placePrefix p q = true)
+    (ops : List PlaceOp) :
+    placeRun [] (.move p :: .read q :: ops) = none := by
+  simp [placeRun, placeStep, placeUsable, placeAlias, h]
+
+theorem partial_move_ancestor_rejected
+    {p q : Place} (h : placePrefix q p = true)
+    (ops : List PlaceOp) :
+    placeRun [] (.move p :: .read q :: ops) = none := by
+  simp [placeRun, placeStep, placeUsable, placeAlias, h]
+
+/-- Double partial move of one place is XP3001, like
+    the whole-value double move. -/
+theorem double_partial_move_rejected {p : Place}
+    (ops : List PlaceOp) :
+    placeRun [] (.move p :: .move p :: ops) = none := by
+  simp [placeRun, placeStep, placeUsable,
+    placeAlias_refl]
+
+/-- Reinitialising a place makes it usable again,
+    whatever else was moved: assignment clears every
+    aliasing moved entry. -/
+theorem reinit_place_usable (moved : List Place)
+    (p : Place) :
+    placeUsable
+      (moved.filter (fun m => !placeAlias m p)) p =
+        true := by
+  have h : (moved.filter
+      (fun m => !placeAlias m p)).any
+      (fun m => placeAlias m p) = false := by
+    rw [List.any_eq_false]
+    intro m hm
+    rw [List.mem_filter] at hm
+    simpa using hm.2
+  simp [placeUsable, h]
+
+/-- Reinitialising the only moved field restores the
+    whole root; reinitialising one of two moved
+    fields does not. -/
+theorem reinit_restores_whole {p q : Place}
+    (h : placeAlias p q = false) :
+    placeRun [] [.move p, .reinit p, .read []] =
+        some [] ∧
+    placeRun []
+        [.move p, .move q, .reinit p, .read []] =
+        none := by
+  constructor
+  · simp [placeRun, placeStep, placeUsable,
+      placeAlias_refl]
+  · have hq : placeUsable [p] q = true :=
+      usable_after_one_move.mpr h
+    have h' : placeAlias q p = false := by
+      rw [placeAlias_symm]; exact h
+    have hfilter : ([q, p].filter
+        (fun m => !placeAlias m p)) = [q] := by
+      simp [h', placeAlias_refl]
+    have step1 : placeRun []
+        [.move p, .move q, .reinit p, .read []] =
+        placeRun [q, p] [.reinit p, .read []] := by
+      simp [placeRun, placeStep, placeUsable, h]
+    rw [step1]
+    simp [placeRun, placeStep, hfilter, placeUsable,
+      placeAlias_nil_right]
+
+/-- Branch join for partial moves is union of the
+    moved sets (the compiler's moved-state snapshot
+    join): a place is usable after the join exactly
+    when it was usable at the end of both arms. -/
+theorem placeUsable_join_iff
+    {a b : List Place} {p : Place} :
+    placeUsable (a ++ b) p = true ↔
+    placeUsable a p = true ∧
+    placeUsable b p = true := by
+  simp [placeUsable, List.any_append]
+
+/-- Moving every field out is a full move in pieces:
+    afterwards no field and not the whole root is
+    usable, until a field is reinitialised — and
+    even then only that field. -/
+theorem partial_move_example :
+    placeRun [] [.move [0], .read [1], .move [1],
+        .read [0]] = none ∧
+    placeRun [] [.move [0], .read [1], .reinit [0],
+        .read [], .read [0]] = some [] ∧
+    placeRun [] [.move [0, 1], .read [0]] = none ∧
+    placeRun [] [.move [0, 1], .read [0, 2],
+        .read [1]] = some [[0, 1]] :=
+  ⟨by decide, by decide, by decide, by decide⟩
 
 
 end XPhageCore

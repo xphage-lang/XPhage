@@ -256,8 +256,31 @@ What this is:
   conflict is aliasing-XOR-mutability within one
   call — shared `ref` arguments never conflict, a
   `mut_ref` beside anything naming the same binding
-  does. Partial moves, field places and per-point
-  loan liveness are not modelled. A flux cell is a
+  does. The partial-move core mechanizes the
+  field-place discipline behind the same XP3001:
+  moved places are field paths under a root (`[]`
+  the whole root, `[0]` a field, `[0, 1]` a nested
+  field), two places alias exactly when one path is
+  a prefix of the other (the compiler's
+  `moved_places` / `lys_paths_alias`), so after
+  moving one field out a sibling field stays usable
+  while the moved place, its sub-places, its
+  ancestors and the whole root are rejected,
+  reinitialising a place clears every aliasing
+  moved entry and restores it (restoring the whole
+  root exactly when it was the only moved place),
+  and the branch join is union of the moved sets —
+  the Rust Reference's place discipline ("Moved and
+  copied types": fields of a movable place are
+  movable places, moving out deinitialises that
+  location until reinitialised, a partially moved
+  value cannot be used as a whole; Weiss et al.,
+  "Oxide: The Essence of Rust", arXiv:1903.00982, is
+  the source-level borrow-checker formalization this
+  checker-core style follows), in this fragment's
+  own form. Runtime-index places, cleanup order and
+  XP3008 borrow invalidation are not modelled, and
+  per-point loan liveness is the loan core's. A flux cell is a
   behaviour sampled at
   assignment points (Elliott & Hudak, ICFP 1997) and the
   observer is the one-step demanded-dependency walk
@@ -290,7 +313,8 @@ What this is not:
   XP3015 checker core above, Send/Sync beyond the
   summary-algebra core above, exhaustiveness beyond
   the flat constructor core above, ownership beyond
-  the live/moved checker core above, and the rest of
+  the live/moved and partial-move checker cores
+  above, and the rest of
   XPhage are outside the core. Their safety rests on the
   compiler's checks and the golden/native test suites, not on
   this document.
@@ -519,6 +543,16 @@ backend implements).
 - Lean 4 theorem prover (leanprover/lean4) — the proof
   assistant checking `tests/formal/lean/XPhageCore.lean`;
   toolchain pinned in `tests/formal/lean/lean-toolchain`.
+- The Rust Reference, "Expressions" (place expressions,
+  moved and copied types) and "Patterns" (partial move
+  by mixed move/reference bindings), doc.rust-lang.org
+  — the place discipline the partial-move core
+  mechanizes in its own form; no code copied.
+- Weiss, Gierczak, Patterson, Matsakis & Ahmed,
+  "Oxide: The Essence of Rust", arXiv:1903.00982 — a
+  source-level formalization of borrow checking proved
+  by progress and preservation; the checker-core style
+  here follows that shape, no code copied.
 - Leroy, "Formal Verification of a Realistic Compiler", *CACM*
   52(7), 2009 (CompCert) — verified compilation; cited as the
   standard differential testing substitutes for here.

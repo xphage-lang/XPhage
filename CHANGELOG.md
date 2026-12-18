@@ -26,6 +26,22 @@ of the release notes, not an afterthought.
 ### Added
 
 - Formal core: the Lean fragment now mechanizes the
+  partial-move / field-place core behind XP3001 —
+  moved places are field paths under a root, two
+  places alias exactly when one path prefixes the
+  other (the compiler's `moved_places` discipline),
+  so a sibling field stays usable after a partial
+  move while the moved place, its sub-places, its
+  ancestors and the whole root are rejected,
+  reinitialising a place clears every aliasing entry
+  and restores it, and the branch join is union of
+  the moved sets (the Rust Reference's place
+  discipline, in the fragment's own form) — with no
+  `sorry`. Still a fragment: runtime-index places
+  and XP3008 borrow invalidation are not modelled,
+  and this is not a whole-language proof.
+
+- Formal core: the Lean fragment now mechanizes the
   ownership checker core — use-after-move and
   double-move rejected (XP3001), reinitialisation
   restores a moved binding, branch join live exactly
