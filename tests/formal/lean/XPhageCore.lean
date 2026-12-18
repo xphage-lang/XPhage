@@ -12560,6 +12560,7 @@ inductive XInstr where
   | imulImm (v : Int)       -- imul_imm rax, rax, v
   | negRax                  -- neg_r rax
   | setccCmp (cc : Nat)     -- alu_rr 7,rax,rcx; setcc cc,al; movzx rax,al (fused)
+  | divMod (isMod : Bool)   -- panic guards; cqo; idiv rcx (fused)
   deriving DecidableEq, Repr
 
 /-- Emitter machine state: the accumulator, the
@@ -12613,6 +12614,10 @@ def execXInstr (st : XState) : XInstr → XState
   | .negRax => ⟨-st.rax, st.rcx, st.slots⟩
   | .setccCmp cc =>
       ⟨if ccHolds cc st.rax st.rcx then 1 else 0,
+        st.rcx, st.slots⟩
+  | .divMod isMod =>
+      ⟨if isMod then Int.tmod st.rax st.rcx
+        else Int.tdiv st.rax st.rcx,
         st.rcx, st.slots⟩
 
 def execX (st : XState) : List XInstr → XState
@@ -13028,6 +13033,9 @@ def encodeX : XInstr → List Nat
   | .setccCmp cc =>
       [0x48, 0x39, 0xC8, 0x0F, 0x90 + cc, 0xC0,
         0x48, 0x0F, 0xB6, 0xC0]
+  | .divMod _ =>
+      [0x48, 0x85, 0xC9, 0x48, 0x83, 0xF9, 0xFF,
+        0x48, 0x99, 0x48, 0xF7, 0xF9]
 
 theorem encodeX_movImm64_length (n : Int) :
     (encodeX (.movImm64 n)).length = 10 := by
@@ -13141,6 +13149,100 @@ theorem encodeX_setccCmp_example :
     encodeX (.setccCmp 12) =
       [0x48, 0x39, 0xC8, 0x0F, 0x9C, 0xC0,
         0x48, 0x0F, 0xB6, 0xC0] := by
+  decide
+
+/-- Div/mod selection, following `emit_arith`'s
+    signed integer path: stage the left operand,
+    compute the right into `rcx`, reload `rax`, then
+    the panic guards (`test rcx, rcx` for division
+    by zero, `cmp rcx, -1` plus the `INT64_MIN`
+    check for overflow) and `cqo; idiv rcx`, with
+    the remainder moved from `rdx` for mod —
+    modelled fused as `divMod`.  The panic paths
+    themselves (runtime call, exit 101) are not
+    modelled; preservation is stated for the
+    non-panicking inputs, and the fused semantics
+    there is truncating division, as `idiv` does.
+    The encoding covers the guard/`cqo`/`idiv`
+    bytes; the conditional jumps to the panic
+    blocks are control flow, not modelled. -/
+def compileXDivMod (a b : SExpr) (isMod : Bool)
+    (slots : List Nat) (next : Nat) : List XInstr :=
+  compileX a slots next ++ [.storeSlot next] ++
+    compileX b slots (next + 1) ++
+    [.movRcxRax, .loadSlot next, .divMod isMod]
+
+theorem compileXDivMod_preserves (a b : SExpr)
+    (isMod : Bool) (env : List Int)
+    (slots : List Nat) (next : Nat) (st : XState)
+    (hlen : slots.length = env.length)
+    (hslots : ∀ s ∈ slots, s < next)
+    (henv : ∀ i, i < env.length →
+      st.slots (slots.getD i 0) = env.getD i 0)
+    (_hzero : sEval env b ≠ 0)
+    (_hover : ¬ (sEval env a = -9223372036854775808 ∧
+      sEval env b = -1)) :
+    let st' := execX st
+      (compileXDivMod a b isMod slots next)
+    st'.rax = (if isMod
+        then Int.tmod (sEval env a) (sEval env b)
+        else Int.tdiv (sEval env a) (sEval env b)) ∧
+    ∀ i, i < next → st'.slots i = st.slots i := by
+  obtain ⟨hrax, hframe⟩ :=
+    compileX_preserves a env slots next st hlen
+      hslots henv
+  dsimp only [compileXDivMod]
+  rw [execX_append, execX_append, execX_append]
+  obtain ⟨stA, hstA⟩ : ∃ stA, stA =
+      execX st (compileX a slots next) := ⟨_, rfl⟩
+  rw [← hstA] at hrax hframe ⊢
+  have hstore : execX stA [.storeSlot next] =
+      ⟨stA.rax, stA.rcx,
+        xUpdate stA.slots next stA.rax⟩ := rfl
+  rw [hstore]
+  obtain ⟨hrax2, hframe2⟩ :=
+    compileX_preserves b env slots (next + 1)
+      ⟨stA.rax, stA.rcx,
+        xUpdate stA.slots next stA.rax⟩
+      hlen (fun s hs => Nat.lt_succ_of_lt (hslots s hs))
+      (by
+        intro i hi
+        have hslot : slots.getD i 0 < next := by
+          apply hslots
+          simp [List.getD,
+            show i < slots.length from hlen ▸ hi]
+        show xUpdate stA.slots next stA.rax
+            (slots.getD i 0) = env.getD i 0
+        rw [show xUpdate stA.slots next stA.rax
+              (slots.getD i 0) =
+            stA.slots (slots.getD i 0) from by
+          simp only [xUpdate, Nat.ne_of_lt hslot,
+            ↓reduceIte]]
+        rw [hframe _ hslot]
+        exact henv i hi)
+  generalize execX ⟨stA.rax, stA.rcx,
+        xUpdate stA.slots next stA.rax⟩
+        (compileX b slots (next + 1)) = stB
+      at hrax2 hframe2 ⊢
+  have hstaged : stB.slots next = sEval env a := by
+    rw [hframe2 next (Nat.lt_succ_self next)]
+    simp only [xUpdate, ↓reduceIte]
+    exact hrax
+  refine ⟨?_, ?_⟩
+  · simp [execX, execXInstr, hrax2, hstaged]
+  · intro i hi
+    have h1 : (execX stB [.movRcxRax, .loadSlot next,
+        .divMod isMod]).slots i = stB.slots i := rfl
+    rw [h1, hframe2 i (Nat.lt_succ_of_lt hi)]
+    simp only [xUpdate, Nat.ne_of_lt hi, ↓reduceIte]
+    exact hframe i hi
+
+/-- Truncating division: `-7 / 2 = -3`,
+    `-7 % 2 = -1` (toward zero, as `idiv`, not
+    floor).  The guards' hypotheses above are
+    exactly the emitter's two panic conditions. -/
+theorem divMod_truncates :
+    Int.tdiv (-7) 2 = -3 ∧ Int.tmod (-7) 2 = -1 := by
   decide
 
 /-- The Lysogen emitter subset agrees with the

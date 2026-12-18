@@ -551,7 +551,10 @@ What this is not:
   general path and immediate path, `neg_r`, and
   `emit_compare`'s signed integer compare
   (`cmp`/`setcc`/`movzx`, modelled fused with its
-  byte encoding) is modelled
+  byte encoding), and signed div/mod selection
+  (panic guards plus `cqo`/`idiv`, truncating
+  semantics, preservation for the non-panicking
+  inputs)) is modelled
   with its accumulator discipline, preservation is proved
   (`rax` holds the source value, frame slots below the
   watermark untouched), it is proved to agree with the
@@ -559,7 +562,8 @@ What this is not:
   instructions follows the emitter's REX/opcode/ModRM
   arithmetic. Values are mathematical integers (no 2^64
   wrap or sized extension); register allocation, control
-  flow, aggregates, calls, floats/SSE, div/mod, the
+  flow, aggregates, calls, floats/SSE, unsigned
+  div/mod, the panic paths themselves, the
   AArch64 emitter, the LLVM emitter and the C++ emitter
   are outside it.
   Differential testing against the core machine remains the

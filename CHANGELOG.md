@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the Lysogen emitter subset now
+  includes signed div/mod selection — the panic
+  guards (`test rcx, rcx`, `cmp rcx, -1` plus the
+  `INT64_MIN` check) and `cqo; idiv rcx`, modelled
+  fused: preservation holds for the non-panicking
+  inputs with truncating-division semantics, and
+  the guard/`cqo`/`idiv` bytes follow the emitter —
+  with no `sorry`. The panic paths themselves and
+  unsigned division are not modelled.
+
 - Formal core: XP3008 borrow/iteration invalidation
   is mechanized — a borrow remembers its origin
   place, moving an aliasing place invalidates it and
