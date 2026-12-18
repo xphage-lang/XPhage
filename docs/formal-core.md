@@ -641,6 +641,15 @@ What this is not:
   program in the shared subset. Control flow,
   calls, aggregates, floats, GEP, poison/undef and
   the optimization pipeline are not modelled.
+  The DRF-SC deepening names the candidate SC
+  order (`hb ∪ mo ∪ fr`, closed) and proves
+  race-free conflicting plain accesses are
+  comparable in it, plain writes are
+  modification-ordered as it orders them, and
+  no plain read sees a value a
+  happens-before-earlier plain write overwrote;
+  constructing the one total order for an
+  arbitrary program is not claimed.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 

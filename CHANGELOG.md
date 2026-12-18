@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: DRF-SC deepening — the candidate
+  SC order (happens-before plus modification
+  order plus from-reads, closed) is mechanized:
+  in a consistent race-free execution every
+  conflicting plain pair is comparable in it,
+  plain writes are modification-ordered as it
+  orders them, and a plain read either precedes
+  the conflicting write or does not see a value
+  it overwrote — with no `sorry`. Constructing
+  the one total order for an arbitrary program
+  is still not claimed.
+
 - Formal core: FFI/Echo deepening — Echo join is
   mechanized as synchronization (a child's writes
   happen-before the parent's reads after the join,

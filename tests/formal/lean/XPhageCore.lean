@@ -15338,4 +15338,158 @@ theorem ffi_boundary_package
    mutAlias_never_allowed z⟩
 
 
+
+/- ── DRF-SC deepening: the SC-order candidate ──
+   Boehm & Adve, "Foundations of the C++
+   Concurrency Memory Model", PLDI 2008: a
+   data-race-free program behaves sequentially
+   consistently — its outcome is explained by one
+   total order extending program order in which
+   every read sees the last preceding write.
+   The earlier DRF core proved comparability and
+   write-order visibility.  This deepening names
+   the candidate SC order — happens-before plus
+   modification order plus from-reads, closed —
+   and proves the race-free execution is ordered
+   by it exactly where SC needs ordering: every
+   conflicting plain pair from different threads
+   is comparable in the candidate order, plain
+   writes are modification-ordered as the
+   candidate orders them, and a plain read is
+   either happens-before the plain write it might
+   have seen (the SC explanation "the read came
+   first") or does not read from a write that
+   write overwrote (no stale read).  Still not
+   claimed: constructing the total order itself
+   (linear extension of the candidate relation
+   for an arbitrary program) and proving every
+   read reads the candidate-last write — that
+   needs the program semantics and a finiteness
+   argument over the event set, stated honestly. -/
+
+/-- The candidate SC edges: synchronization and
+    coherence order together. -/
+def rcScRel (G : RCExec) (a b : Nat) : Prop :=
+  rcHb G a b ∨ G.mo a b ∨ rcFr G a b
+
+/-- The candidate SC order: those edges, closed. -/
+def rcScOrder (G : RCExec) : Nat → Nat → Prop :=
+  RCClos (rcScRel G)
+
+theorem rcScOrder_of_hb {G : RCExec} {a b : Nat}
+    (h : rcHb G a b) : rcScOrder G a b :=
+  .base (Or.inl h)
+
+theorem rcScOrder_of_mo {G : RCExec} {a b : Nat}
+    (h : G.mo a b) : rcScOrder G a b :=
+  .base (Or.inr (Or.inl h))
+
+theorem rcScOrder_of_fr {G : RCExec} {a b : Nat}
+    (h : rcFr G a b) : rcScOrder G a b :=
+  .base (Or.inr (Or.inr h))
+
+theorem rcScOrder_trans {G : RCExec} {a b c : Nat}
+    (h1 : rcScOrder G a b) (h2 : rcScOrder G b c) :
+    rcScOrder G a c :=
+  .trans h1 h2
+
+/-- Program order is in the candidate SC order:
+    the total order DRF-SC promises must extend
+    `po`, and the candidate already does. -/
+theorem rcScOrder_of_po {G : RCExec} {a b : Nat}
+    (h : G.po a b) : rcScOrder G a b :=
+  rcScOrder_of_hb (.base (Or.inl h))
+
+/-- Race-free comparability in the candidate SC
+    order: conflicting plain accesses from
+    different threads are ordered one way or the
+    other — never unordered, which is the point
+    where a weak execution could otherwise escape
+    every SC explanation. -/
+theorem rcDrfSc_conflict_comparable {G : RCExec}
+    (hdrf : rcRaceFree G) {a b : Nat}
+    (hconf : rcConflict G a b)
+    (htid : (G.lab a).tid ≠ (G.lab b).tid)
+    (ha : (G.lab a).mode = .plain)
+    (hb : (G.lab b).mode = .plain) :
+    rcScOrder G a b ∨ rcScOrder G b a := by
+  rcases rcRaceFree_comparable hdrf hconf htid ha hb
+    with h | h
+  · exact Or.inl (rcScOrder_of_hb h)
+  · exact Or.inr (rcScOrder_of_hb h)
+
+/-- Plain writes in a consistent race-free
+    execution are candidate-ordered and
+    modification-ordered the same way: the SC
+    order restricted to one location's plain
+    writes is the modification order. -/
+theorem rcDrfSc_write_sc_order {G : RCExec}
+    (hG : RCConsistent G) (hdrf : rcRaceFree G)
+    {a b : Nat}
+    (hwa : rcIsWrite (G.lab a))
+    (hwb : rcIsWrite (G.lab b))
+    (hloc : (G.lab a).loc = (G.lab b).loc)
+    (hne : a ≠ b)
+    (htid : (G.lab a).tid ≠ (G.lab b).tid)
+    (ha : (G.lab a).mode = .plain)
+    (hb : (G.lab b).mode = .plain) :
+    (rcScOrder G a b ∧ G.mo a b) ∨
+    (rcScOrder G b a ∧ G.mo b a) := by
+  rcases rcDrfSc_write_order hG hdrf hwa hwb hloc
+      hne htid ha hb with ⟨h, hmo⟩ | ⟨h, hmo⟩
+  · exact Or.inl ⟨rcScOrder_of_hb h, hmo⟩
+  · exact Or.inr ⟨rcScOrder_of_hb h, hmo⟩
+
+/-- Read visibility, the DRF-SC read clause: a
+    plain read and a conflicting plain write from
+    another thread are happens-before comparable,
+    and in the direction where the write comes
+    first the read does not see a value the write
+    overwrote.  Either the SC explanation puts
+    the read first, or the read sees the write or
+    something modification-ordered after it. -/
+theorem rcDrfSc_read_visible {G : RCExec}
+    (hG : RCConsistent G) (hdrf : rcRaceFree G)
+    {w r w0 : Nat}
+    (hww : rcIsWrite (G.lab w))
+    (hloc : (G.lab w).loc = (G.lab r).loc)
+    (hne : w ≠ r)
+    (htid : (G.lab w).tid ≠ (G.lab r).tid)
+    (hw : (G.lab w).mode = .plain)
+    (hr : (G.lab r).mode = .plain)
+    (hrf : G.rf w0 r) :
+    rcHb G r w ∨ ¬ G.mo w0 w := by
+  rcases rcRaceFree_comparable hdrf
+      ⟨hloc, hne, Or.inl hww⟩ htid hw hr with h | h
+  · refine Or.inr (fun hmo => ?_)
+    exact rcCoWR hG h hrf hmo
+  · exact Or.inl h
+
+/-- The DRF-SC package at this fragment's level:
+    race-free, conflicting plain accesses
+    candidate-comparable, and no stale plain
+    read past a happens-before-earlier write.
+    The remaining step to the full theorem —
+    one total order explaining every read — is
+    stated, not claimed. -/
+theorem rcDrfSc_package {G : RCExec}
+    (hG : RCConsistent G) (hdrf : rcRaceFree G)
+    {w r w0 : Nat}
+    (hww : rcIsWrite (G.lab w))
+    (hloc : (G.lab w).loc = (G.lab r).loc)
+    (hne : w ≠ r)
+    (htid : (G.lab w).tid ≠ (G.lab r).tid)
+    (hw : (G.lab w).mode = .plain)
+    (hr : (G.lab r).mode = .plain)
+    (hrf : G.rf w0 r) :
+    ¬ rcRace G w r ∧
+    (rcScOrder G w r ∨ rcScOrder G r w) ∧
+    (rcHb G r w ∨ ¬ G.mo w0 w) :=
+  ⟨hdrf w r,
+   rcDrfSc_conflict_comparable hdrf
+     ⟨hloc, hne, Or.inl hww⟩ htid hw hr,
+   rcDrfSc_read_visible hG hdrf hww hloc hne htid
+     hw hr hrf⟩
+
+
 end XPhageCore
