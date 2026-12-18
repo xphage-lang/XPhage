@@ -13999,4 +13999,79 @@ theorem pEval_embed (e : SExpr) (env : List Int) :
   | letIn a b iha ihb =>
       simp [embedP, pEval, sEval, iha, ihb]
 
+/- ── Bounds-panic core ──
+   `Vec.get`/`v[i]`/`set`/`remove_at` out of range
+   and `pop` on an empty Vec panic with shared
+   messages and exit 101 on every backend — never
+   a silent 0, never a segfault.  This core
+   mechanizes that contract over a list model:
+   in-range access returns exactly the element,
+   out-of-range access is the panic (`none`), and
+   `pop` returns the last element with the
+   shortened vector or panics on empty.  Capacity,
+   growth, element ownership/drop and the message
+   text are not modelled. -/
+
+/-- Bounds-checked read: `none` is the panic. -/
+def vecGetP (v : List Int) (i : Int) : Option Int :=
+  if 0 ≤ i ∧ i < v.length then v[i.toNat]? else none
+
+theorem vecGetP_in_range {v : List Int} {i : Int}
+    (h0 : 0 ≤ i) (h1 : i < v.length) :
+    vecGetP v i = v[i.toNat]? := by
+  unfold vecGetP
+  rw [ite_eq_left ⟨h0, h1⟩]
+
+theorem vecGetP_out_of_range {v : List Int}
+    {i : Int} (h : i < 0 ∨ v.length ≤ i) :
+    vecGetP v i = none := by
+  unfold vecGetP
+  rw [ite_eq_right]
+  omega
+
+theorem vecGetP_example :
+    vecGetP [10, 20, 30] 1 = some 20 ∧
+    vecGetP [10, 20, 30] 3 = none ∧
+    vecGetP [10, 20, 30] (-1) = none ∧
+    vecGetP [] 0 = none := by
+  decide
+
+/-- Bounds-checked write: `none` is the panic,
+    `some v'` the updated vector, same length,
+    other indices untouched. -/
+def vecSetP (v : List Int) (i : Int) (x : Int) :
+    Option (List Int) :=
+  if 0 ≤ i ∧ i < v.length
+  then some (v.set i.toNat x) else none
+
+theorem vecSetP_out_of_range {v : List Int}
+    {i : Int} (x : Int)
+    (h : i < 0 ∨ v.length ≤ i) :
+    vecSetP v i x = none := by
+  unfold vecSetP
+  rw [ite_eq_right]
+  omega
+
+theorem vecSetP_example :
+    vecSetP [10, 20, 30] 1 99 = some [10, 99, 30] ∧
+    vecSetP [10, 20, 30] 3 99 = none := by
+  decide
+
+/-- `pop`: last element and shortened vector, or
+    the empty-Vec panic. -/
+def vecPopP : List Int → Option (Int × List Int)
+  | [] => none
+  | [x] => some (x, [])
+  | x :: y :: rest =>
+      match vecPopP (y :: rest) with
+      | some (last, init) => some (last, x :: init)
+      | none => none
+
+theorem vecPopP_empty : vecPopP [] = none := rfl
+
+theorem vecPopP_example :
+    vecPopP [10, 20, 30] = some (30, [10, 20]) ∧
+    vecPopP [7] = some (7, []) := by
+  decide
+
 end XPhageCore

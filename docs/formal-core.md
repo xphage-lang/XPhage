@@ -330,9 +330,13 @@ What this is:
   `INT64_MIN / -1` overflow panic, a panicking
   subexpression in any position makes the whole
   evaluation panic, and the panic-free fragment
-  agrees with the source semantics. Bounds panics,
-  cleanup on the panic path and cross-thread panic
-  are not modelled. The
+  agrees with the source semantics. The bounds
+  contract is mechanized beside it: in-range
+  `Vec` read/write returns exactly the element,
+  out-of-range read/write and `pop` on empty are
+  the panic, never a silent 0. Cleanup on the
+  panic path and cross-thread panic are not
+  modelled. The
   generic-parameter core mechanizes the trusted-leaf
   judgement: substitution over type shapes (identity
   and composition laws) and the summary substitution

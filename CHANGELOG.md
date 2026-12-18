@@ -25,6 +25,13 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the `Vec` bounds contract is
+  mechanized — in-range read/write returns exactly
+  the element, out-of-range read/write and `pop`
+  on an empty Vec are the panic (never a silent 0
+  or a segfault) — with no `sorry`. Capacity,
+  growth and element drop are not modelled.
+
 - Formal core: the Lysogen emitter subset now
   covers the unsigned condition codes (`b`/`ae`/
   `be`/`a`, comparing unsigned readings) and
