@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <algorithm>
 #include <functional>
+#include <fstream>
 
 namespace xphage::sema {
 
@@ -25,6 +26,36 @@ static bool is_stdlib_module_path(const std::string& p) {
     if (slash == std::string::npos) return false;
     return rest == rest.substr(0, slash) + "/" +
                        rest.substr(0, slash) + ".xh";
+}
+
+// Package origin of a source file: "stdlib" for stdlib
+// modules, else the nearest ancestor directory containing
+// an `xpm.toml` manifest (the XPM package root a
+// dependency checkout carries), else "" (unknown).
+// This is the dependency-package boundary the orphan
+// rule needs: files from another package root are
+// foreign even though the merged AST has no package
+// field of its own.
+static std::string package_origin(const std::string& p) {
+    if (is_stdlib_module_path(p)) return "stdlib";
+    std::string s = p;
+    for (auto& c : s) if (c == '\\') c = '/';
+    size_t slash = s.rfind('/');
+    if (slash == std::string::npos) return "";
+    std::string dir = s.substr(0, slash);
+    while (!dir.empty()) {
+        std::ifstream manifest(dir + "/xpm.toml");
+        if (manifest.good()) return dir;
+        size_t up = dir.rfind('/');
+        if (up == std::string::npos) break;
+        if (up == 0) {
+            std::ifstream root_manifest("/xpm.toml");
+            if (root_manifest.good()) return "/";
+            break;
+        }
+        dir = dir.substr(0, up);
+    }
+    return "";
 }
 // Receiver type pattern for the coherence overlap check:
 // a head name (realm-qualified) applied to argument
@@ -3960,11 +3991,14 @@ void SemanticAnalyzer::collect_impls(const ASTNodePtr& n) {
                             ? stdlib_nexus_names_
                             : local_nexus_names_;
         origins.insert(n->value);
+        std::string origin = package_origin(n->span.file);
+        nexus_origins_[n->value] = origin;
         if (!realm_stack_.empty()) {
             std::string q;
             for (auto& r : realm_stack_) q += r + "::";
             nexus_nodes_[q + n->value] = n.get();
             origins.insert(q + n->value);
+            nexus_origins_[q + n->value] = origin;
         }
     }
     if ((n->kind == NodeKind::ForgeDecl ||
@@ -3973,10 +4007,13 @@ void SemanticAnalyzer::collect_impls(const ASTNodePtr& n) {
                             ? stdlib_type_names_
                             : local_type_names_;
         origins.insert(n->value);
+        std::string origin = package_origin(n->span.file);
+        type_origins_[n->value] = origin;
         if (!realm_stack_.empty()) {
             std::string q;
             for (auto& r : realm_stack_) q += r + "::";
             origins.insert(q + n->value);
+            type_origins_[q + n->value] = origin;
         }
     }
     const bool is_realm = n->kind == NodeKind::RealmDecl;
@@ -5283,21 +5320,21 @@ void SemanticAnalyzer::check_impl_conformance(const ASTNodePtr& impl) {
 
     // Orphan rule (XP2023): an impl may live only in a package
     // that owns the nexus or the receiver type (Rust RFC 1023's
-    // rule, in XPhage's merged-tree form). The foreign origin
-    // the compiler can see is the stdlib: a stdlib nexus
-    // (Display, Cmp, ...) implemented in user code for a
-    // receiver user code does not own — a primitive, a builtin
-    // (`Vec<T>`), a stdlib type, a type parameter — is an
-    // orphan, because the stdlib could add that impl itself
-    // and coherence would break downstream. A local nexus
-    // (even one shadowing a stdlib name) or a local forge/enum
-    // receiver makes the impl definable here; stdlib impls
-    // themselves are the owning package and exempt.
-    // Dependency-package files have no origin in the AST yet
-    // and count as local, so that boundary is not enforced.
-    if (!is_stdlib_module_path(impl->span.file) &&
-        stdlib_nexus_names_.count(impl->value) &&
-        !local_nexus_names_.count(impl->value)) {
+    // rule, in XPhage's merged-tree form). Two foreign
+    // boundaries are visible through span.file: the stdlib
+    // (`library/<mod>/<mod>.xh`) and dependency packages
+    // (nearest `xpm.toml` ancestor — see package_origin). A
+    // foreign nexus implemented for a receiver this package
+    // does not own — a primitive, a builtin (`Vec<T>`), a
+    // stdlib or dependency type, a type parameter — is an
+    // orphan, because the owning package could add that impl
+    // itself and coherence would break downstream. A nexus or
+    // forge/enum receiver from this package makes the impl
+    // definable here; the owning package's own impls are
+    // exempt. When an origin is unknown (no manifest found)
+    // the dependency boundary is not enforced for that side,
+    // so manifest-less programs keep the old behaviour.
+    {
         std::string head = recv.substr(0, recv.find('<'));
         std::string qhead = head;
         if (!realm_stack_.empty() &&
@@ -5309,12 +5346,41 @@ void SemanticAnalyzer::check_impl_conformance(const ASTNodePtr& impl) {
         std::string bare = head;
         size_t cc = bare.rfind("::");
         if (cc != std::string::npos) bare = bare.substr(cc + 2);
-        if (!local_type_names_.count(qhead) &&
-            !local_type_names_.count(bare)) {
+        auto origin_of = [](const std::unordered_map<std::string,
+                                std::string>& m,
+                            const std::string& a,
+                            const std::string& b) -> std::string {
+            auto it = m.find(a);
+            if (it != m.end()) return it->second;
+            it = m.find(b);
+            if (it != m.end()) return it->second;
+            return "";
+        };
+        const std::string impl_origin =
+            package_origin(impl->span.file);
+        const std::string nexus_origin = origin_of(
+            nexus_origins_, impl->value, impl->value);
+        const bool type_known = type_origins_.count(qhead) ||
+                                type_origins_.count(bare);
+        const std::string type_origin =
+            origin_of(type_origins_, qhead, bare);
+        const bool stdlib_orphan =
+            !is_stdlib_module_path(impl->span.file) &&
+            stdlib_nexus_names_.count(impl->value) &&
+            !local_nexus_names_.count(impl->value) &&
+            !local_type_names_.count(qhead) &&
+            !local_type_names_.count(bare);
+        const bool dependency_orphan =
+            !impl_origin.empty() && impl_origin != "stdlib" &&
+            !nexus_origin.empty() &&
+            nexus_origin != impl_origin &&
+            type_origin != impl_origin &&
+            (type_known ? !type_origin.empty() : true);
+        if (stdlib_orphan || dependency_orphan) {
             error("XP2023", impl->span,
                   "orphan `impl " + impl->value + " for " + recv +
                       "`: neither the nexus nor the type is defined "
-                      "in this program",
+                      "in this package",
                   (uint32_t)impl->value.size(),
                   "define the impl where the nexus or the type is "
                   "defined, or wrap `" + recv + "` in your own forge "

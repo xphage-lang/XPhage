@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Orphan rule (XP2023) now crosses the
+  dependency-package boundary: package origin is
+  the nearest `xpm.toml` ancestor, so an impl in
+  one package of another package's nexus for a
+  foreign type is rejected, while a dependency
+  nexus for a local type stays legal (golden
+  fixtures both ways). Manifest-less programs
+  keep the previous behaviour. The package-origin
+  rule is mechanized in the formal core with no
+  `sorry`.
+
 - Formal core: call ABI deepening — SysV
   argument placement as the emitter implements
   it (six integer registers `rdi`–`r9`, eight

@@ -680,6 +680,16 @@ What this is not:
   disjoint, enum tag plus widest payload);
   MEMORY-class eightbytes, variadic `al` and
   other platforms' placement are not modelled.
+  The orphan core now covers the
+  dependency-package boundary: origin is the
+  nearest `xpm.toml` ancestor (stdlib its own
+  origin, manifest-less unknown and unenforced),
+  definability is exactly ownership of the
+  nexus or type package, and the compiler
+  enforces XP2023 across that boundary with
+  golden fixtures both ways; versioned
+  duplicates and re-export ownership are not
+  modelled.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 

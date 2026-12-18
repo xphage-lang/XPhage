@@ -1,0 +1,10 @@
+// Orphan across the dependency boundary: Greeter and Widget
+// both belong to the dep package, so the app package may not
+// define this impl (XP2023) even though neither is stdlib.
+impl Greeter for Widget {
+    greet() -> str { return "hi" }
+}
+pulse main() {
+    atom w = spawn Widget { n: 1 }
+    beam w.greet()
+}

@@ -1,0 +1,10 @@
+// Legal across the dependency boundary: the nexus is foreign
+// (dep package) but the receiver type is this package's own.
+forge Gadget { n: int = 0 }
+impl Greeter for Gadget {
+    greet() -> str { return "gadget" }
+}
+pulse main() {
+    atom g = spawn Gadget { n: 2 }
+    beam g.greet()
+}

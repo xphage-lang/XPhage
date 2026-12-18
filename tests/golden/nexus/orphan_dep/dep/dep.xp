@@ -1,0 +1,4 @@
+nexus Greeter {
+    greet() -> str
+}
+forge Widget { n: int = 0 }

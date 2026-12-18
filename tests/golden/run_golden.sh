@@ -569,6 +569,8 @@ circle"
 check_eq "XP2023 orphan impl of a stdlib nexus for a primitive"     "$(err_code "$DIR/nexus/neg_orphan_impl.xp")"            "XP2023"
 check_eq "orphan rule legal shapes: stdlib nexus/local type, local nexus/primitive" "$(run "$DIR/nexus/orphan_ok.xp")" "36C
 7!"
+check_eq "XP2023 orphan impl across dependency-package boundary" "$(err_code "$DIR/nexus/orphan_dep/dep/dep.xp" "$DIR/nexus/orphan_dep/app/main.xp")" "XP2023"
+check_eq "dependency nexus for local type is legal" "$(run "$DIR/nexus/orphan_dep/dep/dep.xp" "$DIR/nexus/orphan_dep_ok/app/main.xp")" "gadget"
 
 section "control flow and integer width (bugs found while writing the string module)"
 check_eq "if/elif/else chains pick the right branch (all backends)" "$(run "$DIR/control/elif_else_chains.xp")" "a=101112 b=101112 c=101112 d=10111213"

@@ -629,12 +629,22 @@ private:
     // (primitive, builtin, or stdlib type) is an orphan: only
     // the package that owns the nexus or the type may define
     // it, so coherence survives across the stdlib boundary.
-    // Dependency-package files carry no origin in the AST yet
-    // and count as local — that boundary is not enforced.
+    // Dependency packages are told apart by package origin
+    // (nearest `xpm.toml` ancestor): an impl in one package
+    // of another package's nexus for a third package's (or a
+    // primitive/builtin) type is an orphan too.
     std::unordered_set<std::string> local_nexus_names_;
     std::unordered_set<std::string> stdlib_nexus_names_;
     std::unordered_set<std::string> local_type_names_;
     std::unordered_set<std::string> stdlib_type_names_;
+    // Package origin of each nexus/type declaration: the
+    // nearest ancestor directory holding an `xpm.toml`
+    // (the XPM package root), "stdlib" for stdlib modules,
+    // or "" when no manifest is found (origin unknown —
+    // the dependency boundary is then not enforced, so
+    // manifest-less programs keep the old behaviour).
+    std::unordered_map<std::string, std::string> nexus_origins_;
+    std::unordered_map<std::string, std::string> type_origins_;
     std::vector<std::string> realm_stack_;                        // collect_impls: enclosing realms
     // ── associated (receiver-less) functions: `Type::f()`, `T::f()` ──
     std::unordered_map<std::string, std::unordered_set<std::string>> assoc_fns_; // bare receiver type -> fn names

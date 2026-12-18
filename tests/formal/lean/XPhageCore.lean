@@ -16475,4 +16475,116 @@ theorem enum_payload_offset (ps : List Desc)
   Nat.le_add_right 1 _
 
 
+
+/- ── Orphan rule: dependency-package boundary ──
+   The nexus core mechanized the orphan shape
+   (nexus or type local, Rust RFC 1023) and the
+   compiler enforced it across the stdlib
+   boundary, with dependency-package files
+   counting as local because the AST carried no
+   package origin.  The compiler now reads the
+   origin the filesystem already states: the
+   nearest ancestor directory holding an
+   `xpm.toml` is the XPM package root, stdlib
+   modules are their own origin, and a file with
+   no manifest above it has unknown origin (the
+   dependency boundary is then not enforced for
+   that side, so manifest-less programs keep the
+   old behaviour).  This core mechanizes the
+   resulting rule over package ids: an impl is
+   definable exactly in the nexus owner's
+   package or the type owner's package; a third
+   package defining it is an orphan, which is
+   what keeps coherence — one impl per pair —
+   true across package boundaries, since only
+   the two owning packages can ever add it.
+   Golden fixtures cover both sides: a
+   dependency nexus for a dependency type
+   implemented in the app package is XP2023,
+   the same nexus for the app's own type is
+   legal.  Not modelled: versioned duplicates
+   of one package in a graph, re-exported
+   nexuses changing owner, and fundamental-type
+   (`Vec<Local>`) locality. -/
+
+/-- Definability over package origins: the impl
+    package owns the nexus or owns the type.
+    `none` is the unknown-origin case the
+    compiler does not enforce. -/
+def orphanDefinable (implPkg nexusPkg tyPkg :
+    Option Nat) : Bool :=
+  match implPkg, nexusPkg, tyPkg with
+  | some i, some n, some t => i == n || i == t
+  | _, _, _ => true
+
+/-- The owning packages may define the impl. -/
+theorem orphan_owner_definable (n t : Nat) :
+    orphanDefinable (some n) (some n) (some t) =
+      true ∧
+    orphanDefinable (some t) (some n) (some t) =
+      true := by
+  constructor <;> simp [orphanDefinable]
+
+/-- A third package may not: foreign nexus plus
+    foreign type is an orphan, whichever foreign
+    packages own them. -/
+theorem orphan_third_package (i n t : Nat)
+    (hn : i ≠ n) (ht : i ≠ t) :
+    orphanDefinable (some i) (some n) (some t) =
+      false := by
+  simp [orphanDefinable, hn, ht]
+
+/-- Definability is exactly ownership of one
+    side — no third possibility sneaks in. -/
+theorem orphan_definable_iff (i n t : Nat) :
+    orphanDefinable (some i) (some n) (some t) =
+        true ↔ i = n ∨ i = t := by
+  simp [orphanDefinable]
+
+/-- Coherence across packages: if two packages
+    both definably implement the same nexus for
+    the same type, each is one of the two
+    owners — so at most the nexus package and
+    the type package can ever add the impl, and
+    the overlap check within the merged program
+    sees every candidate. -/
+theorem orphan_definable_owners (i j n t : Nat)
+    (hi : orphanDefinable (some i) (some n)
+      (some t) = true)
+    (hj : orphanDefinable (some j) (some n)
+      (some t) = true) :
+    (i = n ∨ i = t) ∧ (j = n ∨ j = t) :=
+  ⟨(orphan_definable_iff i n t).mp hi,
+   (orphan_definable_iff j n t).mp hj⟩
+
+/-- Unknown origin is not enforced: a
+    manifest-less program keeps the pre-existing
+    behaviour rather than gaining false orphans. -/
+theorem orphan_unknown_unenforced
+    (a b c : Option Nat)
+    (h : a = none ∨ b = none ∨ c = none) :
+    orphanDefinable a b c = true := by
+  cases a with
+  | none => rfl
+  | some i =>
+      cases b with
+      | none => rfl
+      | some n =>
+          cases c with
+          | none => rfl
+          | some t =>
+              rcases h with h | h | h <;> cases h
+
+/-- The dependency fixture in miniature: app
+    (0) implementing dep's nexus (1) for dep's
+    type (1) is an orphan; for its own type (0)
+    it is definable. -/
+theorem orphan_dependency_example :
+    orphanDefinable (some 0) (some 1) (some 1) =
+      false ∧
+    orphanDefinable (some 0) (some 1) (some 0) =
+      true := by
+  decide
+
+
 end XPhageCore
