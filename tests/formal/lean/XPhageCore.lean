@@ -9549,4 +9549,230 @@ theorem collections_example :
   ⟨by decide, by decide, by decide, by decide,
    by decide, by decide⟩
 
+
+
+/- ── Option / Result stdlib core ──
+   `Option<T>` and `Result<T, E>` are the stdlib's
+   absence/error carriers (`library/core`: `option_map`,
+   `option_and_then`, `option_filter`, `option_or_else`,
+   `option_flatten`, `option_unwrap_or`, `option_ok_or`,
+   `result_map`, `result_map_err`, `result_and_then`,
+   `result_or_else`, `result_to_option`).  Their safety
+   content is that absence and error propagate without
+   being inspected into existence: mapping over `None`
+   stays `None`, chaining from `Err` stays that `Err`,
+   and the combinators obey the functor/monad laws
+   (Moggi, "Notions of computation and monads", 1991;
+   Wadler, "Monads for functional programming", 1995)
+   in this fragment's own form, over abstract element
+   types.  The panicking unwraps are the defined-panic
+   surface and are not modelled as total functions. -/
+
+def optMap {α β : Type} (f : α → β) :
+    Option α → Option β
+  | some x => some (f x)
+  | none => none
+
+def optAndThen {α β : Type} (o : Option α)
+    (f : α → Option β) : Option β :=
+  match o with
+  | some x => f x
+  | none => none
+
+def optFilter {α : Type} (keep : α → Bool) :
+    Option α → Option α
+  | some x => if keep x then some x else none
+  | none => none
+
+def optOrElse {α : Type} (o : Option α)
+    (fallback : Unit → Option α) : Option α :=
+  match o with
+  | some x => some x
+  | none => fallback ()
+
+def optFlatten {α : Type} :
+    Option (Option α) → Option α
+  | some o => o
+  | none => none
+
+def optUnwrapOr {α : Type} (o : Option α)
+    (fallback : α) : α :=
+  match o with
+  | some x => x
+  | none => fallback
+
+theorem optMap_none {α β : Type} (f : α → β) :
+    optMap f (none : Option α) = none := rfl
+
+theorem optMap_id {α : Type} (o : Option α) :
+    optMap id o = o := by
+  cases o <;> rfl
+
+theorem optMap_comp {α β γ : Type} (f : β → γ)
+    (g : α → β) (o : Option α) :
+    optMap (f ∘ g) o = optMap f (optMap g o) := by
+  cases o <;> rfl
+
+/-- Monad laws for `Option`: left identity, right
+    identity, associativity.  Chaining never invents
+    a value from `None`. -/
+theorem optAndThen_some {α β : Type} (x : α)
+    (f : α → Option β) :
+    optAndThen (some x) f = f x := rfl
+
+theorem optAndThen_none {α β : Type}
+    (f : α → Option β) :
+    optAndThen (none : Option α) f = none := rfl
+
+theorem optAndThen_id {α : Type} (o : Option α) :
+    optAndThen o some = o := by
+  cases o <;> rfl
+
+theorem optAndThen_assoc {α β γ : Type}
+    (o : Option α) (f : α → Option β)
+    (g : β → Option γ) :
+    optAndThen (optAndThen o f) g =
+    optAndThen o (fun x => optAndThen (f x) g) := by
+  cases o <;> rfl
+
+theorem optFilter_some_iff {α : Type}
+    {keep : α → Bool} {x y : α} :
+    optFilter keep (some x) = some y ↔
+    x = y ∧ keep x = true := by
+  unfold optFilter
+  by_cases h : keep x = true
+  · simp [h]
+  · simp [h]
+
+theorem optOrElse_some {α : Type} (x : α)
+    (fallback : Unit → Option α) :
+    optOrElse (some x) fallback = some x := rfl
+
+theorem optFlatten_andThen {α : Type}
+    (o : Option (Option α)) :
+    optFlatten o = optAndThen o id := by
+  cases o with
+  | none => rfl
+  | some o => cases o <;> rfl
+
+theorem optUnwrapOr_some {α : Type} (x fallback : α) :
+    optUnwrapOr (some x) fallback = x := rfl
+
+theorem optUnwrapOr_none {α : Type} (fallback : α) :
+    optUnwrapOr (none : Option α) fallback =
+    fallback := rfl
+
+/-- `Result` in core form: `ok` carries the value,
+    `err` the error; combinators touch only their
+    own side. -/
+inductive XResult (α ε : Type) where
+  | ok (x : α)
+  | err (e : ε)
+  deriving DecidableEq, Repr
+
+def resMap {α β ε : Type} (f : α → β) :
+    XResult α ε → XResult β ε
+  | .ok x => .ok (f x)
+  | .err e => .err e
+
+def resMapErr {α ε φ : Type} (f : ε → φ) :
+    XResult α ε → XResult α φ
+  | .ok x => .ok x
+  | .err e => .err (f e)
+
+def resAndThen {α β ε : Type} (r : XResult α ε)
+    (f : α → XResult β ε) : XResult β ε :=
+  match r with
+  | .ok x => f x
+  | .err e => .err e
+
+def resOrElse {α ε φ : Type} (r : XResult α ε)
+    (fallback : ε → XResult α φ) : XResult α φ :=
+  match r with
+  | .ok x => .ok x
+  | .err e => fallback e
+
+def resToOption {α ε : Type} :
+    XResult α ε → Option α
+  | .ok x => some x
+  | .err _ => none
+
+def optOkOr {α ε : Type} (o : Option α) (e : ε) :
+    XResult α ε :=
+  match o with
+  | some x => .ok x
+  | none => .err e
+
+theorem resMap_err {α β ε : Type} (f : α → β)
+    (e : ε) :
+    resMap f (XResult.err e : XResult α ε) =
+    .err e := rfl
+
+theorem resMap_id {α ε : Type} (r : XResult α ε) :
+    resMap id r = r := by
+  cases r <;> rfl
+
+theorem resMap_comp {α β γ ε : Type} (f : β → γ)
+    (g : α → β) (r : XResult α ε) :
+    resMap (f ∘ g) r = resMap f (resMap g r) := by
+  cases r <;> rfl
+
+theorem resMapErr_ok {α ε φ : Type} (f : ε → φ)
+    (x : α) :
+    resMapErr f (XResult.ok x : XResult α ε) =
+    .ok x := rfl
+
+/-- Monad laws for `Result`, and error propagation:
+    chaining from `Err` is that `Err`, untouched. -/
+theorem resAndThen_ok {α β ε : Type} (x : α)
+    (f : α → XResult β ε) :
+    resAndThen (.ok x) f = f x := rfl
+
+theorem resAndThen_err {α β ε : Type} (e : ε)
+    (f : α → XResult β ε) :
+    resAndThen (.err e) f = .err e := rfl
+
+theorem resAndThen_id {α ε : Type}
+    (r : XResult α ε) :
+    resAndThen r XResult.ok = r := by
+  cases r <;> rfl
+
+theorem resAndThen_assoc {α β γ ε : Type}
+    (r : XResult α ε) (f : α → XResult β ε)
+    (g : β → XResult γ ε) :
+    resAndThen (resAndThen r f) g =
+    resAndThen r (fun x => resAndThen (f x) g) := by
+  cases r <;> rfl
+
+theorem resOrElse_ok {α ε φ : Type} (x : α)
+    (fallback : ε → XResult α φ) :
+    resOrElse (.ok x) fallback = .ok x := rfl
+
+/-- `option_ok_or` then `result_to_option` round-trips
+    the Option: absence becomes error becomes absence,
+    a value survives both ways. -/
+theorem optOkOr_toOption {α ε : Type}
+    (o : Option α) (e : ε) :
+    resToOption (optOkOr o e) = o := by
+  cases o <;> rfl
+
+theorem resToOption_map {α β ε : Type} (f : α → β)
+    (r : XResult α ε) :
+    resToOption (resMap f r) =
+    optMap f (resToOption r) := by
+  cases r <;> rfl
+
+/-- The Option/Result example. -/
+theorem option_result_example :
+    optMap (· + 1) (some 1) = some 2 ∧
+    optAndThen (none : Option Int)
+        (fun x => some (x + 1)) = none ∧
+    resAndThen (XResult.err "bad" :
+        XResult Int String)
+        (fun x => XResult.ok (x + 1)) =
+      XResult.err "bad" ∧
+    resToOption (optOkOr (none : Option Int) "bad") =
+      none :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
 end XPhageCore

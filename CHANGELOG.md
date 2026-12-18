@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the Option/Result stdlib combinators
+  are mechanized — map/and-then/filter/or-else/
+  flatten/unwrap-or for `Option`, map/map-err/
+  and-then/or-else/to-option for `Result`, with the
+  functor and monad laws, absence/error propagation
+  (`None`/`Err` never invent a value) and the
+  `option_ok_or`/`result_to_option` round-trip —
+  with no `sorry`. Still a fragment: the panicking
+  unwraps are the defined-panic surface, not total
+  functions in the model.
+
 - Formal core: the remaining collections/stdlib
   surface is mechanized — set union/intersect/diff
   membership laws (disjunction/conjunction/negation,

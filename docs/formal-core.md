@@ -380,7 +380,7 @@ What this is not:
   (λRust) in Coq/Iris; we have not done that, and this
   document must not be read as claiming Rust-level proven
   safety for XPhage.
-- **Not the whole language.** Floats, enums, traits,
+- **Not the whole language.** Floats, traits,
   generics beyond the
   substitution-lemma core above, Echo beyond the two-child nursery core above
   (typed `EchoAgg` results; cancellation only as the
