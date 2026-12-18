@@ -478,9 +478,17 @@ What this is:
   "Oxide: The Essence of Rust", arXiv:1903.00982, is
   the source-level borrow-checker formalization this
   checker-core style follows), in this fragment's
-  own form. Runtime-index places, cleanup order and
-  XP3008 borrow invalidation are not modelled, and
-  per-point loan liveness is the loan core's. A flux cell is a
+  own form. The invalidation core mechanizes XP3008
+  beside it: a borrow remembers its origin place,
+  moving an aliasing place invalidates it and using
+  it after is rejected, mutating/moving a place
+  aliasing an iterated container inside the loop is
+  rejected (nested frames included), sibling fields
+  stay usable in both disciplines, invalidation is
+  monotone and joins by union. Runtime-index places,
+  cleanup order, provenance through calls and
+  reborrow chains are not modelled, and per-point
+  loan liveness is the loan core's. A flux cell is a
   behaviour sampled at
   assignment points (Elliott & Hudak, ICFP 1997) and the
   observer is the one-step demanded-dependency walk

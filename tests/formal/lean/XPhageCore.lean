@@ -7993,6 +7993,158 @@ theorem partial_move_example :
 
 
 
+/- ── Borrow/iteration invalidation core (XP3008) ──
+   The partial-move core above models moved places;
+   XP3008 is the invalidation discipline beside it.
+   A borrow remembers its origin place; moving a
+   place that aliases the origin (the place itself,
+   a sub-place, or an ancestor containing it —
+   `lys_paths_alias`) invalidates the borrow, and
+   using an invalidated borrow is XP3008.  Iterating
+   a container pushes its place on a frame stack;
+   mutating, moving or assigning a place aliasing
+   any iterated place inside the loop is XP3008,
+   because changing a container during iteration
+   invalidates the iteration.  Sibling fields alias
+   neither, so they stay usable in both disciplines.
+   Invalidation is monotone and joins by union at a
+   branch merge: invalidated on either arm is
+   invalidated after.  Modelled over one root's
+   places; runtime-index places, provenance through
+   calls and reborrow chains are not modelled. -/
+
+/-- Checker state for invalidation: live borrows
+    with their origin place and invalidated flag,
+    and the stack of iterated places, innermost
+    last in the compiler, head here. -/
+structure InvState where
+  borrows : List (Place × Bool)
+  iters : List Place
+  deriving DecidableEq, Repr
+
+inductive InvOp where
+  | borrow (origin : Place)
+  | useBorrow (i : Nat)
+  | movePlace (p : Place)
+  | mutatePlace (p : Place)
+  | iterBegin (p : Place)
+  | iterEnd
+  deriving DecidableEq, Repr
+
+/-- Does `p` alias any iterated place? -/
+def iterConflict (iters : List Place) (p : Place) :
+    Bool :=
+  iters.any (fun q => placeAlias q p)
+
+/-- One checker step; `none` is the XP3008
+    diagnostic.  Moving a place invalidates every
+    borrow whose origin aliases it; mutating or
+    moving a place aliasing an iterated place is
+    rejected outright. -/
+def invStep (st : InvState) : InvOp → Option InvState
+  | .borrow origin =>
+      some ⟨(origin, false) :: st.borrows, st.iters⟩
+  | .useBorrow i =>
+      match st.borrows[i]? with
+      | some (_, false) => some st
+      | _ => none
+  | .movePlace p =>
+      if iterConflict st.iters p then none
+      else some ⟨st.borrows.map (fun b =>
+        if placeAlias b.1 p then (b.1, true) else b),
+        st.iters⟩
+  | .mutatePlace p =>
+      if iterConflict st.iters p then none
+      else some st
+  | .iterBegin p => some ⟨st.borrows, p :: st.iters⟩
+  | .iterEnd =>
+      match st.iters with
+      | _ :: rest => some ⟨st.borrows, rest⟩
+      | [] => none
+
+def invRun (st : InvState) :
+    List InvOp → Option InvState
+  | [] => some st
+  | op :: ops =>
+      match invStep st op with
+      | some st' => invRun st' ops
+      | none => none
+
+/-- Moving a borrow's origin, then using the borrow,
+    is XP3008. -/
+theorem move_origin_invalidates (origin : Place)
+    (ops : List InvOp) :
+    invRun ⟨[], []⟩
+      (.borrow origin :: .movePlace origin ::
+        .useBorrow 0 :: ops) = none := by
+  simp [invRun, invStep, iterConflict,
+    placeAlias_refl]
+
+/-- Moving a sibling field leaves the borrow usable:
+    siblings do not alias. -/
+theorem move_sibling_keeps_borrow {a b : Nat}
+    (h : a ≠ b) (as bs : Place) :
+    invRun ⟨[], []⟩
+      [.borrow (a :: as), .movePlace (b :: bs),
+        .useBorrow 0] =
+      some ⟨[(a :: as, false)], []⟩ := by
+  simp [invRun, invStep, iterConflict,
+    sibling_fields_not_alias h]
+
+/-- Mutating the iterated container inside the loop
+    is XP3008; mutating a sibling field is fine, and
+    after the loop the container may change again. -/
+theorem mutate_iterated_rejected (p : Place)
+    (ops : List InvOp) :
+    invRun ⟨[], []⟩
+      (.iterBegin p :: .mutatePlace p :: ops) =
+        none := by
+  simp [invRun, invStep, iterConflict,
+    placeAlias_refl]
+
+theorem mutate_sibling_during_iter_ok {a b : Nat}
+    (h : a ≠ b) (as bs : Place) :
+    invRun ⟨[], []⟩
+      [.iterBegin (a :: as), .mutatePlace (b :: bs),
+        .iterEnd, .mutatePlace (a :: as)] =
+      some ⟨[], []⟩ := by
+  simp [invRun, invStep, iterConflict,
+    sibling_fields_not_alias h]
+
+/-- Nested iteration: a place aliasing the outer
+    frame is rejected even inside the inner loop. -/
+theorem mutate_outer_iter_rejected (p q : Place)
+    (ops : List InvOp) :
+    invRun ⟨[], []⟩
+      (.iterBegin p :: .iterBegin q ::
+        .mutatePlace p :: ops) = none := by
+  simp [invRun, invStep, iterConflict,
+    placeAlias_refl]
+
+/-- Invalidation is monotone: once invalidated, a
+    borrow stays invalidated through any further
+    moves — there is no resurrection short of a new
+    borrow. -/
+theorem invalidated_stays (origin p : Place)
+    (borrows : List (Place × Bool))
+    (iters : List Place)
+    (h : iterConflict iters p = false) :
+    (match invStep ⟨(origin, true) :: borrows, iters⟩
+        (.movePlace p) with
+     | some st' => st'.borrows[0]? = some (origin, true)
+     | none => True) := by
+  simp [invStep, h]
+
+/-- Branch join is union: a borrow invalidated on
+    either arm is invalidated after the join — the
+    compiler's merge of `borrow_invalidated`. -/
+def joinInvalidated (a b : Bool) : Bool := a || b
+
+theorem join_invalidated_iff {a b : Bool} :
+    joinInvalidated a b = true ↔
+    a = true ∨ b = true := by
+  cases a <;> cases b <;> simp [joinInvalidated]
+
 /- ── Nested-pattern usefulness core ──
    The flat exhaustiveness core above answers
    Maranget's usefulness question for variant tags.

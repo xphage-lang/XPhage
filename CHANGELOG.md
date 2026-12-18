@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: XP3008 borrow/iteration invalidation
+  is mechanized — a borrow remembers its origin
+  place, moving an aliasing place invalidates it and
+  using it after is rejected, mutating or moving a
+  place aliasing an iterated container inside the
+  loop is rejected (nested iteration frames
+  included), sibling fields stay usable, and
+  invalidation is monotone and joins by union at a
+  branch merge — with no `sorry`. Runtime-index
+  places, provenance through calls and reborrow
+  chains are not modelled.
+
 - Formal core: the Lysogen emitter subset now
   includes signed integer compare selection
   (`emit_compare`'s staging path plus
