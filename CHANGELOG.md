@@ -25,6 +25,20 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the Lean fragment now mechanizes the
+  Send/Sync structural summary behind XP3016/XP3019 —
+  the two-bit summary recurses over fields, collection
+  elements and generic arguments by conjunction, a raw
+  pointer or `flux` anywhere inside poisons both bits
+  (proved by induction), a closure type is Send but
+  never Sync, `ref T` is Send exactly when `T` is Sync,
+  `mut_ref T` never Sync, and an alias capture never
+  crosses into a child (the Rustonomicon auto-trait
+  derivation, in the fragment's own form) — with no
+  `sorry`. Still a fragment: recursive types, generic
+  parameters and thread semantics are not modelled,
+  and this is not a whole-language proof.
+
 - Formal core: the Lean fragment now mechanizes a
   two-arm enum probe (`enumProbe2`) with first-match
   semantics — arms are tried in order, a duplicated

@@ -142,7 +142,16 @@ panic case, and no transition resurrects a guard; the
 declared-specification boundary of VeriFFI, Korkut,
 Stark & Appel, POPL 2025, with only the XPhage side
 mechanized — foreign code and a lying contract remain
-trusted).
+trusted), and the Send/Sync structural summary core
+(XP3016/XP3019 — the two-bit summary recurses over
+fields/elements by conjunction, a raw pointer or
+`flux` anywhere inside poisons both bits, a closure
+is Send but never Sync, `ref T` is Send exactly when
+`T` is Sync and `mut_ref T` never Sync; the auto-trait
+derivation of the Rustonomicon, in this fragment's
+own form, with recursive types and generic parameters
+the compiler's coinductive/trusted-leaf cases, not
+modelled).
 
 Scope, honestly: this is a mechanized proof for this
 fragment only.  It is not a proof of the whole language, of
@@ -7103,6 +7112,233 @@ theorem flux_observer_example :
     label.render (fluxSet [0, 10] 0 1) = 10 :=
   ⟨by simp [observerRerender], by simp [observerRerender],
     rfl, rfl⟩
+
+
+
+/- ── Send/Sync structural summary core (XP3016/XP3019) ──
+   The compiler derives a two-bit summary for every type
+   with no annotation written: fields, collection
+   elements and generic arguments recurse and combine by
+   conjunction, a raw pointer or `flux` anywhere inside
+   poisons both bits, a closure type is Send but never
+   Sync (its snapshot environment may mutate captures),
+   `ref T` is Send exactly when `T` is Sync, `mut_ref T`
+   is Send exactly when `T` is Send and never Sync, and
+   `own T` is `T`'s summary — the auto-trait derivation
+   of the Rust Reference / Rustonomicon ("Send and
+   Sync": a type composed entirely of Send/Sync types
+   is Send/Sync; raw pointers are neither), in this
+   fragment's own form.  Recursive types are the
+   compiler's coinductive visiting-set case and generic
+   parameters its trusted leaves; neither is modelled
+   here, and no thread semantics is claimed — this is
+   the summary algebra the XP3016/XP3019 judgement
+   reads. -/
+
+/-- The type shapes the summary recurses over.  `pair`
+    is the two-field aggregate / tuple core; wider
+    aggregates are nested pairs, and `generic` is a
+    one-argument container (`Vec<T>`, `Set<T>`,
+    `Option<T>`) whose summary is its element's. -/
+inductive SType where
+  | scalar
+  | rawPtr
+  | flux
+  | closure
+  /-- Channel, atomic, mutex, generational handle:
+      synchronized leaves that cross freely. -/
+  | syncLeaf
+  | ref (inner : SType)
+  | mutRef (inner : SType)
+  | own (inner : SType)
+  | generic (inner : SType)
+  | pair (a b : SType)
+  deriving DecidableEq, Repr
+
+/-- The two-bit summary: `(send, sync)`. -/
+def sendSync : SType → Bool × Bool
+  | .scalar => (true, true)
+  | .rawPtr => (false, false)
+  | .flux => (false, false)
+  | .closure => (true, false)
+  | .syncLeaf => (true, true)
+  | .ref inner => ((sendSync inner).2, (sendSync inner).2)
+  | .mutRef inner => ((sendSync inner).1, false)
+  | .own inner => sendSync inner
+  | .generic inner => sendSync inner
+  | .pair a b =>
+      ((sendSync a).1 && (sendSync b).1,
+       (sendSync a).2 && (sendSync b).2)
+
+def isSend (t : SType) : Bool := (sendSync t).1
+def isSync (t : SType) : Bool := (sendSync t).2
+
+/-- Aggregate Send is exactly both parts Send: the
+    conjunction the field/element recursion computes. -/
+theorem pair_send_iff {a b : SType} :
+    isSend (.pair a b) = true ↔
+    isSend a = true ∧ isSend b = true := by
+  simp [isSend, sendSync]
+
+theorem pair_sync_iff {a b : SType} :
+    isSync (.pair a b) = true ↔
+    isSync a = true ∧ isSync b = true := by
+  simp [isSync, sendSync]
+
+/-- `ref T` crosses exactly when `T` may be shared:
+    Send of a borrow is Sync of the referent. -/
+theorem ref_send_iff_sync {t : SType} :
+    isSend (.ref t) = isSync t := rfl
+
+theorem ref_sync_iff_sync {t : SType} :
+    isSync (.ref t) = isSync t := rfl
+
+/-- Exclusive access is never Sync, whatever it
+    borrows; its Send bit is the referent's. -/
+theorem mutRef_never_sync (t : SType) :
+    isSync (.mutRef t) = false := rfl
+
+theorem mutRef_send {t : SType} :
+    isSend (.mutRef t) = isSend t := rfl
+
+/-- A closure value may move to one child (Send) but
+    may not be shared between tasks (not Sync): the
+    XP3019 closure-field case. -/
+theorem closure_send_not_sync :
+    isSend .closure = true ∧ isSync .closure = false :=
+  ⟨rfl, rfl⟩
+
+/-- Does a raw pointer occur anywhere inside? -/
+def containsRaw : SType → Bool
+  | .rawPtr => true
+  | .ref inner => containsRaw inner
+  | .mutRef inner => containsRaw inner
+  | .own inner => containsRaw inner
+  | .generic inner => containsRaw inner
+  | .pair a b => containsRaw a || containsRaw b
+  | _ => false
+
+/-- A raw pointer anywhere inside poisons both bits:
+    the XP3016 judgement never has to look past the
+    summary to find it. -/
+theorem containsRaw_poisons {t : SType}
+    (h : containsRaw t = true) :
+    isSend t = false ∧ isSync t = false := by
+  induction t with
+  | scalar => simp [containsRaw] at h
+  | rawPtr => exact ⟨rfl, rfl⟩
+  | flux => simp [containsRaw] at h
+  | closure => simp [containsRaw] at h
+  | syncLeaf => simp [containsRaw] at h
+  | ref inner ih =>
+      have := ih h
+      have h2 : (sendSync inner).2 = false := this.2
+      exact ⟨by simp [isSend, sendSync, h2],
+             by simp [isSync, sendSync, h2]⟩
+  | mutRef inner ih =>
+      have := ih h
+      have h1 : (sendSync inner).1 = false := this.1
+      exact ⟨by simp [isSend, sendSync, h1], rfl⟩
+  | own inner ih => exact ih h
+  | generic inner ih => exact ih h
+  | pair a b iha ihb =>
+      simp only [containsRaw, Bool.or_eq_true] at h
+      rcases h with h | h
+      · have := iha h
+        have h1 : (sendSync a).1 = false := this.1
+        have h2 : (sendSync a).2 = false := this.2
+        exact ⟨by simp [isSend, sendSync, h1],
+               by simp [isSync, sendSync, h2]⟩
+      · have := ihb h
+        have h1 : (sendSync b).1 = false := this.1
+        have h2 : (sendSync b).2 = false := this.2
+        exact ⟨by simp [isSend, sendSync, h1],
+               by simp [isSync, sendSync, h2]⟩
+
+/-- Does unsynchronized shared mutable state (`flux`)
+    occur anywhere inside? -/
+def containsFlux : SType → Bool
+  | .flux => true
+  | .ref inner => containsFlux inner
+  | .mutRef inner => containsFlux inner
+  | .own inner => containsFlux inner
+  | .generic inner => containsFlux inner
+  | .pair a b => containsFlux a || containsFlux b
+  | _ => false
+
+theorem containsFlux_poisons {t : SType}
+    (h : containsFlux t = true) :
+    isSend t = false ∧ isSync t = false := by
+  induction t with
+  | scalar => simp [containsFlux] at h
+  | rawPtr => simp [containsFlux] at h
+  | flux => exact ⟨rfl, rfl⟩
+  | closure => simp [containsFlux] at h
+  | syncLeaf => simp [containsFlux] at h
+  | ref inner ih =>
+      have := ih h
+      have h2 : (sendSync inner).2 = false := this.2
+      exact ⟨by simp [isSend, sendSync, h2],
+             by simp [isSync, sendSync, h2]⟩
+  | mutRef inner ih =>
+      have := ih h
+      have h1 : (sendSync inner).1 = false := this.1
+      exact ⟨by simp [isSend, sendSync, h1], rfl⟩
+  | own inner ih => exact ih h
+  | generic inner ih => exact ih h
+  | pair a b iha ihb =>
+      simp only [containsFlux, Bool.or_eq_true] at h
+      rcases h with h | h
+      · have := iha h
+        have h1 : (sendSync a).1 = false := this.1
+        have h2 : (sendSync a).2 = false := this.2
+        exact ⟨by simp [isSend, sendSync, h1],
+               by simp [isSync, sendSync, h2]⟩
+      · have := ihb h
+        have h1 : (sendSync b).1 = false := this.1
+        have h2 : (sendSync b).2 = false := this.2
+        exact ⟨by simp [isSend, sendSync, h1],
+               by simp [isSync, sendSync, h2]⟩
+
+/-- The capture judgement in core form: a value
+    capture crosses into a child exactly when it is
+    both Send (XP3016) and Sync (XP3019); a `ref` /
+    `mut_ref` alias capture is rejected outright,
+    whatever its summary, because the child may
+    outlive the borrowed frame. -/
+inductive Capture where
+  | value (t : SType)
+  | aliasRef (t : SType)
+  | aliasMutRef (t : SType)
+  deriving DecidableEq, Repr
+
+def captureOk : Capture → Bool
+  | .value t => isSend t && isSync t
+  | .aliasRef _ => false
+  | .aliasMutRef _ => false
+
+theorem captureOk_value_iff {t : SType} :
+    captureOk (.value t) = true ↔
+    isSend t = true ∧ isSync t = true := by
+  simp [captureOk]
+
+theorem alias_capture_never_ok (t : SType) :
+    captureOk (.aliasRef t) = false ∧
+    captureOk (.aliasMutRef t) = false :=
+  ⟨rfl, rfl⟩
+
+/-- The summary example: a forge holding a channel
+    and a `Vec<int>` crosses freely; the same forge
+    with a raw-pointer field, or a closure field
+    shared between tasks, does not. -/
+theorem send_sync_example :
+    captureOk (.value (.pair .syncLeaf
+      (.generic .scalar))) = true ∧
+    captureOk (.value (.pair .syncLeaf
+      .rawPtr)) = false ∧
+    isSend (.pair .scalar .closure) = true ∧
+    isSync (.pair .scalar .closure) = false :=
+  ⟨rfl, rfl, rfl, rfl⟩
 
 
 end XPhageCore

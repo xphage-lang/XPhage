@@ -220,7 +220,23 @@ What this is:
   cells untouched and disjoint batches commuting proved;
   and an Echo/task child touching flux is the XP3015 checker
   core (snapshot/channel/atomic touches cross, flux
-  never). A flux cell is a behaviour sampled at
+  never). The Send/Sync summary core mechanizes the
+  two-bit structural summary behind XP3016/XP3019:
+  fields, collection elements and generic arguments
+  combine by conjunction, a raw pointer or `flux`
+  anywhere inside poisons both bits (proved by
+  induction over the type shape), a closure type is
+  Send but never Sync, `ref T` is Send exactly when
+  `T` is Sync, `mut_ref T` is Send exactly when `T`
+  is and never Sync, and a value capture crosses into
+  a child exactly when both bits hold while a
+  `ref`/`mut_ref` alias capture never crosses — the
+  auto-trait derivation of the Rustonomicon ("Send
+  and Sync") in this fragment's own form. Recursive
+  types (the compiler's coinductive visiting-set
+  case), generic parameters (trusted leaves, judged
+  at instantiation) and thread semantics are not
+  modelled. A flux cell is a behaviour sampled at
   assignment points (Elliott & Hudak, ICFP 1997) and the
   observer is the one-step demanded-dependency walk
   (Hammer et al., Adapton, PLDI 2014). Real rendering,
@@ -249,7 +265,8 @@ What this is not:
   trust zones beyond the capability-list checker core
   above, tri-modular assembly beyond the signature/merge
   checker core above, flux beyond the cell/observer/batch/
-  XP3015 checker core above, and the rest of
+  XP3015 checker core above, Send/Sync beyond the
+  summary-algebra core above, and the rest of
   XPhage are outside the core. Their safety rests on the
   compiler's checks and the golden/native test suites, not on
   this document.
