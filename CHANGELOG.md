@@ -25,6 +25,15 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: a backend preservation subset is
+  mechanized — the XIL stack lowering over literals,
+  variables, arithmetic and `let` executes to exactly
+  the source value with the environment restored, for
+  every expression, environment and stack, so
+  compiled fragments compose — with no `sorry`.
+  Still a fragment: the full instruction set, control
+  flow, aggregates and the LLVM/Lysogen backends are
+  not modelled; this is not a verified compiler.
 - Formal core: thread happens-before is mechanized —
   program order, spawn, join and mutex
   release-to-acquire edges closed transitively,

@@ -10550,4 +10550,193 @@ theorem happens_before_example :
   · exact HB.join (by rfl) (by rfl) rfl rfl
       (by decide)
 
+
+
+/- ── Backend preservation subset core ──
+   Compiler correctness is semantic preservation: the
+   compiled program means what the source program
+   meant (CompCert's simulation discipline, Leroy,
+   CACM 2009).  This core mechanizes that for one
+   backend shape — the XIL register/stack lowering —
+   over a small subset: integer literals, variables,
+   addition, subtraction, multiplication, negation
+   and `let`.  Source expressions evaluate against an
+   environment; compilation emits stack instructions;
+   the preservation theorem says executing the
+   compiled code pushes exactly the source value and
+   leaves the rest of the stack untouched, for every
+   expression, environment and stack — so a compiled
+   fragment composes inside any larger compiled
+   program.  The full XIL instruction set, control
+   flow, aggregates, the LLVM and Lysogen backends
+   and the C++ emitter are not modelled; this is the
+   first preservation step, not a verified compiler. -/
+
+/-- Source subset: literals, de Bruijn variables,
+    arithmetic, `let`. -/
+inductive SExpr where
+  | lit (n : Int)
+  | var (i : Nat)
+  | add (a b : SExpr)
+  | sub (a b : SExpr)
+  | mul (a b : SExpr)
+  | neg (a : SExpr)
+  | letIn (a b : SExpr)
+  deriving DecidableEq, Repr
+
+/-- Source evaluation.  An unbound variable reads 0
+    in the core form; the surface rejects it in sema
+    long before lowering. -/
+def sEval (env : List Int) : SExpr → Int
+  | .lit n => n
+  | .var i => env.getD i 0
+  | .add a b => sEval env a + sEval env b
+  | .sub a b => sEval env a - sEval env b
+  | .mul a b => sEval env a * sEval env b
+  | .neg a => -sEval env a
+  | .letIn a b => sEval (sEval env a :: env) b
+
+/-- Stack instructions, the XIL subset shape:
+    push a literal, load a variable slot, binary and
+    unary arithmetic, and bind/unbind for `let`
+    (move the top of stack into the environment and
+    back out). -/
+inductive Instr where
+  | push (n : Int)
+  | load (i : Nat)
+  | add | sub | mul | neg
+  | bind | unbind
+  deriving DecidableEq, Repr
+
+/-- Machine state: environment slots and value
+    stack. -/
+structure MState where
+  env : List Int
+  stack : List Int
+  deriving DecidableEq, Repr
+
+def execInstr (st : MState) : Instr → MState
+  | .push n => ⟨st.env, n :: st.stack⟩
+  | .load i => ⟨st.env, st.env.getD i 0 :: st.stack⟩
+  | .add =>
+      match st.stack with
+      | b :: a :: rest => ⟨st.env, (a + b) :: rest⟩
+      | _ => st
+  | .sub =>
+      match st.stack with
+      | b :: a :: rest => ⟨st.env, (a - b) :: rest⟩
+      | _ => st
+  | .mul =>
+      match st.stack with
+      | b :: a :: rest => ⟨st.env, (a * b) :: rest⟩
+      | _ => st
+  | .neg =>
+      match st.stack with
+      | a :: rest => ⟨st.env, (-a) :: rest⟩
+      | _ => st
+  | .bind =>
+      match st.stack with
+      | v :: rest => ⟨v :: st.env, rest⟩
+      | _ => st
+  | .unbind =>
+      match st.env with
+      | _ :: env' => ⟨env', st.stack⟩
+      | _ => st
+
+def exec (st : MState) : List Instr → MState
+  | [] => st
+  | i :: rest => exec (execInstr st i) rest
+
+theorem exec_append (st : MState)
+    (xs ys : List Instr) :
+    exec st (xs ++ ys) = exec (exec st xs) ys := by
+  induction xs generalizing st with
+  | nil => rfl
+  | cons i rest ih => exact ih _
+
+/-- Compilation: each source form lowers to the
+    instruction sequence that computes it on the
+    stack, operands left-to-right like the XIL
+    lowering. -/
+def compile : SExpr → List Instr
+  | .lit n => [.push n]
+  | .var i => [.load i]
+  | .add a b => compile a ++ compile b ++ [.add]
+  | .sub a b => compile a ++ compile b ++ [.sub]
+  | .mul a b => compile a ++ compile b ++ [.mul]
+  | .neg a => compile a ++ [.neg]
+  | .letIn a b =>
+      compile a ++ [.bind] ++ compile b ++ [.unbind]
+
+/-- Preservation (simulation): executing the compiled
+    code for any expression, in any environment, on
+    any stack, pushes exactly the source value and
+    restores the environment — the compiled fragment
+    means what the source meant, in context. -/
+theorem compile_preserves (e : SExpr)
+    (env stack : List Int) :
+    exec ⟨env, stack⟩ (compile e) =
+    ⟨env, sEval env e :: stack⟩ := by
+  induction e generalizing env stack with
+  | lit n => rfl
+  | var i => rfl
+  | add a b iha ihb =>
+      simp only [compile, sEval]
+      rw [exec_append, exec_append, iha, ihb]
+      rfl
+  | sub a b iha ihb =>
+      simp only [compile, sEval]
+      rw [exec_append, exec_append, iha, ihb]
+      rfl
+  | mul a b iha ihb =>
+      simp only [compile, sEval]
+      rw [exec_append, exec_append, iha, ihb]
+      rfl
+  | neg a ih =>
+      simp only [compile, sEval]
+      rw [exec_append, ih]
+      rfl
+  | letIn a b iha ihb =>
+      simp only [compile, sEval]
+      rw [exec_append, exec_append, exec_append,
+        iha]
+      show exec (exec ⟨sEval env a :: env, stack⟩
+          (compile b)) [.unbind] = _
+      rw [ihb]
+      rfl
+
+/-- Whole-program preservation: a closed compiled
+    program leaves its source value as the only stack
+    entry — the backend subset computes the source
+    result, nothing else. -/
+theorem compile_program_preserves (e : SExpr)
+    (env : List Int) :
+    exec ⟨env, []⟩ (compile e) =
+    ⟨env, [sEval env e]⟩ :=
+  compile_preserves e env []
+
+/-- Compiled fragments compose: compiling a sum is
+    the compiled operands in order, so preservation
+    for the parts is preservation for the whole —
+    the simulation is compositional, as a backend
+    lowering must be. -/
+theorem compile_add_composes (a b : SExpr)
+    (env stack : List Int) :
+    exec ⟨env, stack⟩ (compile (.add a b)) =
+    ⟨env, (sEval env a + sEval env b) :: stack⟩ :=
+  compile_preserves _ env stack
+
+/-- The preservation example: `let x = 6 in x * 7 - 2`
+    compiles and executes to 40, the source value,
+    with the environment restored. -/
+theorem backend_preservation_example :
+    exec ⟨[], []⟩
+      (compile (.letIn (.lit 6)
+        (.sub (.mul (.var 0) (.lit 7)) (.lit 2)))) =
+      ⟨[], [40]⟩ ∧
+    sEval [] (.letIn (.lit 6)
+      (.sub (.mul (.var 0) (.lit 7)) (.lit 2))) =
+      40 :=
+  ⟨by decide, by decide⟩
+
 end XPhageCore

@@ -445,9 +445,16 @@ What this is not:
   compiler's checks and the golden/native test suites, not on
   this document.
 - **Not a verified compiler.** CompCert proves that compilation
-  preserves semantics; XPhage's backends are not verified.
-  Differential testing against the core machine is the substitute
-  we actually run.
+  preserves semantics; XPhage's backends are not verified. The
+  backend preservation subset core mechanizes that simulation
+  for one backend shape (the XIL stack lowering) over literals,
+  variables, arithmetic and `let`: executing the compiled code
+  pushes exactly the source value and restores the environment,
+  for every expression, environment and stack, so fragments
+  compose. The full instruction set, control flow, aggregates,
+  the LLVM/Lysogen backends and the C++ emitter are outside it.
+  Differential testing against the core machine remains the
+  substitute we actually run for the real backends.
 
 ## Syntax
 
