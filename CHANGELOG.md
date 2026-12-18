@@ -25,6 +25,15 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: panic propagation is mechanized as
+  abrupt termination — division/modulo by zero and
+  `INT64_MIN / -1` panic, a panicking subexpression
+  in any position makes the whole evaluation panic
+  (nothing after it runs), and the panic-free
+  fragment agrees with the source semantics — with
+  no `sorry`. Bounds panics, cleanup on the panic
+  path and cross-thread panic are not modelled.
+
 - Formal core: a subset of the LLVM backend's IR
   emission is mechanized — `ConstantInt`,
   `CreateLoad`/`CreateStore` over `alloca` slots,

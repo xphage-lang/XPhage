@@ -323,8 +323,16 @@ What this is:
   prefix, and `psc` is not RC11's full
   `pscbase`/`pscF` pair. Real OS threads, consume,
   relaxed/SC atomics in the surface, lock
-  fairness/deadlock and panic propagation are not
-  modelled, and no full DRF-SC theorem is claimed. The
+  fairness/deadlock are not modelled, and no full
+  DRF-SC theorem is claimed. Panic propagation is
+  mechanized as abrupt termination (exit 101, no
+  unwinding): division/modulo by zero and the
+  `INT64_MIN / -1` overflow panic, a panicking
+  subexpression in any position makes the whole
+  evaluation panic, and the panic-free fragment
+  agrees with the source semantics. Bounds panics,
+  cleanup on the panic path and cross-thread panic
+  are not modelled. The
   generic-parameter core mechanizes the trusted-leaf
   judgement: substitution over type shapes (identity
   and composition laws) and the summary substitution

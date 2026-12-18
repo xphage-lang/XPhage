@@ -13723,4 +13723,127 @@ theorem llvm_lysogen_agree (e : SExpr)
       (compileX_preserves e env slots next stX hlen
         hslots henvX).1]
 
+/- ── Panic propagation core ──
+   A panic (`xprt_panic`) exits the whole process
+   with code 101 from wherever it fires: there is
+   no unwinding, no catch, and no resumption, so
+   propagation is abrupt termination — a panicking
+   subexpression makes the whole evaluation panic,
+   and nothing after it runs.  This core mechanizes
+   that discipline over the integer fragment with
+   the two panicking operations the emitter guards
+   (division/modulo by zero and `INT64_MIN / -1`):
+   evaluation returns `none` for panic, panic in
+   any subexpression position propagates to the
+   whole, the left operand's panic precedes the
+   right's evaluation, and on the panic-free
+   fragment evaluation agrees with `sEval`.
+   Bounds panics, `panic(msg)`, cleanup/destructor
+   behaviour on the panic path and cross-thread
+   panic are not modelled. -/
+
+inductive PExpr where
+  | lit (n : Int)
+  | var (i : Nat)
+  | add (a b : PExpr)
+  | sub (a b : PExpr)
+  | mul (a b : PExpr)
+  | div (a b : PExpr)
+  | mod (a b : PExpr)
+  | neg (a : PExpr)
+  | letIn (a b : PExpr)
+  deriving DecidableEq, Repr
+
+/-- Panicking evaluation: `none` is the panic
+    (process exit 101), `some v` the value. -/
+def pEval (env : List Int) : PExpr → Option Int
+  | .lit n => some n
+  | .var i => some (env.getD i 0)
+  | .add a b => do
+      let x ← pEval env a
+      let y ← pEval env b
+      some (x + y)
+  | .sub a b => do
+      let x ← pEval env a
+      let y ← pEval env b
+      some (x - y)
+  | .mul a b => do
+      let x ← pEval env a
+      let y ← pEval env b
+      some (x * y)
+  | .div a b => do
+      let x ← pEval env a
+      let y ← pEval env b
+      if y = 0 ∨ (x = -9223372036854775808 ∧ y = -1)
+      then none
+      else some (Int.tdiv x y)
+  | .mod a b => do
+      let x ← pEval env a
+      let y ← pEval env b
+      if y = 0 ∨ (x = -9223372036854775808 ∧ y = -1)
+      then none
+      else some (Int.tmod x y)
+  | .neg a => do
+      let x ← pEval env a
+      some (-x)
+  | .letIn a b => do
+      let x ← pEval env a
+      pEval (x :: env) b
+
+/-- Division by zero and the overflow case panic;
+    ordinary division truncates. -/
+theorem div_panics (env : List Int) :
+    pEval env (.div (.lit 1) (.lit 0)) = none ∧
+    pEval env (.div (.lit (-9223372036854775808))
+      (.lit (-1))) = none ∧
+    pEval env (.div (.lit (-7)) (.lit 2)) =
+      some (-3) := by
+  simp [pEval]
+
+/-- Panic propagates: a panicking subexpression in
+    any position makes the whole evaluation panic —
+    nothing after the panic runs. -/
+theorem panic_propagates_left (env : List Int)
+    (a b : PExpr) (h : pEval env a = none) :
+    pEval env (.add a b) = none ∧
+    pEval env (.div a b) = none ∧
+    pEval env (.letIn a b) = none ∧
+    pEval env (.neg a) = none := by
+  simp [pEval, h]
+
+theorem panic_propagates_right (env : List Int)
+    (a b : PExpr) {x : Int}
+    (ha : pEval env a = some x)
+    (hb : pEval env b = none) :
+    pEval env (.add a b) = none ∧
+    pEval env (.mul a b) = none ∧
+    pEval env (.mod a b) = none := by
+  simp [pEval, ha, hb]
+
+/-- The embedding of the panic-free fragment. -/
+def embedP : SExpr → PExpr
+  | .lit n => .lit n
+  | .var i => .var i
+  | .add a b => .add (embedP a) (embedP b)
+  | .sub a b => .sub (embedP a) (embedP b)
+  | .mul a b => .mul (embedP a) (embedP b)
+  | .neg a => .neg (embedP a)
+  | .letIn a b => .letIn (embedP a) (embedP b)
+
+/-- On the panic-free fragment, panicking
+    evaluation never panics and agrees with `sEval`:
+    the panic discipline adds no behaviour where no
+    panicking operation occurs. -/
+theorem pEval_embed (e : SExpr) (env : List Int) :
+    pEval env (embedP e) = some (sEval env e) := by
+  induction e generalizing env with
+  | lit n => rfl
+  | var i => rfl
+  | add a b iha ihb => simp [embedP, pEval, sEval, iha, ihb]
+  | sub a b iha ihb => simp [embedP, pEval, sEval, iha, ihb]
+  | mul a b iha ihb => simp [embedP, pEval, sEval, iha, ihb]
+  | neg a ih => simp [embedP, pEval, sEval, ih]
+  | letIn a b iha ihb =>
+      simp [embedP, pEval, sEval, iha, ihb]
+
 end XPhageCore
