@@ -23,6 +23,8 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-18
+
 ### Added
 
 - Orphan identity is now the manifest triple,
