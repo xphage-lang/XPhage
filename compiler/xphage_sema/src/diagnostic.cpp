@@ -149,6 +149,11 @@ const Explanation kExplanations[] = {
     {"XP2019", "no such variant, method, or associated function",
      "The named enum variant, method, or associated function does\n"
      "not exist on that type. Check the spelling and the type."},
+    {"XP2022", "duplicate impl of a nexus for a type",
+     "Coherence: each (nexus, type) pair has exactly one impl, so\n"
+     "method resolution never has to choose. This type already\n"
+     "implements this nexus; merge the methods into the first\n"
+     "impl or delete one of the two."},
     {"XP2021", "signature does not match its definition",
      "A signature-only pulse (the .xh declaration) and the pulse\n"
      "with a body (the .xp0 definition) must agree on async-ness,\n"

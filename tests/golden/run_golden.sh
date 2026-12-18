@@ -561,6 +561,7 @@ check_eq "XP2012 a primitive without the impl does not satisfy the bound"  "$(er
 check_eq "XP2019 associated function does not exist on the type"  "$(err_code "$DIR/nexus/neg_assoc_unknown.xp")"   "XP2019"
 check_eq "XP2019 T::f() but no bound declares f"                  "$(err_code "$DIR/nexus/neg_assoc_unbounded.xp")" "XP2019"
 check_eq "XP2017 nexus says associated fn, impl wrote a method"   "$(err_code "$DIR/nexus/neg_assoc_vs_method.xp")" "XP2017"
+check_eq "XP2022 duplicate impl of a nexus for a type"             "$(err_code "$DIR/nexus/neg_duplicate_impl.xp")"         "XP2022"
 
 section "control flow and integer width (bugs found while writing the string module)"
 check_eq "if/elif/else chains pick the right branch (all backends)" "$(run "$DIR/control/elif_else_chains.xp")" "a=101112 b=101112 c=101112 d=10111213"

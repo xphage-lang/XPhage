@@ -608,6 +608,10 @@ private:
     // (or the built-in `Numeric`).
     void check_bound_names(const ASTNodePtr& type_param);
     std::unordered_map<std::string, const ASTNode*> nexus_nodes_; // nexus name -> its NexusDecl
+    // Coherence (XP2022): (nexus, receiver) pairs already seen, so a
+    // second `impl N for T` is rejected by the analyzer instead of
+    // leaking a backend redefinition error. Key is realm-qualified.
+    std::unordered_set<std::string> seen_nexus_impls_;
     std::vector<std::string> realm_stack_;                        // collect_impls: enclosing realms
     // ── associated (receiver-less) functions: `Type::f()`, `T::f()` ──
     std::unordered_map<std::string, std::unordered_set<std::string>> assoc_fns_; // bare receiver type -> fn names

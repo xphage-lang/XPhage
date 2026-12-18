@@ -323,9 +323,25 @@ What this is:
   Featherweight Generic Java typing-preservation
   shape — bound weakening is free, and
   monomorphizing over parameter-free arguments leaves
-  no parameter behind, per instantiation. Trait
-  method resolution, type-argument inference and
-  per-instantiation code generation are not modelled. The recursive-type core mechanizes
+  no parameter behind, per instantiation.
+  Type-argument inference and per-instantiation code
+  generation are not modelled. The nexus resolution
+  core mechanizes trait coherence and conformance:
+  under coherence (one impl per (nexus, type) pair)
+  resolution is unique and table-order independent,
+  adding a fresh pair keeps coherence while a second
+  impl for an existing pair breaks it, method lookup
+  prefers the impl's override and falls back to the
+  nexus default exactly in the gaps, conformance
+  fails exactly at a required method neither provided
+  nor defaulted (XP2015's condition), and the orphan
+  shape (nexus or type local, Rust RFC 1023 / Chalk)
+  is stated. The compiler now enforces the overlap
+  half as XP2022 — a duplicate `impl N for T` is
+  rejected by the analyzer instead of leaking a
+  backend redefinition error; orphan enforcement,
+  generic nexuses, associated types and
+  specialization are not modelled or claimed. The recursive-type core mechanizes
   the coinductive visiting-set case: `mu` binds a
   type variable, the summary unfolds it once with
   the bound variable at the optimistic hypothesis
@@ -440,7 +456,8 @@ What this is not:
   (λRust) in Coq/Iris; we have not done that, and this
   document must not be read as claiming Rust-level proven
   safety for XPhage.
-- **Not the whole language.** Floats, traits,
+- **Not the whole language.** Floats, traits beyond
+  the nexus coherence/conformance core above,
   generics beyond the
   substitution-lemma and bounds/monomorphization cores above, Echo beyond the two-child nursery core above
   (typed `EchoAgg` results; cancellation only as the

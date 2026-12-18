@@ -1,0 +1,15 @@
+nexus Drawable {
+    bounds() -> str
+}
+forge Circle { r: int }
+impl Drawable for Circle {
+    bounds() -> str { return "a" }
+}
+impl Drawable for Circle {
+    bounds() -> str { return "b" }
+}
+pulse main() -> int {
+    shadow c = spawn Circle { r: 1 }
+    beam c.bounds()
+    return 0
+}

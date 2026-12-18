@@ -11008,4 +11008,212 @@ theorem weak_memory_example :
     ⟨1, .read 0⟩ rfl rfl rfl rfl rfl rfl
     (by decide) (by decide) hsw
 
+/- ── Nexus resolution core: coherence and conformance ──
+   A nexus is XPhage's trait: a contract of methods,
+   some with default bodies, implemented per type by
+   `impl Nexus for Type`.  Resolution is deterministic
+   exactly when coherence holds — one impl per
+   (nexus, type) pair, so lookup never chooses (the
+   overlap half of trait coherence, Rust RFC 1023 and
+   the Chalk coherence notes; the orphan half, trait
+   or type local to the defining package, is stated
+   here but not yet enforced by the compiler).
+   Mechanized: under coherence any two impls for the
+   same pair in the table are the same impl, so
+   resolution is unique; method lookup prefers the
+   impl's own method and falls back to the nexus
+   default exactly when the impl does not override;
+   conformance (XP2015's shape) holds exactly when
+   every required method is provided by the impl or
+   covered by a default; and the orphan shape accepts
+   exactly the impls with a local nexus or a local
+   type.  The compiler side of coherence is XP2022:
+   a duplicate `impl N for T` is now rejected by the
+   analyzer instead of leaking a backend redefinition
+   error.  Fragment level: generic nexuses, associated
+   types, specialization and orphan enforcement are
+   not modelled or claimed. -/
+
+/-- One impl in the table: the nexus and type it
+    joins (as ids), and the methods it provides,
+    each with a body id so resolution results are
+    observable. -/
+structure ImplEntry where
+  nexus : Nat
+  ty : Nat
+  methods : List (Nat × Nat)
+  deriving DecidableEq, Repr
+
+/-- Coherence: no two distinct entries join the same
+    (nexus, type) pair. -/
+def Coherent (table : List ImplEntry) : Prop :=
+  ∀ a ∈ table, ∀ b ∈ table,
+    a.nexus = b.nexus → a.ty = b.ty → a = b
+
+/-- Resolution: the impl joining a pair, if present. -/
+def resolveImpl (table : List ImplEntry)
+    (nexus ty : Nat) : Option ImplEntry :=
+  table.find? (fun e => e.nexus == nexus && e.ty == ty)
+
+/-- Under coherence, resolution is unique: any entry
+    for the pair is the resolved one, so method
+    dispatch never depends on table order. -/
+theorem resolve_unique {table : List ImplEntry}
+    (hc : Coherent table) {e f : ImplEntry}
+    (he : e ∈ table) (hf : f ∈ table)
+    (hn : e.nexus = f.nexus) (ht : e.ty = f.ty) :
+    e = f :=
+  hc e he f hf hn ht
+
+/-- A resolved impl really joins the pair it was
+    resolved for. -/
+theorem resolveImpl_spec {table : List ImplEntry}
+    {nexus ty : Nat} {e : ImplEntry}
+    (h : resolveImpl table nexus ty = some e) :
+    e ∈ table ∧ e.nexus = nexus ∧ e.ty = ty := by
+  unfold resolveImpl at h
+  have hmem := List.mem_of_find?_eq_some h
+  have hcond := List.find?_some h
+  simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+  exact ⟨hmem, hcond.1, hcond.2⟩
+
+/-- Adding an impl for a fresh pair keeps coherence;
+    adding a second impl for an existing pair breaks
+    it — the XP2022 rejection, in table form. -/
+theorem coherent_cons_fresh {table : List ImplEntry}
+    {e : ImplEntry} (hc : Coherent table)
+    (hfresh : ∀ f ∈ table,
+      f.nexus = e.nexus → f.ty ≠ e.ty) :
+    Coherent (e :: table) := by
+  intro a ha b hb hn ht
+  simp only [List.mem_cons] at ha hb
+  rcases ha with rfl | ha <;> rcases hb with rfl | hb
+  · rfl
+  · exact absurd ht.symm (hfresh b hb hn.symm)
+  · exact absurd ht (hfresh a ha hn)
+  · exact hc a ha b hb hn ht
+
+theorem coherent_cons_dup {table : List ImplEntry}
+    {e f : ImplEntry} (hf : f ∈ table)
+    (hn : f.nexus = e.nexus) (ht : f.ty = e.ty)
+    (hne : f ≠ e) :
+    ¬ Coherent (e :: table) := by
+  intro hc
+  exact hne (hc f (List.mem_cons_of_mem e hf)
+    e List.mem_cons_self hn ht)
+
+/-- Method lookup inside one impl, then the nexus
+    defaults: the impl's own method wins, the default
+    fills exactly the gaps. -/
+def lookupMethod (implMethods defaults :
+    List (Nat × Nat)) (m : Nat) : Option Nat :=
+  match implMethods.find? (fun p => p.1 == m) with
+  | some p => some p.2
+  | none =>
+      (defaults.find? (fun p => p.1 == m)).map Prod.snd
+
+theorem lookup_override {implMethods defaults :
+    List (Nat × Nat)} {m body : Nat}
+    (h : implMethods.find? (fun p => p.1 == m) =
+      some (m, body)) :
+    lookupMethod implMethods defaults m = some body := by
+  unfold lookupMethod
+  rw [h]
+
+theorem lookup_default {implMethods defaults :
+    List (Nat × Nat)} {m body : Nat}
+    (himpl : implMethods.find? (fun p => p.1 == m) =
+      none)
+    (hdef : defaults.find? (fun p => p.1 == m) =
+      some (m, body)) :
+    lookupMethod implMethods defaults m = some body := by
+  unfold lookupMethod
+  rw [himpl, hdef]
+  rfl
+
+/-- No impl method and no default: lookup fails —
+    the missing-required-method case XP2015 rejects
+    before resolution is ever asked. -/
+theorem lookup_missing {implMethods defaults :
+    List (Nat × Nat)} {m : Nat}
+    (himpl : implMethods.find? (fun p => p.1 == m) =
+      none)
+    (hdef : defaults.find? (fun p => p.1 == m) =
+      none) :
+    lookupMethod implMethods defaults m = none := by
+  unfold lookupMethod
+  rw [himpl, hdef]
+  rfl
+
+/-- Conformance: every required method is provided
+    by the impl or covered by a default. -/
+def Conforms (required implMethods defaults :
+    List Nat) : Prop :=
+  ∀ m ∈ required, m ∈ implMethods ∨ m ∈ defaults
+
+/-- Conformance fails exactly at a required method
+    neither provided nor defaulted — XP2015's
+    rejection condition, neither weaker nor stronger. -/
+theorem not_conforms_iff {required implMethods
+    defaults : List Nat} :
+    ¬ Conforms required implMethods defaults ↔
+    ∃ m ∈ required, m ∉ implMethods ∧
+      m ∉ defaults := by
+  constructor
+  · intro h
+    apply Classical.byContradiction
+    intro hcon
+    apply h
+    intro m hm
+    by_cases hi : m ∈ implMethods
+    · exact Or.inl hi
+    · by_cases hd : m ∈ defaults
+      · exact Or.inr hd
+      · exact absurd ⟨m, hm, hi, hd⟩ hcon
+  · rintro ⟨m, hm, hi, hd⟩ hconf
+    rcases hconf m hm with h | h
+    · exact hi h
+    · exact hd h
+
+/-- The orphan shape: an impl is definable in a
+    package exactly when the nexus or the type is
+    local to it.  Stated, not yet enforced — the
+    compiler accepts foreign-foreign impls today,
+    which is safe only while one program is one
+    merged tree. -/
+def orphanOk (nexusLocal tyLocal : Bool) : Bool :=
+  nexusLocal || tyLocal
+
+theorem orphanOk_iff {nexusLocal tyLocal : Bool} :
+    orphanOk nexusLocal tyLocal = true ↔
+    nexusLocal = true ∨ tyLocal = true := by
+  unfold orphanOk
+  cases nexusLocal <;> cases tyLocal <;> simp
+
+theorem orphan_foreign_foreign :
+    orphanOk false false = false := rfl
+
+/-- The resolution example: one coherent table, the
+    impl's override wins, the default fills the gap,
+    and a duplicate entry would break coherence. -/
+theorem nexus_resolution_example :
+    let table : List ImplEntry :=
+      [⟨1, 7, [(10, 100)]⟩]
+    Coherent table ∧
+    lookupMethod [(10, 100)] [(10, 1), (11, 2)] 10 =
+      some 100 ∧
+    lookupMethod [(10, 100)] [(10, 1), (11, 2)] 11 =
+      some 2 ∧
+    ¬ Coherent (⟨1, 7, [(10, 200)]⟩ :: table) := by
+  intro table
+  refine ⟨?_, by decide, by decide, ?_⟩
+  · intro a ha b hb _ _
+    simp only [table, List.mem_cons, List.not_mem_nil,
+      or_false] at ha hb
+    rw [ha, hb]
+  · exact @coherent_cons_dup table ⟨1, 7, [(10, 200)]⟩
+      ⟨1, 7, [(10, 100)]⟩ (by decide) rfl rfl
+      (by decide)
+
+
 end XPhageCore

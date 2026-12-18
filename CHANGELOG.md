@@ -25,6 +25,19 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Nexus coherence is enforced: a duplicate
+  `impl Nexus for Type` is now rejected by the
+  analyzer as XP2022 with a merge-or-delete hint,
+  instead of leaking a raw backend redefinition
+  error. Same-named types in different realms stay
+  distinct. The formal core mechanizes the same
+  discipline — resolution uniqueness under coherence,
+  override-beats-default lookup, conformance failing
+  exactly at an uncovered required method, and the
+  orphan shape (stated, not yet enforced) — with no
+  `sorry`. Generic-impl overlap with a concrete impl
+  and orphan enforcement are not yet checked.
+
 - Formal core: the weak-memory ordering the surface
   actually has is mechanized — runtime atomic loads
   are acquire and add/swap/CAS/`task_atomic_set` are

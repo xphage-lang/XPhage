@@ -5118,6 +5118,34 @@ void SemanticAnalyzer::check_impl_conformance(const ASTNodePtr& impl) {
     const ASTNode* nx = nit->second;
     const std::string& recv = impl->extra;
 
+    // Coherence: exactly one impl per (nexus, type) pair, so
+    // resolution is deterministic (the overlap half of trait
+    // coherence; orphan rules are not enforced yet). The receiver
+    // is realm-qualified the same way check_program qualifies the
+    // self type, so same-named types in different realms stay
+    // distinct. A generic receiver (`Vec<T>`) keys on its written
+    // form: an identical second generic impl is caught, a generic
+    // impl overlapping a concrete one is not yet.
+    {
+        std::string qrecv = recv;
+        if (!realm_stack_.empty() &&
+            qrecv.find("::") == std::string::npos && !qrecv.empty()) {
+            std::string q;
+            for (auto& r : realm_stack_) q += r + "::";
+            qrecv = q + qrecv;
+        }
+        std::string key = impl->value + " for " + qrecv;
+        if (!seen_nexus_impls_.insert(key).second) {
+            error("XP2022", impl->span,
+                  "duplicate `impl " + impl->value + " for " + recv +
+                      "`: this type already implements this nexus",
+                  (uint32_t)impl->value.size(),
+                  "merge the methods into the first impl or delete one "
+                  "of the two; each (nexus, type) pair has exactly one impl");
+            return;
+        }
+    }
+
     auto is_method = [](const ASTNodePtr& m) {
         return m && (m->kind == NodeKind::MethodDecl || m->kind == NodeKind::PulseDecl) &&
                !m->value.empty();
