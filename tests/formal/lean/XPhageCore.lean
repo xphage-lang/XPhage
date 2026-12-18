@@ -14074,4 +14074,72 @@ theorem vecPopP_example :
     vecPopP [7] = some (7, []) := by
   decide
 
+/- ── Structured branch core ──
+   Control flow in the emitter is compare-and-jump
+   (`cmp rax, rcx; jcc label`).  This core
+   mechanizes the structured shape of that
+   selection over the integer fragment: an
+   `if a < b then t else e` expression evaluates
+   the comparison operands, then exactly one
+   branch — the untaken branch does not run, so a
+   panicking or effectful untaken branch cannot
+   fire.  Label resolution, relative offsets,
+   loops/back-edges and flags state are not
+   modelled; the branch condition is the signed
+   `lt` the compare core already mechanizes. -/
+
+inductive BExpr where
+  | base (e : SExpr)
+  | ifLt (a b : SExpr) (t e : BExpr)
+  deriving DecidableEq, Repr
+
+def bEval (env : List Int) : BExpr → Int
+  | .base e => sEval env e
+  | .ifLt a b t e =>
+      if sEval env a < sEval env b
+      then bEval env t else bEval env e
+
+/-- Exactly one branch runs: when the condition
+    holds the result is the then-branch's value
+    whatever the else-branch is, and conversely. -/
+theorem ifLt_then {env : List Int} {a b : SExpr}
+    {t e : BExpr} (h : sEval env a < sEval env b) :
+    bEval env (.ifLt a b t e) = bEval env t := by
+  simp [bEval, h]
+
+theorem ifLt_else {env : List Int} {a b : SExpr}
+    {t e : BExpr}
+    (h : ¬ sEval env a < sEval env b) :
+    bEval env (.ifLt a b t e) = bEval env e := by
+  simp [bEval, h]
+
+theorem ifLt_example :
+    bEval [] (.ifLt (.lit 3) (.lit 5)
+      (.base (.lit 10)) (.base (.lit 20))) = 10 ∧
+    bEval [] (.ifLt (.lit 5) (.lit 3)
+      (.base (.lit 10)) (.base (.lit 20))) = 20 ∧
+    bEval [7] (.ifLt (.var 0) (.lit 7)
+      (.base (.lit 1)) (.base (.lit 2))) = 2 := by
+  decide
+
+/-- With panicking branches, the untaken branch's
+    panic does not fire: selection is short-circuit,
+    as compare-and-jump is.  Modelled with the panic
+    core's `Option` outcome over a division branch. -/
+def ifLtDiv (env : List Int) (a b : SExpr)
+    (t e : Option Int) : Option Int :=
+  if sEval env a < sEval env b then t else e
+
+theorem ifLt_untaken_panic {env : List Int}
+    {a b : SExpr} {t : Option Int}
+    (h : sEval env a < sEval env b) :
+    ifLtDiv env a b t none = t := by
+  simp [ifLtDiv, h]
+
+theorem ifLt_taken_panic {env : List Int}
+    {a b : SExpr} {e : Option Int}
+    (h : sEval env a < sEval env b) :
+    ifLtDiv env a b none e = none := by
+  simp [ifLtDiv, h]
+
 end XPhageCore

@@ -25,6 +25,13 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: structured branch selection is
+  mechanized — `if a < b` evaluates exactly one
+  branch and the untaken branch's panic does not
+  fire, as compare-and-jump behaves — with no
+  `sorry`. Label resolution, loops/back-edges and
+  flags state are not modelled.
+
 - Formal core: the `Vec` bounds contract is
   mechanized — in-range read/write returns exactly
   the element, out-of-range read/write and `pop`

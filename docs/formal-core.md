@@ -336,6 +336,10 @@ What this is:
   out-of-range read/write and `pop` on empty are
   the panic, never a silent 0. Cleanup on the
   panic path and cross-thread panic are not
+  modelled. Structured branch selection is
+  mechanized: `if a < b` runs exactly one branch,
+  and the untaken branch's panic does not fire.
+  Label resolution, loops and flags state are not
   modelled. The
   generic-parameter core mechanizes the trusted-leaf
   judgement: substitution over type shapes (identity
