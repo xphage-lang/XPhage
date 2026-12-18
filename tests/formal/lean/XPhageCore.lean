@@ -16081,4 +16081,180 @@ theorem roundHalfEven_tie_even (n d : Int)
     omega
 
 
+
+/- ── Liveness and spill heuristic core ──
+   The regalloc core mechanized the write-through
+   invariant and interval-expiry reuse, and
+   stated liveness and the spill heuristic out.
+   This core brings both in, in the linear-scan
+   form the emitter uses (Poletto & Sarkar,
+   "Linear Scan Register Allocation", TOPLAS
+   1999): liveness is the backward equation
+   `liveBefore = uses ∪ (liveAfter \ defs)` over
+   the linearised instruction stream, and when
+   no register is free the allocator spills the
+   active interval that ends last, keeping the
+   ones that free their registers soonest.
+   Mechanized: a use is live before its
+   instruction, a definition kills liveness
+   unless the instruction also uses the value,
+   liveness flows backward across instructions
+   that do not define the variable, the spill
+   choice ends no earlier than every active
+   interval (so spilling it is never worse than
+   spilling another), a spilled value is read
+   from its slot with the same result as a
+   cached one (the write-through invariant), and
+   the greedy cache-admission check admits an
+   interval to a register only when no assigned
+   interval on that register overlaps it — the
+   step that maintains allocation soundness.
+   Not modelled: control-flow joins and loop
+   fixpoints in liveness, candidate exclusions
+   (field refs, captures, ref params), and the
+   emitter's exact interval construction. -/
+
+/-- Backward liveness for one instruction:
+    what it uses, plus what was live after and
+    it does not redefine. -/
+def liveBefore (defs uses liveAfter : List Nat) :
+    List Nat :=
+  uses ++ liveAfter.filter
+    (fun x => !(defs.contains x))
+
+/-- A use is live before its instruction. -/
+theorem liveBefore_of_use {defs uses liveAfter :
+    List Nat} {x : Nat} (h : x ∈ uses) :
+    x ∈ liveBefore defs uses liveAfter :=
+  List.mem_append_left _ h
+
+/-- Liveness flows backward across an instruction
+    that does not define the variable. -/
+theorem liveBefore_of_after {defs uses liveAfter :
+    List Nat} {x : Nat} (h : x ∈ liveAfter)
+    (hdef : x ∉ defs) :
+    x ∈ liveBefore defs uses liveAfter := by
+  apply List.mem_append_right
+  rw [List.mem_filter]
+  refine ⟨h, ?_⟩
+  simp [List.contains_eq_mem, hdef]
+
+/-- A definition kills liveness: a variable the
+    instruction defines and does not use is not
+    live before it, however live it was after.
+    This is what ends a live interval. -/
+theorem liveBefore_killed {defs uses liveAfter :
+    List Nat} {x : Nat} (hdef : x ∈ defs)
+    (huse : x ∉ uses) :
+    x ∉ liveBefore defs uses liveAfter := by
+  intro h
+  rw [liveBefore, List.mem_append] at h
+  rcases h with h | h
+  · exact huse h
+  · rw [List.mem_filter] at h
+    simp [List.contains_eq_mem, hdef] at h
+
+/-- The backward equation over a whole stream:
+    fold from the last instruction, starting
+    with nothing live at the end. -/
+def liveSets : List (List Nat × List Nat) →
+    List Nat
+  | [] => []
+  | (defs, uses) :: rest =>
+      liveBefore defs uses (liveSets rest)
+
+/-- A variable used in the first instruction is
+    live at program entry. -/
+theorem liveSets_head_use {defs uses : List Nat}
+    {rest : List (List Nat × List Nat)} {x : Nat}
+    (h : x ∈ uses) :
+    x ∈ liveSets ((defs, uses) :: rest) :=
+  liveBefore_of_use h
+
+/-- The spill choice: the active interval ending
+    last (the head when the list is empty is a
+    dummy the caller never spills). -/
+def spillChoice : List Interval → Interval
+  | [] => ⟨0, 0⟩
+  | [iv] => iv
+  | iv :: rest =>
+      let c := spillChoice rest
+      if iv.last ≤ c.last then c else iv
+
+/-- The spill choice ends no earlier than every
+    active interval: spilling it keeps every
+    interval that would free a register sooner,
+    which is the whole heuristic. -/
+theorem spillChoice_last_max :
+    ∀ (ivs : List Interval) (iv : Interval),
+      iv ∈ ivs → iv.last ≤ (spillChoice ivs).last := by
+  intro ivs
+  induction ivs with
+  | nil => intro iv h; cases h
+  | cons hd tl ih =>
+      intro iv h
+      cases tl with
+      | nil =>
+          simp only [List.mem_cons, List.not_mem_nil,
+            or_false] at h
+          subst h
+          exact Nat.le_refl _
+      | cons hd2 tl2 =>
+          have hchoice : spillChoice (hd :: hd2 :: tl2) =
+              if hd.last ≤
+                  (spillChoice (hd2 :: tl2)).last
+                then spillChoice (hd2 :: tl2)
+                else hd := rfl
+          rw [hchoice]
+          by_cases hle : hd.last ≤
+              (spillChoice (hd2 :: tl2)).last
+          · rw [if_pos hle]
+            rcases List.mem_cons.mp h with rfl | hmem
+            · exact hle
+            · exact ih iv hmem
+          · rw [if_neg hle]
+            rcases List.mem_cons.mp h with rfl | hmem
+            · exact Nat.le_refl _
+            · exact Nat.le_trans (ih iv hmem)
+                (Nat.le_of_not_le hle)
+
+/-- Spilling is unobservable: the spilled
+    (uncached) load returns the slot value,
+    exactly what the cached load returns.  The
+    heuristic chooses performance, never
+    semantics. -/
+theorem spill_unobservable {s : CacheState}
+    (h : CacheCoherent s) (i : Nat) (v : Int) :
+    cacheLoad (cacheStore s i v false) i =
+      cacheLoad (cacheStore s i v true) i := by
+  rw [cacheStore_load h, cacheStore_load h]
+
+/-- Greedy cache admission: an interval may take
+    register `r` only if no already-assigned
+    interval on `r` overlaps it. -/
+def canCache (assigned : List (Interval × Nat))
+    (iv : Interval) (r : Nat) : Bool :=
+  assigned.all (fun p =>
+    !(p.2 == r) ||
+    !(p.1.first ≤ iv.last && iv.first ≤ p.1.last))
+
+/-- Admission is sound: an admitted interval
+    overlaps no assigned interval on its
+    register, maintaining the allocation
+    invariant one greedy step at a time. -/
+theorem canCache_sound {assigned :
+    List (Interval × Nat)} {iv : Interval}
+    {r : Nat} (h : canCache assigned iv r = true)
+    {other : Interval}
+    (hmem : (other, r) ∈ assigned) :
+    ¬ other.overlaps iv := by
+  intro hov
+  unfold canCache at h
+  rw [List.all_eq_true] at h
+  have hall := h (other, r) hmem
+  simp only [beq_self_eq_true, Bool.not_true,
+    Bool.false_or] at hall
+  simp [Interval.overlaps, hov.1, hov.2] at hall
+
+
 end XPhageCore

@@ -25,6 +25,15 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: liveness and spill heuristic —
+  the backward liveness equation (uses live,
+  definitions kill, liveness flows backward),
+  the linear-scan spill choice ending no earlier
+  than every active interval, spilling proved
+  unobservable through the write-through cache,
+  and greedy cache admission proved to maintain
+  allocation soundness — with no `sorry`.
+
 - Formal core: IEEE 754 specials and rounding —
   NaN propagation, invalid operations producing
   NaN, signed-infinity division by zero, NaN

@@ -665,6 +665,14 @@ What this is not:
   scaled grid with the half-ulp error bound;
   exponent range, subnormals, overflow and
   signed zero are not modelled.
+  The liveness core mechanizes the backward
+  equation (uses live before, definitions kill,
+  flow across non-defining instructions), the
+  spill-the-latest-ending heuristic with its
+  maximality property, spill unobservability,
+  and greedy admission soundness; control-flow
+  joins, loop fixpoints and candidate
+  exclusions are not modelled.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 
