@@ -25,6 +25,19 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: a subset of the LLVM backend's IR
+  emission is mechanized — `ConstantInt`,
+  `CreateLoad`/`CreateStore` over `alloca` slots,
+  `CreateAdd`/`CreateSub`/`CreateMul`/`CreateNeg`
+  over SSA registers — with preservation (destination
+  register holds the source value, registers and
+  alloca slots below the watermarks untouched) and
+  proved agreement with the Lysogen emitter subset
+  on every program in the shared subset, with no
+  `sorry`. Control flow, calls, aggregates, floats,
+  GEP, poison/undef and the optimization pipeline
+  are not modelled.
+
 - Formal core: `psc` now carries RC11's reflexive
   `hb?; (fr ∪ mo); hb?` clause, and all-SC IRIW
   (independent reads of independent writes) is

@@ -13304,5 +13304,423 @@ theorem lysogen_agrees_register (e : SExpr)
     compileR_preserves e [] regs 0 1 (by decide)
   rw [hrax, hdst]
 
+/- ── LLVM IR emission subset core ──
+   The Lysogen core mechanizes the native emitter;
+   this core mechanizes the corresponding subset of
+   the LLVM backend's IR emission
+   (`compiler/xphage_codegen_llvm`, IRBuilder):
+   literals are `ConstantInt`, a variable read is
+   `CreateLoad` from its `alloca` slot, `let` is
+   `CreateAlloca` + `CreateStore`, arithmetic is
+   `CreateAdd`/`CreateSub`/`CreateMul` over SSA
+   registers, negation is `CreateNeg` (`sub 0, x`).
+   Compilation is destination-directed like the
+   Lysogen accumulator form so the two backends'
+   preservation statements line up; the right
+   operand of a binary op goes to a fresh SSA
+   register above the watermark.  Preservation:
+   the destination register holds the source value,
+   registers below the watermark (other than the
+   destination) and alloca slots below the slot
+   watermark are untouched.  Values are mathematical
+   integers (no i64 wrap, no poison/undef); control
+   flow, calls, aggregates, floats, GEP and the
+   mem2reg/optimization pipeline are not modelled —
+   this is the emission subset, not LLVM itself. -/
+
+inductive LInstr where
+  | const (dst : Nat) (n : Int)
+  | load (dst slot : Nat)
+  | store (slot src : Nat)
+  | add (dst a b : Nat)
+  | sub (dst a b : Nat)
+  | mul (dst a b : Nat)
+  | neg (dst a : Nat)
+  deriving DecidableEq, Repr
+
+structure LState where
+  regs : Nat → Int
+  mem : Nat → Int
+
+def lUpdate (f : Nat → Int) (i : Nat) (v : Int) :
+    Nat → Int :=
+  fun j => if j = i then v else f j
+
+def execLInstr (st : LState) : LInstr → LState
+  | .const dst n => ⟨lUpdate st.regs dst n, st.mem⟩
+  | .load dst slot =>
+      ⟨lUpdate st.regs dst (st.mem slot), st.mem⟩
+  | .store slot src =>
+      ⟨st.regs, lUpdate st.mem slot (st.regs src)⟩
+  | .add dst a b =>
+      ⟨lUpdate st.regs dst (st.regs a + st.regs b),
+        st.mem⟩
+  | .sub dst a b =>
+      ⟨lUpdate st.regs dst (st.regs a - st.regs b),
+        st.mem⟩
+  | .mul dst a b =>
+      ⟨lUpdate st.regs dst (st.regs a * st.regs b),
+        st.mem⟩
+  | .neg dst a =>
+      ⟨lUpdate st.regs dst (-st.regs a), st.mem⟩
+
+def execL (st : LState) : List LInstr → LState
+  | [] => st
+  | i :: is => execL (execLInstr st i) is
+
+theorem execL_append (st : LState)
+    (is js : List LInstr) :
+    execL st (is ++ js) = execL (execL st is) js := by
+  induction is generalizing st with
+  | nil => rfl
+  | cons i is ih => exact ih (st := execLInstr st i)
+
+/-- Destination-directed emission: result into
+    `dst`, temporaries at/above `nextReg`, `let`
+    allocas at/above `nextSlot`. -/
+def compileL : SExpr → List Nat → Nat → Nat → Nat →
+    List LInstr
+  | .lit n, _, dst, _, _ => [.const dst n]
+  | .var i, slots, dst, _, _ =>
+      if i < slots.length
+      then [.load dst (slots.getD i 0)]
+      else [.const dst 0]
+  | .add a b, slots, dst, nextReg, nextSlot =>
+      compileL a slots dst nextReg nextSlot ++
+      compileL b slots nextReg (nextReg + 1) nextSlot ++
+      [.add dst dst nextReg]
+  | .sub a b, slots, dst, nextReg, nextSlot =>
+      compileL a slots dst nextReg nextSlot ++
+      compileL b slots nextReg (nextReg + 1) nextSlot ++
+      [.sub dst dst nextReg]
+  | .mul a b, slots, dst, nextReg, nextSlot =>
+      compileL a slots dst nextReg nextSlot ++
+      compileL b slots nextReg (nextReg + 1) nextSlot ++
+      [.mul dst dst nextReg]
+  | .neg a, slots, dst, nextReg, nextSlot =>
+      compileL a slots dst nextReg nextSlot ++
+      [.neg dst dst]
+  | .letIn a b, slots, dst, nextReg, nextSlot =>
+      compileL a slots dst nextReg nextSlot ++
+      [.store nextSlot dst] ++
+      compileL b (nextSlot :: slots) dst nextReg
+        (nextSlot + 1)
+
+theorem compileL_preserves (e : SExpr)
+    (env : List Int) (slots : List Nat)
+    (dst nextReg nextSlot : Nat) (st : LState)
+    (hlen : slots.length = env.length)
+    (hslots : ∀ s ∈ slots, s < nextSlot)
+    (hdst : dst < nextReg)
+    (henv : ∀ i, i < env.length →
+      st.mem (slots.getD i 0) = env.getD i 0) :
+    let st' := execL st
+      (compileL e slots dst nextReg nextSlot)
+    st'.regs dst = sEval env e ∧
+    (∀ r, r < nextReg → r ≠ dst →
+      st'.regs r = st.regs r) ∧
+    (∀ i, i < nextSlot → st'.mem i = st.mem i) := by
+  induction e generalizing env slots dst nextReg
+      nextSlot st with
+  | lit n =>
+      refine ⟨by simp [compileL, execL, execLInstr,
+          lUpdate, sEval], ?_, fun i _ => rfl⟩
+      intro r _ hr
+      simp [compileL, execL, execLInstr, lUpdate,
+        hr]
+  | var i =>
+      by_cases hi : i < slots.length
+      · rw [show compileL (.var i) slots dst nextReg
+              nextSlot =
+            [.load dst (slots.getD i 0)] from by
+          simp [compileL, hi]]
+        refine ⟨by
+            simp only [execL, execLInstr, lUpdate,
+              sEval, ↓reduceIte]
+            exact henv i (hlen ▸ hi), ?_,
+          fun i _ => rfl⟩
+        intro r _ hr
+        simp [execL, execLInstr, lUpdate, hr]
+      · have hge : env.length ≤ i := by
+          rw [← hlen]; omega
+        have hget : env.getD i 0 = 0 := by
+          simp [List.getD, hge]
+        rw [show compileL (.var i) slots dst nextReg
+              nextSlot = [.const dst 0] from by
+          simp [compileL, hi]]
+        refine ⟨by
+            simp only [execL, execLInstr, lUpdate,
+              sEval, ↓reduceIte]
+            exact hget.symm, ?_, fun i _ => rfl⟩
+        intro r _ hr
+        simp [execL, execLInstr, lUpdate, hr]
+  | neg a ih =>
+      obtain ⟨hres, hregs, hmem⟩ :=
+        ih env slots dst nextReg nextSlot st hlen
+          hslots hdst henv
+      rw [show compileL (.neg a) slots dst nextReg
+            nextSlot =
+          compileL a slots dst nextReg nextSlot ++
+            [.neg dst dst] from by simp [compileL]]
+      rw [execL_append]
+      obtain ⟨stA, hstA⟩ : ∃ stA, stA =
+          execL st (compileL a slots dst nextReg
+            nextSlot) := ⟨_, rfl⟩
+      rw [← hstA] at hres hregs hmem ⊢
+      refine ⟨by simp [execL, execLInstr, lUpdate,
+          sEval, hres], ?_, fun i hi => hmem i hi⟩
+      intro r hr hrd
+      simp [execL, execLInstr, lUpdate, hrd,
+        hregs r hr hrd]
+  | letIn a b iha ihb =>
+      obtain ⟨hres, hregs, hmem⟩ :=
+        iha env slots dst nextReg nextSlot st hlen
+          hslots hdst henv
+      rw [show compileL (.letIn a b) slots dst nextReg
+            nextSlot =
+          compileL a slots dst nextReg nextSlot ++
+            [.store nextSlot dst] ++
+            compileL b (nextSlot :: slots) dst nextReg
+              (nextSlot + 1) from by simp [compileL]]
+      rw [execL_append, execL_append]
+      obtain ⟨stA, hstA⟩ : ∃ stA, stA =
+          execL st (compileL a slots dst nextReg
+            nextSlot) := ⟨_, rfl⟩
+      rw [← hstA] at hres hregs hmem ⊢
+      have hstore : execL stA [.store nextSlot dst] =
+          ⟨stA.regs,
+            lUpdate stA.mem nextSlot (stA.regs dst)⟩ :=
+        rfl
+      rw [hstore]
+      obtain ⟨hres2, hregs2, hmem2⟩ :=
+        ihb (sEval env a :: env) (nextSlot :: slots)
+          dst nextReg (nextSlot + 1)
+          ⟨stA.regs,
+            lUpdate stA.mem nextSlot (stA.regs dst)⟩
+          (by simp [hlen])
+          (by
+            intro s hs
+            simp only [List.mem_cons] at hs
+            rcases hs with rfl | hs
+            · omega
+            · exact Nat.lt_succ_of_lt (hslots s hs))
+          hdst
+          (by
+            intro i hi
+            cases i with
+            | zero =>
+                simp only [List.getD_cons_zero]
+                show lUpdate stA.mem nextSlot
+                    (stA.regs dst) nextSlot = sEval env a
+                simp [lUpdate, hres]
+            | succ i =>
+                have hi' : i < env.length := by
+                  simp at hi; omega
+                have hslot : slots.getD i 0 < nextSlot := by
+                  apply hslots
+                  simp [List.getD,
+                    show i < slots.length from
+                      hlen ▸ hi']
+                simp only [List.getD_cons_succ]
+                show lUpdate stA.mem nextSlot
+                    (stA.regs dst) (slots.getD i 0) =
+                  env.getD i 0
+                rw [show lUpdate stA.mem nextSlot
+                      (stA.regs dst) (slots.getD i 0) =
+                    stA.mem (slots.getD i 0) from by
+                  unfold lUpdate
+                  rw [ite_eq_right (Nat.ne_of_lt hslot)]]
+                rw [hmem _ hslot]
+                exact henv i hi')
+      refine ⟨by simpa [sEval] using hres2, ?_, ?_⟩
+      · intro r hr hrd
+        rw [hregs2 r hr hrd]
+        exact hregs r hr hrd
+      · intro i hi
+        rw [hmem2 i (Nat.lt_succ_of_lt hi)]
+        show lUpdate stA.mem nextSlot (stA.regs dst) i =
+          st.mem i
+        rw [show lUpdate stA.mem nextSlot
+              (stA.regs dst) i = stA.mem i from by
+          unfold lUpdate
+          rw [ite_eq_right (Nat.ne_of_lt hi)]]
+        exact hmem i hi
+  | add a b iha ihb =>
+      obtain ⟨hres, hregs, hmem⟩ :=
+        iha env slots dst nextReg nextSlot st hlen
+          hslots hdst henv
+      rw [show compileL (.add a b) slots dst nextReg
+            nextSlot =
+          compileL a slots dst nextReg nextSlot ++
+            compileL b slots nextReg (nextReg + 1)
+              nextSlot ++
+            [.add dst dst nextReg] from by
+        simp [compileL]]
+      rw [execL_append, execL_append]
+      obtain ⟨stA, hstA⟩ : ∃ stA, stA =
+          execL st (compileL a slots dst nextReg
+            nextSlot) := ⟨_, rfl⟩
+      rw [← hstA] at hres hregs hmem ⊢
+      obtain ⟨hres2, hregs2, hmem2⟩ :=
+        ihb env slots nextReg (nextReg + 1) nextSlot
+          stA hlen hslots (Nat.lt_succ_self nextReg)
+          (by
+            intro i hi
+            have hslot : slots.getD i 0 < nextSlot := by
+              apply hslots
+              simp [List.getD,
+                show i < slots.length from hlen ▸ hi]
+            rw [hmem _ hslot]
+            exact henv i hi)
+      obtain ⟨stB, hstB⟩ : ∃ stB, stB =
+          execL stA (compileL b slots nextReg
+            (nextReg + 1) nextSlot) := ⟨_, rfl⟩
+      rw [← hstB] at hres2 hregs2 hmem2 ⊢
+      have hdstB : stB.regs dst = sEval env a := by
+        rw [hregs2 dst (Nat.lt_succ_of_lt hdst)
+          (Nat.ne_of_lt hdst)]
+        exact hres
+      refine ⟨by simp [execL, execLInstr, lUpdate,
+          sEval, hdstB, hres2], ?_, ?_⟩
+      · intro r hr hrd
+        have hrB : stB.regs r = st.regs r := by
+          rw [hregs2 r (Nat.lt_succ_of_lt hr)
+            (Nat.ne_of_lt hr)]
+          exact hregs r hr hrd
+        simp [execL, execLInstr, lUpdate, hrd,
+          hrB]
+      · intro i hi
+        show stB.mem i = st.mem i
+        rw [hmem2 i hi]
+        exact hmem i hi
+  | sub a b iha ihb =>
+      obtain ⟨hres, hregs, hmem⟩ :=
+        iha env slots dst nextReg nextSlot st hlen
+          hslots hdst henv
+      rw [show compileL (.sub a b) slots dst nextReg
+            nextSlot =
+          compileL a slots dst nextReg nextSlot ++
+            compileL b slots nextReg (nextReg + 1)
+              nextSlot ++
+            [.sub dst dst nextReg] from by
+        simp [compileL]]
+      rw [execL_append, execL_append]
+      obtain ⟨stA, hstA⟩ : ∃ stA, stA =
+          execL st (compileL a slots dst nextReg
+            nextSlot) := ⟨_, rfl⟩
+      rw [← hstA] at hres hregs hmem ⊢
+      obtain ⟨hres2, hregs2, hmem2⟩ :=
+        ihb env slots nextReg (nextReg + 1) nextSlot
+          stA hlen hslots (Nat.lt_succ_self nextReg)
+          (by
+            intro i hi
+            have hslot : slots.getD i 0 < nextSlot := by
+              apply hslots
+              simp [List.getD,
+                show i < slots.length from hlen ▸ hi]
+            rw [hmem _ hslot]
+            exact henv i hi)
+      obtain ⟨stB, hstB⟩ : ∃ stB, stB =
+          execL stA (compileL b slots nextReg
+            (nextReg + 1) nextSlot) := ⟨_, rfl⟩
+      rw [← hstB] at hres2 hregs2 hmem2 ⊢
+      have hdstB : stB.regs dst = sEval env a := by
+        rw [hregs2 dst (Nat.lt_succ_of_lt hdst)
+          (Nat.ne_of_lt hdst)]
+        exact hres
+      refine ⟨by simp [execL, execLInstr, lUpdate,
+          sEval, hdstB, hres2], ?_, ?_⟩
+      · intro r hr hrd
+        have hrB : stB.regs r = st.regs r := by
+          rw [hregs2 r (Nat.lt_succ_of_lt hr)
+            (Nat.ne_of_lt hr)]
+          exact hregs r hr hrd
+        simp [execL, execLInstr, lUpdate, hrd,
+          hrB]
+      · intro i hi
+        show stB.mem i = st.mem i
+        rw [hmem2 i hi]
+        exact hmem i hi
+  | mul a b iha ihb =>
+      obtain ⟨hres, hregs, hmem⟩ :=
+        iha env slots dst nextReg nextSlot st hlen
+          hslots hdst henv
+      rw [show compileL (.mul a b) slots dst nextReg
+            nextSlot =
+          compileL a slots dst nextReg nextSlot ++
+            compileL b slots nextReg (nextReg + 1)
+              nextSlot ++
+            [.mul dst dst nextReg] from by
+        simp [compileL]]
+      rw [execL_append, execL_append]
+      obtain ⟨stA, hstA⟩ : ∃ stA, stA =
+          execL st (compileL a slots dst nextReg
+            nextSlot) := ⟨_, rfl⟩
+      rw [← hstA] at hres hregs hmem ⊢
+      obtain ⟨hres2, hregs2, hmem2⟩ :=
+        ihb env slots nextReg (nextReg + 1) nextSlot
+          stA hlen hslots (Nat.lt_succ_self nextReg)
+          (by
+            intro i hi
+            have hslot : slots.getD i 0 < nextSlot := by
+              apply hslots
+              simp [List.getD,
+                show i < slots.length from hlen ▸ hi]
+            rw [hmem _ hslot]
+            exact henv i hi)
+      obtain ⟨stB, hstB⟩ : ∃ stB, stB =
+          execL stA (compileL b slots nextReg
+            (nextReg + 1) nextSlot) := ⟨_, rfl⟩
+      rw [← hstB] at hres2 hregs2 hmem2 ⊢
+      have hdstB : stB.regs dst = sEval env a := by
+        rw [hregs2 dst (Nat.lt_succ_of_lt hdst)
+          (Nat.ne_of_lt hdst)]
+        exact hres
+      refine ⟨by simp [execL, execLInstr, lUpdate,
+          sEval, hdstB, hres2], ?_, ?_⟩
+      · intro r hr hrd
+        have hrB : stB.regs r = st.regs r := by
+          rw [hregs2 r (Nat.lt_succ_of_lt hr)
+            (Nat.ne_of_lt hr)]
+          exact hregs r hr hrd
+        simp [execL, execLInstr, lUpdate, hrd,
+          hrB]
+      · intro i hi
+        show stB.mem i = st.mem i
+        rw [hmem2 i hi]
+        exact hmem i hi
+
+/-- The LLVM emission subset agrees with the source
+    semantics on the running example, and therefore
+    with the Lysogen emitter subset on every program
+    in the shared subset (both preserve `sEval`). -/
+theorem llvm_emitter_example :
+    (execL ⟨fun _ => 0, fun _ => 0⟩
+      (compileL (.letIn (.lit 6)
+        (.sub (.mul (.var 0) (.lit 7)) (.lit 2)))
+        [] 0 1 0)).regs 0 = 40 := by
+  decide
+
+/-- The two real-emitter subsets agree: on every
+    program in the shared source subset, the LLVM
+    emission's destination register and the Lysogen
+    emitter's `rax` hold the same value — both
+    preserve `sEval`, so the backends cannot drift
+    apart on this subset. -/
+theorem llvm_lysogen_agree (e : SExpr)
+    (env : List Int) (slots : List Nat) (next : Nat)
+    (stL : LState) (stX : XState)
+    (hlen : slots.length = env.length)
+    (hslots : ∀ s ∈ slots, s < next)
+    (henvL : ∀ i, i < env.length →
+      stL.mem (slots.getD i 0) = env.getD i 0)
+    (henvX : ∀ i, i < env.length →
+      stX.slots (slots.getD i 0) = env.getD i 0) :
+    (execL stL (compileL e slots 0 1 next)).regs 0 =
+    (execX stX (compileX e slots next)).rax := by
+  rw [(compileL_preserves e env slots 0 1 next stL
+        hlen hslots (by omega) henvL).1,
+      (compileX_preserves e env slots next stX hlen
+        hslots henvX).1]
 
 end XPhageCore

@@ -566,8 +566,18 @@ What this is not:
   wrap or sized extension); register allocation, control
   flow, aggregates, calls, floats/SSE, unsigned
   div/mod, the panic paths themselves, the
-  AArch64 emitter, the LLVM emitter and the C++ emitter
-  are outside it.
+  AArch64 emitter and the C++ emitter
+  are outside it. The LLVM core mechanizes the
+  corresponding IR-emission subset (`ConstantInt`,
+  `CreateLoad`/`CreateStore` over `alloca` slots,
+  `CreateAdd`/`CreateSub`/`CreateMul`/`CreateNeg`
+  over SSA registers, destination-directed with a
+  fresh-register watermark): preservation with
+  register and alloca frame conditions, and
+  agreement with the Lysogen subset on every
+  program in the shared subset. Control flow,
+  calls, aggregates, floats, GEP, poison/undef and
+  the optimization pipeline are not modelled.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 
