@@ -25,6 +25,20 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the Lean fragment now mechanizes a
+  two-arm enum probe (`enumProbe2`) with first-match
+  semantics — arms are tried in order, a duplicated
+  tag takes the first arm, and the wildcard runs only
+  when neither tag matches (Maranget, "Compiling
+  Pattern Matching to Good Decision Trees", ML 2008,
+  in the fragment's own form) — with soundness
+  (progress-or-fuel-exhausted, preservation, region
+  bound as the max of all three arms) machine-checked
+  and no `sorry`. Still a fragment: generic payload
+  types and exhaustiveness checking over named
+  variants are not modelled, and this is not a
+  whole-language proof.
+
 - Loan solver const-bound while / derived-bound
   branch join: a `while` whose condition
   constant-propagates true on entry (`while N > 0`,

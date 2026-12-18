@@ -154,6 +154,14 @@ What this is:
   `probe` over multi-field variants; a one-payload
   variant is the same shape with a dummy second
   payload), with the join bound the max of the arms.
+  `enumProbe2` is the two-arm-plus-wildcard case
+  analysis with first-match semantics: arms are tried
+  in order, so a duplicated tag takes the first arm
+  and the wildcard runs only when neither tag matches
+  — the rule pattern-matching compilation must
+  preserve (Maranget, "Compiling Pattern Matching to
+  Good Decision Trees", ML 2008) — with the join bound
+  the max of all three arms.
   The str-payload enum core is a tagged variant
   carrying one `str` payload (the `StrV(str)` shape):
   construction copies the string into the variant's

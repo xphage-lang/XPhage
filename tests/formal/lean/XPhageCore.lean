@@ -77,7 +77,13 @@ like a forge, `enumTag` reads the tag as a scalar, and
 binding both payloads on a tag match, the core of the
 surface `probe` over multi-field variants (a
 one-payload variant is the same shape with a dummy
-second payload), and an enum str-payload core (a
+second payload), `enumProbe2` is the two-arm-plus-
+wildcard case analysis with first-match semantics —
+arms are tried in order, so a duplicated tag takes
+the first arm, the rule pattern-matching compilation
+must preserve (Maranget, "Compiling Pattern Matching
+to Good Decision Trees", ML 2008), in this fragment's
+own form — and an enum str-payload core (a
 tagged variant carrying one `str` payload, the
 `StrV(str)` shape of the surface mixed-payload enum:
 construction copies the string into the variant's
@@ -261,6 +267,15 @@ inductive Expr where
       `probe`. -/
   | enumProbe (s : Expr) (tag : Nat) (x y : String)
       (arm wild : Expr)
+  /-- Two-arm enum probe with first-match semantics:
+      arms are tried in order, so when `tag1 = tag2`
+      the first arm runs and the second is unreachable
+      for that tag; the wildcard runs only when neither
+      tag matches. Each arm binds both payloads like
+      `enumProbe`. -/
+  | enumProbe2 (s : Expr) (tag1 : Nat) (x1 y1 : String)
+      (arm1 : Expr) (tag2 : Nat) (x2 y2 : String)
+      (arm2 wild : Expr)
   /-- Enum construction with a `str` payload: the
       string is copied into the variant allocation at
       the current capsule depth, so the payload lives
@@ -1200,6 +1215,21 @@ def eval : Nat → Nat → Env → Stack → Expr → Option Val
               stack arm
           else eval fuel d env stack wild
       | _ => none
+  | fuel, d, env, stack,
+      .enumProbe2 s tag1 x1 y1 arm1 tag2 x2 y2 arm2
+        wild =>
+      match eval fuel d env stack s with
+      | some (.enum _ t n b) =>
+          if t = tag1 then
+            eval fuel d
+              ((y1, .bool b) :: (x1, .int n) :: env)
+              stack arm1
+          else if t = tag2 then
+            eval fuel d
+              ((y2, .bool b) :: (x2, .int n) :: env)
+              stack arm2
+          else eval fuel d env stack wild
+      | _ => none
   | fuel, d, env, stack, .enumStrLit tag payload =>
       match eval fuel d env stack payload with
       | some (.str _ s) => some (.enumStr d tag s)
@@ -1353,6 +1383,9 @@ def whileFree : Expr → Bool
   | .enumTag a => whileFree a
   | .enumProbe s _ _ _ arm wild =>
       whileFree s && whileFree arm && whileFree wild
+  | .enumProbe2 s _ _ _ arm1 _ _ _ arm2 wild =>
+      whileFree s && whileFree arm1 && whileFree arm2
+        && whileFree wild
   | .enumStrLit _ payload => whileFree payload
   | .enumStrTag a => whileFree a
   | .enumStrProbe s _ _ arm wild =>
@@ -1609,6 +1642,48 @@ inductive FuelOut : Nat → Nat → Env → Stack → Expr → Prop where
       FuelOut fuel d env stack wild →
       FuelOut fuel d env stack
         (.enumProbe s tag x y arm wild)
+  | enumProbe2S {fuel d : Nat} {env : Env}
+      {stack : Stack} {s arm1 arm2 wild : Expr}
+      {tag1 tag2 : Nat} {x1 y1 x2 y2 : String} :
+      FuelOut fuel d env stack s →
+      FuelOut fuel d env stack
+        (.enumProbe2 s tag1 x1 y1 arm1 tag2 x2 y2
+          arm2 wild)
+  | enumProbe2Arm1 {fuel d : Nat} {env : Env}
+      {stack : Stack} {s arm1 arm2 wild : Expr}
+      {tag1 tag2 r : Nat} {x1 y1 x2 y2 : String}
+      {n : Int} {b : Bool} :
+      eval fuel d env stack s =
+        some (.enum r tag1 n b) →
+      FuelOut fuel d
+        ((y1, .bool b) :: (x1, .int n) :: env)
+        stack arm1 →
+      FuelOut fuel d env stack
+        (.enumProbe2 s tag1 x1 y1 arm1 tag2 x2 y2
+          arm2 wild)
+  | enumProbe2Arm2 {fuel d : Nat} {env : Env}
+      {stack : Stack} {s arm1 arm2 wild : Expr}
+      {tag1 tag2 r : Nat} {x1 y1 x2 y2 : String}
+      {n : Int} {b : Bool} :
+      eval fuel d env stack s =
+        some (.enum r tag2 n b) →
+      tag2 ≠ tag1 →
+      FuelOut fuel d
+        ((y2, .bool b) :: (x2, .int n) :: env)
+        stack arm2 →
+      FuelOut fuel d env stack
+        (.enumProbe2 s tag1 x1 y1 arm1 tag2 x2 y2
+          arm2 wild)
+  | enumProbe2Wild {fuel d : Nat} {env : Env}
+      {stack : Stack} {s arm1 arm2 wild : Expr}
+      {tag1 tag2 r t : Nat} {x1 y1 x2 y2 : String}
+      {n : Int} {b : Bool} :
+      eval fuel d env stack s = some (.enum r t n b) →
+      t ≠ tag1 → t ≠ tag2 →
+      FuelOut fuel d env stack wild →
+      FuelOut fuel d env stack
+        (.enumProbe2 s tag1 x1 y1 arm1 tag2 x2 y2
+          arm2 wild)
   | enumStrLit {fuel d : Nat} {env : Env} {stack : Stack}
       {tag : Nat} {payload : Expr} :
       FuelOut fuel d env stack payload →
@@ -2145,6 +2220,38 @@ theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
               | handle _ _ _ => simp at h
               | chan _ _ _ _ => simp at h
               | enumStr _ _ _ => simp at h
+      | enumProbe2 s tag1 x1 y1 arm1 tag2 x2 y2 arm2
+            wild ihs ih1 ih2 ihwild =>
+          simp only [eval] at h ⊢
+          cases hs : eval fuel d env stack s with
+          | none => simp [hs] at h
+          | some vs =>
+              rw [ihs hs]; rw [hs] at h
+              cases vs with
+              | enum r t n b =>
+                  by_cases ht1 : t = tag1
+                  · simp only [ht1, ite_true] at h ⊢
+                    exact ih1 h
+                  · by_cases ht2 : t = tag2
+                    · simp only [ht1, ite_false] at h ⊢
+                      simp only [ht2, ite_true] at h ⊢
+                      exact ih2 h
+                    · simp only [ht1, ht2, ite_false]
+                        at h ⊢
+                      exact ihwild h
+              | int n => simp at h
+              | bool b => simp at h
+              | vec r xs => simp at h
+              | str r s' => simp at h
+              | forge r a b => simp at h
+              | map r entries => simp at h
+              | set r xs => simp at h
+              | unit => simp at h
+              | closure _ _ _ _ _ _ _ _ _ _ => simp at h
+              | world _ _ _ _ => simp at h
+              | handle _ _ _ => simp at h
+              | chan _ _ _ _ => simp at h
+              | enumStr _ _ _ => simp at h
       | enumStrLit tag payload ihp =>
           simp only [eval] at h ⊢
           cases hp : eval fuel d env stack payload with
@@ -2668,6 +2775,25 @@ inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
       Typed d ctx wild ty bwild →
       Typed d ctx (.enumProbe s tag x y arm wild) ty
         (max barm bwild)
+  /-- Two-arm case analysis: each arm binds both
+      payloads as scalars (region 0); the join bound
+      is the max of all three arms. First-match order
+      is an evaluation property, not a typing one, so
+      a duplicated tag still types both arms. -/
+  | enumProbe2 {d : Nat} {ctx : Ctx}
+        {s arm1 arm2 wild : Expr}
+        {tag1 tag2 : Nat} {x1 y1 x2 y2 : String}
+        {ty : Ty}
+        {bs b1 b2 bwild : Nat} :
+      Typed d ctx s .enum bs →
+      Typed d ((y1, .bool, 0) :: (x1, .int, 0) :: ctx)
+        arm1 ty b1 →
+      Typed d ((y2, .bool, 0) :: (x2, .int, 0) :: ctx)
+        arm2 ty b2 →
+      Typed d ctx wild ty bwild →
+      Typed d ctx
+        (.enumProbe2 s tag1 x1 y1 arm1 tag2 x2 y2
+          arm2 wild) ty (max b1 (max b2 bwild))
   /-- Construction copies the payload string into the
       variant allocation at the current depth: a fresh
       str-payload enum inside a capsule cannot be the
@@ -4608,6 +4734,87 @@ theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
           | unit => simp [Val.ty] at hts
           | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
           | enumStr _ _ _ => simp [Val.ty] at hts
+  | @enumProbe2 _ _ _ _ _ _ tag1 tag2 _ _ _ _ _ _ _ _
+        _ _ _ _ _ ihs ih1 ih2 ihwild =>
+      cases ihs hwf hstack with
+      | inr h => exact Or.inr (FuelOut.enumProbe2S h)
+      | inl hs =>
+          obtain ⟨vs, hvs, hws⟩ := hs
+          have hts := valWF_ty hws
+          cases vs with
+          | enum r t n b =>
+              by_cases ht1 : t = tag1
+              · subst ht1
+                cases ih1
+                    (envWF_cons
+                      (envWF_cons hwf
+                        (valWF_nonclosure (v := .int n)
+                          (by simp) rfl (Nat.zero_le _)))
+                      (valWF_nonclosure (v := .bool b)
+                        (by simp) rfl (Nat.zero_le _)))
+                    (stackWF_cons_var (by simp [Ty.isFun])
+                      (stackWF_cons_var (by simp [Ty.isFun])
+                        hstack)) with
+                | inr h =>
+                    exact Or.inr
+                      (FuelOut.enumProbe2Arm1 hvs h)
+                | inl harm =>
+                    obtain ⟨v, hv, hw⟩ := harm
+                    exact Or.inl ⟨v,
+                      by simp [eval, hvs, hv],
+                      valWF_weaken hw
+                        (Nat.le_max_left _ _)⟩
+              · by_cases ht2 : t = tag2
+                · subst ht2
+                  cases ih2
+                    (envWF_cons
+                      (envWF_cons hwf
+                        (valWF_nonclosure (v := .int n)
+                          (by simp) rfl (Nat.zero_le _)))
+                      (valWF_nonclosure (v := .bool b)
+                        (by simp) rfl (Nat.zero_le _)))
+                    (stackWF_cons_var (by simp [Ty.isFun])
+                      (stackWF_cons_var (by simp [Ty.isFun])
+                        hstack)) with
+                  | inr h =>
+                      exact Or.inr
+                        (FuelOut.enumProbe2Arm2 hvs
+                          ht1 h)
+                  | inl harm =>
+                      obtain ⟨v, hv, hw⟩ := harm
+                      exact Or.inl ⟨v,
+                        by simp [eval, hvs, ht1, hv],
+                        valWF_weaken hw
+                          (Nat.le_trans
+                            (Nat.le_max_left _ _)
+                            (Nat.le_max_right _ _))⟩
+                · cases ihwild hwf hstack with
+                  | inr h =>
+                      exact Or.inr
+                        (FuelOut.enumProbe2Wild hvs
+                          ht1 ht2 h)
+                  | inl hwild =>
+                      obtain ⟨v, hv, hw⟩ := hwild
+                      exact Or.inl ⟨v,
+                        by simp [eval, hvs, ht1, ht2, hv],
+                        valWF_weaken hw
+                          (Nat.le_trans
+                            (Nat.le_max_right _ _)
+                            (Nat.le_max_right _ _))⟩
+          | int n => simp [Val.ty] at hts
+          | bool b => simp [Val.ty] at hts
+          | vec r xs => simp [Val.ty] at hts
+          | str r t => simp [Val.ty] at hts
+          | forge r a b => simp [Val.ty] at hts
+          | map r es => simp [Val.ty] at hts
+          | set r xs => simp [Val.ty] at hts
+          | world r t sl fr => simp [Val.ty] at hts
+          | handle t i g => simp [Val.ty] at hts
+          | chan r cap q closed => simp [Val.ty] at hts
+          | unit => simp [Val.ty] at hts
+          | closure _ _ _ _ _ _ _ _ _ _ =>
+              simp [Val.ty] at hts
+          | enumStr _ _ _ => simp [Val.ty] at hts
   | @enumStrLit _ _ tag _ _ _ ihp =>
       refine unary_sound (ihp hwf hstack) ?_
         FuelOut.enumStrLit
@@ -5692,6 +5899,51 @@ theorem enumStr_probe_example (fuel : Nat) :
           (.enumStrLit 1 (.strLit "hi")) 1 "s"
           (.var "s") (.strLit "wild")) =
       some (.str 2 "hi") := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> simp [eval, lookupVal]
+
+/-- Two-arm enum probe, concretely: the first arm
+    binds both payloads, the second arm runs when only
+    its tag matches, neither tag takes the wildcard,
+    and a duplicated tag takes the first arm
+    (first-match semantics). -/
+theorem enum_probe2_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.enumProbe2
+          (.enumLit 1 (.litInt 41) (.litBool true))
+          1 "v" "ok"
+          (.ifE (.var "ok")
+            (.add (.var "v") (.litInt 1)) (.var "v"))
+          2 "w" "ok2"
+          (.add (.var "w") (.litInt 100))
+          (.litInt 0)) =
+      some (.int 42) ∧
+    eval fuel 0 [] []
+        (.enumProbe2
+          (.enumLit 2 (.litInt 41) (.litBool true))
+          1 "v" "ok"
+          (.add (.var "v") (.litInt 1))
+          2 "w" "ok2"
+          (.add (.var "w") (.litInt 100))
+          (.litInt 0)) =
+      some (.int 141) ∧
+    eval fuel 0 [] []
+        (.enumProbe2
+          (.enumLit 7 (.litInt 41) (.litBool true))
+          1 "v" "ok"
+          (.add (.var "v") (.litInt 1))
+          2 "w" "ok2"
+          (.add (.var "w") (.litInt 100))
+          (.litInt 0)) =
+      some (.int 0) ∧
+    eval fuel 0 [] []
+        (.enumProbe2
+          (.enumLit 1 (.litInt 41) (.litBool true))
+          1 "v" "ok"
+          (.add (.var "v") (.litInt 1))
+          1 "w" "ok2"
+          (.add (.var "w") (.litInt 100))
+          (.litInt 0)) =
+      some (.int 42) := by
   refine ⟨?_, ?_, ?_, ?_⟩ <;> simp [eval, lookupVal]
 
 theorem ref_call_bound {d : Nat} {ctx : Ctx} {mode : Mode}
