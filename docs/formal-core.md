@@ -540,7 +540,10 @@ What this is not:
   goes one step further: a subset of the real x86_64
   emitter's integer instruction selection (`load_operand`'s
   `mov_imm64`/`load_slot`, `emit_arith`'s staging-slot
-  general path and immediate path, `neg_r`) is modelled
+  general path and immediate path, `neg_r`, and
+  `emit_compare`'s signed integer compare
+  (`cmp`/`setcc`/`movzx`, modelled fused with its
+  byte encoding) is modelled
   with its accumulator discipline, preservation is proved
   (`rax` holds the source value, frame slots below the
   watermark untouched), it is proved to agree with the

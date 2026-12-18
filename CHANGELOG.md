@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the Lysogen emitter subset now
+  includes signed integer compare selection
+  (`emit_compare`'s staging path plus
+  `cmp rax, rcx; setcc cc, al; movzx rax, al`,
+  modelled fused): preservation is proved (`rax`
+  holds 1 exactly when the signed condition holds
+  between the operand values) and the encoding
+  follows the emitter's bytes — with no `sorry`.
+  Unsigned/float compares and compare-and-branch
+  fusion are not modelled.
+
 - Formal core: the RC11 model now has fences and
   release sequences — synchronizes-with is RC11's
   full form (releasing write or release fence,

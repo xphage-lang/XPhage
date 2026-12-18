@@ -12407,6 +12407,7 @@ inductive XInstr where
   | aluImm (digit : Nat) (v : Int) -- alu_imm digit, rax, v
   | imulImm (v : Int)       -- imul_imm rax, rax, v
   | negRax                  -- neg_r rax
+  | setccCmp (cc : Nat)     -- alu_rr 7,rax,rcx; setcc cc,al; movzx rax,al (fused)
   deriving DecidableEq, Repr
 
 /-- Emitter machine state: the accumulator, the
@@ -12419,6 +12420,25 @@ structure XState where
 def xUpdate (slots : Nat → Int) (i : Nat) (v : Int) :
     Nat → Int :=
   fun x => if x = i then v else slots x
+
+/-- Signed condition codes the emitter's
+    `emit_compare` selects: 4 = eq, 5 = ne, 12 = lt,
+    14 = le, 15 = gt, 13 = ge (the x86 `cc` field).
+    Other codes are outside the subset. -/
+def ccHolds (cc : Nat) (a b : Int) : Prop :=
+  match cc with
+  | 4 => a = b
+  | 5 => a ≠ b
+  | 12 => a < b
+  | 14 => a ≤ b
+  | 15 => a > b
+  | 13 => a ≥ b
+  | _ => False
+
+instance (cc : Nat) (a b : Int) :
+    Decidable (ccHolds cc a b) := by
+  unfold ccHolds
+  split <;> infer_instance
 
 /-- One modelled instruction.  `alu_rr`/`alu_imm`
     digits are the emitter's: 0 = add, 5 = sub; other
@@ -12439,6 +12459,9 @@ def execXInstr (st : XState) : XInstr → XState
   | .aluImm _ _ => st
   | .imulImm v => ⟨st.rax * v, st.rcx, st.slots⟩
   | .negRax => ⟨-st.rax, st.rcx, st.slots⟩
+  | .setccCmp cc =>
+      ⟨if ccHolds cc st.rax st.rcx then 1 else 0,
+        st.rcx, st.slots⟩
 
 def execX (st : XState) : List XInstr → XState
   | [] => st
@@ -12850,6 +12873,9 @@ def encodeX : XInstr → List Nat
   | .aluImm _ _ => []
   | .imulImm v => [0x48, 0x69, 0xC0] ++ immBytes 4 v
   | .negRax => [0x48, 0xF7, 0xD8]
+  | .setccCmp cc =>
+      [0x48, 0x39, 0xC8, 0x0F, 0x90 + cc, 0xC0,
+        0x48, 0x0F, 0xB6, 0xC0]
 
 theorem encodeX_movImm64_length (n : Int) :
     (encodeX (.movImm64 n)).length = 10 := by
@@ -12880,6 +12906,91 @@ theorem lysogen_emitter_example :
     ⟨0, 0, fun _ => 0⟩ rfl (by simp) (by simp)
   rw [hrax]
   decide
+/-- Compare selection, following `emit_compare`'s
+    integer path: stage the left operand, compute
+    the right, `mov rcx, rax`, reload, then
+    `cmp rax, rcx; setcc cc, al; movzx rax, al`
+    (modelled fused as `setccCmp`). -/
+def compileXCmp (a b : SExpr) (cc : Nat)
+    (slots : List Nat) (next : Nat) : List XInstr :=
+  compileX a slots next ++ [.storeSlot next] ++
+    compileX b slots (next + 1) ++
+    [.movRcxRax, .loadSlot next, .setccCmp cc]
+
+/-- Compare preservation: `rax` ends holding 1
+    exactly when the signed condition holds between
+    the operand values, slots below the watermark
+    untouched. -/
+theorem compileXCmp_preserves (a b : SExpr)
+    (cc : Nat) (env : List Int) (slots : List Nat)
+    (next : Nat) (st : XState)
+    (hlen : slots.length = env.length)
+    (hslots : ∀ s ∈ slots, s < next)
+    (henv : ∀ i, i < env.length →
+      st.slots (slots.getD i 0) = env.getD i 0) :
+    let st' := execX st (compileXCmp a b cc slots next)
+    st'.rax = (if ccHolds cc (sEval env a)
+        (sEval env b) then 1 else 0) ∧
+    ∀ i, i < next → st'.slots i = st.slots i := by
+  obtain ⟨hrax, hframe⟩ :=
+    compileX_preserves a env slots next st hlen
+      hslots henv
+  dsimp only [compileXCmp]
+  rw [execX_append, execX_append, execX_append]
+  obtain ⟨stA, hstA⟩ : ∃ stA, stA =
+      execX st (compileX a slots next) := ⟨_, rfl⟩
+  rw [← hstA] at hrax hframe ⊢
+  have hstore : execX stA [.storeSlot next] =
+      ⟨stA.rax, stA.rcx,
+        xUpdate stA.slots next stA.rax⟩ := rfl
+  rw [hstore]
+  obtain ⟨hrax2, hframe2⟩ :=
+    compileX_preserves b env slots (next + 1)
+      ⟨stA.rax, stA.rcx,
+        xUpdate stA.slots next stA.rax⟩
+      hlen (fun s hs => Nat.lt_succ_of_lt (hslots s hs))
+      (by
+        intro i hi
+        have hslot : slots.getD i 0 < next := by
+          apply hslots
+          simp [List.getD,
+            show i < slots.length from hlen ▸ hi]
+        show xUpdate stA.slots next stA.rax
+            (slots.getD i 0) = env.getD i 0
+        rw [show xUpdate stA.slots next stA.rax
+              (slots.getD i 0) =
+            stA.slots (slots.getD i 0) from by
+          simp only [xUpdate, Nat.ne_of_lt hslot,
+            ↓reduceIte]]
+        rw [hframe _ hslot]
+        exact henv i hi)
+  generalize execX ⟨stA.rax, stA.rcx,
+        xUpdate stA.slots next stA.rax⟩
+        (compileX b slots (next + 1)) = stB
+      at hrax2 hframe2 ⊢
+  have hstaged : stB.slots next = sEval env a := by
+    rw [hframe2 next (Nat.lt_succ_self next)]
+    simp only [xUpdate, ↓reduceIte]
+    exact hrax
+  refine ⟨?_, ?_⟩
+  · simp [execX, execXInstr, hrax2, hstaged]
+  · intro i hi
+    have h1 : (execX stB [.movRcxRax, .loadSlot next,
+        .setccCmp cc]).slots i = stB.slots i := rfl
+    rw [h1, hframe2 i (Nat.lt_succ_of_lt hi)]
+    simp only [xUpdate, Nat.ne_of_lt hi, ↓reduceIte]
+    exact hframe i hi
+
+/-- The compare encoding: `cmp rax, rcx` is
+    `48 39 C8`, `setcc` is `0F 90+cc C0`, `movzx
+    rax, al` is `48 0F B6 C0` — the emitter's
+    `alu_rr 7`, `setcc` and `movzx_byte` bytes. -/
+theorem encodeX_setccCmp_example :
+    encodeX (.setccCmp 12) =
+      [0x48, 0x39, 0xC8, 0x0F, 0x9C, 0xC0,
+        0x48, 0x0F, 0xB6, 0xC0] := by
+  decide
+
 /-- The Lysogen emitter subset agrees with the
     register backend shape: both leave the source
     value where their calling convention reads it. -/
