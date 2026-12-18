@@ -11215,5 +11215,344 @@ theorem nexus_resolution_example :
       ⟨1, 7, [(10, 100)]⟩ (by decide) rfl rfl
       (by decide)
 
+/- ── Backend preservation, second shape: registers ──
+   The first preservation core mechanized one backend
+   shape, the XIL stack lowering.  A compiler has
+   several backends and they must agree; CompCert's
+   answer is a simulation per pass, composed (Leroy,
+   "Formal Verification of a Realistic Compiler",
+   CACM 2009).  This core mechanizes the second shape
+   over the same source subset — a three-address
+   register machine, the shape the LLVM/Lysogen
+   lowerings emit — with a register allocator that
+   puts each subexpression in a fresh temporary above
+   a watermark.  Proved: executing the compiled code
+   leaves the source value in the destination
+   register, preserves every register below the
+   watermark other than the destination (the frame
+   condition that makes fragments compose), restores
+   the environment, and therefore agrees with the
+   stack backend on every program in the subset.
+   Still a subset: control flow, aggregates, calls,
+   the full instruction sets and the real LLVM,
+   Lysogen and C++ emitters are not modelled; this is
+   not a verified compiler. -/
+
+/-- Register instructions: constants, variable loads,
+    three-address arithmetic, and bind/unbind for
+    `let` (push a register onto the environment). -/
+inductive RInstr where
+  | const (r : Nat) (n : Int)
+  | loadVar (r i : Nat)
+  | add (r a b : Nat)
+  | sub (r a b : Nat)
+  | mul (r a b : Nat)
+  | neg (r a : Nat)
+  | bind (r : Nat)
+  | unbind
+  deriving DecidableEq, Repr
+
+/-- Register machine state: environment slots and an
+    unbounded register file. -/
+structure RState where
+  env : List Int
+  regs : Nat → Int
+
+def rUpdate (regs : Nat → Int) (r : Nat) (v : Int) :
+    Nat → Int :=
+  fun x => if x = r then v else regs x
+
+def execRInstr (st : RState) : RInstr → RState
+  | .const r n => ⟨st.env, rUpdate st.regs r n⟩
+  | .loadVar r i =>
+      ⟨st.env, rUpdate st.regs r (st.env.getD i 0)⟩
+  | .add r a b =>
+      ⟨st.env, rUpdate st.regs r (st.regs a + st.regs b)⟩
+  | .sub r a b =>
+      ⟨st.env, rUpdate st.regs r (st.regs a - st.regs b)⟩
+  | .mul r a b =>
+      ⟨st.env, rUpdate st.regs r (st.regs a * st.regs b)⟩
+  | .neg r a =>
+      ⟨st.env, rUpdate st.regs r (-st.regs a)⟩
+  | .bind r => ⟨st.regs r :: st.env, st.regs⟩
+  | .unbind =>
+      match st.env with
+      | _ :: env' => ⟨env', st.regs⟩
+      | [] => st
+
+def execR (st : RState) : List RInstr → RState
+  | [] => st
+  | i :: rest => execR (execRInstr st i) rest
+
+theorem execR_append (st : RState)
+    (xs ys : List RInstr) :
+    execR st (xs ++ ys) = execR (execR st xs) ys := by
+  induction xs generalizing st with
+  | nil => rfl
+  | cons i rest ih => exact ih _
+
+/-- Compilation to registers: destination `dst` below
+    the watermark `next`; subexpressions that must
+    survive a sibling go to fresh temporaries at or
+    above `next`. -/
+def compileR : SExpr → Nat → Nat → List RInstr
+  | .lit n, dst, _ => [.const dst n]
+  | .var i, dst, _ => [.loadVar dst i]
+  | .add a b, dst, next =>
+      compileR a dst next ++
+        compileR b next (next + 1) ++
+        [.add dst dst next]
+  | .sub a b, dst, next =>
+      compileR a dst next ++
+        compileR b next (next + 1) ++
+        [.sub dst dst next]
+  | .mul a b, dst, next =>
+      compileR a dst next ++
+        compileR b next (next + 1) ++
+        [.mul dst dst next]
+  | .neg a, dst, next =>
+      compileR a dst next ++ [.neg dst dst]
+  | .letIn a b, dst, next =>
+      compileR a next (next + 1) ++ [.bind next] ++
+        compileR b dst (next + 1) ++ [.unbind]
+
+/-- A register state is its environment and register
+    file; used to rewrite a state whose environment
+    preservation already restored. -/
+theorem rstate_eta (st : RState) (env : List Int)
+    (h : st.env = env) : st = ⟨env, st.regs⟩ := by
+  cases st with
+  | mk e r => simp only [] at h; rw [h]
+
+/-- Preservation with frame: the destination register
+    ends holding the source value, every other
+    register below the watermark is untouched, and
+    the environment is restored — for every
+    expression, environment, register file and
+    allocation above the destination. -/
+theorem compileR_preserves (e : SExpr)
+    (env : List Int) (regs : Nat → Int)
+    (dst next : Nat) (halloc : dst < next) :
+    let st := execR ⟨env, regs⟩ (compileR e dst next)
+    st.env = env ∧
+    st.regs dst = sEval env e ∧
+    ∀ r, r ≠ dst → r < next → st.regs r = regs r := by
+  induction e generalizing env regs dst next with
+  | lit n =>
+      refine ⟨rfl, ?_, ?_⟩
+      · simp [compileR, execR, execRInstr, rUpdate, sEval]
+      · intro r hr _
+        simp [compileR, execR, execRInstr, rUpdate, hr]
+  | var i =>
+      refine ⟨rfl, ?_, ?_⟩
+      · simp [compileR, execR, execRInstr, rUpdate, sEval]
+      · intro r hr _
+        simp [compileR, execR, execRInstr, rUpdate, hr]
+  | add a b iha ihb =>
+      simp only [compileR]
+      obtain ⟨henv1, hdst1, hframe1⟩ :=
+        iha env regs dst next halloc
+      rw [execR_append, execR_append,
+        rstate_eta _ env henv1]
+      obtain ⟨henv2, hdst2, hframe2⟩ :=
+        ihb env (execR ⟨env, regs⟩
+          (compileR a dst next)).regs
+          next (next + 1) (Nat.lt_succ_self next)
+      have hdstA : (execR ⟨env, regs⟩
+          (compileR a dst next)).regs dst =
+          sEval env a := hdst1
+      obtain ⟨stB, hstB⟩ : ∃ stB, stB =
+          execR ⟨env, (execR ⟨env, regs⟩
+            (compileR a dst next)).regs⟩
+            (compileR b next (next + 1)) := ⟨_, rfl⟩
+      rw [← hstB] at henv2 hdst2 hframe2 ⊢
+      have hdstB : stB.regs dst = sEval env a := by
+        rw [hframe2 dst (Nat.ne_of_lt halloc)
+          (Nat.lt_succ_of_lt halloc)]
+        exact hdstA
+      have hnextB : stB.regs next = sEval env b := hdst2
+      refine ⟨?_, ?_, ?_⟩
+      · show (execR stB [.add dst dst next]).env = env
+        simp [execR, execRInstr, henv2]
+      · show (execR stB [.add dst dst next]).regs dst =
+            sEval env (.add a b)
+        simp [execR, execRInstr, rUpdate, sEval,
+          hdstB, hnextB]
+      · intro r hr hrnext
+        show (execR stB [.add dst dst next]).regs r =
+          regs r
+        have h1 : (execR stB [.add dst dst next]).regs r =
+            stB.regs r := by
+          simp [execR, execRInstr, rUpdate, hr]
+        rw [h1, hframe2 r (Nat.ne_of_lt hrnext)
+            (Nat.lt_succ_of_lt hrnext)]
+        exact hframe1 r hr hrnext
+  | sub a b iha ihb =>
+      simp only [compileR]
+      obtain ⟨henv1, hdst1, hframe1⟩ :=
+        iha env regs dst next halloc
+      rw [execR_append, execR_append,
+        rstate_eta _ env henv1]
+      obtain ⟨henv2, hdst2, hframe2⟩ :=
+        ihb env (execR ⟨env, regs⟩
+          (compileR a dst next)).regs
+          next (next + 1) (Nat.lt_succ_self next)
+      have hdstA : (execR ⟨env, regs⟩
+          (compileR a dst next)).regs dst =
+          sEval env a := hdst1
+      obtain ⟨stB, hstB⟩ : ∃ stB, stB =
+          execR ⟨env, (execR ⟨env, regs⟩
+            (compileR a dst next)).regs⟩
+            (compileR b next (next + 1)) := ⟨_, rfl⟩
+      rw [← hstB] at henv2 hdst2 hframe2 ⊢
+      have hdstB : stB.regs dst = sEval env a := by
+        rw [hframe2 dst (Nat.ne_of_lt halloc)
+          (Nat.lt_succ_of_lt halloc)]
+        exact hdstA
+      have hnextB : stB.regs next = sEval env b := hdst2
+      refine ⟨?_, ?_, ?_⟩
+      · show (execR stB [.sub dst dst next]).env = env
+        simp [execR, execRInstr, henv2]
+      · show (execR stB [.sub dst dst next]).regs dst =
+            sEval env (.sub a b)
+        simp [execR, execRInstr, rUpdate, sEval,
+          hdstB, hnextB]
+      · intro r hr hrnext
+        show (execR stB [.sub dst dst next]).regs r =
+          regs r
+        have h1 : (execR stB [.sub dst dst next]).regs r =
+            stB.regs r := by
+          simp [execR, execRInstr, rUpdate, hr]
+        rw [h1, hframe2 r (Nat.ne_of_lt hrnext)
+            (Nat.lt_succ_of_lt hrnext)]
+        exact hframe1 r hr hrnext
+  | mul a b iha ihb =>
+      simp only [compileR]
+      obtain ⟨henv1, hdst1, hframe1⟩ :=
+        iha env regs dst next halloc
+      rw [execR_append, execR_append,
+        rstate_eta _ env henv1]
+      obtain ⟨henv2, hdst2, hframe2⟩ :=
+        ihb env (execR ⟨env, regs⟩
+          (compileR a dst next)).regs
+          next (next + 1) (Nat.lt_succ_self next)
+      have hdstA : (execR ⟨env, regs⟩
+          (compileR a dst next)).regs dst =
+          sEval env a := hdst1
+      obtain ⟨stB, hstB⟩ : ∃ stB, stB =
+          execR ⟨env, (execR ⟨env, regs⟩
+            (compileR a dst next)).regs⟩
+            (compileR b next (next + 1)) := ⟨_, rfl⟩
+      rw [← hstB] at henv2 hdst2 hframe2 ⊢
+      have hdstB : stB.regs dst = sEval env a := by
+        rw [hframe2 dst (Nat.ne_of_lt halloc)
+          (Nat.lt_succ_of_lt halloc)]
+        exact hdstA
+      have hnextB : stB.regs next = sEval env b := hdst2
+      refine ⟨?_, ?_, ?_⟩
+      · show (execR stB [.mul dst dst next]).env = env
+        simp [execR, execRInstr, henv2]
+      · show (execR stB [.mul dst dst next]).regs dst =
+            sEval env (.mul a b)
+        simp [execR, execRInstr, rUpdate, sEval,
+          hdstB, hnextB]
+      · intro r hr hrnext
+        show (execR stB [.mul dst dst next]).regs r =
+          regs r
+        have h1 : (execR stB [.mul dst dst next]).regs r =
+            stB.regs r := by
+          simp [execR, execRInstr, rUpdate, hr]
+        rw [h1, hframe2 r (Nat.ne_of_lt hrnext)
+            (Nat.lt_succ_of_lt hrnext)]
+        exact hframe1 r hr hrnext
+  | neg a iha =>
+      simp only [compileR]
+      rw [execR_append]
+      obtain ⟨henv1, hdst1, hframe1⟩ :=
+        iha env regs dst next halloc
+      obtain ⟨stA, hstA⟩ : ∃ stA, stA =
+          execR ⟨env, regs⟩ (compileR a dst next) :=
+        ⟨_, rfl⟩
+      rw [← hstA] at henv1 hdst1 hframe1 ⊢
+      refine ⟨?_, ?_, ?_⟩
+      · show (execR stA [.neg dst dst]).env = env
+        simp [execR, execRInstr, henv1]
+      · show (execR stA [.neg dst dst]).regs dst =
+            sEval env (.neg a)
+        simp [execR, execRInstr, rUpdate, sEval, hdst1]
+      · intro r hr hrnext
+        show (execR stA [.neg dst dst]).regs r = regs r
+        have h1 : (execR stA [.neg dst dst]).regs r =
+            stA.regs r := by
+          simp [execR, execRInstr, rUpdate, hr]
+        rw [h1]
+        exact hframe1 r hr hrnext
+  | letIn a b iha ihb =>
+      simp only [compileR]
+      rw [execR_append, execR_append, execR_append]
+      obtain ⟨henv1, hdst1, hframe1⟩ :=
+        iha env regs next (next + 1)
+          (Nat.lt_succ_self next)
+      obtain ⟨stA, hstA⟩ : ∃ stA, stA =
+          execR ⟨env, regs⟩
+            (compileR a next (next + 1)) := ⟨_, rfl⟩
+      rw [← hstA] at henv1 hdst1 hframe1 ⊢
+      have hbind : execR stA [.bind next] =
+          ⟨sEval env a :: env, stA.regs⟩ := by
+        simp [execR, execRInstr, henv1, hdst1]
+      rw [hbind]
+      obtain ⟨henv2, hdst2, hframe2⟩ :=
+        ihb (sEval env a :: env) stA.regs dst
+          (next + 1) (Nat.lt_succ_of_lt halloc)
+      obtain ⟨stB, hstB⟩ : ∃ stB, stB =
+          execR ⟨sEval env a :: env, stA.regs⟩
+            (compileR b dst (next + 1)) := ⟨_, rfl⟩
+      rw [← hstB] at henv2 hdst2 hframe2 ⊢
+      refine ⟨?_, ?_, ?_⟩
+      · show (execR stB [.unbind]).env = env
+        have : stB.env = sEval env a :: env := henv2
+        simp [execR, execRInstr, this]
+      · show (execR stB [.unbind]).regs dst =
+            sEval env (.letIn a b)
+        have hregs : (execR stB [.unbind]).regs =
+            stB.regs := by
+          simp [execR, execRInstr, henv2]
+        rw [hregs, hdst2]
+        rfl
+      · intro r hr hrnext
+        show (execR stB [.unbind]).regs r = regs r
+        have hregs : (execR stB [.unbind]).regs =
+            stB.regs := by
+          simp [execR, execRInstr, henv2]
+        rw [hregs, hframe2 r hr (Nat.lt_succ_of_lt hrnext)]
+        exact hframe1 r (Nat.ne_of_lt hrnext)
+          (Nat.lt_succ_of_lt hrnext)
+
+/-- The two backend shapes agree: on every program in
+    the subset, the stack lowering's pushed value is
+    the register lowering's destination value — both
+    are the source value, so the backends cannot
+    disagree with each other where both are modelled. -/
+theorem backends_agree (e : SExpr) (env : List Int)
+    (regs : Nat → Int) :
+    (exec ⟨env, []⟩ (compile e)).stack =
+      [(execR ⟨env, regs⟩ (compileR e 0 1)).regs 0] := by
+  rw [compile_program_preserves]
+  obtain ⟨_, hdst, _⟩ :=
+    compileR_preserves e env regs 0 1 (by decide)
+  rw [hdst]
+
+/-- The register example: `let x = 6 in x * 7 - 2`
+    compiles to registers and executes to 40 in the
+    destination, agreeing with the stack shape. -/
+theorem register_backend_example :
+    (execR ⟨[], fun _ => 0⟩
+      (compileR (.letIn (.lit 6)
+        (.sub (.mul (.var 0) (.lit 7)) (.lit 2)))
+        0 1)).regs 0 = 40 := by
+  obtain ⟨_, hdst, _⟩ :=
+    compileR_preserves _ [] (fun _ => 0) 0 1 (by decide)
+  rw [hdst]
+  decide
 
 end XPhageCore

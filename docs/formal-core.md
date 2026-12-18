@@ -486,8 +486,16 @@ What this is not:
   variables, arithmetic and `let`: executing the compiled code
   pushes exactly the source value and restores the environment,
   for every expression, environment and stack, so fragments
-  compose. The full instruction set, control flow, aggregates,
-  the LLVM/Lysogen backends and the C++ emitter are outside it.
+  compose. The register-backend core mechanizes the second
+  shape over the same subset — a three-address register
+  machine with watermark allocation, the LLVM/Lysogen
+  lowering shape: the destination register ends holding the
+  source value, every other register below the watermark is
+  untouched (the frame condition), the environment is
+  restored, and the two backend shapes are proved to agree
+  on every program in the subset. The full instruction sets,
+  control flow, aggregates, calls, and the real LLVM,
+  Lysogen and C++ emitters are outside it.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 

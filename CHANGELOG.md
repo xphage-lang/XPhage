@@ -25,6 +25,19 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: backend preservation now covers a
+  second backend shape — a three-address register
+  machine with watermark allocation (the LLVM/Lysogen
+  lowering shape) over literals, variables,
+  arithmetic and `let`: the destination register ends
+  holding the source value, other registers below the
+  watermark are untouched, the environment is
+  restored, and the register and stack shapes are
+  proved to agree on every program in the subset —
+  with no `sorry`. Still a subset: control flow,
+  aggregates, calls and the real LLVM/Lysogen/C++
+  emitters are not modelled; not a verified compiler.
+
 - Nexus coherence is enforced: a duplicate
   `impl Nexus for Type` is now rejected by the
   analyzer as XP2022 with a merge-or-delete hint,
