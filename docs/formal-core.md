@@ -328,8 +328,17 @@ What this is:
   step omits RC11's program-order prefix. Real OS
   threads, consume,
   relaxed/SC atomics in the surface, lock
-  fairness/deadlock are not modelled, and no full
-  DRF-SC theorem is claimed. Panic propagation is
+  fairness/deadlock are not modelled. The DRF-SC
+  core mechanizes the race definition and the
+  visibility half of data-race-free sequential
+  consistency (Adve & Hill 1990; Boehm & Adve,
+  PLDI 2008): race-free executions order every
+  conflicting plain pair by happens-before and
+  coherence makes modification order agree, while
+  message passing's data pair is race-free under
+  release/acquire and racy without it. The full
+  DRF-SC theorem over arbitrary programs is not
+  claimed. Panic propagation is
   mechanized as abrupt termination (exit 101, no
   unwinding): division/modulo by zero and the
   `INT64_MIN / -1` overflow panic, a panicking

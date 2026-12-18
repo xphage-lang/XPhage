@@ -14316,4 +14316,148 @@ theorem rcStoreBufferingScFenceFull {G : RCExec}
   exact hG.sc_full_acyclic f1 (.trans e1 e2)
 
 
+
+/- ── DRF-SC core: races and race-free visibility ──
+   Data-race-free sequential consistency (Adve &
+   Hill 1990; Boehm & Adve, PLDI 2008) is the
+   guarantee the surface is built on: plain data
+   guarded by acquire/release atomics, with no
+   relaxed ordering offered, so a correctly
+   synchronized program never races and observes
+   sequentially consistent behaviour.  This core
+   mechanizes the race definition and the
+   visibility half of the theorem: in a race-free
+   execution every pair of conflicting plain
+   accesses from different threads is
+   happens-before comparable, and coherence then
+   gives SC-like visibility — modification order
+   agrees with happens-before and no read sees a
+   value a happens-before-earlier write overwrote.
+   The message-passing shape is proved race-free
+   under release/acquire and racy without the
+   synchronizing edge.  Not claimed: the full
+   DRF-SC theorem (constructing one SC total order
+   for an arbitrary race-free program), which needs
+   the program semantics, not just execution
+   graphs. -/
+
+/-- Conflicting accesses: same location, at least
+    one a write. -/
+def rcConflict (G : RCExec) (a b : Nat) : Prop :=
+  (G.lab a).loc = (G.lab b).loc ∧ a ≠ b ∧
+  (rcIsWrite (G.lab a) ∨ rcIsWrite (G.lab b))
+
+/-- A data race: conflicting plain accesses from
+    different threads, unordered by happens-before
+    either way.  Atomic accesses never race — they
+    are the synchronization mechanism. -/
+def rcRace (G : RCExec) (a b : Nat) : Prop :=
+  rcConflict G a b ∧
+  (G.lab a).tid ≠ (G.lab b).tid ∧
+  (G.lab a).mode = .plain ∧ (G.lab b).mode = .plain ∧
+  ¬ rcHb G a b ∧ ¬ rcHb G b a
+
+def rcRaceFree (G : RCExec) : Prop :=
+  ∀ a b, ¬ rcRace G a b
+
+/-- Happens-before-ordered accesses never race, in
+    either direction. -/
+theorem rcHb_no_race {G : RCExec} {a b : Nat}
+    (h : rcHb G a b) : ¬ rcRace G a b ∧
+    ¬ rcRace G b a :=
+  ⟨fun r => r.2.2.2.2.1 h, fun r => r.2.2.2.2.2 h⟩
+
+/-- Atomic accesses never race: if either side is
+    not plain, the pair is not a race.  This is why
+    the surface's acquire/release flags can guard
+    plain data. -/
+theorem rcAtomic_no_race {G : RCExec} {a b : Nat}
+    (h : (G.lab a).mode ≠ .plain ∨
+      (G.lab b).mode ≠ .plain) :
+    ¬ rcRace G a b := by
+  intro r
+  rcases h with h | h
+  · exact h r.2.2.1
+  · exact h r.2.2.2.1
+
+/-- The DRF half: in a race-free execution,
+    conflicting plain accesses from different
+    threads are happens-before comparable. -/
+theorem rcRaceFree_comparable {G : RCExec}
+    (hdrf : rcRaceFree G) {a b : Nat}
+    (hconf : rcConflict G a b)
+    (htid : (G.lab a).tid ≠ (G.lab b).tid)
+    (ha : (G.lab a).mode = .plain)
+    (hb : (G.lab b).mode = .plain) :
+    rcHb G a b ∨ rcHb G b a := by
+  by_cases h : rcHb G a b
+  · exact Or.inl h
+  · by_cases h2 : rcHb G b a
+    · exact Or.inr h2
+    · exact absurd ⟨hconf, htid, ha, hb, h, h2⟩
+        (hdrf a b)
+
+/-- The SC-visibility half, packaged: in a
+    consistent race-free execution, two conflicting
+    plain writes from different threads are
+    modification-ordered the way happens-before
+    orders them — the SC order restricted to this
+    location agrees with the program's
+    synchronization. -/
+theorem rcDrfSc_write_order {G : RCExec}
+    (hG : RCConsistent G) (hdrf : rcRaceFree G)
+    {a b : Nat}
+    (hwa : rcIsWrite (G.lab a))
+    (hwb : rcIsWrite (G.lab b))
+    (hloc : (G.lab a).loc = (G.lab b).loc)
+    (hne : a ≠ b)
+    (htid : (G.lab a).tid ≠ (G.lab b).tid)
+    (ha : (G.lab a).mode = .plain)
+    (hb : (G.lab b).mode = .plain) :
+    (rcHb G a b ∧ G.mo a b) ∨
+    (rcHb G b a ∧ G.mo b a) := by
+  rcases rcRaceFree_comparable hdrf
+      ⟨hloc, hne, Or.inl hwa⟩ htid ha hb with h | h
+  · exact Or.inl ⟨h, rcCoWW hG h hwa hwb hloc hne⟩
+  · exact Or.inr ⟨h, rcCoWW hG h hwb hwa hloc.symm
+      (Ne.symm hne)⟩
+
+/-- Message passing is race-free on its data pair
+    under release/acquire: the plain data write
+    happens-before the plain data read through the
+    flag, so they cannot race — and by coherence
+    the read cannot see the stale value.  Remove
+    the synchronizing edge and the same pair is
+    exactly a race (next theorem). -/
+theorem rcMp_data_no_race {G : RCExec}
+    {dw fw fr dr : Nat}
+    (hpo1 : G.po dw fw) (hpo2 : G.po fr dr)
+    (hrf : G.rf fw fr)
+    (hww : rcIsWrite (G.lab fw))
+    (hrel : rcReleases (G.lab fw))
+    (hacq : rcAcquires (G.lab fr)) :
+    ¬ rcRace G dw dr ∧ ¬ rcRace G dr dw := by
+  have hhb : rcHb G dw dr :=
+    .trans (.trans (.base (Or.inl hpo1))
+      (.base (Or.inr
+        (rcSw_direct hrf hww hrel hacq))))
+      (.base (Or.inl hpo2))
+  exact rcHb_no_race hhb
+
+/-- Without synchronization the same shape races:
+    conflicting plain accesses, different threads,
+    no happens-before either way is a race by
+    definition — the outcome DRF-SC makes the
+    programmer's responsibility, and the one the
+    surface's guard discipline exists to prevent. -/
+theorem rcUnsync_is_race {G : RCExec} {a b : Nat}
+    (hconf : rcConflict G a b)
+    (htid : (G.lab a).tid ≠ (G.lab b).tid)
+    (ha : (G.lab a).mode = .plain)
+    (hb : (G.lab b).mode = .plain)
+    (h1 : ¬ rcHb G a b) (h2 : ¬ rcHb G b a) :
+    rcRace G a b :=
+  ⟨hconf, htid, ha, hb, h1, h2⟩
+
+
 end XPhageCore

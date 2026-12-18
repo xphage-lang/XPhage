@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the DRF-SC core is mechanized —
+  the data-race definition (conflicting plain
+  accesses, different threads, happens-before
+  unordered), race-free executions ordering every
+  conflicting plain pair by happens-before, and
+  coherence giving SC-like visibility for those
+  pairs; message passing's data pair is proved
+  race-free under release/acquire and racy without
+  synchronization — with no `sorry`. The full
+  DRF-SC theorem over arbitrary programs is not
+  claimed.
+
 - Formal core: the RC11 SC order is now mechanized
   in its full form — `scb`, `pscbase` and `pscF`
   exactly as Lahav et al. (PLDI 2017) define them,
