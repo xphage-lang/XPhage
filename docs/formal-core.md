@@ -245,7 +245,19 @@ What this is:
   wildcard or a duplicated tag is not useful against
   the arms above it, an uncovered tag is — in the flat
   constructor case; nested-pattern usefulness and
-  witness printing are not modelled. A flux cell is a
+  witness printing are not modelled. The ownership
+  checker core mechanizes the live/moved discipline:
+  use-after-move and double-move are rejected
+  (XP3001), reinitialising a moved binding restores
+  it without touching other bindings, a branch join
+  keeps a binding live exactly when both arms do, a
+  loop body moving an outer binding kills it at the
+  join (the XP3004 shape), and the XP3002 call
+  conflict is aliasing-XOR-mutability within one
+  call — shared `ref` arguments never conflict, a
+  `mut_ref` beside anything naming the same binding
+  does. Partial moves, field places and per-point
+  loan liveness are not modelled. A flux cell is a
   behaviour sampled at
   assignment points (Elliott & Hudak, ICFP 1997) and the
   observer is the one-step demanded-dependency walk
@@ -277,7 +289,8 @@ What this is not:
   checker core above, flux beyond the cell/observer/batch/
   XP3015 checker core above, Send/Sync beyond the
   summary-algebra core above, exhaustiveness beyond
-  the flat constructor core above, and the rest of
+  the flat constructor core above, ownership beyond
+  the live/moved checker core above, and the rest of
   XPhage are outside the core. Their safety rests on the
   compiler's checks and the golden/native test suites, not on
   this document.

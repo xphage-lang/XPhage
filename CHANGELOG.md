@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: the Lean fragment now mechanizes the
+  ownership checker core — use-after-move and
+  double-move rejected (XP3001), reinitialisation
+  restores a moved binding, branch join live exactly
+  when both arms live, a loop move kills at the join
+  (XP3004), and the XP3002 aliasing-XOR-mutability
+  call conflict — with no `sorry`. Still a fragment:
+  partial moves and field places are not modelled,
+  and this is not a whole-language proof.
+
 - Region inference for tuple-element closure chains:
   a tuple element's field summaries key by index path
   (`0.score`), so `t.0.score(users)`, an extracted
