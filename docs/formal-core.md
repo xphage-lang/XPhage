@@ -263,9 +263,24 @@ What this is:
   race (the predicate is not vacuous — the shape
   XP3015/XP3016/XP3019 reject), and atomic
   increments on one cell commute with both landing
-  (the synchronized case). Real OS threads, the
-  weak-memory model, lock fairness/deadlock and
-  panic propagation are not modelled. The
+  (the synchronized case). The happens-before core
+  mechanizes the ordering discipline behind that
+  store: program order, spawn, join and mutex
+  release-to-acquire edges, closed transitively
+  (Lamport 1978); every edge goes forward in the
+  execution, so the relation is acyclic and an
+  execution respecting it is a sequentially
+  consistent witness; spawn/join and mutex critical
+  sections order the accesses around them, so
+  protected conflicting accesses do not race; and in
+  a race-free execution every conflicting pair is
+  happens-before ordered consistently with the
+  execution — the DRF-SC shape (Adve & Hill 1990;
+  local DRF for relaxed accesses, Cho et al., PLDI
+  2021) at fragment level. Real OS threads, the
+  weak-memory model, relaxed atomics, lock
+  fairness/deadlock and panic propagation are not
+  modelled, and no full DRF-SC theorem is claimed. The
   generic-parameter core mechanizes the trusted-leaf
   judgement: substitution over type shapes (identity
   and composition laws) and the summary substitution
@@ -414,7 +429,7 @@ What this is not:
   (typed `EchoAgg` results; cancellation only as the
   two-child token core above; channels only as the
   bounded int queue core above, thread semantics
-  only as the interleaving/race core above),
+  only as the interleaving/race and happens-before cores above),
   FFI beyond the contract/guard core above (the foreign
   implementation itself is trusted, never verified),
   handles beyond the `World<int>` core above,

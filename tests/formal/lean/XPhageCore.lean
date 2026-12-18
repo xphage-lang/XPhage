@@ -10321,4 +10321,233 @@ theorem monomorphization_example :
   · intro n
     rfl
 
+
+
+/- ── Thread happens-before core ──
+   The thread-semantics core above interleaves actions
+   over a sequentially consistent store.  This core is
+   the ordering discipline that makes that store the
+   right model for race-free programs: happens-before
+   (Lamport, "Time, clocks, and the ordering of
+   events in a distributed system", CACM 1978).
+   Program order, spawn (everything before the spawn
+   happens-before the child), join (everything in the
+   child happens-before what follows the join) and
+   mutex release-to-acquire are the synchronizing
+   edges; happens-before is their transitive closure.
+   A data race is two conflicting accesses — same
+   cell, at least one a write, different threads —
+   with no happens-before order either way.  Proved:
+   every happens-before edge goes forward in the
+   execution, so the relation is acyclic and any
+   execution order respecting it is a sequentially
+   consistent witness; spawn/join order the parent
+   and child accesses around them; mutex-protected
+   critical sections are ordered, so accesses inside
+   them do not race.  This is the DRF-SC shape — a
+   data-race-free program has sequentially consistent
+   behaviour (Adve & Hill, "Weak ordering", ISCA
+   1990; the local DRF guarantee mechanized for
+   relaxed accesses by Cho et al., PLDI 2021) — at
+   fragment level only: no weak-memory model, no
+   relaxed atomics, no real OS threads are claimed. -/
+
+/-- One thread event in an execution: a cell access,
+    a spawn/join of a child thread, or a mutex
+    acquire/release. -/
+inductive EvKind where
+  | read (cell : Nat)
+  | write (cell : Nat)
+  | spawn (child : Nat)
+  | join (child : Nat)
+  | acquire (mutex : Nat)
+  | release (mutex : Nat)
+  deriving DecidableEq, Repr
+
+structure Ev where
+  tid : Nat
+  kind : EvKind
+  deriving DecidableEq, Repr
+
+/-- Happens-before over positions in one execution:
+    reflexive-transitive closure of program order,
+    spawn, join and mutex release-to-acquire edges.
+    Edges only ever point forward in the execution. -/
+inductive HB (evs : List Ev) : Nat → Nat → Prop where
+  | refl (i : Nat) : HB evs i i
+  | trans {i j k : Nat} :
+      HB evs i j → HB evs j k → HB evs i k
+  | prog {i j : Nat} {a b : Ev}
+      (hi : evs[i]? = some a) (hj : evs[j]? = some b)
+      (htid : a.tid = b.tid) (hlt : i < j) :
+      HB evs i j
+  | spawn {i j : Nat} {a b : Ev} {child : Nat}
+      (hi : evs[i]? = some a) (hj : evs[j]? = some b)
+      (hkind : a.kind = .spawn child)
+      (htid : b.tid = child) (hlt : i < j) :
+      HB evs i j
+  | join {i j : Nat} {a b : Ev} {child : Nat}
+      (hi : evs[i]? = some a) (hj : evs[j]? = some b)
+      (hkind : b.kind = .join child)
+      (htid : a.tid = child) (hlt : i < j) :
+      HB evs i j
+  | mutex {i j : Nat} {a b : Ev} {m : Nat}
+      (hi : evs[i]? = some a) (hj : evs[j]? = some b)
+      (hrel : a.kind = .release m)
+      (hacq : b.kind = .acquire m) (hlt : i < j) :
+      HB evs i j
+
+/-- Happens-before never goes backward: if `i`
+    happens-before `j` in an execution, `i` is not
+    after `j`.  Hence no cycles — an execution order
+    can always respect every edge, which is the
+    sequentially consistent witness. -/
+theorem hb_le {evs : List Ev} {i j : Nat}
+    (h : HB evs i j) : i ≤ j := by
+  induction h with
+  | refl i => exact Nat.le_refl i
+  | trans _ _ ih1 ih2 => exact Nat.le_trans ih1 ih2
+  | prog _ _ _ hlt => exact Nat.le_of_lt hlt
+  | spawn _ _ _ _ hlt => exact Nat.le_of_lt hlt
+  | join _ _ _ _ hlt => exact Nat.le_of_lt hlt
+  | mutex _ _ _ _ hlt => exact Nat.le_of_lt hlt
+
+theorem hb_antisymm {evs : List Ev} {i j : Nat}
+    (h1 : HB evs i j) (h2 : HB evs j i) : i = j :=
+  Nat.le_antisymm (hb_le h1) (hb_le h2)
+
+/-- Conflicting accesses: same cell, at least one a
+    write, different threads. -/
+def evCell : EvKind → Option Nat
+  | .read c => some c
+  | .write c => some c
+  | _ => none
+
+def evIsWrite : EvKind → Bool
+  | .write _ => true
+  | _ => false
+
+def conflicting (a b : Ev) : Prop :=
+  a.tid ≠ b.tid ∧
+  ∃ c, evCell a.kind = some c ∧
+    evCell b.kind = some c ∧
+    (evIsWrite a.kind = true ∨
+      evIsWrite b.kind = true)
+
+/-- A data race: conflicting accesses with no
+    happens-before order in either direction. -/
+def dataRace (evs : List Ev) (i j : Nat) : Prop :=
+  ∃ a b, evs[i]? = some a ∧ evs[j]? = some b ∧
+    conflicting a b ∧ ¬ HB evs i j ∧ ¬ HB evs j i
+
+/-- Ordered conflicting accesses do not race: one
+    happens-before edge either way is enough. -/
+theorem hb_ordered_no_race {evs : List Ev}
+    {i j : Nat} (h : HB evs i j) :
+    ¬ dataRace evs i j := by
+  intro hr
+  obtain ⟨_, _, _, _, _, hnot, _⟩ := hr
+  exact hnot h
+
+/-- Spawn orders the parent before the child: a
+    parent access before the spawn happens-before a
+    child access after it. -/
+theorem spawn_orders {evs : List Ev}
+    {i s j : Nat} {a p b : Ev} {child : Nat}
+    (hi : evs[i]? = some a) (hs : evs[s]? = some p)
+    (hj : evs[j]? = some b)
+    (hparent : a.tid = p.tid)
+    (hkind : p.kind = .spawn child)
+    (htid : b.tid = child)
+    (h1 : i < s) (h2 : s < j) :
+    HB evs i j ∧ ¬ dataRace evs i j := by
+  have hhb : HB evs i j :=
+    HB.trans (HB.prog hi hs hparent h1)
+      (HB.spawn hs hj hkind htid h2)
+  exact ⟨hhb, hb_ordered_no_race hhb⟩
+
+/-- Join orders the child before the parent: a child
+    access before the join happens-before a parent
+    access after it. -/
+theorem join_orders {evs : List Ev}
+    {i s j : Nat} {a p b : Ev} {child : Nat}
+    (hi : evs[i]? = some a) (hs : evs[s]? = some p)
+    (hj : evs[j]? = some b)
+    (hkind : p.kind = .join child)
+    (htid : a.tid = child)
+    (hparent : p.tid = b.tid)
+    (h1 : i < s) (h2 : s < j) :
+    HB evs i j ∧ ¬ dataRace evs i j := by
+  have hhb : HB evs i j :=
+    HB.trans (HB.join hi hs hkind htid h1)
+      (HB.prog hs hj hparent h2)
+  exact ⟨hhb, hb_ordered_no_race hhb⟩
+
+/-- Mutex critical sections are ordered: an access
+    before a release happens-before an access after
+    the next acquire of the same mutex, so protected
+    accesses — even conflicting ones — do not race.
+    This is the synchronization the surface mutex
+    provides, at fragment level. -/
+theorem mutex_orders {evs : List Ev}
+    {i r q j : Nat} {a rel acq b : Ev} {m : Nat}
+    (hi : evs[i]? = some a) (hr : evs[r]? = some rel)
+    (hq : evs[q]? = some acq) (hj : evs[j]? = some b)
+    (h1tid : a.tid = rel.tid)
+    (hrel : rel.kind = .release m)
+    (hacq : acq.kind = .acquire m)
+    (h2tid : acq.tid = b.tid)
+    (h1 : i < r) (h2 : r < q) (h3 : q < j) :
+    HB evs i j ∧ ¬ dataRace evs i j := by
+  have hhb : HB evs i j :=
+    HB.trans (HB.prog hi hr h1tid h1)
+      (HB.trans (HB.mutex hr hq hrel hacq h2)
+        (HB.prog hq hj h2tid h3))
+  exact ⟨hhb, hb_ordered_no_race hhb⟩
+
+/-- The DRF-SC shape, fragment form: in a race-free
+    execution every conflicting pair is ordered by
+    happens-before one way or the other, and that
+    order agrees with the execution order — so the
+    execution itself is a sequentially consistent
+    witness for the program.  (The full DRF-SC
+    theorem over a weak-memory model is not claimed;
+    this is its ordering core.) -/
+theorem drf_sc_shape {evs : List Ev}
+    (hdrf : ∀ i j, ¬ dataRace evs i j)
+    {i j : Nat} {a b : Ev}
+    (hi : evs[i]? = some a) (hj : evs[j]? = some b)
+    (hconf : conflicting a b) :
+    (HB evs i j ∧ i ≤ j) ∨ (HB evs j i ∧ j ≤ i) := by
+  by_cases h1 : HB evs i j
+  · exact Or.inl ⟨h1, hb_le h1⟩
+  · by_cases h2 : HB evs j i
+    · exact Or.inr ⟨h2, hb_le h2⟩
+    · exact absurd ⟨a, b, hi, hj, hconf, h1, h2⟩
+        (hdrf i j)
+
+/-- The happens-before example: parent writes, spawns
+    child 1, child reads under a mutex the parent
+    released, parent joins — every conflicting pair
+    is ordered, nothing races. -/
+theorem happens_before_example :
+    let evs : List Ev :=
+      [⟨0, .acquire 0⟩, ⟨0, .write 7⟩,
+       ⟨0, .release 0⟩, ⟨0, .spawn 1⟩,
+       ⟨1, .acquire 0⟩, ⟨1, .read 7⟩,
+       ⟨1, .release 0⟩, ⟨0, .join 1⟩]
+    HB evs 1 5 ∧ ¬ dataRace evs 1 5 ∧
+    HB evs 5 7 := by
+  refine ⟨?_, ?_, ?_⟩
+  · exact (mutex_orders (m := 0) (i := 1) (r := 2) (q := 4) (j := 5) (a := ⟨0, .write 7⟩) (rel := ⟨0, .release 0⟩) (acq := ⟨1, .acquire 0⟩) (b := ⟨1, .read 7⟩)
+      (by rfl) (by rfl) (by rfl) (by rfl)
+      rfl rfl rfl rfl (by decide) (by decide)
+      (by decide)).1
+  · exact (mutex_orders (m := 0) (i := 1) (r := 2) (q := 4) (j := 5) (a := ⟨0, .write 7⟩) (rel := ⟨0, .release 0⟩) (acq := ⟨1, .acquire 0⟩) (b := ⟨1, .read 7⟩)
+      (by rfl) (by rfl) (by rfl) (by rfl)
+      rfl rfl rfl rfl (by decide) (by decide)
+      (by decide)).2
+  · exact HB.join (by rfl) (by rfl) rfl rfl
+      (by decide)
+
 end XPhageCore

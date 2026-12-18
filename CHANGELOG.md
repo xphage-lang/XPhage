@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: thread happens-before is mechanized —
+  program order, spawn, join and mutex
+  release-to-acquire edges closed transitively,
+  acyclicity, spawn/join and critical-section
+  ordering so protected accesses do not race, and
+  the DRF-SC shape (race-free conflicting pairs are
+  ordered consistently with the execution) — with no
+  `sorry`. Still a fragment: real OS threads, weak
+  memory and relaxed atomics are not modelled, and
+  no full DRF-SC theorem is claimed.
 - Formal core: generic bounds and monomorphization
   are mechanized over the generic-parameter shapes —
   a bound is a required Send/Sync pair, the
