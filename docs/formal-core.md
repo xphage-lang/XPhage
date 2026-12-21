@@ -213,7 +213,46 @@ What this is:
   idempotent and no transition resurrects a guard; the
   declared-specification boundary of VeriFFI, Korkut,
   Stark & Appel, POPL 2025, with only the XPhage side
-  mechanized), and the tri-modular assembly and flux
+  mechanized), and the trusted-foreign core: foreign
+  code modelled as a function on the cell store
+  returning a descriptor (pointer, length, tag,
+  capsule bound, liveness) over one lent buffer, in
+  the contract terms of the Rustonomicon's FFI and
+  unsafe chapters and RustBelt's verification
+  condition (Jung, Jourdan, Krebbers & Dreyer, POPL
+  2018). Honest foreign code — no write outside the
+  lent buffer, nonnull in-buffer return, length
+  within capacity, expected tag, bound within the
+  caller's depth, live result — preserves safety,
+  reads within its length stay in the lent region,
+  and honest calls compose. Lying foreign code
+  breaks each clause in a concrete counterexample
+  (null, over-capacity and negative length, wrong
+  tag, too-deep bound, private-cell alias,
+  undeclared private mutation behind a valid
+  return), so the unconditional claim and the
+  contract-alone claim are proved false, not merely
+  unproved. Boundary checks recover the descriptor
+  half exactly: the `ffi_require_len` /
+  `ffi_require_nonnull_word` pre-checks prevent the
+  call and leave the store unchanged, post-return
+  validation accepts precisely the descriptors
+  satisfying the checked clauses for any foreign
+  function and never falsely rejects an honest one,
+  and the XPhage-side guarantees (XP3010 zone
+  placement, XP3014 no mutable alias, XP3017
+  flagging, the revoked callback guard) survive
+  because they never depended on foreign behaviour.
+  What checks cannot recover is proved too:
+  undeclared mutation is not rolled back, a dangling
+  result passes descriptor validation, wrong
+  contents in the lent buffer are safety-honest but
+  functionally wrong, and nonnull is not valid.
+  Foreign code that never returns, crashes,
+  overwrites code or stack, or races from its own
+  threads is outside the model and stays trusted,
+  declared and counted by XP3017/XP3018 and
+  `--unsafe-report`), and the tri-modular assembly and flux
   cores: assembly accepts only when every body matches
   a declared signature (XP2021) and sibling layers merge
   with no name collision, with checker soundness and
@@ -352,7 +391,9 @@ What this is:
   the ordering — and the FFI boundary packages frame
   isolation, return-bound capsule-escape rejection
   and the no-mutable-alias capability rule; foreign
-  code remains trusted. Panic propagation is
+  code itself is the trusted-foreign core above —
+  safety conditional on honesty, the lying case
+  counterexemplified clause by clause. Panic propagation is
   mechanized as abrupt termination (exit 101, no
   unwinding): division/modulo by zero and the
   `INT64_MIN / -1` overflow panic, a panicking
@@ -562,8 +603,12 @@ What this is not:
   bounded int queue core above, thread semantics
   only as the interleaving/race, happens-before,
   release/acquire and RC11 weak-memory cores above),
-  FFI beyond the contract/guard core above (the foreign
-  implementation itself is trusted, never verified),
+  FFI beyond the contract/guard and trusted-foreign
+  cores above (the foreign implementation is never
+  verified: honesty is a hypothesis, descriptor
+  validation recovers the checked clauses only, and
+  undeclared mutation, liveness and functional
+  correctness stay trusted),
   handles beyond the `World<int>` core above,
   trust zones beyond the capability-list checker core
   above, tri-modular assembly beyond the signature/merge
