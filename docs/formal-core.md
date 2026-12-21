@@ -840,9 +840,30 @@ What this is not:
   boundary with golden fixtures for the
   same-version copy, the versioned duplicate and
   the re-export shapes. Fundamental-type
-  locality (`Vec<Local>`), covered type
-  parameters and registry verification of the
-  manifest fields are not modelled.
+  locality is now mechanized over receiver type
+  expressions (Rust Reference orphan rules; RFC
+  1023/2451): locality flows through the
+  fundamental wrappers `ref`/`mut_ref`/`Box` and
+  stops at every non-fundamental head, whose own
+  owner decides — so `Vec<Local>` and
+  `Option<Local>` are not local to `Local`'s
+  package (neither head is fundamental), a tuple
+  or bare parameter is local to nobody, and a
+  local head applied to a foreign argument is
+  local. Type locality has a unique owner, so
+  two packages definably implementing one nexus
+  for one receiver are each the nexus owner or
+  that unique owner; with neither owning the
+  nexus they must be the same package. The
+  compiler's head-only XP2023 check already
+  rejects `Vec<Local>`/`Option<Local>` (golden
+  fixtures pin both); `ref`/`mut_ref`/tuple
+  receivers do not parse in impl position today
+  and there is no builtin `Box`, so those forms
+  state the rule for the type expressions
+  themselves. Covered type parameters, nexus
+  type arguments and registry verification of
+  the manifest fields are not modelled.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 
