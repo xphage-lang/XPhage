@@ -17788,4 +17788,449 @@ theorem orphanId_fixture_shapes :
       false := by
   decide
 
+/- ── DRF-SC candidate acyclicity: what derives ──
+   Boehm & Adve, "Foundations of the C++
+   Concurrency Memory Model", PLDI 2008: a
+   data-race-free program is given sequentially
+   consistent semantics.  Lahav, Vafeiadis, Kang,
+   Hur & Dreyer, "Repairing Sequential Consistency
+   in C/C++11", PLDI 2017 (RC11): SC accesses
+   restore the interleaving semantics when the
+   program, under SC semantics, only has races on
+   SC accesses — that restriction is the DRF-SC
+   guarantee RC11 maintains.  Our `rcRaceFree` is
+   weaker: it only forbids plain-plain races, so
+   atomic accesses at weaker modes are race-free
+   here while still racing in the SC sense.  The
+   candidate orders `rcScOrder` (`hb ∪ mo ∪ fr`,
+   closed) and `rcScFullOrder` (`hb ∪ eco`,
+   closed) therefore do NOT become acyclic from
+   `RCConsistent` + `rcRaceFree` alone: the
+   exhibited relaxed store-buffering execution is
+   consistent, race-free, and candidate-cyclic
+   (hb across each thread, fr back across) — the
+   exact shape SC forbids and weaker modes allow.
+   So the total-order construction's irreflexivity
+   hypothesis cannot be discharged in general,
+   proved below rather than merely stated.
+   What does derive from the existing axioms:
+   each edge class alone is acyclic (hb and mo
+   irreflexive and antisymmetric; fr antisymmetric
+   up to the RMW self-loop, its only reflexive
+   case), one hb segment against one eco segment
+   never cycles (coherence), and the full
+   candidate orders are acyclic in the two
+   regimes the sources isolate — plain-only
+   executions (race-free, program order total
+   within a thread, no RMW; the model's po axioms
+   do not include per-thread totality, so it is an
+   explicit hypothesis, and the RMW exclusion is
+   forced by the fr self-loop) and all-SC
+   executions (every candidate edge is a psc edge,
+   rf through synchronizes-with, so psc
+   acyclicity applies; no race-freedom needed).
+   Both discharge the total-order construction's
+   hypothesis in their regime.  Still stated, not
+   claimed: acyclicity for the mixed surface
+   discipline (plain data guarded by
+   acquire/release flags, and mixed plain/SC),
+   which needs the location/mode discipline and
+   the surface-to-graph translation, not just
+   these graph axioms. -/
+
+/-- Happens-before is antisymmetric in a consistent
+    execution: no hb cycle of any length, since hb
+    is already transitively closed. -/
+theorem rcDrfSc_hb_antisymm {G : RCExec}
+    (hG : RCConsistent G) {a b : Nat}
+    (h : rcHb G a b) : ¬ rcHb G b a :=
+  fun hback => rcHb_irrefl hG a (.trans h hback)
+
+/-- Modification order is irreflexive: `mo_shape`
+    already carries distinct endpoints. -/
+theorem rcDrfSc_mo_irrefl {G : RCExec}
+    (hG : RCConsistent G) (a : Nat) :
+    ¬ G.mo a a :=
+  fun h => (hG.mo_shape h).2.2.2 rfl
+
+/-- Modification order is antisymmetric: a two-way
+    mo pair would close to a self-loop by
+    transitivity. -/
+theorem rcDrfSc_mo_antisymm {G : RCExec}
+    (hG : RCConsistent G) {a b : Nat}
+    (h : G.mo a b) : ¬ G.mo b a :=
+  fun hback => rcDrfSc_mo_irrefl hG a
+    (hG.mo_trans h hback)
+
+/-- An event that is both a read and a write is an
+    RMW — the only kind on both sides. -/
+theorem rcDrfSc_rmw_of_read_write {G : RCExec}
+    {a : Nat} (hr : rcIsRead (G.lab a))
+    (hw : rcIsWrite (G.lab a)) :
+    (G.lab a).kind = .rmw := by
+  rcases hr with h | h <;> rcases hw with h' | h'
+  · rw [h] at h'; cases h'
+  · exact h'
+  · exact h
+  · exact h
+
+/-- From-reads is reflexive only on an RMW: an RMW
+    reads from a write it modification-orders
+    after, so `fr a a` is its normal shape, and no
+    plain read or write has an fr self-loop. -/
+theorem rcDrfSc_fr_self_rmw {G : RCExec}
+    (hG : RCConsistent G) {a : Nat}
+    (h : rcFr G a a) : (G.lab a).kind = .rmw := by
+  obtain ⟨w, hrf, hmo⟩ := h
+  exact rcDrfSc_rmw_of_read_write
+    (hG.rf_shape hrf).2.1 (hG.mo_shape hmo).2.1
+
+/-- From-reads is antisymmetric up to equality:
+    `fr a b` and `fr b a` force `a = b`.  Distinct
+    endpoints would both be RMWs to one location,
+    and whichever way mo orders them, atomicity
+    forbids the intermediate write the other fr
+    edge exhibits. -/
+theorem rcDrfSc_fr_antisymm {G : RCExec}
+    (hG : RCConsistent G) {a b : Nat}
+    (h1 : rcFr G a b) (h2 : rcFr G b a) : a = b := by
+  obtain ⟨w1, hrf1, hmo1⟩ := h1
+  obtain ⟨w2, hrf2, hmo2⟩ := h2
+  have hka : (G.lab a).kind = .rmw :=
+    rcDrfSc_rmw_of_read_write
+      (hG.rf_shape hrf1).2.1 (hG.mo_shape hmo2).2.1
+  have hkb : (G.lab b).kind = .rmw :=
+    rcDrfSc_rmw_of_read_write
+      (hG.rf_shape hrf2).2.1 (hG.mo_shape hmo1).2.1
+  have hloc : (G.lab a).loc = (G.lab b).loc :=
+    (hG.rf_shape hrf1).2.2.1.symm.trans
+      (hG.mo_shape hmo1).2.2.1
+  by_cases hne : a = b
+  · exact hne
+  · exfalso
+    rcases hG.mo_total (hG.mo_shape hmo2).2.1
+        (hG.mo_shape hmo1).2.1 hloc hne with h | h
+    · exact hG.atomicity hkb hrf2 ⟨hmo2, h⟩
+    · exact hG.atomicity hka hrf1 ⟨hmo1, h⟩
+
+/-- One hb segment against one eco segment never
+    cycles: coherence is exactly that statement,
+    so any candidate cycle needs at least two hb
+    segments alternating with eco segments, as
+    store buffering has. -/
+theorem rcDrfSc_hb_eco_acyclic {G : RCExec}
+    (hG : RCConsistent G) {a b : Nat}
+    (hhb : rcHb G a b) (heco : rcEco G b a) :
+    False :=
+  hG.coherence hhb (Or.inr heco)
+
+/-- Edge form: happens-before excludes every
+    coherence edge back — no mo, fr or rf returns
+    against hb. -/
+theorem rcDrfSc_hb_no_eco_edge_back {G : RCExec}
+    (hG : RCConsistent G) {a b : Nat}
+    (hhb : rcHb G a b) :
+    ¬ (G.mo b a ∨ rcFr G b a ∨ G.rf b a) := by
+  intro hback
+  apply rcDrfSc_hb_eco_acyclic hG hhb
+  rcases hback with h | h | h
+  · exact .base (Or.inr (Or.inl h))
+  · exact .base (Or.inr (Or.inr h))
+  · exact .base (Or.inl h)
+
+/-- The candidate order is contained in the full
+    candidate order: mo and fr are eco edges, so
+    full acyclicity implies candidate acyclicity. -/
+theorem rcDrfSc_scOrder_le_full {G : RCExec}
+    {a b : Nat} (h : rcScOrder G a b) :
+    rcScFullOrder G a b := by
+  induction h with
+  | base h =>
+      rcases h with h | h | h
+      · exact .base (Or.inl h)
+      · exact rcScFullOrder_of_mo h
+      · exact rcScFullOrder_of_fr h
+  | trans _ _ ih1 ih2 => exact .trans ih1 ih2
+
+/-- The relaxed store-buffering execution is
+    race-free: every access is relaxed, and only
+    plain-plain pairs can race. -/
+theorem rcDrfSc_sbRelaxed_raceFree :
+    rcRaceFree rcSbRelaxed := by
+  intro a b h
+  have hmode : ∀ n, (rcSbRelaxed.lab n).mode =
+      .relaxed := by
+    intro n
+    rcases n with _ | _ | _ | _ | _ | _ | _ | n <;> rfl
+  have hplain : (rcSbRelaxed.lab a).mode = .plain :=
+    h.2.2.1
+  rw [hmode a] at hplain
+  cases hplain
+
+/-- The same execution is candidate-cyclic:
+    write x, read y stale, write y, read x stale —
+    hb across each thread, fr back across.  This
+    is the store-buffering cycle SC forbids. -/
+theorem rcDrfSc_sbRelaxed_scOrder_cycle :
+    rcScOrder rcSbRelaxed 1 1 := by
+  have hb12 : rcHb rcSbRelaxed 1 2 :=
+    .base (Or.inl (Or.inl ⟨rfl, rfl⟩))
+  have fr23 : rcFr rcSbRelaxed 2 3 :=
+    ⟨5, Or.inl ⟨rfl, rfl⟩, Or.inr ⟨rfl, rfl⟩⟩
+  have hb34 : rcHb rcSbRelaxed 3 4 :=
+    .base (Or.inl (Or.inr ⟨rfl, rfl⟩))
+  have fr41 : rcFr rcSbRelaxed 4 1 :=
+    ⟨0, Or.inr ⟨rfl, rfl⟩, Or.inl ⟨rfl, rfl⟩⟩
+  exact rcScOrder_trans
+    (rcScOrder_trans
+      (rcScOrder_trans (rcScOrder_of_hb hb12)
+        (rcScOrder_of_fr fr23))
+      (rcScOrder_of_hb hb34))
+    (rcScOrder_of_fr fr41)
+
+/-- Candidate acyclicity is not derivable from
+    consistency plus race-freedom alone: the
+    relaxed store-buffering execution is a
+    consistent, race-free counterexample.  The
+    missing ingredient is the sources' restriction
+    that races occur only on SC accesses, which
+    `rcRaceFree` does not express. -/
+theorem rcDrfSc_acyclic_not_derivable :
+    ¬ ∀ G : RCExec, RCConsistent G →
+      rcRaceFree G → ∀ a, ¬ rcScOrder G a a :=
+  fun h => h rcSbRelaxed rcSbRelaxed_consistent
+    rcDrfSc_sbRelaxed_raceFree 1
+    rcDrfSc_sbRelaxed_scOrder_cycle
+
+/-- The full candidate order is likewise not
+    acyclic from consistency plus race-freedom
+    alone, by the same counterexample. -/
+theorem rcDrfSc_full_acyclic_not_derivable :
+    ¬ ∀ G : RCExec, RCConsistent G →
+      rcRaceFree G → ∀ a, ¬ rcScFullOrder G a a :=
+  fun h => h rcSbRelaxed rcSbRelaxed_consistent
+    rcDrfSc_sbRelaxed_raceFree 1
+    (rcDrfSc_scOrder_le_full
+      rcDrfSc_sbRelaxed_scOrder_cycle)
+
+/-- Plain-only coherence edges are happens-before:
+    in a race-free execution where every access is
+    plain, no event is an RMW, and program order
+    is total within a thread, every eco edge goes
+    the happens-before way.  A conflicting pair is
+    comparable — by race-freedom across threads, by
+    po totality within one — and coherence forbids
+    the reverse direction against the eco edge. -/
+theorem rcDrfSc_plain_eco_hb {G : RCExec}
+    (hG : RCConsistent G) (hdrf : rcRaceFree G)
+    (hplain : ∀ e, (G.lab e).mode = .plain)
+    (hnormw : ∀ e, (G.lab e).kind ≠ .rmw)
+    (hpo : ∀ a b, a ≠ b →
+      (G.lab a).tid = (G.lab b).tid →
+      G.po a b ∨ G.po b a) :
+    ∀ a b, rcEco G a b → rcHb G a b := by
+  have key : ∀ {x y : Nat}, rcConflict G x y →
+      rcEco G x y → rcHb G x y := by
+    intro x y hconf heco
+    have hcomp : rcHb G x y ∨ rcHb G y x := by
+      by_cases htid : (G.lab x).tid = (G.lab y).tid
+      · rcases hpo x y hconf.2.1 htid with h | h
+        · exact Or.inl (.base (Or.inl h))
+        · exact Or.inr (.base (Or.inl h))
+      · exact rcRaceFree_comparable hdrf hconf htid
+          (hplain x) (hplain y)
+    rcases hcomp with h | h
+    · exact h
+    · exact False.elim
+        (rcDrfSc_hb_eco_acyclic hG h heco)
+  intro a b h
+  induction h with
+  | @base a b h =>
+      rcases h with h | h | h
+      · obtain ⟨hw, -, hloc, -, hne⟩ :=
+          hG.rf_shape h
+        exact key ⟨hloc, hne, Or.inl hw⟩
+          (.base (Or.inl h))
+      · obtain ⟨hwa, -, hloc, hne⟩ :=
+          hG.mo_shape h
+        exact key ⟨hloc, hne, Or.inl hwa⟩
+          (.base (Or.inr (Or.inl h)))
+      · obtain ⟨w, hrf, hmo⟩ := h
+        obtain ⟨-, -, hloc1, -, -⟩ := hG.rf_shape hrf
+        obtain ⟨-, hwb, hloc2, -⟩ := hG.mo_shape hmo
+        have hne : a ≠ b := by
+          intro heq
+          subst heq
+          exact hnormw a
+            (rcDrfSc_fr_self_rmw hG ⟨w, hrf, hmo⟩)
+        exact key ⟨hloc1.symm.trans hloc2, hne,
+          Or.inr hwb⟩
+          (.base (Or.inr (Or.inr ⟨w, hrf, hmo⟩)))
+  | trans _ _ ih1 ih2 => exact .trans ih1 ih2
+
+/-- Plain-only candidate acyclicity, full form:
+    every full candidate edge is happens-before,
+    so a candidate cycle would be an hb cycle.
+    The po-totality and no-RMW hypotheses are
+    explicit: the model's po axioms omit per-thread
+    totality, and an RMW's fr self-loop is a real
+    candidate cycle without the exclusion. -/
+theorem rcDrfSc_plain_scFullOrder_acyclic
+    {G : RCExec} (hG : RCConsistent G)
+    (hdrf : rcRaceFree G)
+    (hplain : ∀ e, (G.lab e).mode = .plain)
+    (hnormw : ∀ e, (G.lab e).kind ≠ .rmw)
+    (hpo : ∀ a b, a ≠ b →
+      (G.lab a).tid = (G.lab b).tid →
+      G.po a b ∨ G.po b a) :
+    ∀ a, ¬ rcScFullOrder G a a := by
+  have key : ∀ x y, rcScFullOrder G x y →
+      rcHb G x y := by
+    intro x y h
+    induction h with
+    | @base x y h =>
+        rcases h with h | h
+        · exact h
+        · exact rcDrfSc_plain_eco_hb hG hdrf hplain
+            hnormw hpo x y h
+    | trans _ _ ih1 ih2 => exact .trans ih1 ih2
+  intro a h
+  exact rcHb_irrefl hG a (key a a h)
+
+/-- Plain-only candidate acyclicity for
+    `rcScOrder` itself, through the full order. -/
+theorem rcDrfSc_plain_scOrder_acyclic
+    {G : RCExec} (hG : RCConsistent G)
+    (hdrf : rcRaceFree G)
+    (hplain : ∀ e, (G.lab e).mode = .plain)
+    (hnormw : ∀ e, (G.lab e).kind ≠ .rmw)
+    (hpo : ∀ a b, a ≠ b →
+      (G.lab a).tid = (G.lab b).tid →
+      G.po a b ∨ G.po b a) :
+    ∀ a, ¬ rcScOrder G a a :=
+  fun a h => rcDrfSc_plain_scFullOrder_acyclic hG
+    hdrf hplain hnormw hpo a
+    (rcDrfSc_scOrder_le_full h)
+
+/-- All-SC coherence edges are psc edges: mo and fr
+    directly, rf through synchronizes-with (an SC
+    write releases, an SC read acquires), closed
+    under transitivity. -/
+theorem rcDrfSc_sc_eco_psc {G : RCExec}
+    (hG : RCConsistent G)
+    (hsc : ∀ e, (G.lab e).mode = .sc) :
+    ∀ a b, rcEco G a b → rcPsc G a b := by
+  intro a b h
+  induction h with
+  | @base a b h =>
+      rcases h with h | h | h
+      · have hhb : rcHb G a b :=
+          .base (Or.inr (rcSw_direct h
+            (hG.rf_shape h).1
+            (Or.inr (Or.inr (hsc a)))
+            (Or.inr (Or.inr (hsc b)))))
+        exact .base ⟨hsc a, hsc b,
+          Or.inl (Or.inl hhb)⟩
+      · exact .base ⟨hsc a, hsc b,
+          Or.inl (Or.inr (Or.inl h))⟩
+      · exact .base ⟨hsc a, hsc b,
+          Or.inl (Or.inr (Or.inr h))⟩
+  | trans _ _ ih1 ih2 => exact .trans ih1 ih2
+
+/-- All-SC candidate acyclicity, full form: every
+    full candidate edge is a psc edge, so psc
+    acyclicity — the SC axiom — forbids a candidate
+    cycle.  No race-freedom is needed; this is the
+    regime where races occur only on SC accesses. -/
+theorem rcDrfSc_sc_scFullOrder_acyclic
+    {G : RCExec} (hG : RCConsistent G)
+    (hsc : ∀ e, (G.lab e).mode = .sc) :
+    ∀ a, ¬ rcScFullOrder G a a := by
+  have key : ∀ x y, rcScFullOrder G x y →
+      rcPsc G x y := by
+    intro x y h
+    induction h with
+    | @base x y h =>
+        rcases h with h | h
+        · exact .base ⟨hsc x, hsc y,
+            Or.inl (Or.inl h)⟩
+        · exact rcDrfSc_sc_eco_psc hG hsc x y h
+    | trans _ _ ih1 ih2 => exact .trans ih1 ih2
+  intro a h
+  exact hG.sc_acyclic a (key a a h)
+
+/-- All-SC candidate acyclicity for `rcScOrder`
+    itself, through the full order. -/
+theorem rcDrfSc_sc_scOrder_acyclic {G : RCExec}
+    (hG : RCConsistent G)
+    (hsc : ∀ e, (G.lab e).mode = .sc) :
+    ∀ a, ¬ rcScOrder G a a :=
+  fun a h => rcDrfSc_sc_scFullOrder_acyclic hG hsc
+    a (rcDrfSc_scOrder_le_full h)
+
+/-- The total-order package with its irreflexivity
+    hypothesis discharged in the plain-only regime:
+    race-free, all plain, no RMW, po total within a
+    thread. -/
+theorem rcDrfSc_plain_total_package {G : RCExec}
+    (hG : RCConsistent G) (hdrf : rcRaceFree G)
+    (hplain : ∀ e, (G.lab e).mode = .plain)
+    (hnormw : ∀ e, (G.lab e).kind ≠ .rmw)
+    (hpo : ∀ a b, a ≠ b →
+      (G.lab a).tid = (G.lab b).tid →
+      G.po a b ∨ G.po b a)
+    {evs : List Nat} (hnd : evs.Nodup)
+    {a b : Nat} (ha : a ∈ evs) (hb : b ∈ evs)
+    (hconf : rcConflict G a b)
+    (htid : (G.lab a).tid ≠ (G.lab b).tid) :
+    ¬ rcRace G a b ∧
+    (rcScTotal G evs a b ∨ rcScTotal G evs b a) ∧
+    (rcHb G a b ∨ rcHb G b a) :=
+  rcDrfSc_total_package hG hdrf hnd
+    (rcDrfSc_plain_scFullOrder_acyclic hG hdrf
+      hplain hnormw hpo)
+    ha hb hconf htid (hplain a) (hplain b)
+
+/-- The total-order read clause with its
+    irreflexivity hypothesis discharged in the
+    plain-only regime: the rf source is the last
+    preceding write in the constructed order. -/
+theorem rcDrfSc_plain_total_read_last {G : RCExec}
+    (hG : RCConsistent G) (hdrf : rcRaceFree G)
+    (hplain : ∀ e, (G.lab e).mode = .plain)
+    (hnormw : ∀ e, (G.lab e).kind ≠ .rmw)
+    (hpo : ∀ a b, a ≠ b →
+      (G.lab a).tid = (G.lab b).tid →
+      G.po a b ∨ G.po b a)
+    {evs : List Nat} (hnd : evs.Nodup)
+    {w0 r : Nat} (hw0 : w0 ∈ evs) (hr : r ∈ evs)
+    (hrf : G.rf w0 r) :
+    rcScTotal G evs w0 r ∧
+    ∀ w, w ∈ evs → rcIsWrite (G.lab w) →
+      (G.lab w).loc = (G.lab r).loc → w ≠ w0 →
+      rcScTotal G evs w r → G.mo w w0 :=
+  rcDrfSc_total_read_last hG hnd
+    (rcDrfSc_plain_scFullOrder_acyclic hG hdrf
+      hplain hnormw hpo)
+    hw0 hr hrf
+
+/-- The total-order read clause with its
+    irreflexivity hypothesis discharged in the
+    all-SC regime: the rf source is the last
+    preceding write in the constructed order. -/
+theorem rcDrfSc_sc_total_read_last {G : RCExec}
+    (hG : RCConsistent G)
+    (hsc : ∀ e, (G.lab e).mode = .sc)
+    {evs : List Nat} (hnd : evs.Nodup)
+    {w0 r : Nat} (hw0 : w0 ∈ evs) (hr : r ∈ evs)
+    (hrf : G.rf w0 r) :
+    rcScTotal G evs w0 r ∧
+    ∀ w, w ∈ evs → rcIsWrite (G.lab w) →
+      (G.lab w).loc = (G.lab r).loc → w ≠ w0 →
+      rcScTotal G evs w r → G.mo w w0 :=
+  rcDrfSc_total_read_last hG hnd
+    (rcDrfSc_sc_scFullOrder_acyclic hG hsc)
+    hw0 hr hrf
+
+
 end XPhageCore
