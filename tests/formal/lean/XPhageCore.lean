@@ -16505,7 +16505,8 @@ theorem enum_payload_offset (ps : List Desc)
    legal.  Not modelled: versioned duplicates
    of one package in a graph, re-exported
    nexuses changing owner, and fundamental-type
-   (`Vec<Local>`) locality. -/
+   locality (mechanized in the final section;
+   `Vec<Local>` is not fundamental). -/
 
 /-- Definability over package origins: the impl
     package owns the nexus or owns the type.
@@ -17650,10 +17651,11 @@ theorem abi_memory_package :
    not checkout path) with golden fixtures for
    the same-version copy, the versioned
    duplicate, and the re-export shapes.  Not
-   modelled: fundamental-type locality
-   (`Vec<Local>`), covered type parameters, and
+   modelled there: covered type parameters and
    registry signature verification of the
-   manifest fields themselves. -/
+   manifest fields themselves.  Fundamental-type
+   locality is mechanized in the final section
+   of this file. -/
 
 /-- Package identity: publisher, name, version.
     Directory location is deliberately absent. -/
@@ -20658,5 +20660,341 @@ theorem abi_placement_package :
     (placeAapcs (List.replicate 12 false)).Nodup := by
   refine ⟨by decide, by decide, by decide, by decide,
     by decide, placeWin_nodup _, placeAapcs_nodup _⟩
+
+/- ── Orphan rule: fundamental-type locality ──
+   Sources (read 2026-12-21): the Rust Reference,
+   "Implementations" (orphan rules):
+   https://doc.rust-lang.org/reference/items/implementations.html
+   — `Box<LocalType>` is considered local and the
+   `T` in `Box<T>` is not covered.  RFC 1023
+   (rebalancing coherence) and RFC 2451
+   (re-rebalancing coherence,
+   https://rust-lang.github.io/rfcs/2451-re-rebalancing-coherence.html)
+   define the fundamental types as `&`, `&mut`
+   and `Box`: whenever `T` is local, `&T`,
+   `&mut T` and `Box<T>` are local too, while
+   `Vec<Foo>` is explicitly NOT local even when
+   `Foo` is.  rustc's `orphan_check_trait_ref`
+   documentation states the same walk: a local
+   type may be reached only through fundamental
+   types, so `Box<LocalType>` is allowed and
+   `Vec<LocalType>` is rejected because the
+   non-fundamental `Vec` stands between.
+   That corrects this file's earlier parked note,
+   which named `Vec<Local>` as the fundamental
+   example: `Vec` and `Option` are ordinary
+   foreign generic heads, exactly like any
+   dependency package's `Wrapper<Local>`, and a
+   tuple `(Local, int)` is not local either
+   (RFC 1023).  Locality therefore flows through
+   `ref`/`mut_ref`/`Box` wrappers and stops at
+   every non-fundamental head, whose own owner
+   decides — a local head applied to a foreign
+   argument (`Local<Foreign>`) is local, a
+   foreign head applied to a local argument is
+   not.
+   Compiler agreement, checked against the
+   XP2023 check in `semantic_analyzer.cpp`: it
+   reads only the receiver head, so
+   `impl Display for Vec<Local>` and
+   `impl Display for Option<Local>` are already
+   XP2023 — matching this rule, now pinned by
+   golden fixtures.  Honest limits: `ref`/
+   `mut_ref`/tuple receivers do not parse in
+   impl position today and there is no builtin
+   `Box` type (a user forge named `Box` is an
+   ordinary nominal head), so those constructors
+   state the locality rule for the type forms
+   themselves, ready if the syntax grows; no
+   compiler change was needed or made.  Nexus
+   type arguments and covered type parameters
+   (RFC 2451's second half) are not modelled:
+   this is receiver locality only, and a bare
+   type parameter is local to no package. -/
+
+/-- A receiver type expression, by locality
+    shape: a nominal forge/enum head, a generic
+    application whose head has an owner (`Vec`,
+    `Option` and dependency wrappers are the
+    foreign-headed case; `Local<Foreign>` the
+    local-headed one), the three fundamental
+    wrappers, a tuple, a primitive, and a bare
+    type parameter. -/
+inductive OrphanTy where
+  | nominal (owner : PkgId)
+  | app (owner : PkgId) (arg : OrphanTy)
+  | refTy (t : OrphanTy)
+  | mutRefTy (t : OrphanTy)
+  | boxTy (t : OrphanTy)
+  | tupleTy (a b : OrphanTy)
+  | prim
+  | param
+  deriving DecidableEq, Repr
+
+/-- The stdlib package identity, as the owner
+    of the builtin generic heads.  Only its
+    distinctness from user packages matters. -/
+def stdlibPkg : PkgId := ⟨0, 0, 0⟩
+
+/-- `Vec<T>`: a builtin, non-fundamental head. -/
+def vecTy (t : OrphanTy) : OrphanTy :=
+  .app stdlibPkg t
+
+/-- `Option<T>`: likewise non-fundamental. -/
+def optionTy (t : OrphanTy) : OrphanTy :=
+  .app stdlibPkg t
+
+/-- Locality of a type expression to a package:
+    a nominal or applied head is local exactly
+    to its owner (the argument never decides),
+    fundamental wrappers pass locality through
+    unchanged, and tuples, primitives and bare
+    parameters are local to nobody. -/
+def tyLocalTo (p : PkgId) : OrphanTy → Bool
+  | .nominal o => p == o
+  | .app o _ => p == o
+  | .refTy t => tyLocalTo p t
+  | .mutRefTy t => tyLocalTo p t
+  | .boxTy t => tyLocalTo p t
+  | .tupleTy _ _ => false
+  | .prim => false
+  | .param => false
+
+/-- The unique package a type expression is
+    local to, when it is local to one at all:
+    fundamental wrappers forward the inner
+    owner, every other shape answers for its
+    head or for nobody. -/
+def orphanLocalOwner : OrphanTy → Option PkgId
+  | .nominal o => some o
+  | .app o _ => some o
+  | .refTy t => orphanLocalOwner t
+  | .mutRefTy t => orphanLocalOwner t
+  | .boxTy t => orphanLocalOwner t
+  | .tupleTy _ _ => none
+  | .prim => none
+  | .param => none
+
+/-- Locality is exactly ownership by the unique
+    local owner — the characterization every
+    coherence statement below rests on. -/
+theorem tyLocalTo_iff_owner {p : PkgId}
+    (t : OrphanTy) :
+    tyLocalTo p t = true ↔
+      orphanLocalOwner t = some p := by
+  induction t <;>
+    simp_all [tyLocalTo, orphanLocalOwner] <;>
+    exact ⟨Eq.symm, Eq.symm⟩
+
+/-- Fundamental wrappers are transparent: each
+    is local to exactly the packages its
+    parameter is local to. -/
+theorem fundamental_local_transparent
+    (p : PkgId) (t : OrphanTy) :
+    tyLocalTo p (.refTy t) = tyLocalTo p t ∧
+    tyLocalTo p (.mutRefTy t) = tyLocalTo p t ∧
+    tyLocalTo p (.boxTy t) = tyLocalTo p t :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- A chain of fundamental wrappers around a
+    nominal type is local exactly to that
+    type's owner — `ref Box<mut_ref Local>`
+    belongs to `Local`'s package alone. -/
+theorem fundamental_chain_local_iff
+    {p o : PkgId} :
+    tyLocalTo p
+        (.refTy (.boxTy (.mutRefTy (.nominal o)))) =
+        true ↔ p = o := by
+  simp [tyLocalTo]
+
+/-- A generic application is local exactly to
+    its head's owner; the argument, local or
+    foreign, never decides. -/
+theorem app_local_iff {p o : PkgId}
+    (a : OrphanTy) :
+    tyLocalTo p (.app o a) = true ↔ p = o := by
+  simp [tyLocalTo]
+
+/-- A non-fundamental foreign wrapper around a
+    local type is not local: `Wrapper<Local>`
+    from another package does not become this
+    package's type. -/
+theorem foreign_wrapper_not_local
+    {p o : PkgId} (h : p ≠ o) :
+    tyLocalTo p (.app o (.nominal p)) = false := by
+  simp [tyLocalTo, h]
+
+/-- The mirror image: a local head applied to
+    any argument at all is local. -/
+theorem local_head_app_local (p : PkgId)
+    (a : OrphanTy) :
+    tyLocalTo p (.app p a) = true := by
+  simp [tyLocalTo]
+
+/-- `Vec<Local>` and `Option<Local>` are not
+    local to `Local`'s package: neither head is
+    fundamental (RFC 2451).  This is the shape
+    XP2023 already rejects. -/
+theorem vec_option_local_not_local
+    {p : PkgId} (h : p ≠ stdlibPkg) :
+    tyLocalTo p (vecTy (.nominal p)) = false ∧
+    tyLocalTo p (optionTy (.nominal p)) =
+      false := by
+  simp [vecTy, optionTy, tyLocalTo, h]
+
+/-- But `Vec<T>` is local to the stdlib itself,
+    whatever `T` is — the head owner's rights
+    are untouched. -/
+theorem vec_local_to_stdlib (t : OrphanTy) :
+    tyLocalTo stdlibPkg (vecTy t) = true := by
+  simp [vecTy, tyLocalTo]
+
+/-- One non-fundamental head anywhere in the
+    chain breaks locality, however many
+    fundamental wrappers surround it, and a
+    fundamental wrapper inside the foreign head
+    does not rescue it either. -/
+theorem nonfundamental_breaks_chain
+    {p : PkgId} (h : p ≠ stdlibPkg) :
+    tyLocalTo p (.refTy (vecTy (.nominal p))) =
+      false ∧
+    tyLocalTo p (.boxTy (optionTy (.nominal p))) =
+      false ∧
+    tyLocalTo p (vecTy (.refTy (.nominal p))) =
+      false := by
+  simp [vecTy, optionTy, tyLocalTo, h]
+
+/-- Tuples, primitives and bare type parameters
+    are local to no package, fundamental
+    wrappers around them included. -/
+theorem tuple_prim_param_not_local (p : PkgId) :
+    tyLocalTo p (.tupleTy (.nominal p) .prim) =
+      false ∧
+    tyLocalTo p (.refTy .prim) = false ∧
+    tyLocalTo p (.boxTy .param) = false := by
+  simp [tyLocalTo]
+
+/-- Type locality has at most one owner: a type
+    expression local to two packages forces the
+    packages to be one. -/
+theorem tyLocalTo_unique {p q : PkgId}
+    {t : OrphanTy}
+    (hp : tyLocalTo p t = true)
+    (hq : tyLocalTo q t = true) : p = q := by
+  have h1 := (tyLocalTo_iff_owner t).mp hp
+  have h2 := (tyLocalTo_iff_owner t).mp hq
+  exact Option.some.inj (h1.symm.trans h2)
+
+/-- Definability with type expressions: the
+    impl package owns the nexus, or the
+    receiver type is local to it under the
+    fundamental-type rule. -/
+def orphanDefinableTy (implPkg nexusPkg : PkgId)
+    (t : OrphanTy) : Bool :=
+  implPkg == nexusPkg || tyLocalTo implPkg t
+
+theorem orphanDefinableTy_iff
+    {i n : PkgId} {t : OrphanTy} :
+    orphanDefinableTy i n t = true ↔
+      i = n ∨ tyLocalTo i t = true := by
+  simp [orphanDefinableTy]
+
+/-- On a plain nominal receiver this is the
+    earlier identity core unchanged. -/
+theorem orphanDefinableTy_nominal
+    (i n o : PkgId) :
+    orphanDefinableTy i n (.nominal o) =
+      orphanDefinableId (some i) (some n)
+        (some o) := by
+  simp [orphanDefinableTy, orphanDefinableId,
+    tyLocalTo]
+
+/-- A foreign nexus implemented for a
+    fundamental wrapper of a local type is
+    definable in the local package. -/
+theorem fundamental_definable (i n : PkgId) :
+    orphanDefinableTy i n
+        (.boxTy (.nominal i)) = true ∧
+    orphanDefinableTy i n
+        (.refTy (.nominal i)) = true := by
+  simp [orphanDefinableTy, tyLocalTo]
+
+/-- A foreign nexus implemented for
+    `Vec<Local>` or `Option<Local>` in `Local`'s
+    package is an orphan — XP2023's current
+    rejection, stated in the core. -/
+theorem vec_option_definable_orphan
+    {i n : PkgId} (hn : i ≠ n)
+    (hs : i ≠ stdlibPkg) :
+    orphanDefinableTy i n (vecTy (.nominal i)) =
+      false ∧
+    orphanDefinableTy i n
+        (optionTy (.nominal i)) = false := by
+  simp [orphanDefinableTy, vecTy, optionTy,
+    tyLocalTo, hn, hs]
+
+/-- Coherence with fundamental types: two
+    packages definably implementing the same
+    nexus for the same receiver are each the
+    nexus owner or the receiver's unique local
+    owner — fundamental wrappers create no new
+    candidate. -/
+theorem orphanTy_definable_owners
+    {i j n : PkgId} {t : OrphanTy}
+    (hi : orphanDefinableTy i n t = true)
+    (hj : orphanDefinableTy j n t = true) :
+    (i = n ∨ orphanLocalOwner t = some i) ∧
+    (j = n ∨ orphanLocalOwner t = some j) := by
+  constructor
+  · rcases (orphanDefinableTy_iff).mp hi with
+      h | h
+    · exact Or.inl h
+    · exact Or.inr ((tyLocalTo_iff_owner t).mp h)
+  · rcases (orphanDefinableTy_iff).mp hj with
+      h | h
+    · exact Or.inl h
+    · exact Or.inr ((tyLocalTo_iff_owner t).mp h)
+
+/-- The sharp form: if neither package owns
+    the nexus, two definable impls of it for
+    the same receiver must live in one and the
+    same package — the receiver's unique local
+    owner.  No two distinct packages can both
+    supply the impl. -/
+theorem orphanTy_two_packages_one
+    {i j n : PkgId} {t : OrphanTy}
+    (hi : orphanDefinableTy i n t = true)
+    (hj : orphanDefinableTy j n t = true)
+    (hin : i ≠ n) (hjn : j ≠ n) : i = j := by
+  have hli : tyLocalTo i t = true := by
+    rcases (orphanDefinableTy_iff).mp hi with
+      h | h
+    · exact absurd h hin
+    · exact h
+  have hlj : tyLocalTo j t = true := by
+    rcases (orphanDefinableTy_iff).mp hj with
+      h | h
+    · exact absurd h hjn
+    · exact h
+  exact tyLocalTo_unique hli hlj
+
+/-- The fixture shapes in miniature, app
+    package `⟨9, 9, 9⟩` implementing a stdlib
+    nexus: fundamental wrappers of its own type
+    definable, `Vec`/`Option`/tuple of its own
+    type orphan. -/
+theorem orphanTy_fixture_shapes :
+    orphanDefinableTy ⟨9, 9, 9⟩ stdlibPkg
+        (.boxTy (.nominal ⟨9, 9, 9⟩)) = true ∧
+    orphanDefinableTy ⟨9, 9, 9⟩ stdlibPkg
+        (.refTy (.nominal ⟨9, 9, 9⟩)) = true ∧
+    orphanDefinableTy ⟨9, 9, 9⟩ stdlibPkg
+        (vecTy (.nominal ⟨9, 9, 9⟩)) = false ∧
+    orphanDefinableTy ⟨9, 9, 9⟩ stdlibPkg
+        (optionTy (.nominal ⟨9, 9, 9⟩)) = false ∧
+    orphanDefinableTy ⟨9, 9, 9⟩ stdlibPkg
+        (.tupleTy (.nominal ⟨9, 9, 9⟩) .prim) =
+      false := by
+  decide
 
 end XPhageCore
