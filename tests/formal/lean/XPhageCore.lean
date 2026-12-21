@@ -18232,5 +18232,903 @@ theorem rcDrfSc_sc_total_read_last {G : RCExec}
     (rcDrfSc_sc_scFullOrder_acyclic hG hsc)
     hw0 hr hrf
 
+/- ── IEEE 754 binary32, NaN payload, correctly
+   rounded arithmetic core ──
+   The binary64 core modelled one format's fields
+   and stated correctly rounded arithmetic, NaN
+   payloads/signalling and binary32 out.  This
+   core brings those three in, as far as they
+   honestly go in this fragment.
+
+   Format and payload (IEEE 754-2019 §3.4, §6.2;
+   Rust std `f32` documentation, "NaN bit
+   patterns"): binary32 is one sign bit, eight
+   exponent bits, twenty-three trailing
+   significand bits, bias 127, so normals have
+   unbiased exponent −126..127, field 0 is zero
+   or subnormal (scaled exponent −149, smallest
+   positive subnormal 2^-149) and field 255 is
+   infinity or NaN.  A NaN's most significant
+   trailing bit is the quiet bit — set for a
+   quiet NaN, clear for a signalling NaN — and
+   the remaining twenty-two bits are the payload
+   (the Rust docs state the same split: sign,
+   quiet/signalling bit, payload).  Quieting a
+   NaN sets the quiet bit and preserves sign and
+   payload, so a signalling NaN becomes the quiet
+   NaN with its payload intact and quieting is
+   the identity on an already-quiet NaN.  The
+   arithmetic NaN result is quieting propagation:
+   the first NaN operand quieted, else the
+   canonical quiet NaN (quiet bit set, payload
+   zero) for an invalid operation with no NaN
+   input — one of the behaviours the Rust docs
+   list, and the IEEE guarantee that an arithmetic
+   result is never a signalling NaN.  The sign and
+   payload an implementation actually returns are
+   unspecified by IEEE 754 and nondeterministic in
+   Rust; this model fixes the sign-preserving
+   quieting choice as a refinement, it does not
+   claim the standard requires it.  The same
+   payload/quieting rules are added for binary64
+   (quiet bit 2^51, fifty-one payload bits), and
+   the binary32 specials abstract to the earlier
+   `FVal` core, where NaN propagation is already
+   proved.  Encoding to and decoding from the
+   32-bit word are exact inverses on valid fields
+   and on words below 2^32.
+
+   Correct rounding (IEEE 754-2019 §4.3
+   roundTiesToEven, §5.4.1: the result is the
+   exact result rounded once): on a scaled grid
+   slice, `roundHalfEven` is now proved optimal —
+   no other grid point is nearer the exact value —
+   and the unique nearest grid point off a tie,
+   with the tie going to the even neighbour (the
+   earlier core).  Two operations are built on it.
+   Aligned addition: one operand already a grid
+   significand, the other aligned exactly as
+   `bNum / d`, rounds the exact sum once.
+   Significand multiplication: normal binary32
+   significands `a, b` in [2^23, 2^24) have exact
+   product significand `a * b / 2^23` before
+   renormalisation; `f32MulSig` renormalises —
+   choosing the 2^24 slice when the product
+   reaches it, and carrying a round-up to 2^24
+   into significand 2^23 with an exponent bump —
+   and the result is proved a normalised
+   significand in [2^23, 2^24), bump 0 or 1,
+   nearest to the exact product among all grid
+   points of its slice, ties to even, and exact
+   when the product lands on the slice grid.
+
+   Not modelled: exponent selection and
+   renormalisation for addition (cancellation,
+   subnormal results), overflow of the exponent
+   sum to infinity, division/square-root/fused
+   multiply-add, the directed rounding modes,
+   signed-zero arithmetic, exception flags (a
+   signalling NaN raising invalid), and the
+   emitter actually selecting these operations —
+   the format, payload and rounding content is
+   what is proved here, stated honestly. -/
+
+/-- A binary32 encoding's fields. -/
+structure F32Bits where
+  sign : Bool
+  exp : Nat
+  frac : Nat
+  deriving DecidableEq, Repr
+
+/-- Field validity: 8 exponent bits, 23 trailing
+    significand bits. -/
+def f32Valid (b : F32Bits) : Prop :=
+  b.exp < 256 ∧ b.frac < 2 ^ 23
+
+inductive F32Class where
+  | zero | subnormal | normal | infinite
+  | quietNan | signalingNan
+  deriving DecidableEq, Repr
+
+/-- Classification by exponent field, then
+    fraction, with NaNs split by the quiet bit:
+    the top trailing bit (2^22) set is quiet,
+    clear (with nonzero fraction) is signalling. -/
+def f32Class (b : F32Bits) : F32Class :=
+  if b.exp = 0 then
+    if b.frac = 0 then .zero else .subnormal
+  else if b.exp = 255 then
+    if b.frac = 0 then .infinite
+    else if 2 ^ 22 ≤ b.frac then .quietNan
+    else .signalingNan
+  else .normal
+
+/-- The NaN payload: the trailing bits below the
+    quiet bit. -/
+def f32Payload (b : F32Bits) : Nat :=
+  b.frac % 2 ^ 22
+
+/-- The reserved-field NaN condition. -/
+abbrev f32NanFields (b : F32Bits) : Prop :=
+  b.exp = 255 ∧ b.frac ≠ 0
+
+theorem f32Class_zero_iff {b : F32Bits} :
+    f32Class b = .zero ↔ b.exp = 0 ∧ b.frac = 0 := by
+  unfold f32Class
+  by_cases he : b.exp = 0 <;> by_cases he2 : b.exp = 255 <;>
+  by_cases hf : b.frac = 0 <;> by_cases hq : 2 ^ 22 ≤ b.frac <;>
+  simp [he, he2, hf, hq] <;> omega
+
+theorem f32Class_subnormal_iff {b : F32Bits} :
+    f32Class b = .subnormal ↔
+      b.exp = 0 ∧ b.frac ≠ 0 := by
+  unfold f32Class
+  by_cases he : b.exp = 0 <;> by_cases he2 : b.exp = 255 <;>
+  by_cases hf : b.frac = 0 <;> by_cases hq : 2 ^ 22 ≤ b.frac <;>
+  simp [he, he2, hf, hq] <;> omega
+
+theorem f32Class_normal_iff {b : F32Bits} :
+    f32Class b = .normal ↔ b.exp ≠ 0 ∧ b.exp ≠ 255 := by
+  unfold f32Class
+  by_cases he : b.exp = 0 <;> by_cases he2 : b.exp = 255 <;>
+  by_cases hf : b.frac = 0 <;> by_cases hq : 2 ^ 22 ≤ b.frac <;>
+  simp [he, he2, hf, hq] <;> omega
+
+theorem f32Class_infinite_iff {b : F32Bits} :
+    f32Class b = .infinite ↔
+      b.exp = 255 ∧ b.frac = 0 := by
+  unfold f32Class
+  by_cases he : b.exp = 0 <;> by_cases he2 : b.exp = 255 <;>
+  by_cases hf : b.frac = 0 <;> by_cases hq : 2 ^ 22 ≤ b.frac <;>
+  simp [he, he2, hf, hq] <;> omega
+
+/-- Quiet NaN exactly when the reserved exponent
+    meets a set quiet bit. -/
+theorem f32Class_quietNan_iff {b : F32Bits} :
+    f32Class b = .quietNan ↔
+      b.exp = 255 ∧ 2 ^ 22 ≤ b.frac := by
+  unfold f32Class
+  by_cases he : b.exp = 0 <;> by_cases he2 : b.exp = 255 <;>
+  by_cases hf : b.frac = 0 <;> by_cases hq : 2 ^ 22 ≤ b.frac <;>
+  simp [he, he2, hf, hq] <;> omega
+
+/-- Signalling NaN exactly when the reserved
+    exponent meets a nonzero fraction below the
+    quiet bit — so its payload is the fraction
+    itself, and nonzero. -/
+theorem f32Class_signalingNan_iff {b : F32Bits} :
+    f32Class b = .signalingNan ↔
+      b.exp = 255 ∧ b.frac ≠ 0 ∧ b.frac < 2 ^ 22 := by
+  unfold f32Class
+  by_cases he : b.exp = 0 <;> by_cases he2 : b.exp = 255 <;>
+  by_cases hf : b.frac = 0 <;> by_cases hq : 2 ^ 22 ≤ b.frac <;>
+  simp [he, he2, hf, hq] <;> omega
+
+/-- NaN in either flavour is exactly the
+    reserved-field condition. -/
+theorem f32Class_nan_iff {b : F32Bits} :
+    (f32Class b = .quietNan ∨
+      f32Class b = .signalingNan) ↔ f32NanFields b := by
+  rw [f32Class_quietNan_iff, f32Class_signalingNan_iff]
+  constructor
+  · rintro (⟨he, hq⟩ | ⟨he, hf, -⟩)
+    · exact ⟨he, by omega⟩
+    · exact ⟨he, hf⟩
+  · rintro ⟨he, hf⟩
+    by_cases hq : 2 ^ 22 ≤ b.frac
+    · exact Or.inl ⟨he, hq⟩
+    · exact Or.inr ⟨he, hf, by omega⟩
+
+/-- The payload fits in twenty-two bits. -/
+theorem f32Payload_lt (b : F32Bits) :
+    f32Payload b < 2 ^ 22 :=
+  Nat.mod_lt _ (by decide)
+
+/-- A valid quiet NaN's fraction is the quiet bit
+    plus its payload — the split is lossless. -/
+theorem f32_quietNan_frac {b : F32Bits}
+    (hv : f32Valid b) (hq : f32Class b = .quietNan) :
+    b.frac = 2 ^ 22 + f32Payload b := by
+  rw [f32Class_quietNan_iff] at hq
+  unfold f32Payload
+  have hf := hv.2
+  omega
+
+/-- A signalling NaN's payload is its whole
+    fraction, and nonzero: payload zero with the
+    quiet bit clear would be infinity. -/
+theorem f32_signalingNan_payload {b : F32Bits}
+    (hs : f32Class b = .signalingNan) :
+    f32Payload b = b.frac ∧ f32Payload b ≠ 0 := by
+  rw [f32Class_signalingNan_iff] at hs
+  unfold f32Payload
+  constructor <;> omega
+
+/-- The unbiased exponent of a normal encoding:
+    field − 127, ranging over −126..127. -/
+def f32Unbiased (b : F32Bits) : Int :=
+  (b.exp : Int) - 127
+
+theorem f32Unbiased_range {b : F32Bits}
+    (hv : f32Valid b) (hn : f32Class b = .normal) :
+    -126 ≤ f32Unbiased b ∧ f32Unbiased b ≤ 127 := by
+  rw [f32Class_normal_iff] at hn
+  unfold f32Unbiased
+  have h1 : 1 ≤ b.exp := Nat.pos_of_ne_zero hn.1
+  have h2 : b.exp ≤ 254 := by
+    have := hv.1
+    omega
+  constructor <;> omega
+
+/-- Scaled significand: subnormals and zero have
+    no implicit leading one; normals do. -/
+def f32Significand (b : F32Bits) : Nat :=
+  if b.exp = 0 then b.frac else 2 ^ 23 + b.frac
+
+/-- Scaled exponent: value magnitude is
+    significand × 2^exponent for finite encodings.
+    Subnormal/zero fix it at −149; a normal field
+    `e` gives `e − 150` (the −127 bias and the
+    23-bit significand scaling together). -/
+def f32ScaledExp (b : F32Bits) : Int :=
+  if b.exp = 0 then -149 else (b.exp : Int) - 150
+
+theorem f32Significand_subnormal {b : F32Bits}
+    (hv : f32Valid b)
+    (hs : f32Class b = .subnormal) :
+    1 ≤ f32Significand b ∧
+    f32Significand b < 2 ^ 23 ∧
+    f32ScaledExp b = -149 := by
+  rw [f32Class_subnormal_iff] at hs
+  unfold f32Significand f32ScaledExp
+  rw [if_pos hs.1, if_pos hs.1]
+  exact ⟨Nat.pos_of_ne_zero hs.2, hv.2, rfl⟩
+
+theorem f32Significand_normal {b : F32Bits}
+    (hv : f32Valid b) (hn : f32Class b = .normal) :
+    2 ^ 23 ≤ f32Significand b ∧
+    f32Significand b < 2 ^ 24 := by
+  rw [f32Class_normal_iff] at hn
+  unfold f32Significand
+  rw [if_neg hn.1]
+  have hf : b.frac < 2 ^ 23 := hv.2
+  constructor <;> omega
+
+/-- Gradual underflow adjacency, as in binary64:
+    largest subnormal and smallest normal are
+    consecutive scaled integers at exponent −149,
+    and consecutive encodings. -/
+theorem f32_subnormal_normal_adjacent :
+    f32Class ⟨false, 0, 2 ^ 23 - 1⟩ = .subnormal ∧
+    f32Class ⟨false, 1, 0⟩ = .normal ∧
+    f32Significand ⟨false, 0, 2 ^ 23 - 1⟩ + 1 =
+      f32Significand ⟨false, 1, 0⟩ ∧
+    f32ScaledExp ⟨false, 0, 2 ^ 23 - 1⟩ =
+      f32ScaledExp ⟨false, 1, 0⟩ := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> decide
+
+/-- The smallest positive subnormal is one scaled
+    unit at exponent −149: 2^-149, the bottom of
+    the binary32 range. -/
+theorem f32_smallest_subnormal :
+    f32Class ⟨false, 0, 1⟩ = .subnormal ∧
+    f32Significand ⟨false, 0, 1⟩ = 1 ∧
+    f32ScaledExp ⟨false, 0, 1⟩ = -149 := by
+  refine ⟨?_, ?_, ?_⟩ <;> decide
+
+/-- The largest finite encoding: field 254,
+    fraction all ones — normal, unbiased exponent
+    127.  Field 255 is never finite. -/
+theorem f32_largest_finite :
+    f32Class ⟨false, 254, 2 ^ 23 - 1⟩ = .normal ∧
+    f32Unbiased ⟨false, 254, 2 ^ 23 - 1⟩ = 127 ∧
+    f32Class ⟨false, 255, 0⟩ = .infinite ∧
+    f32Class ⟨false, 255, 1⟩ = .signalingNan ∧
+    f32Class ⟨false, 255, 2 ^ 22⟩ = .quietNan := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+/-- Pack the fields into the 32-bit word: sign at
+    bit 31, exponent above the 23 fraction bits. -/
+def f32Encode (b : F32Bits) : Nat :=
+  (if b.sign then 2 ^ 31 else 0) + b.exp * 2 ^ 23 + b.frac
+
+/-- Unpack a word into its fields. -/
+def f32Decode (w : Nat) : F32Bits :=
+  ⟨decide (2 ^ 31 ≤ w), (w / 2 ^ 23) % 256, w % 2 ^ 23⟩
+
+theorem f32Encode_lt {b : F32Bits} (hv : f32Valid b) :
+    f32Encode b < 2 ^ 32 := by
+  obtain ⟨s, e, f⟩ := b
+  have he : e < 256 := hv.1
+  have hf : f < 2 ^ 23 := hv.2
+  have hmul : e * 2 ^ 23 ≤ 255 * 2 ^ 23 :=
+    Nat.mul_le_mul_right _ (by omega)
+  have h1 : (255 : Nat) * 2 ^ 23 + 2 ^ 23 = 2 ^ 31 := by
+    decide
+  cases s <;> simp [f32Encode] <;> omega
+
+theorem f32Decode_valid (w : Nat) :
+    f32Valid (f32Decode w) := by
+  constructor <;> simp [f32Decode] <;> omega
+
+/-- Decode after encode is the identity on valid
+    fields: no field information is lost packing. -/
+theorem f32Decode_encode {b : F32Bits}
+    (hv : f32Valid b) :
+    f32Decode (f32Encode b) = b := by
+  obtain ⟨s, e, f⟩ := b
+  have he : e < 256 := hv.1
+  have hf : f < 2 ^ 23 := hv.2
+  have hmul : e * 2 ^ 23 ≤ 255 * 2 ^ 23 :=
+    Nat.mul_le_mul_right _ (by omega)
+  have hlt : e * 2 ^ 23 + f < 2 ^ 31 := by
+    have h1 : (255 : Nat) * 2 ^ 23 + 2 ^ 23 = 2 ^ 31 := by
+      decide
+    omega
+  cases s <;> simp [f32Decode, f32Encode] <;> omega
+
+/-- Encode after decode is the identity on 32-bit
+    words: every word is some encoding. -/
+theorem f32Encode_decode {w : Nat} (hw : w < 2 ^ 32) :
+    f32Encode (f32Decode w) = w := by
+  by_cases h : 2 ^ 31 ≤ w <;>
+    simp [f32Encode, f32Decode, h] <;> omega
+
+/-- Distinct valid encodings pack to distinct
+    words — payloads included: two NaNs differing
+    only in payload are different encodings. -/
+theorem f32Encode_injective {a b : F32Bits}
+    (ha : f32Valid a) (hb : f32Valid b)
+    (h : f32Encode a = f32Encode b) : a = b := by
+  have hd := congrArg f32Decode h
+  rwa [f32Decode_encode ha, f32Decode_encode hb] at hd
+
+/-- Quieting: set the quiet bit, keep the sign
+    and the payload, force the reserved exponent.
+    Applied to a NaN this is quieting propagation;
+    applied to anything it yields a quiet NaN. -/
+def f32Quiet (b : F32Bits) : F32Bits :=
+  ⟨b.sign, 255, 2 ^ 22 + f32Payload b⟩
+
+/-- The canonical (preferred) quiet NaN: quiet
+    bit set, payload zero, positive sign —
+    encoding 0x7fc00000. -/
+def f32CanonicalNan : F32Bits :=
+  ⟨false, 255, 2 ^ 22⟩
+
+theorem f32CanonicalNan_quiet :
+    f32Class f32CanonicalNan = .quietNan ∧
+    f32Payload f32CanonicalNan = 0 ∧
+    f32Encode f32CanonicalNan = 2143289344 := by
+  refine ⟨?_, ?_, ?_⟩ <;> decide
+
+theorem f32Quiet_class (b : F32Bits) :
+    f32Class (f32Quiet b) = .quietNan := by
+  rw [f32Class_quietNan_iff]
+  constructor
+  · rfl
+  · show 2 ^ 22 ≤ 2 ^ 22 + f32Payload b
+    omega
+
+theorem f32Quiet_payload (b : F32Bits) :
+    f32Payload (f32Quiet b) = f32Payload b := by
+  unfold f32Quiet f32Payload
+  show (2 ^ 22 + b.frac % 2 ^ 22) % 2 ^ 22 = b.frac % 2 ^ 22
+  omega
+
+theorem f32Quiet_sign (b : F32Bits) :
+    (f32Quiet b).sign = b.sign := rfl
+
+theorem f32Quiet_valid (b : F32Bits) :
+    f32Valid (f32Quiet b) := by
+  constructor
+  · show 255 < 256; decide
+  · show 2 ^ 22 + f32Payload b < 2 ^ 23
+    have h := f32Payload_lt b
+    omega
+
+/-- Quieting an already-quiet NaN changes nothing:
+    its fraction already is quiet bit plus payload. -/
+theorem f32Quiet_of_quiet {b : F32Bits}
+    (hv : f32Valid b) (hq : f32Class b = .quietNan) :
+    f32Quiet b = b := by
+  obtain ⟨s, e, f⟩ := b
+  have he : e = 255 := (f32Class_quietNan_iff.mp hq).1
+  have hq2 : 2 ^ 22 ≤ f := (f32Class_quietNan_iff.mp hq).2
+  have hf : f < 2 ^ 23 := hv.2
+  simp [f32Quiet, f32Payload, he]
+  omega
+
+/-- Quieting a signalling NaN yields the quiet
+    NaN with the same sign and payload — the
+    payload survives the operation that quiets it. -/
+theorem f32Quiet_of_signaling {b : F32Bits}
+    (hs : f32Class b = .signalingNan) :
+    f32Class (f32Quiet b) = .quietNan ∧
+    f32Payload (f32Quiet b) = b.frac ∧
+    (f32Quiet b).sign = b.sign := by
+  refine ⟨f32Quiet_class b, ?_, rfl⟩
+  rw [f32Quiet_payload]
+  exact (f32_signalingNan_payload hs).1
+
+theorem f32Quiet_idem (b : F32Bits) :
+    f32Quiet (f32Quiet b) = f32Quiet b :=
+  f32Quiet_of_quiet (f32Quiet_valid b) (f32Quiet_class b)
+
+/-- The arithmetic NaN result: quieting
+    propagation from the first NaN operand, else
+    the canonical quiet NaN (the invalid-operation
+    result when no operand is NaN). -/
+def f32ArithNan (a b : F32Bits) : F32Bits :=
+  if f32NanFields a then f32Quiet a
+  else if f32NanFields b then f32Quiet b
+  else f32CanonicalNan
+
+/-- An arithmetic NaN result is always quiet —
+    never signalling, whatever the operands. -/
+theorem f32ArithNan_quiet (a b : F32Bits) :
+    f32Class (f32ArithNan a b) = .quietNan := by
+  unfold f32ArithNan
+  by_cases ha : f32NanFields a
+  · rw [if_pos ha]; exact f32Quiet_class a
+  · rw [if_neg ha]
+    by_cases hb : f32NanFields b
+    · rw [if_pos hb]; exact f32Quiet_class b
+    · rw [if_neg hb]; exact f32CanonicalNan_quiet.1
+
+/-- Payload propagation: a NaN operand's payload
+    is the result's payload (first operand wins);
+    with no NaN operand the payload is zero. -/
+theorem f32ArithNan_payload (a b : F32Bits) :
+    (f32NanFields a →
+      f32Payload (f32ArithNan a b) = f32Payload a) ∧
+    (¬ f32NanFields a → f32NanFields b →
+      f32Payload (f32ArithNan a b) = f32Payload b) ∧
+    (¬ f32NanFields a → ¬ f32NanFields b →
+      f32ArithNan a b = f32CanonicalNan) := by
+  unfold f32ArithNan
+  refine ⟨?_, ?_, ?_⟩
+  · intro ha
+    rw [if_pos ha]; exact f32Quiet_payload a
+  · intro ha hb
+    rw [if_neg ha, if_pos hb]; exact f32Quiet_payload b
+  · intro ha hb
+    rw [if_neg ha, if_neg hb]
+
+/-- The binary32 specials abstracted to the
+    earlier `FVal` core; finite encodings have no
+    special abstraction here. -/
+def f32Special (b : F32Bits) : Option FVal :=
+  match f32Class b with
+  | .infinite => some (if b.sign then .negInf else .posInf)
+  | .quietNan => some .nan
+  | .signalingNan => some .nan
+  | _ => none
+
+theorem f32Special_nan {b : F32Bits}
+    (h : f32Class b = .quietNan ∨
+      f32Class b = .signalingNan) :
+    f32Special b = some .nan := by
+  rcases h with h | h <;> unfold f32Special <;> rw [h]
+
+/-- The arithmetic NaN result abstracts to `FVal`
+    NaN, which the specials core already proved
+    propagates through addition and multiplication:
+    the payload model and the value model agree. -/
+theorem f32ArithNan_propagates (a b : F32Bits) :
+    f32Special (f32ArithNan a b) = some .nan ∧
+    ∀ x : FVal, fAdd .nan x = .nan ∧ fMul .nan x = .nan :=
+  ⟨f32Special_nan (Or.inl (f32ArithNan_quiet a b)),
+    fun x => ⟨(f_nan_propagates x).1,
+      (f_nan_propagates x).2.2.1⟩⟩
+
+/-- Binary64 NaN payload: the fifty-one trailing
+    bits below its quiet bit (2^51). -/
+def f64Payload (b : F64Bits) : Nat :=
+  b.frac % 2 ^ 51
+
+/-- Binary64 quiet NaN: reserved exponent, quiet
+    bit set. -/
+def f64QuietNan (b : F64Bits) : Prop :=
+  b.exp = 2047 ∧ 2 ^ 51 ≤ b.frac
+
+/-- Binary64 signalling NaN: reserved exponent,
+    nonzero fraction below the quiet bit. -/
+def f64SignalingNan (b : F64Bits) : Prop :=
+  b.exp = 2047 ∧ b.frac ≠ 0 ∧ b.frac < 2 ^ 51
+
+/-- Binary64 NaNs split into quiet and signalling
+    exactly, as binary32's do. -/
+theorem f64Class_nan_iff {b : F64Bits} :
+    f64Class b = .nan ↔
+      f64QuietNan b ∨ f64SignalingNan b := by
+  unfold f64Class f64QuietNan f64SignalingNan
+  by_cases he : b.exp = 0 <;> by_cases he2 : b.exp = 2047 <;>
+  by_cases hf : b.frac = 0 <;> by_cases hq : 2 ^ 51 ≤ b.frac <;>
+  simp [he, he2, hf, hq] <;> omega
+
+theorem f64Payload_lt (b : F64Bits) :
+    f64Payload b < 2 ^ 51 :=
+  Nat.mod_lt _ (by decide)
+
+/-- Binary64 quieting, same rule as binary32:
+    quiet bit set, sign and payload preserved. -/
+def f64Quiet (b : F64Bits) : F64Bits :=
+  ⟨b.sign, 2047, 2 ^ 51 + f64Payload b⟩
+
+theorem f64Quiet_quietNan (b : F64Bits) :
+    f64QuietNan (f64Quiet b) ∧
+    f64Class (f64Quiet b) = .nan ∧
+    f64Payload (f64Quiet b) = f64Payload b ∧
+    (f64Quiet b).sign = b.sign := by
+  refine ⟨⟨rfl, ?_⟩, ?_, ?_, rfl⟩
+  · show 2 ^ 51 ≤ 2 ^ 51 + f64Payload b
+    omega
+  · unfold f64Class
+    have hfrac : (f64Quiet b).frac ≠ 0 := by
+      show 2 ^ 51 + f64Payload b ≠ 0
+      omega
+    have hexp : (f64Quiet b).exp = 2047 := rfl
+    simp [hexp, hfrac]
+  · unfold f64Quiet f64Payload
+    show (2 ^ 51 + b.frac % 2 ^ 51) % 2 ^ 51 = b.frac % 2 ^ 51
+    omega
+
+/-- Quieting an already-quiet binary64 NaN is the
+    identity, as in binary32. -/
+theorem f64Quiet_of_quiet {b : F64Bits}
+    (hv : f64Valid b) (hq : f64QuietNan b) :
+    f64Quiet b = b := by
+  obtain ⟨s, e, f⟩ := b
+  have he : e = 2047 := hq.1
+  have hq2 : 2 ^ 51 ≤ f := hq.2
+  have hf : f < 2 ^ 52 := hv.2
+  simp [f64Quiet, f64Payload, he]
+  omega
+
+/-- `iAbs` by cases, sign included. -/
+theorem iAbs_cases (x : Int) :
+    (iAbs x = x ∧ 0 ≤ x) ∨ (iAbs x = -x ∧ x < 0) := by
+  unfold iAbs
+  by_cases h : 0 ≤ x
+  · exact Or.inl ⟨if_pos h, h⟩
+  · exact Or.inr ⟨if_neg h, by omega⟩
+
+/-- Reverse triangle inequality for `iAbs`. -/
+theorem iAbs_sub_le (x y : Int) :
+    iAbs x - iAbs y ≤ iAbs (x + y) := by
+  rcases iAbs_cases x with ⟨hx, hxs⟩ | ⟨hx, hxs⟩ <;>
+  rcases iAbs_cases y with ⟨hy, hys⟩ | ⟨hy, hys⟩ <;>
+  rcases iAbs_cases (x + y) with ⟨hxy, hxys⟩ | ⟨hxy, hxys⟩ <;>
+  rw [hx, hy, hxy] <;> omega
+
+/-- Distinct grid points are at least one grid
+    step apart, in scaled units. -/
+theorem iAbs_grid_step (k r d : Int) (hd : 0 < d)
+    (hkr : k ≠ r) :
+    d ≤ iAbs (k * d - r * d) := by
+  have he : k * d - r * d = (k - r) * d := by
+    rw [Int.sub_mul]
+  rw [he]
+  by_cases h : k < r
+  · have hprod : (k - r) * d ≤ (-1) * d :=
+      Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+    unfold iAbs
+    rw [if_neg (by omega : ¬ 0 ≤ (k - r) * d)]
+    omega
+  · have hprod : 1 * d ≤ (k - r) * d :=
+      Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+    unfold iAbs
+    rw [if_pos (by omega : 0 ≤ (k - r) * d)]
+    omega
+
+/-- A half-ulp error bound, unpacked to the two
+    sides the range arguments use. -/
+theorem iAbs_two_mul_le {x d : Int}
+    (h : 2 * iAbs x ≤ d) :
+    -d ≤ 2 * x ∧ 2 * x ≤ d := by
+  rcases iAbs_cases x with ⟨he, hx⟩ | ⟨he, hx⟩ <;>
+    rw [he] at h <;> omega
+
+/-- Correct rounding, optimality form: the rounded
+    grid point is at least as near the exact value
+    `n / d` as every other grid point — no
+    representable neighbour is closer.  This is
+    the IEEE correctly-rounded guarantee for the
+    slice, derived from the half-ulp bound. -/
+theorem roundHalfEven_optimal (n d : Int) (hd : 0 < d)
+    (k : Int) :
+    iAbs (roundHalfEven n d * d - n) ≤
+      iAbs (k * d - n) := by
+  by_cases hkr : k = roundHalfEven n d
+  · subst hkr; exact Int.le_refl _
+  · have hhalf := roundHalfEven_nearest n d hd
+    have hstep := iAbs_grid_step k (roundHalfEven n d) d hd hkr
+    have htri := iAbs_sub_le
+      (k * d - roundHalfEven n d * d)
+      (roundHalfEven n d * d - n)
+    have he1 : k * d - roundHalfEven n d * d +
+        (roundHalfEven n d * d - n) = k * d - n := by omega
+    rw [he1] at htri
+    omega
+
+/-- Off a tie the error is strictly below half an
+    ulp. -/
+theorem roundHalfEven_strict_of_not_tie (n d : Int)
+    (hd : 0 < d) (hnt : 2 * (n % d) ≠ d) :
+    2 * iAbs (roundHalfEven n d * d - n) < d := by
+  have hdecomp : d * (n / d) + n % d = n :=
+    Int.mul_ediv_add_emod n d
+  have hr0 : 0 ≤ n % d :=
+    Int.emod_nonneg n (by omega)
+  have hrd : n % d < d := Int.emod_lt_of_pos n hd
+  unfold roundHalfEven
+  by_cases h1 : 2 * (n % d) < d
+  · rw [if_pos h1]
+    have he : (n / d) * d - n = -(n % d) := by
+      have hcomm : (n / d) * d = d * (n / d) :=
+        Int.mul_comm _ _
+      omega
+    rw [he, iAbs_neg, iAbs_of_nonneg hr0]
+    omega
+  · rw [if_neg h1]
+    by_cases h2 : d < 2 * (n % d)
+    · rw [if_pos h2]
+      have he : (n / d + 1) * d - n = d - n % d := by
+        have hcomm : (n / d) * d = d * (n / d) :=
+          Int.mul_comm _ _
+        have hexp : (n / d + 1) * d = (n / d) * d + d := by
+          rw [Int.add_mul, Int.one_mul]
+        omega
+      rw [he, iAbs_of_nonneg (by omega : 0 ≤ d - n % d)]
+      omega
+    · exact absurd (by omega : 2 * (n % d) = d) hnt
+
+/-- Off a tie the nearest grid point is unique:
+    every other grid point is strictly farther.
+    Together with ties-to-even this pins the
+    correctly rounded result completely. -/
+theorem roundHalfEven_unique_of_not_tie (n d : Int)
+    (hd : 0 < d) (hnt : 2 * (n % d) ≠ d) (k : Int)
+    (hk : k ≠ roundHalfEven n d) :
+    iAbs (roundHalfEven n d * d - n) <
+      iAbs (k * d - n) := by
+  have hstrict := roundHalfEven_strict_of_not_tie n d hd hnt
+  have hstep := iAbs_grid_step k (roundHalfEven n d) d hd hk
+  have htri := iAbs_sub_le
+    (k * d - roundHalfEven n d * d)
+    (roundHalfEven n d * d - n)
+  have he1 : k * d - roundHalfEven n d * d +
+      (roundHalfEven n d * d - n) = k * d - n := by omega
+  rw [he1] at htri
+  omega
+
+/-- Correctly rounded aligned addition on one grid
+    slice: `a` is a grid significand, the other
+    operand aligned exactly to the slice is
+    `bNum / d` grid units (`d` a power of two in
+    use, the alignment shift), and the exact sum
+    is rounded once, ties to even. -/
+def roundedAddAligned (a bNum d : Int) : Int :=
+  roundHalfEven (a * d + bNum) d
+
+theorem roundedAddAligned_nearest (a bNum d : Int)
+    (hd : 0 < d) :
+    2 * iAbs (roundedAddAligned a bNum d * d -
+      (a * d + bNum)) ≤ d :=
+  roundHalfEven_nearest _ d hd
+
+theorem roundedAddAligned_optimal (a bNum d : Int)
+    (hd : 0 < d) (k : Int) :
+    iAbs (roundedAddAligned a bNum d * d - (a * d + bNum)) ≤
+      iAbs (k * d - (a * d + bNum)) :=
+  roundHalfEven_optimal _ d hd k
+
+theorem roundedAddAligned_tie_even (a bNum d : Int)
+    (hd : 0 < d) (htie : 2 * ((a * d + bNum) % d) = d) :
+    roundedAddAligned a bNum d % 2 = 0 :=
+  roundHalfEven_tie_even _ d hd htie
+
+/-- When the aligned operand is already on the
+    grid the sum is exact: no rounding error is
+    introduced into a representable result. -/
+theorem roundedAddAligned_exact (a q d : Int)
+    (hd : 0 < d) :
+    roundedAddAligned a (q * d) d = a + q := by
+  unfold roundedAddAligned
+  have he : a * d + q * d = (a + q) * d := by
+    rw [Int.add_mul]
+  rw [he]
+  exact roundHalfEven_exact _ d hd
+
+/-- Correctly rounded significand multiplication
+    before renormalisation: exact product
+    significand `a * b / 2^23` rounded once to the
+    integer grid. -/
+def roundedMulSig (a b : Int) : Int :=
+  roundHalfEven (a * b) (2 ^ 23)
+
+theorem roundedMulSig_nearest (a b : Int) :
+    2 * iAbs (roundedMulSig a b * 2 ^ 23 - a * b) ≤ 2 ^ 23 :=
+  roundHalfEven_nearest _ _ (by decide)
+
+theorem roundedMulSig_optimal (a b k : Int) :
+    iAbs (roundedMulSig a b * 2 ^ 23 - a * b) ≤
+      iAbs (k * 2 ^ 23 - a * b) :=
+  roundHalfEven_optimal _ _ (by decide) k
+
+theorem roundedMulSig_tie_even (a b : Int)
+    (htie : 2 * ((a * b) % 2 ^ 23) = 2 ^ 23) :
+    roundedMulSig a b % 2 = 0 :=
+  roundHalfEven_tie_even _ _ (by decide) htie
+
+theorem roundedMulSig_exact (a b q : Int)
+    (h : a * b = q * 2 ^ 23) :
+    roundedMulSig a b = q := by
+  unfold roundedMulSig
+  rw [h]
+  exact roundHalfEven_exact _ _ (by decide)
+
+/-- Normalised binary32 significand multiplication:
+    returns the rounded significand and the exponent
+    bump (0 or 1) renormalisation adds.  Products
+    reaching the next binade round on the coarser
+    2^24 slice; a round-up to exactly 2^24 carries
+    to significand 2^23 with the bump. -/
+def f32MulSig (a b : Int) : Int × Int :=
+  if a * b < 2 ^ 47 then
+    let r := roundHalfEven (a * b) (2 ^ 23)
+    if r = 2 ^ 24 then (2 ^ 23, 1) else (r, 0)
+  else (roundHalfEven (a * b) (2 ^ 24), 1)
+
+/-- The normalised multiplication is correctly
+    rounded: for normal significands the result
+    significand is normalised, the bump is 0 or 1,
+    the result is nearest to the exact product
+    among all grid points of its slice (slice
+    denominator 2^23, or 2^24 when bumped), and a
+    tie on that slice goes to the even significand. -/
+theorem f32MulSig_correct (a b : Int)
+    (ha1 : 2 ^ 23 ≤ a) (ha2 : a < 2 ^ 24)
+    (hb1 : 2 ^ 23 ≤ b) (hb2 : b < 2 ^ 24) :
+    2 ^ 23 ≤ (f32MulSig a b).1 ∧
+    (f32MulSig a b).1 < 2 ^ 24 ∧
+    ((f32MulSig a b).2 = 0 ∨ (f32MulSig a b).2 = 1) ∧
+    (∀ k : Int,
+      iAbs ((f32MulSig a b).1 *
+          (if (f32MulSig a b).2 = 0 then 2 ^ 23 else 2 ^ 24) -
+            a * b) ≤
+        iAbs (k *
+          (if (f32MulSig a b).2 = 0 then 2 ^ 23 else 2 ^ 24) -
+            a * b)) ∧
+    (2 * ((a * b) %
+        (if (f32MulSig a b).2 = 0 then 2 ^ 23 else 2 ^ 24)) =
+      (if (f32MulSig a b).2 = 0 then 2 ^ 23 else 2 ^ 24) →
+      (f32MulSig a b).1 % 2 = 0) := by
+  have hprod1 : 2 ^ 46 ≤ a * b := by
+    have h := Int.mul_le_mul ha1 hb1 (by decide) (by omega)
+    have he : (2 : Int) ^ 23 * 2 ^ 23 = 2 ^ 46 := by decide
+    omega
+  have hprod2 : a * b ≤ (2 ^ 24 - 1) * (2 ^ 24 - 1) :=
+    Int.mul_le_mul (by omega) (by omega) (by omega) (by omega)
+  have hprod2' : a * b < 2 ^ 48 := by
+    have he : ((2 : Int) ^ 24 - 1) * (2 ^ 24 - 1) < 2 ^ 48 := by
+      decide
+    omega
+  unfold f32MulSig
+  by_cases hlt : a * b < 2 ^ 47
+  · rw [if_pos hlt]
+    by_cases hr : roundHalfEven (a * b) (2 ^ 23) = 2 ^ 24
+    · rw [if_pos hr]
+      refine ⟨by decide, by decide, Or.inr rfl, ?_, ?_⟩
+      · intro k
+        change iAbs ((2 : Int) ^ 23 *
+            (if (1 : Int) = 0 then 2 ^ 23 else 2 ^ 24) - a * b) ≤
+          iAbs (k * (if (1 : Int) = 0 then 2 ^ 23 else 2 ^ 24) -
+            a * b)
+        rw [if_neg (by decide : ¬ (1 : Int) = 0)]
+        have hopt := roundHalfEven_optimal (a * b) (2 ^ 23)
+          (by decide) (2 * k)
+        rw [hr] at hopt
+        have he1 : (2 : Int) ^ 23 * 2 ^ 24 = 2 ^ 24 * 2 ^ 23 := by
+          decide
+        have he2 : 2 * k * 2 ^ 23 = k * 2 ^ 24 := by omega
+        rw [he2] at hopt
+        rw [he1]
+        exact hopt
+      · intro _
+        decide
+    · rw [if_neg hr]
+      have hhalf := iAbs_two_mul_le
+        (roundHalfEven_nearest (a * b) (2 ^ 23) (by decide))
+      refine ⟨?_, ?_, Or.inl rfl, ?_, ?_⟩
+      · change 2 ^ 23 ≤ roundHalfEven (a * b) (2 ^ 23)
+        omega
+      · change roundHalfEven (a * b) (2 ^ 23) < 2 ^ 24
+        omega
+      · intro k
+        change iAbs (roundHalfEven (a * b) (2 ^ 23) *
+            (if (0 : Int) = 0 then 2 ^ 23 else 2 ^ 24) - a * b) ≤
+          iAbs (k * (if (0 : Int) = 0 then 2 ^ 23 else 2 ^ 24) -
+            a * b)
+        rw [if_pos rfl]
+        exact roundHalfEven_optimal (a * b) (2 ^ 23) (by decide) k
+      · intro htie
+        have htie' : 2 * ((a * b) % 2 ^ 23) = 2 ^ 23 := htie
+        exact roundHalfEven_tie_even _ _ (by decide) htie'
+  · rw [if_neg hlt]
+    have hhalf := iAbs_two_mul_le
+      (roundHalfEven_nearest (a * b) (2 ^ 24) (by decide))
+    have he3 : ((2 : Int) ^ 24 - 1) * (2 ^ 24 - 1) =
+        2 ^ 48 - 2 ^ 25 + 1 := by decide
+    refine ⟨?_, ?_, Or.inr rfl, ?_, ?_⟩
+    · change 2 ^ 23 ≤ roundHalfEven (a * b) (2 ^ 24)
+      omega
+    · change roundHalfEven (a * b) (2 ^ 24) < 2 ^ 24
+      omega
+    · intro k
+      change iAbs (roundHalfEven (a * b) (2 ^ 24) *
+          (if (1 : Int) = 0 then 2 ^ 23 else 2 ^ 24) - a * b) ≤
+        iAbs (k * (if (1 : Int) = 0 then 2 ^ 23 else 2 ^ 24) -
+          a * b)
+      rw [if_neg (by decide : ¬ (1 : Int) = 0)]
+      exact roundHalfEven_optimal (a * b) (2 ^ 24) (by decide) k
+    · intro htie
+      have htie' : 2 * ((a * b) % 2 ^ 24) = 2 ^ 24 := htie
+      exact roundHalfEven_tie_even _ _ (by decide) htie'
+
+/-- Exactness of the normalised multiplication:
+    when the exact product lands on the result
+    slice's grid at a normalised significand, that
+    significand is the result — correct rounding
+    never moves a representable product. -/
+theorem f32MulSig_exact (a b q : Int)
+    (ha1 : 2 ^ 23 ≤ a) (ha2 : a < 2 ^ 24)
+    (hb1 : 2 ^ 23 ≤ b) (hb2 : b < 2 ^ 24)
+    (h : a * b = q *
+      (if (f32MulSig a b).2 = 0 then 2 ^ 23 else 2 ^ 24)) :
+    (f32MulSig a b).1 = q := by
+  have hcorr := f32MulSig_correct a b ha1 ha2 hb1 hb2
+  by_cases hne : (f32MulSig a b).1 = q
+  · exact hne
+  exfalso
+  have hdpos : (0 : Int) <
+      (if (f32MulSig a b).2 = 0 then 2 ^ 23 else 2 ^ 24) := by
+    by_cases hbump : (f32MulSig a b).2 = 0
+    · rw [if_pos hbump]; decide
+    · rw [if_neg hbump]; decide
+  have hstep := iAbs_grid_step (f32MulSig a b).1 q
+    (if (f32MulSig a b).2 = 0 then 2 ^ 23 else 2 ^ 24)
+    hdpos hne
+  have hopt := hcorr.2.2.2.1 q
+  rw [← h] at hopt
+  have hzero : iAbs (a * b - a * b) = 0 := by
+    have he : a * b - a * b = 0 := by omega
+    rw [he]
+    rfl
+  rw [hzero] at hopt
+  have he2 : (f32MulSig a b).1 *
+      (if (f32MulSig a b).2 = 0 then 2 ^ 23 else 2 ^ 24) -
+      q * (if (f32MulSig a b).2 = 0 then 2 ^ 23 else 2 ^ 24) =
+      (f32MulSig a b).1 *
+        (if (f32MulSig a b).2 = 0 then 2 ^ 23 else 2 ^ 24) -
+        a * b := by rw [h]
+  rw [he2] at hstep
+  omega
+
+/-- Worked rounding examples: aligned addition
+    ties to even both ways at the significand
+    boundary, and a significand product exactly
+    halfway between grid points rounds to the even
+    neighbour, normalised with its exponent bump. -/
+theorem f32_rounding_examples :
+    roundedAddAligned (2 ^ 23) 1 2 = 2 ^ 23 ∧
+    roundedAddAligned (2 ^ 23 + 1) 1 2 = 2 ^ 23 + 2 ∧
+    roundedMulSig (2 ^ 24 - 1) (2 ^ 23 + 2 ^ 22) =
+      25165822 ∧
+    f32MulSig (2 ^ 24 - 1) (2 ^ 23 + 2 ^ 22) =
+      (12582911, 1) := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> decide
+
 
 end XPhageCore
