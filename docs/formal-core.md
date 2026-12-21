@@ -797,9 +797,31 @@ What this is not:
   no splitting when registers run out, and the
   hidden sret pointer for MEMORY returns. Mixed
   eightbytes within two (`{double, long}`) stay
-  in registers. Variadic `al`, Windows x64 /
-  AAPCS64 placement and C++ invisible references
-  are not modelled.
+  in registers. The variadic/Windows/AAPCS64 core
+  adds the three remaining placement conventions
+  (System V AMD64 psABI §3.2.3, Microsoft's x64
+  calling convention, Arm AAPCS64): SysV `al` is
+  exactly the number of vector registers the
+  placement uses, capped at 8 — the value the
+  Lysogen emitter loads on extern calls; Windows
+  x64 places the first four arguments by position
+  in RCX/RDX/R8/R9 or XMM0–XMM3 with the rest on
+  the stack above the always-reserved 32-byte
+  shadow space (no Lysogen emitter exists for
+  Windows — placement there is LLVM's/the C++
+  compiler's, so this models the convention
+  itself); AAPCS64 counts x0–x7 and v0–v7
+  independently with stack overflow, and an HFA of
+  1–4 same-type float members rides consecutive v
+  registers wholly or not at all, mirroring the
+  LLVM backend's extern-FFI classification (the
+  Lysogen AArch64 emitter passes aggregates as
+  one-word pointers). Every placement is proved
+  injective with stack offsets strictly increasing
+  in argument order. C++ invisible references, the
+  variadic register save area, Windows variadic
+  float duplication and Apple arm64 variadic stack
+  passing are not modelled.
   The orphan core now covers the
   dependency-package boundary: origin is the
   manifest identity of the nearest `xpm.toml`
