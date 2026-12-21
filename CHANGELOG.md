@@ -25,6 +25,19 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: trusted foreign / lying FFI boundary
+  — foreign code modelled over a lent buffer with a
+  return descriptor; honest foreign code proved to
+  preserve and compose safety, lying foreign code
+  counterexemplified clause by clause (null, length,
+  tag, bound, private alias, undeclared mutation),
+  the unconditional and contract-alone safety claims
+  proved false, pre-call checks proved to prevent
+  the call and post-return validation proved exact
+  for the descriptor clauses, with mutation
+  rollback, dangling results and wrong contents
+  proved unrecoverable by checks — with no `sorry`.
+
 - Formal core: fundamental-type orphan locality
   — receiver type expressions mechanized with
   locality flowing through `ref`/`mut_ref`/`Box`
