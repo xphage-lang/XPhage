@@ -25,6 +25,17 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: variadic `al`, Windows x64 and
+  AAPCS64 argument placement — SysV `al` proved
+  exactly the number of vector registers used
+  (0–8), Windows first four arguments by position
+  in RCX/RDX/R8/R9 or XMM0–XMM3 above the
+  32-byte shadow space, AAPCS64 x0–x7/v0–v7
+  counted independently with HFA aggregates in
+  consecutive v registers or wholly on the stack;
+  every placement injective with stack offsets
+  strictly increasing — with no `sorry`.
+
 - Formal core: emitter exact interval
   construction for linear-scan register
   allocation — parameters touch at 0, every
