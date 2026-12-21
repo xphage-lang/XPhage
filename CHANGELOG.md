@@ -25,6 +25,21 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: emitter exact interval
+  construction for linear-scan register
+  allocation — parameters touch at 0, every
+  definition and use touches at its linearised
+  position, live-in/live-out blocks widen to
+  their span boundaries; the point set is
+  characterized exactly, both endpoints are
+  attained, every use lies inside, the interval
+  is the least covering interval (endpoints
+  exact, not padded), widening only widens,
+  variables used at one position overlap so
+  greedy admission never gives them one
+  register, and disjoint point sets expire
+  cleanly — with no `sorry`.
+
 - Formal core: IEEE 754 binary32, NaN payloads
   and correctly rounded arithmetic — the 1/8/23
   format with quiet/signalling NaN split by the
