@@ -25,6 +25,20 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: IEEE 754 binary32, NaN payloads
+  and correctly rounded arithmetic — the 1/8/23
+  format with quiet/signalling NaN split by the
+  quiet bit and 22-bit payload, encode/decode
+  round-trip, quieting that preserves sign and
+  payload (binary64 payload included), arithmetic
+  NaN results always quiet by quieting
+  propagation, grid rounding proved optimal and
+  unique off a tie, correctly rounded aligned
+  addition, and normalised significand
+  multiplication with renormalisation and carry
+  proved nearest, ties-to-even and exact on-grid
+  — with no `sorry`.
+
 - Formal core: DRF-SC candidate-order acyclicity
   settled against the existing RC11 axioms — the
   relaxed store-buffering execution proves it does
