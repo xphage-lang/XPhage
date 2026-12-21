@@ -1,0 +1,12 @@
+// Orphan impl: Display is a stdlib nexus and Vec is a builtin,
+// non-fundamental head — Vec<Celsius> is not local to this
+// package just because Celsius is, so the impl is XP2023
+// (Rust RFC 1023/2451: only ref/mut_ref/Box are fundamental).
+~link "core"
+forge Celsius { deg: int = 0 }
+impl Display for Vec<Celsius> {
+    display() -> str { return "vec" }
+}
+pulse main() {
+    beam "hi"
+}
