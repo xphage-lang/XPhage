@@ -23,6 +23,20 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Added
+
+- Formal core: DRF-SC candidate-order acyclicity
+  settled against the existing RC11 axioms — the
+  relaxed store-buffering execution proves it does
+  not follow from consistency plus race-freedom
+  alone, each edge class (`hb`/`mo`/`fr`) is
+  acyclic on its own, and both candidate orders
+  are proved acyclic for plain-only executions
+  (race-free, per-thread program order total, no
+  RMW) and all-SC executions, discharging the
+  total-order construction's irreflexivity
+  hypothesis in those regimes — with no `sorry`.
+
 ## [0.3.3] - 2026-12-18
 
 ### Added
