@@ -145,8 +145,14 @@ revoked returns -1 without touching it, freed is the
 panic case, and no transition resurrects a guard; the
 declared-specification boundary of VeriFFI, Korkut,
 Stark & Appel, POPL 2025, with only the XPhage side
-mechanized — foreign code and a lying contract remain
-trusted), and the Send/Sync structural summary core
+mechanized there; the trusted-foreign core at the end
+of the file mechanizes the foreign function itself —
+honest foreign code preserves and composes safety,
+lying foreign code breaks each contract clause in a
+counterexample, pre/post boundary checks recover
+exactly the descriptor half, and undeclared mutation,
+dangling results and wrong contents stay trusted),
+and the Send/Sync structural summary core
 (XP3016/XP3019 — the two-bit summary recurses over
 fields/elements by conjunction, a raw pointer or
 `flux` anywhere inside poisons both bits, a closure
@@ -15246,7 +15252,8 @@ theorem aarch64_encodings :
    mutable alias — the three facts that keep
    foreign code from fabricating ownership.
    Foreign code itself and a lying declared
-   contract remain trusted, stated as before. -/
+   contract are the trusted-foreign core at the
+   end of the file. -/
 
 /-- Echo join synchronizes: a child write, the
     join edge, and a parent read after the join
@@ -20996,5 +21003,667 @@ theorem orphanTy_fixture_shapes :
         (.tupleTy (.nominal ⟨9, 9, 9⟩) .prim) =
       false := by
   decide
+
+/- ── Trusted foreign code: the lying-FFI boundary ──
+   The earlier cores mechanize the XPhage side of the
+   boundary: trust zones (XP3010–XP3014), the declared
+   contract and its provable call-site violations
+   (XP3017), the missing-contract warning (XP3018),
+   the callback guard, frame isolation and the
+   return-bound rule.  This core mechanizes the part
+   that was parked as trusted: the foreign function
+   itself, split into the two cases the surface
+   actually faces.
+
+   Sources read for this core (primary): the
+   Rustonomicon, "FFI" and "Meet Safe and Unsafe"
+   (doc.rust-lang.org/nomicon): foreign functions are
+   unsafe to call because the other language can do
+   arbitrary operations the compiler cannot check,
+   the compiler cannot check that an `extern`
+   declaration matches the real foreign signature,
+   and `unsafe` declares a contract the compiler
+   cannot check together with the programmer's claim
+   to have upheld it; and Jung, Jourdan, Krebbers &
+   Dreyer, "RustBelt: Securing the Foundations of
+   the Rust Programming Language", POPL 2018: a
+   library using unsafe features is a safe extension
+   exactly when it meets the verification condition
+   its type imposes — safety is conditional on the
+   unsafe side meeting that condition, never
+   unconditional.  Ideas reimplemented in XPhage's
+   own form; no code copied.
+
+   The model: foreign code is a function from the
+   cell store to a new store and a return descriptor
+   (pointer, length, tag, capsule bound, liveness).
+   The caller lends one buffer, the cells
+   `[base, base + cap)`; every other cell is private.
+   This is the `owner(caller)` buffer shape of the
+   surface contract.  An honest foreign function
+   meets the safety clauses for every input store:
+   it writes no private cell (no undeclared mutation,
+   no aliasing write outside the lent buffer) and
+   returns a nonnull pointer into the lent buffer,
+   a length within capacity, the expected tag, a
+   bound no deeper than the caller's capsule depth,
+   and a live (not freed) result.  For honest
+   foreign code safety is preserved and composes.
+
+   A lying foreign function breaks a clause, and
+   each clause has a concrete counterexample below:
+   null return, over-capacity and negative length,
+   wrong tag, too-deep bound, a returned alias of a
+   private cell, and an undeclared write to a
+   private cell behind a perfectly valid return.
+   So the unconditional claim — every foreign
+   function preserves safety, or a declared contract
+   with a conforming call site makes the foreign
+   side safe — is not merely unproved, it is false
+   in this model, and proved false.  XP3017/XP3018
+   and `--unsafe-report` make the boundary declared
+   and auditable; they do not verify the foreign
+   implementation, exactly as the diagnostics say.
+
+   Boundary checks recover exactly the descriptor
+   half.  The pre-call checks (`ffi_require_len`,
+   `ffi_require_nonnull_word` in `library/ffi`) run
+   before foreign code, so a failed check means the
+   call never happens and the store is unchanged,
+   whatever the foreign function would have done.
+   The post-return validation (nonnull, pointer in
+   the lent range, length within capacity, tag,
+   bound) filters the returned descriptor: a result
+   it accepts satisfies those clauses even when the
+   foreign function lied.  What no descriptor check
+   recovers is also proved: an undeclared private
+   write already happened before validation runs
+   and is not rolled back, a dangling (already
+   freed) result with a valid-looking descriptor
+   passes, and wrong contents inside the lent
+   buffer are safety-honest but functionally wrong —
+   safety is not correctness.  A nonzero argument
+   pointer likewise passes the nonnull check
+   without being a valid or lent pointer.
+
+   Model boundary, stated plainly: foreign code is
+   modelled as returning control with a store and a
+   descriptor.  Foreign code that never returns,
+   crashes, overwrites code or stack, races from
+   its own threads, or frees memory the descriptor
+   still names is outside the model; in one process
+   no descriptor check survives arbitrary native
+   code, and that residue stays trusted — the
+   Engine-zone placement (XP3010), the contract
+   (XP3017/XP3018) and the unsafe-surface report are
+   how the surface keeps that trust declared,
+   counted and behind a safe pulse signature. -/
+
+/-- The descriptor a foreign call returns: pointer,
+    length, variant tag, capsule bound and whether
+    the result is still live (not already freed by
+    the foreign side, the `owner`/`free` terms). -/
+structure FfiReturn where
+  ptr : Nat
+  len : Int
+  tag : Nat
+  bound : Nat
+  live : Bool
+  deriving DecidableEq, Repr
+
+/-- The cell store foreign code can reach. -/
+abbrev FfiCells := Nat → Int
+
+/-- A foreign function: store in, store and return
+    descriptor out.  Nothing about it is assumed;
+    honesty is a predicate on it, below. -/
+abbrev ForeignFn := FfiCells → FfiCells × FfiReturn
+
+/-- The lent buffer: cells `[base, base + cap)`.
+    Every other cell is the caller's private state. -/
+def ffiLent (base cap i : Nat) : Prop :=
+  base ≤ i ∧ i < base + cap
+
+/-- The return clauses a wrapper can check from the
+    descriptor alone: nonnull, pointer inside the
+    lent buffer, length within capacity, expected
+    tag, bound within the caller's capsule depth. -/
+def ffiReturnChecked (base cap expected depth : Nat)
+    (r : FfiReturn) : Prop :=
+  r.ptr ≠ 0 ∧ ffiLent base cap r.ptr ∧
+  0 ≤ r.len ∧ r.len ≤ (cap : Int) ∧
+  r.tag = expected ∧ r.bound ≤ depth
+
+/-- Full return safety: the checked clauses plus
+    liveness, which no descriptor check can see. -/
+def ffiReturnSafe (base cap expected depth : Nat)
+    (r : FfiReturn) : Prop :=
+  ffiReturnChecked base cap expected depth r ∧
+  r.live = true
+
+/-- Frame safety: no private cell changes.  Writes
+    inside the lent buffer are the declared effect;
+    any other write is undeclared mutation. -/
+def ffiFrameSafe (base cap : Nat)
+    (s s' : FfiCells) : Prop :=
+  ∀ i, ¬ ffiLent base cap i → s' i = s i
+
+/-- One call is safe: frame preserved and the
+    return descriptor fully safe. -/
+def ffiCallSafe (base cap expected depth : Nat)
+    (s : FfiCells) (out : FfiCells × FfiReturn) :
+    Prop :=
+  ffiFrameSafe base cap s out.1 ∧
+  ffiReturnSafe base cap expected depth out.2
+
+/-- Honest foreign code: the safety clauses hold
+    for every input store.  This is the verification
+    condition of the declared contract; meeting it
+    is the foreign side's obligation, and the
+    compiler cannot check that it does.  Honesty
+    here is safety only, not functional correctness
+    (proved apart below). -/
+def ForeignHonest (base cap expected depth : Nat)
+    (f : ForeignFn) : Prop :=
+  ∀ s, ffiCallSafe base cap expected depth s (f s)
+
+/-- Honest foreign code preserves safety: private
+    cells survive the call and the return is safe.
+    The preservation half of the boundary. -/
+theorem foreign_honest_preserves
+    {base cap expected depth : Nat} {f : ForeignFn}
+    (hf : ForeignHonest base cap expected depth f)
+    (s : FfiCells) :
+    ffiFrameSafe base cap s (f s).1 ∧
+    ffiReturnSafe base cap expected depth (f s).2 :=
+  hf s
+
+/-- A private cell reads back unchanged after an
+    honest call, whatever the foreign code computed
+    inside the lent buffer. -/
+theorem foreign_honest_private
+    {base cap expected depth : Nat} {f : ForeignFn}
+    (hf : ForeignHonest base cap expected depth f)
+    (s : FfiCells) {i : Nat}
+    (hi : ¬ ffiLent base cap i) :
+    (f s).1 i = s i :=
+  (hf s).1 i hi
+
+/-- Reading the returned buffer within its declared
+    length stays inside the lent region: an honest
+    length cannot lead the caller into private
+    cells. -/
+theorem foreign_honest_read_in_lent
+    {base cap expected depth : Nat} {f : ForeignFn}
+    (hf : ForeignHonest base cap expected depth f)
+    (s : FfiCells) {k : Nat}
+    (hk : (k : Int) < (f s).2.len) :
+    ffiLent base cap (base + k) := by
+  obtain ⟨-, ⟨-, -, -, hlen, -, -⟩, -⟩ := hf s
+  constructor <;> omega
+
+/-- Honest calls compose: two honest foreign calls
+    over the same lent buffer are one honest call —
+    the second return is safe and private cells
+    survive both.  Safety is not spent by calling
+    foreign code twice. -/
+theorem foreign_honest_compose
+    {base cap expected depth : Nat}
+    {f g : ForeignFn}
+    (hf : ForeignHonest base cap expected depth f)
+    (hg : ForeignHonest base cap expected depth g) :
+    ForeignHonest base cap expected depth
+      (fun s => g (f s).1) := by
+  intro s
+  refine ⟨fun i hi => ?_, (hg (f s).1).2⟩
+  rw [(hg (f s).1).1 i hi, (hf s).1 i hi]
+
+/-- The honest package, composed with the earlier
+    boundary cores: private cells preserved, return
+    safe, the return bound passes the capsule rule,
+    no zone grants the mutable-alias capability,
+    and a revoked callback guard still refuses the
+    work.  These are the guarantees that hold when
+    the foreign side keeps the contract. -/
+theorem foreign_honest_package
+    {base cap expected depth : Nat} {f : ForeignFn}
+    (hf : ForeignHonest base cap expected depth f)
+    (s : FfiCells) {i : Nat}
+    (hi : ¬ ffiLent base cap i) (z : Zone)
+    (work : Int) :
+    (f s).1 i = s i ∧
+    ffiReturnSafe base cap expected depth (f s).2 ∧
+    ffiReturnAllowed depth (f s).2.bound = true ∧
+    zoneAllows z .mutAlias = false ∧
+    cbCall .revoked work = some (-1) := by
+  obtain ⟨hframe, hret⟩ := hf s
+  refine ⟨hframe i hi, hret, ?_,
+    mutAlias_never_allowed z, rfl⟩
+  simp [ffiReturnAllowed, hret.1.2.2.2.2.2]
+
+/- ── Boundary checks: what validation recovers ── -/
+
+/-- Post-return validation of the descriptor, the
+    runtime form of the contract clauses: nonnull,
+    pointer in the lent range, length within
+    capacity, tag and bound.  Liveness is not
+    checked because a descriptor cannot show it. -/
+def ffiValidateReturn (base cap expected depth : Nat)
+    (r : FfiReturn) : Bool :=
+  (r.ptr != 0) && decide (base ≤ r.ptr) &&
+  decide (r.ptr < base + cap) &&
+  decide (0 ≤ r.len) && decide (r.len ≤ (cap : Int)) &&
+  (r.tag == expected) && decide (r.bound ≤ depth)
+
+/-- Validation is exact for the checked clauses:
+    it accepts precisely the descriptors satisfying
+    them — no false accept, no false reject. -/
+theorem ffiValidateReturn_iff
+    {base cap expected depth : Nat} {r : FfiReturn} :
+    ffiValidateReturn base cap expected depth r =
+        true ↔
+      ffiReturnChecked base cap expected depth r := by
+  simp [ffiValidateReturn, ffiReturnChecked, ffiLent,
+    and_assoc]
+
+/-- Each lying descriptor is rejected: null,
+    over-capacity or negative length, wrong tag,
+    too-deep bound, and a pointer outside the lent
+    buffer (a private-cell alias). -/
+theorem ffiValidateReturn_rejects
+    {base cap expected depth : Nat} {r : FfiReturn}
+    (h : r.ptr = 0 ∨ (cap : Int) < r.len ∨
+      r.len < 0 ∨ r.tag ≠ expected ∨
+      depth < r.bound ∨ ¬ ffiLent base cap r.ptr) :
+    ffiValidateReturn base cap expected depth r =
+      false := by
+  cases hv : ffiValidateReturn base cap expected
+      depth r with
+  | false => rfl
+  | true =>
+      exfalso
+      obtain ⟨h1, h2, h3, h4, h5, h6⟩ :=
+        ffiValidateReturn_iff.mp hv
+      rcases h with h | h | h | h | h | h
+      · exact h1 h
+      · omega
+      · omega
+      · exact h h5
+      · omega
+      · exact h h2
+
+/-- The runtime pre-call checks of `library/ffi`:
+    `ffi_require_nonnull_word` and `ffi_require_len`
+    as total predicates (the surface panics). -/
+def ffiRequireNonnull (word : Nat) : Bool :=
+  word != 0
+
+def ffiRequireLen (len : Int) (cap : Nat) : Bool :=
+  decide (0 ≤ len ∧ len ≤ (cap : Int))
+
+theorem ffiRequireNonnull_iff {word : Nat} :
+    ffiRequireNonnull word = true ↔ word ≠ 0 := by
+  simp [ffiRequireNonnull]
+
+theorem ffiRequireLen_iff {len : Int} {cap : Nat} :
+    ffiRequireLen len cap = true ↔
+      0 ≤ len ∧ len ≤ (cap : Int) := by
+  simp [ffiRequireLen]
+
+/-- Nonnull is not valid: a private-cell address
+    passes the nonnull check while lying outside
+    the lent buffer.  The check stops exactly the
+    null case, no more. -/
+theorem ffiRequireNonnull_not_valid :
+    ffiRequireNonnull 3 = true ∧
+    ¬ ffiLent 10 4 3 := by
+  refine ⟨rfl, ?_⟩
+  simp [ffiLent]
+
+/-- A checked call: foreign code runs, then the
+    descriptor is validated.  The resulting store
+    is kept either way — validation can refuse the
+    descriptor, it cannot un-run the call. -/
+def ffiCheckedCall (base cap expected depth : Nat)
+    (f : ForeignFn) (s : FfiCells) :
+    FfiCells × Option FfiReturn :=
+  let out := f s
+  if ffiValidateReturn base cap expected depth out.2
+  then (out.1, some out.2)
+  else (out.1, none)
+
+/-- Validation restores the descriptor half against
+    any foreign function, honest or lying: a result
+    the checked call accepts satisfies every checked
+    clause.  No honesty hypothesis is needed. -/
+theorem ffiCheckedCall_some_checked
+    {base cap expected depth : Nat} {f : ForeignFn}
+    {s : FfiCells} {r : FfiReturn}
+    (h : (ffiCheckedCall base cap expected depth
+      f s).2 = some r) :
+    ffiReturnChecked base cap expected depth r := by
+  unfold ffiCheckedCall at h
+  by_cases hv : ffiValidateReturn base cap expected
+      depth (f s).2
+  · rw [ite_eq_left hv] at h
+    have hr : r = (f s).2 := by
+      simpa using h.symm
+    subst hr
+    exact ffiValidateReturn_iff.mp hv
+  · rw [ite_eq_right hv] at h
+    simp at h
+
+/-- Validation does not falsely reject honest
+    foreign code: its descriptor is always accepted. -/
+theorem ffiCheckedCall_honest_accepts
+    {base cap expected depth : Nat} {f : ForeignFn}
+    (hf : ForeignHonest base cap expected depth f)
+    (s : FfiCells) :
+    (ffiCheckedCall base cap expected depth f s).2 =
+      some (f s).2 := by
+  unfold ffiCheckedCall
+  rw [ite_eq_left (ffiValidateReturn_iff.mpr
+    (hf s).2.1)]
+
+/-- The full wrapper: pre-call argument checks,
+    then the checked call.  A failed pre-check means
+    foreign code never runs. -/
+def ffiWrappedCall (base cap expected depth : Nat)
+    (argPtr : Nat) (argLen : Int)
+    (f : ForeignFn) (s : FfiCells) :
+    FfiCells × Option FfiReturn :=
+  if ffiRequireNonnull argPtr &&
+      ffiRequireLen argLen cap
+  then ffiCheckedCall base cap expected depth f s
+  else (s, none)
+
+/-- A failed pre-check leaves the store literally
+    unchanged and yields no result, whatever the
+    foreign function would have done: pre-validation
+    prevents the call, unlike post-validation. -/
+theorem ffiWrappedCall_precheck_fail
+    {base cap expected depth argPtr : Nat}
+    {argLen : Int} {f : ForeignFn} {s : FfiCells}
+    (h : (ffiRequireNonnull argPtr &&
+      ffiRequireLen argLen cap) = false) :
+    ffiWrappedCall base cap expected depth argPtr
+        argLen f s = (s, none) := by
+  unfold ffiWrappedCall
+  rw [ite_eq_right (by simp [h])]
+
+/-- An accepted wrapped result satisfies the checked
+    clauses for any foreign function, and the
+    argument checks that admitted the call held. -/
+theorem ffiWrappedCall_some_checked
+    {base cap expected depth argPtr : Nat}
+    {argLen : Int} {f : ForeignFn} {s : FfiCells}
+    {r : FfiReturn}
+    (h : (ffiWrappedCall base cap expected depth
+      argPtr argLen f s).2 = some r) :
+    ffiReturnChecked base cap expected depth r ∧
+    argPtr ≠ 0 ∧ 0 ≤ argLen ∧
+    argLen ≤ (cap : Int) := by
+  unfold ffiWrappedCall at h
+  by_cases hpre : (ffiRequireNonnull argPtr &&
+      ffiRequireLen argLen cap) = true
+  · rw [ite_eq_left hpre] at h
+    have hargs := Bool.and_eq_true_iff.mp hpre
+    exact ⟨ffiCheckedCall_some_checked h,
+      ffiRequireNonnull_iff.mp hargs.1,
+      ffiRequireLen_iff.mp hargs.2⟩
+  · rw [ite_eq_right hpre] at h
+    simp at h
+
+/- ── Lying foreign code: the counterexamples ──
+   One concrete boundary throughout: lent buffer
+   `[10, 14)`, expected tag 7, caller depth 2,
+   private cell 3.  A valid return is
+   `⟨10, 4, 7, 2, true⟩`; each liar breaks one
+   clause. -/
+
+/-- Lies about nonnull: returns a null pointer. -/
+def ffiLyingNull : ForeignFn :=
+  fun s => (s, ⟨0, 4, 7, 2, true⟩)
+
+/-- Lies about length: one past capacity, so a
+    caller trusting it reads cell 14, private. -/
+def ffiLyingLen : ForeignFn :=
+  fun s => (s, ⟨10, 5, 7, 2, true⟩)
+
+/-- Lies about length the other way: negative. -/
+def ffiLyingNegLen : ForeignFn :=
+  fun s => (s, ⟨10, -1, 7, 2, true⟩)
+
+/-- Lies about the tag: the caller would dispatch
+    on variant 7, the payload is variant 8. -/
+def ffiLyingTag : ForeignFn :=
+  fun s => (s, ⟨10, 4, 8, 2, true⟩)
+
+/-- Lies about the bound: a value from deeper than
+    the caller's capsule, the escape XP3009 bans. -/
+def ffiLyingBound : ForeignFn :=
+  fun s => (s, ⟨10, 4, 7, 3, true⟩)
+
+/-- Lies by aliasing: returns a pointer to private
+    cell 3, handing the caller a second name for
+    state it believed exclusive. -/
+def ffiLyingAlias : ForeignFn :=
+  fun s => (s, ⟨3, 4, 7, 2, true⟩)
+
+/-- Lies by undeclared mutation: writes private
+    cell 3, then returns a perfectly valid
+    descriptor.  The most dangerous shape, because
+    every descriptor check passes. -/
+def ffiLyingMutate : ForeignFn :=
+  fun s => (xUpdate s 3 999, ⟨10, 4, 7, 2, true⟩)
+
+/-- Lies about liveness: the descriptor is valid
+    but the result was already freed — the
+    `owner`/`free` lie no descriptor check sees. -/
+def ffiLyingDangling : ForeignFn :=
+  fun s => (s, ⟨10, 4, 7, 2, false⟩)
+
+/-- Wrong contents, valid everything: garbage
+    written inside the lent buffer.  Safety-honest,
+    functionally wrong. -/
+def ffiWrongValue : ForeignFn :=
+  fun s => (xUpdate s 10 999, ⟨10, 4, 7, 2, true⟩)
+
+/-- Every descriptor liar is unsafe at this
+    boundary, for every input store: null, length
+    both ways, tag, bound and private alias each
+    break call safety on their own. -/
+theorem ffi_lying_descriptor_unsafe (s : FfiCells) :
+    ¬ ffiCallSafe 10 4 7 2 s (ffiLyingNull s) ∧
+    ¬ ffiCallSafe 10 4 7 2 s (ffiLyingLen s) ∧
+    ¬ ffiCallSafe 10 4 7 2 s (ffiLyingNegLen s) ∧
+    ¬ ffiCallSafe 10 4 7 2 s (ffiLyingTag s) ∧
+    ¬ ffiCallSafe 10 4 7 2 s (ffiLyingBound s) ∧
+    ¬ ffiCallSafe 10 4 7 2 s (ffiLyingAlias s) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    · rintro ⟨-, h, -⟩
+      simp [ffiLyingNull, ffiLyingLen, ffiLyingNegLen,
+        ffiLyingTag, ffiLyingBound, ffiLyingAlias,
+        ffiReturnChecked, ffiLent] at h
+
+/-- The over-capacity length reaches a private cell:
+    trusting it, the caller's last read is cell 14,
+    outside the lent buffer, holding whatever
+    private value was there. -/
+theorem ffi_lying_len_reaches_private :
+    ¬ ffiLent 10 4 14 ∧
+    (fun i => if i = 14 then (777 : Int) else 0) 14 =
+      777 :=
+  ⟨by simp [ffiLent], rfl⟩
+
+/-- The aliasing return breaks exclusivity: writing
+    through the returned pointer writes private
+    cell 3, visible under its private name. -/
+theorem ffi_lying_alias_writes_private
+    (s : FfiCells) :
+    ¬ ffiLent 10 4 (ffiLyingAlias s).2.ptr ∧
+    xUpdate s (ffiLyingAlias s).2.ptr 999 3 = 999 :=
+  ⟨by simp [ffiLyingAlias, ffiLent],
+   by simp [ffiLyingAlias, xUpdate]⟩
+
+/-- Undeclared mutation breaks the frame invariant
+    and honesty itself, behind a valid return. -/
+theorem ffi_lying_mutate_unsafe :
+    ¬ ffiCallSafe 10 4 7 2 (fun _ => 0)
+      (ffiLyingMutate (fun _ => 0)) ∧
+    ¬ ForeignHonest 10 4 7 2 ffiLyingMutate := by
+  have hcell :
+      (ffiLyingMutate (fun _ => (0 : Int))).1 3 =
+        999 := by
+    simp [ffiLyingMutate, xUpdate]
+  constructor
+  · rintro ⟨hframe, -⟩
+    have h3 := hframe 3 (by simp [ffiLent])
+    rw [hcell] at h3
+    simp at h3
+  · intro hh
+    have h3 := (hh (fun _ => 0)).1 3
+      (by simp [ffiLent])
+    rw [hcell] at h3
+    simp at h3
+
+/-- Validation catches every descriptor liar: the
+    checked call refuses each of their results.
+    This is the half of the lie checks recover. -/
+theorem ffi_checked_rejects_liars (s : FfiCells) :
+    (ffiCheckedCall 10 4 7 2 ffiLyingNull s).2 =
+      none ∧
+    (ffiCheckedCall 10 4 7 2 ffiLyingLen s).2 =
+      none ∧
+    (ffiCheckedCall 10 4 7 2 ffiLyingNegLen s).2 =
+      none ∧
+    (ffiCheckedCall 10 4 7 2 ffiLyingTag s).2 =
+      none ∧
+    (ffiCheckedCall 10 4 7 2 ffiLyingBound s).2 =
+      none ∧
+    (ffiCheckedCall 10 4 7 2 ffiLyingAlias s).2 =
+      none := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    · unfold ffiCheckedCall
+      rw [ite_eq_right]
+      simp [ffiValidateReturn, ffiLyingNull,
+        ffiLyingLen, ffiLyingNegLen, ffiLyingTag,
+        ffiLyingBound, ffiLyingAlias]
+
+/-- Validation cannot roll back undeclared
+    mutation: the mutating liar's descriptor is
+    accepted and private cell 3 is already changed.
+    Post-return checks filter descriptors; they do
+    not restore the store. -/
+theorem ffi_checked_cannot_undo_mutation :
+    (ffiCheckedCall 10 4 7 2 ffiLyingMutate
+        (fun _ => 0)).2 = some ⟨10, 4, 7, 2, true⟩ ∧
+    (ffiCheckedCall 10 4 7 2 ffiLyingMutate
+        (fun _ => 0)).1 3 = 999 := by
+  constructor
+  · unfold ffiCheckedCall
+    rw [ite_eq_left (by
+      simp [ffiLyingMutate, ffiValidateReturn])]
+    rfl
+  · simp [ffiCheckedCall, ffiLyingMutate, xUpdate,
+      ffiValidateReturn]
+
+/-- Validation cannot see liveness: the dangling
+    liar passes every descriptor check and is
+    accepted, yet its return is not safe.  Checked
+    is not safe; the `owner`/`free` terms stay
+    trusted. -/
+theorem ffi_checked_cannot_see_dangling
+    (s : FfiCells) :
+    ffiValidateReturn 10 4 7 2
+        (ffiLyingDangling s).2 = true ∧
+    (ffiCheckedCall 10 4 7 2 ffiLyingDangling s).2 =
+      some ⟨10, 4, 7, 2, false⟩ ∧
+    ¬ ffiReturnSafe 10 4 7 2
+      (ffiLyingDangling s).2 := by
+  refine ⟨rfl, rfl, ?_⟩
+  rintro ⟨-, hlive⟩
+  simp [ffiLyingDangling] at hlive
+
+/-- Safety is not correctness: wrong contents
+    inside the lent buffer meet every safety clause
+    — the function is honest by this contract —
+    while the buffer holds garbage.  No boundary
+    check distinguishes it from a correct result. -/
+theorem ffi_safety_not_correctness :
+    ForeignHonest 10 4 7 2 ffiWrongValue ∧
+    ∀ s, (ffiWrongValue s).1 10 = 999 := by
+  constructor
+  · intro s
+    refine ⟨fun i hi => ?_, ?_⟩
+    · simp [ffiWrongValue, xUpdate]
+      intro h10
+      subst h10
+      exact absurd ⟨by omega, by omega⟩ hi
+    · refine ⟨?_, rfl⟩
+      exact ⟨by simp [ffiWrongValue],
+        by simp [ffiWrongValue, ffiLent],
+        by simp [ffiWrongValue],
+        by simp [ffiWrongValue],
+        by simp [ffiWrongValue],
+        by simp [ffiWrongValue]⟩
+  · intro s
+    simp [ffiWrongValue, xUpdate]
+
+/-- The unconditional claim is false, not merely
+    unproved: it is not the case that every foreign
+    function preserves safety at this boundary. -/
+theorem ffi_no_universal_foreign_safety :
+    ¬ ∀ (f : ForeignFn) (s : FfiCells),
+      ffiCallSafe 10 4 7 2 s (f s) := by
+  intro hall
+  exact (ffi_lying_descriptor_unsafe
+    (fun _ => 0)).1 (hall ffiLyingNull (fun _ => 0))
+
+/-- A declared contract with a conforming call site
+    does not make the foreign side safe: XP3017
+    finds nothing to flag, and the foreign function
+    still lies.  The contract declares the boundary;
+    it does not verify the implementation. -/
+theorem ffi_contract_alone_not_safety :
+    ∃ f : ForeignFn,
+      contractViolated ⟨true, true, true, true⟩
+          ⟨false, false, false, false⟩ = false ∧
+      ¬ ForeignHonest 10 4 7 2 f :=
+  ⟨ffiLyingMutate, rfl,
+   ffi_lying_mutate_unsafe.2⟩
+
+/-- A missing contract (the XP3018 warning class)
+    is the same trust, undeclared: the warning
+    fires, and nothing about the foreign function
+    is thereby constrained. -/
+theorem ffi_missing_contract_not_safety :
+    ∃ f : ForeignFn,
+      contractMissing true none = true ∧
+      ¬ ForeignHonest 10 4 7 2 f :=
+  ⟨ffiLyingMutate, rfl,
+   ffi_lying_mutate_unsafe.2⟩
+
+/-- What survives a lying foreign function is the
+    XPhage side of the boundary, because it never
+    depended on foreign behaviour: Logic and UI
+    still hold no FFI capability (XP3010), no zone
+    grants a mutable alias (XP3014), a revoked
+    callback guard still refuses its work, and a
+    provably violating call site is still flagged
+    (XP3017).  These are guarantees about the
+    program the compiler accepted, not about what
+    foreign code does once running. -/
+theorem ffi_lying_surviving_guarantees
+    {c : Contract} {s : CallSite}
+    (hc : c.nonnull = true)
+    (hs : s.literalNull = true) (work : Int) :
+    zoneAllows .logic .ffi = false ∧
+    zoneAllows .ui .ffi = false ∧
+    (∀ z : Zone, zoneAllows z .mutAlias = false) ∧
+    cbCall .revoked work = some (-1) ∧
+    contractViolated c s = true :=
+  ⟨rfl, rfl, mutAlias_never_allowed, rfl,
+   contract_null_violation hc hs⟩
 
 end XPhageCore
