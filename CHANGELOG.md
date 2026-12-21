@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: fundamental-type orphan locality
+  — receiver type expressions mechanized with
+  locality flowing through `ref`/`mut_ref`/`Box`
+  and stopping at non-fundamental heads, so
+  `Vec<Local>`/`Option<Local>` are not local
+  (XP2023, golden fixtures pin both) and two
+  packages cannot both definably implement one
+  foreign nexus for one receiver — with no
+  `sorry`.
+
 - Formal core: variadic `al`, Windows x64 and
   AAPCS64 argument placement — SysV `al` proved
   exactly the number of vector registers used
