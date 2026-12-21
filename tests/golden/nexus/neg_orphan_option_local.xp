@@ -1,0 +1,11 @@
+// Orphan impl: Option is likewise a non-fundamental builtin
+// head, so Option<Celsius> is not local here and implementing
+// the stdlib nexus Display for it is XP2023.
+~link "core"
+forge Celsius { deg: int = 0 }
+impl Display for Option<Celsius> {
+    display() -> str { return "opt" }
+}
+pulse main() {
+    beam "hi"
+}
