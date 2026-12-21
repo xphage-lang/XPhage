@@ -654,10 +654,31 @@ What this is not:
   order, reads-from, modification order and
   from-read, with every read seeing the last
   preceding write to its location in that order.
-  Candidate acyclicity is a stated hypothesis of
-  the construction; deriving it from surface
+  Candidate acyclicity is now settled as far as
+  the graph axioms allow: it does not follow from
+  consistency plus race-freedom alone — the
+  exhibited relaxed store-buffering execution is
+  consistent, race-free (only plain-plain pairs
+  race), and candidate-cyclic, matching the
+  sources' restriction that DRF-SC covers races
+  only on SC accesses (Boehm & Adve, PLDI 2008;
+  Lahav et al., PLDI 2017).  Each edge class alone
+  is acyclic (`hb`/`mo` antisymmetric, `fr`
+  antisymmetric up to the RMW self-loop), one
+  `hb` segment against one `eco` segment never
+  cycles (coherence), and both candidate orders
+  are proved acyclic in the plain-only regime
+  (race-free, program order total within a thread
+  and no RMW as explicit hypotheses) and in the
+  all-SC regime (every candidate edge is a `psc`
+  edge, `rf` through synchronizes-with), which
+  discharges the construction's irreflexivity
+  hypothesis there.  Acyclicity for the mixed
+  surface discipline (plain data guarded by
+  acquire/release flags), deriving it from surface
   program semantics, and translating surface
-  executions into graphs, are not claimed.
+  executions into graphs remain stated, not
+  claimed.
   The store-buffer core mechanizes the FIFO
   buffer operationally (forwarding, drain-all
   preserving loads, fence readiness, FIFO
