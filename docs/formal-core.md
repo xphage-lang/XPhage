@@ -701,9 +701,47 @@ What this is not:
   −1074, smallest subnormal 2^-1074), the finite
   ordering key across that boundary, and
   underflow rounding on the subnormal grid.
-  Correctly rounded arithmetic for every
-  operation, NaN payloads, signed-zero
-  arithmetic and binary32 are not modelled.
+  The binary32 core adds the 1/8/23 format
+  itself: classification splitting NaNs by the
+  quiet bit (top trailing bit) into quiet and
+  signalling with a 22-bit payload, unbiased
+  exponent range −126..127, scaled decoding
+  with gradual-underflow adjacency at 2^-149,
+  and encode/decode as exact inverses between
+  valid fields and 32-bit words (distinct
+  payloads are distinct encodings).  Quieting
+  sets the quiet bit and preserves sign and
+  payload — a signalling NaN becomes the quiet
+  NaN carrying its payload, quieting an
+  already-quiet NaN is the identity — in both
+  binary32 and binary64 (51-bit payload), and
+  the arithmetic NaN result is quieting
+  propagation from the first NaN operand, else
+  the canonical quiet NaN (0x7fc00000), always
+  quiet and abstracting to the specials core's
+  NaN; the result sign/payload an implementation
+  returns are unspecified by IEEE 754, so the
+  sign-preserving choice is a stated refinement,
+  not a claimed requirement.  Correct rounding
+  is proved in optimality form on the scaled
+  grid: no other grid point is nearer the exact
+  value, off a tie the nearest point is unique,
+  and ties go to even.  Aligned addition rounds
+  the exact sum once on its slice, and
+  normalised binary32 significand multiplication
+  (normal significands, renormalisation slice
+  choice and the round-up carry to 2^24
+  included) returns a normalised significand
+  with exponent bump 0 or 1, nearest to the
+  exact product on its slice, ties to even, and
+  exact when the product lands on the grid.
+  Addition renormalisation/cancellation,
+  subnormal results, exponent overflow to
+  infinity, division/square-root/fused
+  multiply-add, directed rounding modes,
+  signed-zero arithmetic, exception flags and
+  emitter selection of these operations are not
+  modelled.
   The liveness core mechanizes the backward
   equation (uses live before, definitions kill,
   flow across non-defining instructions), the
