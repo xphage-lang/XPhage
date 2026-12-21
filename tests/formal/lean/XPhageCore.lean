@@ -19131,4 +19131,737 @@ theorem f32_rounding_examples :
   refine ⟨?_, ?_, ?_, ?_⟩ <;> decide
 
 
+/- ── Emitter interval construction core ──
+   The liveness cores mechanized the backward
+   equation, its CFG fixpoint, spill choice and
+   greedy admission, and stated the emitter's
+   exact interval construction out.  This core
+   brings the construction in, as
+   `linear_scan_allocate` performs it, in the
+   linear-scan form of Poletto & Sarkar ("Linear
+   Scan Register Allocation", TOPLAS 1999): one
+   interval `[first, last]` per name over the
+   linearised layout, holes ignored — where
+   Wimmer & Franz ("Linear Scan Register
+   Allocation on SSA Form", CGO 2010) build
+   ranges with holes in one backward pass, the
+   emitter keeps the single conservative
+   interval and widens it at block boundaries.
+   The construction modelled point for point:
+   parameters touch at 0, every definition and
+   use touches at its linearised position
+   (`first_pos`/`last_pos`), then a live-in
+   block pulls the start back to the block's
+   first position and a live-out block pushes
+   the end to its last.  Mechanized: the point
+   set is characterized exactly (touch or
+   widening point, nothing else), both endpoints
+   are attained by points of the set, every
+   definition and use lies inside the interval,
+   a parameter starts at exactly 0, the interval
+   is the least covering interval (no earlier
+   start or later end than covering requires,
+   with named-endpoint forms: earliest-touch
+   definition is the start, last use the end),
+   widening only widens, a variable live through
+   a block covers the block's whole span,
+   stream liveness is characterized as a use
+   with no intervening definition and a live
+   parameter is live inside its interval, two
+   variables used at one position have
+   overlapping intervals so greedy admission
+   never gives them one register, and disjoint
+   point sets give non-overlapping intervals —
+   the expire step on constructed endpoints.
+   Not modelled: def/use extraction from IR
+   instructions (dest, compound-store and
+   enum-match destinations), block layout
+   arithmetic and successor extraction, joining
+   the per-block live-in/live-out flags to the
+   CFG fixpoint (the flags are taken as given;
+   the emitter's bounded iteration to them is
+   not modelled), candidate exclusions and the
+   use-count profitability filter beyond the
+   nonemptiness it guarantees, the emitter's
+   use-density spill heuristic (the spill core
+   mechanizes the latest-ending rule), interval
+   sort and free-list order, and per-definition
+   SSA intervals — one interval spans all of a
+   name's touches, as the emitter builds it. -/
+
+/-- Minimum of a point list, seeded with its head
+    so a nonempty list's minimum is attained. -/
+def listMin (xs : List Nat) : Nat :=
+  xs.foldl min (xs.head?.getD 0)
+
+/-- Maximum of a point list, seeded likewise. -/
+def listMax (xs : List Nat) : Nat :=
+  xs.foldl max (xs.head?.getD 0)
+
+theorem foldl_min_le_acc (xs : List Nat) (a : Nat) :
+    xs.foldl min a ≤ a := by
+  induction xs generalizing a with
+  | nil => exact Nat.le_refl _
+  | cons x tl ih =>
+      simp only [List.foldl_cons]
+      exact Nat.le_trans (ih (a := min a x))
+        (Nat.min_le_left a x)
+
+theorem foldl_min_le_of_mem {xs : List Nat}
+    {a x : Nat} (hx : x ∈ xs) :
+    xs.foldl min a ≤ x := by
+  induction xs generalizing a with
+  | nil => cases hx
+  | cons y tl ih =>
+      simp only [List.foldl_cons]
+      rcases List.mem_cons.mp hx with rfl | hx
+      · exact Nat.le_trans (foldl_min_le_acc tl _)
+          (Nat.min_le_right a x)
+      · exact ih hx
+
+theorem foldl_min_mem_or_acc {xs : List Nat}
+    {a : Nat} :
+    xs.foldl min a = a ∨ xs.foldl min a ∈ xs := by
+  induction xs generalizing a with
+  | nil => exact Or.inl rfl
+  | cons y tl ih =>
+      simp only [List.foldl_cons]
+      rcases ih (a := min a y) with h | h
+      · rw [h]
+        by_cases hay : a ≤ y
+        · exact Or.inl (Nat.min_eq_left hay)
+        · exact Or.inr (by
+            rw [Nat.min_eq_right (Nat.le_of_not_le hay)]
+            exact List.mem_cons_self)
+      · exact Or.inr (List.mem_cons_of_mem y h)
+
+theorem le_foldl_min {xs : List Nat} {a b : Nat}
+    (hbacc : b ≤ a) (hb : ∀ x ∈ xs, b ≤ x) :
+    b ≤ xs.foldl min a := by
+  induction xs generalizing a with
+  | nil => exact hbacc
+  | cons y tl ih =>
+      simp only [List.foldl_cons]
+      apply ih _ (fun x hx => hb x (List.mem_cons_of_mem y hx))
+      exact Nat.le_min.mpr
+        ⟨hbacc, hb y (List.mem_cons_self)⟩
+
+theorem foldl_max_ge_acc (xs : List Nat) (a : Nat) :
+    a ≤ xs.foldl max a := by
+  induction xs generalizing a with
+  | nil => exact Nat.le_refl _
+  | cons x tl ih =>
+      simp only [List.foldl_cons]
+      exact Nat.le_trans (Nat.le_max_left a x)
+        (ih (a := max a x))
+
+theorem foldl_max_ge_of_mem {xs : List Nat}
+    {a x : Nat} (hx : x ∈ xs) :
+    x ≤ xs.foldl max a := by
+  induction xs generalizing a with
+  | nil => cases hx
+  | cons y tl ih =>
+      simp only [List.foldl_cons]
+      rcases List.mem_cons.mp hx with rfl | hx
+      · exact Nat.le_trans (Nat.le_max_right a x)
+          (foldl_max_ge_acc tl _)
+      · exact ih hx
+
+theorem foldl_max_mem_or_acc {xs : List Nat}
+    {a : Nat} :
+    xs.foldl max a = a ∨ xs.foldl max a ∈ xs := by
+  induction xs generalizing a with
+  | nil => exact Or.inl rfl
+  | cons y tl ih =>
+      simp only [List.foldl_cons]
+      rcases ih (a := max a y) with h | h
+      · rw [h]
+        by_cases hay : y ≤ a
+        · exact Or.inl (Nat.max_eq_left hay)
+        · exact Or.inr (by
+            rw [Nat.max_eq_right (Nat.le_of_not_le hay)]
+            exact List.mem_cons_self)
+      · exact Or.inr (List.mem_cons_of_mem y h)
+
+theorem foldl_max_le {xs : List Nat} {a b : Nat}
+    (hbacc : a ≤ b) (hb : ∀ x ∈ xs, x ≤ b) :
+    xs.foldl max a ≤ b := by
+  induction xs generalizing a with
+  | nil => exact hbacc
+  | cons y tl ih =>
+      simp only [List.foldl_cons]
+      apply ih _ (fun x hx => hb x (List.mem_cons_of_mem y hx))
+      exact Nat.max_le.mpr
+        ⟨hbacc, hb y (List.mem_cons_self)⟩
+
+theorem head?_getD_mem {xs : List Nat}
+    (h : xs ≠ []) : xs.head?.getD 0 ∈ xs := by
+  cases xs with
+  | nil => exact absurd rfl h
+  | cons x tl => simp
+
+theorem listMin_mem {xs : List Nat} (h : xs ≠ []) :
+    listMin xs ∈ xs := by
+  unfold listMin
+  rcases foldl_min_mem_or_acc with hacc | hmem
+  · rw [hacc]; exact head?_getD_mem h
+  · exact hmem
+
+theorem listMax_mem {xs : List Nat} (h : xs ≠ []) :
+    listMax xs ∈ xs := by
+  unfold listMax
+  rcases foldl_max_mem_or_acc with hacc | hmem
+  · rw [hacc]; exact head?_getD_mem h
+  · exact hmem
+
+theorem listMin_le {xs : List Nat} {x : Nat}
+    (hx : x ∈ xs) : listMin xs ≤ x :=
+  foldl_min_le_of_mem hx
+
+theorem le_listMax {xs : List Nat} {x : Nat}
+    (hx : x ∈ xs) : x ≤ listMax xs :=
+  foldl_max_ge_of_mem hx
+
+theorem le_listMin {xs : List Nat} {a : Nat}
+    (h : xs ≠ []) (ha : ∀ x ∈ xs, a ≤ x) :
+    a ≤ listMin xs :=
+  le_foldl_min (ha _ (head?_getD_mem h)) ha
+
+theorem listMax_le {xs : List Nat} {a : Nat}
+    (h : xs ≠ []) (ha : ∀ x ∈ xs, x ≤ a) :
+    listMax xs ≤ a :=
+  foldl_max_le (ha _ (head?_getD_mem h)) ha
+
+/-- One block's contribution to interval widening,
+    per variable: the linearised block span and
+    whether the variable is live into / out of it. -/
+structure BlockLive where
+  start : Nat
+  end_ : Nat
+  liveIn : Bool
+  liveOut : Bool
+  deriving DecidableEq, Repr
+
+/-- The emitter's `touch` points for one variable:
+    parameters touch at 0, and every instruction
+    that defines or uses the variable touches at
+    its linearised position. -/
+def touchPoints (params : List Nat)
+    (stream : List (List Nat × List Nat))
+    (v : Nat) : List Nat :=
+  (if v ∈ params then [0] else []) ++
+  stream.zipIdx.filterMap (fun p =>
+    if v ∈ p.1.1 ∨ v ∈ p.1.2 then some p.2
+    else none)
+
+/-- The widening points: a live-in block pulls the
+    start back to its first position, a live-out
+    block pushes the end to its last position. -/
+def widenPoints (blocks : List BlockLive) :
+    List Nat :=
+  blocks.flatMap (fun b =>
+    (if b.liveIn then [b.start] else []) ++
+    (if b.liveOut then [b.end_] else []))
+
+/-- Every point the construction takes min/max
+    over, in the emitter's order of operations. -/
+def intervalPoints (params : List Nat)
+    (stream : List (List Nat × List Nat))
+    (blocks : List BlockLive) (v : Nat) :
+    List Nat :=
+  touchPoints params stream v ++ widenPoints blocks
+
+/-- The constructed interval: `[first, last]` is
+    the min/max of the touch and widening points,
+    exactly the emitter's `first_pos`/`last_pos`
+    after the live-in/live-out widening pass. -/
+def buildInterval (params : List Nat)
+    (stream : List (List Nat × List Nat))
+    (blocks : List BlockLive) (v : Nat) :
+    Interval :=
+  ⟨listMin (intervalPoints params stream blocks v),
+   listMax (intervalPoints params stream blocks v)⟩
+
+theorem mem_touchPoints {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {v p : Nat} :
+    p ∈ touchPoints params stream v ↔
+      (v ∈ params ∧ p = 0) ∨
+      ∃ defs uses, stream[p]? = some (defs, uses) ∧
+        (v ∈ defs ∨ v ∈ uses) := by
+  unfold touchPoints
+  rw [List.mem_append, List.mem_filterMap]
+  constructor
+  · rintro (h | ⟨⟨⟨defs, uses⟩, q⟩, hmem, hsome⟩)
+    · by_cases hv : v ∈ params
+      · rw [if_pos hv] at h
+        simp only [List.mem_singleton] at h
+        exact Or.inl ⟨hv, h⟩
+      · rw [if_neg hv] at h
+        cases h
+    · simp only [] at hsome
+      by_cases hv : v ∈ defs ∨ v ∈ uses
+      · rw [if_pos hv] at hsome
+        have hpq : p = q := (Option.some.inj hsome).symm
+        subst hpq
+        refine Or.inr ⟨defs, uses, ?_, hv⟩
+        exact (List.mk_mem_zipIdx_iff_getElem?).mp hmem
+      · rw [if_neg hv] at hsome
+        cases hsome
+  · rintro (⟨hv, rfl⟩ |
+      ⟨defs, uses, hget, hv⟩)
+    · exact Or.inl (by rw [if_pos hv]; simp)
+    · refine Or.inr
+        ⟨((defs, uses), p), ?_, by rw [if_pos hv]⟩
+      exact (List.mk_mem_zipIdx_iff_getElem?).mpr hget
+
+theorem mem_widenPoints {blocks : List BlockLive}
+    {p : Nat} :
+    p ∈ widenPoints blocks ↔
+      ∃ b ∈ blocks,
+        (b.liveIn = true ∧ p = b.start) ∨
+        (b.liveOut = true ∧ p = b.end_) := by
+  unfold widenPoints
+  rw [List.mem_flatMap]
+  constructor
+  · rintro ⟨b, hb, hmem⟩
+    refine ⟨b, hb, ?_⟩
+    rw [List.mem_append] at hmem
+    rcases hmem with h | h
+    · by_cases hin : b.liveIn
+      · rw [if_pos hin] at h
+        simp only [List.mem_singleton] at h
+        exact Or.inl ⟨hin, h⟩
+      · rw [if_neg hin] at h
+        cases h
+    · by_cases hout : b.liveOut
+      · rw [if_pos hout] at h
+        simp only [List.mem_singleton] at h
+        exact Or.inr ⟨hout, h⟩
+      · rw [if_neg hout] at h
+        cases h
+  · rintro ⟨b, hb, (⟨hin, rfl⟩ | ⟨hout, rfl⟩)⟩
+    · refine ⟨b, hb, ?_⟩
+      rw [List.mem_append, if_pos hin]
+      exact Or.inl (List.mem_singleton_self _)
+    · refine ⟨b, hb, ?_⟩
+      rw [List.mem_append, if_pos hout]
+      exact Or.inr (List.mem_singleton_self _)
+
+theorem mem_intervalPoints {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v p : Nat} :
+    p ∈ intervalPoints params stream blocks v ↔
+      ((v ∈ params ∧ p = 0) ∨
+        ∃ defs uses,
+          stream[p]? = some (defs, uses) ∧
+          (v ∈ defs ∨ v ∈ uses)) ∨
+      ∃ b ∈ blocks,
+        (b.liveIn = true ∧ p = b.start) ∨
+        (b.liveOut = true ∧ p = b.end_) := by
+  unfold intervalPoints
+  rw [List.mem_append, mem_touchPoints,
+    mem_widenPoints]
+
+/-- The endpoints are attained: `first` is itself
+    a touch or widening point, never an invented
+    earlier position.  Nonemptiness is the shadow
+    of the emitter's candidate filter (a cached
+    value is used at least twice, so it touches). -/
+theorem buildInterval_first_mem {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v : Nat}
+    (h : intervalPoints params stream blocks v ≠ []) :
+    (buildInterval params stream blocks v).first ∈
+      intervalPoints params stream blocks v :=
+  listMin_mem h
+
+theorem buildInterval_last_mem {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v : Nat}
+    (h : intervalPoints params stream blocks v ≠ []) :
+    (buildInterval params stream blocks v).last ∈
+      intervalPoints params stream blocks v :=
+  listMax_mem h
+
+/-- Coverage: every touch and widening point lies
+    inside the constructed interval — in
+    particular no use falls outside it. -/
+theorem buildInterval_covers {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v p : Nat}
+    (hp : p ∈ intervalPoints params stream blocks v) :
+    (buildInterval params stream blocks v).first ≤ p ∧
+    p ≤ (buildInterval params stream blocks v).last :=
+  ⟨listMin_le hp, le_listMax hp⟩
+
+theorem buildInterval_covers_use {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v p : Nat}
+    {defs uses : List Nat}
+    (hget : stream[p]? = some (defs, uses))
+    (huse : v ∈ uses) :
+    (buildInterval params stream blocks v).first ≤ p ∧
+    p ≤ (buildInterval params stream blocks v).last :=
+  buildInterval_covers (by
+    rw [mem_intervalPoints]
+    exact Or.inl (Or.inr ⟨defs, uses, hget,
+      Or.inr huse⟩))
+
+theorem buildInterval_covers_def {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v p : Nat}
+    {defs uses : List Nat}
+    (hget : stream[p]? = some (defs, uses))
+    (hdef : v ∈ defs) :
+    (buildInterval params stream blocks v).first ≤ p ∧
+    p ≤ (buildInterval params stream blocks v).last :=
+  buildInterval_covers (by
+    rw [mem_intervalPoints]
+    exact Or.inl (Or.inr ⟨defs, uses, hget,
+      Or.inl hdef⟩))
+
+/-- A parameter's interval starts at 0 exactly:
+    the entry touch is the earliest point there
+    is. -/
+theorem buildInterval_param_first {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v : Nat}
+    (hv : v ∈ params) :
+    (buildInterval params stream blocks v).first = 0 := by
+  have h0 : (0 : Nat) ∈
+      intervalPoints params stream blocks v := by
+    rw [mem_intervalPoints]
+    exact Or.inl (Or.inl ⟨hv, rfl⟩)
+  exact Nat.eq_zero_of_le_zero (listMin_le h0)
+
+/-- Exactness, packaged as minimality: any
+    interval covering every touch and widening
+    point contains the constructed one.  The
+    construction starts no earlier and ends no
+    later than covering requires — the endpoints
+    are exact, not padded. -/
+theorem buildInterval_least {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v : Nat}
+    {j : Interval}
+    (h : intervalPoints params stream blocks v ≠ [])
+    (hcover : ∀ p ∈
+      intervalPoints params stream blocks v,
+      j.first ≤ p ∧ p ≤ j.last) :
+    j.first ≤
+      (buildInterval params stream blocks v).first ∧
+    (buildInterval params stream blocks v).last ≤
+      j.last :=
+  ⟨le_listMin h (fun p hp => (hcover p hp).1),
+   listMax_le h (fun p hp => (hcover p hp).2)⟩
+
+theorem buildInterval_first_le_last
+    {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v : Nat}
+    (h : intervalPoints params stream blocks v ≠ []) :
+    (buildInterval params stream blocks v).first ≤
+    (buildInterval params stream blocks v).last :=
+  Nat.le_trans (listMin_le (listMax_mem h))
+    (Nat.le_refl _)
+
+/-- Widening only widens: the touch-only interval
+    (no blocks) is contained in the widened one,
+    so the live-in/live-out pass can pull the
+    start back and push the end out, never the
+    reverse. -/
+theorem buildInterval_widening_mono
+    {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v : Nat}
+    (h : touchPoints params stream v ≠ []) :
+    (buildInterval params stream blocks v).first ≤
+      (buildInterval params stream [] v).first ∧
+    (buildInterval params stream [] v).last ≤
+      (buildInterval params stream blocks v).last := by
+  have hsub : ∀ p ∈ touchPoints params stream v,
+      p ∈ intervalPoints params stream blocks v :=
+    fun p hp => List.mem_append_left _ hp
+  have hfirst : (buildInterval params stream [] v).first ∈
+      touchPoints params stream v := by
+    have := buildInterval_first_mem (params := params)
+      (stream := stream) (v := v)
+      (blocks := ([] : List BlockLive)) (by
+        unfold intervalPoints widenPoints
+        simp [h])
+    simpa [intervalPoints, widenPoints] using this
+  have hlast : (buildInterval params stream [] v).last ∈
+      touchPoints params stream v := by
+    have := buildInterval_last_mem (params := params)
+      (stream := stream) (v := v)
+      (blocks := ([] : List BlockLive)) (by
+        unfold intervalPoints widenPoints
+        simp [h])
+    simpa [intervalPoints, widenPoints] using this
+  exact ⟨listMin_le (hsub _ hfirst),
+    le_listMax (hsub _ hlast)⟩
+
+/-- A variable live through a whole block (in and
+    out) has the block's entire span inside its
+    interval: the register must survive the block. -/
+theorem buildInterval_covers_live_through
+    {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v : Nat}
+    {b : BlockLive} (hb : b ∈ blocks)
+    (hin : b.liveIn = true)
+    (hout : b.liveOut = true)
+    {p : Nat} (hp1 : b.start ≤ p) (hp2 : p ≤ b.end_) :
+    (buildInterval params stream blocks v).first ≤ p ∧
+    p ≤ (buildInterval params stream blocks v).last := by
+  have hstart : (buildInterval params stream blocks
+        v).first ≤ b.start ∧
+      b.start ≤ (buildInterval params stream blocks
+        v).last :=
+    buildInterval_covers (p := b.start)
+    (by rw [mem_intervalPoints]
+        exact Or.inr ⟨b, hb, Or.inl ⟨hin, rfl⟩⟩)
+  have hend : (buildInterval params stream blocks
+        v).first ≤ b.end_ ∧
+      b.end_ ≤ (buildInterval params stream blocks
+        v).last :=
+    buildInterval_covers (p := b.end_)
+    (by rw [mem_intervalPoints]
+        exact Or.inr ⟨b, hb, Or.inr ⟨hout, rfl⟩⟩)
+  exact ⟨Nat.le_trans hstart.1 hp1,
+    Nat.le_trans hp2 hend.2⟩
+
+/-- Stream liveness at a position, from the
+    backward equation core: live before the
+    suffix starting there. -/
+def liveAt (stream : List (List Nat × List Nat))
+    (p v : Nat) : Prop :=
+  v ∈ liveSets (stream.drop p)
+
+/-- The backward equation's content: a variable
+    is live exactly when some later instruction
+    uses it with no intervening definition. -/
+theorem liveSets_iff {stream :
+    List (List Nat × List Nat)} {v : Nat} :
+    v ∈ liveSets stream ↔
+      ∃ q : Nat, ∃ defs uses : List Nat,
+        stream[q]? = some (defs, uses) ∧
+        v ∈ uses ∧
+        ∀ (i : Nat) (d u : List Nat), i < q →
+          stream[i]? = some (d, u) → v ∉ d := by
+  induction stream with
+  | nil =>
+      constructor
+      · intro h; cases h
+      · rintro ⟨q, defs, uses, hget, -, -⟩
+        simp at hget
+  | cons hd tl ih =>
+      obtain ⟨defs0, uses0⟩ := hd
+      constructor
+      · intro h
+        have h' : v ∈ liveBefore defs0 uses0
+            (liveSets tl) := h
+        unfold liveBefore at h'
+        rw [List.mem_append] at h'
+        rcases h' with huse | hrest
+        · exact ⟨0, defs0, uses0, rfl, huse,
+            fun i d u hi => (Nat.not_lt_zero i hi).elim⟩
+        · rw [List.mem_filter] at hrest
+          have hdef : v ∉ defs0 := by
+            have := hrest.2
+            simp [List.contains_eq_mem] at this
+            exact this
+          obtain ⟨q, defs, uses, hget, huse, hnodef⟩ :=
+            ih.mp hrest.1
+          refine ⟨q + 1, defs, uses, ?_, huse, ?_⟩
+          · rw [List.getElem?_cons_succ]; exact hget
+          · intro i d u hi hgeti
+            cases i with
+            | zero =>
+                simp only [List.getElem?_cons_zero,
+                  Option.some.injEq, Prod.mk.injEq]
+                  at hgeti
+                rw [← hgeti.1]; exact hdef
+            | succ i =>
+                rw [List.getElem?_cons_succ] at hgeti
+                exact hnodef i d u (by omega) hgeti
+      · rintro ⟨q, defs, uses, hget, huse, hnodef⟩
+        show v ∈ liveBefore defs0 uses0 (liveSets tl)
+        unfold liveBefore
+        rw [List.mem_append]
+        cases q with
+        | zero =>
+            simp only [List.getElem?_cons_zero,
+              Option.some.injEq, Prod.mk.injEq] at hget
+            obtain ⟨rfl, rfl⟩ := hget
+            exact Or.inl huse
+        | succ q =>
+            rw [List.getElem?_cons_succ] at hget
+            have hdef : v ∉ defs0 :=
+              hnodef 0 defs0 uses0 (by omega) rfl
+            refine Or.inr ?_
+            rw [List.mem_filter]
+            refine ⟨ih.mpr ⟨q, defs, uses, hget, huse,
+              fun i d u hi hgeti =>
+                hnodef (i + 1) d u (by omega) (by
+                  rw [List.getElem?_cons_succ]
+                  exact hgeti)⟩, ?_⟩
+            simp [List.contains_eq_mem, hdef]
+
+/-- Liveness reaches inside the interval: a
+    variable live at `p` has a use at or after
+    `p` that the interval covers, so `p` is no
+    later than the interval's end.  (Before the
+    first touch — a live-in value — the start is
+    the widening pass's job, not the touch's.) -/
+theorem liveAt_le_last {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v p : Nat}
+    (hlive : liveAt stream p v) :
+    p ≤ (buildInterval params stream blocks v).last := by
+  obtain ⟨q, defs, uses, hget, huse, -⟩ :=
+    liveSets_iff.mp hlive
+  rw [List.getElem?_drop] at hget
+  have hcov := buildInterval_covers_use
+    (params := params) (blocks := blocks) hget huse
+  omega
+
+/-- A parameter live at `p` is live inside its
+    interval: entry touch fixes the start at 0,
+    liveness fixes `p` before the end. -/
+theorem param_liveAt_inside {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v p : Nat}
+    (hv : v ∈ params) (hlive : liveAt stream p v) :
+    (buildInterval params stream blocks v).first ≤ p ∧
+    p ≤ (buildInterval params stream blocks v).last :=
+  ⟨by rw [buildInterval_param_first hv];
+      exact Nat.zero_le p,
+   liveAt_le_last hlive⟩
+
+/-- Two variables touched at one position have
+    overlapping constructed intervals: that
+    position is inside both. -/
+theorem buildInterval_overlaps_of_shared_point
+    {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v w p : Nat}
+    (hv : p ∈ intervalPoints params stream blocks v)
+    (hw : p ∈ intervalPoints params stream blocks w) :
+    (buildInterval params stream blocks v).overlaps
+      (buildInterval params stream blocks w) :=
+  ⟨Nat.le_trans (buildInterval_covers hv).1
+      (buildInterval_covers hw).2,
+   Nat.le_trans (buildInterval_covers hw).1
+      (buildInterval_covers hv).2⟩
+
+/-- Allocation soundness joined to construction:
+    greedy admission can never give one register
+    to two variables used at the same position —
+    their constructed intervals overlap there, and
+    admission is sound against overlap. -/
+theorem buildInterval_no_shared_reg_of_shared_use
+    {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v w p r : Nat}
+    {defs uses : List Nat}
+    {assigned : List (Interval × Nat)}
+    (hget : stream[p]? = some (defs, uses))
+    (hv : v ∈ uses) (hw : w ∈ uses)
+    (hmem : (buildInterval params stream blocks v, r)
+      ∈ assigned)
+    (hadmit : canCache assigned
+      (buildInterval params stream blocks w) r =
+      true) :
+    False := by
+  have hpoint : ∀ x : Nat, x ∈ uses →
+      p ∈ intervalPoints params stream blocks x :=
+    fun x hx => by
+      rw [mem_intervalPoints]
+      exact Or.inl (Or.inr ⟨defs, uses, hget,
+        Or.inr hx⟩)
+  exact canCache_sound hadmit hmem
+    (buildInterval_overlaps_of_shared_point
+      (hpoint v hv) (hpoint w hw))
+
+/-- Expiry joined to construction: when every
+    point of `v` precedes every point of `w`, the
+    intervals do not overlap, so `w` may reuse
+    `v`'s register — the linear scan's expire
+    step, on constructed endpoints. -/
+theorem buildInterval_disjoint_of_points_lt
+    {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v w : Nat}
+    (hv : intervalPoints params stream blocks v ≠ [])
+    (hw : intervalPoints params stream blocks w ≠ [])
+    (hlt : ∀ p ∈ intervalPoints params stream blocks v,
+      ∀ q ∈ intervalPoints params stream blocks w,
+      p < q) :
+    ¬ (buildInterval params stream blocks v).overlaps
+      (buildInterval params stream blocks w) := by
+  intro hov
+  have hlast := buildInterval_last_mem hv
+  have hfirst := buildInterval_first_mem hw
+  have hlt' := hlt _ hlast _ hfirst
+  obtain ⟨-, h2⟩ := hov
+  omega
+
+/-- Worked example: `1` defined at 0, used at 1
+    and 2; `2` defined at 1, used at 2.  The
+    intervals are exactly `[0,2]` and `[1,2]`,
+    and a live-out block ending at 5 widens `2`
+    to `[1,5]` and no further. -/
+theorem buildInterval_example :
+    buildInterval [] [([1], []), ([2], [1]),
+      ([], [1, 2])] [] 1 = ⟨0, 2⟩ ∧
+    buildInterval [] [([1], []), ([2], [1]),
+      ([], [1, 2])] [] 2 = ⟨1, 2⟩ ∧
+    buildInterval [] [([1], []), ([2], [1]),
+      ([], [1, 2])]
+      [⟨0, 5, false, true⟩] 2 = ⟨1, 5⟩ ∧
+    buildInterval [7] [([], [7])] [] 7 = ⟨0, 0⟩ := by
+  decide
+
+/-- Endpoint exactness at a named point: if `d`
+    is a point and no point precedes it, the
+    interval starts exactly at `d` — for a
+    variable whose earliest touch is its
+    definition and which no live-in block widens,
+    the start is the definition. -/
+theorem buildInterval_first_eq_of_least
+    {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v d : Nat}
+    (hd : d ∈ intervalPoints params stream blocks v)
+    (hleast : ∀ p ∈
+      intervalPoints params stream blocks v,
+      d ≤ p) :
+    (buildInterval params stream blocks v).first =
+      d :=
+  Nat.le_antisymm (listMin_le hd)
+    (le_listMin (fun h => by
+      rw [h] at hd; cases hd) hleast)
+
+/-- Likewise at the end: if `u` is a point and no
+    point follows it, the interval ends exactly
+    at `u` — with no live-out widening past it,
+    the last use is the end. -/
+theorem buildInterval_last_eq_of_greatest
+    {params : List Nat}
+    {stream : List (List Nat × List Nat)}
+    {blocks : List BlockLive} {v u : Nat}
+    (hu : u ∈ intervalPoints params stream blocks v)
+    (hgreatest : ∀ p ∈
+      intervalPoints params stream blocks v,
+      p ≤ u) :
+    (buildInterval params stream blocks v).last =
+      u :=
+  Nat.le_antisymm
+    (listMax_le (fun h => by
+      rw [h] at hu; cases hu) hgreatest)
+    (le_listMax hu)
+
+
 end XPhageCore
