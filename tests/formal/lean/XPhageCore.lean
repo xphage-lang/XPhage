@@ -19863,5 +19863,800 @@ theorem buildInterval_last_eq_of_greatest
       rw [h] at hu; cases hu) hgreatest)
     (le_listMax hu)
 
+/- ── Variadic `al`, Windows x64, AAPCS64 placement ──
+   Sources read for this core (official documents):
+   System V AMD64 psABI §3.2.3 (gitlab.com/x86-psABIs/
+   x86-64-ABI): a variadic call sets `al` to an upper bound
+   on the number of vector registers used, 0–8.  Microsoft
+   Learn, "x64 calling convention": the first four
+   arguments go by position in RCX/RDX/R8/R9 or
+   XMM0–XMM3, the rest on the stack, and the caller always
+   reserves 32 bytes of shadow (home) space.  Arm
+   AAPCS64 (ARM-software/abi-aa, `aapcs64`): integer
+   arguments x0–x7, SIMD/FP v0–v7 counted independently,
+   overflow on the stack; a homogeneous floating-point
+   aggregate (HFA) of 1–4 same-type members rides
+   consecutive v registers, wholly on the stack if they
+   do not fit.
+   Against the real emitters: the Lysogen x86-64 emitter
+   sets `al` to its exact float-register count on every
+   extern call (`emit_call_staged`, `variadic_al`), which
+   is the psABI bound with equality; the Lysogen AArch64
+   emitter implements x0–x7/d0–d7 with stack overflow
+   itself (`call_staged`) but passes aggregates as
+   one-word pointers, so HFA placement happens only at
+   the LLVM backend's extern-FFI boundary
+   (`ffi_coerced`), which is what the HFA model below
+   mirrors; Windows x64 has no Lysogen emitter — the
+   LLVM/transpiler backends delegate placement to LLVM/
+   the C++ compiler, and only the struct classification
+   (1/2/4/8-byte in a register, otherwise by pointer) is
+   XPhage's own, so the Windows model is the Microsoft
+   convention itself, not an emitter mirror.  Not
+   modelled: variadic register save area / `va_list`
+   layout, Windows variadic float duplication into the
+   integer register, AAPCS64 HVA/SVE, 16-byte alignment
+   padding of stack slots, and Apple arm64 variadic
+   stack passing. -/
+
+/-- Generic two-bank placement: integer bank of
+    `intCap` registers named by `intRegOf`, float bank
+    of `floatCap`, counted independently, overflow to
+    8-byte stack slots in order.  SysV is (6, 8), AAPCS64
+    is (8, 8); Windows is positional and separate. -/
+def placeBanked (intCap floatCap : Nat)
+    (intRegOf : Nat → Nat) :
+    List Bool → Nat → Nat → Nat → List ArgPlace
+  | [], _, _, _ => []
+  | true :: rest, nInt, nFloat, stackOff =>
+      if nFloat < floatCap then
+        .floatReg nFloat ::
+          placeBanked intCap floatCap intRegOf rest
+            nInt (nFloat + 1) stackOff
+      else
+        .stack stackOff ::
+          placeBanked intCap floatCap intRegOf rest
+            nInt nFloat (stackOff + 8)
+  | false :: rest, nInt, nFloat, stackOff =>
+      if nInt < intCap then
+        .intReg (intRegOf nInt) ::
+          placeBanked intCap floatCap intRegOf rest
+            (nInt + 1) nFloat stackOff
+      else
+        .stack stackOff ::
+          placeBanked intCap floatCap intRegOf rest
+            nInt nFloat (stackOff + 8)
+
+/-- The existing SysV placement is the (6, 8) banked
+    placement with the SysV register encodings. -/
+theorem placeArgs_eq_banked (args : List Bool)
+    (nInt nFloat stackOff : Nat) :
+    placeArgs args nInt nFloat stackOff =
+      placeBanked 6 8 (fun n => sysvIntRegs.getD n 0)
+        args nInt nFloat stackOff := by
+  induction args generalizing nInt nFloat stackOff with
+  | nil => rfl
+  | cons b rest ih =>
+      cases b <;> simp only [placeArgs, placeBanked, ih]
+
+/-- Stack offsets of a placement, in argument order. -/
+def stackOffsets : List ArgPlace → List Nat :=
+  List.filterMap (fun p => match p with
+    | .stack o => some o
+    | _ => none)
+
+theorem mem_stackOffsets {o : Nat} {ps : List ArgPlace} :
+    o ∈ stackOffsets ps ↔ .stack o ∈ ps := by
+  simp [stackOffsets, List.mem_filterMap]
+  constructor
+  · rintro ⟨p, hp, hpo⟩
+    cases p <;> simp_all
+  · intro h
+    exact ⟨.stack o, h, rfl⟩
+
+theorem placeBanked_float_mem {intCap floatCap : Nat}
+    {intRegOf : Nat → Nat} {args : List Bool}
+    {nInt nFloat stackOff k : Nat}
+    (h : .floatReg k ∈
+      placeBanked intCap floatCap intRegOf args
+        nInt nFloat stackOff) :
+    nFloat ≤ k ∧ k < floatCap := by
+  induction args generalizing nInt nFloat stackOff with
+  | nil => cases h
+  | cons b rest ih =>
+      cases b with
+      | true =>
+          by_cases hc : nFloat < floatCap <;>
+            simp only [placeBanked, hc, ite_true, ite_false,
+              List.mem_cons] at h
+          · rcases h with h | h
+            · injection h with h; omega
+            · have := ih h; omega
+          · rcases h with h | h
+            · cases h
+            · exact ih h
+      | false =>
+          by_cases hc : nInt < intCap <;>
+            simp only [placeBanked, hc, ite_true, ite_false,
+              List.mem_cons] at h
+          · rcases h with h | h
+            · cases h
+            · exact ih h
+          · rcases h with h | h
+            · cases h
+            · exact ih h
+
+theorem placeBanked_int_mem {intCap floatCap : Nat}
+    {intRegOf : Nat → Nat} {args : List Bool}
+    {nInt nFloat stackOff e : Nat}
+    (h : .intReg e ∈
+      placeBanked intCap floatCap intRegOf args
+        nInt nFloat stackOff) :
+    ∃ m, nInt ≤ m ∧ m < intCap ∧ e = intRegOf m := by
+  induction args generalizing nInt nFloat stackOff with
+  | nil => cases h
+  | cons b rest ih =>
+      cases b with
+      | true =>
+          by_cases hc : nFloat < floatCap <;>
+            simp only [placeBanked, hc, ite_true, ite_false,
+              List.mem_cons] at h
+          · rcases h with h | h
+            · cases h
+            · exact ih h
+          · rcases h with h | h
+            · cases h
+            · exact ih h
+      | false =>
+          by_cases hc : nInt < intCap <;>
+            simp only [placeBanked, hc, ite_true, ite_false,
+              List.mem_cons] at h
+          · rcases h with h | h
+            · injection h with h
+              exact ⟨nInt, Nat.le_refl _, hc, h⟩
+            · obtain ⟨m, hm1, hm2, hm3⟩ := ih h
+              exact ⟨m, by omega, hm2, hm3⟩
+          · rcases h with h | h
+            · cases h
+            · exact ih h
+
+theorem placeBanked_stack_mem {intCap floatCap : Nat}
+    {intRegOf : Nat → Nat} {args : List Bool}
+    {nInt nFloat stackOff o : Nat}
+    (h : .stack o ∈
+      placeBanked intCap floatCap intRegOf args
+        nInt nFloat stackOff) :
+    stackOff ≤ o := by
+  induction args generalizing nInt nFloat stackOff with
+  | nil => cases h
+  | cons b rest ih =>
+      cases b with
+      | true =>
+          by_cases hc : nFloat < floatCap <;>
+            simp only [placeBanked, hc, ite_true, ite_false,
+              List.mem_cons] at h
+          · rcases h with h | h
+            · cases h
+            · exact ih h
+          · rcases h with h | h
+            · injection h with h; omega
+            · have := ih h; omega
+      | false =>
+          by_cases hc : nInt < intCap <;>
+            simp only [placeBanked, hc, ite_true, ite_false,
+              List.mem_cons] at h
+          · rcases h with h | h
+            · cases h
+            · exact ih h
+          · rcases h with h | h
+            · injection h with h; omega
+            · have := ih h; omega
+
+/-- Banked placement is injective: no two arguments
+    share a register or a stack slot, provided the
+    integer register naming is injective within the
+    bank.  Float indices and stack offsets only grow,
+    so a later argument can never reuse an earlier
+    location. -/
+theorem placeBanked_nodup {intCap floatCap : Nat}
+    {intRegOf : Nat → Nat}
+    (hinj : ∀ a b, a < intCap → b < intCap →
+      intRegOf a = intRegOf b → a = b)
+    (args : List Bool) (nInt nFloat stackOff : Nat) :
+    (placeBanked intCap floatCap intRegOf args
+      nInt nFloat stackOff).Nodup := by
+  induction args generalizing nInt nFloat stackOff with
+  | nil => exact List.nodup_nil
+  | cons b rest ih =>
+      cases b with
+      | true =>
+          by_cases hc : nFloat < floatCap <;>
+            simp only [placeBanked, hc, ite_true, ite_false]
+          · rw [List.nodup_cons]
+            constructor
+            · intro hmem
+              have := placeBanked_float_mem hmem
+              omega
+            · exact ih _ _ _
+          · rw [List.nodup_cons]
+            constructor
+            · intro hmem
+              have := placeBanked_stack_mem hmem
+              omega
+            · exact ih _ _ _
+      | false =>
+          by_cases hc : nInt < intCap <;>
+            simp only [placeBanked, hc, ite_true, ite_false]
+          · rw [List.nodup_cons]
+            constructor
+            · intro hmem
+              obtain ⟨m, hm1, hm2, hm3⟩ :=
+                placeBanked_int_mem hmem
+              have : m = nInt :=
+                hinj m nInt hm2 hc hm3.symm
+              omega
+            · exact ih _ _ _
+          · rw [List.nodup_cons]
+            constructor
+            · intro hmem
+              have := placeBanked_stack_mem hmem
+              omega
+            · exact ih _ _ _
+
+/-- Stack offsets of a banked placement strictly
+    increase in argument order: overflow arguments
+    lie in order at increasing addresses. -/
+theorem placeBanked_stack_pairwise
+    {intCap floatCap : Nat} {intRegOf : Nat → Nat}
+    (args : List Bool) (nInt nFloat stackOff : Nat) :
+    (stackOffsets (placeBanked intCap floatCap
+      intRegOf args nInt nFloat stackOff)).Pairwise
+        (· < ·) := by
+  induction args generalizing nInt nFloat stackOff with
+  | nil => exact List.Pairwise.nil
+  | cons b rest ih =>
+      cases b with
+      | true =>
+          by_cases hc : nFloat < floatCap <;>
+            simp only [placeBanked, hc, ite_true, ite_false,
+              stackOffsets, List.filterMap_cons]
+          · exact ih _ _ _
+          · rw [List.pairwise_cons]
+            constructor
+            · intro o ho
+              have ho' : .stack o ∈ placeBanked intCap
+                  floatCap intRegOf rest nInt nFloat
+                  (stackOff + 8) := mem_stackOffsets.mp ho
+              have := placeBanked_stack_mem ho'
+              omega
+            · exact ih _ _ _
+      | false =>
+          by_cases hc : nInt < intCap <;>
+            simp only [placeBanked, hc, ite_true, ite_false,
+              stackOffsets, List.filterMap_cons]
+          · exact ih _ _ _
+          · rw [List.pairwise_cons]
+            constructor
+            · intro o ho
+              have ho' : .stack o ∈ placeBanked intCap
+                  floatCap intRegOf rest nInt nFloat
+                  (stackOff + 8) := mem_stackOffsets.mp ho
+              have := placeBanked_stack_mem ho'
+              omega
+            · exact ih _ _ _
+
+/-- The SysV register encodings are distinct within
+    the bank, so SysV placement is injective. -/
+theorem sysvIntRegs_inj {a b : Nat} (ha : a < 6)
+    (hb : b < 6)
+    (h : sysvIntRegs.getD a 0 = sysvIntRegs.getD b 0) :
+    a = b := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 ∨ a = 4 ∨
+      a = 5 := by omega
+  have hb' : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 ∨ b = 4 ∨
+      b = 5 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl | rfl | rfl <;>
+    rcases hb' with rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp_all [sysvIntRegs]
+
+theorem placeArgs_nodup (args : List Bool) :
+    (placeArgs args 0 0 0).Nodup := by
+  rw [placeArgs_eq_banked]
+  exact placeBanked_nodup
+    (fun a b ha hb h => sysvIntRegs_inj ha hb h) args 0 0 0
+
+theorem placeArgs_stack_pairwise (args : List Bool) :
+    (stackOffsets (placeArgs args 0 0 0)).Pairwise
+      (· < ·) := by
+  rw [placeArgs_eq_banked]
+  exact placeBanked_stack_pairwise args 0 0 0
+
+/- ── SysV variadic `al` ── -/
+
+/-- Number of float-register placements in a list. -/
+def countFloatPlaces : List ArgPlace → Nat
+  | [] => 0
+  | .floatReg _ :: rest => countFloatPlaces rest + 1
+  | _ :: rest => countFloatPlaces rest
+
+/-- The value the Lysogen emitter loads into `al` for
+    an extern/variadic call: its float-register count,
+    which is the number of float arguments capped at
+    the eight `xmm` registers. -/
+def sysvAl (args : List Bool) : Nat :=
+  min 8 (args.countP id)
+
+theorem sysvAl_le_eight (args : List Bool) :
+    sysvAl args ≤ 8 :=
+  Nat.min_le_left _ _
+
+theorem sysvAl_examples :
+    sysvAl [] = 0 ∧
+    sysvAl [false, false] = 0 ∧
+    sysvAl [false, true, false, true, true] = 3 ∧
+    sysvAl (List.replicate 10 true) = 8 ∧
+    sysvAl (List.replicate 8 true) = 8 := by
+  decide
+
+/-- A float argument raises `al` (until the cap); an
+    integer argument never does. -/
+theorem sysvAl_cons_float (args : List Bool) :
+    sysvAl (true :: args) =
+      min 8 (args.countP id + 1) := by
+  simp [sysvAl]
+
+theorem sysvAl_cons_int (args : List Bool) :
+    sysvAl (false :: args) = sysvAl args := by
+  simp [sysvAl]
+
+/-- `al` is exactly the number of vector registers the
+    placement uses — the psABI bound with equality, so
+    a variadic callee saves every `xmm` that carries an
+    argument and no argument register goes unsaved. -/
+theorem sysvAl_eq_float_places (args : List Bool) :
+    sysvAl args =
+      countFloatPlaces (placeArgs args 0 0 0) := by
+  have key : ∀ (args : List Bool) (nInt nFloat
+      stackOff : Nat),
+      countFloatPlaces (placeBanked 6 8
+        (fun n => sysvIntRegs.getD n 0) args
+        nInt nFloat stackOff) =
+        min (args.countP id) (8 - nFloat) := by
+    intro args
+    induction args with
+    | nil => intro _ _ _; simp [placeBanked, countFloatPlaces]
+    | cons b rest ih =>
+        intro nInt nFloat stackOff
+        cases b with
+        | true =>
+            by_cases hc : nFloat < 8 <;>
+              simp only [placeBanked, hc, ite_true, ite_false,
+                List.countP_cons]
+            · simp only [countFloatPlaces, ih]
+              simp
+              omega
+            · simp only [countFloatPlaces, ih]
+              simp
+              omega
+        | false =>
+            by_cases hc : nInt < 6 <;>
+              simp only [placeBanked, hc, ite_true, ite_false,
+                List.countP_cons]
+            · simp only [countFloatPlaces, ih]
+              simp
+            · simp only [countFloatPlaces, ih]
+              simp
+  rw [placeArgs_eq_banked, key]
+  simp [sysvAl, Nat.min_comm]
+
+/- ── Windows x64 placement ── -/
+
+/-- RCX RDX R8 R9 as the emitter encodes them. -/
+def winIntRegs : List Nat := [1, 2, 8, 9]
+
+/-- The register/stack location of the argument at
+    position `i`: position alone decides — integer in
+    RCX/RDX/R8/R9, float in XMM0–XMM3, the other
+    register of the slot unused — and from the fifth
+    argument on, stack slots above the 32-byte shadow
+    space.  Stack offsets are from `rsp` immediately
+    before the `call`, so the shadow space is
+    `[0, 32)` and the fifth argument is at 32. -/
+def winPlaceAt (i : Nat) (isFloat : Bool) : ArgPlace :=
+  if i < 4 then
+    if isFloat then .floatReg i
+    else .intReg (winIntRegs.getD i 0)
+  else
+    .stack (32 + 8 * (i - 4))
+
+def placeWinFrom : List Bool → Nat → List ArgPlace
+  | [], _ => []
+  | b :: rest, i => winPlaceAt i b :: placeWinFrom rest (i + 1)
+
+def placeWin (args : List Bool) : List ArgPlace :=
+  placeWinFrom args 0
+
+/-- Caller-reserved shadow (home) space: always 32
+    bytes, however few arguments the callee takes. -/
+def winShadowBytes : Nat := 32
+
+/-- Total outgoing stack area for `n` arguments:
+    shadow space plus one slot per stack argument. -/
+def winOutgoingBytes (n : Nat) : Nat :=
+  winShadowBytes + 8 * (n - 4)
+
+theorem winOutgoingBytes_shadow (n : Nat) :
+    32 ≤ winOutgoingBytes n ∧
+    (n ≤ 4 → winOutgoingBytes n = 32) ∧
+    winOutgoingBytes 6 = 48 := by
+  unfold winOutgoingBytes winShadowBytes
+  refine ⟨by omega, fun h => by omega, by decide⟩
+
+/-- Positional, not per-class: the second argument
+    being a float takes XMM1 (not XMM0), the fourth
+    XMM3, and the fifth and sixth go above the shadow
+    space at 32 and 40. -/
+theorem placeWin_positional :
+    placeWin [false, true, false, true, false, true] =
+      [.intReg 1, .floatReg 1, .intReg 8, .floatReg 3,
+       .stack 32, .stack 40] := by
+  decide
+
+theorem placeWin_length (args : List Bool) (i : Nat) :
+    (placeWinFrom args i).length = args.length := by
+  induction args generalizing i with
+  | nil => rfl
+  | cons b rest ih => simp [placeWinFrom, ih]
+
+/-- Every argument's location is `winPlaceAt` of its
+    position: the first four in registers by position,
+    the rest on the stack in order. -/
+theorem placeWinFrom_get (args : List Bool) (s i : Nat)
+    (b : Bool) (h : args[i]? = some b) :
+    (placeWinFrom args s)[i]? = some (winPlaceAt (s + i) b) := by
+  induction args generalizing s i with
+  | nil => simp at h
+  | cons hd rest ih =>
+      cases i with
+      | zero =>
+          simp only [List.getElem?_cons_zero] at h ⊢
+          injection h with h
+          simp [placeWinFrom, h]
+      | succ i =>
+          simp only [List.getElem?_cons_succ] at h ⊢
+          have := ih (s + 1) i h
+          simp only [placeWinFrom, List.getElem?_cons_succ]
+          rw [this]
+          congr 2
+          omega
+
+theorem winPlaceAt_stack_iff {i : Nat} {b : Bool}
+    {o : Nat} :
+    winPlaceAt i b = .stack o ↔
+      4 ≤ i ∧ o = 32 + 8 * (i - 4) := by
+  unfold winPlaceAt
+  by_cases hi : i < 4 <;> simp only [hi, ite_true, ite_false]
+  · constructor
+    · intro h; cases b <;> simp at h
+    · intro h; omega
+  · simp only [ArgPlace.stack.injEq]
+    constructor
+    · intro h; exact ⟨by omega, h.symm⟩
+    · intro h; exact h.2.symm
+
+theorem placeWinFrom_bounds {args : List Bool} {s : Nat}
+    {p : ArgPlace} (h : p ∈ placeWinFrom args s) :
+    (∀ o, p = .stack o → 32 + 8 * (s - 4) ≤ o) ∧
+    (∀ k, p = .floatReg k → s ≤ k ∧ k < 4) ∧
+    (∀ e, p = .intReg e →
+      ∃ m, s ≤ m ∧ m < 4 ∧ e = winIntRegs.getD m 0) := by
+  induction args generalizing s with
+  | nil => cases h
+  | cons b rest ih =>
+      simp only [placeWinFrom, List.mem_cons] at h
+      rcases h with rfl | h
+      · refine ⟨fun o ho => ?_, fun k hk => ?_,
+          fun e he => ?_⟩
+        · rw [winPlaceAt_stack_iff] at ho
+          omega
+        · unfold winPlaceAt at hk
+          by_cases hs : s < 4 <;>
+            simp only [hs, ite_true, ite_false] at hk
+          · cases b with
+            | false => cases hk
+            | true =>
+                injection hk with hk
+                omega
+          · cases hk
+        · unfold winPlaceAt at he
+          by_cases hs : s < 4 <;>
+            simp only [hs, ite_true, ite_false] at he
+          · cases b with
+            | true => cases he
+            | false =>
+                injection he with he
+                exact ⟨s, Nat.le_refl _, hs, he.symm⟩
+          · cases he
+      · obtain ⟨h1, h2, h3⟩ := ih h
+        refine ⟨fun o ho => by have := h1 o ho; omega,
+          fun k hk => by have := h2 k hk; omega,
+          fun e he => by
+            obtain ⟨m, hm1, hm2, hm3⟩ := h3 e he
+            exact ⟨m, by omega, hm2, hm3⟩⟩
+
+/-- No stack argument ever lands in the shadow space,
+    and register arguments use only slots 0–3. -/
+theorem placeWin_bounds {args : List Bool} {p : ArgPlace}
+    (h : p ∈ placeWin args) :
+    (∀ o, p = .stack o → 32 ≤ o) ∧
+    (∀ k, p = .floatReg k → k < 4) ∧
+    (∀ e, p = .intReg e → e ∈ winIntRegs) := by
+  obtain ⟨h1, h2, h3⟩ := placeWinFrom_bounds h
+  refine ⟨fun o ho => by have := h1 o ho; omega,
+    fun k hk => (h2 k hk).2,
+    fun e he => ?_⟩
+  obtain ⟨m, -, hm2, rfl⟩ := h3 e he
+  have hm : m = 0 ∨ m = 1 ∨ m = 2 ∨ m = 3 := by omega
+  rcases hm with rfl | rfl | rfl | rfl <;> decide
+
+theorem winIntRegs_inj {a b : Nat} (ha : a < 4)
+    (hb : b < 4)
+    (h : winIntRegs.getD a 0 = winIntRegs.getD b 0) :
+    a = b := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 := by omega
+  have hb' : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl <;>
+    rcases hb' with rfl | rfl | rfl | rfl <;>
+    simp_all [winIntRegs]
+
+/-- Windows placement is injective: positions are
+    distinct and each position names one register or
+    one stack slot, so no two arguments share a
+    location. -/
+theorem placeWin_nodup (args : List Bool) :
+    (placeWin args).Nodup := by
+  have key : ∀ (args : List Bool) (s : Nat),
+      (placeWinFrom args s).Nodup := by
+    intro args
+    induction args with
+    | nil => intro s; exact List.nodup_nil
+    | cons b rest ih =>
+        intro s
+        simp only [placeWinFrom, List.nodup_cons]
+        refine ⟨fun hmem => ?_, ih (s + 1)⟩
+        obtain ⟨h1, h2, h3⟩ := placeWinFrom_bounds hmem
+        by_cases hs : s < 4
+        · cases b with
+          | true =>
+              have hplace : winPlaceAt s true =
+                  .floatReg s := by
+                simp [winPlaceAt, hs]
+              have := h2 s hplace
+              omega
+          | false =>
+              have hplace : winPlaceAt s false =
+                  .intReg (winIntRegs.getD s 0) := by
+                simp [winPlaceAt, hs]
+              obtain ⟨m, hm1, hm2, hm3⟩ :=
+                h3 _ hplace
+              have : m = s :=
+                winIntRegs_inj hm2 hs hm3.symm
+              omega
+        · have hplace : winPlaceAt s b =
+              .stack (32 + 8 * (s - 4)) := by
+            simp [winPlaceAt, hs]
+          have := h1 _ hplace
+          omega
+  exact key args 0
+
+/-- Windows stack offsets strictly increase in
+    argument order, above the shadow space. -/
+theorem placeWin_stack_pairwise (args : List Bool) :
+    (stackOffsets (placeWin args)).Pairwise (· < ·) := by
+  have key : ∀ (args : List Bool) (s : Nat),
+      (stackOffsets (placeWinFrom args s)).Pairwise
+        (· < ·) := by
+    intro args
+    induction args with
+    | nil => intro s; exact List.Pairwise.nil
+    | cons b rest ih =>
+        intro s
+        by_cases hs : s < 4
+        · have hhead : stackOffsets
+              (winPlaceAt s b :: placeWinFrom rest
+                (s + 1)) =
+              stackOffsets (placeWinFrom rest (s + 1)) := by
+            cases b <;> simp [stackOffsets, winPlaceAt, hs]
+          simp only [placeWinFrom]
+          rw [hhead]
+          exact ih (s + 1)
+        · have hhead : stackOffsets
+              (winPlaceAt s b :: placeWinFrom rest
+                (s + 1)) =
+              (32 + 8 * (s - 4)) ::
+                stackOffsets (placeWinFrom rest
+                  (s + 1)) := by
+            simp [stackOffsets, winPlaceAt, hs]
+          simp only [placeWinFrom]
+          rw [hhead, List.pairwise_cons]
+          refine ⟨fun o ho => ?_, ih (s + 1)⟩
+          rw [mem_stackOffsets] at ho
+          obtain ⟨h1, -, -⟩ := placeWinFrom_bounds ho
+          have := h1 o rfl
+          omega
+  exact key args 0
+
+/- ── AAPCS64 placement ── -/
+
+/-- AAPCS64 scalar placement: x0–x7 and v0–v7 counted
+    independently (the Lysogen AArch64 emitter's
+    `call_staged`), overflow to stack slots in order. -/
+def placeAapcs (args : List Bool) : List ArgPlace :=
+  placeBanked 8 8 id args 0 0 0
+
+theorem placeAapcs_examples :
+    placeAapcs [true, false, true, false] =
+      [.floatReg 0, .intReg 0, .floatReg 1, .intReg 1] ∧
+    placeAapcs (List.replicate 9 false) =
+      [.intReg 0, .intReg 1, .intReg 2, .intReg 3,
+       .intReg 4, .intReg 5, .intReg 6, .intReg 7,
+       .stack 0] ∧
+    (placeAapcs (List.replicate 10 true)).getD 9
+        (.intReg 0) = .stack 8 := by
+  decide
+
+theorem placeAapcs_nodup (args : List Bool) :
+    (placeAapcs args).Nodup :=
+  placeBanked_nodup (fun _ _ _ _ h => h) args 0 0 0
+
+theorem placeAapcs_stack_pairwise (args : List Bool) :
+    (stackOffsets (placeAapcs args)).Pairwise (· < ·) :=
+  placeBanked_stack_pairwise args 0 0 0
+
+/-- Register bounds: integer arguments only in x0–x7,
+    float only in v0–v7. -/
+theorem placeAapcs_bounds {args : List Bool}
+    {p : ArgPlace} (h : p ∈ placeAapcs args) :
+    (∀ e, p = .intReg e → e < 8) ∧
+    (∀ k, p = .floatReg k → k < 8) := by
+  constructor
+  · intro e he
+    subst he
+    obtain ⟨m, -, hm2, rfl⟩ := placeBanked_int_mem h
+    exact hm2
+  · intro k hk
+    subst hk
+    exact (placeBanked_float_mem h).2
+
+/-- Aggregate classification at the LLVM extern-FFI
+    boundary, mirroring `ffi_coerced`: an HFA (1–4
+    fields, all the same float type) rides that many
+    SIMD registers; another aggregate of at most 16
+    bytes rides one or two x registers; larger goes
+    by pointer to a caller copy.  Fields are
+    `(isFloat, isF32)` pairs. -/
+inductive AapcsAggPlace where
+  | simd (count : Nat)
+  | intRegs (count : Nat)
+  | byPointer
+  deriving DecidableEq, Repr
+
+def aapcsIsHfa (fields : List (Bool × Bool)) : Bool :=
+  decide (1 ≤ fields.length ∧ fields.length ≤ 4) &&
+  fields.all (fun f => f.1) &&
+  (match fields with
+   | [] => true
+   | f :: rest => rest.all (fun g => g.2 == f.2))
+
+def aapcsClassifyAgg (size : Nat)
+    (fields : List (Bool × Bool)) : AapcsAggPlace :=
+  if aapcsIsHfa fields then .simd fields.length
+  else if size ≤ 8 then .intRegs 1
+  else if size ≤ 16 then .intRegs 2
+  else .byPointer
+
+theorem aapcsClassifyAgg_examples :
+    aapcsClassifyAgg 32
+        [(true, false), (true, false), (true, false),
+         (true, false)] = .simd 4 ∧
+    aapcsClassifyAgg 16 [(true, true), (true, true),
+        (true, true), (true, true)] = .simd 4 ∧
+    aapcsClassifyAgg 40
+        (List.replicate 5 (true, false)) = .byPointer ∧
+    aapcsClassifyAgg 16 [(true, false), (false, false)] =
+      .intRegs 2 ∧
+    aapcsClassifyAgg 16 [(true, true), (true, false)] =
+      .intRegs 2 ∧
+    aapcsClassifyAgg 8 [(false, false)] = .intRegs 1 ∧
+    aapcsClassifyAgg 24
+        [(false, false), (false, false), (false, false)] =
+      .byPointer := by
+  decide
+
+/-- An HFA never needs more than the four SIMD
+    registers its definition allows. -/
+theorem aapcsClassifyAgg_simd_le {size : Nat}
+    {fields : List (Bool × Bool)} {n : Nat}
+    (h : aapcsClassifyAgg size fields = .simd n) :
+    1 ≤ n ∧ n ≤ 4 := by
+  unfold aapcsClassifyAgg at h
+  by_cases hh : aapcsIsHfa fields <;>
+    simp only [hh, ite_true] at h
+  · injection h with h
+    subst h
+    unfold aapcsIsHfa at hh
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hh
+    exact hh.1.1
+  · by_cases h8 : size ≤ 8 <;>
+      simp only [h8, ite_true, ite_false] at h
+    · cases h
+    · by_cases h16 : size ≤ 16 <;>
+        simp only [h16, ite_true, ite_false] at h <;> cases h
+
+/-- HFA register assignment from the next free SIMD
+    register `nsrn`: consecutive v registers if the
+    whole aggregate fits, otherwise no registers at
+    all — the aggregate goes wholly on the stack and
+    is never split. -/
+def aapcsHfaRegs (nsrn n : Nat) : Option (List Nat) :=
+  if nsrn + n ≤ 8 then
+    some (List.range' nsrn n)
+  else
+    none
+
+theorem aapcsHfaRegs_examples :
+    aapcsHfaRegs 0 4 = some [0, 1, 2, 3] ∧
+    aapcsHfaRegs 4 4 = some [4, 5, 6, 7] ∧
+    aapcsHfaRegs 6 4 = none ∧
+    aapcsHfaRegs 7 1 = some [7] ∧
+    aapcsHfaRegs 8 1 = none := by
+  decide
+
+theorem aapcsHfaRegs_none_iff {nsrn n : Nat} :
+    aapcsHfaRegs nsrn n = none ↔ 8 < nsrn + n := by
+  unfold aapcsHfaRegs
+  by_cases h : nsrn + n ≤ 8 <;> simp [h] <;> omega
+
+/-- Assigned HFA registers are exactly `n` distinct
+    registers below v8, consecutive from `nsrn`. -/
+theorem aapcsHfaRegs_some {nsrn n : Nat} {regs : List Nat}
+    (h : aapcsHfaRegs nsrn n = some regs) :
+    regs.length = n ∧ regs.Nodup ∧
+    (∀ r ∈ regs, nsrn ≤ r ∧ r < 8) ∧
+    (∀ i, i < n → regs[i]? = some (nsrn + i)) := by
+  unfold aapcsHfaRegs at h
+  by_cases hc : nsrn + n ≤ 8 <;>
+    simp only [hc, ite_true, ite_false] at h
+  · injection h with h
+    subst h
+    refine ⟨by simp, List.nodup_range' 1, ?_, ?_⟩
+    · intro r hr
+      simp only [List.mem_range'] at hr
+      omega
+    · intro i hi
+      simp [hi]
+  · cases h
+
+/-- The three conventions together: SysV `al` counts
+    exactly the float registers used and stays within
+    0–8, Windows places by position above a 32-byte
+    shadow space, AAPCS64 counts x and v banks
+    independently with HFAs in consecutive v
+    registers — and every placement is injective with
+    stack offsets strictly increasing. -/
+theorem abi_placement_package :
+    sysvAl [false, true, true] = 2 ∧
+    placeWin [false, true, false, true, false] =
+      [.intReg 1, .floatReg 1, .intReg 8, .floatReg 3,
+       .stack 32] ∧
+    winOutgoingBytes 5 = 40 ∧
+    placeAapcs [false, true, false] =
+      [.intReg 0, .floatReg 0, .intReg 1] ∧
+    aapcsHfaRegs 5 3 = some [5, 6, 7] ∧
+    (placeWin [true, false, true, false, true,
+      false]).Nodup ∧
+    (placeAapcs (List.replicate 12 false)).Nodup := by
+  refine ⟨by decide, by decide, by decide, by decide,
+    by decide, placeWin_nodup _, placeAapcs_nodup _⟩
 
 end XPhageCore
