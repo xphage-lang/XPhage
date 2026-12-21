@@ -756,9 +756,31 @@ What this is not:
   path to a use with no intervening definition —
   loop back edges included. Finite iteration
   from empty is sound and reaches every path
-  witness within its length. The emitter's exact
-  interval construction, candidate exclusions
-  and SSA-form liveness are not modelled.
+  witness within its length. The interval
+  construction core mechanizes the emitter's
+  exact construction: parameters touch at 0,
+  every definition and use touches at its
+  linearised position, and live-in/live-out
+  blocks widen the interval to their span
+  boundaries. The point set is characterized
+  exactly, both endpoints are attained by
+  points of it, every definition and use lies
+  inside, a parameter starts at exactly 0, and
+  the interval is the least covering interval —
+  endpoints exact, not padded. Widening only
+  widens, a variable live through a block
+  covers the block's whole span, stream
+  liveness is a use with no intervening
+  definition, two variables used at one
+  position have overlapping intervals so greedy
+  admission never gives them one register, and
+  disjoint point sets give non-overlapping
+  intervals. Def/use extraction from IR
+  instructions, block layout arithmetic,
+  joining the live-in/live-out flags to the CFG
+  fixpoint, candidate exclusions, the
+  use-density spill heuristic and SSA-form
+  intervals are not modelled.
   The call ABI core mechanizes SysV argument
   placement (integer/float banks independent,
   stack overflow in order) and descriptor
