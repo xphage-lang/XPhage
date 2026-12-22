@@ -25,6 +25,56 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: locks core
+  — blocking-mutex trace admissibility over
+  concurrent accesses (Dijkstra, EWD 123,
+  1965, on the critical-section problem and
+  semaphore P/V; Hoare, CACM 1974, on
+  monitors; the C++ mutex requirements on
+  blocking lock, unlock synchronizing-with
+  the next lock, and undefined unlock or
+  re-lock by a non-owner/owner; RC11,
+  PLDI 2017, for the release/acquire
+  synchronizes-with shape): a lock event is
+  admissible only when the lock is free, an
+  unlock only by the holder, admissibility
+  composes and decomposes over append with a
+  determined final state, holders and free
+  locks persist across traces that do not
+  touch them, and mutual exclusion is proved
+  — no admissible trace locks a mutex a
+  second time before an unlock intervenes,
+  so critical sections cannot overlap and
+  re-locking is inadmissible; try-lock
+  succeeds exactly when free; two-lock
+  deadlock is reachable and stuck, and
+  starvation is admissible for every
+  repetition count, so no fairness is
+  claimed; the unlock-to-next-lock edge
+  composes with program order so a
+  lock-protected write happens-before the
+  next holder's read; two lock-protected
+  increments end at 2 where the unprotected
+  interleaving ends at 1; and a counting
+  semaphore in miniature satisfies the
+  permit invariant, blocks P at zero, and
+  at one permit admits no second P without
+  a V.  Modelled fragment only: trace
+  admissibility, not a scheduler with wait
+  queues or wake order, non-recursive
+  exclusive locks only (no shared locks,
+  condition variables, timed waiting, lock
+  ordering or deadlock detection — deadlock
+  is shown reachable), happens-before not
+  yet merged into the graph layer, and
+  nothing shows the real runtime or compiler
+  emits this shape; unbounded loops, the
+  real lexer/grammar, ownership sema and
+  fuller optimization (SCCP/copy-prop/
+  inlining/LICM) remain unmodelled; not a
+  whole-language or Rust-level claim, and
+  the limitations section stays — with no
+  `sorry`.
 - Formal core: interleaving and scheduling core
   — a shuffle semantics for two concurrent
   traces (Lamport, IEEE Trans. Computers 1979,
