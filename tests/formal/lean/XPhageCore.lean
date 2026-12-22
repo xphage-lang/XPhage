@@ -23841,4 +23841,711 @@ theorem composition_pipeline_example :
     · unfold srcBehavior
       simp
 
+/- ── Operational generation + control flow core ──
+   The surface-to-graph section above posits a
+   thread's accesses as a fixed list: which events
+   exist is given, not derived.  This section adds
+   the missing generation step for one thread: a
+   big-step operational semantics whose runs emit
+   the trace of surface accesses, so value-
+   dependent control flow decides which accesses
+   exist at all.  Primary sources for the shape:
+   Plotkin, "A Structural Approach to Operational
+   Semantics", DAIMI FN-19, Aarhus University,
+   1981, for operational semantics as inductively
+   defined transition/run relations over program
+   syntax; Kahn, "Natural Semantics", STACS 1987,
+   for the big-step (natural semantics) form used
+   here — a judgement relating a statement, an
+   initial state and a final state, defined by
+   inference rules per construct; Batty, Owens,
+   Sarkar, Sewell & Weber, "Mathematizing C++
+   Concurrency", POPL 2011, for candidate
+   executions, where a program generates candidate
+   event sets and consistency judges them; and
+   Lahav, Vafeiadis, Kang, Hur & Dreyer,
+   "Repairing Sequential Consistency in C/C++11",
+   PLDI 2017 (RC11), for the execution-graph
+   consistency side the generated trace feeds
+   into via `surfExec` above.  The rules below are
+   written in this file's own style; no code is
+   taken from those works.
+
+   Model.  Expressions are literals, registers,
+   addition and an equality test yielding 0/1,
+   evaluated over a register file `Nat → Nat`.
+   Statements are skip, register assignment, plain
+   write, plain read, acquire read, release
+   write, sequencing, value-dependent if/else and
+   a bounded `repeatN n s` loop.  A run
+   `OpRun tid s regs mem trace regs' mem'` is the
+   big-step judgement: starting from registers
+   `regs` and memory `mem` (both `Nat → Nat`),
+   statement `s` on thread `tid` can emit exactly
+   the surface accesses `trace`, in order, ending
+   in `regs'`/`mem'`.  Writes update `mem` and
+   record the written value; reads record an
+   observed value and load it into a register.
+   A read may observe *any* value — that
+   nondeterminism is candidate generation in the
+   POPL 2011 sense: the operational semantics
+   generates every trace some candidate execution
+   could justify, and graph consistency (RC11,
+   above) is what rules candidates out.  Because
+   the observed value lands in a register, a later
+   branch tests it, so which accesses exist
+   depends on what a read observed — the control
+   flow the fixed-list translation could not
+   express.
+
+   What is proved: every access in a generated
+   trace carries the running thread's id and is
+   never a fence, relaxed or SC access; sequencing
+   concatenates traces; if/else runs exactly the
+   branch the condition value selects; `repeatN`
+   unrolls one iteration at a time and
+   `repeatN 0` emits nothing; any generated trace,
+   handed to `surfExec [trace] rf mo`, yields a
+   graph whose `po` is well-formed (reusing
+   `surfExec_po_wellformed`), in which every trace
+   access occurs as an event and `po` orders
+   earlier trace positions before later ones; the
+   guarded flag program (acquire-read the flag,
+   plain-read the data only if the flag observed
+   is 1) has both a trace containing the data
+   read (flag observed 1) and a trace without it
+   (flag observed 0), and every run of it is one
+   of those two shapes — the observed value
+   decides which accesses exist; and single-thread
+   coherence sanity: a plain write followed by a
+   plain read of the same location has a run in
+   which the read observes the written value, the
+   value memory holds after the write.
+
+   Honest scope.  This is a single-thread
+   generation and control-flow fragment only.
+   There is no interleaving or multi-thread
+   scheduling, and `rf`/`mo` are still candidate
+   choices supplied to `surfExec`, not generated
+   from an interleaving — nothing here shows a
+   candidate `rf`/`mo` pair is reachable, nor that
+   every consistent candidate execution arises
+   from some interleaving of runs.  Spawn/join,
+   fences, locks and RMW statements are absent
+   (the surface type has an acq-rel RMW access,
+   but no statement here emits one); the loop is
+   bounded `repeatN`, so unbounded `while` and
+   divergence/non-termination are not modelled —
+   every statement here has runs, and there is no
+   notion of a stuck or diverging program.
+   Expressions are literals/registers/add/eq over
+   `Nat` only.  No parser, semantic analysis or
+   full-surface lowering is modelled, and no claim
+   is made that the compiler emits this statement
+   shape. -/
+
+/-- Operational expressions: literal, register,
+    addition, and an equality test yielding 1
+    when its operands agree and 0 otherwise. -/
+inductive OpExpr where
+  | lit (n : Nat)
+  | reg (r : Nat)
+  | add (a b : OpExpr)
+  | eq (a b : OpExpr)
+  deriving DecidableEq, Repr
+
+/-- Register file and memory are both total
+    maps on `Nat`; locations and registers share
+    the index type but are separate maps. -/
+abbrev OpRegs := Nat → Nat
+abbrev OpMem := Nat → Nat
+
+/-- Point update of a register file or memory. -/
+def opUpdate (f : Nat → Nat) (k v : Nat) :
+    Nat → Nat :=
+  fun x => if x = k then v else f x
+
+theorem opUpdate_self (f : Nat → Nat) (k v : Nat) :
+    opUpdate f k v k = v := by
+  simp [opUpdate]
+
+theorem opUpdate_ne {f : Nat → Nat} {k v x : Nat}
+    (h : x ≠ k) :
+    opUpdate f k v x = f x := by
+  simp [opUpdate, h]
+
+/-- Expression evaluation over a register file.
+    The equality test yields 1 or 0, so it can
+    feed both arithmetic and branching. -/
+def opEval (regs : OpRegs) : OpExpr → Nat
+  | .lit n => n
+  | .reg r => regs r
+  | .add a b => opEval regs a + opEval regs b
+  | .eq a b =>
+      if opEval regs a = opEval regs b then 1 else 0
+
+theorem opEval_lit (regs : OpRegs) (n : Nat) :
+    opEval regs (.lit n) = n :=
+  rfl
+
+theorem opEval_reg (regs : OpRegs) (r : Nat) :
+    opEval regs (.reg r) = regs r :=
+  rfl
+
+theorem opEval_add (regs : OpRegs) (a b : OpExpr) :
+    opEval regs (.add a b) =
+      opEval regs a + opEval regs b :=
+  rfl
+
+theorem opEval_eq_of_eq {regs : OpRegs}
+    {a b : OpExpr}
+    (h : opEval regs a = opEval regs b) :
+    opEval regs (.eq a b) = 1 := by
+  simp [opEval, h]
+
+theorem opEval_eq_of_ne {regs : OpRegs}
+    {a b : OpExpr}
+    (h : opEval regs a ≠ opEval regs b) :
+    opEval regs (.eq a b) = 0 := by
+  simp [opEval, h]
+
+/-- Operational statements: the control-flow
+    fragment whose runs generate surface traces.
+    Reads name the register the observed value is
+    loaded into; writes evaluate an expression. -/
+inductive OpStmt where
+  | skip
+  | assign (r : Nat) (e : OpExpr)
+  | plainWrite (loc : Nat) (e : OpExpr)
+  | plainRead (loc r : Nat)
+  | acquireRead (loc r : Nat)
+  | releaseWrite (loc : Nat) (e : OpExpr)
+  | seq (s1 s2 : OpStmt)
+  | ifElse (e : OpExpr) (s1 s2 : OpStmt)
+  | repeatN (n : Nat) (s : OpStmt)
+  deriving DecidableEq, Repr
+
+/-- Big-step operational semantics (Kahn 1987
+    form): `OpRun tid s regs mem trace regs' mem'`
+    holds when statement `s`, run on thread `tid`
+    from registers `regs` and memory `mem`, can
+    emit exactly the surface accesses `trace`, in
+    order, and finish in `regs'`/`mem'`.  A read
+    observes an arbitrary value `v` — candidate
+    generation; consistency of the resulting
+    graph is judged separately, above.  A write
+    updates memory at its location. -/
+inductive OpRun (tid : Nat) :
+    OpStmt → OpRegs → OpMem → List SurfAccess →
+      OpRegs → OpMem → Prop where
+  | skip {regs : OpRegs} {mem : OpMem} :
+      OpRun tid .skip regs mem [] regs mem
+  | assign {r : Nat} {e : OpExpr}
+      {regs : OpRegs} {mem : OpMem} :
+      OpRun tid (.assign r e) regs mem []
+        (opUpdate regs r (opEval regs e)) mem
+  | plainWrite {loc : Nat} {e : OpExpr}
+      {regs : OpRegs} {mem : OpMem} :
+      OpRun tid (.plainWrite loc e) regs mem
+        [.plainWrite tid loc (opEval regs e)] regs
+        (opUpdate mem loc (opEval regs e))
+  | plainRead {loc r v : Nat}
+      {regs : OpRegs} {mem : OpMem} :
+      OpRun tid (.plainRead loc r) regs mem
+        [.plainRead tid loc v]
+        (opUpdate regs r v) mem
+  | acquireRead {loc r v : Nat}
+      {regs : OpRegs} {mem : OpMem} :
+      OpRun tid (.acquireRead loc r) regs mem
+        [.acquireRead tid loc v]
+        (opUpdate regs r v) mem
+  | releaseWrite {loc : Nat} {e : OpExpr}
+      {regs : OpRegs} {mem : OpMem} :
+      OpRun tid (.releaseWrite loc e) regs mem
+        [.releaseWrite tid loc (opEval regs e)] regs
+        (opUpdate mem loc (opEval regs e))
+  | seq {s1 s2 : OpStmt}
+      {regs regs1 regs2 : OpRegs}
+      {mem mem1 mem2 : OpMem}
+      {t1 t2 : List SurfAccess} :
+      OpRun tid s1 regs mem t1 regs1 mem1 →
+      OpRun tid s2 regs1 mem1 t2 regs2 mem2 →
+      OpRun tid (.seq s1 s2) regs mem (t1 ++ t2)
+        regs2 mem2
+  | ifThen {e : OpExpr} {s1 s2 : OpStmt}
+      {regs regs' : OpRegs} {mem mem' : OpMem}
+      {trace : List SurfAccess} :
+      opEval regs e ≠ 0 →
+      OpRun tid s1 regs mem trace regs' mem' →
+      OpRun tid (.ifElse e s1 s2) regs mem trace
+        regs' mem'
+  | ifElseBranch {e : OpExpr} {s1 s2 : OpStmt}
+      {regs regs' : OpRegs} {mem mem' : OpMem}
+      {trace : List SurfAccess} :
+      opEval regs e = 0 →
+      OpRun tid s2 regs mem trace regs' mem' →
+      OpRun tid (.ifElse e s1 s2) regs mem trace
+        regs' mem'
+  | repeatZero {s : OpStmt}
+      {regs : OpRegs} {mem : OpMem} :
+      OpRun tid (.repeatN 0 s) regs mem [] regs mem
+  | repeatSucc {n : Nat} {s : OpStmt}
+      {regs regs1 regs2 : OpRegs}
+      {mem mem1 mem2 : OpMem}
+      {t1 t2 : List SurfAccess} :
+      OpRun tid s regs mem t1 regs1 mem1 →
+      OpRun tid (.repeatN n s) regs1 mem1 t2
+        regs2 mem2 →
+      OpRun tid (.repeatN (n + 1) s) regs mem
+        (t1 ++ t2) regs2 mem2
+
+/-- Every access a run emits belongs to the
+    running thread and is a surface access: never
+    a fence, never relaxed, never SC. -/
+theorem opRun_trace_tid {tid : Nat} {s : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid s regs mem trace regs' mem') :
+    ∀ a ∈ trace,
+      surfTid a = tid ∧ surfKind a ≠ .fence ∧
+      surfMode a ≠ .relaxed ∧ surfMode a ≠ .sc := by
+  induction h with
+  | skip => intro a ha; simp at ha
+  | assign => intro a ha; simp at ha
+  | plainWrite =>
+      intro a ha
+      simp at ha
+      subst ha
+      simp [surfTid, surfKind, surfMode]
+  | plainRead =>
+      intro a ha
+      simp at ha
+      subst ha
+      simp [surfTid, surfKind, surfMode]
+  | acquireRead =>
+      intro a ha
+      simp at ha
+      subst ha
+      simp [surfTid, surfKind, surfMode]
+  | releaseWrite =>
+      intro a ha
+      simp at ha
+      subst ha
+      simp [surfTid, surfKind, surfMode]
+  | seq _ _ ih1 ih2 =>
+      intro a ha
+      rcases List.mem_append.mp ha with ha | ha
+      · exact ih1 a ha
+      · exact ih2 a ha
+  | ifThen _ _ ih => exact ih
+  | ifElseBranch _ _ ih => exact ih
+  | repeatZero => intro a ha; simp at ha
+  | repeatSucc _ _ ih1 ih2 =>
+      intro a ha
+      rcases List.mem_append.mp ha with ha | ha
+      · exact ih1 a ha
+      · exact ih2 a ha
+
+/-- Inversion for skip: empty trace, state
+    unchanged. -/
+theorem opRun_skip_inv {tid : Nat}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid .skip regs mem trace regs' mem') :
+    trace = [] ∧ regs' = regs ∧ mem' = mem := by
+  cases h
+  exact ⟨rfl, rfl, rfl⟩
+
+/-- Inversion for a plain read: the trace is the
+    single access recording the observed value,
+    which is loaded into the target register. -/
+theorem opRun_plainRead_inv {tid loc r : Nat}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid (.plainRead loc r) regs mem trace
+      regs' mem') :
+    ∃ v, trace = [.plainRead tid loc v] ∧
+      regs' = opUpdate regs r v ∧ mem' = mem := by
+  cases h with
+  | plainRead => exact ⟨_, rfl, rfl, rfl⟩
+
+/-- Inversion for an acquire read, as for a plain
+    read but with the acquire access recorded. -/
+theorem opRun_acquireRead_inv {tid loc r : Nat}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid (.acquireRead loc r) regs mem
+      trace regs' mem') :
+    ∃ v, trace = [.acquireRead tid loc v] ∧
+      regs' = opUpdate regs r v ∧ mem' = mem := by
+  cases h with
+  | acquireRead => exact ⟨_, rfl, rfl, rfl⟩
+
+/-- Inversion for a plain write: the trace records
+    the evaluated value and memory holds it at the
+    written location afterwards. -/
+theorem opRun_plainWrite_inv {tid loc : Nat}
+    {e : OpExpr}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid (.plainWrite loc e) regs mem
+      trace regs' mem') :
+    trace = [.plainWrite tid loc (opEval regs e)] ∧
+    regs' = regs ∧
+    mem' = opUpdate mem loc (opEval regs e) ∧
+    mem' loc = opEval regs e := by
+  cases h with
+  | plainWrite =>
+      exact ⟨rfl, rfl, rfl, opUpdate_self _ _ _⟩
+
+/-- Sequencing concatenates traces: a run of
+    `seq s1 s2` is a run of `s1` followed by a run
+    of `s2` from the intermediate state, and the
+    trace is the append of the two traces. -/
+theorem opRun_seq_inv {tid : Nat} {s1 s2 : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid (.seq s1 s2) regs mem trace
+      regs' mem') :
+    ∃ t1 regs1 mem1 t2,
+      trace = t1 ++ t2 ∧
+      OpRun tid s1 regs mem t1 regs1 mem1 ∧
+      OpRun tid s2 regs1 mem1 t2 regs' mem' := by
+  cases h with
+  | seq h1 h2 => exact ⟨_, _, _, _, rfl, h1, h2⟩
+
+/-- Construction direction of sequencing, stated
+    as a trace-append lemma. -/
+theorem opRun_seq_trace_append {tid : Nat}
+    {s1 s2 : OpStmt}
+    {regs regs1 regs' : OpRegs}
+    {mem mem1 mem' : OpMem}
+    {t1 t2 : List SurfAccess}
+    (h1 : OpRun tid s1 regs mem t1 regs1 mem1)
+    (h2 : OpRun tid s2 regs1 mem1 t2 regs' mem') :
+    OpRun tid (.seq s1 s2) regs mem (t1 ++ t2)
+      regs' mem' :=
+  OpRun.seq h1 h2
+
+/-- If/else runs exactly one branch, selected by
+    the condition value: nonzero selects the
+    then-branch, zero the else-branch, with the
+    same trace and final state as that branch. -/
+theorem opRun_ifElse_cases {tid : Nat}
+    {e : OpExpr} {s1 s2 : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid (.ifElse e s1 s2) regs mem trace
+      regs' mem') :
+    (opEval regs e ≠ 0 ∧
+      OpRun tid s1 regs mem trace regs' mem') ∨
+    (opEval regs e = 0 ∧
+      OpRun tid s2 regs mem trace regs' mem') := by
+  cases h with
+  | ifThen hcond hr => exact Or.inl ⟨hcond, hr⟩
+  | ifElseBranch hcond hr =>
+      exact Or.inr ⟨hcond, hr⟩
+
+/-- A nonzero condition means the trace is a
+    then-branch trace. -/
+theorem opRun_ifElse_then_trace {tid : Nat}
+    {e : OpExpr} {s1 s2 : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (hcond : opEval regs e ≠ 0)
+    (h : OpRun tid (.ifElse e s1 s2) regs mem trace
+      regs' mem') :
+    OpRun tid s1 regs mem trace regs' mem' := by
+  rcases opRun_ifElse_cases h with ⟨_, hr⟩ | ⟨h0, _⟩
+  · exact hr
+  · exact absurd h0 hcond
+
+/-- A zero condition means the trace is an
+    else-branch trace. -/
+theorem opRun_ifElse_else_trace {tid : Nat}
+    {e : OpExpr} {s1 s2 : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (hcond : opEval regs e = 0)
+    (h : OpRun tid (.ifElse e s1 s2) regs mem trace
+      regs' mem') :
+    OpRun tid s2 regs mem trace regs' mem' := by
+  rcases opRun_ifElse_cases h with ⟨hne, _⟩ | ⟨_, hr⟩
+  · exact absurd hcond hne
+  · exact hr
+
+/-- Construction: a nonzero condition lifts a
+    then-branch run, trace unchanged. -/
+theorem opRun_ifThen_trace {tid : Nat}
+    {e : OpExpr} {s1 s2 : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (hcond : opEval regs e ≠ 0)
+    (h : OpRun tid s1 regs mem trace regs' mem') :
+    OpRun tid (.ifElse e s1 s2) regs mem trace
+      regs' mem' :=
+  OpRun.ifThen hcond h
+
+/-- Construction: a zero condition lifts an
+    else-branch run, trace unchanged. -/
+theorem opRun_ifElse_trace {tid : Nat}
+    {e : OpExpr} {s1 s2 : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (hcond : opEval regs e = 0)
+    (h : OpRun tid s2 regs mem trace regs' mem') :
+    OpRun tid (.ifElse e s1 s2) regs mem trace
+      regs' mem' :=
+  OpRun.ifElseBranch hcond h
+
+/-- `repeatN 0` emits nothing and leaves the
+    state unchanged. -/
+theorem opRun_repeatN_zero_inv {tid : Nat}
+    {s : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid (.repeatN 0 s) regs mem trace
+      regs' mem') :
+    trace = [] ∧ regs' = regs ∧ mem' = mem := by
+  cases h
+  exact ⟨rfl, rfl, rfl⟩
+
+/-- Unrolling: a run of `repeatN (n + 1) s` is one
+    run of `s` followed by a run of `repeatN n s`,
+    traces appended. -/
+theorem opRun_repeatN_succ_inv {tid n : Nat}
+    {s : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid (.repeatN (n + 1) s) regs mem
+      trace regs' mem') :
+    ∃ t1 regs1 mem1 t2,
+      trace = t1 ++ t2 ∧
+      OpRun tid s regs mem t1 regs1 mem1 ∧
+      OpRun tid (.repeatN n s) regs1 mem1 t2
+        regs' mem' := by
+  cases h with
+  | repeatSucc h1 h2 =>
+      exact ⟨_, _, _, _, rfl, h1, h2⟩
+
+/-- Construction direction of unrolling. -/
+theorem opRun_repeatN_succ_trace {tid n : Nat}
+    {s : OpStmt}
+    {regs regs1 regs' : OpRegs}
+    {mem mem1 mem' : OpMem}
+    {t1 t2 : List SurfAccess}
+    (h1 : OpRun tid s regs mem t1 regs1 mem1)
+    (h2 : OpRun tid (.repeatN n s) regs1 mem1 t2
+      regs' mem') :
+    OpRun tid (.repeatN (n + 1) s) regs mem
+      (t1 ++ t2) regs' mem' :=
+  OpRun.repeatSucc h1 h2
+
+/-- Generation connection, well-formedness: the
+    trace of any run, handed to the surface-to-
+    graph translation as a one-thread program,
+    yields a graph whose `po` is irreflexive,
+    transitive and thread-respecting, whatever
+    candidate `rf`/`mo` are chosen.  This is the
+    earlier `surfExec_po_wellformed`, now fed by a
+    generated trace instead of a hand-written
+    list. -/
+theorem opRun_surfExec_po_wellformed {tid : Nat}
+    {s : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (_h : OpRun tid s regs mem trace regs' mem')
+    (rf mo : Nat → Nat → Prop) :
+    (∀ a, ¬ (surfExec [trace] rf mo).po a a) ∧
+    (∀ {a b c}, (surfExec [trace] rf mo).po a b →
+      (surfExec [trace] rf mo).po b c →
+      (surfExec [trace] rf mo).po a c) ∧
+    (∀ {a b}, (surfExec [trace] rf mo).po a b →
+      ((surfExec [trace] rf mo).lab a).tid =
+        ((surfExec [trace] rf mo).lab b).tid) :=
+  surfExec_po_wellformed [trace] rf mo
+
+/-- Generation connection, events: every access
+    in a generated trace occurs as an event of
+    the translated graph, with its own labelling,
+    at an in-bounds index. -/
+theorem opRun_trace_event {tid : Nat} {s : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (_h : OpRun tid s regs mem trace regs' mem')
+    (rf mo : Nat → Nat → Prop)
+    {a : SurfAccess} (ha : a ∈ trace) :
+    ∃ i, i < trace.length ∧
+      (surfExec [trace] rf mo).lab i = a.toEv := by
+  obtain ⟨i, hi, hlab⟩ :=
+    surfEvent_of_mem (prog := [trace]) (rf := rf)
+      (mo := mo) (thread := trace) (a := a)
+      (by simp) ha
+  have hflat : [trace].flatten = trace := by simp
+  exact ⟨i, by rwa [hflat] at hi, hlab⟩
+
+/-- Generation connection, order: `po` of the
+    translated generated trace orders earlier
+    trace positions before later ones — trace
+    order is program order.  This uses that every
+    generated access carries the same thread id
+    (`opRun_trace_tid`), so the same-thread
+    condition of `surfPo` always holds. -/
+theorem opRun_surfExec_po_of_lt {tid : Nat}
+    {s : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid s regs mem trace regs' mem')
+    (rf mo : Nat → Nat → Prop)
+    {i j : Nat} (hij : i < j)
+    (hj : j < trace.length) :
+    (surfExec [trace] rf mo).po i j := by
+  have hi : i < trace.length :=
+    Nat.lt_trans hij hj
+  have hflat : [trace].flatten = trace := by simp
+  have hget : ∀ {k : Nat} (hk : k < trace.length),
+      [trace].flatten.getD k surfDefault =
+        trace[k] := by
+    intro k hk
+    rw [hflat]
+    simp [List.getD, List.getElem?_eq_getElem hk]
+  have htid_i :
+      surfTid trace[i] = tid :=
+    (opRun_trace_tid h trace[i]
+      (List.getElem_mem hi)).1
+  have htid_j :
+      surfTid trace[j] = tid :=
+    (opRun_trace_tid h trace[j]
+      (List.getElem_mem hj)).1
+  show surfPo [trace] i j
+  refine ⟨hij, ?_, ?_, ?_⟩
+  · rwa [hflat]
+  · rwa [hflat]
+  · rw [hget hi, hget hj, htid_i, htid_j]
+
+/-- The guarded flag program: acquire-read the
+    flag at location 1 into register 0; if the
+    observed flag equals 1, plain-read the data
+    at location 0 into register 1, else skip.
+    Which accesses exist depends on the value the
+    acquire read observes. -/
+def opFlagProg : OpStmt :=
+  .seq (.acquireRead 1 0)
+    (.ifElse (.eq (.reg 0) (.lit 1))
+      (.plainRead 0 1) .skip)
+
+/-- Flag observed as 1: the data read exists.
+    For any value `w` the data read may observe,
+    there is a run whose trace is the acquire
+    flag read followed by the plain data read. -/
+theorem opFlagProg_trace_of_one (tid : Nat)
+    (regs : OpRegs) (mem : OpMem) (w : Nat) :
+    ∃ regs' mem',
+      OpRun tid opFlagProg regs mem
+        [.acquireRead tid 1 1, .plainRead tid 0 w]
+        regs' mem' ∧
+      SurfAccess.plainRead tid 0 w ∈
+        [SurfAccess.acquireRead tid 1 1,
+          SurfAccess.plainRead tid 0 w] := by
+  refine ⟨opUpdate (opUpdate regs 0 1) 1 w, mem,
+    ?_, by simp⟩
+  apply OpRun.seq
+    (OpRun.acquireRead (tid := tid) (loc := 1)
+      (r := 0) (v := 1) (regs := regs) (mem := mem))
+  apply OpRun.ifThen _ OpRun.plainRead
+  simp [opEval, opUpdate]
+
+/-- Flag observed as 0: the data read does not
+    exist.  There is a run whose trace is the
+    acquire flag read alone, containing no plain
+    data read of location 0 with any value. -/
+theorem opFlagProg_trace_of_zero (tid : Nat)
+    (regs : OpRegs) (mem : OpMem) :
+    ∃ regs' mem',
+      OpRun tid opFlagProg regs mem
+        [.acquireRead tid 1 0] regs' mem' ∧
+      ∀ w, SurfAccess.plainRead tid 0 w ∉
+        [SurfAccess.acquireRead tid 1 0] := by
+  refine ⟨opUpdate regs 0 0, mem, ?_, fun w hw => ?_⟩
+  · apply OpRun.seq
+      (OpRun.acquireRead (tid := tid) (loc := 1)
+        (r := 0) (v := 0) (regs := regs) (mem := mem))
+    apply OpRun.ifElseBranch _ OpRun.skip
+    simp [opEval, opUpdate]
+  · simp at hw
+
+/-- Every run of the guarded flag program is one
+    of the two shapes: either the flag observed
+    is 1 and the data read exists in the trace,
+    or the flag observed is not 1 and the trace
+    is the flag read alone.  The observed value
+    decides which accesses exist. -/
+theorem opFlagProg_cases {tid : Nat}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid opFlagProg regs mem trace
+      regs' mem') :
+    (∃ w, trace =
+        [.acquireRead tid 1 1,
+          .plainRead tid 0 w]) ∨
+    (∃ v, v ≠ 1 ∧
+        trace = [.acquireRead tid 1 v]) := by
+  unfold opFlagProg at h
+  obtain ⟨t1, regs1, mem1, t2, htrace, h1, h2⟩ :=
+    opRun_seq_inv h
+  obtain ⟨v, ht1, hregs1, hmem1⟩ :=
+    opRun_acquireRead_inv h1
+  subst ht1
+  subst hregs1
+  subst hmem1
+  rcases opRun_ifElse_cases h2 with
+    ⟨hcond, hthen⟩ | ⟨hcond, helse⟩
+  · have hv : v = 1 := by
+      by_cases hv : v = 1
+      · exact hv
+      · simp [opEval, opUpdate, hv] at hcond
+    subst hv
+    obtain ⟨w, ht2, -, -⟩ :=
+      opRun_plainRead_inv hthen
+    exact Or.inl ⟨w, by simp [htrace, ht2]⟩
+  · have hv : v ≠ 1 := by
+      intro hv
+      subst hv
+      simp [opEval, opUpdate] at hcond
+    obtain ⟨ht2, -, -⟩ := opRun_skip_inv helse
+    exact Or.inr ⟨v, hv, by rw [htrace, ht2]; simp⟩
+
+/-- A plain read can always observe the value
+    memory currently holds at its location: the
+    memory-coherent observation is among the
+    generated candidates. -/
+theorem opPlainRead_mem_run (tid loc r : Nat)
+    (regs : OpRegs) (mem : OpMem) :
+    ∃ regs',
+      OpRun tid (.plainRead loc r) regs mem
+        [.plainRead tid loc (mem loc)] regs' mem :=
+  ⟨opUpdate regs r (mem loc), OpRun.plainRead⟩
+
+/-- Single-thread coherence sanity: a plain write
+    of `v` to `loc` followed by a plain read of
+    `loc` has a run in which the read observes
+    `v` — the value memory holds at `loc` after
+    the write (`mem' loc = v`, and the read loads
+    `v` into its register). -/
+theorem opWrite_then_read_coherent
+    (tid loc r v : Nat)
+    (regs : OpRegs) (mem : OpMem) :
+    ∃ regs' mem',
+      OpRun tid
+        (.seq (.plainWrite loc (.lit v))
+          (.plainRead loc r))
+        regs mem
+        [.plainWrite tid loc v,
+          .plainRead tid loc v]
+        regs' mem' ∧
+      mem' loc = v ∧ regs' r = v := by
+  refine ⟨opUpdate regs r v, opUpdate mem loc v,
+    ?_, opUpdate_self _ _ _, opUpdate_self _ _ _⟩
+  exact OpRun.seq OpRun.plainWrite OpRun.plainRead
+
 end XPhageCore
