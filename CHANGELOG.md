@@ -25,6 +25,47 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: real lexer tokenisation and Pratt
+  grammar fragment — the exact 83-word keyword table,
+  word/identifier maximal munch, decimal/hex/binary
+  integers with `_` separators and decimal normalisation,
+  float fraction/exponent forms, the type-suffix table
+  with its boundary rule and legacy `f` suffix, the
+  after-`.` tuple-index number rule, strings/f-strings
+  with simple, `\xNN` and `\u{...}` escapes, char
+  literals, `~link` versus `~`, every multi-character
+  operator by longest match, whitespace and line/block
+  comments, the error token and EOF sentinel, mirroring
+  `compiler/xphage_lexer/src/lexer.cpp`; and the real
+  precedence table (assign 1 through call 15, `&&`
+  looser than `==`) with assignment-only right
+  associativity, prefix unary, parentheses, and a
+  `pulse`/`shadow`/`return`/`beam`/`if`/`while`
+  statement fragment with mode-qualified parameters and
+  optional semicolons, mirroring
+  `compiler/xphage_parse/src/parser.cpp` (Lasser &
+  Egolf, LangSec 2021, on maximal-munch lexer
+  correctness; Chassot & Kunčak, arXiv:2510.18479, on
+  longest-match invertible lexing; Pratt, POPL 1973, on
+  top-down operator precedence): lexing is total with
+  exactly one trailing EOF and deterministic, complete
+  words classify by the keyword table, longest match
+  holds for operators, printing canonical tokens with
+  space separators and re-lexing returns the same token
+  sequence, precedence/associativity examples parse as
+  the real table dictates, a fully parenthesised
+  canonical expression parses back to itself consuming
+  exactly its printed tokens, and whole pulses lex and
+  parse through the pipeline.  Modelled fragment only:
+  no line/column positions or diagnostic list, no UTF-8
+  char decoding beyond one `Char` code point, no
+  f-string interpolation parsing, no postfix
+  call/index/member/`?` parsing, generics or the rest
+  of the declaration grammar, and nothing shows the
+  C++ lexer or parser emits this shape; ownership sema
+  remains the next unmodelled piece, this is not a
+  whole-language or Rust-level claim, and the
+  limitations section stays — with no `sorry`.
 - Formal core: constant propagation across
   statements — a forward known-constant
   environment over the single-thread fragment

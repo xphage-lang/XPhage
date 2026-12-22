@@ -1186,6 +1186,21 @@ backend implements).
   ignored; the membership-after-insert/erase laws the
   `Set<int>` core proves in its own list form, no code
   copied.
+- Lasser & Egolf, "Verbatim: A Verified Lexer Generator",
+  *LangSec* 2021 — maximal-munch lexer correctness; the
+  front-end core mechanizes longest-match tokenisation for
+  the real XPhage token rules in its own form, no code
+  copied.
+- Chassot & Kunčak, "Formally Verified Linear-Time
+  Invertible Lexing", arXiv:2510.18479 — longest-match
+  lexing with printing/lexing invertibility under
+  separability; the canonical-token round trip here is
+  that property for the modelled fragment, no code copied.
+- Pratt, "Top Down Operator Precedence", *POPL* 1973 —
+  precedence as data with a minimum-binding-power
+  threshold; the grammar fragment mirrors the real
+  parser's precedence table and associativity in that
+  shape, no code copied.
 - Lean 4 theorem prover (leanprover/lean4) — the proof
   assistant checking `tests/formal/lean/XPhageCore.lean`;
   toolchain pinned in `tests/formal/lean/lean-toolchain`.
