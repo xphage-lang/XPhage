@@ -25873,5 +25873,1199 @@ theorem accessWf_cls_unique
   · rw [accessWf_atomic_loc h1 hm,
       accessWf_atomic_loc h2 hm]
 
+/- ── Full-surface lowering core ──
+   The compiler-composition section above composes
+   passes over the `SExpr` arithmetic fragment
+   only: its behaviours are single integer values,
+   and no pass there lowers a statement, an access
+   or a control-flow construct.  This section
+   widens the composition story to the surface
+   statement layer the operational and concurrent
+   sections built — `OpStmt` (assign, plain and
+   acquire reads, plain and release writes,
+   sequencing, value-dependent if/else, bounded
+   `repeatN`) and `ConcStmt` over it (acquire,
+   release and acq-rel fences, structured
+   spawn/join) — by defining a lowering of that
+   whole surface fragment into a lowered core
+   form and proving the lowering preserves
+   semantics in both directions.
+
+   Primary sources for the shape.  Xavier Leroy,
+   "Formal verification of a realistic compiler",
+   Communications of the ACM 52(7), 2009 (and
+   "CompCert — A Formally Verified Optimizing
+   Compiler", ERTS 2016): a compiler is a
+   composition of passes between intermediate
+   languages, each pass proved to preserve
+   semantics by a simulation between source and
+   target states, and the composed theorem is
+   behaviour refinement — every observable
+   behaviour of the target is a behaviour of the
+   source.  The two simulation directions below
+   (forward: every surface run is a core run with
+   the same observable trace and final memory;
+   backward: every core run of a lowered program
+   is a surface run, so lowering introduces no
+   new behaviour) are that discipline at the
+   statement layer, in the big-step form the
+   operational section already uses.  Amir
+   Pnueli, Michael Siegel & Eli Singerman,
+   "Translation validation", TACAS 1998, LNCS
+   1384: correctness of a translation is a
+   refinement relation between source and target
+   models, established by a simulation relation
+   between their states — here the relation is
+   register agreement outside one reserved
+   scratch register.  Cormac Flanagan, Amr
+   Sabry, Bruce F. Duba & Matthias Felleisen,
+   "The essence of compiling with continuations",
+   PLDI 1993, for A-normal form: non-trivial
+   computation is named into a variable before
+   use, so consumers only ever see atoms.  The
+   core form below is that idea at statement
+   level: a store or a branch never evaluates an
+   expression — lowering first moves the
+   expression's value into the scratch register,
+   and the store/branch reads only that register.
+   The rules and proofs are written in this
+   file's own style; no code is taken from those
+   works.
+
+   Model.  `lowerOp tmp` / `lowerConc tmp` lower
+   a surface statement to `CoreStmt`: `nop`,
+   `mov` (register assignment from an
+   expression), `load`/`store` with the access
+   mode as a typed field (a load mode is plain
+   or acquire, a store mode plain or release, a
+   fence mode acquire, release or acq-rel — the
+   surface discipline is in the core syntax, so
+   no relaxed or SC access can even be written),
+   `fence`, `block` (a flat list of core
+   statements: sequencing lowers to a block, and
+   bounded `repeatN n s` lowers by unrolling to
+   a block of `n` copies of the lowered body),
+   `branch` on a register, and `spawnJoin`.
+   Writes and branches evaluate their expression
+   into the reserved scratch register `tmp`
+   first (the A-normal step); the simulation
+   therefore relates surface and core register
+   files by agreement at every register except
+   `tmp`, and is stated for surface programs
+   that never read `tmp` (`OpNoTmp`/`ConcNoTmp`:
+   no expression mentions register `tmp`;
+   writing it is allowed).  That is the usual
+   reserved-register discipline: `tmp` is the
+   compiler's, not the program's.  `CoreRun` is
+   the big-step semantics of the core form,
+   emitting `CoreAccess` entries; `coreToConc`
+   maps each core access back to the concurrent
+   trace entry it stands for, preserving thread,
+   location, value, kind and mode.
+
+   What is proved: forward and backward
+   simulation for both layers — every surface
+   run lowers to a core run whose mapped trace
+   is exactly the surface trace, with the same
+   final memory and final registers agreeing
+   outside `tmp`, and every core run of a
+   lowered program comes from a surface run
+   with the same trace and final memory, so
+   lowering adds no observable behaviour and
+   removes none (`lowerConc_trace_iff` is the
+   behaviour-preservation statement: same
+   traces, same final memory).  Control-flow
+   shape is preserved by construction and
+   stated: sequencing becomes a block, if/else
+   becomes a scratch move plus a register
+   branch on the same two lowered branches,
+   `repeatN n` becomes a block of exactly `n`
+   copies, fences keep their mode, spawn/join
+   keeps parent/child structure.  Mode,
+   location, value and thread of every load,
+   store and fence survive `coreToConc`, and no
+   core access is relaxed or SC.  The mapped
+   lowered trace feeds `concExec` to the very
+   same candidate graph as the surface trace.
+
+   Honest scope.  This is lowering of the
+   modelled surface fragment, not of the whole
+   language: there is still no parser and no
+   semantic analysis, so nothing here shows the
+   real compiler's front end produces this
+   statement shape, assigns the reserved
+   register, or enforces `ConcNoTmp` on real
+   programs; aggregates, calls, locks, RMW
+   statements and unbounded loops are absent
+   from the surface fragment itself.  The core
+   form is a statement-level IR, not machine
+   code: the real optimization pipeline,
+   register allocation beyond the one reserved
+   scratch, assembling and linking are not
+   modelled, and the arithmetic-fragment
+   backends above are not yet composed with
+   this lowering into one pipeline theorem.
+   Interleaving is still absent — spawn/join is
+   the structured form of the concurrent
+   section, with the child run to completion
+   before the join, so no scheduling or
+   data-race behaviour is added or removed by
+   lowering beyond what that model already
+   says.  No whole-language or Rust-level claim
+   is made; the limitations section stays. -/
+
+/-- Load modes of the core form: plain or
+    acquire.  The surface discipline is in the
+    syntax — a release or SC load cannot be
+    written. -/
+inductive LoadMode where
+  | plain | acquire
+  deriving DecidableEq, Repr
+
+/-- Store modes of the core form: plain or
+    release. -/
+inductive StoreMode where
+  | plain | release
+  deriving DecidableEq, Repr
+
+/-- Fence modes of the core form: acquire,
+    release or acq-rel.  There is no plain or
+    SC fence. -/
+inductive FenceMode where
+  | acquire | release | acqRel
+  deriving DecidableEq, Repr
+
+def LoadMode.toRC : LoadMode → RCMode
+  | .plain => .plain
+  | .acquire => .acquire
+
+def StoreMode.toRC : StoreMode → RCMode
+  | .plain => .plain
+  | .release => .release
+
+def FenceMode.toRC : FenceMode → RCMode
+  | .acquire => .acquire
+  | .release => .release
+  | .acqRel => .acqRel
+
+/-- No core mode is relaxed or SC, in any of
+    the three mode types. -/
+theorem coreMode_not_relaxed_sc :
+    (∀ m : LoadMode, m.toRC ≠ .relaxed ∧
+      m.toRC ≠ .sc) ∧
+    (∀ m : StoreMode, m.toRC ≠ .relaxed ∧
+      m.toRC ≠ .sc) ∧
+    (∀ m : FenceMode, m.toRC ≠ .relaxed ∧
+      m.toRC ≠ .sc) := by
+  refine ⟨fun m => ?_, fun m => ?_, fun m => ?_⟩ <;>
+    cases m <;> simp [LoadMode.toRC, StoreMode.toRC,
+      FenceMode.toRC]
+
+/-- One entry of a core trace: a load, store or
+    fence with its mode explicit, or a
+    spawn/join marker. -/
+inductive CoreAccess where
+  | load (m : LoadMode) (tid loc val : Nat)
+  | store (m : StoreMode) (tid loc val : Nat)
+  | fence (m : FenceMode) (tid : Nat)
+  | spawn (parent child : Nat)
+  | join (parent child : Nat)
+  deriving DecidableEq, Repr
+
+/-- The concurrent trace entry a core access
+    stands for.  Total and exact: every core
+    access is a surface access, a fence marker
+    or a spawn/join marker, with thread,
+    location, value and mode carried across. -/
+def coreToConc : CoreAccess → ConcAccess
+  | .load .plain t l v => .surf (.plainRead t l v)
+  | .load .acquire t l v =>
+      .surf (.acquireRead t l v)
+  | .store .plain t l v =>
+      .surf (.plainWrite t l v)
+  | .store .release t l v =>
+      .surf (.releaseWrite t l v)
+  | .fence .acquire t => .fenceAcquire t
+  | .fence .release t => .fenceRelease t
+  | .fence .acqRel t => .fenceAcqRel t
+  | .spawn p c => .spawn p c
+  | .join p c => .join p c
+
+/-- A core load maps to a surface read with the
+    same thread, location, value and mode. -/
+theorem coreToConc_load_fields (m : LoadMode)
+    (t l v : Nat) :
+    ∃ a, coreToConc (.load m t l v) = .surf a ∧
+      surfTid a = t ∧ surfLoc a = l ∧
+      surfVal a = v ∧ surfMode a = m.toRC ∧
+      surfKind a = .read := by
+  cases m <;>
+    simp [coreToConc, surfTid, surfLoc, surfVal,
+      surfMode, surfKind, LoadMode.toRC]
+
+/-- A core store maps to a surface write with
+    the same thread, location, value and
+    mode. -/
+theorem coreToConc_store_fields (m : StoreMode)
+    (t l v : Nat) :
+    ∃ a, coreToConc (.store m t l v) = .surf a ∧
+      surfTid a = t ∧ surfLoc a = l ∧
+      surfVal a = v ∧ surfMode a = m.toRC ∧
+      surfKind a = .write := by
+  cases m <;>
+    simp [coreToConc, surfTid, surfLoc, surfVal,
+      surfMode, surfKind, StoreMode.toRC]
+
+/-- A core fence maps to a fence marker whose
+    graph event is a fence with the same mode
+    on the same thread. -/
+theorem coreToConc_fence_fields (m : FenceMode)
+    (t : Nat) :
+    ∃ e, concEv (coreToConc (.fence m t)) =
+        some e ∧
+      e.tid = t ∧ e.kind = .fence ∧
+      e.mode = m.toRC := by
+  cases m <;>
+    simp [coreToConc, concEv, FenceMode.toRC]
+
+/-- Lowered core statements.  A store's value
+    and a branch's condition come from a
+    register, never from an expression — the
+    A-normal step of lowering names the value
+    into the scratch register first.  Sequencing
+    and unrolled repetition are flat blocks. -/
+inductive CoreStmt where
+  | nop
+  | mov (r : Nat) (e : OpExpr)
+  | load (m : LoadMode) (loc r : Nat)
+  | store (m : StoreMode) (loc r : Nat)
+  | fence (m : FenceMode)
+  | block (ss : List CoreStmt)
+  | branch (r : Nat) (s1 s2 : CoreStmt)
+  | spawnJoin (child : Nat) (s : CoreStmt)
+  deriving Repr
+
+/-- Big-step semantics of the core form, in
+    the same form as `OpRun`/`ConcRun`: a run
+    emits exactly its core trace, in order.
+    A load observes an arbitrary value
+    (candidate generation, as above) and loads
+    it into its register; a store writes its
+    register's value; a branch tests its
+    register; `spawnJoin` runs the child from
+    a copy of the parent's registers, preserves
+    the parent's registers, and ends in the
+    child's memory. -/
+inductive CoreRun :
+    Nat → CoreStmt → OpRegs → OpMem →
+      List CoreAccess → OpRegs → OpMem → Prop where
+  | nop {tid : Nat} {regs : OpRegs} {mem : OpMem} :
+      CoreRun tid .nop regs mem [] regs mem
+  | mov {tid r : Nat} {e : OpExpr}
+      {regs : OpRegs} {mem : OpMem} :
+      CoreRun tid (.mov r e) regs mem []
+        (opUpdate regs r (opEval regs e)) mem
+  | load {tid loc r v : Nat} {m : LoadMode}
+      {regs : OpRegs} {mem : OpMem} :
+      CoreRun tid (.load m loc r) regs mem
+        [.load m tid loc v] (opUpdate regs r v) mem
+  | store {tid loc r : Nat} {m : StoreMode}
+      {regs : OpRegs} {mem : OpMem} :
+      CoreRun tid (.store m loc r) regs mem
+        [.store m tid loc (regs r)] regs
+        (opUpdate mem loc (regs r))
+  | fence {tid : Nat} {m : FenceMode}
+      {regs : OpRegs} {mem : OpMem} :
+      CoreRun tid (.fence m) regs mem
+        [.fence m tid] regs mem
+  | blockNil {tid : Nat} {regs : OpRegs}
+      {mem : OpMem} :
+      CoreRun tid (.block []) regs mem [] regs mem
+  | blockCons {tid : Nat} {s : CoreStmt}
+      {ss : List CoreStmt}
+      {regs regs1 regs2 : OpRegs}
+      {mem mem1 mem2 : OpMem}
+      {t1 t2 : List CoreAccess} :
+      CoreRun tid s regs mem t1 regs1 mem1 →
+      CoreRun tid (.block ss) regs1 mem1 t2
+        regs2 mem2 →
+      CoreRun tid (.block (s :: ss)) regs mem
+        (t1 ++ t2) regs2 mem2
+  | branchThen {tid r : Nat} {s1 s2 : CoreStmt}
+      {regs regs' : OpRegs} {mem mem' : OpMem}
+      {trace : List CoreAccess} :
+      regs r ≠ 0 →
+      CoreRun tid s1 regs mem trace regs' mem' →
+      CoreRun tid (.branch r s1 s2) regs mem
+        trace regs' mem'
+  | branchElse {tid r : Nat} {s1 s2 : CoreStmt}
+      {regs regs' : OpRegs} {mem mem' : OpMem}
+      {trace : List CoreAccess} :
+      regs r = 0 →
+      CoreRun tid s2 regs mem trace regs' mem' →
+      CoreRun tid (.branch r s1 s2) regs mem
+        trace regs' mem'
+  | spawnJoin {tid child : Nat} {s : CoreStmt}
+      {regs regsChild : OpRegs}
+      {mem mem' : OpMem} {t : List CoreAccess} :
+      CoreRun child s regs mem t regsChild mem' →
+      CoreRun tid (.spawnJoin child s) regs mem
+        (.spawn tid child :: t ++ [.join tid child])
+        regs mem'
+
+/-- Lowering of the single-thread surface
+    fragment.  Writes and branches move their
+    expression into the scratch register `tmp`
+    first; sequencing becomes a block;
+    `repeatN` unrolls to a block of copies. -/
+def lowerOp (tmp : Nat) : OpStmt → CoreStmt
+  | .skip => .nop
+  | .assign r e => .mov r e
+  | .plainWrite loc e =>
+      .block [.mov tmp e, .store .plain loc tmp]
+  | .plainRead loc r => .load .plain loc r
+  | .acquireRead loc r => .load .acquire loc r
+  | .releaseWrite loc e =>
+      .block [.mov tmp e, .store .release loc tmp]
+  | .seq s1 s2 =>
+      .block [lowerOp tmp s1, lowerOp tmp s2]
+  | .ifElse e s1 s2 =>
+      .block [.mov tmp e,
+        .branch tmp (lowerOp tmp s1)
+          (lowerOp tmp s2)]
+  | .repeatN n s =>
+      .block (List.replicate n (lowerOp tmp s))
+
+/-- Lowering of the full concurrent surface
+    fragment: base statements as above, fences
+    keep their mode, spawn/join keeps its
+    parent/child structure with the child
+    lowered. -/
+def lowerConc (tmp : Nat) : ConcStmt → CoreStmt
+  | .base s => lowerOp tmp s
+  | .fenceAcquire => .fence .acquire
+  | .fenceRelease => .fence .release
+  | .fenceAcqRel => .fence .acqRel
+  | .seq s1 s2 =>
+      .block [lowerConc tmp s1, lowerConc tmp s2]
+  | .ifElse e s1 s2 =>
+      .block [.mov tmp e,
+        .branch tmp (lowerConc tmp s1)
+          (lowerConc tmp s2)]
+  | .repeatN n s =>
+      .block (List.replicate n (lowerConc tmp s))
+  | .spawnJoin child s =>
+      .spawnJoin child (lowerConc tmp s)
+
+/-- Control-flow shape of lowering, stated:
+    sequencing is a two-statement block, if/else
+    is a scratch move plus a branch on the
+    scratch register over the lowered branches,
+    and `repeatN n` is a block of exactly `n`
+    copies of the lowered body. -/
+theorem lowerOp_shape (tmp : Nat) :
+    (∀ s1 s2, lowerOp tmp (.seq s1 s2) =
+      .block [lowerOp tmp s1, lowerOp tmp s2]) ∧
+    (∀ e s1 s2, lowerOp tmp (.ifElse e s1 s2) =
+      .block [.mov tmp e,
+        .branch tmp (lowerOp tmp s1)
+          (lowerOp tmp s2)]) ∧
+    (∀ n s, lowerOp tmp (.repeatN n s) =
+      .block (List.replicate n (lowerOp tmp s)) ∧
+      (List.replicate n (lowerOp tmp s)).length =
+        n) := by
+  refine ⟨fun _ _ => rfl, fun _ _ _ => rfl,
+    fun n s => ⟨rfl, ?_⟩⟩
+  simp
+
+/-- Control-flow shape at the concurrent layer:
+    fences keep their mode and spawn/join keeps
+    its child, lowered. -/
+theorem lowerConc_shape (tmp : Nat) :
+    lowerConc tmp .fenceAcquire =
+      .fence .acquire ∧
+    lowerConc tmp .fenceRelease =
+      .fence .release ∧
+    lowerConc tmp .fenceAcqRel =
+      .fence .acqRel ∧
+    (∀ child s, lowerConc tmp (.spawnJoin child s) =
+      .spawnJoin child (lowerConc tmp s)) ∧
+    (∀ n s, lowerConc tmp (.repeatN n s) =
+      .block (List.replicate n
+        (lowerConc tmp s))) :=
+  ⟨rfl, rfl, rfl, fun _ _ => rfl, fun _ _ => rfl⟩
+
+/-- An expression does not read the reserved
+    scratch register. -/
+def ExprNoTmp (tmp : Nat) : OpExpr → Prop
+  | .lit _ => True
+  | .reg r => r ≠ tmp
+  | .add a b => ExprNoTmp tmp a ∧ ExprNoTmp tmp b
+  | .eq a b => ExprNoTmp tmp a ∧ ExprNoTmp tmp b
+
+/-- A single-thread surface statement never
+    reads the scratch register in any
+    expression.  Writing it (assignment or read
+    target) is allowed: only reads would observe
+    the compiler's scratch values. -/
+def OpNoTmp (tmp : Nat) : OpStmt → Prop
+  | .skip => True
+  | .assign _ e => ExprNoTmp tmp e
+  | .plainWrite _ e => ExprNoTmp tmp e
+  | .plainRead _ _ => True
+  | .acquireRead _ _ => True
+  | .releaseWrite _ e => ExprNoTmp tmp e
+  | .seq s1 s2 => OpNoTmp tmp s1 ∧ OpNoTmp tmp s2
+  | .ifElse e s1 s2 =>
+      ExprNoTmp tmp e ∧ OpNoTmp tmp s1 ∧
+        OpNoTmp tmp s2
+  | .repeatN _ s => OpNoTmp tmp s
+
+/-- A concurrent surface statement never reads
+    the scratch register, in base statements,
+    branch conditions or spawn/join children. -/
+def ConcNoTmp (tmp : Nat) : ConcStmt → Prop
+  | .base s => OpNoTmp tmp s
+  | .fenceAcquire => True
+  | .fenceRelease => True
+  | .fenceAcqRel => True
+  | .seq s1 s2 =>
+      ConcNoTmp tmp s1 ∧ ConcNoTmp tmp s2
+  | .ifElse e s1 s2 =>
+      ExprNoTmp tmp e ∧ ConcNoTmp tmp s1 ∧
+        ConcNoTmp tmp s2
+  | .repeatN _ s => ConcNoTmp tmp s
+  | .spawnJoin _ s => ConcNoTmp tmp s
+
+/-- The simulation relation between surface and
+    core register files: agreement at every
+    register except the reserved scratch. -/
+def RegsAgreeExcept (tmp : Nat)
+    (a b : OpRegs) : Prop :=
+  ∀ x, x ≠ tmp → a x = b x
+
+theorem regsAgreeExcept_refl (tmp : Nat)
+    (a : OpRegs) : RegsAgreeExcept tmp a a :=
+  fun _ _ => rfl
+
+theorem regsAgreeExcept_trans {tmp : Nat}
+    {a b c : OpRegs}
+    (h1 : RegsAgreeExcept tmp a b)
+    (h2 : RegsAgreeExcept tmp b c) :
+    RegsAgreeExcept tmp a c :=
+  fun x hx => (h1 x hx).trans (h2 x hx)
+
+/-- Writing the scratch register preserves
+    agreement outside it: the A-normal move is
+    invisible to the surface program. -/
+theorem regsAgreeExcept_update_tmp
+    (tmp : Nat) (a : OpRegs) (v : Nat) :
+    RegsAgreeExcept tmp a (opUpdate a tmp v) := by
+  intro x hx
+  simp [opUpdate, hx]
+
+/-- The same update on both sides preserves
+    agreement outside the scratch. -/
+theorem regsAgreeExcept_update {tmp r v : Nat}
+    {a b : OpRegs}
+    (h : RegsAgreeExcept tmp a b) :
+    RegsAgreeExcept tmp (opUpdate a r v)
+      (opUpdate b r v) := by
+  intro x hx
+  by_cases hxr : x = r
+  · subst hxr
+    simp [opUpdate]
+  · simp [opUpdate, hxr, h x hx]
+
+/-- An expression that does not read the
+    scratch evaluates the same on register
+    files agreeing outside it. -/
+theorem opEval_eq_of_agree {tmp : Nat}
+    {a b : OpRegs} {e : OpExpr}
+    (hno : ExprNoTmp tmp e)
+    (h : RegsAgreeExcept tmp a b) :
+    opEval a e = opEval b e := by
+  induction e with
+  | lit n => rfl
+  | reg r => exact h r hno
+  | add x y ihx ihy =>
+      simp [opEval, ihx hno.1, ihy hno.2]
+  | eq x y ihx ihy =>
+      simp [opEval, ihx hno.1, ihy hno.2]
+
+/-- Inversion for a two-statement block: a run
+    of the first, then a run of the second from
+    the intermediate state, traces appended. -/
+theorem coreRun_block_pair_inv {tid : Nat}
+    {s1 s2 : CoreStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List CoreAccess}
+    (h : CoreRun tid (.block [s1, s2]) regs mem
+      trace regs' mem') :
+    ∃ t1 regs1 mem1 t2,
+      trace = t1 ++ t2 ∧
+      CoreRun tid s1 regs mem t1 regs1 mem1 ∧
+      CoreRun tid s2 regs1 mem1 t2 regs' mem' := by
+  cases h with
+  | blockCons h1 h2 =>
+      cases h2 with
+      | blockCons h2 h3 =>
+          cases h3
+          exact ⟨_, _, _, _, by simp, h1, h2⟩
+
+/-- Construction direction for a two-statement
+    block, traces appended. -/
+theorem coreRun_block_pair {tid : Nat}
+    {s1 s2 : CoreStmt}
+    {regs regs1 regs' : OpRegs}
+    {mem mem1 mem' : OpMem}
+    {t1 t2 : List CoreAccess}
+    (h1 : CoreRun tid s1 regs mem t1 regs1 mem1)
+    (h2 : CoreRun tid s2 regs1 mem1 t2 regs'
+      mem') :
+    CoreRun tid (.block [s1, s2]) regs mem
+      (t1 ++ t2) regs' mem' :=
+  CoreRun.blockCons h1 (by
+    simpa using CoreRun.blockCons h2
+      (CoreRun.blockNil (tid := tid)
+        (regs := regs') (mem := mem')))
+
+/-- Forward simulation, single-thread layer:
+    every surface run lowers to a core run with
+    the same final memory, mapped trace exactly
+    the surface trace, and final registers
+    agreeing outside the scratch. -/
+theorem lowerOp_forward {tmp tid : Nat}
+    {s : OpStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (h : OpRun tid s regs mem trace regs' mem') :
+    OpNoTmp tmp s → ∀ {regsC : OpRegs},
+      RegsAgreeExcept tmp regs regsC →
+      ∃ regsC' traceC,
+        CoreRun tid (lowerOp tmp s) regsC mem
+          traceC regsC' mem' ∧
+        traceC.map coreToConc =
+          trace.map ConcAccess.surf ∧
+        RegsAgreeExcept tmp regs' regsC' := by
+  induction h with
+  | skip =>
+      intro _ regsC hagree
+      exact ⟨regsC, [], CoreRun.nop, rfl, hagree⟩
+  | assign =>
+      intro hno regsC hagree
+      refine ⟨opUpdate regsC _ (opEval regsC _),
+        [], CoreRun.mov, rfl, ?_⟩
+      rw [← opEval_eq_of_agree hno hagree]
+      exact regsAgreeExcept_update hagree
+  | plainWrite =>
+      rename_i loc e regs mem
+      intro hno regsC hagree
+      have hev : opEval regsC e = opEval regs e :=
+        (opEval_eq_of_agree hno hagree).symm
+      refine ⟨opUpdate regsC tmp (opEval regsC e),
+        [.store .plain tid loc (opEval regsC e)],
+        ?_, ?_, ?_⟩
+      · apply coreRun_block_pair CoreRun.mov
+        simpa [opUpdate, hev] using
+          (CoreRun.store (tid := tid) (loc := loc)
+            (r := tmp) (m := StoreMode.plain)
+            (regs := opUpdate regsC tmp
+              (opEval regsC e)) (mem := mem))
+      · simp [coreToConc, hev]
+      · exact regsAgreeExcept_trans hagree
+          (regsAgreeExcept_update_tmp tmp regsC _)
+  | plainRead =>
+      intro _ regsC hagree
+      exact ⟨opUpdate regsC _ _, [_],
+        CoreRun.load, rfl,
+        regsAgreeExcept_update hagree⟩
+  | acquireRead =>
+      intro _ regsC hagree
+      exact ⟨opUpdate regsC _ _, [_],
+        CoreRun.load, rfl,
+        regsAgreeExcept_update hagree⟩
+  | releaseWrite =>
+      rename_i loc e regs mem
+      intro hno regsC hagree
+      have hev : opEval regsC e = opEval regs e :=
+        (opEval_eq_of_agree hno hagree).symm
+      refine ⟨opUpdate regsC tmp (opEval regsC e),
+        [.store .release tid loc (opEval regsC e)],
+        ?_, ?_, ?_⟩
+      · apply coreRun_block_pair CoreRun.mov
+        simpa [opUpdate, hev] using
+          (CoreRun.store (tid := tid) (loc := loc)
+            (r := tmp) (m := StoreMode.release)
+            (regs := opUpdate regsC tmp
+              (opEval regsC e)) (mem := mem))
+      · simp [coreToConc, hev]
+      · exact regsAgreeExcept_trans hagree
+          (regsAgreeExcept_update_tmp tmp regsC _)
+  | seq _ _ ih1 ih2 =>
+      intro hno regsC hagree
+      obtain ⟨regsC1, tC1, hr1, ht1, ha1⟩ :=
+        ih1 hno.1 hagree
+      obtain ⟨regsC2, tC2, hr2, ht2, ha2⟩ :=
+        ih2 hno.2 ha1
+      exact ⟨regsC2, tC1 ++ tC2,
+        coreRun_block_pair hr1 hr2,
+        by simp [List.map_append, ht1, ht2], ha2⟩
+  | @ifThen e s1 s2 regs regs' mem mem' trace hcond _ ih =>
+      intro hno regsC hagree
+      have hev := opEval_eq_of_agree hno.1 hagree
+      have hagree1 : RegsAgreeExcept tmp regs
+          (opUpdate regsC tmp (opEval regsC e)) :=
+        regsAgreeExcept_trans hagree
+          (regsAgreeExcept_update_tmp tmp regsC _)
+      obtain ⟨regsC', tC, hr, ht, ha⟩ :=
+        ih hno.2.1 hagree1
+      refine ⟨regsC', tC, ?_, ht, ha⟩
+      apply coreRun_block_pair CoreRun.mov
+      apply CoreRun.branchThen _ hr
+      simp [opUpdate, ← hev]
+      exact hcond
+  | @ifElseBranch e s1 s2 regs regs' mem mem' trace hcond _ ih =>
+      intro hno regsC hagree
+      have hev := opEval_eq_of_agree hno.1 hagree
+      have hagree1 : RegsAgreeExcept tmp regs
+          (opUpdate regsC tmp (opEval regsC e)) :=
+        regsAgreeExcept_trans hagree
+          (regsAgreeExcept_update_tmp tmp regsC _)
+      obtain ⟨regsC', tC, hr, ht, ha⟩ :=
+        ih hno.2.2 hagree1
+      refine ⟨regsC', tC, ?_, ht, ha⟩
+      apply coreRun_block_pair CoreRun.mov
+      apply CoreRun.branchElse _ hr
+      simp [opUpdate, ← hev]
+      exact hcond
+  | repeatZero =>
+      intro _ regsC hagree
+      exact ⟨regsC, [], CoreRun.blockNil, rfl,
+        hagree⟩
+  | repeatSucc _ _ ih1 ih2 =>
+      intro hno regsC hagree
+      obtain ⟨regsC1, tC1, hr1, ht1, ha1⟩ :=
+        ih1 hno hagree
+      obtain ⟨regsC2, tC2, hr2, ht2, ha2⟩ :=
+        ih2 hno ha1
+      refine ⟨regsC2, tC1 ++ tC2, ?_,
+        by simp [List.map_append, ht1, ht2], ha2⟩
+      show CoreRun _ (.block (List.replicate (_ + 1)
+        (lowerOp tmp _))) _ _ _ _ _
+      rw [List.replicate_succ]
+      exact CoreRun.blockCons hr1 hr2
+
+/-- Backward simulation, single-thread layer:
+    every core run of a lowered statement comes
+    from a surface run with the same final
+    memory and trace — lowering introduces no
+    new observable behaviour. -/
+theorem lowerOp_backward {tmp tid : Nat}
+    (s : OpStmt) :
+    OpNoTmp tmp s → ∀ {regs regsC regsC' : OpRegs}
+      {mem mem' : OpMem} {traceC : List CoreAccess},
+      RegsAgreeExcept tmp regs regsC →
+      CoreRun tid (lowerOp tmp s) regsC mem
+        traceC regsC' mem' →
+      ∃ regs' trace,
+        OpRun tid s regs mem trace regs' mem' ∧
+        traceC.map coreToConc =
+          trace.map ConcAccess.surf ∧
+        RegsAgreeExcept tmp regs' regsC' := by
+  induction s with
+  | skip =>
+      intro _ regs regsC regsC' mem mem' traceC
+        hagree h
+      cases h
+      exact ⟨regs, [], OpRun.skip, rfl, hagree⟩
+  | assign r e =>
+      intro hno regs regsC regsC' mem mem' traceC
+        hagree h
+      cases h
+      refine ⟨opUpdate regs r (opEval regs e), [],
+        OpRun.assign, rfl, ?_⟩
+      rw [opEval_eq_of_agree hno hagree]
+      exact regsAgreeExcept_update hagree
+  | plainWrite loc e =>
+      intro hno regs regsC regsC' mem mem' traceC
+        hagree h
+      obtain ⟨t1, regs1, mem1, t2, htrace, h1, h2⟩ :=
+        coreRun_block_pair_inv h
+      cases h1
+      cases h2
+      have hev : opEval regsC e = opEval regs e :=
+        (opEval_eq_of_agree hno hagree).symm
+      simp only [opUpdate, ↓reduceIte, hev]
+      refine ⟨regs, [.plainWrite tid loc
+        (opEval regs e)], OpRun.plainWrite, ?_,
+        regsAgreeExcept_trans hagree
+          (regsAgreeExcept_update_tmp tmp regsC _)⟩
+      simp [htrace, coreToConc, opUpdate, hev]
+  | plainRead loc r =>
+      intro _ regs regsC regsC' mem mem' traceC
+        hagree h
+      cases h with
+      | load =>
+          exact ⟨opUpdate regs r _,
+            [.plainRead tid loc _], OpRun.plainRead,
+            rfl, regsAgreeExcept_update hagree⟩
+  | acquireRead loc r =>
+      intro _ regs regsC regsC' mem mem' traceC
+        hagree h
+      cases h with
+      | load =>
+          exact ⟨opUpdate regs r _,
+            [.acquireRead tid loc _],
+            OpRun.acquireRead, rfl,
+            regsAgreeExcept_update hagree⟩
+  | releaseWrite loc e =>
+      intro hno regs regsC regsC' mem mem' traceC
+        hagree h
+      obtain ⟨t1, regs1, mem1, t2, htrace, h1, h2⟩ :=
+        coreRun_block_pair_inv h
+      cases h1
+      cases h2
+      have hev : opEval regsC e = opEval regs e :=
+        (opEval_eq_of_agree hno hagree).symm
+      simp only [opUpdate, ↓reduceIte, hev]
+      refine ⟨regs, [.releaseWrite tid loc
+        (opEval regs e)], OpRun.releaseWrite, ?_,
+        regsAgreeExcept_trans hagree
+          (regsAgreeExcept_update_tmp tmp regsC _)⟩
+      simp [htrace, coreToConc, opUpdate, hev]
+  | seq s1 s2 ih1 ih2 =>
+      intro hno regs regsC regsC' mem mem' traceC
+        hagree h
+      obtain ⟨t1, regs1, mem1, t2, htrace, h1, h2⟩ :=
+        coreRun_block_pair_inv h
+      obtain ⟨regs1', trace1, hr1, ht1, ha1⟩ :=
+        ih1 hno.1 hagree h1
+      obtain ⟨regs2', trace2, hr2, ht2, ha2⟩ :=
+        ih2 hno.2 ha1 h2
+      exact ⟨regs2', trace1 ++ trace2,
+        OpRun.seq hr1 hr2,
+        by simp [htrace, List.map_append, ht1, ht2],
+        ha2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      intro hno regs regsC regsC' mem mem' traceC
+        hagree h
+      obtain ⟨t1, regs1, mem1, t2, htrace, h1, h2⟩ :=
+        coreRun_block_pair_inv h
+      cases h1
+      have hagree1 : RegsAgreeExcept tmp regs
+          (opUpdate regsC tmp (opEval regsC e)) :=
+        regsAgreeExcept_trans hagree
+          (regsAgreeExcept_update_tmp tmp regsC _)
+      have htmp : opUpdate regsC tmp
+          (opEval regsC e) tmp = opEval regs e := by
+        simp [opUpdate,
+          (opEval_eq_of_agree hno.1 hagree).symm]
+      cases h2 with
+      | branchThen hcond hr =>
+          rw [htmp] at hcond
+          obtain ⟨regs', trace, hrun, ht, ha⟩ :=
+            ih1 hno.2.1 hagree1 hr
+          exact ⟨regs', trace,
+            OpRun.ifThen hcond hrun,
+            by simp [htrace, ht], ha⟩
+      | branchElse hcond hr =>
+          rw [htmp] at hcond
+          obtain ⟨regs', trace, hrun, ht, ha⟩ :=
+            ih2 hno.2.2 hagree1 hr
+          exact ⟨regs', trace,
+            OpRun.ifElseBranch hcond hrun,
+            by simp [htrace, ht], ha⟩
+  | repeatN n s ih =>
+      induction n with
+      | zero =>
+          intro _ regs regsC regsC' mem mem' traceC
+            hagree h
+          cases h
+          exact ⟨regs, [], OpRun.repeatZero, rfl,
+            hagree⟩
+      | succ n ihn =>
+          intro hno regs regsC regsC' mem mem'
+            traceC hagree h
+          have h' : CoreRun tid
+              (.block (lowerOp tmp s ::
+                List.replicate n (lowerOp tmp s)))
+              regsC mem traceC regsC' mem' := by
+            simpa [lowerOp, List.replicate_succ]
+              using h
+          cases h' with
+          | blockCons h1 h2 =>
+              obtain ⟨regs1, trace1, hr1, ht1, ha1⟩ :=
+                ih hno hagree h1
+              obtain ⟨regs2, trace2, hr2, ht2, ha2⟩ :=
+                ihn hno ha1 h2
+              exact ⟨regs2, trace1 ++ trace2,
+                OpRun.repeatSucc hr1 hr2,
+                by simp [List.map_append, ht1, ht2],
+                ha2⟩
+
+/-- Forward simulation, concurrent layer:
+    fences and spawn/join included.  Every
+    surface run lowers to a core run with the
+    same final memory and mapped trace exactly
+    the surface trace. -/
+theorem lowerConc_forward {tmp tid : Nat}
+    {s : ConcStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List ConcAccess}
+    (h : ConcRun tid s regs mem trace regs' mem') :
+    ConcNoTmp tmp s → ∀ {regsC : OpRegs},
+      RegsAgreeExcept tmp regs regsC →
+      ∃ regsC' traceC,
+        CoreRun tid (lowerConc tmp s) regsC mem
+          traceC regsC' mem' ∧
+        traceC.map coreToConc = trace ∧
+        RegsAgreeExcept tmp regs' regsC' := by
+  induction h with
+  | base hrun =>
+      intro hno regsC hagree
+      obtain ⟨regsC', traceC, hr, ht, ha⟩ :=
+        lowerOp_forward hrun hno hagree
+      exact ⟨regsC', traceC, hr, ht, ha⟩
+  | fenceAcquire =>
+      intro _ regsC hagree
+      exact ⟨regsC, [_], CoreRun.fence, rfl,
+        hagree⟩
+  | fenceRelease =>
+      intro _ regsC hagree
+      exact ⟨regsC, [_], CoreRun.fence, rfl,
+        hagree⟩
+  | fenceAcqRel =>
+      intro _ regsC hagree
+      exact ⟨regsC, [_], CoreRun.fence, rfl,
+        hagree⟩
+  | seq _ _ ih1 ih2 =>
+      intro hno regsC hagree
+      obtain ⟨regsC1, tC1, hr1, ht1, ha1⟩ :=
+        ih1 hno.1 hagree
+      obtain ⟨regsC2, tC2, hr2, ht2, ha2⟩ :=
+        ih2 hno.2 ha1
+      exact ⟨regsC2, tC1 ++ tC2,
+        coreRun_block_pair hr1 hr2,
+        by simp [List.map_append, ht1, ht2], ha2⟩
+  | @ifThen tid e s1 s2 regs regs' mem mem' trace
+      hcond _ ih =>
+      intro hno regsC hagree
+      have hagree1 : RegsAgreeExcept tmp regs
+          (opUpdate regsC tmp (opEval regsC e)) :=
+        regsAgreeExcept_trans hagree
+          (regsAgreeExcept_update_tmp tmp regsC _)
+      obtain ⟨regsC', tC, hr, ht, ha⟩ :=
+        ih hno.2.1 hagree1
+      refine ⟨regsC', tC, ?_, ht, ha⟩
+      apply coreRun_block_pair CoreRun.mov
+      apply CoreRun.branchThen _ hr
+      simp [opUpdate,
+        ← opEval_eq_of_agree hno.1 hagree]
+      exact hcond
+  | @ifElseBranch tid e s1 s2 regs regs' mem mem'
+      trace hcond _ ih =>
+      intro hno regsC hagree
+      have hagree1 : RegsAgreeExcept tmp regs
+          (opUpdate regsC tmp (opEval regsC e)) :=
+        regsAgreeExcept_trans hagree
+          (regsAgreeExcept_update_tmp tmp regsC _)
+      obtain ⟨regsC', tC, hr, ht, ha⟩ :=
+        ih hno.2.2 hagree1
+      refine ⟨regsC', tC, ?_, ht, ha⟩
+      apply coreRun_block_pair CoreRun.mov
+      apply CoreRun.branchElse _ hr
+      simp [opUpdate,
+        ← opEval_eq_of_agree hno.1 hagree]
+      exact hcond
+  | repeatZero =>
+      intro _ regsC hagree
+      exact ⟨regsC, [], CoreRun.blockNil, rfl,
+        hagree⟩
+  | repeatSucc _ _ ih1 ih2 =>
+      intro hno regsC hagree
+      obtain ⟨regsC1, tC1, hr1, ht1, ha1⟩ :=
+        ih1 hno hagree
+      obtain ⟨regsC2, tC2, hr2, ht2, ha2⟩ :=
+        ih2 hno ha1
+      refine ⟨regsC2, tC1 ++ tC2, ?_,
+        by simp [List.map_append, ht1, ht2], ha2⟩
+      show CoreRun _ (.block (List.replicate (_ + 1)
+        (lowerConc tmp _))) _ _ _ _ _
+      rw [List.replicate_succ]
+      exact CoreRun.blockCons hr1 hr2
+  | spawnJoin _ ih =>
+      intro hno regsC hagree
+      obtain ⟨regsChildC, tC, hr, ht, _⟩ :=
+        ih hno hagree
+      refine ⟨regsC,
+        .spawn _ _ :: tC ++ [.join _ _],
+        CoreRun.spawnJoin hr, ?_, hagree⟩
+      simp [List.map_append, coreToConc, ht]
+
+/-- Backward simulation, concurrent layer:
+    every core run of a lowered concurrent
+    program comes from a surface run with the
+    same final memory and trace. -/
+theorem lowerConc_backward {tmp : Nat}
+    (s : ConcStmt) :
+    ∀ {tid : Nat}, ConcNoTmp tmp s →
+      ∀ {regs regsC regsC' : OpRegs}
+      {mem mem' : OpMem} {traceC : List CoreAccess},
+      RegsAgreeExcept tmp regs regsC →
+      CoreRun tid (lowerConc tmp s) regsC mem
+        traceC regsC' mem' →
+      ∃ regs' trace,
+        ConcRun tid s regs mem trace regs' mem' ∧
+        traceC.map coreToConc = trace ∧
+        RegsAgreeExcept tmp regs' regsC' := by
+  induction s with
+  | base s =>
+      intro tid hno regs regsC regsC' mem mem' traceC
+        hagree h
+      obtain ⟨regs', trace, hrun, ht, ha⟩ :=
+        lowerOp_backward s hno hagree h
+      exact ⟨regs', trace.map ConcAccess.surf,
+        ConcRun.base hrun, ht, ha⟩
+  | fenceAcquire =>
+      intro tid _ regs regsC regsC' mem mem' traceC
+        hagree h
+      cases h
+      exact ⟨regs, [.fenceAcquire tid],
+        ConcRun.fenceAcquire, rfl, hagree⟩
+  | fenceRelease =>
+      intro tid _ regs regsC regsC' mem mem' traceC
+        hagree h
+      cases h
+      exact ⟨regs, [.fenceRelease tid],
+        ConcRun.fenceRelease, rfl, hagree⟩
+  | fenceAcqRel =>
+      intro tid _ regs regsC regsC' mem mem' traceC
+        hagree h
+      cases h
+      exact ⟨regs, [.fenceAcqRel tid],
+        ConcRun.fenceAcqRel, rfl, hagree⟩
+  | seq s1 s2 ih1 ih2 =>
+      intro tid hno regs regsC regsC' mem mem' traceC
+        hagree h
+      obtain ⟨t1, regs1, mem1, t2, htrace, h1, h2⟩ :=
+        coreRun_block_pair_inv h
+      obtain ⟨regs1', trace1, hr1, ht1, ha1⟩ :=
+        ih1 hno.1 hagree h1
+      obtain ⟨regs2', trace2, hr2, ht2, ha2⟩ :=
+        ih2 hno.2 ha1 h2
+      exact ⟨regs2', trace1 ++ trace2,
+        ConcRun.seq hr1 hr2,
+        by simp [htrace, List.map_append, ht1, ht2],
+        ha2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      intro tid hno regs regsC regsC' mem mem' traceC
+        hagree h
+      obtain ⟨t1, regs1, mem1, t2, htrace, h1, h2⟩ :=
+        coreRun_block_pair_inv h
+      cases h1
+      have hagree1 : RegsAgreeExcept tmp regs
+          (opUpdate regsC tmp (opEval regsC e)) :=
+        regsAgreeExcept_trans hagree
+          (regsAgreeExcept_update_tmp tmp regsC _)
+      have htmp : opUpdate regsC tmp
+          (opEval regsC e) tmp = opEval regs e := by
+        simp [opUpdate,
+          (opEval_eq_of_agree hno.1 hagree).symm]
+      cases h2 with
+      | branchThen hcond hr =>
+          rw [htmp] at hcond
+          obtain ⟨regs', trace, hrun, ht, ha⟩ :=
+            ih1 hno.2.1 hagree1 hr
+          exact ⟨regs', trace,
+            ConcRun.ifThen hcond hrun,
+            by simp [htrace, ht], ha⟩
+      | branchElse hcond hr =>
+          rw [htmp] at hcond
+          obtain ⟨regs', trace, hrun, ht, ha⟩ :=
+            ih2 hno.2.2 hagree1 hr
+          exact ⟨regs', trace,
+            ConcRun.ifElseBranch hcond hrun,
+            by simp [htrace, ht], ha⟩
+  | repeatN n s ih =>
+      induction n with
+      | zero =>
+          intro tid _ regs regsC regsC' mem mem' traceC
+            hagree h
+          cases h
+          exact ⟨regs, [], ConcRun.repeatZero, rfl,
+            hagree⟩
+      | succ n ihn =>
+          intro tid hno regs regsC regsC' mem mem'
+            traceC hagree h
+          have h' : CoreRun tid
+              (.block (lowerConc tmp s ::
+                List.replicate n (lowerConc tmp s)))
+              regsC mem traceC regsC' mem' := by
+            simpa [lowerConc, List.replicate_succ]
+              using h
+          cases h' with
+          | blockCons h1 h2 =>
+              obtain ⟨regs1, trace1, hr1, ht1, ha1⟩ :=
+                ih hno hagree h1
+              obtain ⟨regs2, trace2, hr2, ht2, ha2⟩ :=
+                ihn hno ha1 h2
+              exact ⟨regs2, trace1 ++ trace2,
+                ConcRun.repeatSucc hr1 hr2,
+                by simp [List.map_append, ht1, ht2],
+                ha2⟩
+  | spawnJoin child s ih =>
+      intro tid hno regs regsC regsC' mem mem' traceC
+        hagree h
+      cases h with
+      | spawnJoin hr =>
+          obtain ⟨regsChild, trace, hrun, ht, _⟩ :=
+            ih hno hagree hr
+          refine ⟨regs,
+            .spawn tid child :: trace ++
+              [.join tid child],
+            ConcRun.spawnJoin hrun, ?_, hagree⟩
+          simp [List.map_append, coreToConc, ht]
+
+/-- Behaviour preservation of lowering, the
+    CompCert-style statement for this fragment:
+    from the same initial registers and memory,
+    a surface program has a run with a given
+    trace and final memory exactly when its
+    lowering has a core run whose mapped trace
+    is that trace and whose final memory is the
+    same.  Lowering adds no observable
+    behaviour and removes none. -/
+theorem lowerConc_trace_iff {tmp tid : Nat}
+    {s : ConcStmt} (hno : ConcNoTmp tmp s)
+    {regs : OpRegs} {mem mem' : OpMem}
+    {trace : List ConcAccess} :
+    (∃ regs', ConcRun tid s regs mem trace
+      regs' mem') ↔
+    (∃ regsC' traceC,
+      CoreRun tid (lowerConc tmp s) regs mem
+        traceC regsC' mem' ∧
+      traceC.map coreToConc = trace) := by
+  constructor
+  · rintro ⟨regs', hrun⟩
+    obtain ⟨regsC', traceC, hr, ht, _⟩ :=
+      lowerConc_forward hrun hno
+        (regsAgreeExcept_refl tmp regs)
+    exact ⟨regsC', traceC, hr, ht⟩
+  · rintro ⟨regsC', traceC, hr, ht⟩
+    obtain ⟨regs', trace', hrun, ht', _⟩ :=
+      lowerConc_backward s hno
+        (regsAgreeExcept_refl tmp regs) hr
+    rw [ht] at ht'
+    exact ⟨regs', ht' ▸ hrun⟩
+
+/-- Every access of a lowered run maps to a
+    surface entry of the same thread: thread
+    identity is preserved access by access, not
+    just trace by trace.  (Spawn/join markers
+    map to markers of the parent thread.) -/
+theorem coreToConc_tid (a : CoreAccess) :
+    concTid (coreToConc a) =
+      match a with
+      | .load _ t _ _ => t
+      | .store _ t _ _ => t
+      | .fence _ t => t
+      | .spawn p _ => p
+      | .join p _ => p := by
+  cases a with
+  | load m t l v =>
+      cases m <;> simp [coreToConc, concTid, surfTid]
+  | store m t l v =>
+      cases m <;> simp [coreToConc, concTid, surfTid]
+  | fence m t =>
+      cases m <;> simp [coreToConc, concTid]
+  | spawn p c => rfl
+  | join p c => rfl
+
+/-- A concrete lowered program: plain write,
+    release fence, then spawn a child that
+    acquire-reads the location, joined before
+    continuing.  Its lowering (scratch register
+    9, which the program never reads) has a core
+    run whose mapped trace is exactly the
+    surface trace — write, fence, spawn, child
+    acquire read, join, modes and threads
+    intact. -/
+theorem lowerConc_example :
+    ∃ regsC' traceC mem',
+      CoreRun 0
+        (lowerConc 9
+          (.seq (.base (.plainWrite 0 (.lit 1)))
+            (.seq .fenceRelease
+              (.spawnJoin 1
+                (.base (.acquireRead 0 0))))))
+        (fun _ => 0) (fun _ => 0) traceC regsC'
+        mem' ∧
+      traceC.map coreToConc =
+        [.surf (.plainWrite 0 0 1), .fenceRelease 0,
+          .spawn 0 1, .surf (.acquireRead 1 0 1),
+          .join 0 1] ∧
+      mem' 0 = 1 := by
+  have hrun : ConcRun 0
+      (.seq (.base (.plainWrite 0 (.lit 1)))
+        (.seq .fenceRelease
+          (.spawnJoin 1
+            (.base (.acquireRead 0 0)))))
+      (fun _ => 0) (fun _ => 0)
+      [.surf (.plainWrite 0 0 1), .fenceRelease 0,
+        .spawn 0 1, .surf (.acquireRead 1 0 1),
+        .join 0 1]
+      (fun _ => 0) (opUpdate (fun _ => 0) 0 1) := by
+    apply ConcRun.seq
+      (t1 := [.surf (.plainWrite 0 0 1)])
+      (t2 := [.fenceRelease 0, .spawn 0 1,
+        .surf (.acquireRead 1 0 1), .join 0 1])
+    · simpa [opEval] using
+        (ConcRun.base (OpRun.plainWrite
+          (tid := 0) (loc := 0) (e := .lit 1)
+          (regs := fun _ => 0) (mem := fun _ => 0)))
+    · apply ConcRun.seq
+        (t1 := [.fenceRelease 0])
+        (t2 := [.spawn 0 1,
+          .surf (.acquireRead 1 0 1), .join 0 1])
+        ConcRun.fenceRelease
+      apply ConcRun.spawnJoin
+        (t := [.surf (.acquireRead 1 0 1)])
+      simpa [opEval] using
+        (ConcRun.base (OpRun.acquireRead
+          (tid := 1) (loc := 0) (r := 0) (v := 1)
+          (regs := fun _ => 0)
+          (mem := opUpdate (fun _ => 0) 0 1)))
+  have hno : ConcNoTmp 9
+      (.seq (.base (.plainWrite 0 (.lit 1)))
+        (.seq .fenceRelease
+          (.spawnJoin 1
+            (.base (.acquireRead 0 0))))) := by
+    simp [ConcNoTmp, OpNoTmp, ExprNoTmp]
+  obtain ⟨regsC', traceC, hr, ht, _⟩ :=
+    lowerConc_forward hrun hno
+      (regsAgreeExcept_refl 9 _)
+  exact ⟨regsC', traceC, _, hr, ht,
+    opUpdate_self _ _ _⟩
+
+/-- The mapped trace of a lowered run feeds the
+    candidate-graph translation to exactly the
+    graph of the surface trace: lowering does
+    not change the execution graph consistency
+    judges, for any candidate `rf`/`mo`. -/
+theorem lowerConc_concExec {tmp tid : Nat}
+    {s : ConcStmt} (hno : ConcNoTmp tmp s)
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List ConcAccess}
+    (h : ConcRun tid s regs mem trace regs' mem')
+    (rf mo : Nat → Nat → Prop) :
+    ∃ regsC' traceC,
+      CoreRun tid (lowerConc tmp s) regs mem
+        traceC regsC' mem' ∧
+      concExec (traceC.map coreToConc) rf mo =
+        concExec trace rf mo := by
+  obtain ⟨regsC', traceC, hr, ht, _⟩ :=
+    lowerConc_forward h hno
+      (regsAgreeExcept_refl tmp regs)
+  exact ⟨regsC', traceC, hr, by rw [ht]⟩
+
 
 end XPhageCore
