@@ -25,6 +25,50 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: assembling and linking core
+  — a word-granularity model of the XCU
+  relocatable-object shape (sections, symbol
+  table, relocation table) with an assembler
+  from symbolic items (literal words, labels,
+  absolute and PC-relative references) and a
+  static linker (Kell, Mulligan & Sewell,
+  OOPSLA 2016, on ELF static linking as section
+  placement plus symbol resolution plus
+  relocation; Kang et al., POPL 2016, on
+  separate compilation correctness including
+  the link step; the System V gABI ELF symbol
+  and relocation chapters for local/global/weak
+  binding and `S + A` / `S + A - P` relocation
+  expressions): layout is proved aligned,
+  ordered and non-overlapping across object
+  boundaries, resolution is proved sound (a
+  resolved global is a strong or weak definition
+  address, or zero for an undefined weak),
+  duplicate strong definitions and missing
+  globals refuse the whole link instead of
+  choosing or inventing an address, locals never
+  consult another object, patching preserves
+  section lengths and every non-relocated word
+  and writes exactly `S + A` resp. `S + A - P`
+  into relocated slots, assembled objects are
+  proved well-formed with labels at their
+  fragment offsets, and appending an empty
+  object changes neither layout nor the linked
+  image.  Modelled fragment only: contents are
+  words, not bytes, so instruction encoding,
+  relocation field widths and overflow checks
+  and the other XCU relocation types (PLT/GOT,
+  TLS, AArch64 page/offset pairs) are absent,
+  and there are no archives, common symbols,
+  dynamic linking, entry/startup synthesis or
+  ELF/XCU serialisation, and nothing yet shows
+  the real backend emits these objects or the
+  real linker implements this resolution order;
+  interleaving/scheduling, locks, unbounded
+  loops, the real lexer/grammar and ownership
+  sema remain unmodelled; not a whole-language
+  or Rust-level claim, and the limitations
+  section stays — with no `sorry`.
 - Formal core: optimization pipeline modelling
   — a two-pass optimizer over the modelled
   surface fragment (constant folding and
