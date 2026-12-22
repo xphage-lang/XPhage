@@ -31190,4 +31190,808 @@ theorem linkImage_weak_yields_example :
         ⟨2, 0, 102, .text, 1, [101]⟩] := by
   decide
 
+
+
+/- ── Interleaving / scheduling core ──
+   The spawn/join core above is structured
+   fork-join generation only: the child runs to
+   completion inside `spawnJoin`, so the parent
+   continuation never interleaves with the child.
+   This section adds that missing layer: an
+   interleaving (shuffle) of two concurrent
+   traces, execution under an explicit schedule,
+   a round-robin schedule, and the memory effect
+   of an interleaved trace.  Primary sources for
+   the shape: Lamport, "How to Make a
+   Multiprocessor Computer That Correctly
+   Executes Multiprocess Programs", IEEE
+   Transactions on Computers 28(9), 1979, for
+   sequential consistency as one sequential order
+   in which each thread's operations appear in
+   program order — the shuffle below is exactly
+   that order for two traces; Hoare,
+   "Communicating Sequential Processes", CACM
+   21(8), 1978, for interleaving as the
+   composition of concurrent processes; and
+   Blumofe & Leiserson, "Scheduling
+   Multithreaded Computations by Work Stealing",
+   JACM 46(5), 1999 (already cited above), for
+   the fork-join shape in which a spawn enables
+   both the child and the parent continuation
+   and the join waits for the child.  Round-robin
+   here is the classical fair policy in miniature:
+   turns alternate, so neither thread is offered
+   more turns than the other.  The rules below
+   are written in this file's own style; no code
+   is taken from those works.
+
+   Model.  `Interleave xs ys zs` says `zs` is a
+   shuffle of the two traces: each step emits the
+   head of one trace, so each trace's internal
+   order is preserved exactly.  `schedMerge`
+   executes a schedule (a list of thread choices,
+   `true` for the left trace) against two traces,
+   skipping a choice that names an exhausted
+   trace; a schedule offering each trace at least
+   as many turns as its length is complete, and
+   every interleaving arises from a complete
+   schedule with exact turn counts — schedules
+   and shuffles are the same thing, stated both
+   ways.  `rrSched n` offers `n` alternating
+   turns to each side.  `concMemRun` folds a
+   trace over memory: surface writes (plain,
+   release, acq-rel RMW, initial) update their
+   location with the recorded value; reads,
+   fences and spawn/join markers leave memory
+   unchanged, their ordering force living in the
+   graph layer as before.
+
+   What is proved: an interleaving has the summed
+   length, contains exactly the two traces'
+   entries with summed multiplicities, and has
+   each trace as a sublist, so program order
+   within a thread survives every schedule; both
+   sequential orders are interleavings; a
+   complete schedule's merge is an interleaving
+   and every interleaving comes from a schedule;
+   round-robin with enough turns completes both
+   traces and offers equal turns; projecting an
+   interleaving onto one thread id recovers that
+   thread's trace when the traces carry distinct
+   ids; memory after a trace depends only on
+   locations the trace writes (frame), a write
+   commutes past a trace that never writes its
+   location, and when the two traces write
+   disjoint locations every interleaving ends in
+   the sequential memory — schedule independence
+   for the parent-continuation/child pair, not
+   just for the action lists of the
+   thread-semantics core; the disjointness
+   hypothesis is load-bearing, since two writes
+   to one location end in different memories
+   under the two orders; and a spawn-parallel
+   package: given a child run and a parent
+   continuation run with disjoint write
+   locations, interleavings exist, every one of
+   them ends in the same memory, no entry is
+   relaxed or SC, and the spawn marker heads and
+   the join marker ends the combined trace, so
+   nothing of either side escapes the
+   spawn/join bracket.
+
+   Honest scope.  Two traces only: there is no
+   n-thread scheduler, no dynamic thread
+   creation during an interleaving (a nested
+   `spawnJoin` inside a trace is already
+   sequentialised by generation), no blocking,
+   locks, channels or work stealing, and no
+   fairness for infinite executions — the traces
+   are finite, so fairness is equal offered
+   turns and completion, not a liveness claim
+   about a running system.  Read values are the
+   values recorded in the traces: this layer
+   does not generate `rf`/`mo` from an
+   interleaving, does not show every consistent
+   candidate execution arises from one, and the
+   memory fold is sequentially consistent by
+   construction, so weak-memory behaviour is
+   still judged only by the graph layer above.
+   Register files are not interleaved: each
+   side's run was generated from its own
+   registers, and a read observing a value the
+   other side wrote must already be recorded in
+   its trace.  No claim is made that the real
+   runtime scheduler is round-robin or that the
+   compiler emits this shape. -/
+
+/-- An interleaving (shuffle) of two concurrent
+    traces: each step emits the head of one
+    trace, preserving each trace's order. -/
+inductive Interleave :
+    List ConcAccess → List ConcAccess →
+      List ConcAccess → Prop where
+  | nil : Interleave [] [] []
+  | left {a : ConcAccess}
+      {xs ys zs : List ConcAccess} :
+      Interleave xs ys zs →
+      Interleave (a :: xs) ys (a :: zs)
+  | right {b : ConcAccess}
+      {xs ys zs : List ConcAccess} :
+      Interleave xs ys zs →
+      Interleave xs (b :: ys) (b :: zs)
+
+/-- The empty trace interleaves with any trace
+    as itself. -/
+theorem interleave_nil_left
+    (ys : List ConcAccess) :
+    Interleave [] ys ys := by
+  induction ys with
+  | nil => exact Interleave.nil
+  | cons b ys ih => exact Interleave.right ih
+
+/-- Any trace interleaves with the empty trace
+    as itself. -/
+theorem interleave_nil_right
+    (xs : List ConcAccess) :
+    Interleave xs [] xs := by
+  induction xs with
+  | nil => exact Interleave.nil
+  | cons a xs ih => exact Interleave.left ih
+
+/-- Sequential order is an interleaving: running
+    the left trace to completion first is one
+    schedule among many. -/
+theorem interleave_sequential_left
+    (xs ys : List ConcAccess) :
+    Interleave xs ys (xs ++ ys) := by
+  induction xs with
+  | nil =>
+      simpa using interleave_nil_left ys
+  | cons a xs ih =>
+      exact Interleave.left ih
+
+/-- The other sequential order is an
+    interleaving too. -/
+theorem interleave_sequential_right
+    (xs ys : List ConcAccess) :
+    Interleave xs ys (ys ++ xs) := by
+  induction ys with
+  | nil =>
+      simpa using interleave_nil_right xs
+  | cons b ys ih =>
+      exact Interleave.right ih
+
+/-- An interleaving emits every entry of both
+    traces exactly once: lengths add. -/
+theorem interleave_length
+    {xs ys zs : List ConcAccess}
+    (h : Interleave xs ys zs) :
+    zs.length = xs.length + ys.length := by
+  induction h with
+  | nil => rfl
+  | left _ ih => simp [ih]; omega
+  | right _ ih => simp [ih]; omega
+
+/-- Membership in an interleaving is membership
+    in one of the two traces: nothing is created
+    or lost by scheduling. -/
+theorem interleave_mem_iff
+    {xs ys zs : List ConcAccess}
+    (h : Interleave xs ys zs) (a : ConcAccess) :
+    a ∈ zs ↔ a ∈ xs ∨ a ∈ ys := by
+  induction h with
+  | nil => simp
+  | left _ ih =>
+      simp only [List.mem_cons, ih, or_assoc]
+  | right _ ih =>
+      simp only [List.mem_cons, ih]
+      constructor <;> intro h <;>
+        rcases h with h | h | h <;> simp [h]
+
+/-- Multiplicities add: scheduling neither
+    duplicates nor drops an entry. -/
+theorem interleave_count
+    {xs ys zs : List ConcAccess}
+    (h : Interleave xs ys zs) (a : ConcAccess) :
+    zs.count a = xs.count a + ys.count a := by
+  induction h with
+  | nil => rfl
+  | left _ ih =>
+      simp only [List.count_cons, ih]
+      omega
+  | right _ ih =>
+      simp only [List.count_cons, ih]
+      omega
+
+/-- The left trace is a sublist of every
+    interleaving: its program order survives
+    every schedule. -/
+theorem interleave_sublist_left
+    {xs ys zs : List ConcAccess}
+    (h : Interleave xs ys zs) :
+    List.Sublist xs zs := by
+  induction h with
+  | nil => exact List.Sublist.refl []
+  | left _ ih => exact List.Sublist.cons_cons _ ih
+  | right _ ih => exact List.Sublist.cons _ ih
+
+/-- The right trace is a sublist of every
+    interleaving too. -/
+theorem interleave_sublist_right
+    {xs ys zs : List ConcAccess}
+    (h : Interleave xs ys zs) :
+    List.Sublist ys zs := by
+  induction h with
+  | nil => exact List.Sublist.refl []
+  | left _ ih => exact List.Sublist.cons _ ih
+  | right _ ih => exact List.Sublist.cons_cons _ ih
+
+/-- Projecting an interleaving onto the left
+    thread id recovers the left trace, when the
+    two traces carry distinct thread ids: a
+    scheduler cannot reorder or hide a thread's
+    own accesses. -/
+theorem interleave_filter_left
+    {xs ys zs : List ConcAccess} {t1 t2 : Nat}
+    (h : Interleave xs ys zs)
+    (hx : ∀ a ∈ xs, concTid a = t1)
+    (hy : ∀ b ∈ ys, concTid b = t2)
+    (hne : t1 ≠ t2) :
+    zs.filter (fun a => concTid a == t1) = xs := by
+  induction h with
+  | nil => rfl
+  | left h ih =>
+      rename_i a xs ys zs
+      have ha : concTid a = t1 :=
+        hx a (by simp)
+      have hx' : ∀ x ∈ xs, concTid x = t1 :=
+        fun x hxm => hx x (List.mem_cons_of_mem a hxm)
+      simp [List.filter_cons, ha, ih hx' hy]
+  | right h ih =>
+      rename_i b xs ys zs
+      have hb : concTid b = t2 :=
+        hy b (by simp)
+      have hy' : ∀ y ∈ ys, concTid y = t2 :=
+        fun y hym => hy y (List.mem_cons_of_mem b hym)
+      have hbt : (concTid b == t1) = false := by
+        rw [hb]
+        simp [Ne.symm hne]
+      simp [List.filter_cons, hbt, ih hx hy']
+
+/-- Projecting onto the right thread id recovers
+    the right trace, symmetrically. -/
+theorem interleave_filter_right
+    {xs ys zs : List ConcAccess} {t1 t2 : Nat}
+    (h : Interleave xs ys zs)
+    (hx : ∀ a ∈ xs, concTid a = t1)
+    (hy : ∀ b ∈ ys, concTid b = t2)
+    (hne : t1 ≠ t2) :
+    zs.filter (fun a => concTid a == t2) = ys := by
+  induction h with
+  | nil => rfl
+  | left h ih =>
+      rename_i a xs ys zs
+      have ha : concTid a = t1 :=
+        hx a (by simp)
+      have hx' : ∀ x ∈ xs, concTid x = t1 :=
+        fun x hxm => hx x (List.mem_cons_of_mem a hxm)
+      have hat : (concTid a == t2) = false := by
+        rw [ha]
+        simp [hne]
+      simp [List.filter_cons, hat, ih hx' hy]
+  | right h ih =>
+      rename_i b xs ys zs
+      have hb : concTid b = t2 :=
+        hy b (by simp)
+      have hy' : ∀ y ∈ ys, concTid y = t2 :=
+        fun y hym => hy y (List.mem_cons_of_mem b hym)
+      simp [List.filter_cons, hb, ih hx hy']
+
+/-- Execution under an explicit schedule: `true`
+    steps the left trace, `false` the right.  A
+    schedule that names an exhausted trace
+    skips, as in the thread-semantics core. -/
+def schedMerge : List Bool → List ConcAccess →
+    List ConcAccess → List ConcAccess
+  | [], _, _ => []
+  | true :: sched, a :: xs, ys =>
+      a :: schedMerge sched xs ys
+  | true :: sched, [], ys =>
+      schedMerge sched [] ys
+  | false :: sched, xs, b :: ys =>
+      b :: schedMerge sched xs ys
+  | false :: sched, xs, [] =>
+      schedMerge sched xs []
+
+/-- A complete schedule — at least as many turns
+    for each trace as its length — merges the two
+    traces into an interleaving of them: both
+    run to completion, in order. -/
+theorem schedMerge_interleave :
+    ∀ (sched : List Bool) (xs ys : List ConcAccess),
+      xs.length ≤ sched.count true →
+      ys.length ≤ sched.count false →
+      Interleave xs ys (schedMerge sched xs ys) := by
+  intro sched
+  induction sched with
+  | nil =>
+      intro xs ys hx hy
+      simp at hx hy
+      subst hx
+      subst hy
+      exact Interleave.nil
+  | cons step sched ih =>
+      intro xs ys hx hy
+      cases step with
+      | true =>
+          cases xs with
+          | nil =>
+              have hy' : ys.length ≤
+                  (true :: sched).count false := hy
+              simp at hy'
+              show Interleave [] ys
+                (schedMerge sched [] ys)
+              exact ih [] ys (by simp) hy'
+          | cons a xs =>
+              simp at hx
+              have hy' : ys.length ≤ sched.count false := by
+                simpa using hy
+              show Interleave (a :: xs) ys
+                (a :: schedMerge sched xs ys)
+              exact Interleave.left
+                (ih xs ys (by omega) hy')
+      | false =>
+          cases ys with
+          | nil =>
+              have hx' : xs.length ≤
+                  (false :: sched).count true := hx
+              simp at hx'
+              show Interleave xs []
+                (schedMerge sched xs [])
+              exact ih xs [] hx' (by simp)
+          | cons b ys =>
+              simp at hy
+              have hx' : xs.length ≤ sched.count true := by
+                simpa using hx
+              show Interleave xs (b :: ys)
+                (b :: schedMerge sched xs ys)
+              exact Interleave.right
+                (ih xs ys hx' (by omega))
+
+/-- Every interleaving arises from a schedule
+    with exact turn counts: the scheduler's
+    choices and the shuffle are the same data,
+    so no interleaving is unschedulable and no
+    schedule produces a non-interleaving. -/
+theorem interleave_sched
+    {xs ys zs : List ConcAccess}
+    (h : Interleave xs ys zs) :
+    ∃ sched : List Bool,
+      sched.count true = xs.length ∧
+      sched.count false = ys.length ∧
+      schedMerge sched xs ys = zs := by
+  induction h with
+  | nil => exact ⟨[], rfl, rfl, rfl⟩
+  | left _ ih =>
+      obtain ⟨sched, ht, hf, hm⟩ := ih
+      refine ⟨true :: sched, ?_, ?_, ?_⟩
+      · simp [ht]
+      · simpa using hf
+      · show _ :: schedMerge sched _ _ = _ :: _
+        rw [hm]
+  | right _ ih =>
+      obtain ⟨sched, ht, hf, hm⟩ := ih
+      refine ⟨false :: sched, ?_, ?_, ?_⟩
+      · simpa using ht
+      · simp [hf]
+      · show _ :: schedMerge sched _ _ = _ :: _
+        rw [hm]
+
+/-- The round-robin schedule: `n` alternating
+    turns, left first.  Neither side is offered
+    more turns than the other — the classical
+    fair policy, in miniature. -/
+def rrSched : Nat → List Bool
+  | 0 => []
+  | n + 1 => true :: false :: rrSched n
+
+/-- Round-robin offers exactly `n` turns to each
+    side. -/
+theorem rrSched_counts (n : Nat) :
+    (rrSched n).count true = n ∧
+    (rrSched n).count false = n := by
+  induction n with
+  | zero => exact ⟨rfl, rfl⟩
+  | succ n ih =>
+      constructor <;> simp [rrSched, ih.1, ih.2]
+
+/-- Round-robin with enough turns completes both
+    traces: the merge is an interleaving, so
+    neither thread starves and neither is
+    reordered. -/
+theorem rrSched_interleave
+    {xs ys : List ConcAccess} {n : Nat}
+    (hx : xs.length ≤ n) (hy : ys.length ≤ n) :
+    Interleave xs ys (schedMerge (rrSched n) xs ys) := by
+  apply schedMerge_interleave
+  · rw [(rrSched_counts n).1]; exact hx
+  · rw [(rrSched_counts n).2]; exact hy
+
+/-- The location a trace entry writes, when it
+    writes one: plain, release and acq-rel RMW
+    surface writes and initial writes.  Reads,
+    fences and markers write nothing. -/
+def concWriteLoc : ConcAccess → Option Nat
+  | .surf (.plainWrite _ loc _) => some loc
+  | .surf (.releaseWrite _ loc _) => some loc
+  | .surf (.acqRelRmw _ loc _) => some loc
+  | .surf (.initWrite _ loc) => some loc
+  | _ => none
+
+/-- Locations a trace writes, in trace order. -/
+def concWriteLocs (t : List ConcAccess) :
+    List Nat :=
+  t.filterMap concWriteLoc
+
+/-- A location written by a tail is written by
+    the whole trace. -/
+theorem concWriteLocs_cons_of_mem
+    {a : ConcAccess} {t : List ConcAccess}
+    {loc : Nat} (h : loc ∈ concWriteLocs t) :
+    loc ∈ concWriteLocs (a :: t) := by
+  obtain ⟨x, hx, hw⟩ := List.mem_filterMap.mp h
+  exact List.mem_filterMap.mpr
+    ⟨x, List.mem_cons_of_mem a hx, hw⟩
+
+/-- A location the head writes is written by the
+    whole trace. -/
+theorem concWriteLocs_cons_of_write
+    {a : ConcAccess} {t : List ConcAccess}
+    {loc : Nat} (hw : concWriteLoc a = some loc) :
+    loc ∈ concWriteLocs (a :: t) :=
+  List.mem_filterMap.mpr ⟨a, by simp, hw⟩
+
+/-- One trace entry's effect on memory: a write
+    updates its location with the recorded
+    value; reads, fences and markers leave
+    memory unchanged. -/
+def concMemStep (mem : OpMem) : ConcAccess → OpMem
+  | .surf (.plainWrite _ loc v) =>
+      opUpdate mem loc v
+  | .surf (.releaseWrite _ loc v) =>
+      opUpdate mem loc v
+  | .surf (.acqRelRmw _ loc v) =>
+      opUpdate mem loc v
+  | .surf (.initWrite _ loc) =>
+      opUpdate mem loc 0
+  | _ => mem
+
+/-- Memory after running a whole trace. -/
+def concMemRun (mem : OpMem) :
+    List ConcAccess → OpMem
+  | [] => mem
+  | a :: t => concMemRun (concMemStep mem a) t
+
+/-- Running concatenated traces is running one
+    then the other. -/
+theorem concMemRun_append (mem : OpMem)
+    (xs ys : List ConcAccess) :
+    concMemRun mem (xs ++ ys) =
+    concMemRun (concMemRun mem xs) ys := by
+  induction xs generalizing mem with
+  | nil => rfl
+  | cons a xs ih => exact ih _
+
+/-- An entry that writes nothing changes no
+    memory. -/
+theorem concMemStep_of_no_write
+    {a : ConcAccess} {mem : OpMem}
+    (h : concWriteLoc a = none) :
+    concMemStep mem a = mem := by
+  cases a with
+  | surf s =>
+      cases s <;> simp_all [concWriteLoc, concMemStep]
+  | fenceAcquire t => rfl
+  | fenceRelease t => rfl
+  | fenceAcqRel t => rfl
+  | spawn p c => rfl
+  | join p c => rfl
+
+/-- A writing entry updates exactly its
+    location, with its recorded value. -/
+theorem concMemStep_write
+    {a : ConcAccess} {loc : Nat}
+    (h : concWriteLoc a = some loc) :
+    ∃ v, ∀ mem : OpMem,
+      concMemStep mem a = opUpdate mem loc v := by
+  cases a with
+  | surf s =>
+      cases s <;>
+        simp_all [concWriteLoc, concMemStep] <;>
+        exact ⟨_, fun _ => rfl⟩
+  | fenceAcquire t => simp [concWriteLoc] at h
+  | fenceRelease t => simp [concWriteLoc] at h
+  | fenceAcqRel t => simp [concWriteLoc] at h
+  | spawn p c => simp [concWriteLoc] at h
+  | join p c => simp [concWriteLoc] at h
+
+/-- Frame: a trace changes only locations it
+    writes.  Everything else in memory is
+    untouched, whatever the trace does. -/
+theorem concMemRun_frame {mem : OpMem}
+    {t : List ConcAccess} {loc : Nat}
+    (h : loc ∉ concWriteLocs t) :
+    concMemRun mem t loc = mem loc := by
+  induction t generalizing mem with
+  | nil => rfl
+  | cons a t ih =>
+      have hloc : concWriteLoc a ≠ some loc := by
+        intro hw
+        apply h
+        simp [concWriteLocs, hw]
+      have ht : loc ∉ concWriteLocs t :=
+        fun hm => h (concWriteLocs_cons_of_mem hm)
+      show concMemRun (concMemStep mem a) t loc = _
+      rw [ih ht]
+      cases hw : concWriteLoc a with
+      | none => rw [concMemStep_of_no_write hw]
+      | some l =>
+          obtain ⟨v, hv⟩ := concMemStep_write hw
+          rw [hv mem]
+          exact opUpdate_ne (fun he => hloc (by rw [hw, he]))
+
+/-- Congruence away from one location: if two
+    memories agree everywhere except possibly
+    `d`, and a trace never writes `d`, its runs
+    agree everywhere except possibly `d` — a
+    trace cannot observe a difference in a
+    location it does not write through the
+    locations it does. -/
+theorem concMemRun_congr_except
+    {m1 m2 : OpMem} {d : Nat}
+    (hagree : ∀ x, x ≠ d → m1 x = m2 x)
+    {t : List ConcAccess}
+    (hd : d ∉ concWriteLocs t) :
+    ∀ x, x ≠ d →
+      concMemRun m1 t x = concMemRun m2 t x := by
+  induction t generalizing m1 m2 with
+  | nil => intro x hx; exact hagree x hx
+  | cons a t ih =>
+      intro x hx
+      have ht : d ∉ concWriteLocs t :=
+        fun hm => hd (concWriteLocs_cons_of_mem hm)
+      apply ih _ ht x hx
+      intro y hy
+      cases hw : concWriteLoc a with
+      | none =>
+          rw [concMemStep_of_no_write hw,
+            concMemStep_of_no_write hw]
+          exact hagree y hy
+      | some l =>
+          have hld : l ≠ d := by
+            intro he
+            apply hd
+            rw [← he]
+            exact concWriteLocs_cons_of_write hw
+          obtain ⟨v, hv⟩ := concMemStep_write hw
+          rw [hv m1, hv m2]
+          by_cases hyl : y = l
+          · subst hyl
+            rw [opUpdate_self, opUpdate_self]
+          · rw [opUpdate_ne hyl, opUpdate_ne hyl]
+            exact hagree y hy
+
+/-- One entry commutes past a whole trace that
+    never writes its location: scheduling the
+    entry before or after that trace ends in the
+    same memory. -/
+theorem concMemStep_run_comm
+    {a : ConcAccess} {t : List ConcAccess}
+    (h : ∀ loc, concWriteLoc a = some loc →
+      loc ∉ concWriteLocs t)
+    (mem : OpMem) :
+    concMemRun (concMemStep mem a) t =
+    concMemStep (concMemRun mem t) a := by
+  cases hw : concWriteLoc a with
+  | none =>
+      rw [concMemStep_of_no_write hw,
+        concMemStep_of_no_write hw]
+  | some loc =>
+      obtain ⟨v, hv⟩ := concMemStep_write hw
+      have hloc : loc ∉ concWriteLocs t := h loc hw
+      funext x
+      by_cases hx : x = loc
+      · subst hx
+        rw [concMemRun_frame hloc, hv mem,
+          opUpdate_self, hv _, opUpdate_self]
+      · have hstep :
+            concMemStep (concMemRun mem t) a x =
+            concMemRun mem t x := by
+          rw [hv _]
+          exact opUpdate_ne hx
+        rw [hstep]
+        apply concMemRun_congr_except _ hloc x hx
+        intro y hy
+        rw [hv mem]
+        exact opUpdate_ne hy
+
+/-- Disjoint write locations, the hypothesis
+    schedule independence needs. -/
+def concDisjointWrites
+    (xs ys : List ConcAccess) : Prop :=
+  ∀ loc ∈ concWriteLocs xs,
+    loc ∉ concWriteLocs ys
+
+/-- Disjointness is symmetric. -/
+theorem concDisjointWrites_symm
+    {xs ys : List ConcAccess}
+    (h : concDisjointWrites xs ys) :
+    concDisjointWrites ys xs := by
+  intro loc hloc hmem
+  exact h loc hmem hloc
+
+/-- Schedule independence for disjoint writers:
+    every interleaving of two traces writing
+    disjoint locations ends in the sequential
+    memory.  The scheduler's choices are
+    unobservable — the operational content of
+    ownership transfer, now for generated
+    concurrent traces. -/
+theorem interleave_mem_eq_sequential
+    {xs ys zs : List ConcAccess}
+    (h : Interleave xs ys zs)
+    (hdisj : concDisjointWrites xs ys)
+    (mem : OpMem) :
+    concMemRun mem zs =
+    concMemRun (concMemRun mem xs) ys := by
+  induction h generalizing mem with
+  | nil => rfl
+  | left h ih =>
+      rename_i a xs ys zs
+      have hdisj' : concDisjointWrites xs ys :=
+        fun loc hloc =>
+          hdisj loc (concWriteLocs_cons_of_mem hloc)
+      show concMemRun (concMemStep mem a) zs = _
+      rw [ih hdisj']
+      rfl
+  | right h ih =>
+      rename_i b xs ys zs
+      have hdisj' : concDisjointWrites xs ys :=
+        fun loc hloc hmem =>
+          hdisj loc hloc
+            (concWriteLocs_cons_of_mem hmem)
+      have hb : ∀ loc, concWriteLoc b = some loc →
+          loc ∉ concWriteLocs xs := by
+        intro loc hw
+        exact concDisjointWrites_symm hdisj loc
+          (concWriteLocs_cons_of_write hw)
+      show concMemRun (concMemStep mem b) zs = _
+      rw [ih hdisj', concMemStep_run_comm hb]
+      rfl
+
+/-- Any two schedules of disjoint-writing traces
+    agree on final memory. -/
+theorem interleave_mem_schedule_independent
+    {xs ys zs1 zs2 : List ConcAccess}
+    (h1 : Interleave xs ys zs1)
+    (h2 : Interleave xs ys zs2)
+    (hdisj : concDisjointWrites xs ys)
+    (mem : OpMem) :
+    concMemRun mem zs1 = concMemRun mem zs2 := by
+  rw [interleave_mem_eq_sequential h1 hdisj,
+    interleave_mem_eq_sequential h2 hdisj]
+
+/-- The disjointness hypothesis is load-bearing:
+    two writes to one location race, and the two
+    orders end in different memories.  Scheduling
+    is observable exactly where ownership
+    discipline forbids sharing. -/
+theorem interleave_racy_example :
+    Interleave
+        [.surf (.plainWrite 0 0 1)]
+        [.surf (.plainWrite 1 0 2)]
+        [.surf (.plainWrite 0 0 1),
+         .surf (.plainWrite 1 0 2)] ∧
+    Interleave
+        [.surf (.plainWrite 0 0 1)]
+        [.surf (.plainWrite 1 0 2)]
+        [.surf (.plainWrite 1 0 2),
+         .surf (.plainWrite 0 0 1)] ∧
+    concMemRun (fun _ => 0)
+        [.surf (.plainWrite 0 0 1),
+         .surf (.plainWrite 1 0 2)] 0 = 2 ∧
+    concMemRun (fun _ => 0)
+        [.surf (.plainWrite 1 0 2),
+         .surf (.plainWrite 0 0 1)] 0 = 1 := by
+  refine ⟨?_, ?_, rfl, rfl⟩
+  · exact Interleave.left
+      (Interleave.right Interleave.nil)
+  · exact Interleave.right
+      (Interleave.left Interleave.nil)
+
+/-- Disjoint writers concretely: parent writes
+    location 0, child writes location 1, and
+    both orders — and so every schedule — end
+    with both writes landed. -/
+theorem interleave_disjoint_example :
+    concDisjointWrites
+        [.surf (.plainWrite 0 0 1)]
+        [.surf (.plainWrite 1 1 2)] ∧
+    concMemRun (fun _ => 0)
+        [.surf (.plainWrite 1 1 2),
+         .surf (.plainWrite 0 0 1)] 0 = 1 ∧
+    concMemRun (fun _ => 0)
+        [.surf (.plainWrite 1 1 2),
+         .surf (.plainWrite 0 0 1)] 1 = 2 := by
+  refine ⟨?_, rfl, rfl⟩
+  intro loc hloc
+  simp [concWriteLocs, concWriteLoc] at hloc ⊢
+  omega
+
+/-- Spawn-parallel package: a child run and a
+    parent continuation run, generated
+    independently from the same memory, can be
+    interleaved under the spawn/join bracket.
+    Interleavings exist (either sequential order,
+    or round-robin), every interleaving ends in
+    the same memory when the two sides write
+    disjoint locations, no interleaved entry is
+    relaxed or SC, and the spawn marker heads
+    and the join marker ends the combined trace,
+    so neither side escapes the bracket. -/
+theorem spawnPar_interleave_package
+    {tid child : Nat} {sChild sParent : ConcStmt}
+    {regs regsChild regsParent : OpRegs}
+    {mem memChild memParent : OpMem}
+    {tChild tParent : List ConcAccess}
+    (hchild : ConcRun child sChild regs mem
+      tChild regsChild memChild)
+    (hparent : ConcRun tid sParent regs mem
+      tParent regsParent memParent)
+    (hdisj : concDisjointWrites tChild tParent) :
+    ∃ zs, Interleave tChild tParent zs ∧
+      (∀ zs', Interleave tChild tParent zs' →
+        concMemRun mem zs' =
+          concMemRun (concMemRun mem tChild) tParent) ∧
+      (∀ a ∈ zs, ∀ e, concEv a = some e →
+        e.mode ≠ .relaxed ∧ e.mode ≠ .sc) ∧
+      (ConcAccess.spawn tid child :: zs ++
+        [ConcAccess.join tid child]).head? =
+        some (ConcAccess.spawn tid child) ∧
+      ∃ pre, ConcAccess.spawn tid child :: zs ++
+          [ConcAccess.join tid child] =
+        pre ++ [ConcAccess.join tid child] := by
+  refine ⟨tChild ++ tParent,
+    interleave_sequential_left _ _, ?_, ?_, rfl, ?_⟩
+  · intro zs' hz'
+    exact interleave_mem_eq_sequential hz' hdisj mem
+  · intro a ha e he
+    rcases List.mem_append.mp ha with ha | ha
+    · exact ⟨(concRun_trace_modes hchild a ha e he).1,
+        (concRun_trace_modes hchild a ha e he).2.1⟩
+    · exact ⟨(concRun_trace_modes hparent a ha e he).1,
+        (concRun_trace_modes hparent a ha e he).2.1⟩
+  · exact ⟨ConcAccess.spawn tid child ::
+        (tChild ++ tParent), rfl⟩
+
+/-- Round-robin spawn-parallel execution: with
+    enough turns, the round-robin merge of a
+    child trace and a parent continuation trace
+    is an interleaving ending in the sequential
+    memory under disjoint writes — a concrete
+    fair schedule, not just existence. -/
+theorem spawnPar_roundRobin
+    {tChild tParent : List ConcAccess} {n : Nat}
+    (hdisj : concDisjointWrites tChild tParent)
+    (hc : tChild.length ≤ n)
+    (hp : tParent.length ≤ n)
+    (mem : OpMem) :
+    Interleave tChild tParent
+        (schedMerge (rrSched n) tChild tParent) ∧
+    concMemRun mem
+        (schedMerge (rrSched n) tChild tParent) =
+      concMemRun (concMemRun mem tChild) tParent := by
+  have h := rrSched_interleave hc hp
+  exact ⟨h, interleave_mem_eq_sequential h hdisj mem⟩
+
 end XPhageCore
