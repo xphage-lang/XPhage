@@ -33328,4 +33328,630 @@ theorem while_flag_read_both {tid : Nat}
         .op .acquireRead, ?_⟩
       simp [opUpdate]
 
+/- ── Constant propagation across statements ──
+
+   The optimization section above folds constants
+   already present inside one expression; its
+   honest-scope note names the gap: no dataflow
+   analysis propagates constants across
+   statements.  This section adds that pass for
+   the single-thread fragment: a forward
+   known-constant environment threaded through
+   sequencing, branches and bounded repeats.
+
+   Primary sources for the shape.  Mark N.
+   Wegman & F. Kenneth Zadeck, "Constant
+   propagation with conditional branches", ACM
+   Transactions on Programming Languages and
+   Systems 13(2), 1991: discover values constant
+   on all executions and propagate them forward;
+   a branch whose condition is a known constant
+   has one executable edge, so the other branch
+   is dead.  The pass below is that idea without
+   SSA: the environment is the flat lattice
+   collapsed to known/unknown per register, the
+   join at a merge keeps a constant only when
+   both arms agree on it, and a folded literal
+   condition selects its branch exactly as in
+   SCCP's executable-edge pruning.  Patrick
+   Cousot & Radhia Cousot, "Abstract
+   interpretation: a unified lattice model for
+   static analysis of programs by construction
+   or approximation of fixpoints", POPL 1977:
+   the analysis is sound when the abstract state
+   over-approximates every concrete state it
+   reaches — here `ConstAgree`, every known
+   constant is the register's actual value, is
+   that soundness relation, proved preserved by
+   every statement.  Ron Cytron et al., TOPLAS
+   1991 (SSA), cited above, for what is still
+   not modelled: no SSA form, no sparse
+   worklist, no phi nodes.  Xavier Leroy, CACM
+   2009, for passes proved semantics-preserving
+   and composed.  The rules and proofs are
+   written in this file's own style; no code is
+   taken from those works.
+
+   Model.  `ConstEnv` maps a register to the
+   constant it provably holds, or `none`.
+   `cpExpr` substitutes known constants and
+   folds with the existing `optFoldAdd`/
+   `optFoldEq`.  `cpOp env s` returns the
+   transformed statement and the outgoing
+   environment: assignment records the constant
+   its folded right-hand side produces, a read
+   kills its target's constant (the observed
+   value is a candidate choice, unknown at
+   compile time), writes propagate into the
+   written expression, sequencing threads the
+   environment, a literal folded condition
+   keeps only the selected branch and its
+   outgoing environment, a non-literal condition
+   transforms both arms and joins their
+   environments, and `repeatN` unrolls one
+   analysed iteration at a time so each
+   iteration is propagated with the constants
+   known at its entry.
+
+   What is proved: substitution preserves every
+   expression value under an agreeing
+   environment; the join keeps exactly the
+   constants both arms agree on; the pass
+   preserves runs exactly in both directions —
+   same trace, same final registers, same final
+   memory — and the outgoing environment agrees
+   with the final register file, so propagation
+   is sound at every program point it reaches;
+   from the empty environment agreement is free;
+   and concrete examples: a constant propagated
+   through arithmetic into a write with the dead
+   branch removed, a read killing a known
+   constant, and joins keeping agreed constants
+   and losing disagreed ones.
+
+   Honest scope.  This is a modelled pass for
+   the modelled fragment, not the real
+   optimizer: no SSA construction, sparse
+   worklist or phi nodes (the full Wegman–Zadeck
+   SCCP over a CFG), no copy propagation of
+   register-to-register copies as copies (a
+   copy of a known constant propagates, a copy
+   of an unknown register does not), no
+   dead-assignment elimination (final registers
+   are observable in this model), no inlining,
+   loop-invariant code motion, strength
+   reduction or instruction scheduling, no
+   propagation over the concurrent layer
+   (fences, spawn/join, locks) or into the
+   unbounded-loop layer, and `repeatN` is
+   unrolled in the transformed program, which a
+   real pass would not do for large counts.
+   The real lexer/grammar and ownership sema
+   remain unmodelled.  No whole-language or
+   Rust-level claim is made; the limitations
+   section stays. -/
+
+/-- Known-constant environment: `some n` means
+    the register provably holds `n` here. -/
+abbrev ConstEnv := Nat → Option Nat
+
+/-- The environment agrees with a register file:
+    every known constant is the actual value. -/
+def ConstAgree (env : ConstEnv) (regs : OpRegs) : Prop :=
+  ∀ r n, env r = some n → regs r = n
+
+def constUpdate (env : ConstEnv) (r : Nat)
+    (v : Option Nat) : ConstEnv :=
+  fun x => if x = r then v else env x
+
+theorem constUpdate_self (env : ConstEnv) (r : Nat)
+    (v : Option Nat) : constUpdate env r v r = v := by
+  simp [constUpdate]
+
+theorem constUpdate_ne {env : ConstEnv} {r x : Nat}
+    (h : x ≠ r) (v : Option Nat) :
+    constUpdate env r v x = env x := by
+  simp [constUpdate, h]
+
+/-- Join at a control-flow merge: a register is
+    known only when both sides know the same
+    constant. -/
+def constJoin (a b : ConstEnv) : ConstEnv :=
+  fun r => if a r = b r then a r else none
+
+theorem constJoin_agree {a b : ConstEnv} {regs : OpRegs}
+    (ha : ConstAgree a regs) (_hb : ConstAgree b regs) :
+    ConstAgree (constJoin a b) regs := by
+  intro r n h
+  simp only [constJoin] at h
+  split at h
+  · exact ha r n h
+  · cases h
+
+theorem constJoin_some_iff {a b : ConstEnv} {r n : Nat} :
+    constJoin a b r = some n ↔
+      a r = some n ∧ b r = some n := by
+  simp only [constJoin]
+  split
+  · rename_i h
+    constructor
+    · intro h1; exact ⟨h1, by rw [← h]; exact h1⟩
+    · intro h1; exact h1.1
+  · rename_i h
+    constructor
+    · intro h1; cases h1
+    · intro ⟨h1, h2⟩; exact absurd (h1.trans h2.symm) h
+
+/-- Substitute known constants, then fold. -/
+def cpExpr (env : ConstEnv) : OpExpr → OpExpr
+  | .lit n => .lit n
+  | .reg r =>
+      match env r with
+      | some n => .lit n
+      | none => .reg r
+  | .add a b => optFoldAdd (cpExpr env a) (cpExpr env b)
+  | .eq a b => optFoldEq (cpExpr env a) (cpExpr env b)
+
+theorem opEval_cpExpr {env : ConstEnv} {regs : OpRegs}
+    (hagree : ConstAgree env regs) (e : OpExpr) :
+    opEval regs (cpExpr env e) = opEval regs e := by
+  induction e with
+  | lit n => rfl
+  | reg r =>
+      simp only [cpExpr]
+      split
+      · rename_i n h
+        simp [opEval, hagree r n h]
+      · rfl
+  | add a b iha ihb =>
+      simp only [cpExpr, opEval_optFoldAdd, iha, ihb, opEval]
+  | eq a b iha ihb =>
+      simp only [cpExpr, opEval_optFoldEq, opEval, iha, ihb]
+
+/-- The constant an expression is known to
+    produce, if it folded to a literal. -/
+def exprConst : OpExpr → Option Nat
+  | .lit n => some n
+  | _ => none
+
+theorem exprConst_sound {regs : OpRegs} {e : OpExpr}
+    {n : Nat} (h : exprConst e = some n) :
+    opEval regs e = n := by
+  cases e <;> simp_all [exprConst, opEval]
+
+/-- One forward constant-propagation pass:
+    transform the statement and compute the
+    outgoing known-constant environment. -/
+def cpOp (env : ConstEnv) : OpStmt → OpStmt × ConstEnv
+  | .skip => (.skip, env)
+  | .assign r e =>
+      let e' := cpExpr env e
+      (.assign r e', constUpdate env r (exprConst e'))
+  | .plainWrite loc e => (.plainWrite loc (cpExpr env e), env)
+  | .plainRead loc r =>
+      (.plainRead loc r, constUpdate env r none)
+  | .acquireRead loc r =>
+      (.acquireRead loc r, constUpdate env r none)
+  | .releaseWrite loc e =>
+      (.releaseWrite loc (cpExpr env e), env)
+  | .seq s1 s2 =>
+      let (s1', env1) := cpOp env s1
+      let (s2', env2) := cpOp env1 s2
+      (.seq s1' s2', env2)
+  | .ifElse e s1 s2 =>
+      let e' := cpExpr env e
+      match e' with
+      | .lit 0 => cpOp env s2
+      | .lit (_ + 1) => cpOp env s1
+      | _ =>
+          let (s1', env1) := cpOp env s1
+          let (s2', env2) := cpOp env s2
+          (.ifElse e' s1' s2', constJoin env1 env2)
+  | .repeatN 0 _ => (.skip, env)
+  | .repeatN (n + 1) s =>
+      -- unroll one analysed iteration at a time:
+      -- each iteration is propagated with the
+      -- constants actually known at its entry
+      let (s', env1) := cpOp env s
+      let (rest, env2) := cpOp env1 (.repeatN n s)
+      (.seq s' rest, env2)
+
+theorem constJoin_agree_left {a b : ConstEnv} {regs : OpRegs}
+    (ha : ConstAgree a regs) :
+    ConstAgree (constJoin a b) regs := by
+  intro r n h
+  exact ha r n (constJoin_some_iff.mp h).1
+
+theorem constAgree_update_assign {env : ConstEnv}
+    {regs : OpRegs} (hagree : ConstAgree env regs)
+    {r : Nat} {e : OpExpr} :
+    ConstAgree
+      (constUpdate env r (exprConst (cpExpr env e)))
+      (opUpdate regs r (opEval regs e)) := by
+  intro x n h
+  by_cases hx : x = r
+  · subst hx
+    rw [constUpdate_self] at h
+    have hval := exprConst_sound (regs := regs) h
+    rw [opEval_cpExpr hagree] at hval
+    simp [opUpdate, hval]
+  · rw [constUpdate_ne hx] at h
+    have := hagree x n h
+    simp [opUpdate, hx, this]
+
+theorem constAgree_update_none {env : ConstEnv}
+    {regs : OpRegs} (hagree : ConstAgree env regs)
+    {r v : Nat} :
+    ConstAgree (constUpdate env r none)
+      (opUpdate regs r v) := by
+  intro x n h
+  by_cases hx : x = r
+  · subst hx
+    rw [constUpdate_self] at h
+    cases h
+  · rw [constUpdate_ne hx] at h
+    have := hagree x n h
+    simp [opUpdate, hx, this]
+
+
+
+theorem cpOp_skip (env : ConstEnv) :
+    cpOp env .skip = (.skip, env) := by simp [cpOp]
+
+theorem cpOp_assign (env : ConstEnv) (r : Nat) (e : OpExpr) :
+    cpOp env (.assign r e) =
+      (.assign r (cpExpr env e),
+       constUpdate env r (exprConst (cpExpr env e))) := by
+  simp [cpOp]
+
+theorem cpOp_plainWrite (env : ConstEnv) (loc : Nat) (e : OpExpr) :
+    cpOp env (.plainWrite loc e) =
+      (.plainWrite loc (cpExpr env e), env) := by simp [cpOp]
+
+theorem cpOp_plainRead (env : ConstEnv) (loc r : Nat) :
+    cpOp env (.plainRead loc r) =
+      (.plainRead loc r, constUpdate env r none) := by simp [cpOp]
+
+theorem cpOp_acquireRead (env : ConstEnv) (loc r : Nat) :
+    cpOp env (.acquireRead loc r) =
+      (.acquireRead loc r, constUpdate env r none) := by simp [cpOp]
+
+theorem cpOp_releaseWrite (env : ConstEnv) (loc : Nat) (e : OpExpr) :
+    cpOp env (.releaseWrite loc e) =
+      (.releaseWrite loc (cpExpr env e), env) := by simp [cpOp]
+
+theorem cpOp_seq (env : ConstEnv) (s1 s2 : OpStmt) :
+    cpOp env (.seq s1 s2) =
+      (.seq (cpOp env s1).1 (cpOp (cpOp env s1).2 s2).1,
+       (cpOp (cpOp env s1).2 s2).2) := by simp [cpOp]
+
+theorem cpOp_ifElse (env : ConstEnv) (e : OpExpr)
+    (s1 s2 : OpStmt) :
+    cpOp env (.ifElse e s1 s2) =
+      match cpExpr env e with
+      | .lit 0 => cpOp env s2
+      | .lit (_ + 1) => cpOp env s1
+      | _ => (.ifElse (cpExpr env e) (cpOp env s1).1
+                (cpOp env s2).1,
+              constJoin (cpOp env s1).2 (cpOp env s2).2) := by
+  simp [cpOp]
+
+theorem cpOp_repeatZero (env : ConstEnv) (s : OpStmt) :
+    cpOp env (.repeatN 0 s) = (.skip, env) := by simp [cpOp]
+
+theorem cpOp_repeatSucc (env : ConstEnv) (n : Nat) (s : OpStmt) :
+    cpOp env (.repeatN (n + 1) s) =
+      (.seq (cpOp env s).1
+          (cpOp (cpOp env s).2 (.repeatN n s)).1,
+       (cpOp (cpOp env s).2 (.repeatN n s)).2) := by simp [cpOp]
+
+theorem cpOp_sound {tid : Nat} {s : OpStmt}
+    {env : ConstEnv} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (hagree : ConstAgree env regs)
+    (h : OpRun tid s regs mem trace regs' mem') :
+    OpRun tid (cpOp env s).1 regs mem trace regs' mem' ∧
+    ConstAgree (cpOp env s).2 regs' := by
+  induction s generalizing env regs mem trace regs' mem' with
+  | skip =>
+      cases h
+      rw [cpOp_skip]
+      exact ⟨.skip, hagree⟩
+  | assign r e =>
+      cases h
+      rw [cpOp_assign]
+      constructor
+      · show OpRun tid (.assign r (cpExpr env e)) _ _ _ _ _
+        rw [← opEval_cpExpr hagree e]
+        exact .assign
+      · exact constAgree_update_assign hagree
+  | plainWrite loc e =>
+      cases h
+      rw [cpOp_plainWrite]
+      constructor
+      · show OpRun tid (.plainWrite loc (cpExpr env e)) _ _ _ _ _
+        rw [← opEval_cpExpr hagree e]
+        exact .plainWrite
+      · exact hagree
+  | plainRead loc r =>
+      cases h
+      rw [cpOp_plainRead]
+      exact ⟨.plainRead, constAgree_update_none hagree⟩
+  | acquireRead loc r =>
+      cases h
+      rw [cpOp_acquireRead]
+      exact ⟨.acquireRead, constAgree_update_none hagree⟩
+  | releaseWrite loc e =>
+      cases h
+      rw [cpOp_releaseWrite]
+      constructor
+      · show OpRun tid (.releaseWrite loc (cpExpr env e)) _ _ _ _ _
+        rw [← opEval_cpExpr hagree e]
+        exact .releaseWrite
+      · exact hagree
+  | seq s1 s2 ih1 ih2 =>
+      cases h with
+      | seq h1 h2 =>
+          rw [cpOp_seq]
+          obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+          obtain ⟨h2', hagree2⟩ := ih2 hagree1 h2
+          exact ⟨.seq h1' h2', hagree2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      rw [cpOp_ifElse]
+      have hval : opEval regs (cpExpr env e) = opEval regs e :=
+        opEval_cpExpr hagree e
+      match he : cpExpr env e with
+      | .lit 0 =>
+          have h0 : opEval regs e = 0 := by
+            rw [← hval, he]; rfl
+          cases h with
+          | ifThen hne _ => exact absurd h0 hne
+          | ifElseBranch _ h2 => exact ih2 hagree h2
+      | .lit (n + 1) =>
+          have hne : opEval regs e ≠ 0 := by
+            rw [← hval, he]; simp [opEval]
+          cases h with
+          | ifThen _ h1 => exact ih1 hagree h1
+          | ifElseBranch h0 _ => exact absurd h0 hne
+      | .reg r =>
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+              refine ⟨.ifThen ?_ h1', constJoin_agree_left hagree1⟩
+              rw [← he, hval]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ := ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2', ?_⟩
+              · rw [← he, hval]; exact h0
+              · intro x n hx
+                exact hagree2 x n (constJoin_some_iff.mp hx).2
+      | .add a b =>
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+              refine ⟨.ifThen ?_ h1', constJoin_agree_left hagree1⟩
+              rw [← he, hval]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ := ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2', ?_⟩
+              · rw [← he, hval]; exact h0
+              · intro x n hx
+                exact hagree2 x n (constJoin_some_iff.mp hx).2
+      | .eq a b =>
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+              refine ⟨.ifThen ?_ h1', constJoin_agree_left hagree1⟩
+              rw [← he, hval]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ := ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2', ?_⟩
+              · rw [← he, hval]; exact h0
+              · intro x n hx
+                exact hagree2 x n (constJoin_some_iff.mp hx).2
+  | repeatN n s ih =>
+      induction n generalizing env regs mem trace regs' mem' with
+      | zero =>
+          cases h
+          rw [cpOp_repeatZero]
+          exact ⟨.skip, hagree⟩
+      | succ n ihn =>
+          cases h with
+          | repeatSucc h1 h2 =>
+              rw [cpOp_repeatSucc]
+              obtain ⟨h1', hagree1⟩ := ih hagree h1
+              obtain ⟨h2', hagree2⟩ := ihn hagree1 h2
+              exact ⟨.seq h1' h2', hagree2⟩
+
+theorem cpOp_complete {tid : Nat} {s : OpStmt}
+    {env : ConstEnv} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (hagree : ConstAgree env regs)
+    (h : OpRun tid (cpOp env s).1 regs mem trace regs' mem') :
+    OpRun tid s regs mem trace regs' mem' ∧
+    ConstAgree (cpOp env s).2 regs' := by
+  induction s generalizing env regs mem trace regs' mem' with
+  | skip =>
+      rw [cpOp_skip] at h
+      rw [cpOp_skip]
+      cases h
+      exact ⟨.skip, hagree⟩
+  | assign r e =>
+      rw [cpOp_assign] at h
+      rw [cpOp_assign]
+      cases h
+      rw [opEval_cpExpr hagree e]
+      constructor
+      · show OpRun tid (.assign r e) _ _ _ _ _
+        exact .assign
+      · exact constAgree_update_assign hagree
+  | plainWrite loc e =>
+      rw [cpOp_plainWrite] at h
+      rw [cpOp_plainWrite]
+      cases h
+      rw [opEval_cpExpr hagree e]
+      constructor
+      · show OpRun tid (.plainWrite loc e) _ _ _ _ _
+        exact .plainWrite
+      · exact hagree
+  | plainRead loc r =>
+      rw [cpOp_plainRead] at h
+      rw [cpOp_plainRead]
+      cases h
+      exact ⟨.plainRead, constAgree_update_none hagree⟩
+  | acquireRead loc r =>
+      rw [cpOp_acquireRead] at h
+      rw [cpOp_acquireRead]
+      cases h
+      exact ⟨.acquireRead, constAgree_update_none hagree⟩
+  | releaseWrite loc e =>
+      rw [cpOp_releaseWrite] at h
+      rw [cpOp_releaseWrite]
+      cases h
+      rw [opEval_cpExpr hagree e]
+      constructor
+      · show OpRun tid (.releaseWrite loc e) _ _ _ _ _
+        exact .releaseWrite
+      · exact hagree
+  | seq s1 s2 ih1 ih2 =>
+      rw [cpOp_seq] at h
+      rw [cpOp_seq]
+      cases h with
+      | seq h1 h2 =>
+          obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+          obtain ⟨h2', hagree2⟩ := ih2 hagree1 h2
+          exact ⟨.seq h1' h2', hagree2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      rw [cpOp_ifElse] at h
+      have hval : opEval regs (cpExpr env e) = opEval regs e :=
+        opEval_cpExpr hagree e
+      match he : cpExpr env e with
+      | .lit 0 =>
+          have h0 : opEval regs e = 0 := by
+            rw [← hval, he]; rfl
+          rw [he] at h
+          rw [cpOp_ifElse, he]
+          obtain ⟨h2, hagree2⟩ := ih2 hagree h
+          exact ⟨.ifElseBranch h0 h2, hagree2⟩
+      | .lit (n + 1) =>
+          have hne : opEval regs e ≠ 0 := by
+            rw [← hval, he]; simp [opEval]
+          rw [he] at h
+          rw [cpOp_ifElse, he]
+          obtain ⟨h1, hagree1⟩ := ih1 hagree h
+          exact ⟨.ifThen hne h1, hagree1⟩
+      | .reg r =>
+          rw [he] at h
+          rw [cpOp_ifElse, he]
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+              refine ⟨.ifThen ?_ h1', constJoin_agree_left hagree1⟩
+              rw [← hval, he]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ := ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2', ?_⟩
+              · rw [← hval, he]; exact h0
+              · intro x n hx
+                exact hagree2 x n (constJoin_some_iff.mp hx).2
+      | .add a b =>
+          rw [he] at h
+          rw [cpOp_ifElse, he]
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+              refine ⟨.ifThen ?_ h1', constJoin_agree_left hagree1⟩
+              rw [← hval, he]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ := ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2', ?_⟩
+              · rw [← hval, he]; exact h0
+              · intro x n hx
+                exact hagree2 x n (constJoin_some_iff.mp hx).2
+      | .eq a b =>
+          rw [he] at h
+          rw [cpOp_ifElse, he]
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+              refine ⟨.ifThen ?_ h1', constJoin_agree_left hagree1⟩
+              rw [← hval, he]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ := ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2', ?_⟩
+              · rw [← hval, he]; exact h0
+              · intro x n hx
+                exact hagree2 x n (constJoin_some_iff.mp hx).2
+  | repeatN n s ih =>
+      induction n generalizing env regs mem trace regs' mem' with
+      | zero =>
+          rw [cpOp_repeatZero] at h
+          rw [cpOp_repeatZero]
+          cases h
+          exact ⟨.repeatZero, hagree⟩
+      | succ n ihn =>
+          rw [cpOp_repeatSucc] at h
+          rw [cpOp_repeatSucc]
+          cases h with
+          | seq h1 h2 =>
+              obtain ⟨h1', hagree1⟩ := ih hagree h1
+              obtain ⟨h2', hagree2⟩ := ihn hagree1 h2
+              exact ⟨.repeatSucc h1' h2', hagree2⟩
+
+/-- Constant propagation preserves runs exactly,
+    from any agreeing environment. -/
+theorem cpOp_run_iff {tid : Nat} {s : OpStmt}
+    {env : ConstEnv} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (hagree : ConstAgree env regs) :
+    OpRun tid (cpOp env s).1 regs mem trace regs' mem' ↔
+    OpRun tid s regs mem trace regs' mem' :=
+  ⟨fun h => (cpOp_complete hagree h).1,
+   fun h => (cpOp_sound hagree h).1⟩
+
+/-- From the empty environment every register is
+    unknown, so agreement is free. -/
+theorem constAgree_empty (regs : OpRegs) :
+    ConstAgree (fun _ => none) regs := by
+  intro r n h; cases h
+
+/-- Example: a constant assigned, propagated
+    through arithmetic into a write and a branch,
+    with the dead branch removed. -/
+example :
+    (cpOp (fun _ => none)
+      (.seq (.assign 0 (.lit 2))
+        (.seq (.assign 1 (.add (.reg 0) (.lit 3)))
+          (.ifElse (.eq (.reg 1) (.lit 5))
+            (.plainWrite 9 (.reg 1))
+            (.plainWrite 9 (.lit 0)))))).1 =
+    .seq (.assign 0 (.lit 2))
+      (.seq (.assign 1 (.lit 5)) (.plainWrite 9 (.lit 5))) := by
+  simp [cpOp, cpExpr, constJoin, constUpdate, exprConst,
+    optFoldAdd, optFoldEq]
+
+/-- Example: a read kills the known constant, so
+    the later use is not folded. -/
+example :
+    (cpOp (fun _ => none)
+      (.seq (.assign 0 (.lit 2))
+        (.seq (.plainRead 7 0)
+          (.assign 1 (.add (.reg 0) (.lit 3)))))).2 0 =
+      none := by
+  simp [cpOp, cpExpr, constJoin, constUpdate, exprConst]
+
+/-- Example: branches that agree on a constant
+    keep it at the join; branches that disagree
+    lose it. -/
+example :
+    (cpOp (fun _ => none)
+      (.ifElse (.reg 3)
+        (.assign 0 (.lit 4)) (.assign 0 (.lit 4)))).2 0 =
+      some 4 ∧
+    (cpOp (fun _ => none)
+      (.ifElse (.reg 3)
+        (.assign 0 (.lit 4)) (.assign 0 (.lit 5)))).2 0 =
+      none := by
+  simp [cpOp, cpExpr, constJoin, constUpdate, exprConst]
+
 end XPhageCore
