@@ -25,6 +25,45 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: unbounded loops and divergence
+  core — `while` over the operational fragment
+  with an inductive terminating judgement and
+  divergence in approximation form (Leroy &
+  Grall, Information and Computation 2009, on
+  coinductive big-step semantics for diverging
+  evaluations; Cousot & Cousot, POPL 1992, on
+  the inductive/coinductive pair; Blazy &
+  Leroy, Journal of Automated Reasoning 2009,
+  for the Clight loop exit/step rules; Hoare,
+  CACM 1969, and Dijkstra, 1976, for the loop
+  variant): terminating runs are exactly finite
+  iteration counts in both directions, exit and
+  step inversion hold, loop traces carry only
+  the running thread's surface accesses, an
+  invariant with an always-true condition and
+  an always-runnable body proves divergence
+  (`while 1 skip` diverges), prefixes truncate
+  and compose with terminating continuations,
+  a strictly decreasing natural measure proves
+  termination, read-free statements are proved
+  deterministic and for a deterministic body
+  divergence and termination exclude each
+  other, the flag-clearing loop terminates and
+  does not diverge, and the flag-reading loop
+  both terminates and diverges as candidates,
+  so exclusivity really needs determinism.
+  Modelled fragment only: divergence is
+  arbitrarily long finite prefixes, not a
+  coinductive derivation or an infinite trace,
+  no break/continue, no loops over the
+  concurrent layer, no interleaving of a
+  diverging thread and no fairness claim, and
+  nothing shows the real compiler emits this
+  shape; the real lexer/grammar, ownership
+  sema and fuller optimization (SCCP/copy-prop/
+  inlining/LICM) remain unmodelled; not a
+  whole-language or Rust-level claim, and the
+  limitations section stays — with no `sorry`.
 - Formal core: locks core
   — blocking-mutex trace admissibility over
   concurrent accesses (Dijkstra, EWD 123,
