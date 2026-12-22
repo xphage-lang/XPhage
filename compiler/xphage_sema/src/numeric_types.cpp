@@ -1,7 +1,7 @@
 // ============================================================
 // XPhage numeric typing — see numeric_types.hpp for the rules.
 // ============================================================
-#include "../include/numeric_types.hpp"
+#include "numeric_types.hpp"
 #include "xphage/fn_type.hpp"
 #include <cctype>
 #include <cstring>

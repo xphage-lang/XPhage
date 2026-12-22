@@ -3,12 +3,12 @@
 // Handles: .xp / .xp0 / .xh / .xui / mixed
 // AeonCoreX — github.com/xphage-lang
 // ============================================================
-#include "../../xphage_interface/include/interface.hpp"
-#include "../../xphage_linker/include/linker.hpp"
-#include "../../xphage_codegen_llvm/include/codegen_llvm.hpp"
-#include "../../xphage_lysogen/include/lysogen.hpp"
-#include "../../xphage_sema/include/diagnostic.hpp"
-#include "../include/tools.hpp"
+#include "interface.hpp"
+#include "linker.hpp"
+#include "codegen_llvm.hpp"
+#include "lysogen.hpp"
+#include "diagnostic.hpp"
+#include "tools.hpp"
 #include "xphage/version.hpp"
 #include <iostream>
 #include <vector>

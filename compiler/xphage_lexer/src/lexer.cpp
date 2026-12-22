@@ -3,7 +3,7 @@
 // Complete Phase 1-3 tokenizer with f-strings, all operators
 // AeonCoreX Lab
 // ============================================================
-#include "../include/lexer.hpp"
+#include "lexer.hpp"
 #include <cctype>
 #include <stdexcept>
 

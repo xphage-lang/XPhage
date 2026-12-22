@@ -3,7 +3,7 @@
 // subset of fusion-ui/tools/xui_compile.py (the oracle),
 // plus the compiler-level flux dependency observer.
 // ============================================================
-#include "../include/xui_lower.hpp"
+#include "xui_lower.hpp"
 
 #include <algorithm>
 #include <climits>

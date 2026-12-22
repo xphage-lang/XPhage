@@ -1,7 +1,7 @@
 // ============================================================
 // xphage_ast — AST Implementation
 // ============================================================
-#include "../include/ast.hpp"
+#include "ast.hpp"
 #include <iostream>
 #include <sstream>
 #include <cassert>

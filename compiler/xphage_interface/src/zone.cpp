@@ -2,7 +2,7 @@
 // See zone.hpp for the model. Ideas are XPhage's own; the
 // research basis (capability security, reference capabilities,
 // unsafe-surface auditing) is cited in the Lysogen design doc.
-#include "../include/zone.hpp"
+#include "zone.hpp"
 
 #include <algorithm>
 #include <functional>

@@ -4,7 +4,7 @@
 // Note: XPM is a separate repo — zero dependency here
 // AeonCoreX Lab
 // ============================================================
-#include "../include/linker.hpp"
+#include "linker.hpp"
 #include "xphage/runtime.hpp"
 #include <iostream>
 #include <unordered_map>

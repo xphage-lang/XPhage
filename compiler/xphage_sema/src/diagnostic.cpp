@@ -1,4 +1,4 @@
-#include "../include/diagnostic.hpp"
+#include "diagnostic.hpp"
 #include <sstream>
 
 namespace xphage::diag {

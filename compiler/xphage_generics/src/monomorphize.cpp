@@ -1,4 +1,4 @@
-#include "../include/monomorphize.hpp"
+#include "monomorphize.hpp"
 #include "xphage/fn_type.hpp"
 #include <unordered_map>
 #include <unordered_set>

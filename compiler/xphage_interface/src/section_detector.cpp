@@ -3,7 +3,7 @@
 // Classifies AST nodes → Logic / UI / Execution
 // AeonCoreX Lab
 // ============================================================
-#include "../include/section_detector.hpp"
+#include "section_detector.hpp"
 #include <sstream>
 #include <unordered_map>
 

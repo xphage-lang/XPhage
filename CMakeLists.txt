@@ -38,22 +38,16 @@ else()
     endif()
 endif()
 
-# ── Global includes ───────────────────────────────────────────
-include_directories(
-    ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_SOURCE_DIR}/xprt
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_ast/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_lexer/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_parse/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_middle/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_sema/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_generics/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_transpiler/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_llvm/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_lysogen/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_interface/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_linker/include
-)
+# ── Module boundaries ─────────────────────────────────────────
+# No global include_directories: every module declares its own
+# public headers and links exactly the modules it uses (PRIVATE
+# unless its public headers expose the dependency). The shared
+# foundation headers (xphage/ast.hpp, xphage/ir.hpp, fn_type,
+# runtime, version, enum_shape) live in include/ and are exposed
+# through the xphage_foundation interface target — the hub every
+# module may depend on, like rustc_middle's shared types.
+# scripts/check_module_boundaries.sh enforces this in CI:
+# no relative ../ includes, no undeclared cross-module includes.
 
 # ── Platform libs ─────────────────────────────────────────────
 if(CMAKE_SYSTEM_NAME MATCHES "FreeBSD|OpenBSD|NetBSD|DragonFly|Android")
@@ -71,79 +65,100 @@ endif()
 add_subdirectory(xprt)
 
 # ── Compiler modules ─────────────────────────────────────────
+add_library(xphage_foundation INTERFACE)
+target_include_directories(xphage_foundation INTERFACE
+    ${CMAKE_SOURCE_DIR}/include)
+
 add_library(xphage_runtime STATIC
     src/runtime/core_ops.cpp
     src/runtime/memory.cpp
 )
-target_include_directories(xphage_runtime PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(xphage_runtime PUBLIC xphage_foundation)
 
 add_library(xphage_ast STATIC
     compiler/xphage_ast/src/ast.cpp)
 target_include_directories(xphage_ast PUBLIC
-    ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_ast/include)
+target_link_libraries(xphage_ast PUBLIC xphage_foundation)
 
 add_library(xphage_sema STATIC
     compiler/xphage_sema/src/diagnostic.cpp
     compiler/xphage_sema/src/numeric_types.cpp
     compiler/xphage_sema/src/semantic_analyzer.cpp
+    compiler/xphage_sema/src/summaries.cpp
+    compiler/xphage_sema/src/declarations.cpp
+    compiler/xphage_sema/src/typecheck.cpp
+    compiler/xphage_sema/src/capsule.cpp
+    compiler/xphage_sema/src/loan_liveness.cpp
+    compiler/xphage_sema/src/lambda_summaries.cpp
     compiler/xphage_sema/src/symbol_table.cpp
     compiler/xphage_sema/src/trait_expand.cpp)
 target_include_directories(xphage_sema PUBLIC
-    ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_sema/include)
+target_link_libraries(xphage_sema PUBLIC xphage_foundation)
 
 add_library(xphage_generics STATIC
     compiler/xphage_generics/src/monomorphize.cpp)
 target_include_directories(xphage_generics PUBLIC
-    ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_generics/include)
+target_link_libraries(xphage_generics PUBLIC xphage_foundation)
 
 add_library(xphage_lexer STATIC
     compiler/xphage_lexer/src/lexer.cpp)
 target_include_directories(xphage_lexer PUBLIC
-    ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_lexer/include)
+target_link_libraries(xphage_lexer PUBLIC xphage_foundation)
 
 add_library(xphage_parse STATIC
     compiler/xphage_parse/src/parser.cpp)
 target_include_directories(xphage_parse PUBLIC
-    ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_lexer/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_parse/include)
-target_link_libraries(xphage_parse PRIVATE xphage_lexer)
+target_link_libraries(xphage_parse PUBLIC xphage_foundation
+    PRIVATE xphage_lexer)
 
 add_library(xphage_middle STATIC
-    compiler/xphage_middle/src/ir_lower.cpp)
+    compiler/xphage_middle/src/ir_lower.cpp
+    compiler/xphage_middle/src/ir_lower_module.cpp
+    compiler/xphage_middle/src/ir_bce.cpp)
 target_include_directories(xphage_middle PUBLIC
-    ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_middle/include)
+target_link_libraries(xphage_middle PUBLIC xphage_foundation
+    PRIVATE xphage_lexer xphage_parse)
 
 add_library(xphage_codegen_transpiler STATIC
-    compiler/xphage_codegen_transpiler/src/transpiler.cpp)
+    compiler/xphage_codegen_transpiler/src/transpiler.cpp
+    compiler/xphage_codegen_transpiler/src/transpiler_expr.cpp
+    compiler/xphage_codegen_transpiler/src/xil_emitter.cpp
+    compiler/xphage_codegen_transpiler/src/xil_transpile.cpp)
 target_include_directories(xphage_codegen_transpiler PUBLIC
-    ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_transpiler/include)
+target_link_libraries(xphage_codegen_transpiler PUBLIC xphage_foundation
+    PRIVATE xphage_lexer xphage_parse)
 
 add_library(xphage_codegen_lysogen STATIC
-    compiler/xphage_codegen_lysogen/src/lysogen_codegen.cpp)
+    compiler/xphage_codegen_lysogen/src/lysogen_codegen.cpp
+    compiler/xphage_codegen_lysogen/src/lysogen_x86.cpp
+    compiler/xphage_codegen_lysogen/src/lysogen_x86_expr.cpp
+    compiler/xphage_codegen_lysogen/src/lysogen_arm.cpp
+    compiler/xphage_codegen_lysogen/src/lysogen_arm_expr.cpp)
 target_include_directories(xphage_codegen_lysogen PUBLIC
-    ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_lysogen/include)
+target_link_libraries(xphage_codegen_lysogen PUBLIC xphage_foundation
+    PRIVATE xphage_lysogen)
 
 add_library(xphage_lysogen STATIC
     compiler/xphage_lysogen/src/xcu.cpp
     compiler/xphage_lysogen/src/linker.cpp)
 target_include_directories(xphage_lysogen PUBLIC
-    ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_lysogen/include)
+target_link_libraries(xphage_lysogen PUBLIC xphage_foundation)
 
 add_library(xphage_linker STATIC
     compiler/xphage_linker/src/linker.cpp)
 target_include_directories(xphage_linker PUBLIC
-    ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_linker/include)
-target_link_libraries(xphage_linker PRIVATE xphage_runtime)
+target_link_libraries(xphage_linker PUBLIC xphage_foundation
+    PRIVATE xphage_runtime)
 
 # ── LLVM Backend (optional) ──────────────────────────────────
 # Backend verified on LLVM 18.1.3 and 23.1.7; version guards in
@@ -151,10 +166,15 @@ target_link_libraries(xphage_linker PRIVATE xphage_runtime)
 option(ENABLE_LLVM "Enable LLVM native backend (LLVM 16-23, verified 18.1.3 + 23.1.7)" OFF)
 
 add_library(xphage_codegen_llvm STATIC
-    compiler/xphage_codegen_llvm/src/llvm_backend.cpp)
+    compiler/xphage_codegen_llvm/src/llvm_backend.cpp
+    compiler/xphage_codegen_llvm/src/llvm_codegen_types.cpp
+    compiler/xphage_codegen_llvm/src/llvm_codegen_stmt.cpp
+    compiler/xphage_codegen_llvm/src/llvm_codegen_expr.cpp
+    compiler/xphage_codegen_llvm/src/llvm_codegen_call.cpp)
 target_include_directories(xphage_codegen_llvm PUBLIC
-    ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_llvm/include)
+target_link_libraries(xphage_codegen_llvm PUBLIC xphage_foundation
+    PRIVATE xphage_lexer xphage_parse)
 
 if(ENABLE_LLVM)
     # LLVM >= 23's CMake exports reference zstd::libzstd_static
@@ -191,7 +211,7 @@ if(ENABLE_LLVM)
             "at ${LLVM_DIR}. Point LLVM_DIR at a supported LLVM's "
             "lib/cmake/llvm, or build without -DENABLE_LLVM=ON.")
     endif()
-    include_directories(${LLVM_INCLUDE_DIRS})
+    target_include_directories(xphage_codegen_llvm PRIVATE ${LLVM_INCLUDE_DIRS})
 
     # LLVM_DEFINITIONS is NOT reliably a CMake list: MSYS2's
     # LLVMConfig exports it as ONE space-separated string
@@ -312,19 +332,14 @@ endif()
 # ── Interface (pipeline driver) ───────────────────────────────
 add_library(xphage_interface STATIC
     compiler/xphage_interface/src/interface.cpp
+    compiler/xphage_interface/src/interface_pgo.cpp
+    compiler/xphage_interface/src/interface_multifile.cpp
     compiler/xphage_interface/src/section_detector.cpp
     compiler/xphage_interface/src/xui_lower.cpp
     compiler/xphage_interface/src/zone.cpp)
 target_include_directories(xphage_interface PUBLIC
-    ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_interface/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_lexer/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_parse/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_middle/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_transpiler/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_llvm/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_codegen_lysogen/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_linker/include)
+    ${CMAKE_SOURCE_DIR}/compiler/xphage_interface/include)
+target_link_libraries(xphage_interface PUBLIC xphage_foundation)
 target_link_libraries(xphage_interface PRIVATE
     xphage_ast xphage_lexer xphage_parse xphage_middle
     xphage_sema xphage_generics
@@ -335,13 +350,11 @@ target_link_libraries(xphage_interface PRIVATE
 add_executable(xphage compiler/xphage_driver/src/main.cpp
                       compiler/xphage_driver/src/tools.cpp)
 target_include_directories(xphage PRIVATE
-    ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_interface/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_linker/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_driver/include
-    ${CMAKE_SOURCE_DIR}/compiler/xphage_sema/include)
+    ${CMAKE_SOURCE_DIR}/compiler/xphage_driver/include)
 target_link_libraries(xphage PRIVATE
-    xphage_interface xphage_runtime xphage_linker xprt ${PLATFORM_LIBS})
+    xphage_interface xphage_runtime xphage_linker
+    xphage_codegen_llvm xphage_lysogen xphage_sema
+    xprt ${PLATFORM_LIBS})
 
 # ── Install ───────────────────────────────────────────────────
 # Self-contained release tree (the tarball layout): the binary

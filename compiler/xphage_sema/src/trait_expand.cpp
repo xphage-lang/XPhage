@@ -1,7 +1,7 @@
 // ============================================================
 // XPhage trait expansion — see trait_expand.hpp
 // ============================================================
-#include "../include/trait_expand.hpp"
+#include "trait_expand.hpp"
 #include "xphage/fn_type.hpp"
 #include <cctype>
 #include <string>

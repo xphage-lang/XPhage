@@ -3,8 +3,8 @@
 // Phase 1-3 Complete: Control flow, types, events, systems
 // AeonCoreX Lab
 // ============================================================
-#include "../include/parser.hpp"
-#include "../../xphage_lexer/include/lexer.hpp"
+#include "parser.hpp"
+#include "lexer.hpp"
 #include <stdexcept>
 #include <iostream>
 #include <sstream>

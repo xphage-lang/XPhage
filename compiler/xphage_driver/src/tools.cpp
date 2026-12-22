@@ -1,8 +1,8 @@
 // ============================================================
 // xphage tools — fmt / doc / lsp (see tools.hpp for placement)
 // ============================================================
-#include "../include/tools.hpp"
-#include "../../xphage_interface/include/interface.hpp"
+#include "tools.hpp"
+#include "interface.hpp"
 #include "xphage/version.hpp"
 
 #include <algorithm>

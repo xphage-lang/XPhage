@@ -362,6 +362,33 @@ of the release notes, not an afterthought.
   total-order construction's irreflexivity
   hypothesis in those regimes — with no `sorry`.
 
+### Changed
+
+- Compiler structure: module boundaries are now
+  enforced rather than conventional — no global
+  CMake include directories, every module links
+  exactly the modules it uses, the shared
+  foundation headers (`xphage/ast.hpp`,
+  `xphage/ir.hpp`, …) are exposed through an
+  `xphage_foundation` hub target, and no relative
+  `../` includes remain under `compiler/`.
+  `scripts/check_module_boundaries.sh` gates this
+  in CI, including a 3,000-line cap per compiler
+  file: the six god files (`semantic_analyzer.cpp`
+  13,909 lines, the three codegens, `ir_lower.cpp`,
+  `interface.cpp`) are split by concern
+  (resolve/typecheck/trait/ownership/summaries/
+  capsule/loan-liveness, x86_64/AArch64 emission,
+  AST/XIL transpilation, LLVM codegen, lowering/
+  bounds-check elimination, pipeline/PGO/multi-file)
+  with internal state in per-module
+  `<module>_detail.hpp` headers, and
+  `xphage_middle` is documented as the hub
+  (typed IR + session state) in
+  `docs/compiler-structure.md`. No behaviour
+  change: the golden suite passes identically on
+  all three backends.
+
 ## [0.3.3] - 2026-12-18
 
 ### Added
