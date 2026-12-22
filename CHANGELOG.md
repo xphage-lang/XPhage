@@ -25,6 +25,40 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: plain-location discipline
+  derivation — the guarded plain package's
+  graph hypothesis is now derived from a
+  surface location classification (plain
+  normal data vs atomic communication;
+  Boehm & Adve, PLDI 2008; RC11, Lahav et
+  al., PLDI 2017; RA+NA split, Kaiser et
+  al., ECOOP 2017): a well-formed access's
+  mode is plain exactly at plain locations,
+  no well-formed program mixes plain and
+  non-plain accesses at one location, the
+  translated graph of a well-formed surface
+  program satisfies the plain-location
+  discipline (location 0 plain, for the
+  out-of-bounds default events; in-bounds
+  form unconditional), operational and
+  concurrent statement well-formedness is
+  preserved into every generated trace
+  including spawn/join children, a boolean
+  checker decides well-formedness exactly,
+  the guarded message-passing program meets
+  the discipline by derivation, a mixed
+  plain/release program is well-formed
+  under no classification and its graph
+  violates the discipline, and the guarded
+  package applies with the discipline
+  derived, not assumed.  The classification
+  is a surface model only: no parser or
+  semantic analysis yet shows the compiler
+  assigns/enforces it on real programs, no
+  aliasing, fence events still carry
+  location 0 in the concurrent graph, and
+  consistency/race-freedom/po totality
+  remain hypotheses — with no `sorry`.
 - Formal core: spawn/join and fences — a
   concurrent statement layer over the
   single-thread generation core (RC11 fence
