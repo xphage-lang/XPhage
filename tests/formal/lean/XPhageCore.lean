@@ -28105,5 +28105,948 @@ theorem frontend_example :
   exact ⟨_, regsC', traceC, mem', helab, hr, ht,
     hm⟩
 
+/- ── Optimization pipeline: folding, dead branches ──
+
+   The front end above elaborates raw programs
+   to the surface fragment and lowering takes
+   the surface fragment to the core form; both
+   were proved to add and remove no observable
+   behaviour.  The honest-scope notes named the
+   next gap: nothing modelled what an optimizer
+   may do between those two steps.  This
+   section models an optimization pipeline at
+   the same fragment scale and proves it
+   preserves observable behaviour exactly —
+   same trace, same final registers, same final
+   memory, in both directions — so the composed
+   path raw → surface → optimized surface →
+   core is again behaviour-exact.
+
+   Primary sources for the shape.  Mark N.
+   Wegman & F. Kenneth Zadeck, "Constant
+   propagation with conditional branches", ACM
+   Transactions on Programming Languages and
+   Systems 13(2), 1991: values proved constant
+   on all executions may be folded at compile
+   time, and a branch whose condition is a
+   known constant has only one executable edge,
+   so the other branch is dead.  The passes
+   below are that idea at fragment scale:
+   constant folding of literal arithmetic and
+   equality, the additive identity laws, and
+   elimination of a branch whose folded
+   condition is a literal — with the honest
+   limit that no dataflow analysis propagates
+   constants across statements, so only
+   constants already present in one expression
+   fold.  Ron Cytron, Jeanne Ferrante, Barry K.
+   Rosen, Mark N. Wegman & F. Kenneth Zadeck,
+   "Efficiently computing static single
+   assignment form and the control dependence
+   graph", ACM Transactions on Programming
+   Languages and Systems 13(4), 1991: SSA form
+   is the representation that makes such
+   optimizations sparse and efficient in a real
+   compiler.  No SSA form is modelled here —
+   the fragment's registers are already the
+   named slots sema assigned — so nothing here
+   shows the real pipeline's analyses; what is
+   proved is the correctness relation any such
+   pass must meet.  Xavier Leroy, "Formal
+   verification of a realistic compiler",
+   Communications of the ACM 52(7), 2009: a
+   verified compiler's passes are each proved
+   semantics-preserving and the proofs compose.
+   The pipeline below is that composition at
+   fragment scale: two passes, each proved to
+   preserve runs exactly, composed with each
+   other and with the front end and lowering.
+   The rules and proofs are written in this
+   file's own style; no code is taken from
+   those works.
+
+   Model.  `optFoldExpr` folds an expression
+   bottom-up: literal addition and equality
+   compute at compile time, `e + 0` and `0 + e`
+   simplify to `e`.  `optOp`/`optConc` run the
+   statement passes over the single-thread and
+   concurrent layers: expressions fold, an
+   if/else whose folded condition is a literal
+   keeps only the branch that literal selects
+   (the dead branch, with any accesses and
+   fences in it, is removed — it could never
+   execute), a bounded repeat of count zero
+   becomes skip, and sequencing with skip
+   drops the skip.  Fences, spawn/join and
+   every access statement keep their shape and
+   mode: the optimizer never removes, reorders
+   or re-modes a memory access that can
+   execute, which the trace equality below
+   states exactly.  `optPipeline` is two passes
+   of `optConc`, the pipeline shape: passes
+   compose, and each pass's preservation proof
+   is reused, not redone.
+
+   What is proved: folding preserves the value
+   of every expression in every register file
+   and never introduces a read of the reserved
+   scratch register; the statement passes
+   preserve runs exactly at both layers (a run
+   of the optimized program is a run of the
+   original with the same trace and final
+   state, and conversely, so optimization adds
+   and removes no observable behaviour);
+   optimization preserves the
+   never-reads-the-scratch discipline, so an
+   optimized elaborated program still meets
+   lowering's hypothesis by derivation; the
+   two-pass pipeline preserves runs exactly;
+   and the composed theorem: for a raw program
+   that elaborates under a reserving
+   environment, surface runs and lowered
+   optimized core runs have exactly the same
+   traces and final memory.
+
+   Honest scope.  This is a modelled pipeline
+   for the modelled fragment, not the real
+   optimizer: there is no SSA construction or
+   dataflow analysis (the Cytron et al.
+   representation and the full Wegman–Zadeck
+   sparse conditional constant propagation,
+   which propagates constants across statements
+   and through joins, are not modelled), no
+   copy propagation, dead-assignment
+   elimination (final registers are observable
+   in this model, so a dead assignment is not
+   removable here), inlining, loop-invariant
+   code motion, strength reduction or
+   instruction scheduling, no reordering of
+   accesses across fences or of any accesses
+   at all, and no register allocation beyond
+   the fragment's slot assignment.  Assembling
+   and linking, interleaving/scheduling, locks
+   and unbounded loops remain unmodelled.  No
+   whole-language or Rust-level claim is made;
+   the limitations section stays. -/
+
+/-- Smart addition for the optimizer: fold two
+    literals, apply the additive identity laws.
+    Dropping the other operand at `+ 0` is sound
+    here because fragment expressions are pure
+    and total; the value lemma below is the
+    proof obligation a real pass must meet. -/
+def optFoldAdd : OpExpr → OpExpr → OpExpr
+  | .lit m, .lit n => .lit (m + n)
+  | .lit 0, b => b
+  | a, .lit 0 => a
+  | a, b => .add a b
+
+/-- Smart equality for the optimizer: fold two
+    literals to the literal the equality test
+    would produce. -/
+def optFoldEq : OpExpr → OpExpr → OpExpr
+  | .lit m, .lit n =>
+      .lit (if m = n then 1 else 0)
+  | a, b => .eq a b
+
+/-- Bottom-up constant folding over fragment
+    expressions. -/
+def optFoldExpr : OpExpr → OpExpr
+  | .lit n => .lit n
+  | .reg r => .reg r
+  | .add a b =>
+      optFoldAdd (optFoldExpr a) (optFoldExpr b)
+  | .eq a b =>
+      optFoldEq (optFoldExpr a) (optFoldExpr b)
+
+theorem opEval_optFoldAdd (regs : OpRegs)
+    (a b : OpExpr) :
+    opEval regs (optFoldAdd a b) =
+      opEval regs a + opEval regs b := by
+  unfold optFoldAdd
+  split <;> simp_all [opEval]
+
+theorem opEval_optFoldEq (regs : OpRegs)
+    (a b : OpExpr) :
+    opEval regs (optFoldEq a b) =
+      opEval regs (.eq a b) := by
+  unfold optFoldEq
+  split <;> rfl
+
+/-- Folding preserves the value of every
+    expression in every register file. -/
+theorem opEval_optFoldExpr (regs : OpRegs)
+    (e : OpExpr) :
+    opEval regs (optFoldExpr e) =
+      opEval regs e := by
+  induction e with
+  | lit n => rfl
+  | reg r => rfl
+  | add a b iha ihb =>
+      simp only [optFoldExpr, opEval_optFoldAdd,
+        iha, ihb, opEval]
+  | eq a b iha ihb =>
+      simp only [optFoldExpr, opEval_optFoldEq,
+        opEval, iha, ihb]
+
+/-- Folding never introduces a read of the
+    reserved scratch register. -/
+theorem optFoldExpr_noTmp {tmp : Nat}
+    {e : OpExpr} (h : ExprNoTmp tmp e) :
+    ExprNoTmp tmp (optFoldExpr e) := by
+  induction e with
+  | lit n => trivial
+  | reg r => exact h
+  | add a b iha ihb =>
+      have ha := iha h.1
+      have hb := ihb h.2
+      unfold optFoldExpr optFoldAdd
+      split
+      · trivial
+      · exact hb
+      · exact ha
+      · exact ⟨ha, hb⟩
+  | eq a b iha ihb =>
+      have ha := iha h.1
+      have hb := ihb h.2
+      unfold optFoldExpr optFoldEq
+      split
+      · trivial
+      · exact ⟨ha, hb⟩
+
+/-- Sequencing with skip, optimized: a skip on
+    either side drops out. -/
+def optSeqSkip : OpStmt → OpStmt → OpStmt
+  | .skip, t => t
+  | t, .skip => t
+  | t1, t2 => .seq t1 t2
+
+/-- Branch selection after folding: a literal
+    condition keeps only the branch it selects;
+    any other condition keeps the if/else with
+    the folded condition. -/
+def optIf : OpExpr → OpStmt → OpStmt → OpStmt
+  | .lit 0, _, s2 => s2
+  | .lit (_ + 1), s1, _ => s1
+  | e, s1, s2 => .ifElse e s1 s2
+
+/-- The single-thread optimization pass. -/
+def optOp : OpStmt → OpStmt
+  | .skip => .skip
+  | .assign r e => .assign r (optFoldExpr e)
+  | .plainWrite loc e =>
+      .plainWrite loc (optFoldExpr e)
+  | .plainRead loc r => .plainRead loc r
+  | .acquireRead loc r => .acquireRead loc r
+  | .releaseWrite loc e =>
+      .releaseWrite loc (optFoldExpr e)
+  | .seq s1 s2 =>
+      optSeqSkip (optOp s1) (optOp s2)
+  | .ifElse e s1 s2 =>
+      optIf (optFoldExpr e) (optOp s1) (optOp s2)
+  | .repeatN 0 _ => .skip
+  | .repeatN (n + 1) s =>
+      .repeatN (n + 1) (optOp s)
+
+/-- A skip sequenced before a statement adds
+    nothing to its runs. -/
+theorem opRun_skip_seq_iff {tid : Nat}
+    {b : OpStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess} :
+    OpRun tid (.seq .skip b) regs mem trace
+        regs' mem' ↔
+      OpRun tid b regs mem trace regs' mem' := by
+  constructor
+  · intro h
+    cases h with
+    | seq h1 h2 =>
+        cases h1
+        simpa using h2
+  · intro h
+    have := OpRun.seq (tid := tid)
+      (s1 := .skip) (s2 := b) (regs := regs)
+      (regs1 := regs) (regs2 := regs')
+      (mem := mem) (mem1 := mem) (mem2 := mem')
+      (t1 := []) (t2 := trace) OpRun.skip h
+    simpa using this
+
+/-- A skip sequenced after a statement adds
+    nothing to its runs. -/
+theorem opRun_seq_skip_iff {tid : Nat}
+    {a : OpStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess} :
+    OpRun tid (.seq a .skip) regs mem trace
+        regs' mem' ↔
+      OpRun tid a regs mem trace regs' mem' := by
+  constructor
+  · intro h
+    cases h with
+    | seq h1 h2 =>
+        cases h2
+        simpa using h1
+  · intro h
+    have := OpRun.seq (tid := tid)
+      (s1 := a) (s2 := .skip) (regs := regs)
+      (regs1 := regs') (regs2 := regs')
+      (mem := mem) (mem1 := mem') (mem2 := mem')
+      (t1 := trace) (t2 := []) h OpRun.skip
+    simpa using this
+
+/-- Dropping a skip from a sequence preserves
+    runs exactly. -/
+theorem opRun_optSeqSkip_iff {tid : Nat}
+    {a b : OpStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess} :
+    OpRun tid (optSeqSkip a b) regs mem trace
+        regs' mem' ↔
+      OpRun tid (.seq a b) regs mem trace
+        regs' mem' := by
+  unfold optSeqSkip
+  split
+  · exact opRun_skip_seq_iff.symm
+  · exact opRun_seq_skip_iff.symm
+  · exact Iff.rfl
+
+/-- Selecting the branch a literal condition
+    picks preserves runs exactly: the removed
+    branch could never execute. -/
+theorem opRun_optIf_iff {tid : Nat}
+    {e : OpExpr} {a b : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess} :
+    OpRun tid (optIf e a b) regs mem trace
+        regs' mem' ↔
+      OpRun tid (.ifElse e a b) regs mem trace
+        regs' mem' := by
+  cases e with
+  | lit n =>
+      cases n with
+      | zero =>
+          constructor
+          · intro h
+            exact OpRun.ifElseBranch rfl h
+          · intro h
+            cases h with
+            | ifThen hne _ => exact absurd rfl hne
+            | ifElseBranch _ h2 => exact h2
+      | succ n =>
+          constructor
+          · intro h
+            exact OpRun.ifThen (by simp [opEval]) h
+          · intro h
+            cases h with
+            | ifThen _ h1 => exact h1
+            | ifElseBranch he _ =>
+                simp [opEval] at he
+  | reg r => simp only [optIf]
+  | add x y => simp only [optIf]
+  | eq x y => simp only [optIf]
+
+/-- Bounded repeat of an optimized body
+    preserves runs exactly, for every count. -/
+theorem opRun_repeatN_optOp_iff {tid : Nat}
+    {s : OpStmt}
+    (ih : ∀ {regs regs' : OpRegs}
+      {mem mem' : OpMem} {trace : List SurfAccess},
+      OpRun tid (optOp s) regs mem trace
+          regs' mem' ↔
+        OpRun tid s regs mem trace regs' mem')
+    (n : Nat) {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess} :
+    OpRun tid (.repeatN n (optOp s)) regs mem
+        trace regs' mem' ↔
+      OpRun tid (.repeatN n s) regs mem trace
+        regs' mem' := by
+  induction n generalizing regs mem trace
+      regs' mem' with
+  | zero =>
+      constructor <;> intro h <;> cases h <;>
+        exact OpRun.repeatZero
+  | succ n ihn =>
+      constructor
+      · intro h
+        cases h with
+        | repeatSucc h1 h2 =>
+            exact OpRun.repeatSucc (ih.mp h1)
+              (ihn.mp h2)
+      · intro h
+        cases h with
+        | repeatSucc h1 h2 =>
+            exact OpRun.repeatSucc (ih.mpr h1)
+              (ihn.mpr h2)
+
+/-- The single-thread pass preserves runs
+    exactly: same trace, same final registers,
+    same final memory, both directions. -/
+theorem opRun_optOp_iff {tid : Nat}
+    {s : OpStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess} :
+    OpRun tid (optOp s) regs mem trace
+        regs' mem' ↔
+      OpRun tid s regs mem trace regs' mem' := by
+  induction s generalizing regs mem trace
+      regs' mem' with
+  | skip => simp only [optOp]
+  | assign r e =>
+      constructor <;> intro h <;> cases h
+      · rw [opEval_optFoldExpr]
+        exact OpRun.assign
+      · rw [← opEval_optFoldExpr]
+        exact OpRun.assign
+  | plainWrite loc e =>
+      constructor <;> intro h <;> cases h
+      · rw [opEval_optFoldExpr]
+        exact OpRun.plainWrite
+      · rw [← opEval_optFoldExpr]
+        exact OpRun.plainWrite
+  | plainRead loc r => simp only [optOp]
+  | acquireRead loc r => simp only [optOp]
+  | releaseWrite loc e =>
+      constructor <;> intro h <;> cases h
+      · rw [opEval_optFoldExpr]
+        exact OpRun.releaseWrite
+      · rw [← opEval_optFoldExpr]
+        exact OpRun.releaseWrite
+  | seq s1 s2 ih1 ih2 =>
+      show OpRun tid
+          (optSeqSkip (optOp s1) (optOp s2))
+          regs mem trace regs' mem' ↔ _
+      rw [opRun_optSeqSkip_iff]
+      constructor
+      · intro h
+        cases h with
+        | seq h1 h2 =>
+            exact OpRun.seq (ih1.mp h1) (ih2.mp h2)
+      · intro h
+        cases h with
+        | seq h1 h2 =>
+            exact OpRun.seq (ih1.mpr h1) (ih2.mpr h2)
+  | ifElse e s1 s2 ih1 ih2 =>
+      show OpRun tid
+          (optIf (optFoldExpr e) (optOp s1)
+            (optOp s2)) regs mem trace regs' mem' ↔ _
+      rw [opRun_optIf_iff]
+      constructor
+      · intro h
+        cases h with
+        | ifThen hne h1 =>
+            refine OpRun.ifThen ?_ (ih1.mp h1)
+            rwa [opEval_optFoldExpr] at hne
+        | ifElseBranch he h2 =>
+            refine OpRun.ifElseBranch ?_ (ih2.mp h2)
+            rwa [opEval_optFoldExpr] at he
+      · intro h
+        cases h with
+        | ifThen hne h1 =>
+            refine OpRun.ifThen ?_ (ih1.mpr h1)
+            rwa [opEval_optFoldExpr]
+        | ifElseBranch he h2 =>
+            refine OpRun.ifElseBranch ?_ (ih2.mpr h2)
+            rwa [opEval_optFoldExpr]
+  | repeatN n s ih =>
+      cases n with
+      | zero =>
+          constructor <;> intro h <;> cases h
+          · exact OpRun.repeatZero
+          · exact OpRun.skip
+      | succ n =>
+          show OpRun tid
+              (.repeatN (n + 1) (optOp s))
+              regs mem trace regs' mem' ↔ _
+          exact opRun_repeatN_optOp_iff
+            (fun {regs regs' mem mem' trace} =>
+              ih (regs := regs) (regs' := regs')
+                (mem := mem) (mem' := mem')
+                (trace := trace))
+            (n + 1)
+
+/-- The pass preserves the
+    never-reads-the-scratch discipline,
+    single-thread layer. -/
+theorem optOp_noTmp {tmp : Nat} {s : OpStmt}
+    (h : OpNoTmp tmp s) :
+    OpNoTmp tmp (optOp s) := by
+  induction s with
+  | skip => trivial
+  | assign r e => exact optFoldExpr_noTmp h
+  | plainWrite loc e => exact optFoldExpr_noTmp h
+  | plainRead loc r => trivial
+  | acquireRead loc r => trivial
+  | releaseWrite loc e =>
+      exact optFoldExpr_noTmp h
+  | seq s1 s2 ih1 ih2 =>
+      have h1 := ih1 h.1
+      have h2 := ih2 h.2
+      show OpNoTmp tmp
+        (optSeqSkip (optOp s1) (optOp s2))
+      unfold optSeqSkip
+      split
+      · exact h2
+      · exact h1
+      · exact ⟨h1, h2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      have he := optFoldExpr_noTmp h.1
+      have h1 := ih1 h.2.1
+      have h2 := ih2 h.2.2
+      show OpNoTmp tmp
+        (optIf (optFoldExpr e) (optOp s1) (optOp s2))
+      unfold optIf
+      split
+      · exact h2
+      · exact h1
+      · exact ⟨he, h1, h2⟩
+  | repeatN n s ih =>
+      cases n with
+      | zero => trivial
+      | succ n => exact ih h
+
+/-- Sequencing with skip at the concurrent
+    layer: there is no skip statement, so the
+    only droppable sequence member is a base
+    skip. -/
+def optConcSeqSkip : ConcStmt → ConcStmt →
+    ConcStmt
+  | .base .skip, t => t
+  | t, .base .skip => t
+  | t1, t2 => .seq t1 t2
+
+/-- Branch selection at the concurrent layer. -/
+def optConcIf : OpExpr → ConcStmt → ConcStmt →
+    ConcStmt
+  | .lit 0, _, s2 => s2
+  | .lit (_ + 1), s1, _ => s1
+  | e, s1, s2 => .ifElse e s1 s2
+
+/-- The concurrent optimization pass: fences
+    and spawn/join keep their shape and mode. -/
+def optConc : ConcStmt → ConcStmt
+  | .base s => .base (optOp s)
+  | .fenceAcquire => .fenceAcquire
+  | .fenceRelease => .fenceRelease
+  | .fenceAcqRel => .fenceAcqRel
+  | .seq s1 s2 =>
+      optConcSeqSkip (optConc s1) (optConc s2)
+  | .ifElse e s1 s2 =>
+      optConcIf (optFoldExpr e) (optConc s1)
+        (optConc s2)
+  | .repeatN 0 _ => .base .skip
+  | .repeatN (n + 1) s =>
+      .repeatN (n + 1) (optConc s)
+  | .spawnJoin child s =>
+      .spawnJoin child (optConc s)
+
+/-- A base skip run is exactly the empty run. -/
+theorem concRun_base_skip_iff {tid : Nat}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List ConcAccess} :
+    ConcRun tid (.base .skip) regs mem trace
+        regs' mem' ↔
+      trace = [] ∧ regs' = regs ∧ mem' = mem := by
+  constructor
+  · intro h
+    cases h with
+    | base hbase =>
+        cases hbase
+        exact ⟨rfl, rfl, rfl⟩
+  · rintro ⟨rfl, rfl, rfl⟩
+    exact ConcRun.base OpRun.skip
+
+/-- A base skip sequenced before a concurrent
+    statement adds nothing to its runs. -/
+theorem concRun_baseSkip_seq_iff {tid : Nat}
+    {b : ConcStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List ConcAccess} :
+    ConcRun tid (.seq (.base .skip) b) regs mem
+        trace regs' mem' ↔
+      ConcRun tid b regs mem trace regs' mem' := by
+  constructor
+  · intro h
+    cases h with
+    | seq h1 h2 =>
+        obtain ⟨ht, hr, hm⟩ :=
+          concRun_base_skip_iff.mp h1
+        subst ht; subst hr; subst hm
+        simpa using h2
+  · intro h
+    have hskip : ConcRun tid (.base .skip)
+        regs mem [] regs mem :=
+      ConcRun.base OpRun.skip
+    have := ConcRun.seq hskip h
+    simpa using this
+
+/-- A base skip sequenced after a concurrent
+    statement adds nothing to its runs. -/
+theorem concRun_seq_baseSkip_iff {tid : Nat}
+    {a : ConcStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List ConcAccess} :
+    ConcRun tid (.seq a (.base .skip)) regs mem
+        trace regs' mem' ↔
+      ConcRun tid a regs mem trace regs' mem' := by
+  constructor
+  · intro h
+    cases h with
+    | seq h1 h2 =>
+        obtain ⟨ht, hr, hm⟩ :=
+          concRun_base_skip_iff.mp h2
+        subst ht; subst hr; subst hm
+        simpa using h1
+  · intro h
+    have hskip : ConcRun tid (.base .skip)
+        regs' mem' [] regs' mem' :=
+      ConcRun.base OpRun.skip
+    have := ConcRun.seq h hskip
+    simpa using this
+
+/-- Dropping a base skip from a concurrent
+    sequence preserves runs exactly. -/
+theorem concRun_optConcSeqSkip_iff {tid : Nat}
+    {a b : ConcStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List ConcAccess} :
+    ConcRun tid (optConcSeqSkip a b) regs mem
+        trace regs' mem' ↔
+      ConcRun tid (.seq a b) regs mem trace
+        regs' mem' := by
+  unfold optConcSeqSkip
+  split
+  · exact concRun_baseSkip_seq_iff.symm
+  · exact concRun_seq_baseSkip_iff.symm
+  · exact Iff.rfl
+
+/-- Selecting the branch a literal condition
+    picks preserves concurrent runs exactly. -/
+theorem concRun_optConcIf_iff {tid : Nat}
+    {e : OpExpr} {a b : ConcStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List ConcAccess} :
+    ConcRun tid (optConcIf e a b) regs mem trace
+        regs' mem' ↔
+      ConcRun tid (.ifElse e a b) regs mem trace
+        regs' mem' := by
+  cases e with
+  | lit n =>
+      cases n with
+      | zero =>
+          constructor
+          · intro h
+            exact ConcRun.ifElseBranch rfl h
+          · intro h
+            cases h with
+            | ifThen hne _ => exact absurd rfl hne
+            | ifElseBranch _ h2 => exact h2
+      | succ n =>
+          constructor
+          · intro h
+            exact ConcRun.ifThen (by simp [opEval]) h
+          · intro h
+            cases h with
+            | ifThen _ h1 => exact h1
+            | ifElseBranch he _ =>
+                simp [opEval] at he
+  | reg r => simp only [optConcIf]
+  | add x y => simp only [optConcIf]
+  | eq x y => simp only [optConcIf]
+
+/-- Bounded repeat of an optimized concurrent
+    body preserves runs exactly. -/
+theorem concRun_repeatN_optConc_iff {tid : Nat}
+    {s : ConcStmt}
+    (ih : ∀ {regs regs' : OpRegs}
+      {mem mem' : OpMem} {trace : List ConcAccess},
+      ConcRun tid (optConc s) regs mem trace
+          regs' mem' ↔
+        ConcRun tid s regs mem trace regs' mem')
+    (n : Nat) {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List ConcAccess} :
+    ConcRun tid (.repeatN n (optConc s)) regs mem
+        trace regs' mem' ↔
+      ConcRun tid (.repeatN n s) regs mem trace
+        regs' mem' := by
+  induction n generalizing regs mem trace
+      regs' mem' with
+  | zero =>
+      constructor <;> intro h <;> cases h <;>
+        exact ConcRun.repeatZero
+  | succ n ihn =>
+      constructor
+      · intro h
+        cases h with
+        | repeatSucc h1 h2 =>
+            exact ConcRun.repeatSucc (ih.mp h1)
+              (ihn.mp h2)
+      · intro h
+        cases h with
+        | repeatSucc h1 h2 =>
+            exact ConcRun.repeatSucc (ih.mpr h1)
+              (ihn.mpr h2)
+
+/-- The concurrent pass preserves runs exactly:
+    same trace (accesses, fences, spawn/join
+    markers, in order), same final registers,
+    same final memory, both directions.  The
+    optimizer removes no executable access and
+    reorders none. -/
+theorem concRun_optConc_iff {tid : Nat}
+    {s : ConcStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List ConcAccess} :
+    ConcRun tid (optConc s) regs mem trace
+        regs' mem' ↔
+      ConcRun tid s regs mem trace regs' mem' := by
+  induction s generalizing tid regs mem trace
+      regs' mem' with
+  | base s =>
+      constructor
+      · intro h
+        cases h with
+        | base hbase =>
+            exact ConcRun.base
+              (opRun_optOp_iff.mp hbase)
+      · intro h
+        cases h with
+        | base hbase =>
+            exact ConcRun.base
+              (opRun_optOp_iff.mpr hbase)
+  | fenceAcquire => simp only [optConc]
+  | fenceRelease => simp only [optConc]
+  | fenceAcqRel => simp only [optConc]
+  | seq s1 s2 ih1 ih2 =>
+      show ConcRun tid
+          (optConcSeqSkip (optConc s1) (optConc s2))
+          regs mem trace regs' mem' ↔ _
+      rw [concRun_optConcSeqSkip_iff]
+      constructor
+      · intro h
+        cases h with
+        | seq h1 h2 =>
+            exact ConcRun.seq (ih1.mp h1) (ih2.mp h2)
+      · intro h
+        cases h with
+        | seq h1 h2 =>
+            exact ConcRun.seq (ih1.mpr h1)
+              (ih2.mpr h2)
+  | ifElse e s1 s2 ih1 ih2 =>
+      show ConcRun tid
+          (optConcIf (optFoldExpr e) (optConc s1)
+            (optConc s2)) regs mem trace regs' mem'
+          ↔ _
+      rw [concRun_optConcIf_iff]
+      constructor
+      · intro h
+        cases h with
+        | ifThen hne h1 =>
+            refine ConcRun.ifThen ?_ (ih1.mp h1)
+            rwa [opEval_optFoldExpr] at hne
+        | ifElseBranch he h2 =>
+            refine ConcRun.ifElseBranch ?_
+              (ih2.mp h2)
+            rwa [opEval_optFoldExpr] at he
+      · intro h
+        cases h with
+        | ifThen hne h1 =>
+            refine ConcRun.ifThen ?_ (ih1.mpr h1)
+            rwa [opEval_optFoldExpr]
+        | ifElseBranch he h2 =>
+            refine ConcRun.ifElseBranch ?_
+              (ih2.mpr h2)
+            rwa [opEval_optFoldExpr]
+  | repeatN n s ih =>
+      cases n with
+      | zero =>
+          constructor
+          · intro h
+            obtain ⟨ht, hr, hm⟩ :=
+              concRun_base_skip_iff.mp h
+            subst ht; subst hr; subst hm
+            exact ConcRun.repeatZero
+          · intro h
+            cases h
+            exact ConcRun.base OpRun.skip
+      | succ n =>
+          show ConcRun tid
+              (.repeatN (n + 1) (optConc s))
+              regs mem trace regs' mem' ↔ _
+          exact concRun_repeatN_optConc_iff
+            (fun {regs regs' mem mem' trace} =>
+              ih (tid := tid) (regs := regs)
+                (regs' := regs') (mem := mem)
+                (mem' := mem') (trace := trace))
+            (n + 1)
+  | spawnJoin child s ih =>
+      constructor
+      · intro h
+        cases h with
+        | spawnJoin hchild =>
+            exact ConcRun.spawnJoin (ih.mp hchild)
+      · intro h
+        cases h with
+        | spawnJoin hchild =>
+            exact ConcRun.spawnJoin (ih.mpr hchild)
+
+/-- The concurrent pass preserves the
+    never-reads-the-scratch discipline, so an
+    optimized program still meets lowering's
+    hypothesis. -/
+theorem optConc_noTmp {tmp : Nat} {s : ConcStmt}
+    (h : ConcNoTmp tmp s) :
+    ConcNoTmp tmp (optConc s) := by
+  induction s with
+  | base s => exact optOp_noTmp h
+  | fenceAcquire => trivial
+  | fenceRelease => trivial
+  | fenceAcqRel => trivial
+  | seq s1 s2 ih1 ih2 =>
+      have h1 := ih1 h.1
+      have h2 := ih2 h.2
+      show ConcNoTmp tmp
+        (optConcSeqSkip (optConc s1) (optConc s2))
+      unfold optConcSeqSkip
+      split
+      · exact h2
+      · exact h1
+      · exact ⟨h1, h2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      have he := optFoldExpr_noTmp h.1
+      have h1 := ih1 h.2.1
+      have h2 := ih2 h.2.2
+      show ConcNoTmp tmp
+        (optConcIf (optFoldExpr e) (optConc s1)
+          (optConc s2))
+      unfold optConcIf
+      split
+      · exact h2
+      · exact h1
+      · exact ⟨he, h1, h2⟩
+  | repeatN n s ih =>
+      cases n with
+      | zero => trivial
+      | succ n => exact ih h
+  | spawnJoin child s ih => exact ih h
+
+/-- The optimization pipeline: two passes of
+    the concurrent optimizer.  Passes compose;
+    each pass's preservation proof is reused. -/
+def optPipeline (s : ConcStmt) : ConcStmt :=
+  optConc (optConc s)
+
+/-- The pipeline preserves runs exactly. -/
+theorem concRun_optPipeline_iff {tid : Nat}
+    {s : ConcStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List ConcAccess} :
+    ConcRun tid (optPipeline s) regs mem trace
+        regs' mem' ↔
+      ConcRun tid s regs mem trace regs' mem' :=
+  concRun_optConc_iff.trans concRun_optConc_iff
+
+/-- The pipeline preserves the
+    never-reads-the-scratch discipline. -/
+theorem optPipeline_noTmp {tmp : Nat}
+    {s : ConcStmt} (h : ConcNoTmp tmp s) :
+    ConcNoTmp tmp (optPipeline s) :=
+  optConc_noTmp (optConc_noTmp h)
+
+/-- A concrete program through the pipeline:
+    the condition `1 + 2` folds to a literal, so
+    the dead plain write of 7 is removed, the
+    release fence and the spawn/join keep their
+    shape, and the child's acquire read remains.
+    The optimized program is exactly the
+    expected one, and its run trace is the
+    original program's trace. -/
+theorem optPipeline_example :
+    optPipeline
+        (.seq
+          (.ifElse (.add (.lit 1) (.lit 2))
+            (.base (.plainWrite 0 (.lit 1)))
+            (.base (.plainWrite 0 (.lit 7))))
+          (.seq .fenceRelease
+            (.spawnJoin 1
+              (.base (.acquireRead 0 0))))) =
+      .seq (.base (.plainWrite 0 (.lit 1)))
+        (.seq .fenceRelease
+          (.spawnJoin 1
+            (.base (.acquireRead 0 0)))) ∧
+    ∃ regs' mem',
+      ConcRun 0
+        (optPipeline
+          (.seq
+            (.ifElse (.add (.lit 1) (.lit 2))
+              (.base (.plainWrite 0 (.lit 1)))
+              (.base (.plainWrite 0 (.lit 7))))
+            (.seq .fenceRelease
+              (.spawnJoin 1
+                (.base (.acquireRead 0 0))))))
+        (fun _ => 0) (fun _ => 0)
+        [.surf (.plainWrite 0 0 1),
+          .fenceRelease 0, .spawn 0 1,
+          .surf (.acquireRead 1 0 1), .join 0 1]
+        regs' mem' ∧ mem' 0 = 1 := by
+  refine ⟨rfl, ?_⟩
+  have hrun : ConcRun 0
+      (.seq (.base (.plainWrite 0 (.lit 1)))
+        (.seq .fenceRelease
+          (.spawnJoin 1
+            (.base (.acquireRead 0 0)))))
+      (fun _ => 0) (fun _ => 0)
+      [.surf (.plainWrite 0 0 1),
+        .fenceRelease 0, .spawn 0 1,
+        .surf (.acquireRead 1 0 1), .join 0 1]
+      (fun _ => 0)
+      (opUpdate (fun _ => 0) 0 1) := by
+    refine ConcRun.seq
+      (regs1 := fun _ => 0)
+      (mem1 := opUpdate (fun _ => 0) 0 1)
+      (t1 := [.surf (.plainWrite 0 0 1)])
+      (t2 := [.fenceRelease 0, .spawn 0 1,
+        .surf (.acquireRead 1 0 1), .join 0 1])
+      ?_ ?_
+    · exact ConcRun.base OpRun.plainWrite
+    · refine ConcRun.seq
+        (regs1 := fun _ => 0)
+        (mem1 := opUpdate (fun _ => 0) 0 1)
+        (t1 := [.fenceRelease 0])
+        (t2 := [.spawn 0 1,
+          .surf (.acquireRead 1 0 1), .join 0 1])
+        ?_ ?_
+      · exact ConcRun.fenceRelease
+      · refine ConcRun.spawnJoin
+          (regsChild := opUpdate (fun _ => 0) 0 1)
+          (t := [.surf (.acquireRead 1 0 1)]) ?_
+        exact ConcRun.base
+          (OpRun.acquireRead (v := 1))
+  exact ⟨_, _, hrun, by simp [opUpdate]⟩
+
+/-- The composed pipeline theorem: a raw
+    program that elaborates under a reserving
+    environment has surface runs exactly when
+    the lowering of its optimized form has core
+    runs, with the same trace and the same final
+    memory.  The whole path raw → surface →
+    optimized surface → core adds and removes no
+    observable behaviour, and the
+    reserved-register hypothesis is discharged
+    by elaboration and preserved by the
+    optimizer, not assumed of the raw program. -/
+theorem frontend_opt_lower_trace_iff
+    {tmp tid : Nat} {env : SemaEnv}
+    (hres : SemaEnvReserves tmp env)
+    {s : RawConc} {s' : ConcStmt}
+    (helab : elabConc env s = some s')
+    {regs : OpRegs} {mem mem' : OpMem}
+    {trace : List ConcAccess} :
+    (∃ regs', ConcRun tid s' regs mem trace
+      regs' mem') ↔
+    (∃ regsC' traceC,
+      CoreRun tid (lowerConc tmp (optPipeline s'))
+        regs mem traceC regsC' mem' ∧
+      traceC.map coreToConc = trace) := by
+  have hno := optPipeline_noTmp
+    (elabConc_noTmp hres helab)
+  constructor
+  · rintro ⟨regs', hrun⟩
+    exact (lowerConc_trace_iff hno).mp
+      ⟨regs', concRun_optPipeline_iff.mpr hrun⟩
+  · intro h
+    obtain ⟨regs', hrun⟩ :=
+      (lowerConc_trace_iff hno).mpr h
+    exact ⟨regs', concRun_optPipeline_iff.mp hrun⟩
 
 end XPhageCore
