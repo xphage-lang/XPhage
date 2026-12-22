@@ -25,6 +25,32 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: operational generation and
+  control flow — a big-step semantics
+  (Plotkin 1981; Kahn 1987) for one thread
+  (expressions over registers, plain/acquire
+  reads, plain/release writes, sequencing,
+  value-dependent if/else, bounded repeat)
+  generates surface-access traces, reads
+  observing arbitrary candidate values in the
+  Batty et al. (POPL 2011) sense; every
+  generated access carries the thread id and
+  is never a fence, relaxed or SC, sequencing
+  and repeat append traces, branches run
+  exactly the side the condition selects, a
+  generated trace fed to the surface-to-graph
+  translation has well-formed program order
+  respecting trace order with every access an
+  event, the guarded flag program's data read
+  exists exactly when the flag read observes
+  1, and a plain write then plain read has a
+  coherent run observing the written value.
+  Single-thread fragment only: interleaving/
+  scheduling, `rf`/`mo` generation from an
+  interleaving, spawn/join, fences, unbounded
+  loops/divergence, parser/sema and
+  full-surface lowering are not modelled —
+  with no `sorry`.
 - Formal core: mixed surface discipline DRF-SC
   settled — candidate acyclicity proved
   underivable for plain/acquire/release/acqRel
