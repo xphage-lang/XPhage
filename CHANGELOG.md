@@ -25,6 +25,45 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: ownership semantic-analysis fragment —
+  the qualifier lattice (`own`/`mut_ref`/`ref`/plain
+  value, downgrades to `ref`, `ref` to `mut_ref` as
+  XP3003 and `ref`/`mut_ref` to `own` as XP3006), the
+  stored-borrow check XP3007 over type shapes (forge
+  field, enum payload, generic argument and tuple
+  element are stored positions rejecting a borrow,
+  parameter/return/local-binding boundaries accept a
+  top-level `ref`/`mut_ref`, and a closure type re-opens
+  the boundary for its own parameter and return), and a
+  statement-level mode-flow checker with value semantics
+  by default (plain copy leaves the source live, only a
+  move into `own` moves it), live/moved state, parameter
+  provenance for borrow returns (XP3005), and live
+  shared/mutable borrows, mirroring
+  `compiler/xphage_sema` (Jung, Jourdan, Krebbers &
+  Dreyer, RustBelt, POPL 2018, on exclusive mutable
+  ownership and aliasing XOR mutability; Weiss et al.,
+  Oxide, arXiv:1903.00982, on source-level borrow
+  checking): qualifier-flow rejection is exactly the
+  XP3003/XP3006 diagnostic, the stored-borrow check is
+  sound and complete against its judgement in both
+  positions, every accepted step and every accepted
+  program (and prefix) maintains aliasing XOR
+  mutability — no simultaneous mutable alias — an
+  accepted mutable borrow is the only live borrow of
+  its origin, an accepted write is never through a
+  `ref`, an accepted move into `own` is never of
+  borrowed storage, and an accepted borrow return
+  aliases a borrowed parameter.  Modelled fragment
+  only: no place paths or partial moves, borrow
+  invalidation or loan liveness, capsule escape, region
+  inference, generics, closure capture of borrows, or
+  the rest of semantic analysis, and nothing shows the
+  C++ analyser emits this shape; fuller optimization
+  (copy propagation rest, dead-assignment elimination,
+  inlining, LICM, scheduling, full SCCP) remains, this
+  is not a whole-language or Rust-level claim, and the
+  limitations section stays — with no `sorry`.
 - Formal core: real lexer tokenisation and Pratt
   grammar fragment — the exact 83-word keyword table,
   word/identifier maximal munch, decimal/hex/binary

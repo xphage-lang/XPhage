@@ -36633,4 +36633,934 @@ theorem parseProgramSource_deterministic {s : String}
   h1.symm.trans h2
 
 
+
+/- ── Ownership sema core: qualifier flow, stored borrows,
+   and aliasing-XOR-mutability ──
+
+   Research grounding (ideas in XPhage's own form, no code
+   copied): Jung, Jourdan, Krebbers & Dreyer, "RustBelt",
+   POPL 2018 — ownership as a uniquely held capability:
+   a mutable reference is exclusive, shared references are
+   read-only and duplicable, and ownership transfer makes
+   the source unusable.  Weiss, Gierczak, Patterson,
+   Matsakis & Ahmed, "Oxide: The Essence of Rust",
+   arXiv:1903.00982 — a source-level borrow checker whose
+   accepted programs maintain exactly that discipline.
+   The rules below mirror the real semantic analyser
+   (compiler/xphage_sema): the qualifier lattice
+   `own`/`mut_ref`/`ref`/plain value with downgrades to
+   `ref`, `ref` to `mut_ref` as XP3003 and
+   `ref`/`mut_ref` to `own` as XP3006
+   (`check_qualifier_flow`), borrow-return provenance
+   XP3005 (`ref_origin_of`: a returned borrow must alias
+   a `ref`/`mut_ref` parameter, not a local or a copy),
+   borrowed-storage-into-`own` XP3006
+   (`borrowed_origin_of`), and stored borrows XP3007
+   (`validate_type_string`: a top-level `ref`/`mut_ref`
+   is a passing/binding qualifier at a boundary, while
+   stored positions — forge field, enum payload, generic
+   argument, tuple element — reject it, and a closure
+   type re-opens the boundary for its own parameter and
+   return).  This sits beside the earlier ownership
+   checker core (XP3001/XP3002/XP3004), partial-move and
+   XP3008 invalidation cores; it does not repeat them.
+
+   Coverage, honestly: qualifier flow between the four
+   qualifiers, stored-borrow checking over a type-shape
+   fragment, and a statement-level mode-flow checker over
+   bindings with live/moved state, parameter provenance
+   and live shared/mutable borrows, proving that accepted
+   programs maintain aliasing-XOR-mutability and that
+   each rejected shape is rejected for its stated code.
+   Not modelled: place paths and partial moves (the
+   earlier core), borrow invalidation and loan liveness
+   (XP3008/XP3020 cores), capsule escape XP3009, region
+   inference, generics, closures capturing borrows, and
+   the rest of semantic analysis (types, names, calls).
+   Nothing here shows the C++ analyser emits this shape;
+   this is a mechanised model of the stated fragment,
+   not a whole-language or Rust-level claim, and the
+   limitations section stays. -/
+
+/-- Ownership qualifier of a binding or sink.  Plain is
+    value semantics: the default, no annotation. -/
+inductive Qual where
+  | plain | own | ref | mutRef
+  deriving DecidableEq, Repr
+
+/-- Qualifier flow: may a value with qualifier `have` flow
+    into a sink declared `want`?  `own`/`mut_ref` downgrade
+    to `ref`; a plain sink copies from anything; a `ref`
+    sink borrows anything; a `mut_ref` sink needs mutable
+    or owned storage, never a shared `ref`; an `own` sink
+    needs owned or plain storage, never borrowed storage. -/
+def flowOk : Qual → Qual → Bool
+  | .plain, _ => true
+  | .ref, _ => true
+  | .mutRef, .ref => false
+  | .mutRef, _ => true
+  | .own, .ref => false
+  | .own, .mutRef => false
+  | .own, _ => true
+
+/-- The diagnostic for a rejected flow: XP3003 for
+    `ref` upgraded to `mut_ref`, XP3006 for borrowed
+    storage moved into `own`. -/
+def flowDiag : Qual → Qual → Option Nat
+  | .mutRef, .ref => some 3003
+  | .own, .ref => some 3006
+  | .own, .mutRef => some 3006
+  | _, _ => none
+
+theorem flowOk_false_iff_diag (want src : Qual) :
+    flowOk want src = false ↔ flowDiag want src ≠ none := by
+  cases want <;> cases src <;> simp [flowOk, flowDiag]
+
+theorem flowOk_ref_downgrade (src : Qual) :
+    flowOk .ref src = true := by cases src <;> rfl
+
+theorem flowOk_plain_copy (src : Qual) :
+    flowOk .plain src = true := by cases src <;> rfl
+
+theorem flowDiag_mutRef_ref :
+    flowDiag .mutRef .ref = some 3003 := rfl
+
+theorem flowDiag_own_borrowed :
+    flowDiag .own .ref = some 3006 ∧
+    flowDiag .own .mutRef = some 3006 := ⟨rfl, rfl⟩
+
+/-- Type shapes for the stored-borrow check.  `field`,
+    `payload`, `genericArg` and `tupleElem` are the stored
+    positions of the real checker; `closure` re-opens the
+    boundary for its parameter and return shapes. -/
+inductive OwnTy where
+  | scalar
+  | pair (a b : OwnTy)
+  | vecOf (t : OwnTy)
+  | mapOf (k v : OwnTy)
+  | ownOf (t : OwnTy)
+  | refOf (t : OwnTy)
+  | mutRefOf (t : OwnTy)
+  | field (t : OwnTy)
+  | payload (t : OwnTy)
+  | genericArg (t : OwnTy)
+  | tupleElem (t : OwnTy)
+  | closure (param ret : OwnTy)
+  deriving DecidableEq, Repr
+
+/- No borrow in a stored position, as a judgement. -/
+mutual
+inductive NoStoredBorrow : OwnTy → Prop where
+  | scalar : NoStoredBorrow .scalar
+  | pair {a b} : NoStoredBorrow a → NoStoredBorrow b →
+      NoStoredBorrow (.pair a b)
+  | vecOf {t} : NoStoredBorrow t → NoStoredBorrow (.vecOf t)
+  | mapOf {k v} : NoStoredBorrow k → NoStoredBorrow v →
+      NoStoredBorrow (.mapOf k v)
+  | ownOf {t} : NoStoredBorrow t → NoStoredBorrow (.ownOf t)
+  | field {t} : NoStoredBorrow t → NoStoredBorrow (.field t)
+  | payload {t} : NoStoredBorrow t →
+      NoStoredBorrow (.payload t)
+  | genericArg {t} : NoStoredBorrow t →
+      NoStoredBorrow (.genericArg t)
+  | tupleElem {t} : NoStoredBorrow t →
+      NoStoredBorrow (.tupleElem t)
+  | closure {p r} : BoundaryOkProp p → BoundaryOkProp r →
+      NoStoredBorrow (.closure p r)
+
+inductive BoundaryOkProp : OwnTy → Prop where
+  | refOf {t} : NoStoredBorrow t →
+      BoundaryOkProp (.refOf t)
+  | mutRefOf {t} : NoStoredBorrow t →
+      BoundaryOkProp (.mutRefOf t)
+  | stored {t} : NoStoredBorrow t → BoundaryOkProp t
+end
+
+/- The executable stored-borrow check (XP3007), mirroring
+    `validate_type_string` with `borrow_boundary = false`,
+    and the boundary check: a top-level `ref`/`mut_ref`
+    qualifier is allowed, its contents are stored. -/
+mutual
+def storedOk : OwnTy → Bool
+  | .scalar => true
+  | .pair a b => storedOk a && storedOk b
+  | .vecOf t => storedOk t
+  | .mapOf k v => storedOk k && storedOk v
+  | .ownOf t => storedOk t
+  | .refOf _ => false
+  | .mutRefOf _ => false
+  | .field t => storedOk t
+  | .payload t => storedOk t
+  | .genericArg t => storedOk t
+  | .tupleElem t => storedOk t
+  | .closure p r => boundaryOk p && boundaryOk r
+
+def boundaryOk : OwnTy → Bool
+  | .refOf t => storedOk t
+  | .mutRefOf t => storedOk t
+  | t => storedOk t
+end
+
+/-- Soundness and completeness of the stored-borrow check
+    against the judgement, in both positions. -/
+theorem storedOk_iff :
+    ∀ t : OwnTy,
+      (storedOk t = true ↔ NoStoredBorrow t) ∧
+      (boundaryOk t = true ↔ BoundaryOkProp t) := by
+  intro t
+  induction t with
+  | scalar =>
+      refine ⟨?_, ?_⟩ <;> simp only [storedOk, boundaryOk]
+      · constructor
+        · intro _; exact .scalar
+        · intro _; trivial
+      · constructor
+        · intro _; exact .stored .scalar
+        · intro _; trivial
+  | pair a b iha ihb =>
+      refine ⟨?_, ?_⟩ <;>
+        simp only [storedOk, boundaryOk, Bool.and_eq_true]
+      · constructor
+        · rintro ⟨ha, hb⟩
+          exact .pair (iha.1.mp ha) (ihb.1.mp hb)
+        · intro h
+          cases h with
+          | pair ha hb => exact ⟨iha.1.mpr ha, ihb.1.mpr hb⟩
+      · constructor
+        · rintro ⟨ha, hb⟩
+          exact .stored (.pair (iha.1.mp ha) (ihb.1.mp hb))
+        · intro h
+          cases h with
+          | stored h =>
+              cases h with
+              | pair ha hb => exact ⟨iha.1.mpr ha, ihb.1.mpr hb⟩
+  | vecOf t ih =>
+      refine ⟨?_, ?_⟩ <;> simp only [storedOk, boundaryOk]
+      · constructor
+        · intro h; exact .vecOf (ih.1.mp h)
+        · intro h; cases h with | vecOf h => exact ih.1.mpr h
+      · constructor
+        · intro h; exact .stored (.vecOf (ih.1.mp h))
+        · intro h
+          cases h with
+          | stored h =>
+              cases h with | vecOf h => exact ih.1.mpr h
+  | mapOf k v ihk ihv =>
+      refine ⟨?_, ?_⟩ <;>
+        simp only [storedOk, boundaryOk, Bool.and_eq_true]
+      · constructor
+        · rintro ⟨hk, hv⟩
+          exact .mapOf (ihk.1.mp hk) (ihv.1.mp hv)
+        · intro h
+          cases h with
+          | mapOf hk hv => exact ⟨ihk.1.mpr hk, ihv.1.mpr hv⟩
+      · constructor
+        · rintro ⟨hk, hv⟩
+          exact .stored (.mapOf (ihk.1.mp hk) (ihv.1.mp hv))
+        · intro h
+          cases h with
+          | stored h =>
+              cases h with
+              | mapOf hk hv =>
+                  exact ⟨ihk.1.mpr hk, ihv.1.mpr hv⟩
+  | ownOf t ih =>
+      refine ⟨?_, ?_⟩ <;> simp only [storedOk, boundaryOk]
+      · constructor
+        · intro h; exact .ownOf (ih.1.mp h)
+        · intro h; cases h with | ownOf h => exact ih.1.mpr h
+      · constructor
+        · intro h; exact .stored (.ownOf (ih.1.mp h))
+        · intro h
+          cases h with
+          | stored h =>
+              cases h with | ownOf h => exact ih.1.mpr h
+  | refOf t ih =>
+      refine ⟨?_, ?_⟩ <;> simp only [storedOk, boundaryOk]
+      · constructor
+        · intro h; cases h
+        · intro h; cases h
+      · constructor
+        · intro h; exact .refOf (ih.1.mp h)
+        · intro h
+          cases h with
+          | refOf h => exact ih.1.mpr h
+          | stored h => cases h
+  | mutRefOf t ih =>
+      refine ⟨?_, ?_⟩ <;> simp only [storedOk, boundaryOk]
+      · constructor
+        · intro h; cases h
+        · intro h; cases h
+      · constructor
+        · intro h; exact .mutRefOf (ih.1.mp h)
+        · intro h
+          cases h with
+          | mutRefOf h => exact ih.1.mpr h
+          | stored h => cases h
+  | field t ih =>
+      refine ⟨?_, ?_⟩ <;> simp only [storedOk, boundaryOk]
+      · constructor
+        · intro h; exact .field (ih.1.mp h)
+        · intro h; cases h with | field h => exact ih.1.mpr h
+      · constructor
+        · intro h; exact .stored (.field (ih.1.mp h))
+        · intro h
+          cases h with
+          | stored h =>
+              cases h with | field h => exact ih.1.mpr h
+  | payload t ih =>
+      refine ⟨?_, ?_⟩ <;> simp only [storedOk, boundaryOk]
+      · constructor
+        · intro h; exact .payload (ih.1.mp h)
+        · intro h
+          cases h with | payload h => exact ih.1.mpr h
+      · constructor
+        · intro h; exact .stored (.payload (ih.1.mp h))
+        · intro h
+          cases h with
+          | stored h =>
+              cases h with | payload h => exact ih.1.mpr h
+  | genericArg t ih =>
+      refine ⟨?_, ?_⟩ <;> simp only [storedOk, boundaryOk]
+      · constructor
+        · intro h; exact .genericArg (ih.1.mp h)
+        · intro h
+          cases h with | genericArg h => exact ih.1.mpr h
+      · constructor
+        · intro h; exact .stored (.genericArg (ih.1.mp h))
+        · intro h
+          cases h with
+          | stored h =>
+              cases h with | genericArg h => exact ih.1.mpr h
+  | tupleElem t ih =>
+      refine ⟨?_, ?_⟩ <;> simp only [storedOk, boundaryOk]
+      · constructor
+        · intro h; exact .tupleElem (ih.1.mp h)
+        · intro h
+          cases h with | tupleElem h => exact ih.1.mpr h
+      · constructor
+        · intro h; exact .stored (.tupleElem (ih.1.mp h))
+        · intro h
+          cases h with
+          | stored h =>
+              cases h with | tupleElem h => exact ih.1.mpr h
+  | closure p r ihp ihr =>
+      refine ⟨?_, ?_⟩ <;>
+        simp only [storedOk, boundaryOk, Bool.and_eq_true]
+      · constructor
+        · rintro ⟨hp, hr⟩
+          exact .closure (ihp.2.mp hp) (ihr.2.mp hr)
+        · intro h
+          cases h with
+          | closure hp hr =>
+              exact ⟨ihp.2.mpr hp, ihr.2.mpr hr⟩
+      · constructor
+        · rintro ⟨hp, hr⟩
+          exact .stored (.closure (ihp.2.mp hp) (ihr.2.mp hr))
+        · intro h
+          cases h with
+          | stored h =>
+              cases h with
+              | closure hp hr =>
+                  exact ⟨ihp.2.mpr hp, ihr.2.mpr hr⟩
+
+/-- XP3007 shapes: a borrow in a stored position is
+    rejected, the same borrow at a boundary is accepted,
+    and a closure type re-opens the boundary. -/
+example : storedOk (.field (.refOf .scalar)) = false := by
+  simp [storedOk]
+example : boundaryOk (.refOf .scalar) = true := by
+  simp [boundaryOk, storedOk]
+example : storedOk (.closure (.refOf .scalar)
+    (.mutRefOf .scalar)) = true := by
+  simp [storedOk, boundaryOk]
+example : boundaryOk (.refOf (.field (.refOf .scalar))) =
+    false := by simp [boundaryOk, storedOk]
+example : storedOk (.vecOf (.genericArg (.mutRefOf .scalar))) =
+    false := by simp [storedOk]
+
+
+/-- One binding in the mode-flow checker: qualifier,
+    live/moved state, whether it is a parameter, and the
+    origin it borrows from (`none`: storage owned here). -/
+structure SemaBinding where
+  qual : Qual
+  live : Bool
+  isParam : Bool
+  origin : Option Nat
+  deriving DecidableEq, Repr
+
+/-- Checker state: bindings by id (newest first, so a
+    moved/reinitialised binding shadows its earlier self)
+    and live borrows as (origin id, is-mutable) pairs. -/
+structure SemaState where
+  bindings : List (Nat × SemaBinding)
+  borrows : List (Nat × Bool)
+  deriving DecidableEq, Repr
+
+def semaLookup (st : SemaState) (id : Nat) : Option SemaBinding :=
+  st.bindings.lookup id
+
+/-- The storage a binding ultimately borrows: its origin
+    when it is itself a borrow, otherwise itself. -/
+def semaOrigin (id : Nat) (b : SemaBinding) : Nat :=
+  b.origin.getD id
+
+def anyBorrowOf (origin : Nat) (borrows : List (Nat × Bool)) :
+    Bool :=
+  borrows.any (fun b => b.1 == origin)
+
+def anyMutBorrowOf (origin : Nat)
+    (borrows : List (Nat × Bool)) : Bool :=
+  borrows.any (fun b => b.1 == origin && b.2)
+
+/-- Statement-level ownership operations. -/
+inductive SemaOp where
+  | declare (id : Nat) (qual : Qual) (isParam : Bool)
+      (origin : Option Nat)
+  | read (id : Nat)
+  | copyPlain (id : Nat)
+  | write (id : Nat)
+  | moveOwn (id : Nat)
+  | borrowShared (id : Nat)
+  | borrowMut (id : Nat)
+  | endBorrow (origin : Nat) (mutable : Bool)
+  | returnBorrow (id : Nat)
+  | storeBorrow (ty : OwnTy)
+  | reinit (id : Nat)
+  deriving DecidableEq, Repr
+
+/-- One checker step; `none` is rejection.  Value
+    semantics by default: `copyPlain` and `read` leave the
+    source live, only `moveOwn` moves.  Writing through
+    a `ref` is XP3003, moving borrowed storage into `own`
+    is XP3006, returning a borrow of a local is XP3005,
+    storing a borrow is XP3007, and a mutable borrow
+    needs no live borrow of its origin while a shared
+    borrow needs no live mutable borrow. -/
+def semaStep (st : SemaState) : SemaOp → Option SemaState
+  | .declare id qual isParam origin =>
+      if semaLookup st id = none then
+        some { st with
+          bindings :=
+            (id, ⟨qual, true, isParam, origin⟩) :: st.bindings }
+      else none
+  | .read id =>
+      match semaLookup st id with
+      | some b => if b.live then some st else none
+      | none => none
+  | .copyPlain id =>
+      match semaLookup st id with
+      | some b => if b.live then some st else none
+      | none => none
+  | .write id =>
+      match semaLookup st id with
+      | some b =>
+          if b.live && b.qual != .ref &&
+              !(anyBorrowOf id st.borrows) then
+            some st
+          else none
+      | none => none
+  | .moveOwn id =>
+      match semaLookup st id with
+      | some b =>
+          if b.live && flowOk .own b.qual &&
+              b.origin = none &&
+              !(anyBorrowOf id st.borrows) then
+            some { st with
+              bindings :=
+                (id, { b with live := false }) :: st.bindings }
+          else none
+      | none => none
+  | .borrowShared id =>
+      match semaLookup st id with
+      | some b =>
+          if b.live &&
+              !(anyMutBorrowOf (semaOrigin id b) st.borrows) then
+            some { st with
+              borrows := (semaOrigin id b, false) :: st.borrows }
+          else none
+      | none => none
+  | .borrowMut id =>
+      match semaLookup st id with
+      | some b =>
+          if b.live && flowOk .mutRef b.qual &&
+              !(anyBorrowOf (semaOrigin id b) st.borrows) then
+            some { st with
+              borrows := (semaOrigin id b, true) :: st.borrows }
+          else none
+      | none => none
+  | .endBorrow origin mutable =>
+      if (origin, mutable) ∈ st.borrows then
+        some { st with
+          borrows := st.borrows.erase (origin, mutable) }
+      else none
+  | .returnBorrow id =>
+      match semaLookup st id with
+      | some b =>
+          if b.live && b.isParam &&
+              (b.qual == .ref || b.qual == .mutRef) then
+            some st
+          else none
+      | none => none
+  | .storeBorrow ty =>
+      if storedOk ty then some st else none
+  | .reinit id =>
+      match semaLookup st id with
+      | some b =>
+          if !(anyBorrowOf id st.borrows) then
+            some { st with
+              bindings :=
+                (id, { b with live := true }) :: st.bindings }
+          else none
+      | none => none
+
+/-- Aliasing XOR mutability: two distinct live borrows of
+    one origin are both shared.  Equivalently there is
+    never a mutable borrow alongside any other borrow of
+    the same storage. -/
+def NoMutAlias (borrows : List (Nat × Bool)) : Prop :=
+  ∀ b₁ ∈ borrows, ∀ b₂ ∈ borrows, b₁.1 = b₂.1 →
+    b₁ = b₂ ∨ (b₁.2 = false ∧ b₂.2 = false)
+
+theorem anyBorrowOf_false {origin : Nat}
+    {borrows : List (Nat × Bool)}
+    (h : anyBorrowOf origin borrows = false) :
+    ∀ b ∈ borrows, b.1 ≠ origin := by
+  intro b hb hEq
+  have : (fun x : Nat × Bool => x.1 == origin) b = true := by
+    simp [hEq]
+  have := List.any_eq_true.mpr (⟨b, hb, this⟩ :
+    ∃ x ∈ borrows, (fun y : Nat × Bool => y.1 == origin) x = true)
+  rw [anyBorrowOf] at h
+  rw [this] at h
+  cases h
+
+theorem anyMutBorrowOf_false {origin : Nat}
+    {borrows : List (Nat × Bool)}
+    (h : anyMutBorrowOf origin borrows = false) :
+    ∀ b ∈ borrows, b.1 = origin → b.2 = false := by
+  intro b hb hEq
+  cases hb2 : b.2 with
+  | false => rfl
+  | true =>
+      have htrue :
+          (fun x : Nat × Bool => x.1 == origin && x.2) b =
+            true := by simp [hEq, hb2]
+      have := List.any_eq_true.mpr (⟨b, hb, htrue⟩ :
+    ∃ x ∈ borrows,
+      (fun y : Nat × Bool => y.1 == origin && y.2) x = true)
+      rw [anyMutBorrowOf] at h
+      rw [this] at h
+      cases h
+
+theorem NoMutAlias_cons_shared {origin : Nat}
+    {borrows : List (Nat × Bool)}
+    (hInv : NoMutAlias borrows)
+    (hNoMut : anyMutBorrowOf origin borrows = false) :
+    NoMutAlias ((origin, false) :: borrows) := by
+  intro b₁ hb₁ b₂ hb₂ hSame
+  cases hb₁ with
+  | head =>
+      cases hb₂ with
+      | head => exact Or.inl rfl
+      | tail _ hb₂ =>
+          refine Or.inr ⟨rfl, ?_⟩
+          exact anyMutBorrowOf_false hNoMut b₂ hb₂ hSame.symm
+  | tail _ hb₁ =>
+      cases hb₂ with
+      | head =>
+          refine Or.inr ⟨?_, rfl⟩
+          exact anyMutBorrowOf_false hNoMut b₁ hb₁ hSame
+      | tail _ hb₂ => exact hInv b₁ hb₁ b₂ hb₂ hSame
+
+theorem NoMutAlias_cons_mut {origin : Nat}
+    {borrows : List (Nat × Bool)}
+    (hInv : NoMutAlias borrows)
+    (hNone : anyBorrowOf origin borrows = false) :
+    NoMutAlias ((origin, true) :: borrows) := by
+  intro b₁ hb₁ b₂ hb₂ hSame
+  cases hb₁ with
+  | head =>
+      cases hb₂ with
+      | head => exact Or.inl rfl
+      | tail _ hb₂ =>
+          exact absurd hSame.symm
+            (anyBorrowOf_false hNone b₂ hb₂)
+  | tail _ hb₁ =>
+      cases hb₂ with
+      | head =>
+          exact absurd hSame
+            (anyBorrowOf_false hNone b₁ hb₁)
+      | tail _ hb₂ => exact hInv b₁ hb₁ b₂ hb₂ hSame
+
+theorem NoMutAlias_erase {borrows : List (Nat × Bool)}
+    {b : Nat × Bool} (hInv : NoMutAlias borrows) :
+    NoMutAlias (borrows.erase b) := by
+  intro b₁ hb₁ b₂ hb₂ hSame
+  exact hInv b₁ (List.mem_of_mem_erase hb₁) b₂
+    (List.mem_of_mem_erase hb₂) hSame
+
+/-- Every accepted step preserves aliasing XOR
+    mutability. -/
+theorem ownStep_preserves {st st' : SemaState} {op : SemaOp}
+    (hInv : NoMutAlias st.borrows)
+    (hStep : semaStep st op = some st') :
+    NoMutAlias st'.borrows := by
+  cases op with
+  | declare id qual isParam origin =>
+      simp only [semaStep] at hStep
+      split at hStep
+      · injection hStep with hStep
+        rw [← hStep]; exact hInv
+      · cases hStep
+  | read id =>
+      simp only [semaStep] at hStep
+      cases hLook : semaLookup st id with
+      | none => simp only [hLook] at hStep; cases hStep
+      | some b =>
+          simp only [hLook] at hStep
+          split at hStep
+          · injection hStep with hStep
+            rw [← hStep]; exact hInv
+          · cases hStep
+  | copyPlain id =>
+      simp only [semaStep] at hStep
+      cases hLook : semaLookup st id with
+      | none => simp only [hLook] at hStep; cases hStep
+      | some b =>
+          simp only [hLook] at hStep
+          split at hStep
+          · injection hStep with hStep
+            rw [← hStep]; exact hInv
+          · cases hStep
+  | write id =>
+      simp only [semaStep] at hStep
+      cases hLook : semaLookup st id with
+      | none => simp only [hLook] at hStep; cases hStep
+      | some b =>
+          simp only [hLook] at hStep
+          split at hStep
+          · injection hStep with hStep
+            rw [← hStep]; exact hInv
+          · cases hStep
+  | moveOwn id =>
+      simp only [semaStep] at hStep
+      cases hLook : semaLookup st id with
+      | none => simp only [hLook] at hStep; cases hStep
+      | some b =>
+          simp only [hLook] at hStep
+          split at hStep
+          · injection hStep with hStep
+            rw [← hStep]; exact hInv
+          · cases hStep
+  | borrowShared id =>
+      simp only [semaStep] at hStep
+      cases hLook : semaLookup st id with
+      | none => simp only [hLook] at hStep; cases hStep
+      | some b =>
+          simp only [hLook] at hStep
+          split at hStep
+          · rename_i hCond
+            injection hStep with hStep
+            rw [← hStep]
+            apply NoMutAlias_cons_shared hInv
+            simp only [Bool.and_eq_true, Bool.not_eq_true] at hCond
+            exact by simpa using hCond.2
+          · cases hStep
+  | borrowMut id =>
+      simp only [semaStep] at hStep
+      cases hLook : semaLookup st id with
+      | none => simp only [hLook] at hStep; cases hStep
+      | some b =>
+          simp only [hLook] at hStep
+          split at hStep
+          · rename_i hCond
+            injection hStep with hStep
+            rw [← hStep]
+            apply NoMutAlias_cons_mut hInv
+            simp only [Bool.and_eq_true, Bool.not_eq_true] at hCond
+            exact by simpa using hCond.2
+          · cases hStep
+  | endBorrow origin mutable =>
+      simp only [semaStep] at hStep
+      split at hStep
+      · injection hStep with hStep
+        rw [← hStep]
+        exact NoMutAlias_erase hInv
+      · cases hStep
+  | returnBorrow id =>
+      simp only [semaStep] at hStep
+      cases hLook : semaLookup st id with
+      | none => simp only [hLook] at hStep; cases hStep
+      | some b =>
+          simp only [hLook] at hStep
+          split at hStep
+          · injection hStep with hStep
+            rw [← hStep]; exact hInv
+          · cases hStep
+  | storeBorrow ty =>
+      simp only [semaStep] at hStep
+      split at hStep
+      · injection hStep with hStep
+        rw [← hStep]; exact hInv
+      · cases hStep
+  | reinit id =>
+      simp only [semaStep] at hStep
+      cases hLook : semaLookup st id with
+      | none => simp only [hLook] at hStep; cases hStep
+      | some b =>
+          simp only [hLook] at hStep
+          split at hStep
+          · injection hStep with hStep
+            rw [← hStep]; exact hInv
+          · cases hStep
+
+/-- Run a whole modelled program. -/
+def semaRun : List SemaOp → SemaState → Option SemaState
+  | [], st => some st
+  | op :: ops, st =>
+      match semaStep st op with
+      | some st' => semaRun ops st'
+      | none => none
+
+/-- An accepted program maintains aliasing XOR mutability
+    from an invariant initial state: no simultaneous
+    mutable alias is ever accepted. -/
+theorem ownRun_preserves :
+    ∀ (ops : List SemaOp) {st st' : SemaState},
+      NoMutAlias st.borrows → semaRun ops st = some st' →
+      NoMutAlias st'.borrows := by
+  intro ops
+  induction ops with
+  | nil =>
+      intro st st' hInv hRun
+      simp only [semaRun] at hRun
+      injection hRun with hRun
+      rw [← hRun]; exact hInv
+  | cons op ops ih =>
+      intro st st' hInv hRun
+      simp only [semaRun] at hRun
+      cases hStep : semaStep st op with
+      | none => rw [hStep] at hRun; cases hRun
+      | some st'' =>
+          rw [hStep] at hRun
+          exact ih (ownStep_preserves hInv hStep) hRun
+
+/-- Every prefix of an accepted program also maintains
+    the invariant. -/
+theorem ownRun_prefix_preserves {ops pre : List SemaOp}
+    {st stMid st' : SemaState}
+    (hInv : NoMutAlias st.borrows)
+    (hPre : semaRun pre st = some stMid)
+    (hAll : semaRun (pre ++ ops) st = some st') :
+    NoMutAlias stMid.borrows :=
+  ownRun_preserves pre hInv hPre
+
+/-- Accepted write is never through a `ref` (XP3003). -/
+theorem ownStep_write_not_ref {st st' : SemaState} {id : Nat}
+    {b : SemaBinding}
+    (hLook : semaLookup st id = some b)
+    (hStep : semaStep st (.write id) = some st') :
+    b.qual ≠ .ref := by
+  simp only [semaStep] at hStep
+  simp only [hLook] at hStep
+  split at hStep
+  · rename_i hCond
+    simp only [Bool.and_eq_true, Bool.not_eq_true,
+      bne_iff_ne] at hCond
+    exact hCond.1.2
+  · cases hStep
+
+/-- Accepted move into `own` is never of borrowed storage
+    (XP3006) and leaves the source moved (XP3001 state). -/
+theorem ownStep_moveOwn_owned {st st' : SemaState} {id : Nat}
+    {b : SemaBinding}
+    (hLook : semaLookup st id = some b)
+    (hStep : semaStep st (.moveOwn id) = some st') :
+    b.qual ≠ .ref ∧ b.qual ≠ .mutRef ∧ b.origin = none ∧
+      semaLookup st' id = some { b with live := false } := by
+  simp only [semaStep] at hStep
+  simp only [hLook] at hStep
+  split at hStep
+  · rename_i hCond
+    simp only [Bool.and_eq_true, Bool.not_eq_true] at hCond
+    refine ⟨?_, ?_, of_decide_eq_true hCond.1.2, ?_⟩
+    · intro hq
+      rw [hq] at hCond
+      simp [flowOk] at hCond
+    · intro hq
+      rw [hq] at hCond
+      simp [flowOk] at hCond
+    · injection hStep with hStep
+      rw [← hStep]
+      simp [semaLookup]
+  · cases hStep
+
+/-- A plain copy leaves the source live: value semantics
+    by default, no move. -/
+theorem ownStep_copyPlain_live {st st' : SemaState} {id : Nat}
+    {b : SemaBinding}
+    (hLook : semaLookup st id = some b)
+    (hStep : semaStep st (.copyPlain id) = some st') :
+    semaLookup st' id = some b ∧ b.live = true := by
+  simp only [semaStep] at hStep
+  simp only [hLook] at hStep
+  split at hStep
+  · rename_i hCond
+    injection hStep with hStep
+    rw [← hStep]
+    exact ⟨hLook, hCond⟩
+  · cases hStep
+
+/-- Accepted borrow return aliases a borrowed parameter,
+    never a local (XP3005). -/
+theorem ownStep_returnBorrow_param {st st' : SemaState}
+    {id : Nat} {b : SemaBinding}
+    (hLook : semaLookup st id = some b)
+    (hStep : semaStep st (.returnBorrow id) = some st') :
+    b.isParam = true ∧ (b.qual = .ref ∨ b.qual = .mutRef) := by
+  simp only [semaStep] at hStep
+  simp only [hLook] at hStep
+  split at hStep
+  · rename_i hCond
+    simp only [Bool.and_eq_true, Bool.or_eq_true,
+      beq_iff_eq] at hCond
+    exact ⟨hCond.1.2, hCond.2⟩
+  · cases hStep
+
+/-- Accepted stored borrow has no borrow in a stored
+    position (XP3007 soundness). -/
+theorem ownStep_storeBorrow_ok {st st' : SemaState}
+    {ty : OwnTy}
+    (hStep : semaStep st (.storeBorrow ty) = some st') :
+    NoStoredBorrow ty := by
+  simp only [semaStep] at hStep
+  split at hStep
+  · rename_i hCond
+    exact (storedOk_iff ty).1.mp hCond
+  · cases hStep
+
+/-- An accepted mutable borrow is the only live borrow of
+    its origin afterwards. -/
+theorem ownStep_borrowMut_unique {st st' : SemaState}
+    {id : Nat} {b : SemaBinding}
+    (hLook : semaLookup st id = some b)
+    (hStep : semaStep st (.borrowMut id) = some st') :
+    ∀ x ∈ st'.borrows, x.1 = semaOrigin id b →
+      x = (semaOrigin id b, true) := by
+  simp only [semaStep] at hStep
+  simp only [hLook] at hStep
+  split at hStep
+  · rename_i hCond
+    simp only [Bool.and_eq_true, Bool.not_eq_true] at hCond
+    injection hStep with hStep
+    rw [← hStep]
+    intro x hx hxOrigin
+    cases hx with
+    | head => rfl
+    | tail _ hx =>
+        exact absurd hxOrigin
+          (anyBorrowOf_false (by simpa using hCond.2) x hx)
+  · cases hStep
+
+/-- An accepted shared borrow leaves no mutable borrow of
+    its origin live. -/
+theorem ownStep_borrowShared_no_mut {st st' : SemaState}
+    {id : Nat} {b : SemaBinding}
+    (hLook : semaLookup st id = some b)
+    (hStep : semaStep st (.borrowShared id) = some st') :
+    ∀ x ∈ st'.borrows, x.1 = semaOrigin id b → x.2 = false := by
+  simp only [semaStep] at hStep
+  simp only [hLook] at hStep
+  split at hStep
+  · rename_i hCond
+    simp only [Bool.and_eq_true, Bool.not_eq_true] at hCond
+    injection hStep with hStep
+    rw [← hStep]
+    intro x hx hxOrigin
+    cases hx with
+    | head => rfl
+    | tail _ hx =>
+        exact anyMutBorrowOf_false (by simpa using hCond.2) x hx hxOrigin
+  · cases hStep
+
+def semaEmpty : SemaState := ⟨[], []⟩
+
+/-- Accepted: shared + shared, then mutable after the
+    shared borrows end; plain copy then reuse; move into
+    `own` then reinitialise and read. -/
+example :
+    (semaRun
+      [.declare 1 .own false none,
+       .borrowShared 1, .borrowShared 1,
+       .endBorrow 1 false, .endBorrow 1 false,
+       .borrowMut 1, .endBorrow 1 true,
+       .copyPlain 1, .read 1,
+       .moveOwn 1, .reinit 1, .read 1]
+      semaEmpty).isSome = true := by decide
+
+/-- Accepted: write through `mut_ref`, return a borrow of
+    a `ref` parameter, store a closure type whose
+    parameter is a borrow. -/
+example :
+    (semaRun
+      [.declare 1 .mutRef true (some 9), .write 1,
+       .declare 2 .ref true (some 9), .returnBorrow 2,
+       .storeBorrow (.closure (.refOf .scalar) .scalar)]
+      semaEmpty).isSome = true := by
+  simp [semaRun, semaStep, semaLookup, semaEmpty,
+    storedOk, boundaryOk, anyBorrowOf]
+
+/-- Rejected: two simultaneous mutable borrows. -/
+example :
+    semaRun [.declare 1 .own false none,
+      .borrowMut 1, .borrowMut 1] semaEmpty = none := by
+  decide
+
+/-- Rejected: mutable borrow beside a shared borrow, and
+    shared borrow beside a mutable borrow. -/
+example :
+    semaRun [.declare 1 .own false none,
+      .borrowShared 1, .borrowMut 1] semaEmpty = none := by
+  decide
+example :
+    semaRun [.declare 1 .own false none,
+      .borrowMut 1, .borrowShared 1] semaEmpty = none := by
+  decide
+
+/-- Rejected: writing through a `ref` (XP3003). -/
+example :
+    semaRun [.declare 1 .ref true (some 9), .write 1]
+      semaEmpty = none := by decide
+
+/-- Rejected: moving borrowed storage into `own`
+    (XP3006), through either borrow qualifier. -/
+example :
+    semaRun [.declare 1 .ref true (some 9), .moveOwn 1]
+      semaEmpty = none := by decide
+example :
+    semaRun [.declare 1 .mutRef true (some 9), .moveOwn 1]
+      semaEmpty = none := by decide
+
+/-- Rejected: returning a borrow of a local (XP3005), and
+    storing a borrow in a field (XP3007). -/
+example :
+    semaRun [.declare 1 .ref false (some 9), .returnBorrow 1]
+      semaEmpty = none := by decide
+example :
+    semaRun [.storeBorrow (.field (.refOf .scalar))]
+      semaEmpty = none := by
+  simp [semaRun, semaStep, storedOk]
+
+/-- Rejected: use after move (XP3001 state), and writing
+    the owner while a borrow of it is live. -/
+example :
+    semaRun [.declare 1 .own false none,
+      .moveOwn 1, .read 1] semaEmpty = none := by decide
+example :
+    semaRun [.declare 1 .own false none,
+      .borrowShared 1, .write 1] semaEmpty = none := by
+  decide
+
+
 end XPhageCore
