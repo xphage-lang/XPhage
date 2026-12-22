@@ -25,6 +25,33 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: spawn/join and fences — a
+  concurrent statement layer over the
+  single-thread generation core (RC11 fence
+  synchronizes-with, Lahav et al. PLDI 2017;
+  thread creation/join synchronizes-with,
+  C++17 draft [thread.thread.member];
+  structured fork-join shape, Blumofe &
+  Leiserson, JACM 1999): acquire/release/
+  acq-rel fence statements emit one fence
+  marker and change no state, structured
+  `spawnJoin child s` emits spawn marker,
+  child trace and join marker with parent
+  registers preserved and the child's memory
+  continuing, no generated event is relaxed
+  or SC and fence modes stay within
+  acquire/release/acq-rel, a child plain
+  write is visible to the parent after the
+  join, the fence message-passing program
+  generates its traces and its translated
+  graph admits no consistent stale-data
+  candidate, and spawn/join happens-before
+  edges compose transitively.  Structured
+  fork-join only: no interleaving/scheduling,
+  detached threads, `rf`/`mo` generation, SC
+  fence, locks or unbounded loops, and
+  spawn/join edges are not yet merged into
+  the graph happens-before — with no `sorry`.
 - Formal core: operational generation and
   control flow — a big-step semantics
   (Plotkin 1981; Kahn 1987) for one thread
