@@ -31994,4 +31994,771 @@ theorem spawnPar_roundRobin
   have h := rrSched_interleave hc hp
   exact ⟨h, interleave_mem_eq_sequential h hdisj mem⟩
 
+/- ── Locks core ──
+   The interleaving core above schedules two
+   traces, but nothing in it can block: every
+   entry of both traces eventually runs, so two
+   critical sections can still overlap.  This
+   section adds locks as trace events over the
+   concurrent accesses: a lock event may occur
+   only when the lock is free, an unlock only
+   by its holder, so an admissible trace is
+   exactly one a blocking mutex could have
+   produced — a waiting thread simply has no
+   event until it acquires.  Primary sources
+   for the shape: Dijkstra, "Cooperating
+   Sequential Processes", EWD 123, 1965, for
+   the critical-section problem and the
+   semaphore P/V operations (indivisible test-
+   and-decrement, indivisible increment) of
+   which a mutex is the one-permit case;
+   Hoare, "Monitors: An Operating System
+   Structuring Concept", CACM 17(10), 1974,
+   for mutual exclusion as a structuring
+   discipline rather than a coding pattern;
+   and the C++ standard's mutex requirements
+   ([thread.mutex.requirements], summarised
+   at cppreference "Mutex"): `lock()` blocks
+   until exclusive ownership is obtained,
+   prior `unlock()` operations on the same
+   mutex synchronize-with the lock operation
+   (release-acquire), `unlock()` by a thread
+   that does not own the mutex is undefined,
+   and re-locking by the owner is undefined
+   for a non-recursive mutex — the three
+   rules `LockRun` encodes as admissibility,
+   and the unlock-to-next-lock edge
+   `lockHbEdge` records.  Lahav, Vafeiadis,
+   Kang, Hur & Dreyer, PLDI 2017 (RC11, cited
+   above), give the graph side: a release
+   operation synchronizes-with an acquire
+   operation that observes it, which is the
+   shape the unlock/lock edge takes here.
+   The rules below are written in this file's
+   own style; no code is taken from those
+   works.
+
+   Model.  `LockEv` is a concurrent access
+   lifted unchanged, or a lock/unlock marker
+   naming thread and lock.  `LockState` maps
+   each lock to its holder, if any.
+   `LockRun s trace s'` is trace admissibility
+   from state `s`: accesses leave the state
+   unchanged, a lock event requires the lock
+   free and installs the acquirer as holder,
+   an unlock requires the caller to be the
+   holder and frees the lock.  `lockTry` is
+   the non-blocking form: success exactly
+   when free.  `lockHbEdge`/`lockHb` record
+   the happens-before shape: program order
+   within a thread, and the synchronizes-with
+   edge from an unlock to the next lock of
+   the same mutex.  `lockMemRun` folds the
+   access entries over memory as in the
+   interleaving core, lock markers changing
+   no memory.  A counting semaphore in
+   miniature (`SemRun`) closes the section:
+   P blocks at zero permits, V returns one.
+
+   What is proved: admissibility composes and
+   decomposes over trace append, and the final
+   state is determined by the initial state
+   and trace; a holder persists across any
+   trace containing no unlock of its lock, and
+   a free lock stays free across any trace
+   containing no lock of it, with a frame
+   lemma for untouched locks; mutual
+   exclusion — no admissible trace locks a
+   mutex a second time before an unlock of
+   it intervenes, so critical sections of one
+   mutex cannot overlap, and re-locking by
+   the holder is likewise inadmissible;
+   unlock by a non-holder and lock of a held
+   mutex are inadmissible by inversion;
+   `lockTry` succeeds exactly when the lock
+   is free and then installs the holder;
+   deadlock is reachable and real — two
+   threads holding one lock each can acquire
+   neither other's; fairness is not provided
+   — one thread may lock and unlock forever
+   while another never acquires, an
+   admissible trace for every repetition
+   count; the unlock-to-next-lock edge
+   composes with program order, so in the
+   lock-protected message-passing trace the
+   writer's data write happens-before the
+   reader's data read; two lock-protected
+   increments end at 2 while the same
+   increments unprotected and interleaved
+   end at 1, the lost update the lock
+   exists to prevent; and the semaphore
+   permit invariant — final permits plus P
+   operations equals initial permits plus V
+   operations, P at zero permits is
+   inadmissible, and a one-permit semaphore
+   admits no second P without a V, the
+   mutex case.
+
+   Honest scope.  This is trace admissibility
+   for blocking mutexes, not a scheduler with
+   wait queues: who wakes on unlock, and in
+   what order, is not modelled, and no
+   fairness or starvation-freedom is claimed
+   — the opposite is exhibited.  Locks are
+   non-recursive and exclusive only: no
+   shared/read locks, condition variables,
+   timed or try-lock waiting, lock ordering
+   enforcement or deadlock detection, and
+   deadlock is shown reachable, not ruled
+   out.  The happens-before relation here is
+   not yet merged into `rcHb` of a translated
+   graph, read values are those recorded in
+   the trace, and nothing shows the real
+   runtime implements locks this way or that
+   the compiler emits lock events.  Unbounded
+   loops, the real lexer/grammar and
+   ownership sema remain unmodelled.  No
+   whole-language or Rust-level claim is
+   made. -/
+
+/-- One entry of a lock trace: a concurrent
+    access, or a lock/unlock marker naming
+    thread and lock. -/
+inductive LockEv where
+  | act (a : ConcAccess)
+  | lock (tid m : Nat)
+  | unlock (tid m : Nat)
+  deriving DecidableEq, Repr
+
+/-- Thread an entry belongs to. -/
+def lockTid : LockEv → Nat
+  | .act a => concTid a
+  | .lock t _ => t
+  | .unlock t _ => t
+
+/-- Holder of each lock, if any. -/
+abbrev LockState := Nat → Option Nat
+
+/-- Every lock free. -/
+def lockFree : LockState := fun _ => none
+
+/-- Point update of a lock state. -/
+def lockSet (s : LockState) (m : Nat)
+    (v : Option Nat) : LockState :=
+  fun x => if x = m then v else s x
+
+theorem lockSet_self (s : LockState) (m : Nat)
+    (v : Option Nat) :
+    lockSet s m v m = v := by
+  simp [lockSet]
+
+theorem lockSet_ne {s : LockState} {m x : Nat}
+    (v : Option Nat) (h : x ≠ m) :
+    lockSet s m v x = s x := by
+  simp [lockSet, h]
+
+/-- Trace admissibility for blocking mutexes:
+    accesses leave the state unchanged, a lock
+    event requires the lock free and installs
+    the holder, an unlock requires the caller
+    to hold the lock and frees it.  A waiting
+    thread has no event until it acquires. -/
+inductive LockRun :
+    LockState → List LockEv → LockState → Prop where
+  | nil {s : LockState} : LockRun s [] s
+  | act {s s' : LockState} {a : ConcAccess}
+      {t : List LockEv} :
+      LockRun s t s' → LockRun s (.act a :: t) s'
+  | lock {s s' : LockState} {tid m : Nat}
+      {t : List LockEv} :
+      s m = none →
+      LockRun (lockSet s m (some tid)) t s' →
+      LockRun s (.lock tid m :: t) s'
+  | unlock {s s' : LockState} {tid m : Nat}
+      {t : List LockEv} :
+      s m = some tid →
+      LockRun (lockSet s m none) t s' →
+      LockRun s (.unlock tid m :: t) s'
+
+/-- Admissibility composes over append. -/
+theorem lockRun_append {s s1 s2 : LockState}
+    {xs ys : List LockEv}
+    (h1 : LockRun s xs s1)
+    (h2 : LockRun s1 ys s2) :
+    LockRun s (xs ++ ys) s2 := by
+  induction h1 with
+  | nil => exact h2
+  | act _ ih => exact LockRun.act (ih h2)
+  | lock hfree _ ih => exact LockRun.lock hfree (ih h2)
+  | unlock hhold _ ih =>
+      exact LockRun.unlock hhold (ih h2)
+
+/-- Admissibility decomposes over append: an
+    admissible concatenated trace passes
+    through an intermediate state. -/
+theorem lockRun_append_inv {s s2 : LockState}
+    {xs ys : List LockEv}
+    (h : LockRun s (xs ++ ys) s2) :
+    ∃ s1, LockRun s xs s1 ∧ LockRun s1 ys s2 := by
+  induction xs generalizing s with
+  | nil => exact ⟨s, LockRun.nil, h⟩
+  | cons e xs ih =>
+      cases e with
+      | act a =>
+          cases h with
+          | act h' =>
+              obtain ⟨s1, h1, h2⟩ := ih h'
+              exact ⟨s1, LockRun.act h1, h2⟩
+      | lock tid m =>
+          cases h with
+          | lock hfree h' =>
+              obtain ⟨s1, h1, h2⟩ := ih h'
+              exact ⟨s1, LockRun.lock hfree h1, h2⟩
+      | unlock tid m =>
+          cases h with
+          | unlock hhold h' =>
+              obtain ⟨s1, h1, h2⟩ := ih h'
+              exact ⟨s1, LockRun.unlock hhold h1, h2⟩
+
+/-- The final state is determined by the
+    initial state and the trace: admissibility
+    is a function, not a choice. -/
+theorem lockRun_det {s s1 s2 : LockState}
+    {t : List LockEv}
+    (h1 : LockRun s t s1) (h2 : LockRun s t s2) :
+    s1 = s2 := by
+  induction h1 generalizing s2 with
+  | nil => cases h2; rfl
+  | act _ ih =>
+      cases h2 with
+      | act h2' => exact ih h2'
+  | lock _ _ ih =>
+      cases h2 with
+      | lock _ h2' => exact ih h2'
+  | unlock _ _ ih =>
+      cases h2 with
+      | unlock _ h2' => exact ih h2'
+
+/-- A lock event is admissible only when the
+    lock is free. -/
+theorem lockRun_lock_inv {s s' : LockState}
+    {tid m : Nat} {t : List LockEv}
+    (h : LockRun s (.lock tid m :: t) s') :
+    s m = none ∧
+    LockRun (lockSet s m (some tid)) t s' := by
+  cases h with
+  | lock hfree h' => exact ⟨hfree, h'⟩
+
+/-- An unlock event is admissible only by the
+    holder: unlock by a non-holder, or of a
+    free lock, has no admissible trace. -/
+theorem lockRun_unlock_inv {s s' : LockState}
+    {tid m : Nat} {t : List LockEv}
+    (h : LockRun s (.unlock tid m :: t) s') :
+    s m = some tid ∧
+    LockRun (lockSet s m none) t s' := by
+  cases h with
+  | unlock hhold h' => exact ⟨hhold, h'⟩
+
+/-- Holder persistence: across a trace with no
+    unlock of `m`, the holder of `m` is
+    unchanged — in particular no other thread
+    acquires it in between. -/
+theorem lockRun_holder_persists
+    {s s' : LockState} {t : List LockEv}
+    {m tid : Nat}
+    (h : LockRun s t s') (hs : s m = some tid)
+    (hno : ∀ u, LockEv.unlock u m ∉ t) :
+    s' m = some tid := by
+  induction h with
+  | nil => exact hs
+  | act _ ih =>
+      exact ih hs (fun u hu =>
+        hno u (List.mem_cons_of_mem _ hu))
+  | lock hfree _ ih =>
+      by_cases hm : m = ‹Nat›
+      · subst hm; rw [hs] at hfree; cases hfree
+      · exact ih (by
+          rw [lockSet_ne _ hm]; exact hs)
+          (fun u hu =>
+            hno u (List.mem_cons_of_mem _ hu))
+  | unlock hhold _ ih =>
+      by_cases hm : m = ‹Nat›
+      · subst hm
+        exact absurd List.mem_cons_self (hno _)
+      · exact ih (by
+          rw [lockSet_ne _ hm]; exact hs)
+          (fun u hu =>
+            hno u (List.mem_cons_of_mem _ hu))
+
+/-- Free persistence: across a trace with no
+    lock of `m`, a free `m` stays free. -/
+theorem lockRun_free_persists
+    {s s' : LockState} {t : List LockEv}
+    {m : Nat}
+    (h : LockRun s t s') (hs : s m = none)
+    (hno : ∀ u, LockEv.lock u m ∉ t) :
+    s' m = none := by
+  induction h with
+  | nil => exact hs
+  | act _ ih =>
+      exact ih hs (fun u hu =>
+        hno u (List.mem_cons_of_mem _ hu))
+  | lock hfree _ ih =>
+      by_cases hm : m = ‹Nat›
+      · subst hm
+        exact absurd List.mem_cons_self (hno _)
+      · exact ih (by
+          rw [lockSet_ne _ hm]; exact hs)
+          (fun u hu =>
+            hno u (List.mem_cons_of_mem _ hu))
+  | unlock hhold _ ih =>
+      by_cases hm : m = ‹Nat›
+      · subst hm; rw [hs] at hhold; cases hhold
+      · exact ih (by
+          rw [lockSet_ne _ hm]; exact hs)
+          (fun u hu =>
+            hno u (List.mem_cons_of_mem _ hu))
+
+/-- Frame: a lock untouched by a trace keeps
+    its holder state across the trace. -/
+theorem lockRun_frame
+    {s s' : LockState} {t : List LockEv}
+    {m : Nat}
+    (h : LockRun s t s')
+    (hno : ∀ u, LockEv.lock u m ∉ t ∧
+      LockEv.unlock u m ∉ t) :
+    s' m = s m := by
+  induction h with
+  | nil => rfl
+  | act _ ih =>
+      exact ih (fun u =>
+        ⟨fun hu => (hno u).1
+            (List.mem_cons_of_mem _ hu),
+         fun hu => (hno u).2
+            (List.mem_cons_of_mem _ hu)⟩)
+  | lock hfree _ ih =>
+      by_cases hm : m = ‹Nat›
+      · subst hm
+        exact absurd List.mem_cons_self
+          (hno _).1
+      · have := ih (fun u =>
+          ⟨fun hu => (hno u).1
+              (List.mem_cons_of_mem _ hu),
+           fun hu => (hno u).2
+              (List.mem_cons_of_mem _ hu)⟩)
+        rwa [lockSet_ne _ hm] at this
+  | unlock hhold _ ih =>
+      by_cases hm : m = ‹Nat›
+      · subst hm
+        exact absurd List.mem_cons_self
+          (hno _).2
+      · have := ih (fun u =>
+          ⟨fun hu => (hno u).1
+              (List.mem_cons_of_mem _ hu),
+           fun hu => (hno u).2
+              (List.mem_cons_of_mem _ hu)⟩)
+        rwa [lockSet_ne _ hm] at this
+
+/-- Mutual exclusion: no admissible trace locks
+    a mutex a second time before an unlock of
+    it intervenes.  Critical sections of one
+    mutex cannot overlap, whoever asks. -/
+theorem lockRun_no_second_lock
+    {s s' : LockState}
+    {pre mid post : List LockEv}
+    {t1 t2 m : Nat}
+    (h : LockRun s
+      (pre ++ (.lock t1 m ::
+        (mid ++ (.lock t2 m :: post)))) s')
+    (hno : ∀ u, LockEv.unlock u m ∉ mid) :
+    False := by
+  obtain ⟨s1, -, h1⟩ :=
+    lockRun_append_inv (xs := pre)
+      (ys := .lock t1 m ::
+        (mid ++ (.lock t2 m :: post))) h
+  obtain ⟨hfree, h2⟩ := lockRun_lock_inv h1
+  obtain ⟨s2, hmid, h3⟩ :=
+    lockRun_append_inv (xs := mid)
+      (ys := .lock t2 m :: post) h2
+  have hhold : s2 m = some t1 :=
+    lockRun_holder_persists hmid
+      (lockSet_self s1 m (some t1)) hno
+  obtain ⟨hfree2, -⟩ := lockRun_lock_inv h3
+  rw [hhold] at hfree2
+  cases hfree2
+
+/-- Non-recursive: the holder itself cannot
+    re-lock before unlocking. -/
+theorem lockRun_no_relock
+    {s s' : LockState}
+    {mid post : List LockEv} {tid m : Nat}
+    (h : LockRun s
+      (.lock tid m ::
+        (mid ++ (.lock tid m :: post))) s')
+    (hno : ∀ u, LockEv.unlock u m ∉ mid) :
+    False :=
+  lockRun_no_second_lock (pre := []) h hno
+
+/-- Non-blocking acquisition: succeeds exactly
+    when the lock is free. -/
+def lockTry (s : LockState) (tid m : Nat) :
+    Option LockState :=
+  if s m = none then
+    some (lockSet s m (some tid))
+  else none
+
+theorem lockTry_some_iff {s : LockState}
+    {tid m : Nat} {s' : LockState} :
+    lockTry s tid m = some s' ↔
+    s m = none ∧ s' = lockSet s m (some tid) := by
+  unfold lockTry
+  by_cases h : s m = none
+  · simp [h, eq_comm]
+  · simp [h]
+
+theorem lockTry_none_iff {s : LockState}
+    {tid m : Nat} :
+    lockTry s tid m = none ↔ s m ≠ none := by
+  unfold lockTry
+  by_cases h : s m = none <;> simp [h]
+
+/-- A successful try-lock installs the holder
+    and touches no other lock. -/
+theorem lockTry_holder {s s' : LockState}
+    {tid m : Nat}
+    (h : lockTry s tid m = some s') :
+    s' m = some tid ∧
+    ∀ x, x ≠ m → s' x = s x := by
+  obtain ⟨-, rfl⟩ := lockTry_some_iff.mp h
+  exact ⟨lockSet_self s m (some tid),
+    fun x hx => lockSet_ne _ hx⟩
+
+/-- The two-lock deadlock trace prefix: thread
+    0 holds lock 0, thread 1 holds lock 1. -/
+theorem lockDeadlock_prefix :
+    ∃ s, LockRun lockFree
+        [.lock 0 0, .lock 1 1] s ∧
+      s 0 = some 0 ∧ s 1 = some 1 := by
+  refine ⟨lockSet (lockSet lockFree 0 (some 0))
+    1 (some 1), ?_, ?_, ?_⟩
+  · apply LockRun.lock rfl
+    apply LockRun.lock
+    · simp [lockSet, lockFree]
+    · exact LockRun.nil
+  · simp [lockSet]
+  · simp [lockSet]
+
+/-- Deadlock is real: from the prefix state,
+    neither thread can acquire the other's
+    lock — no admissible continuation starts
+    with either acquisition. -/
+theorem lockDeadlock_stuck
+    {s : LockState} {t : List LockEv} {s' : LockState}
+    (h0 : s 0 = some 0) (h1 : s 1 = some 1) :
+    ¬ LockRun s (.lock 0 1 :: t) s' ∧
+    ¬ LockRun s (.lock 1 0 :: t) s' := by
+  constructor <;> intro h
+  · obtain ⟨hfree, -⟩ := lockRun_lock_inv h
+    rw [h1] at hfree; cases hfree
+  · obtain ⟨hfree, -⟩ := lockRun_lock_inv h
+    rw [h0] at hfree; cases hfree
+
+/-- One thread locking and unlocking `n` times
+    while no other thread ever acquires:
+    starvation is admissible, fairness is not
+    provided. -/
+def lockCycle : Nat → List LockEv
+  | 0 => []
+  | n + 1 => .lock 0 0 :: .unlock 0 0 :: lockCycle n
+
+theorem lockCycle_run (n : Nat) :
+    LockRun lockFree (lockCycle n) lockFree := by
+  induction n with
+  | zero => exact LockRun.nil
+  | succ n ih =>
+      show LockRun lockFree
+        (.lock 0 0 :: .unlock 0 0 :: lockCycle n)
+        lockFree
+      apply LockRun.lock rfl
+      apply LockRun.unlock (lockSet_self _ _ _)
+      have hset : lockSet (lockSet lockFree 0
+          (some 0)) 0 none = lockFree := by
+        funext x
+        by_cases hx : x = 0
+        · subst hx; simp [lockSet, lockFree]
+        · simp [lockSet, lockFree, hx]
+      rw [hset]
+      exact ih
+
+theorem lockCycle_no_other (n : Nat) :
+    ∀ e ∈ lockCycle n, e ≠ .lock 1 0 := by
+  induction n with
+  | zero => intro e he; simp [lockCycle] at he
+  | succ n ih =>
+      intro e he
+      simp only [lockCycle, List.mem_cons] at he
+      rcases he with rfl | rfl | he
+      · simp
+      · simp
+      · exact ih e he
+
+/-- Default entry for out-of-bounds indices. -/
+def lockDefault : LockEv := .lock 0 0
+
+/-- Happens-before edges of a lock trace:
+    program order within a thread, and the
+    synchronizes-with edge from an unlock to
+    the next lock of the same mutex (no lock
+    or unlock of it in between). -/
+def lockHbEdge (trace : List LockEv)
+    (i j : Nat) : Prop :=
+  (i < j ∧ i < trace.length ∧
+    j < trace.length ∧
+    lockTid (trace.getD i lockDefault) =
+      lockTid (trace.getD j lockDefault)) ∨
+  (∃ t1 t2 m,
+    trace.getD i lockDefault = .unlock t1 m ∧
+    trace.getD j lockDefault = .lock t2 m ∧
+    i < j ∧
+    ∀ k, i < k → k < j → ∀ u,
+      trace.getD k lockDefault ≠ .lock u m ∧
+      trace.getD k lockDefault ≠ .unlock u m)
+
+/-- Happens-before of a lock trace: transitive
+    closure of its edges. -/
+def lockHb (trace : List LockEv) :
+    Nat → Nat → Prop :=
+  RCClos (lockHbEdge trace)
+
+theorem lockHb_of_po {trace : List LockEv}
+    {i j : Nat} (hij : i < j)
+    (hi : i < trace.length)
+    (hj : j < trace.length)
+    (htid : lockTid (trace.getD i lockDefault) =
+      lockTid (trace.getD j lockDefault)) :
+    lockHb trace i j :=
+  .base (Or.inl ⟨hij, hi, hj, htid⟩)
+
+theorem lockHb_unlock_lock {trace : List LockEv}
+    {i j t1 t2 m : Nat}
+    (hi : trace.getD i lockDefault = .unlock t1 m)
+    (hj : trace.getD j lockDefault = .lock t2 m)
+    (hij : i < j)
+    (hnext : ∀ k, i < k → k < j → ∀ u,
+      trace.getD k lockDefault ≠ .lock u m ∧
+      trace.getD k lockDefault ≠ .unlock u m) :
+    lockHb trace i j :=
+  .base (Or.inr ⟨t1, t2, m, hi, hj, hij, hnext⟩)
+
+theorem lockHb_trans {trace : List LockEv}
+    {i j k : Nat}
+    (h1 : lockHb trace i j) (h2 : lockHb trace j k) :
+    lockHb trace i k :=
+  .trans h1 h2
+
+/-- Lock-protected message passing: writer
+    locks, writes data, unlocks; reader locks,
+    reads data, unlocks.  The data write
+    happens-before the data read — program
+    order, the unlock/lock synchronizes-with
+    edge, program order. -/
+theorem lockMp_hb :
+    let trace : List LockEv :=
+      [.lock 0 0,
+       .act (.surf (.plainWrite 0 0 1)),
+       .unlock 0 0,
+       .lock 1 0,
+       .act (.surf (.plainRead 1 0 1)),
+       .unlock 1 0]
+    lockHb trace 1 4 ∧
+    LockRun lockFree trace lockFree := by
+  refine ⟨?_, ?_⟩
+  · apply lockHb_trans
+      (lockHb_of_po (i := 1) (j := 2)
+        (by decide) (by decide) (by decide) rfl)
+    apply lockHb_trans
+      (lockHb_unlock_lock (i := 2) (j := 3)
+        (t1 := 0) (t2 := 1) (m := 0) rfl rfl
+        (by decide) (by
+          intro k hk1 hk2
+          omega))
+    exact lockHb_of_po (i := 3) (j := 4)
+      (by decide) (by decide) (by decide) rfl
+  · apply LockRun.lock rfl
+    apply LockRun.act
+    apply LockRun.unlock (lockSet_self _ _ _)
+    have hset : lockSet (lockSet lockFree 0
+        (some 0)) 0 none = lockFree := by
+      funext x
+      by_cases hx : x = 0
+      · subst hx; simp [lockSet, lockFree]
+      · simp [lockSet, lockFree, hx]
+    rw [hset]
+    apply LockRun.lock rfl
+    apply LockRun.act
+    apply LockRun.unlock (lockSet_self _ _ _)
+    have hset2 : lockSet (lockSet lockFree 0
+        (some 1)) 0 none = lockFree := by
+      funext x
+      by_cases hx : x = 0
+      · subst hx; simp [lockSet, lockFree]
+      · simp [lockSet, lockFree, hx]
+    rw [hset2]
+    exact LockRun.nil
+
+/-- Access entries of a lock trace, in order. -/
+def lockActs (trace : List LockEv) :
+    List ConcAccess :=
+  trace.filterMap fun e =>
+    match e with
+    | .act a => some a
+    | _ => none
+
+/-- Memory after a lock trace: accesses fold
+    over memory, lock markers change none. -/
+def lockMemRun (mem : OpMem)
+    (trace : List LockEv) : OpMem :=
+  concMemRun mem (lockActs trace)
+
+theorem lockActs_append (xs ys : List LockEv) :
+    lockActs (xs ++ ys) =
+      lockActs xs ++ lockActs ys := by
+  simp [lockActs, List.filterMap_append]
+
+theorem lockMemRun_append (mem : OpMem)
+    (xs ys : List LockEv) :
+    lockMemRun mem (xs ++ ys) =
+      lockMemRun (lockMemRun mem xs) ys := by
+  simp [lockMemRun, lockActs_append,
+    concMemRun_append]
+
+theorem lockMemRun_lock_unlock (mem : OpMem)
+    (tid m : Nat) :
+    lockMemRun mem [.lock tid m] = mem ∧
+    lockMemRun mem [.unlock tid m] = mem := by
+  simp [lockMemRun, lockActs, concMemRun]
+
+/-- Two lock-protected increments of location
+    0, each reading then writing inside the
+    critical section, end at 2 — and the trace
+    is admissible. -/
+theorem lockCounter_protected :
+    let trace : List LockEv :=
+      [.lock 0 0,
+       .act (.surf (.plainRead 0 0 0)),
+       .act (.surf (.plainWrite 0 0 1)),
+       .unlock 0 0,
+       .lock 1 0,
+       .act (.surf (.plainRead 1 0 1)),
+       .act (.surf (.plainWrite 1 0 2)),
+       .unlock 1 0]
+    LockRun lockFree trace lockFree ∧
+    lockMemRun (fun _ => 0) trace 0 = 2 := by
+  refine ⟨?_, rfl⟩
+  apply LockRun.lock rfl
+  apply LockRun.act
+  apply LockRun.act
+  apply LockRun.unlock (lockSet_self _ _ _)
+  have hset : lockSet (lockSet lockFree 0
+      (some 0)) 0 none = lockFree := by
+    funext x
+    by_cases hx : x = 0
+    · subst hx; simp [lockSet, lockFree]
+    · simp [lockSet, lockFree, hx]
+  rw [hset]
+  apply LockRun.lock rfl
+  apply LockRun.act
+  apply LockRun.act
+  apply LockRun.unlock (lockSet_self _ _ _)
+  have hset2 : lockSet (lockSet lockFree 0
+      (some 1)) 0 none = lockFree := by
+    funext x
+    by_cases hx : x = 0
+    · subst hx; simp [lockSet, lockFree]
+    · simp [lockSet, lockFree, hx]
+  rw [hset2]
+  exact LockRun.nil
+
+/-- The same increments unprotected and
+    interleaved — both read 0, both write 1 —
+    end at 1: the lost update. -/
+theorem lockCounter_racy :
+    lockMemRun (fun _ => 0)
+      [.act (.surf (.plainRead 0 0 0)),
+       .act (.surf (.plainRead 1 0 0)),
+       .act (.surf (.plainWrite 0 0 1)),
+       .act (.surf (.plainWrite 1 0 1))] 0 = 1 :=
+  rfl
+
+/-- Counting-semaphore events: P acquires a
+    permit, V returns one. -/
+inductive SemEv where
+  | p (tid : Nat)
+  | v (tid : Nat)
+  deriving DecidableEq, Repr
+
+/-- Semaphore trace admissibility: P requires
+    a permit available and consumes it, V
+    returns one.  At zero permits P blocks —
+    it has no event until a V. -/
+inductive SemRun :
+    Nat → List SemEv → Nat → Prop where
+  | nil {n : Nat} : SemRun n [] n
+  | p {n n' tid : Nat} {t : List SemEv} :
+      0 < n → SemRun (n - 1) t n' →
+      SemRun n (.p tid :: t) n'
+  | v {n n' tid : Nat} {t : List SemEv} :
+      SemRun (n + 1) t n' →
+      SemRun n (.v tid :: t) n'
+
+/-- Number of P operations in a trace. -/
+def semPCount : List SemEv → Nat
+  | [] => 0
+  | .p _ :: t => semPCount t + 1
+  | .v _ :: t => semPCount t
+
+/-- Number of V operations in a trace. -/
+def semVCount : List SemEv → Nat
+  | [] => 0
+  | .p _ :: t => semVCount t
+  | .v _ :: t => semVCount t + 1
+
+/-- Permit invariant: final permits plus P
+    operations equals initial permits plus V
+    operations — permits are neither created
+    nor destroyed except by V and P. -/
+theorem semRun_invariant {n n' : Nat}
+    {t : List SemEv}
+    (h : SemRun n t n') :
+    n' + semPCount t = n + semVCount t := by
+  induction h with
+  | nil => simp [semPCount, semVCount]
+  | p hpos _ ih =>
+      simp only [semPCount, semVCount]
+      omega
+  | v _ ih =>
+      simp only [semPCount, semVCount]
+      omega
+
+/-- P at zero permits blocks: no admissible
+    trace starts with it. -/
+theorem semRun_p_blocked {tid n' : Nat}
+    {t : List SemEv} :
+    ¬ SemRun 0 (.p tid :: t) n' := by
+  intro h
+  cases h with
+  | p hpos _ => omega
+
+/-- A one-permit semaphore is a mutex: no
+    second P is admissible without a V
+    between. -/
+theorem semRun_one_permit {a b n' : Nat} :
+    ¬ SemRun 1 [.p a, .p b] n' := by
+  intro h
+  cases h with
+  | p _ h1 =>
+      cases h1 with
+      | p hpos _ => omega
+
 end XPhageCore
