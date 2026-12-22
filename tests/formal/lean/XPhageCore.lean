@@ -29049,4 +29049,2145 @@ theorem frontend_opt_lower_trace_iff
       (lowerConc_trace_iff hno).mpr h
     exact ⟨regs', concRun_optPipeline_iff.mp hrun⟩
 
+/- ── Assembling and linking core ──
+
+   Primary sources read for this chunk:
+   Stephen Kell, Dominic P. Mulligan & Peter Sewell,
+   "The Missing Link: Explaining ELF Static Linking,
+   Semantically", OOPSLA 2016: static linking is
+   section placement plus symbol resolution plus
+   relocation, and the metadata in relocatable
+   objects is what controls it.  Jeehoon Kang,
+   Yoonseung Kim, Chung-Kil Hur, Derek Dreyer &
+   Viktor Vafeiadis, "Lightweight Verification of
+   Separate Compilation", POPL 2016: separately
+   compiled modules are correct when assembly-level
+   linking refines source-level linking, so the
+   link step is part of the correctness statement,
+   not an unexamined afterthought.  The System V
+   gABI ELF specification, symbol-table and
+   relocation chapters: a symbol table locates and
+   relocates symbolic definitions and references,
+   local symbols are invisible outside their object,
+   global symbols are visible to every object being
+   combined, and a relocation connects a symbolic
+   reference with a symbolic definition by an
+   expression involving the symbol value and an
+   addend, applied at a stated offset.  LLVM's MC
+   object-writer documentation was read for the
+   assembler side of the same boundary: layout and
+   relaxation finish first, symbol indices are bound
+   late, and fixups that cannot be resolved in the
+   object are recorded as relocations.  The model
+   and proofs below are written in this file's own
+   style; no code is taken from those works.
+
+   Model.  An object mirrors the shape of XPhage's
+   own XCU relocatable format (docs/xcu-format.md)
+   at word granularity: sections with a kind, an
+   alignment and contents; symbols with a name
+   (a natural, as elsewhere in this file), a
+   binding (local, global or weak), an optional
+   defining section and an offset in it; and
+   relocations naming a section, an offset in it,
+   a symbol index, a kind (absolute `S + A` or
+   PC-relative `S + A - P`, the two XCU forms this
+   fragment models) and a signed addend.  The
+   assembler turns a list of symbolic items
+   (literal words, labels, absolute and
+   PC-relative references) into one text section,
+   a symbol table holding every label as a
+   definition and every otherwise-undefined
+   referenced name as an undefined global, and one
+   relocation per reference at the reference's
+   offset, with a zero placeholder word.  The
+   linker lays every section of every object out
+   in order at aligned addresses, resolves each
+   referenced symbol (locals only inside their own
+   object; a unique strong global definition wins;
+   duplicate strong definitions are an error, not
+   a choice; otherwise the first weak definition;
+   an undefined weak resolves to zero; an
+   undefined global with no definition is an
+   error), and patches each relocation slot with
+   `S + A` or `S + A - P`.  Linking fails as a
+   whole (`none`) when any relocation is out of
+   bounds or names a symbol that does not resolve:
+   a hard error, never a silent wrong address.
+
+   What is proved: layout bases are aligned,
+   sections are placed in order without overlap,
+   and every placed section is the section it
+   claims to be; resolution is sound (a resolved
+   global address is a strong or weak definition
+   address, or zero for an undefined weak),
+   duplicate strong definitions and missing
+   globals do not resolve, a unique strong
+   definition resolves to itself, and locals never
+   consult another object; patching preserves
+   section lengths and every non-relocated word,
+   and a relocation slot holds exactly `S + A`
+   resp. `S + A - P`; the assembled-then-linked
+   path places a label at base-plus-offset and a
+   reference slot at the label's linked address
+   plus its addend; appending an empty object
+   changes neither resolution nor the linked
+   image of the objects before it.  A concrete
+   two-object example links a definition in one
+   object to absolute and PC-relative references
+   in another.
+
+   Honest scope.  This is the assembling/linking
+   core of the modelled fragment, not the real
+   Lysogen linker: contents are words, not bytes,
+   so instruction encoding, relocation field
+   widths, overflow checks and the other XCU
+   relocation types (PLT/GOT, TLS, AArch64
+   page/offset pairs) are absent; there are no
+   archives or archive-member pulling, no common
+   symbols, no dynamic linking, PLT/GOT synthesis,
+   copy relocations, entry/startup synthesis or
+   ELF/XCU serialisation, and no section garbage
+   collection or linker scripts.  Nothing here
+   shows the real backend emits these objects or
+   that the real linker implements this resolution
+   order; that refinement is future work, as are
+   interleaving/scheduling, locks, unbounded
+   loops, the real lexer/grammar and ownership
+   sema.  No whole-language or Rust-level claim
+   is made; the limitations section stays. -/
+
+/-- Section kinds, mirroring the XCU section
+    kinds this fragment needs. -/
+inductive ObjSectionKind where
+  | text | rodata | data | bss
+  deriving DecidableEq, Repr
+
+/-- One relocatable section: kind, alignment
+    (in words; zero means no constraint) and
+    contents as words.  A `bss` section's contents
+    are its zero words, already materialised at
+    this granularity. -/
+structure ObjSection where
+  kind : ObjSectionKind
+  align : Nat
+  words : List Int
+  deriving DecidableEq, Repr
+
+/-- Symbol binding: local symbols are invisible
+    outside their object, global symbols are
+    visible to every object being combined, weak
+    definitions yield to a strong one. -/
+inductive ObjBinding where
+  | local | global | weak
+  deriving DecidableEq, Repr
+
+/-- One symbol-table entry.  `sec = none` is
+    an undefined symbol; `sec = some i` is a
+    definition at `offset` words into section
+    `i` of its own object. -/
+structure ObjSymbol where
+  name : Nat
+  binding : ObjBinding
+  sec : Option Nat
+  offset : Nat
+  size : Nat
+  deriving DecidableEq, Repr
+
+/-- Relocation kinds modelled: absolute
+    `S + A` and PC-relative `S + A - P`, the
+    `ABS64` and `PC32` forms of the XCU table at
+    word granularity. -/
+inductive ObjRelocKind where
+  | abs | pc
+  deriving DecidableEq, Repr
+
+/-- One relocation entry: patch the word at
+    `offset` in section `sec` of this object
+    from symbol index `symbol`, with signed
+    addend `addend`. -/
+structure ObjReloc where
+  sec : Nat
+  offset : Nat
+  symbol : Nat
+  kind : ObjRelocKind
+  addend : Int
+  deriving DecidableEq, Repr
+
+/-- A relocatable object: sections, symbol table
+    and relocation table, the XCU shape. -/
+structure LinkObject where
+  sections : List ObjSection
+  symbols : List ObjSymbol
+  relocs : List ObjReloc
+  deriving DecidableEq, Repr
+
+/-- Round `addr` up to a multiple of `align`;
+    alignment zero is no constraint. -/
+def alignUp (addr align : Nat) : Nat :=
+  if align = 0 then addr
+  else ((addr + align - 1) / align) * align
+
+theorem le_alignUp (addr align : Nat) :
+    addr ≤ alignUp addr align := by
+  unfold alignUp
+  split
+  · exact Nat.le_refl addr
+  · rename_i h
+    have hpos : 0 < align := Nat.pos_of_ne_zero h
+    have h1 : addr + align - 1 =
+        align * ((addr + align - 1) / align) +
+          (addr + align - 1) % align :=
+      (Nat.div_add_mod _ _).symm
+    have h2 : (addr + align - 1) % align < align :=
+      Nat.mod_lt _ hpos
+    have h3 : align * ((addr + align - 1) / align) =
+        ((addr + align - 1) / align) * align :=
+      Nat.mul_comm _ _
+    omega
+
+theorem alignUp_dvd {addr align : Nat}
+    (h : align ≠ 0) : align ∣ alignUp addr align := by
+  unfold alignUp
+  rw [ite_eq_right h]
+  exact ⟨(addr + align - 1) / align, Nat.mul_comm _ _⟩
+
+theorem alignUp_eq_of_dvd {addr align : Nat}
+    (h : align ∣ addr) : alignUp addr align = addr := by
+  unfold alignUp
+  split
+  · rfl
+  · rename_i hne
+    obtain ⟨k, hk⟩ := h
+    have hpos : 0 < align := Nat.pos_of_ne_zero hne
+    have : (addr + align - 1) / align = k := by
+      rw [hk]
+      cases k with
+      | zero =>
+        simp only [Nat.mul_zero, Nat.zero_add]
+        exact Nat.div_eq_of_lt (by omega)
+      | succ k =>
+        have : align * (k + 1) + align - 1 =
+            align * (k + 1) + (align - 1) := by omega
+        rw [this, Nat.mul_add_div hpos]
+        have : (align - 1) / align = 0 :=
+          Nat.div_eq_of_lt (by omega)
+        omega
+    rw [this, hk]
+    exact Nat.mul_comm _ _
+
+theorem alignUp_le_of_dvd {addr align bound : Nat}
+    (haddr : addr ≤ bound) (hdvd : align ∣ bound) :
+    alignUp addr align ≤ bound := by
+  unfold alignUp
+  split
+  · exact haddr
+  · rename_i hne
+    obtain ⟨k, hk⟩ := hdvd
+    have hpos : 0 < align := Nat.pos_of_ne_zero hne
+    have hdiv : (addr + align - 1) / align ≤ k := by
+      rw [Nat.div_le_iff_le_mul_add_pred hpos]
+      omega
+    calc ((addr + align - 1) / align) * align
+        ≤ k * align := Nat.mul_le_mul_right align hdiv
+      _ = bound := by rw [hk]; exact Nat.mul_comm _ _
+
+/-- A section after layout: which object and
+    section it came from, its base address, and
+    its (possibly patched) contents. -/
+structure PlacedSection where
+  obj : Nat
+  sec : Nat
+  base : Nat
+  kind : ObjSectionKind
+  align : Nat
+  words : List Int
+  deriving DecidableEq, Repr
+
+/-- The address just past a list of sections laid
+    out from `base`, in order, each aligned. -/
+def layoutEndFrom (base : Nat) :
+    List ObjSection → Nat
+  | [] => base
+  | s :: ss =>
+      layoutEndFrom
+        (alignUp base s.align + s.words.length) ss
+
+theorem le_layoutEndFrom (base : Nat)
+    (ss : List ObjSection) :
+    base ≤ layoutEndFrom base ss := by
+  induction ss generalizing base with
+  | nil => exact Nat.le_refl base
+  | cons s ss ih =>
+    exact Nat.le_trans
+      (Nat.le_trans (le_alignUp base s.align)
+        (Nat.le_add_right _ _))
+      (ih _)
+
+/-- Lay out one object's sections from `base`,
+    tagging each with its object and section
+    index. -/
+def placeSectionsFrom (obj sec base : Nat) :
+    List ObjSection → List PlacedSection
+  | [] => []
+  | s :: ss =>
+      ⟨obj, sec, alignUp base s.align,
+        s.kind, s.align, s.words⟩ ::
+        placeSectionsFrom obj (sec + 1)
+          (alignUp base s.align + s.words.length) ss
+
+/-- Lay out every object's sections in order:
+    object order first, then section order, each
+    section aligned, no gaps beyond alignment. -/
+def placeObjectsFrom (object base : Nat) :
+    List LinkObject → List PlacedSection
+  | [] => []
+  | o :: os =>
+      placeSectionsFrom object 0 base o.sections ++
+        placeObjectsFrom (object + 1)
+          (layoutEndFrom base o.sections) os
+
+/-- Layout of a whole link: objects placed from
+    `base` in the order given. -/
+def placeObjects (base : Nat)
+    (objs : List LinkObject) : List PlacedSection :=
+  placeObjectsFrom 0 base objs
+
+theorem placeSectionsFrom_length
+    (obj sec base : Nat)
+    (ss : List ObjSection) :
+    (placeSectionsFrom obj sec base ss).length =
+      ss.length := by
+  induction ss generalizing sec base with
+  | nil => rfl
+  | cons s ss ih =>
+    simp [placeSectionsFrom, ih]
+
+theorem placeObjectsFrom_length
+    (object base : Nat) (objs : List LinkObject) :
+    (placeObjectsFrom object base objs).length =
+      (objs.map (fun o => o.sections.length)).sum := by
+  induction objs generalizing object base with
+  | nil => rfl
+  | cons o os ih =>
+    simp [placeObjectsFrom, List.length_append,
+      placeSectionsFrom_length, ih]
+
+/-- Every placed section lies inside the layout
+    span: its base is at or after the start and
+    its end at or before the layout end. -/
+theorem placeSectionsFrom_bounded
+    {obj sec base : Nat}
+    {ss : List ObjSection} {p : PlacedSection}
+    (hp : p ∈ placeSectionsFrom obj sec base ss) :
+    base ≤ p.base ∧
+      p.base + p.words.length ≤
+        layoutEndFrom base ss := by
+  induction ss generalizing sec base with
+  | nil => simp [placeSectionsFrom] at hp
+  | cons s ss ih =>
+    simp only [placeSectionsFrom, List.mem_cons] at hp
+    rcases hp with rfl | hp
+    · constructor
+      · exact le_alignUp base s.align
+      · exact le_layoutEndFrom _ ss
+    · obtain ⟨h1, h2⟩ := ih hp
+      constructor
+      · exact Nat.le_trans
+          (Nat.le_trans (le_alignUp base s.align)
+            (Nat.le_add_right _ _)) h1
+      · exact h2
+
+theorem placeObjectsFrom_bounded
+    {object base : Nat} {objs : List LinkObject}
+    {p : PlacedSection}
+    (hp : p ∈ placeObjectsFrom object base objs) :
+    base ≤ p.base := by
+  induction objs generalizing object base with
+  | nil => simp [placeObjectsFrom] at hp
+  | cons o os ih =>
+    simp only [placeObjectsFrom, List.mem_append] at hp
+    rcases hp with hp | hp
+    · exact (placeSectionsFrom_bounded hp).1
+    · exact Nat.le_trans (le_layoutEndFrom base o.sections)
+        (ih hp)
+
+/-- Placed sections are ordered and disjoint:
+    in the placed list, every earlier section
+    ends at or before every later section starts.
+    Stated over list indices. -/
+theorem placeSectionsFrom_ordered
+    (obj sec base : Nat)
+    (ss : List ObjSection)
+    {i j : Nat}
+    (hi : i < (placeSectionsFrom obj sec base ss).length)
+    (hj : j < (placeSectionsFrom obj sec base ss).length)
+    (hij : i < j) :
+    (placeSectionsFrom obj sec base ss)[i].base +
+        (placeSectionsFrom obj sec base ss)[i].words.length ≤
+      (placeSectionsFrom obj sec base ss)[j].base := by
+  induction ss generalizing sec base i j with
+  | nil => simp [placeSectionsFrom] at hi
+  | cons s ss ih =>
+    cases i with
+    | zero =>
+      cases j with
+      | zero => omega
+      | succ j =>
+        have hj' : j <
+            (placeSectionsFrom obj (sec + 1)
+              (alignUp base s.align + s.words.length) ss).length := by
+          simpa [placeSectionsFrom] using hj
+        have hmem :
+            (placeSectionsFrom obj (sec + 1)
+              (alignUp base s.align + s.words.length) ss)[j] ∈
+              placeSectionsFrom obj (sec + 1)
+                (alignUp base s.align + s.words.length) ss :=
+          List.getElem_mem hj'
+        have hb := (placeSectionsFrom_bounded hmem).1
+        simp only [placeSectionsFrom, List.getElem_cons_zero,
+          List.getElem_cons_succ]
+        exact hb
+    | succ i =>
+      cases j with
+      | zero => omega
+      | succ j =>
+        have hi' : i <
+            (placeSectionsFrom obj (sec + 1)
+              (alignUp base s.align + s.words.length) ss).length := by
+          simpa [placeSectionsFrom] using hi
+        have hj' : j <
+            (placeSectionsFrom obj (sec + 1)
+              (alignUp base s.align + s.words.length) ss).length := by
+          simpa [placeSectionsFrom] using hj
+        simp only [placeSectionsFrom, List.getElem_cons_succ]
+        exact ih _ _ hi' hj' (by omega)
+
+
+/-- Pairwise layout order: every section ends at
+    or before every later section starts. -/
+def PlacedOrdered : List PlacedSection → Prop
+  | [] => True
+  | p :: ps =>
+      (∀ q ∈ ps, p.base + p.words.length ≤ q.base) ∧
+        PlacedOrdered ps
+
+theorem placedOrdered_append {ps qs : List PlacedSection}
+    (hps : PlacedOrdered ps) (hqs : PlacedOrdered qs)
+    (hcross : ∀ p ∈ ps, ∀ q ∈ qs,
+      p.base + p.words.length ≤ q.base) :
+    PlacedOrdered (ps ++ qs) := by
+  induction ps with
+  | nil => exact hqs
+  | cons p ps ih =>
+    obtain ⟨hhead, htail⟩ := hps
+    refine ⟨?_, ih htail (fun a ha b hb =>
+      hcross a (List.mem_cons_of_mem p ha) b hb)⟩
+    intro q hq
+    rcases List.mem_append.mp hq with hq | hq
+    · exact hhead q hq
+    · exact hcross p (List.mem_cons_self) q hq
+
+theorem placeSectionsFrom_placedOrdered
+    (obj sec base : Nat) (ss : List ObjSection) :
+    PlacedOrdered (placeSectionsFrom obj sec base ss) := by
+  induction ss generalizing sec base with
+  | nil => trivial
+  | cons s ss ih =>
+    refine ⟨?_, ih _ _⟩
+    intro q hq
+    exact (placeSectionsFrom_bounded hq).1
+
+/-- The whole layout is ordered and disjoint,
+    across object boundaries as well as inside
+    one object. -/
+theorem placeObjectsFrom_placedOrdered
+    (obj base : Nat) (objs : List LinkObject) :
+    PlacedOrdered (placeObjectsFrom obj base objs) := by
+  induction objs generalizing obj base with
+  | nil => trivial
+  | cons o os ih =>
+    apply placedOrdered_append
+    · exact placeSectionsFrom_placedOrdered _ _ _ _
+    · exact ih _ _
+    · intro p hp q hq
+      exact Nat.le_trans
+        (placeSectionsFrom_bounded hp).2
+        (placeObjectsFrom_bounded hq)
+
+theorem placeObjects_placedOrdered
+    (base : Nat) (objs : List LinkObject) :
+    PlacedOrdered (placeObjects base objs) :=
+  placeObjectsFrom_placedOrdered 0 base objs
+
+/-- A placed section really is one of the input
+    sections, with its kind, alignment and
+    contents unchanged and its base aligned. -/
+theorem mem_placeSectionsFrom_fields
+    {obj sec base : Nat} {ss : List ObjSection}
+    {p : PlacedSection}
+    (hp : p ∈ placeSectionsFrom obj sec base ss) :
+    ∃ s ∈ ss, p.obj = obj ∧ p.kind = s.kind ∧
+      p.align = s.align ∧ p.words = s.words ∧
+      (s.align = 0 ∨ s.align ∣ p.base) := by
+  induction ss generalizing sec base with
+  | nil => simp [placeSectionsFrom] at hp
+  | cons s ss ih =>
+    simp only [placeSectionsFrom, List.mem_cons] at hp
+    rcases hp with rfl | hp
+    · refine ⟨s, List.mem_cons_self, rfl, rfl,
+        rfl, rfl, ?_⟩
+      by_cases h : s.align = 0
+      · exact Or.inl h
+      · exact Or.inr (alignUp_dvd h)
+    · obtain ⟨t, ht, h1, h2, h3, h4, h5⟩ := ih hp
+      exact ⟨t, List.mem_cons_of_mem s ht, h1, h2,
+        h3, h4, h5⟩
+
+theorem mem_placeObjectsFrom_fields
+    {obj base : Nat} {objs : List LinkObject}
+    {p : PlacedSection}
+    (hp : p ∈ placeObjectsFrom obj base objs) :
+    ∃ o ∈ objs, ∃ s ∈ o.sections,
+      p.kind = s.kind ∧ p.align = s.align ∧
+        p.words = s.words ∧
+        (s.align = 0 ∨ s.align ∣ p.base) := by
+  induction objs generalizing obj base with
+  | nil => simp [placeObjectsFrom] at hp
+  | cons o os ih =>
+    simp only [placeObjectsFrom, List.mem_append] at hp
+    rcases hp with hp | hp
+    · obtain ⟨s, hs, -, h2, h3, h4, h5⟩ :=
+        mem_placeSectionsFrom_fields hp
+      exact ⟨o, List.mem_cons_self, s, hs,
+        h2, h3, h4, h5⟩
+    · obtain ⟨o', ho', s, hs, h2, h3, h4, h5⟩ := ih hp
+      exact ⟨o', List.mem_cons_of_mem o ho', s, hs,
+        h2, h3, h4, h5⟩
+
+
+/-- The placed section for one object/section
+    pair, if layout produced it. -/
+def placedAt (placed : List PlacedSection)
+    (obj sec : Nat) : Option PlacedSection :=
+  placed.find? (fun p => p.obj == obj && p.sec == sec)
+
+theorem placedAt_mem {placed : List PlacedSection}
+    {obj sec : Nat} {p : PlacedSection}
+    (h : placedAt placed obj sec = some p) :
+    p ∈ placed ∧ p.obj = obj ∧ p.sec = sec := by
+  unfold placedAt at h
+  have hmem := List.mem_of_find?_eq_some h
+  have hcond := List.find?_some h
+  simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+  exact ⟨hmem, hcond.1, hcond.2⟩
+
+/-- The linked address of a defined symbol: its
+    section's base plus its offset in the section.
+    Undefined symbols have no address of their
+    own; resolution supplies one from another
+    object, or fails. -/
+def symbolAddress (placed : List PlacedSection)
+    (obj : Nat) (sym : ObjSymbol) : Option Nat :=
+  match sym.sec with
+  | none => none
+  | some sec =>
+      (placedAt placed obj sec).map
+        (fun p => p.base + sym.offset)
+
+theorem symbolAddress_undefined
+    (placed : List PlacedSection) (obj : Nat)
+    {sym : ObjSymbol} (h : sym.sec = none) :
+    symbolAddress placed obj sym = none := by
+  unfold symbolAddress
+  rw [h]
+
+theorem symbolAddress_defined
+    {placed : List PlacedSection} {obj sec : Nat}
+    {sym : ObjSymbol} {p : PlacedSection}
+    (hsec : sym.sec = some sec)
+    (hp : placedAt placed obj sec = some p) :
+    symbolAddress placed obj sym =
+      some (p.base + sym.offset) := by
+  simp [symbolAddress, hsec, hp]
+
+/-- Addresses of every definition of `name` with
+    the given binding, in object order then
+    symbol-table order, starting object numbering
+    at `obj`.  Undefined entries contribute
+    nothing: only definitions are collected. -/
+def bindingDefinitionsFrom
+    (placed : List PlacedSection) (obj : Nat)
+    (binding : ObjBinding) (name : Nat) :
+    List LinkObject → List Nat
+  | [] => []
+  | o :: os =>
+      (o.symbols.filterMap (fun s =>
+        if s.name = name ∧ s.binding = binding then
+          symbolAddress placed obj s
+        else none)) ++
+        bindingDefinitionsFrom placed (obj + 1)
+          binding name os
+
+/-- All definition addresses of a name with a
+    binding, across the whole link. -/
+def bindingDefinitions (placed : List PlacedSection)
+    (objs : List LinkObject) (binding : ObjBinding)
+    (name : Nat) : List Nat :=
+  bindingDefinitionsFrom placed 0 binding name objs
+
+theorem mem_bindingDefinitionsFrom_iff
+    {placed : List PlacedSection} {obj : Nat}
+    {binding : ObjBinding} {name addr : Nat}
+    {objs : List LinkObject} :
+    addr ∈ bindingDefinitionsFrom placed obj
+        binding name objs ↔
+      ∃ oi o s, objs[oi]? = some o ∧
+        s ∈ o.symbols ∧ s.name = name ∧
+        s.binding = binding ∧
+        symbolAddress placed (obj + oi) s =
+          some addr := by
+  induction objs generalizing obj with
+  | nil => simp [bindingDefinitionsFrom]
+  | cons o os ih =>
+    constructor
+    · intro h
+      simp only [bindingDefinitionsFrom,
+        List.mem_append, List.mem_filterMap] at h
+      rcases h with ⟨s, hs, haddr⟩ | h
+      · by_cases hcond :
+            s.name = name ∧ s.binding = binding
+        · rw [ite_eq_left hcond] at haddr
+          exact ⟨0, o, s, rfl, hs, hcond.1, hcond.2,
+            by simpa using haddr⟩
+        · rw [ite_eq_right hcond] at haddr
+          simp at haddr
+      · obtain ⟨oi, o', s, ho, hs, hn, hb, haddr⟩ :=
+          ih.mp h
+        refine ⟨oi + 1, o', s, ?_, hs, hn, hb, ?_⟩
+        · cases oi <;> simpa using ho
+        · have : obj + (oi + 1) = obj + 1 + oi := by
+            omega
+          rw [this]
+          exact haddr
+    · rintro ⟨oi, o', s, ho, hs, hn, hb, haddr⟩
+      cases oi with
+      | zero =>
+        simp only [List.getElem?_cons_zero,
+          Option.some.injEq] at ho
+        subst ho
+        simp only [bindingDefinitionsFrom,
+          List.mem_append, List.mem_filterMap]
+        left
+        exact ⟨s, hs, by
+          rw [ite_eq_left ⟨hn, hb⟩]
+          simpa using haddr⟩
+      | succ oi =>
+        simp only [List.getElem?_cons_succ] at ho
+        simp only [bindingDefinitionsFrom,
+          List.mem_append]
+        right
+        apply ih.mpr
+        refine ⟨oi, o', s, ho, hs, hn, hb, ?_⟩
+        have : obj + (oi + 1) = obj + 1 + oi := by
+          omega
+        rw [this] at haddr
+        exact haddr
+
+theorem bindingDefinitionsFrom_append
+    (placed : List PlacedSection) (obj : Nat)
+    (binding : ObjBinding) (name : Nat)
+    (objs1 objs2 : List LinkObject) :
+    bindingDefinitionsFrom placed obj binding name
+        (objs1 ++ objs2) =
+      bindingDefinitionsFrom placed obj binding name
+          objs1 ++
+        bindingDefinitionsFrom placed
+          (obj + objs1.length) binding name objs2 := by
+  induction objs1 generalizing obj with
+  | nil => simp [bindingDefinitionsFrom]
+  | cons o os ih =>
+    simp only [List.cons_append, bindingDefinitionsFrom,
+      List.length_cons, List.append_assoc]
+    rw [ih]
+    have : obj + (os.length + 1) =
+        obj + 1 + os.length := by omega
+    rw [this]
+
+/-- Resolution of a global name: a unique strong
+    definition wins, duplicate strong definitions
+    are an error, otherwise the first weak
+    definition, otherwise an error. -/
+def resolveGlobalName (placed : List PlacedSection)
+    (objs : List LinkObject) (name : Nat) :
+    Option Nat :=
+  match bindingDefinitions placed objs .global name,
+      bindingDefinitions placed objs .weak name with
+  | [a], _ => some a
+  | [], w :: _ => some w
+  | _, _ => none
+
+/-- Resolution of a weak name: as global, except
+    a name with no definition at all resolves to
+    zero instead of failing. -/
+def resolveWeakName (placed : List PlacedSection)
+    (objs : List LinkObject) (name : Nat) :
+    Option Nat :=
+  match bindingDefinitions placed objs .global name,
+      bindingDefinitions placed objs .weak name with
+  | [a], _ => some a
+  | [], w :: _ => some w
+  | [], [] => some 0
+  | _, _ => none
+
+/-- Resolve one symbol-table entry in its object:
+    locals only ever inside their own object,
+    globals and weaks by name across the link. -/
+def resolveSymbol (placed : List PlacedSection)
+    (objs : List LinkObject) (obj : Nat)
+    (sym : ObjSymbol) : Option Nat :=
+  match sym.binding with
+  | .local => symbolAddress placed obj sym
+  | .global => resolveGlobalName placed objs sym.name
+  | .weak => resolveWeakName placed objs sym.name
+
+/-- A local symbol never consults another object:
+    its resolution depends only on the layout and
+    its own entry. -/
+theorem resolveSymbol_local
+    (placed : List PlacedSection)
+    (objs : List LinkObject) (obj : Nat)
+    {sym : ObjSymbol} (h : sym.binding = .local) :
+    resolveSymbol placed objs obj sym =
+      symbolAddress placed obj sym := by
+  unfold resolveSymbol
+  rw [h]
+
+theorem resolveGlobalName_unique
+    {placed : List PlacedSection}
+    {objs : List LinkObject} {name addr : Nat}
+    (h : bindingDefinitions placed objs .global name =
+      [addr]) :
+    resolveGlobalName placed objs name = some addr := by
+  unfold resolveGlobalName
+  rw [h]
+
+theorem resolveGlobalName_duplicate
+    {placed : List PlacedSection}
+    {objs : List LinkObject} {name a b : Nat}
+    {rest : List Nat}
+    (h : bindingDefinitions placed objs .global name =
+      a :: b :: rest) :
+    resolveGlobalName placed objs name = none := by
+  unfold resolveGlobalName
+  rw [h]
+
+theorem resolveGlobalName_missing
+    {placed : List PlacedSection}
+    {objs : List LinkObject} {name : Nat}
+    (hg : bindingDefinitions placed objs .global name =
+      [])
+    (hw : bindingDefinitions placed objs .weak name =
+      []) :
+    resolveGlobalName placed objs name = none := by
+  unfold resolveGlobalName
+  rw [hg, hw]
+
+theorem resolveWeakName_missing
+    {placed : List PlacedSection}
+    {objs : List LinkObject} {name : Nat}
+    (hg : bindingDefinitions placed objs .global name =
+      [])
+    (hw : bindingDefinitions placed objs .weak name =
+      []) :
+    resolveWeakName placed objs name = some 0 := by
+  unfold resolveWeakName
+  rw [hg, hw]
+
+theorem resolveWeakName_duplicate
+    {placed : List PlacedSection}
+    {objs : List LinkObject} {name a b : Nat}
+    {rest : List Nat}
+    (h : bindingDefinitions placed objs .global name =
+      a :: b :: rest) :
+    resolveWeakName placed objs name = none := by
+  unfold resolveWeakName
+  rw [h]
+
+/-- Resolution is sound: a resolved global
+    address is the address of a strong or weak
+    definition of that name somewhere in the
+    link — never an invented address. -/
+theorem resolveGlobalName_sound
+    {placed : List PlacedSection}
+    {objs : List LinkObject} {name addr : Nat}
+    (h : resolveGlobalName placed objs name =
+      some addr) :
+    addr ∈ bindingDefinitions placed objs .global name ∨
+      addr ∈ bindingDefinitions placed objs .weak name := by
+  unfold resolveGlobalName at h
+  cases hg : bindingDefinitions placed objs .global name with
+  | nil =>
+    cases hw : bindingDefinitions placed objs .weak name with
+    | nil => simp [hg, hw] at h
+    | cons w ws =>
+      simp [hg, hw] at h
+      subst h
+      exact Or.inr (by simp)
+  | cons a as =>
+    cases as with
+    | nil =>
+      simp [hg] at h
+      subst h
+      exact Or.inl (by simp)
+    | cons b bs =>
+      cases hw : bindingDefinitions placed objs .weak name <;>
+        simp [hg, hw] at h
+
+theorem resolveWeakName_sound
+    {placed : List PlacedSection}
+    {objs : List LinkObject} {name addr : Nat}
+    (h : resolveWeakName placed objs name =
+      some addr) :
+    addr = 0 ∨
+      addr ∈ bindingDefinitions placed objs .global name ∨
+      addr ∈ bindingDefinitions placed objs .weak name := by
+  unfold resolveWeakName at h
+  cases hg : bindingDefinitions placed objs .global name with
+  | nil =>
+    cases hw : bindingDefinitions placed objs .weak name with
+    | nil =>
+      simp [hg, hw] at h
+      exact Or.inl h.symm
+    | cons w ws =>
+      simp [hg, hw] at h
+      subst h
+      exact Or.inr (Or.inr (by simp))
+  | cons a as =>
+    cases as with
+    | nil =>
+      simp [hg] at h
+      subst h
+      exact Or.inr (Or.inl (by simp))
+    | cons b bs =>
+      cases hw : bindingDefinitions placed objs .weak name <;>
+        simp [hg, hw] at h
+
+/-- The entry symbol of a link resolves exactly
+    as a global name: unique strong definition or
+    first weak, duplicate or missing is an
+    error. -/
+def linkEntry (placed : List PlacedSection)
+    (objs : List LinkObject) (name : Nat) :
+    Option Nat :=
+  resolveGlobalName placed objs name
+
+
+/-- The value a relocation writes: `S + A` for
+    absolute, `S + A - P` for PC-relative, where
+    `S` is the resolved symbol address and `P`
+    the address of the slot being patched. -/
+def relocValue (kind : ObjRelocKind) (S : Nat)
+    (addend : Int) (P : Nat) : Int :=
+  match kind with
+  | .abs => (S : Int) + addend
+  | .pc => (S : Int) + addend - (P : Int)
+
+theorem relocValue_abs (S : Nat) (addend : Int)
+    (P : Nat) :
+    relocValue .abs S addend P = (S : Int) + addend :=
+  rfl
+
+theorem relocValue_pc (S : Nat) (addend : Int)
+    (P : Nat) :
+    relocValue .pc S addend P =
+      (S : Int) + addend - (P : Int) :=
+  rfl
+
+/-- The value one relocation entry writes, if its
+    symbol index is in range, its symbol resolves
+    and its section was placed. -/
+def relocTarget (placed : List PlacedSection)
+    (objs : List LinkObject) (obj : Nat)
+    (r : ObjReloc) : Option Int := do
+  let o ← objs[obj]?
+  let sym ← o.symbols[r.symbol]?
+  let addr ← resolveSymbol placed objs obj sym
+  let p ← placedAt placed obj r.sec
+  pure (relocValue r.kind addr r.addend
+    (p.base + r.offset))
+
+theorem relocTarget_eq
+    {placed : List PlacedSection}
+    {objs : List LinkObject} {obj : Nat}
+    {o : LinkObject} {r : ObjReloc}
+    {sym : ObjSymbol} {addr : Nat}
+    {p : PlacedSection}
+    (ho : objs[obj]? = some o)
+    (hsym : o.symbols[r.symbol]? = some sym)
+    (haddr : resolveSymbol placed objs obj sym =
+      some addr)
+    (hp : placedAt placed obj r.sec = some p) :
+    relocTarget placed objs obj r =
+      some (relocValue r.kind addr r.addend
+        (p.base + r.offset)) := by
+  simp [relocTarget, ho, hsym, haddr, hp]
+
+/-- One relocation is linkable: its section and
+    offset are in bounds and its symbol resolves.
+    Anything else is a hard link error. -/
+def relocOk (placed : List PlacedSection)
+    (objs : List LinkObject) (obj : Nat)
+    (r : ObjReloc) : Bool :=
+  match objs[obj]? with
+  | none => false
+  | some o =>
+      match o.sections[r.sec]? with
+      | none => false
+      | some sec =>
+          decide (r.offset < sec.words.length) &&
+            (relocTarget placed objs obj r).isSome
+
+def linkOkFrom (placed : List PlacedSection)
+    (objs : List LinkObject) (obj : Nat) :
+    List LinkObject → Bool
+  | [] => true
+  | o :: os =>
+      o.relocs.all (relocOk placed objs obj) &&
+        linkOkFrom placed objs (obj + 1) os
+
+/-- Every relocation in the link is linkable. -/
+def linkOk (placed : List PlacedSection)
+    (objs : List LinkObject) : Bool :=
+  linkOkFrom placed objs 0 objs
+
+theorem linkOkFrom_iff
+    {placed : List PlacedSection}
+    {objs rest : List LinkObject} {obj : Nat} :
+    linkOkFrom placed objs obj rest = true ↔
+      ∀ oi o, rest[oi]? = some o →
+        ∀ r ∈ o.relocs,
+          relocOk placed objs (obj + oi) r = true := by
+  induction rest generalizing obj with
+  | nil => simp [linkOkFrom]
+  | cons o os ih =>
+    constructor
+    · intro h oi o' ho r hr
+      simp only [linkOkFrom, Bool.and_eq_true] at h
+      cases oi with
+      | zero =>
+        simp only [List.getElem?_cons_zero,
+          Option.some.injEq] at ho
+        subst ho
+        have := List.all_eq_true.mp h.1 r hr
+        simpa using this
+      | succ oi =>
+        simp only [List.getElem?_cons_succ] at ho
+        have h' := ih.mp h.2 oi o' ho r hr
+        have : obj + (oi + 1) = obj + 1 + oi := by
+          omega
+        rw [this]
+        exact h'
+    · intro h
+      simp only [linkOkFrom, Bool.and_eq_true]
+      constructor
+      · apply List.all_eq_true.mpr
+        intro r hr
+        have := h 0 o rfl r hr
+        simpa using this
+      · apply ih.mpr
+        intro oi o' ho r hr
+        have h' := h (oi + 1) o' (by
+          simpa using ho) r hr
+        have : obj + (oi + 1) = obj + 1 + oi := by
+          omega
+        rw [this] at h'
+        exact h'
+
+theorem linkOk_reloc
+    {placed : List PlacedSection}
+    {objs : List LinkObject} {obj : Nat}
+    {o : LinkObject} {r : ObjReloc}
+    (hok : linkOk placed objs = true)
+    (ho : objs[obj]? = some o) (hr : r ∈ o.relocs) :
+    relocOk placed objs obj r = true := by
+  have h := linkOkFrom_iff.mp hok obj o ho r hr
+  simpa using h
+
+/-- A linkable relocation really is in bounds and
+    really resolves: the checker is not vacuous. -/
+theorem relocOk_spec
+    {placed : List PlacedSection}
+    {objs : List LinkObject} {obj : Nat}
+    {o : LinkObject} {r : ObjReloc}
+    (ho : objs[obj]? = some o)
+    (h : relocOk placed objs obj r = true) :
+    ∃ sec, o.sections[r.sec]? = some sec ∧
+      r.offset < sec.words.length ∧
+      ∃ v, relocTarget placed objs obj r = some v := by
+  cases hsec : o.sections[r.sec]? with
+  | none => simp [relocOk, ho, hsec] at h
+  | some sec =>
+    simp only [relocOk, ho, hsec] at h
+    simp only [Bool.and_eq_true, decide_eq_true_eq,
+      Option.isSome_iff_exists] at h
+    exact ⟨sec, rfl, h.1, h.2⟩
+
+/-- Patch words from a starting offset: a word
+    with a relocation at its offset is replaced
+    by that relocation's target value (the first
+    such relocation, if several name one slot);
+    every other word is untouched. -/
+def patchWordsFrom (offset : Nat) :
+    List Int → List ObjReloc →
+      (ObjReloc → Int) → List Int
+  | [], _, _ => []
+  | w :: ws, relocs, target =>
+      (match relocs.find?
+          (fun r => r.offset == offset) with
+       | some r => target r
+       | none => w) ::
+        patchWordsFrom (offset + 1) ws relocs target
+
+def patchWords (words : List Int)
+    (relocs : List ObjReloc)
+    (target : ObjReloc → Int) : List Int :=
+  patchWordsFrom 0 words relocs target
+
+theorem patchWordsFrom_length (offset : Nat)
+    (words : List Int) (relocs : List ObjReloc)
+    (target : ObjReloc → Int) :
+    (patchWordsFrom offset words relocs target).length =
+      words.length := by
+  induction words generalizing offset with
+  | nil => rfl
+  | cons w ws ih =>
+    simp [patchWordsFrom, ih]
+
+theorem patchWords_length (words : List Int)
+    (relocs : List ObjReloc)
+    (target : ObjReloc → Int) :
+    (patchWords words relocs target).length =
+      words.length :=
+  patchWordsFrom_length 0 words relocs target
+
+theorem patchWordsFrom_get? (offset i : Nat)
+    (words : List Int) (relocs : List ObjReloc)
+    (target : ObjReloc → Int) :
+    (patchWordsFrom offset words relocs target)[i]? =
+      (words[i]?).map (fun w =>
+        match relocs.find?
+            (fun r => r.offset == offset + i) with
+        | some r => target r
+        | none => w) := by
+  induction words generalizing offset i with
+  | nil => rfl
+  | cons w ws ih =>
+    cases i with
+    | zero =>
+      simp [patchWordsFrom]
+    | succ i =>
+      simp only [patchWordsFrom, List.getElem?_cons_succ]
+      rw [ih]
+      have harg : offset + 1 + i = offset + (i + 1) := by
+        omega
+      rw [harg]
+
+/-- A word no relocation names is unchanged by
+    patching. -/
+theorem patchWords_get?_of_no_reloc
+    {words : List Int} {relocs : List ObjReloc}
+    {target : ObjReloc → Int} {i : Nat} {w : Int}
+    (hw : words[i]? = some w)
+    (hnone : relocs.find?
+      (fun r => r.offset == i) = none) :
+    (patchWords words relocs target)[i]? = some w := by
+  unfold patchWords
+  rw [patchWordsFrom_get?, hw]
+  simp [hnone]
+
+/-- A relocated slot holds exactly its
+    relocation's target value. -/
+theorem patchWords_get?_of_reloc
+    {words : List Int} {relocs : List ObjReloc}
+    {target : ObjReloc → Int} {r : ObjReloc}
+    {w : Int}
+    (hw : words[r.offset]? = some w)
+    (hfind : relocs.find?
+      (fun x => x.offset == r.offset) = some r) :
+    (patchWords words relocs target)[r.offset]? =
+      some (target r) := by
+  unfold patchWords
+  rw [patchWordsFrom_get?, hw]
+  simp [hfind]
+
+/-- One placed section after patching: same
+    object, section, base, kind and alignment;
+    contents patched by this object's relocations
+    for this section.  Unresolvable targets patch
+    to zero here, but `linkImage` refuses the
+    whole link in that case, so a linked image
+    never contains such a slot. -/
+def linkedSection (placed : List PlacedSection)
+    (objs : List LinkObject) (p : PlacedSection) :
+    PlacedSection :=
+  { p with
+    words := patchWords p.words
+      ((objs[p.obj]?.map (fun o =>
+        o.relocs.filter (fun r => r.sec == p.sec))).getD [])
+      (fun r => (relocTarget placed objs p.obj r).getD 0) }
+
+theorem linkedSection_fields
+    (placed : List PlacedSection)
+    (objs : List LinkObject) (p : PlacedSection) :
+    (linkedSection placed objs p).obj = p.obj ∧
+    (linkedSection placed objs p).sec = p.sec ∧
+    (linkedSection placed objs p).base = p.base ∧
+    (linkedSection placed objs p).kind = p.kind ∧
+    (linkedSection placed objs p).align = p.align ∧
+    (linkedSection placed objs p).words.length =
+      p.words.length := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, ?_⟩
+  unfold linkedSection
+  exact patchWords_length _ _ _
+
+/-- Link objects from `base`: lay out, check
+    every relocation, patch.  `none` is the hard
+    error — duplicate strong definitions, missing
+    globals and out-of-bounds relocations all
+    refuse the whole link. -/
+def linkImage (base : Nat) (objs : List LinkObject) :
+    Option (List PlacedSection) :=
+  if linkOk (placeObjects base objs) objs then
+    some ((placeObjects base objs).map
+      (linkedSection (placeObjects base objs) objs))
+  else none
+
+theorem linkImage_eq_some_iff
+    {base : Nat} {objs : List LinkObject}
+    {image : List PlacedSection} :
+    linkImage base objs = some image ↔
+      linkOk (placeObjects base objs) objs = true ∧
+        image = (placeObjects base objs).map
+          (linkedSection (placeObjects base objs) objs) := by
+  unfold linkImage
+  split
+  · rename_i h
+    constructor
+    · intro himg
+      exact ⟨h, by
+        simp only [Option.some.injEq] at himg
+        exact himg.symm⟩
+    · rintro ⟨-, rfl⟩
+      rfl
+  · rename_i h
+    constructor
+    · intro himg
+      simp at himg
+    · rintro ⟨hok, -⟩
+      rw [hok] at h
+      simp at h
+
+theorem linkImage_none_of_not_ok
+    {base : Nat} {objs : List LinkObject}
+    (h : linkOk (placeObjects base objs) objs = false) :
+    linkImage base objs = none := by
+  unfold linkImage
+  rw [h]
+  rfl
+
+/-- The linked image has exactly the placed
+    sections, in order, with bases, kinds,
+    alignments and lengths preserved. -/
+theorem linkImage_sections
+    {base : Nat} {objs : List LinkObject}
+    {image : List PlacedSection}
+    (h : linkImage base objs = some image) :
+    image.length = (placeObjects base objs).length ∧
+    ∀ q ∈ image, ∃ p ∈ placeObjects base objs,
+      q.obj = p.obj ∧ q.sec = p.sec ∧
+      q.base = p.base ∧ q.kind = p.kind ∧
+      q.align = p.align ∧
+      q.words.length = p.words.length := by
+  obtain ⟨-, rfl⟩ := linkImage_eq_some_iff.mp h
+  constructor
+  · simp
+  · intro q hq
+    simp only [List.mem_map] at hq
+    obtain ⟨p, hp, rfl⟩ := hq
+    exact ⟨p, hp, linkedSection_fields _ _ p⟩
+
+
+/-- A relocated slot in the linked image holds
+    exactly its relocation target value: `S + A`
+    or `S + A - P` by `relocTarget_eq`. -/
+theorem linkImage_reloc_slot
+    {base : Nat} {objs : List LinkObject}
+    {image : List PlacedSection}
+    {p : PlacedSection} {o : LinkObject}
+    {r : ObjReloc} {v w : Int}
+    (himage : linkImage base objs = some image)
+    (hp : p ∈ placeObjects base objs)
+    (ho : objs[p.obj]? = some o)
+    (_hsec : r.sec = p.sec)
+    (hfind : (o.relocs.filter
+        (fun x => x.sec == p.sec)).find?
+        (fun x => x.offset == r.offset) = some r)
+    (htarget : relocTarget (placeObjects base objs)
+      objs p.obj r = some v)
+    (hw : p.words[r.offset]? = some w) :
+    ∃ q ∈ image, q.obj = p.obj ∧ q.sec = p.sec ∧
+      q.base = p.base ∧
+      q.words[r.offset]? = some v := by
+  obtain ⟨-, rfl⟩ := linkImage_eq_some_iff.mp himage
+  refine ⟨linkedSection (placeObjects base objs) objs p,
+    List.mem_map_of_mem hp, rfl, rfl, rfl, ?_⟩
+  unfold linkedSection
+  simp only [ho, Option.map_some, Option.getD_some]
+  have hslot := patchWords_get?_of_reloc
+    (target := fun x =>
+      (relocTarget (placeObjects base objs) objs
+        p.obj x).getD 0) hw hfind
+  simpa [htarget] using hslot
+
+/-- A word no relocation names keeps its object
+    contents in the linked image. -/
+theorem linkImage_word_of_no_reloc
+    {base : Nat} {objs : List LinkObject}
+    {image : List PlacedSection}
+    {p : PlacedSection} {o : LinkObject}
+    {i : Nat} {w : Int}
+    (himage : linkImage base objs = some image)
+    (hp : p ∈ placeObjects base objs)
+    (ho : objs[p.obj]? = some o)
+    (hfind : (o.relocs.filter
+        (fun x => x.sec == p.sec)).find?
+        (fun x => x.offset == i) = none)
+    (hw : p.words[i]? = some w) :
+    ∃ q ∈ image, q.obj = p.obj ∧ q.sec = p.sec ∧
+      q.base = p.base ∧ q.words[i]? = some w := by
+  obtain ⟨-, rfl⟩ := linkImage_eq_some_iff.mp himage
+  refine ⟨linkedSection (placeObjects base objs) objs p,
+    List.mem_map_of_mem hp, rfl, rfl, rfl, ?_⟩
+  unfold linkedSection
+  simp only [ho, Option.map_some, Option.getD_some]
+  exact patchWords_get?_of_no_reloc hw hfind
+
+/-- An unresolvable referenced symbol refuses the
+    whole link. -/
+theorem linkImage_none_of_unresolvable
+    {base : Nat} {objs : List LinkObject}
+    {obj : Nat} {o : LinkObject} {r : ObjReloc}
+    {sym : ObjSymbol}
+    (ho : objs[obj]? = some o) (hr : r ∈ o.relocs)
+    (hsym : o.symbols[r.symbol]? = some sym)
+    (hres : resolveSymbol (placeObjects base objs)
+      objs obj sym = none) :
+    linkImage base objs = none := by
+  apply linkImage_none_of_not_ok
+  cases hok : linkOk (placeObjects base objs) objs with
+  | false => rfl
+  | true =>
+    exfalso
+    have hrel := linkOk_reloc hok ho hr
+    obtain ⟨sec, -, -, v, hv⟩ := relocOk_spec ho hrel
+    simp [relocTarget, ho, hsym, hres] at hv
+
+/-- Duplicate strong definitions of a referenced
+    global refuse the whole link: the linker
+    errors instead of choosing. -/
+theorem linkImage_none_of_duplicate
+    {base : Nat} {objs : List LinkObject}
+    {obj : Nat} {o : LinkObject} {r : ObjReloc}
+    {sym : ObjSymbol} {a b : Nat} {rest : List Nat}
+    (ho : objs[obj]? = some o) (hr : r ∈ o.relocs)
+    (hsym : o.symbols[r.symbol]? = some sym)
+    (hbind : sym.binding = .global)
+    (hdup : bindingDefinitions (placeObjects base objs)
+      objs .global sym.name = a :: b :: rest) :
+    linkImage base objs = none := by
+  apply linkImage_none_of_unresolvable ho hr hsym
+  unfold resolveSymbol
+  rw [hbind]
+  exact resolveGlobalName_duplicate hdup
+
+/-- A referenced global with no definition
+    anywhere refuses the whole link. -/
+theorem linkImage_none_of_missing
+    {base : Nat} {objs : List LinkObject}
+    {obj : Nat} {o : LinkObject} {r : ObjReloc}
+    {sym : ObjSymbol}
+    (ho : objs[obj]? = some o) (hr : r ∈ o.relocs)
+    (hsym : o.symbols[r.symbol]? = some sym)
+    (hbind : sym.binding = .global)
+    (hg : bindingDefinitions (placeObjects base objs)
+      objs .global sym.name = [])
+    (hw : bindingDefinitions (placeObjects base objs)
+      objs .weak sym.name = []) :
+    linkImage base objs = none := by
+  apply linkImage_none_of_unresolvable ho hr hsym
+  unfold resolveSymbol
+  rw [hbind]
+  exact resolveGlobalName_missing hg hw
+
+/-- The empty object: no sections, symbols or
+    relocations. -/
+def emptyLinkObject : LinkObject :=
+  ⟨[], [], []⟩
+
+def layoutEndObjectsFrom (base : Nat) :
+    List LinkObject → Nat
+  | [] => base
+  | o :: os =>
+      layoutEndObjectsFrom
+        (layoutEndFrom base o.sections) os
+
+theorem placeObjectsFrom_append
+    (obj base : Nat) (objs1 objs2 : List LinkObject) :
+    placeObjectsFrom obj base (objs1 ++ objs2) =
+      placeObjectsFrom obj base objs1 ++
+        placeObjectsFrom (obj + objs1.length)
+          (layoutEndObjectsFrom base objs1) objs2 := by
+  induction objs1 generalizing obj base with
+  | nil => simp [placeObjectsFrom, layoutEndObjectsFrom]
+  | cons o os ih =>
+    simp only [List.cons_append, placeObjectsFrom,
+      layoutEndObjectsFrom, List.length_cons,
+      List.append_assoc]
+    rw [ih]
+    have : obj + (os.length + 1) =
+        obj + 1 + os.length := by omega
+    rw [this]
+
+theorem linkOkFrom_append
+    (placed : List PlacedSection)
+    (objs : List LinkObject) (obj : Nat)
+    (objs1 objs2 : List LinkObject) :
+    linkOkFrom placed objs obj (objs1 ++ objs2) =
+      (linkOkFrom placed objs obj objs1 &&
+        linkOkFrom placed objs (obj + objs1.length)
+          objs2) := by
+  induction objs1 generalizing obj with
+  | nil => simp [linkOkFrom]
+  | cons o os ih =>
+    simp only [List.cons_append, linkOkFrom,
+      List.length_cons]
+    rw [ih]
+    have : obj + (os.length + 1) =
+        obj + 1 + os.length := by omega
+    rw [this]
+    cases o.relocs.all (relocOk placed objs obj) <;>
+      cases linkOkFrom placed objs (obj + 1) os <;>
+      cases linkOkFrom placed objs
+        (obj + 1 + os.length) objs2 <;> rfl
+
+/-- Appending an empty object changes neither
+    layout nor the linked image: separate
+    compilation units that contribute nothing do
+    not perturb the link. -/
+theorem placeObjects_append_empty
+    (base : Nat) (objs : List LinkObject) :
+    placeObjects base (objs ++ [emptyLinkObject]) =
+      placeObjects base objs := by
+  unfold placeObjects
+  rw [placeObjectsFrom_append]
+  simp [placeObjectsFrom, emptyLinkObject,
+    placeSectionsFrom]
+
+theorem bindingDefinitions_append_empty
+    (placed : List PlacedSection)
+    (objs : List LinkObject) (binding : ObjBinding)
+    (name : Nat) :
+    bindingDefinitions placed
+        (objs ++ [emptyLinkObject]) binding name =
+      bindingDefinitions placed objs binding name := by
+  unfold bindingDefinitions
+  rw [bindingDefinitionsFrom_append]
+  simp [bindingDefinitionsFrom, emptyLinkObject]
+
+
+theorem relocTarget_append_empty
+    {placed : List PlacedSection}
+    {objs : List LinkObject} {obj : Nat}
+    {r : ObjReloc} (hobj : obj < objs.length) :
+    relocTarget placed (objs ++ [emptyLinkObject])
+        obj r =
+      relocTarget placed objs obj r := by
+  cases ho : objs[obj]? with
+  | none =>
+    simp [relocTarget, List.getElem?_append_left hobj, ho]
+  | some o =>
+    cases hsym : o.symbols[r.symbol]? with
+    | none =>
+      simp [relocTarget, List.getElem?_append_left hobj,
+        ho, hsym]
+    | some sym =>
+      have hres :
+          resolveSymbol placed
+              (objs ++ [emptyLinkObject]) obj sym =
+            resolveSymbol placed objs obj sym := by
+        unfold resolveSymbol resolveGlobalName
+          resolveWeakName
+        cases sym.binding <;>
+          simp [bindingDefinitions_append_empty]
+      simp [relocTarget, List.getElem?_append_left hobj,
+        ho, hsym, hres]
+
+theorem relocOk_append_empty
+    {placed : List PlacedSection}
+    {objs : List LinkObject} {obj : Nat}
+    {r : ObjReloc} (hobj : obj < objs.length) :
+    relocOk placed (objs ++ [emptyLinkObject])
+        obj r =
+      relocOk placed objs obj r := by
+  unfold relocOk
+  rw [List.getElem?_append_left hobj,
+    relocTarget_append_empty hobj]
+
+theorem linkOkFrom_append_empty_left
+    {placed : List PlacedSection}
+    {objs rest : List LinkObject} {obj : Nat}
+    (hbound : obj + rest.length ≤ objs.length) :
+    linkOkFrom placed (objs ++ [emptyLinkObject])
+        obj rest =
+      linkOkFrom placed objs obj rest := by
+  induction rest generalizing obj with
+  | nil => rfl
+  | cons o os ih =>
+    simp only [linkOkFrom, List.length_cons] at hbound ⊢
+    have hobj : obj < objs.length := by omega
+    rw [ih (by omega)]
+    have hall :
+        o.relocs.all
+            (relocOk placed (objs ++ [emptyLinkObject]) obj) =
+          o.relocs.all (relocOk placed objs obj) :=
+      by
+        congr 1
+        funext r
+        exact relocOk_append_empty hobj
+    rw [hall]
+
+theorem linkedSection_append_empty
+    {placed : List PlacedSection}
+    {objs : List LinkObject} {p : PlacedSection}
+    (hobj : p.obj < objs.length) :
+    linkedSection placed (objs ++ [emptyLinkObject]) p =
+      linkedSection placed objs p := by
+  unfold linkedSection
+  rw [List.getElem?_append_left hobj]
+  congr 2
+  funext r
+  rw [relocTarget_append_empty hobj]
+
+theorem mem_placeObjectsFrom_obj_bound
+    {obj base : Nat} {objs : List LinkObject}
+    {p : PlacedSection}
+    (hp : p ∈ placeObjectsFrom obj base objs) :
+    obj ≤ p.obj ∧ p.obj < obj + objs.length := by
+  induction objs generalizing obj base with
+  | nil => simp [placeObjectsFrom] at hp
+  | cons o os ih =>
+    simp only [placeObjectsFrom, List.mem_append,
+      List.length_cons] at hp ⊢
+    rcases hp with hp | hp
+    · obtain ⟨s, -, hobj, -⟩ :=
+        mem_placeSectionsFrom_fields hp
+      omega
+    · obtain ⟨h1, h2⟩ := ih hp
+      omega
+
+theorem linkImage_append_empty
+    (base : Nat) (objs : List LinkObject) :
+    linkImage base (objs ++ [emptyLinkObject]) =
+      linkImage base objs := by
+  unfold linkImage
+  rw [placeObjects_append_empty]
+  have hok :
+      linkOk (placeObjects base objs)
+          (objs ++ [emptyLinkObject]) =
+        linkOk (placeObjects base objs) objs := by
+    unfold linkOk
+    rw [linkOkFrom_append,
+      linkOkFrom_append_empty_left (by simp)]
+    simp [linkOkFrom, emptyLinkObject]
+  rw [hok]
+  congr 2
+  apply List.map_congr_left
+  intro p hp
+  apply linkedSection_append_empty
+  have hb := mem_placeObjectsFrom_obj_bound hp
+  simpa [placeObjects] using hb.2
+
+
+/-- Symbolic assembly items: a literal word, a
+    label definition, or a reference the assembler
+    cannot resolve inside the object and therefore
+    records as a relocation. -/
+inductive AsmItem where
+  | word (w : Int)
+  | label (name : Nat) (binding : ObjBinding)
+  | absRef (name : Nat) (addend : Int)
+  | pcRef (name : Nat) (addend : Int)
+  deriving DecidableEq, Repr
+
+def asmItemSize : AsmItem → Nat
+  | .label _ _ => 0
+  | _ => 1
+
+/-- Size of an assembly fragment in words: labels
+    occupy no space, everything else one word. -/
+def asmSize (items : List AsmItem) : Nat :=
+  (items.map asmItemSize).sum
+
+theorem asmSize_nil : asmSize [] = 0 := rfl
+
+theorem asmSize_cons (x : AsmItem)
+    (items : List AsmItem) :
+    asmSize (x :: items) =
+      asmItemSize x + asmSize items := rfl
+
+theorem asmSize_append (items1 items2 : List AsmItem) :
+    asmSize (items1 ++ items2) =
+      asmSize items1 + asmSize items2 := by
+  unfold asmSize
+  rw [List.map_append, List.sum_append]
+
+/-- Assembled contents: literal words as written,
+    reference slots as zero placeholders for the
+    linker to patch, labels contributing nothing. -/
+def asmWords : List AsmItem → List Int
+  | [] => []
+  | .word w :: items => w :: asmWords items
+  | .label _ _ :: items => asmWords items
+  | .absRef _ _ :: items => 0 :: asmWords items
+  | .pcRef _ _ :: items => 0 :: asmWords items
+
+theorem asmWords_length (items : List AsmItem) :
+    (asmWords items).length = asmSize items := by
+  induction items with
+  | nil => rfl
+  | cons x items ih =>
+    cases x <;> simp [asmWords, asmSize_cons,
+      asmItemSize, ih] <;> omega
+
+theorem asmWords_append (items1 items2 : List AsmItem) :
+    asmWords (items1 ++ items2) =
+      asmWords items1 ++ asmWords items2 := by
+  induction items1 with
+  | nil => rfl
+  | cons x items ih =>
+    cases x <;> simp [asmWords, ih]
+
+/-- Label definitions with their offsets, from a
+    starting offset. -/
+def asmLabelsFrom (offset : Nat) :
+    List AsmItem → List ObjSymbol
+  | [] => []
+  | .label name binding :: items =>
+      ⟨name, binding, some 0, offset, 0⟩ ::
+        asmLabelsFrom offset items
+  | x :: items =>
+      asmLabelsFrom (offset + asmItemSize x) items
+
+theorem asmLabelsFrom_append (offset : Nat)
+    (items1 items2 : List AsmItem) :
+    asmLabelsFrom offset (items1 ++ items2) =
+      asmLabelsFrom offset items1 ++
+        asmLabelsFrom (offset + asmSize items1) items2 := by
+  induction items1 generalizing offset with
+  | nil => simp [asmLabelsFrom, asmSize]
+  | cons x items ih =>
+    cases x with
+    | label name binding =>
+      simp only [List.cons_append, asmLabelsFrom,
+        asmSize_cons, asmItemSize, Nat.zero_add,
+        List.cons_append]
+      rw [ih]
+    | word w =>
+      simp only [List.cons_append, asmLabelsFrom,
+        asmSize_cons, asmItemSize]
+      have harg : offset + 1 + asmSize items =
+          offset + (1 + asmSize items) := by omega
+      rw [ih, harg]
+    | absRef name addend =>
+      simp only [List.cons_append, asmLabelsFrom,
+        asmSize_cons, asmItemSize]
+      have harg : offset + 1 + asmSize items =
+          offset + (1 + asmSize items) := by omega
+      rw [ih, harg]
+    | pcRef name addend =>
+      simp only [List.cons_append, asmLabelsFrom,
+        asmSize_cons, asmItemSize]
+      have harg : offset + 1 + asmSize items =
+          offset + (1 + asmSize items) := by omega
+      rw [ih, harg]
+
+/-- Names referenced by an assembly fragment, in
+    order, duplicates kept. -/
+def asmRefNames : List AsmItem → List Nat
+  | [] => []
+  | .absRef name _ :: items => name :: asmRefNames items
+  | .pcRef name _ :: items => name :: asmRefNames items
+  | _ :: items => asmRefNames items
+
+theorem asmRefNames_append
+    (items1 items2 : List AsmItem) :
+    asmRefNames (items1 ++ items2) =
+      asmRefNames items1 ++ asmRefNames items2 := by
+  induction items1 with
+  | nil => rfl
+  | cons x items ih =>
+    cases x <;> simp [asmRefNames, ih]
+
+/-- Duplicate-free list, first occurrence kept. -/
+def dedupNat : List Nat → List Nat
+  | [] => []
+  | x :: xs =>
+      if x ∈ dedupNat xs then dedupNat xs
+      else x :: dedupNat xs
+
+theorem mem_dedupNat {x : Nat} {xs : List Nat} :
+    x ∈ dedupNat xs ↔ x ∈ xs := by
+  induction xs with
+  | nil => simp [dedupNat]
+  | cons y ys ih =>
+    unfold dedupNat
+    split
+    · rename_i h
+      constructor
+      · intro hx
+        exact List.mem_cons_of_mem y (ih.mp hx)
+      · intro hx
+        rcases List.mem_cons.mp hx with rfl | hx
+        · exact h
+        · exact ih.mpr hx
+    · rename_i h
+      simp only [List.mem_cons]
+      constructor
+      · rintro (rfl | hx)
+        · exact Or.inl rfl
+        · exact Or.inr (ih.mp hx)
+      · rintro (rfl | hx)
+        · exact Or.inl rfl
+        · exact Or.inr (ih.mpr hx)
+
+theorem dedupNat_nodup (xs : List Nat) :
+    (dedupNat xs).Nodup := by
+  induction xs with
+  | nil => simp [dedupNat]
+  | cons x xs ih =>
+    unfold dedupNat
+    split
+    · exact ih
+    · rename_i h
+      exact List.nodup_cons.mpr ⟨h, ih⟩
+
+/-- Index of a name in a symbol-name list; the
+    length of the list when absent. -/
+def nameIndex : List Nat → Nat → Nat
+  | [], _ => 0
+  | x :: xs, name =>
+      if x = name then 0 else nameIndex xs name + 1
+
+theorem nameIndex_lt_of_mem {names : List Nat}
+    {name : Nat} (h : name ∈ names) :
+    nameIndex names name < names.length := by
+  induction names with
+  | nil => simp at h
+  | cons x xs ih =>
+    unfold nameIndex
+    split
+    · simp
+    · rename_i hne
+      have hx : name ∈ xs := by
+        rcases List.mem_cons.mp h with hhead | hx
+        · exact absurd hhead.symm hne
+        · exact hx
+      have := ih hx
+      simp only [List.length_cons]
+      omega
+
+theorem get?_nameIndex_of_mem {names : List Nat}
+    {name : Nat} (h : name ∈ names) :
+    names[nameIndex names name]? = some name := by
+  induction names with
+  | nil => simp at h
+  | cons x xs ih =>
+    unfold nameIndex
+    split
+    · rename_i hEq
+      simp [hEq]
+    · rename_i hne
+      have hx : name ∈ xs := by
+        rcases List.mem_cons.mp h with hhead | hx
+        · exact absurd hhead.symm hne
+        · exact hx
+      simp only [List.getElem?_cons_succ]
+      exact ih hx
+
+/-- Names that get an undefined global entry:
+    referenced names no label defines. -/
+def asmUndefinedNames (items : List AsmItem) :
+    List Nat :=
+  dedupNat (asmRefNames items |>.filter (fun name =>
+    decide (name ∉ (asmLabelsFrom 0 items).map
+      ObjSymbol.name)))
+
+/-- Every symbol-table name of the assembled
+    object, in table order: labels first, then
+    undefined referenced names. -/
+def asmSymbolNames (items : List AsmItem) :
+    List Nat :=
+  (asmLabelsFrom 0 items).map ObjSymbol.name ++
+    asmUndefinedNames items
+
+theorem mem_asmSymbolNames_of_ref
+    {items : List AsmItem} {name : Nat}
+    (h : name ∈ asmRefNames items) :
+    name ∈ asmSymbolNames items := by
+  unfold asmSymbolNames
+  by_cases hlabel :
+      name ∈ (asmLabelsFrom 0 items).map ObjSymbol.name
+  · exact List.mem_append_left _ hlabel
+  · apply List.mem_append_right
+    unfold asmUndefinedNames
+    rw [mem_dedupNat]
+    simp only [List.mem_filter, decide_eq_true_eq]
+    exact ⟨h, hlabel⟩
+
+/-- Relocation entries for the references in a
+    fragment, from a starting offset, naming
+    symbols by index into `names`. -/
+def asmRelocsFrom (offset : Nat) (names : List Nat) :
+    List AsmItem → List ObjReloc
+  | [] => []
+  | .absRef name addend :: items =>
+      ⟨0, offset, nameIndex names name, .abs, addend⟩ ::
+        asmRelocsFrom (offset + 1) names items
+  | .pcRef name addend :: items =>
+      ⟨0, offset, nameIndex names name, .pc, addend⟩ ::
+        asmRelocsFrom (offset + 1) names items
+  | .label _ _ :: items =>
+      asmRelocsFrom offset names items
+  | .word _ :: items =>
+      asmRelocsFrom (offset + 1) names items
+
+theorem asmRelocsFrom_append (offset : Nat)
+    (names : List Nat)
+    (items1 items2 : List AsmItem) :
+    asmRelocsFrom offset names (items1 ++ items2) =
+      asmRelocsFrom offset names items1 ++
+        asmRelocsFrom (offset + asmSize items1)
+          names items2 := by
+  induction items1 generalizing offset with
+  | nil => simp [asmRelocsFrom, asmSize]
+  | cons x items ih =>
+    cases x with
+    | label name binding =>
+      simp only [List.cons_append, asmRelocsFrom,
+        asmSize_cons, asmItemSize, Nat.zero_add]
+      exact ih _
+    | word w =>
+      simp only [List.cons_append, asmRelocsFrom,
+        asmSize_cons, asmItemSize, List.cons_append]
+      have harg : offset + 1 + asmSize items =
+          offset + (1 + asmSize items) := by omega
+      rw [ih, harg]
+    | absRef name addend =>
+      simp only [List.cons_append, asmRelocsFrom,
+        asmSize_cons, asmItemSize, List.cons_append]
+      have harg : offset + 1 + asmSize items =
+          offset + (1 + asmSize items) := by omega
+      rw [ih, harg]
+    | pcRef name addend =>
+      simp only [List.cons_append, asmRelocsFrom,
+        asmSize_cons, asmItemSize, List.cons_append]
+      have harg : offset + 1 + asmSize items =
+          offset + (1 + asmSize items) := by omega
+      rw [ih, harg]
+
+/-- Assemble a fragment into a relocatable
+    object: one text section, label definitions
+    plus undefined globals for unresolved
+    references, one relocation per reference. -/
+def assemble (items : List AsmItem) : LinkObject where
+  sections := [⟨.text, 1, asmWords items⟩]
+  symbols := asmLabelsFrom 0 items ++
+    (asmUndefinedNames items).map
+      (fun name => ⟨name, .global, none, 0, 0⟩)
+  relocs := asmRelocsFrom 0 (asmSymbolNames items) items
+
+theorem assemble_sections (items : List AsmItem) :
+    (assemble items).sections =
+      [⟨.text, 1, asmWords items⟩] :=
+  rfl
+
+theorem assemble_symbols_names (items : List AsmItem) :
+    (assemble items).symbols.map ObjSymbol.name =
+      asmSymbolNames items := by
+  simp [assemble, asmSymbolNames, Function.comp_def]
+
+/-- A label in the fragment is a definition in
+    the assembled symbol table, at the offset of
+    everything before it. -/
+theorem assemble_label_mem
+    {pre post : List AsmItem} {name : Nat}
+    {binding : ObjBinding} :
+    ⟨name, binding, some 0, asmSize pre, 0⟩ ∈
+      (assemble (pre ++ .label name binding :: post)).symbols := by
+  unfold assemble
+  apply List.mem_append_left
+  have h := asmLabelsFrom_append 0 pre
+    (.label name binding :: post)
+  rw [h]
+  apply List.mem_append_right
+  simp [asmLabelsFrom]
+
+/-- A reference in the fragment is a relocation
+    in the assembled object, at the offset of
+    everything before it, naming its symbol by
+    table index. -/
+theorem assemble_absRef_mem
+    {pre post : List AsmItem} {name : Nat}
+    {addend : Int} :
+    ⟨0, asmSize pre,
+      nameIndex (asmSymbolNames
+        (pre ++ .absRef name addend :: post)) name,
+      .abs, addend⟩ ∈
+      (assemble (pre ++ .absRef name addend :: post)).relocs := by
+  unfold assemble
+  have h := asmRelocsFrom_append 0
+    (asmSymbolNames (pre ++ .absRef name addend :: post))
+    pre (.absRef name addend :: post)
+  rw [h]
+  apply List.mem_append_right
+  simp [asmRelocsFrom]
+
+theorem assemble_pcRef_mem
+    {pre post : List AsmItem} {name : Nat}
+    {addend : Int} :
+    ⟨0, asmSize pre,
+      nameIndex (asmSymbolNames
+        (pre ++ .pcRef name addend :: post)) name,
+      .pc, addend⟩ ∈
+      (assemble (pre ++ .pcRef name addend :: post)).relocs := by
+  unfold assemble
+  have h := asmRelocsFrom_append 0
+    (asmSymbolNames (pre ++ .pcRef name addend :: post))
+    pre (.pcRef name addend :: post)
+  rw [h]
+  apply List.mem_append_right
+  simp [asmRelocsFrom]
+
+/-- The symbol index a reference relocation
+    carries really names the referenced symbol in
+    the assembled table. -/
+theorem assemble_ref_symbol_name
+    {items : List AsmItem} {name : Nat}
+    (h : name ∈ asmRefNames items) :
+    ∃ sym, (assemble items).symbols[
+        nameIndex (asmSymbolNames items) name]? =
+        some sym ∧ sym.name = name := by
+  have hmem := mem_asmSymbolNames_of_ref h
+  have hget := get?_nameIndex_of_mem hmem
+  have hlen : nameIndex (asmSymbolNames items) name <
+      (assemble items).symbols.length := by
+    have h1 := nameIndex_lt_of_mem hmem
+    have h2 : (assemble items).symbols.length =
+        (asmSymbolNames items).length := by
+      have := assemble_symbols_names items
+      rw [← List.length_map, this]
+    omega
+  refine ⟨(assemble items).symbols[
+      nameIndex (asmSymbolNames items) name]'hlen,
+    List.getElem?_eq_getElem hlen, ?_⟩
+  have hmap : ((assemble items).symbols.map
+      ObjSymbol.name)[
+        nameIndex (asmSymbolNames items) name]? =
+      some ((assemble items).symbols[
+        nameIndex (asmSymbolNames items) name]'hlen).name := by
+    rw [List.getElem?_map, List.getElem?_eq_getElem hlen]
+    rfl
+  rw [assemble_symbols_names] at hmap
+  rw [hget] at hmap
+  exact Option.some.inj hmap.symm
+
+/-- Layout of a single assembled object: one text
+    section at the base itself. -/
+theorem placeObjects_assemble (base : Nat)
+    (items : List AsmItem) :
+    placeObjects base [assemble items] =
+      [⟨0, 0, base, .text, 1, asmWords items⟩] := by
+  unfold placeObjects placeObjectsFrom
+    placeSectionsFrom assemble
+  simp [placeSectionsFrom, placeObjectsFrom,
+    alignUp_eq_of_dvd (Nat.one_dvd base)]
+
+/-- A label's linked address in a singleton link
+    is the base plus its offset in the fragment. -/
+theorem assemble_label_address
+    {base : Nat} {pre post : List AsmItem}
+    {name : Nat} {binding : ObjBinding} :
+    symbolAddress
+        (placeObjects base
+          [assemble (pre ++ .label name binding :: post)])
+        0 ⟨name, binding, some 0, asmSize pre, 0⟩ =
+      some (base + asmSize pre) := by
+  rw [placeObjects_assemble]
+  simp [symbolAddress, placedAt]
+
+
+/-- An object is well-formed when every defined
+    symbol points inside a real section and every
+    relocation names a real section, offset and
+    symbol index.  Resolution is separate: a
+    well-formed object can still fail to link
+    against the wrong companions. -/
+def LinkObjectWellFormed (o : LinkObject) : Prop :=
+  (∀ s ∈ o.symbols, ∀ sec, s.sec = some sec →
+    ∃ secObj, o.sections[sec]? = some secObj ∧
+      s.offset ≤ secObj.words.length) ∧
+  (∀ r ∈ o.relocs,
+    r.symbol < o.symbols.length ∧
+    ∃ secObj, o.sections[r.sec]? = some secObj ∧
+      r.offset < secObj.words.length)
+
+theorem mem_asmLabelsFrom
+    {offset : Nat} {items : List AsmItem}
+    {s : ObjSymbol}
+    (h : s ∈ asmLabelsFrom offset items) :
+    s.sec = some 0 ∧ offset ≤ s.offset ∧
+      s.offset ≤ offset + asmSize items := by
+  induction items generalizing offset with
+  | nil => simp [asmLabelsFrom] at h
+  | cons x items ih =>
+    cases x with
+    | label name binding =>
+      simp only [asmLabelsFrom, List.mem_cons] at h
+      rcases h with rfl | h
+      · simp [asmSize_cons, asmItemSize]
+      · obtain ⟨h1, h2, h3⟩ := ih h
+        refine ⟨h1, h2, ?_⟩
+        simp only [asmSize_cons, asmItemSize,
+          Nat.zero_add]
+        exact h3
+    | word w =>
+      simp only [asmLabelsFrom, asmItemSize] at h
+      obtain ⟨h1, h2, h3⟩ := ih h
+      refine ⟨h1, by omega, ?_⟩
+      simp only [asmSize_cons, asmItemSize]
+      omega
+    | absRef name addend =>
+      simp only [asmLabelsFrom, asmItemSize] at h
+      obtain ⟨h1, h2, h3⟩ := ih h
+      refine ⟨h1, by omega, ?_⟩
+      simp only [asmSize_cons, asmItemSize]
+      omega
+    | pcRef name addend =>
+      simp only [asmLabelsFrom, asmItemSize] at h
+      obtain ⟨h1, h2, h3⟩ := ih h
+      refine ⟨h1, by omega, ?_⟩
+      simp only [asmSize_cons, asmItemSize]
+      omega
+
+theorem mem_asmRelocsFrom
+    {offset : Nat} {names : List Nat}
+    {items : List AsmItem} {r : ObjReloc}
+    (h : r ∈ asmRelocsFrom offset names items) :
+    r.sec = 0 ∧ offset ≤ r.offset ∧
+      r.offset < offset + asmSize items ∧
+      ∃ name ∈ asmRefNames items,
+        r.symbol = nameIndex names name := by
+  induction items generalizing offset with
+  | nil => simp [asmRelocsFrom] at h
+  | cons x items ih =>
+    cases x with
+    | label name binding =>
+      simp only [asmRelocsFrom] at h
+      obtain ⟨h1, h2, h3, name', hn, hs⟩ := ih h
+      refine ⟨h1, h2, ?_, name', ?_, hs⟩
+      · simp only [asmSize_cons, asmItemSize,
+          Nat.zero_add]
+        exact h3
+      · simp only [asmRefNames]
+        exact hn
+    | word w =>
+      simp only [asmRelocsFrom] at h
+      obtain ⟨h1, h2, h3, name', hn, hs⟩ := ih h
+      refine ⟨h1, by omega, ?_, name', ?_, hs⟩
+      · simp only [asmSize_cons, asmItemSize]
+        omega
+      · simp only [asmRefNames]
+        exact hn
+    | absRef name addend =>
+      simp only [asmRelocsFrom, List.mem_cons] at h
+      rcases h with rfl | h
+      · refine ⟨rfl, Nat.le_refl offset, ?_, name,
+          ?_, rfl⟩
+        · simp only [asmSize_cons, asmItemSize]
+          omega
+        · simp [asmRefNames]
+      · obtain ⟨h1, h2, h3, name', hn, hs⟩ := ih h
+        refine ⟨h1, by omega, ?_, name', ?_, hs⟩
+        · simp only [asmSize_cons, asmItemSize]
+          omega
+        · simp only [asmRefNames, List.mem_cons]
+          exact Or.inr hn
+    | pcRef name addend =>
+      simp only [asmRelocsFrom, List.mem_cons] at h
+      rcases h with rfl | h
+      · refine ⟨rfl, Nat.le_refl offset, ?_, name,
+          ?_, rfl⟩
+        · simp only [asmSize_cons, asmItemSize]
+          omega
+        · simp [asmRefNames]
+      · obtain ⟨h1, h2, h3, name', hn, hs⟩ := ih h
+        refine ⟨h1, by omega, ?_, name', ?_, hs⟩
+        · simp only [asmSize_cons, asmItemSize]
+          omega
+        · simp only [asmRefNames, List.mem_cons]
+          exact Or.inr hn
+
+/-- The assembler only produces well-formed
+    objects: labels point inside the text
+    section, relocations name real offsets and
+    real symbol indices. -/
+theorem assemble_wellFormed (items : List AsmItem) :
+    LinkObjectWellFormed (assemble items) := by
+  constructor
+  · intro s hs sec hsec
+    unfold assemble at hs
+    simp only [List.mem_append, List.mem_map] at hs
+    rcases hs with hs | ⟨name, -, rfl⟩
+    · obtain ⟨hsec', -, hoff⟩ := mem_asmLabelsFrom hs
+      rw [hsec'] at hsec
+      simp only [Option.some.injEq] at hsec
+      subst hsec
+      refine ⟨⟨.text, 1, asmWords items⟩, rfl, ?_⟩
+      simp only [asmWords_length]
+      simpa using hoff
+    · simp at hsec
+  · intro r hr
+    obtain ⟨hsec, -, hoff, name, hn, hsym⟩ :=
+      mem_asmRelocsFrom hr
+    constructor
+    · rw [hsym]
+      have h1 := nameIndex_lt_of_mem
+        (mem_asmSymbolNames_of_ref hn)
+      have h2 : (assemble items).symbols.length =
+          (asmSymbolNames items).length := by
+        have hnames := assemble_symbols_names items
+        rw [← List.length_map, hnames]
+      omega
+    · refine ⟨⟨.text, 1, asmWords items⟩, ?_, ?_⟩
+      · simp [assemble, hsec]
+      · simp only [asmWords_length]
+        simpa using hoff
+
+/-- Well-formed objects whose relocations all
+    resolve link successfully: the checker's
+    conditions are exactly bounds plus
+    resolution. -/
+theorem linkOk_of_wellFormed_resolves
+    {placed : List PlacedSection}
+    {objs : List LinkObject}
+    (h : ∀ oi o, objs[oi]? = some o →
+      LinkObjectWellFormed o ∧
+      ∀ r ∈ o.relocs, ∃ v,
+        relocTarget placed objs oi r = some v) :
+    linkOk placed objs = true := by
+  unfold linkOk
+  apply linkOkFrom_iff.mpr
+  intro oi o ho r hr
+  obtain ⟨hwf, hres⟩ := h oi o ho
+  obtain ⟨-, secObj, hsec, hoff⟩ := hwf.2 r hr
+  obtain ⟨v, hv⟩ := hres r hr
+  simp [relocOk, ho, hsec, hoff, hv]
+
+
+/-- Assembled-then-linked slot: a relocation of
+    an assembled object patches its slot in the
+    linked image to the relocation target value,
+    at the object's base. -/
+theorem assemble_link_slot
+    {base : Nat} {items : List AsmItem}
+    {image : List PlacedSection}
+    {r : ObjReloc} {v : Int}
+    (himage : linkImage base [assemble items] =
+      some image)
+    (hr : r ∈ (assemble items).relocs)
+    (hfind : ((assemble items).relocs.filter
+        (fun x => x.sec == 0)).find?
+        (fun x => x.offset == r.offset) = some r)
+    (htarget : relocTarget
+      (placeObjects base [assemble items])
+      [assemble items] 0 r = some v) :
+    ∃ q ∈ image, q.base = base ∧
+      q.words[r.offset]? = some v := by
+  obtain ⟨hsec, -, hoff, -⟩ := mem_asmRelocsFrom hr
+  have hw : (asmWords items)[r.offset]? =
+      some ((asmWords items)[r.offset]'(by
+        rw [asmWords_length]
+        simpa using hoff)) :=
+    List.getElem?_eq_getElem _
+  obtain ⟨q, hq, -, -, hbase, hslot⟩ :=
+    linkImage_reloc_slot himage
+      (p := ⟨0, 0, base, .text, 1, asmWords items⟩)
+      (o := assemble items) (r := r) (v := v)
+      (by rw [placeObjects_assemble]; simp)
+      rfl hsec hfind htarget hw
+  exact ⟨q, hq, hbase, hslot⟩
+
+/-- Concrete two-object link: the first object
+    defines name 7 at its base (100) holding 42;
+    the second references it absolutely and
+    PC-relative from base 101, so its slots patch
+    to 100 and to 100 - 102 = -2. -/
+theorem linkImage_example :
+    linkImage 100
+        [assemble [.label 7 .global, .word 42],
+         assemble [.absRef 7 0, .pcRef 7 0]] =
+      some [⟨0, 0, 100, .text, 1, [42]⟩,
+        ⟨1, 0, 101, .text, 1, [100, -2]⟩] := by
+  decide
+
+/-- Duplicate strong definitions refuse the link,
+    concretely. -/
+theorem linkImage_duplicate_example :
+    linkImage 100
+        [assemble [.label 7 .global, .word 1],
+         assemble [.label 7 .global, .word 2],
+         assemble [.absRef 7 0]] = none := by
+  decide
+
+/-- A missing global refuses the link,
+    concretely. -/
+theorem linkImage_missing_example :
+    linkImage 100 [assemble [.absRef 7 0]] = none := by
+  decide
+
+/-- An undefined weak reference patches to zero
+    instead of refusing, concretely. -/
+theorem linkImage_weak_missing_example :
+    linkImage 100
+        [⟨[⟨.text, 1, [0]⟩],
+          [⟨7, .weak, none, 0, 0⟩],
+          [⟨0, 0, 0, .abs, 5⟩]⟩] =
+      some [⟨0, 0, 100, .text, 1, [5]⟩] := by
+  decide
+
+/-- A weak definition yields to a strong one,
+    concretely: name 7 is defined weakly in the
+    first object and strongly in the second, and
+    the reference patches to the strong address. -/
+theorem linkImage_weak_yields_example :
+    linkImage 100
+        [assemble [.label 7 .weak, .word 1],
+         assemble [.label 7 .global, .word 2],
+         assemble [.absRef 7 0]] =
+      some [⟨0, 0, 100, .text, 1, [1]⟩,
+        ⟨1, 0, 101, .text, 1, [2]⟩,
+        ⟨2, 0, 102, .text, 1, [101]⟩] := by
+  decide
+
 end XPhageCore
