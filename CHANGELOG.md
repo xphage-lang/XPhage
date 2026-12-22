@@ -25,6 +25,50 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: interleaving and scheduling core
+  — a shuffle semantics for two concurrent
+  traces (Lamport, IEEE Trans. Computers 1979,
+  on sequential consistency as one order
+  preserving each thread's program order;
+  Hoare, CACM 1978, on interleaving composition;
+  Blumofe & Leiserson, JACM 1999, on the
+  fork-join shape where spawn enables child and
+  parent continuation and join waits): an
+  interleaving preserves each trace's order
+  (sublist), length, membership and
+  multiplicities, both sequential orders are
+  interleavings, execution under an explicit
+  schedule merges exactly the interleavings (a
+  complete schedule's merge is an interleaving
+  and every interleaving arises from a schedule
+  with exact turn counts), round-robin offers
+  equal turns and completes both traces,
+  projecting an interleaving onto a thread id
+  recovers that thread's trace, and folding an
+  interleaved trace over memory is
+  schedule-independent when the two sides write
+  disjoint locations — every schedule ends in
+  the sequential memory — while two writes to
+  one location provably race, ending in
+  different memories under the two orders; a
+  spawn-parallel package brackets a child run
+  and a parent continuation run between spawn
+  and join markers with no relaxed or SC entry.
+  Modelled fragment only: two finite traces, no
+  n-thread or dynamic scheduling, blocking,
+  locks, channels or work stealing, no liveness
+  claim for infinite executions, read values
+  are those recorded in the traces so `rf`/`mo`
+  are still not generated from an interleaving
+  and no consistent candidate is shown to arise
+  from one, register files are not interleaved,
+  and nothing shows the real runtime scheduler
+  is round-robin; locks, unbounded loops, the
+  real lexer/grammar, ownership sema and fuller
+  optimization (SCCP/copy-prop/inlining/LICM)
+  remain unmodelled; not a whole-language or
+  Rust-level claim, and the limitations section
+  stays — with no `sorry`.
 - Formal core: assembling and linking core
   — a word-granularity model of the XCU
   relocatable-object shape (sections, symbol
