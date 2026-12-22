@@ -24548,4 +24548,642 @@ theorem opWrite_then_read_coherent
     ?_, opUpdate_self _ _ _, opUpdate_self _ _ _⟩
   exact OpRun.seq OpRun.plainWrite OpRun.plainRead
 
+
+/- ── Spawn/join + fences core ──
+   The operational section above generates one
+   thread's trace; fences and thread creation are
+   absent, and the surface access type has no
+   fence constructor.  This section adds a
+   concurrent statement layer over it: acquire /
+   release / acq-rel fence statements, and a
+   structured `spawnJoin child s` statement that
+   spawns a child thread running `s` and joins it
+   before the parent continues.  Primary sources
+   for the shape: Lahav, Vafeiadis, Kang, Hur &
+   Dreyer, "Repairing Sequential Consistency in
+   C/C++11", PLDI 2017 (RC11), for fences as
+   graph events whose release/acquire modes take
+   part in synchronizes-with exactly as
+   release/acquire accesses do (the `rcSw` fence
+   clauses above, and `rcMessagePassingFence`);
+   the C++ standard's thread rules
+   ([thread.thread.member] in the C++17 draft
+   N4659): completion of thread creation
+   synchronizes-with the beginning of the new
+   thread, and completion of a thread
+   synchronizes-with the corresponding successful
+   `join()` return — the two edges `concHbEdge`
+   records for spawn and join markers; and
+   Blumofe & Leiserson, "Scheduling
+   Multithreaded Computations by Work Stealing",
+   JACM 46(5), 1999, for the structured fork-join
+   (spawn/sync) computation shape: a spawn node
+   enables the child and the parent continuation,
+   and the join (sync) node is enabled only when
+   the children complete.  The rules below are
+   written in this file's own style; no code is
+   taken from those works.
+
+   Model.  A concurrent trace mixes surface
+   accesses (lifted unchanged), fence markers
+   carrying their mode, and spawn/join markers
+   naming parent and child thread ids.
+   `ConcStmt` wraps a single-thread `OpStmt` as
+   `base`, adds the three fence statements,
+   sequencing, if/else and bounded repeat as
+   before, and `spawnJoin child s`.  A run of
+   `spawnJoin child s` on thread `tid` emits the
+   spawn marker, then exactly the child's trace
+   (the child starts from a copy of the parent's
+   registers and the current memory), then the
+   join marker; the parent's registers are
+   unchanged (the child's register file is
+   discarded) and memory is whatever the child
+   left — the join makes the child's writes the
+   memory the parent continues with.  Fence
+   statements emit one fence marker and change
+   neither registers nor memory: their ordering
+   force lives in the graph layer (`rcSw`), not
+   in the generation step.  `concExec` translates
+   a concurrent trace to a graph: surface and
+   fence markers become events (spawn/join
+   markers get a default labelling and are never
+   spoken about as events), `po` is trace order
+   within one thread.  `concHbEdge`/`concHb`
+   record the happens-before shape generation
+   guarantees: program order, the spawn edge
+   from a spawn marker to later child accesses,
+   and the join edge from earlier child accesses
+   to the join marker, transitively closed.
+
+   What is proved: fence statements invert to a
+   single marker with state unchanged, and their
+   graph events are fences that release/acquire
+   as their mode says; `spawnJoin` inverts to
+   spawn marker, child trace, join marker, with
+   a child run and parent registers preserved;
+   sequencing appends traces; no generated event
+   is relaxed or SC, and every generated fence
+   event has an acquire, release or acq-rel mode;
+   a child plain write is visible after the join
+   — the parent plain-reading the location after
+   `spawnJoin` has a run observing the child's
+   written value, with the trace showing spawn,
+   child write, join, parent read in order; the
+   fence message-passing program (plain data
+   write, release fence, plain flag write ‖ plain
+   flag read, acquire fence, plain data read)
+   generates its two traces, and its combined
+   trace translated by `concExec` admits no
+   consistent candidate in which the flag read
+   reads the flag write and the data read still
+   reads an initial write the data write
+   overwrites (reusing `rcMessagePassingFence`);
+   and the spawn/join happens-before edges hold
+   by construction and compose transitively, so
+   in the concrete parent-write / spawn /
+   child-write / join / parent-read trace the
+   parent write happens-before the child write
+   and the child write happens-before the parent
+   read.
+
+   Honest scope.  This is structured fork-join
+   generation only: the child runs to completion
+   inside the `spawnJoin` statement, so there is
+   still no interleaving or scheduling of parent
+   continuation against child, no detached
+   threads, no thread handles or joining a
+   thread spawned elsewhere, and no proof that
+   every consistent candidate execution arises
+   from some interleaving.  `rf`/`mo` remain
+   candidate choices handed to `concExec`.
+   Spawn/join markers are not graph events, so
+   the spawn/join synchronizes-with edges live
+   in `concHb`, not yet inside `rcHb` of the
+   translated graph; merging the two relations
+   is future work.  There is no SC fence (the
+   surface has no SC mode), no locks, no RMW
+   statement, and the loop is still bounded
+   `repeatN`.  No parser, semantic analysis or
+   full-surface lowering is modelled, and no
+   claim is made that the compiler emits this
+   statement shape. -/
+
+/-- One entry of a concurrent trace: a surface
+    access, a fence marker with its mode, or a
+    spawn/join marker naming parent and child. -/
+inductive ConcAccess where
+  | surf (a : SurfAccess)
+  | fenceAcquire (tid : Nat)
+  | fenceRelease (tid : Nat)
+  | fenceAcqRel (tid : Nat)
+  | spawn (parent child : Nat)
+  | join (parent child : Nat)
+  deriving DecidableEq, Repr
+
+/-- Thread an entry belongs to: for spawn/join
+    markers, the parent thread executing them. -/
+def concTid : ConcAccess → Nat
+  | .surf a => surfTid a
+  | .fenceAcquire t => t
+  | .fenceRelease t => t
+  | .fenceAcqRel t => t
+  | .spawn p _ => p
+  | .join p _ => p
+
+/-- Graph event of an entry, when it is one:
+    surface accesses and fences are events;
+    spawn/join markers are not. -/
+def concEv : ConcAccess → Option RCEv
+  | .surf a => some a.toEv
+  | .fenceAcquire t =>
+      some ⟨t, 0, 0, .fence, .acquire⟩
+  | .fenceRelease t =>
+      some ⟨t, 0, 0, .fence, .release⟩
+  | .fenceAcqRel t =>
+      some ⟨t, 0, 0, .fence, .acqRel⟩
+  | .spawn _ _ => none
+  | .join _ _ => none
+
+theorem concEv_fenceAcquire (t : Nat) :
+    concEv (.fenceAcquire t) =
+      some ⟨t, 0, 0, .fence, .acquire⟩ :=
+  rfl
+
+theorem concEv_fenceRelease (t : Nat) :
+    concEv (.fenceRelease t) =
+      some ⟨t, 0, 0, .fence, .release⟩ :=
+  rfl
+
+theorem concEv_spawn_join (p c : Nat) :
+    concEv (.spawn p c) = none ∧
+    concEv (.join p c) = none :=
+  ⟨rfl, rfl⟩
+
+/-- Concurrent statements over the single-thread
+    fragment: base statements, fences, sequencing,
+    branching, bounded repeat, and structured
+    spawn/join of a child statement. -/
+inductive ConcStmt where
+  | base (s : OpStmt)
+  | fenceAcquire
+  | fenceRelease
+  | fenceAcqRel
+  | seq (s1 s2 : ConcStmt)
+  | ifElse (e : OpExpr) (s1 s2 : ConcStmt)
+  | repeatN (n : Nat) (s : ConcStmt)
+  | spawnJoin (child : Nat) (s : ConcStmt)
+  deriving DecidableEq, Repr
+
+/-- Big-step generation for concurrent statements.
+    A fence emits its marker and changes nothing.
+    `spawnJoin child s` emits the spawn marker,
+    the child's trace (child starting from a copy
+    of the parent's registers), and the join
+    marker; parent registers are preserved and
+    memory is the child's final memory. -/
+inductive ConcRun :
+    Nat → ConcStmt → OpRegs → OpMem →
+      List ConcAccess → OpRegs → OpMem → Prop where
+  | base {tid : Nat} {s : OpStmt} {regs regs' : OpRegs}
+      {mem mem' : OpMem} {t : List SurfAccess} :
+      OpRun tid s regs mem t regs' mem' →
+      ConcRun tid (.base s) regs mem
+        (t.map .surf) regs' mem'
+  | fenceAcquire {tid : Nat} {regs : OpRegs} {mem : OpMem} :
+      ConcRun tid .fenceAcquire regs mem
+        [.fenceAcquire tid] regs mem
+  | fenceRelease {tid : Nat} {regs : OpRegs} {mem : OpMem} :
+      ConcRun tid .fenceRelease regs mem
+        [.fenceRelease tid] regs mem
+  | fenceAcqRel {tid : Nat} {regs : OpRegs} {mem : OpMem} :
+      ConcRun tid .fenceAcqRel regs mem
+        [.fenceAcqRel tid] regs mem
+  | seq {tid : Nat} {s1 s2 : ConcStmt}
+      {regs regs1 regs2 : OpRegs}
+      {mem mem1 mem2 : OpMem}
+      {t1 t2 : List ConcAccess} :
+      ConcRun tid s1 regs mem t1 regs1 mem1 →
+      ConcRun tid s2 regs1 mem1 t2 regs2 mem2 →
+      ConcRun tid (.seq s1 s2) regs mem
+        (t1 ++ t2) regs2 mem2
+  | ifThen {tid : Nat} {e : OpExpr} {s1 s2 : ConcStmt}
+      {regs regs' : OpRegs} {mem mem' : OpMem}
+      {trace : List ConcAccess} :
+      opEval regs e ≠ 0 →
+      ConcRun tid s1 regs mem trace regs' mem' →
+      ConcRun tid (.ifElse e s1 s2) regs mem trace
+        regs' mem'
+  | ifElseBranch {tid : Nat} {e : OpExpr} {s1 s2 : ConcStmt}
+      {regs regs' : OpRegs} {mem mem' : OpMem}
+      {trace : List ConcAccess} :
+      opEval regs e = 0 →
+      ConcRun tid s2 regs mem trace regs' mem' →
+      ConcRun tid (.ifElse e s1 s2) regs mem trace
+        regs' mem'
+  | repeatZero {tid : Nat} {s : ConcStmt}
+      {regs : OpRegs} {mem : OpMem} :
+      ConcRun tid (.repeatN 0 s) regs mem []
+        regs mem
+  | repeatSucc {tid : Nat} {n : Nat} {s : ConcStmt}
+      {regs regs1 regs2 : OpRegs}
+      {mem mem1 mem2 : OpMem}
+      {t1 t2 : List ConcAccess} :
+      ConcRun tid s regs mem t1 regs1 mem1 →
+      ConcRun tid (.repeatN n s) regs1 mem1 t2
+        regs2 mem2 →
+      ConcRun tid (.repeatN (n + 1) s) regs mem
+        (t1 ++ t2) regs2 mem2
+  | spawnJoin {tid child : Nat} {s : ConcStmt}
+      {regs regsChild : OpRegs}
+      {mem mem' : OpMem} {t : List ConcAccess} :
+      ConcRun child s regs mem t regsChild mem' →
+      ConcRun tid (.spawnJoin child s) regs mem
+        (.spawn tid child :: t ++ [.join tid child])
+        regs mem'
+
+/-- Inversion for an acquire fence: one marker,
+    state unchanged. -/
+theorem concRun_fenceAcquire_inv {tid : Nat}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List ConcAccess}
+    (h : ConcRun tid .fenceAcquire regs mem trace
+      regs' mem') :
+    trace = [.fenceAcquire tid] ∧ regs' = regs ∧
+    mem' = mem := by
+  cases h
+  exact ⟨rfl, rfl, rfl⟩
+
+/-- Inversion for a release fence, as for acquire. -/
+theorem concRun_fenceRelease_inv {tid : Nat}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List ConcAccess}
+    (h : ConcRun tid .fenceRelease regs mem trace
+      regs' mem') :
+    trace = [.fenceRelease tid] ∧ regs' = regs ∧
+    mem' = mem := by
+  cases h
+  exact ⟨rfl, rfl, rfl⟩
+
+/-- Inversion for spawn/join: the trace is the
+    spawn marker, then a child trace generated by
+    a run of the child statement on the child
+    thread from the parent's registers, then the
+    join marker; parent registers are preserved
+    and final memory is the child's. -/
+theorem concRun_spawnJoin_inv {tid child : Nat}
+    {s : ConcStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List ConcAccess}
+    (h : ConcRun tid (.spawnJoin child s) regs mem
+      trace regs' mem') :
+    ∃ t regsChild,
+      trace =
+        .spawn tid child :: t ++ [.join tid child] ∧
+      ConcRun child s regs mem t regsChild mem' ∧
+      regs' = regs := by
+  cases h with
+  | spawnJoin hchild =>
+      exact ⟨_, _, rfl, hchild, rfl⟩
+
+/-- Inversion for sequencing: trace append of two
+    runs through an intermediate state. -/
+theorem concRun_seq_inv {tid : Nat}
+    {s1 s2 : ConcStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List ConcAccess}
+    (h : ConcRun tid (.seq s1 s2) regs mem trace
+      regs' mem') :
+    ∃ t1 regs1 mem1 t2,
+      trace = t1 ++ t2 ∧
+      ConcRun tid s1 regs mem t1 regs1 mem1 ∧
+      ConcRun tid s2 regs1 mem1 t2 regs' mem' := by
+  cases h with
+  | seq h1 h2 => exact ⟨_, _, _, _, rfl, h1, h2⟩
+
+/-- No generated event is relaxed or SC, and every
+    generated fence event has an acquire, release
+    or acq-rel mode: generation introduces no mode
+    outside the surface discipline. -/
+theorem concRun_trace_modes {tid : Nat}
+    {s : ConcStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List ConcAccess}
+    (h : ConcRun tid s regs mem trace regs' mem') :
+    ∀ a ∈ trace, ∀ e, concEv a = some e →
+      e.mode ≠ .relaxed ∧ e.mode ≠ .sc ∧
+      (e.kind = .fence →
+        e.mode = .acquire ∨ e.mode = .release ∨
+        e.mode = .acqRel) := by
+  induction h with
+  | base hbase =>
+      intro a ha e he
+      rcases List.mem_map.mp ha with ⟨x, _hx, rfl⟩
+      simp only [concEv, Option.some.injEq] at he
+      subst he
+      have hmode := surfMode_not_relaxed_sc x
+      refine ⟨hmode.1, hmode.2, fun hk => ?_⟩
+      exact absurd hk (surfKind_not_fence x)
+  | fenceAcquire =>
+      intro a ha e he
+      simp at ha
+      subst ha
+      simp only [concEv, Option.some.injEq] at he
+      subst he
+      exact ⟨by simp, by simp,
+        fun _ => Or.inl rfl⟩
+  | fenceRelease =>
+      intro a ha e he
+      simp at ha
+      subst ha
+      simp only [concEv, Option.some.injEq] at he
+      subst he
+      exact ⟨by simp, by simp,
+        fun _ => Or.inr (Or.inl rfl)⟩
+  | fenceAcqRel =>
+      intro a ha e he
+      simp at ha
+      subst ha
+      simp only [concEv, Option.some.injEq] at he
+      subst he
+      exact ⟨by simp, by simp,
+        fun _ => Or.inr (Or.inr rfl)⟩
+  | seq _ _ ih1 ih2 =>
+      intro a ha
+      rcases List.mem_append.mp ha with ha | ha
+      · exact ih1 a ha
+      · exact ih2 a ha
+  | ifThen _ _ ih => exact ih
+  | ifElseBranch _ _ ih => exact ih
+  | repeatZero =>
+      intro a ha
+      simp at ha
+  | repeatSucc _ _ ih1 ih2 =>
+      intro a ha
+      rcases List.mem_append.mp ha with ha | ha
+      · exact ih1 a ha
+      · exact ih2 a ha
+  | spawnJoin _ ih =>
+      intro a ha e he
+      simp only [List.mem_cons, List.mem_append,
+        List.mem_singleton] at ha
+      rcases ha with (rfl | ha) | (rfl | ha)
+      · simp [concEv] at he
+      · exact ih a ha e he
+      · simp [concEv] at he
+      · simp at ha
+
+/-- Child-write visibility across the join: a
+    child plain-writing `v` to `loc`, joined, then
+    the parent plain-reading `loc`, has a run in
+    which the read observes `v` — the join makes
+    the child's write the memory the parent
+    continues with.  The trace is spawn, child
+    write, join, parent read, in that order. -/
+theorem concSpawnJoin_child_write_visible
+    (tid child loc r v : Nat)
+    (regs : OpRegs) (mem : OpMem) :
+    ∃ regs' mem',
+      ConcRun tid
+        (.seq
+          (.spawnJoin child
+            (.base (.plainWrite loc (.lit v))))
+          (.base (.plainRead loc r)))
+        regs mem
+        [.spawn tid child,
+         .surf (.plainWrite child loc v),
+         .join tid child,
+         .surf (.plainRead tid loc v)]
+        regs' mem' ∧
+      mem' loc = v ∧ regs' r = v := by
+  refine ⟨opUpdate regs r v, opUpdate mem loc v,
+    ?_, opUpdate_self _ _ _, opUpdate_self _ _ _⟩
+  have hchild :
+      ConcRun child (.base (.plainWrite loc (.lit v)))
+        regs mem [.surf (.plainWrite child loc v)]
+        regs (opUpdate mem loc v) :=
+    ConcRun.base OpRun.plainWrite
+  have hspawn := ConcRun.spawnJoin (tid := tid) hchild
+  have hread :
+      ConcRun tid (.base (.plainRead loc r)) regs
+        (opUpdate mem loc v)
+        [.surf (.plainRead tid loc v)]
+        (opUpdate regs r v) (opUpdate mem loc v) :=
+    ConcRun.base OpRun.plainRead
+  have h := ConcRun.seq hspawn hread
+  simpa using h
+
+/-- Default entry for out-of-bounds trace indices;
+    no theorem speaks about such indices. -/
+def concDefault : ConcAccess := .fenceAcquire 0
+
+/-- Labelling of a concurrent trace index: the
+    entry's graph event, or a default fence event
+    for markers and out-of-bounds indices. -/
+def concLab (trace : List ConcAccess) (i : Nat) :
+    RCEv :=
+  (concEv (trace.getD i concDefault)).getD
+    ⟨0, 0, 0, .fence, .acquire⟩
+
+/-- Program order of a concurrent trace: earlier
+    index, both in bounds, same thread. -/
+def concPo (trace : List ConcAccess)
+    (a b : Nat) : Prop :=
+  a < b ∧ a < trace.length ∧ b < trace.length ∧
+  concTid (trace.getD a concDefault) =
+    concTid (trace.getD b concDefault)
+
+/-- Candidate graph of a concurrent trace: events
+    and `po` from the trace, `rf`/`mo` the
+    candidate choices consistency judges. -/
+def concExec (trace : List ConcAccess)
+    (rf mo : Nat → Nat → Prop) : RCExec where
+  lab := concLab trace
+  po := concPo trace
+  rf := rf
+  mo := mo
+
+/-- Translated `po` is irreflexive and transitive
+    and stays within one thread. -/
+theorem concPo_wellformed (trace : List ConcAccess) :
+    (∀ a, ¬ concPo trace a a) ∧
+    (∀ {a b c}, concPo trace a b →
+      concPo trace b c → concPo trace a c) := by
+  refine ⟨fun a h => Nat.lt_irrefl a h.1, ?_⟩
+  intro a b c h1 h2
+  exact ⟨Nat.lt_trans h1.1 h2.1, h1.2.1, h2.2.2.1,
+    h1.2.2.2.trans h2.2.2.2⟩
+
+/-- Happens-before edges generation guarantees:
+    program order, the spawn edge (spawn marker
+    to a later access of the child thread — thread
+    creation synchronizes-with the child's start),
+    and the join edge (an earlier access of the
+    child thread to the join marker — the child's
+    completion synchronizes-with the join return). -/
+def concHbEdge (trace : List ConcAccess)
+    (i j : Nat) : Prop :=
+  concPo trace i j ∨
+  (∃ p c, trace.getD i concDefault = .spawn p c ∧
+    concTid (trace.getD j concDefault) = c ∧ i < j) ∨
+  (∃ p c, trace.getD j concDefault = .join p c ∧
+    concTid (trace.getD i concDefault) = c ∧ i < j)
+
+/-- Happens-before of a generated trace: the
+    transitive closure of its guaranteed edges. -/
+def concHb (trace : List ConcAccess) :
+    Nat → Nat → Prop :=
+  RCClos (concHbEdge trace)
+
+theorem concHb_of_po {trace : List ConcAccess}
+    {i j : Nat} (h : concPo trace i j) :
+    concHb trace i j :=
+  .base (Or.inl h)
+
+theorem concHb_spawn_child {trace : List ConcAccess}
+    {i j p c : Nat}
+    (hi : trace.getD i concDefault = .spawn p c)
+    (hj : concTid (trace.getD j concDefault) = c)
+    (hij : i < j) :
+    concHb trace i j :=
+  .base (Or.inr (Or.inl ⟨p, c, hi, hj, hij⟩))
+
+theorem concHb_child_join {trace : List ConcAccess}
+    {i j p c : Nat}
+    (hj : trace.getD j concDefault = .join p c)
+    (hi : concTid (trace.getD i concDefault) = c)
+    (hij : i < j) :
+    concHb trace i j :=
+  .base (Or.inr (Or.inr ⟨p, c, hj, hi, hij⟩))
+
+theorem concHb_trans {trace : List ConcAccess}
+    {i j k : Nat} (h1 : concHb trace i j)
+    (h2 : concHb trace j k) :
+    concHb trace i k :=
+  .trans h1 h2
+
+/-- Concrete spawn/join happens-before: parent
+    plain write, spawn, child plain write, join,
+    parent plain read — the parent write
+    happens-before the child write (spawn edge)
+    and the child write happens-before the parent
+    read (join edge, then program order), hence
+    parent write happens-before parent read
+    through the child. -/
+theorem concSpawnJoin_hb_example :
+    let trace : List ConcAccess :=
+      [.surf (.plainWrite 0 0 1), .spawn 0 1,
+       .surf (.plainWrite 1 1 1), .join 0 1,
+       .surf (.plainRead 0 1 1)]
+    concHb trace 0 2 ∧ concHb trace 2 4 ∧
+    concHb trace 0 4 := by
+  refine ⟨?_, ?_, ?_⟩
+  · exact concHb_trans
+      (concHb_of_po (i := 0) (j := 1) ⟨by decide, by decide,
+        by decide, rfl⟩)
+      (concHb_spawn_child (i := 1) (j := 2) (p := 0) (c := 1) rfl rfl (by decide))
+  · exact concHb_trans
+      (concHb_child_join (i := 2) (j := 3) (p := 0) (c := 1) rfl rfl (by decide))
+      (concHb_of_po (i := 3) (j := 4) ⟨by decide, by decide,
+        by decide, rfl⟩)
+  · exact concHb_trans
+      (concHb_trans
+        (concHb_of_po (i := 0) (j := 1) ⟨by decide, by decide,
+          by decide, rfl⟩)
+        (concHb_spawn_child (i := 1) (j := 2) (p := 0) (c := 1) rfl rfl (by decide)))
+      (concHb_trans
+        (concHb_child_join (i := 2) (j := 3) (p := 0) (c := 1) rfl rfl (by decide))
+        (concHb_of_po (i := 3) (j := 4) ⟨by decide, by decide,
+          by decide, rfl⟩))
+
+/-- Fence message-passing writer: plain data
+    write, release fence, plain flag write. -/
+def concFenceMpWriter : ConcStmt :=
+  .seq (.base (.plainWrite 0 (.lit 1)))
+    (.seq .fenceRelease
+      (.base (.plainWrite 1 (.lit 1))))
+
+/-- Fence message-passing reader: plain flag read,
+    acquire fence, plain data read. -/
+def concFenceMpReader : ConcStmt :=
+  .seq (.base (.plainRead 1 0))
+    (.seq .fenceAcquire (.base (.plainRead 0 1)))
+
+/-- The writer generates its fence trace. -/
+theorem concFenceMpWriter_run (regs : OpRegs)
+    (mem : OpMem) :
+    ∃ regs' mem',
+      ConcRun 0 concFenceMpWriter regs mem
+        [.surf (.plainWrite 0 0 1), .fenceRelease 0,
+         .surf (.plainWrite 0 1 1)] regs' mem' := by
+  refine ⟨regs, opUpdate (opUpdate mem 0 1) 1 1, ?_⟩
+  unfold concFenceMpWriter
+  refine ConcRun.seq (regs1 := regs)
+    (mem1 := opUpdate mem 0 1)
+    (t1 := [.surf (.plainWrite 0 0 1)])
+    (t2 := [.fenceRelease 0, .surf (.plainWrite 0 1 1)]) ?_
+    (ConcRun.seq (regs := regs) (mem := opUpdate mem 0 1)
+      (regs1 := regs) (mem1 := opUpdate mem 0 1)
+      (t1 := [.fenceRelease 0])
+      (t2 := [.surf (.plainWrite 0 1 1)]) ?_ ?_)
+  · exact ConcRun.base OpRun.plainWrite
+  · exact ConcRun.fenceRelease
+  · exact ConcRun.base OpRun.plainWrite
+
+/-- The reader generates its fence trace, flag
+    read observing 1 and data read observing 0 —
+    the stale candidate shape. -/
+theorem concFenceMpReader_run (regs : OpRegs)
+    (mem : OpMem) :
+    ∃ regs' mem',
+      ConcRun 1 concFenceMpReader regs mem
+        [.surf (.plainRead 1 1 1), .fenceAcquire 1,
+         .surf (.plainRead 1 0 0)] regs' mem' := by
+  refine ⟨opUpdate (opUpdate regs 0 1) 1 0, mem, ?_⟩
+  unfold concFenceMpReader
+  refine ConcRun.seq (regs1 := opUpdate regs 0 1)
+    (mem1 := mem)
+    (t1 := [.surf (.plainRead 1 1 1)])
+    (t2 := [.fenceAcquire 1, .surf (.plainRead 1 0 0)]) ?_
+    (ConcRun.seq (regs := opUpdate regs 0 1) (mem := mem)
+      (regs1 := opUpdate regs 0 1) (mem1 := mem)
+      (t1 := [.fenceAcquire 1])
+      (t2 := [.surf (.plainRead 1 0 0)]) ?_ ?_)
+  · exact ConcRun.base OpRun.plainRead
+  · exact ConcRun.fenceAcquire
+  · exact ConcRun.base OpRun.plainRead
+
+/-- Fence message passing, generated form: the
+    combined writer/reader trace, translated by
+    `concExec`, admits no consistent candidate in
+    which the flag read reads from the flag write
+    and the data read reads from an initial write
+    the data write overwrites in modification
+    order.  The fences synchronize exactly where
+    release/acquire accesses would
+    (`rcMessagePassingFence`). -/
+theorem concFenceMp_stale_forbidden
+    {rf mo : Nat → Nat → Prop} {init : Nat}
+    (hG : RCConsistent
+      (concExec
+        [.surf (.plainWrite 0 0 1), .fenceRelease 0,
+         .surf (.plainWrite 0 1 1),
+         .surf (.plainRead 1 1 1), .fenceAcquire 1,
+         .surf (.plainRead 1 0 0)] rf mo))
+    (hrf : rf 2 3) (hstale : rf init 5)
+    (hmo : mo init 0) : False := by
+  apply rcMessagePassingFence hG
+    (dw := 0) (frel := 1) (fw := 2) (fr := 3)
+    (facq := 4) (dr := 5) (init := init)
+  · exact ⟨by simp, by simp, by decide, rfl⟩
+  · exact ⟨by simp, by simp, by decide, rfl⟩
+  · exact hrf
+  · exact ⟨by simp, by simp, by decide, rfl⟩
+  · exact ⟨by simp, by simp, by decide, rfl⟩
+  · simp [concExec, concLab, concEv, concDefault]
+  · exact Or.inl (by simp [concExec, concLab, concEv, concDefault])
+  · simp [concExec, concLab, concEv, concDefault]
+  · exact Or.inl (by simp [concExec, concLab, concEv, concDefault])
+  · exact Or.inl (by simp [concExec, concLab, concEv, concDefault, SurfAccess.toEv, surfKind])
+  · exact hstale
+  · exact hmo
+
+
 end XPhageCore
