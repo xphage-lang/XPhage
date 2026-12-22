@@ -27067,5 +27067,1043 @@ theorem lowerConc_concExec {tmp tid : Nat}
       (regsAgreeExcept_refl tmp regs)
   exact ⟨regsC', traceC, hr, by rw [ht]⟩
 
+/- ── Front end: raw AST, sema elaboration ──
+
+   The lowering section above is stated for the
+   modelled surface fragment and assumes the
+   reserved-register discipline (`ConcNoTmp`:
+   the program never reads the scratch register
+   `tmp`).  Its honest-scope note names the gap:
+   nothing showed a front end producing that
+   shape or enforcing that discipline.  This
+   section models that front end at the same
+   fragment scale and derives the discipline
+   instead of assuming it.
+
+   Primary sources for the shape.  Jacques-Henri
+   Jourdan, François Pottier & Xavier Leroy,
+   "Validating LR(1) Parsers", ESOP 2012: a
+   verified compiler's parsing pass needs its
+   own correctness evidence — the parser is
+   correct with respect to a grammar
+   specification, by validation of the automaton
+   against the grammar, and that evidence is
+   what lets the rest of the compiler trust the
+   tree it receives.  Here the raw tree below is
+   exactly that received shape, and the honest
+   limit is stated plainly: no grammar, lexer or
+   LR automaton is modelled, so nothing here
+   shows the real parser produces this tree from
+   source text — that validation is still owed.
+   Andrew K. Wright & Matthias Felleisen, "A
+   syntactic approach to type soundness",
+   Information and Computation 115(1), 1994:
+   static semantics is a judgement over syntax,
+   and soundness is proved syntactically
+   (progress and preservation) rather than by
+   denotation.  The sema pass below is that
+   idea at fragment scale: a decidable
+   well-formedness checker over the raw tree,
+   proved sound and complete with respect to
+   elaboration — the checker accepts exactly
+   the raw programs that elaborate, so an
+   accepted program is never stuck in sema and
+   a rejected one is rejected for a named
+   reason (an undeclared name).  Nicolaas
+   Govert de Bruijn, "Lambda calculus notation
+   with nameless dummies", Indagationes
+   Mathematicae 34, 1972: occurrences of a
+   variable are replaced by integers, so the
+   elaborated form carries no names.  The
+   elaboration below is that move at statement
+   level: raw names are resolved through an
+   environment to register slots, and the
+   surface fragment the earlier sections prove
+   things about is the nameless form.  Robert
+   Harper, "Practical Foundations for
+   Programming Languages", 2nd ed., 2016, for
+   the surface/core distinction itself: the
+   front end elaborates a surface language into
+   a core language whose semantics is the one
+   proved about.  The rules and proofs are
+   written in this file's own style; no code is
+   taken from those works.
+
+   Model.  `RawExpr`/`RawOp`/`RawConc` are the
+   parser-output shape for the same fragment
+   the surface layer covers: literals, named
+   variable occurrences, addition and equality;
+   assignment to a name, plain/acquire reads
+   into a name, plain/release writes,
+   sequencing, value-dependent if/else, bounded
+   `repeatN`; acquire/release/acq-rel fences
+   and structured spawn/join.  Names are `Nat`
+   identifiers, as locations and registers
+   already are in this file.  An environment
+   `SemaEnv` maps a name to the register slot sema
+   assigned it, or `none` if the name was never
+   declared.  `elabExpr`/`elabOp`/`elabConc`
+   elaborate raw to surface, failing (`none`)
+   exactly when some occurring name is
+   undeclared.  `rawExprWF`/`rawOpWF`/
+   `rawConcWF` are the decidable sema checker:
+   every occurring name is declared.
+   `SemaEnvReserves tmp env` says no declared name
+   was assigned the scratch slot — the
+   allocator's side of the reserved-register
+   discipline.  `semaEnvOfNames tmp declared` is a
+   concrete allocator: a declared name `x` gets
+   slot `slotOf tmp x`, which skips `tmp`, so
+   reservation and injectivity (distinct names,
+   distinct slots — no aliasing) are proved of
+   the allocator, not assumed of it.
+
+   What is proved: the checker is sound and
+   complete with respect to elaboration at all
+   three layers (accepts exactly what
+   elaborates; rejects exactly what does not);
+   an undeclared name is rejected and fails
+   elaboration, in expression, assignment and
+   read-target position; elaboration preserves
+   statement shape and access mode (a raw plain
+   write elaborates only to a surface plain
+   write at the same location, and likewise
+   acquire read, release write, fences,
+   spawn/join); under a reserving environment
+   every elaborated program satisfies
+   `ConcNoTmp tmp` — lowering's assumption is
+   derived from the front end, not assumed of
+   the program; the concrete allocator reserves
+   the scratch, is injective, and resolves
+   exactly the declared names; and the composed
+   front-end theorem: for a raw program that
+   elaborates under a reserving environment,
+   surface runs and lowered core runs have
+   exactly the same traces and final memory, so
+   the whole path raw → surface → core adds and
+   removes no observable behaviour.
+
+   Honest scope.  This is a modelled front end
+   for the modelled fragment, not the real
+   parser or the real semantic analysis: there
+   is no lexer, grammar or LR automaton (the
+   Jourdan–Pottier–Leroy validation of the real
+   parser against a grammar is still owed), no
+   types beyond declaredness (no ownership,
+   borrowing, capsule or effect checking — the
+   Wright–Felleisen progress/preservation pair
+   for the real type system is not claimed
+   here), no scopes, shadowing, functions,
+   aggregates, calls, locks, RMW statements or
+   unbounded loops, and the allocator is the
+   fragment's slot assignment, not the real
+   register allocator.  The real optimization
+   pipeline, assembling and linking, and
+   interleaving/scheduling remain unmodelled.
+   No whole-language or Rust-level claim is
+   made; the limitations section stays. -/
+
+/-- Raw expressions: the parser-output shape.
+    Variable occurrences carry names, not
+    register slots. -/
+inductive RawExpr where
+  | lit (n : Nat)
+  | var (x : Nat)
+  | add (a b : RawExpr)
+  | eq (a b : RawExpr)
+  deriving DecidableEq, Repr
+
+/-- Raw single-thread statements, mirroring the
+    surface fragment with named targets. -/
+inductive RawOp where
+  | skip
+  | assign (x : Nat) (e : RawExpr)
+  | plainWrite (loc : Nat) (e : RawExpr)
+  | plainRead (loc x : Nat)
+  | acquireRead (loc x : Nat)
+  | releaseWrite (loc : Nat) (e : RawExpr)
+  | seq (s1 s2 : RawOp)
+  | ifElse (e : RawExpr) (s1 s2 : RawOp)
+  | repeatN (n : Nat) (s : RawOp)
+  deriving DecidableEq, Repr
+
+/-- Raw concurrent statements: fences and
+    structured spawn/join over raw base
+    statements. -/
+inductive RawConc where
+  | base (s : RawOp)
+  | fenceAcquire
+  | fenceRelease
+  | fenceAcqRel
+  | seq (s1 s2 : RawConc)
+  | ifElse (e : RawExpr) (s1 s2 : RawConc)
+  | repeatN (n : Nat) (s : RawConc)
+  | spawnJoin (child : Nat) (s : RawConc)
+  deriving DecidableEq, Repr
+
+/-- A sema environment: the register slot each
+    declared name was assigned, `none` for a
+    name that was never declared. -/
+abbrev SemaEnv := Nat → Option Nat
+
+/-- The allocator's side of the
+    reserved-register discipline: no declared
+    name holds the scratch slot. -/
+def SemaEnvReserves (tmp : Nat) (env : SemaEnv) : Prop :=
+  ∀ x r, env x = some r → r ≠ tmp
+
+/-- No aliasing: distinct declared names hold
+    distinct slots. -/
+def SemaEnvInj (env : SemaEnv) : Prop :=
+  ∀ x y r, env x = some r → env y = some r →
+    x = y
+
+/-- Elaborate a raw expression: names resolve
+    to their slots; an undeclared name fails. -/
+def elabExpr (env : SemaEnv) : RawExpr →
+    Option OpExpr
+  | .lit n => some (.lit n)
+  | .var x => (env x).map .reg
+  | .add a b => do
+      let a' ← elabExpr env a
+      let b' ← elabExpr env b
+      return .add a' b'
+  | .eq a b => do
+      let a' ← elabExpr env a
+      let b' ← elabExpr env b
+      return .eq a' b'
+
+/-- Elaborate a raw single-thread statement. -/
+def elabOp (env : SemaEnv) : RawOp → Option OpStmt
+  | .skip => some .skip
+  | .assign x e => do
+      let r ← env x
+      let e' ← elabExpr env e
+      return .assign r e'
+  | .plainWrite loc e => do
+      let e' ← elabExpr env e
+      return .plainWrite loc e'
+  | .plainRead loc x => do
+      let r ← env x
+      return .plainRead loc r
+  | .acquireRead loc x => do
+      let r ← env x
+      return .acquireRead loc r
+  | .releaseWrite loc e => do
+      let e' ← elabExpr env e
+      return .releaseWrite loc e'
+  | .seq s1 s2 => do
+      let s1' ← elabOp env s1
+      let s2' ← elabOp env s2
+      return .seq s1' s2'
+  | .ifElse e s1 s2 => do
+      let e' ← elabExpr env e
+      let s1' ← elabOp env s1
+      let s2' ← elabOp env s2
+      return .ifElse e' s1' s2'
+  | .repeatN n s => do
+      let s' ← elabOp env s
+      return .repeatN n s'
+
+/-- Elaborate a raw concurrent statement. -/
+def elabConc (env : SemaEnv) : RawConc →
+    Option ConcStmt
+  | .base s => (elabOp env s).map .base
+  | .fenceAcquire => some .fenceAcquire
+  | .fenceRelease => some .fenceRelease
+  | .fenceAcqRel => some .fenceAcqRel
+  | .seq s1 s2 => do
+      let s1' ← elabConc env s1
+      let s2' ← elabConc env s2
+      return .seq s1' s2'
+  | .ifElse e s1 s2 => do
+      let e' ← elabExpr env e
+      let s1' ← elabConc env s1
+      let s2' ← elabConc env s2
+      return .ifElse e' s1' s2'
+  | .repeatN n s => do
+      let s' ← elabConc env s
+      return .repeatN n s'
+  | .spawnJoin child s => do
+      let s' ← elabConc env s
+      return .spawnJoin child s'
+
+/-- The decidable sema checker, expression
+    layer: every occurring name is declared. -/
+def rawExprWF (env : SemaEnv) : RawExpr → Bool
+  | .lit _ => true
+  | .var x => (env x).isSome
+  | .add a b => rawExprWF env a && rawExprWF env b
+  | .eq a b => rawExprWF env a && rawExprWF env b
+
+/-- The checker, single-thread layer. -/
+def rawOpWF (env : SemaEnv) : RawOp → Bool
+  | .skip => true
+  | .assign x e =>
+      (env x).isSome && rawExprWF env e
+  | .plainWrite _ e => rawExprWF env e
+  | .plainRead _ x => (env x).isSome
+  | .acquireRead _ x => (env x).isSome
+  | .releaseWrite _ e => rawExprWF env e
+  | .seq s1 s2 => rawOpWF env s1 && rawOpWF env s2
+  | .ifElse e s1 s2 =>
+      rawExprWF env e && rawOpWF env s1 &&
+        rawOpWF env s2
+  | .repeatN _ s => rawOpWF env s
+
+/-- The checker, concurrent layer. -/
+def rawConcWF (env : SemaEnv) : RawConc → Bool
+  | .base s => rawOpWF env s
+  | .fenceAcquire => true
+  | .fenceRelease => true
+  | .fenceAcqRel => true
+  | .seq s1 s2 =>
+      rawConcWF env s1 && rawConcWF env s2
+  | .ifElse e s1 s2 =>
+      rawExprWF env e && rawConcWF env s1 &&
+        rawConcWF env s2
+  | .repeatN _ s => rawConcWF env s
+  | .spawnJoin _ s => rawConcWF env s
+
+/-- Checker soundness and completeness,
+    expression layer: the checker accepts
+    exactly the raw expressions that elaborate.
+    An accepted expression is never stuck in
+    sema; a rejected one does not elaborate. -/
+theorem rawExprWF_iff_elab (env : SemaEnv)
+    (e : RawExpr) :
+    rawExprWF env e = true ↔
+      ∃ e', elabExpr env e = some e' := by
+  induction e with
+  | lit n => simp [rawExprWF, elabExpr]
+  | var x =>
+      cases h : env x <;>
+        simp [rawExprWF, elabExpr, h]
+  | add a b iha ihb =>
+      constructor
+      · intro h
+        simp only [rawExprWF, Bool.and_eq_true] at h
+        obtain ⟨a', ha⟩ := iha.mp h.1
+        obtain ⟨b', hb⟩ := ihb.mp h.2
+        exact ⟨.add a' b', by
+          simp [elabExpr, ha, hb]⟩
+      · rintro ⟨e', h⟩
+        cases ha : elabExpr env a with
+        | none => simp [elabExpr, ha] at h
+        | some a' =>
+            cases hb : elabExpr env b with
+            | none => simp [elabExpr, ha, hb] at h
+            | some b' =>
+                simp only [rawExprWF, Bool.and_eq_true]
+                exact ⟨iha.mpr ⟨a', ha⟩,
+                  ihb.mpr ⟨b', hb⟩⟩
+  | eq a b iha ihb =>
+      constructor
+      · intro h
+        simp only [rawExprWF, Bool.and_eq_true] at h
+        obtain ⟨a', ha⟩ := iha.mp h.1
+        obtain ⟨b', hb⟩ := ihb.mp h.2
+        exact ⟨.eq a' b', by
+          simp [elabExpr, ha, hb]⟩
+      · rintro ⟨e', h⟩
+        cases ha : elabExpr env a with
+        | none => simp [elabExpr, ha] at h
+        | some a' =>
+            cases hb : elabExpr env b with
+            | none => simp [elabExpr, ha, hb] at h
+            | some b' =>
+                simp only [rawExprWF, Bool.and_eq_true]
+                exact ⟨iha.mpr ⟨a', ha⟩,
+                  ihb.mpr ⟨b', hb⟩⟩
+
+/-- Checker soundness and completeness,
+    single-thread layer. -/
+theorem rawOpWF_iff_elab (env : SemaEnv) (s : RawOp) :
+    rawOpWF env s = true ↔
+      ∃ s', elabOp env s = some s' := by
+  induction s with
+  | skip => simp [rawOpWF, elabOp]
+  | assign x e =>
+      constructor
+      · intro h
+        simp only [rawOpWF, Bool.and_eq_true] at h
+        cases hx : env x with
+        | none => simp [hx] at h
+        | some r =>
+            obtain ⟨e', he⟩ :=
+              (rawExprWF_iff_elab env e).mp h.2
+            exact ⟨.assign r e', by
+              simp [elabOp, hx, he]⟩
+      · rintro ⟨s', h⟩
+        cases hx : env x with
+        | none => simp [elabOp, hx] at h
+        | some r =>
+            cases he : elabExpr env e with
+            | none => simp [elabOp, hx, he] at h
+            | some e' =>
+                simp only [rawOpWF, Bool.and_eq_true]
+                exact ⟨by simp [hx],
+                  (rawExprWF_iff_elab env e).mpr
+                    ⟨e', he⟩⟩
+  | plainWrite loc e =>
+      constructor
+      · intro h
+        obtain ⟨e', he⟩ :=
+          (rawExprWF_iff_elab env e).mp h
+        exact ⟨.plainWrite loc e', by
+          simp [elabOp, he]⟩
+      · rintro ⟨s', h⟩
+        cases he : elabExpr env e with
+        | none => simp [elabOp, he] at h
+        | some e' =>
+            exact (rawExprWF_iff_elab env e).mpr
+              ⟨e', he⟩
+  | plainRead loc x =>
+      cases hx : env x <;>
+        simp [rawOpWF, elabOp, hx]
+  | acquireRead loc x =>
+      cases hx : env x <;>
+        simp [rawOpWF, elabOp, hx]
+  | releaseWrite loc e =>
+      constructor
+      · intro h
+        obtain ⟨e', he⟩ :=
+          (rawExprWF_iff_elab env e).mp h
+        exact ⟨.releaseWrite loc e', by
+          simp [elabOp, he]⟩
+      · rintro ⟨s', h⟩
+        cases he : elabExpr env e with
+        | none => simp [elabOp, he] at h
+        | some e' =>
+            exact (rawExprWF_iff_elab env e).mpr
+              ⟨e', he⟩
+  | seq s1 s2 ih1 ih2 =>
+      constructor
+      · intro h
+        simp only [rawOpWF, Bool.and_eq_true] at h
+        obtain ⟨s1', h1⟩ := ih1.mp h.1
+        obtain ⟨s2', h2⟩ := ih2.mp h.2
+        exact ⟨.seq s1' s2', by
+          simp [elabOp, h1, h2]⟩
+      · rintro ⟨s', h⟩
+        cases h1 : elabOp env s1 with
+        | none => simp [elabOp, h1] at h
+        | some s1' =>
+            cases h2 : elabOp env s2 with
+            | none => simp [elabOp, h1, h2] at h
+            | some s2' =>
+                simp only [rawOpWF, Bool.and_eq_true]
+                exact ⟨ih1.mpr ⟨s1', h1⟩,
+                  ih2.mpr ⟨s2', h2⟩⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      constructor
+      · intro h
+        simp only [rawOpWF, Bool.and_eq_true] at h
+        obtain ⟨e', he⟩ :=
+          (rawExprWF_iff_elab env e).mp h.1.1
+        obtain ⟨s1', h1⟩ := ih1.mp h.1.2
+        obtain ⟨s2', h2⟩ := ih2.mp h.2
+        exact ⟨.ifElse e' s1' s2', by
+          simp [elabOp, he, h1, h2]⟩
+      · rintro ⟨s', h⟩
+        cases he : elabExpr env e with
+        | none => simp [elabOp, he] at h
+        | some e' =>
+            cases h1 : elabOp env s1 with
+            | none => simp [elabOp, he, h1] at h
+            | some s1' =>
+                cases h2 : elabOp env s2 with
+                | none =>
+                    simp [elabOp, he, h1, h2] at h
+                | some s2' =>
+                    simp only [rawOpWF,
+                      Bool.and_eq_true]
+                    exact ⟨⟨(rawExprWF_iff_elab env
+                        e).mpr ⟨e', he⟩,
+                      ih1.mpr ⟨s1', h1⟩⟩,
+                      ih2.mpr ⟨s2', h2⟩⟩
+  | repeatN n s ih =>
+      constructor
+      · intro h
+        obtain ⟨s', hs⟩ := ih.mp h
+        exact ⟨.repeatN n s', by
+          simp [elabOp, hs]⟩
+      · rintro ⟨s', h⟩
+        cases hs : elabOp env s with
+        | none => simp [elabOp, hs] at h
+        | some s'' => exact ih.mpr ⟨s'', hs⟩
+
+/-- Checker soundness and completeness,
+    concurrent layer. -/
+theorem rawConcWF_iff_elab (env : SemaEnv)
+    (s : RawConc) :
+    rawConcWF env s = true ↔
+      ∃ s', elabConc env s = some s' := by
+  induction s with
+  | base s =>
+      constructor
+      · intro h
+        obtain ⟨s', hs⟩ :=
+          (rawOpWF_iff_elab env s).mp h
+        exact ⟨.base s', by simp [elabConc, hs]⟩
+      · rintro ⟨s', h⟩
+        cases hs : elabOp env s with
+        | none => simp [elabConc, hs] at h
+        | some s'' =>
+            exact (rawOpWF_iff_elab env s).mpr
+              ⟨s'', hs⟩
+  | fenceAcquire => simp [rawConcWF, elabConc]
+  | fenceRelease => simp [rawConcWF, elabConc]
+  | fenceAcqRel => simp [rawConcWF, elabConc]
+  | seq s1 s2 ih1 ih2 =>
+      constructor
+      · intro h
+        simp only [rawConcWF, Bool.and_eq_true] at h
+        obtain ⟨s1', h1⟩ := ih1.mp h.1
+        obtain ⟨s2', h2⟩ := ih2.mp h.2
+        exact ⟨.seq s1' s2', by
+          simp [elabConc, h1, h2]⟩
+      · rintro ⟨s', h⟩
+        cases h1 : elabConc env s1 with
+        | none => simp [elabConc, h1] at h
+        | some s1' =>
+            cases h2 : elabConc env s2 with
+            | none => simp [elabConc, h1, h2] at h
+            | some s2' =>
+                simp only [rawConcWF,
+                  Bool.and_eq_true]
+                exact ⟨ih1.mpr ⟨s1', h1⟩,
+                  ih2.mpr ⟨s2', h2⟩⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      constructor
+      · intro h
+        simp only [rawConcWF, Bool.and_eq_true] at h
+        obtain ⟨e', he⟩ :=
+          (rawExprWF_iff_elab env e).mp h.1.1
+        obtain ⟨s1', h1⟩ := ih1.mp h.1.2
+        obtain ⟨s2', h2⟩ := ih2.mp h.2
+        exact ⟨.ifElse e' s1' s2', by
+          simp [elabConc, he, h1, h2]⟩
+      · rintro ⟨s', h⟩
+        cases he : elabExpr env e with
+        | none => simp [elabConc, he] at h
+        | some e' =>
+            cases h1 : elabConc env s1 with
+            | none => simp [elabConc, he, h1] at h
+            | some s1' =>
+                cases h2 : elabConc env s2 with
+                | none =>
+                    simp [elabConc, he, h1, h2] at h
+                | some s2' =>
+                    simp only [rawConcWF,
+                      Bool.and_eq_true]
+                    exact ⟨⟨(rawExprWF_iff_elab env
+                        e).mpr ⟨e', he⟩,
+                      ih1.mpr ⟨s1', h1⟩⟩,
+                      ih2.mpr ⟨s2', h2⟩⟩
+  | repeatN n s ih =>
+      constructor
+      · intro h
+        obtain ⟨s', hs⟩ := ih.mp h
+        exact ⟨.repeatN n s', by
+          simp [elabConc, hs]⟩
+      · rintro ⟨s', h⟩
+        cases hs : elabConc env s with
+        | none => simp [elabConc, hs] at h
+        | some s'' => exact ih.mpr ⟨s'', hs⟩
+  | spawnJoin child s ih =>
+      constructor
+      · intro h
+        obtain ⟨s', hs⟩ := ih.mp h
+        exact ⟨.spawnJoin child s', by
+          simp [elabConc, hs]⟩
+      · rintro ⟨s', h⟩
+        cases hs : elabConc env s with
+        | none => simp [elabConc, hs] at h
+        | some s'' => exact ih.mpr ⟨s'', hs⟩
+
+/-- Rejection is exact: the checker rejects a
+    raw concurrent program exactly when
+    elaboration fails. -/
+theorem rawConcWF_false_iff (env : SemaEnv)
+    (s : RawConc) :
+    rawConcWF env s = false ↔
+      elabConc env s = none := by
+  constructor
+  · intro h
+    cases he : elabConc env s with
+    | none => rfl
+    | some s' =>
+        have := (rawConcWF_iff_elab env s).mpr
+          ⟨s', he⟩
+        rw [h] at this
+        exact Bool.false_ne_true this |>.elim
+  · intro h
+    cases hw : rawConcWF env s with
+    | false => rfl
+    | true =>
+        obtain ⟨s', hs⟩ :=
+          (rawConcWF_iff_elab env s).mp hw
+        rw [h] at hs
+        cases hs
+
+/-- An undeclared name is rejected and fails
+    elaboration, in expression position. -/
+theorem elabExpr_var_undeclared {env : SemaEnv}
+    {x : Nat} (h : env x = none) :
+    elabExpr env (.var x) = none ∧
+    rawExprWF env (.var x) = false := by
+  simp [elabExpr, rawExprWF, h]
+
+/-- An undeclared assignment target is rejected
+    and fails elaboration. -/
+theorem elabOp_assign_undeclared {env : SemaEnv}
+    {x : Nat} {e : RawExpr} (h : env x = none) :
+    elabOp env (.assign x e) = none ∧
+    rawOpWF env (.assign x e) = false := by
+  simp [elabOp, rawOpWF, h]
+
+/-- An undeclared read target is rejected and
+    fails elaboration, plain and acquire. -/
+theorem elabOp_read_undeclared {env : SemaEnv}
+    {loc x : Nat} (h : env x = none) :
+    elabOp env (.plainRead loc x) = none ∧
+    elabOp env (.acquireRead loc x) = none ∧
+    rawOpWF env (.plainRead loc x) = false ∧
+    rawOpWF env (.acquireRead loc x) = false := by
+  simp [elabOp, rawOpWF, h]
+
+/-- Elaboration preserves access shape and mode:
+    a raw plain write elaborates only to a
+    surface plain write at the same location, a
+    raw release write only to a release write,
+    a raw acquire read only to an acquire read
+    at the same location.  Sema cannot silently
+    change a mode. -/
+theorem elabOp_mode_shape {env : SemaEnv}
+    {loc : Nat} {e : RawExpr} {s' : OpStmt} :
+    (elabOp env (.plainWrite loc e) = some s' →
+      ∃ e', s' = .plainWrite loc e') ∧
+    (elabOp env (.releaseWrite loc e) = some s' →
+      ∃ e', s' = .releaseWrite loc e') ∧
+    (∀ x, elabOp env (.acquireRead loc x) =
+        some s' →
+      ∃ r, s' = .acquireRead loc r) := by
+  refine ⟨fun h => ?_, fun h => ?_, fun x h => ?_⟩
+  · cases he : elabExpr env e with
+    | none => simp [elabOp, he] at h
+    | some e' =>
+        simp [elabOp, he] at h
+        exact ⟨e', h.symm⟩
+  · cases he : elabExpr env e with
+    | none => simp [elabOp, he] at h
+    | some e' =>
+        simp [elabOp, he] at h
+        exact ⟨e', h.symm⟩
+  · cases hx : env x with
+    | none => simp [elabOp, hx] at h
+    | some r =>
+        simp [elabOp, hx] at h
+        exact ⟨r, h.symm⟩
+
+/-- Fences and spawn/join keep their mode and
+    structure through elaboration. -/
+theorem elabConc_fence_shape {env : SemaEnv} :
+    elabConc env .fenceAcquire =
+      some .fenceAcquire ∧
+    elabConc env .fenceRelease =
+      some .fenceRelease ∧
+    elabConc env .fenceAcqRel =
+      some .fenceAcqRel ∧
+    (∀ child s s',
+      elabConc env (.spawnJoin child s) =
+        some s' →
+      ∃ t, s' = .spawnJoin child t) := by
+  refine ⟨rfl, rfl, rfl, fun child s s' h => ?_⟩
+  cases hs : elabConc env s with
+  | none => simp [elabConc, hs] at h
+  | some t =>
+      simp [elabConc, hs] at h
+      exact ⟨t, h.symm⟩
+
+/-- The derived discipline, expression layer:
+    under a reserving environment, an elaborated
+    expression never reads the scratch. -/
+theorem elabExpr_noTmp {tmp : Nat} {env : SemaEnv}
+    (hres : SemaEnvReserves tmp env) {e : RawExpr}
+    {e' : OpExpr} (h : elabExpr env e = some e') :
+    ExprNoTmp tmp e' := by
+  induction e generalizing e' with
+  | lit n =>
+      simp [elabExpr] at h
+      subst h
+      trivial
+  | var x =>
+      cases hx : env x with
+      | none => simp [elabExpr, hx] at h
+      | some r =>
+          simp [elabExpr, hx] at h
+          subst h
+          exact hres x r hx
+  | add a b iha ihb =>
+      cases ha : elabExpr env a with
+      | none => simp [elabExpr, ha] at h
+      | some a' =>
+          cases hb : elabExpr env b with
+          | none => simp [elabExpr, ha, hb] at h
+          | some b' =>
+              simp [elabExpr, ha, hb] at h
+              subst h
+              exact ⟨iha ha, ihb hb⟩
+  | eq a b iha ihb =>
+      cases ha : elabExpr env a with
+      | none => simp [elabExpr, ha] at h
+      | some a' =>
+          cases hb : elabExpr env b with
+          | none => simp [elabExpr, ha, hb] at h
+          | some b' =>
+              simp [elabExpr, ha, hb] at h
+              subst h
+              exact ⟨iha ha, ihb hb⟩
+
+/-- The derived discipline, single-thread
+    layer: an elaborated statement never reads
+    the scratch.  Assignment and read targets
+    may be any declared slot; reservation keeps
+    every declared slot off the scratch. -/
+theorem elabOp_noTmp {tmp : Nat} {env : SemaEnv}
+    (hres : SemaEnvReserves tmp env) {s : RawOp}
+    {s' : OpStmt} (h : elabOp env s = some s') :
+    OpNoTmp tmp s' := by
+  induction s generalizing s' with
+  | skip =>
+      simp [elabOp] at h
+      subst h
+      trivial
+  | assign x e =>
+      cases hx : env x with
+      | none => simp [elabOp, hx] at h
+      | some r =>
+          cases he : elabExpr env e with
+          | none => simp [elabOp, hx, he] at h
+          | some e' =>
+              simp [elabOp, hx, he] at h
+              subst h
+              exact elabExpr_noTmp hres he
+  | plainWrite loc e =>
+      cases he : elabExpr env e with
+      | none => simp [elabOp, he] at h
+      | some e' =>
+          simp [elabOp, he] at h
+          subst h
+          exact elabExpr_noTmp hres he
+  | plainRead loc x =>
+      cases hx : env x with
+      | none => simp [elabOp, hx] at h
+      | some r =>
+          simp [elabOp, hx] at h
+          subst h
+          trivial
+  | acquireRead loc x =>
+      cases hx : env x with
+      | none => simp [elabOp, hx] at h
+      | some r =>
+          simp [elabOp, hx] at h
+          subst h
+          trivial
+  | releaseWrite loc e =>
+      cases he : elabExpr env e with
+      | none => simp [elabOp, he] at h
+      | some e' =>
+          simp [elabOp, he] at h
+          subst h
+          exact elabExpr_noTmp hres he
+  | seq s1 s2 ih1 ih2 =>
+      cases h1 : elabOp env s1 with
+      | none => simp [elabOp, h1] at h
+      | some s1' =>
+          cases h2 : elabOp env s2 with
+          | none => simp [elabOp, h1, h2] at h
+          | some s2' =>
+              simp [elabOp, h1, h2] at h
+              subst h
+              exact ⟨ih1 h1, ih2 h2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      cases he : elabExpr env e with
+      | none => simp [elabOp, he] at h
+      | some e' =>
+          cases h1 : elabOp env s1 with
+          | none => simp [elabOp, he, h1] at h
+          | some s1' =>
+              cases h2 : elabOp env s2 with
+              | none =>
+                  simp [elabOp, he, h1, h2] at h
+              | some s2' =>
+                  simp [elabOp, he, h1, h2] at h
+                  subst h
+                  exact ⟨elabExpr_noTmp hres he,
+                    ih1 h1, ih2 h2⟩
+  | repeatN n s ih =>
+      cases hs : elabOp env s with
+      | none => simp [elabOp, hs] at h
+      | some s'' =>
+          simp [elabOp, hs] at h
+          subst h
+          exact ih (s' := s'') hs
+
+/-- The derived discipline, concurrent layer:
+    every program the front end elaborates
+    under a reserving environment satisfies
+    `ConcNoTmp tmp` — the assumption lowering
+    was stated under is now a theorem about
+    elaborated programs. -/
+theorem elabConc_noTmp {tmp : Nat} {env : SemaEnv}
+    (hres : SemaEnvReserves tmp env) {s : RawConc}
+    {s' : ConcStmt}
+    (h : elabConc env s = some s') :
+    ConcNoTmp tmp s' := by
+  induction s generalizing s' with
+  | base s =>
+      cases hs : elabOp env s with
+      | none => simp [elabConc, hs] at h
+      | some s'' =>
+          simp [elabConc, hs] at h
+          subst h
+          exact elabOp_noTmp hres hs
+  | fenceAcquire =>
+      simp [elabConc] at h
+      subst h
+      trivial
+  | fenceRelease =>
+      simp [elabConc] at h
+      subst h
+      trivial
+  | fenceAcqRel =>
+      simp [elabConc] at h
+      subst h
+      trivial
+  | seq s1 s2 ih1 ih2 =>
+      cases h1 : elabConc env s1 with
+      | none => simp [elabConc, h1] at h
+      | some s1' =>
+          cases h2 : elabConc env s2 with
+          | none => simp [elabConc, h1, h2] at h
+          | some s2' =>
+              simp [elabConc, h1, h2] at h
+              subst h
+              exact ⟨ih1 h1, ih2 h2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      cases he : elabExpr env e with
+      | none => simp [elabConc, he] at h
+      | some e' =>
+          cases h1 : elabConc env s1 with
+          | none => simp [elabConc, he, h1] at h
+          | some s1' =>
+              cases h2 : elabConc env s2 with
+              | none =>
+                  simp [elabConc, he, h1, h2] at h
+              | some s2' =>
+                  simp [elabConc, he, h1, h2] at h
+                  subst h
+                  exact ⟨elabExpr_noTmp hres he,
+                    ih1 h1, ih2 h2⟩
+  | repeatN n s ih =>
+      cases hs : elabConc env s with
+      | none => simp [elabConc, hs] at h
+      | some s'' =>
+          simp [elabConc, hs] at h
+          subst h
+          exact ih (s' := s'') hs
+  | spawnJoin child s ih =>
+      cases hs : elabConc env s with
+      | none => simp [elabConc, hs] at h
+      | some s'' =>
+          simp [elabConc, hs] at h
+          subst h
+          exact ih (s' := s'') hs
+
+/-- The concrete allocator's slot for a name:
+    the name's own index, shifted past the
+    scratch register. -/
+def slotOf (tmp x : Nat) : Nat :=
+  if x < tmp then x else x + 1
+
+/-- No allocated slot is the scratch. -/
+theorem slotOf_ne_tmp (tmp x : Nat) :
+    slotOf tmp x ≠ tmp := by
+  unfold slotOf
+  by_cases h : x < tmp <;> simp [h] <;> omega
+
+/-- Distinct names get distinct slots: the
+    allocator introduces no aliasing. -/
+theorem slotOf_inj {tmp x y : Nat}
+    (h : slotOf tmp x = slotOf tmp y) : x = y := by
+  unfold slotOf at h
+  by_cases hx : x < tmp <;> by_cases hy : y < tmp <;>
+    simp [hx, hy] at h <;> omega
+
+/-- The concrete environment of a declaration
+    list: declared names resolve to their
+    allocated slots, everything else is
+    undeclared. -/
+def semaEnvOfNames (tmp : Nat)
+    (declared : List Nat) : SemaEnv :=
+  fun x => if x ∈ declared then
+    some (slotOf tmp x) else none
+
+/-- The concrete allocator reserves the
+    scratch, by construction. -/
+theorem semaEnvOfNames_reserves (tmp : Nat)
+    (declared : List Nat) :
+    SemaEnvReserves tmp (semaEnvOfNames tmp declared) := by
+  intro x r h
+  unfold semaEnvOfNames at h
+  split at h
+  · injection h with h'
+    rw [← h']
+    exact slotOf_ne_tmp tmp x
+  · cases h
+
+/-- The concrete allocator is injective:
+    distinct declared names never alias. -/
+theorem semaEnvOfNames_inj (tmp : Nat)
+    (declared : List Nat) :
+    SemaEnvInj (semaEnvOfNames tmp declared) := by
+  intro x y r hx hy
+  unfold semaEnvOfNames at hx hy
+  split at hx
+  · split at hy
+    · injection hx with hx'
+      injection hy with hy'
+      exact slotOf_inj (hx'.trans hy'.symm)
+    · cases hy
+  · cases hx
+
+/-- The concrete allocator resolves exactly
+    the declared names. -/
+theorem semaEnvOfNames_resolves {tmp : Nat}
+    {declared : List Nat} {x : Nat} :
+    (∃ r, semaEnvOfNames tmp declared x = some r) ↔
+      x ∈ declared := by
+  constructor
+  · rintro ⟨r, h⟩
+    by_cases hm : x ∈ declared
+    · exact hm
+    · simp [semaEnvOfNames, hm] at h
+  · intro hm
+    exact ⟨slotOf tmp x, by
+      simp [semaEnvOfNames, hm]⟩
+
+/-- Under an injective environment, two
+    different declared names elaborate to
+    different registers: sema preserves the
+    distinctness the source wrote. -/
+theorem elabExpr_var_distinct {env : SemaEnv}
+    (hinj : SemaEnvInj env) {x y : Nat} (hxy : x ≠ y)
+    {ex ey : OpExpr}
+    (hx : elabExpr env (.var x) = some ex)
+    (hy : elabExpr env (.var y) = some ey) :
+    ex ≠ ey := by
+  cases hxv : env x with
+  | none => simp [elabExpr, hxv] at hx
+  | some rx =>
+      cases hyv : env y with
+      | none => simp [elabExpr, hyv] at hy
+      | some ry =>
+          simp [elabExpr, hxv] at hx
+          simp [elabExpr, hyv] at hy
+          subst hx
+          subst hy
+          intro h
+          injection h with h'
+          exact hxy (hinj x y rx hxv (h' ▸ hyv))
+
+/-- The composed front-end theorem: a raw
+    program that elaborates under a reserving
+    environment has surface runs exactly when
+    its lowering has core runs, with the same
+    trace and the same final memory.  The whole
+    path raw → surface → core adds and removes
+    no observable behaviour, and the
+    reserved-register hypothesis is discharged
+    by elaboration, not assumed of the raw
+    program. -/
+theorem frontend_trace_iff {tmp tid : Nat}
+    {env : SemaEnv} (hres : SemaEnvReserves tmp env)
+    {s : RawConc} {s' : ConcStmt}
+    (helab : elabConc env s = some s')
+    {regs : OpRegs} {mem mem' : OpMem}
+    {trace : List ConcAccess} :
+    (∃ regs', ConcRun tid s' regs mem trace
+      regs' mem') ↔
+    (∃ regsC' traceC,
+      CoreRun tid (lowerConc tmp s') regs mem
+        traceC regsC' mem' ∧
+      traceC.map coreToConc = trace) :=
+  lowerConc_trace_iff (elabConc_noTmp hres helab)
+
+/-- The same composition from the checker's
+    side: a raw program the sema checker
+    accepts, under the concrete allocator,
+    elaborates to a surface program whose runs
+    are exactly its lowering's core runs. -/
+theorem frontend_checked_trace_iff
+    {tmp tid : Nat} {declared : List Nat}
+    {s : RawConc}
+    (hwf : rawConcWF (semaEnvOfNames tmp declared) s
+      = true)
+    {regs : OpRegs} {mem mem' : OpMem}
+    {trace : List ConcAccess} :
+    ∃ s', elabConc (semaEnvOfNames tmp declared) s =
+        some s' ∧
+      ((∃ regs', ConcRun tid s' regs mem trace
+          regs' mem') ↔
+        (∃ regsC' traceC,
+          CoreRun tid (lowerConc tmp s') regs mem
+            traceC regsC' mem' ∧
+          traceC.map coreToConc = trace)) := by
+  obtain ⟨s', hs'⟩ :=
+    (rawConcWF_iff_elab _ s).mp hwf
+  exact ⟨s', hs', frontend_trace_iff
+    (semaEnvOfNames_reserves tmp declared) hs'⟩
+
+/-- A concrete raw program through the whole
+    front end: name 0 declared, scratch 9; the
+    raw program plain-writes 1, release-fences,
+    then spawns a child that acquire-reads into
+    name 0.  It elaborates, and its lowering
+    has a core run whose mapped trace is
+    exactly the surface trace. -/
+theorem frontend_example :
+    ∃ s' regsC' traceC mem',
+      elabConc (semaEnvOfNames 9 [0])
+          (.seq (.base (.plainWrite 0 (.lit 1)))
+            (.seq .fenceRelease
+              (.spawnJoin 1
+                (.base (.acquireRead 0 0))))) =
+        some s' ∧
+      CoreRun 0 (lowerConc 9 s') (fun _ => 0)
+        (fun _ => 0) traceC regsC' mem' ∧
+      traceC.map coreToConc =
+        [.surf (.plainWrite 0 0 1), .fenceRelease 0,
+          .spawn 0 1, .surf (.acquireRead 1 0 1),
+          .join 0 1] ∧
+      mem' 0 = 1 := by
+  have helab : elabConc (semaEnvOfNames 9 [0])
+        (.seq (.base (.plainWrite 0 (.lit 1)))
+          (.seq .fenceRelease
+            (.spawnJoin 1
+              (.base (.acquireRead 0 0))))) =
+      some (.seq (.base (.plainWrite 0 (.lit 1)))
+        (.seq .fenceRelease
+          (.spawnJoin 1
+            (.base (.acquireRead 0 0))))) := by
+    simp [elabConc, elabOp, elabExpr,
+      semaEnvOfNames, slotOf]
+  obtain ⟨regsC', traceC, mem', hr, ht, hm⟩ :=
+    lowerConc_example
+  exact ⟨_, regsC', traceC, mem', helab, hr, ht,
+    hm⟩
+
 
 end XPhageCore
