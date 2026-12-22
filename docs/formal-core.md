@@ -1226,6 +1226,17 @@ backend implements).
   source-level formalization of borrow checking proved
   by progress and preservation; the checker-core style
   here follows that shape, no code copied.
+- Kildall, "A Unified Approach to Global Program
+  Optimization", *POPL* 1973 — fact pools at program points,
+  generate/kill transfer functions and intersection at merges;
+  the copy-propagation core mechanizes that shape for
+  register-copy facts in its own form, no code copied.
+- Sagiv, Reps & Horwitz, "Precise Interprocedural Dataflow
+  Analysis via Graph Reachability", *POPL* 1995 —
+  copy-constant propagation interpreting `x := y` (and
+  `x := c`) precisely; the copy core models the copy half
+  intraprocedurally and composes it with the constant half,
+  no code copied.
 - Leroy, "Formal Verification of a Realistic Compiler", *CACM*
   52(7), 2009 (CompCert) — verified compilation; cited as the
   standard differential testing substitutes for here.

@@ -25,6 +25,46 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: copy propagation across
+  statements — a forward known-copy
+  environment over the single-thread fragment
+  (Kildall, POPL 1973, on fact pools,
+  generate/kill transfer and intersection at
+  merges; Sagiv, Reps & Horwitz, POPL 1995, on
+  copy-constant propagation interpreting
+  `x := y`; Cousot & Cousot, POPL 1977, on the
+  soundness relation an abstract state must
+  satisfy; Cytron et al., TOPLAS 1991, for the
+  SSA form not modelled here): substitution of
+  a copy's source register preserves every
+  expression value under an agreeing
+  environment, an assignment records the copy
+  its substituted right-hand side names (so
+  copy chains collapse at the assignment),
+  assignment and reads kill the target's fact
+  and every fact naming the target as source,
+  joins keep exactly the copies both arms
+  agree on, the pass preserves runs exactly in
+  both directions — same trace, same final
+  registers, same final memory — with the
+  outgoing environment agreeing with the final
+  register file, it preserves the
+  never-reads-the-scratch discipline, and the
+  composed copy-then-constant pipeline
+  preserves runs exactly.  Modelled fragment
+  only: the copy assignment itself stays (no
+  copy-assignment removal or
+  dead-assignment elimination — final
+  registers are observable in this model), no
+  SSA form, phi nodes or sparse worklist, no
+  copy coalescing or register allocation,
+  inlining (the fragment has no call form),
+  LICM, scheduling or full SCCP, no concurrent
+  or unbounded-loop layer, and `repeatN` is
+  unrolled in the transformed program; this is
+  not a whole-language or Rust-level claim, and
+  the limitations section stays — with no
+  `sorry`.
 - Formal core: ownership semantic-analysis fragment —
   the qualifier lattice (`own`/`mut_ref`/`ref`/plain
   value, downgrades to `ref`, `ref` to `mut_ref` as

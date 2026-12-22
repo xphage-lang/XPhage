@@ -37562,5 +37562,970 @@ example :
       .borrowShared 1, .write 1] semaEmpty = none := by
   decide
 
+/- ── Copy propagation across statements ──
+
+   The constant-propagation section above
+   propagates a register whose value is a known
+   literal; its honest-scope note names the next
+   gap: a copy of an unknown register does not
+   propagate.  This section adds that pass for
+   the single-thread fragment: a forward
+   known-copy environment threaded through
+   sequencing, branches and bounded repeats,
+   substituting the source register at every use
+   of its copy.  Of the remaining optimization
+   gaps this is the one the fragment fits best:
+   inlining has no call form to inline in
+   `OpStmt`, and dead-assignment elimination
+   cannot keep this model's exact observation
+   (final registers are observable, so a dead
+   assignment is not removable here); copy
+   propagation keeps the exact relation.
+
+   Primary sources for the shape.  Gary A.
+   Kildall, "A unified approach to global
+   program optimization", POPL 1973: global
+   optimization facts form a pool at each
+   program point, a statement's transfer
+   function generates and kills facts, and the
+   pool at a merge is the intersection of the
+   pools on the incoming paths, so only facts
+   true on every path are used.  The pass below
+   is that shape at fragment scale: the pool is
+   the copy environment, assignment and reads
+   kill, and the join keeps a copy fact only
+   when both arms agree on it.  Mooly Sagiv,
+   Thomas Reps & Susan Horwitz, "Precise
+   interprocedural dataflow analysis via graph
+   reachability", POPL 1995: copy-constant
+   propagation is the analysis that interprets
+   statements of the form `x := y` (and
+   `x := c`) precisely; here the copy half is
+   modelled on its own, intraprocedurally, and
+   composed with the constant half below.
+   Patrick Cousot & Radhia Cousot, POPL 1977,
+   cited above: `CopyAgree` — every recorded
+   copy really holds its source's value — is
+   the soundness relation the abstract state
+   must satisfy, proved preserved by every
+   statement.  Ron Cytron et al., TOPLAS 1991
+   (SSA), cited above, for what is still not
+   modelled: in SSA form a copy is a renaming
+   and propagation is substitution of the single
+   definition; no SSA form, phi nodes or sparse
+   worklist are modelled here.  Xavier Leroy,
+   CACM 2009, for passes proved
+   semantics-preserving and composed: the
+   copy-then-constant pipeline below reuses each
+   pass's preservation proof.  The rules and
+   proofs are written in this file's own style;
+   no code is taken from those works.
+
+   Model.  `CopyEnv` maps a register to the
+   source register it provably copies, or
+   `none`.  `copyExpr` substitutes the source at
+   every use and folds with the existing
+   `optFoldAdd`/`optFoldEq`.  `copyOp env s`
+   returns the transformed statement and the
+   outgoing environment: an assignment whose
+   substituted right-hand side is a register
+   records the copy (the right-hand side is
+   substituted first, so a chain `a := b;
+   c := a` records `c` as a copy of `b`
+   directly — chains formed by the pass
+   collapse at the assignment), any other
+   assignment records nothing, and every
+   assignment or read kills not only its
+   target's copy fact but every fact naming the
+   target as source, since those copies no
+   longer hold the target's new value; writes
+   propagate into the written expression;
+   sequencing threads the environment; a
+   literal folded condition keeps only the
+   selected branch and its outgoing
+   environment; a non-literal condition
+   transforms both arms and joins their
+   environments by intersection; `repeatN`
+   unrolls one analysed iteration at a time,
+   as in the constant pass.  The copy
+   assignment itself is kept: only uses are
+   substituted.
+
+   What is proved: substitution preserves every
+   expression value under an agreeing
+   environment; the join keeps exactly the copy
+   facts both arms agree on; killing is sound
+   for the target and its dependents; the pass
+   preserves runs exactly in both directions —
+   same trace, same final registers, same final
+   memory — and the outgoing environment agrees
+   with the final register file, so propagation
+   is sound at every program point it reaches;
+   from the empty environment agreement is free;
+   the pass preserves the
+   never-reads-the-scratch discipline under an
+   environment that never names the scratch as
+   a source, so an optimized elaborated program
+   still meets lowering's hypothesis by
+   derivation; the copy-then-constant pipeline
+   preserves runs exactly; and concrete
+   examples: a copy chain collapsing into a
+   write, reassigning a source killing its
+   copies, a read killing copies of its target,
+   joins keeping agreed copies and losing
+   disagreed ones, and the composed pipeline
+   turning a copied constant into a literal.
+
+   Honest scope.  This is a modelled pass for
+   the modelled fragment, not the real
+   optimizer: no SSA construction, sparse
+   worklist or phi nodes, no copy-assignment
+   removal or dead-assignment elimination
+   (final registers are observable in this
+   model, so the copy itself stays; removing it
+   would need a liveness-based observation this
+   model does not make), no copy coalescing or
+   register allocation, no inlining (the
+   fragment has no call form), loop-invariant
+   code motion, strength reduction or
+   instruction scheduling, no propagation over
+   the concurrent layer (fences, spawn/join,
+   locks) or into the unbounded-loop layer, the
+   environment facts are one-step equalities
+   (an arbitrary agreeing starting environment
+   is substituted one step, not chased), and
+   `repeatN` is unrolled in the transformed
+   program, which a real pass would not do for
+   large counts.  Dead-assignment elimination,
+   inlining, LICM, scheduling and the full
+   Wegman–Zadeck SCCP remain unmodelled.  No
+   whole-language or Rust-level claim is made;
+   the limitations section stays. -/
+
+/-- Known-copy environment: `some x` means the
+    register provably holds the same value as
+    register `x` here. -/
+abbrev CopyEnv := Nat → Option Nat
+
+/-- The environment agrees with a register file:
+    every recorded copy really holds its
+    source's value. -/
+def CopyAgree (env : CopyEnv) (regs : OpRegs) :
+    Prop :=
+  ∀ r x, env r = some x → regs r = regs x
+
+/-- Kill every copy fact an assignment or read
+    to `r` invalidates: `r`'s own fact, and
+    every fact naming `r` as its source, since
+    those copies hold `r`'s old value. -/
+def copyKill (env : CopyEnv) (r : Nat) :
+    CopyEnv :=
+  fun q => if q = r ∨ env q = some r then none
+    else env q
+
+/-- Join at a control-flow merge: a copy fact
+    survives only when both sides record the
+    same source — Kildall's intersection of
+    pools, reusing the constant pass's join. -/
+def copyJoin (a b : CopyEnv) : CopyEnv :=
+  constJoin a b
+
+theorem copyJoin_some_iff {a b : CopyEnv}
+    {r x : Nat} :
+    copyJoin a b r = some x ↔
+      a r = some x ∧ b r = some x :=
+  constJoin_some_iff
+
+/-- Substitute copy sources, then fold. -/
+def copyExpr (env : CopyEnv) : OpExpr → OpExpr
+  | .lit n => .lit n
+  | .reg r =>
+      match env r with
+      | some x => .reg x
+      | none => .reg r
+  | .add a b =>
+      optFoldAdd (copyExpr env a) (copyExpr env b)
+  | .eq a b =>
+      optFoldEq (copyExpr env a) (copyExpr env b)
+
+theorem opEval_copyExpr {env : CopyEnv}
+    {regs : OpRegs}
+    (hagree : CopyAgree env regs) (e : OpExpr) :
+    opEval regs (copyExpr env e) =
+      opEval regs e := by
+  induction e with
+  | lit n => rfl
+  | reg r =>
+      simp only [copyExpr]
+      split
+      · rename_i x h
+        simp [opEval, hagree r x h]
+      · rfl
+  | add a b iha ihb =>
+      simp only [copyExpr, opEval_optFoldAdd,
+        iha, ihb, opEval]
+  | eq a b iha ihb =>
+      simp only [copyExpr, opEval_optFoldEq,
+        opEval, iha, ihb]
+
+/-- The outgoing environment of an assignment:
+    a substituted right-hand side that is a
+    register records the copy after killing;
+    anything else only kills. -/
+def copyAssignEnv (env : CopyEnv) (r : Nat) :
+    OpExpr → CopyEnv
+  | .reg x =>
+      constUpdate (copyKill env r) r (some x)
+  | _ => copyKill env r
+
+/-- Killing is sound: facts that survive name
+    neither the target nor the target as source,
+    so both sides of the equality are untouched
+    by the update. -/
+theorem copyKill_agree {env : CopyEnv}
+    {regs : OpRegs}
+    (hagree : CopyAgree env regs) {r v : Nat} :
+    CopyAgree (copyKill env r)
+      (opUpdate regs r v) := by
+  intro q x hq
+  unfold copyKill at hq
+  split at hq
+  · cases hq
+  · rename_i hne
+    have hqr : q ≠ r :=
+      fun h => hne (Or.inl h)
+    have hsrc : env q ≠ some r :=
+      fun h => hne (Or.inr h)
+    have hx : x ≠ r :=
+      fun hxr => hsrc (by rw [hq, hxr])
+    rw [opUpdate_ne hqr, opUpdate_ne hx]
+    exact hagree q x hq
+
+/-- Recording a copy is sound: after the
+    assignment the target holds the substituted
+    right-hand side's value, which for a
+    register right-hand side is the source's
+    value, and every surviving fact is sound by
+    the kill lemma. -/
+theorem copyAssignEnv_agree {env : CopyEnv}
+    {regs : OpRegs}
+    (hagree : CopyAgree env regs)
+    {r : Nat} {e : OpExpr} :
+    CopyAgree
+      (copyAssignEnv env r (copyExpr env e))
+      (opUpdate regs r (opEval regs e)) := by
+  have hval : opEval regs (copyExpr env e) =
+      opEval regs e :=
+    opEval_copyExpr hagree e
+  cases hce : copyExpr env e with
+  | reg x =>
+      show CopyAgree
+        (constUpdate (copyKill env r) r
+          (some x)) _
+      intro q y hq
+      by_cases hqr : q = r
+      · subst hqr
+        rw [constUpdate_self] at hq
+        injection hq with hy
+        subst hy
+        rw [opUpdate_self]
+        by_cases hxr : x = q
+        · subst hxr
+          rw [opUpdate_self]
+        · rw [opUpdate_ne hxr]
+          rw [hce] at hval
+          exact hval.symm
+      · rw [constUpdate_ne hqr] at hq
+        exact copyKill_agree
+          (v := opEval regs e) hagree q y hq
+  | lit n =>
+      exact copyKill_agree hagree
+  | add a b =>
+      exact copyKill_agree hagree
+  | eq a b =>
+      exact copyKill_agree hagree
+
+theorem copyJoin_agree_left {a b : CopyEnv}
+    {regs : OpRegs}
+    (ha : CopyAgree a regs) :
+    CopyAgree (copyJoin a b) regs := by
+  intro r x h
+  exact ha r x (copyJoin_some_iff.mp h).1
+
+theorem copyJoin_agree_right {a b : CopyEnv}
+    {regs : OpRegs}
+    (hb : CopyAgree b regs) :
+    CopyAgree (copyJoin a b) regs := by
+  intro r x h
+  exact hb r x (copyJoin_some_iff.mp h).2
+
+/-- One forward copy-propagation pass: transform
+    the statement and compute the outgoing
+    known-copy environment. -/
+def copyOp (env : CopyEnv) : OpStmt →
+    OpStmt × CopyEnv
+  | .skip => (.skip, env)
+  | .assign r e =>
+      let e' := copyExpr env e
+      (.assign r e', copyAssignEnv env r e')
+  | .plainWrite loc e =>
+      (.plainWrite loc (copyExpr env e), env)
+  | .plainRead loc r =>
+      (.plainRead loc r, copyKill env r)
+  | .acquireRead loc r =>
+      (.acquireRead loc r, copyKill env r)
+  | .releaseWrite loc e =>
+      (.releaseWrite loc (copyExpr env e), env)
+  | .seq s1 s2 =>
+      let (s1', env1) := copyOp env s1
+      let (s2', env2) := copyOp env1 s2
+      (.seq s1' s2', env2)
+  | .ifElse e s1 s2 =>
+      let e' := copyExpr env e
+      match e' with
+      | .lit 0 => copyOp env s2
+      | .lit (_ + 1) => copyOp env s1
+      | _ =>
+          let (s1', env1) := copyOp env s1
+          let (s2', env2) := copyOp env s2
+          (.ifElse e' s1' s2', copyJoin env1 env2)
+  | .repeatN 0 _ => (.skip, env)
+  | .repeatN (n + 1) s =>
+      -- unroll one analysed iteration at a time:
+      -- each iteration is propagated with the
+      -- copies actually known at its entry
+      let (s', env1) := copyOp env s
+      let (rest, env2) :=
+        copyOp env1 (.repeatN n s)
+      (.seq s' rest, env2)
+
+theorem copyOp_skip (env : CopyEnv) :
+    copyOp env .skip = (.skip, env) := by
+  simp [copyOp]
+
+theorem copyOp_assign (env : CopyEnv) (r : Nat)
+    (e : OpExpr) :
+    copyOp env (.assign r e) =
+      (.assign r (copyExpr env e),
+       copyAssignEnv env r (copyExpr env e)) := by
+  simp [copyOp]
+
+theorem copyOp_plainWrite (env : CopyEnv)
+    (loc : Nat) (e : OpExpr) :
+    copyOp env (.plainWrite loc e) =
+      (.plainWrite loc (copyExpr env e), env) := by
+  simp [copyOp]
+
+theorem copyOp_plainRead (env : CopyEnv)
+    (loc r : Nat) :
+    copyOp env (.plainRead loc r) =
+      (.plainRead loc r, copyKill env r) := by
+  simp [copyOp]
+
+theorem copyOp_acquireRead (env : CopyEnv)
+    (loc r : Nat) :
+    copyOp env (.acquireRead loc r) =
+      (.acquireRead loc r, copyKill env r) := by
+  simp [copyOp]
+
+theorem copyOp_releaseWrite (env : CopyEnv)
+    (loc : Nat) (e : OpExpr) :
+    copyOp env (.releaseWrite loc e) =
+      (.releaseWrite loc (copyExpr env e), env) := by
+  simp [copyOp]
+
+theorem copyOp_seq (env : CopyEnv)
+    (s1 s2 : OpStmt) :
+    copyOp env (.seq s1 s2) =
+      (.seq (copyOp env s1).1
+          (copyOp (copyOp env s1).2 s2).1,
+       (copyOp (copyOp env s1).2 s2).2) := by
+  simp [copyOp]
+
+theorem copyOp_ifElse (env : CopyEnv) (e : OpExpr)
+    (s1 s2 : OpStmt) :
+    copyOp env (.ifElse e s1 s2) =
+      match copyExpr env e with
+      | .lit 0 => copyOp env s2
+      | .lit (_ + 1) => copyOp env s1
+      | _ => (.ifElse (copyExpr env e)
+                (copyOp env s1).1
+                (copyOp env s2).1,
+              copyJoin (copyOp env s1).2
+                (copyOp env s2).2) := by
+  simp [copyOp]
+
+theorem copyOp_repeatZero (env : CopyEnv)
+    (s : OpStmt) :
+    copyOp env (.repeatN 0 s) = (.skip, env) := by
+  simp [copyOp]
+
+theorem copyOp_repeatSucc (env : CopyEnv)
+    (n : Nat) (s : OpStmt) :
+    copyOp env (.repeatN (n + 1) s) =
+      (.seq (copyOp env s).1
+          (copyOp (copyOp env s).2
+            (.repeatN n s)).1,
+       (copyOp (copyOp env s).2
+          (.repeatN n s)).2) := by
+  simp [copyOp]
+
+theorem copyOp_sound {tid : Nat} {s : OpStmt}
+    {env : CopyEnv} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (hagree : CopyAgree env regs)
+    (h : OpRun tid s regs mem trace regs' mem') :
+    OpRun tid (copyOp env s).1 regs mem trace
+      regs' mem' ∧
+    CopyAgree (copyOp env s).2 regs' := by
+  induction s generalizing env regs mem trace
+      regs' mem' with
+  | skip =>
+      cases h
+      rw [copyOp_skip]
+      exact ⟨.skip, hagree⟩
+  | assign r e =>
+      cases h
+      rw [copyOp_assign]
+      constructor
+      · show OpRun tid
+          (.assign r (copyExpr env e)) _ _ _ _ _
+        rw [← opEval_copyExpr hagree e]
+        exact .assign
+      · exact copyAssignEnv_agree hagree
+  | plainWrite loc e =>
+      cases h
+      rw [copyOp_plainWrite]
+      constructor
+      · show OpRun tid
+          (.plainWrite loc (copyExpr env e))
+          _ _ _ _ _
+        rw [← opEval_copyExpr hagree e]
+        exact .plainWrite
+      · exact hagree
+  | plainRead loc r =>
+      cases h
+      rw [copyOp_plainRead]
+      exact ⟨.plainRead, copyKill_agree hagree⟩
+  | acquireRead loc r =>
+      cases h
+      rw [copyOp_acquireRead]
+      exact ⟨.acquireRead, copyKill_agree hagree⟩
+  | releaseWrite loc e =>
+      cases h
+      rw [copyOp_releaseWrite]
+      constructor
+      · show OpRun tid
+          (.releaseWrite loc (copyExpr env e))
+          _ _ _ _ _
+        rw [← opEval_copyExpr hagree e]
+        exact .releaseWrite
+      · exact hagree
+  | seq s1 s2 ih1 ih2 =>
+      cases h with
+      | seq h1 h2 =>
+          rw [copyOp_seq]
+          obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+          obtain ⟨h2', hagree2⟩ := ih2 hagree1 h2
+          exact ⟨.seq h1' h2', hagree2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      rw [copyOp_ifElse]
+      have hval :
+          opEval regs (copyExpr env e) =
+            opEval regs e :=
+        opEval_copyExpr hagree e
+      match he : copyExpr env e with
+      | .lit 0 =>
+          have h0 : opEval regs e = 0 := by
+            rw [← hval, he]; rfl
+          cases h with
+          | ifThen hne _ => exact absurd h0 hne
+          | ifElseBranch _ h2 => exact ih2 hagree h2
+      | .lit (n + 1) =>
+          have hne : opEval regs e ≠ 0 := by
+            rw [← hval, he]; simp [opEval]
+          cases h with
+          | ifThen _ h1 => exact ih1 hagree h1
+          | ifElseBranch h0 _ => exact absurd h0 hne
+      | .reg r =>
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ :=
+                ih1 hagree h1
+              refine ⟨.ifThen ?_ h1',
+                copyJoin_agree_left hagree1⟩
+              rw [← he, hval]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ :=
+                ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2',
+                copyJoin_agree_right hagree2⟩
+              rw [← he, hval]; exact h0
+      | .add a b =>
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ :=
+                ih1 hagree h1
+              refine ⟨.ifThen ?_ h1',
+                copyJoin_agree_left hagree1⟩
+              rw [← he, hval]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ :=
+                ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2',
+                copyJoin_agree_right hagree2⟩
+              rw [← he, hval]; exact h0
+      | .eq a b =>
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ :=
+                ih1 hagree h1
+              refine ⟨.ifThen ?_ h1',
+                copyJoin_agree_left hagree1⟩
+              rw [← he, hval]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ :=
+                ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2',
+                copyJoin_agree_right hagree2⟩
+              rw [← he, hval]; exact h0
+  | repeatN n s ih =>
+      induction n generalizing env regs mem trace
+          regs' mem' with
+      | zero =>
+          cases h
+          rw [copyOp_repeatZero]
+          exact ⟨.skip, hagree⟩
+      | succ n ihn =>
+          cases h with
+          | repeatSucc h1 h2 =>
+              rw [copyOp_repeatSucc]
+              obtain ⟨h1', hagree1⟩ := ih hagree h1
+              obtain ⟨h2', hagree2⟩ :=
+                ihn hagree1 h2
+              exact ⟨.seq h1' h2', hagree2⟩
+
+theorem copyOp_complete {tid : Nat} {s : OpStmt}
+    {env : CopyEnv} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (hagree : CopyAgree env regs)
+    (h : OpRun tid (copyOp env s).1 regs mem trace
+      regs' mem') :
+    OpRun tid s regs mem trace regs' mem' ∧
+    CopyAgree (copyOp env s).2 regs' := by
+  induction s generalizing env regs mem trace
+      regs' mem' with
+  | skip =>
+      rw [copyOp_skip] at h
+      rw [copyOp_skip]
+      cases h
+      exact ⟨.skip, hagree⟩
+  | assign r e =>
+      rw [copyOp_assign] at h
+      rw [copyOp_assign]
+      cases h
+      rw [opEval_copyExpr hagree e]
+      constructor
+      · show OpRun tid (.assign r e) _ _ _ _ _
+        exact .assign
+      · exact copyAssignEnv_agree hagree
+  | plainWrite loc e =>
+      rw [copyOp_plainWrite] at h
+      rw [copyOp_plainWrite]
+      cases h
+      rw [opEval_copyExpr hagree e]
+      constructor
+      · show OpRun tid (.plainWrite loc e)
+          _ _ _ _ _
+        exact .plainWrite
+      · exact hagree
+  | plainRead loc r =>
+      rw [copyOp_plainRead] at h
+      rw [copyOp_plainRead]
+      cases h
+      exact ⟨.plainRead, copyKill_agree hagree⟩
+  | acquireRead loc r =>
+      rw [copyOp_acquireRead] at h
+      rw [copyOp_acquireRead]
+      cases h
+      exact ⟨.acquireRead, copyKill_agree hagree⟩
+  | releaseWrite loc e =>
+      rw [copyOp_releaseWrite] at h
+      rw [copyOp_releaseWrite]
+      cases h
+      rw [opEval_copyExpr hagree e]
+      constructor
+      · show OpRun tid (.releaseWrite loc e)
+          _ _ _ _ _
+        exact .releaseWrite
+      · exact hagree
+  | seq s1 s2 ih1 ih2 =>
+      rw [copyOp_seq] at h
+      rw [copyOp_seq]
+      cases h with
+      | seq h1 h2 =>
+          obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+          obtain ⟨h2', hagree2⟩ := ih2 hagree1 h2
+          exact ⟨.seq h1' h2', hagree2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      rw [copyOp_ifElse] at h
+      have hval :
+          opEval regs (copyExpr env e) =
+            opEval regs e :=
+        opEval_copyExpr hagree e
+      match he : copyExpr env e with
+      | .lit 0 =>
+          have h0 : opEval regs e = 0 := by
+            rw [← hval, he]; rfl
+          rw [he] at h
+          rw [copyOp_ifElse, he]
+          obtain ⟨h2, hagree2⟩ := ih2 hagree h
+          exact ⟨.ifElseBranch h0 h2, hagree2⟩
+      | .lit (n + 1) =>
+          have hne : opEval regs e ≠ 0 := by
+            rw [← hval, he]; simp [opEval]
+          rw [he] at h
+          rw [copyOp_ifElse, he]
+          obtain ⟨h1, hagree1⟩ := ih1 hagree h
+          exact ⟨.ifThen hne h1, hagree1⟩
+      | .reg r =>
+          rw [he] at h
+          rw [copyOp_ifElse, he]
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ :=
+                ih1 hagree h1
+              refine ⟨.ifThen ?_ h1',
+                copyJoin_agree_left hagree1⟩
+              rw [← hval, he]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ :=
+                ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2',
+                copyJoin_agree_right hagree2⟩
+              rw [← hval, he]; exact h0
+      | .add a b =>
+          rw [he] at h
+          rw [copyOp_ifElse, he]
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ :=
+                ih1 hagree h1
+              refine ⟨.ifThen ?_ h1',
+                copyJoin_agree_left hagree1⟩
+              rw [← hval, he]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ :=
+                ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2',
+                copyJoin_agree_right hagree2⟩
+              rw [← hval, he]; exact h0
+      | .eq a b =>
+          rw [he] at h
+          rw [copyOp_ifElse, he]
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ :=
+                ih1 hagree h1
+              refine ⟨.ifThen ?_ h1',
+                copyJoin_agree_left hagree1⟩
+              rw [← hval, he]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ :=
+                ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2',
+                copyJoin_agree_right hagree2⟩
+              rw [← hval, he]; exact h0
+  | repeatN n s ih =>
+      induction n generalizing env regs mem trace
+          regs' mem' with
+      | zero =>
+          rw [copyOp_repeatZero] at h
+          rw [copyOp_repeatZero]
+          cases h
+          exact ⟨.repeatZero, hagree⟩
+      | succ n ihn =>
+          rw [copyOp_repeatSucc] at h
+          rw [copyOp_repeatSucc]
+          cases h with
+          | seq h1 h2 =>
+              obtain ⟨h1', hagree1⟩ := ih hagree h1
+              obtain ⟨h2', hagree2⟩ :=
+                ihn hagree1 h2
+              exact ⟨.repeatSucc h1' h2', hagree2⟩
+
+/-- Copy propagation preserves runs exactly,
+    from any agreeing environment. -/
+theorem copyOp_run_iff {tid : Nat} {s : OpStmt}
+    {env : CopyEnv} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (hagree : CopyAgree env regs) :
+    OpRun tid (copyOp env s).1 regs mem trace
+        regs' mem' ↔
+      OpRun tid s regs mem trace regs' mem' :=
+  ⟨fun h => (copyOp_complete hagree h).1,
+   fun h => (copyOp_sound hagree h).1⟩
+
+/-- From the empty environment no register is a
+    known copy, so agreement is free. -/
+theorem copyAgree_empty (regs : OpRegs) :
+    CopyAgree (fun _ => none) regs := by
+  intro r x h; cases h
+
+/-- The environment never names the reserved
+    scratch register as a copy source, so
+    substitution cannot introduce a scratch
+    read. -/
+def CopyEnvNoTmp (tmp : Nat) (env : CopyEnv) :
+    Prop :=
+  ∀ r x, env r = some x → x ≠ tmp
+
+theorem copyKill_noTmp {tmp : Nat}
+    {env : CopyEnv} {r : Nat}
+    (henv : CopyEnvNoTmp tmp env) :
+    CopyEnvNoTmp tmp (copyKill env r) := by
+  intro q x hq
+  unfold copyKill at hq
+  split at hq
+  · cases hq
+  · exact henv q x hq
+
+theorem copyJoin_noTmp {tmp : Nat}
+    {a b : CopyEnv}
+    (ha : CopyEnvNoTmp tmp a) :
+    CopyEnvNoTmp tmp (copyJoin a b) := by
+  intro r x h
+  exact ha r x (copyJoin_some_iff.mp h).1
+
+/-- Substitution never introduces a read of the
+    reserved scratch register, under an
+    environment that never names it as a
+    source. -/
+theorem copyExpr_noTmp {tmp : Nat}
+    {env : CopyEnv} {e : OpExpr}
+    (henv : CopyEnvNoTmp tmp env)
+    (h : ExprNoTmp tmp e) :
+    ExprNoTmp tmp (copyExpr env e) := by
+  induction e with
+  | lit n => trivial
+  | reg r =>
+      simp only [copyExpr]
+      split
+      · rename_i x hr
+        exact henv r x hr
+      · exact h
+  | add a b iha ihb =>
+      have ha := iha h.1
+      have hb := ihb h.2
+      unfold copyExpr optFoldAdd
+      split
+      · trivial
+      · exact hb
+      · exact ha
+      · exact ⟨ha, hb⟩
+  | eq a b iha ihb =>
+      have ha := iha h.1
+      have hb := ihb h.2
+      unfold copyExpr optFoldEq
+      split
+      · trivial
+      · exact ⟨ha, hb⟩
+
+theorem copyAssignEnv_noTmp {tmp : Nat}
+    {env : CopyEnv} {r : Nat} {e : OpExpr}
+    (henv : CopyEnvNoTmp tmp env)
+    (h : ExprNoTmp tmp (copyExpr env e)) :
+    CopyEnvNoTmp tmp
+      (copyAssignEnv env r (copyExpr env e)) := by
+  cases hce : copyExpr env e with
+  | reg x =>
+      show CopyEnvNoTmp tmp
+        (constUpdate (copyKill env r) r (some x))
+      intro q y hq
+      by_cases hqr : q = r
+      · subst hqr
+        rw [constUpdate_self] at hq
+        injection hq with hy
+        subst hy
+        rw [hce] at h
+        exact h
+      · rw [constUpdate_ne hqr] at hq
+        exact copyKill_noTmp henv q y hq
+  | lit n =>
+      exact copyKill_noTmp henv
+  | add a b =>
+      exact copyKill_noTmp henv
+  | eq a b =>
+      exact copyKill_noTmp henv
+
+/-- Copy propagation preserves the
+    never-reads-the-scratch discipline, and its
+    outgoing environment keeps the scratch out
+    of source position, so the discipline is
+    maintained at every program point. -/
+theorem copyOp_noTmp {tmp : Nat} {env : CopyEnv}
+    {s : OpStmt}
+    (henv : CopyEnvNoTmp tmp env)
+    (h : OpNoTmp tmp s) :
+    OpNoTmp tmp (copyOp env s).1 ∧
+    CopyEnvNoTmp tmp (copyOp env s).2 := by
+  induction s generalizing env with
+  | skip =>
+      rw [copyOp_skip]
+      exact ⟨trivial, henv⟩
+  | assign r e =>
+      rw [copyOp_assign]
+      exact ⟨copyExpr_noTmp henv h,
+        copyAssignEnv_noTmp henv
+          (copyExpr_noTmp henv h)⟩
+  | plainWrite loc e =>
+      rw [copyOp_plainWrite]
+      exact ⟨copyExpr_noTmp henv h, henv⟩
+  | plainRead loc r =>
+      rw [copyOp_plainRead]
+      exact ⟨trivial, copyKill_noTmp henv⟩
+  | acquireRead loc r =>
+      rw [copyOp_acquireRead]
+      exact ⟨trivial, copyKill_noTmp henv⟩
+  | releaseWrite loc e =>
+      rw [copyOp_releaseWrite]
+      exact ⟨copyExpr_noTmp henv h, henv⟩
+  | seq s1 s2 ih1 ih2 =>
+      rw [copyOp_seq]
+      obtain ⟨h1, henv1⟩ := ih1 henv h.1
+      obtain ⟨h2, henv2⟩ := ih2 henv1 h.2
+      exact ⟨⟨h1, h2⟩, henv2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      rw [copyOp_ifElse]
+      have he' := copyExpr_noTmp henv h.1
+      match he : copyExpr env e with
+      | .lit 0 => exact ih2 henv h.2.2
+      | .lit (_ + 1) => exact ih1 henv h.2.1
+      | .reg r =>
+          obtain ⟨h1, henv1⟩ := ih1 henv h.2.1
+          obtain ⟨h2, _⟩ := ih2 henv h.2.2
+          refine ⟨⟨?_, h1, h2⟩,
+            copyJoin_noTmp henv1⟩
+          rw [← he]; exact he'
+      | .add a b =>
+          obtain ⟨h1, henv1⟩ := ih1 henv h.2.1
+          obtain ⟨h2, _⟩ := ih2 henv h.2.2
+          refine ⟨⟨?_, h1, h2⟩,
+            copyJoin_noTmp henv1⟩
+          rw [← he]; exact he'
+      | .eq a b =>
+          obtain ⟨h1, henv1⟩ := ih1 henv h.2.1
+          obtain ⟨h2, _⟩ := ih2 henv h.2.2
+          refine ⟨⟨?_, h1, h2⟩,
+            copyJoin_noTmp henv1⟩
+          rw [← he]; exact he'
+  | repeatN n s ih =>
+      induction n generalizing env with
+      | zero =>
+          rw [copyOp_repeatZero]
+          exact ⟨trivial, henv⟩
+      | succ n ihn =>
+          rw [copyOp_repeatSucc]
+          obtain ⟨h1, henv1⟩ := ih henv h
+          obtain ⟨h2, henv2⟩ := ihn henv1 h
+          exact ⟨⟨h1, h2⟩, henv2⟩
+
+/-- The copy-then-constant pipeline: copy
+    propagation first, so a copied constant
+    becomes a direct constant use the second
+    pass folds.  Each pass starts from its empty
+    environment. -/
+def copyConstPipeline (s : OpStmt) : OpStmt :=
+  (cpOp (fun _ => none)
+    (copyOp (fun _ => none) s).1).1
+
+/-- The composed pipeline preserves runs
+    exactly: each pass's preservation proof is
+    reused, not redone. -/
+theorem copyConstPipeline_run_iff {tid : Nat}
+    {s : OpStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess} :
+    OpRun tid (copyConstPipeline s) regs mem
+        trace regs' mem' ↔
+      OpRun tid s regs mem trace regs' mem' :=
+  (cpOp_run_iff (constAgree_empty regs)).trans
+    (copyOp_run_iff (copyAgree_empty regs))
+
+/-- Example: a copy chain collapses — `c := a`
+    after `a := b` records `c` as a copy of `b`
+    directly, and both uses in the write become
+    the source. -/
+example :
+    (copyOp (fun _ => none)
+      (.seq (.assign 1 (.reg 0))
+        (.seq (.assign 2 (.reg 1))
+          (.plainWrite 9
+            (.add (.reg 2) (.reg 1)))))).1 =
+    .seq (.assign 1 (.reg 0))
+      (.seq (.assign 2 (.reg 0))
+        (.plainWrite 9
+          (.add (.reg 0) (.reg 0)))) := by
+  simp [copyOp, copyExpr, copyAssignEnv,
+    copyKill, constUpdate, optFoldAdd]
+
+/-- Example: reassigning a source kills its
+    copies, so the later use is not substituted
+    with the source's new value. -/
+example :
+    (copyOp (fun _ => none)
+      (.seq (.assign 1 (.reg 0))
+        (.seq (.assign 0 (.lit 5))
+          (.plainWrite 9 (.reg 1))))).1 =
+    .seq (.assign 1 (.reg 0))
+      (.seq (.assign 0 (.lit 5))
+        (.plainWrite 9 (.reg 1))) ∧
+    (copyOp (fun _ => none)
+      (.seq (.assign 1 (.reg 0))
+        (.assign 0 (.lit 5)))).2 1 = none := by
+  constructor <;>
+    simp [copyOp, copyExpr, copyAssignEnv,
+      copyKill, constUpdate]
+
+/-- Example: a read into a source kills copies
+    of it — the observed value is unknown at
+    compile time. -/
+example :
+    (copyOp (fun _ => none)
+      (.seq (.assign 1 (.reg 0))
+        (.plainRead 7 0))).2 1 = none := by
+  simp [copyOp, copyExpr, copyAssignEnv,
+    copyKill, constUpdate]
+
+/-- Example: branches that agree on a copy keep
+    it at the join; branches that disagree lose
+    it. -/
+example :
+    (copyOp (fun _ => none)
+      (.ifElse (.reg 3)
+        (.assign 1 (.reg 0))
+        (.assign 1 (.reg 0)))).2 1 = some 0 ∧
+    (copyOp (fun _ => none)
+      (.ifElse (.reg 3)
+        (.assign 1 (.reg 0))
+        (.assign 1 (.reg 2)))).2 1 = none := by
+  constructor <;>
+    simp [copyOp, copyExpr, copyAssignEnv,
+      copyJoin, constJoin, constUpdate]
+
+/-- Example: the composed pipeline turns a
+    copied constant into a literal in the write,
+    while the copy assignment itself stays. -/
+example :
+    copyConstPipeline
+      (.seq (.assign 0 (.lit 2))
+        (.seq (.assign 1 (.reg 0))
+          (.plainWrite 9 (.reg 1)))) =
+    .seq (.assign 0 (.lit 2))
+      (.seq (.assign 1 (.lit 2))
+        (.plainWrite 9 (.lit 2))) := by
+  simp [copyConstPipeline, copyOp, copyExpr,
+    copyAssignEnv, copyKill, cpOp, cpExpr,
+    constUpdate, exprConst]
+
 
 end XPhageCore
