@@ -25,6 +25,57 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: front-end modelling — a raw
+  parser-output AST for the modelled fragment
+  (named variable occurrences, assign/read
+  targets by name, plain/acquire reads,
+  plain/release writes, sequencing,
+  value-dependent if/else, bounded repeat,
+  acquire/release/acq-rel fences, structured
+  spawn/join) now elaborates through a sema
+  environment to the proven surface fragment
+  (parser correctness as validation against a
+  grammar, Jourdan, Pottier & Leroy, ESOP
+  2012; static semantics proved syntactically,
+  Wright & Felleisen, Information and
+  Computation 1994; names replaced by integers
+  in the elaborated form, de Bruijn, 1972;
+  surface/core elaboration, Harper, 2016):
+  the decidable sema checker is proved sound
+  and complete with respect to elaboration at
+  all three layers (it accepts exactly what
+  elaborates and rejects exactly what does
+  not, undeclared names rejected in expression,
+  assignment and read-target position),
+  elaboration preserves statement shape and
+  access mode so sema cannot silently change a
+  mode, a concrete slot allocator that skips
+  the reserved scratch register is proved to
+  reserve it, to be injective (distinct names
+  never alias) and to resolve exactly the
+  declared names, and under a reserving
+  environment every elaborated program is
+  proved to satisfy the never-reads-the-scratch
+  discipline lowering was previously stated
+  under as an assumption — so the composed
+  raw-to-surface-to-core path is proved to add
+  and remove no observable behaviour (same
+  traces, same final memory).  Modelled
+  fragment only: no lexer, grammar or LR
+  automaton yet shows the real parser produces
+  this tree from source text, sema checks
+  declaredness only (no ownership, borrowing,
+  capsule or effect checking, no scopes or
+  shadowing), aggregates, calls, locks, RMW
+  statements and unbounded loops are absent,
+  the allocator is the fragment's slot
+  assignment rather than the real register
+  allocator, and the real optimization
+  pipeline, assembling and linking, and
+  interleaving/scheduling remain unmodelled;
+  not a whole-language or Rust-level claim, and
+  the limitations section stays — with no
+  `sorry`.
 - Formal core: full-surface lowering — the
   modelled surface statement layer (assign,
   plain/acquire reads, plain/release writes,
