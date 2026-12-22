@@ -25,6 +25,42 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: constant propagation across
+  statements — a forward known-constant
+  environment over the single-thread fragment
+  (Wegman & Zadeck, TOPLAS 1991, on constant
+  propagation with conditional branches and
+  executable-edge pruning; Cousot & Cousot,
+  POPL 1977, on abstract interpretation and
+  the soundness relation an abstract state
+  must satisfy; Cytron et al., TOPLAS 1991,
+  for the SSA form not modelled here):
+  substitution of known constants preserves
+  every expression value under an agreeing
+  environment, assignment records the constant
+  its folded right-hand side produces, a read
+  kills its target's constant, a literal folded
+  condition keeps only the selected branch, a
+  non-literal condition joins the two arms'
+  environments keeping exactly the constants
+  both agree on, bounded repeats unroll one
+  analysed iteration at a time, and the pass
+  preserves runs exactly in both directions —
+  same trace, same final registers and memory —
+  with the outgoing environment agreeing with
+  the final register file.  Modelled fragment
+  only: no SSA construction, sparse worklist
+  or phi nodes (not full SCCP over a CFG), no
+  copy propagation of unknown-register copies,
+  no dead-assignment elimination, inlining,
+  LICM, strength reduction or scheduling, no
+  propagation over the concurrent or
+  unbounded-loop layers, and nothing shows the
+  real optimizer emits this shape; the real
+  lexer/grammar and ownership sema remain
+  unmodelled; not a whole-language or
+  Rust-level claim, and the limitations section
+  stays — with no `sorry`.
 - Formal core: unbounded loops and divergence
   core — `while` over the operational fragment
   with an inductive terminating judgement and
