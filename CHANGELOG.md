@@ -25,6 +25,45 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: optimization pipeline modelling
+  — a two-pass optimizer over the modelled
+  surface fragment (constant folding and
+  dead-branch elimination, Wegman & Zadeck,
+  ACM TOPLAS 1991; SSA as the real pipeline's
+  representation, Cytron et al., ACM TOPLAS
+  1991; per-pass preservation composing,
+  Leroy, CACM 2009): literal addition and
+  equality fold at compile time with the
+  additive identity laws, an if/else whose
+  folded condition is a literal keeps only the
+  branch that literal selects, a bounded
+  repeat of count zero and sequencing with
+  skip drop out, and fences, spawn/join and
+  every access statement keep their shape and
+  mode — the passes are proved to preserve
+  runs exactly at both layers (same trace,
+  same final registers, same final memory, in
+  both directions, so no executable access is
+  removed or reordered), to preserve the
+  never-reads-the-scratch discipline, and to
+  compose with the front end and lowering so
+  the raw-to-surface-to-optimized-to-core path
+  adds and removes no observable behaviour.
+  Modelled fragment only: no SSA construction
+  or dataflow analysis yet propagates
+  constants across statements (full sparse
+  conditional constant propagation is not
+  modelled), no copy propagation,
+  dead-assignment elimination, inlining,
+  loop-invariant code motion, strength
+  reduction, instruction scheduling or access
+  reordering, aggregates, calls, locks, RMW
+  statements and unbounded loops are absent,
+  and assembling and linking and
+  interleaving/scheduling remain unmodelled;
+  not a whole-language or Rust-level claim,
+  and the limitations section stays — with no
+  `sorry`.
 - Formal core: front-end modelling — a raw
   parser-output AST for the modelled fragment
   (named variable occurrences, assign/read
