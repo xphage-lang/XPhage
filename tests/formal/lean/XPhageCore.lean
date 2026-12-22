@@ -25185,5 +25185,693 @@ theorem concFenceMp_stale_forbidden
   · exact hstale
   · exact hmo
 
+/- ── Plain-location discipline derivation core ──
+   The mixed DRF-SC section above proved the
+   guarded plain package under a hypothesis,
+   `rcPlainLocDiscipline`: a location accessed
+   plainly is accessed only plainly.  That
+   hypothesis was stated on execution graphs,
+   not derived from surface programs.  This
+   section derives it from a surface typing
+   discipline, in the shape the literature
+   gives the plain/atomic split.  Boehm &
+   Adve, "Foundations of the C++ Concurrency
+   Memory Model", PLDI 2008: memory actions
+   split into synchronization actions (atomic
+   load/store/RMW, lock/unlock) and ordinary
+   data operations, and a data race needs at
+   least one data operation.  Lahav,
+   Vafeiadis, Kang, Hur & Dreyer, "Repairing
+   Sequential Consistency in C/C++11", PLDI
+   2017 (RC11), §1: non-atomic accesses are
+   for normal data, races on them are
+   programming errors, and atomic accesses
+   are the ones intended for communication
+   between threads.  Kaiser, Dang, Dreyer,
+   Lahav & Vafeiadis, "Strong Logic for Weak
+   Memory", ECOOP 2017, make the same split
+   a fragment boundary: RA+NA is release/
+   acquire accesses plus "nonatomic" normal-
+   data accesses.  In all three the split is
+   a property of the location's declared
+   kind, not of an individual access chosen
+   at run time: a normal-data location is
+   accessed non-atomically, a communication
+   location atomically.  XPhage's surface
+   version of that declaration is modelled
+   here as a location classification
+   `cls : Nat → LocClass`; an access is
+   well-formed when its mode agrees with the
+   classification of its location (plain
+   mode exactly at plain locations, acquire/
+   release/acq-rel exactly at atomic ones).
+   Initial writes are plain, so a location
+   with an initial write is a plain location
+   under this discipline — flag locations
+   get their initial value some other way,
+   which the graph model does not yet say.
+
+   What is proved: no well-formed program
+   mixes a plain and a non-plain access at
+   one location; the translated graph of a
+   well-formed surface program satisfies
+   `rcPlainLocDiscipline` (the out-of-bounds
+   default event is a plain read of location
+   0, so the full-graph form needs location
+   0 classified plain — an artefact of the
+   total labelling, stated, not hidden; the
+   in-bounds form needs no such hypothesis);
+   well-formedness of operational and
+   concurrent statements is preserved into
+   every generated trace, so generated
+   traces inherit the discipline; a boolean
+   checker decides access/program
+   well-formedness soundly and completely;
+   the guarded message-passing program is
+   well-formed under data-plain/flag-atomic
+   classification; a mixed program (plain
+   write and release write at one location)
+   is well-formed under no classification
+   and its graph really does violate the
+   discipline, so the discipline is a real
+   restriction, not a tautology; and the
+   guarded package of the mixed section now
+   applies to well-formed surface programs
+   with the discipline derived rather than
+   assumed (consistency, race-freedom, no
+   RMW and po totality remain hypotheses —
+   po totality over all indices still fails
+   for translated graphs because of the
+   out-of-bounds default events, a
+   pre-existing artefact of the graph type).
+
+   Honest scope.  The classification is a
+   model of the surface declaration, not yet
+   derived from real XPhage source: no
+   parser or semantic analysis is modelled,
+   so nothing here shows the compiler
+   assigns or enforces this classification
+   on actual programs, and aliasing (two
+   names for one location, or one name
+   reaching two locations) is absent —
+   locations are bare numbers.  Fence events
+   in the concurrent trace carry location 0
+   in `concEv`, so the discipline is stated
+   for surface accesses of a concurrent
+   trace, not for the fence-labelled graph;
+   merging fences/spawn/join edges into the
+   graph happens-before is still future
+   work, as are interleaving/scheduling,
+   locks, unbounded loops, full-surface
+   lowering, the real optimization pipeline
+   and assembling/linking.  No whole-
+   language or Rust-level claim is made. -/
+
+/-- The declared kind of a location: plain
+    normal data, or atomic communication. -/
+inductive LocClass where
+  | plain
+  | atomic
+  deriving DecidableEq, Repr
+
+/-- A surface access respects a location
+    classification when its mode is plain
+    exactly at plain locations.  Acquire,
+    release and acq-rel accesses therefore
+    live exactly at atomic locations. -/
+def AccessWf (cls : Nat → LocClass)
+    (a : SurfAccess) : Prop :=
+  surfMode a = .plain ↔
+    cls (surfLoc a) = .plain
+
+/-- A plain well-formed access sits at a
+    plain location. -/
+theorem accessWf_plain_loc {cls : Nat → LocClass}
+    {a : SurfAccess} (h : AccessWf cls a)
+    (hm : surfMode a = .plain) :
+    cls (surfLoc a) = .plain :=
+  h.mp hm
+
+/-- A non-plain well-formed access sits at
+    an atomic location. -/
+theorem accessWf_atomic_loc {cls : Nat → LocClass}
+    {a : SurfAccess} (h : AccessWf cls a)
+    (hm : surfMode a ≠ .plain) :
+    cls (surfLoc a) = .atomic := by
+  cases hc : cls (surfLoc a) with
+  | plain => exact absurd (h.mpr hc) hm
+  | atomic => rfl
+
+/-- At an atomic location, a well-formed
+    access is non-plain. -/
+theorem accessWf_mode_of_atomic
+    {cls : Nat → LocClass} {a : SurfAccess}
+    (h : AccessWf cls a)
+    (hc : cls (surfLoc a) = .atomic) :
+    surfMode a ≠ .plain := by
+  intro hm
+  rw [h.mp hm] at hc
+  cases hc
+
+/-- At a plain location, a well-formed
+    access is plain. -/
+theorem accessWf_mode_of_plain
+    {cls : Nat → LocClass} {a : SurfAccess}
+    (h : AccessWf cls a)
+    (hc : cls (surfLoc a) = .plain) :
+    surfMode a = .plain :=
+  h.mpr hc
+
+/-- The heart of the derivation: two
+    well-formed accesses at one location
+    cannot split plain/non-plain.  The
+    classification of the shared location
+    decides both modes. -/
+theorem accessWf_no_mixed_pair
+    {cls : Nat → LocClass} {a b : SurfAccess}
+    (ha : AccessWf cls a) (hb : AccessWf cls b)
+    (hloc : surfLoc a = surfLoc b)
+    (hma : surfMode a = .plain) :
+    surfMode b = .plain := by
+  apply hb.mpr
+  rw [← hloc]
+  exact ha.mp hma
+
+/-- Symmetric form: a non-plain well-formed
+    access forces every well-formed access
+    at its location non-plain. -/
+theorem accessWf_no_mixed_pair'
+    {cls : Nat → LocClass} {a b : SurfAccess}
+    (ha : AccessWf cls a) (hb : AccessWf cls b)
+    (hloc : surfLoc a = surfLoc b)
+    (hma : surfMode a ≠ .plain) :
+    surfMode b ≠ .plain := by
+  intro hmb
+  exact hma
+    (accessWf_no_mixed_pair hb ha hloc.symm hmb)
+
+/-- A surface program is well-formed under a
+    classification when every access in
+    every thread is. -/
+def ProgWf (cls : Nat → LocClass)
+    (prog : SurfProg) : Prop :=
+  ∀ a ∈ prog.flatten, AccessWf cls a
+
+/-- In-bounds plain-location discipline of a
+    translated well-formed program: two
+    in-bounds events at one location, the
+    first plain, make the second plain.
+    This is `rcPlainLocDiscipline` restricted
+    to real events, with no hypothesis on
+    location 0. -/
+theorem surfExec_plainLocDiscipline_inbounds
+    {cls : Nat → LocClass} {prog : SurfProg}
+    {rf mo : Nat → Nat → Prop}
+    (hwf : ProgWf cls prog)
+    {a b : Nat}
+    (ha : a < prog.flatten.length)
+    (hb : b < prog.flatten.length)
+    (hloc : ((surfExec prog rf mo).lab a).loc =
+      ((surfExec prog rf mo).lab b).loc)
+    (hma : ((surfExec prog rf mo).lab a).mode =
+      .plain) :
+    ((surfExec prog rf mo).lab b).mode =
+      .plain := by
+  have hpa := surfExec_preserves (rf := rf)
+    (mo := mo) ha
+  have hpb := surfExec_preserves (rf := rf)
+    (mo := mo) hb
+  rw [hpa.2.1, hpb.2.1] at hloc
+  rw [hpa.2.2.2.2] at hma
+  rw [hpb.2.2.2.2]
+  exact accessWf_no_mixed_pair
+    (hwf _ (List.getElem_mem ha))
+    (hwf _ (List.getElem_mem hb)) hloc hma
+
+/-- Every event of a translated program,
+    in bounds or not, is the translation of
+    an access in the program or of the
+    out-of-bounds default access. -/
+theorem surfExec_lab_cases {prog : SurfProg}
+    {rf mo : Nat → Nat → Prop} (i : Nat) :
+    ∃ a, (surfExec prog rf mo).lab i = a.toEv ∧
+      (a ∈ prog.flatten ∨ a = surfDefault) := by
+  by_cases hi : i < prog.flatten.length
+  · exact ⟨prog.flatten[i],
+      surfExec_lab_of_lt hi,
+      Or.inl (List.getElem_mem hi)⟩
+  · refine ⟨surfDefault, ?_, Or.inr rfl⟩
+    show (prog.flatten.getD i surfDefault).toEv =
+      surfDefault.toEv
+    rw [List.getD, List.getElem?_eq_none_iff.mpr
+      (Nat.le_of_not_lt hi)]
+    rfl
+
+/-- The derivation itself: the translated
+    graph of a well-formed surface program
+    satisfies the graph-level plain-location
+    discipline the guarded package assumed.
+    Location 0 must be classified plain
+    because out-of-bounds indices carry a
+    default plain read of location 0 (the
+    total-labelling artefact); every real
+    event is covered by well-formedness. -/
+theorem surfExec_plainLocDiscipline
+    {cls : Nat → LocClass} {prog : SurfProg}
+    {rf mo : Nat → Nat → Prop}
+    (hwf : ProgWf cls prog)
+    (h0 : cls 0 = .plain) :
+    rcPlainLocDiscipline (surfExec prog rf mo) := by
+  intro a b hloc hma
+  obtain ⟨x, hxa, hx⟩ :=
+    surfExec_lab_cases (prog := prog) (rf := rf)
+      (mo := mo) a
+  obtain ⟨y, hyb, hy⟩ :=
+    surfExec_lab_cases (prog := prog) (rf := rf)
+      (mo := mo) b
+  rw [hxa] at hloc hma
+  rw [hyb] at hloc
+  rw [hyb]
+  have hloc' : surfLoc x = surfLoc y := hloc
+  have hma' : surfMode x = .plain := hma
+  have hxwf : AccessWf cls x := by
+    rcases hx with hx | rfl
+    · exact hwf x hx
+    · show AccessWf cls surfDefault
+      simp [AccessWf, surfDefault, surfMode,
+        surfLoc, h0]
+  have hywf : AccessWf cls y := by
+    rcases hy with hy | rfl
+    · exact hwf y hy
+    · show AccessWf cls surfDefault
+      simp [AccessWf, surfDefault, surfMode,
+        surfLoc, h0]
+  exact accessWf_no_mixed_pair hxwf hywf
+    hloc' hma'
+
+/-- No RMW event anywhere in a translated
+    program whose accesses are RMW-free,
+    default events included. -/
+theorem surfExec_no_rmw {prog : SurfProg}
+    {rf mo : Nat → Nat → Prop}
+    (h : ∀ a ∈ prog.flatten,
+      surfKind a ≠ .rmw) :
+    ∀ e, ((surfExec prog rf mo).lab e).kind ≠
+      .rmw := by
+  intro e
+  obtain ⟨x, hx, hmem⟩ :=
+    surfExec_lab_cases (prog := prog) (rf := rf)
+      (mo := mo) e
+  rw [hx]
+  show surfKind x ≠ .rmw
+  rcases hmem with hmem | rfl
+  · exact h x hmem
+  · simp [surfDefault, surfKind]
+
+/-- The guarded package for a well-formed
+    surface program, with the plain-location
+    discipline derived from the surface
+    classification instead of assumed on the
+    graph.  Consistency, race-freedom and po
+    totality remain hypotheses (see the
+    section note on po totality and default
+    events); no-RMW is derived from the
+    program's accesses. -/
+theorem surfProg_guarded_package
+    {cls : Nat → LocClass} {prog : SurfProg}
+    {rf mo : Nat → Nat → Prop}
+    (hwf : ProgWf cls prog)
+    (h0 : cls 0 = .plain)
+    (hnormw : ∀ a ∈ prog.flatten,
+      surfKind a ≠ .rmw)
+    (hG : RCConsistent (surfExec prog rf mo))
+    (hdrf : rcRaceFree (surfExec prog rf mo))
+    (hpo : ∀ a b, a ≠ b →
+      ((surfExec prog rf mo).lab a).tid =
+        ((surfExec prog rf mo).lab b).tid →
+      (surfExec prog rf mo).po a b ∨
+        (surfExec prog rf mo).po b a) :
+    (∀ {a b : Nat},
+      ((surfExec prog rf mo).lab a).mode =
+        .plain →
+      ((surfExec prog rf mo).lab b).mode =
+        .plain →
+      rcEco (surfExec prog rf mo) a b →
+      rcHb (surfExec prog rf mo) a b) ∧
+    (∀ a, ¬ rcPlainScOrder (surfExec prog rf mo)
+      a a) ∧
+    (∀ {a b : Nat},
+      rcPlainScOrder (surfExec prog rf mo) a b →
+      rcScFullOrder (surfExec prog rf mo) a b) ∧
+    (∀ {a b : Nat},
+      rcConflict (surfExec prog rf mo) a b →
+      ((surfExec prog rf mo).lab a).tid ≠
+        ((surfExec prog rf mo).lab b).tid →
+      ((surfExec prog rf mo).lab a).mode =
+        .plain →
+      ((surfExec prog rf mo).lab b).mode =
+        .plain →
+      rcHb (surfExec prog rf mo) a b ∨
+        rcHb (surfExec prog rf mo) b a) :=
+  rcMixed_guarded_package hG hdrf
+    (surfExec_plainLocDiscipline hwf h0)
+    (surfExec_no_rmw hnormw) hpo
+
+/-- Statement well-formedness for the
+    operational fragment: plain statements
+    only at plain locations, acquire/release
+    statements only at atomic locations,
+    both branches and the repeated body
+    well-formed.  This is the static shape
+    semantic analysis would check. -/
+def OpStmtWf (cls : Nat → LocClass) :
+    OpStmt → Prop
+  | .skip => True
+  | .assign _ _ => True
+  | .plainWrite loc _ => cls loc = .plain
+  | .plainRead loc _ => cls loc = .plain
+  | .acquireRead loc _ => cls loc = .atomic
+  | .releaseWrite loc _ => cls loc = .atomic
+  | .seq s1 s2 =>
+      OpStmtWf cls s1 ∧ OpStmtWf cls s2
+  | .ifElse _ s1 s2 =>
+      OpStmtWf cls s1 ∧ OpStmtWf cls s2
+  | .repeatN _ s => OpStmtWf cls s
+
+/-- Every access a run of a well-formed
+    statement emits is a well-formed access:
+    generation cannot invent a mixed-mode
+    access the statement did not declare. -/
+theorem opRun_trace_wf {cls : Nat → LocClass}
+    {tid : Nat} {s : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid s regs mem trace regs' mem')
+    (hwf : OpStmtWf cls s) :
+    ∀ a ∈ trace, AccessWf cls a := by
+  induction h with
+  | skip => intro a ha; simp at ha
+  | assign => intro a ha; simp at ha
+  | plainWrite =>
+      intro a ha
+      simp only [List.mem_singleton] at ha
+      subst ha
+      simp only [AccessWf, surfMode, surfLoc,
+        iff_self]
+      exact ⟨fun _ => hwf, fun _ => trivial⟩
+  | plainRead =>
+      intro a ha
+      simp only [List.mem_singleton] at ha
+      subst ha
+      simp only [AccessWf, surfMode, surfLoc,
+        iff_self]
+      exact ⟨fun _ => hwf, fun _ => trivial⟩
+  | acquireRead =>
+      intro a ha
+      simp only [List.mem_singleton] at ha
+      subst ha
+      simp only [AccessWf, surfMode, surfLoc]
+      constructor
+      · intro h; cases h
+      · intro hc; rw [hwf] at hc; cases hc
+  | releaseWrite =>
+      intro a ha
+      simp only [List.mem_singleton] at ha
+      subst ha
+      simp only [AccessWf, surfMode, surfLoc]
+      constructor
+      · intro h; cases h
+      · intro hc; rw [hwf] at hc; cases hc
+  | seq _ _ ih1 ih2 =>
+      intro a ha
+      rcases List.mem_append.mp ha with ha | ha
+      · exact ih1 hwf.1 a ha
+      · exact ih2 hwf.2 a ha
+  | ifThen _ _ ih => exact ih hwf.1
+  | ifElseBranch _ _ ih => exact ih hwf.2
+  | repeatZero => intro a ha; simp at ha
+  | repeatSucc _ _ ih1 ih2 =>
+      intro a ha
+      rcases List.mem_append.mp ha with ha | ha
+      · exact ih1 hwf a ha
+      · exact ih2 hwf a ha
+
+/-- A generated trace, as a one-thread
+    program, is well-formed, so its graph
+    satisfies the plain-location discipline
+    (with location 0 plain, for the default
+    events).  The discipline is now derived
+    for executions the operational semantics
+    actually generates, not only for
+    hand-written access lists. -/
+theorem opRun_plainLocDiscipline
+    {cls : Nat → LocClass} {tid : Nat}
+    {s : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid s regs mem trace regs' mem')
+    (hwf : OpStmtWf cls s)
+    (h0 : cls 0 = .plain)
+    (rf mo : Nat → Nat → Prop) :
+    rcPlainLocDiscipline (surfExec [trace] rf mo) :=
+  surfExec_plainLocDiscipline
+    (prog := [trace]) (rf := rf) (mo := mo)
+    (by
+      intro a ha
+      simp only [List.flatten_singleton] at ha
+      exact opRun_trace_wf h hwf a ha) h0
+
+/-- Concurrent statement well-formedness:
+    base statements well-formed, fences and
+    spawn/join impose no location condition
+    (fences name no location), structure
+    recursive. -/
+def ConcStmtWf (cls : Nat → LocClass) :
+    ConcStmt → Prop
+  | .base s => OpStmtWf cls s
+  | .fenceAcquire => True
+  | .fenceRelease => True
+  | .fenceAcqRel => True
+  | .seq s1 s2 =>
+      ConcStmtWf cls s1 ∧ ConcStmtWf cls s2
+  | .ifElse _ s1 s2 =>
+      ConcStmtWf cls s1 ∧ ConcStmtWf cls s2
+  | .repeatN _ s => ConcStmtWf cls s
+  | .spawnJoin _ s => ConcStmtWf cls s
+
+/-- A concurrent trace entry respects the
+    classification when it is a surface
+    access that does; fence and spawn/join
+    markers name no location and are
+    vacuous here. -/
+def ConcAccessWf (cls : Nat → LocClass) :
+    ConcAccess → Prop
+  | .surf a => AccessWf cls a
+  | .fenceAcquire _ => True
+  | .fenceRelease _ => True
+  | .fenceAcqRel _ => True
+  | .spawn _ _ => True
+  | .join _ _ => True
+
+/-- Every entry of a generated concurrent
+    trace respects the classification,
+    spawn/join children included: structured
+    concurrency cannot smuggle a mixed-mode
+    access past the discipline. -/
+theorem concRun_trace_wf {cls : Nat → LocClass}
+    {tid : Nat} {s : ConcStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List ConcAccess}
+    (h : ConcRun tid s regs mem trace regs' mem')
+    (hwf : ConcStmtWf cls s) :
+    ∀ a ∈ trace, ConcAccessWf cls a := by
+  induction h with
+  | base hbase =>
+      intro a ha
+      rcases List.mem_map.mp ha with ⟨x, hx, rfl⟩
+      exact opRun_trace_wf hbase hwf x hx
+  | fenceAcquire =>
+      intro a ha
+      simp only [List.mem_singleton] at ha
+      subst ha
+      trivial
+  | fenceRelease =>
+      intro a ha
+      simp only [List.mem_singleton] at ha
+      subst ha
+      trivial
+  | fenceAcqRel =>
+      intro a ha
+      simp only [List.mem_singleton] at ha
+      subst ha
+      trivial
+  | seq _ _ ih1 ih2 =>
+      intro a ha
+      rcases List.mem_append.mp ha with ha | ha
+      · exact ih1 hwf.1 a ha
+      · exact ih2 hwf.2 a ha
+  | ifThen _ _ ih => exact ih hwf.1
+  | ifElseBranch _ _ ih => exact ih hwf.2
+  | repeatZero => intro a ha; simp at ha
+  | repeatSucc _ _ ih1 ih2 =>
+      intro a ha
+      rcases List.mem_append.mp ha with ha | ha
+      · exact ih1 hwf a ha
+      · exact ih2 hwf a ha
+  | spawnJoin _ ih =>
+      intro a ha
+      rcases List.mem_cons.mp ha with rfl | ha
+      · trivial
+      · rcases List.mem_append.mp ha with ha | ha
+        · exact ih hwf a ha
+        · simp only [List.mem_singleton] at ha
+          subst ha
+          trivial
+
+/-- Surface accesses of a generated
+    concurrent trace obey the no-mixed-pair
+    law directly: a plain access and any
+    other surface access at its location
+    force the other plain. -/
+theorem concRun_no_mixed_pair
+    {cls : Nat → LocClass} {tid : Nat}
+    {s : ConcStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List ConcAccess}
+    (h : ConcRun tid s regs mem trace regs' mem')
+    (hwf : ConcStmtWf cls s)
+    {a b : SurfAccess}
+    (ha : ConcAccess.surf a ∈ trace)
+    (hb : ConcAccess.surf b ∈ trace)
+    (hloc : surfLoc a = surfLoc b)
+    (hma : surfMode a = .plain) :
+    surfMode b = .plain :=
+  accessWf_no_mixed_pair
+    (concRun_trace_wf h hwf _ ha)
+    (concRun_trace_wf h hwf _ hb) hloc hma
+
+/-- Boolean checker for access
+    well-formedness, the shape a semantic
+    analysis pass would run. -/
+def accessWfB (cls : Nat → LocClass)
+    (a : SurfAccess) : Bool :=
+  decide (surfMode a = .plain) ==
+    decide (cls (surfLoc a) = .plain)
+
+/-- The checker is exact: it accepts
+    precisely the well-formed accesses. -/
+theorem accessWfB_iff {cls : Nat → LocClass}
+    {a : SurfAccess} :
+    accessWfB cls a = true ↔ AccessWf cls a := by
+  by_cases hm : surfMode a = .plain <;>
+    by_cases hc : cls (surfLoc a) = .plain <;>
+    simp [accessWfB, AccessWf, hm, hc]
+
+/-- Boolean checker for a whole program:
+    every access in every thread accepted. -/
+def progWfB (cls : Nat → LocClass)
+    (prog : SurfProg) : Bool :=
+  prog.flatten.all (accessWfB cls)
+
+/-- The program checker is exact. -/
+theorem progWfB_iff {cls : Nat → LocClass}
+    {prog : SurfProg} :
+    progWfB cls prog = true ↔ ProgWf cls prog := by
+  constructor
+  · intro h a ha
+    have hall : ∀ x ∈ prog.flatten,
+        accessWfB cls x = true :=
+      List.all_eq_true.mp h
+    exact accessWfB_iff.mp (hall a ha)
+  · intro h
+    apply List.all_eq_true.mpr
+    intro a ha
+    exact accessWfB_iff.mpr (h a ha)
+
+/-- The data/flag classification of the
+    guarded message-passing program:
+    location 0 plain data, every other
+    location atomic. -/
+def mpCls : Nat → LocClass :=
+  fun l => if l = 0 then .plain else .atomic
+
+/-- The guarded message-passing surface
+    program is well-formed under the
+    data/flag classification, and location 0
+    is plain, so its translated graph
+    satisfies the plain-location discipline
+    outright — the example the guarded
+    package was built for now meets the
+    package's discipline hypothesis by
+    derivation. -/
+theorem surfMpProg_wf :
+    ProgWf mpCls surfMpProg ∧
+    mpCls 0 = .plain ∧
+    ∀ rf mo : Nat → Nat → Prop,
+      rcPlainLocDiscipline
+        (surfExec surfMpProg rf mo) := by
+  have hwf : ProgWf mpCls surfMpProg := by
+    intro a ha
+    simp [surfMpProg] at ha
+    rcases ha with rfl | rfl | rfl | rfl | rfl <;>
+      simp [AccessWf, surfMode, surfLoc, mpCls]
+  exact ⟨hwf, rfl,
+    fun rf mo =>
+      surfExec_plainLocDiscipline hwf rfl⟩
+
+/-- A mixed program: plain write and
+    release write at the same location. -/
+def surfMixedProg : SurfProg :=
+  [[.plainWrite 0 0 1, .releaseWrite 0 0 1]]
+
+/-- The mixed program is well-formed under
+    no classification at all: location 0
+    would have to be both plain and atomic.
+    The discipline excludes real programs. -/
+theorem surfMixedProg_not_wf
+    (cls : Nat → LocClass) :
+    ¬ ProgWf cls surfMixedProg := by
+  intro hwf
+  have h1 := hwf (.plainWrite 0 0 1) (by
+    simp [surfMixedProg])
+  have h2 := hwf (.releaseWrite 0 0 1) (by
+    simp [surfMixedProg])
+  have hplain : cls 0 = .plain := h1.mp rfl
+  have hatomic : cls 0 = .atomic :=
+    accessWf_atomic_loc h2 (by
+      simp [surfMode])
+  rw [hplain] at hatomic
+  cases hatomic
+
+/-- And its translated graph really
+    violates the plain-location discipline,
+    at events 0 and 1, whatever candidate
+    `rf`/`mo` are chosen: the hypothesis the
+    guarded package needed was not vacuous. -/
+theorem surfMixedProg_violates
+    {rf mo : Nat → Nat → Prop} :
+    ¬ rcPlainLocDiscipline
+      (surfExec surfMixedProg rf mo) := by
+  intro hdisc
+  have h := hdisc 0 1 rfl rfl
+  cases h
+
+/-- Classification is determined by any
+    well-formed access at a location: two
+    classifications both accepting one
+    access agree at its location.  A
+    location's kind cannot be declared two
+    ways once an access pins it. -/
+theorem accessWf_cls_unique
+    {cls1 cls2 : Nat → LocClass}
+    {a : SurfAccess}
+    (h1 : AccessWf cls1 a)
+    (h2 : AccessWf cls2 a) :
+    cls1 (surfLoc a) = cls2 (surfLoc a) := by
+  by_cases hm : surfMode a = .plain
+  · rw [h1.mp hm, h2.mp hm]
+  · rw [accessWf_atomic_loc h1 hm,
+      accessWf_atomic_loc h2 hm]
+
 
 end XPhageCore
