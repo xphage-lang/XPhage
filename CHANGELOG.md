@@ -25,6 +25,45 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: mixed surface discipline DRF-SC
+  settled — candidate acyclicity proved
+  underivable for plain/acquire/release/acqRel
+  executions (release/acquire store-buffering
+  counterexample, consistent and race-free),
+  and the guarded plain package proved (plain
+  coherence steps are happens-before; under a
+  plain-location discipline, plain coherence
+  order is happens-before and the plain
+  candidate order is acyclic) — with no
+  `sorry`.
+- Formal core: surface-to-graph translation —
+  threads as lists of plain/acquire/release/
+  acq-rel accesses translate to an RC11
+  execution graph with program order
+  irreflexive, transitive, thread-respecting
+  and total within a thread, preserving
+  thread/location/value/kind/mode and never
+  relaxed, SC or a fence; guarded message
+  passing has no consistent stale-data
+  execution and surface races correspond
+  exactly to graph races. Operational
+  generation of executions, control flow,
+  spawn/join and fences are not modelled —
+  with no `sorry`.
+- Formal core: compiler-semantics composition
+  in the CompCert style (Leroy, CACM 2009) —
+  observable behaviours, behaviour refinement
+  with no new wrong behaviour, and monadic
+  composition of partial semantics-preserving
+  passes, instantiated with the five fragment
+  backends, a proved constant-folding pass
+  and a checked fold/bound/lower pipeline;
+  all five backends agree with the source
+  value on the arithmetic fragment. Parsing,
+  semantic analysis, full-surface lowering,
+  the real optimization pipeline and linking
+  remain unmodelled — with no `sorry`.
+
 - Formal core: trusted foreign / lying FFI boundary
   — foreign code modelled over a lent buffer with a
   return descriptor; honest foreign code proved to

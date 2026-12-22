@@ -21666,4 +21666,2179 @@ theorem ffi_lying_surviving_guarantees
   ⟨rfl, rfl, mutAlias_never_allowed, rfl,
    contract_null_violation hc hs⟩
 
+/- ── Mixed surface discipline: DRF-SC settled ──
+   Boehm & Adve, "Foundations of the C++
+   Concurrency Memory Model", PLDI 2008: a
+   data-race-free program is given sequentially
+   consistent semantics.  Lahav, Vafeiadis, Kang,
+   Hur & Dreyer, "Repairing Sequential Consistency
+   in C/C++11", PLDI 2017 (RC11): SC accesses
+   restore the interleaving semantics when the
+   program, under SC semantics, only has races on
+   SC accesses.  The candidate-acyclicity section
+   above left one regime stated: the mixed surface
+   discipline, plain data guarded by
+   acquire/release flags, where every mode is one
+   of plain/acquire/release/acqRel (the surface
+   has no relaxed and no SC).  This section
+   settles that regime at the graph level, in
+   both directions, and the negative direction is
+   the headline: candidate acyclicity is FALSE
+   for the mixed discipline.  Release/acquire
+   store buffering still allows both reads stale
+   — release orders prior accesses before the
+   write and acquire orders later accesses after
+   the read, but neither orders the write before
+   the following read on the same thread, which
+   is exactly the edge the store-buffering cycle
+   needs.  The exhibited execution below uses
+   only surface modes, is consistent and
+   race-free, and is candidate-cyclic, so neither
+   `rcScOrder` nor `rcScFullOrder` acyclicity
+   follows from consistency, race-freedom and
+   surface modes together.  This does not
+   contradict Boehm & Adve or RC11: their
+   guarantee is about SC accesses, and the
+   surface has none, so there is no SC order for
+   the flag accesses to be acyclic in; the
+   candidate orders here are a would-be SC order
+   the model never promised.  What does hold in
+   the mixed regime is the guarded plain package.
+   A single coherence step (rf, mo or fr) between
+   two plain events is happens-before, in an
+   arbitrary mixed execution: the step's
+   endpoints conflict, so race-freedom (across
+   threads) or po totality (within one) makes
+   them hb-comparable, and coherence forbids the
+   reverse direction.  The closure form needs one
+   more hypothesis, a plain-location discipline
+   (a location accessed plainly is accessed only
+   plainly), because an eco path between plain
+   reads can pass through an atomic write —
+   fr then rf — with no hb between the reads.
+   Under that discipline every event on an eco
+   path between plain events is plain, so eco
+   between plain events is hb, and the plain
+   candidate order (hb plus eco between plain
+   events, closed) is acyclic: it collapses into
+   hb.  Without the discipline, the step form of
+   that order (hb plus plain-plain coherence
+   steps) is still acyclic.  So any candidate
+   cycle in a mixed execution must use a
+   coherence step touching a non-plain event —
+   in the exhibited cycle, the fr steps out of
+   the acquire reads.  Still stated, not
+   claimed: the surface-to-graph translation
+   (that surface executions produce exactly
+   these graphs, with the plain-location
+   discipline and po totality), and any SC
+   semantics for flag accesses themselves. -/
+
+/-- A surface mode: plain, acquire, release or
+    acq-rel.  The surface produces no relaxed and
+    no SC accesses. -/
+def rcSurfaceMode (m : RCMode) : Prop :=
+  m = .plain ∨ m = .acquire ∨
+  m = .release ∨ m = .acqRel
+
+/-- Store buffering in surface modes only:
+    0 = init `x` (plain), 1 = release write `x`
+    (thread 0), 2 = acquire read `y` stale
+    (thread 0), 3 = release write `y` (thread 1),
+    4 = acquire read `x` stale (thread 1),
+    5 = init `y` (plain).  Events past 5 are
+    padding plain writes to fresh locations. -/
+def rcSbSurface : RCExec where
+  lab n := match n with
+    | 0 => ⟨2, 0, 0, .write, .plain⟩
+    | 1 => ⟨0, 0, 1, .write, .release⟩
+    | 2 => ⟨0, 1, 0, .read, .acquire⟩
+    | 3 => ⟨1, 1, 1, .write, .release⟩
+    | 4 => ⟨1, 0, 0, .read, .acquire⟩
+    | 5 => ⟨2, 1, 0, .write, .plain⟩
+    | m + 6 => ⟨2, m + 2, 0, .write, .plain⟩
+  po a b := (a = 1 ∧ b = 2) ∨ (a = 3 ∧ b = 4)
+  rf a b := (a = 5 ∧ b = 2) ∨ (a = 0 ∧ b = 4)
+  mo a b := (a = 0 ∧ b = 1) ∨ (a = 5 ∧ b = 3)
+
+/-- Every event of the exhibited execution has a
+    surface mode: no relaxed, no SC anywhere. -/
+theorem rcSbSurface_surface (n : Nat) :
+    rcSurfaceMode (rcSbSurface.lab n).mode := by
+  rcases n with _|_|_|_|_|_|_|n <;>
+    simp [rcSbSurface, rcSurfaceMode]
+
+theorem rcSbSurface_kind_ne_rmw (n : Nat) :
+    (rcSbSurface.lab n).kind ≠ .rmw := by
+  match n with
+  | 0 => decide
+  | 1 => decide
+  | 2 => decide
+  | 3 => decide
+  | 4 => decide
+  | 5 => decide
+  | m + 6 =>
+      show (⟨2, m + 2, 0, .write, .plain⟩ :
+        RCEv).kind ≠ .rmw
+      intro h
+      cases h
+
+theorem rcSbSurface_read_cases {n : Nat}
+    (h : rcIsRead (rcSbSurface.lab n)) :
+    n = 2 ∨ n = 4 := by
+  match n, h with
+  | 0, h => exact absurd h (by
+      simp [rcSbSurface, rcIsRead])
+  | 1, h => exact absurd h (by
+      simp [rcSbSurface, rcIsRead])
+  | 2, _ => exact Or.inl rfl
+  | 3, h => exact absurd h (by
+      simp [rcSbSurface, rcIsRead])
+  | 4, _ => exact Or.inr rfl
+  | 5, h => exact absurd h (by
+      simp [rcSbSurface, rcIsRead])
+  | m + 6, h => exact absurd h (by
+      show ¬ rcIsRead (⟨2, m + 2, 0, .write,
+        .plain⟩ : RCEv)
+      simp [rcIsRead])
+
+/-- The plain events are exactly the initial and
+    padding writes, all on the padding thread:
+    a plain-plain pair never spans two threads,
+    which is what makes the execution race-free
+    below. -/
+theorem rcSbSurface_plain_tid {n : Nat}
+    (h : (rcSbSurface.lab n).mode = .plain) :
+    (rcSbSurface.lab n).tid = 2 := by
+  rcases n with _|_|_|_|_|_|_|n <;>
+    simp_all [rcSbSurface]
+
+/-- Release sequences in the exhibited execution
+    are trivial: program order only reaches the
+    two reads, and there are no RMWs, so neither
+    release-sequence step can fire. -/
+theorem rcSbSurface_rs_eq {w w' : Nat}
+    (h : RcRs rcSbSurface w w') : w = w' := by
+  induction h with
+  | refl _ => rfl
+  | poLoc _ hpo hw _ _ _ =>
+      rcases hpo with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+        simp [rcSbSurface, rcIsWrite] at hw
+  | rmw _ _ hk _ =>
+      exact absurd hk (rcSbSurface_kind_ne_rmw _)
+
+/-- No synchronizes-with edge: both reads read
+    from plain initial writes, which do not
+    release, and no fence precedes them in
+    program order.  The release writes are never
+    read, so they synchronize with nothing —
+    the whole reason the stale outcome survives
+    release/acquire. -/
+theorem rcSbSurface_no_sw {a b : Nat} :
+    ¬ rcSw rcSbSurface a b := by
+  rintro ⟨w, w', r, hhead, hrs, hrf, -⟩
+  have hw : w = w' := rcSbSurface_rs_eq hrs
+  rcases hrf with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+    rcases hhead with ⟨rfl, -, hrel⟩ |
+      ⟨-, -, hpo, -⟩
+  · rw [hw] at hrel
+    simp [rcSbSurface, rcReleases] at hrel
+  · rcases hpo with ⟨-, h2⟩ | ⟨-, h2⟩ <;>
+      omega
+  · rw [hw] at hrel
+    simp [rcSbSurface, rcReleases] at hrel
+  · rcases hpo with ⟨-, h2⟩ | ⟨-, h2⟩ <;>
+      omega
+
+/-- The exhibited surface store-buffering
+    execution is RC11-consistent: both acquire
+    reads stale is allowed with release writes,
+    exactly as with relaxed accesses. -/
+theorem rcSbSurface_consistent :
+    RCConsistent rcSbSurface := by
+  have hhb : ∀ a b, rcHb rcSbSurface a b →
+      (a = 1 ∧ b = 2) ∨ (a = 3 ∧ b = 4) := by
+    intro a b h
+    induction h with
+    | base h =>
+        rcases h with h | h
+        · exact h
+        · exact absurd h rcSbSurface_no_sw
+    | trans _ _ ih1 ih2 =>
+        rcases ih1 with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+          rcases ih2 with ⟨h1, -⟩ | ⟨h1, -⟩ <;>
+          omega
+  have heco : ∀ a b, rcEco rcSbSurface a b →
+      (a = 5 ∧ (b = 2 ∨ b = 3)) ∨
+      (a = 0 ∧ (b = 4 ∨ b = 1)) ∨
+      (a = 2 ∧ b = 3) ∨ (a = 4 ∧ b = 1) := by
+    intro a b h
+    induction h with
+    | base h =>
+        rcases h with h | h | h
+        · rcases h with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+          · exact Or.inl ⟨rfl, Or.inl rfl⟩
+          · exact Or.inr (Or.inl ⟨rfl, Or.inl rfl⟩)
+        · rcases h with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+          · exact Or.inr (Or.inl ⟨rfl, Or.inr rfl⟩)
+          · exact Or.inl ⟨rfl, Or.inr rfl⟩
+        · obtain ⟨w, hrf, hmo⟩ := h
+          rcases hrf with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+            rcases hmo with ⟨h1, rfl⟩ | ⟨h1, rfl⟩
+          · omega
+          · exact Or.inr (Or.inr (Or.inl ⟨rfl, rfl⟩))
+          · exact Or.inr (Or.inr (Or.inr ⟨rfl, rfl⟩))
+          · omega
+    | trans _ _ ih1 ih2 =>
+        rcases ih1 with ⟨rfl, hb⟩ | ⟨rfl, hb⟩ |
+          ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+        rcases ih2 with ⟨h1, hc⟩ | ⟨h1, hc⟩ |
+          ⟨h1, rfl⟩ | ⟨h1, rfl⟩ <;>
+        simp_all <;> omega
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
+    ?_, ?_, ?_⟩
+  · intro a h
+    rcases h with ⟨h1, h2⟩ | ⟨h1, h2⟩ <;> omega
+  · intro a b c h1 h2
+    rcases h1 with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      rcases h2 with ⟨h, -⟩ | ⟨h, -⟩ <;> omega
+  · intro a b h
+    rcases h with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> rfl
+  · intro a b h
+    rcases h with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      exact ⟨Or.inl rfl, Or.inl rfl, rfl, rfl,
+        by decide⟩
+  · intro a b c h1 h2
+    rcases h1 with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      rcases h2 with ⟨h, _⟩ | ⟨h, _⟩ <;> omega
+  · intro b hb
+    rcases rcSbSurface_read_cases hb with rfl | rfl
+    · exact ⟨5, Or.inl ⟨rfl, rfl⟩⟩
+    · exact ⟨0, Or.inr ⟨rfl, rfl⟩⟩
+  · intro a b h
+    rcases h with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      exact ⟨Or.inl rfl, Or.inl rfl, rfl, by decide⟩
+  · intro a b c h1 h2
+    rcases h1 with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+      rcases h2 with ⟨h, -⟩ | ⟨h, -⟩ <;> omega
+  · intro a b hwa hwb hloc hne
+    rcases a with _|_|_|_|_|_|_|a <;>
+      rcases b with _|_|_|_|_|_|_|m <;>
+      simp_all [rcSbSurface, rcIsWrite] <;> omega
+  · intro a b hhb' hback
+    rcases hhb a b hhb' with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+    · rcases hback with h | h
+      · omega
+      · rcases heco 2 1 h with ⟨h1, -⟩ | ⟨h1, -⟩ |
+          ⟨-, h2⟩ | ⟨h1, -⟩ <;> omega
+    · rcases hback with h | h
+      · omega
+      · rcases heco 4 3 h with ⟨h1, -⟩ | ⟨h1, -⟩ |
+          ⟨h1, -⟩ | ⟨-, h2⟩ <;> omega
+  · intro w r x hrmw _ _
+    exact absurd hrmw (rcSbSurface_kind_ne_rmw r)
+  · intro a h
+    have hempty : ∀ x y, rcPsc rcSbSurface x y →
+        False := by
+      intro x y hxy
+      induction hxy with
+      | @base x y h =>
+          rcases rcSbSurface_surface x with
+            hm | hm | hm | hm <;>
+            rw [hm] at h <;> cases h.1
+      | trans _ _ ih1 _ => exact ih1
+    exact hempty a a h
+  · intro a h
+    have hshape : ∀ x y,
+        RCClos (fun u v => rcSbSurface.po u v ∨
+          rcSbSurface.rf u v) x y →
+        (x = 0 ∨ x = 1 ∨ x = 3 ∨ x = 5) ∧
+        (y = 2 ∨ y = 4) := by
+      intro x y hxy
+      induction hxy with
+      | base h =>
+          rcases h with h | h <;>
+            rcases h with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+            exact ⟨by simp, by simp⟩
+      | trans _ _ ih1 ih2 =>
+          rcases ih1 with ⟨-, hb⟩
+          rcases ih2 with ⟨hb', -⟩
+          rcases hb with rfl | rfl <;>
+            rcases hb' with h | h | h | h <;> omega
+    obtain ⟨h1, h2⟩ := hshape a a h
+    rcases h1 with rfl | rfl | rfl | rfl <;>
+      rcases h2 with h | h <;> omega
+
+/-- The exhibited execution is race-free: the
+    only plain events are the initial and padding
+    writes, all on one thread, so no plain-plain
+    pair spans two threads.  The flag accesses
+    are atomic and never race. -/
+theorem rcSbSurface_raceFree :
+    rcRaceFree rcSbSurface := by
+  intro a b h
+  have ha := rcSbSurface_plain_tid h.2.2.1
+  have hb := rcSbSurface_plain_tid h.2.2.2.1
+  exact h.2.1 (ha.trans hb.symm)
+
+/-- The exhibited execution is candidate-cyclic:
+    release write `x`, acquire read `y` stale,
+    release write `y`, acquire read `x` stale —
+    hb across each thread, fr back across.  This
+    is the store-buffering cycle SC forbids and
+    release/acquire allows. -/
+theorem rcSbSurface_scOrder_cycle :
+    rcScOrder rcSbSurface 1 1 := by
+  have hb12 : rcHb rcSbSurface 1 2 :=
+    .base (Or.inl (Or.inl ⟨rfl, rfl⟩))
+  have fr23 : rcFr rcSbSurface 2 3 :=
+    ⟨5, Or.inl ⟨rfl, rfl⟩, Or.inr ⟨rfl, rfl⟩⟩
+  have hb34 : rcHb rcSbSurface 3 4 :=
+    .base (Or.inl (Or.inr ⟨rfl, rfl⟩))
+  have fr41 : rcFr rcSbSurface 4 1 :=
+    ⟨0, Or.inr ⟨rfl, rfl⟩, Or.inl ⟨rfl, rfl⟩⟩
+  exact rcScOrder_trans
+    (rcScOrder_trans
+      (rcScOrder_trans (rcScOrder_of_hb hb12)
+        (rcScOrder_of_fr fr23))
+      (rcScOrder_of_hb hb34))
+    (rcScOrder_of_fr fr41)
+
+/-- Candidate acyclicity is not derivable for
+    the mixed surface discipline: consistency,
+    race-freedom and surface modes on every event
+    together still allow the store-buffering
+    cycle.  The missing ingredient is SC accesses
+    for the races to be restricted to, in Lahav
+    et al.'s (PLDI 2017) formulation, and the
+    surface has none. -/
+theorem rcMixed_scOrder_acyclic_not_derivable :
+    ¬ ∀ G : RCExec, RCConsistent G →
+      rcRaceFree G →
+      (∀ e, rcSurfaceMode (G.lab e).mode) →
+      ∀ a, ¬ rcScOrder G a a :=
+  fun h => h rcSbSurface rcSbSurface_consistent
+    rcSbSurface_raceFree rcSbSurface_surface 1
+    rcSbSurface_scOrder_cycle
+
+/-- The full candidate order is likewise cyclic
+    in the mixed surface discipline, by the same
+    exhibited execution. -/
+theorem rcMixed_scFullOrder_acyclic_not_derivable :
+    ¬ ∀ G : RCExec, RCConsistent G →
+      rcRaceFree G →
+      (∀ e, rcSurfaceMode (G.lab e).mode) →
+      ∀ a, ¬ rcScFullOrder G a a :=
+  fun h => h rcSbSurface rcSbSurface_consistent
+    rcSbSurface_raceFree rcSbSurface_surface 1
+    (rcDrfSc_scOrder_le_full
+      rcSbSurface_scOrder_cycle)
+
+/-- The plain-location discipline: a location
+    accessed plainly is accessed only plainly, so
+    every location is plain-only or plain-free.
+    This is the graph form of plain data guarded
+    by flags on their own locations.  It applies
+    to every event in the graph, initial writes
+    included; whether surface executions satisfy
+    it is the surface-to-graph translation, not
+    claimed here. -/
+def rcPlainLocDiscipline (G : RCExec) : Prop :=
+  ∀ a b, (G.lab a).loc = (G.lab b).loc →
+    (G.lab a).mode = .plain →
+    (G.lab b).mode = .plain
+
+/-- Coherence order never changes location: rf,
+    mo and fr each stay within one location, and
+    so does their closure. -/
+theorem rcMixed_eco_loc {G : RCExec}
+    (hG : RCConsistent G) {a b : Nat}
+    (h : rcEco G a b) :
+    (G.lab a).loc = (G.lab b).loc := by
+  induction h with
+  | @base a b h =>
+      rcases h with h | h | h
+      · exact (hG.rf_shape h).2.2.1
+      · exact (hG.mo_shape h).2.2.1
+      · obtain ⟨w, hrf, hmo⟩ := h
+        exact ((hG.rf_shape hrf).2.2.1).symm.trans
+          (hG.mo_shape hmo).2.2.1
+  | trans _ _ ih1 ih2 => exact ih1.trans ih2
+
+/-- One coherence step between plain events is
+    happens-before, in an arbitrary mixed
+    execution — the other events may have any
+    modes, and no location discipline is needed.
+    The step's endpoints conflict, so they are
+    hb-comparable (race-freedom across threads,
+    po totality within one), and coherence
+    forbids the direction against the step.  The
+    no-RMW hypothesis excludes the fr self-loop;
+    po totality is explicit because the model's
+    po axioms omit it. -/
+theorem rcMixed_plain_eco_step_hb {G : RCExec}
+    (hG : RCConsistent G) (hdrf : rcRaceFree G)
+    (hnormw : ∀ e, (G.lab e).kind ≠ .rmw)
+    (hpo : ∀ a b, a ≠ b →
+      (G.lab a).tid = (G.lab b).tid →
+      G.po a b ∨ G.po b a)
+    {a b : Nat}
+    (ha : (G.lab a).mode = .plain)
+    (hb : (G.lab b).mode = .plain)
+    (hstep : G.rf a b ∨ G.mo a b ∨ rcFr G a b) :
+    rcHb G a b := by
+  have hconf : rcConflict G a b := by
+    rcases hstep with h | h | h
+    · obtain ⟨hw, -, hloc, -, hne⟩ :=
+        hG.rf_shape h
+      exact ⟨hloc, hne, Or.inl hw⟩
+    · obtain ⟨hwa, -, hloc, hne⟩ :=
+        hG.mo_shape h
+      exact ⟨hloc, hne, Or.inl hwa⟩
+    · obtain ⟨w, hrf, hmo⟩ := h
+      obtain ⟨-, -, hloc1, -, -⟩ := hG.rf_shape hrf
+      obtain ⟨-, hwb, hloc2, -⟩ := hG.mo_shape hmo
+      have hne : a ≠ b := by
+        intro heq
+        subst heq
+        exact hnormw a
+          (rcDrfSc_fr_self_rmw hG ⟨w, hrf, hmo⟩)
+      exact ⟨hloc1.symm.trans hloc2, hne,
+        Or.inr hwb⟩
+  have heco : rcEco G a b := by
+    rcases hstep with h | h | h
+    · exact .base (Or.inl h)
+    · exact .base (Or.inr (Or.inl h))
+    · exact .base (Or.inr (Or.inr h))
+  have hcomp : rcHb G a b ∨ rcHb G b a := by
+    by_cases htid : (G.lab a).tid = (G.lab b).tid
+    · rcases hpo a b hconf.2.1 htid with h | h
+      · exact Or.inl (.base (Or.inl h))
+      · exact Or.inr (.base (Or.inl h))
+    · exact rcRaceFree_comparable hdrf hconf htid
+        ha hb
+  rcases hcomp with h | h
+  · exact h
+  · exact False.elim
+      (rcDrfSc_hb_eco_acyclic hG h heco)
+
+/-- Coherence order between plain events is
+    happens-before in a mixed execution under
+    the plain-location discipline: every event
+    on the eco path shares the endpoints'
+    location, so the discipline makes it plain,
+    and each step is hb by the step lemma.  This
+    is the guarded visibility statement: plain
+    data ordered by coherence is ordered by
+    synchronization.  Without the discipline the
+    closure form fails — an eco path between
+    plain reads through an atomic write (fr
+    then rf) need not be hb. -/
+theorem rcMixed_plain_eco_hb {G : RCExec}
+    (hG : RCConsistent G) (hdrf : rcRaceFree G)
+    (hdisc : rcPlainLocDiscipline G)
+    (hnormw : ∀ e, (G.lab e).kind ≠ .rmw)
+    (hpo : ∀ a b, a ≠ b →
+      (G.lab a).tid = (G.lab b).tid →
+      G.po a b ∨ G.po b a) :
+    ∀ {a b : Nat},
+      (G.lab a).mode = .plain →
+      (G.lab b).mode = .plain →
+      rcEco G a b → rcHb G a b := by
+  intro a b ha hb h
+  induction h with
+  | @base a b h =>
+      exact rcMixed_plain_eco_step_hb hG hdrf
+        hnormw hpo ha hb h
+  | @trans a c b h1 h2 ih1 ih2 =>
+      have hc : (G.lab c).mode = .plain :=
+        hdisc a c (rcMixed_eco_loc hG h1) ha
+      exact .trans (ih1 ha hc) (ih2 hc hb)
+
+/-- The plain candidate edges: happens-before,
+    plus coherence order between plain events. -/
+def rcPlainScRel (G : RCExec) (a b : Nat) : Prop :=
+  rcHb G a b ∨
+  ((G.lab a).mode = .plain ∧
+    (G.lab b).mode = .plain ∧ rcEco G a b)
+
+/-- The plain candidate order: those edges,
+    closed.  It is the restriction of the full
+    candidate order that the guarded discipline
+    can keep acyclic. -/
+def rcPlainScOrder (G : RCExec) :
+    Nat → Nat → Prop :=
+  RCClos (rcPlainScRel G)
+
+/-- The plain candidate order is contained in
+    the full candidate order, edge by edge. -/
+theorem rcMixed_plainScOrder_le_full {G : RCExec}
+    {a b : Nat} (h : rcPlainScOrder G a b) :
+    rcScFullOrder G a b := by
+  induction h with
+  | @base a b h =>
+      rcases h with h | ⟨-, -, h⟩
+      · exact .base (Or.inl h)
+      · exact .base (Or.inr h)
+  | trans _ _ ih1 ih2 => exact .trans ih1 ih2
+
+/-- The plain candidate order is acyclic in the
+    mixed regime under the plain-location
+    discipline: every plain candidate edge is
+    happens-before, so the order collapses into
+    hb, which coherence keeps irreflexive.  The
+    full candidate order does not share this —
+    its cycles run through coherence steps
+    touching flag events, as the exhibited
+    store-buffering execution shows. -/
+theorem rcMixed_plainScOrder_acyclic {G : RCExec}
+    (hG : RCConsistent G) (hdrf : rcRaceFree G)
+    (hdisc : rcPlainLocDiscipline G)
+    (hnormw : ∀ e, (G.lab e).kind ≠ .rmw)
+    (hpo : ∀ a b, a ≠ b →
+      (G.lab a).tid = (G.lab b).tid →
+      G.po a b ∨ G.po b a) :
+    ∀ a, ¬ rcPlainScOrder G a a := by
+  have key : ∀ x y, rcPlainScOrder G x y →
+      rcHb G x y := by
+    intro x y h
+    induction h with
+    | @base x y h =>
+        rcases h with h | ⟨hx, hy, heco⟩
+        · exact h
+        · exact rcMixed_plain_eco_hb hG hdrf hdisc
+            hnormw hpo hx hy heco
+    | trans _ _ ih1 ih2 => exact .trans ih1 ih2
+  intro a h
+  exact rcHb_irrefl hG a (key a a h)
+
+/-- The step form of the plain candidate edges:
+    happens-before, plus single coherence steps
+    between plain events. -/
+def rcPlainStepScRel (G : RCExec)
+    (a b : Nat) : Prop :=
+  rcHb G a b ∨
+  ((G.lab a).mode = .plain ∧
+    (G.lab b).mode = .plain ∧
+    (G.rf a b ∨ G.mo a b ∨ rcFr G a b))
+
+/-- The step form of the plain candidate order,
+    closed. -/
+def rcPlainStepScOrder (G : RCExec) :
+    Nat → Nat → Prop :=
+  RCClos (rcPlainStepScRel G)
+
+/-- The step form is contained in the full
+    candidate order, edge by edge. -/
+theorem rcMixed_plainStepScOrder_le_full
+    {G : RCExec} {a b : Nat}
+    (h : rcPlainStepScOrder G a b) :
+    rcScFullOrder G a b := by
+  induction h with
+  | @base a b h =>
+      rcases h with h | ⟨-, -, h⟩
+      · exact .base (Or.inl h)
+      · rcases h with h | h | h
+        · exact rcScFullOrder_of_rf h
+        · exact rcScFullOrder_of_mo h
+        · exact rcScFullOrder_of_fr h
+  | trans _ _ ih1 ih2 => exact .trans ih1 ih2
+
+/-- The step form is acyclic with no location
+    discipline at all: each plain-plain coherence
+    step is already happens-before.  Together
+    with the exhibited cycle this pins down where
+    candidate cycles in mixed executions live —
+    a cycle must use a coherence step touching a
+    non-plain event, never only hb and
+    plain-plain steps. -/
+theorem rcMixed_plainStepScOrder_acyclic
+    {G : RCExec} (hG : RCConsistent G)
+    (hdrf : rcRaceFree G)
+    (hnormw : ∀ e, (G.lab e).kind ≠ .rmw)
+    (hpo : ∀ a b, a ≠ b →
+      (G.lab a).tid = (G.lab b).tid →
+      G.po a b ∨ G.po b a) :
+    ∀ a, ¬ rcPlainStepScOrder G a a := by
+  have key : ∀ x y, rcPlainStepScOrder G x y →
+      rcHb G x y := by
+    intro x y h
+    induction h with
+    | @base x y h =>
+        rcases h with h | ⟨hx, hy, hstep⟩
+        · exact h
+        · exact rcMixed_plain_eco_step_hb hG hdrf
+            hnormw hpo hx hy hstep
+    | trans _ _ ih1 ih2 => exact .trans ih1 ih2
+  intro a h
+  exact rcHb_irrefl hG a (key a a h)
+
+/-- The guarded package, assembled: in a
+    consistent, race-free mixed execution under
+    the plain-location discipline (no RMW, po
+    total within a thread), coherence order
+    between plain events is happens-before, the
+    plain candidate order is acyclic and sits
+    inside the full candidate order, and
+    conflicting plain accesses from different
+    threads are happens-before comparable.  The
+    full candidate order itself is not acyclic
+    in this regime — that is the negative half
+    above, and no part of this package claims
+    it. -/
+theorem rcMixed_guarded_package {G : RCExec}
+    (hG : RCConsistent G) (hdrf : rcRaceFree G)
+    (hdisc : rcPlainLocDiscipline G)
+    (hnormw : ∀ e, (G.lab e).kind ≠ .rmw)
+    (hpo : ∀ a b, a ≠ b →
+      (G.lab a).tid = (G.lab b).tid →
+      G.po a b ∨ G.po b a) :
+    (∀ {a b : Nat},
+      (G.lab a).mode = .plain →
+      (G.lab b).mode = .plain →
+      rcEco G a b → rcHb G a b) ∧
+    (∀ a, ¬ rcPlainScOrder G a a) ∧
+    (∀ {a b : Nat}, rcPlainScOrder G a b →
+      rcScFullOrder G a b) ∧
+    (∀ {a b : Nat}, rcConflict G a b →
+      (G.lab a).tid ≠ (G.lab b).tid →
+      (G.lab a).mode = .plain →
+      (G.lab b).mode = .plain →
+      rcHb G a b ∨ rcHb G b a) :=
+  ⟨rcMixed_plain_eco_hb hG hdrf hdisc hnormw hpo,
+   rcMixed_plainScOrder_acyclic hG hdrf hdisc
+     hnormw hpo,
+   fun h => rcMixed_plainScOrder_le_full h,
+   fun hconf htid ha hb =>
+     rcRaceFree_comparable hdrf hconf htid ha hb⟩
+
+
+/- ── Surface-to-graph translation core ──
+   Until now every execution graph above was written
+   by hand: a labelling and `po`/`rf`/`mo` relations
+   posited directly.  This section connects a surface
+   concurrent program to those graphs, in the
+   candidate-execution sense of Batty, Owens, Sarkar,
+   Sewell & Weber, "Mathematizing C++ Concurrency"
+   (POPL 2011): a program determines its events and
+   program order; a candidate execution additionally
+   chooses `rf` (which write each read reads from)
+   and `mo` (modification order), and consistency
+   (here `RCConsistent`, the RC11 axioms of Lahav,
+   Vafeiadis, Kang, Hur & Dreyer, "Repairing
+   Sequential Consistency in C/C++11", PLDI 2017)
+   judges the choice.  The translation below is
+   exactly that split: `surfExec prog rf mo` builds
+   the graph, with `rf`/`mo` supplied as candidate
+   choices, not generated by an operational
+   semantics.
+
+   Encoding, chosen for provability.  A program is a
+   list of threads, each thread a list of surface
+   accesses; events are indices into the flattened
+   list, and each access carries its own thread id,
+   so no (tid, position) pair encoding has to be
+   inverted in proofs.  `po a b` is `a < b`, both in
+   bounds, same thread id — index order within a
+   thread is program order because flattening keeps
+   each thread's accesses in list order (accesses of
+   different threads interleave in the flat list, but
+   `po` only relates same-thread pairs, so the
+   interleaving is inert).  Initial writes are
+   accesses of their own thread (`initWrite`), the
+   usual "initial thread" device.
+
+   What is proved: `po` of a translated program is
+   irreflexive, transitive, thread-respecting and
+   total within a thread; translation preserves
+   tid/loc/val/kind/mode of every in-bounds event;
+   surface modes are only plain/acquire/release/
+   acqRel and no surface event is a fence, by
+   construction of the access type; every access
+   written in some thread occurs as some event; the
+   guarded message-passing surface program (plain
+   data write, release flag write ‖ acquire flag
+   read, plain data read) has no consistent
+   candidate execution in which the flag read sees
+   the flag write and the data read still sees the
+   initial write (reusing `rcMessagePassing`), and
+   its data pair is race-free when the flag edge is
+   present; and the surface race predicate, stated
+   on accesses, holds exactly when `rcRace` holds
+   on the translated graph.
+
+   Honest scope.  `rf`/`mo` are candidate choices
+   handed to the translation: nothing here shows a
+   choice is reachable by running the program, and
+   no operational semantics generates executions.
+   Control flow is absent — accesses are a fixed
+   list, so value-dependent branching (a read whose
+   value decides which accesses exist), loops,
+   spawn/join, locks and fences are not modelled;
+   a read's `val` is the value the candidate
+   execution says it observed, constrained only
+   through `rf_shape` when consistency is assumed.
+   An RMW carries one value (the graph labelling
+   has one `val` field), so read-value and
+   written-value of an RMW are not distinguished.
+   `RCExec` has no finite event set — `lab` is
+   total on `Nat` — so out-of-bounds indices get a
+   default labelling and every theorem here
+   quantifies over in-bounds events; assuming
+   `RCConsistent` of a translated graph also
+   constrains those default events (e.g.
+   `rf_complete`), a pre-existing artefact of the
+   graph type that this section inherits, not
+   removes.  Likewise the initial thread is an
+   ordinary thread for `po`/`rcRace`: RC11 instead
+   orders initial writes before everything and
+   excludes them from races, which `RCConsistent`'s
+   `po_tid` cannot express, so a plain access
+   conflicting with an initial write counts as a
+   race here unless happens-before orders them —
+   race-freedom claims over translated programs
+   must exclude initial-write pairs until the graph
+   type grows an initial-event notion.  No claim
+   that the compiler emits this program shape, and
+   no DRF-SC theorem, is made. -/
+
+/-- One surface access.  The constructors are the
+    whole surface fragment: plain read/write,
+    acquire read, release write, acq-rel RMW, and
+    initial write.  There is no constructor for a
+    relaxed or SC access or a fence, so those modes
+    cannot arise from translation.  `val` on a read
+    is the value the candidate execution observes;
+    on a write, the value written. -/
+inductive SurfAccess where
+  | plainRead (tid loc val : Nat)
+  | plainWrite (tid loc val : Nat)
+  | acquireRead (tid loc val : Nat)
+  | releaseWrite (tid loc val : Nat)
+  | acqRelRmw (tid loc val : Nat)
+  | initWrite (tid loc : Nat)
+  deriving DecidableEq, Repr
+
+def surfTid : SurfAccess → Nat
+  | .plainRead t _ _ => t
+  | .plainWrite t _ _ => t
+  | .acquireRead t _ _ => t
+  | .releaseWrite t _ _ => t
+  | .acqRelRmw t _ _ => t
+  | .initWrite t _ => t
+
+def surfLoc : SurfAccess → Nat
+  | .plainRead _ l _ => l
+  | .plainWrite _ l _ => l
+  | .acquireRead _ l _ => l
+  | .releaseWrite _ l _ => l
+  | .acqRelRmw _ l _ => l
+  | .initWrite _ l => l
+
+/-- Observed/written value; initial writes write 0,
+    matching the graph convention above. -/
+def surfVal : SurfAccess → Nat
+  | .plainRead _ _ v => v
+  | .plainWrite _ _ v => v
+  | .acquireRead _ _ v => v
+  | .releaseWrite _ _ v => v
+  | .acqRelRmw _ _ v => v
+  | .initWrite _ _ => 0
+
+def surfKind : SurfAccess → RCKind
+  | .plainRead _ _ _ => .read
+  | .plainWrite _ _ _ => .write
+  | .acquireRead _ _ _ => .read
+  | .releaseWrite _ _ _ => .write
+  | .acqRelRmw _ _ _ => .rmw
+  | .initWrite _ _ => .write
+
+def surfMode : SurfAccess → RCMode
+  | .plainRead _ _ _ => .plain
+  | .plainWrite _ _ _ => .plain
+  | .acquireRead _ _ _ => .acquire
+  | .releaseWrite _ _ _ => .release
+  | .acqRelRmw _ _ _ => .acqRel
+  | .initWrite _ _ => .plain
+
+/-- The graph event a surface access becomes. -/
+def SurfAccess.toEv (a : SurfAccess) : RCEv where
+  tid := surfTid a
+  loc := surfLoc a
+  val := surfVal a
+  kind := surfKind a
+  mode := surfMode a
+
+/-- Surface modes only: plain, acquire, release or
+    acq-rel — never relaxed, never SC. -/
+theorem surfMode_surface (a : SurfAccess) :
+    surfMode a = .plain ∨ surfMode a = .acquire ∨
+    surfMode a = .release ∨
+    surfMode a = .acqRel := by
+  cases a <;> simp [surfMode]
+
+theorem surfMode_not_relaxed_sc (a : SurfAccess) :
+    surfMode a ≠ .relaxed ∧ surfMode a ≠ .sc := by
+  cases a <;> simp [surfMode]
+
+/-- No surface access is a fence. -/
+theorem surfKind_not_fence (a : SurfAccess) :
+    surfKind a ≠ .fence := by
+  cases a <;> simp [surfKind]
+
+def surfIsWrite (a : SurfAccess) : Prop :=
+  surfKind a = .write ∨ surfKind a = .rmw
+
+/-- A surface program: threads as lists of accesses. -/
+abbrev SurfProg := List (List SurfAccess)
+
+/-- Labelling of the default event at out-of-bounds
+    indices (the graph type's `lab` is total).  No
+    theorem below speaks about such indices. -/
+def surfDefault : SurfAccess := .plainRead 0 0 0
+
+/-- Program order of a translated program: earlier
+    flat index, both in bounds, same thread. -/
+def surfPo (prog : SurfProg) (a b : Nat) : Prop :=
+  a < b ∧ a < prog.flatten.length ∧
+  b < prog.flatten.length ∧
+  surfTid (prog.flatten.getD a surfDefault) =
+    surfTid (prog.flatten.getD b surfDefault)
+
+/-- Candidate-execution generation: the program
+    fixes events, labelling and `po`; `rf` and `mo`
+    are the candidate choices consistency judges. -/
+def surfExec (prog : SurfProg)
+    (rf mo : Nat → Nat → Prop) : RCExec where
+  lab := fun i =>
+    (prog.flatten.getD i surfDefault).toEv
+  po := surfPo prog
+  rf := rf
+  mo := mo
+
+/-- In bounds, the labelling is exactly the access
+    written at that flat index. -/
+theorem surfExec_lab_of_lt {prog : SurfProg}
+    {rf mo : Nat → Nat → Prop} {i : Nat}
+    (hi : i < prog.flatten.length) :
+    (surfExec prog rf mo).lab i =
+      (prog.flatten[i]).toEv := by
+  show (prog.flatten.getD i surfDefault).toEv = _
+  rw [List.getD, List.getElem?_eq_getElem hi]
+  rfl
+
+/-- Translation preserves every field of an
+    in-bounds event. -/
+theorem surfExec_preserves {prog : SurfProg}
+    {rf mo : Nat → Nat → Prop} {i : Nat}
+    (hi : i < prog.flatten.length) :
+    ((surfExec prog rf mo).lab i).tid =
+      surfTid (prog.flatten[i]) ∧
+    ((surfExec prog rf mo).lab i).loc =
+      surfLoc (prog.flatten[i]) ∧
+    ((surfExec prog rf mo).lab i).val =
+      surfVal (prog.flatten[i]) ∧
+    ((surfExec prog rf mo).lab i).kind =
+      surfKind (prog.flatten[i]) ∧
+    ((surfExec prog rf mo).lab i).mode =
+      surfMode (prog.flatten[i]) := by
+  rw [surfExec_lab_of_lt hi]
+  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Every in-bounds event of a translated program
+    has a surface mode — no relaxed, no SC — and is
+    not a fence. -/
+theorem surfExec_mode_surface {prog : SurfProg}
+    {rf mo : Nat → Nat → Prop} {i : Nat}
+    (hi : i < prog.flatten.length) :
+    ((surfExec prog rf mo).lab i).mode ≠ .relaxed ∧
+    ((surfExec prog rf mo).lab i).mode ≠ .sc ∧
+    ((surfExec prog rf mo).lab i).kind ≠ .fence := by
+  have h := surfExec_preserves (rf := rf)
+    (mo := mo) hi
+  rw [h.2.2.2.2, h.2.2.2.1]
+  exact ⟨(surfMode_not_relaxed_sc _).1,
+    (surfMode_not_relaxed_sc _).2,
+    surfKind_not_fence _⟩
+
+/-- Every access written in some thread occurs as
+    some event of the translated graph, with its
+    own labelling. -/
+theorem surfEvent_of_mem {prog : SurfProg}
+    {rf mo : Nat → Nat → Prop}
+    {thread : List SurfAccess} {a : SurfAccess}
+    (hthread : thread ∈ prog) (ha : a ∈ thread) :
+    ∃ i, i < prog.flatten.length ∧
+      (surfExec prog rf mo).lab i = a.toEv := by
+  have hmem : a ∈ prog.flatten :=
+    List.mem_flatten.mpr ⟨thread, hthread, ha⟩
+  obtain ⟨i, hi, hget⟩ := List.getElem_of_mem hmem
+  exact ⟨i, hi, by rw [surfExec_lab_of_lt hi, hget]⟩
+
+/-- Translated `po` is irreflexive. -/
+theorem surfPo_irrefl (prog : SurfProg) (a : Nat) :
+    ¬ surfPo prog a a :=
+  fun h => Nat.lt_irrefl a h.1
+
+/-- Translated `po` is transitive. -/
+theorem surfPo_trans {prog : SurfProg} {a b c : Nat}
+    (h1 : surfPo prog a b) (h2 : surfPo prog b c) :
+    surfPo prog a c :=
+  ⟨Nat.lt_trans h1.1 h2.1, h1.2.1, h2.2.2.1,
+    h1.2.2.2.trans h2.2.2.2⟩
+
+/-- Translated `po` only relates events of one
+    thread, in the graph labelling. -/
+theorem surfPo_tid {prog : SurfProg}
+    {rf mo : Nat → Nat → Prop} {a b : Nat}
+    (h : surfPo prog a b) :
+    ((surfExec prog rf mo).lab a).tid =
+      ((surfExec prog rf mo).lab b).tid := by
+  have ha := (surfExec_preserves (rf := rf)
+    (mo := mo) h.2.1).1
+  have hb := (surfExec_preserves (rf := rf)
+    (mo := mo) h.2.2.1).1
+  rw [ha, hb]
+  have hget : ∀ {i : Nat}
+      (hi : i < prog.flatten.length),
+      prog.flatten.getD i surfDefault =
+        prog.flatten[i] := by
+    intro i hi
+    simp [List.getD, List.getElem?_eq_getElem hi]
+  rw [← hget h.2.1, ← hget h.2.2.1]
+  exact h.2.2.2
+
+/-- The `po` well-formedness that `RCConsistent`
+    demands holds of every translated program,
+    whatever candidate `rf`/`mo` are chosen; only
+    the `rf`/`mo` axioms and the four consistency
+    axioms remain for a candidate to satisfy. -/
+theorem surfExec_po_wellformed (prog : SurfProg)
+    (rf mo : Nat → Nat → Prop) :
+    (∀ a, ¬ (surfExec prog rf mo).po a a) ∧
+    (∀ {a b c}, (surfExec prog rf mo).po a b →
+      (surfExec prog rf mo).po b c →
+      (surfExec prog rf mo).po a c) ∧
+    (∀ {a b}, (surfExec prog rf mo).po a b →
+      ((surfExec prog rf mo).lab a).tid =
+        ((surfExec prog rf mo).lab b).tid) :=
+  ⟨surfPo_irrefl prog,
+    fun h1 h2 => surfPo_trans h1 h2,
+    fun h => surfPo_tid h⟩
+
+/-- `po` is total within a thread: two distinct
+    in-bounds events of one thread are
+    program-ordered one way or the other. -/
+theorem surfPo_total_within_thread
+    {prog : SurfProg} {a b : Nat}
+    (ha : a < prog.flatten.length)
+    (hb : b < prog.flatten.length)
+    (htid : surfTid (prog.flatten[a]) =
+      surfTid (prog.flatten[b]))
+    (hne : a ≠ b) :
+    surfPo prog a b ∨ surfPo prog b a := by
+  have hget : ∀ {i : Nat}
+      (hi : i < prog.flatten.length),
+      prog.flatten.getD i surfDefault =
+        prog.flatten[i] := by
+    intro i hi
+    simp [List.getD, List.getElem?_eq_getElem hi]
+  rcases Nat.lt_or_gt_of_ne hne with h | h
+  · exact Or.inl ⟨h, ha, hb, by
+      rw [hget ha, hget hb]; exact htid⟩
+  · exact Or.inr ⟨h, hb, ha, by
+      rw [hget hb, hget ha]; exact htid.symm⟩
+
+/-- The guarded message-passing surface program.
+    Thread 2 is the initial thread (data location 0
+    starts at 0); thread 0 writes data 1 plainly,
+    then release-writes flag location 1; thread 1
+    acquire-reads the flag, then reads the data.
+    Flat event indices: 0 initial write, 1 data
+    write, 2 flag write, 3 flag read, 4 data read
+    (its `val` 0 is the stale observation). -/
+def surfMpProg : SurfProg :=
+  [[.initWrite 2 0],
+   [.plainWrite 0 0 1, .releaseWrite 0 1 1],
+   [.acquireRead 1 1 1, .plainRead 1 0 0]]
+
+theorem surfMp_events :
+    surfMpProg.flatten.length = 5 ∧
+    surfMpProg.flatten =
+      [.initWrite 2 0, .plainWrite 0 0 1,
+       .releaseWrite 0 1 1, .acquireRead 1 1 1,
+       .plainRead 1 0 0] :=
+  ⟨rfl, rfl⟩
+
+/-- Program order of the message-passing program:
+    data write before flag write, flag read before
+    data read. -/
+theorem surfMp_po :
+    surfPo surfMpProg 1 2 ∧ surfPo surfMpProg 3 4 :=
+  ⟨⟨by decide, by decide, by decide, rfl⟩,
+   ⟨by decide, by decide, by decide, rfl⟩⟩
+
+/-- Message passing at the surface: no candidate
+    `rf`/`mo` makes the translated program
+    consistent while the flag read reads from the
+    flag write, the data read reads from the
+    initial write, and modification order puts the
+    initial write before the data write.  The stale
+    outcome is forbidden for the surface program
+    itself, by `rcMessagePassing` on its
+    translation. -/
+theorem surfMp_stale_inconsistent
+    {rf mo : Nat → Nat → Prop}
+    (hG : RCConsistent (surfExec surfMpProg rf mo))
+    (hflag : rf 2 3) (hstale : rf 0 4)
+    (hmo : mo 0 1) : False :=
+  rcMessagePassing hG surfMp_po.1 surfMp_po.2 hflag
+    (Or.inl rfl) (Or.inl rfl) (Or.inl rfl)
+    hstale hmo
+
+/-- With the flag edge present, the plain data pair
+    of the surface program does not race, in either
+    direction: the release/acquire flag guards it. -/
+theorem surfMp_data_no_race
+    {rf mo : Nat → Nat → Prop} (hflag : rf 2 3) :
+    ¬ rcRace (surfExec surfMpProg rf mo) 1 4 ∧
+    ¬ rcRace (surfExec surfMpProg rf mo) 4 1 :=
+  rcMp_data_no_race surfMp_po.1 surfMp_po.2 hflag
+    (Or.inl rfl) (Or.inl rfl) (Or.inl rfl)
+
+/-- A surface race, stated on the accesses of a
+    program: in-bounds conflicting plain accesses
+    of different threads, unordered by
+    happens-before in the candidate execution
+    either way. -/
+def surfRace (prog : SurfProg)
+    (rf mo : Nat → Nat → Prop) (a b : Nat) : Prop :=
+  a < prog.flatten.length ∧
+  b < prog.flatten.length ∧
+  surfLoc (prog.flatten.getD a surfDefault) =
+    surfLoc (prog.flatten.getD b surfDefault) ∧
+  a ≠ b ∧
+  (surfIsWrite (prog.flatten.getD a surfDefault) ∨
+    surfIsWrite (prog.flatten.getD b surfDefault)) ∧
+  surfTid (prog.flatten.getD a surfDefault) ≠
+    surfTid (prog.flatten.getD b surfDefault) ∧
+  surfMode (prog.flatten.getD a surfDefault) =
+    .plain ∧
+  surfMode (prog.flatten.getD b surfDefault) =
+    .plain ∧
+  ¬ rcHb (surfExec prog rf mo) a b ∧
+  ¬ rcHb (surfExec prog rf mo) b a
+
+/-- Surface race is exactly graph race: for
+    in-bounds events, `surfRace` on the program
+    holds iff `rcRace` holds on its translation.
+    (Initial-write pairs included — see the scope
+    note at the head of this section.) -/
+theorem surfRace_iff_rcRace {prog : SurfProg}
+    {rf mo : Nat → Nat → Prop} {a b : Nat}
+    (ha : a < prog.flatten.length)
+    (hb : b < prog.flatten.length) :
+    surfRace prog rf mo a b ↔
+      rcRace (surfExec prog rf mo) a b := by
+  have hpa := surfExec_preserves (rf := rf)
+    (mo := mo) ha
+  have hpb := surfExec_preserves (rf := rf)
+    (mo := mo) hb
+  have hga : prog.flatten.getD a surfDefault =
+      prog.flatten[a] := by
+    simp [List.getD, List.getElem?_eq_getElem ha]
+  have hgb : prog.flatten.getD b surfDefault =
+      prog.flatten[b] := by
+    simp [List.getD, List.getElem?_eq_getElem hb]
+  constructor
+  · intro h
+    obtain ⟨-, -, hloc, hne, hwrite, htid,
+      hma, hmb, h1, h2⟩ := h
+    rw [hga] at hloc hwrite htid hma
+    rw [hgb] at hloc hwrite htid hmb
+    refine ⟨⟨?_, hne, ?_⟩, ?_, ?_, ?_, h1, h2⟩
+    · rw [hpa.2.1, hpb.2.1]; exact hloc
+    · rcases hwrite with hw | hw
+      · refine Or.inl ?_
+        show ((surfExec prog rf mo).lab a).kind =
+            .write ∨
+          ((surfExec prog rf mo).lab a).kind = .rmw
+        rw [hpa.2.2.2.1]; exact hw
+      · refine Or.inr ?_
+        show ((surfExec prog rf mo).lab b).kind =
+            .write ∨
+          ((surfExec prog rf mo).lab b).kind = .rmw
+        rw [hpb.2.2.2.1]; exact hw
+    · rw [hpa.1, hpb.1]; exact htid
+    · rw [hpa.2.2.2.2]; exact hma
+    · rw [hpb.2.2.2.2]; exact hmb
+  · intro h
+    obtain ⟨⟨hloc, hne, hwrite⟩, htid,
+      hma, hmb, h1, h2⟩ := h
+    rw [hpa.2.1, hpb.2.1] at hloc
+    rw [hpa.1, hpb.1] at htid
+    rw [hpa.2.2.2.2] at hma
+    rw [hpb.2.2.2.2] at hmb
+    refine ⟨ha, hb, ?_, hne, ?_, ?_, ?_, ?_, h1, h2⟩
+    · rw [hga, hgb]; exact hloc
+    · rw [hga, hgb]
+      rcases hwrite with hw | hw
+      · refine Or.inl ?_
+        have hw' :
+            ((surfExec prog rf mo).lab a).kind =
+              .write ∨
+            ((surfExec prog rf mo).lab a).kind =
+              .rmw := hw
+        rw [hpa.2.2.2.1] at hw'; exact hw'
+      · refine Or.inr ?_
+        have hw' :
+            ((surfExec prog rf mo).lab b).kind =
+              .write ∨
+            ((surfExec prog rf mo).lab b).kind =
+              .rmw := hw
+        rw [hpb.2.2.2.1] at hw'; exact hw'
+    · rw [hga, hgb]; exact htid
+    · rw [hga]; exact hma
+    · rw [hgb]; exact hmb
+
+
+/- ── Compiler semantics composition core ──
+   The backend cores above each prove preservation
+   for one lowering of the `SExpr` arithmetic
+   fragment in isolation: stack (`compile_preserves`),
+   register (`compileR_preserves`), Lysogen x86_64
+   emitter subset (`compileX_preserves`), LLVM
+   emission subset (`compileL_preserves`) and, by
+   instruction-for-instruction translation, the
+   AArch64 subset (`compileA_translates`).  What a
+   real compiler needs on top of per-pass results
+   is the composition discipline that turns them
+   into an end-to-end statement: passes are partial
+   (compilation may fail), each pass preserves
+   observable behaviour, and preservation of the
+   parts is preservation of the pipeline.  That is
+   the architecture of CompCert (Xavier Leroy,
+   "Formal verification of a realistic compiler",
+   Communications of the ACM 52(7), 2009): a
+   compiler is a composition of passes between
+   intermediate languages, each proved to preserve
+   semantics, composed monadically so that failure
+   of any pass is failure of the whole, and the
+   composed theorem says a source program that does
+   not go wrong compiles (when compilation
+   succeeds) to a target with the same behaviour —
+   in particular compilation introduces no new
+   "wrong" behaviour.  This core mechanizes that
+   composition layer in XPhage's own form and
+   instantiates it with the real fragment passes
+   above, plus a constant-folding optimization pass
+   over `SExpr` and a resource-bounded (failing)
+   pass, so the pipeline theorems are exercised on
+   total, optimizing and partial passes alike.
+
+   Honest scope: this is composition infrastructure
+   plus backend agreement for the `SExpr`
+   arithmetic fragment only.  The full compiler is
+   NOT modelled: parsing, semantic analysis,
+   lowering of the full surface language (control
+   flow, aggregates, calls, effects), the real
+   optimization pipeline, register allocation over
+   the full instruction sets, assembling and
+   linking are all outside this core, exactly as
+   they are outside the per-backend cores it
+   composes.  Behaviours here are deterministic and
+   single-valued; the fragment's evaluations are
+   total functions, so `wrong` and `diverges`
+   behaviours are never produced by the fragment
+   instances — they exist in the generic layer so
+   that preservation is stated the way a future
+   partial/diverging language will need it, and so
+   "no new wrong behaviour" is a theorem with
+   content rather than a vacuity. -/
+
+/-- Observable behaviour of a program, CompCert
+    style: it terminates with a value, it goes
+    wrong (undefined behaviour: the semantics
+    assigns it no meaning to preserve), or it
+    diverges. -/
+inductive Behavior where
+  | terminates (v : Int)
+  | wrong
+  | diverges
+  deriving DecidableEq, Repr
+
+/-- Behaviour refinement, the preservation
+    relation between a source and a target
+    behaviour: if the source behaviour is defined
+    (not `wrong`), the target behaviour is exactly
+    it.  A `wrong` source refines to anything —
+    the compiler owes no guarantee for a program
+    whose semantics is already undefined. -/
+def BehaviorRefines (src tgt : Behavior) : Prop :=
+  src ≠ .wrong → tgt = src
+
+theorem behaviorRefines_refl (b : Behavior) :
+    BehaviorRefines b b :=
+  fun _ => rfl
+
+/-- Refinement is transitive: this is the one fact
+    pass composition rests on. -/
+theorem behaviorRefines_trans {a b c : Behavior}
+    (h1 : BehaviorRefines a b)
+    (h2 : BehaviorRefines b c) :
+    BehaviorRefines a c := by
+  intro ha
+  have hb : b = a := h1 ha
+  have hb' : b ≠ .wrong := by rw [hb]; exact ha
+  rw [h2 hb', hb]
+
+/-- A wrong source behaviour imposes no constraint
+    on the target. -/
+theorem behaviorRefines_wrong_source
+    (tgt : Behavior) :
+    BehaviorRefines .wrong tgt :=
+  fun h => absurd rfl h
+
+/-- Refinement of a terminating source pins the
+    target value exactly. -/
+theorem behaviorRefines_terminates {v : Int}
+    {tgt : Behavior}
+    (h : BehaviorRefines (.terminates v) tgt) :
+    tgt = .terminates v :=
+  h (by simp)
+
+/-- Refinement of a diverging source keeps the
+    target diverging: compilation may not turn
+    divergence into termination. -/
+theorem behaviorRefines_diverges {tgt : Behavior}
+    (h : BehaviorRefines .diverges tgt) :
+    tgt = .diverges :=
+  h (by simp)
+
+/-- No new wrong behaviour: a target that refines a
+    defined source cannot go wrong. -/
+theorem behaviorRefines_no_new_wrong
+    {src tgt : Behavior}
+    (h : BehaviorRefines src tgt)
+    (hsrc : src ≠ .wrong) :
+    tgt ≠ .wrong := by
+  rw [h hsrc]; exact hsrc
+
+/-- Contrapositive form: if the compiled program
+    goes wrong, the source already did — wrongness
+    is never introduced by a preserving pass. -/
+theorem behaviorRefines_wrong_target
+    {src tgt : Behavior}
+    (h : BehaviorRefines src tgt)
+    (htgt : tgt = .wrong) :
+    src = .wrong := by
+  by_cases hsrc : src = .wrong
+  · exact hsrc
+  · exact (behaviorRefines_no_new_wrong h hsrc
+      htgt).elim
+
+/-- Refinement cannot change a terminating value
+    or turn termination into divergence. -/
+theorem behaviorRefines_terminates_unique
+    {v w : Int}
+    (h : BehaviorRefines (.terminates v)
+      (.terminates w)) :
+    w = v := by
+  simpa using behaviorRefines_terminates h
+
+theorem behaviorRefines_terminates_not_diverges
+    {v : Int}
+    (h : BehaviorRefines (.terminates v)
+      .diverges) : False := by
+  have := behaviorRefines_terminates h
+  simp at this
+
+/-- A (partial) compilation pass preserves
+    semantics when every program it successfully
+    compiles has a target behaviour refining the
+    source behaviour.  Failure (`none`) carries no
+    obligation: a pass that always fails is
+    trivially preserving, which is why the success
+    theorems below matter as much as this one. -/
+def PassPreserves {P Q : Type}
+    (evalP : P → Behavior) (evalQ : Q → Behavior)
+    (pass : P → Option Q) : Prop :=
+  ∀ p q, pass p = some q →
+    BehaviorRefines (evalP p) (evalQ q)
+
+/-- A total pass preserves semantics when every
+    output refines its input. -/
+def TotalPassPreserves {P Q : Type}
+    (evalP : P → Behavior) (evalQ : Q → Behavior)
+    (pass : P → Q) : Prop :=
+  ∀ p, BehaviorRefines (evalP p) (evalQ (pass p))
+
+/-- Monadic pass composition, Leroy's pipeline
+    shape: run the first pass; on failure the
+    pipeline fails; on success feed the result to
+    the second pass, whose failure is likewise the
+    pipeline's. -/
+def composePass {P Q R : Type}
+    (f : P → Option Q) (g : Q → Option R) :
+    P → Option R :=
+  fun p => (f p).bind g
+
+/-- The identity pass preserves semantics. -/
+theorem passPreserves_id {P : Type}
+    (evalP : P → Behavior) :
+    PassPreserves evalP evalP (fun p => some p) := by
+  intro p q h
+  injection h with h
+  subst h
+  exact behaviorRefines_refl _
+
+/-- The composition theorem: preserving passes
+    compose.  This is the end-to-end step of a
+    verified pipeline — each pass is proved alone,
+    against its own two languages, and the pipeline
+    inherits preservation. -/
+theorem passPreserves_comp {P Q R : Type}
+    {evalP : P → Behavior} {evalQ : Q → Behavior}
+    {evalR : R → Behavior}
+    {f : P → Option Q} {g : Q → Option R}
+    (hf : PassPreserves evalP evalQ f)
+    (hg : PassPreserves evalQ evalR g) :
+    PassPreserves evalP evalR (composePass f g) := by
+  intro p r h
+  unfold composePass at h
+  cases hfp : f p with
+  | none => simp [hfp] at h
+  | some q =>
+      simp only [hfp, Option.bind_some] at h
+      exact behaviorRefines_trans (hf p q hfp)
+        (hg q r h)
+
+/-- Three passes compose, by the two-pass theorem
+    twice; a pipeline of any length is this
+    iterated. -/
+theorem passPreserves_comp3 {P Q R S : Type}
+    {evalP : P → Behavior} {evalQ : Q → Behavior}
+    {evalR : R → Behavior} {evalS : S → Behavior}
+    {f : P → Option Q} {g : Q → Option R}
+    {h : R → Option S}
+    (hf : PassPreserves evalP evalQ f)
+    (hg : PassPreserves evalQ evalR g)
+    (hh : PassPreserves evalR evalS h) :
+    PassPreserves evalP evalS
+      (composePass (composePass f g) h) :=
+  passPreserves_comp (passPreserves_comp hf hg) hh
+
+/-- Pass composition is associative as a function:
+    pipeline parenthesization is unobservable. -/
+theorem composePass_assoc {P Q R S : Type}
+    (f : P → Option Q) (g : Q → Option R)
+    (h : R → Option S) :
+    composePass (composePass f g) h =
+      composePass f (composePass g h) := by
+  funext p
+  unfold composePass
+  cases f p with
+  | none => rfl
+  | some q => cases g q <;> rfl
+
+theorem composePass_id_left {P Q : Type}
+    (f : P → Option Q) :
+    composePass (fun p => some p) f = f := by
+  funext p
+  rfl
+
+theorem composePass_id_right {P Q : Type}
+    (f : P → Option Q) :
+    composePass f (fun q => some q) = f := by
+  funext p
+  unfold composePass
+  cases f p <;> rfl
+
+/-- A composed pipeline succeeds exactly when both
+    stages succeed, on the intermediate program the
+    first stage produced. -/
+theorem composePass_some_iff {P Q R : Type}
+    {f : P → Option Q} {g : Q → Option R}
+    {p : P} {r : R} :
+    composePass f g p = some r ↔
+      ∃ q, f p = some q ∧ g q = some r := by
+  unfold composePass
+  cases hfp : f p with
+  | none => simp
+  | some q =>
+      simp only [Option.bind_some]
+      constructor
+      · intro h
+        exact ⟨q, rfl, h⟩
+      · rintro ⟨q', hq', h⟩
+        injection hq' with hq'
+        subst hq'
+        exact h
+
+/-- A composed pipeline fails exactly when the
+    first stage fails, or the first succeeds and
+    the second fails on its output.  Failure is
+    explicit and total: there is no third outcome
+    in which a half-compiled program escapes. -/
+theorem composePass_none_iff {P Q R : Type}
+    {f : P → Option Q} {g : Q → Option R}
+    {p : P} :
+    composePass f g p = none ↔
+      f p = none ∨
+        ∃ q, f p = some q ∧ g q = none := by
+  unfold composePass
+  cases hfp : f p with
+  | none => simp
+  | some q =>
+      simp only [Option.bind_some]
+      cases hgq : g q with
+      | none =>
+          simp only [true_iff]
+          exact Or.inr ⟨q, rfl, hgq⟩
+      | some r =>
+          simp only [reduceCtorEq, false_iff,
+            not_or]
+          refine ⟨by simp, ?_⟩
+          rintro ⟨q', hq', hnone⟩
+          injection hq' with hq'
+          subst hq'
+          simp [hgq] at hnone
+
+/-- Total passes compose as total passes. -/
+theorem totalPassPreserves_comp {P Q R : Type}
+    {evalP : P → Behavior} {evalQ : Q → Behavior}
+    {evalR : R → Behavior}
+    {f : P → Q} {g : Q → R}
+    (hf : TotalPassPreserves evalP evalQ f)
+    (hg : TotalPassPreserves evalQ evalR g) :
+    TotalPassPreserves evalP evalR (g ∘ f) :=
+  fun p => behaviorRefines_trans (hf p) (hg (f p))
+
+/-- A total preserving pass is a partial
+    preserving pass that happens never to fail. -/
+theorem totalPassPreserves_to_option {P Q : Type}
+    {evalP : P → Behavior} {evalQ : Q → Behavior}
+    {f : P → Q}
+    (hf : TotalPassPreserves evalP evalQ f) :
+    PassPreserves evalP evalQ (fun p => some (f p)) := by
+  intro p q h
+  injection h with h
+  subst h
+  exact hf p
+
+/-- A resource-bounded pass: run the total pass
+    when the input is within the size bound, fail
+    explicitly otherwise.  This is the shape of a
+    real compiler's resource limits and unsupported-
+    construct rejections — failure is an answer,
+    not a wrong program. -/
+def boundedPass {P Q : Type} (size : P → Nat)
+    (bound : Nat) (f : P → Q) : P → Option Q :=
+  fun p => if size p ≤ bound then some (f p)
+    else none
+
+/-- Bounding a preserving pass keeps it
+    preserving: the bound only turns some successes
+    into explicit failures. -/
+theorem boundedPass_preserves {P Q : Type}
+    {evalP : P → Behavior} {evalQ : Q → Behavior}
+    {size : P → Nat} {bound : Nat} {f : P → Q}
+    (hf : TotalPassPreserves evalP evalQ f) :
+    PassPreserves evalP evalQ
+      (boundedPass size bound f) := by
+  intro p q h
+  unfold boundedPass at h
+  by_cases hle : size p ≤ bound
+  · rw [ite_eq_left hle] at h
+    injection h with h
+    subst h
+    exact hf p
+  · rw [ite_eq_right hle] at h
+    simp at h
+
+theorem boundedPass_none_iff {P Q : Type}
+    {size : P → Nat} {bound : Nat} {f : P → Q}
+    {p : P} :
+    boundedPass size bound f p = none ↔
+      bound < size p := by
+  unfold boundedPass
+  by_cases hle : size p ≤ bound
+  · rw [ite_eq_left hle]
+    simp only [reduceCtorEq, false_iff]
+    omega
+  · rw [ite_eq_right hle]
+    simp only [true_iff]
+    omega
+
+theorem boundedPass_some_of_le {P Q : Type}
+    {size : P → Nat} {bound : Nat} {f : P → Q}
+    {p : P} (hle : size p ≤ bound) :
+    boundedPass size bound f p = some (f p) := by
+  unfold boundedPass
+  rw [ite_eq_left hle]
+
+/-- The behaviour of a deterministic total
+    evaluation: it terminates with the value. -/
+def behaviorOf {P : Type} (eval : P → Int) :
+    P → Behavior :=
+  fun p => .terminates (eval p)
+
+/-- Value preservation lifts to behaviour
+    preservation: if a pass keeps the evaluated
+    value, it keeps the behaviour.  This is the
+    bridge from the fragment cores, which are
+    stated as value equalities, into the pipeline
+    layer. -/
+theorem passPreserves_of_eval_eq {P Q : Type}
+    {evalP : P → Int} {evalQ : Q → Int}
+    {pass : P → Option Q}
+    (h : ∀ p q, pass p = some q →
+      evalQ q = evalP p) :
+    PassPreserves (behaviorOf evalP)
+      (behaviorOf evalQ) pass := by
+  intro p q hpq _
+  unfold behaviorOf
+  rw [h p q hpq]
+
+theorem totalPassPreserves_of_eval_eq {P Q : Type}
+    {evalP : P → Int} {evalQ : Q → Int}
+    {f : P → Q}
+    (h : ∀ p, evalQ (f p) = evalP p) :
+    TotalPassPreserves (behaviorOf evalP)
+      (behaviorOf evalQ) f :=
+  fun p _ => by
+    unfold behaviorOf
+    rw [h p]
+
+/- ── A constant-folding optimization pass ──
+   Smart constructors fold literal arithmetic and
+   the identity/annihilator laws; `foldExpr`
+   applies them bottom-up over the fragment.  This
+   is a modelled optimization pass in the shape of
+   the real pipeline's folding, proved the way a
+   pipeline pass must be: value-preserving on
+   every input, and never size-increasing, so a
+   size bound checked after folding is implied by
+   the same bound checked before. -/
+
+/-- Smart negation: fold literals, cancel double
+    negation. -/
+def mkNeg : SExpr → SExpr
+  | .lit n => .lit (-n)
+  | .neg a => a
+  | a => .neg a
+
+theorem sEval_mkNeg (env : List Int) (a : SExpr) :
+    sEval env (mkNeg a) = -sEval env a := by
+  unfold mkNeg
+  split <;> simp_all [sEval]
+
+theorem sSize_mkNeg (a : SExpr) :
+    sSize (mkNeg a) ≤ sSize a + 1 := by
+  unfold mkNeg
+  split <;> simp_all [sSize] <;> omega
+
+/-- Smart addition: fold literals, drop `+ 0` on
+    either side. -/
+def mkAdd : SExpr → SExpr → SExpr
+  | .lit m, .lit n => .lit (m + n)
+  | a, .lit 0 => a
+  | .lit 0, b => b
+  | a, b => .add a b
+
+theorem sEval_mkAdd (env : List Int)
+    (a b : SExpr) :
+    sEval env (mkAdd a b) =
+      sEval env a + sEval env b := by
+  unfold mkAdd
+  split <;> simp_all [sEval]
+
+theorem sSize_mkAdd (a b : SExpr) :
+    sSize (mkAdd a b) ≤ sSize a + sSize b + 1 := by
+  unfold mkAdd
+  split <;> simp_all [sSize] <;> omega
+
+/-- Smart subtraction: fold literals, drop `- 0`,
+    turn `0 - b` into negation. -/
+def mkSub : SExpr → SExpr → SExpr
+  | .lit m, .lit n => .lit (m - n)
+  | a, .lit 0 => a
+  | .lit 0, b => mkNeg b
+  | a, b => .sub a b
+
+theorem sEval_mkSub (env : List Int)
+    (a b : SExpr) :
+    sEval env (mkSub a b) =
+      sEval env a - sEval env b := by
+  unfold mkSub
+  split
+  · simp_all [sEval]
+  · simp_all [sEval]
+  · simp_all [sEval, sEval_mkNeg]
+  · simp_all [sEval]
+
+theorem sSize_mkSub (a b : SExpr) :
+    sSize (mkSub a b) ≤ sSize a + sSize b + 1 := by
+  unfold mkSub
+  split
+  · simp_all [sSize] <;> omega
+  · simp_all [sSize] <;> omega
+  · have h := sSize_mkNeg b
+    simp_all [sSize] <;> omega
+  · simp_all [sSize] <;> omega
+
+/-- Smart multiplication: fold literals, apply
+    `* 0`, `0 *`, `* 1` and `1 *`.  Dropping the
+    other operand at `* 0` is sound here because
+    the fragment is pure and total; in the full
+    language this law needs an effect check, which
+    is exactly the kind of side condition a real
+    pass proof must discharge. -/
+def mkMul : SExpr → SExpr → SExpr
+  | .lit m, .lit n => .lit (m * n)
+  | _, .lit 0 => .lit 0
+  | .lit 0, _ => .lit 0
+  | a, .lit 1 => a
+  | .lit 1, b => b
+  | a, b => .mul a b
+
+theorem sEval_mkMul (env : List Int)
+    (a b : SExpr) :
+    sEval env (mkMul a b) =
+      sEval env a * sEval env b := by
+  unfold mkMul
+  split <;> simp_all [sEval]
+
+theorem sSize_mkMul (a b : SExpr) :
+    sSize (mkMul a b) ≤ sSize a + sSize b + 1 := by
+  unfold mkMul
+  split <;> simp_all [sSize] <;> omega
+
+/-- Bottom-up constant folding over the fragment. -/
+def foldExpr : SExpr → SExpr
+  | .lit n => .lit n
+  | .var i => .var i
+  | .add a b => mkAdd (foldExpr a) (foldExpr b)
+  | .sub a b => mkSub (foldExpr a) (foldExpr b)
+  | .mul a b => mkMul (foldExpr a) (foldExpr b)
+  | .neg a => mkNeg (foldExpr a)
+  | .letIn a b => .letIn (foldExpr a) (foldExpr b)
+
+/-- Folding preserves the value of every fragment
+    expression in every environment: the
+    optimization pass is semantics-preserving, not
+    merely plausible. -/
+theorem sEval_foldExpr (e : SExpr)
+    (env : List Int) :
+    sEval env (foldExpr e) = sEval env e := by
+  induction e generalizing env with
+  | lit n => rfl
+  | var i => rfl
+  | add a b iha ihb =>
+      simp only [foldExpr, sEval_mkAdd, iha, ihb,
+        sEval]
+  | sub a b iha ihb =>
+      simp only [foldExpr, sEval_mkSub, iha, ihb,
+        sEval]
+  | mul a b iha ihb =>
+      simp only [foldExpr, sEval_mkMul, iha, ihb,
+        sEval]
+  | neg a ih =>
+      simp only [foldExpr, sEval_mkNeg, ih, sEval]
+  | letIn a b iha ihb =>
+      simp only [foldExpr, sEval, iha, ihb]
+
+/-- Folding never grows the expression, so it
+    cannot push a program over a size bound the
+    original program met. -/
+theorem sSize_foldExpr_le (e : SExpr) :
+    sSize (foldExpr e) ≤ sSize e := by
+  induction e with
+  | lit n => exact Nat.le_refl _
+  | var i => exact Nat.le_refl _
+  | add a b iha ihb =>
+      have h := sSize_mkAdd (foldExpr a)
+        (foldExpr b)
+      simp only [foldExpr, sSize]
+      omega
+  | sub a b iha ihb =>
+      have h := sSize_mkSub (foldExpr a)
+        (foldExpr b)
+      simp only [foldExpr, sSize]
+      omega
+  | mul a b iha ihb =>
+      have h := sSize_mkMul (foldExpr a)
+        (foldExpr b)
+      simp only [foldExpr, sSize]
+      omega
+  | neg a ih =>
+      have h := sSize_mkNeg (foldExpr a)
+      simp only [foldExpr, sSize]
+      omega
+  | letIn a b iha ihb =>
+      simp only [foldExpr, sSize]
+      omega
+
+/-- Folding actually folds: literal arithmetic and
+    identity laws collapse, double negation
+    cancels. -/
+theorem foldExpr_examples :
+    foldExpr (.add (.mul (.add (.lit 2) (.lit 3))
+      (.lit 1)) (.lit 0)) = .lit 5 ∧
+    foldExpr (.neg (.neg (.var 0))) = .var 0 ∧
+    foldExpr (.mul (.var 0) (.lit 0)) = .lit 0 := by
+  decide
+
+/- ── Backend behaviours and pass instances ──
+   Each fragment backend becomes a language with a
+   behaviour function, and its existing preservation
+   theorem becomes a `PassPreserves` instance.
+   Closed programs (empty environment) are used
+   where a backend's calling convention needs slot
+   setup; stack and register keep a general
+   environment. -/
+
+/-- Source behaviour: the fragment evaluates
+    totally to its `sEval` value. -/
+def srcBehavior (env : List Int) (e : SExpr) :
+    Behavior :=
+  .terminates (sEval env e)
+
+/-- Stack-backend behaviour: the compiled program
+    must leave exactly one value; any other final
+    stack shape is `wrong`.  This is the one
+    backend here whose behaviour function can
+    actually return `wrong` on arbitrary code, so
+    "compiled code never goes wrong" has teeth. -/
+def stackBehavior (env : List Int)
+    (code : List Instr) : Behavior :=
+  match (exec ⟨env, []⟩ code).stack with
+  | [v] => .terminates v
+  | _ => .wrong
+
+/-- Register-backend behaviour: the destination
+    register `0` at the end of execution. -/
+def regBehavior (env : List Int)
+    (regs : Nat → Int) (code : List RInstr) :
+    Behavior :=
+  .terminates ((execR ⟨env, regs⟩ code).regs 0)
+
+/-- Lysogen x86_64 emitter-subset behaviour: `rax`
+    at the end of execution. -/
+def xBehavior (st : XState) (code : List XInstr) :
+    Behavior :=
+  .terminates (execX st code).rax
+
+/-- LLVM emission-subset behaviour: destination
+    register `0` at the end of execution. -/
+def lBehavior (st : LState) (code : List LInstr) :
+    Behavior :=
+  .terminates ((execL st code).regs 0)
+
+/-- The AArch64 subset executed directly, mirroring
+    `execXInstr` instruction for instruction (`x0`
+    accumulator, `x1` scratch, frame slots), so its
+    agreement with the x86_64 subset is a simulation
+    theorem rather than a definition. -/
+def execAInstr (st : XState) : AInstr → XState
+  | .movImm n => ⟨n, st.rcx, st.slots⟩
+  | .ldrSlot i => ⟨st.slots i, st.rcx, st.slots⟩
+  | .strSlot i =>
+      ⟨st.rax, st.rcx, xUpdate st.slots i st.rax⟩
+  | .movX1X0 => ⟨st.rax, st.rax, st.slots⟩
+  | .addX0X1 => ⟨st.rax + st.rcx, st.rcx, st.slots⟩
+  | .subX0X1 => ⟨st.rax - st.rcx, st.rcx, st.slots⟩
+  | .mulX0X1 => ⟨st.rax * st.rcx, st.rcx, st.slots⟩
+  | .addImm v => ⟨st.rax + v, st.rcx, st.slots⟩
+  | .subImm v => ⟨st.rax - v, st.rcx, st.slots⟩
+  | .mulImm v => ⟨st.rax * v, st.rcx, st.slots⟩
+  | .negX0 => ⟨-st.rax, st.rcx, st.slots⟩
+
+def execA (st : XState) : List AInstr → XState
+  | [] => st
+  | i :: rest => execA (execAInstr st i) rest
+
+/-- AArch64 behaviour: `x0` (the accumulator slot
+    of the shared state shape) at the end of
+    execution. -/
+def aBehavior (st : XState) (code : List AInstr) :
+    Behavior :=
+  .terminates (execA st code).rax
+
+/-- Simulation: executing AArch64 code directly is
+    executing its instruction-for-instruction x86_64
+    translation, state for state. -/
+theorem execA_eq_execX_map (code : List AInstr)
+    (st : XState) :
+    execA st code = execX st (code.map aToX) := by
+  induction code generalizing st with
+  | nil => rfl
+  | cons i rest ih =>
+      cases i <;> exact ih _
+
+/-- The folding pass preserves source behaviour,
+    as a total pass and as a pipeline stage. -/
+theorem foldExpr_totalPreserves (env : List Int) :
+    TotalPassPreserves (srcBehavior env)
+      (srcBehavior env) foldExpr := by
+  intro e _
+  unfold srcBehavior
+  rw [sEval_foldExpr]
+
+theorem foldExpr_passPreserves (env : List Int) :
+    PassPreserves (srcBehavior env)
+      (srcBehavior env)
+      (fun e => some (foldExpr e)) :=
+  totalPassPreserves_to_option
+    (foldExpr_totalPreserves env)
+
+/-- The stack lowering is a preserving pass, in
+    any environment: compiled code leaves exactly
+    the source value, never a wrong stack shape. -/
+theorem stackPass_preserves (env : List Int) :
+    PassPreserves (srcBehavior env)
+      (stackBehavior env)
+      (fun e => some (compile e)) := by
+  intro e code h _
+  injection h with h
+  subst h
+  unfold stackBehavior srcBehavior
+  rw [compile_program_preserves]
+
+/-- The register lowering is a preserving pass, in
+    any environment and initial register file. -/
+theorem regPass_preserves (env : List Int)
+    (regs : Nat → Int) :
+    PassPreserves (srcBehavior env)
+      (regBehavior env regs)
+      (fun e => some (compileR e 0 1)) := by
+  intro e code h _
+  injection h with h
+  subst h
+  obtain ⟨-, hdst, -⟩ :=
+    compileR_preserves e env regs 0 1 (by decide)
+  unfold regBehavior srcBehavior
+  rw [hdst]
+
+/-- The Lysogen x86_64 emitter subset is a
+    preserving pass on closed programs. -/
+theorem xPass_preserves :
+    PassPreserves (srcBehavior [])
+      (xBehavior ⟨0, 0, fun _ => 0⟩)
+      (fun e => some (compileX e [] 0)) := by
+  intro e code h _
+  injection h with h
+  subst h
+  obtain ⟨hrax, -⟩ := compileX_preserves e [] [] 0
+    ⟨0, 0, fun _ => 0⟩ rfl (by simp) (by simp)
+  unfold xBehavior srcBehavior
+  rw [hrax]
+
+/-- The LLVM emission subset is a preserving pass
+    on closed programs. -/
+theorem lPass_preserves :
+    PassPreserves (srcBehavior [])
+      (lBehavior ⟨fun _ => 0, fun _ => 0⟩)
+      (fun e => some (compileL e [] 0 1 0)) := by
+  intro e code h _
+  injection h with h
+  subst h
+  obtain ⟨hdst, -, -⟩ := compileL_preserves e []
+    [] 0 1 0 ⟨fun _ => 0, fun _ => 0⟩ rfl (by simp)
+    (by decide) (by simp)
+  unfold lBehavior srcBehavior
+  rw [hdst]
+
+/-- The AArch64 subset is a preserving pass on
+    closed programs, through its simulation of the
+    x86_64 subset. -/
+theorem aPass_preserves :
+    PassPreserves (srcBehavior [])
+      (aBehavior ⟨0, 0, fun _ => 0⟩)
+      (fun e => some (compileA e [] 0)) := by
+  intro e code h _
+  injection h with h
+  subst h
+  obtain ⟨hrax, -⟩ := compileX_preserves e [] [] 0
+    ⟨0, 0, fun _ => 0⟩ rfl (by simp) (by simp)
+  unfold aBehavior srcBehavior
+  rw [execA_eq_execX_map, compileA_translates,
+    hrax]
+
+/-- The AArch64-to-x86_64 instruction translation
+    is itself a preserving pass between the two
+    machine languages, for arbitrary code and
+    initial state — a backend-to-backend stage of
+    the kind a retargeting pipeline composes. -/
+theorem aToXPass_preserves (st : XState) :
+    PassPreserves (aBehavior st) (xBehavior st)
+      (fun code => some (code.map aToX)) := by
+  intro code code' h _
+  injection h with h
+  subst h
+  unfold aBehavior xBehavior
+  rw [execA_eq_execX_map]
+
+/-- End-to-end through two real stages: source to
+    AArch64 selection to x86_64 code preserves
+    behaviour, by the composition theorem applied
+    to the two pass instances — neither stage's
+    proof is reopened. -/
+theorem compileA_then_aToX_preserves :
+    PassPreserves (srcBehavior [])
+      (xBehavior ⟨0, 0, fun _ => 0⟩)
+      (composePass (fun e => some (compileA e [] 0))
+        (fun code => some (code.map aToX))) :=
+  passPreserves_comp aPass_preserves
+    (aToXPass_preserves _)
+
+/-- Optimization before any backend: folding
+    composed with a preserving backend pass is a
+    preserving pipeline, for every backend shape at
+    once. -/
+theorem fold_then_backend_preserves {Q : Type}
+    {env : List Int} {evalQ : Q → Behavior}
+    {backend : SExpr → Option Q}
+    (hbackend : PassPreserves (srcBehavior env)
+      evalQ backend) :
+    PassPreserves (srcBehavior env) evalQ
+      (composePass (fun e => some (foldExpr e))
+        backend) :=
+  passPreserves_comp (foldExpr_passPreserves env)
+    hbackend
+
+theorem fold_then_stack_preserves (env : List Int) :
+    PassPreserves (srcBehavior env)
+      (stackBehavior env)
+      (composePass (fun e => some (foldExpr e))
+        (fun e => some (compile e))) :=
+  fold_then_backend_preserves
+    (stackPass_preserves env)
+
+theorem fold_then_x_preserves :
+    PassPreserves (srcBehavior [])
+      (xBehavior ⟨0, 0, fun _ => 0⟩)
+      (composePass (fun e => some (foldExpr e))
+        (fun e => some (compileX e [] 0))) :=
+  fold_then_backend_preserves xPass_preserves
+
+/- ── A checked three-stage pipeline ──
+   Fold, then a resource bound check that may
+   fail, then stack lowering.  Preservation comes
+   from the composition theorem; success is
+   guaranteed for every program within the bound
+   before folding, because folding never grows the
+   program; failure, when it happens, produces no
+   code at all rather than wrong code. -/
+
+/-- The checked pipeline: optimize, bound-check,
+    lower. -/
+def checkedStackPipeline (bound : Nat) :
+    SExpr → Option (List Instr) :=
+  composePass (fun e => some (foldExpr e))
+    (composePass (boundedPass sSize bound id)
+      (fun e => some (compile e)))
+
+theorem checkedStackPipeline_preserves
+    (env : List Int) (bound : Nat) :
+    PassPreserves (srcBehavior env)
+      (stackBehavior env)
+      (checkedStackPipeline bound) := by
+  unfold checkedStackPipeline
+  apply passPreserves_comp
+    (foldExpr_passPreserves env)
+  apply passPreserves_comp _ (stackPass_preserves env)
+  exact boundedPass_preserves
+    (fun e => behaviorRefines_refl _)
+
+/-- The pipeline succeeds on every program within
+    the bound, and the code it produces has
+    exactly the source behaviour.  The bound is
+    checked after folding, yet the pre-folding
+    bound suffices, by `sSize_foldExpr_le`. -/
+theorem checkedStackPipeline_succeeds
+    (env : List Int) (bound : Nat) (e : SExpr)
+    (hle : sSize e ≤ bound) :
+    ∃ code, checkedStackPipeline bound e =
+        some code ∧
+      stackBehavior env code = srcBehavior env e := by
+  have hfold : sSize (foldExpr e) ≤ bound :=
+    Nat.le_trans (sSize_foldExpr_le e) hle
+  refine ⟨compile (foldExpr e), ?_, ?_⟩
+  · unfold checkedStackPipeline composePass
+    simp only [Option.bind_some]
+    rw [boundedPass_some_of_le hfold]
+    rfl
+  · have h := checkedStackPipeline_preserves env
+      bound e (compile (foldExpr e)) ?_
+    · exact h (by
+        unfold srcBehavior
+        simp)
+    · unfold checkedStackPipeline composePass
+      simp only [Option.bind_some]
+      rw [boundedPass_some_of_le hfold]
+      rfl
+
+/-- Pipeline failure is explicit and produces no
+    code: when the folded program exceeds the
+    bound, the pipeline answer is `none`, and no
+    target program exists whose behaviour could go
+    wrong. -/
+theorem checkedStackPipeline_fails_of_gt
+    (bound : Nat) (e : SExpr)
+    (hgt : bound < sSize (foldExpr e)) :
+    checkedStackPipeline bound e = none := by
+  unfold checkedStackPipeline composePass
+  simp only [Option.bind_some]
+  rw [boundedPass_none_iff.mpr hgt]
+  rfl
+
+/-- Whatever code the pipeline does produce, in
+    any environment, never goes wrong and never
+    diverges: failure is the only alternative to
+    correct code. -/
+theorem checkedStackPipeline_never_wrong
+    (env : List Int) (bound : Nat) (e : SExpr)
+    (code : List Instr)
+    (h : checkedStackPipeline bound e =
+      some code) :
+    stackBehavior env code ≠ .wrong ∧
+    stackBehavior env code ≠ .diverges := by
+  have hbeh := checkedStackPipeline_preserves env
+    bound e code h (by
+      unfold srcBehavior
+      simp)
+  unfold srcBehavior at hbeh
+  rw [hbeh]
+  simp
+
+/- ── Backend agreement, end to end ──
+   The pairwise agreements proved in the backend
+   cores (`backends_agree`,
+   `lysogen_agrees_register`, `llvm_lysogen_agree`)
+   are instances of one fact: every modelled
+   backend, optimized or not, computes the source
+   value.  Stated once, for all five backends
+   together. -/
+
+/-- All five modelled backends agree on every
+    closed fragment program: stack, register,
+    Lysogen x86_64, LLVM emission and AArch64 all
+    produce the source value, so no two backends
+    can disagree with each other on this fragment. -/
+theorem all_backends_agree_closed (e : SExpr)
+    (regs : Nat → Int) :
+    (exec ⟨[], []⟩ (compile e)).stack =
+        [sEval [] e] ∧
+      (execR ⟨[], regs⟩ (compileR e 0 1)).regs 0 =
+        sEval [] e ∧
+      (execX ⟨0, 0, fun _ => 0⟩
+        (compileX e [] 0)).rax = sEval [] e ∧
+      (execL ⟨fun _ => 0, fun _ => 0⟩
+        (compileL e [] 0 1 0)).regs 0 =
+        sEval [] e ∧
+      (execA ⟨0, 0, fun _ => 0⟩
+        (compileA e [] 0)).rax = sEval [] e := by
+  obtain ⟨-, hreg, -⟩ :=
+    compileR_preserves e [] regs 0 1 (by decide)
+  obtain ⟨hx, -⟩ := compileX_preserves e [] [] 0
+    ⟨0, 0, fun _ => 0⟩ rfl (by simp) (by simp)
+  obtain ⟨hl, -, -⟩ := compileL_preserves e [] []
+    0 1 0 ⟨fun _ => 0, fun _ => 0⟩ rfl (by simp)
+    (by decide) (by simp)
+  refine ⟨by rw [compile_program_preserves],
+    hreg,
+    hx, hl, ?_⟩
+  rw [execA_eq_execX_map, compileA_translates]
+  exact hx
+
+/-- The same agreement after optimization: folding
+    first changes none of the five results. -/
+theorem optimized_all_backends_agree_closed
+    (e : SExpr) (regs : Nat → Int) :
+    (exec ⟨[], []⟩ (compile (foldExpr e))).stack =
+        [sEval [] e] ∧
+      (execR ⟨[], regs⟩
+        (compileR (foldExpr e) 0 1)).regs 0 =
+        sEval [] e ∧
+      (execX ⟨0, 0, fun _ => 0⟩
+        (compileX (foldExpr e) [] 0)).rax =
+        sEval [] e ∧
+      (execL ⟨fun _ => 0, fun _ => 0⟩
+        (compileL (foldExpr e) [] 0 1 0)).regs 0 =
+        sEval [] e ∧
+      (execA ⟨0, 0, fun _ => 0⟩
+        (compileA (foldExpr e) [] 0)).rax =
+        sEval [] e := by
+  obtain ⟨h1, h2, h3, h4, h5⟩ :=
+    all_backends_agree_closed (foldExpr e) regs
+  rw [sEval_foldExpr] at h1 h2 h3 h4 h5
+  exact ⟨h1, h2, h3, h4, h5⟩
+
+/-- No modelled backend goes wrong or diverges on
+    a compiled fragment program: each behaviour is
+    termination with the source value.  (The
+    fragment is total; this records that the
+    backends introduce neither failure mode the
+    generic layer allows.) -/
+theorem fragment_backends_never_wrong_or_diverge
+    (e : SExpr) (regs : Nat → Int) :
+    stackBehavior [] (compile e) =
+        .terminates (sEval [] e) ∧
+      regBehavior [] regs (compileR e 0 1) =
+        .terminates (sEval [] e) ∧
+      xBehavior ⟨0, 0, fun _ => 0⟩
+          (compileX e [] 0) =
+        .terminates (sEval [] e) ∧
+      lBehavior ⟨fun _ => 0, fun _ => 0⟩
+          (compileL e [] 0 1 0) =
+        .terminates (sEval [] e) ∧
+      aBehavior ⟨0, 0, fun _ => 0⟩
+          (compileA e [] 0) =
+        .terminates (sEval [] e) := by
+  obtain ⟨hstack, hreg, hx, hl, ha⟩ :=
+    all_backends_agree_closed e regs
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;>
+    simp only [stackBehavior, regBehavior,
+      xBehavior, lBehavior, aBehavior, hstack,
+      hreg, hx, hl, ha]
+
+/-- The running example through the whole
+    composition layer: `let x = 6 in x * 7 - 2`
+    folds, passes a size bound, lowers to the
+    stack backend and behaves as termination with
+    40 — and the AArch64-to-x86_64 pipeline agrees. -/
+theorem composition_pipeline_example :
+    (∃ code, checkedStackPipeline 16
+        (.letIn (.lit 6)
+          (.sub (.mul (.var 0) (.lit 7))
+            (.lit 2))) = some code ∧
+      stackBehavior [] code = .terminates 40) ∧
+    xBehavior ⟨0, 0, fun _ => 0⟩
+        ((compileA (.letIn (.lit 6)
+          (.sub (.mul (.var 0) (.lit 7))
+            (.lit 2))) [] 0).map aToX) =
+      .terminates 40 := by
+  constructor
+  · obtain ⟨code, hcode, hbeh⟩ :=
+      checkedStackPipeline_succeeds [] 16
+        (.letIn (.lit 6)
+          (.sub (.mul (.var 0) (.lit 7))
+            (.lit 2))) (by decide)
+    refine ⟨code, hcode, ?_⟩
+    rw [hbeh]
+    rfl
+  · have h := compileA_then_aToX_preserves
+      (.letIn (.lit 6)
+        (.sub (.mul (.var 0) (.lit 7)) (.lit 2)))
+      ((compileA (.letIn (.lit 6)
+        (.sub (.mul (.var 0) (.lit 7))
+          (.lit 2))) [] 0).map aToX) ?_ ?_
+    · rw [h]
+      rfl
+    · unfold composePass
+      rfl
+    · unfold srcBehavior
+      simp
+
 end XPhageCore
