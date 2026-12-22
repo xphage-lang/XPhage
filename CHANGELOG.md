@@ -25,6 +25,52 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: full-surface lowering — the
+  modelled surface statement layer (assign,
+  plain/acquire reads, plain/release writes,
+  sequencing, value-dependent if/else, bounded
+  repeat, acquire/release/acq-rel fences,
+  structured spawn/join) now lowers to a core
+  form and the lowering is proved to preserve
+  semantics in both directions (simulation and
+  behaviour refinement, Leroy, CACM 2009;
+  refinement as the correctness relation,
+  Pnueli, Siegel & Singerman, TACAS 1998;
+  values named before use, Flanagan et al.,
+  PLDI 1993): writes and branches move their
+  expression into a reserved scratch register
+  first so core stores/branches read only a
+  register, sequencing becomes a flat block,
+  bounded repeat unrolls to a block of exactly
+  that many copies, access modes are typed
+  fields of the core syntax (no relaxed or SC
+  access can be written), every surface run
+  lowers to a core run with the same final
+  memory and mapped trace exactly the surface
+  trace (thread, location, value, kind and
+  mode preserved access by access), every core
+  run of a lowered program comes from a
+  surface run with the same trace and final
+  memory so lowering adds and removes no
+  observable behaviour, registers agree
+  outside the scratch register for programs
+  that never read it, and the mapped lowered
+  trace feeds the candidate-graph translation
+  to the same graph.  Modelled fragment only:
+  no parser or semantic analysis yet shows the
+  real front end produces this statement shape
+  or reserves the scratch register, aggregates,
+  calls, locks, RMW statements and unbounded
+  loops are absent, the core form is a
+  statement-level IR — the real optimization
+  pipeline, register allocation beyond the one
+  scratch, assembling and linking are not
+  modelled and the arithmetic backends are not
+  yet composed with this lowering — and
+  spawn/join stays structured with no
+  interleaving/scheduling; not a
+  whole-language or Rust-level claim, and the
+  limitations section stays — with no `sorry`.
 - Formal core: plain-location discipline
   derivation — the guarded plain package's
   graph hypothesis is now derived from a
