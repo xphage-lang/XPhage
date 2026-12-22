@@ -32761,4 +32761,571 @@ theorem semRun_one_permit {a b n' : Nat} :
       cases h1 with
       | p hpos _ => omega
 
+/- ── Unbounded loops + divergence core ──
+
+   The operational section above has only the
+   bounded `repeatN`: every statement there has
+   runs, and there is no notion of a program
+   that never finishes.  This section adds the
+   unbounded `while` over the same fragment and
+   the divergence judgement that goes with it.
+
+   Primary sources for the shape.  Xavier Leroy
+   & Hervé Grall, "Coinductive big-step
+   operational semantics", Information and
+   Computation 207(2), 2009: big-step semantics
+   describe diverging evaluations by reading
+   the rules coinductively, complementing the
+   inductive terminating judgement; the two
+   judgements together are equivalent to the
+   small-step account.  Patrick Cousot & Radhia
+   Cousot, "Inductive definitions, semantics
+   and abstract interpretation", POPL 1992, for
+   the inductive/coinductive pair itself: least
+   fixpoint for termination, greatest for
+   divergence.  Sandrine Blazy & Xavier Leroy,
+   "Mechanized semantics for the Clight subset
+   of the C language", Journal of Automated
+   Reasoning 43, 2009: a realistic verified
+   compiler's big-step semantics observes both
+   terminating and diverging executions, with
+   the loop rules in exactly the exit/step form
+   used below.  C. A. R. Hoare, "An axiomatic
+   basis for computer programming", CACM
+   12(10), 1969, and Edsger W. Dijkstra, "A
+   Discipline of Programming", 1976, for the
+   variant: a loop terminates when a natural
+   measure strictly decreases on every
+   iteration.  The rules and proofs are written
+   in this file's own style; no code is taken
+   from those works.  One honest deviation:
+   Lean 4 has no general coinductive predicate,
+   so divergence is stated in the approximation
+   form — arbitrarily long finite prefixes,
+   each ending with the condition still true —
+   which is the fuel/bounded-interpreter face
+   of the same judgement, not the coinductive
+   derivation itself.
+
+   Model.  `LoopStmt` wraps the operational
+   fragment (`op`), sequencing and if/else, and
+   adds `while e body`.  `LoopRun` is the
+   inductive terminating judgement: exit when
+   the condition evaluates to 0, step by running
+   the body and then the loop again when it does
+   not.  `WhileIter n` counts iterations: a
+   terminating run is exactly some finite
+   iteration count followed by exit.
+   `WhilePrefix n` is `n` iterations performed
+   with the condition still true at the head;
+   `WhileDiverges` says prefixes of every
+   length exist.  Reads still observe arbitrary
+   values (candidate generation), so a loop
+   whose body reads can both terminate and
+   diverge as different candidates; exclusivity
+   is proved only for deterministic bodies
+   (`LoopDet`: no reads anywhere), where runs
+   are proved deterministic first.
+
+   What is proved: terminating while runs are
+   exactly finite iteration counts, in both
+   directions; exit and step inversion; every
+   access in a loop trace carries the thread id
+   and is never a fence, relaxed or SC access
+   (reusing `opRun_trace_tid`); divergence from
+   an invariant (condition always true, body
+   always runnable preserving the invariant),
+   with `while 1 skip` diverging; prefixes
+   truncate to any smaller length and compose
+   with a terminating continuation; variant
+   termination from a strictly decreasing
+   natural measure; determinism of read-free
+   operational and loop statements; for a
+   deterministic body, divergence and
+   termination exclude each other; the
+   flag-clearing loop terminates in at most one
+   iteration and does not diverge; and the
+   flag-reading loop both terminates and
+   diverges as candidates, so the determinism
+   hypothesis is really needed.
+
+   Honest scope.  This is the modelled fragment
+   only: divergence is the approximation form,
+   not a coinductive derivation, and no infinite
+   trace is constructed — prefixes are finite
+   lists, so nothing here characterises the
+   infinite observable behaviour of a diverging
+   program.  There is no break/continue, no
+   loop over the concurrent layer (fences,
+   spawn/join and locks inside a loop body are
+   not modelled), no interleaving of a diverging
+   thread with others, and no fairness or
+   progress claim.  The real lexer/grammar,
+   ownership semantic analysis and fuller
+   optimization (copy propagation, SCCP through
+   joins, LICM, scheduling) remain unmodelled.
+   No whole-language or Rust-level claim is
+   made; the limitations section stays. -/
+
+/-- Loop statements: the operational fragment
+    plus sequencing, if/else and unbounded
+    `while`. -/
+inductive LoopStmt where
+  | op (s : OpStmt)
+  | seq (s1 s2 : LoopStmt)
+  | ifElse (e : OpExpr) (s1 s2 : LoopStmt)
+  | while (e : OpExpr) (body : LoopStmt)
+  deriving DecidableEq, Repr
+
+/-- Terminating runs of loop statements, the
+    inductive big-step judgement. -/
+inductive LoopRun (tid : Nat) :
+    LoopStmt → OpRegs → OpMem → List SurfAccess → OpRegs → OpMem → Prop where
+  | op {s : OpStmt} {regs regs' : OpRegs} {mem mem' : OpMem}
+      {trace : List SurfAccess} :
+      OpRun tid s regs mem trace regs' mem' →
+      LoopRun tid (.op s) regs mem trace regs' mem'
+  | seq {s1 s2 : LoopStmt} {regs regs1 regs2 : OpRegs}
+      {mem mem1 mem2 : OpMem} {t1 t2 : List SurfAccess} :
+      LoopRun tid s1 regs mem t1 regs1 mem1 →
+      LoopRun tid s2 regs1 mem1 t2 regs2 mem2 →
+      LoopRun tid (.seq s1 s2) regs mem (t1 ++ t2) regs2 mem2
+  | ifThen {e : OpExpr} {s1 s2 : LoopStmt}
+      {regs regs' : OpRegs} {mem mem' : OpMem} {trace : List SurfAccess} :
+      opEval regs e ≠ 0 → LoopRun tid s1 regs mem trace regs' mem' →
+      LoopRun tid (.ifElse e s1 s2) regs mem trace regs' mem'
+  | ifElseBranch {e : OpExpr} {s1 s2 : LoopStmt}
+      {regs regs' : OpRegs} {mem mem' : OpMem} {trace : List SurfAccess} :
+      opEval regs e = 0 → LoopRun tid s2 regs mem trace regs' mem' →
+      LoopRun tid (.ifElse e s1 s2) regs mem trace regs' mem'
+  | whileExit {e : OpExpr} {body : LoopStmt}
+      {regs : OpRegs} {mem : OpMem} :
+      opEval regs e = 0 →
+      LoopRun tid (.while e body) regs mem [] regs mem
+  | whileStep {e : OpExpr} {body : LoopStmt}
+      {regs regs1 regs2 : OpRegs} {mem mem1 mem2 : OpMem}
+      {t1 t2 : List SurfAccess} :
+      opEval regs e ≠ 0 →
+      LoopRun tid body regs mem t1 regs1 mem1 →
+      LoopRun tid (.while e body) regs1 mem1 t2 regs2 mem2 →
+      LoopRun tid (.while e body) regs mem (t1 ++ t2) regs2 mem2
+
+/-- Exactly `n` iterations, then exit. -/
+inductive WhileIter (tid : Nat) (e : OpExpr) (body : LoopStmt) :
+    Nat → OpRegs → OpMem → List SurfAccess → OpRegs → OpMem → Prop where
+  | zero {regs : OpRegs} {mem : OpMem} :
+      opEval regs e = 0 → WhileIter tid e body 0 regs mem [] regs mem
+  | succ {n : Nat} {regs regs1 regs2 : OpRegs}
+      {mem mem1 mem2 : OpMem} {t1 t2 : List SurfAccess} :
+      opEval regs e ≠ 0 →
+      LoopRun tid body regs mem t1 regs1 mem1 →
+      WhileIter tid e body n regs1 mem1 t2 regs2 mem2 →
+      WhileIter tid e body (n + 1) regs mem (t1 ++ t2) regs2 mem2
+
+theorem whileIter_to_loopRun {tid : Nat} {e : OpExpr} {body : LoopStmt}
+    {n : Nat} {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : WhileIter tid e body n regs mem trace regs' mem') :
+    LoopRun tid (.while e body) regs mem trace regs' mem' := by
+  induction h with
+  | zero h0 => exact .whileExit h0
+  | succ hne hbody _ ih => exact .whileStep hne hbody ih
+
+theorem loopRun_while_to_iter {tid : Nat} {e : OpExpr} {body : LoopStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem} {trace : List SurfAccess}
+    (h : LoopRun tid (.while e body) regs mem trace regs' mem') :
+    ∃ n, WhileIter tid e body n regs mem trace regs' mem' := by
+  obtain ⟨s, hs, h'⟩ : ∃ s, s = .while e body ∧
+      LoopRun tid s regs mem trace regs' mem' := ⟨_, rfl, h⟩
+  induction h' with
+  | op h => cases hs
+  | seq h1 h2 ih1 ih2 => cases hs
+  | ifThen hne h ih => cases hs
+  | ifElseBranch h0 h ih => cases hs
+  | whileExit h0 =>
+      injection hs with he hb; subst he; subst hb
+      exact ⟨0, .zero h0⟩
+  | whileStep hne hbody hrest ihbody ihrest =>
+      injection hs with he hb; subst he; subst hb
+      obtain ⟨n, hn⟩ := ihrest hrest rfl
+      exact ⟨n + 1, .succ hne hbody hn⟩
+
+theorem loopRun_while_iff_iter {tid : Nat} {e : OpExpr} {body : LoopStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem} {trace : List SurfAccess} :
+    LoopRun tid (.while e body) regs mem trace regs' mem' ↔
+    ∃ n, WhileIter tid e body n regs mem trace regs' mem' :=
+  ⟨loopRun_while_to_iter, fun ⟨_, h⟩ => whileIter_to_loopRun h⟩
+
+/-- Every access a loop run emits belongs to the
+    running thread and is never a fence, relaxed
+    or SC access, as for operational runs. -/
+theorem loopRun_trace_tid {tid : Nat} {s : LoopStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : LoopRun tid s regs mem trace regs' mem') :
+    ∀ a ∈ trace,
+      surfTid a = tid ∧ surfKind a ≠ .fence ∧
+      surfMode a ≠ .relaxed ∧ surfMode a ≠ .sc := by
+  induction h with
+  | op ha => exact opRun_trace_tid ha
+  | seq _ _ ih1 ih2 =>
+      intro a ha
+      rcases List.mem_append.mp ha with ha | ha
+      · exact ih1 a ha
+      · exact ih2 a ha
+  | ifThen _ _ ih => exact ih
+  | ifElseBranch _ _ ih => exact ih
+  | whileExit _ => intro a ha; simp at ha
+  | whileStep _ _ _ ih1 ih2 =>
+      intro a ha
+      rcases List.mem_append.mp ha with ha | ha
+      · exact ih1 a ha
+      · exact ih2 a ha
+
+theorem loopRun_while_exit_inv {tid : Nat} {e : OpExpr} {body : LoopStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem} {trace : List SurfAccess}
+    (h0 : opEval regs e = 0)
+    (h : LoopRun tid (.while e body) regs mem trace regs' mem') :
+    trace = [] ∧ regs' = regs ∧ mem' = mem := by
+  cases h with
+  | whileExit _ => exact ⟨rfl, rfl, rfl⟩
+  | whileStep hne _ _ => exact absurd h0 hne
+
+theorem loopRun_while_step_inv {tid : Nat} {e : OpExpr} {body : LoopStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem} {trace : List SurfAccess}
+    (hne : opEval regs e ≠ 0)
+    (h : LoopRun tid (.while e body) regs mem trace regs' mem') :
+    ∃ t1 regs1 mem1 t2,
+      trace = t1 ++ t2 ∧
+      LoopRun tid body regs mem t1 regs1 mem1 ∧
+      LoopRun tid (.while e body) regs1 mem1 t2 regs' mem' := by
+  cases h with
+  | whileExit h0 => exact absurd h0 hne
+  | whileStep _ hbody hrest => exact ⟨_, _, _, _, rfl, hbody, hrest⟩
+
+/-- `n` iterations performed and the condition
+    still true at the loop head: a finite prefix
+    of a possibly diverging execution. -/
+inductive WhilePrefix (tid : Nat) (e : OpExpr) (body : LoopStmt) :
+    Nat → OpRegs → OpMem → List SurfAccess → OpRegs → OpMem → Prop where
+  | zero {regs : OpRegs} {mem : OpMem} :
+      opEval regs e ≠ 0 → WhilePrefix tid e body 0 regs mem [] regs mem
+  | succ {n : Nat} {regs regs1 regs2 : OpRegs}
+      {mem mem1 mem2 : OpMem} {t1 t2 : List SurfAccess} :
+      opEval regs e ≠ 0 →
+      LoopRun tid body regs mem t1 regs1 mem1 →
+      WhilePrefix tid e body n regs1 mem1 t2 regs2 mem2 →
+      WhilePrefix tid e body (n + 1) regs mem (t1 ++ t2) regs2 mem2
+
+/-- Divergence, approximation form: arbitrarily
+    long finite prefixes, each ending with the
+    condition still true. -/
+def WhileDiverges (tid : Nat) (e : OpExpr) (body : LoopStmt)
+    (regs : OpRegs) (mem : OpMem) : Prop :=
+  ∀ n, ∃ trace regs' mem',
+    WhilePrefix tid e body n regs mem trace regs' mem'
+
+theorem whilePrefix_cond {tid : Nat} {e : OpExpr} {body : LoopStmt}
+    {n : Nat} {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : WhilePrefix tid e body n regs mem trace regs' mem') :
+    opEval regs' e ≠ 0 := by
+  induction h with
+  | zero hne => exact hne
+  | succ _ _ _ ih => exact ih
+
+theorem whileDiverges_of_invariant {tid : Nat} {e : OpExpr} {body : LoopStmt}
+    (P : OpRegs → OpMem → Prop) {regs : OpRegs} {mem : OpMem}
+    (hP : P regs mem)
+    (hcond : ∀ r m, P r m → opEval r e ≠ 0)
+    (hstep : ∀ r m, P r m → ∃ trace r' m',
+      LoopRun tid body r m trace r' m' ∧ P r' m') :
+    WhileDiverges tid e body regs mem := by
+  intro n
+  induction n generalizing regs mem with
+  | zero => exact ⟨[], regs, mem, .zero (hcond regs mem hP)⟩
+  | succ n ih =>
+      obtain ⟨t1, r1, m1, hbody, hP1⟩ := hstep regs mem hP
+      obtain ⟨t2, r2, m2, hpre⟩ := ih hP1
+      exact ⟨t1 ++ t2, r2, m2,
+        .succ (hcond regs mem hP) hbody hpre⟩
+
+theorem while_true_skip_diverges {tid : Nat} {regs : OpRegs} {mem : OpMem} :
+    WhileDiverges tid (.lit 1) (.op .skip) regs mem := by
+  apply whileDiverges_of_invariant (fun _ _ => True) trivial
+  · intro r m _; simp [opEval]
+  · intro r m _
+    exact ⟨[], r, m, .op .skip, trivial⟩
+
+/-- A statement with no reads: its runs cannot
+    observe arbitrary values, so they are
+    deterministic. -/
+inductive OpDet : OpStmt → Prop where
+  | skip : OpDet .skip
+  | assign {r : Nat} {e : OpExpr} : OpDet (.assign r e)
+  | plainWrite {loc : Nat} {e : OpExpr} : OpDet (.plainWrite loc e)
+  | releaseWrite {loc : Nat} {e : OpExpr} : OpDet (.releaseWrite loc e)
+  | seq {s1 s2 : OpStmt} : OpDet s1 → OpDet s2 → OpDet (.seq s1 s2)
+  | ifElse {e : OpExpr} {s1 s2 : OpStmt} :
+      OpDet s1 → OpDet s2 → OpDet (.ifElse e s1 s2)
+  | repeatN {n : Nat} {s : OpStmt} : OpDet s → OpDet (.repeatN n s)
+
+theorem opRun_det {tid : Nat} {s : OpStmt} (hdet : OpDet s)
+    {regs : OpRegs} {mem : OpMem}
+    {t1 t2 : List SurfAccess} {regs1 regs2 : OpRegs} {mem1 mem2 : OpMem}
+    (h1 : OpRun tid s regs mem t1 regs1 mem1)
+    (h2 : OpRun tid s regs mem t2 regs2 mem2) :
+    t1 = t2 ∧ regs1 = regs2 ∧ mem1 = mem2 := by
+  induction h1 generalizing t2 regs2 mem2 with
+  | skip => cases h2; exact ⟨rfl, rfl, rfl⟩
+  | assign => cases h2; exact ⟨rfl, rfl, rfl⟩
+  | plainWrite => cases h2; exact ⟨rfl, rfl, rfl⟩
+  | plainRead => cases hdet
+  | acquireRead => cases hdet
+  | releaseWrite => cases h2; exact ⟨rfl, rfl, rfl⟩
+  | seq ha hb iha ihb =>
+      cases hdet with
+      | seq hd1 hd2 =>
+          cases h2 with
+          | seq hc hd =>
+              obtain ⟨rfl, rfl, rfl⟩ := iha hd1 hc
+              obtain ⟨rfl, rfl, rfl⟩ := ihb hd2 hd
+              exact ⟨rfl, rfl, rfl⟩
+  | ifThen hne ha iha =>
+      cases hdet with
+      | ifElse hd1 hd2 =>
+          cases h2 with
+          | ifThen _ hc =>
+              exact iha hd1 hc
+          | ifElseBranch h0 _ => exact absurd h0 hne
+  | ifElseBranch h0 ha iha =>
+      cases hdet with
+      | ifElse hd1 hd2 =>
+          cases h2 with
+          | ifThen hne _ => exact absurd h0 hne
+          | ifElseBranch _ hc =>
+              exact iha hd2 hc
+  | repeatZero => cases h2; exact ⟨rfl, rfl, rfl⟩
+  | repeatSucc ha hb iha ihb =>
+      cases hdet with
+      | repeatN hd =>
+          cases h2 with
+          | repeatSucc hc hd' =>
+              obtain ⟨rfl, rfl, rfl⟩ := iha hd hc
+              obtain ⟨rfl, rfl, rfl⟩ := ihb (OpDet.repeatN hd) hd'
+              exact ⟨rfl, rfl, rfl⟩
+
+inductive LoopDet : LoopStmt → Prop where
+  | op {s : OpStmt} : OpDet s → LoopDet (.op s)
+  | seq {s1 s2 : LoopStmt} : LoopDet s1 → LoopDet s2 → LoopDet (.seq s1 s2)
+  | ifElse {e : OpExpr} {s1 s2 : LoopStmt} :
+      LoopDet s1 → LoopDet s2 → LoopDet (.ifElse e s1 s2)
+  | while {e : OpExpr} {body : LoopStmt} :
+      LoopDet body → LoopDet (.while e body)
+
+theorem loopRun_det {tid : Nat} {s : LoopStmt} (hdet : LoopDet s)
+    {regs : OpRegs} {mem : OpMem}
+    {t1 t2 : List SurfAccess} {regs1 regs2 : OpRegs} {mem1 mem2 : OpMem}
+    (h1 : LoopRun tid s regs mem t1 regs1 mem1)
+    (h2 : LoopRun tid s regs mem t2 regs2 mem2) :
+    t1 = t2 ∧ regs1 = regs2 ∧ mem1 = mem2 := by
+  induction h1 generalizing t2 regs2 mem2 with
+  | op ha =>
+      cases hdet with
+      | op hd =>
+          cases h2 with
+          | op hb => exact opRun_det hd ha hb
+  | seq ha hb iha ihb =>
+      cases hdet with
+      | seq hd1 hd2 =>
+          cases h2 with
+          | seq hc hd =>
+              obtain ⟨rfl, rfl, rfl⟩ := iha hd1 hc
+              obtain ⟨rfl, rfl, rfl⟩ := ihb hd2 hd
+              exact ⟨rfl, rfl, rfl⟩
+  | ifThen hne ha iha =>
+      cases hdet with
+      | ifElse hd1 hd2 =>
+          cases h2 with
+          | ifThen _ hc => exact iha hd1 hc
+          | ifElseBranch h0 _ => exact absurd h0 hne
+  | ifElseBranch h0 ha iha =>
+      cases hdet with
+      | ifElse hd1 hd2 =>
+          cases h2 with
+          | ifThen hne _ => exact absurd h0 hne
+          | ifElseBranch _ hc => exact iha hd2 hc
+  | whileExit h0 =>
+      cases h2 with
+      | whileExit _ => exact ⟨rfl, rfl, rfl⟩
+      | whileStep hne _ _ => exact absurd h0 hne
+  | whileStep hne ha hb iha ihb =>
+      cases hdet with
+      | «while» hd =>
+          cases h2 with
+          | whileExit h0 => exact absurd h0 hne
+          | whileStep _ hc hd' =>
+              obtain ⟨rfl, rfl, rfl⟩ := iha hd hc
+              obtain ⟨rfl, rfl, rfl⟩ :=
+                ihb (LoopDet.while hd) hd'
+              exact ⟨rfl, rfl, rfl⟩
+
+/-- For a deterministic body, divergence and
+    termination exclude each other: a prefix
+    longer than the terminating iteration count
+    cannot exist. -/
+theorem while_not_diverges_of_iter_det {tid : Nat}
+    {e : OpExpr} {body : LoopStmt} (hdet : LoopDet body)
+    {n : Nat} {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (hiter : WhileIter tid e body n regs mem trace regs' mem') :
+    ¬ WhileDiverges tid e body regs mem := by
+  induction hiter with
+  | zero h0 =>
+      intro hdiv
+      obtain ⟨t, r, m, hpre⟩ := hdiv 1
+      cases hpre with
+      | succ hne _ _ => exact hne h0
+  | succ hne hbody _ ih =>
+      intro hdiv
+      apply ih
+      intro k
+      obtain ⟨t, r, m, hpre⟩ := hdiv (k + 1)
+      cases hpre with
+      | succ _ hbody' hpre' =>
+          obtain ⟨rfl, rfl, rfl⟩ := loopRun_det hdet hbody hbody'
+          exact ⟨_, _, _, hpre'⟩
+
+theorem while_diverges_not_terminates_det {tid : Nat}
+    {e : OpExpr} {body : LoopStmt} (hdet : LoopDet body)
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (hdiv : WhileDiverges tid e body regs mem) :
+    ¬ LoopRun tid (.while e body) regs mem trace regs' mem' := by
+  intro hrun
+  obtain ⟨n, hiter⟩ := loopRun_while_to_iter hrun
+  exact while_not_diverges_of_iter_det hdet hiter hdiv
+
+/-- Variant termination: if every iteration from
+    a condition-true state can run the body to a
+    strictly smaller measure, the loop terminates. -/
+theorem while_terminates_of_variant {tid : Nat}
+    {e : OpExpr} {body : LoopStmt}
+    (measure : OpRegs → OpMem → Nat)
+    (hstep : ∀ r m, opEval r e ≠ 0 →
+      ∃ trace r' m', LoopRun tid body r m trace r' m' ∧
+        measure r' m' < measure r m)
+    (regs : OpRegs) (mem : OpMem) :
+    ∃ trace regs' mem',
+      LoopRun tid (.while e body) regs mem trace regs' mem' := by
+  induction h : measure regs mem using Nat.strongRecOn
+      generalizing regs mem with
+  | _ k ih =>
+      by_cases hcond : opEval regs e = 0
+      · exact ⟨[], regs, mem, .whileExit hcond⟩
+      · obtain ⟨t1, r1, m1, hbody, hlt⟩ := hstep regs mem hcond
+        obtain ⟨t2, r2, m2, hrest⟩ :=
+          ih (measure r1 m1) (by omega) r1 m1 rfl
+        exact ⟨t1 ++ t2, r2, m2, .whileStep hcond hbody hrest⟩
+
+/-- Prefixes truncate: a prefix of length `n`
+    contains a prefix of every smaller length. -/
+theorem whilePrefix_truncate {tid : Nat} {e : OpExpr} {body : LoopStmt}
+    {n : Nat} {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : WhilePrefix tid e body n regs mem trace regs' mem')
+    {k : Nat} (hk : k ≤ n) :
+    ∃ trace' regs'' mem'',
+      WhilePrefix tid e body k regs mem trace' regs'' mem'' := by
+  induction h generalizing k with
+  | zero hne =>
+      have : k = 0 := by omega
+      subst this
+      exact ⟨[], _, _, .zero hne⟩
+  | succ hne hbody _ ih =>
+      cases k with
+      | zero => exact ⟨[], _, _, .zero hne⟩
+      | succ k =>
+          obtain ⟨t2, r2, m2, hpre⟩ := ih (k := k) (by omega)
+          exact ⟨_, r2, m2, .succ hne hbody hpre⟩
+
+/-- Iteration counts add: `n` iterations followed
+    by a terminating run compose. -/
+theorem whileIter_append_run {tid : Nat} {e : OpExpr} {body : LoopStmt}
+    {n : Nat} {regs regs1 regs2 : OpRegs}
+    {mem mem1 mem2 : OpMem} {t1 t2 : List SurfAccess}
+    (hpre : WhilePrefix tid e body n regs mem t1 regs1 mem1)
+    (hrun : LoopRun tid (.while e body) regs1 mem1 t2 regs2 mem2) :
+    LoopRun tid (.while e body) regs mem (t1 ++ t2) regs2 mem2 := by
+  induction hpre generalizing t2 regs2 mem2 with
+  | zero _ =>
+      simpa using hrun
+  | succ hne hbody _ ih =>
+      have hrest := ih hrun
+      rw [List.append_assoc]
+      exact .whileStep hne hbody hrest
+
+/-- Concrete loop: clear the flag register and
+    the loop exits after one iteration, from any
+    starting flag value. -/
+theorem while_clear_flag_terminates {tid : Nat}
+    {regs : OpRegs} {mem : OpMem} :
+    LoopRun tid
+      (.while (.reg 0) (.op (.assign 0 (.lit 0))))
+      regs mem [] (opUpdate regs 0 0) mem := by
+  by_cases h : regs 0 = 0
+  · have hupd : opUpdate regs 0 0 = regs := by
+      funext x
+      by_cases hx : x = 0
+      · subst hx; simp [opUpdate, h]
+      · simp [opUpdate, hx]
+    rw [hupd]
+    exact .whileExit (by simp [opEval, h])
+  · have hstep : LoopRun tid (.while (.reg 0)
+        (.op (.assign 0 (.lit 0)))) regs mem
+        ([] ++ []) (opUpdate regs 0 0) mem := by
+      apply LoopRun.whileStep
+      · simp [opEval, h]
+      · exact .op .assign
+      · apply LoopRun.whileExit
+        simp [opEval, opUpdate]
+    simpa using hstep
+
+/-- The flag-clearing loop does not diverge: its
+    body is deterministic and it terminates. -/
+theorem while_clear_flag_not_diverges {tid : Nat}
+    {regs : OpRegs} {mem : OpMem} :
+    ¬ WhileDiverges tid (.reg 0) (.op (.assign 0 (.lit 0)))
+      regs mem :=
+  fun hdiv =>
+    while_diverges_not_terminates_det (.op .assign) hdiv
+      while_clear_flag_terminates
+
+/-- With a reading body, termination and
+    divergence coexist as candidates: the flag
+    read may observe 0 (exit after one iteration)
+    or keep observing 1 (diverge).  Exclusivity
+    above really needs determinism. -/
+theorem while_flag_read_both {tid : Nat}
+    {regs : OpRegs} {mem : OpMem} (h : regs 0 ≠ 0) :
+    (∃ trace regs' mem',
+      LoopRun tid (.while (.reg 0) (.op (.acquireRead 7 0)))
+        regs mem trace regs' mem') ∧
+    WhileDiverges tid (.reg 0) (.op (.acquireRead 7 0))
+      regs mem := by
+  constructor
+  · refine ⟨[.acquireRead tid 7 0] ++ [], opUpdate regs 0 0, mem, ?_⟩
+    apply LoopRun.whileStep
+    · simp [opEval, h]
+    · exact .op .acquireRead
+    · apply LoopRun.whileExit
+      simp [opEval, opUpdate]
+  · apply whileDiverges_of_invariant
+      (fun r _ => r 0 ≠ 0) h
+    · intro r m hr; simp [opEval, hr]
+    · intro r m _
+      refine ⟨[.acquireRead tid 7 1], opUpdate r 0 1, m,
+        .op .acquireRead, ?_⟩
+      simp [opUpdate]
+
 end XPhageCore
