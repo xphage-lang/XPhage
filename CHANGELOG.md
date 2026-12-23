@@ -25,6 +25,26 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: behavioural refinement of the
+  lexer — the modelled lexer's token streams
+  are pinned on a seven-input corpus in Lean,
+  and `make check-formal` now also runs
+  `tests/formal/check_lex_behaviour.py`, which
+  compiles a driver around the real C++ lexer
+  (`tests/formal/lex_driver.cpp`) and checks it
+  produces exactly those streams, kind, value
+  and suffix, on exactly those inputs (Leroy,
+  CACM 2009, refinement by differential testing;
+  Pratt, POPL 1973, maximal munch): keyword
+  against longer identifier, the ~link token,
+  comments, operator maximal munch, suffixed
+  and radix literals, strings, f-strings, char
+  literals, tuple indices.  Corpus differential
+  only, not a proof over all inputs; positions,
+  error recovery and parser/analyser behaviour
+  remain unrefined.  Not a whole-language or
+  Rust-level claim — the limitations section
+  stays, with no `sorry`.
 - Formal core: SSA form and phi nodes for
   SCCP — versioned names (register, version)
   with a lattice value per version (Cytron,

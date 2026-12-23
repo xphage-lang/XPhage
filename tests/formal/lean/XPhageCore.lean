@@ -42987,4 +42987,85 @@ example :
   simp [ssaPhi, sccpMeet]
 
 
+
+/- ── Behavioural refinement: lexer corpus ──
+
+   Table refinement (above) shows the modelled
+   tables agree with the C++ tables; it does not
+   show the C++ lexer tokenises as the model
+   does.  This section pins the modelled lexer's
+   behaviour on a corpus — whole token streams,
+   kind, value and suffix — and
+   `tests/formal/check_lex_behaviour.py`, run by
+   `make check-formal`, compiles a driver around
+   the real C++ lexer
+   (`tests/formal/lex_driver.cpp`) and checks it
+   produces exactly these streams on exactly
+   these inputs.  The two pins are the same
+   corpus in two languages; either side changing
+   alone fails one of the checks.
+
+   Primary sources for the shape.  Leroy, CACM
+   2009 (CompCert), cited above, for refinement
+   as the relation between model and
+   implementation — here the behavioural
+   fragment of that relation, by differential
+   testing rather than proof about the C++ code,
+   the same substitute the formal core already
+   runs for the real backends.  Pratt, POPL
+   1973, cited above, and the maximal-munch
+   discipline the modelled lexer proves: the
+   corpus is chosen where maximal munch bites —
+   keyword against longer identifier, three-
+   character operators, the tuple-index number
+   rule after a dot.
+
+   Honest scope.  A corpus differential is not a
+   proof over all inputs: seven inputs covering
+   keyword/identifier maximal munch, the ~link
+   token, line and block comments, operator
+   maximal munch, integer/float literals with
+   suffixes, radix literals, strings, f-strings,
+   char literals and tuple indices.  Positions,
+   error recovery, parser and analyser behaviour
+   remain unrefined, as do the remaining
+   diagnostic codes.  No whole-language or
+   Rust-level claim is made; the limitations
+   section stays. -/
+
+example :
+    lexSource "pulse main() -> int { shadow x = 42i32; beam x + 1; }" =
+      [.keyword "pulse", .ident "main", .op "(", .op ")", .op "->", .keyword "int", .op "{", .keyword "shadow", .ident "x", .op "=", .intLit "42" "i32", .op ";", .keyword "beam", .ident "x", .op "+", .intLit "1" "", .op ";", .op "}", .eof] := by
+  decide
+
+example :
+    lexSource "pulsex ~link \"net\" // hi\n/* block */ 3.14f32 0xFFu8 <<= |>" =
+      [.ident "pulsex", .link, .stringLit "net", .floatLit "3.14" "f32", .intLit "255" "u8", .op "<<=", .op "|>", .eof] := by
+  decide
+
+example :
+    lexSource "a <<= 2 b -> c d => e f :: g h .. i j |> k" =
+      [.ident "a", .op "<<=", .intLit "2" "", .ident "b", .op "->", .ident "c", .ident "d", .op "=>", .ident "e", .ident "f", .op "::", .ident "g", .ident "h", .op "..", .ident "i", .ident "j", .op "|>", .ident "k", .eof] := by
+  decide
+
+example :
+    lexSource "42 42i32 3.14 1e5 0b101 0o17" =
+      [.intLit "42" "", .intLit "42" "i32", .floatLit "3.14" "", .floatLit "1e5" "", .intLit "5" "", .intLit "0" "", .ident "o17", .eof] := by
+  decide
+
+example :
+    lexSource "\"hi\" f\"yo {x}\" 'a'" =
+      [.stringLit "hi", .fstringLit "yo {x}", .charLit 97, .eof] := by
+  decide
+
+example :
+    lexSource "shadow shadowx int intx true null" =
+      [.keyword "shadow", .ident "shadowx", .keyword "int", .ident "intx", .keyword "true", .keyword "null", .eof] := by
+  decide
+
+example :
+    lexSource "x.0.0 y.5" =
+      [.ident "x", .op ".", .intLit "0" "", .op ".", .intLit "0" "", .ident "y", .op ".", .intLit "5" "", .eof] := by
+  decide
+
 end XPhageCore

@@ -1114,6 +1114,22 @@ What this is not:
   parser or analyser behave as the model does
   beyond these tables, and it is not a
   whole-language claim.
+  Behavioural refinement goes one step past the
+  tables for the lexer: the modelled lexer's
+  token streams are pinned on a seven-input
+  corpus in Lean, and `make check-formal` runs
+  `tests/formal/check_lex_behaviour.py`, which
+  compiles a driver around the real C++ lexer
+  and checks it produces exactly those streams
+  on exactly those inputs — maximal munch where
+  it bites (keyword against longer identifier,
+  three-character operators, tuple indices),
+  comments, suffixed and radix literals,
+  strings, f-strings and char literals.  A
+  corpus differential, not a proof over all
+  inputs; positions, error recovery and
+  parser/analyser behaviour remain unrefined,
+  and this is not a whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 
