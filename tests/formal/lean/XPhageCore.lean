@@ -38527,5 +38527,910 @@ example :
     copyAssignEnv, copyKill, cpOp, cpExpr,
     constUpdate, exprConst]
 
+/- ── Dead-assignment elimination ──
+
+   The copy-propagation section above keeps the
+   copy assignment itself, and its honest-scope
+   note names why: final registers are
+   observable in this model, so under the exact
+   observation (same trace, same final
+   registers, same final memory) a dead
+   assignment is not removable.  This section
+   makes the observation weakening explicit
+   and proves the pass under it: a backward
+   liveness analysis computes, for a given
+   live-out set, the registers whose incoming
+   values the statement may still read, and an
+   assignment whose target is not live-out is
+   replaced by `skip`.  Writes, reads,
+   acquire reads and release writes are never
+   removed — they are the observable trace —
+   and neither are branch conditions.  The
+   preserved observation is: same trace, same
+   final memory, and the same value in every
+   live-out register; dead registers may
+   differ, which is exactly the freedom the
+   pass uses.
+
+   Primary sources for the shape.  Gary A.
+   Kildall, "A unified approach to global
+   program optimization", POPL 1973, cited
+   above: liveness is the backward instance of
+   that framework — facts flow from a
+   statement's successors to its entry, an
+   assignment kills its target and generates
+   the registers its right-hand side uses, and
+   at a merge the pool is the union of the
+   pools on the outgoing paths, since a
+   register live on either path is live
+   before the branch.  The pass below is that
+   shape at fragment scale: `liveIn` is the
+   backward transfer function and `dae`
+   removes exactly the assignments the
+   analysis proves dead.  Xavier Leroy,
+   "Formal verification of a realistic
+   compiler", CACM 2009 (CompCert), cited
+   above: dead-code elimination there is
+   proved against an observable-behaviour
+   semantics in which only external events
+   and final observable state count, not
+   every register — the weakened observation
+   here (`RegAgree` on the live-out set, same
+   trace, same memory) is that idea stated
+   for this fragment, and the two directions
+   below are its preservation statement.
+   Patrick Cousot & Radhia Cousot, POPL 1977,
+   cited above: agreement on the live-in set
+   is the soundness relation between the
+   original and transformed register files,
+   proved to imply agreement on the live-out
+   set after the run.  The rules and proofs
+   are written in this file's own style; no
+   code is taken from those works.
+
+   Model.  A `LiveRegs` is a decidable set of
+   registers (distinct from the CFG-level
+   `LiveSet` fixpoint modelled earlier).  `exprUses e` is the registers
+   an expression reads.  `liveIn liveOut s`
+   is the backward analysis: an assignment
+   generates its right-hand side's uses and
+   kills its target, a read kills its target
+   (the observed value is defined there, not
+   read from the register file), a write
+   generates its expression's uses, a branch
+   generates its condition's uses and unions
+   both arms' live-in sets, sequencing feeds
+   the second statement's live-in set as the
+   first's live-out set, and `repeatN`
+   unrolls one analysed iteration at a time,
+   as in the constant and copy passes, so
+   each iteration is analysed with the
+   live-out set its successor iteration
+   actually needs.  `dae liveOut s` replaces
+   an assignment to a register outside
+   `liveOut` by `skip` and recurses with the
+   live-out set each substatement's
+   continuation requires; every other
+   statement form is kept verbatim.
+
+   What is proved: expression values depend
+   only on the registers the expression uses;
+   both directions of preservation under the
+   weakened observation — from register files
+   agreeing on the live-in set, an original
+   run is matched by a transformed run with
+   the same trace and final memory and
+   agreement on the live-out set, and a
+   transformed run is matched by an original
+   run likewise, so the pass neither loses
+   nor invents observable behaviour; the
+   same-input corollaries (same trace, same
+   final memory, same live-out values); the
+   composed copy-then-dead-assignment
+   pipeline, in which the copy assignment
+   the copy pass had to keep is removed
+   exactly when its target is dead; the
+   never-reads-the-scratch discipline is
+   preserved, since removal introduces no
+   reads; and concrete examples: an
+   overwritten assignment removed, writes
+   and reads kept even when nothing is live,
+   branch assignments kept or removed by
+   whether the continuation reads the target,
+   and per-iteration liveness inside an
+   unrolled repeat removing a different
+   assignment in each iteration.
+
+   Honest scope.  This is a modelled pass for
+   the modelled fragment, not the real
+   optimizer: liveness is computed by
+   structural recursion with `repeatN`
+   unrolled (no fixpoint iteration over a
+   control-flow graph, no unbounded-loop
+   layer, where liveness would need a least
+   fixpoint), only assignments are removed
+   (no dead-branch or unreachable-code
+   elimination beyond the folded conditions
+   of the earlier passes, no store-to-load
+   forwarding), the live-out set is supplied
+   by the caller rather than derived from a
+   whole-program observation, and there is
+   no propagation over the concurrent layer
+   (fences, spawn/join, locks), where another
+   thread could observe a register this
+   analysis calls dead.  Inlining, LICM,
+   scheduling and the full Wegman–Zadeck
+   SCCP remain unmodelled.  No whole-language
+   or Rust-level claim is made; the
+   limitations section stays. -/
+
+/-- A set of registers that may still be read:
+    `live r = true` means register `r` is
+    live. -/
+abbrev LiveRegs := Nat → Bool
+
+/-- The registers an expression reads. -/
+def exprUses : OpExpr → LiveRegs
+  | .lit _ => fun _ => false
+  | .reg r => fun q => decide (q = r)
+  | .add a b =>
+      fun q => exprUses a q || exprUses b q
+  | .eq a b =>
+      fun q => exprUses a q || exprUses b q
+
+theorem exprUses_reg_self (r : Nat) :
+    exprUses (.reg r) r = true := by
+  simp [exprUses]
+
+theorem exprUses_lit (n q : Nat) :
+    exprUses (.lit n) q = false :=
+  rfl
+
+/-- Union of live sets: live on either path
+    is live before the merge. -/
+def liveUnion (a b : LiveRegs) : LiveRegs :=
+  fun r => a r || b r
+
+/-- Kill a register: an assignment or read
+    defines it, so its incoming value is not
+    needed for that definition. -/
+def liveKill (live : LiveRegs) (r : Nat) :
+    LiveRegs :=
+  fun q => if q = r then false else live q
+
+/-- Backward liveness: the registers whose
+    incoming values `s` may read, given the
+    registers live after `s`.  Assignment and
+    reads kill their target, expressions
+    generate their uses, branches union. -/
+def liveIn (liveOut : LiveRegs) : OpStmt →
+    LiveRegs
+  | .skip => liveOut
+  | .assign r e =>
+      liveUnion (exprUses e) (liveKill liveOut r)
+  | .plainWrite _ e =>
+      liveUnion (exprUses e) liveOut
+  | .plainRead _ r => liveKill liveOut r
+  | .acquireRead _ r => liveKill liveOut r
+  | .releaseWrite _ e =>
+      liveUnion (exprUses e) liveOut
+  | .seq s1 s2 => liveIn (liveIn liveOut s2) s1
+  | .ifElse e s1 s2 =>
+      liveUnion (exprUses e)
+        (liveUnion (liveIn liveOut s1)
+          (liveIn liveOut s2))
+  | .repeatN 0 _ => liveOut
+  | .repeatN (n + 1) s =>
+      liveIn (liveIn liveOut (.repeatN n s)) s
+
+/-- Dead-assignment elimination: an assignment
+    whose target is not live-out becomes
+    `skip`; writes, reads, acquire reads,
+    release writes and branch conditions are
+    never removed.  Substatements are
+    transformed under the live-out set their
+    continuation requires, and `repeatN`
+    unrolls one analysed iteration at a time,
+    as in the constant and copy passes. -/
+def dae (liveOut : LiveRegs) : OpStmt → OpStmt
+  | .skip => .skip
+  | .assign r e =>
+      if liveOut r then .assign r e else .skip
+  | .plainWrite loc e => .plainWrite loc e
+  | .plainRead loc r => .plainRead loc r
+  | .acquireRead loc r => .acquireRead loc r
+  | .releaseWrite loc e => .releaseWrite loc e
+  | .seq s1 s2 =>
+      .seq (dae (liveIn liveOut s2) s1)
+        (dae liveOut s2)
+  | .ifElse e s1 s2 =>
+      .ifElse e (dae liveOut s1) (dae liveOut s2)
+  | .repeatN 0 _ => .skip
+  | .repeatN (n + 1) s =>
+      .seq (dae (liveIn liveOut (.repeatN n s)) s)
+        (dae liveOut (.repeatN n s))
+
+theorem dae_skip (liveOut : LiveRegs) :
+    dae liveOut .skip = .skip := by
+  simp [dae]
+
+theorem dae_assign (liveOut : LiveRegs)
+    (r : Nat) (e : OpExpr) :
+    dae liveOut (.assign r e) =
+      if liveOut r then .assign r e
+      else .skip := by
+  simp [dae]
+
+theorem dae_plainWrite (liveOut : LiveRegs)
+    (loc : Nat) (e : OpExpr) :
+    dae liveOut (.plainWrite loc e) =
+      .plainWrite loc e := by
+  simp [dae]
+
+theorem dae_plainRead (liveOut : LiveRegs)
+    (loc r : Nat) :
+    dae liveOut (.plainRead loc r) =
+      .plainRead loc r := by
+  simp [dae]
+
+theorem dae_acquireRead (liveOut : LiveRegs)
+    (loc r : Nat) :
+    dae liveOut (.acquireRead loc r) =
+      .acquireRead loc r := by
+  simp [dae]
+
+theorem dae_releaseWrite (liveOut : LiveRegs)
+    (loc : Nat) (e : OpExpr) :
+    dae liveOut (.releaseWrite loc e) =
+      .releaseWrite loc e := by
+  simp [dae]
+
+theorem dae_seq (liveOut : LiveRegs)
+    (s1 s2 : OpStmt) :
+    dae liveOut (.seq s1 s2) =
+      .seq (dae (liveIn liveOut s2) s1)
+        (dae liveOut s2) := by
+  simp [dae]
+
+theorem dae_ifElse (liveOut : LiveRegs)
+    (e : OpExpr) (s1 s2 : OpStmt) :
+    dae liveOut (.ifElse e s1 s2) =
+      .ifElse e (dae liveOut s1)
+        (dae liveOut s2) := by
+  simp [dae]
+
+theorem dae_repeatZero (liveOut : LiveRegs)
+    (s : OpStmt) :
+    dae liveOut (.repeatN 0 s) = .skip := by
+  simp [dae]
+
+theorem dae_repeatSucc (liveOut : LiveRegs)
+    (n : Nat) (s : OpStmt) :
+    dae liveOut (.repeatN (n + 1) s) =
+      .seq (dae (liveIn liveOut (.repeatN n s)) s)
+        (dae liveOut (.repeatN n s)) := by
+  simp [dae]
+
+theorem liveIn_skip (liveOut : LiveRegs) :
+    liveIn liveOut .skip = liveOut := by
+  simp [liveIn]
+
+theorem liveIn_seq (liveOut : LiveRegs)
+    (s1 s2 : OpStmt) :
+    liveIn liveOut (.seq s1 s2) =
+      liveIn (liveIn liveOut s2) s1 := by
+  simp [liveIn]
+
+theorem liveIn_repeatZero (liveOut : LiveRegs)
+    (s : OpStmt) :
+    liveIn liveOut (.repeatN 0 s) = liveOut := by
+  simp [liveIn]
+
+theorem liveIn_repeatSucc (liveOut : LiveRegs)
+    (n : Nat) (s : OpStmt) :
+    liveIn liveOut (.repeatN (n + 1) s) =
+      liveIn (liveIn liveOut (.repeatN n s)) s := by
+  simp [liveIn]
+
+/-- Two register files agree on a live set:
+    every live register holds the same value
+    in both.  This is the weakened observation
+    dead-assignment elimination preserves. -/
+def RegAgree (live : LiveRegs)
+    (a b : OpRegs) : Prop :=
+  ∀ r, live r = true → a r = b r
+
+theorem regAgree_refl (live : LiveRegs)
+    (regs : OpRegs) :
+    RegAgree live regs regs :=
+  fun _ _ => rfl
+
+/-- Agreement on a larger live set implies
+    agreement on any subset of it. -/
+theorem regAgree_mono {live live' : LiveRegs}
+    {a b : OpRegs}
+    (hsub : ∀ r, live' r = true →
+      live r = true)
+    (hagree : RegAgree live a b) :
+    RegAgree live' a b :=
+  fun r hr => hagree r (hsub r hr)
+
+/-- An expression's value depends only on the
+    registers it uses. -/
+theorem opEval_congr_of_agree {a b : OpRegs}
+    {e : OpExpr}
+    (hagree : RegAgree (exprUses e) a b) :
+    opEval a e = opEval b e := by
+  induction e with
+  | lit n => rfl
+  | reg r =>
+      exact hagree r (exprUses_reg_self r)
+  | add x y ihx ihy =>
+      have hx : RegAgree (exprUses x) a b :=
+        regAgree_mono
+          (fun q hq => by
+            simp [exprUses, liveUnion, hq])
+          hagree
+      have hy : RegAgree (exprUses y) a b :=
+        regAgree_mono
+          (fun q hq => by
+            simp [exprUses, liveUnion, hq])
+          hagree
+      simp [opEval, ihx hx, ihy hy]
+  | eq x y ihx ihy =>
+      have hx : RegAgree (exprUses x) a b :=
+        regAgree_mono
+          (fun q hq => by
+            simp [exprUses, liveUnion, hq])
+          hagree
+      have hy : RegAgree (exprUses y) a b :=
+        regAgree_mono
+          (fun q hq => by
+            simp [exprUses, liveUnion, hq])
+          hagree
+      simp [opEval, ihx hx, ihy hy]
+
+/-- Soundness: from register files agreeing on
+    the live-in set, every original run is
+    matched by a transformed run with the same
+    trace, the same final memory, and
+    agreement on the live-out set. -/
+theorem dae_sound {tid : Nat} {s : OpStmt}
+    {liveOut : LiveRegs}
+    {regs regs0 regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (hagree : RegAgree (liveIn liveOut s)
+      regs regs0)
+    (h : OpRun tid s regs mem trace regs' mem') :
+    ∃ regs'',
+      OpRun tid (dae liveOut s) regs0 mem trace
+        regs'' mem' ∧
+      RegAgree liveOut regs' regs'' := by
+  induction s generalizing liveOut regs regs0
+      mem trace regs' mem' with
+  | skip =>
+      cases h
+      rw [dae_skip]
+      rw [liveIn_skip] at hagree
+      exact ⟨regs0, .skip, hagree⟩
+  | assign r e =>
+      cases h
+      by_cases hlive : liveOut r = true
+      · have hval : opEval regs e =
+            opEval regs0 e :=
+          opEval_congr_of_agree
+            (regAgree_mono
+              (fun q hq => by
+                simp [liveIn, liveUnion, hq])
+              hagree)
+        refine ⟨opUpdate regs0 r
+            (opEval regs e), ?_, ?_⟩
+        · rw [dae_assign]
+          simp only [hlive, if_true]
+          rw [hval]
+          exact .assign
+        · intro q hq
+          by_cases hqr : q = r
+          · subst hqr
+            rw [opUpdate_self, opUpdate_self]
+          · rw [opUpdate_ne hqr,
+              opUpdate_ne hqr]
+            exact hagree q (by
+              simp [liveIn, liveUnion, liveKill,
+                hqr, hq])
+      · have hdead : liveOut r = false :=
+          Bool.not_eq_true _ |>.mp hlive
+        refine ⟨regs0, ?_, ?_⟩
+        · rw [dae_assign]
+          simp only [hdead, if_false]
+          exact .skip
+        · intro q hq
+          have hqr : q ≠ r := by
+            intro hqr
+            subst hqr
+            rw [hdead] at hq
+            cases hq
+          rw [opUpdate_ne hqr]
+          exact hagree q (by
+            simp [liveIn, liveUnion, liveKill,
+              hqr, hq])
+  | plainWrite loc e =>
+      cases h
+      have hval : opEval regs e =
+          opEval regs0 e :=
+        opEval_congr_of_agree
+          (regAgree_mono
+            (fun q hq => by
+              simp [liveIn, liveUnion, hq])
+            hagree)
+      refine ⟨regs0, ?_, ?_⟩
+      · rw [dae_plainWrite, hval]
+        exact .plainWrite
+      · exact regAgree_mono
+          (fun q hq => by
+            simp [liveIn, liveUnion, hq])
+          hagree
+  | plainRead loc r =>
+      cases h
+      rw [dae_plainRead]
+      refine ⟨opUpdate regs0 r _, .plainRead,
+        ?_⟩
+      intro q hq
+      by_cases hqr : q = r
+      · subst hqr
+        rw [opUpdate_self, opUpdate_self]
+      · rw [opUpdate_ne hqr, opUpdate_ne hqr]
+        exact hagree q (by
+          simp [liveIn, liveKill, hqr, hq])
+  | acquireRead loc r =>
+      cases h
+      rw [dae_acquireRead]
+      refine ⟨opUpdate regs0 r _, .acquireRead,
+        ?_⟩
+      intro q hq
+      by_cases hqr : q = r
+      · subst hqr
+        rw [opUpdate_self, opUpdate_self]
+      · rw [opUpdate_ne hqr, opUpdate_ne hqr]
+        exact hagree q (by
+          simp [liveIn, liveKill, hqr, hq])
+  | releaseWrite loc e =>
+      cases h
+      have hval : opEval regs e =
+          opEval regs0 e :=
+        opEval_congr_of_agree
+          (regAgree_mono
+            (fun q hq => by
+              simp [liveIn, liveUnion, hq])
+            hagree)
+      refine ⟨regs0, ?_, ?_⟩
+      · rw [dae_releaseWrite, hval]
+        exact .releaseWrite
+      · exact regAgree_mono
+          (fun q hq => by
+            simp [liveIn, liveUnion, hq])
+          hagree
+  | seq s1 s2 ih1 ih2 =>
+      cases h with
+      | seq h1 h2 =>
+          rw [liveIn_seq] at hagree
+          obtain ⟨regs1'', hr1, ha1⟩ :=
+            ih1 hagree h1
+          obtain ⟨regs2'', hr2, ha2⟩ :=
+            ih2 ha1 h2
+          rw [dae_seq]
+          exact ⟨regs2'', .seq hr1 hr2, ha2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      have hval : opEval regs e =
+          opEval regs0 e :=
+        opEval_congr_of_agree
+          (regAgree_mono
+            (fun q hq => by
+              simp [liveIn, liveUnion, hq])
+            hagree)
+      cases h with
+      | ifThen hne h1 =>
+          obtain ⟨regs'', hr, ha⟩ :=
+            ih1 (liveOut := liveOut)
+            (regAgree_mono
+              (fun q hq => by
+                simp [liveIn, liveUnion, hq])
+              hagree) h1
+          rw [dae_ifElse]
+          exact ⟨regs'',
+            .ifThen (by rw [← hval]; exact hne)
+              hr, ha⟩
+      | ifElseBranch h0 h2 =>
+          obtain ⟨regs'', hr, ha⟩ :=
+            ih2 (liveOut := liveOut)
+            (regAgree_mono
+              (fun q hq => by
+                simp [liveIn, liveUnion, hq])
+              hagree) h2
+          rw [dae_ifElse]
+          exact ⟨regs'',
+            .ifElseBranch
+              (by rw [← hval]; exact h0) hr, ha⟩
+  | repeatN n s ih =>
+      induction n generalizing liveOut regs regs0
+          mem trace regs' mem' with
+      | zero =>
+          cases h
+          rw [dae_repeatZero]
+          rw [liveIn_repeatZero] at hagree
+          exact ⟨regs0, .skip, hagree⟩
+      | succ n ihn =>
+          cases h with
+          | repeatSucc h1 h2 =>
+              rw [liveIn_repeatSucc] at hagree
+              obtain ⟨regs1'', hr1, ha1⟩ :=
+                ih hagree h1
+              obtain ⟨regs2'', hr2, ha2⟩ :=
+                ihn ha1 h2
+              rw [dae_repeatSucc]
+              exact ⟨regs2'', .seq hr1 hr2, ha2⟩
+
+/-- Completeness: from register files agreeing
+    on the live-in set, every transformed run
+    is matched by an original run with the
+    same trace, the same final memory, and
+    agreement on the live-out set — the pass
+    invents no observable behaviour. -/
+theorem dae_complete {tid : Nat} {s : OpStmt}
+    {liveOut : LiveRegs}
+    {regs regs0 regs'' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (hagree : RegAgree (liveIn liveOut s)
+      regs regs0)
+    (h : OpRun tid (dae liveOut s) regs0 mem
+      trace regs'' mem') :
+    ∃ regs',
+      OpRun tid s regs mem trace regs' mem' ∧
+      RegAgree liveOut regs' regs'' := by
+  induction s generalizing liveOut regs regs0
+      mem trace regs'' mem' with
+  | skip =>
+      rw [dae_skip] at h
+      cases h
+      rw [liveIn_skip] at hagree
+      exact ⟨regs, .skip, hagree⟩
+  | assign r e =>
+      by_cases hlive : liveOut r = true
+      · rw [dae_assign] at h
+        simp only [hlive, if_true] at h
+        cases h
+        have hval : opEval regs e =
+            opEval regs0 e :=
+          opEval_congr_of_agree
+            (regAgree_mono
+              (fun q hq => by
+                simp [liveIn, liveUnion, hq])
+              hagree)
+        refine ⟨opUpdate regs r
+            (opEval regs e), .assign, ?_⟩
+        intro q hq
+        by_cases hqr : q = r
+        · subst hqr
+          rw [opUpdate_self, opUpdate_self, hval]
+        · rw [opUpdate_ne hqr, opUpdate_ne hqr]
+          exact hagree q (by
+            simp [liveIn, liveUnion, liveKill,
+              hqr, hq])
+      · have hdead : liveOut r = false :=
+          Bool.not_eq_true _ |>.mp hlive
+        rw [dae_assign] at h
+        simp only [hdead, if_false] at h
+        cases h
+        refine ⟨opUpdate regs r
+            (opEval regs e), .assign, ?_⟩
+        intro q hq
+        have hqr : q ≠ r := by
+          intro hqr
+          subst hqr
+          rw [hdead] at hq
+          cases hq
+        rw [opUpdate_ne hqr]
+        exact hagree q (by
+          simp [liveIn, liveUnion, liveKill,
+            hqr, hq])
+  | plainWrite loc e =>
+      rw [dae_plainWrite] at h
+      cases h
+      have hval : opEval regs e =
+          opEval regs0 e :=
+        opEval_congr_of_agree
+          (regAgree_mono
+            (fun q hq => by
+              simp [liveIn, liveUnion, hq])
+            hagree)
+      refine ⟨regs, ?_, ?_⟩
+      · show OpRun tid (.plainWrite loc e) regs
+          mem [.plainWrite tid loc
+            (opEval regs0 e)] regs
+          (opUpdate mem loc (opEval regs0 e))
+        rw [← hval]
+        exact .plainWrite
+      · exact regAgree_mono
+          (fun q hq => by
+            simp [liveIn, liveUnion, hq])
+          hagree
+  | plainRead loc r =>
+      rw [dae_plainRead] at h
+      cases h
+      refine ⟨opUpdate regs r _, .plainRead,
+        ?_⟩
+      intro q hq
+      by_cases hqr : q = r
+      · subst hqr
+        rw [opUpdate_self, opUpdate_self]
+      · rw [opUpdate_ne hqr, opUpdate_ne hqr]
+        exact hagree q (by
+          simp [liveIn, liveKill, hqr, hq])
+  | acquireRead loc r =>
+      rw [dae_acquireRead] at h
+      cases h
+      refine ⟨opUpdate regs r _, .acquireRead,
+        ?_⟩
+      intro q hq
+      by_cases hqr : q = r
+      · subst hqr
+        rw [opUpdate_self, opUpdate_self]
+      · rw [opUpdate_ne hqr, opUpdate_ne hqr]
+        exact hagree q (by
+          simp [liveIn, liveKill, hqr, hq])
+  | releaseWrite loc e =>
+      rw [dae_releaseWrite] at h
+      cases h
+      have hval : opEval regs e =
+          opEval regs0 e :=
+        opEval_congr_of_agree
+          (regAgree_mono
+            (fun q hq => by
+              simp [liveIn, liveUnion, hq])
+            hagree)
+      refine ⟨regs, ?_, ?_⟩
+      · show OpRun tid (.releaseWrite loc e)
+          regs mem [.releaseWrite tid loc
+            (opEval regs0 e)] regs
+          (opUpdate mem loc (opEval regs0 e))
+        rw [← hval]
+        exact .releaseWrite
+      · exact regAgree_mono
+          (fun q hq => by
+            simp [liveIn, liveUnion, hq])
+          hagree
+  | seq s1 s2 ih1 ih2 =>
+      rw [dae_seq] at h
+      cases h with
+      | seq h1 h2 =>
+          rw [liveIn_seq] at hagree
+          obtain ⟨regs1', hr1, ha1⟩ :=
+            ih1 hagree h1
+          obtain ⟨regs2', hr2, ha2⟩ :=
+            ih2 ha1 h2
+          exact ⟨regs2', .seq hr1 hr2, ha2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      have hval : opEval regs e =
+          opEval regs0 e :=
+        opEval_congr_of_agree
+          (regAgree_mono
+            (fun q hq => by
+              simp [liveIn, liveUnion, hq])
+            hagree)
+      rw [dae_ifElse] at h
+      cases h with
+      | ifThen hne h1 =>
+          obtain ⟨regs', hr, ha⟩ :=
+            ih1 (liveOut := liveOut)
+            (regAgree_mono
+              (fun q hq => by
+                simp [liveIn, liveUnion, hq])
+              hagree) h1
+          exact ⟨regs',
+            .ifThen (by rw [hval]; exact hne)
+              hr, ha⟩
+      | ifElseBranch h0 h2 =>
+          obtain ⟨regs', hr, ha⟩ :=
+            ih2 (liveOut := liveOut)
+            (regAgree_mono
+              (fun q hq => by
+                simp [liveIn, liveUnion, hq])
+              hagree) h2
+          exact ⟨regs',
+            .ifElseBranch
+              (by rw [hval]; exact h0) hr, ha⟩
+  | repeatN n s ih =>
+      induction n generalizing liveOut regs regs0
+          mem trace regs'' mem' with
+      | zero =>
+          rw [dae_repeatZero] at h
+          cases h
+          rw [liveIn_repeatZero] at hagree
+          exact ⟨regs, .repeatZero, hagree⟩
+      | succ n ihn =>
+          rw [dae_repeatSucc] at h
+          cases h with
+          | seq h1 h2 =>
+              rw [liveIn_repeatSucc] at hagree
+              obtain ⟨regs1', hr1, ha1⟩ :=
+                ih hagree h1
+              obtain ⟨regs2', hr2, ha2⟩ :=
+                ihn ha1 h2
+              exact ⟨regs2',
+                .repeatSucc hr1 hr2, ha2⟩
+
+/-- Same-input observation preservation: the
+    transformed program, run from the same
+    register file, emits the same trace, ends
+    in the same memory, and agrees on every
+    live-out register. -/
+theorem dae_observation {tid : Nat}
+    {s : OpStmt} {liveOut : LiveRegs}
+    {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (h : OpRun tid s regs mem trace regs' mem') :
+    ∃ regs'',
+      OpRun tid (dae liveOut s) regs mem trace
+        regs'' mem' ∧
+      RegAgree liveOut regs' regs'' :=
+  dae_sound (regAgree_refl _ regs) h
+
+/-- Same-input observation preservation, other
+    direction: a transformed run is matched
+    by an original run with the same trace,
+    final memory and live-out values. -/
+theorem dae_observation_complete {tid : Nat}
+    {s : OpStmt} {liveOut : LiveRegs}
+    {regs regs'' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (h : OpRun tid (dae liveOut s) regs mem
+      trace regs'' mem') :
+    ∃ regs',
+      OpRun tid s regs mem trace regs' mem' ∧
+      RegAgree liveOut regs' regs'' :=
+  dae_complete (regAgree_refl _ regs) h
+
+/-- The copy-then-dead-assignment pipeline:
+    copy propagation substitutes the source at
+    every use, and dead-assignment elimination
+    then removes the copy assignment itself
+    exactly when its target is dead — the
+    removal the copy pass alone could not
+    make under the exact observation. -/
+theorem copyDae_sound {tid : Nat} {s : OpStmt}
+    {env : CopyEnv} {liveOut : LiveRegs}
+    {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (hagree : CopyAgree env regs)
+    (h : OpRun tid s regs mem trace regs' mem') :
+    ∃ regs'',
+      OpRun tid (dae liveOut (copyOp env s).1)
+        regs mem trace regs'' mem' ∧
+      RegAgree liveOut regs' regs'' :=
+  dae_sound (regAgree_refl _ regs)
+    (copyOp_sound hagree h).1
+
+theorem copyDae_complete {tid : Nat}
+    {s : OpStmt} {env : CopyEnv}
+    {liveOut : LiveRegs}
+    {regs regs'' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (hagree : CopyAgree env regs)
+    (h : OpRun tid (dae liveOut (copyOp env s).1)
+      regs mem trace regs'' mem') :
+    ∃ regs',
+      OpRun tid s regs mem trace regs' mem' ∧
+      RegAgree liveOut regs' regs'' := by
+  obtain ⟨regs', hr, ha⟩ :=
+    dae_complete (regAgree_refl _ regs) h
+  exact ⟨regs', (copyOp_complete hagree hr).1,
+    ha⟩
+
+/-- Elimination preserves the
+    never-reads-the-scratch discipline:
+    removing assignments introduces no reads,
+    so an optimized elaborated program still
+    meets lowering's hypothesis by derivation. -/
+theorem dae_opNoTmp {tmp : Nat} {s : OpStmt}
+    (h : OpNoTmp tmp s) (liveOut : LiveRegs) :
+    OpNoTmp tmp (dae liveOut s) := by
+  induction s generalizing liveOut with
+  | skip => rw [dae_skip]; trivial
+  | assign r e =>
+      rw [dae_assign]
+      split
+      · exact h
+      · trivial
+  | plainWrite loc e => rw [dae_plainWrite]; exact h
+  | plainRead loc r => rw [dae_plainRead]; trivial
+  | acquireRead loc r =>
+      rw [dae_acquireRead]; trivial
+  | releaseWrite loc e =>
+      rw [dae_releaseWrite]; exact h
+  | seq s1 s2 ih1 ih2 =>
+      rw [dae_seq]
+      exact ⟨ih1 h.1 _, ih2 h.2 _⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      rw [dae_ifElse]
+      exact ⟨h.1, ih1 h.2.1 _, ih2 h.2.2 _⟩
+  | repeatN n s ih =>
+      induction n generalizing liveOut with
+      | zero => rw [dae_repeatZero]; trivial
+      | succ n ihn =>
+          rw [dae_repeatSucc]
+          exact ⟨ih h _, ihn h _⟩
+
+/-- Example: an overwritten assignment is
+    dead — only the second value of register
+    1 is live-out, so the first assignment is
+    removed. -/
+example :
+    dae (fun r => decide (r = 1))
+      (.seq (.assign 1 (.lit 5))
+        (.assign 1 (.lit 7))) =
+    .seq .skip (.assign 1 (.lit 7)) := by
+  simp [dae, liveIn, liveUnion, liveKill,
+    exprUses]
+
+/-- Example: writes, reads, acquire reads and
+    release writes are never removed, even
+    when no register is live-out — they are
+    the observable trace. -/
+example :
+    dae (fun _ => false)
+      (.seq (.plainWrite 9 (.reg 1))
+        (.seq (.plainRead 7 2)
+          (.seq (.acquireRead 7 3)
+            (.releaseWrite 9 (.reg 2))))) =
+    .seq (.plainWrite 9 (.reg 1))
+      (.seq (.plainRead 7 2)
+        (.seq (.acquireRead 7 3)
+          (.releaseWrite 9 (.reg 2)))) := by
+  simp [dae]
+
+/-- Example: branch assignments are kept when
+    the continuation reads the target and
+    removed in both arms when it does not. -/
+example :
+    dae (fun _ => false)
+      (.seq
+        (.ifElse (.reg 0)
+          (.assign 1 (.lit 5))
+          (.assign 1 (.lit 6)))
+        (.plainWrite 9 (.reg 1))) =
+    .seq
+      (.ifElse (.reg 0)
+        (.assign 1 (.lit 5))
+        (.assign 1 (.lit 6)))
+      (.plainWrite 9 (.reg 1)) ∧
+    dae (fun _ => false)
+      (.seq
+        (.ifElse (.reg 0)
+          (.assign 1 (.lit 5))
+          (.assign 1 (.lit 6)))
+        (.plainWrite 9 (.lit 0))) =
+    .seq (.ifElse (.reg 0) .skip .skip)
+      (.plainWrite 9 (.lit 0)) := by
+  constructor <;>
+    simp [dae, liveIn, liveUnion, liveKill,
+      exprUses]
+
+/-- Example: per-iteration liveness in an
+    unrolled repeat — register 2 is live-out,
+    so the first iteration's assignment to 2
+    is overwritten by the second and removed,
+    while the second iteration's assignment
+    to 1 feeds nothing and is removed. -/
+example :
+    dae (fun r => decide (r = 2))
+      (.repeatN 2
+        (.seq (.assign 1 (.reg 1))
+          (.assign 2 (.lit 3)))) =
+    .seq (.seq (.assign 1 (.reg 1)) .skip)
+      (.seq (.seq .skip (.assign 2 (.lit 3)))
+        .skip) := by
+  simp [dae, liveIn, liveUnion, liveKill,
+    exprUses]
+
 
 end XPhageCore

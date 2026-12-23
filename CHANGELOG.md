@@ -25,6 +25,41 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: dead-assignment elimination —
+  a backward liveness analysis over the
+  single-thread fragment (Kildall, POPL 1973,
+  on dataflow fact pools and generate/kill
+  transfer, here backward with union at
+  merges; Leroy, CACM 2009, CompCert, on
+  dead-code elimination proved against an
+  observable-behaviour semantics rather than
+  every register; Cousot & Cousot, POPL 1977,
+  on the agreement relation between original
+  and transformed states): an assignment
+  whose target is not live-out is replaced
+  by `skip`, while writes, reads, acquire
+  reads, release writes and branch
+  conditions are never removed, and
+  preservation holds in both directions
+  under the weakened observation — same
+  trace, same final memory, same value in
+  every live-out register, dead registers
+  free to differ — with the composed
+  copy-then-dead-assignment pipeline removing
+  the copy assignment itself exactly when
+  its target is dead, and the
+  never-reads-the-scratch discipline
+  preserved.  Modelled fragment only:
+  liveness by structural recursion with
+  `repeatN` unrolled (no control-flow-graph
+  fixpoint, no unbounded-loop layer), only
+  assignments removed, the live-out set
+  supplied by the caller, no concurrent
+  layer, and inlining, LICM, scheduling and
+  full SCCP still unmodelled; this is not a
+  whole-language or Rust-level claim, and
+  the limitations section stays — with no
+  `sorry`.
 - Formal core: copy propagation across
   statements — a forward known-copy
   environment over the single-thread fragment

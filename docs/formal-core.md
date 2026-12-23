@@ -966,6 +966,27 @@ What this is not:
   and linking are not modelled; this is
   composition infrastructure for the
   fragment, not a verified whole compiler.
+  The dead-assignment-elimination core mechanizes
+  backward liveness over the single-thread
+  statement fragment (Kildall, POPL 1973, in its
+  backward form: assignment and reads kill their
+  target, expressions generate their uses, branches
+  union; Leroy, CACM 2009, on dead-code
+  elimination proved against observable behaviour
+  rather than every register): an assignment whose
+  target is not live-out becomes `skip`, writes,
+  reads, acquire reads and release writes are
+  never removed, and preservation holds in both
+  directions under the weakened observation — same
+  trace, same final memory, same value in every
+  live-out register — including composed after
+  copy propagation, which removes the copy
+  assignment itself exactly when its target is
+  dead.  Liveness is structural recursion with
+  bounded repeats unrolled, not a control-flow
+  fixpoint; inlining, LICM, scheduling and full
+  SCCP remain unmodelled, and this is not a
+  whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 
@@ -1230,7 +1251,9 @@ backend implements).
   Optimization", *POPL* 1973 — fact pools at program points,
   generate/kill transfer functions and intersection at merges;
   the copy-propagation core mechanizes that shape for
-  register-copy facts in its own form, no code copied.
+  register-copy facts, and the dead-assignment core its
+  backward form (liveness, union at merges), in their own
+  form, no code copied.
 - Sagiv, Reps & Horwitz, "Precise Interprocedural Dataflow
   Analysis via Graph Reachability", *POPL* 1995 —
   copy-constant propagation interpreting `x := y` (and
@@ -1238,5 +1261,8 @@ backend implements).
   intraprocedurally and composes it with the constant half,
   no code copied.
 - Leroy, "Formal Verification of a Realistic Compiler", *CACM*
-  52(7), 2009 (CompCert) — verified compilation; cited as the
-  standard differential testing substitutes for here.
+  52(7), 2009 (CompCert) — verified compilation, including
+  dead-code elimination against an observable-behaviour
+  semantics; cited as the standard differential testing
+  substitutes for here, and for the weakened observation
+  the dead-assignment core proves preservation under.
