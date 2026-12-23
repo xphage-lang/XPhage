@@ -39432,5 +39432,457 @@ example :
   simp [dae, liveIn, liveUnion, liveKill,
     exprUses]
 
+/- ── Inlining small pulses ──
+
+   The copy-propagation section above notes
+   inlining has no call form to inline in
+   `OpStmt`.  This section adds the smallest
+   call form that makes the question
+   meaningful and proves the pass for it: a
+   `CallStmt` is the single-thread fragment
+   extended with `call body`, a zero-argument
+   pulse whose body is an `OpStmt` sharing
+   the caller's register file, and the pass
+   splices the body in place of the call
+   when the body is small enough.  A call
+   whose body exceeds the size bound is kept
+   as a call, as a real inliner keeps large
+   callees out of line.
+
+   Primary sources for the shape.  Steven S.
+   Muchnick, "Advanced Compiler Design and
+   Implementation", Morgan Kaufmann 1997,
+   chapter 15 (procedure optimization):
+   inlining replaces a call site with the
+   callee body, gated by a size threshold so
+   code growth stays bounded, and must
+   preserve the observable behaviour of the
+   call.  The pass below is that shape at
+   fragment scale: `stmtSize` is the size
+   measure, the bound is the threshold, and
+   preservation is proved in both directions
+   against the call semantics.  Xavier Leroy,
+   CACM 2009 (CompCert), cited above, for
+   passes proved semantics-preserving and
+   composed: the inlined statement is an
+   ordinary fragment statement, so the
+   earlier passes apply to it unchanged.
+   Andrew W. Appel, "Modern Compiler
+   Implementation", Cambridge 1998, on
+   inlining as the enabling step for
+   interprocedural optimization — here the
+   enabling is literal: after splicing, copy
+   propagation and dead-assignment
+   elimination see through what was a call
+   boundary.  The rules and proofs are
+   written in this file's own style; no code
+   is taken from those works.
+
+   Model.  `CallStmt` mirrors the fragment's
+   control forms (`seq`, `ifElse`, `repeatN`)
+   over two leaves: `base s`, an ordinary
+   statement, and `call body`.  `CallRun` is
+   the big-step semantics: a call runs its
+   body, everything else mirrors `OpRun`.
+   `inlineSmall bound` replaces `call body`
+   by `base body` exactly when
+   `stmtSize body ≤ bound`, and recurses
+   through the control forms; the bound is a
+   parameter, not a fixed constant, so the
+   preservation proof covers every threshold
+   a real inliner might choose.
+
+   What is proved: preservation in both
+   directions — a run of the original is a
+   run of the inlined statement with the
+   same trace, final registers and final
+   memory, and conversely, so inlining
+   neither loses nor invents behaviour; the
+   pass never increases the number of call
+   sites, and with a bound at least the
+   largest body it removes every call; a
+   call above the bound is kept verbatim;
+   and concrete examples of a small pulse
+   spliced into a sequence and a large one
+   kept.
+
+   Honest scope.  This is a modelled pass for
+   the modelled fragment, not the real
+   inliner: the pulse takes no arguments and
+   returns no value, so there is no parameter
+   binding, argument evaluation order, return
+   plumbing or alpha-renaming to avoid
+   capture — the body shares the caller's
+   register file by construction, where a
+   real pulse body would need its locals
+   renamed apart from the caller's.  There
+   are no recursive or mutually recursive
+   calls (a body is an `OpStmt`, which has
+   no call form), no separate compilation or
+   cross-package inlining decision, no
+   profile-guided or hotness threshold, and
+   the size measure counts statements, not
+   the real compiler's cost model.  LICM,
+   scheduling and the full Wegman–Zadeck
+   SCCP remain unmodelled.  No whole-language
+   or Rust-level claim is made; the
+   limitations section stays. -/
+
+/-- Statement size: the inliner's cost
+    measure, counting statement nodes. -/
+def stmtSize : OpStmt → Nat
+  | .skip => 1
+  | .assign _ _ => 1
+  | .plainWrite _ _ => 1
+  | .plainRead _ _ => 1
+  | .acquireRead _ _ => 1
+  | .releaseWrite _ _ => 1
+  | .seq s1 s2 => stmtSize s1 + stmtSize s2 + 1
+  | .ifElse _ s1 s2 =>
+      stmtSize s1 + stmtSize s2 + 1
+  | .repeatN _ s => stmtSize s + 1
+
+theorem stmtSize_pos (s : OpStmt) :
+    0 < stmtSize s := by
+  cases s <;> simp [stmtSize]
+
+/-- The fragment extended with a call form:
+    `call body` is a zero-argument pulse whose
+    body shares the caller's register file. -/
+inductive CallStmt where
+  | base (s : OpStmt)
+  | call (body : OpStmt)
+  | seq (a b : CallStmt)
+  | ifElse (e : OpExpr) (a b : CallStmt)
+  | repeatN (n : Nat) (a : CallStmt)
+  deriving DecidableEq, Repr
+
+/-- Big-step semantics of the call fragment:
+    a call runs its body; the control forms
+    mirror `OpRun`. -/
+inductive CallRun (tid : Nat) :
+    CallStmt → OpRegs → OpMem →
+      List SurfAccess → OpRegs → OpMem → Prop where
+  | base {s : OpStmt} {regs regs' : OpRegs}
+      {mem mem' : OpMem}
+      {trace : List SurfAccess} :
+      OpRun tid s regs mem trace regs' mem' →
+      CallRun tid (.base s) regs mem trace
+        regs' mem'
+  | call {body : OpStmt} {regs regs' : OpRegs}
+      {mem mem' : OpMem}
+      {trace : List SurfAccess} :
+      OpRun tid body regs mem trace regs' mem' →
+      CallRun tid (.call body) regs mem trace
+        regs' mem'
+  | seq {a b : CallStmt}
+      {regs regs1 regs2 : OpRegs}
+      {mem mem1 mem2 : OpMem}
+      {t1 t2 : List SurfAccess} :
+      CallRun tid a regs mem t1 regs1 mem1 →
+      CallRun tid b regs1 mem1 t2 regs2 mem2 →
+      CallRun tid (.seq a b) regs mem (t1 ++ t2)
+        regs2 mem2
+  | ifThen {e : OpExpr} {a b : CallStmt}
+      {regs regs' : OpRegs} {mem mem' : OpMem}
+      {trace : List SurfAccess} :
+      opEval regs e ≠ 0 →
+      CallRun tid a regs mem trace regs' mem' →
+      CallRun tid (.ifElse e a b) regs mem trace
+        regs' mem'
+  | ifElseBranch {e : OpExpr} {a b : CallStmt}
+      {regs regs' : OpRegs} {mem mem' : OpMem}
+      {trace : List SurfAccess} :
+      opEval regs e = 0 →
+      CallRun tid b regs mem trace regs' mem' →
+      CallRun tid (.ifElse e a b) regs mem trace
+        regs' mem'
+  | repeatZero {a : CallStmt}
+      {regs : OpRegs} {mem : OpMem} :
+      CallRun tid (.repeatN 0 a) regs mem []
+        regs mem
+  | repeatSucc {n : Nat} {a : CallStmt}
+      {regs regs1 regs2 : OpRegs}
+      {mem mem1 mem2 : OpMem}
+      {t1 t2 : List SurfAccess} :
+      CallRun tid a regs mem t1 regs1 mem1 →
+      CallRun tid (.repeatN n a) regs1 mem1 t2
+        regs2 mem2 →
+      CallRun tid (.repeatN (n + 1) a) regs mem
+        (t1 ++ t2) regs2 mem2
+
+/-- Inline small pulses: splice the body in
+    place of the call when it fits the size
+    bound, keep larger calls verbatim, and
+    recurse through the control forms. -/
+def inlineSmall (bound : Nat) :
+    CallStmt → CallStmt
+  | .base s => .base s
+  | .call body =>
+      if stmtSize body ≤ bound then .base body
+      else .call body
+  | .seq a b =>
+      .seq (inlineSmall bound a)
+        (inlineSmall bound b)
+  | .ifElse e a b =>
+      .ifElse e (inlineSmall bound a)
+        (inlineSmall bound b)
+  | .repeatN n a =>
+      .repeatN n (inlineSmall bound a)
+
+theorem inlineSmall_base (bound : Nat)
+    (s : OpStmt) :
+    inlineSmall bound (.base s) = .base s := by
+  simp [inlineSmall]
+
+theorem inlineSmall_call_of_le {bound : Nat}
+    {body : OpStmt}
+    (h : stmtSize body ≤ bound) :
+    inlineSmall bound (.call body) =
+      .base body := by
+  simp [inlineSmall, h]
+
+theorem inlineSmall_call_of_gt {bound : Nat}
+    {body : OpStmt}
+    (h : bound < stmtSize body) :
+    inlineSmall bound (.call body) =
+      .call body := by
+  simp [inlineSmall, Nat.not_le.mpr h]
+
+theorem inlineSmall_seq (bound : Nat)
+    (a b : CallStmt) :
+    inlineSmall bound (.seq a b) =
+      .seq (inlineSmall bound a)
+        (inlineSmall bound b) := by
+  simp [inlineSmall]
+
+theorem inlineSmall_ifElse (bound : Nat)
+    (e : OpExpr) (a b : CallStmt) :
+    inlineSmall bound (.ifElse e a b) =
+      .ifElse e (inlineSmall bound a)
+        (inlineSmall bound b) := by
+  simp [inlineSmall]
+
+theorem inlineSmall_repeatN (bound : Nat)
+    (n : Nat) (a : CallStmt) :
+    inlineSmall bound (.repeatN n a) =
+      .repeatN n (inlineSmall bound a) := by
+  simp [inlineSmall]
+
+/-- Soundness: every run of the original is a
+    run of the inlined statement, with the
+    same trace, final registers and final
+    memory, at every size bound. -/
+theorem inlineSmall_sound {tid : Nat}
+    {bound : Nat} {cs : CallStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : CallRun tid cs regs mem trace
+      regs' mem') :
+    CallRun tid (inlineSmall bound cs) regs mem
+      trace regs' mem' := by
+  induction cs generalizing regs mem trace
+      regs' mem' with
+  | base s =>
+      rw [inlineSmall_base]
+      exact h
+  | call body =>
+      cases h with
+      | call hbody =>
+          by_cases hle : stmtSize body ≤ bound
+          · rw [inlineSmall_call_of_le hle]
+            exact .base hbody
+          · rw [inlineSmall_call_of_gt
+              (Nat.lt_of_not_le hle)]
+            exact .call hbody
+  | seq a b iha ihb =>
+      rw [inlineSmall_seq]
+      cases h with
+      | seq h1 h2 =>
+          exact .seq (iha h1) (ihb h2)
+  | ifElse e a b iha ihb =>
+      rw [inlineSmall_ifElse]
+      cases h with
+      | ifThen hne h1 =>
+          exact .ifThen hne (iha h1)
+      | ifElseBranch h0 h2 =>
+          exact .ifElseBranch h0 (ihb h2)
+  | repeatN n a ih =>
+      rw [inlineSmall_repeatN]
+      induction n generalizing regs mem trace
+          regs' mem' with
+      | zero =>
+          cases h
+          exact .repeatZero
+      | succ n ihn =>
+          cases h with
+          | repeatSucc h1 h2 =>
+              exact .repeatSucc (ih h1) (ihn h2)
+
+/-- Completeness: every run of the inlined
+    statement is a run of the original, with
+    the same trace, final registers and final
+    memory — inlining invents no behaviour. -/
+theorem inlineSmall_complete {tid : Nat}
+    {bound : Nat} {cs : CallStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : CallRun tid (inlineSmall bound cs)
+      regs mem trace regs' mem') :
+    CallRun tid cs regs mem trace regs' mem' := by
+  induction cs generalizing regs mem trace
+      regs' mem' with
+  | base s =>
+      rw [inlineSmall_base] at h
+      exact h
+  | call body =>
+      by_cases hle : stmtSize body ≤ bound
+      · rw [inlineSmall_call_of_le hle] at h
+        cases h with
+        | base hbody => exact .call hbody
+      · rw [inlineSmall_call_of_gt
+          (Nat.lt_of_not_le hle)] at h
+        exact h
+  | seq a b iha ihb =>
+      rw [inlineSmall_seq] at h
+      cases h with
+      | seq h1 h2 =>
+          exact .seq (iha h1) (ihb h2)
+  | ifElse e a b iha ihb =>
+      rw [inlineSmall_ifElse] at h
+      cases h with
+      | ifThen hne h1 =>
+          exact .ifThen hne (iha h1)
+      | ifElseBranch h0 h2 =>
+          exact .ifElseBranch h0 (ihb h2)
+  | repeatN n a ih =>
+      rw [inlineSmall_repeatN] at h
+      induction n generalizing regs mem trace
+          regs' mem' with
+      | zero =>
+          cases h
+          exact .repeatZero
+      | succ n ihn =>
+          cases h with
+          | repeatSucc h1 h2 =>
+              exact .repeatSucc (ih h1) (ihn h2)
+
+/-- Inlining preserves runs exactly, in both
+    directions, at every size bound. -/
+theorem inlineSmall_run_iff {tid : Nat}
+    {bound : Nat} {cs : CallStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess} :
+    CallRun tid (inlineSmall bound cs) regs mem
+        trace regs' mem' ↔
+      CallRun tid cs regs mem trace regs' mem' :=
+  ⟨inlineSmall_complete, inlineSmall_sound⟩
+
+/-- The number of call sites in a statement. -/
+def callCount : CallStmt → Nat
+  | .base _ => 0
+  | .call _ => 1
+  | .seq a b => callCount a + callCount b
+  | .ifElse _ a b => callCount a + callCount b
+  | .repeatN _ a => callCount a
+
+/-- Inlining never increases the number of
+    call sites. -/
+theorem callCount_inlineSmall_le (bound : Nat)
+    (cs : CallStmt) :
+    callCount (inlineSmall bound cs) ≤
+      callCount cs := by
+  induction cs with
+  | base s => simp [inlineSmall, callCount]
+  | call body =>
+      by_cases hle : stmtSize body ≤ bound
+      · rw [inlineSmall_call_of_le hle]
+        simp [callCount]
+      · rw [inlineSmall_call_of_gt
+          (Nat.lt_of_not_le hle)]
+        exact Nat.le_refl _
+  | seq a b iha ihb =>
+      rw [inlineSmall_seq]
+      simp only [callCount]
+      omega
+  | ifElse e a b iha ihb =>
+      rw [inlineSmall_ifElse]
+      simp only [callCount]
+      omega
+  | repeatN n a ih =>
+      rw [inlineSmall_repeatN]
+      simp only [callCount]
+      exact ih
+
+/-- The largest callee body in a statement:
+    a bound at least this inlines every call. -/
+def maxCallSize : CallStmt → Nat
+  | .base _ => 0
+  | .call body => stmtSize body
+  | .seq a b => max (maxCallSize a) (maxCallSize b)
+  | .ifElse _ a b =>
+      max (maxCallSize a) (maxCallSize b)
+  | .repeatN _ a => maxCallSize a
+
+/-- With a bound at least the largest body,
+    every call is inlined: no call sites
+    remain. -/
+theorem callCount_inlineSmall_of_bound
+    {bound : Nat} {cs : CallStmt}
+    (h : maxCallSize cs ≤ bound) :
+    callCount (inlineSmall bound cs) = 0 := by
+  induction cs with
+  | base s => simp [inlineSmall, callCount]
+  | call body =>
+      rw [inlineSmall_call_of_le h]
+      simp [callCount]
+  | seq a b iha ihb =>
+      rw [inlineSmall_seq]
+      simp only [callCount, maxCallSize] at *
+      rw [iha (by omega), ihb (by omega)]
+  | ifElse e a b iha ihb =>
+      rw [inlineSmall_ifElse]
+      simp only [callCount, maxCallSize] at *
+      rw [iha (by omega), ihb (by omega)]
+  | repeatN n a ih =>
+      rw [inlineSmall_repeatN]
+      simp only [callCount, maxCallSize] at *
+      exact ih h
+
+/-- Example: a small pulse is spliced into
+    the sequence at bound 3, while a pulse
+    whose body exceeds the bound is kept as a
+    call. -/
+example :
+    inlineSmall 3
+      (.seq (.call (.assign 1 (.lit 5)))
+        (.base (.plainWrite 9 (.reg 1)))) =
+    .seq (.base (.assign 1 (.lit 5)))
+      (.base (.plainWrite 9 (.reg 1))) ∧
+    inlineSmall 3
+      (.call
+        (.seq (.assign 1 (.lit 5))
+          (.seq (.assign 2 (.lit 6))
+            (.assign 3 (.lit 7))))) =
+    .call
+      (.seq (.assign 1 (.lit 5))
+        (.seq (.assign 2 (.lit 6))
+          (.assign 3 (.lit 7)))) := by
+  constructor <;>
+    simp [inlineSmall, stmtSize]
+
+/-- Example: inlining inside a repeat and a
+    branch, at a bound covering both bodies,
+    leaves no call sites. -/
+example :
+    callCount
+      (inlineSmall 5
+        (.repeatN 2
+          (.ifElse (.reg 0)
+            (.call (.assign 1 (.lit 5)))
+            (.call (.assign 1 (.lit 6)))))) =
+      0 := by
+  simp [inlineSmall, stmtSize, callCount]
+
 
 end XPhageCore

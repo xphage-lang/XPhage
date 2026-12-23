@@ -25,6 +25,35 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: inlining small pulses — a call
+  form for the single-thread fragment
+  (`call body`, a zero-argument pulse sharing
+  the caller's register file) and a
+  size-threshold inliner splicing the body in
+  place of the call (Muchnick, *Advanced
+  Compiler Design and Implementation*, 1997,
+  on procedure optimization and size-gated
+  inlining; Appel, *Modern Compiler
+  Implementation*, 1998, on inlining as the
+  enabling step for interprocedural
+  optimization; Leroy, CACM 2009, on passes
+  proved semantics-preserving and composed):
+  preservation holds exactly in both
+  directions at every size bound — same
+  trace, same final registers, same final
+  memory — the pass never increases the
+  number of call sites, a bound at least the
+  largest body removes every call, and a
+  call above the bound is kept verbatim.
+  Modelled fragment only: no arguments,
+  return value, parameter binding or
+  alpha-renaming against capture, no
+  recursive calls, separate compilation or
+  profile-guided threshold, and LICM,
+  scheduling and full SCCP still unmodelled;
+  this is not a whole-language or Rust-level
+  claim, and the limitations section stays —
+  with no `sorry`.
 - Formal core: dead-assignment elimination —
   a backward liveness analysis over the
   single-thread fragment (Kildall, POPL 1973,

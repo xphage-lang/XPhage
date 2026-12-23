@@ -987,6 +987,20 @@ What this is not:
   fixpoint; inlining, LICM, scheduling and full
   SCCP remain unmodelled, and this is not a
   whole-language claim.
+  The inlining core adds a call form to the
+  fragment — a zero-argument pulse whose body
+  shares the caller's register file — and a
+  size-threshold inliner (Muchnick, 1997, on
+  size-gated procedure inlining; Appel, 1998, on
+  inlining enabling interprocedural optimization):
+  splicing a body at or under the bound preserves
+  runs exactly in both directions at every bound,
+  never increases call sites, and removes every
+  call when the bound covers the largest body.
+  No arguments, return plumbing, alpha-renaming
+  or recursive calls are modelled; LICM,
+  scheduling and full SCCP remain unmodelled, and
+  this is not a whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 
@@ -1260,6 +1274,13 @@ backend implements).
   `x := c`) precisely; the copy core models the copy half
   intraprocedurally and composes it with the constant half,
   no code copied.
+- Muchnick, *Advanced Compiler Design and Implementation*,
+  Morgan Kaufmann, 1997, and Appel, *Modern Compiler
+  Implementation*, Cambridge, 1998 — size-gated inlining and
+  inlining as the enabling step for interprocedural
+  optimization; the inlining core mechanizes that shape for
+  a zero-argument pulse fragment in its own form, no code
+  copied.
 - Leroy, "Formal Verification of a Realistic Compiler", *CACM*
   52(7), 2009 (CompCert) — verified compilation, including
   dead-code elimination against an observable-behaviour
