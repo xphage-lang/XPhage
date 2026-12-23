@@ -41931,9 +41931,9 @@ example :
    operator spellings, right associativity as
    a set, and every diagnostic code named in
    this file present in the C++ registry
-   (22 of its 77 codes are named here; the
-   other 55 are unmodelled, which the script
-   reports rather than hides).
+   (the full 77-code registry is pinned in the
+   diagnostic-registry section below and
+   checked exactly, in registry order).
 
    Primary sources for the shape.  Xavier
    Leroy, CACM 2009 (CompCert), cited above,
@@ -41964,9 +41964,9 @@ example :
    semantic analysis implements the modelled
    checks, or that any diagnostic is emitted
    where the model says it should be.
-   Positions, error recovery and the
-   remaining 55 diagnostic codes are
-   unmodelled.  No whole-language or
+   Positions and error recovery are
+   unmodelled; the diagnostic registry itself
+   is pinned in full below.  No whole-language or
    Rust-level claim is made; the limitations
    section stays. -/
 
@@ -43066,6 +43066,83 @@ example :
 example :
     lexSource "x.0.0 y.5" =
       [.ident "x", .op ".", .intLit "0" "", .op ".", .intLit "0" "", .ident "y", .op ".", .intLit "5" "", .eof] := by
+  decide
+
+
+/- ── Diagnostic registry: every code modelled ──
+
+   The table-refinement section above named 22
+   of the C++ diagnostic registry's 77 codes;
+   the other 55 were reported unmodelled.  This
+   section closes that gap at the registry
+   level: the full code table is pinned here in
+   registry order, and
+   `tests/formal/check_refinement.py` now checks
+   it against `diagnostic.cpp` exactly — same
+   codes, same order — instead of checking only
+   that the codes the model happens to name
+   exist.  A code added, removed or reordered
+   on either side alone fails the check.
+
+   Primary sources for the shape.  Leroy, CACM
+   2009 (CompCert), cited above, for refinement
+   between model and implementation, here the
+   registry fragment of that relation by
+   extraction and exact comparison.  Maranget,
+   "Warnings for pattern matching", Journal of
+   Functional Programming 17(3), 2007, cited
+   above for the pattern core, on diagnostics
+   as part of a compiler's specified behaviour:
+   a code that exists but is never specified is
+   a specification gap, which is what pinning
+   the whole registry removes.
+
+   Honest scope.  Registry refinement is not
+   diagnostic-behaviour refinement: nothing
+   here shows any code is emitted where it
+   should be, that messages, spans, severities
+   or suggestions agree, or that the analyser
+   implements the modelled checks.  What is
+   closed is the inventory gap — every
+   registered code is now named in the model
+   and mechanically checked.  No
+   whole-language or Rust-level claim is made;
+   the limitations section stays. -/
+
+/-- Every diagnostic code in the C++ registry
+    (`diagnostic.cpp`), in registry order,
+    checked mechanically by
+    `tests/formal/check_refinement.py`. -/
+def frontDiagCodes : List String :=
+  [
+    "XP1000", "XP2001", "XP2002", "XP2003", "XP2004", "XP2010",
+    "XP2011", "XP2012", "XP2013", "XP2014", "XP2015", "XP2016",
+    "XP2017", "XP2018", "XP2019", "XP2022", "XP2023", "XP2021",
+    "XP2020", "XP2030", "XP2040", "XP2041", "XP2042", "XP2043",
+    "XP2044", "XP2045", "XP2050", "XP2051", "XP2052", "XP2053",
+    "XP2054", "XP2055", "XP2056", "XP2057", "XP2058", "XP2059",
+    "XP2060", "XP2061", "XP2062", "XP2063", "XP2064", "XP2065",
+    "XP2066", "XP2067", "XP2068", "XP2069", "XP2070", "XP2071",
+    "XP2072", "XP2073", "XP2074", "XP2075", "XP2076", "XP2077",
+    "XP2078", "XP2100", "XP3001", "XP3002", "XP3004", "XP3003",
+    "XP3005", "XP3006", "XP3007", "XP3008", "XP3009", "XP3010",
+    "XP3011", "XP3012", "XP3013", "XP3014", "XP3015", "XP3016",
+    "XP3017", "XP3018", "XP3019", "XP3020", "XP3021"]
+
+theorem frontDiagCodes_length :
+    frontDiagCodes.length = 77 := by
+  decide
+
+theorem frontDiagCodes_nodup :
+    frontDiagCodes.Nodup := by
+  decide
+
+/-- The registry's shape: one syntax code, the
+    XP2xxx name/type/ownership block and the
+    XP3xxx borrow block, pinned at the seams. -/
+theorem frontDiagCodes_seams :
+    frontDiagCodes.head? = some "XP1000" ∧
+    frontDiagCodes.getLast? = some "XP3021" := by
   decide
 
 end XPhageCore

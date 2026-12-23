@@ -19,10 +19,10 @@ Checked, table by table:
     token_prec case must model as 0, Prec::None);
   * right associativity: C++ is_right_assoc token set vs Lean
     frontAssignOps, as sets of spellings;
-  * diagnostic codes: every XP code the Lean model names must
-    exist in the C++ diagnostic registry (diagnostic.cpp).
-    The converse is reported, not required: the model covers a
-    subset of the registry, and the count says how much.
+  * diagnostic codes: the Lean frontDiagCodes table must equal
+    the C++ diagnostic registry (diagnostic.cpp) exactly, same
+    codes in same registry order; every other XP code the model
+    names must also exist in the registry.
 
 What this does NOT check: tokenisation/parsing behaviour beyond
 these tables, positions, error recovery, semantic analysis, or
@@ -177,7 +177,17 @@ check(
 )
 
 # ── Diagnostic codes ──────────────────────────────────────────────
-registry = set(re.findall(r'\{"(XP\d{4})",', diagnostic_cpp))
+registry_order = re.findall(r'\{"(XP\d{4})",', diagnostic_cpp)
+registry = set(registry_order)
+lean_diag_codes = lean_list("frontDiagCodes")
+check(
+    "diagnostic registry (exact order)",
+    registry_order == lean_diag_codes,
+    f"C++ {len(registry_order)} codes, Lean {len(lean_diag_codes)} codes"
+    + ("" if registry_order == lean_diag_codes else
+       f"; only C++: {sorted(registry - set(lean_diag_codes))}, "
+       f"only Lean: {sorted(set(lean_diag_codes) - registry)}"),
+)
 modelled = set(re.findall(r"\b(XP\d{4})\b", lean))
 missing = sorted(modelled - registry)
 check(
@@ -186,9 +196,9 @@ check(
     f"Lean names {len(modelled)} codes, registry has {len(registry)}"
     + ("" if not missing else f"; missing from registry: {missing}"),
 )
-print(f"info diagnostic coverage: model names {len(modelled)} of "
+print(f"info diagnostic coverage: model pins {len(lean_diag_codes)} of "
       f"{len(registry)} registered codes "
-      f"({len(registry - modelled)} unmodelled)")
+      f"({len(registry - set(lean_diag_codes))} unmodelled)")
 
 if failures:
     print(f"\nREFINEMENT CHECK FAILED: {failures}")

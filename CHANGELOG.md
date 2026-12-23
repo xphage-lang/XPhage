@@ -25,6 +25,22 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: diagnostic registry pinned in
+  full — all 77 codes of the C++ registry are
+  now named in the Lean model in registry
+  order, and `tests/formal/check_refinement.py`
+  checks the table against `diagnostic.cpp`
+  exactly instead of only checking that the 22
+  codes the model happened to name exist
+  (Leroy, CACM 2009, refinement by extraction;
+  Maranget, JFP 2007, diagnostics as specified
+  behaviour).  The 55 previously unmodelled
+  codes are closed at the inventory level.
+  Registry refinement only: nothing shows any
+  code is emitted where it should be, or that
+  messages, spans or severities agree.  Not a
+  whole-language or Rust-level claim — the
+  limitations section stays, with no `sorry`.
 - Formal core: behavioural refinement of the
   lexer — the modelled lexer's token streams
   are pinned on a seven-input corpus in Lean,

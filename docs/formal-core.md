@@ -1105,15 +1105,25 @@ What this is not:
   operator spellings, suffixes exact in
   longest-match order, precedence for every
   spelling, eleven assignment operators, and
-  the 22 diagnostic codes the model names
-  present in the 77-code registry; the other
-  55 are reported unmodelled).  The modelled
+  the full 77-code diagnostic registry pinned
+  in the model and checked exactly, in
+  registry order).  The modelled
   tables are pinned in full in Lean.  This is
   table refinement only, not behavioural
   refinement: it does not show the C++ lexer,
   parser or analyser behave as the model does
   beyond these tables, and it is not a
   whole-language claim.
+  The diagnostic registry is pinned in full:
+  all 77 codes, in registry order, checked
+  exactly against `diagnostic.cpp` on every
+  `make check-formal`, closing the 55-code
+  inventory gap the table check previously only
+  reported.  Registry refinement only — no code
+  is shown to be emitted where it should be,
+  and messages, spans and severities are not
+  refined — and this is not a whole-language
+  claim.
   Behavioural refinement goes one step past the
   tables for the lexer: the modelled lexer's
   token streams are pinned on a seven-input
