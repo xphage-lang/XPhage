@@ -42082,4 +42082,556 @@ theorem frontRightAssoc_non_assign :
   decide
 
 
+
+/- ── Memory-dependence scheduling ──
+
+   The scheduling core above reorders assignments
+   only; reads and writes kept their order because
+   no memory-dependence licence was modelled.
+   This section adds that licence for a straight-
+   line block of assignments, plain loads and plain
+   stores.  Two instructions may swap when the
+   register Bernstein conditions hold (write/write,
+   write/read, read/write disjoint) and the memory
+   condition holds: if both touch the same location,
+   both must be loads.  A load/store or store/store
+   pair on one location is a true, anti- or output
+   dependence and never swaps; distinct locations
+   are the modelled form of a no-alias proof.
+
+   Primary sources for the shape.  Bernstein,
+   "Analysis of programs for parallel processing",
+   IEEE Transactions on Electronic Computers
+   15(5), 1966, cited above, for the three
+   disjointness conditions, here extended with a
+   fourth, memory, condition.  Allen & Kennedy,
+   "Optimizing Compilers for Modern Architectures",
+   Morgan Kaufmann 2002, ch. 2, on data dependence:
+   two accesses to one location with at least one
+   store are dependent (true RAW, anti WAR, output
+   WAW), which is exactly the pair this licence
+   refuses.  Muchnick, "Advanced Compiler Design
+   and Implementation", Morgan Kaufmann 1997, on
+   scheduling as dependence-preserving reordering
+   and alias analysis as the licence for moving
+   loads past stores.  Leroy, CACM 2009 (CompCert),
+   cited above, for the preservation statement —
+   here weakened in one honest place: swapping two
+   accesses permutes the observable trace, so
+   preservation is same final registers, same final
+   memory, and traces equal as multisets
+   (`List.Perm`), not the same trace order.  The
+   rules and proofs are in this file's own style;
+   no code is taken from those works.
+
+   What is proved: independence is symmetric and
+   is exactly the absence of the register and
+   memory dependences named below; an independent
+   adjacent pair swaps in both directions with
+   same final state and permuted trace; a
+   same-location load/store pair is never
+   independent, so the licence cannot cross a
+   memory dependence; concrete examples.
+
+   Honest scope.  Locations are literal `Nat`s, so
+   distinctness is decidable here; real alias
+   analysis (pointer provenance, TBAA, escape) is
+   not modelled, and no claim is made that the real
+   backend proves two accesses disjoint.  Plain
+   accesses only: acquire/release accesses are
+   synchronization and are never reordered here.
+   Straight-line adjacent swaps only, no latency,
+   resource or register-pressure model, no
+   scheduling across branches, loops or calls.
+   SSA/phi SCCP, behavioural refinement of the
+   C++ front end and the remaining diagnostic
+   codes remain unmodelled.  No whole-language or
+   Rust-level claim is made; the limitations
+   section stays. -/
+
+/-- One schedulable instruction with memory:
+    an assignment, a plain load into a register,
+    or a plain store of an expression. -/
+inductive MemInstr where
+  | assign (r : Nat) (e : OpExpr)
+  | load (loc r : Nat)
+  | store (loc : Nat) (e : OpExpr)
+  deriving DecidableEq, Repr
+
+/-- The statement an instruction executes as. -/
+def MemInstr.toStmt : MemInstr → OpStmt
+  | .assign r e => .assign r e
+  | .load loc r => .plainRead loc r
+  | .store loc e => .plainWrite loc e
+
+/-- Registers an instruction reads. -/
+def MemInstr.regReads : MemInstr → Nat → Bool
+  | .assign _ e, q => exprUses e q
+  | .load _ _, _ => false
+  | .store _ e, q => exprUses e q
+
+/-- Registers an instruction writes. -/
+def MemInstr.regWrites : MemInstr → Nat → Bool
+  | .assign r _, q => q == r
+  | .load _ r, q => q == r
+  | .store _ _, _ => false
+
+/-- The memory access an instruction makes, if
+    any: location and whether it writes. -/
+def MemInstr.memAccess :
+    MemInstr → Option (Nat × Bool)
+  | .assign _ _ => none
+  | .load loc _ => some (loc, false)
+  | .store loc _ => some (loc, true)
+
+/-- Memory-dependence-aware independence: the
+    register Bernstein conditions plus the memory
+    condition — same location only when both
+    accesses are loads. -/
+def MemIndependent (i j : MemInstr) : Prop :=
+  (∀ q, ¬ (i.regWrites q = true ∧
+    j.regWrites q = true)) ∧
+  (∀ q, i.regWrites q = true →
+    j.regReads q = false) ∧
+  (∀ q, j.regWrites q = true →
+    i.regReads q = false) ∧
+  (∀ li wi lj wj, i.memAccess = some (li, wi) →
+    j.memAccess = some (lj, wj) → li = lj →
+    wi = false ∧ wj = false)
+
+/-- Register dependence between two instructions:
+    a write/write, write/read or read/write clash
+    on some register. -/
+def MemRegDep (i j : MemInstr) : Prop :=
+  ∃ q, (i.regWrites q = true ∧
+      j.regWrites q = true) ∨
+    (i.regWrites q = true ∧
+      j.regReads q = true) ∨
+    (j.regWrites q = true ∧
+      i.regReads q = true)
+
+/-- Memory dependence: both access one location
+    and at least one of them stores (Allen &
+    Kennedy's data dependence). -/
+def MemDep (i j : MemInstr) : Prop :=
+  ∃ loc wi wj, i.memAccess = some (loc, wi) ∧
+    j.memAccess = some (loc, wj) ∧
+    (wi = true ∨ wj = true)
+
+/-- Independence is exactly the absence of both
+    dependences. -/
+theorem memIndependent_iff_no_dependence
+    (i j : MemInstr) :
+    MemIndependent i j ↔
+      ¬ MemRegDep i j ∧ ¬ MemDep i j := by
+  constructor
+  · rintro ⟨hww, hwr, hrw, hmem⟩
+    constructor
+    · rintro ⟨q, h | h | h⟩
+      · exact hww q h
+      · rw [hwr q h.1] at h
+        cases h.2
+      · rw [hrw q h.1] at h
+        cases h.2
+    · rintro ⟨loc, wi, wj, hi, hj, hw⟩
+      obtain ⟨hwi, hwj⟩ :=
+        hmem loc wi loc wj hi hj rfl
+      rcases hw with hw | hw
+      · rw [hw] at hwi; cases hwi
+      · rw [hw] at hwj; cases hwj
+  · rintro ⟨hreg, hmem⟩
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · intro q h
+      exact hreg ⟨q, Or.inl h⟩
+    · intro q h
+      cases hr : j.regReads q with
+      | false => rfl
+      | true =>
+          exact absurd ⟨q, Or.inr (Or.inl
+            ⟨h, hr⟩)⟩ hreg
+    · intro q h
+      cases hr : i.regReads q with
+      | false => rfl
+      | true =>
+          exact absurd ⟨q, Or.inr (Or.inr
+            ⟨h, hr⟩)⟩ hreg
+    · intro li wi lj wj hi hj hloc
+      subst hloc
+      by_cases hwi : wi = false
+      · refine ⟨hwi, ?_⟩
+        by_cases hwj : wj = false
+        · exact hwj
+        · exact absurd ⟨li, wi, wj, hi, hj,
+            Or.inr (by
+              cases wj with
+              | false => exact absurd rfl hwj
+              | true => rfl)⟩ hmem
+      · exact absurd ⟨li, wi, wj, hi, hj,
+          Or.inl (by
+            cases wi with
+            | false => exact absurd rfl hwi
+            | true => rfl)⟩ hmem
+
+/-- Independence is symmetric. -/
+theorem memIndependent_symm {i j : MemInstr}
+    (h : MemIndependent i j) :
+    MemIndependent j i := by
+  obtain ⟨hww, hwr, hrw, hmem⟩ := h
+  refine ⟨fun q hq => hww q ⟨hq.2, hq.1⟩,
+    hrw, hwr, ?_⟩
+  intro lj wj li wi hj hi hloc
+  obtain ⟨hwi, hwj⟩ :=
+    hmem li wi lj wj hi hj hloc.symm
+  exact ⟨hwj, hwi⟩
+
+/-- A same-location load/store pair is never
+    independent: the licence cannot cross a true
+    or anti memory dependence. -/
+theorem memIndependent_load_store_same_loc
+    {loc r : Nat} {e : OpExpr} :
+    ¬ MemIndependent (.load loc r)
+      (.store loc e) := by
+  intro h
+  obtain ⟨_, hw⟩ := h.2.2.2 loc false loc true
+    rfl rfl rfl
+  cases hw
+
+/-- A same-location store/store pair is never
+    independent (output dependence). -/
+theorem memIndependent_store_store_same_loc
+    {loc : Nat} {e f : OpExpr} :
+    ¬ MemIndependent (.store loc e)
+      (.store loc f) := by
+  intro h
+  obtain ⟨hw, _⟩ := h.2.2.2 loc true loc true
+    rfl rfl rfl
+  cases hw
+
+/-- Two loads of one location may swap (read/read
+    is harmless), given distinct targets. -/
+theorem memIndependent_load_load {loc r1 r2 : Nat}
+    (h : r1 ≠ r2) :
+    MemIndependent (.load loc r1)
+      (.load loc r2) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro q hq
+    simp [MemInstr.regWrites] at hq
+    exact h (hq.1.symm.trans hq.2)
+  · intro q _
+    rfl
+  · intro q _
+    rfl
+  · intro li wi lj wj hi hj _
+    simp [MemInstr.memAccess] at hi hj
+    exact ⟨hi.2, hj.2⟩
+
+/-- An independent adjacent pair swaps: same
+    final registers and memory, trace permuted.
+    The read value a load observes is carried
+    across unchanged — independence is what makes
+    that sound, since no swapped store writes the
+    loaded location or the registers the other
+    instruction reads. -/
+theorem memSched_swap {tid : Nat}
+    {i j : MemInstr} (h : MemIndependent i j)
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (hr : OpRun tid (.seq i.toStmt j.toStmt)
+      regs mem trace regs' mem') :
+    ∃ trace', OpRun tid
+        (.seq j.toStmt i.toStmt)
+        regs mem trace' regs' mem' ∧
+      trace.Perm trace' := by
+  obtain ⟨hww, hwr, hrw, hmem⟩ := h
+  cases i with
+  | assign r1 e1 =>
+    cases j with
+    | assign r2 e2 =>
+        have hne : r1 ≠ r2 := by
+          intro he; subst he
+          exact hww r1 ⟨by
+            simp [MemInstr.regWrites], by
+            simp [MemInstr.regWrites]⟩
+        have hu1 : exprUses e1 r2 = false :=
+          hrw r2 (by simp [MemInstr.regWrites])
+        have hu2 : exprUses e2 r1 = false :=
+          hwr r1 (by simp [MemInstr.regWrites])
+        simp only [MemInstr.toStmt] at hr ⊢
+        cases hr with
+        | seq h1 h2 =>
+            cases h1; cases h2
+            have heq : opUpdate
+                  (opUpdate regs r2
+                    (opEval regs e2)) r1
+                  (opEval
+                    (opUpdate regs r2
+                      (opEval regs e2)) e1) =
+                opUpdate
+                  (opUpdate regs r1
+                    (opEval regs e1)) r2
+                  (opEval
+                    (opUpdate regs r1
+                      (opEval regs e1)) e2) := by
+              rw [opEval_update_of_not_uses hu1,
+                opEval_update_of_not_uses hu2]
+              exact opUpdate_commute
+                (fun he => hne he.symm)
+            refine ⟨[], ?_, ?_⟩
+            · rw [← heq]
+              exact OpRun.seq OpRun.assign
+                OpRun.assign
+            · simp
+    | load loc r2 =>
+        have hne : r1 ≠ r2 := by
+          intro he; subst he
+          exact hww r1 ⟨by
+            simp [MemInstr.regWrites], by
+            simp [MemInstr.regWrites]⟩
+        have hu1 : exprUses e1 r2 = false :=
+          hrw r2 (by simp [MemInstr.regWrites])
+        simp only [MemInstr.toStmt] at hr ⊢
+        cases hr with
+        | seq h1 h2 =>
+            cases h1
+            cases h2 with
+            | plainRead =>
+                rename_i v
+                have heq : opUpdate
+                      (opUpdate regs r2 v) r1
+                      (opEval
+                        (opUpdate regs r2 v) e1) =
+                    opUpdate
+                      (opUpdate regs r1
+                        (opEval regs e1)) r2 v := by
+                  rw [opEval_update_of_not_uses
+                    hu1]
+                  exact opUpdate_commute
+                    (fun he => hne he.symm)
+                refine ⟨[.plainRead tid loc v], ?_, ?_⟩
+                · rw [← heq]
+                  exact OpRun.seq OpRun.plainRead
+                    OpRun.assign
+                · simp
+    | store loc e2 =>
+        have hu2 : exprUses e2 r1 = false :=
+          hwr r1 (by simp [MemInstr.regWrites])
+        simp only [MemInstr.toStmt] at hr ⊢
+        cases hr with
+        | seq h1 h2 =>
+            cases h1; cases h2
+            have heq : opUpdate mem loc
+                  (opEval regs e2) =
+                opUpdate mem loc
+                  (opEval (opUpdate regs r1
+                    (opEval regs e1)) e2) := by
+              rw [opEval_update_of_not_uses hu2]
+            refine ⟨[.plainWrite tid loc (opEval regs e2)], ?_, ?_⟩
+            · rw [← heq]
+              exact OpRun.seq OpRun.plainWrite
+                OpRun.assign
+            · simp [opEval_update_of_not_uses hu2]
+  | load loc1 r1 =>
+    cases j with
+    | assign r2 e2 =>
+        have hne : r1 ≠ r2 := by
+          intro he; subst he
+          exact hww r1 ⟨by
+            simp [MemInstr.regWrites], by
+            simp [MemInstr.regWrites]⟩
+        have hu2 : exprUses e2 r1 = false :=
+          hwr r1 (by simp [MemInstr.regWrites])
+        simp only [MemInstr.toStmt] at hr ⊢
+        cases hr with
+        | seq h1 h2 =>
+            cases h1 with
+            | plainRead =>
+                rename_i v
+                cases h2
+                have heq : opUpdate
+                      (opUpdate regs r2
+                        (opEval regs e2)) r1 v =
+                    opUpdate
+                      (opUpdate regs r1 v) r2
+                      (opEval
+                        (opUpdate regs r1 v)
+                        e2) := by
+                  rw [opEval_update_of_not_uses
+                    hu2]
+                  exact opUpdate_commute
+                    (fun he => hne he.symm)
+                refine ⟨[.plainRead tid loc1 v], ?_, ?_⟩
+                · rw [← heq]
+                  exact OpRun.seq OpRun.assign
+                    OpRun.plainRead
+                · simp
+    | load loc2 r2 =>
+        have hne : r1 ≠ r2 := by
+          intro he; subst he
+          exact hww r1 ⟨by
+            simp [MemInstr.regWrites], by
+            simp [MemInstr.regWrites]⟩
+        simp only [MemInstr.toStmt] at hr ⊢
+        cases hr with
+        | seq h1 h2 =>
+            cases h1 with
+            | plainRead =>
+                rename_i v1
+                cases h2 with
+                | plainRead =>
+                    rename_i v2
+                    have heq : opUpdate
+                          (opUpdate regs r2 v2)
+                          r1 v1 =
+                        opUpdate
+                          (opUpdate regs r1 v1)
+                          r2 v2 :=
+                      opUpdate_commute
+                        (fun he => hne he.symm)
+                    refine ⟨[.plainRead tid loc2 v2, .plainRead tid loc1 v1], ?_, ?_⟩
+                    · rw [← heq]
+                      exact OpRun.seq
+                        OpRun.plainRead
+                        OpRun.plainRead
+                    · simp [List.Perm.swap]
+    | store loc2 e2 =>
+        have hloc : loc1 ≠ loc2 := by
+          intro he; subst he
+          obtain ⟨_, hw⟩ := hmem loc1 false
+            loc1 true rfl rfl rfl
+          cases hw
+        have hu2 : exprUses e2 r1 = false :=
+          hwr r1 (by simp [MemInstr.regWrites])
+        simp only [MemInstr.toStmt] at hr ⊢
+        cases hr with
+        | seq h1 h2 =>
+            cases h1 with
+            | plainRead =>
+                rename_i v
+                cases h2
+                have heq : opUpdate mem loc2
+                      (opEval regs e2) =
+                    opUpdate mem loc2
+                      (opEval
+                        (opUpdate regs r1 v)
+                        e2) := by
+                  rw [opEval_update_of_not_uses
+                    hu2]
+                refine ⟨[.plainWrite tid loc2 (opEval regs e2), .plainRead tid loc1 v], ?_, ?_⟩
+                · rw [← heq]
+                  exact OpRun.seq
+                    OpRun.plainWrite
+                    OpRun.plainRead
+                · simp [List.Perm.swap, opEval_update_of_not_uses hu2]
+  | store loc1 e1 =>
+    cases j with
+    | assign r2 e2 =>
+        have hu1 : exprUses e1 r2 = false :=
+          hrw r2 (by simp [MemInstr.regWrites])
+        simp only [MemInstr.toStmt] at hr ⊢
+        cases hr with
+        | seq h1 h2 =>
+            cases h1; cases h2
+            have heq : opUpdate mem loc1
+                  (opEval
+                    (opUpdate regs r2
+                      (opEval regs e2)) e1) =
+                opUpdate mem loc1
+                  (opEval regs e1) := by
+              rw [opEval_update_of_not_uses hu1]
+            refine ⟨[.plainWrite tid loc1 (opEval (opUpdate regs r2 (opEval regs e2)) e1)], ?_, ?_⟩
+            · rw [← heq]
+              exact OpRun.seq OpRun.assign
+                OpRun.plainWrite
+            · simp [opEval_update_of_not_uses hu1]
+    | load loc2 r2 =>
+        have hloc : loc1 ≠ loc2 := by
+          intro he; subst he
+          obtain ⟨hw, _⟩ := hmem loc1 true
+            loc1 false rfl rfl rfl
+          cases hw
+        have hu1 : exprUses e1 r2 = false :=
+          hrw r2 (by simp [MemInstr.regWrites])
+        simp only [MemInstr.toStmt] at hr ⊢
+        cases hr with
+        | seq h1 h2 =>
+            cases h1
+            cases h2 with
+            | plainRead =>
+                rename_i v
+                have heq : opUpdate mem loc1
+                      (opEval
+                        (opUpdate regs r2 v) e1) =
+                    opUpdate mem loc1
+                      (opEval regs e1) := by
+                  rw [opEval_update_of_not_uses
+                    hu1]
+                refine ⟨[.plainRead tid loc2 v, .plainWrite tid loc1 (opEval (opUpdate regs r2 v) e1)], ?_, ?_⟩
+                · rw [← heq]
+                  exact OpRun.seq
+                    OpRun.plainRead
+                    OpRun.plainWrite
+                · simp [List.Perm.swap, opEval_update_of_not_uses hu1]
+    | store loc2 e2 =>
+        have hloc : loc1 ≠ loc2 := by
+          intro he; subst he
+          obtain ⟨hw, _⟩ := hmem loc1 true
+            loc1 true rfl rfl rfl
+          cases hw
+        simp only [MemInstr.toStmt] at hr ⊢
+        cases hr with
+        | seq h1 h2 =>
+            cases h1; cases h2
+            have heq : opUpdate
+                  (opUpdate mem loc2
+                    (opEval regs e2)) loc1
+                  (opEval regs e1) =
+                opUpdate
+                  (opUpdate mem loc1
+                    (opEval regs e1)) loc2
+                  (opEval regs e2) :=
+              opUpdate_commute (fun he => hloc he.symm)
+            refine ⟨[.plainWrite tid loc2 (opEval regs e2), .plainWrite tid loc1 (opEval regs e1)], ?_, ?_⟩
+            · rw [← heq]
+              exact OpRun.seq OpRun.plainWrite
+                  OpRun.plainWrite
+            · simp [List.Perm.swap]
+
+/-- Swapping is its own inverse licence: the
+    swapped pair swaps back, so preservation
+    holds in both directions. -/
+theorem memSched_swap_iff {tid : Nat}
+    {i j : MemInstr} (h : MemIndependent i j)
+    {regs regs' : OpRegs} {mem mem' : OpMem} :
+    (∃ trace, OpRun tid (.seq i.toStmt j.toStmt)
+        regs mem trace regs' mem') ↔
+      ∃ trace, OpRun tid (.seq j.toStmt i.toStmt)
+        regs mem trace regs' mem' := by
+  constructor
+  · rintro ⟨trace, hr⟩
+    obtain ⟨trace', hr', _⟩ :=
+      memSched_swap h hr
+    exact ⟨trace', hr'⟩
+  · rintro ⟨trace, hr⟩
+    obtain ⟨trace', hr', _⟩ :=
+      memSched_swap (memIndependent_symm h) hr
+    exact ⟨trace', hr'⟩
+
+/-- Example: a load and a store of distinct
+    locations, the store not reading the load's
+    target, are independent. -/
+example :
+    MemIndependent (.load 0 1)
+      (.store 2 (.reg 3)) := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;>
+    simp [MemInstr.regWrites, MemInstr.regReads,
+      MemInstr.memAccess, exprUses]
+
+/-- Example: the same pair on one location is
+    dependent and refused. -/
+example :
+    ¬ MemIndependent (.load 0 1)
+      (.store 0 (.reg 3)) :=
+  memIndependent_load_store_same_loc
+
+
 end XPhageCore

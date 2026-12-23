@@ -1035,6 +1035,25 @@ What this is not:
   or resource model; C++ front-end refinement
   remains unmodelled, and this is not a
   whole-language claim.
+  The memory-dependence scheduling core extends
+  that licence to plain loads and stores beside
+  assignments (Allen & Kennedy, 2002, ch. 2:
+  two accesses to one location with at least one
+  store are dependent — true, anti and output;
+  Muchnick, 1997, on alias analysis as the
+  licence for moving loads past stores):
+  independence adds the memory condition — same
+  location only when both accesses are loads —
+  to the register Bernstein conditions, is
+  exactly the absence of the named register and
+  memory dependences, and an independent adjacent
+  pair swaps in both directions with same final
+  registers and memory and traces equal as
+  multisets, the trace order itself permuting.
+  Literal locations only (real alias analysis
+  unmodelled), plain accesses only
+  (acquire/release never reordered), and this is
+  not a whole-language claim.
   The SCCP core rebuilds constant propagation
   on the Wegman–Zadeck lattice — undefined,
   constant, overdefined (Wegman & Zadeck,

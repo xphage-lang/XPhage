@@ -25,6 +25,34 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: memory-dependence scheduling —
+  the scheduling licence now covers plain loads
+  and stores beside assignments (Bernstein,
+  IEEE Transactions on Electronic Computers
+  1966, three disjointness conditions; Allen &
+  Kennedy, 2002, ch. 2, data dependence: one
+  location with at least one store is dependent;
+  Muchnick, 1997, alias analysis as the licence
+  for moving loads past stores; Leroy, CACM
+  2009, preservation): independence is the
+  register Bernstein conditions plus the memory
+  condition — same location only when both
+  accesses are loads — and is exactly the
+  absence of the named register and memory
+  dependences; an independent adjacent pair
+  swaps in both directions with same final
+  registers and memory and traces equal as
+  multisets (the trace order itself permutes,
+  stated plainly); same-location load/store and
+  store/store pairs are never independent.
+  Modelled fragment only: literal locations
+  (real alias analysis unmodelled), plain
+  accesses only (acquire/release never
+  reordered), straight-line adjacent swaps, no
+  latency/resource model, and no claim the real
+  backend proves accesses disjoint.  Not a
+  whole-language or Rust-level claim — the
+  limitations section stays, with no `sorry`.
 - Formal core: C++ table refinement check —
   the modelled front-end tables are now
   mechanically checked against the real C++
