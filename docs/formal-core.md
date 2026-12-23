@@ -1073,6 +1073,24 @@ What this is not:
   no SSA form, phi nodes or sparse def-use
   worklist; this is not a whole-language
   claim.
+  The SSA core adds the data layer sparse SCCP
+  runs on (Cytron, Ferrante, Rosen, Wegman &
+  Zadeck, TOPLAS 1991: single assignment and
+  phi-functions at merges; Wegman & Zadeck,
+  TOPLAS 1991, executable edges and the sparse
+  worklist): versioned names with a lattice
+  value per version, phi values as least upper
+  bounds of incoming versions, constant phis
+  sourced from and agreeing with constant
+  incoming versions, executable-predecessor
+  phis that ignore dead arms entirely,
+  duplicate-free definition lists that never
+  disturb an earlier version, and def-use edges
+  routing a changed name exactly to its recorded
+  uses.  Data layer only — no dominance
+  computation, renaming pass or proved sparse
+  solver — and this is not a whole-language
+  claim.
   The modelled front-end tables are refined
   against the real C++ implementation
   mechanically: `tests/formal/check_refinement.py`,
@@ -1405,3 +1423,13 @@ backend implements).
   semantics; cited as the standard differential testing
   substitutes for here, and for the weakened observation
   the dead-assignment core proves preservation under.
+- Cytron, Ferrante, Rosen, Wegman & Zadeck,
+  "Efficiently Computing Static Single
+  Assignment Form and the Control Dependence
+  Graph", *ACM Transactions on Programming
+  Languages and Systems* 13(4), 1991 — single
+  assignment and phi-functions at merges; the
+  SSA core mechanizes that data layer (versioned
+  names, phi least upper bounds, executable-
+  predecessor phis, def-use edges) in its own
+  form, no code copied.

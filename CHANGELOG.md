@@ -25,6 +25,31 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: SSA form and phi nodes for
+  SCCP — versioned names (register, version)
+  with a lattice value per version (Cytron,
+  Ferrante, Rosen, Wegman & Zadeck, TOPLAS
+  1991: single assignment, phi-functions at
+  merges; Wegman & Zadeck, TOPLAS 1991,
+  executable edges and the sparse worklist;
+  Cousot & Cousot, POPL 1977, soundness): a
+  phi value is the least upper bound of its
+  incoming versions, a constant phi comes from
+  a constant incoming version and every
+  constant incoming version agrees with it, a
+  phi over executable predecessors ignores dead
+  predecessors entirely (a dead arm's distinct
+  constant cannot poison the merge), defining
+  versions in a duplicate-free list never
+  disturbs an earlier version, and def-use
+  edges route a changed name exactly to its
+  recorded uses.  Modelled data layer only: no
+  dominance/dominance-frontier computation, no
+  renaming pass over a CFG, no proved sparse
+  solver, and no claim the real backend builds
+  this form.  Not a whole-language or
+  Rust-level claim — the limitations section
+  stays, with no `sorry`.
 - Formal core: memory-dependence scheduling —
   the scheduling licence now covers plain loads
   and stores beside assignments (Bernstein,

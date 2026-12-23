@@ -42634,4 +42634,357 @@ example :
   memIndependent_load_store_same_loc
 
 
+
+/- ── SSA form and phi nodes for SCCP ──
+
+   The SCCP core above works over registers in
+   structured control flow: merges join whole
+   environments, and there is no SSA form, no phi
+   node and no sparse def-use worklist.  This
+   section adds the SSA layer the real sparse
+   algorithm runs on: versioned names (register,
+   version), a lattice value per version, phi
+   nodes at merges whose value is the meet of
+   their incoming versions, executable-edge phi
+   evaluation (only predecessors control can
+   actually arrive from contribute), single
+   assignment as a checked property of a
+   definition list, and def-use edges as the
+   sparse worklist's routes.
+
+   Primary sources for the shape.  Cytron,
+   Ferrante, Rosen, Wegman & Zadeck,
+   "Efficiently computing static single
+   assignment form and the control dependence
+   graph", ACM Transactions on Programming
+   Languages and Systems 13(4), 1991: each
+   variable assigned once, phi-functions at
+   merge points selecting among incoming
+   definitions, dominance frontiers placing
+   them.  Wegman & Zadeck, TOPLAS 1991, cited
+   above: SCCP over SSA form, executable edges,
+   and the sparse worklist that revisits only
+   uses of a name whose lattice value changed.
+   Cousot & Cousot, POPL 1977, cited above, for
+   the soundness relation between the abstract
+   phi value and concrete incoming values.  The
+   definitions and proofs are in this file's own
+   style; no code is taken from those works.
+
+   What is proved: a phi value is the least
+   upper bound of its incoming values (each
+   incoming value is below it, and any common
+   upper bound is above it); a constant phi
+   comes from a constant incoming version and
+   every constant incoming version agrees with
+   it, so under agreement with concrete values
+   the phi constant is the concrete value; a
+   phi over executable predecessors ignores dead
+   predecessors entirely — a dead arm's distinct
+   constant cannot poison the merge, the sparse
+   form of the earlier executable-edge result;
+   defining versions in a duplicate-free list
+   never disturbs an earlier version's value
+   (single assignment made operational); and
+   def-use edges route a changed name exactly
+   to its recorded uses.
+
+   Honest scope.  This is the SSA data layer,
+   not SSA construction: no dominance or
+   dominance-frontier computation, no renaming
+   pass over a control-flow graph, no proof the
+   real backend builds this form, and the
+   worklist here is the edge relation, not a
+   proved-terminating sparse solver over a CFG
+   (the lattice height bound above is what such
+   a solver's termination rests on).  Behavioural
+   refinement of the C++ front end and the
+   remaining diagnostic codes remain unmodelled.
+   No whole-language or Rust-level claim is
+   made; the limitations section stays. -/
+
+/-- An SSA name: a register and its version.
+    Each name is defined at most once. -/
+abbrev SSAName := Nat × Nat
+
+/-- A lattice value per SSA name. -/
+abbrev SSAEnv := SSAName → SCCPVal
+
+/-- The value of a phi node: the meet (least
+    upper bound) of its incoming versions'
+    values, undefined when there are none. -/
+def ssaPhi (env : SSAEnv) :
+    List SSAName → SCCPVal
+  | [] => .undef
+  | name :: rest =>
+      sccpMeet (env name) (ssaPhi env rest)
+
+theorem ssaPhi_nil (env : SSAEnv) :
+    ssaPhi env [] = .undef :=
+  rfl
+
+theorem ssaPhi_cons (env : SSAEnv)
+    (name : SSAName) (rest : List SSAName) :
+    ssaPhi env (name :: rest) =
+      sccpMeet (env name) (ssaPhi env rest) :=
+  rfl
+
+/-- Every incoming value is below the phi
+    value in the information order. -/
+theorem ssaPhi_le_of_mem {env : SSAEnv}
+    {names : List SSAName} {name : SSAName}
+    (h : name ∈ names) :
+    SCCPLE (env name) (ssaPhi env names) := by
+  induction names with
+  | nil => cases h
+  | cons head rest ih =>
+      rw [ssaPhi_cons]
+      rcases List.mem_cons.mp h with rfl | h
+      · exact sccpLE_meet_left _ _
+      · exact sccpLE_trans (ih h)
+          (sccpLE_meet_right _ _)
+
+/-- The phi value is the least such bound: any
+    common upper bound of the incoming values
+    is above it. -/
+theorem ssaPhi_least {env : SSAEnv}
+    {names : List SSAName} {bound : SCCPVal}
+    (h : ∀ name ∈ names,
+      SCCPLE (env name) bound) :
+    SCCPLE (ssaPhi env names) bound := by
+  induction names with
+  | nil => exact sccpLE_undef bound
+  | cons head rest ih =>
+      rw [ssaPhi_cons]
+      apply sccpMeet_least
+      · exact h head (by simp)
+      · exact ih (fun name hname =>
+          h name (List.mem_cons_of_mem head
+            hname))
+
+/-- A constant phi comes from somewhere: some
+    incoming version already holds that
+    constant. -/
+theorem ssaPhi_const_source {env : SSAEnv}
+    {names : List SSAName} {n : Nat}
+    (h : ssaPhi env names = .const n) :
+    ∃ name ∈ names, env name = .const n := by
+  induction names with
+  | nil =>
+      rw [ssaPhi_nil] at h
+      cases h
+  | cons head rest ih =>
+      rw [ssaPhi_cons] at h
+      rcases sccpMeet_const_iff.mp h with
+        ⟨hhead, _⟩ | ⟨_, hrest⟩
+      · exact ⟨head, by simp, hhead⟩
+      · obtain ⟨name, hname, hval⟩ := ih hrest
+        exact ⟨name,
+          List.mem_cons_of_mem head hname,
+          hval⟩
+
+/-- Every constant incoming version agrees with
+    a constant phi: distinct constants would
+    meet to overdefined, not to a constant. -/
+theorem ssaPhi_const_agree {env : SSAEnv}
+    {names : List SSAName} {name : SSAName}
+    {n m : Nat} (hmem : name ∈ names)
+    (hphi : ssaPhi env names = .const n)
+    (hname : env name = .const m) :
+    m = n := by
+  have hle : SCCPLE (env name)
+      (ssaPhi env names) :=
+    ssaPhi_le_of_mem hmem
+  rw [hphi, hname] at hle
+  exact hle
+
+/-- Agreement between abstract SSA values and
+    concrete version values. -/
+def SSAAgree (env : SSAEnv)
+    (vals : SSAName → Nat) : Prop :=
+  ∀ name n, env name = .const n →
+    vals name = n
+
+/-- Phi soundness: a constant phi is the
+    concrete value of the incoming version it
+    came from, under agreement. -/
+theorem ssaPhi_sound {env : SSAEnv}
+    {vals : SSAName → Nat}
+    {names : List SSAName} {n : Nat}
+    (hagree : SSAAgree env vals)
+    (h : ssaPhi env names = .const n) :
+    ∃ name ∈ names, vals name = n := by
+  obtain ⟨name, hname, hval⟩ :=
+    ssaPhi_const_source h
+  exact ⟨name, hname, hagree name n hval⟩
+
+/-- A phi over predecessor edges, each marked
+    executable or not: only executable
+    predecessors contribute. -/
+def ssaPhiExec (env : SSAEnv)
+    (preds : List (SSAName × Bool)) :
+    SCCPVal :=
+  ssaPhi env
+    ((preds.filter (fun p => p.2)).map
+      Prod.fst)
+
+/-- A dead predecessor contributes nothing:
+    adding one never changes the phi value,
+    whatever constant it holds. -/
+theorem ssaPhiExec_dead_head (env : SSAEnv)
+    (name : SSAName)
+    (preds : List (SSAName × Bool)) :
+    ssaPhiExec env ((name, false) :: preds) =
+      ssaPhiExec env preds := by
+  simp [ssaPhiExec]
+
+/-- The sparse executable-edge result: when the
+    only executable predecessor holds a
+    constant, the phi is that constant, even if
+    a dead predecessor holds a different one. -/
+theorem ssaPhiExec_single_live {env : SSAEnv}
+    {live dead : SSAName} {n : Nat}
+    (hlive : env live = .const n) :
+    ssaPhiExec env
+        [(live, true), (dead, false)] =
+      .const n := by
+  simp [ssaPhiExec, ssaPhi, hlive,
+    sccpMeet_undef_right]
+
+/-- Defining one SSA version: update its
+    lattice value, leave every other name. -/
+def ssaDefine (env : SSAEnv) (name : SSAName)
+    (val : SCCPVal) : SSAEnv :=
+  fun other =>
+    if other = name then val else env other
+
+theorem ssaDefine_self (env : SSAEnv)
+    (name : SSAName) (val : SCCPVal) :
+    ssaDefine env name val name = val := by
+  simp [ssaDefine]
+
+theorem ssaDefine_ne {env : SSAEnv}
+    {name other : SSAName} {val : SCCPVal}
+    (h : other ≠ name) :
+    ssaDefine env name val other =
+      env other := by
+  simp [ssaDefine, h]
+
+/-- Defining a list of versions in order. -/
+def ssaDefineAll (env : SSAEnv) :
+    List (SSAName × SCCPVal) → SSAEnv
+  | [] => env
+  | (name, val) :: rest =>
+      ssaDefineAll (ssaDefine env name val) rest
+
+/-- Single assignment, operationally: in a
+    duplicate-free definition list, a version's
+    value survives every later definition —
+    nothing is ever redefined. -/
+theorem ssaDefineAll_preserves {env : SSAEnv}
+    {defs : List (SSAName × SCCPVal)}
+    (hnodup :
+      (defs.map Prod.fst).Nodup)
+    {name : SSAName} {val : SCCPVal}
+    (hmem : (name, val) ∈ defs) :
+    ssaDefineAll env defs name = val := by
+  induction defs generalizing env with
+  | nil => cases hmem
+  | cons head rest ih =>
+      obtain ⟨headName, headVal⟩ := head
+      simp only [List.map_cons,
+        List.nodup_cons] at hnodup
+      rcases List.mem_cons.mp hmem with
+        heq | hmem
+      · injection heq with hname hval
+        subst hname; subst hval
+        show ssaDefineAll
+            (ssaDefine env name val) rest
+            name = val
+        have hframe : ∀ (e : SSAEnv)
+            (ds : List (SSAName × SCCPVal)),
+            name ∉ ds.map Prod.fst →
+            ssaDefineAll e ds name = e name := by
+          intro e ds
+          induction ds generalizing e with
+          | nil => intro _; rfl
+          | cons d ds ihds =>
+              obtain ⟨dn, dv⟩ := d
+              intro hnotin
+              simp only [List.map_cons,
+                List.mem_cons, not_or] at hnotin
+              show ssaDefineAll
+                  (ssaDefine e dn dv) ds
+                  name = e name
+              rw [ihds (e := ssaDefine e dn dv) hnotin.2]
+              exact ssaDefine_ne
+                (fun he => hnotin.1 he)
+        rw [hframe _ rest hnodup.1]
+        exact ssaDefine_self env name val
+      · exact ih hnodup.2 hmem
+
+/-- Def-use edges: pairs of a defined name and
+    a name whose value depends on it — the
+    routes a sparse worklist follows when a
+    name's lattice value changes. -/
+def ssaUsesOf (edges : List (SSAName × SSAName))
+    (name : SSAName) : List SSAName :=
+  (edges.filter (fun e => e.1 = name)).map
+    Prod.snd
+
+/-- A recorded use is routed to: if an edge
+    from `name` to `use` exists, `use` is among
+    the names revisited when `name` changes. -/
+theorem ssaUsesOf_mem_of_edge
+    {edges : List (SSAName × SSAName)}
+    {name use : SSAName}
+    (h : (name, use) ∈ edges) :
+    use ∈ ssaUsesOf edges name := by
+  unfold ssaUsesOf
+  apply List.mem_map.mpr
+  exact ⟨(name, use),
+    List.mem_filter.mpr ⟨h, by simp⟩, rfl⟩
+
+/-- Only recorded uses are routed to: every
+    revisited name has an edge from the changed
+    name, so the sparse worklist never revisits
+    an unrelated version. -/
+theorem ssaUsesOf_edge_of_mem
+    {edges : List (SSAName × SSAName)}
+    {name use : SSAName}
+    (h : use ∈ ssaUsesOf edges name) :
+    (name, use) ∈ edges := by
+  unfold ssaUsesOf at h
+  obtain ⟨⟨a, b⟩, hmem, hb⟩ :=
+    List.mem_map.mp h
+  obtain ⟨hedge, hname⟩ :=
+    List.mem_filter.mp hmem
+  have ha : a = name := by
+    simpa using hname
+  subst ha
+  simp only [Prod.snd] at hb
+  subst hb
+  exact hedge
+
+/-- Example: a phi of two versions of register
+    0, one constant and one undefined, is the
+    constant. -/
+example :
+    ssaPhi
+        (ssaDefine (fun _ => .undef)
+          (0, 1) (.const 7))
+        [(0, 1), (0, 2)] = .const 7 := by
+  simp [ssaPhi, ssaDefine, sccpMeet]
+
+/-- Example: distinct constants meet through a
+    phi to overdefined. -/
+example :
+    ssaPhi
+        (fun name =>
+          if name = (0, 1) then .const 7
+          else .const 9)
+        [(0, 1), (0, 2)] = .over := by
+  simp [ssaPhi, sccpMeet]
+
+
 end XPhageCore
