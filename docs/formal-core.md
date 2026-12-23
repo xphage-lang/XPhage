@@ -1052,8 +1052,30 @@ What this is not:
   with a stable round a fixpoint.  Structured
   control flow with bounded repeats unrolled;
   no SSA form, phi nodes or sparse def-use
-  worklist, and C++ front-end refinement
-  remains unmodelled; this is not a
+  worklist; this is not a whole-language
+  claim.
+  The modelled front-end tables are refined
+  against the real C++ implementation
+  mechanically: `tests/formal/check_refinement.py`,
+  run by `make check-formal`, extracts the
+  C++ keyword table, emitted operator
+  spellings, type-suffix table, `Prec` enum
+  composed with `token_prec`, the
+  right-associative operator set and the
+  diagnostic registry, and fails on any
+  disagreement with the modelled tables
+  (83 keywords exact in source order, 48
+  operator spellings, suffixes exact in
+  longest-match order, precedence for every
+  spelling, eleven assignment operators, and
+  the 22 diagnostic codes the model names
+  present in the 77-code registry; the other
+  55 are reported unmodelled).  The modelled
+  tables are pinned in full in Lean.  This is
+  table refinement only, not behavioural
+  refinement: it does not show the C++ lexer,
+  parser or analyser behave as the model does
+  beyond these tables, and it is not a
   whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.

@@ -25,6 +25,30 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: C++ table refinement check —
+  the modelled front-end tables are now
+  mechanically checked against the real C++
+  implementation on every `make check-formal`
+  (`tests/formal/check_refinement.py` extracts
+  both sides and fails on disagreement):
+  the 83-word keyword table exact in source
+  order, the 48 operator spellings as sets,
+  the type-suffix table exact in longest-match
+  order, precedence for every operator
+  spelling (the `Prec` enum composed with
+  `token_prec`), the eleven right-associative
+  assignment operators, and every diagnostic
+  code the model names present in the C++
+  registry (22 of 77 codes named; the other
+  55 reported unmodelled).  The modelled
+  tables are also pinned in full in Lean.
+  All tables currently agree; no compiler
+  code changed.  Table refinement only: this
+  does not show the C++ lexer, parser or
+  analyser behave as the model does beyond
+  these tables, and it is not a
+  whole-language or Rust-level claim — the
+  limitations section stays, with no `sorry`.
 - Formal core: sparse conditional constant
   propagation — the Wegman–Zadeck lattice
   (undefined, constant, overdefined) over the

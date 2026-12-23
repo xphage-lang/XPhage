@@ -41904,5 +41904,182 @@ example :
       sccpExpr, sccpToConstEnv, cpExpr]
   · rfl
 
+/- ── C++ refinement: modelled tables pinned ──
+
+   The front-end core above mirrors tables of
+   the real C++ implementation: the keyword
+   table, operator spellings, type suffixes,
+   the Pratt precedence table and the
+   right-associative assignment operators.
+   A mirror claim decays silently when either
+   side changes, so the agreement is checked
+   mechanically on every `make check-formal`:
+   `tests/formal/check_refinement.py` extracts
+   the C++ tables (KEYWORDS and kSuffixes in
+   compiler/xphage_lexer/src/lexer.cpp, the
+   spellings the lexer emits, the Prec enum in
+   compiler/xphage_parse/include/parser.hpp
+   composed with token_prec and
+   is_right_assoc in parser.cpp, and the
+   diagnostic registry in
+   compiler/xphage_sema/src/diagnostic.cpp)
+   and the modelled tables in this file, and
+   fails on any disagreement: keywords exact
+   in source order, operator spellings as
+   sets, suffixes exact in longest-match
+   order, precedence for every one of the 48
+   operator spellings, right associativity as
+   a set, and every diagnostic code named in
+   this file present in the C++ registry
+   (22 of its 77 codes are named here; the
+   other 55 are unmodelled, which the script
+   reports rather than hides).
+
+   Primary sources for the shape.  Xavier
+   Leroy, CACM 2009 (CompCert), cited above,
+   for refinement as the relation between a
+   model and an implementation — here only
+   the table fragment of that relation, by
+   extraction and comparison rather than by
+   proof about the C++ code.  Pratt, POPL
+   1973, cited above, for precedence as data,
+   which is what makes the precedence table
+   extractable at all.
+
+   What is proved here: the modelled tables
+   are pinned in full — every operator
+   spelling's precedence value, the keyword
+   count and distinctness, the suffix table
+   and the assignment-operator set — so a
+   change on the Lean side is a deliberate,
+   visible edit, and the script then forces
+   the same change, or a correction, on the
+   C++ side.
+
+   Honest scope.  Table refinement is not
+   behavioural refinement: nothing here or in
+   the script shows the C++ lexer tokenises
+   as the model does beyond these tables, that
+   the parser builds the modelled shapes, that
+   semantic analysis implements the modelled
+   checks, or that any diagnostic is emitted
+   where the model says it should be.
+   Positions, error recovery and the
+   remaining 55 diagnostic codes are
+   unmodelled.  No whole-language or
+   Rust-level claim is made; the limitations
+   section stays. -/
+
+/-- Every operator spelling's precedence,
+    pinned in full against `token_prec`
+    composed with the `Prec` enum (checked
+    mechanically by
+    `tests/formal/check_refinement.py`). -/
+theorem frontPrec_full_table :
+    frontPrec "<<=" = 1 ∧
+    frontPrec ">>=" = 1 ∧
+    frontPrec "+=" = 1 ∧
+    frontPrec "->" = 0 ∧
+    frontPrec "-=" = 1 ∧
+    frontPrec "*=" = 1 ∧
+    frontPrec "/=" = 1 ∧
+    frontPrec "%=" = 1 ∧
+    frontPrec "==" = 5 ∧
+    frontPrec "=>" = 0 ∧
+    frontPrec "!=" = 5 ∧
+    frontPrec "<=" = 6 ∧
+    frontPrec "<<" = 11 ∧
+    frontPrec ">=" = 6 ∧
+    frontPrec ">>" = 11 ∧
+    frontPrec "&&" = 4 ∧
+    frontPrec "&=" = 1 ∧
+    frontPrec "^=" = 1 ∧
+    frontPrec "|>" = 2 ∧
+    frontPrec "||" = 3 ∧
+    frontPrec "|=" = 1 ∧
+    frontPrec ".." = 7 ∧
+    frontPrec "::" = 0 ∧
+    frontPrec "+" = 12 ∧
+    frontPrec "-" = 12 ∧
+    frontPrec "*" = 13 ∧
+    frontPrec "/" = 13 ∧
+    frontPrec "%" = 13 ∧
+    frontPrec "=" = 1 ∧
+    frontPrec "!" = 0 ∧
+    frontPrec "<" = 6 ∧
+    frontPrec ">" = 6 ∧
+    frontPrec "&" = 10 ∧
+    frontPrec "^" = 9 ∧
+    frontPrec "." = 15 ∧
+    frontPrec ":" = 0 ∧
+    frontPrec "|" = 8 ∧
+    frontPrec "?" = 15 ∧
+    frontPrec "(" = 15 ∧
+    frontPrec ")" = 0 ∧
+    frontPrec "{" = 0 ∧
+    frontPrec "}" = 0 ∧
+    frontPrec "[" = 15 ∧
+    frontPrec "]" = 0 ∧
+    frontPrec "," = 0 ∧
+    frontPrec ";" = 0 ∧
+    frontPrec "@" = 0 ∧
+    frontPrec "~" = 0 := by
+  decide
+
+/-- The keyword table has 83 distinct words,
+    matching `KEYWORDS` in the real lexer in
+    source order (checked mechanically). -/
+theorem frontKeywords_length_pinned :
+    frontKeywords.length = 83 := by
+  decide
+
+theorem frontKeywords_nodup :
+    frontKeywords.Nodup := by
+  decide
+
+/-- The operator-spelling table has 48
+    distinct spellings, matching the real
+    lexer's emitted spellings as a set
+    (checked mechanically). -/
+theorem frontOpSpellings_length :
+    frontOpSpellings.length = 48 := by
+  decide
+
+theorem frontOpSpellings_nodup :
+    frontOpSpellings.Nodup := by
+  decide
+
+/-- The type-suffix table, pinned in
+    longest-match order against `kSuffixes`
+    in the real lexer (checked
+    mechanically). -/
+theorem frontSuffixes_table :
+    frontSuffixes =
+      ["isize", "usize", "i16", "i32", "i64",
+       "u16", "u32", "u64", "f32", "f64", "i8",
+       "u8"] :=
+  rfl
+
+/-- The right-associative operators are
+    exactly the eleven assignment operators,
+    matching `is_right_assoc` in the real
+    parser (checked mechanically). -/
+theorem frontAssignOps_table :
+    frontAssignOps =
+      ["=", "+=", "-=", "*=", "/=", "%=", "&=",
+       "|=", "^=", "<<=", ">>="] :=
+  rfl
+
+theorem frontRightAssoc_assign_ops :
+    ∀ op ∈ frontAssignOps,
+      frontRightAssoc op = true := by
+  decide
+
+theorem frontRightAssoc_non_assign :
+    frontRightAssoc "+" = false ∧
+    frontRightAssoc "==" = false ∧
+    frontRightAssoc "|>" = false := by
+  decide
+
 
 end XPhageCore
