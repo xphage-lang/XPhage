@@ -1001,6 +1001,20 @@ What this is not:
   or recursive calls are modelled; LICM,
   scheduling and full SCCP remain unmodelled, and
   this is not a whole-language claim.
+  The loop-invariant-code-motion core hoists an
+  invariant assignment heading a bounded repeat's
+  body before the loop (Muchnick, 1997, on loop
+  optimization and the zero-trip side condition;
+  Allen, SIGPLAN 1970, on the dataflow framing):
+  a writes analysis frames runs to the registers
+  they may define, and under the invariance
+  condition — target and operands unwritten by
+  the rest of the body — preservation holds
+  exactly in both directions for a loop running
+  at least once.  Only the heading-assignment
+  pattern over bounded repeats is modelled;
+  scheduling and full SCCP remain unmodelled,
+  and this is not a whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 
@@ -1274,12 +1288,17 @@ backend implements).
   `x := c`) precisely; the copy core models the copy half
   intraprocedurally and composes it with the constant half,
   no code copied.
+- Allen, "Control Flow Analysis", *ACM SIGPLAN Notices*
+  5(7), 1970 — the dataflow framing of loop optimization;
+  the LICM core mechanizes the invariant-assignment hoist
+  in that shape, in its own form, no code copied.
 - Muchnick, *Advanced Compiler Design and Implementation*,
   Morgan Kaufmann, 1997, and Appel, *Modern Compiler
-  Implementation*, Cambridge, 1998 — size-gated inlining and
+  Implementation*, Cambridge, 1998 — size-gated inlining,
   inlining as the enabling step for interprocedural
-  optimization; the inlining core mechanizes that shape for
-  a zero-argument pulse fragment in its own form, no code
+  optimization, and loop optimization with the zero-trip
+  side condition; the inlining and LICM cores mechanize
+  those shapes for the fragment in their own form, no code
   copied.
 - Leroy, "Formal Verification of a Realistic Compiler", *CACM*
   52(7), 2009 (CompCert) — verified compilation, including

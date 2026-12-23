@@ -39884,5 +39884,405 @@ example :
       0 := by
   simp [inlineSmall, stmtSize, callCount]
 
+/- ── Loop-invariant code motion ──
+
+   The dead-assignment section above removes
+   work the continuation never reads; this
+   section moves work the loop needlessly
+   repeats.  An assignment at the head of a
+   bounded repeat whose right-hand side reads
+   only registers the loop body never writes,
+   and whose target the rest of the body
+   never writes, computes the same value on
+   every iteration: it can be hoisted before
+   the loop and executed once.  The hoist is
+   stated for a loop known to run at least
+   once — hoisting out of a zero-trip loop
+   would execute an assignment the original
+   never executes, changing the final
+   register file, which is exactly the
+   classic LICM side condition.
+
+   Primary sources for the shape.  Steven S.
+   Muchnick, "Advanced Compiler Design and
+   Implementation", Morgan Kaufmann 1997,
+   chapter 13 (loop optimization): a
+   computation is loop-invariant when its
+   operands are not modified in the loop,
+   and it may be moved to the loop preheader
+   when the move cannot change observable
+   behaviour — in particular the block must
+   execute whenever the original computation
+   would, the zero-trip condition handled
+   here by requiring at least one iteration.
+   The pass below is that shape at fragment
+   scale: `writesRegs` is the modified-in-
+   loop analysis, `InvariantAssign` is the
+   side condition, and `licmHoist` is the
+   preheader move.
+   Frances E. Allen, "Control flow analysis",
+   ACM SIGPLAN Notices 1970, for the
+   dataflow framing of loop optimizations
+   this and the liveness pass share.  Xavier
+   Leroy, CACM 2009 (CompCert), cited above,
+   for the preservation statement: same
+   trace, same final registers, same final
+   memory, in both directions.  The rules
+   and proofs are written in this file's own
+   style; no code is taken from those works.
+
+   Model.  `writesRegs s` is the set of
+   registers a statement may define — an
+   assignment's or read's target, unioned
+   through the control forms; a run of `s`
+   leaves every register outside that set
+   unchanged, which is the frame lemma the
+   hoist rests on.  The pattern is
+   `repeatN n (seq (assign r e) s)`: the
+   invariant assignment heads the body.
+   `InvariantAssign r e s` states that
+   neither `r` nor any register `e` reads is
+   written by `s`, and `r` is not read by
+   `e` itself.
+   `licmHoist n r e s` is
+   `seq (assign r e) (repeatN n s)`.
+
+   What is proved: the frame lemma (a run
+   changes only registers in `writesRegs`);
+   the invariant value is stable across an
+   iteration; and preservation in both
+   directions for a loop running at least
+   once — an original run is a hoisted run
+   with the same trace, final registers and
+   final memory, and conversely, so the
+   hoist neither loses nor invents
+   behaviour; plus concrete examples of the
+   side condition accepting an invariant
+   assignment and rejecting one whose
+   operand the body writes.
+
+   Honest scope.  This is a modelled pass for
+   the modelled fragment, not the real loop
+   optimizer: only an invariant assignment
+   heading the body is hoisted (no general
+   invariant computation buried in branches,
+   no strength reduction, induction-variable
+   elimination or loop rotation), the loop
+   is the bounded `repeatN` known to run at
+   least once (no unbounded-loop layer, no
+   preheader insertion into a control-flow
+   graph, no speculation safety question
+   beyond the zero-trip condition because
+   expressions here cannot trap), writes
+   and reads are never hoisted — they are
+   the observable trace — and there is no
+   alias analysis because registers are the
+   only storage the fragment's assignments
+   touch.  Scheduling and the full
+   Wegman–Zadeck SCCP remain unmodelled.  No
+   whole-language or Rust-level claim is
+   made; the limitations section stays. -/
+
+/-- The registers a statement may define:
+    assignment and read targets, unioned
+    through the control forms. -/
+def writesRegs : OpStmt → LiveRegs
+  | .skip => fun _ => false
+  | .assign r _ => fun q => decide (q = r)
+  | .plainWrite _ _ => fun _ => false
+  | .plainRead _ r => fun q => decide (q = r)
+  | .acquireRead _ r => fun q => decide (q = r)
+  | .releaseWrite _ _ => fun _ => false
+  | .seq s1 s2 =>
+      liveUnion (writesRegs s1) (writesRegs s2)
+  | .ifElse _ s1 s2 =>
+      liveUnion (writesRegs s1) (writesRegs s2)
+  | .repeatN _ s => writesRegs s
+
+/-- Frame lemma: a run changes only registers
+    in `writesRegs` — every other register
+    keeps its incoming value. -/
+theorem opRun_writesRegs_frame {tid : Nat}
+    {s : OpStmt} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (h : OpRun tid s regs mem trace regs' mem')
+    {q : Nat} (hq : writesRegs s q = false) :
+    regs' q = regs q := by
+  induction h with
+  | skip => rfl
+  | assign =>
+      rename_i r e regs mem
+      have hqr : q ≠ r := by
+        intro hqr
+        subst hqr
+        simp [writesRegs] at hq
+      exact opUpdate_ne hqr
+  | plainWrite => rfl
+  | plainRead =>
+      rename_i loc r v regs mem
+      have hqr : q ≠ r := by
+        intro hqr
+        subst hqr
+        simp [writesRegs] at hq
+      exact opUpdate_ne hqr
+  | acquireRead =>
+      rename_i loc r v regs mem
+      have hqr : q ≠ r := by
+        intro hqr
+        subst hqr
+        simp [writesRegs] at hq
+      exact opUpdate_ne hqr
+  | releaseWrite => rfl
+  | seq h1 h2 ih1 ih2 =>
+      simp [writesRegs, liveUnion] at hq
+      rw [ih2 hq.2, ih1 hq.1]
+  | ifThen _ _ ih =>
+      simp [writesRegs, liveUnion] at hq
+      exact ih hq.1
+  | ifElseBranch _ _ ih =>
+      simp [writesRegs, liveUnion] at hq
+      exact ih hq.2
+  | repeatZero => rfl
+  | repeatSucc _ _ ih1 ih2 =>
+      rw [ih2 (by simpa [writesRegs] using hq),
+        ih1 (by simpa [writesRegs] using hq)]
+
+/-- The decidable LICM side condition for
+    hoisting `assign r e` out of a loop whose
+    remaining body is `s`: `e` does not read
+    `r`, and `s` writes neither `r` nor any
+    register `e` reads.  Stated as the
+    invariance hypotheses the preservation
+    proof consumes, checked register by
+    register where it matters. -/
+def InvariantAssign (r : Nat) (e : OpExpr)
+    (s : OpStmt) : Prop :=
+  exprUses e r = false ∧
+  ∀ q, q = r ∨ exprUses e q = true →
+    writesRegs s q = false
+
+/-- The hoisted form: the invariant assignment
+    once, before the loop, then the remaining
+    body repeated. -/
+def licmHoist (n : Nat) (r : Nat) (e : OpExpr)
+    (s : OpStmt) : OpStmt :=
+  .seq (.assign r e) (.repeatN n s)
+
+theorem licmHoist_eq (n : Nat) (r : Nat)
+    (e : OpExpr) (s : OpStmt) :
+    licmHoist n r e s =
+      .seq (.assign r e) (.repeatN n s) :=
+  rfl
+
+/-- The invariant value is the same at every
+    iteration entry: after one body run the
+    registers `e` reads, and `r` itself, hold
+    what the hoisted assignment computed. -/
+theorem licm_value_stable {tid : Nat}
+    {r : Nat} {e : OpExpr} {s : OpStmt}
+    (hinv : InvariantAssign r e s)
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid s
+      (opUpdate regs r (opEval regs e)) mem
+      trace regs' mem') :
+    opEval regs' e = opEval regs e ∧
+    regs' r = opEval regs e := by
+  constructor
+  · apply opEval_congr_of_agree
+    intro q hq
+    rw [opRun_writesRegs_frame h
+      (hinv.2 q (Or.inr hq))]
+    have hqr : q ≠ r := by
+      intro hqr
+      subst hqr
+      rw [hinv.1] at hq
+      cases hq
+    exact opUpdate_ne hqr
+  · rw [opRun_writesRegs_frame h
+      (hinv.2 r (Or.inl rfl)), opUpdate_self]
+
+/-- Re-executing the invariant assignment at
+    an iteration entry is the identity: the
+    value is already there. -/
+theorem licm_assign_id {r : Nat} {e : OpExpr}
+    {a regs : OpRegs}
+    (hval : opEval a e = opEval regs e)
+    (hr : a r = opEval regs e) :
+    opUpdate a r (opEval a e) = a := by
+  funext q
+  by_cases hqr : q = r
+  · subst hqr
+    rw [opUpdate_self, hval]
+    exact hr.symm
+  · exact opUpdate_ne hqr
+
+/-- Soundness: a run of the loop with the
+    invariant assignment heading the body is
+    a run of the hoisted form, same trace,
+    final registers and final memory, when
+    the loop runs at least once. -/
+theorem licm_sound {tid : Nat} {n : Nat}
+    {r : Nat} {e : OpExpr} {s : OpStmt}
+    (hinv : InvariantAssign r e s)
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid
+      (.repeatN (n + 1) (.seq (.assign r e) s))
+      regs mem trace regs' mem') :
+    OpRun tid (licmHoist (n + 1) r e s) regs
+      mem trace regs' mem' := by
+  induction n generalizing regs mem trace
+      regs' mem' with
+  | zero =>
+      cases h with
+      | repeatSucc hbody hrest =>
+          cases hrest
+          cases hbody with
+          | seq hassign hs =>
+              cases hassign
+              rw [licmHoist_eq]
+              simpa using
+                (OpRun.seq OpRun.assign
+                  (OpRun.repeatSucc hs
+                    OpRun.repeatZero))
+  | succ n ihn =>
+      cases h with
+      | repeatSucc hbody hrest =>
+          cases hbody with
+          | seq hassign hs =>
+              cases hassign
+              obtain ⟨hval, hr⟩ :=
+                licm_value_stable hinv hs
+              have hrest' := ihn hrest
+              cases hrest' with
+              | seq hassign2 hrep =>
+                  cases hassign2
+                  rw [licm_assign_id hval hr]
+                    at hrep
+                  rw [licmHoist_eq]
+                  simpa using
+                    (OpRun.seq OpRun.assign
+                      (OpRun.repeatSucc hs hrep))
+
+/-- Completeness: a run of the hoisted form
+    is a run of the original loop, same
+    trace, final registers and final memory —
+    the hoist invents no behaviour. -/
+theorem licm_complete {tid : Nat} {n : Nat}
+    {r : Nat} {e : OpExpr} {s : OpStmt}
+    (hinv : InvariantAssign r e s)
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess}
+    (h : OpRun tid (licmHoist (n + 1) r e s)
+      regs mem trace regs' mem') :
+    OpRun tid
+      (.repeatN (n + 1) (.seq (.assign r e) s))
+      regs mem trace regs' mem' := by
+  induction n generalizing regs mem trace
+      regs' mem' with
+  | zero =>
+      rw [licmHoist_eq] at h
+      cases h with
+      | seq hassign hrep =>
+          cases hassign
+          cases hrep with
+          | repeatSucc hs hrest =>
+              cases hrest
+              simpa using
+                (OpRun.repeatSucc
+                  (OpRun.seq OpRun.assign hs)
+                  OpRun.repeatZero)
+  | succ n ihn =>
+      rw [licmHoist_eq] at h
+      cases h with
+      | seq hassign hrep =>
+          cases hassign
+          cases hrep with
+          | repeatSucc hs hrest =>
+              obtain ⟨hval, hr⟩ :=
+                licm_value_stable hinv hs
+              have key : ∀ {a : OpRegs}
+                  {m : OpMem}
+                  {t : List SurfAccess},
+                  OpRun tid (.repeatN (n + 1) s)
+                      a m t regs' mem' →
+                  a r = opEval regs e →
+                  opEval a e = opEval regs e →
+                  OpRun tid
+                    (.repeatN (n + 1)
+                      (.seq (.assign r e) s))
+                    a m t regs' mem' := by
+                intro a m t hr hrr hvv
+                apply ihn
+                rw [licmHoist_eq]
+                have hr' : OpRun tid
+                    (.repeatN (n + 1) s)
+                    (opUpdate a r (opEval a e))
+                    m t regs' mem' := by
+                  rwa [licm_assign_id hvv hrr]
+                have h2 := OpRun.seq
+                  (OpRun.assign (tid := tid)
+                    (r := r) (e := e)
+                    (regs := a) (mem := m)) hr'
+                simpa using h2
+              simpa using
+                (OpRun.repeatSucc
+                  (OpRun.seq OpRun.assign hs)
+                  (key hrest hr hval))
+
+/-- LICM preserves runs exactly, in both
+    directions, for a loop running at least
+    once under the invariance condition. -/
+theorem licm_run_iff {tid : Nat} {n : Nat}
+    {r : Nat} {e : OpExpr} {s : OpStmt}
+    (hinv : InvariantAssign r e s)
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess} :
+    OpRun tid (licmHoist (n + 1) r e s) regs
+        mem trace regs' mem' ↔
+      OpRun tid
+        (.repeatN (n + 1) (.seq (.assign r e) s))
+        regs mem trace regs' mem' :=
+  ⟨licm_complete hinv, licm_sound hinv⟩
+
+/-- Example: `1 := 0 + 2` is invariant over a
+    body writing only register 3, so the side
+    condition holds. -/
+example :
+    InvariantAssign 1 (.add (.reg 0) (.reg 2))
+      (.assign 3 (.reg 1)) := by
+  constructor
+  · simp [exprUses]
+  · intro q hq
+    by_cases hq3 : q = 3
+    · subst hq3
+      rcases hq with h | h
+      · exact absurd h (by decide)
+      · simp [exprUses] at h
+    · simp [writesRegs, hq3]
+
+/-- Example: the side condition rejects an
+    assignment whose operand the body writes
+    — register 0 is recomputed each iteration,
+    so hoisting would freeze a stale value. -/
+example :
+    ¬ InvariantAssign 1 (.reg 0)
+      (.assign 0 (.lit 5)) := by
+  intro hinv
+  have h := hinv.2 0 (Or.inr (by
+    simp [exprUses]))
+  simp [writesRegs] at h
+
+/-- Example: the hoisted form executes the
+    invariant assignment once before the
+    loop. -/
+example :
+    licmHoist 3 1 (.add (.reg 0) (.reg 2))
+        (.assign 3 (.reg 1)) =
+      .seq (.assign 1 (.add (.reg 0) (.reg 2)))
+        (.repeatN 3 (.assign 3 (.reg 1))) :=
+  rfl
+
 
 end XPhageCore

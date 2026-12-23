@@ -25,6 +25,36 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: loop-invariant code motion —
+  an invariant assignment heading a bounded
+  repeat's body is hoisted before the loop
+  (Muchnick, *Advanced Compiler Design and
+  Implementation*, 1997, on loop optimization:
+  operands unmodified in the loop, moved to
+  the preheader only when the move cannot
+  change observable behaviour, including the
+  zero-trip condition; Allen, SIGPLAN 1970,
+  on the dataflow framing of loop
+  optimization; Leroy, CACM 2009, on the
+  preservation statement): a writes analysis
+  frames every run to the registers it may
+  define, the invariance side condition
+  (target and operands unwritten by the rest
+  of the body, target unread by the
+  right-hand side) keeps the invariant value
+  stable across iterations, and preservation
+  holds exactly in both directions for a
+  loop running at least once — same trace,
+  same final registers, same final memory.
+  Modelled fragment only: only an invariant
+  assignment heading the body (no general
+  invariant computation, strength reduction
+  or loop rotation), bounded repeats only,
+  writes and reads never hoisted, and
+  scheduling and full SCCP still unmodelled;
+  this is not a whole-language or Rust-level
+  claim, and the limitations section stays —
+  with no `sorry`.
 - Formal core: inlining small pulses — a call
   form for the single-thread fragment
   (`call body`, a zero-argument pulse sharing
