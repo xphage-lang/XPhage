@@ -25,6 +25,39 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: instruction scheduling —
+  dependence-preserving reordering of a
+  straight-line assignment block (Bernstein,
+  "Analysis of programs for parallel
+  processing", IEEE Transactions on
+  Electronic Computers, 1966: write/write,
+  write/read and read/write sets disjoint;
+  Muchnick, *Advanced Compiler Design and
+  Implementation*, 1997, and Allen & Kennedy,
+  *Optimizing Compilers for Modern
+  Architectures*, 2002, on scheduling as
+  dependence-preserving reordering; Leroy,
+  CACM 2009, on the preservation statement):
+  independent assignments commute exactly,
+  every reordering built from adjacent
+  independent swaps preserves runs in both
+  directions — same trace, same final
+  registers, same final memory — and is a
+  permutation of the block, and a concrete
+  list scheduler that pushes each instruction
+  as late as its dependences allow is proved
+  to stay inside that licence, never crossing
+  a read-after-write, write-after-read or
+  write-after-write dependence.  Modelled
+  fragment only: assignments only (reads and
+  writes keep their order, no memory or alias
+  analysis), no scheduling across branches,
+  loops or calls, no latency or resource
+  model, and full SCCP and C++ front-end
+  refinement still unmodelled; this is not a
+  whole-language or Rust-level claim, and the
+  limitations section stays — with no
+  `sorry`.
 - Formal core: loop-invariant code motion —
   an invariant assignment heading a bounded
   repeat's body is hoisted before the loop

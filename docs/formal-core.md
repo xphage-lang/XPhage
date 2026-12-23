@@ -1013,8 +1013,28 @@ What this is not:
   exactly in both directions for a loop running
   at least once.  Only the heading-assignment
   pattern over bounded repeats is modelled;
-  scheduling and full SCCP remain unmodelled,
-  and this is not a whole-language claim.
+  full SCCP remains unmodelled, and this is
+  not a whole-language claim.
+  The instruction-scheduling core reorders a
+  straight-line assignment block only by
+  adjacent swaps of Bernstein-independent
+  neighbours (Bernstein, IEEE Transactions on
+  Electronic Computers, 1966: write/write,
+  write/read and read/write sets disjoint;
+  Muchnick, 1997, and Allen & Kennedy, 2002,
+  on dependence-preserving reordering):
+  independent assignments commute exactly,
+  every such reordering preserves runs in
+  both directions and is a permutation of the
+  block, and a list scheduler pushing each
+  instruction as late as its dependences
+  allow is proved to stay inside that
+  licence.  Assignments only — reads and
+  writes keep their order, no scheduling
+  across branches, loops or calls, no latency
+  or resource model; full SCCP and C++
+  front-end refinement remain unmodelled, and
+  this is not a whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 
@@ -1300,6 +1320,16 @@ backend implements).
   side condition; the inlining and LICM cores mechanize
   those shapes for the fragment in their own form, no code
   copied.
+- Bernstein, "Analysis of Programs for Parallel
+  Processing", *IEEE Transactions on Electronic
+  Computers* 15(5), 1966, and Allen & Kennedy,
+  *Optimizing Compilers for Modern Architectures*,
+  Morgan Kaufmann, 2002 — the three disjointness
+  conditions on read/write sets and dependence
+  analysis as the licence for reordering; the
+  scheduling core mechanizes adjacent independent
+  swaps and a list scheduler inside that licence,
+  in its own form, no code copied.
 - Leroy, "Formal Verification of a Realistic Compiler", *CACM*
   52(7), 2009 (CompCert) — verified compilation, including
   dead-code elimination against an observable-behaviour

@@ -40284,5 +40284,551 @@ example :
         (.repeatN 3 (.assign 3 (.reg 1))) :=
   rfl
 
+/- ── Instruction scheduling: dependence-preserving
+   reordering of an assignment block ──
+
+   The LICM section above moves work out of a
+   loop; this section reorders work inside a
+   straight-line block.  Two assignments may
+   swap order exactly when neither one's result
+   can be observed by the other: their targets
+   differ, and neither right-hand side reads
+   the other's target.  A scheduler may then
+   apply any sequence of such adjacent swaps —
+   and the concrete scheduler below does,
+   pushing each instruction as late as
+   independence allows — without changing the
+   trace, the final registers or the final
+   memory.
+
+   Primary sources for the shape.  A. J.
+   Bernstein, "Analysis of programs for
+   parallel processing", IEEE Transactions on
+   Electronic Computers 15(5), 1966: two
+   processes may run in either order (or in
+   parallel) when their read and write sets
+   satisfy the three disjointness conditions
+   — write/write, write/read and read/write
+   intersections all empty, read/read overlap
+   being harmless.  `SchedIndependent` is
+   those three conditions for two assignments
+   (write set a singleton target, read set
+   `exprUses` of the right-hand side), and
+   the RAW/WAR/WAW predicates name the three
+   dependences whose absence it states.
+   Steven S. Muchnick, "Advanced Compiler
+   Design and Implementation", Morgan
+   Kaufmann 1997, on instruction scheduling
+   as dependence-preserving reordering within
+   a basic block, and Randy Allen & Ken
+   Kennedy, "Optimizing Compilers for Modern
+   Architectures", Morgan Kaufmann 2002, on
+   dependence analysis as the licence for
+   reordering: a transformation that
+   preserves every dependence preserves the
+   program's meaning.  `SchedOK` is that
+   licence made inductive — only adjacent
+   independent swaps, closed under context
+   and composition — and `scheduleBlock` is a
+   list scheduler proved to stay inside it.
+   Xavier Leroy, CACM 2009 (CompCert), cited
+   above, for the preservation statement:
+   same trace, same final registers, same
+   final memory, in both directions.  The
+   rules and proofs are written in this
+   file's own style; no code is taken from
+   those works.
+
+   Model.  A schedulable instruction is an
+   assignment `target := rhs` over the
+   single-thread fragment's expressions; a
+   block is a list of them, sequenced.
+   `SchedIndependent i j` is Bernstein's
+   three conditions.  `SchedOK l l'` holds
+   when `l'` is reachable from `l` by
+   adjacent swaps of independent neighbours.
+   `schedInsert i l` pushes `i` rightward
+   past every independent head of `l`,
+   stopping at the first instruction it
+   depends on (or that depends on it);
+   `scheduleBlock` schedules the tail first
+   and inserts the head into it, so every
+   instruction ends as late as its
+   dependences allow.
+
+   What is proved: independent assignments
+   commute exactly (both directions, same
+   trace/registers/memory); every `SchedOK`
+   reordering preserves runs exactly in both
+   directions, is a permutation of the block
+   and keeps its length; the concrete
+   scheduler's output is always `SchedOK`,
+   hence run-preserving, a permutation and
+   length-preserving; insertion stops at a
+   dependent instruction, so a dependence is
+   never crossed by the scheduler; and
+   concrete examples of an independent pair
+   being rescheduled and a dependent pair
+   keeping its order.
+
+   Honest scope.  This is a modelled pass for
+   the modelled fragment, not the real
+   scheduler: only assignments are scheduled
+   (reads and writes are the observable
+   trace, so their order is never changed
+   here; no memory-dependence or alias
+   analysis), the block is straight-line (no
+   scheduling across branches, loops or
+   calls, no software pipelining, modulo
+   scheduling or trace scheduling), there is
+   no latency, resource or register-pressure
+   model — the scheduler proves legality,
+   not optimality or speed — and no claim is
+   made that the real backend emits this
+   block shape.  The full Wegman–Zadeck SCCP
+   over a control-flow graph and refinement
+   of the modelled front end against the
+   real C++ implementation remain
+   unmodelled.  No whole-language or
+   Rust-level claim is made; the limitations
+   section stays. -/
+
+/-- One schedulable instruction: an assignment
+    of an expression to a register. -/
+structure SchedInstr where
+  target : Nat
+  rhs : OpExpr
+  deriving DecidableEq, Repr
+
+/-- Bernstein independence of two assignments:
+    write/write, read/write and write/read
+    sets are disjoint.  Read/read overlap is
+    harmless and allowed. -/
+def SchedIndependent (i j : SchedInstr) :
+    Prop :=
+  i.target ≠ j.target ∧
+  exprUses i.rhs j.target = false ∧
+  exprUses j.rhs i.target = false
+
+/-- Read-after-write dependence: `j` reads
+    what `i` writes. -/
+def SchedRAW (i j : SchedInstr) : Prop :=
+  exprUses j.rhs i.target = true
+
+/-- Write-after-read dependence: `j` writes
+    what `i` reads. -/
+def SchedWAR (i j : SchedInstr) : Prop :=
+  exprUses i.rhs j.target = true
+
+/-- Write-after-write dependence: both write
+    the same register. -/
+def SchedWAW (i j : SchedInstr) : Prop :=
+  i.target = j.target
+
+/-- Independence is exactly the absence of
+    all three dependences. -/
+theorem schedIndependent_iff_no_dependence
+    (i j : SchedInstr) :
+    SchedIndependent i j ↔
+      ¬ SchedRAW i j ∧ ¬ SchedWAR i j ∧
+      ¬ SchedWAW i j := by
+  unfold SchedIndependent SchedRAW SchedWAR
+    SchedWAW
+  constructor
+  · rintro ⟨h1, h2, h3⟩
+    refine ⟨?_, ?_, h1⟩ <;> simp [*]
+  · rintro ⟨h1, h2, h3⟩
+    refine ⟨h3, ?_, ?_⟩ <;>
+      · cases h : exprUses _ _ <;> simp_all
+
+/-- Independence is symmetric: if `i` and `j`
+    may swap, so may `j` and `i`. -/
+theorem schedIndependent_symm
+    {i j : SchedInstr}
+    (h : SchedIndependent i j) :
+    SchedIndependent j i :=
+  ⟨fun hj => h.1 hj.symm, h.2.2, h.2.1⟩
+
+/-- Updating a register an expression does not
+    read leaves its value unchanged. -/
+theorem opEval_update_of_not_uses
+    {regs : OpRegs} {e : OpExpr} {r v : Nat}
+    (h : exprUses e r = false) :
+    opEval (opUpdate regs r v) e =
+      opEval regs e := by
+  apply opEval_congr_of_agree
+  intro q hq
+  have hqr : q ≠ r := by
+    intro hqr
+    subst hqr
+    rw [h] at hq
+    cases hq
+  exact opUpdate_ne hqr
+
+/-- Updates to distinct registers commute. -/
+theorem opUpdate_commute {regs : OpRegs}
+    {r1 r2 v1 v2 : Nat} (h : r1 ≠ r2) :
+    opUpdate (opUpdate regs r1 v1) r2 v2 =
+      opUpdate (opUpdate regs r2 v2) r1 v1 := by
+  funext q
+  by_cases hq2 : q = r2
+  · subst hq2
+    rw [opUpdate_self,
+      opUpdate_ne (fun hq => h hq.symm),
+      opUpdate_self]
+  · by_cases hq1 : q = r1
+    · subst hq1
+      rw [opUpdate_ne hq2, opUpdate_self,
+        opUpdate_self]
+    · rw [opUpdate_ne hq2, opUpdate_ne hq1,
+        opUpdate_ne hq1, opUpdate_ne hq2]
+
+/-- The register file after two independent
+    assignments does not depend on their
+    order: each right-hand side evaluates as
+    it did before the other assignment, and
+    the two updates commute. -/
+theorem sched_assign_regs_commute
+    {i j : SchedInstr} {regs : OpRegs}
+    (h : SchedIndependent i j) :
+    opUpdate
+        (opUpdate regs i.target
+          (opEval regs i.rhs))
+        j.target
+        (opEval
+          (opUpdate regs i.target
+            (opEval regs i.rhs)) j.rhs) =
+      opUpdate
+        (opUpdate regs j.target
+          (opEval regs j.rhs))
+        i.target
+        (opEval
+          (opUpdate regs j.target
+            (opEval regs j.rhs)) i.rhs) := by
+  rw [opEval_update_of_not_uses h.2.2,
+    opEval_update_of_not_uses h.2.1]
+  exact opUpdate_commute h.1
+
+/-- Independent assignments commute as
+    statements: runs of `i; j` and `j; i`
+    agree on trace, final registers and final
+    memory, in both directions. -/
+theorem sched_swap_run_iff {tid : Nat}
+    {i j : SchedInstr}
+    (h : SchedIndependent i j)
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess} :
+    OpRun tid
+        (.seq (.assign i.target i.rhs)
+          (.assign j.target j.rhs))
+        regs mem trace regs' mem' ↔
+      OpRun tid
+        (.seq (.assign j.target j.rhs)
+          (.assign i.target i.rhs))
+        regs mem trace regs' mem' := by
+  constructor <;> intro hr
+  · cases hr with
+    | seq h1 h2 =>
+        cases h1
+        cases h2
+        rw [sched_assign_regs_commute h]
+        exact OpRun.seq OpRun.assign
+          OpRun.assign
+  · cases hr with
+    | seq h1 h2 =>
+        cases h1
+        cases h2
+        rw [sched_assign_regs_commute
+          (schedIndependent_symm h)]
+        exact OpRun.seq OpRun.assign
+          OpRun.assign
+
+/-- Sequencing is associative for runs, up to
+    trace append associativity. -/
+theorem opRun_seq_assoc_iff {tid : Nat}
+    {a b c : OpStmt}
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess} :
+    OpRun tid (.seq (.seq a b) c) regs mem
+        trace regs' mem' ↔
+      OpRun tid (.seq a (.seq b c)) regs mem
+        trace regs' mem' := by
+  constructor <;> intro hr
+  · rcases opRun_seq_inv hr with
+      ⟨t1, regs1, mem1, t2, rfl, hab, hc⟩
+    rcases opRun_seq_inv hab with
+      ⟨ta, regsa, mema, tb, rfl, ha, hb⟩
+    rw [List.append_assoc]
+    exact OpRun.seq ha (OpRun.seq hb hc)
+  · rcases opRun_seq_inv hr with
+      ⟨t1, regs1, mem1, t2, rfl, ha, hbc⟩
+    rcases opRun_seq_inv hbc with
+      ⟨tb, regsb, memb, tc, rfl, hb, hc⟩
+    rw [← List.append_assoc]
+    exact OpRun.seq (OpRun.seq ha hb) hc
+
+/-- Run congruence on the left of a sequence. -/
+theorem opRun_seq_congr_left {tid : Nat}
+    {a b c : OpStmt}
+    (h : ∀ (regs regs' : OpRegs)
+      (mem mem' : OpMem)
+      (trace : List SurfAccess),
+      OpRun tid a regs mem trace regs' mem' ↔
+        OpRun tid b regs mem trace regs'
+          mem')
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess} :
+    OpRun tid (.seq a c) regs mem trace
+        regs' mem' ↔
+      OpRun tid (.seq b c) regs mem trace
+        regs' mem' := by
+  constructor <;> intro hr
+  · rcases opRun_seq_inv hr with
+      ⟨t1, regs1, mem1, t2, rfl, ha, hc⟩
+    exact OpRun.seq ((h _ _ _ _ _).mp ha) hc
+  · rcases opRun_seq_inv hr with
+      ⟨t1, regs1, mem1, t2, rfl, hb, hc⟩
+    exact OpRun.seq ((h _ _ _ _ _).mpr hb) hc
+
+/-- Run congruence on the right of a
+    sequence. -/
+theorem opRun_seq_congr_right {tid : Nat}
+    {a b c : OpStmt}
+    (h : ∀ (regs regs' : OpRegs)
+      (mem mem' : OpMem)
+      (trace : List SurfAccess),
+      OpRun tid b regs mem trace regs' mem' ↔
+        OpRun tid c regs mem trace regs'
+          mem')
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess} :
+    OpRun tid (.seq a b) regs mem trace
+        regs' mem' ↔
+      OpRun tid (.seq a c) regs mem trace
+        regs' mem' := by
+  constructor <;> intro hr
+  · rcases opRun_seq_inv hr with
+      ⟨t1, regs1, mem1, t2, rfl, ha, hb⟩
+    exact OpRun.seq ha ((h _ _ _ _ _).mp hb)
+  · rcases opRun_seq_inv hr with
+      ⟨t1, regs1, mem1, t2, rfl, ha, hc⟩
+    exact OpRun.seq ha ((h _ _ _ _ _).mpr hc)
+
+/-- A block of schedulable instructions,
+    sequenced in list order. -/
+def blockStmt : List SchedInstr → OpStmt
+  | [] => .skip
+  | i :: rest =>
+      .seq (.assign i.target i.rhs)
+        (blockStmt rest)
+
+/-- Dependence-preserving reordering: `l'`
+    is reachable from `l` by adjacent swaps
+    of Bernstein-independent neighbours,
+    closed under a common head instruction
+    and composition.  This is the licence a
+    scheduler must stay inside. -/
+inductive SchedOK :
+    List SchedInstr → List SchedInstr → Prop where
+  | refl (l : List SchedInstr) : SchedOK l l
+  | swap {i j : SchedInstr}
+      (h : SchedIndependent i j)
+      (rest : List SchedInstr) :
+      SchedOK (i :: j :: rest) (j :: i :: rest)
+  | cons {i : SchedInstr}
+      {l l' : List SchedInstr} :
+      SchedOK l l' → SchedOK (i :: l) (i :: l')
+  | trans {a b c : List SchedInstr} :
+      SchedOK a b → SchedOK b c → SchedOK a c
+
+/-- Every dependence-preserving reordering
+    preserves runs exactly, in both
+    directions: same trace, same final
+    registers, same final memory. -/
+theorem schedOK_run_iff {tid : Nat}
+    {l l' : List SchedInstr}
+    (h : SchedOK l l')
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess} :
+    OpRun tid (blockStmt l) regs mem trace
+        regs' mem' ↔
+      OpRun tid (blockStmt l') regs mem trace
+        regs' mem' := by
+  induction h generalizing regs regs' mem mem'
+      trace with
+  | refl _ => exact Iff.rfl
+  | swap hind rest =>
+      simp only [blockStmt]
+      exact Iff.trans
+        (Iff.symm opRun_seq_assoc_iff)
+        (Iff.trans
+          (opRun_seq_congr_left
+            (fun _ _ _ _ _ =>
+              sched_swap_run_iff hind))
+          opRun_seq_assoc_iff)
+  | cons _ ih =>
+      simp only [blockStmt]
+      exact opRun_seq_congr_right
+        (fun _ _ _ _ _ => ih)
+  | trans _ _ ih1 ih2 => exact Iff.trans ih1 ih2
+
+/-- A dependence-preserving reordering is a
+    permutation: no instruction is created,
+    duplicated or dropped. -/
+theorem schedOK_perm {l l' : List SchedInstr}
+    (h : SchedOK l l') : List.Perm l l' := by
+  induction h with
+  | refl _ => exact List.Perm.refl _
+  | swap _ rest => exact List.Perm.swap _ _ _
+  | cons _ ih => exact List.Perm.cons _ ih
+  | trans _ _ ih1 ih2 =>
+      exact List.Perm.trans ih1 ih2
+
+/-- A dependence-preserving reordering keeps
+    the block length. -/
+theorem schedOK_length {l l' : List SchedInstr}
+    (h : SchedOK l l') :
+    l'.length = l.length :=
+  (schedOK_perm h).length_eq.symm
+
+/-- Decidable form of Bernstein independence,
+    for the scheduler's test. -/
+def schedIndependentB (i j : SchedInstr) :
+    Bool :=
+  i.target != j.target &&
+    !exprUses i.rhs j.target &&
+    !exprUses j.rhs i.target
+
+theorem schedIndependentB_iff
+    (i j : SchedInstr) :
+    schedIndependentB i j = true ↔
+      SchedIndependent i j := by
+  simp [schedIndependentB, SchedIndependent,
+    and_assoc]
+
+/-- List-scheduling insertion: push `i`
+    rightward past every independent head of
+    the already-scheduled block, stopping at
+    the first instruction it has a dependence
+    with.  The instruction ends as late as
+    its dependences allow. -/
+def schedInsert (i : SchedInstr) :
+    List SchedInstr → List SchedInstr
+  | [] => [i]
+  | j :: rest =>
+      if schedIndependentB i j then
+        j :: schedInsert i rest
+      else i :: j :: rest
+
+/-- Insertion stops at a dependent
+    instruction: a dependence is never
+    crossed. -/
+theorem schedInsert_of_dependent
+    {i j : SchedInstr} {rest : List SchedInstr}
+    (h : ¬ SchedIndependent i j) :
+    schedInsert i (j :: rest) = i :: j :: rest := by
+  have hb : schedIndependentB i j = false := by
+    cases hb : schedIndependentB i j with
+    | false => rfl
+    | true =>
+        exact absurd
+          ((schedIndependentB_iff i j).mp hb) h
+  simp [schedInsert, hb]
+
+/-- Insertion crosses an independent head. -/
+theorem schedInsert_of_independent
+    {i j : SchedInstr} {rest : List SchedInstr}
+    (h : SchedIndependent i j) :
+    schedInsert i (j :: rest) =
+      j :: schedInsert i rest := by
+  simp [schedInsert,
+    (schedIndependentB_iff i j).mpr h]
+
+/-- Insertion is dependence-preserving: the
+    inserted block is reachable from `i`
+    followed by the original block by
+    adjacent independent swaps alone. -/
+theorem schedInsert_ok (i : SchedInstr)
+    (l : List SchedInstr) :
+    SchedOK (i :: l) (schedInsert i l) := by
+  induction l with
+  | nil => exact SchedOK.refl _
+  | cons j rest ih =>
+      by_cases h : SchedIndependent i j
+      · rw [schedInsert_of_independent h]
+        exact SchedOK.trans (SchedOK.swap h rest)
+          (SchedOK.cons ih)
+      · rw [schedInsert_of_dependent h]
+        exact SchedOK.refl _
+
+/-- The list scheduler: schedule the tail,
+    then insert the head as late as its
+    dependences allow. -/
+def scheduleBlock :
+    List SchedInstr → List SchedInstr
+  | [] => []
+  | i :: rest => schedInsert i (scheduleBlock rest)
+
+/-- The scheduler only ever performs
+    dependence-preserving reorderings. -/
+theorem scheduleBlock_ok (l : List SchedInstr) :
+    SchedOK l (scheduleBlock l) := by
+  induction l with
+  | nil => exact SchedOK.refl _
+  | cons i rest ih =>
+      exact SchedOK.trans (SchedOK.cons ih)
+        (schedInsert_ok i (scheduleBlock rest))
+
+/-- Scheduling preserves runs exactly, in
+    both directions. -/
+theorem scheduleBlock_run_iff {tid : Nat}
+    (l : List SchedInstr)
+    {regs regs' : OpRegs} {mem mem' : OpMem}
+    {trace : List SurfAccess} :
+    OpRun tid (blockStmt l) regs mem trace
+        regs' mem' ↔
+      OpRun tid (blockStmt (scheduleBlock l))
+        regs mem trace regs' mem' :=
+  schedOK_run_iff (scheduleBlock_ok l)
+
+/-- The scheduled block is a permutation of
+    the original. -/
+theorem scheduleBlock_perm (l : List SchedInstr) :
+    List.Perm l (scheduleBlock l) :=
+  schedOK_perm (scheduleBlock_ok l)
+
+/-- Scheduling keeps the block length. -/
+theorem scheduleBlock_length
+    (l : List SchedInstr) :
+    (scheduleBlock l).length = l.length :=
+  schedOK_length (scheduleBlock_ok l)
+
+/-- Example: `1 := 0` and `2 := 3` are
+    independent, so the scheduler moves the
+    first assignment after the second. -/
+example :
+    scheduleBlock
+        [⟨1, .reg 0⟩, ⟨2, .reg 3⟩] =
+      [⟨2, .reg 3⟩, ⟨1, .reg 0⟩] := by
+  decide
+
+/-- Example: `1 := 0` followed by `2 := 1`
+    has a read-after-write dependence on
+    register 1, so the scheduler keeps the
+    order. -/
+example :
+    scheduleBlock
+        [⟨1, .reg 0⟩, ⟨2, .reg 1⟩] =
+      [⟨1, .reg 0⟩, ⟨2, .reg 1⟩] := by
+  decide
+
+/-- Example: a write-after-write pair keeps
+    its order — the later write must win. -/
+example :
+    scheduleBlock
+        [⟨1, .lit 4⟩, ⟨1, .lit 5⟩] =
+      [⟨1, .lit 4⟩, ⟨1, .lit 5⟩] := by
+  decide
+
 
 end XPhageCore
