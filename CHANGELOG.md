@@ -25,6 +25,39 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: sparse conditional constant
+  propagation — the Wegman–Zadeck lattice
+  (undefined, constant, overdefined) over the
+  single-thread fragment, standing on the
+  earlier constant-propagation pass
+  (Wegman & Zadeck, "Constant propagation
+  with conditional branches", ACM
+  Transactions on Programming Languages and
+  Systems, 1991: three-level lattice, meet at
+  merges, executable-edge tracking, worklists;
+  Cousot & Cousot, POPL 1977, on the
+  soundness relation; Kildall, POPL 1973, on
+  transfer functions and fixpoints; Leroy,
+  CACM 2009, on the preservation statement):
+  the meet is the least upper bound in the
+  information order with height two strict
+  steps per register, abstract evaluation is
+  sound, a constant branch condition makes
+  only one edge executable so a dead arm
+  cannot poison a live constant, preservation
+  holds exactly in both directions — same
+  trace, same final registers, same final
+  memory — and modelled worklist rounds over
+  block transfer functions only gain
+  information, preserve agreement, and a
+  stable round is a fixpoint.  Modelled
+  fragment only: structured control flow with
+  bounded repeats unrolled, no SSA form, phi
+  nodes or sparse def-use worklist, and C++
+  front-end refinement still unmodelled; this
+  is not a whole-language or Rust-level
+  claim, and the limitations section stays —
+  with no `sorry`.
 - Formal core: instruction scheduling —
   dependence-preserving reordering of a
   straight-line assignment block (Bernstein,

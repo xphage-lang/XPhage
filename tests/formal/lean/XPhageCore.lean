@@ -40830,5 +40830,1079 @@ example :
       [⟨1, .lit 4⟩, ⟨1, .lit 5⟩] := by
   decide
 
+/- ── Sparse conditional constant propagation:
+   lattice, executable edges, worklist ──
+
+   The constant-propagation section above
+   threads a known/unknown environment
+   through the fragment and folds a branch
+   whose condition substituted to a literal.
+   This section rebuilds that pass on the
+   full Wegman–Zadeck lattice: every register
+   is undefined (no executable path has
+   reached a definition yet), a constant, or
+   overdefined (provably not one constant),
+   merges meet in that lattice, a branch
+   whose condition is a lattice constant
+   makes only one edge executable — the
+   other arm is neither transformed into the
+   result nor met into the outgoing
+   environment, so a dead arm cannot poison
+   a constant the live arm establishes — and
+   a worklist iteration over block transfer
+   functions is modelled with its
+   monotonicity and fixpoint properties.
+
+   Primary sources for the shape.  Mark N.
+   Wegman & F. Kenneth Zadeck, "Constant
+   propagation with conditional branches",
+   ACM Transactions on Programming Languages
+   and Systems 13(2), 1991 (POPL 1985): the
+   three-level flat lattice (undefined above
+   the constants above overdefined), meet at
+   merges, executable-edge tracking so
+   constants are discovered only along paths
+   that can run, and worklists over CFG edges
+   and def-use edges; each value descends at
+   most twice, which is the termination
+   argument the rank bound below mechanizes.
+   Patrick Cousot & Radhia Cousot, POPL
+   1977, cited above, for the soundness
+   relation: `SCCPAgree`, every lattice
+   constant is the register's actual value.
+   Kildall, POPL 1973, cited above, for the
+   transfer-function/fixpoint framing the
+   worklist rounds iterate.  Xavier Leroy,
+   CACM 2009, for the preservation statement.
+   The rules and proofs are written in this
+   file's own style; no code is taken from
+   those works.
+
+   Model.  `SCCPVal` is the lattice,
+   `sccpMeet` its meet (least upper bound in
+   the information order `SCCPLE`: undefined
+   least informed, overdefined most),
+   `sccpEval` abstract evaluation (a
+   constant only when every operand is the
+   same known constant computation,
+   overdefined when any operand is,
+   undefined while some operand is still
+   undefined and none overdefined), and
+   `SCCPEnv` a lattice value per register.
+   `sccpOp env s` transforms the statement
+   and computes the outgoing environment:
+   assignment records the abstract value of
+   its right-hand side, a read is overdefined
+   (the observed value is a candidate
+   choice), writes substitute known
+   constants, sequencing threads the
+   environment, a constant condition keeps
+   only the executable arm and its
+   environment, an overdefined or undefined
+   condition transforms both arms and meets
+   their environments, and `repeatN` unrolls
+   one analysed iteration at a time.
+   `sccpWorklist fuel blocks env` models the
+   worklist as rounds over a list of block
+   transfer functions, meeting each block's
+   output into the running environment.
+
+   What is proved: the meet is commutative,
+   idempotent and associative, undefined is
+   its identity, overdefined absorbs, and it
+   is the least upper bound in the
+   information order, whose height is two
+   strict steps per register (the
+   Wegman–Zadeck descent bound); abstract
+   evaluation is sound (a lattice constant
+   is the concrete value under an agreeing
+   environment); substitution agrees with
+   the earlier constant pass on the
+   constants the lattice knows; the pass
+   preserves runs exactly in both directions
+   — same trace, same final registers, same
+   final memory — with the outgoing
+   environment agreeing with the final
+   registers; worklist rounds only gain
+   information, preserve agreement, and a
+   stable round is a fixpoint; and concrete
+   examples: a dead arm not poisoning a live
+   constant, disagreeing arms meeting to
+   overdefined, and a read becoming
+   overdefined.
+
+   Honest scope.  This is a modelled pass for
+   the modelled fragment, not the real
+   optimizer: the control-flow graph is the
+   structured statement (branches and bounded
+   repeats, unrolled), not an explicit graph
+   of basic blocks; there is no SSA form, no
+   phi nodes and no sparse def-use worklist —
+   the worklist here is rounds over transfer
+   functions, so sparsity (work proportional
+   to changed def-use edges) is not modelled
+   or claimed; an undefined condition is
+   treated conservatively as both edges
+   executable rather than no edge, because
+   in the structured fragment the statement
+   is reached whenever it is transformed;
+   and there is no propagation over the
+   concurrent or unbounded-loop layers.
+   Refinement of the modelled front end
+   against the real C++ implementation
+   remains unmodelled.  No whole-language or
+   Rust-level claim is made; the limitations
+   section stays. -/
+
+/-- The Wegman–Zadeck lattice value: undefined
+    (nothing known yet), a constant, or
+    overdefined (not one constant). -/
+inductive SCCPVal where
+  | undef
+  | const (n : Nat)
+  | over
+  deriving DecidableEq, Repr
+
+/-- Information order: undefined is least
+    informed, a constant more, overdefined
+    most.  Distinct constants are
+    incomparable. -/
+def SCCPLE : SCCPVal → SCCPVal → Prop
+  | .undef, _ => True
+  | .const _, .undef => False
+  | .const a, .const b => a = b
+  | .const _, .over => True
+  | .over, .over => True
+  | .over, _ => False
+
+theorem sccpLE_refl (a : SCCPVal) :
+    SCCPLE a a := by
+  cases a <;> simp [SCCPLE]
+
+theorem sccpLE_undef (a : SCCPVal) :
+    SCCPLE .undef a := by
+  cases a <;> simp [SCCPLE]
+
+theorem sccpLE_over (a : SCCPVal) :
+    SCCPLE a .over := by
+  cases a <;> simp [SCCPLE]
+
+theorem sccpLE_trans {a b c : SCCPVal}
+    (hab : SCCPLE a b) (hbc : SCCPLE b c) :
+    SCCPLE a c := by
+  cases a <;> cases b <;> cases c <;>
+    simp_all [SCCPLE]
+
+/-- Height in the lattice: the descent bound.
+    A value can strictly gain information at
+    most twice. -/
+def sccpHeight : SCCPVal → Nat
+  | .undef => 0
+  | .const _ => 1
+  | .over => 2
+
+theorem sccpHeight_mono {a b : SCCPVal}
+    (h : SCCPLE a b) :
+    sccpHeight a ≤ sccpHeight b := by
+  cases a <;> cases b <;> simp_all [SCCPLE,
+    sccpHeight]
+
+theorem sccpHeight_strict {a b : SCCPVal}
+    (h : SCCPLE a b) (hne : a ≠ b) :
+    sccpHeight a < sccpHeight b := by
+  cases a <;> cases b <;> simp_all [SCCPLE,
+    sccpHeight]
+
+/-- No chain of three strict information
+    gains exists: each register descends the
+    lattice at most twice, which is what
+    makes the worklist terminate. -/
+theorem sccp_no_three_strict_steps
+    {a b c d : SCCPVal}
+    (hab : SCCPLE a b) (hbc : SCCPLE b c)
+    (hcd : SCCPLE c d)
+    (h1 : a ≠ b) (h2 : b ≠ c) (h3 : c ≠ d) :
+    False := by
+  have e1 := sccpHeight_strict hab h1
+  have e2 := sccpHeight_strict hbc h2
+  have e3 := sccpHeight_strict hcd h3
+  have hmax : sccpHeight d ≤ 2 := by
+    cases d <;> simp [sccpHeight]
+  omega
+
+/-- Meet in the lattice (least upper bound in
+    the information order): undefined is the
+    identity, overdefined absorbs, equal
+    constants meet to themselves and distinct
+    constants to overdefined. -/
+def sccpMeet : SCCPVal → SCCPVal → SCCPVal
+  | .undef, x => x
+  | .over, _ => .over
+  | .const a, .undef => .const a
+  | .const _, .over => .over
+  | .const a, .const b =>
+      if a = b then .const a else .over
+
+theorem sccpMeet_undef_left (a : SCCPVal) :
+    sccpMeet .undef a = a := by
+  cases a <;> rfl
+
+theorem sccpMeet_undef_right (a : SCCPVal) :
+    sccpMeet a .undef = a := by
+  cases a <;> rfl
+
+theorem sccpMeet_over_left (a : SCCPVal) :
+    sccpMeet .over a = .over := by
+  cases a <;> rfl
+
+theorem sccpMeet_over_right (a : SCCPVal) :
+    sccpMeet a .over = .over := by
+  cases a <;> rfl
+
+theorem sccpMeet_idem (a : SCCPVal) :
+    sccpMeet a a = a := by
+  cases a <;> simp [sccpMeet]
+
+theorem sccpMeet_comm (a b : SCCPVal) :
+    sccpMeet a b = sccpMeet b a := by
+  cases a <;> cases b <;> simp only [sccpMeet] <;>
+    try split <;> try split <;> simp_all <;> omega
+
+theorem sccpLE_antisymm {a b : SCCPVal}
+    (hab : SCCPLE a b) (hba : SCCPLE b a) :
+    a = b := by
+  cases a <;> cases b <;> simp_all [SCCPLE]
+
+theorem sccpLE_meet_left (a b : SCCPVal) :
+    SCCPLE a (sccpMeet a b) := by
+  cases a <;> cases b <;>
+    simp only [sccpMeet, SCCPLE] <;> try split <;>
+    simp_all [SCCPLE] <;> split at * <;> simp_all
+
+theorem sccpLE_meet_right (a b : SCCPVal) :
+    SCCPLE b (sccpMeet a b) := by
+  rw [sccpMeet_comm]
+  exact sccpLE_meet_left b a
+
+/-- The meet is the least upper bound: any
+    common upper bound of `a` and `b` is an
+    upper bound of their meet. -/
+theorem sccpMeet_least {a b c : SCCPVal}
+    (ha : SCCPLE a c) (hb : SCCPLE b c) :
+    SCCPLE (sccpMeet a b) c := by
+  cases a <;> cases b <;> cases c <;>
+    simp_all [sccpMeet, SCCPLE] <;> split <;>
+    simp_all [SCCPLE]
+
+/-- Meet is associative, by antisymmetry of
+    the information order and the least-upper-
+    bound property. -/
+theorem sccpMeet_assoc (a b c : SCCPVal) :
+    sccpMeet (sccpMeet a b) c =
+      sccpMeet a (sccpMeet b c) := by
+  apply sccpLE_antisymm
+  · apply sccpMeet_least
+    · apply sccpMeet_least
+      · exact sccpLE_meet_left a _
+      · exact sccpLE_trans (sccpLE_meet_left b c)
+          (sccpLE_meet_right a _)
+    · exact sccpLE_trans (sccpLE_meet_right b c)
+        (sccpLE_meet_right a _)
+  · apply sccpMeet_least
+    · exact sccpLE_trans (sccpLE_meet_left a b)
+        (sccpLE_meet_left _ c)
+    · apply sccpMeet_least
+      · exact sccpLE_trans (sccpLE_meet_right a b)
+          (sccpLE_meet_left _ c)
+      · exact sccpLE_meet_right _ c
+
+theorem sccpMeet_const_iff {a b : SCCPVal}
+    {n : Nat} :
+    sccpMeet a b = .const n ↔
+      (a = .const n ∧
+        (b = .undef ∨ b = .const n)) ∨
+      (a = .undef ∧ b = .const n) := by
+  cases a <;> cases b <;> simp [sccpMeet] <;>
+    try split <;> simp_all <;> omega
+
+/-- A lattice value per register. -/
+abbrev SCCPEnv := Nat → SCCPVal
+
+/-- The environment agrees with a register
+    file: every lattice constant is the
+    actual value.  Undefined and overdefined
+    claim nothing. -/
+def SCCPAgree (env : SCCPEnv) (regs : OpRegs) :
+    Prop :=
+  ∀ r n, env r = .const n → regs r = n
+
+def sccpUpdate (env : SCCPEnv) (r : Nat)
+    (v : SCCPVal) : SCCPEnv :=
+  fun x => if x = r then v else env x
+
+theorem sccpUpdate_self (env : SCCPEnv)
+    (r : Nat) (v : SCCPVal) :
+    sccpUpdate env r v r = v := by
+  simp [sccpUpdate]
+
+theorem sccpUpdate_ne {env : SCCPEnv}
+    {r x : Nat} (h : x ≠ r) (v : SCCPVal) :
+    sccpUpdate env r v x = env x := by
+  simp [sccpUpdate, h]
+
+/-- Pointwise meet of environments, the merge
+    at a control-flow join. -/
+def sccpMeetEnv (a b : SCCPEnv) : SCCPEnv :=
+  fun r => sccpMeet (a r) (b r)
+
+/-- Pointwise information order on
+    environments. -/
+def SCCPEnvLE (a b : SCCPEnv) : Prop :=
+  ∀ r, SCCPLE (a r) (b r)
+
+theorem sccpEnvLE_refl (a : SCCPEnv) :
+    SCCPEnvLE a a :=
+  fun r => sccpLE_refl (a r)
+
+theorem sccpEnvLE_meet_left (a b : SCCPEnv) :
+    SCCPEnvLE a (sccpMeetEnv a b) :=
+  fun r => sccpLE_meet_left (a r) (b r)
+
+theorem sccpEnvLE_meet_right (a b : SCCPEnv) :
+    SCCPEnvLE b (sccpMeetEnv a b) :=
+  fun r => sccpLE_meet_right (a r) (b r)
+
+/-- Structured join at a branch merge where
+    both arms are executable: a constant
+    survives only when both arms establish
+    the same constant.  This differs from the
+    lattice meet, whose undefined identity is
+    for a predecessor edge that is not
+    executable at all (the worklist meet
+    below); here an undefined arm means the
+    register's incoming value, unknown, flows
+    around the branch, so meeting it with a
+    constant would invent knowledge. -/
+def sccpJoin : SCCPVal → SCCPVal → SCCPVal
+  | .const a, .const b =>
+      if a = b then .const a else .over
+  | .undef, .undef => .undef
+  | _, _ => .over
+
+theorem sccpJoin_const_iff {a b : SCCPVal}
+    {n : Nat} :
+    sccpJoin a b = .const n ↔
+      a = .const n ∧ b = .const n := by
+  cases a <;> cases b <;> simp [sccpJoin] <;>
+    try split <;> simp_all <;> omega
+
+/-- Pointwise structured join of
+    environments. -/
+def sccpJoinEnv (a b : SCCPEnv) : SCCPEnv :=
+  fun r => sccpJoin (a r) (b r)
+
+/-- Joining keeps agreement from either side:
+    a constant in the join was the same
+    constant on both sides. -/
+theorem sccpAgree_join_left {a b : SCCPEnv}
+    {regs : OpRegs} (ha : SCCPAgree a regs) :
+    SCCPAgree (sccpJoinEnv a b) regs := by
+  intro r n h
+  exact ha r n (sccpJoin_const_iff.mp h).1
+
+theorem sccpAgree_join_right {a b : SCCPEnv}
+    {regs : OpRegs} (hb : SCCPAgree b regs) :
+    SCCPAgree (sccpJoinEnv a b) regs := by
+  intro r n h
+  exact hb r n (sccpJoin_const_iff.mp h).2
+
+/-- Meeting keeps agreement when both sides
+    agree: a constant in the meet was a
+    constant on at least one side. -/
+theorem sccpAgree_meet {a b : SCCPEnv}
+    {regs : OpRegs} (ha : SCCPAgree a regs)
+    (hb : SCCPAgree b regs) :
+    SCCPAgree (sccpMeetEnv a b) regs := by
+  intro r n h
+  rcases sccpMeet_const_iff.mp h with
+    ⟨h1, -⟩ | ⟨-, h2⟩
+  · exact ha r n h1
+  · exact hb r n h2
+
+/-- Abstract addition on lattice values. -/
+def sccpAdd : SCCPVal → SCCPVal → SCCPVal
+  | .const a, .const b => .const (a + b)
+  | .over, _ => .over
+  | _, .over => .over
+  | _, _ => .undef
+
+/-- Abstract equality test on lattice
+    values, yielding 1 or 0. -/
+def sccpEq : SCCPVal → SCCPVal → SCCPVal
+  | .const a, .const b =>
+      .const (if a = b then 1 else 0)
+  | .over, _ => .over
+  | _, .over => .over
+  | _, _ => .undef
+
+theorem sccpAdd_const_iff {a b : SCCPVal}
+    {n : Nat} :
+    sccpAdd a b = .const n ↔
+      ∃ x y, a = .const x ∧ b = .const y ∧
+        n = x + y := by
+  cases a <;> cases b <;> simp [sccpAdd] <;>
+    constructor <;> intro h <;> simp_all
+
+theorem sccpEq_const_iff {a b : SCCPVal}
+    {n : Nat} :
+    sccpEq a b = .const n ↔
+      ∃ x y, a = .const x ∧ b = .const y ∧
+        n = (if x = y then 1 else 0) := by
+  cases a <;> cases b <;> simp [sccpEq] <;>
+    constructor <;> intro h <;> simp_all
+
+/-- Abstract evaluation of an expression in
+    a lattice environment. -/
+def sccpEval (env : SCCPEnv) : OpExpr → SCCPVal
+  | .lit n => .const n
+  | .reg r => env r
+  | .add a b => sccpAdd (sccpEval env a)
+      (sccpEval env b)
+  | .eq a b => sccpEq (sccpEval env a)
+      (sccpEval env b)
+
+/-- Abstract evaluation is sound: a lattice
+    constant is the concrete value in every
+    agreeing register file. -/
+theorem sccpEval_const_sound {env : SCCPEnv}
+    {regs : OpRegs} (hagree : SCCPAgree env regs)
+    {e : OpExpr} {n : Nat}
+    (h : sccpEval env e = .const n) :
+    opEval regs e = n := by
+  induction e generalizing n with
+  | lit m =>
+      simp [sccpEval] at h
+      simp [opEval, h]
+  | reg r =>
+      exact hagree r n h
+  | add a b iha ihb =>
+      have h' : sccpAdd (sccpEval env a)
+          (sccpEval env b) = .const n := h
+      rcases sccpAdd_const_iff.mp h' with
+        ⟨x, y, hx, hy, rfl⟩
+      simp [opEval, iha hx, ihb hy]
+  | eq a b iha ihb =>
+      have h' : sccpEq (sccpEval env a)
+          (sccpEval env b) = .const n := h
+      rcases sccpEq_const_iff.mp h' with
+        ⟨x, y, hx, hy, rfl⟩
+      have hxa := iha hx
+      have hyb := ihb hy
+      simp [opEval, hxa, hyb]
+
+/-- The constants a lattice environment knows,
+    as an environment for the earlier
+    constant-propagation pass. -/
+def sccpToConstEnv (env : SCCPEnv) : ConstEnv :=
+  fun r => match env r with
+    | .const n => some n
+    | _ => none
+
+theorem sccpAgree_toConstAgree {env : SCCPEnv}
+    {regs : OpRegs} (hagree : SCCPAgree env regs) :
+    ConstAgree (sccpToConstEnv env) regs := by
+  intro r n h
+  simp only [sccpToConstEnv] at h
+  split at h
+  · rename_i m hm
+    simp at h
+    subst h
+    exact hagree r m hm
+  · cases h
+
+/-- Substitute the constants the lattice
+    knows, then fold — the same substitution
+    the earlier pass performs on those
+    constants. -/
+def sccpExpr (env : SCCPEnv) : OpExpr → OpExpr :=
+  cpExpr (sccpToConstEnv env)
+
+theorem opEval_sccpExpr {env : SCCPEnv}
+    {regs : OpRegs} (hagree : SCCPAgree env regs)
+    (e : OpExpr) :
+    opEval regs (sccpExpr env e) =
+      opEval regs e :=
+  opEval_cpExpr (sccpAgree_toConstAgree hagree) e
+
+theorem sccpAgree_update_assign {env : SCCPEnv}
+    {regs : OpRegs} (hagree : SCCPAgree env regs)
+    {r : Nat} {e : OpExpr} :
+    SCCPAgree (sccpUpdate env r (sccpEval env e))
+      (opUpdate regs r (opEval regs e)) := by
+  intro x n h
+  by_cases hx : x = r
+  · subst hx
+    rw [sccpUpdate_self] at h
+    have hval := sccpEval_const_sound hagree h
+    simp [opUpdate, hval]
+  · rw [sccpUpdate_ne hx] at h
+    have := hagree x n h
+    simp [opUpdate, hx, this]
+
+theorem sccpAgree_update_over {env : SCCPEnv}
+    {regs : OpRegs} (hagree : SCCPAgree env regs)
+    {r v : Nat} :
+    SCCPAgree (sccpUpdate env r .over)
+      (opUpdate regs r v) := by
+  intro x n h
+  by_cases hx : x = r
+  · subst hx
+    rw [sccpUpdate_self] at h
+    cases h
+  · rw [sccpUpdate_ne hx] at h
+    have := hagree x n h
+    simp [opUpdate, hx, this]
+
+/-- One SCCP pass over the structured
+    fragment: transform the statement and
+    compute the outgoing lattice environment.
+    A constant condition makes only one edge
+    executable; the dead arm contributes
+    neither code nor environment. -/
+def sccpOp (env : SCCPEnv) :
+    OpStmt → OpStmt × SCCPEnv
+  | .skip => (.skip, env)
+  | .assign r e =>
+      (.assign r (sccpExpr env e),
+       sccpUpdate env r (sccpEval env e))
+  | .plainWrite loc e =>
+      (.plainWrite loc (sccpExpr env e), env)
+  | .plainRead loc r =>
+      (.plainRead loc r, sccpUpdate env r .over)
+  | .acquireRead loc r =>
+      (.acquireRead loc r,
+       sccpUpdate env r .over)
+  | .releaseWrite loc e =>
+      (.releaseWrite loc (sccpExpr env e), env)
+  | .seq s1 s2 =>
+      let (s1', env1) := sccpOp env s1
+      let (s2', env2) := sccpOp env1 s2
+      (.seq s1' s2', env2)
+  | .ifElse e s1 s2 =>
+      match sccpEval env e with
+      | .const 0 => sccpOp env s2
+      | .const (_ + 1) => sccpOp env s1
+      | _ =>
+          let (s1', env1) := sccpOp env s1
+          let (s2', env2) := sccpOp env s2
+          (.ifElse (sccpExpr env e) s1' s2',
+           sccpJoinEnv env1 env2)
+  | .repeatN 0 _ => (.skip, env)
+  | .repeatN (n + 1) s =>
+      let (s', env1) := sccpOp env s
+      let (rest, env2) := sccpOp env1 (.repeatN n s)
+      (.seq s' rest, env2)
+
+theorem sccpOp_skip (env : SCCPEnv) :
+    sccpOp env .skip = (.skip, env) := by
+  simp [sccpOp]
+
+theorem sccpOp_assign (env : SCCPEnv) (r : Nat)
+    (e : OpExpr) :
+    sccpOp env (.assign r e) =
+      (.assign r (sccpExpr env e),
+       sccpUpdate env r (sccpEval env e)) := by
+  simp [sccpOp]
+
+theorem sccpOp_plainWrite (env : SCCPEnv)
+    (loc : Nat) (e : OpExpr) :
+    sccpOp env (.plainWrite loc e) =
+      (.plainWrite loc (sccpExpr env e), env) := by
+  simp [sccpOp]
+
+theorem sccpOp_plainRead (env : SCCPEnv)
+    (loc r : Nat) :
+    sccpOp env (.plainRead loc r) =
+      (.plainRead loc r,
+       sccpUpdate env r .over) := by
+  simp [sccpOp]
+
+theorem sccpOp_acquireRead (env : SCCPEnv)
+    (loc r : Nat) :
+    sccpOp env (.acquireRead loc r) =
+      (.acquireRead loc r,
+       sccpUpdate env r .over) := by
+  simp [sccpOp]
+
+theorem sccpOp_releaseWrite (env : SCCPEnv)
+    (loc : Nat) (e : OpExpr) :
+    sccpOp env (.releaseWrite loc e) =
+      (.releaseWrite loc (sccpExpr env e),
+       env) := by
+  simp [sccpOp]
+
+theorem sccpOp_seq (env : SCCPEnv)
+    (s1 s2 : OpStmt) :
+    sccpOp env (.seq s1 s2) =
+      (.seq (sccpOp env s1).1
+          (sccpOp (sccpOp env s1).2 s2).1,
+       (sccpOp (sccpOp env s1).2 s2).2) := by
+  simp [sccpOp]
+
+theorem sccpOp_ifElse (env : SCCPEnv)
+    (e : OpExpr) (s1 s2 : OpStmt) :
+    sccpOp env (.ifElse e s1 s2) =
+      match sccpEval env e with
+      | .const 0 => sccpOp env s2
+      | .const (_ + 1) => sccpOp env s1
+      | _ => (.ifElse (sccpExpr env e)
+                (sccpOp env s1).1
+                (sccpOp env s2).1,
+              sccpJoinEnv (sccpOp env s1).2
+                (sccpOp env s2).2) := by
+  simp [sccpOp]
+
+theorem sccpOp_repeatZero (env : SCCPEnv)
+    (s : OpStmt) :
+    sccpOp env (.repeatN 0 s) = (.skip, env) := by
+  simp [sccpOp]
+
+theorem sccpOp_repeatSucc (env : SCCPEnv)
+    (n : Nat) (s : OpStmt) :
+    sccpOp env (.repeatN (n + 1) s) =
+      (.seq (sccpOp env s).1
+          (sccpOp (sccpOp env s).2
+            (.repeatN n s)).1,
+       (sccpOp (sccpOp env s).2
+         (.repeatN n s)).2) := by
+  simp [sccpOp]
+
+/-- Soundness: from an agreeing environment,
+    every original run is a transformed run
+    with the same trace, final registers and
+    final memory, and the outgoing
+    environment agrees with the final
+    registers. -/
+theorem sccpOp_sound {tid : Nat} {s : OpStmt}
+    {env : SCCPEnv} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (hagree : SCCPAgree env regs)
+    (h : OpRun tid s regs mem trace regs' mem') :
+    OpRun tid (sccpOp env s).1 regs mem trace
+        regs' mem' ∧
+      SCCPAgree (sccpOp env s).2 regs' := by
+  induction s generalizing env regs mem trace
+      regs' mem' with
+  | skip =>
+      cases h
+      rw [sccpOp_skip]
+      exact ⟨.skip, hagree⟩
+  | assign r e =>
+      cases h
+      rw [sccpOp_assign]
+      constructor
+      · show OpRun tid (.assign r (sccpExpr env e))
+          _ _ _ _ _
+        rw [← opEval_sccpExpr hagree e]
+        exact .assign
+      · exact sccpAgree_update_assign hagree
+  | plainWrite loc e =>
+      cases h
+      rw [sccpOp_plainWrite]
+      constructor
+      · show OpRun tid
+          (.plainWrite loc (sccpExpr env e))
+          _ _ _ _ _
+        rw [← opEval_sccpExpr hagree e]
+        exact .plainWrite
+      · exact hagree
+  | plainRead loc r =>
+      cases h
+      rw [sccpOp_plainRead]
+      exact ⟨.plainRead, sccpAgree_update_over hagree⟩
+  | acquireRead loc r =>
+      cases h
+      rw [sccpOp_acquireRead]
+      exact ⟨.acquireRead,
+        sccpAgree_update_over hagree⟩
+  | releaseWrite loc e =>
+      cases h
+      rw [sccpOp_releaseWrite]
+      constructor
+      · show OpRun tid
+          (.releaseWrite loc (sccpExpr env e))
+          _ _ _ _ _
+        rw [← opEval_sccpExpr hagree e]
+        exact .releaseWrite
+      · exact hagree
+  | seq s1 s2 ih1 ih2 =>
+      cases h with
+      | seq h1 h2 =>
+          rw [sccpOp_seq]
+          obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+          obtain ⟨h2', hagree2⟩ := ih2 hagree1 h2
+          exact ⟨.seq h1' h2', hagree2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      rw [sccpOp_ifElse]
+      match hc : sccpEval env e with
+      | .const 0 =>
+          have h0 : opEval regs e = 0 :=
+            sccpEval_const_sound hagree hc
+          cases h with
+          | ifThen hne _ => exact absurd h0 hne
+          | ifElseBranch _ h2 => exact ih2 hagree h2
+      | .const (n + 1) =>
+          have hne : opEval regs e ≠ 0 := by
+            have := sccpEval_const_sound hagree hc
+            rw [this]
+            simp
+          cases h with
+          | ifThen _ h1 => exact ih1 hagree h1
+          | ifElseBranch h0 _ => exact absurd h0 hne
+      | .over =>
+          have hval := opEval_sccpExpr hagree e
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+              refine ⟨.ifThen ?_ h1',
+                sccpAgree_join_left hagree1⟩
+              rw [hval]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ := ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2',
+                sccpAgree_join_right hagree2⟩
+              rw [hval]; exact h0
+      | .undef =>
+          have hval := opEval_sccpExpr hagree e
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+              refine ⟨.ifThen ?_ h1',
+                sccpAgree_join_left hagree1⟩
+              rw [hval]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ := ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2',
+                sccpAgree_join_right hagree2⟩
+              rw [hval]; exact h0
+  | repeatN n s ih =>
+      induction n generalizing env regs mem trace
+          regs' mem' with
+      | zero =>
+          cases h
+          rw [sccpOp_repeatZero]
+          exact ⟨.skip, hagree⟩
+      | succ n ihn =>
+          cases h with
+          | repeatSucc h1 h2 =>
+              rw [sccpOp_repeatSucc]
+              obtain ⟨h1', hagree1⟩ := ih hagree h1
+              obtain ⟨h2', hagree2⟩ := ihn hagree1 h2
+              exact ⟨.seq h1' h2', hagree2⟩
+
+/-- Completeness: from an agreeing
+    environment, every transformed run is an
+    original run with the same trace, final
+    registers and final memory — the pass
+    invents no behaviour, and the pruned arm
+    was genuinely dead. -/
+theorem sccpOp_complete {tid : Nat} {s : OpStmt}
+    {env : SCCPEnv} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (hagree : SCCPAgree env regs)
+    (h : OpRun tid (sccpOp env s).1 regs mem trace
+      regs' mem') :
+    OpRun tid s regs mem trace regs' mem' ∧
+      SCCPAgree (sccpOp env s).2 regs' := by
+  induction s generalizing env regs mem trace
+      regs' mem' with
+  | skip =>
+      rw [sccpOp_skip] at h
+      rw [sccpOp_skip]
+      cases h
+      exact ⟨.skip, hagree⟩
+  | assign r e =>
+      rw [sccpOp_assign] at h
+      rw [sccpOp_assign]
+      cases h
+      rw [opEval_sccpExpr hagree e]
+      constructor
+      · show OpRun tid (.assign r e) _ _ _ _ _
+        exact .assign
+      · exact sccpAgree_update_assign hagree
+  | plainWrite loc e =>
+      rw [sccpOp_plainWrite] at h
+      rw [sccpOp_plainWrite]
+      cases h
+      rw [opEval_sccpExpr hagree e]
+      constructor
+      · show OpRun tid (.plainWrite loc e)
+          _ _ _ _ _
+        exact .plainWrite
+      · exact hagree
+  | plainRead loc r =>
+      rw [sccpOp_plainRead] at h
+      rw [sccpOp_plainRead]
+      cases h
+      exact ⟨.plainRead, sccpAgree_update_over hagree⟩
+  | acquireRead loc r =>
+      rw [sccpOp_acquireRead] at h
+      rw [sccpOp_acquireRead]
+      cases h
+      exact ⟨.acquireRead,
+        sccpAgree_update_over hagree⟩
+  | releaseWrite loc e =>
+      rw [sccpOp_releaseWrite] at h
+      rw [sccpOp_releaseWrite]
+      cases h
+      rw [opEval_sccpExpr hagree e]
+      constructor
+      · show OpRun tid (.releaseWrite loc e)
+          _ _ _ _ _
+        exact .releaseWrite
+      · exact hagree
+  | seq s1 s2 ih1 ih2 =>
+      rw [sccpOp_seq] at h
+      rw [sccpOp_seq]
+      cases h with
+      | seq h1 h2 =>
+          obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+          obtain ⟨h2', hagree2⟩ := ih2 hagree1 h2
+          exact ⟨.seq h1' h2', hagree2⟩
+  | ifElse e s1 s2 ih1 ih2 =>
+      have hval := opEval_sccpExpr hagree e
+      match hc : sccpEval env e with
+      | .const 0 =>
+          have h0 : opEval regs e = 0 :=
+            sccpEval_const_sound hagree hc
+          rw [sccpOp_ifElse, hc] at h
+          rw [sccpOp_ifElse, hc]
+          obtain ⟨h2, hagree2⟩ := ih2 hagree h
+          exact ⟨.ifElseBranch h0 h2, hagree2⟩
+      | .const (n + 1) =>
+          have hne : opEval regs e ≠ 0 := by
+            have := sccpEval_const_sound hagree hc
+            rw [this]
+            simp
+          rw [sccpOp_ifElse, hc] at h
+          rw [sccpOp_ifElse, hc]
+          obtain ⟨h1, hagree1⟩ := ih1 hagree h
+          exact ⟨.ifThen hne h1, hagree1⟩
+      | .over =>
+          rw [sccpOp_ifElse, hc] at h
+          rw [sccpOp_ifElse, hc]
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+              refine ⟨.ifThen ?_ h1',
+                sccpAgree_join_left hagree1⟩
+              rw [← hval]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ := ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2',
+                sccpAgree_join_right hagree2⟩
+              rw [← hval]; exact h0
+      | .undef =>
+          rw [sccpOp_ifElse, hc] at h
+          rw [sccpOp_ifElse, hc]
+          cases h with
+          | ifThen hne h1 =>
+              obtain ⟨h1', hagree1⟩ := ih1 hagree h1
+              refine ⟨.ifThen ?_ h1',
+                sccpAgree_join_left hagree1⟩
+              rw [← hval]; exact hne
+          | ifElseBranch h0 h2 =>
+              obtain ⟨h2', hagree2⟩ := ih2 hagree h2
+              refine ⟨.ifElseBranch ?_ h2',
+                sccpAgree_join_right hagree2⟩
+              rw [← hval]; exact h0
+  | repeatN n s ih =>
+      induction n generalizing env regs mem trace
+          regs' mem' with
+      | zero =>
+          rw [sccpOp_repeatZero] at h
+          rw [sccpOp_repeatZero]
+          cases h
+          exact ⟨.repeatZero, hagree⟩
+      | succ n ihn =>
+          rw [sccpOp_repeatSucc] at h
+          rw [sccpOp_repeatSucc]
+          cases h with
+          | seq h1 h2 =>
+              obtain ⟨h1', hagree1⟩ := ih hagree h1
+              obtain ⟨h2', hagree2⟩ := ihn hagree1 h2
+              exact ⟨.repeatSucc h1' h2', hagree2⟩
+
+/-- SCCP preserves runs exactly, in both
+    directions, from any agreeing
+    environment. -/
+theorem sccpOp_run_iff {tid : Nat} {s : OpStmt}
+    {env : SCCPEnv} {regs regs' : OpRegs}
+    {mem mem' : OpMem} {trace : List SurfAccess}
+    (hagree : SCCPAgree env regs) :
+    OpRun tid (sccpOp env s).1 regs mem trace
+        regs' mem' ↔
+      OpRun tid s regs mem trace regs' mem' :=
+  ⟨fun h => (sccpOp_complete hagree h).1,
+   fun h => (sccpOp_sound hagree h).1⟩
+
+/-- From the all-undefined environment
+    agreement is free: nothing is claimed
+    yet, as at the entry of the analysis. -/
+theorem sccpAgree_undef (regs : OpRegs) :
+    SCCPAgree (fun _ => .undef) regs := by
+  intro r n h
+  cases h
+
+/-- One worklist round over block transfer
+    functions: meet each block's output into
+    the running environment, in list order. -/
+def sccpWorklistStep
+    (blocks : List (SCCPEnv → SCCPEnv))
+    (env : SCCPEnv) : SCCPEnv :=
+  blocks.foldl
+    (fun e f => sccpMeetEnv e (f e)) env
+
+/-- Worklist iteration: a fuel-bounded number
+    of rounds.  The height bound above is why
+    a real worklist needs no fuel: every
+    register gains information at most twice
+    before it is overdefined. -/
+def sccpWorklist (fuel : Nat)
+    (blocks : List (SCCPEnv → SCCPEnv))
+    (env : SCCPEnv) : SCCPEnv :=
+  match fuel with
+  | 0 => env
+  | fuel + 1 =>
+      sccpWorklist fuel blocks
+        (sccpWorklistStep blocks env)
+
+theorem sccpWorklistStep_envLE
+    (blocks : List (SCCPEnv → SCCPEnv))
+    (env : SCCPEnv) :
+    SCCPEnvLE env (sccpWorklistStep blocks env) := by
+  unfold sccpWorklistStep
+  induction blocks generalizing env with
+  | nil => exact sccpEnvLE_refl env
+  | cons f rest ih =>
+      simp only [List.foldl_cons]
+      intro r
+      exact sccpLE_trans
+        (sccpLE_meet_left (env r) (f env r))
+        (ih (env := sccpMeetEnv env (f env)) r)
+
+/-- Worklist rounds only gain information. -/
+theorem sccpWorklist_envLE (fuel : Nat)
+    (blocks : List (SCCPEnv → SCCPEnv))
+    (env : SCCPEnv) :
+    SCCPEnvLE env (sccpWorklist fuel blocks env) := by
+  induction fuel generalizing env with
+  | zero => exact sccpEnvLE_refl env
+  | succ fuel ih =>
+      intro r
+      exact sccpLE_trans
+        (sccpWorklistStep_envLE blocks env r)
+        (ih (env := sccpWorklistStep blocks env) r)
+
+/-- A worklist round preserves agreement
+    when every block transfer does: the meet
+    of two agreeing environments agrees. -/
+theorem sccpAgree_worklistStep
+    (blocks : List (SCCPEnv → SCCPEnv))
+    (hblocks : ∀ f ∈ blocks, ∀ (env : SCCPEnv)
+      (regs : OpRegs), SCCPAgree env regs →
+        SCCPAgree (f env) regs)
+    {env : SCCPEnv} {regs : OpRegs}
+    (hagree : SCCPAgree env regs) :
+    SCCPAgree (sccpWorklistStep blocks env)
+      regs := by
+  unfold sccpWorklistStep
+  induction blocks generalizing env with
+  | nil => exact hagree
+  | cons f rest ih =>
+      simp only [List.foldl_cons]
+      exact ih
+        (fun g hg =>
+          hblocks g (List.mem_cons_of_mem f hg))
+        (sccpAgree_meet hagree
+          (hblocks f (by simp)
+            env regs hagree))
+
+theorem sccpAgree_worklist (fuel : Nat)
+    (blocks : List (SCCPEnv → SCCPEnv))
+    (hblocks : ∀ f ∈ blocks, ∀ (env : SCCPEnv)
+      (regs : OpRegs), SCCPAgree env regs →
+        SCCPAgree (f env) regs)
+    {env : SCCPEnv} {regs : OpRegs}
+    (hagree : SCCPAgree env regs) :
+    SCCPAgree (sccpWorklist fuel blocks env)
+      regs := by
+  induction fuel generalizing env with
+  | zero => exact hagree
+  | succ fuel ih =>
+      exact ih
+        (sccpAgree_worklistStep blocks hblocks
+          hagree)
+
+/-- A stable worklist round is a fixpoint:
+    further rounds change nothing. -/
+theorem sccpWorklist_of_stable (fuel : Nat)
+    (blocks : List (SCCPEnv → SCCPEnv))
+    {env : SCCPEnv}
+    (h : sccpWorklistStep blocks env = env) :
+    sccpWorklist fuel blocks env = env := by
+  induction fuel with
+  | zero => rfl
+  | succ fuel ih =>
+      show sccpWorklist fuel blocks
+          (sccpWorklistStep blocks env) = env
+      rw [h]
+      exact ih
+
+/-- Example: the executable-edge payoff.  With
+    register 3 known constant 1, only the
+    then-arm is executable, so register 0
+    stays the constant 4 — the dead arm's 5
+    never meets into the result. -/
+example :
+    (sccpOp
+      (sccpUpdate (fun _ => .undef) 3 (.const 1))
+      (.ifElse (.reg 3)
+        (.assign 0 (.lit 4))
+        (.assign 0 (.lit 5)))).2 0 =
+      .const 4 := by
+  simp [sccpOp, sccpEval, sccpUpdate, sccpExpr,
+    sccpToConstEnv, cpExpr]
+
+/-- Example: with the condition overdefined,
+    both edges are executable and the
+    disagreeing arms meet to overdefined. -/
+example :
+    (sccpOp
+      (sccpUpdate (fun _ => .undef) 3 .over)
+      (.ifElse (.reg 3)
+        (.assign 0 (.lit 4))
+        (.assign 0 (.lit 5)))).2 0 =
+      .over := by
+  simp [sccpOp, sccpEval, sccpUpdate, sccpExpr,
+    sccpToConstEnv, cpExpr, sccpJoinEnv,
+    sccpJoin]
+
+/-- Example: a read is overdefined, and
+    arithmetic on an overdefined operand is
+    overdefined, while arithmetic on an
+    undefined operand stays undefined. -/
+example :
+    (sccpOp (fun _ => .undef)
+      (.seq (.plainRead 7 0)
+        (.assign 1 (.add (.reg 0) (.lit 3))))).2 1 =
+      .over ∧
+    sccpEval (fun _ => .undef)
+        (.add (.reg 0) (.lit 3)) = .undef := by
+  constructor
+  · simp [sccpOp, sccpEval, sccpAdd, sccpUpdate,
+      sccpExpr, sccpToConstEnv, cpExpr]
+  · rfl
+
 
 end XPhageCore

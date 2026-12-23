@@ -1032,9 +1032,29 @@ What this is not:
   licence.  Assignments only — reads and
   writes keep their order, no scheduling
   across branches, loops or calls, no latency
-  or resource model; full SCCP and C++
-  front-end refinement remain unmodelled, and
-  this is not a whole-language claim.
+  or resource model; C++ front-end refinement
+  remains unmodelled, and this is not a
+  whole-language claim.
+  The SCCP core rebuilds constant propagation
+  on the Wegman–Zadeck lattice — undefined,
+  constant, overdefined (Wegman & Zadeck,
+  TOPLAS 1991; Cousot & Cousot, POPL 1977, on
+  the soundness relation): the meet is the
+  least upper bound in the information order
+  with height two strict steps per register,
+  abstract evaluation is sound, a constant
+  branch condition makes only one edge
+  executable so a dead arm cannot poison a
+  live constant, preservation holds exactly
+  in both directions, and modelled worklist
+  rounds over block transfer functions only
+  gain information and preserve agreement,
+  with a stable round a fixpoint.  Structured
+  control flow with bounded repeats unrolled;
+  no SSA form, phi nodes or sparse def-use
+  worklist, and C++ front-end refinement
+  remains unmodelled; this is not a
+  whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 
@@ -1330,6 +1350,14 @@ backend implements).
   scheduling core mechanizes adjacent independent
   swaps and a list scheduler inside that licence,
   in its own form, no code copied.
+- Wegman & Zadeck, "Constant Propagation with
+  Conditional Branches", *ACM Transactions on
+  Programming Languages and Systems* 13(2), 1991
+  — the three-level lattice, meet at merges,
+  executable-edge tracking and worklists; the
+  SCCP core mechanizes that shape over the
+  structured fragment, in its own form, no code
+  copied.
 - Leroy, "Formal Verification of a Realistic Compiler", *CACM*
   52(7), 2009 (CompCert) — verified compilation, including
   dead-code elimination against an observable-behaviour
