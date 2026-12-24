@@ -46243,4 +46243,623 @@ example :
       [3, 0] := by
   decide
 
+/- ── Iterated dominance frontier:
+     minimality ──
+
+   The SSA-construction section defined the
+   dominance frontier of one block and the
+   dominator-algorithm section now computes
+   the dominance relation exactly.  What
+   remained was the placement theorem:
+   phi-functions go at the iterated frontier
+   of the definition blocks, and that
+   placement is minimal — no valid placement
+   uses fewer.  This section mechanizes it.
+   The iterated frontier is an inductive
+   closure (frontier of a definition block,
+   then frontier of a placed phi, which is
+   itself a definition); a placement is
+   valid when every frontier block of a
+   definition or placed phi already holds a
+   phi; the iterated frontier is proved
+   valid and least among valid placements,
+   which is minimality in the form a
+   compiler consumes.  The computable side
+   is Cytron's worklist over frontier lists
+   derived from the computed dominator sets:
+   rounds only grow, a closed round is a
+   placement closed under the frontier, the
+   worklist reaches one within the block
+   count, and its members are exactly the
+   iterated frontier — so the algorithm
+   places phis at the minimal set, neither
+   missing a merge nor adding one.
+
+   Primary sources for the shape.  Cytron,
+   Ferrante, Rosen, Wegman & Zadeck, TOPLAS
+   13(4), 1991, cited above — phi placement
+   at the iterated dominance frontier of the
+   definition sites, the worklist seeded by
+   those sites and re-seeded by each placed
+   phi, and minimality: the fewest
+   phi-functions any correct placement
+   needs.  Cooper, Harvey & Kennedy, Rice
+   TR-06-33870, 2001, cited above — the
+   frontier lists are read off the computed
+   dominator sets of the previous section,
+   in the spirit of their frontier walk.
+   Definitions follow those sources; the
+   mechanization and proofs are this
+   project's own, no code copied.
+
+   Honest scope.  Minimality is proved
+   against the valid-placement predicate
+   stated here (closed under the frontier of
+   definitions and placed phis), not against
+   Cytron's convergent-paths formulation of
+   minimal SSA, and pruned SSA (liveness
+   filtering of dead phis) is not modelled.
+   The frontier lists come from a fixpoint
+   round of the dominator iteration, whose
+   exactness hypotheses are inherited.  No
+   proof the real backend places phis this
+   way.  No whole-language or Rust-level
+   claim is made; the limitations section
+   stays. -/
+
+/-- The iterated dominance frontier of a
+    definition-site list: frontier blocks of
+    definition blocks, and frontier blocks
+    of blocks already placed, since a placed
+    phi is itself a definition.  Cytron et
+    al.'s `DF⁺`, inductively. -/
+inductive InIterDF (g : DomCFG)
+    (entry : Nat) (defs : List Nat) :
+    Nat → Prop where
+  | base {d n : Nat} (hd : d ∈ defs)
+      (hf : DomFrontier g entry d n) :
+      InIterDF g entry defs n
+  | step {m n : Nat}
+      (hm : InIterDF g entry defs m)
+      (hf : DomFrontier g entry m n) :
+      InIterDF g entry defs n
+
+/-- A valid phi placement: every frontier
+    block of a definition block or of a
+    placed phi already holds a phi.  Any
+    correct placement must satisfy this —
+    at such a block two definitions can
+    meet, and a use there needs the merge. -/
+def ValidPhi (g : DomCFG) (entry : Nat)
+    (defs : List Nat) (placed : Nat → Prop) :
+    Prop :=
+  ∀ n, (∃ d, (d ∈ defs ∨ placed d) ∧
+    DomFrontier g entry d n) → placed n
+
+/-- The iterated frontier is a valid
+    placement: frontier blocks of definitions
+    are in by `base`, of placed phis by
+    `step`. -/
+theorem inIterDF_valid (g : DomCFG)
+    (entry : Nat) (defs : List Nat) :
+    ValidPhi g entry defs
+      (InIterDF g entry defs) := by
+  intro n ⟨d, hd, hf⟩
+  rcases hd with hd | hd
+  · exact .base hd hf
+  · exact .step hd hf
+
+/-- Minimality: every valid placement
+    contains the iterated frontier.  With
+    validity above, the iterated frontier is
+    the least valid placement — the fewest
+    phi-functions a correct placement can
+    use, in this formulation. -/
+theorem inIterDF_least {g : DomCFG}
+    {entry : Nat} {defs : List Nat}
+    {placed : Nat → Prop}
+    (hvalid : ValidPhi g entry defs placed) :
+    ∀ {n}, InIterDF g entry defs n →
+      placed n := by
+  intro n h
+  induction h with
+  | base hd hf =>
+      exact hvalid _ ⟨_, Or.inl hd, hf⟩
+  | step _ hf ih =>
+      exact hvalid _ ⟨_, Or.inr ih, hf⟩
+
+/-- Monotonicity in the definition sites:
+    more definitions never need fewer
+    phis. -/
+theorem inIterDF_mono {g : DomCFG}
+    {entry : Nat} {defs₁ defs₂ : List Nat}
+    (hsub : ∀ d ∈ defs₁, d ∈ defs₂) :
+    ∀ {n}, InIterDF g entry defs₁ n →
+      InIterDF g entry defs₂ n := by
+  intro n h
+  induction h with
+  | base hd hf => exact .base (hsub _ hd) hf
+  | step _ hf ih => exact .step ih hf
+
+/-- Idempotence: placing phis for sites
+    already in the iterated frontier adds
+    nothing beyond it.  The closure is
+    closed. -/
+theorem inIterDF_idem {g : DomCFG}
+    {entry : Nat} {defs defs₂ : List Nat}
+    (hsub : ∀ d ∈ defs₂,
+      InIterDF g entry defs d) :
+    ∀ {n}, InIterDF g entry defs₂ n →
+      InIterDF g entry defs n := by
+  intro n h
+  induction h with
+  | base hd hf => exact .step (hsub _ hd) hf
+  | step _ hf ih => exact .step ih hf
+
+/-- Frontier blocks are blocks: a frontier
+    block has a predecessor edge, so under
+    the edge hypothesis it is in the list.
+    Hence every iterated-frontier block is
+    listed, which the worklist side needs. -/
+theorem inIterDF_mem_blocks
+    {blocks : List Nat} {g : DomCFG}
+    {entry : Nat} {defs : List Nat}
+    (hedges : ∀ p n, (p, n) ∈ g →
+      p ∈ blocks ∧ n ∈ blocks) :
+    ∀ {n}, InIterDF g entry defs n →
+      n ∈ blocks := by
+  intro n h
+  cases h with
+  | base _ hf =>
+      obtain ⟨⟨p, hp, _⟩, _⟩ := hf
+      exact (hedges p n hp).2
+  | step _ hf =>
+      obtain ⟨⟨p, hp, _⟩, _⟩ := hf
+      exact (hedges p n hp).2
+
+/-- The computable frontier list of one
+    block, read off a round of the dominator
+    iteration: blocks with a predecessor the
+    block candidate-dominates, which it does
+    not strictly candidate-dominate. -/
+def dfList (blocks : List Nat)
+    (g : DomCFG) (entry k d : Nat) :
+    List Nat :=
+  blocks.filter (fun n =>
+    (domPreds g n).any
+      (fun p => d ∈ domIter blocks g entry
+        k p) &&
+    !(d ∈ domIter blocks g entry k n &&
+      d != n))
+
+/-- At a fixpoint round the frontier list is
+    exactly the dominance frontier, for
+    listed blocks: the computable and the
+    path definitions agree, by exactness of
+    the dominator iteration. -/
+theorem mem_dfList
+    {blocks : List Nat} {g : DomCFG}
+    {entry k d n : Nat}
+    (hentry : entry ∈ blocks)
+    (hedges : ∀ p n, (p, n) ∈ g →
+      p ∈ blocks ∧ n ∈ blocks)
+    (hfix : ∀ n ∈ blocks, ∀ d,
+      d ∈ domIter blocks g entry k n ↔
+      d ∈ domIter blocks g entry (k + 1) n)
+    (hd : d ∈ blocks) (hn : n ∈ blocks) :
+    n ∈ dfList blocks g entry k d ↔
+      DomFrontier g entry d n := by
+  unfold dfList
+  rw [List.mem_filter]
+  constructor
+  · rintro ⟨_, hbool⟩
+    rw [Bool.and_eq_true] at hbool
+    obtain ⟨hany, hnotb⟩ := hbool
+    obtain ⟨p, hp, hpd⟩ :=
+      List.any_eq_true.mp hany
+    have hp' : (p, n) ∈ g :=
+      mem_domPreds.mp hp
+    refine ⟨⟨p, hp', ?_⟩, ?_⟩
+    · exact (domIter_exact hentry hedges
+        hfix (hedges p n hp').1 hd).mp
+        (of_decide_eq_true hpd)
+    · intro hstrict
+      have hdmem : d ∈
+          domIter blocks g entry k n :=
+        (domIter_exact hentry hedges hfix
+          hn hd).mpr hstrict.1
+      simp [hdmem, hstrict.2] at hnotb
+  · intro hf
+    obtain ⟨⟨p, hp, hpd⟩, hnot⟩ := hf
+    refine ⟨hn, ?_⟩
+    rw [Bool.and_eq_true]
+    constructor
+    · rw [List.any_eq_true]
+      exact ⟨p, mem_domPreds.mpr hp, by
+        simp [(domIter_exact hentry hedges
+          hfix (hedges p n hp).1 hd).mpr
+          hpd]⟩
+    · by_cases hdmem : d ∈
+          domIter blocks g entry k n
+      · have hdom : Dominates g entry d n :=
+          (domIter_exact hentry hedges hfix
+            hn hd).mp hdmem
+        have hdn : d = n := by
+          by_cases h : d = n
+          · exact h
+          · exact absurd ⟨hdom, h⟩ hnot
+        simp [hdn]
+      · simp [hdmem]
+
+/-- One phi-placement worklist round: keep
+    placed blocks, add the frontier of every
+    placed block. -/
+def phiStep (df : Nat → List Nat)
+    (placed : List Nat) : List Nat :=
+  placed ++ placed.flatMap df
+
+/-- The placement worklist: round 0 places
+    phis at the frontier of the definition
+    sites; each further round fires the
+    frontier of placed blocks, Cytron et
+    al.'s re-seeding. -/
+def phiIter (df : Nat → List Nat)
+    (defs : List Nat) :
+    Nat → List Nat
+  | 0 => defs.flatMap df
+  | r + 1 => phiStep df (phiIter df defs r)
+
+/-- Rounds only grow. -/
+theorem phiIter_subset_succ
+    (df : Nat → List Nat) (defs : List Nat)
+    (r : Nat) :
+    ∀ n ∈ phiIter df defs r,
+      n ∈ phiIter df defs (r + 1) :=
+  fun n hn => List.mem_append_left _ hn
+
+/-- A closed placed list — a round adds
+    nothing — is closed under the frontier:
+    the worklist's stopping condition. -/
+theorem phi_closed_of_step_subset
+    {df : Nat → List Nat}
+    {placed : List Nat}
+    (hclosed : ∀ n ∈ phiStep df placed,
+      n ∈ placed) :
+    ∀ m ∈ placed, ∀ n ∈ df m, n ∈ placed :=
+  fun m hm n hn => hclosed n
+    (List.mem_append_right _
+      (List.mem_flatMap.mpr ⟨m, hm, hn⟩))
+
+/-- Leastness of the rounds: any frontier-
+    closed list containing the definition
+    sites' frontier contains every round.
+    The worklist computes the least closed
+    placement, matching `inIterDF_least`. -/
+theorem phiIter_least
+    {df : Nat → List Nat}
+    {defs placed : List Nat}
+    (hseed : ∀ n ∈ defs.flatMap df,
+      n ∈ placed)
+    (hclosed : ∀ m ∈ placed,
+      ∀ n ∈ df m, n ∈ placed) :
+    ∀ (r : Nat), ∀ n ∈ phiIter df defs r,
+      n ∈ placed := by
+  intro r
+  induction r with
+  | zero => exact hseed
+  | succ r ih =>
+      intro n hn
+      rcases List.mem_append.mp hn with
+        hn | hn
+      · exact ih n hn
+      · obtain ⟨m, hm, hnm⟩ :=
+          List.mem_flatMap.mp hn
+        exact hclosed m (ih m hm) n hnm
+
+/-- The counting step behind worklist
+    termination, for block lists. -/
+theorem phiRemaining_lt
+    {univ facts₁ facts₂ : List Nat}
+    {f : Nat}
+    (hfU : f ∈ univ)
+    (hsub : ∀ g ∈ facts₁, g ∈ facts₂)
+    (hf₁ : f ∉ facts₁)
+    (hf₂ : f ∈ facts₂) :
+    (univ.filter
+      (fun g => g ∉ facts₂)).length <
+    (univ.filter
+      (fun g => g ∉ facts₁)).length := by
+  induction univ with
+  | nil => cases hfU
+  | cons x xs ih =>
+      by_cases hx : x = f
+      · subst hx
+        simp only [List.filter_cons]
+        rw [if_neg (by simp [hf₂]),
+          if_pos (by simp [hf₁])]
+        have hle : (xs.filter
+              (fun g => g ∉ facts₂)).length ≤
+            (xs.filter
+              (fun g => g ∉ facts₁)).length := by
+          have hgen : ∀ (ys : List Nat),
+              (ys.filter
+                (fun g => g ∉ facts₂)).length ≤
+              (ys.filter
+                (fun g => g ∉ facts₁)).length := by
+            intro ys
+            induction ys with
+            | nil => simp
+            | cons y ys ihy =>
+                simp only [List.filter_cons]
+                by_cases hy2 : y ∉ facts₂
+                · have hy1 : y ∉ facts₁ :=
+                    fun h1 => hy2 (hsub y h1)
+                  rw [if_pos (by simp [hy2]),
+                    if_pos (by simp [hy1])]
+                  simp only [List.length_cons]
+                  omega
+                · rw [if_neg (by simp [hy2])]
+                  by_cases hy1 : y ∉ facts₁
+                  · rw [if_pos (by simp [hy1])]
+                    simp only [List.length_cons]
+                    omega
+                  · rw [if_neg (by simp [hy1])]
+                    exact ihy
+          exact hgen xs
+        simp only [List.length_cons]
+        omega
+      · have hfU' : f ∈ xs := by
+          rcases List.mem_cons.mp hfU with
+            h | h
+          · exact absurd h.symm hx
+          · exact h
+        have hlt := ih hfU'
+        simp only [List.filter_cons]
+        by_cases hx2 : x ∉ facts₂
+        · have hx1 : x ∉ facts₁ :=
+            fun h1 => hx2 (hsub x h1)
+          rw [if_pos (by simp [hx2]),
+            if_pos (by simp [hx1])]
+          simp only [List.length_cons]
+          omega
+        · rw [if_neg (by simp [hx2])]
+          by_cases hx1 : x ∉ facts₁
+          · rw [if_pos (by simp [hx1])]
+            simp only [List.length_cons]
+            omega
+          · rw [if_neg (by simp [hx1])]
+            exact hlt
+
+/-- Worklist termination: if frontier lists
+    stay inside the block list and the seed
+    round does too, a closed placement is
+    reached within the block count of
+    rounds. -/
+theorem phiIter_terminates
+    {blocks : List Nat}
+    {df : Nat → List Nat}
+    {defs : List Nat}
+    (hdf : ∀ m ∈ blocks, ∀ n ∈ df m,
+      n ∈ blocks)
+    (hseed : ∀ n ∈ defs.flatMap df,
+      n ∈ blocks) :
+    ∃ r ≤ blocks.length,
+      (∀ n ∈ phiIter df defs r, n ∈ blocks) ∧
+      ∀ m ∈ phiIter df defs r,
+        ∀ n ∈ df m, n ∈ phiIter df defs r := by
+  -- The general statement, by descent on
+  -- the unplaced count, starting from the
+  -- seed round.
+  have hmain : ∀ (k r : Nat),
+      (∀ n ∈ phiIter df defs r, n ∈ blocks) →
+      (blocks.filter
+        (fun g => g ∉ phiIter df defs r)).length
+        ≤ k →
+      ∃ extra ≤ k,
+        (∀ n ∈ phiIter df defs (r + extra),
+          n ∈ blocks) ∧
+        ∀ m ∈ phiIter df defs (r + extra),
+          ∀ n ∈ df m,
+            n ∈ phiIter df defs (r + extra) := by
+    intro k
+    induction k with
+    | zero =>
+        intro r hr hk
+        refine ⟨0, by omega, by simpa using hr,
+          ?_⟩
+        intro m hm n hn
+        by_cases hn' : n ∈ phiIter df defs
+            (r + 0)
+        · exact hn'
+        · exfalso
+          have hnblocks : n ∈ blocks :=
+            hdf m (hr m hm) n hn
+          have hmem : n ∈ blocks.filter
+              (fun g => g ∉
+                phiIter df defs r) :=
+            List.mem_filter.mpr
+              ⟨hnblocks, by
+                simp only [Nat.add_zero] at hn'
+                simp [hn']⟩
+          have hpos : 0 < (blocks.filter
+              (fun g => g ∉
+                phiIter df defs r)).length :=
+            List.length_pos_of_mem hmem
+          omega
+    | succ k ih =>
+        intro r hr hk
+        by_cases hclosed :
+            ∀ m ∈ phiIter df defs r,
+              ∀ n ∈ df m,
+                n ∈ phiIter df defs r
+        · exact ⟨0, by omega,
+            by simpa using hr,
+            by simpa using hclosed⟩
+        · have hex : ∃ m ∈ phiIter df defs r,
+              ∃ n ∈ df m,
+                n ∉ phiIter df defs r := by
+            by_cases h : ∃ m ∈ phiIter df defs
+                r, ∃ n ∈ df m,
+                n ∉ phiIter df defs r
+            · exact h
+            · exfalso
+              apply hclosed
+              intro m hm n hn
+              by_cases hn' : n ∈
+                  phiIter df defs r
+              · exact hn'
+              · exact absurd ⟨m, hm, n, hn,
+                  hn'⟩ h
+          obtain ⟨m, hm, n, hn, hn'⟩ := hex
+          have hnblocks : n ∈ blocks :=
+            hdf m (hr m hm) n hn
+          have hstep_sub : ∀ x ∈
+              phiIter df defs r,
+              x ∈ phiIter df defs (r + 1) :=
+            phiIter_subset_succ df defs r
+          have hnstep : n ∈
+              phiIter df defs (r + 1) :=
+            List.mem_append_right _
+              (List.mem_flatMap.mpr
+                ⟨m, hm, hn⟩)
+          have hlt := phiRemaining_lt
+            hnblocks hstep_sub hn' hnstep
+          have hr' : ∀ x ∈
+              phiIter df defs (r + 1),
+              x ∈ blocks := by
+            intro x hx
+            rcases List.mem_append.mp hx with
+              hx | hx
+            · exact hr x hx
+            · obtain ⟨m', hm', hxm'⟩ :=
+                List.mem_flatMap.mp hx
+              exact hdf m' (hr m' hm') x hxm'
+          obtain ⟨extra, hextra, hblocks',
+            hclosed'⟩ :=
+            ih (r + 1) hr' (by omega)
+          refine ⟨extra + 1, by omega, ?_,
+            ?_⟩
+          · have heq : r + (extra + 1) =
+                r + 1 + extra := by omega
+            rw [heq]
+            exact hblocks'
+          · have heq : r + (extra + 1) =
+                r + 1 + extra := by omega
+            rw [heq]
+            exact hclosed'
+  have hseedblocks : ∀ n ∈ phiIter df defs
+      0, n ∈ blocks := hseed
+  have hk : (blocks.filter
+      (fun g => g ∉ phiIter df defs 0)).length
+      ≤ blocks.length :=
+    List.length_filter_le _ _
+  obtain ⟨extra, hextra, hblocks',
+    hclosed'⟩ :=
+    hmain blocks.length 0 hseedblocks hk
+  exact ⟨extra, hextra, by simpa using
+    hblocks', by simpa using hclosed'⟩
+
+/-- Worklist soundness: every block the
+    worklist places is in the iterated
+    frontier.  No phi is placed that
+    minimality forbids. -/
+theorem phiIter_sound
+    {blocks : List Nat} {g : DomCFG}
+    {entry k : Nat} {defs : List Nat}
+    (hentry : entry ∈ blocks)
+    (hedges : ∀ p n, (p, n) ∈ g →
+      p ∈ blocks ∧ n ∈ blocks)
+    (hfix : ∀ n ∈ blocks, ∀ d,
+      d ∈ domIter blocks g entry k n ↔
+      d ∈ domIter blocks g entry (k + 1) n)
+    (hdefs : ∀ d ∈ defs, d ∈ blocks) :
+    ∀ (r : Nat), ∀ n ∈ phiIter
+        (dfList blocks g entry k) defs r,
+      InIterDF g entry defs n := by
+  intro r
+  induction r with
+  | zero =>
+      intro n hn
+      obtain ⟨d, hd, hnd⟩ :=
+        List.mem_flatMap.mp hn
+      exact .base hd
+        ((mem_dfList hentry hedges hfix
+          (hdefs d hd)
+          (by
+            have : n ∈ dfList blocks g entry
+                k d := hnd
+            unfold dfList at this
+            exact (List.mem_filter.mp
+              this).1)).mp hnd)
+  | succ r ih =>
+      intro n hn
+      rcases List.mem_append.mp hn with
+        hn | hn
+      · exact ih n hn
+      · obtain ⟨m, hm, hnm⟩ :=
+          List.mem_flatMap.mp hn
+        have hmblocks : m ∈ blocks :=
+          inIterDF_mem_blocks hedges
+            (ih m hm)
+        exact .step (ih m hm)
+          ((mem_dfList hentry hedges hfix
+            hmblocks
+            (by
+              have : n ∈ dfList blocks g
+                  entry k m := hnm
+              unfold dfList at this
+              exact (List.mem_filter.mp
+                this).1)).mp hnm)
+
+/-- Worklist completeness: every iterated-
+    frontier block is placed after finitely
+    many rounds.  No needed phi is missed.
+    With soundness, the worklist places
+    exactly the minimal set. -/
+theorem phiIter_complete
+    {blocks : List Nat} {g : DomCFG}
+    {entry k : Nat} {defs : List Nat}
+    (hentry : entry ∈ blocks)
+    (hedges : ∀ p n, (p, n) ∈ g →
+      p ∈ blocks ∧ n ∈ blocks)
+    (hfix : ∀ n ∈ blocks, ∀ d,
+      d ∈ domIter blocks g entry k n ↔
+      d ∈ domIter blocks g entry (k + 1) n)
+    (hdefs : ∀ d ∈ defs, d ∈ blocks) :
+    ∀ {n}, InIterDF g entry defs n →
+      ∃ r, n ∈ phiIter
+        (dfList blocks g entry k) defs r := by
+  intro n h
+  induction h with
+  | base hd hf =>
+      refine ⟨0, ?_⟩
+      apply List.mem_flatMap.mpr
+      refine ⟨_, hd, ?_⟩
+      exact (mem_dfList hentry hedges hfix
+        (hdefs _ hd)
+        (inIterDF_mem_blocks hedges
+          (.base hd hf))).mpr hf
+  | step hm hf ih =>
+      obtain ⟨r, hr⟩ := ih
+      refine ⟨r + 1, ?_⟩
+      apply List.mem_append_right
+      apply List.mem_flatMap.mpr
+      refine ⟨_, hr, ?_⟩
+      exact (mem_dfList hentry hedges hfix
+        (inIterDF_mem_blocks hedges hm)
+        (inIterDF_mem_blocks hedges
+          (.step hm hf))).mpr hf
+
+/-- Example: the diamond again, definition
+    in block `1`.  The frontier list of `1`
+    at the fixpoint round is `[3]`, so the
+    worklist's seed round places the phi at
+    the join — the merge the frontier example
+    in the SSA-construction section forced. -/
+example :
+    phiIter (dfList [0, 1, 2, 3]
+        [(0, 1), (0, 2), (1, 3), (2, 3)] 0 3)
+      [1] 0 = [3] := by
+  decide
+
 end XPhageCore

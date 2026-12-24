@@ -1197,6 +1197,25 @@ What this is not:
   (finite block list containing every edge
   endpoint), and this is not a
   whole-language claim.
+  The iterated-frontier core proves phi
+  placement minimal: the iterated dominance
+  frontier of the definition sites, defined
+  inductively (frontier of a definition,
+  then frontier of a placed phi), is a valid
+  placement — closed under the frontier of
+  definitions and placed phis — and every
+  valid placement contains it, so it is the
+  least such placement.  Cytron's worklist
+  over frontier lists read off the computed
+  dominator sets terminates within the block
+  count and places exactly the iterated
+  frontier (Cytron, Ferrante, Rosen, Wegman
+  & Zadeck, TOPLAS 1991; Cooper, Harvey &
+  Kennedy, 2001).  Minimality is against the
+  stated valid-placement predicate, not the
+  convergent-paths formulation of minimal
+  SSA; pruned SSA is not modelled, and this
+  is not a whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 

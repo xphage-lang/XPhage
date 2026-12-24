@@ -25,6 +25,30 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: iterated-frontier
+  minimality — phi placement is now proved
+  minimal in the valid-placement form: the
+  iterated dominance frontier of the
+  definition sites is a valid placement
+  (closed under the frontier of definitions
+  and placed phis) and every valid placement
+  contains it; Cytron's worklist over
+  frontier lists read off the computed
+  dominator sets is proved to terminate
+  within the block count and to place
+  exactly the iterated frontier, no missing
+  merge and no extra phi (Cytron, Ferrante,
+  Rosen, Wegman & Zadeck, TOPLAS 1991;
+  Cooper, Harvey & Kennedy, 2001, frontier
+  lists from computed dominators).
+  Minimality is against the stated
+  valid-placement predicate, not Cytron's
+  convergent-paths formulation; pruned SSA
+  is not modelled and no proof the real
+  backend places phis this way.  Not a
+  whole-language or Rust-level claim — the
+  limitations section stays, with no
+  `sorry`.
 - Formal core: dominator algorithm — the
   SSA-construction definitions now have
   their computation, in the iterative
