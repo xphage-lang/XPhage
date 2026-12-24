@@ -31,6 +31,7 @@ static const std::unordered_map<std::string, StdlibModule> STDLIB_MODULES = {
     { "math",        { "-lm", "<cmath>", "libm trig/exp/log/pow/sqrt, Vec2/Vec3 ops, statistics on Vec<float>, explicit-state Rng; XPhage source in library/math" } },
     { "string",      { "", "<string>", "search/slice/case/trim/split/join/replace, Result-returning parsing; XPhage source in library/string" } },
     { "collections", { "", "", "typed generic helpers over builtin Vec/Map/Set; XPhage source in library/collections" } },
+    { "algo",        { "", "", "algorithms: merge sort/bounds/quickselect, prefix sums, binary heap/priority queue, union-find, graph BFS/DFS/topo/Dijkstra, KMP search; XPhage source in library/algo" } },
     { "json",        { "", "", "JSON parse/serialize, Result<Json, JsonError>; XPhage source in library/json" } },
     { "net",         { "", "xprt (xprt_net_*)", "TCP/UDP sockets + minimal HTTP/1.0 client, Result<_, IoError>; XPhage source in library/net" } },
     { "os",          { "", "xprt (xprt_sys_*)", "platform/env/process/argv/UTC time; XPhage source in library/os" } },

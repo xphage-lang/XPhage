@@ -1,0 +1,692 @@
+// algo -- the dedicated algorithm module
+//
+//     ~link "algo"
+//
+// Sorting, searching, selection, prefix sums, a binary heap /
+// priority queue, union-find, graph traversal and shortest paths,
+// and Knuth-Morris-Pratt string search -- ordinary XPhage over the
+// builtin Vec type, identical on every backend. Design notes and
+// sources: docs/algo-design.md.
+//
+// One canonical way: the small helpers that already live in
+// `collections` stay there (vec_sorted insertion sort for tiny
+// inputs, vec_sort_by, vec_binary_search, vec_index_of,
+// vec_reversed, vec_min_int/vec_max_int). This module ~links
+// collections and reuses them where they are the right tool
+// (algo_binary_search / algo_linear_search are thin, documented
+// forwards so an algo-only program has the full surface); what is
+// new here is the algorithmic machinery collections deliberately
+// does not carry: merge sort, bounds, quickselect, heaps,
+// union-find, graphs, KMP.
+//
+// Contracts, identical on every backend:
+//   * Inputs are never modified unless the parameter is mut_ref
+//     (heap_push/heap_pop/heapify, uf_*, algo_next_permutation_int).
+//     Sort/selection functions return fresh Vecs.
+//   * Generic T must support `<` and `==` after specialization
+//     (the same requirement as collections' vec_sorted).
+//   * Absence is Option.None, never a silent default. Invalid
+//     arguments that have no meaning (negative graph node,
+//     negative Dijkstra weight, out-of-range union-find index)
+//     panic with a named message, like Vec bounds do.
+//   * Complexity notes below are asymptotic statements about the
+//     algorithm, not measured timings; no benchmark claim is made
+//     for this module yet.
+
+~link "collections"
+
+// ── Sorting ──────────────────────────────────────────────────────
+
+// Merge sort worker over v[lo..hi) with tmp as scratch. Stable:
+// equal elements keep their input order.
+pulse algo_msort_range<T>(v: mut_ref Vec<T>, tmp: mut_ref Vec<T>, lo: int, hi: int) {
+    if hi - lo < 2 { return }
+    atom mid = lo + (hi - lo) / 2
+    algo_msort_range(v, tmp, lo, mid)
+    algo_msort_range(v, tmp, mid, hi)
+    shadow i = lo
+    shadow j = mid
+    shadow k = lo
+    while i < mid && j < hi {
+        if v.get(j) < v.get(i) {
+            tmp.set(k, v.get(j))
+            j += 1
+        } else {
+            tmp.set(k, v.get(i))
+            i += 1
+        }
+        k += 1
+    }
+    while i < mid {
+        tmp.set(k, v.get(i))
+        i += 1
+        k += 1
+    }
+    while j < hi {
+        tmp.set(k, v.get(j))
+        j += 1
+        k += 1
+    }
+    for t in lo..hi {
+        v.set(t, tmp.get(t))
+    }
+}
+
+// A sorted copy of `v`, ascending and stable (merge sort,
+// O(n log n) comparisons, O(n) scratch). For tiny inputs
+// collections' vec_sorted (insertion sort) is the lighter tool.
+pulse algo_sort<T>(v: ref Vec<T>) -> Vec<T> {
+    shadow out: Vec<T> = spawn Vec<T> { }
+    shadow tmp: Vec<T> = spawn Vec<T> { }
+    for i in 0..v.len() {
+        out.push(v.get(i))
+        tmp.push(v.get(i))
+    }
+    algo_msort_range(out, tmp, 0, out.len())
+    return out
+}
+
+// A sorted copy of `v`, descending (stable for equal elements).
+pulse algo_sort_desc<T>(v: ref Vec<T>) -> Vec<T> {
+    shadow out = algo_sort(v)
+    return vec_reversed(out)
+}
+
+// True iff `v` is in non-decreasing order.
+pulse algo_is_sorted<T>(v: ref Vec<T>) -> bool {
+    for i in 1..v.len() {
+        if v.get(i) < v.get(i - 1) { return false }
+    }
+    return true
+}
+
+// ── Searching a sorted Vec ───────────────────────────────────────
+
+// First index i with v[i] >= x (v.len() when every element < x).
+// `v` must be sorted ascending. O(log n).
+pulse algo_lower_bound<T>(v: ref Vec<T>, x: T) -> int {
+    shadow lo = 0
+    shadow hi = v.len()
+    while lo < hi {
+        atom mid = lo + (hi - lo) / 2
+        if v.get(mid) < x { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+
+// First index i with v[i] > x (v.len() when no element > x).
+// `v` must be sorted ascending. O(log n).
+pulse algo_upper_bound<T>(v: ref Vec<T>, x: T) -> int {
+    shadow lo = 0
+    shadow hi = v.len()
+    while lo < hi {
+        atom mid = lo + (hi - lo) / 2
+        if x < v.get(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    return lo
+}
+
+// How many elements of sorted `v` equal `x`. O(log n).
+pulse algo_count_sorted<T>(v: ref Vec<T>, x: T) -> int {
+    return algo_upper_bound(v, x) - algo_lower_bound(v, x)
+}
+
+// Index of `x` in sorted `v`, or None. This is collections'
+// vec_binary_search, forwarded so ~link "algo" alone suffices.
+pulse algo_binary_search<T>(v: ref Vec<T>, x: T) -> Option<int> {
+    return vec_binary_search(v, x)
+}
+
+// Index of the first `x` in any-order `v`, or None. Forward of
+// collections' vec_index_of (linear scan).
+pulse algo_linear_search<T>(v: ref Vec<T>, x: T) -> Option<int> {
+    return vec_index_of(v, x)
+}
+
+// ── Selection ────────────────────────────────────────────────────
+
+// Smallest element; None on empty. First wins on ties.
+pulse algo_min<T>(v: ref Vec<T>) -> Option<T> {
+    if v.len() == 0 { return Option.None }
+    shadow best = v.get(0)
+    for i in 1..v.len() {
+        atom x = v.get(i)
+        if x < best { best = x }
+    }
+    return Option.Some(best)
+}
+
+// Largest element; None on empty. First wins on ties.
+pulse algo_max<T>(v: ref Vec<T>) -> Option<T> {
+    if v.len() == 0 { return Option.None }
+    shadow best = v.get(0)
+    for i in 1..v.len() {
+        atom x = v.get(i)
+        if best < x { best = x }
+    }
+    return Option.Some(best)
+}
+
+// Index of the smallest element; None on empty. First wins ties.
+pulse algo_min_index<T>(v: ref Vec<T>) -> Option<int> {
+    if v.len() == 0 { return Option.None }
+    shadow best = 0
+    for i in 1..v.len() {
+        if v.get(i) < v.get(best) { best = i }
+    }
+    return Option.Some(best)
+}
+
+// Index of the largest element; None on empty. First wins ties.
+pulse algo_max_index<T>(v: ref Vec<T>) -> Option<int> {
+    if v.len() == 0 { return Option.None }
+    shadow best = 0
+    for i in 1..v.len() {
+        if v.get(best) < v.get(i) { best = i }
+    }
+    return Option.Some(best)
+}
+
+pulse algo_swap<T>(v: mut_ref Vec<T>, i: int, j: int) {
+    atom a = v.get(i)
+    v.set(i, v.get(j))
+    v.set(j, a)
+}
+
+// The k-th smallest element (0-based k), by quickselect on a copy
+// -- the input is not modified and not fully sorted. None when k
+// is out of range. Expected O(n); worst case O(n^2) on adversarial
+// pivot sequences (middle-element pivot).
+pulse algo_kth_smallest<T>(v: ref Vec<T>, k: int) -> Option<T> {
+    if k < 0 || k >= v.len() { return Option.None }
+    shadow work: Vec<T> = spawn Vec<T> { }
+    for i in 0..v.len() { work.push(v.get(i)) }
+    shadow lo = 0
+    shadow hi = work.len() - 1
+    while true {
+        if lo == hi { return Option.Some(work.get(lo)) }
+        atom mid = lo + (hi - lo) / 2
+        algo_swap(work, mid, hi)
+        atom pivot = work.get(hi)
+        shadow store = lo
+        for i in lo..hi {
+            if work.get(i) < pivot {
+                algo_swap(work, i, store)
+                store += 1
+            }
+        }
+        algo_swap(work, store, hi)
+        if k == store { return Option.Some(work.get(store)) }
+        if k < store { hi = store - 1 } else { lo = store + 1 }
+    }
+    return Option.None
+}
+
+// Median of an int Vec as a float (mean of the two middle values
+// for even length); None on empty.
+pulse algo_median_int(v: ref Vec<int>) -> Option<float> {
+    if v.len() == 0 { return Option.None }
+    atom sorted = algo_sort(v)
+    atom mid = sorted.len() / 2
+    if sorted.len() % 2 == 1 {
+        return Option.Some(cast(sorted.get(mid), float))
+    }
+    atom pair = sorted.get(mid - 1) + sorted.get(mid)
+    return Option.Some(cast(pair, float) / 2.0)
+}
+
+// ── Prefix sums ──────────────────────────────────────────────────
+
+// out[i] = v[0] + ... + v[i-1]; out has v.len() + 1 elements and
+// out[0] = 0, so any range sum is one subtraction.
+pulse algo_prefix_sum_int(v: ref Vec<int>) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> { }
+    shadow total = 0
+    out.push(0)
+    for i in 0..v.len() {
+        total += v.get(i)
+        out.push(total)
+    }
+    return out
+}
+
+// Sum of v[lo..hi) from a prefix Vec built by
+// algo_prefix_sum_int. Panics on an out-of-range window.
+pulse algo_range_sum_int(prefix: ref Vec<int>, lo: int, hi: int) -> int {
+    if lo < 0 || hi < lo || hi >= prefix.len() {
+        panic("algo_range_sum_int: window out of range")
+    }
+    return prefix.get(hi) - prefix.get(lo)
+}
+
+// Float twin of algo_prefix_sum_int (same len+1 shape).
+pulse algo_prefix_sum_float(v: ref Vec<float>) -> Vec<float> {
+    shadow out: Vec<float> = spawn Vec<float> { }
+    shadow total = 0.0
+    out.push(0.0)
+    for i in 0..v.len() {
+        total += v.get(i)
+        out.push(total)
+    }
+    return out
+}
+
+// ── Binary heap / priority queue ─────────────────────────────────
+// A min-heap stored directly in a Vec<T>: heap[0] is the smallest
+// element; children of i are 2i+1 and 2i+2. The pq_* names are the
+// same operations read as a priority queue (smallest first).
+
+pulse heap_sift_up<T>(h: mut_ref Vec<T>, start: int) {
+    shadow i = start
+    while i > 0 {
+        atom parent = (i - 1) / 2
+        if h.get(i) < h.get(parent) {
+            algo_swap(h, i, parent)
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+pulse heap_sift_down<T>(h: mut_ref Vec<T>, start: int) {
+    shadow i = start
+    while true {
+        atom left = 2 * i + 1
+        atom right = left + 1
+        shadow smallest = i
+        if left < h.len() && h.get(left) < h.get(smallest) { smallest = left }
+        if right < h.len() && h.get(right) < h.get(smallest) { smallest = right }
+        if smallest == i { break }
+        algo_swap(h, i, smallest)
+        i = smallest
+    }
+}
+
+// Insert x into heap h. O(log n).
+pulse heap_push<T>(h: mut_ref Vec<T>, x: T) {
+    h.push(x)
+    heap_sift_up(h, h.len() - 1)
+}
+
+// Remove and return the smallest element; None on empty. O(log n).
+pulse heap_pop<T>(h: mut_ref Vec<T>) -> Option<T> {
+    if h.len() == 0 { return Option.None }
+    atom top = h.get(0)
+    atom last = h.pop()
+    if h.len() > 0 {
+        h.set(0, last)
+        heap_sift_down(h, 0)
+    }
+    return Option.Some(top)
+}
+
+// The smallest element without removing it; None on empty.
+pulse heap_peek<T>(h: ref Vec<T>) -> Option<T> {
+    if h.len() == 0 { return Option.None }
+    return Option.Some(h.get(0))
+}
+
+// Turn an arbitrary Vec into a heap in place. O(n).
+pulse heapify<T>(h: mut_ref Vec<T>) {
+    shadow i = h.len() / 2
+    while i > 0 {
+        i -= 1
+        heap_sift_down(h, i)
+    }
+}
+
+// A sorted copy of `v` by heap extraction. O(n log n), not stable
+// (algo_sort is the stable one).
+pulse heap_sort<T>(v: ref Vec<T>) -> Vec<T> {
+    shadow h: Vec<T> = spawn Vec<T> { }
+    for i in 0..v.len() { h.push(v.get(i)) }
+    heapify(h)
+    shadow out: Vec<T> = spawn Vec<T> { }
+    while h.len() > 0 {
+        probe heap_pop(h) {
+            diverge Option.Some(x) -> out.push(x)
+            diverge Option.None -> break
+        }
+    }
+    return out
+}
+
+// Priority-queue reading of the heap (smallest priority first).
+pulse pq_push<T>(q: mut_ref Vec<T>, x: T) { heap_push(q, x) }
+pulse pq_pop<T>(q: mut_ref Vec<T>) -> Option<T> { return heap_pop(q) }
+pulse pq_peek<T>(q: ref Vec<T>) -> Option<T> { return heap_peek(q) }
+
+// ── Union-find (disjoint set) ────────────────────────────────────
+// Path compression + union by size. Indices are 0..n-1; anything
+// outside panics by name rather than corrupting the forest.
+
+forge UnionFind {
+    parent: Vec<int>
+    sizes: Vec<int>
+    comps: int = 0
+}
+
+pulse uf_new(n: int) -> UnionFind {
+    if n < 0 { panic("uf_new: size must not be negative") }
+    shadow parent: Vec<int> = spawn Vec<int> { }
+    shadow sizes: Vec<int> = spawn Vec<int> { }
+    for i in 0..n {
+        parent.push(i)
+        sizes.push(1)
+    }
+    return spawn UnionFind { parent: parent, sizes: sizes, comps: n }
+}
+
+pulse uf_check(u: ref UnionFind, x: int) {
+    if x < 0 || x >= u.parent.len() {
+        panic("union-find: index out of range")
+    }
+}
+
+// Representative of x's set, compressing the path walked.
+pulse uf_find(u: mut_ref UnionFind, x: int) -> int {
+    uf_check(u, x)
+    atom p = u.parent.get(x)
+    if p == x { return x }
+    atom root = uf_find(u, p)
+    u.parent.set(x, root)
+    return root
+}
+
+// Merge the sets of a and b; true iff they were separate.
+pulse uf_union(u: mut_ref UnionFind, a: int, b: int) -> bool {
+    shadow ra = uf_find(u, a)
+    shadow rb = uf_find(u, b)
+    if ra == rb { return false }
+    if u.sizes.get(ra) < u.sizes.get(rb) {
+        atom t = ra
+        ra = rb
+        rb = t
+    }
+    u.parent.set(rb, ra)
+    u.sizes.set(ra, u.sizes.get(ra) + u.sizes.get(rb))
+    u.comps = u.comps - 1
+    return true
+}
+
+pulse uf_connected(u: mut_ref UnionFind, a: int, b: int) -> bool {
+    return uf_find(u, a) == uf_find(u, b)
+}
+
+// How many disjoint sets remain.
+pulse uf_components(u: ref UnionFind) -> int {
+    return u.comps
+}
+
+// Size of the set containing x.
+pulse uf_size_of(u: mut_ref UnionFind, x: int) -> int {
+    atom root = uf_find(u, x)
+    return u.sizes.get(root)
+}
+
+// ── Graphs ───────────────────────────────────────────────────────
+// Adjacency-list form: adj[u] lists u's out-neighbours (directed;
+// add both directions for an undirected graph). Node ids are
+// 0..adj.len()-1; an out-of-range neighbour or start panics by
+// name instead of reading past the table.
+
+pulse graph_check_node(adj_len: int, u: int) {
+    if u < 0 || u >= adj_len {
+        panic("graph: node index out of range")
+    }
+}
+
+// Breadth-first visit order from `start` (only reachable nodes).
+pulse graph_bfs(adj: ref Vec<Vec<int>>, start: int) -> Vec<int> {
+    graph_check_node(adj.len(), start)
+    shadow seen: Vec<bool> = spawn Vec<bool> { }
+    for i in 0..adj.len() { seen.push(false) }
+    shadow order: Vec<int> = spawn Vec<int> { }
+    shadow queue: Vec<int> = spawn Vec<int> { }
+    seen.set(start, true)
+    queue.push(start)
+    shadow head = 0
+    while head < queue.len() {
+        atom u = queue.get(head)
+        head += 1
+        order.push(u)
+        atom nbrs = adj.get(u)
+        for i in 0..nbrs.len() {
+            atom w = nbrs.get(i)
+            graph_check_node(adj.len(), w)
+            if !seen.get(w) {
+                seen.set(w, true)
+                queue.push(w)
+            }
+        }
+    }
+    return order
+}
+
+// Depth-first visit order from `start` (iterative; neighbours are
+// explored in adjacency order). Only reachable nodes.
+pulse graph_dfs(adj: ref Vec<Vec<int>>, start: int) -> Vec<int> {
+    graph_check_node(adj.len(), start)
+    shadow seen: Vec<bool> = spawn Vec<bool> { }
+    for i in 0..adj.len() { seen.push(false) }
+    shadow order: Vec<int> = spawn Vec<int> { }
+    shadow stack: Vec<int> = spawn Vec<int> { }
+    stack.push(start)
+    while stack.len() > 0 {
+        atom u = stack.pop()
+        if seen.get(u) { continue }
+        seen.set(u, true)
+        order.push(u)
+        atom nbrs = adj.get(u)
+        // Push reversed so the first neighbour is explored first.
+        for i in 0..nbrs.len() {
+            atom w = nbrs.get(nbrs.len() - 1 - i)
+            graph_check_node(adj.len(), w)
+            if !seen.get(w) { stack.push(w) }
+        }
+    }
+    return order
+}
+
+// Topological order of a directed graph (Kahn's algorithm): every
+// node appears before its out-neighbours. None iff the graph has
+// a directed cycle. Ties break toward smaller node ids first
+// among the initially-ready set's discovery order -- deterministic
+// for a given adjacency list, not a sorted order.
+pulse graph_topo_sort(adj: ref Vec<Vec<int>>) -> Option<Vec<int>> {
+    shadow indeg: Vec<int> = spawn Vec<int> { }
+    for i in 0..adj.len() { indeg.push(0) }
+    for u in 0..adj.len() {
+        atom nbrs = adj.get(u)
+        for i in 0..nbrs.len() {
+            atom w = nbrs.get(i)
+            graph_check_node(adj.len(), w)
+            indeg.set(w, indeg.get(w) + 1)
+        }
+    }
+    shadow queue: Vec<int> = spawn Vec<int> { }
+    for u in 0..adj.len() {
+        if indeg.get(u) == 0 { queue.push(u) }
+    }
+    shadow order: Vec<int> = spawn Vec<int> { }
+    shadow head = 0
+    while head < queue.len() {
+        atom u = queue.get(head)
+        head += 1
+        order.push(u)
+        atom nbrs = adj.get(u)
+        for i in 0..nbrs.len() {
+            atom w = nbrs.get(i)
+            indeg.set(w, indeg.get(w) - 1)
+            if indeg.get(w) == 0 { queue.push(w) }
+        }
+    }
+    if order.len() != adj.len() { return Option.None }
+    return Option.Some(order)
+}
+
+// True iff the directed graph contains a cycle.
+pulse graph_has_cycle(adj: ref Vec<Vec<int>>) -> bool {
+    probe graph_topo_sort(adj) {
+        diverge Option.Some(_) -> return false
+        diverge Option.None -> return true
+    }
+}
+
+// Dijkstra shortest paths from `start` over a weighted adjacency
+// list: wadj[u] holds (neighbour, weight) pairs, weights must be
+// non-negative (a negative weight panics by name -- Dijkstra's
+// precondition, not a silent wrong answer). Returns one distance
+// per node; -1 means unreachable. Binary-heap frontier.
+pulse graph_dijkstra(wadj: ref Vec<Vec<(int, int)>>, start: int) -> Vec<int> {
+    graph_check_node(wadj.len(), start)
+    shadow dist: Vec<int> = spawn Vec<int> { }
+    for i in 0..wadj.len() { dist.push(-1) }
+    dist.set(start, 0)
+    // Parallel-array heap keyed by tentative distance.
+    shadow heap_d: Vec<int> = spawn Vec<int> { }
+    shadow heap_n: Vec<int> = spawn Vec<int> { }
+    heap_d.push(0)
+    heap_n.push(start)
+    while heap_d.len() > 0 {
+        // pop smallest
+        atom d = heap_d.get(0)
+        atom u = heap_n.get(0)
+        atom last_d = heap_d.pop()
+        atom last_n = heap_n.pop()
+        if heap_d.len() > 0 {
+            heap_d.set(0, last_d)
+            heap_n.set(0, last_n)
+            shadow i = 0
+            while true {
+                atom left = 2 * i + 1
+                atom right = left + 1
+                shadow smallest = i
+                if left < heap_d.len() && heap_d.get(left) < heap_d.get(smallest) { smallest = left }
+                if right < heap_d.len() && heap_d.get(right) < heap_d.get(smallest) { smallest = right }
+                if smallest == i { break }
+                algo_swap(heap_d, i, smallest)
+                algo_swap(heap_n, i, smallest)
+                i = smallest
+            }
+        }
+        if dist.get(u) != d { continue }
+        atom nbrs = wadj.get(u)
+        for i in 0..nbrs.len() {
+            atom e = nbrs.get(i)
+            atom w = e.0
+            atom weight = e.1
+            graph_check_node(wadj.len(), w)
+            if weight < 0 {
+                panic("graph_dijkstra: negative edge weight")
+            }
+            atom nd = d + weight
+            if dist.get(w) == -1 || nd < dist.get(w) {
+                dist.set(w, nd)
+                heap_d.push(nd)
+                heap_n.push(w)
+                shadow j = heap_d.len() - 1
+                while j > 0 {
+                    atom parent = (j - 1) / 2
+                    if heap_d.get(j) < heap_d.get(parent) {
+                        algo_swap(heap_d, j, parent)
+                        algo_swap(heap_n, j, parent)
+                        j = parent
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+    }
+    return dist
+}
+
+// ── String search (Knuth-Morris-Pratt) ───────────────────────────
+// Byte-offset search: patterns and text are matched as bytes, so
+// offsets line up with str.len()/slice indices on every backend,
+// including for multi-byte UTF-8 (a match can only start where
+// the pattern's first byte occurs). O(n + m).
+
+// Failure function: pi[i] = length of the longest proper border
+// of pattern[0..=i].
+pulse algo_kmp_table(pattern: str) -> Vec<int> {
+    shadow pi: Vec<int> = spawn Vec<int> { }
+    for i in 0..pattern.len() { pi.push(0) }
+    shadow k = 0
+    for i in 1..pattern.len() {
+        while k > 0 && pattern.byte_at(i) != pattern.byte_at(k) {
+            k = pi.get(k - 1)
+        }
+        if pattern.byte_at(i) == pattern.byte_at(k) { k += 1 }
+        pi.set(i, k)
+    }
+    return pi
+}
+
+// Every byte offset where `pattern` occurs in `text`, including
+// overlapping matches, ascending. An empty pattern matches
+// nowhere (empty result) rather than everywhere.
+pulse algo_kmp_search(text: str, pattern: str) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> { }
+    if pattern.len() == 0 || pattern.len() > text.len() { return out }
+    atom pi = algo_kmp_table(pattern)
+    shadow k = 0
+    for i in 0..text.len() {
+        while k > 0 && text.byte_at(i) != pattern.byte_at(k) {
+            k = pi.get(k - 1)
+        }
+        if text.byte_at(i) == pattern.byte_at(k) { k += 1 }
+        if k == pattern.len() {
+            out.push(i - pattern.len() + 1)
+            k = pi.get(k - 1)
+        }
+    }
+    return out
+}
+
+// First byte offset of `pattern` in `text`, or None.
+pulse algo_kmp_first(text: str, pattern: str) -> Option<int> {
+    atom hits = algo_kmp_search(text, pattern)
+    if hits.len() == 0 { return Option.None }
+    return Option.Some(hits.get(0))
+}
+
+// ── Permutation / rotation ───────────────────────────────────────
+
+// Advance `v` to the next lexicographic permutation in place;
+// false (and `v` reset to ascending) when it was the last one.
+pulse algo_next_permutation_int(v: mut_ref Vec<int>) -> bool {
+    shadow i = v.len() - 2
+    while i >= 0 && v.get(i) >= v.get(i + 1) { i -= 1 }
+    if i < 0 {
+        shadow sorted = algo_sort(v)
+        for t in 0..v.len() { v.set(t, sorted.get(t)) }
+        return false
+    }
+    shadow j = v.len() - 1
+    while v.get(j) <= v.get(i) { j -= 1 }
+    algo_swap(v, i, j)
+    shadow lo = i + 1
+    shadow hi = v.len() - 1
+    while lo < hi {
+        algo_swap(v, lo, hi)
+        lo += 1
+        hi -= 1
+    }
+    return true
+}
+
+// A copy of `v` rotated left by k positions (k wraps; negative k
+// rotates right).
+pulse algo_rotate_left<T>(v: ref Vec<T>, k: int) -> Vec<T> {
+    shadow out: Vec<T> = spawn Vec<T> { }
+    if v.len() == 0 { return out }
+    shadow shift = k % v.len()
+    if shift < 0 { shift += v.len() }
+    for i in 0..v.len() {
+        out.push(v.get((i + shift) % v.len()))
+    }
+    return out
+}

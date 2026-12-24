@@ -25,6 +25,22 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Dedicated algorithm stdlib module `algo`
+  (`~link "algo"`, `library/algo/algo.xh`):
+  stable merge sort, sorted bounds, generic
+  selection/quickselect/median, prefix sums,
+  binary heap / priority queue, union-find,
+  graph BFS/DFS/topological sort/Dijkstra,
+  and Knuth-Morris-Pratt byte-offset string
+  search, written in XPhage over `Vec<T>` and
+  reusing `collections` for the small helpers
+  that stay canonical there. Golden test
+  against a Python oracle
+  (`tests/golden/stdlib/algo.xp`); design
+  note in `docs/algo-design.md`. No measured
+  benchmark yet — complexity notes are
+  asymptotic only.
+
 - Formal core: secondary span and rendering
   refinement — a five-program corpus pinning
   the full diagnostic emission (primary span,

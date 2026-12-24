@@ -1,0 +1,204 @@
+~link "algo"
+
+pulse show_ints(label: str, v: ref Vec<int>) {
+    shadow line = label
+    for i in 0..v.len() {
+        line = f"{line} {v.get(i)}"
+    }
+    beam line
+}
+
+pulse show_opt(label: str, o: Option<int>) {
+    probe o {
+        diverge Option.Some(v) -> beam f"{label} some {v}"
+        diverge Option.None -> beam f"{label} none"
+    }
+}
+
+pulse ints(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int) -> Vec<int> {
+    shadow v: Vec<int> = spawn Vec<int> { }
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v.push(d)
+    v.push(e)
+    v.push(f)
+    v.push(g)
+    v.push(h)
+    return v
+}
+
+pulse main() {
+    atom data = ints(7, 2, 9, 2, 5, 2, 8, 1)
+    atom sorted = algo_sort(data)
+    show_ints("sort", sorted)
+    show_ints("orig", data)
+    show_ints("desc", algo_sort_desc(data))
+    show_ints("heapsort", heap_sort(data))
+    beam f"is_sorted {algo_is_sorted(sorted)} {algo_is_sorted(data)}"
+    beam f"lower2 {algo_lower_bound(sorted, 2)} upper2 {algo_upper_bound(sorted, 2)} count2 {algo_count_sorted(sorted, 2)}"
+    beam f"lower0 {algo_lower_bound(sorted, 0)} upper9 {algo_upper_bound(sorted, 9)} count4 {algo_count_sorted(sorted, 4)}"
+    show_opt("binsearch5", algo_binary_search(sorted, 5))
+    show_opt("binsearch4", algo_binary_search(sorted, 4))
+    show_opt("linsearch9", algo_linear_search(data, 9))
+    show_opt("min", algo_min(data))
+    show_opt("max", algo_max(data))
+    show_opt("minidx", algo_min_index(data))
+    show_opt("maxidx", algo_max_index(data))
+    show_opt("kth0", algo_kth_smallest(data, 0))
+    show_opt("kth3", algo_kth_smallest(data, 3))
+    show_opt("kth7", algo_kth_smallest(data, 7))
+    show_opt("kth8", algo_kth_smallest(data, 8))
+    show_opt("kthneg", algo_kth_smallest(data, -1))
+    probe algo_median_int(data) {
+        diverge Option.Some(m) -> beam f"median {m}"
+        diverge Option.None -> beam "median none"
+    }
+    atom empty: Vec<int> = spawn Vec<int> { }
+    show_opt("empty_min", algo_min(empty))
+    show_ints("empty_sort", algo_sort(empty))
+    atom one: Vec<int> = spawn Vec<int> { }
+    one.push(42)
+    show_ints("one_sort", algo_sort(one))
+    show_opt("one_kth", algo_kth_smallest(one, 0))
+
+    atom words: Vec<str> = spawn Vec<str> { }
+    words.push("pear")
+    words.push("apple")
+    words.push("fig")
+    words.push("apple")
+    atom wsorted = algo_sort(words)
+    shadow wline = "words"
+    for i in 0..wsorted.len() {
+        wline = f"{wline} {wsorted.get(i)}"
+    }
+    beam wline
+
+    atom prefix = algo_prefix_sum_int(data)
+    show_ints("prefix", prefix)
+    beam f"range0_8 {algo_range_sum_int(prefix, 0, 8)} range2_5 {algo_range_sum_int(prefix, 2, 5)} range3_3 {algo_range_sum_int(prefix, 3, 3)}"
+    atom fvals: Vec<float> = spawn Vec<float> { }
+    fvals.push(1.5)
+    fvals.push(2.25)
+    fvals.push(-0.75)
+    atom fprefix = algo_prefix_sum_float(fvals)
+    shadow fline = "fprefix"
+    for i in 0..fprefix.len() {
+        fline = f"{fline} {fprefix.get(i)}"
+    }
+    beam fline
+
+    shadow heap: Vec<int> = spawn Vec<int> { }
+    heap_push(heap, 5)
+    heap_push(heap, 1)
+    heap_push(heap, 4)
+    heap_push(heap, 1)
+    heap_push(heap, 3)
+    show_opt("heap_peek", heap_peek(heap))
+    shadow popped: Vec<int> = spawn Vec<int> { }
+    while heap.len() > 0 {
+        probe heap_pop(heap) {
+            diverge Option.Some(x) -> popped.push(x)
+            diverge Option.None -> break
+        }
+    }
+    show_ints("heap_pop_order", popped)
+    show_opt("heap_empty_pop", heap_pop(heap))
+    shadow pq: Vec<int> = spawn Vec<int> { }
+    pq_push(pq, 30)
+    pq_push(pq, 10)
+    pq_push(pq, 20)
+    show_opt("pq_peek", pq_peek(pq))
+    show_opt("pq_pop", pq_pop(pq))
+    show_opt("pq_pop2", pq_pop(pq))
+
+    shadow uf = uf_new(6)
+    beam f"uf_comps_start {uf_components(uf)}"
+    beam f"uf_union01 {uf_union(uf, 0, 1)} union12 {uf_union(uf, 1, 2)} union01again {uf_union(uf, 0, 1)}"
+    beam f"uf_union34 {uf_union(uf, 3, 4)} comps {uf_components(uf)}"
+    beam f"uf_conn02 {uf_connected(uf, 0, 2)} conn03 {uf_connected(uf, 0, 3)} size0 {uf_size_of(uf, 0)} size5 {uf_size_of(uf, 5)}"
+
+    // Graph: 0->1,0->2, 1->3, 2->3, 3->4, 5 isolated
+    shadow adj: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    shadow r0: Vec<int> = spawn Vec<int> { }
+    r0.push(1)
+    r0.push(2)
+    adj.push(r0)
+    shadow r1: Vec<int> = spawn Vec<int> { }
+    r1.push(3)
+    adj.push(r1)
+    shadow r2: Vec<int> = spawn Vec<int> { }
+    r2.push(3)
+    adj.push(r2)
+    shadow r3: Vec<int> = spawn Vec<int> { }
+    r3.push(4)
+    adj.push(r3)
+    shadow r4: Vec<int> = spawn Vec<int> { }
+    adj.push(r4)
+    shadow r5: Vec<int> = spawn Vec<int> { }
+    adj.push(r5)
+    show_ints("bfs0", graph_bfs(adj, 0))
+    show_ints("dfs0", graph_dfs(adj, 0))
+    show_ints("bfs5", graph_bfs(adj, 5))
+    probe graph_topo_sort(adj) {
+        diverge Option.Some(order) -> show_ints("topo", order)
+        diverge Option.None -> beam "topo none"
+    }
+    beam f"has_cycle {graph_has_cycle(adj)}"
+    // Cyclic: 0->1, 1->0
+    shadow cyc: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    shadow c0: Vec<int> = spawn Vec<int> { }
+    c0.push(1)
+    cyc.push(c0)
+    shadow c1: Vec<int> = spawn Vec<int> { }
+    c1.push(0)
+    cyc.push(c1)
+    probe graph_topo_sort(cyc) {
+        diverge Option.Some(order) -> show_ints("topo_cyc", order)
+        diverge Option.None -> beam "topo_cyc none"
+    }
+    beam f"cyc_has_cycle {graph_has_cycle(cyc)}"
+
+    // Weighted: 0->1 (4), 0->2 (1), 2->1 (2), 1->3 (1), 2->3 (5), 4 isolated
+    shadow wadj: Vec<Vec<(int, int)>> = spawn Vec<Vec<(int, int)>> { }
+    shadow w0: Vec<(int, int)> = spawn Vec<(int, int)> { }
+    w0.push((1, 4))
+    w0.push((2, 1))
+    wadj.push(w0)
+    shadow w1: Vec<(int, int)> = spawn Vec<(int, int)> { }
+    w1.push((3, 1))
+    wadj.push(w1)
+    shadow w2: Vec<(int, int)> = spawn Vec<(int, int)> { }
+    w2.push((1, 2))
+    w2.push((3, 5))
+    wadj.push(w2)
+    shadow w3: Vec<(int, int)> = spawn Vec<(int, int)> { }
+    wadj.push(w3)
+    shadow w4: Vec<(int, int)> = spawn Vec<(int, int)> { }
+    wadj.push(w4)
+    show_ints("dijkstra0", graph_dijkstra(wadj, 0))
+    show_ints("dijkstra3", graph_dijkstra(wadj, 3))
+
+    show_ints("kmp_aaaa_aa", algo_kmp_search("aaaa", "aa"))
+    show_ints("kmp_hello_ll", algo_kmp_search("hello", "ll"))
+    show_ints("kmp_abcab_ab", algo_kmp_search("abcababcab", "ab"))
+    show_ints("kmp_none", algo_kmp_search("hello", "z"))
+    show_ints("kmp_empty_pat", algo_kmp_search("hello", ""))
+    show_ints("kmp_long_pat", algo_kmp_search("hi", "hello"))
+    show_opt("kmp_first", algo_kmp_first("mississippi", "issi"))
+    show_opt("kmp_first_none", algo_kmp_first("mississippi", "xyz"))
+
+    shadow perm: Vec<int> = spawn Vec<int> { }
+    perm.push(1)
+    perm.push(2)
+    perm.push(3)
+    shadow count = 1
+    while algo_next_permutation_int(perm) {
+        count += 1
+    }
+    beam f"perm_count {count}"
+    show_ints("perm_reset", perm)
+    show_ints("rotate2", algo_rotate_left(data, 2))
+    show_ints("rotate_neg1", algo_rotate_left(data, -1))
+    show_ints("rotate8", algo_rotate_left(data, 8))
+}
