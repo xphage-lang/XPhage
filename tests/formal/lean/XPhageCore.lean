@@ -46862,4 +46862,537 @@ example :
       [1] 0 = [3] := by
   decide
 
+/- ── Concrete worklist solver ──
+
+   The sparse-solver section proved
+   termination for an abstract productive-
+   step relation and said plainly that no
+   concrete queue implementation was
+   mechanized.  This section mechanizes the
+   implementation: a state is a lattice
+   environment plus a worklist queue of SSA
+   names; a step pops a name, re-evaluates
+   its transfer function, and on change
+   enqueues its uses — Wegman & Zadeck's
+   SSA worklist, with the flow worklist
+   folded into the transfer function's
+   executable-edge discipline.  Termination
+   is a lexicographic measure made numeric:
+   remaining potential times one more than
+   the largest use list, plus queue length.
+   A productive pop drops the potential by
+   at least one and grows the queue by at
+   most the use bound; an unproductive pop
+   shrinks the queue; either way the measure
+   strictly decreases, so the queue empties
+   within measure-plus-one steps.  Correctness
+   is the stability invariant: a name not in
+   the queue is already at its transfer
+   value.  It holds initially (every name is
+   queued), is preserved because a change at
+   `n` enqueues exactly the names whose
+   transfer can observe `n` (the locality
+   hypothesis, the def-use edge discipline),
+   and at an empty queue it says every name
+   is at its transfer value — a fixpoint,
+   reached by information gain only.
+
+   Primary sources for the shape.  Wegman &
+   Zadeck, TOPLAS 1991, cited above — the
+   sparse worklist: re-evaluate a name when
+   a def it uses changes, enqueue its uses
+   when its lattice value drops, each name
+   changing at most twice.  Kildall, POPL
+   1973, cited above — worklist iteration to
+   a fixpoint over a finite-height lattice.
+   Cousot & Cousot, POPL 1977, cited above —
+   the fixpoint reached by gain-only
+   iteration from below is the least one.
+   Definitions follow those sources; the
+   mechanization and proofs are this
+   project's own, no code copied.
+
+   Honest scope.  The transfer function and
+   use lists are parameters with explicit
+   hypotheses — gain (a name's value only
+   gains information), bounded uses, uses
+   inside the name list, and locality (a
+   transfer observes a change at `n` only
+   through the use edges of `n`).  No proof
+   the real backend's SCCP transfer satisfies
+   these, no executable-edge queue separate
+   from the transfer, and no leastness proof
+   against other fixpoints beyond gain-only
+   reachability.  No whole-language or
+   Rust-level claim is made; the limitations
+   section stays. -/
+
+/-- Solver state: the lattice environment
+    and the worklist queue of names awaiting
+    re-evaluation. -/
+structure SolverState where
+  env : SSAEnv
+  queue : List SSAName
+
+/-- Point update of the environment at one
+    name. -/
+def solverUpdate (env : SSAEnv)
+    (n : SSAName) (v : SCCPVal) : SSAEnv :=
+  fun m => if m = n then v else env m
+
+/-- One worklist step: pop a name,
+    re-evaluate its transfer; on change,
+    update and enqueue its uses; on no
+    change, just pop.  An empty queue is
+    done. -/
+def solverStep
+    (transfer : SSAName → SSAEnv → SCCPVal)
+    (uses : SSAName → List SSAName)
+    (s : SolverState) : SolverState :=
+  match s.queue with
+  | [] => s
+  | n :: rest =>
+      let v := transfer n s.env
+      if v = s.env n then ⟨s.env, rest⟩
+      else ⟨solverUpdate s.env n v,
+        rest ++ uses n⟩
+
+/-- Run the worklist for a fuel of steps. -/
+def solverRun
+    (transfer : SSAName → SSAEnv → SCCPVal)
+    (uses : SSAName → List SSAName) :
+    Nat → SolverState → SolverState
+  | 0, s => s
+  | fuel + 1, s =>
+      solverRun transfer uses fuel
+        (solverStep transfer uses s)
+
+/-- Step equation, empty queue. -/
+theorem solverStep_nil
+    {transfer : SSAName → SSAEnv → SCCPVal}
+    {uses : SSAName → List SSAName}
+    {s : SolverState} (hq : s.queue = []) :
+    solverStep transfer uses s = s := by
+  unfold solverStep
+  rw [hq]
+
+/-- Step equation, non-empty queue: pop,
+    re-evaluate, enqueue uses on change. -/
+theorem solverStep_cons
+    {transfer : SSAName → SSAEnv → SCCPVal}
+    {uses : SSAName → List SSAName}
+    {s : SolverState} {n : SSAName}
+    {rest : List SSAName}
+    (hq : s.queue = n :: rest) :
+    solverStep transfer uses s =
+      if transfer n s.env = s.env n then
+        ⟨s.env, rest⟩
+      else ⟨solverUpdate s.env n
+          (transfer n s.env),
+        rest ++ uses n⟩ := by
+  unfold solverStep
+  rw [hq]
+
+/-- The termination measure: remaining
+    potential scaled past any single queue
+    growth, plus queue length. -/
+def solverMeasure (names : List SSAName)
+    (U : Nat) (s : SolverState) : Nat :=
+  solverPotential names s.env * (U + 1) +
+    s.queue.length
+
+/-- Stability: a name not queued is already
+    at its transfer value.  The invariant
+    whose empty-queue form is the fixpoint. -/
+def SolverStable
+    (transfer : SSAName → SSAEnv → SCCPVal)
+    (names : List SSAName)
+    (s : SolverState) : Prop :=
+  ∀ n ∈ names, n ∉ s.queue →
+    transfer n s.env = s.env n
+
+/-- A step only gains information, on the
+    name list, when the transfer does. -/
+theorem solverStep_gain
+    {transfer : SSAName → SSAEnv → SCCPVal}
+    {uses : SSAName → List SSAName}
+    {names : List SSAName}
+    (hgain : ∀ n env,
+      SCCPLE (env n) (transfer n env))
+    (s : SolverState) :
+    SolverGain names s.env
+      (solverStep transfer uses s).env := by
+  intro m _
+  cases hq : s.queue with
+  | nil =>
+      rw [solverStep_nil hq]
+      exact sccpLE_refl _
+  | cons n rest =>
+      rw [solverStep_cons hq]
+      by_cases hv : transfer n s.env =
+          s.env n
+      · rw [if_pos hv]
+        exact sccpLE_refl _
+      · rw [if_neg hv]
+        show SCCPLE (s.env m)
+          (solverUpdate s.env n
+            (transfer n s.env) m)
+        unfold solverUpdate
+        by_cases hm : m = n
+        · rw [if_pos hm]
+          subst hm
+          exact hgain m s.env
+        · rw [if_neg hm]
+          exact sccpLE_refl _
+
+/-- Gain composes over runs. -/
+theorem solverGain_trans
+    {names : List SSAName}
+    {env₁ env₂ env₃ : SSAEnv}
+    (h₁ : SolverGain names env₁ env₂)
+    (h₂ : SolverGain names env₂ env₃) :
+    SolverGain names env₁ env₃ :=
+  fun n hn => sccpLE_trans (h₁ n hn)
+    (h₂ n hn)
+
+/-- The measure strictly decreases at every
+    step with a non-empty queue, given the
+    head is a listed name and use lists are
+    bounded by `U`.  Productive pops drop
+    the potential; unproductive pops shrink
+    the queue; the scaling makes the first
+    dominate any queue growth. -/
+theorem solverMeasure_step_lt
+    {transfer : SSAName → SSAEnv → SCCPVal}
+    {uses : SSAName → List SSAName}
+    {names : List SSAName} {U : Nat}
+    (hgain : ∀ n env,
+      SCCPLE (env n) (transfer n env))
+    (huses_len : ∀ n, (uses n).length ≤ U)
+    {s : SolverState} {n : SSAName}
+    {rest : List SSAName}
+    (hq : s.queue = n :: rest)
+    (hn : n ∈ names) :
+    solverMeasure names U
+        (solverStep transfer uses s) <
+      solverMeasure names U s := by
+  unfold solverMeasure
+  rw [solverStep_cons hq, hq]
+  by_cases hv : transfer n s.env = s.env n
+  · rw [if_pos hv]
+    show solverPotential names s.env *
+          (U + 1) + rest.length <
+        solverPotential names s.env *
+          (U + 1) + (n :: rest).length
+    simp only [List.length_cons]
+    omega
+  · rw [if_neg hv]
+    show solverPotential names
+          (solverUpdate s.env n
+            (transfer n s.env)) * (U + 1) +
+          (rest ++ uses n).length <
+        solverPotential names s.env *
+          (U + 1) + (n :: rest).length
+    have hpot : solverPotential names
+          (solverUpdate s.env n
+            (transfer n s.env)) <
+        solverPotential names s.env := by
+      apply solverPotential_step_lt
+      constructor
+      · intro m _
+        show SCCPLE (s.env m)
+          (solverUpdate s.env n
+            (transfer n s.env) m)
+        unfold solverUpdate
+        by_cases hm : m = n
+        · rw [if_pos hm]
+          subst hm
+          exact hgain m s.env
+        · rw [if_neg hm]
+          exact sccpLE_refl _
+      · refine ⟨n, hn, ?_⟩
+        show s.env n ≠
+          solverUpdate s.env n
+            (transfer n s.env) n
+        unfold solverUpdate
+        rw [if_pos rfl]
+        exact fun h => hv h.symm
+    have hqlen : (rest ++ uses n).length ≤
+        rest.length + U := by
+      rw [List.length_append]
+      have := huses_len n
+      omega
+    simp only [List.length_cons]
+    obtain ⟨d, hd⟩ := Nat.exists_eq_add_of_lt
+      hpot
+    -- potential s = potential' + 1 + d
+    have hpot' : solverPotential names s.env =
+        solverPotential names
+          (solverUpdate s.env n
+            (transfer n s.env)) + 1 + d := by
+      omega
+    rw [hpot']
+    have hexpand : (solverPotential names
+          (solverUpdate s.env n
+            (transfer n s.env)) + 1 + d) *
+          (U + 1) =
+        solverPotential names
+            (solverUpdate s.env n
+              (transfer n s.env)) * (U + 1) +
+          (U + 1) + d * (U + 1) := by
+      rw [Nat.add_mul, Nat.add_mul]
+      omega
+    rw [hexpand]
+    omega
+
+/-- Stability is preserved by a step, given
+    locality: a transfer observes a change
+    at `n` only if its name is a use of `n`,
+    and those names are enqueued. -/
+theorem solverStable_step
+    {transfer : SSAName → SSAEnv → SCCPVal}
+    {uses : SSAName → List SSAName}
+    {names : List SSAName}
+    (hlocal : ∀ (m x : SSAName)
+      (env env' : SSAEnv),
+      (∀ y, y ≠ x → env y = env' y) →
+      m ∉ uses x →
+      transfer m env = transfer m env')
+    {s : SolverState}
+    (hstable : SolverStable transfer names s) :
+    SolverStable transfer names
+      (solverStep transfer uses s) := by
+  intro m hm hmqueue
+  cases hq : s.queue with
+  | nil =>
+      rw [solverStep_nil hq] at hmqueue ⊢
+      exact hstable m hm hmqueue
+  | cons n rest =>
+      rw [solverStep_cons hq] at hmqueue ⊢
+      by_cases hv : transfer n s.env =
+          s.env n
+      · rw [if_pos hv] at hmqueue ⊢
+        by_cases hmn : m = n
+        · subst hmn
+          exact hv
+        · apply hstable m hm
+          rw [hq]
+          simp only [List.mem_cons]
+          intro h
+          rcases h with rfl | h
+          · exact hmn rfl
+          · exact hmqueue h
+      · rw [if_neg hv] at hmqueue ⊢
+        have hmrest : m ∉ rest := fun h =>
+          hmqueue (List.mem_append_left _ h)
+        have hmuses : m ∉ uses n := fun h =>
+          hmqueue (List.mem_append_right _
+            h)
+        have htransfer : transfer m
+              (solverUpdate s.env n
+                (transfer n s.env)) =
+            transfer m s.env := by
+          symm
+          apply hlocal m n s.env _
+            _ hmuses
+          intro y hy
+          unfold solverUpdate
+          rw [if_neg hy]
+        rw [htransfer]
+        show transfer m s.env =
+          solverUpdate s.env n
+            (transfer n s.env) m
+        unfold solverUpdate
+        by_cases hmn : m = n
+        · rw [if_pos hmn]
+          subst hmn
+          rfl
+        · rw [if_neg hmn]
+          apply hstable m hm
+          rw [hq]
+          simp only [List.mem_cons]
+          intro h
+          rcases h with rfl | h
+          · exact hmn rfl
+          · exact hmrest h
+
+/-- The queue stays inside the name list
+    when uses do. -/
+theorem solverStep_queue_subset
+    {transfer : SSAName → SSAEnv → SCCPVal}
+    {uses : SSAName → List SSAName}
+    {names : List SSAName}
+    (huses_names : ∀ n ∈ names,
+      ∀ m ∈ uses n, m ∈ names)
+    {s : SolverState}
+    (hqueue : ∀ n ∈ s.queue, n ∈ names) :
+    ∀ n ∈ (solverStep transfer uses s).queue,
+      n ∈ names := by
+  intro m hm
+  cases hq : s.queue with
+  | nil =>
+      rw [solverStep_nil hq] at hm
+      exact hqueue m hm
+  | cons n rest =>
+      rw [solverStep_cons hq] at hm
+      by_cases hv : transfer n s.env =
+          s.env n
+      · rw [if_pos hv] at hm
+        exact hqueue m (by
+          rw [hq]
+          exact List.mem_cons_of_mem n hm)
+      · rw [if_neg hv] at hm
+        rcases List.mem_append.mp hm with
+          hm | hm
+        · exact hqueue m (by
+            rw [hq]
+            exact List.mem_cons_of_mem n hm)
+        · exact huses_names n
+            (hqueue n (by
+              rw [hq]
+              exact List.mem_cons_self))
+            m hm
+
+/-- A non-empty queue has a head. -/
+theorem solverQueue_exists_cons
+    {queue : List SSAName}
+    (h : queue ≠ []) :
+    ∃ n rest, queue = n :: rest := by
+  cases queue with
+  | nil => exact absurd rfl h
+  | cons n rest => exact ⟨n, rest, rfl⟩
+
+/-- Termination with correctness: from a
+    stable state with queued names listed,
+    the queue empties within measure-plus-one
+    steps, stability is kept, and the
+    environment only gains. -/
+theorem solverRun_reaches
+    {transfer : SSAName → SSAEnv → SCCPVal}
+    {uses : SSAName → List SSAName}
+    {names : List SSAName} {U : Nat}
+    (hgain : ∀ n env,
+      SCCPLE (env n) (transfer n env))
+    (huses_len : ∀ n, (uses n).length ≤ U)
+    (huses_names : ∀ n ∈ names,
+      ∀ m ∈ uses n, m ∈ names)
+    (hlocal : ∀ (m x : SSAName)
+      (env env' : SSAEnv),
+      (∀ y, y ≠ x → env y = env' y) →
+      m ∉ uses x →
+      transfer m env = transfer m env') :
+    ∀ (b : Nat) (s : SolverState),
+      (∀ n ∈ s.queue, n ∈ names) →
+      SolverStable transfer names s →
+      solverMeasure names U s ≤ b →
+      ∃ fuel ≤ b + 1,
+        (solverRun transfer uses fuel s).queue
+          = [] ∧
+        SolverStable transfer names
+          (solverRun transfer uses fuel s) ∧
+        SolverGain names s.env
+          (solverRun transfer uses fuel s).env := by
+  intro b
+  induction b using Nat.strongRecOn with
+  | ind b ih =>
+      intro s hqueue hstable hmeasure
+      by_cases hq : s.queue = []
+      · exact ⟨0, by omega, hq, hstable,
+          fun n _ => sccpLE_refl _⟩
+      · obtain ⟨n, rest, hq'⟩ :=
+          solverQueue_exists_cons hq
+        have hn : n ∈ names := by
+          apply hqueue
+          rw [hq']
+          exact List.mem_cons_self
+        have hlt := solverMeasure_step_lt
+          hgain huses_len hq' hn
+        have hb : 0 < b := by
+          unfold solverMeasure at hmeasure
+          rw [hq'] at hmeasure
+          simp only [List.length_cons] at hmeasure
+          omega
+        obtain ⟨fuel, hfuel, hempty,
+          hstable', hgain'⟩ :=
+          ih (b - 1) (by omega)
+            (solverStep transfer uses s)
+            (solverStep_queue_subset
+              huses_names hqueue)
+            (solverStable_step hlocal
+              hstable)
+            (by omega)
+        refine ⟨fuel + 1, by omega, ?_, ?_,
+          ?_⟩
+        · exact hempty
+        · exact hstable'
+        · exact solverGain_trans
+            (solverStep_gain hgain s) hgain'
+
+/-- The solver, end to end: starting with
+    every name queued, it reaches a fixpoint
+    — every listed name at its transfer
+    value — by information gain only, within
+    the initial measure plus one steps.
+    Wegman & Zadeck's worklist, mechanized
+    as an implementation. -/
+theorem solverRun_fixpoint
+    {transfer : SSAName → SSAEnv → SCCPVal}
+    {uses : SSAName → List SSAName}
+    {names : List SSAName} {U : Nat}
+    (hgain : ∀ n env,
+      SCCPLE (env n) (transfer n env))
+    (huses_len : ∀ n, (uses n).length ≤ U)
+    (huses_names : ∀ n ∈ names,
+      ∀ m ∈ uses n, m ∈ names)
+    (hlocal : ∀ (m x : SSAName)
+      (env env' : SSAEnv),
+      (∀ y, y ≠ x → env y = env' y) →
+      m ∉ uses x →
+      transfer m env = transfer m env')
+    (env₀ : SSAEnv) :
+    ∃ fuel ≤ solverMeasure names U
+        ⟨env₀, names⟩ + 1,
+      (∀ n ∈ names,
+        transfer n
+          (solverRun transfer uses fuel
+            ⟨env₀, names⟩).env =
+        (solverRun transfer uses fuel
+          ⟨env₀, names⟩).env n) ∧
+      SolverGain names env₀
+        (solverRun transfer uses fuel
+          ⟨env₀, names⟩).env := by
+  obtain ⟨fuel, hfuel, hempty, hstable,
+    hgain'⟩ :=
+    solverRun_reaches hgain huses_len
+      huses_names hlocal
+      (solverMeasure names U ⟨env₀, names⟩)
+      ⟨env₀, names⟩
+      (fun n hn => hn)
+      (fun n hn hq => absurd hn hq)
+      (Nat.le_refl _)
+  refine ⟨fuel, hfuel, ?_, hgain'⟩
+  intro n hn
+  apply hstable n hn
+  rw [hempty]
+  simp
+
+/-- Example: two names, `(0,0)` defined as
+    the constant 7 and `(0,1)` copying it,
+    with the use edge `(0,0) → (0,1)`.  The
+    queue drains and `(0,1)` ends at the
+    constant, by computation. -/
+example :
+    let transfer : SSAName → SSAEnv →
+        SCCPVal :=
+      fun n env =>
+        if n = (0, 0) then .const 7
+        else env (0, 0)
+    let uses : SSAName → List SSAName :=
+      fun n => if n = (0, 0) then [(0, 1)]
+        else []
+    let s' := solverRun transfer uses 10
+      ⟨fun _ => .undef, [(0, 0), (0, 1)]⟩
+    s'.queue = [] ∧ s'.env (0, 1) = .const 7 := by
+  decide
+
 end XPhageCore

@@ -25,6 +25,28 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: concrete worklist solver —
+  the abstract productive-step termination
+  now has its implementation: an environment
+  plus queue of SSA names, pop, re-evaluate
+  the transfer, enqueue uses on change,
+  proved to empty the queue within
+  measure-plus-one steps (remaining
+  potential scaled past any queue growth,
+  plus queue length) and to reach a fixpoint
+  by information gain only, via the
+  stability invariant that an unqueued name
+  is already at its transfer value (Wegman &
+  Zadeck, TOPLAS 1991; Kildall, POPL 1973;
+  Cousot & Cousot, POPL 1977).  Transfer and
+  use lists are parameters with explicit
+  gain, bounded-uses and locality
+  hypotheses; no proof the real backend's
+  SCCP transfer satisfies them and no
+  separate executable-edge queue.  Not a
+  whole-language or Rust-level claim — the
+  limitations section stays, with no
+  `sorry`.
 - Formal core: iterated-frontier
   minimality — phi placement is now proved
   minimal in the valid-placement form: the

@@ -1216,6 +1216,28 @@ What this is not:
   convergent-paths formulation of minimal
   SSA; pruned SSA is not modelled, and this
   is not a whole-language claim.
+  The concrete-solver core mechanizes the
+  worklist implementation behind the abstract
+  termination argument: an environment plus a
+  queue of SSA names, pop and re-evaluate the
+  transfer function, enqueue uses on change.
+  The measure — remaining potential scaled
+  past any single queue growth, plus queue
+  length — strictly decreases at every step,
+  so the queue empties within measure-plus-one
+  steps; the stability invariant (an unqueued
+  name is already at its transfer value,
+  preserved because a change enqueues exactly
+  the names that can observe it) makes the
+  empty queue a fixpoint, reached by
+  information gain only (Wegman & Zadeck,
+  TOPLAS 1991; Kildall, POPL 1973; Cousot &
+  Cousot, POPL 1977).  Transfer and use lists
+  are parameters under explicit gain,
+  bounded-uses and locality hypotheses; no
+  proof the real backend's SCCP transfer
+  satisfies them, and this is not a
+  whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 
