@@ -1398,6 +1398,50 @@ What this is not:
   brace, and some node kinds record no
   column (end_col 0).  This is not a
   whole-language claim.
+  The diagnostic renderer then takes one property
+  from corpus to theorem: the renderer is modelled
+  in Lean as `diagFormat` over a diagnostic record
+  and a source-line bundle, mirroring
+  `format_diagnostic` piece by piece (severity word
+  and colour, optional code, bold message, location
+  with `<unknown>` for an empty file, point and
+  multi-line primary and secondary snippets with
+  `^`/`-` markers, the `...` elision, the
+  end-column-unset tail trim, the green help line),
+  with colour entering only as ECMA-48 SGR sequences
+  at exactly the places the C++ inserts them.
+  `diagStripAnsi_format_colour` proves, for every
+  record and source bundle whose plain text fields
+  carry no ESC byte, that stripping ANSI SGR
+  sequences from the colour rendering gives exactly
+  the plain rendering -- all four severities
+  (Note and Help included, which no emission site
+  produces as a diagnostic severity today), any
+  code, message, file, line, column, underline
+  length, span shape, secondary shape, label, help
+  text and source text, universally quantified, not
+  a corpus.  The ESC-free hypothesis is real: a raw
+  ESC sequence inside a message or source line
+  would be eaten by any ANSI stripper, so the
+  property is false without it.  The model is tied
+  to the compiler by
+  `tests/formal/check_renderer_behaviour.py` in
+  `make check-formal`: 10,240 constructed
+  diagnostics over the severity/code/message/span/
+  source/file/secondary/help grid, rendered through
+  the real C++ `format_diagnostic`
+  (`tests/formal/diag_driver.cpp`) and compared
+  byte for byte, plain and colour, against a mirror
+  transcribing `diagFormat`, with the regex strip
+  property on every grid point; two grid shapes are
+  also pinned as Lean examples.  The grid is finite,
+  so model-equals-C++ is a differential and the
+  universal quantification is over the model;
+  suggested replacements are not rendered and not
+  modelled (ECMA-48 / ISO/IEC 6429, SGR; Clang
+  User's Manual, -fcolor-diagnostics; Maranget,
+  JFP 2007; Leroy, CACM 2009).  This is not a
+  whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 
