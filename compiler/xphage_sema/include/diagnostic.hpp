@@ -102,6 +102,41 @@ std::string format_diagnostic(const Diagnostic& d,
                                const std::string& source_line = "",
                                bool use_color = true);
 
+// The source text a rendering may draw on: the first and last
+// line of the primary span and of the secondary span.  Any
+// field may be empty when that line is unavailable (file not
+// readable, span without a file); the renderer then falls
+// back to the bare location line for that span, exactly as
+// the single-line form always did.  For a single-line span
+// only the `*_first` field is read.
+struct DiagSource {
+    std::string primary_first;
+    std::string primary_last;
+    std::string secondary_first;
+    std::string secondary_last;
+};
+
+// Full rendering.  A multi-line primary span shows its first
+// line (carets from the start column to end of line), a `...`
+// continuation marker when lines are skipped, and its last
+// line (carets from column 1 to the end column) — the shape
+// rustc's diagnostic guide and Clang's range highlighting
+// converge on, in this renderer's own gutter style.  The
+// secondary span, when its source is available, gets the
+// same snippet treatment with `-` markers instead of `^`, so
+// primary and secondary stay distinguishable without colour.
+// Colour is a layer over the same text: stripping ANSI SGR
+// sequences from the coloured rendering yields the plain
+// rendering byte for byte.
+std::string format_diagnostic(const Diagnostic& d,
+                               const DiagSource& source,
+                               bool use_color = true);
+
+// Reads the DiagSource lines for `d` from the files its spans
+// name (primary and secondary may live in different files).
+// Lines that cannot be read stay empty.
+DiagSource read_diag_source(const Diagnostic& d);
+
 // Long-form explanation for a diagnostic code (`xphage --explain
 // XP3001`, modeled on `rustc --explain`): what it means, a minimal
 // wrong shape, and the usual fix. nullopt for an unknown code.
