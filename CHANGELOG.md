@@ -55,14 +55,50 @@ of the release notes, not an afterthought.
   the real renderer (Maranget, JFP 2007;
   Leroy, CACM 2009; Clang User's Manual,
   -fcolor-diagnostics).  Corpus
-  differential only; a true multi-line
-  span is still unrepresentable (Span is a
-  point plus underline length, no end
-  position) and secondary snippets remain
-  unrefined — the XP3020 shape pins what
-  happens instead.  Not a whole-language
-  or Rust-level claim — the limitations
-  section stays, with no `sorry`.
+  differential only.  (Its secondary-span
+  pins later gained a secondary snippet
+  block when multi-line span support landed
+  — next entry; emission rows unchanged.)
+  Not a whole-language or Rust-level claim
+  — the limitations section stays, with no
+  `sorry`.
+- Diagnostics: multi-line span support.
+  `Span` gains an optional end position
+  (`end_line`/`end_col`, 0 = unset = the
+  start, so point spans render exactly as
+  before); the duplicate-definition family
+  (XP2010/XP2011) records the declaration's
+  extent from its subtree, and the renderer
+  shows a multi-line span's first and last
+  line (carets to end of first line, a
+  `...` continuation marker when whole
+  lines are skipped, carets to the end
+  column on the last line) in plain and
+  colour, plus a secondary snippet with
+  `-` markers wherever the source is
+  available (previously a bare location
+  line).  A five-program corpus (multi-line
+  duplicate pulse/forge/enum, single-line
+  duplicate, XP3020 loan) pins emission end
+  fields and both renderings byte for byte,
+  with the strip-ANSI-equals-plain
+  property, checked by
+  `tests/formal/check_multiline_behaviour.py`
+  (wired into `make check-formal`) and
+  pinned in Lean (rustc dev guide,
+  diagnostics chapter; Clang diagnostics
+  subsystem / TextDiagnostic per-line range
+  segments; Maranget, JFP 2007; Leroy,
+  CACM 2009).  Honest scope: only the
+  duplicate-definition family records an
+  extent today — other sites still emit
+  point spans; a declaration's end is its
+  last inner token, not its closing brace,
+  and some node kinds record no column
+  (`end_col` 0).  Corpus differential only;
+  not a whole-language or Rust-level claim
+  — the limitations section stays, with no
+  `sorry`.
 - Formal core: trust-zone XP3010–XP3014
   behavioural refinement — a ten-input
   corpus pinning XP3010 extern declaration
