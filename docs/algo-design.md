@@ -29,8 +29,10 @@ without a second implementation. What is new here is machinery
   `algo_kth_smallest` (quickselect on a copy), `algo_median_int`.
 - Prefix sums: `algo_prefix_sum_int`/`_float` (len+1 shape,
   `out[0] = 0`), `algo_range_sum_int`.
-- Binary min-heap / priority queue stored in a plain `Vec<T>`:
-  `heap_push`/`heap_pop`/`heap_peek`/`heapify`, `pq_*` aliases.
+- Binary min/max heaps / priority queues stored in a plain
+  `Vec<T>`: `heap_push`/`heap_pop`/`heap_peek`/`heapify` and the
+  `heap_max_*`/`heapify_max`/`heap_sort_desc` twins over one
+  direction-aware sift implementation, `pq_*`/`pq_max_*` aliases.
 - Union-find: `UnionFind` forge, path compression + union by
   size (`uf_new`/`uf_find`/`uf_union`/`uf_connected`/
   `uf_components`/`uf_size_of`).
@@ -39,6 +41,24 @@ without a second implementation. What is new here is machinery
   directed cycle), `graph_has_cycle`, `graph_dijkstra`
   (binary-heap frontier, `-1` = unreachable, named panic on a
   negative weight — the algorithm's precondition).
+- `graph_bellman_ford` (negative weights allowed;
+  `Option.None` iff a negative cycle is reachable from the
+  start) and `graph_floyd_warshall` (all pairs;
+  `Option.None` iff any negative cycle exists). Both return a
+  forge pairing `dist` with an explicit `reachable` table,
+  because `-1` cannot mean unreachable once negative distances
+  are legal. `graph_astar` returns the node path (or `None`)
+  given a per-node heuristic `Vec<int>`; admissibility (never
+  overestimating) is the caller's responsibility, a wrong-length
+  heuristic or negative weight panics by name.
+- Minimum spanning tree/forest: `graph_kruskal` over an edge
+  list (union-find; self-loops skipped, endpoints normalised,
+  forest on a disconnected graph) and `graph_prim` over
+  weighted adjacency (covers the start's component). Negative
+  weights are legal for both.
+- `graph_scc`: Kosaraju strongly connected components, two
+  iterative DFS passes; each component sorted ascending,
+  components in discovery order, isolated nodes as singletons.
 - String search: Knuth-Morris-Pratt over bytes
   (`algo_kmp_search` returns every overlapping match as a byte
   offset, `algo_kmp_first`). Byte offsets line up with
@@ -71,6 +91,32 @@ style, no code copied.
 - R. E. Tarjan, "Efficiency of a good but not linear set union
   algorithm", *Journal of the ACM* 22(2) (1975) — path
   compression with union by size/rank.
+- R. Bellman, "On a routing problem", *Quarterly of Applied
+  Mathematics* 16(1) (1958), 87–90 — successive relaxation;
+  the extra round that still improves is the negative-cycle
+  witness. (L. R. Ford Jr.'s 1956 RAND report is the other
+  half of the name.)
+- R. W. Floyd, "Algorithm 97: Shortest path", *Communications
+  of the ACM* 5(6) (1962), 345; S. Warshall, "A theorem on
+  Boolean matrices", *Journal of the ACM* 9(1) (1962), 11–12 —
+  the intermediate-vertex dynamic program.
+- P. E. Hart, N. J. Nilsson, B. Raphael, "A formal basis for
+  the heuristic determination of minimum cost paths", *IEEE
+  Transactions on Systems Science and Cybernetics* 4(2)
+  (1968), 100–107 — f = g + h ordering and admissibility.
+- J. B. Kruskal, "On the shortest spanning subtree of a graph
+  and the traveling salesman problem", *Proceedings of the
+  AMS* 7(1) (1956), 48–50 — cheapest-edge-first with a cycle
+  test (here, union-find). R. C. Prim, "Shortest connection
+  networks and some generalizations", *Bell System Technical
+  Journal* 36(6) (1957), 1389–1401 — grow one tree by its
+  cheapest leaving edge.
+- R. E. Tarjan, "Depth-first search and linear graph
+  algorithms", *SIAM Journal on Computing* 1(2) (1972),
+  146–160 — DFS finish order as the SCC primitive; the
+  two-pass form used here is Kosaraju's (unpublished 1978,
+  via Aho/Hopcroft/Ullman), chosen because it reuses the
+  iterative-DFS shape already in the module.
 - D. E. Knuth, *The Art of Computer Programming*, vol. 3,
   *Sorting and Searching* (1973) — merge sort stability,
   binary-search bounds, next permutation.
@@ -83,20 +129,58 @@ the default sort, since `collections` already covers the tiny
 case and stability is the property users cannot retrofit;
 bounds as the primitive sorted-search API (count/equal-range
 fall out of two bounds); Dijkstra panics on negative weights
-rather than silently returning wrong distances. What it did not
-settle: measured performance — no benchmark has been run for
-this module, so complexity notes in the source are asymptotic
-statements only.
+rather than silently returning wrong distances. The second
+round settled the negative-distance representation: a
+`dist` + `reachable` forge instead of a sentinel, because any
+sentinel is a legal distance once weights may be negative;
+A* takes the heuristic as a per-node `Vec<int>` rather than a
+callback, matching the module's plain-data style; Kosaraju
+over Tarjan's one-pass SCC because both passes are the
+iterative DFS the module already had, at the cost of the
+reversed graph's O(V + E) space.
+
+## Measured benchmark
+
+`benchmarks/algo_bench.xp`: deterministic LCG inputs, input
+construction outside the timed region, `os_time_ns()` around
+the algorithm calls, a checksum printed per workload.
+Transpiler backend, Linux x86_64 (AMD EPYC 9D25), three runs
+of the whole program; the table is the median total per
+workload. XPhage timings only — no cross-language comparison
+is claimed here.
+
+| Workload | Reps | Median total | Per rep |
+|---|---:|---:|---:|
+| `algo_sort` n=50000 | 20 | 1228 ms | 61 ms |
+| heap push+pop all n=50000 | 20 | 1850 ms | 93 ms |
+| max-heap push+pop all n=50000 | 20 | 1869 ms | 93 ms |
+| `graph_dijkstra` n=5000, e≈15000 | 20 | 151 ms | 8 ms |
+| `graph_astar` h=0, same graph | 20 | 205 ms | 10 ms |
+| `graph_bellman_ford` n=400, e≈792 (descending chain, ~V rounds) | 20 | 57 ms | 3 ms |
+| `graph_floyd_warshall` n=150 | 10 | 612 ms | 61 ms |
+| `graph_kruskal` n=5000, e=24999 | 20 | 1815 ms | 91 ms |
+| `graph_prim` n=5000, e≈50000 | 20 | 1812 ms | 91 ms |
+| `graph_scc` n=10000, e≈10099 | 20 | 234 ms | 12 ms |
+
+Checksums agreed across runs, and Kruskal/Prim produced the
+same MST weight checksum on the same graph, as they must.
+A* with a zero heuristic is Dijkstra plus path reconstruction
+and is correspondingly a little slower on this graph; a
+useful heuristic is where A* earns its keep, which this
+workload does not measure.
+Complexity notes in the source remain asymptotic statements;
+the table is a sanity measurement of these workloads on this
+machine, not a comparative claim against other libraries.
 
 ## Honest gaps
 
-- No max-heap or comparator-heap variant yet (min-heap only;
-  negate keys or sort descending meanwhile).
-- No Bellman-Ford (negative weights), Floyd-Warshall, A*, MST
-  (Kruskal/Prim — union-find now makes Kruskal a small add),
-  or SCC.
+- No comparator/key-function heap variant (min and max only;
+  order by a key tuple meanwhile — tuples compare
+  lexicographically, which is how Kruskal sorts its edges).
+- No path reconstruction for Dijkstra/Bellman-Ford/Floyd
+  (A* returns its path; the others return distances only).
 - KMP is byte-based; there is no codepoint-index variant.
 - No parallel algorithms; everything is single-threaded.
 - LLVM/Lysogen backend agreement is covered by the golden
-  suite's backend runs in CI, not by a local LLVM build in the
-  change that introduced the module.
+  suite's backend runs in CI; the change that completed this
+  module verified transpiler and XIL locally.

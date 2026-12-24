@@ -25,6 +25,21 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- algo stdlib completion: max-heap / max priority queue
+  (`heap_max_*`, `heapify_max`, `heap_sort_desc`, `pq_max_*`
+  over the same direction-aware sift as the min-heap),
+  `graph_bellman_ford` (negative weights, `Option.None` on a
+  reachable negative cycle) and `graph_floyd_warshall`
+  (all pairs, `Option.None` on any negative cycle) returning
+  `dist` + `reachable` forges instead of a sentinel,
+  `graph_astar` (per-node heuristic, returns the node path),
+  minimum spanning tree/forest via `graph_kruskal`
+  (union-find over an edge list) and `graph_prim` (adjacency),
+  and `graph_scc` (Kosaraju strongly connected components).
+  Golden `algo2` against a Python oracle on transpiler and
+  XIL; measured benchmark in `benchmarks/algo_bench.xp`,
+  numbers and method in `docs/algo-design.md`.
+
 - Formal core: diagnostic colour rendering
   refinement — a five-program corpus
   pinning the exact ANSI-colour rendering

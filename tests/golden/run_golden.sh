@@ -681,6 +681,7 @@ check_file "collections: method surface — Map/Set/Vec ops, overwrite, remove c
 check_file "collections: freq/group/set-algebra/dedup scenario via the module (35 checks)" "$DIR/stdlib/collections_typed.xp" "$DIR/stdlib/collections_typed.expected"
 check_file "stdlib expansion: higher-order core/collections, string/io/os/json/math additions (Python oracle)" "$DIR/stdlib/stdlib_expansion.xp" "$DIR/stdlib/stdlib_expansion.expected"
 check_file "algo: merge sort/bounds/quickselect/prefix/heap/union-find/graph/KMP (Python oracle)" "$DIR/stdlib/algo.xp" "$DIR/stdlib/algo.expected"
+check_file "algo2: max-heap/Bellman-Ford/Floyd-Warshall/A*/Kruskal/Prim/SCC (Python oracle)" "$DIR/stdlib/algo2.xp" "$DIR/stdlib/algo2.expected"
 check_file "csv: RFC 4180 parse/stringify/records + strict errors (Python csv oracle)" "$DIR/stdlib/csv_basic.xp" "$DIR/stdlib/csv_basic.expected"
 check_file "regex Unicode: codepoint matching, \d\w\s tables, \u, \b, byte offsets" "$DIR/stdlib/regex_unicode.xp" "$DIR/stdlib/regex_unicode.expected"
 check_file "regex: NFA matching/captures/classes/flags/replace/split + compile errors (Python re oracle)" "$DIR/stdlib/regex_basic.xp" "$DIR/stdlib/regex_basic.expected"

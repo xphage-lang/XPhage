@@ -2,8 +2,10 @@
 //
 //     ~link "algo"
 //
-// Sorting, searching, selection, prefix sums, a binary heap /
-// priority queue, union-find, graph traversal and shortest paths,
+// Sorting, searching, selection, prefix sums, binary min/max
+// heaps / priority queues, union-find, graph traversal, shortest
+// paths (Dijkstra, Bellman-Ford, Floyd-Warshall, A*), minimum
+// spanning trees (Kruskal, Prim), strongly connected components,
 // and Knuth-Morris-Pratt string search -- ordinary XPhage over the
 // builtin Vec type, identical on every backend. Design notes and
 // sources: docs/algo-design.md.
@@ -30,8 +32,8 @@
 //     negative Dijkstra weight, out-of-range union-find index)
 //     panic with a named message, like Vec bounds do.
 //   * Complexity notes below are asymptotic statements about the
-//     algorithm, not measured timings; no benchmark claim is made
-//     for this module yet.
+//     algorithm. Measured timings for representative workloads
+//     live in docs/algo-design.md (benchmarks/algo_bench.xp).
 
 ~link "collections"
 
@@ -272,15 +274,24 @@ pulse algo_prefix_sum_float(v: ref Vec<float>) -> Vec<float> {
 }
 
 // ── Binary heap / priority queue ─────────────────────────────────
-// A min-heap stored directly in a Vec<T>: heap[0] is the smallest
-// element; children of i are 2i+1 and 2i+2. The pq_* names are the
-// same operations read as a priority queue (smallest first).
+// A binary heap stored directly in a Vec<T>: heap[0] is the top
+// element; children of i are 2i+1 and 2i+2. The plain heap_*/pq_*
+// names are the min-heap (smallest first); the heap_max_*/pq_max_*
+// names are the max-heap twin (largest first) over the same
+// direction-aware sift machinery -- one implementation, two
+// readings, no comparator duplicate.
 
-pulse heap_sift_up<T>(h: mut_ref Vec<T>, start: int) {
+// True iff `a` belongs above `b` in the chosen direction.
+pulse heap_before<T>(a: T, b: T, largest: bool) -> bool {
+    if largest { return b < a }
+    return a < b
+}
+
+pulse heap_sift_up_dir<T>(h: mut_ref Vec<T>, start: int, largest: bool) {
     shadow i = start
     while i > 0 {
         atom parent = (i - 1) / 2
-        if h.get(i) < h.get(parent) {
+        if heap_before(h.get(i), h.get(parent), largest) {
             algo_swap(h, i, parent)
             i = parent
         } else {
@@ -289,36 +300,58 @@ pulse heap_sift_up<T>(h: mut_ref Vec<T>, start: int) {
     }
 }
 
-pulse heap_sift_down<T>(h: mut_ref Vec<T>, start: int) {
+pulse heap_sift_down_dir<T>(h: mut_ref Vec<T>, start: int, largest: bool) {
     shadow i = start
     while true {
         atom left = 2 * i + 1
         atom right = left + 1
-        shadow smallest = i
-        if left < h.len() && h.get(left) < h.get(smallest) { smallest = left }
-        if right < h.len() && h.get(right) < h.get(smallest) { smallest = right }
-        if smallest == i { break }
-        algo_swap(h, i, smallest)
-        i = smallest
+        shadow top = i
+        if left < h.len() && heap_before(h.get(left), h.get(top), largest) { top = left }
+        if right < h.len() && heap_before(h.get(right), h.get(top), largest) { top = right }
+        if top == i { break }
+        algo_swap(h, i, top)
+        i = top
     }
 }
 
-// Insert x into heap h. O(log n).
-pulse heap_push<T>(h: mut_ref Vec<T>, x: T) {
-    h.push(x)
-    heap_sift_up(h, h.len() - 1)
+pulse heap_sift_up<T>(h: mut_ref Vec<T>, start: int) {
+    heap_sift_up_dir(h, start, false)
 }
 
-// Remove and return the smallest element; None on empty. O(log n).
-pulse heap_pop<T>(h: mut_ref Vec<T>) -> Option<T> {
+pulse heap_sift_down<T>(h: mut_ref Vec<T>, start: int) {
+    heap_sift_down_dir(h, start, false)
+}
+
+pulse heap_push_dir<T>(h: mut_ref Vec<T>, x: T, largest: bool) {
+    h.push(x)
+    heap_sift_up_dir(h, h.len() - 1, largest)
+}
+
+pulse heap_pop_dir<T>(h: mut_ref Vec<T>, largest: bool) -> Option<T> {
     if h.len() == 0 { return Option.None }
     atom top = h.get(0)
     atom last = h.pop()
     if h.len() > 0 {
         h.set(0, last)
-        heap_sift_down(h, 0)
+        heap_sift_down_dir(h, 0, largest)
     }
     return Option.Some(top)
+}
+
+pulse heapify_dir<T>(h: mut_ref Vec<T>, largest: bool) {
+    shadow i = h.len() / 2
+    while i > 0 {
+        i -= 1
+        heap_sift_down_dir(h, i, largest)
+    }
+}
+
+// Insert x into min-heap h. O(log n).
+pulse heap_push<T>(h: mut_ref Vec<T>, x: T) { heap_push_dir(h, x, false) }
+
+// Remove and return the smallest element; None on empty. O(log n).
+pulse heap_pop<T>(h: mut_ref Vec<T>) -> Option<T> {
+    return heap_pop_dir(h, false)
 }
 
 // The smallest element without removing it; None on empty.
@@ -327,17 +360,28 @@ pulse heap_peek<T>(h: ref Vec<T>) -> Option<T> {
     return Option.Some(h.get(0))
 }
 
-// Turn an arbitrary Vec into a heap in place. O(n).
-pulse heapify<T>(h: mut_ref Vec<T>) {
-    shadow i = h.len() / 2
-    while i > 0 {
-        i -= 1
-        heap_sift_down(h, i)
-    }
+// Turn an arbitrary Vec into a min-heap in place. O(n).
+pulse heapify<T>(h: mut_ref Vec<T>) { heapify_dir(h, false) }
+
+// Insert x into max-heap h. O(log n).
+pulse heap_max_push<T>(h: mut_ref Vec<T>, x: T) { heap_push_dir(h, x, true) }
+
+// Remove and return the largest element; None on empty. O(log n).
+pulse heap_max_pop<T>(h: mut_ref Vec<T>) -> Option<T> {
+    return heap_pop_dir(h, true)
 }
 
-// A sorted copy of `v` by heap extraction. O(n log n), not stable
-// (algo_sort is the stable one).
+// The largest element without removing it; None on empty.
+pulse heap_max_peek<T>(h: ref Vec<T>) -> Option<T> {
+    if h.len() == 0 { return Option.None }
+    return Option.Some(h.get(0))
+}
+
+// Turn an arbitrary Vec into a max-heap in place. O(n).
+pulse heapify_max<T>(h: mut_ref Vec<T>) { heapify_dir(h, true) }
+
+// A sorted copy of `v` by heap extraction, ascending. O(n log n),
+// not stable (algo_sort is the stable one).
 pulse heap_sort<T>(v: ref Vec<T>) -> Vec<T> {
     shadow h: Vec<T> = spawn Vec<T> { }
     for i in 0..v.len() { h.push(v.get(i)) }
@@ -352,10 +396,30 @@ pulse heap_sort<T>(v: ref Vec<T>) -> Vec<T> {
     return out
 }
 
-// Priority-queue reading of the heap (smallest priority first).
+// Descending twin of heap_sort, by max-heap extraction. Not stable.
+pulse heap_sort_desc<T>(v: ref Vec<T>) -> Vec<T> {
+    shadow h: Vec<T> = spawn Vec<T> { }
+    for i in 0..v.len() { h.push(v.get(i)) }
+    heapify_max(h)
+    shadow out: Vec<T> = spawn Vec<T> { }
+    while h.len() > 0 {
+        probe heap_max_pop(h) {
+            diverge Option.Some(x) -> out.push(x)
+            diverge Option.None -> break
+        }
+    }
+    return out
+}
+
+// Priority-queue reading of the min-heap (smallest priority first).
 pulse pq_push<T>(q: mut_ref Vec<T>, x: T) { heap_push(q, x) }
 pulse pq_pop<T>(q: mut_ref Vec<T>) -> Option<T> { return heap_pop(q) }
 pulse pq_peek<T>(q: ref Vec<T>) -> Option<T> { return heap_peek(q) }
+
+// Priority-queue reading of the max-heap (largest priority first).
+pulse pq_max_push<T>(q: mut_ref Vec<T>, x: T) { heap_max_push(q, x) }
+pulse pq_max_pop<T>(q: mut_ref Vec<T>) -> Option<T> { return heap_max_pop(q) }
+pulse pq_max_peek<T>(q: ref Vec<T>) -> Option<T> { return heap_max_peek(q) }
 
 // ── Union-find (disjoint set) ────────────────────────────────────
 // Path compression + union by size. Indices are 0..n-1; anything
@@ -601,6 +665,428 @@ pulse graph_dijkstra(wadj: ref Vec<Vec<(int, int)>>, start: int) -> Vec<int> {
         }
     }
     return dist
+}
+
+// ── Shortest paths with negative weights / all pairs / A* ────────
+// graph_dijkstra above uses -1 for unreachable, which is safe only
+// because its weights (hence distances) are non-negative. The
+// algorithms below allow negative distances, so they return a
+// forge pairing distances with an explicit reachable table --
+// dist[i] is meaningful only where reachable[i] is true (it is 0
+// elsewhere, never a sentinel a real distance could collide with).
+
+forge GraphDistances {
+    dist: Vec<int>
+    reachable: Vec<bool>
+}
+
+forge GraphAllPairs {
+    dist: Vec<Vec<int>>
+    reachable: Vec<Vec<bool>>
+}
+
+// Bellman-Ford shortest paths from `start`: negative edge weights
+// are allowed. Returns None iff a negative-weight cycle is
+// reachable from `start` (distances would be unbounded below);
+// a negative cycle in an unreachable component does not poison
+// the answer. O(V * E) worst case, with an early stop once a
+// full relaxation round changes nothing.
+pulse graph_bellman_ford(wadj: ref Vec<Vec<(int, int)>>, start: int) -> Option<GraphDistances> {
+    graph_check_node(wadj.len(), start)
+    for u in 0..wadj.len() {
+        atom nbrs = wadj.get(u)
+        for i in 0..nbrs.len() {
+            graph_check_node(wadj.len(), nbrs.get(i).0)
+        }
+    }
+    shadow dist: Vec<int> = spawn Vec<int> { }
+    shadow reachable: Vec<bool> = spawn Vec<bool> { }
+    for i in 0..wadj.len() {
+        dist.push(0)
+        reachable.push(false)
+    }
+    reachable.set(start, true)
+    shadow round = 0
+    while round + 1 < wadj.len() {
+        shadow changed = false
+        for u in 0..wadj.len() {
+            if !reachable.get(u) { continue }
+            atom nbrs = wadj.get(u)
+            for i in 0..nbrs.len() {
+                atom e = nbrs.get(i)
+                atom nd = dist.get(u) + e.1
+                if !reachable.get(e.0) || nd < dist.get(e.0) {
+                    dist.set(e.0, nd)
+                    reachable.set(e.0, true)
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+        round += 1
+    }
+    // One more relaxation opportunity anywhere reachable means a
+    // negative cycle reachable from start.
+    for u in 0..wadj.len() {
+        if !reachable.get(u) { continue }
+        atom nbrs = wadj.get(u)
+        for i in 0..nbrs.len() {
+            atom e = nbrs.get(i)
+            if !reachable.get(e.0) || dist.get(u) + e.1 < dist.get(e.0) {
+                return Option.None
+            }
+        }
+    }
+    return Option.Some(spawn GraphDistances { dist: dist, reachable: reachable })
+}
+
+// Floyd-Warshall all-pairs shortest paths: negative weights are
+// allowed. Returns None iff the graph contains a negative-weight
+// cycle anywhere (some dist[i][i] < 0). O(V^3) time, O(V^2)
+// space. The working tables are flat Vecs indexed i*n+j --
+// nested rows would be copied on every relaxation update,
+// because Vec.get returns a copy.
+pulse graph_floyd_warshall(wadj: ref Vec<Vec<(int, int)>>) -> Option<GraphAllPairs> {
+    atom n = wadj.len()
+    shadow flat_d: Vec<int> = spawn Vec<int> { }
+    shadow flat_r: Vec<bool> = spawn Vec<bool> { }
+    for i in 0..n {
+        for j in 0..n {
+            flat_d.push(0)
+            flat_r.push(i == j)
+        }
+    }
+    for u in 0..n {
+        atom nbrs = wadj.get(u)
+        for i in 0..nbrs.len() {
+            atom e = nbrs.get(i)
+            graph_check_node(n, e.0)
+            atom idx = u * n + e.0
+            if !flat_r.get(idx) || e.1 < flat_d.get(idx) {
+                flat_d.set(idx, e.1)
+                flat_r.set(idx, true)
+            }
+        }
+    }
+    for k in 0..n {
+        for i in 0..n {
+            if !flat_r.get(i * n + k) { continue }
+            atom dik = flat_d.get(i * n + k)
+            for j in 0..n {
+                if !flat_r.get(k * n + j) { continue }
+                atom nd = dik + flat_d.get(k * n + j)
+                atom idx = i * n + j
+                if !flat_r.get(idx) || nd < flat_d.get(idx) {
+                    flat_d.set(idx, nd)
+                    flat_r.set(idx, true)
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        if flat_d.get(i * n + i) < 0 { return Option.None }
+    }
+    shadow dist: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    shadow reachable: Vec<Vec<bool>> = spawn Vec<Vec<bool>> { }
+    for i in 0..n {
+        shadow drow: Vec<int> = spawn Vec<int> { }
+        shadow rrow: Vec<bool> = spawn Vec<bool> { }
+        for j in 0..n {
+            drow.push(flat_d.get(i * n + j))
+            rrow.push(flat_r.get(i * n + j))
+        }
+        dist.push(drow)
+        reachable.push(rrow)
+    }
+    return Option.Some(spawn GraphAllPairs { dist: dist, reachable: reachable })
+}
+
+// A* search from `start` to `goal`, returning the node path
+// (start first, goal last) or None when goal is unreachable.
+// `heuristic[v]` estimates the remaining cost from v to goal;
+// it must have one entry per node (a wrong length panics by
+// name) and, for the returned path to be a shortest one, must
+// never overestimate the true remaining cost (admissible --
+// the caller's responsibility, as in Hart/Nilsson/Raphael).
+// Weights must be non-negative, like Dijkstra (a negative
+// weight panics by name); heuristic 0 everywhere is Dijkstra
+// with path reconstruction. Ties break toward smaller node ids.
+pulse graph_astar(wadj: ref Vec<Vec<(int, int)>>, start: int, goal: int, heuristic: ref Vec<int>) -> Option<Vec<int>> {
+    graph_check_node(wadj.len(), start)
+    graph_check_node(wadj.len(), goal)
+    if heuristic.len() != wadj.len() {
+        panic("graph_astar: heuristic must have one entry per node")
+    }
+    shadow g: Vec<int> = spawn Vec<int> { }
+    shadow parent: Vec<int> = spawn Vec<int> { }
+    for i in 0..wadj.len() {
+        g.push(-1)
+        parent.push(-1)
+    }
+    g.set(start, 0)
+    // Parallel-array heap keyed by f = g + heuristic, ties by node.
+    shadow heap_f: Vec<int> = spawn Vec<int> { }
+    shadow heap_n: Vec<int> = spawn Vec<int> { }
+    heap_f.push(heuristic.get(start))
+    heap_n.push(start)
+    while heap_f.len() > 0 {
+        atom f = heap_f.get(0)
+        atom u = heap_n.get(0)
+        atom last_f = heap_f.pop()
+        atom last_n = heap_n.pop()
+        if heap_f.len() > 0 {
+            heap_f.set(0, last_f)
+            heap_n.set(0, last_n)
+            shadow i = 0
+            while true {
+                atom left = 2 * i + 1
+                atom right = left + 1
+                shadow smallest = i
+                if left < heap_f.len() && (heap_f.get(left) < heap_f.get(smallest) || (heap_f.get(left) == heap_f.get(smallest) && heap_n.get(left) < heap_n.get(smallest))) { smallest = left }
+                if right < heap_f.len() && (heap_f.get(right) < heap_f.get(smallest) || (heap_f.get(right) == heap_f.get(smallest) && heap_n.get(right) < heap_n.get(smallest))) { smallest = right }
+                if smallest == i { break }
+                algo_swap(heap_f, i, smallest)
+                algo_swap(heap_n, i, smallest)
+                i = smallest
+            }
+        }
+        if g.get(u) + heuristic.get(u) != f { continue }
+        if u == goal {
+            shadow rev: Vec<int> = spawn Vec<int> { }
+            shadow cur = goal
+            while cur != -1 {
+                rev.push(cur)
+                cur = parent.get(cur)
+            }
+            return Option.Some(vec_reversed(rev))
+        }
+        atom nbrs = wadj.get(u)
+        for i in 0..nbrs.len() {
+            atom e = nbrs.get(i)
+            graph_check_node(wadj.len(), e.0)
+            if e.1 < 0 {
+                panic("graph_astar: negative edge weight")
+            }
+            atom ng = g.get(u) + e.1
+            if g.get(e.0) == -1 || ng < g.get(e.0) {
+                g.set(e.0, ng)
+                parent.set(e.0, u)
+                heap_f.push(ng + heuristic.get(e.0))
+                heap_n.push(e.0)
+                shadow j = heap_f.len() - 1
+                while j > 0 {
+                    atom par = (j - 1) / 2
+                    if heap_f.get(j) < heap_f.get(par) || (heap_f.get(j) == heap_f.get(par) && heap_n.get(j) < heap_n.get(par)) {
+                        algo_swap(heap_f, j, par)
+                        algo_swap(heap_n, j, par)
+                        j = par
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+    }
+    return Option.None
+}
+
+// ── Minimum spanning tree / forest ───────────────────────────────
+// Edges are (u, v, weight) triples; weights may be negative
+// (a spanning tree has no cycles to exploit them). Both
+// algorithms return the chosen edges; on a disconnected graph
+// that is a minimum spanning forest of the part they cover.
+
+// Kruskal: sort edges by weight (ties by endpoints, endpoints
+// normalised smaller-first in the output) and keep each edge
+// that joins two different components, via union-find above.
+// `n` is the node count; an out-of-range endpoint panics by
+// name, self-loops are skipped. O(E log E).
+pulse graph_kruskal(n: int, edges: ref Vec<(int, int, int)>) -> Vec<(int, int, int)> {
+    if n < 0 { panic("graph_kruskal: node count must not be negative") }
+    shadow keyed: Vec<(int, int, int)> = spawn Vec<(int, int, int)> { }
+    for i in 0..edges.len() {
+        atom e = edges.get(i)
+        graph_check_node(n, e.0)
+        graph_check_node(n, e.1)
+        if e.0 < e.1 {
+            keyed.push((e.2, e.0, e.1))
+        } else {
+            keyed.push((e.2, e.1, e.0))
+        }
+    }
+    atom sorted = algo_sort(keyed)
+    shadow uf = uf_new(n)
+    shadow out: Vec<(int, int, int)> = spawn Vec<(int, int, int)> { }
+    for i in 0..sorted.len() {
+        atom e = sorted.get(i)
+        if e.1 == e.2 { continue }
+        if uf_union(uf, e.1, e.2) {
+            out.push((e.1, e.2, e.0))
+        }
+    }
+    return out
+}
+
+// Prim: grow one tree outward from `start` over a weighted
+// adjacency list (add both directions for an undirected graph),
+// always taking the cheapest edge leaving the tree; ties break
+// by (weight, from, to). Covers only start's connected
+// component -- nodes elsewhere are simply absent, so a caller
+// who needs a forest runs it per component or uses Kruskal.
+// Returned edges are (from, to, weight) in addition order.
+pulse graph_prim(wadj: ref Vec<Vec<(int, int)>>, start: int) -> Vec<(int, int, int)> {
+    graph_check_node(wadj.len(), start)
+    shadow visited: Vec<bool> = spawn Vec<bool> { }
+    for i in 0..wadj.len() { visited.push(false) }
+    shadow out: Vec<(int, int, int)> = spawn Vec<(int, int, int)> { }
+    // Parallel-array heap keyed by (weight, from, to).
+    shadow heap_w: Vec<int> = spawn Vec<int> { }
+    shadow heap_from: Vec<int> = spawn Vec<int> { }
+    shadow heap_to: Vec<int> = spawn Vec<int> { }
+    heap_w.push(0)
+    heap_from.push(start)
+    heap_to.push(start)
+    while heap_w.len() > 0 {
+        atom w = heap_w.get(0)
+        atom from = heap_from.get(0)
+        atom to = heap_to.get(0)
+        atom last_w = heap_w.pop()
+        atom last_from = heap_from.pop()
+        atom last_to = heap_to.pop()
+        if heap_w.len() > 0 {
+            heap_w.set(0, last_w)
+            heap_from.set(0, last_from)
+            heap_to.set(0, last_to)
+            shadow i = 0
+            while true {
+                atom left = 2 * i + 1
+                atom right = left + 1
+                shadow smallest = i
+                if left < heap_w.len() && graph_prim_before(heap_w, heap_from, heap_to, left, smallest) { smallest = left }
+                if right < heap_w.len() && graph_prim_before(heap_w, heap_from, heap_to, right, smallest) { smallest = right }
+                if smallest == i { break }
+                algo_swap(heap_w, i, smallest)
+                algo_swap(heap_from, i, smallest)
+                algo_swap(heap_to, i, smallest)
+                i = smallest
+            }
+        }
+        if visited.get(to) { continue }
+        visited.set(to, true)
+        if from != to { out.push((from, to, w)) }
+        atom nbrs = wadj.get(to)
+        for i in 0..nbrs.len() {
+            atom e = nbrs.get(i)
+            graph_check_node(wadj.len(), e.0)
+            if visited.get(e.0) { continue }
+            heap_w.push(e.1)
+            heap_from.push(to)
+            heap_to.push(e.0)
+            shadow j = heap_w.len() - 1
+            while j > 0 {
+                atom par = (j - 1) / 2
+                if graph_prim_before(heap_w, heap_from, heap_to, j, par) {
+                    algo_swap(heap_w, j, par)
+                    algo_swap(heap_from, j, par)
+                    algo_swap(heap_to, j, par)
+                    j = par
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    return out
+}
+
+// (weight, from, to) lexicographic order for Prim's frontier.
+pulse graph_prim_before(hw: ref Vec<int>, hf: ref Vec<int>, ht: ref Vec<int>, a: int, b: int) -> bool {
+    if hw.get(a) != hw.get(b) { return hw.get(a) < hw.get(b) }
+    if hf.get(a) != hf.get(b) { return hf.get(a) < hf.get(b) }
+    return ht.get(a) < ht.get(b)
+}
+
+// ── Strongly connected components (Kosaraju) ─────────────────────
+// Two iterative depth-first passes: finish order on the graph,
+// then assignment on the reversed graph in reverse finish order.
+// Each component's nodes are sorted ascending; components are
+// in Kosaraju discovery order (a sink component of the reversed
+// pass first). Every node appears in exactly one component,
+// isolated nodes as singletons. O(V + E).
+pulse graph_scc(adj: ref Vec<Vec<int>>) -> Vec<Vec<int>> {
+    shadow rev: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    for i in 0..adj.len() {
+        shadow row: Vec<int> = spawn Vec<int> { }
+        rev.push(row)
+    }
+    for u in 0..adj.len() {
+        atom nbrs = adj.get(u)
+        for i in 0..nbrs.len() {
+            atom w = nbrs.get(i)
+            graph_check_node(adj.len(), w)
+            shadow rrow = rev.get(w)
+            rrow.push(u)
+            rev.set(w, rrow)
+        }
+    }
+    shadow seen: Vec<bool> = spawn Vec<bool> { }
+    for i in 0..adj.len() { seen.push(false) }
+    shadow finish: Vec<int> = spawn Vec<int> { }
+    for s in 0..adj.len() {
+        if seen.get(s) { continue }
+        // Explicit stack of (node, next neighbour index).
+        shadow stack_n: Vec<int> = spawn Vec<int> { }
+        shadow stack_i: Vec<int> = spawn Vec<int> { }
+        seen.set(s, true)
+        stack_n.push(s)
+        stack_i.push(0)
+        while stack_n.len() > 0 {
+            atom top = stack_n.len() - 1
+            atom u = stack_n.get(top)
+            atom idx = stack_i.get(top)
+            atom nbrs = adj.get(u)
+            if idx < nbrs.len() {
+                stack_i.set(top, idx + 1)
+                atom w = nbrs.get(idx)
+                if !seen.get(w) {
+                    seen.set(w, true)
+                    stack_n.push(w)
+                    stack_i.push(0)
+                }
+            } else {
+                atom done_node = stack_n.pop()
+                stack_i.pop()
+                finish.push(done_node)
+            }
+        }
+    }
+    shadow assigned: Vec<bool> = spawn Vec<bool> { }
+    for i in 0..adj.len() { assigned.push(false) }
+    shadow comps: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    shadow fi = finish.len()
+    while fi > 0 {
+        fi -= 1
+        atom s = finish.get(fi)
+        if assigned.get(s) { continue }
+        shadow comp: Vec<int> = spawn Vec<int> { }
+        shadow stack: Vec<int> = spawn Vec<int> { }
+        assigned.set(s, true)
+        stack.push(s)
+        while stack.len() > 0 {
+            atom u = stack.pop()
+            comp.push(u)
+            atom nbrs = rev.get(u)
+            for i in 0..nbrs.len() {
+                atom w = nbrs.get(i)
+                if !assigned.get(w) {
+                    assigned.set(w, true)
+                    stack.push(w)
+                }
+            }
+        }
+        comps.push(algo_sort(comp))
+    }
+    return comps
 }
 
 // ── String search (Knuth-Morris-Pratt) ───────────────────────────

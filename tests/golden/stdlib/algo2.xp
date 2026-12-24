@@ -1,0 +1,263 @@
+~link "algo"
+
+// algo2: max-heap/priority queue, Bellman-Ford, Floyd-Warshall,
+// A*, Kruskal/Prim MST, Kosaraju SCC. Expected output computed
+// with an independent Python oracle (heapq / textbook loops).
+
+pulse show_ints(label: str, v: ref Vec<int>) {
+    shadow line = label
+    for i in 0..v.len() {
+        line = f"{line} {v.get(i)}"
+    }
+    beam line
+}
+
+pulse show_opt(label: str, o: Option<int>) {
+    probe o {
+        diverge Option.Some(v) -> beam f"{label} some {v}"
+        diverge Option.None -> beam f"{label} none"
+    }
+}
+
+pulse wadj_new(n: int) -> Vec<Vec<(int, int)>> {
+    shadow wadj: Vec<Vec<(int, int)>> = spawn Vec<Vec<(int, int)>> { }
+    for i in 0..n {
+        shadow row: Vec<(int, int)> = spawn Vec<(int, int)> { }
+        wadj.push(row)
+    }
+    return wadj
+}
+
+pulse wadj_add(wadj: mut_ref Vec<Vec<(int, int)>>, u: int, v: int, w: int) {
+    shadow row = wadj.get(u)
+    row.push((v, w))
+    wadj.set(u, row)
+}
+
+pulse show_dist(label: str, r: Option<GraphDistances>) {
+    probe r {
+        diverge Option.Some(sp) -> {
+            shadow line = label
+            for i in 0..sp.dist.len() {
+                if sp.reachable.get(i) {
+                    line = f"{line} {sp.dist.get(i)}"
+                } else {
+                    line = f"{line} x"
+                }
+            }
+            beam line
+        }
+        diverge Option.None -> beam f"{label} none"
+    }
+}
+
+pulse show_edges(label: str, edges: ref Vec<(int, int, int)>) {
+    shadow line = label
+    shadow total = 0
+    for i in 0..edges.len() {
+        atom e = edges.get(i)
+        line = f"{line} {e.0}-{e.1}:{e.2}"
+        total += e.2
+    }
+    beam f"{line} total {total}"
+}
+
+pulse main() {
+    // Max-heap / max priority queue
+    shadow data: Vec<int> = spawn Vec<int> { }
+    data.push(7)
+    data.push(2)
+    data.push(9)
+    data.push(2)
+    data.push(5)
+    data.push(2)
+    data.push(8)
+    data.push(1)
+    shadow mh: Vec<int> = spawn Vec<int> { }
+    for i in 0..data.len() { heap_max_push(mh, data.get(i)) }
+    show_opt("max_peek", heap_max_peek(mh))
+    shadow popped: Vec<int> = spawn Vec<int> { }
+    while mh.len() > 0 {
+        probe heap_max_pop(mh) {
+            diverge Option.Some(x) -> popped.push(x)
+            diverge Option.None -> break
+        }
+    }
+    show_ints("max_pop_order", popped)
+    show_opt("max_empty_pop", heap_max_pop(mh))
+    shadow hf: Vec<int> = spawn Vec<int> { }
+    for i in 0..data.len() { hf.push(data.get(i)) }
+    heapify_max(hf)
+    show_opt("heapify_max_peek", heap_max_peek(hf))
+    show_ints("heap_sort_desc", heap_sort_desc(data))
+    show_ints("data_unchanged", data)
+    shadow pq: Vec<int> = spawn Vec<int> { }
+    pq_max_push(pq, 30)
+    pq_max_push(pq, 10)
+    pq_max_push(pq, 20)
+    show_opt("pq_max_peek", pq_max_peek(pq))
+    show_opt("pq_max_pop", pq_max_pop(pq))
+    show_opt("pq_max_pop2", pq_max_pop(pq))
+
+    // Bellman-Ford with negative edges, node 5 isolated
+    shadow bf = wadj_new(6)
+    wadj_add(bf, 0, 1, 6)
+    wadj_add(bf, 0, 2, 7)
+    wadj_add(bf, 1, 2, 8)
+    wadj_add(bf, 1, 3, 5)
+    wadj_add(bf, 1, 4, -4)
+    wadj_add(bf, 2, 3, -3)
+    wadj_add(bf, 2, 4, 9)
+    wadj_add(bf, 3, 1, -2)
+    wadj_add(bf, 4, 0, 2)
+    wadj_add(bf, 4, 3, 7)
+    show_dist("bf0", graph_bellman_ford(bf, 0))
+    show_dist("bf5", graph_bellman_ford(bf, 5))
+    // Reachable negative cycle -> None
+    shadow neg = wadj_new(4)
+    wadj_add(neg, 0, 1, 1)
+    wadj_add(neg, 1, 2, -3)
+    wadj_add(neg, 2, 1, 1)
+    wadj_add(neg, 2, 3, 4)
+    show_dist("bf_neg_cycle", graph_bellman_ford(neg, 0))
+    // Negative cycle only in an unreachable component -> distances
+    shadow unreach = wadj_new(5)
+    wadj_add(unreach, 0, 1, 2)
+    wadj_add(unreach, 2, 3, -2)
+    wadj_add(unreach, 3, 2, 1)
+    show_dist("bf_unreach_neg", graph_bellman_ford(unreach, 0))
+
+    // Floyd-Warshall on the 5-node Bellman-Ford graph
+    shadow fw = wadj_new(5)
+    wadj_add(fw, 0, 1, 6)
+    wadj_add(fw, 0, 2, 7)
+    wadj_add(fw, 1, 2, 8)
+    wadj_add(fw, 1, 3, 5)
+    wadj_add(fw, 1, 4, -4)
+    wadj_add(fw, 2, 3, -3)
+    wadj_add(fw, 2, 4, 9)
+    wadj_add(fw, 3, 1, -2)
+    wadj_add(fw, 4, 0, 2)
+    wadj_add(fw, 4, 3, 7)
+    probe graph_floyd_warshall(fw) {
+        diverge Option.Some(ap) -> {
+            for i in 0..ap.dist.len() {
+                shadow line = f"floyd{i}"
+                for j in 0..ap.dist.len() {
+                    if ap.reachable.get(i).get(j) {
+                        line = f"{line} {ap.dist.get(i).get(j)}"
+                    } else {
+                        line = f"{line} x"
+                    }
+                }
+                beam line
+            }
+        }
+        diverge Option.None -> beam "floyd none"
+    }
+    probe graph_floyd_warshall(neg) {
+        diverge Option.Some(ap) -> beam "floyd_neg some"
+        diverge Option.None -> beam "floyd_neg none"
+    }
+    probe graph_floyd_warshall(unreach) {
+        diverge Option.Some(ap) -> beam "floyd_unreach some"
+        diverge Option.None -> beam "floyd_unreach none"
+    }
+
+    // A*: 0->1(1) 0->2(4) 1->3(1) 2->3(1) 3->4(1) 1->4(10), 5 isolated
+    shadow astar = wadj_new(6)
+    wadj_add(astar, 0, 1, 1)
+    wadj_add(astar, 0, 2, 4)
+    wadj_add(astar, 1, 3, 1)
+    wadj_add(astar, 2, 3, 1)
+    wadj_add(astar, 3, 4, 1)
+    wadj_add(astar, 1, 4, 10)
+    shadow heur: Vec<int> = spawn Vec<int> { }
+    heur.push(3)
+    heur.push(2)
+    heur.push(2)
+    heur.push(1)
+    heur.push(0)
+    heur.push(0)
+    probe graph_astar(astar, 0, 4, heur) {
+        diverge Option.Some(path) -> show_ints("astar_0_4", path)
+        diverge Option.None -> beam "astar_0_4 none"
+    }
+    shadow zero_h: Vec<int> = spawn Vec<int> { }
+    for i in 0..6 { zero_h.push(0) }
+    probe graph_astar(astar, 0, 4, zero_h) {
+        diverge Option.Some(path) -> show_ints("astar_zero_h", path)
+        diverge Option.None -> beam "astar_zero_h none"
+    }
+    probe graph_astar(astar, 0, 5, heur) {
+        diverge Option.Some(path) -> show_ints("astar_0_5", path)
+        diverge Option.None -> beam "astar_0_5 none"
+    }
+    probe graph_astar(astar, 4, 4, heur) {
+        diverge Option.Some(path) -> show_ints("astar_4_4", path)
+        diverge Option.None -> beam "astar_4_4 none"
+    }
+
+    // MST: Kruskal over an edge list, Prim over adjacency
+    shadow edges: Vec<(int, int, int)> = spawn Vec<(int, int, int)> { }
+    edges.push((0, 1, 4))
+    edges.push((0, 2, 3))
+    edges.push((1, 2, 1))
+    edges.push((1, 3, 2))
+    edges.push((2, 3, 4))
+    edges.push((3, 4, 2))
+    edges.push((4, 5, 6))
+    edges.push((3, 5, 3))
+    edges.push((2, 2, -100))
+    show_edges("kruskal", graph_kruskal(6, edges))
+    shadow forest: Vec<(int, int, int)> = spawn Vec<(int, int, int)> { }
+    forest.push((0, 1, 5))
+    forest.push((2, 3, 7))
+    show_edges("kruskal_forest", graph_kruskal(5, forest))
+    shadow mst_adj = wadj_new(6)
+    wadj_add(mst_adj, 0, 1, 4)
+    wadj_add(mst_adj, 1, 0, 4)
+    wadj_add(mst_adj, 0, 2, 3)
+    wadj_add(mst_adj, 2, 0, 3)
+    wadj_add(mst_adj, 1, 2, 1)
+    wadj_add(mst_adj, 2, 1, 1)
+    wadj_add(mst_adj, 1, 3, 2)
+    wadj_add(mst_adj, 3, 1, 2)
+    wadj_add(mst_adj, 2, 3, 4)
+    wadj_add(mst_adj, 3, 2, 4)
+    wadj_add(mst_adj, 3, 4, 2)
+    wadj_add(mst_adj, 4, 3, 2)
+    wadj_add(mst_adj, 4, 5, 6)
+    wadj_add(mst_adj, 5, 4, 6)
+    wadj_add(mst_adj, 3, 5, 3)
+    wadj_add(mst_adj, 5, 3, 3)
+    show_edges("prim0", graph_prim(mst_adj, 0))
+    show_edges("prim5", graph_prim(mst_adj, 5))
+
+    // SCC: {0,1,2} -> {3,4,5} -> {6}, 7 isolated
+    shadow adj: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    for i in 0..8 {
+        shadow row: Vec<int> = spawn Vec<int> { }
+        adj.push(row)
+    }
+    shadow adj_edges: Vec<(int, int)> = spawn Vec<(int, int)> { }
+    adj_edges.push((0, 1))
+    adj_edges.push((1, 2))
+    adj_edges.push((2, 0))
+    adj_edges.push((2, 3))
+    adj_edges.push((3, 4))
+    adj_edges.push((4, 5))
+    adj_edges.push((5, 3))
+    adj_edges.push((5, 6))
+    for i in 0..adj_edges.len() {
+        atom e = adj_edges.get(i)
+        shadow row = adj.get(e.0)
+        row.push(e.1)
+        adj.set(e.0, row)
+    }
+    atom comps = graph_scc(adj)
+    beam f"scc_count {comps.len()}"
+    for i in 0..comps.len() {
+        show_ints(f"scc{i}", comps.get(i))
+    }
+}

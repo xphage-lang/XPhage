@@ -1,0 +1,202 @@
+~link "algo"
+~link "os"
+
+// algo_bench -- measured timings for the algo stdlib module.
+// Deterministic LCG inputs, in-program os_time_ns() around the
+// algorithm calls only (input construction is outside the timed
+// region), checksum printed per workload so the work is real.
+// Method and recorded numbers: docs/algo-design.md.
+
+pulse lcg_next(state: mut_ref int) -> int {
+    state = (state * 1103515245 + 12345) % 2147483648
+    return state
+}
+
+pulse report(name: str, reps: int, start_ns: int, checksum: int) {
+    atom ms = (os_time_ns() - start_ns) / 1000000
+    beam f"{name} reps={reps} total_ms={ms} checksum={checksum}"
+}
+
+pulse wadj_new(n: int) -> Vec<Vec<(int, int)>> {
+    shadow wadj: Vec<Vec<(int, int)>> = spawn Vec<Vec<(int, int)>> { }
+    for i in 0..n {
+        shadow row: Vec<(int, int)> = spawn Vec<(int, int)> { }
+        wadj.push(row)
+    }
+    return wadj
+}
+
+pulse wadj_add(wadj: mut_ref Vec<Vec<(int, int)>>, u: int, v: int, w: int) {
+    shadow row = wadj.get(u)
+    row.push((v, w))
+    wadj.set(u, row)
+}
+
+pulse main() {
+    shadow seed = 123456789
+
+    // algo_sort: 50k pseudo-random ints
+    shadow data: Vec<int> = spawn Vec<int> { }
+    for i in 0..50000 { data.push(lcg_next(seed) % 1000000) }
+    shadow t0 = os_time_ns()
+    shadow check = 0
+    for r in 0..20 {
+        atom sorted = algo_sort(data)
+        check += sorted.get(0) + sorted.get(25000) + sorted.get(49999)
+    }
+    report("algo_sort n=50000", 20, t0, check)
+
+    // min-heap push+pop all: 50k
+    t0 = os_time_ns()
+    check = 0
+    for r in 0..20 {
+        shadow h: Vec<int> = spawn Vec<int> { }
+        for i in 0..data.len() { heap_push(h, data.get(i)) }
+        while h.len() > 0 {
+            probe heap_pop(h) {
+                diverge Option.Some(x) -> check += x % 7
+                diverge Option.None -> break
+            }
+        }
+    }
+    report("heap_push_pop n=50000", 20, t0, check)
+
+    // max-heap push+pop all: 50k
+    t0 = os_time_ns()
+    check = 0
+    for r in 0..20 {
+        shadow h: Vec<int> = spawn Vec<int> { }
+        for i in 0..data.len() { heap_max_push(h, data.get(i)) }
+        while h.len() > 0 {
+            probe heap_max_pop(h) {
+                diverge Option.Some(x) -> check += x % 7
+                diverge Option.None -> break
+            }
+        }
+    }
+    report("heap_max_push_pop n=50000", 20, t0, check)
+
+    // Dijkstra / A* graph: 5000 nodes, ~3 edges each
+    shadow g = wadj_new(5000)
+    for i in 0..5000 {
+        wadj_add(g, i, (i + 1) % 5000, 1 + (i % 5))
+        wadj_add(g, i, (i + 7) % 5000, 3 + (i % 11))
+        wadj_add(g, i, (i + 31) % 5000, 9 + (i % 13))
+    }
+    t0 = os_time_ns()
+    check = 0
+    for r in 0..20 {
+        atom dist = graph_dijkstra(g, 0)
+        check += dist.get(4999) + dist.get(2500)
+    }
+    report("graph_dijkstra n=5000 e~15000", 20, t0, check)
+
+    shadow heur: Vec<int> = spawn Vec<int> { }
+    for i in 0..5000 { heur.push(0) }
+    t0 = os_time_ns()
+    check = 0
+    for r in 0..20 {
+        probe graph_astar(g, 0, 4999, heur) {
+            diverge Option.Some(path) -> check += path.len()
+            diverge Option.None -> check -= 1
+        }
+    }
+    report("graph_astar_h0 n=5000 e~15000", 20, t0, check)
+
+    // Bellman-Ford worst-case shape: descending chain forces
+    // ~V relaxation rounds. n=400, chain + shortcut edges.
+    shadow bf = wadj_new(400)
+    for i in 1..400 {
+        wadj_add(bf, i, i - 1, 1)
+    }
+    for i in 7..400 {
+        wadj_add(bf, i, i - 7, 5)
+    }
+    t0 = os_time_ns()
+    check = 0
+    for r in 0..20 {
+        probe graph_bellman_ford(bf, 399) {
+            diverge Option.Some(sp) -> check += sp.dist.get(0)
+            diverge Option.None -> check -= 1
+        }
+    }
+    report("graph_bellman_ford n=400 e~792", 20, t0, check)
+
+    // Floyd-Warshall: dense-ish n=150
+    shadow fw = wadj_new(150)
+    for i in 0..150 {
+        wadj_add(fw, i, (i + 1) % 150, 1 + (i % 3))
+        wadj_add(fw, i, (i + 17) % 150, 4 + (i % 7))
+        wadj_add(fw, i, (i + 53) % 150, 8 + (i % 5))
+    }
+    t0 = os_time_ns()
+    check = 0
+    for r in 0..10 {
+        probe graph_floyd_warshall(fw) {
+            diverge Option.Some(ap) -> check += ap.dist.get(0).get(149) + ap.dist.get(75).get(3)
+            diverge Option.None -> check -= 1
+        }
+    }
+    report("graph_floyd_warshall n=150", 10, t0, check)
+
+    // Kruskal: 5000 nodes, 20000 pseudo-random edges
+    shadow edges: Vec<(int, int, int)> = spawn Vec<(int, int, int)> { }
+    for i in 0..20000 {
+        atom u = lcg_next(seed) % 5000
+        atom v = lcg_next(seed) % 5000
+        atom w = lcg_next(seed) % 1000
+        edges.push((u, v, w))
+    }
+    // Spanning chain so the forest is one tree.
+    for i in 1..5000 { edges.push((i - 1, i, 500 + (i % 100))) }
+    t0 = os_time_ns()
+    check = 0
+    for r in 0..20 {
+        atom mst = graph_kruskal(5000, edges)
+        check += mst.len()
+        for i in 0..mst.len() { check += mst.get(i).2 % 13 }
+    }
+    report("graph_kruskal n=5000 e=24999", 20, t0, check)
+
+    // Prim over the same graph as adjacency (both directions)
+    shadow pg = wadj_new(5000)
+    for i in 0..edges.len() {
+        atom e = edges.get(i)
+        wadj_add(pg, e.0, e.1, e.2)
+        wadj_add(pg, e.1, e.0, e.2)
+    }
+    t0 = os_time_ns()
+    check = 0
+    for r in 0..20 {
+        atom mst = graph_prim(pg, 0)
+        check += mst.len()
+        for i in 0..mst.len() { check += mst.get(i).2 % 13 }
+    }
+    report("graph_prim n=5000 e~50000", 20, t0, check)
+
+    // SCC: 10000-node chain with back edges every 100 nodes
+    shadow adj: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    for i in 0..10000 {
+        shadow row: Vec<int> = spawn Vec<int> { }
+        adj.push(row)
+    }
+    for i in 0..9999 {
+        shadow row = adj.get(i)
+        row.push(i + 1)
+        adj.set(i, row)
+    }
+    for i in 0..100 {
+        atom u = i * 100 + 99
+        shadow row = adj.get(u)
+        row.push(i * 100)
+        adj.set(u, row)
+    }
+    t0 = os_time_ns()
+    check = 0
+    for r in 0..20 {
+        atom comps = graph_scc(adj)
+        check += comps.len()
+        for i in 0..comps.len() { check += comps.get(i).len() }
+    }
+    report("graph_scc n=10000 e~10099", 20, t0, check)
+}
