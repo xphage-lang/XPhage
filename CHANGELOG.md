@@ -25,6 +25,29 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: SSA construction layer —
+  dominance over CFG paths (Prosser, 1959),
+  strict dominance and the immediate
+  dominator characterised, the dominance
+  frontier as Cytron et al. (TOPLAS 1991)
+  define it (where phi-functions go), and
+  the renaming discipline (version counter
+  plus per-register stack) are mechanized:
+  entry dominates everything, dominance is
+  transitive by a path-prefix lemma, a join
+  outside a block's strict region is in its
+  frontier (diamond example), definitions
+  mint fresh increasing versions, a use sees
+  the stack top, and popping a subtree
+  restores the enclosing version exactly.
+  Lengauer–Tarjan (TOPLAS 1979) and
+  Cooper–Harvey–Kennedy (2001) cited as the
+  computation side, not mechanized; no
+  iterated-frontier minimality proof and no
+  claim the real backend builds SSA this
+  way.  Not a whole-language or Rust-level
+  claim — the limitations section stays,
+  with no `sorry`.
 - Formal core: alias analysis — Andersen's
   inclusion-based points-to constraints are
   mechanized (Andersen, DIKU TR 94/19, 1994:

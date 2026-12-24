@@ -1473,3 +1473,11 @@ backend implements).
   instead of inclusion; cited for the
   precision trade the alias core declines,
   keeping copy directed.
+- Lengauer & Tarjan, "A Fast Algorithm for
+  Finding Dominators in a Flowgraph",
+  *TOPLAS* 1(1), 1979, and Cooper, Harvey &
+  Kennedy, "A Simple, Fast Dominance
+  Algorithm", Rice TR-06-33870, 2001 — the
+  algorithms computing the dominance
+  relation the SSA-construction core defines
+  over paths; cited, not mechanized.

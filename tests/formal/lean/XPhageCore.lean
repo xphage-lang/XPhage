@@ -43535,5 +43535,386 @@ example :
     · cases h9
   · cases h
 
+/- ── SSA construction: dominance, frontiers,
+     renaming ──
+
+   The SSA section above mechanized the data
+   layer — versioned names, phi values,
+   def-use edges — and said plainly that
+   construction was missing: no dominance, no
+   dominance frontier, no renaming.  This
+   section mechanizes that construction layer
+   over an abstract control-flow graph:
+   dominance defined over paths from the
+   entry, strict dominance and the immediate
+   dominator characterised, the dominance
+   frontier defined as Cytron et al. define
+   it (where phi-functions must be placed),
+   and the renaming discipline — a version
+   counter and a stack per register — proved
+   to give every definition a fresh version
+   and every use the version on top of the
+   stack, with pop restoring the enclosing
+   version exactly.
+
+   Primary sources for the shape.  Cytron,
+   Ferrante, Rosen, Wegman & Zadeck,
+   "Efficiently Computing Static Single
+   Assignment Form and the Control Dependence
+   Graph", TOPLAS 13(4), 1991, cited above —
+   phi placement at iterated dominance
+   frontiers of definition blocks, and
+   renaming by a walk of the dominator tree
+   maintaining a stack of versions per
+   variable.  Lengauer & Tarjan, "A Fast
+   Algorithm for Finding Dominators in a
+   Flowgraph", TOPLAS 1(1), 1979, and Cooper,
+   Harvey & Kennedy, "A Simple, Fast
+   Dominance Algorithm", Rice TR-06-33870,
+   2001 — the algorithms that compute what
+   this section defines; cited as the
+   computation side, not mechanized here.
+   Prosser, 1959, for dominance itself: every
+   path from the entry passes through the
+   dominator.  Definitions follow those
+   sources; the mechanization and proofs are
+   this project's own, no code copied.
+
+   Honest scope.  Dominance, frontiers and
+   renaming are defined and their defining
+   properties proved over an abstract DomCFG
+   (blocks as naturals, edges as a list).
+   No dominator algorithm (Lengauer–Tarjan or
+   Cooper–Harvey–Kennedy) is mechanized or
+   proved to compute these relations, the
+   iterated-frontier phi-placement worklist
+   is characterised at one step rather than
+   proved to terminate at the minimal SSA
+   form, and no proof the real backend builds
+   SSA this way.  No whole-language or
+   Rust-level claim is made; the limitations
+   section stays. -/
+
+/-- A control-flow graph: blocks named by
+    naturals, edges as a list of pairs. -/
+abbrev DomCFG := List (Nat × Nat)
+
+/-- A path in the graph, as the list of
+    blocks visited: consecutive blocks are
+    joined by an edge. -/
+inductive CfgPath (g : DomCFG) : List Nat → Prop
+  | single (n : Nat) : CfgPath g [n]
+  | step {n m : Nat} {rest : List Nat}
+      (hedge : (n, m) ∈ g)
+      (hrest : CfgPath g (m :: rest)) :
+      CfgPath g (n :: m :: rest)
+
+/-- Reachability from the entry, inductively:
+    the entry reaches itself, and an edge
+    extends a reachable block. -/
+inductive CfgReach (g : DomCFG) (entry : Nat) :
+    Nat → Prop
+  | refl : CfgReach g entry entry
+  | step {n m : Nat} (h : CfgReach g entry n)
+      (hedge : (n, m) ∈ g) :
+      CfgReach g entry m
+
+theorem cfgReach_entry (g : DomCFG) (entry : Nat) :
+    CfgReach g entry entry :=
+  .refl
+
+/-- One edge extends reachability. -/
+theorem cfgReach_step {g : DomCFG}
+    {entry n m : Nat}
+    (hreach : CfgReach g entry n)
+    (hedge : (n, m) ∈ g) :
+    CfgReach g entry m :=
+  .step hreach hedge
+
+/-- Dominance, Prosser's definition: `d`
+    dominates `n` when every path from the
+    entry to `n` passes through `d`. -/
+def Dominates (g : DomCFG) (entry d n : Nat) :
+    Prop :=
+  ∀ path, CfgPath g path →
+    path.head? = some entry →
+    path.getLast? = some n →
+    d ∈ path
+
+/-- A list contains its last element. -/
+theorem mem_of_getLast {path : List Nat}
+    {n : Nat} (h : path.getLast? = some n) :
+    n ∈ path :=
+  List.mem_of_getLast? h
+
+/-- Every block dominates itself on any path
+    that reaches it: the last block of the
+    path is in the path. -/
+theorem dominates_self (g : DomCFG)
+    (entry n : Nat) :
+    Dominates g entry n n :=
+  fun _ _ _ hlast => mem_of_getLast hlast
+
+/-- The entry dominates every block: every
+    path from the entry starts there. -/
+theorem dominates_entry (g : DomCFG)
+    (entry n : Nat) :
+    Dominates g entry entry n := by
+  intro path _ hhead _
+  cases path with
+  | nil => simp at hhead
+  | cons x xs =>
+      simp at hhead
+      subst hhead
+      exact List.mem_cons_self
+
+/-- Prefix lemma: a path from the entry
+    containing `m` has a prefix that is a
+    path from the entry ending at `m`, all of
+    whose blocks occur in the original path.
+    This is the step dominance transitivity
+    rests on. -/
+theorem cfgPath_prefix_to {g : DomCFG}
+    {m : Nat} :
+    ∀ (entry : Nat) (path : List Nat),
+      CfgPath g path →
+      path.head? = some entry →
+      m ∈ path →
+      ∃ pre, CfgPath g pre ∧
+        pre.head? = some entry ∧
+        pre.getLast? = some m ∧
+        ∀ x ∈ pre, x ∈ path := by
+  intro entry path
+  induction path generalizing entry with
+  | nil => intro _ _ hm; cases hm
+  | cons x xs ih =>
+      intro hpath hhead hm
+      by_cases hx : x = m
+      · subst hx
+        simp at hhead
+        subst hhead
+        exact ⟨[x], .single x, rfl, rfl,
+          fun y hy => by
+            simp at hy; subst hy
+            exact List.mem_cons_self⟩
+      · have hm' : m ∈ xs := by
+          rcases List.mem_cons.mp hm with h | h
+          · exact absurd h.symm hx
+          · exact h
+        cases xs with
+        | nil => cases hm'
+        | cons y ys =>
+            cases hpath with
+            | step hedge hrest =>
+                -- Apply the induction hypothesis
+                -- to a path starting at y is not
+                -- an entry path; instead induct
+                -- on the tail with entry := y and
+                -- prepend x to the prefix found.
+                obtain ⟨pre, hpre, hprehead,
+                  hprelast, hpresub⟩ :=
+                  ih y hrest rfl hm'
+                cases pre with
+                | nil => simp at hprehead
+                | cons z zs =>
+                    simp at hprehead
+                    subst hprehead
+                    refine ⟨x :: z :: zs,
+                      .step hedge hpre, hhead,
+                      hprelast, ?_⟩
+                    intro w hw
+                    rcases List.mem_cons.mp hw
+                      with rfl | hw
+                    · exact List.mem_cons_self
+                    · exact List.mem_cons_of_mem x
+                        (hpresub w hw)
+
+/-- Dominance is transitive: if `d`
+    dominates `m` and `m` dominates `n`, then
+    `d` dominates `n` — a path to `n`
+    contains `m`, its prefix to `m` is an
+    entry path to `m` and so contains `d`,
+    and the prefix's blocks are in the path. -/
+theorem dominates_trans {g : DomCFG}
+    {entry d m n : Nat}
+    (hdm : Dominates g entry d m)
+    (hmn : Dominates g entry m n) :
+    Dominates g entry d n := by
+  intro path hpath hhead hlast
+  have hm : m ∈ path :=
+    hmn path hpath hhead hlast
+  obtain ⟨pre, hpre, hprehead, hprelast,
+    hpresub⟩ :=
+    cfgPath_prefix_to entry path hpath hhead hm
+  exact hpresub d
+    (hdm pre hpre hprehead hprelast)
+
+/-- Strict dominance: dominates and is not
+    the block itself. -/
+def StrictDominates (g : DomCFG)
+    (entry d n : Nat) : Prop :=
+  Dominates g entry d n ∧ d ≠ n
+
+/-- The immediate dominator, characterised:
+    a strict dominator that every other
+    strict dominator dominates.  Uniqueness
+    is the standard consequence; existence
+    on reachable blocks is what the
+    Lengauer–Tarjan / Cooper–Harvey–Kennedy
+    algorithms compute and is not mechanized
+    here. -/
+def IsIdom (g : DomCFG) (entry d n : Nat) :
+    Prop :=
+  StrictDominates g entry d n ∧
+    ∀ d', StrictDominates g entry d' n →
+      Dominates g entry d' d
+
+/-- The dominance frontier of `d`: blocks
+    `n` where `d`'s dominance stops — `d`
+    dominates a predecessor of `n` but does
+    not strictly dominate `n`.  Cytron et
+    al.'s definition; phi-functions for a
+    variable defined in `d` go at frontier
+    blocks. -/
+def DomFrontier (g : DomCFG) (entry d n : Nat) :
+    Prop :=
+  (∃ p, (p, n) ∈ g ∧
+    Dominates g entry d p) ∧
+  ¬ StrictDominates g entry d n
+
+/-- A join block with one predecessor inside
+    `d`'s region and `d` not strictly
+    dominating the join is in the frontier:
+    the exact situation that forces a phi.
+    Stated as the definition unfolded, so
+    phi placement can cite it. -/
+theorem domFrontier_of_join {g : DomCFG}
+    {entry d p n : Nat}
+    (hedge : (p, n) ∈ g)
+    (hdp : Dominates g entry d p)
+    (hnot : ¬ StrictDominates g entry d n) :
+    DomFrontier g entry d n :=
+  ⟨⟨p, hedge, hdp⟩, hnot⟩
+
+/-- If `d` strictly dominates `n`, `n` is
+    not in `d`'s frontier: inside the region,
+    no phi is needed for `d`'s definitions,
+    the renaming stack already says which
+    version reaches. -/
+theorem not_domFrontier_of_strict {g : DomCFG}
+    {entry d n : Nat}
+    (h : StrictDominates g entry d n) :
+    ¬ DomFrontier g entry d n :=
+  fun hf => hf.2 h
+
+/-- Renaming state for one register: the
+    next fresh version counter and the stack
+    of versions currently in scope, innermost
+    first. -/
+structure RenameState where
+  counter : Nat
+  stack : List Nat
+  deriving DecidableEq, Repr
+
+/-- Define the register: mint the counter as
+    the new version, push it, advance the
+    counter.  Returns the version and the new
+    state. -/
+def renameDefine (s : RenameState) :
+    Nat × RenameState :=
+  (s.counter,
+    ⟨s.counter + 1, s.counter :: s.stack⟩)
+
+/-- The version a use sees: the top of the
+    stack, or version 0 (the undefined/entry
+    version) when nothing is in scope. -/
+def renameUse (s : RenameState) : Nat :=
+  s.stack.head?.getD 0
+
+/-- Leave a dominator-tree subtree: pop the
+    versions pushed inside it. -/
+def renamePop (s : RenameState) (k : Nat) :
+    RenameState :=
+  ⟨s.counter, s.stack.drop k⟩
+
+/-- A definition mints exactly the counter,
+    and afterwards a use sees that version:
+    the def-use link renaming exists to
+    create. -/
+theorem renameUse_after_define
+    (s : RenameState) :
+    renameUse (renameDefine s).2 =
+      (renameDefine s).1 := by
+  simp [renameDefine, renameUse]
+
+/-- Versions are fresh: the counter strictly
+    grows at every definition, so a version
+    minted later is larger than every version
+    minted before — single assignment, as a
+    number. -/
+theorem renameDefine_counter_grows
+    (s : RenameState) :
+    s.counter < (renameDefine s).2.counter := by
+  simp [renameDefine]
+
+/-- Two definitions in sequence mint distinct
+    versions, the second larger. -/
+theorem renameDefine_twice_distinct
+    (s : RenameState) :
+    (renameDefine s).1 <
+      (renameDefine (renameDefine s).2).1 := by
+  simp [renameDefine]
+
+/-- Popping the version a definition pushed
+    restores exactly the enclosing stack:
+    uses after the subtree see the version
+    they saw before it.  The counter does not
+    rewind — freshness is global, scope is
+    local. -/
+theorem renamePop_define (s : RenameState) :
+    (renamePop (renameDefine s).2 1).stack =
+      s.stack ∧
+    (renamePop (renameDefine s).2 1).counter =
+      s.counter + 1 := by
+  simp [renameDefine, renamePop]
+
+/-- A use with nothing in scope reads the
+    entry version 0, which is where a phi at
+    the entry merge gets its undefined
+    incoming value. -/
+theorem renameUse_empty (c : Nat) :
+    renameUse ⟨c, []⟩ = 0 := by
+  simp [renameUse]
+
+/-- Example: define, define, pop, use — the
+    use sees the first version again, and the
+    two minted versions are 0 then 1. -/
+example :
+    let s0 : RenameState := ⟨0, []⟩
+    let (v1, s1) := renameDefine s0
+    let (v2, s2) := renameDefine s1
+    v1 = 0 ∧ v2 = 1 ∧
+      renameUse s2 = 1 ∧
+      renameUse (renamePop s2 1) = 0 := by
+  decide
+
+/-- Example: in the diamond graph
+    0→1, 0→2, 1→3, 2→3, block 1 does not
+    dominate the join 3 (path 0,2,3 avoids
+    it), so 3 is in 1's dominance frontier
+    and a variable defined in 1 needs a phi
+    at 3. -/
+example :
+    DomFrontier [(0, 1), (0, 2), (1, 3), (2, 3)]
+      0 1 3 := by
+  constructor
+  · exact ⟨1, by simp, dominates_self _ _ _⟩
+  · intro hstrict
+    have hmem := hstrict.1 [0, 2, 3]
+      (.step (by simp)
+        (.step (by simp) (.single 3)))
+      rfl rfl
+    simp at hmem
+
 
 end XPhageCore
