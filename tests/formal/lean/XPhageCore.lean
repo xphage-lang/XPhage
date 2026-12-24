@@ -48296,4 +48296,680 @@ theorem multilineCorpus_colour_has_escape :
       '\u001b' ∈ s.toList := by
   decide
 
+/- ── Diagnostic renderer: the universal
+     strip-ANSI theorem ──
+
+   The colour and multi-line sections above pinned
+   strip-ANSI(colour) = plain on two five-program
+   corpora: a corpus differential, not a proof over
+   all inputs.  This section takes that one property
+   from corpus to theorem.  The renderer is modelled
+   as a function diagFormat over a diagnostic record
+   and a source-line bundle, mirroring the real
+   format_diagnostic (compiler/xphage_sema/src/
+   diagnostic.cpp) piece by piece: severity word and
+   colour per severity (error/warning/note/help),
+   optional [code], bold message, location line with
+   <unknown> for an empty file, primary snippet
+   (point span: underline at the column; multi-line
+   span: first line underlined to end of line, a ...
+   marker when whole lines are skipped, last line
+   underlined to the exclusive end column, with the
+   end_col-unset tail trimmed to the last non-space
+   character), secondary location, label and snippet
+   with - markers, and the green help line.  Colour
+   enters only as ECMA-48 SGR sequences (ESC [ params
+   m: severity colour, bold, reset, help green) at
+   exactly the places the C++ inserts them, and the
+   plain rendering is the same function with colour
+   off, which is how the C++ is written too (empty
+   colour/reset/bold strings).
+
+   The theorem diagStripAnsi_format_colour is
+   universally quantified over the record and the
+   source bundle: every severity, code, message,
+   file, line, column, underline length, span shape
+   (point or multi-line, adjacent or skipping,
+   any end column), secondary shape, label, help
+   text and source text, provided the plain text
+   fields carry no ESC byte.  That hypothesis is
+   real: a message or source line containing a raw
+   ESC [ ... m sequence would be eaten by any ANSI
+   stripper, the regex in the corpus checks
+   included, so the property is false without it.
+   diagStripAnsi removes ESC [ params m sequences;
+   on renderings whose plain text is ESC-free every
+   ESC begins such a sequence, which is exactly the
+   domain where it agrees with the regex strip the
+   differential checks run.
+
+   The model is tied to the compiler, not left as a
+   toy: tests/formal/check_renderer_behaviour.py
+   (in make check-formal) constructs Diagnostic
+   values over a 10,240-point grid -- all four
+   severities including Note and Help, which no
+   emission site produces as a diagnostic severity
+   today, empty/present code and message, point and
+   multi-line spans, present/absent source, empty/
+   present file, four secondary shapes, help absent/
+   present -- renders each through the real C++
+   format_diagnostic (tests/formal/diag_driver.cpp),
+   and compares plain and colour byte for byte
+   against a mirror transcribing diagFormat, plus
+   the regex strip property on every grid point.
+   Two shapes from that grid are also pinned below
+   as Lean examples, so the model, the mirror and
+   the C++ are pinned to the same bytes.  The grid
+   is finite: model-equals-C++ is a differential,
+   the universal quantification is over the model.
+
+   Primary sources for the shape.  ECMA-48 /
+   ISO/IEC 6429 -- SGR (Select Graphic Rendition)
+   is the CSI ... m control function that sets
+   display attributes, reset by SGR 0; colour as
+   in-band sequences over the same text is that
+   standard's design.  The Clang Compiler User's
+   Manual (-fcolor-diagnostics) -- colour
+   highlights parts of the same diagnostic text,
+   on by default only for a colour-capable
+   terminal.  Maranget, JFP 2007, and Leroy,
+   CACM 2009, cited above -- diagnostics as
+   specified behaviour, refinement by differential
+   testing.  The renderer, model and grid are this
+   project's own; no code copied.
+
+   Honest scope.  Suggested replacements are not
+   rendered by format_diagnostic and are not in the
+   model.  The theorem says colour never changes
+   the text; it does not say any diagnostic is
+   emitted where it should be, that spans are
+   correct, or that the C++ renderer equals the
+   model off the grid.  No whole-language or
+   Rust-level claim is made; the limitations
+   section stays. -/
+
+def diagEscFree (xs : List Char) : Prop := '\u001b' ∉ xs
+
+theorem diagEscFree_append {xs ys : List Char}
+    (hx : diagEscFree xs) (hy : diagEscFree ys) :
+    diagEscFree (xs ++ ys) := by
+  intro hm
+  simp only [List.mem_append] at hm
+  rcases hm with hm | hm
+  · exact hx hm
+  · exact hy hm
+
+theorem diagEscFree_cons {c : Char} {xs : List Char}
+    (hc : c ≠ '\u001b') (hx : diagEscFree xs) :
+    diagEscFree (c :: xs) := by
+  intro hm
+  simp only [List.mem_cons] at hm
+  rcases hm with hm | hm
+  · exact hc hm.symm
+  · exact hx hm
+
+theorem diagEscFree_nil : diagEscFree [] := by
+  intro hm; cases hm
+
+theorem diagEscFree_replicate {c : Char} (hc : c ≠ '\u001b')
+    (n : Nat) : diagEscFree (List.replicate n c) := by
+  intro hm
+  have := List.eq_of_mem_replicate hm
+  exact hc this.symm
+
+def diagIsSgrParam (c : Char) : Bool := c.isDigit || c == ';'
+
+def diagDropParams : List Char -> List Char
+  | [] => []
+  | c :: rest => if c = 'm' then rest
+                 else if diagIsSgrParam c then diagDropParams rest
+                 else c :: rest
+
+def diagDropSgr : List Char -> List Char
+  | [] => []
+  | c :: rest => if c = '[' then diagDropParams rest else c :: rest
+
+theorem diagDropParams_length_le :
+    ∀ xs, (diagDropParams xs).length ≤ xs.length
+  | [] => by simp [diagDropParams]
+  | c :: rest => by
+      simp only [diagDropParams]
+      split
+      · simp
+      · split
+        · have h := diagDropParams_length_le rest; simp; omega
+        · simp
+
+theorem diagDropSgr_length_le :
+    ∀ xs, (diagDropSgr xs).length ≤ xs.length
+  | [] => by simp [diagDropSgr]
+  | c :: rest => by
+      simp only [diagDropSgr]
+      split
+      · have h := diagDropParams_length_le rest; simp; omega
+      · simp
+
+def diagStripAnsi : List Char -> List Char
+  | [] => []
+  | c :: rest => if c = '\u001b' then diagStripAnsi (diagDropSgr rest)
+                 else c :: diagStripAnsi rest
+termination_by xs => xs.length
+decreasing_by
+  · have h := diagDropSgr_length_le rest; simp; omega
+  · simp
+
+theorem diagStripAnsi_cons_ne {c : Char} (h : c ≠ '\u001b')
+    (rest : List Char) :
+    diagStripAnsi (c :: rest) = c :: diagStripAnsi rest := by
+  simp [diagStripAnsi, h]
+
+theorem diagStripAnsi_nil :
+    diagStripAnsi ([] : List Char) = [] := by
+  simp [diagStripAnsi]
+
+theorem diagStripAnsi_append_escFree :
+    ∀ {xs ys : List Char}, diagEscFree xs ->
+      diagStripAnsi (xs ++ ys) = xs ++ diagStripAnsi ys
+  | [], _, _ => by simp only [List.nil_append]
+  | c :: xs, ys, h => by
+      have hc : c ≠ '\u001b' := by
+        intro he; apply h; simp [he]
+      have hx : diagEscFree xs :=
+        fun hm => h (List.mem_cons_of_mem c hm)
+      simp only [List.cons_append]
+      rw [diagStripAnsi_cons_ne hc,
+        diagStripAnsi_append_escFree hx]
+
+theorem diagStripAnsi_escFree {xs : List Char}
+    (h : diagEscFree xs) : diagStripAnsi xs = xs := by
+  have h2 := diagStripAnsi_append_escFree (ys := []) h
+  simp only [List.append_nil] at h2
+  rw [h2, show diagStripAnsi ([] : List Char) = [] by
+    simp [diagStripAnsi], List.append_nil]
+
+def diagDigitChar (n : Nat) : Char :=
+  match n % 10 with
+  | 0 => '0' | 1 => '1' | 2 => '2' | 3 => '3' | 4 => '4'
+  | 5 => '5' | 6 => '6' | 7 => '7' | 8 => '8' | _ => '9'
+
+theorem diagDigitChar_ne_esc (n : Nat) :
+    diagDigitChar n ≠ '\u001b' := by
+  unfold diagDigitChar
+  split <;> decide
+
+def diagDigitsFuel : Nat -> Nat -> List Char
+  | 0, _ => []
+  | fuel + 1, n =>
+      if n < 10 then [diagDigitChar n]
+      else diagDigitsFuel fuel (n / 10) ++
+        [diagDigitChar (n % 10)]
+
+def diagDigits (n : Nat) : List Char :=
+  diagDigitsFuel (n + 1) n
+
+theorem diagEscFree_digitsFuel :
+    ∀ fuel n, diagEscFree (diagDigitsFuel fuel n)
+  | 0, _ => by
+      simp only [diagDigitsFuel]; intro hm; cases hm
+  | fuel + 1, n => by
+      simp only [diagDigitsFuel]
+      split
+      · intro hm
+        simp only [List.mem_cons] at hm
+        rcases hm with hm | hm
+        · exact diagDigitChar_ne_esc n hm.symm
+        · cases hm
+      · intro hm
+        simp only [List.mem_append, List.mem_cons] at hm
+        rcases hm with hm | hm
+        · exact diagEscFree_digitsFuel fuel (n / 10) hm
+        · rcases hm with hm | hm
+          · exact diagDigitChar_ne_esc (n % 10) hm.symm
+          · cases hm
+
+theorem diagEscFree_digits (n : Nat) :
+    diagEscFree (diagDigits n) :=
+  diagEscFree_digitsFuel _ _
+
+inductive DiagSeverity where
+  | error | warning | note | help
+deriving DecidableEq, Repr
+
+def diagSeverityStr : DiagSeverity -> List Char
+  | .error => "error".toList
+  | .warning => "warning".toList
+  | .note => "note".toList
+  | .help => "help".toList
+
+theorem diagEscFree_severityStr (s : DiagSeverity) :
+    diagEscFree (diagSeverityStr s) := by
+  cases s <;> unfold diagSeverityStr diagEscFree <;> decide
+
+def diagSgr (params : String) : List Char :=
+  '\u001b' :: '[' :: params.toList ++ ['m']
+
+def diagSeverityColor : DiagSeverity -> List Char
+  | .error => diagSgr "1;31"
+  | .warning => diagSgr "1;33"
+  | .note => diagSgr "1;36"
+  | .help => diagSgr "1;32"
+
+theorem diagStripAnsi_severityColor_append
+    (s : DiagSeverity) (rest : List Char) :
+    diagStripAnsi (diagSeverityColor s ++ rest) =
+      diagStripAnsi rest := by
+  cases s <;>
+    simp [diagSeverityColor, diagSgr, diagStripAnsi,
+      diagDropSgr, diagDropParams, diagIsSgrParam]
+
+theorem diagStripAnsi_reset_append (rest : List Char) :
+    diagStripAnsi (diagSgr "0" ++ rest) =
+      diagStripAnsi rest := by
+  simp [diagSgr, diagStripAnsi, diagDropSgr,
+    diagDropParams, diagIsSgrParam]
+
+theorem diagStripAnsi_bold_append (rest : List Char) :
+    diagStripAnsi (diagSgr "1" ++ rest) =
+      diagStripAnsi rest := by
+  simp [diagSgr, diagStripAnsi, diagDropSgr,
+    diagDropParams, diagIsSgrParam]
+
+structure DiagSpan where
+  line : Nat
+  col : Nat
+  file : List Char
+  endLine : Nat
+  endCol : Nat
+deriving DecidableEq, Repr
+
+def diagSpanLastLine (span : DiagSpan) : Nat :=
+  if span.endLine > span.line then span.endLine else span.line
+
+structure DiagRecord where
+  code : List Char
+  severity : DiagSeverity
+  message : List Char
+  span : DiagSpan
+  underlineLen : Nat
+  hasSecondary : Bool
+  secondarySpan : DiagSpan
+  secondaryLabel : List Char
+  help : Option (List Char)
+deriving DecidableEq, Repr
+
+structure DiagSourceLines where
+  primaryFirst : List Char
+  primaryLast : List Char
+  secondaryFirst : List Char
+  secondaryLast : List Char
+deriving DecidableEq, Repr
+
+def diagMakeUnderline (col len gutter : Nat) (marker : Char) :
+    List Char :=
+  List.replicate gutter ' ' ++ " | ".toList ++
+    List.replicate col ' ' ++ List.replicate len marker
+
+theorem diagEscFree_makeUnderline {marker : Char}
+    (hm : marker ≠ '\u001b') (col len gutter : Nat) :
+    diagEscFree (diagMakeUnderline col len gutter marker) := by
+  unfold diagMakeUnderline
+  exact diagEscFree_append
+    (diagEscFree_append
+      (diagEscFree_append
+        (diagEscFree_replicate (by decide) _)
+        (show diagEscFree " | ".toList from by unfold diagEscFree; decide))
+      (diagEscFree_replicate (by decide) _))
+    (diagEscFree_replicate hm _)
+
+def diagGutter (span : DiagSpan) (multi : Bool) : Nat :=
+  if multi then
+    max (diagDigits span.line).length
+      (diagDigits (diagSpanLastLine span)).length
+  else (diagDigits span.line).length
+
+def diagPad (gutter n : Nat) : List Char :=
+  List.replicate (gutter - (diagDigits n).length) ' ' ++
+    diagDigits n
+
+theorem diagEscFree_pad (gutter n : Nat) :
+    diagEscFree (diagPad gutter n) :=
+  diagEscFree_append
+    (diagEscFree_replicate (by decide) _)
+    (diagEscFree_digits _)
+
+def diagCol0 (span : DiagSpan) : Nat :=
+  if span.col > 0 then span.col - 1 else 0
+
+def diagToEol (span : DiagSpan) (first : List Char) : Nat :=
+  if diagCol0 span < first.length then
+    first.length - diagCol0 span
+  else 1
+
+def diagTail (span : DiagSpan) (last : List Char) : Nat :=
+  if span.endCol > 1 then span.endCol - 1
+  else
+    let t := (last.reverse.dropWhile
+      (fun c => c = ' ' || c = '\t')).length
+    if t = 0 then 1 else t
+
+def diagRenderSnippet (span : DiagSpan) (underlineLen : Nat)
+    (marker : Char) (first last color reset : List Char) :
+    List Char :=
+  if first = [] then []
+  else
+    let multi := span.line < span.endLine && last ≠ []
+    let gutter := diagGutter span multi
+    List.replicate gutter ' ' ++ " |\n".toList ++
+    diagPad gutter span.line ++ " | ".toList ++ first ++
+    "\n".toList ++
+    (if span.line < span.endLine ∧ last ≠ [] then
+      color ++
+        diagMakeUnderline (diagCol0 span)
+          (diagToEol span first) gutter marker ++
+        reset ++ "\n".toList ++
+        (if diagSpanLastLine span > span.line + 1 then
+          List.replicate gutter ' ' ++ " ...\n".toList
+         else []) ++
+        diagPad gutter (diagSpanLastLine span) ++
+        " | ".toList ++ last ++ "\n".toList ++
+        color ++
+          diagMakeUnderline 0 (diagTail span last)
+            gutter marker ++
+          reset ++ "\n".toList
+     else
+      color ++
+        diagMakeUnderline (diagCol0 span) underlineLen
+          gutter marker ++
+        reset ++ "\n".toList) ++
+    List.replicate gutter ' ' ++ " |\n".toList
+
+set_option linter.unusedSimpArgs false in
+theorem diagStripAnsi_renderSnippet_append
+    (span : DiagSpan) (underlineLen : Nat)
+    {marker : Char} (hm : marker ≠ '\u001b')
+    {first last : List Char}
+    (hfirst : diagEscFree first) (hlast : diagEscFree last)
+    (s : DiagSeverity) (rest : List Char) :
+    diagStripAnsi
+        (diagRenderSnippet span underlineLen marker first last
+          (diagSeverityColor s) (diagSgr "0") ++ rest) =
+      diagRenderSnippet span underlineLen marker first last
+          [] [] ++ diagStripAnsi rest := by
+  by_cases hf : first = []
+  · simp [diagRenderSnippet, hf]
+  · by_cases hmulti : span.line < span.endLine ∧ last ≠ []
+    · simp only [diagRenderSnippet, hf, ite_eq_left hmulti]
+      by_cases hskip : diagSpanLastLine span > span.line + 1
+      · simp [hskip, diagStripAnsi_append_escFree,
+          diagStripAnsi_severityColor_append,
+          diagStripAnsi_reset_append, diagEscFree_append,
+          diagEscFree_replicate, diagEscFree_pad,
+          diagEscFree_makeUnderline hm, hfirst, hlast,
+          diagStripAnsi_cons_ne, List.append_assoc,
+          show (' ' ≠ '\u001b') from by decide,
+          show ('|' ≠ '\u001b') from by decide,
+          show ('\n' ≠ '\u001b') from by decide,
+          show ('.' ≠ '\u001b') from by decide]
+      · simp [hskip, diagStripAnsi_append_escFree,
+          diagStripAnsi_severityColor_append,
+          diagStripAnsi_reset_append, diagEscFree_append,
+          diagEscFree_replicate, diagEscFree_pad,
+          diagEscFree_makeUnderline hm, hfirst, hlast,
+          diagStripAnsi_cons_ne, List.append_assoc,
+          show (' ' ≠ '\u001b') from by decide,
+          show ('|' ≠ '\u001b') from by decide,
+          show ('\n' ≠ '\u001b') from by decide,
+          show ('.' ≠ '\u001b') from by decide]
+    · simp only [diagRenderSnippet, hf, ite_eq_right hmulti]
+      simp [
+        diagStripAnsi_append_escFree,
+        diagStripAnsi_severityColor_append,
+        diagStripAnsi_reset_append, diagEscFree_append,
+        diagEscFree_replicate, diagEscFree_pad,
+        diagEscFree_makeUnderline hm, hfirst, hlast,
+        diagStripAnsi_cons_ne, List.append_assoc,
+        show (' ' ≠ '\u001b') from by decide,
+        show ('|' ≠ '\u001b') from by decide,
+        show ('\n' ≠ '\u001b') from by decide]
+
+theorem diagStripAnsi_renderSnippet
+    (span : DiagSpan) (underlineLen : Nat)
+    {marker : Char} (hm : marker ≠ '\u001b')
+    {first last : List Char}
+    (hfirst : diagEscFree first) (hlast : diagEscFree last)
+    (s : DiagSeverity) :
+    diagStripAnsi
+        (diagRenderSnippet span underlineLen marker first last
+          (diagSeverityColor s) (diagSgr "0")) =
+      diagRenderSnippet span underlineLen marker first last
+          [] [] := by
+  have h := diagStripAnsi_renderSnippet_append span underlineLen
+    hm hfirst hlast s []
+  simpa [diagStripAnsi_nil] using h
+
+
+def diagFileOrUnknown (file : List Char) : List Char :=
+  if file = [] then "<unknown>".toList else file
+
+theorem diagEscFree_fileOrUnknown {file : List Char}
+    (h : diagEscFree file) :
+    diagEscFree (diagFileOrUnknown file) := by
+  unfold diagFileOrUnknown
+  split
+  · unfold diagEscFree; decide
+  · exact h
+
+def diagCodeBracket (code : List Char) : List Char :=
+  if code = [] then [] else "[".toList ++ code ++ "]".toList
+
+theorem diagEscFree_codeBracket {code : List Char}
+    (h : diagEscFree code) :
+    diagEscFree (diagCodeBracket code) := by
+  unfold diagCodeBracket
+  split
+  · intro hm; cases hm
+  · exact diagEscFree_append
+      (diagEscFree_append
+        (show diagEscFree "[".toList from by unfold diagEscFree; decide) h)
+      (show diagEscFree "]".toList from by unfold diagEscFree; decide)
+
+def diagLabelParen (label : List Char) : List Char :=
+  if label = [] then []
+  else " (".toList ++ label ++ ")".toList
+
+theorem diagEscFree_labelParen {label : List Char}
+    (h : diagEscFree label) :
+    diagEscFree (diagLabelParen label) := by
+  unfold diagLabelParen
+  split
+  · intro hm; cases hm
+  · exact diagEscFree_append
+      (diagEscFree_append
+        (show diagEscFree " (".toList from by unfold diagEscFree; decide) h)
+      (show diagEscFree ")".toList from by unfold diagEscFree; decide)
+
+def diagFormat (d : DiagRecord) (src : DiagSourceLines)
+    (useColor : Bool) : List Char :=
+  (if useColor then diagSeverityColor d.severity else []) ++
+  diagSeverityStr d.severity ++ diagCodeBracket d.code ++
+  (if useColor then diagSgr "0" else []) ++
+  (if useColor then diagSgr "1" else []) ++
+  ": ".toList ++ d.message ++
+  (if useColor then diagSgr "0" else []) ++ "\n".toList ++
+  "  --> ".toList ++ diagFileOrUnknown d.span.file ++
+  ":".toList ++ diagDigits d.span.line ++ ":".toList ++
+  diagDigits d.span.col ++ "\n".toList ++
+  diagRenderSnippet d.span d.underlineLen '^'
+    src.primaryFirst src.primaryLast
+    (if useColor then diagSeverityColor d.severity else [])
+    (if useColor then diagSgr "0" else []) ++
+  (if d.hasSecondary then
+    "  --> ".toList ++
+    diagFileOrUnknown d.secondarySpan.file ++ ":".toList ++
+    diagDigits d.secondarySpan.line ++ ":".toList ++
+    diagDigits d.secondarySpan.col ++
+    diagLabelParen d.secondaryLabel ++ "\n".toList ++
+    diagRenderSnippet d.secondarySpan 1 '-'
+      src.secondaryFirst src.secondaryLast
+      (if useColor then diagSeverityColor d.severity else [])
+      (if useColor then diagSgr "0" else [])
+   else []) ++
+  (match d.help with
+   | some h =>
+      "  = ".toList ++
+      (if useColor then diagSeverityColor .help else []) ++
+      "help".toList ++
+      (if useColor then diagSgr "0" else []) ++
+      ": ".toList ++ h ++ "\n".toList
+   | none => [])
+
+set_option linter.unusedSimpArgs false in
+/-- The universal strip theorem: for every diagnostic
+    record and every source-line bundle whose plain text
+    fields carry no ESC byte, stripping ANSI SGR
+    sequences from the colour rendering gives exactly
+    the plain rendering.  All four severities, empty or
+    present code, point or multi-line primary and
+    secondary spans (adjacent or with skipped lines,
+    any end column), secondary present or absent, any
+    label, help present or absent, any file names, line
+    and column numbers, underline lengths and source
+    text are covered: they are universally quantified,
+    not a corpus. -/
+theorem diagStripAnsi_format_colour
+    (d : DiagRecord) (src : DiagSourceLines)
+    (hcode : diagEscFree d.code)
+    (hmessage : diagEscFree d.message)
+    (hfile : diagEscFree d.span.file)
+    (hsfile : diagEscFree d.secondarySpan.file)
+    (hlabel : diagEscFree d.secondaryLabel)
+    (hhelp : ∀ h, d.help = some h -> diagEscFree h)
+    (hpf : diagEscFree src.primaryFirst)
+    (hpl : diagEscFree src.primaryLast)
+    (hsf : diagEscFree src.secondaryFirst)
+    (hsl : diagEscFree src.secondaryLast) :
+    diagStripAnsi (diagFormat d src true) =
+      diagFormat d src false := by
+  cases hsec : d.hasSecondary <;>
+    cases hhelpCase : d.help with
+    | none =>
+      simp [diagFormat, hsec, hhelpCase,
+        diagStripAnsi_append_escFree,
+        diagStripAnsi_severityColor_append,
+        diagStripAnsi_reset_append,
+        diagStripAnsi_bold_append,
+        diagStripAnsi_renderSnippet_append (marker := '^')
+          _ _ (by decide) hpf hpl,
+        diagStripAnsi_renderSnippet_append (marker := '-')
+          _ _ (by decide) hsf hsl,
+        diagStripAnsi_renderSnippet (marker := '^')
+          _ _ (by decide) hpf hpl,
+        diagStripAnsi_renderSnippet (marker := '-')
+          _ _ (by decide) hsf hsl,
+        diagEscFree_severityStr, diagEscFree_codeBracket hcode,
+        diagEscFree_fileOrUnknown hfile,
+        diagEscFree_fileOrUnknown hsfile,
+        diagEscFree_labelParen hlabel, diagEscFree_digits,
+        hmessage, diagStripAnsi_cons_ne, diagStripAnsi_nil,
+        List.append_assoc,
+        show (' ' ≠ '\u001b') from by decide,
+        show ('-' ≠ '\u001b') from by decide,
+        show ('>' ≠ '\u001b') from by decide,
+        show (':' ≠ '\u001b') from by decide,
+        show ('\n' ≠ '\u001b') from by decide,
+        show ('=' ≠ '\u001b') from by decide,
+        show ('h' ≠ '\u001b') from by decide,
+        show ('e' ≠ '\u001b') from by decide,
+        show ('l' ≠ '\u001b') from by decide,
+        show ('p' ≠ '\u001b') from by decide]
+    | some h =>
+      have hh : diagEscFree h := hhelp h hhelpCase
+      simp [diagFormat, hsec, hhelpCase,
+        diagStripAnsi_append_escFree,
+        diagStripAnsi_severityColor_append,
+        diagStripAnsi_reset_append,
+        diagStripAnsi_bold_append,
+        diagStripAnsi_renderSnippet_append (marker := '^')
+          _ _ (by decide) hpf hpl,
+        diagStripAnsi_renderSnippet_append (marker := '-')
+          _ _ (by decide) hsf hsl,
+        diagStripAnsi_renderSnippet (marker := '^')
+          _ _ (by decide) hpf hpl,
+        diagStripAnsi_renderSnippet (marker := '-')
+          _ _ (by decide) hsf hsl,
+        diagEscFree_severityStr, diagEscFree_codeBracket hcode,
+        diagEscFree_fileOrUnknown hfile,
+        diagEscFree_fileOrUnknown hsfile,
+        diagEscFree_labelParen hlabel, diagEscFree_digits,
+        hmessage, hh, diagStripAnsi_cons_ne, diagStripAnsi_nil,
+        List.append_assoc,
+        show (' ' ≠ '\u001b') from by decide,
+        show ('-' ≠ '\u001b') from by decide,
+        show ('>' ≠ '\u001b') from by decide,
+        show (':' ≠ '\u001b') from by decide,
+        show ('\n' ≠ '\u001b') from by decide,
+        show ('=' ≠ '\u001b') from by decide,
+        show ('h' ≠ '\u001b') from by decide,
+        show ('e' ≠ '\u001b') from by decide,
+        show ('l' ≠ '\u001b') from by decide,
+        show ('p' ≠ '\u001b') from by decide]
+
+/-- The decimal rendering really is decimal, so the
+    location and gutter numbers in the model are the
+    numbers the C++ prints. -/
+theorem diagDigits_examples :
+    diagDigits 0 = "0".toList ∧
+    diagDigits 42 = "42".toList ∧
+    diagDigits 1007 = "1007".toList := by
+  decide
+
+/-- A Note diagnostic with no code and no file,
+    pinned byte for byte in both renderings; the
+    same shape is a grid point of
+    check_renderer_behaviour.py, where the real C++
+    renderer produces exactly these bytes.  Note is
+    a severity no emission site produces today, so
+    only the constructed grid reaches it. -/
+theorem diagFormat_note_example :
+    diagFormat
+        ⟨[], .note, "heads up".toList,
+          ⟨1, 1, [], 0, 0⟩, 1, false,
+          ⟨0, 0, [], 0, 0⟩, [], none⟩
+        ⟨"x".toList, [], [], []⟩ false =
+      "note: heads up\n  --> <unknown>:1:1\n  |\n1 | x\n  | ^\n  |\n".toList ∧
+    diagFormat
+        ⟨[], .note, "heads up".toList,
+          ⟨1, 1, [], 0, 0⟩, 1, false,
+          ⟨0, 0, [], 0, 0⟩, [], none⟩
+        ⟨"x".toList, [], [], []⟩ true =
+      "\u001b[1;36mnote\u001b[0m\u001b[1m: heads up\u001b[0m\n  --> <unknown>:1:1\n  |\n1 | x\n\u001b[1;36m  | ^\u001b[0m\n  |\n".toList := by
+  refine ⟨?_, ?_⟩ <;> rfl
+
+set_option maxRecDepth 8192 in
+/-- A warning with a multi-line primary span
+    (skipped line), a multi-line secondary span
+    with label, and a help line, pinned byte for
+    byte in both renderings; likewise a grid point
+    of check_renderer_behaviour.py. -/
+theorem diagFormat_multiline_example :
+    diagFormat
+        ⟨"XP2001".toList, .warning, "boom `x`".toList,
+          ⟨2, 1, "main.xp".toList, 4, 11⟩, 1, true,
+          ⟨1, 1, "main.xp".toList, 3, 0⟩,
+          "declared here".toList,
+          some "try `y` instead".toList⟩
+        ⟨"pulse f() {".toList, "  return 1".toList,
+          "forge Point {".toList, "}".toList⟩ false =
+      "warning[XP2001]: boom `x`\n  --> main.xp:2:1\n  |\n2 | pulse f() {\n  | ^^^^^^^^^^^\n  ...\n4 |   return 1\n  | ^^^^^^^^^^\n  |\n  --> main.xp:1:1 (declared here)\n  |\n1 | forge Point {\n  | -------------\n  ...\n3 | }\n  | -\n  |\n  = help: try `y` instead\n".toList ∧
+    diagFormat
+        ⟨"XP2001".toList, .warning, "boom `x`".toList,
+          ⟨2, 1, "main.xp".toList, 4, 11⟩, 1, true,
+          ⟨1, 1, "main.xp".toList, 3, 0⟩,
+          "declared here".toList,
+          some "try `y` instead".toList⟩
+        ⟨"pulse f() {".toList, "  return 1".toList,
+          "forge Point {".toList, "}".toList⟩ true =
+      "\u001b[1;33mwarning[XP2001]\u001b[0m\u001b[1m: boom `x`\u001b[0m\n  --> main.xp:2:1\n  |\n2 | pulse f() {\n\u001b[1;33m  | ^^^^^^^^^^^\u001b[0m\n  ...\n4 |   return 1\n\u001b[1;33m  | ^^^^^^^^^^\u001b[0m\n  |\n  --> main.xp:1:1 (declared here)\n  |\n1 | forge Point {\n\u001b[1;33m  | -------------\u001b[0m\n  ...\n3 | }\n\u001b[1;33m  | -\u001b[0m\n  |\n  = \u001b[1;32mhelp\u001b[0m: try `y` instead\n".toList := by
+  refine ⟨?_, ?_⟩ <;> rfl
+
 end XPhageCore
