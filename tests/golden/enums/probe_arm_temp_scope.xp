@@ -1,0 +1,41 @@
+~link "core"
+
+// Regression: a temporary created inside a probe arm (the string
+// literal argument below) must be destroyed on the arm path, not
+// in the probe merge block. On the LLVM backend it was recorded
+// in the enclosing statement's temp scope and destroyed after the
+// probe, where the arm's SSA value does not dominate — probing a
+// None whose Some arm passed a string literal freed a garbage
+// pointer (the algo2 golden segfault). Both arms, both outcomes,
+// plus a scalar-subject probe for the non-enum path.
+
+pulse show(label: str, v: ref Vec<int>) {
+    beam f"{label} {v.len()}"
+}
+
+pulse maybe(flag: bool) -> Option<Vec<int>> {
+    if flag {
+        shadow v: Vec<int> = spawn Vec<int> { }
+        v.push(4)
+        return Option.Some(v)
+    }
+    return Option.None
+}
+
+pulse main() {
+    probe maybe(false) {
+        diverge Option.Some(path) -> show("first", path)
+        diverge Option.None -> beam "first none"
+    }
+    probe maybe(true) {
+        diverge Option.Some(path) -> show("second", path)
+        diverge Option.None -> beam "second none"
+    }
+    shadow n = 2
+    probe n {
+        diverge 1 -> beam f"one {n}"
+        diverge 2 -> beam "two"
+        diverge _ -> beam "other"
+    }
+    beam "done"
+}
