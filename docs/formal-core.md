@@ -1459,3 +1459,17 @@ backend implements).
   names, phi least upper bounds, executable-
   predecessor phis, def-use edges) in its own
   form, no code copied.
+- Andersen, "Program Analysis and
+  Specialization for the C Programming
+  Language", DIKU Technical Report 94/19,
+  1994 — inclusion-based points-to
+  constraints (address-of, copy, load,
+  store) and their least solution; the alias
+  core mechanizes that constraint layer and
+  its soundness bridge in its own form, no
+  code copied.
+- Steensgaard, "Points-to Analysis in Almost
+  Linear Time", *POPL* 1996 — unification
+  instead of inclusion; cited for the
+  precision trade the alias core declines,
+  keeping copy directed.

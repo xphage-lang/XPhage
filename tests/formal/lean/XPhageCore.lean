@@ -43145,4 +43145,395 @@ theorem frontDiagCodes_seams :
     frontDiagCodes.getLast? = some "XP3021" := by
   decide
 
+/- ── Alias analysis: Andersen points-to ──
+
+   The scheduling core above licences a load to
+   cross a store only when their locations are
+   literally different numbers.  Real programs
+   access memory through pointers, so the
+   licence needs an analysis that answers, for
+   two pointer expressions, whether they may
+   hold the same location.  This section
+   mechanizes the constraint layer of that
+   analysis: Andersen's inclusion-based
+   points-to constraints over abstract
+   locations, their least solution, and the
+   soundness bridge from "points-to sets are
+   disjoint" to "the concrete locations
+   differ" — the fact a scheduler, a LICM pass
+   or a load/store mover actually consumes.
+
+   Primary sources for the shape.  Andersen,
+   "Program Analysis and Specialization for
+   the C Programming Language", DIKU
+   Technical Report 94/19, 1994 — flow- and
+   context-insensitive inclusion constraints:
+   address-of seeds a points-to set, copy is
+   subset, load and store are conditional
+   subsets through the points-to set of the
+   dereferenced pointer, and the analysis is
+   the least solution of those constraints.
+   Steensgaard, "Points-to Analysis in Almost
+   Linear Time", POPL 1996 — the unification
+   alternative, cited for the precision trade:
+   inclusion keeps `pts q ⊆ pts p` directed,
+   where unification would merge the two sets
+   and lose the direction this section proves
+   things about.  Cousot & Cousot, POPL 1977,
+   cited above — a sound analysis
+   over-approximates the concrete behaviour,
+   which is the `PtSound` relation below.
+   Muchnick, 1997, cited above — alias
+   information as the licence for moving
+   loads past stores, the consumer named in
+   the scheduling section.  The constraint
+   forms follow Andersen; the mechanization,
+   naming and proofs are this project's own,
+   no code copied.
+
+   Honest scope.  This is the constraint and
+   soundness layer, not a solver: no worklist
+   algorithm is mechanized or proved to
+   compute the least solution, no heap
+   abstraction beyond abstract locations
+   named by naturals, no field sensitivity,
+   no context or flow sensitivity, and no
+   proof the real C++ backend runs this
+   analysis or that its pointers refine these
+   constraints.  What is proved is what a
+   solver must deliver: any solution is a
+   sound over-approximation, solutions are
+   closed under intersection so a least
+   solution exists, copy chains propagate
+   membership, and disjoint points-to sets
+   licence treating two accesses as touching
+   different locations.  No whole-language or
+   Rust-level claim is made; the limitations
+   section stays. -/
+
+/-- An abstract location: a variable whose
+    address is taken, or an allocation site.
+    Naturals name them, as registers and
+    locations are named throughout the core. -/
+abbrev AbsLoc := Nat
+
+/-- A points-to assignment: for each pointer
+    variable, the abstract locations it may
+    hold.  A predicate, not a list, so the
+    lattice of solutions is pointwise
+    implication. -/
+abbrev PointsTo := Nat → AbsLoc → Prop
+
+/-- Andersen's four constraint forms.
+    `addr p a` is `p = &a`; `copy p q` is
+    `p = q`; `load p q` is `p = *q`;
+    `store p q` is `*p = q`. -/
+inductive PtConstraint where
+  | addr (p : Nat) (a : AbsLoc)
+  | copy (p q : Nat)
+  | load (p q : Nat)
+  | store (p q : Nat)
+  deriving DecidableEq, Repr
+
+/-- What one constraint demands of a
+    points-to assignment.  Copy is inclusion,
+    directed — the Andersen choice against
+    Steensgaard unification.  Load and store
+    are conditional inclusions through every
+    location the dereferenced pointer may
+    hold. -/
+def PtHolds (pts : PointsTo) :
+    PtConstraint → Prop
+  | .addr p a => pts p a
+  | .copy p q => ∀ a, pts q a → pts p a
+  | .load p q =>
+      ∀ a, pts q a → ∀ b, pts a b → pts p b
+  | .store p q =>
+      ∀ a, pts p a → ∀ b, pts q b → pts a b
+
+/-- A solution of a constraint list: every
+    constraint holds. -/
+def PtSolution (pts : PointsTo)
+    (cs : List PtConstraint) : Prop :=
+  ∀ c ∈ cs, PtHolds pts c
+
+/-- The empty assignment solves a list with
+    no address-of seed only vacuously; the
+    full assignment always solves everything
+    — the trivial, uselessly imprecise end of
+    the lattice. -/
+theorem ptSolution_top (cs : List PtConstraint) :
+    PtSolution (fun _ _ => True) cs := by
+  intro c _
+  cases c <;> simp [PtHolds]
+
+/-- Solutions are closed under pointwise
+    intersection: the meet of two solutions
+    is a solution.  This is the step that
+    makes a least solution exist — intersect
+    all solutions — without mechanizing a
+    solver that computes it. -/
+theorem ptSolution_inter {pts₁ pts₂ : PointsTo}
+    {cs : List PtConstraint}
+    (h₁ : PtSolution pts₁ cs)
+    (h₂ : PtSolution pts₂ cs) :
+    PtSolution
+      (fun p a => pts₁ p a ∧ pts₂ p a) cs := by
+  intro c hc
+  have g₁ := h₁ c hc
+  have g₂ := h₂ c hc
+  cases c with
+  | addr p a => exact ⟨g₁, g₂⟩
+  | copy p q =>
+      intro a ha
+      exact ⟨g₁ a ha.1, g₂ a ha.2⟩
+  | load p q =>
+      intro a ha b hb
+      exact ⟨g₁ a ha.1 b hb.1,
+        g₂ a ha.2 b hb.2⟩
+  | store p q =>
+      intro a ha b hb
+      exact ⟨g₁ a ha.1 b hb.1,
+        g₂ a ha.2 b hb.2⟩
+
+/-- Pointwise refinement between assignments:
+    `pts₁` says no more than `pts₂`. -/
+def PtRefines (pts₁ pts₂ : PointsTo) : Prop :=
+  ∀ p a, pts₁ p a → pts₂ p a
+
+theorem ptRefines_refl (pts : PointsTo) :
+    PtRefines pts pts :=
+  fun _ _ h => h
+
+theorem ptRefines_trans {a b c : PointsTo}
+    (hab : PtRefines a b)
+    (hbc : PtRefines b c) :
+    PtRefines a c :=
+  fun p x h => hbc p x (hab p x h)
+
+/-- The intersection refines each side, so
+    iterating the meet only gains precision:
+    the least solution is the most precise
+    sound answer the constraints allow. -/
+theorem ptInter_refines_left
+    (pts₁ pts₂ : PointsTo) :
+    PtRefines (fun p a => pts₁ p a ∧ pts₂ p a)
+      pts₁ :=
+  fun _ _ h => h.1
+
+theorem ptInter_refines_right
+    (pts₁ pts₂ : PointsTo) :
+    PtRefines (fun p a => pts₁ p a ∧ pts₂ p a)
+      pts₂ :=
+  fun _ _ h => h.2
+
+/-- Membership propagates along a copy chain:
+    if `p = q` and `q = r` are constraints and
+    `r` may hold `a`, so may `p`.  Inclusion
+    is transitive because subset is. -/
+theorem ptCopy_chain {pts : PointsTo}
+    {cs : List PtConstraint} {p q r : Nat}
+    {a : AbsLoc}
+    (hsol : PtSolution pts cs)
+    (hpq : PtConstraint.copy p q ∈ cs)
+    (hqr : PtConstraint.copy q r ∈ cs)
+    (ha : pts r a) : pts p a :=
+  hsol _ hpq a (hsol _ hqr a ha)
+
+/-- An address-of seed is in the set, and a
+    copy of the seeded pointer inherits it:
+    the smallest end-to-end Andersen
+    derivation. -/
+theorem ptAddr_copy {pts : PointsTo}
+    {cs : List PtConstraint} {p q : Nat}
+    {a : AbsLoc}
+    (hsol : PtSolution pts cs)
+    (hseed : PtConstraint.addr q a ∈ cs)
+    (hcopy : PtConstraint.copy p q ∈ cs) :
+    pts p a :=
+  hsol _ hcopy a (hsol _ hseed)
+
+/-- A load through a pointer that may hold
+    `a` inherits everything stored in `a`:
+    the conditional inclusion, unfolded. -/
+theorem ptLoad_through {pts : PointsTo}
+    {cs : List PtConstraint} {p q : Nat}
+    {a b : AbsLoc}
+    (hsol : PtSolution pts cs)
+    (hload : PtConstraint.load p q ∈ cs)
+    (hq : pts q a) (ha : pts a b) :
+    pts p b :=
+  hsol _ hload a hq b ha
+
+/-- A store through a pointer that may hold
+    `a` writes into `a`'s set: after `*p = q`,
+    reading `a` may yield anything `q` held.
+    This is the constraint that makes alias
+    analysis conservative around stores. -/
+theorem ptStore_into {pts : PointsTo}
+    {cs : List PtConstraint} {p q : Nat}
+    {a b : AbsLoc}
+    (hsol : PtSolution pts cs)
+    (hstore : PtConstraint.store p q ∈ cs)
+    (hp : pts p a) (hq : pts q b) :
+    pts a b :=
+  hsol _ hstore a hp b hq
+
+/-- Two pointers may alias when some abstract
+    location is in both points-to sets. -/
+def MayAlias (pts : PointsTo) (p q : Nat) :
+    Prop :=
+  ∃ a, pts p a ∧ pts q a
+
+theorem mayAlias_symm {pts : PointsTo}
+    {p q : Nat} (h : MayAlias pts p q) :
+    MayAlias pts q p := by
+  obtain ⟨a, hp, hq⟩ := h
+  exact ⟨a, hq, hp⟩
+
+/-- A pointer with a non-empty set may alias
+    itself — reflexivity needs a witness,
+    unlike the concrete relation. -/
+theorem mayAlias_self {pts : PointsTo}
+    {p : Nat} {a : AbsLoc} (h : pts p a) :
+    MayAlias pts p p :=
+  ⟨a, h, h⟩
+
+/-- Copy creates may-alias: if `p = q` and
+    `q` may hold `a`, then `p` and `q` may
+    alias.  The analysis never misses the
+    alias a copy plainly creates. -/
+theorem mayAlias_of_copy {pts : PointsTo}
+    {cs : List PtConstraint} {p q : Nat}
+    {a : AbsLoc}
+    (hsol : PtSolution pts cs)
+    (hcopy : PtConstraint.copy p q ∈ cs)
+    (ha : pts q a) : MayAlias pts p q :=
+  ⟨a, hsol _ hcopy a ha, ha⟩
+
+/-- No-alias: the points-to sets are
+    disjoint.  This is the licence a
+    scheduler consumes. -/
+def NoAlias (pts : PointsTo) (p q : Nat) :
+    Prop :=
+  ∀ a, pts p a → ¬ pts q a
+
+theorem noAlias_iff_not_mayAlias
+    {pts : PointsTo} {p q : Nat} :
+    NoAlias pts p q ↔ ¬ MayAlias pts p q := by
+  constructor
+  · intro h ⟨a, hp, hq⟩
+    exact h a hp hq
+  · intro h a hp hq
+    exact h ⟨a, hp, hq⟩
+
+theorem noAlias_symm {pts : PointsTo}
+    {p q : Nat} (h : NoAlias pts p q) :
+    NoAlias pts q p :=
+  fun a hq hp => h a hp hq
+
+/-- Refinement preserves no-alias: a more
+    precise analysis keeps every licence a
+    coarser one granted.  Precision only ever
+    helps the scheduler. -/
+theorem noAlias_of_refines {pts₁ pts₂ : PointsTo}
+    {p q : Nat}
+    (href : PtRefines pts₁ pts₂)
+    (h : NoAlias pts₂ p q) :
+    NoAlias pts₁ p q :=
+  fun a hp hq => h a (href p a hp) (href q a hq)
+
+/-- Soundness against a concrete pointer
+    state: every pointer's concrete location
+    is in its points-to set.  The Cousot &
+    Cousot over-approximation, stated. -/
+def PtSound (pts : PointsTo)
+    (σ : Nat → AbsLoc) : Prop :=
+  ∀ p, pts p (σ p)
+
+/-- The bridge theorem: under soundness,
+    disjoint points-to sets mean the concrete
+    locations really differ.  This is the
+    fact that licences moving a load past a
+    store through `q` when the load reads
+    through `p`. -/
+theorem noAlias_concrete_ne {pts : PointsTo}
+    {σ : Nat → AbsLoc} {p q : Nat}
+    (hsound : PtSound pts σ)
+    (h : NoAlias pts p q) :
+    σ p ≠ σ q := by
+  intro heq
+  exact h (σ p) (hsound p)
+    (heq ▸ hsound q)
+
+/-- Contrapositive, the form a checker uses:
+    if two pointers concretely hold one
+    location, a sound analysis must report
+    may-alias.  No missed alias. -/
+theorem mayAlias_of_concrete_eq
+    {pts : PointsTo} {σ : Nat → AbsLoc}
+    {p q : Nat}
+    (hsound : PtSound pts σ)
+    (heq : σ p = σ q) :
+    MayAlias pts p q :=
+  ⟨σ p, hsound p, heq ▸ hsound q⟩
+
+/-- A concrete state satisfying the
+    address-of and copy constraints of a
+    program is sound for every solution that
+    also respects those constraints' seeds:
+    seeds and copies alone already force the
+    concrete location into the set along any
+    copy chain from a seeded pointer.  Stated
+    for one chain link; iteration is
+    `ptCopy_chain`. -/
+theorem ptSound_seed_copy {pts : PointsTo}
+    {cs : List PtConstraint} {p q : Nat}
+    {a : AbsLoc}
+    (hsol : PtSolution pts cs)
+    (hseed : PtConstraint.addr q a ∈ cs)
+    (hcopy : PtConstraint.copy p q ∈ cs) :
+    pts p a ∧ pts q a :=
+  ⟨ptAddr_copy hsol hseed hcopy, hsol _ hseed⟩
+
+/-- Example: `q = &7; p = q` — every solution
+    puts 7 in both sets, so `p` and `q` may
+    alias, and no solution can licence
+    treating them as disjoint. -/
+example {pts : PointsTo}
+    (hsol : PtSolution pts
+      [.addr 1 7, .copy 0 1]) :
+    MayAlias pts 0 1 ∧ ¬ NoAlias pts 0 1 := by
+  have hseed : PtConstraint.addr 1 7 ∈
+      [PtConstraint.addr 1 7,
+        PtConstraint.copy 0 1] := by simp
+  have hcopy : PtConstraint.copy 0 1 ∈
+      [PtConstraint.addr 1 7,
+        PtConstraint.copy 0 1] := by simp
+  have h7 : pts 1 7 := hsol _ hseed
+  have hmay : MayAlias pts 0 1 :=
+    mayAlias_of_copy hsol hcopy h7
+  exact ⟨hmay,
+    fun hno =>
+      (noAlias_iff_not_mayAlias.mp hno) hmay⟩
+
+/-- Example: disjoint seeds licence the
+    scheduler — `p = &7`, `r = &9` with the
+    assignment that says exactly that is a
+    solution, and in it `p` and `r` are
+    no-alias, so under any sound concrete
+    state their locations differ. -/
+example :
+    NoAlias
+      (fun p a =>
+        (p = 0 ∧ a = 7) ∨ (p = 1 ∧ a = 9))
+      0 1 := by
+  intro a hp hq
+  rcases hp with ⟨_, rfl⟩ | ⟨h, _⟩
+  · rcases hq with ⟨h, _⟩ | ⟨_, h9⟩
+    · cases h
+    · cases h9
+  · cases h
+
+
 end XPhageCore

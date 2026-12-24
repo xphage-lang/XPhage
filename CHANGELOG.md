@@ -25,6 +25,28 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: alias analysis — Andersen's
+  inclusion-based points-to constraints are
+  mechanized (Andersen, DIKU TR 94/19, 1994:
+  address-of seeds, copy as subset, load/store
+  as conditional subsets; Steensgaard, POPL
+  1996, the unification alternative not taken;
+  Cousot & Cousot, POPL 1977, sound
+  over-approximation): solutions are closed
+  under intersection so a least solution
+  exists, membership propagates along copy
+  chains and through loads/stores, may-alias
+  is a shared abstract location, and the
+  bridge theorem shows disjoint points-to
+  sets under a sound concrete state mean the
+  concrete locations really differ — the
+  licence scheduling and LICM consume.
+  Constraint/soundness layer only: no solver
+  worklist proved, no field/context/flow
+  sensitivity, and no claim the real backend
+  runs this analysis.  Not a whole-language
+  or Rust-level claim — the limitations
+  section stays, with no `sorry`.
 - Formal core: diagnostic registry pinned in
   full — all 77 codes of the C++ registry are
   now named in the Lean model in registry
