@@ -236,6 +236,7 @@ check-formal: xprt
 	python3 tests/formal/check_secondary_behaviour.py
 	python3 tests/formal/check_colour_behaviour.py
 	python3 tests/formal/check_multiline_behaviour.py
+	python3 tests/formal/check_renderer_behaviour.py
 	@if command -v lean >/dev/null 2>&1; then \
 		echo "== mechanized core subset (Lean) =="; \
 		lean tests/formal/lean/XPhageCore.lean && echo "lean: OK (no sorry)"; \
