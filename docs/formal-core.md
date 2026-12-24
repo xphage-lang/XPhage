@@ -1238,6 +1238,26 @@ What this is not:
   proof the real backend's SCCP transfer
   satisfies them, and this is not a
   whole-language claim.
+  Ownership behavioural refinement pins the
+  XP3xxx borrow block the XP2xxx corpora left
+  unrefined: ten programs covering XP3001
+  use of moved value, XP3002 double mutable
+  borrow, XP3003 mutation through a read-only
+  ref, XP3004 move inside a loop, XP3005
+  returning a ref to a local, XP3006 moving a
+  borrowed value into `own`, XP3007 stored
+  borrow and XP3008 invalidated container
+  iteration — code, span, severity, underline,
+  help and message — plus two clean
+  borrow/move programs that must analyse ok,
+  checked against the real C++ analyser by
+  `tests/formal/check_ownership_behaviour.py`
+  in `make check-formal` (Leroy, CACM 2009;
+  Maranget, JFP 2007; Weiss et al., Oxide,
+  arXiv:1903.00982).  Corpus differential
+  only; XP3009–XP3021, partial moves and
+  reborrow chains remain unrefined, and this
+  is not a whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 

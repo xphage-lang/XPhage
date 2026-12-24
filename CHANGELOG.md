@@ -25,6 +25,29 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: ownership XP3xxx behavioural
+  refinement — a ten-program corpus pinning
+  XP3001 use of moved value, XP3002 double
+  mutable borrow, XP3003 mutation through a
+  read-only ref, XP3004 move inside a loop,
+  XP3005 returning a ref to a local, XP3006
+  moving a borrowed value into `own`, XP3007
+  stored borrow and XP3008 invalidated
+  container iteration (code, span, severity,
+  underline, help, message) plus two clean
+  borrow/move programs that must analyse ok,
+  checked by
+  `tests/formal/check_ownership_behaviour.py`
+  (wired into `make check-formal`) against
+  the real C++ analyser (Leroy, CACM 2009;
+  Maranget, JFP 2007; Weiss et al., Oxide,
+  arXiv:1903.00982).  Corpus differential
+  only; XP3009–XP3021 capsule/trust-zone/
+  Echo/FFI codes, partial moves and reborrow
+  chains remain unrefined.  Not a
+  whole-language or Rust-level claim — the
+  limitations section stays, with no
+  `sorry`.
 - Formal core: concrete worklist solver —
   the abstract productive-step termination
   now has its implementation: an environment

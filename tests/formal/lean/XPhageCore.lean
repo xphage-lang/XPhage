@@ -47395,4 +47395,127 @@ example :
     s'.queue = [] ∧ s'.env (0, 1) = .const 7 := by
   decide
 
+/- ── Behavioural refinement: ownership
+     XP3xxx corpus ──
+
+   Analyser refinement pinned XP2xxx
+   name/type diagnostics and diagnostic
+   refinement pinned their spans, and both
+   said plainly that ownership (XP3xxx)
+   emission was unrefined.  This section
+   closes that gap for the core borrow
+   block: a ten-program corpus covering
+   XP3001 use of moved value, XP3002 double
+   mutable borrow in one call, XP3003
+   mutation through a read-only ref, XP3004
+   move of a loop-external value inside a
+   loop, XP3005 returning a ref to a local,
+   XP3006 moving a borrowed value into
+   `own`, XP3007 stored borrow and XP3008
+   invalidated container iteration — each
+   with code, span line and column, severity,
+   underline length, help attachment and
+   message pinned here — plus two clean
+   programs (a shared borrow reused after
+   the call, a move consumed once) that must
+   analyse ok.  `tests/formal/
+   check_ownership_behaviour.py`, run by
+   `make check-formal`, checks the real C++
+   analyser against exactly these pins
+   through the same driver; either side
+   changing alone fails one check.  A theorem
+   ties the corpus to registry refinement:
+   every pinned code is in the 77-code
+   registry.
+
+   Primary sources for the shape.  Leroy,
+   CACM 2009, cited above — behavioural
+   refinement by differential testing.
+   Maranget, JFP 2007, cited above —
+   diagnostics as specified behaviour, here
+   the ownership block specified down to span
+   and underline.  Weiss et al., "Oxide: The
+   Essence of Rust", arXiv:1903.00982, cited
+   above — the borrow disciplines these codes
+   enforce (move, shared against mutable
+   borrow, no dangling ref, no stored borrow)
+   in source-level form.  The corpus and
+   driver are this project's own; no code
+   copied.
+
+   Honest scope.  A corpus differential is
+   not a proof over all inputs: eight codes
+   of the XP3xxx block on one program shape
+   each, plus two clean shapes.  Capsule,
+   trust-zone, Echo/task and FFI codes
+   (XP3009–XP3021), partial moves, reborrow
+   chains and provenance through calls beyond
+   these shapes remain unrefined
+   behaviourally, and the checker cores above
+   remain the proof side.  No whole-language
+   or Rust-level claim is made; the
+   limitations section stays. -/
+
+/-- Ownership corpus sources, pinned
+    identically in
+    `tests/formal/check_ownership_behaviour.py`. -/
+def ownershipCorpusSources : List String :=
+  ["pulse consume(xs: own Vec<int>) -> int { return xs.len() }\npulse main() -> int {\n  shadow scores: Vec<int> = spawn Vec<int> {}\n  beam consume(scores)\n  beam scores.len()\n  return 0\n}\n", "pulse f(a: mut_ref Vec<int>, b: mut_ref Vec<int>) -> int { return a.len() }\npulse main() -> int {\n  shadow xs: Vec<int> = spawn Vec<int> {}\n  beam f(xs, xs)\n  return 0\n}\n", "pulse f(xs: ref Vec<int>) -> int {\n  xs.push(1)\n  return xs.len()\n}\npulse main() -> int { return 0 }\n", "pulse consume(xs: own Vec<int>) -> int { return xs.len() }\npulse main() -> int {\n  shadow scores: Vec<int> = spawn Vec<int> {}\n  shadow i = 0\n  while i < 2 { beam consume(scores); i = i + 1 }\n  return 0\n}\n", "pulse bad() -> ref Vec<int> {\n  shadow xs: Vec<int> = spawn Vec<int> {}\n  return xs\n}\npulse main() -> int { return 0 }\n", "pulse take(v: own Vec<int>) -> int { return v.len() }\npulse fwd(v: ref Vec<int>) -> int {\n  return take(v)\n}\npulse main() -> int { return 0 }\n", "forge Holder { items: ref Vec<int> }\npulse main() -> int { return 0 }\n", "pulse main() -> int {\n  shadow xs: Vec<int> = spawn Vec<int> {}\n  xs.push(1)\n  for x in xs { xs.push(9) }\n  return 0\n}\n", "pulse f(xs: ref Vec<int>) -> int { return xs.len() }\npulse main() -> int {\n  shadow xs: Vec<int> = spawn Vec<int> {}\n  beam f(xs)\n  beam xs.len()\n  return 0\n}\n", "pulse consume(xs: own Vec<int>) -> int { return xs.len() }\npulse main() -> int {\n  shadow scores: Vec<int> = spawn Vec<int> {}\n  beam consume(scores)\n  return 0\n}\n"]
+
+/-- Expected ownership diagnostics per corpus
+    source: (code, line, col, severity,
+    underline length, has-help, message).
+    The clean programs pin the empty list:
+    a shared borrow and a single move are
+    accepted, not merely unreported. -/
+def ownershipCorpusExpected :
+    List (List (String × Nat × Nat × String ×
+      Nat × Nat × String)) :=
+  [
+    [("XP3001", 5, 8, "error", 6, 1, "use of moved value `scores`")],
+    [("XP3002", 4, 14, "error", 2, 1, "cannot borrow `xs` as `mut_ref` because `xs` is already borrowed as `mut_ref` in this call")],
+    [("XP3003", 2, 6, "error", 4, 1, "cannot call mutating method `push` through `xs`, as it is a read-only `ref`")],
+    [("XP3004", 5, 30, "error", 6, 1, "move of `scores` inside a loop: it is declared outside the loop, so the next iteration would use a moved value")],
+    [("XP3005", 3, 10, "error", 2, 1, "cannot return a `ref` to `xs`: it is destroyed when this pulse returns, so the borrow would dangle")],
+    [("XP3006", 3, 15, "error", 1, 1, "cannot move borrowed value `v` into an `own` parameter: this pulse only borrows it, so it cannot give ownership away")],
+    [("XP3007", 1, 0, "error", 12, 1, "field type `ref Vec<int>` stores a borrow: `ref`/`mut_ref` cannot be stored")],
+    [("XP3008", 4, 20, "error", 2, 1, "cannot mutate `xs` while iterating `xs`: changing a container during iteration invalidates the iteration")],
+    [],
+    [],
+  ]
+
+/-- Expected analysis verdict per corpus
+    source: 0 for the eight ownership
+    errors, 1 for the two clean programs. -/
+def ownershipCorpusOk : List Nat :=
+  [0, 0, 0, 0, 0, 0, 0, 0, 1, 1]
+
+theorem ownershipCorpus_lengths :
+    ownershipCorpusSources.length = 10 ∧
+    ownershipCorpusExpected.length = 10 ∧
+    ownershipCorpusOk.length = 10 := by
+  decide
+
+/-- Every pinned ownership code is in the
+    registry pinned earlier, tying this
+    corpus back to registry refinement. -/
+theorem ownershipCorpus_codes_registered :
+    ∀ rows ∈ ownershipCorpusExpected,
+      ∀ row ∈ rows,
+        row.1 ∈ frontDiagCodes := by
+  decide
+
+/-- The corpus really is the XP3xxx block:
+    every pinned diagnostic code is one of
+    the eight ownership codes, so this section
+    cannot silently drift into re-pinning
+    XP2xxx behaviour. -/
+theorem ownershipCorpus_codes_xp3 :
+    ∀ rows ∈ ownershipCorpusExpected,
+      ∀ row ∈ rows,
+        row.1 ∈ ["XP3001", "XP3002", "XP3003",
+          "XP3004", "XP3005", "XP3006",
+          "XP3007", "XP3008"] := by
+  decide
+
 end XPhageCore
