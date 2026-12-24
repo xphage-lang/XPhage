@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: algo stdlib ∀-theorems — a Lean model of
+  `library/algo/algo.xh` merge sort and binary heap in
+  `tests/formal/lean/XPhageCore.lean`: merge sort is sorted,
+  a permutation and stable for every input; heap push/pop
+  preserve the heap invariant and pop returns a minimum for
+  every heap, and draining by pop sorts. The Vec layout and
+  index arithmetic are abstracted (tree heap model); tied to
+  the surface by golden `algo`/`algo2` and a 60-list random
+  differential against Python `sorted` on the transpiler.
+  Note in `docs/algo-design.md` (Hoare 1962; Williams 1964;
+  Knuth TAoCP vol. 3). No `sorry`, no new axioms.
+
 - algo stdlib completion: max-heap / max priority queue
   (`heap_max_*`, `heapify_max`, `heap_sort_desc`, `pq_max_*`
   over the same direction-aware sift as the min-heap),
