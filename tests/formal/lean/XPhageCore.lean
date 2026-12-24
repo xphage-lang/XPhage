@@ -47518,4 +47518,85 @@ theorem ownershipCorpus_codes_xp3 :
           "XP3007", "XP3008"] := by
   decide
 
+/- ── Behavioural refinement: LLVM backend
+     corpus ──
+
+   Backend refinement pinned observable
+   behaviour on the transpiler, XIL and
+   Lysogen native backends and said plainly
+   that the LLVM backend was not exercised.
+   This section exercises it: a seven-program
+   corpus — the five backend-corpus programs
+   (precedence arithmetic, loop sum, if/else
+   function, recursive fib, string beam with
+   exit 3) plus a Vec push/index sum and a
+   string concatenation, aggregates the
+   earlier corpus left to the golden suite —
+   with stdout and exit code pinned here.
+   `tests/formal/check_llvm_behaviour.py`,
+   run by `make check-formal`, compiles and
+   runs every corpus program on the LLVM
+   backend (`build/llvm/xphage
+   --backend=llvm`) and requires the pin
+   exactly, and cross-checks the transpiler,
+   XIL and Lysogen backends on the same
+   corpus when the standard build is present,
+   so LLVM agreement is agreement with the
+   model and with its sibling backends.  When
+   no LLVM build is present the check says so
+   loudly and skips, the same honesty pattern
+   as the Lean toolchain check in the
+   Makefile; it never silently passes.
+
+   Primary sources for the shape.  Leroy,
+   CACM 2009, cited above — observable-
+   behaviour preservation, checked here by
+   differential testing against a pinned
+   expectation.  Lattner & Adve, "LLVM: A
+   Compilation Framework for Lifelong Program
+   Analysis & Transformation", CGO 2004 —
+   the backend being exercised, whose
+   intermediate representation the corpus
+   programs pass through.  The corpus is this
+   project's own; no code copied.
+
+   Honest scope.  A corpus differential is
+   not a proof over all programs: seven
+   programs, no concurrency, no FFI, no
+   capsule or Echo shapes, and the LLVM
+   check only runs where an LLVM build exists
+   (the formal CI job checks the Lean model;
+   the LLVM golden jobs cover the wider
+   suite).  No whole-language or Rust-level
+   claim is made; the limitations section
+   stays. -/
+
+/-- LLVM corpus sources, pinned identically
+    in `tests/formal/check_llvm_behaviour.py`.
+    The first five are the backend corpus;
+    the last two add a Vec aggregate and a
+    string concatenation. -/
+def llvmCorpusSources : List String :=
+  ["pulse main() -> int {\n  shadow x = 1 + 2 * 3;\n  beam x;\n  return 0;\n}\n", "pulse main() -> int {\n  shadow i = 0;\n  shadow s = 0;\n  while i < 5 {\n    i = i + 1;\n    s = s + i;\n  }\n  beam s;\n  return 0;\n}\n", "pulse f(a: int) -> int {\n  if a > 0 {\n    return a;\n  } else {\n    return 0 - a;\n  }\n}\npulse main() -> int {\n  beam f(0 - 3);\n  return 0;\n}\n", "pulse fib(n: int) -> int {\n  if n < 2 {\n    return n;\n  }\n  return fib(n - 1) + fib(n - 2);\n}\npulse main() -> int {\n  beam fib(10);\n  return 0;\n}\n", "pulse main() -> int {\n  beam \"hi\";\n  return 3;\n}\n", "pulse main() -> int {\n  shadow xs: Vec<int> = spawn Vec<int> {}\n  xs.push(10)\n  xs.push(32)\n  beam xs[0] + xs[1]\n  return 0\n}\n", "pulse main() -> int {\n  shadow s = \"ab\"\n  beam s + \"cd\"\n  return 0\n}\n"]
+
+/-- Expected observable behaviour per corpus
+    program: (stdout, exit code).  The LLVM
+    backend must produce exactly this, and so
+    must its sibling backends where present. -/
+def llvmCorpusExpected : List (String × Nat) :=
+  [("7\n", 0), ("15\n", 0), ("3\n", 0), ("55\n", 0), ("hi\n", 3), ("42\n", 0), ("abcd\n", 0)]
+
+theorem llvmCorpus_lengths :
+    llvmCorpusSources.length = 7 ∧
+    llvmCorpusExpected.length = 7 := by
+  decide
+
+/-- The corpus really exercises exit codes:
+    one program pins a non-zero exit, so the
+    differential cannot drift into checking
+    stdout alone. -/
+theorem llvmCorpus_has_nonzero_exit :
+    ∃ row ∈ llvmCorpusExpected, row.2 ≠ 0 := by
+  decide
+
 end XPhageCore

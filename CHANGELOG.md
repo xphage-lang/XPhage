@@ -25,6 +25,25 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: LLVM backend behavioural
+  refinement — a seven-program corpus (the
+  backend five plus a Vec push/index sum and
+  a string concatenation) with pinned
+  observable behaviour in Lean, checked by
+  `tests/formal/check_llvm_behaviour.py`
+  (wired into `make check-formal`) on the
+  LLVM backend and cross-checked on the
+  transpiler, XIL and Lysogen backends where
+  present; with no LLVM build the check
+  skips loudly rather than passing silently
+  (Leroy, CACM 2009; Lattner & Adve, CGO
+  2004).  Corpus differential only; no
+  concurrency, FFI, capsule or Echo shapes,
+  and the formal CI job still checks the
+  Lean model while LLVM golden jobs cover
+  the wider suite.  Not a whole-language or
+  Rust-level claim — the limitations section
+  stays, with no `sorry`.
 - Formal core: ownership XP3xxx behavioural
   refinement — a ten-program corpus pinning
   XP3001 use of moved value, XP3002 double

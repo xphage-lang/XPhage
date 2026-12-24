@@ -1258,6 +1258,22 @@ What this is not:
   only; XP3009–XP3021, partial moves and
   reborrow chains remain unrefined, and this
   is not a whole-language claim.
+  LLVM behavioural refinement exercises the
+  backend the earlier corpus left out: seven
+  programs (the backend five plus a Vec
+  aggregate and a string concatenation) with
+  stdout and exit code pinned in the model,
+  checked on the LLVM backend by
+  `tests/formal/check_llvm_behaviour.py` in
+  `make check-formal` and cross-checked on
+  the transpiler, XIL and Lysogen backends
+  where present; with no LLVM build the check
+  skips loudly, never silently (Leroy, CACM
+  2009; Lattner & Adve, CGO 2004).  Corpus
+  differential only; concurrency, FFI,
+  capsule and Echo shapes remain on the
+  golden and random differentials, and this
+  is not a whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 
@@ -1616,3 +1632,8 @@ backend implements).
   context; the alias-worklist core
   mechanizes the one-context-number form in
   its own form, no code copied.
+- Lattner & Adve, "LLVM: A Compilation
+  Framework for Lifelong Program Analysis &
+  Transformation", *CGO* 2004 — the backend
+  the LLVM corpus differential exercises; no
+  code copied.
