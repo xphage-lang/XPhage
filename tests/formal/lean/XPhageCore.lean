@@ -44189,5 +44189,86 @@ example :
         (fun _ => .over) = 0 := by
   decide
 
+/- ── Behavioural refinement: parser corpus ──
+
+   Lexer corpus refinement showed the C++
+   lexer tokenises as the model does on seven
+   inputs.  This section extends the same
+   differential one stage further, to parse
+   trees: a six-program corpus with its full
+   AST preorder — depth, node kind, value —
+   and parse error count pinned here, and
+   `tests/formal/check_parse_behaviour.py`,
+   run by `make check-formal`, compiles a
+   driver around the real C++ lexer and
+   parser (`tests/formal/parse_driver.cpp`)
+   and checks it produces exactly these
+   shapes on exactly these inputs.  Either
+   side changing alone fails one check.
+
+   Primary sources for the shape.  Pratt,
+   "Top Down Operator Precedence", POPL
+   1973, cited above — the corpus is chosen
+   where Pratt precedence bites: `1 + 2 * 3`
+   groups as `1 + (2 * 3)`, `1 + 2 == 3` as
+   `(1 + 2) == 3`, and the pipeline operator
+   forms its own node; the pinned preorder
+   makes the grouping itself the checked
+   fact, not merely acceptance.  Leroy, CACM
+   2009, cited above — refinement between
+   model and implementation, here its
+   behavioural fragment by differential
+   testing rather than proof about the C++
+   code, the same substitute the lexer corpus
+   and the backend differential already use.
+   The corpus and driver are this project's
+   own; no code copied.
+
+   Honest scope.  A corpus differential is
+   not a proof over all inputs: six programs
+   covering pulse declarations, parameters,
+   shadow declarations, precedence grouping,
+   pipeline, if/else, while, assignment,
+   enum variants and beam.  Spans, error
+   recovery, generics, forge/nexus/impl,
+   probe and the analyser remain unrefined.
+   No whole-language or Rust-level claim is
+   made; the limitations section stays. -/
+
+/-- Parser corpus sources, pinned identically
+    in `tests/formal/check_parse_behaviour.py`. -/
+def parseCorpusSources : List String :=
+  ["pulse main() -> int { shadow x = 1 + 2 * 3; beam x; }", "pulse f(a: int) -> int { if a > 0 { return a; } else { return 0 - a; } }", "pulse main() -> int { shadow y = 1 |> inc; beam y; }", "enum Color { Red Green Blue } pulse main() -> int { beam 0; }", "pulse main() -> int { shadow i = 0; while i < 3 { i = i + 1; } beam i; }", "pulse main() -> int { beam 1 + 2 == 3; }"]
+
+/-- Expected AST preorder per corpus source:
+    (depth, kind, value), with the parse
+    error count as a final `(999, "errors", n)`
+    row.  The C++ driver prints exactly this
+    shape; either side changing alone fails
+    one of the two checks. -/
+def parseCorpusExpected :
+    List (List (Nat × String × String)) :=
+  [
+    [(0, "PulseDecl", "main"), (1, "Block", ""), (2, "ShadowDecl", "x"), (3, "BinaryOp", "+"), (4, "IntLit", "1"), (4, "BinaryOp", "*"), (5, "IntLit", "2"), (5, "IntLit", "3"), (2, "BeamStmt", ""), (3, "Identifier", "x"), (999, "errors", "0")],
+    [(0, "PulseDecl", "f"), (1, "FieldDecl", "a"), (1, "Block", ""), (2, "IfStmt", ""), (3, "BinaryOp", ">"), (4, "Identifier", "a"), (4, "IntLit", "0"), (3, "Block", ""), (4, "ReturnStmt", ""), (5, "Identifier", "a"), (3, "ElseStmt", ""), (4, "Block", ""), (5, "ReturnStmt", ""), (6, "BinaryOp", "-"), (7, "IntLit", "0"), (7, "Identifier", "a"), (999, "errors", "0")],
+    [(0, "PulseDecl", "main"), (1, "Block", ""), (2, "ShadowDecl", "y"), (3, "PipelineExpr", "|>"), (4, "IntLit", "1"), (4, "Identifier", "inc"), (2, "BeamStmt", ""), (3, "Identifier", "y"), (999, "errors", "0")],
+    [(0, "EnumDecl", "Color"), (1, "EnumVariant", "Red"), (1, "EnumVariant", "Green"), (1, "EnumVariant", "Blue"), (0, "PulseDecl", "main"), (1, "Block", ""), (2, "BeamStmt", ""), (3, "IntLit", "0"), (999, "errors", "0")],
+    [(0, "PulseDecl", "main"), (1, "Block", ""), (2, "ShadowDecl", "i"), (3, "IntLit", "0"), (2, "WhileStmt", ""), (3, "BinaryOp", "<"), (4, "Identifier", "i"), (4, "IntLit", "3"), (3, "Block", ""), (4, "ExprStmt", ""), (5, "AssignExpr", "="), (6, "Identifier", "i"), (6, "BinaryOp", "+"), (7, "Identifier", "i"), (7, "IntLit", "1"), (2, "BeamStmt", ""), (3, "Identifier", "i"), (999, "errors", "0")],
+    [(0, "PulseDecl", "main"), (1, "Block", ""), (2, "BeamStmt", ""), (3, "BinaryOp", "=="), (4, "BinaryOp", "+"), (5, "IntLit", "1"), (5, "IntLit", "2"), (4, "IntLit", "3"), (999, "errors", "0")],
+  ]
+
+theorem parseCorpus_lengths :
+    parseCorpusSources.length = 6 ∧
+    parseCorpusExpected.length = 6 := by
+  decide
+
+/-- Every corpus program parses without
+    error in the pinned expectation: the
+    refinement claim is about shape, not
+    about accepting invalid programs. -/
+theorem parseCorpus_no_errors :
+    ∀ rows ∈ parseCorpusExpected,
+      (999, "errors", "0") ∈ rows := by
+  decide
 
 end XPhageCore

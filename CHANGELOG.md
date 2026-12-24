@@ -25,6 +25,27 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: behavioural refinement of the
+  parser — a six-program corpus with full AST
+  preorder (depth, node kind, value) and
+  parse error count is pinned in Lean, and
+  `make check-formal` now also runs
+  `tests/formal/check_parse_behaviour.py`,
+  which compiles a driver around the real
+  C++ lexer+parser
+  (`tests/formal/parse_driver.cpp`) and
+  checks exactly those shapes (Pratt, POPL
+  1973, precedence grouping made the checked
+  fact: `1 + 2 * 3`, `1 + 2 == 3`, pipeline;
+  Leroy, CACM 2009, refinement by
+  differential testing): pulse/parameters,
+  shadow, if/else, while, assignment, enum
+  variants, beam.  Corpus differential only,
+  not a proof over all inputs; spans, error
+  recovery, generics and the analyser remain
+  unrefined.  Not a whole-language or
+  Rust-level claim — the limitations section
+  stays, with no `sorry`.
 - Formal core: sparse solver termination —
   the SCCP worklist's missing piece is
   proved in potential-function form (Wegman

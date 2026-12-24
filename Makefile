@@ -225,6 +225,7 @@ check-formal: xprt
 	XPHAGE=$(abspath build/std/xphage) XPHAGE_HOME=$(abspath .) python3 tests/formal/core_spec.py --programs 8
 	python3 tests/formal/check_refinement.py
 	python3 tests/formal/check_lex_behaviour.py
+	python3 tests/formal/check_parse_behaviour.py
 	@if command -v lean >/dev/null 2>&1; then \
 		echo "== mechanized core subset (Lean) =="; \
 		lean tests/formal/lean/XPhageCore.lean && echo "lean: OK (no sorry)"; \
