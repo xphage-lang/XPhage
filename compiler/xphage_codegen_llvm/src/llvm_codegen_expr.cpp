@@ -2216,8 +2216,20 @@
                         // Single-expression arm (`diverge Some(v) -> show(v)`):
                         // the body is an expression node, not a statement;
                         // gen_stmt on it threw "statement kind 60".
+                        // The arm body gets its OWN temp scope, popped
+                        // here on the arm path: without it, temporaries
+                        // created in the arm (e.g. a string-literal call
+                        // argument) were recorded in the enclosing
+                        // statement's temp scope and destroyed in the
+                        // probe_end merge block, where the arm's SSA
+                        // values do not dominate — on the not-taken path
+                        // that destroyed a garbage pointer (the algo2
+                        // golden segfault: `show_ints("astar_0_5", path)`
+                        // in the untaken Some arm of a None result).
+                        push_temp_scope();
                         if (arm->children[0]->kind == NodeKind::Block) gen_block(*arm->children[0], fn);
                         else gen_expr(*arm->children[0]);
+                        pop_temp_scope();
                     }
                     pop_scope();
                     if (!xp_has_terminator(B.GetInsertBlock())) B.CreateBr(end_bb);
@@ -2241,8 +2253,11 @@
                 B.CreateBr(arm_bb);
                 B.SetInsertPoint(arm_bb);
                 if (!arm->children.empty() && arm->children[0]) {
+                    // Own temp scope per arm (see the enum path above).
+                    push_temp_scope();
                     if (arm->children[0]->kind == NodeKind::Block) gen_block(*arm->children[0], fn);
                     else gen_expr(*arm->children[0]);
+                    pop_temp_scope();
                 }
                 if (!xp_has_terminator(B.GetInsertBlock())) B.CreateBr(end_bb);
                 B.SetInsertPoint(next_bb);
@@ -2278,8 +2293,11 @@
                 B.CreateCondBr(cond, arm_bb, next_bb);
                 B.SetInsertPoint(arm_bb);
                 if (!arm->children.empty() && arm->children[0]) {
+                    // Own temp scope per arm (see the enum path above).
+                    push_temp_scope();
                     if (arm->children[0]->kind == NodeKind::Block) gen_block(*arm->children[0], fn);
                     else gen_expr(*arm->children[0]);
+                    pop_temp_scope();
                 }
                 if (!xp_has_terminator(B.GetInsertBlock())) B.CreateBr(end_bb);
                 B.SetInsertPoint(next_bb);
