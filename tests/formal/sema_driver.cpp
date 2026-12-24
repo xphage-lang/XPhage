@@ -10,7 +10,9 @@
 // model's pinned corpora.  With argv "render" it instead prints
 // each diagnostic's formatted rendering (no colour, with the
 // source line) followed by a "---" separator line, for the
-// secondary-span/rendering check.  Test tooling only; not part
+// secondary-span/rendering check.  With argv "render-color"
+// it prints the same rendering with ANSI colour enabled, for
+// the colour-rendering check.  Test tooling only; not part
 // of the compiler.
 #include "lexer.hpp"
 #include "parser.hpp"
@@ -37,7 +39,11 @@ std::string source_line(const std::string& src, uint32_t line) {
 } // namespace
 
 int main(int argc, char** argv) {
-    bool render = argc > 1 && std::string(argv[1]) == "render";
+    bool render = argc > 1 &&
+        (std::string(argv[1]) == "render" ||
+         std::string(argv[1]) == "render-color");
+    bool color = argc > 1 &&
+        std::string(argv[1]) == "render-color";
     std::ostringstream ss;
     ss << std::cin.rdbuf();
     std::string src = ss.str();
@@ -50,7 +56,7 @@ int main(int argc, char** argv) {
         if (render) {
             std::cout << xphage::diag::format_diagnostic(
                              d, source_line(src, d.span.line),
-                             false)
+                             color)
                       << "---\n";
             continue;
         }

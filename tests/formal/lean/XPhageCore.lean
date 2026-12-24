@@ -48031,4 +48031,92 @@ theorem zoneCorpus_covers_block :
         ∃ row ∈ rows, row.1 = code := by
   decide
 
+/- ── Behavioural refinement: diagnostic
+     colour rendering corpus ──
+
+   Secondary-span refinement pinned the
+   exact formatted rendering without colour
+   and said colour rendering, multi-line
+   spans and secondary snippets remained
+   unrefined.  This section pins colour: a
+   five-program corpus (an error with a
+   did-you-mean help, a shadowing warning,
+   a duplicate pulse with a secondary span,
+   an XP3020 loan invalidated across lines
+   with secondary span and help, an XP3018
+   warning with help) with the exact
+   colour rendering pinned byte for byte,
+   every ANSI escape included — severity
+   colour on the header and caret underline,
+   bold message, green help, reset after
+   each.  `tests/formal/
+   check_colour_behaviour.py`, run by
+   `make check-formal`, checks the real
+   renderer against exactly these pins
+   through the driver's render-color mode,
+   and also checks that stripping ANSI SGR
+   sequences from the colour rendering
+   gives exactly the plain rendering, so
+   colour can never change the text.
+   Either side changing alone fails one
+   check.
+
+   Primary sources for the shape.  Maranget,
+   JFP 2007, and Leroy, CACM 2009, cited
+   above — diagnostics as specified
+   behaviour, behavioural refinement by
+   differential testing.  The Clang
+   Compiler User's Manual
+   (-fcolor-diagnostics) — colour as a
+   rendering layer over the same diagnostic
+   text, on by default only for a
+   colour-capable terminal, which is the
+   strip-to-plain property pinned here.
+   The corpus and driver are this
+   project's own; no code copied.
+
+   Honest scope.  A corpus differential is
+   not a proof over all inputs: five
+   shapes, one file name.  A true
+   multi-line span still cannot be pinned
+   because it cannot be represented: Span
+   is a point (line, column, file) plus an
+   underline length, with no end position,
+   and the renderer takes one source line.
+   The XP3020 shape records what happens
+   instead for a construct spanning lines:
+   the primary line's snippet, the
+   secondary location as a bare location
+   line, no secondary snippet.  Secondary
+   snippets and suggested replacements (no
+   emission site today) remain unrefined.
+   No whole-language or Rust-level claim
+   is made; the limitations section stays. -/
+
+/-- Colour corpus sources, pinned
+    identically in `tests/formal/
+    check_colour_behaviour.py`. -/
+def colourCorpusSources : List String :=
+  ["pulse main() -> int {\n  shadow counter = 1;\n  beam countr;\n  return 0\n}\n", "pulse main() -> int {\n  shadow x = 1;\n  shadow x = 2;\n  beam x;\n  return 0\n}\n", "pulse f() -> int { return 1 }\npulse f() -> int { return 2 }\npulse main() -> int { return f() }\n", "pulse main() -> int {\n  shadow v = spawn Vec<int> {}\n  v.push(1)\n  shadow r: ref Vec<int> = v\n  v.push(2)\n  return r.len()\n}\n", "extern \"C\" pulse xp_demo_read(p: *mut u8, n: int) -> int\npulse main() -> int { return 0 }\n"]
+
+/-- Expected colour rendering per corpus
+    source, byte for byte as
+    `format_diagnostic` emits it with
+    colour, separator line included. -/
+def colourCorpusRendered : List String :=
+  ["\u001b[1;31merror[XP2001]\u001b[0m\u001b[1m: cannot find value `countr` in this scope\u001b[0m\n  --> <corpus>:3:8\n  |\n3 |   beam countr;\n\u001b[1;31m  |        ^^^^^^\u001b[0m\n  |\n  = \u001b[1;32mhelp\u001b[0m: did you mean `counter`?\n---\n", "\u001b[1;33mwarning[XP2020]\u001b[0m\u001b[1m: variable `x` shadows a previous declaration in the same scope\u001b[0m\n  --> <corpus>:3:0\n  |\n3 |   shadow x = 2;\n\u001b[1;33m  | ^\u001b[0m\n  |\n---\n", "\u001b[1;31merror[XP2010]\u001b[0m\u001b[1m: the function `f` is defined multiple times\u001b[0m\n  --> <corpus>:2:1\n  |\n2 | pulse f() -> int { return 2 }\n\u001b[1;31m  | ^\u001b[0m\n  |\n  --> <corpus>:1:1 (previous definition of `f` here)\n---\n", "\u001b[1;31merror[XP3020]\u001b[0m\u001b[1m: mutating `v` while loan `r` of `v` is still live: the loan would observe stale storage\u001b[0m\n  --> <corpus>:5:5\n  |\n5 |   v.push(2)\n\u001b[1;31m  |     ^\u001b[0m\n  |\n  --> <corpus>:4:0 (loan `r` issued here)\n  = \u001b[1;32mhelp\u001b[0m: use `r` before this mutation, re-borrow after it, or bind a plain copy before mutating\n---\n", "\u001b[1;33mwarning[XP3018]\u001b[0m\u001b[1m: extern pulse `xp_demo_read` crosses a pointer or callback with no FFI contract\u001b[0m\n  --> <corpus>:1:0\n  |\n1 | extern \"C\" pulse xp_demo_read(p: *mut u8, n: int) -> int\n\u001b[1;33m  | ^^^^^^^^^^^^\u001b[0m\n  |\n  = \u001b[1;32mhelp\u001b[0m: declare the boundary, e.g. `contract { nonnull(p) length(p, n) owner(caller) free(none) thread(safe) callback(scoped) }` after the signature\n---\n"]
+
+theorem colourCorpus_lengths :
+    colourCorpusSources.length = 5 ∧
+    colourCorpusRendered.length = 5 := by
+  decide
+
+/-- Every pinned rendering really carries
+    ANSI escapes, so this section cannot
+    drift into re-pinning plain rendering. -/
+theorem colourCorpus_has_escape :
+    ∀ s ∈ colourCorpusRendered,
+      '\u001b' ∈ s.toList := by
+  decide
+
 end XPhageCore

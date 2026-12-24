@@ -1341,9 +1341,31 @@ What this is not:
   carries a suggested replacement and the
   field has no emission site today; the pin
   records that absence.  Corpus differential
-  only; colour rendering, multi-line spans
-  and secondary snippets remain unrefined,
-  and this is not a whole-language claim.
+  only, and this is not a whole-language
+  claim.
+  Colour-rendering refinement pins the
+  layer secondary refinement left plain:
+  five programs (error with help, warning,
+  secondary span, XP3020 loan across lines,
+  XP3018 warning with help) with the exact
+  ANSI-colour rendering byte for byte, plus
+  the property that stripping ANSI
+  sequences gives exactly the plain
+  rendering, checked against the real
+  renderer by `tests/formal/
+  check_colour_behaviour.py` through a
+  driver render-color mode in
+  `make check-formal` (Maranget, JFP 2007;
+  Leroy, CACM 2009; Clang User's Manual,
+  -fcolor-diagnostics).  Corpus
+  differential only; a true multi-line span
+  remains unrepresentable (Span is a point
+  plus underline length, no end position —
+  the XP3020 shape pins the primary-line
+  snippet plus bare secondary location that
+  happens instead) and secondary snippets
+  remain unrefined, and this is not a
+  whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 

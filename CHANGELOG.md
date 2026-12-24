@@ -25,6 +25,29 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: diagnostic colour rendering
+  refinement — a five-program corpus
+  pinning the exact ANSI-colour rendering
+  byte for byte (error with help, warning,
+  secondary span, XP3020 loan across lines,
+  XP3018 warning with help) through a new
+  driver render-color mode, plus the
+  property that stripping ANSI sequences
+  gives exactly the plain rendering,
+  checked by
+  `tests/formal/check_colour_behaviour.py`
+  (wired into `make check-formal`) against
+  the real renderer (Maranget, JFP 2007;
+  Leroy, CACM 2009; Clang User's Manual,
+  -fcolor-diagnostics).  Corpus
+  differential only; a true multi-line
+  span is still unrepresentable (Span is a
+  point plus underline length, no end
+  position) and secondary snippets remain
+  unrefined — the XP3020 shape pins what
+  happens instead.  Not a whole-language
+  or Rust-level claim — the limitations
+  section stays, with no `sorry`.
 - Formal core: trust-zone XP3010–XP3014
   behavioural refinement — a ten-input
   corpus pinning XP3010 extern declaration
