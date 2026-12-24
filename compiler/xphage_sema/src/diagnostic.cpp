@@ -1,4 +1,6 @@
 #include "diagnostic.hpp"
+#include <algorithm>
+#include <fstream>
 #include <sstream>
 
 namespace xphage::diag {
@@ -10,19 +12,131 @@ namespace {
 // gutter width. Must match the "N | " prefix exactly: gutter_width
 // spaces, then " | " (note: matching "N | " means gutter_width
 // spaces + " | ", i.e. one space, pipe, one space — three chars,
-// not two), then `col` more spaces, then the caret(s).
-std::string make_underline(uint32_t col, size_t underline_len, size_t gutter_width) {
+// not two), then `col` more spaces, then the marker(s).  The
+// primary span is marked with `^`, a secondary span with `-`,
+// so the two stay apart in plain text (the rustc convention).
+std::string make_underline(uint32_t col, size_t underline_len,
+                            size_t gutter_width, char marker) {
     std::ostringstream out;
     out << std::string(gutter_width, ' ') << " | "
         << std::string(col, ' ');
-    for (size_t i = 0; i < underline_len; i++) out << '^';
+    for (size_t i = 0; i < underline_len; i++) out << marker;
     return out.str();
+}
+
+// Renders one span's snippet block:
+//
+//   |
+// 2 | pulse f() -> int {
+//   | ^^^^^^^^^^^^^^^^^
+//   ...
+// 5 |   return 2
+//   | ^^^^^^^^^^
+//   |
+//
+// Single-line span: first line only, underline of
+// `underline_len` markers at the start column (the historical
+// rendering, byte for byte).  Multi-line span: first line
+// underlined from the start column to end of line, a `...`
+// continuation marker when whole lines are skipped between
+// first and last, last line underlined from column 1 to the
+// span's exclusive end column.  Splitting a multi-line range
+// into per-line underline segments is what Clang's
+// TextDiagnostic does; showing first/last with an elision
+// marker instead of every touched line is this renderer's
+// own choice, so a whole-pulse span stays a short block.
+// Nothing is emitted when the first line's text is unknown.
+void render_snippet(std::ostringstream& out, const Span& span,
+                     uint32_t underline_len, char marker,
+                     const std::string& first, const std::string& last,
+                     const std::string& color, const std::string& reset) {
+    if (first.empty()) return;
+    const bool multi = span.is_multiline() && !last.empty();
+    const std::string first_no = std::to_string(span.line);
+    const std::string last_no = std::to_string(span.last_line());
+    const size_t gutter = multi
+        ? std::max(first_no.size(), last_no.size())
+        : first_no.size();
+    auto pad = [&](const std::string& no) {
+        return std::string(gutter - no.size(), ' ') + no;
+    };
+    // Column is 1-based in Span; the underline needs the
+    // 0-based offset into the source line.
+    const uint32_t col0 = span.col > 0 ? span.col - 1 : 0;
+
+    out << std::string(gutter, ' ') << " |\n";
+    out << pad(first_no) << " | " << first << "\n";
+    if (!multi) {
+        out << color << make_underline(col0, underline_len, gutter, marker)
+            << reset << "\n";
+    } else {
+        const size_t to_eol = col0 < first.size()
+            ? first.size() - col0 : 1;
+        out << color << make_underline(col0, to_eol, gutter, marker)
+            << reset << "\n";
+        if (span.last_line() > span.line + 1)
+            out << std::string(gutter, ' ') << " ...\n";
+        out << pad(last_no) << " | " << last << "\n";
+        // end_col is exclusive: markers cover columns
+        // 1 .. end_col-1 of the last line.  Some nodes record
+        // no usable column (a forge field's span is line-only),
+        // leaving end_col <= 1; then the underline runs to the
+        // last line's final non-space character instead of
+        // collapsing to a single marker.
+        size_t tail;
+        if (span.end_col > 1) {
+            tail = span.end_col - 1;
+        } else {
+            tail = last.size();
+            while (tail > 0 && (last[tail - 1] == ' ' ||
+                                last[tail - 1] == '\t'))
+                tail--;
+            if (tail == 0) tail = 1;
+        }
+        out << color << make_underline(0, tail, gutter, marker)
+            << reset << "\n";
+    }
+    out << std::string(gutter, ' ') << " |\n";
+}
+
+// The text of 1-based line `line` in file `path`, "" when the
+// file or line cannot be read.
+std::string read_line(const std::string& path, uint32_t line) {
+    if (path.empty() || line == 0) return "";
+    std::ifstream f(path);
+    std::string text;
+    for (uint32_t ln = 1; std::getline(f, text); ln++)
+        if (ln == line) return text;
+    return "";
 }
 
 } // namespace
 
+DiagSource read_diag_source(const Diagnostic& d) {
+    DiagSource src;
+    src.primary_first = read_line(d.span.file, d.span.line);
+    if (d.span.is_multiline())
+        src.primary_last = read_line(d.span.file, d.span.last_line());
+    if (d.has_secondary) {
+        src.secondary_first =
+            read_line(d.secondary_span.file, d.secondary_span.line);
+        if (d.secondary_span.is_multiline())
+            src.secondary_last = read_line(d.secondary_span.file,
+                                           d.secondary_span.last_line());
+    }
+    return src;
+}
+
 std::string format_diagnostic(const Diagnostic& d,
                                const std::string& source_line,
+                               bool use_color) {
+    DiagSource src;
+    src.primary_first = source_line;
+    return format_diagnostic(d, src, use_color);
+}
+
+std::string format_diagnostic(const Diagnostic& d,
+                               const DiagSource& source,
                                bool use_color) {
     std::ostringstream out;
     const std::string reset = use_color ? "\033[0m" : "";
@@ -38,26 +152,22 @@ std::string format_diagnostic(const Diagnostic& d,
     std::string file = d.span.file.empty() ? "<unknown>" : d.span.file;
     out << "  --> " << file << ":" << d.span.line << ":" << d.span.col << "\n";
 
-    // Source snippet, if the caller supplied the actual line text.
-    if (!source_line.empty()) {
-        std::string line_no = std::to_string(d.span.line);
-        size_t gutter_width = line_no.size();
-        out << std::string(gutter_width, ' ') << " |\n";
-        out << line_no << " | " << source_line << "\n";
-        // Column is 1-based in Span; the underline needs the
-        // 0-based offset into source_line.
-        uint32_t col0 = d.span.col > 0 ? d.span.col - 1 : 0;
-        out << color << make_underline(col0, d.underline_len, gutter_width) << reset << "\n";
-        out << std::string(gutter_width, ' ') << " |\n";
-    }
+    // Primary source snippet, if the caller supplied line text.
+    render_snippet(out, d.span, d.underline_len, '^',
+                   source.primary_first, source.primary_last,
+                   color, reset);
 
-    // Secondary location, e.g. "previous definition here"
+    // Secondary location, e.g. "previous definition here",
+    // with its own snippet when the source is available.
     if (d.has_secondary) {
         std::string sfile = d.secondary_span.file.empty() ? "<unknown>" : d.secondary_span.file;
         out << "  --> " << sfile << ":" << d.secondary_span.line
             << ":" << d.secondary_span.col;
         if (!d.secondary_label.empty()) out << " (" << d.secondary_label << ")";
         out << "\n";
+        render_snippet(out, d.secondary_span, 1, '-',
+                       source.secondary_first, source.secondary_last,
+                       color, reset);
     }
 
     // Help / suggestion line
