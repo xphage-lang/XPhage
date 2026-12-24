@@ -225,6 +225,15 @@ write pair on one cell does, atomic increments
 commute — real threads and weak memory are not
 modelled).
 
+And the algo stdlib model (library/algo/algo.xh merge sort
+and binary heap read functionally: merge sort is sorted, a
+permutation and stable for every input; heap push/pop
+preserve the heap invariant and pop returns a minimum for
+every heap, and draining by pop sorts — the Vec layout and
+index arithmetic are abstracted, tied to the surface by the
+golden algo/algo2 checks and a random differential; Hoare
+1962, Williams 1964, Knuth TAoCP vol. 3).
+
 Scope, honestly: this is a mechanized proof for this
 fragment only.  It is not a proof of the whole language, of
 the compiler, or of Rust-level safety (RustBelt, POPL 2018,
@@ -48971,5 +48980,550 @@ theorem diagFormat_multiline_example :
           "forge Point {".toList, "}".toList⟩ true =
       "\u001b[1;33mwarning[XP2001]\u001b[0m\u001b[1m: boom `x`\u001b[0m\n  --> main.xp:2:1\n  |\n2 | pulse f() {\n\u001b[1;33m  | ^^^^^^^^^^^\u001b[0m\n  ...\n4 |   return 1\n\u001b[1;33m  | ^^^^^^^^^^\u001b[0m\n  |\n  --> main.xp:1:1 (declared here)\n  |\n1 | forge Point {\n\u001b[1;33m  | -------------\u001b[0m\n  ...\n3 | }\n\u001b[1;33m  | -\u001b[0m\n  |\n  = \u001b[1;32mhelp\u001b[0m: try `y` instead\n".toList := by
   refine ⟨?_, ?_⟩ <;> rfl
+
+/- ── Algo stdlib model: merge sort and binary heap ──────────────
+
+   Correspondence with library/algo/algo.xh.  The merge below is
+   `algo_msort_range`'s merge loop read functionally: the right
+   head is taken only when it is strictly smaller than the left
+   head (`if v.get(j) < v.get(i)`), so equal keys keep the left
+   element first — that tie rule is exactly the stability the
+   surface documents, and it is proved below for every input,
+   not sampled.  `algoMsortBy` splits at the midpoint
+   (`mid = lo + (hi - lo) / 2`) like the surface worker; the
+   in-place Vec/tmp scratch layout is abstracted to lists, and
+   the element type to a key function into Int (the surface is
+   generic over T with `<`/`==`; Int keys are the model of that
+   order, tagged pairs below model stability).
+
+   The heap is modelled as a binary tree rather than the
+   surface's Vec layout (children of i at 2i+1, 2i+2): insert
+   bubbles the new element up the path it descends, swapping
+   with a larger parent — `heap_sift_up_dir`'s rule — and pop
+   returns the root and melds the two sub-heaps by repeatedly
+   promoting the smaller root, the heap-order restoration
+   `heap_sift_down_dir` performs by choosing the smaller child.
+   What is proved for every heap is the invariant the surface
+   maintains (every root is ≤ everything below it), that push
+   and pop preserve it, that pop returns a minimum, and that
+   draining by repeated pop is sorted.  The array index
+   arithmetic, the last-element move in `heap_pop_dir`, and the
+   complete-tree shape/balance are NOT modelled; those are tied
+   to the surface by the golden algo/algo2 pop-order checks and
+   a random differential against the transpiler (see
+   docs/algo-design.md).  Max-heap (`largest = true`) is the
+   same machinery read in the dual order and is not modelled
+   separately.
+
+   Sources: Hoare, "Quicksort", Computer Journal 1962 (the
+   divide-and-conquer sorting frame; merge sort itself is von
+   Neumann's, 1945); Williams, "Algorithm 232: Heapsort", CACM
+   1964 (the binary heap); Knuth, TAoCP vol. 3, §5.2.4/§5.4
+   (merge sorting, stability, priority queues).  The model and
+   proofs are this project's own. -/
+
+/-- Merge of two key-sorted lists, left head winning ties —
+    `algo_msort_range`'s merge loop. -/
+def algoMergeBy {α : Type} (key : α → Int) :
+    List α → List α → List α
+  | [], ys => ys
+  | xs, [] => xs
+  | a :: xs, b :: ys =>
+      if key b < key a then b :: algoMergeBy key (a :: xs) ys
+      else a :: algoMergeBy key xs (b :: ys)
+termination_by xs ys => xs.length + ys.length
+
+/-- Key-sortedness: every earlier key ≤ every later key. -/
+abbrev AlgoSortedBy {α : Type} (key : α → Int) (l : List α) : Prop :=
+  l.Pairwise (fun x y => key x ≤ key y)
+
+/-- Merge neither drops, duplicates nor invents elements. -/
+theorem algoMergeBy_perm {α : Type} (key : α → Int) :
+    ∀ xs ys, (algoMergeBy key xs ys).Perm (xs ++ ys) := by
+  intro xs ys
+  induction xs, ys using algoMergeBy.induct key with
+  | case1 ys => simp [algoMergeBy]
+  | case2 xs _ => simp [algoMergeBy]
+  | case3 a xs b ys h ih =>
+      simp only [algoMergeBy, h, ite_true]
+      exact (List.Perm.cons b ih).trans
+        (List.perm_middle.symm.trans
+          (List.Perm.cons a (List.Perm.refl _)))
+  | case4 a xs b ys h ih =>
+      simp only [algoMergeBy, h, ite_false]
+      exact List.Perm.cons a ih
+
+/-- Merging two sorted lists is sorted, for every pair of
+    inputs.  The head taken is ≤ every element that can follow
+    it: membership in the merge is membership in the inputs
+    (the permutation theorem), and each input's head bounds its
+    tail. -/
+theorem algoMergeBy_sorted {α : Type} (key : α → Int) :
+    ∀ xs ys, AlgoSortedBy key xs → AlgoSortedBy key ys →
+      AlgoSortedBy key (algoMergeBy key xs ys) := by
+  intro xs ys
+  induction xs, ys using algoMergeBy.induct key with
+  | case1 ys => intro _ hy; simpa [algoMergeBy] using hy
+  | case2 xs _ => intro hx _; simpa [algoMergeBy] using hx
+  | case3 a xs b ys h ih =>
+      intro hx hy
+      have hx := List.pairwise_cons.mp hx
+      have hy := List.pairwise_cons.mp hy
+      simp only [algoMergeBy, h, ite_true]
+      refine List.pairwise_cons.mpr
+        ⟨?_, ih (List.pairwise_cons.mpr hx) hy.2⟩
+      intro x hmem
+      have hmem' : x ∈ (a :: xs) ++ ys :=
+        (algoMergeBy_perm key (a :: xs) ys).mem_iff.mp hmem
+      simp only [List.mem_append, List.mem_cons] at hmem'
+      rcases hmem' with (rfl | hmem') | hmem'
+      · omega
+      · exact Int.le_trans (by omega) (hx.1 x hmem')
+      · exact hy.1 x hmem'
+  | case4 a xs b ys h ih =>
+      intro hx hy
+      have hx := List.pairwise_cons.mp hx
+      have hy := List.pairwise_cons.mp hy
+      simp only [algoMergeBy, h, ite_false]
+      refine List.pairwise_cons.mpr
+        ⟨?_, ih hx.2 (List.pairwise_cons.mpr hy)⟩
+      intro x hmem
+      have hmem' : x ∈ xs ++ b :: ys :=
+        (algoMergeBy_perm key xs (b :: ys)).mem_iff.mp hmem
+      simp only [List.mem_append, List.mem_cons] at hmem'
+      have hab : key a ≤ key b := by omega
+      rcases hmem' with hmem' | (rfl | hmem')
+      · exact hx.1 x hmem'
+      · exact hab
+      · exact Int.le_trans hab (hy.1 x hmem')
+
+/-- Merge stability: the elements of any one key come out as
+    the left list's such elements followed by the right list's,
+    in order.  The only delicate step is taking a right head
+    of key k, which happens only when the left head's key is
+    greater than k — and then sortedness of the left list
+    excludes key k from it entirely. -/
+theorem algoMergeBy_filter_key {α : Type} (key : α → Int)
+    (k : Int) :
+    ∀ xs ys, AlgoSortedBy key xs → AlgoSortedBy key ys →
+      (algoMergeBy key xs ys).filter (fun x => decide (key x = k))
+        = xs.filter (fun x => decide (key x = k))
+          ++ ys.filter (fun x => decide (key x = k)) := by
+  intro xs ys
+  induction xs, ys using algoMergeBy.induct key with
+  | case1 ys => intro _ _; simp [algoMergeBy]
+  | case2 xs _ => intro _ _; simp [algoMergeBy]
+  | case3 a xs b ys h ih =>
+      intro hx hy
+      have hx := List.pairwise_cons.mp hx
+      have hy := List.pairwise_cons.mp hy
+      have ih' := ih (List.pairwise_cons.mpr hx) hy.2
+      simp only [algoMergeBy, h, ite_true]
+      by_cases hb : key b = k
+      · have hleft : (a :: xs).filter
+            (fun x => decide (key x = k)) = [] := by
+          rw [List.filter_eq_nil_iff]
+          intro x hmem
+          simp only [List.mem_cons] at hmem
+          simp only [decide_eq_true_eq]
+          rcases hmem with rfl | hmem
+          · omega
+          · have := hx.1 x hmem; omega
+        simp [hb, ih', hleft]
+      · simp [List.filter_cons, hb, ih']
+  | case4 a xs b ys h ih =>
+      intro hx hy
+      have hx := List.pairwise_cons.mp hx
+      have hy := List.pairwise_cons.mp hy
+      have ih' := ih hx.2 (List.pairwise_cons.mpr hy)
+      simp only [algoMergeBy, h, ite_false]
+      by_cases ha : key a = k
+      · simp [List.filter_cons, ha, ih']
+      · simp [List.filter_cons, ha, ih']
+
+/-- Merge sort: split at the midpoint, sort both halves,
+    merge — `algo_sort` / `algo_msort_range`. -/
+def algoMsortBy {α : Type} (key : α → Int) (l : List α) :
+    List α :=
+  if _h : l.length ≤ 1 then l
+  else algoMergeBy key
+    (algoMsortBy key (l.take (l.length / 2)))
+    (algoMsortBy key (l.drop (l.length / 2)))
+termination_by l.length
+decreasing_by
+  · simp only [List.length_take]; omega
+  · simp only [List.length_drop]; omega
+
+/-- The merge sort theorem, for every input list: the output
+    is key-sorted, is a permutation of the input, and is
+    stable (each key's elements keep their input order). -/
+theorem algoMsortBy_spec {α : Type} (key : α → Int) :
+    ∀ l, AlgoSortedBy key (algoMsortBy key l)
+      ∧ (algoMsortBy key l).Perm l
+      ∧ ∀ k : Int,
+          (algoMsortBy key l).filter
+              (fun x => decide (key x = k))
+            = l.filter (fun x => decide (key x = k)) := by
+  intro l
+  induction hlen : l.length using Nat.strongRecOn
+    generalizing l with
+  | _ n ih =>
+    by_cases hsmall : l.length ≤ 1
+    · have hEq : algoMsortBy key l = l := by
+        rw [algoMsortBy]; simp [hsmall]
+      refine ⟨?_, by rw [hEq],
+        fun k => by rw [hEq]⟩
+      rw [hEq]
+      match l, hsmall with
+      | [], _ => exact List.Pairwise.nil
+      | [_], _ => exact List.Pairwise.cons (by simp) List.Pairwise.nil
+      | _ :: _ :: _, h => simp at h
+    · have hEq : algoMsortBy key l = algoMergeBy key
+          (algoMsortBy key (l.take (l.length / 2)))
+          (algoMsortBy key (l.drop (l.length / 2))) := by
+        rw [algoMsortBy]; simp [hsmall]
+      have htake : (l.take (l.length / 2)).length < n := by
+        rw [← hlen]; simp only [List.length_take]; omega
+      have hdrop : (l.drop (l.length / 2)).length < n := by
+        rw [← hlen]; simp only [List.length_drop]; omega
+      obtain ⟨hs1, hp1, hf1⟩ :=
+        ih _ htake _ rfl
+      obtain ⟨hs2, hp2, hf2⟩ :=
+        ih _ hdrop _ rfl
+      refine ⟨hEq ▸ algoMergeBy_sorted key _ _ hs1 hs2, ?_, ?_⟩
+      · rw [hEq]
+        exact (algoMergeBy_perm key _ _).trans
+          ((hp1.append hp2).trans
+            (by rw [List.take_append_drop]))
+      · intro k
+        rw [hEq, algoMergeBy_filter_key key k _ _ hs1 hs2,
+          hf1 k, hf2 k, ← List.filter_append,
+          List.take_append_drop]
+
+/-- `algo_sort` on Int elements: sorted and a permutation,
+    for every input. -/
+theorem algoSortModel_spec (l : List Int) :
+    AlgoSortedBy id (algoMsortBy id l)
+      ∧ (algoMsortBy id l).Perm l :=
+  ⟨(algoMsortBy_spec id l).1, (algoMsortBy_spec id l).2.1⟩
+
+/-- Stability read on tagged elements: sorting pairs by their
+    first component keeps each key's tags in input order, for
+    every input — the surface's "equal elements keep their
+    input order". -/
+theorem algoSortModel_stable (l : List (Int × Int)) (k : Int) :
+    (algoMsortBy Prod.fst l).filter
+        (fun p => decide (p.1 = k))
+      = l.filter (fun p => decide (p.1 = k)) :=
+  (algoMsortBy_spec Prod.fst l).2.2 k
+
+/-- The golden algo data, sorted by the model: the same list
+    `algo_sort` prints in tests/golden/stdlib/algo.xp. -/
+theorem algoSortModel_golden :
+    algoMsortBy id [7, 2, 9, 2, 5, 2, 8, 1]
+      = [1, 2, 2, 2, 5, 7, 8, 9] := by
+  simp [algoMsortBy, algoMergeBy]
+
+/-- Stability on a concrete tagged input: the three key-2
+    tags 10, 20, 30 keep their order. -/
+theorem algoSortModel_stable_example :
+    algoMsortBy Prod.fst
+        [(2, 10), (1, 99), (2, 20), (3, 7), (2, 30)]
+      = [(1, 99), (2, 10), (2, 20), (2, 30), (3, 7)] := by
+  simp [algoMsortBy, algoMergeBy]
+
+/- ── Binary heap ─────────────────────────────────────────────── -/
+
+/-- Binary heap as a tree (see the correspondence note at the
+    head of this section for what this abstracts). -/
+inductive AlgoHeap where
+  | empty : AlgoHeap
+  | node (v : Int) (l r : AlgoHeap) : AlgoHeap
+
+/-- The elements of a heap, root first. -/
+def AlgoHeap.elems : AlgoHeap → List Int
+  | .empty => []
+  | .node v l r => v :: (l.elems ++ r.elems)
+
+/-- The heap invariant: every root is ≤ everything below it,
+    recursively — the property `heap_sift_up_dir` /
+    `heap_sift_down_dir` maintain in the Vec layout. -/
+def AlgoHeap.Ordered : AlgoHeap → Prop
+  | .empty => True
+  | .node v l r =>
+      (∀ x ∈ l.elems, v ≤ x) ∧ (∀ x ∈ r.elems, v ≤ x)
+        ∧ l.Ordered ∧ r.Ordered
+
+/-- Push: descend one path, bubbling the smaller of the new
+    element and each root upward — sift-up's swap rule. -/
+def AlgoHeap.insert (x : Int) : AlgoHeap → AlgoHeap
+  | .empty => .node x .empty .empty
+  | .node v l r =>
+      if x < v then .node x (l.insert v) r
+      else .node v (l.insert x) r
+
+/-- Meld two heaps by promoting the smaller root — the
+    heap-order restoration pop performs. -/
+def AlgoHeap.merge : AlgoHeap → AlgoHeap → AlgoHeap
+  | .empty, t => t
+  | t, .empty => t
+  | .node v l r, .node w l' r' =>
+      if v ≤ w then .node v (AlgoHeap.merge l (.node w l' r')) r
+      else .node w (AlgoHeap.merge (.node v l r) l') r'
+termination_by a b => a.elems.length + b.elems.length
+decreasing_by
+  · simp only [AlgoHeap.elems, List.length_cons,
+      List.length_append]; omega
+  · simp only [AlgoHeap.elems, List.length_cons,
+      List.length_append]; omega
+
+/-- Pop: the root, with the sub-heaps melded — `heap_pop`. -/
+def AlgoHeap.pop : AlgoHeap → Option (Int × AlgoHeap)
+  | .empty => none
+  | .node v l r => some (v, AlgoHeap.merge l r)
+
+/-- Push adds exactly the pushed element. -/
+theorem AlgoHeap.insert_elems_perm :
+    ∀ (x : Int) (t : AlgoHeap),
+      (t.insert x).elems.Perm (x :: t.elems) := by
+  intro x t
+  induction t generalizing x with
+  | empty => simp [AlgoHeap.insert, AlgoHeap.elems]
+  | node v l r ihl _ =>
+      by_cases h : x < v
+      · simp only [AlgoHeap.insert, h, ite_true, AlgoHeap.elems]
+        exact List.Perm.cons x
+          ((ihl v).append (List.Perm.refl _))
+      · simp only [AlgoHeap.insert, h, ite_false, AlgoHeap.elems]
+        exact (List.Perm.cons v
+          ((ihl x).append (List.Perm.refl _))).trans
+          (List.Perm.swap x v _)
+
+/-- Push preserves the heap invariant, for every heap and
+    element. -/
+theorem AlgoHeap.insert_ordered :
+    ∀ (x : Int) (t : AlgoHeap), t.Ordered → (t.insert x).Ordered := by
+  intro x t
+  induction t generalizing x with
+  | empty => intro _; simp [AlgoHeap.insert, AlgoHeap.Ordered,
+      AlgoHeap.elems]
+  | node v l r ihl _ =>
+      intro ht
+      obtain ⟨hvl, hvr, hl, hr⟩ := ht
+      by_cases h : x < v
+      · simp only [AlgoHeap.insert, h, ite_true, AlgoHeap.Ordered]
+        refine ⟨?_, fun y hy => Int.le_trans (by omega) (hvr y hy),
+          ihl v hl, hr⟩
+        intro y hy
+        have hy' : y ∈ v :: l.elems :=
+          (AlgoHeap.insert_elems_perm v l).mem_iff.mp hy
+        simp only [List.mem_cons] at hy'
+        rcases hy' with rfl | hy'
+        · omega
+        · exact Int.le_trans (by omega) (hvl y hy')
+      · simp only [AlgoHeap.insert, h, ite_false, AlgoHeap.Ordered]
+        refine ⟨?_, hvr, ihl x hl, hr⟩
+        intro y hy
+        have hy' : y ∈ x :: l.elems :=
+          (AlgoHeap.insert_elems_perm x l).mem_iff.mp hy
+        simp only [List.mem_cons] at hy'
+        rcases hy' with rfl | hy'
+        · exact by omega
+        · exact hvl y hy'
+
+/-- Meld neither drops, duplicates nor invents elements. -/
+theorem AlgoHeap.merge_elems_perm :
+    ∀ a b, (AlgoHeap.merge a b).elems.Perm (a.elems ++ b.elems) := by
+  intro a b
+  induction a, b using AlgoHeap.merge.induct with
+  | case1 t => simp [AlgoHeap.merge, AlgoHeap.elems]
+  | case2 t _ => simp [AlgoHeap.merge, AlgoHeap.elems]
+  | case3 v l r w l' r' h ih =>
+      simp only [AlgoHeap.merge, h, ite_true, AlgoHeap.elems]
+      exact List.Perm.cons v
+        ((ih.append (List.Perm.refl _)).trans
+          (by show (l.elems ++ (AlgoHeap.node w l' r').elems
+                  ++ r.elems).Perm
+                ((l.elems ++ r.elems)
+                  ++ w :: (l'.elems ++ r'.elems))
+              simp only [List.append_assoc, AlgoHeap.elems]
+              exact List.Perm.append (List.Perm.refl _)
+                List.perm_append_comm))
+  | case4 v l r w l' r' h ih =>
+      simp only [AlgoHeap.merge, h, ite_false, AlgoHeap.elems]
+      show (w :: ((AlgoHeap.merge (AlgoHeap.node v l r) l').elems
+            ++ r'.elems)).Perm
+          ((v :: (l.elems ++ r.elems))
+            ++ w :: (l'.elems ++ r'.elems))
+      exact (List.Perm.cons w
+        ((ih.append (List.Perm.refl _)).trans
+          (by show (((AlgoHeap.node v l r).elems
+                  ++ l'.elems) ++ r'.elems).Perm
+                ((v :: (l.elems ++ r.elems))
+                  ++ (l'.elems ++ r'.elems))
+              simp only [List.append_assoc, AlgoHeap.elems]
+              exact (List.Perm.refl _)))).trans
+        (List.perm_middle (a := w)
+          (l₁ := v :: (l.elems ++ r.elems))
+          (l₂ := l'.elems ++ r'.elems)).symm
+
+/-- Meld preserves the heap invariant, for every pair of
+    heaps. -/
+theorem AlgoHeap.merge_ordered :
+    ∀ a b, a.Ordered → b.Ordered → (AlgoHeap.merge a b).Ordered := by
+  intro a b
+  induction a, b using AlgoHeap.merge.induct with
+  | case1 t => intro _ ht; simpa [AlgoHeap.merge] using ht
+  | case2 t _ => intro ht _; simpa [AlgoHeap.merge] using ht
+  | case3 v l r w l' r' h ih =>
+      intro ha hb
+      obtain ⟨hvl, hvr, hl, hr⟩ := ha
+      simp only [AlgoHeap.merge, h, ite_true, AlgoHeap.Ordered]
+      refine ⟨?_, hvr, ih hl hb, hr⟩
+      intro y hy
+      have hy' : y ∈ l.elems ++ (AlgoHeap.node w l' r').elems :=
+        (AlgoHeap.merge_elems_perm l _).mem_iff.mp hy
+      simp only [AlgoHeap.elems, List.mem_append,
+        List.mem_cons] at hy'
+      obtain ⟨hwl, hwr, _, _⟩ := hb
+      rcases hy' with hy' | rfl | hy' | hy'
+      · exact hvl y hy'
+      · exact h
+      · exact Int.le_trans h (hwl y hy')
+      · exact Int.le_trans h (hwr y hy')
+  | case4 v l r w l' r' h ih =>
+      intro ha hb
+      obtain ⟨hwl, hwr, hl', hr'⟩ := hb
+      have hwv : w ≤ v := by omega
+      simp only [AlgoHeap.merge, h, ite_false, AlgoHeap.Ordered]
+      refine ⟨?_, hwr, ih ha hl', hr'⟩
+      intro y hy
+      have hy' : y ∈ (AlgoHeap.node v l r).elems ++ l'.elems :=
+        (AlgoHeap.merge_elems_perm _ l').mem_iff.mp hy
+      simp only [AlgoHeap.elems, List.mem_append,
+        List.mem_cons] at hy'
+      obtain ⟨hvl, hvr, _, _⟩ := ha
+      rcases hy' with (rfl | hy' | hy') | hy'
+      · exact hwv
+      · exact Int.le_trans hwv (hvl y hy')
+      · exact Int.le_trans hwv (hvr y hy')
+      · exact hwl y hy'
+
+/-- Pop on a non-empty heap returns a minimum of the whole
+    heap, leaves a heap satisfying the invariant, and removes
+    exactly that element — for every heap. -/
+theorem AlgoHeap.pop_spec :
+    ∀ t : AlgoHeap, t.Ordered → ∀ v t', t.pop = some (v, t') →
+      t'.Ordered
+        ∧ (∀ x ∈ t.elems, v ≤ x)
+        ∧ t.elems.Perm (v :: t'.elems) := by
+  intro t ht v t' hpop
+  match t, ht, hpop with
+  | .node a l r, ht, hpop =>
+      simp only [AlgoHeap.pop, Option.some.injEq,
+        Prod.mk.injEq] at hpop
+      obtain ⟨rfl, rfl⟩ := hpop
+      obtain ⟨hal, har, hl, hr⟩ := ht
+      refine ⟨AlgoHeap.merge_ordered l r hl hr, ?_, ?_⟩
+      · intro x hx
+        simp only [AlgoHeap.elems, List.mem_cons,
+          List.mem_append] at hx
+        rcases hx with rfl | hx | hx
+        · omega
+        · exact hal x hx
+        · exact har x hx
+      · simp only [AlgoHeap.elems]
+        exact List.Perm.cons a
+          (AlgoHeap.merge_elems_perm l r).symm
+
+/-- Drain a heap by repeated pop — `heap_sort`'s extraction
+    loop. -/
+def AlgoHeap.drain : AlgoHeap → List Int
+  | .empty => []
+  | .node v l r => v :: (AlgoHeap.merge l r).drain
+termination_by t => t.elems.length
+decreasing_by
+  have hlen := (AlgoHeap.merge_elems_perm l r).length_eq
+  simp only [AlgoHeap.elems, List.length_cons,
+    List.length_append] at hlen ⊢
+  omega
+
+/-- Draining an ordered heap yields a sorted permutation of
+    its elements, for every heap. -/
+theorem AlgoHeap.drain_spec :
+    ∀ t : AlgoHeap, t.Ordered →
+      AlgoSortedBy id t.drain ∧ t.drain.Perm t.elems := by
+  intro t
+  induction hlen : t.elems.length using Nat.strongRecOn
+    generalizing t with
+  | _ n ih =>
+    intro ht
+    match t, ht, hlen with
+    | .empty, _, _ =>
+        simp [AlgoHeap.drain, AlgoHeap.elems, AlgoSortedBy]
+    | .node v l r, ht, hlen =>
+        obtain ⟨hvl, hvr, hl, hr⟩ := ht
+        have hmergeOrd := AlgoHeap.merge_ordered l r hl hr
+        have hlen' : (AlgoHeap.merge l r).elems.length < n := by
+          have h := (AlgoHeap.merge_elems_perm l r).length_eq
+          simp only [AlgoHeap.elems, List.length_cons,
+            List.length_append] at h hlen
+          omega
+        obtain ⟨hsorted, hperm⟩ := ih _ hlen' _ rfl hmergeOrd
+        simp only [AlgoHeap.drain]
+        refine ⟨?_, ?_⟩
+        · rw [AlgoSortedBy, List.pairwise_cons]
+          refine ⟨?_, hsorted⟩
+          intro x hx
+          have hx' : x ∈ (AlgoHeap.merge l r).elems :=
+            hperm.mem_iff.mp hx
+          have hx'' : x ∈ l.elems ++ r.elems :=
+            (AlgoHeap.merge_elems_perm l r).mem_iff.mp hx'
+          simp only [List.mem_append] at hx''
+          show id v ≤ id x
+          rcases hx'' with hx'' | hx''
+          · exact hvl x hx''
+          · exact hvr x hx''
+        · simp only [AlgoHeap.elems]
+          exact List.Perm.cons v
+            (hperm.trans (AlgoHeap.merge_elems_perm l r))
+
+/-- Building a heap by pushing every element of a list, then
+    draining it, sorts the list — `heap_sort`, for every
+    input. -/
+theorem algoHeapSortModel_spec (l : List Int) :
+    AlgoSortedBy id
+        ((l.foldl (fun t x => t.insert x) AlgoHeap.empty).drain)
+      ∧ ((l.foldl (fun t x => t.insert x)
+            AlgoHeap.empty).drain).Perm l := by
+  have hfold : ∀ (xs : List Int) (t : AlgoHeap),
+      t.Ordered →
+      (xs.foldl (fun t x => t.insert x) t).Ordered
+        ∧ (xs.foldl (fun t x => t.insert x) t).elems.Perm
+            (xs ++ t.elems) := by
+    intro xs
+    induction xs with
+    | nil => intro t ht; exact ⟨ht, by simp⟩
+    | cons x xs ih =>
+        intro t ht
+        obtain ⟨hord, hperm⟩ :=
+          ih (t.insert x) (AlgoHeap.insert_ordered x t ht)
+        refine ⟨hord, hperm.trans ?_⟩
+        simp only [List.cons_append]
+        exact (List.Perm.append (List.Perm.refl _)
+          (AlgoHeap.insert_elems_perm x t)).trans
+          List.perm_middle
+  obtain ⟨hord, hperm⟩ := hfold l AlgoHeap.empty trivial
+  obtain ⟨hsorted, hdrain⟩ := AlgoHeap.drain_spec _ hord
+  exact ⟨hsorted, hdrain.trans (hperm.trans (by simp [AlgoHeap.elems]))⟩
+
+/-- The golden heap sequence: pushing 5, 1, 4, 1, 3 and
+    popping to empty yields 1, 1, 3, 4, 5 — the
+    `heap_pop_order` line of tests/golden/stdlib/algo.xp. -/
+theorem algoHeap_golden :
+    (([5, 1, 4, 1, 3].foldl (fun t x => t.insert x)
+        AlgoHeap.empty).drain) = [1, 1, 3, 4, 5] := by
+  simp [AlgoHeap.drain, AlgoHeap.merge, AlgoHeap.insert]
+
 
 end XPhageCore
