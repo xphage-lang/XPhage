@@ -47599,4 +47599,126 @@ theorem llvmCorpus_has_nonzero_exit :
     ∃ row ∈ llvmCorpusExpected, row.2 ≠ 0 := by
   decide
 
+/- ── Behavioural refinement: secondary
+     spans and rendering ──
+
+   Diagnostic refinement pinned primary span,
+   severity, underline and help, and said
+   plainly that secondary spans, suggested
+   replacements and formatted rendering were
+   unrefined.  This section pins them.  A
+   five-program corpus: duplicate pulse
+   (XP2010), duplicate forge and duplicate
+   enum (XP2011), each carrying a secondary
+   span at the previous definition with its
+   label; an undefined name with a help
+   suggestion and no secondary span; and a
+   shadowing warning.  For every program the
+   full emission row — code, primary line and
+   column, severity, underline, help,
+   has-secondary, secondary line and column,
+   secondary label, has-replacement,
+   replacement text and message — and the
+   exact formatted rendering (header,
+   location, source snippet, caret underline,
+   secondary location line, help line) are
+   pinned here.
+   `tests/formal/check_secondary_behaviour.py`,
+   run by `make check-formal`, checks the
+   real C++ analyser and its
+   `format_diagnostic` rendering against
+   exactly these pins through the driver,
+   whose output now carries the secondary
+   and replacement fields and a render mode.
+   One honest finding is pinned rather than
+   hidden: no corpus diagnostic carries a
+   suggested replacement, and the field has
+   no emission site in the compiler sources
+   today — the pin records that absence so
+   adding one is a deliberate, reviewed
+   change to this corpus.
+
+   Primary sources for the shape.  Maranget,
+   JFP 2007, cited above — diagnostics as
+   specified behaviour, here specified down
+   to the rendered block a user reads.  Leroy,
+   CACM 2009, cited above — behavioural
+   refinement by differential testing.  The
+   two-location shape (primary span plus a
+   labelled secondary span, "previous
+   definition here") follows the rustc/clang
+   diagnostic convention the renderer cites
+   in its own comment.  The corpus and driver
+   are this project's own; no code copied.
+
+   Honest scope.  A corpus differential is
+   not a proof over all inputs: three
+   secondary-span shapes, one help shape, one
+   warning shape, rendering without colour
+   and with the corpus file name.  Colour
+   rendering, multi-line spans, secondary
+   snippets and suggested replacements (no
+   emission site today) remain unrefined.
+   No whole-language or Rust-level claim is
+   made; the limitations section stays. -/
+
+/-- Secondary-span corpus sources, pinned
+    identically in
+    `tests/formal/check_secondary_behaviour.py`. -/
+def secondaryCorpusSources : List String :=
+  ["pulse f() -> int { return 1 }\npulse f() -> int { return 2 }\npulse main() -> int { return f() }\n", "forge Point { x: int }\nforge Point { y: int }\npulse main() -> int { return 0 }\n", "enum Color { Red Green }\nenum Color { Blue }\npulse main() -> int { return 0 }\n", "pulse main() -> int {\n  shadow counter = 1;\n  beam countr;\n  return 0\n}\n", "pulse main() -> int {\n  shadow x = 1;\n  shadow x = 2;\n  beam x;\n  return 0\n}\n"]
+
+/-- Expected full emission per corpus source:
+    (code, line, col, severity, underline,
+    has-help, has-secondary, secondary line,
+    secondary col, secondary label,
+    has-replacement, replacement, message). -/
+def secondaryCorpusExpected :
+    List (List (String × Nat × Nat × String ×
+      Nat × Nat × Nat × Nat × Nat × String ×
+      Nat × String × String)) :=
+  [
+    [("XP2010", 2, 1, "error", 1, 0, 1, 1, 1, "previous definition of `f` here", 0, "", "the function `f` is defined multiple times")],
+    [("XP2011", 2, 1, "error", 5, 0, 1, 1, 1, "previous definition of `Point` here", 0, "", "the type `Point` is defined multiple times")],
+    [("XP2011", 2, 1, "error", 5, 0, 1, 1, 1, "previous definition of `Color` here", 0, "", "the type `Color` is defined multiple times")],
+    [("XP2001", 3, 8, "error", 6, 1, 0, 0, 0, "", 0, "", "cannot find value `countr` in this scope")],
+    [("XP2020", 3, 0, "warning", 1, 0, 0, 0, 0, "", 0, "", "variable `x` shadows a previous declaration in the same scope")],
+  ]
+
+/-- Expected formatted rendering per corpus
+    source, byte for byte as
+    `format_diagnostic` emits it without
+    colour, separator line included. -/
+def secondaryCorpusRendered : List String :=
+  ["error[XP2010]: the function `f` is defined multiple times\n  --> <corpus>:2:1\n  |\n2 | pulse f() -> int { return 2 }\n  | ^\n  |\n  --> <corpus>:1:1 (previous definition of `f` here)\n---\n", "error[XP2011]: the type `Point` is defined multiple times\n  --> <corpus>:2:1\n  |\n2 | forge Point { y: int }\n  | ^^^^^\n  |\n  --> <corpus>:1:1 (previous definition of `Point` here)\n---\n", "error[XP2011]: the type `Color` is defined multiple times\n  --> <corpus>:2:1\n  |\n2 | enum Color { Blue }\n  | ^^^^^\n  |\n  --> <corpus>:1:1 (previous definition of `Color` here)\n---\n", "error[XP2001]: cannot find value `countr` in this scope\n  --> <corpus>:3:8\n  |\n3 |   beam countr;\n  |        ^^^^^^\n  |\n  = help: did you mean `counter`?\n---\n", "warning[XP2020]: variable `x` shadows a previous declaration in the same scope\n  --> <corpus>:3:0\n  |\n3 |   shadow x = 2;\n  | ^\n  |\n---\n"]
+
+/-- Expected analysis verdict per corpus
+    source. -/
+def secondaryCorpusOk : List Nat :=
+  [0, 0, 0, 0, 1]
+
+theorem secondaryCorpus_lengths :
+    secondaryCorpusSources.length = 5 ∧
+    secondaryCorpusExpected.length = 5 ∧
+    secondaryCorpusRendered.length = 5 ∧
+    secondaryCorpusOk.length = 5 := by
+  decide
+
+/-- Every pinned code is in the registry
+    pinned earlier. -/
+theorem secondaryCorpus_codes_registered :
+    ∀ rows ∈ secondaryCorpusExpected,
+      ∀ row ∈ rows,
+        row.1 ∈ frontDiagCodes := by
+  decide
+
+/-- The corpus really exercises secondary
+    spans: at least one pinned row carries
+    one, so this section cannot drift into
+    re-pinning primary-only emission. -/
+theorem secondaryCorpus_has_secondary :
+    ∃ rows ∈ secondaryCorpusExpected,
+      ∃ row ∈ rows, row.2.2.2.2.2.2.1 = 1 := by
+  decide
+
 end XPhageCore

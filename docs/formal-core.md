@@ -1274,6 +1274,26 @@ What this is not:
   capsule and Echo shapes remain on the
   golden and random differentials, and this
   is not a whole-language claim.
+  Secondary-span and rendering refinement
+  pins what diagnostic refinement left out:
+  five programs (duplicate pulse, forge and
+  enum carrying a labelled "previous
+  definition here" secondary span, a
+  did-you-mean help shape, a shadowing
+  warning) with the full emission row and the
+  exact formatted rendering — header,
+  location, snippet, caret underline,
+  secondary location, help line — checked
+  against the real analyser and renderer by
+  `tests/formal/check_secondary_behaviour.py`
+  in `make check-formal` (Maranget, JFP 2007;
+  Leroy, CACM 2009).  No corpus diagnostic
+  carries a suggested replacement and the
+  field has no emission site today; the pin
+  records that absence.  Corpus differential
+  only; colour rendering, multi-line spans
+  and secondary snippets remain unrefined,
+  and this is not a whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 

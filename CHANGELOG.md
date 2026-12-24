@@ -25,6 +25,30 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: secondary span and rendering
+  refinement — a five-program corpus pinning
+  the full diagnostic emission (primary span,
+  severity, underline, help, secondary span
+  and label, suggested replacement, message)
+  and the exact formatted rendering for
+  duplicate pulse/forge/enum (XP2010/XP2011,
+  "previous definition here"), a
+  did-you-mean help shape and a shadowing
+  warning, checked by
+  `tests/formal/check_secondary_behaviour.py`
+  (wired into `make check-formal`) through a
+  driver that now prints the secondary and
+  replacement fields and a render mode
+  (Maranget, JFP 2007; Leroy, CACM 2009).
+  One finding pinned, not hidden: no corpus
+  diagnostic carries a suggested replacement
+  and the field has no emission site in the
+  compiler today.  Corpus differential only;
+  colour rendering, multi-line spans and
+  secondary snippets remain unrefined.  Not a
+  whole-language or Rust-level claim — the
+  limitations section stays, with no
+  `sorry`.
 - Formal core: LLVM backend behavioural
   refinement — a seven-program corpus (the
   backend five plus a Vec push/index sum and
