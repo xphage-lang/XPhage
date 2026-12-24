@@ -199,6 +199,13 @@ check_eq "Option<Vec<int>>"                 "$(run "$DIR/enums/option_of_vec.xp"
 check_eq "probe binding usable as argument" "$(run "$DIR/enums/probe_binding_as_arg.xp")"  "n=3
 circle=3"
 check_eq "probe binding as inner subject"   "$(run "$DIR/enums/probe_binding_as_subject.xp")" "circle=4"
+# Arm temporaries die on the arm path: a string-literal argument in the
+# untaken Some arm of a None must not be destroyed after the probe
+# (LLVM backend freed a garbage pointer; the algo2 segfault).
+check_eq "probe arm temporaries scoped to the arm" "$(run "$DIR/enums/probe_arm_temp_scope.xp")" "first none
+second 1
+two
+done"
 
 section "Enums (continued): nesting, payload types, arity, arguments"
 check_eq "Result<Option<Option<int>>,str> (3 deep)" "$(run "$DIR/enums/three_deep_nesting.xp")" "k=-1 err=neg
