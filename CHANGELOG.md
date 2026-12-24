@@ -25,6 +25,31 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: dominator algorithm — the
+  SSA-construction definitions now have
+  their computation, in the iterative
+  dataflow form Cooper, Harvey & Kennedy
+  start from: candidate dominator sets
+  shrinking from every block by
+  `Dom(entry) = {entry}`,
+  `Dom(n) = {n} ∪ ⋂ Dom(preds)`, proved to
+  reach a fixpoint within the initial
+  candidate count and to be exact there —
+  computed membership if and only if
+  Prosser dominance — with immediate
+  dominators extracted from the computed
+  sets (Cooper, Harvey & Kennedy, Rice
+  TR-06-33870, 2001; Lengauer & Tarjan,
+  TOPLAS 1979, cited for the complexity
+  trade; Kildall, POPL 1973, termination).
+  Set-based dataflow only: not the
+  intersect walk over idom pointers, not
+  Lengauer–Tarjan, no complexity bound
+  beyond termination, and no proof the real
+  backend computes dominators this way.
+  Not a whole-language or Rust-level claim
+  — the limitations section stays, with no
+  `sorry`.
 - Formal core: alias worklist with field
   and context sensitivity — the Andersen
   constraint layer now has its solver: a

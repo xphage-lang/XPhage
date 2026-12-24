@@ -45391,4 +45391,856 @@ example :
         (by omega) h1
       omega
 
+/- ── Dominator algorithm: iterative
+     dataflow ──
+
+   The SSA-construction section above defined
+   dominance over paths, characterised the
+   immediate dominator and the dominance
+   frontier, and said plainly that no
+   algorithm computing them was mechanized.
+   This section mechanizes the computation
+   in the form Cooper, Harvey & Kennedy
+   start from: dominance as a forward
+   dataflow problem.  Each block carries a
+   candidate dominator set, initially every
+   block; a round replaces it by the block
+   itself together with the intersection of
+   its predecessors' sets, the entry pinned
+   to itself.  Rounds only shrink, the total
+   candidate count is a finite potential, so
+   a fixpoint is reached within that many
+   rounds — and the fixpoint is exact: a
+   block is in the computed set if and only
+   if it dominates in Prosser's path sense.
+   Soundness is a path invariant (a computed
+   dominator of the last block is on the
+   path or is a computed dominator of its
+   head, and the head is the entry);
+   completeness is the greatest-fixpoint
+   argument (true dominators survive every
+   round).  The immediate dominator is then
+   extracted from the computed sets: the
+   strict computed dominator contained in
+   every other strict computed dominator's
+   set is `IsIdom` in the path sense.
+
+   Primary sources for the shape.  Cooper,
+   Harvey & Kennedy, "A Simple, Fast
+   Dominance Algorithm", Rice TR-06-33870,
+   2001 — dominance as iterative dataflow,
+   `Dom(entry) = {entry}` and
+   `Dom(n) = {n} ∪ ⋂ Dom(preds)`, iterated
+   to a fixpoint; their paper then replaces
+   the sets by immediate-dominator pointers
+   and an intersect walk, which is the
+   representation optimisation not
+   mechanized here.  Lengauer & Tarjan,
+   TOPLAS 1(1), 1979, cited above — the
+   near-linear algorithm, cited for the
+   complexity trade, not mechanized.
+   Kildall, POPL 1973, cited above —
+   iterative dataflow over a finite lattice
+   terminates; here the lattice is candidate
+   sets shrinking from the top.  Cytron et
+   al., TOPLAS 1991, cited above — the
+   dominator information SSA construction
+   consumes.  Definitions follow those
+   sources; the mechanization and proofs are
+   this project's own, no code copied.
+
+   Honest scope.  The mechanized algorithm
+   is the set-based iterative dataflow, not
+   Cooper–Harvey–Kennedy's intersect walk
+   over idom pointers and not
+   Lengauer–Tarjan; no complexity bound is
+   proved beyond termination within the
+   initial candidate count.  Hypotheses are
+   explicit: a finite block list containing
+   every edge endpoint and the entry, every
+   non-entry block with a predecessor (the
+   reachable shape), and exactness is stated
+   for blocks and dominators in the list.
+   No proof the real backend computes
+   dominators this way.  No whole-language
+   or Rust-level claim is made; the
+   limitations section stays. -/
+
+/-- Predecessors of a block, from the edge
+    list. -/
+def domPreds (g : DomCFG) (n : Nat) :
+    List Nat :=
+  (g.filter (fun e => e.2 = n)).map Prod.fst
+
+theorem mem_domPreds {g : DomCFG}
+    {p n : Nat} :
+    p ∈ domPreds g n ↔ (p, n) ∈ g := by
+  unfold domPreds
+  simp only [List.mem_map, List.mem_filter]
+  constructor
+  · rintro ⟨e, ⟨he, he2⟩, rfl⟩
+    have : e = (e.1, n) := by
+      cases e with
+      | mk x y =>
+          simp at he2
+          simp [he2]
+    rw [this] at he
+    exact he
+  · intro h
+    exact ⟨(p, n), ⟨h, by simp⟩, rfl⟩
+
+/-- Intersection of predecessor candidate
+    sets, as a fold of filters over the
+    block list. -/
+def domInter (blocks : List Nat)
+    (dom : Nat → List Nat)
+    (preds : List Nat) : List Nat :=
+  preds.foldl
+    (fun acc p =>
+      acc.filter (fun d => d ∈ dom p))
+    blocks
+
+/-- Membership in the intersection:
+    in the block list and in every
+    predecessor's candidate set. -/
+theorem mem_domInter {blocks : List Nat}
+    {dom : Nat → List Nat}
+    {preds : List Nat} {d : Nat} :
+    d ∈ domInter blocks dom preds ↔
+      d ∈ blocks ∧
+        ∀ p ∈ preds, d ∈ dom p := by
+  have hgen : ∀ (preds : List Nat)
+      (acc : List Nat),
+      d ∈ preds.foldl
+          (fun acc p =>
+            acc.filter (fun d => d ∈ dom p))
+          acc ↔
+        d ∈ acc ∧
+          ∀ p ∈ preds, d ∈ dom p := by
+    intro preds
+    induction preds with
+    | nil => intro acc; simp
+    | cons p preds ih =>
+        intro acc
+        simp only [List.foldl_cons]
+        rw [ih]
+        simp only [List.mem_filter,
+          List.mem_cons]
+        constructor
+        · rintro ⟨⟨hacc, hp⟩, hrest⟩
+          refine ⟨hacc, fun q hq => ?_⟩
+          rcases hq with rfl | hq
+          · exact of_decide_eq_true hp
+          · exact hrest q hq
+        · rintro ⟨hacc, hall⟩
+          exact ⟨⟨hacc, by
+              simp [hall p (Or.inl rfl)]⟩,
+            fun q hq =>
+              hall q (Or.inr hq)⟩
+  exact hgen preds blocks
+
+/-- One dataflow round for one block: the
+    entry is pinned to itself; any other
+    block keeps itself and the intersection
+    of its predecessors' candidates. -/
+def domStep (blocks : List Nat)
+    (g : DomCFG) (entry : Nat)
+    (dom : Nat → List Nat) (n : Nat) :
+    List Nat :=
+  if n = entry then [entry]
+  else
+    let inter := domInter blocks dom
+      (domPreds g n)
+    if n ∈ inter then inter else n :: inter
+
+/-- Membership in a round's output for a
+    non-entry block, unfolded. -/
+theorem mem_domStep {blocks : List Nat}
+    {g : DomCFG} {entry n d : Nat}
+    {dom : Nat → List Nat}
+    (hn : n ≠ entry) :
+    d ∈ domStep blocks g entry dom n ↔
+      d = n ∨ (d ∈ blocks ∧
+        ∀ p, (p, n) ∈ g → d ∈ dom p) := by
+  unfold domStep
+  rw [if_neg hn]
+  by_cases hmem : n ∈ domInter blocks dom
+      (domPreds g n)
+  · rw [if_pos hmem, mem_domInter]
+    constructor
+    · intro h
+      exact Or.inr ⟨h.1, fun p hp =>
+        h.2 p (mem_domPreds.mpr hp)⟩
+    · rintro (rfl | ⟨hb, hp⟩)
+      · exact mem_domInter.mp hmem
+      · exact ⟨hb, fun p hp' =>
+          hp p (mem_domPreds.mp hp')⟩
+  · rw [if_neg hmem]
+    simp only [List.mem_cons, mem_domInter]
+    constructor
+    · rintro (rfl | ⟨hb, hp⟩)
+      · exact Or.inl rfl
+      · exact Or.inr ⟨hb, fun p hp' =>
+          hp p (mem_domPreds.mpr hp')⟩
+    · rintro (rfl | ⟨hb, hp⟩)
+      · exact Or.inl rfl
+      · exact Or.inr ⟨hb, fun p hp' =>
+          hp p (mem_domPreds.mp hp')⟩
+
+/-- The iteration: round 0 is every block
+    a candidate dominator of every block
+    (the top of the lattice); each further
+    round applies the dataflow step. -/
+def domIter (blocks : List Nat)
+    (g : DomCFG) (entry : Nat) :
+    Nat → Nat → List Nat
+  | 0 => fun _ => blocks
+  | k + 1 => domStep blocks g entry
+      (domIter blocks g entry k)
+
+/-- Every round's candidate set stays
+    inside the block list, for blocks in
+    the list. -/
+theorem domIter_subset_blocks
+    {blocks : List Nat} {g : DomCFG}
+    {entry : Nat}
+    (hentry : entry ∈ blocks) :
+    ∀ (k : Nat) {n : Nat}, n ∈ blocks →
+      ∀ d ∈ domIter blocks g entry k n,
+        d ∈ blocks := by
+  intro k
+  induction k with
+  | zero => intro n _ d hd; exact hd
+  | succ k _ =>
+      intro n hn d hd
+      by_cases hne : entry = n
+      · subst hne
+        have : domIter blocks g entry
+            (k + 1) entry = [entry] := by
+          show domStep blocks g entry _ _ = _
+          unfold domStep
+          rw [if_pos rfl]
+        rw [this] at hd
+        simp at hd
+        subst hd
+        exact hentry
+      · have hd' := (mem_domStep (fun h => hne h.symm)).mp hd
+        rcases hd' with rfl | ⟨hb, _⟩
+        · exact hn
+        · exact hb
+
+/-- Every block is always its own candidate
+    dominator. -/
+theorem domIter_self_mem
+    {blocks : List Nat} {g : DomCFG}
+    {entry : Nat} :
+    ∀ (k : Nat) {n : Nat}, n ∈ blocks →
+      n ∈ domIter blocks g entry k n := by
+  intro k
+  induction k with
+  | zero => intro n hn; exact hn
+  | succ k _ =>
+      intro n hn
+      by_cases hne : entry = n
+      · subst hne
+        show entry ∈ domStep blocks g entry
+          _ entry
+        unfold domStep
+        rw [if_pos rfl]
+        exact List.mem_cons_self
+      · exact (mem_domStep (fun h => hne h.symm)).mpr
+          (Or.inl rfl)
+
+/-- Rounds only shrink: the candidate set
+    of round `k + 1` is contained in round
+    `k`'s, for blocks in the list whose
+    predecessors are in the list.  This is
+    the monotone descent Kildall's
+    termination argument rests on. -/
+theorem domIter_shrink
+    {blocks : List Nat} {g : DomCFG}
+    {entry : Nat}
+    (hentry : entry ∈ blocks)
+    (hedges : ∀ p n, (p, n) ∈ g →
+      p ∈ blocks ∧ n ∈ blocks) :
+    ∀ (k : Nat) {n : Nat}, n ∈ blocks →
+      ∀ d ∈ domIter blocks g entry (k + 1) n,
+        d ∈ domIter blocks g entry k n := by
+  intro k
+  induction k with
+  | zero =>
+      intro n hn d hd
+      exact domIter_subset_blocks hentry 1 hn
+        d hd
+  | succ k ih =>
+      intro n hn d hd
+      by_cases hne : entry = n
+      · subst hne
+        have h1 : domIter blocks g entry
+            (k + 1 + 1) entry = [entry] := by
+          show domStep blocks g entry _ _ = _
+          unfold domStep
+          rw [if_pos rfl]
+        have h2 : domIter blocks g entry
+            (k + 1) entry = [entry] := by
+          show domStep blocks g entry _ _ = _
+          unfold domStep
+          rw [if_pos rfl]
+        rw [h1] at hd
+        rw [h2]
+        exact hd
+      · have hd' := (mem_domStep (fun h => hne h.symm)).mp hd
+        rcases hd' with rfl | ⟨hb, hp⟩
+        · exact domIter_self_mem (k + 1) hn
+        · exact (mem_domStep (fun h => hne h.symm)).mpr
+            (Or.inr ⟨hb, fun p hp' =>
+              ih (hedges p n hp').1 d
+                (hp p hp')⟩)
+
+/-- The counting step behind termination:
+    losing a candidate strictly shrinks the
+    filtered block list. -/
+theorem domFilter_mem_length_lt
+    {univ facts₁ facts₂ : List Nat}
+    {f : Nat}
+    (hfU : f ∈ univ)
+    (hsub : ∀ g ∈ facts₂, g ∈ facts₁)
+    (hf₁ : f ∈ facts₁)
+    (hf₂ : f ∉ facts₂) :
+    (univ.filter
+      (fun g => g ∈ facts₂)).length <
+    (univ.filter
+      (fun g => g ∈ facts₁)).length := by
+  induction univ with
+  | nil => cases hfU
+  | cons x xs ih =>
+      by_cases hx : x = f
+      · subst hx
+        simp only [List.filter_cons]
+        rw [if_neg (by simp [hf₂]),
+          if_pos (by simp [hf₁])]
+        have hle : (xs.filter
+              (fun g => g ∈ facts₂)).length ≤
+            (xs.filter
+              (fun g => g ∈ facts₁)).length := by
+          have hgen : ∀ (ys : List Nat),
+              (ys.filter
+                (fun g => g ∈ facts₂)).length ≤
+              (ys.filter
+                (fun g => g ∈ facts₁)).length := by
+            intro ys
+            induction ys with
+            | nil => simp
+            | cons y ys ihy =>
+                simp only [List.filter_cons]
+                by_cases hy2 : y ∈ facts₂
+                · rw [if_pos (by simp [hy2]),
+                    if_pos (by
+                      simp [hsub y hy2])]
+                  simp only [List.length_cons]
+                  omega
+                · rw [if_neg (by simp [hy2])]
+                  by_cases hy1 : y ∈ facts₁
+                  · rw [if_pos (by simp [hy1])]
+                    simp only [List.length_cons]
+                    omega
+                  · rw [if_neg (by simp [hy1])]
+                    exact ihy
+          exact hgen xs
+        simp only [List.length_cons]
+        omega
+      · have hfU' : f ∈ xs := by
+          rcases List.mem_cons.mp hfU with
+            h | h
+          · exact absurd h.symm hx
+          · exact h
+        have hlt := ih hfU'
+        simp only [List.filter_cons]
+        by_cases hx2 : x ∈ facts₂
+        · rw [if_pos (by simp [hx2]),
+            if_pos (by simp [hsub x hx2])]
+          simp only [List.length_cons]
+          omega
+        · rw [if_neg (by simp [hx2])]
+          by_cases hx1 : x ∈ facts₁
+          · rw [if_pos (by simp [hx1])]
+            simp only [List.length_cons]
+            omega
+          · rw [if_neg (by simp [hx1])]
+            exact hlt
+
+/-- Candidate potential: total candidates
+    over all blocks.  A round that changes
+    anything strictly decreases it. -/
+def domPotential (blocks : List Nat)
+    (g : DomCFG) (entry : Nat)
+    (k : Nat) : Nat :=
+  (blocks.map (fun n =>
+    (blocks.filter (fun d =>
+      d ∈ domIter blocks g entry k n)).length)).sum
+
+/-- A sum of pointwise-smaller terms with
+    one strictly smaller term is strictly
+    smaller. -/
+theorem domSum_lt_of_pointwise
+    {blocks : List Nat}
+    {f g : Nat → Nat}
+    (hle : ∀ n ∈ blocks, f n ≤ g n)
+    (hlt : ∃ n ∈ blocks, f n < g n) :
+    (blocks.map f).sum <
+      (blocks.map g).sum := by
+  induction blocks with
+  | nil =>
+      obtain ⟨n, hn, _⟩ := hlt
+      cases hn
+  | cons x xs ih =>
+      simp only [List.map_cons, List.sum_cons]
+      obtain ⟨n, hn, hfn⟩ := hlt
+      have hxle := hle x (List.mem_cons_self)
+      have hxsle : (xs.map f).sum ≤
+          (xs.map g).sum := by
+        have hgen : ∀ (ys : List Nat),
+            (∀ n ∈ ys, f n ≤ g n) →
+            (ys.map f).sum ≤
+              (ys.map g).sum := by
+          intro ys
+          induction ys with
+          | nil => intro _; simp
+          | cons y ys ihy =>
+              intro hle'
+              simp only [List.map_cons,
+                List.sum_cons]
+              have h1 := hle' y
+                List.mem_cons_self
+              have h2 := ihy (fun n hn =>
+                hle' n (List.mem_cons_of_mem
+                  y hn))
+              omega
+        exact hgen xs (fun n hn =>
+          hle n (List.mem_cons_of_mem x hn))
+      rcases List.mem_cons.mp hn with
+        rfl | hn
+      · omega
+      · have hlt' := ih
+          (fun n hn => hle n
+            (List.mem_cons_of_mem x hn))
+          ⟨n, hn, hfn⟩
+        omega
+
+/-- Filter length is monotone in the
+    candidate set. -/
+theorem domFilter_mem_length_le
+    {univ facts₁ facts₂ : List Nat}
+    (hsub : ∀ g ∈ facts₁, g ∈ facts₂) :
+    (univ.filter
+      (fun g => g ∈ facts₁)).length ≤
+    (univ.filter
+      (fun g => g ∈ facts₂)).length := by
+  induction univ with
+  | nil => simp
+  | cons x xs ih =>
+      simp only [List.filter_cons]
+      by_cases hx1 : x ∈ facts₁
+      · rw [if_pos (by simp [hx1]),
+          if_pos (by simp [hsub x hx1])]
+        simp only [List.length_cons]
+        omega
+      · rw [if_neg (by simp [hx1])]
+        by_cases hx2 : x ∈ facts₂
+        · rw [if_pos (by simp [hx2])]
+          simp only [List.length_cons]
+          omega
+        · rw [if_neg (by simp [hx2])]
+          exact ih
+
+/-- Termination: a fixpoint round is
+    reached within the initial potential
+    many rounds.  At a fixpoint, one more
+    round changes no block's candidate set. -/
+theorem domIter_terminates
+    {blocks : List Nat} {g : DomCFG}
+    {entry : Nat}
+    (hentry : entry ∈ blocks)
+    (hedges : ∀ p n, (p, n) ∈ g →
+      p ∈ blocks ∧ n ∈ blocks) :
+    ∀ (b k : Nat),
+      domPotential blocks g entry k ≤ b →
+      ∃ m ≤ b, ∀ n ∈ blocks, ∀ d,
+        d ∈ domIter blocks g entry (k + m) n ↔
+        d ∈ domIter blocks g entry
+          (k + m + 1) n := by
+  intro b
+  induction b with
+  | zero =>
+      intro k hk
+      exfalso
+      have hmem : entry ∈ blocks.filter
+          (fun d => d ∈
+            domIter blocks g entry k entry) :=
+        List.mem_filter.mpr
+          ⟨hentry, by
+            simp [domIter_self_mem k hentry]⟩
+      have hpos : 0 < (blocks.filter
+          (fun d => d ∈
+            domIter blocks g entry k
+              entry)).length :=
+        List.length_pos_of_mem hmem
+      have hsum : ∀ (ys : List Nat),
+          entry ∈ ys →
+          (blocks.filter (fun d => d ∈
+            domIter blocks g entry k
+              entry)).length ≤
+          (ys.map (fun n =>
+            (blocks.filter (fun d => d ∈
+              domIter blocks g entry k
+                n)).length)).sum := by
+        intro ys
+        induction ys with
+        | nil => intro h; cases h
+        | cons y ys ihy =>
+            intro hy
+            simp only [List.map_cons,
+              List.sum_cons]
+            rcases List.mem_cons.mp hy with
+              rfl | hy
+            · omega
+            · have := ihy hy
+              omega
+      have hle := hsum blocks hentry
+      unfold domPotential at hk
+      omega
+  | succ b ih =>
+      intro k hk
+      by_cases hfix : ∀ n ∈ blocks, ∀ d,
+          d ∈ domIter blocks g entry k n ↔
+          d ∈ domIter blocks g entry
+            (k + 1) n
+      · exact ⟨0, by omega, by
+          simpa using hfix⟩
+      · have hex : ∃ n ∈ blocks, ∃ d,
+            d ∈ domIter blocks g entry k n ∧
+            d ∉ domIter blocks g entry
+              (k + 1) n := by
+          by_cases h : ∃ n ∈ blocks, ∃ d,
+              d ∈ domIter blocks g entry k n ∧
+              d ∉ domIter blocks g entry
+                (k + 1) n
+          · exact h
+          · exfalso
+            apply hfix
+            intro n hn d
+            constructor
+            · intro hd
+              by_cases hd' : d ∈
+                  domIter blocks g entry
+                    (k + 1) n
+              · exact hd'
+              · exact absurd ⟨n, hn, d, hd,
+                  hd'⟩ h
+            · intro hd
+              exact domIter_shrink hentry
+                hedges k hn d hd
+        obtain ⟨n, hn, d, hd, hd'⟩ := hex
+        have hdblocks : d ∈ blocks :=
+          domIter_subset_blocks hentry k hn
+            d hd
+        have hpotlt : domPotential blocks g
+            entry (k + 1) <
+            domPotential blocks g entry k := by
+          unfold domPotential
+          apply domSum_lt_of_pointwise
+          · intro m hm
+            apply domFilter_mem_length_le
+            intro x hx
+            exact domIter_shrink hentry
+              hedges k hm x hx
+          · exact ⟨n, hn,
+              domFilter_mem_length_lt
+                hdblocks
+                (fun x hx =>
+                  domIter_shrink hentry
+                    hedges k hn x hx)
+                hd hd'⟩
+        obtain ⟨m, hm, hfix'⟩ :=
+          ih (k + 1) (by omega)
+        refine ⟨m + 1, by omega, ?_⟩
+        have heq1 : k + (m + 1) =
+            k + 1 + m := by omega
+        have heq2 : k + (m + 1) + 1 =
+            k + 1 + m + 1 := by omega
+        rw [heq1]
+        exact hfix'
+
+/-- Appending an edge to a path: a path
+    ending at `p` extended by `n` along
+    `p → n` is a path ending at `n` with
+    the same head.  The step completeness
+    rests on. -/
+theorem cfgPath_append_edge
+    {g : DomCFG} {p n : Nat} :
+    ∀ (path : List Nat), CfgPath g path →
+      path.getLast? = some p →
+      (p, n) ∈ g →
+      CfgPath g (path ++ [n]) ∧
+        (path ++ [n]).head? = path.head? ∧
+        (path ++ [n]).getLast? = some n := by
+  intro path
+  induction path with
+  | nil =>
+      intro _ hlast _
+      simp at hlast
+  | cons x xs ih =>
+      intro hpath hlast hedge
+      cases xs with
+      | nil =>
+          simp at hlast
+          subst hlast
+          refine ⟨?_, rfl, rfl⟩
+          show CfgPath g [x, n]
+          exact .step hedge (.single n)
+      | cons y ys =>
+          cases hpath with
+          | step hedge' hrest =>
+              have hlast' : (y :: ys).getLast? =
+                  some p := hlast
+              obtain ⟨happ, hhead, hlast''⟩ :=
+                ih hrest hlast' hedge
+              refine ⟨?_, ?_, ?_⟩
+              · show CfgPath g
+                  (x :: ((y :: ys) ++ [n]))
+                exact .step hedge' happ
+              · rfl
+              · exact hlast''
+
+/-- Completeness: a true dominator in the
+    block list survives every round.  The
+    greatest-fixpoint argument: dominators
+    satisfy the dataflow equation, so the
+    descending iteration from the top never
+    removes them. -/
+theorem domIter_complete
+    {blocks : List Nat} {g : DomCFG}
+    {entry : Nat}
+    (hedges : ∀ p n, (p, n) ∈ g →
+      p ∈ blocks ∧ n ∈ blocks) :
+    ∀ (k : Nat) {d n : Nat},
+      n ∈ blocks → d ∈ blocks →
+      Dominates g entry d n →
+      d ∈ domIter blocks g entry k n := by
+  intro k
+  induction k with
+  | zero => intro d n _ hd _; exact hd
+  | succ k ih =>
+      intro d n hn hd hdom
+      by_cases hne : entry = n
+      · subst hne
+        have hdentry : entry = d := by
+          have hmem := hdom [entry]
+            (.single entry) rfl rfl
+          simp at hmem
+          exact hmem.symm
+        subst hdentry
+        show entry ∈ domStep blocks g entry
+          _ entry
+        unfold domStep
+        rw [if_pos rfl]
+        exact List.mem_cons_self
+      · by_cases hdn : d = n
+        · subst hdn
+          exact (mem_domStep (fun h => hne h.symm)).mpr
+            (Or.inl rfl)
+        · apply (mem_domStep (fun h => hne h.symm)).mpr
+          refine Or.inr ⟨hd, ?_⟩
+          intro p hp
+          apply ih (hedges p n hp).1 hd
+          intro path hpath hhead hlast
+          obtain ⟨happ, hhead', hlast'⟩ :=
+            cfgPath_append_edge path hpath
+              hlast hp
+          have hmem := hdom (path ++ [n]) happ
+            (by rw [hhead']; exact hhead)
+            hlast'
+          rcases List.mem_append.mp hmem with
+            h | h
+          · exact h
+          · simp at h
+            exact absurd h hdn
+
+/-- Soundness at a fixpoint: a computed
+    dominator truly dominates.  The path
+    invariant: a computed dominator of a
+    path's last block is on the path or is a
+    computed dominator of its head; the head
+    of an entry path is the entry, whose
+    computed set is itself alone. -/
+theorem domIter_sound
+    {blocks : List Nat} {g : DomCFG}
+    {entry k : Nat}
+    (hentry : entry ∈ blocks)
+    (hedges : ∀ p n, (p, n) ∈ g →
+      p ∈ blocks ∧ n ∈ blocks)
+    (hfix : ∀ n ∈ blocks, ∀ d,
+      d ∈ domIter blocks g entry k n ↔
+      d ∈ domIter blocks g entry (k + 1) n)
+    {d n : Nat} (hn : n ∈ blocks)
+    (hd : d ∈ domIter blocks g entry k n) :
+    Dominates g entry d n := by
+  have hpath_inv : ∀ (path : List Nat),
+      CfgPath g path →
+      ∀ (m : Nat),
+        path.getLast? = some m →
+        m ∈ blocks →
+        d ∈ domIter blocks g entry k m →
+        d ∈ path ∨
+          ∃ x, path.head? = some x ∧
+            d ∈ domIter blocks g entry k x := by
+    intro path hpath
+    induction hpath with
+    | single x =>
+        intro m hlast _ hd'
+        simp at hlast
+        subst hlast
+        exact Or.inr ⟨x, rfl, hd'⟩
+    | step hedge hrest ih =>
+        rename_i x y rest
+        intro m hlast hm hd'
+        have hlast' : (y :: rest).getLast? =
+            some m := hlast
+        have hym : y ∈ blocks :=
+          (hedges x y hedge).2
+        rcases ih m hlast' hm hd' with
+          h | ⟨z, hzhead, hzdom⟩
+        · exact Or.inl
+            (List.mem_cons_of_mem x h)
+        · simp at hzhead
+          subst hzhead
+          by_cases hdy : d = y
+          · subst hdy
+            exact Or.inl (by simp)
+          · by_cases hye : entry = y
+            · subst hye
+              have hentrydom :
+                  domIter blocks g entry
+                    (k + 1) entry = [entry] := by
+                show domStep blocks g entry
+                  _ _ = _
+                unfold domStep
+                rw [if_pos rfl]
+              have hdentry : entry = d := by
+                have h := (hfix entry
+                  (hedges x entry hedge).2
+                  d).mp hzdom
+                rw [hentrydom] at h
+                simp at h
+                exact h.symm
+              subst hdentry
+              exact Or.inl (by simp [hdy])
+            · have hstep := (hfix y hym d).mp
+                hzdom
+              have hstep' :=
+                (mem_domStep (fun h => hye h.symm)).mp hstep
+              rcases hstep' with rfl | ⟨_, hp⟩
+              · exact absurd rfl hdy
+              · exact Or.inr ⟨x, rfl,
+                  hp x hedge⟩
+  intro path hpath hhead hlast
+  rcases hpath_inv path hpath n hlast hn hd
+    with h | ⟨x, hxhead, hxdom⟩
+  · exact h
+  · rw [hhead] at hxhead
+    simp at hxhead
+    subst hxhead
+    have hentrydom : domIter blocks g entry
+        (k + 1) entry = [entry] := by
+      show domStep blocks g entry _ _ = _
+      unfold domStep
+      rw [if_pos rfl]
+    have hdentry : entry = d := by
+      have h := (hfix entry hentry
+        d).mp hxdom
+      rw [hentrydom] at h
+      simp at h
+      exact h.symm
+    subst hdentry
+    cases path with
+    | nil => simp at hhead
+    | cons x xs =>
+        simp at hhead
+        rw [hhead]
+        exact List.mem_cons_self
+
+/-- Exactness at a fixpoint round: computed
+    membership is dominance, for blocks and
+    dominators in the list.  The algorithm
+    computes exactly Prosser's relation. -/
+theorem domIter_exact
+    {blocks : List Nat} {g : DomCFG}
+    {entry k : Nat}
+    (hentry : entry ∈ blocks)
+    (hedges : ∀ p n, (p, n) ∈ g →
+      p ∈ blocks ∧ n ∈ blocks)
+    (hfix : ∀ n ∈ blocks, ∀ d,
+      d ∈ domIter blocks g entry k n ↔
+      d ∈ domIter blocks g entry (k + 1) n)
+    {d n : Nat} (hn : n ∈ blocks)
+    (hd : d ∈ blocks) :
+    d ∈ domIter blocks g entry k n ↔
+      Dominates g entry d n :=
+  ⟨fun h => domIter_sound hentry hedges hfix hn h,
+    fun h => domIter_complete hedges k hn
+      hd h⟩
+
+/-- Immediate dominator extraction: at a
+    fixpoint, a strict computed dominator
+    contained in every other strict computed
+    dominator's set is the immediate
+    dominator in the path sense — what
+    Cooper–Harvey–Kennedy's pointer form
+    stores directly. -/
+theorem domIter_idom
+    {blocks : List Nat} {g : DomCFG}
+    {entry k d n : Nat}
+    (hentry : entry ∈ blocks)
+    (hedges : ∀ p n, (p, n) ∈ g →
+      p ∈ blocks ∧ n ∈ blocks)
+    (hfix : ∀ n ∈ blocks, ∀ d,
+      d ∈ domIter blocks g entry k n ↔
+      d ∈ domIter blocks g entry (k + 1) n)
+    (hn : n ∈ blocks) (hd : d ∈ blocks)
+    (hdmem : d ∈ domIter blocks g entry k n)
+    (hdne : d ≠ n)
+    (hclosest : ∀ d' ∈ blocks,
+      d' ∈ domIter blocks g entry k n →
+      d' ≠ n →
+      d' ∈ domIter blocks g entry k d)
+    (hlisted : ∀ d',
+      StrictDominates g entry d' n →
+      d' ∈ blocks) :
+    IsIdom g entry d n := by
+  constructor
+  · exact ⟨domIter_sound hentry hedges hfix hn
+      hdmem, hdne⟩
+  · intro d' hd'
+    by_cases hd'blocks : d' ∈ blocks
+    · have hd'mem : d' ∈
+          domIter blocks g entry k n :=
+        domIter_complete hedges k hn
+          hd'blocks hd'.1
+      exact domIter_sound hentry hedges hfix hd
+        (hclosest d' hd'blocks hd'mem hd'.2)
+    · exact absurd (hlisted d' hd')
+        hd'blocks
+
+/-- Example: the diamond `0→1, 0→2, 1→3,
+    2→3`.  After three rounds the join's
+    candidate set is exactly `[3, 0]` — itself
+    and the entry — and `1` is gone, matching
+    the frontier example above where `3`
+    needs a phi for definitions in `1`. -/
+example :
+    domIter [0, 1, 2, 3]
+        [(0, 1), (0, 2), (1, 3), (2, 3)] 0 3 3 =
+      [3, 0] := by
+  decide
+
 end XPhageCore

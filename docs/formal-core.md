@@ -1171,6 +1171,32 @@ What this is not:
   strings, no heap cloning or flow
   sensitivity, and this is not a
   whole-language claim.
+  The dominator-algorithm core mechanizes
+  the computation the SSA-construction core
+  only defined, in the iterative dataflow
+  form Cooper, Harvey & Kennedy start from:
+  candidate dominator sets shrink from every
+  block by `Dom(entry) = {entry}` and
+  `Dom(n) = {n} ∪ ⋂ Dom(preds)`, a finite
+  candidate potential bounds the rounds to a
+  fixpoint, and the fixpoint is exact —
+  computed membership if and only if
+  dominance over paths, soundness by a path
+  invariant and completeness by the
+  greatest-fixpoint argument — with the
+  immediate dominator extracted as the
+  strict computed dominator contained in
+  every other strict computed dominator's
+  set (Cooper, Harvey & Kennedy, Rice
+  TR-06-33870, 2001; Lengauer & Tarjan,
+  TOPLAS 1979; Kildall, POPL 1973).
+  Set-based dataflow only: not the intersect
+  walk over idom pointers and not
+  Lengauer–Tarjan, no complexity bound
+  beyond termination, hypotheses explicit
+  (finite block list containing every edge
+  endpoint), and this is not a
+  whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 
@@ -1511,7 +1537,9 @@ backend implements).
   Algorithm", Rice TR-06-33870, 2001 — the
   algorithms computing the dominance
   relation the SSA-construction core defines
-  over paths; cited, not mechanized.
+  over paths; the dominator-algorithm core
+  mechanizes the iterative-dataflow form in
+  its own form, no code copied.
 - Pearce, Kelly & Hankin, "Efficient
   Field-Sensitive Pointer Analysis for C",
   *PASTE* 2004 — separate points-to sets per
