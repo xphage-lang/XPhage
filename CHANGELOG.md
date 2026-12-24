@@ -26,6 +26,27 @@ of the release notes, not an afterthought.
 ### Added
 
 - Formal core: behavioural refinement of the
+  analyser — a six-program corpus with
+  diagnostics (code and message, emission
+  order) and ok verdict pinned in Lean, and
+  `make check-formal` now also runs
+  `tests/formal/check_sema_behaviour.py`
+  over a driver around the real C++
+  lexer+parser+analyser
+  (`tests/formal/sema_driver.cpp`): XP2001
+  undefined name, XP2065 initializer/return
+  type mismatch, XP2020 shadowing warning
+  (still ok), clean program, XP2004 wrong
+  argument count; a Lean theorem proves
+  every pinned code is in the 77-code
+  registry (Leroy, CACM 2009; Maranget, JFP
+  2007, diagnostics as specified behaviour).
+  Corpus differential only; spans pinned
+  next, ownership/generics/traits unrefined.
+  Not a whole-language or Rust-level claim —
+  the limitations section stays, with no
+  `sorry`.
+- Formal core: behavioural refinement of the
   parser — a six-program corpus with full AST
   preorder (depth, node kind, value) and
   parse error count is pinned in Lean, and

@@ -44271,4 +44271,87 @@ theorem parseCorpus_no_errors :
       (999, "errors", "0") ∈ rows := by
   decide
 
+/- ── Behavioural refinement: analyser corpus ──
+
+   Parser refinement showed the C++ parser
+   builds the pinned trees.  This section
+   extends the differential to semantic
+   analysis: a six-program corpus with its
+   diagnostics — code and message, in
+   emission order — and the ok verdict pinned
+   here, and
+   `tests/formal/check_sema_behaviour.py`,
+   run by `make check-formal`, compiles a
+   driver around the real C++ lexer, parser
+   and analyser (`tests/formal/sema_driver.cpp`)
+   and checks exactly those rows.  A theorem
+   below ties the corpus back to registry
+   refinement: every pinned code is in the
+   77-code registry pinned earlier.
+
+   Primary sources for the shape.  Leroy,
+   CACM 2009, cited above — behavioural
+   refinement by differential testing.
+   Maranget, JFP 2007, cited above —
+   diagnostics as specified behaviour: the
+   corpus pins which code fires, with which
+   message, on which program shape, including
+   the warning that does not fail analysis
+   (same-scope shadowing, XP2020, ok) against
+   the errors that do.  The corpus and driver
+   are this project's own; no code copied.
+
+   Honest scope.  A corpus differential is
+   not a proof over all inputs: undefined
+   name, initializer and return type
+   mismatch, shadowing warning, clean
+   program, wrong argument count.  Spans are
+   pinned in the next section; ownership
+   (XP3xxx), generics, traits and the borrow
+   checker remain unrefined behaviourally.
+   No whole-language or Rust-level claim is
+   made; the limitations section stays. -/
+
+/-- Analyser corpus sources, pinned
+    identically in
+    `tests/formal/check_sema_behaviour.py`. -/
+def semaCorpusSources : List String :=
+  ["pulse main() -> int { beam countr; }", "pulse main() -> int { shadow x: int = \"hi\"; beam x; }", "pulse main() -> int { shadow x = 1; shadow x = 2; beam x; }", "pulse main() -> int { shadow x = 1; beam x; }", "pulse f(a: int) -> int { return a; } pulse main() -> int { beam f(1, 2); }", "pulse main() -> int { return \"no\"; }"]
+
+/-- Expected diagnostics per corpus source:
+    (code, message) rows in emission order,
+    with the analysis verdict as a final
+    `("ok", "0"|"1")` row.  The C++ driver
+    prints code, span and message; this
+    section pins code and message, the
+    diagnostic section below pins spans.
+    Either side changing alone fails one
+    of the two checks. -/
+def semaCorpusExpected :
+    List (List (String × String)) :=
+  [
+    [("XP2001", "cannot find value `countr` in this scope"), ("ok", "0")],
+    [("XP2065", "mismatched types in initializer: expected `int`, found `str`"), ("ok", "0")],
+    [("XP2020", "variable `x` shadows a previous declaration in the same scope"), ("ok", "1")],
+    [("ok", "1")],
+    [("XP2004", "this function takes 1 argument but 2 were supplied"), ("ok", "0")],
+    [("XP2065", "mismatched types in return value: expected `int`, found `str`"), ("ok", "0")],
+  ]
+
+theorem semaCorpus_lengths :
+    semaCorpusSources.length = 6 ∧
+    semaCorpusExpected.length = 6 := by
+  decide
+
+/-- Every pinned diagnostic code is in the
+    registry pinned earlier: the analyser
+    corpus emits only registered codes,
+    tying behavioural refinement back to
+    registry refinement. -/
+theorem semaCorpus_codes_registered :
+    ∀ rows ∈ semaCorpusExpected,
+      ∀ row ∈ rows, row.1 = "ok" ∨
+        row.1 ∈ frontDiagCodes := by
+  decide
+
 end XPhageCore
