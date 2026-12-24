@@ -36,8 +36,8 @@ of the release notes, not an afterthought.
   minimum spanning tree/forest via `graph_kruskal`
   (union-find over an edge list) and `graph_prim` (adjacency),
   and `graph_scc` (Kosaraju strongly connected components).
-  Golden `algo2` against a Python oracle on transpiler and
-  XIL; measured benchmark in `benchmarks/algo_bench.xp`,
+  Golden `algo2` against a Python oracle on transpiler,
+  XIL and LLVM; measured benchmark in `benchmarks/algo_bench.xp`,
   numbers and method in `docs/algo-design.md`.
 
 - Formal core: diagnostic colour rendering
@@ -1449,6 +1449,19 @@ of the release notes, not an afterthought.
   RMW) and all-SC executions, discharging the
   total-order construction's irreflexivity
   hypothesis in those regimes — with no `sorry`.
+
+### Fixed
+
+- LLVM backend: temporaries created inside a `probe`
+  arm are now destroyed on the arm path. They were
+  recorded in the enclosing statement's temp scope
+  and destroyed in the probe merge block, where the
+  arm's values do not dominate, so probing a `None`
+  whose untaken `Some` arm passed a string literal
+  freed a garbage pointer — the `algo2` golden
+  segfault on Linux/ARM64 CI since the algo stdlib
+  completion. Guarded by the new golden
+  `probe arm temporaries scoped to the arm`.
 
 ### Changed
 
