@@ -17,6 +17,51 @@ using diag::Diagnostic;
 using diag::Severity;
 using namespace detail;
 
+namespace {
+
+// The declaration's span extended to the last token of its
+// subtree: AST nodes carry only a start point, so the extent
+// of a construct that truly spans lines (a pulse body, a
+// forge/enum written over several lines) is recovered from
+// the furthest descendant.  `end_col` is exclusive (just past
+// that token's text).  A single-line declaration keeps
+// end == its own line, which renders exactly as before.
+// Honest limit: a closing brace has no node, so the end is
+// the last inner token, not the brace line.
+Span span_with_extent(const ASTNodePtr& n) {
+    Span span = n->span;
+    uint32_t end_line = span.line;
+    uint32_t end_col = span.col +
+        (uint32_t)std::max<size_t>(n->value.size(), 1);
+    std::vector<const ASTNode*> stack{n.get()};
+    while (!stack.empty()) {
+        const ASTNode* cur = stack.back();
+        stack.pop_back();
+        for (const auto& c : cur->children)
+            if (c) stack.push_back(c.get());
+        if (cur->span.line == 0) continue;
+        // Some node kinds record a line-only span (col 0: a
+        // forge field, an enum variant).  Their line still
+        // extends the extent, but no column can be derived,
+        // so end_col stays 0 ("unknown") and the renderer
+        // underlines the last line's text instead.
+        uint32_t cand = cur->span.col == 0 ? 0
+            : cur->span.col +
+                  (uint32_t)std::max<size_t>(cur->value.size(), 1);
+        if (cur->span.line > end_line) {
+            end_line = cur->span.line;
+            end_col = cand;
+        } else if (cur->span.line == end_line && cand > end_col) {
+            end_col = cand;
+        }
+    }
+    span.end_line = end_line;
+    span.end_col = end_col;
+    return span;
+}
+
+} // namespace
+
 void SemanticAnalyzer::merge_signature_decls(std::vector<ASTNodePtr>& decls) {
     // Realm-nested declarations merge within their own scope.
     for (auto& n : decls)
@@ -356,7 +401,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
                     d.code = "XP2010";
                     d.severity = Severity::Error;
                     d.message = "the function `" + n->value + "` is defined multiple times";
-                    d.span = n->span;
+                    d.span = span_with_extent(n);
                     d.underline_len = (uint32_t)n->value.size();
                     d.has_secondary = true;
                     d.secondary_span = existing->declared_at;
@@ -369,7 +414,10 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
             sym.name = qname;
             sym.kind = SymbolKind::Function;
             sym.type = n->extra2.empty() ? "void" : n->extra2;
-            sym.declared_at = n->span;
+            // Extent recorded so a later duplicate-definition
+            // diagnostic can render this declaration's full
+            // multi-line span as its secondary snippet.
+            sym.declared_at = span_with_extent(n);
             FunctionSig sig;
             sig.return_type = sym.type;
             sig.is_async = (n->kind == NodeKind::AsyncPulseDecl);
@@ -411,7 +459,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
                 d.code = "XP2011";
                 d.severity = Severity::Error;
                 d.message = "the type `" + n->value + "` is defined multiple times";
-                d.span = n->span;
+                d.span = span_with_extent(n);
                 d.underline_len = (uint32_t)n->value.size();
                 d.has_secondary = true;
                 d.secondary_span = existing->declared_at;
@@ -422,7 +470,10 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
             Symbol sym;
             sym.name = qname;
             sym.kind = SymbolKind::Type;
-            sym.declared_at = n->span;
+            // Extent recorded so a later duplicate-definition
+            // diagnostic can render this declaration's full
+            // multi-line span as its secondary snippet.
+            sym.declared_at = span_with_extent(n);
             for (auto& c : n->children) {
                 if (c && c->kind == NodeKind::TypeParamDecl) {
                     sym.type_params.push_back({c->value, c->extra});
@@ -439,7 +490,7 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
                 d.code = "XP2011";
                 d.severity = Severity::Error;
                 d.message = "the type `" + n->value + "` is defined multiple times";
-                d.span = n->span;
+                d.span = span_with_extent(n);
                 d.underline_len = (uint32_t)n->value.size();
                 d.has_secondary = true;
                 d.secondary_span = existing->declared_at;
@@ -450,7 +501,10 @@ void SemanticAnalyzer::collect_one_declaration(const ASTNodePtr& n) {
             Symbol sym;
             sym.name = qname;
             sym.kind = SymbolKind::Enum;
-            sym.declared_at = n->span;
+            // Extent recorded so a later duplicate-definition
+            // diagnostic can render this declaration's full
+            // multi-line span as its secondary snippet.
+            sym.declared_at = span_with_extent(n);
             for (auto& c : n->children) {
                 if (c && c->kind == NodeKind::TypeParamDecl) {
                     sym.type_params.push_back({c->value, c->extra});
