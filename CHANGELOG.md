@@ -25,6 +25,23 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: diagnostic emission
+  refinement — over a four-program
+  multi-line corpus, span line/col, severity,
+  underline length, help attachment and
+  message are pinned in Lean and checked by
+  `tests/formal/check_diag_behaviour.py`
+  (wired into `make check-formal`) against
+  the real C++ analyser: XP2001 points at
+  the misspelled name with a six-character
+  underline and help attached, XP2020 is a
+  warning without help (Maranget, JFP 2007;
+  Leroy, CACM 2009).  Corpus differential
+  only; secondary spans, replacements,
+  rendering and XP3xxx emission unrefined.
+  Not a whole-language or Rust-level claim —
+  the limitations section stays, with no
+  `sorry`.
 - Formal core: behavioural refinement of the
   analyser — a six-program corpus with
   diagnostics (code and message, emission

@@ -44354,4 +44354,86 @@ theorem semaCorpus_codes_registered :
         row.1 ∈ frontDiagCodes := by
   decide
 
+/- ── Behavioural refinement: diagnostic
+     emission, message and span ──
+
+   Registry refinement pinned all 77 codes;
+   analyser refinement pinned which code and
+   message fire.  This section pins the rest
+   of emission over a multi-line corpus:
+   span line and column, severity, underline
+   length, whether a help suggestion is
+   attached, and the message — checked by
+   `tests/formal/check_diag_behaviour.py`
+   against the real C++ analyser through the
+   same driver, run by `make check-formal`.
+   The XP2001 row is the telling one: the
+   span points at the misspelled name on
+   line 3, the underline covers all six
+   characters, and a help suggestion is
+   attached; the XP2020 row is a warning
+   with no help, and analysis still succeeds.
+
+   Primary sources for the shape.  Maranget,
+   JFP 2007, cited above — diagnostics as
+   specified behaviour, here specified down
+   to span and severity.  Leroy, CACM 2009,
+   cited above — behavioural refinement by
+   differential testing.  The corpus and
+   driver are this project's own; no code
+   copied.
+
+   Honest scope.  A corpus differential is
+   not a proof over all inputs: four
+   multi-line programs, four codes.
+   Secondary spans, suggested replacements,
+   formatted rendering (colour, snippet
+   layout) and XP3xxx ownership diagnostic
+   emission remain unrefined.  No
+   whole-language or Rust-level claim is
+   made; the limitations section stays. -/
+
+/-- Diagnostic corpus sources (multi-line,
+    so spans are exercised), pinned
+    identically in
+    `tests/formal/check_diag_behaviour.py`. -/
+def diagCorpusSources : List String :=
+  ["pulse main() -> int {\n  shadow counter = 1;\n  beam countr;\n}\n", "pulse main() -> int {\n  shadow x: int = \"hi\";\n  beam x;\n}\n", "pulse main() -> int {\n  shadow x = 1;\n  shadow x = 2;\n  beam x;\n}\n", "pulse f(a: int) -> int {\n  return a;\n}\npulse main() -> int {\n  beam f(1, 2);\n}\n"]
+
+/-- Expected diagnostic emission per corpus
+    source: (code, line, col, severity,
+    underline length, has-help, message).
+    The span points at the offending token
+    and the underline covers it where the
+    compiler knows its width — XP2001
+    underlines the whole misspelled name.
+    Either side changing alone fails one
+    of the two checks. -/
+def diagCorpusExpected :
+    List (List (String × Nat × Nat × String ×
+      Nat × Nat × String)) :=
+  [
+    [("XP2001", 3, 8, "error", 6, 1, "cannot find value `countr` in this scope")],
+    [("XP2065", 2, 19, "error", 1, 1, "mismatched types in initializer: expected `int`, found `str`")],
+    [("XP2020", 3, 0, "warning", 1, 0, "variable `x` shadows a previous declaration in the same scope")],
+    [("XP2004", 5, 10, "error", 1, 1, "this function takes 1 argument but 2 were supplied")],
+  ]
+
+theorem diagCorpus_lengths :
+    diagCorpusSources.length = 4 ∧
+    diagCorpusExpected.length = 4 := by
+  decide
+
+/-- Every pinned span is a real source
+    position (line at least 1) and every
+    severity is one of the four the
+    diagnostic engine defines. -/
+theorem diagCorpus_spans_sane :
+    ∀ rows ∈ diagCorpusExpected,
+      ∀ row ∈ rows, 1 ≤ row.2.1 ∧
+        row.2.2.2.1 ∈
+          ["error", "warning", "note",
+            "help"] := by
+  decide
+
 end XPhageCore
