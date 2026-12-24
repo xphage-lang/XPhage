@@ -25,6 +25,33 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: alias worklist with field
+  and context sensitivity — the Andersen
+  constraint layer now has its solver: a
+  concrete fact-list worklist proved to stay
+  inside every solution (leastness), reach
+  every derivable fact in finitely many
+  rounds (completeness), be a solution
+  exactly when a round adds nothing, and
+  terminate within the finite fact
+  universe's size; field locations and
+  per-context variables are name encodings
+  proved injective on their bounded ranges
+  and mutually disjoint, with examples
+  showing sibling fields and distinct
+  contexts deriving nothing about each other
+  (Andersen, DIKU 94/19, 1994; Pearce, Kelly
+  & Hankin, PASTE 2004, field sensitivity;
+  Shivers, PLDI 1988, and Smaragdakis &
+  Balatsouras, 2015, context sensitivity).
+  Abstract constraint list only: no proof
+  the real backend runs this solver or its
+  pointers refine these constraints, fields
+  bounded below 256, one flat context
+  number, no flow sensitivity.  Not a
+  whole-language or Rust-level claim — the
+  limitations section stays, with no
+  `sorry`.
 - Formal core: backend behavioural
   refinement — a five-program corpus with
   pinned observable behaviour (stdout, exit

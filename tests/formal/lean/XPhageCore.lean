@@ -44501,4 +44501,894 @@ theorem backendCorpus_lengths :
     backendCorpusExpected.length = 5 := by
   decide
 
+/- ── Alias worklist, field and context
+     sensitivity ──
+
+   The Andersen section above mechanized the
+   constraint layer and said plainly what was
+   missing: no worklist solver, no field
+   sensitivity, no context sensitivity.  This
+   section mechanizes all three.  The solver
+   is a concrete fact-list worklist: one step
+   adds every fact one constraint application
+   forces from the facts already present, and
+   iterating the step from the empty list is
+   the analysis.  It is proved to stay inside
+   every solution (so its result refines any
+   sound answer — it is the least one), to
+   reach every derivable fact in finitely
+   many rounds, to be a solution exactly when
+   a step adds nothing, and to reach such a
+   fixpoint within as many rounds as the
+   finite fact universe has members.  Field
+   and context sensitivity are name
+   encodings into the same constraint
+   language: a field location is the name
+   `2 * (base * 256 + field) + 1` and a
+   variable in a calling context is
+   `2 * (context * 65536 + var)`, proved
+   injective on their bounded ranges and
+   mutually disjoint by parity, so distinct
+   fields of one base and one variable in
+   distinct contexts are distinct names the
+   solver keeps apart — with examples showing
+   a store to one field deriving nothing
+   about its sibling, and a copy in one
+   context deriving nothing in another.
+
+   Primary sources for the shape.  Andersen,
+   DIKU 94/19, 1994, cited above — the
+   inclusion constraints and their least
+   solution, here computed by the worklist
+   iteration his constraint form invites:
+   propagate along copy edges, and each time
+   a set grows, re-fire the load and store
+   constraints it feeds.  Pearce, Kelly &
+   Hankin, "Efficient Field-Sensitive Pointer
+   Analysis for C", PASTE 2004 — field
+   sensitivity as separate points-to sets per
+   field of an object, the separation the
+   field encoding mechanizes.  Shivers,
+   "Control-Flow Analysis in Scheme", PLDI
+   1988, and Smaragdakis & Balatsouras,
+   "Pointer Analysis", Foundations and
+   Trends in Programming Languages 2015 —
+   context sensitivity by distinguishing a
+   variable per calling context (call-string
+   form, bounded here to one context number),
+   against Andersen's context-insensitive
+   merging.  Cousot & Cousot, POPL 1977,
+   cited above — the least fixpoint is the
+   most precise sound answer.  Definitions
+   follow those sources; the mechanization,
+   naming and proofs are this project's own,
+   no code copied.
+
+   Honest scope.  The worklist is proved over
+   the abstract constraint list, not shown
+   to be the algorithm the real C++ backend
+   runs, and no proof the backend's pointers
+   refine these constraints.  Field indices
+   are bounded below 256 and variable ids
+   below 65536 by the encoding; contexts are
+   one flat number, not call strings of
+   bounded length, and there is no heap
+   cloning, flow sensitivity or strong
+   update.  Termination is relative to a
+   finite fact univ closed under the
+   step, which a real program's finite
+   variables and locations supply but which
+   is a hypothesis here.  No whole-language
+   or Rust-level claim is made; the
+   limitations section stays. -/
+
+/-- One worklist step for one constraint:
+    the facts it forces from the facts
+    already known.  Address-of forces its
+    seed; copy propagates every fact of the
+    source; load and store fire through
+    every location the dereferenced pointer
+    may hold. -/
+def ptDeriveOne (c : PtConstraint)
+    (facts : List (Nat × Nat)) :
+    List (Nat × Nat) :=
+  match c with
+  | .addr p a => [(p, a)]
+  | .copy p q =>
+      facts.filterMap (fun f =>
+        if f.1 = q then some (p, f.2)
+        else none)
+  | .load p q =>
+      facts.flatMap (fun f =>
+        if f.1 = q then
+          facts.filterMap (fun g =>
+            if g.1 = f.2 then some (p, g.2)
+            else none)
+        else [])
+  | .store p q =>
+      facts.flatMap (fun f =>
+        if f.1 = p then
+          facts.filterMap (fun g =>
+            if g.1 = q then some (f.2, g.2)
+            else none)
+        else [])
+
+/-- Membership in one constraint's forced
+    facts, unfolded to the constraint's
+    meaning.  Every worklist proof below
+    goes through this characterisation. -/
+theorem mem_ptDeriveOne {c : PtConstraint}
+    {facts : List (Nat × Nat)}
+    {f : Nat × Nat} :
+    f ∈ ptDeriveOne c facts ↔
+    match c with
+    | .addr p a => f = (p, a)
+    | .copy p q =>
+        ∃ a, f = (p, a) ∧ (q, a) ∈ facts
+    | .load p q =>
+        ∃ a b, f = (p, b) ∧ (q, a) ∈ facts ∧
+          (a, b) ∈ facts
+    | .store p q =>
+        ∃ a b, f = (a, b) ∧ (p, a) ∈ facts ∧
+          (q, b) ∈ facts := by
+  cases c with
+  | addr p a => simp [ptDeriveOne]
+  | copy p q =>
+      simp only [ptDeriveOne,
+        List.mem_filterMap]
+      constructor
+      · rintro ⟨g, hg, hfg⟩
+        by_cases h : g.1 = q
+        · simp [h] at hfg
+          refine ⟨g.2, hfg.symm, ?_⟩
+          have : g = (q, g.2) := by
+            cases g with
+            | mk x y =>
+                simp at h
+                simp [h]
+          rw [this] at hg
+          exact hg
+        · simp [h] at hfg
+      · rintro ⟨a, rfl, ha⟩
+        exact ⟨(q, a), ha, by simp⟩
+  | load p q =>
+      simp only [ptDeriveOne,
+        List.mem_flatMap]
+      constructor
+      · rintro ⟨g, hg, hfg⟩
+        by_cases h : g.1 = q
+        · simp only [h, ↓reduceIte] at hfg
+          rw [List.mem_filterMap] at hfg
+          obtain ⟨k, hk, hfk⟩ := hfg
+          by_cases h2 : k.1 = g.2
+          · simp [h2] at hfk
+            refine ⟨g.2, k.2, hfk.symm, ?_, ?_⟩
+            · have : g = (q, g.2) := by
+                cases g with
+                | mk x y =>
+                    simp at h
+                    simp [h]
+              rw [this] at hg
+              exact hg
+            · have : k = (g.2, k.2) := by
+                cases k with
+                | mk x y =>
+                    simp at h2
+                    simp [h2]
+              rw [this] at hk
+              exact hk
+          · simp [h2] at hfk
+        · simp [h] at hfg
+      · rintro ⟨a, b, rfl, ha, hb⟩
+        exact ⟨(q, a), ha, by
+          simp only [↓reduceIte]
+          exact List.mem_filterMap.mpr
+            ⟨(a, b), hb, by simp⟩⟩
+  | store p q =>
+      simp only [ptDeriveOne,
+        List.mem_flatMap]
+      constructor
+      · rintro ⟨g, hg, hfg⟩
+        by_cases h : g.1 = p
+        · simp only [h, ↓reduceIte] at hfg
+          rw [List.mem_filterMap] at hfg
+          obtain ⟨k, hk, hfk⟩ := hfg
+          by_cases h2 : k.1 = q
+          · simp [h2] at hfk
+            refine ⟨g.2, k.2, hfk.symm, ?_, ?_⟩
+            · have : g = (p, g.2) := by
+                cases g with
+                | mk x y =>
+                    simp at h
+                    simp [h]
+              rw [this] at hg
+              exact hg
+            · have : k = (q, k.2) := by
+                cases k with
+                | mk x y =>
+                    simp at h2
+                    simp [h2]
+              rw [this] at hk
+              exact hk
+          · simp [h2] at hfk
+        · simp [h] at hfg
+      · rintro ⟨a, b, rfl, ha, hb⟩
+        exact ⟨(p, a), ha, by
+          simp only [↓reduceIte]
+          exact List.mem_filterMap.mpr
+            ⟨(q, b), hb, by simp⟩⟩
+
+/-- One worklist round over the whole
+    constraint list: keep every known fact,
+    add every forced fact. -/
+def ptStep (cs : List PtConstraint)
+    (facts : List (Nat × Nat)) :
+    List (Nat × Nat) :=
+  facts ++ cs.flatMap
+    (fun c => ptDeriveOne c facts)
+
+/-- The worklist solver: iterate the round
+    for a fuel of rounds.  Started from the
+    empty fact list, this is the analysis;
+    the theorems below say when the fuel
+    suffices and what the result means. -/
+def ptWorklist (cs : List PtConstraint)
+    (n : Nat) (facts : List (Nat × Nat)) :
+    List (Nat × Nat) :=
+  match n with
+  | 0 => facts
+  | n + 1 => ptWorklist cs n (ptStep cs facts)
+
+/-- One more round is a step applied to the
+    rounds so far: the two views of the
+    iteration the completeness proof joins. -/
+theorem ptWorklist_succ_step
+    (cs : List PtConstraint) :
+    ∀ (k : Nat) (facts : List (Nat × Nat)),
+      ptWorklist cs (k + 1) facts =
+        ptStep cs (ptWorklist cs k facts) := by
+  intro k
+  induction k with
+  | zero => intro facts; rfl
+  | succ k ih =>
+      intro facts
+      exact ih (ptStep cs facts)
+
+/-- A round never loses a fact: the fact
+    list only grows. -/
+theorem ptStep_subset_self
+    (cs : List PtConstraint)
+    (facts : List (Nat × Nat)) :
+    ∀ f ∈ facts, f ∈ ptStep cs facts :=
+  fun f hf =>
+    List.mem_append_left _ hf
+
+/-- Iterating never loses a fact either. -/
+theorem ptWorklist_subset_self
+    (cs : List PtConstraint) :
+    ∀ (n : Nat) (facts : List (Nat × Nat)),
+      ∀ f ∈ facts,
+        f ∈ ptWorklist cs n facts := by
+  intro n
+  induction n with
+  | zero => intro facts f hf; exact hf
+  | succ n ih =>
+      intro facts f hf
+      exact ih _ f (ptStep_subset_self cs
+        facts f hf)
+
+/-- Rounds are monotone in the facts they
+    start from: knowing more never derives
+    less.  This is what lets two derivations
+    of different lengths be joined at the
+    longer round. -/
+theorem ptStep_mono {cs : List PtConstraint}
+    {facts₁ facts₂ : List (Nat × Nat)}
+    (hsub : ∀ f ∈ facts₁, f ∈ facts₂) :
+    ∀ f ∈ ptStep cs facts₁,
+      f ∈ ptStep cs facts₂ := by
+  intro f hf
+  rcases List.mem_append.mp hf with hf | hf
+  · exact List.mem_append_left _ (hsub f hf)
+  · obtain ⟨c, hc, hfc⟩ :=
+      List.mem_flatMap.mp hf
+    apply List.mem_append_right
+    apply List.mem_flatMap.mpr
+    refine ⟨c, hc, ?_⟩
+    rw [mem_ptDeriveOne] at hfc ⊢
+    cases c with
+    | addr p a => exact hfc
+    | copy p q =>
+        obtain ⟨a, rfl, ha⟩ := hfc
+        exact ⟨a, rfl, hsub _ ha⟩
+    | load p q =>
+        obtain ⟨a, b, rfl, ha, hb⟩ := hfc
+        exact ⟨a, b, rfl, hsub _ ha,
+          hsub _ hb⟩
+    | store p q =>
+        obtain ⟨a, b, rfl, ha, hb⟩ := hfc
+        exact ⟨a, b, rfl, hsub _ ha,
+          hsub _ hb⟩
+
+/-- Iterating is monotone in its start. -/
+theorem ptWorklist_mono
+    {cs : List PtConstraint} :
+    ∀ (n : Nat)
+      {facts₁ facts₂ : List (Nat × Nat)},
+      (∀ f ∈ facts₁, f ∈ facts₂) →
+      ∀ f ∈ ptWorklist cs n facts₁,
+        f ∈ ptWorklist cs n facts₂ := by
+  intro n
+  induction n with
+  | zero => intro _ _ hsub f hf; exact hsub f hf
+  | succ n ih =>
+      intro _ _ hsub f hf
+      exact ih (ptStep_mono hsub) f hf
+
+/-- More rounds derive at least as much. -/
+theorem ptWorklist_rounds_mono
+    {cs : List PtConstraint}
+    (facts : List (Nat × Nat)) :
+    ∀ {m n : Nat}, m ≤ n →
+      ∀ f ∈ ptWorklist cs m facts,
+        f ∈ ptWorklist cs n facts := by
+  intro m n hmn
+  obtain ⟨k, rfl⟩ := Nat.le.dest hmn
+  clear hmn
+  induction k with
+  | zero => intro f hf; exact hf
+  | succ k ih =>
+      intro f hf
+      have h1 := ih f hf
+      -- One more round than `m + k` is the
+      -- worklist started from the stepped
+      -- facts; monotonicity in the start
+      -- joins them.
+      have hstep : ∀ g ∈ ptWorklist cs
+            (m + k) facts,
+          g ∈ ptStep cs
+            (ptWorklist cs (m + k) facts) :=
+        fun g hg => ptStep_subset_self cs _ g hg
+      have heq : ptWorklist cs (m + (k + 1))
+            facts =
+          ptWorklist cs (m + k)
+            (ptStep cs facts) := by
+        have : m + (k + 1) = (m + k) + 1 := by
+          omega
+        rw [this]
+        rfl
+      rw [heq]
+      exact ptWorklist_mono (m + k)
+        (fun g hg => ptStep_subset_self cs
+          facts g hg) f h1
+
+/-- A round stays inside every solution:
+    forced facts are facts any solution
+    already contains.  With the empty start,
+    the worklist result refines every sound
+    answer — it computes the least one. -/
+theorem ptStep_subset_solution
+    {cs : List PtConstraint}
+    {pts : PointsTo}
+    (hsol : PtSolution pts cs)
+    {facts : List (Nat × Nat)}
+    (hfacts : ∀ f ∈ facts, pts f.1 f.2) :
+    ∀ f ∈ ptStep cs facts, pts f.1 f.2 := by
+  intro f hf
+  rcases List.mem_append.mp hf with hf | hf
+  · exact hfacts f hf
+  · obtain ⟨c, hc, hfc⟩ :=
+      List.mem_flatMap.mp hf
+    rw [mem_ptDeriveOne] at hfc
+    have hc' := hsol c hc
+    cases c with
+    | addr p a =>
+        simp only [] at hfc
+        subst hfc
+        exact hc'
+    | copy p q =>
+        obtain ⟨a, rfl, ha⟩ := hfc
+        exact hc' a (hfacts _ ha)
+    | load p q =>
+        obtain ⟨a, b, rfl, ha, hb⟩ := hfc
+        exact hc' a (hfacts _ ha) b
+          (hfacts _ hb)
+    | store p q =>
+        obtain ⟨a, b, rfl, ha, hb⟩ := hfc
+        exact hc' a (hfacts _ ha) b
+          (hfacts _ hb)
+
+/-- Every round from the empty start stays
+    inside every solution: leastness of the
+    computed answer. -/
+theorem ptWorklist_subset_solution
+    {cs : List PtConstraint}
+    {pts : PointsTo}
+    (hsol : PtSolution pts cs) :
+    ∀ n, ∀ f ∈ ptWorklist cs n [],
+      pts f.1 f.2 := by
+  intro n
+  induction n with
+  | zero => intro f hf; cases hf
+  | succ n ih =>
+      intro f hf
+      -- The successor round is the worklist
+      -- from the first stepped facts; use the
+      -- general form instead.
+      have hgen : ∀ (m : Nat)
+          (facts : List (Nat × Nat)),
+          (∀ g ∈ facts, pts g.1 g.2) →
+          ∀ g ∈ ptWorklist cs m facts,
+            pts g.1 g.2 := by
+        intro m
+        induction m with
+        | zero =>
+            intro facts hfacts g hg
+            exact hfacts g hg
+        | succ m ihm =>
+            intro facts hfacts g hg
+            exact ihm _
+              (ptStep_subset_solution hsol
+                hfacts) g hg
+      exact hgen (n + 1) []
+        (fun g hg => by cases hg) f hf
+
+/-- A closed fact list — a round adds
+    nothing — is a solution: every
+    constraint's forced facts are already
+    present.  This is the worklist's
+    stopping condition, proved to mean what
+    it should. -/
+theorem ptSolution_of_closed
+    {cs : List PtConstraint}
+    {facts : List (Nat × Nat)}
+    (hclosed : ∀ f ∈ ptStep cs facts,
+      f ∈ facts) :
+    PtSolution (fun p a => (p, a) ∈ facts)
+      cs := by
+  intro c hc
+  have hforce : ∀ f ∈ ptDeriveOne c facts,
+      f ∈ facts := by
+    intro f hf
+    apply hclosed
+    apply List.mem_append_right
+    exact List.mem_flatMap.mpr ⟨c, hc, hf⟩
+  cases c with
+  | addr p a =>
+      exact hforce (p, a)
+        (by rw [mem_ptDeriveOne])
+  | copy p q =>
+      intro a ha
+      exact hforce (p, a)
+        (by rw [mem_ptDeriveOne]
+            exact ⟨a, rfl, ha⟩)
+  | load p q =>
+      intro a ha b hb
+      exact hforce (p, b)
+        (by rw [mem_ptDeriveOne]
+            exact ⟨a, b, rfl, ha, hb⟩)
+  | store p q =>
+      intro a ha b hb
+      exact hforce (a, b)
+        (by rw [mem_ptDeriveOne]
+            exact ⟨a, b, rfl, ha, hb⟩)
+
+/-- Derivability, inductively: the facts
+    the constraints force, by finite
+    derivation trees.  The worklist is
+    complete for exactly these. -/
+inductive PtDerives (cs : List PtConstraint) :
+    Nat → AbsLoc → Prop where
+  | addr {p : Nat} {a : AbsLoc}
+      (h : PtConstraint.addr p a ∈ cs) :
+      PtDerives cs p a
+  | copy {p q : Nat} {a : AbsLoc}
+      (h : PtConstraint.copy p q ∈ cs)
+      (hq : PtDerives cs q a) :
+      PtDerives cs p a
+  | load {p q : Nat} {a b : AbsLoc}
+      (h : PtConstraint.load p q ∈ cs)
+      (hq : PtDerives cs q a)
+      (ha : PtDerives cs a b) :
+      PtDerives cs p b
+  | store {p q : Nat} {a b : AbsLoc}
+      (h : PtConstraint.store p q ∈ cs)
+      (hp : PtDerives cs p a)
+      (hq : PtDerives cs q b) :
+      PtDerives cs a b
+
+/-- The derivable facts form a solution. -/
+theorem ptDerives_solution
+    (cs : List PtConstraint) :
+    PtSolution (PtDerives cs) cs := by
+  intro c hc
+  cases c with
+  | addr p a => exact .addr hc
+  | copy p q =>
+      intro a ha
+      exact .copy hc ha
+  | load p q =>
+      intro a ha b hb
+      exact .load hc ha hb
+  | store p q =>
+      intro a ha b hb
+      exact .store hc ha hb
+
+/-- The derivable facts refine every
+    solution: derivability is the least
+    solution, the one the worklist
+    computes. -/
+theorem ptDerives_least
+    {cs : List PtConstraint}
+    {pts : PointsTo}
+    (hsol : PtSolution pts cs) :
+    PtRefines (PtDerives cs) pts := by
+  intro p a hder
+  induction hder with
+  | addr h => exact hsol _ h
+  | copy h _ ih => exact hsol _ h _ ih
+  | load h _ _ ihq iha =>
+      exact hsol _ h _ ihq _ iha
+  | store h _ _ ihp ihq =>
+      exact hsol _ h _ ihp _ ihq
+
+/-- Worklist completeness: every derivable
+    fact appears after finitely many rounds
+    from the empty start.  Together with
+    leastness, the solver computes exactly
+    the least solution. -/
+theorem ptWorklist_complete
+    {cs : List PtConstraint}
+    {p : Nat} {a : AbsLoc}
+    (hder : PtDerives cs p a) :
+    ∃ n, (p, a) ∈ ptWorklist cs n [] := by
+  induction hder with
+  | addr h =>
+      refine ⟨1, ?_⟩
+      rw [ptWorklist_succ_step]
+      apply List.mem_append_right
+      apply List.mem_flatMap.mpr
+      refine ⟨.addr _ _, h, ?_⟩
+      rw [mem_ptDeriveOne]
+  | copy h _ ih =>
+      obtain ⟨n, hn⟩ := ih
+      refine ⟨n + 1, ?_⟩
+      rw [ptWorklist_succ_step]
+      apply List.mem_append_right
+      apply List.mem_flatMap.mpr
+      refine ⟨.copy _ _, h, ?_⟩
+      rw [mem_ptDeriveOne]
+      exact ⟨_, rfl, hn⟩
+  | load h _ _ ihq iha =>
+      obtain ⟨n, hn⟩ := ihq
+      obtain ⟨m, hm⟩ := iha
+      refine ⟨max n m + 1, ?_⟩
+      rw [ptWorklist_succ_step]
+      apply List.mem_append_right
+      apply List.mem_flatMap.mpr
+      refine ⟨.load _ _, h, ?_⟩
+      rw [mem_ptDeriveOne]
+      exact ⟨_, _, rfl,
+        ptWorklist_rounds_mono []
+          (Nat.le_max_left n m) _ hn,
+        ptWorklist_rounds_mono []
+          (Nat.le_max_right n m) _ hm⟩
+  | store h _ _ ihp ihq =>
+      obtain ⟨n, hn⟩ := ihp
+      obtain ⟨m, hm⟩ := ihq
+      refine ⟨max n m + 1, ?_⟩
+      rw [ptWorklist_succ_step]
+      apply List.mem_append_right
+      apply List.mem_flatMap.mpr
+      refine ⟨.store _ _, h, ?_⟩
+      rw [mem_ptDeriveOne]
+      exact ⟨_, _, rfl,
+        ptWorklist_rounds_mono []
+          (Nat.le_max_left n m) _ hn,
+        ptWorklist_rounds_mono []
+          (Nat.le_max_right n m) _ hm⟩
+
+
+/-- Knowing more facts never leaves more
+    universe members unknown. -/
+theorem ptFilter_not_mem_length_le
+    {xs facts₁ facts₂ : List (Nat × Nat)}
+    (hsub : ∀ g ∈ facts₁, g ∈ facts₂) :
+    (xs.filter (fun g => g ∉ facts₂)).length ≤
+      (xs.filter
+        (fun g => g ∉ facts₁)).length := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih =>
+      simp only [List.filter_cons]
+      by_cases hx2 : x ∉ facts₂
+      · have hx1 : x ∉ facts₁ :=
+          fun h1 => hx2 (hsub x h1)
+        rw [if_pos (by simp [hx2]),
+          if_pos (by simp [hx1])]
+        simp only [List.length_cons]
+        omega
+      · rw [if_neg (by simp [hx2])]
+        by_cases hx1 : x ∉ facts₁
+        · rw [if_pos (by simp [hx1])]
+          simp only [List.length_cons]
+          omega
+        · rw [if_neg (by simp [hx1])]
+          exact ih
+
+/-- The counting step behind termination:
+    gaining a universe member strictly
+    shrinks the list of universe members not
+    yet known. -/
+theorem ptRemaining_lt
+    {univ : List (Nat × Nat)}
+    {facts₁ facts₂ : List (Nat × Nat)}
+    {f : Nat × Nat}
+    (hfU : f ∈ univ)
+    (hsub : ∀ g ∈ facts₁, g ∈ facts₂)
+    (hf₁ : f ∉ facts₁)
+    (hf₂ : f ∈ facts₂) :
+    (univ.filter
+      (fun g => g ∉ facts₂)).length <
+    (univ.filter
+      (fun g => g ∉ facts₁)).length := by
+  induction univ with
+  | nil => cases hfU
+  | cons x xs ih =>
+      by_cases hx : x = f
+      · subst hx
+        simp only [List.filter_cons]
+        rw [if_neg (by simp [hf₂]),
+          if_pos (by simp [hf₁])]
+        have hle : (xs.filter
+              (fun g => g ∉ facts₂)).length ≤
+            (xs.filter
+              (fun g => g ∉ facts₁)).length :=
+          ptFilter_not_mem_length_le hsub
+        simp only [List.length_cons]
+        omega
+      · have hfU' : f ∈ xs := by
+          rcases List.mem_cons.mp hfU with
+            h | h
+          · exact absurd h.symm hx
+          · exact h
+        have hlt := ih hfU'
+        simp only [List.filter_cons]
+        by_cases hx2 : x ∉ facts₂
+        · have hx1 : x ∉ facts₁ :=
+            fun h1 => hx2 (hsub x h1)
+          rw [if_pos (by simp [hx2]),
+            if_pos (by simp [hx1])]
+          simp only [List.length_cons]
+          omega
+        · rw [if_neg (by simp [hx2])]
+          by_cases hx1 : x ∉ facts₁
+          · rw [if_pos (by simp [hx1])]
+            simp only [List.length_cons]
+            omega
+          · rw [if_neg (by simp [hx1])]
+            exact hlt
+
+/-- Worklist termination over a finite fact
+    universe closed under the step: from any
+    start inside the universe, a closed
+    fact list — hence a solution — is
+    reached within as many rounds as the
+    universe has members not yet known.
+    A real program supplies the universe:
+    its finitely many variables and abstract
+    locations. -/
+theorem ptWorklist_terminates
+    {cs : List PtConstraint}
+    {univ : List (Nat × Nat)}
+    (hclosedU : ∀ facts,
+      (∀ f ∈ facts, f ∈ univ) →
+      ∀ f ∈ ptStep cs facts, f ∈ univ) :
+    ∀ (k : Nat) (facts : List (Nat × Nat)),
+      (∀ f ∈ facts, f ∈ univ) →
+      (univ.filter
+        (fun g => g ∉ facts)).length ≤ k →
+      ∃ n ≤ k, ∃ final,
+        final = ptWorklist cs n facts ∧
+        (∀ f ∈ ptStep cs final, f ∈ final) := by
+  intro k
+  induction k with
+  | zero =>
+      intro facts hfacts hk
+      refine ⟨0, by omega, facts, rfl, ?_⟩
+      intro f hf
+      by_cases hfnot : f ∈ facts
+      · exact hfnot
+      exfalso
+      have hfU := hclosedU facts hfacts f hf
+      have hmem : f ∈ univ.filter
+          (fun g => g ∉ facts) :=
+        List.mem_filter.mpr ⟨hfU, by simp [hfnot]⟩
+      have : 0 < (univ.filter
+          (fun g => g ∉ facts)).length :=
+        List.length_pos_of_mem hmem
+      omega
+  | succ k ih =>
+      intro facts hfacts hk
+      by_cases hclosed :
+          ∀ f ∈ ptStep cs facts, f ∈ facts
+      · exact ⟨0, by omega, facts, rfl,
+          hclosed⟩
+      · have hex : ∃ f ∈ ptStep cs facts,
+            f ∉ facts := by
+          by_cases h : ∃ f ∈ ptStep cs facts,
+              f ∉ facts
+          · exact h
+          · exfalso
+            apply hclosed
+            intro f hf
+            by_cases hff : f ∈ facts
+            · exact hff
+            · exact absurd ⟨f, hf, hff⟩ h
+        obtain ⟨f, hfstep, hfnot⟩ := hex
+        have hfU := hclosedU facts hfacts f
+          hfstep
+        have hlt := ptRemaining_lt hfU
+          (ptStep_subset_self cs facts)
+          hfnot hfstep
+        obtain ⟨n, hn, final, hfinal,
+          hfinalclosed⟩ :=
+          ih (ptStep cs facts)
+            (hclosedU facts hfacts)
+            (by omega)
+        refine ⟨n + 1, by omega, final, ?_,
+          hfinalclosed⟩
+        rw [hfinal]
+        rfl
+
+/-- A field location's name: field `field`
+    of base object `base`, odd numbers so
+    locations and variables never collide.
+    Fields are bounded below 256, far above
+    any forge's field count. -/
+def ptFieldLoc (base field : Nat) : Nat :=
+  2 * (base * 256 + field) + 1
+
+/-- A variable's name in a calling context:
+    variable `var` as seen from context
+    `context`, even numbers.  Variable ids
+    are bounded below 65536. -/
+def ptCtxVar (context var : Nat) : Nat :=
+  2 * (context * 65536 + var)
+
+/-- Field locations are distinct per field
+    and base on the bounded range: the
+    encoding is injective, which is the
+    whole content of field sensitivity. -/
+theorem ptFieldLoc_inj {b₁ b₂ f₁ f₂ : Nat}
+    (hf₁ : f₁ < 256) (hf₂ : f₂ < 256)
+    (h : ptFieldLoc b₁ f₁ =
+      ptFieldLoc b₂ f₂) :
+    b₁ = b₂ ∧ f₁ = f₂ := by
+  unfold ptFieldLoc at h
+  omega
+
+/-- Distinct fields of one base are
+    distinct locations: a store through one
+    is not a store through the other. -/
+theorem ptFieldLoc_ne_of_field_ne
+    {base f₁ f₂ : Nat}
+    (hf₁ : f₁ < 256) (hf₂ : f₂ < 256)
+    (hne : f₁ ≠ f₂) :
+    ptFieldLoc base f₁ ≠
+      ptFieldLoc base f₂ :=
+  fun h => hne
+    (ptFieldLoc_inj hf₁ hf₂ h).2
+
+/-- One variable in distinct contexts is
+    distinct names: context sensitivity, the
+    separation Andersen's original merging
+    gives up. -/
+theorem ptCtxVar_inj {c₁ c₂ v₁ v₂ : Nat}
+    (hv₁ : v₁ < 65536) (hv₂ : v₂ < 65536)
+    (h : ptCtxVar c₁ v₁ = ptCtxVar c₂ v₂) :
+    c₁ = c₂ ∧ v₁ = v₂ := by
+  unfold ptCtxVar at h
+  omega
+
+theorem ptCtxVar_ne_of_context_ne
+    {c₁ c₂ var : Nat}
+    (hv : var < 65536) (hne : c₁ ≠ c₂) :
+    ptCtxVar c₁ var ≠ ptCtxVar c₂ var :=
+  fun h => hne (ptCtxVar_inj hv hv h).1
+
+/-- Variables and field locations never
+    share a name, by parity: the two
+    encodings inhabit one constraint
+    language without collision. -/
+theorem ptCtxVar_ne_ptFieldLoc
+    (context var base field : Nat) :
+    ptCtxVar context var ≠
+      ptFieldLoc base field := by
+  unfold ptCtxVar ptFieldLoc
+  omega
+
+/-- Example: field sensitivity end to end.
+    `p` may hold field 0 of base 7 and
+    nothing else is seeded; the least
+    solution — hence the worklist result —
+    derives that fact and does not derive
+    field 1 of the same base.  A
+    field-insensitive analysis would merge
+    the two. -/
+example :
+    PtDerives
+      [.addr (ptCtxVar 0 0) (ptFieldLoc 7 0)]
+      (ptCtxVar 0 0) (ptFieldLoc 7 0) ∧
+    ¬ PtDerives
+      [.addr (ptCtxVar 0 0) (ptFieldLoc 7 0)]
+      (ptCtxVar 0 0) (ptFieldLoc 7 1) := by
+  constructor
+  · exact .addr List.mem_cons_self
+  · intro hder
+    have hleast := ptDerives_least
+      (cs := [.addr (ptCtxVar 0 0)
+        (ptFieldLoc 7 0)])
+      (pts := fun p a =>
+        p = ptCtxVar 0 0 ∧
+          a = ptFieldLoc 7 0)
+      (by
+        intro c hc
+        rw [List.mem_singleton] at hc
+        subst hc
+        exact And.intro rfl rfl)
+    have h := hleast _ _ hder
+    exact ptFieldLoc_ne_of_field_ne
+      (by omega) (by omega) (by omega)
+      h.2.symm
+
+/-- Example: context sensitivity end to
+    end.  Variable 0 in context 0 is seeded
+    and copied within context 0; the same
+    variable in context 1 derives nothing —
+    the two call sites' facts stay apart,
+    where a context-insensitive analysis
+    would merge them. -/
+example :
+    PtDerives
+      [.addr (ptCtxVar 0 0) (ptFieldLoc 7 0),
+        .copy (ptCtxVar 0 1) (ptCtxVar 0 0)]
+      (ptCtxVar 0 1) (ptFieldLoc 7 0) ∧
+    ¬ PtDerives
+      [.addr (ptCtxVar 0 0) (ptFieldLoc 7 0),
+        .copy (ptCtxVar 0 1) (ptCtxVar 0 0)]
+      (ptCtxVar 1 0) (ptFieldLoc 7 0) := by
+  constructor
+  · exact .copy
+      (List.mem_cons_of_mem _
+        (List.mem_singleton_self _))
+      (.addr List.mem_cons_self)
+  · intro hder
+    have hleast := ptDerives_least
+      (cs := [.addr (ptCtxVar 0 0)
+          (ptFieldLoc 7 0),
+        .copy (ptCtxVar 0 1)
+          (ptCtxVar 0 0)])
+      (pts := fun p a =>
+        (p = ptCtxVar 0 0 ∨
+          p = ptCtxVar 0 1) ∧
+          a = ptFieldLoc 7 0)
+      (by
+        intro c hc
+        rcases List.mem_cons.mp hc with
+          rfl | hc
+        · exact And.intro (Or.inl rfl) rfl
+        rw [List.mem_singleton] at hc
+        subst hc
+        show ∀ a, _ → _
+        intro a ha
+        exact ⟨Or.inr rfl, ha.2⟩)
+    have h := hleast _ _ hder
+    rcases h.1 with h1 | h1
+    · exact ptCtxVar_ne_of_context_ne
+        (by omega) (by omega) h1.symm
+    · have := ptCtxVar_inj (by omega)
+        (by omega) h1
+      omega
+
 end XPhageCore

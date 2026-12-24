@@ -1140,6 +1140,37 @@ What this is not:
   inputs; positions, error recovery and
   parser/analyser behaviour remain unrefined,
   and this is not a whole-language claim.
+  The alias-worklist core gives the Andersen
+  constraint layer its solver: a concrete
+  fact-list worklist whose rounds add every
+  fact one constraint application forces,
+  proved to stay inside every solution (so
+  the result is the least, most precise
+  sound answer), to reach every derivable
+  fact in finitely many rounds, to be a
+  solution exactly when a round adds
+  nothing, and to terminate within the size
+  of a finite fact universe closed under
+  the step.  Field sensitivity and context
+  sensitivity are name encodings into the
+  same constraint language — a field
+  location `2 * (base * 256 + field) + 1`,
+  a variable in a calling context
+  `2 * (context * 65536 + var)` — proved
+  injective on their bounded ranges and
+  disjoint by parity, with examples showing
+  a seeded field deriving nothing about its
+  sibling and a copy in one context deriving
+  nothing in another (Andersen, DIKU 94/19,
+  1994; Pearce, Kelly & Hankin, PASTE 2004;
+  Shivers, PLDI 1988; Smaragdakis &
+  Balatsouras, 2015).  Abstract constraint
+  list only: no proof the real backend runs
+  this solver, fields bounded below 256,
+  one flat context number rather than call
+  strings, no heap cloning or flow
+  sensitivity, and this is not a
+  whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
 
@@ -1481,3 +1512,18 @@ backend implements).
   algorithms computing the dominance
   relation the SSA-construction core defines
   over paths; cited, not mechanized.
+- Pearce, Kelly & Hankin, "Efficient
+  Field-Sensitive Pointer Analysis for C",
+  *PASTE* 2004 — separate points-to sets per
+  field of an object; the alias-worklist
+  core mechanizes that separation as a name
+  encoding in its own form, no code copied.
+- Shivers, "Control-Flow Analysis in
+  Scheme", *PLDI* 1988, and Smaragdakis &
+  Balatsouras, "Pointer Analysis",
+  *Foundations and Trends in Programming
+  Languages* 2015 — context sensitivity by
+  distinguishing a variable per calling
+  context; the alias-worklist core
+  mechanizes the one-context-number form in
+  its own form, no code copied.
