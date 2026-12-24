@@ -172,6 +172,45 @@ Complexity notes in the source remain asymptotic statements;
 the table is a sanity measurement of these workloads on this
 machine, not a comparative claim against other libraries.
 
+## Formal model (Lean)
+
+`tests/formal/lean/XPhageCore.lean` carries a functional model
+of this module's merge sort and binary heap, with theorems
+quantified over every input — not sampled cases:
+
+- `algoMsortBy_spec`: for every list, merge sort output is
+  key-sorted, a permutation of the input, and stable (each
+  key's elements keep their input order; read on tagged pairs
+  in `algoSortModel_stable`). The model's merge takes the
+  right head only when it is strictly smaller, exactly
+  `algo_msort_range`'s `if v.get(j) < v.get(i)` tie rule, and
+  splits at the midpoint like the surface worker. The in-place
+  Vec/tmp scratch layout is abstracted to lists and the
+  generic element type to a key function into `int`.
+- `AlgoHeap.insert_ordered` / `AlgoHeap.pop_spec`: for every
+  heap, push and pop preserve the heap invariant (every root
+  ≤ everything below it), pop returns a minimum and removes
+  exactly that element; `algoHeapSortModel_spec`: pushing a
+  whole list and draining by repeated pop sorts it, for every
+  list. The heap is modelled as a binary tree — insert bubbles
+  the new element up swapping with a larger parent
+  (`heap_sift_up_dir`'s rule), pop melds the sub-heaps
+  promoting the smaller root (the heap-order restoration
+  `heap_sift_down_dir` performs by choosing the smaller
+  child). The Vec layout, the 2i+1/2i+2 index arithmetic, the
+  last-element move in `heap_pop_dir`, complete-tree shape,
+  and the max-heap dual reading are not modelled.
+
+The layout-level correspondence is tied to the surface by
+execution instead: golden `algo`/`algo2` (Python-oracle
+expected output, including `heap_pop_order`) pass on the
+transpiler, and a random differential (60 seeded lists,
+lengths 0–40 with duplicates and negatives; `algo_sort`,
+`heap_sort` and heap push/pop drain each compared against
+Python's `sorted`) agreed on every line. The Lean file checks
+clean with no `sorry` and no axioms beyond Lean's standard
+three (`propext`, `Classical.choice`, `Quot.sound`).
+
 ## Honest gaps
 
 - No comparator/key-function heap variant (min and max only;
