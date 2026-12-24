@@ -44436,4 +44436,69 @@ theorem diagCorpus_spans_sane :
             "help"] := by
   decide
 
+/- ── Behavioural refinement: backend corpus ──
+
+   Front-end refinement now runs lexer to
+   diagnostic emission.  This section pins
+   the back end the same way: a five-program
+   corpus with its observable behaviour —
+   stdout and exit code — pinned here, and
+   `tests/formal/check_backend_behaviour.py`,
+   run by `make check-formal`, compiles and
+   runs every corpus program on the
+   transpiler, XIL and Lysogen native
+   backends and requires each to match the
+   pin exactly.  Backend agreement with each
+   other is then agreement with the model,
+   not merely mutual consistency.
+
+   Primary sources for the shape.  Leroy,
+   CACM 2009, cited above — verified
+   compilation preserves observable
+   behaviour; here that relation is checked
+   by differential testing on a corpus, the
+   substitute this formal core already uses
+   for the real backends in `core_spec.py`'s
+   random differential, now with fixed
+   programs whose expected output is pinned
+   in the model itself.  The corpus is this
+   project's own; no code copied.
+
+   Honest scope.  A corpus differential is
+   not a proof over all programs: precedence
+   arithmetic, while-loop sum, if/else
+   function, recursive fib, string output
+   with non-zero exit.  The LLVM backend is
+   not exercised here (it needs the LLVM
+   build); aggregates, ownership-heavy and
+   concurrent programs rest on the golden
+   suite and the random differential, not on
+   this pin.  No whole-language or
+   Rust-level claim is made; the limitations
+   section stays. -/
+
+/-- Backend corpus sources, pinned
+    identically in
+    `tests/formal/check_backend_behaviour.py`. -/
+def backendCorpusSources : List String :=
+  ["pulse main() -> int {\n  shadow x = 1 + 2 * 3;\n  beam x;\n  return 0;\n}\n", "pulse main() -> int {\n  shadow i = 0;\n  shadow s = 0;\n  while i < 5 {\n    i = i + 1;\n    s = s + i;\n  }\n  beam s;\n  return 0;\n}\n", "pulse f(a: int) -> int {\n  if a > 0 {\n    return a;\n  } else {\n    return 0 - a;\n  }\n}\npulse main() -> int {\n  beam f(0 - 3);\n  return 0;\n}\n", "pulse fib(n: int) -> int {\n  if n < 2 {\n    return n;\n  }\n  return fib(n - 1) + fib(n - 2);\n}\npulse main() -> int {\n  beam fib(10);\n  return 0;\n}\n", "pulse main() -> int {\n  beam \"hi\";\n  return 3;\n}\n"]
+
+/-- Expected observable behaviour per corpus
+    program: (stdout, exit code).  Every
+    backend — transpiler, XIL and Lysogen
+    native — must produce exactly this;
+    agreement between backends and with the
+    pinned expectation is the refinement
+    claim, in the CompCert shape: observable
+    behaviour preserved, internal form free
+    to differ. -/
+def backendCorpusExpected :
+    List (String × Nat) :=
+  [("7\n", 0), ("15\n", 0), ("3\n", 0), ("55\n", 0), ("hi\n", 3)]
+
+theorem backendCorpus_lengths :
+    backendCorpusSources.length = 5 ∧
+    backendCorpusExpected.length = 5 := by
+  decide
+
 end XPhageCore

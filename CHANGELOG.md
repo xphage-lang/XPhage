@@ -25,6 +25,24 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: backend behavioural
+  refinement — a five-program corpus with
+  pinned observable behaviour (stdout, exit
+  code) in Lean, checked by
+  `tests/formal/check_backend_behaviour.py`
+  (wired into `make check-formal`) on the
+  transpiler, XIL and Lysogen native
+  backends: precedence arithmetic, loop sum,
+  if/else function, recursive fib(10)=55,
+  string beam with exit 3 (Leroy, CACM 2009,
+  observable-behaviour preservation by
+  differential testing).  Corpus
+  differential only; LLVM backend not
+  exercised here, aggregates/concurrency
+  rest on golden + random differential.  Not
+  a whole-language or Rust-level claim — the
+  limitations section stays, with no
+  `sorry`.
 - Formal core: diagnostic emission
   refinement — over a four-program
   multi-line corpus, span line/col, severity,
