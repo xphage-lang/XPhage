@@ -1358,13 +1358,45 @@ What this is not:
   `make check-formal` (Maranget, JFP 2007;
   Leroy, CACM 2009; Clang User's Manual,
   -fcolor-diagnostics).  Corpus
-  differential only; a true multi-line span
-  remains unrepresentable (Span is a point
-  plus underline length, no end position —
-  the XP3020 shape pins the primary-line
-  snippet plus bare secondary location that
-  happens instead) and secondary snippets
-  remain unrefined, and this is not a
+  differential only, and this is not a
+  whole-language claim.  (The secondary and
+  colour pins later gained a secondary
+  snippet block when multi-line span support
+  landed; their emission rows did not
+  change.)
+  Multi-line span refinement closes the gap
+  colour refinement recorded: Span now
+  carries an optional end position
+  (end_line/end_col, 0 = unset = the start,
+  so point spans are unchanged), the
+  duplicate-definition family
+  (XP2010/XP2011) records the declaration's
+  extent from its subtree, and the renderer
+  shows a multi-line span's first and last
+  line (carets to end of first line, a `...`
+  continuation marker when whole lines are
+  skipped, carets to the end column on the
+  last line) plus a secondary snippet with
+  `-` markers wherever the source is
+  available.  Five programs (multi-line
+  duplicate pulse, forge and enum, a
+  single-line duplicate, an XP3020 loan with
+  point spans) pin the emission end fields
+  and the plain and colour renderings byte
+  for byte, with the strip-ANSI-equals-plain
+  property, checked by `tests/formal/
+  check_multiline_behaviour.py` in
+  `make check-formal` (rustc dev guide,
+  diagnostics chapter; Clang CFE Internals
+  Manual, diagnostics subsystem, and
+  TextDiagnostic's per-line range segments;
+  Maranget, JFP 2007; Leroy, CACM 2009).
+  Corpus differential only: only the
+  duplicate-definition family records an
+  extent today, a declaration's end is its
+  last inner token rather than its closing
+  brace, and some node kinds record no
+  column (end_col 0).  This is not a
   whole-language claim.
   Differential testing against the core machine remains the
   substitute we actually run for the real backends.
