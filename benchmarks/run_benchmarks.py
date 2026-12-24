@@ -16,10 +16,6 @@ Variants:
   cpp                c++ -O2 -std=c++17 (std::vector /
                      std::unordered_map / std::string twins)
   rust               rustc -O (only when rustc is installed)
-  kotlin             kotlinc -include-runtime, run on the JVM
-                     (only when kotlinc + java are installed;
-                     wall time includes JVM startup, stated in
-                     the results header)
 
 Usage:
   python3 benchmarks/run_benchmarks.py [--runs N] [--out FILE]
@@ -89,11 +85,6 @@ def variants(work, env):
                                              "-o", dst, src]))
     if shutil.which("rustc"):
         out.append(("rust", lambda src, dst: ["rustc", "-O", "-o", dst, src]))
-    if shutil.which("kotlinc") and shutil.which("java"):
-        out.append(("kotlin",
-                    lambda src, dst: ["kotlinc", src,
-                                      "-include-runtime",
-                                      "-d", dst + ".jar"]))
     return out
 
 
@@ -106,8 +97,6 @@ def source_for(variant, program):
         return os.path.join(BENCH, program + ".cpp")
     if variant == "rust":
         return os.path.join(BENCH, program + ".rs")
-    if variant == "kotlin":
-        return os.path.join(BENCH, program + ".kt")
     return None
 
 
@@ -155,21 +144,6 @@ def main():
     else:
         emit("- Rust: rustc not available on this machine; no Rust "
              "numbers are reported (not estimated).")
-    if shutil.which("kotlinc") and shutil.which("java"):
-        kv = subprocess.run(["kotlinc", "-version"],
-                            capture_output=True, text=True)
-        jv = subprocess.run(["java", "-version"],
-                            capture_output=True, text=True)
-        kline = (kv.stderr or kv.stdout).strip().splitlines()
-        jline = (jv.stderr or jv.stdout).strip().splitlines()
-        emit(f"- Kotlin: {kline[0] if kline else 'kotlinc'} "
-             f"(`kotlinc -include-runtime`, "
-             f"{jline[0] if jline else 'java'}; JVM startup is "
-             "included in every Kotlin wall time)")
-    else:
-        emit("- Kotlin: kotlinc/java not available on this "
-             "machine; no Kotlin numbers are reported "
-             "(not estimated).")
     emit(f"- Method: each variant built once, run {args.runs} times, "
          "median wall time reported; every variant must print the "
          "identical checksum or the row is marked as disagreeing.")
@@ -199,8 +173,7 @@ def main():
                 print(f"{program}/{variant} build failed:\n{log}",
                       file=sys.stderr)
                 continue
-            run_cmd = (["java", "-jar", dst + ".jar"]
-                       if variant == "kotlin" else dst)
+            run_cmd = dst
             result, err = time_runs(run_cmd, args.runs, work)
             if result is None:
                 cells.append("run failed")

@@ -1,8 +1,8 @@
 // Big-program benchmark: log analytics over 300k generated
 // records — LCG generation, forge records in a Vec, per-category
 // aggregation in a Map, word-frequency counting, sorted-key
-// report building by string append. The Kotlin twin
-// (big_program.kt) runs the identical algorithm and must print
+// report building by string append. The C++ twin
+// (big_program.cpp) runs the identical algorithm and must print
 // the identical checksum.
 ~link "collections"
 ~link "string"

@@ -6,7 +6,6 @@
 - C compiler: cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 (`cc -O2`)
 - C++ compiler: c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 (`c++ -O2 -std=c++17`)
 - Rust: rustc 1.100.1 (20ddd0171 2026-11-25) (`rustc -O`)
-- Kotlin: kotlinc/java not available on this machine; no Kotlin numbers are reported (not estimated).
 - Method: each variant built once, run 5 times, median wall time reported; every variant must print the identical checksum or the row is marked as disagreeing.
 - XPhage variants use `-O3` where the backend takes it (transpiler/XIL pass -O3 to the C++ compiler, LLVM uses opt level 3); Lysogen has no optimization flag.
 

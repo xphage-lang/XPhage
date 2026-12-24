@@ -1410,6 +1410,13 @@ of the release notes, not an afterthought.
   change: the golden suite passes identically on
   all three backends.
 
+### Removed
+
+- Benchmarks: the Kotlin (JVM) benchmark twins and runner
+  support are removed; the benchmark comparison is now
+  C, C++ and Rust only. Previously measured C/C++/Rust
+  numbers are unchanged.
+
 ## [0.3.3] - 2026-12-18
 
 ### Added
