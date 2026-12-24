@@ -87,17 +87,12 @@ CompileResult compile(const CompileConfig& cfg) {
         auto analysis = analyzer.analyze(ast);
         region_summaries = analysis.region_summaries;
         for (auto& d : analysis.diagnostics) {
-            std::string source_line;
-            if (!d.span.file.empty()) {
-                std::ifstream f(d.span.file);
-                std::string line;
-                uint32_t ln = 1;
-                while (std::getline(f, line)) {
-                    if (ln == d.span.line) { source_line = line; break; }
-                    ln++;
-                }
-            }
-            std::string formatted = xphage::diag::format_diagnostic(d, source_line, true);
+            // Best-effort snippet lines (primary first/last,
+            // secondary first/last) read from the files the
+            // diagnostic's own spans name — a secondary span
+            // may live in a different file than the primary.
+            std::string formatted = xphage::diag::format_diagnostic(
+                d, xphage::diag::read_diag_source(d), true);
             if (d.severity == xphage::diag::Severity::Error) {
                 res.errors.push_back(formatted);
             } else if (cfg.emit_warnings) {
