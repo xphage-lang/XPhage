@@ -99,6 +99,37 @@ of the release notes, not an afterthought.
   not a whole-language or Rust-level claim
   — the limitations section stays, with no
   `sorry`.
+- Formal core: diagnostic renderer universal
+  strip-ANSI theorem — the property the colour and
+  multi-line corpora pinned on five programs each
+  (stripping ANSI sequences from the colour
+  rendering gives exactly the plain rendering) is
+  now proved in Lean for every diagnostic record
+  and source bundle with ESC-free plain text: all
+  four severities (Note/Help included), any code,
+  message, file, line, column, underline, span
+  shape, secondary shape, label, help and source
+  text (`diagStripAnsi_format_colour` over a
+  `diagFormat` model mirroring `format_diagnostic`
+  piece by piece).  The model is tied to the real
+  renderer by a new
+  `tests/formal/check_renderer_behaviour.py`
+  (wired into `make check-formal`): 10,240
+  constructed diagnostics over the severity/code/
+  message/span/source/file/secondary/help grid,
+  rendered through the C++ `format_diagnostic`
+  (`tests/formal/diag_driver.cpp`) and compared
+  byte for byte against a mirror of the model,
+  with the strip property on every grid point
+  (ECMA-48 / ISO/IEC 6429 SGR; Clang User's
+  Manual, -fcolor-diagnostics; Maranget, JFP 2007;
+  Leroy, CACM 2009).  Honest scope: the grid is
+  finite, so model-equals-C++ is a differential
+  and the universal quantification is over the
+  model; suggested replacements are not rendered
+  or modelled.  Not a whole-language or Rust-level
+  claim — the limitations section stays, with no
+  `sorry`.
 - Formal core: trust-zone XP3010–XP3014
   behavioural refinement — a ten-input
   corpus pinning XP3010 extern declaration
