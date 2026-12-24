@@ -25,6 +25,25 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: sparse solver termination —
+  the SCCP worklist's missing piece is
+  proved in potential-function form (Wegman
+  & Zadeck, TOPLAS 1991, finite-height
+  lattice; Kildall, POPL 1973, iterative
+  dataflow termination; Cousot & Cousot,
+  POPL 1977, least fixpoint): over a finite
+  SSA name list, remaining potential (sum of
+  two-minus-height) strictly decreases at
+  every productive step — pointwise gain
+  with one strict gain — so no infinite
+  productive run exists and at most twice as
+  many productive steps as names can occur
+  before a fixpoint.  Abstract step relation
+  only: no concrete queue implementation
+  proved, and no claim about the real
+  backend's solver.  Not a whole-language or
+  Rust-level claim — the limitations section
+  stays, with no `sorry`.
 - Formal core: SSA construction layer —
   dominance over CFG paths (Prosser, 1959),
   strict dominance and the immediate

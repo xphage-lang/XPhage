@@ -43916,5 +43916,278 @@ example :
       rfl rfl
     simp at hmem
 
+/- ── Sparse solver termination ──
+
+   The SCCP sections above mechanized the
+   lattice, the meet, executable edges, phi
+   values and def-use routing, and named the
+   missing piece plainly: the sparse solver
+   itself was the edge relation, not a proved
+   terminating worklist.  This section proves
+   termination in the form the algorithm
+   actually relies on.  A solver state is a
+   lattice value per SSA name over a finite
+   name list; its remaining potential is the
+   sum, over the list, of how much
+   information each name can still gain
+   (two minus its height).  Every productive
+   solver step — pointwise information gain
+   with at least one name strictly gaining —
+   strictly decreases that potential, a
+   natural number, so no infinite productive
+   run exists: after at most the initial
+   potential many productive steps the solver
+   must reach a state where a step changes
+   nothing, the fixpoint the earlier sections
+   characterise.
+
+   Primary sources for the shape.  Wegman &
+   Zadeck, TOPLAS 1991, cited above — the
+   three-level lattice whose finite height
+   bounds how often a name's value can
+   change, and the two worklists (flow edges
+   and SSA def-use edges) whose productive
+   steps are exactly strict information
+   gains.  Kildall, POPL 1973, cited above —
+   iterative dataflow over a finite-height
+   lattice terminates because each fact can
+   only move finitely often.  Cousot &
+   Cousot, POPL 1977, cited above — the
+   fixpoint the iteration reaches is the
+   least one above the start, which is why
+   stopping is sound, not merely eventual.
+   The potential-function form is this
+   project's own; no code copied.
+
+   Honest scope.  Termination is proved for
+   the abstract productive-step relation
+   over a finite name list, not for a
+   concrete worklist implementation with
+   queues, edge lists and instruction
+   re-evaluation, and not for the real C++
+   backend.  What is proved is the bound any
+   such implementation inherits: at most
+   twice as many productive changes as names,
+   because each name descends a height-two
+   lattice.  No whole-language or Rust-level
+   claim is made; the limitations section
+   stays. -/
+
+/-- Remaining information a lattice value
+    can still gain: undefined can gain twice,
+    a constant once, overdefined never. -/
+def sccpRemaining : SCCPVal → Nat
+  | .undef => 2
+  | .const _ => 1
+  | .over => 0
+
+theorem sccpRemaining_eq (v : SCCPVal) :
+    sccpRemaining v = 2 - sccpHeight v := by
+  cases v <;> rfl
+
+/-- Information gain never increases the
+    remaining potential of one name. -/
+theorem sccpRemaining_mono {a b : SCCPVal}
+    (h : SCCPLE a b) :
+    sccpRemaining b ≤ sccpRemaining a := by
+  cases a <;> cases b <;>
+    simp_all [SCCPLE, sccpRemaining]
+
+/-- Strict information gain strictly
+    decreases one name's remaining
+    potential: the engine of the termination
+    argument. -/
+theorem sccpRemaining_strict {a b : SCCPVal}
+    (h : SCCPLE a b) (hne : a ≠ b) :
+    sccpRemaining b < sccpRemaining a := by
+  cases a <;> cases b <;>
+    simp_all [SCCPLE, sccpRemaining]
+
+/-- Solver potential over a finite name
+    list: total information still to gain. -/
+def solverPotential (names : List SSAName)
+    (env : SSAEnv) : Nat :=
+  (names.map (fun n => sccpRemaining
+    (env n))).sum
+
+theorem solverPotential_nil (env : SSAEnv) :
+    solverPotential [] env = 0 := rfl
+
+theorem solverPotential_cons (name : SSAName)
+    (names : List SSAName) (env : SSAEnv) :
+    solverPotential (name :: names) env =
+      sccpRemaining (env name) +
+        solverPotential names env := rfl
+
+/-- The initial potential is at most twice
+    the number of names: the explicit bound
+    on productive solver steps. -/
+theorem solverPotential_le (names : List SSAName)
+    (env : SSAEnv) :
+    solverPotential names env ≤
+      2 * names.length := by
+  induction names with
+  | nil => simp [solverPotential]
+  | cons name names ih =>
+      rw [solverPotential_cons]
+      have h1 : sccpRemaining (env name) ≤ 2 := by
+        cases env name <;> simp [sccpRemaining]
+      simp only [List.length_cons]
+      omega
+
+/-- Pointwise information gain between
+    solver states, over the name list. -/
+def SolverGain (names : List SSAName)
+    (env₁ env₂ : SSAEnv) : Prop :=
+  ∀ name ∈ names,
+    SCCPLE (env₁ name) (env₂ name)
+
+/-- Gain never increases potential. -/
+theorem solverPotential_mono
+    {names : List SSAName}
+    {env₁ env₂ : SSAEnv}
+    (h : SolverGain names env₁ env₂) :
+    solverPotential names env₂ ≤
+      solverPotential names env₁ := by
+  induction names with
+  | nil => simp [solverPotential]
+  | cons name names ih =>
+      rw [solverPotential_cons,
+        solverPotential_cons]
+      have hhead := sccpRemaining_mono
+        (h name (by simp))
+      have htail := ih (fun n hn =>
+        h n (List.mem_cons_of_mem name hn))
+      omega
+
+/-- A productive step: gain everywhere on
+    the list, strict gain at one listed name.
+    This is what popping a worklist item and
+    re-evaluating it does when it matters. -/
+def SolverStep (names : List SSAName)
+    (env₁ env₂ : SSAEnv) : Prop :=
+  SolverGain names env₁ env₂ ∧
+    ∃ name ∈ names,
+      env₁ name ≠ env₂ name
+
+/-- Every productive step strictly decreases
+    the potential.  A natural number cannot
+    decrease forever, so productive steps
+    cannot run forever: the sparse solver
+    terminates. -/
+theorem solverPotential_step_lt
+    {names : List SSAName}
+    {env₁ env₂ : SSAEnv}
+    (h : SolverStep names env₁ env₂) :
+    solverPotential names env₂ <
+      solverPotential names env₁ := by
+  obtain ⟨hgain, name, hmem, hne⟩ := h
+  induction names with
+  | nil => cases hmem
+  | cons head tail ih =>
+      rw [solverPotential_cons,
+        solverPotential_cons]
+      by_cases hhead : head = name
+      · subst hhead
+        have hstrict := sccpRemaining_strict
+          (hgain head (by simp)) hne
+        have htail := solverPotential_mono
+          (names := tail)
+          (fun n hn => hgain n
+            (List.mem_cons_of_mem head hn))
+        omega
+      · have hmem' : name ∈ tail := by
+          rcases List.mem_cons.mp hmem with
+            h | h
+          · exact absurd h.symm hhead
+          · exact h
+        have hmono := sccpRemaining_mono
+          (hgain head (by simp))
+        have htail := ih
+          (fun n hn => hgain n
+            (List.mem_cons_of_mem head hn))
+          hmem'
+        omega
+
+/-- No infinite productive run: there is no
+    sequence of states, indexed by naturals,
+    where every step is productive.  Stated
+    directly, so termination does not rest
+    on an informal "eventually". -/
+theorem solver_no_infinite_run
+    (names : List SSAName)
+    (envs : Nat → SSAEnv) :
+    ¬ ∀ k, SolverStep names (envs k)
+      (envs (k + 1)) := by
+  intro hrun
+  -- Potentials strictly decrease at every
+  -- step, so after potential+1 steps the
+  -- potential would have to be negative.
+  have hdec : ∀ k,
+      solverPotential names (envs (k + 1)) <
+        solverPotential names (envs k) :=
+    fun k => solverPotential_step_lt (hrun k)
+  have hbound : ∀ k,
+      solverPotential names (envs k) +
+        k ≤ solverPotential names (envs 0) := by
+    intro k
+    induction k with
+    | zero => simp
+    | succ k ih =>
+        have h := hdec k
+        omega
+  have h := hbound
+    (solverPotential names (envs 0) + 1)
+  omega
+
+/-- The explicit step bound: a productive
+    run from any start has at most twice as
+    many steps as names.  Equivalently, the
+    solver reaches a non-productive state —
+    a fixpoint of its step relation — within
+    that many productive steps. -/
+theorem solver_step_bound
+    (names : List SSAName)
+    (envs : Nat → SSAEnv)
+    (hrun : ∀ k, k < 2 * names.length + 1 →
+      SolverStep names (envs k)
+        (envs (k + 1))) : False := by
+  have hdec : ∀ k,
+      k < 2 * names.length + 1 →
+      solverPotential names (envs (k + 1)) <
+        solverPotential names (envs k) :=
+    fun k hk =>
+      solverPotential_step_lt (hrun k hk)
+  have hbound : ∀ k,
+      k ≤ 2 * names.length + 1 →
+      solverPotential names (envs k) + k ≤
+        solverPotential names (envs 0) := by
+    intro k
+    induction k with
+    | zero => intro _; simp
+    | succ k ih =>
+        intro hk
+        have h1 := ih (by omega)
+        have h2 := hdec k (by omega)
+        omega
+  have hle := solverPotential_le names
+    (envs 0)
+  have h := hbound (2 * names.length + 1)
+    (by omega)
+  omega
+
+/-- Example: one name, undefined to constant
+    to overdefined — potential 2, then 1,
+    then 0, and no productive step remains
+    because overdefined gains nothing. -/
+example :
+    solverPotential [(0, 1)]
+        (fun _ => .undef) = 2 ∧
+    solverPotential [(0, 1)]
+        (fun _ => .const 7) = 1 ∧
+    solverPotential [(0, 1)]
+        (fun _ => .over) = 0 := by
+  decide
+
 
 end XPhageCore
