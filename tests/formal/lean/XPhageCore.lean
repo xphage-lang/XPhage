@@ -47655,9 +47655,12 @@ theorem llvmCorpus_has_nonzero_exit :
    not a proof over all inputs: three
    secondary-span shapes, one help shape, one
    warning shape, rendering without colour
-   and with the corpus file name.  Colour
-   rendering, multi-line spans, secondary
-   snippets and suggested replacements (no
+   and with the corpus file name.  The pinned
+   renderings later gained a secondary
+   snippet block when multi-line span support
+   landed (see the multi-line section at the
+   end of this file); the emission rows did
+   not change.  Suggested replacements (no
    emission site today) remain unrefined.
    No whole-language or Rust-level claim is
    made; the limitations section stays. -/
@@ -47690,7 +47693,7 @@ def secondaryCorpusExpected :
     `format_diagnostic` emits it without
     colour, separator line included. -/
 def secondaryCorpusRendered : List String :=
-  ["error[XP2010]: the function `f` is defined multiple times\n  --> <corpus>:2:1\n  |\n2 | pulse f() -> int { return 2 }\n  | ^\n  |\n  --> <corpus>:1:1 (previous definition of `f` here)\n---\n", "error[XP2011]: the type `Point` is defined multiple times\n  --> <corpus>:2:1\n  |\n2 | forge Point { y: int }\n  | ^^^^^\n  |\n  --> <corpus>:1:1 (previous definition of `Point` here)\n---\n", "error[XP2011]: the type `Color` is defined multiple times\n  --> <corpus>:2:1\n  |\n2 | enum Color { Blue }\n  | ^^^^^\n  |\n  --> <corpus>:1:1 (previous definition of `Color` here)\n---\n", "error[XP2001]: cannot find value `countr` in this scope\n  --> <corpus>:3:8\n  |\n3 |   beam countr;\n  |        ^^^^^^\n  |\n  = help: did you mean `counter`?\n---\n", "warning[XP2020]: variable `x` shadows a previous declaration in the same scope\n  --> <corpus>:3:0\n  |\n3 |   shadow x = 2;\n  | ^\n  |\n---\n"]
+  ["error[XP2010]: the function `f` is defined multiple times\n  --> <corpus>:2:1\n  |\n2 | pulse f() -> int { return 2 }\n  | ^\n  |\n  --> <corpus>:1:1 (previous definition of `f` here)\n  |\n1 | pulse f() -> int { return 1 }\n  | -\n  |\n---\n", "error[XP2011]: the type `Point` is defined multiple times\n  --> <corpus>:2:1\n  |\n2 | forge Point { y: int }\n  | ^^^^^\n  |\n  --> <corpus>:1:1 (previous definition of `Point` here)\n  |\n1 | forge Point { x: int }\n  | -\n  |\n---\n", "error[XP2011]: the type `Color` is defined multiple times\n  --> <corpus>:2:1\n  |\n2 | enum Color { Blue }\n  | ^^^^^\n  |\n  --> <corpus>:1:1 (previous definition of `Color` here)\n  |\n1 | enum Color { Red Green }\n  | -\n  |\n---\n", "error[XP2001]: cannot find value `countr` in this scope\n  --> <corpus>:3:8\n  |\n3 |   beam countr;\n  |        ^^^^^^\n  |\n  = help: did you mean `counter`?\n---\n", "warning[XP2020]: variable `x` shadows a previous declaration in the same scope\n  --> <corpus>:3:0\n  |\n3 |   shadow x = 2;\n  | ^\n  |\n---\n"]
 
 /-- Expected analysis verdict per corpus
     source. -/
@@ -48077,19 +48080,13 @@ theorem zoneCorpus_covers_block :
 
    Honest scope.  A corpus differential is
    not a proof over all inputs: five
-   shapes, one file name.  A true
-   multi-line span still cannot be pinned
-   because it cannot be represented: Span
-   is a point (line, column, file) plus an
-   underline length, with no end position,
-   and the renderer takes one source line.
-   The XP3020 shape records what happens
-   instead for a construct spanning lines:
-   the primary line's snippet, the
-   secondary location as a bare location
-   line, no secondary snippet.  Secondary
-   snippets and suggested replacements (no
-   emission site today) remain unrefined.
+   shapes, one file name.  The duplicate-
+   pulse and XP3020 pins later gained a
+   secondary snippet block when multi-line
+   span support landed (next section); the
+   strip-to-plain property did not change.
+   Suggested replacements (no emission site
+   today) remain unrefined.
    No whole-language or Rust-level claim
    is made; the limitations section stays. -/
 
@@ -48104,7 +48101,7 @@ def colourCorpusSources : List String :=
     `format_diagnostic` emits it with
     colour, separator line included. -/
 def colourCorpusRendered : List String :=
-  ["\u001b[1;31merror[XP2001]\u001b[0m\u001b[1m: cannot find value `countr` in this scope\u001b[0m\n  --> <corpus>:3:8\n  |\n3 |   beam countr;\n\u001b[1;31m  |        ^^^^^^\u001b[0m\n  |\n  = \u001b[1;32mhelp\u001b[0m: did you mean `counter`?\n---\n", "\u001b[1;33mwarning[XP2020]\u001b[0m\u001b[1m: variable `x` shadows a previous declaration in the same scope\u001b[0m\n  --> <corpus>:3:0\n  |\n3 |   shadow x = 2;\n\u001b[1;33m  | ^\u001b[0m\n  |\n---\n", "\u001b[1;31merror[XP2010]\u001b[0m\u001b[1m: the function `f` is defined multiple times\u001b[0m\n  --> <corpus>:2:1\n  |\n2 | pulse f() -> int { return 2 }\n\u001b[1;31m  | ^\u001b[0m\n  |\n  --> <corpus>:1:1 (previous definition of `f` here)\n---\n", "\u001b[1;31merror[XP3020]\u001b[0m\u001b[1m: mutating `v` while loan `r` of `v` is still live: the loan would observe stale storage\u001b[0m\n  --> <corpus>:5:5\n  |\n5 |   v.push(2)\n\u001b[1;31m  |     ^\u001b[0m\n  |\n  --> <corpus>:4:0 (loan `r` issued here)\n  = \u001b[1;32mhelp\u001b[0m: use `r` before this mutation, re-borrow after it, or bind a plain copy before mutating\n---\n", "\u001b[1;33mwarning[XP3018]\u001b[0m\u001b[1m: extern pulse `xp_demo_read` crosses a pointer or callback with no FFI contract\u001b[0m\n  --> <corpus>:1:0\n  |\n1 | extern \"C\" pulse xp_demo_read(p: *mut u8, n: int) -> int\n\u001b[1;33m  | ^^^^^^^^^^^^\u001b[0m\n  |\n  = \u001b[1;32mhelp\u001b[0m: declare the boundary, e.g. `contract { nonnull(p) length(p, n) owner(caller) free(none) thread(safe) callback(scoped) }` after the signature\n---\n"]
+  ["\u001b[1;31merror[XP2001]\u001b[0m\u001b[1m: cannot find value `countr` in this scope\u001b[0m\n  --> <corpus>:3:8\n  |\n3 |   beam countr;\n\u001b[1;31m  |        ^^^^^^\u001b[0m\n  |\n  = \u001b[1;32mhelp\u001b[0m: did you mean `counter`?\n---\n", "\u001b[1;33mwarning[XP2020]\u001b[0m\u001b[1m: variable `x` shadows a previous declaration in the same scope\u001b[0m\n  --> <corpus>:3:0\n  |\n3 |   shadow x = 2;\n\u001b[1;33m  | ^\u001b[0m\n  |\n---\n", "\u001b[1;31merror[XP2010]\u001b[0m\u001b[1m: the function `f` is defined multiple times\u001b[0m\n  --> <corpus>:2:1\n  |\n2 | pulse f() -> int { return 2 }\n\u001b[1;31m  | ^\u001b[0m\n  |\n  --> <corpus>:1:1 (previous definition of `f` here)\n  |\n1 | pulse f() -> int { return 1 }\n\u001b[1;31m  | -\u001b[0m\n  |\n---\n", "\u001b[1;31merror[XP3020]\u001b[0m\u001b[1m: mutating `v` while loan `r` of `v` is still live: the loan would observe stale storage\u001b[0m\n  --> <corpus>:5:5\n  |\n5 |   v.push(2)\n\u001b[1;31m  |     ^\u001b[0m\n  |\n  --> <corpus>:4:0 (loan `r` issued here)\n  |\n4 |   shadow r: ref Vec<int> = v\n\u001b[1;31m  | -\u001b[0m\n  |\n  = \u001b[1;32mhelp\u001b[0m: use `r` before this mutation, re-borrow after it, or bind a plain copy before mutating\n---\n", "\u001b[1;33mwarning[XP3018]\u001b[0m\u001b[1m: extern pulse `xp_demo_read` crosses a pointer or callback with no FFI contract\u001b[0m\n  --> <corpus>:1:0\n  |\n1 | extern \"C\" pulse xp_demo_read(p: *mut u8, n: int) -> int\n\u001b[1;33m  | ^^^^^^^^^^^^\u001b[0m\n  |\n  = \u001b[1;32mhelp\u001b[0m: declare the boundary, e.g. `contract { nonnull(p) length(p, n) owner(caller) free(none) thread(safe) callback(scoped) }` after the signature\n---\n"]
 
 theorem colourCorpus_lengths :
     colourCorpusSources.length = 5 ∧
@@ -48116,6 +48113,186 @@ theorem colourCorpus_lengths :
     drift into re-pinning plain rendering. -/
 theorem colourCorpus_has_escape :
     ∀ s ∈ colourCorpusRendered,
+      '\u001b' ∈ s.toList := by
+  decide
+
+
+/- ── Behavioural refinement: multi-line
+     spans + secondary snippets ──
+
+   The colour section pinned rendering for
+   point spans and recorded that a true
+   multi-line span could not be represented:
+   Span was a point (line, column, file) plus
+   an underline length, and the renderer took
+   one source line, so a secondary span
+   rendered as a bare location line.  Span
+   now carries an optional end position
+   (end_line/end_col; 0 reads as the start,
+   so every point span keeps its meaning),
+   the duplicate-definition family
+   (XP2010/XP2011) records the declaration's
+   extent from its subtree, and the renderer
+   shows a multi-line span's first and last
+   line — carets from the start column to
+   end of the first line, a `...`
+   continuation marker when whole lines are
+   skipped, carets from column 1 to the
+   exclusive end column on the last line —
+   plus a secondary snippet with `-` markers
+   wherever the source is available.  This
+   section pins five shapes: a multi-line
+   duplicate pulse (skipped line in the
+   primary, adjacent secondary), a
+   multi-line duplicate forge and enum
+   (skipped line in the secondary; field and
+   variant nodes record no column, so
+   end_col is 0 and the tail underline runs
+   to the last line's text), a single-line
+   duplicate pulse (end on the start line),
+   and an XP3020 loan (point spans, end
+   unset, secondary snippet shown) — each
+   with the full emission row including end
+   fields, and the plain and colour
+   renderings byte for byte.
+   `tests/formal/
+   check_multiline_behaviour.py`, run by
+   `make check-formal`, checks the real C++
+   analyser and renderer against exactly
+   these pins through the same driver, and
+   also checks that stripping ANSI SGR
+   sequences from the colour rendering gives
+   exactly the plain rendering.  Either side
+   changing alone fails one check.  The
+   secondary and colour sections' pinned
+   renderings were updated in the same
+   change: they gained the secondary snippet
+   block; their emission rows did not
+   change, and the update is recorded there
+   rather than hidden.
+
+   Primary sources for the shape.  The rustc
+   dev guide's diagnostics chapter — a Span
+   is a range over the source, primary spans
+   are underlined with `^` and secondary
+   spans with `-`, both labelled.  Clang's
+   diagnostics subsystem (CFE Internals
+   Manual) — a SourceLocation caret plus
+   SourceRanges highlighted per line, and
+   TextDiagnostic splitting a multi-line
+   range into per-line segments before
+   emitting.  Maranget, JFP 2007, and Leroy,
+   CACM 2009, cited above — diagnostics as
+   specified behaviour, behavioural
+   refinement by differential testing.  The
+   first/last-line elision, gutter and
+   marker choices are this project's own;
+   no code copied.
+
+   Honest scope.  A corpus differential is
+   not a proof over all inputs: five shapes,
+   one file name.  Only the
+   duplicate-definition family records an
+   extent today; other emission sites still
+   emit point spans and render as before.  A
+   declaration's end is its last inner
+   token, not its closing brace (no AST node
+   carries the brace), and some node kinds
+   record no column, leaving end_col 0.
+   Suggested replacements (no emission site
+   today) remain unrefined.  No
+   whole-language or Rust-level claim is
+   made; the limitations section stays. -/
+
+/-- Multi-line corpus sources, pinned
+    identically in `tests/formal/
+    check_multiline_behaviour.py`. -/
+def multilineCorpusSources : List String :=
+  ["pulse f() -> int {\n  return 1\n}\npulse f() -> int {\n  shadow y = 2\n  return y\n}\npulse main() -> int { return f() }\n", "forge Point {\n  x: int\n  y: int\n}\nforge Point {\n  z: int\n}\npulse main() -> int { return 0 }\n", "enum Color {\n  Red\n  Green\n}\nenum Color {\n  Blue\n}\npulse main() -> int { return 0 }\n", "pulse f() -> int { return 1 }\npulse f() -> int { return 2 }\npulse main() -> int { return f() }\n", "pulse main() -> int {\n  shadow v = spawn Vec<int> {}\n  v.push(1)\n  shadow r: ref Vec<int> = v\n  v.push(2)\n  return r.len()\n}\n"]
+
+/-- Expected emission per corpus source:
+    (code, line, col, severity, underline,
+    end line, end col, has-secondary,
+    secondary line, secondary col, secondary
+    end line, secondary end col, secondary
+    label, message). -/
+def multilineCorpusExpected :
+    List (List (String × Nat × Nat × String ×
+      Nat × Nat × Nat × Nat × Nat × Nat ×
+      Nat × Nat × String × String)) :=
+  [
+    [("XP2010", 4, 1, "error", 1, 6, 11, 1, 1, 1, 2, 11, "previous definition of `f` here", "the function `f` is defined multiple times")],
+    [("XP2011", 5, 1, "error", 5, 6, 0, 1, 1, 1, 3, 0, "previous definition of `Point` here", "the type `Point` is defined multiple times")],
+    [("XP2011", 5, 1, "error", 5, 6, 0, 1, 1, 1, 3, 0, "previous definition of `Color` here", "the type `Color` is defined multiple times")],
+    [("XP2010", 2, 1, "error", 1, 2, 28, 1, 1, 1, 1, 28, "previous definition of `f` here", "the function `f` is defined multiple times")],
+    [("XP3020", 5, 5, "error", 1, 0, 0, 1, 4, 0, 0, 0, "loan `r` issued here", "mutating `v` while loan `r` of `v` is still live: the loan would observe stale storage")],
+  ]
+
+/-- Expected plain rendering per corpus
+    source, byte for byte, separator line
+    included. -/
+def multilineCorpusRendered : List String :=
+  ["error[XP2010]: the function `f` is defined multiple times\n  --> <corpus>:4:1\n  |\n4 | pulse f() -> int {\n  | ^^^^^^^^^^^^^^^^^^\n  ...\n6 |   return y\n  | ^^^^^^^^^^\n  |\n  --> <corpus>:1:1 (previous definition of `f` here)\n  |\n1 | pulse f() -> int {\n  | ------------------\n2 |   return 1\n  | ----------\n  |\n---\n", "error[XP2011]: the type `Point` is defined multiple times\n  --> <corpus>:5:1\n  |\n5 | forge Point {\n  | ^^^^^^^^^^^^^\n6 |   z: int\n  | ^^^^^^^^\n  |\n  --> <corpus>:1:1 (previous definition of `Point` here)\n  |\n1 | forge Point {\n  | -------------\n  ...\n3 |   y: int\n  | --------\n  |\n---\n", "error[XP2011]: the type `Color` is defined multiple times\n  --> <corpus>:5:1\n  |\n5 | enum Color {\n  | ^^^^^^^^^^^^\n6 |   Blue\n  | ^^^^^^\n  |\n  --> <corpus>:1:1 (previous definition of `Color` here)\n  |\n1 | enum Color {\n  | ------------\n  ...\n3 |   Green\n  | -------\n  |\n---\n", "error[XP2010]: the function `f` is defined multiple times\n  --> <corpus>:2:1\n  |\n2 | pulse f() -> int { return 2 }\n  | ^\n  |\n  --> <corpus>:1:1 (previous definition of `f` here)\n  |\n1 | pulse f() -> int { return 1 }\n  | -\n  |\n---\n", "error[XP3020]: mutating `v` while loan `r` of `v` is still live: the loan would observe stale storage\n  --> <corpus>:5:5\n  |\n5 |   v.push(2)\n  |     ^\n  |\n  --> <corpus>:4:0 (loan `r` issued here)\n  |\n4 |   shadow r: ref Vec<int> = v\n  | -\n  |\n  = help: use `r` before this mutation, re-borrow after it, or bind a plain copy before mutating\n---\n"]
+
+/-- Expected colour rendering per corpus
+    source, byte for byte including every
+    ANSI escape, separator line included. -/
+def multilineCorpusColour : List String :=
+  ["\u001b[1;31merror[XP2010]\u001b[0m\u001b[1m: the function `f` is defined multiple times\u001b[0m\n  --> <corpus>:4:1\n  |\n4 | pulse f() -> int {\n\u001b[1;31m  | ^^^^^^^^^^^^^^^^^^\u001b[0m\n  ...\n6 |   return y\n\u001b[1;31m  | ^^^^^^^^^^\u001b[0m\n  |\n  --> <corpus>:1:1 (previous definition of `f` here)\n  |\n1 | pulse f() -> int {\n\u001b[1;31m  | ------------------\u001b[0m\n2 |   return 1\n\u001b[1;31m  | ----------\u001b[0m\n  |\n---\n", "\u001b[1;31merror[XP2011]\u001b[0m\u001b[1m: the type `Point` is defined multiple times\u001b[0m\n  --> <corpus>:5:1\n  |\n5 | forge Point {\n\u001b[1;31m  | ^^^^^^^^^^^^^\u001b[0m\n6 |   z: int\n\u001b[1;31m  | ^^^^^^^^\u001b[0m\n  |\n  --> <corpus>:1:1 (previous definition of `Point` here)\n  |\n1 | forge Point {\n\u001b[1;31m  | -------------\u001b[0m\n  ...\n3 |   y: int\n\u001b[1;31m  | --------\u001b[0m\n  |\n---\n", "\u001b[1;31merror[XP2011]\u001b[0m\u001b[1m: the type `Color` is defined multiple times\u001b[0m\n  --> <corpus>:5:1\n  |\n5 | enum Color {\n\u001b[1;31m  | ^^^^^^^^^^^^\u001b[0m\n6 |   Blue\n\u001b[1;31m  | ^^^^^^\u001b[0m\n  |\n  --> <corpus>:1:1 (previous definition of `Color` here)\n  |\n1 | enum Color {\n\u001b[1;31m  | ------------\u001b[0m\n  ...\n3 |   Green\n\u001b[1;31m  | -------\u001b[0m\n  |\n---\n", "\u001b[1;31merror[XP2010]\u001b[0m\u001b[1m: the function `f` is defined multiple times\u001b[0m\n  --> <corpus>:2:1\n  |\n2 | pulse f() -> int { return 2 }\n\u001b[1;31m  | ^\u001b[0m\n  |\n  --> <corpus>:1:1 (previous definition of `f` here)\n  |\n1 | pulse f() -> int { return 1 }\n\u001b[1;31m  | -\u001b[0m\n  |\n---\n", "\u001b[1;31merror[XP3020]\u001b[0m\u001b[1m: mutating `v` while loan `r` of `v` is still live: the loan would observe stale storage\u001b[0m\n  --> <corpus>:5:5\n  |\n5 |   v.push(2)\n\u001b[1;31m  |     ^\u001b[0m\n  |\n  --> <corpus>:4:0 (loan `r` issued here)\n  |\n4 |   shadow r: ref Vec<int> = v\n\u001b[1;31m  | -\u001b[0m\n  |\n  = \u001b[1;32mhelp\u001b[0m: use `r` before this mutation, re-borrow after it, or bind a plain copy before mutating\n---\n"]
+
+/-- Expected analysis verdict per corpus
+    source. -/
+def multilineCorpusOk : List Nat :=
+  [0, 0, 0, 0, 0]
+
+theorem multilineCorpus_lengths :
+    multilineCorpusSources.length = 5 ∧
+    multilineCorpusExpected.length = 5 ∧
+    multilineCorpusRendered.length = 5 ∧
+    multilineCorpusColour.length = 5 ∧
+    multilineCorpusOk.length = 5 := by
+  decide
+
+/-- Every pinned code is in the registry
+    pinned earlier. -/
+theorem multilineCorpus_codes_registered :
+    ∀ rows ∈ multilineCorpusExpected,
+      ∀ row ∈ rows,
+        row.1 ∈ frontDiagCodes := by
+  decide
+
+/-- The corpus really exercises multi-line
+    spans: at least one pinned row ends on a
+    later line than it starts, in both the
+    primary and the secondary span, so this
+    section cannot drift into re-pinning
+    point spans. -/
+theorem multilineCorpus_has_multiline :
+    (∃ rows ∈ multilineCorpusExpected,
+      ∃ row ∈ rows, row.2.2.2.2.2.1 > row.2.1) ∧
+    (∃ rows ∈ multilineCorpusExpected,
+      ∃ row ∈ rows,
+        row.2.2.2.2.2.2.2.2.2.2.1 > row.2.2.2.2.2.2.2.2.1) := by
+  decide
+
+/-- At least one pinned rendering carries a
+    `-` secondary marker and the `.` of the
+    `...` continuation marker (both pinned
+    byte for byte in the renderings above;
+    `String.splitOn` does not reduce under
+    `decide`, so this checks the marker
+    characters). -/
+theorem multilineCorpus_has_markers :
+    ∃ s ∈ multilineCorpusRendered,
+      '-' ∈ s.toList ∧ '.' ∈ s.toList := by
+  decide
+
+/-- Every pinned colour rendering really
+    carries ANSI escapes, so this section
+    cannot drift into re-pinning plain
+    rendering. -/
+theorem multilineCorpus_colour_has_escape :
+    ∀ s ∈ multilineCorpusColour,
       '\u001b' ∈ s.toList := by
   decide
 
