@@ -1281,10 +1281,33 @@ What this is not:
   locally because the driver does not merge
   the stdlib; the name-keyed spawn
   judgement is pinned, not stdlib bodies.
-  Corpus differential only; trust-zone
-  XP3010–XP3014 are interface-emitted and
-  pinned separately, and this is not a
-  whole-language claim.
+  Corpus differential only, and this is
+  not a whole-language claim.
+  Trust-zone behavioural refinement pins
+  the interface-emitted block the sema
+  driver cannot reach: ten inputs covering
+  XP3010 extern declaration in Logic,
+  XP3011 unsafe block and raw pointer in
+  Logic, XP3012 ambient authority in
+  Logic, XP3013 top-level execution in
+  Logic and UI, XP3014 `mut_ref` return
+  from Logic and `mut_ref` parameter into
+  UI — code, path, line, zone and message,
+  exactly what ZoneIssue carries (no
+  column, severity or help; severity is
+  the caller's mode) — plus three clean
+  inputs, checked against the real C++
+  zone analysis by `tests/formal/
+  check_zone_behaviour.py` through
+  `tests/formal/zone_driver.cpp` in
+  `make check-formal` (Miller, Yee &
+  Shapiro, Capability Myths Demolished,
+  2003; Jung et al., RustBelt, POPL 2018).
+  Corpus differential only, one file at a
+  time; multi-file crossing, stdlib-trusted
+  paths, generated .xui lowering and the
+  unsafe report remain unrefined, and this
+  is not a whole-language claim.
   LLVM behavioural refinement exercises the
   backend the earlier corpus left out: seven
   programs (the backend five plus a Vec

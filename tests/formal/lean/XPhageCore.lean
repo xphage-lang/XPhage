@@ -47898,4 +47898,137 @@ theorem ownershipRestCorpus_covers_rest :
         ∃ row ∈ rows, row.1 = code := by
   decide
 
+/- ── Behavioural refinement: trust-zone
+     XP3010–XP3014 corpus ──
+
+   The ownership corpora pin the
+   sema-emitted XP3xxx codes; XP3010–XP3014
+   are emitted by the interface trust-zone
+   analysis, keyed by each file's
+   extension, so they need their own
+   driver.  This section pins them: a
+   ten-input corpus covering XP3010 an
+   extern declaration in Logic (.xh),
+   XP3011 an unsafe block and a raw pointer
+   in Logic (two findings, one shape),
+   XP3012 ambient authority (`bypass`) in
+   Logic, XP3013 top-level execution in
+   Logic and in UI (.xui), XP3014 a
+   `mut_ref` return from Logic and a
+   `mut_ref` parameter into UI — each
+   finding with code, path, line, zone and
+   message pinned — plus three clean inputs
+   (an extern in Engine (.xp0), a `mut_ref`
+   parameter into Logic as a declared lend,
+   `flux` in UI) that must produce no
+   finding.  `tests/formal/
+   check_zone_behaviour.py`, run by
+   `make check-formal`, checks the real C++
+   zone analysis against exactly these pins
+   through `tests/formal/zone_driver.cpp`;
+   either side changing alone fails one
+   check.  A ZoneIssue carries no column,
+   severity or help — severity is the
+   caller's mode (warning by default, error
+   under `--zone=strict`) — so the pin is
+   exactly what the analysis emits, and the
+   missing fields are recorded, not hidden.
+   A theorem ties the corpus to registry
+   refinement: every pinned code is in the
+   77-code registry.
+
+   Primary sources for the shape.  Leroy,
+   CACM 2009, and Maranget, JFP 2007, cited
+   above — behavioural refinement and
+   diagnostics as specified behaviour.
+   Miller, Yee & Shapiro, "Capability
+   Myths Demolished", 2003 — ambient
+   authority as authority exercised without
+   being selected, and least-privilege
+   confinement, the discipline the
+   Logic/UI zones enforce by holding no
+   FFI, unsafe or ambient capability.
+   Jung et al., RustBelt, POPL 2018, cited
+   above — unsafe code confined behind a
+   safe boundary, here the Engine zone
+   behind safe signatures.  The corpus and
+   driver are this project's own; no code
+   copied.
+
+   Honest scope.  A corpus differential is
+   not a proof over all inputs: one file
+   at a time, one shape per code.
+   Multi-file zone-crossing calls,
+   stdlib-trusted paths, generated .xui
+   lowering, Beginner-zone strict mode and
+   the --unsafe-report text remain
+   unrefined behaviourally.  No
+   whole-language or Rust-level claim is
+   made; the limitations section stays. -/
+
+/-- Trust-zone corpus file names (the
+    extension selects the zone), pinned
+    identically in `tests/formal/
+    check_zone_behaviour.py`. -/
+def zoneCorpusPaths : List String :=
+  ["corpus.xh", "corpus.xh", "corpus.xh", "corpus.xh", "corpus.xh", "corpus.xui", "corpus.xui", "corpus.xp0", "corpus.xh", "corpus.xui"]
+
+/-- Trust-zone corpus sources, pinned
+    identically in `tests/formal/
+    check_zone_behaviour.py`. -/
+def zoneCorpusSources : List String :=
+  ["extern \"C\" pulse abs(x: i32) -> i32\n", "pulse f() -> int {\n  unsafe { shadow p: *mut void = cast(0, *mut void) return cast(p, int) }\n}\n", "pulse f() { bypass \"true\" }\n", "beam \"logic top-level\"\n", "pulse leak(v: mut_ref Vec<int>) -> mut_ref Vec<int> { return v }\n", "pulse render(v: mut_ref Vec<int>) -> int { return v.len() }\n", "beam \"ui top-level\"\n", "extern \"C\" pulse abs(x: i32) -> i32\npulse main() -> int { return cast(abs(-1), int) }\n", "pulse bump(v: mut_ref Vec<int>) { v.push(1) }\n", "flux title: str = \"Home\"\npulse title_len() -> int { return title.len() }\n"]
+
+/-- Expected findings per corpus input:
+    (code, path, line, zone, message).
+    The clean inputs pin the empty list. -/
+def zoneCorpusExpected :
+    List (List (String × String × Nat ×
+      String × String)) :=
+  [
+    [("XP3010", "corpus.xh", 1, "Logic (.xh)", "extern (FFI) declaration `abs` in the Logic (.xh) zone: foreign code is an Engine-zone capability. Declare it in a .xp0 file and expose a safe pulse to this zone, so the unsafe surface stays in one auditable place")],
+    [("XP3011", "corpus.xh", 2, "Logic (.xh)", "`unsafe` block in the Logic (.xh) zone: raw capability belongs in the Engine zone (.xp0). Move it behind a safe pulse signature (copy / own / ref / handle) and call that"), ("XP3011", "corpus.xh", 2, "Logic (.xh)", "raw pointer in the Logic (.xh) zone: pointers are an Engine-zone (.xp0) capability. Cross the zone boundary with a copy, `own`, `ref`, or a generational handle instead")],
+    [("XP3012", "corpus.xh", 1, "Logic (.xh)", "`bypass` (shell command) in the Logic (.xh) zone: ambient authority (shell, environment, filesystem, network) is an Engine-zone capability. Pass the value in as data from .xp0 instead, so this zone stays pure and testable")],
+    [("XP3013", "corpus.xh", 1, "Logic (.xh)", "execution statement at the top level of a .xh (Logic) file: Logic declares, Engine (.xp0) executes. Move it into a pulse body or into the .xp0 file")],
+    [("XP3014", "corpus.xh", 1, "Logic (.xh)", "pulse `leak` in the Logic (.xh) zone returns `mut_ref`: a mutable alias must not escape its zone. Return a copy, an `own` value, an immutable `ref`, or a generational handle instead")],
+    [("XP3014", "corpus.xui", 1, "UI (.xui)", "UI pulse `render` takes `mut_ref` parameter `v`: the UI zone must not hold a mutable alias of Logic/Engine data. Pass a copy, a `ref`, a handle, or mutate through `flux`/an event")],
+    [("XP3013", "corpus.xui", 1, "UI (.xui)", "execution code at the top level of a .xui (UI) file: the UI zone declares screens and flux state; execution belongs in Engine (.xp0) or an event handler")],
+    [],
+    [],
+    [],
+  ]
+
+theorem zoneCorpus_lengths :
+    zoneCorpusPaths.length = 10 ∧
+    zoneCorpusSources.length = 10 ∧
+    zoneCorpusExpected.length = 10 := by
+  decide
+
+/-- Every pinned code is in the registry
+    pinned earlier. -/
+theorem zoneCorpus_codes_registered :
+    ∀ rows ∈ zoneCorpusExpected,
+      ∀ row ∈ rows,
+        row.1 ∈ frontDiagCodes := by
+  decide
+
+/-- The corpus really is the trust-zone
+    block: every pinned code is one of
+    XP3010–XP3014. -/
+theorem zoneCorpus_codes_xp301x :
+    ∀ rows ∈ zoneCorpusExpected,
+      ∀ row ∈ rows,
+        row.1 ∈ ["XP3010", "XP3011", "XP3012",
+          "XP3013", "XP3014"] := by
+  decide
+
+/-- Every trust-zone code actually
+    appears, so none is silently dropped. -/
+theorem zoneCorpus_covers_block :
+    ∀ code ∈ ["XP3010", "XP3011", "XP3012",
+        "XP3013", "XP3014"],
+      ∃ rows ∈ zoneCorpusExpected,
+        ∃ row ∈ rows, row.1 = code := by
+  decide
+
 end XPhageCore

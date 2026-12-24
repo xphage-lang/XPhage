@@ -25,6 +25,34 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: trust-zone XP3010–XP3014
+  behavioural refinement — a ten-input
+  corpus pinning XP3010 extern declaration
+  in Logic, XP3011 unsafe block and raw
+  pointer in Logic, XP3012 ambient
+  authority in Logic, XP3013 top-level
+  execution in Logic and UI, XP3014
+  `mut_ref` return from Logic and
+  `mut_ref` parameter into UI (code, path,
+  line, zone, message — exactly what
+  ZoneIssue carries; no column/severity/
+  help, severity is the caller's mode)
+  plus three clean inputs (Engine extern,
+  declared `mut_ref` lend into Logic, UI
+  `flux`), checked by
+  `tests/formal/check_zone_behaviour.py`
+  through a new `tests/formal/
+  zone_driver.cpp` (wired into
+  `make check-formal`) against the real
+  C++ zone analysis (Miller, Yee &
+  Shapiro, Capability Myths Demolished,
+  2003; Jung et al., RustBelt, POPL 2018).
+  Corpus differential only, one file at a
+  time; multi-file crossing, stdlib-trusted
+  paths and the unsafe report remain
+  unrefined.  Not a whole-language or
+  Rust-level claim — the limitations
+  section stays, with no `sorry`.
 - Formal core: ownership XP3009–XP3021 rest
   behavioural refinement — a
   sixteen-program corpus pinning XP3009
@@ -53,6 +81,22 @@ of the release notes, not an afterthought.
   pinned separately.  Not a whole-language
   or Rust-level claim — the limitations
   section stays, with no `sorry`.
+- Dedicated algorithm stdlib module `algo`
+  (`~link "algo"`, `library/algo/algo.xh`):
+  stable merge sort, sorted bounds, generic
+  selection/quickselect/median, prefix sums,
+  binary heap / priority queue, union-find,
+  graph BFS/DFS/topological sort/Dijkstra,
+  and Knuth-Morris-Pratt byte-offset string
+  search, written in XPhage over `Vec<T>` and
+  reusing `collections` for the small helpers
+  that stay canonical there. Golden test
+  against a Python oracle
+  (`tests/golden/stdlib/algo.xp`); design
+  note in `docs/algo-design.md`. No measured
+  benchmark yet — complexity notes are
+  asymptotic only.
+
 - Formal core: secondary span and rendering
   refinement — a five-program corpus pinning
   the full diagnostic emission (primary span,
