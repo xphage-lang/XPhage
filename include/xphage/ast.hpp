@@ -316,11 +316,27 @@ enum class NodeKind {
     ConfigPair,
 };
 
-// Source span
+// Source span: a start point plus, where the emitting pass
+// knows the construct's extent, an end position.  `end_line`
+// 0 means "no end recorded" and reads as the start line, so
+// every pre-existing point span keeps its meaning unchanged
+// (backward compatible by construction).  `end_col` is the
+// column just past the construct's last character on
+// `end_line` (exclusive, the rustc `column_end` convention),
+// 0 when no end is recorded.  A span whose end line is past
+// its start line is multi-line and renders as a two-line
+// snippet (first and last line) in the diagnostic renderer.
 struct Span {
     uint32_t    line = 0;
     uint32_t    col  = 0;
     std::string file;
+    uint32_t    end_line = 0; // 0 = unset, reads as `line`
+    uint32_t    end_col  = 0; // exclusive; 0 = unset
+
+    uint32_t last_line() const {
+        return end_line > line ? end_line : line;
+    }
+    bool is_multiline() const { return end_line > line; }
 };
 
 // Universal AST node
