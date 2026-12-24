@@ -1255,9 +1255,36 @@ What this is not:
   in `make check-formal` (Leroy, CACM 2009;
   Maranget, JFP 2007; Weiss et al., Oxide,
   arXiv:1903.00982).  Corpus differential
-  only; XP3009–XP3021, partial moves and
-  reborrow chains remain unrefined, and this
-  is not a whole-language claim.
+  only, and this is not a whole-language
+  claim.
+  Ownership-rest behavioural refinement
+  pins the sema-emitted remainder:
+  sixteen programs covering XP3009 capsule
+  escape, XP3015 mutable global in a
+  task/Echo child, XP3016 non-Send capture,
+  XP3017 malformed FFI contract, XP3018
+  uncontracted pointer extern (warning),
+  XP3019 non-Sync shared closure, XP3020
+  loan invalidated while live, XP3021
+  local loan into a storing callee, partial
+  moves and a reborrow chain — full
+  emission row each — plus five clean
+  programs, checked against the real C++
+  analyser by `tests/formal/
+  check_ownership_rest_behaviour.py` in
+  `make check-formal` (Tofte & Talpin,
+  Inf. Comput. 1997; Jung et al., RustBelt,
+  POPL 2018; Findler & Felleisen, ICFP
+  2002; Polonius loan analysis; Jung et
+  al., Stacked Borrows, POPL 2020).  The
+  Echo shapes declare spawn/wait signatures
+  locally because the driver does not merge
+  the stdlib; the name-keyed spawn
+  judgement is pinned, not stdlib bodies.
+  Corpus differential only; trust-zone
+  XP3010–XP3014 are interface-emitted and
+  pinned separately, and this is not a
+  whole-language claim.
   LLVM behavioural refinement exercises the
   backend the earlier corpus left out: seven
   programs (the backend five plus a Vec

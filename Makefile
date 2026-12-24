@@ -230,6 +230,7 @@ check-formal: xprt
 	python3 tests/formal/check_diag_behaviour.py
 	python3 tests/formal/check_backend_behaviour.py
 	python3 tests/formal/check_ownership_behaviour.py
+	python3 tests/formal/check_ownership_rest_behaviour.py
 	python3 tests/formal/check_llvm_behaviour.py
 	python3 tests/formal/check_secondary_behaviour.py
 	@if command -v lean >/dev/null 2>&1; then \

@@ -25,22 +25,34 @@ of the release notes, not an afterthought.
 
 ### Added
 
-- Dedicated algorithm stdlib module `algo`
-  (`~link "algo"`, `library/algo/algo.xh`):
-  stable merge sort, sorted bounds, generic
-  selection/quickselect/median, prefix sums,
-  binary heap / priority queue, union-find,
-  graph BFS/DFS/topological sort/Dijkstra,
-  and Knuth-Morris-Pratt byte-offset string
-  search, written in XPhage over `Vec<T>` and
-  reusing `collections` for the small helpers
-  that stay canonical there. Golden test
-  against a Python oracle
-  (`tests/golden/stdlib/algo.xp`); design
-  note in `docs/algo-design.md`. No measured
-  benchmark yet — complexity notes are
-  asymptotic only.
-
+- Formal core: ownership XP3009–XP3021 rest
+  behavioural refinement — a
+  sixteen-program corpus pinning XP3009
+  capsule aggregate escape, XP3015 mutable
+  global in a task/Echo child, XP3016
+  non-Send `mut_ref` capture, XP3017
+  malformed FFI contract, XP3018 pointer
+  extern with no contract (warning, still
+  ok), XP3019 non-Sync shared closure,
+  XP3020 loan invalidated while live,
+  XP3021 local loan into a storing callee,
+  partial moves (moved place reused, whole
+  value after a field move) and a reborrow
+  chain — full emission row each — plus
+  five clean programs, checked by
+  `tests/formal/
+  check_ownership_rest_behaviour.py`
+  (wired into `make check-formal`) against
+  the real C++ analyser (Tofte & Talpin,
+  Inf. Comput. 1997; Jung et al., RustBelt,
+  POPL 2018; Findler & Felleisen, ICFP
+  2002; Polonius loan analysis; Jung et
+  al., Stacked Borrows, POPL 2020).
+  Corpus differential only; trust-zone
+  XP3010–XP3014 are interface-emitted and
+  pinned separately.  Not a whole-language
+  or Rust-level claim — the limitations
+  section stays, with no `sorry`.
 - Formal core: secondary span and rendering
   refinement — a five-program corpus pinning
   the full diagnostic emission (primary span,

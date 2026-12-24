@@ -47721,4 +47721,181 @@ theorem secondaryCorpus_has_secondary :
       ∃ row ∈ rows, row.2.2.2.2.2.2.1 = 1 := by
   decide
 
+/- ── Behavioural refinement: ownership
+     XP3009–XP3021 rest, partial move,
+     reborrow ──
+
+   The first ownership corpus pinned
+   XP3001–XP3008 and said plainly that the
+   rest of the block was unrefined.  This
+   section closes the sema-emitted rest: a
+   sixteen-program corpus covering XP3009
+   capsule aggregate escape, XP3015 a
+   task/Echo child touching a mutable
+   global, XP3016 a non-Send `mut_ref`
+   capture, XP3017 a malformed FFI
+   contract, XP3018 a pointer extern with
+   no contract (a warning; analysis still
+   ok), XP3019 a non-Sync shared closure,
+   XP3020 a loan invalidated while live,
+   XP3021 a local loan handed to a storing
+   callee, partial moves (the moved place
+   reused; the whole value used after a
+   field move) and a reborrow chain
+   invalidated through the subset edge —
+   each with the full emission row pinned:
+   code, span line and column, severity,
+   underline length, help attachment,
+   secondary span and label, suggested
+   replacement and message — plus five
+   clean programs (a scalar leaving a
+   capsule, a contracted extern, a snapshot
+   capture, a loan used before the
+   mutation, a partial move leaving the
+   other field usable) that must analyse
+   ok.  `tests/formal/
+   check_ownership_rest_behaviour.py`, run
+   by `make check-formal`, checks the real
+   C++ analyser against exactly these pins
+   through the same driver; either side
+   changing alone fails one check.  The
+   driver does not merge the stdlib, so the
+   Echo shapes declare the spawn/wait
+   signatures locally and the analyser's
+   name-keyed spawn judgement is what is
+   pinned, not the stdlib bodies.  A
+   theorem ties the corpus to registry
+   refinement: every pinned code is in the
+   77-code registry.  Trust-zone codes
+   XP3010–XP3014 come from the interface
+   zone analysis, not this driver, and are
+   pinned in their own section.
+
+   Primary sources for the shape.  Leroy,
+   CACM 2009, and Maranget, JFP 2007, cited
+   above — behavioural refinement and
+   diagnostics as specified behaviour.
+   Tofte & Talpin, "Region-Based Memory
+   Management", Information and Computation
+   132 (1997) — a region's values must not
+   outlive the region, the capsule rule
+   XP3009 enforces.  Jung et al.,
+   "RustBelt", POPL 2018 — Send and Sync as
+   thread-independence of ownership and
+   sharing, the distinction XP3016/XP3019
+   draw, and unsafe code behind a safe
+   boundary.  Weiss et al., Oxide,
+   arXiv:1903.00982, cited above — loans
+   and provenance in source-level form.
+   Findler & Felleisen, "Contracts for
+   Higher-Order Functions", ICFP 2002 —
+   boundary contracts with blame, the
+   shape XP3017/XP3018 audit at the FFI
+   boundary.  The Polonius loan analysis
+   (rust-lang.github.io/polonius, loan
+   analysis rules) — loan liveness, subset
+   edges and placeholder origins, the
+   XP3020/XP3021 judgement.  Jung et al.,
+   "Stacked Borrows", POPL 2020 — the
+   aliasing discipline a reborrow chain
+   must respect.  The corpus and driver
+   are this project's own; no code copied.
+
+   Honest scope.  A corpus differential is
+   not a proof over all inputs: one shape
+   per code (two emission rows where one
+   shape touches the global or capture
+   twice), two partial-move shapes, one
+   reborrow shape, five clean shapes.
+   Provenance through deeper call chains,
+   capsule shapes beyond assignment
+   escape, and the trust-zone block remain
+   as stated; the checker cores above
+   remain the proof side.  No
+   whole-language or Rust-level claim is
+   made; the limitations section stays. -/
+
+/-- Ownership-rest corpus sources, pinned
+    identically in `tests/formal/
+    check_ownership_rest_behaviour.py`. -/
+def ownershipRestCorpusSources : List String :=
+  ["pulse main() -> int {\n  shadow out = \"\"\n  capsule request {\n    atom body = \"hello\"\n    out = body\n  }\n  return out.len()\n}\n", "pulse task_spawn(f: pulse() -> int) -> int { return 0 }\npulse task_join(h: int) -> int { return h }\npulse echo_spawn(f: pulse() -> int) -> int { return 0 }\npulse echo_wait(e: int) -> int { return e }\nflux counter: int = 0\npulse main() -> int {\n  atom h = task_spawn(|| -> int { counter += 1 return counter })\n  return task_join(h)\n}\n", "pulse task_spawn(f: pulse() -> int) -> int { return 0 }\npulse task_join(h: int) -> int { return h }\npulse echo_spawn(f: pulse() -> int) -> int { return 0 }\npulse echo_wait(e: int) -> int { return e }\npulse f(v: mut_ref Vec<int>) -> int {\n  atom e = echo_spawn(|| -> int { v.push(9) return v.len() })\n  return echo_wait(e)\n}\npulse main() -> int { shadow xs: Vec<int> = spawn Vec<int> {} return f(xs) }\n", "extern \"C\" pulse xp_demo_read(p: *mut u8, n: int) -> int contract { nonnull(q) length(p, n) owner(nobody) }\npulse main() -> int { return 0 }\n", "extern \"C\" pulse xp_demo_read(p: *mut u8, n: int) -> int\npulse main() -> int { return 0 }\n", "pulse task_spawn(f: pulse() -> int) -> int { return 0 }\npulse task_join(h: int) -> int { return h }\npulse echo_spawn(f: pulse() -> int) -> int { return 0 }\npulse echo_wait(e: int) -> int { return e }\npulse main() -> int {\n  shadow xs: Vec<int> = spawn Vec<int> {}\n  atom bump = || -> int { xs.push(1) return xs.len() }\n  atom a = task_spawn(|| -> int { return bump() })\n  atom b = task_spawn(|| -> int { return bump() })\n  return task_join(a) + task_join(b)\n}\n", "pulse main() -> int {\n  shadow v = spawn Vec<int> {}\n  v.push(1)\n  shadow r: ref Vec<int> = v\n  v.push(2)\n  return r.len()\n}\n", "forge Bag { held: Vec<int> }\npulse store(x: mut_ref Bag, y: ref Vec<int>) { x.held = y }\npulse f(x: mut_ref Bag) -> int {\n  shadow v = spawn Vec<int> {}\n  v.push(1)\n  shadow r: ref Vec<int> = v\n  store(x, r)\n  return 0\n}\npulse main() -> int { return 0 }\n", "forge Holder { items: Vec<int> = spawn Vec<int> {} other: Vec<int> = spawn Vec<int> {} }\npulse take(v: own Vec<int>) -> int { return v.len() }\npulse main() -> int {\n  shadow h: Holder = spawn Holder {}\n  beam take(h.items)\n  return h.items.len()\n}\n", "forge Holder { items: Vec<int> = spawn Vec<int> {} other: Vec<int> = spawn Vec<int> {} }\npulse take(v: own Vec<int>) -> int { return v.len() }\npulse use_holder(h: own Holder) -> int { return h.other.len() }\npulse main() -> int {\n  shadow h: Holder = spawn Holder {}\n  beam take(h.items)\n  return use_holder(h)\n}\n", "pulse main() -> int {\n  shadow v = spawn Vec<int> {}\n  v.push(1)\n  shadow r: ref Vec<int> = v\n  shadow s: ref Vec<int> = r\n  v.push(2)\n  return s.len()\n}\n", "pulse main() -> int {\n  shadow total = 0\n  capsule request {\n    atom body = \"hello\"\n    total = body.len()\n  }\n  return total\n}\n", "extern \"C\" pulse xp_demo_read(p: *mut u8, n: int) -> int contract { nonnull(p) length(p, n) owner(caller) free(none) thread(safe) callback(none) }\npulse main() -> int { return 0 }\n", "pulse task_spawn(f: pulse() -> int) -> int { return 0 }\npulse task_join(h: int) -> int { return h }\npulse echo_spawn(f: pulse() -> int) -> int { return 0 }\npulse echo_wait(e: int) -> int { return e }\npulse main() -> int {\n  shadow n = 41\n  atom h = task_spawn(|| -> int { return n + 1 })\n  return task_join(h)\n}\n", "pulse main() -> int {\n  shadow v = spawn Vec<int> {}\n  v.push(1)\n  shadow r: ref Vec<int> = v\n  shadow n = r.len()\n  v.push(2)\n  return n + v.len()\n}\n", "forge Holder { items: Vec<int> = spawn Vec<int> {} other: Vec<int> = spawn Vec<int> {} }\npulse take(v: own Vec<int>) -> int { return v.len() }\npulse main() -> int {\n  shadow h: Holder = spawn Holder {}\n  h.other.push(2)\n  beam take(h.items)\n  return h.other.len()\n}\n"]
+
+/-- Expected full emission per corpus
+    source: (code, line, col, severity,
+    underline, has-help, has-secondary,
+    secondary line, secondary col,
+    secondary label, has-replacement,
+    replacement, message).  The clean
+    programs pin the empty list. -/
+def ownershipRestCorpusExpected :
+    List (List (String × Nat × Nat × String ×
+      Nat × Nat × Nat × Nat × Nat × String ×
+      Nat × String × String)) :=
+  [
+    [("XP3009", 5, 11, "error", 7, 1, 0, 0, 0, "", 0, "", "storing an aggregate value into `out`, which is declared outside the capsule escapes capsule `request`: aggregates allocated inside a capsule are released in bulk when the capsule ends")],
+    [("XP3015", 7, 35, "error", 7, 1, 0, 0, 0, "", 0, "", "task/Echo child touches mutable global `counter`: the parent may write it concurrently (data race)"), ("XP3015", 7, 55, "error", 7, 1, 0, 0, 0, "", 0, "", "task/Echo child touches mutable global `counter`: the parent may write it concurrently (data race)")],
+    [("XP3016", 6, 35, "error", 1, 1, 0, 0, 0, "", 0, "", "task/Echo child captures `v` of type `mut_ref Vec<int>`: a `mut_ref` alias into parent storage cannot cross into a child task (the child may outlive the borrowed frame)"), ("XP3016", 6, 52, "error", 1, 1, 0, 0, 0, "", 0, "", "task/Echo child captures `v` of type `mut_ref Vec<int>`: a `mut_ref` alias into parent storage cannot cross into a child task (the child may outlive the borrowed frame)")],
+    [("XP3017", 1, 0, "error", 12, 1, 0, 0, 0, "", 0, "", "FFI contract of extern pulse `xp_demo_read`: `nonnull` must name one parameter"), ("XP3017", 1, 0, "error", 12, 1, 0, 0, 0, "", 0, "", "FFI contract of extern pulse `xp_demo_read`: `owner` must be caller, callee or shared")],
+    [("XP3018", 1, 0, "warning", 12, 1, 0, 0, 0, "", 0, "", "extern pulse `xp_demo_read` crosses a pointer or callback with no FFI contract")],
+    [("XP3019", 7, 27, "error", 2, 1, 0, 0, 0, "", 0, "", "concurrently invoked work closure mutates captured `xs` of type `Vec<int>`: its environment is shared between tasks and is not Sync")],
+    [("XP3020", 5, 5, "error", 1, 1, 1, 4, 0, "loan `r` issued here", 0, "", "mutating `v` while loan `r` of `v` is still live: the loan would observe stale storage")],
+    [("XP3021", 7, 9, "error", 7, 1, 0, 0, 0, "", 0, "", "local loan of `v` flows into placeholder origin `stored parameter of `store`` (call): the borrow would outlive `v`, which is destroyed when this pulse returns")],
+    [("XP3001", 6, 12, "error", 7, 1, 1, 5, 15, "`h.items` moved here", 0, "", "use of moved value `h.items`")],
+    [("XP3001", 7, 21, "error", 1, 1, 1, 6, 15, "`h.items` moved here", 0, "", "use of partially moved value `h`")],
+    [("XP3020", 6, 5, "error", 1, 1, 1, 5, 0, "loan `s` issued here", 0, "", "mutating `v` while loan `s` of `v` is still live: the loan would observe stale storage")],
+    [],
+    [],
+    [],
+    [],
+    [],
+  ]
+
+/-- Expected analysis verdict per corpus
+    source: 0 for the errors, 1 for the
+    XP3018 warning and the clean programs. -/
+def ownershipRestCorpusOk : List Nat :=
+  [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1]
+
+theorem ownershipRestCorpus_lengths :
+    ownershipRestCorpusSources.length = 16 ∧
+    ownershipRestCorpusExpected.length = 16 ∧
+    ownershipRestCorpusOk.length = 16 := by
+  decide
+
+/-- Every pinned code is in the registry
+    pinned earlier, tying this corpus back
+    to registry refinement. -/
+theorem ownershipRestCorpus_codes_registered :
+    ∀ rows ∈ ownershipRestCorpusExpected,
+      ∀ row ∈ rows,
+        row.1 ∈ frontDiagCodes := by
+  decide
+
+/-- The corpus really is the rest of the
+    XP3xxx block plus partial move: every
+    pinned code is XP3001 (partial move)
+    or one of XP3009/XP3015–XP3021, so this
+    section cannot silently drift into
+    re-pinning the first ownership corpus
+    or the trust-zone block. -/
+theorem ownershipRestCorpus_codes_xp3rest :
+    ∀ rows ∈ ownershipRestCorpusExpected,
+      ∀ row ∈ rows,
+        row.1 ∈ ["XP3001", "XP3009", "XP3015",
+          "XP3016", "XP3017", "XP3018",
+          "XP3019", "XP3020", "XP3021"] := by
+  decide
+
+/-- Every code of the rest block actually
+    appears, so no code is silently
+    dropped from the corpus. -/
+theorem ownershipRestCorpus_covers_rest :
+    ∀ code ∈ ["XP3009", "XP3015", "XP3016",
+        "XP3017", "XP3018", "XP3019",
+        "XP3020", "XP3021"],
+      ∃ rows ∈ ownershipRestCorpusExpected,
+        ∃ row ∈ rows, row.1 = code := by
+  decide
+
 end XPhageCore
