@@ -5,14 +5,19 @@
 //   \t<has-help>\t<has-secondary>\t<secondary-line>
 //   \t<secondary-col>\t<secondary-label>
 //   \t<has-replacement>\t<replacement>
+//   \t<end-line>\t<end-col>\t<secondary-end-line>
+//   \t<secondary-end-col>
 // plus a final "ok\t<0|1>" line, so the formal behaviour checks
 // can compare the C++ analyser's behaviour against the Lean
-// model's pinned corpora.  With argv "render" it instead prints
-// each diagnostic's formatted rendering (no colour, with the
-// source line) followed by a "---" separator line, for the
-// secondary-span/rendering check.  With argv "render-color"
-// it prints the same rendering with ANSI colour enabled, for
-// the colour-rendering check.  Test tooling only; not part
+// model's pinned corpora.  The end-position fields were
+// appended after the original fields, so older checks reading
+// fixed positions are unaffected.  With argv "render" it
+// instead prints each diagnostic's formatted rendering (no
+// colour, with primary/secondary snippet lines) followed by
+// a "---" separator line, for the secondary-span/rendering
+// check.  With argv "render-color" it prints the same
+// rendering with ANSI colour enabled, for the
+// colour-rendering check.  Test tooling only; not part
 // of the compiler.
 #include "lexer.hpp"
 #include "parser.hpp"
@@ -54,9 +59,18 @@ int main(int argc, char** argv) {
     auto result = analyzer.analyze(prog);
     for (const auto& d : result.diagnostics) {
         if (render) {
-            std::cout << xphage::diag::format_diagnostic(
-                             d, source_line(src, d.span.line),
-                             color)
+            xphage::diag::DiagSource ds;
+            ds.primary_first = source_line(src, d.span.line);
+            if (d.span.is_multiline())
+                ds.primary_last = source_line(src, d.span.last_line());
+            if (d.has_secondary) {
+                ds.secondary_first =
+                    source_line(src, d.secondary_span.line);
+                if (d.secondary_span.is_multiline())
+                    ds.secondary_last =
+                        source_line(src, d.secondary_span.last_line());
+            }
+            std::cout << xphage::diag::format_diagnostic(d, ds, color)
                       << "---\n";
             continue;
         }
@@ -73,6 +87,10 @@ int main(int argc, char** argv) {
                   << (d.suggested_replacement
                           ? *d.suggested_replacement
                           : "")
+                  << '\t' << d.span.end_line
+                  << '\t' << d.span.end_col
+                  << '\t' << d.secondary_span.end_line
+                  << '\t' << d.secondary_span.end_col
                   << '\n';
     }
     if (!render) {
