@@ -62,6 +62,8 @@ extern "C" {
     pulse xprt_sys_chdir(path: str) -> int
     pulse xprt_sys_env_get(key: str) -> int
     pulse xprt_sys_env_set(key: str, val: str) -> int
+    pulse xprt_sys_env_remove(key: str) -> int
+    pulse xprt_sys_isatty(fd: int) -> int
     pulse xprt_sys_home_dir() -> str
     pulse xprt_sys_platform() -> str
     pulse xprt_sys_arch() -> str
@@ -618,6 +620,59 @@ pulse os_env_set(key: str, val: str) -> Result<bool, IoError> {
 
 pulse os_env_has(key: str) -> bool {
     return xprt_sys_env_get(key) == 0
+}
+
+// Removes a variable from this process's environment; children
+// spawned afterwards do not inherit it. Removing a variable
+// that is not set is Ok(true) -- idempotent, never an error for
+// "already absent". A malformed key (empty, or containing '=')
+// is Err(invalid_input), matching os_env_set.
+pulse os_env_remove(key: str) -> Result<bool, IoError> {
+    atom st = xprt_sys_env_remove(key)
+    if st == 0 { return Result.Ok(true) }
+    return Result.Err(iox_fail(st, key))
+}
+
+// Is the stream attached to a terminal? The decision a driver
+// makes before colouring diagnostics or prompting. Under a pipe
+// or a file redirect all three are false.
+pulse os_stdin_is_tty() -> bool { return xprt_sys_isatty(0) == 1 }
+pulse os_stdout_is_tty() -> bool { return xprt_sys_isatty(1) == 1 }
+pulse os_stderr_is_tty() -> bool { return xprt_sys_isatty(2) == 1 }
+
+// Locates an executable the way a shell would: a cmd containing
+// '/' is checked as a path directly; otherwise each PATH entry
+// is tried in order (an empty entry means the current
+// directory) and the first executable match wins. None when
+// PATH is unset or nothing matches -- never a guessed path.
+// This is how a driver finds its linker / C compiler. On
+// Windows the separator is ';' and io_is_executable applies the
+// runnable-extension rule; PATHEXT is not consulted, so pass
+// the extension there ("cl.exe").
+pulse os_which(cmd: str) -> Option<str> {
+    if cmd == "" { return Option.None }
+    if str_contains(cmd, "/") {
+        if io_is_executable(cmd) { return Option.Some(cmd) }
+        return Option.None
+    }
+    shadow sep = ":"
+    if os_platform() == "windows" { sep = ";" }
+    probe os_env_get("PATH") {
+        diverge Option.Some(path) -> {
+            atom dirs = str_split(path, sep)
+            shadow i = 0
+            while i < dirs.len() {
+                shadow dir = dirs[i]
+                if dir == "" { dir = "." }
+                atom cand = path_join(dir, cmd)
+                if io_is_executable(cand) { return Option.Some(cand) }
+                i += 1
+            }
+            return Option.None
+        }
+        diverge Option.None -> { return Option.None }
+    }
+    return Option.None
 }
 
 // ============================================================ calendar / duration additions
