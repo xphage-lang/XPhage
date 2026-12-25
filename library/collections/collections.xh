@@ -688,3 +688,87 @@ pulse map_map_values<K, V, U>(m: ref Map<K, V>, f: pulse(V) -> U) -> Map<K, U> {
     }
     return out
 }
+
+// ── Map entry / iteration ────────────────────────────────────────
+//
+// The entry pattern (Rust's HashMap::entry, adapted to this
+// module's free-pulse style): look a key up once and insert,
+// update, or read in the same step, instead of has+get+set
+// sequences that repeat the lookup and can disagree with each
+// other. There is no borrowed entry handle -- XPhage has no
+// returnable mutable reference into a Map -- so each pulse below
+// performs the whole operation and returns the stored value.
+// Iteration is insertion order, like keys()/values() (see header).
+
+// Every (key, value) pair as a Vec, insertion order:
+// entries[i].0 pairs with entries[i].1 by construction.
+pulse map_entries<K, V>(m: ref Map<K, V>) -> Vec<(K, V)> {
+    shadow out: Vec<(K, V)> = spawn Vec<(K, V)> { }
+    atom ks = m.keys()
+    for i in 0..ks.len() {
+        atom k = ks.get(i)
+        out.push((k, m.get(k)))
+    }
+    return out
+}
+
+// The value under `k`, inserting `fallback` first when absent.
+// Returns the stored value either way (the counting/grouping
+// primitive: map_get_or_insert(m, k, 0) then map_update).
+pulse map_get_or_insert<K, V>(m: mut_ref Map<K, V>, k: K, fallback: V) -> V {
+    if m.has(k) { return m.get(k) }
+    m.set(k, fallback)
+    return fallback
+}
+
+// Like map_get_or_insert, but `make` runs only when `k` is absent,
+// so an expensive default costs nothing on a hit.
+pulse map_get_or_insert_with<K, V>(m: mut_ref Map<K, V>, k: K, make: pulse() -> V) -> V {
+    if m.has(k) { return m.get(k) }
+    atom v = make()
+    m.set(k, v)
+    return v
+}
+
+// Replace the value under `k` with f(old) when present; returns
+// the new value, or None (and inserts nothing) when absent.
+pulse map_update<K, V>(m: mut_ref Map<K, V>, k: K, f: pulse(V) -> V) -> Option<V> {
+    if m.has(k) == false { return Option.None }
+    atom v = f(m.get(k))
+    m.set(k, v)
+    return Option.Some(v)
+}
+
+// Update-or-insert in one step: f(old) when present, `fallback`
+// when absent. Returns the stored value. The occurrence counter
+// is map_update_or_insert(m, k, 1, |n| n + 1).
+pulse map_update_or_insert<K, V>(m: mut_ref Map<K, V>, k: K, fallback: V, f: pulse(V) -> V) -> V {
+    if m.has(k) {
+        atom v = f(m.get(k))
+        m.set(k, v)
+        return v
+    }
+    m.set(k, fallback)
+    return fallback
+}
+
+// Call f(key, value) for every entry, insertion order. The map
+// is borrowed read-only for the whole walk; collect keys first
+// (map_keys) when the body needs to mutate the map. Closures
+// capture by snapshot, so this is for side effects (printing,
+// writing); to accumulate a result, iterate map_entries.
+pulse map_each<K, V>(m: ref Map<K, V>, f: pulse(K, V) -> void) {
+    atom ks = m.keys()
+    for i in 0..ks.len() {
+        atom k = ks.get(i)
+        f(k, m.get(k))
+    }
+}
+
+// Call f(x) for every element, insertion order.
+pulse set_each<T>(s: ref Set<T>, f: pulse(T) -> void) {
+    atom xs = s.to_vec()
+    for i in 0..xs.len() {
+        f(xs.get(i))
+    }
+}
