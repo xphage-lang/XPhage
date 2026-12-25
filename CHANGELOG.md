@@ -25,6 +25,48 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: backend deep-record aggregate
+  (flattening) ∀-theorem — the `BackendControl`
+  model gains a recursive record layer (`DExpr`/
+  `DVal`/`DShape`) on top of the one-level record
+  layer, closing its "no records inside records"
+  gap: a field value may itself be a record at any
+  depth, a record occupies the concatenation of its
+  fields' flattened slots recursively (no heap cell,
+  header or field-name table at run time), and
+  named projection is the same static shuffle —
+  drop the slots above the field, park the field in
+  the environment, drop the slots below, restore it
+  — selecting a field of any shape, record fields
+  included, with every width fixed by the
+  expression's static shape. Duplicate field names
+  resolve to the first field at source level and in
+  the shape alike, shape soundness (`dEval_shapeOf`)
+  and the slot count law (`dSlots_length`) tie the
+  compile-time widths to the run-time layout, and
+  leaves may be nested pairs, branches, loops or
+  recursive calls. Proved for every deep record
+  expression, function table, environment, stack,
+  frame stack and code placement: whenever the
+  source evaluates within its fuel, the compiled
+  segment steps to just past itself with exactly
+  the value's flattened slots pushed and
+  environment/frames restored
+  (`compileD_preserves`; whole programs halt
+  holding exactly those slots,
+  `compileD_program_halts`;
+  projection-after-construction beta law,
+  `dEval_field_mkRecord`). Records over nested
+  pairs of mathematical integers at any depth,
+  static field names — no heap aggregates, arrays,
+  sums, closures or FFI, and the C++ emitter's
+  aggregate lowering is outside; not a verified
+  compiler. Sources: Leroy, *CACM* 52(7), 2009;
+  Appel, *Modern Compiler Implementation*, 1998;
+  MLton tuple flattening (mlton.org). Not a
+  whole-language claim, limitations stays, no
+  `sorry`.
+
 - Formal core: backend nested-pair aggregate
   (flattening) ∀-theorem — the `BackendControl` model
   gains a nested aggregate layer (`NExpr`/`NVal`/
