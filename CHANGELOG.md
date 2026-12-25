@@ -25,6 +25,29 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: backend control-flow/call ∀-theorem — a
+  `BackendControl` model in
+  `tests/formal/lean/XPhageCore.lean` extending the
+  straight-line subset with compiled `if`/`while`
+  (accumulator loop) and one-argument recursive calls
+  on a program-counter machine (relative jumps,
+  compare-and-jump, explicit frames, `call`/`ret`),
+  proved for every source program, function table,
+  environment, stack, frame stack and code placement:
+  whenever the source evaluates within its fuel, the
+  compiled segment steps to just past itself with the
+  source value pushed and environment/frames restored
+  (`compileC_preserves`), and a whole program halts
+  with exactly that value (`compileC_program_halts`;
+  recursive factorial and accumulator-loop examples
+  included). Mathematical integers, one argument, no
+  aggregates/closures/FFI, relative offsets only (no
+  assembler encoding), panic paths and the C++
+  emitter outside; not a verified compiler. Sources:
+  Leroy, *CACM* 52(7), 2009; Appel, *Modern Compiler
+  Implementation*, 1998. Not a whole-language claim,
+  limitations stays, no `sorry`.
+
 - Formal core: parser postfix-chain ∀-theorems — a
   `ParserPostfix` model in
   `tests/formal/lean/XPhageCore.lean` of the postfix

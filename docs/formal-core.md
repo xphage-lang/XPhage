@@ -672,9 +672,20 @@ What this is not:
   arithmetic (IEEE rounding/NaN outside it), and
   the AArch64 integer selection is proved to
   translate to the x86_64 subset on every program
-  in the shared subset. Control flow beyond
-  structured branch selection, the panic paths
-  themselves and the C++ emitter are outside it. The LLVM core mechanizes the
+  in the shared subset. The backend control-flow/call
+  core mechanizes compiled `if`/`while`/one-argument
+  call preservation on a program-counter machine:
+  relative forward/backward jumps, compare-and-jump,
+  explicit call frames and `ret`, proved for every
+  source program, function table, environment, stack,
+  frame stack and code placement whenever the source
+  evaluates within its fuel (`compileC_preserves`;
+  whole programs halt with exactly the source value,
+  `compileC_program_halts`). Control flow beyond that
+  fragment (multi-argument calls, aggregates,
+  closures, FFI, assembler encoding beyond relative
+  offsets), the panic paths themselves and the C++
+  emitter are outside it. The LLVM core mechanizes the
   corresponding IR-emission subset (`ConstantInt`,
   `CreateLoad`/`CreateStore` over `alloca` slots,
   `CreateAdd`/`CreateSub`/`CreateMul`/`CreateNeg`
@@ -682,9 +693,10 @@ What this is not:
   fresh-register watermark): preservation with
   register and alloca frame conditions, and
   agreement with the Lysogen subset on every
-  program in the shared subset. Control flow,
-  calls, aggregates, floats, GEP, poison/undef and
-  the optimization pipeline are not modelled.
+  program in the shared subset. In that LLVM core,
+  control flow, calls, aggregates, floats, GEP,
+  poison/undef and the optimization pipeline are not
+  modelled.
   The DRF-SC deepening names the candidate SC
   order (`hb ∪ mo ∪ fr`, closed) and proves
   race-free conflicting plain accesses are
@@ -2121,6 +2133,54 @@ Sources: Hart, Nilsson & Raphael, *IEEE Trans. SSC*
 4(2), 1968; Dechter & Pearl, *JACM* 32(3), 1985. Not a
 whole-language claim, limitations stays, no `sorry`.
 
+## Backend control flow and calls ∀-theorem
+
+The `BackendControl` model extends the straight-line
+`SExpr` subset with `if a < b then t else e`, a
+`while a < b` loop over an accumulator (bound as
+`var 0` in the condition and body, starting at 0,
+returning the final accumulator), one-argument calls
+into a function table (parameter `var 0` in the
+callee, recursion included, bounded by source fuel),
+and addition/multiplication of subexpressions so call
+results compose. Compilation emits relative jumps --
+forward for branch and loop exit, backward for the
+loop back-edge -- a compare-and-jump that pops both
+operands (the emitter's `cmp`/`jcc` shape), and
+`call`/`ret` over an explicit frame stack (saved
+code, return pc, saved environment; the argument
+moves into a fresh one-slot environment, the result
+stays on the value stack). Each function compiles to
+its own segment ending in `ret`.
+
+Proved for every source program, function table,
+environment, stack, frame stack, and code placement:
+if the source evaluates to `v` within its fuel, the
+machine steps from the compiled segment to just past
+it with `v` pushed and the environment and frames
+restored (`compileC_preserves`, by source-fuel
+induction with the loop statement carried alongside);
+in particular a whole program halts -- no further
+step -- holding exactly the source value
+(`compileC_program_halts`). The statement is
+placement-independent (`Seg`: the segment occurs at
+the pc), so compiled fragments compose inside larger
+code, branches, loops and callees alike. Examples
+pin recursive factorial (`fact 5 = 120`, source and
+machine) and the accumulator loop counting to 5.
+Honest scope: mathematical integers, one argument,
+no aggregates/closures/FFI, label resolution is
+relative offsets only (no assembler encoding), the
+panic paths and the C++ emitter are outside, and
+this is not a verified compiler. Sources: Leroy,
+"Formal Verification of a Realistic Compiler",
+*CACM* 52(7), 2009 (simulation/preservation
+discipline); Appel, *Modern Compiler
+Implementation*, 1998 (frames and calling
+conventions). The model and proofs are this
+project's own. Not a whole-language claim,
+limitations stays, no `sorry`.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",
@@ -2222,8 +2282,10 @@ whole-language claim, limitations stays, no `sorry`.
   inlining as the enabling step for interprocedural
   optimization, and loop optimization with the zero-trip
   side condition; the inlining and LICM cores mechanize
-  those shapes for the fragment in their own form, no code
-  copied.
+  those shapes for the fragment in their own form, and
+  Appel's frame/calling-convention shape is what the
+  backend control-flow/call core mechanizes for its
+  one-argument fragment, no code copied.
 - Bernstein, "Analysis of Programs for Parallel
   Processing", *IEEE Transactions on Electronic
   Computers* 15(5), 1966, and Allen & Kennedy,
@@ -2252,8 +2314,11 @@ whole-language claim, limitations stays, no `sorry`.
   52(7), 2009 (CompCert) — verified compilation, including
   dead-code elimination against an observable-behaviour
   semantics; cited as the standard differential testing
-  substitutes for here, and for the weakened observation
-  the dead-assignment core proves preservation under.
+  substitutes for here, for the weakened observation
+  the dead-assignment core proves preservation under,
+  and for the simulation/preservation discipline the
+  backend control-flow/call core follows in its own
+  form, no code copied.
 - Cytron, Ferrante, Rosen, Wegman & Zadeck,
   "Efficiently Computing Static Single
   Assignment Form and the Control Dependence

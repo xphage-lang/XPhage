@@ -64931,4 +64931,1096 @@ example :
 
 end ParserPostfix
 
+/- ── Backend control-flow and call core ─────────────────────
+
+   The backend preservation subset above covers
+   straight-line code; the structured branch core covers
+   selection as a source-level shape.  This section
+   mechanizes the missing machine layer: compiled
+   control flow and calls on a program-counter machine.
+   The source fragment extends `SExpr` with
+   `if a < b then t else e`, a `while a < b` loop over
+   an accumulator (bound as `var 0` in the condition
+   and body, starting at 0, returning the final
+   accumulator), one-argument calls into a function
+   table (the parameter is `var 0` in the callee,
+   recursion included, bounded by source fuel), and
+   addition/multiplication of subexpressions so call
+   results compose.  Compilation emits relative jumps
+   -- forward for branch/loop exit, backward for the
+   loop back-edge -- a compare-and-jump that pops both
+   operands (the emitter's `cmp`/`jcc` shape), and
+   `call`/`ret` over an explicit frame stack (saved
+   code, return pc, saved environment; the argument
+   moves into a fresh one-slot environment, the result
+   stays on the value stack).  Each function compiles
+   to its own segment ending in `ret`.
+
+   Proved for every source program, function table,
+   environment, stack, frame stack, and code placement:
+   if the source evaluates to `v` within its fuel, the
+   machine steps from the compiled segment to just past
+   it with `v` pushed, the environment and frames
+   restored (`compileC_preserves`); in particular a
+   whole program halts (no step) with its source value
+   (`compileC_program_halts`).  The statement is
+   placement-independent (`Seg`: the segment occurs at
+   the pc), so compiled fragments compose inside larger
+   code, branches, loops and callees alike.  Honest
+   scope: mathematical integers, one argument, no
+   aggregates/closures/FFI, label resolution is relative
+   offsets only (no assembler encoding), the panic
+   paths and the C++ emitter are outside, and this is
+   not a verified compiler.  Sources: Leroy, "Formal
+   Verification of a Realistic Compiler", CACM 52(7),
+   2009 (simulation/preservation discipline); Appel,
+   *Modern Compiler Implementation*, 1998 (frames and
+   calling conventions).  The model and proofs are this
+   project's own. -/
+
+namespace BackendControl
+
+/-- Source fragment with control flow and calls over
+    the straight-line `SExpr` subset. -/
+inductive CExpr where
+  | base (e : SExpr)
+  | ifLt (a b : SExpr) (t e : CExpr)
+  | whileLt (a b : SExpr) (body : CExpr)
+  | call (f : Nat) (arg : SExpr)
+  | addC (x y : CExpr)
+  | mulC (x y : CExpr)
+  deriving DecidableEq, Repr
+
+mutual
+/-- Source evaluation, fuel-bounded for loops and
+    recursive calls. -/
+def cEval : Nat → List CExpr → List Int → CExpr →
+    Option Int
+  | 0, _, _, _ => none
+  | _ + 1, _, env, .base e => some (sEval env e)
+  | fuel + 1, funcs, env, .ifLt a b t e =>
+      if sEval env a < sEval env b then
+        cEval fuel funcs env t
+      else cEval fuel funcs env e
+  | fuel + 1, funcs, env, .whileLt a b body =>
+      cWhile fuel funcs env a b body 0
+  | fuel + 1, funcs, env, .call f arg =>
+      match funcs[f]? with
+      | some body => cEval fuel funcs [sEval env arg] body
+      | none => none
+  | fuel + 1, funcs, env, .addC x y =>
+      match cEval fuel funcs env x,
+          cEval fuel funcs env y with
+      | some vx, some vy => some (vx + vy)
+      | _, _ => none
+  | fuel + 1, funcs, env, .mulC x y =>
+      match cEval fuel funcs env x,
+          cEval fuel funcs env y with
+      | some vx, some vy => some (vx * vy)
+      | _, _ => none
+
+/-- Loop evaluation carrying the accumulator, bound as
+    `var 0` in condition and body. -/
+def cWhile : Nat → List CExpr → List Int → SExpr →
+    SExpr → CExpr → Int → Option Int
+  | 0, _, _, _, _, _, _ => none
+  | fuel + 1, funcs, env, a, b, body, acc =>
+      if sEval (acc :: env) a < sEval (acc :: env) b then
+        match cEval fuel funcs (acc :: env) body with
+        | some v => cWhile fuel funcs env a b body v
+        | none => none
+      else some acc
+end
+
+/-- Machine instructions: the straight-line subset plus
+    relative jumps, compare-and-jump, drop, pop-env,
+    call/ret. -/
+inductive CInstr where
+  | base (i : Instr)
+  | jumpFwd (n : Nat)
+  | jumpBack (n : Nat)
+  | jumpIfLtFwd (n : Nat)
+  | drop
+  | popEnv
+  | call (f : Nat)
+  | ret
+  deriving DecidableEq, Repr
+
+/-- A saved call frame. -/
+structure Frame where
+  code : List CInstr
+  pc : Nat
+  env : List Int
+  deriving DecidableEq, Repr
+
+/-- Machine state. -/
+structure CState where
+  code : List CInstr
+  pc : Nat
+  env : List Int
+  stack : List Int
+  frames : List Frame
+  deriving DecidableEq, Repr
+
+/-- One machine step; `none` is halted (pc past the
+    segment, or `ret` with no frame). -/
+def cStep (funcs : List (List CInstr)) (st : CState) :
+    Option CState :=
+  match st.code[st.pc]? with
+  | none => none
+  | some (.base i) =>
+      let st' := execInstr ⟨st.env, st.stack⟩ i
+      some ⟨st.code, st.pc + 1, st'.env, st'.stack,
+        st.frames⟩
+  | some (.jumpFwd n) =>
+      some ⟨st.code, st.pc + 1 + n, st.env, st.stack,
+        st.frames⟩
+  | some (.jumpBack n) =>
+      some ⟨st.code, st.pc - n, st.env, st.stack,
+        st.frames⟩
+  | some (.jumpIfLtFwd n) =>
+      match st.stack with
+      | b :: a :: rest =>
+          if a < b then
+            some ⟨st.code, st.pc + 1 + n, st.env, rest,
+              st.frames⟩
+          else
+            some ⟨st.code, st.pc + 1, st.env, rest,
+              st.frames⟩
+      | _ => none
+  | some .drop =>
+      match st.stack with
+      | _ :: rest =>
+          some ⟨st.code, st.pc + 1, st.env, rest,
+            st.frames⟩
+      | [] => none
+  | some .popEnv =>
+      match st.env with
+      | v :: env' =>
+          some ⟨st.code, st.pc + 1, env', v :: st.stack,
+            st.frames⟩
+      | [] => none
+  | some (.call f) =>
+      match funcs[f]?, st.stack with
+      | some body, arg :: rest =>
+          some ⟨body, 0, [arg], rest,
+            ⟨st.code, st.pc + 1, st.env⟩ :: st.frames⟩
+      | _, _ => none
+  | some .ret =>
+      match st.frames with
+      | fr :: frames =>
+          some ⟨fr.code, fr.pc, fr.env, st.stack, frames⟩
+      | [] => none
+
+/-- Zero or more machine steps. -/
+inductive CSteps (funcs : List (List CInstr)) :
+    CState → CState → Prop where
+  | refl (st : CState) : CSteps funcs st st
+  | step {st st' st'' : CState} :
+      cStep funcs st = some st' →
+      CSteps funcs st' st'' → CSteps funcs st st''
+
+theorem CSteps.one {funcs : List (List CInstr)}
+    {st st' : CState} (h : cStep funcs st = some st') :
+    CSteps funcs st st' :=
+  CSteps.step h (CSteps.refl st')
+
+theorem CSteps.trans {funcs : List (List CInstr)}
+    {a b c : CState} (h₁ : CSteps funcs a b)
+    (h₂ : CSteps funcs b c) : CSteps funcs a c := by
+  induction h₁ with
+  | refl => exact h₂
+  | step h _ ih => exact CSteps.step h (ih h₂)
+
+/-- The loop segment after the initial accumulator
+    push, given the compiled body: bind the accumulator
+    as `var 0`, condition, exit jump, body, unbind,
+    back-edge, and the exit that pushes the final
+    accumulator back. -/
+def whileSegC (a b : SExpr) (bodyCode : List CInstr) :
+    List CInstr :=
+  [.base .bind] ++
+  (compile a).map CInstr.base ++
+  (compile b).map CInstr.base ++
+  [.jumpIfLtFwd 1, .jumpFwd (bodyCode.length + 2)] ++
+  bodyCode ++
+  [.base .unbind,
+    .jumpBack ((compile a).length + (compile b).length +
+      bodyCode.length + 4),
+    .popEnv]
+
+/-- Compilation to relative-jump machine code. -/
+def compileC : CExpr → List CInstr
+  | .base e => (compile e).map CInstr.base
+  | .ifLt a b t e =>
+      (compile a).map CInstr.base ++
+      (compile b).map CInstr.base ++
+      [.jumpIfLtFwd ((compileC e).length + 1)] ++
+      compileC e ++
+      [.jumpFwd (compileC t).length] ++
+      compileC t
+  | .whileLt a b body =>
+      [.base (.push 0)] ++ whileSegC a b (compileC body)
+  | .call f arg =>
+      (compile arg).map CInstr.base ++ [.call f]
+  | .addC x y =>
+      compileC x ++ compileC y ++ [.base .add]
+  | .mulC x y =>
+      compileC x ++ compileC y ++ [.base .mul]
+
+/-- Each function compiles to its own segment ending
+    in `ret`. -/
+def compileFuncs (funcs : List CExpr) :
+    List (List CInstr) :=
+  funcs.map (fun body => compileC body ++ [.ret])
+
+/-- The segment `seg` occurs in `code` at `pc`. -/
+def Seg (code : List CInstr) (pc : Nat)
+    (seg : List CInstr) : Prop :=
+  ∀ i, i < seg.length → code[pc + i]? = seg[i]?
+
+theorem Seg.head {code : List CInstr} {pc : Nat}
+    {i : CInstr} {seg : List CInstr}
+    (h : Seg code pc (i :: seg)) : code[pc]? = some i := by
+  have := h 0 (by simp)
+  simpa using this
+
+theorem Seg.tail {code : List CInstr} {pc : Nat}
+    {i : CInstr} {seg : List CInstr}
+    (h : Seg code pc (i :: seg)) :
+    Seg code (pc + 1) seg := by
+  intro j hj
+  have := h (j + 1) (by simp; omega)
+  have hpc : pc + (j + 1) = pc + 1 + j := by omega
+  rw [hpc] at this
+  simpa using this
+
+theorem Seg.append_left {code : List CInstr} {pc : Nat}
+    (xs : List CInstr) {ys : List CInstr}
+    (h : Seg code pc (xs ++ ys)) : Seg code pc xs := by
+  intro i hi
+  have := h i (by simp; omega)
+  rwa [List.getElem?_append_left hi] at this
+
+theorem Seg.append_right {code : List CInstr} {pc : Nat}
+    {xs : List CInstr} (ys : List CInstr)
+    (h : Seg code pc (xs ++ ys)) :
+    Seg code (pc + xs.length) ys := by
+  intro i hi
+  have := h (xs.length + i) (by simp; omega)
+  have hpc : pc + (xs.length + i) =
+      pc + xs.length + i := by omega
+  rw [hpc, List.getElem?_append_right (by omega)] at this
+  have hlen : xs.length + i - xs.length = i := by omega
+  rw [hlen] at this
+  exact this
+
+theorem Seg.self (seg : List CInstr) : Seg seg 0 seg := by
+  intro i hi
+  simp
+
+/-- A straight-line segment executes exactly as `exec`
+    does, advancing the pc past it. -/
+theorem steps_base_segment {funcs : List (List CInstr)} :
+    ∀ (instrs : List Instr) (code : List CInstr)
+      (pc : Nat) (env stack : List Int)
+      (frames : List Frame),
+      Seg code pc (instrs.map CInstr.base) →
+      CSteps funcs ⟨code, pc, env, stack, frames⟩
+        ⟨code, pc + instrs.length,
+          (exec ⟨env, stack⟩ instrs).env,
+          (exec ⟨env, stack⟩ instrs).stack, frames⟩ := by
+  intro instrs
+  induction instrs with
+  | nil =>
+      intro code pc env stack frames _
+      simp only [List.length_nil, Nat.add_zero]
+      exact CSteps.refl _
+  | cons i rest ih =>
+      intro code pc env stack frames hseg
+      have hhead : code[pc]? = some (CInstr.base i) := by
+        have := hseg.head
+        simpa using this
+      have hstep : cStep funcs
+          ⟨code, pc, env, stack, frames⟩ =
+          some ⟨code, pc + 1,
+            (execInstr ⟨env, stack⟩ i).env,
+            (execInstr ⟨env, stack⟩ i).stack, frames⟩ := by
+        simp [cStep, hhead]
+      refine CSteps.trans (CSteps.one hstep) ?_
+      have htail : Seg code (pc + 1)
+          (rest.map CInstr.base) := by
+        have := hseg.tail
+        simpa using this
+      have := ih code (pc + 1)
+        (execInstr ⟨env, stack⟩ i).env
+        (execInstr ⟨env, stack⟩ i).stack frames htail
+      have hpc : pc + 1 + rest.length =
+          pc + (rest.length + 1) := by omega
+      rw [hpc] at this
+      simpa [exec] using this
+
+/-- Compiled straight-line code pushes its source
+    value, in place, at any placement. -/
+theorem steps_compile_base {funcs : List (List CInstr)}
+    (e : SExpr) (code : List CInstr) (pc : Nat)
+    (env stack : List Int) (frames : List Frame)
+    (hseg : Seg code pc ((compile e).map CInstr.base)) :
+    CSteps funcs ⟨code, pc, env, stack, frames⟩
+      ⟨code, pc + (compile e).length, env,
+        sEval env e :: stack, frames⟩ := by
+  have := steps_base_segment (funcs := funcs) (compile e)
+    code pc env stack frames hseg
+  rw [compile_preserves] at this
+  exact this
+
+theorem compileC_whileLt (a b : SExpr) (body : CExpr) :
+    compileC (.whileLt a b body) =
+      [.base (.push 0)] ++ whileSegC a b (compileC body) :=
+  rfl
+
+theorem compileFuncs_get {funcs : List CExpr} {f : Nat}
+    {body : CExpr} (h : funcs[f]? = some body) :
+    (compileFuncs funcs)[f]? =
+      some (compileC body ++ [.ret]) := by
+  simp [compileFuncs, h]
+
+/-- Preservation, by source-fuel induction: expression
+    and loop statements together, since each calls the
+    other at one less fuel. -/
+theorem compileC_preserves_aux : ∀ fuel : Nat,
+    (∀ (funcs : List CExpr) (env : List Int) (e : CExpr)
+        (v : Int),
+      cEval fuel funcs env e = some v →
+      ∀ (code : List CInstr) (pc : Nat)
+        (stack : List Int) (frames : List Frame),
+        Seg code pc (compileC e) →
+        CSteps (compileFuncs funcs)
+          ⟨code, pc, env, stack, frames⟩
+          ⟨code, pc + (compileC e).length, env,
+            v :: stack, frames⟩) ∧
+    (∀ (funcs : List CExpr) (env : List Int)
+        (a b : SExpr) (body : CExpr) (acc v : Int),
+      cWhile fuel funcs env a b body acc = some v →
+      ∀ (code : List CInstr) (pc : Nat)
+        (stack : List Int) (frames : List Frame),
+        Seg code pc (whileSegC a b (compileC body)) →
+        CSteps (compileFuncs funcs)
+          ⟨code, pc, env, acc :: stack, frames⟩
+          ⟨code,
+            pc + (whileSegC a b (compileC body)).length,
+            env, v :: stack, frames⟩) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      constructor
+      · intro funcs env e v h
+        cases e <;> simp [cEval] at h
+      · intro funcs env a b body acc v h
+        simp [cWhile] at h
+  | succ fuel ih =>
+      obtain ⟨ihEval, ihWhile⟩ := ih
+      constructor
+      · intro funcs env e v h code pc stack frames hseg
+        cases e with
+        | base e =>
+            simp only [cEval] at h
+            injection h with h
+            subst h
+            have hseg' : Seg code pc
+                ((compile e).map CInstr.base) := hseg
+            have := steps_compile_base (funcs := compileFuncs funcs) e code pc env stack
+              frames hseg'
+            simpa [compileC] using this
+        | ifLt a b t e =>
+            have hseg' : Seg code pc
+                ((compile a).map CInstr.base ++
+                  ((compile b).map CInstr.base ++
+                    ([.jumpIfLtFwd ((compileC e).length + 1)] ++
+                      (compileC e ++
+                        ([.jumpFwd (compileC t).length] ++
+                          compileC t))))) := by
+              simpa [compileC, List.append_assoc] using hseg
+            have hsegA : Seg code pc
+                ((compile a).map CInstr.base) :=
+              hseg'.append_left ((compile a).map CInstr.base) (ys := (compile b).map CInstr.base ++ ([.jumpIfLtFwd ((compileC e).length + 1)] ++ (compileC e ++ ([.jumpFwd (compileC t).length] ++ compileC t))))
+            have hsegRest : Seg code
+                (pc + (compile a).length)
+                ((compile b).map CInstr.base ++
+                  ([.jumpIfLtFwd ((compileC e).length + 1)] ++
+                    (compileC e ++
+                      ([.jumpFwd (compileC t).length] ++
+                        compileC t)))) := by
+              have := hseg'.append_right ((compile b).map CInstr.base ++ ([.jumpIfLtFwd ((compileC e).length + 1)] ++ (compileC e ++ ([.jumpFwd (compileC t).length] ++ compileC t))))
+              simpa using this
+            have hsegB : Seg code
+                (pc + (compile a).length)
+                ((compile b).map CInstr.base) := by
+              have := hsegRest.append_left ((compile b).map CInstr.base)
+              simpa using this
+            have hsegRest2 : Seg code
+                (pc + (compile a).length +
+                  (compile b).length)
+                ([.jumpIfLtFwd ((compileC e).length + 1)] ++
+                  (compileC e ++
+                    ([.jumpFwd (compileC t).length] ++
+                      compileC t))) := by
+              have := hsegRest.append_right ([.jumpIfLtFwd ((compileC e).length + 1)] ++ (compileC e ++ ([.jumpFwd (compileC t).length] ++ compileC t)))
+              simpa using this
+            have hsegJ : Seg code
+                (pc + (compile a).length +
+                  (compile b).length)
+                [.jumpIfLtFwd ((compileC e).length + 1)] := by
+              have := hsegRest2.append_left ([.jumpIfLtFwd ((compileC e).length + 1)])
+              simpa using this
+            have hsegRest3 : Seg code
+                (pc + (compile a).length +
+                  (compile b).length + 1)
+                (compileC e ++
+                  ([.jumpFwd (compileC t).length] ++
+                    compileC t)) := by
+              have := hsegRest2.append_right (compileC e ++ ([.jumpFwd (compileC t).length] ++ compileC t))
+              simpa using this
+            have hsegE : Seg code
+                (pc + (compile a).length +
+                  (compile b).length + 1)
+                (compileC e) := by
+              have := hsegRest3.append_left (compileC e)
+              simpa using this
+            have hsegRest4 : Seg code
+                (pc + (compile a).length +
+                  (compile b).length + 1 +
+                  (compileC e).length)
+                ([.jumpFwd (compileC t).length] ++
+                  compileC t) := by
+              have := hsegRest3.append_right ([.jumpFwd (compileC t).length] ++ compileC t)
+              simpa using this
+            have hsegJF : Seg code
+                (pc + (compile a).length +
+                  (compile b).length + 1 +
+                  (compileC e).length)
+                [.jumpFwd (compileC t).length] := by
+              have := hsegRest4.append_left ([.jumpFwd (compileC t).length])
+              simpa using this
+            have hsegT : Seg code
+                (pc + (compile a).length +
+                  (compile b).length + 1 +
+                  (compileC e).length + 1)
+                (compileC t) := by
+              have := hsegRest4.append_right (compileC t)
+              simpa using this
+            have hlen : (compileC (.ifLt a b t e)).length =
+                (compile a).length + (compile b).length +
+                  1 + (compileC e).length + 1 +
+                  (compileC t).length := by
+              simp [compileC]
+              omega
+            have hstepsAB : CSteps (compileFuncs funcs)
+                ⟨code, pc, env, stack, frames⟩
+                ⟨code, pc + (compile a).length +
+                    (compile b).length, env,
+                  sEval env b :: sEval env a :: stack,
+                  frames⟩ :=
+              CSteps.trans
+                (steps_compile_base (funcs := compileFuncs funcs) a code pc env stack
+                  frames hsegA)
+                (steps_compile_base (funcs := compileFuncs funcs) b code
+                  (pc + (compile a).length) env
+                  (sEval env a :: stack) frames hsegB)
+            by_cases hcond : sEval env a < sEval env b
+            · have heval : cEval fuel funcs env t =
+                  some v := by
+                simpa [cEval, hcond] using h
+              have hjump : cStep (compileFuncs funcs)
+                  ⟨code, pc + (compile a).length +
+                      (compile b).length, env,
+                    sEval env b :: sEval env a :: stack,
+                    frames⟩ =
+                  some ⟨code, pc + (compile a).length +
+                      (compile b).length + 1 +
+                      (compileC e).length + 1, env, stack,
+                    frames⟩ := by
+                simp [cStep, hsegJ.head, hcond]
+                omega
+              refine CSteps.trans hstepsAB
+                (CSteps.trans (CSteps.one hjump) ?_)
+              have := ihEval funcs env t v heval code
+                (pc + (compile a).length +
+                  (compile b).length + 1 +
+                  (compileC e).length + 1)
+                stack frames hsegT
+              have hpc : pc + (compile a).length +
+                    (compile b).length + 1 +
+                    (compileC e).length + 1 +
+                    (compileC t).length =
+                  pc + (compileC (.ifLt a b t e)).length := by
+                rw [hlen]; omega
+              rw [hpc] at this
+              exact this
+            · have heval : cEval fuel funcs env e =
+                  some v := by
+                simpa [cEval, hcond] using h
+              have hjump : cStep (compileFuncs funcs)
+                  ⟨code, pc + (compile a).length +
+                      (compile b).length, env,
+                    sEval env b :: sEval env a :: stack,
+                    frames⟩ =
+                  some ⟨code, pc + (compile a).length +
+                      (compile b).length + 1, env, stack,
+                    frames⟩ := by
+                simp [cStep, hsegJ.head, hcond]
+              have hjumpF : cStep (compileFuncs funcs)
+                  ⟨code, pc + (compile a).length +
+                      (compile b).length + 1 +
+                      (compileC e).length, env,
+                    v :: stack, frames⟩ =
+                  some ⟨code, pc + (compile a).length +
+                      (compile b).length + 1 +
+                      (compileC e).length + 1 +
+                      (compileC t).length, env,
+                    v :: stack, frames⟩ := by
+                simp [cStep, hsegJF.head]
+              have hsteps := CSteps.trans hstepsAB
+                (CSteps.trans (CSteps.one hjump)
+                  (CSteps.trans
+                    (ihEval funcs env e v heval code
+                      (pc + (compile a).length +
+                        (compile b).length + 1)
+                      stack frames hsegE)
+                    (CSteps.one hjumpF)))
+              have hpc : pc + (compile a).length +
+                    (compile b).length + 1 +
+                    (compileC e).length + 1 +
+                    (compileC t).length =
+                  pc + (compileC (.ifLt a b t e)).length := by
+                rw [hlen]; omega
+              rw [hpc] at hsteps
+              exact hsteps
+        | whileLt a b body =>
+            have heval : cWhile fuel funcs env a b body 0 =
+                some v := by
+              simpa [cEval] using h
+            rw [compileC_whileLt] at hseg ⊢
+            have hsegPush : Seg code pc
+                [.base (.push 0)] := hseg.append_left ([.base (.push 0)])
+            have hsegWhile : Seg code (pc + 1)
+                (whileSegC a b (compileC body)) := by
+              have := hseg.append_right (whileSegC a b (compileC body))
+              simpa using this
+            have hpush : cStep (compileFuncs funcs)
+                ⟨code, pc, env, stack, frames⟩ =
+                some ⟨code, pc + 1, env, 0 :: stack,
+                  frames⟩ := by
+              simp [cStep, hsegPush.head, execInstr]
+            refine CSteps.trans (CSteps.one hpush) ?_
+            have := ihWhile funcs env a b body 0 v heval
+              code (pc + 1) stack frames hsegWhile
+            have hlen : ([CInstr.base (.push 0)] ++
+                  whileSegC a b (compileC body)).length =
+                1 + (whileSegC a b (compileC body)).length := by
+              simp [Nat.add_comm]
+            rw [hlen]
+            have hpc : pc + 1 +
+                  (whileSegC a b (compileC body)).length =
+                pc + (1 +
+                  (whileSegC a b (compileC body)).length) := by
+              omega
+            rw [hpc] at this
+            exact this
+        | call f arg =>
+            have hseg' : Seg code pc
+                ((compile arg).map CInstr.base ++
+                  [.call f]) := hseg
+            have hsegArg : Seg code pc
+                ((compile arg).map CInstr.base) :=
+              hseg'.append_left ((compile arg).map CInstr.base)
+            have hsegCall : Seg code
+                (pc + (compile arg).length)
+                [.call f] := by
+              have := hseg'.append_right ([.call f])
+              simpa using this
+            simp only [cEval] at h
+            cases hbody : funcs[f]? with
+            | none => simp [hbody] at h
+            | some body =>
+                simp only [hbody] at h
+                have hcall : cStep (compileFuncs funcs)
+                    ⟨code, pc + (compile arg).length, env,
+                      sEval env arg :: stack, frames⟩ =
+                    some ⟨compileC body ++ [.ret], 0,
+                      [sEval env arg], stack,
+                      ⟨code, pc + (compile arg).length + 1,
+                        env⟩ :: frames⟩ := by
+                  simp [cStep, hsegCall.head,
+                    compileFuncs_get hbody]
+                have hret : cStep (compileFuncs funcs)
+                    ⟨compileC body ++ [.ret],
+                      (compileC body).length, [sEval env arg],
+                      v :: stack,
+                      ⟨code, pc + (compile arg).length + 1,
+                        env⟩ :: frames⟩ =
+                    some ⟨code,
+                      pc + (compile arg).length + 1, env,
+                      v :: stack, frames⟩ := by
+                  have hsegRet : Seg
+                      (compileC body ++ [.ret])
+                      (compileC body).length [.ret] := by
+                    have := (Seg.self
+                      (compileC body ++ [.ret])).append_right ([.ret])
+                    simpa using this
+                  simp [cStep, hsegRet.head]
+                have hlen : (compileC (.call f arg)).length =
+                    (compile arg).length + 1 := by
+                  simp [compileC]
+                rw [hlen]
+                refine CSteps.trans
+                  (steps_compile_base (funcs := compileFuncs funcs) arg code pc env stack
+                    frames hsegArg)
+                  (CSteps.trans (CSteps.one hcall)
+                    (CSteps.trans ?_ (CSteps.one hret)))
+                have hsegBody : Seg
+                    (compileC body ++ [.ret]) 0
+                    (compileC body) := by
+                  have := (Seg.self
+                    (compileC body ++ [.ret])).append_left (compileC body)
+                  simpa using this
+                have := ihEval funcs [sEval env arg] body v
+                  h (compileC body ++ [.ret]) 0 stack
+                  (⟨code, pc + (compile arg).length + 1,
+                    env⟩ :: frames) hsegBody
+                simpa using this
+        | addC x y =>
+            have hseg' : Seg code pc
+                (compileC x ++ (compileC y ++
+                  [.base .add])) := by
+              simpa [compileC, List.append_assoc] using hseg
+            have hsegX : Seg code pc (compileC x) :=
+              hseg'.append_left (compileC x) (ys := compileC y ++ [.base .add])
+            have hsegRest : Seg code
+                (pc + (compileC x).length)
+                (compileC y ++ [.base .add]) :=
+              hseg'.append_right (compileC y ++ [.base .add])
+            have hsegY : Seg code (pc + (compileC x).length)
+                (compileC y) := hsegRest.append_left (compileC y)
+            have hsegOp : Seg code
+                (pc + (compileC x).length +
+                  (compileC y).length)
+                [.base .add] := by
+              have := hsegRest.append_right ([.base .add])
+              simpa using this
+            simp only [cEval] at h
+            cases hx : cEval fuel funcs env x with
+            | none => simp [hx] at h
+            | some vx =>
+                cases hy : cEval fuel funcs env y with
+                | none => simp [hx, hy] at h
+                | some vy =>
+                    simp only [hx, hy] at h
+                    injection h with h
+                    subst h
+                    have hop : cStep (compileFuncs funcs)
+                        ⟨code, pc + (compileC x).length +
+                            (compileC y).length, env,
+                          vy :: vx :: stack, frames⟩ =
+                        some ⟨code, pc + (compileC x).length +
+                            (compileC y).length + 1, env,
+                          (vx + vy) :: stack, frames⟩ := by
+                      simp [cStep, hsegOp.head, execInstr]
+                    have hlen :
+                        (compileC (.addC x y)).length =
+                        (compileC x).length +
+                          (compileC y).length + 1 := by
+                      simp [compileC]
+                      omega
+                    rw [hlen]
+                    have hpc : pc + ((compileC x).length +
+                          (compileC y).length + 1) =
+                        pc + (compileC x).length +
+                          (compileC y).length + 1 := by omega
+                    rw [hpc]
+                    exact CSteps.trans
+                      (ihEval funcs env x vx hx code pc stack
+                        frames hsegX)
+                      (CSteps.trans
+                        (ihEval funcs env y vy hy code
+                          (pc + (compileC x).length)
+                          (vx :: stack) frames hsegY)
+                        (CSteps.one hop))
+        | mulC x y =>
+            have hseg' : Seg code pc
+                (compileC x ++ (compileC y ++
+                  [.base .mul])) := by
+              simpa [compileC, List.append_assoc] using hseg
+            have hsegX : Seg code pc (compileC x) :=
+              hseg'.append_left (compileC x) (ys := compileC y ++ [.base .mul])
+            have hsegRest : Seg code
+                (pc + (compileC x).length)
+                (compileC y ++ [.base .mul]) :=
+              hseg'.append_right (compileC y ++ [.base .mul])
+            have hsegY : Seg code (pc + (compileC x).length)
+                (compileC y) := hsegRest.append_left (compileC y)
+            have hsegOp : Seg code
+                (pc + (compileC x).length +
+                  (compileC y).length)
+                [.base .mul] := by
+              have := hsegRest.append_right ([.base .mul])
+              simpa using this
+            simp only [cEval] at h
+            cases hx : cEval fuel funcs env x with
+            | none => simp [hx] at h
+            | some vx =>
+                cases hy : cEval fuel funcs env y with
+                | none => simp [hx, hy] at h
+                | some vy =>
+                    simp only [hx, hy] at h
+                    injection h with h
+                    subst h
+                    have hop : cStep (compileFuncs funcs)
+                        ⟨code, pc + (compileC x).length +
+                            (compileC y).length, env,
+                          vy :: vx :: stack, frames⟩ =
+                        some ⟨code, pc + (compileC x).length +
+                            (compileC y).length + 1, env,
+                          (vx * vy) :: stack, frames⟩ := by
+                      simp [cStep, hsegOp.head, execInstr]
+                    have hlen :
+                        (compileC (.mulC x y)).length =
+                        (compileC x).length +
+                          (compileC y).length + 1 := by
+                      simp [compileC]
+                      omega
+                    rw [hlen]
+                    have hpc : pc + ((compileC x).length +
+                          (compileC y).length + 1) =
+                        pc + (compileC x).length +
+                          (compileC y).length + 1 := by omega
+                    rw [hpc]
+                    exact CSteps.trans
+                      (ihEval funcs env x vx hx code pc stack
+                        frames hsegX)
+                      (CSteps.trans
+                        (ihEval funcs env y vy hy code
+                          (pc + (compileC x).length)
+                          (vx :: stack) frames hsegY)
+                        (CSteps.one hop))
+      · intro funcs env a b body acc v h code pc stack
+          frames hseg
+        have hseg' : Seg code pc
+            ([.base .bind] ++
+              ((compile a).map CInstr.base ++
+                ((compile b).map CInstr.base ++
+                  ([.jumpIfLtFwd 1,
+                      .jumpFwd ((compileC body).length + 2)] ++
+                    (compileC body ++
+                      [.base .unbind,
+                .jumpBack ((compile a).length +
+                  (compile b).length +
+                  (compileC body).length + 4),
+                .popEnv]))))) := by
+          simpa [whileSegC, List.append_assoc] using hseg
+        have hsegBind : Seg code pc [.base .bind] :=
+          hseg'.append_left ([.base .bind])
+        have hsegRest : Seg code (pc + 1)
+            ((compile a).map CInstr.base ++
+              ((compile b).map CInstr.base ++
+                ([.jumpIfLtFwd 1,
+                    .jumpFwd ((compileC body).length + 2)] ++
+                  (compileC body ++
+                    [.base .unbind,
+                .jumpBack ((compile a).length +
+                  (compile b).length +
+                  (compileC body).length + 4),
+                .popEnv])))) := by
+          have := hseg'.append_right (xs := [.base .bind]) ((compile a).map CInstr.base ++ ((compile b).map CInstr.base ++ ([.jumpIfLtFwd 1, .jumpFwd ((compileC body).length + 2)] ++ (compileC body ++ [.base .unbind, .jumpBack ((compile a).length + (compile b).length + (compileC body).length + 4), .popEnv]))))
+          simpa using this
+        have hsegA : Seg code (pc + 1)
+            ((compile a).map CInstr.base) := by
+          have := hsegRest.append_left (ys := (compile b).map CInstr.base ++ ([.jumpIfLtFwd 1, .jumpFwd ((compileC body).length + 2)] ++ (compileC body ++ [.base .unbind, .jumpBack ((compile a).length + (compile b).length + (compileC body).length + 4), .popEnv]))) ((compile a).map CInstr.base)
+          simpa using this
+        have hsegRest2 : Seg code
+            (pc + 1 + (compile a).length)
+            ((compile b).map CInstr.base ++
+              ([.jumpIfLtFwd 1,
+                  .jumpFwd ((compileC body).length + 2)] ++
+                (compileC body ++
+                  [.base .unbind,
+                .jumpBack ((compile a).length +
+                  (compile b).length +
+                  (compileC body).length + 4),
+                .popEnv]))) := by
+          have := hsegRest.append_right (xs := (compile a).map CInstr.base) ((compile b).map CInstr.base ++ ([.jumpIfLtFwd 1, .jumpFwd ((compileC body).length + 2)] ++ (compileC body ++ [.base .unbind, .jumpBack ((compile a).length + (compile b).length + (compileC body).length + 4), .popEnv])))
+          simpa using this
+        have hsegB : Seg code
+            (pc + 1 + (compile a).length)
+            ((compile b).map CInstr.base) := by
+          have := hsegRest2.append_left (ys := [.jumpIfLtFwd 1, .jumpFwd ((compileC body).length + 2)] ++ (compileC body ++ [.base .unbind, .jumpBack ((compile a).length + (compile b).length + (compileC body).length + 4), .popEnv])) ((compile b).map CInstr.base)
+          simpa using this
+        have hsegRest3 : Seg code
+            (pc + 1 + (compile a).length +
+              (compile b).length)
+            ([.jumpIfLtFwd 1,
+                .jumpFwd ((compileC body).length + 2)] ++
+              (compileC body ++
+                [.base .unbind,
+                .jumpBack ((compile a).length +
+                  (compile b).length +
+                  (compileC body).length + 4),
+                .popEnv])) := by
+          have := hsegRest2.append_right (xs := (compile b).map CInstr.base) ([.jumpIfLtFwd 1, .jumpFwd ((compileC body).length + 2)] ++ (compileC body ++ [.base .unbind, .jumpBack ((compile a).length + (compile b).length + (compileC body).length + 4), .popEnv]))
+          simpa using this
+        have hsegJ : Seg code
+            (pc + 1 + (compile a).length +
+              (compile b).length)
+            [.jumpIfLtFwd 1,
+              .jumpFwd ((compileC body).length + 2)] := by
+          have := hsegRest3.append_left ([.jumpIfLtFwd 1, .jumpFwd ((compileC body).length + 2)])
+          simpa using this
+        have hsegRest4 : Seg code
+            (pc + 1 + (compile a).length +
+              (compile b).length + 2)
+            (compileC body ++
+              [.base .unbind,
+                .jumpBack ((compile a).length +
+                  (compile b).length +
+                  (compileC body).length + 4),
+                .popEnv]) := by
+          have := hsegRest3.append_right (xs := [.jumpIfLtFwd 1, .jumpFwd ((compileC body).length + 2)]) (compileC body ++ [.base .unbind, .jumpBack ((compile a).length + (compile b).length + (compileC body).length + 4), .popEnv])
+          simpa using this
+        have hsegBody : Seg code
+            (pc + 1 + (compile a).length +
+              (compile b).length + 2)
+            (compileC body) := by
+          have := hsegRest4.append_left (compileC body)
+          simpa using this
+        have hsegTail : Seg code
+            (pc + 1 + (compile a).length +
+              (compile b).length + 2 +
+              (compileC body).length)
+            [.base .unbind,
+              .jumpBack ((compile a).length +
+                (compile b).length +
+                (compileC body).length + 4),
+              .popEnv] := by
+          have := hsegRest4.append_right ([.base .unbind, .jumpBack ((compile a).length + (compile b).length + (compileC body).length + 4), .popEnv])
+          simpa using this
+        have hlen : (whileSegC a b (compileC body)).length =
+            1 + (compile a).length + (compile b).length +
+              2 + (compileC body).length + 3 := by
+          simp [whileSegC]
+          omega
+        have hbind : cStep (compileFuncs funcs)
+            ⟨code, pc, env, acc :: stack, frames⟩ =
+            some ⟨code, pc + 1, acc :: env, stack,
+              frames⟩ := by
+          simp [cStep, hsegBind.head, execInstr]
+        have hstepsAB : CSteps (compileFuncs funcs)
+            ⟨code, pc + 1, acc :: env, stack, frames⟩
+            ⟨code, pc + 1 + (compile a).length +
+                (compile b).length, acc :: env,
+              sEval (acc :: env) b ::
+                sEval (acc :: env) a :: stack, frames⟩ :=
+          CSteps.trans
+            (steps_compile_base (funcs := compileFuncs funcs) a code (pc + 1)
+              (acc :: env) stack frames hsegA)
+            (steps_compile_base (funcs := compileFuncs funcs) b code
+              (pc + 1 + (compile a).length) (acc :: env)
+              (sEval (acc :: env) a :: stack) frames hsegB)
+        by_cases hcond :
+            sEval (acc :: env) a < sEval (acc :: env) b
+        · have hbody : ∃ v₁,
+                cEval fuel funcs (acc :: env) body =
+                  some v₁ ∧
+                cWhile fuel funcs env a b body v₁ =
+                  some v := by
+            simp only [cWhile, hcond, ite_true] at h
+            cases hEval :
+                cEval fuel funcs (acc :: env) body with
+            | none => simp [hEval] at h
+            | some v₁ =>
+                exact ⟨v₁, rfl, by
+                  simpa [hEval] using h⟩
+          obtain ⟨v₁, hEval, hWhile⟩ := hbody
+          have hjump : cStep (compileFuncs funcs)
+              ⟨code, pc + 1 + (compile a).length +
+                  (compile b).length, acc :: env,
+                sEval (acc :: env) b ::
+                  sEval (acc :: env) a :: stack, frames⟩ =
+              some ⟨code, pc + 1 + (compile a).length +
+                  (compile b).length + 2, acc :: env,
+                stack, frames⟩ := by
+            have hhead : code[pc + 1 + (compile a).length +
+                  (compile b).length]? =
+                some (.jumpIfLtFwd 1) := hsegJ.head
+            simp [cStep, hhead, hcond]
+          have hunbind : cStep (compileFuncs funcs)
+              ⟨code, pc + 1 + (compile a).length +
+                  (compile b).length + 2 +
+                  (compileC body).length, acc :: env,
+                v₁ :: stack, frames⟩ =
+              some ⟨code, pc + 1 + (compile a).length +
+                  (compile b).length + 2 +
+                  (compileC body).length + 1, env,
+                v₁ :: stack, frames⟩ := by
+            have hsegU : Seg code
+                (pc + 1 + (compile a).length +
+                  (compile b).length + 2 +
+                  (compileC body).length)
+                [.base .unbind] := hsegTail.append_left ([.base .unbind])
+            simp [cStep, hsegU.head, execInstr]
+          have hback : cStep (compileFuncs funcs)
+              ⟨code, pc + 1 + (compile a).length +
+                  (compile b).length + 2 +
+                  (compileC body).length + 1, env,
+                v₁ :: stack, frames⟩ =
+              some ⟨code, pc, env, v₁ :: stack, frames⟩ := by
+            have hsegBack : Seg code
+                (pc + 1 + (compile a).length +
+                  (compile b).length + 2 +
+                  (compileC body).length + 1)
+                [.jumpBack ((compile a).length +
+                  (compile b).length +
+                  (compileC body).length + 4)] := by
+              have := hsegTail.tail
+              have := this.append_left ([.jumpBack ((compile a).length + (compile b).length + (compileC body).length + 4)])
+              simpa using this
+            simp [cStep, hsegBack.head]
+            omega
+          exact CSteps.trans (CSteps.one hbind)
+            (CSteps.trans hstepsAB
+              (CSteps.trans (CSteps.one hjump)
+                (CSteps.trans
+                  (ihEval funcs (acc :: env) body v₁ hEval
+                    code (pc + 1 + (compile a).length +
+                      (compile b).length + 2)
+                    stack frames hsegBody)
+                  (CSteps.trans (CSteps.one hunbind)
+                    (CSteps.trans (CSteps.one hback)
+                      (ihWhile funcs env a b body v₁ v
+                        hWhile code pc stack frames
+                        hseg))))))
+        · have hv : v = acc := by
+            simp only [cWhile, hcond, ite_false] at h
+            injection h with h
+            exact h.symm
+          rw [hv]
+          have hjump : cStep (compileFuncs funcs)
+              ⟨code, pc + 1 + (compile a).length +
+                  (compile b).length, acc :: env,
+                sEval (acc :: env) b ::
+                  sEval (acc :: env) a :: stack, frames⟩ =
+              some ⟨code, pc + 1 + (compile a).length +
+                  (compile b).length + 1, acc :: env,
+                stack, frames⟩ := by
+            have hhead : code[pc + 1 + (compile a).length +
+                  (compile b).length]? =
+                some (.jumpIfLtFwd 1) := hsegJ.head
+            simp [cStep, hhead, hcond]
+          have hjumpF : cStep (compileFuncs funcs)
+              ⟨code, pc + 1 + (compile a).length +
+                  (compile b).length + 1, acc :: env,
+                stack, frames⟩ =
+              some ⟨code, pc + 1 + (compile a).length +
+                  (compile b).length + 2 +
+                  (compileC body).length + 2, acc :: env,
+                stack, frames⟩ := by
+            have hsegJF : Seg code
+                (pc + 1 + (compile a).length +
+                  (compile b).length + 1)
+                [.jumpFwd ((compileC body).length + 2)] := by
+              have := hsegJ.tail
+              simpa using this
+            simp [cStep, hsegJF.head]
+            omega
+          have hpop : cStep (compileFuncs funcs)
+              ⟨code, pc + 1 + (compile a).length +
+                  (compile b).length + 2 +
+                  (compileC body).length + 2, acc :: env,
+                stack, frames⟩ =
+              some ⟨code,
+                pc + (whileSegC a b (compileC body)).length,
+                env, acc :: stack, frames⟩ := by
+            have hsegPop : Seg code
+                (pc + 1 + (compile a).length +
+                  (compile b).length + 2 +
+                  (compileC body).length + 2)
+                [.popEnv] := by
+              have := hsegTail.tail.tail
+              simpa using this
+            simp [cStep, hsegPop.head, hlen]
+            omega
+          exact CSteps.trans (CSteps.one hbind)
+            (CSteps.trans hstepsAB
+              (CSteps.trans (CSteps.one hjump)
+                (CSteps.trans (CSteps.one hjumpF)
+                  (CSteps.one hpop))))
+
+/-- Backend control-flow/call preservation: compiled
+    code placed anywhere steps to just past itself with
+    the source value pushed and environment/frames
+    restored, whenever the source evaluates. -/
+theorem compileC_preserves {fuel : Nat}
+    {funcs : List CExpr} {env : List Int} {e : CExpr}
+    {v : Int} (h : cEval fuel funcs env e = some v)
+    (code : List CInstr) (pc : Nat) (stack : List Int)
+    (frames : List Frame)
+    (hseg : Seg code pc (compileC e)) :
+    CSteps (compileFuncs funcs)
+      ⟨code, pc, env, stack, frames⟩
+      ⟨code, pc + (compileC e).length, env, v :: stack,
+        frames⟩ :=
+  (compileC_preserves_aux fuel).1 funcs env e v h code
+    pc stack frames hseg
+
+/-- Whole-program form: the compiled program steps to
+    a halted state (no further step) holding exactly
+    the source value. -/
+theorem compileC_program_halts {fuel : Nat}
+    {funcs : List CExpr} {env : List Int} {e : CExpr}
+    {v : Int} (h : cEval fuel funcs env e = some v) :
+    CSteps (compileFuncs funcs)
+      ⟨compileC e, 0, env, [], []⟩
+      ⟨compileC e, (compileC e).length, env, [v], []⟩ ∧
+    cStep (compileFuncs funcs)
+      ⟨compileC e, (compileC e).length, env, [v], []⟩ =
+      none := by
+  constructor
+  · have := compileC_preserves h (compileC e) 0 [] []
+      (Seg.self _)
+    simpa using this
+  · simp [cStep]
+
+-- Recursive factorial through the call layer and
+-- accumulator loop, source and machine agreeing via
+-- `compileC_program_halts`.
+def factFuncs : List CExpr :=
+  [.ifLt (.var 0) (.lit 2) (.base (.lit 1))
+    (.mulC (.base (.var 0))
+      (.call 0 (.sub (.var 0) (.lit 1))))]
+
+example :
+    cEval 100 factFuncs [] (.call 0 (.lit 5)) =
+      some 120 := by decide
+
+example :
+    CSteps (compileFuncs factFuncs)
+      ⟨compileC (.call 0 (.lit 5)), 0, [], [], []⟩
+      ⟨compileC (.call 0 (.lit 5)),
+        (compileC (.call 0 (.lit 5))).length, [], [120],
+        []⟩ :=
+  (compileC_program_halts (fuel := 100) (by decide)).1
+
+-- Accumulator loop: count 0,1,2,3,4,5 while acc < 5.
+example :
+    cEval 100 [] []
+      (.whileLt (.var 0) (.lit 5)
+        (.base (.add (.var 0) (.lit 1)))) = some 5 := by
+  decide
+
+example :
+    cEval 20 [] []
+      (.ifLt (.lit 2) (.lit 3) (.base (.lit 10))
+        (.base (.lit 20))) = some 10 := by decide
+
+end BackendControl
+
 end XPhageCore
