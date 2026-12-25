@@ -1788,13 +1788,51 @@ primary followed by its chain strictly advances
 (`parsePrimaryPostfixF_progress`). Honest scope:
 arguments and index expressions are fragment
 expressions, so a postfix chain nested inside an
-argument is not modelled; the interaction with binary
-operators after the chain (the surface Pratt loop
-continuing at lower precedence) and generics stay
-outside; progress/shape say nothing about the C++
-parser beyond the corpus differential. Sources:
-Pratt, *POPL* 1973. Not a whole-language claim,
-limitations stays, no `sorry`.
+argument is not modelled, and generics stay outside;
+progress/shape say nothing about the C++ parser
+beyond the corpus differential. Sources: Pratt,
+*POPL* 1973. Not a whole-language claim, limitations
+stays, no `sorry`.
+
+## Parser postfix/binary interaction ∀-theorem
+
+The `ParserPostfixBinary` model mechanizes the
+unified precedence-climbing loop the surface actually
+runs -- `parse_expr`/`parse_infix`/`token_prec` in
+parser.cpp, where call/index/member/`?` are dispatched
+at precedence 15, binary operators recurse for their
+right side at their table precedence (assignment, the
+only right-associative family, at one below), and
+prefix unary `-`/`!`/`~` recurses at precedence 14 --
+closing the binary-operator-after-chain gap the chain
+model above left open. Proved for every token list,
+fuel and minimum precedence: a successful expression
+parse strictly advances and the loop never goes
+backwards, both leaving suffix remainders
+(`parseBExprF_progress`, `parseBContinueF_progress`);
+every produced tree is well-formed, binary nodes
+carrying a real infix operator and never a postfix
+one (`parseBExprF_wf`, `parseBContinueF_wf`); and
+with fuel exceeding the token count the remainder
+head is not consumable at the current minimum
+precedence, except for a dot with no field name or
+tuple position (`parseBExprF_maximal`,
+`parseBContinueF_maximal`), so at minimum precedence
+at most 14 a successful parse never stops in front of
+`?`, `.name` or `.0`
+(`parseBExprF_not_startsSimplePostfix`). Shape
+theorems pin the interaction for all names: `a.b + c`,
+`a + b.c`, `-a.b`, `a.b * c + d`, `a = b.c`, and
+stopping before a postfix layer at minimum precedence
+15. Honest scope: call arguments and index
+expressions are still fragment expressions, so a
+postfix chain nested inside an argument is not
+modelled; address-of/dereference prefix operators,
+lambdas, generics and the declaration grammar stay
+outside; a dot with no field stops this model, where
+the surface `parse_member` consumes the dot with an
+empty value. Sources: Pratt, *POPL* 1973. Not a
+whole-language claim; the limitations section stays.
 
 ## Algo stdlib: KMP failure function and search
 

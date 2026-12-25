@@ -82,6 +82,35 @@ of the release notes, not an afterthought.
   primitives (`xprt_sys_capture`, `xprt_sys_read_stdin`) on the
   existing status/result-slot contract, WASI-guarded.
 
+- Formal core: parser postfix/binary interaction
+  ∀-theorems — a `ParserPostfixBinary` model in
+  `tests/formal/lean/XPhageCore.lean` of the unified
+  precedence-climbing loop the surface actually runs
+  (`parse_expr`/`parse_infix` in parser.cpp: postfix
+  call/index/member/`?` dispatched at precedence 15,
+  binary operators recursing at their table precedence,
+  assignment right-associative, prefix unary at 14),
+  closing the binary-operator-after-chain gap the
+  `ParserPostfix` chain model left open. Proved for
+  every token list, fuel and minimum precedence:
+  successful parses strictly advance and the loop never
+  goes backwards (`parseBExprF_progress`,
+  `parseBContinueF_progress`), produced trees are
+  well-formed with binary nodes never carrying a
+  postfix operator (`parseBExprF_wf`), and with fuel
+  exceeding the token count the remainder head is not
+  consumable at the current minimum precedence except
+  for a dot with no field (`parseBExprF_maximal`), so
+  the chain is maximal inside the binary loop too
+  (`parseBExprF_not_startsSimplePostfix`); shape
+  theorems pin `a.b + c`, `a + b.c`, `-a.b`,
+  `a.b * c + d`, `a = b.c` and stopping at precedence
+  15 for all names. Postfix nested inside call
+  arguments, address-of/dereference prefix operators,
+  lambdas and generics stay outside. Source: Pratt,
+  *POPL* 1973. Not a whole-language claim, limitations
+  stays.
+
 - Formal core: backend fuel-monotonicity and
   halt-determinism ∀-theorems — in the
   `BackendControl` model, source evaluation (loops
