@@ -762,8 +762,34 @@ What this is not:
   fuel (`compileV_preserves`; whole programs halt
   holding exactly the value's flattened slots,
   `compileV_program_halts`; case-after-construction
-  beta laws). Heap aggregates and arrays are not
-  modelled in this layer.
+  beta laws). The heap layer on top of it
+  mechanizes vectors over those flat values: a
+  vector is one address slot, its cell a length
+  header plus the elements' flattened slots (last
+  element on top), and literal, push,
+  dynamic-index get/set and length compile to five
+  heap instructions over the control-flow machine
+  embedded instruction-for-instruction
+  (backward-jump and no-return safety proved for
+  every earlier layer). Dynamic index arithmetic
+  into the flattened cell is exact
+  (`vecSlice_cellOf`, `vecSplice_cellOf`), shape
+  soundness (`hEval_shapeOf`) and heap
+  well-formedness are preserved, evaluation only
+  appends, and preservation holds for every
+  well-shaped heap expression, function table,
+  environment, stack, frame stack, code placement
+  and related heap whenever the source evaluates
+  within its fuel (`compileH_preserves`; whole
+  programs halt holding exactly the value's slots,
+  `compileH_program_halts`). The modelled heap is
+  persistent — push/set allocate a fresh cell
+  where surface `Vec` mutates in place, so value
+  semantics agree and space behaviour does not —
+  elements are flat sum/record values only (no
+  nested heap values, strings, closures or FFI),
+  and out-of-range is `none` where the surface
+  panics.
   Control flow beyond that
   fragment (multi-argument calls,
   closures, FFI, assembler encoding beyond relative
