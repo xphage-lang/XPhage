@@ -80,6 +80,8 @@ extern "C" {
     pulse xprt_arg_get(i: int) -> str
     pulse xprt_sys_exec(cmd: str) -> int
     pulse xprt_sys_exec_detach(cmd: str) -> int
+    pulse xprt_sys_capture(cmd: str) -> int
+    pulse xprt_sys_capture_code() -> int
     pulse xprt_sys_exit(code: int) -> void
     pulse xprt_chronos(ms: int) -> void
 }
@@ -529,6 +531,31 @@ pulse os_exec(cmd: str) -> int {
 // returns the child PID, or -1 on failure.
 pulse os_exec_detach(cmd: str) -> int {
     return xprt_sys_exec_detach(cmd)
+}
+
+// The outcome of a captured command: its exit code and everything
+// it wrote to stdout, exactly as written.
+forge ProcOutput {
+    code: int
+    output: str
+}
+
+// Runs a shell command, waits for it, and captures its stdout.
+// This is the library form of process capture (the `proc` keyword
+// is the terse form: stdout only, one trailing newline stripped,
+// no exit code). Here nothing is stripped and the exit code is
+// always reported: a command that ran and exited non-zero is
+// Ok with that code -- only a command that could not be spawned
+// at all is Err. `code` is the exit status (>= 0), or -N when
+// the command was killed by signal N (POSIX). stderr is inherited,
+// not captured; append "2>&1" to the command to merge it into
+// the captured output. The command runs through the shell, like
+// os_exec, so quoting is the caller's responsibility.
+pulse os_capture(cmd: str) -> Result<ProcOutput, IoError> {
+    atom st = xprt_sys_capture(cmd)
+    if st != 0 { return Result.Err(iox_fail(st, cmd)) }
+    atom out = iox_result_str()
+    return Result.Ok(spawn ProcOutput { code: xprt_sys_capture_code(), output: out })
 }
 
 pulse os_cwd() -> Result<str, IoError> {
