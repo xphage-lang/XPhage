@@ -3681,6 +3681,57 @@ int64_t xprt_sys_exec_detach(const char* cmd) {
 #endif
 }
 void xprt_sys_exit(int64_t code) { exit((int)code); }
+static XP_TLS int64_t xp_capture_code = 0;
+int64_t xprt_sys_capture_code(void) { return xp_capture_code; }
+/* Drain a stream into the result slot exactly as read. */
+static void xp_drain_to_result(FILE* fp) {
+    size_t cap = 8192, len = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) { xp_result_set(""); return; }
+    for (;;) {
+        if (len == cap) {
+            char* nb = (char*)realloc(buf, cap * 2);
+            if (!nb) break;
+            buf = nb; cap *= 2;
+        }
+        size_t n = fread(buf + len, 1, cap - len, fp);
+        len += n;
+        if (n == 0) break;
+    }
+    xp_result_setn(buf, len);
+    free(buf);
+}
+int64_t xprt_sys_capture(const char* cmd) {
+#ifdef __wasi__
+    (void)cmd;
+    snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf), "no subprocess in the WASI sandbox");
+    xp_last_kind = 8;
+    return 8;
+#else
+    if (!cmd) {
+        snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf), "empty command");
+        xp_last_kind = 7;
+        return 7;
+    }
+    FILE* fp = popen(cmd, "r");
+    if (!fp) return xp_fail();
+    xp_drain_to_result(fp);
+#ifdef _WIN32
+    xp_capture_code = (int64_t)pclose(fp);
+#else
+    int rc = pclose(fp);
+    if (rc == -1) return xp_fail();
+    if (WIFEXITED(rc)) xp_capture_code = (int64_t)WEXITSTATUS(rc);
+    else if (WIFSIGNALED(rc)) xp_capture_code = -(int64_t)WTERMSIG(rc);
+    else xp_capture_code = -1;
+#endif
+    return 0;
+#endif
+}
+int64_t xprt_sys_read_stdin(void) {
+    xp_drain_to_result(stdin);
+    return 0;
+}
 const char* xprt_sys_read_line(const char* prompt) {
     if (prompt && *prompt) { fputs(prompt, stdout); fflush(stdout); }
     char buf[8192];
