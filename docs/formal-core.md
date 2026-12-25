@@ -727,12 +727,24 @@ What this is not:
   within its fuel (`compileR_preserves`; whole
   programs halt holding exactly the value's flattened
   slots, `compileR_program_halts`;
+  projection-after-construction beta law). The deep
+  record layer on top of it makes that record layer
+  recursive: a field may itself be a record at any
+  depth, flattening and the projection shuffle are
+  unchanged, and shape soundness (`dEval_shapeOf`)
+  plus the slot count law (`dSlots_length`) tie the
+  compile-time widths to the run-time layout,
+  proved for every deep record expression, function
+  table, environment, stack, frame stack and code
+  placement whenever the source evaluates within
+  its fuel (`compileD_preserves`; whole programs
+  halt holding exactly the value's flattened slots,
+  `compileD_program_halts`;
   projection-after-construction beta law). Nested
-  pairs and one record level over them, of
+  pairs and records over them at any depth, of
   mathematical integers only, with static shapes and
-  field names: records inside records, heap
-  aggregates, arrays and sums are not modelled in
-  this layer.
+  field names: heap aggregates, arrays and sums are
+  not modelled in this layer.
   Control flow beyond that
   fragment (multi-argument calls,
   closures, FFI, assembler encoding beyond relative
