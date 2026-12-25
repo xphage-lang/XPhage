@@ -25,6 +25,27 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: Bellman-Ford detection converse
+  ∀-theorems — an `AlgoBFConverse` model in
+  `tests/formal/lean/XPhageCore.lean` closing the
+  direction `AlgoSP` left unmechanized: with endpoints
+  below `n` and `s < n`, relaxability after `n - 1`
+  relaxation rounds implies a negative cycle reachable
+  from `s` (`negCycle_of_relaxable_bf`), so with
+  `relaxable_of_negCycle` detection is exact both ways
+  (`relaxable_bf_iff_negCycle`) and the surface
+  `graph_bellman_ford` returns `none` only when a
+  reachable negative cycle exists. Proof by the
+  simple-path bound in the project's own form: walks as
+  node lists (`PathN`), repeated-node splitting and
+  closed-segment removal (`pathN_simple`) shorten any
+  walk to a simple walk of at most `n - 1` edges of no
+  greater cost when no reachable negative cycle exists,
+  contradicting a relaxable edge the `n - 1`-round table
+  already bounds. Sources: Bellman, Quarterly of Applied
+  Mathematics 16(1), 1958; Ford, RAND P-923, 1956. Not a
+  whole-language claim, limitations stays, no `sorry`.
+
 - Formal core: A* frontier process ∀-theorems — an
   `AlgoAStar` model in `tests/formal/lean/XPhageCore.lean`
   of `graph_astar`'s heap frontier, abstracted to

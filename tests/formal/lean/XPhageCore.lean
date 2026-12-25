@@ -56761,11 +56761,11 @@ theorem parser_progress {fuel : Nat}
    negative cycle makes the entries unbounded below
    (`bf_unbounded_of_negCycle`) and keeps the table relaxable
    after every round count, so the surface detection pass
-   returns `none` (`relaxable_of_negCycle`).  NOT mechanized:
-   the converse detection direction (relaxable after `n - 1`
-   rounds, or stability by round `n - 1`, implies a negative
-   cycle / no negative cycle) rests on the simple-path length
-   bound; A* parent reconstruction is likewise unmodelled
+   returns `none` (`relaxable_of_negCycle`).  The converse
+   detection direction (relaxable after `n - 1` rounds
+   implies a negative cycle) is mechanized in
+   `AlgoBFConverse` below via the simple-path length bound.
+   A* parent reconstruction is unmodelled
    (the Dijkstra frontier process is modelled in
    `AlgoDijkstra` below, the Floyd-Warshall
    intermediate-node loop in `AlgoFloyd`, and the A*
@@ -60459,5 +60459,457 @@ example :
   decide
 
 end AlgoAStar
+
+/- ── Algo stdlib model: Bellman-Ford detection converse ──────
+
+   The `AlgoSP` section above proved detection completeness
+   (`relaxable_of_negCycle`: a reachable negative cycle
+   keeps the table relaxable after every round count) and
+   left the converse unmechanized, as it rests on the
+   simple-path length bound.  This section proves it.
+   Correspondence with `graph_bellman_ford` in
+   library/algo/algo.xh: the surface runs at most `n - 1`
+   relaxation rounds (early stop on an unchanged round)
+   and returns `none` iff one more relaxation is possible
+   -- exactly `Relaxable E (bf E s k)` for the `k ≤ n - 1`
+   it stopped at.  The model statement: with all endpoints
+   below `n` and `s < n`, relaxability after `n - 1`
+   rounds implies a negative cycle reachable from `s`
+   (`negCycle_of_relaxable_bf`), so the surface returns
+   `none` only when a reachable negative cycle exists.
+   Together with `relaxable_of_negCycle` the detection
+   pass is exact in both directions at the model level;
+   the exact surface table and round count stay pinned by
+   tests/formal/check_algo_linkage.py.  Out-of-range nodes
+   panic by name on the surface; the bound is a hypothesis
+   here.
+
+   The proof is the textbook simple-path argument, in this
+   project's own form: walks are also represented by their
+   node list (`PathN`), a repeated node splits a walk into
+   prefix, closed segment and suffix (`pathN_split`), and
+   removing closed segments (`pathN_simple`) yields a
+   simple walk -- no repeated node, hence at most `n - 1`
+   edges below `n` -- of no greater cost, provided every
+   closed segment on the walk is non-negative, which is
+   exactly the absence of a reachable negative cycle.  A
+   relaxable edge after `n - 1` rounds would give a walk
+   to its head cheaper than the table entry, and its
+   simple shortening is a walk of at most `n - 1` edges
+   the table already bounds (`bf_le_of_path_rounds`):
+   contradiction.  Sources: Bellman, "On a routing
+   problem", Quarterly of Applied Mathematics 16(1),
+   1958; Ford, "Network Flow Theory", RAND P-923, 1956.
+   The model and proofs are this project's own. -/
+
+namespace AlgoBFConverse
+
+open AlgoSP
+
+/-- A walk by its node list: consecutive nodes joined by
+    an edge of `E`, cost the sum of edge weights. -/
+inductive PathN (E : List Edge) : List Nat → Int → Prop where
+  | single (a : Nat) : PathN E [a] 0
+  | cons {a b : Nat} {ns : List Nat} {w c : Int} :
+      (a, b, w) ∈ E → PathN E (b :: ns) c →
+      PathN E (a :: b :: ns) (w + c)
+
+theorem PathN.toWPath {E : List Edge} :
+    ∀ {ns : List Nat} {c : Int}, PathN E ns c →
+    ∀ {a b : Nat}, ns.head? = some a → ns.getLast? = some b →
+      WPath E a b c (ns.length - 1) := by
+  intro ns c h
+  induction h with
+  | single a =>
+      intro x y hx hy
+      simp at hx hy
+      rw [← hx, ← hy]
+      exact WPath.refl a
+  | cons he hpath ih =>
+      rename_i a b ns w c
+      intro x y hx hy
+      simp only [List.head?_cons, Option.some.injEq] at hx
+      have hlast : (b :: ns).getLast? = some y := by
+        cases ns with
+        | nil =>
+            simp at hy ⊢
+            exact hy
+        | cons n ns =>
+            simp only [List.getLast?_cons_cons] at hy ⊢
+            exact hy
+      have h1 : WPath E b y c ((b :: ns).length - 1) :=
+        ih rfl hlast
+      have h2 : WPath E a y (w + c) (1 + ns.length) := by
+        have hstep := WPath.step (WPath.refl a) he
+        have h := hstep.append h1
+        simpa [List.length_cons] using h
+      rw [← hx]
+      have hlen : (a :: b :: ns).length - 1 = 1 + ns.length := by
+        simp only [List.length_cons]
+        omega
+      rw [hlen]
+      exact h2
+
+/-- Appending one edge at the end of a node-list walk. -/
+theorem PathN.append_edge {E : List Edge} :
+    ∀ {ns : List Nat} {c : Int} {a b : Nat} {w : Int},
+      PathN E ns c → ns.getLast? = some a → (a, b, w) ∈ E →
+      PathN E (ns ++ [b]) (c + w) := by
+  intro ns c a b w h
+  induction h with
+  | single x =>
+      intro hlast he
+      simp at hlast
+      subst hlast
+      simpa using PathN.cons he (PathN.single b)
+  | cons he' hpath ih =>
+      rename_i a' b' ns' w' c'
+      intro hlast he
+      have hlast' : (b' :: ns').getLast? = some a := by
+        cases ns' with
+        | nil =>
+            simp at hlast ⊢
+            exact hlast
+        | cons n ns' =>
+            simp only [List.getLast?_cons_cons] at hlast ⊢
+            exact hlast
+      have h := PathN.cons he' (ih hlast' he)
+      have hcost : w' + c' + w = w' + (c' + w) := by omega
+      rw [hcost]
+      exact h
+
+theorem WPath.toPathN {E : List Edge} :
+    ∀ {a b : Nat} {c : Int} {k : Nat}, WPath E a b c k →
+      ∃ ns, PathN E ns c ∧ ns.head? = some a ∧
+        ns.getLast? = some b ∧ ns.length = k + 1 := by
+  intro a b c k h
+  induction h with
+  | refl => exact ⟨[_], PathN.single _, rfl, rfl, rfl⟩
+  | step hpath he ih =>
+      rename_i b' c' cost kk w
+      obtain ⟨ns, hns, hhead, hlast, hlen⟩ := ih
+      refine ⟨ns ++ [c'], hns.append_edge hlast he, ?_, ?_,
+        ?_⟩
+      · rw [List.head?_append, hhead]
+        simp
+      · rw [List.getLast?_append]
+        simp
+      · simp [hlen]
+
+/-- Splitting a node-list walk at a distinguished node
+    occurrence `xs ++ a :: ms`. -/
+theorem PathN.split_append {E : List Edge} :
+    ∀ (xs : List Nat) (a : Nat) (ms : List Nat) (c : Int),
+      PathN E (xs ++ a :: ms) c →
+      ∃ c₁ c₂, PathN E (xs ++ [a]) c₁ ∧ PathN E (a :: ms) c₂ ∧
+        c = c₁ + c₂ := by
+  intro xs
+  induction xs with
+  | nil =>
+      intro a ms c h
+      exact ⟨0, c, PathN.single a, h, by simp⟩
+  | cons x xs ih =>
+      intro a ms c h
+      cases xs with
+      | nil =>
+          simp only [List.cons_append, List.nil_append] at h
+          cases h with
+          | cons he hpath =>
+              exact ⟨_, _, PathN.cons he (PathN.single a),
+                hpath, by omega⟩
+      | cons y ys =>
+          cases h with
+          | cons he hpath =>
+              obtain ⟨c₁, c₂, h1, h2, hc⟩ := ih a ms _ hpath
+              exact ⟨_, c₂, PathN.cons he h1, h2, by omega⟩
+
+/-- Appending two node-list walks at a shared node. -/
+theorem PathN.append {E : List Edge} :
+    ∀ {ns : List Nat} {c₁ : Int} {a : Nat} {ms : List Nat}
+      {c₂ : Int},
+      PathN E ns c₁ → ns.getLast? = some a →
+      PathN E (a :: ms) c₂ → PathN E (ns ++ ms) (c₁ + c₂) := by
+  intro ns c₁ a ms c₂ h1
+  induction h1 with
+  | single x =>
+      intro hlast h2
+      simp at hlast
+      subst hlast
+      simpa using h2
+  | cons he hpath ih =>
+      rename_i a' b' ns' w' c'
+      intro hlast h2
+      have hlast' : (b' :: ns').getLast? = some a := by
+        cases ns' with
+        | nil =>
+            simp at hlast ⊢
+            exact hlast
+        | cons n ns' =>
+            simp only [List.getLast?_cons_cons] at hlast ⊢
+            exact hlast
+      have h := PathN.cons he (ih hlast' h2)
+      have hcost : w' + c' + c₂ = w' + (c' + c₂) := by omega
+      rw [hcost]
+      exact h
+
+theorem mem_split_list {u : Nat} :
+    ∀ {ns : List Nat}, u ∈ ns →
+      ∃ xs zs, ns = xs ++ u :: zs := by
+  intro ns
+  induction ns with
+  | nil => intro h; simp at h
+  | cons x xs ih =>
+      intro h
+      cases h with
+      | head => exact ⟨[], xs, rfl⟩
+      | tail _ h =>
+          obtain ⟨ys, zs, hsplit⟩ := ih h
+          exact ⟨x :: ys, zs, by rw [hsplit]; rfl⟩
+
+theorem repeat_split_list {ns : List Nat} (h : ¬ ns.Nodup) :
+    ∃ xs u ys zs, ns = xs ++ u :: ys ++ u :: zs := by
+  induction ns with
+  | nil => simp at h
+  | cons x xs ih =>
+      by_cases hx : x ∈ xs
+      · obtain ⟨ys, zs, hsplit⟩ := mem_split_list hx
+        exact ⟨[], x, ys, zs, by rw [hsplit]; rfl⟩
+      · have hxs : ¬ xs.Nodup := by
+          intro hnd
+          exact h (List.nodup_cons.mpr ⟨hx, hnd⟩)
+        obtain ⟨ys, u, zs, ws, hsplit⟩ := ih hxs
+        exact ⟨x :: ys, u, zs, ws, by rw [hsplit]; rfl⟩
+
+/-- Cycle removal: a node-list walk shortens to a simple
+    walk (no repeated node) of no greater cost, same head
+    and last node, provided every closed segment at a node
+    of the original walk is non-negative. -/
+theorem pathN_simple {E : List Edge} {ns0 : List Nat}
+    (hclosed : ∀ (u : Nat) (ns : List Nat) (c : Int),
+      PathN E ns c → ns.head? = some u →
+      ns.getLast? = some u → 2 ≤ ns.length → u ∈ ns0 →
+      0 ≤ c) :
+    ∀ (m : Nat) (ns : List Nat) (c : Int),
+      ns.length ≤ m → PathN E ns c →
+      (∀ v ∈ ns, v ∈ ns0) →
+      ∃ ns' c', PathN E ns' c' ∧ c' ≤ c ∧ ns'.Nodup ∧
+        ns'.head? = ns.head? ∧ ns'.getLast? = ns.getLast? ∧
+        ∀ v ∈ ns', v ∈ ns0 := by
+  intro m
+  induction m with
+  | zero =>
+      intro ns c hlen hpath hsub
+      cases hpath with
+      | single a =>
+          exact ⟨[a], 0, PathN.single a, Int.le_refl 0,
+            by simp, rfl, rfl, fun v hv => hsub v hv⟩
+      | cons he hpath =>
+          simp [List.length_cons] at hlen
+  | succ m ih =>
+      intro ns c hlen hpath hsub
+      by_cases hnd : ns.Nodup
+      · exact ⟨ns, c, hpath, Int.le_refl c, hnd, rfl, rfl,
+          hsub⟩
+      · obtain ⟨xs, u, ys, zs, hsplit⟩ :=
+          repeat_split_list hnd
+        subst hsplit
+        have hpath' : PathN E (xs ++ u :: (ys ++ u :: zs)) c := by
+          simpa [List.append_assoc] using hpath
+        obtain ⟨c₁, c₂₃, h1, h23, hc⟩ :=
+          PathN.split_append xs u (ys ++ u :: zs) c hpath'
+        obtain ⟨c₂, c₃, h2, h3, hc23⟩ :=
+          PathN.split_append (u :: ys) u zs c₂₃ h23
+        have hseg_cost : 0 ≤ c₂ := by
+          apply hclosed u ((u :: ys) ++ [u]) c₂ h2
+          · simp
+          · rw [List.getLast?_append]
+            simp
+          · simp [List.length_append]
+          · exact hsub u (by
+              simp [List.mem_append])
+        have hshort : PathN E (xs ++ u :: zs) (c₁ + c₃) := by
+          have h := h1.append (by
+            rw [List.getLast?_append]
+            simp) h3
+          rwa [List.append_assoc] at h
+          -- `(xs ++ [u]) ++ zs = xs ++ u :: zs`
+        have hlen' : (xs ++ u :: zs).length ≤ m := by
+          simp only [List.length_append, List.length_cons] at hlen ⊢
+          omega
+        obtain ⟨ns', c', hpath', hle, hnd', hhead, hlast,
+          hsub'⟩ := ih (xs ++ u :: zs) (c₁ + c₃) hlen'
+          hshort (fun v hv => hsub v (by
+            simp only [List.mem_append, List.mem_cons] at hv ⊢
+            rcases hv with h | h | h
+            · exact Or.inl (Or.inl h)
+            · exact Or.inr (Or.inl h)
+            · exact Or.inr (Or.inr h)))
+        refine ⟨ns', c', hpath', by omega, hnd', ?_, ?_,
+          hsub'⟩
+        · rw [hhead]
+          cases xs with
+          | nil => rfl
+          | cons x xs => rfl
+        · rw [hlast]
+          have hgl : ∀ l : List Nat,
+              (l ++ u :: zs).getLast? = (u :: zs).getLast? := by
+            intro l
+            rw [List.getLast?_append]
+            cases h : (u :: zs).getLast? with
+            | none => cases zs <;> simp at h
+            | some x => simp
+          rw [hgl xs]
+          simpa [List.append_assoc] using
+            (hgl (xs ++ u :: ys)).symm
+
+/-- Nodes of a walk below a bound: the head by hypothesis,
+    every other node an edge endpoint. -/
+theorem PathN.nodes_lt {E : List Edge} {n : Nat}
+    (hE : ∀ e ∈ E, e.1 < n ∧ e.2.1 < n) :
+    ∀ {ns : List Nat} {c : Int} {a : Nat},
+      PathN E ns c → ns.head? = some a → a < n →
+      ∀ v ∈ ns, v < n := by
+  intro ns c a h
+  induction h generalizing a with
+  | single x =>
+      intro hhead ha v hv
+      simp at hhead hv
+      omega
+  | cons he hpath ih =>
+      rename_i a' b' ns' w' c'
+      intro hhead ha v hv
+      simp only [List.head?_cons, Option.some.injEq] at hhead
+      cases hv with
+      | head => omega
+      | tail _ hv =>
+          have hb : b' < n := (hE _ he).2
+          have hhead' : (b' :: ns').head? = some b' := rfl
+          exact ih hhead' hb v hv
+
+/-- Bellman-Ford detection converse: relaxability after
+    `n - 1` rounds implies a negative cycle reachable from
+    the start. -/
+theorem negCycle_of_relaxable_bf {E : List Edge} {n s : Nat}
+    (hE : ∀ e ∈ E, e.1 < n ∧ e.2.1 < n) (hs : s < n)
+    (hrel : Relaxable E (bf E s (n - 1))) :
+    NegCycleFrom E s := by
+  refine Classical.byContradiction (fun hno => ?_)
+  obtain ⟨e, he, x, hdx, hlt⟩ := hrel
+  obtain ⟨a, b, w⟩ := e
+  dsimp only at hdx hlt
+  obtain ⟨k, hk⟩ := bf_achievable E s (n - 1) a x hdx
+  obtain ⟨ns, hns, hhead, hlast, -⟩ := WPath.toPathN hk
+  -- The walk to `b` through the relaxable edge.
+  have hwalk : PathN E (ns ++ [b]) (x + w) :=
+    hns.append_edge hlast he
+  have hclosed : ∀ (u : Nat) (ms : List Nat) (c : Int),
+      PathN E ms c → ms.head? = some u →
+      ms.getLast? = some u → 2 ≤ ms.length →
+      u ∈ ns ++ [b] → 0 ≤ c := by
+    intro u ms c hms hhead' hlast' hlen hu
+    by_cases hc : 0 ≤ c
+    · exact hc
+    · exfalso
+      apply hno
+      -- Prefix of the original walk reaches `u`.
+      have hu_ns : u ∈ ns ∨ u = b := by
+        simp only [List.mem_append, List.mem_cons,
+          List.not_mem_nil, or_false] at hu
+        exact hu
+      obtain ⟨c₁, k₁, hreach⟩ :
+          ∃ c₁ k₁, WPath E s u c₁ k₁ := by
+        cases hu_ns with
+        | inl hu_ns =>
+            obtain ⟨xs, zs, hsplit⟩ := mem_split_list hu_ns
+            subst hsplit
+            obtain ⟨c₁, c₂, h1, -, -⟩ :=
+              PathN.split_append xs u zs x hns
+            exact ⟨c₁, _, h1.toWPath (by
+              cases xs with
+              | nil =>
+                  simp at hhead ⊢
+                  exact hhead
+              | cons x' xs =>
+                  simp at hhead ⊢
+                  exact hhead) (by
+              rw [List.getLast?_append]
+              simp)⟩
+        | inr hu =>
+            rw [hu]
+            exact ⟨x + w, k + 1, WPath.step hk he⟩
+      have hcyc := hms.toWPath hhead' hlast'
+      exact ⟨u, c₁, k₁, c, ms.length - 1, hreach, hcyc,
+        by omega⟩
+  obtain ⟨ns', c', hpath', hle, hnd', hhead', hlast',
+    hsub'⟩ := pathN_simple hclosed (ns ++ [b]).length
+    (ns ++ [b]) (x + w) (Nat.le_refl _) hwalk
+    (fun v hv => hv)
+  have hhead'' : ns'.head? = some s := by
+    rw [hhead', List.head?_append, hhead]
+    simp
+  have hlast'' : ns'.getLast? = some b := by
+    rw [hlast', List.getLast?_append]
+    simp
+  have hlen' : ns'.length ≤ n := by
+    have hnodes : ∀ v ∈ ns ++ [b], v < n := by
+      intro v hv
+      simp only [List.mem_append, List.mem_cons,
+        List.not_mem_nil, or_false] at hv
+      cases hv with
+      | inl hv =>
+          exact hns.nodes_lt hE hhead hs v hv
+      | inr hv =>
+          rw [hv]
+          have hb : b < n := (hE (a, b, w) he).2
+          exact hb
+    have hle := List.Nodup.length_le_of_subset hnd'
+      (l₂ := List.range n) (by
+        intro v hv
+        rw [List.mem_range]
+        exact hnodes v (hsub' v hv))
+    simpa [List.length_range] using hle
+  have hpath_w : WPath E s b c' (ns'.length - 1) :=
+    hpath'.toWPath hhead'' hlast''
+  have hns'len : 1 ≤ ns'.length := by
+    cases ns' with
+    | nil => simp at hhead''
+    | cons x xs => simp
+  obtain ⟨z, hz, hlez⟩ := bf_le_of_path_rounds (m := n - 1) hpath_w
+    (by omega)
+  have := hlt z hz
+  omega
+
+/-- Detection is exact: after `n - 1` rounds the table is
+    relaxable iff a negative cycle is reachable from the
+    start (forward direction `relaxable_of_negCycle`). -/
+theorem relaxable_bf_iff_negCycle {E : List Edge}
+    {n s : Nat}
+    (hE : ∀ e ∈ E, e.1 < n ∧ e.2.1 < n) (hs : s < n) :
+    Relaxable E (bf E s (n - 1)) ↔ NegCycleFrom E s :=
+  ⟨negCycle_of_relaxable_bf hE hs,
+    fun h => relaxable_of_negCycle h (n - 1)⟩
+
+-- Golden graph from `AlgoSP` has no negative cycle: the
+-- table after `5 - 1` rounds is not relaxable, by the
+-- converse and stability of the golden table.
+example : ¬ Relaxable goldenEdges (bf goldenEdges 0 4) := by
+  intro hrel
+  have hneg := negCycle_of_relaxable_bf
+    (n := 5) (s := 0) (by
+      intro e he
+      simp only [goldenEdges, List.mem_cons,
+        List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl | rfl | rfl | rfl <;>
+        exact ⟨by decide, by decide⟩) (by decide) hrel
+  obtain ⟨u, c₁, k₁, cyc, k₂, -, hcyc, hneg'⟩ := hneg
+  have hnn : ∀ e ∈ goldenEdges, 0 ≤ e.2.2 := by
+    intro e he
+    simp only [goldenEdges, List.mem_cons,
+      List.not_mem_nil, or_false] at he
+    rcases he with rfl | rfl | rfl | rfl | rfl <;> decide
+  have := path_cost_nonneg hnn hcyc
+  omega
+
+end AlgoBFConverse
 
 end XPhageCore
