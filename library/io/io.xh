@@ -439,6 +439,110 @@ pulse path_with_extension(p: str, ext: str) -> str {
     return path_join(dir, stem + suffix)
 }
 
+// The lexical components of p, in order (the model is Python's
+// PurePosixPath.parts / Rust Path::components): an absolute path's
+// first component is "/", empty components ("//", trailing "/") and
+// "." components are dropped, ".." components are kept as-is (this
+// splits, it does not resolve -- path_normalize resolves). So
+// path_components("") and path_components(".") are both empty,
+// path_components("/") is ["/"], path_components("a/./b/") is
+// ["a", "b"]. POSIX only: '\' is an ordinary character here, not a
+// separator (path_is_absolute alone also recognises a Windows drive
+// prefix; a "C:\a" path is one component to every other path_*).
+pulse path_components(p: str) -> Vec<str> {
+    atom out: Vec<str> = spawn Vec<str> { }
+    if p.len() > 0 && p.byte_at(0) == 47u8 { out.push("/") }
+    atom parts = str_split(p, "/")
+    for i in 0..parts.len() {
+        atom part = parts.get(i)
+        if part != "" && part != "." { out.push(part) }
+    }
+    return out
+}
+
+// Join any number of components with path_join semantics, left to
+// right: an absolute later component replaces everything before it,
+// empty components are ignored. The empty Vec joins to "".
+// path_join_all(path_components(p)) is p with "//" collapsed,
+// trailing "/" and "." components dropped, ".." kept.
+pulse path_join_all(parts: ref Vec<str>) -> str {
+    shadow out = ""
+    for i in 0..parts.len() {
+        out = path_join(out, parts.get(i))
+    }
+    return out
+}
+
+// p with the leading `prefix` components removed, component-wise
+// (never a raw string prefix: "src2/x" does not strip "src"), or
+// None when p is not under prefix. Both sides are compared as
+// components, so "." and "//" spellings do not matter, but ".." is
+// a literal component (no resolution -- normalize first if wanted).
+// An empty/"." prefix strips nothing and returns p unchanged;
+// stripping the whole path returns Some("").
+pulse path_strip_prefix(p: str, prefix: str) -> Option<str> {
+    atom pc = path_components(p)
+    atom xc = path_components(prefix)
+    if xc.len() == 0 { return Option.Some(p) }
+    if xc.len() > pc.len() { return Option.None }
+    for i in 0..xc.len() {
+        if pc.get(i) != xc.get(i) { return Option.None }
+    }
+    atom rest: Vec<str> = spawn Vec<str> { }
+    shadow i = xc.len()
+    while i < pc.len() {
+        rest.push(pc.get(i))
+        i += 1
+    }
+    return Option.Some(str_join(rest, "/"))
+}
+
+// The lexical path from directory `base` to p (Python os.path.relpath
+// / Rust pathdiff model), or None when one is absolute and the other
+// is not. Both sides are path_normalize'd first, so "." and ".."
+// resolve lexically -- symlinks are not consulted, so the result is
+// only as true as the spelling. Equal paths give Some(".").
+pulse path_relative_to(p: str, base: str) -> Option<str> {
+    atom pn = path_normalize(p)
+    atom bn = path_normalize(base)
+    atom p_abs = pn.len() > 0 && pn.byte_at(0) == 47u8
+    atom b_abs = bn.len() > 0 && bn.byte_at(0) == 47u8
+    if p_abs != b_abs { return Option.None }
+    atom pc = path_components(pn)
+    atom bc = path_components(bn)
+    shadow common = 0
+    while common < pc.len() && common < bc.len() &&
+          pc.get(common) == bc.get(common) {
+        common += 1
+    }
+    atom out: Vec<str> = spawn Vec<str> { }
+    shadow i = common
+    while i < bc.len() {
+        out.push("..")
+        i += 1
+    }
+    i = common
+    while i < pc.len() {
+        out.push(pc.get(i))
+        i += 1
+    }
+    if out.len() == 0 { return Option.Some(".") }
+    return Option.Some(str_join(out, "/"))
+}
+
+// The same path with its last component replaced by `name` (Rust
+// Path::with_file_name): path_with_file_name("a/b.xp", "c.o") is
+// "a/c.o", path_with_file_name("/", "c.o") is "/c.o", and a path
+// with no directory part ("" or "b.xp") gives just `name`.
+pulse path_with_file_name(p: str, name: str) -> str {
+    atom dir = path_dirname(p)
+    if dir == "" {
+        if p.len() > 0 && p.byte_at(0) == 47u8 { return "/" + name }
+        return name
+    }
+    return path_join(dir, name)
+}
+
 // Write `lines` joined with "\n" plus a final newline when there is
 // at least one line (the inverse of io_read_lines). Returns the
 // byte count written, like io_write.
