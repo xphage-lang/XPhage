@@ -117,7 +117,13 @@ extern "C" {
     pulse xprt_fs_exists(path: str) -> int
     pulse xprt_fs_is_dir(path: str) -> int
     pulse xprt_fs_is_file(path: str) -> int
+    pulse xprt_fs_mtime_ms(path: str) -> int
+    pulse xprt_fs_is_symlink(path: str) -> int
+    pulse xprt_fs_is_executable(path: str) -> int
+    pulse xprt_fs_canonical(path: str) -> int
     pulse xprt_fs_temp_file() -> int
+    pulse xprt_sys_pid() -> int
+    pulse xprt_sys_time_ms() -> int
     pulse xprt_fs_result() -> str
     pulse xprt_fs_errmsg() -> str
     pulse xprt_fs_last_kind() -> int
@@ -202,6 +208,39 @@ pulse io_size(path: str) -> Result<int, IoError> {
     return Result.Err(iox_fail(xprt_fs_last_kind(), path))
 }
 
+// Modification time in milliseconds since the Unix epoch
+// (follows symlinks). Err(not_found) when the path does not
+// exist -- never 0 standing in for "missing". This is the
+// incremental-rebuild primitive: a driver compares a source's
+// mtime against its output's to decide what to rebuild.
+pulse io_mtime_ms(path: str) -> Result<int, IoError> {
+    atom ms = xprt_fs_mtime_ms(path)
+    if ms >= 0 { return Result.Ok(ms) }
+    return Result.Err(iox_fail(xprt_fs_last_kind(), path))
+}
+
+// The path itself is a symbolic link (its target may or may not
+// exist; io_exists/io_is_file follow the link, this does not).
+pulse io_is_symlink(path: str) -> bool {
+    return xprt_fs_is_symlink(path) == 1
+}
+
+// Executable by this process (POSIX access(X_OK); on Windows a
+// regular file with a runnable extension -- .exe/.bat/.cmd/.com).
+pulse io_is_executable(path: str) -> bool {
+    return xprt_fs_is_executable(path) == 1
+}
+
+// Canonical absolute path: symlinks resolved, "." and ".."
+// folded, so two spellings of one file compare equal -- module
+// identity for a driver. Err when the path does not exist;
+// never a lexical guess (path_normalize is the lexical form).
+pulse io_canonical_path(path: str) -> Result<str, IoError> {
+    atom st = xprt_fs_canonical(path)
+    if st == 0 { return Result.Ok(xprt_fs_result()) }
+    return Result.Err(iox_fail(st, path))
+}
+
 // Removes a file, or an empty directory. Ok(true) when something was
 // removed; Err(not_found) when the path does not exist.
 pulse io_delete(path: str) -> Result<bool, IoError> {
@@ -268,6 +307,28 @@ pulse io_temp_file() -> Result<str, IoError> {
 
 pulse io_temp_dir() -> str {
     return xprt_sys_temp_dir()
+}
+
+// Creates a new empty directory inside the system temp
+// directory and returns its path -- the build-scratch counterpart
+// of io_temp_file. The name carries pid + millisecond time and
+// creation retries on collision (io_mkdir fails rather than
+// reusing an existing directory), so concurrent drivers never
+// share one. The caller owns it (io_remove_all when done).
+pulse io_make_temp_dir() -> Result<str, IoError> {
+    atom base = io_temp_dir()
+    shadow i = 0
+    while i < 1000 {
+        atom cand = f"{base}/xphage_{xprt_sys_pid()}_{xprt_sys_time_ms()}_{i}.dir"
+        probe io_mkdir(cand) {
+            diverge Result.Ok(v) -> { return Result.Ok(cand) }
+            diverge Result.Err(e) -> {
+                if e.kind != 3 { return Result.Err(e) }
+            }
+        }
+        i += 1
+    }
+    return Result.Err(io_error(3, "temp directory: name collision"))
 }
 
 // ============================================================ console
