@@ -743,8 +743,27 @@ What this is not:
   projection-after-construction beta law). Nested
   pairs and records over them at any depth, of
   mathematical integers only, with static shapes and
-  field names: heap aggregates, arrays and sums are
-  not modelled in this layer.
+  field names. The sum layer on top of it mechanizes
+  variants over deep records by the same flattening:
+  a sum value is a tag slot, zero padding, then the
+  payload's slots, both sides occupying the same
+  static width (`1 + max` of the payload widths),
+  construction knows the other side's shape, and
+  case dispatch is the existing compare-and-jump,
+  each branch dropping its padding, binding the
+  payload into the environment, running and
+  unbinding, with shape soundness under a static
+  shape (`vEval_shapeOf`, branches agreeing) plus
+  the slot count law (`vSlots_length`) tying the
+  compile-time widths to the run-time layout, proved
+  for every well-shaped sum expression, function
+  table, environment, stack, frame stack and code
+  placement whenever the source evaluates within its
+  fuel (`compileV_preserves`; whole programs halt
+  holding exactly the value's flattened slots,
+  `compileV_program_halts`; case-after-construction
+  beta laws). Heap aggregates and arrays are not
+  modelled in this layer.
   Control flow beyond that
   fragment (multi-argument calls,
   closures, FFI, assembler encoding beyond relative
