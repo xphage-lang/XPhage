@@ -1967,6 +1967,26 @@ and the surface is tied by
 and the golden prefix lines.  Not a whole-language
 claim; the limitations section stays.
 
+## Algo stdlib: extremum scan and sorted check
+
+The `AlgoExtremum` model mechanizes `algo_min` /
+`algo_max` (one-pass best-so-far scan, `None` on
+empty) and `algo_is_sorted` (adjacent-pair check) for
+every list: the extremum is `none` exactly on the
+empty list, and a returned extremum is an element of
+the list bounding every element (`algoMin_spec`,
+`algoMax_spec`); the adjacent check decides pairwise
+sortedness exactly (`isSortedCheck_iff`) -- the same
+sortedness the bound-search and merge-sort theorems
+consume, so the check's output feeds those contracts.
+Extremum index and tie position
+(`algo_min_index` / `algo_max_index`) are not
+modelled; the generic element type is abstracted to
+`int`, `Vec` to list, and the surface is tied by
+`tests/formal/check_algo_linkage.py` extremum cases
+and the golden lines.  Not a whole-language claim;
+the limitations section stays.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",

@@ -34,7 +34,9 @@ drain / heap_sort sorted-permutation specification
 (AlgoHeapDrain) and the Floyd-Warshall in-place sweep
 aliasing theorem (AlgoFloydInPlace) and the
 lower/upper bound transition specification (AlgoBounds)
-and the prefix-sum / range-sum specification (AlgoPrefix), for
+and the prefix-sum / range-sum specification (AlgoPrefix)
+and the extremum-scan / sorted-check specification
+(AlgoExtremum), for
 functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program
@@ -177,6 +179,15 @@ SCC_CASES = [
 
 # (sorted values, queries) for lower/upper/count bounds
 # (values, windows) for prefix sums / range sum
+EXTREMUM_CASES = [
+    [5, 1, 4, 1, 3],
+    [],
+    [3],
+    [-2, 0, -5, 3, 3],
+    [1, 2, 2, 5],
+    [1, 3, 2],
+]
+
 PREFIX_CASES = [
     ([3, 1, 7, 0, 4], [(0, 5), (1, 4), (2, 2), (0, 0)]),
     ([], [(0, 0)]),
@@ -781,6 +792,13 @@ def expected_lines():
         lines.append(fmt(f"prefix{idx}", pref))
         for lo, hi in windows:
             lines.append(f"range{idx}_{lo}_{hi} {sum(vals[lo:hi])}")
+    for idx, vals in enumerate(EXTREMUM_CASES):
+        mn = min(vals) if vals else "none"
+        mx = max(vals) if vals else "none"
+        srt = "true" if vals == sorted(vals) else "false"
+        lines.append(f"exmin{idx} {mn}")
+        lines.append(f"exmax{idx} {mx}")
+        lines.append(f"exsorted{idx} {srt}")
     return lines
 
 
@@ -857,6 +875,12 @@ def gen_program():
     src.append("                beam line")
     src.append("            }")
     src.append("        }")
+    src.append('        diverge Option.None -> beam f"{label} none"')
+    src.append("    }")
+    src.append("}")
+    src.append("pulse show_opt_int(label: str, v: Option<int>) {")
+    src.append("    probe v {")
+    src.append('        diverge Option.Some(x) -> beam f"{label} {x}"')
     src.append('        diverge Option.None -> beam f"{label} none"')
     src.append("    }")
     src.append("}")
@@ -1000,6 +1024,14 @@ def gen_program():
             src.append(
                 f'    beam f"range{idx}_{lo}_{hi} '
                 f'{{algo_range_sum_int(algo_prefix_sum_int(pf{idx}), {lo}, {hi})}}"')
+    for idx, vals in enumerate(EXTREMUM_CASES):
+        src.append(f"    shadow ex{idx}: Vec<int> = spawn Vec<int> {{ }}")
+        for v in vals:
+            src.append(f"    ex{idx}.push({v})")
+        src.append(f'    show_opt_int("exmin{idx}", algo_min(ex{idx}))')
+        src.append(f'    show_opt_int("exmax{idx}", algo_max(ex{idx}))')
+        src.append(
+            f'    beam f"exsorted{idx} {{algo_is_sorted(ex{idx})}}"')
     src.append("}")
     return "\n".join(src) + "\n"
 
@@ -1052,7 +1084,8 @@ def main():
           f"prim x{len(PRIM_CASES)}, "
           f"heap x{len(HEAP_CASES) * 8}, "
           f"bounds x{sum(len(q) for _, q in BOUND_CASES)}, "
-          f"prefix x{sum(1 + len(w) for _, w in PREFIX_CASES)}); "
+          f"prefix x{sum(1 + len(w) for _, w in PREFIX_CASES)}, "
+          f"extremum x{len(EXTREMUM_CASES) * 3}); "
           "mismatch self-test caught")
     return 0
 

@@ -61798,4 +61798,223 @@ example : rangeSum [-2, 5, -1] 0 2 = 3 := by decide
 
 end AlgoPrefix
 
+/-! ## Algo stdlib: extremum scan and sorted check ∀-theorems
+
+    `algo_min` / `algo_max` scan once keeping the best
+    so far (first wins ties, `None` on empty);
+    `algo_is_sorted` checks adjacent pairs.  The models
+    are those scans read functionally, proved for every
+    list: the extremum is `none` exactly on the empty
+    list, and a returned extremum is an element of the
+    list bounding every element (`algoMin_spec`,
+    `algoMax_spec`); the adjacent-pair check decides
+    sortedness exactly (`isSortedCheck_iff`:
+    `true` iff pairwise `≤`, the same sortedness the
+    bound search and merge sort theorems use, so
+    `algo_is_sorted` output feeds those contracts).
+    Tie position (first extremum index) is the
+    `algo_min_index` / `algo_max_index` surface, not
+    modelled here; generic element type is abstracted
+    to `Int`, `Vec` to list, and the surface is tied by
+    `check_algo_linkage.py` extremum cases and the
+    golden lines.
+
+    Source: Knuth, TAoCP vol. 3, §5.3.3
+    (minimum-comparison selection; the one-pass
+    extremum scan).  The model and proofs are this
+    project's own; no code copied. -/
+
+namespace AlgoExtremum
+
+/-- One-pass minimum scan: `algo_min`. -/
+def algoMin : List Int → Option Int
+  | [] => none
+  | x :: xs => some (xs.foldl (fun best y => min best y) x)
+
+/-- One-pass maximum scan: `algo_max`. -/
+def algoMax : List Int → Option Int
+  | [] => none
+  | x :: xs => some (xs.foldl (fun best y => max best y) x)
+
+theorem foldl_min_spec :
+    ∀ (xs : List Int) (best : Int),
+      (xs.foldl (fun b y => min b y) best = best ∨
+        xs.foldl (fun b y => min b y) best ∈ xs) ∧
+        xs.foldl (fun b y => min b y) best ≤ best ∧
+        ∀ y : Int, y ∈ xs →
+          xs.foldl (fun b y => min b y) best ≤ y := by
+  intro xs
+  induction xs with
+  | nil =>
+      intro best
+      exact ⟨Or.inl rfl, Int.le_refl best,
+        by intro y hy; simp at hy⟩
+  | cons x xs ih =>
+      intro best
+      have hstep : (x :: xs).foldl (fun b y => min b y) best =
+          xs.foldl (fun b y => min b y) (min best x) := rfl
+      rw [hstep]
+      obtain ⟨hmem, hle, hbound⟩ := ih (min best x)
+      refine ⟨?_, by omega, ?_⟩
+      · cases hmem with
+        | inl h =>
+            rw [h]
+            by_cases hbx : min best x = best
+            · exact Or.inl hbx
+            · have : min best x = x := by omega
+              exact Or.inr (by rw [this]; exact List.mem_cons_self)
+        | inr h => exact Or.inr (List.mem_cons_of_mem x h)
+      · intro y hy
+        cases hy with
+        | head => omega
+        | tail _ hy => exact hbound y hy
+
+theorem foldl_max_spec :
+    ∀ (xs : List Int) (best : Int),
+      (xs.foldl (fun b y => max b y) best = best ∨
+        xs.foldl (fun b y => max b y) best ∈ xs) ∧
+        best ≤ xs.foldl (fun b y => max b y) best ∧
+        ∀ y : Int, y ∈ xs →
+          y ≤ xs.foldl (fun b y => max b y) best := by
+  intro xs
+  induction xs with
+  | nil =>
+      intro best
+      exact ⟨Or.inl rfl, Int.le_refl best,
+        by intro y hy; simp at hy⟩
+  | cons x xs ih =>
+      intro best
+      have hstep : (x :: xs).foldl (fun b y => max b y) best =
+          xs.foldl (fun b y => max b y) (max best x) := rfl
+      rw [hstep]
+      obtain ⟨hmem, hle, hbound⟩ := ih (max best x)
+      refine ⟨?_, by omega, ?_⟩
+      · cases hmem with
+        | inl h =>
+            rw [h]
+            by_cases hbx : max best x = best
+            · exact Or.inl hbx
+            · have : max best x = x := by omega
+              exact Or.inr (by rw [this]; exact List.mem_cons_self)
+        | inr h => exact Or.inr (List.mem_cons_of_mem x h)
+      · intro y hy
+        cases hy with
+        | head => omega
+        | tail _ hy => exact hbound y hy
+
+theorem algoMin_none_iff {l : List Int} :
+    algoMin l = none ↔ l = [] := by
+  cases l with
+  | nil => simp [algoMin]
+  | cons x xs => simp [algoMin]
+
+theorem algoMax_none_iff {l : List Int} :
+    algoMax l = none ↔ l = [] := by
+  cases l with
+  | nil => simp [algoMax]
+  | cons x xs => simp [algoMax]
+
+/-- A returned minimum is an element bounding every
+    element, for every list. -/
+theorem algoMin_spec {l : List Int} {m : Int}
+    (h : algoMin l = some m) :
+    m ∈ l ∧ ∀ y : Int, y ∈ l → m ≤ y := by
+  cases l with
+  | nil => simp [algoMin] at h
+  | cons x xs =>
+      have hm : m = xs.foldl (fun b y => min b y) x := by
+        simpa [algoMin] using h.symm
+      obtain ⟨hmem, hle, hbound⟩ := foldl_min_spec xs x
+      constructor
+      · rw [hm]
+        cases hmem with
+        | inl h' => rw [h']; exact List.mem_cons_self
+        | inr h' => exact List.mem_cons_of_mem x h'
+      · intro y hy
+        rw [hm]
+        cases hy with
+        | head => exact hle
+        | tail _ hy => exact hbound y hy
+
+/-- A returned maximum is an element bounding every
+    element, for every list. -/
+theorem algoMax_spec {l : List Int} {m : Int}
+    (h : algoMax l = some m) :
+    m ∈ l ∧ ∀ y : Int, y ∈ l → y ≤ m := by
+  cases l with
+  | nil => simp [algoMax] at h
+  | cons x xs =>
+      have hm : m = xs.foldl (fun b y => max b y) x := by
+        simpa [algoMax] using h.symm
+      obtain ⟨hmem, hle, hbound⟩ := foldl_max_spec xs x
+      constructor
+      · rw [hm]
+        cases hmem with
+        | inl h' => rw [h']; exact List.mem_cons_self
+        | inr h' => exact List.mem_cons_of_mem x h'
+      · intro y hy
+        rw [hm]
+        cases hy with
+        | head => exact hle
+        | tail _ hy => exact hbound y hy
+
+/-- Adjacent-pair sorted check: `algo_is_sorted`. -/
+def isSortedCheck : List Int → Bool
+  | [] => true
+  | [_] => true
+  | x :: y :: rest => decide (x ≤ y) && isSortedCheck (y :: rest)
+
+/-- The adjacent check decides pairwise sortedness
+    exactly, for every list. -/
+theorem isSortedCheck_iff :
+    ∀ l : List Int,
+      isSortedCheck l = true ↔ l.Pairwise (· ≤ ·) := by
+  intro l
+  induction l with
+  | nil => simp [isSortedCheck]
+  | cons x xs ih =>
+      cases xs with
+      | nil => simp [isSortedCheck]
+      | cons y rest =>
+          have ih' : isSortedCheck (y :: rest) = true ↔
+              (y :: rest).Pairwise (· ≤ ·) := ih
+          constructor
+          · intro h
+            have hxy : x ≤ y := by
+              have := h
+              simp only [isSortedCheck, Bool.and_eq_true,
+                decide_eq_true_eq] at this
+              exact this.1
+            have htail : (y :: rest).Pairwise (· ≤ ·) := by
+              apply ih'.mp
+              have := h
+              simp only [isSortedCheck, Bool.and_eq_true] at this
+              exact this.2
+            refine List.pairwise_cons.mpr ⟨?_, htail⟩
+            intro z hz
+            cases hz with
+            | head => exact hxy
+            | tail _ hz =>
+                have hyz : y ≤ z :=
+                  (List.pairwise_cons.mp htail).1 z hz
+                omega
+          · intro h
+            have hxy : x ≤ y :=
+              (List.pairwise_cons.mp h).1 y List.mem_cons_self
+            have htail : (y :: rest).Pairwise (· ≤ ·) :=
+              (List.pairwise_cons.mp h).2
+            simp only [isSortedCheck, Bool.and_eq_true,
+              decide_eq_true_eq]
+            exact ⟨hxy, ih'.mpr htail⟩
+
+example : algoMin [5, 1, 4, 1, 3] = some 1 := by decide
+example : algoMax [5, 1, 4, 1, 3] = some 5 := by decide
+example : algoMin ([] : List Int) = none := by decide
+example : algoMax [-2, 0, -5] = some 0 := by decide
+example : isSortedCheck [1, 2, 2, 5] = true := by decide
+example : isSortedCheck [1, 3, 2] = false := by decide
+example : isSortedCheck ([] : List Int) = true := by decide
+
+end AlgoExtremum
+
 end XPhageCore

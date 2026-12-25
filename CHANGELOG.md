@@ -25,6 +25,23 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: extremum scan and sorted check ∀-theorems —
+  an `AlgoExtremum` model in `tests/formal/lean/XPhageCore.lean`
+  of `algo_min` / `algo_max` (one-pass best-so-far scan,
+  `None` on empty) and `algo_is_sorted` (adjacent-pair
+  check), proved for every list: the extremum is `none`
+  exactly on the empty list and a returned extremum is an
+  element bounding every element (`algoMin_spec`,
+  `algoMax_spec`); the adjacent check decides pairwise
+  sortedness exactly (`isSortedCheck_iff`), the same
+  sortedness the bound-search and merge-sort theorems
+  consume. Extremum index/tie position
+  (`algo_min_index` / `algo_max_index`) is not modelled;
+  generic element type and `Vec` layout stay pinned by
+  `check_algo_linkage.py` extremum cases and the golden
+  lines. Source: Knuth, TAoCP vol. 3, §5.3.3. Not a
+  whole-language claim, limitations stays, no `sorry`.
+
 - Formal core: prefix sums and range sum ∀-theorems — an
   `AlgoPrefix` model in `tests/formal/lean/XPhageCore.lean`
   of `algo_prefix_sum_int` (exclusive scan with total
