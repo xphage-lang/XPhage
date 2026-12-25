@@ -25,6 +25,31 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: Floyd-Warshall k-loop ∀-theorems — an
+  `AlgoFloyd` model in `tests/formal/lean/XPhageCore.lean`
+  of `graph_floyd_warshall`'s intermediate-node loop as
+  the simultaneous-update recurrence (`fw E k i j`: table
+  after intermediates `0..k-1`; surface in-place aliasing
+  within an iteration, which only differs once a diagonal
+  is negative, stays pinned by `check_algo_linkage.py`).
+  Specification by intermediate nodes (`MidPath E k i j c`:
+  walk cost `c`, intermediates `< k`): proved for every
+  edge list that finite entries are `MidPath` costs
+  (`fw_achievable`) and, with no negative diagonal at
+  level `k`, at most every `MidPath` cost
+  (`fw_le_of_midPath` via `fw_split_le` — the bound is
+  false with a negative cycle, looping beats the table,
+  which is what the diagonal check detects). At `k = n`
+  with endpoints below `n` and no negative diagonal, each
+  row is stable, achievable, optimal, `none` exactly when
+  unreachable (`fw_spec`); a negative diagonal is a
+  negative closed walk and a negative closed walk below
+  `n` forces some diagonal negative
+  (`fw_diag_neg_of_negCycle`), matching the surface
+  `none` condition both ways (Floyd, CACM 5(6), 1962;
+  Warshall, JACM 9(1), 1962). Not a whole-language claim,
+  limitations stays, no `sorry`.
+
 - Formal core: Dijkstra frontier process ∀-theorems — an
   `AlgoDijkstra` model in `tests/formal/lean/XPhageCore.lean`
   of `graph_dijkstra`'s heap frontier, abstracted to its

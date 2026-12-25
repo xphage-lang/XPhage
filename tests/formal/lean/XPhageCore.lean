@@ -56765,11 +56765,11 @@ theorem parser_progress {fuel : Nat}
    the converse detection direction (relaxable after `n - 1`
    rounds, or stability by round `n - 1`, implies a negative
    cycle / no negative cycle) rests on the simple-path length
-   bound; the A* binary-heap frontier, A* parent
-   reconstruction and the Floyd-Warshall intermediate-node
-   loop are likewise unmodelled (the Dijkstra frontier
-   process is modelled in `AlgoDijkstra` below).  Those
-   parts are pinned by
+   bound; the A* binary-heap frontier and A* parent
+   reconstruction are likewise unmodelled (the Dijkstra
+   frontier process is modelled in `AlgoDijkstra` below
+   and the Floyd-Warshall intermediate-node loop in
+   `AlgoFloyd`).  Those parts are pinned by
    tests/formal/check_algo_linkage.py against an independent
    specification oracle.  Dijkstra/A*/Floyd enter as
    specification corollaries of the same table: non-negative
@@ -59529,5 +59529,522 @@ example : dijkstra goldenEdges 0 4 = none := by decide
 example : dijkstra goldenEdges 0 0 = some 0 := by decide
 
 end AlgoDijkstra
+
+/- ── Algo stdlib model: Floyd-Warshall k-loop ────────────────
+
+   The `AlgoSP` section above proved the all-pairs
+   specification row by row with the Floyd-Warshall
+   intermediate-node loop unmodelled.  This section models
+   that loop.  Correspondence with `graph_floyd_warshall`
+   in library/algo/algo.xh: the surface initialises the
+   diagonal to `0` and each direct edge (cheapest parallel
+   edge wins), then for `k` from `0` to `n - 1` relaxes
+   every `i, j` through `k`, and returns `none` iff some
+   diagonal entry went negative.  The model is the same
+   recurrence read functionally: `fw E k i j` is the table
+   after intermediates `0 .. k - 1` have been allowed,
+   `fw E 0` the initialisation (diagonal `0`, cheapest
+   direct edge), and `fw E (k + 1) i j` the minimum of
+   `fw E k i j` and `fw E k i k + fw E k k j`.  The surface
+   updates in place; within iteration `k` it reads
+   `dist[i][k]` once per row and `dist[k][j]` per column,
+   which can already include this iteration's updates when
+   `dist[k][k] < 0` -- exactly the negative-cycle case the
+   surface then reports as `none`.  The simultaneous-update
+   recurrence here is the textbook form; the in-place
+   aliasing and the exact surface table are pinned by
+   tests/formal/check_algo_linkage.py against the surface.
+   Out-of-range neighbours panic by name on the surface;
+   here the node bound is a hypothesis (`∀ e ∈ E,
+   e.1 < n ∧ e.2.1 < n`) where the final theorem needs it.
+
+   The specification is by intermediate nodes:
+   `MidPath E k i j c` is a walk from `i` to `j` of cost
+   `c` whose intermediate nodes are all `< k` (built from
+   the empty walk, a direct edge, weakening `k`, and
+   splitting at an intermediate node `< k`).  Proved for
+   every edge list: a finite `fw E k i j` entry is a
+   `MidPath E k` cost (`fw_achievable`), and `fw E k i j`
+   is at most every `MidPath E k` cost (`fw_le_of_midPath`,
+   via the split bound `fw_split_le`), so each table is
+   exactly the cheapest walk through intermediates `< k`
+   -- the upper bound needs no negative diagonal at level
+   `k`, as on the surface: with a negative cycle, walks
+   through intermediates `< k` can beat every table entry
+   by looping, which is exactly what the diagonal check
+   detects.  At `k = n` with all endpoints `< n` and no
+   negative diagonal, every walk is a `MidPath E n`
+   (`midPath_of_wpath`), so each row is the single-source
+   specification: finite entries achievable and optimal,
+   `none` exactly when unreachable, and the row is
+   `Stable` -- the same specification `bf_stable_spec`
+   and `dijkstra_process_spec` give, by the
+   intermediate-node loop (`fw_spec`).  A negative
+   diagonal entry is a negative closed walk
+   (`fw_diag_neg`), and a negative closed walk below `n`
+   forces some diagonal entry negative
+   (`fw_diag_neg_of_negCycle`), matching the surface's
+   `none` condition in both directions at the model
+   level.
+   Sources: Floyd, "Algorithm 97: Shortest path", CACM
+   5(6), 1962; Warshall, "A theorem on boolean matrices",
+   JACM 9(1), 1962.  The model and proofs are this
+   project's own. -/
+
+namespace AlgoFloyd
+
+open AlgoSP
+
+/-- Cheapest direct edge `i → j` in `E`, if any: the
+    surface initialisation keeps the minimum parallel
+    edge. -/
+def directMin (E : List Edge) (i j : Nat) : Option Int :=
+  (E.filter (fun e => decide (e.1 = i ∧ e.2.1 = j))).foldr
+    (fun e acc => minOpt (some e.2.2) acc) none
+
+theorem directMin_some {E : List Edge} {i j : Nat} {z : Int}
+    (h : directMin E i j = some z) : (i, j, z) ∈ E := by
+  unfold directMin at h
+  induction E with
+  | nil => simp at h
+  | cons e E ih =>
+      simp only [List.filter_cons] at h
+      by_cases he : decide (e.1 = i ∧ e.2.1 = j) = true
+      · rw [ite_eq_left he] at h
+        simp only [List.foldr_cons] at h
+        rcases minOpt_eq_some h with h' | h'
+        · injection h' with h'
+          have he' : e.1 = i ∧ e.2.1 = j := by
+            simpa using he
+          have : e = (i, j, z) := by
+            obtain ⟨a, b, w⟩ := e
+            simp only [] at he' h'
+            rw [he'.1, he'.2, h']
+          rw [← this]
+          exact List.mem_cons_self
+        · exact List.mem_cons_of_mem _ (ih h')
+      · rw [ite_eq_right he] at h
+        exact List.mem_cons_of_mem _ (ih h)
+
+theorem directMin_le {E : List Edge} {i j : Nat} {w : Int}
+    (h : (i, j, w) ∈ E) :
+    ∃ z, directMin E i j = some z ∧ z ≤ w := by
+  unfold directMin
+  induction E with
+  | nil => simp at h
+  | cons e E ih =>
+      simp only [List.filter_cons]
+      by_cases he : decide (e.1 = i ∧ e.2.1 = j) = true
+      · rw [ite_eq_left he]
+        simp only [List.foldr_cons]
+        cases h with
+        | head =>
+            obtain ⟨z, hz, hle⟩ := minOpt_le_left
+              (b := (E.filter
+                (fun e => decide (e.1 = i ∧ e.2.1 = j))).foldr
+                (fun e acc => minOpt (some e.2.2) acc) none)
+              (x := w)
+            exact ⟨z, hz, hle⟩
+        | tail _ h =>
+            obtain ⟨z, hz, hle⟩ := ih h
+            obtain ⟨z', hz', hle'⟩ := minOpt_le_right
+              (a := some e.2.2) (y := z)
+            exact ⟨z', by rw [hz]; exact hz', by omega⟩
+      · rw [ite_eq_right he]
+        cases h with
+        | head =>
+            exfalso
+            apply he
+            simp
+        | tail _ h => exact ih h
+
+/-- The Floyd-Warshall table after allowing intermediate
+    nodes `0 .. k - 1`. -/
+def fw (E : List Edge) : Nat → Nat → Nat → Option Int
+  | 0, i, j =>
+      minOpt (if i = j then some 0 else none) (directMin E i j)
+  | k + 1, i, j =>
+      minOpt (fw E k i j)
+        ((fw E k i k).bind (fun a =>
+          (fw E k k j).map (fun b => a + b)))
+
+/-- A walk from `i` to `j` of cost `c` whose intermediate
+    nodes are all `< k`. -/
+inductive MidPath (E : List Edge) : Nat → Nat → Nat → Int → Prop where
+  | refl (k i : Nat) : MidPath E k i i 0
+  | edge {i j : Nat} {w : Int} :
+      (i, j, w) ∈ E → MidPath E 0 i j w
+  | mono {k i j : Nat} {c : Int} :
+      MidPath E k i j c → MidPath E (k + 1) i j c
+  | split {k i j m : Nat} {c₁ c₂ : Int} :
+      MidPath E k i m c₁ → MidPath E k m j c₂ → m < k →
+      MidPath E k i j (c₁ + c₂)
+
+theorem MidPath.mono_le {E : List Edge} {k k' i j : Nat}
+    {c : Int} (h : MidPath E k i j c) (hkk : k ≤ k') :
+    MidPath E k' i j c := by
+  obtain ⟨t, rfl⟩ := Nat.le.dest hkk
+  induction t with
+  | zero => simpa using h
+  | succ t ih =>
+      rw [show k + (t + 1) = (k + t) + 1 from by omega]
+      exact MidPath.mono (ih (Nat.le_add_right k t))
+
+theorem MidPath.toWPath {E : List Edge} {k i j : Nat}
+    {c : Int} (h : MidPath E k i j c) :
+    ∃ len, WPath E i j c len := by
+  induction h with
+  | refl => exact ⟨0, WPath.refl _⟩
+  | edge he =>
+      exact ⟨1, by simpa using WPath.step (WPath.refl _) he⟩
+  | mono _ ih => exact ih
+  | split _ _ _ ih₁ ih₂ =>
+      obtain ⟨k₁, h₁⟩ := ih₁
+      obtain ⟨k₂, h₂⟩ := ih₂
+      exact ⟨k₁ + k₂, h₁.append h₂⟩
+
+/-- Every walk whose edges stay below `n` is a `MidPath`
+    through intermediates `< n` (for a start below `n`):
+    append one edge at a time, splitting at its tail. -/
+theorem midPath_of_wpath {E : List Edge} {n : Nat}
+    (hE : ∀ e ∈ E, e.1 < n ∧ e.2.1 < n) :
+    ∀ {i j : Nat} {c : Int} {k : Nat},
+      WPath E i j c k → i < n → MidPath E n i j c := by
+  intro i j c k h
+  induction h with
+  | refl => intro _; exact MidPath.refl n _
+  | step hpath he ih =>
+      intro hi
+      rename_i b c' cost kk w
+      have hb : b < n := (hE _ he).1
+      have h1 : MidPath E n _ b cost := ih hi
+      have h2 : MidPath E n b c' w :=
+        (MidPath.edge he).mono_le (Nat.zero_le n)
+      have h := MidPath.split h1 h2 hb
+      simpa using h
+
+theorem fw_achievable {E : List Edge} :
+    ∀ (k i j : Nat) (z : Int),
+      fw E k i j = some z → MidPath E k i j z := by
+  intro k
+  induction k with
+  | zero =>
+      intro i j z h
+      simp only [fw] at h
+      rcases minOpt_eq_some h with h' | h'
+      · by_cases hij : i = j
+        · rw [ite_eq_left hij] at h'
+          injection h' with h'
+          rw [← hij, ← h']
+          exact MidPath.refl 0 i
+        · rw [ite_eq_right hij] at h'
+          simp at h'
+      · exact MidPath.edge (directMin_some h')
+  | succ k ih =>
+      intro i j z h
+      simp only [fw] at h
+      rcases minOpt_eq_some h with h' | h'
+      · exact (ih i j z h').mono_le (Nat.le_succ k)
+      · cases h1 : fw E k i k with
+        | none => simp [h1] at h'
+        | some a =>
+            cases h2 : fw E k k j with
+            | none => simp [h1, h2] at h'
+            | some b =>
+                simp only [h1, h2, Option.bind_some,
+                  Option.map_some, Option.some.injEq] at h'
+                rw [← h']
+                exact MidPath.split
+                  ((ih i k a h1).mono_le (Nat.le_succ k))
+                  ((ih k j b h2).mono_le (Nat.le_succ k))
+                  (Nat.lt_succ_self k)
+
+/-- Allowing one more intermediate never raises an entry. -/
+theorem fw_succ_le {E : List Edge} {k i j : Nat} {z : Int}
+    (h : fw E k i j = some z) :
+    ∃ z', fw E (k + 1) i j = some z' ∧ z' ≤ z := by
+  simp only [fw]
+  rw [h]
+  exact minOpt_le_left
+
+theorem fw_mono_le {E : List Edge} {k k' i j : Nat}
+    {z : Int} (h : fw E k i j = some z) (hkk : k ≤ k') :
+    ∃ z', fw E k' i j = some z' ∧ z' ≤ z := by
+  obtain ⟨t, rfl⟩ := Nat.le.dest hkk
+  induction t with
+  | zero => exact ⟨z, h, Int.le_refl z⟩
+  | succ t ih =>
+      obtain ⟨z', hz', hle⟩ := ih (Nat.le_add_right k t)
+      obtain ⟨z'', hz'', hle'⟩ := fw_succ_le hz'
+      exact ⟨z'', by
+        rwa [show k + (t + 1) = (k + t) + 1 from by omega],
+        by omega⟩
+
+/-- The diagonal is always finite and at most `0` (the
+    empty walk). -/
+theorem fw_diag_le_zero {E : List Edge} :
+    ∀ (k i : Nat), ∃ z, fw E k i i = some z ∧ z ≤ 0 := by
+  intro k
+  induction k with
+  | zero =>
+      intro i
+      simp only [fw]
+      exact minOpt_le_left
+  | succ k ih =>
+      intro i
+      obtain ⟨z, hz, hle⟩ := ih i
+      obtain ⟨z', hz', hle'⟩ := fw_succ_le hz
+      exact ⟨z', hz', by omega⟩
+
+/-- No negative diagonal at level `k`. -/
+def DiagNonneg (E : List Edge) (k : Nat) : Prop :=
+  ∀ x z, fw E k x x = some z → 0 ≤ z
+
+theorem diagNonneg_of_le {E : List Edge} {k K : Nat}
+    (h : DiagNonneg E K) (hk : k ≤ K) : DiagNonneg E k := by
+  intro x z hz
+  obtain ⟨z', hz', hle⟩ := fw_mono_le hz hk
+  have := h x z' hz'
+  omega
+
+/-- One recurrence step, case form: the entry is the old
+    entry or a split through the new intermediate `k`. -/
+theorem fw_succ_cases {E : List Edge} {k i j : Nat}
+    {z : Int} (h : fw E (k + 1) i j = some z) :
+    fw E k i j = some z ∨
+      ∃ a b, fw E k i k = some a ∧ fw E k k j = some b ∧
+        z = a + b := by
+  simp only [fw] at h
+  rcases minOpt_eq_some h with h' | h'
+  · exact Or.inl h'
+  · cases h1 : fw E k i k with
+    | none => simp [h1] at h'
+    | some a =>
+        cases h2 : fw E k k j with
+        | none => simp [h1, h2] at h'
+        | some b =>
+            simp only [h1, h2, Option.bind_some,
+              Option.map_some, Option.some.injEq] at h'
+            exact Or.inr ⟨a, b, rfl, rfl, h'.symm⟩
+
+/-- Bounding one recurrence step from either side. -/
+theorem fw_succ_le_of {E : List Edge} {k i j : Nat}
+    {B : Int}
+    (h : (∃ z, fw E k i j = some z ∧ z ≤ B) ∨
+      ∃ a b, fw E k i k = some a ∧ fw E k k j = some b ∧
+        a + b ≤ B) :
+    ∃ z, fw E (k + 1) i j = some z ∧ z ≤ B := by
+  simp only [fw]
+  cases h with
+  | inl h =>
+      obtain ⟨z, hz, hle⟩ := h
+      rw [hz]
+      obtain ⟨z', hz', hle'⟩ := minOpt_le_left
+        (b := (fw E k i k).bind (fun a =>
+          (fw E k k j).map (fun b => a + b))) (x := z)
+      exact ⟨z', hz', by omega⟩
+  | inr h =>
+      obtain ⟨a, b, ha, hb, hle⟩ := h
+      have hbind : (fw E k i k).bind (fun x =>
+          (fw E k k j).map (fun y => x + y)) =
+          some (a + b) := by
+        rw [ha, hb]; rfl
+      rw [hbind]
+      obtain ⟨z, hz, hle'⟩ := minOpt_le_right
+        (a := fw E k i j) (y := a + b)
+      exact ⟨z, hz, by omega⟩
+
+/-- Splitting at an intermediate `m < k` bounds the table,
+    provided no diagonal at level `k` is negative (with a
+    negative cycle the bound is false: looping through
+    intermediates `< k` beats the table, which is what
+    the surface diagonal check detects). -/
+theorem fw_split_le {E : List Edge} :
+    ∀ (k i j m : Nat) (a b : Int),
+      DiagNonneg E k → m < k →
+      fw E k i m = some a → fw E k m j = some b →
+      ∃ z, fw E k i j = some z ∧ z ≤ a + b := by
+  intro k
+  induction k with
+  | zero => intro i j m a b _ hm; omega
+  | succ k ih =>
+      intro i j m a b hdiag hm h1 h2
+      have hdiagk : DiagNonneg E k :=
+        diagNonneg_of_le hdiag (Nat.le_succ k)
+      by_cases hmk : m = k
+      · have h1 : fw E (k + 1) i k = some a := hmk ▸ h1
+        have h2 : fw E (k + 1) k j = some b := hmk ▸ h2
+        -- Descend both entries to level `k`: splitting
+        -- through `k` itself only adds the diagonal.
+        obtain ⟨a', ha', hle1⟩ :
+            ∃ a', fw E k i k = some a' ∧ a' ≤ a := by
+          cases fw_succ_cases h1 with
+          | inl h => exact ⟨a, h, Int.le_refl a⟩
+          | inr h =>
+              obtain ⟨x, y, hx, hy, rfl⟩ := h
+              have hy0 : 0 ≤ y := hdiagk k y hy
+              exact ⟨x, hx, by omega⟩
+        obtain ⟨b', hb', hle2⟩ :
+            ∃ b', fw E k k j = some b' ∧ b' ≤ b := by
+          cases fw_succ_cases h2 with
+          | inl h => exact ⟨b, h, Int.le_refl b⟩
+          | inr h =>
+              obtain ⟨x, y, hx, hy, rfl⟩ := h
+              have hx0 : 0 ≤ x := hdiagk k x hx
+              exact ⟨y, hy, by omega⟩
+        exact fw_succ_le_of (Or.inr
+          ⟨a', b', ha', hb', by omega⟩)
+      · have hm' : m < k := by omega
+        cases fw_succ_cases h1 with
+        | inl h1 =>
+            cases fw_succ_cases h2 with
+            | inl h2 =>
+                obtain ⟨z, hz, hle⟩ :=
+                  ih i j m a b hdiagk hm' h1 h2
+                exact fw_succ_le_of (Or.inl ⟨z, hz, hle⟩)
+            | inr h2 =>
+                obtain ⟨x, y, hx, hy, rfl⟩ := h2
+                obtain ⟨z, hz, hle⟩ :=
+                  ih i k m a x hdiagk hm' h1 hx
+                exact fw_succ_le_of (Or.inr
+                  ⟨z, y, hz, hy, by omega⟩)
+        | inr h1 =>
+            obtain ⟨x, y, hx, hy, rfl⟩ := h1
+            cases fw_succ_cases h2 with
+            | inl h2 =>
+                obtain ⟨z, hz, hle⟩ :=
+                  ih k j m y b hdiagk hm' hy h2
+                exact fw_succ_le_of (Or.inr
+                  ⟨x, z, hx, hz, by omega⟩)
+            | inr h2 =>
+                obtain ⟨x', y', hx', hy', rfl⟩ := h2
+                obtain ⟨z, hz, hle⟩ :=
+                  ih k k m y x' hdiagk hm' hy hx'
+                have hz0 : 0 ≤ z := hdiagk k z hz
+                exact fw_succ_le_of (Or.inr
+                  ⟨x, y', hx, hy', by omega⟩)
+
+theorem fw_le_of_midPath {E : List Edge} {k i j : Nat}
+    {c : Int} (hdiag : DiagNonneg E k)
+    (h : MidPath E k i j c) :
+    ∃ z, fw E k i j = some z ∧ z ≤ c := by
+  induction h with
+  | refl k i => exact fw_diag_le_zero k i
+  | edge he =>
+      obtain ⟨z, hz, hle⟩ := directMin_le he
+      simp only [fw]
+      rw [hz]
+      obtain ⟨z', hz', hle'⟩ := minOpt_le_right
+      exact ⟨z', hz', by omega⟩
+  | mono h ih =>
+      obtain ⟨z, hz, hle⟩ := ih (diagNonneg_of_le hdiag
+        (Nat.le_succ _))
+      obtain ⟨z', hz', hle'⟩ := fw_succ_le hz
+      exact ⟨z', hz', by omega⟩
+  | split _ _ hm ih₁ ih₂ =>
+      obtain ⟨a, ha, hle1⟩ := ih₁ hdiag
+      obtain ⟨b, hb, hle2⟩ := ih₂ hdiag
+      obtain ⟨z, hz, hle⟩ :=
+        fw_split_le _ _ _ _ a b hdiag hm ha hb
+      exact ⟨z, hz, by omega⟩
+
+/-- Floyd-Warshall row specification at `k = n`: with all
+    endpoints below `n` and no negative diagonal, row `i`
+    (for `i < n`) is stable, achievable, optimal at finite
+    entries, and `none` exactly when unreachable. -/
+theorem fw_spec {E : List Edge} {n i : Nat}
+    (hE : ∀ e ∈ E, e.1 < n ∧ e.2.1 < n) (hi : i < n)
+    (hdiag : DiagNonneg E n) :
+    Stable E (fw E n i) ∧ Achievable E i (fw E n i) ∧
+    (∀ v z, fw E n i v = some z →
+      ∀ c k, WPath E i v c k → z ≤ c) ∧
+    (∀ v, fw E n i v = none ↔ ∀ c k, ¬ WPath E i v c k) := by
+  have hach : Achievable E i (fw E n i) := by
+    intro v z hz
+    exact (fw_achievable n i v z hz).toWPath
+  refine ⟨?_, hach, ?_, ?_⟩
+  · intro e he x hx
+    have hmid : MidPath E n i e.1 x := fw_achievable n i e.1 x hx
+    have he' : (e.1, e.2.1, e.2.2) ∈ E := by
+      obtain ⟨a, b, w⟩ := e
+      exact he
+    have hedge : MidPath E n e.1 e.2.1 e.2.2 :=
+      (MidPath.edge he').mono_le (Nat.zero_le n)
+    obtain ⟨z, hz, hle⟩ := fw_le_of_midPath hdiag
+      (MidPath.split hmid hedge (hE e he).1)
+    exact ⟨z, hz, hle⟩
+  · intro v z hz c k hpath
+    obtain ⟨z', hz', hle⟩ := fw_le_of_midPath hdiag
+      (midPath_of_wpath hE hpath hi)
+    rw [hz] at hz'
+    injection hz' with hz'
+    omega
+  · intro v
+    constructor
+    · intro hz c k hpath
+      obtain ⟨z, hz', -⟩ := fw_le_of_midPath hdiag
+        (midPath_of_wpath hE hpath hi)
+      rw [hz] at hz'
+      simp at hz'
+    · intro hpath
+      cases hz : fw E n i v with
+      | none => rfl
+      | some z =>
+          obtain ⟨k, hk⟩ := hach v z hz
+          exact absurd hk (hpath z k)
+
+/-- A negative diagonal entry is a negative closed walk:
+    the surface's `none` answer is sound. -/
+theorem fw_diag_neg {E : List Edge} {n i : Nat} {z : Int}
+    (h : fw E n i i = some z) (_hz : z < 0) :
+    ∃ k, WPath E i i z k := by
+  exact (fw_achievable n i i z h).toWPath
+
+/-- A negative closed walk below `n` forces some diagonal
+    entry negative: the surface's `none` answer is
+    complete.  Otherwise every row would be optimal
+    (`fw_spec`), bounding the iterated cycle below. -/
+theorem fw_diag_neg_of_negCycle {E : List Edge} {n u : Nat}
+    (hE : ∀ e ∈ E, e.1 < n ∧ e.2.1 < n) (hu : u < n)
+    {cyc : Int} {k₂ : Nat} (hcyc : WPath E u u cyc k₂)
+    (hneg : cyc < 0) :
+    ∃ x z, x < n ∧ fw E n x x = some z ∧ z < 0 := by
+  by_cases hdiag : DiagNonneg E n
+  · exfalso
+    obtain ⟨-, -, hopt, -⟩ := fw_spec hE hu hdiag
+    obtain ⟨z, hz, -⟩ := fw_diag_le_zero n u
+    obtain ⟨m, hm⟩ := exists_iter_lt (c₁ := 0) (B := z) hneg
+    have hpath := path_iter_cycle (WPath.refl u) hcyc m
+    have hle := hopt u z hz _ _ hpath
+    omega
+  · -- Some diagonal entry is negative.
+    obtain ⟨x, z, hz, hzneg⟩ :
+        ∃ x z, fw E n x x = some z ∧ z < 0 := by
+      refine Classical.byContradiction (fun hcon => hdiag ?_)
+      intro x z hz
+      by_cases hz0 : 0 ≤ z
+      · exact hz0
+      · exfalso
+        exact hcon ⟨x, z, hz, by omega⟩
+    by_cases hx : x < n
+    · exact ⟨x, z, hx, hz, hzneg⟩
+    · exfalso
+      -- Above `n` the diagonal is the empty walk or a
+      -- self-loop, and self-loops stay below `n`.
+      obtain ⟨k, hk⟩ := fw_diag_neg hz hzneg
+      cases hk with
+      | refl => omega
+      | step hpath he =>
+          have hxn := (hE _ he).2
+          dsimp only at hxn
+          omega
+
+-- Golden graph from `AlgoSP`: row 0 is [0, 3, 1, 4, none].
+example : fw goldenEdges 5 0 3 = some 4 := by decide
+example : fw goldenEdges 5 0 1 = some 3 := by decide
+example : fw goldenEdges 5 0 4 = none := by decide
+example : fw goldenEdges 5 2 3 = some 3 := by decide
+
+end AlgoFloyd
 
 end XPhageCore

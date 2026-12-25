@@ -22,7 +22,10 @@ component (AlgoMST) and the Prim frontier process itself
 -- cheapest crossing edge each step, optimum tree extending
 the accepted edges throughout (AlgoPrim) and the Dijkstra
 frontier process -- extract-min settling, settled nodes
-optimal throughout (AlgoDijkstra), for
+optimal throughout (AlgoDijkstra) and the Floyd-Warshall
+intermediate-node loop -- table entries exactly the
+cheapest walks through intermediates below k, diagonal
+negativity matching negative cycles (AlgoFloyd), for
 functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program
