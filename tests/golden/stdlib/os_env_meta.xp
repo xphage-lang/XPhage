@@ -1,0 +1,140 @@
+~link "os"
+
+// os/io: the self-hosted-driver surface -- environment removal,
+// terminal detection, PATH lookup, file metadata (mtime,
+// symlink, executable, canonical path) and unique temp
+// directories. Machine-dependent values are asserted as exact
+// invariants; error kinds and lookup results are exact.
+// Self-contained: creates xp_golden_envmeta/ under the working
+// directory and removes everything it created before exiting.
+// The harness runs this with stdin from /dev/null and stdout /
+// stderr captured through pipes, so all three tty checks are
+// exactly false.
+
+pulse show_b(label: str, r: Result<bool, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok {v}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+pulse show_o(label: str, o: Option<str>) {
+    probe o {
+        diverge Option.Some(v) -> beam f"{label} some [{v}]"
+        diverge Option.None -> beam f"{label} none"
+    }
+}
+
+pulse main() {
+    atom root = "xp_golden_envmeta"
+    atom slash = "/"
+    atom tool_suffix = "/tool.sh"
+    io_remove_all(root)
+    io_mkdir_all(root + "/sub")
+    io_write(root + "/a.xp", "pulse a() {}\n")
+    io_write(root + "/tool.sh", "#!/bin/sh\nexit 0\n")
+    io_write(root + "/plain.txt", "not a program\n")
+    os_exec("chmod +x " + root + "/tool.sh")
+    os_exec("ln -s a.xp " + root + "/link.xp")
+
+    // ---- environment removal: set -> remove -> gone -> remove again
+    atom key = "XPHAGE_GOLDEN_ENV_REMOVE"
+    os_env_set(key, "present")
+    beam f"env_before {os_env_has(key)}"
+    show_b("env_remove", os_env_remove(key))
+    beam f"env_after {os_env_has(key)}"
+    show_o("env_get_after", os_env_get(key))
+    show_b("env_remove_again", os_env_remove(key))
+    show_b("env_remove_badkey", os_env_remove("BAD=KEY"))
+    show_b("env_remove_emptykey", os_env_remove(""))
+
+    // ---- terminal detection (piped harness: all false)
+    beam f"tty stdin {os_stdin_is_tty()} stdout {os_stdout_is_tty()} stderr {os_stderr_is_tty()}"
+
+    // ---- metadata: mtime / symlink / executable / canonical
+    probe io_mtime_ms(root + "/a.xp") {
+        diverge Result.Ok(ms) -> beam f"mtime_positive {ms > 0} mtime_not_future {ms <= os_time_ms() + 60000}"
+        diverge Result.Err(e) -> beam f"mtime err {e.kind}"
+    }
+    probe io_mtime_ms(root + "/link.xp") {
+        diverge Result.Ok(ms) -> {
+            probe io_mtime_ms(root + "/a.xp") {
+                diverge Result.Ok(ms2) -> beam f"mtime_link_follows {ms == ms2}"
+                diverge Result.Err(e) -> beam f"mtime_target err {e.kind}"
+            }
+        }
+        diverge Result.Err(e) -> beam f"mtime_link err {e.kind}"
+    }
+    probe io_mtime_ms(root + "/nope.xp") {
+        diverge Result.Ok(ms) -> beam "mtime_missing ok"
+        diverge Result.Err(e) -> beam f"mtime_missing err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+    atom link_p = root + "/link.xp"
+    atom file_p = root + "/a.xp"
+    atom nope_p = root + "/nope.xp"
+    atom tool_p = root + "/tool.sh"
+    atom plain_p = root + "/plain.txt"
+    atom nope2_p = root + "/nope"
+    beam f"is_symlink link {io_is_symlink(link_p)} file {io_is_symlink(file_p)} missing {io_is_symlink(nope_p)}"
+    beam f"is_executable tool {io_is_executable(tool_p)} plain {io_is_executable(plain_p)} missing {io_is_executable(nope2_p)}"
+    probe io_canonical_path(root + "/sub/../a.xp") {
+        diverge Result.Ok(c1) -> {
+            probe io_canonical_path(root + "/link.xp") {
+                diverge Result.Ok(c2) -> beam f"canonical_same {c1 == c2} canonical_abs {str_starts_with(c1, slash)} canonical_name {path_basename(c1)}"
+                diverge Result.Err(e) -> beam f"canonical_link err {e.kind}"
+            }
+        }
+        diverge Result.Err(e) -> beam f"canonical err {e.kind}"
+    }
+    probe io_canonical_path(root + "/nope.xp") {
+        diverge Result.Ok(c) -> beam "canonical_missing ok"
+        diverge Result.Err(e) -> beam f"canonical_missing err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+
+    // ---- unique temp directories
+    probe io_make_temp_dir() {
+        diverge Result.Ok(d1) -> {
+            probe io_make_temp_dir() {
+                diverge Result.Ok(d2) -> {
+                    beam f"tempdir_is_dir {io_is_dir(d1)} tempdir_distinct {d1 != d2} tempdir_under_temp {str_starts_with(d1, io_temp_dir())}"
+                    io_write(d1 + "/scratch.txt", "x")
+                    atom scratch_p = d1 + "/scratch.txt"
+                    beam f"tempdir_writable {io_exists(scratch_p)}"
+                    io_remove_all(d1)
+                    io_remove_all(d2)
+                    beam f"tempdir_cleaned {io_exists(d1) == false && io_exists(d2) == false}"
+                }
+                diverge Result.Err(e) -> beam f"tempdir2 err {e.kind}"
+            }
+        }
+        diverge Result.Err(e) -> beam f"tempdir err {e.kind}"
+    }
+
+    // ---- PATH lookup against a controlled PATH
+    shadow saved_path = ""
+    probe os_env_get("PATH") {
+        diverge Option.Some(p) -> { saved_path = p }
+        diverge Option.None -> { saved_path = "" }
+    }
+    probe os_cwd() {
+        diverge Result.Ok(cwd) -> {
+            atom bindir = cwd + "/" + root
+            os_env_set("PATH", bindir + ":/definitely_not_here_zz")
+            probe os_which("tool.sh") {
+                diverge Option.Some(v) -> beam f"which_tool some name {path_basename(v)} under_root {str_ends_with(v, tool_suffix)}"
+                diverge Option.None -> beam "which_tool none"
+            }
+            show_o("which_plain", os_which("plain.txt"))
+            show_o("which_missing", os_which("xp_no_such_tool_zz"))
+            show_o("which_empty", os_which(""))
+            show_o("which_direct", os_which(root + "/tool.sh"))
+            show_o("which_direct_plain", os_which(root + "/plain.txt"))
+            os_env_remove("PATH")
+            show_o("which_no_path", os_which("tool.sh"))
+            os_env_set("PATH", saved_path)
+        }
+        diverge Result.Err(e) -> beam f"cwd err {e.kind}"
+    }
+
+    io_remove_all(root)
+    beam f"cleaned {io_exists(root) == false}"
+}
