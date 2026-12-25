@@ -2225,6 +2225,32 @@ conventions). The model and proofs are this
 project's own. Not a whole-language claim,
 limitations stays, no `sorry`.
 
+### Fuel monotonicity and halt determinism ∀-theorems
+
+Two properties the preservation theorem relies on are
+now mechanized in the same `BackendControl` model.
+Fuel adequacy: a source program (loops and recursive
+calls included) that evaluates to `v` within `fuel`
+evaluates to the same `v` within any larger budget
+`fuel + k` (`cEval_fuel_mono`, with the loop form
+`cWhile_fuel_mono`, by source-fuel induction carrying
+both statements), so preservation is not an artefact
+of one exact fuel count. Halt determinism: the
+machine step is a function, so two runs from one
+state that both halt end in the same state
+(`CSteps_halt_deterministic`); composed with
+preservation, any halting run of a compiled whole
+program ends holding exactly the source value
+(`compileC_result_unique`) -- the result is unique,
+not merely existent. Sources: Leroy, *CACM* 52(7),
+2009 (fuel/adequacy discipline); Pierce, *Types and
+Programming Languages*, 2002, ch. 3 (determinism of
+a functional small-step semantics). Statements and
+proofs are this project's own. Honest scope
+unchanged: the modelled fragment only, not a
+verified compiler, not a whole-language claim,
+limitations stays, no `sorry`.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",
@@ -2423,6 +2449,11 @@ limitations stays, no `sorry`.
   heuristics and node re-expansion; the
   `AlgoAStarReopen` core mechanizes the re-expansion
   process in its own form, no code copied.
+- Pierce, *Types and Programming Languages*, MIT
+  Press, 2002, ch. 3 -- determinism of a functional
+  small-step semantics; the backend halt-determinism
+  core mechanizes that property for the modelled
+  machine in its own form, no code copied.
 - Claessen & Hughes, "QuickCheck: A Lightweight Tool
   for Random Testing of Haskell Programs", *ICFP*
   2000, pp. 268-279 — generated cases judged against
