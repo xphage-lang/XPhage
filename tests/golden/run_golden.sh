@@ -624,6 +624,7 @@ section "stdlib: string (written in XPhage; expected output computed by a Python
 check_file "string: size, shape, search  (57 checks)"                "$DIR/stdlib/string_search.xp"    "$DIR/stdlib/string_search.expected"
 check_file "string: slice/case/trim/split/join/replace/pad (215)"    "$DIR/stdlib/string_transform.xp" "$DIR/stdlib/string_transform.expected"
 check_file "string: parse/format/hex/utf-8 (144 checks)"             "$DIR/stdlib/string_convert.xp"   "$DIR/stdlib/string_convert.expected"
+check_file "string: str_compare/str_hash ordering+hashing, collections sort/search on Vec<str> (37 checks)" "$DIR/stdlib/string_order_hash.xp" "$DIR/stdlib/string_order_hash.expected"
 check_eq "flux (module-level mutable state) under an explicit main; u64 xorshift" "$(run "$DIR/stdlib/flux_state_explicit_main.xp")" "3
 3
 8748534153485358512
