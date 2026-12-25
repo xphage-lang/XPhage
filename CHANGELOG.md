@@ -25,6 +25,27 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: ownership state-machine ∀-theorem — a
+  diagnostic-returning form of the ownership machine
+  (`ownDiagStep`) in `tests/formal/lean/XPhageCore.lean`,
+  proved to accept exactly the steps `semaStep` accepts
+  with the same resulting state, every rejection naming
+  its XP3xxx code (XP3001/XP3002/XP3003/XP3005/XP3006/
+  XP3007/XP3008/XP3020; code 0 for duplicate/unknown
+  binding and ending a non-live borrow, which are not
+  ownership diagnostics). All-inputs soundness for
+  accepted sequences (`ownRun_sound`): aliasing-XOR-
+  mutability throughout, no step of an accepted sequence
+  is a rejection (no use-after-move, double mutable
+  borrow, or write through `ref` at any position), a
+  moved binding's read/move is XP3001, a live binding is
+  readable, and a mutable borrow is unique among live
+  borrows of its origin (RustBelt, POPL 2018; Oxide,
+  arXiv:1903.00982). One binding table only — place
+  paths, branch joins, loop depth, loan origins and
+  regions are the earlier cores; not a whole-language or
+  Rust-level claim, limitations stays, no `sorry`.
+
 - Formal core: ownership analyser linkage — a Lean
   decision table (`ownLinkageTable`, 139 rows) covering
   every combination of the modelled XP3001-XP3021

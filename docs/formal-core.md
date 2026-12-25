@@ -1679,6 +1679,45 @@ analyser refines the model on every input (Leroy, CACM
 2009, is the standard not met), and not a whole-language
 or Rust-level claim; the limitations section stays.
 
+## Ownership state machine: diagnostic ∀-theorem
+
+`ownDiagStep` is the ownership state machine with its
+diagnostic: the same transitions as `semaStep`, but a
+rejection names its code — XP3001 use/move of a moved
+binding, XP3002 borrow conflict, XP3003 write or upgrade
+through a `ref`, XP3005 borrow return of non-parameter
+storage, XP3006 borrowed storage into `own`, XP3007 stored
+borrow, XP3008 move while borrowed, XP3020 write or
+reinitialise while a loan is live. Code 0 marks the
+rejections that are not ownership diagnostics in the real
+analyser either (duplicate declaration, unknown binding,
+ending a borrow that is not live); they are recorded as 0
+rather than dressed as an XP3xxx code.
+
+Proved for all inputs: `ownDiagStep_ok_iff` — the
+diagnostic machine accepts exactly the steps `semaStep`
+accepts, with the same resulting state;
+`ownDiagStep_error_code` — every rejection code is in
+{0, 3001, 3002, 3003, 3005, 3006, 3007, 3008, 3020};
+`ownRun_no_rejected_step` — no step of an accepted
+sequence is a diagnostic rejection, so there is no
+use-after-move, double mutable borrow, or write through
+`ref` at any position; and `ownRun_sound` — from an
+invariant state, an accepted sequence preserves
+aliasing-XOR-mutability (`NoMutAlias`), a mutable borrow
+is unique among live borrows of its origin, a live
+binding is readable, and a moved binding's read or second
+move is rejected as XP3001.
+
+Honest scope: one binding table with live/moved state and
+live borrows. Place paths, branch joins, loop depth, loan
+origins and region inference are the earlier cores, not
+this one, and the C++ analyser is connected to this
+machine only through the decision table above and the
+corpora — not by a refinement proof over all programs.
+Not a whole-language or Rust-level claim; the limitations
+section stays.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",

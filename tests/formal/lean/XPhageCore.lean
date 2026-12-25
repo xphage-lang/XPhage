@@ -49751,7 +49751,8 @@ theorem bfs_golden_reachable : Reachable goldenAdj 0 4 :=
   bfs_start_sound 6 4 (by decide)
 end AlgoGraph
 
-/- ── Ownership linkage: decision table ──
+/- ── Ownership linkage: decision table and
+   diagnostic state machine ──
 
    Research grounding (ideas in XPhage's own form, no code
    copied): Pnueli, Siegel & Singerman, "Translation
@@ -49786,13 +49787,30 @@ end AlgoGraph
    (`flowDiag`, `ownPairDiag`, `storedOk`), so those rows
    are the model, not a transcription of the C++.
 
+   The diagnostic state machine below (`ownDiagStep`) is
+   the same machine as `semaStep` with each rejection
+   naming its XP3xxx code (0 for the rejections that are
+   not ownership diagnostics: duplicate or unknown
+   binding, ending a borrow that is not live).  It is
+   proved to accept exactly the steps `semaStep` accepts,
+   and accepted sequences from an invariant state satisfy
+   the all-inputs soundness statement: aliasing-XOR-
+   mutability throughout, a moved binding's read/move
+   rejected as XP3001 at every position, a live binding
+   readable, and a mutable borrow unique among live
+   borrows of its origin.
+
    Honest scope.  The table is exhaustive over the stated
    finite axes, realised by one generated program shape per
    combination; it is not exhaustive over all programs, and
    shapes reaching the same decision by other routes (deeper
    place paths, generics, closures capturing borrows,
    summaries, multi-file zone crossings) are covered only
-   by the corpora and golden tests.  No whole-language or
+   by the corpora and golden tests.  The state machine
+   models one binding table with live/moved state and live
+   borrows; place paths, branch joins, loop depth, loan
+   origins and region inference are the earlier cores, not
+   this one.  No whole-language or
    Rust-level claim is made; the limitations section
    stays. -/
 
@@ -50025,5 +50043,220 @@ theorem ownLinkageTable_write (q : Qual) :
     ownLinkageLookup ("write:" ++ qualName q ++ ":len") =
       some [] := by
   cases q <;> decide
+
+
+/-- The ownership state machine with its diagnostic: the
+    same transitions as `semaStep`, but a rejection names
+    its code — XP3001 use/move of a moved binding, XP3002
+    borrow conflict, XP3003 write or upgrade through a
+    `ref`, XP3005 borrow return of non-parameter storage,
+    XP3006 borrowed storage into `own`, XP3007 stored
+    borrow, XP3008 move while borrowed, XP3020 write or
+    reinitialise while a loan is live.  Code 0 marks the
+    rejections that are not ownership diagnostics in the
+    real analyser either (duplicate declaration, unknown
+    binding, ending a borrow that is not live): they are
+    name-resolution or internal errors, recorded here as
+    0 rather than dressed as an XP3xxx code. -/
+def ownDiagStep (st : SemaState) : SemaOp → Except Nat SemaState
+  | .declare id qual isParam origin =>
+      if semaLookup st id = none then
+        .ok { st with
+          bindings :=
+            (id, ⟨qual, true, isParam, origin⟩) :: st.bindings }
+      else .error 0
+  | .read id =>
+      match semaLookup st id with
+      | some b => if b.live then .ok st else .error 3001
+      | none => .error 0
+  | .copyPlain id =>
+      match semaLookup st id with
+      | some b => if b.live then .ok st else .error 3001
+      | none => .error 0
+  | .write id =>
+      match semaLookup st id with
+      | some b =>
+          if b.live && b.qual != .ref &&
+              !(anyBorrowOf id st.borrows) then
+            .ok st
+          else
+            .error (if !b.live then 3001
+              else if b.qual = .ref then 3003 else 3020)
+      | none => .error 0
+  | .moveOwn id =>
+      match semaLookup st id with
+      | some b =>
+          if b.live && flowOk .own b.qual &&
+              b.origin = none &&
+              !(anyBorrowOf id st.borrows) then
+            .ok { st with
+              bindings :=
+                (id, { b with live := false }) :: st.bindings }
+          else
+            .error (if !b.live then 3001
+              else if !(flowOk .own b.qual) ||
+                  !(b.origin = none) then 3006
+              else 3008)
+      | none => .error 0
+  | .borrowShared id =>
+      match semaLookup st id with
+      | some b =>
+          if b.live &&
+              !(anyMutBorrowOf (semaOrigin id b) st.borrows) then
+            .ok { st with
+              borrows := (semaOrigin id b, false) :: st.borrows }
+          else .error (if !b.live then 3001 else 3002)
+      | none => .error 0
+  | .borrowMut id =>
+      match semaLookup st id with
+      | some b =>
+          if b.live && flowOk .mutRef b.qual &&
+              !(anyBorrowOf (semaOrigin id b) st.borrows) then
+            .ok { st with
+              borrows := (semaOrigin id b, true) :: st.borrows }
+          else
+            .error (if !b.live then 3001
+              else if !(flowOk .mutRef b.qual) then 3003
+              else 3002)
+      | none => .error 0
+  | .endBorrow origin mutable =>
+      if (origin, mutable) ∈ st.borrows then
+        .ok { st with
+          borrows := st.borrows.erase (origin, mutable) }
+      else .error 0
+  | .returnBorrow id =>
+      match semaLookup st id with
+      | some b =>
+          if b.live && b.isParam &&
+              (b.qual == .ref || b.qual == .mutRef) then
+            .ok st
+          else .error (if !b.live then 3001 else 3005)
+      | none => .error 0
+  | .storeBorrow ty =>
+      if storedOk ty then .ok st else .error 3007
+  | .reinit id =>
+      match semaLookup st id with
+      | some b =>
+          if !(anyBorrowOf id st.borrows) then
+            .ok { st with
+              bindings :=
+                (id, { b with live := true }) :: st.bindings }
+          else .error 3020
+      | none => .error 0
+
+/-- The diagnostic machine accepts exactly the steps the
+    ownership checker accepts, to the same state: the
+    codes are a refinement of the rejection, never a
+    different decision. -/
+theorem ownDiagStep_ok_iff {st st' : SemaState} {op : SemaOp} :
+    ownDiagStep st op = .ok st' ↔ semaStep st op = some st' := by
+  cases op <;>
+    simp only [ownDiagStep, semaStep] <;>
+    split <;> simp_all <;>
+    split <;> simp_all <;>
+    split <;> simp_all
+
+/-- Every rejection code is an ownership code or the
+    recorded non-ownership 0. -/
+theorem ownDiagStep_error_code {st : SemaState} {op : SemaOp}
+    {c : Nat} (h : ownDiagStep st op = .error c) :
+    c ∈ [0, 3001, 3002, 3003, 3005, 3006, 3007, 3008, 3020] := by
+  cases op <;>
+    simp only [ownDiagStep] at h <;>
+    (try split at h) <;> (try simp_all) <;>
+    (try split at h) <;> (try simp_all) <;>
+    (try split at h) <;> (try simp_all) <;>
+    (try split at h) <;> simp_all
+
+/-- A moved binding is rejected, by name, on read and on
+    a second move: use-after-move and double-move are
+    XP3001 in every state, not just in the corpus. -/
+theorem ownDiagStep_moved {st : SemaState} {id : Nat}
+    {b : SemaBinding} (hLook : semaLookup st id = some b)
+    (hMoved : b.live = false) :
+    ownDiagStep st (.read id) = .error 3001 ∧
+    ownDiagStep st (.moveOwn id) = .error 3001 ∧
+    ownDiagStep st (.write id) = .error 3001 ∧
+    ownDiagStep st (.borrowShared id) = .error 3001 ∧
+    ownDiagStep st (.borrowMut id) = .error 3001 := by
+  simp [ownDiagStep, hLook, hMoved]
+
+/-- A live binding can always be read: acceptance never
+    strands a live value. -/
+theorem ownDiagStep_live_read {st : SemaState} {id : Nat}
+    {b : SemaBinding} (hLook : semaLookup st id = some b)
+    (hLive : b.live = true) :
+    ownDiagStep st (.read id) = .ok st := by
+  simp [ownDiagStep, hLook, hLive]
+
+/-- Running a concatenation splits at the join: every
+    step of an accepted sequence was itself accepted from
+    the state the prefix reached. -/
+theorem semaRun_append {ops₁ ops₂ : List SemaOp}
+    {st st' : SemaState}
+    (h : semaRun (ops₁ ++ ops₂) st = some st') :
+    ∃ stMid, semaRun ops₁ st = some stMid ∧
+      semaRun ops₂ stMid = some st' := by
+  induction ops₁ generalizing st with
+  | nil => exact ⟨st, rfl, h⟩
+  | cons op ops₁ ih =>
+      simp only [List.cons_append, semaRun] at h
+      cases hStep : semaStep st op with
+      | none => rw [hStep] at h; cases h
+      | some stNext =>
+          rw [hStep] at h
+          obtain ⟨stMid, hPre, hPost⟩ := ih h
+          exact ⟨stMid, by simp [semaRun, hStep, hPre], hPost⟩
+
+/-- No step of an accepted sequence is a diagnostic
+    rejection: in particular no accepted sequence contains
+    a use-after-move, a second mutable borrow, or a write
+    through a `ref`, at any position. -/
+theorem ownRun_no_rejected_step {pre post : List SemaOp}
+    {op : SemaOp} {st st' : SemaState}
+    (h : semaRun (pre ++ op :: post) st = some st') :
+    ∃ stMid stNext, semaRun pre st = some stMid ∧
+      ownDiagStep stMid op = .ok stNext := by
+  obtain ⟨stMid, hPre, hRest⟩ := semaRun_append h
+  simp only [semaRun] at hRest
+  cases hStep : semaStep stMid op with
+  | none => rw [hStep] at hRest; cases hRest
+  | some stNext =>
+      exact ⟨stMid, stNext, hPre,
+        ownDiagStep_ok_iff.mpr hStep⟩
+
+/-- All-inputs soundness of the ownership state machine.
+    From an invariant state, every accepted sequence ends
+    in a state where aliasing-XOR-mutability holds, every
+    mutable borrow is the only live borrow of its origin,
+    every live binding is readable, and every moved
+    binding's read and second move are XP3001.  What is
+    not modelled is stated in the section header: place
+    paths, branch joins, loop depth, loan origins and
+    regions are the earlier cores. -/
+theorem ownRun_sound (ops : List SemaOp) {st st' : SemaState}
+    (hInv : NoMutAlias st.borrows)
+    (hRun : semaRun ops st = some st') :
+    NoMutAlias st'.borrows ∧
+    (∀ x ∈ st'.borrows, x.2 = true →
+      ∀ y ∈ st'.borrows, y.1 = x.1 → y = x) ∧
+    (∀ (id : Nat) (b : SemaBinding),
+      semaLookup st' id = some b →
+      (b.live = true → ownDiagStep st' (.read id) = .ok st') ∧
+      (b.live = false →
+        ownDiagStep st' (.read id) = .error 3001 ∧
+        ownDiagStep st' (.moveOwn id) = .error 3001)) := by
+  have hInv' := ownRun_preserves ops hInv hRun
+  refine ⟨hInv', ?_, ?_⟩
+  · intro x hx hxMut y hy hyOrigin
+    cases hInv' x hx y hy hyOrigin.symm with
+    | inl h => exact h.symm
+    | inr h => rw [hxMut] at h; cases h.1
+  · intro id b hLook
+    constructor
+    · intro hLive; exact ownDiagStep_live_read hLook hLive
+    · intro hMoved
+      have := ownDiagStep_moved hLook hMoved
+      exact ⟨this.1, this.2.1⟩
 
 end XPhageCore
