@@ -25,6 +25,49 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: minimum spanning forest ∀-theorems — an
+  `AlgoMST` model in `tests/formal/lean/XPhageCore.lean`
+  of `graph_kruskal` / `graph_prim`: undirected
+  connectivity (`Conn`) of an edge list, acyclicity in
+  the path formulation (`Forest`: no edge's endpoints
+  connected by the remaining edges), and Kruskal's fold
+  over the weight-sorted edge list accepting an edge
+  exactly when its endpoints lie in different components
+  of the accepted edges (the surface union-find partition
+  abstracted to accepted-edge connectivity; endpoint
+  tie-break/normalisation and reverse accumulation order
+  abstracted, self-loops rejected since `Conn A a a`).
+  Proved for every sorted edge list: accepted edges are a
+  subset of the input (`kruskal_subset`), form a forest
+  (`kruskal_forest`), span exactly the input's
+  connectivity components (`kruskal_spanning`), and are
+  minimum — no heavier than any spanning forest of the
+  same edge list, with the same edge count
+  (`kruskal_minimal`, via the cut-exchange lemma
+  `exchange_crossing`: a crossing edge of any spanning
+  forest exchanges for the lightest remaining edge
+  preserving forest and connectivity; Kruskal, Proc. AMS
+  7(1), 1956). Prim enters as its specification
+  (`PrimSpec`: forest of start-component edges reaching
+  every node the start reaches; the frontier-heap process
+  itself is not modelled): the Kruskal forest of the
+  start component meets it with optimum weight and edge
+  count, so the Prim optimum equals the Kruskal optimum
+  on the component (`prim_spec_optimal`,
+  `kruskal_componentEdges_primSpec`; Prim, Bell System
+  Technical Journal 36(6), 1957). Honest scope: the
+  named panics (negative node count, out-of-range
+  endpoint) are validity hypotheses, not modelled.
+  `tests/formal/check_algo_linkage.py` now also compares
+  exact surface Kruskal/Prim lines (sort/tie/frontier
+  discipline pinned) against an oracle validating the
+  proved specification per case, including brute-force
+  minimum spanning forest weight by subset enumeration
+  (disconnected forest, tied weights, self-loops,
+  negative weights, duplicates/reversed endpoints,
+  single-node/empty, Prim unreachable nodes). Not a
+  whole-language claim, limitations stays, no `sorry`.
+
 - Formal core: shortest-path ∀-theorems — an `AlgoSP`
   model in `tests/formal/lean/XPhageCore.lean` of
   `graph_dijkstra` / `graph_bellman_ford` /
@@ -70,7 +113,7 @@ of the release notes, not an afterthought.
   the proved specification per case (zero weights, ties,
   unreachable nodes/goals, negative edges, reachable and
   unreachable negative cycles, zero heuristic equalling
-  the Dijkstra cost). MST model remains open. Not a
+  the Dijkstra cost). Not a
   whole-language claim, limitations stays, no `sorry`.
 
 - Formal core: strongly connected components ∀-theorems —
@@ -109,7 +152,6 @@ of the release notes, not an afterthought.
   mutual-reachability classes, partitioning the nodes;
   mutual cycle, DAG singletons, self-loops, two SCCs
   with a bridge, isolated and empty cases included).
-  MST model remains open.
   Not a whole-language claim, limitations stays, no
   `sorry`.
 
@@ -138,7 +180,7 @@ of the release notes, not an afterthought.
   specification per case (permutation, edges forward, or
   an independently detected cycle; self-loop,
   prefix-hidden cycle and duplicate-edge cases included).
-  Dijkstra/Bellman-Ford/Floyd/A*/MST models remain
+  Dijkstra/Bellman-Ford/Floyd/A* models remain
   open. Not a whole-language claim, limitations stays, no
   `sorry`.
 
@@ -158,7 +200,7 @@ of the release notes, not an afterthought.
   exact heapify layouts (both directions) against the loop
   oracle, not only sorted drains. Correctness only; the
   linear-time bound is not mechanized. Dijkstra/
-  Bellman-Ford/Floyd/A*/MST/SCC/topo models remain open.
+  Bellman-Ford/Floyd/A*/SCC/topo models remain open.
   Not a whole-language claim, limitations stays, no
   `sorry`.
 
@@ -196,7 +238,7 @@ of the release notes, not an afterthought.
   textbook-queue oracle, mismatch self-test) plus the golden
   BFS lines. Chosen because completeness was the stated
   remaining gap next to BFS soundness; Dijkstra/Bellman-Ford/
-  Floyd/A*/MST/SCC/topo models remain open. Not a
+  Floyd/A*/SCC/topo models remain open. Not a
   whole-language claim, limitations stays, no `sorry`.
 
 - Formal core: KMP ∀-theorems — a Knuth-Morris-Pratt model

@@ -57281,4 +57281,1024 @@ example : Stable goldenEdges (bf goldenEdges 0 3) := by
 
 end AlgoSP
 
+/- ── Algo stdlib model: minimum spanning forest ───────────
+
+   Correspondence with `graph_kruskal` and `graph_prim` in
+   library/algo/algo.xh.  Kruskal's surface contract: `n`
+   nodes (negative `n` or an out-of-range endpoint panics
+   by name -- validity hypotheses here, not modelled),
+   edges `(u, v, w)` with weights of any sign, sorted by
+   `(weight, min endpoint, max endpoint)`, self-loops
+   skipped, an edge kept exactly when union-find joins two
+   different components, output endpoints normalised
+   smaller-first in processing order; a disconnected graph
+   yields a minimum spanning forest.  The model input `L`
+   is that sorted edge list (`Sorted`: nondecreasing
+   weight; the endpoint tie-break and normalisation are
+   abstracted away and pinned by the linkage oracle), the
+   union-find partition is abstracted to connectivity
+   `Conn` of the accepted edges (the `AlgoUF` partition
+   maintained by the surface has exactly these components;
+   its array layout is not modelled), self-loops are
+   rejected by `Conn A a a` (`kruskalFrom_self_loop`), and
+   accepted edges accumulate in reverse processing order.
+   Proved for every sorted edge list: the accepted edges
+   are a subset of the input (`kruskal_subset`), form a
+   forest in the path formulation -- no accepted edge's
+   endpoints are connected by the other accepted edges
+   (`kruskal_forest`) -- span exactly the input's
+   connectivity components (`kruskal_spanning`: `u, v`
+   connected by accepted edges iff connected by input
+   edges), and are minimum: no heavier than any spanning
+   forest of the same edge list, with the same edge count
+   (`kruskal_minimal`, via the cut-exchange lemma
+   `exchange_crossing` -- a crossing edge of any spanning
+   forest exchanges for the lightest remaining edge
+   preserving forest and connectivity).  Prim's surface
+   contract: one tree grown from `start` over weighted
+   adjacency (both directions added for undirected), the
+   cheapest frontier edge by `(weight, from, to)` taken
+   each step, only `start`'s component covered, returned
+   in addition order.  The frontier-heap process is NOT
+   modelled; Prim enters as its specification
+   (`PrimSpec`: forest of component edges reaching every
+   node `start` reaches), and the Kruskal forest of the
+   component is proved to meet that specification with
+   optimum weight and edge count, so the Prim optimum
+   equals the Kruskal optimum on the component
+   (`prim_spec_optimal`,
+   `kruskal_componentEdges_primSpec`).  The exact surface
+   Kruskal/Prim edge order and tie discipline are pinned
+   by tests/formal/check_algo_linkage.py against an
+   independent oracle that also brute-forces the minimum
+   spanning forest weight by subset enumeration.  Sources:
+   Kruskal, "On the shortest spanning subtree of a graph
+   and the traveling salesman problem", Proc. AMS 7(1),
+   1956; Prim, "Shortest connection networks and some
+   generalizations", Bell System Technical Journal 36(6),
+   1957.  The model and proofs are this project's own. -/
+
+namespace AlgoMST
+
+attribute [local instance] Classical.propDecidable
+
+abbrev Edge := Nat × Nat × Int
+
+def eu (e : Edge) : Nat := e.1
+def ev (e : Edge) : Nat := e.2.1
+def ew (e : Edge) : Int := e.2.2
+
+/-- Undirected connectivity by a walk of `k` edges of `H`
+    (edges usable in either direction). -/
+inductive ConnN (H : List Edge) : Nat → Nat → Nat → Prop where
+  | refl (a : Nat) : ConnN H a a 0
+  | step {a c : Nat} {k : Nat} (b : Nat) (e : Edge) :
+      ConnN H a b k → e ∈ H →
+      ((eu e = b ∧ ev e = c) ∨ (eu e = c ∧ ev e = b)) →
+      ConnN H a c (k + 1)
+
+def Conn (H : List Edge) (a b : Nat) : Prop := ∃ k, ConnN H a b k
+
+theorem conn_refl (H : List Edge) (a : Nat) : Conn H a a :=
+  ⟨0, ConnN.refl a⟩
+
+theorem conn_edge {H : List Edge} {e : Edge} (he : e ∈ H) :
+    Conn H (eu e) (ev e) :=
+  ⟨1, ConnN.step _ _ (ConnN.refl _) he (Or.inl ⟨rfl, rfl⟩)⟩
+
+theorem conn_edge_symm {H : List Edge} {e : Edge} (he : e ∈ H) :
+    Conn H (ev e) (eu e) :=
+  ⟨1, ConnN.step _ _ (ConnN.refl _) he (Or.inr ⟨rfl, rfl⟩)⟩
+
+theorem conn_trans {H : List Edge} {a b c : Nat} :
+    Conn H a b → Conn H b c → Conn H a c := by
+  rintro ⟨k₁, h₁⟩ ⟨k₂, h₂⟩
+  induction h₂ generalizing a with
+  | refl => exact ⟨k₁, h₁⟩
+  | step _ _ h₂ he hor ih =>
+      obtain ⟨k, hk⟩ := ih h₁
+      exact ⟨k + 1, ConnN.step _ _ hk he hor⟩
+
+theorem conn_symm {H : List Edge} {a b : Nat} :
+    Conn H a b → Conn H b a := by
+  rintro ⟨k, h⟩
+  induction h with
+  | refl => exact conn_refl _ _
+  | step _ _ _ he hor ih =>
+      apply conn_trans _ ih
+      cases hor with
+      | inl hor => rw [← hor.1, ← hor.2]; exact conn_edge_symm he
+      | inr hor => rw [← hor.1, ← hor.2]; exact conn_edge he
+
+theorem conn_mono {H G : List Edge} (hsub : ∀ e ∈ H, e ∈ G)
+    {a b : Nat} : Conn H a b → Conn G a b := by
+  rintro ⟨k, h⟩
+  induction h with
+  | refl => exact conn_refl _ _
+  | step _ _ _ he hor ih =>
+      obtain ⟨k, hk⟩ := ih
+      exact ⟨k + 1, ConnN.step _ _ hk (hsub _ he) hor⟩
+
+theorem conn_eq_of_mem_eq {H G : List Edge}
+    (hmem : ∀ e, e ∈ H ↔ e ∈ G) {a b : Nat} :
+    Conn H a b ↔ Conn G a b :=
+  ⟨conn_mono (fun e he => (hmem e).mp he),
+   conn_mono (fun e he => (hmem e).mpr he)⟩
+
+/-- Path decomposition at one distinguished edge: a walk in
+    `e :: G` either avoids `e`, or crosses it in one of the
+    two directions (subwalks in `G`). -/
+theorem conn_cons_cases {e : Edge} {G : List Edge} {a b : Nat}
+    (h : Conn (e :: G) a b) :
+    Conn G a b ∨ (Conn G a (eu e) ∧ Conn G (ev e) b) ∨
+      (Conn G a (ev e) ∧ Conn G (eu e) b) := by
+  obtain ⟨k, hk⟩ := h
+  induction hk with
+  | refl => exact Or.inl (conn_refl _ _)
+  | step _ _ _ hf hor ih =>
+      cases hf with
+      | head =>
+          cases hor with
+          | inl hor =>
+              obtain ⟨rfl, rfl⟩ := hor
+              cases ih with
+              | inl ih => exact Or.inr (Or.inl ⟨ih, conn_refl _ _⟩)
+              | inr ih =>
+                  cases ih with
+                  | inl ih => exact Or.inr (Or.inl ⟨ih.1, conn_refl _ _⟩)
+                  | inr ih => exact Or.inl ih.1
+          | inr hor =>
+              obtain ⟨rfl, rfl⟩ := hor
+              cases ih with
+              | inl ih => exact Or.inr (Or.inr ⟨ih, conn_refl _ _⟩)
+              | inr ih =>
+                  cases ih with
+                  | inl ih => exact Or.inl ih.1
+                  | inr ih => exact Or.inr (Or.inr ⟨ih.1, conn_refl _ _⟩)
+      | tail _ hf =>
+          have hbc := by
+            cases hor with
+            | inl hor =>
+                have h1 := conn_edge hf
+                rw [hor.1, hor.2] at h1; exact h1
+            | inr hor =>
+                have h1 := conn_edge_symm hf
+                rw [hor.2, hor.1] at h1; exact h1
+          cases ih with
+          | inl ih => exact Or.inl (conn_trans ih hbc)
+          | inr ih =>
+              cases ih with
+              | inl ih =>
+                  exact Or.inr (Or.inl ⟨ih.1, conn_trans ih.2 hbc⟩)
+              | inr ih =>
+                  exact Or.inr (Or.inr ⟨ih.1, conn_trans ih.2 hbc⟩)
+
+theorem conn_erase_cases {H : List Edge} {f : Edge} (hf : f ∈ H)
+    {a b : Nat} (h : Conn H a b) :
+    Conn (H.erase f) a b ∨
+      (Conn (H.erase f) a (eu f) ∧ Conn (H.erase f) (ev f) b) ∨
+      (Conn (H.erase f) a (ev f) ∧ Conn (H.erase f) (eu f) b) := by
+  apply conn_cons_cases (e := f) (G := H.erase f)
+  apply conn_mono _ h
+  intro x hx
+  by_cases hxf : x = f
+  · subst hxf; exact List.mem_cons_self
+  · exact List.mem_cons_of_mem _ ((List.mem_erase_of_ne hxf).mpr hx)
+
+/-- An edge whose endpoints are already connected adds no
+    connectivity. -/
+theorem conn_redundant {e : Edge} {G : List Edge}
+    (hconn : Conn G (eu e) (ev e)) {a b : Nat}
+    (h : Conn (e :: G) a b) : Conn G a b := by
+  cases conn_cons_cases h with
+  | inl h => exact h
+  | inr h =>
+      cases h with
+      | inl h => exact conn_trans (conn_trans h.1 hconn) h.2
+      | inr h =>
+          exact conn_trans (conn_trans h.1 (conn_symm hconn)) h.2
+
+/-- Acyclicity, path formulation: no edge's endpoints are
+    connected by the remaining edges. -/
+def Forest (H : List Edge) : Prop :=
+  ∀ e ∈ H, ¬ Conn (H.erase e) (eu e) (ev e)
+
+theorem erase_cons_of_ne {g h : Edge} (hne : h ≠ g) (G : List Edge) :
+    (g :: G).erase h = g :: G.erase h := by
+  rw [List.erase_cons]
+  simp [show g ≠ h from fun hh => hne hh.symm]
+
+theorem nodup_not_mem_erase {H : List Edge} (hnd : H.Nodup)
+    (a : Edge) : a ∉ H.erase a := by
+  induction H with
+  | nil => simp
+  | cons x xs ih =>
+      rw [List.nodup_cons] at hnd
+      by_cases h : x = a
+      · subst h; rw [List.erase_cons_head]; exact hnd.1
+      · rw [erase_cons_of_ne (fun hh => h hh.symm)]
+        simp only [List.mem_cons, not_or]
+        exact ⟨fun hh => h hh.symm, ih hnd.2⟩
+
+theorem forest_head {g : Edge} {G : List Edge}
+    (hF : Forest (g :: G)) : ¬ Conn G (eu g) (ev g) := by
+  have h := hF g List.mem_cons_self
+  rwa [List.erase_cons_head] at h
+
+theorem forest_tail {g : Edge} {G : List Edge}
+    (hF : Forest (g :: G)) : Forest G := by
+  intro h hh
+  have hne : h ≠ g := by
+    intro rfl
+    exact forest_head hF (conn_edge hh)
+  have hcon := hF h (List.mem_cons_of_mem _ hh)
+  rw [erase_cons_of_ne hne] at hcon
+  intro hconn
+  exact hcon (conn_mono (fun x hx => List.mem_cons_of_mem _ hx) hconn)
+
+theorem forest_nodup {H : List Edge} : Forest H → H.Nodup := by
+  induction H with
+  | nil => intro _; exact List.nodup_nil
+  | cons g G ih =>
+      intro hF
+      rw [List.nodup_cons]
+      refine ⟨?_, ih (forest_tail hF)⟩
+      intro hg
+      exact forest_head hF (conn_edge hg)
+
+theorem forest_erase {H : List Edge} (hF : Forest H) (f : Edge) :
+    Forest (H.erase f) := by
+  intro h hh hconn
+  apply hF h (List.mem_of_mem_erase hh)
+  apply conn_mono _ hconn
+  intro x hx
+  have hxH : x ∈ H :=
+    List.mem_of_mem_erase (List.mem_of_mem_erase hx)
+  have hxh : x ≠ h := by
+    intro hxheq
+    subst hxheq
+    exact nodup_not_mem_erase
+      ((forest_nodup hF).erase f) x hx
+  exact (List.mem_erase_of_ne hxh).mpr hxH
+
+theorem forest_cons_of_not_conn {e : Edge} {G : List Edge}
+    (hF : Forest G) (hconn : ¬ Conn G (eu e) (ev e)) :
+    Forest (e :: G) := by
+  intro h hh
+  cases hh with
+  | head => rwa [List.erase_cons_head]
+  | tail _ hh =>
+      have hne : h ≠ e := by
+        intro rfl; exact hconn (conn_edge hh)
+      rw [erase_cons_of_ne hne]
+      intro hcon
+      cases conn_cons_cases hcon with
+      | inl hcon => exact hF h hh hcon
+      | inr hcon =>
+          cases hcon with
+          | inl hcon =>
+              apply hconn
+              have h1 : Conn G (eu e) (eu h) :=
+                conn_symm (conn_mono
+                  (fun x hx => List.mem_of_mem_erase hx) hcon.1)
+              have h2 : Conn G (ev h) (ev e) :=
+                conn_symm (conn_mono
+                  (fun x hx => List.mem_of_mem_erase hx) hcon.2)
+              exact conn_trans (conn_trans h1 (conn_edge hh)) h2
+          | inr hcon =>
+              apply hconn
+              have h1 : Conn G (eu e) (ev h) :=
+                conn_mono
+                  (fun x hx => List.mem_of_mem_erase hx) hcon.2
+              have h2 : Conn G (eu h) (ev e) :=
+                conn_mono
+                  (fun x hx => List.mem_of_mem_erase hx) hcon.1
+              exact conn_trans
+                (conn_trans h1 (conn_edge_symm hh)) h2
+
+
+theorem conn_of_mem_orient {G : List Edge} {e : Edge} {b c : Nat}
+    (he : e ∈ G)
+    (hor : (eu e = b ∧ ev e = c) ∨ (eu e = c ∧ ev e = b)) :
+    Conn G b c := by
+  cases hor with
+  | inl hor => rw [← hor.1, ← hor.2]; exact conn_edge he
+  | inr hor => rw [← hor.2, ← hor.1]; exact conn_edge_symm he
+
+theorem conn_erase_erase_mono {H : List Edge} {e f : Edge}
+    {a b : Nat} (h : Conn ((H.erase e).erase f) a b) :
+    Conn (H.erase f) a b := by
+  rw [List.erase_comm] at h
+  exact conn_mono (fun x hx => List.mem_of_mem_erase hx) h
+
+/-- First crossing edge: on any walk from inside `S` to
+    outside, some edge crosses the cut, and the walk splits
+    at that edge with both halves avoiding it. -/
+theorem first_crossing_aux {S : Nat → Prop} :
+    ∀ m (H : List Edge), H.length ≤ m → ∀ k u v,
+      ConnN H u v k → S u → ¬ S v →
+      ∃ f ∈ H,
+        (S (eu f) ∧ ¬ S (ev f) ∧ Conn (H.erase f) u (eu f) ∧
+          Conn (H.erase f) (ev f) v) ∨
+        (S (ev f) ∧ ¬ S (eu f) ∧ Conn (H.erase f) u (ev f) ∧
+          Conn (H.erase f) (eu f) v) := by
+  intro m
+  induction m with
+  | zero =>
+      intro H hlen k u v hconn hu hv
+      cases H with
+      | nil =>
+          have huv : u = v := by
+            induction hconn with
+            | refl => rfl
+            | step _ _ _ he _ _ => simp at he
+          subst huv; exact absurd hu hv
+      | cons g G => simp at hlen
+  | succ m ih_m =>
+      intro H hlen k
+      induction k with
+      | zero =>
+          intro u v hconn hu hv
+          cases hconn with
+          | refl => exact absurd hu hv
+      | succ k ih_k =>
+          intro u v hconn hu hv
+          cases hconn with
+          | step b e hpath hf hor =>
+              by_cases hSb : S b
+              · -- last edge crosses, or recurse on H.erase e
+                have hconn_ub : Conn H u b := ⟨k, hpath⟩
+                have choose_e : Conn (H.erase e) u b →
+                    ∃ f ∈ H,
+                      (S (eu f) ∧ ¬ S (ev f) ∧
+                        Conn (H.erase f) u (eu f) ∧
+                        Conn (H.erase f) (ev f) v) ∨
+                      (S (ev f) ∧ ¬ S (eu f) ∧
+                        Conn (H.erase f) u (ev f) ∧
+                        Conn (H.erase f) (eu f) v) := by
+                  intro hdecomp
+                  refine ⟨e, hf, ?_⟩
+                  cases hor with
+                  | inl hor =>
+                      refine Or.inl ⟨?_, ?_, ?_, ?_⟩
+                      · rw [hor.1]; exact hSb
+                      · rw [hor.2]; exact hv
+                      · rw [hor.1]; exact hdecomp
+                      · rw [hor.2]; exact conn_refl _ _
+                  | inr hor =>
+                      refine Or.inr ⟨?_, ?_, ?_, ?_⟩
+                      · rw [hor.2]; exact hSb
+                      · rw [hor.1]; exact hv
+                      · rw [hor.2]; exact hdecomp
+                      · rw [hor.1]; exact conn_refl _ _
+                cases conn_erase_cases hf hconn_ub with
+                | inl hdecomp => exact choose_e hdecomp
+                | inr hdecomp =>
+                    -- either u..b avoids e after all, or u..v
+                    -- avoids e and we recurse on the shorter list
+                    have huv_erase : Conn (H.erase e) u b ∨
+                        Conn (H.erase e) u v := by
+                      cases hor with
+                      | inl hor =>
+                          cases hdecomp with
+                          | inl hdecomp =>
+                              refine Or.inl ?_
+                              rw [← hor.1]; exact hdecomp.1
+                          | inr hdecomp =>
+                              refine Or.inr ?_
+                              rw [← hor.2]; exact hdecomp.1
+                      | inr hor =>
+                          cases hdecomp with
+                          | inl hdecomp =>
+                              refine Or.inr ?_
+                              rw [← hor.1]; exact hdecomp.1
+                          | inr hdecomp =>
+                              refine Or.inl ?_
+                              rw [← hor.2]; exact hdecomp.1
+                    cases huv_erase with
+                    | inl hdecomp => exact choose_e hdecomp
+                    | inr huv =>
+                        obtain ⟨k', hk'⟩ := huv
+                        have hlen' : (H.erase e).length ≤ m := by
+                          have h1 := List.length_erase_of_mem hf
+                          omega
+                        obtain ⟨f, hfH, horient⟩ :=
+                          ih_m (H.erase e) hlen' k' u v hk' hu hv
+                        refine ⟨f, List.mem_of_mem_erase hfH, ?_⟩
+                        cases horient with
+                        | inl horient =>
+                            exact Or.inl ⟨horient.1, horient.2.1,
+                              conn_erase_erase_mono horient.2.2.1,
+                              conn_erase_erase_mono horient.2.2.2⟩
+                        | inr horient =>
+                            exact Or.inr ⟨horient.1, horient.2.1,
+                              conn_erase_erase_mono horient.2.2.1,
+                              conn_erase_erase_mono horient.2.2.2⟩
+              · -- crossing already happens on the prefix walk
+                obtain ⟨f, hfH, horient⟩ :=
+                  ih_k u b hpath hu hSb
+                refine ⟨f, hfH, ?_⟩
+                have hedge : Conn (H.erase f) b v := by
+                  by_cases hef : e = f
+                  · subst hef
+                    exfalso
+                    cases horient with
+                    | inl horient =>
+                        cases hor with
+                        | inl hor =>
+                            rw [hor.1] at horient
+                            exact hSb horient.1
+                        | inr hor =>
+                            rw [hor.1] at horient
+                            exact hv horient.1
+                    | inr horient =>
+                        cases hor with
+                        | inl hor =>
+                            rw [hor.2] at horient
+                            exact hv horient.1
+                        | inr hor =>
+                            rw [hor.2] at horient
+                            exact hSb horient.1
+                  · exact conn_of_mem_orient
+                      ((List.mem_erase_of_ne hef).mpr hf) hor
+                cases horient with
+                | inl horient =>
+                    exact Or.inl ⟨horient.1, horient.2.1,
+                      horient.2.2.1,
+                      conn_trans horient.2.2.2 hedge⟩
+                | inr horient =>
+                    exact Or.inr ⟨horient.1, horient.2.1,
+                      horient.2.2.1,
+                      conn_trans horient.2.2.2 hedge⟩
+
+theorem first_crossing {S : Nat → Prop} {H : List Edge}
+    {u v : Nat} (hconn : Conn H u v) (hu : S u) (hv : ¬ S v) :
+    ∃ f ∈ H,
+      (S (eu f) ∧ ¬ S (ev f) ∧ Conn (H.erase f) u (eu f) ∧
+        Conn (H.erase f) (ev f) v) ∨
+      (S (ev f) ∧ ¬ S (eu f) ∧ Conn (H.erase f) u (ev f) ∧
+        Conn (H.erase f) (eu f) v) := by
+  obtain ⟨k, hk⟩ := hconn
+  exact first_crossing_aux H.length H (Nat.le_refl _) k u v hk hu hv
+
+/-- Exchange: replacing a forest edge `f` on the
+    `eu e`--`ev e` path (split decomposition given, with
+    `a, b` the endpoints of `f` in path order) by the new
+    edge `e` keeps a forest with the same connectivity. -/
+theorem exchange_of_decomp {H : List Edge} (hF : Forest H)
+    {f e : Edge} {a b : Nat} (hf : f ∈ H)
+    (hab : (a = eu f ∧ b = ev f) ∨ (a = ev f ∧ b = eu f))
+    (h1 : Conn (H.erase f) (eu e) a)
+    (h2 : Conn (H.erase f) b (ev e)) :
+    Forest (e :: H.erase f) ∧
+      ∀ x y, Conn H x y → Conn (e :: H.erase f) x y := by
+  have hnd : H.Nodup := forest_nodup hF
+  have hnot : ¬ Conn (H.erase f) a b := by
+    intro hcon
+    apply hF f hf
+    cases hab with
+    | inl hab => rw [← hab.1, ← hab.2]; exact hcon
+    | inr hab => rw [← hab.2, ← hab.1]; exact conn_symm hcon
+  constructor
+  · intro h hh
+    cases hh with
+    | head =>
+        rw [List.erase_cons_head]
+        intro hcon
+        apply hnot
+        exact conn_trans
+          (conn_trans (conn_symm h1) hcon) (conn_symm h2)
+    | tail _ hh =>
+        have hne : h ≠ e := by
+          intro hhee
+          subst hhee
+          apply hnot
+          exact conn_trans
+            (conn_trans (conn_symm h1) (conn_edge hh))
+            (conn_symm h2)
+        rw [erase_cons_of_ne hne]
+        intro hcon
+        cases conn_cons_cases hcon with
+        | inl hcon =>
+            exact hF h (List.mem_of_mem_erase hh)
+              (conn_mono
+                (fun x hx => by
+                  have hxH : x ∈ H := List.mem_of_mem_erase
+                    (List.mem_of_mem_erase hx)
+                  have hxh : x ≠ h := by
+                    intro hxheq
+                    subst hxheq
+                    exact nodup_not_mem_erase
+                      (hnd.erase f) x hx
+                  exact (List.mem_erase_of_ne hxh).mpr hxH)
+                hcon)
+        | inr hcon =>
+            apply hnot
+            have hmono : ∀ {p q : Nat},
+                Conn ((H.erase f).erase h) p q →
+                Conn (H.erase f) p q :=
+              fun hc => conn_mono
+                (fun x hx => List.mem_of_mem_erase hx) hc
+            have hedge : Conn (H.erase f) (eu h) (ev h) :=
+              conn_edge hh
+            cases hcon with
+            | inl hcon =>
+                have ha : Conn (H.erase f) a (eu h) :=
+                  conn_trans (conn_symm h1)
+                    (conn_symm (hmono hcon.1))
+                have hb : Conn (H.erase f) (ev h) b :=
+                  conn_trans (conn_symm (hmono hcon.2))
+                    (conn_symm h2)
+                exact conn_trans (conn_trans ha hedge) hb
+            | inr hcon =>
+                have ha : Conn (H.erase f) a (ev h) :=
+                  conn_trans (conn_symm h1) (hmono hcon.2)
+                have hb : Conn (H.erase f) (eu h) b :=
+                  conn_trans (hmono hcon.1) (conn_symm h2)
+                exact conn_trans
+                  (conn_trans ha (conn_edge_symm hh)) hb
+  · intro x y hxy
+    have hreroute : Conn (H.erase f) x (eu e) →
+        Conn (H.erase f) (ev e) y →
+        Conn (e :: H.erase f) x y := by
+      intro hx hy
+      exact conn_trans
+        (conn_trans
+          (conn_mono (fun z hz => List.mem_cons_of_mem _ hz) hx)
+          (conn_edge List.mem_cons_self))
+        (conn_mono (fun z hz => List.mem_cons_of_mem _ hz) hy)
+    have hreroute' : Conn (H.erase f) x (ev e) →
+        Conn (H.erase f) (eu e) y →
+        Conn (e :: H.erase f) x y := by
+      intro hx hy
+      exact conn_trans
+        (conn_trans
+          (conn_mono (fun z hz => List.mem_cons_of_mem _ hz) hx)
+          (conn_edge_symm List.mem_cons_self))
+        (conn_mono (fun z hz => List.mem_cons_of_mem _ hz) hy)
+    cases conn_erase_cases hf hxy with
+    | inl hxy =>
+        exact conn_mono (fun z hz => List.mem_cons_of_mem _ hz) hxy
+    | inr hxy =>
+        cases hab with
+        | inl hab =>
+            cases hxy with
+            | inl hxy =>
+                apply hreroute
+                · exact conn_trans hxy.1
+                    (by rw [hab.1] at h1; exact conn_symm h1)
+                · exact conn_trans
+                    (by rw [hab.2] at h2; exact conn_symm h2)
+                    hxy.2
+            | inr hxy =>
+                apply hreroute'
+                · exact conn_trans hxy.1
+                    (by rw [hab.2] at h2; exact h2)
+                · exact conn_trans
+                    (by rw [hab.1] at h1; exact h1)
+                    hxy.2
+        | inr hab =>
+            cases hxy with
+            | inl hxy =>
+                apply hreroute'
+                · exact conn_trans hxy.1
+                    (by rw [hab.2] at h2; exact h2)
+                · exact conn_trans
+                    (by rw [hab.1] at h1; exact h1)
+                    hxy.2
+            | inr hxy =>
+                apply hreroute
+                · exact conn_trans hxy.1
+                    (by rw [hab.1] at h1; exact conn_symm h1)
+                · exact conn_trans
+                    (by rw [hab.2] at h2; exact conn_symm h2)
+                    hxy.2
+
+/-- Cut exchange: in a forest `H` connecting `eu e` to
+    `ev e` across the cut `S`, some crossing edge can be
+    exchanged for `e` preserving forest and connectivity. -/
+theorem exchange_crossing {H : List Edge} (hF : Forest H)
+    {S : Nat → Prop} {e : Edge}
+    (hconn : Conn H (eu e) (ev e))
+    (hu : S (eu e)) (hv : ¬ S (ev e)) :
+    ∃ f ∈ H,
+      ((S (eu f) ∧ ¬ S (ev f)) ∨ (S (ev f) ∧ ¬ S (eu f))) ∧
+      Forest (e :: H.erase f) ∧
+      ∀ x y, Conn H x y → Conn (e :: H.erase f) x y := by
+  obtain ⟨f, hfH, horient⟩ := first_crossing hconn hu hv
+  refine ⟨f, hfH, ?_⟩
+  cases horient with
+  | inl horient =>
+      exact ⟨Or.inl ⟨horient.1, horient.2.1⟩,
+        exchange_of_decomp hF hfH (Or.inl ⟨rfl, rfl⟩)
+          horient.2.2.1 horient.2.2.2⟩
+  | inr horient =>
+      exact ⟨Or.inr ⟨horient.1, horient.2.1⟩,
+        exchange_of_decomp hF hfH (Or.inr ⟨rfl, rfl⟩)
+          horient.2.2.1 horient.2.2.2⟩
+
+/-- Nondecreasing weight order (the surface sort also
+    breaks ties by endpoints; only the weight order is
+    used by the proofs). -/
+inductive Sorted : List Edge → Prop where
+  | nil : Sorted []
+  | cons {e : Edge} {L : List Edge} :
+      (∀ f ∈ L, ew e ≤ ew f) → Sorted L → Sorted (e :: L)
+
+def weight : List Edge → Int
+  | [] => 0
+  | e :: L => ew e + weight L
+
+theorem weight_erase_of_mem {F : List Edge} {f : Edge}
+    (hf : f ∈ F) : weight F = ew f + weight (F.erase f) := by
+  induction F with
+  | nil => simp at hf
+  | cons g G ih =>
+      by_cases h : g = f
+      · subst h
+        rw [List.erase_cons_head]
+        rfl
+      · have hfG : f ∈ G := by
+          cases hf with
+          | head => exact absurd rfl h
+          | tail _ hf => exact hf
+        rw [erase_cons_of_ne (fun hh => h hh.symm)]
+        have := ih hfG
+        simp only [weight]
+        omega
+
+theorem sorted_filter (p : Edge → Bool) {L : List Edge} :
+    Sorted L → Sorted (L.filter p) := by
+  induction L with
+  | nil => intro _; exact Sorted.nil
+  | cons e L ih =>
+      intro hs
+      cases hs with
+      | cons hw hs =>
+          by_cases hp : p e = true
+          · rw [List.filter_cons_of_pos hp]
+            refine Sorted.cons ?_ (ih hs)
+            intro f hf
+            exact hw f (List.mem_filter.mp hf).1
+          · rw [List.filter_cons_of_neg hp]
+            exact ih hs
+
+/-- Kruskal fold over the sorted edge list: accept an edge
+    exactly when its endpoints lie in different components
+    of the accepted edges so far (the union-find partition
+    of the surface, abstracted to connectivity of the
+    accepted list; accepted edges accumulate in reverse
+    processing order, which the linkage oracle pins to the
+    surface order).  Self-loops are rejected automatically
+    since `Conn A a a` always holds. -/
+noncomputable def kruskalFrom (A : List Edge) :
+    List Edge → List Edge
+  | [] => A
+  | e :: L =>
+      if Conn A (eu e) (ev e) then kruskalFrom A L
+      else kruskalFrom (e :: A) L
+
+noncomputable def kruskal (L : List Edge) : List Edge :=
+  kruskalFrom [] L
+
+theorem kruskalFrom_cons (A : List Edge) (e : Edge)
+    (L : List Edge) :
+    kruskalFrom A (e :: L) =
+      if Conn A (eu e) (ev e) then kruskalFrom A L
+      else kruskalFrom (e :: A) L := rfl
+
+theorem kruskalFrom_subset {A L : List Edge} :
+    ∀ e ∈ kruskalFrom A L, e ∈ A ++ L := by
+  induction L generalizing A with
+  | nil => intro e he; simpa [kruskalFrom] using he
+  | cons f L ih =>
+      intro e he
+      rw [kruskalFrom_cons] at he
+      by_cases hconn : Conn A (eu f) (ev f)
+      · rw [ite_eq_left hconn] at he
+        have := ih e he
+        rw [List.mem_append] at this ⊢
+        cases this with
+        | inl h => exact Or.inl h
+        | inr h => exact Or.inr (List.mem_cons_of_mem _ h)
+      · rw [ite_eq_right hconn] at he
+        have := ih e he
+        rw [List.mem_append] at this ⊢
+        cases this with
+        | inl h =>
+            cases h with
+            | head => exact Or.inr List.mem_cons_self
+            | tail _ h => exact Or.inl h
+        | inr h => exact Or.inr (List.mem_cons_of_mem _ h)
+
+theorem kruskal_subset {L : List Edge} :
+    ∀ e ∈ kruskal L, e ∈ L := by
+  intro e he
+  have := kruskalFrom_subset e he
+  simpa using this
+
+theorem kruskalFrom_conn {A L : List Edge} {a b : Nat} :
+    Conn (kruskalFrom A L) a b ↔ Conn (A ++ L) a b := by
+  induction L generalizing A with
+  | nil => simp [kruskalFrom]
+  | cons f L ih =>
+      rw [kruskalFrom_cons]
+      by_cases hconn : Conn A (eu f) (ev f)
+      · rw [ite_eq_left hconn, ih]
+        constructor
+        · intro h
+          apply conn_mono _ h
+          intro x hx
+          rw [List.mem_append] at hx ⊢
+          cases hx with
+          | inl h => exact Or.inl h
+          | inr h => exact Or.inr (List.mem_cons_of_mem _ h)
+        · intro h
+          have h' : Conn (f :: (A ++ L)) a b := by
+            apply conn_mono _ h
+            intro x hx
+            rw [List.mem_append] at hx
+            cases hx with
+            | inl h =>
+                exact List.mem_cons_of_mem _
+                  (List.mem_append_left _ h)
+            | inr h =>
+                cases h with
+                | head => exact List.mem_cons_self
+                | tail _ h =>
+                    exact List.mem_cons_of_mem _
+                      (List.mem_append_right _ h)
+          apply conn_redundant _ h'
+          apply conn_mono _ hconn
+          intro x hx
+          exact List.mem_append_left _ hx
+      · rw [ite_eq_right hconn, ih]
+        apply conn_eq_of_mem_eq
+        intro x
+        simp only [List.mem_append, List.mem_cons]
+        exact or_assoc.trans or_left_comm
+
+theorem kruskal_spanning {L : List Edge} {a b : Nat} :
+    Conn (kruskal L) a b ↔ Conn L a b := by
+  have h := kruskalFrom_conn (A := []) (L := L) (a := a) (b := b)
+  simpa [kruskal] using h
+
+theorem kruskalFrom_forest {A L : List Edge} :
+    Forest A → Forest (kruskalFrom A L) := by
+  induction L generalizing A with
+  | nil => intro hF; simpa [kruskalFrom] using hF
+  | cons f L ih =>
+      intro hF
+      rw [kruskalFrom_cons]
+      by_cases hconn : Conn A (eu f) (ev f)
+      · rw [ite_eq_left hconn]; exact ih hF
+      · rw [ite_eq_right hconn]
+        exact ih (forest_cons_of_not_conn hF hconn)
+
+theorem kruskal_forest {L : List Edge} : Forest (kruskal L) :=
+  kruskalFrom_forest (by intro e he; simp at he)
+
+theorem kruskalFrom_self_loop {A L : List Edge} {e : Edge}
+    (h : eu e = ev e) :
+    kruskalFrom A (e :: L) = kruskalFrom A L := by
+  rw [kruskalFrom_cons, ite_eq_left]
+  rw [h]; exact conn_refl _ _
+
+/-- Greedy optimality, relative form: against any spanning
+    forest `F` of the remaining edges over the accepted
+    forest `A`, Kruskal's completion is no heavier and has
+    exactly the same number of edges. -/
+theorem kruskalFrom_optimal {A L F : List Edge} :
+    Sorted L → Forest (A ++ F) → (∀ e ∈ F, e ∈ L) →
+    (∀ x y, Conn (A ++ L) x y → Conn (A ++ F) x y) →
+    weight (kruskalFrom A L) ≤ weight A + weight F ∧
+      (kruskalFrom A L).length = A.length + F.length := by
+  induction L generalizing A F with
+  | nil =>
+      intro _ _ hFsub _
+      cases F with
+      | nil => simp [kruskalFrom, weight]
+      | cons g G =>
+          have := hFsub g List.mem_cons_self
+          simp at this
+  | cons e L ih =>
+      intro hsorted hforest hFsub hspan
+      cases hsorted with
+      | cons hw hsorted =>
+          by_cases hconn : Conn A (eu e) (ev e)
+          · -- e rejected: it lies on a cycle over A, so no
+            -- spanning forest over A contains it
+            have heF : e ∉ F := by
+              intro heF
+              have hnd : (A ++ F).Nodup := forest_nodup hforest
+              have heA : e ∉ A := by
+                intro heA
+                exact (List.nodup_append.mp hnd).2.2 e heA e heF rfl
+              have hnot := hforest e (List.mem_append_right _ heF)
+              apply hnot
+              apply conn_mono _ hconn
+              intro x hx
+              have hxne : x ≠ e := by
+                intro rfl; exact heA hx
+              exact (List.mem_erase_of_ne hxne).mpr
+                (List.mem_append_left _ hx)
+            have hFsub' : ∀ x ∈ F, x ∈ L := by
+              intro x hx
+              have hxL := hFsub x hx
+              cases hxL with
+              | head => exact absurd hx heF
+              | tail _ hxL => exact hxL
+            have hspan' : ∀ x y, Conn (A ++ L) x y →
+                Conn (A ++ F) x y := by
+              intro x y hxy
+              apply hspan
+              apply conn_mono _ hxy
+              intro z hz
+              rw [List.mem_append] at hz ⊢
+              cases hz with
+              | inl h => exact Or.inl h
+              | inr h => exact Or.inr (List.mem_cons_of_mem _ h)
+            rw [kruskalFrom_cons, ite_eq_left hconn]
+            exact ih hsorted hforest hFsub' hspan'
+          · -- e accepted: exchange it into F across the cut
+            -- of e's A-component
+            have hconnAF : Conn (A ++ F) (eu e) (ev e) := by
+              apply hspan
+              exact conn_edge (List.mem_append_right _
+                List.mem_cons_self)
+            obtain ⟨f, hfAF, hcross, hforest', hspan_ex⟩ :=
+              exchange_crossing hforest hconnAF
+                (conn_refl A (eu e)) hconn
+            have hfA : f ∉ A := by
+              intro hfA
+              cases hcross with
+              | inl hcross =>
+                  exact hcross.2
+                    (conn_trans hcross.1 (conn_edge hfA))
+              | inr hcross =>
+                  exact hcross.2
+                    (conn_trans hcross.1 (conn_edge_symm hfA))
+            have hfF : f ∈ F := by
+              rw [List.mem_append] at hfAF
+              cases hfAF with
+              | inl h => exact absurd h hfA
+              | inr h => exact h
+            have herase : (A ++ F).erase f = A ++ F.erase f := by
+              rw [List.erase_append, ite_eq_right hfA]
+            rw [herase] at hforest' hspan_ex
+            have hFsub' : ∀ x ∈ F.erase f, x ∈ L := by
+              intro x hx
+              have hxF : x ∈ F := List.mem_of_mem_erase hx
+              have hxL := hFsub x hxF
+              cases hxL with
+              | head =>
+                  -- x = e would duplicate e in (e :: A) ++
+                  -- F.erase f, contradicting its forest nodup
+                  exfalso
+                  have hnd := forest_nodup hforest'
+                  exact (List.nodup_append.mp hnd).2.2 e
+                    List.mem_cons_self e hx rfl
+              | tail _ hxL => exact hxL
+            have hspan' : ∀ x y, Conn ((e :: A) ++ L) x y →
+                Conn ((e :: A) ++ F.erase f) x y := by
+              intro x y hxy
+              apply hspan_ex
+              apply hspan
+              apply conn_mono _ hxy
+              intro z hz
+              rw [List.mem_append] at hz ⊢
+              cases hz with
+              | inl h =>
+                  cases h with
+                  | head =>
+                      exact Or.inr List.mem_cons_self
+                  | tail _ h => exact Or.inl h
+              | inr h => exact Or.inr (List.mem_cons_of_mem _ h)
+            obtain ⟨hwI, hlI⟩ :=
+              ih hsorted hforest' hFsub' hspan'
+            have hwF : weight F = ew f + weight (F.erase f) :=
+              weight_erase_of_mem hfF
+            have hwe : ew e ≤ ew f := by
+              have hfL := hFsub f hfF
+              cases hfL with
+              | head => exact Int.le_refl _
+              | tail _ hfL => exact hw f hfL
+            have hlF : (F.erase f).length = F.length - 1 :=
+              List.length_erase_of_mem hfF
+            have hfpos : 0 < F.length :=
+              List.length_pos_of_mem hfF
+            rw [kruskalFrom_cons, ite_eq_right hconn]
+            constructor
+            · simp only [weight] at hwI
+              omega
+            · simp only [List.length_cons] at hlI
+              omega
+
+/-- Kruskal minimality: the accepted edges are a minimum
+    spanning forest -- no heavier than any spanning forest
+    of the same edge list, with the same edge count. -/
+theorem kruskal_minimal {L F : List Edge} (hsorted : Sorted L)
+    (hforest : Forest F) (hFsub : ∀ e ∈ F, e ∈ L)
+    (hspan : ∀ x y, Conn L x y → Conn F x y) :
+    weight (kruskal L) ≤ weight F ∧
+      (kruskal L).length = F.length := by
+  have h := kruskalFrom_optimal (A := []) hsorted
+    (by simpa using hforest) hFsub (by simpa using hspan)
+  simpa [kruskal, weight] using h
+
+/-- Edges of `L` inside the connected component of `s`. -/
+noncomputable def componentEdges (L : List Edge) (s : Nat) :
+    List Edge :=
+  L.filter (fun e => decide (Conn L s (eu e)))
+
+theorem mem_componentEdges {L : List Edge} {s : Nat} {e : Edge} :
+    e ∈ componentEdges L s ↔ e ∈ L ∧ Conn L s (eu e) := by
+  simp [componentEdges, List.mem_filter]
+
+/-- Prim specification: a spanning tree of `s`'s component
+    (forest, edges from `L` inside the component, reaching
+    every node `s` reaches).  The surface frontier-heap
+    process itself is not modelled; this is the
+    specification it is pinned to by the linkage oracle. -/
+def PrimSpec (L : List Edge) (s : Nat) (P : List Edge) : Prop :=
+  Forest P ∧ (∀ e ∈ P, e ∈ L) ∧
+    (∀ x, Conn L s x → Conn P s x) ∧
+    ∀ e ∈ P, Conn L s (eu e)
+
+theorem conn_componentEdges {L : List Edge} {s x y : Nat}
+    (h : Conn (componentEdges L s) x y) :
+    x = y ∨ (Conn L s x ∧ Conn L s y) := by
+  obtain ⟨k, hk⟩ := h
+  induction hk with
+  | refl => exact Or.inl rfl
+  | step b e _ he hor ih =>
+      have hecomp := mem_componentEdges.mp he
+      have hsb : Conn L s b := by
+        cases hor with
+        | inl hor => rw [← hor.1]; exact hecomp.2
+        | inr hor =>
+            rw [← hor.2]
+            exact conn_trans hecomp.2 (conn_edge hecomp.1)
+      refine Or.inr ⟨?_, ?_⟩
+      · cases ih with
+        | inl ih => rw [ih]; exact hsb
+        | inr ih => exact ih.1
+      · cases hor with
+        | inl hor =>
+            rw [← hor.2]
+            exact conn_trans hecomp.2 (conn_edge hecomp.1)
+        | inr hor => rw [← hor.1]; exact hecomp.2
+
+theorem conn_componentEdges_of_conn {L : List Edge} {s x : Nat}
+    (h : Conn L s x) : Conn (componentEdges L s) s x := by
+  obtain ⟨k, hk⟩ := h
+  induction hk with
+  | refl => exact conn_refl _ _
+  | step b e _ he hor ih =>
+      have hsb : Conn L s b :=
+        conn_mono (fun z hz => (mem_componentEdges.mp hz).1) ih
+      have hecomp : e ∈ componentEdges L s := by
+        rw [mem_componentEdges]
+        refine ⟨he, ?_⟩
+        cases hor with
+        | inl hor => rw [hor.1]; exact hsb
+        | inr hor =>
+            rw [hor.1]
+            exact conn_trans hsb (conn_of_mem_orient he (Or.inr hor))
+      exact conn_trans ih (conn_of_mem_orient hecomp hor)
+
+/-- The Kruskal forest of `s`'s component is a Prim-spec
+    tree, and no Prim-spec tree is lighter (or has a
+    different edge count): the Prim optimum equals the
+    Kruskal optimum on the component. -/
+theorem prim_spec_optimal {L P : List Edge} {s : Nat}
+    (hsorted : Sorted L) (hP : PrimSpec L s P) :
+    weight (kruskal (componentEdges L s)) ≤ weight P ∧
+      (kruskal (componentEdges L s)).length = P.length := by
+  apply kruskal_minimal (sorted_filter _ hsorted) hP.1
+  · intro e he
+    show e ∈ componentEdges L s
+    rw [mem_componentEdges]
+    exact ⟨hP.2.1 e he, hP.2.2.2 e he⟩
+  · intro x y hxy
+    cases conn_componentEdges hxy with
+    | inl hxy => rw [hxy]; exact conn_refl _ _
+    | inr hxy =>
+        exact conn_trans (conn_symm (hP.2.2.1 x hxy.1))
+          (hP.2.2.1 y hxy.2)
+
+theorem kruskal_componentEdges_primSpec {L : List Edge}
+    {s : Nat} :
+    PrimSpec L s (kruskal (componentEdges L s)) := by
+  refine ⟨kruskal_forest, ?_, ?_, ?_⟩
+  · intro e he
+    exact (mem_componentEdges.mp (kruskal_subset e he)).1
+  · intro x hx
+    rw [kruskal_spanning]
+    exact conn_componentEdges_of_conn hx
+  · intro e he
+    exact (mem_componentEdges.mp (kruskal_subset e he)).2
+
+end AlgoMST
+
 end XPhageCore

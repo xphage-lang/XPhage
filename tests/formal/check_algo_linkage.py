@@ -13,21 +13,27 @@ Dijkstra/Bellman-Ford/Floyd-Warshall/A* (AlgoSP: finite entries
 are real walk costs, a stable table is at most every walk's
 cost, a reachable negative cycle keeps the table relaxable
 after every round count), and the heap array-layout invariant in both
-directions (AlgoHeapArr, bottom-up heapifyDir included) for
+directions (AlgoHeapArr, bottom-up heapifyDir included), and
+the minimum spanning forest specification for Kruskal
+(accepted edges a forest spanning exactly the input
+components, no heavier than any spanning forest) with the
+Prim optimum equalling the Kruskal optimum on the start
+component (AlgoMST), for
 functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program
 exercising algo_kmp_table / algo_kmp_search, graph_bfs,
 graph_topo_sort / graph_has_cycle, graph_scc,
 graph_dijkstra / graph_bellman_ford / graph_floyd_warshall /
-graph_astar and the min/max heap
+graph_astar, graph_kruskal / graph_prim and the min/max heap
 push/pop/heapify surface on a fixed case table, runs it with
 the real compiler, and compares every line against an
 independent Python oracle written from the specification
 (naive longest-proper-border, naive occurrence scan, textbook
 BFS queue, sorted drain, naive simple-path enumeration for
-shortest distances and negative-cycle detection) -- not from
-the surface algorithm;
+shortest distances and negative-cycle detection, brute-force
+subset enumeration for minimum spanning forest weight) --
+not from the surface algorithm;
 the exact heapify layout lines restate the heapify_dir loop
 itself (i = len/2, decrement, sift down), since the layout is
 the specification there, and the topo lines likewise restate
@@ -57,7 +63,17 @@ valid walks of optimal cost under an asserted-admissible
 heuristic (zero heuristic included, its cost checked against
 the Dijkstra distance); the exact A* path restates the surface
 tie discipline (f, then smaller node id) via a textbook heap,
-since the Lean model abstracts the frontier away.  A case
+since the Lean model abstracts the frontier away.  The MST
+lines restate the surface Kruskal sort/tie/normalisation and
+Prim frontier tie discipline (weight, then endpoints) to pin
+the exact deterministic edge order the Lean model abstracts
+away (accepted edges in reverse processing order there, the
+Prim heap process unmodelled), and the MST oracle
+additionally validates the proved specification on every
+case: the output is a forest spanning exactly the input
+components (Kruskal) or the start component (Prim), of
+weight equal to the brute-force minimum over all edge
+subsets.  A case
 changed on either side alone fails.  Every run also self-tests the mismatch path:
 one expected line is flipped in memory and the comparison
 must report a mismatch.
@@ -69,7 +85,9 @@ self-loop and prefix-hidden cycles, mutual cycles, SCCs
 joined by a bridge, duplicates and negatives
 in both heap directions, zero-weight and tied shortest paths,
 negative edges, reachable and unreachable negative cycles,
-unreachable goals), it is
+unreachable goals, disconnected MST forest, tied MST
+weights, MST self-loops and negative weights, Prim
+unreachable nodes), it is
 not a proof that the surface refines the
 model on every input (translation-validation spirit: Pnueli,
 Siegel & Singerman, TACAS 1998).  No whole-language or
@@ -490,6 +508,165 @@ def oracle_astar(wadj, start, goal, heur):
 
 
 
+# (node count, undirected edges (u, v, weight))
+KRUSKAL_CASES = [
+    (4, [(0, 1, 4), (0, 2, 1), (2, 1, 2), (1, 3, 1), (2, 3, 5)]),
+    (6, [(0, 1, 5), (2, 3, 7), (3, 4, 1)]),  # forest + isolated
+    (4, [(0, 1, 1), (1, 2, 1), (2, 3, 1), (3, 0, 1),
+         (0, 2, 1)]),                        # all ties
+    (3, [(0, 0, -10), (0, 1, -2), (1, 2, -3),
+         (0, 2, 4)]),                        # self-loop, negatives
+    (1, []),                                 # single node
+    (0, []),                                 # empty
+    (1, [(0, 0, 5)]),                        # only a self-loop
+    (3, [(2, 0, 3), (0, 2, 1), (2, 1, 2),
+         (1, 0, 2)]),                        # duplicates, reversed
+]
+
+# (node count, undirected edges, start); adjacency built
+# in both directions, as the surface contract requires
+PRIM_CASES = [
+    (4, [(0, 1, 4), (0, 2, 1), (2, 1, 2), (1, 3, 1),
+         (2, 3, 5)], 0),
+    (6, [(0, 1, 5), (2, 3, 7), (3, 4, 1)], 2),  # unreachable nodes
+    (4, [(0, 1, 1), (1, 2, 1), (2, 3, 1), (3, 0, 1),
+         (0, 2, 1)], 3),                        # all ties
+    (3, [(0, 0, -10), (0, 1, -2), (1, 2, -3),
+         (0, 2, 4)], 0),                        # self-loop, negatives
+    (1, [], 0),                                 # single node
+    (3, [(0, 1, 2)], 2),                        # isolated start
+]
+
+
+def dsu_components(n, edges):
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for u, v, _w in edges:
+        ru, rv = find(u), find(v)
+        if ru != rv:
+            parent[ru] = rv
+    return [find(x) for x in range(n)]
+
+
+def brute_min_forest_weight(n, edges, nodes=None):
+    """Minimum weight over all edge subsets that form a
+    forest spanning exactly the input components (or, with
+    `nodes`, spanning that node set, which must be one
+    component).  Independent of any greedy algorithm."""
+    from itertools import combinations
+    cand = [(u, v, w) for u, v, w in edges if u != v]
+    if nodes is None:
+        target = dsu_components(n, edges)
+        # component identity up to relabelling: same partition
+        def spans(sub):
+            comp = dsu_components(n, sub)
+            return all((comp[a] == comp[b]) == (target[a] == target[b])
+                       for a in range(n) for b in range(n))
+    else:
+        def spans(sub):
+            comp = dsu_components(n, sub)
+            return len({comp[x] for x in nodes}) == 1
+    best = None
+    for r in range(len(cand) + 1):
+        for sub in combinations(cand, r):
+            # forest: no edge joins already-connected nodes
+            parent = list(range(n))
+
+            def find(x):
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            ok = True
+            for u, v, _w in sub:
+                if find(u) == find(v):
+                    ok = False
+                    break
+                parent[find(u)] = find(v)
+            if ok and spans(list(sub)):
+                weight = sum(w for _u, _v, w in sub)
+                if best is None or weight < best:
+                    best = weight
+    assert best is not None
+    return best
+
+
+def oracle_kruskal(n, edges):
+    """Exact surface order (weight, min endpoint, max
+    endpoint; normalised output), validated against the
+    proved specification and the brute-force optimum."""
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    out = []
+    for u, v, w in sorted(edges,
+                          key=lambda e: (e[2], min(e[0], e[1]),
+                                         max(e[0], e[1]))):
+        if u == v:
+            continue
+        if find(u) != find(v):
+            parent[find(u)] = find(v)
+            out.append((min(u, v), max(u, v), w))
+    # specification: forest spanning exactly the input
+    # components, of brute-force minimum weight
+    comp_in = dsu_components(n, edges)
+    comp_out = dsu_components(n, out)
+    assert all((comp_in[a] == comp_in[b]) ==
+               (comp_out[a] == comp_out[b])
+               for a in range(n) for b in range(n)), (n, edges, out)
+    assert sum(w for _u, _v, w in out) == \
+        brute_min_forest_weight(n, edges), (n, edges, out)
+    return out
+
+
+def oracle_prim(n, edges, start):
+    """Exact surface frontier discipline (weight, from, to)
+    via a textbook heap, validated against the proved
+    specification: a spanning tree of the start component
+    of brute-force minimum weight (the Kruskal optimum)."""
+    import heapq
+    adj = [[] for _ in range(n)]
+    for u, v, w in edges:
+        adj[u].append((v, w))
+        if v != u:
+            adj[v].append((u, w))
+    visited = [False] * n
+    heap = [(0, start, start)]
+    out = []
+    while heap:
+        w, frm, to = heapq.heappop(heap)
+        if visited[to]:
+            continue
+        visited[to] = True
+        if frm != to:
+            out.append((frm, to, w))
+        for nbr, nw in adj[to]:
+            if not visited[nbr]:
+                heapq.heappush(heap, (nw, to, nbr))
+    comp = [x for x in range(n)
+            if dsu_components(n, edges)[x] ==
+            dsu_components(n, edges)[start]]
+    assert sorted({start} | {x for e in out for x in e[:2]}) == comp, \
+        (n, edges, start, out)
+    assert len(out) == len(comp) - 1, (n, edges, start, out)
+    assert sum(w for _u, _v, w in out) == \
+        brute_min_forest_weight(n, edges, nodes=comp), \
+        (n, edges, start, out)
+    return out
+
+
 def fmt(label, vals):
     return label + "".join(f" {v}" for v in vals)
 
@@ -536,6 +713,14 @@ def expected_lines():
         path = oracle_astar(wadj, start, goal, heur)
         lines.append(f"astar{idx} none" if path is None
                      else fmt(f"astar{idx}", path))
+    for idx, (n, edges) in enumerate(KRUSKAL_CASES):
+        out = oracle_kruskal(n, edges)
+        lines.append(f"kruskal{idx} " + (" ".join(
+            f"{u}-{v}:{w}" for u, v, w in out) if out else "-"))
+    for idx, (n, edges, start) in enumerate(PRIM_CASES):
+        out = oracle_prim(n, edges, start)
+        lines.append(f"prim{idx} " + (" ".join(
+            f"{u}-{v}:{w}" for u, v, w in out) if out else "-"))
     for idx, vals in enumerate(HEAP_CASES):
         lines.append(fmt(f"heapmin{idx}", sorted(vals)))
         lines.append(fmt(f"heapmax{idx}", sorted(vals, reverse=True)))
@@ -565,6 +750,15 @@ def gen_program():
     src.append("        for j in 0..comp.len() {")
     src.append('            if j == 0 { line = f"{line}{comp.get(j)}" } else { line = f"{line},{comp.get(j)}" }')
     src.append("        }")
+    src.append("    }")
+    src.append("    beam line")
+    src.append("}")
+    src.append("pulse show_mst(label: str, v: ref Vec<(int, int, int)>) {")
+    src.append("    if v.len() == 0 { beam f\"{label} -\"; return }")
+    src.append("    shadow line = label")
+    src.append("    for i in 0..v.len() {")
+    src.append("        atom e = v.get(i)")
+    src.append("        line = f\"{line} {e.0}-{e.1}:{e.2}\"")
     src.append("    }")
     src.append("    beam line")
     src.append("}")
@@ -681,6 +875,22 @@ def gen_program():
         src.append(f'        diverge Option.Some(path) -> show_ints("astar{idx}", path)')
         src.append(f'        diverge Option.None -> beam "astar{idx} none"')
         src.append("    }")
+    for idx, (n, edges) in enumerate(KRUSKAL_CASES):
+        src.append(
+            f"    shadow ke{idx}: Vec<(int, int, int)> = "
+            "spawn Vec<(int, int, int)> { }")
+        for u, v, w in edges:
+            src.append(f"    ke{idx}.push(({u}, {v}, {w}))")
+        src.append(
+            f'    show_mst("kruskal{idx}", graph_kruskal({n}, ke{idx}))')
+    for idx, (n, edges, start) in enumerate(PRIM_CASES):
+        src.append(f"    shadow pw{idx} = wadj_new({n})")
+        for u, v, w in edges:
+            src.append(f"    wadj_add(pw{idx}, {u}, {v}, {w})")
+            if v != u:
+                src.append(f"    wadj_add(pw{idx}, {v}, {u}, {w})")
+        src.append(
+            f'    show_mst("prim{idx}", graph_prim(pw{idx}, {start}))')
     for idx, vals in enumerate(HEAP_CASES):
         for kind, push, pop, heapify in [
             ("heapmin", "heap_push", "heap_pop", None),
@@ -762,6 +972,8 @@ def main():
           f"bellman-ford x{len(BF_CASES)}, "
           f"floyd x{len(FLOYD_CASES)}, "
           f"astar x{len(ASTAR_CASES)}, "
+          f"kruskal x{len(KRUSKAL_CASES)}, "
+          f"prim x{len(PRIM_CASES)}, "
           f"heap x{len(HEAP_CASES) * 6}); "
           "mismatch self-test caught")
     return 0
