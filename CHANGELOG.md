@@ -25,6 +25,28 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: Floyd-Warshall in-place sweep ∀-theorems — an
+  `AlgoFloydInPlace` model in `tests/formal/lean/XPhageCore.lean`
+  closing the aliasing gap `AlgoFloyd` left pinned by linkage:
+  the surface `graph_floyd_warshall` updates one flat table in
+  place, so a cell read later in a `k` phase may already have
+  been written in that phase. Proved for every table, every
+  `k` and every cell order (repeats included): while the `k`
+  diagonal is not negative the `k` row and column cannot move
+  during the phase (`fwStep_row`/`fwStep_col` — relaxing
+  through `k` adds the non-negative diagonal), so every
+  in-place write computes the simultaneous-update value
+  (`fwSweep_eq_simultaneous`), and a covering sweep from
+  `fw E k` lands exactly on `fw E (k + 1)` below `n`
+  (`fwSweep_fw`) — phase-by-phase agreement exactly while no
+  negative diagonal has appeared, the condition under which
+  the surface returns a table at all. The negative-diagonal
+  divergence, flat `Vec` layout, reachability side-table and
+  overflow stay pinned by `check_algo_linkage.py` Floyd cases
+  and the golden Floyd lines. Sources: Floyd, CACM 5(6),
+  1962; Warshall, JACM 9(1), 1962. Not a whole-language
+  claim, limitations stays, no `sorry`.
+
 - Formal core: heap drain and heap sort ∀-theorems — an
   `AlgoHeapDrain` model in `tests/formal/lean/XPhageCore.lean`
   composing the array-layout pop (`popArr_spec`: root is an

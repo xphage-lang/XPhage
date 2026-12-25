@@ -1888,6 +1888,35 @@ bound is mechanized and stability is not claimed (the
 surface documents `heap_sort` as not stable).  Not a
 whole-language claim; the limitations section stays.
 
+## Algo stdlib: Floyd-Warshall in-place sweep
+
+The `AlgoFloydInPlace` model closes the aliasing gap
+the simultaneous-update `AlgoFloyd` recurrence left
+pinned by linkage.  The surface `graph_floyd_warshall`
+updates one flat table in place, so a cell read later
+in a `k` phase may already have been written in that
+phase.  Proved for every table, every `k` and every
+cell order, repeats included: while the `k` diagonal
+is not negative (`DiagNonneg`), the `k` row and column
+are fixed points of the step (`fwStep_row`,
+`fwStep_col` -- relaxing through `k` adds the
+non-negative diagonal), so every in-place write
+computes the simultaneous value
+(`fwSweep_eq_simultaneous`: swept cells hold their
+step value against the starting table, unswept cells
+are untouched), and a covering sweep starting from
+`fw E k` lands exactly on `fw E (k + 1)` at every cell
+below `n` (`fwSweep_fw`).  Agreement is therefore
+phase by phase exactly while no negative diagonal has
+appeared, which is the condition under which the
+surface returns a table at all; the
+negative-diagonal divergence, the flat `Vec` layout,
+the reachability side-table and overflow are not
+modelled and stay pinned by
+`tests/formal/check_algo_linkage.py` Floyd cases and
+the golden Floyd lines.  Not a whole-language claim;
+the limitations section stays.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",

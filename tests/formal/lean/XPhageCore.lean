@@ -61103,4 +61103,286 @@ example :
 
 end AlgoHeapDrain
 
+/-! ## Algo stdlib: Floyd-Warshall in-place sweep ∀-theorems
+
+    `AlgoFloyd` mechanizes the simultaneous-update
+    recurrence `fw E (k+1) i j = minOpt (fw E k i j)
+    (fw E k i k + fw E k k j)`.  The surface
+    `graph_floyd_warshall` updates one flat table in
+    place: for fixed `k` it sweeps `i`, then `j`,
+    reading `d[i][k]` (cached per row) and the current
+    `d[k][j]`, writing `d[i][j]` -- so a cell read later
+    in the same `k` phase may already have been written
+    in that phase.  This section proves the aliasing is
+    harmless exactly under the condition the diagonal
+    check enforces: while `d[k][k]` is not negative
+    (`none`, or `some c` with `0 ≤ c`), the `k` row and
+    column cannot move during the phase -- relaxing
+    `d[i][k]` through `k` adds `d[k][k] ≥ 0`, relaxing
+    `d[k][j]` through `k` likewise -- so every in-place
+    write computes the simultaneous value, in any cell
+    order, repeats included, and a sweep covering every
+    cell below `n` lands exactly on `fw E (k+1)` there.
+    With a negative diagonal the two can differ, which
+    is precisely the case the surface reports as `none`;
+    that divergence is not modelled beyond this
+    condition.  The flat `Vec` layout, reachability
+    side-table and `int` overflow stay pinned by
+    `check_algo_linkage.py` Floyd cases and the golden
+    Floyd lines.
+
+    Sources: Floyd, "Algorithm 245: Shortest Path",
+    CACM 5(6), 1962; Warshall, "A Theorem on Boolean
+    Matrices", JACM 9(1), 1962.  The model and proofs
+    are this project's own; no code copied. -/
+
+namespace AlgoFloydInPlace
+
+open AlgoSP AlgoFloyd
+
+/-- One simultaneous Floyd step at intermediate `k`
+    against table `d`: the right-hand side of the
+    `fw E (k+1)` recurrence with `d := fw E k`. -/
+def fwStep (k : Nat) (d : Nat → Nat → Option Int)
+    (i j : Nat) : Option Int :=
+  minOpt (d i j)
+    ((d i k).bind (fun a => (d k j).map (fun b => a + b)))
+
+theorem fw_succ_eq_fwStep (E : List Edge) (k i j : Nat) :
+    fw E (k + 1) i j = fwStep k (fw E k) i j := rfl
+
+theorem minOpt_none_left (b : Option Int) :
+    minOpt none b = b := rfl
+
+theorem minOpt_none_right (x : Int) :
+    minOpt (some x) none = some x := rfl
+
+theorem minOpt_some_some (x y : Int) :
+    minOpt (some x) (some y) = some (min x y) := rfl
+
+/-- `minOpt` absorption: relaxing an already-relaxed
+    entry through the same candidate changes nothing. -/
+theorem minOpt_absorb (a b : Option Int) :
+    minOpt (minOpt a b) b = minOpt a b := by
+  cases a with
+  | none => cases b <;> simp [minOpt_none_left, minOpt_some_some]
+  | some x =>
+      cases b with
+      | none => simp [minOpt_none_right]
+      | some y => simp [minOpt_some_some]
+
+/-- Relaxing through a non-negative diagonal does not
+    move the entry: `minOpt a (a + c) = a` for `0 ≤ c`,
+    and likewise with the diagonal on the left. -/
+theorem minOpt_add_nonneg_right (a : Option Int) {c : Int}
+    (hc : 0 ≤ c) :
+    minOpt a (a.map (fun x => x + c)) = a := by
+  cases a with
+  | none => rfl
+  | some x =>
+      show minOpt (some x) (some (x + c)) = some x
+      rw [minOpt_some_some]
+      congr 1
+      omega
+
+theorem minOpt_add_nonneg_left (a : Option Int) {c : Int}
+    (hc : 0 ≤ c) :
+    minOpt a (a.map (fun x => c + x)) = a := by
+  cases a with
+  | none => rfl
+  | some x =>
+      show minOpt (some x) (some (c + x)) = some x
+      rw [minOpt_some_some]
+      congr 1
+      omega
+
+/-- The diagonal condition: `d k k` is not negative. -/
+def DiagNonneg (k : Nat) (d : Nat → Nat → Option Int) : Prop :=
+  ∀ c : Int, d k k = some c → 0 ≤ c
+
+/-- Under a non-negative diagonal, the `k` column is a
+    fixed point of the step: `fwStep k d i k = d i k`. -/
+theorem fwStep_col {k : Nat} {d : Nat → Nat → Option Int}
+    (hdiag : DiagNonneg k d) (i : Nat) :
+    fwStep k d i k = d i k := by
+  unfold fwStep
+  cases hkk : d k k with
+  | none =>
+      cases d i k <;> simp [hkk, minOpt_none_left, minOpt_none_right]
+  | some c =>
+      have hc : 0 ≤ c := hdiag c hkk
+      cases hik : d i k with
+      | none => simp [hkk, hik, minOpt_none_left]
+      | some a =>
+          simp only [hik, hkk, Option.bind_some, Option.map_some]
+          exact minOpt_add_nonneg_right (some a) hc
+
+/-- Under a non-negative diagonal, the `k` row is a
+    fixed point of the step: `fwStep k d k j = d k j`. -/
+theorem fwStep_row {k : Nat} {d : Nat → Nat → Option Int}
+    (hdiag : DiagNonneg k d) (j : Nat) :
+    fwStep k d k j = d k j := by
+  unfold fwStep
+  cases hkk : d k k with
+  | none =>
+      cases d k j <;> simp [hkk, minOpt_none_left, minOpt_none_right]
+  | some c =>
+      have hc : 0 ≤ c := hdiag c hkk
+      cases hkj : d k j with
+      | none => simp [hkk, hkj, minOpt_none_left]
+      | some b =>
+          simp only [hkj, hkk, Option.bind_some, Option.map_some]
+          exact minOpt_add_nonneg_left (some b) hc
+
+/-- One in-place write: set cell `(i, j)` to its step
+    value computed from the current table. -/
+def fwWrite (k : Nat) (d : Nat → Nat → Option Int)
+    (cell : Nat × Nat) : Nat → Nat → Option Int :=
+  fun a b =>
+    if a = cell.1 ∧ b = cell.2 then fwStep k d cell.1 cell.2
+    else d a b
+
+/-- An in-place sweep over a cell list, in list order:
+    the surface `i`/`j` loops at fixed `k`, abstracted
+    to any order. -/
+def fwSweep (k : Nat) (d : Nat → Nat → Option Int) :
+    List (Nat × Nat) → Nat → Nat → Option Int
+  | [] => d
+  | cell :: cells => fwSweep k (fwWrite k d cell) cells
+
+/-- Sweep invariant, for every cell list: under a
+    non-negative diagonal of the starting table, every
+    cell already swept holds its simultaneous step value
+    against the starting table, every unswept cell still
+    holds its starting value, and the `k` row/column
+    never move.  Stated with the swept set explicit so
+    the induction composes. -/
+theorem fwSweep_spec {k : Nat} :
+    ∀ (cells : List (Nat × Nat)) (d₀ d : Nat → Nat → Option Int)
+      (done : List (Nat × Nat)),
+      DiagNonneg k d₀ →
+      (∀ i j : Nat, d i j =
+        if (i, j) ∈ done then fwStep k d₀ i j else d₀ i j) →
+      ∀ i j : Nat, fwSweep k d cells i j =
+        if (i, j) ∈ done ++ cells then fwStep k d₀ i j
+        else d₀ i j := by
+  intro cells
+  induction cells with
+  | nil =>
+      intro d₀ d done _ hd i j
+      simpa [fwSweep] using hd i j
+  | cons cell cells ih =>
+      intro d₀ d done hdiag hd i j
+      have hrow : ∀ x : Nat, d x k = d₀ x k := by
+        intro x
+        rw [hd x k]
+        by_cases hmem : (x, k) ∈ done
+        · rw [ite_eq_left hmem]
+          exact fwStep_col hdiag x
+        · rw [ite_eq_right hmem]
+      have hcol : ∀ x : Nat, d k x = d₀ k x := by
+        intro x
+        rw [hd k x]
+        by_cases hmem : (k, x) ∈ done
+        · rw [ite_eq_left hmem]
+          exact fwStep_row hdiag x
+        · rw [ite_eq_right hmem]
+      have hstep_cur : fwStep k d cell.1 cell.2 =
+          fwStep k d₀ cell.1 cell.2 := by
+        unfold fwStep
+        rw [hrow cell.1, hcol cell.2, hd cell.1 cell.2]
+        by_cases hmem : (cell.1, cell.2) ∈ done
+        · rw [ite_eq_left hmem]
+          unfold fwStep
+          exact minOpt_absorb _ _
+        · rw [ite_eq_right hmem]
+      have hd' : ∀ a b : Nat, fwWrite k d cell a b =
+          if (a, b) ∈ done ++ [cell] then fwStep k d₀ a b
+          else d₀ a b := by
+        intro a b
+        unfold fwWrite
+        by_cases hcell : a = cell.1 ∧ b = cell.2
+        · rw [ite_eq_left hcell]
+          have hmem : (a, b) ∈ done ++ [cell] := by
+            rw [List.mem_append]
+            exact Or.inr (by
+              simp only [List.mem_cons, List.not_mem_nil,
+                or_false]
+              exact Prod.ext hcell.1 hcell.2)
+          rw [ite_eq_left hmem, hstep_cur]
+          rw [← hcell.1, ← hcell.2]
+        · rw [ite_eq_right hcell, hd a b]
+          by_cases hmem : (a, b) ∈ done
+          · have hmem' : (a, b) ∈ done ++ [cell] :=
+              List.mem_append_left _ hmem
+            rw [ite_eq_left hmem, ite_eq_left hmem']
+          · have hmem' : (a, b) ∉ done ++ [cell] := by
+              rw [List.mem_append]
+              intro h
+              cases h with
+              | inl h => exact hmem h
+              | inr h =>
+                  simp only [List.mem_cons, List.not_mem_nil,
+                    or_false] at h
+                  exact hcell ⟨congrArg Prod.fst h, congrArg Prod.snd h⟩
+            rw [ite_eq_right hmem, ite_eq_right hmem']
+      have := ih d₀ (fwWrite k d cell) (done ++ [cell])
+        hdiag hd' i j
+      have hmem_eq : (i, j) ∈ (done ++ [cell]) ++ cells ↔
+          (i, j) ∈ done ++ cell :: cells := by
+        have hcons : [cell] ++ cells = cell :: cells := rfl
+        rw [List.append_assoc, hcons]
+      show fwSweep k (fwWrite k d cell) cells i j = _
+      rw [this]
+      by_cases hmem : (i, j) ∈ done ++ cell :: cells
+      · rw [ite_eq_left hmem,
+          ite_eq_left (hmem_eq.mpr hmem)]
+      · rw [ite_eq_right hmem,
+          ite_eq_right (fun h => hmem (hmem_eq.mp h))]
+
+/-- The headline aliasing theorem: an in-place sweep at
+    intermediate `k` over any cell list, starting from a
+    table whose `k` diagonal is not negative, leaves
+    every swept cell at its simultaneous-update value
+    and every other cell untouched.  Cell order and
+    repeats do not matter. -/
+theorem fwSweep_eq_simultaneous {k : Nat}
+    {d : Nat → Nat → Option Int} (hdiag : DiagNonneg k d)
+    (cells : List (Nat × Nat)) (i j : Nat) :
+    fwSweep k d cells i j =
+      if (i, j) ∈ cells then fwStep k d i j else d i j := by
+  have := fwSweep_spec cells d d [] hdiag
+    (by intro a b; simp) i j
+  simpa using this
+
+/-- Covering form: a sweep visiting every cell below
+    `n` (the surface `i`/`j` loops) lands exactly on the
+    simultaneous table there. -/
+theorem fwSweep_cover {k n : Nat}
+    {d : Nat → Nat → Option Int} (hdiag : DiagNonneg k d)
+    {cells : List (Nat × Nat)}
+    (hcover : ∀ i j : Nat, i < n → j < n → (i, j) ∈ cells)
+    {i j : Nat} (hi : i < n) (hj : j < n) :
+    fwSweep k d cells i j = fwStep k d i j := by
+  rw [fwSweep_eq_simultaneous hdiag cells i j,
+    ite_eq_left (hcover i j hi hj)]
+
+/-- Tied to the mechanized recurrence: starting a
+    covering in-place sweep from `fw E k`, with the `k`
+    diagonal not negative, produces `fw E (k + 1)` at
+    every cell below `n`.  So the surface's in-place
+    phase and the simultaneous model agree phase by
+    phase exactly while no negative diagonal has
+    appeared -- the condition under which the surface
+    returns a table at all. -/
+theorem fwSweep_fw {E : List Edge} {k n : Nat}
+    (hdiag : DiagNonneg k (fw E k))
+    {cells : List (Nat × Nat)}
+    (hcover : ∀ i j : Nat, i < n → j < n → (i, j) ∈ cells)
+    {i j : Nat} (hi : i < n) (hj : j < n) :
+    fwSweep k (fw E k) cells i j = fw E (k + 1) i j := by
+  rw [fwSweep_cover hdiag hcover hi hj, fw_succ_eq_fwStep]
+
+end AlgoFloydInPlace
+
 end XPhageCore

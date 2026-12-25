@@ -29,7 +29,10 @@ negativity matching negative cycles (AlgoFloyd) and the
 A* frontier under a consistent heuristic -- extract-min
 by f settling optimally (AlgoAStar) and the Bellman-Ford
 detection converse -- relaxable after n-1 rounds iff a
-reachable negative cycle (AlgoBFConverse), for
+reachable negative cycle (AlgoBFConverse), the heap
+drain / heap_sort sorted-permutation specification
+(AlgoHeapDrain) and the Floyd-Warshall in-place sweep
+aliasing theorem (AlgoFloydInPlace), for
 functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program
