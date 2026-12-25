@@ -687,6 +687,14 @@ check_file "stage1 perf: string append aliasing, insertion-ordered Map/Set, comp
 check_file "collections: method surface — Map/Set/Vec ops, overwrite, remove counts, clear/is_empty (15 checks)" "$DIR/stdlib/collections_map_set.xp" "$DIR/stdlib/collections_map_set.expected"
 check_file "collections: freq/group/set-algebra/dedup scenario via the module (35 checks)" "$DIR/stdlib/collections_typed.xp" "$DIR/stdlib/collections_typed.expected"
 check_file "stdlib expansion: higher-order core/collections, string/io/os/json/math additions (Python oracle)" "$DIR/stdlib/stdlib_expansion.xp" "$DIR/stdlib/stdlib_expansion.expected"
+check_file "stdlib maturation: StringBuilder, map entry/iteration, os_capture exit code + exact stdout" "$DIR/stdlib/stdlib_mature.xp" "$DIR/stdlib/stdlib_mature.expected"
+# stdin whole-read: pipe three lines (last unterminated) into the program.
+STDIN_GOT=$(printf 'alpha\nbeta\ngamma' | run "$DIR/stdlib/stdlib_stdin.xp")
+check_eq "io: io_read_stdin_lines pipes whole stdin, second read at EOF is empty" "$STDIN_GOT" "stdin_lines 3
+stdin_line [alpha]
+stdin_line [beta]
+stdin_line [gamma]
+stdin_again 0"
 check_file "algo: merge sort/bounds/quickselect/prefix/heap/union-find/graph/KMP (Python oracle)" "$DIR/stdlib/algo.xp" "$DIR/stdlib/algo.expected"
 check_file "algo2: max-heap/Bellman-Ford/Floyd-Warshall/A*/Kruskal/Prim/SCC (Python oracle)" "$DIR/stdlib/algo2.xp" "$DIR/stdlib/algo2.expected"
 check_file "csv: RFC 4180 parse/stringify/records + strict errors (Python csv oracle)" "$DIR/stdlib/csv_basic.xp" "$DIR/stdlib/csv_basic.expected"
