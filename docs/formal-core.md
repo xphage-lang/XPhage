@@ -1741,12 +1741,48 @@ through every branch, including optional semicolons and
 the `else` branch.
 
 Honest scope: the modelled fragment only. Postfix
-call/index/member/`?`, generics, and the rest of the real
+call/index/member/`?` are modelled separately below;
+generics and the rest of the real
 declaration grammar are not in it, and progress says
 nothing about the C++ parser beyond the corpus differential
 and table refinement already pinned, nor about diagnostic
 span/extent quality, which remains corpus-pinned. Not a
 whole-language claim; the limitations section stays.
+
+## Parser postfix chains ∀-theorem
+
+The `ParserPostfix` model mechanizes the postfix layer
+the Pratt fragment excludes -- call, index, member
+(named field and tuple position `point.0`), and `?`
+propagate, at precedence 15 -- as a chain parser over
+an already-parsed fragment primary, mirroring
+`parse_call`/`parse_index`/`parse_member` in
+`parser.cpp` including optional comma separation of
+call arguments (juxtaposed arguments and a trailing
+comma parse, as on the surface). Proved for every
+token list and fuel: a successful argument list
+strictly advances and leaves a suffix
+(`parseArgsF_progress`); a successful chain parse
+returns a postfix extension of its input
+(`PostfixChain`), leaves a suffix remainder, never
+goes backwards, and leaves the input untouched only
+when it returns the input expression
+(`parsePostfixF_spec`); with fuel exceeding the token
+count the remainder cannot start with an
+always-succeeding postfix token (`?`, `.name`, `.0`),
+so the chain is maximal for those
+(`parsePostfixF_maximal_simple`); and a fragment
+primary followed by its chain strictly advances
+(`parsePrimaryPostfixF_progress`). Honest scope:
+arguments and index expressions are fragment
+expressions, so a postfix chain nested inside an
+argument is not modelled; the interaction with binary
+operators after the chain (the surface Pratt loop
+continuing at lower precedence) and generics stay
+outside; progress/shape say nothing about the C++
+parser beyond the corpus differential. Sources:
+Pratt, *POPL* 1973. Not a whole-language claim,
+limitations stays, no `sorry`.
 
 ## Algo stdlib: KMP failure function and search
 

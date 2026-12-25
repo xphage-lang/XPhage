@@ -25,6 +25,29 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: parser postfix-chain ∀-theorems — a
+  `ParserPostfix` model in
+  `tests/formal/lean/XPhageCore.lean` of the postfix
+  layer the Pratt fragment excluded (call, index,
+  member including tuple position, `?` propagate),
+  mirroring `parse_call`/`parse_index`/`parse_member`
+  including optional comma separation of arguments,
+  proved for every token list and fuel: argument lists
+  strictly advance (`parseArgsF_progress`), a chain
+  parse returns a postfix extension of its input with
+  a suffix remainder that never goes backwards
+  (`parsePostfixF_spec`), the chain is maximal for
+  always-succeeding postfix tokens when fuel exceeds
+  the token count (`parsePostfixF_maximal_simple`), and
+  primary-plus-chain strictly advances
+  (`parsePrimaryPostfixF_progress`); the parse
+  behavioural corpus gains call/index/member and
+  propagate chain cases (8 inputs). Postfix nested
+  inside arguments, binary-operator interaction after
+  the chain, and generics stay outside. Source: Pratt,
+  *POPL* 1973. Not a whole-language claim, limitations
+  stays, no `sorry`.
+
 - Formal core: A* re-expansion ∀-theorem — an
   `AlgoAStarReopen` model in
   `tests/formal/lean/XPhageCore.lean` of `graph_astar`'s

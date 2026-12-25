@@ -44255,7 +44255,7 @@ example :
 /-- Parser corpus sources, pinned identically
     in `tests/formal/check_parse_behaviour.py`. -/
 def parseCorpusSources : List String :=
-  ["pulse main() -> int { shadow x = 1 + 2 * 3; beam x; }", "pulse f(a: int) -> int { if a > 0 { return a; } else { return 0 - a; } }", "pulse main() -> int { shadow y = 1 |> inc; beam y; }", "enum Color { Red Green Blue } pulse main() -> int { beam 0; }", "pulse main() -> int { shadow i = 0; while i < 3 { i = i + 1; } beam i; }", "pulse main() -> int { beam 1 + 2 == 3; }"]
+  ["pulse main() -> int { shadow x = 1 + 2 * 3; beam x; }", "pulse f(a: int) -> int { if a > 0 { return a; } else { return 0 - a; } }", "pulse main() -> int { shadow y = 1 |> inc; beam y; }", "enum Color { Red Green Blue } pulse main() -> int { beam 0; }", "pulse main() -> int { shadow i = 0; while i < 3 { i = i + 1; } beam i; }", "pulse main() -> int { beam 1 + 2 == 3; }", "pulse main() -> int { shadow y = f(x)[0].field; beam y; }", "pulse main() -> int { shadow y = g(x)?; beam y; }"]
 
 /-- Expected AST preorder per corpus source:
     (depth, kind, value), with the parse
@@ -44272,11 +44272,13 @@ def parseCorpusExpected :
     [(0, "EnumDecl", "Color"), (1, "EnumVariant", "Red"), (1, "EnumVariant", "Green"), (1, "EnumVariant", "Blue"), (0, "PulseDecl", "main"), (1, "Block", ""), (2, "BeamStmt", ""), (3, "IntLit", "0"), (999, "errors", "0")],
     [(0, "PulseDecl", "main"), (1, "Block", ""), (2, "ShadowDecl", "i"), (3, "IntLit", "0"), (2, "WhileStmt", ""), (3, "BinaryOp", "<"), (4, "Identifier", "i"), (4, "IntLit", "3"), (3, "Block", ""), (4, "ExprStmt", ""), (5, "AssignExpr", "="), (6, "Identifier", "i"), (6, "BinaryOp", "+"), (7, "Identifier", "i"), (7, "IntLit", "1"), (2, "BeamStmt", ""), (3, "Identifier", "i"), (999, "errors", "0")],
     [(0, "PulseDecl", "main"), (1, "Block", ""), (2, "BeamStmt", ""), (3, "BinaryOp", "=="), (4, "BinaryOp", "+"), (5, "IntLit", "1"), (5, "IntLit", "2"), (4, "IntLit", "3"), (999, "errors", "0")],
+    [(0, "PulseDecl", "main"), (1, "Block", ""), (2, "ShadowDecl", "y"), (3, "MemberExpr", "field"), (4, "IndexExpr", ""), (5, "CallExpr", ""), (6, "Identifier", "f"), (6, "Identifier", "x"), (5, "IntLit", "0"), (2, "BeamStmt", ""), (3, "Identifier", "y"), (999, "errors", "0")],
+    [(0, "PulseDecl", "main"), (1, "Block", ""), (2, "ShadowDecl", "y"), (3, "PropagateExpr", "?"), (4, "CallExpr", ""), (5, "Identifier", "g"), (5, "Identifier", "x"), (2, "BeamStmt", ""), (3, "Identifier", "y"), (999, "errors", "0")],
   ]
 
 theorem parseCorpus_lengths :
-    parseCorpusSources.length = 6 ∧
-    parseCorpusExpected.length = 6 := by
+    parseCorpusSources.length = 8 ∧
+    parseCorpusExpected.length = 8 := by
   decide
 
 /-- Every corpus program parses without
@@ -64082,5 +64084,851 @@ example :
       some (some 0) := by decide
 
 end AlgoAStarReopen
+
+/- ── Parser fragment extension: postfix chains ──────────────
+
+   The modelled Pratt fragment above excludes postfix
+   call/index/member/`?` (precedence 15 in the real
+   table, `frontPrec`): the surface parses them in the
+   Pratt loop (`parse_infix` dispatching to `parse_call` /
+   `parse_index` / `parse_member` / propagate in
+   compiler/xphage_parse/src/parser.cpp).  This section
+   models that postfix layer as its own chain parser over
+   an already-parsed primary, mirroring the surface
+   shapes: call arguments are fragment expressions
+   separated by optional commas (the surface matches a
+   comma optionally after each argument, so juxtaposed
+   arguments and a trailing comma both parse), index
+   takes one fragment expression in brackets, member
+   takes an identifier or a tuple-position integer
+   literal (`point.0`), and `?` propagates.  Arguments
+   and index expressions are fragment expressions
+   (`parseExprF`), so a postfix chain nested inside an
+   argument is not modelled, and neither is the
+   interaction with binary operators after the chain
+   (the surface Pratt loop continues at lower
+   precedence; here the chain parser simply stops).
+   Generics and the rest of the declaration grammar stay
+   outside.
+
+   Proved for every token list and fuel: a successful
+   argument list strictly advances and leaves a suffix
+   (`parseArgsF_progress`); a successful chain parse
+   returns a postfix extension of its input
+   (`PostfixChain`), leaves a suffix remainder, never
+   goes backwards, and leaves the input untouched only
+   when it returns the input expression
+   (`parsePostfixF_spec`); with fuel exceeding the
+   token count the remainder cannot start with an
+   always-succeeding postfix token (`?`, `.name`,
+   `.0`), so the chain is maximal for those
+   (`parsePostfixF_maximal_simple`); and a fragment
+   primary followed by a postfix chain strictly
+   advances (`parsePrimaryPostfixF_progress`).
+   Sources: Pratt, "Top down operator precedence",
+   POPL 1973 (the precedence-climbing frame the postfix
+   layer sits in); the surface shapes are
+   `parse_call`/`parse_index`/`parse_member` in
+   parser.cpp.  The model and proofs are this
+   project's own. -/
+
+theorem TokSuffix.tail {t : FrontTok}
+    {rest toks : List FrontTok}
+    (h : TokSuffix (t :: rest) toks) :
+    TokSuffix rest toks := by
+  obtain ⟨pre, rfl⟩ := h
+  exact ⟨pre ++ [t], by simp [List.append_assoc]⟩
+
+namespace ParserPostfix
+
+/-- Postfix expression: a fragment primary wrapped in
+    call/index/member/propagate layers, innermost first. -/
+inductive PExpr where
+  | base (e : FrontExpr)
+  | call (f : PExpr) (args : List FrontExpr)
+  | index (a : PExpr) (i : FrontExpr)
+  | member (a : PExpr) (name : String)
+  | propagate (a : PExpr)
+  deriving DecidableEq, Repr
+
+/-- `PostfixChain e e'`: `e'` is `e` wrapped in a
+    (possibly empty) sequence of postfix layers. -/
+inductive PostfixChain : PExpr → PExpr → Prop where
+  | refl (e : PExpr) : PostfixChain e e
+  | call {e e' : PExpr} (args : List FrontExpr) :
+      PostfixChain e e' →
+      PostfixChain e (PExpr.call e' args)
+  | index {e e' : PExpr} (i : FrontExpr) :
+      PostfixChain e e' →
+      PostfixChain e (PExpr.index e' i)
+  | member {e e' : PExpr} (name : String) :
+      PostfixChain e e' →
+      PostfixChain e (PExpr.member e' name)
+  | propagate {e e' : PExpr} :
+      PostfixChain e e' →
+      PostfixChain e (PExpr.propagate e')
+
+theorem PostfixChain.trans {a b c : PExpr}
+    (h₁ : PostfixChain a b) (h₂ : PostfixChain b c) :
+    PostfixChain a c := by
+  induction h₂ with
+  | refl => exact h₁
+  | call args _ ih => exact PostfixChain.call args ih
+  | index i _ ih => exact PostfixChain.index i ih
+  | member name _ ih => exact PostfixChain.member name ih
+  | propagate _ ih => exact PostfixChain.propagate ih
+
+/-- Call argument list, after the opening `(`: fragment
+    expressions separated by optional commas (the
+    surface's optional comma match), closed by `)`.
+    Fuel-bounded. -/
+def parseArgsF : Nat → List FrontTok →
+    Option (List FrontExpr × List FrontTok)
+  | 0, _ => none
+  | _ + 1, FrontTok.op ")" :: rest => some ([], rest)
+  | fuel + 1, toks =>
+      match parseExprF fuel 0 toks with
+      | some (e, FrontTok.op "," :: rest) =>
+          match parseArgsF fuel rest with
+          | some (args, rest') => some (e :: args, rest')
+          | none => none
+      | some (e, FrontTok.op ")" :: rest) =>
+          some ([e], rest)
+      | some (e, rest) =>
+          match parseArgsF fuel rest with
+          | some (args, rest') => some (e :: args, rest')
+          | none => none
+      | none => none
+
+theorem parseArgsF_progress : ∀ (fuel : Nat)
+    (toks : List FrontTok) (args : List FrontExpr)
+    (rest : List FrontTok),
+    parseArgsF fuel toks = some (args, rest) →
+    rest.length < toks.length ∧ TokSuffix rest toks := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro toks args rest h
+      simp [parseArgsF] at h
+  | succ fuel ih =>
+      intro toks args rest h
+      cases toks with
+      | nil =>
+          simp only [parseArgsF] at h
+          cases hExpr : parseExprF fuel 0 [] with
+          | none => simp [hExpr] at h
+          | some p =>
+              obtain ⟨e, rest₁⟩ := p
+              have := parseExprF_progress hExpr
+              simp at this
+      | cons t toks =>
+          by_cases ht : t = FrontTok.op ")"
+          · subst ht
+            simp only [parseArgsF] at h
+            injection h with h
+            obtain ⟨-, rfl⟩ := Prod.mk.inj h
+            exact ⟨by simp, ⟨[FrontTok.op ")"], rfl⟩⟩
+          · have hstep : parseArgsF (fuel + 1) (t :: toks) =
+                match parseExprF fuel 0 (t :: toks) with
+                | some (e, FrontTok.op "," :: rest) =>
+                    match parseArgsF fuel rest with
+                    | some (args, rest') =>
+                        some (e :: args, rest')
+                    | none => none
+                | some (e, FrontTok.op ")" :: rest) =>
+                    some ([e], rest)
+                | some (e, rest) =>
+                    match parseArgsF fuel rest with
+                    | some (args, rest') =>
+                        some (e :: args, rest')
+                    | none => none
+                | none => none := by
+              cases t <;> simp [parseArgsF, ht]
+            rw [hstep] at h
+            cases hExpr : parseExprF fuel 0 (t :: toks) with
+            | none => simp [hExpr] at h
+            | some p =>
+                obtain ⟨e, rest₁⟩ := p
+                obtain ⟨hlen₁, hsuf₁⟩ :=
+                  parseExprF_progress hExpr
+                cases rest₁ with
+                | nil =>
+                    simp only [hExpr] at h
+                    cases hArgs : parseArgsF fuel [] with
+                    | none => simp [hArgs] at h
+                    | some q =>
+                        obtain ⟨args₁, rest₂⟩ := q
+                        obtain ⟨hlen₂, hsuf₂⟩ :=
+                          ih [] args₁ rest₂ hArgs
+                        simp at hlen₂
+                | cons t₁ rest₁ =>
+                    by_cases ht₁ : t₁ = FrontTok.op ","
+                    · subst ht₁
+                      simp only [hExpr] at h
+                      cases hArgs : parseArgsF fuel rest₁ with
+                      | none => simp [hArgs] at h
+                      | some q =>
+                          obtain ⟨args₁, rest₂⟩ := q
+                          simp only [hArgs] at h
+                          injection h with h
+                          obtain ⟨-, rfl⟩ := Prod.mk.inj h
+                          obtain ⟨hlen₂, hsuf₂⟩ :=
+                            ih rest₁ args₁ rest₂ hArgs
+                          exact ⟨by simp at hlen₁ ⊢; omega,
+                            hsuf₂.trans hsuf₁.tail⟩
+                    · by_cases ht₂ : t₁ = FrontTok.op ")"
+                      · subst ht₂
+                        simp only [hExpr] at h
+                        injection h with h
+                        obtain ⟨-, rfl⟩ := Prod.mk.inj h
+                        exact ⟨by simp at hlen₁ ⊢; omega,
+                          hsuf₁.tail⟩
+                      · have hmatch :
+                            (match some (e, t₁ :: rest₁) with
+                            | some (e, FrontTok.op "," :: rest) =>
+                                match parseArgsF fuel rest with
+                                | some (args, rest') =>
+                                    some (e :: args, rest')
+                                | none => none
+                            | some (e, FrontTok.op ")" :: rest) =>
+                                some ([e], rest)
+                            | some (e, rest) =>
+                                match parseArgsF fuel rest with
+                                | some (args, rest') =>
+                                    some (e :: args, rest')
+                                | none => none
+                            | none => none) =
+                            match parseArgsF fuel
+                                (t₁ :: rest₁) with
+                            | some (args, rest') =>
+                                some (e :: args, rest')
+                            | none => none := by
+                          cases t₁ <;> simp [ht₁, ht₂]
+                        simp only [hExpr] at h
+                        rw [hmatch] at h
+                        cases hArgs :
+                            parseArgsF fuel (t₁ :: rest₁) with
+                        | none => simp [hArgs] at h
+                        | some q =>
+                            obtain ⟨args₁, rest₂⟩ := q
+                            simp only [hArgs] at h
+                            injection h with h
+                            obtain ⟨-, rfl⟩ := Prod.mk.inj h
+                            obtain ⟨hlen₂, hsuf₂⟩ :=
+                              ih (t₁ :: rest₁) args₁ rest₂
+                                hArgs
+                            exact ⟨by
+                              simp at hlen₁ hlen₂ ⊢; omega,
+                              hsuf₂.trans hsuf₁⟩
+
+/-- The postfix chain parser: call/index/member/`?`
+    layers over an already-parsed primary, in surface
+    order, stopping at the first non-postfix token.
+    Fuel-bounded; failure is `none`, a definite error
+    (unclosed call/index, bad argument). -/
+def parsePostfixF : Nat → PExpr → List FrontTok →
+    Option (PExpr × List FrontTok)
+  | 0, e, toks => some (e, toks)
+  | fuel + 1, e, toks =>
+      match toks with
+      | FrontTok.op "(" :: rest =>
+          match parseArgsF fuel rest with
+          | some (args, rest') =>
+              parsePostfixF fuel (PExpr.call e args) rest'
+          | none => none
+      | FrontTok.op "[" :: rest =>
+          match parseExprF fuel 0 rest with
+          | some (i, FrontTok.op "]" :: rest') =>
+              parsePostfixF fuel (PExpr.index e i) rest'
+          | _ => none
+      | FrontTok.op "." :: FrontTok.ident s :: rest =>
+          parsePostfixF fuel (PExpr.member e s) rest
+      | FrontTok.op "." :: FrontTok.intLit s "" :: rest =>
+          parsePostfixF fuel (PExpr.member e s) rest
+      | FrontTok.op "?" :: rest =>
+          parsePostfixF fuel (PExpr.propagate e) rest
+      | _ => some (e, toks)
+/-- Equation: call layer. -/
+theorem parsePostfixF_call (fuel : Nat) (e : PExpr)
+    (toks : List FrontTok) :
+    parsePostfixF (fuel + 1) e (FrontTok.op "(" :: toks) =
+      match parseArgsF fuel toks with
+      | some (args, rest') =>
+          parsePostfixF fuel (PExpr.call e args) rest'
+      | none => none := rfl
+
+/-- Equation: index layer. -/
+theorem parsePostfixF_index (fuel : Nat) (e : PExpr)
+    (toks : List FrontTok) :
+    parsePostfixF (fuel + 1) e (FrontTok.op "[" :: toks) =
+      match parseExprF fuel 0 toks with
+      | some (i, FrontTok.op "]" :: rest') =>
+          parsePostfixF fuel (PExpr.index e i) rest'
+      | _ => none := rfl
+
+/-- Equation: member layer, named field. -/
+theorem parsePostfixF_member_ident (fuel : Nat)
+    (e : PExpr) (s : String) (toks : List FrontTok) :
+    parsePostfixF (fuel + 1) e
+        (FrontTok.op "." :: FrontTok.ident s :: toks) =
+      parsePostfixF fuel (PExpr.member e s) toks := rfl
+
+/-- Equation: member layer, tuple position. -/
+theorem parsePostfixF_member_int (fuel : Nat)
+    (e : PExpr) (s : String) (toks : List FrontTok) :
+    parsePostfixF (fuel + 1) e
+        (FrontTok.op "." :: FrontTok.intLit s "" :: toks) =
+      parsePostfixF fuel (PExpr.member e s) toks := rfl
+
+/-- Equation: propagate layer. -/
+theorem parsePostfixF_propagate (fuel : Nat) (e : PExpr)
+    (toks : List FrontTok) :
+    parsePostfixF (fuel + 1) e (FrontTok.op "?" :: toks) =
+      parsePostfixF fuel (PExpr.propagate e) toks := rfl
+
+/-- Stopping: a non-postfix head token ends the chain. -/
+theorem parsePostfixF_stop {fuel : Nat} {e : PExpr}
+    {t : FrontTok} {toks : List FrontTok}
+    (h : ∀ o, t = FrontTok.op o →
+      o ≠ "(" ∧ o ≠ "[" ∧ o ≠ "." ∧ o ≠ "?") :
+    parsePostfixF (fuel + 1) e (t :: toks) =
+      some (e, t :: toks) := by
+  cases t with
+  | op o =>
+      obtain ⟨h1, h2, h3, h4⟩ := h o rfl
+      simp [parsePostfixF, h1, h2, h3, h4]
+  | _ => simp [parsePostfixF]
+
+/-- Stopping after a dot with no field name/position. -/
+theorem parsePostfixF_dot_stop {fuel : Nat} {e : PExpr}
+    {t₁ : FrontTok} {toks : List FrontTok}
+    (h1 : ∀ s, t₁ ≠ FrontTok.ident s)
+    (h2 : ∀ s, t₁ ≠ FrontTok.intLit s "") :
+    parsePostfixF (fuel + 1) e
+        (FrontTok.op "." :: t₁ :: toks) =
+      some (e, FrontTok.op "." :: t₁ :: toks) := by
+  cases t₁ with
+  | ident s => exact absurd rfl (h1 s)
+  | intLit s sfx =>
+      by_cases hsfx : sfx = ""
+      · subst hsfx
+        exact absurd rfl (h2 s)
+      · simp [parsePostfixF, hsfx]
+  | _ => simp [parsePostfixF]
+
+/-- Chain-parse specification: the result is a postfix
+    extension of the input, the remainder is a suffix
+    that never goes backwards, and an untouched
+    remainder means the input expression itself. -/
+theorem parsePostfixF_spec : ∀ (fuel : Nat) (e : PExpr)
+    (toks : List FrontTok) (e' : PExpr)
+    (rest : List FrontTok),
+    parsePostfixF fuel e toks = some (e', rest) →
+    PostfixChain e e' ∧ rest.length ≤ toks.length ∧
+      TokSuffix rest toks ∧ (rest = toks → e' = e) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro e toks e' rest h
+      simp only [parsePostfixF] at h
+      injection h with h
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+      exact ⟨PostfixChain.refl e, Nat.le_refl _,
+        ⟨[], rfl⟩, fun _ => rfl⟩
+  | succ fuel ih =>
+      intro e toks e' rest h
+      cases toks with
+      | nil =>
+          have hstop : parsePostfixF (fuel + 1) e [] =
+              some (e, []) := rfl
+          rw [hstop] at h
+          injection h with h
+          obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+          exact ⟨PostfixChain.refl e, Nat.le_refl _,
+            ⟨[], rfl⟩, fun _ => rfl⟩
+      | cons t toks =>
+          by_cases ht : ∃ o, t = FrontTok.op o ∧
+              (o = "(" ∨ o = "[" ∨ o = "." ∨ o = "?")
+          · obtain ⟨o, rfl, ho⟩ := ht
+            rcases ho with rfl | rfl | rfl | rfl
+            · rw [parsePostfixF_call] at h
+              cases hArgs : parseArgsF fuel toks with
+              | none => simp [hArgs] at h
+              | some q =>
+                  obtain ⟨args, rest₁⟩ := q
+                  simp only [hArgs] at h
+                  obtain ⟨hlen₁, hsuf₁⟩ :=
+                    parseArgsF_progress fuel toks args
+                      rest₁ hArgs
+                  obtain ⟨hchain, hlen₂, hsuf₂, -⟩ :=
+                    ih _ rest₁ e' rest h
+                  refine ⟨PostfixChain.trans
+                      (PostfixChain.call args
+                        (PostfixChain.refl e)) hchain,
+                    by simp; omega,
+                    hsuf₂.trans hsuf₁.cons, ?_⟩
+                  intro hrest
+                  rw [hrest] at hlen₂
+                  simp at hlen₂
+                  omega
+            · rw [parsePostfixF_index] at h
+              cases hExpr : parseExprF fuel 0 toks with
+              | none => simp [hExpr] at h
+              | some p =>
+                  obtain ⟨i, rest₁⟩ := p
+                  obtain ⟨hlen₁, hsuf₁⟩ :=
+                    parseExprF_progress hExpr
+                  cases rest₁ with
+                  | nil => simp [hExpr] at h
+                  | cons t₁ rest₁ =>
+                      by_cases ht₁ : t₁ = FrontTok.op "]"
+                      · subst ht₁
+                        simp only [hExpr] at h
+                        obtain ⟨hchain, hlen₂, hsuf₂, -⟩ :=
+                          ih _ rest₁ e' rest h
+                        refine ⟨PostfixChain.trans
+                            (PostfixChain.index i
+                              (PostfixChain.refl e)) hchain,
+                          by simp at hlen₁ ⊢; omega,
+                          hsuf₂.trans hsuf₁.tail.cons, ?_⟩
+                        intro hrest
+                        rw [hrest] at hlen₂
+                        simp at hlen₁ hlen₂
+                        omega
+                      · have hnone :
+                            (match some (i, t₁ :: rest₁) with
+                            | some (i, FrontTok.op "]" ::
+                                rest') =>
+                                parsePostfixF fuel
+                                  (PExpr.index e i) rest'
+                            | _ => none) = none := by
+                          cases t₁ <;> simp [ht₁]
+                        simp only [hExpr] at h
+                        rw [hnone] at h
+                        simp at h
+            · cases toks with
+              | nil =>
+                  have hstop : parsePostfixF (fuel + 1) e
+                      [FrontTok.op "."] =
+                      some (e, [FrontTok.op "."]) := rfl
+                  rw [hstop] at h
+                  injection h with h
+                  obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                  exact ⟨PostfixChain.refl e, Nat.le_refl _,
+                    ⟨[], rfl⟩, fun _ => rfl⟩
+              | cons t₁ toks =>
+                  by_cases h1 : ∃ s, t₁ = FrontTok.ident s
+                  · obtain ⟨s, rfl⟩ := h1
+                    rw [parsePostfixF_member_ident] at h
+                    obtain ⟨hchain, hlen₂, hsuf₂, -⟩ :=
+                      ih _ toks e' rest h
+                    refine ⟨PostfixChain.trans
+                        (PostfixChain.member s
+                          (PostfixChain.refl e)) hchain,
+                      by simp; omega, hsuf₂.cons.cons, ?_⟩
+                    intro hrest
+                    rw [hrest] at hlen₂
+                    simp at hlen₂
+                    omega
+                  · by_cases h2 :
+                        ∃ s, t₁ = FrontTok.intLit s ""
+                    · obtain ⟨s, rfl⟩ := h2
+                      rw [parsePostfixF_member_int] at h
+                      obtain ⟨hchain, hlen₂, hsuf₂, -⟩ :=
+                        ih _ toks e' rest h
+                      refine ⟨PostfixChain.trans
+                          (PostfixChain.member s
+                            (PostfixChain.refl e)) hchain,
+                        by simp; omega, hsuf₂.cons.cons, ?_⟩
+                      intro hrest
+                      rw [hrest] at hlen₂
+                      simp at hlen₂
+                      omega
+                    · have hstop := parsePostfixF_dot_stop
+                          (fuel := fuel) (e := e)
+                          (t₁ := t₁) (toks := toks)
+                          (fun s hs => h1 ⟨s, hs⟩)
+                          (fun s hs => h2 ⟨s, hs⟩)
+                      rw [hstop] at h
+                      injection h with h
+                      obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                      exact ⟨PostfixChain.refl e,
+                        Nat.le_refl _, ⟨[], rfl⟩,
+                        fun _ => rfl⟩
+            · rw [parsePostfixF_propagate] at h
+              obtain ⟨hchain, hlen₂, hsuf₂, -⟩ :=
+                ih _ toks e' rest h
+              refine ⟨PostfixChain.trans
+                  (PostfixChain.propagate
+                    (PostfixChain.refl e)) hchain,
+                by simp; omega, hsuf₂.cons, ?_⟩
+              intro hrest
+              rw [hrest] at hlen₂
+              simp at hlen₂
+              omega
+          · have hstop := parsePostfixF_stop
+                (fuel := fuel) (e := e) (t := t)
+                (toks := toks) (fun o ho => by
+                  by_cases h1 : o = "("
+                  · exact absurd ⟨o, ho, Or.inl h1⟩ ht
+                  by_cases h2 : o = "["
+                  · exact absurd ⟨o, ho,
+                      Or.inr (Or.inl h2)⟩ ht
+                  by_cases h3 : o = "."
+                  · exact absurd ⟨o, ho,
+                      Or.inr (Or.inr (Or.inl h3))⟩ ht
+                  by_cases h4 : o = "?"
+                  · exact absurd ⟨o, ho,
+                      Or.inr (Or.inr (Or.inr h4))⟩ ht
+                  exact ⟨h1, h2, h3, h4⟩)
+            rw [hstop] at h
+            injection h with h
+            obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+            exact ⟨PostfixChain.refl e, Nat.le_refl _,
+              ⟨[], rfl⟩, fun _ => rfl⟩
+
+/-- An always-succeeding postfix head: `?`, `.name`, or
+    tuple-position `.0`. -/
+def StartsSimplePostfix : List FrontTok → Prop
+  | FrontTok.op "?" :: _ => True
+  | FrontTok.op "." :: FrontTok.ident _ :: _ => True
+  | FrontTok.op "." :: FrontTok.intLit _ "" :: _ => True
+  | _ => False
+
+/-- Maximality for the always-succeeding postfix
+    tokens: with fuel exceeding the token count, a
+    successful chain parse cannot stop in front of one. -/
+theorem parsePostfixF_maximal_simple :
+    ∀ (fuel : Nat) (e : PExpr) (toks : List FrontTok)
+      (e' : PExpr) (rest : List FrontTok),
+      toks.length < fuel →
+      parsePostfixF fuel e toks = some (e', rest) →
+      ¬ StartsSimplePostfix rest := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro e toks e' rest hfuel _
+      simp at hfuel
+  | succ fuel ih =>
+      intro e toks e' rest hfuel h
+      cases toks with
+      | nil =>
+          have hstop : parsePostfixF (fuel + 1) e [] =
+              some (e, []) := rfl
+          rw [hstop] at h
+          injection h with h
+          obtain ⟨-, rfl⟩ := Prod.mk.inj h
+          simp [StartsSimplePostfix]
+      | cons t toks =>
+          by_cases ht : ∃ o, t = FrontTok.op o ∧
+              (o = "(" ∨ o = "[" ∨ o = "." ∨ o = "?")
+          · obtain ⟨o, rfl, ho⟩ := ht
+            rcases ho with rfl | rfl | rfl | rfl
+            · rw [parsePostfixF_call] at h
+              cases hArgs : parseArgsF fuel toks with
+              | none => simp [hArgs] at h
+              | some q =>
+                  obtain ⟨args, rest₁⟩ := q
+                  simp only [hArgs] at h
+                  obtain ⟨hlen₁, -⟩ :=
+                    parseArgsF_progress fuel toks args
+                      rest₁ hArgs
+                  exact ih _ rest₁ e' rest
+                    (by simp at hfuel; omega) h
+            · rw [parsePostfixF_index] at h
+              cases hExpr : parseExprF fuel 0 toks with
+              | none => simp [hExpr] at h
+              | some p =>
+                  obtain ⟨i, rest₁⟩ := p
+                  obtain ⟨hlen₁, -⟩ :=
+                    parseExprF_progress hExpr
+                  cases rest₁ with
+                  | nil => simp [hExpr] at h
+                  | cons t₁ rest₁ =>
+                      by_cases ht₁ : t₁ = FrontTok.op "]"
+                      · subst ht₁
+                        simp only [hExpr] at h
+                        exact ih _ rest₁ e' rest
+                          (by simp at hfuel hlen₁; omega) h
+                      · have hnone :
+                            (match some (i, t₁ :: rest₁) with
+                            | some (i, FrontTok.op "]" ::
+                                rest') =>
+                                parsePostfixF fuel
+                                  (PExpr.index e i) rest'
+                            | _ => none) = none := by
+                          cases t₁ <;> simp [ht₁]
+                        simp only [hExpr] at h
+                        rw [hnone] at h
+                        simp at h
+            · cases toks with
+              | nil =>
+                  have hstop : parsePostfixF (fuel + 1) e
+                      [FrontTok.op "."] =
+                      some (e, [FrontTok.op "."]) := rfl
+                  rw [hstop] at h
+                  injection h with h
+                  obtain ⟨-, rfl⟩ := Prod.mk.inj h
+                  simp [StartsSimplePostfix]
+              | cons t₁ toks =>
+                  by_cases h1 : ∃ s, t₁ = FrontTok.ident s
+                  · obtain ⟨s, rfl⟩ := h1
+                    rw [parsePostfixF_member_ident] at h
+                    exact ih _ toks e' rest
+                      (by simp at hfuel; omega) h
+                  · by_cases h2 :
+                        ∃ s, t₁ = FrontTok.intLit s ""
+                    · obtain ⟨s, rfl⟩ := h2
+                      rw [parsePostfixF_member_int] at h
+                      exact ih _ toks e' rest
+                        (by simp at hfuel; omega) h
+                    · have hstop := parsePostfixF_dot_stop
+                          (fuel := fuel) (e := e)
+                          (t₁ := t₁) (toks := toks)
+                          (fun s hs => h1 ⟨s, hs⟩)
+                          (fun s hs => h2 ⟨s, hs⟩)
+                      rw [hstop] at h
+                      injection h with h
+                      obtain ⟨-, rfl⟩ := Prod.mk.inj h
+                      intro hstart
+                      cases t₁ <;>
+                        simp_all [StartsSimplePostfix]
+            · rw [parsePostfixF_propagate] at h
+              exact ih _ toks e' rest
+                (by simp at hfuel; omega) h
+          · have hstop := parsePostfixF_stop
+                (fuel := fuel) (e := e) (t := t)
+                (toks := toks) (fun o ho => by
+                  by_cases h1 : o = "("
+                  · exact absurd ⟨o, ho, Or.inl h1⟩ ht
+                  by_cases h2 : o = "["
+                  · exact absurd ⟨o, ho,
+                      Or.inr (Or.inl h2)⟩ ht
+                  by_cases h3 : o = "."
+                  · exact absurd ⟨o, ho,
+                      Or.inr (Or.inr (Or.inl h3))⟩ ht
+                  by_cases h4 : o = "?"
+                  · exact absurd ⟨o, ho,
+                      Or.inr (Or.inr (Or.inr h4))⟩ ht
+                  exact ⟨h1, h2, h3, h4⟩)
+            rw [hstop] at h
+            injection h with h
+            obtain ⟨-, rfl⟩ := Prod.mk.inj h
+            cases t with
+            | op o =>
+                have ho : o ≠ "?" ∧ o ≠ "." := by
+                  constructor <;> intro ho
+                  · exact ht ⟨o, rfl,
+                      Or.inr (Or.inr (Or.inr ho))⟩
+                  · exact ht ⟨o, rfl,
+                      Or.inr (Or.inr (Or.inl ho))⟩
+                simp [StartsSimplePostfix, ho.1, ho.2]
+            | _ => simp [StartsSimplePostfix]
+
+/-- A fragment primary, without the Pratt continuation:
+    literals, identifiers, and a parenthesised fragment
+    expression.  This is what the postfix chain wraps. -/
+def parsePrimaryF : Nat → List FrontTok →
+    Option (FrontExpr × List FrontTok)
+  | 0, _ => none
+  | _ + 1, FrontTok.intLit s "" :: rest =>
+      some (FrontExpr.intLit (digitsValue s), rest)
+  | _ + 1, FrontTok.floatLit s _ :: rest =>
+      some (FrontExpr.floatLit s, rest)
+  | _ + 1, FrontTok.stringLit s :: rest =>
+      some (FrontExpr.stringLit s, rest)
+  | _ + 1, FrontTok.ident s :: rest =>
+      some (FrontExpr.var s, rest)
+  | fuel + 1, FrontTok.op "(" :: rest =>
+      match parseExprF fuel 0 rest with
+      | some (e, FrontTok.op ")" :: rest') => some (e, rest')
+      | _ => none
+  | _ + 1, _ => none
+
+theorem parsePrimaryF_progress {fuel : Nat}
+    {toks : List FrontTok} {e : FrontExpr}
+    {rest : List FrontTok}
+    (h : parsePrimaryF fuel toks = some (e, rest)) :
+    rest.length < toks.length ∧ TokSuffix rest toks := by
+  cases fuel with
+  | zero => simp [parsePrimaryF] at h
+  | succ fuel =>
+      cases toks with
+      | nil => simp [parsePrimaryF] at h
+      | cons t toks =>
+          cases t with
+          | intLit s sfx =>
+              by_cases hsfx : sfx = ""
+              · subst hsfx
+                have heq : parsePrimaryF (fuel + 1)
+                    (FrontTok.intLit s "" :: toks) =
+                    some (FrontExpr.intLit (digitsValue s),
+                      toks) := rfl
+                rw [heq] at h
+                injection h with h
+                obtain ⟨-, rfl⟩ := Prod.mk.inj h
+                exact ⟨by simp, ⟨[_], rfl⟩⟩
+              · simp [parsePrimaryF, hsfx] at h
+          | floatLit s sfx =>
+              have heq : parsePrimaryF (fuel + 1)
+                  (FrontTok.floatLit s sfx :: toks) =
+                  some (FrontExpr.floatLit s, toks) := rfl
+              rw [heq] at h
+              injection h with h
+              obtain ⟨-, rfl⟩ := Prod.mk.inj h
+              exact ⟨by simp, ⟨[_], rfl⟩⟩
+          | stringLit s =>
+              have heq : parsePrimaryF (fuel + 1)
+                  (FrontTok.stringLit s :: toks) =
+                  some (FrontExpr.stringLit s, toks) := rfl
+              rw [heq] at h
+              injection h with h
+              obtain ⟨-, rfl⟩ := Prod.mk.inj h
+              exact ⟨by simp, ⟨[_], rfl⟩⟩
+          | ident s =>
+              have heq : parsePrimaryF (fuel + 1)
+                  (FrontTok.ident s :: toks) =
+                  some (FrontExpr.var s, toks) := rfl
+              rw [heq] at h
+              injection h with h
+              obtain ⟨-, rfl⟩ := Prod.mk.inj h
+              exact ⟨by simp, ⟨[_], rfl⟩⟩
+          | op o =>
+              by_cases ho : o = "("
+              · subst ho
+                have heq : parsePrimaryF (fuel + 1)
+                    (FrontTok.op "(" :: toks) =
+                    match parseExprF fuel 0 toks with
+                    | some (e, FrontTok.op ")" :: rest') =>
+                        some (e, rest')
+                    | _ => none := rfl
+                rw [heq] at h
+                cases hExpr : parseExprF fuel 0 toks with
+                | none => simp [hExpr] at h
+                | some p =>
+                    obtain ⟨e₁, rest₁⟩ := p
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseExprF_progress hExpr
+                    cases rest₁ with
+                    | nil => simp [hExpr] at h
+                    | cons t₁ rest₁ =>
+                        by_cases ht₁ : t₁ = FrontTok.op ")"
+                        · subst ht₁
+                          simp only [hExpr] at h
+                          injection h with h
+                          obtain ⟨-, rfl⟩ := Prod.mk.inj h
+                          exact ⟨by
+                            simp at hlen₁ ⊢; omega,
+                            hsuf₁.tail.cons⟩
+                        · have hnone :
+                              (match some (e₁, t₁ :: rest₁)
+                                with
+                              | some (e, FrontTok.op ")" ::
+                                  rest') => some (e, rest')
+                              | _ => none) = none := by
+                            cases t₁ <;> simp [ht₁]
+                          simp only [hExpr] at h
+                          rw [hnone] at h
+                          simp at h
+              · simp [parsePrimaryF, ho] at h
+          | _ => simp [parsePrimaryF] at h
+
+/-- Primary followed by its postfix chain. -/
+def parsePrimaryPostfixF (fuel : Nat)
+    (toks : List FrontTok) :
+    Option (PExpr × List FrontTok) :=
+  match parsePrimaryF fuel toks with
+  | some (e, rest) =>
+      parsePostfixF fuel (PExpr.base e) rest
+  | none => none
+
+/-- Primary-plus-postfix strictly advances, leaves a
+    suffix, and the result is a postfix extension of
+    the primary. -/
+theorem parsePrimaryPostfixF_progress {fuel : Nat}
+    {toks : List FrontTok} {e' : PExpr}
+    {rest : List FrontTok}
+    (h : parsePrimaryPostfixF fuel toks = some (e', rest)) :
+    rest.length < toks.length ∧ TokSuffix rest toks ∧
+      ∃ e, PostfixChain (PExpr.base e) e' := by
+  simp only [parsePrimaryPostfixF] at h
+  cases hPrim : parsePrimaryF fuel toks with
+  | none => simp [hPrim] at h
+  | some p =>
+      obtain ⟨e, rest₁⟩ := p
+      simp only [hPrim] at h
+      obtain ⟨hlen₁, hsuf₁⟩ := parsePrimaryF_progress hPrim
+      obtain ⟨hchain, hlen₂, hsuf₂, -⟩ :=
+        parsePostfixF_spec fuel (PExpr.base e) rest₁ e'
+          rest h
+      exact ⟨by omega, hsuf₂.trans hsuf₁, e, hchain⟩
+
+-- `f(x, 1)[0].field?` as a chain over `f`.
+example :
+    parsePrimaryPostfixF 20
+      [FrontTok.ident "f", FrontTok.op "(",
+        FrontTok.ident "x", FrontTok.op ",",
+        FrontTok.intLit "1" "", FrontTok.op ")",
+        FrontTok.op "[", FrontTok.intLit "0" "",
+        FrontTok.op "]", FrontTok.op ".",
+        FrontTok.ident "field", FrontTok.op "?"] =
+      some (PExpr.propagate
+        (PExpr.member
+          (PExpr.index
+            (PExpr.call (PExpr.base (FrontExpr.var "f"))
+              [FrontExpr.var "x", FrontExpr.intLit 1])
+            (FrontExpr.intLit 0))
+          "field"), []) := by decide
+
+-- Tuple position and trailing comma / juxtaposed args.
+example :
+    parsePrimaryPostfixF 20
+      [FrontTok.ident "point", FrontTok.op ".",
+        FrontTok.intLit "0" "", FrontTok.op ".",
+        FrontTok.intLit "1" ""] =
+      some (PExpr.member
+        (PExpr.member (PExpr.base (FrontExpr.var "point"))
+          "0") "1", []) := by decide
+
+example :
+    parsePrimaryPostfixF 20
+      [FrontTok.ident "f", FrontTok.op "(",
+        FrontTok.ident "x", FrontTok.op ",",
+        FrontTok.op ")"] =
+      some (PExpr.call (PExpr.base (FrontExpr.var "f"))
+        [FrontExpr.var "x"], []) := by decide
+
+example :
+    parsePrimaryPostfixF 20
+      [FrontTok.ident "f", FrontTok.op "(",
+        FrontTok.ident "x", FrontTok.ident "y",
+        FrontTok.op ")"] =
+      some (PExpr.call (PExpr.base (FrontExpr.var "f"))
+        [FrontExpr.var "x", FrontExpr.var "y"],
+        []) := by decide
+
+-- Definite errors: unclosed call, unclosed index.
+example :
+    parsePrimaryPostfixF 20
+      [FrontTok.ident "f", FrontTok.op "(",
+        FrontTok.ident "x"] = none := by decide
+
+example :
+    parsePrimaryPostfixF 20
+      [FrontTok.ident "a", FrontTok.op "[",
+        FrontTok.intLit "0" ""] = none := by decide
+
+-- The chain stops at a binary operator.
+example :
+    parsePrimaryPostfixF 20
+      [FrontTok.ident "a", FrontTok.op ".",
+        FrontTok.ident "b", FrontTok.op "+",
+        FrontTok.intLit "1" ""] =
+      some (PExpr.member (PExpr.base (FrontExpr.var "a"))
+        "b",
+        [FrontTok.op "+", FrontTok.intLit "1" ""]) := by
+  decide
+
+end ParserPostfix
 
 end XPhageCore
