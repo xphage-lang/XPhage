@@ -1,0 +1,32 @@
+walk 7
+  [xp_golden_walk/a.xp] dir=false
+  [xp_golden_walk/b.txt] dir=false
+  [xp_golden_walk/empty] dir=true
+  [xp_golden_walk/sub] dir=true
+  [xp_golden_walk/sub/c.xp] dir=false
+  [xp_golden_walk/sub/deep] dir=true
+  [xp_golden_walk/sub/deep/d.xp] dir=false
+xp_sources 3
+walk_empty 0
+walk_missing err 1 not_found
+walk_file err 5 not_directory
+atomic_create ok 3
+atomic_read1 ok [v1
+]
+tmp_left false
+atomic_replace ok 12
+atomic_read2 ok [version two
+]
+tmp_left2 false
+atomic_bad_dir err 1 not_found
+bad_target false bad_tmp false
+atomic_over_dir err 4 is_directory
+sub_intact true dir_tmp false
+walk_deep err 7 invalid_input
+remove_deep err 7 invalid_input
+remove_deep_root ok true
+remove_tree ok true
+gone false
+remove_again ok false
+remove_file ok true
+file_gone false

@@ -473,3 +473,129 @@ pulse io_read_stdin() -> str {
 pulse io_read_stdin_lines() -> Vec<str> {
     return str_split_lines(io_read_stdin())
 }
+
+// ============================================================ tree walk / atomic write / remove-all
+//
+// The three filesystem shapes a compiler (or any build tool) needs
+// beyond single-file I/O: discover every source under a directory,
+// replace an artifact without a reader ever seeing it half-written,
+// and clean a build tree. Pure XPhage over the primitives above --
+// no new native code, so every backend runs the same source.
+// Modelled on Rust std::fs (read_dir / remove_dir_all / rename,
+// doc.rust-lang.org/std/fs), Go path/filepath.WalkDir and
+// os.RemoveAll (pkg.go.dev/path/filepath, pkg.go.dev/os), and
+// Python os.walk / os.replace (docs.python.org/3/library/os.html),
+// adapted to this module's Result<_, IoError> convention.
+
+// Depth-first worker for io_walk_dir: appends `dir`'s entries to
+// `out`, recursing into subdirectories as they are met.
+pulse iox_walk_into(dir: str, depth: int, out: mut_ref Vec<str>) -> Result<bool, IoError> {
+    if depth > 128 {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT,
+            f"io_walk_dir: nesting deeper than 128 at {dir}"))
+    }
+    probe io_list_dir(dir) {
+        diverge Result.Ok(names) -> {
+            shadow i = 0
+            while i < names.len() {
+                atom full = path_join(dir, names.get(i))
+                out.push(full)
+                if io_is_dir(full) {
+                    probe iox_walk_into(full, depth + 1, out) {
+                        diverge Result.Ok(_) -> { }
+                        diverge Result.Err(e) -> { return Result.Err(e) }
+                    }
+                }
+                i += 1
+            }
+            return Result.Ok(true)
+        }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+// Every entry under `path`, recursively, as full paths (files and
+// directories both; `path` itself is not included). Order is
+// deterministic: depth-first, a directory immediately before its
+// contents, siblings in io_list_dir's sorted byte order -- so a
+// compiler discovering sources gets the same list on every run and
+// can filter with io_is_file / path_extension. Any unreadable
+// directory fails the whole walk with that Err (a partial source
+// list would be silently wrong); a missing `path` is
+// Err(not_found), a file is Err(not_directory).
+//
+// Symlinks: io_is_dir follows them, so a symlinked directory is
+// descended into, and a link cycle would recurse until the depth
+// cap (128) returns Err(invalid_input) instead of hanging. There
+// is no inode identity in the primitive layer yet, so true cycle
+// detection waits for one.
+pulse io_walk_dir(path: str) -> Result<Vec<str>, IoError> {
+    shadow out: Vec<str> = spawn Vec<str> { }
+    probe iox_walk_into(path, 0, out) {
+        diverge Result.Ok(_) -> { return Result.Ok(out) }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+// Replace `path`'s contents atomically: write a sibling temp file
+// (`path + ".tmp"`, same directory, so the rename stays on one
+// filesystem) and rename it over `path`. A concurrent reader sees
+// the old file or the new one, never a torn write; on any failure
+// the temp file is removed and the original is untouched.
+// Returns the byte count written, like io_write.
+//
+// Honest limits: the temp name is fixed, so two writers replacing
+// the same path concurrently race on it (serialize per path); and
+// this is atomic visibility, not crash durability -- no fsync is
+// issued, so a power loss can still lose the new contents.
+pulse io_write_atomic(path: str, content: str) -> Result<int, IoError> {
+    atom tmp = path + ".tmp"
+    probe io_write(tmp, content) {
+        diverge Result.Ok(n) -> {
+            probe io_move(tmp, path) {
+                diverge Result.Ok(_) -> { return Result.Ok(n) }
+                diverge Result.Err(e) -> {
+                    io_delete(tmp)
+                    return Result.Err(e)
+                }
+            }
+        }
+        diverge Result.Err(e) -> {
+            io_delete(tmp)
+            return Result.Err(e)
+        }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+// Remove a file, or a directory with everything under it.
+// Ok(true) when something was removed, Ok(false) when `path` did
+// not exist (idempotent, like Go's os.RemoveAll -- cleaning a
+// build tree that was never built is not an error). Entries are
+// deleted children-before-parents (reverse walk order); the first
+// failure stops the removal and returns its Err, with whatever was
+// already deleted staying deleted. A tree nested deeper than
+// io_walk_dir's cap fails with Err(invalid_input) before deleting
+// anything. A broken symlink counts as not existing (io_exists
+// follows links), so it is left in place with Ok(false).
+pulse io_remove_all(path: str) -> Result<bool, IoError> {
+    if !io_exists(path) { return Result.Ok(false) }
+    if !io_is_dir(path) { return io_delete(path) }
+    probe io_walk_dir(path) {
+        diverge Result.Ok(entries) -> {
+            shadow i = entries.len() - 1
+            while i >= 0 {
+                probe io_delete(entries.get(i)) {
+                    diverge Result.Ok(_) -> { }
+                    diverge Result.Err(e) -> { return Result.Err(e) }
+                }
+                i -= 1
+            }
+            return io_delete(path)
+        }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}

@@ -25,6 +25,32 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Stdlib filesystem completion in `io` (the shapes a compiler
+  needs beyond single-file I/O; pure XPhage over the existing
+  xprt primitives, no new native code, golden
+  `stdlib/io_walk_atomic` identical on transpiler and XIL):
+  `io_walk_dir(path) -> Result<Vec<str>, IoError>` lists every
+  entry under a directory recursively as full paths, in
+  deterministic depth-first order (directory before its contents,
+  siblings sorted), so source discovery is reproducible and
+  filters with `io_is_file`/`path_extension`; any unreadable
+  directory fails the whole walk rather than returning a partial
+  list, and nesting past 128 (a symlink cycle, since `io_is_dir`
+  follows links) is `Err(invalid_input)` instead of a hang.
+  `io_write_atomic(path, content)` writes a sibling temp file
+  and renames it over `path` -- readers see the old file or the
+  new one, never a torn write, and on failure the temp is removed
+  and the original untouched (atomic visibility, not crash
+  durability: no fsync; the fixed temp name means concurrent
+  writers to one path must serialize). `io_remove_all(path)`
+  removes a file or a whole tree children-before-parents,
+  `Ok(false)` when the path did not exist. Modelled on Rust
+  `std::fs` (doc.rust-lang.org/std/fs), Go `path/filepath.WalkDir`
+  / `os.RemoveAll` (pkg.go.dev/path/filepath, pkg.go.dev/os) and
+  Python `os.walk` / `os.replace`
+  (docs.python.org/3/library/os.html), in this module's
+  `Result<_, IoError>` convention.
+
 - Stdlib maturation for self-hosting (each gap closed in the
   module that already owns the area, one canonical way, golden
   `stdlib/stdlib_mature` + `stdlib/stdlib_stdin`, identical output on

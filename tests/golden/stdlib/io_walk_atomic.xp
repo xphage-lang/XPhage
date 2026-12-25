@@ -1,0 +1,128 @@
+~link "io"
+
+// io: io_walk_dir (recursive, deterministic order), io_write_atomic
+// (sibling temp + rename, original untouched on failure),
+// io_remove_all (recursive, idempotent). Self-contained: creates
+// xp_golden_walk/ under the working directory and removes
+// everything it created before exiting.
+
+pulse show_b(label: str, r: Result<bool, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok {v}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+pulse show_i(label: str, r: Result<int, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok {v}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+pulse show_s(label: str, r: Result<str, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok [{v}]"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+
+pulse main() {
+    atom root = "xp_golden_walk"
+    // Pre-clean in case an earlier interrupted run left the tree;
+    // this also exercises io_remove_all on whatever shape remains.
+    io_remove_all(root)
+
+    io_mkdir_all(root + "/sub/deep")
+    io_mkdir_all(root + "/empty")
+    io_write(root + "/a.xp", "pulse a() {}\n")
+    io_write(root + "/b.txt", "text\n")
+    io_write(root + "/sub/c.xp", "pulse c() {}\n")
+    io_write(root + "/sub/deep/d.xp", "pulse d() {}\n")
+
+    // Walk: depth-first, directory before its contents, siblings
+    // sorted. The .xp count is the compiler source-discovery shape.
+    probe io_walk_dir(root) {
+        diverge Result.Ok(entries) -> {
+            beam f"walk {entries.len()}"
+            shadow xp_count = 0
+            shadow i = 0
+            while i < entries.len() {
+                atom p = entries.get(i)
+                beam f"  [{p}] dir={io_is_dir(p)}"
+                if io_is_file(p) && path_extension(p) == ".xp" { xp_count += 1 }
+                i += 1
+            }
+            beam f"xp_sources {xp_count}"
+        }
+        diverge Result.Err(e) -> beam f"walk err {e.kind}"
+    }
+    probe io_walk_dir(root + "/empty") {
+        diverge Result.Ok(entries) -> beam f"walk_empty {entries.len()}"
+        diverge Result.Err(e) -> beam f"walk_empty err {e.kind}"
+    }
+    probe io_walk_dir(root + "/nope") {
+        diverge Result.Ok(entries) -> beam "walk_missing ok"
+        diverge Result.Err(e) -> beam f"walk_missing err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+    probe io_walk_dir(root + "/a.xp") {
+        diverge Result.Ok(entries) -> beam "walk_file ok"
+        diverge Result.Err(e) -> beam f"walk_file err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+
+    // Atomic write: create, then replace; no temp file remains.
+    atom art = root + "/artifact.txt"
+    show_i("atomic_create", io_write_atomic(art, "v1\n"))
+    show_s("atomic_read1", io_read(art))
+    atom tmp1 = art + ".tmp"
+    beam f"tmp_left {io_exists(tmp1)}"
+    show_i("atomic_replace", io_write_atomic(art, "version two\n"))
+    show_s("atomic_read2", io_read(art))
+    beam f"tmp_left2 {io_exists(tmp1)}"
+
+    // Atomic write into a missing directory fails, leaves nothing.
+    atom bad = root + "/no_dir/out.txt"
+    show_i("atomic_bad_dir", io_write_atomic(bad, "x"))
+    atom bad_tmp = bad + ".tmp"
+    beam f"bad_target {io_exists(bad)} bad_tmp {io_exists(bad_tmp)}"
+
+    // Atomic write over a non-empty directory fails at the rename;
+    // the directory and its contents stay, the temp is cleaned.
+    show_i("atomic_over_dir", io_write_atomic(root + "/sub", "x"))
+    atom sub_c = root + "/sub/c.xp"
+    atom sub_tmp = root + "/sub.tmp"
+    beam f"sub_intact {io_exists(sub_c)} dir_tmp {io_exists(sub_tmp)}"
+
+    // Depth cap: 140 nested directories walk to Err(invalid_input)
+    // instead of recursing forever (the symlink-cycle guard).
+    shadow deep = root + "/deep"
+    shadow level = 0
+    while level < 140 {
+        deep = deep + "/d"
+        level += 1
+    }
+    io_mkdir_all(deep)
+    probe io_walk_dir(root + "/deep") {
+        diverge Result.Ok(entries) -> beam "walk_deep ok"
+        diverge Result.Err(e) -> beam f"walk_deep err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+    // remove_all refuses the over-deep tree before deleting; clean
+    // it up level by level from the bottom.
+    show_b("remove_deep", io_remove_all(root + "/deep"))
+    shadow cur = deep
+    shadow up = 0
+    while up < 140 {
+        io_delete(cur)
+        cur = path_dirname(cur)
+        up += 1
+    }
+    show_b("remove_deep_root", io_delete(root + "/deep"))
+
+    // remove_all: whole tree, then idempotent Ok(false), and a
+    // single file.
+    show_b("remove_tree", io_remove_all(root))
+    beam f"gone {io_exists(root)}"
+    show_b("remove_again", io_remove_all(root))
+    io_write("xp_golden_walk_file.txt", "x")
+    show_b("remove_file", io_remove_all("xp_golden_walk_file.txt"))
+    atom walk_file = "xp_golden_walk_file.txt"
+    beam f"file_gone {io_exists(walk_file)}"
+}

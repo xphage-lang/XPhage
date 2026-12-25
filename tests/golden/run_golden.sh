@@ -649,6 +649,7 @@ check_file "math: Vec<float> statistics, Option on empty (40)"       "$DIR/stdli
 check_file "math: explicit-state splitmix64 Rng (37 checks)"         "$DIR/stdlib/math_rng.xp"   "$DIR/stdlib/math_rng.expected"
 check_file "math: Vec2/Vec3 operations (77 checks)"                  "$DIR/stdlib/math_vec.xp"   "$DIR/stdlib/math_vec.expected"
 check_file "io: files/dirs/paths + Result error kinds"               "$DIR/stdlib/io_files.xp"   "$DIR/stdlib/io_files.expected"
+check_file "io: recursive walk + atomic write + remove_all (deterministic order, failure leaves original)" "$DIR/stdlib/io_walk_atomic.xp" "$DIR/stdlib/io_walk_atomic.expected"
 check_file "net: TCP loopback pair, EOF/timeout/refused/DNS errors"  "$DIR/stdlib/net_tcp.xp"    "$DIR/stdlib/net_tcp.expected"
 check_file "net: nonblocking readiness wait (async IO)"              "$DIR/stdlib/net_async.xp"  "$DIR/stdlib/net_async.expected"
 check_file "net: UDP loopback datagrams + timeout + bad host"        "$DIR/stdlib/net_udp.xp"    "$DIR/stdlib/net_udp.expected"
