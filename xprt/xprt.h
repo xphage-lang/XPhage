@@ -455,6 +455,17 @@ int64_t xprt_sys_pid(void);
 int64_t xprt_sys_ppid(void);
 int64_t xprt_sys_exec(const char* cmd);
 int64_t xprt_sys_exec_detach(const char* cmd);
+/* Run cmd via the shell, capturing stdout exactly (binary-safe,
+ * no trailing-newline strip) into the result slot. Returns 0 when
+ * the command ran (whatever its exit code), otherwise an IoError
+ * kind when it could not be spawned at all. The exit code of a
+ * command that ran is read back with xprt_sys_capture_code():
+ * >= 0 is the exit status, -N means killed by signal N (POSIX). */
+int64_t xprt_sys_capture(const char* cmd);
+int64_t xprt_sys_capture_code(void);
+/* Read stdin to EOF exactly (binary-safe) into the result slot.
+ * Returns 0; a second call at EOF yields the empty slot. */
+int64_t xprt_sys_read_stdin(void);
 void    xprt_sys_exit(int64_t code);
 const char* xprt_sys_read_line(const char* prompt);
 void    xprt_print(const char* msg);
