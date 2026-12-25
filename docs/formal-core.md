@@ -2133,6 +2133,50 @@ Sources: Hart, Nilsson & Raphael, *IEEE Trans. SSC*
 4(2), 1968; Dechter & Pearl, *JACM* 32(3), 1985. Not a
 whole-language claim, limitations stays, no `sorry`.
 
+## Algo linkage: generated axis
+
+The algo linkage check
+(`tests/formal/check_algo_linkage.py`) no longer rests
+on one hand-written case table.  Beyond that table, a
+seeded generator (the project's own LCG, no library
+randomness, so every run is reproducible) appends
+222 generated cases on every algo axis -- small-
+alphabet strings for KMP/pi, directed graphs for
+BFS/topo/SCC, weighted graphs for Dijkstra,
+Bellman-Ford and Floyd-Warshall (negative edges where
+the specification allows them), A* graphs whose
+heuristics are drawn between 0 and the exact
+distance-to-goal (admissible by construction,
+`h[goal] = 0`, usually inconsistent, so re-expansion
+is exercised beyond the one hand-written case), MST
+edge sets with self-loops and duplicates, and integer
+lists with duplicates and negatives for heap, bounds,
+prefix, extremum, quickselect, next-permutation,
+rotate and median.  The default seed is fixed for CI
+(667 output lines agree); `XPHAGE_LINKAGE_SEED=<int>`
+selects a different generated family, so the linkage
+axis is a family of case tables rather than one
+table, and seed sweeps are a mechanical way to widen
+it further.  Generated cases are judged by the same
+independent oracles as the hand-written ones,
+including their per-case specification assertions
+(topo permutation/forward edges or independent cycle
+detection, SCC mutual-reachability classes,
+shortest-path enumeration, MST brute-force optimum);
+the first seed sweep already exposed and fixed an
+oracle bug (the Prim brute-force optimum must be
+restricted to the start component, or negative edges
+elsewhere lower it).  Honest scope: each run is still
+finite, there is no shrinking, and generated testing
+is not a proof that the surface refines the models on
+every input.  Source: Claessen & Hughes, "QuickCheck:
+A Lightweight Tool for Random Testing of Haskell
+Programs", *ICFP* 2000, pp. 268-279 -- generated
+cases judged against an executable specification;
+the generator and oracles here are this project's
+own, no code copied.  Not a whole-language claim,
+limitations stays, no `sorry`.
+
 ## Backend control flow and calls ∀-theorem
 
 The `BackendControl` model extends the straight-line
@@ -2379,3 +2423,10 @@ limitations stays, no `sorry`.
   heuristics and node re-expansion; the
   `AlgoAStarReopen` core mechanizes the re-expansion
   process in its own form, no code copied.
+- Claessen & Hughes, "QuickCheck: A Lightweight Tool
+  for Random Testing of Haskell Programs", *ICFP*
+  2000, pp. 268-279 — generated cases judged against
+  an executable specification; the algo linkage
+  generated axis follows that shape with its own
+  seeded generator and oracles, no shrinking, no code
+  copied.
