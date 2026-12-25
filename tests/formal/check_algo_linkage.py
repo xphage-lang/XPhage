@@ -36,7 +36,8 @@ aliasing theorem (AlgoFloydInPlace) and the
 lower/upper bound transition specification (AlgoBounds)
 and the prefix-sum / range-sum specification (AlgoPrefix)
 and the extremum-scan / sorted-check specification
-(AlgoExtremum), for
+(AlgoExtremum) and the quickselect counting
+specification (AlgoQuickselect), for
 functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program
@@ -179,6 +180,17 @@ SCC_CASES = [
 
 # (sorted values, queries) for lower/upper/count bounds
 # (values, windows) for prefix sums / range sum
+# (values, indices) for kth-smallest; out-of-range indices
+# included on both sides
+QUICKSELECT_CASES = [
+    ([5, 1, 4, 1, 3], [0, 2, 4, 5, -1]),
+    ([2, 2, 2], [0, 1, 3]),
+    ([-2, 0, -5, 3], [1, 3]),
+    ([7], [0, 1]),
+    ([], [0, -1]),
+    ([9, 8, 7, 6, 5, 4, 3, 2, 1], [0, 4, 8]),
+]
+
 EXTREMUM_CASES = [
     [5, 1, 4, 1, 3],
     [],
@@ -799,6 +811,11 @@ def expected_lines():
         lines.append(f"exmin{idx} {mn}")
         lines.append(f"exmax{idx} {mx}")
         lines.append(f"exsorted{idx} {srt}")
+    for idx, (vals, ks) in enumerate(QUICKSELECT_CASES):
+        srt = sorted(vals)
+        for k in ks:
+            want = srt[k] if 0 <= k < len(srt) else "none"
+            lines.append(f"kth{idx}_{k} {want}")
     return lines
 
 
@@ -1032,6 +1049,14 @@ def gen_program():
         src.append(f'    show_opt_int("exmax{idx}", algo_max(ex{idx}))')
         src.append(
             f'    beam f"exsorted{idx} {{algo_is_sorted(ex{idx})}}"')
+    for idx, (vals, ks) in enumerate(QUICKSELECT_CASES):
+        src.append(f"    shadow qs{idx}: Vec<int> = spawn Vec<int> {{ }}")
+        for v in vals:
+            src.append(f"    qs{idx}.push({v})")
+        for k in ks:
+            src.append(
+                f'    show_opt_int("kth{idx}_{k}", '
+                f'algo_kth_smallest(qs{idx}, {k}))')
     src.append("}")
     return "\n".join(src) + "\n"
 
@@ -1085,7 +1110,8 @@ def main():
           f"heap x{len(HEAP_CASES) * 8}, "
           f"bounds x{sum(len(q) for _, q in BOUND_CASES)}, "
           f"prefix x{sum(1 + len(w) for _, w in PREFIX_CASES)}, "
-          f"extremum x{len(EXTREMUM_CASES) * 3}); "
+          f"extremum x{len(EXTREMUM_CASES) * 3}, "
+          f"quickselect x{sum(len(ks) for _, ks in QUICKSELECT_CASES)}); "
           "mismatch self-test caught")
     return 0
 

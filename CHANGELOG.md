@@ -25,6 +25,27 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: quickselect ∀-theorems — an
+  `AlgoQuickselect` model in
+  `tests/formal/lean/XPhageCore.lean` of
+  `algo_kth_smallest` (middle-element pivot, Lomuto
+  partition scan, narrow to the side holding `k`),
+  proved for every list and index: an in-range `k`
+  returns an element of the list with at least
+  `k + 1` elements `≤` it and at least `length - k`
+  elements `≥` it (`kthSmallest_spec`, the counting
+  form of `sorted[k]`, duplicates included), and the
+  result is `none` exactly when `k` is out of range
+  (`kthSmallest_eq_none_iff`). Surface window indices
+  and swap order are abstracted away; correctness
+  only, no expected-linear-time claim; generic element
+  type and `Vec` layout stay pinned by
+  `check_algo_linkage.py` quickselect cases. Sources:
+  Hoare, "Algorithm 65: Find", *CACM* 4(7), 1961;
+  Lomuto partition as in Bentley, *Programming
+  Pearls*, 1986. Not a whole-language claim,
+  limitations stays, no `sorry`.
+
 - Formal core: extremum scan and sorted check ∀-theorems —
   an `AlgoExtremum` model in `tests/formal/lean/XPhageCore.lean`
   of `algo_min` / `algo_max` (one-pass best-so-far scan,

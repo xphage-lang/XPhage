@@ -62017,4 +62017,379 @@ example : isSortedCheck ([] : List Int) = true := by decide
 
 end AlgoExtremum
 
+/-! ## Algo stdlib: quickselect ∀-theorems
+
+    `algo_kth_smallest` copies the input, then repeatedly
+    takes the middle element of the live window as pivot,
+    Lomuto-partitions the window around it (the `store`
+    scan: everything left of `store` is `< pivot`,
+    everything from `store` to the scan point is
+    `>= pivot`), and narrows to the side holding `k`,
+    returning the pivot when `k == store`.  The model is
+    that algorithm read functionally over lists: the
+    middle element is the pivot, `lomutoScan` is the
+    partition scan over the remaining elements, and the
+    recursion narrows to the side holding `k`
+    (`quickselect`, fuelled by the element count since
+    each step drops at least the pivot).  Proved for
+    every list and index (`quickselect_spec`,
+    `kthSmallest_spec`): an in-range `k` returns an
+    element of the list with at least `k + 1` elements
+    `≤` it and at least `length - k` elements `≥` it --
+    the counting form of "the result is `sorted[k]`",
+    duplicates included -- and the result is `none`
+    exactly when `k` is out of range
+    (`kthSmallest_eq_none_iff`).  The surface window
+    indices and swap order are abstracted away (the
+    model's right segment keeps scan order; the surface
+    swaps scramble it, which the specification does not
+    observe); generic element type is abstracted to
+    `Int`, `Vec` to list, and the surface is tied by
+    `check_algo_linkage.py` quickselect cases.
+    Correctness only: no expected-linear-time claim is
+    mechanized.
+
+    Source: Hoare, "Algorithm 65: Find", *Communications
+    of the ACM* 4(7), 1961 (quickselect); Lomuto's
+    partition scheme as presented in Bentley,
+    *Programming Pearls*, 1986.  The model and proofs are
+    this project's own; no code copied. -/
+
+namespace AlgoQuickselect
+
+/-- Moving one element to the front across a prefix is a
+    permutation (the list form of the surface swap that
+    brings the pivot to its store position). -/
+theorem perm_cons_middle (a : Int) :
+    ∀ l₁ l₂ : List Int,
+      List.Perm (l₁ ++ a :: l₂) (a :: (l₁ ++ l₂)) := by
+  intro l₁
+  induction l₁ with
+  | nil => intro l₂; exact List.Perm.refl _
+  | cons x xs ih =>
+      intro l₂
+      simp only [List.cons_append]
+      exact (List.Perm.cons x (ih l₂)).trans (List.Perm.swap a x (xs ++ l₂))
+
+/-- Lomuto partition scan, functional form: one left-to-right
+    pass over the non-pivot elements, collecting those below
+    the pivot into the left segment and the rest into the
+    right segment -- the invariant the surface loop maintains
+    with its `store` index (`work[lo..store] < pivot`,
+    `work[store..i] >= pivot`).  Segment order inside each
+    side is the scan order here; the surface swaps scramble
+    the right segment, which the specification does not
+    observe. -/
+def lomutoScan (pivot : Int) : List Int → List Int × List Int
+  | [] => ([], [])
+  | x :: xs =>
+      let (lt, ge) := lomutoScan pivot xs
+      if x < pivot then (x :: lt, ge) else (lt, x :: ge)
+
+theorem lomutoScan_spec (pivot : Int) :
+    ∀ l : List Int,
+      List.Perm ((lomutoScan pivot l).1 ++ (lomutoScan pivot l).2) l ∧
+      (∀ x ∈ (lomutoScan pivot l).1, x < pivot) ∧
+      (∀ x ∈ (lomutoScan pivot l).2, pivot ≤ x) ∧
+      (lomutoScan pivot l).1.length + (lomutoScan pivot l).2.length =
+        l.length := by
+  intro l
+  induction l with
+  | nil =>
+      refine ⟨List.Perm.refl [], ?_, ?_, rfl⟩ <;> simp [lomutoScan]
+  | cons x xs ih =>
+      obtain ⟨hperm, hlt, hge, hlen⟩ := ih
+      by_cases hx : x < pivot
+      · have h : lomutoScan pivot (x :: xs) =
+            (x :: (lomutoScan pivot xs).1, (lomutoScan pivot xs).2) := by
+          simp [lomutoScan, hx]
+        rw [h]
+        refine ⟨?_, ?_, hge, ?_⟩
+        · simp only [List.cons_append]
+          exact List.Perm.cons x hperm
+        · intro y hy
+          cases hy with
+          | head => exact hx
+          | tail _ hy => exact hlt y hy
+        · simp only [List.length_cons]
+          omega
+      · have h : lomutoScan pivot (x :: xs) =
+            ((lomutoScan pivot xs).1, x :: (lomutoScan pivot xs).2) := by
+          simp [lomutoScan, hx]
+        rw [h]
+        refine ⟨?_, hlt, ?_, ?_⟩
+        · exact (perm_cons_middle x _ _).trans (List.Perm.cons x hperm)
+        · intro y hy
+          cases hy with
+          | head => omega
+          | tail _ hy => exact hge y hy
+        · simp only [List.length_cons]
+          omega
+
+/-- Quickselect on the middle-element pivot, mirroring
+    `algo_kth_smallest`: take the middle element as pivot,
+    Lomuto-partition the rest around it, then recurse into
+    the side holding index `k` (or return the pivot when
+    `k` is exactly the left segment's length -- the surface
+    `k == store` exit).  Fuel is the element count; each
+    recursion drops at least the pivot. -/
+def quickselect : Nat → List Int → Nat → Option Int
+  | 0, _, _ => none
+  | fuel + 1, l, k =>
+      match l[l.length / 2]? with
+      | none => none
+      | some pivot =>
+          let (lt, ge) := lomutoScan pivot (l.eraseIdx (l.length / 2))
+          if k < lt.length then quickselect fuel lt k
+          else if k = lt.length then some pivot
+          else quickselect fuel ge (k - lt.length - 1)
+
+theorem quickselect_succ (fuel : Nat) (l : List Int) (k : Nat)
+    (pivot : Int) (hget : l[l.length / 2]? = some pivot) :
+    quickselect (fuel + 1) l k =
+      (let (lt, ge) := lomutoScan pivot (l.eraseIdx (l.length / 2))
+       if k < lt.length then quickselect fuel lt k
+       else if k = lt.length then some pivot
+       else quickselect fuel ge (k - lt.length - 1)) := by
+  simp [quickselect, hget]
+
+/-- The partition step rearranges the whole list: the input
+    is a permutation of `lt ++ pivot :: ge`. -/
+theorem partition_perm {l : List Int} {pivot : Int}
+    (hget : l[l.length / 2]? = some pivot) :
+    List.Perm l
+      ((lomutoScan pivot (l.eraseIdx (l.length / 2))).1 ++
+        pivot :: (lomutoScan pivot (l.eraseIdx (l.length / 2))).2) := by
+  obtain ⟨hperm, -, -, -⟩ :=
+    lomutoScan_spec pivot (l.eraseIdx (l.length / 2))
+  have hmid : l.length / 2 < l.length := by
+    by_cases h : l.length / 2 < l.length
+    · exact h
+    · rw [List.getElem?_eq_none_iff.mpr (by omega)] at hget
+      exact absurd hget (by simp)
+  have hdrop : l.drop (l.length / 2) =
+      pivot :: l.drop (l.length / 2 + 1) := by
+    cases hd : l.drop (l.length / 2) with
+    | nil =>
+        rw [List.drop_eq_nil_iff] at hd
+        omega
+    | cons y ys =>
+        have hy : y = pivot := by
+          have h1 : (l.drop (l.length / 2))[0]? = some pivot := by
+            rw [List.getElem?_drop]
+            simpa using hget
+          rw [hd] at h1
+          exact Option.some.inj h1
+        have hys : ys = l.drop (l.length / 2 + 1) := by
+          have h2 : (l.drop (l.length / 2)).drop 1 =
+              l.drop (l.length / 2 + 1) := by
+            rw [List.drop_drop]
+          rw [hd] at h2
+          simpa using h2
+        rw [hy, hys]
+  have hsplit : l = l.take (l.length / 2) ++
+      pivot :: l.drop (l.length / 2 + 1) := by
+    calc l = l.take (l.length / 2) ++ l.drop (l.length / 2) :=
+          (List.take_append_drop _ _).symm
+      _ = l.take (l.length / 2) ++
+            pivot :: l.drop (l.length / 2 + 1) := by rw [hdrop]
+  have herase : l.eraseIdx (l.length / 2) =
+      l.take (l.length / 2) ++ l.drop (l.length / 2 + 1) :=
+    List.eraseIdx_eq_take_drop_succ l _
+  have hfront : List.Perm l (pivot :: l.eraseIdx (l.length / 2)) := by
+    have h := perm_cons_middle pivot (l.take (l.length / 2))
+      (l.drop (l.length / 2 + 1))
+    rw [← hsplit, ← herase] at h
+    exact h
+  have hback : List.Perm (pivot :: l.eraseIdx (l.length / 2))
+      ((lomutoScan pivot (l.eraseIdx (l.length / 2))).1 ++
+        pivot :: (lomutoScan pivot (l.eraseIdx (l.length / 2))).2) :=
+    ((perm_cons_middle pivot _ _).trans
+      (List.Perm.cons pivot hperm)).symm
+  exact hfront.trans hback
+
+/-- Quickselect correctness for every list and every
+    in-range index: the result is an element of the list,
+    at least `k + 1` elements are `≤` it and at least
+    `length - k` are `≥` it -- the counting form of
+    "the result is `sorted[k]`", duplicates included. -/
+theorem quickselect_spec :
+    ∀ (fuel : Nat) (l : List Int) (k : Nat),
+      l.length ≤ fuel → k < l.length →
+      ∃ r, quickselect fuel l k = some r ∧ r ∈ l ∧
+        k + 1 ≤ List.countP (fun x => decide (x ≤ r)) l ∧
+        l.length - k ≤ List.countP (fun x => decide (r ≤ x)) l := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro l k hlen hk
+      omega
+  | succ fuel ih =>
+      intro l k hlen hk
+      have hmid : l.length / 2 < l.length := by omega
+      obtain ⟨pivot, hget⟩ : ∃ p, l[l.length / 2]? = some p :=
+        ⟨l[l.length / 2], List.getElem?_eq_getElem hmid⟩
+      obtain ⟨lt, ge, hscan⟩ :
+          ∃ a b, lomutoScan pivot (l.eraseIdx (l.length / 2)) = (a, b) :=
+        ⟨_, _, rfl⟩
+      obtain ⟨hperm_scan, hlt_bound, hge_bound, hlen_scan⟩ :=
+        lomutoScan_spec pivot (l.eraseIdx (l.length / 2))
+      rw [hscan] at hperm_scan hlt_bound hge_bound hlen_scan
+      simp only [] at hperm_scan hlt_bound hge_bound hlen_scan
+      have herase_len : (l.eraseIdx (l.length / 2)).length =
+          l.length - 1 := by
+        rw [List.length_eraseIdx, if_pos hmid]
+      have htotal : lt.length + ge.length + 1 = l.length := by omega
+      have hpivot_mem : pivot ∈ l := List.mem_of_getElem? hget
+      have hperm := partition_perm hget
+      rw [hscan] at hperm
+      simp only [] at hperm
+      have hcount_le : ∀ r : Int,
+          List.countP (fun x => decide (x ≤ r)) l =
+            List.countP (fun x => decide (x ≤ r)) lt +
+              (if pivot ≤ r then 1 else 0) +
+              List.countP (fun x => decide (x ≤ r)) ge := by
+        intro r
+        rw [hperm.countP_eq, List.countP_append, List.countP_cons]
+        by_cases hp : pivot ≤ r <;> simp [hp] <;> omega
+      have hcount_ge : ∀ r : Int,
+          List.countP (fun x => decide (r ≤ x)) l =
+            List.countP (fun x => decide (r ≤ x)) lt +
+              (if r ≤ pivot then 1 else 0) +
+              List.countP (fun x => decide (r ≤ x)) ge := by
+        intro r
+        rw [hperm.countP_eq, List.countP_append, List.countP_cons]
+        by_cases hp : r ≤ pivot <;> simp [hp] <;> omega
+      have hmem_of_lt : ∀ r ∈ lt, r ∈ l := by
+        intro r hr
+        exact hperm.symm.subset (List.mem_append_left _ hr)
+      have hmem_of_ge : ∀ r ∈ ge, r ∈ l := by
+        intro r hr
+        exact hperm.symm.subset
+          (List.mem_append_right _ (List.mem_cons_of_mem _ hr))
+      rw [quickselect_succ fuel l k pivot hget, hscan]
+      simp only []
+      by_cases hklt : k < lt.length
+      · rw [if_pos hklt]
+        obtain ⟨r, hres, hrmem, hcle, hcge⟩ :=
+          ih lt k (by omega) hklt
+        have hrp : r < pivot := hlt_bound r hrmem
+        have hge_le : List.countP (fun x => decide (x ≤ r)) ge = 0 := by
+          rw [List.countP_eq_zero]
+          intro x hx
+          have hxb := hge_bound x hx
+          simp only [decide_eq_true_eq]
+          omega
+        have hge_ge : List.countP (fun x => decide (r ≤ x)) ge =
+            ge.length := by
+          rw [List.countP_eq_length]
+          intro x hx
+          have hxb := hge_bound x hx
+          simp only [decide_eq_true_eq]
+          omega
+        refine ⟨r, hres, hmem_of_lt r hrmem, ?_, ?_⟩
+        · rw [hcount_le r, hge_le, if_neg (by omega)]
+          omega
+        · rw [hcount_ge r, hge_ge, if_pos (by omega)]
+          omega
+      · by_cases hkeq : k = lt.length
+        · rw [if_neg hklt, if_pos hkeq]
+          have hlt_le : List.countP (fun x => decide (x ≤ pivot)) lt =
+              lt.length := by
+            rw [List.countP_eq_length]
+            intro x hx
+            have hxb := hlt_bound x hx
+            simp only [decide_eq_true_eq]
+            omega
+          have hge_ge : List.countP (fun x => decide (pivot ≤ x)) ge =
+              ge.length := by
+            rw [List.countP_eq_length]
+            intro x hx
+            have hxb := hge_bound x hx
+            simp only [decide_eq_true_eq]
+            exact hxb
+          have hlt_ge : List.countP (fun x => decide (pivot ≤ x)) lt = 0 := by
+            rw [List.countP_eq_zero]
+            intro x hx
+            have hxb := hlt_bound x hx
+            simp only [decide_eq_true_eq]
+            omega
+          refine ⟨pivot, rfl, hpivot_mem, ?_, ?_⟩
+          · rw [hcount_le pivot, hlt_le, if_pos (by omega : pivot ≤ pivot)]
+            omega
+          · rw [hcount_ge pivot, hlt_ge, hge_ge,
+              if_pos (by omega : pivot ≤ pivot)]
+            omega
+        · rw [if_neg hklt, if_neg hkeq]
+          have hkge : k - lt.length - 1 < ge.length := by omega
+          obtain ⟨r, hres, hrmem, hcle, hcge⟩ :=
+            ih ge (k - lt.length - 1) (by omega) hkge
+          have hrp : pivot ≤ r := hge_bound r hrmem
+          have hlt_le : List.countP (fun x => decide (x ≤ r)) lt =
+              lt.length := by
+            rw [List.countP_eq_length]
+            intro x hx
+            have hxb := hlt_bound x hx
+            simp only [decide_eq_true_eq]
+            omega
+          have hlt_ge : List.countP (fun x => decide (r ≤ x)) lt = 0 := by
+            rw [List.countP_eq_zero]
+            intro x hx
+            have hxb := hlt_bound x hx
+            simp only [decide_eq_true_eq]
+            omega
+          refine ⟨r, hres, hmem_of_ge r hrmem, ?_, ?_⟩
+          · rw [hcount_le r, hlt_le, if_pos hrp]
+            omega
+          · rw [hcount_ge r, hlt_ge]
+            split <;> omega
+
+/-- The surface shape: `algo_kth_smallest` takes an `int`
+    index and returns `None` out of range. -/
+def kthSmallest (l : List Int) (k : Int) : Option Int :=
+  if 0 ≤ k ∧ k < l.length then quickselect l.length l k.toNat
+  else none
+
+theorem kthSmallest_spec {l : List Int} {k : Int}
+    (hk0 : 0 ≤ k) (hk1 : k < l.length) :
+    ∃ r, kthSmallest l k = some r ∧ r ∈ l ∧
+      k.toNat + 1 ≤ List.countP (fun x => decide (x ≤ r)) l ∧
+      l.length - k.toNat ≤ List.countP (fun x => decide (r ≤ x)) l := by
+  have hkn : k.toNat < l.length := by
+    rw [Int.toNat_lt (by omega)]
+    exact hk1
+  obtain ⟨r, hres, hrmem, hcle, hcge⟩ :=
+    quickselect_spec l.length l k.toNat (Nat.le_refl _) hkn
+  exact ⟨r, by simp [kthSmallest, hk0, hk1, hres], hrmem, hcle, hcge⟩
+
+theorem kthSmallest_eq_none_iff {l : List Int} {k : Int} :
+    kthSmallest l k = none ↔ k < 0 ∨ (l.length : Int) ≤ k := by
+  constructor
+  · intro h
+    by_cases hk0 : 0 ≤ k
+    · by_cases hk1 : k < (l.length : Int)
+      · obtain ⟨r, hres, -⟩ := kthSmallest_spec hk0 hk1
+        rw [h] at hres
+        simp at hres
+      · exact Or.inr (by omega)
+    · exact Or.inl (by omega)
+  · intro h
+    unfold kthSmallest
+    rw [if_neg]
+    intro hcon
+    cases h with
+    | inl h => omega
+    | inr h => omega
+
+example : kthSmallest [5, 1, 4, 1, 3] 0 = some 1 := by decide
+example : kthSmallest [5, 1, 4, 1, 3] 2 = some 3 := by decide
+example : kthSmallest [5, 1, 4, 1, 3] 4 = some 5 := by decide
+example : kthSmallest [5, 1, 4, 1, 3] 5 = none := by decide
+example : kthSmallest [5, 1, 4, 1, 3] (-1) = none := by decide
+example : kthSmallest ([] : List Int) 0 = none := by decide
+example : kthSmallest [2, 2, 2] 1 = some 2 := by decide
+example : kthSmallest [-2, 0, -5, 3] 1 = some (-2) := by decide
+
+end AlgoQuickselect
+
 end XPhageCore

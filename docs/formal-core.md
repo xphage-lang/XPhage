@@ -1987,6 +1987,33 @@ modelled; the generic element type is abstracted to
 and the golden lines.  Not a whole-language claim;
 the limitations section stays.
 
+## Algo stdlib: quickselect
+
+The `AlgoQuickselect` model mechanizes
+`algo_kth_smallest` (middle-element pivot, Lomuto
+partition scan, narrow to the side holding `k`) for
+every list and index: an in-range `k` returns an
+element of the list with at least `k + 1` elements
+`≤` it and at least `length - k` elements `≥` it
+(`kthSmallest_spec`) -- the counting form of
+"the result is `sorted[k]`", duplicates included --
+and the result is `none` exactly when `k` is out of
+range (`kthSmallest_eq_none_iff`). The partition scan
+itself is proved to split the non-pivot elements into
+a `< pivot` segment and a `≥ pivot` segment that
+together permute the input (`lomutoScan_spec`,
+`partition_perm`). The surface window indices and
+swap order are abstracted away (the model's right
+segment keeps scan order; the surface swaps scramble
+it, unobserved by the specification); correctness
+only, no expected-linear-time claim; generic element
+type and `Vec` layout stay pinned by
+`check_algo_linkage.py` quickselect cases. Source:
+Hoare, "Algorithm 65: Find", *Communications of the
+ACM* 4(7), 1961; Lomuto partition as in Bentley,
+*Programming Pearls*, 1986. Not a whole-language
+claim, limitations stays, no `sorry`.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",
