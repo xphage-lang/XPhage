@@ -60912,4 +60912,195 @@ example : ¬ Relaxable goldenEdges (bf goldenEdges 0 4) := by
 
 end AlgoBFConverse
 
+/-! ## Algo stdlib: heap drain and heap sort ∀-theorems
+
+    The frontier processes (`AlgoDijkstra`, `AlgoAStar`,
+    `AlgoPrim`) abstract their heap to an extract-min
+    contract.  This section closes that abstraction from
+    below for the extraction half: repeatedly popping the
+    surface array heap (`AlgoHeapArr.popArr`, the model of
+    `heap_pop_dir`) drains it in direction order, for every
+    heap and both directions, and heapify-then-drain -- the
+    surface `heap_sort` / `heap_sort_desc` shape in
+    `library/algo/algo.xh` -- is a sorted permutation of
+    every input list.  Each pop returns the root, proved an
+    extremum of the whole remaining array
+    (`heapArr_root_extremum`), and preserves the layout
+    invariant (`popArr_spec`); the drain theorem is the
+    induction that composes those two facts, which is
+    exactly the extract-min contract the frontier models
+    assume, now discharged against the real layout for the
+    pop-only (no interleaved push / decrease-key) regime.
+    Interleaved push/pop frontier discipline, tie order
+    among equal keys, the generic element type (abstracted
+    to `Int`) and the `Vec` layout stay pinned by
+    `check_algo_linkage.py` (heap drains and `heap_sort` /
+    `heap_sort_desc` cases) and the golden heap lines.
+    Correctness only; no complexity bound is mechanized,
+    and stability is not claimed (the surface documents
+    `heap_sort` as not stable).
+
+    Sources: Williams, "Algorithm 232: Heapsort", CACM
+    7(6), 1964 (extraction from the heap root yields the
+    elements in order); Floyd, "Algorithm 245: Treesort
+    3", CACM 7(12), 1964 (bottom-up heap construction,
+    the `heapifyDir` half).  The model and proofs are
+    this project's own; no code copied. -/
+
+namespace AlgoHeapDrain
+
+open AlgoHeapArr
+
+/-- Drain a heap by repeated surface pop: the model of
+    the `while h.len() > 0 { out.push(heap_pop_dir(h)) }`
+    loop in `heap_sort` / `heap_sort_desc`, fuelled by
+    the element count. -/
+def drainDir (largest : Bool) : Nat → List Int → List Int
+  | 0, _ => []
+  | n + 1, l =>
+      match popArr largest l with
+      | (some x, rest) => x :: drainDir largest n rest
+      | (none, _) => []
+
+theorem drainDir_succ (largest : Bool) (n : Nat) (l : List Int) :
+    drainDir largest (n + 1) l =
+      match popArr largest l with
+      | (some x, rest) => x :: drainDir largest n rest
+      | (none, _) => [] := rfl
+
+/-- Draining a heap with at least as much fuel as it has
+    elements yields every element exactly once, in
+    direction order: pairwise `leDir` (ascending for the
+    min-heap reading, descending for the max-heap one),
+    a permutation of the heap, same length.  This is the
+    extract-min contract, composed over the whole drain. -/
+theorem drainDir_spec {largest : Bool} :
+    ∀ (fuel : Nat) (l : List Int), l.length ≤ fuel →
+      HeapArr largest l →
+      List.Pairwise (leDir largest) (drainDir largest fuel l) ∧
+        List.Perm (drainDir largest fuel l) l ∧
+        (drainDir largest fuel l).length = l.length := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro l hlen _
+      have hl : l = [] := List.length_eq_zero_iff.mp (by omega)
+      subst hl
+      exact ⟨List.Pairwise.nil, List.Perm.refl [], rfl⟩
+  | succ n ih =>
+      intro l hlen hheap
+      cases l with
+      | nil =>
+          have hpop : popArr largest ([] : List Int) = (none, []) :=
+            popArr_empty largest
+          have hd : drainDir largest (n + 1) ([] : List Int) = [] := by
+            simp [drainDir, hpop]
+          rw [hd]
+          exact ⟨List.Pairwise.nil, List.Perm.refl [], rfl⟩
+      | cons y ys =>
+          have hlpos : 0 < (y :: ys).length := by simp
+          obtain ⟨hheap', hroot, hlen', hperm', hext⟩ :=
+            popArr_spec hlpos hheap
+          have hd : drainDir largest (n + 1) (y :: ys) =
+              getAt (y :: ys) 0 ::
+                drainDir largest n (popArr largest (y :: ys)).2 := by
+            rw [drainDir_succ, show popArr largest (y :: ys) =
+                (some (getAt (y :: ys) 0),
+                  (popArr largest (y :: ys)).2) from
+              Prod.ext hroot rfl]
+          have hrest_len : (popArr largest (y :: ys)).2.length ≤ n := by
+            simp only [List.length_cons] at hlen hlen'
+            omega
+          obtain ⟨hpair, hperm, hlen_d⟩ :=
+            ih (popArr largest (y :: ys)).2 hrest_len hheap'
+          rw [hd]
+          refine ⟨?_, ?_, ?_⟩
+          · refine List.Pairwise.cons ?_ hpair
+            intro z hz
+            have hz_rest : z ∈ (popArr largest (y :: ys)).2 :=
+              hperm.subset hz
+            have hz_l : z ∈ y :: ys :=
+              hperm'.subset (List.mem_append_left _ hz_rest)
+            exact hext z hz_l
+          · exact (List.Perm.cons _ hperm).trans
+              ((perm_cons_append _ _).trans hperm')
+          · simp only [List.length_cons, hlen_d]
+            simp only [List.length_cons] at hlen'
+            omega
+
+/-- The surface `heap_sort` / `heap_sort_desc` shape:
+    copy, bottom-up heapify in the chosen direction, then
+    drain by repeated pop. -/
+def heapSortDir (largest : Bool) (l : List Int) : List Int :=
+  drainDir largest l.length (heapifyDir largest l)
+
+/-- Heap sort correctness for every list and both
+    directions: the output is pairwise ordered in the
+    direction, a permutation of the input, same length. -/
+theorem heapSortDir_spec {largest : Bool} {l : List Int} :
+    List.Pairwise (leDir largest) (heapSortDir largest l) ∧
+      List.Perm (heapSortDir largest l) l ∧
+      (heapSortDir largest l).length = l.length := by
+  obtain ⟨hheap, hperm_h, hlen_h⟩ := heapifyDir_spec (l := l)
+  obtain ⟨hpair, hperm, hlen⟩ :=
+    drainDir_spec l.length (heapifyDir largest l)
+      (by omega) hheap
+  exact ⟨hpair, hperm.trans hperm_h, by unfold heapSortDir; rw [hlen, hlen_h]⟩
+
+/-- `heap_sort` reading (`largest = false`): ascending. -/
+theorem heapSort_spec {l : List Int} :
+    List.Pairwise (· ≤ ·) (heapSortDir false l) ∧
+      List.Perm (heapSortDir false l) l ∧
+      (heapSortDir false l).length = l.length := by
+  obtain ⟨hpair, hperm, hlen⟩ := heapSortDir_spec (largest := false)
+  refine ⟨?_, hperm, hlen⟩
+  exact hpair.imp (fun {a b} hab => by simpa [leDir] using hab)
+
+/-- `heap_sort_desc` reading (`largest = true`):
+    descending. -/
+theorem heapSortDesc_spec {l : List Int} :
+    List.Pairwise (fun a b => b ≤ a) (heapSortDir true l) ∧
+      List.Perm (heapSortDir true l) l ∧
+      (heapSortDir true l).length = l.length := by
+  obtain ⟨hpair, hperm, hlen⟩ := heapSortDir_spec (largest := true)
+  refine ⟨?_, hperm, hlen⟩
+  exact hpair.imp (fun {a b} hab => by simpa [leDir] using hab)
+
+/-- Extract-min, stated as the frontier contract: the
+    first drained element of a nonempty heap is an
+    extremum of the whole heap, and the remainder of the
+    drain is the drain of the popped heap, itself a heap
+    with one fewer element. -/
+theorem drainDir_cons {largest : Bool} {l : List Int}
+    (hl : 0 < l.length) (hheap : HeapArr largest l)
+    (fuel : Nat) :
+    drainDir largest (fuel + 1) l =
+        getAt l 0 :: drainDir largest fuel (popArr largest l).2 ∧
+      HeapArr largest (popArr largest l).2 ∧
+      (popArr largest l).2.length + 1 = l.length ∧
+      (∀ z : Int, z ∈ l → leDir largest (getAt l 0) z) := by
+  obtain ⟨hheap', hroot, hlen', -, hext⟩ := popArr_spec hl hheap
+  refine ⟨?_, hheap', hlen', hext⟩
+  rw [drainDir_succ, show popArr largest l =
+      (some (getAt l 0), (popArr largest l).2) from
+    Prod.ext hroot rfl]
+
+example : heapSortDir false [5, 1, 4, 1, 3] = [1, 1, 3, 4, 5] := by
+  decide
+example : heapSortDir true [5, 1, 4, 1, 3] = [5, 4, 3, 1, 1] := by
+  decide
+example : heapSortDir false ([] : List Int) = [] := by decide
+example : heapSortDir true [3] = [3] := by decide
+example :
+    heapSortDir false [9, 8, 7, 6, 5, 4, 3, 2, 1] =
+      [1, 2, 3, 4, 5, 6, 7, 8, 9] := by decide
+example :
+    heapSortDir false [-2, 0, -5, 3, 3] = [-5, -2, 0, 3, 3] := by
+  decide
+example :
+    heapSortDir true [-2, 0, -5, 3, 3] = [3, 3, 0, -2, -5] := by
+  decide
+
+end AlgoHeapDrain
+
 end XPhageCore

@@ -37,7 +37,7 @@ exercising algo_kmp_table / algo_kmp_search, graph_bfs,
 graph_topo_sort / graph_has_cycle, graph_scc,
 graph_dijkstra / graph_bellman_ford / graph_floyd_warshall /
 graph_astar, graph_kruskal / graph_prim and the min/max heap
-push/pop/heapify surface on a fixed case table, runs it with
+push/pop/heapify/heap_sort surface on a fixed case table, runs it with
 the real compiler, and compares every line against an
 independent Python oracle written from the specification
 (naive longest-proper-border, naive occurrence scan, textbook
@@ -743,6 +743,10 @@ def expected_lines():
                          oracle_heapify_layout(vals, False)))
         lines.append(fmt(f"heapify_layout_max{idx}",
                          oracle_heapify_layout(vals, True)))
+    for idx, vals in enumerate(HEAP_CASES):
+        lines.append(fmt(f"heapsort{idx}", sorted(vals)))
+        lines.append(fmt(f"heapsort_desc{idx}",
+                         sorted(vals, reverse=True)))
     return lines
 
 
@@ -936,6 +940,13 @@ def gen_program():
                 src.append(f"    h_{kind}{idx}.push({v})")
             src.append(f"    {heapify}(h_{kind}{idx})")
             src.append(f'    show_ints("{kind}{idx}", h_{kind}{idx})')
+    for idx, vals in enumerate(HEAP_CASES):
+        src.append(f"    shadow hs{idx}: Vec<int> = spawn Vec<int> {{ }}")
+        for v in vals:
+            src.append(f"    hs{idx}.push({v})")
+        src.append(f'    show_ints("heapsort{idx}", heap_sort(hs{idx}))')
+        src.append(
+            f'    show_ints("heapsort_desc{idx}", heap_sort_desc(hs{idx}))')
     src.append("}")
     return "\n".join(src) + "\n"
 
@@ -986,7 +997,7 @@ def main():
           f"astar x{len(ASTAR_CASES)}, "
           f"kruskal x{len(KRUSKAL_CASES)}, "
           f"prim x{len(PRIM_CASES)}, "
-          f"heap x{len(HEAP_CASES) * 6}); "
+          f"heap x{len(HEAP_CASES) * 8}); "
           "mismatch self-test caught")
     return 0
 

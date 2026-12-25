@@ -25,6 +25,29 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: heap drain and heap sort ∀-theorems — an
+  `AlgoHeapDrain` model in `tests/formal/lean/XPhageCore.lean`
+  composing the array-layout pop (`popArr_spec`: root is an
+  extremum of the whole remaining heap, invariant preserved,
+  exactly that element removed) over a whole drain, which
+  discharges the extract-min contract the Dijkstra/A*/Prim
+  frontier models abstract to, for the pop-only regime.
+  Proved for every heap and both directions: draining yields
+  every element exactly once in direction order
+  (`drainDir_spec`, pairwise `leDir`, permutation, same
+  length), and heapify-then-drain — the surface `heap_sort` /
+  `heap_sort_desc` shape — is a sorted permutation of every
+  input list (`heapSortDir_spec`, ascending `heapSort_spec`,
+  descending `heapSortDesc_spec`). Interleaved push/pop
+  frontier discipline, equal-key tie order, generic element
+  type and `Vec` layout stay pinned by
+  `check_algo_linkage.py` (now including `heap_sort` /
+  `heap_sort_desc` cases) and the golden heap lines;
+  correctness only, no complexity bound, stability not
+  claimed. Sources: Williams, CACM 7(6), 1964; Floyd, CACM
+  7(12), 1964. Not a whole-language claim, limitations
+  stays, no `sorry`.
+
 - Formal core: Bellman-Ford detection converse
   ∀-theorems — an `AlgoBFConverse` model in
   `tests/formal/lean/XPhageCore.lean` closing the

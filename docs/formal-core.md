@@ -1859,6 +1859,35 @@ bound is not mechanized. Generic element type is abstracted
 to `int`, Vec to list. Not a whole-language claim; the
 limitations section stays.
 
+## Algo stdlib: heap drain and heap sort
+
+The `AlgoHeapDrain` model composes the array-layout pop
+over a whole drain: repeatedly popping a heap
+(`drainDir`, the `heap_sort` extraction loop) yields
+every element exactly once in direction order --
+pairwise `leDir`, a permutation of the heap, same
+length (`drainDir_spec`) -- for every heap and both
+directions, and heapify-then-drain (`heapSortDir`, the
+surface `heap_sort` / `heap_sort_desc` shape) is a
+sorted permutation of every input list
+(`heapSortDir_spec`; ascending and descending readings
+stated separately).  This discharges, for the pop-only
+regime, the extract-min contract the Dijkstra/A*/Prim
+frontier models abstract their heap to: each pop
+returns an extremum of the whole remaining array and
+preserves the layout invariant (`popArr_spec`), and the
+drain theorem is the induction composing those facts.
+Interleaved push/pop frontier discipline, equal-key tie
+order, the generic element type (abstracted to `int`)
+and the `Vec` layout are not modelled; the surface is
+tied to the model by `tests/formal/check_algo_linkage.py`
+(heap drains, exact heapify layouts, and `heap_sort` /
+`heap_sort_desc` cases against a sorted oracle) and the
+golden heap lines.  Correctness only -- no complexity
+bound is mechanized and stability is not claimed (the
+surface documents `heap_sort` as not stable).  Not a
+whole-language claim; the limitations section stays.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",
