@@ -25,6 +25,28 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: lower/upper bound ∀-theorems — an
+  `AlgoBounds` model in `tests/formal/lean/XPhageCore.lean`
+  of `algo_lower_bound` / `algo_upper_bound` /
+  `algo_count_sorted` as one fuelled half-open binary
+  search over a monotone predicate (`boundSearch`), proved
+  once: on a sorted list the result is the exact transition
+  index — predicate false below it, true from it on, within
+  bounds. The two surface bounds are its readings
+  (`lowerBound_spec`: everything below is `< x`, everything
+  from it on is `≥ x`; `upperBound_spec` dually), and the
+  equal range is exactly `[lower, upper)` with
+  `lower ≤ upper` (`countSorted_spec`), so
+  `count_sorted` counts the indices holding `x`. Unsorted
+  input is outside the surface contract and the theorem;
+  generic element type and `Vec` layout stay pinned by
+  `check_algo_linkage.py` bound cases and the golden bound
+  lines; `algo_binary_search` is not modelled; correctness
+  only, no logarithmic probe bound. Sources: Knuth, TAoCP
+  vol. 3, §6.2.1; Bentley, Programming Pearls, 1986, ch. 4.
+  Not a whole-language claim, limitations stays, no
+  `sorry`.
+
 - Formal core: Floyd-Warshall in-place sweep ∀-theorems — an
   `AlgoFloydInPlace` model in `tests/formal/lean/XPhageCore.lean`
   closing the aliasing gap `AlgoFloyd` left pinned by linkage:

@@ -1917,6 +1917,34 @@ modelled and stay pinned by
 the golden Floyd lines.  Not a whole-language claim;
 the limitations section stays.
 
+## Algo stdlib: lower/upper bound
+
+The `AlgoBounds` model mechanizes
+`algo_lower_bound` / `algo_upper_bound` /
+`algo_count_sorted` as one fuelled half-open binary
+search over a monotone predicate (`boundSearch`:
+`lo = 0`, `hi = len`, probe
+`mid = lo + (hi - lo) / 2`, discard the half
+sortedness rules out), proved once for every sorted
+list and monotone predicate: the result is the exact
+transition index, predicate false below it and true
+from it on (`boundSearch_spec`).  The surface bounds
+are its two readings -- below the lower bound every
+element is `< x` and from it on `≥ x`
+(`lowerBound_spec`), dually for the upper bound --
+and the equal range is exactly `[lower, upper)` with
+`lower ≤ upper` (`countSorted_spec`), so
+`count_sorted` counts the indices holding `x`.
+Unsorted input is outside the surface contract and
+outside the theorem; the generic element type is
+abstracted to `int`, `Vec` to list, and the surface
+is tied by `tests/formal/check_algo_linkage.py`
+bound cases against a bisect oracle and the golden
+bound lines.  `algo_binary_search` (a collections
+forward) is not modelled, and the logarithmic probe
+bound is not mechanized.  Not a whole-language
+claim; the limitations section stays.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",

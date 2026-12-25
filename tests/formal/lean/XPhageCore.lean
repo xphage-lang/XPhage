@@ -61385,4 +61385,265 @@ theorem fwSweep_fw {E : List Edge} {k n : Nat}
 
 end AlgoFloydInPlace
 
+/-! ## Algo stdlib: lower/upper bound ∀-theorems
+
+    `algo_lower_bound` / `algo_upper_bound` /
+    `algo_count_sorted` in `library/algo/algo.xh` are the
+    half-open binary search: `lo = 0`, `hi = len`, while
+    `lo < hi` probe `mid = lo + (hi - lo) / 2` and discard
+    the half sortedness rules out.  Both bounds are the
+    same loop over a monotone predicate -- first index
+    with `x ≤ v[i]` for the lower bound, first with
+    `x < v[i]` for the upper -- so the model is one
+    fuelled `boundSearch` over a predicate `p`, proved
+    once: on a sorted list with `p` monotone in the
+    element, the result `r` satisfies `r ≤ len`, `p`
+    false at every index below `r`, `p` true at every
+    in-bounds index from `r` on.  The two surface bounds
+    are its two readings, and `count_sorted` is their
+    difference, with the equal range characterised
+    exactly: an in-bounds index holds `x` iff it lies in
+    `[lower, upper)`, and `lower ≤ upper`.  Unsorted
+    input is outside the surface contract and outside
+    the theorem; the generic element type is abstracted
+    to `Int`, `Vec` to list, and the surface is tied by
+    `check_algo_linkage.py` bound cases and the golden
+    bound lines.  `algo_binary_search` (a collections
+    forward) is not modelled here.  Correctness only;
+    the logarithmic probe bound is not mechanized.
+
+    Sources: Knuth, TAoCP vol. 3, §6.2.1 (binary search
+    over a sorted table, the half-open interval
+    invariant); Bentley, Programming Pearls, 1986,
+    ch. 4 (the invariant discipline for this loop).
+    The model and proofs are this project's own; no
+    code copied. -/
+
+namespace AlgoBounds
+
+open AlgoHeapArr
+
+/-- Sortedness gives index monotonicity of `getAt`. -/
+theorem getAt_mono {l : List Int}
+    (hsorted : l.Pairwise (· ≤ ·)) {i j : Nat}
+    (hij : i ≤ j) (hj : j < l.length) :
+    getAt l i ≤ getAt l j := by
+  unfold getAt
+  by_cases hEq : i = j
+  · rw [hEq]; exact Int.le_refl _
+  · have hi : i < l.length := by omega
+    have hrel :=
+      List.Pairwise.rel_getElem_of_lt hi hj hsorted (by omega)
+    simpa [List.getD, List.getElem?_eq_getElem hi,
+      List.getElem?_eq_getElem hj] using hrel
+
+/-- The half-open bound search: first index in
+    `[lo, hi)` whose element satisfies `p`, fuelled.
+    The surface loop with the predicate abstracted. -/
+def boundSearch (p : Int → Bool) (l : List Int) :
+    Nat → Nat → Nat → Nat
+  | 0, lo, _ => lo
+  | fuel + 1, lo, hi =>
+      if lo < hi then
+        if p (getAt l (lo + (hi - lo) / 2)) then
+          boundSearch p l fuel lo (lo + (hi - lo) / 2)
+        else
+          boundSearch p l fuel (lo + (hi - lo) / 2 + 1) hi
+      else lo
+
+theorem boundSearch_succ (p : Int → Bool) (l : List Int)
+    (fuel lo hi : Nat) :
+    boundSearch p l (fuel + 1) lo hi =
+      if lo < hi then
+        if p (getAt l (lo + (hi - lo) / 2)) then
+          boundSearch p l fuel lo (lo + (hi - lo) / 2)
+        else
+          boundSearch p l fuel (lo + (hi - lo) / 2 + 1) hi
+      else lo := rfl
+
+/-- Bound search correctness: with the half-open
+    invariant (predicate false below `lo`, true from
+    `hi` on, `p` monotone, list sorted), the result is
+    the exact transition index. -/
+theorem boundSearch_spec {p : Int → Bool} {l : List Int}
+    (hsorted : l.Pairwise (· ≤ ·))
+    (hmono : ∀ a b : Int, a ≤ b → p a = true → p b = true) :
+    ∀ (fuel lo hi : Nat), hi - lo ≤ fuel → lo ≤ hi →
+      hi ≤ l.length →
+      (∀ i : Nat, i < lo → i < l.length →
+        p (getAt l i) = false) →
+      (∀ i : Nat, hi ≤ i → i < l.length →
+        p (getAt l i) = true) →
+      boundSearch p l fuel lo hi ≤ l.length ∧
+        (∀ i : Nat, i < boundSearch p l fuel lo hi →
+          i < l.length → p (getAt l i) = false) ∧
+        (∀ i : Nat, boundSearch p l fuel lo hi ≤ i →
+          i < l.length → p (getAt l i) = true) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro lo hi hfuel hlohi hhi hleft hright
+      have hEq : lo = hi := by omega
+      subst hEq
+      refine ⟨?_, hleft, hright⟩
+      show lo ≤ l.length
+      omega
+  | succ fuel ih =>
+      intro lo hi hfuel hlohi hhi hleft hright
+      rw [boundSearch_succ]
+      by_cases hlt : lo < hi
+      · rw [ite_eq_left hlt]
+        have hmid_lo : lo ≤ lo + (hi - lo) / 2 := by omega
+        have hmid_hi : lo + (hi - lo) / 2 < hi := by omega
+        cases hp : p (getAt l (lo + (hi - lo) / 2)) with
+        | true =>
+            rw [ite_eq_left rfl]
+            refine ih lo (lo + (hi - lo) / 2) (by omega)
+              hmid_lo (by omega) hleft ?_
+            intro i hi_ge hi_len
+            by_cases hEq : i = lo + (hi - lo) / 2
+            · rw [hEq]; exact hp
+            · exact hmono _ _
+                (getAt_mono hsorted (by omega) hi_len) hp
+        | false =>
+            rw [ite_eq_right (by simp)]
+            refine ih (lo + (hi - lo) / 2 + 1) hi (by omega)
+              (by omega) hhi ?_ hright
+            intro i hi_lt hi_len
+            by_cases hEq : i = lo + (hi - lo) / 2
+            · rw [hEq]; exact hp
+            · by_cases hi_lo : i < lo
+              · exact hleft i hi_lo hi_len
+              · cases hpi : p (getAt l i) with
+                | false => rfl
+                | true =>
+                    have hle := getAt_mono hsorted
+                      (show i ≤ lo + (hi - lo) / 2 by omega)
+                      (by omega)
+                    have := hmono _ _ hle hpi
+                    rw [hp] at this
+                    simp at this
+      · rw [ite_eq_right hlt]
+        have hEq : lo = hi := by omega
+        subst hEq
+        exact ⟨by omega, hleft, hright⟩
+
+/-- Surface `algo_lower_bound`: first index with
+    `x ≤ v[i]`, `len` when every element is below `x`. -/
+def lowerBound (l : List Int) (x : Int) : Nat :=
+  boundSearch (fun v => decide (x ≤ v)) l l.length 0 l.length
+
+/-- Surface `algo_upper_bound`: first index with
+    `x < v[i]`, `len` when no element is above `x`. -/
+def upperBound (l : List Int) (x : Int) : Nat :=
+  boundSearch (fun v => decide (x < v)) l l.length 0 l.length
+
+theorem lowerBound_spec {l : List Int} {x : Int}
+    (hsorted : l.Pairwise (· ≤ ·)) :
+    lowerBound l x ≤ l.length ∧
+      (∀ i : Nat, i < lowerBound l x → i < l.length →
+        getAt l i < x) ∧
+      (∀ i : Nat, lowerBound l x ≤ i → i < l.length →
+        x ≤ getAt l i) := by
+  obtain ⟨h1, h2, h3⟩ := boundSearch_spec hsorted
+    (p := fun v => decide (x ≤ v))
+    (by
+      intro a b hab ha
+      simp only [decide_eq_true_eq] at ha ⊢
+      omega)
+    l.length 0 l.length (by omega) (by omega) (by omega)
+    (by intro i hi; omega)
+    (by intro i hi hi_len; omega)
+  refine ⟨h1, ?_, ?_⟩
+  · intro i hi hi_len
+    have := h2 i hi hi_len
+    simp only [decide_eq_false_iff_not] at this
+    omega
+  · intro i hi hi_len
+    have := h3 i hi hi_len
+    simp only [decide_eq_true_eq] at this
+    exact this
+
+theorem upperBound_spec {l : List Int} {x : Int}
+    (hsorted : l.Pairwise (· ≤ ·)) :
+    upperBound l x ≤ l.length ∧
+      (∀ i : Nat, i < upperBound l x → i < l.length →
+        getAt l i ≤ x) ∧
+      (∀ i : Nat, upperBound l x ≤ i → i < l.length →
+        x < getAt l i) := by
+  obtain ⟨h1, h2, h3⟩ := boundSearch_spec hsorted
+    (p := fun v => decide (x < v))
+    (by
+      intro a b hab ha
+      simp only [decide_eq_true_eq] at ha ⊢
+      omega)
+    l.length 0 l.length (by omega) (by omega) (by omega)
+    (by intro i hi; omega)
+    (by intro i hi hi_len; omega)
+  refine ⟨h1, ?_, ?_⟩
+  · intro i hi hi_len
+    have := h2 i hi hi_len
+    simp only [decide_eq_false_iff_not] at this
+    omega
+  · intro i hi hi_len
+    have := h3 i hi hi_len
+    simp only [decide_eq_true_eq] at this
+    exact this
+
+/-- Surface `algo_count_sorted`: upper minus lower. -/
+def countSorted (l : List Int) (x : Int) : Nat :=
+  upperBound l x - lowerBound l x
+
+/-- The equal range is exactly `[lower, upper)`, and
+    `lower ≤ upper`, so `countSorted` counts the
+    indices holding `x`. -/
+theorem countSorted_spec {l : List Int} {x : Int}
+    (hsorted : l.Pairwise (· ≤ ·)) :
+    lowerBound l x ≤ upperBound l x ∧
+      ∀ i : Nat, i < l.length →
+        (getAt l i = x ↔
+          lowerBound l x ≤ i ∧ i < upperBound l x) := by
+  obtain ⟨-, hlow_left, hlow_right⟩ := lowerBound_spec hsorted
+  obtain ⟨-, hup_left, hup_right⟩ := upperBound_spec hsorted
+  constructor
+  · by_cases hlt : upperBound l x < lowerBound l x
+    · by_cases hup_len : upperBound l x < l.length
+      · have h1 := hlow_left (upperBound l x) hlt hup_len
+        have h2 := hup_right (upperBound l x)
+          (Nat.le_refl _) hup_len
+        omega
+      · have hup_eq : upperBound l x = l.length := by
+          have := (upperBound_spec (x := x) hsorted).1
+          omega
+        have := (lowerBound_spec (x := x) hsorted).1
+        omega
+    · omega
+  · intro i hi_len
+    constructor
+    · intro hEq
+      constructor
+      · by_cases hlt : i < lowerBound l x
+        · have := hlow_left i hlt hi_len
+          omega
+        · omega
+      · by_cases hlt : upperBound l x ≤ i
+        · have := hup_right i hlt hi_len
+          omega
+        · omega
+    · intro ⟨h1, h2⟩
+      have ha := hlow_right i h1 hi_len
+      have hb := hup_left i h2 hi_len
+      omega
+
+example : lowerBound [1, 2, 2, 2, 5] 2 = 1 := by decide
+example : upperBound [1, 2, 2, 2, 5] 2 = 4 := by decide
+example : countSorted [1, 2, 2, 2, 5] 2 = 3 := by decide
+example : lowerBound [1, 2, 2, 2, 5] 0 = 0 := by decide
+example : upperBound [1, 2, 2, 2, 5] 9 = 5 := by decide
+example : lowerBound ([] : List Int) 3 = 0 := by decide
+example : upperBound ([] : List Int) 3 = 0 := by decide
+example : countSorted [1, 2, 2, 2, 5] 4 = 0 := by decide
+
+end AlgoBounds
+
 end XPhageCore

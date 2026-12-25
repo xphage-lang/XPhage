@@ -32,7 +32,8 @@ detection converse -- relaxable after n-1 rounds iff a
 reachable negative cycle (AlgoBFConverse), the heap
 drain / heap_sort sorted-permutation specification
 (AlgoHeapDrain) and the Floyd-Warshall in-place sweep
-aliasing theorem (AlgoFloydInPlace), for
+aliasing theorem (AlgoFloydInPlace) and the
+lower/upper bound transition specification (AlgoBounds), for
 functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program
@@ -40,7 +41,7 @@ exercising algo_kmp_table / algo_kmp_search, graph_bfs,
 graph_topo_sort / graph_has_cycle, graph_scc,
 graph_dijkstra / graph_bellman_ford / graph_floyd_warshall /
 graph_astar, graph_kruskal / graph_prim and the min/max heap
-push/pop/heapify/heap_sort surface on a fixed case table, runs it with
+push/pop/heapify/heap_sort and lower/upper/count bound surface on a fixed case table, runs it with
 the real compiler, and compares every line against an
 independent Python oracle written from the specification
 (naive longest-proper-border, naive occurrence scan, textbook
@@ -171,6 +172,15 @@ SCC_CASES = [
     [],                                       # empty graph
     [[1], [2], [1, 3], [4], [3]],             # singleton + two SCCs
     [[1, 1], [0, 0]],                         # duplicate edges, mutual
+]
+
+# (sorted values, queries) for lower/upper/count bounds
+BOUND_CASES = [
+    ([1, 2, 2, 2, 5], [0, 2, 4, 5, 9]),
+    ([], [3]),
+    ([3], [3, 4]),
+    ([-5, -2, 0, 3, 3], [-5, 3, 4]),
+    ([1, 1, 1, 1], [1, 2]),
 ]
 
 HEAP_CASES = [
@@ -750,6 +760,12 @@ def expected_lines():
         lines.append(fmt(f"heapsort{idx}", sorted(vals)))
         lines.append(fmt(f"heapsort_desc{idx}",
                          sorted(vals, reverse=True)))
+    import bisect
+    for idx, (vals, queries) in enumerate(BOUND_CASES):
+        for q in queries:
+            lo = bisect.bisect_left(vals, q)
+            hi = bisect.bisect_right(vals, q)
+            lines.append(f"bound{idx}_{q} {lo} {hi} {hi - lo}")
     return lines
 
 
@@ -950,6 +966,15 @@ def gen_program():
         src.append(f'    show_ints("heapsort{idx}", heap_sort(hs{idx}))')
         src.append(
             f'    show_ints("heapsort_desc{idx}", heap_sort_desc(hs{idx}))')
+    for idx, (vals, queries) in enumerate(BOUND_CASES):
+        src.append(f"    shadow bd{idx}: Vec<int> = spawn Vec<int> {{ }}")
+        for v in vals:
+            src.append(f"    bd{idx}.push({v})")
+        for q in queries:
+            src.append(
+                f'    beam f"bound{idx}_{q} {{algo_lower_bound(bd{idx}, {q})}}'
+                f' {{algo_upper_bound(bd{idx}, {q})}}'
+                f' {{algo_count_sorted(bd{idx}, {q})}}"')
     src.append("}")
     return "\n".join(src) + "\n"
 
@@ -1000,7 +1025,8 @@ def main():
           f"astar x{len(ASTAR_CASES)}, "
           f"kruskal x{len(KRUSKAL_CASES)}, "
           f"prim x{len(PRIM_CASES)}, "
-          f"heap x{len(HEAP_CASES) * 8}); "
+          f"heap x{len(HEAP_CASES) * 8}, "
+          f"bounds x{sum(len(q) for _, q in BOUND_CASES)}); "
           "mismatch self-test caught")
     return 0
 
