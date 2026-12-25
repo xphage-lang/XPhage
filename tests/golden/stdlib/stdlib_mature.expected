@@ -1,0 +1,28 @@
+sb_empty true 0 []
+sb1 [hello world42true] len 17 empty false
+sb2_len 19 build_len 19
+sb_big_len 290 prefix 0,1,2,3,4,5, suffix 98,99,
+sb_cleared true 0 []
+sb_reuse [again]
+entries_len 3
+entry b=3
+entry a=2
+entry c=1
+get_or_insert_hit 2
+get_or_insert_miss 7 stored 7
+get_or_insert_with_hit 3
+get_or_insert_with_miss 55
+update_hit 20
+update_miss none
+update_miss_not_inserted false
+map_each b:3
+map_each a:20
+map_each c:1
+map_each z:7
+map_each y:55
+set_each 3
+set_each 1
+capture_echo code 0 out [hello] rawlen 6
+capture_multi code 0 lines 2 first x second y rawlen 4
+capture_fail code 3 out [oops]
+capture_none code 0 rawlen 0
