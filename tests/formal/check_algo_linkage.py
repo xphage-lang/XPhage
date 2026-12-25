@@ -6,13 +6,15 @@ for every input, the KMP failure-function/search specification
 (AlgoKMP), BFS soundness+completeness (AlgoGraph), topological
 sort soundness+completeness -- a returned order is a permutation
 with every edge pointing forward, and none iff a directed cycle
-exists (AlgoTopo) -- and the heap array-layout invariant in both
+exists (AlgoTopo) -- strongly connected components as
+mutual-reachability equivalence classes partitioning the nodes
+(AlgoSCC), and the heap array-layout invariant in both
 directions (AlgoHeapArr, bottom-up heapifyDir included) for
 functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program
 exercising algo_kmp_table / algo_kmp_search, graph_bfs,
-graph_topo_sort / graph_has_cycle and the min/max heap
+graph_topo_sort / graph_has_cycle, graph_scc and the min/max heap
 push/pop/heapify surface on a fixed case table, runs it with
 the real compiler, and compares every line against an
 independent Python oracle written from the specification
@@ -26,7 +28,16 @@ initially-ready ascending, FIFO, newly-ready appended in
 adjacency order), since the Lean model abstracts emission to
 smallest-ready-first; the topo oracle additionally validates
 the proved specification on every case (permutation plus
-every edge forward, or an independently detected cycle).  A case
+every edge forward, or an independently detected cycle).  The
+SCC lines likewise restate the surface Kosaraju discipline
+(roots ascending, neighbours in adjacency order, assignment
+on the reversed graph in reverse finish order, each component
+sorted ascending) to pin the exact deterministic component
+order the Lean model abstracts away, and the SCC oracle
+additionally validates the proved specification on every
+case: the component sets must equal the mutual-reachability
+equivalence classes computed independently, partitioning the
+nodes.  A case
 changed on either side alone fails.  Every run also self-tests the mismatch path:
 one expected line is flipped in memory and the comparison
 must report a mismatch.
@@ -34,7 +45,8 @@ must report a mismatch.
 Honest scope: the case table is finite; it ties the surface
 to the proved specification on these cases (overlapping
 matches, empty pattern, isolated node, duplicate edges,
-self-loop and prefix-hidden cycles, duplicates and negatives
+self-loop and prefix-hidden cycles, mutual cycles, SCCs
+joined by a bridge, duplicates and negatives
 in both heap directions), it is
 not a proof that the surface refines the
 model on every input (translation-validation spirit: Pnueli,
@@ -92,6 +104,18 @@ TOPO_CASES = [
     [[], [0], [1], [2]],                      # chain against id order
     [[1, 3], [2], [3], [4], []],              # layered DAG
     [[1], [2], [0], [4], []],                 # cycle + acyclic part
+]
+
+# adjacency lists; node ids 0..n-1
+SCC_CASES = [
+    [[1], [2], [0]],                          # mutual 3-cycle
+    [[1, 2], [3], [3], [4], [], []],          # DAG: all singletons
+    [[0, 1], [1]],                            # self-loops
+    [[1], [0, 2], [3], [2]],                  # two SCCs, bridge 1->2
+    [[], [], []],                             # isolated nodes
+    [],                                       # empty graph
+    [[1], [2], [1, 3], [4], [3]],             # singleton + two SCCs
+    [[1, 1], [0, 0]],                         # duplicate edges, mutual
 ]
 
 HEAP_CASES = [
@@ -187,6 +211,77 @@ def oracle_topo(adj):
     return order
 
 
+def oracle_scc(adj):
+    """Exact surface Kosaraju component order (finish order
+    on the graph, assignment on the reversed graph in
+    reverse finish order, each component sorted), validated
+    against the proved specification: the component sets
+    must equal the mutual-reachability equivalence classes
+    computed independently, partitioning the nodes."""
+    n = len(adj)
+    # independent specification: mutual-reachability classes
+    reach = []
+    for a in range(n):
+        seen = {a}
+        stack = [a]
+        while stack:
+            u = stack.pop()
+            for w in adj[u]:
+                if w not in seen:
+                    seen.add(w)
+                    stack.append(w)
+        reach.append(seen)
+    classes = {frozenset(b for b in range(n)
+                          if b in reach[a] and a in reach[b])
+               for a in range(n)}
+    # Kosaraju order, as documented on the surface
+    rev = [[] for _ in range(n)]
+    for u in range(n):
+        for w in adj[u]:
+            rev[w].append(u)
+    seen = [False] * n
+    finish = []
+    for s in range(n):
+        if seen[s]:
+            continue
+        seen[s] = True
+        stack = [(s, 0)]
+        while stack:
+            u, idx = stack[-1]
+            if idx < len(adj[u]):
+                stack[-1] = (u, idx + 1)
+                w = adj[u][idx]
+                if not seen[w]:
+                    seen[w] = True
+                    stack.append((w, 0))
+            else:
+                finish.append(u)
+                stack.pop()
+    assigned = [False] * n
+    comps = []
+    for s in reversed(finish):
+        if assigned[s]:
+            continue
+        assigned[s] = True
+        comp = []
+        stack = [s]
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            for w in rev[u]:
+                if not assigned[w]:
+                    assigned[w] = True
+                    stack.append(w)
+        comps.append(sorted(comp))
+    assert {frozenset(c) for c in comps} == classes, \
+        f"scc sets != mutual-reachability classes: {adj}"
+    assert sorted(x for c in comps for x in c) == list(range(n)), \
+        f"scc not a partition: {adj}"
+    assert all(c and c == sorted(c) for c in comps), \
+        f"scc component empty or unsorted: {adj}"
+    return comps
+
+
 def oracle_heapify_layout(vals, largest):
     """Exact Vec layout after heapify_dir: bottom-up sift-down
     from len//2 - 1 to 0, choosing the before-most child."""
@@ -235,6 +330,13 @@ def expected_lines():
         else:
             lines.append(fmt(f"topo{idx}", order))
             lines.append(f"topo{idx}_cyc false")
+    for idx, adj in enumerate(SCC_CASES):
+        comps = oracle_scc(adj)
+        if not comps:
+            lines.append(f"scc{idx} -")
+        else:
+            lines.append(f"scc{idx} " + ";".join(
+                ",".join(str(x) for x in c) for c in comps))
     for idx, vals in enumerate(HEAP_CASES):
         lines.append(fmt(f"heapmin{idx}", sorted(vals)))
         lines.append(fmt(f"heapmax{idx}", sorted(vals, reverse=True)))
@@ -253,6 +355,18 @@ def gen_program():
     src.append("pulse show_ints(label: str, v: ref Vec<int>) {")
     src.append("    shadow line = label")
     src.append("    for i in 0..v.len() { line = f\"{line} {v.get(i)}\" }")
+    src.append("    beam line")
+    src.append("}")
+    src.append("pulse show_scc(label: str, comps: ref Vec<Vec<int>>) {")
+    src.append("    shadow line = label")
+    src.append('    if comps.len() == 0 { line = f"{line} -" }')
+    src.append("    for i in 0..comps.len() {")
+    src.append("        atom comp = comps.get(i)")
+    src.append('        if i == 0 { line = f"{line} " } else { line = f"{line};" }')
+    src.append("        for j in 0..comp.len() {")
+    src.append('            if j == 0 { line = f"{line}{comp.get(j)}" } else { line = f"{line},{comp.get(j)}" }')
+    src.append("        }")
+    src.append("    }")
     src.append("    beam line")
     src.append("}")
     src.append("pulse main() {")
@@ -282,6 +396,14 @@ def gen_program():
         src.append(f'        diverge Option.None -> beam "topo{idx} none"')
         src.append("    }")
         src.append(f'    beam f"topo{idx}_cyc {{graph_has_cycle(tadj{idx})}}"')
+    for idx, adj in enumerate(SCC_CASES):
+        src.append(f"    shadow sadj{idx}: Vec<Vec<int>> = spawn Vec<Vec<int>> {{ }}")
+        for u, nbrs in enumerate(adj):
+            src.append(f"    shadow sr{idx}_{u}: Vec<int> = spawn Vec<int> {{ }}")
+            for w in nbrs:
+                src.append(f"    sr{idx}_{u}.push({w})")
+            src.append(f"    sadj{idx}.push(sr{idx}_{u})")
+        src.append(f'    show_scc("scc{idx}", graph_scc(sadj{idx}))')
     for idx, vals in enumerate(HEAP_CASES):
         for kind, push, pop, heapify in [
             ("heapmin", "heap_push", "heap_pop", None),
@@ -358,6 +480,7 @@ def main():
     print(f"algo linkage: {len(expected)} cases agree "
           f"(pi x{len(PI_PATTERNS)}, kmp x{len(KMP_CASES)}, "
           f"bfs x{len(BFS_CASES)}, topo x{len(TOPO_CASES) * 2}, "
+          f"scc x{len(SCC_CASES)}, "
           f"heap x{len(HEAP_CASES) * 6}); "
           "mismatch self-test caught")
     return 0

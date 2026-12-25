@@ -25,6 +25,46 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: strongly connected components ∀-theorems —
+  an `AlgoSCC` model in `tests/formal/lean/XPhageCore.lean`
+  of `graph_scc` as the specification Kosaraju's two
+  passes implement: mutual reachability (`SameSCC`,
+  reusing `AlgoGraph.Reachable`), each node's equivalence
+  class in ascending order (the surface's internal sort),
+  and the deduplicated list of classes, with component
+  order abstracted to first-representative order where
+  the surface returns Kosaraju discovery order. Classes
+  are read off a bounded closure (fuel `n`), proved exact
+  under the validity hypothesis excluding the
+  out-of-range-neighbour panic
+  (`mem_reachIter_of_reachable`: expansion either stops
+  growing — a closed set containing every reachable node
+  — or grows strictly `n` times inside `0..n-1`,
+  impossible). Proved for every graph under validity:
+  mutual reachability is an equivalence
+  (`sameSCC_refl`/`sameSCC_symm`/`sameSCC_trans`), class
+  membership is mutual reachability
+  (`mem_classOf_iff_sameSCC`), mutually reachable nodes
+  have identical classes (`classOf_eq_of_sameSCC`), a
+  node lies in its own class, and the components
+  partition the nodes — duplicate-free, each nonempty
+  and inside `0..n-1`, pairwise disjoint, every node in
+  exactly one component, two nodes sharing a component
+  iff mutually reachable (`components_partition`;
+  Kosaraju unpublished, Sharir, Computers & Mathematics
+  with Applications 7(1), 1981).
+  `tests/formal/check_algo_linkage.py` now also compares
+  exact surface SCC lines (Kosaraju discovery order,
+  components sorted internally) against an oracle that
+  validates the proved specification per case
+  (component sets equal to independently computed
+  mutual-reachability classes, partitioning the nodes;
+  mutual cycle, DAG singletons, self-loops, two SCCs
+  with a bridge, isolated and empty cases included).
+  Dijkstra/Bellman-Ford/Floyd/A*/MST models remain open.
+  Not a whole-language claim, limitations stays, no
+  `sorry`.
+
 - Formal core: topological sort ∀-theorems — an `AlgoTopo`
   model in `tests/formal/lean/XPhageCore.lean` of
   `graph_topo_sort`/`graph_has_cycle` as Kahn emission over
@@ -50,7 +90,7 @@ of the release notes, not an afterthought.
   specification per case (permutation, edges forward, or
   an independently detected cycle; self-loop,
   prefix-hidden cycle and duplicate-edge cases included).
-  Dijkstra/Bellman-Ford/Floyd/A*/MST/SCC models remain
+  Dijkstra/Bellman-Ford/Floyd/A*/MST models remain
   open. Not a whole-language claim, limitations stays, no
   `sorry`.
 

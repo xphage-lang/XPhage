@@ -51755,6 +51755,571 @@ example : topoSort (fun _ => []) 4 = some [0, 1, 2, 3] := by
 
 end AlgoTopo
 
+/- ── Algo stdlib model: strongly connected components ───────
+
+   Correspondence with `graph_scc` in library/algo/algo.xh.
+   The surface runs Kosaraju's two passes (finish order on
+   the graph, assignment on the reversed graph in reverse
+   finish order), sorts each component ascending, returns
+   components in Kosaraju discovery order, and panics by
+   name on an out-of-range neighbour.  This model is the
+   specification that algorithm implements, not the
+   two-pass procedure itself: `SameSCC` is mutual
+   reachability (reusing `AlgoGraph.Reachable`), `classOf`
+   is a node's equivalence class inside `0..n-1` in
+   ascending order (matching the surface's internal sort),
+   and `components` is the deduplicated list of classes.
+   Component order is abstracted to first-representative
+   order here; the exact surface Kosaraju discovery order
+   is deterministic and is pinned by
+   tests/formal/check_algo_linkage.py, whose oracle
+   validates the proved specification (mutual-reachability
+   classes, partition) independently of the order.
+   Out-of-range neighbours are the surface panic case and
+   are excluded by the validity hypothesis
+   (`∀ u < n, ∀ v ∈ adj u, v < n`), as in `AlgoTopo`;
+   adjacency of nodes ≥ n is never consulted.
+
+   The class definition reads mutual reachability off a
+   bounded closure (`reachIter`, fuel `n`): exact, not an
+   approximation, because under validity every reachable
+   node appears within `n` expansions
+   (`mem_reachIter_of_reachable` -- either expansion stops
+   growing, a closed set containing every reachable node,
+   or it grows strictly `n` times inside `0..n-1`,
+   impossible).
+
+   Proved for every graph under validity: mutual
+   reachability is an equivalence (`sameSCC_refl`,
+   `sameSCC_symm`, `sameSCC_trans`, via
+   `reachable_trans`), class membership is mutual
+   reachability (`mem_classOf_iff_sameSCC`), mutually
+   reachable nodes have identical classes
+   (`classOf_eq_of_sameSCC`), a node lies in its own
+   class (`mem_classOf_self`), and the components
+   partition the nodes -- duplicate-free, each nonempty,
+   duplicate-free and inside `0..n-1`, pairwise disjoint,
+   every node in exactly one component, and two nodes
+   sharing a component iff mutually reachable
+   (`components_partition`, with
+   `same_component_iff_sameSCC`,
+   `mem_exactly_one_component` and
+   `components_pairwise_disjoint` separately).  Sources:
+   Kosaraju's algorithm is unpublished (S. Rao Kosaraju,
+   lecture notes, c. 1978); the first published account
+   is Sharir, "A strong-connectivity algorithm and its
+   applications in data flow analysis", Computers &
+   Mathematics with Applications 7(1), 1981.  The model
+   and proofs are this project's own. -/
+namespace AlgoSCC
+
+open AlgoGraph
+
+/-- Mutual reachability: `a` and `b` lie in the same strongly
+    connected component. -/
+def SameSCC (adj : Nat → List Nat) (a b : Nat) : Prop :=
+  Reachable adj a b ∧ Reachable adj b a
+
+theorem reachable_trans {adj : Nat → List Nat} {a b c : Nat}
+    (h1 : Reachable adj a b) (h2 : Reachable adj b c) :
+    Reachable adj a c := by
+  induction h2 with
+  | refl => exact h1
+  | step _ hc ih => exact Reachable.step ih hc
+
+theorem sameSCC_refl (adj : Nat → List Nat) (a : Nat) :
+    SameSCC adj a a :=
+  ⟨Reachable.refl a, Reachable.refl a⟩
+
+theorem sameSCC_symm {adj : Nat → List Nat} {a b : Nat}
+    (h : SameSCC adj a b) : SameSCC adj b a :=
+  ⟨h.2, h.1⟩
+
+theorem sameSCC_trans {adj : Nat → List Nat} {a b c : Nat}
+    (h1 : SameSCC adj a b) (h2 : SameSCC adj b c) :
+    SameSCC adj a c :=
+  ⟨reachable_trans h1.1 h2.1, reachable_trans h2.2 h1.2⟩
+
+/-- One closure-expansion step: the current set plus every
+    out-neighbour of a member, deduplicated. -/
+def expand (adj : Nat → List Nat) (s : List Nat) : List Nat :=
+  dedup (s ++ s.flatMap adj)
+
+theorem mem_expand {adj : Nat → List Nat} {s : List Nat}
+    {x : Nat} :
+    x ∈ expand adj s ↔
+      x ∈ s ∨ ∃ u ∈ s, x ∈ adj u := by
+  simp only [expand, mem_dedup, List.mem_append,
+    List.mem_flatMap]
+
+theorem subset_expand (adj : Nat → List Nat) (s : List Nat) :
+    ∀ x ∈ s, x ∈ expand adj s :=
+  fun _ hx => mem_expand.mpr (Or.inl hx)
+
+/-- Iterated expansion: `reachIter adj k s` is everything
+    reachable from `s` in at most `k` adjacency steps. -/
+def reachIter (adj : Nat → List Nat) : Nat → List Nat → List Nat
+  | 0, s => s
+  | k + 1, s => expand adj (reachIter adj k s)
+
+theorem mem_reachIter_succ {adj : Nat → List Nat}
+    {k : Nat} {s : List Nat} {x : Nat} :
+    x ∈ reachIter adj (k + 1) s ↔
+      x ∈ reachIter adj k s ∨
+        ∃ u ∈ reachIter adj k s, x ∈ adj u :=
+  mem_expand
+
+theorem subset_reachIter_succ (adj : Nat → List Nat)
+    (k : Nat) (s : List Nat) :
+    ∀ x ∈ reachIter adj k s, x ∈ reachIter adj (k + 1) s :=
+  subset_expand adj _
+
+theorem reachIter_mono {adj : Nat → List Nat}
+    {k m : Nat} (h : k ≤ m) (s : List Nat) :
+    ∀ x ∈ reachIter adj k s, x ∈ reachIter adj m s := by
+  obtain ⟨d, rfl⟩ := Nat.le.dest h
+  clear h
+  induction d with
+  | zero => intro x hx; simpa using hx
+  | succ d ih =>
+      intro x hx
+      rw [show k + (d + 1) = (k + d) + 1 from by omega]
+      exact subset_reachIter_succ adj _ s x (ih x hx)
+
+theorem mem_reachIter_of_mem {adj : Nat → List Nat}
+    {s : List Nat} {x : Nat} (hx : x ∈ s) (k : Nat) :
+    x ∈ reachIter adj k s :=
+  reachIter_mono (Nat.zero_le k) s x hx
+
+/-- Soundness of iterated expansion: everything it returns
+    from `[a]` is reachable from `a`. -/
+theorem reachIter_sound {adj : Nat → List Nat} {a : Nat} :
+    ∀ (k : Nat) {x : Nat},
+      x ∈ reachIter adj k [a] → Reachable adj a x := by
+  intro k
+  induction k with
+  | zero =>
+      intro x hx
+      simp [reachIter] at hx
+      rw [hx]
+      exact Reachable.refl a
+  | succ k ih =>
+      intro x hx
+      rw [mem_reachIter_succ] at hx
+      rcases hx with hx | ⟨u, hu, hedge⟩
+      · exact ih hx
+      · exact Reachable.step (ih hu) hedge
+
+/-- Unbounded completeness: every reachable node appears at
+    some iteration. -/
+theorem reachable_mem_reachIter {adj : Nat → List Nat}
+    {a b : Nat} (h : Reachable adj a b) :
+    ∃ k, b ∈ reachIter adj k [a] := by
+  induction h with
+  | refl => exact ⟨0, by simp [reachIter]⟩
+  | step _ hc ih =>
+      obtain ⟨k, hk⟩ := ih
+      exact ⟨k + 1, mem_reachIter_succ.mpr
+        (Or.inr ⟨_, hk, hc⟩)⟩
+
+/-- Validity keeps reachability inside the node set. -/
+theorem reachable_lt {adj : Nat → List Nat} {n a b : Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n)
+    (ha : a < n) (h : Reachable adj a b) : b < n := by
+  induction h with
+  | refl => exact ha
+  | step _ hc ih => exact hvalid _ ih _ hc
+
+theorem nodup_dedup : ∀ l : List Nat, (dedup l).Nodup := by
+  intro l
+  induction l with
+  | nil => simp [dedup]
+  | cons y ys ih =>
+      rw [dedup, List.nodup_cons]
+      constructor
+      · simp only [List.mem_filter, decide_eq_true_eq, not_and]
+        intro _ hne
+        exact hne rfl
+      · exact ih.filter _
+
+theorem reachIter_nodup {adj : Nat → List Nat} {a : Nat} :
+    ∀ k : Nat, (reachIter adj k [a]).Nodup := by
+  intro k
+  cases k with
+  | zero => simp [reachIter]
+  | succ k => exact nodup_dedup _
+
+theorem reachIter_subset_range {adj : Nat → List Nat}
+    {n a : Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n)
+    (ha : a < n) (k : Nat) :
+    ∀ x ∈ reachIter adj k [a], x ∈ List.range n := by
+  intro x hx
+  rw [List.mem_range]
+  exact reachable_lt hvalid ha (reachIter_sound k hx)
+
+/-- If expansion stops growing at iteration `i`, every later
+    iteration stays inside iteration `i` (a closed set). -/
+theorem reachIter_subset_of_closed {adj : Nat → List Nat}
+    {a i : Nat}
+    (hclosed : ∀ x ∈ reachIter adj (i + 1) [a],
+      x ∈ reachIter adj i [a]) :
+    ∀ m : Nat, ∀ x ∈ reachIter adj m [a],
+      x ∈ reachIter adj i [a] := by
+  intro m
+  by_cases hm : m ≤ i
+  · intro x hx
+    exact reachIter_mono hm [a] x hx
+  · obtain ⟨d, rfl⟩ := Nat.le.dest (Nat.le_of_not_le hm)
+    clear hm
+    induction d with
+    | zero => intro x hx; simpa using hx
+    | succ d ih =>
+        intro x hx
+        rw [show i + (d + 1) = (i + d) + 1 from by omega] at hx
+        rw [mem_reachIter_succ] at hx
+        rcases hx with hx | ⟨u, hu, hedge⟩
+        · exact ih x hx
+        · -- u is in iteration i, so x is in iteration i+1,
+          -- hence in iteration i by closedness
+          have hui : u ∈ reachIter adj i [a] := ih u hu
+          exact hclosed x (mem_reachIter_succ.mpr
+            (Or.inr ⟨u, hui, hedge⟩))
+
+/-- Strict growth accounting: if expansion grows at every
+    iteration below `k`, iteration `k` holds at least
+    `k + 1` nodes (it starts from the singleton `[a]`). -/
+theorem reachIter_length_ge {adj : Nat → List Nat} {a : Nat} :
+    ∀ k : Nat,
+      (∀ i, i < k → ∃ x, x ∈ reachIter adj (i + 1) [a] ∧
+        x ∉ reachIter adj i [a]) →
+      k + 1 ≤ (reachIter adj k [a]).length := by
+  intro k
+  induction k with
+  | zero => intro _; simp [reachIter]
+  | succ k ih =>
+      intro hgrows
+      have hprev := ih (fun i hi => hgrows i (by omega))
+      obtain ⟨x, hxnew, hxold⟩ := hgrows k (by omega)
+      have hsub : reachIter adj k [a] ⊆
+          (reachIter adj (k + 1) [a]).erase x := by
+        intro y hy
+        exact AlgoTopo.mem_erase_of_ne
+          (fun e => hxold (e ▸ hy))
+          (subset_reachIter_succ adj k [a] y hy)
+      have hle := (reachIter_nodup k).length_le_of_subset hsub
+      rw [List.length_erase_of_mem hxnew] at hle
+      omega
+
+/-- Bounded completeness: under validity, every node
+    reachable from `a < n` appears within `n` expansions.
+    Either expansion stops growing at some iteration
+    `i < n` -- a closed set, which then contains every
+    reachable node -- or it grows strictly at each of the
+    first `n` iterations, giving at least `n + 1` distinct
+    nodes inside `0..n-1`, impossible.  This is what makes
+    the class definition below (fuel `n`) exact rather
+    than an approximation. -/
+theorem mem_reachIter_of_reachable {adj : Nat → List Nat}
+    {n a b : Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n)
+    (ha : a < n) (h : Reachable adj a b) :
+    b ∈ reachIter adj n [a] := by
+  by_cases hclosed : ∃ i, i < n ∧
+      ∀ x ∈ reachIter adj (i + 1) [a],
+        x ∈ reachIter adj i [a]
+  · obtain ⟨i, hi, hci⟩ := hclosed
+    obtain ⟨m, hm⟩ := reachable_mem_reachIter h
+    exact reachIter_mono (Nat.le_of_lt hi) [a] b
+      (reachIter_subset_of_closed hci m b hm)
+  · exfalso
+    have hgrows : ∀ i, i < n → ∃ x,
+        x ∈ reachIter adj (i + 1) [a] ∧
+        x ∉ reachIter adj i [a] := by
+      intro i hi
+      by_cases hg : ∃ x, x ∈ reachIter adj (i + 1) [a] ∧
+          x ∉ reachIter adj i [a]
+      · exact hg
+      · exact absurd ⟨i, hi, fun x hx => by
+          by_cases hxi : x ∈ reachIter adj i [a]
+          · exact hxi
+          · exact absurd ⟨x, hx, hxi⟩ hg⟩ hclosed
+    have hge := reachIter_length_ge n hgrows
+    have hle := (reachIter_nodup (adj := adj) (a := a) n).length_le_of_subset
+      (reachIter_subset_range hvalid ha n)
+    rw [List.length_range] at hle
+    omega
+
+theorem mem_reachIter_iff_reachable {adj : Nat → List Nat}
+    {n a b : Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n)
+    (ha : a < n) :
+    b ∈ reachIter adj n [a] ↔ Reachable adj a b :=
+  ⟨fun h => reachIter_sound n h,
+   fun h => mem_reachIter_of_reachable hvalid ha h⟩
+
+/-- The equivalence class of `a`: every node in `0..n-1`
+    mutually reachable with `a`, read off the bounded
+    closure (`reachIter` with fuel `n`, exact under
+    validity by `mem_reachIter_of_reachable`).  Ascending
+    order, as the surface sorts each component. -/
+def classOf (adj : Nat → List Nat) (n a : Nat) : List Nat :=
+  (List.range n).filter (fun b =>
+    decide (b ∈ reachIter adj n [a] ∧
+      a ∈ reachIter adj n [b]))
+
+theorem mem_classOf {adj : Nat → List Nat} {n a b : Nat} :
+    b ∈ classOf adj n a ↔
+      b < n ∧ b ∈ reachIter adj n [a] ∧
+        a ∈ reachIter adj n [b] := by
+  simp [classOf]
+
+/-- Class membership is mutual reachability. -/
+theorem mem_classOf_iff_sameSCC {adj : Nat → List Nat}
+    {n a b : Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n)
+    (ha : a < n) (hb : b < n) :
+    b ∈ classOf adj n a ↔ SameSCC adj a b := by
+  rw [mem_classOf]
+  constructor
+  · rintro ⟨_, h1, h2⟩
+    exact ⟨reachIter_sound n h1, reachIter_sound n h2⟩
+  · rintro ⟨h1, h2⟩
+    exact ⟨hb,
+      mem_reachIter_of_reachable hvalid ha h1,
+      mem_reachIter_of_reachable hvalid hb h2⟩
+
+/-- A node lies in its own class (no validity needed:
+    the closure always contains its seed). -/
+theorem mem_classOf_self {adj : Nat → List Nat} {n a : Nat}
+    (ha : a < n) : a ∈ classOf adj n a :=
+  mem_classOf.mpr ⟨ha,
+    mem_reachIter_of_mem (by simp) n,
+    mem_reachIter_of_mem (by simp) n⟩
+
+theorem classOf_nodup (adj : Nat → List Nat) (n a : Nat) :
+    (classOf adj n a).Nodup :=
+  (AlgoTopo.range_nodup n).filter _
+
+/-- Mutually reachable nodes have the same class, as a
+    list, not only as a set. -/
+theorem classOf_eq_of_sameSCC {adj : Nat → List Nat}
+    {n a b : Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n)
+    (ha : a < n) (hb : b < n) (h : SameSCC adj a b) :
+    classOf adj n a = classOf adj n b := by
+  unfold classOf
+  apply List.filter_congr
+  intro x hx
+  rw [List.mem_range] at hx
+  rw [decide_eq_decide,
+    mem_reachIter_iff_reachable hvalid ha,
+    mem_reachIter_iff_reachable hvalid hx,
+    mem_reachIter_iff_reachable hvalid hb,
+    mem_reachIter_iff_reachable hvalid hx]
+  constructor
+  · rintro ⟨h1, h2⟩
+    exact ⟨reachable_trans h.2 h1, reachable_trans h2 h.1⟩
+  · rintro ⟨h1, h2⟩
+    exact ⟨reachable_trans h.1 h1, reachable_trans h2 h.2⟩
+
+/-- Deduplicate a list of components, keeping first
+    occurrences. -/
+def dedupComp : List (List Nat) → List (List Nat)
+  | [] => []
+  | c :: cs => c :: (dedupComp cs).filter (fun d => d ≠ c)
+
+theorem mem_dedupComp {c : List Nat} {l : List (List Nat)} :
+    c ∈ dedupComp l ↔ c ∈ l := by
+  induction l with
+  | nil => simp [dedupComp]
+  | cons d ds ih =>
+      simp only [dedupComp, List.mem_cons, List.mem_filter]
+      constructor
+      · rintro (rfl | ⟨h, _⟩)
+        · exact Or.inl rfl
+        · exact Or.inr (ih.mp h)
+      · rintro (rfl | h)
+        · exact Or.inl rfl
+        · by_cases hcd : c = d
+          · exact Or.inl hcd
+          · exact Or.inr ⟨ih.mpr h, by simp [hcd]⟩
+
+theorem nodup_dedupComp :
+    ∀ l : List (List Nat), (dedupComp l).Nodup := by
+  intro l
+  induction l with
+  | nil => simp [dedupComp]
+  | cons d ds ih =>
+      rw [dedupComp, List.nodup_cons]
+      constructor
+      · simp only [List.mem_filter, decide_eq_true_eq, not_and]
+        intro _ hne
+        exact hne rfl
+      · exact ih.filter _
+
+/-- The components of the graph on `0..n-1`: the
+    equivalence classes of mutual reachability, each
+    ascending, deduplicated.  Component order here is
+    first-representative order; the surface Kosaraju
+    discovery order is abstracted away and pinned by the
+    linkage check instead. -/
+def components (adj : Nat → List Nat) (n : Nat) :
+    List (List Nat) :=
+  dedupComp ((List.range n).map (classOf adj n))
+
+theorem mem_components_iff {adj : Nat → List Nat}
+    {n : Nat} {c : List Nat} :
+    c ∈ components adj n ↔
+      ∃ a, a < n ∧ c = classOf adj n a := by
+  simp only [components, mem_dedupComp, List.mem_map,
+    List.mem_range]
+  constructor
+  · rintro ⟨a, ha, rfl⟩
+    exact ⟨a, ha, rfl⟩
+  · rintro ⟨a, ha, rfl⟩
+    exact ⟨a, ha, rfl⟩
+
+theorem components_nodup (adj : Nat → List Nat) (n : Nat) :
+    (components adj n).Nodup :=
+  nodup_dedupComp _
+
+/-- Every component is nonempty: it contains its
+    representative. -/
+theorem component_nonempty {adj : Nat → List Nat}
+    {n : Nat} {c : List Nat}
+    (hc : c ∈ components adj n) : ∃ x, x ∈ c := by
+  obtain ⟨a, ha, rfl⟩ := mem_components_iff.mp hc
+  exact ⟨a, mem_classOf_self ha⟩
+
+/-- Every member of a component is a node. -/
+theorem mem_component_lt {adj : Nat → List Nat}
+    {n : Nat} {c : List Nat} {x : Nat}
+    (hc : c ∈ components adj n) (hx : x ∈ c) : x < n := by
+  obtain ⟨a, _, rfl⟩ := mem_components_iff.mp hc
+  exact (mem_classOf.mp hx).1
+
+theorem component_nodup {adj : Nat → List Nat}
+    {n : Nat} {c : List Nat}
+    (hc : c ∈ components adj n) : c.Nodup := by
+  obtain ⟨a, _, rfl⟩ := mem_components_iff.mp hc
+  exact classOf_nodup adj n a
+
+/-- Cover: every node lies in some component. -/
+theorem components_cover {adj : Nat → List Nat}
+    {n a : Nat} (ha : a < n) :
+    ∃ c, c ∈ components adj n ∧ a ∈ c :=
+  ⟨classOf adj n a,
+   mem_components_iff.mpr ⟨a, ha, rfl⟩,
+   mem_classOf_self ha⟩
+
+/-- Same component iff mutually reachable. -/
+theorem same_component_iff_sameSCC {adj : Nat → List Nat}
+    {n a b : Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n)
+    (ha : a < n) (hb : b < n) :
+    (∃ c, c ∈ components adj n ∧ a ∈ c ∧ b ∈ c) ↔
+      SameSCC adj a b := by
+  constructor
+  · rintro ⟨c, hc, hac, hbc⟩
+    obtain ⟨u, hu, rfl⟩ := mem_components_iff.mp hc
+    have hua : SameSCC adj u a :=
+      (mem_classOf_iff_sameSCC hvalid hu ha).mp hac
+    have hub : SameSCC adj u b :=
+      (mem_classOf_iff_sameSCC hvalid hu hb).mp hbc
+    exact sameSCC_trans (sameSCC_symm hua) hub
+  · intro h
+    exact ⟨classOf adj n a,
+      mem_components_iff.mpr ⟨a, ha, rfl⟩,
+      mem_classOf_self ha,
+      (mem_classOf_iff_sameSCC hvalid ha hb).mpr h⟩
+
+/-- Partition, uniqueness half: every node lies in
+    exactly one component. -/
+theorem mem_exactly_one_component {adj : Nat → List Nat}
+    {n a : Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n)
+    (ha : a < n) :
+    ∃ c, (c ∈ components adj n ∧ a ∈ c) ∧
+      ∀ d, d ∈ components adj n ∧ a ∈ d → d = c := by
+  refine ⟨classOf adj n a,
+    ⟨mem_components_iff.mpr ⟨a, ha, rfl⟩,
+     mem_classOf_self ha⟩, ?_⟩
+  rintro c ⟨hc, hac⟩
+  obtain ⟨u, hu, rfl⟩ := mem_components_iff.mp hc
+  have hua : SameSCC adj u a :=
+    (mem_classOf_iff_sameSCC hvalid hu ha).mp hac
+  exact classOf_eq_of_sameSCC hvalid hu ha hua
+
+/-- Partition, disjointness half: distinct components
+    share no node. -/
+theorem components_pairwise_disjoint {adj : Nat → List Nat}
+    {n : Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n)
+    {c d : List Nat}
+    (hc : c ∈ components adj n)
+    (hd : d ∈ components adj n) (hne : c ≠ d) :
+    ∀ x ∈ c, x ∉ d := by
+  intro x hxc hxd
+  obtain ⟨u, hu, rfl⟩ := mem_components_iff.mp hc
+  obtain ⟨v, hv, hdeq⟩ := mem_components_iff.mp hd
+  subst hdeq
+  have hx : x < n := (mem_classOf.mp hxc).1
+  have hux : SameSCC adj u x :=
+    (mem_classOf_iff_sameSCC hvalid hu hx).mp hxc
+  have hvx : SameSCC adj v x :=
+    (mem_classOf_iff_sameSCC hvalid hv hx).mp hxd
+  exact hne (classOf_eq_of_sameSCC hvalid hu hv
+    (sameSCC_trans hux (sameSCC_symm hvx)))
+
+/-- The partition specification in one statement: under
+    validity, the components are nonempty, duplicate-free
+    lists of nodes, pairwise disjoint, covering `0..n-1`
+    exactly once, and two nodes share a component iff
+    they are mutually reachable. -/
+theorem components_partition {adj : Nat → List Nat}
+    {n : Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n) :
+    (components adj n).Nodup ∧
+    (∀ c ∈ components adj n, c.Nodup ∧
+      (∃ x, x ∈ c) ∧ ∀ x ∈ c, x < n) ∧
+    (∀ a, a < n → ∃ c, (c ∈ components adj n ∧ a ∈ c) ∧
+      ∀ d, d ∈ components adj n ∧ a ∈ d → d = c) ∧
+    (∀ c ∈ components adj n, ∀ d ∈ components adj n,
+      c ≠ d → ∀ x ∈ c, x ∉ d) ∧
+    (∀ a, a < n → ∀ b, b < n →
+      ((∃ c, c ∈ components adj n ∧ a ∈ c ∧ b ∈ c) ↔
+        SameSCC adj a b)) :=
+  ⟨components_nodup adj n,
+   fun _c hc => ⟨component_nodup hc, component_nonempty hc,
+     fun _x hx => mem_component_lt hc hx⟩,
+   fun _a ha => mem_exactly_one_component hvalid ha,
+   fun _c hc _d hd hne =>
+     components_pairwise_disjoint hvalid hc hd hne,
+   fun _a ha _b hb =>
+     same_component_iff_sameSCC hvalid ha hb⟩
+
+-- Golden graph (0→1,2 ; 1→3 ; 2→3 ; 3→4 ; 5 isolated):
+-- a DAG, so every component is a singleton.  The surface
+-- returns these in Kosaraju discovery order
+-- [[5], [0], [2], [1], [3], [4]] (linkage check); the
+-- model lists them in first-representative order.
+example : components AlgoGraph.goldenAdj 6 =
+    [[0], [1], [2], [3], [4], [5]] := by decide
+-- A 2-cycle feeding a singleton, a self-loop, a 3-cycle,
+-- and the empty graph.
+example : components (fun u => match u with
+    | 0 => [1] | 1 => [0, 2] | _ => []) 3 =
+    [[0, 1], [2]] := by decide
+example : components (fun u => match u with
+    | 0 => [0, 1] | _ => []) 2 = [[0], [1]] := by decide
+example : components (fun u => match u with
+    | 0 => [1] | 1 => [2] | 2 => [0] | _ => []) 3 =
+    [[0, 1, 2]] := by decide
+example : components (fun _ => []) 0 = [] := by decide
+
+end AlgoSCC
+
 /- ── Algo stdlib model: Knuth-Morris-Pratt string search ─────
 
    Correspondence with library/algo/algo.xh.  Bytes are
