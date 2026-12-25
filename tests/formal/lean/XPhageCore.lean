@@ -68649,6 +68649,774 @@ example :
     (v := .pair (.pair (.int 3) (.int 4))
       (.pair (.int 120) (.int 7))) (by decide)).1
 
+/- ── Aggregates: records by flattening ───────────────
+
+   The nested-pair layer above has no named fields.
+   This layer adds records whose fields are nested
+   aggregate expressions: a record value occupies the
+   concatenation of its fields' flattened slots (last
+   field on top, as left-to-right construction
+   leaves), so no heap cell, header or field-name
+   table is needed at run time.  Field projection is
+   a static shuffle: the widths above the field, of
+   the field, and below it come from the record's
+   static shape, so projection drops the slots above,
+   parks the field's slots in the environment, drops
+   the slots below, and restores the field.  Duplicate
+   field names resolve to the first field, at source
+   level and in the shape alike, so the compile-time
+   widths always describe the field the source
+   selects.  No new machine instruction; the proof
+   composes `compileN_preserves` for the fields, so a
+   field may be a branch, loop, recursive call or
+   nested pair, and a projection may feed further
+   construction through the nested-pair layer.
+
+   Proved for every record expression, function
+   table, environment, stack, frame stack and code
+   placement: if the source evaluates to `v` within
+   its fuel, the compiled segment steps to just past
+   itself with exactly `rSlots v` pushed and
+   environment/frames restored
+   (`compileR_preserves`); whole programs halt
+   holding those slots (`compileR_program_halts`),
+   shape soundness ties evaluation to the static
+   shape (`rEval_shapeOf`), and projection after
+   construction is a beta law
+   (`rEval_field_mkRecord`).  Honest scope: one
+   record level over nested pairs of mathematical
+   integers -- no records inside records, heap
+   aggregates, arrays, sums, closures or FFI, field
+   names are static, and the C++ emitter's aggregate
+   lowering is outside; this is not a verified
+   compiler and not a whole-language claim.  Sources:
+   Leroy, "Formal Verification of a Realistic
+   Compiler", CACM 52(7), 2009 (simulation/
+   preservation discipline); Appel, *Modern Compiler
+   Implementation*, 1998 (record layout as field
+   offsets in frames); MLton's tuple flattening
+   (mlton.org: aggregates flattened to concatenated
+   component representations, selects becoming slot
+   offsets).  The model and proofs are this
+   project's own. -/
+
+/-- Static shape of a record-layer value: a nested
+    aggregate, or a record of named nested shapes. -/
+inductive RShape where
+  | ofN (s : NShape)
+  | record (fields : List (String × NShape))
+  deriving DecidableEq, Repr
+
+/-- Record-layer values: a nested aggregate, or a
+    record of named nested values. -/
+inductive RVal where
+  | ofN (v : NVal)
+  | record (fields : List (String × NVal))
+  deriving DecidableEq, Repr
+
+/-- The shape of a record-layer value. -/
+def RVal.shape : RVal → RShape
+  | .ofN v => .ofN v.shape
+  | .record fs =>
+      .record (fs.map fun p => (p.1, p.2.shape))
+
+/-- Flattened slots of a field list: the last field's
+    slots on top, as left-to-right construction
+    leaves them. -/
+def fieldSlots : List (String × NVal) → List Int
+  | [] => []
+  | (_, v) :: rest => fieldSlots rest ++ nSlots v
+
+/-- Flattened stack layout of a record-layer value. -/
+def rSlots : RVal → List Int
+  | .ofN v => nSlots v
+  | .record fs => fieldSlots fs
+
+/-- Total width of a field-shape list. -/
+def fieldWidths : List (String × NShape) → Nat
+  | [] => 0
+  | (_, s) :: rest => s.width + fieldWidths rest
+
+/-- The slot count of a field list is the total width
+    of its fields' shapes. -/
+theorem fieldSlots_length :
+    ∀ fs : List (String × NVal),
+      (fieldSlots fs).length =
+        fieldWidths (fs.map fun p => (p.1, p.2.shape))
+  | [] => rfl
+  | (_, v) :: rest => by
+      simp [fieldSlots, fieldWidths, List.length_append,
+        nSlots_length, fieldSlots_length rest,
+        Nat.add_comm]
+
+/-- First-match field lookup, at source level and in
+    shapes alike. -/
+def lookupField {α : Type} :
+    List (String × α) → String → Option α
+  | [], _ => none
+  | (n, v) :: rest, name =>
+      if n = name then some v
+      else lookupField rest name
+
+/-- A successful lookup splits the field list around
+    the selected field, with no earlier field of the
+    same name. -/
+theorem lookupField_split {α : Type} :
+    ∀ (fs : List (String × α)) (name : String)
+      (v : α), lookupField fs name = some v →
+      ∃ before after,
+        fs = before ++ (name, v) :: after ∧
+        lookupField before name = none
+  | [], _, _, h => by simp [lookupField] at h
+  | (n, w) :: rest, name, v, h => by
+      by_cases hn : n = name
+      · subst hn
+        simp only [lookupField, if_pos rfl] at h
+        injection h with h
+        subst h
+        exact ⟨[], rest, rfl, rfl⟩
+      · simp only [lookupField, if_neg hn] at h
+        obtain ⟨before, after, hfs, hnone⟩ :=
+          lookupField_split rest name v h
+        refine ⟨(n, w) :: before, after, ?_, ?_⟩
+        · simp [hfs]
+        · simp [lookupField, hn, hnone]
+
+/-- Looking up a name in a shape list built from a
+    value list gives the selected value's shape. -/
+theorem lookupField_map_shape :
+    ∀ (fs : List (String × NVal)) (name : String)
+      (v : NVal), lookupField fs name = some v →
+      lookupField (fs.map fun p => (p.1, p.2.shape))
+          name =
+        some v.shape
+  | [], _, _, h => by simp [lookupField] at h
+  | (n, w) :: rest, name, v, h => by
+      by_cases hn : n = name
+      · subst hn
+        simp only [lookupField, if_pos rfl] at h
+        injection h with h
+        subst h
+        simp [lookupField]
+      · simp only [lookupField, if_neg hn] at h
+        simp [lookupField, hn,
+          lookupField_map_shape rest name v h]
+
+/-- A name absent from a value list is absent from
+    its shape list. -/
+theorem lookupField_map_none :
+    ∀ (fs : List (String × NVal)) (name : String),
+      lookupField fs name = none →
+      lookupField (fs.map fun p => (p.1, p.2.shape))
+          name =
+        none
+  | [], _, _ => rfl
+  | (n, w) :: rest, name, h => by
+      by_cases hn : n = name
+      · subst hn
+        simp [lookupField] at h
+      · simp only [lookupField, if_neg hn] at h
+        simp [lookupField, hn,
+          lookupField_map_none rest name h]
+
+/-- Slot decomposition around a selected field: the
+    fields after it on top, then the field, then the
+    fields before it. -/
+theorem fieldSlots_split :
+    ∀ (before after : List (String × NVal))
+      (name : String) (v : NVal),
+      fieldSlots (before ++ (name, v) :: after) =
+        fieldSlots after ++ nSlots v ++
+          fieldSlots before
+  | [], after, name, v => by simp [fieldSlots]
+  | (n, w) :: rest, after, name, v => by
+      simp only [List.cons_append, fieldSlots,
+        fieldSlots_split rest after name v,
+        List.append_assoc]
+
+/-- The shuffle widths for projecting `name` from a
+    record shape: width above the field, the field's
+    width, width below it; `(0, 0, 0)` when absent. -/
+def widthsAround :
+    List (String × NShape) → String → Nat × Nat × Nat
+  | [], _ => (0, 0, 0)
+  | (n, s) :: rest, name =>
+      if n = name then (fieldWidths rest, s.width, 0)
+      else
+        let (a, w, b) := widthsAround rest name
+        (a, w, b + s.width)
+
+/-- The shuffle widths around the first field of a
+    name are the widths of the fields after it, of
+    the field, and of the fields before it. -/
+theorem widthsAround_split :
+    ∀ (before after : List (String × NShape))
+      (name : String) (s : NShape),
+      lookupField before name = none →
+      widthsAround (before ++ (name, s) :: after)
+          name =
+        (fieldWidths after, s.width,
+          fieldWidths before)
+  | [], after, name, s, _ => by
+      simp [widthsAround, fieldWidths]
+  | (n, t) :: rest, after, name, s, h => by
+      by_cases hn : n = name
+      · subst hn
+        simp [lookupField] at h
+      · simp only [lookupField, if_neg hn] at h
+        simp [widthsAround, hn,
+          widthsAround_split rest after name s h,
+          fieldWidths, Nat.add_comm]
+
+/-- Record-layer expressions: a nested aggregate, a
+    record construction from nested fields, and
+    named field projection. -/
+inductive RExpr where
+  | ofN (a : NExpr)
+  | mkRecord (fields : List (String × NExpr))
+  | field (a : RExpr) (name : String)
+  deriving DecidableEq, Repr
+
+/-- Evaluating a field list, left to right; `none`
+    when any field fails. -/
+def evalFields (fuel : Nat) (funcs : List CExpr)
+    (env : List Int) :
+    List (String × NExpr) →
+      Option (List (String × NVal))
+  | [] => some []
+  | (n, a) :: rest =>
+      match nEval fuel funcs env a,
+          evalFields fuel funcs env rest with
+      | some v, some vs => some ((n, v) :: vs)
+      | _, _ => none
+
+/-- Source evaluation; `none` on fuel exhaustion,
+    projecting a non-record, or an absent field. -/
+def rEval (fuel : Nat) (funcs : List CExpr)
+    (env : List Int) : RExpr → Option RVal
+  | .ofN a => (nEval fuel funcs env a).map .ofN
+  | .mkRecord fs =>
+      (evalFields fuel funcs env fs).map .record
+  | .field a name =>
+      match rEval fuel funcs env a with
+      | some (.record fs) =>
+          (lookupField fs name).map .ofN
+      | _ => none
+
+/-- Static shapes of a field list; `none` when any
+    field has no shape. -/
+def fieldShapes :
+    List (String × NExpr) →
+      Option (List (String × NShape))
+  | [] => some []
+  | (n, a) :: rest =>
+      match a.shapeOf, fieldShapes rest with
+      | some s, some ss => some ((n, s) :: ss)
+      | _, _ => none
+
+/-- The static shape of a record expression; `none`
+    when projecting a non-record shape or an absent
+    field. -/
+def RExpr.shapeOf : RExpr → Option RShape
+  | .ofN a => a.shapeOf.map .ofN
+  | .mkRecord fs => (fieldShapes fs).map .record
+  | .field a name =>
+      match a.shapeOf with
+      | some (.record fs) =>
+          (lookupField fs name).map .ofN
+      | _ => none
+
+/-- Field-list shape soundness: successful evaluation
+    gives exactly the static field shapes. -/
+theorem evalFields_shape {fuel : Nat}
+    {funcs : List CExpr} {env : List Int} :
+    ∀ (fs : List (String × NExpr))
+      (vs : List (String × NVal)),
+      evalFields fuel funcs env fs = some vs →
+      fieldShapes fs =
+        some (vs.map fun p => (p.1, p.2.shape))
+  | [], vs, h => by
+      simp only [evalFields] at h
+      injection h with h
+      subst h
+      rfl
+  | (n, a) :: rest, vs, h => by
+      cases ha : nEval fuel funcs env a with
+      | none => simp [evalFields, ha] at h
+      | some v =>
+          cases hr : evalFields fuel funcs env rest with
+          | none => simp [evalFields, ha, hr] at h
+          | some ws =>
+              simp only [evalFields, ha, hr] at h
+              injection h with h
+              subst h
+              simp [fieldShapes, nEval_shapeOf a v ha,
+                evalFields_shape rest ws hr]
+
+/-- Shape soundness: a successful evaluation's value
+    shape is exactly the expression's static shape,
+    so compile-time shuffle widths match run-time
+    slot counts. -/
+theorem rEval_shapeOf {fuel : Nat}
+    {funcs : List CExpr} {env : List Int} :
+    ∀ (a : RExpr) (v : RVal),
+      rEval fuel funcs env a = some v →
+      a.shapeOf = some v.shape := by
+  intro a
+  induction a with
+  | ofN a =>
+      intro v h
+      cases ha : nEval fuel funcs env a with
+      | none => simp [rEval, ha] at h
+      | some w =>
+          simp only [rEval, ha, Option.map_some] at h
+          injection h with h
+          subst h
+          simp [RExpr.shapeOf, nEval_shapeOf a w ha,
+            RVal.shape]
+  | mkRecord fs =>
+      intro v h
+      cases hf : evalFields fuel funcs env fs with
+      | none => simp [rEval, hf] at h
+      | some vs =>
+          simp only [rEval, hf, Option.map_some] at h
+          injection h with h
+          subst h
+          simp [RExpr.shapeOf,
+            evalFields_shape fs vs hf, RVal.shape]
+  | field a name ih =>
+      intro v h
+      cases ha : rEval fuel funcs env a with
+      | none => simp [rEval, ha] at h
+      | some val =>
+        cases val with
+        | ofN w => simp [rEval, ha] at h
+        | record fs =>
+          cases hl : lookupField fs name with
+          | none => simp [rEval, ha, hl] at h
+          | some w =>
+              simp only [rEval, ha, hl,
+                Option.map_some] at h
+              injection h with h
+              subst h
+              have hshape := ih (.record fs) ha
+              simp [RExpr.shapeOf, hshape, RVal.shape,
+                lookupField_map_shape fs name w hl]
+
+/-- Projection after construction selects the first
+    field of the name. -/
+theorem rEval_field_mkRecord {fuel : Nat}
+    {funcs : List CExpr} {env : List Int}
+    {fs : List (String × NExpr)}
+    {vs : List (String × NVal)} {name : String}
+    {w : NVal}
+    (hf : evalFields fuel funcs env fs = some vs)
+    (hl : lookupField vs name = some w) :
+    rEval fuel funcs env (.field (.mkRecord fs) name) =
+      some (.ofN w) := by
+  simp [rEval, hf, hl]
+
+/-- Compiling a field list concatenates the field
+    segments, left to right. -/
+def compileFields :
+    List (String × NExpr) → List CInstr
+  | [] => []
+  | (_, a) :: rest => compileN a ++ compileFields rest
+
+/-- The shuffle widths for projecting `name` from an
+    expression, from its static shape; `(0, 0, 0)`
+    for any other shape (unreachable when evaluation
+    succeeds, by `rEval_shapeOf`). -/
+def RExpr.fieldWidthsOf (a : RExpr) (name : String) :
+    Nat × Nat × Nat :=
+  match a.shapeOf with
+  | some (.record fs) => widthsAround fs name
+  | _ => (0, 0, 0)
+
+/-- Compilation: construction concatenates the field
+    segments; projection drops the slots above the
+    field, parks the field's slots in the
+    environment, drops the slots below, and restores
+    the field.  All widths come from the static
+    shape. -/
+def compileR : RExpr → List CInstr
+  | .ofN a => compileN a
+  | .mkRecord fs => compileFields fs
+  | .field a name =>
+      compileR a ++
+        (List.replicate (a.fieldWidthsOf name).1
+            .drop ++
+          (List.replicate (a.fieldWidthsOf name).2.1
+              (.base .bind) ++
+            (List.replicate (a.fieldWidthsOf name).2.2
+                .drop ++
+              List.replicate (a.fieldWidthsOf name).2.1
+                .popEnv)))
+
+/-- Field-list preservation: the compiled field
+    segments push exactly the fields' flattened
+    slots, environment and frames restored. -/
+theorem compileFields_preserves {fuel : Nat}
+    {funcs : List CExpr} {env : List Int} :
+    ∀ (fs : List (String × NExpr))
+      (vs : List (String × NVal)),
+      evalFields fuel funcs env fs = some vs →
+      ∀ (code : List CInstr) (pc : Nat)
+        (stack : List Int) (frames : List Frame),
+        Seg code pc (compileFields fs) →
+        CSteps (compileFuncs funcs)
+          ⟨code, pc, env, stack, frames⟩
+          ⟨code, pc + (compileFields fs).length, env,
+            fieldSlots vs ++ stack, frames⟩
+  | [], vs, h => by
+      intro code pc stack frames _
+      simp only [evalFields] at h
+      injection h with h
+      subst h
+      simpa [compileFields, fieldSlots] using
+        CSteps.refl
+          (⟨code, pc, env, stack, frames⟩ : CState)
+  | (n, a) :: rest, vs, h => by
+      intro code pc stack frames hseg
+      cases ha : nEval fuel funcs env a with
+      | none => simp [evalFields, ha] at h
+      | some v =>
+          cases hr : evalFields fuel funcs env rest with
+          | none => simp [evalFields, ha, hr] at h
+          | some ws =>
+              simp only [evalFields, ha, hr] at h
+              injection h with h
+              subst h
+              have hsegA : Seg code pc (compileN a) :=
+                Seg.append_left _ hseg
+              have hsegR :
+                  Seg code (pc + (compileN a).length)
+                    (compileFields rest) :=
+                Seg.append_right _ hseg
+              have h1 := compileN_preserves a v ha
+                code pc stack frames hsegA
+              have h2 := compileFields_preserves rest ws
+                hr code (pc + (compileN a).length)
+                (nSlots v ++ stack) frames hsegR
+              have hsteps := CSteps.trans h1 h2
+              have hpc : pc + (compileN a).length +
+                  (compileFields rest).length =
+                  pc + (compileFields
+                    ((n, a) :: rest)).length := by
+                simp [compileFields, List.length_append]
+                omega
+              rw [hpc] at hsteps
+              simpa [fieldSlots, List.append_assoc]
+                using hsteps
+
+/-- Record preservation: compiled record
+    construction/projection placed anywhere steps to
+    just past itself with exactly the source value's
+    flattened slots pushed and environment/frames
+    restored, whenever the source evaluates. -/
+theorem compileR_preserves {fuel : Nat}
+    {funcs : List CExpr} {env : List Int} :
+    ∀ (a : RExpr) (v : RVal),
+      rEval fuel funcs env a = some v →
+      ∀ (code : List CInstr) (pc : Nat)
+        (stack : List Int) (frames : List Frame),
+        Seg code pc (compileR a) →
+        CSteps (compileFuncs funcs)
+          ⟨code, pc, env, stack, frames⟩
+          ⟨code, pc + (compileR a).length, env,
+            rSlots v ++ stack, frames⟩ := by
+  intro a
+  induction a with
+  | ofN a =>
+      intro v h code pc stack frames hseg
+      cases ha : nEval fuel funcs env a with
+      | none => simp [rEval, ha] at h
+      | some w =>
+          simp only [rEval, ha, Option.map_some] at h
+          injection h with h
+          subst h
+          simpa [compileR, rSlots] using
+            compileN_preserves a w ha code pc stack
+              frames hseg
+  | mkRecord fs =>
+      intro v h code pc stack frames hseg
+      cases hf : evalFields fuel funcs env fs with
+      | none => simp [rEval, hf] at h
+      | some vs =>
+          simp only [rEval, hf, Option.map_some] at h
+          injection h with h
+          subst h
+          simpa [compileR, rSlots] using
+            compileFields_preserves fs vs hf code pc
+              stack frames hseg
+  | field a name ih =>
+      intro v h code pc stack frames hseg
+      cases ha : rEval fuel funcs env a with
+      | none => simp [rEval, ha] at h
+      | some val =>
+        cases val with
+        | ofN w => simp [rEval, ha] at h
+        | record fs =>
+          cases hl : lookupField fs name with
+          | none => simp [rEval, ha, hl] at h
+          | some w =>
+              simp only [rEval, ha, hl,
+                Option.map_some] at h
+              injection h with h
+              subst h
+              obtain ⟨before, after, hfs, hnone⟩ :=
+                lookupField_split fs name w hl
+              have hshape := rEval_shapeOf a
+                (.record fs) ha
+              have hwidths : a.fieldWidthsOf name =
+                  (fieldWidths
+                      (after.map
+                        fun p => (p.1, p.2.shape)),
+                    w.shape.width,
+                    fieldWidths
+                      (before.map
+                        fun p => (p.1, p.2.shape))) := by
+                have hmap :
+                    fs.map (fun p => (p.1, p.2.shape)) =
+                      before.map
+                          (fun p => (p.1, p.2.shape)) ++
+                        (name, w.shape) ::
+                          after.map
+                            (fun p =>
+                              (p.1, p.2.shape)) := by
+                  rw [hfs]; simp
+                simp [RExpr.fieldWidthsOf, hshape,
+                  RVal.shape, hmap,
+                  widthsAround_split _ _ _ _
+                    (lookupField_map_none before name
+                      hnone)]
+              have hsegA : Seg code pc (compileR a) :=
+                Seg.append_left _ hseg
+              have hseg' : Seg code pc
+                  (compileR a ++
+                    (List.replicate
+                        (a.fieldWidthsOf name).1 .drop ++
+                      (List.replicate
+                          (a.fieldWidthsOf name).2.1
+                          (.base .bind) ++
+                        (List.replicate
+                            (a.fieldWidthsOf name).2.2
+                            .drop ++
+                          List.replicate
+                            (a.fieldWidthsOf name).2.1
+                            .popEnv)))) := hseg
+              have hsegSh := Seg.append_right _ hseg'
+              rw [hwidths] at hsegSh
+              dsimp only at hsegSh
+              have hseg1 := Seg.append_left
+                (List.replicate
+                  (fieldWidths
+                    (after.map
+                      fun p => (p.1, p.2.shape)))
+                  .drop) hsegSh
+              have hsegRest := Seg.append_right
+                (List.replicate w.shape.width
+                    (.base .bind) ++
+                  (List.replicate
+                      (fieldWidths
+                        (before.map
+                          fun p => (p.1, p.2.shape)))
+                      .drop ++
+                    List.replicate w.shape.width
+                      .popEnv)) hsegSh
+              have hseg2 := Seg.append_left
+                (List.replicate w.shape.width
+                  (.base .bind)) hsegRest
+              have hsegRest2 := Seg.append_right
+                (List.replicate
+                    (fieldWidths
+                      (before.map
+                        fun p => (p.1, p.2.shape)))
+                    .drop ++
+                  List.replicate w.shape.width
+                    .popEnv) hsegRest
+              have hseg3 := Seg.append_left
+                (List.replicate
+                  (fieldWidths
+                    (before.map
+                      fun p => (p.1, p.2.shape)))
+                  .drop) hsegRest2
+              have hseg4 := Seg.append_right
+                (List.replicate w.shape.width
+                  .popEnv) hsegRest2
+              simp only [List.length_replicate] at hseg2 hseg3 hseg4
+              have h0 := ih (.record fs) ha code pc stack
+                frames hsegA
+              have hstack :
+                  rSlots (.record fs) ++ stack =
+                    fieldSlots after ++
+                      (nSlots w ++
+                        (fieldSlots before ++
+                          stack)) := by
+                simp [rSlots, hfs, fieldSlots_split,
+                  List.append_assoc]
+              rw [hstack] at h0
+              have h1 := steps_drops (funcs := compileFuncs funcs)
+                (fieldWidths
+                  (after.map
+                    fun p => (p.1, p.2.shape)))
+                (fieldSlots after)
+                (fieldSlots_length after)
+                code (pc + (compileR a).length) env
+                (nSlots w ++ (fieldSlots before ++ stack))
+                frames hseg1
+              have h2 := steps_binds (funcs := compileFuncs funcs) w.shape.width
+                (nSlots w) (nSlots_length w)
+                code (pc + (compileR a).length +
+                  fieldWidths
+                    (after.map
+                      fun p => (p.1, p.2.shape)))
+                env (fieldSlots before ++ stack) frames
+                hseg2
+              have h3 := steps_drops (funcs := compileFuncs funcs)
+                (fieldWidths
+                  (before.map
+                    fun p => (p.1, p.2.shape)))
+                (fieldSlots before)
+                (fieldSlots_length before)
+                code (pc + (compileR a).length +
+                  fieldWidths
+                    (after.map
+                      fun p => (p.1, p.2.shape)) +
+                  w.shape.width)
+                ((nSlots w).reverse ++ env) stack frames
+                hseg3
+              have h4 := steps_popEnvs (funcs := compileFuncs funcs) w.shape.width
+                (nSlots w).reverse
+                (by simp [nSlots_length])
+                code (pc + (compileR a).length +
+                  fieldWidths
+                    (after.map
+                      fun p => (p.1, p.2.shape)) +
+                  w.shape.width +
+                  fieldWidths
+                    (before.map
+                      fun p => (p.1, p.2.shape)))
+                env stack frames hseg4
+              have hsteps := CSteps.trans h0
+                (CSteps.trans h1
+                  (CSteps.trans h2
+                    (CSteps.trans h3 h4)))
+              have hpc : pc + (compileR a).length +
+                  fieldWidths
+                    (after.map
+                      fun p => (p.1, p.2.shape)) +
+                  w.shape.width +
+                  fieldWidths
+                    (before.map
+                      fun p => (p.1, p.2.shape)) +
+                  w.shape.width =
+                  pc + (compileR
+                    (.field a name)).length := by
+                simp [compileR, hwidths,
+                  List.length_append,
+                  List.length_replicate]
+                omega
+              rw [hpc] at hsteps
+              simpa [rSlots] using hsteps
+
+/-- Whole-program form: the compiled record program
+    steps to a halted state holding exactly the
+    source value's flattened slots. -/
+theorem compileR_program_halts {fuel : Nat}
+    {funcs : List CExpr} {env : List Int}
+    {a : RExpr} {v : RVal}
+    (h : rEval fuel funcs env a = some v) :
+    CSteps (compileFuncs funcs)
+      ⟨compileR a, 0, env, [], []⟩
+      ⟨compileR a, (compileR a).length, env,
+        rSlots v, []⟩ ∧
+    cStep (compileFuncs funcs)
+      ⟨compileR a, (compileR a).length, env,
+        rSlots v, []⟩ = none := by
+  constructor
+  · have hsteps := compileR_preserves a v h
+      (compileR a) 0 [] [] (Seg.self _)
+    simpa using hsteps
+  · simp [cStep]
+
+-- A record `{point: (3, 4), n: fact 5}`: projection
+-- to a pair field, projection to an integer field,
+-- first-match on a duplicate name, source and
+-- machine agreeing via `compileR_program_halts`.
+example :
+    rEval 100 factFuncs []
+        (.field
+          (.mkRecord
+            [("point",
+              .mkPair (.ofC (.base (.lit 3)))
+                (.ofC (.base (.lit 4)))),
+             ("n", .ofC (.call 0 (.lit 5)))])
+          "point") =
+      some (.ofN (.pair (.int 3) (.int 4))) := by
+  decide
+
+example :
+    rEval 100 factFuncs []
+        (.field
+          (.mkRecord
+            [("point",
+              .mkPair (.ofC (.base (.lit 3)))
+                (.ofC (.base (.lit 4)))),
+             ("n", .ofC (.call 0 (.lit 5)))])
+          "n") =
+      some (.ofN (.int 120)) := by decide
+
+example :
+    rEval 100 factFuncs []
+        (.field
+          (.mkRecord
+            [("x", .ofC (.base (.lit 1))),
+             ("x", .ofC (.base (.lit 2)))])
+          "x") =
+      some (.ofN (.int 1)) := by decide
+
+example :
+    CSteps (compileFuncs factFuncs)
+      ⟨compileR
+          (.field
+            (.mkRecord
+              [("point",
+                .mkPair (.ofC (.base (.lit 3)))
+                  (.ofC (.base (.lit 4)))),
+               ("n", .ofC (.call 0 (.lit 5)))])
+            "point"),
+        0, [], [], []⟩
+      ⟨compileR
+          (.field
+            (.mkRecord
+              [("point",
+                .mkPair (.ofC (.base (.lit 3)))
+                  (.ofC (.base (.lit 4)))),
+               ("n", .ofC (.call 0 (.lit 5)))])
+            "point"),
+        (compileR
+          (.field
+            (.mkRecord
+              [("point",
+                .mkPair (.ofC (.base (.lit 3)))
+                  (.ofC (.base (.lit 4)))),
+               ("n", .ofC (.call 0 (.lit 5)))])
+            "point")).length,
+        [], [4, 3], []⟩ :=
+  (compileR_program_halts (fuel := 100)
+    (funcs := factFuncs) (env := [])
+    (a := .field
+      (.mkRecord
+        [("point",
+          .mkPair (.ofC (.base (.lit 3)))
+            (.ofC (.base (.lit 4)))),
+         ("n", .ofC (.call 0 (.lit 5)))])
+      "point")
+    (v := .ofN (.pair (.int 3) (.int 4)))
+    (by decide)).1
+
+
 end BackendControl
 
 end XPhageCore

@@ -711,10 +711,28 @@ What this is not:
   (`compileN_preserves`; whole programs halt holding
   exactly the value's flattened slots,
   `compileN_program_halts`; projection/swap beta laws
-  for components of any shape). Nested pairs of
-  mathematical integers only, with static shapes:
-  heap aggregates, records, arrays and sums are not
-  modelled in this layer.
+  for components of any shape). The record layer on
+  top of it mechanizes named-field records over
+  nested pairs by the same flattening: a record
+  occupies the concatenation of its fields' slots,
+  duplicate names resolve to the first field at
+  source level and in the static shape alike, and
+  projection is a static shuffle (drop above, park
+  the field in the environment, drop below, restore)
+  whose widths the shape fixes, with shape soundness
+  (`rEval_shapeOf`) tying them to the run-time slot
+  counts, proved for every record expression,
+  function table, environment, stack, frame stack
+  and code placement whenever the source evaluates
+  within its fuel (`compileR_preserves`; whole
+  programs halt holding exactly the value's flattened
+  slots, `compileR_program_halts`;
+  projection-after-construction beta law). Nested
+  pairs and one record level over them, of
+  mathematical integers only, with static shapes and
+  field names: records inside records, heap
+  aggregates, arrays and sums are not modelled in
+  this layer.
   Control flow beyond that
   fragment (multi-argument calls,
   closures, FFI, assembler encoding beyond relative

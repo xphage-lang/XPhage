@@ -63,6 +63,42 @@ of the release notes, not an afterthought.
   whole-language claim, limitations stays, no
   `sorry`.
 
+- Formal core: backend record aggregate
+  (flattening) ∀-theorem — the `BackendControl`
+  model gains a record layer (`RExpr`/`RVal`/
+  `RShape`) on top of the nested-pair layer, closing
+  its "no records" gap at one level: a record value
+  occupies the concatenation of its fields'
+  flattened slots (no heap cell, header or field-name
+  table at run time), fields may be nested pairs,
+  branches, loops or recursive calls, and named
+  projection is a static shuffle — drop the slots
+  above the field, park the field in the environment,
+  drop the slots below, restore it — with every
+  width fixed by the record's static shape. Duplicate
+  field names resolve to the first field at source
+  level and in the shape alike, and shape soundness
+  (`rEval_shapeOf`) ties the compile-time widths to
+  the run-time slot counts. Proved for every record
+  expression, function table, environment, stack,
+  frame stack and code placement: whenever the source
+  evaluates within its fuel, the compiled segment
+  steps to just past itself with exactly the value's
+  flattened slots pushed and environment/frames
+  restored (`compileR_preserves`; whole programs halt
+  holding those slots, `compileR_program_halts`;
+  projection-after-construction beta law,
+  `rEval_field_mkRecord`). One record level over
+  nested pairs of mathematical integers, static field
+  names — no records inside records, heap
+  aggregates, arrays, sums, closures or FFI, and the
+  C++ emitter's aggregate lowering is outside; not a
+  verified compiler. Sources: Leroy, *CACM* 52(7),
+  2009; Appel, *Modern Compiler Implementation*,
+  1998; MLton tuple flattening (mlton.org). Not a
+  whole-language claim, limitations stays, no
+  `sorry`.
+
 - Stdlib filesystem completion in `io` (the shapes a compiler
   needs beyond single-file I/O; pure XPhage over the existing
   xprt primitives, no new native code, golden
