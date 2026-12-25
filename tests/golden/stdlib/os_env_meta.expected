@@ -1,0 +1,26 @@
+env_before true
+env_remove ok true
+env_after false
+env_get_after none
+env_remove_again ok true
+env_remove_badkey err 7 invalid_input
+env_remove_emptykey err 7 invalid_input
+tty stdin false stdout false stderr false
+mtime_positive true mtime_not_future true
+mtime_link_follows true
+mtime_missing err 1 not_found
+is_symlink link true file false missing false
+is_executable tool true plain false missing false
+canonical_same true canonical_abs true canonical_name a.xp
+canonical_missing err 1 not_found
+tempdir_is_dir true tempdir_distinct true tempdir_under_temp true
+tempdir_writable true
+tempdir_cleaned true
+which_tool some name tool.sh under_root true
+which_plain none
+which_missing none
+which_empty none
+which_direct some [xp_golden_envmeta/tool.sh]
+which_direct_plain none
+which_no_path none
+cleaned true
