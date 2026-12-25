@@ -25,6 +25,44 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: backend nested-pair aggregate
+  (flattening) ∀-theorem — the `BackendControl` model
+  gains a nested aggregate layer (`NExpr`/`NVal`/
+  `NShape`) on top of the flat-pair layer, closing its
+  "no nested pairs" gap: a pair of pairs at any depth
+  is flattened onto the value stack as the
+  concatenation of its components' slots (no heap
+  cell or header), the expression's static shape
+  fixes every shuffle width at compile time, and
+  shape soundness (`nEval_shapeOf`) plus the slot
+  count law (`nSlots_length`) tie those widths to the
+  run-time layout. `fst` drops the right component's
+  slots, `snd` parks them in the environment while
+  the left slots are dropped and then restores them,
+  and `swap` parks every slot, reloads the two
+  components in the other order with contiguous
+  `load` ranges, and unbinds — no new machine
+  instruction, composing `compileC_preserves` so
+  leaves may be branches, loops and recursive calls.
+  Proved for every nested aggregate expression,
+  function table, environment, stack, frame stack
+  and code placement: whenever the source evaluates
+  within its fuel, the compiled segment steps to just
+  past itself with exactly the value's flattened
+  slots pushed and environment/frames restored
+  (`compileN_preserves`; whole programs halt holding
+  those slots, `compileN_program_halts`;
+  projection/swap beta laws for components of any
+  shape). Nested pairs of mathematical integers
+  only, static shapes — no heap aggregates, records,
+  arrays, sums, closures or FFI, and the C++
+  emitter's aggregate lowering is outside; not a
+  verified compiler. Sources: Leroy, *CACM* 52(7),
+  2009; Appel, *Modern Compiler Implementation*,
+  1998; MLton tuple flattening (mlton.org). Not a
+  whole-language claim, limitations stays, no
+  `sorry`.
+
 - Stdlib filesystem completion in `io` (the shapes a compiler
   needs beyond single-file I/O; pure XPhage over the existing
   xprt primitives, no new native code, golden

@@ -67542,6 +67542,1113 @@ example :
       (.ofC (.base (.lit 7)))))
     (v := .int 7) (by decide)).1
 
+
+/- ── Aggregates: nested pairs by flattening ───────────
+
+   The flat-pair layer above excluded nesting: a pair
+   component had to evaluate to an integer.  This layer
+   removes that restriction by flattening -- a nested
+   pair value occupies the concatenation of its
+   components' stack slots (second component on top,
+   recursively), so its width is the sum of the
+   component widths and no heap cell or header is
+   needed.  The static shape of an expression (integer
+   leaf, or pair of shapes) determines every shuffle
+   width at compile time: `fst` drops the right
+   component's slots, `snd` parks them in the
+   environment while the left slots are dropped and
+   then restores them, and `swap` parks every slot,
+   reloads the two components in the other order with
+   contiguous `load` ranges, and unbinds.  No new
+   machine instruction; the proof composes
+   `compileC_preserves` for the integer leaves, so
+   leaves may be branches, loops and recursive calls,
+   and projections/swaps of nested pairs may feed
+   further construction at any depth.  The key
+   invariant is shape soundness (`nEval_shapeOf`): a
+   successful evaluation's value shape is exactly the
+   expression's static shape, so the compile-time
+   widths always match the run-time slot counts
+   (`nSlots_length`).
+
+   Proved for every nested aggregate expression,
+   function table, environment, stack, frame stack and
+   code placement: if the source evaluates to `v`
+   within its fuel, the compiled segment steps to just
+   past itself with exactly `nSlots v` pushed and
+   environment/frames restored
+   (`compileN_preserves`); whole programs halt holding
+   those slots (`compileN_program_halts`), and the
+   projection/swap beta laws hold at source level for
+   components of any shape.  Honest scope: nested
+   pairs of mathematical integers only -- no heap
+   aggregates, records, arrays, sums, closures or FFI,
+   shapes are static (a pair's component shapes are
+   fixed by the expression, as in a typed surface),
+   and the C++ emitter's aggregate lowering is
+   outside; this is not a verified compiler and not a
+   whole-language claim.  Sources: Leroy, "Formal
+   Verification of a Realistic Compiler", CACM 52(7),
+   2009 (simulation/preservation discipline); Appel,
+   *Modern Compiler Implementation*, 1998 (aggregate
+   layout on the stack / in frames); MLton's tuple
+   flattening (mlton.org: nested tuples flattened to
+   concatenated component representations, selects
+   becoming slot offsets).  The model and proofs are
+   this project's own. -/
+
+/-- Static shape of a nested aggregate: an integer
+    leaf, or a pair of shapes. -/
+inductive NShape where
+  | int
+  | pair (l r : NShape)
+  deriving DecidableEq, Repr
+
+/-- Stack slots a value of this shape occupies: the
+    flattened width. -/
+def NShape.width : NShape → Nat
+  | .int => 1
+  | .pair l r => l.width + r.width
+
+theorem NShape.width_pos : ∀ s : NShape, 0 < s.width
+  | .int => Nat.one_pos
+  | .pair l r => by
+      have := NShape.width_pos l
+      simp [NShape.width]; omega
+
+/-- Nested aggregate values: an integer, or a pair of
+    nested values at any depth. -/
+inductive NVal where
+  | int (n : Int)
+  | pair (l r : NVal)
+  deriving DecidableEq, Repr
+
+/-- The shape of a value. -/
+def NVal.shape : NVal → NShape
+  | .int _ => .int
+  | .pair l r => .pair l.shape r.shape
+
+/-- The flattened stack layout of a nested value:
+    the right component's slots on top of the left
+    component's, recursively -- the order
+    left-to-right construction leaves. -/
+def nSlots : NVal → List Int
+  | .int n => [n]
+  | .pair l r => nSlots r ++ nSlots l
+
+/-- The slot count of a value is its shape's width. -/
+theorem nSlots_length : ∀ v : NVal,
+    (nSlots v).length = v.shape.width
+  | .int _ => rfl
+  | .pair l r => by
+      simp [nSlots, NVal.shape, NShape.width,
+        nSlots_length l, nSlots_length r, Nat.add_comm]
+
+/-- Nested aggregate expressions over the
+    control-flow/call fragment: an integer leaf, pair
+    construction from components of any shape, and
+    the projections and swap of a pair-valued
+    expression. -/
+inductive NExpr where
+  | ofC (e : CExpr)
+  | mkPair (a b : NExpr)
+  | fst (a : NExpr)
+  | snd (a : NExpr)
+  | swap (a : NExpr)
+  deriving DecidableEq, Repr
+
+/-- The static shape of an expression; `none` when a
+    projection/swap is applied to a non-pair shape or
+    a component has no shape. -/
+def NExpr.shapeOf : NExpr → Option NShape
+  | .ofC _ => some .int
+  | .mkPair a b =>
+      match a.shapeOf, b.shapeOf with
+      | some l, some r => some (.pair l r)
+      | _, _ => none
+  | .fst a =>
+      match a.shapeOf with
+      | some (.pair l _) => some l
+      | _ => none
+  | .snd a =>
+      match a.shapeOf with
+      | some (.pair _ r) => some r
+      | _ => none
+  | .swap a =>
+      match a.shapeOf with
+      | some (.pair l r) => some (.pair r l)
+      | _ => none
+
+/-- Source evaluation; `none` on fuel exhaustion or
+    projecting/swapping a non-pair.  Pair components
+    may themselves be pairs. -/
+def nEval (fuel : Nat) (funcs : List CExpr)
+    (env : List Int) : NExpr → Option NVal
+  | .ofC e => (cEval fuel funcs env e).map .int
+  | .mkPair a b =>
+      match nEval fuel funcs env a,
+          nEval fuel funcs env b with
+      | some x, some y => some (.pair x y)
+      | _, _ => none
+  | .fst a =>
+      match nEval fuel funcs env a with
+      | some (.pair l _) => some l
+      | _ => none
+  | .snd a =>
+      match nEval fuel funcs env a with
+      | some (.pair _ r) => some r
+      | _ => none
+  | .swap a =>
+      match nEval fuel funcs env a with
+      | some (.pair l r) => some (.pair r l)
+      | _ => none
+
+/-- Shape soundness: a successful evaluation's value
+    shape is exactly the expression's static shape, so
+    compile-time shuffle widths match run-time slot
+    counts. -/
+theorem nEval_shapeOf {fuel : Nat} {funcs : List CExpr}
+    {env : List Int} :
+    ∀ (a : NExpr) (v : NVal),
+      nEval fuel funcs env a = some v →
+      a.shapeOf = some v.shape := by
+  intro a
+  induction a with
+  | ofC e =>
+      intro v h
+      cases hc : cEval fuel funcs env e with
+      | none => simp [nEval, hc] at h
+      | some n =>
+          simp only [nEval, hc, Option.map_some] at h
+          injection h with h
+          subst h
+          rfl
+  | mkPair a b iha ihb =>
+      intro v h
+      cases ha : nEval fuel funcs env a with
+      | none => simp [nEval, ha] at h
+      | some x =>
+          cases hb : nEval fuel funcs env b with
+          | none => simp [nEval, ha, hb] at h
+          | some y =>
+              simp only [nEval, ha, hb] at h
+              injection h with h
+              subst h
+              simp [NExpr.shapeOf, iha x ha, ihb y hb,
+                NVal.shape]
+  | fst a ih =>
+      intro v h
+      cases ha : nEval fuel funcs env a with
+      | none => simp [nEval, ha] at h
+      | some w =>
+          cases w with
+          | int n => simp [nEval, ha] at h
+          | pair l r =>
+              simp only [nEval, ha] at h
+              injection h with h
+              subst h
+              have hshape := ih (.pair l r) ha
+              simp [NExpr.shapeOf, hshape, NVal.shape]
+  | snd a ih =>
+      intro v h
+      cases ha : nEval fuel funcs env a with
+      | none => simp [nEval, ha] at h
+      | some w =>
+          cases w with
+          | int n => simp [nEval, ha] at h
+          | pair l r =>
+              simp only [nEval, ha] at h
+              injection h with h
+              subst h
+              have hshape := ih (.pair l r) ha
+              simp [NExpr.shapeOf, hshape, NVal.shape]
+  | swap a ih =>
+      intro v h
+      cases ha : nEval fuel funcs env a with
+      | none => simp [nEval, ha] at h
+      | some w =>
+          cases w with
+          | int n => simp [nEval, ha] at h
+          | pair l r =>
+              simp only [nEval, ha] at h
+              injection h with h
+              subst h
+              have hshape := ih (.pair l r) ha
+              simp [NExpr.shapeOf, hshape, NVal.shape]
+
+/-- The component widths of a pair-shaped expression,
+    `(0, 0)` for any other shape (unreachable when
+    evaluation succeeds, by `nEval_shapeOf`). -/
+def NExpr.pairWidths (a : NExpr) : Nat × Nat :=
+  match a.shapeOf with
+  | some (.pair l r) => (l.width, r.width)
+  | _ => (0, 0)
+
+/-- A contiguous range of environment loads:
+    `load k`, `load (k+1)`, ..., `load (k+m-1)`. -/
+def loadSeq (k : Nat) : Nat → List CInstr
+  | 0 => []
+  | m + 1 => .base (.load k) :: loadSeq (k + 1) m
+
+theorem loadSeq_length : ∀ (m k : Nat),
+    (loadSeq k m).length = m
+  | 0, _ => rfl
+  | m + 1, k => by
+      simp [loadSeq, loadSeq_length m (k + 1)]
+
+/-- Compilation: construction concatenates the
+    component segments; `fst` drops the right
+    component's slots; `snd` parks the right slots in
+    the environment while the left slots are dropped,
+    then restores them; `swap` parks every slot,
+    reloads the right then the left component (the
+    parked environment holds the left component
+    reversed above the right reversed, so two
+    contiguous load ranges rebuild the swapped
+    layout), and unbinds.  All widths come from the
+    static shape. -/
+def compileN : NExpr → List CInstr
+  | .ofC e => compileC e
+  | .mkPair a b => compileN a ++ compileN b
+  | .fst a =>
+      compileN a ++
+        List.replicate a.pairWidths.2 .drop
+  | .snd a =>
+      compileN a ++
+        (List.replicate a.pairWidths.2 (.base .bind) ++
+          (List.replicate a.pairWidths.1 .drop ++
+            List.replicate a.pairWidths.2 .popEnv))
+  | .swap a =>
+      compileN a ++
+        (List.replicate
+            (a.pairWidths.1 + a.pairWidths.2)
+            (.base .bind) ++
+          (loadSeq a.pairWidths.1 a.pairWidths.2 ++
+            (loadSeq 0 a.pairWidths.1 ++
+              List.replicate
+                (a.pairWidths.1 + a.pairWidths.2)
+                (.base .unbind))))
+
+/-- Projection after construction, first component,
+    for components of any shape. -/
+theorem nEval_fst_mkPair {fuel : Nat}
+    {funcs : List CExpr} {env : List Int}
+    {a b : NExpr} {x y : NVal}
+    (ha : nEval fuel funcs env a = some x)
+    (hb : nEval fuel funcs env b = some y) :
+    nEval fuel funcs env (.fst (.mkPair a b)) =
+      some x := by
+  simp [nEval, ha, hb]
+
+/-- Projection after construction, second component,
+    for components of any shape. -/
+theorem nEval_snd_mkPair {fuel : Nat}
+    {funcs : List CExpr} {env : List Int}
+    {a b : NExpr} {x y : NVal}
+    (ha : nEval fuel funcs env a = some x)
+    (hb : nEval fuel funcs env b = some y) :
+    nEval fuel funcs env (.snd (.mkPair a b)) =
+      some y := by
+  simp [nEval, ha, hb]
+
+/-- Swap after construction exchanges the components,
+    for components of any shape. -/
+theorem nEval_swap_mkPair {fuel : Nat}
+    {funcs : List CExpr} {env : List Int}
+    {a b : NExpr} {x y : NVal}
+    (ha : nEval fuel funcs env a = some x)
+    (hb : nEval fuel funcs env b = some y) :
+    nEval fuel funcs env (.swap (.mkPair a b)) =
+      some (.pair y x) := by
+  simp [nEval, ha, hb]
+
+/-- Dropping `n` slots: `n` drops remove exactly the
+    top `n` stack slots, environment and frames
+    untouched. -/
+theorem steps_drops {funcs : List (List CInstr)} :
+    ∀ (n : Nat) (xs : List Int), xs.length = n →
+    ∀ (code : List CInstr) (pc : Nat)
+      (env stack : List Int) (frames : List Frame),
+      Seg code pc (List.replicate n .drop) →
+      CSteps funcs ⟨code, pc, env, xs ++ stack, frames⟩
+        ⟨code, pc + n, env, stack, frames⟩ := by
+  intro n
+  induction n with
+  | zero =>
+      intro xs hxs code pc env stack frames _
+      have hnil : xs = [] :=
+        List.length_eq_zero_iff.mp hxs
+      subst hnil
+      simpa using CSteps.refl
+        (⟨code, pc, env, stack, frames⟩ : CState)
+  | succ n ih =>
+      intro xs hxs code pc env stack frames hseg
+      cases xs with
+      | nil => simp at hxs
+      | cons x xs =>
+          simp only [List.length_cons,
+            Nat.succ.injEq] at hxs
+          rw [List.replicate_succ] at hseg
+          have hstep : cStep funcs
+              ⟨code, pc, env, (x :: xs) ++ stack,
+                frames⟩ =
+              some ⟨code, pc + 1, env, xs ++ stack,
+                frames⟩ := by
+            simp [cStep, hseg.head]
+          have hsteps := CSteps.trans
+            (CSteps.one hstep)
+            (ih xs hxs code (pc + 1) env stack frames
+              hseg.tail)
+          have hpc : pc + 1 + n = pc + (n + 1) := by
+            omega
+          rwa [hpc] at hsteps
+
+/-- Parking `n` slots: `n` binds move the top `n`
+    stack slots onto the environment, reversed. -/
+theorem steps_binds {funcs : List (List CInstr)} :
+    ∀ (n : Nat) (xs : List Int), xs.length = n →
+    ∀ (code : List CInstr) (pc : Nat)
+      (env stack : List Int) (frames : List Frame),
+      Seg code pc (List.replicate n (.base .bind)) →
+      CSteps funcs ⟨code, pc, env, xs ++ stack, frames⟩
+        ⟨code, pc + n, xs.reverse ++ env, stack,
+          frames⟩ := by
+  intro n
+  induction n with
+  | zero =>
+      intro xs hxs code pc env stack frames _
+      have hnil : xs = [] :=
+        List.length_eq_zero_iff.mp hxs
+      subst hnil
+      simpa using CSteps.refl
+        (⟨code, pc, env, stack, frames⟩ : CState)
+  | succ n ih =>
+      intro xs hxs code pc env stack frames hseg
+      cases xs with
+      | nil => simp at hxs
+      | cons x xs =>
+          simp only [List.length_cons,
+            Nat.succ.injEq] at hxs
+          rw [List.replicate_succ] at hseg
+          have hstep : cStep funcs
+              ⟨code, pc, env, (x :: xs) ++ stack,
+                frames⟩ =
+              some ⟨code, pc + 1, x :: env,
+                xs ++ stack, frames⟩ := by
+            simp [cStep, hseg.head, execInstr]
+          have hsteps := CSteps.trans
+            (CSteps.one hstep)
+            (ih xs hxs code (pc + 1) (x :: env) stack
+              frames hseg.tail)
+          have hpc : pc + 1 + n = pc + (n + 1) := by
+            omega
+          rw [hpc] at hsteps
+          simpa [List.reverse_cons, List.append_assoc]
+            using hsteps
+
+/-- Restoring `n` parked slots: `n` pop-envs move the
+    top `n` environment slots back onto the stack,
+    reversing them again -- so a bind-park followed
+    by a pop-restore is the identity on those slots. -/
+theorem steps_popEnvs {funcs : List (List CInstr)} :
+    ∀ (n : Nat) (xs : List Int), xs.length = n →
+    ∀ (code : List CInstr) (pc : Nat)
+      (env stack : List Int) (frames : List Frame),
+      Seg code pc (List.replicate n .popEnv) →
+      CSteps funcs ⟨code, pc, xs ++ env, stack, frames⟩
+        ⟨code, pc + n, env, xs.reverse ++ stack,
+          frames⟩ := by
+  intro n
+  induction n with
+  | zero =>
+      intro xs hxs code pc env stack frames _
+      have hnil : xs = [] :=
+        List.length_eq_zero_iff.mp hxs
+      subst hnil
+      simpa using CSteps.refl
+        (⟨code, pc, env, stack, frames⟩ : CState)
+  | succ n ih =>
+      intro xs hxs code pc env stack frames hseg
+      cases xs with
+      | nil => simp at hxs
+      | cons x xs =>
+          simp only [List.length_cons,
+            Nat.succ.injEq] at hxs
+          rw [List.replicate_succ] at hseg
+          have hstep : cStep funcs
+              ⟨code, pc, (x :: xs) ++ env, stack,
+                frames⟩ =
+              some ⟨code, pc + 1, xs ++ env,
+                x :: stack, frames⟩ := by
+            simp [cStep, hseg.head]
+          have hsteps := CSteps.trans
+            (CSteps.one hstep)
+            (ih xs hxs code (pc + 1) env (x :: stack)
+              frames hseg.tail)
+          have hpc : pc + 1 + n = pc + (n + 1) := by
+            omega
+          rw [hpc] at hsteps
+          simpa [List.reverse_cons, List.append_assoc]
+            using hsteps
+
+/-- Discarding `n` parked slots: `n` unbinds remove
+    the top `n` environment slots, stack untouched. -/
+theorem steps_unbinds {funcs : List (List CInstr)} :
+    ∀ (n : Nat) (xs : List Int), xs.length = n →
+    ∀ (code : List CInstr) (pc : Nat)
+      (env stack : List Int) (frames : List Frame),
+      Seg code pc (List.replicate n (.base .unbind)) →
+      CSteps funcs ⟨code, pc, xs ++ env, stack, frames⟩
+        ⟨code, pc + n, env, stack, frames⟩ := by
+  intro n
+  induction n with
+  | zero =>
+      intro xs hxs code pc env stack frames _
+      have hnil : xs = [] :=
+        List.length_eq_zero_iff.mp hxs
+      subst hnil
+      simpa using CSteps.refl
+        (⟨code, pc, env, stack, frames⟩ : CState)
+  | succ n ih =>
+      intro xs hxs code pc env stack frames hseg
+      cases xs with
+      | nil => simp at hxs
+      | cons x xs =>
+          simp only [List.length_cons,
+            Nat.succ.injEq] at hxs
+          rw [List.replicate_succ] at hseg
+          have hstep : cStep funcs
+              ⟨code, pc, (x :: xs) ++ env, stack,
+                frames⟩ =
+              some ⟨code, pc + 1, xs ++ env, stack,
+                frames⟩ := by
+            simp [cStep, hseg.head, execInstr]
+          have hsteps := CSteps.trans
+            (CSteps.one hstep)
+            (ih xs hxs code (pc + 1) env stack frames
+              hseg.tail)
+          have hpc : pc + 1 + n = pc + (n + 1) := by
+            omega
+          rwa [hpc] at hsteps
+
+/-- Loading a contiguous environment range pushes
+    that range reversed (each load lands on top of
+    the previous), environment untouched. -/
+theorem steps_loadSeq {funcs : List (List CInstr)} :
+    ∀ (m k : Nat) (code : List CInstr) (pc : Nat)
+      (env stack : List Int) (frames : List Frame),
+      k + m ≤ env.length →
+      Seg code pc (loadSeq k m) →
+      CSteps funcs ⟨code, pc, env, stack, frames⟩
+        ⟨code, pc + m, env,
+          ((env.drop k).take m).reverse ++ stack,
+          frames⟩ := by
+  intro m
+  induction m with
+  | zero =>
+      intro k code pc env stack frames _ _
+      simpa using CSteps.refl
+        (⟨code, pc, env, stack, frames⟩ : CState)
+  | succ m ih =>
+      intro k code pc env stack frames hbound hseg
+      have hk : k < env.length := by omega
+      have hseg' : Seg code pc
+          (.base (.load k) :: loadSeq (k + 1) m) :=
+        hseg
+      have hstep : cStep funcs
+          ⟨code, pc, env, stack, frames⟩ =
+          some ⟨code, pc + 1, env,
+            env.getD k 0 :: stack, frames⟩ := by
+        simp [cStep, hseg'.head, execInstr]
+      have hsteps := CSteps.trans
+        (CSteps.one hstep)
+        (ih (k + 1) code (pc + 1) env
+          (env.getD k 0 :: stack) frames (by omega)
+          hseg'.tail)
+      have hpc : pc + 1 + m = pc + (m + 1) := by omega
+      rw [hpc] at hsteps
+      have hid : ((env.drop k).take (m + 1)).reverse =
+          ((env.drop (k + 1)).take m).reverse ++
+            [env.getD k 0] := by
+        cases hd : env.drop k with
+        | nil =>
+            have hlen := List.length_drop (l := env)
+              (i := k)
+            rw [hd] at hlen
+            simp at hlen
+            omega
+        | cons x xs =>
+            have htail : env.drop (k + 1) = xs := by
+              rw [← List.tail_drop, hd]; rfl
+            have hget : env.getD k 0 = x := by
+              rw [List.getD_eq_getElem?_getD]
+              have h1 : env[k]? = some x := by
+                have h2 : (env.drop k)[0]? = some x := by
+                  rw [hd]; rfl
+                rwa [List.getElem?_drop] at h2
+              rw [h1]; rfl
+            rw [htail, hget]
+            simp [List.reverse_cons]
+      rw [hid]
+      simpa [List.append_assoc] using hsteps
+
+/-- Nested aggregate preservation: compiled nested
+    pair construction/projection/swap placed anywhere
+    steps to just past itself with exactly the source
+    value's flattened slots pushed and
+    environment/frames restored, whenever the source
+    evaluates. -/
+theorem compileN_preserves {fuel : Nat}
+    {funcs : List CExpr} {env : List Int} :
+    ∀ (a : NExpr) (v : NVal),
+      nEval fuel funcs env a = some v →
+      ∀ (code : List CInstr) (pc : Nat)
+        (stack : List Int) (frames : List Frame),
+        Seg code pc (compileN a) →
+        CSteps (compileFuncs funcs)
+          ⟨code, pc, env, stack, frames⟩
+          ⟨code, pc + (compileN a).length, env,
+            nSlots v ++ stack, frames⟩ := by
+  intro a
+  induction a with
+  | ofC e =>
+      intro v h code pc stack frames hseg
+      cases hc : cEval fuel funcs env e with
+      | none => simp [nEval, hc] at h
+      | some n =>
+          simp only [nEval, hc, Option.map_some] at h
+          injection h with h
+          subst h
+          have hseg' : Seg code pc (compileC e) := hseg
+          have hsteps := compileC_preserves hc code pc
+            stack frames hseg'
+          simpa [compileN, nSlots] using hsteps
+  | mkPair a b iha ihb =>
+      intro v h code pc stack frames hseg
+      cases ha : nEval fuel funcs env a with
+      | none => simp [nEval, ha] at h
+      | some x =>
+          cases hb : nEval fuel funcs env b with
+          | none => simp [nEval, ha, hb] at h
+          | some y =>
+              simp only [nEval, ha, hb] at h
+              injection h with h
+              subst h
+              have hsegA : Seg code pc (compileN a) :=
+                hseg.append_left (compileN a)
+              have hsegB : Seg code
+                  (pc + (compileN a).length)
+                  (compileN b) :=
+                hseg.append_right (compileN b)
+              have hsteps := CSteps.trans
+                (iha x ha code pc stack frames hsegA)
+                (ihb y hb code
+                  (pc + (compileN a).length)
+                  (nSlots x ++ stack) frames hsegB)
+              simpa [compileN, nSlots, List.append_assoc,
+                Nat.add_assoc] using hsteps
+  | fst a ih =>
+      intro v h code pc stack frames hseg
+      cases ha : nEval fuel funcs env a with
+      | none => simp [nEval, ha] at h
+      | some w =>
+          cases w with
+          | int n => simp [nEval, ha] at h
+          | pair l r =>
+              simp only [nEval, ha] at h
+              injection h with h
+              subst h
+              have hpw : a.pairWidths =
+                  (l.shape.width, r.shape.width) := by
+                have hshape := nEval_shapeOf a
+                  (.pair l r) ha
+                simp [NExpr.pairWidths, hshape, NVal.shape]
+              have hcomp : compileN (.fst a) =
+                  compileN a ++
+                    List.replicate r.shape.width .drop := by
+                simp [compileN, hpw]
+              rw [hcomp] at hseg
+              have hsegA : Seg code pc (compileN a) :=
+                hseg.append_left (compileN a)
+              have hsegTail : Seg code
+                  (pc + (compileN a).length)
+                  (List.replicate r.shape.width
+                    .drop) :=
+                hseg.append_right _
+              have hih := ih (.pair l r) ha code pc stack
+                frames hsegA
+              rw [show nSlots (.pair l r) =
+                  nSlots r ++ nSlots l from rfl,
+                List.append_assoc] at hih
+              have hsteps := CSteps.trans hih
+                (steps_drops r.shape.width (nSlots r)
+                  (nSlots_length r) code
+                  (pc + (compileN a).length) env
+                  (nSlots l ++ stack) frames hsegTail)
+              have hlen : (compileN (.fst a)).length =
+                  (compileN a).length +
+                    r.shape.width := by
+                simp [hcomp]
+              rw [hlen]
+              simpa [nSlots, List.append_assoc,
+                Nat.add_assoc] using hsteps
+  | snd a ih =>
+      intro v h code pc stack frames hseg
+      cases ha : nEval fuel funcs env a with
+      | none => simp [nEval, ha] at h
+      | some w =>
+          cases w with
+          | int n => simp [nEval, ha] at h
+          | pair l r =>
+              simp only [nEval, ha] at h
+              injection h with h
+              subst h
+              have hpw : a.pairWidths =
+                  (l.shape.width, r.shape.width) := by
+                have hshape := nEval_shapeOf a
+                  (.pair l r) ha
+                simp [NExpr.pairWidths, hshape, NVal.shape]
+              have hcomp : compileN (.snd a) =
+                  compileN a ++
+                    (List.replicate r.shape.width
+                        (.base .bind) ++
+                      (List.replicate l.shape.width
+                          .drop ++
+                        List.replicate r.shape.width
+                          .popEnv)) := by
+                simp [compileN, hpw]
+              rw [hcomp] at hseg
+              have hsegA : Seg code pc (compileN a) :=
+                hseg.append_left (compileN a)
+              have hsegRest := hseg.append_right
+                (List.replicate r.shape.width
+                    (.base .bind) ++
+                  (List.replicate l.shape.width .drop ++
+                    List.replicate r.shape.width
+                      .popEnv))
+              have hsegBind : Seg code
+                  (pc + (compileN a).length)
+                  (List.replicate r.shape.width
+                    (.base .bind)) :=
+                hsegRest.append_left _
+              have hsegRest2 := hsegRest.append_right
+                (List.replicate l.shape.width .drop ++
+                  List.replicate r.shape.width .popEnv)
+              have hsegDrop : Seg code
+                  (pc + (compileN a).length +
+                    r.shape.width)
+                  (List.replicate l.shape.width
+                    .drop) := by
+                have h := hsegRest2.append_left
+                  (List.replicate l.shape.width .drop)
+                simpa [List.length_replicate] using h
+              have hsegPop : Seg code
+                  (pc + (compileN a).length +
+                    r.shape.width + l.shape.width)
+                  (List.replicate r.shape.width
+                    .popEnv) := by
+                have h := hsegRest2.append_right
+                  (List.replicate r.shape.width .popEnv)
+                simpa [List.length_replicate,
+                  Nat.add_assoc] using h
+              have hih := ih (.pair l r) ha code pc stack
+                frames hsegA
+              rw [show nSlots (.pair l r) =
+                  nSlots r ++ nSlots l from rfl,
+                List.append_assoc] at hih
+              have hsteps := CSteps.trans hih
+                (CSteps.trans
+                  (steps_binds r.shape.width (nSlots r)
+                    (nSlots_length r) code
+                    (pc + (compileN a).length) env
+                    (nSlots l ++ stack) frames hsegBind)
+                  (CSteps.trans
+                    (steps_drops l.shape.width
+                      (nSlots l) (nSlots_length l) code
+                      (pc + (compileN a).length +
+                        r.shape.width)
+                      ((nSlots r).reverse ++ env) stack
+                      frames hsegDrop)
+                    (steps_popEnvs r.shape.width
+                      (nSlots r).reverse
+                      (by simp [nSlots_length r]) code
+                      (pc + (compileN a).length +
+                        r.shape.width + l.shape.width)
+                      env stack frames hsegPop)))
+              have hlen : (compileN (.snd a)).length =
+                  (compileN a).length + r.shape.width +
+                    l.shape.width + r.shape.width := by
+                simp only [hcomp, List.length_append,
+                  List.length_replicate]
+                omega
+              rw [hlen]
+              simpa [nSlots, List.append_assoc,
+                List.reverse_reverse, Nat.add_assoc]
+                using hsteps
+  | swap a ih =>
+      intro v h code pc stack frames hseg
+      cases ha : nEval fuel funcs env a with
+      | none => simp [nEval, ha] at h
+      | some w =>
+          cases w with
+          | int n => simp [nEval, ha] at h
+          | pair l r =>
+              simp only [nEval, ha] at h
+              injection h with h
+              subst h
+              have hpw : a.pairWidths =
+                  (l.shape.width, r.shape.width) := by
+                have hshape := nEval_shapeOf a
+                  (.pair l r) ha
+                simp [NExpr.pairWidths, hshape, NVal.shape]
+              have hcomp : compileN (.swap a) =
+                  compileN a ++
+                    (List.replicate
+                        (l.shape.width + r.shape.width)
+                        (.base .bind) ++
+                      (loadSeq l.shape.width
+                          r.shape.width ++
+                        (loadSeq 0 l.shape.width ++
+                          List.replicate
+                            (l.shape.width +
+                              r.shape.width)
+                            (.base .unbind)))) := by
+                simp [compileN, hpw]
+              rw [hcomp] at hseg
+              have hsegA : Seg code pc (compileN a) :=
+                hseg.append_left (compileN a)
+              have hsegRest := hseg.append_right
+                (List.replicate
+                    (l.shape.width + r.shape.width)
+                    (.base .bind) ++
+                  (loadSeq l.shape.width r.shape.width ++
+                    (loadSeq 0 l.shape.width ++
+                      List.replicate
+                        (l.shape.width + r.shape.width)
+                        (.base .unbind))))
+              have hsegBind : Seg code
+                  (pc + (compileN a).length)
+                  (List.replicate
+                    (l.shape.width + r.shape.width)
+                    (.base .bind)) :=
+                hsegRest.append_left _
+              have hsegRest2 := hsegRest.append_right
+                (loadSeq l.shape.width r.shape.width ++
+                  (loadSeq 0 l.shape.width ++
+                    List.replicate
+                      (l.shape.width + r.shape.width)
+                      (.base .unbind)))
+              have hsegLoadR : Seg code
+                  (pc + (compileN a).length +
+                    (l.shape.width + r.shape.width))
+                  (loadSeq l.shape.width
+                    r.shape.width) := by
+                have h := hsegRest2.append_left
+                  (loadSeq l.shape.width r.shape.width)
+                simpa [List.length_replicate] using h
+              have hsegRest3 := hsegRest2.append_right
+                (loadSeq 0 l.shape.width ++
+                  List.replicate
+                    (l.shape.width + r.shape.width)
+                    (.base .unbind))
+              have hsegLoadL : Seg code
+                  (pc + (compileN a).length +
+                    (l.shape.width + r.shape.width) +
+                    r.shape.width)
+                  (loadSeq 0 l.shape.width) := by
+                have h := hsegRest3.append_left
+                  (loadSeq 0 l.shape.width)
+                simpa [loadSeq_length, Nat.add_assoc]
+                  using h
+              have hsegUnbind : Seg code
+                  (pc + (compileN a).length +
+                    (l.shape.width + r.shape.width) +
+                    r.shape.width + l.shape.width)
+                  (List.replicate
+                    (l.shape.width + r.shape.width)
+                    (.base .unbind)) := by
+                have h := hsegRest3.append_right
+                  (List.replicate
+                    (l.shape.width + r.shape.width)
+                    (.base .unbind))
+                simpa [loadSeq_length, Nat.add_assoc]
+                  using h
+              -- The parked environment: left component
+              -- reversed above right reversed.
+              have hpark : (nSlots r ++ nSlots l).reverse =
+                  (nSlots l).reverse ++
+                    (nSlots r).reverse :=
+                List.reverse_append
+              have hlenPark :
+                  ((nSlots l).reverse ++
+                    (nSlots r).reverse).length =
+                    l.shape.width + r.shape.width := by
+                simp [nSlots_length l, nSlots_length r]
+              have hloadR :
+                  (((((nSlots l).reverse ++
+                      (nSlots r).reverse) ++ env).drop
+                    l.shape.width).take
+                      r.shape.width).reverse =
+                    nSlots r := by
+                have hdrop :
+                    ((nSlots l).reverse ++
+                      ((nSlots r).reverse ++ env)).drop
+                        l.shape.width =
+                      (nSlots r).reverse ++ env := by
+                  have hlen : (nSlots l).reverse.length =
+                      l.shape.width := by
+                    simp [nSlots_length l]
+                  rw [← hlen, List.drop_left]
+                rw [List.append_assoc, hdrop]
+                have htake :
+                    ((nSlots r).reverse ++ env).take
+                        r.shape.width =
+                      (nSlots r).reverse := by
+                  have hlen : (nSlots r).reverse.length =
+                      r.shape.width := by
+                    simp [nSlots_length r]
+                  rw [← hlen, List.take_left]
+                rw [htake, List.reverse_reverse]
+              have hloadL :
+                  (((((nSlots l).reverse ++
+                      (nSlots r).reverse) ++ env).drop
+                    0).take l.shape.width).reverse =
+                    nSlots l := by
+                simp only [List.drop_zero]
+                have htake :
+                    ((nSlots l).reverse ++
+                      ((nSlots r).reverse ++ env)).take
+                        l.shape.width =
+                      (nSlots l).reverse := by
+                  have hlen : (nSlots l).reverse.length =
+                      l.shape.width := by
+                    simp [nSlots_length l]
+                  rw [← hlen, List.take_left]
+                rw [List.append_assoc, htake,
+                  List.reverse_reverse]
+              have hbind := steps_binds
+                  (funcs := compileFuncs funcs)
+                (l.shape.width + r.shape.width)
+                (nSlots r ++ nSlots l)
+                (by simp [nSlots_length l,
+                  nSlots_length r, Nat.add_comm])
+                code (pc + (compileN a).length) env
+                stack frames hsegBind
+              have henv : (nSlots r ++ nSlots l).reverse ++
+                    env =
+                  ((nSlots l).reverse ++
+                    (nSlots r).reverse) ++ env := by
+                rw [hpark]
+              rw [henv] at hbind
+              have henvLen :
+                  (((nSlots l).reverse ++
+                      (nSlots r).reverse) ++
+                    env).length =
+                    (l.shape.width + r.shape.width) +
+                      env.length := by
+                simp [nSlots_length l, nSlots_length r,
+                  Nat.add_assoc]
+              have hloadRstep : CSteps
+                  (compileFuncs funcs)
+                  ⟨code,
+                    pc + (compileN a).length +
+                      (l.shape.width + r.shape.width),
+                    ((nSlots l).reverse ++
+                      (nSlots r).reverse) ++ env,
+                    stack, frames⟩
+                  ⟨code,
+                    pc + (compileN a).length +
+                      (l.shape.width + r.shape.width) +
+                      r.shape.width,
+                    ((nSlots l).reverse ++
+                      (nSlots r).reverse) ++ env,
+                    nSlots r ++ stack, frames⟩ := by
+                have hstep := steps_loadSeq
+                  (funcs := compileFuncs funcs)
+                  r.shape.width l.shape.width code
+                  (pc + (compileN a).length +
+                    (l.shape.width + r.shape.width))
+                  (((nSlots l).reverse ++
+                    (nSlots r).reverse) ++ env)
+                  stack frames (by rw [henvLen]; omega)
+                  hsegLoadR
+                rwa [hloadR] at hstep
+              have hloadLstep : CSteps
+                  (compileFuncs funcs)
+                  ⟨code,
+                    pc + (compileN a).length +
+                      (l.shape.width + r.shape.width) +
+                      r.shape.width,
+                    ((nSlots l).reverse ++
+                      (nSlots r).reverse) ++ env,
+                    nSlots r ++ stack, frames⟩
+                  ⟨code,
+                    pc + (compileN a).length +
+                      (l.shape.width + r.shape.width) +
+                      r.shape.width + l.shape.width,
+                    ((nSlots l).reverse ++
+                      (nSlots r).reverse) ++ env,
+                    nSlots l ++ (nSlots r ++ stack),
+                    frames⟩ := by
+                have hstep := steps_loadSeq
+                  (funcs := compileFuncs funcs)
+                  l.shape.width 0 code
+                  (pc + (compileN a).length +
+                    (l.shape.width + r.shape.width) +
+                    r.shape.width)
+                  (((nSlots l).reverse ++
+                    (nSlots r).reverse) ++ env)
+                  (nSlots r ++ stack) frames
+                  (by rw [henvLen]; omega) hsegLoadL
+                rwa [hloadL] at hstep
+              have hunbind : CSteps (compileFuncs funcs)
+                  ⟨code,
+                    pc + (compileN a).length +
+                      (l.shape.width + r.shape.width) +
+                      r.shape.width + l.shape.width,
+                    ((nSlots l).reverse ++
+                      (nSlots r).reverse) ++ env,
+                    nSlots l ++ (nSlots r ++ stack),
+                    frames⟩
+                  ⟨code,
+                    pc + (compileN a).length +
+                      (l.shape.width + r.shape.width) +
+                      r.shape.width + l.shape.width +
+                      (l.shape.width + r.shape.width),
+                    env,
+                    nSlots l ++ (nSlots r ++ stack),
+                    frames⟩ :=
+                steps_unbinds
+                  (funcs := compileFuncs funcs)
+                  (l.shape.width + r.shape.width)
+                  ((nSlots l).reverse ++
+                    (nSlots r).reverse)
+                  hlenPark code
+                  (pc + (compileN a).length +
+                    (l.shape.width + r.shape.width) +
+                    r.shape.width + l.shape.width)
+                  env (nSlots l ++ (nSlots r ++ stack))
+                  frames hsegUnbind
+              have hsteps := CSteps.trans
+                (ih (.pair l r) ha code pc stack frames
+                  hsegA)
+                (CSteps.trans hbind
+                  (CSteps.trans hloadRstep
+                    (CSteps.trans hloadLstep hunbind)))
+              have hlen : (compileN (.swap a)).length =
+                  (compileN a).length +
+                    (l.shape.width + r.shape.width) +
+                    r.shape.width + l.shape.width +
+                    (l.shape.width + r.shape.width) := by
+                simp only [hcomp, List.length_append,
+                  List.length_replicate, loadSeq_length]
+                omega
+              rw [hlen]
+              simpa [nSlots, List.append_assoc,
+                Nat.add_assoc] using hsteps
+
+/-- Whole-program form: the compiled nested aggregate
+    program steps to a halted state holding exactly
+    the source value's flattened slots. -/
+theorem compileN_program_halts {fuel : Nat}
+    {funcs : List CExpr} {env : List Int}
+    {a : NExpr} {v : NVal}
+    (h : nEval fuel funcs env a = some v) :
+    CSteps (compileFuncs funcs)
+      ⟨compileN a, 0, env, [], []⟩
+      ⟨compileN a, (compileN a).length, env,
+        nSlots v, []⟩ ∧
+    cStep (compileFuncs funcs)
+      ⟨compileN a, (compileN a).length, env,
+        nSlots v, []⟩ = none := by
+  constructor
+  · have hsteps := compileN_preserves a v h
+      (compileN a) 0 [] [] (Seg.self _)
+    simpa using hsteps
+  · simp [cStep]
+
+-- A nested pair `((fact 5, 7), (3, 4))`: construction,
+-- projection to a pair, projection inside that pair,
+-- and swap of pair components, source and machine
+-- agreeing via `compileN_program_halts`.
+example :
+    nEval 100 factFuncs []
+        (.mkPair
+          (.mkPair (.ofC (.call 0 (.lit 5)))
+            (.ofC (.base (.lit 7))))
+          (.mkPair (.ofC (.base (.lit 3)))
+            (.ofC (.base (.lit 4))))) =
+      some (.pair (.pair (.int 120) (.int 7))
+        (.pair (.int 3) (.int 4))) := by decide
+
+example :
+    nEval 100 factFuncs []
+        (.fst
+          (.mkPair
+            (.mkPair (.ofC (.call 0 (.lit 5)))
+              (.ofC (.base (.lit 7))))
+            (.mkPair (.ofC (.base (.lit 3)))
+              (.ofC (.base (.lit 4)))))) =
+      some (.pair (.int 120) (.int 7)) := by decide
+
+example :
+    nEval 100 factFuncs []
+        (.snd
+          (.fst
+            (.mkPair
+              (.mkPair (.ofC (.call 0 (.lit 5)))
+                (.ofC (.base (.lit 7))))
+              (.mkPair (.ofC (.base (.lit 3)))
+                (.ofC (.base (.lit 4))))))) =
+      some (.int 7) := by decide
+
+example :
+    nEval 100 factFuncs []
+        (.swap
+          (.mkPair
+            (.mkPair (.ofC (.call 0 (.lit 5)))
+              (.ofC (.base (.lit 7))))
+            (.mkPair (.ofC (.base (.lit 3)))
+              (.ofC (.base (.lit 4)))))) =
+      some (.pair (.pair (.int 3) (.int 4))
+        (.pair (.int 120) (.int 7))) := by decide
+
+example :
+    CSteps (compileFuncs factFuncs)
+      ⟨compileN
+          (.swap
+            (.mkPair
+              (.mkPair (.ofC (.call 0 (.lit 5)))
+                (.ofC (.base (.lit 7))))
+              (.mkPair (.ofC (.base (.lit 3)))
+                (.ofC (.base (.lit 4)))))),
+        0, [], [], []⟩
+      ⟨compileN
+          (.swap
+            (.mkPair
+              (.mkPair (.ofC (.call 0 (.lit 5)))
+                (.ofC (.base (.lit 7))))
+              (.mkPair (.ofC (.base (.lit 3)))
+                (.ofC (.base (.lit 4)))))),
+        (compileN
+          (.swap
+            (.mkPair
+              (.mkPair (.ofC (.call 0 (.lit 5)))
+                (.ofC (.base (.lit 7))))
+              (.mkPair (.ofC (.base (.lit 3)))
+                (.ofC (.base (.lit 4))))))).length,
+        [], [7, 120, 4, 3], []⟩ :=
+  (compileN_program_halts (fuel := 100)
+    (funcs := factFuncs) (env := [])
+    (a := .swap
+      (.mkPair
+        (.mkPair (.ofC (.call 0 (.lit 5)))
+          (.ofC (.base (.lit 7))))
+        (.mkPair (.ofC (.base (.lit 3)))
+          (.ofC (.base (.lit 4))))))
+    (v := .pair (.pair (.int 3) (.int 4))
+      (.pair (.int 120) (.int 7))) (by decide)).1
+
 end BackendControl
 
 end XPhageCore

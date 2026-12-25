@@ -693,9 +693,28 @@ What this is not:
   evaluates within its fuel (`compileA_preserves`;
   whole programs halt holding exactly the value's
   slots, `compileA_program_halts`; projection/swap
-  beta laws at source level). Flat pairs of
-  mathematical integers only: nested pairs, heap
-  aggregates, records and arrays are not modelled.
+  beta laws at source level). The nested-aggregate
+  layer on top of it mechanizes pairs of pairs at any
+  depth by flattening: a nested value occupies the
+  concatenation of its components' slots, its static
+  shape fixes every shuffle width at compile time
+  (`fst` drops the right component's slots, `snd`
+  parks and restores them through the environment,
+  `swap` parks every slot and reloads the components
+  in the other order with contiguous `load` ranges),
+  and shape soundness (`nEval_shapeOf`) ties the
+  compile-time widths to the run-time slot counts
+  (`nSlots_length`), proved for every nested
+  aggregate expression, function table, environment,
+  stack, frame stack and code placement whenever the
+  source evaluates within its fuel
+  (`compileN_preserves`; whole programs halt holding
+  exactly the value's flattened slots,
+  `compileN_program_halts`; projection/swap beta laws
+  for components of any shape). Nested pairs of
+  mathematical integers only, with static shapes:
+  heap aggregates, records, arrays and sums are not
+  modelled in this layer.
   Control flow beyond that
   fragment (multi-argument calls,
   closures, FFI, assembler encoding beyond relative
