@@ -1039,3 +1039,72 @@ pulse str_levenshtein(a: str, b: str) -> int {
     }
     return prev.get(m)
 }
+
+// ============================================================ StringBuilder
+//
+// Accumulate many pieces, then join once. Repeated `out = out + piece`
+// copies the whole prefix on every step (quadratic); a builder keeps
+// the pieces in a Vec and `sb_build` joins them in one pass, so the
+// total work is linear in the output size. This is the one canonical
+// way to assemble a large string incrementally (code generators,
+// serializers, report writers -- the self-hosted compiler among
+// them); `str_join` remains the one-shot form for a Vec already in
+// hand. Design follows the established builder pattern (Go's
+// strings.Builder, Rust's String::push_str): append-only, length
+// tracked in bytes, build does not consume the builder.
+
+forge StringBuilder {
+    parts: Vec<str>
+    total: int = 0
+}
+
+pulse sb_new() -> StringBuilder {
+    shadow parts: Vec<str> = spawn Vec<str> { }
+    return spawn StringBuilder { parts: parts, total: 0 }
+}
+
+// Append `s`. Empty pieces are dropped so the parts Vec stays small.
+pulse sb_push(b: mut_ref StringBuilder, s: str) {
+    if s.len() == 0 { return }
+    b.parts.push(s)
+    b.total = b.total + s.len()
+}
+
+pulse sb_push_char(b: mut_ref StringBuilder, c: char) {
+    sb_push(b, char_to_str(c))
+}
+
+pulse sb_push_int(b: mut_ref StringBuilder, v: int) {
+    sb_push(b, int_to_str(v))
+}
+
+pulse sb_push_bool(b: mut_ref StringBuilder, v: bool) {
+    sb_push(b, bool_to_str(v))
+}
+
+// Append `s` followed by a newline.
+pulse sb_push_line(b: mut_ref StringBuilder, s: str) {
+    sb_push(b, s)
+    sb_push(b, "\n")
+}
+
+// Total bytes accumulated so far (== sb_build(b).len()).
+pulse sb_len(b: ref StringBuilder) -> int {
+    return b.total
+}
+
+pulse sb_is_empty(b: ref StringBuilder) -> bool {
+    return b.total == 0
+}
+
+// Drop every piece; the builder is reusable afterwards.
+pulse sb_clear(b: mut_ref StringBuilder) {
+    b.parts.clear()
+    b.total = 0
+}
+
+// The accumulated string. Does not consume or clear the builder:
+// pushing more and building again yields the longer string.
+pulse sb_build(b: ref StringBuilder) -> str {
+    return str_join(b.parts, "")
+}
