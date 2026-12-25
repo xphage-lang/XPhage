@@ -2058,6 +2058,33 @@ Bentley, *Programming Pearls*, 1986, §2.3; Knuth,
 TAoCP vol. 3, §5.3.3. Not a whole-language claim,
 limitations stays, no `sorry`.
 
+## Algo stdlib: A* re-expansion
+
+The `AlgoAStarReopen` model mechanizes `graph_astar`'s
+actual process -- no closed set, stale heap entries
+skipped, every strict `g` improvement pushed -- for
+every edge list and every admissible heuristic with
+`h goal = 0`, including admissible-but-inconsistent
+heuristics under which a node is expanded, improved,
+and expanded again. The invariant is coverage: every
+finite `g` either has its exact frontier entry present
+or was expanded at that value, so every walk to the
+goal is shadowed by a frontier entry with `f` no larger
+than its cost (`cover_path`). For every fuel, if the
+process returns, a returned cost is an achievable walk
+cost no walk beats and a returned `none` means the goal
+is unreachable (`astarReopen_spec`). Honest scope:
+termination (a fuel bound) is not modelled, parent
+pointers and path reconstruction stay pinned by
+`check_algo_linkage.py` A* cases (including an
+inconsistent-heuristic case whose optimum needs a
+re-expansion), and `h goal = 0` is now stated in the
+surface contract -- admissibility alone allows
+`h goal < 0`, which understates the goal's `f`.
+Sources: Hart, Nilsson & Raphael, *IEEE Trans. SSC*
+4(2), 1968; Dechter & Pearl, *JACM* 32(3), 1985. Not a
+whole-language claim, limitations stays, no `sorry`.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",
@@ -2245,3 +2272,9 @@ limitations stays, no `sorry`.
   Transformation", *CGO* 2004 — the backend
   the LLVM corpus differential exercises; no
   code copied.
+- Dechter & Pearl, "Generalized Best-First Search
+  Strategies and the Optimality of A*", *Journal of the
+  ACM* 32(3), 1985 — admissible-but-inconsistent
+  heuristics and node re-expansion; the
+  `AlgoAStarReopen` core mechanizes the re-expansion
+  process in its own form, no code copied.

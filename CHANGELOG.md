@@ -25,6 +25,28 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: A* re-expansion ∀-theorem — an
+  `AlgoAStarReopen` model in
+  `tests/formal/lean/XPhageCore.lean` of `graph_astar`'s
+  actual process (no closed set, stale entries skipped,
+  strict `g` improvements pushed), proved for every edge
+  list and every admissible heuristic with `h goal = 0`,
+  including admissible-but-inconsistent heuristics where
+  a node is expanded, improved, and re-expanded: for
+  every fuel, a returned cost is an achievable walk cost
+  no walk beats and a returned `none` means the goal is
+  unreachable (`astarReopen_spec`, via the coverage
+  invariant `cover_path`). Termination (a fuel bound)
+  and parent reconstruction are not modelled; the exact
+  path stays pinned by `check_algo_linkage.py`, which
+  gains an inconsistent-heuristic re-expansion case.
+  The surface contract now states `heuristic[goal] == 0`
+  explicitly (admissibility alone allows a negative goal
+  entry, which understates the goal's `f`). Sources:
+  Hart, Nilsson & Raphael, *IEEE Trans. SSC* 4(2), 1968;
+  Dechter & Pearl, *JACM* 32(3), 1985. Not a
+  whole-language claim, limitations stays, no `sorry`.
+
 - Formal core: rotate and median ∀-theorems — an
   `AlgoRotateMedian` model in
   `tests/formal/lean/XPhageCore.lean` of

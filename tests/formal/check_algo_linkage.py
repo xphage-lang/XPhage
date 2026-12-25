@@ -27,7 +27,11 @@ intermediate-node loop -- table entries exactly the
 cheapest walks through intermediates below k, diagonal
 negativity matching negative cycles (AlgoFloyd) and the
 A* frontier under a consistent heuristic -- extract-min
-by f settling optimally (AlgoAStar) and the Bellman-Ford
+by f settling optimally (AlgoAStar) and the A*
+re-expansion process under a merely admissible heuristic
+with h[goal] = 0 -- stale-entry skip, improvement pushes,
+no closed set, returned cost optimal / none iff
+unreachable (AlgoAStarReopen) and the Bellman-Ford
 detection converse -- relaxable after n-1 rounds iff a
 reachable negative cycle (AlgoBFConverse), the heap
 drain / heap_sort sorted-permutation specification
@@ -475,6 +479,11 @@ ASTAR_CASES = [
     ([[(1, 1)], []], 0, 0, [0, 0]),                 # start is goal
     ([[(1, 1), (2, 1)], [(3, 1)], [(3, 1)], []],
      0, 3, [0, 0, 0, 0]),                           # tie, smaller node
+    ([[(1, 3), (2, 1)], [(3, 10)], [(1, 1)], []],
+     0, 3, [12, 0, 11, 0]),  # admissible, inconsistent:
+                             # node 1 expanded at g=3, improved
+                             # to g=2 via node 2, re-expanded;
+                             # optimal path 0 2 1 3, cost 12
 ]
 
 

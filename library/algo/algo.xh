@@ -807,7 +807,12 @@ pulse graph_floyd_warshall(wadj: ref Vec<Vec<(int, int)>>) -> Option<GraphAllPai
 // it must have one entry per node (a wrong length panics by
 // name) and, for the returned path to be a shortest one, must
 // never overestimate the true remaining cost (admissible --
-// the caller's responsibility, as in Hart/Nilsson/Raphael).
+// the caller's responsibility, as in Hart/Nilsson/Raphael),
+// with heuristic[goal] == 0: a negative goal entry would
+// understate the goal's f and could pop it before a cheaper
+// route is found.  An admissible but inconsistent heuristic
+// is fine -- there is no closed set, so a node improved
+// after expansion is pushed and expanded again.
 // Weights must be non-negative, like Dijkstra (a negative
 // weight panics by name); heuristic 0 everywhere is Dijkstra
 // with path reconstruction. Ties break toward smaller node ids.
