@@ -52,7 +52,8 @@ exercising algo_kmp_table / algo_kmp_search, graph_bfs,
 graph_topo_sort / graph_has_cycle, graph_scc,
 graph_dijkstra / graph_bellman_ford / graph_floyd_warshall /
 graph_astar, graph_kruskal / graph_prim and the min/max heap
-push/pop/heapify/heap_sort and lower/upper/count bound surface on a fixed case table, runs it with
+push/pop/heapify/heap_sort and lower/upper/count bound surface on a fixed case table plus a deterministic
+generated case family (below), runs it with
 the real compiler, and compares every line against an
 independent Python oracle written from the specification
 (naive longest-proper-border, naive occurrence scan, textbook
@@ -105,7 +106,29 @@ changed on either side alone fails.  Every run also self-tests the mismatch path
 one expected line is flipped in memory and the comparison
 must report a mismatch.
 
-Honest scope: the case table is finite; it ties the surface
+Generated axis: beyond the hand-written table, a
+seeded generator (own LCG, no library randomness, so
+every run is reproducible) appends generated cases on
+every axis above -- small-alphabet strings, directed
+graphs, weighted graphs (negative edges where the
+specification allows them; A* heuristics drawn between
+0 and the exact distance-to-goal, hence admissible
+with h[goal] = 0 and usually inconsistent), MST edge
+sets with self-loops/duplicates, and integer lists
+with duplicates and negatives.  The default seed is
+fixed for CI; XPHAGE_LINKAGE_SEED=<int> selects a
+different generated family, so the axis is a family
+of case tables rather than one table.  The generated
+cases are judged by the same independent oracles,
+including their specification assertions (topo/SCC/
+shortest-path/MST validation per case).  Source for
+the generated-testing shape: Claessen & Hughes,
+"QuickCheck: A Lightweight Tool for Random Testing
+of Haskell Programs", ICFP 2000, pp. 268-279; the
+generator and oracles here are this project's own,
+with no shrinking.
+
+Honest scope: each run is still finite; it ties the surface
 to the proved specification on these cases (overlapping
 matches, empty pattern, isolated node, duplicate edges,
 self-loop and prefix-hidden cycles, mutual cycles, SCCs
@@ -120,7 +143,8 @@ model on every input (translation-validation spirit: Pnueli,
 Siegel & Singerman, TACAS 1998).  No whole-language or
 Rust-level claim; the limitations section stays.
 
-Usage: XPHAGE=<compiler> python3 tests/formal/check_algo_linkage.py [repo-root]
+Usage: XPHAGE=<compiler> [XPHAGE_LINKAGE_SEED=<int>]
+       python3 tests/formal/check_algo_linkage.py [repo-root]
 Exit: 0 when every case agrees, 1 on any mismatch.
 """
 
@@ -660,6 +684,11 @@ def brute_min_forest_weight(n, edges, nodes=None):
     component).  Independent of any greedy algorithm."""
     from itertools import combinations
     cand = [(u, v, w) for u, v, w in edges if u != v]
+    if nodes is not None:
+        # Prim optimum is inside the start component only;
+        # negative edges elsewhere must not lower it.
+        cand = [(u, v, w) for u, v, w in cand
+                if u in nodes and v in nodes]
     if nodes is None:
         target = dsu_components(n, edges)
         # component identity up to relabelling: same partition
@@ -764,6 +793,156 @@ def oracle_prim(n, edges, start):
         brute_min_forest_weight(n, edges, nodes=comp), \
         (n, edges, start, out)
     return out
+
+
+
+# ------------------------------------------------------------------
+# Generated axis: deterministic seeded case family appended to
+# every hand-written table above.  Own LCG so the family is
+# reproducible across Python versions; XPHAGE_LINKAGE_SEED
+# selects a different family (default fixed for CI).
+# ------------------------------------------------------------------
+
+def _linkage_seed():
+    raw = os.environ.get("XPHAGE_LINKAGE_SEED", "20261225")
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"XPHAGE_LINKAGE_SEED not an integer: {raw!r}")
+        sys.exit(2)
+
+
+GENERATED_SEED = _linkage_seed()
+GENERATED_CASES = 0
+
+
+class _Gen:
+    """Small deterministic generator (Numerical Recipes LCG
+    constants); modulo bias is irrelevant for case shapes."""
+
+    def __init__(self, seed):
+        self.state = seed & 0x7FFFFFFF or 1
+
+    def next(self):
+        self.state = (1103515245 * self.state + 12345) & 0x7FFFFFFF
+        return self.state
+
+    def randint(self, lo, hi):
+        return lo + self.next() % (hi - lo + 1)
+
+    def chance(self, num, den):
+        return self.next() % den < num
+
+    def word(self, alphabet, lo, hi):
+        return "".join(alphabet[self.randint(0, len(alphabet) - 1)]
+                       for _ in range(self.randint(lo, hi)))
+
+    def ints(self, lo_len, hi_len, lo, hi):
+        return [self.randint(lo, hi)
+                for _ in range(self.randint(lo_len, hi_len))]
+
+    def graph(self, lo_n, hi_n, num, den):
+        n = self.randint(lo_n, hi_n)
+        return [[v for v in range(n) if self.chance(num, den)]
+                for _ in range(n)]
+
+    def wgraph(self, lo_n, hi_n, num, den, lo_w, hi_w):
+        n = self.randint(lo_n, hi_n)
+        return [[(v, self.randint(lo_w, hi_w))
+                 for v in range(n) if self.chance(num, den)]
+                for _ in range(n)]
+
+
+def _extend_generated_cases():
+    global GENERATED_CASES
+    g = _Gen(GENERATED_SEED)
+    added = 0
+
+    for _ in range(12):
+        PI_PATTERNS.append(g.word("abc", 1, 8)); added += 1
+    for _ in range(16):
+        KMP_CASES.append((g.word("ab", 0, 12),
+                          g.word("ab", 0, 5))); added += 1
+    for _ in range(12):
+        adj = g.graph(1, 7, 1, 3)
+        BFS_CASES.append((adj, g.randint(0, len(adj) - 1)))
+        added += 1
+    for _ in range(16):
+        TOPO_CASES.append(g.graph(0, 7, 1, 4)); added += 1
+    for _ in range(16):
+        SCC_CASES.append(g.graph(0, 7, 1, 3)); added += 1
+    for _ in range(12):
+        wadj = g.wgraph(1, 6, 1, 3, 0, 9)
+        DIJKSTRA_CASES.append((wadj, g.randint(0, len(wadj) - 1)))
+        added += 1
+    for _ in range(12):
+        wadj = g.wgraph(1, 6, 1, 3, -3, 6)
+        BF_CASES.append((wadj, g.randint(0, len(wadj) - 1)))
+        added += 1
+    for _ in range(8):
+        FLOYD_CASES.append(g.wgraph(0, 5, 1, 3, -3, 6))
+        added += 1
+    for _ in range(16):
+        wadj = g.wgraph(1, 6, 1, 3, 0, 9)
+        start = g.randint(0, len(wadj) - 1)
+        goal = g.randint(0, len(wadj) - 1)
+        # admissible by construction: 0 <= h[v] <= exact
+        # distance v -> goal (0 where unreachable, and
+        # h[goal] = 0); usually inconsistent.
+        heur = []
+        for v in range(len(wadj)):
+            exact = spec_dist(wadj, v)[goal]
+            heur.append(0 if exact is None
+                        else g.randint(0, exact))
+        ASTAR_CASES.append((wadj, start, goal, heur))
+        added += 1
+    for _ in range(10):
+        n = g.randint(0, 6)
+        edges = [(g.randint(0, n - 1), g.randint(0, n - 1),
+                  g.randint(-3, 9))
+                 for _ in range(g.randint(0, 9))] if n else []
+        KRUSKAL_CASES.append((n, edges)); added += 1
+    for _ in range(10):
+        n = g.randint(1, 6)
+        edges = [(g.randint(0, n - 1), g.randint(0, n - 1),
+                  g.randint(-3, 9))
+                 for _ in range(g.randint(0, 9))]
+        PRIM_CASES.append((n, edges, g.randint(0, n - 1)))
+        added += 1
+    for _ in range(10):
+        HEAP_CASES.append(g.ints(0, 9, -5, 9)); added += 1
+    for _ in range(10):
+        vals = sorted(g.ints(0, 9, -5, 9))
+        BOUND_CASES.append(
+            (vals, [g.randint(-6, 10) for _ in range(3)]))
+        added += 1
+    for _ in range(8):
+        vals = g.ints(0, 8, -5, 9)
+        windows = []
+        for _ in range(3):
+            lo = g.randint(0, len(vals))
+            windows.append((lo, g.randint(lo, len(vals))))
+        PREFIX_CASES.append((vals, windows)); added += 1
+    for _ in range(10):
+        EXTREMUM_CASES.append(g.ints(0, 9, -5, 9)); added += 1
+    for _ in range(10):
+        vals = g.ints(0, 9, -5, 9)
+        QUICKSELECT_CASES.append(
+            (vals, [g.randint(-1, len(vals)) for _ in range(3)]))
+        added += 1
+    for _ in range(12):
+        NEXTPERM_CASES.append(g.ints(0, 7, -2, 3)); added += 1
+    for _ in range(10):
+        ROTATE_CASES.append(
+            (g.ints(0, 8, -5, 9),
+             [g.randint(-10, 10) for _ in range(3)]))
+        added += 1
+    for _ in range(12):
+        MEDIAN_CASES.append(g.ints(0, 9, -5, 9)); added += 1
+    GENERATED_CASES = added
+
+
+_extend_generated_cases()
 
 
 def fmt(label, vals):
@@ -1199,6 +1378,8 @@ def main():
             print(f"  line counts: expected {len(expected)}, got {len(got)}")
         return 1
     print(f"algo linkage: {len(expected)} cases agree "
+          f"(generated x{GENERATED_CASES} seed "
+          f"{GENERATED_SEED}; "
           f"(pi x{len(PI_PATTERNS)}, kmp x{len(KMP_CASES)}, "
           f"bfs x{len(BFS_CASES)}, topo x{len(TOPO_CASES) * 2}, "
           f"scc x{len(SCC_CASES)}, "
