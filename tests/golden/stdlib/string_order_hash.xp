@@ -1,0 +1,69 @@
+~link "string"
+~link "collections"
+
+// str_compare / str_hash: the ordering + hashing primitives a
+// symbol table / interner needs. Expected values come from a
+// Python oracle (byte-wise compare; FNV-1a 64), not from the
+// compiler under test. Sorting/searching use the canonical
+// collections helpers -- vec_sorted, vec_sort_by, vec_binary_search
+// -- proving they already work on Vec<str> with str_compare as
+// the explicit comparator.
+
+pulse showi(label: str, v: int) { beam f"{label}={v}" }
+pulse showu(label: str, v: u64) { beam f"{label}={v}" }
+pulse showb(label: str, v: bool) { beam f"{label}={v}" }
+
+pulse main() {
+    showi("cmp_eq", str_compare("hello", "hello"))
+    showi("cmp_lt", str_compare("apple", "banana"))
+    showi("cmp_gt", str_compare("banana", "apple"))
+    showi("cmp_prefix_lt", str_compare("app", "apple"))
+    showi("cmp_prefix_gt", str_compare("apple", "app"))
+    showi("cmp_empty_lt", str_compare("", "a"))
+    showi("cmp_empty_gt", str_compare("a", ""))
+    showi("cmp_empty_eq", str_compare("", ""))
+    showi("cmp_case", str_compare("Z", "a"))
+    showi("cmp_numeric", str_compare("10", "2"))
+    showi("cmp_utf8", str_compare("é", "z"))
+    showi("cmp_utf8_mid", str_compare("héllo", "hello"))
+    showb("cmp_antisym", str_compare("fig", "pear") == 0 - str_compare("pear", "fig"))
+    showb("cmp_eq_iff_equal", (str_compare("main", "main") == 0) == ("main" == "main"))
+
+    showu("hash_empty", str_hash(""))
+    showu("hash_a", str_hash("a"))
+    showu("hash_hello", str_hash("hello"))
+    showu("hash_main", str_hash("main"))
+    showu("hash_pulse", str_hash("pulse"))
+    showu("hash_utf8", str_hash("héllo"))
+    showu("hash_foobar", str_hash("foobar"))
+    showu("hash_xphage", str_hash("xphage"))
+    showb("hash_deterministic", str_hash("intern") == str_hash("intern"))
+    showb("hash_distinguishes", str_hash("main") != str_hash("mian"))
+
+    // Interner-style bucket index: fixed seed, so stable across runs.
+    showu("bucket_main", str_hash("main") % 16u64)
+    showu("bucket_pulse", str_hash("pulse") % 16u64)
+    showu("bucket_atom", str_hash("atom") % 16u64)
+    showu("bucket_shadow", str_hash("shadow") % 16u64)
+    showu("bucket_forge", str_hash("forge") % 16u64)
+
+    atom words: Vec<str> = spawn Vec<str> { }
+    words.push("pear")
+    words.push("apple")
+    words.push("fig")
+    words.push("Apple")
+    words.push("")
+    words.push("banana")
+    atom sorted = vec_sorted(words)
+    beam "sorted=" + str_join(sorted, ",")
+    atom by_cmp = vec_sort_by(words, |a, b| str_compare(a, b))
+    beam "sort_by=" + str_join(by_cmp, ",")
+    showb("sort_agrees", str_join(sorted, ",") == str_join(by_cmp, ","))
+    showi("binsearch_fig", option_unwrap_or(vec_binary_search(sorted, "fig"), -1))
+    showi("binsearch_empty", option_unwrap_or(vec_binary_search(sorted, ""), -1))
+    showb("binsearch_miss", option_is_none(vec_binary_search(sorted, "ghost")))
+    atom lo: Option<str> = vec_min_by(words, |a, b| str_compare(a, b))
+    atom hi: Option<str> = vec_max_by(words, |a, b| str_compare(a, b))
+    beam "min_by=" + option_unwrap_or(lo, "?")
+    beam "max_by=" + option_unwrap_or(hi, "?")
+}
