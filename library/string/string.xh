@@ -1040,6 +1040,66 @@ pulse str_levenshtein(a: str, b: str) -> int {
     return prev.get(m)
 }
 
+// ============================================================ ordering and hashing
+//
+// The two primitives a symbol table / interner needs (the
+// self-hosted compiler among them): a total order on strings and
+// a stable hash. Sorting and searching themselves already have
+// canonical homes in `collections` (`vec_sorted`, `vec_sort_by`,
+// `vec_binary_search` all work on Vec<str>); `str_compare` is the
+// comparator to hand to `vec_sort_by` / `vec_min_by` /
+// `vec_max_by` when the ordering must be explicit at the call
+// site rather than the builtin `<`.
+
+// Lexicographic order over the UTF-8 BYTES: -1 when `a` sorts
+// before `b`, 0 when they are byte-identical, 1 when `a` sorts
+// after `b`. A strict prefix sorts before its extension ("app"
+// < "apple"). This is the Rust `str` Ord / Go `strings.Compare`
+// model; because UTF-8 preserves code-point order byte-wise, it
+// is also code-point order for valid UTF-8. It is NOT locale or
+// case-insensitive ordering: "Z" < "a", as in Rust and Go.
+pulse str_compare(a: str, b: str) -> int {
+    shadow n = a.len()
+    if b.len() < n { n = b.len() }
+    shadow i = 0
+    while i < n {
+        atom x = a.byte_at(i)
+        atom y = b.byte_at(i)
+        if x < y { return -1 }
+        if x > y { return 1 }
+        i += 1
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    return 0
+}
+
+// FNV-1a 64-bit hash of the UTF-8 bytes (Fowler/Noll/Vo):
+// start from the fixed offset basis 14695981039346656037
+// (0xcbf29ce484222325), then for each byte XOR it in and
+// multiply by the FNV prime 1099511628211 (0x100000001b3),
+// wrapping modulo 2^64 -- the same u64 wrapping arithmetic the
+// rest of the language uses, so the value is identical on every
+// backend, platform and run. The seed is FIXED on purpose: an
+// interner or on-disk symbol table needs the same hash tomorrow
+// as today, which a per-process randomized hash cannot give.
+// That also means it is NOT cryptographic and NOT hash-flooding
+// resistant: never use it for passwords, signatures, or
+// attacker-controlled keys in a table whose worst case matters
+// (that is `crypt` territory). Equal strings hash equal;
+// unequal strings may still collide, so a table must confirm
+// with `==` / `str_compare`, never with the hash alone. The
+// empty string hashes to the offset basis itself.
+pulse str_hash(s: str) -> u64 {
+    shadow h: u64 = 14695981039346656037u64
+    shadow i = 0
+    while i < s.len() {
+        h = (h ^ cast(s.byte_at(i), u64)) * 1099511628211u64
+        i += 1
+    }
+    return h
+}
+
 // ============================================================ StringBuilder
 //
 // Accumulate many pieces, then join once. Repeated `out = out + piece`
