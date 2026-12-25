@@ -8,18 +8,26 @@ sort soundness+completeness -- a returned order is a permutation
 with every edge pointing forward, and none iff a directed cycle
 exists (AlgoTopo) -- strongly connected components as
 mutual-reachability equivalence classes partitioning the nodes
-(AlgoSCC), and the heap array-layout invariant in both
+(AlgoSCC), the shortest-distance specification for
+Dijkstra/Bellman-Ford/Floyd-Warshall/A* (AlgoSP: finite entries
+are real walk costs, a stable table is at most every walk's
+cost, a reachable negative cycle keeps the table relaxable
+after every round count), and the heap array-layout invariant in both
 directions (AlgoHeapArr, bottom-up heapifyDir included) for
 functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program
 exercising algo_kmp_table / algo_kmp_search, graph_bfs,
-graph_topo_sort / graph_has_cycle, graph_scc and the min/max heap
+graph_topo_sort / graph_has_cycle, graph_scc,
+graph_dijkstra / graph_bellman_ford / graph_floyd_warshall /
+graph_astar and the min/max heap
 push/pop/heapify surface on a fixed case table, runs it with
 the real compiler, and compares every line against an
 independent Python oracle written from the specification
 (naive longest-proper-border, naive occurrence scan, textbook
-BFS queue, sorted drain) -- not from the surface algorithm;
+BFS queue, sorted drain, naive simple-path enumeration for
+shortest distances and negative-cycle detection) -- not from
+the surface algorithm;
 the exact heapify layout lines restate the heapify_dir loop
 itself (i = len/2, decrement, sift down), since the layout is
 the specification there, and the topo lines likewise restate
@@ -37,7 +45,19 @@ order the Lean model abstracts away, and the SCC oracle
 additionally validates the proved specification on every
 case: the component sets must equal the mutual-reachability
 equivalence classes computed independently, partitioning the
-nodes.  A case
+nodes.  The shortest-path lines are validated against the
+proved specification per case by naive enumeration of simple
+paths (valid when no negative cycle interferes): Dijkstra
+distances with the -1 unreachable sentinel, Bellman-Ford
+distances/reachability or none exactly when a negative simple
+cycle is reachable from the start, Floyd-Warshall rows equal
+to the per-source specification or none exactly when a
+negative simple cycle exists anywhere, and A* paths that are
+valid walks of optimal cost under an asserted-admissible
+heuristic (zero heuristic included, its cost checked against
+the Dijkstra distance); the exact A* path restates the surface
+tie discipline (f, then smaller node id) via a textbook heap,
+since the Lean model abstracts the frontier away.  A case
 changed on either side alone fails.  Every run also self-tests the mismatch path:
 one expected line is flipped in memory and the comparison
 must report a mismatch.
@@ -47,7 +67,9 @@ to the proved specification on these cases (overlapping
 matches, empty pattern, isolated node, duplicate edges,
 self-loop and prefix-hidden cycles, mutual cycles, SCCs
 joined by a bridge, duplicates and negatives
-in both heap directions), it is
+in both heap directions, zero-weight and tied shortest paths,
+negative edges, reachable and unreachable negative cycles,
+unreachable goals), it is
 not a proof that the surface refines the
 model on every input (translation-validation spirit: Pnueli,
 Siegel & Singerman, TACAS 1998).  No whole-language or
@@ -310,6 +332,164 @@ def oracle_heapify_layout(vals, largest):
     return a
 
 
+# weighted adjacency: rows of (neighbour, weight); node ids 0..n-1
+DIJKSTRA_CASES = [
+    ([[(1, 4), (2, 1)], [(3, 1)], [(1, 2), (3, 5)], [], []], 0),
+    ([[(1, 0), (2, 5)], [(2, 0)], []], 0),          # zero weights
+    ([[(1, 1), (2, 1)], [(3, 1)], [(3, 1)], []], 0),  # tie
+    ([[], [(0, 3)]], 0),                            # unreachable
+    ([[(0, 0), (1, 7), (1, 2)], []], 0),           # self-loop, dup
+]
+
+BF_CASES = [
+    ([[(1, 4), (2, 5)], [(2, -3)], [(3, 2)], []], 0),  # neg edge
+    ([[(1, 1)], [(2, -2)], [(1, 1)], []], 0),       # reachable neg cycle
+    ([[(1, 2)], [], [(3, -2)], [(2, 1)]], 0),       # unreachable neg cycle
+    ([[(0, -1), (1, 3)], []], 0),                   # neg self-loop
+    ([[(1, 1)], [(2, -1)], [(1, 1), (3, 4)], []], 0),  # zero cycle
+]
+
+FLOYD_CASES = [
+    [[(1, 4), (2, 1)], [(3, 1)], [(1, 2), (3, 5)], [], []],
+    [[(1, 3)], [(2, -2)], [(0, 4)]],                # neg edge, no neg cycle
+    [[(1, 1)], [(0, -3)]],                          # negative cycle
+    [[(1, 1)], [(0, -3)], []],                      # neg cycle + isolated
+    [],                                              # empty graph
+]
+
+# (wadj, start, goal, heuristic); heuristics admissible, asserted
+ASTAR_CASES = [
+    ([[(1, 4), (2, 1)], [(3, 1)], [(1, 2), (3, 5)], [], []],
+     0, 3, [4, 1, 3, 0, 0]),
+    ([[(1, 4), (2, 1)], [(3, 1)], [(1, 2), (3, 5)], [], []],
+     0, 3, [0, 0, 0, 0, 0]),                        # zero h = Dijkstra
+    ([[(1, 1)], [], []], 0, 2, [0, 0, 0]),          # unreachable goal
+    ([[(1, 1)], []], 0, 0, [0, 0]),                 # start is goal
+    ([[(1, 1), (2, 1)], [(3, 1)], [(3, 1)], []],
+     0, 3, [0, 0, 0, 0]),                           # tie, smaller node
+]
+
+
+def spec_dist(wadj, start):
+    """Naive specification: minimum cost over all simple paths
+    from start (DFS enumeration), None where unreachable.
+    Equals the shortest-walk distance whenever no negative
+    cycle is reachable, which the callers assert separately."""
+    n = len(wadj)
+    best = [None] * n
+
+    def dfs(u, cost, seen):
+        if best[u] is None or cost < best[u]:
+            best[u] = cost
+        for v, w in wadj[u]:
+            if v not in seen:
+                dfs(v, cost + w, seen | {v})
+
+    dfs(start, 0, {start})
+    return best
+
+
+def has_negative_cycle(wadj, sources):
+    """Independent check: a negative simple cycle reachable
+    from any of `sources`, by enumerating simple paths and
+    closing them back to their start node."""
+    n = len(wadj)
+    reach = set()
+    stack = list(sources)
+    while stack:
+        u = stack.pop()
+        if u not in reach:
+            reach.add(u)
+            stack.extend(v for v, _ in wadj[u])
+    for s in reach:
+        # simple paths s -> ... -> u, then an edge u -> s
+        def dfs(u, cost, seen):
+            for v, w in wadj[u]:
+                if v == s and cost + w < 0:
+                    return True
+                if v not in seen and dfs(v, cost + w, seen | {v}):
+                    return True
+            return False
+
+        if dfs(s, 0, {s}):
+            return True
+    return False
+
+
+def oracle_dijkstra(wadj, start):
+    assert all(w >= 0 for row in wadj for _, w in row)
+    return [-1 if d is None else d for d in spec_dist(wadj, start)]
+
+
+def oracle_bellman_ford(wadj, start):
+    """Distances with 'x' for unreachable, or None exactly when
+    a negative cycle is reachable from start (both directions
+    asserted against the enumeration oracle)."""
+    if has_negative_cycle(wadj, [start]):
+        return None
+    return ["x" if d is None else d for d in spec_dist(wadj, start)]
+
+
+def oracle_floyd(wadj):
+    """One row per source (per-source specification), or None
+    exactly when a negative cycle exists anywhere."""
+    if has_negative_cycle(wadj, list(range(len(wadj)))):
+        return None
+    return [["x" if d is None else d for d in spec_dist(wadj, i)]
+            for i in range(len(wadj))]
+
+
+def oracle_astar(wadj, start, goal, heur):
+    """Exact surface path via textbook heap (f, then node id),
+    validated against the proved specification: heuristic
+    admissible, path a valid walk, cost optimal by enumeration
+    (and, for zero heuristic, equal to the Dijkstra distance)."""
+    import heapq
+
+    assert all(w >= 0 for row in wadj for _, w in row)
+    for v in range(len(wadj)):
+        rest = spec_dist(wadj, v)[goal]
+        if rest is not None:
+            assert heur[v] <= rest, f"inadmissible h: {wadj} {heur}"
+    dist = spec_dist(wadj, start)[goal]
+    g = {start: 0}
+    parent = {start: -1}
+    heap = [(heur[start], start)]
+    path = None
+    while heap:
+        f, u = heapq.heappop(heap)
+        if g[u] + heur[u] != f:
+            continue
+        if u == goal:
+            path = []
+            cur = goal
+            while cur != -1:
+                path.append(cur)
+                cur = parent[cur]
+            path.reverse()
+            break
+        for v, w in wadj[u]:
+            ng = g[u] + w
+            if v not in g or ng < g[v]:
+                g[v] = ng
+                parent[v] = u
+                heapq.heappush(heap, (ng + heur[v], v))
+    if dist is None:
+        assert path is None, f"astar path to unreachable goal: {wadj}"
+        return None
+    assert path is not None and path[0] == start and path[-1] == goal
+    cost = 0
+    for a, b in zip(path, path[1:]):
+        ws = [w for v, w in wadj[a] if v == b]
+        assert ws, f"astar path uses non-edge {a}->{b}: {wadj}"
+        cost += min(ws)
+    assert cost == dist, f"astar cost {cost} != optimal {dist}: {wadj}"
+    if all(h == 0 for h in heur):
+        assert cost == oracle_dijkstra(wadj, start)[goal]
+    return path
+
+
+
 def fmt(label, vals):
     return label + "".join(f" {v}" for v in vals)
 
@@ -337,6 +517,25 @@ def expected_lines():
         else:
             lines.append(f"scc{idx} " + ";".join(
                 ",".join(str(x) for x in c) for c in comps))
+    for idx, (wadj, start) in enumerate(DIJKSTRA_CASES):
+        lines.append(fmt(f"dijkstra{idx}", oracle_dijkstra(wadj, start)))
+    for idx, (wadj, start) in enumerate(BF_CASES):
+        res = oracle_bellman_ford(wadj, start)
+        lines.append(f"bf{idx} none" if res is None
+                     else fmt(f"bf{idx}", res))
+    for idx, wadj in enumerate(FLOYD_CASES):
+        res = oracle_floyd(wadj)
+        if res is None:
+            lines.append(f"floyd{idx} none")
+        elif not res:
+            lines.append(f"floyd{idx} -")
+        else:
+            for i, row in enumerate(res):
+                lines.append(fmt(f"floyd{idx}_{i}", row))
+    for idx, (wadj, start, goal, heur) in enumerate(ASTAR_CASES):
+        path = oracle_astar(wadj, start, goal, heur)
+        lines.append(f"astar{idx} none" if path is None
+                     else fmt(f"astar{idx}", path))
     for idx, vals in enumerate(HEAP_CASES):
         lines.append(fmt(f"heapmin{idx}", sorted(vals)))
         lines.append(fmt(f"heapmax{idx}", sorted(vals, reverse=True)))
@@ -368,6 +567,54 @@ def gen_program():
     src.append("        }")
     src.append("    }")
     src.append("    beam line")
+    src.append("}")
+    src.append("pulse wadj_new(n: int) -> Vec<Vec<(int, int)>> {")
+    src.append("    shadow wadj: Vec<Vec<(int, int)>> = spawn Vec<Vec<(int, int)>> { }")
+    src.append("    for i in 0..n {")
+    src.append("        shadow row: Vec<(int, int)> = spawn Vec<(int, int)> { }")
+    src.append("        wadj.push(row)")
+    src.append("    }")
+    src.append("    return wadj")
+    src.append("}")
+    src.append("pulse wadj_add(wadj: mut_ref Vec<Vec<(int, int)>>, u: int, v: int, w: int) {")
+    src.append("    shadow row = wadj.get(u)")
+    src.append("    row.push((v, w))")
+    src.append("    wadj.set(u, row)")
+    src.append("}")
+    src.append("pulse show_dist(label: str, r: Option<GraphDistances>) {")
+    src.append("    probe r {")
+    src.append("        diverge Option.Some(sp) -> {")
+    src.append("            shadow line = label")
+    src.append("            for i in 0..sp.dist.len() {")
+    src.append("                if sp.reachable.get(i) {")
+    src.append('                    line = f"{line} {sp.dist.get(i)}"')
+    src.append("                } else {")
+    src.append('                    line = f"{line} x"')
+    src.append("                }")
+    src.append("            }")
+    src.append("            beam line")
+    src.append("        }")
+    src.append('        diverge Option.None -> beam f"{label} none"')
+    src.append("    }")
+    src.append("}")
+    src.append("pulse show_allpairs(label: str, r: Option<GraphAllPairs>) {")
+    src.append("    probe r {")
+    src.append("        diverge Option.Some(ap) -> {")
+    src.append("            if ap.dist.len() == 0 { beam f\"{label} -\" }")
+    src.append("            for i in 0..ap.dist.len() {")
+    src.append('                shadow line = f"{label}_{i}"')
+    src.append("                for j in 0..ap.dist.len() {")
+    src.append("                    if ap.reachable.get(i).get(j) {")
+    src.append('                        line = f"{line} {ap.dist.get(i).get(j)}"')
+    src.append("                    } else {")
+    src.append('                        line = f"{line} x"')
+    src.append("                    }")
+    src.append("                }")
+    src.append("                beam line")
+    src.append("            }")
+    src.append("        }")
+    src.append('        diverge Option.None -> beam f"{label} none"')
+    src.append("    }")
     src.append("}")
     src.append("pulse main() {")
     for pat in PI_PATTERNS:
@@ -404,6 +651,36 @@ def gen_program():
                 src.append(f"    sr{idx}_{u}.push({w})")
             src.append(f"    sadj{idx}.push(sr{idx}_{u})")
         src.append(f'    show_scc("scc{idx}", graph_scc(sadj{idx}))')
+    for idx, (wadj, start) in enumerate(DIJKSTRA_CASES):
+        src.append(f"    shadow dw{idx} = wadj_new({len(wadj)})")
+        for u, row in enumerate(wadj):
+            for v, w in row:
+                src.append(f"    wadj_add(dw{idx}, {u}, {v}, {w})")
+        src.append(f'    show_ints("dijkstra{idx}", graph_dijkstra(dw{idx}, {start}))')
+    for idx, (wadj, start) in enumerate(BF_CASES):
+        src.append(f"    shadow bw{idx} = wadj_new({len(wadj)})")
+        for u, row in enumerate(wadj):
+            for v, w in row:
+                src.append(f"    wadj_add(bw{idx}, {u}, {v}, {w})")
+        src.append(f'    show_dist("bf{idx}", graph_bellman_ford(bw{idx}, {start}))')
+    for idx, wadj in enumerate(FLOYD_CASES):
+        src.append(f"    shadow fw{idx} = wadj_new({len(wadj)})")
+        for u, row in enumerate(wadj):
+            for v, w in row:
+                src.append(f"    wadj_add(fw{idx}, {u}, {v}, {w})")
+        src.append(f'    show_allpairs("floyd{idx}", graph_floyd_warshall(fw{idx}))')
+    for idx, (wadj, start, goal, heur) in enumerate(ASTAR_CASES):
+        src.append(f"    shadow aw{idx} = wadj_new({len(wadj)})")
+        for u, row in enumerate(wadj):
+            for v, w in row:
+                src.append(f"    wadj_add(aw{idx}, {u}, {v}, {w})")
+        src.append(f"    shadow ah{idx}: Vec<int> = spawn Vec<int> {{ }}")
+        for h in heur:
+            src.append(f"    ah{idx}.push({h})")
+        src.append(f"    probe graph_astar(aw{idx}, {start}, {goal}, ah{idx}) {{")
+        src.append(f'        diverge Option.Some(path) -> show_ints("astar{idx}", path)')
+        src.append(f'        diverge Option.None -> beam "astar{idx} none"')
+        src.append("    }")
     for idx, vals in enumerate(HEAP_CASES):
         for kind, push, pop, heapify in [
             ("heapmin", "heap_push", "heap_pop", None),
@@ -481,6 +758,10 @@ def main():
           f"(pi x{len(PI_PATTERNS)}, kmp x{len(KMP_CASES)}, "
           f"bfs x{len(BFS_CASES)}, topo x{len(TOPO_CASES) * 2}, "
           f"scc x{len(SCC_CASES)}, "
+          f"dijkstra x{len(DIJKSTRA_CASES)}, "
+          f"bellman-ford x{len(BF_CASES)}, "
+          f"floyd x{len(FLOYD_CASES)}, "
+          f"astar x{len(ASTAR_CASES)}, "
           f"heap x{len(HEAP_CASES) * 6}); "
           "mismatch self-test caught")
     return 0

@@ -56734,4 +56734,551 @@ theorem parser_progress {fuel : Nat}
    fun _ _ h => parseStmtsF_progress h,
    fun _ _ h => parseDeclsF_progress h⟩
 
+/- ── Algo stdlib model: shortest paths ───────────────────────
+
+   Correspondence with `graph_dijkstra`, `graph_bellman_ford`,
+   `graph_floyd_warshall` and `graph_astar` in
+   library/algo/algo.xh.  The weighted adjacency rows
+   `wadj[u] = [(neighbour, weight), ...]` are flattened
+   row-major into one edge list `E`; `WPath E a b c k` is a
+   walk of `k` edges with total cost `c`, and `bf E s k` is
+   the distance table after `k` Bellman-Ford relaxation
+   rounds over `E` (`none` = not reached yet), each round a
+   left fold of single-edge relaxations -- the surface's
+   in-place row-by-row updates within a round, in the same
+   order.  The surface Bellman-Ford runs at most `n - 1`
+   rounds with an early stop on an unchanged round, so its
+   table is `bf E s k` for some `k ≤ n - 1`, and its
+   detection pass is exactly `Relaxable` below.  Proved for
+   every edge list: a finite entry is always the cost of a
+   real walk (`bf_achievable`); a walk of `k` edges bounds
+   the entry from round `k` on (`bf_le_of_path_rounds`); some
+   round reaches `v` iff a walk does (`bf_some_iff_path`,
+   `bf_none_of_no_path`); once no edge can improve the table
+   (`Stable`, the detection pass finding nothing) the table
+   is the shortest-distance specification -- achievable and
+   at most every walk's cost (`bf_stable_spec`); a reachable
+   negative cycle makes the entries unbounded below
+   (`bf_unbounded_of_negCycle`) and keeps the table relaxable
+   after every round count, so the surface detection pass
+   returns `none` (`relaxable_of_negCycle`).  NOT mechanized:
+   the converse detection direction (relaxable after `n - 1`
+   rounds, or stability by round `n - 1`, implies a negative
+   cycle / no negative cycle) rests on the simple-path length
+   bound; the Dijkstra/A* binary-heap frontiers, A* parent
+   reconstruction and the Floyd-Warshall intermediate-node
+   loop are likewise unmodelled.  Those parts are pinned by
+   tests/formal/check_algo_linkage.py against an independent
+   specification oracle.  Dijkstra/A*/Floyd enter as
+   specification corollaries of the same table: non-negative
+   weights make every finite distance non-negative, so
+   Dijkstra's `-1` unreachable sentinel cannot collide with
+   a real distance (`dijkstra_spec`; the surface panics by
+   name on a negative weight, on an out-of-range node, and
+   A* on a wrong-length heuristic -- those panics are
+   validity hypotheses here, not modelled); all-pairs is the
+   per-source specification row by row
+   (`allPairs_stable_spec`, negative cycle anywhere via
+   `relaxable_of_negCycle_anywhere`; the surface returns
+   `none` iff some diagonal entry goes negative); under an
+   admissible heuristic the start heuristic lower-bounds the
+   optimal goal distance and the goal entry is an achievable
+   cost no walk beats (`astar_spec`), heuristic `0`
+   everywhere being admissible under non-negative weights
+   (`admissible_zero_of_nonneg`) -- Dijkstra with path
+   reconstruction, as documented on the surface.  Sources:
+   Dijkstra, "A note on two problems in connexion with
+   graphs", Numerische Mathematik 1, 1959; Bellman, "On a
+   routing problem", Quarterly of Applied Mathematics
+   16(1), 1958, and Ford, "Network Flow Theory", RAND
+   P-923, 1956; Floyd, "Algorithm 97: Shortest path", CACM
+   5(6), 1962, and Warshall, "A theorem on boolean matrices",
+   JACM 9(1), 1962; Hart, Nilsson & Raphael, "A formal basis
+   for the heuristic determination of minimum cost paths",
+   IEEE Transactions on Systems Science and Cybernetics
+   4(2), 1968.  The model and proofs are this project's
+   own. -/
+
+namespace AlgoSP
+
+abbrev Edge := Nat × Nat × Int
+
+/-- Weighted path over an edge list: `WPath E a b c k` is a walk
+    from `a` to `b` using `k` edges of `E` with total cost `c`. -/
+inductive WPath (E : List Edge) : Nat → Nat → Int → Nat → Prop where
+  | refl (a : Nat) : WPath E a a 0 0
+  | step {a b c : Nat} {cost : Int} {k : Nat} {w : Int} :
+      WPath E a b cost k → (b, c, w) ∈ E →
+      WPath E a c (cost + w) (k + 1)
+
+theorem WPath.append {E : List Edge} {a b d : Nat}
+    {c₁ c₂ : Int} {k₁ k₂ : Nat}
+    (h₁ : WPath E a b c₁ k₁) (h₂ : WPath E b d c₂ k₂) :
+    WPath E a d (c₁ + c₂) (k₁ + k₂) := by
+  induction h₂ with
+  | refl => simpa using h₁
+  | step _ he ih =>
+      have h := WPath.step ih he
+      have hcost : ∀ x y : Int, c₁ + x + y = c₁ + (x + y) :=
+        fun x y => by omega
+      have hlen : ∀ x : Nat, k₁ + x + 1 = k₁ + (x + 1) :=
+        fun x => by omega
+      exact (hlen _) ▸ (hcost _ _) ▸ h
+
+def minOpt : Option Int → Option Int → Option Int
+  | none, b => b
+  | some x, none => some x
+  | some x, some y => some (min x y)
+
+theorem minOpt_eq_some {a b : Option Int} {z : Int}
+    (h : minOpt a b = some z) : a = some z ∨ b = some z := by
+  cases a with
+  | none => exact Or.inr h
+  | some x =>
+      cases b with
+      | none => exact Or.inl h
+      | some y =>
+          simp only [minOpt, Option.some.injEq] at h
+          rcases Int.le_total x y with hle | hle
+          · rw [Int.min_eq_left hle] at h; exact Or.inl (by rw [h])
+          · rw [Int.min_eq_right hle] at h; exact Or.inr (by rw [h])
+
+theorem minOpt_le_left {b : Option Int} {x : Int} :
+    ∃ z, minOpt (some x) b = some z ∧ z ≤ x := by
+  cases b with
+  | none => exact ⟨x, rfl, Int.le_refl x⟩
+  | some y =>
+      exact ⟨min x y, rfl, by omega⟩
+
+theorem minOpt_le_right {a : Option Int} {y : Int} :
+    ∃ z, minOpt a (some y) = some z ∧ z ≤ y := by
+  cases a with
+  | none => exact ⟨y, rfl, Int.le_refl y⟩
+  | some x =>
+      exact ⟨min x y, rfl, by omega⟩
+
+/-- One Bellman-Ford relaxation of a single edge against a
+    distance table `d` (`none` = not reached yet). -/
+def relaxEdge (d : Nat → Option Int) (e : Edge) : Nat → Option Int :=
+  fun v => if v = e.2.1 then
+    minOpt (d v) ((d e.1).map (· + e.2.2)) else d v
+
+/-- One full relaxation round over the edge list, in list order
+    (the surface relaxes row by row; order within a round does
+    not affect the specification proved below). -/
+def round (E : List Edge) (d : Nat → Option Int) : Nat → Option Int :=
+  E.foldl relaxEdge d
+
+def init (s : Nat) : Nat → Option Int :=
+  fun v => if v = s then some 0 else none
+
+/-- `bf E s k`: distances after `k` relaxation rounds. -/
+def bf (E : List Edge) (s : Nat) : Nat → Nat → Option Int
+  | 0 => init s
+  | k + 1 => round E (bf E s k)
+
+theorem relaxEdge_some {d : Nat → Option Int} {e : Edge}
+    {v : Nat} {z : Int} (h : relaxEdge d e v = some z) :
+    d v = some z ∨
+      (v = e.2.1 ∧ ∃ x, d e.1 = some x ∧ z = x + e.2.2) := by
+  unfold relaxEdge at h
+  by_cases hv : v = e.2.1
+  · rw [ite_eq_left hv] at h
+    rcases minOpt_eq_some h with h' | h'
+    · exact Or.inl h'
+    · refine Or.inr ⟨hv, ?_⟩
+      cases hd : d e.1 with
+      | none => simp [hd] at h'
+      | some x =>
+          simp [hd] at h'
+          exact ⟨x, rfl, h'.symm⟩
+  · rw [ite_eq_right hv] at h
+    exact Or.inl h
+
+theorem relaxEdge_le_of_some {d : Nat → Option Int} {e : Edge}
+    {v : Nat} {x : Int} (h : d v = some x) :
+    ∃ z, relaxEdge d e v = some z ∧ z ≤ x := by
+  unfold relaxEdge
+  by_cases hv : v = e.2.1
+  · rw [ite_eq_left hv, h]
+    exact minOpt_le_left
+  · rw [ite_eq_right hv]
+    exact ⟨x, h, Int.le_refl x⟩
+
+theorem relaxEdge_target_le {d : Nat → Option Int} {e : Edge}
+    {x : Int} (h : d e.1 = some x) :
+    ∃ z, relaxEdge d e e.2.1 = some z ∧ z ≤ x + e.2.2 := by
+  unfold relaxEdge
+  rw [ite_eq_left rfl]
+  have : (d e.1).map (· + e.2.2) = some (x + e.2.2) := by simp [h]
+  rw [this]
+  exact minOpt_le_right
+
+/-- A distance table is achievable when every finite entry is
+    the cost of an actual walk from `s`. -/
+def Achievable (E : List Edge) (s : Nat) (d : Nat → Option Int) : Prop :=
+  ∀ v z, d v = some z → ∃ k, WPath E s v z k
+
+theorem foldl_relax_achievable {E : List Edge} {s : Nat} :
+    ∀ (L : List Edge) (d : Nat → Option Int),
+      (∀ e ∈ L, e ∈ E) → Achievable E s d →
+      Achievable E s (L.foldl relaxEdge d) := by
+  intro L
+  induction L with
+  | nil => intro d _ h; exact h
+  | cons e L ih =>
+      intro d hL hach
+      apply ih _ (fun f hf => hL f (List.mem_cons_of_mem e hf))
+      intro v z hz
+      rcases relaxEdge_some hz with h' | ⟨rfl, x, hx, rfl⟩
+      · exact hach v z h'
+      · obtain ⟨k, hk⟩ := hach e.1 x hx
+        exact ⟨k + 1, WPath.step hk (hL e List.mem_cons_self)⟩
+
+theorem foldl_relax_le {v : Nat} :
+    ∀ (L : List Edge) (d : Nat → Option Int) (x : Int),
+      d v = some x →
+      ∃ z, (L.foldl relaxEdge d) v = some z ∧ z ≤ x := by
+  intro L
+  induction L with
+  | nil => intro d x h; exact ⟨x, h, Int.le_refl x⟩
+  | cons e L ih =>
+      intro d x h
+      obtain ⟨z, hz, hle⟩ := relaxEdge_le_of_some (e := e) h
+      obtain ⟨z', hz', hle'⟩ := ih (relaxEdge d e) z hz
+      exact ⟨z', hz', Int.le_trans hle' hle⟩
+
+theorem foldl_relax_edge_le {e : Edge} :
+    ∀ (L : List Edge) (d : Nat → Option Int) (x : Int),
+      e ∈ L → d e.1 = some x →
+      ∃ z, (L.foldl relaxEdge d) e.2.1 = some z ∧ z ≤ x + e.2.2 := by
+  intro L
+  induction L with
+  | nil => intro d x hmem; simp at hmem
+  | cons f L ih =>
+      intro d x hmem h
+      rcases List.mem_cons.mp hmem with rfl | hmem
+      · obtain ⟨z, hz, hle⟩ := relaxEdge_target_le h
+        obtain ⟨z', hz', hle'⟩ := foldl_relax_le L (relaxEdge d e) z hz
+        exact ⟨z', hz', Int.le_trans hle' hle⟩
+      · obtain ⟨z, hz, hle⟩ := relaxEdge_le_of_some (e := f) h
+        obtain ⟨z', hz', hle'⟩ := ih (relaxEdge d f) z hmem hz
+        exact ⟨z', hz', by omega⟩
+
+theorem bf_achievable (E : List Edge) (s : Nat) :
+    ∀ k, Achievable E s (bf E s k) := by
+  intro k
+  induction k with
+  | zero =>
+      intro v z hz
+      simp only [bf, init] at hz
+      by_cases hv : v = s
+      · rw [ite_eq_left hv] at hz
+        injection hz with hz
+        exact ⟨0, by rw [hv, ← hz]; exact WPath.refl s⟩
+      · rw [ite_eq_right hv] at hz
+        simp at hz
+  | succ k ih =>
+      exact foldl_relax_achievable E (bf E s k)
+        (fun e he => he) ih
+
+theorem bf_le_of_path {E : List Edge} {s v : Nat} {c : Int} {k : Nat}
+    (h : WPath E s v c k) :
+    ∃ z, bf E s k v = some z ∧ z ≤ c := by
+  induction h with
+  | refl =>
+      exact ⟨0, by simp [bf, init], Int.le_refl 0⟩
+  | step _ he ih =>
+      obtain ⟨z, hz, hle⟩ := ih
+      obtain ⟨z', hz', hle'⟩ :=
+        foldl_relax_edge_le E (bf E s _) z he hz
+      exact ⟨z', hz', by dsimp only at hle'; omega⟩
+
+theorem bf_mono_le {E : List Edge} {s v : Nat} {x : Int} {k m : Nat}
+    (h : bf E s k v = some x) (hkm : k ≤ m) :
+    ∃ z, bf E s m v = some z ∧ z ≤ x := by
+  obtain ⟨t, rfl⟩ := Nat.le.dest hkm
+  clear hkm
+  induction t with
+  | zero => simpa using ⟨x, h, Int.le_refl x⟩
+  | succ t ih =>
+      obtain ⟨z, hz, hle⟩ := ih
+      have hstep : bf E s (k + (t + 1)) =
+          round E (bf E s (k + t)) := by
+        rw [show k + (t + 1) = (k + t) + 1 from by omega]
+        rfl
+      rw [hstep]
+      obtain ⟨z', hz', hle'⟩ := foldl_relax_le E (bf E s (k + t)) z hz
+      exact ⟨z', hz', Int.le_trans hle' hle⟩
+
+theorem bf_le_of_path_rounds {E : List Edge} {s v : Nat}
+    {c : Int} {k m : Nat} (h : WPath E s v c k) (hkm : k ≤ m) :
+    ∃ z, bf E s m v = some z ∧ z ≤ c := by
+  obtain ⟨z, hz, hle⟩ := bf_le_of_path h
+  obtain ⟨z', hz', hle'⟩ := bf_mono_le hz hkm
+  exact ⟨z', hz', Int.le_trans hle' hle⟩
+
+/-- Reachability characterisation: some round count reaches `v`
+    iff a walk from `s` to `v` exists.  In particular a `none`
+    at every round count means unreachable, and a finite entry
+    is always the cost of a real walk (`bf_achievable`). -/
+theorem bf_some_iff_path {E : List Edge} {s v : Nat} :
+    (∃ m z, bf E s m v = some z) ↔ ∃ c k, WPath E s v c k := by
+  constructor
+  · rintro ⟨m, z, hz⟩
+    obtain ⟨k, hk⟩ := bf_achievable E s m v z hz
+    exact ⟨z, k, hk⟩
+  · rintro ⟨c, k, hk⟩
+    obtain ⟨z, hz, _⟩ := bf_le_of_path hk
+    exact ⟨k, z, hz⟩
+
+theorem bf_none_of_no_path {E : List Edge} {s v : Nat}
+    (h : ∀ c k, ¬ WPath E s v c k) (m : Nat) :
+    bf E s m v = none := by
+  cases hbf : bf E s m v with
+  | none => rfl
+  | some z =>
+      obtain ⟨k, hk⟩ := bf_achievable E s m v z hbf
+      exact absurd hk (h z k)
+
+/-- No edge can improve the table: the surface's early-stop /
+    detection-pass condition, as a specification. -/
+def Stable (E : List Edge) (d : Nat → Option Int) : Prop :=
+  ∀ e ∈ E, ∀ x, d e.1 = some x →
+    ∃ z, d e.2.1 = some z ∧ z ≤ x + e.2.2
+
+/-- Some edge can still improve the table (target unreached, or
+    strictly cheaper via this edge): exactly what the surface
+    detection pass looks for after its rounds. -/
+def Relaxable (E : List Edge) (d : Nat → Option Int) : Prop :=
+  ∃ e ∈ E, ∃ x, d e.1 = some x ∧
+    ∀ z, d e.2.1 = some z → x + e.2.2 < z
+
+theorem stable_of_not_relaxable {E : List Edge} {d : Nat → Option Int}
+    (h : ¬ Relaxable E d) : Stable E d := by
+  intro e he x hx
+  cases hd : d e.2.1 with
+  | none =>
+      exfalso
+      apply h
+      exact ⟨e, he, x, hx, fun z hz => by rw [hd] at hz; simp at hz⟩
+  | some z =>
+      by_cases hle : z ≤ x + e.2.2
+      · exact ⟨z, rfl, hle⟩
+      · exfalso
+        apply h
+        refine ⟨e, he, x, hx, fun z' hz' => ?_⟩
+        rw [hd] at hz'
+        injection hz' with hz'
+        omega
+
+theorem stable_le_path {E : List Edge} {d : Nat → Option Int}
+    {s v : Nat} {c : Int} {k : Nat} {ds : Int}
+    (hstable : Stable E d) (hs : d s = some ds)
+    (h : WPath E s v c k) :
+    ∃ z, d v = some z ∧ z ≤ ds + c := by
+  induction h with
+  | refl => exact ⟨ds, hs, by simp⟩
+  | step _ he ih =>
+      obtain ⟨z, hz, hle⟩ := ih
+      obtain ⟨z', hz', hle'⟩ := hstable _ he z hz
+      exact ⟨z', hz', by dsimp only at hle'; omega⟩
+
+/-- The shortest-distance specification, once the table is
+    stable: every finite entry is the cost of a real walk, and
+    it is at most the cost of every walk to that node.  This is
+    the optimality statement for Bellman-Ford (and, under
+    non-negative weights, for Dijkstra; see below). -/
+theorem bf_stable_spec {E : List Edge} {s : Nat} {k : Nat}
+    (hstable : Stable E (bf E s k)) :
+    (∀ v z, bf E s k v = some z → ∃ len, WPath E s v z len) ∧
+    (∀ v c len, WPath E s v c len →
+      ∃ z, bf E s k v = some z ∧ z ≤ c) := by
+  refine ⟨fun v z hz => bf_achievable E s k v z hz, ?_⟩
+  intro v c len hpath
+  obtain ⟨ds, hds, hdsle⟩ :=
+    bf_le_of_path_rounds (E := E) (WPath.refl s) (Nat.zero_le k)
+  obtain ⟨z, hz, hle⟩ := stable_le_path hstable hds hpath
+  exact ⟨z, hz, by omega⟩
+
+/-- A negative-weight cycle reachable from `s`: a walk from `s`
+    to some `u` on a negative closed walk. -/
+def NegCycleFrom (E : List Edge) (s : Nat) : Prop :=
+  ∃ u c₁ k₁ cyc k₂,
+    WPath E s u c₁ k₁ ∧ WPath E u u cyc k₂ ∧ cyc < 0
+
+theorem path_iter_cycle {E : List Edge} {s u : Nat}
+    {c₁ cyc : Int} {k₁ k₂ : Nat}
+    (h₁ : WPath E s u c₁ k₁) (h₂ : WPath E u u cyc k₂) :
+    ∀ m : Nat, WPath E s u (c₁ + (m : Int) * cyc) (k₁ + m * k₂) := by
+  intro m
+  induction m with
+  | zero => simpa using h₁
+  | succ m ih =>
+      have h := ih.append h₂
+      have hcast : ((m + 1 : Nat) : Int) = (m : Int) + 1 := by simp
+      have hcost : c₁ + (m : Int) * cyc + cyc =
+          c₁ + ((m + 1 : Nat) : Int) * cyc := by
+        rw [hcast, Int.add_mul, Int.one_mul]; omega
+      have hlen : k₁ + m * k₂ + k₂ = k₁ + (m + 1) * k₂ := by
+        rw [Nat.add_mul, Nat.one_mul]; omega
+      exact hlen ▸ hcost ▸ h
+
+theorem exists_iter_lt {c₁ cyc B : Int} (hcyc : cyc < 0) :
+    ∃ m : Nat, c₁ + (m : Int) * cyc < B := by
+  refine ⟨Int.toNat (c₁ - B + 1), ?_⟩
+  have hm : (Int.toNat (c₁ - B + 1) : Int) ≥ c₁ - B + 1 := by omega
+  have hm0 : (0 : Int) ≤ (Int.toNat (c₁ - B + 1) : Int) := by omega
+  have hmul : (Int.toNat (c₁ - B + 1) : Int) * cyc ≤
+      (Int.toNat (c₁ - B + 1) : Int) * (-1) :=
+    Int.mul_le_mul_of_nonneg_left (by omega) hm0
+  omega
+
+/-- With a reachable negative cycle the model distances are
+    unbounded below: enough rounds beat any bound. -/
+theorem bf_unbounded_of_negCycle {E : List Edge} {s : Nat}
+    (h : NegCycleFrom E s) :
+    ∃ u, ∀ B : Int, ∃ m z, bf E s m u = some z ∧ z < B := by
+  obtain ⟨u, c₁, k₁, cyc, k₂, h₁, h₂, hcyc⟩ := h
+  refine ⟨u, fun B => ?_⟩
+  obtain ⟨m, hm⟩ := exists_iter_lt (c₁ := c₁) (B := B) hcyc
+  obtain ⟨z, hz, hle⟩ := bf_le_of_path (path_iter_cycle h₁ h₂ m)
+  exact ⟨k₁ + m * k₂, z, hz, by omega⟩
+
+/-- Detection completeness: with a reachable negative cycle the
+    table is still relaxable after *every* round count, in
+    particular after the surface's `n - 1` rounds (and its
+    early stop can never fire), so the surface detection pass
+    returns `none`.  The converse -- relaxable after `n - 1`
+    rounds implies a negative cycle -- needs the simple-path
+    length bound and is not mechanized here; it is pinned by
+    the linkage cases instead. -/
+theorem relaxable_of_negCycle {E : List Edge} {s : Nat}
+    (h : NegCycleFrom E s) (k : Nat) :
+    Relaxable E (bf E s k) := by
+  obtain ⟨u, c₁, k₁, cyc, k₂, h₁, h₂, hcyc⟩ := h
+  by_cases hnot : Relaxable E (bf E s k)
+  · exact hnot
+  exfalso
+  have hstable := stable_of_not_relaxable hnot
+  obtain ⟨z, hz, -⟩ := (bf_stable_spec hstable).2 u c₁ k₁ h₁
+  obtain ⟨m, hm⟩ := exists_iter_lt (c₁ := c₁) (B := z) hcyc
+  obtain ⟨z', hz', hle'⟩ :=
+    (bf_stable_spec hstable).2 u _ _ (path_iter_cycle h₁ h₂ m)
+  rw [hz] at hz'
+  injection hz' with hz'
+  omega
+
+theorem path_cost_nonneg {E : List Edge}
+    (hnn : ∀ e ∈ E, 0 ≤ e.2.2) {a b : Nat} {c : Int} {k : Nat}
+    (h : WPath E a b c k) : 0 ≤ c := by
+  induction h with
+  | refl => exact Int.le_refl 0
+  | step _ he ih =>
+      have hw := hnn _ he
+      dsimp only at hw
+      omega
+
+/-- Dijkstra corollary: under non-negative weights (the surface
+    panics on a negative weight instead of answering) every
+    finite model distance is non-negative -- so the surface's
+    `-1` unreachable sentinel can never collide with a real
+    distance -- and stability gives the same achievable +
+    optimal specification as Bellman-Ford. -/
+theorem dijkstra_spec {E : List Edge} {s : Nat} {k : Nat}
+    (hnn : ∀ e ∈ E, 0 ≤ e.2.2)
+    (hstable : Stable E (bf E s k)) :
+    (∀ v z, bf E s k v = some z →
+      (∃ len, WPath E s v z len) ∧ 0 ≤ z) ∧
+    (∀ v c len, WPath E s v c len →
+      ∃ z, bf E s k v = some z ∧ z ≤ c) ∧
+    (∀ v, (∀ c len, ¬ WPath E s v c len) → bf E s k v = none) := by
+  obtain ⟨hach, hopt⟩ := bf_stable_spec hstable
+  refine ⟨fun v z hz => ⟨hach v z hz, ?_⟩, hopt,
+    fun v hv => bf_none_of_no_path hv k⟩
+  obtain ⟨len, hlen⟩ := hach v z hz
+  exact path_cost_nonneg hnn hlen
+
+/-- All-pairs as per-source specification: the Floyd-Warshall
+    surface result must agree, entry by entry, with the
+    single-source specification from each row's source.  The
+    surface `k`-loop itself is not modelled; the linkage cases
+    pin the agreement (including `none` on a negative cycle
+    anywhere, whose model side is `relaxable_of_negCycle`
+    applied at a node on the cycle). -/
+def allPairs (E : List Edge) (k i j : Nat) : Option Int :=
+  bf E i k j
+
+theorem allPairs_stable_spec {E : List Edge} {k : Nat}
+    (hstable : ∀ i, Stable E (bf E i k)) (i : Nat) :
+    (∀ j z, allPairs E k i j = some z →
+      ∃ len, WPath E i j z len) ∧
+    (∀ j c len, WPath E i j c len →
+      ∃ z, allPairs E k i j = some z ∧ z ≤ c) :=
+  bf_stable_spec (hstable i)
+
+theorem relaxable_of_negCycle_anywhere {E : List Edge} {u : Nat}
+    {cyc : Int} {k₂ : Nat}
+    (h₂ : WPath E u u cyc k₂) (hcyc : cyc < 0) (k : Nat) :
+    Relaxable E (bf E u k) :=
+  relaxable_of_negCycle ⟨u, 0, 0, cyc, k₂, WPath.refl u, h₂, hcyc⟩ k
+
+/-- Admissible heuristic: never overestimates the true remaining
+    cost to the goal (the caller's responsibility on the
+    surface, as in Hart/Nilsson/Raphael). -/
+def Admissible (E : List Edge) (h : Nat → Int) (goal : Nat) : Prop :=
+  ∀ v c k, WPath E v goal c k → h v ≤ c
+
+theorem admissible_zero_of_nonneg {E : List Edge} {goal : Nat}
+    (hnn : ∀ e ∈ E, 0 ≤ e.2.2) :
+    Admissible E (fun _ => 0) goal :=
+  fun _v _c _k hpath => path_cost_nonneg hnn hpath
+
+/-- A* specification corollary: under an admissible heuristic
+    the heuristic at the start lower-bounds the optimal
+    distance, and a stable table's goal entry is an achievable
+    walk cost no walk beats -- so a returned shortest path
+    (the surface reconstructs one; path reconstruction and the
+    heap frontier are not modelled, linkage-pinned instead)
+    has cost exactly that entry.  Heuristic `0` everywhere is
+    admissible under non-negative weights
+    (`admissible_zero_of_nonneg`): Dijkstra with path
+    reconstruction, as documented on the surface. -/
+theorem astar_spec {E : List Edge} {s goal : Nat} {k : Nat}
+    {h : Nat → Int} (hadm : Admissible E h goal)
+    (hstable : Stable E (bf E s k))
+    {z : Int} (hz : bf E s k goal = some z) :
+    h s ≤ z ∧ (∃ len, WPath E s goal z len) ∧
+    (∀ c len, WPath E s goal c len → z ≤ c) := by
+  obtain ⟨hach, hopt⟩ := bf_stable_spec hstable
+  obtain ⟨len, hlen⟩ := hach goal z hz
+  refine ⟨hadm s z len hlen, ⟨len, hlen⟩, fun c len' hpath => ?_⟩
+  obtain ⟨z', hz', hle'⟩ := hopt goal c len' hpath
+  rw [hz] at hz'
+  injection hz' with hz'
+  omega
+
+-- Golden graph: 0→1 (4), 0→2 (1), 2→1 (2), 1→3 (1), 2→3 (5);
+-- node 4 isolated.  Shortest 0→3 is 0→2→1→3, cost 4.
+def goldenEdges : List Edge :=
+  [(0, 1, 4), (0, 2, 1), (2, 1, 2), (1, 3, 1), (2, 3, 5)]
+
+example : bf goldenEdges 0 3 3 = some 4 := by decide
+example : bf goldenEdges 0 3 1 = some 3 := by decide
+example : bf goldenEdges 0 3 4 = none := by decide
+example : Stable goldenEdges (bf goldenEdges 0 3) := by
+  have d0 : bf goldenEdges 0 3 0 = some 0 := by decide
+  have d1 : bf goldenEdges 0 3 1 = some 3 := by decide
+  have d2 : bf goldenEdges 0 3 2 = some 1 := by decide
+  have d3 : bf goldenEdges 0 3 3 = some 4 := by decide
+  intro e he x hx
+  simp only [goldenEdges, List.mem_cons, List.not_mem_nil,
+    or_false] at he
+  rcases he with rfl | rfl | rfl | rfl | rfl <;>
+    dsimp only at hx ⊢ <;>
+    simp only [d0, d1, d2, d3, Option.some.injEq] at hx ⊢ <;>
+    exact ⟨_, rfl, by omega⟩
+
+end AlgoSP
+
 end XPhageCore

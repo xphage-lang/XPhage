@@ -25,6 +25,54 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: shortest-path ∀-theorems — an `AlgoSP`
+  model in `tests/formal/lean/XPhageCore.lean` of
+  `graph_dijkstra` / `graph_bellman_ford` /
+  `graph_floyd_warshall` / `graph_astar`: weighted walks
+  (`WPath`, edge count and total cost) over the row-major
+  flattened edge list, and Bellman-Ford relaxation rounds
+  (`bf`, a left fold of single-edge relaxations, matching
+  the surface's in-place row-by-row updates; its table is
+  `bf E s k` for some `k ≤ n - 1`). Proved for every edge
+  list: a finite entry is the cost of a real walk
+  (`bf_achievable`), a `k`-edge walk bounds the entry from
+  round `k` on (`bf_le_of_path_rounds`), some round reaches
+  a node iff a walk does (`bf_some_iff_path`), and once no
+  edge can improve the table (`Stable` — the surface
+  detection pass finding nothing) it is the
+  shortest-distance specification, achievable and at most
+  every walk's cost (`bf_stable_spec`). A reachable
+  negative cycle makes entries unbounded below and keeps
+  the table relaxable after every round count, so the
+  surface detection pass returns `none`
+  (`bf_unbounded_of_negCycle`, `relaxable_of_negCycle`;
+  Dijkstra 1959, Bellman 1958 / Ford 1956, Floyd 1962 /
+  Warshall 1962, Hart–Nilsson–Raphael 1968).
+  Dijkstra/A*/Floyd are specification corollaries:
+  non-negative weights make finite distances non-negative,
+  so the `-1` unreachable sentinel cannot collide
+  (`dijkstra_spec`), all-pairs is the per-source
+  specification row by row (`allPairs_stable_spec`), and
+  under an admissible heuristic the start heuristic
+  lower-bounds the optimal goal distance, zero heuristic
+  included (`astar_spec`,
+  `admissible_zero_of_nonneg`). Honest scope: the converse
+  detection direction (relaxable after `n - 1` rounds
+  implies a negative cycle) rests on the simple-path
+  length bound and is not mechanized; the Dijkstra/A*
+  heap frontiers, A* path reconstruction, the
+  Floyd-Warshall intermediate-node loop and the named
+  panics (negative weight, out-of-range node, wrong-length
+  heuristic) are likewise unmodelled.
+  `tests/formal/check_algo_linkage.py` now also compares
+  exact surface Dijkstra/Bellman-Ford/Floyd/A* lines
+  against a naive simple-path-enumeration oracle validating
+  the proved specification per case (zero weights, ties,
+  unreachable nodes/goals, negative edges, reachable and
+  unreachable negative cycles, zero heuristic equalling
+  the Dijkstra cost). MST model remains open. Not a
+  whole-language claim, limitations stays, no `sorry`.
+
 - Formal core: strongly connected components ∀-theorems —
   an `AlgoSCC` model in `tests/formal/lean/XPhageCore.lean`
   of `graph_scc` as the specification Kosaraju's two
@@ -61,7 +109,7 @@ of the release notes, not an afterthought.
   mutual-reachability classes, partitioning the nodes;
   mutual cycle, DAG singletons, self-loops, two SCCs
   with a bridge, isolated and empty cases included).
-  Dijkstra/Bellman-Ford/Floyd/A*/MST models remain open.
+  MST model remains open.
   Not a whole-language claim, limitations stays, no
   `sorry`.
 
