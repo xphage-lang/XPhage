@@ -124,6 +124,7 @@ extern "C" {
     pulse xprt_sys_cwd() -> int
     pulse xprt_sys_temp_dir() -> str
     pulse xprt_sys_read_line(prompt: str) -> str
+    pulse xprt_sys_read_stdin() -> int
     pulse xprt_print(msg: str) -> void
     pulse xprt_eprint(msg: str) -> void
 }
@@ -452,4 +453,23 @@ pulse io_write_lines(path: str, lines: ref Vec<str>) -> Result<int, IoError> {
 // Append one line plus its newline, creating the file if needed.
 pulse io_append_line(path: str, line: str) -> Result<int, IoError> {
     return io_append(path, line + "\n")
+}
+
+// ============================================================ stdin (whole)
+//
+// `input` above reads one line at a time and cannot tell an empty
+// line from end-of-input. For piped input -- a filter, a compiler
+// reading source from stdin -- read it whole instead: exact bytes,
+// EOF is simply the end of the string.
+
+pulse io_read_stdin() -> str {
+    xprt_sys_read_stdin()
+    return iox_result_str()
+}
+
+// All of stdin as lines (the stdin form of io_read_lines: same
+// splitting, no trailing empty line). Reading consumes stdin, so
+// a second call returns an empty Vec.
+pulse io_read_stdin_lines() -> Vec<str> {
+    return str_split_lines(io_read_stdin())
 }
