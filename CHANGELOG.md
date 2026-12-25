@@ -25,6 +25,29 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: Dijkstra frontier process ∀-theorems — an
+  `AlgoDijkstra` model in `tests/formal/lean/XPhageCore.lean`
+  of `graph_dijkstra`'s heap frontier, abstracted to its
+  extract-min contract over unsettled finite entries
+  (stale heap entries discarded by the surface's skip;
+  heap layout is the earlier `AlgoHeapArr` invariant):
+  each step settles the cheapest frontier node and relaxes
+  exactly its row. Proved for every edge list with
+  non-negative weights: the invariant (`DijkInv` —
+  tentative distances achievable, settled nodes optimal,
+  edges out of settled nodes already relaxed) is preserved
+  by every extract-min step (`dijkInv_step`, via the
+  first-exit edge of any walk to the extracted node), the
+  frontier empties within `nodeList.length + 1` steps, and
+  the final table is stable, achievable, optimal and
+  non-negative at every finite entry (so the `-1`
+  unreachable sentinel cannot collide), and `none` exactly
+  at unreachable nodes (`dijkstra_process_spec`; Dijkstra,
+  Numerische Mathematik 1, 1959; Williams, CACM 7(6),
+  1964). Honest scope: negative-weight/out-of-range panics
+  are validity hypotheses. Not a whole-language claim,
+  limitations stays, no `sorry`.
+
 - Formal core: Prim frontier process ∀-theorems — an
   `AlgoPrim` model in `tests/formal/lean/XPhageCore.lean`
   of `graph_prim`'s heap frontier, abstracted to its

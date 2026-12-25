@@ -20,7 +20,9 @@ components, no heavier than any spanning forest) with the
 Prim optimum equalling the Kruskal optimum on the start
 component (AlgoMST) and the Prim frontier process itself
 -- cheapest crossing edge each step, optimum tree extending
-the accepted edges throughout (AlgoPrim), for
+the accepted edges throughout (AlgoPrim) and the Dijkstra
+frontier process -- extract-min settling, settled nodes
+optimal throughout (AlgoDijkstra), for
 functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program

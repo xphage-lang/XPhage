@@ -56765,9 +56765,11 @@ theorem parser_progress {fuel : Nat}
    the converse detection direction (relaxable after `n - 1`
    rounds, or stability by round `n - 1`, implies a negative
    cycle / no negative cycle) rests on the simple-path length
-   bound; the Dijkstra/A* binary-heap frontiers, A* parent
+   bound; the A* binary-heap frontier, A* parent
    reconstruction and the Floyd-Warshall intermediate-node
-   loop are likewise unmodelled.  Those parts are pinned by
+   loop are likewise unmodelled (the Dijkstra frontier
+   process is modelled in `AlgoDijkstra` below).  Those
+   parts are pinned by
    tests/formal/check_algo_linkage.py against an independent
    specification oracle.  Dijkstra/A*/Floyd enter as
    specification corollaries of the same table: non-negative
@@ -59005,5 +59007,527 @@ example :
   decide
 
 end AlgoPrim
+
+/- ── Algo stdlib model: Dijkstra frontier process ────────────
+
+   The `AlgoSP` section above proved the shortest-distance
+   specification with the Dijkstra binary-heap frontier
+   unmodelled.  This section models that process.
+   Correspondence with `graph_dijkstra` in
+   library/algo/algo.xh: the surface keeps tentative
+   distances (`-1` = unreached, safe under non-negative
+   weights), a parallel-array binary heap of
+   `(distance, node)` entries, pops the smallest, skips
+   stale entries whose distance no longer matches the
+   table, and relaxes the popped node's adjacency row,
+   pushing improved entries.  The model flattens the
+   adjacency to the edge list `E`, abstracts the heap to
+   its extract-min contract over the frontier entries
+   (`minEntry` of `frontierEntries`: one entry per
+   unsettled node with a finite tentative distance -- the
+   surface heap may also hold stale entries, which the
+   stale-skip discards without effect), and relaxes
+   exactly the settled node's row (`relaxRow`, the same
+   single-edge relaxation fold as Bellman-Ford's round).
+   The binary-heap array layout is the `AlgoHeapArr`
+   invariant proved earlier; exact heap order among equal
+   distances is pinned by tests/formal/check_algo_linkage.py
+   against the surface.  The named panics (negative weight,
+   out-of-range node) are validity hypotheses here:
+   non-negative weights are the `hnn` hypothesis, and nodes
+   are the edge endpoints plus the start.
+
+   Proved for every edge list with non-negative weights:
+   the process invariant (`DijkInv` -- tentative distances
+   achievable, settled nodes optimal, every edge out of a
+   settled node already relaxed) is preserved by every
+   extract-min step (`dijkInv_step`: the extracted node is
+   optimal, because any walk to it first leaves the settled
+   set along an edge whose head has tentative distance at
+   most the walk's prefix cost, and extract-min chose no
+   larger), the frontier empties within `nodeList.length
+   + 1` steps, and the final table is stable, achievable,
+   optimal at every finite entry, non-negative there (so
+   the surface `-1` sentinel cannot collide), and `none`
+   exactly at unreachable nodes (`dijkstra_process_spec`)
+   -- the same specification `bf_stable_spec` gives
+   Bellman-Ford, reached by the greedy frontier instead of
+   relaxation rounds.  Sources: Dijkstra, "A note on two
+   problems in connexion with graphs", Numerische
+   Mathematik 1, 1959; Williams, "Algorithm 232:
+   Heapsort", Communications of the ACM 7(6), 1964.  The
+   model and proofs are this project's own. -/
+
+namespace AlgoDijkstra
+
+open AlgoSP
+
+/-- Extract-min over `(key, node)` frontier entries, by
+    key: the abstract priority-queue contract. -/
+def minEntry : List (Int × Nat) → Option (Int × Nat)
+  | [] => none
+  | e :: es =>
+      match minEntry es with
+      | none => some e
+      | some f => if e.1 ≤ f.1 then some e else some f
+
+theorem minEntry_mem : ∀ {es : List (Int × Nat)}
+    {e : Int × Nat}, minEntry es = some e → e ∈ es := by
+  intro es
+  induction es with
+  | nil => intro e h; simp [minEntry] at h
+  | cons f es ih =>
+      intro e h
+      simp only [minEntry] at h
+      cases hm : minEntry es with
+      | none =>
+          rw [hm] at h
+          dsimp only at h
+          injection h with h
+          rw [← h]; exact List.mem_cons_self
+      | some g =>
+          rw [hm] at h
+          dsimp only at h
+          by_cases hle : f.1 ≤ g.1
+          · rw [ite_eq_left hle] at h
+            injection h with h
+            rw [← h]; exact List.mem_cons_self
+          · rw [ite_eq_right hle] at h
+            injection h with h
+            rw [← h]
+            exact List.mem_cons_of_mem _ (ih hm)
+
+theorem minEntry_none_iff {es : List (Int × Nat)} :
+    minEntry es = none ↔ es = [] := by
+  cases es with
+  | nil => simp [minEntry]
+  | cons e es =>
+      simp only [minEntry]
+      cases hm : minEntry es with
+      | none => simp
+      | some f =>
+          by_cases hle : e.1 ≤ f.1 <;> simp [hle]
+
+theorem minEntry_le : ∀ {es : List (Int × Nat)}
+    {e : Int × Nat}, minEntry es = some e →
+    ∀ f ∈ es, e.1 ≤ f.1 := by
+  intro es
+  induction es with
+  | nil => intro e h; simp [minEntry] at h
+  | cons f es ih =>
+      intro e h g hg
+      simp only [minEntry] at h
+      cases hm : minEntry es with
+      | none =>
+          rw [hm] at h
+          dsimp only at h
+          injection h with h
+          subst h
+          cases hg with
+          | head => exact Int.le_refl _
+          | tail _ hg =>
+              have hes : es = [] := minEntry_none_iff.mp hm
+              rw [hes] at hg
+              exact False.elim (List.not_mem_nil hg)
+      | some x =>
+          rw [hm] at h
+          dsimp only at h
+          have hx := ih hm
+          by_cases hle : f.1 ≤ x.1
+          · rw [ite_eq_left hle] at h
+            injection h with h
+            subst h
+            cases hg with
+            | head => exact Int.le_refl _
+            | tail _ hg => exact Int.le_trans hle (hx g hg)
+          · rw [ite_eq_right hle] at h
+            injection h with h
+            subst h
+            cases hg with
+            | head => omega
+            | tail _ hg => exact hx g hg
+
+/-- Frontier entries: one `(tentative distance, node)` per
+    unsettled node of `N` with a finite distance. -/
+def frontierEntries (d : Nat → Option Int) (N S : List Nat) :
+    List (Int × Nat) :=
+  N.filterMap (fun v =>
+    if v ∈ S then none else (d v).map (fun z => (z, v)))
+
+theorem mem_frontierEntries {d : Nat → Option Int}
+    {N S : List Nat} {z : Int} {v : Nat} :
+    (z, v) ∈ frontierEntries d N S ↔
+      v ∈ N ∧ v ∉ S ∧ d v = some z := by
+  simp only [frontierEntries, List.mem_filterMap]
+  constructor
+  · rintro ⟨x, hxN, hx⟩
+    by_cases hxS : x ∈ S
+    · rw [ite_eq_left hxS] at hx; simp at hx
+    · rw [ite_eq_right hxS] at hx
+      cases hd : d x with
+      | none => simp [hd] at hx
+      | some y =>
+          simp only [hd, Option.map_some] at hx
+          injection hx with hx
+          injection hx with hz hv
+          exact ⟨hv ▸ hxN, hv ▸ hxS, by rw [← hv, hd, hz]⟩
+  · rintro ⟨hvN, hvS, hd⟩
+    exact ⟨v, hvN, by
+      rw [ite_eq_right hvS, hd]; rfl⟩
+
+/-- The nodes the process can settle: the start and every
+    edge endpoint. -/
+def nodeList (E : List Edge) (s : Nat) : List Nat :=
+  s :: E.flatMap (fun e => [e.1, e.2.1])
+
+theorem mem_nodeList {E : List Edge} {s v : Nat} :
+    v ∈ nodeList E s ↔
+      v = s ∨ ∃ e ∈ E, v = e.1 ∨ v = e.2.1 := by
+  simp [nodeList, List.mem_flatMap]
+
+/-- Relax exactly one node's outgoing row, in edge-list
+    order: the surface's adjacency-row relaxation. -/
+def relaxRow (E : List Edge) (d : Nat → Option Int)
+    (u : Nat) : Nat → Option Int :=
+  (E.filter (fun e => decide (e.1 = u))).foldl relaxEdge d
+
+theorem relaxRow_achievable {E : List Edge} {s : Nat}
+    {d : Nat → Option Int} {u : Nat}
+    (hach : Achievable E s d) :
+    Achievable E s (relaxRow E d u) :=
+  foldl_relax_achievable _ d
+    (fun e he => (List.mem_filter.mp he).1) hach
+
+theorem relaxRow_le {E : List Edge} {d : Nat → Option Int}
+    {u v : Nat} {x : Int} (h : d v = some x) :
+    ∃ z, relaxRow E d u v = some z ∧ z ≤ x :=
+  foldl_relax_le _ d x h
+
+/-- A settled node's distance never changes under further
+    relaxation: the new entry is achievable, so optimality
+    bounds it below, and relaxation only decreases. -/
+theorem relaxRow_eq_of_optimal {E : List Edge} {s : Nat}
+    {d : Nat → Option Int} {u v : Nat} {z : Int}
+    (hach : Achievable E s d) (hdv : d v = some z)
+    (hopt : ∀ c k, WPath E s v c k → z ≤ c) :
+    relaxRow E d u v = some z := by
+  obtain ⟨z', hz', hle⟩ := relaxRow_le hdv
+  obtain ⟨k, hk⟩ :=
+    relaxRow_achievable hach v z' hz'
+  have hzz : z ≤ z' := hopt z' k hk
+  have : z' = z := by omega
+  rw [this] at hz'
+  exact hz'
+
+/-- First exit from the settled set: any walk from a
+    settled start to an unsettled target crosses some edge
+    from settled to unsettled, splitting the cost there. -/
+theorem path_first_unsettled {E : List Edge} {s : Nat}
+    {S : List Nat} (hs : s ∈ S) :
+    ∀ {u : Nat} {c : Int} {k : Nat},
+      WPath E s u c k → u ∉ S →
+      ∃ a b w ca cb ka kb, a ∈ S ∧ b ∉ S ∧ (a, b, w) ∈ E ∧
+        WPath E s a ca ka ∧ WPath E b u cb kb ∧
+        c = ca + w + cb := by
+  intro u c k h
+  induction h with
+  | refl =>
+      intro hu
+      exact absurd hs hu
+  | step hpath he ih =>
+      rename_i b c cost k w
+      intro hu
+      by_cases hp : b ∈ S
+      · exact ⟨_, _, _, _, 0, _, 0, hp, hu, he, hpath,
+          WPath.refl _, by omega⟩
+      · obtain ⟨a, b, w, ca, cb, ka, kb, haS, hbS, he', hpa,
+          hpb, hc⟩ := ih hp
+        refine ⟨a, b, w, ca, cb + _, ka, kb + 1, haS, hbS,
+          he', hpa, WPath.step hpb he, by omega⟩
+
+/-- The Dijkstra process invariant. -/
+def DijkInv (E : List Edge) (s : Nat) (S : List Nat)
+    (d : Nat → Option Int) : Prop :=
+  S.Nodup ∧ d s = some 0 ∧ Achievable E s d ∧
+  (∀ v ∈ S, ∃ z, d v = some z ∧
+    ∀ c k, WPath E s v c k → z ≤ c) ∧
+  (∀ a ∈ S, ∀ z, d a = some z → ∀ e ∈ E, e.1 = a →
+    ∃ y, d e.2.1 = some y ∧ y ≤ z + e.2.2) ∧
+  ∀ v ∈ S, v ∈ nodeList E s
+
+theorem dijkInv_init (E : List Edge) (s : Nat) :
+    DijkInv E s [] (init s) := by
+  refine ⟨List.nodup_nil, by simp [init], ?_,
+    fun v hv => by simp at hv, fun a ha => by simp at ha,
+    fun v hv => by simp at hv⟩
+  exact bf_achievable E s 0
+
+/-- One extract-min step preserves the invariant; the
+    extracted node is settled at its optimal distance. -/
+theorem dijkInv_step {E : List Edge} {s : Nat}
+    {S : List Nat} {d : Nat → Option Int} {du : Int}
+    {u : Nat}
+    (hnn : ∀ e ∈ E, 0 ≤ e.2.2) (hInv : DijkInv E s S d)
+    (huN : u ∈ nodeList E s) (huS : u ∉ S)
+    (hdu : d u = some du)
+    (hmin : ∀ v ∈ nodeList E s, v ∉ S → ∀ z,
+      d v = some z → du ≤ z) :
+    DijkInv E s (u :: S) (relaxRow E d u) := by
+  obtain ⟨hSnd, hds, hach, hsettled, hfrontier, hSN⟩ := hInv
+  have hach' : Achievable E s (relaxRow E d u) :=
+    relaxRow_achievable hach
+  -- The extracted node is optimal.
+  have huopt : ∀ c k, WPath E s u c k → du ≤ c := by
+    intro c k hpath
+    by_cases hsS : s ∈ S
+    · obtain ⟨a, b, w, ca, cb, ka, kb, haS, hbS, he, hpa,
+        hpb, hc⟩ := path_first_unsettled hsS hpath huS
+      obtain ⟨za, hda, haopt⟩ := hsettled a haS
+      obtain ⟨yb, hdb, hyb⟩ := hfrontier a haS za hda
+        (a, b, w) he rfl
+      have hbN : b ∈ nodeList E s :=
+        mem_nodeList.mpr (Or.inr ⟨(a, b, w), he,
+          Or.inr rfl⟩)
+      have hduyb : du ≤ yb := hmin b hbN hbS yb hdb
+      have hcb : 0 ≤ cb := path_cost_nonneg hnn hpb
+      have hca : za ≤ ca := haopt ca ka hpa
+      dsimp only at hyb
+      omega
+    · have hdu0 : du ≤ 0 :=
+        hmin s (mem_nodeList.mpr (Or.inl rfl)) hsS 0 hds
+      have hc0 : 0 ≤ c := path_cost_nonneg hnn hpath
+      omega
+  have hd'u : relaxRow E d u u = some du :=
+    relaxRow_eq_of_optimal hach hdu huopt
+  refine ⟨List.nodup_cons.mpr ⟨huS, hSnd⟩, ?_, hach', ?_,
+    ?_, ?_⟩
+  · exact relaxRow_eq_of_optimal hach hds
+      (fun c k hpath => path_cost_nonneg hnn hpath)
+  · intro v hv
+    cases hv with
+    | head => exact ⟨du, hd'u, huopt⟩
+    | tail _ hv =>
+        obtain ⟨z, hdv, hvopt⟩ := hsettled v hv
+        exact ⟨z, relaxRow_eq_of_optimal hach hdv hvopt,
+          hvopt⟩
+  · intro a ha z hda e he hea
+    cases ha with
+    | head =>
+        have hduz : du = z :=
+          Option.some.inj (hd'u.symm.trans hda)
+        have heF : e ∈ E.filter (fun e => decide (e.1 = u)) :=
+          List.mem_filter.mpr ⟨he, by simp [hea]⟩
+        obtain ⟨y, hy, hle⟩ := foldl_relax_edge_le
+          (E.filter (fun e => decide (e.1 = u))) d du heF
+          (by rw [hea]; exact hdu)
+        exact ⟨y, hy, by omega⟩
+    | tail _ ha =>
+        obtain ⟨za, hdza, haopt⟩ := hsettled a ha
+        have hd'a : relaxRow E d u a = some za :=
+          relaxRow_eq_of_optimal hach hdza haopt
+        have hz : z = za :=
+          (Option.some.inj (hd'a.symm.trans hda)).symm
+        obtain ⟨y, hdy, hy⟩ := hfrontier a ha za hdza e he hea
+        obtain ⟨y', hy', hle⟩ := relaxRow_le hdy
+        exact ⟨y', hy', by omega⟩
+  · intro v hv
+    cases hv with
+    | head => exact huN
+    | tail _ hv => exact hSN v hv
+
+/-- The Dijkstra process: extract the cheapest frontier
+    entry, settle its node, relax its row; at most `fuel`
+    steps. -/
+def dijkstraFrom (E : List Edge) (N : List Nat) :
+    Nat → List Nat → (Nat → Option Int) →
+    List Nat × (Nat → Option Int)
+  | 0, S, d => (S, d)
+  | fuel + 1, S, d =>
+      match minEntry (frontierEntries d N S) with
+      | none => (S, d)
+      | some p =>
+          dijkstraFrom E N fuel (p.2 :: S) (relaxRow E d p.2)
+
+theorem dijkstraFrom_invariant {E : List Edge} {s : Nat}
+    (hnn : ∀ e ∈ E, 0 ≤ e.2.2) :
+    ∀ (fuel : Nat) (S : List Nat) (d : Nat → Option Int),
+      DijkInv E s S d →
+      DijkInv E s (dijkstraFrom E (nodeList E s) fuel S d).1
+        (dijkstraFrom E (nodeList E s) fuel S d).2 ∧
+      (frontierEntries
+          (dijkstraFrom E (nodeList E s) fuel S d).2
+          (nodeList E s)
+          (dijkstraFrom E (nodeList E s) fuel S d).1 = [] ∨
+        (dijkstraFrom E (nodeList E s) fuel S d).1.length =
+          S.length + fuel) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro S d hInv
+      exact ⟨hInv, Or.inr (by simp [dijkstraFrom])⟩
+  | succ fuel ih =>
+      intro S d hInv
+      cases hm : minEntry
+          (frontierEntries d (nodeList E s) S) with
+      | none =>
+          have hstop : dijkstraFrom E (nodeList E s)
+              (fuel + 1) S d = (S, d) := by
+            simp [dijkstraFrom, hm]
+          rw [hstop]
+          exact ⟨hInv, Or.inl (minEntry_none_iff.mp hm)⟩
+      | some p =>
+          obtain ⟨du, u⟩ := p
+          have hstep : dijkstraFrom E (nodeList E s)
+              (fuel + 1) S d =
+              dijkstraFrom E (nodeList E s) fuel (u :: S)
+                (relaxRow E d u) := by
+            simp [dijkstraFrom, hm]
+          have hmem := mem_frontierEntries.mp
+            (minEntry_mem hm)
+          have hmin : ∀ v ∈ nodeList E s, v ∉ S → ∀ z,
+              d v = some z → du ≤ z := by
+            intro v hvN hvS z hdv
+            have hle := minEntry_le hm (z, v)
+              (mem_frontierEntries.mpr ⟨hvN, hvS, hdv⟩)
+            exact hle
+          obtain ⟨hInv', hstop⟩ := ih _ _
+            (dijkInv_step hnn hInv hmem.1 hmem.2.1 hmem.2.2
+              hmin)
+          rw [hstep]
+          refine ⟨hInv', ?_⟩
+          cases hstop with
+          | inl h => exact Or.inl h
+          | inr h =>
+              refine Or.inr ?_
+              simp only [List.length_cons] at h
+              omega
+
+/-- The Dijkstra process result table from `s`: enough
+    fuel to settle every node. -/
+def dijkstra (E : List Edge) (s : Nat) : Nat → Option Int :=
+  (dijkstraFrom E (nodeList E s)
+    ((nodeList E s).length + 1) [] (init s)).2
+
+/-- Dijkstra process correctness, for every edge list with
+    non-negative weights: the final table is stable (the
+    Bellman-Ford detection condition), achievable, optimal
+    and non-negative at every finite entry, and `none`
+    exactly at the unreachable nodes. -/
+theorem dijkstra_process_spec {E : List Edge} {s : Nat}
+    (hnn : ∀ e ∈ E, 0 ≤ e.2.2) :
+    Stable E (dijkstra E s) ∧ Achievable E s (dijkstra E s) ∧
+    (∀ v z, dijkstra E s v = some z →
+      0 ≤ z ∧ ∀ c k, WPath E s v c k → z ≤ c) ∧
+    (∀ v, dijkstra E s v = none ↔
+      ∀ c k, ¬ WPath E s v c k) := by
+  obtain ⟨hInv, hstop⟩ := dijkstraFrom_invariant hnn
+    ((nodeList E s).length + 1) [] (init s)
+    (dijkInv_init E s)
+  obtain ⟨hSnd, hds, hach, hsettled, hfrontier, hSN⟩ := hInv
+  -- The fuel cannot run out before the frontier empties.
+  have hstop' : frontierEntries (dijkstra E s)
+      (nodeList E s)
+      (dijkstraFrom E (nodeList E s)
+        ((nodeList E s).length + 1) [] (init s)).1 = [] := by
+    cases hstop with
+    | inl h => exact h
+    | inr h =>
+        exfalso
+        have hSle :
+            (dijkstraFrom E (nodeList E s)
+              ((nodeList E s).length + 1) [] (init s)).1.length
+              ≤ (nodeList E s).length :=
+          List.Nodup.length_le_of_subset hSnd hSN
+        simp only [List.length_nil] at h
+        omega
+  -- The start is settled, and unsettled nodes are `none`.
+  have hsS : s ∈ (dijkstraFrom E (nodeList E s)
+      ((nodeList E s).length + 1) [] (init s)).1 := by
+    by_cases hsS : s ∈ (dijkstraFrom E (nodeList E s)
+        ((nodeList E s).length + 1) [] (init s)).1
+    · exact hsS
+    · exfalso
+      have hmem : (0, s) ∈ frontierEntries (dijkstra E s)
+          (nodeList E s)
+          (dijkstraFrom E (nodeList E s)
+            ((nodeList E s).length + 1) [] (init s)).1 :=
+        mem_frontierEntries.mpr
+          ⟨mem_nodeList.mpr (Or.inl rfl), hsS, hds⟩
+      rw [hstop'] at hmem
+      simp at hmem
+  have hnone_of_unsettled : ∀ v,
+      v ∉ (dijkstraFrom E (nodeList E s)
+        ((nodeList E s).length + 1) [] (init s)).1 →
+      dijkstra E s v = none := by
+    intro v hvS
+    cases hdv : dijkstra E s v with
+    | none => rfl
+    | some z =>
+        exfalso
+        obtain ⟨k, hk⟩ := hach v z hdv
+        have hvN : v ∈ nodeList E s := by
+          cases hk with
+          | refl => exact mem_nodeList.mpr (Or.inl rfl)
+          | step _ he =>
+              exact mem_nodeList.mpr
+                (Or.inr ⟨_, he, Or.inr rfl⟩)
+        have hmem : (z, v) ∈ frontierEntries (dijkstra E s)
+            (nodeList E s)
+            (dijkstraFrom E (nodeList E s)
+              ((nodeList E s).length + 1) [] (init s)).1 :=
+          mem_frontierEntries.mpr ⟨hvN, hvS, hdv⟩
+        rw [hstop'] at hmem
+        simp at hmem
+  refine ⟨?_, hach, ?_, ?_⟩
+  · intro e he x hx
+    by_cases haS : e.1 ∈ (dijkstraFrom E (nodeList E s)
+        ((nodeList E s).length + 1) [] (init s)).1
+    · exact hfrontier e.1 haS x hx e he rfl
+    · rw [hnone_of_unsettled e.1 haS] at hx
+      simp at hx
+  · intro v z hdv
+    by_cases hvS : v ∈ (dijkstraFrom E (nodeList E s)
+        ((nodeList E s).length + 1) [] (init s)).1
+    · obtain ⟨z', hdv', hvopt⟩ := hsettled v hvS
+      have hdv'' : dijkstra E s v = some z' := hdv'
+      rw [hdv] at hdv''
+      injection hdv'' with hdv''
+      subst hdv''
+      obtain ⟨k, hk⟩ := hach v z hdv
+      exact ⟨path_cost_nonneg hnn hk, hvopt⟩
+    · rw [hnone_of_unsettled v hvS] at hdv
+      simp at hdv
+  · intro v
+    constructor
+    · intro hdv c k hpath
+      by_cases hvS : v ∈ (dijkstraFrom E (nodeList E s)
+          ((nodeList E s).length + 1) [] (init s)).1
+      · obtain ⟨z, hdv', -⟩ := hsettled v hvS
+        have hdv'' : dijkstra E s v = some z := hdv'
+        rw [hdv] at hdv''
+        simp at hdv''
+      · obtain ⟨a, b, w, ca, cb, ka, kb, haS, hbS, he, hpa,
+          hpb, hc⟩ := path_first_unsettled hsS hpath hvS
+        obtain ⟨za, hda, -⟩ := hsettled a haS
+        obtain ⟨yb, hdb, -⟩ := hfrontier a haS za hda
+          (a, b, w) he rfl
+        have hdb' : dijkstra E s b = some yb := hdb
+        rw [hnone_of_unsettled b hbS] at hdb'
+        simp at hdb'
+    · intro hpath
+      cases hdv : dijkstra E s v with
+      | none => rfl
+      | some z =>
+          obtain ⟨k, hk⟩ := hach v z hdv
+          exact absurd hk (hpath z k)
+
+-- Golden graph from `AlgoSP`: shortest 0→3 is 4, node 4
+-- unreachable.
+example : dijkstra goldenEdges 0 3 = some 4 := by decide
+example : dijkstra goldenEdges 0 1 = some 3 := by decide
+example : dijkstra goldenEdges 0 4 = none := by decide
+example : dijkstra goldenEdges 0 0 = some 0 := by decide
+
+end AlgoDijkstra
 
 end XPhageCore
