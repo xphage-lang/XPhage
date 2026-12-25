@@ -51102,6 +51102,659 @@ theorem bfs_golden_complete_4 :
 
 end AlgoGraph
 
+/- ── Algo stdlib model: topological sort (Kahn) ─────────────
+
+   Correspondence with `graph_topo_sort` in
+   library/algo/algo.xh.  The surface counts indegrees
+   (duplicate edges counted with multiplicity), seeds a FIFO
+   queue with the indegree-0 nodes in ascending id order,
+   emits the queue head, decrements each out-neighbour's
+   indegree and enqueues a neighbour exactly when its count
+   reaches 0; it returns `Option.Some order` iff every node
+   was emitted, else `Option.None`, and panics by name on an
+   out-of-range neighbour.  This model abstracts the
+   indegree table and the queue to the condition they
+   implement -- a node is ready exactly when no
+   still-remaining node has an edge to it (multiplicity is
+   irrelevant to readiness, so duplicate edges change
+   nothing here either) -- and emits the smallest-id ready
+   node at each step (`kahn`, fuel = node count, remaining
+   set starting as `List.range n`).  The emission order
+   therefore differs from the surface FIFO order in general
+   (golden graph: model [0, 1, 2, 3, 4, 5], surface
+   [0, 5, 1, 2, 3, 4]); both are topological orders, and the
+   exact surface order is pinned by
+   tests/formal/check_algo_linkage.py (independent queue
+   oracle) and the golden topo lines, not by this model.
+   Out-of-range neighbours are the surface panic case and
+   are excluded by the validity hypothesis
+   (`∀ u < n, ∀ v ∈ adj u, v < n`) on the specification
+   theorems; adjacency of nodes ≥ n is never consulted.
+
+   Proved for every graph: a returned order is a permutation
+   of `0..n-1` with every edge pointing forward in it
+   (`topoSort_some_spec`, position read by `pos`), a
+   returned order implies no directed cycle among the nodes
+   (`topoSort_some_acyclic`), an acyclic graph always
+   returns an order (`topoSort_some_of_acyclic`, via
+   `source_exists`: every nonempty acyclic remaining set has
+   a ready node), and together `topoSort_none_iff_cycle`:
+   `none` iff a directed cycle exists -- the surface
+   contract, both directions.  `hasCycle` mirrors
+   `graph_has_cycle`.  Source: Kahn, "Topological sorting
+   of large networks", CACM 5(11), 1962 (indegree queue);
+   the model and proofs are this project's own. -/
+namespace AlgoTopo
+
+/-- A nonempty directed path: one or more adjacency steps. -/
+inductive Path (adj : Nat → List Nat) : Nat → Nat → Prop where
+  | single {a b : Nat} : b ∈ adj a → Path adj a b
+  | step {a b c : Nat} : Path adj a b → c ∈ adj b → Path adj a c
+
+/-- A directed cycle among the nodes `0..n-1`. -/
+def HasCycleIn (adj : Nat → List Nat) (n : Nat) : Prop :=
+  ∃ v, v < n ∧ Path adj v v
+
+/-- First index of `v` in `l` (`l.length` when absent). -/
+def pos : List Nat → Nat → Nat
+  | [], _ => 0
+  | x :: xs, v => if x = v then 0 else pos xs v + 1
+
+theorem pos_cons_self (v : Nat) (xs : List Nat) :
+    pos (v :: xs) v = 0 := by simp [pos]
+
+theorem pos_cons_ne {x v : Nat} (h : x ≠ v) (xs : List Nat) :
+    pos (x :: xs) v = pos xs v + 1 := by simp [pos, h]
+
+/-- Kahn emission over a remaining list: repeatedly emit the
+    first remaining node with no incoming edge from a
+    remaining node (the abstracted indegree-0 condition),
+    removing it from the remaining set.  Fuel bounds the
+    number of emissions; `topoSort` passes the node count. -/
+def kahn (adj : Nat → List Nat) : Nat → List Nat → List Nat
+  | 0, _ => []
+  | fuel + 1, rem =>
+      match rem.find? (fun v => decide (∀ u ∈ rem, v ∉ adj u)) with
+      | none => []
+      | some v => v :: kahn adj fuel (rem.erase v)
+
+/-- The modelled `graph_topo_sort`: emit from `0..n-1` with
+    fuel `n`; `some order` iff every node was emitted. -/
+def topoSort (adj : Nat → List Nat) (n : Nat) : Option (List Nat) :=
+  let order := kahn adj n (List.range n)
+  if order.length = n then some order else none
+
+/-- The modelled `graph_has_cycle`. -/
+def hasCycle (adj : Nat → List Nat) (n : Nat) : Bool :=
+  (topoSort adj n).isNone
+
+theorem not_mem_erase_of_nodup {a : Nat} {l : List Nat}
+    (h : l.Nodup) : a ∉ l.erase a := by
+  induction l with
+  | nil => simp
+  | cons b bs ih =>
+      rw [List.nodup_cons] at h
+      by_cases hb : b = a
+      · subst hb; rw [List.erase_cons_head]; exact h.1
+      · rw [List.erase_cons_tail (by simp [hb])]
+        simp only [List.mem_cons, not_or]
+        exact ⟨fun e => hb e.symm, ih h.2⟩
+
+theorem mem_erase_of_ne {x a : Nat} {l : List Nat}
+    (hxa : x ≠ a) (hx : x ∈ l) : x ∈ l.erase a := by
+  induction l with
+  | nil => simp at hx
+  | cons b bs ih =>
+      simp only [List.mem_cons] at hx
+      by_cases hb : b = a
+      · subst hb; rw [List.erase_cons_head]
+        rcases hx with rfl | hx
+        · exact absurd rfl hxa
+        · exact hx
+      · rw [List.erase_cons_tail (by simp [hb])]
+        simp only [List.mem_cons]
+        rcases hx with rfl | hx
+        · exact Or.inl rfl
+        · exact Or.inr (ih hx)
+
+/-- Everything Kahn emits was remaining. -/
+theorem kahn_subset {adj : Nat → List Nat} :
+    ∀ (fuel : Nat) (rem : List Nat) {x : Nat},
+      x ∈ kahn adj fuel rem → x ∈ rem := by
+  intro fuel
+  induction fuel with
+  | zero => intro rem x hx; simp [kahn] at hx
+  | succ fuel ih =>
+      intro rem x hx
+      simp only [kahn] at hx
+      cases hf : rem.find? (fun v => decide (∀ u ∈ rem, v ∉ adj u)) with
+      | none => simp [hf] at hx
+      | some v =>
+          simp only [hf, List.mem_cons] at hx
+          rcases hx with rfl | hx
+          · exact List.mem_of_find?_eq_some hf
+          · exact List.mem_of_mem_erase (ih _ hx)
+
+/-- Kahn emits no node twice (from a duplicate-free
+    remaining set, as `List.range n` is). -/
+theorem kahn_nodup {adj : Nat → List Nat} :
+    ∀ (fuel : Nat) (rem : List Nat), rem.Nodup →
+      (kahn adj fuel rem).Nodup := by
+  intro fuel
+  induction fuel with
+  | zero => intro rem _; simp [kahn]
+  | succ fuel ih =>
+      intro rem hnd
+      simp only [kahn]
+      cases hf : rem.find? (fun v => decide (∀ u ∈ rem, v ∉ adj u)) with
+      | none => simp
+      | some v =>
+          rw [List.nodup_cons]
+          exact ⟨fun hv => not_mem_erase_of_nodup hnd
+                   (kahn_subset fuel _ hv),
+                 ih _ (hnd.erase v)⟩
+
+/-- Kahn emits at most the remaining nodes. -/
+theorem kahn_length_le {adj : Nat → List Nat} :
+    ∀ (fuel : Nat) (rem : List Nat),
+      (kahn adj fuel rem).length ≤ rem.length := by
+  intro fuel
+  induction fuel with
+  | zero => intro rem; simp [kahn]
+  | succ fuel ih =>
+      intro rem
+      simp only [kahn]
+      cases hf : rem.find? (fun v => decide (∀ u ∈ rem, v ∉ adj u)) with
+      | none => simp
+      | some v =>
+          simp only [List.length_cons]
+          have hv := List.mem_of_find?_eq_some hf
+          have h1 := ih (rem.erase v)
+          rw [List.length_erase_of_mem hv] at h1
+          have h2 : 0 < rem.length := List.length_pos_of_mem hv
+          omega
+
+/-- Edge order, the heart of soundness: in the emitted
+    sequence, every edge between two emitted nodes points
+    forward.  The head emitted node was ready, so nothing
+    remaining -- in particular no later-emitted node and not
+    itself -- has an edge to it; the rest is induction. -/
+theorem kahn_edge_before {adj : Nat → List Nat} :
+    ∀ (fuel : Nat) (rem : List Nat) {u w : Nat},
+      u ∈ kahn adj fuel rem → w ∈ kahn adj fuel rem →
+      w ∈ adj u →
+      pos (kahn adj fuel rem) u < pos (kahn adj fuel rem) w := by
+  intro fuel
+  induction fuel with
+  | zero => intro rem u w hu; simp [kahn] at hu
+  | succ fuel ih =>
+      intro rem u w hu hw hedge
+      simp only [kahn] at hu hw ⊢
+      cases hf : rem.find? (fun v => decide (∀ u ∈ rem, v ∉ adj u)) with
+      | none => simp [hf] at hu
+      | some v =>
+          have hvrem : v ∈ rem := List.mem_of_find?_eq_some hf
+          have hvready : ∀ x ∈ rem, v ∉ adj x := by
+            have h := List.find?_some hf
+            simp only [decide_eq_true_eq] at h
+            exact h
+          simp only [hf, List.mem_cons] at hu hw
+          by_cases huv : u = v
+          · subst huv
+            rw [pos_cons_self]
+            have hwv : w ≠ u := by
+              rintro rfl
+              exact hvready w hvrem hedge
+            rw [pos_cons_ne (fun e => hwv e.symm)]
+            omega
+          · have hu' : u ∈ kahn adj fuel (rem.erase v) := by
+              rcases hu with rfl | hu
+              · exact absurd rfl huv
+              · exact hu
+            have hwv : w ≠ v := by
+              rintro rfl
+              exact hvready u
+                (List.mem_of_mem_erase (kahn_subset fuel _ hu')) hedge
+            have hw' : w ∈ kahn adj fuel (rem.erase v) := by
+              rcases hw with rfl | hw
+              · exact absurd rfl hwv
+              · exact hw
+            rw [pos_cons_ne (fun e => huv e.symm),
+                pos_cons_ne (fun e => hwv e.symm)]
+            have := ih _ hu' hw' hedge
+            omega
+
+/-- A duplicate-free list of length `n` drawn from `0..n-1`
+    is a permutation of `0..n-1`: every `a < n` occurs
+    (else the list fits in the `n - 1` others), and counts
+    then agree everywhere. -/
+theorem perm_range_of_nodup_subset_length {l : List Nat} {n : Nat}
+    (hnd : l.Nodup) (hsub : ∀ x ∈ l, x < n)
+    (hlen : l.length = n) : l.Perm (List.range n) := by
+  rw [List.perm_iff_count]
+  intro a
+  rw [hnd.count, List.count_range]
+  by_cases ha : a < n
+  · simp only [ha, ite_true]
+    by_cases hmem : a ∈ l
+    · simp [hmem]
+    · exfalso
+      have hsub' : l ⊆ (List.range n).erase a := by
+        intro x hx
+        exact mem_erase_of_ne
+          (fun e => hmem (e ▸ hx))
+          (List.mem_range.mpr (hsub x hx))
+      have hle := hnd.length_le_of_subset hsub'
+      rw [List.length_erase_of_mem (List.mem_range.mpr ha),
+          List.length_range] at hle
+      omega
+  · have hna : a ∉ l := fun hmem => ha (hsub a hmem)
+    simp [ha, hna]
+
+theorem range_nodup (n : Nat) : (List.range n).Nodup := by
+  induction n with
+  | zero => simp
+  | succ n ih =>
+      rw [List.range_succ, List.nodup_append]
+      refine ⟨ih, by simp, ?_⟩
+      intro x hx y hy hxy
+      simp only [List.mem_singleton] at hy
+      subst hy; subst hxy
+      simp at hx
+
+/-- Soundness of a returned order: a permutation of the
+    nodes, every edge pointing forward.  Validity excludes
+    the surface panic case (out-of-range neighbour). -/
+theorem topoSort_some_spec {adj : Nat → List Nat} {n : Nat}
+    {order : List Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n)
+    (h : topoSort adj n = some order) :
+    order.Perm (List.range n) ∧
+    ∀ u, u < n → ∀ v ∈ adj u, pos order u < pos order v := by
+  have hlen : (kahn adj n (List.range n)).length = n := by
+    unfold topoSort at h
+    by_cases hl : (kahn adj n (List.range n)).length = n
+    · exact hl
+    · simp [hl] at h
+  have horder : order = kahn adj n (List.range n) := by
+    unfold topoSort at h
+    simp [hlen] at h
+    exact h.symm
+  subst horder
+  have hmem : ∀ x, x < n → x ∈ kahn adj n (List.range n) := by
+    intro x hx
+    by_cases hxm : x ∈ kahn adj n (List.range n)
+    · exact hxm
+    · exfalso
+      have hnd := kahn_nodup (adj := adj) n (List.range n) (range_nodup n)
+      have hsub' : kahn adj n (List.range n) ⊆
+          (List.range n).erase x := by
+        intro y hy
+        exact mem_erase_of_ne
+          (fun e => hxm (e ▸ hy))
+          (List.mem_range.mpr (by
+            have := kahn_subset n (List.range n) hy
+            exact List.mem_range.mp this))
+      have hle := hnd.length_le_of_subset hsub'
+      rw [List.length_erase_of_mem (List.mem_range.mpr hx),
+          List.length_range] at hle
+      omega
+  constructor
+  · exact perm_range_of_nodup_subset_length
+      (kahn_nodup (adj := adj) n _ (range_nodup n))
+      (fun x hx => List.mem_range.mp (kahn_subset n _ hx))
+      hlen
+  · intro u hu v hv
+    exact kahn_edge_before n _ (hmem u hu)
+      (hmem v (hvalid u hu v hv)) hv
+
+/-- Positions increase along any directed path starting
+    inside the node set (validity keeps the path inside),
+    and the path ends inside too. -/
+theorem path_pos_lt {adj : Nat → List Nat} {n : Nat}
+    {order : List Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n)
+    (hedge : ∀ u, u < n → ∀ v ∈ adj u, pos order u < pos order v)
+    {a b : Nat} (ha : a < n) (hpath : Path adj a b) :
+    pos order a < pos order b ∧ b < n := by
+  revert ha
+  induction hpath with
+  | single h => intro ha; exact ⟨hedge _ ha _ h, hvalid _ ha _ h⟩
+  | step _ h ih =>
+      intro ha
+      obtain ⟨hpos, hy⟩ := ih ha
+      exact ⟨Nat.lt_trans hpos (hedge _ hy _ h), hvalid _ hy _ h⟩
+
+/-- A returned order implies acyclicity: a cycle would give
+    `pos order v < pos order v`. -/
+theorem topoSort_some_acyclic {adj : Nat → List Nat} {n : Nat}
+    {order : List Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n)
+    (h : topoSort adj n = some order) :
+    ¬ HasCycleIn adj n := by
+  rintro ⟨v, hv, hpath⟩
+  obtain ⟨_, hedge⟩ := topoSort_some_spec hvalid h
+  obtain ⟨hlt, _⟩ := path_pos_lt hvalid hedge hv hpath
+  omega
+
+/- ── Completeness: acyclic implies an order is returned ──
+
+   The one real lemma is `source_exists`: a nonempty
+   remaining set with no directed cycle through any of its
+   nodes has a ready node.  Otherwise every remaining node
+   has a remaining predecessor; iterating predecessors
+   `rem.length + 1` times (`predChain`) yields a list longer
+   than `rem` drawn from `rem`, so it repeats a node, and
+   the segment between the two occurrences is a directed
+   cycle (`PredChain` records the consecutive predecessor
+   edges; `path_of_chain_mem` reads a path back along it).
+   Kahn then never gets stuck before the remaining set is
+   empty (`kahn_complete`). -/
+
+/-- A predecessor chain: consecutive entries `v, w` satisfy
+    `v ∈ adj w` (w is a predecessor of v). -/
+inductive PredChain (adj : Nat → List Nat) : List Nat → Prop where
+  | nil : PredChain adj []
+  | single (v : Nat) : PredChain adj [v]
+  | cons {v w : Nat} {rest : List Nat} :
+      v ∈ adj w → PredChain adj (w :: rest) →
+      PredChain adj (v :: w :: rest)
+
+theorem predChain_suffix {adj : Nat → List Nat} :
+    ∀ (pre l : List Nat), PredChain adj (pre ++ l) →
+      PredChain adj l := by
+  intro pre
+  induction pre with
+  | nil => intro l h; exact h
+  | cons x xs ih =>
+      intro l h
+      apply ih
+      cases xs with
+      | nil =>
+          cases l with
+          | nil => exact PredChain.nil
+          | cons y ys =>
+              cases h with
+              | cons _ hrest => exact hrest
+      | cons y ys =>
+          cases h with
+          | cons _ hrest => exact hrest
+
+/-- Reading a predecessor chain backwards: a later entry
+    reaches the head by a directed path. -/
+theorem path_of_chain_mem {adj : Nat → List Nat} :
+    ∀ {v : Nat} {rest : List Nat},
+      PredChain adj (v :: rest) → ∀ {w : Nat}, w ∈ rest →
+      Path adj w v := by
+  intro v rest
+  induction rest generalizing v with
+  | nil => intro _ w hw; simp at hw
+  | cons x xs ih =>
+      intro hchain w hw
+      cases hchain with
+      | cons hedge hrest =>
+          simp only [List.mem_cons] at hw
+          rcases hw with rfl | hw
+          · exact Path.single hedge
+          · exact Path.step (ih hrest hw) hedge
+
+/-- A non-duplicate-free list splits at a repeated entry:
+    `pre ++ a :: mid` with `a` occurring again in `mid`. -/
+theorem exists_split_of_not_nodup {l : List Nat}
+    (h : ¬ l.Nodup) :
+    ∃ (pre : List Nat) (a : Nat) (mid : List Nat),
+      l = pre ++ a :: mid ∧ a ∈ mid := by
+  induction l with
+  | nil => exact absurd (by simp) h
+  | cons x xs ih =>
+      by_cases hx : x ∈ xs
+      · exact ⟨[], x, xs, rfl, hx⟩
+      · have hxs : ¬ xs.Nodup := by
+          intro hnd
+          exact h (List.nodup_cons.mpr ⟨hx, hnd⟩)
+        obtain ⟨pre, a, mid, hsplit, hmem⟩ := ih hxs
+        exact ⟨x :: pre, a, mid, by simp [hsplit], hmem⟩
+
+/-- Iterate a predecessor choice `k` times from `v`:
+    `[v, f v, f (f v), ...]`, length `k + 1`. -/
+def predChain (f : Nat → Nat) : Nat → Nat → List Nat
+  | 0, v => [v]
+  | k + 1, v => v :: predChain f k (f v)
+
+theorem predChain_length (f : Nat → Nat) :
+    ∀ (k v : Nat), (predChain f k v).length = k + 1 := by
+  intro k
+  induction k with
+  | zero => intro v; rfl
+  | succ k ih => intro v; simp [predChain, ih]
+
+theorem predChain_mem {f : Nat → Nat} {rem : List Nat}
+    (hf : ∀ v ∈ rem, f v ∈ rem) :
+    ∀ (k : Nat) {v : Nat}, v ∈ rem →
+      ∀ x ∈ predChain f k v, x ∈ rem := by
+  intro k
+  induction k with
+  | zero =>
+      intro v hv x hx
+      simp [predChain] at hx
+      rwa [hx]
+  | succ k ih =>
+      intro v hv x hx
+      simp only [predChain, List.mem_cons] at hx
+      rcases hx with rfl | hx
+      · exact hv
+      · exact ih (hf v hv) x hx
+
+theorem predChain_chain {adj : Nat → List Nat} {f : Nat → Nat}
+    {rem : List Nat}
+    (hfmem : ∀ v ∈ rem, f v ∈ rem)
+    (hfedge : ∀ v ∈ rem, v ∈ adj (f v)) :
+    ∀ (k : Nat) {v : Nat}, v ∈ rem →
+      PredChain adj (predChain f k v) := by
+  intro k
+  induction k with
+  | zero => intro v _; exact PredChain.single v
+  | succ k ih =>
+      intro v hv
+      cases k with
+      | zero =>
+          exact PredChain.cons (hfedge v hv)
+            (PredChain.single (f v))
+      | succ k =>
+          exact PredChain.cons (hfedge v hv)
+            (ih (hfmem v hv))
+
+/-- Source existence: a nonempty remaining set through
+    whose nodes no directed cycle runs has a ready node --
+    one with no incoming edge from the remaining set. -/
+theorem source_exists {adj : Nat → List Nat} {rem : List Nat}
+    (hne : rem ≠ [])
+    (hacyc : ∀ v ∈ rem, ¬ Path adj v v) :
+    ∃ v ∈ rem, ∀ u ∈ rem, v ∉ adj u := by
+  by_cases hready : ∃ v ∈ rem, ∀ u ∈ rem, v ∉ adj u
+  · exact hready
+  · exfalso
+    -- Every remaining node has a remaining predecessor.
+    have hpred : ∀ v ∈ rem, ∃ u ∈ rem, v ∈ adj u := by
+      intro v hv
+      by_cases h : ∃ u ∈ rem, v ∈ adj u
+      · exact h
+      · exact absurd ⟨v, hv, fun u hu hedge =>
+          h ⟨u, hu, hedge⟩⟩ hready
+    -- Choose predecessors computably by search, as the
+    -- surface indegree table would witness them.
+    let f : Nat → Nat := fun v =>
+      (rem.find? (fun u => decide (v ∈ adj u))).getD v
+    have hf : ∀ v ∈ rem, f v ∈ rem ∧ v ∈ adj (f v) := by
+      intro v hv
+      obtain ⟨u, hu, hedge⟩ := hpred v hv
+      have hsome : (rem.find?
+          (fun u => decide (v ∈ adj u))).isSome := by
+        rw [List.find?_isSome]
+        exact ⟨u, hu, by simp [hedge]⟩
+      obtain ⟨w, hw⟩ := Option.isSome_iff_exists.mp hsome
+      have hwmem : w ∈ rem := List.mem_of_find?_eq_some hw
+      have hwedge : v ∈ adj w := by
+        have h := List.find?_some hw
+        simp only [decide_eq_true_eq] at h
+        exact h
+      have hfw : f v = w := by simp [f, hw]
+      exact ⟨hfw ▸ hwmem, hfw ▸ hwedge⟩
+    obtain ⟨v₀, hv₀⟩ : ∃ v, v ∈ rem := by
+      cases rem with
+      | nil => exact absurd rfl hne
+      | cons x xs => exact ⟨x, by simp⟩
+    -- The predecessor chain outgrows `rem`, so it repeats.
+    have hlen : (predChain f rem.length v₀).length =
+        rem.length + 1 :=
+      predChain_length f rem.length v₀
+    have hsub : ∀ x ∈ predChain f rem.length v₀, x ∈ rem :=
+      predChain_mem (fun v hv => (hf v hv).1) _ hv₀
+    have hnotnd : ¬ (predChain f rem.length v₀).Nodup := by
+      intro hnd
+      have hle := hnd.length_le_of_subset hsub
+      omega
+    obtain ⟨pre, a, mid, hsplit, hamem⟩ :=
+      exists_split_of_not_nodup hnotnd
+    have hchain : PredChain adj (predChain f rem.length v₀) :=
+      predChain_chain (fun v hv => (hf v hv).1)
+        (fun v hv => (hf v hv).2) _ hv₀
+    have hsuffix : PredChain adj (a :: mid) := by
+      have := predChain_suffix (adj := adj) pre (a :: mid)
+      rw [← hsplit] at this
+      exact this hchain
+    have hpath : Path adj a a := path_of_chain_mem hsuffix hamem
+    have hamem_rem : a ∈ rem := hsub a (by
+      rw [hsplit]
+      exact List.mem_append_right pre (by simp))
+    exact hacyc a hamem_rem hpath
+
+/-- Kahn never gets stuck on an acyclic remaining set:
+    with at least as much fuel as remaining nodes, it emits
+    all of them. -/
+theorem kahn_complete {adj : Nat → List Nat} :
+    ∀ (fuel : Nat) (rem : List Nat), rem.Nodup →
+      (∀ v ∈ rem, ¬ Path adj v v) → rem.length ≤ fuel →
+      (kahn adj fuel rem).length = rem.length := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro rem _ _ hlen
+      have : rem = [] := List.length_eq_zero_iff.mp (by omega)
+      simp [kahn, this]
+  | succ fuel ih =>
+      intro rem hnd hacyc hlen
+      cases rem with
+      | nil => simp [kahn]
+      | cons x xs =>
+          obtain ⟨v, hvrem, hvready⟩ :=
+            source_exists (by simp) hacyc
+          simp only [kahn]
+          cases hf : (x :: xs).find?
+              (fun v => decide (∀ u ∈ x :: xs, v ∉ adj u)) with
+          | none =>
+              exfalso
+              rw [List.find?_eq_none] at hf
+              exact hf v hvrem (by rw [decide_eq_true_eq]; exact hvready)
+          | some w =>
+              have hwrem : w ∈ x :: xs :=
+                List.mem_of_find?_eq_some hf
+              simp only [List.length_cons]
+              have hrest := ih ((x :: xs).erase w) (hnd.erase w)
+                (fun y hy => hacyc y (List.mem_of_mem_erase hy))
+                (by
+                  rw [List.length_erase_of_mem hwrem]
+                  simp at hlen ⊢; omega)
+              rw [hrest, List.length_erase_of_mem hwrem]
+              have hpos : 0 < (x :: xs).length :=
+                List.length_pos_of_mem hwrem
+              simp only [List.length_cons] at hpos ⊢
+              omega
+
+/-- Completeness: an acyclic graph returns an order. -/
+theorem topoSort_some_of_acyclic {adj : Nat → List Nat}
+    {n : Nat} (hacyc : ¬ HasCycleIn adj n) :
+    ∃ order, topoSort adj n = some order := by
+  have hlen : (kahn adj n (List.range n)).length = n := by
+    have h := kahn_complete n (List.range n) (range_nodup n)
+      (fun v hv hpath =>
+        hacyc ⟨v, List.mem_range.mp hv, hpath⟩)
+      (by simp)
+    rwa [List.length_range] at h
+  exact ⟨kahn adj n (List.range n), by
+    unfold topoSort; simp [hlen]⟩
+
+/-- The surface contract, both directions: `none` iff a
+    directed cycle exists among the nodes.  Validity
+    excludes the out-of-range-neighbour panic case. -/
+theorem topoSort_none_iff_cycle {adj : Nat → List Nat}
+    {n : Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n) :
+    topoSort adj n = none ↔ HasCycleIn adj n := by
+  constructor
+  · intro hnone
+    by_cases hcyc : HasCycleIn adj n
+    · exact hcyc
+    · obtain ⟨order, hsome⟩ := topoSort_some_of_acyclic hcyc
+      rw [hnone] at hsome
+      simp at hsome
+  · intro hcyc
+    cases h : topoSort adj n with
+    | none => rfl
+    | some order =>
+        exact absurd hcyc (topoSort_some_acyclic hvalid h)
+
+/-- `graph_has_cycle` correspondence. -/
+theorem hasCycle_iff {adj : Nat → List Nat} {n : Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n) :
+    hasCycle adj n = true ↔ HasCycleIn adj n := by
+  unfold hasCycle
+  rw [Option.isNone_iff_eq_none]
+  exact topoSort_none_iff_cycle hvalid
+
+/-- The full specification in one statement: under
+    validity, either an order is returned -- a permutation
+    of the nodes with every edge pointing forward -- or
+    `none` is returned and a directed cycle exists. -/
+theorem topoSort_spec {adj : Nat → List Nat} {n : Nat}
+    (hvalid : ∀ u, u < n → ∀ v ∈ adj u, v < n) :
+    (∃ order, topoSort adj n = some order ∧
+      order.Perm (List.range n) ∧
+      ∀ u, u < n → ∀ v ∈ adj u, pos order u < pos order v) ∨
+    (topoSort adj n = none ∧ HasCycleIn adj n) := by
+  by_cases hcyc : HasCycleIn adj n
+  · exact Or.inr ⟨(topoSort_none_iff_cycle hvalid).mpr hcyc,
+      hcyc⟩
+  · obtain ⟨order, hsome⟩ := topoSort_some_of_acyclic hcyc
+    obtain ⟨hperm, hedge⟩ := topoSort_some_spec hvalid hsome
+    exact Or.inl ⟨order, hsome, hperm, hedge⟩
+
+-- Golden graph (0→1,2 ; 1→3 ; 2→3 ; 3→4 ; 5 isolated):
+-- the model's smallest-ready order.  The surface FIFO queue
+-- returns [0, 5, 1, 2, 3, 4] for the same graph (golden
+-- topo line); both are topological orders, and the exact
+-- surface order is pinned by the linkage check.
+example : topoSort AlgoGraph.goldenAdj 6 =
+    some [0, 1, 2, 3, 4, 5] := by decide
+example : hasCycle AlgoGraph.goldenAdj 6 = false := by decide
+-- A 2-cycle, a self-loop, and a cycle behind an acyclic
+-- prefix all return none; duplicate edges change nothing;
+-- the empty graph returns the empty order.
+example : topoSort (fun u => match u with
+    | 0 => [1] | 1 => [0] | _ => []) 2 = none := by decide
+example : topoSort (fun u => match u with
+    | 0 => [0] | _ => []) 1 = none := by decide
+example : topoSort (fun u => match u with
+    | 0 => [1] | 1 => [2] | 2 => [1] | _ => []) 3 =
+    none := by decide
+example : topoSort (fun u => match u with
+    | 0 => [1, 1] | _ => []) 2 = some [0, 1] := by decide
+example : topoSort (fun _ => []) 0 = some [] := by decide
+example : topoSort (fun _ => []) 4 = some [0, 1, 2, 3] := by
+  decide
+
+end AlgoTopo
+
 /- ── Algo stdlib model: Knuth-Morris-Pratt string search ─────
 
    Correspondence with library/algo/algo.xh.  Bytes are

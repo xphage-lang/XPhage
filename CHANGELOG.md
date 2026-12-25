@@ -25,6 +25,35 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: topological sort ∀-theorems — an `AlgoTopo`
+  model in `tests/formal/lean/XPhageCore.lean` of
+  `graph_topo_sort`/`graph_has_cycle` as Kahn emission over
+  a remaining set (emit a node with no incoming edge from a
+  remaining node, the condition the surface indegree table
+  implements; smallest ready id first where the surface
+  uses a FIFO queue, so emission order differs in general
+  while both are topological orders). Proved for every
+  graph under the validity hypothesis excluding the
+  out-of-range-neighbour panic: a returned order is a
+  permutation of the nodes with every edge pointing
+  forward (`topoSort_some_spec`), a returned order implies
+  no directed cycle (`topoSort_some_acyclic`), an acyclic
+  graph always returns an order
+  (`topoSort_some_of_acyclic`, via `source_exists`:
+  iterating predecessors in a nonempty acyclic remaining
+  set must repeat a node, and the repeated segment is a
+  cycle), and together `topoSort_none_iff_cycle` — `none`
+  iff a directed cycle exists, both directions (Kahn,
+  CACM 1962). `tests/formal/check_algo_linkage.py` now also
+  compares exact surface topo orders and `graph_has_cycle`
+  against a queue oracle that validates the proved
+  specification per case (permutation, edges forward, or
+  an independently detected cycle; self-loop,
+  prefix-hidden cycle and duplicate-edge cases included).
+  Dijkstra/Bellman-Ford/Floyd/A*/MST/SCC models remain
+  open. Not a whole-language claim, limitations stays, no
+  `sorry`.
+
 - Formal core: bottom-up heapify ∀-theorem — the surface
   `heapify_dir` loop itself is now modelled in
   `AlgoHeapArr` (`heapifyDir`: `i = len / 2`, decrement,

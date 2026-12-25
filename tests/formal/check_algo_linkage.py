@@ -3,21 +3,30 @@
 
 The Lean formal core (tests/formal/lean/XPhageCore.lean) proves,
 for every input, the KMP failure-function/search specification
-(AlgoKMP), BFS soundness+completeness (AlgoGraph) and the
-heap array-layout invariant in both directions
-(AlgoHeapArr, bottom-up heapifyDir included) for functional
-models of library/algo/algo.xh.
+(AlgoKMP), BFS soundness+completeness (AlgoGraph), topological
+sort soundness+completeness -- a returned order is a permutation
+with every edge pointing forward, and none iff a directed cycle
+exists (AlgoTopo) -- and the heap array-layout invariant in both
+directions (AlgoHeapArr, bottom-up heapifyDir included) for
+functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program
-exercising algo_kmp_table / algo_kmp_search, graph_bfs and
-the min/max heap push/pop/heapify surface on a fixed case
-table, runs it with the real compiler, and compares every
-line against an independent Python oracle written from the
-specification (naive longest-proper-border, naive occurrence
-scan, textbook BFS queue, sorted drain) -- not from the
-surface algorithm; the exact heapify layout lines restate
-the heapify_dir loop itself (i = len/2, decrement, sift
-down), since the layout is the specification there.  A case
+exercising algo_kmp_table / algo_kmp_search, graph_bfs,
+graph_topo_sort / graph_has_cycle and the min/max heap
+push/pop/heapify surface on a fixed case table, runs it with
+the real compiler, and compares every line against an
+independent Python oracle written from the specification
+(naive longest-proper-border, naive occurrence scan, textbook
+BFS queue, sorted drain) -- not from the surface algorithm;
+the exact heapify layout lines restate the heapify_dir loop
+itself (i = len/2, decrement, sift down), since the layout is
+the specification there, and the topo lines likewise restate
+the surface Kahn queue discipline (indegrees with multiplicity,
+initially-ready ascending, FIFO, newly-ready appended in
+adjacency order), since the Lean model abstracts emission to
+smallest-ready-first; the topo oracle additionally validates
+the proved specification on every case (permutation plus
+every edge forward, or an independently detected cycle).  A case
 changed on either side alone fails.  Every run also self-tests the mismatch path:
 one expected line is flipped in memory and the comparison
 must report a mismatch.
@@ -25,7 +34,8 @@ must report a mismatch.
 Honest scope: the case table is finite; it ties the surface
 to the proved specification on these cases (overlapping
 matches, empty pattern, isolated node, duplicate edges,
-duplicates and negatives in both heap directions), it is
+self-loop and prefix-hidden cycles, duplicates and negatives
+in both heap directions), it is
 not a proof that the surface refines the
 model on every input (translation-validation spirit: Pnueli,
 Siegel & Singerman, TACAS 1998).  No whole-language or
@@ -67,6 +77,21 @@ BFS_CASES = [
     ([[1], [0, 2], [3], []], 0),
     ([[], [2], [1]], 1),
     ([[1, 1, 2], [2], []], 0),
+]
+
+# adjacency lists; node ids 0..n-1
+TOPO_CASES = [
+    [[1, 2], [3], [3], [4], [], []],          # golden DAG + isolated
+    [[1], [0]],                               # 2-cycle
+    [[0]],                                    # self-loop
+    [[1], [2], [1]],                          # cycle behind a prefix
+    [[1, 1], []],                             # duplicate edge
+    [],                                       # empty graph
+    [[], [], []],                             # all isolated
+    [[2], [2], [3], []],                      # diamond-ish, ready order
+    [[], [0], [1], [2]],                      # chain against id order
+    [[1, 3], [2], [3], [4], []],              # layered DAG
+    [[1], [2], [0], [4], []],                 # cycle + acyclic part
 ]
 
 HEAP_CASES = [
@@ -112,6 +137,56 @@ def oracle_bfs(adj, start):
     return order
 
 
+def oracle_topo(adj):
+    """Exact surface Kahn order (indegree queue), validated
+    against the proved specification: a returned order must
+    be a permutation of the nodes with every edge pointing
+    forward; none must coincide with an independently
+    detected directed cycle (DFS colours).  Returns the
+    order list, or None on a cycle."""
+    n = len(adj)
+    indeg = [0] * n
+    for u in range(n):
+        for w in adj[u]:
+            indeg[w] += 1
+    q = deque(u for u in range(n) if indeg[u] == 0)
+    order = []
+    while q:
+        u = q.popleft()
+        order.append(u)
+        for w in adj[u]:
+            indeg[w] -= 1
+            if indeg[w] == 0:
+                q.append(w)
+    # independent cycle detection
+    color = [0] * n  # 0 unvisited, 1 on stack, 2 done
+    has_cycle = False
+
+    def dfs(u):
+        nonlocal has_cycle
+        color[u] = 1
+        for w in adj[u]:
+            if color[w] == 1:
+                has_cycle = True
+            elif color[w] == 0:
+                dfs(w)
+        color[u] = 2
+
+    for u in range(n):
+        if color[u] == 0:
+            dfs(u)
+    if len(order) != n:
+        assert has_cycle, f"topo none but no cycle: {adj}"
+        return None
+    assert not has_cycle, f"topo order but cycle exists: {adj}"
+    assert sorted(order) == list(range(n)), f"not a permutation: {adj}"
+    pos = {v: i for i, v in enumerate(order)}
+    for u in range(n):
+        for w in adj[u]:
+            assert pos[u] < pos[w], f"edge {u}->{w} backward: {adj}"
+    return order
+
+
 def oracle_heapify_layout(vals, largest):
     """Exact Vec layout after heapify_dir: bottom-up sift-down
     from len//2 - 1 to 0, choosing the before-most child."""
@@ -152,6 +227,14 @@ def expected_lines():
         lines.append(fmt(f"kmp_{text}_{pat}", oracle_kmp(text, pat)))
     for idx, (adj, start) in enumerate(BFS_CASES):
         lines.append(fmt(f"bfs{idx}_{start}", oracle_bfs(adj, start)))
+    for idx, adj in enumerate(TOPO_CASES):
+        order = oracle_topo(adj)
+        if order is None:
+            lines.append(f"topo{idx} none")
+            lines.append(f"topo{idx}_cyc true")
+        else:
+            lines.append(fmt(f"topo{idx}", order))
+            lines.append(f"topo{idx}_cyc false")
     for idx, vals in enumerate(HEAP_CASES):
         lines.append(fmt(f"heapmin{idx}", sorted(vals)))
         lines.append(fmt(f"heapmax{idx}", sorted(vals, reverse=True)))
@@ -187,6 +270,18 @@ def gen_program():
                 src.append(f"    r{idx}_{u}.push({w})")
             src.append(f"    adj{idx}.push(r{idx}_{u})")
         src.append(f'    show_ints("bfs{idx}_{start}", graph_bfs(adj{idx}, {start}))')
+    for idx, adj in enumerate(TOPO_CASES):
+        src.append(f"    shadow tadj{idx}: Vec<Vec<int>> = spawn Vec<Vec<int>> {{ }}")
+        for u, nbrs in enumerate(adj):
+            src.append(f"    shadow tr{idx}_{u}: Vec<int> = spawn Vec<int> {{ }}")
+            for w in nbrs:
+                src.append(f"    tr{idx}_{u}.push({w})")
+            src.append(f"    tadj{idx}.push(tr{idx}_{u})")
+        src.append(f"    probe graph_topo_sort(tadj{idx}) {{")
+        src.append(f'        diverge Option.Some(order) -> show_ints("topo{idx}", order)')
+        src.append(f'        diverge Option.None -> beam "topo{idx} none"')
+        src.append("    }")
+        src.append(f'    beam f"topo{idx}_cyc {{graph_has_cycle(tadj{idx})}}"')
     for idx, vals in enumerate(HEAP_CASES):
         for kind, push, pop, heapify in [
             ("heapmin", "heap_push", "heap_pop", None),
@@ -262,7 +357,8 @@ def main():
         return 1
     print(f"algo linkage: {len(expected)} cases agree "
           f"(pi x{len(PI_PATTERNS)}, kmp x{len(KMP_CASES)}, "
-          f"bfs x{len(BFS_CASES)}, heap x{len(HEAP_CASES) * 6}); "
+          f"bfs x{len(BFS_CASES)}, topo x{len(TOPO_CASES) * 2}, "
+          f"heap x{len(HEAP_CASES) * 6}); "
           "mismatch self-test caught")
     return 0
 

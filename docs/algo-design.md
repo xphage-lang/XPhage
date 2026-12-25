@@ -267,6 +267,33 @@ seen-array layout and visit order beyond the golden graph
 are not modelled; `check_algo_linkage.py` ties the surface
 order to a textbook-BFS oracle on its case table.
 
+Topological sort is modelled as Kahn emission over a
+remaining set (`AlgoTopo`): repeatedly emit a node with no
+incoming edge from a remaining node -- the condition the
+surface indegree table implements (duplicate edges count
+with multiplicity in the table but do not change readiness)
+-- smallest ready id first, where the surface uses a FIFO
+queue, so the emission order differs in general (golden
+graph: model `[0, 1, 2, 3, 4, 5]`, surface
+`[0, 5, 1, 2, 3, 4]`) while both are topological orders.
+Proved for every graph (under the validity hypothesis that
+excludes the out-of-range-neighbour panic): a returned order
+is a permutation of the nodes with every edge pointing
+forward (`topoSort_some_spec`), a returned order implies no
+directed cycle (`topoSort_some_acyclic`), an acyclic graph
+always returns an order (`topoSort_some_of_acyclic`, via
+`source_exists` -- a nonempty acyclic remaining set has a
+ready node, proved by iterating predecessors until a node
+repeats), and together `topoSort_none_iff_cycle`: `none`
+iff a directed cycle exists, the surface contract in both
+directions; `hasCycle_iff` is the `graph_has_cycle`
+correspondence. The indegree table and queue layout are not
+modelled; `check_algo_linkage.py` ties the exact surface
+order to a queue oracle that also validates the proved
+specification on each case (permutation, edges forward, or
+an independently detected cycle), plus the golden topo
+lines.
+
 The layout-level correspondence is tied to the surface by
 execution instead: golden `algo`/`algo2` (Python-oracle
 expected output, including `heap_pop_order`) pass on the

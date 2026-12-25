@@ -1793,6 +1793,41 @@ is tied to the specification by
 lines. Not a whole-language claim; the limitations section
 stays.
 
+## Algo stdlib: topological sort
+
+The `AlgoTopo` model mechanizes `graph_topo_sort` /
+`graph_has_cycle` from `library/algo/algo.xh` as Kahn
+emission over a remaining set: repeatedly emit a node with
+no incoming edge from a remaining node, the condition the
+surface indegree table implements (duplicate edges count
+with multiplicity in the table, which does not change
+readiness), smallest ready id first where the surface uses
+a FIFO queue -- the emission order differs in general
+(golden graph: model `[0, 1, 2, 3, 4, 5]`, surface
+`[0, 5, 1, 2, 3, 4]`), both topological orders. Proved for
+every graph, under the validity hypothesis excluding the
+out-of-range-neighbour panic: a returned order is a
+permutation of the nodes with every edge pointing forward
+in it (`topoSort_some_spec`, position read by `pos`); a
+returned order implies no directed cycle among the nodes
+(`topoSort_some_acyclic`); an acyclic graph always returns
+an order (`topoSort_some_of_acyclic`), via `source_exists`
+-- a nonempty remaining set with no cycle through its
+nodes has a ready node, proved by iterating a predecessor
+choice `rem.length + 1` times until a node repeats, the
+segment between occurrences being a directed cycle; and
+together `topoSort_none_iff_cycle`: `none` iff a directed
+cycle exists, both directions of the surface contract,
+with `hasCycle_iff` for `graph_has_cycle` and
+`topoSort_spec` stating the whole specification in one
+disjunction. The indegree table and queue layout are not
+modelled; the surface is tied to the specification by
+`tests/formal/check_algo_linkage.py` (exact queue-order
+oracle that also validates permutation/edge-forward or an
+independently detected cycle per case) and the golden topo
+lines. Not a whole-language claim; the limitations section
+stays.
+
 ## Algo stdlib: heap array layout
 
 The `AlgoHeapArr` model mechanizes the surface heap layout
@@ -1865,6 +1900,9 @@ limitations section stays.
 - Moore, "The shortest path through a maze", *Proc. Int.
   Symp. on the Theory of Switching*, 1959 — breadth-first
   layering the BFS core mechanizes, no code copied.
+- Kahn, "Topological sorting of large networks", *CACM*
+  5(11), 1962 — the indegree queue whose ready condition
+  the topological-sort core mechanizes, no code copied.
 - Knuth, Morris & Pratt, "Fast pattern matching in
   strings", *SIAM Journal on Computing* 6(2), 1977 — the
   failure function the KMP core mechanizes; the scan never
