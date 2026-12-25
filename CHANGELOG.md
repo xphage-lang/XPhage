@@ -25,6 +25,24 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: algo linkage generated axis —
+  `tests/formal/check_algo_linkage.py` now appends a
+  deterministic seeded generated case family (222
+  generated cases on every algo axis: strings, directed
+  and weighted graphs, admissible usually-inconsistent
+  A* heuristics, MST edge sets, integer lists) to the
+  hand-written table, judged by the same independent
+  oracles with their per-case specification assertions;
+  default seed fixed for CI (667 cases agree),
+  `XPHAGE_LINKAGE_SEED=<int>` selects a different
+  family for seed sweeps. The first sweep exposed and
+  fixed a Prim oracle bug (brute-force optimum must be
+  restricted to the start component). Each run is still
+  finite and generated testing is not a refinement
+  proof. Source: Claessen & Hughes, *ICFP* 2000,
+  pp. 268-279. Not a whole-language claim, limitations
+  stays, no `sorry`.
+
 - Formal core: backend control-flow/call ∀-theorem — a
   `BackendControl` model in
   `tests/formal/lean/XPhageCore.lean` extending the
