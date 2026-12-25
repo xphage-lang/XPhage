@@ -66021,6 +66021,190 @@ example :
       (.ifLt (.lit 2) (.lit 3) (.base (.lit 10))
         (.base (.lit 20))) = some 10 := by decide
 
+
+/- ── Fuel monotonicity and halt determinism ─────────────
+
+   Two ∀-properties the preservation theorem above
+   silently relies on, now mechanized.  (1) Fuel
+   adequacy: a source program that evaluates within
+   `fuel` evaluates to the same value within any
+   larger budget, so `compileC_preserves` is not an
+   artefact of one exact fuel count -- loops and
+   recursive calls included.  (2) Halt determinism:
+   the machine is a function (`cStep`), so two runs
+   from one state that both halt halt in the same
+   state; the compiled program's result is unique,
+   not merely existent.  Together: evaluating at any
+   sufficient fuel and running the compiled segment
+   determine one value.  Sources: the fuel/adequacy
+   discipline of Leroy, CACM 52(7), 2009, and the
+   determinism of a functional small-step semantics
+   (Pierce, *Types and Programming Languages*, 2002,
+   ch. 3); the statements and proofs are this
+   project's own.  Honest scope unchanged: the
+   modelled fragment only, not a verified compiler. -/
+
+theorem cEval_fuel_mono_aux : ∀ fuel : Nat,
+    (∀ (k : Nat) (funcs : List CExpr) (env : List Int)
+        (e : CExpr) (v : Int),
+      cEval fuel funcs env e = some v →
+      cEval (fuel + k) funcs env e = some v) ∧
+    (∀ (k : Nat) (funcs : List CExpr) (env : List Int)
+        (a b : SExpr) (body : CExpr) (acc v : Int),
+      cWhile fuel funcs env a b body acc = some v →
+      cWhile (fuel + k) funcs env a b body acc =
+        some v) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      constructor
+      · intro k funcs env e v h
+        cases e <;> simp [cEval] at h
+      · intro k funcs env a b body acc v h
+        simp [cWhile] at h
+  | succ fuel ih =>
+      obtain ⟨ihEval, ihWhile⟩ := ih
+      constructor
+      · intro k funcs env e v h
+        have harith : fuel + 1 + k = (fuel + k) + 1 := by
+          omega
+        rw [harith]
+        cases e with
+        | base e =>
+            simp only [cEval] at h ⊢
+            exact h
+        | ifLt a b t e =>
+            simp only [cEval] at h ⊢
+            by_cases hlt : sEval env a < sEval env b
+            · rw [if_pos hlt] at h ⊢
+              exact ihEval k funcs env t v h
+            · rw [if_neg hlt] at h ⊢
+              exact ihEval k funcs env e v h
+        | whileLt a b body =>
+            simp only [cEval] at h ⊢
+            exact ihWhile k funcs env a b body 0 v h
+        | call f arg =>
+            simp only [cEval] at h ⊢
+            cases hbody : funcs[f]? with
+            | none => simp [hbody] at h
+            | some body =>
+                simp only [hbody] at h ⊢
+                exact ihEval k funcs [sEval env arg] body
+                  v h
+        | addC x y =>
+            simp only [cEval] at h ⊢
+            cases hx : cEval fuel funcs env x with
+            | none => simp [hx] at h
+            | some vx =>
+                cases hy : cEval fuel funcs env y with
+                | none => simp [hx, hy] at h
+                | some vy =>
+                    simp only [hx, hy] at h
+                    have hx' := ihEval k funcs env x vx hx
+                    have hy' := ihEval k funcs env y vy hy
+                    simp only [hx', hy']
+                    exact h
+        | mulC x y =>
+            simp only [cEval] at h ⊢
+            cases hx : cEval fuel funcs env x with
+            | none => simp [hx] at h
+            | some vx =>
+                cases hy : cEval fuel funcs env y with
+                | none => simp [hx, hy] at h
+                | some vy =>
+                    simp only [hx, hy] at h
+                    have hx' := ihEval k funcs env x vx hx
+                    have hy' := ihEval k funcs env y vy hy
+                    simp only [hx', hy']
+                    exact h
+      · intro k funcs env a b body acc v h
+        have harith : fuel + 1 + k = (fuel + k) + 1 := by
+          omega
+        rw [harith]
+        simp only [cWhile] at h ⊢
+        by_cases hlt :
+            sEval (acc :: env) a < sEval (acc :: env) b
+        · rw [if_pos hlt] at h ⊢
+          cases hbody : cEval fuel funcs (acc :: env)
+              body with
+          | none => simp [hbody] at h
+          | some w =>
+              simp only [hbody] at h
+              have hbody' := ihEval k funcs (acc :: env)
+                body w hbody
+              simp only [hbody']
+              exact ihWhile k funcs env a b body w v h
+        · rw [if_neg hlt] at h ⊢
+          exact h
+
+/-- Fuel monotonicity for source evaluation: any
+    larger budget gives the same value. -/
+theorem cEval_fuel_mono {fuel : Nat} (k : Nat)
+    {funcs : List CExpr} {env : List Int} {e : CExpr}
+    {v : Int} (h : cEval fuel funcs env e = some v) :
+    cEval (fuel + k) funcs env e = some v :=
+  (cEval_fuel_mono_aux fuel).1 k funcs env e v h
+
+/-- Fuel monotonicity for the loop evaluator. -/
+theorem cWhile_fuel_mono {fuel : Nat} (k : Nat)
+    {funcs : List CExpr} {env : List Int} {a b : SExpr}
+    {body : CExpr} {acc v : Int}
+    (h : cWhile fuel funcs env a b body acc = some v) :
+    cWhile (fuel + k) funcs env a b body acc = some v :=
+  (cEval_fuel_mono_aux fuel).2 k funcs env a b body acc
+    v h
+
+/-- Halt determinism: two runs from one state that
+    both halt (no further step) end in the same
+    state. -/
+theorem CSteps_halt_deterministic
+    {funcs : List (List CInstr)} {st a b : CState}
+    (ha : CSteps funcs st a) (hb : CSteps funcs st b)
+    (hhalt_a : cStep funcs a = none)
+    (hhalt_b : cStep funcs b = none) : a = b := by
+  induction ha generalizing b with
+  | refl st =>
+      cases hb with
+      | refl => rfl
+      | step hstep _ =>
+          rw [hhalt_a] at hstep
+          exact absurd hstep (by simp)
+  | step hstep _ ih =>
+      cases hb with
+      | refl =>
+          rw [hhalt_b] at hstep
+          exact absurd hstep (by simp)
+      | step hstep' hrest =>
+          have hEq := Option.some.inj
+            (hstep.symm.trans hstep')
+          subst hEq
+          exact ih hrest hhalt_a hhalt_b
+
+/-- The compiled whole program's halted result is
+    unique: any run from the entry state that halts
+    ends holding exactly the source value, at any
+    sufficient fuel. -/
+theorem compileC_result_unique {fuel : Nat}
+    {funcs : List CExpr} {env : List Int} {e : CExpr}
+    {v : Int} (h : cEval fuel funcs env e = some v)
+    {endState : CState}
+    (hrun : CSteps (compileFuncs funcs)
+      ⟨compileC e, 0, env, [], []⟩ endState)
+    (hhalt : cStep (compileFuncs funcs) endState =
+      none) :
+    endState = ⟨compileC e, (compileC e).length, env,
+      [v], []⟩ := by
+  obtain ⟨hsteps, hnone⟩ := compileC_program_halts h
+  exact CSteps_halt_deterministic hrun hsteps hhalt
+    hnone
+
+-- Factorial at a larger fuel budget, same value, and
+-- the compiled run's result is the unique halt.
+example :
+    cEval (100 + 500) factFuncs [] (.call 0 (.lit 5)) =
+      some 120 :=
+  cEval_fuel_mono 500 (by decide)
+
 end BackendControl
 
 end XPhageCore
