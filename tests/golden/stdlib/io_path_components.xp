@@ -1,0 +1,91 @@
+~link "io"
+
+// path_components / path_join_all / path_strip_prefix /
+// path_relative_to / path_with_file_name: the component-level path
+// algebra a compiler driver needs (source-root-relative names,
+// output naming). Expected values come from a Python oracle
+// (PurePosixPath.parts, os.path.relpath/normpath), not from the
+// compiler under test. join/dirname/basename/extension/stem/
+// normalize/absolute/is_absolute/with_extension already live in io
+// and are covered by io_files; this file covers only the additions.
+
+pulse shows(label: str, v: str) { beam f"{label} [{v}]" }
+pulse showo(label: str, v: Option<str>) {
+    probe v {
+        diverge Option.Some(s) -> beam f"{label} some [{s}]"
+        diverge Option.None -> beam f"{label} none"
+    }
+}
+pulse showv(label: str, v: Vec<str>) {
+    shadow out = ""
+    for i in 0..v.len() {
+        if i > 0 { out = out + "," }
+        out = out + v.get(i)
+    }
+    beam f"{label} n={v.len()} [{out}]"
+}
+
+pulse main() {
+    showv("comp0", path_components("/a/b/c.xp"))
+    showv("comp1", path_components("a/b"))
+    showv("comp2", path_components("a/./b/"))
+    showv("comp3", path_components("a//b"))
+    showv("comp4", path_components("../a"))
+    showv("comp5", path_components("a/../b"))
+    showv("comp6", path_components("/"))
+    showv("comp7", path_components("."))
+    showv("comp8", path_components(""))
+    showv("comp9", path_components("src/main.xp"))
+    showv("comp10", path_components("./x"))
+    showv("comp11", path_components("a/b/../../c"))
+    shows("rt0", path_join_all(path_components("/a/b/c.xp")))
+    shows("rt1", path_join_all(path_components("a/./b/")))
+    shows("rt2", path_join_all(path_components("../a")))
+    shows("rt3", path_join_all(path_components("/")))
+    shows("rt4", path_join_all(path_components("a//b")))
+    atom empty_vec: Vec<str> = spawn Vec<str> { }
+    shows("join_empty", path_join_all(empty_vec))
+    atom parts3: Vec<str> = spawn Vec<str> { }
+    parts3.push("build")
+    parts3.push("obj")
+    parts3.push("main.o")
+    shows("join3", path_join_all(parts3))
+    atom parts_abs: Vec<str> = spawn Vec<str> { }
+    parts_abs.push("build")
+    parts_abs.push("/abs")
+    parts_abs.push("x")
+    shows("join_abs_replaces", path_join_all(parts_abs))
+    showo("strip0", path_strip_prefix("src/lib/a.xp", "src"))
+    showo("strip1", path_strip_prefix("src/lib/a.xp", "src/lib"))
+    showo("strip2", path_strip_prefix("src2/a.xp", "src"))
+    showo("strip3", path_strip_prefix("/a/b/c", "/a"))
+    showo("strip4", path_strip_prefix("/a/b", "a"))
+    showo("strip5", path_strip_prefix("a/b", "/a"))
+    showo("strip6", path_strip_prefix("a/b", ""))
+    showo("strip7", path_strip_prefix("a/b", "."))
+    showo("strip8", path_strip_prefix("a/b", "a/b/c"))
+    showo("strip9", path_strip_prefix("a/./b", "a"))
+    showo("strip10", path_strip_prefix("../a", ".."))
+    showo("strip11", path_strip_prefix("a/b", "a/b"))
+    showo("rel0", path_relative_to("/a/b/c.xp", "/a"))
+    showo("rel1", path_relative_to("/a/b", "/a/b"))
+    showo("rel2", path_relative_to("/a/x", "/a/b/c"))
+    showo("rel3", path_relative_to("src/a.xp", "src"))
+    showo("rel4", path_relative_to("a/b", "c/d"))
+    showo("rel5", path_relative_to("/a/b", "rel"))
+    showo("rel6", path_relative_to("rel", "/a"))
+    showo("rel7", path_relative_to("a/./b", "a"))
+    showo("rel8", path_relative_to("a/../b", "."))
+    showo("rel9", path_relative_to("/", "/a"))
+    showo("rel10", path_relative_to("x", "."))
+    shows("wfn0", path_with_file_name("a/b.xp", "c.o"))
+    shows("wfn1", path_with_file_name("/a/b.xp", "c.o"))
+    shows("wfn2", path_with_file_name("/", "c.o"))
+    shows("wfn3", path_with_file_name("b.xp", "c.o"))
+    shows("wfn4", path_with_file_name("", "c.o"))
+    shows("wfn5", path_with_file_name("a/b/", "c.o"))
+    probe path_strip_prefix("proj/src/lib/a.xp", "proj/src") {
+        diverge Option.Some(r) -> shows("driver_obj", path_with_extension(path_join("build", r), "o"))
+        diverge Option.None -> beam "driver_obj none"
+    }
+}
