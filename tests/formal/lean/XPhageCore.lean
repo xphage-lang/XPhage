@@ -70180,6 +70180,904 @@ example :
     dSlots (.ofN (.pair (.int 3) (.int 4))) =
       [4, 3] := rfl
 
+/- ── Sum/variant aggregates over deep records ──
+   A sum value is a tag slot on top, zero padding,
+   then the payload's flattened slots: both sides
+   occupy the same width, `1 + max` of the payload
+   widths, so a sum nested in a record or another
+   sum has a static layout.  Construction knows the
+   other side's shape (the variant type), case
+   dispatch is the compare-and-jump already in the
+   machine, and each branch runs with the payload
+   slots bound in the environment.  No new machine
+   instruction.  Honest scope: payloads are deep
+   records/sums over the control-flow/call
+   fragment; heap aggregates, arrays, closures and
+   FFI are outside, and the C++ emitter's variant
+   lowering is not linked here.  Sources: Leroy,
+   "Formal Verification of a Realistic Compiler",
+   CACM 52(7), 2009 (simulation discipline);
+   Appel, *Modern Compiler Implementation*, 1998
+   (tagged unions as tag plus padded payload);
+   MLton's representation flattening (mlton.org).
+   The model and proofs are this project's own. -/
+
+/-- Static shape of a sum-layer value: a deep
+    record, or a sum of two sum-layer shapes. -/
+inductive VShape where
+  | ofD (s : DShape)
+  | sum (l r : VShape)
+  deriving DecidableEq, Repr
+
+/-- Stack slots a value of this shape occupies:
+    tag plus the wider payload, recursively. -/
+def VShape.width : VShape → Nat
+  | .ofD s => s.width
+  | .sum l r => 1 + max l.width r.width
+
+/-- Sum-layer values.  Construction carries the
+    other side's shape, as a variant construction
+    knows its enum type, so every value has a
+    definite shape. -/
+inductive VVal where
+  | ofD (v : DVal)
+  | inl (other : VShape) (v : VVal)
+  | inr (other : VShape) (v : VVal)
+  deriving DecidableEq, Repr
+
+/-- The shape of a sum-layer value. -/
+def VVal.shape : VVal → VShape
+  | .ofD v => .ofD v.shape
+  | .inl other v => .sum v.shape other
+  | .inr other v => .sum other v.shape
+
+/-- Flattened stack layout: tag on top (`0` left,
+    `1` right), then zero padding up to the wider
+    payload width, then the payload's slots. -/
+def vSlots : VVal → List Int
+  | .ofD v => dSlots v
+  | .inl other v =>
+      0 :: (List.replicate
+        (max v.shape.width other.width -
+          v.shape.width) 0 ++ vSlots v)
+  | .inr other v =>
+      1 :: (List.replicate
+        (max v.shape.width other.width -
+          v.shape.width) 0 ++ vSlots v)
+
+/-- The slot count of a sum-layer value is its
+    shape's width: padding makes both sides the
+    same size. -/
+theorem vSlots_length : ∀ v : VVal,
+    (vSlots v).length = v.shape.width
+  | .ofD v => by
+      simp [vSlots, VVal.shape, VShape.width,
+        dSlots_length]
+  | .inl other v => by
+      simp [vSlots, VVal.shape, VShape.width,
+        vSlots_length v]
+      omega
+  | .inr other v => by
+      simp [vSlots, VVal.shape, VShape.width,
+        vSlots_length v]
+      omega
+
+/-- Sum-layer expressions: a deep record, left or
+    right construction against a known other side,
+    and case dispatch.  A branch runs with the
+    payload's slots bound in the environment,
+    reversed, as `bind` leaves them. -/
+inductive VExpr where
+  | ofD (a : DExpr)
+  | inl (other : VShape) (a : VExpr)
+  | inr (other : VShape) (a : VExpr)
+  | case (a l r : VExpr)
+  deriving DecidableEq, Repr
+
+/-- Source evaluation; `none` on fuel exhaustion
+    in a leaf, or casing a non-sum value. -/
+def vEval (fuel : Nat) (funcs : List CExpr)
+    (env : List Int) : VExpr → Option VVal
+  | .ofD a => (dEval fuel funcs env a).map .ofD
+  | .inl other a =>
+      (vEval fuel funcs env a).map (.inl other)
+  | .inr other a =>
+      (vEval fuel funcs env a).map (.inr other)
+  | .case a l r =>
+      match vEval fuel funcs env a with
+      | some (.inl _ v) =>
+          vEval fuel funcs
+            ((vSlots v).reverse ++ env) l
+      | some (.inr _ v) =>
+          vEval fuel funcs
+            ((vSlots v).reverse ++ env) r
+      | _ => none
+
+/-- The static shape of a sum-layer expression;
+    `none` when casing a non-sum shape or when the
+    branches disagree on shape. -/
+def VExpr.shapeOf : VExpr → Option VShape
+  | .ofD a => a.shapeOf.map .ofD
+  | .inl other a =>
+      a.shapeOf.map (fun s => .sum s other)
+  | .inr other a =>
+      a.shapeOf.map (fun s => .sum other s)
+  | .case a l r =>
+      match a.shapeOf, l.shapeOf, r.shapeOf with
+      | some (.sum _ _), some s, some t =>
+          if s = t then some s else none
+      | _, _, _ => none
+
+/-- Inverting a case shape: the scrutinee is a sum
+    and both branches have the case's shape. -/
+theorem VExpr.shapeOf_case_inv {a l r : VExpr}
+    {s : VShape}
+    (h : (VExpr.case a l r).shapeOf = some s) :
+    ∃ x y, a.shapeOf = some (.sum x y) ∧
+      l.shapeOf = some s ∧ r.shapeOf = some s := by
+  cases hsa : a.shapeOf with
+  | none => simp [VExpr.shapeOf, hsa] at h
+  | some sh =>
+      cases sh with
+      | ofD d => simp [VExpr.shapeOf, hsa] at h
+      | sum x y =>
+          cases hsl : l.shapeOf with
+          | none =>
+              simp [VExpr.shapeOf, hsa, hsl] at h
+          | some t =>
+              cases hsr : r.shapeOf with
+              | none =>
+                  simp [VExpr.shapeOf, hsa, hsl,
+                    hsr] at h
+              | some u =>
+                  by_cases htu : t = u
+                  · subst htu
+                    simp [VExpr.shapeOf, hsa, hsl,
+                      hsr] at h
+                    exact ⟨x, y, rfl,
+                      congrArg some h,
+                      congrArg some h⟩
+                  · simp [VExpr.shapeOf, hsa, hsl,
+                      hsr, htu] at h
+
+/-- Shape soundness under a static shape: a
+    well-shaped expression that evaluates produces
+    a value of exactly that shape, so compile-time
+    padding and dispatch widths match run-time
+    slot counts. -/
+theorem vEval_shapeOf {fuel : Nat}
+    {funcs : List CExpr} :
+    ∀ (env : List Int) (a : VExpr) (s : VShape)
+      (v : VVal),
+      a.shapeOf = some s →
+      vEval fuel funcs env a = some v →
+      v.shape = s
+  | env, .ofD a, s, v, hs, h => by
+      cases hd : dEval fuel funcs env a with
+      | none => simp [vEval, hd] at h
+      | some w =>
+          simp only [vEval, hd, Option.map_some] at h
+          injection h with h
+          subst h
+          have hshape := dEval_shapeOf a w hd
+          simp [VExpr.shapeOf, hshape] at hs
+          exact hs
+  | env, .inl other a, s, v, hs, h => by
+      cases ha : vEval fuel funcs env a with
+      | none => simp [vEval, ha] at h
+      | some w =>
+          simp only [vEval, ha, Option.map_some] at h
+          injection h with h
+          subst h
+          cases hsa : a.shapeOf with
+          | none => simp [VExpr.shapeOf, hsa] at hs
+          | some t =>
+              simp only [VExpr.shapeOf, hsa,
+                Option.map_some] at hs
+              injection hs with hs
+              have hw := vEval_shapeOf env a t w hsa ha
+              simp [VVal.shape, hw, ← hs]
+  | env, .inr other a, s, v, hs, h => by
+      cases ha : vEval fuel funcs env a with
+      | none => simp [vEval, ha] at h
+      | some w =>
+          simp only [vEval, ha, Option.map_some] at h
+          injection h with h
+          subst h
+          cases hsa : a.shapeOf with
+          | none => simp [VExpr.shapeOf, hsa] at hs
+          | some t =>
+              simp only [VExpr.shapeOf, hsa,
+                Option.map_some] at hs
+              injection hs with hs
+              have hw := vEval_shapeOf env a t w hsa ha
+              simp [VVal.shape, hw, ← hs]
+  | env, .case a l r, s, v, hs, h => by
+      obtain ⟨x, y, hsa, hsl, hsr⟩ :=
+        VExpr.shapeOf_case_inv hs
+      cases ha : vEval fuel funcs env a with
+      | none => simp [vEval, ha] at h
+      | some val =>
+          cases val with
+          | ofD w =>
+              have hw := vEval_shapeOf env a
+                (.sum x y) (.ofD w) hsa ha
+              simp [VVal.shape] at hw
+          | inl other w =>
+              simp only [vEval, ha] at h
+              exact vEval_shapeOf
+                ((vSlots w).reverse ++ env) l s v
+                hsl h
+          | inr other w =>
+              simp only [vEval, ha] at h
+              exact vEval_shapeOf
+                ((vSlots w).reverse ++ env) r s v
+                hsr h
+
+/-- Case after left construction runs the left
+    branch with the payload bound. -/
+theorem vEval_case_inl {fuel : Nat}
+    {funcs : List CExpr} {env : List Int}
+    {other : VShape} {a l r : VExpr} {w : VVal}
+    (ha : vEval fuel funcs env a = some w) :
+    vEval fuel funcs env
+        (.case (.inl other a) l r) =
+      vEval fuel funcs
+        ((vSlots w).reverse ++ env) l := by
+  simp [vEval, ha]
+
+/-- Case after right construction runs the right
+    branch with the payload bound. -/
+theorem vEval_case_inr {fuel : Nat}
+    {funcs : List CExpr} {env : List Int}
+    {other : VShape} {a l r : VExpr} {w : VVal}
+    (ha : vEval fuel funcs env a = some w) :
+    vEval fuel funcs env
+        (.case (.inr other a) l r) =
+      vEval fuel funcs
+        ((vSlots w).reverse ++ env) r := by
+  simp [vEval, ha]
+
+/-- Padding a construction needs, from the static
+    shape: the wider payload width minus this
+    side's width. -/
+def VExpr.padOf (a : VExpr) (other : VShape) :
+    Nat :=
+  match a.shapeOf with
+  | some s => max s.width other.width - s.width
+  | none => 0
+
+/-- The payload widths a case dispatch shuffles,
+    from the scrutinee's static sum shape. -/
+def VExpr.caseWidths (a : VExpr) : Nat × Nat :=
+  match a.shapeOf with
+  | some (.sum x y) => (x.width, y.width)
+  | _ => (0, 0)
+
+/-- One case branch segment: drop the padding,
+    bind the payload slots into the environment,
+    run the branch, unbind. -/
+def caseSeg (pad w : Nat) (branch : List CInstr) :
+    List CInstr :=
+  List.replicate pad .drop ++
+    (List.replicate w (.base .bind) ++
+      (branch ++
+        List.replicate w (.base .unbind)))
+
+/-- Compilation: construction pads with zeros and
+    pushes the tag; case pushes `1`, compare-jumps
+    to the left segment when the tag is `0`, and
+    each segment drops its padding, binds the
+    payload, runs its branch and unbinds.  All
+    widths come from the static shape. -/
+def compileV : VExpr → List CInstr
+  | .ofD a => compileD a
+  | .inl other a =>
+      compileV a ++
+        (List.replicate (a.padOf other)
+            (.base (.push 0)) ++
+          [.base (.push 0)])
+  | .inr other a =>
+      compileV a ++
+        (List.replicate (a.padOf other)
+            (.base (.push 0)) ++
+          [.base (.push 1)])
+  | .case a l r =>
+      compileV a ++
+        ([.base (.push 1),
+          .jumpIfLtFwd
+            ((caseSeg
+                (max (a.caseWidths).1
+                    (a.caseWidths).2 -
+                  (a.caseWidths).2)
+                (a.caseWidths).2
+                (compileV r)).length + 1)] ++
+          (caseSeg
+              (max (a.caseWidths).1
+                  (a.caseWidths).2 -
+                (a.caseWidths).2)
+              (a.caseWidths).2 (compileV r) ++
+            ([.jumpFwd
+                (caseSeg
+                  (max (a.caseWidths).1
+                      (a.caseWidths).2 -
+                    (a.caseWidths).1)
+                  (a.caseWidths).1
+                  (compileV l)).length] ++
+              caseSeg
+                (max (a.caseWidths).1
+                    (a.caseWidths).2 -
+                  (a.caseWidths).1)
+                (a.caseWidths).1 (compileV l))))
+
+/-- Padding with zeros: `n` zero pushes leave `n`
+    zero slots on top. -/
+theorem steps_pushes {funcs : List (List CInstr)} :
+    ∀ (n : Nat) (code : List CInstr) (pc : Nat)
+      (env stack : List Int) (frames : List Frame),
+      Seg code pc
+        (List.replicate n (.base (.push 0))) →
+      CSteps funcs ⟨code, pc, env, stack, frames⟩
+        ⟨code, pc + n, env,
+          List.replicate n 0 ++ stack, frames⟩ := by
+  intro n
+  induction n with
+  | zero =>
+      intro code pc env stack frames _
+      simpa using CSteps.refl
+        (⟨code, pc, env, stack, frames⟩ : CState)
+  | succ n ih =>
+      intro code pc env stack frames hseg
+      rw [List.replicate_succ] at hseg
+      have hstep : cStep funcs
+          ⟨code, pc, env, stack, frames⟩ =
+          some ⟨code, pc + 1, env, 0 :: stack,
+            frames⟩ := by
+        simp [cStep, hseg.head, execInstr]
+      have hsteps := CSteps.trans
+        (CSteps.one hstep)
+        (ih code (pc + 1) env (0 :: stack) frames
+          hseg.tail)
+      have hpc : pc + 1 + n = pc + (n + 1) := by
+        omega
+      rw [hpc] at hsteps
+      simpa [List.replicate_succ'] using hsteps
+
+/-- Sum preservation: a well-shaped compiled
+    construction or case dispatch, placed anywhere,
+    steps to just past itself with exactly the
+    source value's flattened slots pushed and
+    environment/frames restored, whenever the
+    source evaluates. -/
+theorem compileV_preserves {fuel : Nat}
+    {funcs : List CExpr} :
+    ∀ (env : List Int) (a : VExpr) (v : VVal),
+      a.shapeOf = some v.shape →
+      vEval fuel funcs env a = some v →
+      ∀ (code : List CInstr) (pc : Nat)
+        (stack : List Int) (frames : List Frame),
+        Seg code pc (compileV a) →
+        CSteps (compileFuncs funcs)
+          ⟨code, pc, env, stack, frames⟩
+          ⟨code, pc + (compileV a).length, env,
+            vSlots v ++ stack, frames⟩
+  | env, .ofD a, v, _hs, h => by
+      intro code pc stack frames hseg
+      cases hd : dEval fuel funcs env a with
+      | none => simp [vEval, hd] at h
+      | some w =>
+          simp only [vEval, hd, Option.map_some] at h
+          injection h with h
+          subst h
+          simpa [compileV, vSlots] using
+            compileD_preserves a w hd code pc stack
+              frames hseg
+  | env, .inl other a, v, hs, h => by
+      intro code pc stack frames hseg
+      cases ha : vEval fuel funcs env a with
+      | none => simp [vEval, ha] at h
+      | some w =>
+          simp only [vEval, ha, Option.map_some] at h
+          injection h with h
+          subst h
+          have hsa : a.shapeOf = some w.shape := by
+            cases h' : a.shapeOf with
+            | none => simp [VExpr.shapeOf, h'] at hs
+            | some t =>
+                simp only [VExpr.shapeOf, h',
+                  Option.map_some, VVal.shape] at hs
+                injection hs with hs
+                injection hs with hs1 _
+                exact congrArg some hs1
+          have hpad : a.padOf other =
+              max w.shape.width other.width -
+                w.shape.width := by
+            simp [VExpr.padOf, hsa]
+          have hseg' : Seg code pc
+              (compileV a ++
+                (List.replicate (a.padOf other)
+                    (.base (.push 0)) ++
+                  [.base (.push 0)])) := hseg
+          have hsegA := Seg.append_left _ hseg'
+          have hsegRest := Seg.append_right _ hseg'
+          have hsegPad := Seg.append_left _ hsegRest
+          have hsegTag := Seg.append_right _ hsegRest
+          simp only [List.length_replicate] at hsegTag
+          have h0 := compileV_preserves env a w hsa ha
+            code pc stack frames hsegA
+          have h1 := steps_pushes (funcs := compileFuncs funcs)
+            (a.padOf other) code
+            (pc + (compileV a).length) env
+            (vSlots w ++ stack) frames hsegPad
+          have htag : cStep (compileFuncs funcs)
+              ⟨code, pc + (compileV a).length +
+                  a.padOf other, env,
+                List.replicate (a.padOf other) 0 ++
+                  (vSlots w ++ stack), frames⟩ =
+              some ⟨code, pc + (compileV a).length +
+                  a.padOf other + 1, env,
+                0 :: (List.replicate (a.padOf other) 0 ++
+                  (vSlots w ++ stack)), frames⟩ := by
+            simp [cStep, hsegTag.head, execInstr]
+          have hsteps := CSteps.trans h0
+            (CSteps.trans h1 (CSteps.one htag))
+          have hpc : pc + (compileV a).length +
+                a.padOf other + 1 =
+              pc + (compileV (.inl other a)).length := by
+            simp [compileV, List.length_append,
+              List.length_replicate]
+            omega
+          rw [hpc] at hsteps
+          simpa [vSlots, hpad, List.append_assoc]
+            using hsteps
+  | env, .inr other a, v, hs, h => by
+      intro code pc stack frames hseg
+      cases ha : vEval fuel funcs env a with
+      | none => simp [vEval, ha] at h
+      | some w =>
+          simp only [vEval, ha, Option.map_some] at h
+          injection h with h
+          subst h
+          have hsa : a.shapeOf = some w.shape := by
+            cases h' : a.shapeOf with
+            | none => simp [VExpr.shapeOf, h'] at hs
+            | some t =>
+                simp only [VExpr.shapeOf, h',
+                  Option.map_some, VVal.shape] at hs
+                injection hs with hs
+                injection hs with _ hs2
+                exact congrArg some hs2
+          have hpad : a.padOf other =
+              max w.shape.width other.width -
+                w.shape.width := by
+            simp [VExpr.padOf, hsa]
+          have hseg' : Seg code pc
+              (compileV a ++
+                (List.replicate (a.padOf other)
+                    (.base (.push 0)) ++
+                  [.base (.push 1)])) := hseg
+          have hsegA := Seg.append_left _ hseg'
+          have hsegRest := Seg.append_right _ hseg'
+          have hsegPad := Seg.append_left _ hsegRest
+          have hsegTag := Seg.append_right _ hsegRest
+          simp only [List.length_replicate] at hsegTag
+          have h0 := compileV_preserves env a w hsa ha
+            code pc stack frames hsegA
+          have h1 := steps_pushes (funcs := compileFuncs funcs)
+            (a.padOf other) code
+            (pc + (compileV a).length) env
+            (vSlots w ++ stack) frames hsegPad
+          have htag : cStep (compileFuncs funcs)
+              ⟨code, pc + (compileV a).length +
+                  a.padOf other, env,
+                List.replicate (a.padOf other) 0 ++
+                  (vSlots w ++ stack), frames⟩ =
+              some ⟨code, pc + (compileV a).length +
+                  a.padOf other + 1, env,
+                1 :: (List.replicate (a.padOf other) 0 ++
+                  (vSlots w ++ stack)), frames⟩ := by
+            simp [cStep, hsegTag.head, execInstr]
+          have hsteps := CSteps.trans h0
+            (CSteps.trans h1 (CSteps.one htag))
+          have hpc : pc + (compileV a).length +
+                a.padOf other + 1 =
+              pc + (compileV (.inr other a)).length := by
+            simp [compileV, List.length_append,
+              List.length_replicate]
+            omega
+          rw [hpc] at hsteps
+          simpa [vSlots, hpad, List.append_assoc]
+            using hsteps
+  | env, .case a l r, v, hs, h => by
+      intro code pc stack frames hseg
+      obtain ⟨x, y, hsa, hsl, hsr⟩ :=
+        VExpr.shapeOf_case_inv hs
+      have hwidths : a.caseWidths =
+          (x.width, y.width) := by
+        simp [VExpr.caseWidths, hsa]
+      have hrLen : (caseSeg (max x.width y.width - y.width) y.width (compileV r)).length =
+          (max x.width y.width - y.width) + (y.width +
+            ((compileV r).length + y.width)) := by
+        simp [caseSeg, List.length_append,
+          List.length_replicate]
+      have hlLen : (caseSeg (max x.width y.width - x.width) x.width (compileV l)).length =
+          (max x.width y.width - x.width) + (x.width +
+            ((compileV l).length + x.width)) := by
+        simp [caseSeg, List.length_append,
+          List.length_replicate]
+      have htotal : (compileV (.case a l r)).length =
+          (compileV a).length +
+            (2 + ((caseSeg (max x.width y.width - y.width) y.width (compileV r)).length +
+              (1 + (caseSeg (max x.width y.width - x.width) x.width (compileV l)).length))) := by
+        simp only [compileV, hwidths,
+          List.length_append, List.length_cons,
+          List.length_nil]
+      have hseg' : Seg code pc
+          (compileV a ++
+            ([.base (.push 1),
+              .jumpIfLtFwd ((caseSeg (max x.width y.width - y.width) y.width (compileV r)).length + 1)] ++
+              ((caseSeg (max x.width y.width - y.width) y.width (compileV r)) ++
+                ([.jumpFwd (caseSeg (max x.width y.width - x.width) x.width (compileV l)).length] ++
+                  (caseSeg (max x.width y.width - x.width) x.width (compileV l)))))) := by
+        have hseg0 : Seg code pc
+            (compileV a ++
+              ([.base (.push 1),
+                .jumpIfLtFwd
+                  ((caseSeg
+                      (max (a.caseWidths).1
+                          (a.caseWidths).2 -
+                        (a.caseWidths).2)
+                      (a.caseWidths).2
+                      (compileV r)).length + 1)] ++
+                (caseSeg
+                    (max (a.caseWidths).1
+                        (a.caseWidths).2 -
+                      (a.caseWidths).2)
+                    (a.caseWidths).2 (compileV r) ++
+                  ([.jumpFwd
+                      (caseSeg
+                        (max (a.caseWidths).1
+                            (a.caseWidths).2 -
+                          (a.caseWidths).1)
+                        (a.caseWidths).1
+                        (compileV l)).length] ++
+                    caseSeg
+                      (max (a.caseWidths).1
+                          (a.caseWidths).2 -
+                        (a.caseWidths).1)
+                      (a.caseWidths).1
+                      (compileV l))))) := hseg
+        rw [hwidths] at hseg0
+        dsimp only at hseg0
+        exact hseg0
+      have hsegA := Seg.append_left _ hseg'
+      have hsegRest := Seg.append_right _ hseg'
+      have hsegPJ := Seg.append_left _ hsegRest
+      have hsegSegs := Seg.append_right _ hsegRest
+      simp only [List.length_cons, List.length_nil]
+        at hsegSegs
+      have hsegJumpFwd := Seg.append_right _ hsegSegs
+      have hsegRight := Seg.append_left _ hsegSegs
+      have hsegLeft := Seg.append_right _ hsegJumpFwd
+      simp only [List.length_cons, List.length_nil]
+        at hsegLeft
+      cases ha : vEval fuel funcs env a with
+      | none => simp [vEval, ha] at h
+      | some val =>
+          cases val with
+          | ofD w =>
+              have hw := vEval_shapeOf env a
+                (.sum x y) (.ofD w) hsa ha
+              simp [VVal.shape] at hw
+          | inl other w =>
+              simp only [vEval, ha] at h
+              have hshape := vEval_shapeOf env a
+                (.sum x y) (.inl other w) hsa ha
+              simp only [VVal.shape] at hshape
+              injection hshape with hx hy
+              have hsaT : a.shapeOf =
+                  some (VVal.inl other w).shape := by
+                rw [hsa]
+                simp [VVal.shape, hx, hy]
+              have h0 := compileV_preserves env a
+                (.inl other w) hsaT ha code pc stack
+                frames hsegA
+              have hstack : vSlots (VVal.inl other w) ++
+                    stack =
+                  0 :: (List.replicate (max x.width y.width - x.width) 0 ++
+                    (vSlots w ++ stack)) := by
+                simp [vSlots, hx, hy,
+                  List.append_assoc]
+              rw [hstack] at h0
+              have hpush : cStep (compileFuncs funcs)
+                  ⟨code, pc + (compileV a).length, env,
+                    0 :: (List.replicate (max x.width y.width - x.width) 0 ++
+                      (vSlots w ++ stack)), frames⟩ =
+                  some ⟨code,
+                    pc + (compileV a).length + 1, env,
+                    1 :: 0 :: (List.replicate (max x.width y.width - x.width) 0 ++
+                      (vSlots w ++ stack)),
+                    frames⟩ := by
+                simp [cStep, hsegPJ.head, execInstr]
+              have hjump : cStep (compileFuncs funcs)
+                  ⟨code, pc + (compileV a).length + 1,
+                    env,
+                    1 :: 0 :: (List.replicate (max x.width y.width - x.width) 0 ++
+                      (vSlots w ++ stack)), frames⟩ =
+                  some ⟨code,
+                    pc + (compileV a).length + 2 +
+                      (caseSeg (max x.width y.width - y.width) y.width (compileV r)).length + 1, env,
+                    List.replicate (max x.width y.width - x.width) 0 ++
+                      (vSlots w ++ stack), frames⟩ := by
+                have hhead := hsegPJ.tail.head
+                have hjump0 : cStep (compileFuncs funcs)
+                    ⟨code, pc + (compileV a).length + 1,
+                      env,
+                      1 :: 0 :: (List.replicate (max x.width y.width - x.width) 0 ++
+                        (vSlots w ++ stack)), frames⟩ =
+                    some ⟨code,
+                      pc + (compileV a).length + 1 + 1 +
+                        ((caseSeg (max x.width y.width - y.width) y.width (compileV r)).length + 1), env,
+                      List.replicate (max x.width y.width - x.width) 0 ++
+                        (vSlots w ++ stack), frames⟩ := by
+                  simp [cStep, hhead]
+                have hpcj : pc + (compileV a).length +
+                      1 + 1 + ((caseSeg (max x.width y.width - y.width) y.width (compileV r)).length + 1) =
+                    pc + (compileV a).length + 2 +
+                      (caseSeg (max x.width y.width - y.width) y.width (compileV r)).length + 1 := by omega
+                rw [hpcj] at hjump0
+                exact hjump0
+              have hsegL : Seg code
+                  (pc + (compileV a).length + 2 +
+                    (caseSeg (max x.width y.width - y.width) y.width (compileV r)).length + 1)
+                  (List.replicate (max x.width y.width - x.width) .drop ++
+                    (List.replicate x.width
+                        (.base .bind) ++
+                      (compileV l ++
+                        List.replicate x.width
+                          (.base .unbind)))) := by
+                exact hsegLeft
+              have hsegDrop := Seg.append_left _ hsegL
+              have hsegBinds := Seg.append_right _ hsegL
+              simp only [List.length_replicate]
+                at hsegBinds
+              have hsegBind := Seg.append_left _
+                hsegBinds
+              have hsegBranchU := Seg.append_right _
+                hsegBinds
+              simp only [List.length_replicate]
+                at hsegBranchU
+              have hsegBranch := Seg.append_left _
+                hsegBranchU
+              have hsegUnbind := Seg.append_right _
+                hsegBranchU
+              have hdrops := steps_drops (funcs := compileFuncs funcs) (max x.width y.width - x.width)
+                (List.replicate (max x.width y.width - x.width) 0) (by simp)
+                code
+                (pc + (compileV a).length + 2 +
+                  (caseSeg (max x.width y.width - y.width) y.width (compileV r)).length + 1)
+                env (vSlots w ++ stack) frames
+                hsegDrop
+              have hbinds := steps_binds (funcs := compileFuncs funcs) x.width
+                (vSlots w)
+                (by rw [vSlots_length, hx])
+                code
+                (pc + (compileV a).length + 2 +
+                  (caseSeg (max x.width y.width - y.width) y.width (compileV r)).length + 1 + (max x.width y.width - x.width))
+                env stack frames hsegBind
+              have hbranch := compileV_preserves
+                ((vSlots w).reverse ++ env) l v hsl h
+                code
+                (pc + (compileV a).length + 2 +
+                  (caseSeg (max x.width y.width - y.width) y.width (compileV r)).length + 1 + (max x.width y.width - x.width) +
+                  x.width)
+                stack frames hsegBranch
+              have hunbinds := steps_unbinds (funcs := compileFuncs funcs) x.width
+                (vSlots w).reverse
+                (by simp [vSlots_length, hx])
+                code
+                (pc + (compileV a).length + 2 +
+                  (caseSeg (max x.width y.width - y.width) y.width (compileV r)).length + 1 + (max x.width y.width - x.width) +
+                  x.width + (compileV l).length)
+                env (vSlots v ++ stack) frames
+                hsegUnbind
+              have hsteps := CSteps.trans h0
+                (CSteps.trans (CSteps.one hpush)
+                  (CSteps.trans (CSteps.one hjump)
+                    (CSteps.trans hdrops
+                      (CSteps.trans hbinds
+                        (CSteps.trans hbranch
+                          hunbinds)))))
+              have hpc : pc + (compileV a).length + 2 +
+                    (caseSeg (max x.width y.width - y.width) y.width (compileV r)).length + 1 + (max x.width y.width - x.width) +
+                    x.width + (compileV l).length +
+                    x.width =
+                  pc + (compileV (.case a l r)).length := by
+                omega
+              rw [hpc] at hsteps
+              exact hsteps
+          | inr other w =>
+              simp only [vEval, ha] at h
+              have hshape := vEval_shapeOf env a
+                (.sum x y) (.inr other w) hsa ha
+              simp only [VVal.shape] at hshape
+              injection hshape with hx hy
+              have hsaT : a.shapeOf =
+                  some (VVal.inr other w).shape := by
+                rw [hsa]
+                simp [VVal.shape, hx, hy]
+              have h0 := compileV_preserves env a
+                (.inr other w) hsaT ha code pc stack
+                frames hsegA
+              have hstack : vSlots (VVal.inr other w) ++
+                    stack =
+                  1 :: (List.replicate (max x.width y.width - y.width) 0 ++
+                    (vSlots w ++ stack)) := by
+                simp [vSlots, hy, hx, Nat.max_comm,
+                  List.append_assoc]
+              rw [hstack] at h0
+              have hpush : cStep (compileFuncs funcs)
+                  ⟨code, pc + (compileV a).length, env,
+                    1 :: (List.replicate (max x.width y.width - y.width) 0 ++
+                      (vSlots w ++ stack)), frames⟩ =
+                  some ⟨code,
+                    pc + (compileV a).length + 1, env,
+                    1 :: 1 :: (List.replicate (max x.width y.width - y.width) 0 ++
+                      (vSlots w ++ stack)),
+                    frames⟩ := by
+                simp [cStep, hsegPJ.head, execInstr]
+              have hjump : cStep (compileFuncs funcs)
+                  ⟨code, pc + (compileV a).length + 1,
+                    env,
+                    1 :: 1 :: (List.replicate (max x.width y.width - y.width) 0 ++
+                      (vSlots w ++ stack)), frames⟩ =
+                  some ⟨code,
+                    pc + (compileV a).length + 2, env,
+                    List.replicate (max x.width y.width - y.width) 0 ++
+                      (vSlots w ++ stack), frames⟩ := by
+                have hhead := hsegPJ.tail.head
+                simp [cStep, hhead]
+              have hsegR : Seg code
+                  (pc + (compileV a).length + 2)
+                  (List.replicate (max x.width y.width - y.width) .drop ++
+                    (List.replicate y.width
+                        (.base .bind) ++
+                      (compileV r ++
+                        List.replicate y.width
+                          (.base .unbind)))) := by
+                exact hsegRight
+              have hsegDrop := Seg.append_left _ hsegR
+              have hsegBinds := Seg.append_right _ hsegR
+              simp only [List.length_replicate]
+                at hsegBinds
+              have hsegBind := Seg.append_left _
+                hsegBinds
+              have hsegBranchU := Seg.append_right _
+                hsegBinds
+              simp only [List.length_replicate]
+                at hsegBranchU
+              have hsegBranch := Seg.append_left _
+                hsegBranchU
+              have hsegUnbind := Seg.append_right _
+                hsegBranchU
+              have hdrops := steps_drops (funcs := compileFuncs funcs) (max x.width y.width - y.width)
+                (List.replicate (max x.width y.width - y.width) 0) (by simp)
+                code (pc + (compileV a).length + 2)
+                env (vSlots w ++ stack) frames
+                hsegDrop
+              have hbinds := steps_binds (funcs := compileFuncs funcs) y.width
+                (vSlots w)
+                (by rw [vSlots_length, hy])
+                code
+                (pc + (compileV a).length + 2 + (max x.width y.width - y.width))
+                env stack frames hsegBind
+              have hbranch := compileV_preserves
+                ((vSlots w).reverse ++ env) r v hsr h
+                code
+                (pc + (compileV a).length + 2 + (max x.width y.width - y.width) +
+                  y.width)
+                stack frames hsegBranch
+              have hunbinds := steps_unbinds (funcs := compileFuncs funcs) y.width
+                (vSlots w).reverse
+                (by simp [vSlots_length, hy])
+                code
+                (pc + (compileV a).length + 2 + (max x.width y.width - y.width) +
+                  y.width + (compileV r).length)
+                env (vSlots v ++ stack) frames
+                hsegUnbind
+              have hjumpFwd : cStep (compileFuncs funcs)
+                  ⟨code,
+                    pc + (compileV a).length + 2 +
+                      (caseSeg (max x.width y.width - y.width) y.width (compileV r)).length, env,
+                    vSlots v ++ stack, frames⟩ =
+                  some ⟨code,
+                    pc + (compileV a).length + 2 +
+                      (caseSeg (max x.width y.width - y.width) y.width (compileV r)).length + 1 +
+                      (caseSeg (max x.width y.width - x.width) x.width (compileV l)).length, env,
+                    vSlots v ++ stack, frames⟩ := by
+                have hsegJF := Seg.append_left _
+                  hsegJumpFwd
+                simp [cStep, hsegJF.head]
+              have hpcJF : pc + (compileV a).length +
+                    2 +
+                    (caseSeg
+                      (max x.width y.width - y.width)
+                      y.width (compileV r)).length =
+                  pc + (compileV a).length + 2 +
+                    (max x.width y.width - y.width) +
+                    y.width + (compileV r).length +
+                    y.width := by omega
+              rw [hpcJF] at hjumpFwd
+              have hsteps := CSteps.trans h0
+                (CSteps.trans (CSteps.one hpush)
+                  (CSteps.trans (CSteps.one hjump)
+                    (CSteps.trans hdrops
+                      (CSteps.trans hbinds
+                        (CSteps.trans hbranch
+                          (CSteps.trans hunbinds
+                            (CSteps.one hjumpFwd)))))))
+              have hpc : pc + (compileV a).length + 2 +
+                    (max x.width y.width - y.width) +
+                    y.width + (compileV r).length +
+                    y.width + 1 +
+                    (caseSeg
+                      (max x.width y.width - x.width)
+                      x.width (compileV l)).length =
+                  pc + (compileV (.case a l r)).length := by
+                omega
+              rw [hpc] at hsteps
+              exact hsteps
+
+/-- Whole-program form: the compiled well-shaped
+    sum program steps to a halted state holding
+    exactly the source value's flattened slots. -/
+theorem compileV_program_halts {fuel : Nat}
+    {funcs : List CExpr} {env : List Int}
+    {a : VExpr} {v : VVal}
+    (hs : a.shapeOf = some v.shape)
+    (h : vEval fuel funcs env a = some v) :
+    CSteps (compileFuncs funcs)
+      ⟨compileV a, 0, env, [], []⟩
+      ⟨compileV a, (compileV a).length, env,
+        vSlots v, []⟩ ∧
+    cStep (compileFuncs funcs)
+      ⟨compileV a, (compileV a).length, env,
+        vSlots v, []⟩ = none := by
+  constructor
+  · have hsteps := compileV_preserves env a v hs h
+      (compileV a) 0 [] [] (Seg.self _)
+    simpa using hsteps
+  · simp [cStep]
+
+-- Padding: a one-slot left payload against a
+-- two-slot record shape leaves one zero pad slot
+-- under the tag.
+example :
+    vSlots (.inl
+      (.ofD (.record
+        (.cons "a" (.ofN .int)
+          (.cons "b" (.ofN .int) .nil))))
+      (.ofD (.ofN (.int 3)))) = [0, 0, 3] := rfl
+
+-- Case dispatch on a right construction carrying
+-- a deep record `{n: fact 5, tag: 7}`: the right
+-- branch reads the payload's first bound slot,
+-- which is `n` = 120.
+example :
+    vEval 100 factFuncs []
+        (.case
+          (.inr (.ofD (.ofN .int))
+            (.ofD (.mkRecord
+              (.cons "n"
+                (.ofN (.ofC (.call 0 (.lit 5))))
+                (.cons "tag"
+                  (.ofN (.ofC (.base (.lit 7))))
+                  .nil)))))
+          (.ofD (.ofN (.ofC (.base (.lit 0)))))
+          (.ofD (.ofN (.ofC (.base (.var 0)))))) =
+      some (.ofD (.ofN (.int 120))) := by
+  decide
+
 end BackendControl
 
 end XPhageCore
