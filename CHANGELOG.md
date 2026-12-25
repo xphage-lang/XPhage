@@ -25,6 +25,46 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: backend heap-vector ∀-theorem —
+  the `BackendControl` model gains a heap layer
+  (`HExpr`/`HVal`/`HShape`) on top of the sum
+  layer, closing its "no heap aggregates" gap for
+  vectors: a vector value is one address slot, its
+  cell is a length header followed by the elements'
+  flattened slots (last element on top, so length
+  works even for zero-width elements), and literal,
+  push, dynamic-index get/set and length compile
+  to five new heap instructions (`alloc`,
+  `pushElem`, `getElem`, `setElem`, `vecLen`) over
+  the existing control-flow machine embedded
+  instruction-for-instruction, with backward-jump
+  and no-return safety proved for every earlier
+  layer so embedded segments keep their targets.
+  Dynamic index arithmetic into the flattened cell
+  is proved exact (`vecSlice_cellOf`,
+  `vecSplice_cellOf`), shape soundness
+  (`hEval_shapeOf`) and heap well-formedness are
+  preserved, and evaluation only appends to the
+  heap. Proved for every well-shaped heap
+  expression, function table, environment, stack,
+  frame stack, code placement and related heap:
+  whenever the source evaluates within its fuel,
+  the compiled segment steps to just past itself
+  with exactly the value's slots pushed,
+  environment/frames restored and a related
+  well-formed heap (`compileH_preserves`; whole
+  programs halt holding exactly those slots,
+  `compileH_program_halts`). Honest scope: the
+  modelled heap is persistent (push/set allocate
+  a fresh cell; surface `Vec` mutates in place —
+  value semantics agree, space behaviour does
+  not, no space claim), elements are flat
+  sum/record values (no nested heap values,
+  strings, closures or FFI), out-of-range is
+  `none` where the surface panics, and the C++
+  emitter's `Vec` lowering is outside; not a
+  verified compiler, not a whole-language claim,
+  limitations stays, no `sorry`.
 - Formal core: backend sum/variant aggregate
   ∀-theorem — the `BackendControl` model gains a
   sum layer (`VExpr`/`VVal`/`VShape`) on top of the
@@ -66,6 +106,20 @@ of the release notes, not an afterthought.
   representation flattening (mlton.org). Not a
   whole-language claim, limitations stays, no
   `sorry`.
+- Stdlib `io`: component-level lexical path algebra for
+  compiler/driver-style path work — `path_components`
+  (PurePosixPath.parts model: `/` root first, `.`/`//`
+  dropped, `..` kept), `path_join_all`, `path_strip_prefix`
+  and `path_relative_to` (both `Option`, component-wise,
+  never raw string prefixes), and `path_with_file_name`.
+  Pure XPhage in the existing `io` module beside the
+  already-canonical join/basename/dirname/extension/stem/
+  normalize/absolute/is_absolute/with_extension; POSIX
+  separator only (`\` is an ordinary character except
+  `path_is_absolute`'s Windows-drive recognition, stated
+  in the module). 50-check Python-oracle golden test
+  (`io_path_components`), identical on transpiler, XIL
+  and LLVM.
 - Formal core: backend deep-record aggregate
   (flattening) ∀-theorem — the `BackendControl`
   model gains a recursive record layer (`DExpr`/
