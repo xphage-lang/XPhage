@@ -1,0 +1,15 @@
+~link "io"
+~link "string"
+
+// io_read_stdin_lines: the harness pipes three lines (the last
+// without a trailing newline) into this program; a second read
+// at EOF returns an empty Vec.
+pulse main() {
+    atom lines = io_read_stdin_lines()
+    beam f"stdin_lines {lines.len()}"
+    for i in 0..lines.len() {
+        beam f"stdin_line [{lines.get(i)}]"
+    }
+    atom again = io_read_stdin_lines()
+    beam f"stdin_again {again.len()}"
+}
