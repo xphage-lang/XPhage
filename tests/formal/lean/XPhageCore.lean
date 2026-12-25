@@ -49660,4 +49660,95 @@ theorem uf_golden :
   · decide
 end AlgoUF
 
+
+/- Graph reachability / BFS model: adjacency as a function,
+    reachability as the inductive closure of adjacency steps,
+    and BFS as frontier layers with a visited set (Cormen et
+    al., Introduction to Algorithms, BFS conventions).  This
+    abstracts `graph_bfs` in `library/algo/algo.xh`: every
+    node BFS returns is reachable from the start, for every
+    graph and fuel (`bfs_sound`, `bfs_start_sound`), and the
+    golden graph's BFS order is pinned (`bfs_golden`).
+    Completeness (every reachable node is returned) and the
+    Vec/queue layout are not modelled. -/
+namespace AlgoGraph
+inductive Reachable (adj : Nat → List Nat) : Nat → Nat → Prop where
+  | refl (a : Nat) : Reachable adj a a
+  | step {a b c : Nat} : Reachable adj a b → c ∈ adj b → Reachable adj a c
+
+def dedup : List Nat → List Nat
+  | [] => []
+  | x :: xs => x :: (dedup xs).filter (fun y => y ≠ x)
+
+theorem mem_dedup {x : Nat} {l : List Nat} :
+    x ∈ dedup l ↔ x ∈ l := by
+  induction l with
+  | nil => simp [dedup]
+  | cons y ys ih =>
+      simp only [dedup, List.mem_cons, List.mem_filter]
+      constructor
+      · rintro (rfl | ⟨h, _⟩)
+        · exact Or.inl rfl
+        · exact Or.inr (ih.mp h)
+      · rintro (rfl | h)
+        · exact Or.inl rfl
+        · by_cases hxy : x = y
+          · exact Or.inl hxy
+          · exact Or.inr ⟨ih.mpr h, by simp [hxy]⟩
+
+def bfs (adj : Nat → List Nat) : Nat → List Nat → List Nat → List Nat
+  | 0, _, visited => visited
+  | fuel + 1, frontier, visited =>
+      bfs adj fuel
+        (dedup ((frontier.flatMap adj).filter
+          (fun x => x ∉ visited ++ frontier)))
+        (visited ++ frontier)
+
+theorem bfs_sound {adj : Nat → List Nat} {s : Nat} :
+    ∀ (fuel : Nat) (frontier visited : List Nat),
+      (∀ v ∈ visited, Reachable adj s v) →
+      (∀ f ∈ frontier, Reachable adj s f) →
+      ∀ x ∈ bfs adj fuel frontier visited, Reachable adj s x := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro frontier visited hv _ x hx
+      exact hv x hx
+  | succ fuel ih =>
+      intro frontier visited hv hf x hx
+      apply ih _ _ _ _ x hx
+      · intro v hvv
+        simp only [List.mem_append] at hvv
+        rcases hvv with hvv | hvv
+        · exact hv v hvv
+        · exact hf v hvv
+      · intro y hy
+        rw [mem_dedup] at hy
+        simp only [List.mem_filter, List.mem_flatMap] at hy
+        obtain ⟨⟨f, hfmem, hyadj⟩, _⟩ := hy
+        exact Reachable.step (hf f hfmem) hyadj
+
+theorem bfs_start_sound {adj : Nat → List Nat} {s : Nat}
+    (fuel : Nat) :
+    ∀ x ∈ bfs adj fuel [s] [], Reachable adj s x := by
+  apply bfs_sound
+  · intro v hv; simp at hv
+  · intro f hf
+    simp at hf
+    rw [hf]
+    exact Reachable.refl s
+
+-- The golden `algo` graph: 0→1,2 ; 1→3 ; 2→3 ; 3→4 ; 5 isolated.
+def goldenAdj : Nat → List Nat
+  | 0 => [1, 2]
+  | 1 => [3]
+  | 2 => [3]
+  | 3 => [4]
+  | _ => []
+theorem bfs_golden : bfs goldenAdj 6 [0] [] = [0, 1, 2, 3, 4] := by
+  decide
+theorem bfs_golden_reachable : Reachable goldenAdj 0 4 :=
+  bfs_start_sound 6 4 (by decide)
+end AlgoGraph
+
 end XPhageCore

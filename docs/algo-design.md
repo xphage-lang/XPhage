@@ -212,6 +212,12 @@ connected, 3 components) is pinned. The parent-array layout,
 path compression and union-by-size mechanics are not
 modelled.
 
+Graph BFS is modelled as frontier layers over an adjacency
+function (`AlgoGraph`): soundness for every graph and fuel
+(every returned node is reachable from the start), with the
+golden graph's order pinned. Completeness and the queue
+layout are not modelled.
+
 The layout-level correspondence is tied to the surface by
 execution instead: golden `algo`/`algo2` (Python-oracle
 expected output, including `heap_pop_order`) pass on the

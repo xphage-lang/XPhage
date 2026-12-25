@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: graph BFS soundness ∀-theorem — a Lean
+  reachability model of `library/algo/algo.xh` `graph_bfs`
+  in `tests/formal/lean/XPhageCore.lean` (`AlgoGraph`):
+  for every graph and fuel, every node BFS returns is
+  reachable from the start, and the golden graph's BFS
+  order (`bfs0 0 1 2 3 4`) is pinned. Completeness and the
+  Vec/queue layout are not modelled. No `sorry`, no new
+  axioms.
+
+
 - Formal core: union-find ∀-theorems — a Lean partition
   model of `library/algo/algo.xh` union-find in
   `tests/formal/lean/XPhageCore.lean` (`AlgoUF`): for every
