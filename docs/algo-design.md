@@ -201,6 +201,17 @@ quantified over every input — not sampled cases:
   last-element move in `heap_pop_dir`, complete-tree shape,
   and the max-heap dual reading are not modelled.
 
+Union-find is modelled the same way (`AlgoUF`): a partition
+into blocks, connected = same block. For every partition,
+union makes its two elements connected, preserves every
+existing connection, fresh `ufNew n` connects only equal
+in-range elements, and component counts behave
+(`new_components`, `union_components_le`); the golden
+union-find sequence (0-1, 1-2, 3-4 over 6 elements: 0 and 2
+connected, 3 components) is pinned. The parent-array layout,
+path compression and union-by-size mechanics are not
+modelled.
+
 The layout-level correspondence is tied to the surface by
 execution instead: golden `algo`/`algo2` (Python-oracle
 expected output, including `heap_pop_order`) pass on the

@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: union-find ∀-theorems — a Lean partition
+  model of `library/algo/algo.xh` union-find in
+  `tests/formal/lean/XPhageCore.lean` (`AlgoUF`): for every
+  partition, union connects its two elements and preserves
+  all existing connections, a fresh structure connects only
+  equal in-range elements, and component counts are pinned
+  (Tarjan, JACM 1975). The parent-array layout, path
+  compression and union-by-size mechanics are abstracted;
+  tied to the surface by the golden `algo` union-find
+  lines. No `sorry`, no new axioms.
+
+
 - Diagnostics: multi-line extent reaches the loan and
   type-mismatch families, and suggested replacements are
   emitted. `span_with_extent` moved to the shared sema detail

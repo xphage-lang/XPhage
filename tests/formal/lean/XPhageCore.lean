@@ -49526,4 +49526,138 @@ theorem algoHeap_golden :
   simp [AlgoHeap.drain, AlgoHeap.merge, AlgoHeap.insert]
 
 
+
+/- Union-find model: a partition of elements into blocks
+    (list of blocks).  This abstracts the parent-array layout
+    of `library/algo/algo.xh` (`uf_new`/`uf_union`/
+    `uf_connected`/`uf_components`, path compression + union
+    by size — Tarjan, JACM 1975) to the equivalence relation
+    it maintains: two elements are connected exactly when
+    they share a block.  The array layout and index
+    arithmetic are not modelled; the surface is tied by the
+    golden `algo` union-find lines. -/
+namespace AlgoUF
+abbrev UF := List (List Nat)
+def ufNew (n : Nat) : UF := (List.range n).map (fun x => [x])
+def blockOf (u : UF) (x : Nat) : List Nat :=
+  match u.find? (fun b => x ∈ b) with
+  | some b => b
+  | none => []
+def Connected (u : UF) (a b : Nat) : Prop :=
+  ∃ blk ∈ u, a ∈ blk ∧ b ∈ blk
+def ufUnion (u : UF) (a b : Nat) : UF :=
+  let ba := blockOf u a
+  let bb := blockOf u b
+  if ba = bb then u
+  else (u.filter (fun blk => blk ≠ ba ∧ blk ≠ bb)) ++ [ba ++ bb]
+
+theorem connected_symm {u : UF} {a b : Nat} :
+    Connected u a b → Connected u b a := by
+  rintro ⟨blk, hblk, ha, hb⟩
+  exact ⟨blk, hblk, hb, ha⟩
+
+theorem connected_refl {u : UF} {a : Nat} {blk : List Nat}
+    (hblk : blk ∈ u) (ha : a ∈ blk) : Connected u a a :=
+  ⟨blk, hblk, ha, ha⟩
+
+theorem blockOf_mem {u : UF} {x : Nat} (h : blockOf u x ≠ []) :
+    blockOf u x ∈ u ∧ x ∈ blockOf u x := by
+  unfold blockOf at h ⊢
+  match hf : u.find? (fun b => x ∈ b) with
+  | none => simp [hf] at h
+  | some b =>
+      simp only [hf]
+      have := List.find?_some hf
+      simp at this
+      exact ⟨List.mem_of_find?_eq_some hf, this⟩
+
+theorem mem_blockOf {u : UF} {x : Nat} {blk : List Nat}
+    (hblk : blk ∈ u) (hx : x ∈ blk) : x ∈ blockOf u x := by
+  unfold blockOf
+  match hf : u.find? (fun b => x ∈ b) with
+  | none =>
+      have := List.find?_eq_none.mp hf blk hblk
+      simp at this
+      exact absurd hx this
+  | some b =>
+      have := List.find?_some hf
+      simp only [hf]
+      simpa using this
+
+theorem blockOf_ne_empty {u : UF} {x : Nat} {blk : List Nat}
+    (hblk : blk ∈ u) (hx : x ∈ blk) : blockOf u x ≠ [] := by
+  intro h
+  have := mem_blockOf hblk hx
+  rw [h] at this
+  exact List.not_mem_nil this
+
+theorem union_connected {u : UF} {a b : Nat}
+    {ba bb : List Nat} (hba : ba ∈ u) (ha : a ∈ ba)
+    (hbb : bb ∈ u) (hb : b ∈ bb) :
+    Connected (ufUnion u a b) a b := by
+  unfold ufUnion
+  by_cases h : blockOf u a = blockOf u b
+  · simp only [h, if_true]
+    exact ⟨blockOf u a, (blockOf_mem (blockOf_ne_empty hba ha)).1,
+      mem_blockOf hba ha, h ▸ mem_blockOf hbb hb⟩
+  · simp only [h, if_false]
+    refine ⟨blockOf u a ++ blockOf u b, ?_, ?_, ?_⟩
+    · simp
+    · exact List.mem_append_left _ (mem_blockOf hba ha)
+    · exact List.mem_append_right _ (mem_blockOf hbb hb)
+
+theorem union_preserves {u : UF} {a b x y : Nat}
+    (h : Connected u x y) : Connected (ufUnion u a b) x y := by
+  obtain ⟨blk, hblk, hx, hy⟩ := h
+  unfold ufUnion
+  by_cases heq : blockOf u a = blockOf u b
+  · simp only [heq, if_true]
+    exact ⟨blk, hblk, hx, hy⟩
+  · simp only [heq, if_false]
+    by_cases h1 : blk = blockOf u a
+    · refine ⟨blockOf u a ++ blockOf u b, by simp, ?_, ?_⟩
+      · exact List.mem_append_left _ (h1 ▸ hx)
+      · exact List.mem_append_left _ (h1 ▸ hy)
+    · by_cases h2 : blk = blockOf u b
+      · refine ⟨blockOf u a ++ blockOf u b, by simp, ?_, ?_⟩
+        · exact List.mem_append_right _ (h2 ▸ hx)
+        · exact List.mem_append_right _ (h2 ▸ hy)
+      · refine ⟨blk, ?_, hx, hy⟩
+        simp [List.mem_filter, hblk, h1, h2]
+
+theorem new_connected_iff {n a b : Nat} :
+    Connected (ufNew n) a b ↔ a = b ∧ a < n := by
+  constructor
+  · rintro ⟨blk, hblk, ha, hb⟩
+    simp [ufNew] at hblk
+    obtain ⟨x, hx, rfl⟩ := hblk
+    simp at ha hb
+    exact ⟨ha.trans hb.symm, ha ▸ hx⟩
+  · rintro ⟨rfl, ha⟩
+    refine ⟨[a], ?_, by simp, by simp⟩
+    simp [ufNew, ha]
+
+theorem new_components (n : Nat) : (ufNew n).length = n := by
+  simp [ufNew]
+
+theorem union_components_le (u : UF) (a b : Nat) :
+    (ufUnion u a b).length ≤ u.length + 1 := by
+  unfold ufUnion
+  by_cases h : blockOf u a = blockOf u b
+  · simp only [h, if_true]; omega
+  · simp only [h, if_false]
+    have := List.length_filter_le (fun blk => blk ≠ blockOf u a ∧ blk ≠ blockOf u b) u
+    simp
+    omega
+
+-- golden: uf_new 5, union 0-1, union 1-2, union 3-4
+theorem uf_golden :
+    Connected (ufUnion (ufUnion (ufUnion (ufNew 6) 0 1) 1 2) 3 4) 0 2
+    ∧ (ufUnion (ufUnion (ufUnion (ufNew 6) 0 1) 1 2) 3 4).length = 3 := by
+  constructor
+  · refine ⟨[0, 1, 2], ?_, by simp, by simp⟩
+    decide
+  · decide
+end AlgoUF
+
 end XPhageCore
