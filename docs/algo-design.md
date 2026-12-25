@@ -201,6 +201,24 @@ quantified over every input — not sampled cases:
   last-element move in `heap_pop_dir`, complete-tree shape,
   and the max-heap dual reading are not modelled.
 
+Knuth-Morris-Pratt search is modelled over byte lists
+(`AlgoKMP`): `piTable_entry_spec` proves every failure-table
+entry is the longest proper border of its pattern prefix,
+`piTable_succ_trans` recovers the surface `k = pi[k-1]`
+fallback recurrence as the automaton transition, and
+`kmpSearch_mem_iff` proves an offset is reported if and only
+if the pattern occurs there — soundness and completeness for
+every text and pattern, overlapping matches included, empty
+pattern reporting nowhere as on the surface, offsets strictly
+ascending. The model defines the table by the border
+specification and the search step as a longest-prefix-suffix
+computation (`lps_step` proves it equals the fallback loop's
+result); the Vec/str layout and while-loop mechanics are not
+modelled, and the surface is tied to the specification by
+`tests/formal/check_algo_linkage.py` (generated program vs a
+specification oracle, with a mismatch self-test) plus the
+golden KMP lines.
+
 Union-find is modelled the same way (`AlgoUF`): a partition
 into blocks, connected = same block. For every partition,
 union makes its two elements connected, preserves every

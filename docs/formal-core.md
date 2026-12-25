@@ -1748,6 +1748,32 @@ and table refinement already pinned, nor about diagnostic
 span/extent quality, which remains corpus-pinned. Not a
 whole-language claim; the limitations section stays.
 
+## Algo stdlib: KMP failure function and search
+
+The `AlgoKMP` model in the Lean file mechanizes
+`algo_kmp_table` / `algo_kmp_search` from
+`library/algo/algo.xh` over byte lists. The failure table is
+defined by the longest-proper-border specification and
+proved to meet it at every position
+(`piTable_entry_spec`: proper border, and longest), with
+`pi[0] = 0`; the surface fallback recurrence is recovered as
+a theorem (`piTable_succ_trans`: pi[i] is the automaton
+transition from pi[i-1] on pattern[i]), and the after-match
+fallback pi[m-1] is the longest proper border of the whole
+pattern (`piTable_last`). Search is sound and complete for
+every text and pattern (`kmpSearch_mem_iff`: an offset is
+reported iff the pattern occurs there, overlapping matches
+included, offsets strictly ascending; empty pattern reports
+nowhere, as on the surface). The search step abstracts the
+fallback while-loop into a longest-prefix-suffix
+computation, proved equal to the loop's result from the
+stored state (`lps_step`); Vec/str layout and byte indexing
+are not modelled, and the surface is tied to the
+specification by `tests/formal/check_algo_linkage.py` and
+the golden KMP lines — mechanical refinement on a finite
+case table, not a proof about the surface on every input.
+Not a whole-language claim; the limitations section stays.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",
@@ -1780,6 +1806,10 @@ whole-language claim; the limitations section stays.
   lexing with printing/lexing invertibility under
   separability; the canonical-token round trip here is
   that property for the modelled fragment, no code copied.
+- Knuth, Morris & Pratt, "Fast pattern matching in
+  strings", *SIAM Journal on Computing* 6(2), 1977 — the
+  failure function the KMP core mechanizes; the scan never
+  moves backwards in the text, no code copied.
 - Pratt, "Top Down Operator Precedence", *POPL* 1973 —
   precedence as data with a minimum-binding-power
   threshold; the grammar fragment mirrors the real

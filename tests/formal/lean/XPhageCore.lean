@@ -49527,6 +49527,7 @@ theorem algoHeap_golden :
 
 
 
+
 /- Union-find model: a partition of elements into blocks
     (list of blocks).  This abstracts the parent-array layout
     of `library/algo/algo.xh` (`uf_new`/`uf_union`/
@@ -49749,7 +49750,945 @@ theorem bfs_golden : bfs goldenAdj 6 [0] [] = [0, 1, 2, 3, 4] := by
   decide
 theorem bfs_golden_reachable : Reachable goldenAdj 0 4 :=
   bfs_start_sound 6 4 (by decide)
+
 end AlgoGraph
+
+/- ── Algo stdlib model: Knuth-Morris-Pratt string search ─────
+
+   Correspondence with library/algo/algo.xh.  Bytes are
+   modelled as Nat, strings as List Nat (the surface matches
+   bytes, so offsets line up with str.len()/slice indices).
+   `piTable` is defined by the longest-proper-border
+   specification -- entry i is the longest proper border of
+   pattern[0..=i], exactly what `algo_kmp_table` documents --
+   and the surface recurrence is recovered as a theorem:
+   `piTable_succ_trans` says pi[i] is the automaton transition
+   from pi[i-1] on pattern[i], which is what the surface
+   fallback loop `k = pi[k-1]` computes, and `piTable_last`
+   identifies the after-match fallback pi[m-1] with the
+   longest proper border of the whole pattern.  The search
+   step `trans` is the longest prefix of the pattern that is
+   a suffix of the matched prefix plus the new byte, abstracting
+   the surface fallback while-loop into one
+   longest-prefix-suffix computation; `lps_step` proves that
+   step, started from the stored state for the processed text,
+   equals the longest-prefix-suffix of the whole processed
+   text plus the new byte -- the fallback loop's result.
+   `scan` mirrors the surface loop shape: one byte at a time,
+   report the offset on reaching the full pattern, then fall
+   back to pi[m-1] so overlapping matches are all reported.
+
+   Proved for every text and pattern: pi entries are proper
+   borders and longest (`piTable_entry_spec`), pi[0] = 0,
+   search soundness and completeness (`kmpSearch_mem_iff`:
+   an offset is reported iff the pattern occurs there, for a
+   nonempty pattern; empty pattern reports nowhere, as on
+   the surface), and reported offsets strictly ascending.
+   The Vec/str layout, byte_at indexing and the while-loop
+   mechanics themselves are not modelled; the surface is tied
+   to this specification by tests/formal/check_algo_linkage.py
+   (generated program vs a specification oracle, mismatch
+   self-test) and the golden algo KMP lines.
+
+   Source: Knuth, Morris & Pratt, "Fast pattern matching in
+   strings", SIAM Journal on Computing 6(2), 1977 -- the
+   failure function; the scan never moves backwards in the
+   text.  The model and proofs are this project's own. -/
+
+namespace AlgoKMP
+
+open List
+
+/-! ## Longest candidate satisfying a boolean predicate, up to a bound -/
+
+/-- The largest `l ≤ n` with `p l = true`, searching downward; `0` if none
+    (or if `0` itself is the largest). -/
+def longestAux (p : Nat → Bool) : Nat → Nat
+  | 0 => 0
+  | n + 1 => if p (n + 1) then n + 1 else longestAux p n
+
+theorem longestAux_le (p : Nat → Bool) (n : Nat) : longestAux p n ≤ n := by
+  induction n with
+  | zero => exact Nat.zero_le _
+  | succ n ih =>
+      unfold longestAux
+      split
+      · exact Nat.le_refl _
+      · exact Nat.le_succ_of_le ih
+
+theorem longestAux_spec (p : Nat → Bool) (n : Nat) :
+    p (longestAux p n) = true ∨ longestAux p n = 0 := by
+  induction n with
+  | zero => exact Or.inr rfl
+  | succ n ih =>
+      unfold longestAux
+      split
+      · exact Or.inl ‹_›
+      · exact ih
+
+theorem longestAux_spec_of_zero (p : Nat → Bool) (n : Nat) (h0 : p 0 = true) :
+    p (longestAux p n) = true := by
+  rcases longestAux_spec p n with h | h
+  · exact h
+  · rw [h]; exact h0
+
+theorem longestAux_max (p : Nat → Bool) {n l : Nat} (hl : l ≤ n)
+    (hpl : p l = true) : l ≤ longestAux p n := by
+  induction n with
+  | zero =>
+      have : l = 0 := Nat.eq_zero_of_le_zero hl
+      rw [this]; exact Nat.zero_le _
+  | succ n ih =>
+      unfold longestAux
+      split
+      · rename_i h
+        exact hl
+      · rename_i h
+        apply ih
+        · rcases Nat.lt_or_ge l (n + 1) with hlt | hge
+          · exact Nat.lt_succ_iff.mp hlt
+          · have : l = n + 1 := by omega
+            rw [this] at hpl
+            rw [hpl] at h
+            exact absurd h (by simp)
+
+/-! ## Suffix helpers (core `List.IsSuffix`, notation `<:+`) -/
+
+/-- A suffix is what remains after dropping the complementary prefix. -/
+theorem suffix_drop_eq {x s : List Nat} (h : x <:+ s) :
+    drop (s.length - x.length) s = x := by
+  obtain ⟨t, ht⟩ := h
+  have hlen : s.length = t.length + x.length := by
+    rw [← ht]; simp [length_append]
+  have : s.length - x.length = t.length := by omega
+  rw [this, ← ht, drop_left]
+
+theorem suffix_length_le {x s : List Nat} (h : x <:+ s) :
+    x.length ≤ s.length := h.length_le
+
+/-- Two suffixes of the same list are comparable: the shorter is a suffix
+    of the longer. -/
+theorem suffix_of_suffix_le {x y s : List Nat} (hx : x <:+ s) (hy : y <:+ s)
+    (hle : x.length ≤ y.length) : x <:+ y := by
+  refine ⟨take (y.length - x.length) y, ?_⟩
+  have hdrop : drop (y.length - x.length) y = x := by
+    have hy' : y = drop (s.length - y.length) s := (suffix_drop_eq hy).symm
+    have hx' : drop (s.length - x.length) s = x := suffix_drop_eq hx
+    have hys : y.length ≤ s.length := suffix_length_le hy
+    have e1 : drop (y.length - x.length) y
+        = drop (y.length - x.length) (drop (s.length - y.length) s) := by
+      rw [← hy']
+    rw [e1, drop_drop]
+    have e2 : s.length - y.length + (y.length - x.length)
+        = s.length - x.length := by omega
+    rw [e2, hx']
+  calc take (y.length - x.length) y ++ x
+      = take (y.length - x.length) y ++ drop (y.length - x.length) y := by
+        rw [hdrop]
+    _ = y := take_append_drop _ _
+
+theorem suffix_trans {x y s : List Nat} (h1 : x <:+ y) (h2 : y <:+ s) :
+    x <:+ s :=
+  List.IsSuffix.trans h1 h2
+
+/-- Dropping the last element of a nonempty suffix of `s ++ [c]` gives a
+    suffix of `s`. -/
+theorem suffix_dropLast_of_append_singleton {x s : List Nat} {c : Nat}
+    (h : x <:+ s ++ [c]) (hx : x ≠ []) : x.dropLast <:+ s := by
+  obtain ⟨t, ht⟩ := h
+  refine ⟨t, ?_⟩
+  have h1 : (s ++ [c]).dropLast = s := dropLast_concat
+  have h2 : (t ++ x).dropLast = t ++ x.dropLast := by
+    rw [dropLast_append]
+    have : x.isEmpty = false := by
+      cases x with
+      | nil => exact absurd rfl hx
+      | cons a x' => rfl
+    simp [this]
+  rw [← ht] at h1
+  rw [h2] at h1
+  exact h1
+
+/-- If `A ++ [x]` is a suffix of `s ++ [c]`, then `x = c`. -/
+theorem suffix_append_singleton_last {A s : List Nat} {x c : Nat}
+    (h : A ++ [x] <:+ s ++ [c]) : x = c := by
+  obtain ⟨t, ht⟩ := h
+  have ht' : (t ++ A) ++ [x] = s ++ [c] := by
+    rw [append_assoc]; exact ht
+  have hlen : (t ++ A).length = s.length := by
+    have := congrArg length ht'
+    simp only [length_append, length_singleton] at this
+    simp only [length_append]
+    omega
+  have h2 := (append_inj ht' hlen).2
+  exact List.cons.inj h2 |>.1
+
+/-! ## Longest prefix of the pattern that is a suffix of a text -/
+
+/-- `l` is a candidate state for pattern `pat` after seeing text `s`:
+    the length-`l` prefix of `pat` is a suffix of `s`. -/
+def Cand (pat s : List Nat) (l : Nat) : Prop :=
+  l ≤ pat.length ∧ take l pat <:+ s
+
+def candBool (pat s : List Nat) (l : Nat) : Bool :=
+  decide (l ≤ pat.length ∧ take l pat = drop (s.length - l) s)
+
+theorem candBool_iff {pat s : List Nat} {l : Nat} :
+    candBool pat s l = true ↔ Cand pat s l := by
+  unfold candBool Cand
+  simp only [decide_eq_true_eq]
+  constructor
+  · rintro ⟨hle, hdrop⟩
+    refine ⟨hle, ?_⟩
+    have hlen_take : (take l pat).length = l := by
+      rw [length_take]; omega
+    have hls : l ≤ s.length := by
+      have := congrArg length hdrop
+      rw [hlen_take, length_drop] at this
+      omega
+    refine ⟨take (s.length - l) s, ?_⟩
+    calc take (s.length - l) s ++ take l pat
+        = take (s.length - l) s ++ drop (s.length - l) s := by rw [hdrop]
+      _ = s := take_append_drop _ _
+  · rintro ⟨hle, hsuf⟩
+    refine ⟨hle, ?_⟩
+    have hlen_take : (take l pat).length = l := by
+      rw [length_take]; omega
+    have := suffix_drop_eq hsuf
+    rw [hlen_take] at this
+    exact this.symm
+
+/-- Longest prefix of `pat` that is a suffix of `s` (the KMP automaton
+    state for processed text `s`, before any after-match fallback). -/
+def lps (pat s : List Nat) : Nat :=
+  longestAux (candBool pat s) pat.length
+
+theorem lps_le (pat s : List Nat) : lps pat s ≤ pat.length :=
+  longestAux_le _ _
+
+theorem cand_zero (pat s : List Nat) : Cand pat s 0 :=
+  ⟨Nat.zero_le _, ⟨s, by simp⟩⟩
+
+theorem lps_cand (pat s : List Nat) : Cand pat s (lps pat s) := by
+  have h0 : candBool pat s 0 = true := candBool_iff.mpr (cand_zero pat s)
+  exact candBool_iff.mp (longestAux_spec_of_zero _ _ h0)
+
+theorem lps_max {pat s : List Nat} {l : Nat} (h : Cand pat s l) :
+    l ≤ lps pat s :=
+  longestAux_max _ h.1 (candBool_iff.mpr h)
+
+theorem lps_eq_length_iff {pat s : List Nat} :
+    lps pat s = pat.length ↔ pat <:+ s := by
+  constructor
+  · intro h
+    have hc := lps_cand pat s
+    rw [h] at hc
+    obtain ⟨-, hsuf⟩ := hc
+    have htake : take pat.length pat = pat := take_of_length_le (Nat.le_refl _)
+    rwa [htake] at hsuf
+  · intro h
+    apply Nat.le_antisymm (lps_le pat s)
+    apply lps_max
+    refine ⟨Nat.le_refl _, ?_⟩
+    rwa [take_of_length_le (Nat.le_refl _)]
+
+theorem lps_nil (pat : List Nat) : lps pat [] = 0 := by
+  have hc := lps_cand pat []
+  obtain ⟨hle, t, ht⟩ := hc
+  have htake : take (lps pat []) pat = [] := by
+    cases t with
+    | nil => simpa using ht.symm
+    | cons a t' => simp at ht
+  have hlen := congrArg length htake
+  rw [length_take] at hlen
+  simp at hlen
+  rcases hlen with h | h
+  · exact h
+  · subst h
+    exact Nat.eq_zero_of_le_zero (lps_le [] [])
+
+/-! ## Longest proper border and the pi table -/
+
+def borderBool (l : List Nat) (j : Nat) : Bool :=
+  decide (j < l.length ∧ take j l = drop (l.length - j) l)
+
+/-- Length of the longest proper border of `l` (0 for `l = []`). -/
+def longestBorder (l : List Nat) : Nat :=
+  longestAux (borderBool l) l.length
+
+theorem borderBool_iff {l : List Nat} {j : Nat} :
+    borderBool l j = true ↔ j < l.length ∧ take j l <:+ l := by
+  unfold borderBool
+  simp only [decide_eq_true_eq]
+  constructor
+  · rintro ⟨hlt, hdrop⟩
+    refine ⟨hlt, ?_⟩
+    have hlen_take : (take j l).length = j := by
+      rw [length_take]; omega
+    refine ⟨take (l.length - j) l, ?_⟩
+    calc take (l.length - j) l ++ take j l
+        = take (l.length - j) l ++ drop (l.length - j) l := by rw [hdrop]
+      _ = l := take_append_drop _ _
+  · rintro ⟨hlt, hsuf⟩
+    refine ⟨hlt, ?_⟩
+    have hlen_take : (take j l).length = j := by
+      rw [length_take]; omega
+    have := suffix_drop_eq hsuf
+    rw [hlen_take] at this
+    exact this.symm
+
+theorem longestBorder_spec {l : List Nat} (hl : l ≠ []) :
+    longestBorder l < l.length ∧ take (longestBorder l) l <:+ l := by
+  have h0 : borderBool l 0 = true := by
+    apply borderBool_iff.mpr
+    constructor
+    · cases l with
+      | nil => exact absurd rfl hl
+      | cons a l' => simp
+    · exact ⟨l, by simp⟩
+  exact borderBool_iff.mp (longestAux_spec_of_zero _ _ h0)
+
+theorem longestBorder_max {l : List Nat} {j : Nat} (hj : j < l.length)
+    (hsuf : take j l <:+ l) : j ≤ longestBorder l :=
+  longestAux_max _ (Nat.le_of_lt hj) (borderBool_iff.mpr ⟨hj, hsuf⟩)
+
+theorem longestBorder_nil : longestBorder [] = 0 := rfl
+
+/-- The KMP failure table: entry `i` is the longest proper border of
+    `pattern[0..=i]`. -/
+def piTable (pat : List Nat) : List Nat :=
+  (range pat.length).map (fun i => longestBorder (take (i + 1) pat))
+
+theorem piTable_length (pat : List Nat) :
+    (piTable pat).length = pat.length := by
+  simp [piTable]
+
+theorem piTable_get {pat : List Nat} {i : Nat} (hi : i < pat.length) :
+    (piTable pat)[i]'(by rw [piTable_length]; exact hi)
+      = longestBorder (take (i + 1) pat) := by
+  simp [piTable]
+
+theorem piTable_empty : piTable [] = [] := rfl
+
+/-- Entry specification: pi[i] is a proper border of `pattern[0..=i]`
+    (its length-`pi[i]` prefix of the pattern is a suffix of the prefix
+    ending at `i`), and it is the longest such. -/
+theorem piTable_entry_spec {pat : List Nat} {i : Nat} (hi : i < pat.length) :
+    let pi := (piTable pat)[i]'(by rw [piTable_length]; exact hi)
+    pi < i + 1
+      ∧ take pi pat <:+ take (i + 1) pat
+      ∧ ∀ j, j < i + 1 → take j pat <:+ take (i + 1) pat → j ≤ pi := by
+  intro pi
+  have hpi : pi = longestBorder (take (i + 1) pat) := piTable_get hi
+  have hlen : (take (i + 1) pat).length = i + 1 := by
+    rw [length_take]; omega
+  have hne : take (i + 1) pat ≠ [] := by
+    intro h
+    rw [h] at hlen
+    simp at hlen
+  obtain ⟨hlt, hsuf⟩ := longestBorder_spec hne
+  rw [hlen] at hlt
+  refine ⟨?_, ?_, ?_⟩
+  · rw [hpi]; exact hlt
+  · have htake : take pi pat = take pi (take (i + 1) pat) := by
+      rw [take_take]
+      have : pi ≤ i + 1 := by rw [hpi]; omega
+      rw [Nat.min_eq_left this]
+    rw [htake, hpi]
+    exact hsuf
+  · intro j hj hjsuf
+    rw [hpi]
+    apply longestBorder_max
+    · rw [hlen]; exact hj
+    · have htake : take j (take (i + 1) pat) = take j pat := by
+        rw [take_take, Nat.min_eq_left (Nat.le_of_lt hj)]
+      rw [htake]
+      exact hjsuf
+
+theorem piTable_zero {pat : List Nat} (hpat : pat ≠ []) :
+    (piTable pat)[0]'(by
+      rw [piTable_length]
+      cases pat with
+      | nil => exact absurd rfl hpat
+      | cons a pat' => simp) = 0 := by
+  have hlen : 0 < pat.length := by
+    cases pat with
+    | nil => exact absurd rfl hpat
+    | cons a pat' => simp
+  have hspec := piTable_entry_spec hlen
+  simp only [] at hspec
+  omega
+
+/-- The after-match fallback `pi[m-1]` is the longest proper border of the
+    whole pattern. -/
+theorem piTable_last {pat : List Nat} (hpat : pat ≠ []) :
+    (piTable pat)[pat.length - 1]'(by
+      rw [piTable_length]
+      cases pat with
+      | nil => exact absurd rfl hpat
+      | cons a pat' => simp) = longestBorder pat := by
+  have hlen : pat.length - 1 < pat.length := by
+    cases pat with
+    | nil => exact absurd rfl hpat
+    | cons a pat' => simp
+  rw [piTable_get hlen]
+  have h1 : pat.length - 1 + 1 = pat.length := by
+    cases pat with
+    | nil => exact absurd rfl hpat
+    | cons a pat' => simp
+  rw [h1, take_of_length_le (Nat.le_refl _)]
+
+/-! ## Automaton transition and stored state -/
+
+/-- One automaton step: from state `k` (the length-`k` prefix of `pat` is
+    the longest prefix that is a suffix of the processed text), on byte `c`,
+    move to the longest prefix of `pat` that is a suffix of
+    `take k pat ++ [c]`.  This is the result of the surface fallback loop
+    `while k > 0 && c != pattern[k] { k = pi[k-1] }` followed by the
+    possible increment. -/
+def trans (pat : List Nat) (k c : Nat) : Nat :=
+  lps pat (take k pat ++ [c])
+
+/-- The state stored between bytes: the longest-prefix-suffix length,
+    except that a full match (state `pat.length`) immediately falls back
+    to the longest proper border, i.e. `pi[m-1]` in the surface code. -/
+def stored (pat s : List Nat) : Nat :=
+  if lps pat s = pat.length then longestBorder pat else lps pat s
+
+theorem stored_le {pat : List Nat} (hpat : pat ≠ []) (s : List Nat) :
+    stored pat s ≤ pat.length := by
+  unfold stored
+  split
+  · exact Nat.le_of_lt (longestBorder_spec hpat).1
+  · exact lps_le pat s
+
+theorem stored_suffix {pat : List Nat} (hpat : pat ≠ []) (s : List Nat) :
+    take (stored pat s) pat <:+ s := by
+  unfold stored
+  split
+  · rename_i h
+    exact suffix_trans (longestBorder_spec hpat).2 (lps_eq_length_iff.mp h)
+  · exact (lps_cand pat s).2
+
+/-- Any candidate state below the full length is at most the stored state.
+    (The full-length candidate is exactly the one replaced by the
+    fallback.) -/
+theorem stored_max_of_lt {pat s : List Nat}
+    {j : Nat} (hcand : Cand pat s j) (hj : j < pat.length) :
+    j ≤ stored pat s := by
+  unfold stored
+  split
+  · rename_i h
+    have hpat_suf : pat <:+ s := lps_eq_length_iff.mp h
+    have hlen : (take j pat).length ≤ pat.length := by
+      rw [length_take]; omega
+    exact longestBorder_max hj (suffix_of_suffix_le hcand.2 hpat_suf hlen)
+  · exact lps_max hcand
+
+theorem stored_nil (pat : List Nat) : stored pat [] = 0 := by
+  cases pat with
+  | nil => rfl
+  | cons a pat' => simp [stored, lps_nil]
+
+theorem take_pred_append_singleton {pat : List Nat} {j : Nat}
+    (hj : 1 ≤ j) (hjle : j ≤ pat.length) :
+    ∃ x, take j pat = take (j - 1) pat ++ [x] := by
+  have hdrop_ne : drop (j - 1) pat ≠ [] := by
+    intro h
+    have := congrArg length h
+    rw [length_drop] at this
+    simp at this
+    omega
+  obtain ⟨x, rest, hdrop⟩ := exists_cons_of_ne_nil hdrop_ne
+  refine ⟨x, ?_⟩
+  have hpat : pat = take (j - 1) pat ++ x :: rest := by
+    rw [← hdrop]
+    exact (take_append_drop (j - 1) pat).symm
+  calc take j pat = take j (take (j - 1) pat ++ x :: rest) :=
+          congrArg (take j) hpat
+    _ = take (j - 1) pat ++ [x] := by
+        rw [take_append, take_take]
+        have hlen : (take (j - 1) pat).length = j - 1 := by
+          rw [length_take]; omega
+        rw [hlen]
+        have hmin : min j (j - 1) = j - 1 := by omega
+        have hsub : j - (j - 1) = 1 := by omega
+        rw [hmin, hsub]
+        simp
+
+/-- The candidate states after appending `c` depend only on the stored
+    state `k`, provided `k` dominates every candidate below the bound `B`
+    for the old text `s`.  This is the heart of KMP correctness: the
+    fallback loop never needs to look further back than `k`. -/
+theorem cand_step_equiv {pat s : List Nat} {k B c j : Nat}
+    (hk_le : k ≤ pat.length) (hk_suf : take k pat <:+ s)
+    (hmax : ∀ j', j' < B → Cand pat s j' → j' ≤ k) (hjB : j ≤ B) :
+    Cand pat (s ++ [c]) j ↔ Cand pat (take k pat ++ [c]) j := by
+  constructor
+  · intro hj
+    obtain ⟨hjle, hjsuf⟩ := hj
+    rcases Nat.eq_zero_or_pos j with rfl | hjpos
+    · exact cand_zero _ _
+    obtain ⟨x, hx⟩ := take_pred_append_singleton hjpos hjle
+    have hjsuf' : take (j - 1) pat ++ [x] <:+ s ++ [c] := by
+      rwa [← hx]
+    have hxc : x = c := suffix_append_singleton_last hjsuf'
+    have hlast : take j pat = take (j - 1) pat ++ [c] := by rw [hx, hxc]
+    have hpred_suf : take (j - 1) pat <:+ s := by
+      have hne : take j pat ≠ [] := by
+        have hlen : (take j pat).length = j := by
+          rw [length_take]; omega
+        intro h
+        rw [h] at hlen
+        simp at hlen
+        omega
+      have h := suffix_dropLast_of_append_singleton hjsuf hne
+      rwa [hlast, dropLast_concat] at h
+    have hj1_le_k : j - 1 ≤ k :=
+      hmax (j - 1) (by omega) ⟨by omega, hpred_suf⟩
+    have hpred_suf_k : take (j - 1) pat <:+ take k pat := by
+      apply suffix_of_suffix_le hpred_suf hk_suf
+      rw [length_take, length_take]
+      omega
+    obtain ⟨u, hu⟩ := hpred_suf_k
+    exact ⟨hjle, ⟨u, by rw [hlast, ← append_assoc, hu]⟩⟩
+  · intro hj
+    obtain ⟨hjle, hjsuf⟩ := hj
+    rcases Nat.eq_zero_or_pos j with rfl | hjpos
+    · exact cand_zero _ _
+    obtain ⟨x, hx⟩ := take_pred_append_singleton hjpos hjle
+    have hjsuf' : take (j - 1) pat ++ [x] <:+ take k pat ++ [c] := by
+      rwa [← hx]
+    have hxc : x = c := suffix_append_singleton_last hjsuf'
+    have hlast : take j pat = take (j - 1) pat ++ [c] := by rw [hx, hxc]
+    have hpred_suf_k : take (j - 1) pat <:+ take k pat := by
+      have hne : take j pat ≠ [] := by
+        have hlen : (take j pat).length = j := by
+          rw [length_take]; omega
+        intro h
+        rw [h] at hlen
+        simp at hlen
+        omega
+      have h := suffix_dropLast_of_append_singleton hjsuf hne
+      rwa [hlast, dropLast_concat] at h
+    obtain ⟨u, hu⟩ := suffix_trans hpred_suf_k hk_suf
+    exact ⟨hjle, ⟨u, by rw [hlast, ← append_assoc, hu]⟩⟩
+
+/-- The automaton step from the stored state computes the
+    longest-prefix-suffix of the whole processed text plus the new byte. -/
+theorem lps_step {pat : List Nat} (hpat : pat ≠ []) (s : List Nat) (c : Nat) :
+    lps pat (s ++ [c]) = trans pat (stored pat s) c := by
+  unfold trans
+  apply Nat.le_antisymm
+  · apply lps_max
+    exact (cand_step_equiv (stored_le hpat s) (stored_suffix hpat s)
+      (fun j' hj' hc => stored_max_of_lt hc hj')
+      (lps_le pat (s ++ [c]))).mp (lps_cand pat (s ++ [c]))
+  · apply lps_max
+    exact (cand_step_equiv (stored_le hpat s) (stored_suffix hpat s)
+      (fun j' hj' hc => stored_max_of_lt hc hj')
+      (lps_le pat (take (stored pat s) pat ++ [c]))).mpr
+      (lps_cand pat (take (stored pat s) pat ++ [c]))
+
+/-- Surface recurrence for the pi table: for `i ≥ 1`,
+    `pi[i] = trans pat pi[i-1] pattern[i]`, i.e. the value the surface
+    fallback loop computes.  (Here `c` is `pattern[i]`, given by the
+    hypothesis `hc`.) -/
+theorem piTable_succ_trans {pat : List Nat} {i c : Nat}
+    (hi1 : 1 ≤ i) (hi : i < pat.length)
+    (hc : take (i + 1) pat = take i pat ++ [c]) :
+    (piTable pat)[i]'(by rw [piTable_length]; exact hi)
+      = trans pat ((piTable pat)[i - 1]'(by
+          rw [piTable_length]; omega)) c := by
+  have hpi_i := piTable_get hi
+  have hpi_pred := piTable_get (pat := pat) (i := i - 1) (by omega)
+  rw [hpi_i, hpi_pred]
+  have hsucc : i - 1 + 1 = i := by omega
+  rw [hsucc]
+  -- Now: longestBorder (take (i+1) pat) = trans pat (longestBorder (take i pat)) c
+  have hs_len : (take i pat).length = i := by
+    rw [length_take]; omega
+  have hs_ne : take i pat ≠ [] := by
+    intro h
+    rw [h] at hs_len
+    simp at hs_len
+    omega
+  have hk_lt : longestBorder (take i pat) < i := by
+    have h := (longestBorder_spec hs_ne).1
+    rwa [hs_len] at h
+  have hk_suf : take (longestBorder (take i pat)) pat <:+ take i pat := by
+    have h := (longestBorder_spec hs_ne).2
+    have htake : take (longestBorder (take i pat)) (take i pat)
+        = take (longestBorder (take i pat)) pat := by
+      rw [take_take, Nat.min_eq_left (Nat.le_of_lt hk_lt)]
+    rwa [htake] at h
+  have hequiv : ∀ j, j ≤ i →
+      (Cand pat (take i pat ++ [c]) j
+        ↔ Cand pat (take (longestBorder (take i pat)) pat ++ [c]) j) := by
+    intro j hj
+    apply cand_step_equiv (by omega : longestBorder (take i pat) ≤ pat.length)
+      hk_suf _ hj
+    intro j' hj' hcand
+    apply longestBorder_max
+    · rw [hs_len]; exact hj'
+    · have htake : take j' (take i pat) = take j' pat := by
+        rw [take_take, Nat.min_eq_left (Nat.le_of_lt hj')]
+      rw [htake]
+      exact hcand.2
+  unfold trans
+  apply Nat.le_antisymm
+  · -- longest border of take (i+1) is a candidate for the transition
+    apply lps_max
+    have hlen1 : (take (i + 1) pat).length = i + 1 := by
+      rw [length_take]; omega
+    have hne1 : take (i + 1) pat ≠ [] := by
+      intro h
+      rw [h] at hlen1
+      simp at hlen1
+    obtain ⟨hj_lt, hj_suf⟩ := longestBorder_spec hne1
+    rw [hlen1] at hj_lt
+    apply (hequiv _ (by omega)).mp
+    refine ⟨by omega, ?_⟩
+    have htake : take (longestBorder (take (i + 1) pat)) (take (i + 1) pat)
+        = take (longestBorder (take (i + 1) pat)) pat := by
+      rw [take_take, Nat.min_eq_left (by omega)]
+    rw [htake] at hj_suf
+    rw [← hc]
+    exact hj_suf
+  · -- the transition result is a proper border of take (i+1)
+    have hcand := lps_cand pat (take (longestBorder (take i pat)) pat ++ [c])
+    have hj_le_i : lps pat (take (longestBorder (take i pat)) pat ++ [c]) ≤ i := by
+      have hlen_take : (take (lps pat (take (longestBorder (take i pat)) pat ++ [c])) pat).length
+          = lps pat (take (longestBorder (take i pat)) pat ++ [c]) := by
+        rw [length_take]
+        have := lps_le pat (take (longestBorder (take i pat)) pat ++ [c])
+        omega
+      have hle := suffix_length_le hcand.2
+      rw [hlen_take] at hle
+      simp [length_append] at hle
+      omega
+    have hcand' := (hequiv _ hj_le_i).mpr hcand
+    apply longestBorder_max
+    · have hlen1 : (take (i + 1) pat).length = i + 1 := by
+        rw [length_take]; omega
+      rw [hlen1]
+      omega
+    · have htake : take (lps pat (take (longestBorder (take i pat)) pat ++ [c]))
+            (take (i + 1) pat)
+          = take (lps pat (take (longestBorder (take i pat)) pat ++ [c])) pat := by
+        rw [take_take, Nat.min_eq_left (by omega)]
+      rw [htake, hc]
+      exact hcand'.2
+
+
+/-! ## Search scan -/
+
+/-- Scan the remaining text from index `i` in state `k`, reporting the
+    start offset `i + 1 - m` whenever the transition reaches the full
+    pattern length `m`, then falling back to the longest proper border
+    (`pi[m-1]`).  Mirrors the surface `algo_kmp_search` loop. -/
+def scan (pat : List Nat) : List Nat → Nat → Nat → List Nat
+  | [], _, _ => []
+  | c :: rest, i, k =>
+      let k' := trans pat k c
+      if k' = pat.length then
+        (i + 1 - pat.length) :: scan pat rest (i + 1) (longestBorder pat)
+      else
+        scan pat rest (i + 1) k'
+
+/-- Every offset where `pat` occurs in `text`, overlapping matches
+    included; an empty pattern matches nowhere. -/
+def kmpSearch (text pat : List Nat) : List Nat :=
+  if pat = [] then [] else scan pat text 0 0
+
+/-- `pat` occurs in `text` at offset `off`. -/
+def Occurs (text pat : List Nat) (off : Nat) : Prop :=
+  ∃ pre post, text = pre ++ pat ++ post ∧ pre.length = off
+
+theorem occurs_iff_slice {text pat : List Nat} {off : Nat} :
+    Occurs text pat off
+      ↔ pat = take pat.length (drop off text)
+        ∧ off + pat.length ≤ text.length := by
+  constructor
+  · rintro ⟨pre, post, htext, hpre⟩
+    constructor
+    · have hdrop : drop off text = pat ++ post := by
+        rw [htext, ← hpre, append_assoc, drop_left]
+      rw [hdrop, take_left]
+    · have := congrArg length htext
+      simp [length_append] at this
+      omega
+  · rintro ⟨hslice, hbound⟩
+    refine ⟨take off text, drop (off + pat.length) text, ?_, ?_⟩
+    · have h2 : drop off text = pat ++ drop (off + pat.length) text := by
+        calc drop off text
+            = take pat.length (drop off text)
+              ++ drop pat.length (drop off text) :=
+              (take_append_drop _ _).symm
+          _ = pat ++ drop (off + pat.length) text := by
+              rw [← hslice, drop_drop]
+      calc text = take off text ++ drop off text :=
+            (take_append_drop _ _).symm
+        _ = take off text ++ pat ++ drop (off + pat.length) text := by
+            rw [h2, append_assoc]
+    · rw [length_take]
+      omega
+
+/-- An occurrence ending exactly at the end of `s ++ [c]` makes `pat` a
+    suffix of `s ++ [c]`. -/
+theorem occurs_end_suffix {pat s rest : List Nat} {c off : Nat}
+    (hocc : Occurs (s ++ c :: rest) pat off)
+    (hend : off + pat.length = s.length + 1) : pat <:+ s ++ [c] := by
+  obtain ⟨pre, post, htext, hpre⟩ := hocc
+  have h1 : (s ++ [c]) ++ rest = (pre ++ pat) ++ post := by
+    calc (s ++ [c]) ++ rest = s ++ c :: rest := by
+          rw [append_assoc]
+          rfl
+      _ = pre ++ pat ++ post := htext
+      _ = (pre ++ pat) ++ post := by rw [append_assoc]
+  have hlen : (s ++ [c]).length = (pre ++ pat).length := by
+    simp only [length_append, length_singleton]
+    omega
+  have h2 := (append_inj h1 hlen).1
+  exact ⟨pre, h2.symm⟩
+
+/-- Scan correctness invariant: starting in the stored state for the
+    already-processed prefix `s`, the scan of the remaining text reports
+    exactly the occurrence offsets in `s ++ rest` whose occurrence ends
+    after `s` (earlier ones were already reported). -/
+theorem scan_spec {pat : List Nat} (hpat : pat ≠ []) :
+    ∀ (rest s : List Nat) (off : Nat),
+      off ∈ scan pat rest s.length (stored pat s)
+        ↔ Occurs (s ++ rest) pat off ∧ s.length < off + pat.length := by
+  intro rest
+  induction rest with
+  | nil =>
+      intro s off
+      constructor
+      · intro h
+        cases h
+      · rintro ⟨⟨pre, post, htext, hpre⟩, hlt⟩
+        have := congrArg length htext
+        simp [length_append] at this
+        omega
+  | cons c rest ih =>
+      intro s off
+      have htotal : s ++ c :: rest = (s ++ [c]) ++ rest := by
+        rw [append_assoc]
+        rfl
+      have hlen_succ : (s ++ [c]).length = s.length + 1 := by simp
+      have hk' : trans pat (stored pat s) c = lps pat (s ++ [c]) :=
+        (lps_step hpat s c).symm
+      have hmpos : 0 < pat.length := by
+        cases pat with
+        | nil => exact absurd rfl hpat
+        | cons a pat' => simp
+      show off ∈ (if trans pat (stored pat s) c = pat.length then
+            (s.length + 1 - pat.length)
+              :: scan pat rest (s.length + 1) (longestBorder pat)
+          else scan pat rest (s.length + 1) (trans pat (stored pat s) c))
+        ↔ _
+      by_cases hm : trans pat (stored pat s) c = pat.length
+      · rw [ite_eq_left hm]
+        have hstored_succ : stored pat (s ++ [c]) = longestBorder pat := by
+          unfold stored
+          rw [← hk', hm]
+          exact ite_eq_left rfl
+        have ih' := ih (s ++ [c]) off
+        rw [hlen_succ, hstored_succ, ← htotal] at ih'
+        constructor
+        · intro h
+          rcases mem_cons.mp h with rfl | htail
+          · have hsuf : pat <:+ s ++ [c] :=
+              lps_eq_length_iff.mp (by rw [← hk']; exact hm)
+            obtain ⟨pre, hpre⟩ := hsuf
+            have hpre_len : pre.length = s.length + 1 - pat.length := by
+              have := congrArg length hpre
+              simp [length_append] at this
+              omega
+            have hm_le : pat.length ≤ s.length + 1 := by
+              have := congrArg length hpre
+              simp [length_append] at this
+              omega
+            refine ⟨⟨pre, rest, ?_, hpre_len⟩, by omega⟩
+            rw [htotal, ← hpre, append_assoc]
+          · obtain ⟨hocc, hlt⟩ := ih'.mp htail
+            exact ⟨hocc, by omega⟩
+        · rintro ⟨hocc, hlt⟩
+          by_cases hlt2 : s.length + 1 < off + pat.length
+          · exact mem_cons_of_mem _ (ih'.mpr ⟨hocc, hlt2⟩)
+          · have hoff : off = s.length + 1 - pat.length := by omega
+            rw [hoff]
+            exact mem_cons_self
+      · rw [ite_eq_right hm]
+        have hstored_succ : stored pat (s ++ [c])
+            = trans pat (stored pat s) c := by
+          unfold stored
+          rw [← hk']
+          exact ite_eq_right hm
+        have ih' := ih (s ++ [c]) off
+        rw [hlen_succ, hstored_succ, ← htotal] at ih'
+        constructor
+        · intro h
+          obtain ⟨hocc, hlt⟩ := ih'.mp h
+          exact ⟨hocc, by omega⟩
+        · rintro ⟨hocc, hlt⟩
+          apply ih'.mpr
+          refine ⟨hocc, ?_⟩
+          by_cases hlt2 : s.length + 1 < off + pat.length
+          · exact hlt2
+          · exfalso
+            have hend : off + pat.length = s.length + 1 := by omega
+            have hsuf := occurs_end_suffix hocc hend
+            exact hm (by rw [hk']; exact lps_eq_length_iff.mpr hsuf)
+
+theorem kmpSearch_empty_pattern (text : List Nat) :
+    kmpSearch text [] = [] := by
+  simp [kmpSearch]
+
+/-- Soundness: every reported offset is a genuine occurrence. -/
+theorem kmpSearch_sound {text pat : List Nat} {off : Nat}
+    (h : off ∈ kmpSearch text pat) :
+    pat = take pat.length (drop off text)
+      ∧ off + pat.length ≤ text.length := by
+  by_cases hpat : pat = []
+  · subst hpat
+    simp [kmpSearch] at h
+  · have hscan : off ∈ scan pat text 0 0 := by
+      simpa [kmpSearch, hpat] using h
+    have hspec := (scan_spec hpat text [] off).mp (by
+      simpa [stored_nil] using hscan)
+    exact occurs_iff_slice.mp (by simpa using hspec.1)
+
+/-- Completeness: every occurrence offset of a nonempty pattern is
+    reported. -/
+theorem kmpSearch_complete {text pat : List Nat} {off : Nat}
+    (hpat : pat ≠ [])
+    (hslice : pat = take pat.length (drop off text))
+    (hbound : off + pat.length ≤ text.length) :
+    off ∈ kmpSearch text pat := by
+  have hmpos : 0 < pat.length := by
+    cases pat with
+    | nil => exact absurd rfl hpat
+    | cons a pat' => simp
+  have hocc : Occurs text pat off :=
+    occurs_iff_slice.mpr ⟨hslice, hbound⟩
+  have hscan := (scan_spec hpat text [] off).mpr
+    ⟨by simpa using hocc, by simp; omega⟩
+  simpa [kmpSearch, hpat, stored_nil] using hscan
+
+theorem kmpSearch_mem_iff {text pat : List Nat} {off : Nat}
+    (hpat : pat ≠ []) :
+    off ∈ kmpSearch text pat
+      ↔ pat = take pat.length (drop off text)
+        ∧ off + pat.length ≤ text.length :=
+  ⟨kmpSearch_sound, fun h => kmpSearch_complete hpat h.1 h.2⟩
+
+/-- Reported offsets are strictly ascending (hence duplicate-free),
+    matching the surface search. -/
+theorem scan_pairwise {pat : List Nat} (hpat : pat ≠ []) :
+    ∀ (rest s : List Nat),
+      (scan pat rest s.length (stored pat s)).Pairwise (· < ·) := by
+  intro rest
+  induction rest with
+  | nil =>
+      intro s
+      exact List.Pairwise.nil
+  | cons c rest ih =>
+      intro s
+      have hlen_succ : (s ++ [c]).length = s.length + 1 := by simp
+      have hk' : trans pat (stored pat s) c = lps pat (s ++ [c]) :=
+        (lps_step hpat s c).symm
+      show (if trans pat (stored pat s) c = pat.length then
+            (s.length + 1 - pat.length)
+              :: scan pat rest (s.length + 1) (longestBorder pat)
+          else scan pat rest (s.length + 1)
+            (trans pat (stored pat s) c)).Pairwise (· < ·)
+      by_cases hm : trans pat (stored pat s) c = pat.length
+      · rw [ite_eq_left hm]
+        have hstored_succ : stored pat (s ++ [c]) = longestBorder pat := by
+          unfold stored
+          rw [← hk', hm]
+          exact ite_eq_left rfl
+        have hm_le : pat.length ≤ s.length + 1 := by
+          have hsuf : pat <:+ s ++ [c] :=
+            lps_eq_length_iff.mp (by rw [← hk']; exact hm)
+          have := suffix_length_le hsuf
+          simp at this
+          omega
+        rw [pairwise_cons]
+        constructor
+        · intro b hb
+          have hb' : b ∈ scan pat rest (s ++ [c]).length
+              (stored pat (s ++ [c])) := by
+            rw [hlen_succ, hstored_succ]
+            exact hb
+          have hspec := (scan_spec hpat rest (s ++ [c]) b).mp hb'
+          rw [hlen_succ] at hspec
+          omega
+        · have := ih (s ++ [c])
+          rwa [hlen_succ, hstored_succ] at this
+      · rw [ite_eq_right hm]
+        have hstored_succ : stored pat (s ++ [c])
+            = trans pat (stored pat s) c := by
+          unfold stored
+          rw [← hk']
+          exact ite_eq_right hm
+        have := ih (s ++ [c])
+        rwa [hlen_succ, hstored_succ] at this
+
+theorem kmpSearch_pairwise (text pat : List Nat) :
+    (kmpSearch text pat).Pairwise (· < ·) := by
+  by_cases hpat : pat = []
+  · subst hpat
+    simp [kmpSearch]
+  · have := scan_pairwise hpat text []
+    simpa [kmpSearch, hpat, stored_nil] using this
+
+/-! ## Golden checks (byte values; 97 = 'a', 98 = 'b', 99 = 'c') -/
+
+-- "ababaca" pi table, matching `algo_kmp_table`
+example : piTable [97, 98, 97, 98, 97, 99, 97] = [0, 0, 1, 2, 3, 0, 1] := by
+  decide
+
+-- "aaaa" pi table
+example : piTable [97, 97, 97, 97] = [0, 1, 2, 3] := by
+  decide
+
+-- "abcab" pi table
+example : piTable [97, 98, 99, 97, 98] = [0, 0, 0, 1, 2] := by
+  decide
+
+-- Overlapping occurrences: "aaaa" in "aaaaaa"
+example : kmpSearch [97, 97, 97, 97, 97, 97] [97, 97, 97, 97] = [0, 1, 2] := by
+  decide
+
+-- Overlapping occurrences: "abab" in "ababab"
+example : kmpSearch [97, 98, 97, 98, 97, 98] [97, 98, 97, 98] = [0, 2] := by
+  decide
+
+-- "ababaca" in "abababaca": single occurrence at offset 2
+example : kmpSearch [97, 98, 97, 98, 97, 98, 97, 99, 97]
+    [97, 98, 97, 98, 97, 99, 97] = [2] := by
+  decide
+
+-- No match
+example : kmpSearch [97, 98, 99] [98, 99, 100] = [] := by
+  decide
+
+-- Empty pattern matches nowhere
+example : kmpSearch [97, 98, 99] [] = [] := by
+  decide
+
+-- Empty text, pattern longer than text
+example : kmpSearch [] [97] = [] := by
+  decide
+
+example : kmpSearch [97, 98] [97, 98, 99] = [] := by
+  decide
+
+
+end AlgoKMP
 
 /- ── Ownership linkage, diagnostic state machine,
    and parser progress ──

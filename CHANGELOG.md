@@ -25,6 +25,28 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: KMP ∀-theorems — a Knuth-Morris-Pratt model
+  (`AlgoKMP`) in `tests/formal/lean/XPhageCore.lean` over
+  byte lists: every failure-table entry is proved the
+  longest proper border of its pattern prefix
+  (`piTable_entry_spec`, pi[0] = 0), the surface
+  `k = pi[k-1]` fallback recurrence is recovered as the
+  automaton transition (`piTable_succ_trans`), and search is
+  sound and complete for every text and pattern
+  (`kmpSearch_mem_iff`: an offset is reported iff the
+  pattern occurs there, overlapping matches included,
+  offsets strictly ascending, empty pattern nowhere as on
+  the surface; Knuth, Morris & Pratt, SIAM J. Comput. 1977).
+  The table is defined by the border specification and the
+  search step as a longest-prefix-suffix computation proved
+  equal to the fallback loop's result (`lps_step`); Vec/str
+  layout and while-loop mechanics are not modelled, and the
+  surface is tied to the specification by the new
+  `tests/formal/check_algo_linkage.py` (wired into
+  `make check-formal`; generated program vs a specification
+  oracle, mismatch self-test) plus the golden KMP lines.
+  Not a whole-language claim, limitations stays, no `sorry`.
+
 - Formal core: parser progress ∀-theorem — for the
   modelled front-end fragment in
   `tests/formal/lean/XPhageCore.lean`, `parser_progress`
