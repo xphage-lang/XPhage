@@ -3331,6 +3331,74 @@ int64_t xprt_fs_exists(const char* path)  { struct stat st; return stat(path, &s
 int64_t xprt_fs_is_dir(const char* path)  { struct stat st; return (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0; }
 int64_t xprt_fs_is_file(const char* path) { struct stat st; return (stat(path, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0; }
 
+/* Modification time, ms since the Unix epoch (follows symlinks,
+ * like stat). -1 on failure with the kind in xprt_fs_last_kind(),
+ * the xprt_fs_size convention. The self-hosted driver's
+ * incremental-rebuild / cache-invalidation primitive. */
+int64_t xprt_fs_mtime_ms(const char* path) {
+    struct stat st;
+    if (stat(path, &st) != 0) { xp_fail(); return -1; }
+    xp_errmsg_buf[0] = '\0';
+#if defined(_WIN32)
+    return (int64_t)st.st_mtime * 1000;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
+      defined(__OpenBSD__) || defined(__DragonFly__)
+    return (int64_t)st.st_mtimespec.tv_sec * 1000
+         + (int64_t)(st.st_mtimespec.tv_nsec / 1000000);
+#else
+    return (int64_t)st.st_mtim.tv_sec * 1000
+         + (int64_t)(st.st_mtim.tv_nsec / 1000000);
+#endif
+}
+/* The path itself (not its target) is a symbolic link. */
+int64_t xprt_fs_is_symlink(const char* path) {
+#ifdef _WIN32
+    DWORD a = GetFileAttributesA(path);
+    return (a != INVALID_FILE_ATTRIBUTES
+            && (a & FILE_ATTRIBUTE_REPARSE_POINT)) ? 1 : 0;
+#else
+    struct stat st;
+    return (lstat(path, &st) == 0 && S_ISLNK(st.st_mode)) ? 1 : 0;
+#endif
+}
+/* Executable by this process: access(X_OK) on POSIX. Windows has
+ * no execute bit; there a regular file whose name ends in a
+ * runnable extension (.exe/.bat/.cmd/.com, any case) counts. */
+int64_t xprt_fs_is_executable(const char* path) {
+#ifdef _WIN32
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    size_t n = strlen(path);
+    if (n < 4) return 0;
+    const char* ext = path + n - 4;
+    return (_stricmp(ext, ".exe") == 0 || _stricmp(ext, ".bat") == 0
+            || _stricmp(ext, ".cmd") == 0 || _stricmp(ext, ".com") == 0) ? 1 : 0;
+#else
+    return access(path, X_OK) == 0 ? 1 : 0;
+#endif
+}
+/* Canonical absolute path: every symlink resolved, "." and ".."
+ * folded. Status + result slot; a path that does not exist is an
+ * error (not_found), never a lexical guess. */
+int64_t xprt_fs_canonical(const char* path) {
+#ifdef _WIN32
+    struct stat st;
+    if (stat(path, &st) != 0) return xp_fail();
+    char buf[4096];
+    if (!_fullpath(buf, path, sizeof(buf))) { errno = EINVAL; return xp_fail(); }
+    xp_result_set(buf);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+#else
+    char* r = realpath(path, NULL);
+    if (!r) return xp_fail();
+    xp_result_set(r);
+    free(r);
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+#endif
+}
+
 int64_t xprt_fs_temp_file(void) {
     const char* dir = getenv("TMPDIR");
 #ifdef _WIN32
@@ -3378,6 +3446,29 @@ int64_t xprt_sys_env_set(const char* key, const char* val) {
 #endif
     xp_errmsg_buf[0] = '\0';
     return 0;
+}
+/* Remove a variable from this process's environment (children
+ * spawned afterwards do not inherit it). Removing a variable
+ * that is not set is Ok -- idempotent, the Rust remove_var model,
+ * not Python's KeyError. A malformed key is invalid_input. */
+int64_t xprt_sys_env_remove(const char* key) {
+    if (!key || !*key || strchr(key, '=')) { errno = EINVAL; return xp_fail(); }
+#ifdef _WIN32
+    if (_putenv_s(key, "") != 0) return xp_fail();
+#else
+    if (unsetenv(key) != 0) return xp_fail();
+#endif
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+/* 1 when fd (0 stdin, 1 stdout, 2 stderr) is a terminal -- the
+ * driver's colour-diagnostics decision. */
+int64_t xprt_sys_isatty(int64_t fd) {
+#ifdef _WIN32
+    return _isatty((int)fd) ? 1 : 0;
+#else
+    return isatty((int)fd) ? 1 : 0;
+#endif
 }
 const char* xprt_sys_temp_dir(void) {
     const char* d = getenv("TMPDIR");
