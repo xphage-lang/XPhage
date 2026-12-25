@@ -37,7 +37,9 @@ lower/upper bound transition specification (AlgoBounds)
 and the prefix-sum / range-sum specification (AlgoPrefix)
 and the extremum-scan / sorted-check specification
 (AlgoExtremum) and the quickselect counting
-specification (AlgoQuickselect), for
+specification (AlgoQuickselect) and the
+next-permutation immediate-successor specification
+(AlgoNextPerm), for
 functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program
@@ -122,6 +124,7 @@ import subprocess
 import sys
 import tempfile
 from collections import deque
+from itertools import permutations
 from pathlib import Path
 
 ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
@@ -189,6 +192,18 @@ QUICKSELECT_CASES = [
     ([7], [0, 1]),
     ([], [0, -1]),
     ([9, 8, 7, 6, 5, 4, 3, 2, 1], [0, 4, 8]),
+]
+
+NEXTPERM_CASES = [
+    [1, 2, 3],
+    [1, 3, 2],
+    [3, 2, 1],
+    [1, 1, 2],
+    [2, 1, 1],
+    [2, 3, 1],
+    [],
+    [7],
+    [-1, 0, -1],
 ]
 
 EXTREMUM_CASES = [
@@ -816,6 +831,18 @@ def expected_lines():
         for k in ks:
             want = srt[k] if 0 <= k < len(srt) else "none"
             lines.append(f"kth{idx}_{k} {want}")
+    for idx, vals in enumerate(NEXTPERM_CASES):
+        # specification oracle: the least distinct
+        # permutation lexicographically above the input,
+        # else reset to ascending
+        above = [list(p) for p in set(permutations(vals))
+                 if list(p) > vals]
+        if above:
+            lines.append(f"np{idx}b true")
+            lines.append(fmt(f"np{idx}", min(above)))
+        else:
+            lines.append(f"np{idx}b false")
+            lines.append(fmt(f"np{idx}", sorted(vals)))
     return lines
 
 
@@ -1057,6 +1084,13 @@ def gen_program():
             src.append(
                 f'    show_opt_int("kth{idx}_{k}", '
                 f'algo_kth_smallest(qs{idx}, {k}))')
+    for idx, vals in enumerate(NEXTPERM_CASES):
+        src.append(f"    shadow np{idx}: Vec<int> = spawn Vec<int> {{ }}")
+        for v in vals:
+            src.append(f"    np{idx}.push({v})")
+        src.append(
+            f'    beam f"np{idx}b {{algo_next_permutation_int(np{idx})}}"')
+        src.append(f'    show_ints("np{idx}", np{idx})')
     src.append("}")
     return "\n".join(src) + "\n"
 
@@ -1111,7 +1145,8 @@ def main():
           f"bounds x{sum(len(q) for _, q in BOUND_CASES)}, "
           f"prefix x{sum(1 + len(w) for _, w in PREFIX_CASES)}, "
           f"extremum x{len(EXTREMUM_CASES) * 3}, "
-          f"quickselect x{sum(len(ks) for _, ks in QUICKSELECT_CASES)}); "
+          f"quickselect x{sum(len(ks) for _, ks in QUICKSELECT_CASES)}, "
+          f"nextperm x{len(NEXTPERM_CASES) * 2}); "
           "mismatch self-test caught")
     return 0
 

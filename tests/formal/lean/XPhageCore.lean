@@ -62392,4 +62392,447 @@ example : kthSmallest [-2, 0, -5, 3] 1 = some (-2) := by decide
 
 end AlgoQuickselect
 
+/-! ## Algo stdlib: next permutation ∀-theorems
+
+    `algo_next_permutation_int` scans from the right for
+    the pivot (the rightmost ascent), swaps it with the
+    least greater element to its right, and reverses the
+    suffix after it; when there is no pivot the list is
+    descending and it resets to ascending, returning
+    `false`.  The model reads that scan from the right
+    functionally (`nextPermStep`): advance the suffix if
+    it can advance; otherwise the suffix is descending,
+    so the head swaps with its least greater element in
+    the suffix (`leastGreater`, the surface `j` scan) and
+    the remaining elements go in ascending order (the
+    surface reversal of the still-descending suffix,
+    here the already-proved heap sort).  Lexicographic
+    order is the inductive `LexLt`.  Proved for every
+    list (`nextPermutation_spec`): the output is always
+    a permutation of the input; on `true` it is
+    lexicographically greater and immediate -- no
+    permutation of the input lies strictly between --
+    and on `false` the input is descending (pairwise
+    `≥`) and the output ascending (pairwise `≤`).  The
+    immediacy proof rests on the two extremal facts
+    `lexLt_desc_max` / `lexLt_asc_min`: a descending
+    list is maximal and an ascending list minimal among
+    their permutations.  In-place mutation and `Vec`
+    layout are abstracted to list values; the surface
+    is tied by `check_algo_linkage.py` next-permutation
+    cases.
+
+    Sources: Narayana Pandita, *Ganita Kaumudi*, 1356
+    (the next-permutation algorithm); Knuth, TAoCP
+    vol. 4A, §7.2.1.2 (lexicographic generation).  The
+    model and proofs are this project's own; no code
+    copied. -/
+
+namespace AlgoNextPerm
+
+open AlgoHeapDrain
+
+/-- Ascending sort, the already-proved heap sort: the
+    surface `algo_sort` the false branch resets with, and
+    the ascending form of the reversed descending suffix
+    in the pivot step. -/
+def sortAsc (l : List Int) : List Int := heapSortDir false l
+
+theorem sortAsc_spec (l : List Int) :
+    (sortAsc l).Pairwise (· ≤ ·) ∧ List.Perm (sortAsc l) l ∧
+    (sortAsc l).length = l.length :=
+  heapSort_spec
+
+/-- Lexicographic order on lists, the order
+    `algo_next_permutation_int` advances in. -/
+inductive LexLt : List Int → List Int → Prop
+  | head {a b : Int} {l l' : List Int} : a < b → LexLt (a :: l) (b :: l')
+  | tail {a : Int} {l l' : List Int} : LexLt l l' → LexLt (a :: l) (a :: l')
+
+theorem lexLt_cons_inv {a b : Int} {l l' : List Int}
+    (h : LexLt (a :: l) (b :: l')) :
+    a < b ∨ (a = b ∧ LexLt l l') := by
+  cases h with
+  | head h => exact Or.inl h
+  | tail h => exact Or.inr ⟨rfl, h⟩
+
+/-- A descending list is lexicographically maximal among
+    its permutations: nothing permuting it is greater. -/
+theorem lexLt_desc_max :
+    ∀ {l m : List Int}, l.Pairwise (fun a b => b ≤ a) →
+      List.Perm m l → ¬ LexLt l m := by
+  intro l
+  induction l with
+  | nil =>
+      intro m _ _ h
+      cases h
+  | cons a xs ih =>
+      intro m hdesc hperm hlex
+      cases m with
+      | nil =>
+          have := hperm.length_eq
+          simp at this
+      | cons b ys =>
+          obtain ⟨hhead, htail⟩ := List.pairwise_cons.mp hdesc
+          by_cases hab : a = b
+          · subst hab
+            have hperm' : List.Perm ys xs := List.Perm.cons_inv hperm
+            have hlex' : LexLt xs ys := by
+              cases lexLt_cons_inv hlex with
+              | inl h => omega
+              | inr h => exact h.2
+            exact ih htail hperm' hlex'
+          · have hbmem : b ∈ a :: xs := hperm.subset (by simp)
+            have hbxs : b ∈ xs := by
+              cases hbmem with
+              | head => exact absurd rfl hab
+              | tail _ h => exact h
+            have hba : b ≤ a := hhead b hbxs
+            cases lexLt_cons_inv hlex with
+            | inl h => omega
+            | inr h => exact hab h.1
+
+/-- An ascending list is lexicographically minimal among
+    its permutations. -/
+theorem lexLt_asc_min :
+    ∀ {l m : List Int}, l.Pairwise (· ≤ ·) →
+      List.Perm m l → ¬ LexLt m l := by
+  intro l
+  induction l with
+  | nil =>
+      intro m _ _ h
+      cases m with
+      | nil => cases h
+      | cons b ys => cases h
+  | cons a xs ih =>
+      intro m hasc hperm hlex
+      cases m with
+      | nil =>
+          have := hperm.length_eq
+          simp at this
+      | cons b ys =>
+          obtain ⟨hhead, htail⟩ := List.pairwise_cons.mp hasc
+          by_cases hab : b = a
+          · subst hab
+            have hperm' : List.Perm ys xs := List.Perm.cons_inv hperm
+            have hlex' : LexLt ys xs := by
+              cases lexLt_cons_inv hlex with
+              | inl h => omega
+              | inr h => exact h.2
+            exact ih htail hperm' hlex'
+          · have hbmem : b ∈ a :: xs := hperm.subset (by simp)
+            have hbxs : b ∈ xs := by
+              cases hbmem with
+              | head => exact absurd rfl hab
+              | tail _ h => exact h
+            have hab' : a ≤ b := hhead b hbxs
+            cases lexLt_cons_inv hlex with
+            | inl h => omega
+            | inr h => exact hab h.1
+
+/-- The least element of the list strictly greater than
+    `x` -- the successor the surface `j` scan finds from
+    the right of the descending suffix. -/
+def leastGreater (x : Int) : List Int → Option Int
+  | [] => none
+  | y :: ys =>
+      match leastGreater x ys with
+      | none => if x < y then some y else none
+      | some z => if x < y then some (min y z) else some z
+
+theorem leastGreater_some {x : Int} :
+    ∀ (l : List Int) (z : Int), leastGreater x l = some z →
+      z ∈ l ∧ x < z ∧ ∀ w ∈ l, x < w → z ≤ w := by
+  intro l
+  induction l with
+  | nil =>
+      intro z h
+      simp [leastGreater] at h
+  | cons y ys ih =>
+      intro z h
+      cases hrec : leastGreater x ys with
+      | none =>
+          have hnone : ∀ w ∈ ys, ¬ x < w := by
+            intro w hw hxw
+            -- leastGreater none is handled by the companion
+            -- lemma below; inline the contrapositive here
+            have := leastGreater_none_aux hrec w hw
+            exact this hxw
+          simp only [leastGreater, hrec] at h
+          by_cases hxy : x < y
+          · rw [if_pos hxy] at h
+            have hz : z = y := (Option.some.inj h).symm
+            rw [hz]
+            refine ⟨by simp, hxy, ?_⟩
+            intro w hw hxw
+            cases hw with
+            | head => omega
+            | tail _ hw => exact absurd hxw (hnone w hw)
+          · rw [if_neg hxy] at h
+            simp at h
+      | some z' =>
+          obtain ⟨hz'mem, hxz', hz'min⟩ := ih z' hrec
+          simp only [leastGreater, hrec] at h
+          by_cases hxy : x < y
+          · rw [if_pos hxy] at h
+            have hz : z = min y z' := (Option.some.inj h).symm
+            rw [hz]
+            refine ⟨?_, by omega, ?_⟩
+            · by_cases hmin : min y z' = y
+              · rw [hmin]; simp
+              · have : min y z' = z' := by omega
+                rw [this]; simp [hz'mem]
+            · intro w hw hxw
+              cases hw with
+              | head => omega
+              | tail _ hw =>
+                  have := hz'min w hw hxw
+                  omega
+          · rw [if_neg hxy] at h
+            have hz : z = z' := (Option.some.inj h).symm
+            rw [hz]
+            refine ⟨by simp [hz'mem], hxz', ?_⟩
+            intro w hw hxw
+            cases hw with
+            | head => omega
+            | tail _ hw => exact hz'min w hw hxw
+where
+  leastGreater_none_aux {x : Int} :
+      ∀ {l : List Int}, leastGreater x l = none →
+        ∀ w ∈ l, ¬ x < w := by
+    intro l
+    induction l with
+    | nil => intro _ w hw; simp at hw
+    | cons y ys ih =>
+        intro h w hw
+        cases hrec : leastGreater x ys with
+        | none =>
+            simp only [leastGreater, hrec] at h
+            by_cases hxy : x < y
+            · rw [if_pos hxy] at h
+              simp at h
+            · cases hw with
+              | head => exact hxy
+              | tail _ hw => exact ih hrec w hw
+        | some z' =>
+            simp only [leastGreater, hrec] at h
+            by_cases hxy : x < y
+            · rw [if_pos hxy] at h
+              simp at h
+            · rw [if_neg hxy] at h
+              simp at h
+
+theorem leastGreater_none {x : Int} {l : List Int}
+    (h : leastGreater x l = none) : ∀ w ∈ l, ¬ x < w :=
+  leastGreater_some.leastGreater_none_aux h
+
+/-- Erasing one occurrence and putting it back at the
+    front is a permutation. -/
+theorem perm_cons_erase {a : Int} :
+    ∀ {l : List Int}, a ∈ l → List.Perm (a :: l.erase a) l := by
+  intro l
+  induction l with
+  | nil => intro h; simp at h
+  | cons x xs ih =>
+      intro h
+      by_cases hax : a = x
+      · subst hax
+        simp [List.erase_cons_head]
+      · have haxs : a ∈ xs := by
+          cases h with
+          | head => exact absurd rfl hax
+          | tail _ h => exact h
+        have herase : (x :: xs).erase a = x :: xs.erase a := by
+          have hxa : ¬ x = a := fun h => hax h.symm
+          simp [hxa]
+        rw [herase]
+        exact (List.Perm.swap x a (xs.erase a)).trans
+          (List.Perm.cons x (ih haxs))
+
+/-- The next-permutation step, read from the right like
+    the surface pivot scan: advance the suffix if it can
+    advance; otherwise the suffix is descending, so swap
+    the head with its least greater element in the suffix
+    (the surface `j` scan) and put the remaining elements
+    in ascending order (the surface reversal of the
+    still-descending suffix).  `none` exactly when the
+    whole list is descending. -/
+def nextPermStep : List Int → Option (List Int)
+  | [] => none
+  | x :: xs =>
+      match nextPermStep xs with
+      | some ys => some (x :: ys)
+      | none =>
+          match leastGreater x xs with
+          | none => none
+          | some y => some (y :: sortAsc ((x :: xs).erase y))
+
+theorem nextPermStep_spec :
+    ∀ l : List Int,
+      (∀ ys, nextPermStep l = some ys →
+        List.Perm ys l ∧ LexLt l ys ∧
+        ∀ m, List.Perm m l → LexLt l m → ¬ LexLt m ys) ∧
+      (nextPermStep l = none → l.Pairwise (fun a b => b ≤ a)) := by
+  intro l
+  induction l with
+  | nil =>
+      refine ⟨?_, ?_⟩
+      · intro ys h
+        simp [nextPermStep] at h
+      · intro _
+        exact List.Pairwise.nil
+  | cons x xs ih =>
+      obtain ⟨ih_some, ih_none⟩ := ih
+      cases hstep : nextPermStep xs with
+      | some ys =>
+          have hcons : nextPermStep (x :: xs) = some (x :: ys) := by
+            simp [nextPermStep, hstep]
+          obtain ⟨hperm, hlex, himm⟩ := ih_some ys hstep
+          refine ⟨?_, ?_⟩
+          · intro zs h
+            rw [hcons] at h
+            have hz : zs = x :: ys := (Option.some.inj h).symm
+            subst hz
+            refine ⟨List.Perm.cons x hperm, LexLt.tail hlex, ?_⟩
+            intro m hmperm hmlex hcontra
+            cases m with
+            | nil =>
+                have := hmperm.length_eq
+                simp at this
+            | cons b ys' =>
+                cases lexLt_cons_inv hmlex with
+                | inl hxb =>
+                    cases lexLt_cons_inv hcontra with
+                    | inl h => omega
+                    | inr h => omega
+                | inr h =>
+                    obtain ⟨hxb, hlex'⟩ := h
+                    subst hxb
+                    have hmperm' : List.Perm ys' xs :=
+                      List.Perm.cons_inv hmperm
+                    have hcontra' : LexLt ys' ys := by
+                      cases lexLt_cons_inv hcontra with
+                      | inl h => omega
+                      | inr h => exact h.2
+                    exact himm ys' hmperm' hlex' hcontra'
+          · intro h
+            rw [hcons] at h
+            simp at h
+      | none =>
+          have hxs_desc : xs.Pairwise (fun a b => b ≤ a) :=
+            ih_none hstep
+          cases hlg : leastGreater x xs with
+          | none =>
+              have hcons : nextPermStep (x :: xs) = none := by
+                simp [nextPermStep, hstep, hlg]
+              refine ⟨?_, ?_⟩
+              · intro zs h
+                rw [hcons] at h
+                simp at h
+              · intro _
+                rw [List.pairwise_cons]
+                refine ⟨?_, hxs_desc⟩
+                intro w hw
+                have := leastGreater_none hlg w hw
+                omega
+          | some y =>
+              obtain ⟨hymem, hxy, hymin⟩ := leastGreater_some xs y hlg
+              have hcons : nextPermStep (x :: xs) =
+                  some (y :: sortAsc ((x :: xs).erase y)) := by
+                simp [nextPermStep, hstep, hlg]
+              obtain ⟨hsort_pair, hsort_perm, -⟩ :=
+                sortAsc_spec ((x :: xs).erase y)
+              have hperm_out :
+                  List.Perm (y :: sortAsc ((x :: xs).erase y))
+                    (x :: xs) :=
+                (List.Perm.cons y hsort_perm).trans
+                  (perm_cons_erase (List.mem_cons_of_mem x hymem))
+              refine ⟨?_, ?_⟩
+              · intro zs h
+                rw [hcons] at h
+                have hz : zs = y :: sortAsc ((x :: xs).erase y) :=
+                  (Option.some.inj h).symm
+                subst hz
+                refine ⟨hperm_out, LexLt.head hxy, ?_⟩
+                intro m hmperm hmlex hcontra
+                cases m with
+                | nil =>
+                    have := hmperm.length_eq
+                    simp at this
+                | cons b ys' =>
+                    cases lexLt_cons_inv hmlex with
+                    | inl hxb =>
+                        have hbmem : b ∈ x :: xs :=
+                          hmperm.subset (by simp)
+                        have hbxs : b ∈ xs := by
+                          cases hbmem with
+                          | head => omega
+                          | tail _ h => exact h
+                        have hyb : y ≤ b := hymin b hbxs hxb
+                        cases lexLt_cons_inv hcontra with
+                        | inl h => omega
+                        | inr h =>
+                            obtain ⟨hby, hlex'⟩ := h
+                            subst hby
+                            have hmperm' :
+                                List.Perm ys'
+                                  (sortAsc ((x :: xs).erase b)) :=
+                              List.Perm.cons_inv
+                                (hmperm.trans hperm_out.symm)
+                            exact lexLt_asc_min hsort_pair
+                              hmperm' hlex'
+                    | inr h =>
+                        obtain ⟨hxb, hlex'⟩ := h
+                        subst hxb
+                        have hmperm' : List.Perm ys' xs :=
+                          List.Perm.cons_inv hmperm
+                        exact lexLt_desc_max hxs_desc hmperm' hlex'
+              · intro h
+                rw [hcons] at h
+                simp at h
+
+/-- The surface shape: `algo_next_permutation_int`
+    returns `true` with the next permutation, or `false`
+    with the list reset to ascending. -/
+def nextPermutation (l : List Int) : Bool × List Int :=
+  match nextPermStep l with
+  | some ys => (true, ys)
+  | none => (false, sortAsc l)
+
+theorem nextPermutation_spec (l : List Int) :
+    List.Perm (nextPermutation l).2 l ∧
+    ((nextPermutation l).1 = true →
+      LexLt l (nextPermutation l).2 ∧
+      ∀ m, List.Perm m l → LexLt l m →
+        ¬ LexLt m (nextPermutation l).2) ∧
+    ((nextPermutation l).1 = false →
+      l.Pairwise (fun a b => b ≤ a) ∧
+      (nextPermutation l).2.Pairwise (· ≤ ·)) := by
+  obtain ⟨hsome, hnone⟩ := nextPermStep_spec l
+  cases hstep : nextPermStep l with
+  | some ys =>
+      have hnp : nextPermutation l = (true, ys) := by
+        simp [nextPermutation, hstep]
+      obtain ⟨hperm, hlex, himm⟩ := hsome ys hstep
+      rw [hnp]
+      exact ⟨hperm, fun _ => ⟨hlex, himm⟩, fun h => by simp at h⟩
+  | none =>
+      have hnp : nextPermutation l = (false, sortAsc l) := by
+        simp [nextPermutation, hstep]
+      obtain ⟨hsort_pair, hsort_perm, -⟩ := sortAsc_spec l
+      rw [hnp]
+      exact ⟨hsort_perm, fun h => by simp at h,
+        fun _ => ⟨hnone hstep, hsort_pair⟩⟩
+
+
+example : nextPermutation [1, 2, 3] = (true, [1, 3, 2]) := by decide
+example : nextPermutation [1, 3, 2] = (true, [2, 1, 3]) := by decide
+example : nextPermutation [3, 2, 1] = (false, [1, 2, 3]) := by decide
+example : nextPermutation [1, 1, 2] = (true, [1, 2, 1]) := by decide
+example : nextPermutation [2, 1, 1] = (false, [1, 1, 2]) := by decide
+example : nextPermutation ([] : List Int) = (false, []) := by decide
+example : nextPermutation [7] = (false, [7]) := by decide
+
+end AlgoNextPerm
+
 end XPhageCore

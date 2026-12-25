@@ -2014,6 +2014,29 @@ ACM* 4(7), 1961; Lomuto partition as in Bentley,
 *Programming Pearls*, 1986. Not a whole-language
 claim, limitations stays, no `sorry`.
 
+## Algo stdlib: next permutation
+
+The `AlgoNextPerm` model mechanizes
+`algo_next_permutation_int` (rightmost-ascent pivot,
+swap with the least greater element to its right,
+reverse the suffix; descending input resets to
+ascending with `false`) for every list: the output is
+always a permutation of the input; on `true` it is
+lexicographically greater and immediate -- no
+permutation of the input lies strictly between -- and
+on `false` the input is descending and the output
+ascending (`nextPermutation_spec`, over the inductive
+lexicographic order `LexLt`). The model reads the
+pivot scan from the right functionally
+(`nextPermStep`); the ascending suffix is the
+already-proved heap sort, the ascending form of the
+surface reversal. In-place mutation and `Vec` layout
+are abstracted to list values, pinned by
+`check_algo_linkage.py` next-permutation cases.
+Sources: Narayana Pandita, *Ganita Kaumudi*, 1356;
+Knuth, TAoCP vol. 4A, §7.2.1.2. Not a whole-language
+claim, limitations stays, no `sorry`.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",

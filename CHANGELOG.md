@@ -25,6 +25,24 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: next permutation ∀-theorems — an
+  `AlgoNextPerm` model in
+  `tests/formal/lean/XPhageCore.lean` of
+  `algo_next_permutation_int` (rightmost-ascent pivot,
+  least-greater successor swap, suffix reversal;
+  descending input resets to ascending), proved for
+  every list: the output is always a permutation of
+  the input; on `true` it is lexicographically greater
+  and immediate, with no permutation of the input
+  strictly between; on `false` the input is descending
+  and the output ascending (`nextPermutation_spec`).
+  In-place mutation and `Vec` layout are abstracted to
+  list values, pinned by `check_algo_linkage.py`
+  next-permutation cases. Sources: Narayana Pandita,
+  *Ganita Kaumudi*, 1356; Knuth, TAoCP vol. 4A,
+  §7.2.1.2. Not a whole-language claim, limitations
+  stays, no `sorry`.
+
 - Formal core: quickselect ∀-theorems — an
   `AlgoQuickselect` model in
   `tests/formal/lean/XPhageCore.lean` of
