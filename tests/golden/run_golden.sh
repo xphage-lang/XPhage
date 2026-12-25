@@ -661,6 +661,10 @@ check_file "net: TLS/HTTPS via OpenSSL (verified CA, sysCA reject, XPhage HTTPS 
 check_file "net: binary-safe TCP/UDP, URL parse, redirects, concurrent server" "$DIR/stdlib/net_binary.xp" "$DIR/stdlib/net_binary.expected"
 check_file "os: platform/env/process invariants"                     "$DIR/stdlib/os_basics.xp"  "$DIR/stdlib/os_basics.expected"
 check_file "os: UTC date arithmetic (Python oracle, 29 checks)"      "$DIR/stdlib/os_dates.xp"   "$DIR/stdlib/os_dates.expected"
+# env removal / tty / PATH lookup / metadata (mtime, symlink,
+# executable, canonical) / unique temp dirs. stdin from /dev/null
+# so the tty checks are exactly false on every run.
+check_eq "os/io: env_remove, tty, os_which, mtime/symlink/executable/canonical, make_temp_dir" "$(run "$DIR/stdlib/os_env_meta.xp" </dev/null)" "$(cat "$DIR/stdlib/os_env_meta.expected")"
 # argv: the harness's run() compiles and executes with no extra
 # arguments, so argc is 1 and arg0 is the produced binary as the
 # driver invokes it ("./a.out"). The second check builds the same
