@@ -25,6 +25,47 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: backend sum/variant aggregate
+  ∀-theorem — the `BackendControl` model gains a
+  sum layer (`VExpr`/`VVal`/`VShape`) on top of the
+  deep-record layer, closing its "no sums" gap: a
+  sum value is a tag slot on top, zero padding,
+  then the payload's flattened slots, both sides
+  occupying the same static width (`1 + max` of the
+  payload widths), so a sum nested in a record or
+  another sum has a fixed layout. Construction
+  knows the other side's shape, as a variant
+  construction knows its enum type; case dispatch
+  is the machine's existing compare-and-jump (tag
+  `0` left, `1` right), each branch dropping its
+  padding, binding the payload slots into the
+  environment, running, and unbinding — no new
+  machine instruction. Shape soundness under a
+  static shape (`vEval_shapeOf`: branches must
+  agree on shape) and the slot count law
+  (`vSlots_length`) tie the compile-time padding
+  and dispatch widths to the run-time layout, and
+  payloads may be deep records, nested sums,
+  branches, loops or recursive calls. Proved for
+  every well-shaped sum expression, function
+  table, environment, stack, frame stack and code
+  placement: whenever the source evaluates within
+  its fuel, the compiled segment steps to just
+  past itself with exactly the value's flattened
+  slots pushed and environment/frames restored
+  (`compileV_preserves`; whole programs halt
+  holding exactly those slots,
+  `compileV_program_halts`; case-after-construction
+  beta laws, `vEval_case_inl`/`vEval_case_inr`).
+  Sums over deep records of mathematical integers,
+  static shapes — no heap aggregates, arrays,
+  closures or FFI, and the C++ emitter's variant
+  lowering is outside; not a verified compiler.
+  Sources: Leroy, *CACM* 52(7), 2009; Appel,
+  *Modern Compiler Implementation*, 1998; MLton
+  representation flattening (mlton.org). Not a
+  whole-language claim, limitations stays, no
+  `sorry`.
 - Formal core: backend deep-record aggregate
   (flattening) ∀-theorem — the `BackendControl`
   model gains a recursive record layer (`DExpr`/
