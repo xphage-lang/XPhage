@@ -66,6 +66,22 @@ of the release notes, not an afterthought.
   MLton tuple flattening (mlton.org). Not a
   whole-language claim, limitations stays, no
   `sorry`.
+- Stdlib `string`: `str_compare` and `str_hash`, the ordering
+  and hashing primitives a symbol table / interner needs on the
+  road to a self-hosted compiler. `str_compare(a, b)` is
+  byte-wise lexicographic order returning -1/0/1 (the Rust
+  `str` Ord / Go `strings.Compare` model; a strict prefix sorts
+  first, "Z" < "a", no locale or case folding). `str_hash(s)`
+  is FNV-1a 64 over the UTF-8 bytes with the standard fixed
+  offset basis, so the value is identical on every backend,
+  platform and run — deliberately not randomized, and
+  explicitly not cryptographic or hash-flooding resistant
+  (collisions are possible; confirm with `==`). Sorting and
+  searching needed no new helpers: `collections`'
+  `vec_sorted`, `vec_sort_by` (with `str_compare` as the
+  comparator), `vec_binary_search` and `vec_min_by`/`vec_max_by`
+  already work on `Vec<str>`, now pinned by a 37-check golden
+  test against a Python oracle (`string_order_hash`).
 
 - Formal core: backend nested-pair aggregate
   (flattening) ∀-theorem — the `BackendControl` model
