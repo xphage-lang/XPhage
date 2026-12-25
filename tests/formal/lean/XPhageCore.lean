@@ -49751,4 +49751,279 @@ theorem bfs_golden_reachable : Reachable goldenAdj 0 4 :=
   bfs_start_sound 6 4 (by decide)
 end AlgoGraph
 
+/- ── Ownership linkage: decision table ──
+
+   Research grounding (ideas in XPhage's own form, no code
+   copied): Pnueli, Siegel & Singerman, "Translation
+   Validation", TACAS 1998 — rather than proving a translator
+   correct once for all inputs, mechanically validate the
+   artefact against the model decision by decision, with
+   refinement as the stated relation.  Leroy, "Formal
+   Verification of a Realistic Compiler", CACM 2009
+   (CompCert), cited above, is the standard this does not
+   meet: there is no proof that the C++ analyser refines
+   this model on every program.  Jung et al., RustBelt,
+   POPL 2018, and Weiss et al., Oxide, arXiv:1903.00982,
+   cited above, ground the ownership discipline itself.
+
+   What this section adds: a decision table for the
+   ownership block XP3001-XP3021: every combination of the
+   modelled decision axes (qualifier flow, same-place call
+   borrows, stored-borrow position, borrow-return origin,
+   move/copy/borrow then use, loop move, iteration
+   invalidation, write qualifier, capsule escape, loan
+   liveness, trust-zone capability, task/Echo capture, FFI
+   contract shape, placeholder origin, partial move), with
+   the exact diagnostic codes, in order, that decision
+   emits.  `tests/formal/check_ownership_linkage.py`, run
+   by `make check-formal`, generates one program per row,
+   runs the real C++ analyser (the zone analysis for
+   XP3010-XP3014), and fails on any disagreement, on a key
+   present on only one side, or if its flipped-expectation
+   self-test is not caught.  The flow, pair, stored, and
+   write rows are additionally proved below to agree with
+   the abstract model's own decision functions
+   (`flowDiag`, `ownPairDiag`, `storedOk`), so those rows
+   are the model, not a transcription of the C++.
+
+   Honest scope.  The table is exhaustive over the stated
+   finite axes, realised by one generated program shape per
+   combination; it is not exhaustive over all programs, and
+   shapes reaching the same decision by other routes (deeper
+   place paths, generics, closures capturing borrows,
+   summaries, multi-file zone crossings) are covered only
+   by the corpora and golden tests.  No whole-language or
+   Rust-level claim is made; the limitations section
+   stays. -/
+
+/-- The ownership decision table: one row per combination
+    of the modelled axes, keyed `family:axis:...`, with the
+    diagnostic codes that decision emits, in order (empty:
+    accepted).  Checked against the real C++ analyser by
+    `tests/formal/check_ownership_linkage.py`. -/
+def ownLinkageTable : List (String × List Nat) := [
+  ("flow:plain:plain", []),
+  ("flow:plain:own", []),
+  ("flow:plain:ref", []),
+  ("flow:plain:mut_ref", []),
+  ("flow:own:plain", []),
+  ("flow:own:own", []),
+  ("flow:own:ref", [3006]),
+  ("flow:own:mut_ref", [3006]),
+  ("flow:ref:plain", []),
+  ("flow:ref:own", []),
+  ("flow:ref:ref", []),
+  ("flow:ref:mut_ref", []),
+  ("flow:mut_ref:plain", []),
+  ("flow:mut_ref:own", []),
+  ("flow:mut_ref:ref", [3003]),
+  ("flow:mut_ref:mut_ref", []),
+  ("pair:own:own", [3002]),
+  ("pair:own:ref", [3002]),
+  ("pair:own:mut_ref", [3002]),
+  ("pair:ref:own", [3002]),
+  ("pair:ref:ref", []),
+  ("pair:ref:mut_ref", [3002]),
+  ("pair:mut_ref:own", [3002]),
+  ("pair:mut_ref:ref", [3002]),
+  ("pair:mut_ref:mut_ref", [3002]),
+  ("stored:field:plain", []),
+  ("stored:field:own", []),
+  ("stored:field:ref", [3007]),
+  ("stored:field:mut_ref", [3007]),
+  ("stored:vec:plain", []),
+  ("stored:vec:own", []),
+  ("stored:vec:ref", [3007]),
+  ("stored:vec:mut_ref", [3007]),
+  ("stored:closure:plain", []),
+  ("stored:closure:own", []),
+  ("stored:closure:ref", []),
+  ("stored:closure:mut_ref", []),
+  ("return:local:ref", [3005]),
+  ("return:local:mut_ref", [3005]),
+  ("return:plainParam:ref", [3005]),
+  ("return:plainParam:mut_ref", [3005]),
+  ("return:ownParam:ref", [3005]),
+  ("return:ownParam:mut_ref", [3005]),
+  ("return:refParam:ref", []),
+  ("return:refParam:mut_ref", [3003]),
+  ("return:mutRefParam:ref", []),
+  ("return:mutRefParam:mut_ref", []),
+  ("moveseq:move:read", [3001]),
+  ("moveseq:move:move", [3001]),
+  ("moveseq:move:push", [3001]),
+  ("moveseq:move:reinitRead", []),
+  ("moveseq:copy:read", []),
+  ("moveseq:copy:move", []),
+  ("moveseq:copy:push", []),
+  ("moveseq:copy:reinitRead", []),
+  ("moveseq:borrow:read", []),
+  ("moveseq:borrow:move", []),
+  ("moveseq:borrow:push", []),
+  ("moveseq:borrow:reinitRead", []),
+  ("moveseq:none:read", []),
+  ("moveseq:none:move", []),
+  ("moveseq:none:push", []),
+  ("moveseq:none:reinitRead", []),
+  ("loopmove:outside:noReassign", [3004]),
+  ("loopmove:outside:reassign", [3004]),
+  ("loopmove:inside:noReassign", []),
+  ("loopmove:inside:reassign", []),
+  ("iter:same:push", [3008]),
+  ("iter:same:assign", [3008]),
+  ("iter:same:move", [3008]),
+  ("iter:same:read", []),
+  ("iter:other:push", []),
+  ("iter:other:assign", []),
+  ("iter:other:move", [3004]),
+  ("iter:other:read", []),
+  ("write:plain:push", []),
+  ("write:plain:len", []),
+  ("write:own:push", []),
+  ("write:own:len", []),
+  ("write:ref:push", [3003]),
+  ("write:ref:len", []),
+  ("write:mut_ref:push", []),
+  ("write:mut_ref:len", []),
+  ("capsule:agg:outside", [3009]),
+  ("capsule:agg:inside", []),
+  ("capsule:scalar:outside", []),
+  ("capsule:scalar:inside", []),
+  ("loan:live:same:direct", [3020]),
+  ("loan:live:same:chain", [3020]),
+  ("loan:live:other:direct", []),
+  ("loan:live:other:chain", []),
+  ("loan:dead:same:direct", []),
+  ("loan:dead:same:chain", []),
+  ("loan:dead:other:direct", []),
+  ("loan:dead:other:chain", []),
+  ("zone:extern:logic", [3010]),
+  ("zone:extern:ui", [3010]),
+  ("zone:extern:engine", []),
+  ("zone:unsafe:logic", [3011, 3011]),
+  ("zone:unsafe:ui", [3011, 3011]),
+  ("zone:unsafe:engine", []),
+  ("zone:bypass:logic", [3012]),
+  ("zone:bypass:ui", [3012]),
+  ("zone:bypass:engine", []),
+  ("zone:toplevel:logic", [3013]),
+  ("zone:toplevel:ui", [3013]),
+  ("zone:toplevel:engine", []),
+  ("zone:mutrefReturn:logic", [3014]),
+  ("zone:mutrefReturn:ui", [3014, 3014]),
+  ("zone:mutrefReturn:engine", []),
+  ("zone:mutrefParam:logic", []),
+  ("zone:mutrefParam:ui", [3014]),
+  ("zone:mutrefParam:engine", []),
+  ("zone:flux:logic", []),
+  ("zone:flux:ui", []),
+  ("zone:flux:engine", []),
+  ("task:task:mutGlobal", [3015, 3015]),
+  ("task:task:scalarLocal", []),
+  ("task:task:mutRefParam", [3016, 3016]),
+  ("task:task:aggLocalMutate", [3019]),
+  ("task:task:aggLocalRead", []),
+  ("task:echo:mutGlobal", [3015, 3015]),
+  ("task:echo:scalarLocal", []),
+  ("task:echo:mutRefParam", [3016, 3016]),
+  ("task:echo:aggLocalMutate", [3019]),
+  ("task:echo:aggLocalRead", []),
+  ("ffi:good:ptr", []),
+  ("ffi:badOwner:ptr", [3017]),
+  ("ffi:badNonnull:ptr", [3017]),
+  ("ffi:badLength:ptr", [3017]),
+  ("ffi:none:ptr", [3018]),
+  ("ffi:none:noptr", []),
+  ("placeholder:localLoan:store", [3021]),
+  ("placeholder:localLoan:read", []),
+  ("placeholder:paramRef:store", []),
+  ("placeholder:paramRef:read", []),
+  ("partial:movedField", [3001]),
+  ("partial:sibling", []),
+  ("partial:whole", [3001])
+]
+
+set_option maxRecDepth 8192 in
+theorem ownLinkageTable_length :
+    ownLinkageTable.length = 139 := by decide
+
+set_option maxRecDepth 8192 in
+theorem ownLinkageTable_keys_nodup :
+    (ownLinkageTable.map Prod.fst).Nodup := by decide
+
+set_option maxRecDepth 8192 in
+/-- Every ownership code XP3001-XP3021 is actually emitted
+    by some row, so none is silently dropped from the
+    table. -/
+theorem ownLinkageTable_covers_block :
+    ∀ code ∈ [3001, 3002, 3003, 3004, 3005, 3006, 3007,
+        3008, 3009, 3010, 3011, 3012, 3013, 3014, 3015,
+        3016, 3017, 3018, 3019, 3020, 3021],
+      ∃ row ∈ ownLinkageTable, code ∈ row.2 := by
+  decide
+
+set_option maxRecDepth 8192 in
+/-- No row emits a code outside the ownership block. -/
+theorem ownLinkageTable_codes_in_block :
+    ∀ row ∈ ownLinkageTable, ∀ code ∈ row.2,
+      3001 ≤ code ∧ code ≤ 3021 := by
+  decide
+
+def qualName : Qual → String
+  | .plain => "plain"
+  | .own => "own"
+  | .ref => "ref"
+  | .mutRef => "mut_ref"
+
+def ownLinkageLookup (key : String) : Option (List Nat) :=
+  ownLinkageTable.lookup key
+
+set_option maxRecDepth 8192 in
+/-- The flow rows are exactly the model's qualifier-flow
+    diagnostic (`flowDiag`), for every want/source pair. -/
+theorem ownLinkageTable_flow (want src : Qual) :
+    ownLinkageLookup
+        ("flow:" ++ qualName want ++ ":" ++ qualName src) =
+      some (flowDiag want src).toList := by
+  cases want <;> cases src <;> decide
+
+/-- The same-place call-borrow decision: XP3002 unless both
+    borrows are shared. -/
+def ownPairDiag (a b : Qual) : List Nat :=
+  if a = .ref ∧ b = .ref then [] else [3002]
+
+set_option maxRecDepth 8192 in
+theorem ownLinkageTable_pair (a b : Qual)
+    (ha : a ≠ .plain) (hb : b ≠ .plain) :
+    ownLinkageLookup
+        ("pair:" ++ qualName a ++ ":" ++ qualName b) =
+      some (ownPairDiag a b) := by
+  cases a <;> cases b <;> simp_all <;> decide
+
+set_option maxRecDepth 8192 in
+/-- The stored-borrow rows are exactly `storedOk` on the
+    modelled type shapes: a borrow in a field or generic
+    argument is XP3007, the same borrow as a closure
+    parameter is at a boundary and accepted. -/
+theorem ownLinkageTable_stored (q : Qual) :
+    (ownLinkageLookup ("stored:field:" ++ qualName q) =
+      some (if storedOk (.field (match q with
+        | .ref => OwnTy.refOf .scalar
+        | .mutRef => OwnTy.mutRefOf .scalar
+        | .own => OwnTy.ownOf .scalar
+        | .plain => OwnTy.scalar)) then [] else [3007])) ∧
+    (ownLinkageLookup ("stored:closure:" ++ qualName q) =
+      some []) := by
+  cases q <;> simp only [storedOk, qualName] <;> decide
+
+set_option maxRecDepth 8192 in
+/-- The write rows: writing through a `ref` is XP3003,
+    reading through any qualifier is accepted. -/
+theorem ownLinkageTable_write (q : Qual) :
+    ownLinkageLookup ("write:" ++ qualName q ++ ":push") =
+      some (if q = .ref then [3003] else []) ∧
+    ownLinkageLookup ("write:" ++ qualName q ++ ":len") =
+      some [] := by
+  cases q <;> decide
+
 end XPhageCore

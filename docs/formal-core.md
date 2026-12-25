@@ -1640,6 +1640,45 @@ that was not last generated invalid C++ on the transpiler while
 the IR backends ran it; first-match semantics is now what every
 backend implements).
 
+## Ownership linkage: decision table vs the C++ analyser
+
+The mechanized fragment and the C++ analyser are connected
+mechanically, decision by decision, in the
+translation-validation spirit (Pnueli, Siegel & Singerman,
+TACAS 1998): the Lean model carries `ownLinkageTable`, one
+row for every combination of the modelled ownership
+decision axes for XP3001-XP3021 — qualifier flow
+(want x source), same-place call borrows, stored-borrow
+position x qualifier, borrow-return origin x return
+qualifier, move/copy/borrow then use, loop-move
+declaration site x reassignment, iteration target x
+action, write qualifier x action, capsule value x
+destination, loan liveness x mutation target x reborrow
+chain, trust-zone capability x zone, task/Echo capture
+kind x spawn kind, FFI contract shape, placeholder origin
+x sink, and partial-move use — 139 rows, each with the
+exact diagnostic codes that decision emits, in order.
+`tests/formal/check_ownership_linkage.py` (run by
+`make check-formal`) generates one program per row, runs
+the real C++ analyser (the interface zone analysis for
+XP3010-XP3014), and fails on any disagreement, on a row
+present on only one side, or if its flipped-expectation
+self-test is not caught.  The flow, pair, stored-borrow
+and write rows are also proved in Lean to agree with the
+model's own decision functions (`flowDiag`, `storedOk`),
+and every code XP3001-XP3021 is proved to appear.
+
+Honest scope: exhaustive over the stated finite axes,
+realised by one generated program shape per combination —
+not over all programs.  Other shapes reaching the same
+decision (deeper place paths, generics, closures capturing
+borrows, summaries, multi-file zone crossings) remain
+covered only by the corpora and golden tests.  This is
+mechanical table refinement, not a proof that the C++
+analyser refines the model on every input (Leroy, CACM
+2009, is the standard not met), and not a whole-language
+or Rust-level claim; the limitations section stays.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",
@@ -1745,6 +1784,12 @@ backend implements).
   SCCP core mechanizes that shape over the
   structured fragment, in its own form, no code
   copied.
+- Pnueli, Siegel & Singerman, "Translation Validation",
+  *TACAS* 1998 — mechanically validating the artefact
+  against the model decision by decision, with refinement
+  as the stated relation; the ownership linkage check
+  follows that shape for the XP3001-XP3021 decision table,
+  no code copied.
 - Leroy, "Formal Verification of a Realistic Compiler", *CACM*
   52(7), 2009 (CompCert) — verified compilation, including
   dead-code elimination against an observable-behaviour

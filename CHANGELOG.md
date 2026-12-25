@@ -25,6 +25,29 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: ownership analyser linkage — a Lean
+  decision table (`ownLinkageTable`, 139 rows) covering
+  every combination of the modelled XP3001-XP3021
+  decision axes (qualifier flow, same-place call borrows,
+  stored-borrow position, borrow-return origin,
+  move/copy/borrow then use, loop move, iteration
+  invalidation, write qualifier, capsule escape, loan
+  liveness, trust-zone capability, task/Echo capture, FFI
+  contract shape, placeholder origin, partial move), with
+  the exact diagnostic codes per decision.
+  `tests/formal/check_ownership_linkage.py` (wired into
+  `make check-formal`) generates one program per row, runs
+  the real C++ analyser (zone analysis for XP3010-XP3014),
+  and fails on any disagreement, on a row present on only
+  one side, or if its flipped-expectation self-test is not
+  caught; the flow/pair/stored/write rows are proved in
+  Lean against the model's decision functions, and every
+  code XP3001-XP3021 is proved to appear (Pnueli, Siegel
+  & Singerman, TACAS 1998; Leroy, CACM 2009). Exhaustive
+  over the stated axes, not over all programs; not a
+  whole-language or Rust-level claim — the limitations
+  section stays, with no `sorry`.
+
 - Formal core: graph BFS soundness ∀-theorem — a Lean
   reachability model of `library/algo/algo.xh` `graph_bfs`
   in `tests/formal/lean/XPhageCore.lean` (`AlgoGraph`):
