@@ -200,9 +200,20 @@ quantified over every input — not sampled cases:
   (`heap_sift_up_dir`'s rule), pop melds the sub-heaps
   promoting the smaller root (the heap-order restoration
   `heap_sift_down_dir` performs by choosing the smaller
-  child). The Vec layout, the 2i+1/2i+2 index arithmetic, the
-  last-element move in `heap_pop_dir`, complete-tree shape,
-  and the max-heap dual reading are not modelled.
+  child). The array layout is modelled separately
+  (`AlgoHeapArr`): `HeapArr` is the Vec invariant (every
+  in-bounds child 2i+1/2i+2 below its parent), sift-up/down
+  use the surface index arithmetic verbatim, and push/pop
+  (append + sift up; root + last-element move + sift down)
+  preserve the invariant for every list in both directions
+  — min-heap and max-heap (`largest = true`) are both
+  proved, pop returning an extremum and removing exactly
+  that element. `heapifyArr` there is an insertion fold,
+  proved a heap permutation; the surface bottom-up
+  `heapify_dir` loop is not modelled, tied to the invariant
+  by the linkage check's heapify drains and the golden
+  heapify lines. Complete-tree shape/balance is not stated
+  separately (the layout is a list, so shape is implicit).
 
 Knuth-Morris-Pratt search is modelled over byte lists
 (`AlgoKMP`): `piTable_entry_spec` proves every failure-table

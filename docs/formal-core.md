@@ -1793,6 +1793,27 @@ is tied to the specification by
 lines. Not a whole-language claim; the limitations section
 stays.
 
+## Algo stdlib: heap array layout
+
+The `AlgoHeapArr` model mechanizes the surface heap layout
+itself: parent (i-1)/2, children 2i+1/2i+2, `heap_before`
+with its `largest` direction parameter, sift-up/down, push
+(append, sift up from the last index) and pop (root out,
+last element to the root, sift down). `HeapArr` — every
+in-bounds child below its parent in the chosen direction —
+is preserved by push and pop for every list in both
+directions (min-heap and max-heap both proved, not a dual
+remark), pop returns an extremum of the whole array and
+removes exactly that element, and sift-up/down restore the
+invariant from their stated one-edge/one-node violations,
+preserving length and permutation. Insertion-fold heapify
+is a proved heap permutation; the surface bottom-up
+`heapify_dir` loop is not modelled, tied to the invariant
+by `tests/formal/check_algo_linkage.py` heapify drains and
+the golden heapify lines. Generic element type is
+abstracted to `int`, Vec to list. Not a whole-language
+claim; the limitations section stays.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",
@@ -1825,6 +1846,9 @@ stays.
   lexing with printing/lexing invertibility under
   separability; the canonical-token round trip here is
   that property for the modelled fragment, no code copied.
+- Williams, "Algorithm 232: Heapsort", *CACM* 7(6), 1964 —
+  the binary heap whose array layout the heap core
+  mechanizes, no code copied.
 - Moore, "The shortest path through a maze", *Proc. Int.
   Symp. on the Theory of Switching*, 1959 — breadth-first
   layering the BFS core mechanizes, no code copied.

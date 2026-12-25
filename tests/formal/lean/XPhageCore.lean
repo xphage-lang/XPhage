@@ -225,14 +225,22 @@ write pair on one cell does, atomic increments
 commute — real threads and weak memory are not
 modelled).
 
-And the algo stdlib model (library/algo/algo.xh merge sort
-and binary heap read functionally: merge sort is sorted, a
+And the algo stdlib model (library/algo/algo.xh merge sort,
+binary heap and Knuth-Morris-Pratt search read functionally:
+merge sort is sorted, a
 permutation and stable for every input; heap push/pop
 preserve the heap invariant and pop returns a minimum for
-every heap, and draining by pop sorts — the Vec layout and
-index arithmetic are abstracted, tied to the surface by the
-golden algo/algo2 checks and a random differential; Hoare
-1962, Williams 1964, Knuth TAoCP vol. 3).
+every heap, and draining by pop sorts, and the Vec array
+layout invariant (children 2i+1/2i+2, sift up/down, push,
+pop with last-element move) holds for every list in both
+min and max directions; the KMP failure
+table is the longest proper border at every position and
+search reports exactly the occurrence offsets, ascending,
+for every text and pattern — the Vec layout and index
+arithmetic are abstracted, tied to the surface by the
+golden algo/algo2 checks, a random differential and the
+algo linkage check; Hoare 1962, Williams 1964, Knuth,
+Morris & Pratt 1977, Knuth TAoCP vol. 3).
 
 Scope, honestly: this is a mechanized proof for this
 fragment only.  It is not a proof of the whole language, of
@@ -49008,12 +49016,13 @@ theorem diagFormat_multiline_example :
    and pop preserve it, that pop returns a minimum, and that
    draining by repeated pop is sorted.  The array index
    arithmetic, the last-element move in `heap_pop_dir`, and the
-   complete-tree shape/balance are NOT modelled; those are tied
-   to the surface by the golden algo/algo2 pop-order checks and
-   a random differential against the transpiler (see
-   docs/algo-design.md).  Max-heap (`largest = true`) is the
-   same machinery read in the dual order and is not modelled
-   separately.
+   complete-tree shape/balance are not modelled here; the
+   array layout itself, both directions (`largest = true`
+   included), is modelled and proved in the AlgoHeapArr
+   section below, and the surface is tied to both models by
+   the golden algo/algo2 pop-order checks, a random
+   differential against the transpiler and the algo linkage
+   check (see docs/algo-design.md).
 
    Sources: Hoare, "Quicksort", Computer Journal 1962 (the
    divide-and-conquer sorting frame; merge sort itself is von
@@ -49527,6 +49536,883 @@ theorem algoHeap_golden :
 
 
 
+/- ── Binary heap, array (Vec) layout ─────────────────────────
+
+   The tree model above proves the heap-order invariant
+   abstractly; this section proves it for the surface's own
+   layout.  `AlgoHeapArr` mirrors library/algo/algo.xh
+   verbatim in index arithmetic: parent (i-1)/2, children
+   2i+1 / 2i+2, `heap_before` as `before` with the
+   `largest : Bool` direction parameter (min-heap and
+   max-heap are the same machinery, as on the surface --
+   both are proved, neither is a dual-reading remark),
+   sift-up swapping with the parent while the child is
+   before it, sift-down choosing the before-most child
+   (`chooseTop` is the surface's two top-updates), push
+   appending then sifting up from the last index, pop
+   taking the root, moving the last element to the root
+   and sifting down.  `HeapArr largest l` is the layout
+   invariant: every in-bounds child is below its parent in
+   the chosen direction.
+
+   Proved for every list and both directions: sift-up and
+   sift-down restore the invariant from their stated
+   one-edge/one-node violations, preserving length and
+   permutation; push preserves it (`pushArr_heap`); pop
+   preserves it, returns the root, which is an extremum of
+   the whole array (`heapArr_root_extremum`: minimum for
+   min-heap, maximum for max-heap), and removes exactly
+   that element (`popArr_spec`).  `heapifyArr` is an
+   insertion fold over push, proved a heap permutation of
+   its input; the surface bottom-up `heapify_dir` loop
+   (sift down from len/2) is NOT modelled -- its result is
+   tied to the invariant only by the linkage check below
+   and the golden heapify lines.  Generic element type is
+   abstracted to Int, Vec to List; the surface is tied to
+   this model by tests/formal/check_algo_linkage.py
+   (push/pop/heapify drains, both directions, vs a sorted
+   oracle, mismatch self-test) and the golden algo/algo2
+   heap lines.
+
+   Source: Williams, "Algorithm 232: Heapsort", CACM 1964,
+   cited above; Knuth, TAoCP vol. 3, §5.2.4.  The model
+   and proofs are this project's own. -/
+
+namespace AlgoHeapArr
+
+/-- Direction-aware non-strict order: min-heap `a ≤ b`,
+    max-heap `b ≤ a` (a belongs above b). -/
+def leDir (largest : Bool) (a b : Int) : Prop :=
+  if largest then b ≤ a else a ≤ b
+
+/-- Surface `heap_before(a, b, largest)`: true iff a belongs
+    strictly above b. -/
+def before (largest : Bool) (a b : Int) : Bool :=
+  if largest then decide (b < a) else decide (a < b)
+
+theorem leDir_refl (largest : Bool) (a : Int) : leDir largest a a := by
+  cases largest <;> simp [leDir]
+
+theorem leDir_trans {largest : Bool} {a b c : Int}
+    (h₁ : leDir largest a b) (h₂ : leDir largest b c) :
+    leDir largest a c := by
+  cases largest <;> simp_all [leDir] <;> omega
+
+theorem before_leDir {largest : Bool} {a b : Int}
+    (h : before largest a b = true) : leDir largest a b := by
+  cases largest <;> simp_all [before, leDir] <;> omega
+
+theorem not_before_leDir {largest : Bool} {a b : Int}
+    (h : before largest a b = false) : leDir largest b a := by
+  cases largest <;> simp_all [before, leDir] <;> omega
+
+/-- Element at index `i` (0 outside bounds; only used in-bounds). -/
+def getAt (l : List Int) (i : Nat) : Int := l.getD i 0
+
+/-- Array-layout heap invariant: every in-bounds child
+    `2*i+1` / `2*i+2` is below its parent in the chosen direction. -/
+def HeapArr (largest : Bool) (l : List Int) : Prop :=
+  ∀ i c : Nat, (c = 2 * i + 1 ∨ c = 2 * i + 2) →
+    c < l.length → leDir largest (getAt l i) (getAt l c)
+
+theorem heapArr_nil (largest : Bool) : HeapArr largest [] := by
+  intro i c _ hc
+  simp at hc
+
+/-- Edge form of the invariant, indexed by the child. -/
+theorem heapArr_iff_edge {largest : Bool} {l : List Int} :
+    HeapArr largest l ↔
+      ∀ j : Nat, 0 < j → j < l.length →
+        leDir largest (getAt l ((j - 1) / 2)) (getAt l j) := by
+  constructor
+  · intro h j hj0 hj
+    have hpar : j = 2 * ((j - 1) / 2) + 1 ∨ j = 2 * ((j - 1) / 2) + 2 := by
+      omega
+    exact h ((j - 1) / 2) j hpar hj
+  · intro h i c hc hclen
+    have hc0 : 0 < c := by omega
+    have hpar : (c - 1) / 2 = i := by omega
+    have := h c hc0 hclen
+    rwa [hpar] at this
+
+theorem heapArr_of_edge {largest : Bool} {l : List Int}
+    (h : ∀ j : Nat, 0 < j → j < l.length →
+      leDir largest (getAt l ((j - 1) / 2)) (getAt l j)) :
+    HeapArr largest l :=
+  heapArr_iff_edge.mpr h
+
+theorem edge_of_heapArr {largest : Bool} {l : List Int}
+    (h : HeapArr largest l) :
+    ∀ j : Nat, 0 < j → j < l.length →
+      leDir largest (getAt l ((j - 1) / 2)) (getAt l j) :=
+  heapArr_iff_edge.mp h
+
+/-! ## Swap -/
+
+/-- Exchange positions `i` and `j` (surface `algo_swap`). -/
+def swap (l : List Int) (i j : Nat) : List Int :=
+  (l.set i (getAt l j)).set j (getAt l i)
+
+theorem length_swap (l : List Int) (i j : Nat) :
+    (swap l i j).length = l.length := by
+  simp [swap]
+
+theorem at_set {l : List Int} {i j : Nat} {x : Int} (hi : i < l.length) :
+    getAt (l.set i x) j = if j = i then x else getAt l j := by
+  by_cases h : j = i
+  · subst h
+    simp [getAt, List.getD, hi]
+  · have h' : ¬ i = j := fun hh => h hh.symm
+    simp [getAt, List.getD, h, h']
+
+theorem at_swap {l : List Int} {i j k : Nat}
+    (hi : i < l.length) (hj : j < l.length) :
+    getAt (swap l i j) k =
+      if k = i then getAt l j else if k = j then getAt l i else getAt l k := by
+  unfold swap
+  rw [at_set (l := l.set i (getAt l j)) (i := j) (j := k)
+    (by simpa using hj), at_set hi]
+  by_cases h1 : k = i
+  · by_cases h2 : k = j
+    · subst h1; subst h2; simp
+    · have h3 : ¬ i = j := fun hh => h2 (h1.trans hh)
+      simp [h1, h3]
+  · by_cases h2 : k = j
+    · subst h2
+      simp [h1]
+    · simp [h1, h2]
+
+theorem at_append_left {l : List Int} {x : Int} {i : Nat}
+    (hi : i < l.length) : getAt (l ++ [x]) i = getAt l i := by
+  unfold getAt
+  rw [List.getD, List.getD, List.getElem?_append]
+  simp [hi]
+
+theorem at_append_last (l : List Int) (x : Int) :
+    getAt (l ++ [x]) l.length = x := by
+  unfold getAt
+  rw [List.getD, List.getElem?_append]
+  simp
+
+/-- Auxiliary exchange-with-head permutation. -/
+theorem perm_at_set_cons :
+    ∀ (l : List Int) (k : Nat) (x : Int), k < l.length →
+      List.Perm (getAt l k :: l.set k x) (x :: l)
+  | [], k, _, hk => by simp at hk
+  | y :: ys, 0, x, _ => by
+      simp [getAt]
+      exact List.Perm.swap x y ys
+  | y :: ys, k + 1, x, hk => by
+      have hk' : k < ys.length := by simpa using hk
+      have ih := perm_at_set_cons ys k x hk'
+      simp only [List.length_cons] at hk
+      show List.Perm (getAt (y :: ys) (k + 1) :: (y :: ys).set (k + 1) x)
+        (x :: y :: ys)
+      rw [show getAt (y :: ys) (k + 1) = getAt ys k from rfl,
+        show (y :: ys).set (k + 1) x = y :: ys.set k x from rfl]
+      exact List.Perm.trans (List.Perm.swap y (getAt ys k) (ys.set k x))
+        (List.Perm.trans (List.Perm.cons y ih) (List.Perm.swap x y ys))
+
+theorem perm_swap :
+    ∀ (l : List Int) (i j : Nat), i < l.length → j < l.length →
+      List.Perm (swap l i j) l
+  | [], i, _, hi, _ => by simp at hi
+  | x :: xs, 0, 0, _, _ => by
+      simp [swap, getAt]
+  | x :: xs, 0, j + 1, _, hj => by
+      have hj' : j < xs.length := by simpa using hj
+      show List.Perm (swap (x :: xs) 0 (j + 1)) (x :: xs)
+      rw [show swap (x :: xs) 0 (j + 1) = getAt xs j :: xs.set j x from rfl]
+      exact perm_at_set_cons xs j x hj'
+  | x :: xs, i + 1, 0, hi, _ => by
+      have hi' : i < xs.length := by simpa using hi
+      show List.Perm (swap (x :: xs) (i + 1) 0) (x :: xs)
+      rw [show swap (x :: xs) (i + 1) 0 = getAt xs i :: xs.set i x from rfl]
+      exact perm_at_set_cons xs i x hi'
+  | x :: xs, i + 1, j + 1, hi, hj => by
+      have hi' : i < xs.length := by simpa using hi
+      have hj' : j < xs.length := by simpa using hj
+      show List.Perm (swap (x :: xs) (i + 1) (j + 1)) (x :: xs)
+      rw [show swap (x :: xs) (i + 1) (j + 1) = x :: swap xs i j from rfl]
+      exact List.Perm.cons x (perm_swap xs i j hi' hj')
+
+
+theorem at_swap_fst {l : List Int} {i j : Nat}
+    (hi : i < l.length) (hj : j < l.length) :
+    getAt (swap l i j) i = getAt l j := by
+  rw [at_swap hi hj]
+  simp
+
+theorem at_swap_snd {l : List Int} {i j : Nat}
+    (hi : i < l.length) (hj : j < l.length) :
+    getAt (swap l i j) j = getAt l i := by
+  rw [at_swap hi hj]
+  by_cases h : j = i
+  · subst h; simp
+  · simp [h]
+
+theorem at_swap_of_ne {l : List Int} {i j k : Nat}
+    (hi : i < l.length) (hj : j < l.length)
+    (hki : k ≠ i) (hkj : k ≠ j) :
+    getAt (swap l i j) k = getAt l k := by
+  rw [at_swap hi hj]
+  simp [hki, hkj]
+
+/-! ## Sift up (surface `heap_sift_up_dir`) -/
+
+/-- Fuelled sift-up: while `i > 0`, swap with parent `(i-1)/2`
+    iff the child is strictly before the parent. -/
+def siftUp (largest : Bool) : Nat → List Int → Nat → List Int
+  | 0, l, _ => l
+  | fuel + 1, l, i =>
+      if i = 0 then l
+      else if before largest (getAt l i) (getAt l ((i - 1) / 2)) = true then
+        siftUp largest fuel (swap l i ((i - 1) / 2)) ((i - 1) / 2)
+      else l
+
+/-- Sift-up correctness.  Precondition: every heap edge holds
+    except possibly the edge into `i`, and the parent of `i`
+    is already above the children of `i` (vacuous for the fresh
+    leaf in push; preserved as the element climbs). -/
+theorem siftUp_spec {largest : Bool} :
+    ∀ (fuel : Nat) (l : List Int) (i : Nat),
+      i < l.length → i < fuel →
+      (∀ j : Nat, 0 < j → j < l.length → j ≠ i →
+        leDir largest (getAt l ((j - 1) / 2)) (getAt l j)) →
+      (∀ c : Nat, (c = 2 * i + 1 ∨ c = 2 * i + 2) → c < l.length →
+        0 < i → leDir largest (getAt l ((i - 1) / 2)) (getAt l c)) →
+      HeapArr largest (siftUp largest fuel l i) ∧
+        (siftUp largest fuel l i).length = l.length ∧
+        List.Perm (siftUp largest fuel l i) l
+  | 0, _, i, _, hf, _, _ => absurd hf (Nat.not_lt_zero i)
+  | fuel + 1, l, i, hi, hf, hedge, hchild => by
+      by_cases hi0 : i = 0
+      · subst hi0
+        have hstep : siftUp largest (fuel + 1) l 0 = l := by
+          simp [siftUp]
+        rw [hstep]
+        refine ⟨?_, rfl, List.Perm.refl l⟩
+        apply heapArr_of_edge
+        intro j hj0 hjlen
+        exact hedge j hj0 hjlen (Nat.ne_of_gt hj0)
+      · have hi0' : 0 < i := Nat.pos_of_ne_zero hi0
+        by_cases hb :
+            before largest (getAt l i) (getAt l ((i - 1) / 2)) = true
+        · generalize hpdef : (i - 1) / 2 = p
+          rw [hpdef] at hb hchild
+          have hp_lt : p < i := by omega
+          have hp_len : p < l.length := Nat.lt_trans hp_lt hi
+          have hstep : siftUp largest (fuel + 1) l i =
+              siftUp largest fuel (swap l i p) p := by
+            simp [siftUp, hi0, hpdef, hb]
+          rw [hstep]
+          have hedge' : ∀ j : Nat, 0 < j → j < (swap l i p).length →
+              j ≠ p →
+              leDir largest (getAt (swap l i p) ((j - 1) / 2))
+                (getAt (swap l i p) j) := by
+            intro j hj0 hjlen hjp
+            rw [length_swap] at hjlen
+            by_cases hji : j = i
+            · subst hji
+              rw [hpdef,
+                at_swap_snd hi hp_len, at_swap_fst hi hp_len]
+              exact before_leDir hb
+            · by_cases hpar_p : (j - 1) / 2 = p
+              · rw [hpar_p, at_swap_snd hi hp_len,
+                  at_swap_of_ne hi hp_len hji hjp]
+                have h2 := hedge j hj0 hjlen hji
+                rw [hpar_p] at h2
+                exact leDir_trans (before_leDir hb) h2
+              · by_cases hpar_i : (j - 1) / 2 = i
+                · have hj_child : j = 2 * i + 1 ∨ j = 2 * i + 2 := by
+                    omega
+                  rw [hpar_i, at_swap_fst hi hp_len,
+                    at_swap_of_ne hi hp_len hji hjp]
+                  exact hchild j hj_child hjlen hi0'
+                · rw [at_swap_of_ne hi hp_len hpar_i hpar_p,
+                    at_swap_of_ne hi hp_len hji hjp]
+                  exact hedge j hj0 hjlen hji
+          have hchild' : ∀ c : Nat, (c = 2 * p + 1 ∨ c = 2 * p + 2) →
+              c < (swap l i p).length → 0 < p →
+              leDir largest (getAt (swap l i p) ((p - 1) / 2))
+                (getAt (swap l i p) c) := by
+            intro c hc hclen hp0
+            rw [length_swap] at hclen
+            have hg_ne_i : (p - 1) / 2 ≠ i := by omega
+            have hg_ne_p : (p - 1) / 2 ≠ p := by omega
+            rw [at_swap_of_ne hi hp_len hg_ne_i hg_ne_p]
+            by_cases hci : c = i
+            · subst hci
+              rw [at_swap_fst hi hp_len]
+              exact hedge p hp0 hp_len (Nat.ne_of_lt hp_lt)
+            · have hc_ne_p : c ≠ p := by omega
+              rw [at_swap_of_ne hi hp_len hci hc_ne_p]
+              have h2 := hedge c (by omega) hclen hci
+              rw [show (c - 1) / 2 = p by omega] at h2
+              exact leDir_trans
+                (hedge p hp0 hp_len (Nat.ne_of_lt hp_lt)) h2
+          obtain ⟨hheap, hlen, hperm⟩ :=
+            siftUp_spec fuel (swap l i p) p
+              (by rw [length_swap]; exact hp_len)
+              (by omega) hedge' hchild'
+          exact ⟨hheap, by rw [hlen, length_swap],
+            hperm.trans (perm_swap l i p hi hp_len)⟩
+        · have hb' :
+              before largest (getAt l i) (getAt l ((i - 1) / 2)) = false := by
+            cases h : before largest (getAt l i) (getAt l ((i - 1) / 2)) with
+            | false => rfl
+            | true => exact absurd h hb
+          have hstep : siftUp largest (fuel + 1) l i = l := by
+            simp [siftUp, hi0, hb']
+          rw [hstep]
+          refine ⟨?_, rfl, List.Perm.refl l⟩
+          apply heapArr_of_edge
+          intro j hj0 hjlen
+          by_cases hji : j = i
+          · subst hji
+            exact not_before_leDir hb'
+          · exact hedge j hj0 hjlen hji
+
+/-! ## Push (surface `heap_push_dir`) -/
+
+/-- Append `x`, then sift up from the last index. -/
+def pushArr (largest : Bool) (l : List Int) (x : Int) : List Int :=
+  siftUp largest (l.length + 2) (l ++ [x]) l.length
+
+theorem pushArr_spec {largest : Bool} {l : List Int} {x : Int}
+    (h : HeapArr largest l) :
+    HeapArr largest (pushArr largest l x) ∧
+      (pushArr largest l x).length = l.length + 1 ∧
+      List.Perm (pushArr largest l x) (x :: l) := by
+  unfold pushArr
+  have hlen_app : (l ++ [x]).length = l.length + 1 := by simp
+  obtain ⟨hheap, hlen, hperm⟩ :=
+    siftUp_spec (l.length + 2) (l ++ [x]) l.length
+      (by rw [hlen_app]; omega) (by omega)
+      (by
+        intro j hj0 hjlen hjne
+        rw [hlen_app] at hjlen
+        have hj : j < l.length := by omega
+        have hpar : (j - 1) / 2 < l.length := by omega
+        rw [at_append_left hpar, at_append_left hj]
+        exact edge_of_heapArr h j hj0 hj)
+      (by
+        intro c hc hclen _
+        rw [hlen_app] at hclen
+        omega)
+  refine ⟨hheap, by rw [hlen, hlen_app], ?_⟩
+  exact hperm.trans List.perm_append_comm
+
+theorem pushArr_heap {largest : Bool} {l : List Int} {x : Int}
+    (h : HeapArr largest l) : HeapArr largest (pushArr largest l x) :=
+  (pushArr_spec h).1
+
+
+
+/-! ## Sift down (surface `heap_sift_down_dir`) -/
+
+/-- One surface top-update: `if c < len && heap_before(h[c], h[top])
+    then top = c`. -/
+def chooseTop (largest : Bool) (l : List Int) (top c : Nat) : Nat :=
+  if decide (c < l.length) && before largest (getAt l c) (getAt l top) then
+    c
+  else top
+
+theorem chooseTop_spec {largest : Bool} {l : List Int} {top c : Nat} :
+    (chooseTop largest l top c = top ∨ chooseTop largest l top c = c) ∧
+      leDir largest (getAt l (chooseTop largest l top c)) (getAt l top) ∧
+      (c < l.length →
+        leDir largest (getAt l (chooseTop largest l top c)) (getAt l c)) ∧
+      (chooseTop largest l top c ≠ top →
+        chooseTop largest l top c < l.length) := by
+  by_cases h :
+      (decide (c < l.length) &&
+        before largest (getAt l c) (getAt l top)) = true
+  · have hc_len : c < l.length := by
+      have h1 := (Bool.and_eq_true_iff.mp h).1
+      simpa using h1
+    have hb : before largest (getAt l c) (getAt l top) = true :=
+      (Bool.and_eq_true_iff.mp h).2
+    have htop : chooseTop largest l top c = c := by
+      simp [chooseTop, h]
+    rw [htop]
+    exact ⟨Or.inr rfl, before_leDir hb,
+      fun _ => leDir_refl largest _, fun _ => hc_len⟩
+  · have h' :
+        (decide (c < l.length) &&
+          before largest (getAt l c) (getAt l top)) = false := by
+      cases hv : (decide (c < l.length) &&
+          before largest (getAt l c) (getAt l top)) with
+      | false => rfl
+      | true => exact absurd hv h
+    have htop : chooseTop largest l top c = top := by
+      simp [chooseTop, h']
+    rw [htop]
+    refine ⟨Or.inl rfl, leDir_refl largest _, ?_, fun hh => absurd rfl hh⟩
+    intro hc_len
+    have hb : before largest (getAt l c) (getAt l top) = false := by
+      cases hv : before largest (getAt l c) (getAt l top) with
+      | false => rfl
+      | true =>
+          have : (decide (c < l.length) &&
+              before largest (getAt l c) (getAt l top)) = true := by
+            simp [hc_len, hv]
+          exact absurd this h
+    exact not_before_leDir hb
+
+/-- Surface top selection: start at `i`, challenge with left
+    `2*i+1`, then with right `2*i+2`. -/
+def topIdx (largest : Bool) (l : List Int) (i : Nat) : Nat :=
+  chooseTop largest l
+    (chooseTop largest l i (2 * i + 1)) (2 * i + 2)
+
+theorem topIdx_spec {largest : Bool} {l : List Int} {i : Nat} :
+    (topIdx largest l i = i ∨ topIdx largest l i = 2 * i + 1 ∨
+      topIdx largest l i = 2 * i + 2) ∧
+      leDir largest (getAt l (topIdx largest l i)) (getAt l i) ∧
+      (∀ c : Nat, (c = 2 * i + 1 ∨ c = 2 * i + 2) → c < l.length →
+        leDir largest (getAt l (topIdx largest l i)) (getAt l c)) ∧
+      (topIdx largest l i ≠ i → topIdx largest l i < l.length) := by
+  obtain ⟨h1_cases, h1_le, h1_child, h1_len⟩ :=
+    chooseTop_spec (largest := largest) (l := l) (top := i)
+      (c := 2 * i + 1)
+  obtain ⟨h2_cases, h2_le, h2_child, h2_len⟩ :=
+    chooseTop_spec (largest := largest) (l := l)
+      (top := chooseTop largest l i (2 * i + 1)) (c := 2 * i + 2)
+  unfold topIdx
+  refine ⟨?_, leDir_trans h2_le h1_le, ?_, ?_⟩
+  · rcases h2_cases with h2 | h2
+    · rw [h2]
+      rcases h1_cases with h1 | h1
+      · exact Or.inl h1
+      · exact Or.inr (Or.inl h1)
+    · exact Or.inr (Or.inr h2)
+  · intro c hc hc_len
+    rcases hc with rfl | rfl
+    · exact leDir_trans h2_le (h1_child hc_len)
+    · exact h2_child hc_len
+  · intro hne
+    rcases h2_cases with h2 | h2
+    · rw [h2] at hne ⊢
+      exact h1_len hne
+    · have hlen2 := h2_len (by
+        intro hh
+        rw [h2] at hh
+        rcases h1_cases with h1 | h1 <;> omega)
+      rw [h2] at hlen2 ⊢
+      exact hlen2
+
+/-- Fuelled sift-down: swap with the chosen top child until
+    the top stays at `i`. -/
+def siftDown (largest : Bool) : Nat → List Int → Nat → List Int
+  | 0, l, _ => l
+  | fuel + 1, l, i =>
+      if topIdx largest l i = i then l
+      else siftDown largest fuel (swap l i (topIdx largest l i))
+        (topIdx largest l i)
+
+/-- Sift-down correctness, with the edge into `root` exempted
+    (for pop, `root = t = 0`, so nothing is exempt in effect).
+    Precondition: every heap edge holds except possibly edges
+    from `t` to its children and the edge into `root`; if
+    `t ≠ root`, the parent of `t` is already above `t`'s
+    children. -/
+theorem siftDown_spec {largest : Bool} :
+    ∀ (fuel : Nat) (l : List Int) (t root : Nat),
+      t < l.length → root ≤ t → l.length - t < fuel →
+      (∀ j : Nat, 0 < j → j < l.length → j ≠ root → (j - 1) / 2 ≠ t →
+        leDir largest (getAt l ((j - 1) / 2)) (getAt l j)) →
+      (t = root ∨ ∀ c : Nat, (c = 2 * t + 1 ∨ c = 2 * t + 2) →
+        c < l.length →
+        leDir largest (getAt l ((t - 1) / 2)) (getAt l c)) →
+      (∀ j : Nat, 0 < j → j < (siftDown largest fuel l t).length →
+        j ≠ root →
+        leDir largest
+          (getAt (siftDown largest fuel l t) ((j - 1) / 2))
+          (getAt (siftDown largest fuel l t) j)) ∧
+        (siftDown largest fuel l t).length = l.length ∧
+        List.Perm (siftDown largest fuel l t) l
+  | 0, l, t, _, _, _, hf, _, _ => absurd hf (Nat.not_lt_zero _)
+  | fuel + 1, l, t, root, ht, hroot, hf, hedge, hpar => by
+      obtain ⟨htop_cases, htop_le, htop_child, htop_len⟩ :=
+        topIdx_spec (largest := largest) (l := l) (i := t)
+      by_cases htop : topIdx largest l t = t
+      · have hstep : siftDown largest (fuel + 1) l t = l := by
+          simp [siftDown, htop]
+        rw [hstep]
+        refine ⟨?_, rfl, List.Perm.refl l⟩
+        intro j hj0 hjlen hjroot
+        by_cases hpar_t : (j - 1) / 2 = t
+        · have hj_child : j = 2 * t + 1 ∨ j = 2 * t + 2 := by omega
+          rw [hpar_t, ← htop]
+          exact htop_child j hj_child hjlen
+        · exact hedge j hj0 hjlen hjroot hpar_t
+      · generalize hcdef : topIdx largest l t = c
+        rw [hcdef] at htop_cases htop_le htop_child htop_len htop
+        have hc_child : c = 2 * t + 1 ∨ c = 2 * t + 2 := by
+          rcases htop_cases with h | h | h
+          · exact absurd h htop
+          · exact Or.inl h
+          · exact Or.inr h
+        have hc_len : c < l.length := htop_len htop
+        have hc_gt : t < c := by omega
+        have hstep : siftDown largest (fuel + 1) l t =
+            siftDown largest fuel (swap l t c) c := by
+          simp [siftDown, hcdef, htop]
+        rw [hstep]
+        have hedge' : ∀ j : Nat, 0 < j → j < (swap l t c).length →
+            j ≠ root → (j - 1) / 2 ≠ c →
+            leDir largest (getAt (swap l t c) ((j - 1) / 2))
+              (getAt (swap l t c) j) := by
+          intro j hj0 hjlen hjroot hpar_c
+          rw [length_swap] at hjlen
+          by_cases hjt : j = t
+          · rw [hjt]
+            have ht_root : t ≠ root := by omega
+            have hpar_child : ∀ cc : Nat,
+                (cc = 2 * t + 1 ∨ cc = 2 * t + 2) → cc < l.length →
+                leDir largest (getAt l ((t - 1) / 2)) (getAt l cc) := by
+              rcases hpar with h | h
+              · exact absurd h ht_root
+              · exact h
+            rw [at_swap_of_ne ht hc_len (by omega) (by omega),
+              at_swap_fst ht hc_len]
+            exact hpar_child c hc_child hc_len
+          · by_cases hpar_t : (j - 1) / 2 = t
+            · have hj_child : j = 2 * t + 1 ∨ j = 2 * t + 2 := by omega
+              rw [hpar_t, at_swap_fst ht hc_len]
+              by_cases hjc : j = c
+              · rw [hjc, at_swap_snd ht hc_len]
+                exact htop_le
+              · rw [at_swap_of_ne ht hc_len hjt hjc]
+                exact htop_child j hj_child hjlen
+            · have hjc : j ≠ c := by
+                intro hh
+                apply hpar_t
+                rw [hh]
+                omega
+              rw [at_swap_of_ne ht hc_len hpar_t hpar_c,
+                at_swap_of_ne ht hc_len hjt hjc]
+              exact hedge j hj0 hjlen hjroot hpar_t
+        have hpar' : c = root ∨ ∀ d : Nat,
+            (d = 2 * c + 1 ∨ d = 2 * c + 2) →
+            d < (swap l t c).length →
+            leDir largest (getAt (swap l t c) ((c - 1) / 2))
+              (getAt (swap l t c) d) := by
+          refine Or.inr ?_
+          intro d hd hdlen
+          rw [length_swap] at hdlen
+          rw [show (c - 1) / 2 = t by omega, at_swap_fst ht hc_len,
+            at_swap_of_ne ht hc_len (by omega) (by omega)]
+          have h2 := hedge d (by omega) hdlen (by omega) (by omega)
+          rwa [show (d - 1) / 2 = c by omega] at h2
+        obtain ⟨hedges, hlen, hperm⟩ :=
+          siftDown_spec fuel (swap l t c) c root
+            (by rw [length_swap]; exact hc_len)
+            (by omega)
+            (by rw [length_swap]; omega)
+            hedge' hpar'
+        exact ⟨hedges, by rw [hlen, length_swap],
+          hperm.trans (perm_swap l t c ht hc_len)⟩
+
+/-- Sift-down from the root restores the full heap invariant
+    when every edge except those from the root already holds. -/
+theorem siftDown_zero_spec {largest : Bool} {l : List Int}
+    (hl : 0 < l.length)
+    (hedge : ∀ j : Nat, 0 < j → j < l.length → (j - 1) / 2 ≠ 0 →
+      leDir largest (getAt l ((j - 1) / 2)) (getAt l j)) :
+    HeapArr largest (siftDown largest (l.length + 1) l 0) ∧
+      (siftDown largest (l.length + 1) l 0).length = l.length ∧
+      List.Perm (siftDown largest (l.length + 1) l 0) l := by
+  obtain ⟨hedges, hlen, hperm⟩ :=
+    siftDown_spec (l.length + 1) l 0 0 hl (Nat.le_refl 0)
+      (by omega)
+      (by
+        intro j hj0 hjlen _ hpar
+        exact hedge j hj0 hjlen hpar)
+      (Or.inl rfl)
+  refine ⟨?_, hlen, hperm⟩
+  apply heapArr_of_edge
+  intro j hj0 hjlen
+  exact hedges j hj0 hjlen (Nat.ne_of_gt hj0)
+
+
+
+/-! ## Root extremum -/
+
+theorem heapArr_root_leDir {largest : Bool} {l : List Int}
+    (h : HeapArr largest l) :
+    ∀ j : Nat, j < l.length → leDir largest (getAt l 0) (getAt l j) := by
+  have key : ∀ n j : Nat, j ≤ n → j < l.length →
+      leDir largest (getAt l 0) (getAt l j) := by
+    intro n
+    induction n with
+    | zero =>
+        intro j hj _
+        have : j = 0 := by omega
+        subst this
+        exact leDir_refl largest _
+    | succ n ih =>
+        intro j hj hjlen
+        by_cases hj0 : j = 0
+        · subst hj0
+          exact leDir_refl largest _
+        · have hpar_len : (j - 1) / 2 < l.length := by omega
+          exact leDir_trans
+            (ih ((j - 1) / 2) (by omega) hpar_len)
+            (edge_of_heapArr h j (Nat.pos_of_ne_zero hj0) hjlen)
+  intro j hjlen
+  exact key j j (Nat.le_refl j) hjlen
+
+theorem heapArr_root_extremum {largest : Bool} {l : List Int}
+    (h : HeapArr largest l) :
+    ∀ y : Int, y ∈ l → leDir largest (getAt l 0) y := by
+  intro y hy
+  obtain ⟨j, hj⟩ := List.getElem?_of_mem hy
+  have hjlen : j < l.length := by
+    have hnot : ¬ l.length ≤ j := by
+      intro hle
+      have hnone : l[j]? = none := by
+        rw [List.getElem?_eq_none_iff]
+        exact hle
+      rw [hnone] at hj
+      simp at hj
+    omega
+  have hget : getAt l j = y := by
+    unfold getAt
+    rw [List.getD, hj]
+    rfl
+  rw [← hget]
+  exact heapArr_root_leDir h j hjlen
+
+/-! ## Pop (surface `heap_pop_dir`) -/
+
+theorem perm_cons_append (x : Int) :
+    ∀ l : List Int, List.Perm (x :: l) (l ++ [x])
+  | [] => List.Perm.refl [x]
+  | y :: ys =>
+      List.Perm.trans (List.Perm.swap x y ys).symm
+        (List.Perm.cons y (perm_cons_append x ys))
+
+theorem perm_set_append_getAt :
+    ∀ (l : List Int) (i : Nat) (x : Int), i < l.length →
+      List.Perm (l.set i x ++ [getAt l i]) (l ++ [x])
+  | [], i, _, hi => by simp at hi
+  | y :: ys, 0, x, _ => by
+      show List.Perm ((x :: ys) ++ [y]) ((y :: ys) ++ [x])
+      exact List.Perm.trans (perm_cons_append x (ys ++ [y]))
+        (List.Perm.trans
+          (by
+            have h1 : (ys ++ [y]) ++ [x] = ys ++ [y, x] := by simp
+            have h2 : ys ++ [x, y] = (ys ++ [x]) ++ [y] := by simp
+            rw [h1, ← h2]
+            exact List.Perm.append_left ys (List.Perm.swap x y []))
+          (perm_cons_append y (ys ++ [x])).symm)
+  | y :: ys, i + 1, x, hi => by
+      have hi' : i < ys.length := by simpa using hi
+      show List.Perm (y :: (ys.set i x ++ [getAt ys i]))
+        (y :: (ys ++ [x]))
+      exact List.Perm.cons y (perm_set_append_getAt ys i x hi')
+
+/-- Take the root, move the last element to the root, sift down.
+    `none` on empty, matching surface `Option`. -/
+def popArr (largest : Bool) (l : List Int) : Option Int × List Int :=
+  if l.length = 0 then (none, [])
+  else if l.dropLast.length = 0 then (some (getAt l 0), [])
+  else
+    (some (getAt l 0),
+      siftDown largest (l.dropLast.length + 1)
+        (l.dropLast.set 0 (getAt l (l.length - 1))) 0)
+
+theorem popArr_spec {largest : Bool} {l : List Int}
+    (hl : 0 < l.length) (h : HeapArr largest l) :
+    HeapArr largest (popArr largest l).2 ∧
+      (popArr largest l).1 = some (getAt l 0) ∧
+      (popArr largest l).2.length + 1 = l.length ∧
+      List.Perm ((popArr largest l).2 ++ [getAt l 0]) l ∧
+      (∀ y : Int, y ∈ l → leDir largest (getAt l 0) y) := by
+  have hext := heapArr_root_extremum h
+  have hlne : l ≠ [] := by
+    intro hh
+    rw [hh] at hl
+    simp at hl
+  obtain ⟨a, ha⟩ : ∃ a, l.getLast? = some a := by
+    cases hv : l.getLast? with
+    | none =>
+        rw [List.getLast?_eq_none_iff] at hv
+        exact absurd hv hlne
+    | some a => exact ⟨a, rfl⟩
+  obtain ⟨ys, hys⟩ := List.getLast?_eq_some_iff.mp ha
+  subst hys
+  cases ys with
+  | nil =>
+      have hpop : popArr largest ([] ++ [a]) = (some a, []) := by
+        simp [popArr, getAt]
+      rw [hpop]
+      refine ⟨heapArr_nil largest, ?_, ?_, ?_, ?_⟩
+      · simp [getAt]
+      · simp
+      · simp [getAt]
+      · simpa [getAt] using hext
+  | cons y ys' =>
+      have hroot : getAt ((y :: ys') ++ [a]) 0 = y := rfl
+      have hlast : getAt ((y :: ys') ++ [a])
+          (((y :: ys') ++ [a]).length - 1) = a := by
+        have hlen : ((y :: ys') ++ [a]).length - 1 = (y :: ys').length := by
+          simp
+        rw [hlen]
+        exact at_append_last (y :: ys') a
+      have hpop : popArr largest ((y :: ys') ++ [a]) =
+          (some y,
+            siftDown largest ((y :: ys').length + 1)
+              ((y :: ys').set 0 a) 0) := by
+        have hdrop : ((y :: ys') ++ [a]).dropLast = y :: ys' :=
+          List.dropLast_concat
+        unfold popArr
+        rw [ite_eq_right (by simp), hdrop, ite_eq_right (by simp), hroot, hlast]
+      rw [hpop]
+      have hlen_set : ((y :: ys').set 0 a).length = (y :: ys').length := by
+        simp
+      obtain ⟨hheap, hlen_sift, hperm_sift⟩ :=
+        siftDown_zero_spec (l := (y :: ys').set 0 a)
+          (by rw [hlen_set]; simp)
+          (by
+            intro j hj0 hjlen hpar
+            rw [hlen_set] at hjlen
+            have hjne : j ≠ 0 := Nat.ne_of_gt hj0
+            rw [at_set (by simp : 0 < (y :: ys').length),
+              at_set (by simp : 0 < (y :: ys').length)]
+            simp only [hpar, hjne, ite_false]
+            rw [← at_append_left (l := y :: ys') (x := a)
+                (i := (j - 1) / 2)
+                (by simp only [List.length_cons] at hjlen ⊢; omega),
+              ← at_append_left (l := y :: ys') (x := a) (i := j) hjlen]
+            have hlc : (y :: ys').length = ys'.length + 1 := rfl
+            exact edge_of_heapArr h j hj0 (by simp; omega))
+      rw [hlen_set] at hheap hlen_sift hperm_sift
+      refine ⟨hheap, ?_, ?_, ?_, ?_⟩
+      · rw [hroot]
+      · rw [hlen_sift]
+        simp
+      · have hperm1 : List.Perm
+            (siftDown largest ((y :: ys').length + 1)
+              ((y :: ys').set 0 a) 0 ++ [y])
+            ((y :: ys').set 0 a ++ [y]) :=
+          List.Perm.append_right [y] hperm_sift
+        have hperm2 : List.Perm ((y :: ys').set 0 a ++ [y])
+            ((y :: ys') ++ [a]) := by
+          have := perm_set_append_getAt (y :: ys') 0 a (by simp)
+          simpa [getAt] using this
+        rw [hroot]
+        exact hperm1.trans hperm2
+      · rwa [hroot] at hext
+
+theorem popArr_heap {largest : Bool} {l : List Int}
+    (hl : 0 < l.length) (h : HeapArr largest l) :
+    HeapArr largest (popArr largest l).2 :=
+  (popArr_spec hl h).1
+
+theorem popArr_empty (largest : Bool) :
+    popArr largest [] = (none, []) := rfl
+
+/-! ## Heapify (insertion fold; see header note) -/
+
+/-- Insertion-fold heapify over `pushArr`.  This proves a heap
+    permutation exists by insertion; it does not model the
+    surface bottom-up `heapify_dir` loop. -/
+def heapifyArr (largest : Bool) (l : List Int) : List Int :=
+  l.foldl (pushArr largest) []
+
+theorem heapifyArr_spec {largest : Bool} {l : List Int} :
+    HeapArr largest (heapifyArr largest l) ∧
+      List.Perm (heapifyArr largest l) l ∧
+      (heapifyArr largest l).length = l.length := by
+  have key : ∀ (xs acc : List Int), HeapArr largest acc →
+      HeapArr largest (xs.foldl (pushArr largest) acc) ∧
+        List.Perm (xs.foldl (pushArr largest) acc) (xs ++ acc) := by
+    intro xs
+    induction xs with
+    | nil =>
+        intro acc hacc
+        exact ⟨hacc, by simp⟩
+    | cons x xs ih =>
+        intro acc hacc
+        have hpush := pushArr_spec (largest := largest) (l := acc)
+          (x := x) hacc
+        obtain ⟨hheap, hperm⟩ := ih (pushArr largest acc x) hpush.1
+        refine ⟨hheap, hperm.trans ?_⟩
+        exact List.Perm.trans
+          (List.Perm.append_left xs hpush.2.2)
+          (List.Perm.trans
+            (List.perm_append_comm (l₁ := xs) (l₂ := x :: acc))
+            (by
+              show List.Perm (x :: (acc ++ xs)) (x :: (xs ++ acc))
+              exact List.Perm.cons x
+                (List.perm_append_comm (l₁ := acc) (l₂ := xs))))
+  obtain ⟨hheap, hperm⟩ := key l [] (heapArr_nil largest)
+  unfold heapifyArr
+  refine ⟨hheap, by simpa using hperm, ?_⟩
+  have hperm' : List.Perm (l.foldl (pushArr largest) []) l := by
+    simpa using hperm
+  exact hperm'.length_eq
+
+/-! ## Decidable check (for golden examples) -/
+
+/-- Decidable heap check: no in-bounds child is strictly
+    before its parent. -/
+def heapCheck (largest : Bool) (l : List Int) : Bool :=
+  (List.range l.length).all fun i =>
+    (!decide (2 * i + 1 < l.length) ||
+      !before largest (getAt l (2 * i + 1)) (getAt l i)) &&
+    (!decide (2 * i + 2 < l.length) ||
+      !before largest (getAt l (2 * i + 2)) (getAt l i))
+
+theorem heapCheck_heap {largest : Bool} {l : List Int}
+    (h : heapCheck largest l = true) : HeapArr largest l := by
+  intro i c hc hclen
+  unfold heapCheck at h
+  rw [List.all_eq_true] at h
+  have hi := h i (List.mem_range.mpr (by omega))
+  rw [Bool.and_eq_true_iff] at hi
+  rcases hc with rfl | rfl
+  · have h1 := hi.1
+    simp [hclen] at h1
+    exact not_before_leDir h1
+  · have h2 := hi.2
+    simp [hclen] at h2
+    exact not_before_leDir h2
+
+/-! ## Golden checks (min and max) -/
+
+example : pushArr false [2, 5, 3] 1 = [1, 2, 3, 5] := by decide
+example : pushArr true [5, 2, 3] 6 = [6, 5, 3, 2] := by decide
+example : heapCheck false (pushArr false [2, 5, 3] 1) = true := by decide
+example : heapCheck true (pushArr true [5, 2, 3] 6) = true := by decide
+
+example : popArr false [1, 2, 3, 5] = (some 1, [2, 5, 3]) := by decide
+example : popArr false [2, 5, 3] = (some 2, [3, 5]) := by decide
+example : popArr false [3, 5] = (some 3, [5]) := by decide
+example : popArr false [5] = (some 5, []) := by decide
+example : popArr true [6, 5, 3, 2] = (some 6, [5, 2, 3]) := by decide
+example : popArr true [5, 2, 3] = (some 5, [3, 2]) := by decide
+example : popArr true [3, 2] = (some 3, [2]) := by decide
+example : popArr true [2] = (some 2, []) := by decide
+example : heapCheck false (popArr false [1, 2, 3, 5]).2 = true := by decide
+example : heapCheck true (popArr true [6, 5, 3, 2]).2 = true := by decide
+
+example : heapifyArr false [3, 1, 2] = [1, 3, 2] := by decide
+example : heapifyArr true [3, 1, 2] = [3, 1, 2] := by decide
+example : heapCheck false (heapifyArr false [5, 3, 8, 1, 9, 2]) = true := by
+  decide
+example : heapCheck true (heapifyArr true [5, 3, 8, 1, 9, 2]) = true := by
+  decide
+example : HeapArr false (heapifyArr false [5, 3, 8, 1, 9, 2]) :=
+  heapifyArr_spec.1
+example : HeapArr true (heapifyArr true [5, 3, 8, 1, 9, 2]) :=
+  heapifyArr_spec.1
+
+
+end AlgoHeapArr
 
 /- Union-find model: a partition of elements into blocks
     (list of blocks).  This abstracts the parent-array layout

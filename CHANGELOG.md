@@ -25,6 +25,26 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: heap array-layout ∀-theorems — an
+  `AlgoHeapArr` model in `tests/formal/lean/XPhageCore.lean`
+  of the surface Vec layout itself (parent (i-1)/2, children
+  2i+1/2i+2, `heap_before` with its `largest` direction):
+  the layout invariant `HeapArr` is preserved by push
+  (append + sift up) and pop (root + last-element move +
+  sift down) for every list in both directions — min-heap
+  and max-heap both proved — pop returns an extremum and
+  removes exactly that element, and sift-up/down restore
+  the invariant from their stated violations preserving
+  length and permutation (Williams, CACM 1964). This closes
+  the tree model's stated layout gap; insertion-fold
+  heapify is a proved heap permutation, while the surface
+  bottom-up `heapify_dir` loop remains unmodelled, tied to
+  the invariant by `tests/formal/check_algo_linkage.py`
+  (heap cases added: push/pop/heapify drains both
+  directions vs a sorted oracle, mismatch self-test) and
+  the golden heap lines. Not a whole-language claim,
+  limitations stays, no `sorry`.
+
 - Formal core: BFS completeness ∀-theorem — the `AlgoGraph`
   frontier-layer model in `tests/formal/lean/XPhageCore.lean`
   now proves both directions for `graph_bfs`: soundness for
