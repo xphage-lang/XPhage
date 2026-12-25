@@ -170,6 +170,15 @@ std::string format_diagnostic(const Diagnostic& d,
                        color, reset);
     }
 
+    // Suggested replacement: literal text for the primary
+    // span (an IDE / `xphage fix` may offer it; the compiler
+    // itself never rewrites source).
+    if (d.suggested_replacement.has_value()) {
+        out << "  = " << (use_color ? severity_color(Severity::Help) : "")
+            << "suggestion" << reset << ": replace with `"
+            << *d.suggested_replacement << "`\n";
+    }
+
     // Help / suggestion line
     if (d.help.has_value()) {
         out << "  = " << (use_color ? severity_color(Severity::Help) : "")

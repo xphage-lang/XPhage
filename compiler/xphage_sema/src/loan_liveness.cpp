@@ -1472,7 +1472,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     Loan loan;
                     loan.name = kv.first;
                     loan.mut = true;
-                    loan.span = m->span;
+                    loan.span = span_with_extent(m);
                     loan.lambda_depth = lambda_depth;
                     loan.origin = new_origin();
                     size_t edges_before = subset.size();
@@ -1515,7 +1515,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                     Loan loan;
                     loan.name = kv.first;
                     loan.mut = true;
-                    loan.span = m->span;
+                    loan.span = span_with_extent(m);
                     loan.lambda_depth = lambda_depth;
                     loan.origin = new_origin();
                     size_t edges_before = subset.size();
@@ -1716,7 +1716,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                 Loan loan;
                                 loan.name = kv.first;
                                 loan.mut = true;
-                                loan.span = m->span;
+                                loan.span = span_with_extent(m);
                                 loan.lambda_depth = lambda_depth;
                                 loan.origin = new_origin();
                                 size_t edges_before = subset.size();
@@ -1857,7 +1857,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                             Loan loan;
                             loan.name = m->value;
                             loan.mut = q == "mut_ref";
-                            loan.span = m->span;
+                            loan.span = span_with_extent(m);
                             loan.lambda_depth = lambda_depth;
                             loan.origin = new_origin();
                             size_t edges_before = subset.size();
@@ -1919,7 +1919,7 @@ void SemanticAnalyzer::check_loan_liveness(const Program& prog) {
                                 Loan loan;
                                 loan.name = target->value;
                                 loan.mut = true;
-                                loan.span = m->span;
+                                loan.span = span_with_extent(m);
                                 loan.lambda_depth = lambda_depth;
                                 loan.origin = new_origin();
                                 size_t edges_before = subset.size();

@@ -25,6 +25,22 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Diagnostics: multi-line extent reaches the loan and
+  type-mismatch families, and suggested replacements are
+  emitted. `span_with_extent` moved to the shared sema detail
+  header; XP3020's secondary "loan issued here" span now
+  covers the whole loan binding, and XP2065 (argument,
+  assignment, initializer, return, field) spans the whole
+  offending expression, so a construct written over several
+  lines renders as a multi-line snippet instead of a point.
+  XP2001/XP2002 close-match suggestions now also fill
+  `suggested_replacement` (literal replacement text for the
+  misspelled identifier, rendered as a `suggestion:` line;
+  the compiler never rewrites source itself — rustc's
+  suggested_replacement model, applicability left to the
+  reader/tool).
+
+
 - Formal core: algo stdlib ∀-theorems — a Lean model of
   `library/algo/algo.xh` merge sort and binary heap in
   `tests/formal/lean/XPhageCore.lean`: merge sort is sorted,

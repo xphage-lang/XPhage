@@ -99,7 +99,9 @@ void SemanticAnalyzer::error(const std::string& code, const Span& span,
                               const std::string& msg, uint32_t underline_len,
                               std::optional<std::string> help,
                               std::optional<Span> secondary,
-                              const std::string& secondary_label) {
+                              const std::string& secondary_label,
+                              std::optional<std::string>
+                                  suggested_replacement) {
     // One fault, one diagnostic: the same check can legitimately
     // run at two sites for one construct (a binding annotation
     // and its spawn type both validate `Map<float, int>`). The
@@ -117,6 +119,7 @@ void SemanticAnalyzer::error(const std::string& code, const Span& span,
     d.span = span;
     d.underline_len = underline_len;
     d.help = help;
+    d.suggested_replacement = suggested_replacement;
     if (secondary) {
         d.has_secondary = true;
         d.secondary_span = *secondary;

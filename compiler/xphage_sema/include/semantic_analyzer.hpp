@@ -686,7 +686,9 @@ private:
                uint32_t underline_len = 1,
                std::optional<std::string> help = std::nullopt,
                std::optional<Span> secondary = std::nullopt,
-               const std::string& secondary_label = "");
+               const std::string& secondary_label = "",
+               std::optional<std::string> suggested_replacement =
+                   std::nullopt);
     void warning(const std::string& code, const Span& span, const std::string& msg,
                  uint32_t underline_len = 1,
                  std::optional<std::string> help = std::nullopt);

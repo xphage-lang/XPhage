@@ -394,7 +394,7 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                 init_type = check_expr(stmt->children[0], stmt->extra);
                 current_decl_name_ = saved_decl;
                 if (!stmt->extra.empty())
-                    check_assignable(stmt->extra, init_type, stmt->children[0]->span,
+                    check_assignable(stmt->extra, init_type, span_with_extent(stmt->children[0]),
                                      "initializer");
             }
             const bool closure_init =
@@ -817,7 +817,7 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
                 if (capsule_depth_ == 0 && !lys_is_scalar(ret_type))
                     note_alloc_escape(stmt->children[0], "caller-escape");
                 if (!current_fn_ret_.empty())
-                    check_assignable(current_fn_ret_, ret_type, stmt->children[0]->span,
+                    check_assignable(current_fn_ret_, ret_type, span_with_extent(stmt->children[0]),
                                      "return value");
                 // XP3005: returning a `ref`/`mut_ref` to storage
                 // that dies with this pulse — a local, a by-value
@@ -1434,7 +1434,7 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
                 }
                 std::string got = check_expr(c, want);
                 if (!want.empty()) {
-                    check_assignable(want, got, c->span, "field initializer");
+                    check_assignable(want, got, span_with_extent(c), "field initializer");
                     // An `own` field is an own sink: borrowed
                     // storage is XP3006, an owned source moves.
                     apply_own_sink(want, c, "field");
@@ -1697,7 +1697,7 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
                                   (uint32_t)target->value.size(),
                                   "a pipeline target is a one-argument closure or pulse");
                         else
-                            check_assignable(ps[0], arg_type, expr->children[0]->span,
+                            check_assignable(ps[0], arg_type, span_with_extent(expr->children[0]),
                                              "pipeline argument");
                         return r;
                     }
@@ -1794,9 +1794,14 @@ void SemanticAnalyzer::check_identifier(const ASTNodePtr& n) {
                "` module; add ~link \"" + mod + "\" at the top of the file";
     }
 
+    // A close-match name is a literal token replacement for
+    // the misspelled identifier (rustc's suggested_replacement
+    // on the primary span; applicability is the reader's call,
+    // so it is offered, never auto-applied by the compiler).
     error("XP2001", n->span,
           "cannot find value `" + n->value + "` in this scope",
-          (uint32_t)n->value.size(), help);
+          (uint32_t)n->value.size(), help, std::nullopt, "",
+          suggestion);
 }
 
 // `Type::f(...)` / `T::f(...)`: the head segment names either a type parameter
@@ -1876,7 +1881,7 @@ std::string SemanticAnalyzer::check_closure_call(const ASTNodePtr& n,
         std::string want = i - 1 < params.size() ? params[i - 1] : "";
         std::string got = check_expr(n->children[i], want);
         if (!want.empty())
-            check_assignable(want, got, n->children[i]->span, "argument");
+            check_assignable(want, got, span_with_extent(n->children[i]), "argument");
     }
     apply_call_ownership(params, n);
     return ret;

@@ -1342,7 +1342,7 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                                                      tparams, targs);
                     std::string got = check_expr(n->children[i], want);
                     if (!want.empty()) {
-                        check_assignable(want, got, n->children[i]->span, "argument");
+                        check_assignable(want, got, span_with_extent(n->children[i]), "argument");
                         // An `own` payload is an own sink.
                         apply_own_sink(want, n->children[i], "enum payload");
                     }
@@ -1413,7 +1413,7 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                 std::string want = arg_want(i - 1);
                 std::string got = check_expr(n->children[i], want);
                 if (!want.empty()) {
-                    check_assignable(want, got, n->children[i]->span, "argument");
+                    check_assignable(want, got, span_with_extent(n->children[i]), "argument");
                     // Storing into an `own` element is an own sink.
                     if (m == "push" || m == "set" || m == "add")
                         apply_own_sink(want, n->children[i], "element");
@@ -1505,7 +1505,7 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                     subst_params.push_back(want);
                 std::string got = check_expr(n->children[i], want);
                 if (!want.empty())
-                    check_assignable(want, got, n->children[i]->span, "argument");
+                    check_assignable(want, got, span_with_extent(n->children[i]), "argument");
             }
             // XP3002: the receiver is borrowed for the call, so a
             // `mut_ref`/`own` argument naming the same place
@@ -1650,7 +1650,7 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                                 variant->children[i - 1]->extra, tparams, targs);
                         std::string got = check_expr(n->children[i], want);
                         if (!want.empty()) {
-                            check_assignable(want, got, n->children[i]->span,
+                            check_assignable(want, got, span_with_extent(n->children[i]),
                                              "argument");
                             apply_own_sink(want, n->children[i],
                                            "enum payload");
@@ -1687,7 +1687,7 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                 std::string want = i - 1 < sig->param_types.size() ? sig->param_types[i - 1] : "";
                 std::string got = check_expr(n->children[i], want);
                 if (!want.empty())
-                    check_assignable(want, got, n->children[i]->span, "argument");
+                    check_assignable(want, got, span_with_extent(n->children[i]), "argument");
             }
             apply_call_ownership(sig->param_types, n);
             return sig->is_async ? "auto" : sig->return_type;
@@ -1734,7 +1734,11 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
         }
         error("XP2002", callee->span,
               "cannot find function `" + callee->value + "` in this scope",
-              (uint32_t)callee->value.size(), help);
+              (uint32_t)callee->value.size(), help, std::nullopt, "",
+              (callee->value != "println" &&
+               callee->value != "eprintln")
+                  ? suggestion
+                  : std::nullopt);
         for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
         return "auto";
     }
@@ -1791,7 +1795,7 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
             std::string want = i < expected_args ? sig.param_types[i] : "";
             std::string got = check_expr(n->children[i + 1], want);
             if (!want.empty() && want != "auto")
-                check_assignable(want, got, n->children[i + 1]->span, "argument");
+                check_assignable(want, got, span_with_extent(n->children[i + 1]), "argument");
         }
         apply_call_ownership(sig.param_types, n);
         return sig.is_async ? "auto" : sig.return_type;
@@ -1995,7 +1999,7 @@ std::string SemanticAnalyzer::check_assign(const ASTNodePtr& n) {
         !lys_is_scalar(got))
         note_alloc_escape(n->children[1], "global-escape");
     if (!compound && target_known) {
-        check_assignable(target_type, got, n->children[1]->span, "assignment");
+        check_assignable(target_type, got, span_with_extent(n->children[1]), "assignment");
         // Qualifier lattice at assignment: a `mut_ref` target
         // cannot be assigned a `ref` value (XP3003); an `own`
         // target (binding, field or element) is an own sink
@@ -2378,7 +2382,7 @@ std::string SemanticAnalyzer::check_lambda(const ASTNodePtr& expr,
                   "binding: `atom f: pulse(int) -> int = |" + p->value + "| ...`");
             t = "int"; // keep checking the body with something concrete
         } else if (!p->extra.empty() && i < expected_params.size()) {
-            check_assignable(expected_params[i], p->extra, p->span, "closure parameter");
+            check_assignable(expected_params[i], p->extra, span_with_extent(p), "closure parameter");
         }
         validate_type_string(t, p->span, "parameter", true);
         p->extra = t;
@@ -2390,7 +2394,7 @@ std::string SemanticAnalyzer::check_lambda(const ASTNodePtr& expr,
     if (ret.empty() && has_expected_fn && expected_ret != "auto") ret = expected_ret;
     const bool infer_ret = ret.empty();
     if (!expr->extra2.empty() && has_expected_fn && expected_ret != "auto")
-        check_assignable(expected_ret, expr->extra2, expr->span, "closure return type");
+        check_assignable(expected_ret, expr->extra2, span_with_extent(expr), "closure return type");
     if (!ret.empty()) validate_type_string(ret, expr->span, "return type", true);
 
     // Check the body with the closure as the enclosing function:
@@ -2473,7 +2477,7 @@ std::string SemanticAnalyzer::check_lambda(const ASTNodePtr& expr,
                 ret = body_type;
             }
         } else {
-            check_assignable(ret, body_type, body->span, "closure return value");
+            check_assignable(ret, body_type, span_with_extent(body), "closure return value");
         }
     }
 

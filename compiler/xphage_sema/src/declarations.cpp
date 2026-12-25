@@ -17,50 +17,6 @@ using diag::Diagnostic;
 using diag::Severity;
 using namespace detail;
 
-namespace {
-
-// The declaration's span extended to the last token of its
-// subtree: AST nodes carry only a start point, so the extent
-// of a construct that truly spans lines (a pulse body, a
-// forge/enum written over several lines) is recovered from
-// the furthest descendant.  `end_col` is exclusive (just past
-// that token's text).  A single-line declaration keeps
-// end == its own line, which renders exactly as before.
-// Honest limit: a closing brace has no node, so the end is
-// the last inner token, not the brace line.
-Span span_with_extent(const ASTNodePtr& n) {
-    Span span = n->span;
-    uint32_t end_line = span.line;
-    uint32_t end_col = span.col +
-        (uint32_t)std::max<size_t>(n->value.size(), 1);
-    std::vector<const ASTNode*> stack{n.get()};
-    while (!stack.empty()) {
-        const ASTNode* cur = stack.back();
-        stack.pop_back();
-        for (const auto& c : cur->children)
-            if (c) stack.push_back(c.get());
-        if (cur->span.line == 0) continue;
-        // Some node kinds record a line-only span (col 0: a
-        // forge field, an enum variant).  Their line still
-        // extends the extent, but no column can be derived,
-        // so end_col stays 0 ("unknown") and the renderer
-        // underlines the last line's text instead.
-        uint32_t cand = cur->span.col == 0 ? 0
-            : cur->span.col +
-                  (uint32_t)std::max<size_t>(cur->value.size(), 1);
-        if (cur->span.line > end_line) {
-            end_line = cur->span.line;
-            end_col = cand;
-        } else if (cur->span.line == end_line && cand > end_col) {
-            end_col = cand;
-        }
-    }
-    span.end_line = end_line;
-    span.end_col = end_col;
-    return span;
-}
-
-} // namespace
 
 void SemanticAnalyzer::merge_signature_decls(std::vector<ASTNodePtr>& decls) {
     // Realm-nested declarations merge within their own scope.
@@ -853,7 +809,7 @@ void SemanticAnalyzer::check_program(const Program& prog) {
                     in_field_default_ = true;
                     std::string got = check_expr(f->children[0], f->extra);
                     in_field_default_ = saved;
-                    check_assignable(f->extra, got, f->children[0]->span, "field default");
+                    check_assignable(f->extra, got, span_with_extent(f->children[0]), "field default");
                 }
             }
             continue;
