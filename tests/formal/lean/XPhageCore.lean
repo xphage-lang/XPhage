@@ -49751,8 +49751,8 @@ theorem bfs_golden_reachable : Reachable goldenAdj 0 4 :=
   bfs_start_sound 6 4 (by decide)
 end AlgoGraph
 
-/- ── Ownership linkage: decision table and
-   diagnostic state machine ──
+/- ── Ownership linkage, diagnostic state machine,
+   and parser progress ──
 
    Research grounding (ideas in XPhage's own form, no code
    copied): Pnueli, Siegel & Singerman, "Translation
@@ -49766,6 +49766,8 @@ end AlgoGraph
    this model on every program.  Jung et al., RustBelt,
    POPL 2018, and Weiss et al., Oxide, arXiv:1903.00982,
    cited above, ground the ownership discipline itself.
+   Pratt, POPL 1973, cited above, grounds the parser shape
+   whose progress is proved below.
 
    What this section adds: a decision table for the
    ownership block XP3001-XP3021: every combination of the
@@ -49800,6 +49802,16 @@ end AlgoGraph
    readable, and a mutable borrow unique among live
    borrows of its origin.
 
+   Parser progress (`parser_progress`): on every token
+   list, every successful expression, statement, block,
+   and declaration parse strictly advances and leaves a
+   suffix of its input; the statement-list and
+   declaration-list parsers never go backwards and leave
+   suffix remainders; failure is exactly `none`, a
+   definite error.  There is no successful-but-stuck
+   parse, so no list loop in the fragment can spin without
+   consuming input.
+
    Honest scope.  The table is exhaustive over the stated
    finite axes, realised by one generated program shape per
    combination; it is not exhaustive over all programs, and
@@ -49810,7 +49822,11 @@ end AlgoGraph
    models one binding table with live/moved state and live
    borrows; place paths, branch joins, loop depth, loan
    origins and region inference are the earlier cores, not
-   this one.  No whole-language or
+   this one.  Parser progress is about the modelled
+   fragment (postfix call/index/member/`?`, generics and
+   the rest of the declaration grammar are not in it), and
+   says nothing about the C++ parser beyond the corpus and
+   table refinement already pinned.  No whole-language or
    Rust-level claim is made; the limitations section
    stays. -/
 
@@ -50258,5 +50274,2958 @@ theorem ownRun_sound (ops : List SemaOp) {st st' : SemaState}
     · intro hMoved
       have := ownDiagStep_moved hLook hMoved
       exact ⟨this.1, this.2.1⟩
+
+
+/-- A remainder is a suffix of its input. -/
+def TokSuffix (rest toks : List FrontTok) : Prop :=
+  ∃ pre, toks = pre ++ rest
+
+theorem TokSuffix.length_le {rest toks : List FrontTok}
+    (h : TokSuffix rest toks) : rest.length ≤ toks.length := by
+  obtain ⟨pre, rfl⟩ := h
+  simp
+
+theorem TokSuffix.cons {t : FrontTok} {rest toks : List FrontTok}
+    (h : TokSuffix rest toks) : TokSuffix rest (t :: toks) := by
+  obtain ⟨pre, rfl⟩ := h
+  exact ⟨t :: pre, rfl⟩
+
+theorem TokSuffix.trans {a b c : List FrontTok}
+    (h₁ : TokSuffix a b) (h₂ : TokSuffix b c) :
+    TokSuffix a c := by
+  obtain ⟨pre₁, rfl⟩ := h₁
+  obtain ⟨pre₂, rfl⟩ := h₂
+  exact ⟨pre₂ ++ pre₁, by simp [List.append_assoc]⟩
+
+/-- Expression-parser progress, by fuel induction on both
+    halves of the Pratt loop at once: a successful
+    `parseExprF` strictly advances (its remainder is a
+    shorter suffix), and a successful `parseContinueF`
+    never goes backwards.  Failure is `none`, a definite
+    error; there is no partial result to get stuck on. -/
+theorem parseExpr_progress_aux : ∀ fuel : Nat,
+    (∀ (minPrec : Nat) (toks : List FrontTok) (e : FrontExpr)
+        (rest : List FrontTok),
+      parseExprF fuel minPrec toks = some (e, rest) →
+      rest.length < toks.length ∧ TokSuffix rest toks) ∧
+    (∀ (minPrec : Nat) (e : FrontExpr) (toks : List FrontTok)
+        (e' : FrontExpr) (rest : List FrontTok),
+      parseContinueF fuel minPrec e toks = some (e', rest) →
+      rest.length ≤ toks.length ∧ TokSuffix rest toks) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      constructor
+      · intro minPrec toks e rest h
+        simp [parseExprF] at h
+      · intro minPrec e toks e' rest h
+        simp only [parseContinueF] at h
+        injection h with h
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+        exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+  | succ fuel ih =>
+      obtain ⟨ihExpr, ihCont⟩ := ih
+      constructor
+      · intro minPrec toks e rest h
+        cases toks with
+        | nil => simp [parseExprF] at h
+        | cons t toks =>
+            cases t with
+            | intLit s sfx =>
+                by_cases hsfx : sfx = ""
+                · subst hsfx
+                  simp only [parseExprF] at h
+                  obtain ⟨hlen, hsuf⟩ := ihCont _ _ _ _ _ h
+                  exact ⟨by simp; omega, hsuf.cons⟩
+                · simp [parseExprF, hsfx] at h
+            | floatLit s sfx =>
+                simp only [parseExprF] at h
+                obtain ⟨hlen, hsuf⟩ := ihCont _ _ _ _ _ h
+                exact ⟨by simp; omega, hsuf.cons⟩
+            | stringLit s =>
+                simp only [parseExprF] at h
+                obtain ⟨hlen, hsuf⟩ := ihCont _ _ _ _ _ h
+                exact ⟨by simp; omega, hsuf.cons⟩
+            | ident s =>
+                simp only [parseExprF] at h
+                obtain ⟨hlen, hsuf⟩ := ihCont _ _ _ _ _ h
+                exact ⟨by simp; omega, hsuf.cons⟩
+            | op o =>
+                by_cases ho : o = "-" ∨ o = "!" ∨ o = "~" ∨ o = "("
+                · rcases ho with rfl | rfl | rfl | rfl
+                  · simp only [parseExprF] at h
+                    cases hInner : parseExprF fuel 14 toks with
+                    | none => simp [hInner] at h
+                    | some p =>
+                        obtain ⟨e₁, rest₁⟩ := p
+                        simp only [hInner] at h
+                        obtain ⟨hlen₁, hsuf₁⟩ :=
+                          ihExpr _ _ _ _ hInner
+                        obtain ⟨hlen, hsuf⟩ := ihCont _ _ _ _ _ h
+                        exact ⟨by simp; omega,
+                          (hsuf.trans hsuf₁).cons⟩
+                  · simp only [parseExprF] at h
+                    cases hInner : parseExprF fuel 14 toks with
+                    | none => simp [hInner] at h
+                    | some p =>
+                        obtain ⟨e₁, rest₁⟩ := p
+                        simp only [hInner] at h
+                        obtain ⟨hlen₁, hsuf₁⟩ :=
+                          ihExpr _ _ _ _ hInner
+                        obtain ⟨hlen, hsuf⟩ := ihCont _ _ _ _ _ h
+                        exact ⟨by simp; omega,
+                          (hsuf.trans hsuf₁).cons⟩
+                  · simp only [parseExprF] at h
+                    cases hInner : parseExprF fuel 14 toks with
+                    | none => simp [hInner] at h
+                    | some p =>
+                        obtain ⟨e₁, rest₁⟩ := p
+                        simp only [hInner] at h
+                        obtain ⟨hlen₁, hsuf₁⟩ :=
+                          ihExpr _ _ _ _ hInner
+                        obtain ⟨hlen, hsuf⟩ := ihCont _ _ _ _ _ h
+                        exact ⟨by simp; omega,
+                          (hsuf.trans hsuf₁).cons⟩
+                  · simp only [parseExprF] at h
+                    cases hInner : parseExprF fuel 0 toks with
+                    | none => simp [hInner] at h
+                    | some p =>
+                        obtain ⟨e₁, rest₁⟩ := p
+                        cases rest₁ with
+                        | nil => simp [hInner] at h
+                        | cons t₁ rest₂ =>
+                            cases t₁ with
+                            | op o₁ =>
+                                by_cases ho₁ : o₁ = ")"
+                                · subst ho₁
+                                  simp only [hInner] at h
+                                  obtain ⟨hlen₁, hsuf₁⟩ :=
+                                    ihExpr _ _ _ _ hInner
+                                  obtain ⟨hlen, hsuf⟩ :=
+                                    ihCont _ _ _ _ _ h
+                                  refine ⟨by simp at hlen₁ ⊢; omega,
+                                    ?_⟩
+                                  have hRParen :
+                                      TokSuffix rest₂
+                                        (FrontTok.op ")" ::
+                                          rest₂) :=
+                                    ⟨[FrontTok.op ")"], rfl⟩
+                                  exact (hsuf.trans
+                                    (hRParen.trans hsuf₁)).cons
+                                · simp [hInner, ho₁] at h
+                            | ident s => simp [hInner] at h
+                            | keyword s => simp [hInner] at h
+                            | intLit s sfx => simp [hInner] at h
+                            | floatLit s sfx => simp [hInner] at h
+                            | stringLit s => simp [hInner] at h
+                            | fstringLit s => simp [hInner] at h
+                            | charLit n => simp [hInner] at h
+                            | link => simp [hInner] at h
+                            | error c => simp [hInner] at h
+                            | eof => simp [hInner] at h
+                · simp only [parseExprF] at h
+                  split at h <;> simp_all
+            | keyword s => simp [parseExprF] at h
+            | fstringLit s => simp [parseExprF] at h
+            | charLit n => simp [parseExprF] at h
+            | link => simp [parseExprF] at h
+            | error c => simp [parseExprF] at h
+            | eof => simp [parseExprF] at h
+      · intro minPrec e toks e' rest h
+        cases toks with
+        | nil =>
+            simp only [parseContinueF] at h
+            injection h with h
+            obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+            exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+        | cons t toks =>
+            cases t with
+            | op o =>
+                simp only [parseContinueF] at h
+                split at h
+                · injection h with h
+                  obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                  exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+                · split at h
+                  · split at h
+                    · injection h with h
+                      obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                      exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+                    · cases hRhs :
+                          parseExprF fuel (frontPrec o - 1) toks with
+                      | none => simp [hRhs] at h
+                      | some p =>
+                          obtain ⟨rhs, rest₁⟩ := p
+                          simp only [hRhs] at h
+                          obtain ⟨hlen₁, hsuf₁⟩ :=
+                            ihExpr _ _ _ _ hRhs
+                          obtain ⟨hlen, hsuf⟩ :=
+                            ihCont _ _ _ _ _ h
+                          exact ⟨by simp; omega,
+                            (hsuf.trans hsuf₁).cons⟩
+                  · split at h
+                    · injection h with h
+                      obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                      exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+                    · cases hRhs :
+                          parseExprF fuel (frontPrec o) toks with
+                      | none => simp [hRhs] at h
+                      | some p =>
+                          obtain ⟨rhs, rest₁⟩ := p
+                          simp only [hRhs] at h
+                          obtain ⟨hlen₁, hsuf₁⟩ :=
+                            ihExpr _ _ _ _ hRhs
+                          obtain ⟨hlen, hsuf⟩ :=
+                            ihCont _ _ _ _ _ h
+                          exact ⟨by simp; omega,
+                            (hsuf.trans hsuf₁).cons⟩
+            | ident s =>
+                simp only [parseContinueF] at h
+                injection h with h
+                obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+            | keyword s =>
+                simp only [parseContinueF] at h
+                injection h with h
+                obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+            | intLit s sfx =>
+                simp only [parseContinueF] at h
+                injection h with h
+                obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+            | floatLit s sfx =>
+                simp only [parseContinueF] at h
+                injection h with h
+                obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+            | stringLit s =>
+                simp only [parseContinueF] at h
+                injection h with h
+                obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+            | fstringLit s =>
+                simp only [parseContinueF] at h
+                injection h with h
+                obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+            | charLit n =>
+                simp only [parseContinueF] at h
+                injection h with h
+                obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+            | link =>
+                simp only [parseContinueF] at h
+                injection h with h
+                obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+            | error c =>
+                simp only [parseContinueF] at h
+                injection h with h
+                obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+            | eof =>
+                simp only [parseContinueF] at h
+                injection h with h
+                obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+
+/-- Every successful expression parse, at any fuel and
+    minimum precedence, strictly advances. -/
+theorem parseExprF_progress {fuel minPrec : Nat}
+    {toks : List FrontTok} {e : FrontExpr}
+    {rest : List FrontTok}
+    (h : parseExprF fuel minPrec toks = some (e, rest)) :
+    rest.length < toks.length ∧ TokSuffix rest toks :=
+  (parseExpr_progress_aux fuel).1 minPrec toks e rest h
+
+/-- The Pratt loop never goes backwards. -/
+theorem parseContinueF_progress {fuel minPrec : Nat}
+    {e e' : FrontExpr} {toks rest : List FrontTok}
+    (h : parseContinueF fuel minPrec e toks = some (e', rest)) :
+    rest.length ≤ toks.length ∧ TokSuffix rest toks :=
+  (parseExpr_progress_aux fuel).2 minPrec e toks e' rest h
+
+theorem dropSemi_suffix (toks : List FrontTok) :
+    TokSuffix (dropSemi toks) toks ∧
+    (dropSemi toks).length ≤ toks.length := by
+  cases toks with
+  | nil => exact ⟨⟨[], rfl⟩, Nat.le_refl _⟩
+  | cons t toks =>
+      cases t with
+      | op o =>
+          by_cases ho : o = ";"
+          · subst ho
+            constructor
+            · exact ⟨[FrontTok.op ";"], rfl⟩
+            · simp [dropSemi]
+          · have hDrop : dropSemi (FrontTok.op o :: toks) =
+                FrontTok.op o :: toks := by
+              simp [dropSemi, ho]
+            rw [hDrop]
+            exact ⟨⟨[], rfl⟩, Nat.le_refl _⟩
+      | ident s =>
+          simp only [dropSemi]
+          exact ⟨⟨[], rfl⟩, Nat.le_refl _⟩
+      | keyword s =>
+          simp only [dropSemi]
+          exact ⟨⟨[], rfl⟩, Nat.le_refl _⟩
+      | intLit s sfx =>
+          simp only [dropSemi]
+          exact ⟨⟨[], rfl⟩, Nat.le_refl _⟩
+      | floatLit s sfx =>
+          simp only [dropSemi]
+          exact ⟨⟨[], rfl⟩, Nat.le_refl _⟩
+      | stringLit s =>
+          simp only [dropSemi]
+          exact ⟨⟨[], rfl⟩, Nat.le_refl _⟩
+      | fstringLit s =>
+          simp only [dropSemi]
+          exact ⟨⟨[], rfl⟩, Nat.le_refl _⟩
+      | charLit n =>
+          simp only [dropSemi]
+          exact ⟨⟨[], rfl⟩, Nat.le_refl _⟩
+      | link =>
+          simp only [dropSemi]
+          exact ⟨⟨[], rfl⟩, Nat.le_refl _⟩
+      | error c =>
+          simp only [dropSemi]
+          exact ⟨⟨[], rfl⟩, Nat.le_refl _⟩
+      | eof =>
+          simp only [dropSemi]
+          exact ⟨⟨[], rfl⟩, Nat.le_refl _⟩
+
+theorem parseExprF_nil {fuel minPrec : Nat} :
+    parseExprF fuel minPrec [] = none := by
+  cases fuel <;> simp [parseExprF]
+
+theorem parseExprF_keyword {fuel minPrec : Nat} {k : String}
+    {toks : List FrontTok} :
+    parseExprF fuel minPrec (FrontTok.keyword k :: toks) =
+      none := by
+  cases fuel <;> simp [parseExprF]
+
+/-- Statement/block parser progress, by fuel induction on
+    all three halves at once: a successful statement or
+    block parse strictly advances, a successful statement
+    list parse never goes backwards, and every remainder
+    is a suffix of its input.  Together with
+    `parseExprF_progress` this is the no-stuck-parser
+    statement for the modelled fragment: each iteration
+    of the statement list consumes at least one token or
+    the parse fails with `none`, a definite error. -/
+theorem parseStmt_progress_aux : ∀ fuel : Nat,
+    (∀ (toks : List FrontTok) (stmt : FrontStmt)
+        (rest : List FrontTok),
+      parseStmtF fuel toks = some (stmt, rest) →
+      rest.length < toks.length ∧ TokSuffix rest toks) ∧
+    (∀ (toks : List FrontTok) (stmts : List FrontStmt)
+        (rest : List FrontTok),
+      parseStmtsF fuel toks = some (stmts, rest) →
+      rest.length ≤ toks.length ∧ TokSuffix rest toks) ∧
+    (∀ (toks : List FrontTok) (stmts : List FrontStmt)
+        (rest : List FrontTok),
+      parseBlockF fuel toks = some (stmts, rest) →
+      rest.length < toks.length ∧ TokSuffix rest toks) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      refine ⟨?_, ?_, ?_⟩ <;> intro toks a rest h <;>
+        simp [parseStmtF, parseStmtsF, parseBlockF] at h
+  | succ fuel ih =>
+      obtain ⟨ihStmt, ihStmts, ihBlock⟩ := ih
+      refine ⟨?_, ?_, ?_⟩
+      · -- statement
+        intro toks stmt rest h
+        cases toks with
+        | nil =>
+            rw [parseStmtF.eq_8] at h
+            · simp [parseExprF_nil] at h
+            · intro name rest₁ hEq; simp at hEq
+            · intro rest₁ hEq; simp at hEq
+            · intro rest₁ hEq; simp at hEq
+            · intro rest₁ hEq; simp at hEq
+            · intro rest₁ hEq; simp at hEq
+        | cons t toks =>
+            cases t with
+            | keyword k =>
+                by_cases hk : k = "shadow" ∨ k = "return" ∨
+                    k = "beam" ∨ k = "if" ∨ k = "while"
+                · rcases hk with rfl | rfl | rfl | rfl | rfl
+                  · -- shadow
+                    cases toks with
+                    | nil =>
+                        rw [parseStmtF.eq_8] at h
+                        · simp [parseExprF_keyword] at h
+                        · intro name rest₁ hEq; simp at hEq
+                        · intro rest₁ hEq
+                          injection hEq with hEq _
+                          injection hEq with hEq
+                          simp at hEq
+                        · intro rest₁ hEq
+                          injection hEq with hEq _
+                          injection hEq with hEq
+                          simp at hEq
+                        · intro rest₁ hEq
+                          injection hEq with hEq _
+                          injection hEq with hEq
+                          simp at hEq
+                        · intro rest₁ hEq
+                          injection hEq with hEq _
+                          injection hEq with hEq
+                          simp at hEq
+                    | cons t₂ toks₂ =>
+                        cases t₂ with
+                        | ident name =>
+                            cases toks₂ with
+                            | nil =>
+                                rw [parseStmtF.eq_3] at h
+                                · injection h with h
+                                  obtain ⟨rfl, rfl⟩ :=
+                                    Prod.mk.inj h
+                                  obtain ⟨hsuf, hlen⟩ :=
+                                    dropSemi_suffix []
+                                  exact ⟨by
+                                    simp only [List.length_cons,
+                                      List.length_nil] at hlen ⊢
+                                    omega, hsuf.cons.cons⟩
+                                · intro rest₁ hEq; simp at hEq
+                            | cons t₃ toks₃ =>
+                                cases t₃ with
+                                | op o =>
+                                    by_cases ho : o = "="
+                                    · subst ho
+                                      rw [parseStmtF.eq_2] at h
+                                      cases hSub :
+                                          parseExprF fuel 0
+                                            toks₃ with
+                                      | none =>
+                                          simp [hSub] at h
+                                      | some p =>
+                                          obtain ⟨e, rest₁⟩ := p
+                                          simp only [hSub] at h
+                                          injection h with h
+                                          obtain ⟨rfl, rfl⟩ :=
+                                            Prod.mk.inj h
+                                          obtain ⟨hlen₁, hsuf₁⟩ :=
+                                            parseExprF_progress
+                                              hSub
+                                          obtain ⟨hsuf, hlen⟩ :=
+                                            dropSemi_suffix rest₁
+                                          exact ⟨by
+                                            simp only
+                                              [List.length_cons]
+                                              at hlen ⊢
+                                            omega,
+                                            (hsuf.trans
+                                              hsuf₁).cons.cons.cons⟩
+                                    · rw [parseStmtF.eq_3] at h
+                                      · injection h with h
+                                        obtain ⟨rfl, rfl⟩ :=
+                                          Prod.mk.inj h
+                                        obtain ⟨hsuf, hlen⟩ :=
+                                          dropSemi_suffix
+                                            (FrontTok.op o ::
+                                              toks₃)
+                                        exact ⟨by
+                                          simp only
+                                            [List.length_cons]
+                                            at hlen ⊢
+                                          omega,
+                                          hsuf.cons.cons⟩
+                                      · intro rest₁ hEq
+                                        injection hEq with
+                                          hEq _
+                                        injection hEq with hEq
+                                        exact ho hEq
+                                | ident s =>
+                                    rw [parseStmtF.eq_3] at h
+                                    · injection h with h
+                                      obtain ⟨rfl, rfl⟩ :=
+                                        Prod.mk.inj h
+                                      obtain ⟨hsuf, hlen⟩ :=
+                                        dropSemi_suffix
+                                          (FrontTok.ident s ::
+                                            toks₃)
+                                      exact ⟨by
+                                        simp only
+                                          [List.length_cons]
+                                          at hlen ⊢
+                                        omega, hsuf.cons.cons⟩
+                                    · intro rest₁ hEq
+                                      simp at hEq
+                                | keyword s =>
+                                    rw [parseStmtF.eq_3] at h
+                                    · injection h with h
+                                      obtain ⟨rfl, rfl⟩ :=
+                                        Prod.mk.inj h
+                                      obtain ⟨hsuf, hlen⟩ :=
+                                        dropSemi_suffix
+                                          (FrontTok.keyword s ::
+                                            toks₃)
+                                      exact ⟨by
+                                        simp only
+                                          [List.length_cons]
+                                          at hlen ⊢
+                                        omega, hsuf.cons.cons⟩
+                                    · intro rest₁ hEq
+                                      simp at hEq
+                                | intLit s sfx =>
+                                    rw [parseStmtF.eq_3] at h
+                                    · injection h with h
+                                      obtain ⟨rfl, rfl⟩ :=
+                                        Prod.mk.inj h
+                                      obtain ⟨hsuf, hlen⟩ :=
+                                        dropSemi_suffix
+                                          (FrontTok.intLit s
+                                            sfx :: toks₃)
+                                      exact ⟨by
+                                        simp only
+                                          [List.length_cons]
+                                          at hlen ⊢
+                                        omega, hsuf.cons.cons⟩
+                                    · intro rest₁ hEq
+                                      simp at hEq
+                                | floatLit s sfx =>
+                                    rw [parseStmtF.eq_3] at h
+                                    · injection h with h
+                                      obtain ⟨rfl, rfl⟩ :=
+                                        Prod.mk.inj h
+                                      obtain ⟨hsuf, hlen⟩ :=
+                                        dropSemi_suffix
+                                          (FrontTok.floatLit s
+                                            sfx :: toks₃)
+                                      exact ⟨by
+                                        simp only
+                                          [List.length_cons]
+                                          at hlen ⊢
+                                        omega, hsuf.cons.cons⟩
+                                    · intro rest₁ hEq
+                                      simp at hEq
+                                | stringLit s =>
+                                    rw [parseStmtF.eq_3] at h
+                                    · injection h with h
+                                      obtain ⟨rfl, rfl⟩ :=
+                                        Prod.mk.inj h
+                                      obtain ⟨hsuf, hlen⟩ :=
+                                        dropSemi_suffix
+                                          (FrontTok.stringLit s ::
+                                            toks₃)
+                                      exact ⟨by
+                                        simp only
+                                          [List.length_cons]
+                                          at hlen ⊢
+                                        omega, hsuf.cons.cons⟩
+                                    · intro rest₁ hEq
+                                      simp at hEq
+                                | fstringLit s =>
+                                    rw [parseStmtF.eq_3] at h
+                                    · injection h with h
+                                      obtain ⟨rfl, rfl⟩ :=
+                                        Prod.mk.inj h
+                                      obtain ⟨hsuf, hlen⟩ :=
+                                        dropSemi_suffix
+                                          (FrontTok.fstringLit s ::
+                                            toks₃)
+                                      exact ⟨by
+                                        simp only
+                                          [List.length_cons]
+                                          at hlen ⊢
+                                        omega, hsuf.cons.cons⟩
+                                    · intro rest₁ hEq
+                                      simp at hEq
+                                | charLit n =>
+                                    rw [parseStmtF.eq_3] at h
+                                    · injection h with h
+                                      obtain ⟨rfl, rfl⟩ :=
+                                        Prod.mk.inj h
+                                      obtain ⟨hsuf, hlen⟩ :=
+                                        dropSemi_suffix
+                                          (FrontTok.charLit n ::
+                                            toks₃)
+                                      exact ⟨by
+                                        simp only
+                                          [List.length_cons]
+                                          at hlen ⊢
+                                        omega, hsuf.cons.cons⟩
+                                    · intro rest₁ hEq
+                                      simp at hEq
+                                | link =>
+                                    rw [parseStmtF.eq_3] at h
+                                    · injection h with h
+                                      obtain ⟨rfl, rfl⟩ :=
+                                        Prod.mk.inj h
+                                      obtain ⟨hsuf, hlen⟩ :=
+                                        dropSemi_suffix
+                                          (FrontTok.link ::
+                                            toks₃)
+                                      exact ⟨by
+                                        simp only
+                                          [List.length_cons]
+                                          at hlen ⊢
+                                        omega, hsuf.cons.cons⟩
+                                    · intro rest₁ hEq
+                                      simp at hEq
+                                | error c =>
+                                    rw [parseStmtF.eq_3] at h
+                                    · injection h with h
+                                      obtain ⟨rfl, rfl⟩ :=
+                                        Prod.mk.inj h
+                                      obtain ⟨hsuf, hlen⟩ :=
+                                        dropSemi_suffix
+                                          (FrontTok.error c ::
+                                            toks₃)
+                                      exact ⟨by
+                                        simp only
+                                          [List.length_cons]
+                                          at hlen ⊢
+                                        omega, hsuf.cons.cons⟩
+                                    · intro rest₁ hEq
+                                      simp at hEq
+                                | eof =>
+                                    rw [parseStmtF.eq_3] at h
+                                    · injection h with h
+                                      obtain ⟨rfl, rfl⟩ :=
+                                        Prod.mk.inj h
+                                      obtain ⟨hsuf, hlen⟩ :=
+                                        dropSemi_suffix
+                                          (FrontTok.eof ::
+                                            toks₃)
+                                      exact ⟨by
+                                        simp only
+                                          [List.length_cons]
+                                          at hlen ⊢
+                                        omega, hsuf.cons.cons⟩
+                                    · intro rest₁ hEq
+                                      simp at hEq
+                        | keyword s =>
+                            rw [parseStmtF.eq_8] at h
+                            · simp [parseExprF_keyword] at h
+                            · intro name rest₁ hEq
+                              injection hEq with _ hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                        | intLit s sfx =>
+                            rw [parseStmtF.eq_8] at h
+                            · simp [parseExprF_keyword] at h
+                            · intro name rest₁ hEq
+                              injection hEq with _ hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                        | floatLit s sfx =>
+                            rw [parseStmtF.eq_8] at h
+                            · simp [parseExprF_keyword] at h
+                            · intro name rest₁ hEq
+                              injection hEq with _ hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                        | stringLit s =>
+                            rw [parseStmtF.eq_8] at h
+                            · simp [parseExprF_keyword] at h
+                            · intro name rest₁ hEq
+                              injection hEq with _ hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                        | fstringLit s =>
+                            rw [parseStmtF.eq_8] at h
+                            · simp [parseExprF_keyword] at h
+                            · intro name rest₁ hEq
+                              injection hEq with _ hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                        | charLit n =>
+                            rw [parseStmtF.eq_8] at h
+                            · simp [parseExprF_keyword] at h
+                            · intro name rest₁ hEq
+                              injection hEq with _ hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                        | op o =>
+                            rw [parseStmtF.eq_8] at h
+                            · simp [parseExprF_keyword] at h
+                            · intro name rest₁ hEq
+                              injection hEq with _ hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                        | link =>
+                            rw [parseStmtF.eq_8] at h
+                            · simp [parseExprF_keyword] at h
+                            · intro name rest₁ hEq
+                              injection hEq with _ hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                        | error c =>
+                            rw [parseStmtF.eq_8] at h
+                            · simp [parseExprF_keyword] at h
+                            · intro name rest₁ hEq
+                              injection hEq with _ hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                        | eof =>
+                            rw [parseStmtF.eq_8] at h
+                            · simp [parseExprF_keyword] at h
+                            · intro name rest₁ hEq
+                              injection hEq with _ hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                            · intro rest₁ hEq
+                              injection hEq with hEq _
+                              injection hEq with hEq
+                              simp at hEq
+                  · -- return
+                    rw [parseStmtF.eq_4] at h
+                    by_cases hCan : canStartExpr toks = true
+                    · simp only [hCan, ↓reduceIte] at h
+                      cases hSub : parseExprF fuel 0 toks with
+                      | none => simp [hSub] at h
+                      | some p =>
+                          obtain ⟨e, rest₁⟩ := p
+                          simp only [hSub] at h
+                          injection h with h
+                          obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                          obtain ⟨hlen₁, hsuf₁⟩ :=
+                            parseExprF_progress hSub
+                          obtain ⟨hsuf, hlen⟩ :=
+                            dropSemi_suffix rest₁
+                          exact ⟨by
+                            simp only [List.length_cons]
+                              at hlen ⊢
+                            omega, (hsuf.trans hsuf₁).cons⟩
+                    · have hCan' : ¬canStartExpr toks = true :=
+                        hCan
+                      simp only [hCan', ↓reduceIte] at h
+                      injection h with h
+                      obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                      obtain ⟨hsuf, hlen⟩ :=
+                        dropSemi_suffix toks
+                      exact ⟨by
+                        simp only [List.length_cons] at hlen ⊢
+                        omega, hsuf.cons⟩
+                  · -- beam
+                    rw [parseStmtF.eq_5] at h
+                    cases hSub : parseExprF fuel 0 toks with
+                    | none => simp [hSub] at h
+                    | some p =>
+                        obtain ⟨e, rest₁⟩ := p
+                        simp only [hSub] at h
+                        injection h with h
+                        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                        obtain ⟨hlen₁, hsuf₁⟩ :=
+                          parseExprF_progress hSub
+                        obtain ⟨hsuf, hlen⟩ :=
+                          dropSemi_suffix rest₁
+                        exact ⟨by
+                          simp only [List.length_cons]
+                            at hlen ⊢
+                          omega, (hsuf.trans hsuf₁).cons⟩
+                  · -- if
+                    rw [parseStmtF.eq_6] at h
+                    cases hCond : parseExprF fuel 0 toks with
+                    | none => simp [hCond] at h
+                    | some p =>
+                        obtain ⟨cond, rest₁⟩ := p
+                        simp only [hCond] at h
+                        obtain ⟨hlenC, hsufC⟩ :=
+                          parseExprF_progress hCond
+                        cases hThen :
+                            parseBlockF fuel rest₁ with
+                        | none => simp [hThen] at h
+                        | some q =>
+                            obtain ⟨thenBody, rest₂⟩ := q
+                            obtain ⟨hlenT, hsufT⟩ :=
+                              ihBlock rest₁ thenBody rest₂
+                                hThen
+                            cases rest₂ with
+                            | nil =>
+                                simp only [hThen] at h
+                                injection h with h
+                                obtain ⟨rfl, rfl⟩ :=
+                                  Prod.mk.inj h
+                                exact ⟨by
+                                  simp only [List.length_cons]
+                                    at hlenC hlenT ⊢
+                                  omega,
+                                  (hsufT.trans hsufC).cons⟩
+                            | cons t₂ rest₃ =>
+                                cases t₂ with
+                                | keyword k₂ =>
+                                    by_cases hk₂ : k₂ = "else"
+                                    · subst hk₂
+                                      simp only [hThen] at h
+                                      cases hElse :
+                                          parseBlockF fuel
+                                            rest₃ with
+                                      | none =>
+                                          simp [hElse] at h
+                                      | some r =>
+                                          obtain ⟨elseBody,
+                                            rest₄⟩ := r
+                                          simp only [hElse]
+                                            at h
+                                          injection h with h
+                                          obtain ⟨rfl, rfl⟩ :=
+                                            Prod.mk.inj h
+                                          obtain ⟨hlenE,
+                                            hsufE⟩ :=
+                                            ihBlock rest₃
+                                              elseBody rest₄
+                                              hElse
+                                          have hSufElse :
+                                              TokSuffix rest₃
+                                                (FrontTok.keyword
+                                                  "else" ::
+                                                  rest₃) :=
+                                            ⟨[FrontTok.keyword
+                                              "else"], rfl⟩
+                                          exact ⟨by
+                                            simp only
+                                              [List.length_cons]
+                                              at hlenC hlenT
+                                                hlenE ⊢
+                                            omega,
+                                            ((hsufE.trans
+                                              hSufElse).trans
+                                              (hsufT.trans
+                                                hsufC)).cons⟩
+                                    · simp [hThen, hk₂] at h
+                                      obtain ⟨rfl, rfl⟩ := h
+                                      exact ⟨by
+                                        simp only
+                                          [List.length_cons]
+                                          at hlenC hlenT ⊢
+                                        omega,
+                                        (hsufT.trans
+                                          hsufC).cons⟩
+                                | ident s =>
+                                    simp only [hThen] at h
+                                    injection h with h
+                                    obtain ⟨rfl, rfl⟩ :=
+                                      Prod.mk.inj h
+                                    exact ⟨by
+                                      simp only
+                                        [List.length_cons]
+                                        at hlenC hlenT ⊢
+                                      omega,
+                                      (hsufT.trans hsufC).cons⟩
+                                | intLit s sfx =>
+                                    simp only [hThen] at h
+                                    injection h with h
+                                    obtain ⟨rfl, rfl⟩ :=
+                                      Prod.mk.inj h
+                                    exact ⟨by
+                                      simp only
+                                        [List.length_cons]
+                                        at hlenC hlenT ⊢
+                                      omega,
+                                      (hsufT.trans hsufC).cons⟩
+                                | floatLit s sfx =>
+                                    simp only [hThen] at h
+                                    injection h with h
+                                    obtain ⟨rfl, rfl⟩ :=
+                                      Prod.mk.inj h
+                                    exact ⟨by
+                                      simp only
+                                        [List.length_cons]
+                                        at hlenC hlenT ⊢
+                                      omega,
+                                      (hsufT.trans hsufC).cons⟩
+                                | stringLit s =>
+                                    simp only [hThen] at h
+                                    injection h with h
+                                    obtain ⟨rfl, rfl⟩ :=
+                                      Prod.mk.inj h
+                                    exact ⟨by
+                                      simp only
+                                        [List.length_cons]
+                                        at hlenC hlenT ⊢
+                                      omega,
+                                      (hsufT.trans hsufC).cons⟩
+                                | fstringLit s =>
+                                    simp only [hThen] at h
+                                    injection h with h
+                                    obtain ⟨rfl, rfl⟩ :=
+                                      Prod.mk.inj h
+                                    exact ⟨by
+                                      simp only
+                                        [List.length_cons]
+                                        at hlenC hlenT ⊢
+                                      omega,
+                                      (hsufT.trans hsufC).cons⟩
+                                | charLit n =>
+                                    simp only [hThen] at h
+                                    injection h with h
+                                    obtain ⟨rfl, rfl⟩ :=
+                                      Prod.mk.inj h
+                                    exact ⟨by
+                                      simp only
+                                        [List.length_cons]
+                                        at hlenC hlenT ⊢
+                                      omega,
+                                      (hsufT.trans hsufC).cons⟩
+                                | op o =>
+                                    simp only [hThen] at h
+                                    injection h with h
+                                    obtain ⟨rfl, rfl⟩ :=
+                                      Prod.mk.inj h
+                                    exact ⟨by
+                                      simp only
+                                        [List.length_cons]
+                                        at hlenC hlenT ⊢
+                                      omega,
+                                      (hsufT.trans hsufC).cons⟩
+                                | link =>
+                                    simp only [hThen] at h
+                                    injection h with h
+                                    obtain ⟨rfl, rfl⟩ :=
+                                      Prod.mk.inj h
+                                    exact ⟨by
+                                      simp only
+                                        [List.length_cons]
+                                        at hlenC hlenT ⊢
+                                      omega,
+                                      (hsufT.trans hsufC).cons⟩
+                                | error c =>
+                                    simp only [hThen] at h
+                                    injection h with h
+                                    obtain ⟨rfl, rfl⟩ :=
+                                      Prod.mk.inj h
+                                    exact ⟨by
+                                      simp only
+                                        [List.length_cons]
+                                        at hlenC hlenT ⊢
+                                      omega,
+                                      (hsufT.trans hsufC).cons⟩
+                                | eof =>
+                                    simp only [hThen] at h
+                                    injection h with h
+                                    obtain ⟨rfl, rfl⟩ :=
+                                      Prod.mk.inj h
+                                    exact ⟨by
+                                      simp only
+                                        [List.length_cons]
+                                        at hlenC hlenT ⊢
+                                      omega,
+                                      (hsufT.trans hsufC).cons⟩
+                  · -- while
+                    rw [parseStmtF.eq_7] at h
+                    cases hCond : parseExprF fuel 0 toks with
+                    | none => simp [hCond] at h
+                    | some p =>
+                        obtain ⟨cond, rest₁⟩ := p
+                        simp only [hCond] at h
+                        obtain ⟨hlenC, hsufC⟩ :=
+                          parseExprF_progress hCond
+                        cases hBody :
+                            parseBlockF fuel rest₁ with
+                        | none => simp [hBody] at h
+                        | some q =>
+                            obtain ⟨body, rest₂⟩ := q
+                            simp only [hBody] at h
+                            injection h with h
+                            obtain ⟨rfl, rfl⟩ :=
+                              Prod.mk.inj h
+                            obtain ⟨hlenB, hsufB⟩ :=
+                              ihBlock rest₁ body rest₂ hBody
+                            exact ⟨by
+                              simp only [List.length_cons]
+                                at hlenC hlenB ⊢
+                              omega,
+                              (hsufB.trans hsufC).cons⟩
+                · -- other keyword: fallback, expr fails
+                  rw [parseStmtF.eq_8] at h
+                  · simp [parseExprF_keyword] at h
+                  · intro name rest₁ hEq
+                    injection hEq with hEq _
+                    injection hEq with hEq
+                    exact hk (Or.inl hEq)
+                  · intro rest₁ hEq
+                    injection hEq with hEq _
+                    injection hEq with hEq
+                    exact hk (Or.inr (Or.inl hEq))
+                  · intro rest₁ hEq
+                    injection hEq with hEq _
+                    injection hEq with hEq
+                    exact hk (Or.inr (Or.inr (Or.inl hEq)))
+                  · intro rest₁ hEq
+                    injection hEq with hEq _
+                    injection hEq with hEq
+                    exact hk
+                      (Or.inr (Or.inr (Or.inr (Or.inl hEq))))
+                  · intro rest₁ hEq
+                    injection hEq with hEq _
+                    injection hEq with hEq
+                    exact hk
+                      (Or.inr (Or.inr (Or.inr (Or.inr hEq))))
+            | ident s =>
+                simp only [parseStmtF] at h
+                cases hSub :
+                    parseExprF fuel 0
+                      (FrontTok.ident s :: toks) with
+                | none => simp [hSub] at h
+                | some p =>
+                    obtain ⟨e, rest₁⟩ := p
+                    simp only [hSub] at h
+                    injection h with h
+                    obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseExprF_progress hSub
+                    obtain ⟨hsuf, hlen⟩ :=
+                      dropSemi_suffix rest₁
+                    exact ⟨by omega, hsuf.trans hsuf₁⟩
+            | intLit s sfx =>
+                simp only [parseStmtF] at h
+                cases hSub :
+                    parseExprF fuel 0
+                      (FrontTok.intLit s sfx :: toks) with
+                | none => simp [hSub] at h
+                | some p =>
+                    obtain ⟨e, rest₁⟩ := p
+                    simp only [hSub] at h
+                    injection h with h
+                    obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseExprF_progress hSub
+                    obtain ⟨hsuf, hlen⟩ :=
+                      dropSemi_suffix rest₁
+                    exact ⟨by omega, hsuf.trans hsuf₁⟩
+            | floatLit s sfx =>
+                simp only [parseStmtF] at h
+                cases hSub :
+                    parseExprF fuel 0
+                      (FrontTok.floatLit s sfx :: toks) with
+                | none => simp [hSub] at h
+                | some p =>
+                    obtain ⟨e, rest₁⟩ := p
+                    simp only [hSub] at h
+                    injection h with h
+                    obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseExprF_progress hSub
+                    obtain ⟨hsuf, hlen⟩ :=
+                      dropSemi_suffix rest₁
+                    exact ⟨by omega, hsuf.trans hsuf₁⟩
+            | stringLit s =>
+                simp only [parseStmtF] at h
+                cases hSub :
+                    parseExprF fuel 0
+                      (FrontTok.stringLit s :: toks) with
+                | none => simp [hSub] at h
+                | some p =>
+                    obtain ⟨e, rest₁⟩ := p
+                    simp only [hSub] at h
+                    injection h with h
+                    obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseExprF_progress hSub
+                    obtain ⟨hsuf, hlen⟩ :=
+                      dropSemi_suffix rest₁
+                    exact ⟨by omega, hsuf.trans hsuf₁⟩
+            | fstringLit s =>
+                simp only [parseStmtF] at h
+                cases hSub :
+                    parseExprF fuel 0
+                      (FrontTok.fstringLit s :: toks) with
+                | none => simp [hSub] at h
+                | some p =>
+                    obtain ⟨e, rest₁⟩ := p
+                    simp only [hSub] at h
+                    injection h with h
+                    obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseExprF_progress hSub
+                    obtain ⟨hsuf, hlen⟩ :=
+                      dropSemi_suffix rest₁
+                    exact ⟨by omega, hsuf.trans hsuf₁⟩
+            | charLit n =>
+                simp only [parseStmtF] at h
+                cases hSub :
+                    parseExprF fuel 0
+                      (FrontTok.charLit n :: toks) with
+                | none => simp [hSub] at h
+                | some p =>
+                    obtain ⟨e, rest₁⟩ := p
+                    simp only [hSub] at h
+                    injection h with h
+                    obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseExprF_progress hSub
+                    obtain ⟨hsuf, hlen⟩ :=
+                      dropSemi_suffix rest₁
+                    exact ⟨by omega, hsuf.trans hsuf₁⟩
+            | op o =>
+                simp only [parseStmtF] at h
+                cases hSub :
+                    parseExprF fuel 0
+                      (FrontTok.op o :: toks) with
+                | none => simp [hSub] at h
+                | some p =>
+                    obtain ⟨e, rest₁⟩ := p
+                    simp only [hSub] at h
+                    injection h with h
+                    obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseExprF_progress hSub
+                    obtain ⟨hsuf, hlen⟩ :=
+                      dropSemi_suffix rest₁
+                    exact ⟨by omega, hsuf.trans hsuf₁⟩
+            | link =>
+                simp only [parseStmtF] at h
+                cases hSub :
+                    parseExprF fuel 0
+                      (FrontTok.link :: toks) with
+                | none => simp [hSub] at h
+                | some p =>
+                    obtain ⟨e, rest₁⟩ := p
+                    simp only [hSub] at h
+                    injection h with h
+                    obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseExprF_progress hSub
+                    obtain ⟨hsuf, hlen⟩ :=
+                      dropSemi_suffix rest₁
+                    exact ⟨by omega, hsuf.trans hsuf₁⟩
+            | error c =>
+                simp only [parseStmtF] at h
+                cases hSub :
+                    parseExprF fuel 0
+                      (FrontTok.error c :: toks) with
+                | none => simp [hSub] at h
+                | some p =>
+                    obtain ⟨e, rest₁⟩ := p
+                    simp only [hSub] at h
+                    injection h with h
+                    obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseExprF_progress hSub
+                    obtain ⟨hsuf, hlen⟩ :=
+                      dropSemi_suffix rest₁
+                    exact ⟨by omega, hsuf.trans hsuf₁⟩
+            | eof =>
+                simp only [parseStmtF] at h
+                cases hSub :
+                    parseExprF fuel 0
+                      (FrontTok.eof :: toks) with
+                | none => simp [hSub] at h
+                | some p =>
+                    obtain ⟨e, rest₁⟩ := p
+                    simp only [hSub] at h
+                    injection h with h
+                    obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseExprF_progress hSub
+                    obtain ⟨hsuf, hlen⟩ :=
+                      dropSemi_suffix rest₁
+                    exact ⟨by omega, hsuf.trans hsuf₁⟩
+      · -- statement list
+        intro toks stmts rest h
+        cases toks with
+        | nil =>
+            rw [parseStmtsF.eq_2] at h
+            injection h with h
+            obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+            exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+        | cons t toks =>
+            cases t with
+            | op o =>
+                by_cases ho : o = "}"
+                · subst ho
+                  rw [parseStmtsF.eq_3] at h
+                  injection h with h
+                  obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                  exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+                · rw [parseStmtsF.eq_5] at h
+                  · cases hStmt :
+                        parseStmtF fuel
+                          (FrontTok.op o :: toks) with
+                    | none => simp [hStmt] at h
+                    | some p =>
+                        obtain ⟨stmt₁, rest₁⟩ := p
+                        simp only [hStmt] at h
+                        obtain ⟨hlen₁, hsuf₁⟩ :=
+                          ihStmt _ stmt₁ rest₁ hStmt
+                        cases hRest :
+                            parseStmtsF fuel rest₁ with
+                        | none => simp [hRest] at h
+                        | some q =>
+                            obtain ⟨stmts₁, rest₂⟩ := q
+                            simp only [hRest] at h
+                            injection h with h
+                            obtain ⟨rfl, rfl⟩ :=
+                              Prod.mk.inj h
+                            obtain ⟨hlen₂, hsuf₂⟩ :=
+                              ihStmts rest₁ stmts₁ rest₂
+                                hRest
+                            exact ⟨by omega,
+                              hsuf₂.trans hsuf₁⟩
+                  · intro hEq; simp at hEq
+                  · intro rest₁ hEq
+                    injection hEq with hEq _
+                    injection hEq with hEq
+                    exact ho hEq
+                  · intro rest₁ hEq; simp at hEq
+            | eof =>
+                rw [parseStmtsF.eq_4] at h
+                injection h with h
+                obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+            | ident s =>
+                rw [parseStmtsF.eq_5] at h
+                · cases hStmt :
+                      parseStmtF fuel
+                        (FrontTok.ident s :: toks) with
+                  | none => simp [hStmt] at h
+                  | some p =>
+                      obtain ⟨stmt₁, rest₁⟩ := p
+                      simp only [hStmt] at h
+                      obtain ⟨hlen₁, hsuf₁⟩ :=
+                        ihStmt _ stmt₁ rest₁ hStmt
+                      cases hRest :
+                          parseStmtsF fuel rest₁ with
+                      | none => simp [hRest] at h
+                      | some q =>
+                          obtain ⟨stmts₁, rest₂⟩ := q
+                          simp only [hRest] at h
+                          injection h with h
+                          obtain ⟨rfl, rfl⟩ :=
+                            Prod.mk.inj h
+                          obtain ⟨hlen₂, hsuf₂⟩ :=
+                            ihStmts rest₁ stmts₁ rest₂ hRest
+                          exact ⟨by omega,
+                            hsuf₂.trans hsuf₁⟩
+                · intro hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+            | keyword s =>
+                rw [parseStmtsF.eq_5] at h
+                · cases hStmt :
+                      parseStmtF fuel
+                        (FrontTok.keyword s :: toks) with
+                  | none => simp [hStmt] at h
+                  | some p =>
+                      obtain ⟨stmt₁, rest₁⟩ := p
+                      simp only [hStmt] at h
+                      obtain ⟨hlen₁, hsuf₁⟩ :=
+                        ihStmt _ stmt₁ rest₁ hStmt
+                      cases hRest :
+                          parseStmtsF fuel rest₁ with
+                      | none => simp [hRest] at h
+                      | some q =>
+                          obtain ⟨stmts₁, rest₂⟩ := q
+                          simp only [hRest] at h
+                          injection h with h
+                          obtain ⟨rfl, rfl⟩ :=
+                            Prod.mk.inj h
+                          obtain ⟨hlen₂, hsuf₂⟩ :=
+                            ihStmts rest₁ stmts₁ rest₂ hRest
+                          exact ⟨by omega,
+                            hsuf₂.trans hsuf₁⟩
+                · intro hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+            | intLit s sfx =>
+                rw [parseStmtsF.eq_5] at h
+                · cases hStmt :
+                      parseStmtF fuel
+                        (FrontTok.intLit s sfx :: toks) with
+                  | none => simp [hStmt] at h
+                  | some p =>
+                      obtain ⟨stmt₁, rest₁⟩ := p
+                      simp only [hStmt] at h
+                      obtain ⟨hlen₁, hsuf₁⟩ :=
+                        ihStmt _ stmt₁ rest₁ hStmt
+                      cases hRest :
+                          parseStmtsF fuel rest₁ with
+                      | none => simp [hRest] at h
+                      | some q =>
+                          obtain ⟨stmts₁, rest₂⟩ := q
+                          simp only [hRest] at h
+                          injection h with h
+                          obtain ⟨rfl, rfl⟩ :=
+                            Prod.mk.inj h
+                          obtain ⟨hlen₂, hsuf₂⟩ :=
+                            ihStmts rest₁ stmts₁ rest₂ hRest
+                          exact ⟨by omega,
+                            hsuf₂.trans hsuf₁⟩
+                · intro hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+            | floatLit s sfx =>
+                rw [parseStmtsF.eq_5] at h
+                · cases hStmt :
+                      parseStmtF fuel
+                        (FrontTok.floatLit s sfx :: toks) with
+                  | none => simp [hStmt] at h
+                  | some p =>
+                      obtain ⟨stmt₁, rest₁⟩ := p
+                      simp only [hStmt] at h
+                      obtain ⟨hlen₁, hsuf₁⟩ :=
+                        ihStmt _ stmt₁ rest₁ hStmt
+                      cases hRest :
+                          parseStmtsF fuel rest₁ with
+                      | none => simp [hRest] at h
+                      | some q =>
+                          obtain ⟨stmts₁, rest₂⟩ := q
+                          simp only [hRest] at h
+                          injection h with h
+                          obtain ⟨rfl, rfl⟩ :=
+                            Prod.mk.inj h
+                          obtain ⟨hlen₂, hsuf₂⟩ :=
+                            ihStmts rest₁ stmts₁ rest₂ hRest
+                          exact ⟨by omega,
+                            hsuf₂.trans hsuf₁⟩
+                · intro hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+            | stringLit s =>
+                rw [parseStmtsF.eq_5] at h
+                · cases hStmt :
+                      parseStmtF fuel
+                        (FrontTok.stringLit s :: toks) with
+                  | none => simp [hStmt] at h
+                  | some p =>
+                      obtain ⟨stmt₁, rest₁⟩ := p
+                      simp only [hStmt] at h
+                      obtain ⟨hlen₁, hsuf₁⟩ :=
+                        ihStmt _ stmt₁ rest₁ hStmt
+                      cases hRest :
+                          parseStmtsF fuel rest₁ with
+                      | none => simp [hRest] at h
+                      | some q =>
+                          obtain ⟨stmts₁, rest₂⟩ := q
+                          simp only [hRest] at h
+                          injection h with h
+                          obtain ⟨rfl, rfl⟩ :=
+                            Prod.mk.inj h
+                          obtain ⟨hlen₂, hsuf₂⟩ :=
+                            ihStmts rest₁ stmts₁ rest₂ hRest
+                          exact ⟨by omega,
+                            hsuf₂.trans hsuf₁⟩
+                · intro hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+            | fstringLit s =>
+                rw [parseStmtsF.eq_5] at h
+                · cases hStmt :
+                      parseStmtF fuel
+                        (FrontTok.fstringLit s :: toks) with
+                  | none => simp [hStmt] at h
+                  | some p =>
+                      obtain ⟨stmt₁, rest₁⟩ := p
+                      simp only [hStmt] at h
+                      obtain ⟨hlen₁, hsuf₁⟩ :=
+                        ihStmt _ stmt₁ rest₁ hStmt
+                      cases hRest :
+                          parseStmtsF fuel rest₁ with
+                      | none => simp [hRest] at h
+                      | some q =>
+                          obtain ⟨stmts₁, rest₂⟩ := q
+                          simp only [hRest] at h
+                          injection h with h
+                          obtain ⟨rfl, rfl⟩ :=
+                            Prod.mk.inj h
+                          obtain ⟨hlen₂, hsuf₂⟩ :=
+                            ihStmts rest₁ stmts₁ rest₂ hRest
+                          exact ⟨by omega,
+                            hsuf₂.trans hsuf₁⟩
+                · intro hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+            | charLit n =>
+                rw [parseStmtsF.eq_5] at h
+                · cases hStmt :
+                      parseStmtF fuel
+                        (FrontTok.charLit n :: toks) with
+                  | none => simp [hStmt] at h
+                  | some p =>
+                      obtain ⟨stmt₁, rest₁⟩ := p
+                      simp only [hStmt] at h
+                      obtain ⟨hlen₁, hsuf₁⟩ :=
+                        ihStmt _ stmt₁ rest₁ hStmt
+                      cases hRest :
+                          parseStmtsF fuel rest₁ with
+                      | none => simp [hRest] at h
+                      | some q =>
+                          obtain ⟨stmts₁, rest₂⟩ := q
+                          simp only [hRest] at h
+                          injection h with h
+                          obtain ⟨rfl, rfl⟩ :=
+                            Prod.mk.inj h
+                          obtain ⟨hlen₂, hsuf₂⟩ :=
+                            ihStmts rest₁ stmts₁ rest₂ hRest
+                          exact ⟨by omega,
+                            hsuf₂.trans hsuf₁⟩
+                · intro hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+            | link =>
+                rw [parseStmtsF.eq_5] at h
+                · cases hStmt :
+                      parseStmtF fuel
+                        (FrontTok.link :: toks) with
+                  | none => simp [hStmt] at h
+                  | some p =>
+                      obtain ⟨stmt₁, rest₁⟩ := p
+                      simp only [hStmt] at h
+                      obtain ⟨hlen₁, hsuf₁⟩ :=
+                        ihStmt _ stmt₁ rest₁ hStmt
+                      cases hRest :
+                          parseStmtsF fuel rest₁ with
+                      | none => simp [hRest] at h
+                      | some q =>
+                          obtain ⟨stmts₁, rest₂⟩ := q
+                          simp only [hRest] at h
+                          injection h with h
+                          obtain ⟨rfl, rfl⟩ :=
+                            Prod.mk.inj h
+                          obtain ⟨hlen₂, hsuf₂⟩ :=
+                            ihStmts rest₁ stmts₁ rest₂ hRest
+                          exact ⟨by omega,
+                            hsuf₂.trans hsuf₁⟩
+                · intro hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+            | error c =>
+                rw [parseStmtsF.eq_5] at h
+                · cases hStmt :
+                      parseStmtF fuel
+                        (FrontTok.error c :: toks) with
+                  | none => simp [hStmt] at h
+                  | some p =>
+                      obtain ⟨stmt₁, rest₁⟩ := p
+                      simp only [hStmt] at h
+                      obtain ⟨hlen₁, hsuf₁⟩ :=
+                        ihStmt _ stmt₁ rest₁ hStmt
+                      cases hRest :
+                          parseStmtsF fuel rest₁ with
+                      | none => simp [hRest] at h
+                      | some q =>
+                          obtain ⟨stmts₁, rest₂⟩ := q
+                          simp only [hRest] at h
+                          injection h with h
+                          obtain ⟨rfl, rfl⟩ :=
+                            Prod.mk.inj h
+                          obtain ⟨hlen₂, hsuf₂⟩ :=
+                            ihStmts rest₁ stmts₁ rest₂ hRest
+                          exact ⟨by omega,
+                            hsuf₂.trans hsuf₁⟩
+                · intro hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+                · intro rest₁ hEq; simp at hEq
+      · -- block
+        intro toks stmts rest h
+        cases toks with
+        | nil =>
+            rw [parseBlockF.eq_3] at h
+            · cases h
+            · intro rest₁ hEq; simp at hEq
+        | cons t toks =>
+            cases t with
+            | op o =>
+                by_cases ho : o = "{"
+                · subst ho
+                  rw [parseBlockF.eq_2] at h
+                  cases hStmts :
+                      parseStmtsF fuel toks with
+                  | none => simp [hStmts] at h
+                  | some p =>
+                      obtain ⟨stmts₁, rest₁⟩ := p
+                      obtain ⟨hlen₁, hsuf₁⟩ :=
+                        ihStmts toks stmts₁ rest₁ hStmts
+                      cases rest₁ with
+                      | nil => simp [hStmts] at h
+                      | cons t₂ rest₂ =>
+                          cases t₂ with
+                          | op o₂ =>
+                              by_cases ho₂ : o₂ = "}"
+                              · subst ho₂
+                                simp only [hStmts] at h
+                                injection h with h
+                                obtain ⟨rfl, rfl⟩ :=
+                                  Prod.mk.inj h
+                                have hSufR :
+                                    TokSuffix rest₂
+                                      (FrontTok.op "}" ::
+                                        rest₂) :=
+                                  ⟨[FrontTok.op "}"], rfl⟩
+                                exact ⟨by
+                                  simp only
+                                    [List.length_cons]
+                                    at hlen₁ ⊢
+                                  omega,
+                                  (hSufR.trans
+                                    hsuf₁).cons⟩
+                              · simp [hStmts, ho₂] at h
+                          | ident s => simp [hStmts] at h
+                          | keyword s => simp [hStmts] at h
+                          | intLit s sfx =>
+                              simp [hStmts] at h
+                          | floatLit s sfx =>
+                              simp [hStmts] at h
+                          | stringLit s => simp [hStmts] at h
+                          | fstringLit s =>
+                              simp [hStmts] at h
+                          | charLit n => simp [hStmts] at h
+                          | link => simp [hStmts] at h
+                          | error c => simp [hStmts] at h
+                          | eof => simp [hStmts] at h
+                · rw [parseBlockF.eq_3] at h
+                  · cases h
+                  · intro rest₁ hEq
+                    injection hEq with hEq _
+                    injection hEq with hEq
+                    exact ho hEq
+            | ident s =>
+                rw [parseBlockF.eq_3] at h
+                · cases h
+                · intro rest₁ hEq; simp at hEq
+            | keyword s =>
+                rw [parseBlockF.eq_3] at h
+                · cases h
+                · intro rest₁ hEq; simp at hEq
+            | intLit s sfx =>
+                rw [parseBlockF.eq_3] at h
+                · cases h
+                · intro rest₁ hEq; simp at hEq
+            | floatLit s sfx =>
+                rw [parseBlockF.eq_3] at h
+                · cases h
+                · intro rest₁ hEq; simp at hEq
+            | stringLit s =>
+                rw [parseBlockF.eq_3] at h
+                · cases h
+                · intro rest₁ hEq; simp at hEq
+            | fstringLit s =>
+                rw [parseBlockF.eq_3] at h
+                · cases h
+                · intro rest₁ hEq; simp at hEq
+            | charLit n =>
+                rw [parseBlockF.eq_3] at h
+                · cases h
+                · intro rest₁ hEq; simp at hEq
+            | link =>
+                rw [parseBlockF.eq_3] at h
+                · cases h
+                · intro rest₁ hEq; simp at hEq
+            | error c =>
+                rw [parseBlockF.eq_3] at h
+                · cases h
+                · intro rest₁ hEq; simp at hEq
+            | eof =>
+                rw [parseBlockF.eq_3] at h
+                · cases h
+                · intro rest₁ hEq; simp at hEq
+
+/-- Every successful statement parse strictly advances. -/
+theorem parseStmtF_progress {fuel : Nat}
+    {toks : List FrontTok} {stmt : FrontStmt}
+    {rest : List FrontTok}
+    (h : parseStmtF fuel toks = some (stmt, rest)) :
+    rest.length < toks.length ∧ TokSuffix rest toks :=
+  (parseStmt_progress_aux fuel).1 toks stmt rest h
+
+/-- Every successful statement-list parse never goes
+    backwards, and stops only at `}`, EOF, or the end. -/
+theorem parseStmtsF_progress {fuel : Nat}
+    {toks : List FrontTok} {stmts : List FrontStmt}
+    {rest : List FrontTok}
+    (h : parseStmtsF fuel toks = some (stmts, rest)) :
+    rest.length ≤ toks.length ∧ TokSuffix rest toks :=
+  (parseStmt_progress_aux fuel).2.1 toks stmts rest h
+
+/-- Every successful block parse strictly advances. -/
+theorem parseBlockF_progress {fuel : Nat}
+    {toks : List FrontTok} {stmts : List FrontStmt}
+    {rest : List FrontTok}
+    (h : parseBlockF fuel toks = some (stmts, rest)) :
+    rest.length < toks.length ∧ TokSuffix rest toks :=
+  (parseStmt_progress_aux fuel).2.2 toks stmts rest h
+
+/-- A successful type-name parse strictly advances. -/
+theorem parseTyName_progress {toks : List FrontTok}
+    {ty : String} {rest : List FrontTok}
+    (h : parseTyName toks = some (ty, rest)) :
+    rest.length < toks.length ∧ TokSuffix rest toks := by
+  cases toks with
+  | nil => simp [parseTyName] at h
+  | cons t toks =>
+      cases t with
+      | ident s =>
+          simp only [parseTyName] at h
+          injection h with h
+          obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+          exact ⟨by simp, ⟨[FrontTok.ident s], rfl⟩⟩
+      | keyword s =>
+          simp only [parseTyName] at h
+          injection h with h
+          obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+          exact ⟨by simp, ⟨[FrontTok.keyword s], rfl⟩⟩
+      | intLit s sfx =>
+          simp [parseTyName] at h
+      | floatLit s sfx =>
+          simp [parseTyName] at h
+      | stringLit s =>
+          simp [parseTyName] at h
+      | fstringLit s =>
+          simp [parseTyName] at h
+      | charLit n =>
+          simp [parseTyName] at h
+      | op o =>
+          simp [parseTyName] at h
+      | link  =>
+          simp [parseTyName] at h
+      | error c =>
+          simp [parseTyName] at h
+      | eof  =>
+          simp [parseTyName] at h
+
+/-- A successful mode/type parse strictly advances: the
+    qualifier, when present, and the type name are both
+    consumed. -/
+theorem parseModeTy_progress {toks : List FrontTok}
+    {mode ty : String} {rest : List FrontTok}
+    (h : parseModeTy toks = some (mode, ty, rest)) :
+    rest.length < toks.length ∧ TokSuffix rest toks := by
+  cases toks with
+  | nil =>
+      simp [parseModeTy, parseTyName] at h
+  | cons t toks =>
+      cases t with
+      | keyword k =>
+          by_cases hk : k = "own" ∨ k = "ref" ∨
+              k = "mut_ref"
+          · rcases hk with rfl | rfl | rfl <;>
+              · simp only [parseModeTy] at h
+                cases hTy : parseTyName toks with
+                | none => simp [hTy] at h
+                | some p =>
+                    obtain ⟨ty₁, rest₁⟩ := p
+                    simp only [hTy] at h
+                    injection h with h
+                    obtain ⟨rfl, rfl, rfl⟩ :=
+                      Prod.mk.inj h
+                    obtain ⟨hlen, hsuf⟩ :=
+                      parseTyName_progress hTy
+                    exact ⟨by
+                      simp only [List.length_cons]
+                      omega, hsuf.cons⟩
+          · have h1 : k ≠ "own" := fun e => hk (Or.inl e)
+            have h2 : k ≠ "ref" :=
+              fun e => hk (Or.inr (Or.inl e))
+            have h3 : k ≠ "mut_ref" :=
+              fun e => hk (Or.inr (Or.inr e))
+            simp [parseModeTy, h1, h2, h3, parseTyName] at h
+            obtain ⟨rfl, rfl, rfl⟩ := h
+            exact ⟨by simp, ⟨[FrontTok.keyword k], rfl⟩⟩
+      | ident s =>
+          simp only [parseModeTy] at h
+          cases hTy : parseTyName (FrontTok.ident s :: toks) with
+          | none => simp [hTy] at h
+          | some p =>
+              obtain ⟨ty₁, rest₁⟩ := p
+              simp only [hTy] at h
+              injection h with h
+              obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj h
+              exact parseTyName_progress hTy
+      | intLit s sfx =>
+          simp only [parseModeTy] at h
+          cases hTy : parseTyName (FrontTok.intLit s sfx :: toks) with
+          | none => simp [hTy] at h
+          | some p =>
+              obtain ⟨ty₁, rest₁⟩ := p
+              simp only [hTy] at h
+              injection h with h
+              obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj h
+              exact parseTyName_progress hTy
+      | floatLit s sfx =>
+          simp only [parseModeTy] at h
+          cases hTy : parseTyName (FrontTok.floatLit s sfx :: toks) with
+          | none => simp [hTy] at h
+          | some p =>
+              obtain ⟨ty₁, rest₁⟩ := p
+              simp only [hTy] at h
+              injection h with h
+              obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj h
+              exact parseTyName_progress hTy
+      | stringLit s =>
+          simp only [parseModeTy] at h
+          cases hTy : parseTyName (FrontTok.stringLit s :: toks) with
+          | none => simp [hTy] at h
+          | some p =>
+              obtain ⟨ty₁, rest₁⟩ := p
+              simp only [hTy] at h
+              injection h with h
+              obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj h
+              exact parseTyName_progress hTy
+      | fstringLit s =>
+          simp only [parseModeTy] at h
+          cases hTy : parseTyName (FrontTok.fstringLit s :: toks) with
+          | none => simp [hTy] at h
+          | some p =>
+              obtain ⟨ty₁, rest₁⟩ := p
+              simp only [hTy] at h
+              injection h with h
+              obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj h
+              exact parseTyName_progress hTy
+      | charLit n =>
+          simp only [parseModeTy] at h
+          cases hTy : parseTyName (FrontTok.charLit n :: toks) with
+          | none => simp [hTy] at h
+          | some p =>
+              obtain ⟨ty₁, rest₁⟩ := p
+              simp only [hTy] at h
+              injection h with h
+              obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj h
+              exact parseTyName_progress hTy
+      | op o =>
+          simp only [parseModeTy] at h
+          cases hTy : parseTyName (FrontTok.op o :: toks) with
+          | none => simp [hTy] at h
+          | some p =>
+              obtain ⟨ty₁, rest₁⟩ := p
+              simp only [hTy] at h
+              injection h with h
+              obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj h
+              exact parseTyName_progress hTy
+      | link  =>
+          simp only [parseModeTy] at h
+          cases hTy : parseTyName (FrontTok.link :: toks) with
+          | none => simp [hTy] at h
+          | some p =>
+              obtain ⟨ty₁, rest₁⟩ := p
+              simp only [hTy] at h
+              injection h with h
+              obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj h
+              exact parseTyName_progress hTy
+      | error c =>
+          simp only [parseModeTy] at h
+          cases hTy : parseTyName (FrontTok.error c :: toks) with
+          | none => simp [hTy] at h
+          | some p =>
+              obtain ⟨ty₁, rest₁⟩ := p
+              simp only [hTy] at h
+              injection h with h
+              obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj h
+              exact parseTyName_progress hTy
+      | eof  =>
+          simp only [parseModeTy] at h
+          cases hTy : parseTyName (FrontTok.eof :: toks) with
+          | none => simp [hTy] at h
+          | some p =>
+              obtain ⟨ty₁, rest₁⟩ := p
+              simp only [hTy] at h
+              injection h with h
+              obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj h
+              exact parseTyName_progress hTy
+
+/-- Parameter-list progress, by fuel induction: success
+    never goes backwards and the remainder is a suffix.
+    The closing parenthesis is always consumed, so the
+    caller sees strict progress overall. -/
+theorem parseParams_progress_aux : ∀ fuel : Nat,
+    ∀ (toks : List FrontTok) (params : List FrontParam)
+      (rest : List FrontTok),
+    parseParamsF fuel toks = some (params, rest) →
+    rest.length ≤ toks.length ∧ TokSuffix rest toks := by
+  intro fuel
+  induction fuel with
+  | zero => intro toks params rest h; simp [parseParamsF] at h
+  | succ fuel ih =>
+      intro toks params rest h
+      cases toks with
+      | nil =>
+          rw [parseParamsF.eq_4] at h
+          · cases h
+          · intro rest₁ hEq; simp at hEq
+          · intro name rest₁ hEq; simp at hEq
+      | cons t toks =>
+          cases t with
+          | op o =>
+              by_cases ho : o = ")"
+              · subst ho
+                rw [parseParamsF.eq_2] at h
+                injection h with h
+                obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                exact ⟨by simp, ⟨[FrontTok.op ")"], rfl⟩⟩
+              · rw [parseParamsF.eq_4] at h
+                · cases h
+                · intro rest₁ hEq
+                  injection hEq with hEq _
+                  injection hEq with hEq
+                  exact ho hEq
+                · intro name rest₁ hEq; simp at hEq
+          | ident name =>
+              cases toks with
+              | nil =>
+                  rw [parseParamsF.eq_4] at h
+                  · cases h
+                  · intro rest₁ hEq; simp at hEq
+                  · intro name₁ rest₁ hEq; simp at hEq
+              | cons t₂ toks₂ =>
+                  cases t₂ with
+                  | op o =>
+                      by_cases ho : o = ":"
+                      · subst ho
+                        rw [parseParamsF.eq_3] at h
+                        cases hMode : parseModeTy toks₂ with
+                        | none => simp [hMode] at h
+                        | some p =>
+                            obtain ⟨mode, ty, rest₁⟩ := p
+                            obtain ⟨hlenM, hsufM⟩ :=
+                              parseModeTy_progress hMode
+                            cases rest₁ with
+                            | nil => simp [hMode] at h
+                            | cons t₃ rest₂ =>
+                                cases t₃ with
+                                | op o₃ =>
+                                    by_cases ho₃ :
+                                        o₃ = "," ∨ o₃ = ")"
+                                    · rcases ho₃ with rfl | rfl
+                                      · simp only [hMode] at h
+                                        cases hRest :
+                                            parseParamsF fuel
+                                              rest₂ with
+                                        | none =>
+                                            simp [hRest] at h
+                                        | some q =>
+                                            obtain ⟨params₁,
+                                              rest₃⟩ := q
+                                            simp only [hRest]
+                                              at h
+                                            injection h with h
+                                            obtain ⟨rfl, rfl⟩ :=
+                                              Prod.mk.inj h
+                                            obtain ⟨hlen₂,
+                                              hsuf₂⟩ :=
+                                              ih rest₂ params₁
+                                                rest₃ hRest
+                                            have hSufComma :
+                                                TokSuffix rest₂
+                                                  (FrontTok.op
+                                                    "," ::
+                                                    rest₂) :=
+                                              ⟨[FrontTok.op
+                                                ","], rfl⟩
+                                            exact ⟨by
+                                              simp only
+                                                [List.length_cons]
+                                                at hlenM ⊢
+                                              omega,
+                                              ((hsuf₂.trans
+                                                hSufComma).trans
+                                                hsufM).cons.cons⟩
+                                      · simp only [hMode] at h
+                                        injection h with h
+                                        obtain ⟨rfl, rfl⟩ :=
+                                          Prod.mk.inj h
+                                        have hSufParen :
+                                            TokSuffix rest₂
+                                              (FrontTok.op ")" ::
+                                                rest₂) :=
+                                          ⟨[FrontTok.op ")"],
+                                            rfl⟩
+                                        exact ⟨by
+                                          simp only
+                                            [List.length_cons]
+                                            at hlenM ⊢
+                                          omega,
+                                          (hSufParen.trans
+                                            hsufM).cons.cons⟩
+                                    · have h1 : o₃ ≠ "," :=
+                                        fun e =>
+                                          ho₃ (Or.inl e)
+                                      have h2 : o₃ ≠ ")" :=
+                                        fun e =>
+                                          ho₃ (Or.inr e)
+                                      simp [hMode, h1, h2]
+                                        at h
+                                | ident s => simp [hMode] at h
+                                | keyword s =>
+                                    simp [hMode] at h
+                                | intLit s sfx =>
+                                    simp [hMode] at h
+                                | floatLit s sfx =>
+                                    simp [hMode] at h
+                                | stringLit s =>
+                                    simp [hMode] at h
+                                | fstringLit s =>
+                                    simp [hMode] at h
+                                | charLit n =>
+                                    simp [hMode] at h
+                                | link => simp [hMode] at h
+                                | error c => simp [hMode] at h
+                                | eof => simp [hMode] at h
+                      · rw [parseParamsF.eq_4] at h
+                        · cases h
+                        · intro rest₁ hEq; simp at hEq
+                        · intro name₁ rest₁ hEq
+                          injection hEq with _ hEq
+                          injection hEq with hEq _
+                          injection hEq with hEq
+                          exact ho hEq
+                  | ident s =>
+                      rw [parseParamsF.eq_4] at h
+                      · cases h
+                      · intro rest₁ hEq; simp at hEq
+                      · intro name₁ rest₁ hEq; simp at hEq
+                  | keyword s =>
+                      rw [parseParamsF.eq_4] at h
+                      · cases h
+                      · intro rest₁ hEq; simp at hEq
+                      · intro name₁ rest₁ hEq; simp at hEq
+                  | intLit s sfx =>
+                      rw [parseParamsF.eq_4] at h
+                      · cases h
+                      · intro rest₁ hEq; simp at hEq
+                      · intro name₁ rest₁ hEq; simp at hEq
+                  | floatLit s sfx =>
+                      rw [parseParamsF.eq_4] at h
+                      · cases h
+                      · intro rest₁ hEq; simp at hEq
+                      · intro name₁ rest₁ hEq; simp at hEq
+                  | stringLit s =>
+                      rw [parseParamsF.eq_4] at h
+                      · cases h
+                      · intro rest₁ hEq; simp at hEq
+                      · intro name₁ rest₁ hEq; simp at hEq
+                  | fstringLit s =>
+                      rw [parseParamsF.eq_4] at h
+                      · cases h
+                      · intro rest₁ hEq; simp at hEq
+                      · intro name₁ rest₁ hEq; simp at hEq
+                  | charLit n =>
+                      rw [parseParamsF.eq_4] at h
+                      · cases h
+                      · intro rest₁ hEq; simp at hEq
+                      · intro name₁ rest₁ hEq; simp at hEq
+                  | link  =>
+                      rw [parseParamsF.eq_4] at h
+                      · cases h
+                      · intro rest₁ hEq; simp at hEq
+                      · intro name₁ rest₁ hEq; simp at hEq
+                  | error c =>
+                      rw [parseParamsF.eq_4] at h
+                      · cases h
+                      · intro rest₁ hEq; simp at hEq
+                      · intro name₁ rest₁ hEq; simp at hEq
+                  | eof  =>
+                      rw [parseParamsF.eq_4] at h
+                      · cases h
+                      · intro rest₁ hEq; simp at hEq
+                      · intro name₁ rest₁ hEq; simp at hEq
+          | keyword s =>
+              rw [parseParamsF.eq_4] at h
+              · cases h
+              · intro rest₁ hEq; simp at hEq
+              · intro name₁ rest₁ hEq; simp at hEq
+          | intLit s sfx =>
+              rw [parseParamsF.eq_4] at h
+              · cases h
+              · intro rest₁ hEq; simp at hEq
+              · intro name₁ rest₁ hEq; simp at hEq
+          | floatLit s sfx =>
+              rw [parseParamsF.eq_4] at h
+              · cases h
+              · intro rest₁ hEq; simp at hEq
+              · intro name₁ rest₁ hEq; simp at hEq
+          | stringLit s =>
+              rw [parseParamsF.eq_4] at h
+              · cases h
+              · intro rest₁ hEq; simp at hEq
+              · intro name₁ rest₁ hEq; simp at hEq
+          | fstringLit s =>
+              rw [parseParamsF.eq_4] at h
+              · cases h
+              · intro rest₁ hEq; simp at hEq
+              · intro name₁ rest₁ hEq; simp at hEq
+          | charLit n =>
+              rw [parseParamsF.eq_4] at h
+              · cases h
+              · intro rest₁ hEq; simp at hEq
+              · intro name₁ rest₁ hEq; simp at hEq
+          | link  =>
+              rw [parseParamsF.eq_4] at h
+              · cases h
+              · intro rest₁ hEq; simp at hEq
+              · intro name₁ rest₁ hEq; simp at hEq
+          | error c =>
+              rw [parseParamsF.eq_4] at h
+              · cases h
+              · intro rest₁ hEq; simp at hEq
+              · intro name₁ rest₁ hEq; simp at hEq
+          | eof  =>
+              rw [parseParamsF.eq_4] at h
+              · cases h
+              · intro rest₁ hEq; simp at hEq
+              · intro name₁ rest₁ hEq; simp at hEq
+
+theorem parseParamsF_progress {fuel : Nat}
+    {toks : List FrontTok} {params : List FrontParam}
+    {rest : List FrontTok}
+    (h : parseParamsF fuel toks = some (params, rest)) :
+    rest.length ≤ toks.length ∧ TokSuffix rest toks :=
+  parseParams_progress_aux fuel toks params rest h
+
+
+/-- Every successful declaration parse strictly
+    advances: `pulse`, name, `(`, parameters, optional
+    return type, and the block body are all consumed. -/
+theorem parseDeclF_progress {fuel : Nat}
+    {toks : List FrontTok} {decl : FrontDecl}
+    {rest : List FrontTok}
+    (h : parseDeclF fuel toks = some (decl, rest)) :
+    rest.length < toks.length ∧ TokSuffix rest toks := by
+  cases fuel with
+  | zero => simp [parseDeclF] at h
+  | succ fuel =>
+      cases toks with
+      | nil =>
+          rw [parseDeclF.eq_3] at h
+          · cases h
+          · intro name rest₁ hEq; simp at hEq
+      | cons t toks =>
+          cases t with
+          | keyword k =>
+              by_cases hk : k = "pulse"
+              · subst hk
+                cases toks with
+                | nil =>
+                    rw [parseDeclF.eq_3] at h
+                    · cases h
+                    · intro name rest₁ hEq; simp at hEq
+                | cons t₂ toks₂ =>
+                    cases t₂ with
+                    | ident name =>
+                        cases toks₂ with
+                        | nil =>
+                            rw [parseDeclF.eq_3] at h
+                            · cases h
+                            · intro name₁ rest₁ hEq
+                              simp at hEq
+                        | cons t₃ toks₃ =>
+                            cases t₃ with
+                            | op o =>
+                                by_cases ho : o = "("
+                                · subst ho
+
+                                  rw [parseDeclF.eq_2] at h
+                                  cases hParams :
+                                      parseParamsF fuel toks₃ with
+                                  | none => simp [hParams] at h
+                                  | some p =>
+                                      obtain ⟨params, rest₁⟩ := p
+                                      obtain ⟨hlenP, hsufP⟩ :=
+                                        parseParamsF_progress hParams
+                                      cases rest₁ with
+                                      | nil =>
+                                          have hBlockNil :
+                                              parseBlockF fuel [] =
+                                                none := by
+                                            cases fuel <;>
+                                              simp [parseBlockF]
+                                          simp [hParams, hBlockNil]
+                                            at h
+                                      | cons t₄ rest₂ =>
+                                          cases t₄ with
+                                          | op o₄ =>
+                                              by_cases ho₄ : o₄ = "->"
+                                              · subst ho₄
+                                                simp only [hParams] at h
+                                                cases hMode :
+                                                    parseModeTy rest₂ with
+                                                | none =>
+                                                    simp [hMode] at h
+                                                | some q =>
+                                                    obtain ⟨retMode, retTy,
+                                                      rest₃⟩ := q
+                                                    simp only [hMode] at h
+                                                    obtain ⟨hlenM,
+                                                      hsufM⟩ :=
+                                                      parseModeTy_progress
+                                                        hMode
+                                                    cases hBlock :
+                                                        parseBlockF fuel
+                                                          rest₃ with
+                                                    | none =>
+                                                        simp [hBlock] at h
+                                                    | some r =>
+                                                        obtain ⟨body,
+                                                          rest₄⟩ := r
+                                                        simp only [hBlock]
+                                                          at h
+                                                        injection h with h
+                                                        obtain ⟨rfl, rfl⟩ :=
+                                                          Prod.mk.inj h
+                                                        obtain ⟨hlenB,
+                                                          hsufB⟩ :=
+                                                          parseBlockF_progress
+                                                            hBlock
+                                                        have hSufArrow :
+                                                            TokSuffix rest₂
+                                                              (FrontTok.op
+                                                                "->" ::
+                                                                rest₂) :=
+                                                          ⟨[FrontTok.op
+                                                            "->"], rfl⟩
+                                                        exact ⟨by
+                                                          simp only
+                                                            [List.length_cons]
+                                                            at hlenP hlenM
+                                                              hlenB ⊢
+                                                          omega,
+                                                          (((hsufB.trans
+                                                            hsufM).trans
+                                                            hSufArrow).trans
+                                                            hsufP).cons.cons.cons⟩
+                                              · cases hBlock :
+                                                    parseBlockF fuel
+                                                      (FrontTok.op o₄ ::
+                                                        rest₂) with
+                                                | none =>
+                                                    simp [hParams, ho₄,
+                                                      hBlock] at h
+                                                | some r =>
+                                                    obtain ⟨body, rest₃⟩ := r
+                                                    simp [hParams, ho₄,
+                                                      hBlock] at h
+                                                    obtain ⟨rfl, rfl⟩ := h
+                                                    obtain ⟨hlenB, hsufB⟩ :=
+                                                      parseBlockF_progress
+                                                        hBlock
+                                                    exact ⟨by
+                                                      simp only
+                                                        [List.length_cons]
+                                                        at hlenP hlenB ⊢
+                                                      omega,
+                                                      (hsufB.trans
+                                                        hsufP).cons.cons.cons⟩
+                                          | ident s =>
+                                              simp only [hParams] at h
+                                              cases hBlock :
+                                                  parseBlockF fuel
+                                                    (FrontTok.ident s ::
+                                                      rest₂) with
+                                              | none => simp [hBlock] at h
+                                              | some r =>
+                                                  obtain ⟨body, rest₃⟩ := r
+                                                  simp only [hBlock] at h
+                                                  injection h with h
+                                                  obtain ⟨rfl, rfl⟩ :=
+                                                    Prod.mk.inj h
+                                                  obtain ⟨hlenB, hsufB⟩ :=
+                                                    parseBlockF_progress
+                                                      hBlock
+                                                  exact ⟨by
+                                                    simp only
+                                                      [List.length_cons]
+                                                      at hlenP hlenB ⊢
+                                                    omega,
+                                                    (hsufB.trans
+                                                      hsufP).cons.cons.cons⟩
+                                          | keyword s =>
+                                              simp only [hParams] at h
+                                              cases hBlock :
+                                                  parseBlockF fuel
+                                                    (FrontTok.keyword s ::
+                                                      rest₂) with
+                                              | none => simp [hBlock] at h
+                                              | some r =>
+                                                  obtain ⟨body, rest₃⟩ := r
+                                                  simp only [hBlock] at h
+                                                  injection h with h
+                                                  obtain ⟨rfl, rfl⟩ :=
+                                                    Prod.mk.inj h
+                                                  obtain ⟨hlenB, hsufB⟩ :=
+                                                    parseBlockF_progress
+                                                      hBlock
+                                                  exact ⟨by
+                                                    simp only
+                                                      [List.length_cons]
+                                                      at hlenP hlenB ⊢
+                                                    omega,
+                                                    (hsufB.trans
+                                                      hsufP).cons.cons.cons⟩
+                                          | intLit s sfx =>
+                                              simp only [hParams] at h
+                                              cases hBlock :
+                                                  parseBlockF fuel
+                                                    (FrontTok.intLit s sfx ::
+                                                      rest₂) with
+                                              | none => simp [hBlock] at h
+                                              | some r =>
+                                                  obtain ⟨body, rest₃⟩ := r
+                                                  simp only [hBlock] at h
+                                                  injection h with h
+                                                  obtain ⟨rfl, rfl⟩ :=
+                                                    Prod.mk.inj h
+                                                  obtain ⟨hlenB, hsufB⟩ :=
+                                                    parseBlockF_progress
+                                                      hBlock
+                                                  exact ⟨by
+                                                    simp only
+                                                      [List.length_cons]
+                                                      at hlenP hlenB ⊢
+                                                    omega,
+                                                    (hsufB.trans
+                                                      hsufP).cons.cons.cons⟩
+                                          | floatLit s sfx =>
+                                              simp only [hParams] at h
+                                              cases hBlock :
+                                                  parseBlockF fuel
+                                                    (FrontTok.floatLit s sfx ::
+                                                      rest₂) with
+                                              | none => simp [hBlock] at h
+                                              | some r =>
+                                                  obtain ⟨body, rest₃⟩ := r
+                                                  simp only [hBlock] at h
+                                                  injection h with h
+                                                  obtain ⟨rfl, rfl⟩ :=
+                                                    Prod.mk.inj h
+                                                  obtain ⟨hlenB, hsufB⟩ :=
+                                                    parseBlockF_progress
+                                                      hBlock
+                                                  exact ⟨by
+                                                    simp only
+                                                      [List.length_cons]
+                                                      at hlenP hlenB ⊢
+                                                    omega,
+                                                    (hsufB.trans
+                                                      hsufP).cons.cons.cons⟩
+                                          | stringLit s =>
+                                              simp only [hParams] at h
+                                              cases hBlock :
+                                                  parseBlockF fuel
+                                                    (FrontTok.stringLit s ::
+                                                      rest₂) with
+                                              | none => simp [hBlock] at h
+                                              | some r =>
+                                                  obtain ⟨body, rest₃⟩ := r
+                                                  simp only [hBlock] at h
+                                                  injection h with h
+                                                  obtain ⟨rfl, rfl⟩ :=
+                                                    Prod.mk.inj h
+                                                  obtain ⟨hlenB, hsufB⟩ :=
+                                                    parseBlockF_progress
+                                                      hBlock
+                                                  exact ⟨by
+                                                    simp only
+                                                      [List.length_cons]
+                                                      at hlenP hlenB ⊢
+                                                    omega,
+                                                    (hsufB.trans
+                                                      hsufP).cons.cons.cons⟩
+                                          | fstringLit s =>
+                                              simp only [hParams] at h
+                                              cases hBlock :
+                                                  parseBlockF fuel
+                                                    (FrontTok.fstringLit s ::
+                                                      rest₂) with
+                                              | none => simp [hBlock] at h
+                                              | some r =>
+                                                  obtain ⟨body, rest₃⟩ := r
+                                                  simp only [hBlock] at h
+                                                  injection h with h
+                                                  obtain ⟨rfl, rfl⟩ :=
+                                                    Prod.mk.inj h
+                                                  obtain ⟨hlenB, hsufB⟩ :=
+                                                    parseBlockF_progress
+                                                      hBlock
+                                                  exact ⟨by
+                                                    simp only
+                                                      [List.length_cons]
+                                                      at hlenP hlenB ⊢
+                                                    omega,
+                                                    (hsufB.trans
+                                                      hsufP).cons.cons.cons⟩
+                                          | charLit n =>
+                                              simp only [hParams] at h
+                                              cases hBlock :
+                                                  parseBlockF fuel
+                                                    (FrontTok.charLit n ::
+                                                      rest₂) with
+                                              | none => simp [hBlock] at h
+                                              | some r =>
+                                                  obtain ⟨body, rest₃⟩ := r
+                                                  simp only [hBlock] at h
+                                                  injection h with h
+                                                  obtain ⟨rfl, rfl⟩ :=
+                                                    Prod.mk.inj h
+                                                  obtain ⟨hlenB, hsufB⟩ :=
+                                                    parseBlockF_progress
+                                                      hBlock
+                                                  exact ⟨by
+                                                    simp only
+                                                      [List.length_cons]
+                                                      at hlenP hlenB ⊢
+                                                    omega,
+                                                    (hsufB.trans
+                                                      hsufP).cons.cons.cons⟩
+                                          | link =>
+                                              simp only [hParams] at h
+                                              cases hBlock :
+                                                  parseBlockF fuel
+                                                    (FrontTok.link ::
+                                                      rest₂) with
+                                              | none => simp [hBlock] at h
+                                              | some r =>
+                                                  obtain ⟨body, rest₃⟩ := r
+                                                  simp only [hBlock] at h
+                                                  injection h with h
+                                                  obtain ⟨rfl, rfl⟩ :=
+                                                    Prod.mk.inj h
+                                                  obtain ⟨hlenB, hsufB⟩ :=
+                                                    parseBlockF_progress
+                                                      hBlock
+                                                  exact ⟨by
+                                                    simp only
+                                                      [List.length_cons]
+                                                      at hlenP hlenB ⊢
+                                                    omega,
+                                                    (hsufB.trans
+                                                      hsufP).cons.cons.cons⟩
+                                          | error c =>
+                                              simp only [hParams] at h
+                                              cases hBlock :
+                                                  parseBlockF fuel
+                                                    (FrontTok.error c ::
+                                                      rest₂) with
+                                              | none => simp [hBlock] at h
+                                              | some r =>
+                                                  obtain ⟨body, rest₃⟩ := r
+                                                  simp only [hBlock] at h
+                                                  injection h with h
+                                                  obtain ⟨rfl, rfl⟩ :=
+                                                    Prod.mk.inj h
+                                                  obtain ⟨hlenB, hsufB⟩ :=
+                                                    parseBlockF_progress
+                                                      hBlock
+                                                  exact ⟨by
+                                                    simp only
+                                                      [List.length_cons]
+                                                      at hlenP hlenB ⊢
+                                                    omega,
+                                                    (hsufB.trans
+                                                      hsufP).cons.cons.cons⟩
+                                          | eof =>
+                                              simp only [hParams] at h
+                                              cases hBlock :
+                                                  parseBlockF fuel
+                                                    (FrontTok.eof ::
+                                                      rest₂) with
+                                              | none => simp [hBlock] at h
+                                              | some r =>
+                                                  obtain ⟨body, rest₃⟩ := r
+                                                  simp only [hBlock] at h
+                                                  injection h with h
+                                                  obtain ⟨rfl, rfl⟩ :=
+                                                    Prod.mk.inj h
+                                                  obtain ⟨hlenB, hsufB⟩ :=
+                                                    parseBlockF_progress
+                                                      hBlock
+                                                  exact ⟨by
+                                                    simp only
+                                                      [List.length_cons]
+                                                      at hlenP hlenB ⊢
+                                                    omega,
+                                                    (hsufB.trans
+                                                      hsufP).cons.cons.cons⟩
+                                · rw [parseDeclF.eq_3] at h
+                                  · cases h
+                                  · intro name₁ rest₁ hEq
+                                    injection hEq with _ hEq
+                                    injection hEq with _ hEq
+                                    injection hEq with hEq _
+                                    injection hEq with hEq
+                                    exact ho hEq
+                            | ident s =>
+                                rw [parseDeclF.eq_3] at h
+                                · cases h
+                                · intro name₁ rest₁ hEq
+                                  simp at hEq
+                            | keyword s =>
+                                rw [parseDeclF.eq_3] at h
+                                · cases h
+                                · intro name₁ rest₁ hEq
+                                  simp at hEq
+                            | intLit s sfx =>
+                                rw [parseDeclF.eq_3] at h
+                                · cases h
+                                · intro name₁ rest₁ hEq
+                                  simp at hEq
+                            | floatLit s sfx =>
+                                rw [parseDeclF.eq_3] at h
+                                · cases h
+                                · intro name₁ rest₁ hEq
+                                  simp at hEq
+                            | stringLit s =>
+                                rw [parseDeclF.eq_3] at h
+                                · cases h
+                                · intro name₁ rest₁ hEq
+                                  simp at hEq
+                            | fstringLit s =>
+                                rw [parseDeclF.eq_3] at h
+                                · cases h
+                                · intro name₁ rest₁ hEq
+                                  simp at hEq
+                            | charLit n =>
+                                rw [parseDeclF.eq_3] at h
+                                · cases h
+                                · intro name₁ rest₁ hEq
+                                  simp at hEq
+                            | link  =>
+                                rw [parseDeclF.eq_3] at h
+                                · cases h
+                                · intro name₁ rest₁ hEq
+                                  simp at hEq
+                            | error c =>
+                                rw [parseDeclF.eq_3] at h
+                                · cases h
+                                · intro name₁ rest₁ hEq
+                                  simp at hEq
+                            | eof  =>
+                                rw [parseDeclF.eq_3] at h
+                                · cases h
+                                · intro name₁ rest₁ hEq
+                                  simp at hEq
+                    | keyword s =>
+                        rw [parseDeclF.eq_3] at h
+                        · cases h
+                        · intro name₁ rest₁ hEq; simp at hEq
+                    | intLit s sfx =>
+                        rw [parseDeclF.eq_3] at h
+                        · cases h
+                        · intro name₁ rest₁ hEq; simp at hEq
+                    | floatLit s sfx =>
+                        rw [parseDeclF.eq_3] at h
+                        · cases h
+                        · intro name₁ rest₁ hEq; simp at hEq
+                    | stringLit s =>
+                        rw [parseDeclF.eq_3] at h
+                        · cases h
+                        · intro name₁ rest₁ hEq; simp at hEq
+                    | fstringLit s =>
+                        rw [parseDeclF.eq_3] at h
+                        · cases h
+                        · intro name₁ rest₁ hEq; simp at hEq
+                    | charLit n =>
+                        rw [parseDeclF.eq_3] at h
+                        · cases h
+                        · intro name₁ rest₁ hEq; simp at hEq
+                    | op o =>
+                        rw [parseDeclF.eq_3] at h
+                        · cases h
+                        · intro name₁ rest₁ hEq; simp at hEq
+                    | link  =>
+                        rw [parseDeclF.eq_3] at h
+                        · cases h
+                        · intro name₁ rest₁ hEq; simp at hEq
+                    | error c =>
+                        rw [parseDeclF.eq_3] at h
+                        · cases h
+                        · intro name₁ rest₁ hEq; simp at hEq
+                    | eof  =>
+                        rw [parseDeclF.eq_3] at h
+                        · cases h
+                        · intro name₁ rest₁ hEq; simp at hEq
+              · rw [parseDeclF.eq_3] at h
+                · cases h
+                · intro name rest₁ hEq
+                  injection hEq with hEq _
+                  injection hEq with hEq
+                  exact hk hEq
+          | ident s =>
+              rw [parseDeclF.eq_3] at h
+              · cases h
+              · intro name rest₁ hEq; simp at hEq
+          | intLit s sfx =>
+              rw [parseDeclF.eq_3] at h
+              · cases h
+              · intro name rest₁ hEq; simp at hEq
+          | floatLit s sfx =>
+              rw [parseDeclF.eq_3] at h
+              · cases h
+              · intro name rest₁ hEq; simp at hEq
+          | stringLit s =>
+              rw [parseDeclF.eq_3] at h
+              · cases h
+              · intro name rest₁ hEq; simp at hEq
+          | fstringLit s =>
+              rw [parseDeclF.eq_3] at h
+              · cases h
+              · intro name rest₁ hEq; simp at hEq
+          | charLit n =>
+              rw [parseDeclF.eq_3] at h
+              · cases h
+              · intro name rest₁ hEq; simp at hEq
+          | op o =>
+              rw [parseDeclF.eq_3] at h
+              · cases h
+              · intro name rest₁ hEq; simp at hEq
+          | link  =>
+              rw [parseDeclF.eq_3] at h
+              · cases h
+              · intro name rest₁ hEq; simp at hEq
+          | error c =>
+              rw [parseDeclF.eq_3] at h
+              · cases h
+              · intro name rest₁ hEq; simp at hEq
+          | eof  =>
+              rw [parseDeclF.eq_3] at h
+              · cases h
+              · intro name rest₁ hEq; simp at hEq
+
+/-- Declaration-list progress, by fuel induction: success
+    never goes backwards, the remainder is a suffix, and
+    each declaration consumed strictly advances, so the
+    list loop cannot spin on one declaration.  It stops
+    only at the end or at the EOF sentinel. -/
+theorem parseDecls_progress_aux : ∀ fuel : Nat,
+    ∀ (toks : List FrontTok) (decls : List FrontDecl)
+      (rest : List FrontTok),
+    parseDeclsF fuel toks = some (decls, rest) →
+    rest.length ≤ toks.length ∧ TokSuffix rest toks := by
+  intro fuel
+  induction fuel with
+  | zero => intro toks decls rest h; simp [parseDeclsF] at h
+  | succ fuel ih =>
+      intro toks decls rest h
+      cases toks with
+      | nil =>
+          rw [parseDeclsF.eq_2] at h
+          injection h with h
+          obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+          exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+      | cons t toks =>
+          cases t with
+          | eof =>
+              rw [parseDeclsF.eq_3] at h
+              injection h with h
+              obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+              exact ⟨Nat.le_refl _, ⟨[], rfl⟩⟩
+          | ident s =>
+              rw [parseDeclsF.eq_4] at h
+              · cases hDecl :
+                    parseDeclF fuel
+                      (FrontTok.ident s :: toks) with
+                | none => simp [hDecl] at h
+                | some p =>
+                    obtain ⟨decl₁, rest₁⟩ := p
+                    simp only [hDecl] at h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseDeclF_progress hDecl
+                    cases hRest :
+                        parseDeclsF fuel rest₁ with
+                    | none => simp [hRest] at h
+                    | some q =>
+                        obtain ⟨decls₁, rest₂⟩ := q
+                        simp only [hRest] at h
+                        injection h with h
+                        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                        obtain ⟨hlen₂, hsuf₂⟩ :=
+                          ih rest₁ decls₁ rest₂ hRest
+                        exact ⟨by omega, hsuf₂.trans hsuf₁⟩
+              · intro hEq; simp at hEq
+              · intro rest₁ hEq; simp at hEq
+          | keyword s =>
+              rw [parseDeclsF.eq_4] at h
+              · cases hDecl :
+                    parseDeclF fuel (FrontTok.keyword s :: toks) with
+                | none => simp [hDecl] at h
+                | some p =>
+                    obtain ⟨decl₁, rest₁⟩ := p
+                    simp only [hDecl] at h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseDeclF_progress hDecl
+                    cases hRest :
+                        parseDeclsF fuel rest₁ with
+                    | none => simp [hRest] at h
+                    | some q =>
+                        obtain ⟨decls₁, rest₂⟩ := q
+                        simp only [hRest] at h
+                        injection h with h
+                        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                        obtain ⟨hlen₂, hsuf₂⟩ :=
+                          ih rest₁ decls₁ rest₂ hRest
+                        exact ⟨by omega, hsuf₂.trans hsuf₁⟩
+              · intro hEq; simp at hEq
+              · intro rest₁ hEq; simp at hEq
+          | intLit s sfx =>
+              rw [parseDeclsF.eq_4] at h
+              · cases hDecl :
+                    parseDeclF fuel (FrontTok.intLit s sfx :: toks) with
+                | none => simp [hDecl] at h
+                | some p =>
+                    obtain ⟨decl₁, rest₁⟩ := p
+                    simp only [hDecl] at h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseDeclF_progress hDecl
+                    cases hRest :
+                        parseDeclsF fuel rest₁ with
+                    | none => simp [hRest] at h
+                    | some q =>
+                        obtain ⟨decls₁, rest₂⟩ := q
+                        simp only [hRest] at h
+                        injection h with h
+                        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                        obtain ⟨hlen₂, hsuf₂⟩ :=
+                          ih rest₁ decls₁ rest₂ hRest
+                        exact ⟨by omega, hsuf₂.trans hsuf₁⟩
+              · intro hEq; simp at hEq
+              · intro rest₁ hEq; simp at hEq
+          | floatLit s sfx =>
+              rw [parseDeclsF.eq_4] at h
+              · cases hDecl :
+                    parseDeclF fuel (FrontTok.floatLit s sfx :: toks) with
+                | none => simp [hDecl] at h
+                | some p =>
+                    obtain ⟨decl₁, rest₁⟩ := p
+                    simp only [hDecl] at h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseDeclF_progress hDecl
+                    cases hRest :
+                        parseDeclsF fuel rest₁ with
+                    | none => simp [hRest] at h
+                    | some q =>
+                        obtain ⟨decls₁, rest₂⟩ := q
+                        simp only [hRest] at h
+                        injection h with h
+                        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                        obtain ⟨hlen₂, hsuf₂⟩ :=
+                          ih rest₁ decls₁ rest₂ hRest
+                        exact ⟨by omega, hsuf₂.trans hsuf₁⟩
+              · intro hEq; simp at hEq
+              · intro rest₁ hEq; simp at hEq
+          | stringLit s =>
+              rw [parseDeclsF.eq_4] at h
+              · cases hDecl :
+                    parseDeclF fuel (FrontTok.stringLit s :: toks) with
+                | none => simp [hDecl] at h
+                | some p =>
+                    obtain ⟨decl₁, rest₁⟩ := p
+                    simp only [hDecl] at h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseDeclF_progress hDecl
+                    cases hRest :
+                        parseDeclsF fuel rest₁ with
+                    | none => simp [hRest] at h
+                    | some q =>
+                        obtain ⟨decls₁, rest₂⟩ := q
+                        simp only [hRest] at h
+                        injection h with h
+                        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                        obtain ⟨hlen₂, hsuf₂⟩ :=
+                          ih rest₁ decls₁ rest₂ hRest
+                        exact ⟨by omega, hsuf₂.trans hsuf₁⟩
+              · intro hEq; simp at hEq
+              · intro rest₁ hEq; simp at hEq
+          | fstringLit s =>
+              rw [parseDeclsF.eq_4] at h
+              · cases hDecl :
+                    parseDeclF fuel (FrontTok.fstringLit s :: toks) with
+                | none => simp [hDecl] at h
+                | some p =>
+                    obtain ⟨decl₁, rest₁⟩ := p
+                    simp only [hDecl] at h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseDeclF_progress hDecl
+                    cases hRest :
+                        parseDeclsF fuel rest₁ with
+                    | none => simp [hRest] at h
+                    | some q =>
+                        obtain ⟨decls₁, rest₂⟩ := q
+                        simp only [hRest] at h
+                        injection h with h
+                        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                        obtain ⟨hlen₂, hsuf₂⟩ :=
+                          ih rest₁ decls₁ rest₂ hRest
+                        exact ⟨by omega, hsuf₂.trans hsuf₁⟩
+              · intro hEq; simp at hEq
+              · intro rest₁ hEq; simp at hEq
+          | charLit n =>
+              rw [parseDeclsF.eq_4] at h
+              · cases hDecl :
+                    parseDeclF fuel (FrontTok.charLit n :: toks) with
+                | none => simp [hDecl] at h
+                | some p =>
+                    obtain ⟨decl₁, rest₁⟩ := p
+                    simp only [hDecl] at h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseDeclF_progress hDecl
+                    cases hRest :
+                        parseDeclsF fuel rest₁ with
+                    | none => simp [hRest] at h
+                    | some q =>
+                        obtain ⟨decls₁, rest₂⟩ := q
+                        simp only [hRest] at h
+                        injection h with h
+                        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                        obtain ⟨hlen₂, hsuf₂⟩ :=
+                          ih rest₁ decls₁ rest₂ hRest
+                        exact ⟨by omega, hsuf₂.trans hsuf₁⟩
+              · intro hEq; simp at hEq
+              · intro rest₁ hEq; simp at hEq
+          | op o =>
+              rw [parseDeclsF.eq_4] at h
+              · cases hDecl :
+                    parseDeclF fuel (FrontTok.op o :: toks) with
+                | none => simp [hDecl] at h
+                | some p =>
+                    obtain ⟨decl₁, rest₁⟩ := p
+                    simp only [hDecl] at h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseDeclF_progress hDecl
+                    cases hRest :
+                        parseDeclsF fuel rest₁ with
+                    | none => simp [hRest] at h
+                    | some q =>
+                        obtain ⟨decls₁, rest₂⟩ := q
+                        simp only [hRest] at h
+                        injection h with h
+                        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                        obtain ⟨hlen₂, hsuf₂⟩ :=
+                          ih rest₁ decls₁ rest₂ hRest
+                        exact ⟨by omega, hsuf₂.trans hsuf₁⟩
+              · intro hEq; simp at hEq
+              · intro rest₁ hEq; simp at hEq
+          | link  =>
+              rw [parseDeclsF.eq_4] at h
+              · cases hDecl :
+                    parseDeclF fuel (FrontTok.link :: toks) with
+                | none => simp [hDecl] at h
+                | some p =>
+                    obtain ⟨decl₁, rest₁⟩ := p
+                    simp only [hDecl] at h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseDeclF_progress hDecl
+                    cases hRest :
+                        parseDeclsF fuel rest₁ with
+                    | none => simp [hRest] at h
+                    | some q =>
+                        obtain ⟨decls₁, rest₂⟩ := q
+                        simp only [hRest] at h
+                        injection h with h
+                        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                        obtain ⟨hlen₂, hsuf₂⟩ :=
+                          ih rest₁ decls₁ rest₂ hRest
+                        exact ⟨by omega, hsuf₂.trans hsuf₁⟩
+              · intro hEq; simp at hEq
+              · intro rest₁ hEq; simp at hEq
+          | error c =>
+              rw [parseDeclsF.eq_4] at h
+              · cases hDecl :
+                    parseDeclF fuel (FrontTok.error c :: toks) with
+                | none => simp [hDecl] at h
+                | some p =>
+                    obtain ⟨decl₁, rest₁⟩ := p
+                    simp only [hDecl] at h
+                    obtain ⟨hlen₁, hsuf₁⟩ :=
+                      parseDeclF_progress hDecl
+                    cases hRest :
+                        parseDeclsF fuel rest₁ with
+                    | none => simp [hRest] at h
+                    | some q =>
+                        obtain ⟨decls₁, rest₂⟩ := q
+                        simp only [hRest] at h
+                        injection h with h
+                        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+                        obtain ⟨hlen₂, hsuf₂⟩ :=
+                          ih rest₁ decls₁ rest₂ hRest
+                        exact ⟨by omega, hsuf₂.trans hsuf₁⟩
+              · intro hEq; simp at hEq
+              · intro rest₁ hEq; simp at hEq
+
+theorem parseDeclsF_progress {fuel : Nat}
+    {toks : List FrontTok} {decls : List FrontDecl}
+    {rest : List FrontTok}
+    (h : parseDeclsF fuel toks = some (decls, rest)) :
+    rest.length ≤ toks.length ∧ TokSuffix rest toks :=
+  parseDecls_progress_aux fuel toks decls rest h
+
+/-- The parser-progress statement for the whole modelled
+    fragment, in one place: on every token list, every
+    successful expression, statement, block, and
+    declaration parse strictly advances and leaves a
+    suffix remainder; every successful statement-list
+    and declaration-list parse never goes backwards and
+    leaves a suffix remainder.  Failure is `none`, a
+    definite error: there is no successful-but-stuck
+    parse, so no list loop in the fragment can spin
+    without consuming input.  Scope: the modelled
+    fragment only — it excludes postfix call/index/
+    member/`?`, generics, and the rest of the real
+    declaration grammar, and it says nothing about the
+    C++ parser beyond the corpus differential that pins
+    the fragment's behaviour. -/
+theorem parser_progress {fuel : Nat}
+    {toks : List FrontTok} :
+    (∀ (e : FrontExpr) (rest : List FrontTok),
+      parseExprF fuel 0 toks = some (e, rest) →
+      rest.length < toks.length ∧ TokSuffix rest toks) ∧
+    (∀ (stmt : FrontStmt) (rest : List FrontTok),
+      parseStmtF fuel toks = some (stmt, rest) →
+      rest.length < toks.length ∧ TokSuffix rest toks) ∧
+    (∀ (stmts : List FrontStmt) (rest : List FrontTok),
+      parseBlockF fuel toks = some (stmts, rest) →
+      rest.length < toks.length ∧ TokSuffix rest toks) ∧
+    (∀ (decl : FrontDecl) (rest : List FrontTok),
+      parseDeclF fuel toks = some (decl, rest) →
+      rest.length < toks.length ∧ TokSuffix rest toks) ∧
+    (∀ (stmts : List FrontStmt) (rest : List FrontTok),
+      parseStmtsF fuel toks = some (stmts, rest) →
+      rest.length ≤ toks.length ∧ TokSuffix rest toks) ∧
+    (∀ (decls : List FrontDecl) (rest : List FrontTok),
+      parseDeclsF fuel toks = some (decls, rest) →
+      rest.length ≤ toks.length ∧ TokSuffix rest toks) :=
+  ⟨fun _ _ h => parseExprF_progress h,
+   fun _ _ h => parseStmtF_progress h,
+   fun _ _ h => parseBlockF_progress h,
+   fun _ _ h => parseDeclF_progress h,
+   fun _ _ h => parseStmtsF_progress h,
+   fun _ _ h => parseDeclsF_progress h⟩
 
 end XPhageCore

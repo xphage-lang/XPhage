@@ -1718,6 +1718,36 @@ corpora — not by a refinement proof over all programs.
 Not a whole-language or Rust-level claim; the limitations
 section stays.
 
+## Parser progress ∀-theorem
+
+`parser_progress` states the no-stuck-parser property for
+the whole modelled front-end fragment in one place: on
+every token list, every successful expression
+(`parseExprF`), statement (`parseStmtF`), block
+(`parseBlockF`), and declaration (`parseDeclF`) parse
+strictly advances — the remainder is strictly shorter than
+the input — and leaves a suffix of its input; every
+successful statement-list (`parseStmtsF`) and
+declaration-list (`parseDeclsF`) parse never goes
+backwards and leaves a suffix remainder. The continuation
+half of the Pratt parser (`parseContinueF`) likewise never
+goes backwards. Failure is exactly `none`, a definite
+error: there is no successful-but-stuck parse, so no list
+loop in the fragment can spin without consuming input.
+The proofs are fuel inductions on both Pratt halves and
+on the statement/block and parameter/declaration
+recursions, with the suffix relation (`TokSuffix`) tracked
+through every branch, including optional semicolons and
+the `else` branch.
+
+Honest scope: the modelled fragment only. Postfix
+call/index/member/`?`, generics, and the rest of the real
+declaration grammar are not in it, and progress says
+nothing about the C++ parser beyond the corpus differential
+and table refinement already pinned, nor about diagnostic
+span/extent quality, which remains corpus-pinned. Not a
+whole-language claim; the limitations section stays.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",

@@ -25,6 +25,25 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: parser progress ∀-theorem — for the
+  modelled front-end fragment in
+  `tests/formal/lean/XPhageCore.lean`, `parser_progress`
+  proves on every token list that every successful
+  expression, statement, block, and declaration parse
+  strictly advances (remainder strictly shorter) and
+  leaves a suffix of its input, and that the
+  statement-list and declaration-list parsers never go
+  backwards and leave suffix remainders. Failure is
+  exactly `none`, a definite error: there is no
+  successful-but-stuck parse, so no list loop in the
+  fragment can spin without consuming input (Pratt,
+  POPL 1973). Modelled fragment only — postfix
+  call/index/member/`?`, generics, and the rest of the
+  real declaration grammar are not in it, and it says
+  nothing about the C++ parser beyond the corpus/table
+  refinement already pinned; not a whole-language claim,
+  limitations stays, no `sorry`.
+
 - Formal core: ownership state-machine ∀-theorem — a
   diagnostic-returning form of the ownership machine
   (`ownDiagStep`) in `tests/formal/lean/XPhageCore.lean`,
