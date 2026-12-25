@@ -39,7 +39,8 @@ and the extremum-scan / sorted-check specification
 (AlgoExtremum) and the quickselect counting
 specification (AlgoQuickselect) and the
 next-permutation immediate-successor specification
-(AlgoNextPerm), for
+(AlgoNextPerm) and the rotate / median specification
+(AlgoRotateMedian), for
 functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program
@@ -204,6 +205,24 @@ NEXTPERM_CASES = [
     [],
     [7],
     [-1, 0, -1],
+]
+
+# (values, shifts) for rotate-left; wrapping and
+# negative shifts included
+ROTATE_CASES = [
+    ([1, 2, 3, 4], [0, 1, 4, 6, -1, -6]),
+    ([7], [3, -2]),
+    ([], [0, 3]),
+    ([5, 1, 4], [2]),
+]
+
+MEDIAN_CASES = [
+    [5, 1, 4, 1, 3],
+    [1, 2, 3, 4],
+    [],
+    [-3, 2],
+    [7],
+    [2, 2],
 ]
 
 EXTREMUM_CASES = [
@@ -843,6 +862,26 @@ def expected_lines():
         else:
             lines.append(f"np{idx}b false")
             lines.append(fmt(f"np{idx}", sorted(vals)))
+    for idx, (vals, ks) in enumerate(ROTATE_CASES):
+        for k in ks:
+            if vals:
+                sh = k % len(vals)
+                want = vals[sh:] + vals[:sh]
+            else:
+                want = []
+            lines.append(fmt(f"rot{idx}_{k}", want))
+    for idx, vals in enumerate(MEDIAN_CASES):
+        if not vals:
+            lines.append(f"med{idx} none")
+        else:
+            srt = sorted(vals)
+            mid = len(srt) // 2
+            if len(srt) % 2 == 1:
+                lines.append(f"med{idx} {srt[mid]}")
+            else:
+                pair = srt[mid - 1] + srt[mid]
+                text = str(pair // 2) if pair % 2 == 0 else str(pair / 2)
+                lines.append(f"med{idx} {text}")
     return lines
 
 
@@ -925,6 +964,12 @@ def gen_program():
     src.append("pulse show_opt_int(label: str, v: Option<int>) {")
     src.append("    probe v {")
     src.append('        diverge Option.Some(x) -> beam f"{label} {x}"')
+    src.append('        diverge Option.None -> beam f"{label} none"')
+    src.append("    }")
+    src.append("}")
+    src.append("pulse show_med(label: str, v: ref Vec<int>) {")
+    src.append("    probe algo_median_int(v) {")
+    src.append('        diverge Option.Some(m) -> beam f"{label} {m}"')
     src.append('        diverge Option.None -> beam f"{label} none"')
     src.append("    }")
     src.append("}")
@@ -1091,6 +1136,19 @@ def gen_program():
         src.append(
             f'    beam f"np{idx}b {{algo_next_permutation_int(np{idx})}}"')
         src.append(f'    show_ints("np{idx}", np{idx})')
+    for idx, (vals, ks) in enumerate(ROTATE_CASES):
+        src.append(f"    shadow rot{idx}: Vec<int> = spawn Vec<int> {{ }}")
+        for v in vals:
+            src.append(f"    rot{idx}.push({v})")
+        for k in ks:
+            src.append(
+                f'    show_ints("rot{idx}_{k}", '
+                f'algo_rotate_left(rot{idx}, {k}))')
+    for idx, vals in enumerate(MEDIAN_CASES):
+        src.append(f"    shadow med{idx}: Vec<int> = spawn Vec<int> {{ }}")
+        for v in vals:
+            src.append(f"    med{idx}.push({v})")
+        src.append(f'    show_med("med{idx}", med{idx})')
     src.append("}")
     return "\n".join(src) + "\n"
 
@@ -1146,7 +1204,9 @@ def main():
           f"prefix x{sum(1 + len(w) for _, w in PREFIX_CASES)}, "
           f"extremum x{len(EXTREMUM_CASES) * 3}, "
           f"quickselect x{sum(len(ks) for _, ks in QUICKSELECT_CASES)}, "
-          f"nextperm x{len(NEXTPERM_CASES) * 2}); "
+          f"nextperm x{len(NEXTPERM_CASES) * 2}, "
+          f"rotate x{sum(len(ks) for _, ks in ROTATE_CASES)}, "
+          f"median x{len(MEDIAN_CASES)}); "
           "mismatch self-test caught")
     return 0
 

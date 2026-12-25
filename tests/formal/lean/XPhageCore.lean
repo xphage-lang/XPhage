@@ -62835,4 +62835,444 @@ example : nextPermutation [7] = (false, [7]) := by decide
 
 end AlgoNextPerm
 
+/-! ## Algo stdlib: rotate and median ∀-theorems
+
+    `algo_rotate_left` copies the input rotated left by
+    `k` positions, `k` wrapping modulo the length and
+    negative `k` rotating right; `algo_median_int`
+    sorts and returns the middle element (odd length)
+    or the mean of the two middle elements (even
+    length) as a float, `None` on empty.  The rotate
+    model is `drop shift ++ take shift` at the wrapped
+    shift (`rotateLeft`), proved for every list and
+    shift: length preserved, a permutation of the
+    input, rotation by `0` and by the length the
+    identity, and composition -- rotating by `a` then
+    by `b` is rotating by `a + b`
+    (`rotateLeft_add`, through the index form
+    `rotateLeftNat_get`).  The median model is the
+    exact rational value (`medianInt` over the
+    already-proved heap sort; the surface float cast
+    can round for very large inputs, the model does
+    not), proved `none` exactly on the empty list
+    (`medianInt_eq_none_iff`) and otherwise the sorted
+    middle / mean of middles with at most half the
+    elements strictly on either side
+    (`medianInt_spec`).  Generic element type and `Vec`
+    layout are abstracted to `Int` lists, pinned by
+    `check_algo_linkage.py` rotate/median cases.
+
+    Sources: Bentley, *Programming Pearls*, 1986,
+    §2.3 (rotation by reversal / juggling; the
+    drop-take form here is the same cyclic shift);
+    Knuth, TAoCP vol. 3, §5.3.3 (order statistics and
+    the median).  The model and proofs are this
+    project's own; no code copied. -/
+
+namespace AlgoRotateMedian
+
+open AlgoNextPerm
+
+/-- Left rotation by a natural shift: the surface loop
+    pushes `v[(i + shift) % len]` for each `i`, which is
+    `drop shift ++ take shift`. -/
+def rotateLeftNat (l : List Int) (s : Nat) : List Int :=
+  l.drop s ++ l.take s
+
+theorem rotateLeftNat_length (l : List Int) (s : Nat) :
+    (rotateLeftNat l s).length = l.length := by
+  simp [rotateLeftNat, List.length_append, List.length_drop,
+    List.length_take]
+  omega
+
+theorem rotateLeftNat_perm (l : List Int) (s : Nat) :
+    List.Perm (rotateLeftNat l s) l := by
+  unfold rotateLeftNat
+  exact List.perm_append_comm.trans (by
+    rw [List.take_append_drop])
+
+theorem rotateLeftNat_zero (l : List Int) :
+    rotateLeftNat l 0 = l := by
+  simp [rotateLeftNat]
+
+theorem rotateLeftNat_get {l : List Int} {s i : Nat}
+    (hs : s ≤ l.length) (hi : i < l.length) :
+    (rotateLeftNat l s)[i]'(by
+      rw [rotateLeftNat_length]; exact hi) =
+      l[(i + s) % l.length]'(Nat.mod_lt _ (by omega)) := by
+  unfold rotateLeftNat
+  rw [List.getElem_append]
+  by_cases hcase : i < (l.drop s).length
+  · rw [dif_pos hcase, List.getElem_drop]
+    have hmod : (i + s) % l.length = s + i := by
+      rw [List.length_drop] at hcase
+      have hlt : i + s < l.length := by omega
+      rw [Nat.mod_eq_of_lt hlt]
+      omega
+    congr 1
+    exact hmod.symm
+  · rw [dif_neg hcase, List.getElem_take]
+    have hmod : (i + s) % l.length = i - (l.length - s) := by
+      rw [List.length_drop] at hcase
+      have h1 : (i + s) % l.length = i + s - l.length := by
+        rw [Nat.mod_eq_sub_mod (show l.length ≤ i + s by omega)]
+        exact Nat.mod_eq_of_lt (show i + s - l.length < l.length by omega)
+      omega
+    congr 1
+    rw [List.length_drop]
+    exact hmod.symm
+
+theorem rotateLeftNat_add {l : List Int} {s t : Nat}
+    (hs : s < l.length) (ht : t < l.length) :
+    rotateLeftNat (rotateLeftNat l s) t =
+      rotateLeftNat l ((s + t) % l.length) := by
+  have hlen1 : (rotateLeftNat l s).length = l.length :=
+    rotateLeftNat_length l s
+  apply List.ext_getElem
+  · rw [rotateLeftNat_length, rotateLeftNat_length,
+      rotateLeftNat_length]
+  · intro i h1 h2
+    have hi : i < l.length := by
+      have := h1
+      rw [rotateLeftNat_length, rotateLeftNat_length] at this
+      exact this
+    have hleft : (rotateLeftNat (rotateLeftNat l s) t)[i] =
+        l[((i + t) % l.length + s) % l.length]'
+          (Nat.mod_lt _ (by omega)) := by
+      rw [rotateLeftNat_get (l := rotateLeftNat l s) (s := t) (i := i)
+        (by rw [hlen1]; omega) (by rw [hlen1]; exact hi)]
+      simp only [hlen1]
+      exact rotateLeftNat_get (by omega) (Nat.mod_lt _ (by omega))
+    have hright : (rotateLeftNat l ((s + t) % l.length))[i] =
+        l[(i + (s + t) % l.length) % l.length]'
+          (Nat.mod_lt _ (by omega)) :=
+      rotateLeftNat_get
+        (by have := Nat.mod_lt (s + t) (show 0 < l.length by omega)
+            omega) hi
+    rw [hleft, hright]
+    congr 1
+    have e1 : ((i + t) % l.length + s) % l.length =
+        (i + t + s) % l.length := by
+      rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+    have e2 : (i + (s + t) % l.length) % l.length =
+        (i + (s + t)) % l.length := by
+      rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+    rw [e1, e2]
+    congr 1
+    omega
+
+/-- The surface shape: `algo_rotate_left` wraps `k`
+    modulo the length (negative `k` rotates right) and
+    returns the empty list on empty input. -/
+def rotateLeft (l : List Int) (k : Int) : List Int :=
+  if l = [] then []
+  else rotateLeftNat l (k % (l.length : Int)).toNat
+
+theorem rotateLeft_length (l : List Int) (k : Int) :
+    (rotateLeft l k).length = l.length := by
+  unfold rotateLeft
+  by_cases h : l = []
+  · rw [if_pos h, h]
+  · rw [if_neg h, rotateLeftNat_length]
+
+theorem rotateLeft_perm (l : List Int) (k : Int) :
+    List.Perm (rotateLeft l k) l := by
+  unfold rotateLeft
+  by_cases h : l = []
+  · rw [if_pos h, h]
+  · rw [if_neg h]
+    exact rotateLeftNat_perm l _
+
+theorem rotateLeft_zero (l : List Int) :
+    rotateLeft l 0 = l := by
+  unfold rotateLeft
+  by_cases h : l = []
+  · rw [if_pos h, h]
+  · rw [if_neg h]
+    simp [rotateLeftNat_zero]
+
+theorem rotateLeft_of_length (l : List Int) :
+    rotateLeft l (l.length : Int) = l := by
+  unfold rotateLeft
+  by_cases h : l = []
+  · rw [if_pos h, h]
+  · rw [if_neg h]
+    have hlen : (l.length : Int) ≠ 0 := by
+      simp [List.length_eq_zero_iff, h]
+    rw [Int.emod_self]
+    exact rotateLeftNat_zero l
+
+theorem shift_lt {l : List Int} (h : l ≠ []) (k : Int) :
+    (k % (l.length : Int)).toNat < l.length := by
+  have hlen : (0 : Int) < l.length := by
+    have : 0 < l.length := by
+      cases l with
+      | nil => exact absurd rfl h
+      | cons x xs => simp
+    omega
+  have h1 : 0 ≤ k % (l.length : Int) :=
+    Int.emod_nonneg k (by omega)
+  have h2 : k % (l.length : Int) < (l.length : Int) := by
+    have := Int.emod_lt k (show (l.length : Int) ≠ 0 by omega)
+    simpa using this
+  omega
+
+theorem rotateLeft_add (l : List Int) (a b : Int) :
+    rotateLeft (rotateLeft l a) b = rotateLeft l (a + b) := by
+  by_cases h : l = []
+  · subst h
+    simp [rotateLeft]
+  · have hlen : (rotateLeft l a).length = l.length :=
+      rotateLeft_length l a
+    have hne : rotateLeft l a ≠ [] := by
+      intro hcontra
+      have : (rotateLeft l a).length = 0 := by rw [hcontra]; rfl
+      rw [hlen] at this
+      exact h (List.length_eq_zero_iff.mp this)
+    have hstep : rotateLeft (rotateLeft l a) b =
+        rotateLeftNat (rotateLeft l a) (b % (l.length : Int)).toNat := by
+      rw [show rotateLeft (rotateLeft l a) b =
+          (if rotateLeft l a = [] then []
+           else rotateLeftNat (rotateLeft l a)
+             (b % ((rotateLeft l a).length : Int)).toNat) from rfl,
+        if_neg hne, hlen]
+    have hinner : rotateLeft l a =
+        rotateLeftNat l (a % (l.length : Int)).toNat := by
+      rw [show rotateLeft l a =
+          (if l = [] then []
+           else rotateLeftNat l (a % (l.length : Int)).toNat) from rfl,
+        if_neg h]
+    have hrhs : rotateLeft l (a + b) =
+        rotateLeftNat l ((a + b) % (l.length : Int)).toNat := by
+      rw [show rotateLeft l (a + b) =
+          (if l = [] then []
+           else rotateLeftNat l ((a + b) % (l.length : Int)).toNat)
+          from rfl, if_neg h]
+    rw [hstep, hinner, hrhs,
+      rotateLeftNat_add (shift_lt h a) (shift_lt h b)]
+    congr 1
+    -- the wrapped shifts add modulo the length
+    have hA : ((a % (l.length : Int)).toNat : Int) =
+        a % (l.length : Int) :=
+      Int.toNat_of_nonneg (Int.emod_nonneg a (by
+        have : (0 : Int) < l.length := by
+          have hpos : 0 < l.length := by
+            cases l with
+            | nil => exact absurd rfl h
+            | cons x xs => simp
+          omega
+        omega))
+    have hB : ((b % (l.length : Int)).toNat : Int) =
+        b % (l.length : Int) :=
+      Int.toNat_of_nonneg (Int.emod_nonneg b (by
+        have : (0 : Int) < l.length := by
+          have hpos : 0 < l.length := by
+            cases l with
+            | nil => exact absurd rfl h
+            | cons x xs => simp
+          omega
+        omega))
+    have hsum : (((a % (l.length : Int)).toNat +
+        (b % (l.length : Int)).toNat) % l.length : Int) =
+        (a + b) % (l.length : Int) := by
+      rw [Int.add_emod]
+      simp [hA, hB]
+    have hto := congrArg Int.toNat hsum
+    exact hto
+
+/-- In a sorted list, fewer than `i + 1` elements lie
+    strictly below the element at index `i`: they all sit
+    in the prefix before it. -/
+theorem countP_lt_le_of_sorted {s : List Int}
+    (hsorted : s.Pairwise (· ≤ ·)) {i : Nat} (hi : i < s.length) :
+    List.countP (fun x => decide (x < s[i])) s ≤ i := by
+  have hsplit : s = s.take i ++ s.drop i :=
+    (List.take_append_drop i s).symm
+  have hdrop0 : List.countP (fun x => decide (x < s[i])) (s.drop i) = 0 := by
+    rw [List.countP_eq_zero]
+    intro x hx
+    obtain ⟨t, ht, htx⟩ := List.mem_iff_getElem.mp hx
+    rw [List.getElem_drop] at htx
+    have hle : s[i] ≤ x := by
+      rw [← htx]
+      by_cases hti : t = 0
+      · subst hti
+        simp
+      · exact List.Pairwise.rel_getElem_of_lt hi _ hsorted (by omega)
+    simp only [decide_eq_true_eq]
+    omega
+  have htake : List.countP (fun x => decide (x < s[i])) (s.take i) ≤ i := by
+    have h1 := List.countP_le_length (p := fun x => decide (x < s[i]))
+      (l := s.take i)
+    rw [List.length_take] at h1
+    omega
+  calc List.countP (fun x => decide (x < s[i])) s
+      = List.countP (fun x => decide (x < s[i])) (s.take i) +
+          List.countP (fun x => decide (x < s[i])) (s.drop i) := by
+        rw [congrArg (List.countP (fun x => decide (x < s[i]))) hsplit,
+          List.countP_append]
+    _ ≤ i := by omega
+
+/-- Dually, at most `length - i - 1` elements lie
+    strictly above the element at index `i`. -/
+theorem countP_gt_le_of_sorted {s : List Int}
+    (hsorted : s.Pairwise (· ≤ ·)) {i : Nat} (hi : i < s.length) :
+    List.countP (fun x => decide (s[i] < x)) s ≤
+      s.length - i - 1 := by
+  have hsplit : s = s.take (i + 1) ++ s.drop (i + 1) :=
+    (List.take_append_drop (i + 1) s).symm
+  have htake0 :
+      List.countP (fun x => decide (s[i] < x)) (s.take (i + 1)) = 0 := by
+    rw [List.countP_eq_zero]
+    intro x hx
+    obtain ⟨t, ht, htx⟩ := List.mem_iff_getElem.mp hx
+    rw [List.getElem_take] at htx
+    have hlen_take : (s.take (i + 1)).length = i + 1 := by
+      rw [List.length_take]
+      omega
+    have hle : x ≤ s[i] := by
+      rw [← htx]
+      by_cases hti : t = i
+      · subst hti
+        omega
+      · exact List.Pairwise.rel_getElem_of_lt _ hi hsorted (by omega)
+    simp only [decide_eq_true_eq]
+    omega
+  have hdrop : List.countP (fun x => decide (s[i] < x)) (s.drop (i + 1)) ≤
+      s.length - i - 1 := by
+    have h1 := List.countP_le_length (p := fun x => decide (s[i] < x))
+      (l := s.drop (i + 1))
+    rw [List.length_drop] at h1
+    omega
+  calc List.countP (fun x => decide (s[i] < x)) s
+      = List.countP (fun x => decide (s[i] < x)) (s.take (i + 1)) +
+          List.countP (fun x => decide (s[i] < x)) (s.drop (i + 1)) := by
+        rw [congrArg (List.countP (fun x => decide (s[i] < x))) hsplit,
+          List.countP_append]
+    _ ≤ s.length - i - 1 := by omega
+
+/-- Counting transfers across a permutation. -/
+theorem countP_le_of_perm {s l : List Int} (hperm : List.Perm s l)
+    {p : Int → Bool} {n : Nat}
+    (h : List.countP p s ≤ n) : List.countP p l ≤ n := by
+  rwa [hperm.countP_eq] at h
+
+/-- The median as an exact rational: the middle element
+    of the sorted list for odd length, the mean of the
+    two middle elements for even length, `none` on
+    empty.  The surface returns a float cast of the same
+    value, which can round for very large inputs; the
+    model is the exact value. -/
+def medianInt (l : List Int) : Option Rat :=
+  if l = [] then none
+  else
+    let s := sortAsc l
+    if s.length % 2 = 1 then
+      some ((s[s.length / 2]?.getD 0 : Int) : Rat)
+    else
+      some (((s[s.length / 2 - 1]?.getD 0 +
+        s[s.length / 2]?.getD 0 : Int) : Rat) / 2)
+
+theorem medianInt_eq_none_iff {l : List Int} :
+    medianInt l = none ↔ l = [] := by
+  unfold medianInt
+  by_cases h : l = []
+  · rw [if_pos h]
+    exact ⟨fun _ => h, fun _ => rfl⟩
+  · rw [if_neg h]
+    constructor
+    · intro hcontra
+      simp only [] at hcontra
+      split at hcontra <;> simp at hcontra
+    · intro hcontra
+      exact absurd hcontra h
+
+theorem medianInt_spec {l : List Int} (h : l ≠ []) :
+    ∃ s, List.Perm s l ∧ s.Pairwise (· ≤ ·) ∧
+      s.length = l.length ∧
+      ((l.length % 2 = 1 ∧
+        ∃ a, a ∈ l ∧ s[l.length / 2]? = some a ∧
+          medianInt l = some (a : Rat) ∧
+          List.countP (fun x => decide (x < a)) l ≤ l.length / 2 ∧
+          List.countP (fun x => decide (a < x)) l ≤ l.length / 2) ∨
+       (l.length % 2 = 0 ∧
+        ∃ a b, a ∈ l ∧ b ∈ l ∧ a ≤ b ∧
+          s[l.length / 2 - 1]? = some a ∧
+          s[l.length / 2]? = some b ∧
+          medianInt l = some (((a + b : Int) : Rat) / 2) ∧
+          List.countP (fun x => decide (x < a)) l ≤ l.length / 2 ∧
+          List.countP (fun x => decide (b < x)) l ≤ l.length / 2)) := by
+  obtain ⟨hsorted, hperm, hlen⟩ := sortAsc_spec l
+  have hpos : 0 < l.length := by
+    cases l with
+    | nil => exact absurd rfl h
+    | cons x xs => simp
+  have hmid : l.length / 2 < l.length := by omega
+  refine ⟨sortAsc l, hperm, hsorted, hlen, ?_⟩
+  by_cases hodd : l.length % 2 = 1
+  · left
+    refine ⟨hodd, (sortAsc l)[l.length / 2]'(by omega), ?_, ?_, ?_, ?_, ?_⟩
+    · exact hperm.subset (List.getElem_mem _)
+    · rw [List.getElem?_eq_getElem]
+    · unfold medianInt
+      rw [if_neg h]
+      simp only []
+      have hodd' : (sortAsc l).length % 2 = 1 := by omega
+      have hidx : (sortAsc l).length / 2 = l.length / 2 := by omega
+      rw [if_pos hodd', hidx,
+        List.getElem?_eq_getElem (show l.length / 2 < (sortAsc l).length by omega)]
+      simp
+    · exact countP_le_of_perm hperm
+        (countP_lt_le_of_sorted hsorted (i := l.length / 2) (by omega))
+    · have h1 := countP_le_of_perm hperm
+        (countP_gt_le_of_sorted hsorted (i := l.length / 2) (by omega))
+      omega
+  · right
+    have heven : l.length % 2 = 0 := by omega
+    have hmid1 : l.length / 2 - 1 < l.length := by omega
+    have hab : (sortAsc l)[l.length / 2 - 1]'(by omega) ≤
+        (sortAsc l)[l.length / 2]'(by omega) := by
+      by_cases hcase : l.length / 2 - 1 = l.length / 2
+      · have heq : (sortAsc l)[l.length / 2 - 1]'(by omega) =
+            (sortAsc l)[l.length / 2]'(by omega) := by
+          congr 1
+        omega
+      · exact List.Pairwise.rel_getElem_of_lt _ _ hsorted (by omega)
+    refine ⟨heven, (sortAsc l)[l.length / 2 - 1]'(by omega),
+      (sortAsc l)[l.length / 2]'(by omega), ?_, ?_, hab, ?_, ?_, ?_, ?_, ?_⟩
+    · exact hperm.subset (List.getElem_mem _)
+    · exact hperm.subset (List.getElem_mem _)
+    · rw [List.getElem?_eq_getElem]
+    · rw [List.getElem?_eq_getElem]
+    · unfold medianInt
+      rw [if_neg h]
+      simp only []
+      have heven' : ¬ (sortAsc l).length % 2 = 1 := by omega
+      have hidx : (sortAsc l).length / 2 = l.length / 2 := by omega
+      rw [if_neg heven', hidx,
+        List.getElem?_eq_getElem
+          (show l.length / 2 - 1 < (sortAsc l).length by omega),
+        List.getElem?_eq_getElem
+          (show l.length / 2 < (sortAsc l).length by omega)]
+      simp
+    · have h1 := countP_le_of_perm hperm
+        (countP_lt_le_of_sorted hsorted (i := l.length / 2 - 1) (by omega))
+      omega
+    · have h1 := countP_le_of_perm hperm
+        (countP_gt_le_of_sorted hsorted (i := l.length / 2) (by omega))
+      omega
+
+
+example : rotateLeft [1, 2, 3, 4] 1 = [2, 3, 4, 1] := by decide
+example : rotateLeft [1, 2, 3, 4] (-1) = [4, 1, 2, 3] := by decide
+example : rotateLeft [1, 2, 3, 4] 4 = [1, 2, 3, 4] := by decide
+example : rotateLeft [1, 2, 3, 4] 6 = [3, 4, 1, 2] := by decide
+example : rotateLeft ([] : List Int) 3 = [] := by decide
+example : medianInt [5, 1, 4, 1, 3] = some 3 := by rfl
+example : medianInt [1, 2, 3, 4] = some (5 / 2) := by rfl
+example : medianInt ([] : List Int) = none := by rfl
+example : medianInt [-3, 2] = some (-1 / 2) := by rfl
+
+end AlgoRotateMedian
+
 end XPhageCore

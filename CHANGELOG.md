@@ -25,6 +25,27 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: rotate and median ∀-theorems — an
+  `AlgoRotateMedian` model in
+  `tests/formal/lean/XPhageCore.lean` of
+  `algo_rotate_left` (wrapped shift, negative rotates
+  right) and `algo_median_int` (sorted middle / mean
+  of middles, `None` on empty), proved for every
+  list: rotation preserves length, permutes the
+  input, rotation by `0` and by the length is the
+  identity, and rotations compose by adding shifts
+  (`rotateLeft_add`); the median is `none` exactly on
+  the empty list and otherwise the exact rational
+  sorted middle / mean of middles with at most half
+  the elements strictly on either side
+  (`medianInt_spec`; the surface float cast can round
+  for very large inputs, the model is exact). Generic
+  element type and `Vec` layout stay pinned by
+  `check_algo_linkage.py` rotate/median cases.
+  Sources: Bentley, *Programming Pearls*, 1986, §2.3;
+  Knuth, TAoCP vol. 3, §5.3.3. Not a whole-language
+  claim, limitations stays, no `sorry`.
+
 - Formal core: next permutation ∀-theorems — an
   `AlgoNextPerm` model in
   `tests/formal/lean/XPhageCore.lean` of

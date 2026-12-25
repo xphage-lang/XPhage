@@ -2037,6 +2037,27 @@ Sources: Narayana Pandita, *Ganita Kaumudi*, 1356;
 Knuth, TAoCP vol. 4A, §7.2.1.2. Not a whole-language
 claim, limitations stays, no `sorry`.
 
+## Algo stdlib: rotate and median
+
+The `AlgoRotateMedian` model mechanizes
+`algo_rotate_left` (wrapped shift, negative rotates
+right) and `algo_median_int` (sorted middle / mean of
+middles, `None` on empty) for every list: rotation
+preserves length, permutes the input, rotation by
+`0` and by the length is the identity, and rotations
+compose by adding shifts (`rotateLeft_add`); the
+median is `none` exactly on the empty list and
+otherwise the exact rational sorted middle / mean of
+middles with at most half the elements strictly on
+either side (`medianInt_spec`). The surface median
+returns a float cast of the exact value, which can
+round for very large inputs; the model is exact.
+Generic element type and `Vec` layout stay pinned by
+`check_algo_linkage.py` rotate/median cases. Sources:
+Bentley, *Programming Pearls*, 1986, §2.3; Knuth,
+TAoCP vol. 3, §5.3.3. Not a whole-language claim,
+limitations stays, no `sorry`.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",
