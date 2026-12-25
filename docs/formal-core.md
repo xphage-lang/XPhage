@@ -1774,6 +1774,25 @@ the golden KMP lines — mechanical refinement on a finite
 case table, not a proof about the surface on every input.
 Not a whole-language claim; the limitations section stays.
 
+## Algo stdlib: BFS completeness
+
+The `AlgoGraph` model (frontier layers over an adjacency
+function) now proves both directions for `graph_bfs`:
+soundness for every graph and fuel (every returned node is
+reachable from the start) and completeness
+(`bfs_complete`: every reachable node is returned at some
+fuel), together `bfs_mem_iff_reachable`, plus fuel
+monotonicity (`bfs_mono`) and the golden graph's isolated
+node absent at every fuel. The proof tracks a closedness
+invariant — a visited set whose nodes' neighbours all lie
+in visited-plus-frontier needs no further exploration, and
+one layer preserves it. The Vec/queue/seen layout and visit
+order beyond the golden graph are not modelled; the surface
+is tied to the specification by
+`tests/formal/check_algo_linkage.py` and the golden BFS
+lines. Not a whole-language claim; the limitations section
+stays.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",
@@ -1806,6 +1825,9 @@ Not a whole-language claim; the limitations section stays.
   lexing with printing/lexing invertibility under
   separability; the canonical-token round trip here is
   that property for the modelled fragment, no code copied.
+- Moore, "The shortest path through a maze", *Proc. Int.
+  Symp. on the Theory of Switching*, 1959 — breadth-first
+  layering the BFS core mechanizes, no code copied.
 - Knuth, Morris & Pratt, "Fast pattern matching in
   strings", *SIAM Journal on Computing* 6(2), 1977 — the
   failure function the KMP core mechanizes; the scan never

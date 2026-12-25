@@ -49668,10 +49668,20 @@ end AlgoUF
     al., Introduction to Algorithms, BFS conventions).  This
     abstracts `graph_bfs` in `library/algo/algo.xh`: every
     node BFS returns is reachable from the start, for every
-    graph and fuel (`bfs_sound`, `bfs_start_sound`), and the
-    golden graph's BFS order is pinned (`bfs_golden`).
-    Completeness (every reachable node is returned) and the
-    Vec/queue layout are not modelled. -/
+    graph and fuel (`bfs_sound`, `bfs_start_sound`), every
+    reachable node is returned at some fuel
+    (`bfs_complete`; together `bfs_mem_iff_reachable`), the
+    result grows with fuel (`bfs_mono`), and the golden
+    graph's BFS order is pinned (`bfs_golden`), its isolated
+    node proved absent at every fuel.  The Vec/queue/seen
+    layout and visit order beyond the golden graph are not
+    modelled; the surface is tied to the specification by
+    tests/formal/check_algo_linkage.py and the golden BFS
+    lines.  Sources: Moore, "The shortest path through a
+    maze", Proc. Int. Symp. on the Theory of Switching, 1959
+    (breadth-first layering); Cormen et al. for the adjacency
+    conventions.  The model and proofs are this project's
+    own. -/
 namespace AlgoGraph
 inductive Reachable (adj : Nat → List Nat) : Nat → Nat → Prop where
   | refl (a : Nat) : Reachable adj a a
@@ -49750,6 +49760,170 @@ theorem bfs_golden : bfs goldenAdj 6 [0] [] = [0, 1, 2, 3, 4] := by
   decide
 theorem bfs_golden_reachable : Reachable goldenAdj 0 4 :=
   bfs_start_sound 6 4 (by decide)
+
+/- ── BFS completeness ──
+
+   Proof idea.  Call a visited set "closed" (w.r.t. the current
+   frontier) when every neighbour of a visited node already lies in
+   `visited ++ frontier`: such nodes need no further exploration.
+   The empty visited set is closed, and one BFS layer preserves
+   closedness (`bfs_closed_next`): old visited nodes keep their
+   neighbours inside the grown visited set, and a frontier node's
+   neighbour is either already seen or lands in the next frontier
+   by construction (flatMap + filter + dedup).  Hence from any
+   closed configuration, a neighbour of any node BFS ever returns
+   is itself returned at some fuel (`bfs_expand`, induction on
+   fuel).  Completeness then follows by induction on the
+   reachability derivation, one `bfs_expand` per step. -/
+
+/-- Visited nodes are always in the result, at every fuel. -/
+theorem bfs_visited_mem {adj : Nat → List Nat} :
+    ∀ (fuel : Nat) (frontier visited : List Nat) {x : Nat},
+      x ∈ visited → x ∈ bfs adj fuel frontier visited := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro frontier visited x hx
+      exact hx
+  | succ fuel ih =>
+      intro frontier visited x hx
+      exact ih _ _ (List.mem_append_left frontier hx)
+
+/-- Frontier nodes enter the visited set after one more layer. -/
+theorem bfs_frontier_mem_succ {adj : Nat → List Nat}
+    (fuel : Nat) (frontier visited : List Nat) {x : Nat}
+    (hx : x ∈ frontier) :
+    x ∈ bfs adj (fuel + 1) frontier visited :=
+  bfs_visited_mem fuel _ _ (List.mem_append_right visited hx)
+
+/-- One BFS layer preserves closedness of the visited set: after
+    the step, every neighbour of a node in the new visited set
+    (`visited ++ frontier`) lies in the new visited set or the
+    next frontier. -/
+theorem bfs_closed_next {adj : Nat → List Nat}
+    {frontier visited : List Nat}
+    (hclosed : ∀ v ∈ visited, ∀ c ∈ adj v, c ∈ visited ++ frontier) :
+    ∀ v ∈ visited ++ frontier, ∀ c ∈ adj v,
+      c ∈ (visited ++ frontier) ++
+        dedup ((frontier.flatMap adj).filter
+          (fun x => x ∉ visited ++ frontier)) := by
+  intro v hv c hc
+  rw [List.mem_append] at hv
+  rcases hv with hv | hv
+  · exact List.mem_append_left _ (hclosed v hv c hc)
+  · by_cases hseen : c ∈ visited ++ frontier
+    · exact List.mem_append_left _ hseen
+    · apply List.mem_append_right
+      rw [mem_dedup]
+      simp only [List.mem_filter, List.mem_flatMap]
+      exact ⟨⟨v, hv, hc⟩, by simp [hseen]⟩
+
+/-- Expansion: from a closed configuration, a neighbour of any
+    node BFS returns (at the given fuel) is itself returned at
+    some fuel.  The closedness hypothesis is what rules out
+    pre-seeded visited nodes whose neighbours were never
+    explored; it holds vacuously for the usual empty start. -/
+theorem bfs_expand {adj : Nat → List Nat} :
+    ∀ (fuel : Nat) (frontier visited : List Nat),
+      (∀ v ∈ visited, ∀ c ∈ adj v, c ∈ visited ++ frontier) →
+      ∀ b c : Nat, b ∈ bfs adj fuel frontier visited →
+        c ∈ adj b →
+        ∃ fuel', c ∈ bfs adj fuel' frontier visited := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro frontier visited hclosed b c hb hc
+      -- `b` is already visited, so closedness puts `c` in
+      -- `visited ++ frontier`, which is the fuel-1 result.
+      exact ⟨1, hclosed b hb c hc⟩
+  | succ fuel ih =>
+      intro frontier visited hclosed b c hb hc
+      obtain ⟨fuel', hf'⟩ :=
+        ih _ _ (bfs_closed_next hclosed) b c hb hc
+      exact ⟨fuel' + 1, hf'⟩
+
+/-- Completeness: every node reachable from the start is returned
+    by BFS at some fuel.  Induction on the reachability
+    derivation; each step is one `bfs_expand` from the empty
+    (vacuously closed) visited set. -/
+theorem bfs_complete {adj : Nat → List Nat} {s x : Nat}
+    (h : Reachable adj s x) :
+    ∃ fuel, x ∈ bfs adj fuel [s] [] := by
+  induction h with
+  | refl =>
+      exact ⟨1, by simp [bfs]⟩
+  | step hb hc ih =>
+      obtain ⟨fuel, hfuel⟩ := ih
+      exact bfs_expand fuel [s] []
+        (fun v hv => by simp at hv) _ _ hfuel hc
+
+/-- Combined characterisation: BFS returns `x` at some fuel iff
+    `x` is reachable from the start.  Forward is the existing
+    `bfs_start_sound`; backward is `bfs_complete`. -/
+theorem bfs_mem_iff_reachable {adj : Nat → List Nat} {s x : Nat} :
+    (∃ fuel, x ∈ bfs adj fuel [s] []) ↔ Reachable adj s x := by
+  constructor
+  · rintro ⟨fuel, hfuel⟩
+    exact bfs_start_sound fuel x hfuel
+  · intro h
+    exact bfs_complete h
+
+/-- Bonus (fuel monotonicity, one step): one more layer never
+    drops a returned node. -/
+theorem bfs_mono_succ {adj : Nat → List Nat} :
+    ∀ (fuel : Nat) (frontier visited : List Nat) {x : Nat},
+      x ∈ bfs adj fuel frontier visited →
+      x ∈ bfs adj (fuel + 1) frontier visited := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro frontier visited x hx
+      exact List.mem_append_left frontier hx
+  | succ fuel ih =>
+      intro frontier visited x hx
+      exact ih _ _ hx
+
+/-- Bonus (fuel monotonicity): more fuel returns a superset. -/
+theorem bfs_mono {adj : Nat → List Nat}
+    {fuel fuel' : Nat} (hle : fuel ≤ fuel')
+    (frontier visited : List Nat) {x : Nat}
+    (hx : x ∈ bfs adj fuel frontier visited) :
+    x ∈ bfs adj fuel' frontier visited := by
+  obtain ⟨k, rfl⟩ := Nat.le.dest hle
+  clear hle
+  induction k with
+  | zero => simpa using hx
+  | succ k ih =>
+      rw [show fuel + (k + 1) = (fuel + k) + 1 from by omega]
+      exact bfs_mono_succ _ _ _ ih
+
+/-- Golden graph: everything reachable from 0 is one of 0–4
+    (node 5 is isolated).  Induction on the derivation; the
+    finitely many cases for the predecessor are checked against
+    `goldenAdj` directly. -/
+theorem golden_reachable_mem {x : Nat}
+    (h : Reachable goldenAdj 0 x) : x ∈ [0, 1, 2, 3, 4] := by
+  induction h with
+  | refl => simp
+  | step hb hc ih =>
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at ih ⊢
+      rcases ih with rfl | rfl | rfl | rfl | rfl <;>
+        simp [goldenAdj] at hc <;>
+        omega
+
+/-- Golden graph: the isolated node 5 is returned at no fuel.
+    Via soundness (`bfs_start_sound`) plus `golden_reachable_mem`;
+    completeness gives the converse direction for 0–4, e.g.
+    `bfs_golden_complete_4` below. -/
+theorem bfs_golden_isolated :
+    ¬ ∃ fuel, 5 ∈ bfs goldenAdj fuel [0] [] := by
+  rintro ⟨fuel, hfuel⟩
+  have hmem := golden_reachable_mem (bfs_start_sound fuel 5 hfuel)
+  simp at hmem
+
+theorem bfs_golden_complete_4 :
+    ∃ fuel, 4 ∈ bfs goldenAdj fuel [0] [] :=
+  bfs_complete bfs_golden_reachable
 
 end AlgoGraph
 

@@ -25,6 +25,24 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: BFS completeness ∀-theorem — the `AlgoGraph`
+  frontier-layer model in `tests/formal/lean/XPhageCore.lean`
+  now proves both directions for `graph_bfs`: soundness for
+  every graph and fuel (already present) and completeness
+  (`bfs_complete`: every node reachable from the start is
+  returned at some fuel; together `bfs_mem_iff_reachable`),
+  fuel monotonicity (`bfs_mono`), and the golden graph's
+  isolated node absent at every fuel (Moore, "The shortest
+  path through a maze", 1959). The Vec/queue/seen layout
+  and visit order beyond the golden graph are not modelled;
+  the surface is tied to the specification by
+  `tests/formal/check_algo_linkage.py` (BFS cases added;
+  textbook-queue oracle, mismatch self-test) plus the golden
+  BFS lines. Chosen because completeness was the stated
+  remaining gap next to BFS soundness; Dijkstra/Bellman-Ford/
+  Floyd/A*/MST/SCC/topo models remain open. Not a
+  whole-language claim, limitations stays, no `sorry`.
+
 - Formal core: KMP ∀-theorems — a Knuth-Morris-Pratt model
   (`AlgoKMP`) in `tests/formal/lean/XPhageCore.lean` over
   byte lists: every failure-table entry is proved the

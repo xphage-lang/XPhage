@@ -86,6 +86,9 @@ style, no code copied.
   ACM* 4(7) (1961) — quickselect partitioning.
 - J. W. J. Williams, "Algorithm 232: Heapsort",
   *Communications of the ACM* 7(6) (1964) — the binary heap.
+- E. F. Moore, "The shortest path through a maze",
+  *Proceedings of the International Symposium on the Theory
+  of Switching* (1959) — breadth-first layering.
 - A. B. Kahn, "Topological sorting of large networks",
   *Communications of the ACM* 5(11) (1962) — indegree queue.
 - R. E. Tarjan, "Efficiency of a good but not linear set union
@@ -232,9 +235,14 @@ modelled.
 
 Graph BFS is modelled as frontier layers over an adjacency
 function (`AlgoGraph`): soundness for every graph and fuel
-(every returned node is reachable from the start), with the
-golden graph's order pinned. Completeness and the queue
-layout are not modelled.
+(every returned node is reachable from the start) and
+completeness (`bfs_complete`: every reachable node is
+returned at some fuel; together `bfs_mem_iff_reachable`),
+fuel monotonicity, with the golden graph's order pinned and
+its isolated node proved absent at every fuel. The queue/
+seen-array layout and visit order beyond the golden graph
+are not modelled; `check_algo_linkage.py` ties the surface
+order to a textbook-BFS oracle on its case table.
 
 The layout-level correspondence is tied to the surface by
 execution instead: golden `algo`/`algo2` (Python-oracle
