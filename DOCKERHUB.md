@@ -145,15 +145,64 @@ Native archives — Linux x86_64/ARM64, macOS arm64 (Intel macOS support was dro
 
 ## Ecosystem
 
-The compiler in this image is v0.2.4; the ecosystem tools are in their own repositories under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
+The compiler in this image is v0.3.3; the ecosystem tools are in their own repositories under the [xphage-lang](https://github.com/xphage-lang) organisation — and the ecosystem tools are **written in XPhage itself**.
 
 | Tool | Description |
 |------|-------------|
-| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler v0.2.4, backends (transpiler / XIL / Lysogen / LLVM), standard library — this image |
+| [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler v0.3.3, backends (transpiler / XIL / Lysogen / LLVM), standard library — this image |
 | [`xpm`](https://github.com/xphage-lang/XPM) | Package manager — written in XPhage |
 | [`Spore`](https://xphage-lang.github.io/Spore) | Package registry — decentralised, git-based index; every entry pinned by commit and SHA-256, maintainer-approved |
 | [`xforge`](https://github.com/xphage-lang/xforge) | Toolchain installer + version manager — written in XPhage |
+| [`vscode-xphage`](https://open-vsx.org/extension/xphage-lang/vscode-xphage) | VS Code extension — highlighting, diagnostics, completion and formatting via `xphage lsp` / `xphage fmt` |
 | [`book`](https://xphage-lang.github.io/book) | The official book — always tracks the latest compiler, every example tested |
+
+---
+
+## Using the ecosystem tools with this image
+
+This image contains the compiler only. The ecosystem tools — XPM, xforge, the VS Code extension — run **outside** the container, on your host, and the shared project folder is the bridge between them: mount the same directory at `/workspace` and every tool sees the same files. Sources, `xpm.toml` and `xpm.lock` edited on the host are visible to the compiler in the container immediately, and build outputs the container writes into `/workspace` appear on the host.
+
+```bash
+# On the host: resolve and lock dependencies with XPM
+xpm add <package>        # writes xpm.toml + xpm.lock, fetches into ~/.cache/xpm/pkg
+
+# In the container: build the same project, with the XPM cache mounted read-only
+docker run --rm \
+  -v "$PWD":/workspace \
+  -v "$HOME/.cache/xpm":/home/xphage/.cache/xpm:ro \
+  aeoncorex/xphage:0.3.3 build /workspace/main.xp
+```
+
+Tool by tool:
+
+- **XPM** runs on the host. It resolves packages from the Spore index (or direct git / local path dependencies), pins exact commits in `xpm.lock`, and caches fetched checkouts immutably under `~/.cache/xpm/pkg` (move the cache root with `XPM_CACHE_DIR`). Mount that cache read-only as above so container builds use the exact dependency set you locked. Fetching happens on the host, with your credentials — never mount tokens or SSH keys into the container just to build.
+- **Spore** needs no container setup at all: it is a decentralised, git-based index you browse on the web, and publishing is a pull request to the index repository, approved by a maintainer. Nothing about Spore runs locally, and no port is involved.
+- **xforge** is the host-side alternative to this image: it installs and switches compiler versions on your machine. Use xforge when you want a native compiler on the host, and this image when you want a pinned, reproducible build (CI, or matching a teammate's exact version). Pick one compiler per build — do not mount an xforge-installed toolchain into the container; paths and libc assumptions differ.
+- **VS Code extension** runs on the host. Syntax highlighting works with no compiler at all. Diagnostics, completion, hover, go-to-definition and formatting drive `xphage lsp` / `xphage fmt` from a compiler binary, pointed to by the `xphage.path` setting. If your only compiler is this image, two options:
+  1. **Recommended:** install a host compiler with xforge for the editor, and keep Docker for pinned builds. The language server then sees real host paths.
+  2. **Best-effort wrapper:** point `xphage.path` at a small script that forwards to the container —
+
+     ```sh
+     #!/bin/sh
+     exec docker run --rm -i -v "$PWD":/workspace -w /workspace aeoncorex/xphage:0.3.3 "$@"
+     ```
+
+     Be aware of the path mismatch: inside the container your project is `/workspace`, so diagnostics and go-to-definition locations may not map back to host paths cleanly.
+
+**Permissions.** The container runs as the non-root `xphage` user. On Linux, if build outputs come back owned by the wrong user, or the container cannot write into your mounted folder, run it as yourself:
+
+```bash
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$PWD":/workspace aeoncorex/xphage:0.3.3 build /workspace/main.xp
+```
+
+(`HOME=/tmp` because your host uid has no home directory inside the image; anything that wants a cache directory then still works.) On macOS and Windows, Docker Desktop maps file ownership for you and this is rarely needed.
+
+**Ports.** The compiler and the ecosystem tools need no published ports — they are command-line tools and files. Publish a port only for a program *you* built that listens on one, and make sure it binds `0.0.0.0` inside the container:
+
+```bash
+docker run --rm -p 8080:8080 -v "$PWD":/workspace aeoncorex/xphage:0.3.3 /workspace/server.xp
+```
 
 ---
 
