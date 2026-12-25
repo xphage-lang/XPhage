@@ -25,7 +25,9 @@ frontier process -- extract-min settling, settled nodes
 optimal throughout (AlgoDijkstra) and the Floyd-Warshall
 intermediate-node loop -- table entries exactly the
 cheapest walks through intermediates below k, diagonal
-negativity matching negative cycles (AlgoFloyd), for
+negativity matching negative cycles (AlgoFloyd) and the
+A* frontier under a consistent heuristic -- extract-min
+by f settling optimally (AlgoAStar), for
 functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program

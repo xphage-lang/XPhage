@@ -25,6 +25,34 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: A* frontier process ∀-theorems — an
+  `AlgoAStar` model in `tests/formal/lean/XPhageCore.lean`
+  of `graph_astar`'s heap frontier, abstracted to
+  extract-min by `f = g + heuristic` settling each node
+  once and relaxing its row (heap layout is the earlier
+  `AlgoHeapArr` invariant; tie discipline and the exact
+  reconstructed path stay pinned by
+  `check_algo_linkage.py`). Honest scope: settling once
+  is proved under a consistent heuristic (`h u ≤ w + h v`
+  per edge), stronger than the surface's admissible
+  contract, under which settled nodes can improve and
+  re-expand — that re-expansion and parent reconstruction
+  are not modelled. Proved for every edge list with
+  non-negative weights and every consistent heuristic:
+  the Dijkstra invariant is preserved by every
+  extract-min-by-`f` step with the extracted node optimal
+  (`astarInv_step` — the fact the surface's goal pop
+  relies on), and the final table is stable, achievable,
+  optimal and non-negative at finite entries, `none`
+  exactly at unreachable nodes (`astar_process_spec`), so
+  a reached goal entry is an achievable optimal cost.
+  Consistent heuristics with `h goal ≤ 0` are admissible,
+  heuristic `0` is consistent (Dijkstra). Sources: Hart,
+  Nilsson & Raphael, IEEE Trans. SSC 4(2), 1968; Dijkstra,
+  Numerische Mathematik 1, 1959; Williams, CACM 7(6),
+  1964. Not a whole-language claim, limitations stays, no
+  `sorry`.
+
 - Formal core: Floyd-Warshall k-loop ∀-theorems — an
   `AlgoFloyd` model in `tests/formal/lean/XPhageCore.lean`
   of `graph_floyd_warshall`'s intermediate-node loop as

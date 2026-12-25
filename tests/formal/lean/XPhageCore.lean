@@ -56765,11 +56765,12 @@ theorem parser_progress {fuel : Nat}
    the converse detection direction (relaxable after `n - 1`
    rounds, or stability by round `n - 1`, implies a negative
    cycle / no negative cycle) rests on the simple-path length
-   bound; the A* binary-heap frontier and A* parent
-   reconstruction are likewise unmodelled (the Dijkstra
-   frontier process is modelled in `AlgoDijkstra` below
-   and the Floyd-Warshall intermediate-node loop in
-   `AlgoFloyd`).  Those parts are pinned by
+   bound; A* parent reconstruction is likewise unmodelled
+   (the Dijkstra frontier process is modelled in
+   `AlgoDijkstra` below, the Floyd-Warshall
+   intermediate-node loop in `AlgoFloyd`, and the A*
+   frontier under a consistent heuristic in `AlgoAStar`).
+   Those parts are pinned by
    tests/formal/check_algo_linkage.py against an independent
    specification oracle.  Dijkstra/A*/Floyd enter as
    specification corollaries of the same table: non-negative
@@ -60046,5 +60047,417 @@ example : fw goldenEdges 5 0 4 = none := by decide
 example : fw goldenEdges 5 2 3 = some 3 := by decide
 
 end AlgoFloyd
+
+/- ── Algo stdlib model: A* frontier process ──────────────────
+
+   The `AlgoSP` section above proved the A* specification
+   corollary (`astar_spec`) with the heap frontier and
+   parent reconstruction unmodelled.  This section models
+   the frontier process.  Correspondence with `graph_astar`
+   in library/algo/algo.xh: the surface keeps `g` scores
+   (`-1` = unreached), a parallel-array binary heap of
+   `(f = g + heuristic, node)` entries (ties by smaller
+   node id), pops the smallest `f`, skips stale entries,
+   returns the reconstructed path when the goal is popped,
+   and relaxes the popped node's row, pushing improved
+   entries.  The model abstracts the heap to extract-min
+   over frontier entries keyed by `f` (heap layout is the
+   `AlgoHeapArr` invariant; tie discipline and the exact
+   returned path are pinned by
+   tests/formal/check_algo_linkage.py), relaxes exactly
+   the settled node's row (`relaxRow` from `AlgoDijkstra`),
+   and settles nodes in `f` order until the frontier
+   empties rather than stopping at the goal pop -- the
+   goal's `g` is already optimal when it is settled
+   (`astarInv_step`), which is the fact the surface's
+   early stop relies on.  Parent pointers and path
+   reconstruction are not modelled; achievability of the
+   goal entry is the existence of an optimal walk.
+
+   Honest scope: the surface contract is an admissible
+   heuristic, under which a settled node can later improve
+   and be re-expanded (the surface has no closed set).
+   This model settles each node once, which is correct
+   under the stronger consistent-heuristic hypothesis
+   (`Consistent`: `h u ≤ w + h v` on every edge, the
+   hypothesis under which Hart/Nilsson/Raphael's A* is
+   label-setting); admissible-but-inconsistent
+   re-expansion is not modelled and stays pinned by the
+   linkage oracle.  Consistent heuristics are admissible
+   when `h goal ≤ 0` (`admissible_of_consistent`), and
+   heuristic `0` is consistent under non-negative weights
+   -- Dijkstra, as documented on the surface.  The named
+   panics (negative weight, out-of-range node, wrong-length
+   heuristic) are validity hypotheses.
+
+   Proved for every edge list with non-negative weights
+   and every consistent heuristic: the Dijkstra invariant
+   (`DijkInv`) is preserved by every extract-min-by-`f`
+   step, the extracted node is optimal (first-exit edge
+   of any walk to it, consistency bounding the heuristic
+   along the remaining walk), and the final table is
+   stable, achievable, optimal and non-negative at finite
+   entries, `none` exactly at unreachable nodes
+   (`astar_process_spec`); in particular a reached goal
+   entry is an achievable optimal cost and an unreached
+   goal means no walk exists.  Sources: Hart, Nilsson &
+   Raphael, "A formal basis for the heuristic
+   determination of minimum cost paths", IEEE Transactions
+   on Systems Science and Cybernetics 4(2), 1968;
+   Dijkstra, Numerische Mathematik 1, 1959; Williams,
+   "Algorithm 232: Heapsort", CACM 7(6), 1964.  The model
+   and proofs are this project's own. -/
+
+namespace AlgoAStar
+
+open AlgoSP AlgoDijkstra
+
+/-- Consistent heuristic: `h` never drops by more than an
+    edge's weight along that edge. -/
+def Consistent (E : List Edge) (h : Nat → Int) : Prop :=
+  ∀ e ∈ E, h e.1 ≤ e.2.2 + h e.2.1
+
+/-- Consistency bounds the heuristic along any walk. -/
+theorem consistent_le_path {E : List Edge} {h : Nat → Int}
+    (hcon : Consistent E h) :
+    ∀ {a b : Nat} {c : Int} {k : Nat},
+      WPath E a b c k → h a ≤ c + h b := by
+  intro a b c k hpath
+  induction hpath with
+  | refl => simp
+  | step hpath he ih =>
+      rename_i b' c' cost kk w
+      have hstep := hcon _ he
+      dsimp only at hstep
+      omega
+
+/-- A consistent heuristic with `h goal ≤ 0` is admissible
+    in the `AlgoSP` sense. -/
+theorem admissible_of_consistent {E : List Edge}
+    {h : Nat → Int} {goal : Nat}
+    (hcon : Consistent E h) (hgoal : h goal ≤ 0) :
+    Admissible E h goal := by
+  intro v c k hpath
+  have := consistent_le_path hcon hpath
+  omega
+
+theorem consistent_zero {E : List Edge}
+    (hnn : ∀ e ∈ E, 0 ≤ e.2.2) :
+    Consistent E (fun _ => 0) := by
+  intro e he
+  simp only []
+  have := hnn e he
+  omega
+
+/-- Frontier entries keyed by `f = g + h`. -/
+def frontierEntriesF (d : Nat → Option Int) (h : Nat → Int)
+    (N S : List Nat) : List (Int × Nat) :=
+  N.filterMap (fun v =>
+    if v ∈ S then none else (d v).map (fun z => (z + h v, v)))
+
+theorem mem_frontierEntriesF {d : Nat → Option Int}
+    {h : Nat → Int} {N S : List Nat} {f : Int} {v : Nat} :
+    (f, v) ∈ frontierEntriesF d h N S ↔
+      v ∈ N ∧ v ∉ S ∧ ∃ z, d v = some z ∧ f = z + h v := by
+  simp only [frontierEntriesF, List.mem_filterMap]
+  constructor
+  · rintro ⟨x, hxN, hx⟩
+    by_cases hxS : x ∈ S
+    · rw [ite_eq_left hxS] at hx; simp at hx
+    · rw [ite_eq_right hxS] at hx
+      cases hd : d x with
+      | none => simp [hd] at hx
+      | some z =>
+          simp only [hd, Option.map_some] at hx
+          injection hx with hx
+          injection hx with hf hv
+          exact ⟨hv ▸ hxN, hv ▸ hxS, z, by rw [← hv, hd],
+            by rw [← hf, hv]⟩
+  · rintro ⟨hvN, hvS, z, hd, rfl⟩
+    exact ⟨v, hvN, by rw [ite_eq_right hvS, hd]; rfl⟩
+
+/-- One extract-min-by-`f` step preserves the Dijkstra
+    invariant; the extracted node is settled optimally.
+    This is the step the surface's goal pop relies on. -/
+theorem astarInv_step {E : List Edge} {s : Nat}
+    {h : Nat → Int} {S : List Nat}
+    {d : Nat → Option Int} {du : Int} {u : Nat}
+    (hnn : ∀ e ∈ E, 0 ≤ e.2.2) (hcon : Consistent E h)
+    (hInv : DijkInv E s S d)
+    (huN : u ∈ nodeList E s) (huS : u ∉ S)
+    (hdu : d u = some du)
+    (hmin : ∀ v ∈ nodeList E s, v ∉ S → ∀ z,
+      d v = some z → du + h u ≤ z + h v) :
+    DijkInv E s (u :: S) (relaxRow E d u) := by
+  obtain ⟨hSnd, hds, hach, hsettled, hfrontier, hSN⟩ := hInv
+  have hach' : Achievable E s (relaxRow E d u) :=
+    relaxRow_achievable hach
+  have huopt : ∀ c k, WPath E s u c k → du ≤ c := by
+    intro c k hpath
+    by_cases hsS : s ∈ S
+    · obtain ⟨a, b, w, ca, cb, ka, kb, haS, hbS, he, hpa,
+        hpb, hc⟩ := path_first_unsettled hsS hpath huS
+      obtain ⟨za, hda, haopt⟩ := hsettled a haS
+      obtain ⟨yb, hdb, hyb⟩ := hfrontier a haS za hda
+        (a, b, w) he rfl
+      have hbN : b ∈ nodeList E s :=
+        mem_nodeList.mpr (Or.inr ⟨(a, b, w), he,
+          Or.inr rfl⟩)
+      have hminb : du + h u ≤ yb + h b :=
+        hmin b hbN hbS yb hdb
+      have hh : h b ≤ cb + h u :=
+        consistent_le_path hcon hpb
+      have hca : za ≤ ca := haopt ca ka hpa
+      dsimp only at hyb
+      omega
+    · have hmins : du + h u ≤ 0 + h s :=
+        hmin s (mem_nodeList.mpr (Or.inl rfl)) hsS 0 hds
+      have hh : h s ≤ c + h u :=
+        consistent_le_path hcon hpath
+      omega
+  have hd'u : relaxRow E d u u = some du :=
+    relaxRow_eq_of_optimal hach hdu huopt
+  refine ⟨List.nodup_cons.mpr ⟨huS, hSnd⟩, ?_, hach', ?_,
+    ?_, ?_⟩
+  · exact relaxRow_eq_of_optimal hach hds
+      (fun c k hpath => path_cost_nonneg hnn hpath)
+  · intro v hv
+    cases hv with
+    | head => exact ⟨du, hd'u, huopt⟩
+    | tail _ hv =>
+        obtain ⟨z, hdv, hvopt⟩ := hsettled v hv
+        exact ⟨z, relaxRow_eq_of_optimal hach hdv hvopt,
+          hvopt⟩
+  · intro a ha z hda e he hea
+    cases ha with
+    | head =>
+        have hduz : du = z :=
+          Option.some.inj (hd'u.symm.trans hda)
+        have heF : e ∈ E.filter (fun e => decide (e.1 = u)) :=
+          List.mem_filter.mpr ⟨he, by simp [hea]⟩
+        obtain ⟨y, hy, hle⟩ := foldl_relax_edge_le
+          (E.filter (fun e => decide (e.1 = u))) d du heF
+          (by rw [hea]; exact hdu)
+        exact ⟨y, hy, by omega⟩
+    | tail _ ha =>
+        obtain ⟨za, hdza, haopt⟩ := hsettled a ha
+        have hd'a : relaxRow E d u a = some za :=
+          relaxRow_eq_of_optimal hach hdza haopt
+        have hz : z = za :=
+          (Option.some.inj (hd'a.symm.trans hda)).symm
+        obtain ⟨y, hdy, hy⟩ := hfrontier a ha za hdza e he hea
+        obtain ⟨y', hy', hle⟩ := relaxRow_le hdy
+        exact ⟨y', hy', by omega⟩
+  · intro v hv
+    cases hv with
+    | head => exact huN
+    | tail _ hv => exact hSN v hv
+
+/-- The A* process: extract the cheapest `f` frontier
+    entry, settle its node, relax its row. -/
+def astarFrom (E : List Edge) (h : Nat → Int)
+    (N : List Nat) :
+    Nat → List Nat → (Nat → Option Int) →
+    List Nat × (Nat → Option Int)
+  | 0, S, d => (S, d)
+  | fuel + 1, S, d =>
+      match minEntry (frontierEntriesF d h N S) with
+      | none => (S, d)
+      | some p =>
+          astarFrom E h N fuel (p.2 :: S) (relaxRow E d p.2)
+
+theorem astarFrom_invariant {E : List Edge} {s : Nat}
+    {h : Nat → Int}
+    (hnn : ∀ e ∈ E, 0 ≤ e.2.2) (hcon : Consistent E h) :
+    ∀ (fuel : Nat) (S : List Nat) (d : Nat → Option Int),
+      DijkInv E s S d →
+      DijkInv E s (astarFrom E h (nodeList E s) fuel S d).1
+        (astarFrom E h (nodeList E s) fuel S d).2 ∧
+      (frontierEntriesF
+          (astarFrom E h (nodeList E s) fuel S d).2 h
+          (nodeList E s)
+          (astarFrom E h (nodeList E s) fuel S d).1 = [] ∨
+        (astarFrom E h (nodeList E s) fuel S d).1.length =
+          S.length + fuel) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro S d hInv
+      exact ⟨hInv, Or.inr (by simp [astarFrom])⟩
+  | succ fuel ih =>
+      intro S d hInv
+      cases hm : minEntry
+          (frontierEntriesF d h (nodeList E s) S) with
+      | none =>
+          have hstop : astarFrom E h (nodeList E s)
+              (fuel + 1) S d = (S, d) := by
+            simp [astarFrom, hm]
+          rw [hstop]
+          exact ⟨hInv, Or.inl (minEntry_none_iff.mp hm)⟩
+      | some p =>
+          obtain ⟨f, u⟩ := p
+          have hstep : astarFrom E h (nodeList E s)
+              (fuel + 1) S d =
+              astarFrom E h (nodeList E s) fuel (u :: S)
+                (relaxRow E d u) := by
+            simp [astarFrom, hm]
+          have hmem := mem_frontierEntriesF.mp
+            (minEntry_mem hm)
+          obtain ⟨huN, huS, du, hdu, hf⟩ := hmem
+          have hmin : ∀ v ∈ nodeList E s, v ∉ S → ∀ z,
+              d v = some z → du + h u ≤ z + h v := by
+            intro v hvN hvS z hdv
+            have hle := minEntry_le hm (z + h v, v)
+              (mem_frontierEntriesF.mpr
+                ⟨hvN, hvS, z, hdv, rfl⟩)
+            dsimp only at hle
+            omega
+          obtain ⟨hInv', hstop⟩ := ih _ _
+            (astarInv_step hnn hcon hInv huN huS hdu hmin)
+          rw [hstep]
+          refine ⟨hInv', ?_⟩
+          cases hstop with
+          | inl h => exact Or.inl h
+          | inr h =>
+              refine Or.inr ?_
+              simp only [List.length_cons] at h
+              omega
+
+/-- The A* process result table from `s`. -/
+def astar (E : List Edge) (h : Nat → Int) (s : Nat) :
+    Nat → Option Int :=
+  (astarFrom E h (nodeList E s)
+    ((nodeList E s).length + 1) [] (init s)).2
+
+/-- A* process correctness under a consistent heuristic:
+    the final table is stable, achievable, optimal and
+    non-negative at finite entries, `none` exactly at
+    unreachable nodes.  A reached goal entry is therefore
+    an achievable optimal cost -- the cost of the path the
+    surface reconstructs -- and `none` at the goal means
+    no walk exists. -/
+theorem astar_process_spec {E : List Edge} {s : Nat}
+    {h : Nat → Int}
+    (hnn : ∀ e ∈ E, 0 ≤ e.2.2) (hcon : Consistent E h) :
+    Stable E (astar E h s) ∧ Achievable E s (astar E h s) ∧
+    (∀ v z, astar E h s v = some z →
+      0 ≤ z ∧ ∀ c k, WPath E s v c k → z ≤ c) ∧
+    (∀ v, astar E h s v = none ↔
+      ∀ c k, ¬ WPath E s v c k) := by
+  obtain ⟨hInv, hstop⟩ := astarFrom_invariant hnn hcon
+    ((nodeList E s).length + 1) [] (init s)
+    (dijkInv_init E s)
+  obtain ⟨hSnd, hds, hach, hsettled, hfrontier, hSN⟩ := hInv
+  have hstop' : frontierEntriesF (astar E h s) h
+      (nodeList E s)
+      (astarFrom E h (nodeList E s)
+        ((nodeList E s).length + 1) [] (init s)).1 = [] := by
+    cases hstop with
+    | inl hstop => exact hstop
+    | inr hlen =>
+        exfalso
+        have hSle :
+            (astarFrom E h (nodeList E s)
+              ((nodeList E s).length + 1) [] (init s)).1.length
+              ≤ (nodeList E s).length :=
+          List.Nodup.length_le_of_subset hSnd hSN
+        simp only [List.length_nil] at hlen
+        omega
+  have hsS : s ∈ (astarFrom E h (nodeList E s)
+      ((nodeList E s).length + 1) [] (init s)).1 := by
+    by_cases hsS : s ∈ (astarFrom E h (nodeList E s)
+        ((nodeList E s).length + 1) [] (init s)).1
+    · exact hsS
+    · exfalso
+      have hmem : (0 + h s, s) ∈
+          frontierEntriesF (astar E h s) h (nodeList E s)
+          (astarFrom E h (nodeList E s)
+            ((nodeList E s).length + 1) [] (init s)).1 :=
+        mem_frontierEntriesF.mpr
+          ⟨mem_nodeList.mpr (Or.inl rfl), hsS, 0, hds, rfl⟩
+      rw [hstop'] at hmem
+      simp at hmem
+  have hnone_of_unsettled : ∀ v,
+      v ∉ (astarFrom E h (nodeList E s)
+        ((nodeList E s).length + 1) [] (init s)).1 →
+      astar E h s v = none := by
+    intro v hvS
+    cases hdv : astar E h s v with
+    | none => rfl
+    | some z =>
+        exfalso
+        obtain ⟨k, hk⟩ := hach v z hdv
+        have hvN : v ∈ nodeList E s := by
+          cases hk with
+          | refl => exact mem_nodeList.mpr (Or.inl rfl)
+          | step _ he =>
+              exact mem_nodeList.mpr
+                (Or.inr ⟨_, he, Or.inr rfl⟩)
+        have hmem : (z + h v, v) ∈
+            frontierEntriesF (astar E h s) h (nodeList E s)
+            (astarFrom E h (nodeList E s)
+              ((nodeList E s).length + 1) [] (init s)).1 :=
+          mem_frontierEntriesF.mpr ⟨hvN, hvS, z, hdv, rfl⟩
+        rw [hstop'] at hmem
+        simp at hmem
+  refine ⟨?_, hach, ?_, ?_⟩
+  · intro e he x hx
+    by_cases haS : e.1 ∈ (astarFrom E h (nodeList E s)
+        ((nodeList E s).length + 1) [] (init s)).1
+    · exact hfrontier e.1 haS x hx e he rfl
+    · rw [hnone_of_unsettled e.1 haS] at hx
+      simp at hx
+  · intro v z hdv
+    by_cases hvS : v ∈ (astarFrom E h (nodeList E s)
+        ((nodeList E s).length + 1) [] (init s)).1
+    · obtain ⟨z', hdv', hvopt⟩ := hsettled v hvS
+      have hdv'' : astar E h s v = some z' := hdv'
+      rw [hdv] at hdv''
+      injection hdv'' with hdv''
+      subst hdv''
+      obtain ⟨k, hk⟩ := hach v z hdv
+      exact ⟨path_cost_nonneg hnn hk, hvopt⟩
+    · rw [hnone_of_unsettled v hvS] at hdv
+      simp at hdv
+  · intro v
+    constructor
+    · intro hdv c k hpath
+      by_cases hvS : v ∈ (astarFrom E h (nodeList E s)
+          ((nodeList E s).length + 1) [] (init s)).1
+      · obtain ⟨z, hdv', -⟩ := hsettled v hvS
+        have hdv'' : astar E h s v = some z := hdv'
+        rw [hdv] at hdv''
+        simp at hdv''
+      · obtain ⟨a, b, w, ca, cb, ka, kb, haS, hbS, he, hpa,
+          hpb, hc⟩ := path_first_unsettled hsS hpath hvS
+        obtain ⟨za, hda, -⟩ := hsettled a haS
+        obtain ⟨yb, hdb, -⟩ := hfrontier a haS za hda
+          (a, b, w) he rfl
+        have hdb' : astar E h s b = some yb := hdb
+        rw [hnone_of_unsettled b hbS] at hdb'
+        simp at hdb'
+    · intro hpath
+      cases hdv : astar E h s v with
+      | none => rfl
+      | some z =>
+          obtain ⟨k, hk⟩ := hach v z hdv
+          exact absurd hk (hpath z k)
+
+-- Golden graph from `AlgoSP`, heuristic [4, 1, 3, 0, 0]
+-- (consistent): goal 3 optimal cost 4, node 4 unreachable.
+example :
+    astar goldenEdges (fun v => [4, 1, 3, 0, 0].getD v 0) 0 3
+      = some 4 := by
+  decide
+
+example :
+    astar goldenEdges (fun _ => 0) 0 3 = some 4 := by
+  decide
+
+example :
+    astar goldenEdges (fun _ => 0) 0 4 = none := by
+  decide
+
+end AlgoAStar
 
 end XPhageCore
