@@ -1,0 +1,103 @@
+~link "string"
+~link "collections"
+~link "os"
+
+// stdlib maturation: StringBuilder, map entry/iteration,
+// process capture with exit code. Expected output hand-computed
+// from the documented semantics of each pulse.
+
+pulse main() {
+    // ── StringBuilder ──
+    shadow b = sb_new()
+    beam f"sb_empty {sb_is_empty(b)} {sb_len(b)} [{sb_build(b)}]"
+    sb_push(b, "hello")
+    sb_push(b, "")
+    sb_push_char(b, ' ')
+    sb_push(b, "world")
+    sb_push_int(b, 42)
+    sb_push_bool(b, true)
+    beam f"sb1 [{sb_build(b)}] len {sb_len(b)} empty {sb_is_empty(b)}"
+    sb_push_line(b, "!")
+    beam f"sb2_len {sb_len(b)} build_len {sb_build(b).len()}"
+    shadow big = sb_new()
+    for i in 0..100 {
+        sb_push_int(big, i)
+        sb_push(big, ",")
+    }
+    beam f"sb_big_len {sb_len(big)} prefix {str_slice(sb_build(big), 0, 12)} suffix {str_slice_from(sb_build(big), sb_len(big) - 6)}"
+    sb_clear(b)
+    beam f"sb_cleared {sb_is_empty(b)} {sb_len(b)} [{sb_build(b)}]"
+    sb_push(b, "again")
+    beam f"sb_reuse [{sb_build(b)}]"
+
+    // ── map entry / iteration ──
+    shadow counts: Map<str, int> = spawn Map<str, int> { }
+    shadow words: Vec<str> = spawn Vec<str> { }
+    words.push("b")
+    words.push("a")
+    words.push("b")
+    words.push("b")
+    words.push("a")
+    words.push("c")
+    for i in 0..words.len() {
+        atom w = words.get(i)
+        map_update_or_insert(counts, w, 1, |n| n + 1)
+    }
+    atom entries = map_entries(counts)
+    beam f"entries_len {entries.len()}"
+    for i in 0..entries.len() {
+        atom e = entries.get(i)
+        beam f"entry {e.0}={e.1}"
+    }
+    atom ka = "a"
+    atom kb = "b"
+    atom ky = "y"
+    atom kz = "z"
+    beam f"get_or_insert_hit {map_get_or_insert(counts, ka, 99)}"
+    beam f"get_or_insert_miss {map_get_or_insert(counts, kz, 7)} stored {map_get_or(counts, kz, -1)}"
+    beam f"get_or_insert_with_hit {map_get_or_insert_with(counts, kb, || 55)}"
+    beam f"get_or_insert_with_miss {map_get_or_insert_with(counts, ky, || 55)}"
+    probe map_update(counts, "a", |n| n * 10) {
+        diverge Option.Some(v) -> beam f"update_hit {v}"
+        diverge Option.None -> beam "update_hit none"
+    }
+    probe map_update(counts, "missing", |n| n * 10) {
+        diverge Option.Some(v) -> beam f"update_miss {v}"
+        diverge Option.None -> beam "update_miss none"
+    }
+    atom kmiss = "missing"
+    beam f"update_miss_not_inserted {map_has(counts, kmiss)}"
+    // Closures capture by snapshot, so map_each is for side
+    // effects (printing, writing); accumulate via map_entries.
+    map_each(counts, |k, v| { beam f"map_each {k}:{v}" })
+    shadow s: Set<int> = spawn Set<int> { }
+    set_put(s, 3)
+    set_put(s, 1)
+    set_put(s, 3)
+    set_each(s, |x| { beam f"set_each {x}" })
+
+    // ── process capture ──
+    atom cmd_echo = "echo hello"
+    probe os_capture(cmd_echo) {
+        diverge Result.Ok(r) -> beam f"capture_echo code {r.code} out [{str_trim(r.output)}] rawlen {r.output.len()}"
+        diverge Result.Err(e) -> beam f"capture_echo err {e.kind}"
+    }
+    atom cmd_multi = "printf 'x\\ny\\n'"
+    probe os_capture(cmd_multi) {
+        diverge Result.Ok(r) -> {
+            atom lines = str_split_lines(r.output)
+            beam f"capture_multi code {r.code} lines {lines.len()} first {lines.get(0)} second {lines.get(1)} rawlen {r.output.len()}"
+        }
+        diverge Result.Err(e) -> beam f"capture_multi err {e.kind}"
+    }
+    atom cmd_fail = "echo oops; exit 3"
+    probe os_capture(cmd_fail) {
+        diverge Result.Ok(r) -> beam f"capture_fail code {r.code} out [{str_trim(r.output)}]"
+        diverge Result.Err(e) -> beam f"capture_fail err {e.kind}"
+    }
+    atom cmd_none = "true"
+    probe os_capture(cmd_none) {
+        diverge Result.Ok(r) -> beam f"capture_none code {r.code} rawlen {r.output.len()}"
+        diverge Result.Err(e) -> beam f"capture_none err {e.kind}"
+    }
+}
