@@ -61646,4 +61646,156 @@ example : countSorted [1, 2, 2, 2, 5] 4 = 0 := by decide
 
 end AlgoBounds
 
+/-! ## Algo stdlib: prefix sums and range sum ∀-theorems
+
+    `algo_prefix_sum_int` builds the exclusive scan with
+    the total appended: `out[0] = 0`,
+    `out[i + 1] = out[i] + v[i]`, `len + 1` entries, so
+    `algo_range_sum_int` answers any window sum with one
+    subtraction.  The model is the same scan read
+    functionally (`prefixSums`), proved for every list:
+    length `len + 1`, head `0`, entry `n` is the sum of
+    the first `n` elements (`prefixSums_getAt`, for
+    `n ≤ len`), consecutive entries differ by the
+    element between them, and the range subtraction is
+    exactly the window sum
+    (`rangeSum_spec`: `prefix[hi] - prefix[lo]` is the
+    sum of `v[lo..hi)` for `lo ≤ hi ≤ len`, the surface
+    window contract; out-of-range windows panic on the
+    surface and are outside the theorem).  The float
+    twin is not modelled (rounding is not exact), `Vec`
+    layout is abstracted to list, and the surface is
+    tied by `check_algo_linkage.py` prefix cases and
+    the golden prefix lines.
+
+    Source: Blelloch, "Prefix Sums and Their
+    Applications", CMU-CS-90-190, 1990 (the scan /
+    all-prefix-sums operation; the surface form is the
+    exclusive scan with the total appended).  The model
+    and proofs are this project's own; no code copied. -/
+
+namespace AlgoPrefix
+
+open AlgoHeapArr
+
+/-- Exclusive scan with total appended:
+    `algo_prefix_sum_int`. -/
+def prefixSums : List Int → List Int
+  | [] => [0]
+  | x :: xs => 0 :: (prefixSums xs).map (fun s => x + s)
+
+theorem prefixSums_length (l : List Int) :
+    (prefixSums l).length = l.length + 1 := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih => simp [prefixSums, ih]
+
+theorem prefixSums_head (l : List Int) :
+    getAt (prefixSums l) 0 = 0 := by
+  cases l <;> rfl
+
+theorem getAt_map_add (l : List Int) (x : Int) (n : Nat)
+    (hn : n < l.length) :
+    getAt (l.map (fun s => x + s)) n = x + getAt l n := by
+  unfold getAt
+  rw [List.getD, List.getD, List.getElem?_map,
+    List.getElem?_eq_getElem hn]
+  rfl
+
+/-- Entry `n` of the scan is the sum of the first `n`
+    elements, for every list and every `n ≤ len`. -/
+theorem prefixSums_getAt :
+    ∀ (l : List Int) (n : Nat), n ≤ l.length →
+      getAt (prefixSums l) n = (l.take n).sum := by
+  intro l
+  induction l with
+  | nil =>
+      intro n hn
+      have : n = 0 := by
+        simp only [List.length_nil] at hn
+        omega
+      subst this
+      rfl
+  | cons x xs ih =>
+      intro n hn
+      cases n with
+      | zero => rfl
+      | succ n =>
+          have hn' : n ≤ xs.length := by
+            simp only [List.length_cons] at hn
+            omega
+          have hlen : n < (prefixSums xs).length := by
+            rw [prefixSums_length]
+            omega
+          show getAt (0 :: (prefixSums xs).map (fun s => x + s))
+              (n + 1) = ((x :: xs).take (n + 1)).sum
+          have hget : getAt (0 :: (prefixSums xs).map
+                (fun s => x + s)) (n + 1) =
+              getAt ((prefixSums xs).map (fun s => x + s)) n := rfl
+          rw [hget, getAt_map_add _ _ _ hlen, ih n hn']
+          simp [List.take_succ_cons]
+
+/-- Consecutive scan entries differ by the element
+    between them: `prefix[i + 1] - prefix[i] = v[i]`. -/
+theorem prefixSums_step {l : List Int} {i : Nat}
+    (hi : i < l.length) :
+    getAt (prefixSums l) (i + 1) - getAt (prefixSums l) i =
+      getAt l i := by
+  rw [prefixSums_getAt l (i + 1) (by omega),
+    prefixSums_getAt l i (by omega)]
+  have htake : l.take (i + 1) = l.take i ++ [getAt l i] := by
+    rw [List.take_add_one]
+    cases h : l[i]? with
+    | none =>
+        rw [List.getElem?_eq_none_iff] at h
+        omega
+    | some v =>
+        simp only [Option.toList_some]
+        congr 1
+        unfold getAt
+        rw [List.getD, h]
+        rfl
+  rw [htake]
+  simp only [List.sum_append, List.sum_cons, List.sum_nil]
+  omega
+
+/-- Surface `algo_range_sum_int` on a scan built by
+    `algo_prefix_sum_int`: one subtraction. -/
+def rangeSum (l : List Int) (lo hi : Nat) : Int :=
+  getAt (prefixSums l) hi - getAt (prefixSums l) lo
+
+/-- The range subtraction is exactly the window sum,
+    for every list and every in-contract window
+    `lo ≤ hi ≤ len`. -/
+theorem rangeSum_spec {l : List Int} {lo hi : Nat}
+    (hlohi : lo ≤ hi) (hhi : hi ≤ l.length) :
+    rangeSum l lo hi = ((l.drop lo).take (hi - lo)).sum := by
+  unfold rangeSum
+  rw [prefixSums_getAt l hi hhi,
+    prefixSums_getAt l lo (by omega)]
+  have hsplit : l.take hi =
+      l.take lo ++ (l.drop lo).take (hi - lo) := by
+    have h := List.take_add (i := lo) (j := hi - lo) (l := l)
+    rw [show lo + (hi - lo) = hi by omega] at h
+    exact h
+  rw [hsplit]
+  simp only [List.sum_append]
+  omega
+
+/-- The total: the last scan entry is the whole sum. -/
+theorem prefixSums_total (l : List Int) :
+    getAt (prefixSums l) l.length = l.sum := by
+  rw [prefixSums_getAt l l.length (Nat.le_refl _),
+    List.take_length]
+
+example : prefixSums [3, 1, 7, 0, 4] = [0, 3, 4, 11, 11, 15] := by
+  decide
+example : prefixSums ([] : List Int) = [0] := by decide
+example : rangeSum [3, 1, 7, 0, 4] 1 4 = 8 := by decide
+example : rangeSum [3, 1, 7, 0, 4] 0 5 = 15 := by decide
+example : rangeSum [3, 1, 7, 0, 4] 2 2 = 0 := by decide
+example : rangeSum [-2, 5, -1] 0 2 = 3 := by decide
+
+end AlgoPrefix
+
 end XPhageCore

@@ -1945,6 +1945,28 @@ forward) is not modelled, and the logarithmic probe
 bound is not mechanized.  Not a whole-language
 claim; the limitations section stays.
 
+## Algo stdlib: prefix sums and range sum
+
+The `AlgoPrefix` model mechanizes
+`algo_prefix_sum_int` -- the exclusive scan with the
+total appended, `out[0] = 0`,
+`out[i + 1] = out[i] + v[i]` -- and
+`algo_range_sum_int`, for every list: the scan has
+`len + 1` entries, entry `n` is the sum of the first
+`n` elements (`prefixSums_getAt`), consecutive
+entries differ by the element between them, the last
+entry is the whole sum, and the one-subtraction range
+query is exactly the window sum
+(`rangeSum_spec`: `prefix[hi] - prefix[lo]` is the
+sum of `v[lo..hi)` for `lo ≤ hi ≤ len`).
+Out-of-range windows panic on the surface and are
+outside the theorem; the float twin is not modelled
+(rounding is not exact), `Vec` is abstracted to list,
+and the surface is tied by
+`tests/formal/check_algo_linkage.py` prefix cases
+and the golden prefix lines.  Not a whole-language
+claim; the limitations section stays.
+
 ## References
 
 - Wright & Felleisen, "A Syntactic Approach to Type Soundness",

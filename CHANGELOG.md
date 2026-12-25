@@ -25,6 +25,24 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: prefix sums and range sum ∀-theorems — an
+  `AlgoPrefix` model in `tests/formal/lean/XPhageCore.lean`
+  of `algo_prefix_sum_int` (exclusive scan with total
+  appended) and `algo_range_sum_int`, proved for every
+  list: scan length `len + 1`, head `0`, entry `n` is the
+  sum of the first `n` elements (`prefixSums_getAt`),
+  consecutive entries differ by the element between them
+  (`prefixSums_step`), the last entry is the whole sum,
+  and the one-subtraction range query is exactly the
+  window sum for every in-contract window
+  `lo ≤ hi ≤ len` (`rangeSum_spec`). Out-of-range windows
+  panic on the surface and are outside the theorem; the
+  float twin is not modelled (rounding is not exact);
+  `Vec` layout stays pinned by `check_algo_linkage.py`
+  prefix cases and the golden prefix lines. Source:
+  Blelloch, CMU-CS-90-190, 1990. Not a whole-language
+  claim, limitations stays, no `sorry`.
+
 - Formal core: lower/upper bound ∀-theorems — an
   `AlgoBounds` model in `tests/formal/lean/XPhageCore.lean`
   of `algo_lower_bound` / `algo_upper_bound` /

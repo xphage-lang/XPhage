@@ -33,7 +33,8 @@ reachable negative cycle (AlgoBFConverse), the heap
 drain / heap_sort sorted-permutation specification
 (AlgoHeapDrain) and the Floyd-Warshall in-place sweep
 aliasing theorem (AlgoFloydInPlace) and the
-lower/upper bound transition specification (AlgoBounds), for
+lower/upper bound transition specification (AlgoBounds)
+and the prefix-sum / range-sum specification (AlgoPrefix), for
 functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program
@@ -175,6 +176,13 @@ SCC_CASES = [
 ]
 
 # (sorted values, queries) for lower/upper/count bounds
+# (values, windows) for prefix sums / range sum
+PREFIX_CASES = [
+    ([3, 1, 7, 0, 4], [(0, 5), (1, 4), (2, 2), (0, 0)]),
+    ([], [(0, 0)]),
+    ([-2, 5, -1], [(0, 2), (1, 3)]),
+]
+
 BOUND_CASES = [
     ([1, 2, 2, 2, 5], [0, 2, 4, 5, 9]),
     ([], [3]),
@@ -766,6 +774,13 @@ def expected_lines():
             lo = bisect.bisect_left(vals, q)
             hi = bisect.bisect_right(vals, q)
             lines.append(f"bound{idx}_{q} {lo} {hi} {hi - lo}")
+    for idx, (vals, windows) in enumerate(PREFIX_CASES):
+        pref = [0]
+        for v in vals:
+            pref.append(pref[-1] + v)
+        lines.append(fmt(f"prefix{idx}", pref))
+        for lo, hi in windows:
+            lines.append(f"range{idx}_{lo}_{hi} {sum(vals[lo:hi])}")
     return lines
 
 
@@ -975,6 +990,16 @@ def gen_program():
                 f'    beam f"bound{idx}_{q} {{algo_lower_bound(bd{idx}, {q})}}'
                 f' {{algo_upper_bound(bd{idx}, {q})}}'
                 f' {{algo_count_sorted(bd{idx}, {q})}}"')
+    for idx, (vals, windows) in enumerate(PREFIX_CASES):
+        src.append(f"    shadow pf{idx}: Vec<int> = spawn Vec<int> {{ }}")
+        for v in vals:
+            src.append(f"    pf{idx}.push({v})")
+        src.append(
+            f'    show_ints("prefix{idx}", algo_prefix_sum_int(pf{idx}))')
+        for lo, hi in windows:
+            src.append(
+                f'    beam f"range{idx}_{lo}_{hi} '
+                f'{{algo_range_sum_int(algo_prefix_sum_int(pf{idx}), {lo}, {hi})}}"')
     src.append("}")
     return "\n".join(src) + "\n"
 
@@ -1026,7 +1051,8 @@ def main():
           f"kruskal x{len(KRUSKAL_CASES)}, "
           f"prim x{len(PRIM_CASES)}, "
           f"heap x{len(HEAP_CASES) * 8}, "
-          f"bounds x{sum(len(q) for _, q in BOUND_CASES)}); "
+          f"bounds x{sum(len(q) for _, q in BOUND_CASES)}, "
+          f"prefix x{sum(1 + len(w) for _, w in PREFIX_CASES)}); "
           "mismatch self-test caught")
     return 0
 
