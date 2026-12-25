@@ -232,14 +232,14 @@ permutation and stable for every input; heap push/pop
 preserve the heap invariant and pop returns a minimum for
 every heap, and draining by pop sorts, and the Vec array
 layout invariant (children 2i+1/2i+2, sift up/down, push,
-pop with last-element move) holds for every list in both
-min and max directions; the KMP failure
+pop with last-element move, bottom-up heapify from len/2)
+holds for every list in both min and max directions; the KMP failure
 table is the longest proper border at every position and
 search reports exactly the occurrence offsets, ascending,
 for every text and pattern — the Vec layout and index
 arithmetic are abstracted, tied to the surface by the
 golden algo/algo2 checks, a random differential and the
-algo linkage check; Hoare 1962, Williams 1964, Knuth,
+algo linkage check; Hoare 1962, Williams 1964, Floyd 1964, Knuth,
 Morris & Pratt 1977, Knuth TAoCP vol. 3).
 
 Scope, honestly: this is a mechanized proof for this
@@ -49562,21 +49562,28 @@ theorem algoHeap_golden :
    preserves it, returns the root, which is an extremum of
    the whole array (`heapArr_root_extremum`: minimum for
    min-heap, maximum for max-heap), and removes exactly
-   that element (`popArr_spec`).  `heapifyArr` is an
-   insertion fold over push, proved a heap permutation of
-   its input; the surface bottom-up `heapify_dir` loop
-   (sift down from len/2) is NOT modelled -- its result is
-   tied to the invariant only by the linkage check below
-   and the golden heapify lines.  Generic element type is
-   abstracted to Int, Vec to List; the surface is tied to
-   this model by tests/formal/check_algo_linkage.py
+   that element (`popArr_spec`).  Bottom-up heapify is
+   modelled as the surface loop itself (`heapifyDir`:
+   `i = len / 2`, decrement, sift down, down to 0) and
+   proved a heap permutation of its input for every list
+   in both directions (`heapifyDir_spec`), via a sift-down
+   correctness form relative to a parent-index bound
+   (`siftDown_ge_spec`: edges below the current index are
+   already heap-ordered, edges above it are not yet
+   touched).  `heapifyArr`, an insertion fold over push,
+   is also proved a heap permutation.  Generic element
+   type is abstracted to Int, Vec to List; the surface is
+   tied to this model by tests/formal/check_algo_linkage.py
    (push/pop/heapify drains, both directions, vs a sorted
-   oracle, mismatch self-test) and the golden algo/algo2
-   heap lines.
+   oracle, plus exact heapify layouts vs the loop oracle,
+   mismatch self-test) and the golden algo/algo2 heap
+   lines.  Correctness only: the bottom-up construction's
+   linear-time bound is not mechanized.
 
    Source: Williams, "Algorithm 232: Heapsort", CACM 1964,
-   cited above; Knuth, TAoCP vol. 3, §5.2.4.  The model
-   and proofs are this project's own. -/
+   cited above; Floyd, "Algorithm 245: Treesort 3", CACM
+   1964 (bottom-up heap construction); Knuth, TAoCP vol. 3,
+   §5.2.4.  The model and proofs are this project's own. -/
 
 namespace AlgoHeapArr
 
@@ -50317,9 +50324,9 @@ theorem popArr_empty (largest : Bool) :
 
 /-! ## Heapify (insertion fold; see header note) -/
 
-/-- Insertion-fold heapify over `pushArr`.  This proves a heap
-    permutation exists by insertion; it does not model the
-    surface bottom-up `heapify_dir` loop. -/
+/-- Insertion-fold heapify over `pushArr`: a heap permutation
+    by insertion.  The surface bottom-up `heapify_dir` loop
+    itself is `heapifyDir` below. -/
 def heapifyArr (largest : Bool) (l : List Int) : List Int :=
   l.foldl (pushArr largest) []
 
@@ -50355,6 +50362,284 @@ theorem heapifyArr_spec {largest : Bool} {l : List Int} :
   have hperm' : List.Perm (l.foldl (pushArr largest) []) l := by
     simpa using hperm
   exact hperm'.length_eq
+
+/-! ## Bottom-up heapify (surface `heapify_dir`) -/
+
+/-- Sift-down from `t` touches no position `k` before the
+    first child index `2*t+1`, except `t` itself: swaps move
+    to a child (`≥ 2*t+1`) and only descend from there.  This
+    is what lets the bottom-up loop leave the part of the
+    array above the current index alone. -/
+theorem getAt_siftDown_of_ne_lt {largest : Bool} :
+    ∀ (fuel : Nat) (l : List Int) (t k : Nat),
+      k ≠ t → k < 2 * t + 1 →
+      getAt (siftDown largest fuel l t) k = getAt l k
+  | 0, _, _, _, _, _ => rfl
+  | fuel + 1, l, t, k, hkt, hk => by
+      obtain ⟨htop_cases, -, -, htop_len⟩ :=
+        topIdx_spec (largest := largest) (l := l) (i := t)
+      by_cases htop : topIdx largest l t = t
+      · have hstep : siftDown largest (fuel + 1) l t = l := by
+          simp [siftDown, htop]
+        rw [hstep]
+      · generalize hcdef : topIdx largest l t = c
+        rw [hcdef] at htop_cases htop_len htop
+        have hc_child : c = 2 * t + 1 ∨ c = 2 * t + 2 := by
+          rcases htop_cases with h | h | h
+          · exact absurd h htop
+          · exact Or.inl h
+          · exact Or.inr h
+        have hc_len : c < l.length := htop_len htop
+        have hstep : siftDown largest (fuel + 1) l t =
+            siftDown largest fuel (swap l t c) c := by
+          simp [siftDown, hcdef, htop]
+        rw [hstep,
+          getAt_siftDown_of_ne_lt fuel (swap l t c) c k
+            (by omega) (by omega)]
+        exact at_swap_of_ne (by omega) hc_len hkt (by omega)
+
+/-- A bound below the root and its children stays below the
+    root after sift-down: the new root is the old root or one
+    of its children, and later swaps happen below it. -/
+theorem siftDown_root_bound {largest : Bool} {x : Int} :
+    ∀ (fuel : Nat) (l : List Int) (t : Nat),
+      t < l.length → leDir largest x (getAt l t) →
+      (∀ c : Nat, (c = 2 * t + 1 ∨ c = 2 * t + 2) →
+        c < l.length → leDir largest x (getAt l c)) →
+      leDir largest x (getAt (siftDown largest fuel l t) t)
+  | 0, _, _, _, hx, _ => hx
+  | fuel + 1, l, t, ht, hx, hchild => by
+      obtain ⟨htop_cases, -, -, htop_len⟩ :=
+        topIdx_spec (largest := largest) (l := l) (i := t)
+      by_cases htop : topIdx largest l t = t
+      · have hstep : siftDown largest (fuel + 1) l t = l := by
+          simp [siftDown, htop]
+        rw [hstep]
+        exact hx
+      · generalize hcdef : topIdx largest l t = c
+        rw [hcdef] at htop_cases htop_len htop
+        have hc_child : c = 2 * t + 1 ∨ c = 2 * t + 2 := by
+          rcases htop_cases with h | h | h
+          · exact absurd h htop
+          · exact Or.inl h
+          · exact Or.inr h
+        have hc_len : c < l.length := htop_len htop
+        have hstep : siftDown largest (fuel + 1) l t =
+            siftDown largest fuel (swap l t c) c := by
+          simp [siftDown, hcdef, htop]
+        rw [hstep,
+          getAt_siftDown_of_ne_lt fuel (swap l t c) c t
+            (by omega) (by omega),
+          at_swap_fst ht hc_len]
+        exact hchild c hc_child hc_len
+
+/-- Sift-down correctness relative to a parent-index bound,
+    the form the bottom-up loop needs: if every heap edge
+    whose parent index exceeds `t` already holds (the part
+    below `t` is heap-ordered; edges above `t` are not yet
+    anyone's business), then after sifting down from `t`
+    every edge whose parent index is at least `t` holds,
+    preserving length and permutation.  The edge into `t`
+    itself is the caller's to fix when it reaches `t`'s
+    parent. -/
+theorem siftDown_ge_spec {largest : Bool} :
+    ∀ (fuel : Nat) (l : List Int) (t : Nat),
+      t < l.length → l.length - t < fuel →
+      (∀ j : Nat, 0 < j → j < l.length → t < (j - 1) / 2 →
+        leDir largest (getAt l ((j - 1) / 2)) (getAt l j)) →
+      (∀ j : Nat, 0 < j → j < (siftDown largest fuel l t).length →
+        t ≤ (j - 1) / 2 →
+        leDir largest
+          (getAt (siftDown largest fuel l t) ((j - 1) / 2))
+          (getAt (siftDown largest fuel l t) j)) ∧
+        (siftDown largest fuel l t).length = l.length ∧
+        List.Perm (siftDown largest fuel l t) l
+  | 0, l, t, _, hf, _ => absurd hf (Nat.not_lt_zero _)
+  | fuel + 1, l, t, ht, hf, hedge => by
+      obtain ⟨htop_cases, htop_le, htop_child, htop_len⟩ :=
+        topIdx_spec (largest := largest) (l := l) (i := t)
+      by_cases htop : topIdx largest l t = t
+      · have hstep : siftDown largest (fuel + 1) l t = l := by
+          simp [siftDown, htop]
+        rw [hstep]
+        refine ⟨?_, rfl, List.Perm.refl l⟩
+        intro j hj0 hjlen hjpar
+        by_cases hpar_t : (j - 1) / 2 = t
+        · have hj_child : j = 2 * t + 1 ∨ j = 2 * t + 2 := by
+            omega
+          rw [hpar_t, ← htop]
+          exact htop_child j hj_child hjlen
+        · exact hedge j hj0 hjlen (by omega)
+      · generalize hcdef : topIdx largest l t = c
+        rw [hcdef] at htop_cases htop_le htop_child htop_len htop
+        have hc_child : c = 2 * t + 1 ∨ c = 2 * t + 2 := by
+          rcases htop_cases with h | h | h
+          · exact absurd h htop
+          · exact Or.inl h
+          · exact Or.inr h
+        have hc_len : c < l.length := htop_len htop
+        have hc_gt : t < c := by omega
+        have hstep : siftDown largest (fuel + 1) l t =
+            siftDown largest fuel (swap l t c) c := by
+          simp [siftDown, hcdef, htop]
+        rw [hstep]
+        have hedge' : ∀ j : Nat, 0 < j →
+            j < (swap l t c).length → c < (j - 1) / 2 →
+            leDir largest (getAt (swap l t c) ((j - 1) / 2))
+              (getAt (swap l t c) j) := by
+          intro j hj0 hjlen hjpar
+          rw [length_swap] at hjlen
+          rw [at_swap_of_ne ht hc_len (by omega) (by omega),
+            at_swap_of_ne ht hc_len (by omega) (by omega)]
+          exact hedge j hj0 hjlen (by omega)
+        obtain ⟨hedges, hlen, hperm⟩ :=
+          siftDown_ge_spec fuel (swap l t c) c
+            (by rw [length_swap]; exact hc_len)
+            (by rw [length_swap]; omega)
+            hedge'
+        refine ⟨?_, by rw [hlen, length_swap],
+          hperm.trans (perm_swap l t c ht hc_len)⟩
+        intro j hj0 hjlen hjpar
+        have hjlen_l : j < l.length := by
+          rwa [hlen, length_swap] at hjlen
+        by_cases hpar_t : (j - 1) / 2 = t
+        · have hj_child : j = 2 * t + 1 ∨ j = 2 * t + 2 := by
+            omega
+          have hroot :
+              getAt (siftDown largest fuel (swap l t c) c) t =
+                getAt l c := by
+            rw [getAt_siftDown_of_ne_lt fuel (swap l t c) c t
+                  (by omega) (by omega),
+              at_swap_fst ht hc_len]
+          rw [hpar_t, hroot]
+          by_cases hjc : j = c
+          · rw [hjc]
+            exact siftDown_root_bound fuel (swap l t c) c
+              (by rw [length_swap]; exact hc_len)
+              (by
+                rw [at_swap_snd ht hc_len]
+                exact htop_le)
+              (by
+                intro d hd hdlen
+                rw [length_swap] at hdlen
+                rw [at_swap_of_ne ht hc_len (by omega) (by omega)]
+                have h2 := hedge d (by omega) hdlen (by omega)
+                rwa [show (d - 1) / 2 = c by omega] at h2)
+          · have hj_pres :
+                getAt (siftDown largest fuel (swap l t c) c) j =
+                  getAt l j := by
+              rw [getAt_siftDown_of_ne_lt fuel (swap l t c) c j
+                    hjc (by omega),
+                at_swap_of_ne ht hc_len (by omega) hjc]
+            rw [hj_pres]
+            exact htop_child j hj_child hjlen_l
+        · by_cases hpar_c : c ≤ (j - 1) / 2
+          · exact hedges j hj0 (by rwa [hlen, length_swap]) hpar_c
+          · have hpar_pres :
+                getAt (siftDown largest fuel (swap l t c) c)
+                    ((j - 1) / 2) =
+                  getAt l ((j - 1) / 2) := by
+              rw [getAt_siftDown_of_ne_lt fuel (swap l t c) c
+                    ((j - 1) / 2) (by omega) (by omega),
+                at_swap_of_ne ht hc_len (by omega) (by omega)]
+            have hj_pres :
+                getAt (siftDown largest fuel (swap l t c) c) j =
+                  getAt l j := by
+              rw [getAt_siftDown_of_ne_lt fuel (swap l t c) c j
+                    (by omega) (by omega),
+                at_swap_of_ne ht hc_len (by omega) (by omega)]
+            rw [hpar_pres, hj_pres]
+            exact hedge j hj0 hjlen_l (by omega)
+
+/-- The bottom-up loop, counted down: `heapifyDown largest k l`
+    sifts down from `k - 1`, then `k - 2`, …, then `0` — the
+    surface loop variable `i` starting at `k`, decrementing
+    before each `heap_sift_down_dir`. -/
+def heapifyDown (largest : Bool) : Nat → List Int → List Int
+  | 0, l => l
+  | k + 1, l =>
+      heapifyDown largest k (siftDown largest (l.length + 1) l k)
+
+/-- Loop invariant: if every heap edge whose parent index is
+    at least `k` already holds (initially vacuous at
+    `k = length / 2`, where such a child would be out of
+    bounds; leaves need no work), the remaining countdown
+    establishes the full invariant, preserving length and
+    permutation. -/
+theorem heapifyDown_spec {largest : Bool} :
+    ∀ (k : Nat) (l : List Int), k ≤ l.length / 2 →
+      (∀ j : Nat, 0 < j → j < l.length → k ≤ (j - 1) / 2 →
+        leDir largest (getAt l ((j - 1) / 2)) (getAt l j)) →
+      HeapArr largest (heapifyDown largest k l) ∧
+        (heapifyDown largest k l).length = l.length ∧
+        List.Perm (heapifyDown largest k l) l
+  | 0, l, _, hedge =>
+      ⟨heapArr_of_edge
+        (fun j hj0 hjlen => hedge j hj0 hjlen (Nat.zero_le _)),
+        rfl, List.Perm.refl l⟩
+  | k + 1, l, hk, hedge => by
+      have hk_len : k < l.length := by omega
+      obtain ⟨hedges, hlen, hperm⟩ :=
+        siftDown_ge_spec (l.length + 1) l k hk_len (by omega)
+          (fun j hj0 hjlen hjpar =>
+            hedge j hj0 hjlen (by omega))
+      have hstep : heapifyDown largest (k + 1) l =
+          heapifyDown largest k
+            (siftDown largest (l.length + 1) l k) := rfl
+      rw [hstep]
+      obtain ⟨hheap, hlen2, hperm2⟩ :=
+        heapifyDown_spec k (siftDown largest (l.length + 1) l k)
+          (by rw [hlen]; omega)
+          (fun j hj0 hjlen hjpar => hedges j hj0 hjlen hjpar)
+      exact ⟨hheap, by rw [hlen2, hlen], hperm2.trans hperm⟩
+
+/-- Surface `heapify_dir`: `i = len / 2`; while `i > 0`,
+    decrement `i` and sift down from `i`.  `heapify` is the
+    `false` reading, `heapify_max` the `true` one. -/
+def heapifyDir (largest : Bool) (l : List Int) : List Int :=
+  heapifyDown largest (l.length / 2) l
+
+/-- Bottom-up heapify correctness, for every list and both
+    directions: the result satisfies the array-layout heap
+    invariant, is a permutation of the input, and preserves
+    length.  (Correctness only; the linear-time bound of
+    the bottom-up construction is not mechanized here.) -/
+theorem heapifyDir_spec {largest : Bool} {l : List Int} :
+    HeapArr largest (heapifyDir largest l) ∧
+      List.Perm (heapifyDir largest l) l ∧
+      (heapifyDir largest l).length = l.length := by
+  obtain ⟨hheap, hlen, hperm⟩ :=
+    heapifyDown_spec (l.length / 2) l (Nat.le_refl _)
+      (by
+        intro j hj0 hjlen hjpar
+        omega)
+  exact ⟨hheap, hperm, hlen⟩
+
+theorem heapifyDir_heap {largest : Bool} {l : List Int} :
+    HeapArr largest (heapifyDir largest l) :=
+  heapifyDir_spec.1
+
+example : heapifyDir false [5, 3, 8, 1, 9, 2] = [1, 3, 2, 5, 9, 8] := by
+  decide
+example : heapifyDir true [5, 3, 8, 1, 9, 2] = [9, 5, 8, 1, 3, 2] := by
+  decide
+example :
+    heapifyDir false [9, 8, 7, 6, 5, 4, 3, 2, 1] =
+      [1, 2, 3, 6, 5, 4, 7, 8, 9] := by
+  decide
+example :
+    heapifyDir true [9, 8, 7, 6, 5, 4, 3, 2, 1] =
+      [9, 8, 7, 6, 5, 4, 3, 2, 1] := by
+  decide
+example : heapifyDir false ([] : List Int) = [] := by decide
+example : heapifyDir true [5] = [5] := by decide
+example : heapifyDir false [2, 1] = [1, 2] := by decide
+example : heapifyDir true [1, 2] = [2, 1] := by decide
+example : HeapArr false (heapifyDir false [5, 3, 8, 1, 9, 2]) :=
+  heapifyDir_spec.1
+example : HeapArr true (heapifyDir true [5, 3, 8, 1, 9, 2]) :=
+  heapifyDir_spec.1
+
 
 /-! ## Decidable check (for golden examples) -/
 
@@ -50410,6 +50695,10 @@ example : HeapArr false (heapifyArr false [5, 3, 8, 1, 9, 2]) :=
   heapifyArr_spec.1
 example : HeapArr true (heapifyArr true [5, 3, 8, 1, 9, 2]) :=
   heapifyArr_spec.1
+example : heapCheck false (heapifyDir false [5, 3, 8, 1, 9, 2]) = true := by
+  decide
+example : heapCheck true (heapifyDir true [5, 3, 8, 1, 9, 2]) = true := by
+  decide
 
 
 end AlgoHeapArr

@@ -5,7 +5,8 @@ The Lean formal core (tests/formal/lean/XPhageCore.lean) proves,
 for every input, the KMP failure-function/search specification
 (AlgoKMP), BFS soundness+completeness (AlgoGraph) and the
 heap array-layout invariant in both directions
-(AlgoHeapArr) for functional models of library/algo/algo.xh.
+(AlgoHeapArr, bottom-up heapifyDir included) for functional
+models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program
 exercising algo_kmp_table / algo_kmp_search, graph_bfs and
@@ -14,8 +15,10 @@ table, runs it with the real compiler, and compares every
 line against an independent Python oracle written from the
 specification (naive longest-proper-border, naive occurrence
 scan, textbook BFS queue, sorted drain) -- not from the
-surface algorithm.  A case changed on either side
-alone fails.  Every run also self-tests the mismatch path:
+surface algorithm; the exact heapify layout lines restate
+the heapify_dir loop itself (i = len/2, decrement, sift
+down), since the layout is the specification there.  A case
+changed on either side alone fails.  Every run also self-tests the mismatch path:
 one expected line is flipped in memory and the comparison
 must report a mismatch.
 
@@ -109,6 +112,34 @@ def oracle_bfs(adj, start):
     return order
 
 
+def oracle_heapify_layout(vals, largest):
+    """Exact Vec layout after heapify_dir: bottom-up sift-down
+    from len//2 - 1 to 0, choosing the before-most child."""
+    a = list(vals)
+    n = len(a)
+
+    def before(x, y):
+        return y < x if largest else x < y
+
+    def sift_down(i):
+        while True:
+            left, right, top = 2 * i + 1, 2 * i + 2, i
+            if left < n and before(a[left], a[top]):
+                top = left
+            if right < n and before(a[right], a[top]):
+                top = right
+            if top == i:
+                return
+            a[i], a[top] = a[top], a[i]
+            i = top
+
+    i = n // 2
+    while i > 0:
+        i -= 1
+        sift_down(i)
+    return a
+
+
 def fmt(label, vals):
     return label + "".join(f" {v}" for v in vals)
 
@@ -126,6 +157,11 @@ def expected_lines():
         lines.append(fmt(f"heapmax{idx}", sorted(vals, reverse=True)))
         lines.append(fmt(f"heapify_min{idx}", sorted(vals)))
         lines.append(fmt(f"heapify_max{idx}", sorted(vals, reverse=True)))
+    for idx, vals in enumerate(HEAP_CASES):
+        lines.append(fmt(f"heapify_layout_min{idx}",
+                         oracle_heapify_layout(vals, False)))
+        lines.append(fmt(f"heapify_layout_max{idx}",
+                         oracle_heapify_layout(vals, True)))
     return lines
 
 
@@ -174,6 +210,16 @@ def gen_program():
             src.append("        }")
             src.append("    }")
             src.append(f'    show_ints("{kind}{idx}", out_{kind}{idx})')
+    for idx, vals in enumerate(HEAP_CASES):
+        for kind, heapify in [
+            ("heapify_layout_min", "heapify"),
+            ("heapify_layout_max", "heapify_max"),
+        ]:
+            src.append(f"    shadow h_{kind}{idx}: Vec<int> = spawn Vec<int> {{ }}")
+            for v in vals:
+                src.append(f"    h_{kind}{idx}.push({v})")
+            src.append(f"    {heapify}(h_{kind}{idx})")
+            src.append(f'    show_ints("{kind}{idx}", h_{kind}{idx})')
     src.append("}")
     return "\n".join(src) + "\n"
 
@@ -216,7 +262,7 @@ def main():
         return 1
     print(f"algo linkage: {len(expected)} cases agree "
           f"(pi x{len(PI_PATTERNS)}, kmp x{len(KMP_CASES)}, "
-          f"bfs x{len(BFS_CASES)}, heap x{len(HEAP_CASES) * 4}); "
+          f"bfs x{len(BFS_CASES)}, heap x{len(HEAP_CASES) * 6}); "
           "mismatch self-test caught")
     return 0
 

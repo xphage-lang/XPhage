@@ -25,6 +25,26 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: bottom-up heapify ∀-theorem — the surface
+  `heapify_dir` loop itself is now modelled in
+  `AlgoHeapArr` (`heapifyDir`: `i = len / 2`, decrement,
+  sift down, down to 0) and proved, for every list in both
+  directions, to satisfy the array-layout heap invariant
+  as a permutation of its input preserving length
+  (`heapifyDir_spec`; Williams, CACM 1964, Floyd,
+  "Algorithm 245: Treesort 3", CACM 1964). The proof adds a
+  sift-down correctness form relative to a parent-index
+  bound (`siftDown_ge_spec`) — edges below the current
+  index already heap-ordered, edges above it untouched —
+  closing the heap layout model's stated heapify gap.
+  `tests/formal/check_algo_linkage.py` now also compares
+  exact heapify layouts (both directions) against the loop
+  oracle, not only sorted drains. Correctness only; the
+  linear-time bound is not mechanized. Dijkstra/
+  Bellman-Ford/Floyd/A*/MST/SCC/topo models remain open.
+  Not a whole-language claim, limitations stays, no
+  `sorry`.
+
 - Formal core: heap array-layout ∀-theorems — an
   `AlgoHeapArr` model in `tests/formal/lean/XPhageCore.lean`
   of the surface Vec layout itself (parent (i-1)/2, children
@@ -37,13 +57,12 @@ of the release notes, not an afterthought.
   the invariant from their stated violations preserving
   length and permutation (Williams, CACM 1964). This closes
   the tree model's stated layout gap; insertion-fold
-  heapify is a proved heap permutation, while the surface
-  bottom-up `heapify_dir` loop remains unmodelled, tied to
-  the invariant by `tests/formal/check_algo_linkage.py`
-  (heap cases added: push/pop/heapify drains both
-  directions vs a sorted oracle, mismatch self-test) and
-  the golden heap lines. Not a whole-language claim,
-  limitations stays, no `sorry`.
+  heapify is a proved heap permutation. Tied to the surface
+  by `tests/formal/check_algo_linkage.py` (heap cases
+  added: push/pop/heapify drains both directions vs a
+  sorted oracle, mismatch self-test) and the golden heap
+  lines. Not a whole-language claim, limitations stays,
+  no `sorry`.
 
 - Formal core: BFS completeness ∀-theorem — the `AlgoGraph`
   frontier-layer model in `tests/formal/lean/XPhageCore.lean`

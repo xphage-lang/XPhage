@@ -1806,13 +1806,23 @@ directions (min-heap and max-heap both proved, not a dual
 remark), pop returns an extremum of the whole array and
 removes exactly that element, and sift-up/down restore the
 invariant from their stated one-edge/one-node violations,
-preserving length and permutation. Insertion-fold heapify
-is a proved heap permutation; the surface bottom-up
-`heapify_dir` loop is not modelled, tied to the invariant
-by `tests/formal/check_algo_linkage.py` heapify drains and
-the golden heapify lines. Generic element type is
-abstracted to `int`, Vec to list. Not a whole-language
-claim; the limitations section stays.
+preserving length and permutation. Bottom-up heapify is
+modelled as the surface loop itself (`heapifyDir`:
+`i = len / 2`, decrement, sift down, down to 0) and proved
+a heap permutation of its input for every list in both
+directions (`heapifyDir_spec`), via a sift-down correctness
+form relative to a parent-index bound (`siftDown_ge_spec`:
+edges below the current index are already heap-ordered,
+edges above it are not yet touched, and sift-down touches
+no position before its first child index except its root).
+Insertion-fold heapify is also a proved heap permutation.
+The surface is tied to the model by
+`tests/formal/check_algo_linkage.py` heapify drains and
+exact heapify layouts and the golden heapify lines.
+Correctness only — the bottom-up construction's linear-time
+bound is not mechanized. Generic element type is abstracted
+to `int`, Vec to list. Not a whole-language claim; the
+limitations section stays.
 
 ## References
 
@@ -1849,6 +1859,9 @@ claim; the limitations section stays.
 - Williams, "Algorithm 232: Heapsort", *CACM* 7(6), 1964 —
   the binary heap whose array layout the heap core
   mechanizes, no code copied.
+- Floyd, "Algorithm 245: Treesort 3", *CACM* 7(12), 1964 —
+  bottom-up heap construction, the loop shape the heapify
+  core mechanizes, no code copied.
 - Moore, "The shortest path through a maze", *Proc. Int.
   Symp. on the Theory of Switching*, 1959 — breadth-first
   layering the BFS core mechanizes, no code copied.

@@ -86,6 +86,10 @@ style, no code copied.
   ACM* 4(7) (1961) — quickselect partitioning.
 - J. W. J. Williams, "Algorithm 232: Heapsort",
   *Communications of the ACM* 7(6) (1964) — the binary heap.
+- R. W. Floyd, "Algorithm 245: Treesort 3", *Communications
+  of the ACM* 7(12) (1964) — bottom-up heap construction
+  (sift down from the last internal node), the shape
+  `heapify_dir` follows.
 - E. F. Moore, "The shortest path through a maze",
   *Proceedings of the International Symposium on the Theory
   of Switching* (1959) — breadth-first layering.
@@ -208,12 +212,20 @@ quantified over every input — not sampled cases:
   preserve the invariant for every list in both directions
   — min-heap and max-heap (`largest = true`) are both
   proved, pop returning an extremum and removing exactly
-  that element. `heapifyArr` there is an insertion fold,
-  proved a heap permutation; the surface bottom-up
-  `heapify_dir` loop is not modelled, tied to the invariant
-  by the linkage check's heapify drains and the golden
-  heapify lines. Complete-tree shape/balance is not stated
-  separately (the layout is a list, so shape is implicit).
+  that element. Bottom-up heapify is modelled as the
+  surface loop itself (`heapifyDir`: `i = len / 2`,
+  decrement, sift down, down to 0) and proved a heap
+  permutation of its input for every list in both
+  directions (`heapifyDir_spec`), via a sift-down
+  correctness form relative to a parent-index bound
+  (`siftDown_ge_spec`); `heapifyArr`, an insertion fold,
+  is also a proved heap permutation. The surface is tied
+  to the model by the linkage check's heapify drains and
+  exact heapify layouts and the golden heapify lines.
+  Correctness only — the bottom-up construction's
+  linear-time bound is not mechanized. Complete-tree
+  shape/balance is not stated separately (the layout is a
+  list, so shape is implicit).
 
 Knuth-Morris-Pratt search is modelled over byte lists
 (`AlgoKMP`): `piTable_entry_spec` proves every failure-table
