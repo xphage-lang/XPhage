@@ -25,6 +25,53 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Stdlib maturation for self-hosting (each gap closed in the
+  module that already owns the area, one canonical way, golden
+  `stdlib/stdlib_mature` + `stdlib/stdlib_stdin`, identical output on
+  transpiler, XIL and LLVM): `string` gains `StringBuilder`
+  (`sb_new`/`sb_push`/`sb_push_char`/`sb_push_int`/`sb_push_bool`/
+  `sb_push_line`/`sb_len`/`sb_is_empty`/`sb_clear`/`sb_build`) —
+  pieces accumulate in a Vec and join once, linear instead of the
+  quadratic `out = out + piece` (builder pattern after Go's
+  `strings.Builder`, pkg.go.dev/strings). `collections` gains the
+  map entry/iteration surface: `map_entries` (insertion-order
+  `(K, V)` Vec), `map_get_or_insert`, `map_get_or_insert_with`
+  (default computed only on a miss), `map_update`,
+  `map_update_or_insert` (the occurrence counter in one call),
+  `map_each`/`set_each` for side effects (closures capture by
+  snapshot, so accumulation iterates `map_entries`) — entry
+  semantics after Rust's `HashMap::entry`
+  (doc.rust-lang.org/std/collections/hash_map/enum.Entry.html),
+  adapted to free pulses since there is no returnable mutable
+  reference into a Map. `os` gains `os_capture(cmd) ->
+  Result<ProcOutput, IoError>`: stdout captured exactly (nothing
+  stripped, unlike the terse `proc` keyword) with the exit code
+  always reported — non-zero exit is `Ok` with that code, `-N`
+  for signal death, `Err` only when the command cannot be
+  spawned (model after Python's `subprocess.run`/
+  `CompletedProcess`, docs.python.org/3/library/subprocess.html);
+  stderr stays inherited, `2>&1` merges it. `io` gains
+  `io_read_stdin`/`io_read_stdin_lines` (whole-stdin exact read;
+  `io_read_lines(path)` already existed), backed by two new xprt
+  primitives (`xprt_sys_capture`, `xprt_sys_read_stdin`) on the
+  existing status/result-slot contract, WASI-guarded.
+
+- Formal core: backend fuel-monotonicity and
+  halt-determinism ∀-theorems — in the
+  `BackendControl` model, source evaluation (loops
+  and recursive calls included) that succeeds within
+  `fuel` succeeds with the same value within any
+  larger budget (`cEval_fuel_mono`/`cWhile_fuel_mono`),
+  and two machine runs from one state that both halt
+  end in the same state
+  (`CSteps_halt_deterministic`), so any halting run
+  of a compiled whole program holds exactly the
+  source value (`compileC_result_unique`). Sources:
+  Leroy, *CACM* 52(7), 2009; Pierce, *Types and
+  Programming Languages*, 2002, ch. 3. Modelled
+  fragment only, not a whole-language claim,
+  limitations stays, no `sorry`.
+
 - Formal core: algo linkage generated axis —
   `tests/formal/check_algo_linkage.py` now appends a
   deterministic seeded generated case family (222
