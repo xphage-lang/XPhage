@@ -50,6 +50,30 @@ of the release notes, not an afterthought.
   Python `os.walk` / `os.replace`
   (docs.python.org/3/library/os.html), in this module's
   `Result<_, IoError>` convention.
+- Formal core: backend aggregate (pair construct/project)
+  ∀-theorem — the `BackendControl` model gains a flat-pair
+  aggregate layer (`AExpr`/`AVal`): a pair is laid out as
+  two adjacent value-stack slots, construction concatenates
+  the component segments, and `fst`/`snd`/`swap` compile to
+  short shuffles over the existing `drop`/`bind`/`popEnv`/
+  `load`/`unbind` instructions (no new machine instruction),
+  composing `compileC_preserves` so components may be
+  branches, loops and recursive calls. Proved for every
+  aggregate expression, function table, environment, stack,
+  frame stack and code placement: whenever the source
+  evaluates within its fuel, the compiled segment steps to
+  just past itself with exactly the value's slots pushed
+  and environment/frames restored (`compileA_preserves`;
+  whole programs halt holding those slots,
+  `compileA_program_halts`; projection/swap beta laws
+  `aEval_fst_mkPair`/`aEval_snd_mkPair`/`aEval_swap_mkPair`).
+  Flat pairs of mathematical integers only — no nested
+  pairs, heap aggregates, records, arrays, closures or FFI,
+  and the C++ emitter's aggregate lowering is outside;
+  not a verified compiler. Sources: Leroy, *CACM* 52(7),
+  2009; Appel, *Modern Compiler Implementation*, 1998.
+  Not a whole-language claim, limitations stays, no
+  `sorry`.
 
 - Stdlib maturation for self-hosting (each gap closed in the
   module that already owns the area, one canonical way, golden

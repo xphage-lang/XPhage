@@ -681,8 +681,23 @@ What this is not:
   frame stack and code placement whenever the source
   evaluates within its fuel (`compileC_preserves`;
   whole programs halt with exactly the source value,
-  `compileC_program_halts`). Control flow beyond that
-  fragment (multi-argument calls, aggregates,
+  `compileC_program_halts`). The aggregate layer of
+  that core mechanizes flat-pair construction and
+  projection: a pair is two adjacent value-stack
+  slots, construction concatenates the component
+  segments, and `fst`/`snd`/`swap` are short shuffles
+  over the existing `drop`/`bind`/`popEnv`/`load`/
+  `unbind` instructions, proved for every aggregate
+  expression, function table, environment, stack,
+  frame stack and code placement whenever the source
+  evaluates within its fuel (`compileA_preserves`;
+  whole programs halt holding exactly the value's
+  slots, `compileA_program_halts`; projection/swap
+  beta laws at source level). Flat pairs of
+  mathematical integers only: nested pairs, heap
+  aggregates, records and arrays are not modelled.
+  Control flow beyond that
+  fragment (multi-argument calls,
   closures, FFI, assembler encoding beyond relative
   offsets), the panic paths themselves and the C++
   emitter are outside it. The LLVM core mechanizes the

@@ -67108,6 +67108,440 @@ example :
       some 120 :=
   cEval_fuel_mono 500 (by decide)
 
+/- ── Aggregates: pair construct/project ──────────────
+
+   The first aggregate slice of the backend fragment
+   above, which excluded aggregates.  A pair value is
+   laid out flat on the value stack as two adjacent
+   slots (second component on top, the order
+   left-to-right construction leaves), so construction
+   is the concatenation of the component segments and
+   projection/swap are short stack shuffles over the
+   existing instructions (`drop`, `bind`/`popEnv`
+   through an environment slot, `load`/`unbind`) -- no
+   new machine instruction, and the proof composes
+   `compileC_preserves` for the integer leaves, so
+   components may themselves be branches, loops and
+   recursive calls, and projections may feed further
+   construction.  Proved for every aggregate
+   expression, function table, environment, stack,
+   frame stack and code placement: if the source
+   evaluates to `v` within its fuel, the compiled
+   segment steps to just past itself with exactly
+   `slotsOf v` pushed and environment/frames restored
+   (`compileA_preserves`); whole programs halt holding
+   those slots (`compileA_program_halts`), and the
+   projection/swap beta laws hold at source level.
+   Honest scope: flat pairs of mathematical integers
+   only -- no nested pairs (a pair component must
+   evaluate to an integer), no heap aggregates,
+   records, arrays, closures or FFI, and the C++
+   emitter's aggregate lowering is outside; this is
+   not a verified compiler.  Sources: Leroy, "Formal
+   Verification of a Realistic Compiler", CACM 52(7),
+   2009 (simulation/preservation discipline); Appel,
+   *Modern Compiler Implementation*, 1998 (aggregate
+   layout on the stack / in frames).  The model and
+   proofs are this project's own. -/
+
+/-- Aggregate values: an integer, or a flat pair of
+    integers. -/
+inductive AVal where
+  | int (n : Int)
+  | pair (x y : Int)
+  deriving DecidableEq, Repr
+
+/-- Aggregate expressions over the control-flow/call
+    fragment: an integer leaf, pair construction from
+    integer-valued components, and the projections and
+    swap of a pair-valued expression. -/
+inductive AExpr where
+  | ofC (e : CExpr)
+  | mkPair (a b : AExpr)
+  | fst (a : AExpr)
+  | snd (a : AExpr)
+  | swap (a : AExpr)
+  deriving DecidableEq, Repr
+
+/-- Source evaluation; `none` on fuel exhaustion, a
+    non-integer pair component, or projecting/swapping
+    a non-pair. -/
+def aEval (fuel : Nat) (funcs : List CExpr)
+    (env : List Int) : AExpr → Option AVal
+  | .ofC e => (cEval fuel funcs env e).map .int
+  | .mkPair a b =>
+      match aEval fuel funcs env a,
+          aEval fuel funcs env b with
+      | some (.int x), some (.int y) =>
+          some (.pair x y)
+      | _, _ => none
+  | .fst a =>
+      match aEval fuel funcs env a with
+      | some (.pair x _) => some (.int x)
+      | _ => none
+  | .snd a =>
+      match aEval fuel funcs env a with
+      | some (.pair _ y) => some (.int y)
+      | _ => none
+  | .swap a =>
+      match aEval fuel funcs env a with
+      | some (.pair x y) => some (.pair y x)
+      | _ => none
+
+/-- The flat stack layout of a value: one slot for an
+    integer, two adjacent slots for a pair with the
+    second component on top. -/
+def slotsOf : AVal → List Int
+  | .int n => [n]
+  | .pair x y => [y, x]
+
+/-- Compilation: construction concatenates the
+    component segments; `fst` drops the top slot,
+    `snd` parks the top slot in the environment while
+    the first component is dropped, and `swap` parks
+    both slots and reloads them in the other order. -/
+def compileA : AExpr → List CInstr
+  | .ofC e => compileC e
+  | .mkPair a b => compileA a ++ compileA b
+  | .fst a => compileA a ++ [.drop]
+  | .snd a =>
+      compileA a ++ [.base .bind, .drop, .popEnv]
+  | .swap a =>
+      compileA a ++ [.base .bind, .base .bind,
+        .base (.load 1), .base (.load 0),
+        .base .unbind, .base .unbind]
+
+/-- Projection after construction, first component. -/
+theorem aEval_fst_mkPair {fuel : Nat}
+    {funcs : List CExpr} {env : List Int}
+    {a b : AExpr} {x y : Int}
+    (ha : aEval fuel funcs env a = some (.int x))
+    (hb : aEval fuel funcs env b = some (.int y)) :
+    aEval fuel funcs env (.fst (.mkPair a b)) =
+      some (.int x) := by
+  simp [aEval, ha, hb]
+
+/-- Projection after construction, second component. -/
+theorem aEval_snd_mkPair {fuel : Nat}
+    {funcs : List CExpr} {env : List Int}
+    {a b : AExpr} {x y : Int}
+    (ha : aEval fuel funcs env a = some (.int x))
+    (hb : aEval fuel funcs env b = some (.int y)) :
+    aEval fuel funcs env (.snd (.mkPair a b)) =
+      some (.int y) := by
+  simp [aEval, ha, hb]
+
+/-- Swap after construction exchanges the components. -/
+theorem aEval_swap_mkPair {fuel : Nat}
+    {funcs : List CExpr} {env : List Int}
+    {a b : AExpr} {x y : Int}
+    (ha : aEval fuel funcs env a = some (.int x))
+    (hb : aEval fuel funcs env b = some (.int y)) :
+    aEval fuel funcs env (.swap (.mkPair a b)) =
+      some (.pair y x) := by
+  simp [aEval, ha, hb]
+
+/-- Aggregate preservation: compiled pair
+    construction/projection/swap placed anywhere steps
+    to just past itself with exactly the source
+    value's slots pushed and environment/frames
+    restored, whenever the source evaluates. -/
+theorem compileA_preserves {fuel : Nat}
+    {funcs : List CExpr} {env : List Int} :
+    ∀ (a : AExpr) (v : AVal),
+      aEval fuel funcs env a = some v →
+      ∀ (code : List CInstr) (pc : Nat)
+        (stack : List Int) (frames : List Frame),
+        Seg code pc (compileA a) →
+        CSteps (compileFuncs funcs)
+          ⟨code, pc, env, stack, frames⟩
+          ⟨code, pc + (compileA a).length, env,
+            slotsOf v ++ stack, frames⟩ := by
+  intro a
+  induction a with
+  | ofC e =>
+      intro v h code pc stack frames hseg
+      cases hc : cEval fuel funcs env e with
+      | none => simp [aEval, hc] at h
+      | some n =>
+          simp only [aEval, hc, Option.map_some] at h
+          injection h with h
+          subst h
+          have hseg' : Seg code pc (compileC e) := hseg
+          have := compileC_preserves hc code pc stack
+            frames hseg'
+          simpa [compileA, slotsOf] using this
+  | mkPair a b iha ihb =>
+      intro v h code pc stack frames hseg
+      cases ha : aEval fuel funcs env a with
+      | none => simp [aEval, ha] at h
+      | some va =>
+          cases va with
+          | pair x y => simp [aEval, ha] at h
+          | int x =>
+              cases hb : aEval fuel funcs env b with
+              | none => simp [aEval, ha, hb] at h
+              | some vb =>
+                  cases vb with
+                  | pair x' y' =>
+                      simp [aEval, ha, hb] at h
+                  | int y =>
+                      simp only [aEval, ha, hb] at h
+                      injection h with h
+                      subst h
+                      have hsegA : Seg code pc
+                          (compileA a) :=
+                        hseg.append_left (compileA a)
+                      have hsegB : Seg code
+                          (pc + (compileA a).length)
+                          (compileA b) :=
+                        hseg.append_right (compileA b)
+                      have hsteps := CSteps.trans
+                        (iha (.int x) ha code pc stack
+                          frames hsegA)
+                        (ihb (.int y) hb code
+                          (pc + (compileA a).length)
+                          (x :: stack) frames hsegB)
+                      simpa [compileA, slotsOf,
+                        Nat.add_assoc] using hsteps
+  | fst a ih =>
+      intro v h code pc stack frames hseg
+      cases ha : aEval fuel funcs env a with
+      | none => simp [aEval, ha] at h
+      | some va =>
+          cases va with
+          | int n => simp [aEval, ha] at h
+          | pair x y =>
+              simp only [aEval, ha] at h
+              injection h with h
+              subst h
+              have hsegA : Seg code pc (compileA a) :=
+                hseg.append_left (compileA a)
+              have hsegTail : Seg code
+                  (pc + (compileA a).length) [.drop] :=
+                hseg.append_right [.drop]
+              have hdrop : cStep (compileFuncs funcs)
+                  ⟨code, pc + (compileA a).length, env,
+                    y :: x :: stack, frames⟩ =
+                  some ⟨code,
+                    pc + (compileA a).length + 1, env,
+                    x :: stack, frames⟩ := by
+                simp [cStep, hsegTail.head]
+              have hsteps := CSteps.trans
+                (ih (.pair x y) ha code pc stack frames
+                  hsegA)
+                (CSteps.one hdrop)
+              simpa [compileA, slotsOf, Nat.add_assoc]
+                using hsteps
+  | snd a ih =>
+      intro v h code pc stack frames hseg
+      cases ha : aEval fuel funcs env a with
+      | none => simp [aEval, ha] at h
+      | some va =>
+          cases va with
+          | int n => simp [aEval, ha] at h
+          | pair x y =>
+              simp only [aEval, ha] at h
+              injection h with h
+              subst h
+              have hsegA : Seg code pc (compileA a) :=
+                hseg.append_left (compileA a)
+              have hsegTail : Seg code
+                  (pc + (compileA a).length)
+                  [.base .bind, .drop, .popEnv] :=
+                hseg.append_right
+                  [.base .bind, .drop, .popEnv]
+              have hbind : cStep (compileFuncs funcs)
+                  ⟨code, pc + (compileA a).length, env,
+                    y :: x :: stack, frames⟩ =
+                  some ⟨code,
+                    pc + (compileA a).length + 1,
+                    y :: env, x :: stack, frames⟩ := by
+                simp [cStep, hsegTail.head, execInstr]
+              have hdrop : cStep (compileFuncs funcs)
+                  ⟨code, pc + (compileA a).length + 1,
+                    y :: env, x :: stack, frames⟩ =
+                  some ⟨code,
+                    pc + (compileA a).length + 1 + 1,
+                    y :: env, stack, frames⟩ := by
+                simp [cStep, hsegTail.tail.head]
+              have hpop : cStep (compileFuncs funcs)
+                  ⟨code,
+                    pc + (compileA a).length + 1 + 1,
+                    y :: env, stack, frames⟩ =
+                  some ⟨code,
+                    pc + (compileA a).length + 1 + 1 + 1,
+                    env, y :: stack, frames⟩ := by
+                simp [cStep, hsegTail.tail.tail.head]
+              have hsteps := CSteps.trans
+                (ih (.pair x y) ha code pc stack frames
+                  hsegA)
+                (CSteps.trans (CSteps.one hbind)
+                  (CSteps.trans (CSteps.one hdrop)
+                    (CSteps.one hpop)))
+              simpa [compileA, slotsOf, Nat.add_assoc]
+                using hsteps
+  | swap a ih =>
+      intro v h code pc stack frames hseg
+      cases ha : aEval fuel funcs env a with
+      | none => simp [aEval, ha] at h
+      | some va =>
+          cases va with
+          | int n => simp [aEval, ha] at h
+          | pair x y =>
+              simp only [aEval, ha] at h
+              injection h with h
+              subst h
+              have hsegA : Seg code pc (compileA a) :=
+                hseg.append_left (compileA a)
+              have hsegTail : Seg code
+                  (pc + (compileA a).length)
+                  [.base .bind, .base .bind,
+                    .base (.load 1), .base (.load 0),
+                    .base .unbind, .base .unbind] :=
+                hseg.append_right
+                  [.base .bind, .base .bind,
+                    .base (.load 1), .base (.load 0),
+                    .base .unbind, .base .unbind]
+              have hbind₁ : cStep (compileFuncs funcs)
+                  ⟨code, pc + (compileA a).length, env,
+                    y :: x :: stack, frames⟩ =
+                  some ⟨code,
+                    pc + (compileA a).length + 1,
+                    y :: env, x :: stack, frames⟩ := by
+                simp [cStep, hsegTail.head, execInstr]
+              have hbind₂ : cStep (compileFuncs funcs)
+                  ⟨code, pc + (compileA a).length + 1,
+                    y :: env, x :: stack, frames⟩ =
+                  some ⟨code,
+                    pc + (compileA a).length + 1 + 1,
+                    x :: y :: env, stack, frames⟩ := by
+                simp [cStep, hsegTail.tail.head,
+                  execInstr]
+              have hload₁ : cStep (compileFuncs funcs)
+                  ⟨code,
+                    pc + (compileA a).length + 1 + 1,
+                    x :: y :: env, stack, frames⟩ =
+                  some ⟨code,
+                    pc + (compileA a).length + 1 + 1 + 1,
+                    x :: y :: env, y :: stack,
+                    frames⟩ := by
+                simp [cStep, hsegTail.tail.tail.head,
+                  execInstr]
+              have hload₀ : cStep (compileFuncs funcs)
+                  ⟨code,
+                    pc + (compileA a).length + 1 + 1 + 1,
+                    x :: y :: env, y :: stack, frames⟩ =
+                  some ⟨code,
+                    pc + (compileA a).length + 1 + 1 +
+                      1 + 1,
+                    x :: y :: env, x :: y :: stack,
+                    frames⟩ := by
+                simp [cStep,
+                  hsegTail.tail.tail.tail.head,
+                  execInstr]
+              have hunbind₁ :
+                  cStep (compileFuncs funcs)
+                    ⟨code,
+                      pc + (compileA a).length + 1 + 1 +
+                        1 + 1,
+                      x :: y :: env, x :: y :: stack,
+                      frames⟩ =
+                    some ⟨code,
+                      pc + (compileA a).length + 1 + 1 +
+                        1 + 1 + 1,
+                      y :: env, x :: y :: stack,
+                      frames⟩ := by
+                simp [cStep,
+                  hsegTail.tail.tail.tail.tail.head,
+                  execInstr]
+              have hunbind₂ :
+                  cStep (compileFuncs funcs)
+                    ⟨code,
+                      pc + (compileA a).length + 1 + 1 +
+                        1 + 1 + 1,
+                      y :: env, x :: y :: stack,
+                      frames⟩ =
+                    some ⟨code,
+                      pc + (compileA a).length + 1 + 1 +
+                        1 + 1 + 1 + 1,
+                      env, x :: y :: stack, frames⟩ := by
+                simp [cStep,
+                  hsegTail.tail.tail.tail.tail.tail.head,
+                  execInstr]
+              have hsteps := CSteps.trans
+                (ih (.pair x y) ha code pc stack frames
+                  hsegA)
+                (CSteps.trans (CSteps.one hbind₁)
+                  (CSteps.trans (CSteps.one hbind₂)
+                    (CSteps.trans (CSteps.one hload₁)
+                      (CSteps.trans (CSteps.one hload₀)
+                        (CSteps.trans
+                          (CSteps.one hunbind₁)
+                          (CSteps.one hunbind₂))))))
+              simpa [compileA, slotsOf, Nat.add_assoc]
+                using hsteps
+
+/-- Whole-program form: the compiled aggregate
+    program steps to a halted state holding exactly
+    the source value's slots. -/
+theorem compileA_program_halts {fuel : Nat}
+    {funcs : List CExpr} {env : List Int}
+    {a : AExpr} {v : AVal}
+    (h : aEval fuel funcs env a = some v) :
+    CSteps (compileFuncs funcs)
+      ⟨compileA a, 0, env, [], []⟩
+      ⟨compileA a, (compileA a).length, env,
+        slotsOf v, []⟩ ∧
+    cStep (compileFuncs funcs)
+      ⟨compileA a, (compileA a).length, env,
+        slotsOf v, []⟩ = none := by
+  constructor
+  · have := compileA_preserves a v h (compileA a) 0
+      [] [] (Seg.self _)
+    simpa using this
+  · simp [cStep]
+
+-- A pair whose components are a recursive call and an
+-- accumulator loop, projected and swapped; source and
+-- machine agreeing via `compileA_program_halts`.
+example :
+    aEval 100 factFuncs []
+        (.mkPair (.ofC (.call 0 (.lit 5)))
+          (.ofC (.whileLt (.var 0) (.lit 5)
+            (.base (.add (.var 0) (.lit 1)))))) =
+      some (.pair 120 5) := by decide
+
+example :
+    aEval 100 factFuncs []
+        (.fst (.mkPair (.ofC (.call 0 (.lit 5)))
+          (.ofC (.base (.lit 7))))) =
+      some (.int 120) := by decide
+
+example :
+    aEval 100 [] []
+        (.swap (.mkPair (.ofC (.base (.lit 3)))
+          (.ofC (.base (.lit 4))))) =
+      some (.pair 4 3) := by decide
+
+example :
+    CSteps (compileFuncs factFuncs)
+      ⟨compileA (.snd (.mkPair
+          (.ofC (.call 0 (.lit 5)))
+          (.ofC (.base (.lit 7))))), 0, [], [], []⟩
+      ⟨compileA (.snd (.mkPair
+          (.ofC (.call 0 (.lit 5)))
+          (.ofC (.base (.lit 7))))),
+        (compileA (.snd (.mkPair
+          (.ofC (.call 0 (.lit 5)))
+          (.ofC (.base (.lit 7)))))).length, [],
+        [7], []⟩ :=
+  (compileA_program_halts (fuel := 100)
+    (funcs := factFuncs) (env := [])
+    (a := .snd (.mkPair (.ofC (.call 0 (.lit 5)))
+      (.ofC (.base (.lit 7)))))
+    (v := .int 7) (by decide)).1
+
 end BackendControl
 
 end XPhageCore
