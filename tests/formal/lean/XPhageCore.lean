@@ -57319,8 +57319,9 @@ end AlgoSP
    adjacency (both directions added for undirected), the
    cheapest frontier edge by `(weight, from, to)` taken
    each step, only `start`'s component covered, returned
-   in addition order.  The frontier-heap process is NOT
-   modelled; Prim enters as its specification
+   in addition order.  The frontier-heap process is
+   modelled in the `AlgoPrim` section below; here Prim
+   enters as its specification
    (`PrimSpec`: forest of component edges reaching every
    node `start` reaches), and the Kruskal forest of the
    component is proved to meet that specification with
@@ -58218,8 +58219,9 @@ theorem mem_componentEdges {L : List Edge} {s : Nat} {e : Edge} :
 /-- Prim specification: a spanning tree of `s`'s component
     (forest, edges from `L` inside the component, reaching
     every node `s` reaches).  The surface frontier-heap
-    process itself is not modelled; this is the
-    specification it is pinned to by the linkage oracle. -/
+    process is modelled in `AlgoPrim` below and proved to
+    meet this specification; the linkage oracle pins the
+    exact surface order to it. -/
 def PrimSpec (L : List Edge) (s : Nat) (P : List Edge) : Prop :=
   Forest P ∧ (∀ e ∈ P, e ∈ L) ∧
     (∀ x, Conn L s x → Conn P s x) ∧
@@ -58300,5 +58302,708 @@ theorem kruskal_componentEdges_primSpec {L : List Edge}
     exact (mem_componentEdges.mp (kruskal_subset e he)).2
 
 end AlgoMST
+
+/- ── Algo stdlib model: Prim frontier process ────────────────
+
+   The `AlgoMST` section above proved the Prim specification
+   and that its optimum equals the Kruskal optimum, with the
+   frontier-heap process itself unmodelled.  This section
+   models that process.  Correspondence with `graph_prim` in
+   library/algo/algo.xh: the surface grows one tree from
+   `start` over weighted adjacency (both directions added for
+   undirected), keeping a parallel-array binary heap of
+   frontier edges keyed by `(weight, from, to)`, popping the
+   cheapest, skipping stale entries whose target is already
+   visited, and pushing the new node's outgoing edges.  The
+   model flattens the adjacency to the undirected edge list
+   `L` (each surface adjacency pair `(u, v, w)` / `(v, u, w)`
+   one undirected edge; parallel edges stay parallel) and
+   abstracts the heap to its extract-min contract: each step
+   takes a cheapest edge crossing the cut between the visited
+   set `V` and its complement (`minEdge` of `crossingEdges`).
+   The binary-heap array layout that realises extract-min on
+   the surface is the `AlgoHeapArr` invariant proved earlier;
+   the exact `(weight, from, to)` tie discipline and the
+   stale-entry skipping are pinned by
+   tests/formal/check_algo_linkage.py against the surface.
+   Self-loops never cross a cut, so they are never taken, as
+   on the surface (a self-loop's target is visited when
+   pushed, or the push is skipped).  The named panics
+   (out-of-range start or neighbour) are validity hypotheses,
+   not modelled.
+
+   Proved for every edge list and start node: the process
+   invariant (`PrimInv`) -- visited nodes are exactly a
+   connected set containing `start`, accepted edges form a
+   forest inside it spanning it, and some optimum Prim-spec
+   tree extends the accepted edges -- is preserved by every
+   cheapest-crossing step (`primInv_step`, via the cut
+   exchange `exchange_crossing`: the exchanged-out edge
+   crosses the same cut, so it is no cheaper than the edge
+   taken), the process stops with no crossing edge within
+   `L.length + 1` steps, and the result is a Prim-spec tree
+   of minimum weight and the common edge count
+   (`prim_process_optimal`).  Sources: Prim, "Shortest
+   connection networks and some generalizations", Bell
+   System Technical Journal 36(6), 1957 (the fragment /
+   nearest-neighbour construction principle); Williams,
+   "Algorithm 232: Heapsort", Communications of the ACM
+   7(6), 1964 (the binary heap as priority queue).  The
+   model and proofs are this project's own. -/
+
+namespace AlgoPrim
+
+open AlgoMST
+
+/-- Key-sortedness in the merge-sort model's pairwise form
+    is the MST section's inductive `Sorted`. -/
+theorem sorted_of_pairwise {L : List Edge}
+    (h : AlgoSortedBy ew L) : Sorted L := by
+  induction L with
+  | nil => exact Sorted.nil
+  | cons e L ih =>
+      rw [AlgoSortedBy, List.pairwise_cons] at h
+      exact Sorted.cons h.1 (ih h.2)
+
+/-- `PrimSpec` depends only on edge membership, so it
+    transfers across a permutation of the edge list. -/
+theorem primSpec_transfer {L L' : List Edge} {s : Nat}
+    {P : List Edge} (hmem : ∀ e, e ∈ L ↔ e ∈ L')
+    (hP : PrimSpec L s P) : PrimSpec L' s P := by
+  refine ⟨hP.1, fun e he => (hmem e).mp (hP.2.1 e he), ?_, ?_⟩
+  · intro x hx
+    exact hP.2.2.1 x ((conn_eq_of_mem_eq hmem).mpr hx)
+  · intro e he
+    exact (conn_eq_of_mem_eq hmem).mp (hP.2.2.2 e he)
+
+/-- An optimum Prim-spec tree always exists: Kruskal on a
+    weight-sorted permutation of the edge list (the merge
+    sort model supplies the permutation). -/
+theorem exists_optimal_primSpec (L : List Edge) (s : Nat) :
+    ∃ P, PrimSpec L s P ∧
+      ∀ Q, PrimSpec L s Q →
+        weight P ≤ weight Q ∧ P.length = Q.length := by
+  obtain ⟨hsorted, hperm, -⟩ := algoMsortBy_spec ew L
+  refine ⟨kruskal (componentEdges (algoMsortBy ew L) s), ?_, ?_⟩
+  · exact primSpec_transfer
+      (fun e => hperm.mem_iff)
+      kruskal_componentEdges_primSpec
+  · intro Q hQ
+    exact prim_spec_optimal (sorted_of_pairwise hsorted)
+      (primSpec_transfer (fun e => hperm.mem_iff.symm) hQ)
+
+/-- An edge crosses the cut of the visited set `V` when
+    exactly one endpoint is visited. -/
+def Crossing (V : List Nat) (e : Edge) : Prop :=
+  (eu e ∈ V ∧ ev e ∉ V) ∨ (ev e ∈ V ∧ eu e ∉ V)
+
+instance (V : List Nat) (e : Edge) : Decidable (Crossing V e) := by
+  unfold Crossing; infer_instance
+
+/-- The frontier: every edge of `L` crossing the cut.  The
+    surface heap holds a sub-multiset of these (edges pushed
+    when their tail was visited, stale ones skipped); the
+    extract-min contract only needs the cheapest crossing
+    edge, which is in the heap whenever one exists. -/
+def crossingEdges (L : List Edge) (V : List Nat) : List Edge :=
+  L.filter (fun e => decide (Crossing V e))
+
+theorem mem_crossingEdges {L : List Edge} {V : List Nat}
+    {e : Edge} :
+    e ∈ crossingEdges L V ↔ e ∈ L ∧ Crossing V e := by
+  simp [crossingEdges, List.mem_filter]
+
+/-- Extract-min over a list of edges, by weight: the
+    abstract priority-queue contract of the surface heap. -/
+def minEdge : List Edge → Option Edge
+  | [] => none
+  | e :: es =>
+      match minEdge es with
+      | none => some e
+      | some f => if ew e ≤ ew f then some e else some f
+
+theorem minEdge_mem : ∀ {es : List Edge} {e : Edge},
+    minEdge es = some e → e ∈ es := by
+  intro es
+  induction es with
+  | nil => intro e h; simp [minEdge] at h
+  | cons f es ih =>
+      intro e h
+      simp only [minEdge] at h
+      cases hm : minEdge es with
+      | none =>
+          rw [hm] at h
+          dsimp only at h
+          injection h with h
+          rw [← h]; exact List.mem_cons_self
+      | some g =>
+          rw [hm] at h
+          dsimp only at h
+          by_cases hle : ew f ≤ ew g
+          · rw [ite_eq_left hle] at h
+            injection h with h
+            rw [← h]; exact List.mem_cons_self
+          · rw [ite_eq_right hle] at h
+            injection h with h
+            rw [← h]
+            exact List.mem_cons_of_mem _ (ih hm)
+
+theorem minEdge_none_iff {es : List Edge} :
+    minEdge es = none ↔ es = [] := by
+  cases es with
+  | nil => simp [minEdge]
+  | cons e es =>
+      simp only [minEdge]
+      cases hm : minEdge es with
+      | none => simp
+      | some f =>
+          by_cases hle : ew e ≤ ew f <;> simp [hle]
+
+theorem minEdge_le : ∀ {es : List Edge} {e : Edge},
+    minEdge es = some e → ∀ f ∈ es, ew e ≤ ew f := by
+  intro es
+  induction es with
+  | nil => intro e h; simp [minEdge] at h
+  | cons f es ih =>
+      intro e h g hg
+      simp only [minEdge] at h
+      cases hm : minEdge es with
+      | none =>
+          rw [hm] at h
+          dsimp only at h
+          injection h with h
+          subst h
+          cases hg with
+          | head => exact Int.le_refl _
+          | tail _ hg =>
+              have hes : es = [] := minEdge_none_iff.mp hm
+              rw [hes] at hg
+              exact False.elim (List.not_mem_nil hg)
+      | some x =>
+          rw [hm] at h
+          dsimp only at h
+          have hx := ih hm
+          by_cases hle : ew f ≤ ew x
+          · rw [ite_eq_left hle] at h
+            injection h with h
+            subst h
+            cases hg with
+            | head => exact Int.le_refl _
+            | tail _ hg => exact Int.le_trans hle (hx g hg)
+          · rw [ite_eq_right hle] at h
+            injection h with h
+            subst h
+            cases hg with
+            | head => omega
+            | tail _ hg => exact hx g hg
+
+
+/-- The endpoint a crossing edge adds to the visited set. -/
+def newNode (V : List Nat) (e : Edge) : Nat :=
+  if eu e ∈ V then ev e else eu e
+
+theorem newNode_not_mem {V : List Nat} {e : Edge}
+    (h : Crossing V e) : newNode V e ∉ V := by
+  cases h with
+  | inl h => simp only [newNode, ite_eq_left h.1]; exact h.2
+  | inr h => simp only [newNode, ite_eq_right h.2]; exact h.2
+
+theorem newNode_other_mem {V : List Nat} {e : Edge}
+    (h : Crossing V e) :
+    (eu e = newNode V e ∧ ev e ∈ V) ∨
+      (ev e = newNode V e ∧ eu e ∈ V) := by
+  cases h with
+  | inl h =>
+      refine Or.inr ⟨?_, h.1⟩
+      simp only [newNode, ite_eq_left h.1]
+  | inr h =>
+      refine Or.inl ⟨?_, h.1⟩
+      simp only [newNode, ite_eq_right h.2]
+
+/-- A walk using only edges with both endpoints in `V`
+    cannot leave `V`. -/
+theorem conn_mem_of_endpoints {A : List Edge} {V : List Nat}
+    (hA : ∀ e ∈ A, eu e ∈ V ∧ ev e ∈ V) {x y : Nat}
+    (h : Conn A x y) (hx : x ∈ V) : y ∈ V := by
+  obtain ⟨k, hk⟩ := h
+  induction hk with
+  | refl => exact hx
+  | step b e _ he hor ih =>
+      have hb := ih
+      have heV := hA e he
+      cases hor with
+      | inl hor => rw [← hor.2]; exact heV.2
+      | inr hor => rw [← hor.1]; exact heV.1
+
+/-- The same undirected edge, endpoints swapped. -/
+def swapEdge (e : Edge) : Edge := (ev e, eu e, ew e)
+
+theorem eu_swapEdge (e : Edge) : eu (swapEdge e) = ev e := rfl
+theorem ev_swapEdge (e : Edge) : ev (swapEdge e) = eu e := rfl
+theorem ew_swapEdge (e : Edge) : ew (swapEdge e) = ew e := rfl
+
+theorem conn_cons_swapEdge {e : Edge} {G : List Edge}
+    {x y : Nat} :
+    Conn (swapEdge e :: G) x y ↔ Conn (e :: G) x y := by
+  have lift : ∀ {a b : Nat}, Conn G a b → Conn (e :: G) a b :=
+    fun h => conn_mono (fun z hz => List.mem_cons_of_mem _ hz) h
+  have lift' : ∀ {a b : Nat}, Conn G a b →
+      Conn (swapEdge e :: G) a b :=
+    fun h => conn_mono (fun z hz => List.mem_cons_of_mem _ hz) h
+  constructor <;> intro h
+  · cases conn_cons_cases h with
+    | inl h => exact lift h
+    | inr h =>
+        cases h with
+        | inl h =>
+            rw [eu_swapEdge, ev_swapEdge] at h
+            exact conn_trans (lift h.1)
+              (conn_trans (conn_edge_symm List.mem_cons_self)
+                (lift h.2))
+        | inr h =>
+            rw [eu_swapEdge, ev_swapEdge] at h
+            exact conn_trans (lift h.1)
+              (conn_trans (conn_edge List.mem_cons_self)
+                (lift h.2))
+  · cases conn_cons_cases h with
+    | inl h => exact lift' h
+    | inr h =>
+        cases h with
+        | inl h =>
+            refine conn_trans (lift' h.1)
+              (conn_trans ?_ (lift' h.2))
+            have hce : Conn (swapEdge e :: G) (eu e) (ev e) :=
+              conn_edge_symm List.mem_cons_self
+            exact hce
+        | inr h =>
+            refine conn_trans (lift' h.1)
+              (conn_trans ?_ (lift' h.2))
+            have hce : Conn (swapEdge e :: G) (ev e) (eu e) :=
+              conn_edge List.mem_cons_self
+            exact hce
+
+theorem forest_cons_swapEdge {e : Edge} {G : List Edge}
+    (hF : Forest (swapEdge e :: G)) : Forest (e :: G) := by
+  have hhead : ¬ Conn G (eu e) (ev e) := by
+    have h := forest_head hF
+    rw [eu_swapEdge, ev_swapEdge] at h
+    exact fun hc => h (conn_symm hc)
+  have hFG : Forest G := forest_tail hF
+  intro g hg
+  cases hg with
+  | head =>
+      rwa [List.erase_cons_head]
+  | tail _ hg =>
+      have hne : g ≠ e := by
+        intro rfl
+        exact hhead (conn_edge hg)
+      have hne' : g ≠ swapEdge e := by
+        intro rfl
+        have h := forest_head hF
+        rw [eu_swapEdge, ev_swapEdge] at h
+        exact h (by
+          simpa [eu_swapEdge, ev_swapEdge] using conn_edge hg)
+      rw [erase_cons_of_ne hne]
+      intro hconn
+      have hcon := hF g (List.mem_cons_of_mem _ hg)
+      rw [erase_cons_of_ne hne'] at hcon
+      exact hcon (conn_cons_swapEdge.mpr hconn)
+
+/-- A forest contained in another forest and spanning its
+    edges has the same weight and edge count: no edge of
+    the larger forest is missing, or it would close a cycle
+    through the smaller one. -/
+theorem weight_eq_of_forest_subset_span {A P : List Edge} :
+    Forest P → Forest A → (∀ e ∈ A, e ∈ P) →
+    (∀ e ∈ P, Conn A (eu e) (ev e)) →
+    weight A = weight P ∧ A.length = P.length := by
+  induction P generalizing A with
+  | nil =>
+      intro _ _ hsub _
+      cases A with
+      | nil => simp [weight]
+      | cons a A =>
+          have hmem := hsub a List.mem_cons_self
+          simp at hmem
+  | cons f P ih =>
+      intro hFP hFA hsub hspan
+      have hfA : f ∈ A := by
+        by_cases hfA : f ∈ A
+        · exact hfA
+        · exfalso
+          have hsub' : ∀ e ∈ A, e ∈ P := by
+            intro e he
+            cases hsub e he with
+            | head => exact absurd he hfA
+            | tail _ h => exact h
+          exact forest_head hFP
+            (conn_mono hsub' (hspan f List.mem_cons_self))
+      have hsub' : ∀ e ∈ A.erase f, e ∈ P := by
+        intro e he
+        have heA : e ∈ A := List.mem_of_mem_erase he
+        have hne : e ≠ f := by
+          intro rfl
+          exact nodup_not_mem_erase (forest_nodup hFA) _ he
+        cases hsub e heA with
+        | head => exact absurd rfl hne
+        | tail _ h => exact h
+      have hspan' : ∀ e ∈ P, Conn (A.erase f) (eu e) (ev e) := by
+        intro e he
+        have heA : Conn A (eu e) (ev e) :=
+          hspan e (List.mem_cons_of_mem _ he)
+        cases conn_erase_cases hfA heA with
+        | inl h => exact h
+        | inr h =>
+            exfalso
+            apply forest_head hFP
+            cases h with
+            | inl h =>
+                exact conn_trans
+                  (conn_trans (conn_symm
+                    (conn_mono hsub' h.1))
+                    (conn_edge he))
+                  (conn_symm (conn_mono hsub' h.2))
+            | inr h =>
+                exact conn_trans
+                  (conn_trans (conn_mono hsub' h.2)
+                    (conn_edge_symm he))
+                  (conn_mono hsub' h.1)
+      obtain ⟨hw, hl⟩ := ih (forest_tail hFP)
+        (forest_erase hFA f) hsub' hspan'
+      have hwA : weight A = ew f + weight (A.erase f) :=
+        weight_erase_of_mem hfA
+      have hlA : (A.erase f).length = A.length - 1 :=
+        List.length_erase_of_mem hfA
+      have hfpos : 0 < A.length := List.length_pos_of_mem hfA
+      constructor
+      · simp only [weight]; omega
+      · simp only [List.length_cons]; omega
+
+/-- The Prim process invariant: `V` is a visited set
+    containing `s` and inside its component, `A` is a forest
+    of `L`-edges inside `V` spanning `V` from `s`, there is
+    one accepted edge per visited node beyond `s`, and some
+    optimum Prim-spec tree extends `A`. -/
+def PrimInv (L : List Edge) (s : Nat) (V : List Nat)
+    (A : List Edge) : Prop :=
+  s ∈ V ∧ V.Nodup ∧ (∀ x ∈ V, Conn L s x) ∧
+  (∀ e ∈ A, e ∈ L ∧ eu e ∈ V ∧ ev e ∈ V) ∧ Forest A ∧
+  (∀ x ∈ V, Conn A s x) ∧ V.length = A.length + 1 ∧
+  ∃ P, PrimSpec L s P ∧ (∀ e ∈ A, e ∈ P) ∧
+    ∀ Q, PrimSpec L s Q →
+      weight P ≤ weight Q ∧ P.length = Q.length
+
+theorem primInv_init (L : List Edge) (s : Nat) :
+    PrimInv L s [s] [] := by
+  obtain ⟨P, hP, hopt⟩ := exists_optimal_primSpec L s
+  refine ⟨List.mem_cons_self, by simp, ?_, ?_, ?_, ?_, rfl,
+    P, hP, ?_, hopt⟩
+  · intro x hx
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rw [← hx]; exact conn_refl _ _
+  · intro e he; simp at he
+  · intro e he; simp at he
+  · intro x hx
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rw [← hx]; exact conn_refl _ _
+  · intro e he; simp at he
+
+/-- One Prim step preserves the invariant: taking a
+    cheapest crossing edge keeps some optimum tree
+    extending the accepted edges, by cut exchange. -/
+theorem primInv_step {L : List Edge} {s : Nat}
+    {V : List Nat} {A : List Edge} {e : Edge}
+    (hInv : PrimInv L s V A) (heL : e ∈ L)
+    (hcross : Crossing V e)
+    (hmin : ∀ f ∈ L, Crossing V f → ew e ≤ ew f) :
+    PrimInv L s (newNode V e :: V) (e :: A) := by
+  obtain ⟨hsV, hVnd, hVconn, hAedges, hFA, hAconn, hlen,
+    P, hP, hAP, hopt⟩ := hInv
+  have hnewV : newNode V e ∉ V := newNode_not_mem hcross
+  have hconn_eu : Conn L s (eu e) := by
+    cases newNode_other_mem hcross with
+    | inl h => exact conn_trans (hVconn _ h.2) (conn_edge_symm heL)
+    | inr h => exact hVconn _ h.2
+  have hconn_ev : Conn L s (ev e) := by
+    cases newNode_other_mem hcross with
+    | inl h => exact hVconn _ h.2
+    | inr h =>
+        exact conn_trans (hVconn _ h.2) (conn_edge heL)
+  have hconn_new : Conn L s (newNode V e) := by
+    cases newNode_other_mem hcross with
+    | inl h => rw [← h.1]; exact hconn_eu
+    | inr h => rw [← h.1]; exact hconn_ev
+  -- The optimum tree after the step.
+  obtain ⟨P', hP', hAP', hopt'⟩ :
+      ∃ P', PrimSpec L s P' ∧ (∀ g ∈ e :: A, g ∈ P') ∧
+        ∀ Q, PrimSpec L s Q →
+          weight P' ≤ weight Q ∧ P'.length = Q.length := by
+    by_cases heP : e ∈ P
+    · exact ⟨P, hP, fun g hg => by
+        cases hg with
+        | head => exact heP
+        | tail _ hg => exact hAP g hg, hopt⟩
+    · have hconnP : Conn P (eu e) (ev e) :=
+        conn_trans (conn_symm (hP.2.2.1 _ hconn_eu))
+          (hP.2.2.1 _ hconn_ev)
+      -- Exchange across the cut, orienting `e` if needed.
+      obtain ⟨f, hfP, hfcross, hforest', hspan'⟩ :
+          ∃ f ∈ P, Crossing V f ∧ Forest (e :: P.erase f) ∧
+            ∀ x y, Conn P x y → Conn (e :: P.erase f) x y := by
+        cases hcross with
+        | inl hcross =>
+            obtain ⟨f, hfP, hcrossf, hforest', hspan'⟩ :=
+              exchange_crossing hP.1 hconnP hcross.1 hcross.2
+            exact ⟨f, hfP, hcrossf, hforest', hspan'⟩
+        | inr hcross =>
+            have hconnP' : Conn P (eu (swapEdge e))
+                (ev (swapEdge e)) := by
+              rw [eu_swapEdge, ev_swapEdge]
+              exact conn_symm hconnP
+            obtain ⟨f, hfP, hcrossf, hforest', hspan'⟩ :=
+              exchange_crossing hP.1 hconnP' hcross.1 hcross.2
+            refine ⟨f, hfP, hcrossf,
+              forest_cons_swapEdge hforest', fun x y hxy =>
+              conn_cons_swapEdge.mp (hspan' x y hxy)⟩
+      have hfL : f ∈ L := hP.2.1 f hfP
+      have hwef : ew e ≤ ew f := hmin f hfL hfcross
+      refine ⟨e :: P.erase f, ⟨hforest', ?_, ?_, ?_⟩, ?_, ?_⟩
+      · intro g hg
+        cases hg with
+        | head => exact heL
+        | tail _ hg =>
+            exact hP.2.1 g (List.mem_of_mem_erase hg)
+      · intro x hx
+        exact hspan' s x (hP.2.2.1 x hx)
+      · intro g hg
+        cases hg with
+        | head => exact hconn_eu
+        | tail _ hg =>
+            exact hP.2.2.2 g (List.mem_of_mem_erase hg)
+      · intro g hg
+        cases hg with
+        | head => exact List.mem_cons_self
+        | tail _ hg =>
+            refine List.mem_cons_of_mem _ ?_
+            have hne : g ≠ f := by
+              intro rfl
+              have hgV := hAedges g hg
+              cases hfcross with
+              | inl hfc => exact hfc.2 hgV.2.2
+              | inr hfc => exact hfc.2 hgV.2.1
+            exact (List.mem_erase_of_ne hne).mpr (hAP g hg)
+      · intro Q hQ
+        obtain ⟨hwQ, hlQ⟩ := hopt Q hQ
+        have hwP : weight P = ew f + weight (P.erase f) :=
+          weight_erase_of_mem hfP
+        have hlP : (P.erase f).length = P.length - 1 :=
+          List.length_erase_of_mem hfP
+        have hfpos : 0 < P.length :=
+          List.length_pos_of_mem hfP
+        constructor
+        · simp only [weight]; omega
+        · simp only [List.length_cons]; omega
+  refine ⟨List.mem_cons_of_mem _ hsV,
+    List.nodup_cons.mpr ⟨hnewV, hVnd⟩, ?_, ?_, ?_, ?_, ?_,
+    P', hP', hAP', hopt'⟩
+  · intro x hx
+    cases hx with
+    | head => exact hconn_new
+    | tail _ hx => exact hVconn x hx
+  · intro g hg
+    cases hg with
+    | head =>
+        refine ⟨heL, ?_, ?_⟩
+        · cases newNode_other_mem hcross with
+          | inl h => rw [h.1]; exact List.mem_cons_self
+          | inr h => exact List.mem_cons_of_mem _ h.2
+        · cases newNode_other_mem hcross with
+          | inl h => exact List.mem_cons_of_mem _ h.2
+          | inr h => rw [h.1]; exact List.mem_cons_self
+    | tail _ hg =>
+        have hg' := hAedges g hg
+        exact ⟨hg'.1, List.mem_cons_of_mem _ hg'.2.1,
+          List.mem_cons_of_mem _ hg'.2.2⟩
+  · apply forest_cons_of_not_conn hFA
+    intro hconn
+    cases hcross with
+    | inl hcross =>
+        exact hcross.2 (conn_mem_of_endpoints
+          (fun g hg => ⟨(hAedges g hg).2.1,
+            (hAedges g hg).2.2⟩) hconn hcross.1)
+    | inr hcross =>
+        exact hcross.2 (conn_mem_of_endpoints
+          (fun g hg => ⟨(hAedges g hg).2.1,
+            (hAedges g hg).2.2⟩) (conn_symm hconn) hcross.1)
+  · intro x hx
+    cases hx with
+    | head =>
+        cases newNode_other_mem hcross with
+        | inl h =>
+            rw [← h.1]
+            exact conn_trans
+              (conn_mono (fun g hg =>
+                List.mem_cons_of_mem _ hg) (hAconn _ h.2))
+              (conn_edge_symm List.mem_cons_self)
+        | inr h =>
+            rw [← h.1]
+            exact conn_trans
+              (conn_mono (fun g hg =>
+                List.mem_cons_of_mem _ hg) (hAconn _ h.2))
+              (conn_edge List.mem_cons_self)
+    | tail _ hx =>
+        exact conn_mono (fun g hg =>
+          List.mem_cons_of_mem _ hg) (hAconn x hx)
+  · simp only [List.length_cons]; omega
+
+/-- The Prim process: repeatedly take a cheapest crossing
+    edge (the heap's extract-min), for at most `fuel` steps. -/
+def primFrom (L : List Edge) :
+    Nat → List Nat → List Edge → List Nat × List Edge
+  | 0, V, A => (V, A)
+  | fuel + 1, V, A =>
+      match minEdge (crossingEdges L V) with
+      | none => (V, A)
+      | some e => primFrom L fuel (newNode V e :: V) (e :: A)
+
+theorem primFrom_invariant {L : List Edge} {s : Nat} :
+    ∀ (fuel : Nat) (V : List Nat) (A : List Edge),
+      PrimInv L s V A →
+      PrimInv L s (primFrom L fuel V A).1
+        (primFrom L fuel V A).2 ∧
+      (crossingEdges L (primFrom L fuel V A).1 = [] ∨
+        (primFrom L fuel V A).1.length = V.length + fuel) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro V A hInv
+      exact ⟨hInv, Or.inr (by simp [primFrom])⟩
+  | succ fuel ih =>
+      intro V A hInv
+      cases hm : minEdge (crossingEdges L V) with
+      | none =>
+          have hstop : primFrom L (fuel + 1) V A = (V, A) := by
+            simp [primFrom, hm]
+          rw [hstop]
+          exact ⟨hInv, Or.inl (minEdge_none_iff.mp hm)⟩
+      | some e =>
+          have hstep : primFrom L (fuel + 1) V A =
+              primFrom L fuel (newNode V e :: V) (e :: A) := by
+            simp [primFrom, hm]
+          have he := mem_crossingEdges.mp (minEdge_mem hm)
+          have hmin : ∀ f ∈ L, Crossing V f → ew e ≤ ew f :=
+            fun f hfL hfc => minEdge_le hm f
+              (mem_crossingEdges.mpr ⟨hfL, hfc⟩)
+          obtain ⟨hInv', hstop⟩ := ih _ _
+            (primInv_step hInv he.1 he.2 hmin)
+          rw [hstep]
+          refine ⟨hInv', ?_⟩
+          cases hstop with
+          | inl h => exact Or.inl h
+          | inr h =>
+              refine Or.inr ?_
+              simp only [List.length_cons] at h
+              omega
+
+/-- With no crossing edge left, every node reachable from
+    `s` is visited: a walk cannot leave the visited set. -/
+theorem mem_of_conn_no_crossing {L : List Edge} {s : Nat}
+    {V : List Nat} (hsV : s ∈ V)
+    (hstop : crossingEdges L V = []) {x : Nat}
+    (h : Conn L s x) : x ∈ V := by
+  obtain ⟨k, hk⟩ := h
+  induction hk with
+  | refl => exact hsV
+  | step b e _ he hor ih =>
+      refine Classical.byContradiction (fun hc => ?_)
+      have hcross : Crossing V e := by
+        cases hor with
+        | inl hor =>
+            refine Or.inl ⟨?_, ?_⟩
+            · rw [hor.1]; exact ih
+            · rw [hor.2]; exact hc
+        | inr hor =>
+            refine Or.inr ⟨?_, ?_⟩
+            · rw [hor.2]; exact ih
+            · rw [hor.1]; exact hc
+      have : e ∈ crossingEdges L V :=
+        mem_crossingEdges.mpr ⟨he, hcross⟩
+      rw [hstop] at this
+      simp at this
+
+/-- The Prim process result from `s`: enough fuel to visit
+    the whole component (`L.length + 1` steps always
+    suffice, one new node and one accepted `L`-edge per
+    step). -/
+def prim (L : List Edge) (s : Nat) : List Edge :=
+  (primFrom L (L.length + 1) [s] []).2
+
+/-- Prim process correctness, for every edge list and start
+    node: the frontier process returns a Prim-spec tree of
+    the start component, of minimum weight among all such
+    trees and with the common edge count.  Accepted edges
+    accumulate in reverse addition order; the surface
+    returns addition order, pinned by the linkage oracle. -/
+theorem prim_process_optimal (L : List Edge) (s : Nat) :
+    PrimSpec L s (prim L s) ∧
+    ∀ Q, PrimSpec L s Q →
+      weight (prim L s) ≤ weight Q ∧
+      (prim L s).length = Q.length := by
+  obtain ⟨hInv, hstop⟩ := primFrom_invariant (L.length + 1)
+    [s] [] (primInv_init L s)
+  obtain ⟨hsV, hVnd, hVconn, hAedges, hFA, hAconn, hlen,
+    P, hP, hAP, hopt⟩ := hInv
+  -- The fuel cannot run out before the frontier empties.
+  have hstop' :
+      crossingEdges L (primFrom L (L.length + 1) [s] []).1
+        = [] := by
+    cases hstop with
+    | inl h => exact h
+    | inr h =>
+        exfalso
+        have hAle : (primFrom L (L.length + 1) [s] []).2.length
+            ≤ L.length :=
+          List.Nodup.length_le_of_subset (forest_nodup hFA)
+            (fun e he => (hAedges e he).1)
+        simp only [List.length_cons, List.length_nil] at h
+        omega
+  have hspec : PrimSpec L s (prim L s) := by
+    refine ⟨hFA, fun e he => (hAedges e he).1, ?_, ?_⟩
+    · intro x hx
+      exact hAconn x (mem_of_conn_no_crossing hsV hstop' hx)
+    · intro e he
+      exact hVconn _ (hAedges e he).2.1
+  refine ⟨hspec, fun Q hQ => ?_⟩
+  have hspanP : ∀ e ∈ P, Conn (prim L s) (eu e) (ev e) := by
+    intro e he
+    have heL : e ∈ L := hP.2.1 e he
+    have h1 : Conn (prim L s) s (eu e) :=
+      hAconn _ (mem_of_conn_no_crossing hsV hstop'
+        (hP.2.2.2 e he))
+    have h2 : Conn (prim L s) s (ev e) :=
+      hAconn _ (mem_of_conn_no_crossing hsV hstop'
+        (conn_trans (hP.2.2.2 e he) (conn_edge heL)))
+    exact conn_trans (conn_symm h1) h2
+  obtain ⟨hw, hl⟩ := weight_eq_of_forest_subset_span
+    hP.1 hFA hAP hspanP
+  obtain ⟨hwQ, hlQ⟩ := hopt Q hQ
+  have hw' : weight (prim L s) = weight P := hw
+  have hl' : (prim L s).length = P.length := hl
+  exact ⟨by omega, by omega⟩
+
+-- Golden graph: 0-1 (4), 0-2 (1), 2-1 (2), 1-3 (1), 2-3 (5).
+-- Prim from 0 takes (0,2,1), (2,1,2), (1,3,1), weight 4;
+-- accepted edges accumulate in reverse addition order.
+example :
+    prim [(0, 1, 4), (0, 2, 1), (2, 1, 2), (1, 3, 1),
+      (2, 3, 5)] 0 = [(1, 3, 1), (2, 1, 2), (0, 2, 1)] := by
+  decide
+
+example :
+    weight (prim [(0, 1, 4), (0, 2, 1), (2, 1, 2), (1, 3, 1),
+      (2, 3, 5)] 0) = 4 := by
+  decide
+
+end AlgoPrim
 
 end XPhageCore

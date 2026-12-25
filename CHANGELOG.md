@@ -25,6 +25,31 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: Prim frontier process ∀-theorems — an
+  `AlgoPrim` model in `tests/formal/lean/XPhageCore.lean`
+  of `graph_prim`'s heap frontier, abstracted to its
+  extract-min contract (the binary-heap array layout is
+  the earlier `AlgoHeapArr` invariant; the exact
+  `(weight, from, to)` tie discipline and stale-entry
+  skipping stay pinned by `check_algo_linkage.py`): each
+  step takes a cheapest edge crossing the visited cut.
+  Proved for every edge list and start node: the process
+  invariant (`PrimInv` — visited set connected inside the
+  start component, accepted edges a forest spanning it,
+  some optimum Prim-spec tree extending the accepted
+  edges) is preserved by every cheapest-crossing step
+  (`primInv_step`, via cut exchange: the exchanged-out
+  edge crosses the same cut, so it is no cheaper), the
+  frontier empties within `L.length + 1` steps, and the
+  result is a minimum-weight Prim-spec tree with the
+  common edge count (`prim_process_optimal`; Prim, Bell
+  System Technical Journal 36(6), 1957; Williams,
+  "Algorithm 232: Heapsort", CACM 7(6), 1964). Honest
+  scope: named panics are validity hypotheses, accepted
+  edges accumulate in reverse addition order in the
+  model. Not a whole-language claim, limitations stays,
+  no `sorry`.
+
 - Formal core: minimum spanning forest ∀-theorems — an
   `AlgoMST` model in `tests/formal/lean/XPhageCore.lean`
   of `graph_kruskal` / `graph_prim`: undirected

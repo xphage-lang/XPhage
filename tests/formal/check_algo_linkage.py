@@ -18,7 +18,9 @@ the minimum spanning forest specification for Kruskal
 (accepted edges a forest spanning exactly the input
 components, no heavier than any spanning forest) with the
 Prim optimum equalling the Kruskal optimum on the start
-component (AlgoMST), for
+component (AlgoMST) and the Prim frontier process itself
+-- cheapest crossing edge each step, optimum tree extending
+the accepted edges throughout (AlgoPrim), for
 functional models of library/algo/algo.xh.
 This check is the mechanical refinement step between that
 model and the surface: it generates one XPhage program
@@ -67,8 +69,9 @@ since the Lean model abstracts the frontier away.  The MST
 lines restate the surface Kruskal sort/tie/normalisation and
 Prim frontier tie discipline (weight, then endpoints) to pin
 the exact deterministic edge order the Lean model abstracts
-away (accepted edges in reverse processing order there, the
-Prim heap process unmodelled), and the MST oracle
+away (accepted edges in reverse processing order there; the
+Prim process model abstracts the heap to extract-min), and
+the MST oracle
 additionally validates the proved specification on every
 case: the output is a forest spanning exactly the input
 components (Kruskal) or the start component (Prim), of
