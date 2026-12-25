@@ -65,6 +65,22 @@ of the release notes, not an afterthought.
   emitter's `Vec` lowering is outside; not a
   verified compiler, not a whole-language claim,
   limitations stays, no `sorry`.
+- Stdlib `io`/`os` driver surface (self-hosting preparation):
+  `io_mtime_ms` (modification time, `Err(not_found)` when absent —
+  the incremental-rebuild primitive), `io_is_symlink`,
+  `io_is_executable`, `io_canonical_path` (symlinks resolved,
+  `.`/`..` folded, error when missing), `io_make_temp_dir`
+  (unique build-scratch directory), `os_env_remove` (idempotent;
+  children no longer inherit the variable),
+  `os_stdin_is_tty`/`os_stdout_is_tty`/`os_stderr_is_tty`, and
+  `os_which` (shell-style PATH lookup returning `Option`).
+  Environment get/set, program arguments, exit codes,
+  stdin/stdout/stderr, cwd/chdir and temp files were already
+  canonical and are unchanged. New xprt primitives
+  (`xprt_fs_mtime_ms`/`_is_symlink`/`_is_executable`/`_canonical`,
+  `xprt_sys_env_remove`/`_isatty`); golden-checked against a
+  Python oracle (`os_env_meta`, 25 checks).
+
 - Formal core: backend sum/variant aggregate
   ∀-theorem — the `BackendControl` model gains a
   sum layer (`VExpr`/`VVal`/`VShape`) on top of the
