@@ -6,7 +6,7 @@ The proof is split into layer modules under `XPhageCore/`
 Parser, Optimisation, Diagnostics, Algo, Linkage, AlgoPaths,
 AlgoMore, ParserExt, BackendControl, BackendHeap,
 BackendClosureFfi, BackendCurry, ParserDecl,
-ParserStmt), each importing the
+ParserStmt, BackendNestedHeap), each importing the
 previous layer.
 Declaration names are unchanged from the single-file form.
 Scope, honestly: a mechanized proof for the modelled
@@ -31,6 +31,7 @@ import XPhageCore.AlgoMore
 import XPhageCore.ParserExt
 import XPhageCore.BackendControl
 import XPhageCore.BackendHeap
+import XPhageCore.BackendNestedHeap
 import XPhageCore.BackendClosureFfi
 import XPhageCore.BackendCurry
 import XPhageCore.ParserDecl

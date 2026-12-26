@@ -786,10 +786,36 @@ What this is not:
   persistent — push/set allocate a fresh cell
   where surface `Vec` mutates in place, so value
   semantics agree and space behaviour does not —
-  elements are flat sum/record values only (no
-  nested heap values, strings, closures or FFI),
-  and out-of-range is `none` where the surface
-  panics. The closure layer over the sum layer
+  that layer's elements are flat sum/record values
+  only, and out-of-range is `none` where the
+  surface panics. The nested-heap layer on top of
+  it (`BackendNestedHeap`) removes the flat-element
+  restriction: the element shape is recursive
+  (`NHShape`), so a vector's elements may
+  themselves be vectors to any depth
+  (`Vec<Vec<T>>` and deeper), an inner vector
+  occupying one address slot of its outer cell.
+  The same five heap instructions run the compiled
+  code unchanged — nesting needs no new
+  instruction, only the recursive width arithmetic
+  (vector = 1 slot). Shape soundness
+  (`nhEval_shapeOf`), heap well-formedness,
+  append-only evaluation and preservation for every
+  well-shaped expression, function table,
+  environment, stack, frame stack, code placement
+  and related heap are proved as for the flat
+  layer (`compileNH_preserves`,
+  `compileNH_program_halts`). Honest scope: the
+  heap stays persistent (value semantics agree,
+  space behaviour does not), an inner address may
+  be shared by several outer cells with no
+  observable write through an alias and no
+  acyclicity or reachability claim, out-of-range
+  is `none` where the surface panics, and strings,
+  closures and FFI are still not elements; the
+  C++ emitter's `Vec` lowering is not linked here.
+  Sources: Reynolds, LICS 2002; Leroy, CACM
+  52(7), 2009; Pierce, 2002, ch. 20. The closure layer over the sum layer
   mechanizes defunctionalized closures: a closure
   value is a code tag slot on top of its captured
   environment flattened into slots (flat integer

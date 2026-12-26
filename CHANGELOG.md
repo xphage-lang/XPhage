@@ -25,6 +25,39 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: nested heap value ∀-theorem — a new
+  `BackendNestedHeap` layer module mechanizes
+  vectors whose elements are themselves heap
+  values to any depth (`Vec<Vec<T>>` and deeper),
+  where the heap layer below it allowed flat
+  sum/record elements only. The element shape is
+  recursive (`NHShape`); an inner vector is one
+  address slot of its outer cell, so the same five
+  heap instructions run the compiled code
+  unchanged. Shape soundness, heap
+  well-formedness, append-only evaluation and
+  compilation preservation are proved for every
+  well-shaped expression, function table,
+  environment, stack, frame stack, code placement
+  and related heap whenever the source evaluates
+  within its fuel (`compileNH_preserves`; whole
+  programs halt holding exactly the value's slots,
+  `compileNH_program_halts`). Honest scope: the
+  modelled heap is persistent — push/set allocate
+  a fresh cell where surface `Vec` mutates in
+  place, so value semantics agree and space
+  behaviour does not; an inner address may be
+  shared by several outer cells, with no
+  acyclicity or reachability claim; out-of-range
+  get/set does not evaluate, where the surface
+  panics; strings, closures and FFI are still not
+  elements, and the C++ emitter's `Vec` lowering
+  is not linked here. Not a whole-language claim,
+  the limitations section stays, no `sorry`.
+  Sources: Reynolds, *Separation Logic*, LICS
+  2002; Leroy, CACM 52(7), 2009; Pierce, *Types
+  and Programming Languages*, 2002, ch. 20.
+
 - Formal core: parser statement-form ∀-theorem — a
   new `ParserStmtForms` layer module mechanizes two
   statement forms the declaration/block layer left
