@@ -74,12 +74,17 @@ inline std::string xil_cpp_name(const std::string& name) {
     // `double abs(double)` collides with macOS libc++'s std::abs
     // noexcept spec; the generated symbol becomes xp_abs while the
     // XPhage-level call stays `abs(...)`. Extern calls bypass this
-    // (see the Call emission) and keep the real C symbol.
+    // (see the Call emission) and keep the real C symbol. The
+    // generated entry point's parameters (_xp_entry_argc/
+    // _xp_entry_argv) are renamed here too, so a user variable
+    // spelled that way can never collide with the parameter.
     static const std::unordered_map<std::string, std::string> reserved = {
         {"class","xp_class"}, {"struct","xp_struct"}, {"new","xp_new"},
         {"delete","xp_delete"}, {"template","xp_template"}, {"this","xp_this"},
         {"namespace","xp_namespace"}, {"union","xp_union"}, {"friend","xp_friend"},
         {"abs","xp_abs"},
+        {"_xp_entry_argc","xp__xp_entry_argc"},
+        {"_xp_entry_argv","xp__xp_entry_argv"},
     };
     auto it = reserved.find(n);
     return it != reserved.end() ? it->second : n;

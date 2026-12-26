@@ -618,6 +618,11 @@ check_eq "bare return: void/value/main defaults, statement after it unreachable"
 0
 done"
 check_eq "pulse main() -> int returns a value with no backend diagnostic noise" "$(run "$DIR/control/main_return_int.xp")" "main-int"
+check_eq "user variables named argv/argc inside pulse main (entry-point params must not collide)" "$(run "$DIR/control/argv_shadow_main.xp")" "argv=15 argc=user-argc
+entry-names=7
+os_argc=1"
+check_eq "user variables named argv/argc at top level (implicit main)" "$(run "$DIR/control/argv_shadow_implicit.xp")" "argv=top-argv! argc=7"
+check_eq "module globals named argv/argc read and written inside pulse main" "$(run "$DIR/control/argv_shadow_global.xp")" "global argv=21 argc=22 sum=43"
 check_eq "probe arm written Pattern => body is a hard error suggesting diverge/->" "$(run "$DIR/control/probe_fat_arrow.xp" | sed 's/\x1b\[[0-9;]*m//g' | grep -o "probe arms are written" | head -1)" "probe arms are written"
 
 section "stdlib: string (written in XPhage; expected output computed by a Python oracle)"

@@ -1,0 +1,20 @@
+// A user variable named `argv` (or `argc`) inside `pulse main`
+// must be an ordinary XPhage local. The generated C++ entry point
+// used to declare its parameters as `int argc, char** argv`, so
+// these declarations redeclared the parameters and the C++ compile
+// failed even though the XPhage program is valid. The swapped
+// types (argv is an int, argc is a str) prove the locals are the
+// user's, not the C entry-point parameters, and os_argc() proves
+// the real process arguments were still captured before user code.
+~link "os"
+
+pulse main() {
+    shadow argv = 10
+    argv = argv + 5
+    atom argc = "user-argc"
+    shadow _xp_entry_argv = 3
+    shadow _xp_entry_argc = 4
+    beam f"argv={argv} argc={argc}"
+    beam f"entry-names={_xp_entry_argv + _xp_entry_argc}"
+    beam f"os_argc={os_argc()}"
+}

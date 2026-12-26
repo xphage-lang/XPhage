@@ -1,0 +1,8 @@
+// Same argv/argc shadowing as argv_shadow_main.xp, but for the
+// implicit main wrapped around top-level statements: `argv` and
+// `argc` at top level are ordinary user variables, not the
+// generated C++ entry point's parameters.
+shadow argv = "top-argv"
+atom argc = 7
+argv = argv + "!"
+beam f"argv={argv} argc={argc}"

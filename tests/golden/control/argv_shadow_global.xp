@@ -1,0 +1,12 @@
+// Module-level globals named `argv`/`argc`: inside `pulse main`
+// they must still name the globals. The generated C++ entry
+// point's `int argc, char** argv` parameters used to shadow them,
+// so the assignment and reads below hit the C parameters instead
+// of the user's globals and the C++ compile failed.
+shadow argv: int = 20
+shadow argc: int = 22
+
+pulse main() {
+    argv = argv + 1
+    beam f"global argv={argv} argc={argc} sum={argv + argc}"
+}

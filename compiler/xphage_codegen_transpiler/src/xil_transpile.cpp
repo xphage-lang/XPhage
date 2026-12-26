@@ -27,11 +27,12 @@ TranspilerResult transpile_ir(const xphage::ir::IRModule& mod,
         // panic: same always-available primitive as the AST path above.
         s << "[[noreturn]] static void panic(const std::string& msg) { std::cerr << \"panic: \" << msg << std::endl; std::exit(101); }\n\n";
         // Program-argument capture: the generated main() receives
-        // argc/argv and hands them to the xprt runtime before any
-        // user code runs (see XILFunctionEmitter::emit), so the os
+        // the process arguments and hands them to the xprt
+        // runtime before any user code runs (see
+        // XILFunctionEmitter::emit), so the os
         // module's os_argc/os_arg/os_args read the same values on
         // every backend.
-        s << "extern \"C\" void xprt_args_init(int argc, char** argv);\n\n";
+        s << "extern \"C\" void xprt_args_init(int _xp_entry_argc, char** _xp_entry_argv);\n\n";
         s << R"XP_CAPSULE_GUARD(
 // -- capsule guard (Lysogen Phase 2): see the transpiler preamble.
 extern "C" void xprt_capsule_enter(void);

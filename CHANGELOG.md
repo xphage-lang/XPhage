@@ -2931,6 +2931,29 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
+- Variables named `argv`/`argc`: the generated
+  C++ entry point declared its parameters as
+  `int argc, char** argv`, so a user local named
+  `argv` or `argc` inside `pulse main` (or at top
+  level under the implicit main) failed the C++
+  compile with "declaration shadows a parameter",
+  and a module global with either name was
+  silently shadowed inside `main` — reads and
+  writes hit the C parameters instead of the
+  global. The entry parameters now carry the
+  reserved names `_xp_entry_argc`/`_xp_entry_argv`
+  (a user identifier spelled that way is renamed
+  by the same reserved-name mechanism, so no user
+  name can collide), on both the AST transpiler
+  and the XIL emitter; process-argument capture
+  for `os_argc`/`os_arg`/`os_args` is unchanged.
+  Guarded by the new goldens `user variables
+  named argv/argc inside pulse main`, `user
+  variables named argv/argc at top level
+  (implicit main)` and `module globals named
+  argv/argc read and written inside pulse main`,
+  exact on the transpiler, XIL and LLVM backends.
+
 - Generic closure inference (XP2065): a type
   parameter can now be bound by the closure
   argument itself — its annotated parameter type

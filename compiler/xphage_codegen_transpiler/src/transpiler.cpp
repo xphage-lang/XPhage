@@ -206,12 +206,19 @@ namespace xphage::codegen_transpiler {
         hdr << "#include <variant>\n";
         hdr << "#include <tuple>\n";
         // Program-argument capture: the generated main() (explicit
-        // or implicit) receives argc/argv and hands them to the
-        // xprt runtime before any user code runs, so the os
-        // module's os_argc/os_arg/os_args read the same values on
-        // every backend. Declared here (not via xprt.h) because
-        // generated code does not include the runtime header.
-        hdr << "extern \"C\" void xprt_args_init(int argc, char** argv);\n";
+        // or implicit) receives the process arguments and hands
+        // them to the xprt runtime before any user code runs, so
+        // the os module's os_argc/os_arg/os_args read the same
+        // values on every backend. Declared here (not via xprt.h)
+        // because generated code does not include the runtime
+        // header. The entry-point parameters are named
+        // _xp_entry_argc/_xp_entry_argv, never argc/argv: those
+        // are ordinary XPhage identifiers, and a user local or
+        // global named argv/argc must not collide with (or be
+        // shadowed by) the generated parameters. cpp_reserved()
+        // renames a user identifier that spells the entry names
+        // themselves, so no user name can collide either way.
+        hdr << "extern \"C\" void xprt_args_init(int _xp_entry_argc, char** _xp_entry_argv);\n";
         hdr << R"XP_CAPSULE_GUARD(
 // -- capsule guard (Lysogen Phase 2): entering a `capsule` block
 // pushes an arena; leaving it by any path (fallthrough, break,
@@ -822,8 +829,8 @@ void* _xp_task_box(std::function<long long()> f) {
                 emit_line_directive(top_stmts, *n);
                 top_stmts << "    " << emit_stmt(*n) << "\n";
             }
-            hdr << "int main(int argc, char** argv) {\n";
-            hdr << "    xprt_args_init(argc, argv);\n";
+            hdr << "int main(int _xp_entry_argc, char** _xp_entry_argv) {\n";
+            hdr << "    xprt_args_init(_xp_entry_argc, _xp_entry_argv);\n";
             hdr << top_stmts.str();
             hdr << "    return 0;\n}\n\n";
         }
@@ -1192,12 +1199,16 @@ void* _xp_task_box(std::function<long long()> f) {
     // (injected into the global namespace by <cstdlib>/<cmath>), so
     // every program linking math failed to compile there. Renaming
     // the generated symbol to `xp_abs` keeps the XPhage-level API
-    // (`abs(-2.5)`) exactly as documented. An `extern "C"` pulse
+    // (`abs(-2.5)`) exactly as documented. The generated entry
+    // point's parameters (_xp_entry_argc/_xp_entry_argv) are in
+    // the set for the same reason: a user variable spelled that
+    // way is renamed xp__xp_entry_argv, so it can never redeclare
+    // or be shadowed by the parameter. An `extern "C"` pulse
     // named abs is NOT renamed (emit_extern and extern call sites
     // deliberately bypass cpp_name) — that really is libc's symbol.
     const std::unordered_set<std::string>& ASTTranspiler::cpp_reserved() {
         static std::unordered_set<std::string> s = {
-            "abs",
+            "abs", "_xp_entry_argc", "_xp_entry_argv",
             "alignas","alignof","and","and_eq","asm","auto","bitand","bitor",
             "bool","break","case","catch","char","char8_t","char16_t","char32_t",
             "class","compl","concept","const","consteval","constexpr","constinit",
@@ -1507,9 +1518,12 @@ void* _xp_task_box(std::function<long long()> f) {
             // The entry point receives the process arguments so the
             // prologue (emit_pulse) can capture them into the xprt
             // runtime for os_argc/os_arg/os_args. XPhage's main
-            // declares no parameters of its own; argc/argv are the
-            // C entry-point parameters, not language-level ones.
-            s << "int argc, char** argv";
+            // declares no parameters of its own; these are the C
+            // entry-point parameters, not language-level ones, and
+            // they carry the reserved _xp_entry_* names so a user
+            // local/global named argc/argv stays an ordinary
+            // XPhage variable (see cpp_reserved).
+            s << "int _xp_entry_argc, char** _xp_entry_argv";
             s << ")";
             return s.str();
         }
@@ -1601,12 +1615,12 @@ void* _xp_task_box(std::function<long long()> f) {
             if (is_main) {
                 // Capture the process arguments into the xprt
                 // runtime before any user statement runs (see
-                // emit_pulse_signature for the argc/argv params).
+                // emit_pulse_signature for the entry params).
                 // emit_block's text starts with "{\n"; the call
                 // goes immediately after the opening brace.
                 size_t brace = bt.find('{');
                 if (brace != std::string::npos)
-                    bt.insert(brace + 2, indent(1) + "xprt_args_init(argc, argv);\n");
+                    bt.insert(brace + 2, indent(1) + "xprt_args_init(_xp_entry_argc, _xp_entry_argv);\n");
             }
             // A pulse that returns a value must not fall off its end: in C++
             // that is undefined behaviour (and a -Wreturn-type warning at

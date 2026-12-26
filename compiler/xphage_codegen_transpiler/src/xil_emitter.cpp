@@ -56,9 +56,13 @@ namespace detail {
             // The entry point receives the process arguments so the
             // prologue below can capture them into the xprt runtime
             // for os_argc/os_arg/os_args. The IR main carries no
-            // parameters of its own; argc/argv are the C entry-point
-            // parameters, not language-level ones.
-            s << "int argc, char** argv";
+            // parameters of its own; these are the C entry-point
+            // parameters, not language-level ones, and they carry
+            // the reserved _xp_entry_* names so a user global (or
+            // top-level variable) named argc/argv is not shadowed
+            // by them inside main (xil_cpp_name renames a user
+            // identifier spelled _xp_entry_* itself).
+            s << "int _xp_entry_argc, char** _xp_entry_argv";
         } else {
             bool first = true;
             for (auto& p : fn_.params) {
@@ -74,7 +78,7 @@ namespace detail {
             // Capture the process arguments before any user code
             // (and before the hoisted register declarations below,
             // which are uninitialised and safe to jump over).
-            s << "    xprt_args_init(argc, argv);\n";
+            s << "    xprt_args_init(_xp_entry_argc, _xp_entry_argv);\n";
         }
 
         // Phase 2a: hoist all register declarations to the top of
