@@ -1,0 +1,265 @@
+// filelock -- advisory whole-file locks between processes
+//
+//     ~link "filelock"
+//
+// Why this module exists: two XPhage programs (or two runs of
+// the same program -- a package manager updating its index, a
+// build tool writing its cache, a daemon that must run once)
+// sometimes have to take turns on a file. `task`'s mutex only
+// orders threads inside one process; it says nothing to the
+// other process. This module is the inter-process form:
+//
+//   * filelock_exclusive(path) / filelock_shared(path) --
+//     wait until the lock is granted, then hold it. Exclusive
+//     excludes every other lock; shared lets other shared
+//     holders in and excludes exclusive. The file is created
+//     empty when missing (the lock file itself usually carries
+//     no data; lock a dedicated ".lock" sibling, not the data
+//     file you rewrite by rename -- a rename replaces the
+//     inode and the lock stays with the old one).
+//   * filelock_try_exclusive(path) / filelock_try_shared --
+//     the nonblocking form: Ok(Some(lock)) when granted,
+//     Ok(None) when an incompatible lock is already held.
+//     Contention is a normal answer, never an Err. This is
+//     the single-instance shape: try, and exit politely when
+//     another copy is already running.
+//   * filelock_exclusive_timeout(path, ms) /
+//     filelock_shared_timeout -- try, then keep retrying
+//     until the deadline (monotonic clock, so a wall-clock
+//     step cannot stretch or shrink the wait). ms <= 0 is a
+//     single try. Ok(None) when the deadline passes first.
+//   * filelock_release(lock) -- unlock and close, exactly
+//     once. Releasing a consumed or forged handle panics by
+//     name, like task/process handles: it can never unlock
+//     somebody else's lock. Dropping a FileLock without
+//     releasing holds the lock until the process exits (the
+//     OS releases it then, even on a crash -- that is the
+//     point of an OS lock over a pidfile).
+//   * filelock_probe(path) -> Ok(true) when an exclusive lock
+//     is currently held by somebody. A snapshot only: the
+//     answer can change the moment it returns, so it is for
+//     diagnostics and status lines, never for deciding that
+//     it is safe to proceed -- take the lock for that.
+//
+// Semantics that matter, stated plainly:
+//   * POSIX locks are ADVISORY (flock(2)): they order
+//     cooperating processes that all take the lock. A process
+//     that never asks can still read and write the file.
+//   * The lock belongs to the open file description, not the
+//     process: a second acquire of the same path in THIS
+//     process contends with the first, exactly as another
+//     process would. There is no re-entrancy and no upgrade:
+//     releasing and re-acquiring is the only conversion, and
+//     another waiter may slip in between.
+//   * Windows locks (LockFileEx over the whole file) are
+//     MANDATORY for other handles' I/O on the locked range,
+//     which is stronger than POSIX advisory: while an
+//     exclusive lock is held there, another process opening
+//     the lock file for data can be refused. Lock a dedicated
+//     lock file, as above, and the difference never bites.
+//   * Locks do not survive exec as a held guarantee to reason
+//     about, are not fair (a waiter can be starved by a
+//     stream of newcomers on some platforms), and say nothing
+//     across NFS or other network filesystems, where flock
+//     may be emulated or absent. Local files only.
+//   * At most 64 locks held at once per process; the 65th
+//     acquire is Err(other) naming the limit.
+//
+// Platform: POSIX (Linux, macOS, the BSDs, Android) via
+// flock(2); Windows via LockFileEx/UnlockFileEx. WASI has no
+// file locks: every acquire is Err(other) naming the sandbox
+// instead of pretending.
+//
+// Sources: flock(2) -- Linux man-pages, OpenBSD and FreeBSD
+// flock(2) (LOCK_SH/LOCK_EX/LOCK_NB/LOCK_UN, open-file-
+// description ownership, advisory-only, EWOULDBLOCK on a
+// nonblocking conflict); Microsoft Learn, LockFileEx and
+// UnlockFileEx (LOCKFILE_EXCLUSIVE_LOCK,
+// LOCKFILE_FAIL_IMMEDIATELY, ERROR_LOCK_VIOLATION, locks
+// released by the OS when the handle closes or the process
+// ends). The Rust fs2/file-lock API shape (shared/exclusive,
+// try forms returning "would block" as a value) is the model;
+// the implementation is XPhage's own.
+//
+// The only native code is two xprt_lock_* primitives; the
+// timeout retry loop is ordinary XPhage over the monotonic
+// clock primitive, identical on every backend.
+
+~link "core"
+~link "io"
+
+// ============================================================ types
+
+// A held lock. `handle` is the generation-checked runtime
+// handle; `path` and `mode` are what was acquired. Fields are
+// visible (no field privacy yet): forging a handle gains
+// nothing, a stale or invented one panics by name at release.
+forge FileLock {
+    handle: int
+    path: str
+    mode: int
+}
+
+atom FILELOCK_SHARED: int = 1
+atom FILELOCK_EXCLUSIVE: int = 2
+
+// ============================================================ native primitives
+// Implementation detail, not public API. acquire returns a
+// handle (> 0), 0 when a nonblocking request found an
+// incompatible lock held, or -kind. The clock primitives are
+// the timeout loop's deadline and retry sleep (the clock
+// module's primitives, reached directly so filelock does not
+// pull in the whole clock surface).
+
+extern "C" {
+    pulse xprt_lock_acquire(path: str, mode: int, blocking: int) -> int
+    pulse xprt_lock_release(handle: int) -> int
+    pulse xprt_clock_monotonic_ns() -> int
+    pulse xprt_clock_sleep_ns(ns: int) -> void
+}
+
+pulse filelockx_acquire(path: str, mode: int, blocking: int) -> Result<Option<FileLock>, IoError> {
+    if path.len() == 0 {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, "filelock: empty path"))
+    }
+    atom h = xprt_lock_acquire(path, mode, blocking)
+    if h < 0 {
+        return Result.Err(iox_fail(0 - h, path))
+    }
+    if h == 0 {
+        return Result.Ok(Option.None)
+    }
+    return Result.Ok(Option.Some(spawn FileLock { handle: h, path: path, mode: mode }))
+}
+
+pulse filelockx_blocking(path: str, mode: int) -> Result<FileLock, IoError> {
+    probe filelockx_acquire(path, mode, 1) {
+        diverge Result.Ok(opt) -> {
+            probe opt {
+                diverge Option.Some(lock) -> { return Result.Ok(lock) }
+                // A blocking acquire never reports contention;
+                // reaching here would be a runtime bug, and it
+                // is reported as one instead of looping.
+                diverge Option.None -> {
+                    return Result.Err(io_error(IO_ERR_OTHER, "filelock: blocking acquire reported contention"))
+                }
+            }
+        }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+}
+
+pulse filelockx_timeout(path: str, mode: int, timeout_ms: int) -> Result<Option<FileLock>, IoError> {
+    atom deadline = xprt_clock_monotonic_ns() + timeout_ms * 1000000
+    shadow delay_ns = 1000000
+    while true {
+        probe filelockx_acquire(path, mode, 0) {
+            diverge Result.Ok(opt) -> {
+                probe opt {
+                    diverge Option.Some(lock) -> { return Result.Ok(Option.Some(lock)) }
+                    diverge Option.None -> {
+                        atom remaining = deadline - xprt_clock_monotonic_ns()
+                        if remaining <= 0 {
+                            return Result.Ok(Option.None)
+                        }
+                        // Back off 1ms -> 2 -> 4 ... capped at
+                        // 50ms, never sleeping past the deadline.
+                        shadow nap = delay_ns
+                        if nap > remaining { nap = remaining }
+                        xprt_clock_sleep_ns(nap)
+                        delay_ns = delay_ns * 2
+                        if delay_ns > 50000000 { delay_ns = 50000000 }
+                    }
+                }
+            }
+            diverge Result.Err(e) -> { return Result.Err(e) }
+        }
+    }
+}
+
+// ============================================================ acquire
+
+// Wait for the exclusive lock on `path` (created empty when
+// missing) and hold it until filelock_release or process
+// exit. Blocks while any incompatible lock is held.
+pulse filelock_exclusive(path: str) -> Result<FileLock, IoError> {
+    return filelockx_blocking(path, FILELOCK_EXCLUSIVE)
+}
+
+// Wait for a shared lock: other shared holders may coexist,
+// an exclusive holder (or waiter, platform permitting) keeps
+// this waiting.
+pulse filelock_shared(path: str) -> Result<FileLock, IoError> {
+    return filelockx_blocking(path, FILELOCK_SHARED)
+}
+
+// Nonblocking exclusive: Ok(None) when the lock is held by
+// somebody else (including this same process through another
+// acquire), never an Err for contention.
+pulse filelock_try_exclusive(path: str) -> Result<Option<FileLock>, IoError> {
+    return filelockx_acquire(path, FILELOCK_EXCLUSIVE, 0)
+}
+
+// Nonblocking shared: Ok(None) only while an exclusive lock
+// is held; shared holders never block each other.
+pulse filelock_try_shared(path: str) -> Result<Option<FileLock>, IoError> {
+    return filelockx_acquire(path, FILELOCK_SHARED, 0)
+}
+
+// Exclusive with a deadline: retry until granted or
+// timeout_ms of monotonic time passes (Ok(None) then).
+// timeout_ms <= 0 is a single try.
+pulse filelock_exclusive_timeout(path: str, timeout_ms: int) -> Result<Option<FileLock>, IoError> {
+    return filelockx_timeout(path, FILELOCK_EXCLUSIVE, timeout_ms)
+}
+
+// Shared with a deadline, the filelock_exclusive_timeout
+// contract in shared mode.
+pulse filelock_shared_timeout(path: str, timeout_ms: int) -> Result<Option<FileLock>, IoError> {
+    return filelockx_timeout(path, FILELOCK_SHARED, timeout_ms)
+}
+
+// ============================================================ release / inspect
+
+// Unlock and close. Exactly once: a second release (or a
+// forged handle) panics by name. After release another
+// waiter may be granted the lock immediately.
+pulse filelock_release(lock: FileLock) -> void {
+    xprt_lock_release(lock.handle)
+}
+
+pulse filelock_path(lock: FileLock) -> str {
+    return lock.path
+}
+
+pulse filelock_mode(lock: FileLock) -> int {
+    return lock.mode
+}
+
+pulse filelock_is_exclusive(lock: FileLock) -> bool {
+    return lock.mode == FILELOCK_EXCLUSIVE
+}
+
+pulse filelock_is_shared(lock: FileLock) -> bool {
+    return lock.mode == FILELOCK_SHARED
+}
+
+// Ok(true) when an exclusive lock is held on `path` right
+// now (by anyone, including this process), Ok(false) when an
+// exclusive lock could be taken this instant. A snapshot for
+// diagnostics -- it creates the file when missing, like
+// every acquire, and the answer may be stale on return.
+pulse filelock_probe(path: str) -> Result<bool, IoError> {
+    probe filelock_try_exclusive(path) {
+        diverge Result.Ok(opt) -> {
+            probe opt {
+                diverge Option.Some(lock) -> {
+                    filelock_release(lock)
+                    return Result.Ok(false)
+                }
+                diverge Option.None -> { return Result.Ok(true) }
+            }
+        }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+}

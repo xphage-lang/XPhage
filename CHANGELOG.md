@@ -25,6 +25,38 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Stdlib: `filelock` module — advisory whole-file locks
+  between processes (`~link "filelock"`,
+  `library/filelock/filelock.xh` over two `xprt_lock_*`
+  primitives: `flock(2)` on POSIX, `LockFileEx` on
+  Windows). `filelock_exclusive` / `filelock_shared`
+  block until granted; `filelock_try_exclusive` /
+  `filelock_try_shared` return contention as
+  `Ok(None)`, never an error (the single-instance
+  shape); `filelock_exclusive_timeout` /
+  `filelock_shared_timeout` retry with backoff until a
+  monotonic deadline; `filelock_release` unlocks
+  exactly once (a stale or forged handle panics by
+  name, generation-checked like task/process handles);
+  `filelock_probe` snapshots whether an exclusive lock
+  is held. The lock file is created when missing and
+  the OS releases the lock when the holder exits, crash
+  included. Honest scope, documented in the module:
+  POSIX locks are advisory and belong to the open file
+  description (a second acquire in the same process
+  contends; no re-entrancy, no atomic upgrade, no
+  fairness); Windows locks are mandatory for other
+  handles' I/O, so a dedicated `.lock` file is the
+  contract; local files only (network filesystems may
+  emulate or lack `flock`); at most 64 locks held at
+  once; WASI acquires are `Err(other)` naming the
+  sandbox. Golden `filelock_basic` exact on
+  transpiler/XIL/LLVM/Lysogen, cross-process contention
+  verified against a Python `flock` holder, Windows
+  path MinGW syntax-checked, not run. Sources:
+  `flock(2)` (Linux man-pages; OpenBSD/FreeBSD);
+  Microsoft Learn, `LockFileEx`/`UnlockFileEx`.
+
 - Formal core: nested heap value ∀-theorem — a new
   `BackendNestedHeap` layer module mechanizes
   vectors whose elements are themselves heap

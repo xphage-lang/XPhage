@@ -667,6 +667,7 @@ check_file "net: binary-safe TCP/UDP, URL parse, redirects, concurrent server" "
 check_file "os: platform/env/process invariants"                     "$DIR/stdlib/os_basics.xp"  "$DIR/stdlib/os_basics.expected"
 check_file "process: argv spawn/run/communicate/wait/try_wait/kill/timeout, stdin+stdout+stderr exact (POSIX)" "$DIR/stdlib/process_basic.xp" "$DIR/stdlib/process_basic.expected"
 check_file "clock: monotonic non-decreasing, precise at-least sleep, deadlines, exact Instant arithmetic" "$DIR/stdlib/clock_basic.xp" "$DIR/stdlib/clock_basic.expected"
+check_file "filelock: advisory shared/exclusive, try contention is Ok(None), timeout, probe" "$DIR/stdlib/filelock_basic.xp" "$DIR/stdlib/filelock_basic.expected"
 check_file "os: UTC date arithmetic (Python oracle, 29 checks)"      "$DIR/stdlib/os_dates.xp"   "$DIR/stdlib/os_dates.expected"
 # env removal / tty / PATH lookup / metadata (mtime, symlink,
 # executable, canonical) / unique temp dirs. stdin from /dev/null

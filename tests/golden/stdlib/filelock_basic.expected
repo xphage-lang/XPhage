@@ -1,0 +1,22 @@
+probe_fresh false
+lock_file_created true
+exclusive mode 2 exclusive true shared false path_ok true
+try_exclusive_while_exclusive contended
+try_shared_while_exclusive contended
+probe_while_exclusive true
+timeout_while_exclusive contended
+timeout_waited true timeout_sane true
+exclusive_acquired true
+try_exclusive_after_release granted
+probe_after_release false
+shared mode 1 shared true
+try_shared_while_shared granted
+try_exclusive_while_shared contended
+shared_timeout_zero granted
+timeout_when_free granted
+timeout_free_fast true
+empty_path err 7 invalid_input
+missing_dir err 1 not_found
+probe_empty err 7 invalid_input
+cleanup removed false
+cleanup_dir removed false

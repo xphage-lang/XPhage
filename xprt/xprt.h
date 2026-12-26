@@ -435,6 +435,17 @@ int64_t xprt_sys_time_ns(void);
 int64_t xprt_clock_monotonic_ns(void);
 int64_t xprt_clock_resolution_ns(void);
 void    xprt_clock_sleep_ns(int64_t ns);
+/* FILELOCK primitives (filelock module): advisory whole-file
+ * locks for cooperating processes (flock(2) on POSIX,
+ * LockFileEx on Windows). acquire opens/creates the file and
+ * returns a generation-checked handle (> 0), 0 when a
+ * nonblocking request found an incompatible lock held, or
+ * -kind (the IoError kinds) on failure. mode: 1 shared,
+ * 2 exclusive. release unlocks and closes exactly once; a
+ * stale/forged handle panics by name. WASI has no file locks:
+ * acquire returns -8 (other) naming the platform. */
+int64_t xprt_lock_acquire(const char* path, int64_t mode, int64_t blocking);
+int64_t xprt_lock_release(int64_t handle);
 /* Program arguments: the generated entry point calls
  * xprt_args_init(argc, argv) before any user code runs; the
  * values are copied, so the runtime owns them. Index 0 is the

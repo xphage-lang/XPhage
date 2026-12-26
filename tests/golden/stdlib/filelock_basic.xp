@@ -1,0 +1,121 @@
+~link "filelock"
+~link "io"
+~link "os"
+
+// filelock: advisory whole-file locks. The lock belongs to the
+// open file description, so a second acquire of the same path
+// in THIS process contends with the first exactly as another
+// process would -- every contention answer below is exact
+// without spawning anything. Timing is asserted only as
+// invariants (a timeout really waits, then gives up).
+
+pulse try_label(label: str, r: Result<Option<FileLock>, IoError>) {
+    probe r {
+        diverge Result.Ok(opt) -> {
+            probe opt {
+                diverge Option.Some(lock) -> {
+                    filelock_release(lock)
+                    beam f"{label} granted"
+                }
+                diverge Option.None -> beam f"{label} contended"
+            }
+        }
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+
+pulse main() {
+    atom dir_r = io_make_temp_dir()
+    shadow dir = ""
+    probe dir_r {
+        diverge Result.Ok(d) -> { dir = d }
+        diverge Result.Err(e) -> { beam f"temp_dir err {e.kind}"; return }
+    }
+    atom path = f"{dir}/app.lock"
+
+    // Probe on a fresh path: creates the file, nobody holds it.
+    probe filelock_probe(path) {
+        diverge Result.Ok(held) -> beam f"probe_fresh {held}"
+        diverge Result.Err(e) -> beam f"probe_fresh err {e.kind}"
+    }
+    beam f"lock_file_created {io_exists(path)}"
+
+    // Exclusive held: try-exclusive and try-shared both
+    // contend, probe sees it, inspectors agree.
+    shadow held_ok = false
+    probe filelock_exclusive(path) {
+        diverge Result.Ok(lock) -> {
+            held_ok = true
+            beam f"exclusive mode {filelock_mode(lock)} exclusive {filelock_is_exclusive(lock)} shared {filelock_is_shared(lock)} path_ok {filelock_path(lock) == path}"
+            try_label("try_exclusive_while_exclusive", filelock_try_exclusive(path))
+            try_label("try_shared_while_exclusive", filelock_try_shared(path))
+            probe filelock_probe(path) {
+                diverge Result.Ok(held) -> beam f"probe_while_exclusive {held}"
+                diverge Result.Err(e) -> beam f"probe_while_exclusive err {e.kind}"
+            }
+            // Timeout form really waits, then Ok(None).
+            atom t0 = os_time_ms()
+            try_label("timeout_while_exclusive", filelock_exclusive_timeout(path, 120))
+            atom waited = os_time_ms() - t0
+            beam f"timeout_waited {waited >= 100} timeout_sane {waited < 5000}"
+            filelock_release(lock)
+        }
+        diverge Result.Err(e) -> beam f"exclusive err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+    beam f"exclusive_acquired {held_ok}"
+
+    // After release the lock is free again.
+    try_label("try_exclusive_after_release", filelock_try_exclusive(path))
+    probe filelock_probe(path) {
+        diverge Result.Ok(held) -> beam f"probe_after_release {held}"
+        diverge Result.Err(e) -> beam f"probe_after_release err {e.kind}"
+    }
+
+    // Shared holders coexist; exclusive contends with shared.
+    probe filelock_shared(path) {
+        diverge Result.Ok(first) -> {
+            beam f"shared mode {filelock_mode(first)} shared {filelock_is_shared(first)}"
+            try_label("try_shared_while_shared", filelock_try_shared(path))
+            try_label("try_exclusive_while_shared", filelock_try_exclusive(path))
+            probe filelock_shared_timeout(path, 0) {
+                diverge Result.Ok(opt) -> {
+                    probe opt {
+                        diverge Option.Some(second) -> {
+                            beam "shared_timeout_zero granted"
+                            filelock_release(second)
+                        }
+                        diverge Option.None -> beam "shared_timeout_zero contended"
+                    }
+                }
+                diverge Result.Err(e) -> beam f"shared_timeout_zero err {e.kind}"
+            }
+            filelock_release(first)
+        }
+        diverge Result.Err(e) -> beam f"shared err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+
+    // Timeout succeeds when free (no waiting for the deadline).
+    atom t1 = os_time_ms()
+    try_label("timeout_when_free", filelock_exclusive_timeout(path, 5000))
+    beam f"timeout_free_fast {os_time_ms() - t1 < 2000}"
+
+    // Errors are Err with kinds, never contention: empty path
+    // is invalid_input, a path under a missing directory is
+    // not_found.
+    try_label("empty_path", filelock_try_exclusive(""))
+    try_label("missing_dir", filelock_try_exclusive(f"{dir}/no/such/app.lock"))
+    probe filelock_probe("") {
+        diverge Result.Ok(held) -> beam f"probe_empty {held}"
+        diverge Result.Err(e) -> beam f"probe_empty err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+
+    // Cleanup: the lock file is an ordinary file afterwards.
+    probe io_delete(path) {
+        diverge Result.Ok(n) -> beam f"cleanup removed {io_exists(path)}"
+        diverge Result.Err(e) -> beam f"cleanup err {e.kind}"
+    }
+    probe io_delete(dir) {
+        diverge Result.Ok(n) -> beam f"cleanup_dir removed {io_exists(dir)}"
+        diverge Result.Err(e) -> beam f"cleanup_dir err {e.kind}"
+    }
+}

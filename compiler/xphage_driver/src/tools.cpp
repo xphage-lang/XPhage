@@ -894,7 +894,7 @@ const char* LSP_KEYWORDS[] = {
 };
 const char* LSP_MODULES[] = {
     "core", "io", "math", "string", "collections", "algo", "net", "os",
-    "crypt", "json", "task", "gfx", "csv", "regex", "datetime", "world", "ffi", "process", "clock",
+    "crypt", "json", "task", "gfx", "csv", "regex", "datetime", "world", "ffi", "process", "clock", "filelock",
     nullptr
 };
 

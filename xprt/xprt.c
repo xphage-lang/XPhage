@@ -3094,6 +3094,9 @@ _Noreturn void xprt_panic(XpStr* msg) {
 #endif
 #include <fcntl.h>
 #include <errno.h>
+#if !defined(_WIN32) && !defined(__wasi__)
+#include <sys/file.h>  /* flock(2), filelock module */
+#endif
 #ifdef _WIN32
 #include <sys/utime.h>  /* _utime, for xprt_fs_set_mtime_ms */
 #endif
@@ -3996,6 +3999,187 @@ void xprt_clock_sleep_ns(int64_t ns) {
     }
 }
 #endif
+/* FILELOCK primitives (filelock module): advisory whole-file
+ * locks so cooperating processes can take turns on a file (a
+ * package-manager index, a build cache, a single-instance
+ * guard) without a daemon. POSIX: flock(2) -- LOCK_SH /
+ * LOCK_EX, LOCK_NB for the try forms; the lock belongs to the
+ * open file description, so a second open of the same path in
+ * this same process contends with the first (that is what the
+ * golden suite asserts), and closing the descriptor releases
+ * it. Windows: LockFileEx over the maximal byte range (so
+ * appends stay inside the lock), LOCKFILE_EXCLUSIVE_LOCK for
+ * exclusive, LOCKFILE_FAIL_IMMEDIATELY for try; those locks
+ * are mandatory for other handles' I/O, stronger than POSIX
+ * advisory -- the module documents the difference. Contention
+ * on a try request is a normal answer (0), never an error.
+ * Handles are generation-checked like the proc/task tables:
+ * release consumes the handle, a stale or forged one panics
+ * by name and can never unlock somebody else's lock. The
+ * table is mutex-guarded; the blocking flock/LockFileEx wait
+ * itself runs WITHOUT the table mutex, so one task waiting
+ * for a lock never blocks another task's release.
+ * Sources: flock(2) (Linux man-pages; OpenBSD/FreeBSD
+ * flock(2)); Microsoft Learn, LockFileEx / UnlockFileEx. */
+#define XP_LOCK_SLOTS 64
+typedef struct {
+    int64_t gen;
+    int in_use;
+    int64_t mode;
+#ifdef _WIN32
+    HANDLE handle;
+#else
+    int fd;
+#endif
+} XpLockSlot;
+static XpLockSlot xp_lock_slots[XP_LOCK_SLOTS];
+static xp_mutex_t xp_lock_mutex = XP_MUTEX_INIT;
+
+static void xp_lock_panic(const char* op) {
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+             "%s: file lock handle already released or invalid", op);
+    xprt_panic(xprt_str_new(buf));
+}
+
+int64_t xprt_lock_acquire(const char* path, int64_t mode, int64_t blocking) {
+    if (!path || !path[0] || (mode != 1 && mode != 2)) {
+        snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf),
+                 "filelock: empty path or bad mode");
+        xp_last_kind = 7;
+        return -7;
+    }
+#if defined(__wasi__)
+    (void)blocking;
+    snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf),
+             "filelock: no file locks in the WASI sandbox");
+    xp_last_kind = 8;
+    return -8;
+#elif defined(_WIN32)
+    HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE |
+                           FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf),
+                 "filelock: CreateFile failed (Windows error %lu)",
+                 (unsigned long)e);
+        xp_last_kind = (e == ERROR_FILE_NOT_FOUND ||
+                        e == ERROR_PATH_NOT_FOUND) ? 1
+                     : (e == ERROR_ACCESS_DENIED) ? 2 : 8;
+        return -xp_last_kind;
+    }
+    DWORD flags = 0;
+    if (mode == 2) flags |= LOCKFILE_EXCLUSIVE_LOCK;
+    if (!blocking) flags |= LOCKFILE_FAIL_IMMEDIATELY;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    if (!LockFileEx(h, flags, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        if (!blocking && e == ERROR_LOCK_VIOLATION) return 0;
+        snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf),
+                 "filelock: LockFileEx failed (Windows error %lu)",
+                 (unsigned long)e);
+        xp_last_kind = (e == ERROR_ACCESS_DENIED) ? 2 : 8;
+        return -xp_last_kind;
+    }
+    xp_mutex_lock(&xp_lock_mutex);
+    for (int i = 0; i < XP_LOCK_SLOTS; i++) {
+        XpLockSlot* s = &xp_lock_slots[i];
+        if (!s->in_use) {
+            s->in_use = 1;
+            s->mode = mode;
+            s->handle = h;
+            int64_t handle = (s->gen << 32) | (int64_t)(i + 1);
+            xp_mutex_unlock(&xp_lock_mutex);
+            return handle;
+        }
+    }
+    xp_mutex_unlock(&xp_lock_mutex);
+    UnlockFileEx(h, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov);
+    CloseHandle(h);
+    snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf),
+             "filelock: too many locks held at once (64)");
+    xp_last_kind = 8;
+    return -8;
+#else
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        int64_t k = xp_fail();
+        return -k;
+    }
+    int op = (mode == 2) ? LOCK_EX : LOCK_SH;
+    if (!blocking) op |= LOCK_NB;
+    while (flock(fd, op) != 0) {
+        if (errno == EINTR && blocking) continue;
+        int e = errno;
+        close(fd);
+        if (!blocking && (e == EWOULDBLOCK || e == EAGAIN)) return 0;
+        errno = e;
+        int64_t k = xp_fail();
+        return -k;
+    }
+    xp_mutex_lock(&xp_lock_mutex);
+    for (int i = 0; i < XP_LOCK_SLOTS; i++) {
+        XpLockSlot* s = &xp_lock_slots[i];
+        if (!s->in_use) {
+            s->in_use = 1;
+            s->mode = mode;
+            s->fd = fd;
+            int64_t handle = (s->gen << 32) | (int64_t)(i + 1);
+            xp_mutex_unlock(&xp_lock_mutex);
+            return handle;
+        }
+    }
+    xp_mutex_unlock(&xp_lock_mutex);
+    flock(fd, LOCK_UN);
+    close(fd);
+    snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf),
+             "filelock: too many locks held at once (64)");
+    xp_last_kind = 8;
+    return -8;
+#endif
+}
+
+int64_t xprt_lock_release(int64_t handle) {
+    int64_t slot = (handle & 0xffffffffLL) - 1;
+    int64_t gen = handle >> 32;
+    xp_mutex_lock(&xp_lock_mutex);
+    XpLockSlot* s = NULL;
+    if (slot >= 0 && slot < XP_LOCK_SLOTS) {
+        XpLockSlot* c = &xp_lock_slots[slot];
+        if (c->in_use && c->gen == gen) s = c;
+    }
+    if (!s) {
+        xp_mutex_unlock(&xp_lock_mutex);
+        xp_lock_panic("filelock_release");
+    }
+    /* Consume first, then unlock/close outside the mutex: a
+     * second release of the same handle panics even while the
+     * unlock is in flight, and no waiter is held up by it. */
+    s->in_use = 0;
+    s->gen++;
+#ifdef _WIN32
+    HANDLE h = s->handle;
+    s->handle = INVALID_HANDLE_VALUE;
+    xp_mutex_unlock(&xp_lock_mutex);
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    UnlockFileEx(h, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov);
+    CloseHandle(h);
+#elif defined(__wasi__)
+    xp_mutex_unlock(&xp_lock_mutex);
+#else
+    int fd = s->fd;
+    s->fd = -1;
+    xp_mutex_unlock(&xp_lock_mutex);
+    flock(fd, LOCK_UN);
+    close(fd);
+#endif
+    return 0;
+}
 /* Program arguments, captured by the generated entry point
  * (xprt_args_init is called from main's prologue on every
  * backend before user code runs). The strings are copied so
