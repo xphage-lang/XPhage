@@ -25,6 +25,62 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: backend closure (defunctionalization)
+  ∀-theorem — the `BackendControl` model gains a
+  closure layer (`KExpr`/`KVal`/`KShape`) over the
+  sum layer, closing its "no closures" backend gap:
+  a closure value is a code tag slot on top of its
+  captured environment flattened into slots (flat
+  integer captures, snapshot by value at creation,
+  last capture nearest the tag), creation builds the
+  captures then pushes the tag, and application is
+  one new indirect-call instruction (`callInd w`,
+  `w` the static capture width) that pops the
+  argument, the tag and the capture slots, looks
+  the tag up in the compiled lambda table at run
+  time, and enters that body with environment
+  `arg :: captures` (`var 0` the argument,
+  `var (i+1)` capture `i`) over the explicit frame
+  stack, returning by `ret`. Compiled sum-layer
+  segments embed into the closure machine
+  instruction-for-instruction with the simulation
+  transfer proved as for the heap machine
+  (`kSteps_embedded_segment`), shape soundness
+  (`kEval_shapeOf`, under a well-shaped lambda table
+  whose bodies are integer-shaped) and the slot
+  count law (`kSlots_length`) tie compile-time
+  capture widths to the run-time layout, and the
+  beta laws hold at source level
+  (`kEval_app_lam`, `clos_capture_projection`,
+  `kEval_letK_closVar_app`): a branch-chosen,
+  let-bound-and-reconstructed (`closVar`), or
+  body-created closure dispatches by its run-time
+  tag, and a body recreating its own tag with
+  updated captures is recursion by re-creation,
+  bounded by fuel. Proved for every well-shaped
+  closure expression, function table, lambda table,
+  environment, stack, frame stack and code
+  placement: whenever the source evaluates within
+  its fuel, the compiled segment steps to just past
+  itself with exactly the value's slots pushed and
+  environment/frames restored
+  (`compileK_preserves`; whole programs halt
+  holding exactly those slots,
+  `compileK_program_halts`). Honest scope: lambda
+  bodies return an integer (no currying /
+  closure-returning body), captures are flat
+  scalars only (no captured aggregate, closure or
+  heap value, no self-referential closure cell),
+  the heap-vector layer is not combined with this
+  one (no vector of closures, no captured vector),
+  and FFI, strings and the C++ emitter's closure
+  lowering are outside; not a verified compiler,
+  not a whole-language claim, limitations stays,
+  no `sorry`. Sources: Reynolds, Proc. ACM Annual
+  Conference 1972 (defunctionalization); Appel,
+  *Modern Compiler Implementation*, 1998, and
+  Appel & Jim, POPL 1989 (closure conversion);
+  Leroy, *CACM* 52(7), 2009.
 - Formal core: backend heap-vector ∀-theorem —
   the `BackendControl` model gains a heap layer
   (`HExpr`/`HVal`/`HShape`) on top of the sum

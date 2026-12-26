@@ -789,10 +789,65 @@ What this is not:
   elements are flat sum/record values only (no
   nested heap values, strings, closures or FFI),
   and out-of-range is `none` where the surface
-  panics.
+  panics. The closure layer over the sum layer
+  mechanizes defunctionalized closures: a closure
+  value is a code tag slot on top of its captured
+  environment flattened into slots (flat integer
+  captures, snapshot by value at creation, last
+  capture nearest the tag), creation builds the
+  captures then pushes the tag, and application is
+  one new indirect-call instruction (`callInd w`,
+  `w` the static capture width) that pops the
+  argument, the tag and the capture slots, looks
+  the tag up in the compiled lambda table at run
+  time, and enters that body with environment
+  `arg :: captures` -- `var 0` the argument,
+  `var (i+1)` capture `i` -- over the explicit
+  frame stack, returning by `ret`. Compiled
+  sum-layer segments embed into the closure machine
+  instruction-for-instruction with the simulation
+  transfer proved as for the heap machine, shape
+  soundness (`kEval_shapeOf`, under a well-shaped
+  lambda table whose bodies are integer-shaped)
+  plus the slot count law (`kSlots_length`) tie the
+  compile-time capture widths to the run-time
+  layout, and preservation holds for every
+  well-shaped closure expression, function table,
+  lambda table, environment, stack, frame stack and
+  code placement whenever the source evaluates
+  within its fuel (`compileK_preserves`; whole
+  programs halt holding exactly the value's slots,
+  `compileK_program_halts`; apply-after-create,
+  capture-projection and let-bound reconstruction
+  beta laws, `kEval_app_lam`,
+  `clos_capture_projection`,
+  `kEval_letK_closVar_app`). A closure chosen by a
+  branch, let-bound and read back from its parked
+  slots (`closVar`), or created inside a body and
+  applied there dispatches by its run-time tag, and
+  a body recreating its own tag with updated
+  captures is recursion by re-creation, bounded by
+  fuel. Honest scope: lambda bodies return an
+  integer (no currying / closure-returning body),
+  captures are flat scalars only (no captured
+  aggregate, closure or heap value, no
+  self-referential closure cell), the heap-vector
+  layer is not combined with this one (no vector of
+  closures, no captured vector), and FFI, strings
+  and the C++ emitter's closure lowering are
+  outside. Sources: Reynolds, "Definitional
+  Interpreters for Higher-Order Programming
+  Languages", Proc. ACM Annual Conference 1972,
+  pp. 717-740 (defunctionalization); Appel,
+  *Modern Compiler Implementation*, 1998, and
+  Appel & Jim, "Continuation-Passing,
+  Closure-Passing Style", POPL 1989 (closure as
+  code pointer plus flat environment); Leroy,
+  *CACM* 52(7), 2009 (simulation discipline). The
+  model and proofs are this project's own.
   Control flow beyond that
   fragment (multi-argument calls,
-  closures, FFI, assembler encoding beyond relative
+  FFI, assembler encoding beyond relative
   offsets), the panic paths themselves and the C++
   emitter are outside it. The LLVM core mechanizes the
   corresponding IR-emission subset (`ConstantInt`,
@@ -2493,6 +2548,19 @@ limitations stays, no `sorry`.
   5(7), 1970 — the dataflow framing of loop optimization;
   the LICM core mechanizes the invariant-assignment hoist
   in that shape, in its own form, no code copied.
+- Reynolds, "Definitional Interpreters for Higher-Order
+  Programming Languages", *Proceedings of the ACM Annual
+  Conference*, 1972, pp. 717-740 -- defunctionalization:
+  a lambda becomes tagged data carrying its free
+  variables and application dispatches on the tag; the
+  backend closure layer mechanizes that shape in its
+  own form, no code copied.
+- Appel & Jim, "Continuation-Passing, Closure-Passing
+  Style", *POPL* 1989 -- closure conversion: a closure
+  as code pointer plus a flat environment record passed
+  at the call; the closure layer's tag-plus-captures
+  layout and indirect dispatch follow that shape, no
+  code copied.
 - Muchnick, *Advanced Compiler Design and Implementation*,
   Morgan Kaufmann, 1997, and Appel, *Modern Compiler
   Implementation*, Cambridge, 1998 — size-gated inlining,
