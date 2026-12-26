@@ -26,7 +26,7 @@ What this is:
 - A proof *sketch* of progress and preservation for the core,
   with the invariants machine-checked on generated programs.
 - A **mechanized proof for a fragment** of the core
-  (`tests/formal/lean/` (layer modules under `XPhageCore/`, root `XPhageCore.lean`), Lean 4, no Mathlib, no
+  (`tests/formal/lean/XPhageCore.lean`, Lean 4, no Mathlib, no
   `sorry`): int/bool/unit, `Vec<int>`, `str` (concat/len), a
   two-field rec forge (construct/field reads) and a
   `Map<str, int>` collection core (literal, set, get-or, has,
@@ -828,9 +828,8 @@ What this is not:
   a body recreating its own tag with updated
   captures is recursion by re-creation, bounded by
   fuel. Honest scope: lambda bodies return an
-  integer (no general closure-returning body;
-  two-argument currying is the separate layer
-  below), captures are flat scalars only (no captured
+  integer (no currying / closure-returning body),
+  captures are flat scalars only (no captured
   aggregate, closure or heap value, no
   self-referential closure cell), the heap-vector
   layer is not combined with this one (no vector of
@@ -846,60 +845,6 @@ What this is not:
   code pointer plus flat environment); Leroy,
   *CACM* 52(7), 2009 (simulation discipline). The
   model and proofs are this project's own.
-  The currying layer (`BackendCurry`) mechanizes
-  two-argument currying by partial application over
-  the closure machine: a `clos2` value is a code tag
-  plus flat captured scalars snapshot by value, the
-  first application (`papp`) does not dispatch but
-  builds a first-class `part` value storing the
-  first argument beside the captures, and the second
-  application (`app2`) dispatches on the stored tag
-  into the same lambda table, entering the body with
-  environment `arg2 :: arg1 :: captures` (`var 0`
-  the second argument, `var 1` the stored first
-  argument, `var (i+2)` capture `i`). Compilation
-  needs no new machine instruction: `app2` is the
-  existing indirect dispatch `callInd (w+1)`, the
-  stored argument riding as the nearest capture
-  slot, and `papp` is a slot shuffle (park the
-  closure-plus-argument slots in the environment,
-  reload them in partial-value layout, unbind;
-  `curryShuffle_preserves`). A branch may choose the
-  `clos2` that is partially applied, a let-bound
-  partial value is read back from its parked slots
-  (`partVar`) and may be applied to several second
-  arguments, the stored argument and captures being
-  the snapshot from partial-application time.
-  Preservation holds for every well-shaped curry
-  expression, function table, lambda table whose
-  bodies are integer-shaped, environment, stack,
-  frame stack and code placement whenever the source
-  evaluates within its fuel
-  (`compileCurry_preserves`; whole programs halt
-  holding exactly the value's slots,
-  `compileCurry_program_halts`), with shape
-  soundness (`curryEval_shapeOf`), the slot count
-  law (`currySlots_length`) and the beta /
-  uncurrying and let-bound reconstruction laws
-  (`curryEval_app2_papp_lam2`, `curry_projection`,
-  `curryEval_letC_partVar_app2`) at source level.
-  Honest scope: exactly two arguments (a `part`
-  value cannot be partially applied again, lambda
-  bodies still return an integer, so no general
-  closure-returning body and no three-or-more
-  argument curry chain), arguments and captures are
-  flat scalars only (no captured or stored
-  aggregate, closure or heap value, no
-  self-referential cell), the sum/heap layers are
-  not combined with this one, and strings and the
-  C++ emitter's currying lowering are outside.
-  Sources: Schönfinkel, *Math. Ann.* 92, 1924, and
-  Curry & Feys, *Combinatory Logic* vol. I, 1958
-  (currying / partial application); Reynolds, Proc.
-  ACM Annual Conference 1972 (defunctionalization);
-  Appel & Jim, POPL 1989 (closure conversion);
-  Leroy, *CACM* 52(7), 2009 (simulation discipline).
-  The model and proofs are this project's own.
   The FFI layer mechanizes extern calls over a
   foreign table: a declared signature
   (`ForeignSig`) gives each foreign id its arity,
@@ -2230,6 +2175,81 @@ Angle Brackets", WG21 N1699, 2004 (the `>>` split).
 Not a whole-language claim; the limitations section
 stays.
 
+## Parser declaration/block ∀-theorem
+
+The `ParserDeclBlock` model mechanizes the declaration
+grammar and lambda block bodies that the lambda/generics
+layer left outside. The generic type-parameter list
+shared by `pulse`/`forge`/`enum`/`impl` is modelled as
+the surface parses it: in declaration position `<` can
+only open the list, so no lookahead is needed, bounds
+are `+`-joined identifiers (`T: Ord + Clone`), and the
+close splits a lexed `>>`, leaving one `>` in the
+remainder (`expect_generic_close`). Field declarations
+carry the bare `self` receiver, an optional type
+annotation and an optional default expression.
+Declarations modelled: `pulse` (async, anonymous,
+generic, optional parameter list, `-> Type` return
+annotation, optional block body), `forge`, `enum` with
+payload and unit variants, block `realm` with a
+qualified path, `nexus`, `impl` in both the inherent
+(`impl<T> Box<T>`) and nexus (`impl Ord for int`) forms
+with plain and `pulse`-form methods, and the
+single-signature `extern "C" pulse ...;` form.
+Statements modelled: `atom`/`shadow`/`const`/`global`/
+`flux`, `if`/`elif`/`else`, `while`, `for .. in`,
+`return` with the surface's optional value (a statement
+keyword ends a bare return, so `return beam "never"` is
+a bare return followed by the beam statement),
+`break`/`continue`, `beam`, `use`, expression
+statements, and declarations as statements; blocks are
+statement sequences with optional semicolons. The full
+lambda form takes a block body or a greedy expression
+body at `Prec::Assign`, closing the lambda block-body
+gap. Expressions and type names are the
+lambda/generics layer's, so generic calls, lambdas and
+postfix chains nest inside defaults, initializers and
+conditions. The parsers are written with a small
+combinator layer (`bindP`/`mapP`/`altP`/`optHeadP`/
+`ifHeadP`, head-token dispatch with no backtracking
+once a branch commits) and each carries a specification
+(`Spec`/`SpecW`): proved for every token list and fuel,
+a successful declaration, statement, block or
+full-lambda parse strictly advances, leaves a suffix or
+split-`>>` remainder, and produces a well-formed tree —
+every embedded expression well-formed, recursively
+through blocks, methods and declarations
+(`parseDeclF_spec`, `parseStmtF_spec`,
+`parseBlockF_spec`, `parseLambdaFullF_spec`). Shape
+theorems pin a generic pulse, `+`-joined bounds, a
+generic forge with nested `Vec<Vec<T>>` field type, a
+generic enum, generic inherent and nexus impls, a
+nexus abstract method, a qualified realm, async with a
+default parameter, the extern form, block- and
+expression-body lambdas, `if`/`elif`/`else` with
+`while`/`for`, the bare-return rule, the split generic
+close, and a `use` path. Honest scope: the remaining
+statement forms (`probe`, `vortex`, `quantum`, `scan`,
+`link`, `chronos`, `ether`, `synapse`, `matrix`,
+`emit`, `absorb`, `yield`, `unsafe`, `capsule`,
+`fusion`, `strand`, `bypass`), tuple destructuring, the
+file-scope `realm` form, the `extern` block form,
+lambda parameter defaults and a `self` lambda
+parameter, a `self` receiver expression, and a block
+lambda nested inside an expression stay outside; where
+the surface error-recovers (a missing name, a stray
+token in a list, a malformed body) this model is a
+definite `none`, and trailing commas in parameter,
+payload and variant lists are accepted here where the
+surface recovers with a diagnostic. Sources: Aho, Lam,
+Sethi & Ullman, *Compilers: Principles, Techniques, and
+Tools*, 2nd ed., 2007, §4.4 (recursive descent); The
+Rust Reference, "Generic parameters" and "Trait and
+lifetime bounds" (angle-bracketed type parameters,
+`+`-joined bounds); Pratt, *POPL* 1973 (the expression
+layer reused). Not a whole-language claim; the
+limitations section stays, no `sorry`.
+
 ## Algo stdlib: KMP failure function and search
 
 The `AlgoKMP` model in the Lean file mechanizes
@@ -2739,7 +2759,7 @@ limitations stays, no `sorry`.
   parser's precedence table and associativity in that
   shape, no code copied.
 - Lean 4 theorem prover (leanprover/lean4) — the proof
-  assistant checking `tests/formal/lean/` (layer modules under `XPhageCore/`, root `XPhageCore.lean`);
+  assistant checking `tests/formal/lean/XPhageCore.lean`;
   toolchain pinned in `tests/formal/lean/lean-toolchain`.
 - The Rust Reference, "Expressions" (place expressions,
   moved and copied types) and "Patterns" (partial move
