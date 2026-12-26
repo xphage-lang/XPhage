@@ -446,6 +446,21 @@ void    xprt_clock_sleep_ns(int64_t ns);
  * acquire returns -8 (other) naming the platform. */
 int64_t xprt_lock_acquire(const char* path, int64_t mode, int64_t blocking);
 int64_t xprt_lock_release(int64_t handle);
+/* SIGNAL primitives (signal module): OS signals as pollable
+ * counters, never callbacks -- the handler only bumps a
+ * volatile sig_atomic_t (async-signal-safe), XPhage code
+ * polls/takes at points it chooses. Ids are the module's
+ * canonical SIGNAL_* 1..12, mapped to OS numbers here (they
+ * differ by platform); no SIGKILL/SIGSTOP, uncatchable.
+ * disposition mode: 0 default (clears count), 1 ignore,
+ * 2 watch. Fallible calls return 0 or -kind. POSIX: all
+ * twelve via sigaction/SA_RESTART. Windows: SIGINT/SIGTERM
+ * only via the CRT, the rest -8 (other). WASI: none, -8. */
+int64_t xprt_signal_disposition(int64_t id, int64_t mode);
+int64_t xprt_signal_take(int64_t id);
+int64_t xprt_signal_peek(int64_t id);
+int64_t xprt_signal_raise(int64_t id);
+int64_t xprt_signal_supported(int64_t id);
 /* Program arguments: the generated entry point calls
  * xprt_args_init(argc, argv) before any user code runs; the
  * values are copied, so the runtime owns them. Index 0 is the

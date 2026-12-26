@@ -984,7 +984,7 @@ this manual until tests prove them.
 
 Imported with `~link "<name>"` — the only form; there are no path-style
 imports (`~link io/file` does not exist). Module names: `core`, `string`,
-`math`, `io`, `os`, `process`, `clock`, `filelock`, `collections`, `algo`, `json`, `net`, `crypt`, `task`, `gfx`, `csv`, `regex`, `datetime`, `world`, `ffi`, `ai`, `solver`.
+`math`, `io`, `os`, `process`, `clock`, `filelock`, `signal`, `collections`, `algo`, `json`, `net`, `crypt`, `task`, `gfx`, `csv`, `regex`, `datetime`, `world`, `ffi`, `ai`, `solver`.
 Full, measured status: `library/README.md`.
 
 | Module | `~link` | Status / key exports |
@@ -998,10 +998,11 @@ Full, measured status: `library/README.md`.
 | CSV | `"csv"` | RFC 4180 `csv_parse`/`csv_stringify` + header records, `Result<_, str>` |
 | JSON | `"json"` | `json_parse` -> `Result<Json, JsonError>` (position + message), `json_stringify` / `json_stringify_pretty` (sorted keys), constructors/builders, `Option` accessors, `json_equal`; numbers are `float` with the documented 6-significant-digit rule |
 | Collections | `"collections"` | Typed generic helpers over builtin `Vec`/`Map`/`Set`: `map_get` (returns `Option`), `set_union/intersect/diff`, `vec_sorted/dedup`, `freq_of`, `group_pairs` |
-| OS | `"os"` | `os_platform`, `os_env_get/set`, process/cwd, UTC time, program arguments (`os_argc`/`os_arg`/`os_args`; index 0 is the program name). No signals yet |
+| OS | `"os"` | `os_platform`, `os_env_get/set`, process/cwd, UTC time, program arguments (`os_argc`/`os_arg`/`os_args`; index 0 is the program name). Signals live in `signal` |
 | Process | `"process"` | argv subprocesses, no shell: `proc_run`/`proc_run_stdin`/`proc_run_timeout` -> `ProcResult` (code or `-N`, stdout+stderr captured separately and exactly, binary-safe), `proc_spawn`/`proc_communicate`/`proc_wait`/`proc_try_wait`/`proc_kill`; a missing program is `Err(not_found)` at spawn, never exit 127. POSIX only — Windows/WASI spawn is `Err(other)` |
 | Clock | `"clock"` | monotonic time for intervals/timeouts (never stepped by NTP, unlike the `os` wall clock): `clock_now` -> `Instant`, `clock_elapsed_ns/us/ms`, `clock_monotonic_ns/us/ms`, deadlines (`clock_deadline_after_ms`, `clock_remaining_ns`, `clock_expired`, `clock_sleep_until`), precise `clock_sleep_ns`/`clock_sleep_us` (at-least, EINTR-resumed on POSIX; QPC on Windows), `clock_resolution_ns`. Epoch unspecified — only differences mean anything |
 | FileLock | `"filelock"` | advisory whole-file locks between processes (`flock` POSIX / `LockFileEx` Windows): `filelock_exclusive`/`filelock_shared` blocking, `filelock_try_*` contention as `Ok(None)`, `filelock_*_timeout` monotonic deadline, `filelock_release` exactly once, `filelock_probe` snapshot. Advisory on POSIX, local files only, WASI `Err(other)` |
+| Signal | `"signal"` | OS signals as pollable counters, never handler callbacks: `signal_watch`/`signal_pending`/`signal_take`/`signal_wait_timeout`, shutdown pair (`signal_watch_shutdown`/`signal_take_shutdown`, SIGINT+SIGTERM), `signal_ignore`/`signal_default`/`signal_raise`, canonical `SIGNAL_*` ids (no KILL/STOP — uncatchable). Counts are deliveries observed (standard signals coalesce); Windows SIGINT/SIGTERM only, WASI `Err(other)` |
 | Algo | `"algo"` | merge sort/bounds/quickselect, prefix sums, binary heap/priority queue, union-find, graph BFS/DFS/topo/Dijkstra, KMP search; XPhage source, identical on every backend |
 | Task | `"task"` | OS-thread concurrency: `task_spawn`/`task_join`, bounded int channels, atomic int, closure-guarded mutex, `task_map_int`, Echoes with cooperative cancellation, typed `EchoStr`/`EchoFloat`/`EchoBool` results and `EchoAgg<T>` aggregate results (explicit type argument at spawn; threads, not async/await) |
 | Network | `"net"` | TCP/UDP sockets, HTTP client + server (incl. `url_parse`/`http_get_url`/`https_get_url`, `http_request_follow` redirects, `http_server_serve_concurrent` one-task-per-exchange), TLS/HTTPS (OpenSSL loaded at runtime, verification on by default), WebSocket client/server (RFC 6455, `ws_*`/`wss_*`), HTTP keep-alive connections and a `CookieJar` (RFC 6265 rules), readiness-based async IO; payloads are binary-safe (embedded NULs round-trip); fallible calls return `Result<_, IoError>` |

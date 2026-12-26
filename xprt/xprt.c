@@ -4180,6 +4180,163 @@ int64_t xprt_lock_release(int64_t handle) {
 #endif
     return 0;
 }
+/* SIGNAL primitives (signal module): catch OS signals as
+ * counters a program polls, never as callbacks. Running
+ * arbitrary code in a signal handler is unsafe -- the handler
+ * can interrupt malloc, stdio or a lock mid-update, and only
+ * async-signal-safe operations may run there (signal-safety(7)).
+ * So the handler below does exactly one such thing: bump a
+ * volatile sig_atomic_t counter (saturating, never wrapping)
+ * and return. XPhage code polls/takes the count at points it
+ * chooses. Canonical ids 1..12 (SIGNAL_* in the module) map
+ * to OS numbers here, because OS numbers differ by platform
+ * (SIGUSR1 is 10 on Linux, 30 on macOS/BSD); SIGKILL/SIGSTOP
+ * are absent on purpose, they cannot be caught.
+ * POSIX: sigaction with SA_RESTART, so a watched signal does
+ * not fail an in-flight blocking call with EINTR; the runtime
+ * sleeps resume on EINTR regardless. take() blocks the signal
+ * while reading+clearing so a delivery cannot be lost between
+ * the read and the clear. Standard signals do not queue in
+ * the kernel, so counts are deliveries observed, a lower
+ * bound on arrivals -- documented in the module.
+ * Windows: no POSIX signals; the CRT emulates SIGINT/SIGTERM
+ * through signal()/raise(), and only those two ids are
+ * supported -- the rest return -8 (other) naming the platform.
+ * WASI: no signals; everything unsupported the same way.
+ * Sources: sigaction(2), signal-safety(7) (Linux man-pages);
+ * POSIX.1-2017 (no queueing for standard signals, SIGKILL/
+ * SIGSTOP uncatchable); Microsoft Learn, signal / raise. */
+#include <signal.h>
+#define XP_SIG_IDS 12
+static volatile sig_atomic_t xp_sig_counts[XP_SIG_IDS + 1];
+
+static int xp_sig_os_number(int64_t id) {
+#if defined(__wasi__)
+    (void)id;
+    return -1;
+#elif defined(_WIN32)
+    switch (id) {
+        case 1: return SIGINT;
+        case 2: return SIGTERM;
+        default: return -1;
+    }
+#else
+    switch (id) {
+        case 1: return SIGINT;
+        case 2: return SIGTERM;
+        case 3: return SIGHUP;
+        case 4: return SIGQUIT;
+        case 5: return SIGUSR1;
+        case 6: return SIGUSR2;
+        case 7: return SIGPIPE;
+        case 8: return SIGALRM;
+        case 9: return SIGCHLD;
+        case 10: return SIGWINCH;
+        case 11: return SIGTSTP;
+        case 12: return SIGCONT;
+        default: return -1;
+    }
+#endif
+}
+
+static int xp_sig_id_from_os(int signo) {
+    for (int64_t id = 1; id <= XP_SIG_IDS; id++)
+        if (xp_sig_os_number(id) == signo) return (int)id;
+    return 0;
+}
+
+/* The whole handler: one async-signal-safe counter bump. */
+static void xp_sig_handler(int signo) {
+#ifdef _WIN32
+    /* The CRT may reset the disposition to SIG_DFL when the
+     * signal fires; re-arm so watching survives delivery. */
+    signal(signo, xp_sig_handler);
+#endif
+    int id = xp_sig_id_from_os(signo);
+    if (id >= 1 && xp_sig_counts[id] < 1000000)
+        xp_sig_counts[id]++;
+}
+
+static int64_t xp_sig_unsupported(int64_t id) {
+    snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf),
+#if defined(__wasi__)
+             "signal: no signals in the WASI sandbox (id %lld)",
+#elif defined(_WIN32)
+             "signal: only SIGINT/SIGTERM exist on Windows (id %lld)",
+#else
+             "signal: unknown signal id %lld",
+#endif
+             (long long)id);
+    xp_last_kind = (id >= 1 && id <= XP_SIG_IDS) ? 8 : 7;
+    return -xp_last_kind;
+}
+
+int64_t xprt_signal_supported(int64_t id) {
+    return xp_sig_os_number(id) >= 0 ? 1 : 0;
+}
+
+/* mode: 0 default (also clears the count), 1 ignore, 2 watch. */
+int64_t xprt_signal_disposition(int64_t id, int64_t mode) {
+    int signo = xp_sig_os_number(id);
+    if (signo < 0 || mode < 0 || mode > 2)
+        return xp_sig_unsupported(id);
+#if defined(_WIN32)
+    void (*want)(int) = (mode == 2) ? xp_sig_handler
+                      : (mode == 1) ? SIG_IGN : SIG_DFL;
+    if (signal(signo, want) == SIG_ERR) return -xp_fail();
+#elif defined(__wasi__)
+    return xp_sig_unsupported(id); /* unreachable: signo < 0 above */
+#else
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = (mode == 2) ? xp_sig_handler
+                  : (mode == 1) ? SIG_IGN : SIG_DFL;
+    sa.sa_flags = SA_RESTART;
+    if (sigaction(signo, &sa, NULL) != 0) return -xp_fail();
+#endif
+    if (mode == 0) xp_sig_counts[id] = 0;
+    return 0;
+}
+
+int64_t xprt_signal_peek(int64_t id) {
+    if (id < 1 || id > XP_SIG_IDS) return 0;
+    return (int64_t)xp_sig_counts[id];
+}
+
+int64_t xprt_signal_take(int64_t id) {
+    if (id < 1 || id > XP_SIG_IDS) return 0;
+#if !defined(_WIN32) && !defined(__wasi__)
+    /* Block delivery while reading+clearing so an arrival
+     * cannot land between the two and be silently dropped. */
+    int signo = xp_sig_os_number(id);
+    sigset_t block, prev;
+    sigemptyset(&block);
+    sigaddset(&block, signo);
+    pthread_sigmask(SIG_BLOCK, &block, &prev);
+    int64_t n = (int64_t)xp_sig_counts[id];
+    xp_sig_counts[id] = 0;
+    pthread_sigmask(SIG_SETMASK, &prev, NULL);
+    return n;
+#else
+    int64_t n = (int64_t)xp_sig_counts[id];
+    xp_sig_counts[id] = 0;
+    return n;
+#endif
+}
+
+int64_t xprt_signal_raise(int64_t id) {
+    int signo = xp_sig_os_number(id);
+    if (signo < 0) return xp_sig_unsupported(id);
+#if defined(_WIN32)
+    if (raise(signo) != 0) return -xp_fail();
+#elif defined(__wasi__)
+    return xp_sig_unsupported(id); /* unreachable: signo < 0 above */
+#else
+    if (kill(getpid(), signo) != 0) return -xp_fail();
+#endif
+    return 0;
+}
 /* Program arguments, captured by the generated entry point
  * (xprt_args_init is called from main's prologue on every
  * backend before user code runs). The strings are copied so

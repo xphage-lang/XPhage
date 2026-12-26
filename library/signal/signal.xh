@@ -1,0 +1,320 @@
+// signal -- catch OS signals as flags a program polls
+//
+//     ~link "signal"
+//
+// Why this module exists: a long-running XPhage program (a
+// server, a build tool, a package manager mid-download) must
+// be able to hear Ctrl-C (SIGINT) or a service manager's stop
+// request (SIGTERM) and shut down cleanly -- flush, remove
+// the lock file, exit with a chosen code -- instead of being
+// cut off wherever it happened to be. `os` used to declare
+// signal_* handlers and removed them: a handler is a function
+// value, and running arbitrary XPhage code inside a signal
+// handler is never safe (below). This module is the safe
+// form, and the only one:
+//
+//   * signal_watch(sig) installs a tiny runtime handler whose
+//     whole job is to bump a counter. No XPhage code runs in
+//     handler context, ever. The program polls at points it
+//     chooses, where its own state is consistent:
+//       signal_pending(sig)  -- arrived since last take?
+//       signal_take(sig)     -- how many, and clear
+//       signal_clear(sig)    -- forget arrivals so far
+//       signal_wait_timeout(sig, ms) -- poll-sleep until one
+//         arrives (true) or the monotonic deadline passes
+//         (false); ms <= 0 is a single check.
+//   * signal_watch_shutdown() watches SIGINT + SIGTERM, the
+//     pair every daemon wants; signal_shutdown_requested()
+//     and signal_take_shutdown() (which one, as Option)
+//     answer for the pair.
+//   * signal_ignore(sig) / signal_default(sig) set the other
+//     two dispositions. signal_default also clears the count,
+//     so a later watch starts from zero. Watching is
+//     idempotent and does not clear arrivals already counted.
+//   * signal_raise(sig) sends the signal to this process
+//     (POSIX kill(getpid(), sig); the CRT raise on Windows).
+//     With a watch installed it just bumps the counter; with
+//     the default disposition it does what the OS does --
+//     raising SIGTERM unwatched terminates the program, which
+//     is the point of raise, so watch first if that is not
+//     what you mean.
+//   * signal_name(sig) / signal_from_name(name) convert
+//     between the SIGNAL_* constants and "SIGINT"-style names
+//     (from_name also accepts "INT" and any case, surrounding
+//     whitespace trimmed; unknown is None, never a guess).
+//   * signal_supported(sig) says whether this platform has
+//     the signal at all (below).
+//
+// The SIGNAL_* constants are XPhage's own ids, NOT OS signal
+// numbers: OS numbers differ between platforms (SIGUSR1 is
+// 10 on Linux, 30 on macOS/BSD), so a program that hardcodes
+// one is wrong somewhere. The runtime maps id -> OS number.
+// There is deliberately no SIGNAL_KILL / SIGNAL_STOP:
+// SIGKILL and SIGSTOP cannot be caught, blocked or ignored
+// on any POSIX system, so offering them would be a lie.
+//
+// Semantics that matter, stated plainly:
+//   * Standard signals do not queue. If SIGINT arrives three
+//     times before the program polls, the kernel may deliver
+//     it once; signal_take counts handler deliveries observed,
+//     which can be fewer than arrivals. Treat the count as
+//     "at least one, maybe more" -- shutdown logic should key
+//     on > 0, not on an exact number. (The counter saturates
+//     rather than wrapping.)
+//   * Polling means latency is the program's choice: a loop
+//     that never checks never notices. Blocking calls in the
+//     runtime (sleep, file lock, socket reads) resume after
+//     the handler runs (SA_RESTART / EINTR-resume), so a
+//     watched SIGINT does not corrupt an in-flight operation;
+//     it is noticed at the next poll. signal_wait_timeout is
+//     the ready-made poll for an idle loop.
+//   * One disposition per signal per process: signal_watch
+//     replaces whatever handler was there (including one a
+//     library installed), and signal_default removes ours.
+//     The process module's temporary SIGPIPE handling saves
+//     and restores the previous disposition, so watching
+//     SIGNAL_PIPE survives a spawn; children still start with
+//     SIGPIPE at its default, as POSIX programs expect.
+//   * Watching SIGNAL_CHLD is allowed but the runtime does
+//     not reap children for you: `process` still owns wait.
+//     The count is a hint that a child changed state.
+//   * A watched signal no longer kills the program. If the
+//     program then ignores the flag forever, Ctrl-C appears
+//     broken -- that responsibility moves to the program the
+//     moment it watches, which is why watch is explicit.
+//
+// Platform: POSIX (Linux, macOS, the BSDs, Android) via
+// sigaction(2) -- all twelve signals. Windows has no POSIX
+// signals; the CRT emulates SIGINT and SIGTERM only, so
+// those two watch/raise through signal(), and every other
+// signal is unsupported: signal_supported is false and
+// watch/ignore/default/raise are Err(other) naming the
+// platform, never a silent no-op. (Windows Ctrl-C also
+// reaches console programs as a console control event; the
+// CRT turns it into SIGINT for a signal() handler, which is
+// the path used here. SIGTERM on Windows is raise-only in
+// practice -- no external sender delivers it.) WASI has no
+// signals at all: everything is unsupported the same way.
+//
+// Sources: sigaction(2) and signal-safety(7) (Linux
+// man-pages: SA_RESTART, the async-signal-safe list,
+// volatile sig_atomic_t as the handler-to-program channel);
+// POSIX.1-2017 signal concepts (standard signals do not
+// queue; SIGKILL/SIGSTOP cannot be caught); Microsoft Learn,
+// signal / raise (CRT SIGINT/SIGTERM emulation). The
+// flag-and-poll shape follows the same reasoning as Rust's
+// signal-hook flag module; the implementation is XPhage's
+// own, in the runtime handler plus this file.
+//
+// The only native code is five xprt_signal_* primitives; the
+// name table, shutdown pair and wait loop are ordinary
+// XPhage over the monotonic clock primitive, identical on
+// every backend.
+
+~link "core"
+~link "io"
+~link "string"
+
+// ============================================================ signal ids
+// XPhage-canonical, stable across platforms (see header).
+
+atom SIGNAL_INT: int = 1
+atom SIGNAL_TERM: int = 2
+atom SIGNAL_HUP: int = 3
+atom SIGNAL_QUIT: int = 4
+atom SIGNAL_USR1: int = 5
+atom SIGNAL_USR2: int = 6
+atom SIGNAL_PIPE: int = 7
+atom SIGNAL_ALRM: int = 8
+atom SIGNAL_CHLD: int = 9
+atom SIGNAL_WINCH: int = 10
+atom SIGNAL_TSTP: int = 11
+atom SIGNAL_CONT: int = 12
+
+// ============================================================ native primitives
+// Implementation detail, not public API. disposition mode:
+// 0 default, 1 ignore, 2 watch (count arrivals). Fallible
+// primitives return 0 or -kind, like the lock primitives.
+
+extern "C" {
+    pulse xprt_signal_disposition(sig: int, mode: int) -> int
+    pulse xprt_signal_take(sig: int) -> int
+    pulse xprt_signal_peek(sig: int) -> int
+    pulse xprt_signal_raise(sig: int) -> int
+    pulse xprt_signal_supported(sig: int) -> int
+    pulse xprt_clock_monotonic_ns() -> int
+    pulse xprt_clock_sleep_ns(ns: int) -> void
+}
+
+pulse signalx_valid(sig: int) -> bool {
+    return sig >= 1 && sig <= 12
+}
+
+pulse signalx_disposition(sig: int, mode: int, op: str) -> Result<bool, IoError> {
+    if !signalx_valid(sig) {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"signal: {op} of unknown signal id {sig}"))
+    }
+    atom st = xprt_signal_disposition(sig, mode)
+    if st < 0 {
+        return Result.Err(iox_fail(0 - st, signal_name(sig)))
+    }
+    return Result.Ok(true)
+}
+
+// ============================================================ dispositions
+
+// Start counting arrivals of `sig` instead of taking its
+// default action (for SIGINT/SIGTERM: instead of dying).
+// Idempotent; arrivals already counted stay counted.
+pulse signal_watch(sig: int) -> Result<bool, IoError> {
+    return signalx_disposition(sig, 2, "watch")
+}
+
+// Discard `sig` on arrival. The count is left as it is;
+// signal_clear forgets it explicitly.
+pulse signal_ignore(sig: int) -> Result<bool, IoError> {
+    return signalx_disposition(sig, 1, "ignore")
+}
+
+// Restore the OS default action for `sig` and clear the
+// count, so a later watch starts from zero. After this,
+// SIGINT/SIGTERM kill the program again.
+pulse signal_default(sig: int) -> Result<bool, IoError> {
+    return signalx_disposition(sig, 0, "default")
+}
+
+// Whether this platform has `sig` at all: all twelve on
+// POSIX, SIGINT/SIGTERM on Windows, none on WASI. Unknown
+// ids are false.
+pulse signal_supported(sig: int) -> bool {
+    if !signalx_valid(sig) { return false }
+    return xprt_signal_supported(sig) == 1
+}
+
+// ============================================================ polling
+
+// Arrivals of `sig` counted since the last take/clear,
+// without clearing. 0 for unknown ids.
+pulse signal_count(sig: int) -> int {
+    if !signalx_valid(sig) { return 0 }
+    return xprt_signal_peek(sig)
+}
+
+pulse signal_pending(sig: int) -> bool {
+    return signal_count(sig) > 0
+}
+
+// How many deliveries were counted since the last take, and
+// clear the count. Standard signals coalesce in the kernel,
+// so this is a lower bound on arrivals (see header).
+pulse signal_take(sig: int) -> int {
+    if !signalx_valid(sig) { return 0 }
+    return xprt_signal_take(sig)
+}
+
+pulse signal_clear(sig: int) -> void {
+    atom forgotten = signal_take(sig)
+}
+
+// Poll-sleep until `sig` is pending (true, count NOT
+// cleared -- take it to learn how many) or timeout_ms of
+// monotonic time passes (false). timeout_ms <= 0 checks
+// once. Sleeps in 1ms slices, so wakeup latency after an
+// arrival is at most about a millisecond.
+pulse signal_wait_timeout(sig: int, timeout_ms: int) -> bool {
+    atom deadline = xprt_clock_monotonic_ns() + timeout_ms * 1000000
+    while true {
+        if signal_pending(sig) { return true }
+        atom remaining = deadline - xprt_clock_monotonic_ns()
+        if remaining <= 0 { return false }
+        shadow nap = 1000000
+        if nap > remaining { nap = remaining }
+        xprt_clock_sleep_ns(nap)
+    }
+}
+
+// Send `sig` to this process. Watched: bumps the counter.
+// Ignored: nothing. Default: the OS default action happens
+// (SIGTERM/SIGINT terminate). Unsupported platform signal
+// or unknown id is an Err, never a silent no-op.
+pulse signal_raise(sig: int) -> Result<bool, IoError> {
+    if !signalx_valid(sig) {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"signal: raise of unknown signal id {sig}"))
+    }
+    atom st = xprt_signal_raise(sig)
+    if st < 0 {
+        return Result.Err(iox_fail(0 - st, signal_name(sig)))
+    }
+    return Result.Ok(true)
+}
+
+// ============================================================ shutdown pair
+
+// Watch SIGINT and SIGTERM: the clean-shutdown pair. Fails
+// as a whole if either cannot be watched (the first watch
+// may already be installed when the second fails; both are
+// supported together on every platform that has either).
+pulse signal_watch_shutdown() -> Result<bool, IoError> {
+    probe signal_watch(SIGNAL_INT) {
+        diverge Result.Ok(v) -> { }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+    return signal_watch(SIGNAL_TERM)
+}
+
+pulse signal_shutdown_requested() -> bool {
+    return signal_pending(SIGNAL_INT) || signal_pending(SIGNAL_TERM)
+}
+
+// Which shutdown signal arrived, clearing both counts.
+// SIGINT wins when both are pending (it is the human at the
+// keyboard). None when neither arrived.
+pulse signal_take_shutdown() -> Option<int> {
+    atom ints = signal_take(SIGNAL_INT)
+    atom terms = signal_take(SIGNAL_TERM)
+    if ints > 0 { return Option.Some(SIGNAL_INT) }
+    if terms > 0 { return Option.Some(SIGNAL_TERM) }
+    return Option.None
+}
+
+// ============================================================ names
+
+pulse signal_name(sig: int) -> str {
+    if sig == SIGNAL_INT { return "SIGINT" }
+    if sig == SIGNAL_TERM { return "SIGTERM" }
+    if sig == SIGNAL_HUP { return "SIGHUP" }
+    if sig == SIGNAL_QUIT { return "SIGQUIT" }
+    if sig == SIGNAL_USR1 { return "SIGUSR1" }
+    if sig == SIGNAL_USR2 { return "SIGUSR2" }
+    if sig == SIGNAL_PIPE { return "SIGPIPE" }
+    if sig == SIGNAL_ALRM { return "SIGALRM" }
+    if sig == SIGNAL_CHLD { return "SIGCHLD" }
+    if sig == SIGNAL_WINCH { return "SIGWINCH" }
+    if sig == SIGNAL_TSTP { return "SIGTSTP" }
+    if sig == SIGNAL_CONT { return "SIGCONT" }
+    return "SIGUNKNOWN"
+}
+
+// Parse "SIGINT", "INT" or "int" (whitespace trimmed) into
+// the SIGNAL_* id. Anything else -- including SIGKILL and
+// SIGSTOP, which this module deliberately does not offer --
+// is None.
+pulse signal_from_name(name: str) -> Option<int> {
+    shadow s = str_upper(str_trim(name))
+    if s.len() > 3 && str_slice(s, 0, 3) == "SIG" {
+        s = str_slice(s, 3, s.len())
+    }
+    if s == "INT" { return Option.Some(SIGNAL_INT) }
+    if s == "TERM" { return Option.Some(SIGNAL_TERM) }
+    if s == "HUP" { return Option.Some(SIGNAL_HUP) }
+    if s == "QUIT" { return Option.Some(SIGNAL_QUIT) }
+    if s == "USR1" { return Option.Some(SIGNAL_USR1) }
+    if s == "USR2" { return Option.Some(SIGNAL_USR2) }
+    if s == "PIPE" { return Option.Some(SIGNAL_PIPE) }
+    if s == "ALRM" { return Option.Some(SIGNAL_ALRM) }
+    if s == "CHLD" { return Option.Some(SIGNAL_CHLD) }
+    if s == "WINCH" { return Option.Some(SIGNAL_WINCH) }
+    if s == "TSTP" { return Option.Some(SIGNAL_TSTP) }
+    if s == "CONT" { return Option.Some(SIGNAL_CONT) }
+    return Option.None
+}

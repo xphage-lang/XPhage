@@ -45,6 +45,7 @@ static const std::unordered_map<std::string, StdlibModule> STDLIB_MODULES = {
     { "process",     { "", "xprt (xprt_proc_*, fork/execvp)", "argv subprocesses: proc_run/proc_spawn/communicate/wait/try_wait/kill, stdin feed, separate stdout/stderr capture, timeout; POSIX only; XPhage source in library/process" } },
     { "clock",       { "", "xprt (xprt_clock_*, CLOCK_MONOTONIC/QPC)", "monotonic Instant, elapsed/deadline arithmetic, precise sleep (at-least, EINTR-resumed); XPhage source in library/clock" } },
     { "filelock",    { "", "xprt (xprt_lock_*, flock/LockFileEx)", "advisory whole-file locks between processes: shared/exclusive, try (contention is Ok(None)), timeout, probe; XPhage source in library/filelock" } },
+    { "signal",    { "", "xprt (xprt_signal_*, sigaction/CRT signal)", "OS signals as pollable counters (watch/pending/take/wait_timeout, shutdown pair, ignore/default/raise); no handler callbacks; XPhage source in library/signal" } },
     { "ffi",         { "", "", "FFI contract guards: callback lifetime guard (revoke -> late calls return -1), runtime length/nonnull checks; XPhage source in library/ffi" } },
     { "ai",          { "", "", "DECLARED ONLY — signatures, no implementation yet (needs a model runtime); library/ai" } },
     { "solver",      { "", "", "DECLARED ONLY — signatures, no implementation yet; library/solver" } },

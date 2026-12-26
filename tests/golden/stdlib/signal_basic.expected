@@ -1,0 +1,44 @@
+name_int SIGINT name_usr1 SIGUSR1 name_bad SIGUNKNOWN
+from_sigterm true SIGTERM
+from_usr1 true
+from_kill none
+from_bad none
+supported_int true supported_usr1 true supported_bad false supported_zero false
+watch_bad err 7 invalid_input
+raise_bad err 7 invalid_input
+pending_bad false take_bad 0 count_bad 0
+watch_usr1 ok true
+pending_before false
+raise_usr1 ok true
+wait_usr1 true pending_after true count_after 1
+take_usr1 1 pending_taken false take_again 0
+wait_multi true multi_at_least_one true
+wait_timeout_none false
+wait_timeout_waited true wait_timeout_sane true
+wait_zero false
+wait_clear true
+pending_cleared false
+ignore_usr2 ok true
+raise_ignored ok true
+pending_ignored false wait_ignored false
+watch_alrm ok true
+wait_alrm true
+default_alrm ok true
+count_after_default 0
+rewatch_alrm ok true
+pending_rewatch false
+wait_rewatch true take_rewatch 1
+watch_shutdown ok true
+shutdown_before false
+wait_term true shutdown_after true
+take_shutdown SIGTERM
+shutdown_taken false
+wait_both true
+wait_both_term true
+take_shutdown_both SIGINT
+take_shutdown_empty none
+default_usr1 ok true
+default_usr2 ok true
+default_alrm2 ok true
+default_int ok true
+default_term ok true

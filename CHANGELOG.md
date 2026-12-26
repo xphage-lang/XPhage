@@ -113,6 +113,41 @@ of the release notes, not an afterthought.
   limitations section stays, no `sorry`.  Sources:
   Kildall, *POPL* 1973; Cousot & Cousot, *POPL* 1977;
   Weiss et al., Oxide, arXiv:1903.00982.
+- Stdlib: `signal` module — OS signals as pollable
+  counters, never handler callbacks (`~link "signal"`,
+  `library/signal/signal.xh` over five `xprt_signal_*`
+  primitives: `sigaction`/`SA_RESTART` on POSIX, CRT
+  `signal()` on Windows). The runtime handler only bumps a
+  `volatile sig_atomic_t` counter — the one
+  async-signal-safe thing — and the program polls where its
+  state is consistent: `signal_watch` /
+  `signal_pending` / `signal_count` / `signal_take` /
+  `signal_clear` / `signal_wait_timeout` (monotonic
+  deadline), the clean-shutdown pair
+  `signal_watch_shutdown` / `signal_shutdown_requested` /
+  `signal_take_shutdown` (SIGINT+SIGTERM, SIGINT wins),
+  `signal_ignore` / `signal_default` (default clears the
+  count), `signal_raise` (to self), `signal_name` /
+  `signal_from_name`, `signal_supported`, and twelve
+  canonical `SIGNAL_*` ids (INT/TERM/HUP/QUIT/USR1/USR2/
+  PIPE/ALRM/CHLD/WINCH/TSTP/CONT — XPhage ids, not OS
+  numbers, which differ by platform; no KILL/STOP, they
+  cannot be caught). This replaces the signal declarations
+  `os` removed for having no safe handler story. Honest
+  scope, documented in the module: standard signals do not
+  queue, so counts are deliveries observed, a lower bound
+  on arrivals; polling latency is the program's choice and
+  blocking runtime calls resume after the handler, noticed
+  at the next poll; one disposition per signal per process;
+  Windows has SIGINT/SIGTERM only (CRT emulation, SIGTERM
+  raise-only in practice) and the rest are `Err(other)`;
+  WASI has no signals, all `Err(other)`. Golden
+  `signal_basic` exact on transpiler/XIL/LLVM/Lysogen,
+  external SIGINT/SIGTERM delivery to a running program
+  verified, Windows path MinGW syntax-checked, not run.
+  Sources: `sigaction(2)` / `signal-safety(7)` (Linux
+  man-pages), POSIX.1-2017, Microsoft Learn `signal` /
+  `raise`.
 
 - Stdlib: `filelock` module — advisory whole-file locks
   between processes (`~link "filelock"`,

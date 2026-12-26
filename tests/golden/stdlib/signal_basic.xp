@@ -1,0 +1,123 @@
+~link "signal"
+~link "io"
+~link "os"
+
+// signal: OS signals as pollable counters. Everything here is
+// self-raised (signal_raise to this process), so no external
+// sender is needed and every answer is exact -- except counts
+// after repeated raises, which standard signals may coalesce
+// in the kernel, so those are asserted as >= 1 invariants,
+// never exact numbers. POSIX form (all twelve supported),
+// like the process golden.
+
+pulse label_result(label: str, r: Result<bool, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok {v}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+
+pulse main() {
+    // Names round-trip; parsing accepts SIG prefix / bare /
+    // lower case; SIGKILL is deliberately not offered.
+    beam f"name_int {signal_name(SIGNAL_INT)} name_usr1 {signal_name(SIGNAL_USR1)} name_bad {signal_name(99)}"
+    probe signal_from_name("SIGTERM") {
+        diverge Option.Some(s) -> beam f"from_sigterm {s == SIGNAL_TERM} {signal_name(s)}"
+        diverge Option.None -> beam "from_sigterm none"
+    }
+    probe signal_from_name(" usr1 ") {
+        diverge Option.Some(s) -> beam f"from_usr1 {s == SIGNAL_USR1}"
+        diverge Option.None -> beam "from_usr1 none"
+    }
+    probe signal_from_name("SIGKILL") {
+        diverge Option.Some(s) -> beam f"from_kill some {s}"
+        diverge Option.None -> beam "from_kill none"
+    }
+    probe signal_from_name("nonsense") {
+        diverge Option.Some(s) -> beam f"from_bad some {s}"
+        diverge Option.None -> beam "from_bad none"
+    }
+    beam f"supported_int {signal_supported(SIGNAL_INT)} supported_usr1 {signal_supported(SIGNAL_USR1)} supported_bad {signal_supported(99)} supported_zero {signal_supported(0)}"
+
+    // Unknown ids are Err(invalid_input), never silent no-ops.
+    label_result("watch_bad", signal_watch(99))
+    label_result("raise_bad", signal_raise(0))
+    beam f"pending_bad {signal_pending(99)} take_bad {signal_take(99)} count_bad {signal_count(99)}"
+
+    // Watch + raise + wait + take: exactly one delivery.
+    label_result("watch_usr1", signal_watch(SIGNAL_USR1))
+    beam f"pending_before {signal_pending(SIGNAL_USR1)}"
+    label_result("raise_usr1", signal_raise(SIGNAL_USR1))
+    beam f"wait_usr1 {signal_wait_timeout(SIGNAL_USR1, 2000)} pending_after {signal_pending(SIGNAL_USR1)} count_after {signal_count(SIGNAL_USR1)}"
+    beam f"take_usr1 {signal_take(SIGNAL_USR1)} pending_taken {signal_pending(SIGNAL_USR1)} take_again {signal_take(SIGNAL_USR1)}"
+
+    // Repeated raises coalesce possibly: at least one counted.
+    signal_raise(SIGNAL_USR1)
+    signal_raise(SIGNAL_USR1)
+    signal_raise(SIGNAL_USR1)
+    beam f"wait_multi {signal_wait_timeout(SIGNAL_USR1, 2000)} multi_at_least_one {signal_take(SIGNAL_USR1) >= 1}"
+
+    // Wait with nothing arriving times out (and really waits).
+    atom t0 = os_time_ms()
+    beam f"wait_timeout_none {signal_wait_timeout(SIGNAL_USR1, 120)}"
+    atom waited_ms = os_time_ms() - t0
+    beam f"wait_timeout_waited {waited_ms >= 100} wait_timeout_sane {waited_ms < 5000}"
+    beam f"wait_zero {signal_wait_timeout(SIGNAL_USR1, 0)}"
+
+    // Clear forgets arrivals without a take.
+    signal_raise(SIGNAL_USR1)
+    beam f"wait_clear {signal_wait_timeout(SIGNAL_USR1, 2000)}"
+    signal_clear(SIGNAL_USR1)
+    beam f"pending_cleared {signal_pending(SIGNAL_USR1)}"
+
+    // Ignored signals are discarded: raise is Ok, no count,
+    // and the program is still alive to say so.
+    label_result("ignore_usr2", signal_ignore(SIGNAL_USR2))
+    label_result("raise_ignored", signal_raise(SIGNAL_USR2))
+    beam f"pending_ignored {signal_pending(SIGNAL_USR2)} wait_ignored {signal_wait_timeout(SIGNAL_USR2, 50)}"
+
+    // Default restores the OS action and clears the count;
+    // re-watching afterwards works and starts from zero.
+    label_result("watch_alrm", signal_watch(SIGNAL_ALRM))
+    signal_raise(SIGNAL_ALRM)
+    beam f"wait_alrm {signal_wait_timeout(SIGNAL_ALRM, 2000)}"
+    label_result("default_alrm", signal_default(SIGNAL_ALRM))
+    beam f"count_after_default {signal_count(SIGNAL_ALRM)}"
+    label_result("rewatch_alrm", signal_watch(SIGNAL_ALRM))
+    beam f"pending_rewatch {signal_pending(SIGNAL_ALRM)}"
+    signal_raise(SIGNAL_ALRM)
+    beam f"wait_rewatch {signal_wait_timeout(SIGNAL_ALRM, 2000)} take_rewatch {signal_take(SIGNAL_ALRM)}"
+
+    // Shutdown pair: SIGTERM raised, requested, taken as TERM;
+    // then SIGINT wins when both are pending.
+    label_result("watch_shutdown", signal_watch_shutdown())
+    beam f"shutdown_before {signal_shutdown_requested()}"
+    signal_raise(SIGNAL_TERM)
+    beam f"wait_term {signal_wait_timeout(SIGNAL_TERM, 2000)} shutdown_after {signal_shutdown_requested()}"
+    probe signal_take_shutdown() {
+        diverge Option.Some(s) -> beam f"take_shutdown {signal_name(s)}"
+        diverge Option.None -> beam "take_shutdown none"
+    }
+    beam f"shutdown_taken {signal_shutdown_requested()}"
+    signal_raise(SIGNAL_TERM)
+    signal_raise(SIGNAL_INT)
+    beam f"wait_both {signal_wait_timeout(SIGNAL_INT, 2000)}"
+    // Give TERM its delivery too before taking the pair.
+    beam f"wait_both_term {signal_wait_timeout(SIGNAL_TERM, 2000)}"
+    probe signal_take_shutdown() {
+        diverge Option.Some(s) -> beam f"take_shutdown_both {signal_name(s)}"
+        diverge Option.None -> beam "take_shutdown_both none"
+    }
+    probe signal_take_shutdown() {
+        diverge Option.Some(s) -> beam f"take_shutdown_empty some {signal_name(s)}"
+        diverge Option.None -> beam "take_shutdown_empty none"
+    }
+
+    // Leave dispositions at default for whatever runs next in
+    // this process (nothing does, but the habit is the point).
+    label_result("default_usr1", signal_default(SIGNAL_USR1))
+    label_result("default_usr2", signal_default(SIGNAL_USR2))
+    label_result("default_alrm2", signal_default(SIGNAL_ALRM))
+    label_result("default_int", signal_default(SIGNAL_INT))
+    label_result("default_term", signal_default(SIGNAL_TERM))
+}

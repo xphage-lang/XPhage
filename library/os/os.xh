@@ -53,8 +53,12 @@
 //     in the `task` module (~link "task": task_spawn/task_join,
 //     channels, task_atomic, task_mutex), built on the closures
 //     that landed in v0.1.1.
-//   * signal_* and the SIG_* constants -- REMOVED. Handlers are
-//     function values; see above.
+//   * signal_* and the SIG_* constants -- REMOVED from here.
+//     They live in the `signal` module (~link "signal":
+//     signal_watch/signal_pending/signal_take over canonical
+//     SIGNAL_* ids). No handler callbacks: a runtime handler
+//     only bumps a counter the program polls, because running
+//     XPhage code in handler context is never async-signal-safe.
 //   * term_* and the COLOR_* constants -- REMOVED. Terminal control
 //     was presentation sugar over escape strings with no terminal
 //     model behind it; programs can print the escapes themselves.
