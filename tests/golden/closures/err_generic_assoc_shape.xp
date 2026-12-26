@@ -1,0 +1,13 @@
+// An annotated closure parameter whose shape cannot unify with
+// the expected type is XP2065, as for a generic pulse and a
+// generic method.
+forge Box<T> { v: T }
+forge Runner { seed: int }
+impl Runner {
+    pulse run<U>(f: pulse(Box<U>) -> U) -> U {
+        return f(spawn Box<U> { v: 41 })
+    }
+}
+pulse main() {
+    beam Runner::run(|v: Vec<int>| 1)
+}

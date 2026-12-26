@@ -831,6 +831,22 @@ hi
 s41"
 check_eq "closures: generic method conflicting argument is XP2013" "$(err_code "$DIR/closures/err_generic_method_conflict.xp")" "XP2013"
 check_eq "closures: generic method annotated shape mismatch is XP2065" "$(err_code "$DIR/closures/err_generic_method_shape.xp")" "XP2065"
+check_eq "closures: generic associated-function parameter bound by closure annotation/body return" "$(run "$DIR/closures/generic_assoc_closure_infer.xp")" "42
+n=41
+hi
+41
+42
+41
+hi
+42
+43
+leo
+7
+hi
+9
+exp"
+check_eq "closures: generic associated-function conflicting argument is XP2013" "$(err_code "$DIR/closures/err_generic_assoc_conflict.xp")" "XP2013"
+check_eq "closures: generic associated-function annotated shape mismatch is XP2065" "$(err_code "$DIR/closures/err_generic_assoc_shape.xp")" "XP2065"
 
 section "Stage 5: memory safety + diagnostics (probe patterns, panic parity, teaching errors, allocation loops)"
 check_eq "probe: bool patterns diverge true/false" "$(run "$DIR/stage5/probe_bool.xp")" "yes"

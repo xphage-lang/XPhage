@@ -1,0 +1,60 @@
+// Generic associated-function inference: an associated function
+// (`Type::f(...)`, no receiver) may declare its own type
+// parameters, and an associated function of a generic impl has
+// the impl parameters to fix — with no receiver, both are bound
+// at the call site by explicit type arguments, the expected
+// result, each argument (a closure's annotated parameter type
+// or its body's return type included), or a later argument,
+// exactly as for a generic pulse. Each distinct instantiation
+// is specialized per call site.
+forge Box<T> { v: T }
+impl<T> Box<T> {
+    // T bound only by the plain argument; return is Self.
+    pulse make(x: T) -> Self { return spawn Self { v: x } }
+    // U bound only by the annotated nested-generic parameter;
+    // the impl T is mentioned nowhere and needs no binding.
+    pulse run<U>(f: pulse(Box<U>) -> U) -> U {
+        return f(spawn Box<U> { v: 41 })
+    }
+    // U bound only by the plain argument.
+    pulse wrap<U>(x: U) -> Box<U> { return spawn Box<U> { v: x } }
+    // Never called: must not leak its abstract parameter anywhere.
+    pulse unused<U>(x: U) -> U { return x }
+}
+forge Runner { seed: int }
+impl Runner {
+    // U bound by the later argument; the closure is unannotated.
+    pulse apply<U>(f: pulse(U) -> U, x: U) -> U { return f(x) }
+    // U bound only by the closure body's return type str.
+    pulse make_str<U>(f: pulse(int) -> U) -> U { return f(41) }
+    pulse id<U>(x: U) -> U { return x }
+    // Self:: reaches the generic associated function too.
+    pulse twice() -> int { return Self::id(21) * 2 }
+}
+realm Zoo {
+    forge Lion { n: int }
+    impl Lion {
+        pulse make<U>(x: U) -> U { return x }
+        pulse cub() -> int { return Self::make(7) }
+    }
+}
+pulse via<T>(x: T) -> T { return Runner::id(x) }
+pulse main() {
+    beam Runner::apply(|n| n + 1, 41)
+    beam Runner::make_str(|n| f"n={n}")
+    beam Runner::id("hi")
+    beam Runner::id<int>(41)
+    beam Runner::twice()
+    atom b = Box::make(41)
+    beam b.v
+    atom c = Box::wrap("hi")
+    beam c.v
+    beam Box::run(|bx: Box<int>| bx.v + 1)
+    beam Box::run<int>(|bx| bx.v + 2)
+    beam Zoo::Lion::make("leo")
+    beam Zoo::Lion::cub()
+    beam via("hi")
+    beam via(9)
+    atom s: str = Runner::id("exp")
+    beam s
+}

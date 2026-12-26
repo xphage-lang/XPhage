@@ -1758,6 +1758,118 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                           " argument(s) but " + std::to_string(n->children.size() - 1) +
                           " were supplied",
                       (uint32_t)callee->value.size());
+            // A generic associated function (`pulse apply<U>(...)`
+            // inside `impl Runner`, or any associated function of a
+            // generic impl, `Box::make(41)` for `impl<T> Box<T>`):
+            // there is no receiver to fix the impl parameters, so
+            // impl and method parameters alike are inference
+            // variables at the call site, exactly as for a generic
+            // pulse — explicit type arguments, the expected result,
+            // each argument (a closure's annotated parameter/return
+            // types or its body's return type included) bind or
+            // conflict via unify. Explicit arguments name the
+            // function's own parameters when it has any
+            // (`Runner::apply<int>(...)`, `Box::wrap<str>(...)`);
+            // with none of its own they name the impl parameters
+            // (`Box::make<int>(...)`), and a full impl-then-method
+            // list is also accepted.
+            const bool is_assoc = mit != method_sigs_.end() && mit->second.is_assoc;
+            std::vector<std::string> aparams;
+            std::unordered_map<std::string, std::string> abounds;
+            if (is_assoc) {
+                for (auto& tp : mit->second.type_params) aparams.push_back(tp);
+                for (auto& tp : sig->type_params) {
+                    aparams.push_back(tp.name);
+                    abounds[tp.name] = tp.bound;
+                }
+            }
+            if (!aparams.empty()) {
+                std::unordered_map<std::string, std::string> asubst;
+                auto tait = callee->attrs.find("type_args");
+                if (tait != callee->attrs.end()) {
+                    auto given = fntype::split_top_level(tait->second);
+                    size_t impl_n = mit->second.type_params.size();
+                    size_t meth_n = sig->type_params.size();
+                    if (meth_n > 0 && given.size() == meth_n) {
+                        for (size_t i = 0; i < meth_n; i++)
+                            asubst[sig->type_params[i].name] = given[i];
+                    } else if (given.size() == aparams.size()) {
+                        for (size_t i = 0; i < aparams.size(); i++)
+                            asubst[aparams[i]] = given[i];
+                    } else if (meth_n == 0 && given.size() == impl_n) {
+                        for (size_t i = 0; i < impl_n; i++)
+                            asubst[aparams[i]] = given[i];
+                    }
+                }
+                auto asubst_type = [&](const std::string& t) {
+                    std::vector<std::string> args;
+                    for (auto& tp : aparams)
+                        args.push_back(asubst.count(tp) ? asubst[tp] : tp);
+                    return substitute_type_words(t, aparams, args);
+                };
+                if (!expected.empty())
+                    unify_pattern(sig->return_type, expected, aparams, asubst);
+                for (size_t i = 1; i < n->children.size(); i++) {
+                    std::string pattern = i - 1 < sig->param_types.size()
+                        ? sig->param_types[i - 1] : "";
+                    std::string want = pattern.empty() ? "" : asubst_type(pattern);
+                    std::vector<std::string> saved_inference = inference_tparams_;
+                    for (auto& tp : aparams)
+                        if (!asubst.count(tp)) inference_tparams_.push_back(tp);
+                    std::string got = check_expr(n->children[i], want);
+                    inference_tparams_ = saved_inference;
+                    if (pattern.empty() || got.empty() || got == "auto") continue;
+                    if (!mentions_any(pattern, aparams)) {
+                        check_assignable(want, got, span_with_extent(n->children[i]),
+                                         "argument");
+                        continue;
+                    }
+                    std::unordered_map<std::string, std::string> before = asubst;
+                    if (!unify_pattern(pattern, got, aparams, asubst)) {
+                        asubst = before;
+                        std::vector<std::string> abstract = aparams;
+                        abstract.insert(abstract.end(), current_fn_tparams_.begin(),
+                                        current_fn_tparams_.end());
+                        auto numericish = [](const std::string& t) {
+                            std::string b = fntype::strip_qualifiers(t);
+                            return b == "bool" || is_numeric_type_name(b) ||
+                                   b == "i64" || b == "f64" || b == "double" ||
+                                   b == "byte";
+                        };
+                        if (!mentions_any(want, abstract) &&
+                            !mentions_any(got, abstract) &&
+                            !(numericish(want) && numericish(got))) {
+                            error("XP2013", n->children[i]->span,
+                                  "mismatched types in argument: expected `" +
+                                      fntype::strip_qualifiers(want) +
+                                      "`, found `" + got + "`",
+                                  1, "the type parameter was already fixed by "
+                                     "an earlier argument; every argument using "
+                                     "it must agree on the concrete type");
+                        }
+                        continue;
+                    }
+                    for (auto& tp : aparams) {
+                        if (before.count(tp) || !asubst.count(tp)) continue;
+                        std::string unmet = abounds[tp].empty()
+                            ? "" : first_unsatisfied_bound(asubst[tp], abounds[tp]);
+                        if (!unmet.empty())
+                            error("XP2012", n->children[i]->span,
+                                  "type `" + asubst[tp] +
+                                      "` does not satisfy bound `" + unmet +
+                                      "` required by type parameter `" + tp + "`",
+                                  1, "`" + unmet + "` requires an `impl " + unmet +
+                                         " for " + asubst[tp] +
+                                         "` (or, for Numeric, int/float)");
+                    }
+                }
+                std::vector<std::string> subst_params;
+                for (auto& pt : sig->param_types) subst_params.push_back(asubst_type(pt));
+                apply_call_ownership(subst_params, n);
+                std::string ret = asubst_type(sig->return_type);
+                if (mentions_any(ret, aparams)) return "auto";
+                return sig->is_async ? "auto" : ret;
+            }
             for (size_t i = 1; i < n->children.size(); i++) {
                 std::string want = i - 1 < sig->param_types.size() ? sig->param_types[i - 1] : "";
                 std::string got = check_expr(n->children[i], want);

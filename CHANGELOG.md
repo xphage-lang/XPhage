@@ -2903,6 +2903,42 @@ of the release notes, not an afterthought.
   method annotated shape mismatch is XP2065`, exact
   on the transpiler, XIL and LLVM backends.
 
+- Generic associated-function inference: the same
+  binding now works with no receiver at all —
+  `Runner::apply(|n| n + 1, 41)` for
+  `pulse apply<U>(f: pulse(U) -> U, x: U) -> U`
+  inside `impl Runner`, and `Box::make(41)` for an
+  associated function of `impl<T> Box<T>`, where the
+  impl parameters have no receiver to fix them.
+  Explicit type arguments (`Runner::id<int>(41)`,
+  `Box::wrap<str>(...)`), the expected result, the
+  closure argument (annotation or body return) or a
+  later argument bind impl and method parameters
+  alike, an impl parameter mentioned nowhere needs
+  no binding, and each distinct instantiation is
+  specialized per call site (`Self::` and
+  realm-qualified calls included); a conflicting
+  later argument is XP2013, an annotated shape
+  mismatch is XP2065 and a bound violation is
+  XP2012, as for a generic pulse. Previously every
+  such call failed semantic checking with a spurious
+  XP2065 against the abstract parameter. Guarded by
+  the new goldens `generic associated-function
+  parameter bound by closure annotation/body
+  return`, `generic associated-function conflicting
+  argument is XP2013` and `generic
+  associated-function annotated shape mismatch is
+  XP2065`, exact on the transpiler, XIL and LLVM
+  backends. Honest limits: a generic associated
+  function reached through a type parameter's bound
+  (`T::f<U>(...)`) and one called from inside a
+  generic impl's own concrete specialization stay
+  outside, and a realm associated function whose
+  signature names a generic specialization inherits
+  the existing realm/generic-type ordering limit on
+  the transpiler. Not a whole-language claim, the
+  limitations section stays.
+
 - `io_is_executable` / `io_canonical_path` on
   DragonFly BSD (and any root-run process):
   executable now requires a regular file with an

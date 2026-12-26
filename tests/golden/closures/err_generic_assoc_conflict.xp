@@ -1,0 +1,10 @@
+// A later argument disagreeing with the type parameter a
+// closure annotation already bound is XP2013, as for a generic
+// pulse and a generic method.
+forge Runner { seed: int }
+impl Runner {
+    pulse apply<U>(f: pulse(U) -> U, x: U) -> U { return f(x) }
+}
+pulse main() {
+    beam Runner::apply(|n: int| n + 1, "hi")
+}

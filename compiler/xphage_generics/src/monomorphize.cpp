@@ -371,6 +371,11 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
         ASTNodePtr node;
         std::vector<std::string> impl_params;
         std::vector<std::string> method_params;
+        // Associated (receiver-less) function: called as
+        // `Type::f(...)`, so no receiver fixes the impl
+        // parameters — they are inference variables at the call
+        // site alongside the function's own.
+        bool is_assoc = false;
     };
     std::unordered_map<std::string, std::vector<GenericMethod>> generic_methods;
     bool has_generic_methods = false;
@@ -442,16 +447,26 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
                            m->kind != NodeKind::MethodDecl) || m->value.empty())
                     continue;
                 std::vector<std::string> mparams;
-                for (auto& c : m->children)
+                bool has_self = false;
+                for (auto& c : m->children) {
                     if (c && c->kind == NodeKind::TypeParamDecl)
                         mparams.push_back(c->value);
-                if (mparams.empty()) continue;
+                    if (c && c->kind == NodeKind::FieldDecl && c->value == "self")
+                        has_self = true;
+                }
+                bool is_assoc = m->kind == NodeKind::PulseDecl && !has_self;
+                // An associated function of a generic impl needs
+                // per-call-site specialization even when it has no
+                // type parameters of its own (`Box::make(41)`):
+                // nothing else ever instantiates it for that call.
+                if (mparams.empty() && !(is_assoc && !impl_params.empty()))
+                    continue;
                 has_generic_methods = true;
                 generic_methods[bare + "::" + m->value].push_back(
-                    GenericMethod{m, impl_params, mparams});
+                    GenericMethod{m, impl_params, mparams, is_assoc});
                 if (base != bare)
                     generic_methods[base + "::" + m->value].push_back(
-                        GenericMethod{m, impl_params, mparams});
+                        GenericMethod{m, impl_params, mparams, is_assoc});
             }
         }
         if (n->kind == NodeKind::ImplDecl) collect_impl_depth++;
@@ -1068,6 +1083,198 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
         return true;
     };
 
+    // Generic associated-function call inference (`Runner::apply(
+    // |n| n + 1, 41)`, `Box::make(41)`, `Box::wrap("hi")`): no
+    // receiver exists, so impl and method parameters alike are
+    // bound from explicit type arguments, a bracketed/mangled
+    // type head (`Box<int>::make(...)` / the `Box__int::make`
+    // a `Self::make` inside a concrete impl becomes), the
+    // expected-result context, and the arguments — a closure
+    // argument's fn_type included, exactly as for a generic
+    // pulse. A parameter nothing mentions (the impl `T` of
+    // `Box::wrap<U>(x: U) -> Box<U>`) need not be bound; one the
+    // declaration mentions must be, or the call is left untouched.
+    struct AssocCallInfo {
+        const GenericMethod* gm = nullptr;
+        std::string recv_concrete;
+        std::string prefix; // callee prefix after specialization
+        std::vector<std::string> realm_path;
+        std::unordered_map<std::string, std::string> subst;
+    };
+    std::function<bool(const ASTNodePtr&, const std::string&, AssocCallInfo&)>
+    infer_assoc_call = [&](const ASTNodePtr& n, const std::string& context,
+                           AssocCallInfo& out) -> bool {
+        if (!n || n->kind != NodeKind::CallExpr || n->children.empty() ||
+            !n->children[0] || n->children[0]->kind != NodeKind::PathExpr)
+            return false;
+        const std::string& callee = n->children[0]->value;
+        std::vector<std::string> segs;
+        for (size_t i = 0;;) {
+            size_t j = callee.find("::", i);
+            if (j == std::string::npos) { segs.push_back(callee.substr(i)); break; }
+            segs.push_back(callee.substr(i, j - i));
+            i = j + 2;
+        }
+        if (segs.size() < 2) return false;
+        const std::string& fn = segs.back();
+        std::string head = segs[segs.size() - 2];
+        std::string prefix_full;
+        for (size_t i = 0; i + 1 < segs.size(); i++)
+            prefix_full += (i ? "::" : "") + segs[i];
+        std::string head_base;
+        std::vector<std::string> head_args = split_type_string(head, head_base);
+        if (head_args.empty()) {
+            head_base = head;
+            auto mit2 = mangled_type_args.find(head);
+            if (mit2 != mangled_type_args.end()) {
+                head_base = mit2->second.base;
+                head_args = mit2->second.args;
+            }
+        }
+        const std::vector<GenericMethod>* cands = nullptr;
+        auto git3 = generic_methods.find(prefix_full + "::" + fn);
+        if (git3 != generic_methods.end()) cands = &git3->second;
+        if (!cands) {
+            git3 = generic_methods.find(head_base + "::" + fn);
+            if (git3 != generic_methods.end()) cands = &git3->second;
+        }
+        if (!cands) return false;
+        const GenericMethod* gm = nullptr;
+        for (auto& c : *cands) {
+            if (!c.is_assoc) continue;
+            if (!head_args.empty() && c.impl_params.size() != head_args.size())
+                continue;
+            gm = &c;
+            break;
+        }
+        if (!gm) return false;
+        std::vector<std::string> all_params = gm->impl_params;
+        all_params.insert(all_params.end(), gm->method_params.begin(),
+                          gm->method_params.end());
+        // The context is the enclosing return type threaded down
+        // through every descendant, so it is only sometimes this
+        // call's expected type (`beam Runner::id("hi")` inside an
+        // int-returning pulse). Try with it, then without: a real
+        // expected type agrees with the arguments, a stray one
+        // must not veto the specialization.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            std::unordered_map<std::string, std::string> subst;
+            for (size_t i = 0; i < head_args.size() && i < gm->impl_params.size(); i++)
+                subst[gm->impl_params[i]] = instantiate_generic_type(head_args[i]);
+            auto tait = n->children[0]->attrs.find("type_args");
+            if (tait != n->children[0]->attrs.end()) {
+                auto given = fntype::split_top_level(tait->second);
+                size_t impl_n = gm->impl_params.size();
+                size_t meth_n = gm->method_params.size();
+                if (meth_n > 0 && given.size() == meth_n) {
+                    for (size_t i = 0; i < meth_n; i++)
+                        subst[gm->method_params[i]] =
+                            instantiate_generic_type(fntype::trim(given[i]));
+                } else if (given.size() == all_params.size()) {
+                    for (size_t i = 0; i < all_params.size(); i++)
+                        subst[all_params[i]] =
+                            instantiate_generic_type(fntype::trim(given[i]));
+                } else if (meth_n == 0 && given.size() == impl_n) {
+                    for (size_t i = 0; i < impl_n; i++)
+                        subst[gm->impl_params[i]] =
+                            instantiate_generic_type(fntype::trim(given[i]));
+                }
+            }
+            bool ok = true;
+            if (attempt == 0 && !context.empty() && !gm->node->extra2.empty()) {
+                std::string ret_pattern =
+                    substitute_type_string(gm->node->extra2, subst);
+                if (!unify_type(ret_pattern, context, all_params, subst))
+                    ok = false;
+            }
+            size_t ai = 0;
+            for (auto& pc : gm->node->children) {
+                if (!ok) break;
+                if (!pc || pc->kind != NodeKind::FieldDecl || pc->value == "self")
+                    continue;
+                ai++;
+                if (ai >= n->children.size()) break;
+                std::string pattern = substitute_type_string(pc->extra, subst);
+                bool mentions = false;
+                for (auto& pn : all_params)
+                    if (!subst.count(pn) && mentions_word(pattern, pn))
+                        mentions = true;
+                if (!mentions) continue;
+                std::string concrete =
+                    infer_arg_type(n->children[ai], &var_types, &enum_names);
+                if (concrete.empty() && n->children[ai] &&
+                    n->children[ai]->kind == NodeKind::Identifier) {
+                    auto vit = var_types.find(n->children[ai]->value);
+                    if (vit != var_types.end()) concrete = vit->second;
+                }
+                if (concrete.empty() && n->children[ai] &&
+                    n->children[ai]->kind == NodeKind::CallExpr &&
+                    !n->children[ai]->children.empty() &&
+                    n->children[ai]->children[0] &&
+                    n->children[ai]->children[0]->kind == NodeKind::PathExpr) {
+                    auto srt = specialized_return_types.find(
+                        n->children[ai]->children[0]->value);
+                    if (srt != specialized_return_types.end())
+                        concrete = srt->second;
+                }
+                if (concrete.empty()) continue; // a later argument may bind
+                bool abstract = false;
+                for (auto& pn : all_params)
+                    if (!subst.count(pn) && mentions_word(concrete, pn))
+                        abstract = true;
+                if (abstract) continue;
+                if (!unify_type(pattern, concrete, all_params, subst))
+                    ok = false;
+            }
+            if (!ok) continue;
+            // Every parameter the declaration actually mentions
+            // (signature, body type strings, spawn/path heads)
+            // must be bound; an unmentioned one is dropped.
+            std::function<bool(const ASTNodePtr&, const std::string&)> node_mentions =
+                [&](const ASTNodePtr& x, const std::string& w) -> bool {
+                if (!x) return false;
+                if (mentions_word(x->extra, w) || mentions_word(x->extra2, w))
+                    return true;
+                if ((x->kind == NodeKind::SpawnExpr ||
+                     x->kind == NodeKind::PathExpr) &&
+                    mentions_word(x->value, w))
+                    return true;
+                for (const char* key : {"fn_type", "pulse_value", "type_args"}) {
+                    auto it = x->attrs.find(key);
+                    if (it != x->attrs.end() && mentions_word(it->second, w))
+                        return true;
+                }
+                for (auto& c : x->children)
+                    if (node_mentions(c, w)) return true;
+                return false;
+            };
+            for (auto& pn : all_params)
+                if (!subst.count(pn) && node_mentions(gm->node, pn)) ok = false;
+            if (!ok) continue;
+            out.gm = gm;
+            out.subst = subst;
+            bool impl_bound = true;
+            for (auto& pn : gm->impl_params)
+                if (!subst.count(pn)) impl_bound = false;
+            if (impl_bound && !gm->impl_params.empty()) {
+                std::string recv = head_base + "<";
+                for (size_t i = 0; i < gm->impl_params.size(); i++)
+                    recv += (i ? ", " : "") + subst[gm->impl_params[i]];
+                out.recv_concrete = instantiate_generic_type(recv + ">");
+            } else {
+                out.recv_concrete = head_base;
+            }
+            out.realm_path.clear();
+            for (size_t i = 0; i + 2 < segs.size(); i++)
+                out.realm_path.push_back(segs[i]);
+            out.prefix = "";
+            for (auto& r : out.realm_path) out.prefix += r + "::";
+            out.prefix += out.recv_concrete;
+            return true;
+        }
+        return false;
+    };
+
     std::function<void(ASTNodePtr&, const std::string&)> rewrite;
     rewrite = [&](ASTNodePtr& n, const std::string& enclosing_return_type) {
         if (!n) return;
@@ -1376,6 +1583,24 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
             }
         }
 
+        // Generic associated-function call, top-down the same way.
+        if (n->kind == NodeKind::CallExpr && !n->children.empty() &&
+            n->children[0] && n->children[0]->kind == NodeKind::PathExpr) {
+            AssocCallInfo info;
+            if (infer_assoc_call(n, next_context, info)) {
+                for (size_t i = 1; i < n->children.size(); i++)
+                    substitute_types_in_subtree(n->children[i], info.subst);
+                arg_contexts.clear();
+                for (auto& pc : info.gm->node->children) {
+                    if (!pc || pc->kind != NodeKind::FieldDecl ||
+                        pc->value == "self")
+                        continue;
+                    arg_contexts.push_back(instantiate_generic_type(
+                        substitute_type_string(pc->extra, info.subst)));
+                }
+            }
+        }
+
         // `atom x: Result<int, str> = Result.Ok(8)` — an explicit annotation is
         // the strongest hint there is for what the initializer must be, so it
         // is the context for the initializer's variant construction. Before,
@@ -1476,6 +1701,18 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
                 n->children[0]->kind == NodeKind::CallExpr &&
                 !n->children[0]->children.empty() && n->children[0]->children[0] &&
                 n->children[0]->children[0]->kind == NodeKind::MemberExpr) {
+                auto srt = specialized_return_types.find(
+                    n->children[0]->children[0]->value);
+                if (srt != specialized_return_types.end()) vtype = srt->second;
+            }
+            // Same for an associated-function call (`atom b =
+            // Box::make(41)`): the callee path has already been
+            // rewritten to its specialization, whose concrete
+            // return type is on record under that path.
+            if (vtype.empty() && !n->children.empty() && n->children[0] &&
+                n->children[0]->kind == NodeKind::CallExpr &&
+                !n->children[0]->children.empty() && n->children[0]->children[0] &&
+                n->children[0]->children[0]->kind == NodeKind::PathExpr) {
                 auto srt = specialized_return_types.find(
                     n->children[0]->children[0]->value);
                 if (srt != specialized_return_types.end()) vtype = srt->second;
@@ -1820,6 +2057,69 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
             }
         }
 
+        // Generic associated-function call: specialize per call
+        // site and rename the callee path to the specialization
+        // (`Runner::apply(...)` -> `Runner::apply__int(...)`,
+        // `Box::make(41)` -> `Box__int::make__int(41)`), with the
+        // concrete function in an `impl <recv>` wrapper — inside
+        // realm wrappers when the call was realm-qualified, so
+        // the assoc lowering hoists it under the same path the
+        // call names. Unbound-but-unmentioned parameters take no
+        // part in the mangled name.
+        if (n->kind == NodeKind::CallExpr && !n->children.empty() &&
+            n->children[0] && n->children[0]->kind == NodeKind::PathExpr) {
+            AssocCallInfo info;
+            if (infer_assoc_call(n, enclosing_return_type, info)) {
+                std::vector<std::string> all_params = info.gm->impl_params;
+                all_params.insert(all_params.end(),
+                                  info.gm->method_params.begin(),
+                                  info.gm->method_params.end());
+                std::vector<std::string> margs;
+                for (auto& pn : all_params)
+                    if (info.subst.count(pn)) margs.push_back(info.subst[pn]);
+                std::string fn = info.gm->node->value;
+                std::string mangled = mangle_name(fn, margs);
+                std::string key = info.prefix + "::" + mangled;
+                if (!specializations.count(key)) {
+                    auto spec = deep_clone(info.gm->node);
+                    spec->value = mangled;
+                    std::vector<ASTNodePtr> kept;
+                    for (auto& c : spec->children)
+                        if (!c || c->kind != NodeKind::TypeParamDecl)
+                            kept.push_back(c);
+                    spec->children = std::move(kept);
+                    substitute_types_in_subtree(spec, info.subst);
+                    auto wrapper = std::make_shared<ASTNode>(
+                        NodeKind::ImplDecl);
+                    wrapper->extra = info.recv_concrete;
+                    wrapper->span = spec->span;
+                    wrapper->children.push_back(spec);
+                    ASTNodePtr root = wrapper;
+                    for (size_t i = info.realm_path.size(); i-- > 0;) {
+                        auto realm = std::make_shared<ASTNode>(
+                            NodeKind::RealmDecl, info.realm_path[i],
+                            spec->span.line);
+                        realm->span = spec->span;
+                        realm->children.push_back(root);
+                        root = realm;
+                    }
+                    specializations[key] = root;
+                    concretize_subtree(root);
+                    {
+                        auto saved_vars = var_types;
+                        rewrite(root, "");
+                        var_types = saved_vars;
+                    }
+                    if (!spec->extra2.empty()) {
+                        specialized_return_types[key] = spec->extra2;
+                        specialized_return_types[mangled] = spec->extra2;
+                    }
+                }
+                n->children[0]->value = key;
+                n->children[0]->attrs.erase("type_args");
+            }
+        }
+
         if (n->kind == NodeKind::SpawnExpr && !n->value.empty()) {
             n->value = instantiate_generic_type(n->value);
         }
@@ -1944,7 +2244,30 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
             for (auto& d : deps_of(it->second)) emit_spec(d);
             visiting.erase(nm);
             emitted.insert(nm);
-            result.program.push_back(it->second);
+            // A realm-wrapped specialization (a generic associated
+            // function of a realm type) merges into the realm it
+            // names when that realm is already in the program: a
+            // second, later realm block would leave callers inside
+            // the original realm (a `Self::make(...)` in a sibling
+            // associated function) ahead of any declaration of the
+            // specialization on the transpiler, while merging puts
+            // it under the realm's own forward declarations.
+            std::function<bool(Program&, const ASTNodePtr&)> merge_realm =
+                [&](Program& nodes, const ASTNodePtr& spec) -> bool {
+                if (!spec || spec->kind != NodeKind::RealmDecl) return false;
+                for (auto& n : nodes) {
+                    if (!n || n->kind != NodeKind::RealmDecl ||
+                        n->value != spec->value)
+                        continue;
+                    for (auto& c : spec->children)
+                        if (!merge_realm(n->children, c))
+                            n->children.push_back(c);
+                    return true;
+                }
+                return false;
+            };
+            if (!merge_realm(result.program, it->second))
+                result.program.push_back(it->second);
         };
         for (auto& nm : names) emit_spec(nm);
     }
