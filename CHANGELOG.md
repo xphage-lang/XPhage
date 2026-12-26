@@ -74,6 +74,45 @@ of the release notes, not an afterthought.
   2009; Appel, *Modern Compiler
   Implementation*, 1998, and Appel & Jim, POPL
   1989; cppreference, "std::variant" (C++17).
+- Formal core: analyser join ∀-theorem — a new
+  `AnalyserJoin` layer module mechanizes the merge the
+  C++ analyser runs where control flow rejoins
+  (`snapshot_moved` / `restore_moved` / `join_moved`
+  for `if`/`elif`/`else`, `while`, `for` and `probe`),
+  which the straight-line ownership machine did not
+  model.  Every alternative starts from the entry
+  snapshot; the join restores the entry state and folds
+  in each reachable end state — moved and
+  borrow-invalidated by disjunction, moved places by
+  union — excluding alternatives that always return,
+  with the not-taken entry path joining when there is
+  no `else`/wildcard and the zero-iteration entry path
+  joining after a loop.  Proved for all snapshots, end
+  lists and binding ids: the join is the least upper
+  bound of entry and reachable ends
+  (`joinMoved_least`), exact moved/invalidated/places
+  characterisations, alternative order and nested
+  joins do not change the merged state, a place is
+  usable after the join exactly when usable on every
+  path, an all-returning branch joins to the entry
+  state, and reading after a branch join is accepted
+  exactly when live at entry and moved on no
+  fall-through path (`branch_join_read_iff`, rejection
+  XP3001 by name).  The precision limit is stated as a
+  theorem: moved at entry stays moved after the join
+  even if every arm reinitialises it.  Twenty generated
+  shapes are pinned against the real C++ analyser by
+  `tests/formal/check_join_linkage.py` in
+  `make check-formal` (which also fixes the ownership
+  linkage script's Lean table path after the module
+  split).  Honest scope: `alwaysReturns` is a boolean
+  input, not the mechanized `stmt_always_returns`
+  recursion; spans, borrow liveness, scopes and
+  shadowing stay outside; corpus differential, not a
+  refinement proof.  Not a whole-language claim, the
+  limitations section stays, no `sorry`.  Sources:
+  Kildall, *POPL* 1973; Cousot & Cousot, *POPL* 1977;
+  Weiss et al., Oxide, arXiv:1903.00982.
 
 - Stdlib: `filelock` module — advisory whole-file locks
   between processes (`~link "filelock"`,

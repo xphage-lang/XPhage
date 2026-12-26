@@ -6,7 +6,7 @@ check_ownership_rest_behaviour.py, check_zone_behaviour.py) pin
 one program shape per code.  This check is the mechanical
 refinement step beyond the corpus: the Lean model carries an
 explicit decision table, `ownLinkageTable` in
-tests/formal/lean/XPhageCore.lean, whose rows are every
+tests/formal/lean/XPhageCore/Linkage.lean, whose rows are every
 combination of the modelled decision axes for XP3001-XP3021
 (qualifier flow want x source, same-place call-borrow pairs,
 stored-borrow position x qualifier, borrow-return origin x
@@ -340,7 +340,8 @@ def generators():
 
 
 def lean_table():
-    lean = (ROOT / "tests/formal/lean/XPhageCore.lean").read_text()
+    lean = (ROOT / "tests/formal/lean/XPhageCore"
+            / "Linkage.lean").read_text()
     m = re.search(r"def ownLinkageTable\b.*?:=\s*\[(.*?)\n\]\n", lean, re.S)
     if not m:
         raise SystemExit("Lean ownLinkageTable not found")

@@ -2077,6 +2077,83 @@ corpora — not by a refinement proof over all programs.
 Not a whole-language or Rust-level claim; the limitations
 section stays.
 
+## Analyser join ∀-theorem: branch/loop/probe moved-state merge
+
+The straight-line ownership machine above did not model
+the merge the C++ analyser runs where control flow
+rejoins: `snapshot_moved` / `restore_moved` /
+`join_moved` in `semantic_analyzer.cpp`, driven from
+`typecheck.cpp` for `if`/`elif`/`else`, `while`, `for`
+and `probe`.  Every alternative starts from the same
+entry snapshot; afterwards the entry state is restored
+and each reachable end state folds in — moved and
+borrow-invalidated by disjunction, moved places by
+union.  An alternative that always returns never
+reaches the join point and is excluded; a missing
+`else` (or a `probe` with no wildcard arm) contributes
+the not-taken entry path; a loop joins the entry state
+(zero iterations) with the body-end state.  The new
+`AnalyserJoin` layer module mechanizes exactly that
+merge over snapshots of the fields `MovedState`
+carries (moved flag, moved places, invalidated flag;
+spans and the first-move-site choice for the XP3001
+message are not modelled).
+
+Proved for all entry snapshots, end-state lists and
+binding ids: the joined moved/invalidated flags and
+moved places are set exactly when the entry or some
+reachable end sets them (`ifJoin_moved_iff`,
+`ifJoin_invalidated_iff`, `ifJoin_places_mem`,
+`loopJoin_moved_iff`); the join is the least upper
+bound of the entry and reachable ends in the
+moved/invalidated/places order (`entry_le_joinMoved`,
+`end_le_joinMoved`, `joinMoved_least`), so it
+over-approximates every path and loses nothing the
+order can express — the lattice merge of Kildall
+(POPL 1973) and Cousot & Cousot (POPL 1977), over the
+moved discipline of Oxide (arXiv:1903.00982);
+alternative order and nested joins do not change the
+merged state (`joinMoved_append_equiv`,
+`joinMoved_nested_equiv`); a place is usable after
+the join exactly when usable at entry and at every
+reachable end (`placeUsable_joinMoved_iff`); and if
+every alternative always returns, the join is the
+entry state, so moves on non-fall-through paths do
+not poison later code (`ifJoin_all_return_equiv`,
+`loopJoin_returning_equiv`).  Integrated with the
+diagnostic machine, `branch_join_read_iff` states
+that reading a binding after a branch join is
+accepted exactly when it was live at entry and no
+fall-through alternative moved it, and
+`branch_join_read_moved` names the rejection XP3001.
+
+One precision limit is a theorem, not folklore: a
+binding moved at entry stays moved after the join
+even if every alternative reinitialises it
+(`entry_moved_ifJoin_moved`,
+`branch_join_read_entry_moved`), because restoring
+the entry state before folding the ends in makes the
+merge monotone in the entry facts.  Resurrection
+needs a straight-line reinitialisation after the
+join.  `tests/formal/check_join_linkage.py` (run by
+`make check-formal`) pins twenty generated shapes —
+move in one/both/no arm, reinitialised arms,
+moved-before-branch, returning arms, `elif`, nested
+arms, `while`/`for` body ends, partial-move places,
+`probe` arms, a borrow invalidated in one arm —
+against the real C++ analyser, exact codes in order,
+with a flipped-expectation self-test.
+
+Honest scope: `alwaysReturns` is a boolean input;
+the C++ `stmt_always_returns` recursion over blocks,
+`if`, `probe` and `panic` calls is not mechanized.
+Borrow liveness, loan origins, scopes and shadowing
+stay in their earlier cores, and the linkage is a
+corpus differential over the twenty shapes, not a
+refinement proof over all programs.  Not a
+whole-language or Rust-level claim; the limitations
+section stays, no `sorry`.
+
 ## Parser progress ∀-theorem
 
 `parser_progress` states the no-stuck-parser property for
@@ -2997,6 +3074,13 @@ limitations stays, no `sorry`.
   register-copy facts, and the dead-assignment core its
   backward form (liveness, union at merges), in their own
   form, no code copied.
+- Cousot & Cousot, "Abstract Interpretation: A Unified
+  Lattice Model for Static Analysis of Programs by
+  Construction or Approximation of Fixpoints", *POPL* 1977
+  — the join as least upper bound of path states; the
+  analyser-join core mechanizes that merge for
+  moved/invalidated/places facts in its own form, no
+  code copied.
 - Sagiv, Reps & Horwitz, "Precise Interprocedural Dataflow
   Analysis via Graph Reachability", *POPL* 1995 —
   copy-constant propagation interpreting `x := y` (and
