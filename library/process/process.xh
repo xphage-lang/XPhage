@@ -1,0 +1,289 @@
+// process -- subprocesses with an argv vector, written in XPhage
+//
+//     ~link "process"
+//
+// Why this module exists beside `os`: os_exec / os_capture take a
+// SHELL STRING. That is fine for a one-liner and wrong for a
+// program that drives other programs (a compiler driver invoking
+// its linker, a build tool invoking a compiler): every argument
+// must be shell-quoted by hand, a path with a space or a quote in
+// it is an injection bug waiting to happen, stdin cannot be fed,
+// stderr cannot be captured separately from stdout, a missing
+// program is indistinguishable from one that exited 127, and
+// there is no handle to wait on, poll, or kill. This module is
+// the argv form (the Rust std::process / Python subprocess
+// model):
+//
+//   * proc_run(argv) / proc_run_stdin(argv, data) /
+//     proc_run_timeout(argv, data, ms) -- spawn, feed stdin,
+//     capture stdout AND stderr separately and exactly, wait.
+//     The result is ProcResult { code, stdout, stderr,
+//     timed_out }. A program that ran and exited non-zero (or
+//     died by a signal: code is -N) is Ok with that code; only a
+//     program that could not be spawned at all is Err -- and a
+//     missing program is Err(not_found), reported by the child
+//     through an error pipe, never a fake exit code.
+//   * proc_spawn(argv) -> Child, then proc_communicate(child,
+//     data) for the same capture, or proc_wait(child) to wait
+//     discarding output, proc_try_wait(child) -> Option<int> to
+//     poll, and proc_kill(child, signal) to signal it. This is
+//     the timeout / supervision shape: spawn, poll, kill, wait.
+//
+// Conventions
+//   * argv[0] is the program. A name without '/' is searched on
+//     PATH (execvp); a name with '/' is used as given. No shell
+//     is involved at any point: arguments reach the program
+//     exactly as written, spaces and quotes included. (To run a
+//     shell line on purpose, spawn ["sh", "-c", line] yourself,
+//     or use os_exec.)
+//   * The child inherits this process's environment and (unless
+//     the *_in form gives a working directory) its cwd. Set
+//     variables with os_env_set before spawning to pass them on.
+//     There is no per-child environment map yet.
+//   * stdin is a pipe fed from the given str (binary-safe:
+//     embedded NUL bytes are written), then closed. stdout and
+//     stderr are pipes captured exactly as written, binary-safe,
+//     nothing stripped. Feeding and draining happen concurrently
+//     (poll), so a child that fills its stdout pipe while still
+//     reading stdin cannot deadlock the parent.
+//   * code is the exit status (>= 0), or -N when the child was
+//     killed by signal N (POSIX), matching os_capture.
+//   * proc_run_timeout kills the child with SIGKILL when the
+//     deadline passes and returns Ok with timed_out == true and
+//     whatever partial output was captured. A timeout <= 0 means
+//     no deadline (same as proc_run_stdin).
+//   * A Child must be finished with proc_communicate or
+//     proc_wait exactly once; both consume the handle. Using a
+//     consumed (or forged) handle panics by name, like task
+//     handles. proc_try_wait does not consume: once it reports
+//     Some(code) the status is cached and proc_wait returns the
+//     same code. Dropping a Child without waiting leaks the
+//     handle slot and leaves a zombie when the child exits --
+//     there is deliberately no proc_free that would silently
+//     abandon a running child.
+//   * proc_try_wait does not drain the pipes: a child writing
+//     more than a pipe buffer (~64 KiB) blocks until somebody
+//     communicates. Poll-and-kill supervision is for children
+//     whose output is small or irrelevant; use
+//     proc_run_timeout when the output matters.
+//   * proc_kill returns Ok(true) when the signal was sent,
+//     Ok(false) when the child had already exited (nothing to
+//     signal -- idempotent, like os_env_remove). Signal numbers
+//     are the POSIX ones; PROC_SIG_* name the common four.
+//
+// Platform: POSIX (Linux, macOS, the BSDs, Android) via
+// fork/execvp in the xprt runtime. Windows and WASI have no
+// implementation yet: every spawn returns Err(other) naming the
+// platform instead of pretending -- os_exec/os_capture remain
+// the shell-string form there. Signal numbers and the -N code
+// convention are POSIX concepts.
+//
+// The only native code is the xprt_proc_* primitives in xprt
+// (fork/execvp, pipes, poll, waitpid, kill); everything above
+// them is ordinary XPhage in this file, on top of `io` (the
+// shared IoError) and `string`.
+
+~link "core"
+~link "io"
+~link "string"
+
+// ============================================================ types
+
+// The outcome of a finished child: exit code (or -N on signal
+// death), everything it wrote to stdout and to stderr exactly as
+// written, and whether proc_run_timeout had to kill it.
+forge ProcResult {
+    code: int
+    stdout: str
+    stderr: str
+    timed_out: bool
+}
+
+// A running (or exited-but-unwaited) child. `handle` is the
+// generation-checked runtime handle; `pid` is the OS process id
+// (also proc_pid(child)). Fields are visible (no field privacy
+// yet): forging a handle gains nothing, a stale or invented one
+// panics by name at the next call.
+forge Child {
+    handle: int
+    pid: int
+}
+
+atom PROC_SIG_HUP: int = 1
+atom PROC_SIG_INT: int = 2
+atom PROC_SIG_KILL: int = 9
+atom PROC_SIG_TERM: int = 15
+
+// ============================================================ native primitives
+// Implementation detail, not public API. argv is staged through
+// a thread-local builder (clear, push each element, spawn);
+// spawn returns a handle (> 0) or -kind. communicate returns 0
+// and lands stdout in the shared result slot, stderr in the
+// proc stderr slot, the code in xprt_proc_code() and the timeout
+// flag in xprt_proc_timed_out(). wait returns the code directly
+// (>= 0 exit, -N signal) or -1000-kind on failure -- the offset
+// keeps a signal code unambiguous. try_wait returns the same
+// code space, or the sentinel 2147483647 while still running.
+
+extern "C" {
+    pulse xprt_proc_argv_clear() -> void
+    pulse xprt_proc_argv_push(arg: str) -> void
+    pulse xprt_proc_spawn(cwd: str) -> int
+    pulse xprt_proc_pid(handle: int) -> int
+    pulse xprt_proc_communicate(handle: int, data: str, len: int, timeout_ms: int) -> int
+    pulse xprt_proc_wait(handle: int) -> int
+    pulse xprt_proc_try_wait(handle: int) -> int
+    pulse xprt_proc_kill(handle: int, signal: int) -> int
+    pulse xprt_proc_code() -> int
+    pulse xprt_proc_timed_out() -> int
+    pulse xprt_proc_stderr() -> str
+    pulse xprt_proc_stderr_len() -> int
+    pulse xprt_proc_stderr_byte(i: int) -> int
+    pulse xprt_byte_str(v: int) -> str
+}
+
+// The stderr slot as an exact-bytes str (embedded NULs kept),
+// the mirror of io's iox_result_str for the second slot.
+pulse procx_stderr_str() -> str {
+    atom raw = xprt_proc_stderr()
+    atom n = xprt_proc_stderr_len()
+    if raw.len() == n { return raw }
+    shadow out = ""
+    shadow i = 0
+    while i < n {
+        atom b = xprt_proc_stderr_byte(i)
+        if b == 0 {
+            out = out + char_to_str(cast(0, char))
+        } else {
+            out = out + xprt_byte_str(b)
+        }
+        i += 1
+    }
+    return out
+}
+
+pulse procx_spawn(argv: ref Vec<str>, cwd: str) -> Result<Child, IoError> {
+    if argv.len() == 0 {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, "proc_spawn: empty argv"))
+    }
+    if argv.get(0).len() == 0 {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, "proc_spawn: empty program name"))
+    }
+    xprt_proc_argv_clear()
+    for i in 0..argv.len() {
+        xprt_proc_argv_push(argv.get(i))
+    }
+    atom h = xprt_proc_spawn(cwd)
+    if h < 0 {
+        return Result.Err(iox_fail(0 - h, argv.get(0)))
+    }
+    return Result.Ok(spawn Child { handle: h, pid: xprt_proc_pid(h) })
+}
+
+// ============================================================ spawn / supervise
+
+// Spawn argv[0] with argv as its argument vector (PATH search
+// when argv[0] has no '/'), stdin/stdout/stderr as pipes, in
+// this process's working directory. Err(not_found) when the
+// program does not exist; the child is running when this
+// returns Ok.
+pulse proc_spawn(argv: Vec<str>) -> Result<Child, IoError> {
+    return procx_spawn(argv, "")
+}
+
+// proc_spawn in a given working directory. A missing directory
+// is Err(not_found) from the child, like a missing program.
+pulse proc_spawn_in(argv: Vec<str>, cwd: str) -> Result<Child, IoError> {
+    return procx_spawn(argv, cwd)
+}
+
+pulse proc_pid(child: Child) -> int {
+    return child.pid
+}
+
+// Feed `data` to the child's stdin, close it, capture stdout
+// and stderr exactly, and wait for exit. Consumes the child.
+// timeout_ms <= 0 waits forever; a positive deadline kills the
+// child with SIGKILL on expiry and reports timed_out.
+pulse proc_communicate_timeout(child: Child, data: str, timeout_ms: int) -> Result<ProcResult, IoError> {
+    atom st = xprt_proc_communicate(child.handle, data, data.len(), timeout_ms)
+    if st != 0 {
+        return Result.Err(iox_fail(st, "proc_communicate"))
+    }
+    atom out = iox_result_str()
+    atom err = procx_stderr_str()
+    return Result.Ok(spawn ProcResult {
+        code: xprt_proc_code(),
+        stdout: out,
+        stderr: err,
+        timed_out: xprt_proc_timed_out() == 1
+    })
+}
+
+pulse proc_communicate(child: Child, data: str) -> Result<ProcResult, IoError> {
+    return proc_communicate_timeout(child, data, 0)
+}
+
+// Wait for the child to exit, discarding its output (stdin is
+// closed immediately; stdout/stderr are drained so a chatty
+// child cannot block on a full pipe). Returns the exit code,
+// or -N on signal death. Consumes the child.
+pulse proc_wait(child: Child) -> Result<int, IoError> {
+    atom rc = xprt_proc_wait(child.handle)
+    if rc <= -1000 {
+        return Result.Err(iox_fail(0 - 1000 - rc, "proc_wait"))
+    }
+    return Result.Ok(rc)
+}
+
+// Poll: None while the child is still running, Some(code) once
+// it has exited (the status is cached; proc_wait afterwards
+// returns the same code). Does not drain the pipes -- see the
+// module header.
+pulse proc_try_wait(child: Child) -> Option<int> {
+    atom rc = xprt_proc_try_wait(child.handle)
+    if rc == 2147483647 { return Option.None }
+    return Option.Some(rc)
+}
+
+// Send a POSIX signal (PROC_SIG_* or a raw number 1..64).
+// Ok(true) when sent, Ok(false) when the child had already
+// exited. The child still has to be waited on afterwards.
+pulse proc_kill(child: Child, signal: int) -> Result<bool, IoError> {
+    if signal < 1 || signal > 64 {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"proc_kill: bad signal {signal}"))
+    }
+    atom rc = xprt_proc_kill(child.handle, signal)
+    if rc < 0 {
+        return Result.Err(iox_fail(0 - rc, "proc_kill"))
+    }
+    return Result.Ok(rc == 1)
+}
+
+// ============================================================ run to completion
+
+// Spawn, feed stdin, capture stdout+stderr, wait -- the whole
+// lifecycle in one call, in a given working directory ("" keeps
+// this process's cwd) with an optional deadline (<= 0: none).
+pulse proc_run_full(argv: Vec<str>, data: str, cwd: str, timeout_ms: int) -> Result<ProcResult, IoError> {
+    probe procx_spawn(argv, cwd) {
+        diverge Result.Ok(child) -> { return proc_communicate_timeout(child, data, timeout_ms) }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+}
+
+pulse proc_run(argv: Vec<str>) -> Result<ProcResult, IoError> {
+    return proc_run_full(argv, "", "", 0)
+}
+
+pulse proc_run_stdin(argv: Vec<str>, data: str) -> Result<ProcResult, IoError> {
+    return proc_run_full(argv, data, "", 0)
+}
+
+pulse proc_run_in(argv: Vec<str>, data: str, cwd: str) -> Result<ProcResult, IoError> {
+    return proc_run_full(argv, data, cwd, 0)
+}
+
+pulse proc_run_timeout(argv: Vec<str>, data: str, timeout_ms: int) -> Result<ProcResult, IoError> {
+    return proc_run_full(argv, data, "", timeout_ms)
+}

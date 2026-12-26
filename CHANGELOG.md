@@ -60,6 +60,31 @@ of the release notes, not an afterthought.
   Maranget, *Proc. ACM SIGPLAN Workshop on ML*, 2008;
   The Rust Reference, "Patterns" and "`match`
   expressions"; ECMA-262, §14.15.
+- Stdlib: new `process` module (`~link "process"`) — argv
+  subprocesses with no shell, the form a compiler driver needs
+  and `os_exec`/`os_capture` shell strings cannot give:
+  `proc_run`/`proc_run_stdin`/`proc_run_in`/`proc_run_timeout`
+  return `Result<ProcResult, IoError>` (exit code, or `-N` on
+  signal death; stdout and stderr captured separately and
+  exactly, binary-safe; `timed_out` flag when the deadline
+  SIGKILLs the child), and `proc_spawn` -> `Child` with
+  `proc_communicate` (stdin fed while stdout/stderr drain
+  concurrently via poll, so a full pipe cannot deadlock),
+  `proc_wait`, `proc_try_wait` (status cached), `proc_kill`
+  (`Ok(false)` when already exited) and `PROC_SIG_*`
+  constants. Arguments reach the program exactly as written —
+  spaces, quotes and `$` uninterpreted — and a missing program
+  is `Err(not_found)` at spawn, reported by the child through
+  an error pipe, never a fake exit 127. Handles are
+  generation-checked (consumed/forged panics by name), the
+  same XPhage source runs on transpiler/XIL/LLVM over
+  fork/execvp primitives in xprt, and the golden suite checks
+  exact values on all three backends. Honest limits: POSIX
+  only (Windows/WASI spawn returns `Err(other)` naming the
+  platform; the `os` shell forms remain there), no per-child
+  environment map (inherits — set with `os_env_set` first),
+  no process-group kill, no streaming pipe API, and dropping
+  a `Child` without waiting leaks the handle slot.
 
 - Formal core: parser declaration/block ∀-theorem — a
   new `ParserDeclBlock` model mechanizes the generic

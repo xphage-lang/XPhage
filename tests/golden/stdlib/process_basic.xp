@@ -1,0 +1,172 @@
+~link "process"
+~link "os"
+
+// process: argv subprocesses (no shell), stdin feed, separate
+// stdout/stderr capture, spawn/wait/try_wait/kill, timeout.
+// Children are /bin/sh -c scripts and coreutils reached through
+// PATH, so every expected value is exact on POSIX. Timing is
+// never asserted: try_wait on a fresh `exec sleep` is None by
+// construction, and the timeout child sleeps far past its
+// deadline.
+
+pulse argv1(a: str) -> Vec<str> {
+    atom v: Vec<str> = spawn Vec<str> { }
+    v.push(a)
+    return v
+}
+pulse argv2(a: str, b: str) -> Vec<str> {
+    atom v = argv1(a)
+    v.push(b)
+    return v
+}
+pulse argv3(a: str, b: str, c: str) -> Vec<str> {
+    atom v = argv2(a, b)
+    v.push(c)
+    return v
+}
+pulse argv5(a: str, b: str, c: str, d: str, e: str) -> Vec<str> {
+    atom v = argv3(a, b, c)
+    v.push(d)
+    v.push(e)
+    return v
+}
+
+pulse show(label: str, r: Result<ProcResult, IoError>) {
+    probe r {
+        diverge Result.Ok(p) -> beam f"{label} code {p.code} out [{p.stdout}] err [{p.stderr}] timeout {p.timed_out}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+
+pulse poll_exit(child: Child) -> int {
+    shadow i = 0
+    while i < 500 {
+        probe proc_try_wait(child) {
+            diverge Option.Some(code) -> { return code }
+            diverge Option.None -> { os_sleep(10) }
+        }
+        i += 1
+    }
+    return -999
+}
+
+pulse main() {
+    // argv reaches the program exactly: spaces preserved, no
+    // shell quoting, no trailing newline added or stripped.
+    show("printf", proc_run(argv3("printf", "hello %s!", "a b")))
+    show("quote_arg", proc_run(argv5("sh", "-c", "printf '[%s]' \"$1\"", "sh", "a b\"c$d;e")))
+    // stdin feed, exact round-trip; empty stdin is immediate EOF.
+    show("cat", proc_run_stdin(argv1("cat"), "line1\nline2"))
+    show("cat_eof", proc_run(argv1("cat")))
+    // stdout and stderr captured separately, exit code reported.
+    show("streams", proc_run(argv3("sh", "-c", "printf out; printf err >&2; exit 3")))
+    // Signal death is Ok with code -N.
+    show("sigterm_self", proc_run(argv3("sh", "-c", "kill -TERM $$")))
+    // A missing program is Err(not_found) at spawn, not exit 127.
+    show("missing", proc_run(argv1("xphage_no_such_program_zz")))
+    show("missing_path", proc_run(argv1("/no/such/dir/program_zz")))
+    // Empty argv / empty program name are invalid_input.
+    atom empty: Vec<str> = spawn Vec<str> { }
+    show("empty_argv", proc_run(empty))
+    show("empty_prog", proc_run(argv1("")))
+    // Working directory.
+    show("cwd_root", proc_run_in(argv1("pwd"), "", "/"))
+    show("cwd_missing", proc_run_in(argv1("pwd"), "", "/no/such/dir_zz"))
+    // Environment is inherited (set before spawn).
+    probe os_env_set("XP_PROC_GOLDEN", "inherited-value") {
+        diverge Result.Ok(v) -> beam f"env_set {v}"
+        diverge Result.Err(e) -> beam f"env_set err {e.kind}"
+    }
+    show("env", proc_run(argv3("sh", "-c", "printf %s \"$XP_PROC_GOLDEN\"")))
+    // Binary-safe both ways: NUL bytes in stdin and stdout.
+    atom nul = char_to_str(cast(0, char))
+    atom bindata = "a" + nul + "b"
+    probe proc_run_stdin(argv1("cat"), bindata) {
+        diverge Result.Ok(p) -> beam f"binary_stdin code {p.code} len {p.stdout.len()} same {p.stdout == bindata}"
+        diverge Result.Err(e) -> beam f"binary_stdin err {e.kind}"
+    }
+    probe proc_run(argv3("sh", "-c", "printf 'x\\000y'")) {
+        diverge Result.Ok(p) -> beam f"binary_stdout code {p.code} len {p.stdout.len()}"
+        diverge Result.Err(e) -> beam f"binary_stdout err {e.kind}"
+    }
+    // Large output cannot deadlock on a full pipe, and a large
+    // stdin is fed while stdout is drained.
+    probe proc_run(argv3("sh", "-c", "head -c 200000 /dev/zero | tr '\\000' 'x'")) {
+        diverge Result.Ok(p) -> beam f"big_stdout code {p.code} len {p.stdout.len()}"
+        diverge Result.Err(e) -> beam f"big_stdout err {e.kind}"
+    }
+    atom big_in = str_repeat("0123456789", 20000)
+    probe proc_run_stdin(argv1("cat"), big_in) {
+        diverge Result.Ok(p) -> beam f"big_cat code {p.code} len {p.stdout.len()} same {p.stdout == big_in}"
+        diverge Result.Err(e) -> beam f"big_cat err {e.kind}"
+    }
+    probe proc_run(argv3("sh", "-c", "head -c 100000 /dev/zero | tr '\\000' 'o'; head -c 100000 /dev/zero | tr '\\000' 'e' >&2")) {
+        diverge Result.Ok(p) -> beam f"big_both code {p.code} out_len {p.stdout.len()} err_len {p.stderr.len()}"
+        diverge Result.Err(e) -> beam f"big_both err {e.kind}"
+    }
+    // Timeout: deadline kills with SIGKILL, partial result is Ok.
+    show("timeout", proc_run_timeout(argv3("sh", "-c", "printf started; exec sleep 5"), "", 100))
+    show("no_timeout", proc_run_timeout(argv3("sh", "-c", "printf quick"), "", 10000))
+
+    // Spawn + poll + kill + wait (supervision shape).
+    probe proc_spawn(argv3("sh", "-c", "exec sleep 5")) {
+        diverge Result.Ok(child) -> {
+            beam f"spawn pid_positive {proc_pid(child) > 0}"
+            probe proc_try_wait(child) {
+                diverge Option.Some(code) -> beam f"try_wait_early some {code}"
+                diverge Option.None -> beam "try_wait_early none"
+            }
+            probe proc_kill(child, PROC_SIG_TERM) {
+                diverge Result.Ok(sent) -> beam f"kill_term sent {sent}"
+                diverge Result.Err(e) -> beam f"kill_term err {e.kind}"
+            }
+            probe proc_wait(child) {
+                diverge Result.Ok(code) -> beam f"wait_killed code {code}"
+                diverge Result.Err(e) -> beam f"wait_killed err {e.kind}"
+            }
+        }
+        diverge Result.Err(e) -> beam f"spawn err {e.kind}"
+    }
+    // try_wait caches the status; kill after exit is Ok(false);
+    // wait afterwards returns the same code.
+    probe proc_spawn(argv3("sh", "-c", "exit 7")) {
+        diverge Result.Ok(child) -> {
+            beam f"poll_exit {poll_exit(child)}"
+            probe proc_kill(child, PROC_SIG_TERM) {
+                diverge Result.Ok(sent) -> beam f"kill_exited sent {sent}"
+                diverge Result.Err(e) -> beam f"kill_exited err {e.kind}"
+            }
+            probe proc_wait(child) {
+                diverge Result.Ok(code) -> beam f"wait_cached code {code}"
+                diverge Result.Err(e) -> beam f"wait_cached err {e.kind}"
+            }
+        }
+        diverge Result.Err(e) -> beam f"spawn7 err {e.kind}"
+    }
+    // communicate after try_wait still captures the output.
+    probe proc_spawn(argv3("printf", "kept %s", "output")) {
+        diverge Result.Ok(child) -> {
+            beam f"poll_printf {poll_exit(child)}"
+            show("communicate_after_poll", proc_communicate(child, ""))
+        }
+        diverge Result.Err(e) -> beam f"spawn_printf err {e.kind}"
+    }
+    // Bad signal numbers are invalid_input, child unaffected.
+    probe proc_spawn(argv3("sh", "-c", "exec sleep 5")) {
+        diverge Result.Ok(child) -> {
+            probe proc_kill(child, 0) {
+                diverge Result.Ok(sent) -> beam f"kill_sig0 sent {sent}"
+                diverge Result.Err(e) -> beam f"kill_sig0 err {e.kind} {io_error_kind_name(e.kind)}"
+            }
+            probe proc_kill(child, PROC_SIG_KILL) {
+                diverge Result.Ok(sent) -> beam f"kill_sigkill sent {sent}"
+                diverge Result.Err(e) -> beam f"kill_sigkill err {e.kind}"
+            }
+            probe proc_wait(child) {
+                diverge Result.Ok(code) -> beam f"wait_sigkill code {code}"
+                diverge Result.Err(e) -> beam f"wait_sigkill err {e.kind}"
+            }
+        }
+        diverge Result.Err(e) -> beam f"spawn_kill err {e.kind}"
+    }
+}

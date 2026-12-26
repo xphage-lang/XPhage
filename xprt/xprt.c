@@ -4053,6 +4053,462 @@ const char* xprt_sys_read_line(const char* prompt) {
     return xprt_fs_result();
 }
 
+
+// ─────────────────────────────────────────────────────────────
+// PROC primitives (process stdlib module): argv subprocesses.
+//
+// The argv counterpart of the shell-string xprt_sys_exec /
+// xprt_sys_capture above: fork/execvp with stdin/stdout/stderr
+// pipes, no shell anywhere. Contract (see library/process):
+//   * argv is staged in a thread-local builder (clear/push),
+//     then xprt_proc_spawn(cwd) returns a generation-checked
+//     handle (> 0) or -kind. A child that cannot exec (missing
+//     program, missing cwd, permission) reports its errno back
+//     through a CLOEXEC error pipe, so spawn failure is a real
+//     Err(not_found / permission_denied) at spawn time -- never
+//     a fake exit code 127 discovered at wait time.
+//   * xprt_proc_communicate(handle, data, len, timeout_ms)
+//     feeds stdin and drains stdout+stderr concurrently (poll,
+//     nonblocking fds), so neither direction can deadlock on a
+//     full pipe. stdout lands in the shared result slot, stderr
+//     in the proc stderr slot below (both binary-safe, read back
+//     immediately like every other slot), the exit code in
+//     xprt_proc_code() (>= 0 status, -N signal death) and the
+//     deadline flag in xprt_proc_timed_out(). A positive
+//     timeout SIGKILLs the child at the deadline; partial
+//     output is still returned. Consumes the handle.
+//   * xprt_proc_wait(handle) closes stdin, drains and discards
+//     output, reaps, and returns the code directly; failure is
+//     -1000-kind so a signal code (-N) stays unambiguous.
+//     xprt_proc_try_wait(handle) is the nonblocking poll: the
+//     sentinel INT32_MAX while running, otherwise the code,
+//     cached so a later wait/communicate still works (and
+//     communicate after try_wait still captures the output --
+//     the pipes stay open until a consuming call).
+//   * xprt_proc_kill(handle, sig): 1 sent, 0 already exited,
+//     -kind on failure. The child must still be waited on.
+//   * A consumed/forged handle panics by name (task-handle
+//     discipline), never aliases a later child: handles encode
+//     (generation << 32) | (slot + 1) and consuming bumps the
+//     generation. The table is mutex-guarded; one Child used
+//     from two tasks at once is the program's race, like one
+//     socket handle.
+//   * POSIX only (Linux/macOS/BSD/Android). Windows and WASI
+//     spawn returns -8 (other) naming the platform; the shell
+//     forms above remain available there.
+// ─────────────────────────────────────────────────────────────
+#if !defined(_WIN32) && !defined(__wasi__)
+#include <poll.h>
+#include <signal.h>
+
+#define XP_PROC_SLOTS 64
+#define XP_PROC_RUNNING 2147483647LL
+typedef struct {
+    int64_t gen;
+    int in_use;
+    pid_t pid;
+    int fd_in, fd_out, fd_err;
+    int exited;
+    int64_t code;
+} XpProcSlot;
+static XpProcSlot xp_proc_slots[XP_PROC_SLOTS];
+static xp_mutex_t xp_proc_mutex = XP_MUTEX_INIT;
+
+static XP_TLS char** xp_proc_argv = NULL;
+static XP_TLS size_t xp_proc_argc = 0;
+static XP_TLS size_t xp_proc_argv_cap = 0;
+static XP_TLS char*  xp_proc_stderr_buf = NULL;
+static XP_TLS size_t xp_proc_stderr_cap = 0;
+static XP_TLS size_t xp_proc_stderr_len = 0;
+static XP_TLS int64_t xp_proc_code_tls = 0;
+static XP_TLS int64_t xp_proc_timed_out_tls = 0;
+
+void xprt_proc_argv_clear(void) {
+    for (size_t i = 0; i < xp_proc_argc; i++) free(xp_proc_argv[i]);
+    xp_proc_argc = 0;
+}
+void xprt_proc_argv_push(const char* arg) {
+    if (xp_proc_argc + 2 > xp_proc_argv_cap) {
+        size_t cap = xp_proc_argv_cap ? xp_proc_argv_cap * 2 : 16;
+        char** nb = (char**)realloc(xp_proc_argv, cap * sizeof(char*));
+        if (!nb) return;
+        xp_proc_argv = nb; xp_proc_argv_cap = cap;
+    }
+    xp_proc_argv[xp_proc_argc] = strdup(arg ? arg : "");
+    xp_proc_argc++;
+    xp_proc_argv[xp_proc_argc] = NULL;
+}
+
+static int64_t xp_proc_decode(int status) {
+    if (WIFEXITED(status)) return (int64_t)WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return -(int64_t)WTERMSIG(status);
+    return -1;
+}
+static void xp_proc_panic(const char* op) {
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+             "%s: child handle already consumed or invalid", op);
+    xprt_panic(xprt_str_new(buf));
+}
+/* Resolve a handle to its slot under the table mutex. The
+ * caller keeps the mutex only for the lookup; the slot's fds
+ * and pid are then used unlocked (one Child, one task at a
+ * time -- see the contract above). Consuming calls release the
+ * slot with xp_proc_release() when done. */
+static XpProcSlot* xp_proc_lookup(int64_t handle, const char* op) {
+    int64_t slot = (handle & 0xffffffffLL) - 1;
+    int64_t gen = handle >> 32;
+    XpProcSlot* s = NULL;
+    xp_mutex_lock(&xp_proc_mutex);
+    if (slot >= 0 && slot < XP_PROC_SLOTS) {
+        XpProcSlot* c = &xp_proc_slots[slot];
+        if (c->in_use && c->gen == gen) s = c;
+    }
+    xp_mutex_unlock(&xp_proc_mutex);
+    if (!s) xp_proc_panic(op);
+    return s;
+}
+static void xp_proc_release(XpProcSlot* s) {
+    xp_mutex_lock(&xp_proc_mutex);
+    if (s->fd_in >= 0) close(s->fd_in);
+    if (s->fd_out >= 0) close(s->fd_out);
+    if (s->fd_err >= 0) close(s->fd_err);
+    s->fd_in = s->fd_out = s->fd_err = -1;
+    s->in_use = 0;
+    s->gen++;
+    xp_mutex_unlock(&xp_proc_mutex);
+}
+static int xp_proc_pipe(int fds[2]) {
+    if (pipe(fds) != 0) return -1;
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    return 0;
+}
+
+int64_t xprt_proc_spawn(const char* cwd) {
+    if (xp_proc_argc == 0 || !xp_proc_argv[0] || !xp_proc_argv[0][0]) {
+        snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf), "empty argv");
+        xp_last_kind = 7;
+        return -7;
+    }
+    int in_p[2], out_p[2], err_p[2], x_p[2];
+    if (xp_proc_pipe(in_p) || xp_proc_pipe(out_p) ||
+        xp_proc_pipe(err_p) || xp_proc_pipe(x_p)) {
+        int64_t k = xp_fail();
+        return -k;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        int64_t k = xp_fail();
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        close(err_p[0]); close(err_p[1]); close(x_p[0]); close(x_p[1]);
+        return -k;
+    }
+    if (pid == 0) {
+        /* Child: async-signal-safe calls only until exec. The
+         * error pipe reports chdir/exec errno to the parent;
+         * on a successful exec its CLOEXEC write end closes and
+         * the parent reads EOF. */
+        signal(SIGPIPE, SIG_DFL);
+        dup2(in_p[0], 0);
+        dup2(out_p[1], 1);
+        dup2(err_p[1], 2);
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        close(err_p[0]); close(err_p[1]); close(x_p[0]);
+        if (cwd && cwd[0] && chdir(cwd) != 0) {
+            int e = errno; (void)!write(x_p[1], &e, sizeof(e));
+            _exit(127);
+        }
+        execvp(xp_proc_argv[0], xp_proc_argv);
+        int e = errno; (void)!write(x_p[1], &e, sizeof(e));
+        _exit(127);
+    }
+    close(in_p[0]); close(out_p[1]); close(err_p[1]); close(x_p[1]);
+    int child_errno = 0;
+    size_t got = 0;
+    char* dst = (char*)&child_errno;
+    while (got < sizeof(child_errno)) {
+        ssize_t n = read(x_p[0], dst + got, sizeof(child_errno) - got);
+        if (n == 0) break;
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        got += (size_t)n;
+    }
+    close(x_p[0]);
+    if (got == sizeof(child_errno)) {
+        int status;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        close(in_p[1]); close(out_p[0]); close(err_p[0]);
+        errno = child_errno;
+        return -xp_fail();
+    }
+    xp_mutex_lock(&xp_proc_mutex);
+    XpProcSlot* s = NULL;
+    int64_t slot_idx = -1;
+    for (int i = 0; i < XP_PROC_SLOTS; i++) {
+        if (!xp_proc_slots[i].in_use) {
+            s = &xp_proc_slots[i]; slot_idx = i; break;
+        }
+    }
+    if (s) {
+        if (s->gen == 0) s->gen = 1;
+        s->in_use = 1; s->pid = pid;
+        s->fd_in = in_p[1]; s->fd_out = out_p[0]; s->fd_err = err_p[0];
+        s->exited = 0; s->code = 0;
+    }
+    xp_mutex_unlock(&xp_proc_mutex);
+    if (!s) {
+        kill(pid, SIGKILL);
+        int status;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        close(in_p[1]); close(out_p[0]); close(err_p[0]);
+        snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf),
+                 "too many live children (64): wait on some first");
+        xp_last_kind = 8;
+        return -8;
+    }
+    return (s->gen << 32) | (slot_idx + 1);
+}
+
+int64_t xprt_proc_pid(int64_t handle) {
+    return (int64_t)xp_proc_lookup(handle, "proc_pid")->pid;
+}
+int64_t xprt_proc_code(void) { return xp_proc_code_tls; }
+int64_t xprt_proc_timed_out(void) { return xp_proc_timed_out_tls; }
+const char* xprt_proc_stderr(void) {
+    return xp_proc_stderr_buf ? xp_proc_stderr_buf : "";
+}
+int64_t xprt_proc_stderr_len(void) { return (int64_t)xp_proc_stderr_len; }
+int64_t xprt_proc_stderr_byte(int64_t i) {
+    if (!xp_proc_stderr_buf || i < 0 || (size_t)i >= xp_proc_stderr_len)
+        return -1;
+    return (int64_t)(unsigned char)xp_proc_stderr_buf[i];
+}
+static void xp_proc_stderr_setn(const char* s, size_t n) {
+    if (xp_proc_stderr_cap < n + 1) {
+        size_t cap = n + 64;
+        char* nb = (char*)realloc(xp_proc_stderr_buf, cap);
+        if (!nb) { xp_proc_stderr_buf = NULL; xp_proc_stderr_cap = 0; return; }
+        xp_proc_stderr_buf = nb; xp_proc_stderr_cap = cap;
+    }
+    memcpy(xp_proc_stderr_buf, s, n);
+    xp_proc_stderr_buf[n] = '\0';
+    xp_proc_stderr_len = n;
+}
+
+static int64_t xp_proc_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+typedef struct { char* buf; size_t len; size_t cap; } XpProcBuf;
+static void xp_proc_buf_add(XpProcBuf* b, const char* p, size_t n) {
+    if (b->len + n > b->cap) {
+        size_t cap = b->cap ? b->cap : 8192;
+        while (cap < b->len + n) cap *= 2;
+        char* nb = (char*)realloc(b->buf, cap);
+        if (!nb) return;
+        b->buf = nb; b->cap = cap;
+    }
+    memcpy(b->buf + b->len, p, n);
+    b->len += n;
+}
+static void xp_proc_set_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+/* The communicate engine, shared by communicate (keep output)
+ * and wait (discard). Always consumes the slot and reaps the
+ * child, even on error, so no zombie or fd leaks on any path.
+ * Returns 0 with code/timed_out in the TLS slots, or a kind. */
+static int64_t xp_proc_communicate_impl(XpProcSlot* s, const char* data,
+                                        int64_t len, int64_t timeout_ms,
+                                        int keep) {
+    XpProcBuf out = { NULL, 0, 0 }, err = { NULL, 0, 0 };
+    size_t written = 0;
+    size_t total = (data && len > 0) ? (size_t)len : 0;
+    int in_open = s->fd_in >= 0, out_open = s->fd_out >= 0,
+        err_open = s->fd_err >= 0;
+    int timed_out = 0;
+    int64_t deadline = timeout_ms > 0 ? xp_proc_now_ms() + timeout_ms : -1;
+    int64_t fail_kind = 0;
+
+    if (in_open) xp_proc_set_nonblock(s->fd_in);
+    if (out_open) xp_proc_set_nonblock(s->fd_out);
+    if (err_open) xp_proc_set_nonblock(s->fd_err);
+    if (total == 0 && in_open) {
+        close(s->fd_in); s->fd_in = -1; in_open = 0;
+    }
+    /* A child that exits before reading stdin must give EPIPE,
+     * not kill the parent with SIGPIPE. Restored afterwards. */
+    void (*old_pipe)(int) = signal(SIGPIPE, SIG_IGN);
+
+    while (!s->exited || out_open || err_open) {
+        if (!s->exited) {
+            int status;
+            pid_t r = waitpid(s->pid, &status, WNOHANG);
+            if (r == s->pid) {
+                s->exited = 1; s->code = xp_proc_decode(status);
+                if (in_open) { close(s->fd_in); s->fd_in = -1; in_open = 0; }
+            } else if (r < 0 && errno != EINTR && errno != ECHILD) {
+                fail_kind = xp_fail();
+                break;
+            } else if (r < 0 && errno == ECHILD) {
+                s->exited = 1; s->code = -1;
+            }
+        }
+        if (s->exited && !out_open && !err_open) break;
+        /* After a timeout kill, a grandchild may still hold the
+         * pipes open; the deadline already fired, so keep the
+         * partial output and stop draining rather than hang. */
+        if (timed_out && s->exited) break;
+        int64_t wait_ms = 100;
+        if (deadline >= 0 && !timed_out && !s->exited) {
+            int64_t remain = deadline - xp_proc_now_ms();
+            if (remain <= 0) {
+                kill(s->pid, SIGKILL);
+                timed_out = 1;
+                if (in_open) { close(s->fd_in); s->fd_in = -1; in_open = 0; }
+                continue;
+            }
+            if (remain < wait_ms) wait_ms = remain;
+        }
+        struct pollfd pf[3];
+        int np = 0, i_in = -1, i_out = -1, i_err = -1;
+        if (in_open) {
+            i_in = np; pf[np].fd = s->fd_in; pf[np].events = POLLOUT;
+            pf[np].revents = 0; np++;
+        }
+        if (out_open) {
+            i_out = np; pf[np].fd = s->fd_out; pf[np].events = POLLIN;
+            pf[np].revents = 0; np++;
+        }
+        if (err_open) {
+            i_err = np; pf[np].fd = s->fd_err; pf[np].events = POLLIN;
+            pf[np].revents = 0; np++;
+        }
+        int pr = poll(pf, (nfds_t)np, (int)wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            fail_kind = xp_fail();
+            break;
+        }
+        char chunk[16384];
+        if (i_in >= 0 && pf[i_in].revents) {
+            if (pf[i_in].revents & POLLOUT) {
+                size_t want = total - written;
+                if (want > sizeof(chunk)) want = sizeof(chunk);
+                ssize_t n = write(s->fd_in, data + written, want);
+                if (n > 0) {
+                    written += (size_t)n;
+                    if (written >= total) {
+                        close(s->fd_in); s->fd_in = -1; in_open = 0;
+                    }
+                } else if (n < 0 && errno != EAGAIN && errno != EINTR) {
+                    close(s->fd_in); s->fd_in = -1; in_open = 0;
+                }
+            } else {
+                close(s->fd_in); s->fd_in = -1; in_open = 0;
+            }
+        }
+        if (i_out >= 0 && pf[i_out].revents) {
+            ssize_t n = read(s->fd_out, chunk, sizeof(chunk));
+            if (n > 0) { if (keep) xp_proc_buf_add(&out, chunk, (size_t)n); }
+            else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+                close(s->fd_out); s->fd_out = -1; out_open = 0;
+            }
+        }
+        if (i_err >= 0 && pf[i_err].revents) {
+            ssize_t n = read(s->fd_err, chunk, sizeof(chunk));
+            if (n > 0) { if (keep) xp_proc_buf_add(&err, chunk, (size_t)n); }
+            else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+                close(s->fd_err); s->fd_err = -1; err_open = 0;
+            }
+        }
+    }
+    if (!s->exited) {
+        if (fail_kind) kill(s->pid, SIGKILL);
+        int status;
+        while (waitpid(s->pid, &status, 0) < 0 && errno == EINTR) {}
+        s->exited = 1; s->code = xp_proc_decode(status);
+    }
+    signal(SIGPIPE, old_pipe);
+    xp_proc_code_tls = s->code;
+    xp_proc_timed_out_tls = timed_out;
+    if (keep) {
+        xp_result_setn(out.buf ? out.buf : "", out.len);
+        xp_proc_stderr_setn(err.buf ? err.buf : "", err.len);
+    }
+    free(out.buf); free(err.buf);
+    xp_proc_release(s);
+    return fail_kind;
+}
+
+int64_t xprt_proc_communicate(int64_t handle, const char* data,
+                              int64_t len, int64_t timeout_ms) {
+    XpProcSlot* s = xp_proc_lookup(handle, "proc_communicate");
+    return xp_proc_communicate_impl(s, data, len, timeout_ms, 1);
+}
+int64_t xprt_proc_wait(int64_t handle) {
+    XpProcSlot* s = xp_proc_lookup(handle, "proc_wait");
+    int64_t k = xp_proc_communicate_impl(s, NULL, 0, 0, 0);
+    if (k) return -1000 - k;
+    return xp_proc_code_tls;
+}
+int64_t xprt_proc_try_wait(int64_t handle) {
+    XpProcSlot* s = xp_proc_lookup(handle, "proc_try_wait");
+    if (s->exited) return s->code;
+    int status;
+    pid_t r;
+    do { r = waitpid(s->pid, &status, WNOHANG); }
+    while (r < 0 && errno == EINTR);
+    if (r == 0) return XP_PROC_RUNNING;
+    if (r == s->pid) {
+        s->exited = 1; s->code = xp_proc_decode(status);
+        return s->code;
+    }
+    if (errno == ECHILD) { s->exited = 1; s->code = -1; return -1; }
+    return XP_PROC_RUNNING;
+}
+int64_t xprt_proc_kill(int64_t handle, int64_t sig) {
+    XpProcSlot* s = xp_proc_lookup(handle, "proc_kill");
+    if (s->exited) return 0;
+    if (kill(s->pid, (int)sig) == 0) return 1;
+    if (errno == ESRCH) return 0;
+    return -xp_fail();
+}
+#else /* _WIN32 / __wasi__: no argv subprocess implementation yet */
+void xprt_proc_argv_clear(void) {}
+void xprt_proc_argv_push(const char* arg) { (void)arg; }
+int64_t xprt_proc_spawn(const char* cwd) {
+    (void)cwd;
+    snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf),
+             "process module is POSIX-only on this platform "
+             "(use os_exec/os_capture shell forms)");
+    xp_last_kind = 8;
+    return -8;
+}
+static void xp_proc_unavail(void) {
+    xprt_panic(xprt_str_new(
+        "process module is POSIX-only on this platform"));
+}
+int64_t xprt_proc_pid(int64_t h) { (void)h; xp_proc_unavail(); return -1; }
+int64_t xprt_proc_communicate(int64_t h, const char* d, int64_t l,
+                              int64_t t) {
+    (void)h; (void)d; (void)l; (void)t; xp_proc_unavail(); return 8;
+}
+int64_t xprt_proc_wait(int64_t h) { (void)h; xp_proc_unavail(); return -1008; }
+int64_t xprt_proc_try_wait(int64_t h) { (void)h; xp_proc_unavail(); return 0; }
+int64_t xprt_proc_kill(int64_t h, int64_t s) {
+    (void)h; (void)s; xp_proc_unavail(); return -8;
+}
+int64_t xprt_proc_code(void) { return 0; }
+int64_t xprt_proc_timed_out(void) { return 0; }
+const char* xprt_proc_stderr(void) { return ""; }
+int64_t xprt_proc_stderr_len(void) { return 0; }
+int64_t xprt_proc_stderr_byte(int64_t i) { (void)i; return -1; }
+#endif
+
 // ─────────────────────────────────────────────────────────────
 // NET primitives (net stdlib module)
 //

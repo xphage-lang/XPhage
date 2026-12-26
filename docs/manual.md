@@ -984,7 +984,7 @@ this manual until tests prove them.
 
 Imported with `~link "<name>"` — the only form; there are no path-style
 imports (`~link io/file` does not exist). Module names: `core`, `string`,
-`math`, `io`, `os`, `collections`, `json`, `net`, `crypt`, `task`, `gfx`, `csv`, `regex`, `datetime`, `world`, `ffi`, `ai`, `solver`.
+`math`, `io`, `os`, `process`, `collections`, `algo`, `json`, `net`, `crypt`, `task`, `gfx`, `csv`, `regex`, `datetime`, `world`, `ffi`, `ai`, `solver`.
 Full, measured status: `library/README.md`.
 
 | Module | `~link` | Status / key exports |
@@ -999,6 +999,8 @@ Full, measured status: `library/README.md`.
 | JSON | `"json"` | `json_parse` -> `Result<Json, JsonError>` (position + message), `json_stringify` / `json_stringify_pretty` (sorted keys), constructors/builders, `Option` accessors, `json_equal`; numbers are `float` with the documented 6-significant-digit rule |
 | Collections | `"collections"` | Typed generic helpers over builtin `Vec`/`Map`/`Set`: `map_get` (returns `Option`), `set_union/intersect/diff`, `vec_sorted/dedup`, `freq_of`, `group_pairs` |
 | OS | `"os"` | `os_platform`, `os_env_get/set`, process/cwd, UTC time, program arguments (`os_argc`/`os_arg`/`os_args`; index 0 is the program name). No signals yet |
+| Process | `"process"` | argv subprocesses, no shell: `proc_run`/`proc_run_stdin`/`proc_run_timeout` -> `ProcResult` (code or `-N`, stdout+stderr captured separately and exactly, binary-safe), `proc_spawn`/`proc_communicate`/`proc_wait`/`proc_try_wait`/`proc_kill`; a missing program is `Err(not_found)` at spawn, never exit 127. POSIX only — Windows/WASI spawn is `Err(other)` |
+| Algo | `"algo"` | merge sort/bounds/quickselect, prefix sums, binary heap/priority queue, union-find, graph BFS/DFS/topo/Dijkstra, KMP search; XPhage source, identical on every backend |
 | Task | `"task"` | OS-thread concurrency: `task_spawn`/`task_join`, bounded int channels, atomic int, closure-guarded mutex, `task_map_int`, Echoes with cooperative cancellation, typed `EchoStr`/`EchoFloat`/`EchoBool` results and `EchoAgg<T>` aggregate results (explicit type argument at spawn; threads, not async/await) |
 | Network | `"net"` | TCP/UDP sockets, HTTP client + server (incl. `url_parse`/`http_get_url`/`https_get_url`, `http_request_follow` redirects, `http_server_serve_concurrent` one-task-per-exchange), TLS/HTTPS (OpenSSL loaded at runtime, verification on by default), WebSocket client/server (RFC 6455, `ws_*`/`wss_*`), HTTP keep-alive connections and a `CookieJar` (RFC 6265 rules), readiness-based async IO; payloads are binary-safe (embedded NULs round-trip); fallible calls return `Result<_, IoError>` |
 | Cryptography | `"crypt"` | **Real in v0.1.1** — SHA-256/512 (SHA-1/MD5 legacy), HMAC-SHA256, AES-256-GCM, RSA OAEP/PSS, Ed25519, X25519, secure random, UUID v4/v7, hex/base64/base32; OpenSSL EVP loaded at runtime, never hand-rolled, loud panic if OpenSSL 3/4 is absent. `argon2_*`/`bcrypt_*`/`hash_blake3` were removed, not declared |

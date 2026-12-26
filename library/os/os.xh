@@ -37,6 +37,11 @@
 //
 // Not here, and why (all were declared-only before; none is declared
 // now):
+//   * argv subprocesses (spawn/wait/try_wait/kill, stdin feed,
+//     separate stdout/stderr capture, timeout) -- they live in
+//     the `process` module (~link "process": proc_run/proc_spawn
+//     and friends, no shell). os_exec/os_capture below remain
+//     the shell-string one-liner form.
 //   * Threads (thread_*), Mutex, atomic_* -- not here: they live
 //     in the `task` module (~link "task": task_spawn/task_join,
 //     channels, task_atomic, task_mutex), built on the closures

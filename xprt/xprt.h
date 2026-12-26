@@ -484,6 +484,30 @@ int64_t xprt_sys_exec_detach(const char* cmd);
  * >= 0 is the exit status, -N means killed by signal N (POSIX). */
 int64_t xprt_sys_capture(const char* cmd);
 int64_t xprt_sys_capture_code(void);
+/* PROC primitives (process module): argv subprocesses, no shell.
+ * Stage argv (clear/push), spawn (handle > 0 or -kind; a child
+ * that cannot exec reports its errno through an error pipe, so
+ * a missing program is -1 not_found at spawn, never exit 127).
+ * communicate feeds stdin + drains stdout (result slot) and
+ * stderr (xprt_proc_stderr slot) concurrently, optional SIGKILL
+ * deadline; code via xprt_proc_code() (>= 0 exit, -N signal).
+ * wait returns the code or -1000-kind; try_wait returns
+ * INT32_MAX while running, else the cached code; kill returns
+ * 1 sent / 0 already exited / -kind. Consumed/forged handles
+ * panic by name. POSIX only: Windows/WASI spawn is -8. */
+void    xprt_proc_argv_clear(void);
+void    xprt_proc_argv_push(const char* arg);
+int64_t xprt_proc_spawn(const char* cwd);
+int64_t xprt_proc_pid(int64_t handle);
+int64_t xprt_proc_communicate(int64_t handle, const char* data, int64_t len, int64_t timeout_ms);
+int64_t xprt_proc_wait(int64_t handle);
+int64_t xprt_proc_try_wait(int64_t handle);
+int64_t xprt_proc_kill(int64_t handle, int64_t sig);
+int64_t xprt_proc_code(void);
+int64_t xprt_proc_timed_out(void);
+const char* xprt_proc_stderr(void);
+int64_t xprt_proc_stderr_len(void);
+int64_t xprt_proc_stderr_byte(int64_t i);
 /* Read stdin to EOF exactly (binary-safe) into the result slot.
  * Returns 0; a second call at EOF yields the empty slot. */
 int64_t xprt_sys_read_stdin(void);

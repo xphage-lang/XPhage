@@ -1,0 +1,35 @@
+printf code 0 out [hello a b!] err [] timeout false
+quote_arg code 0 out [[a b"c$d;e]] err [] timeout false
+cat code 0 out [line1
+line2] err [] timeout false
+cat_eof code 0 out [] err [] timeout false
+streams code 3 out [out] err [err] timeout false
+sigterm_self code -15 out [] err [] timeout false
+missing err 1 not_found
+missing_path err 1 not_found
+empty_argv err 7 invalid_input
+empty_prog err 7 invalid_input
+cwd_root code 0 out [/
+] err [] timeout false
+cwd_missing err 1 not_found
+env_set true
+env code 0 out [inherited-value] err [] timeout false
+binary_stdin code 0 len 3 same true
+binary_stdout code 0 len 3
+big_stdout code 0 len 200000
+big_cat code 0 len 200000 same true
+big_both code 0 out_len 100000 err_len 100000
+timeout code -9 out [started] err [] timeout true
+no_timeout code 0 out [quick] err [] timeout false
+spawn pid_positive true
+try_wait_early none
+kill_term sent true
+wait_killed code -15
+poll_exit 7
+kill_exited sent false
+wait_cached code 7
+poll_printf 0
+communicate_after_poll code 0 out [kept output] err [] timeout false
+kill_sig0 err 7 invalid_input
+kill_sigkill sent true
+wait_sigkill code -9
