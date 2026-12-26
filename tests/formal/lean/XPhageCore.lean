@@ -7,7 +7,8 @@ Parser, Optimisation, Diagnostics, Algo, Linkage, AlgoPaths,
 AlgoMore, ParserExt, BackendControl, BackendHeap,
 BackendClosureFfi, BackendCurry, ParserDecl,
 ParserStmt, BackendNestedHeap, BackendEmitterLink,
-AnalyserJoin, AnalyserLoan), each importing the
+AnalyserJoin, AnalyserLoan,
+AnalyserPlaceholder), each importing the
 previous layer.
 Declaration names are unchanged from the single-file form.
 Scope, honestly: a mechanized proof for the modelled
@@ -40,3 +41,4 @@ import XPhageCore.ParserStmt
 import XPhageCore.BackendEmitterLink
 import XPhageCore.AnalyserJoin
 import XPhageCore.AnalyserLoan
+import XPhageCore.AnalyserPlaceholder
