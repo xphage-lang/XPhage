@@ -813,9 +813,58 @@ What this is not:
   acyclicity or reachability claim, out-of-range
   is `none` where the surface panics, and strings,
   closures and FFI are still not elements; the
-  C++ emitter's `Vec` lowering is not linked here.
+  C++ emitter's `Vec` lowering is linked by the
+  emitter layer below, not by this one.
   Sources: Reynolds, LICS 2002; Leroy, CACM
-  52(7), 2009; Pierce, 2002, ch. 20. The closure layer over the sum layer
+  52(7), 2009; Pierce, 2002, ch. 20. The emitter
+  linkage layer (`BackendEmitterLink`) links the
+  abstract machines to what the C++ transpiler
+  actually emits for aggregates, variants and
+  vectors, in translation-validation form (Pnueli,
+  Siegel & Singerman, TACAS 1998): a model of the
+  emitted shapes — `forge` as a struct with fields
+  in declaration order and fieldwise equality,
+  `spawn` as default-construct plus assignments in
+  written order, `enum` as `XpTag` plus
+  `std::variant` (monostate / single / tuple
+  alternatives in declaration order), construction
+  as `make_<Variant>` writing tag and
+  `in_place_index` together, `probe` as a
+  first-match if/else chain whose guarded
+  `std::get<idx>` reads back exactly the
+  constructed payload, and `Vec<T>` as `_xp_vec`
+  value semantics with bounds-checked
+  get/set/pop (out-of-range exactly the panic,
+  negative indices included) — proved for every
+  modelled shape (`getField_assignFields`,
+  `variantPayloadAt_makeVariant_self`,
+  `probeVariant_no_match`, `vecGet_eq_none_iff`,
+  `vecGet_set_self`/`vecGet_set_other`,
+  `vecPop_push`, `vecVec_wf_iff`, type-lowering
+  name/order/arity preservation), plus a 24-row
+  linkage table of exact emitted-C++ fragments
+  that `tests/formal/check_emitter_linkage.py`
+  (run by `make check-formal`) checks against the
+  real emitter's `--emit=cpp` output for a corpus
+  program it also builds and runs, with a
+  flipped-fragment self-test. Honest scope: a
+  finite corpus and fragment table, not a proof
+  that the emitter refines the model on every
+  program (CompCert's standard, Leroy, CACM
+  52(7), 2009, is not met); scalar int/bool/str
+  payloads in the type model, float/char/closure
+  fields, generics, impl methods, hash emission,
+  Map/Set, capacity/growth, padding/layout and
+  the other backends' emitters are outside, and
+  panic is `none` with its message pinned only
+  as a fragment. Sources: Pnueli, Siegel &
+  Singerman, TACAS 1998; Leroy, CACM 52(7),
+  2009; Appel, *Modern Compiler
+  Implementation*, 1998, and Appel & Jim, POPL
+  1989 (tagged-union/closure representation);
+  cppreference, "std::variant" (C++17
+  index/get semantics). The model and proofs are
+  this project's own. The closure layer over the sum layer
   mechanizes defunctionalized closures: a closure
   value is a code tag slot on top of its captured
   environment flattened into slots (flat integer

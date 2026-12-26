@@ -25,6 +25,56 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: C++ emitter aggregate/variant/Vec
+  lowering linkage — a new `BackendEmitterLink`
+  layer module models what the transpiler actually
+  emits (`forge` as a struct with fields in
+  declaration order and fieldwise equality,
+  `spawn` as default-construct plus assignments in
+  written order, `enum` as `XpTag` plus
+  `std::variant` with monostate/single/tuple
+  alternatives, construction as `make_<Variant>`
+  writing tag and `in_place_index` together,
+  `probe` as a first-match if/else chain whose
+  guarded `std::get<idx>` reads back exactly the
+  constructed payload, `Vec<T>` as `_xp_vec`
+  value semantics with bounds-checked
+  get/set/pop) and proves it for every modelled
+  shape: type lowering preserves field/variant
+  names, order and payload arity
+  (`cppFieldsOf_names`, `cppVariantsOf_names`),
+  spawn reads are last-assignment-wins with other
+  fields untouched (`getField_assignFields`,
+  `getField_setField_other`), tag/index agreement
+  and probe first-match/wildcard/no-match
+  (`variantPayloadAt_makeVariant_self`,
+  `probeVariant_no_match`), and Vec
+  push/get/set/pop/len with out-of-range exactly
+  the panic (`vecGet_eq_none_iff`,
+  `vecGet_set_self`/`vecGet_set_other`,
+  `vecPop_push`, `vecVec_wf_iff`). A 24-row
+  linkage table of exact emitted-C++ fragments
+  is checked against the real emitter's
+  `--emit=cpp` output by
+  `tests/formal/check_emitter_linkage.py` (run
+  by `make check-formal`), which also builds and
+  runs the corpus program and self-tests that a
+  flipped fragment is caught. Honest scope: a
+  finite corpus and fragment table in
+  translation-validation form, not a proof that
+  the emitter refines the model on every program;
+  scalar int/bool/str payloads in the type model,
+  float/char/closure fields, generics, impl
+  methods, hash emission, Map/Set,
+  capacity/growth, padding/layout and the other
+  backends' emitters stay outside. Not a
+  whole-language claim, the limitations section
+  stays, no `sorry`. Sources: Pnueli, Siegel &
+  Singerman, TACAS 1998; Leroy, CACM 52(7),
+  2009; Appel, *Modern Compiler
+  Implementation*, 1998, and Appel & Jim, POPL
+  1989; cppreference, "std::variant" (C++17).
+
 - Stdlib: `filelock` module — advisory whole-file locks
   between processes (`~link "filelock"`,
   `library/filelock/filelock.xh` over two `xprt_lock_*`
