@@ -26,7 +26,7 @@ What this is:
 - A proof *sketch* of progress and preservation for the core,
   with the invariants machine-checked on generated programs.
 - A **mechanized proof for a fragment** of the core
-  (`tests/formal/lean/XPhageCore.lean`, Lean 4, no Mathlib, no
+  (`tests/formal/lean/` (layer modules under `XPhageCore/`, root `XPhageCore.lean`), Lean 4, no Mathlib, no
   `sorry`): int/bool/unit, `Vec<int>`, `str` (concat/len), a
   two-field rec forge (construct/field reads) and a
   `Map<str, int>` collection core (literal, set, get-or, has,
@@ -828,8 +828,9 @@ What this is not:
   a body recreating its own tag with updated
   captures is recursion by re-creation, bounded by
   fuel. Honest scope: lambda bodies return an
-  integer (no currying / closure-returning body),
-  captures are flat scalars only (no captured
+  integer (no general closure-returning body;
+  two-argument currying is the separate layer
+  below), captures are flat scalars only (no captured
   aggregate, closure or heap value, no
   self-referential closure cell), the heap-vector
   layer is not combined with this one (no vector of
@@ -845,6 +846,60 @@ What this is not:
   code pointer plus flat environment); Leroy,
   *CACM* 52(7), 2009 (simulation discipline). The
   model and proofs are this project's own.
+  The currying layer (`BackendCurry`) mechanizes
+  two-argument currying by partial application over
+  the closure machine: a `clos2` value is a code tag
+  plus flat captured scalars snapshot by value, the
+  first application (`papp`) does not dispatch but
+  builds a first-class `part` value storing the
+  first argument beside the captures, and the second
+  application (`app2`) dispatches on the stored tag
+  into the same lambda table, entering the body with
+  environment `arg2 :: arg1 :: captures` (`var 0`
+  the second argument, `var 1` the stored first
+  argument, `var (i+2)` capture `i`). Compilation
+  needs no new machine instruction: `app2` is the
+  existing indirect dispatch `callInd (w+1)`, the
+  stored argument riding as the nearest capture
+  slot, and `papp` is a slot shuffle (park the
+  closure-plus-argument slots in the environment,
+  reload them in partial-value layout, unbind;
+  `curryShuffle_preserves`). A branch may choose the
+  `clos2` that is partially applied, a let-bound
+  partial value is read back from its parked slots
+  (`partVar`) and may be applied to several second
+  arguments, the stored argument and captures being
+  the snapshot from partial-application time.
+  Preservation holds for every well-shaped curry
+  expression, function table, lambda table whose
+  bodies are integer-shaped, environment, stack,
+  frame stack and code placement whenever the source
+  evaluates within its fuel
+  (`compileCurry_preserves`; whole programs halt
+  holding exactly the value's slots,
+  `compileCurry_program_halts`), with shape
+  soundness (`curryEval_shapeOf`), the slot count
+  law (`currySlots_length`) and the beta /
+  uncurrying and let-bound reconstruction laws
+  (`curryEval_app2_papp_lam2`, `curry_projection`,
+  `curryEval_letC_partVar_app2`) at source level.
+  Honest scope: exactly two arguments (a `part`
+  value cannot be partially applied again, lambda
+  bodies still return an integer, so no general
+  closure-returning body and no three-or-more
+  argument curry chain), arguments and captures are
+  flat scalars only (no captured or stored
+  aggregate, closure or heap value, no
+  self-referential cell), the sum/heap layers are
+  not combined with this one, and strings and the
+  C++ emitter's currying lowering are outside.
+  Sources: Schönfinkel, *Math. Ann.* 92, 1924, and
+  Curry & Feys, *Combinatory Logic* vol. I, 1958
+  (currying / partial application); Reynolds, Proc.
+  ACM Annual Conference 1972 (defunctionalization);
+  Appel & Jim, POPL 1989 (closure conversion);
+  Leroy, *CACM* 52(7), 2009 (simulation discipline).
+  The model and proofs are this project's own.
   The FFI layer mechanizes extern calls over a
   foreign table: a declared signature
   (`ForeignSig`) gives each foreign id its arity,
@@ -2759,7 +2814,7 @@ limitations stays, no `sorry`.
   parser's precedence table and associativity in that
   shape, no code copied.
 - Lean 4 theorem prover (leanprover/lean4) — the proof
-  assistant checking `tests/formal/lean/XPhageCore.lean`;
+  assistant checking `tests/formal/lean/` (layer modules under `XPhageCore/`, root `XPhageCore.lean`);
   toolchain pinned in `tests/formal/lean/lean-toolchain`.
 - The Rust Reference, "Expressions" (place expressions,
   moved and copied types) and "Patterns" (partial move

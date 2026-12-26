@@ -53,6 +53,45 @@ of the release notes, not an afterthought.
   definite `none` here. Not a whole-language claim,
   the limitations section stays, no `sorry`.
 
+- Formal core: backend currying (partial
+  application) ∀-theorem — a new `BackendCurry`
+  layer module mechanizes two-argument currying
+  over the closure machine, closing that layer's
+  "no currying" gap for the two-argument case: a
+  `clos2` value (code tag plus flat captured
+  scalars, snapshot by value) partially applied
+  with `papp` builds a first-class `part` value
+  storing the first argument beside the captures
+  without dispatching, and `app2` dispatches on the
+  stored tag into the same lambda table, entering
+  the body with `arg2 :: arg1 :: captures`. No new
+  machine instruction: `app2` is the existing
+  indirect dispatch `callInd (w+1)` and `papp`
+  compiles to a slot shuffle (park, reload in
+  partial-value layout, unbind). A branch-chosen
+  `clos2`, a let-bound partial value read back with
+  `partVar` and reused for several second
+  arguments, and snapshot semantics are covered.
+  Preservation is proved for every well-shaped curry
+  expression, function table, integer-bodied lambda
+  table, environment, stack, frame stack and code
+  placement whenever the source evaluates within
+  its fuel (`compileCurry_preserves`; whole
+  programs halt holding exactly the value's slots,
+  `compileCurry_program_halts`; beta/uncurrying
+  `curryEval_app2_papp_lam2`). Honest scope:
+  exactly two arguments (no re-partial-application,
+  no general closure-returning body, no
+  three-or-more argument chain), flat scalar
+  arguments/captures only, sum/heap layers not
+  combined, strings and the C++ emitter's currying
+  lowering outside; not a whole-language claim, the
+  limitations section stays, no `sorry`. Sources:
+  Schönfinkel, *Math. Ann.* 92, 1924; Curry & Feys,
+  *Combinatory Logic* vol. I, 1958; Reynolds, Proc.
+  ACM Annual Conference 1972; Appel & Jim, POPL
+  1989; Leroy, *CACM* 52(7), 2009.
+
 - Formal core: parser lambda/generics ∀-theorem — a
   new `ParserLambdaGenerics` model mechanizes the two
   remaining expression forms of the surface Pratt
@@ -208,8 +247,10 @@ of the release notes, not an afterthought.
   (`compileK_preserves`; whole programs halt
   holding exactly those slots,
   `compileK_program_halts`). Honest scope: lambda
-  bodies return an integer (no currying /
-  closure-returning body), captures are flat
+  bodies return an integer (no general
+  closure-returning body; two-argument currying is
+  the separate BackendCurry layer above), captures
+  are flat
   scalars only (no captured aggregate, closure or
   heap value, no self-referential closure cell),
   the heap-vector layer is not combined with this
@@ -2806,6 +2847,20 @@ of the release notes, not an afterthought.
 
 ### Changed
 
+- Formal core structure: the single 82,680-line
+  `tests/formal/lean/XPhageCore.lean` is split into
+  seventeen layer modules under
+  `tests/formal/lean/XPhageCore/` (Core, Ownership,
+  Backend, BackendAbi, Semantics, Frontend, Parser,
+  Optimisation, Diagnostics, Algo, Linkage, AlgoPaths,
+  AlgoMore, ParserExt, BackendControl, BackendHeap,
+  BackendClosureFfi), each importing the previous
+  layer, with the root `XPhageCore.lean` re-exporting
+  them all. Every declaration name and statement is
+  unchanged and no `sorry` is introduced; the check is
+  now `lake build` in `tests/formal/lean` (CI and
+  `make check-formal`), so editing one layer no longer
+  recompiles the whole proof.
 - Compiler structure: module boundaries are now
   enforced rather than conventional — no global
   CMake include directories, every module links
