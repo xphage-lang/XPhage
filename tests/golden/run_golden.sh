@@ -665,6 +665,9 @@ check_file "os: UTC date arithmetic (Python oracle, 29 checks)"      "$DIR/stdli
 # executable, canonical) / unique temp dirs. stdin from /dev/null
 # so the tty checks are exactly false on every run.
 check_eq "os/io: env_remove, tty, os_which, mtime/symlink/executable/canonical, make_temp_dir" "$(run "$DIR/stdlib/os_env_meta.xp" </dev/null)" "$(cat "$DIR/stdlib/os_env_meta.expected")"
+# env list-all snapshot / permissions / read_link / mtime set /
+# symlink creation: exact values + error kinds (POSIX forms).
+check_file "os/io: env_all snapshot, permissions, read_link, set_mtime, create_symlink" "$DIR/stdlib/io_os_meta2.xp" "$DIR/stdlib/io_os_meta2.expected"
 # argv: the harness's run() compiles and executes with no extra
 # arguments, so argc is 1 and arg0 is the produced binary as the
 # driver invokes it ("./a.out"). The second check builds the same

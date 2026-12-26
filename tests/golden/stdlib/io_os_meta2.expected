@@ -1,0 +1,42 @@
+envall_len_matches true envall_at_least_3 true
+envall_a_empty true true
+envall_b [two=2]
+envall_c_exact true envall_c_len 11
+envall_snapshot_old true true
+envall_snapshot_new false changed
+perm_consts 256 128 64 32 1 512
+perm_set_751 ok true
+perm_get_751 ok 489
+perm_751_executable true
+perm_set_644 ok true
+perm_get_644 ok 420
+perm_644_executable false
+perm_set_sticky_dir ok true
+perm_get_sticky_dir ok 1005
+perm_set_too_big err 7 invalid_input
+perm_set_negative err 7 invalid_input
+perm_get_missing err 1 not_found
+perm_set_missing err 1 not_found
+symlink_create ok true
+symlink_is_link true symlink_reads_through true
+read_link ok [a.xp]
+read_link_through ok [pulse a() {}
+]
+symlink_again err 3 already_exists
+symlink_dangling_create ok true
+dangling_is_link true dangling_exists false
+read_link_dangling ok [nope_target]
+canonical_dangling err 1 not_found
+read_link_regular err 7 invalid_input
+read_link_missing err 1 not_found
+symlink_empty_target err 7 invalid_input
+symlink_missing_dir err 1 not_found
+mtime_set ok true
+mtime_get_set ok 123456789
+mtime_set_via_link ok true
+mtime_get_target ok 987654321
+mtime_set_negative err 7 invalid_input
+mtime_set_missing err 1 not_found
+mtime_set_epoch ok true
+mtime_get_epoch ok 0
+cleaned true

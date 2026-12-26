@@ -3082,6 +3082,9 @@ _Noreturn void xprt_panic(XpStr* msg) {
 #endif
 #include <fcntl.h>
 #include <errno.h>
+#ifdef _WIN32
+#include <sys/utime.h>  /* _utime, for xprt_fs_set_mtime_ms */
+#endif
 
 static XP_TLS char*   xp_result_buf = NULL;
 static XP_TLS size_t  xp_result_cap = 0;
@@ -3406,6 +3409,127 @@ int64_t xprt_fs_canonical(const char* path) {
 #endif
 }
 
+/* Stamp the modification time (ms since the Unix epoch, >= 0),
+ * following symlinks like xprt_fs_mtime_ms reads. POSIX preserves
+ * the access time exactly (stat + utimensat); Windows _utime
+ * sets both times at one-second resolution. Negative ms is
+ * invalid_input: the getter's failure sentinel is -1, so a
+ * pre-epoch stamp could not be read back. */
+int64_t xprt_fs_set_mtime_ms(const char* path, int64_t ms) {
+    if (ms < 0) { errno = EINVAL; return xp_fail(); }
+#ifdef _WIN32
+    struct _utimbuf tb;
+    tb.actime = tb.modtime = (time_t)(ms / 1000);
+    if (_utime(path, &tb) != 0) return xp_fail();
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return xp_fail();
+    struct timespec ts[2];
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
+    defined(__OpenBSD__) || defined(__DragonFly__)
+    ts[0] = st.st_atimespec;
+#else
+    ts[0] = st.st_atim;
+#endif
+    ts[1].tv_sec = (time_t)(ms / 1000);
+    ts[1].tv_nsec = (long)((ms % 1000) * 1000000);
+    if (utimensat(AT_FDCWD, path, ts, 0) != 0) return xp_fail();
+#endif
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+/* Permission bits: the POSIX mode's low twelve bits (07777),
+ * following symlinks. -1 on failure with the kind in
+ * xprt_fs_last_kind(), the xprt_fs_size convention. Windows has
+ * no POSIX mode: 0444 for a read-only file, 0666 otherwise. */
+int64_t xprt_fs_permissions(const char* path) {
+    struct stat st;
+    if (stat(path, &st) != 0) { xp_fail(); return -1; }
+    xp_errmsg_buf[0] = '\0';
+#ifdef _WIN32
+    return (st.st_mode & _S_IWRITE) ? 0666 : 0444;
+#else
+    return (int64_t)(st.st_mode & 07777);
+#endif
+}
+/* Replace the permission bits. A mode outside 0..07777 is
+ * invalid_input, never masked. Windows honours only the
+ * owner-write bit (clear = read-only) via _chmod. */
+int64_t xprt_fs_set_permissions(const char* path, int64_t mode) {
+    if (mode < 0 || mode > 07777) { errno = EINVAL; return xp_fail(); }
+#ifdef _WIN32
+    int m = (mode & 0200) ? (_S_IREAD | _S_IWRITE) : _S_IREAD;
+    if (_chmod(path, m) != 0) return xp_fail();
+#else
+    if (chmod(path, (mode_t)mode) != 0) return xp_fail();
+#endif
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+/* The target a symlink points at, exactly as stored (relative
+ * stays relative, broken links read back fine). Status + result
+ * slot. A non-link is invalid_input (readlink's EINVAL), a
+ * missing path not_found. Windows: not implemented -- reading a
+ * reparse point's stored target needs FSCTL_GET_REPARSE_POINT
+ * parsing; report Err(other) honestly instead of returning the
+ * resolved path, which would be a different value. */
+int64_t xprt_fs_read_link(const char* path) {
+#ifdef _WIN32
+    (void)path;
+    snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf),
+             "io_read_link: not supported on Windows");
+    xp_last_kind = 8;
+    return 8;
+#else
+    size_t cap = 256;
+    for (;;) {
+        char* buf = (char*)malloc(cap);
+        if (!buf) { errno = ENOMEM; return xp_fail(); }
+        ssize_t n = readlink(path, buf, cap);
+        if (n < 0) { int64_t k = xp_fail(); free(buf); return k; }
+        if ((size_t)n < cap) {
+            xp_result_setn(buf, (size_t)n);
+            free(buf);
+            xp_errmsg_buf[0] = '\0';
+            return 0;
+        }
+        free(buf);
+        cap *= 2;
+    }
+#endif
+}
+/* Create a symlink at link_path pointing at target, stored as
+ * given; the target need not exist. Windows uses
+ * CreateSymbolicLink (Developer Mode or elevation required);
+ * the directory flag is detected from the target as spelled. */
+int64_t xprt_fs_create_symlink(const char* target, const char* link_path) {
+    if (!target || !*target || !link_path || !*link_path) {
+        errno = EINVAL;
+        return xp_fail();
+    }
+#ifdef _WIN32
+#ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
+#endif
+    DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    struct stat st;
+    if (stat(target, &st) == 0 && S_ISDIR(st.st_mode))
+        flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+    if (!CreateSymbolicLinkA(link_path, target, flags)) {
+        DWORD e = GetLastError();
+        if (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS) errno = EEXIST;
+        else if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) errno = ENOENT;
+        else if (e == ERROR_PRIVILEGE_NOT_HELD || e == ERROR_ACCESS_DENIED) errno = EPERM;
+        else errno = EIO;
+        return xp_fail();
+    }
+#else
+    if (symlink(target, link_path) != 0) return xp_fail();
+#endif
+    xp_errmsg_buf[0] = '\0';
+    return 0;
+}
+
 int64_t xprt_fs_temp_file(void) {
     const char* dir = getenv("TMPDIR");
 #ifdef _WIN32
@@ -3467,6 +3591,94 @@ int64_t xprt_sys_env_remove(const char* key) {
 #endif
     xp_errmsg_buf[0] = '\0';
     return 0;
+}
+/* Snapshot of the whole environment for os_env_all: copies every
+ * KEY=value pair into thread-local storage (sorted by key, first
+ * occurrence winning a duplicated key, matching getenv), then
+ * the XPhage wrapper reads pairs back by index. A snapshot --
+ * not live environ indexing -- so a set/remove during readback
+ * cannot shift entries under the caller. Returns the pair count.
+ * Windows: GetEnvironmentStrings block, hidden per-drive entries
+ * (key starting with '=') skipped. */
+static XP_TLS char** xp_env_keys = NULL;
+static XP_TLS char** xp_env_vals = NULL;
+static XP_TLS int64_t xp_env_count = 0;
+typedef struct { char* k; char* v; } XpEnvPair;
+static int xp_cmp_env_pair(const void* a, const void* b) {
+    return strcmp(((const XpEnvPair*)a)->k, ((const XpEnvPair*)b)->k);
+}
+static char* xp_strndup(const char* s, size_t n) {
+    char* r = (char*)malloc(n + 1);
+    if (!r) return NULL;
+    memcpy(r, s, n);
+    r[n] = '\0';
+    return r;
+}
+int64_t xprt_sys_env_snapshot(void) {
+    for (int64_t i = 0; i < xp_env_count; i++) {
+        free(xp_env_keys[i]);
+        free(xp_env_vals[i]);
+    }
+    free(xp_env_keys);
+    free(xp_env_vals);
+    xp_env_keys = NULL;
+    xp_env_vals = NULL;
+    xp_env_count = 0;
+    XpEnvPair* pairs = NULL;
+    size_t cnt = 0, cap = 0;
+#ifdef _WIN32
+    char* block = GetEnvironmentStringsA();
+    if (!block) return 0;
+    for (const char* e = block; *e; e += strlen(e) + 1) {
+#else
+    extern char** environ;
+    for (size_t idx = 0; environ && environ[idx]; idx++) {
+        const char* e = environ[idx];
+#endif
+        const char* eq = strchr(e, '=');
+        if (!eq || eq == e) continue;  /* no key (incl. Windows =C: entries) */
+        char* key = xp_strndup(e, (size_t)(eq - e));
+        if (!key) continue;
+        int dup = 0;
+        for (size_t i = 0; i < cnt; i++)
+            if (strcmp(pairs[i].k, key) == 0) { dup = 1; break; }
+        if (dup) { free(key); continue; }
+        if (cnt == cap) {
+            cap = cap ? cap * 2 : 32;
+            pairs = (XpEnvPair*)realloc(pairs, cap * sizeof(XpEnvPair));
+            if (!pairs) { free(key); break; }
+        }
+        pairs[cnt].k = key;
+        pairs[cnt].v = xp_strndup(eq + 1, strlen(eq + 1));
+        cnt++;
+    }
+#ifdef _WIN32
+    FreeEnvironmentStringsA(block);
+#endif
+    if (cnt > 1) qsort(pairs, cnt, sizeof(XpEnvPair), xp_cmp_env_pair);
+    xp_env_keys = (char**)malloc((cnt ? cnt : 1) * sizeof(char*));
+    xp_env_vals = (char**)malloc((cnt ? cnt : 1) * sizeof(char*));
+    if (!xp_env_keys || !xp_env_vals) {
+        for (size_t i = 0; i < cnt; i++) { free(pairs[i].k); free(pairs[i].v); }
+        free(pairs);
+        return 0;
+    }
+    for (size_t i = 0; i < cnt; i++) {
+        xp_env_keys[i] = pairs[i].k;
+        xp_env_vals[i] = pairs[i].v ? pairs[i].v : xp_strndup("", 0);
+    }
+    free(pairs);
+    xp_env_count = (int64_t)cnt;
+    xp_errmsg_buf[0] = '\0';
+    return xp_env_count;
+}
+const char* xprt_sys_env_key_at(int64_t i) {
+    if (i < 0 || i >= xp_env_count) return "";
+    return xp_env_keys[i];
+}
+const char* xprt_sys_env_value_at(int64_t i) {
+    if (i < 0 || i >= xp_env_count) return "";
+    return xp_env_vals[i] ? xp_env_vals[i] : "";
 }
 /* 1 when fd (0 stdin, 1 stdout, 2 stderr) is a terminal -- the
  * driver's colour-diagnostics decision. */

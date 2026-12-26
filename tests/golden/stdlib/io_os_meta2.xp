@@ -1,0 +1,112 @@
+~link "os"
+
+// io/os: the remaining driver-surface gaps -- environment
+// list-all (os_env_all snapshot), permissions (io_permissions /
+// io_set_permissions), link target readback (io_read_link),
+// mtime setting (io_set_mtime_ms) and symlink creation
+// (io_create_symlink). Exact values and error kinds throughout;
+// the permission/mtime/link assertions are the POSIX forms (the
+// Windows limits are documented in io.xh), like os_env_meta's
+// chmod/ln setup. Self-contained: creates xp_golden_meta2/
+// under the working directory and removes it before exiting.
+
+pulse show_b(label: str, r: Result<bool, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok {v}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+pulse show_i(label: str, r: Result<int, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok {v}"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+pulse show_s(label: str, r: Result<str, IoError>) {
+    probe r {
+        diverge Result.Ok(v) -> beam f"{label} ok [{v}]"
+        diverge Result.Err(e) -> beam f"{label} err {e.kind} {io_error_kind_name(e.kind)}"
+    }
+}
+
+pulse main() {
+    atom root = "xp_golden_meta2"
+    io_remove_all(root)
+    io_mkdir_all(root + "/sub")
+    io_write(root + "/a.xp", "pulse a() {}\n")
+    atom file_p = root + "/a.xp"
+    atom dir_p = root + "/sub"
+    atom nope_p = root + "/nope"
+
+    // ---- environment list-all: snapshot, sorted keys, exact values
+    os_env_set("XPHAGE_GOLDEN_ENVALL_B", "two=2")
+    os_env_set("XPHAGE_GOLDEN_ENVALL_A", "")
+    os_env_set("XPHAGE_GOLDEN_ENVALL_C", "line1\nline2")
+    atom envmap = os_env_all()
+    atom keys = envmap.keys()
+    beam f"envall_len_matches {envmap.len() == keys.len()} envall_at_least_3 {envmap.len() >= 3}"
+    // Enumeration order is the Map contract (unspecified), so the
+    // three planted variables are checked by lookup, not position.
+    atom key_a = "XPHAGE_GOLDEN_ENVALL_A"
+    atom key_b = "XPHAGE_GOLDEN_ENVALL_B"
+    atom a_empty = envmap.get(key_a) == ""
+    beam f"envall_a_empty {envmap.has(key_a)} {a_empty}"
+    beam f"envall_b [{envmap.get(key_b)}]"
+    atom c_val = envmap.get("XPHAGE_GOLDEN_ENVALL_C")
+    atom c_exact = c_val == "line1\nline2"
+    beam f"envall_c_exact {c_exact} envall_c_len {c_val.len()}"
+    os_env_remove("XPHAGE_GOLDEN_ENVALL_B")
+    os_env_set("XPHAGE_GOLDEN_ENVALL_A", "changed")
+    atom envmap2 = os_env_all()
+    atom old_a_empty = envmap.get(key_a) == ""
+    beam f"envall_snapshot_old {envmap.has(key_b)} {old_a_empty}"
+    beam f"envall_snapshot_new {envmap2.has(key_b)} {envmap2.get(key_a)}"
+    os_env_remove("XPHAGE_GOLDEN_ENVALL_A")
+    os_env_remove("XPHAGE_GOLDEN_ENVALL_C")
+
+    // ---- permissions: set/get round-trip, constants, validation
+    beam f"perm_consts {IO_PERM_OWNER_READ} {IO_PERM_OWNER_WRITE} {IO_PERM_OWNER_EXEC} {IO_PERM_GROUP_READ} {IO_PERM_OTHER_EXEC} {IO_PERM_STICKY}"
+    show_b("perm_set_751", io_set_permissions(file_p, 489))
+    show_i("perm_get_751", io_permissions(file_p))
+    beam f"perm_751_executable {io_is_executable(file_p)}"
+    atom mode_644 = IO_PERM_OWNER_READ + IO_PERM_OWNER_WRITE + IO_PERM_GROUP_READ + IO_PERM_OTHER_READ
+    show_b("perm_set_644", io_set_permissions(file_p, mode_644))
+    show_i("perm_get_644", io_permissions(file_p))
+    beam f"perm_644_executable {io_is_executable(file_p)}"
+    show_b("perm_set_sticky_dir", io_set_permissions(dir_p, IO_PERM_STICKY + 493))
+    show_i("perm_get_sticky_dir", io_permissions(dir_p))
+    show_b("perm_set_too_big", io_set_permissions(file_p, 4096))
+    show_b("perm_set_negative", io_set_permissions(file_p, -1))
+    show_i("perm_get_missing", io_permissions(nope_p))
+    show_b("perm_set_missing", io_set_permissions(nope_p, 420))
+
+    // ---- symlink creation + read_link (relative, dangling, errors)
+    atom link_p = root + "/link.xp"
+    show_b("symlink_create", io_create_symlink("a.xp", link_p))
+    beam f"symlink_is_link {io_is_symlink(link_p)} symlink_reads_through {io_exists(link_p)}"
+    show_s("read_link", io_read_link(link_p))
+    show_s("read_link_through", io_read(link_p))
+    show_b("symlink_again", io_create_symlink("a.xp", link_p))
+    atom dangling_p = root + "/dangling.xp"
+    show_b("symlink_dangling_create", io_create_symlink("nope_target", dangling_p))
+    beam f"dangling_is_link {io_is_symlink(dangling_p)} dangling_exists {io_exists(dangling_p)}"
+    show_s("read_link_dangling", io_read_link(dangling_p))
+    show_s("canonical_dangling", io_canonical_path(dangling_p))
+    show_s("read_link_regular", io_read_link(file_p))
+    show_s("read_link_missing", io_read_link(nope_p))
+    show_b("symlink_empty_target", io_create_symlink("", root + "/empty.xp"))
+    show_b("symlink_missing_dir", io_create_symlink("a.xp", root + "/no_dir/link.xp"))
+
+    // ---- mtime setting: exact round-trip, through a link, errors
+    show_b("mtime_set", io_set_mtime_ms(file_p, 123456789))
+    show_i("mtime_get_set", io_mtime_ms(file_p))
+    show_b("mtime_set_via_link", io_set_mtime_ms(link_p, 987654321))
+    show_i("mtime_get_target", io_mtime_ms(file_p))
+    show_b("mtime_set_negative", io_set_mtime_ms(file_p, -1))
+    show_b("mtime_set_missing", io_set_mtime_ms(nope_p, 1000))
+    show_b("mtime_set_epoch", io_set_mtime_ms(file_p, 0))
+    show_i("mtime_get_epoch", io_mtime_ms(file_p))
+
+    io_remove_all(root)
+    beam f"cleaned {io_exists(root) == false}"
+}

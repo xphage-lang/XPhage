@@ -118,9 +118,14 @@ extern "C" {
     pulse xprt_fs_is_dir(path: str) -> int
     pulse xprt_fs_is_file(path: str) -> int
     pulse xprt_fs_mtime_ms(path: str) -> int
+    pulse xprt_fs_set_mtime_ms(path: str, ms: int) -> int
     pulse xprt_fs_is_symlink(path: str) -> int
     pulse xprt_fs_is_executable(path: str) -> int
     pulse xprt_fs_canonical(path: str) -> int
+    pulse xprt_fs_permissions(path: str) -> int
+    pulse xprt_fs_set_permissions(path: str, mode: int) -> int
+    pulse xprt_fs_read_link(path: str) -> int
+    pulse xprt_fs_create_symlink(target: str, link_path: str) -> int
     pulse xprt_fs_temp_file() -> int
     pulse xprt_sys_pid() -> int
     pulse xprt_sys_time_ms() -> int
@@ -239,6 +244,98 @@ pulse io_canonical_path(path: str) -> Result<str, IoError> {
     atom st = xprt_fs_canonical(path)
     if st == 0 { return Result.Ok(xprt_fs_result()) }
     return Result.Err(iox_fail(st, path))
+}
+
+// Set the modification time (ms since the Unix epoch), the
+// counterpart of io_mtime_ms: a driver stamping a generated file
+// so the next incremental build sees it as up to date, or a test
+// fixture pinning a file's age. Follows symlinks (the target is
+// stamped, like io_mtime_ms reads it). The access time is
+// preserved on POSIX; on Windows both times are set, at
+// one-second resolution. A negative ms is Err(invalid_input):
+// io_mtime_ms cannot report a pre-epoch time (its failure
+// sentinel is -1), so this refuses to create one it could not
+// read back.
+pulse io_set_mtime_ms(path: str, ms: int) -> Result<bool, IoError> {
+    atom st = xprt_fs_set_mtime_ms(path, ms)
+    if st == 0 { return Result.Ok(true) }
+    return Result.Err(iox_fail(st, path))
+}
+
+// Permission bits, as the IO_PERM_* constants below: the POSIX
+// mode's low twelve bits (owner/group/other read/write/execute
+// plus setuid/setgid/sticky), as one int -- 420 is the usual
+// 0644, 493 is 0755, 384 is 0600. XPhage has no octal literals,
+// so compose modes from the constants (IO_PERM_OWNER_READ +
+// IO_PERM_OWNER_WRITE + ...) or write the decimal value.
+atom IO_PERM_SETUID: int = 2048
+atom IO_PERM_SETGID: int = 1024
+atom IO_PERM_STICKY: int = 512
+atom IO_PERM_OWNER_READ: int = 256
+atom IO_PERM_OWNER_WRITE: int = 128
+atom IO_PERM_OWNER_EXEC: int = 64
+atom IO_PERM_GROUP_READ: int = 32
+atom IO_PERM_GROUP_WRITE: int = 16
+atom IO_PERM_GROUP_EXEC: int = 8
+atom IO_PERM_OTHER_READ: int = 4
+atom IO_PERM_OTHER_WRITE: int = 2
+atom IO_PERM_OTHER_EXEC: int = 1
+
+// The permission bits of a file or directory (follows symlinks).
+// Err(not_found) when the path does not exist, including a broken
+// symlink. Windows has no POSIX mode: there this reports 292
+// (0444) for a read-only file and 438 (0666) otherwise, and the
+// execute/group/other bits carry no information --
+// io_is_executable is the runnable check there.
+pulse io_permissions(path: str) -> Result<int, IoError> {
+    atom mode = xprt_fs_permissions(path)
+    if mode >= 0 { return Result.Ok(mode) }
+    return Result.Err(iox_fail(xprt_fs_last_kind(), path))
+}
+
+// Replace the permission bits (follows symlinks), e.g. making a
+// generated script executable: io_set_permissions(p, 493).
+// A mode outside 0..4095 is Err(invalid_input), never silently
+// masked. On Windows only the owner-write bit is honoured (clear
+// = read-only, set = writable, via _chmod); every other bit is
+// accepted and ignored, so a mode read back there is the
+// 292/438 form above, not necessarily what was set.
+pulse io_set_permissions(path: str, mode: int) -> Result<bool, IoError> {
+    atom st = xprt_fs_set_permissions(path, mode)
+    if st == 0 { return Result.Ok(true) }
+    return Result.Err(iox_fail(st, path))
+}
+
+// The target a symbolic link points at, exactly as stored -- a
+// relative target stays relative, and a broken link still reads
+// back fine (io_canonical_path is the resolved form, and errors
+// on a broken link). Err(invalid_input) when the path exists but
+// is not a link, Err(not_found) when it does not exist at all.
+// POSIX only for now: on Windows this is Err(other) -- reading a
+// reparse point's stored target is not implemented there yet,
+// while io_is_symlink and io_create_symlink do work.
+pulse io_read_link(path: str) -> Result<str, IoError> {
+    atom st = xprt_fs_read_link(path)
+    if st == 0 { return Result.Ok(xprt_fs_result()) }
+    return Result.Err(iox_fail(st, path))
+}
+
+// Create a symbolic link at link_path pointing at target (the
+// argument order of Python os.symlink / Rust symlink / Go
+// os.Symlink). The target is stored as given -- relative targets
+// resolve against the link's directory, as usual -- and need not
+// exist: a dangling link is allowed. Err(already_exists) when
+// link_path is taken, Err(invalid_input) for an empty target.
+// On Windows this uses CreateSymbolicLink, which needs Developer
+// Mode or an elevated process (otherwise Err(permission_denied))
+// and must be told whether the target is a directory; that is
+// detected from the target as spelled, so a relative target that
+// only resolves from the link's directory may be created as a
+// file link there.
+pulse io_create_symlink(target: str, link_path: str) -> Result<bool, IoError> {
+    atom st = xprt_fs_create_symlink(target, link_path)
+    if st == 0 { return Result.Ok(true) }
+    return Result.Err(iox_fail(st, link_path))
 }
 
 // Removes a file, or an empty directory. Ok(true) when something was

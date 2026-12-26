@@ -387,15 +387,30 @@ int64_t xprt_fs_exists(const char* path);
 int64_t xprt_fs_is_dir(const char* path);
 int64_t xprt_fs_is_file(const char* path);
 int64_t xprt_fs_mtime_ms(const char* path);
+int64_t xprt_fs_set_mtime_ms(const char* path, int64_t ms);
 int64_t xprt_fs_is_symlink(const char* path);
 int64_t xprt_fs_is_executable(const char* path);
 int64_t xprt_fs_canonical(const char* path);
+/* Mode bits (07777) or -1 + last_kind; set validates the range. */
+int64_t xprt_fs_permissions(const char* path);
+int64_t xprt_fs_set_permissions(const char* path, int64_t mode);
+/* Stored symlink target via the result slot (POSIX; Windows
+ * reports kind 8, not implemented). Create allows dangling. */
+int64_t xprt_fs_read_link(const char* path);
+int64_t xprt_fs_create_symlink(const char* target, const char* link_path);
 int64_t xprt_fs_temp_file(void);
 int64_t xprt_sys_cwd(void);
 int64_t xprt_sys_chdir(const char* path);
 int64_t xprt_sys_env_get(const char* key);
 int64_t xprt_sys_env_set(const char* key, const char* val);
 int64_t xprt_sys_env_remove(const char* key);
+/* Whole-environment snapshot for os_env_all: snapshot returns
+ * the pair count (sorted by key, first duplicate wins); pairs
+ * are read back by index until the next snapshot on this
+ * thread. Out-of-range indices read as "". */
+int64_t xprt_sys_env_snapshot(void);
+const char* xprt_sys_env_key_at(int64_t i);
+const char* xprt_sys_env_value_at(int64_t i);
 int64_t xprt_sys_isatty(int64_t fd);
 const char* xprt_sys_temp_dir(void);
 const char* xprt_sys_home_dir(void);

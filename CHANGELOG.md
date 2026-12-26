@@ -81,6 +81,31 @@ of the release notes, not an afterthought.
   *Modern Compiler Implementation*, 1998, and
   Appel & Jim, POPL 1989 (closure conversion);
   Leroy, *CACM* 52(7), 2009.
+- Stdlib `io`/`os` remaining driver gaps (self-hosting
+  preparation): `os_env_all` (every environment variable as a
+  snapshot `Map<str, str>`; later set/remove calls do not change
+  it, set-but-empty stays present, values exact including `=`
+  and newlines), `io_permissions`/`io_set_permissions` (POSIX
+  mode bits as one int with `IO_PERM_*` constants -- 420 is
+  0644, 493 is 0755; out-of-range modes are
+  `Err(invalid_input)`, never masked), `io_read_link` (the
+  stored target exactly as written, broken links included;
+  `Err(invalid_input)` for a non-link), `io_create_symlink`
+  (dangling targets allowed, `Err(already_exists)` when the
+  link path is taken), and `io_set_mtime_ms` (stamp a file's
+  modification time, access time preserved on POSIX; negative
+  times refused, since `io_mtime_ms` cannot report them).
+  Honest Windows limits, documented in `io.xh`: permissions
+  honour only the owner-write/read-only bit (reported back as
+  292/438), `io_read_link` is `Err(other)` there (stored-target
+  readback not implemented), symlink creation needs Developer
+  Mode or elevation, and mtime setting is one-second resolution
+  and also sets the access time. New xprt primitives
+  (`xprt_fs_permissions`/`_set_permissions`/`_read_link`/
+  `_create_symlink`/`_set_mtime_ms`, `xprt_sys_env_snapshot`
+  with key/value accessors); golden-checked with exact values
+  and error kinds (`io_os_meta2`).
+
 - Formal core: backend heap-vector ∀-theorem —
   the `BackendControl` model gains a heap layer
   (`HExpr`/`HVal`/`HShape`) on top of the sum

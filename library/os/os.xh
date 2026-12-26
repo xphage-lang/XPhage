@@ -63,6 +63,9 @@ extern "C" {
     pulse xprt_sys_env_get(key: str) -> int
     pulse xprt_sys_env_set(key: str, val: str) -> int
     pulse xprt_sys_env_remove(key: str) -> int
+    pulse xprt_sys_env_snapshot() -> int
+    pulse xprt_sys_env_key_at(i: int) -> str
+    pulse xprt_sys_env_value_at(i: int) -> str
     pulse xprt_sys_isatty(fd: int) -> int
     pulse xprt_sys_home_dir() -> str
     pulse xprt_sys_platform() -> str
@@ -631,6 +634,30 @@ pulse os_env_remove(key: str) -> Result<bool, IoError> {
     atom st = xprt_sys_env_remove(key)
     if st == 0 { return Result.Ok(true) }
     return Result.Err(iox_fail(st, key))
+}
+
+// Every environment variable, as a snapshot Map taken at the
+// call: later os_env_set/os_env_remove calls do not change the
+// returned map, and a variable set-but-empty is present with
+// value "". This is the form a driver wants when it forwards a
+// filtered environment to a child process or prints one for a
+// bug report; enumeration order follows the Map contract
+// (unspecified -- use collections' map_keys_sorted for a
+// deterministic listing). Values are exact, including any
+// '=' or newline they contain. If the inherited environment
+// somehow lists a key twice, the first occurrence wins, matching
+// os_env_get. On Windows the hidden per-drive entries (keys
+// starting with '=') are omitted, as they are not variables a
+// program can set or look up by name.
+pulse os_env_all() -> Map<str, str> {
+    atom n = xprt_sys_env_snapshot()
+    atom out: Map<str, str> = spawn Map<str, str> { }
+    shadow i = 0
+    while i < n {
+        out.set(xprt_sys_env_key_at(i), xprt_sys_env_value_at(i))
+        i += 1
+    }
+    return out
 }
 
 // Is the stream attached to a terminal? The decision a driver
