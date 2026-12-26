@@ -461,6 +461,24 @@ int64_t xprt_signal_take(int64_t id);
 int64_t xprt_signal_peek(int64_t id);
 int64_t xprt_signal_raise(int64_t id);
 int64_t xprt_signal_supported(int64_t id);
+/* MMAP primitives (mmap module): memory-mapped regular
+ * files, bounds-checked byte access, no raw pointer escapes.
+ * open mode: 1 read-only, 2 read-write; create_len > 0
+ * (mode 2) creates/truncates to exactly that length first,
+ * 0 maps the existing file at its size then (empty and
+ * non-regular files are refused). Length is fixed at open.
+ * get returns 0..255 or -kind; set/flush return 0 or -kind
+ * (set on a read-only mapping is -2). Handles are
+ * generation-checked; close consumes exactly once (stale
+ * panics by name) and msyncs read-write mappings first.
+ * POSIX mmap/msync MAP_SHARED; Windows/WASI open is -8
+ * (other) naming the platform. */
+int64_t xprt_mmap_open(const char* path, int64_t mode, int64_t create_len);
+int64_t xprt_mmap_len(int64_t handle);
+int64_t xprt_mmap_get(int64_t handle, int64_t i);
+int64_t xprt_mmap_set(int64_t handle, int64_t i, int64_t v);
+int64_t xprt_mmap_flush(int64_t handle);
+int64_t xprt_mmap_close(int64_t handle);
 /* Program arguments: the generated entry point calls
  * xprt_args_init(argc, argv) before any user code runs; the
  * values are copied, so the runtime owns them. Index 0 is the
