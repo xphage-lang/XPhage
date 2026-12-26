@@ -2542,6 +2542,17 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
+- `io_is_executable` / `io_canonical_path` on
+  DragonFly BSD (and any root-run process):
+  executable now requires a regular file with an
+  execute bit in addition to `access(X_OK)` —
+  root passes `access` on plain files — and
+  canonicalisation uses a fixed buffer instead of
+  the `realpath(path, NULL)` extension DragonFly
+  libc does not support. Guarded by the existing
+  `os/io` driver-surface golden, which failed on
+  the DragonFly CI VM.
+
 - LLVM backend: temporaries created inside a `probe`
   arm are now destroyed on the arm path. They were
   recorded in the enclosing statement's temp scope

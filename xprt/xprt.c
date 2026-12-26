@@ -3374,6 +3374,12 @@ int64_t xprt_fs_is_executable(const char* path) {
     return (_stricmp(ext, ".exe") == 0 || _stricmp(ext, ".bat") == 0
             || _stricmp(ext, ".cmd") == 0 || _stricmp(ext, ".com") == 0) ? 1 : 0;
 #else
+    /* access(X_OK) alone reports true for a plain file when the
+     * process runs as root (DragonFly CI VM); require a regular
+     * file with at least one execute bit as well. */
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    if ((st.st_mode & 0111) == 0) return 0;
     return access(path, X_OK) == 0 ? 1 : 0;
 #endif
 }
@@ -3390,10 +3396,11 @@ int64_t xprt_fs_canonical(const char* path) {
     xp_errmsg_buf[0] = '\0';
     return 0;
 #else
-    char* r = realpath(path, NULL);
-    if (!r) return xp_fail();
-    xp_result_set(r);
-    free(r);
+    /* Fixed buffer: realpath(path, NULL) is a GNU/BSD extension
+     * not supported by every libc (DragonFly). */
+    char buf[4096];
+    if (!realpath(path, buf)) return xp_fail();
+    xp_result_set(buf);
     xp_errmsg_buf[0] = '\0';
     return 0;
 #endif
