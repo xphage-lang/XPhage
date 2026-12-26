@@ -2234,13 +2234,119 @@ Honest scope: one loan identity over an abstract
 statement tree.  Which statements use/mutate/kill a
 given loan — name resolution, scopes and shadowing,
 place-suffix overlap beyond `placeAlias`, callee
-summaries, placeholder origins and XP3021, lambda
-capture regions, const-bound loop guarantees — is
-the C++ solver's front half and is not mechanized;
+summaries, lambda capture regions, const-bound loop
+guarantees — is the C++ solver's front half and is
+not mechanized; placeholder origins and XP3021 are
+the next section;
 subset edges are body-wide, as in the solver, not
 per-point as in MIR Polonius.  The linkage is a
 corpus differential over the twenty-nine shapes, not
 a refinement proof over all programs.  Not a
+whole-language or Rust-level claim; the limitations
+section stays, no `sorry`.
+
+## Analyser placeholder ∀-theorem: XP3021 illegal subset
+
+The loan layer left placeholder origins in the C++
+solver's front half.  Reading `loan_liveness.cpp`,
+the XP3021 decision itself is not entangled with
+name resolution or summaries: once the front half
+has built the subset-edge graph and recorded flow
+sites, the check is a pure graph predicate plus two
+emission rules, and that shape is what the new
+`AnalyserPlaceholder` layer module mechanizes, over
+the loan layer's `OriginReaches` closure.  (Lambda
+capture regions are entangled with scope walking
+and capture snapshots in the same file, so they
+stay for a later chunk.)  A placeholder origin
+stands for the unknown loans behind a
+`ref`/`mut_ref` parameter, `self`, or a borrow
+return; a local loan flowing into one — returned,
+assigned or stored into a parameter place, pushed
+through a placeholder receiver, assigned into
+`self`, or handed to a callee whose summary stores
+that parameter — is an illegal subset, because the
+placeholder may outlive the local storage.
+Grounding, ideas in XPhage's own form: the Polonius
+loan/relation rules (placeholder origins, illegal
+subsets), Rust RFC 2094, RustBelt (POPL 2018) and
+Oxide (arXiv:1903.00982).
+
+Origin classification is the solver's own
+(`classifyOrigin`): local + borrowed + named place
+is the illegal class (`classifyOrigin_localBorrowed_iff`);
+a direct local place entered with `borrowed = false`
+is not (`classifyOrigin_direct_local`) — returning
+it is XP3005's report — while the same place
+reached through a loan or a call is
+(`classifyOrigin_through_loan`).  The predicate
+`illegalFlow` is a local-borrowed origin reaching
+the flowing value's origin through subset edges.
+Proved for every graph: a local loan is illegal
+directly (`illegalFlow_self`), through a reborrow
+chain (`illegalFlow_step`), and illegality is
+monotone in edges and classification
+(`illegalFlow_mono_edges`, `illegalFlow_mono_class`);
+no local-borrowed origin in the closure means no
+XP3021 (`not_illegalFlow_of_no_localBorrowed`), so
+placeholder-to-placeholder flow and plain copies
+are legal (`not_illegalFlow_of_all_placeholder`,
+`not_illegalFlow_of_all_other`).  A conditional
+origin wired into a fresh origin is illegal exactly
+when a branch source already was, or the fresh
+origin already was (`illegalFlow_fresh_iff`, over
+`originReaches_fresh_sources`); branch union is
+exact (`illegalFromSeeds_append_iff`,
+`illegalFromSeeds_flatMap_iff`), so one local branch
+poisons the conditional and two parameter branches
+stay legal.  Recording mirrors `record_flow`: a
+value adding no subset edge — a plain copy, an
+unknown call — records no site and is never judged
+(`recordFlow_no_flow`).
+
+Emission `emit3021` walks the recorded sites in
+order and reports a site when its flow is illegal,
+its line is not already reported by XP3005, and its
+`(line, placeholder)` key was not already reported.
+Proved for every site list: every emitted site was
+recorded, is illegal and unsuppressed
+(`mem_emit3021`, and `mem_emit3021_illegalFlow`
+ties the boolean oracle back to the graph
+predicate); the first illegal unsuppressed site of
+each key is always reported
+(`mem_emit3021Go_of_first`,
+`mem_emit3021_of_illegalFlow`); emitted keys are
+duplicate-free (`emit3021_keys_nodup`) — two
+storing calls on one line still report twice in the
+solver, because each mints a fresh placeholder;
+a fully XP3005-suppressed or fully legal site list
+emits nothing (`emit3021Go_eq_nil_of_all_suppressed`,
+`emit3021Go_eq_nil_of_all_legal`); and emission
+never invents sites (`emit3021Go_length_le`).
+`tests/formal/check_placeholder_linkage.py` (run by
+`make check-formal`) pins twenty-nine generated
+shapes — a local loan, a parameter borrow and a
+plain copy into each sink (assignment, parameter
+field, storing callee, placeholder-receiver push,
+`self`, borrow return), a reading callee, reborrow
+chains, conditional origins with one local and with
+two parameter branches, an escaping call between
+loan and sink, XP3005 suppression on return shapes,
+and dedup by line/placeholder/call — against the
+real C++ analyser, exact codes in order, with a
+flipped-expectation self-test.
+
+Honest scope: the subset graph, each origin's
+classification, which expressions record a flow
+site, the XP3005 line set, and the boolean oracle
+fed to emission are inputs from the C++ solver's
+front half — name resolution, scopes/shadowing,
+callee summaries, place-suffix construction and
+lambda capture regions are not mechanized; subset
+edges are body-wide, as in the solver, not
+per-point as in MIR Polonius.  The linkage is a
+corpus differential over the twenty-nine shapes,
+not a refinement proof over all programs.  Not a
 whole-language or Rust-level claim; the limitations
 section stays, no `sorry`.
 
