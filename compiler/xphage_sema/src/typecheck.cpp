@@ -32,6 +32,10 @@ bool SemanticAnalyzer::check_assignable(const std::string& expected, const std::
     // Abstract (generic) types are the monomorphizer's business.
     std::vector<std::string> abstract = abstract_names;
     abstract.insert(abstract.end(), current_fn_tparams_.begin(), current_fn_tparams_.end());
+    // Call-site inference variables: the generic call's unify step
+    // binds (or conflict-checks) them once the argument's own type
+    // is known, so a mention here is not yet a mismatch.
+    abstract.insert(abstract.end(), inference_tparams_.begin(), inference_tparams_.end());
     for (auto& kv : fn_type_params_) abstract.push_back(kv.first);
     if (mentions_any(expected, abstract) || mentions_any(actual, abstract)) return true;
     // Closure-involved mismatches are always reported. Other

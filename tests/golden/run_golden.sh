@@ -815,6 +815,13 @@ check_eq "closures: self-capture is XP2066" "$(err_code "$DIR/closures/err_self_
 check_eq "closures: top-level closure with explicit main is XP2061" "$(err_code "$DIR/closures/err_toplevel_main.xp")" "XP2061"
 check_eq "closures: flux closure is XP2063" "$(err_code "$DIR/closures/err_flux_closure.xp")" "XP2063"
 check_eq "closures: generic pulse as value is XP2068" "$(err_code "$DIR/closures/err_generic_value.xp")" "XP2068"
+check_eq "closures: generic type parameter bound by closure annotation/body return" "$(run "$DIR/closures/generic_closure_infer.xp")" "42
+42
+n=3
+4
+21
+42"
+check_eq "closures: annotated parameter shape mismatch is XP2065" "$(err_code "$DIR/closures/err_generic_closure_shape.xp")" "XP2065"
 
 section "Stage 5: memory safety + diagnostics (probe patterns, panic parity, teaching errors, allocation loops)"
 check_eq "probe: bool patterns diverge true/false" "$(run "$DIR/stage5/probe_bool.xp")" "yes"

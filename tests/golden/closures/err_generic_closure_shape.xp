@@ -1,0 +1,7 @@
+// An annotated closure parameter whose shape cannot unify with
+// the expected nested-generic type is still XP2065.
+forge Box<T> { value: T }
+pulse run_box<T>(f: pulse(Box<T>) -> T) -> T {
+    return f(spawn Box<T> { value: 41 })
+}
+pulse main() { beam run_box(|v: Vec<int>| v.len()) }

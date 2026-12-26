@@ -2736,6 +2736,24 @@ of the release notes, not an afterthought.
 
 ### Fixed
 
+- Generic closure inference (XP2065): a type
+  parameter can now be bound by the closure
+  argument itself — its annotated parameter type
+  (nested generics included, `run(|bx: Box<int>| ...)`
+  for `run<T>(pulse(Box<T>) -> T)`), its annotated
+  return type, or its body's return type
+  (`map2(v, |x| f"n={x}")` binding `U = str`) —
+  instead of failing with a spurious mismatched-types
+  error whenever no earlier argument had already
+  fixed it. An annotated type whose shape cannot
+  unify with the expected type is still XP2065, and
+  a later argument disagreeing with the bound type
+  is still XP2013. Guarded by the new goldens
+  `generic type parameter bound by closure
+  annotation/body return` and `annotated parameter
+  shape mismatch is XP2065`, exact on the
+  transpiler, XIL and LLVM backends.
+
 - `io_is_executable` / `io_canonical_path` on
   DragonFly BSD (and any root-run process):
   executable now requires a regular file with an

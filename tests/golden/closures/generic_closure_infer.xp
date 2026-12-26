@@ -1,0 +1,49 @@
+// Generic closure inference: a type parameter may be bound by the
+// closure argument itself — its annotated parameter type (nested
+// generic included), its annotated return type, or its body's
+// return type — not only by an earlier non-closure argument.
+forge Box<T> { value: T }
+
+// T bound only by the annotated nested-generic parameter Box<int>.
+pulse run_box<T>(f: pulse(Box<T>) -> T) -> T {
+    return f(spawn Box<T> { value: 41 })
+}
+
+// T bound only by the annotated parameter int.
+pulse apply<T>(f: pulse(T) -> T, x: T) -> T { return f(x) }
+
+// U bound only by the closure body's return type str.
+pulse map2<T, U>(v: Vec<T>, f: pulse(T) -> U) -> Vec<U> {
+    shadow out: Vec<U> = spawn Vec<U> { }
+    for x in v { out.push(f(x)) }
+    return out
+}
+
+// T bound only by the closure body's return type Vec<int>.
+pulse make<T>(f: pulse() -> Vec<T>) -> Vec<T> { return f() }
+
+// T bound through a closure-typed parameter plus the body return.
+pulse apply_fn<T>(g: pulse(pulse(T) -> T) -> T, x: T) -> T {
+    return g(|n: T| n)
+}
+
+// T bound to a whole closure type.
+pulse id<T>(x: T) -> T { return x }
+
+pulse main() {
+    beam run_box(|bx: Box<int>| bx.value + 1)
+    beam apply(|n: int| n + 1, 41)
+    shadow v: Vec<int> = spawn Vec<int> { }
+    v.push(3)
+    atom r = map2(v, |x| f"n={x}")
+    beam r.get(0)
+    atom made = make(|| {
+        shadow out: Vec<int> = spawn Vec<int> { }
+        out.push(4)
+        return out
+    })
+    beam made.get(0)
+    beam apply_fn(|h| h(20) + 1, 0)
+    atom f = id(|n: int| n + 1)
+    beam f(41)
+}

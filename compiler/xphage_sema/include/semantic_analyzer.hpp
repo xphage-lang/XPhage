@@ -680,6 +680,12 @@ private:
     std::string                     current_fn_name_;      // empty outside any pulse
     std::string                     current_fn_ret_;       // declared return type; empty = returns nothing
     std::vector<std::string>        current_fn_tparams_;   // enclosing pulse's own type parameters
+    // Type parameters of a generic call still unbound while its
+    // arguments are checked: a closure argument's annotated
+    // parameter/return types (and its body's return type) are
+    // evidence that binds them at the call site, so checks against
+    // a type mentioning one are shape checks, not mismatches.
+    std::vector<std::string>        inference_tparams_;
 
     // ── Diagnostic helpers ──────────────────────────────────────
     void error(const std::string& code, const Span& span, const std::string& msg,

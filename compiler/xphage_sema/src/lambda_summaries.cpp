@@ -1827,7 +1827,17 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
     for (size_t i = 0; i < actual; i++) {
         std::string pattern = i < expected_args ? sig.param_types[i] : "";
         std::string want = pattern.empty() ? "" : subst_type(pattern);
+        // Still-unbound type parameters are inference variables
+        // while this argument is checked: a closure argument may
+        // bind them through its annotated parameter/return types
+        // (`run(|bx: Box<int>| ...)` for run<T>(pulse(Box<T>) -> T))
+        // or through its body's return type (`map2(v, |x| f"{x}")`
+        // binding U = str). The unify below then binds/conflicts.
+        std::vector<std::string> saved_inference = inference_tparams_;
+        for (auto& tp : tparams)
+            if (!subst.count(tp)) inference_tparams_.push_back(tp);
         std::string got = check_expr(n->children[i + 1], want);
+        inference_tparams_ = saved_inference;
         if (pattern.empty() || got.empty() || got == "auto") continue;
         std::unordered_map<std::string, std::string> before = subst;
         if (!unify_pattern(pattern, got, tparams, subst)) {
@@ -2348,7 +2358,8 @@ std::string SemanticAnalyzer::check_lambda(const ASTNodePtr& expr,
     std::string expected_ret;
     bool has_expected_fn = fntype::split_fn_type(expected, expected_params, expected_ret);
     if (!expected.empty() && expected != "auto" && !has_expected_fn &&
-        !mentions_any(expected, current_fn_tparams_)) {
+        !mentions_any(expected, current_fn_tparams_) &&
+        !mentions_any(expected, inference_tparams_)) {
         error("XP2065", expr->span,
               "mismatched types: expected `" + expected + "`, found a closure",
               1, "a closure's type is written `pulse(int) -> int`");
@@ -2361,6 +2372,29 @@ std::string SemanticAnalyzer::check_lambda(const ASTNodePtr& expr,
                   std::to_string(expected_params.size()),
               1, "a closure's signature must match the expected type exactly");
     }
+
+    // An annotated type against an expected type that mentions a
+    // call-site inference variable is evidence for binding it, not
+    // a mismatch — provided the shapes unify (`Box<int>` against
+    // `Box<T>` binds T = int; `Vec<int>` against `Box<T>` is still
+    // XP2065). The generic call's unify does the actual binding.
+    auto check_shape = [&](const std::string& pattern, const std::string& actual,
+                           const Span& span, const char* context) {
+        if (!mentions_any(pattern, inference_tparams_)) {
+            check_assignable(pattern, actual, span, context);
+            return;
+        }
+        std::unordered_map<std::string, std::string> trial;
+        if (!unify_pattern(pattern, actual, inference_tparams_, trial) &&
+            !mentions_any(actual, current_fn_tparams_)) {
+            error("XP2065", span,
+                  std::string("mismatched types in ") + context + ": expected `" +
+                      pattern + "`, found `" + actual + "`",
+                  1,
+                  "the annotated type must have the same shape as the "
+                  "expected type `" + pattern + "`");
+        }
+    };
 
     // Parameter types: annotation wins, else the expected type.
     std::vector<std::string> param_types;
@@ -2382,19 +2416,30 @@ std::string SemanticAnalyzer::check_lambda(const ASTNodePtr& expr,
                   "binding: `atom f: pulse(int) -> int = |" + p->value + "| ...`");
             t = "int"; // keep checking the body with something concrete
         } else if (!p->extra.empty() && i < expected_params.size()) {
-            check_assignable(expected_params[i], p->extra, span_with_extent(p), "closure parameter");
+            check_shape(expected_params[i], p->extra, span_with_extent(p), "closure parameter");
         }
         validate_type_string(t, p->span, "parameter", true);
         p->extra = t;
         param_types.push_back(t);
     }
 
-    // Return type: annotation, else expected, else inferred.
+    // Return type: annotation, else expected, else inferred. An
+    // expected return mentioning a call-site inference variable
+    // (`pulse(T) -> U` with U unbound) is instead inferred from
+    // the body, so the body's return type binds the variable at
+    // the call site; the shape is checked once it is known. A
+    // function-typed expected return keeps the expected type, so
+    // a nested closure still gets its parameter types from it.
     std::string ret = expr->extra2;
-    if (ret.empty() && has_expected_fn && expected_ret != "auto") ret = expected_ret;
+    const bool infer_from_body =
+        ret.empty() && has_expected_fn && expected_ret != "auto" &&
+        mentions_any(expected_ret, inference_tparams_) &&
+        !fntype::contains_fn_type(expected_ret);
+    if (ret.empty() && has_expected_fn && expected_ret != "auto" && !infer_from_body)
+        ret = expected_ret;
     const bool infer_ret = ret.empty();
     if (!expr->extra2.empty() && has_expected_fn && expected_ret != "auto")
-        check_assignable(expected_ret, expr->extra2, span_with_extent(expr), "closure return type");
+        check_shape(expected_ret, expr->extra2, span_with_extent(expr), "closure return type");
     if (!ret.empty()) validate_type_string(ret, expr->span, "return type", true);
 
     // Check the body with the closure as the enclosing function:
@@ -2479,6 +2524,17 @@ std::string SemanticAnalyzer::check_lambda(const ASTNodePtr& expr,
         } else {
             check_assignable(ret, body_type, span_with_extent(body), "closure return value");
         }
+    }
+
+    if (infer_from_body && ret == "void" && expected_ret != "void") {
+        // A void body binds nothing: without this, `T = void`
+        // leaked into the backends as a raw C++ error.
+        error("XP2065", span_with_extent(body),
+              "mismatched types in closure return value: expected `" +
+                  expected_ret + "`, found `void`",
+              1, "the closure must return a value of type `" + expected_ret + "`");
+    } else if (infer_from_body) {
+        check_shape(expected_ret, ret, span_with_extent(body), "closure return value");
     }
 
     restore_moved(lambda_entry);
