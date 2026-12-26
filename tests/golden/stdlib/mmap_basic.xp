@@ -1,0 +1,204 @@
+~link "mmap"
+~link "io"
+~link "string"
+
+// mmap: memory-mapped files, bounds-checked byte access.
+// Pattern byte i = (i * 37 + 11) % 256 over 8192 bytes;
+// checksum/spots/slice values are a Python oracle:
+//   sum = 1044480, b[0]=11 b[1]=48 b[100]=127 b[4096]=11
+//   b[8191]=230, first four bytes 11 48 85 122.
+// POSIX form (Windows/WASI open is Err(other) by design).
+
+pulse show_err(label: str, kind: int) {
+    beam f"{label} err {kind} {io_error_kind_name(kind)}"
+}
+
+pulse main() {
+    atom dir_r = io_make_temp_dir()
+    shadow dir = ""
+    probe dir_r {
+        diverge Result.Ok(d) -> { dir = d }
+        diverge Result.Err(e) -> { beam f"temp_dir err {e.kind}"; return }
+    }
+    atom path = f"{dir}/data.bin"
+
+    // Refusals first: missing, empty, directory, bad create.
+    probe mmap_open_read(f"{dir}/missing.bin") {
+        diverge Result.Ok(m) -> { beam "open_missing ok"; mmap_close(m) }
+        diverge Result.Err(e) -> show_err("open_missing", e.kind)
+    }
+    io_write(path, "")
+    probe mmap_open_read(path) {
+        diverge Result.Ok(m) -> { beam "open_empty ok"; mmap_close(m) }
+        diverge Result.Err(e) -> show_err("open_empty", e.kind)
+    }
+    probe mmap_open_read(dir) {
+        diverge Result.Ok(m) -> { beam "open_dir ok"; mmap_close(m) }
+        diverge Result.Err(e) -> show_err("open_dir", e.kind)
+    }
+    probe mmap_create(path, 0) {
+        diverge Result.Ok(m) -> { beam "create_zero ok"; mmap_close(m) }
+        diverge Result.Err(e) -> show_err("create_zero", e.kind)
+    }
+    probe mmap_create("", 16) {
+        diverge Result.Ok(m) -> { beam "create_empty_path ok"; mmap_close(m) }
+        diverge Result.Err(e) -> show_err("create_empty_path", e.kind)
+    }
+
+    // Create 8192 zero-filled bytes, fill the pattern, flush.
+    probe mmap_create(path, 8192) {
+        diverge Result.Ok(m) -> {
+            beam f"create len {mmap_len(m)} mode {mmap_mode(m)} writable {mmap_is_writable(m)} path_ok {mmap_path(m) == path}"
+            probe mmap_get(m, 0) {
+                diverge Result.Ok(b) -> beam f"zero_fill_first {b}"
+                diverge Result.Err(e) -> show_err("zero_fill_first", e.kind)
+            }
+            probe mmap_get(m, 8191) {
+                diverge Result.Ok(b) -> beam f"zero_fill_last {b}"
+                diverge Result.Err(e) -> show_err("zero_fill_last", e.kind)
+            }
+            shadow i = 0
+            shadow set_failures = 0
+            while i < 8192 {
+                probe mmap_set(m, i, (i * 37 + 11) % 256) {
+                    diverge Result.Ok(v) -> { }
+                    diverge Result.Err(e) -> { set_failures += 1 }
+                }
+                i += 1
+            }
+            beam f"pattern_set_failures {set_failures}"
+            shadow sum = 0
+            shadow j = 0
+            while j < 8192 {
+                probe mmap_get(m, j) {
+                    diverge Result.Ok(b) -> { sum += b }
+                    diverge Result.Err(e) -> { sum -= 1 }
+                }
+                j += 1
+            }
+            beam f"pattern_checksum {sum}"
+            probe mmap_flush(m) {
+                diverge Result.Ok(v) -> beam f"flush_rw {v}"
+                diverge Result.Err(e) -> show_err("flush_rw", e.kind)
+            }
+            mmap_close(m)
+            beam "create_closed true"
+        }
+        diverge Result.Err(e) -> show_err("create", e.kind)
+    }
+    probe io_size(path) {
+        diverge Result.Ok(n) -> beam f"file_size {n}"
+        diverge Result.Err(e) -> show_err("file_size", e.kind)
+    }
+
+    // Read-only reopen: spots, slice window, refusals.
+    probe mmap_open_read(path) {
+        diverge Result.Ok(m) -> {
+            beam f"open_read len {mmap_len(m)} mode {mmap_mode(m)} writable {mmap_is_writable(m)}"
+            shadow spots = ""
+            shadow idxs: Vec<int> = spawn Vec<int> { }
+            idxs.push(0)
+            idxs.push(1)
+            idxs.push(100)
+            idxs.push(4096)
+            idxs.push(8191)
+            shadow k = 0
+            while k < 5 {
+                probe mmap_get(m, idxs[k]) {
+                    diverge Result.Ok(b) -> { spots = spots + f" {b}" }
+                    diverge Result.Err(e) -> { spots = spots + " err" }
+                }
+                k += 1
+            }
+            beam f"spots{spots}"
+            probe mmap_read_slice(m, 0, 4) {
+                diverge Result.Ok(s) -> beam f"slice_head {s.len()} {cast(s.byte_at(0), int)} {cast(s.byte_at(1), int)} {cast(s.byte_at(2), int)} {cast(s.byte_at(3), int)}"
+                diverge Result.Err(e) -> show_err("slice_head", e.kind)
+            }
+            probe mmap_read_slice(m, 8192, 0) {
+                diverge Result.Ok(s) -> beam f"slice_empty_at_end {s.len()}"
+                diverge Result.Err(e) -> show_err("slice_empty_at_end", e.kind)
+            }
+            probe mmap_read_slice(m, 8190, 4) {
+                diverge Result.Ok(s) -> beam f"slice_overflow ok {s.len()}"
+                diverge Result.Err(e) -> show_err("slice_overflow", e.kind)
+            }
+            probe mmap_get(m, -1) {
+                diverge Result.Ok(b) -> beam f"get_negative ok {b}"
+                diverge Result.Err(e) -> show_err("get_negative", e.kind)
+            }
+            probe mmap_get(m, 8192) {
+                diverge Result.Ok(b) -> beam f"get_past_end ok {b}"
+                diverge Result.Err(e) -> show_err("get_past_end", e.kind)
+            }
+            probe mmap_set(m, 0, 65) {
+                diverge Result.Ok(v) -> beam f"set_readonly ok {v}"
+                diverge Result.Err(e) -> show_err("set_readonly", e.kind)
+            }
+            probe mmap_write_slice(m, 0, "nope") {
+                diverge Result.Ok(n) -> beam f"write_slice_readonly ok {n}"
+                diverge Result.Err(e) -> show_err("write_slice_readonly", e.kind)
+            }
+            probe mmap_flush(m) {
+                diverge Result.Ok(v) -> beam f"flush_readonly {v}"
+                diverge Result.Err(e) -> show_err("flush_readonly", e.kind)
+            }
+            mmap_close(m)
+        }
+        diverge Result.Err(e) -> show_err("open_read", e.kind)
+    }
+
+    // Read-write reopen: slice patch, all-or-nothing overflow,
+    // byte-value range, close syncs without an explicit flush.
+    probe mmap_open_read_write(path) {
+        diverge Result.Ok(m) -> {
+            probe mmap_write_slice(m, 100, "XPhage") {
+                diverge Result.Ok(n) -> beam f"write_slice {n}"
+                diverge Result.Err(e) -> show_err("write_slice", e.kind)
+            }
+            probe mmap_read_slice(m, 100, 6) {
+                diverge Result.Ok(s) -> beam f"slice_patched {s}"
+                diverge Result.Err(e) -> show_err("slice_patched", e.kind)
+            }
+            probe mmap_write_slice(m, 8188, "toolong!") {
+                diverge Result.Ok(n) -> beam f"write_slice_overflow ok {n}"
+                diverge Result.Err(e) -> show_err("write_slice_overflow", e.kind)
+            }
+            probe mmap_get(m, 8188) {
+                diverge Result.Ok(b) -> beam f"overflow_unchanged {b == (8188 * 37 + 11) % 256}"
+                diverge Result.Err(e) -> show_err("overflow_unchanged", e.kind)
+            }
+            probe mmap_set(m, 0, 255) {
+                diverge Result.Ok(v) -> beam f"set_255 {v}"
+                diverge Result.Err(e) -> show_err("set_255", e.kind)
+            }
+            probe mmap_set(m, 0, 256) {
+                diverge Result.Ok(v) -> beam f"set_256 ok {v}"
+                diverge Result.Err(e) -> show_err("set_256", e.kind)
+            }
+            mmap_close(m)
+            beam "rw_closed true"
+        }
+        diverge Result.Err(e) -> show_err("open_read_write", e.kind)
+    }
+
+    // The patch and the 255 reached the file (close synced).
+    probe mmap_open_read(path) {
+        diverge Result.Ok(m) -> {
+            probe mmap_read_slice(m, 100, 6) {
+                diverge Result.Ok(s) -> beam f"persisted_slice {s}"
+                diverge Result.Err(e) -> show_err("persisted_slice", e.kind)
+            }
+            probe mmap_get(m, 0) {
+                diverge Result.Ok(b) -> beam f"persisted_byte0 {b}"
+                diverge Result.Err(e) -> show_err("persisted_byte0", e.kind)
+            }
+            mmap_close(m)
+        }
+        diverge Result.Err(e) -> show_err("reopen_read", e.kind)
+    }
+    probe io_remove_all(dir) {
+        diverge Result.Ok(v) -> beam f"cleanup {v} exists {io_exists(path)}"
+        diverge Result.Err(e) -> show_err("cleanup", e.kind)
+    }
+}
