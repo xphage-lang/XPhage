@@ -1,0 +1,33 @@
+open_missing err 1 not_found
+open_empty err 7 invalid_input
+open_dir err 4 is_directory
+create_zero err 7 invalid_input
+create_empty_path err 7 invalid_input
+create len 8192 mode 2 writable true path_ok true
+zero_fill_first 0
+zero_fill_last 0
+pattern_set_failures 0
+pattern_checksum 1044480
+flush_rw true
+create_closed true
+file_size 8192
+open_read len 8192 mode 1 writable false
+spots 11 48 127 11 230
+slice_head 4 11 48 85 122
+slice_empty_at_end 0
+slice_overflow err 7 invalid_input
+get_negative err 7 invalid_input
+get_past_end err 7 invalid_input
+set_readonly err 2 permission_denied
+write_slice_readonly err 2 permission_denied
+flush_readonly true
+write_slice 6
+slice_patched XPhage
+write_slice_overflow err 7 invalid_input
+overflow_unchanged true
+set_255 true
+set_256 err 7 invalid_input
+rw_closed true
+persisted_slice XPhage
+persisted_byte0 255
+cleanup true exists false
