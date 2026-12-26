@@ -150,7 +150,7 @@ static Program resolve_module(const std::string& name,
 // names are resolved here.
 static const std::unordered_set<std::string>& stdlib_module_names() {
     static const std::unordered_set<std::string> names = {
-        "core", "io", "math", "string", "collections", "algo", "net", "os", "crypt", "ai", "solver", "json", "task", "gfx", "csv", "regex", "datetime", "world", "ffi", "process", "clock", "filelock", "signal"
+        "core", "io", "math", "string", "collections", "algo", "net", "os", "crypt", "ai", "solver", "json", "task", "gfx", "csv", "regex", "datetime", "world", "ffi", "process", "clock", "filelock", "signal", "mmap"
     };
     return names;
 }
