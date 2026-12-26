@@ -25,6 +25,53 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: analyser placeholder ∀-theorem — a
+  new `AnalyserPlaceholder` layer module mechanizes
+  the XP3021 illegal-subset check the loan layer
+  left in the C++ solver's front half (chosen over
+  lambda capture regions because, once the front
+  half has built the subset graph and recorded flow
+  sites, the XP3021 decision is a pure graph
+  predicate plus two emission rules, while lambda
+  capture is entangled with scope walking).  Origin
+  classification is the solver's own (local +
+  borrowed + named place is the illegal class; a
+  direct local place is XP3005's report, not
+  XP3021's), `illegalFlow` is a local-borrowed origin
+  reaching the flowing value through subset edges,
+  a conditional origin into a fresh origin is
+  illegal exactly when a branch source is, and
+  emission reports the first illegal,
+  XP3005-unsuppressed site of each
+  `(line, placeholder)` key.  Proved for every graph
+  and site list: placeholder-to-placeholder flow and
+  plain copies are legal, a local loan is illegal
+  directly, through a reborrow chain and through a
+  conditional origin with one local branch,
+  illegality is monotone in edges and
+  classification, emission is sound and complete for
+  the first site of each key, emitted keys are
+  duplicate-free, and a fully suppressed or fully
+  legal site list emits nothing.  Twenty-nine
+  generated shapes (local loan / parameter borrow /
+  plain copy into assignment, parameter-field,
+  storing-callee, placeholder-push, `self` and
+  borrow-return sinks, reborrow and conditional
+  origins, XP3005 suppression, dedup) are pinned
+  against the real C++ analyser by
+  `tests/formal/check_placeholder_linkage.py` in
+  `make check-formal`.  Honest scope: the subset
+  graph, origin classification, flow-site recording,
+  XP3005 line set and boolean oracle are front-half
+  inputs; name resolution, scopes/shadowing, callee
+  summaries, place-suffix construction and lambda
+  capture regions stay unmechanized, subset edges
+  body-wide as in the solver; corpus differential,
+  not a refinement proof.  Not a whole-language
+  claim, the limitations section stays, no `sorry`.
+  Sources: Polonius loan/relation rules; Rust RFC
+  2094; Jung et al., RustBelt, *POPL* 2018; Weiss et
+  al., Oxide, arXiv:1903.00982.
 - Formal core: analyser loan ∀-theorem — a new
   `AnalyserLoan` layer module mechanizes the XP3020
   borrow-loan analysis the straight-line event core
