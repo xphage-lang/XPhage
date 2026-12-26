@@ -38,8 +38,9 @@ TACAS 1998).
 Honest scope: twenty-nine generated program shapes, not
 all programs.  Deeper place paths, closures capturing
 loans, callee summaries beyond one conditional-origin
-call, placeholder origins (XP3021) and const-bound
-guarantees beyond the two for shapes remain covered
+call and const-bound guarantees beyond the two for
+shapes remain covered (placeholder origins / XP3021
+are pinned by check_placeholder_linkage.py)
 only by the corpora and golden tests.  Corpus
 differential, not a refinement proof; not a
 whole-language claim.
