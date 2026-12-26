@@ -25,6 +25,42 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: parser statement-form ∀-theorem — a
+  new `ParserStmtForms` layer module mechanizes two
+  statement forms the declaration/block layer left
+  outside: `probe`/`diverge` pattern matching
+  (`probe subject { diverge Pattern -> body … }`, the
+  subject a full expression, arm bodies a block, one
+  modelled keyword statement (`beam`/`return`/
+  `break`/`continue`) or an expression; patterns the
+  wildcard `_`, a bare binding, a qualified
+  enum-variant pattern with payload bindings
+  (`Shape.Circle(r)`, `Geo::Shape::Circle(r)`), and
+  string/integer/float/char/bool literals with an
+  optional leading `-`) and `vortex`, the try/catch
+  statement (`vortex { body }` with an optional
+  `catch`, `catch { body }` or `catch (e) { body }`
+  clause). Blocks are this layer's statement
+  sequences, so the two forms nest inside each other;
+  every other statement is the declaration/block
+  layer's parser unchanged. Progress, remainder and
+  well-formedness are proved for every token list and
+  fuel (`parseXStmtF_spec`, `parseXBlockF_spec`,
+  `parsePatternF_spec`). Honest scope: grammar only —
+  pattern exhaustiveness/usefulness, binding scope
+  and types, runtime matching and exception
+  semantics, the other statement-keyword arm bodies,
+  a `probe` inside an `if`/`while`/`for` or
+  declaration body, and the remaining statement forms
+  stay outside; surface error recovery (an arm
+  without `diverge`, a `=>` arrow) is a definite
+  `none` here. Not a whole-language claim, the
+  limitations section stays, no `sorry`. Sources:
+  Aho, Lam, Sethi & Ullman, 2nd ed., 2007, §4.4;
+  Maranget, *Proc. ACM SIGPLAN Workshop on ML*, 2008;
+  The Rust Reference, "Patterns" and "`match`
+  expressions"; ECMA-262, §14.15.
+
 - Formal core: parser declaration/block ∀-theorem — a
   new `ParserDeclBlock` model mechanizes the generic
   declaration grammar and lambda block bodies: the

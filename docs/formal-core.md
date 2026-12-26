@@ -2305,6 +2305,83 @@ lifetime bounds" (angle-bracketed type parameters,
 layer reused). Not a whole-language claim; the
 limitations section stays, no `sorry`.
 
+## Parser statement-form ∀-theorem: `probe`/`diverge` and `vortex`
+
+The `ParserStmtForms` model (its own layer module,
+`XPhageCore/ParserStmt.lean`, importing the
+declaration/block layer unchanged) mechanizes two of
+the statement forms that layer left outside:
+`probe`/`diverge` pattern matching and `vortex`, the
+surface try/catch statement (`vortex { body }` with an
+optional `catch`, `catch { body }` or `catch (e) {
+body }` clause; it is not a loop). `probe subject {
+diverge Pattern -> body … }` mirrors
+`parse_probe_stmt`: the subject is a full expression of
+the lambda/generics layer, each arm must start with
+`diverge`, the arrow is `->`, and an arm body is a
+block, one modelled keyword statement (`beam`,
+`return`, `break`, `continue`), or an expression.
+Patterns mirror the surface pattern grammar: the
+wildcard `_`, a bare binding name, a qualified
+enum-variant pattern (`Shape.Circle(r)`,
+`Geo::Shape::Circle(r)`, `Geo::Shape.Circle(r)` —
+`::`-joined segments with an optional final
+`.Variant`, payload bindings in parentheses when
+present), and literal patterns (string, integer and
+float with an optional leading `-`, char, `true`,
+`false`); semicolons between arms are skipped, as on
+the surface. `vortex` mirrors `parse_vortex_stmt`: a
+block, then an optional catch clause whose head is the
+plain identifier `catch` (not a keyword on the
+surface), with an optional parenthesised
+error-variable name and a catch block. Blocks in this
+layer are sequences of this layer's statements, so
+`probe` and `vortex` nest inside each other and inside
+arm blocks; every other statement is the
+declaration/block layer's own statement parser
+unchanged. Each parser carries that layer's
+specification (`Spec`/`SpecW`): proved for every token
+list and fuel, a successful statement, block or pattern
+parse strictly advances, leaves a suffix or split-`>>`
+remainder, and produces a well-formed tree — every
+embedded expression well-formed, every nested
+statement, arm and catch block well-formed recursively,
+and every qualified pattern carrying at least two path
+segments (`parseXStmtF_spec`, `parseXBlockF_spec`,
+`parsePatternF_spec`). Shape theorems pin an enum
+probe with payload-binding, unit-variant and wildcard
+arms, literal/realm-qualified/binding patterns with
+block and expression arm bodies, a `vortex` with a
+named catch variable and a nested `probe`, a `vortex`
+with no catch clause, and a bare `catch`. Honest
+scope: this is the grammar of the two statement forms
+only — pattern exhaustiveness and usefulness, binding
+scope and types, the runtime matching and exception
+semantics, the other statement-keyword arm bodies
+(`bypass`, `scan`, `chronos`, `emit`, `quantum`,
+`yield`), a `probe` nested inside an
+`if`/`while`/`for` or declaration body, and the
+remaining statement forms (`quantum`, `scan`, `link`,
+`chronos`, `ether`, `synapse`, `matrix`, `emit`,
+`absorb`, `yield`, `unsafe`, `capsule`, `fusion`,
+`strand`, `bypass`) stay outside; where the surface
+error-recovers (an arm without `diverge`, a `=>` arm
+arrow) this model is a definite `none`. Sources: Aho,
+Lam, Sethi & Ullman, *Compilers: Principles,
+Techniques, and Tools*, 2nd ed., 2007, §4.4 (recursive
+descent); Maranget, "Compiling Pattern Matching to
+Good Decision Trees", *Proc. ACM SIGPLAN Workshop on
+ML*, 2008 (the scrutinee/ordered-clause pattern shape;
+the decision-tree compilation is not modelled); The
+Rust Reference, "Patterns" and "`match` expressions"
+(literal patterns with an optional leading `-`, the
+wildcard `_`, enum-variant patterns binding payload
+fields); ECMA-262, §14.15 "The `try` Statement" (a try
+block with an optional catch clause carrying an
+optional binding identifier — `vortex` has no
+`finally`). Not a whole-language claim; the limitations
+section stays, no `sorry`.
+
 ## Algo stdlib: KMP failure function and search
 
 The `AlgoKMP` model in the Lean file mechanizes
