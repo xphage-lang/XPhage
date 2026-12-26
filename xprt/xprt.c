@@ -31,6 +31,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <time.h>
+#include <errno.h>
 
 #ifdef _WIN32
   #ifndef WIN32_LEAN_AND_MEAN
@@ -49,7 +50,12 @@
   #include <io.h>       /* _open, _close, _fileno */
   #include <process.h>  /* _getpid */
   #include <tlhelp32.h> /* parent-pid lookup */
-  #define xprt_sleep_ms(ms) Sleep((DWORD)(ms))
+  /* A function, not a bare Sleep cast: Sleep((DWORD)-1) is
+   * Sleep(INFINITE), so a negative sleep must never reach it. */
+  static void xprt_sleep_ms_impl(int64_t ms) {
+      if (ms > 0) Sleep((DWORD)ms);
+  }
+  #define xprt_sleep_ms(ms) xprt_sleep_ms_impl(ms)
   /* MSVC has no POSIX names for these; map to the CRT equivalents.
      All _WIN32-only: POSIX builds are untouched. */
   #define strdup _strdup
@@ -96,10 +102,16 @@
   /* nanosleep, not usleep: usleep was removed in POSIX.1-2008
    * and FreeBSD/CheriBSD hide it under _POSIX_C_SOURCE. */
   static void xprt_sleep_ms_impl(int64_t ms) {
-      struct timespec ts;
+      if (ms <= 0) return;
+      struct timespec ts, rem;
       ts.tv_sec = (time_t)(ms / 1000);
       ts.tv_nsec = (long)((ms % 1000) * 1000000);
-      nanosleep(&ts, NULL);
+      /* Resume on the unslept remainder after EINTR: a signal
+       * handler running mid-sleep must not shorten the sleep. */
+      while (nanosleep(&ts, &rem) != 0) {
+          if (errno != EINTR) break;
+          ts = rem;
+      }
   }
   #define xprt_sleep_ms(ms) xprt_sleep_ms_impl(ms)
 #endif
@@ -3915,6 +3927,75 @@ int64_t xprt_sys_time_ns(void) {
     clock_gettime(CLOCK_REALTIME, &ts);
     return (int64_t)ts.tv_sec * 1000000000 + (int64_t)ts.tv_nsec;
 }
+/* CLOCK primitives (clock module): monotonic time and precise
+ * sleep. The wall clock above (CLOCK_REALTIME) can be stepped by
+ * NTP or a manual change, so intervals/timeouts measured with it
+ * can go negative; these never step. POSIX: CLOCK_MONOTONIC +
+ * nanosleep resumed on the EINTR remainder. Windows: QPC (the
+ * clock_gettime shim at the top of this file ignores its clock
+ * argument and always reads the wall clock, so it must NOT be
+ * used here) -- frequency is fixed at boot, cached on first use;
+ * sleep is Sleep for the bulk plus a spin on the counter for the
+ * final ~2 ms, so a precise sleep is not
+ * rounded up to a whole ~15.6 ms timer tick. The epoch is
+ * unspecified on both; only differences are meaningful. */
+#ifdef _WIN32
+static int64_t xp_qpc_freq(void) {
+    static int64_t freq = 0;
+    if (freq == 0) {
+        LARGE_INTEGER f;
+        freq = (QueryPerformanceFrequency(&f) && f.QuadPart > 0)
+             ? (int64_t)f.QuadPart : 10000000;
+    }
+    return freq;
+}
+int64_t xprt_clock_monotonic_ns(void) {
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    int64_t freq = xp_qpc_freq();
+    int64_t ticks = (int64_t)c.QuadPart;
+    /* Split seconds/remainder so ticks * 1e9 cannot overflow. */
+    return (ticks / freq) * 1000000000
+         + ((ticks % freq) * 1000000000) / freq;
+}
+int64_t xprt_clock_resolution_ns(void) {
+    int64_t r = 1000000000 / xp_qpc_freq();
+    return r > 0 ? r : 1;
+}
+void xprt_clock_sleep_ns(int64_t ns) {
+    if (ns <= 0) return;
+    int64_t deadline = xprt_clock_monotonic_ns() + ns;
+    for (;;) {
+        int64_t remaining = deadline - xprt_clock_monotonic_ns();
+        if (remaining <= 0) return;
+        if (remaining > 2000000)
+            Sleep((DWORD)((remaining - 1000000) / 1000000));
+        /* Final <= ~2 ms: spin on the counter (see header note). */
+    }
+}
+#else
+int64_t xprt_clock_monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + (int64_t)ts.tv_nsec;
+}
+int64_t xprt_clock_resolution_ns(void) {
+    struct timespec ts;
+    if (clock_getres(CLOCK_MONOTONIC, &ts) != 0) return 1;
+    int64_t r = (int64_t)ts.tv_sec * 1000000000 + (int64_t)ts.tv_nsec;
+    return r > 0 ? r : 1;
+}
+void xprt_clock_sleep_ns(int64_t ns) {
+    if (ns <= 0) return;
+    struct timespec ts, rem;
+    ts.tv_sec = (time_t)(ns / 1000000000);
+    ts.tv_nsec = (long)(ns % 1000000000);
+    while (nanosleep(&ts, &rem) != 0) {
+        if (errno != EINTR) break;
+        ts = rem;
+    }
+}
+#endif
 /* Program arguments, captured by the generated entry point
  * (xprt_args_init is called from main's prologue on every
  * backend before user code runs). The strings are copied so

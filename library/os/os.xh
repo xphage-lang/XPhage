@@ -37,6 +37,13 @@
 //
 // Not here, and why (all were declared-only before; none is declared
 // now):
+//   * monotonic time / deadlines / precise sleep -- they live
+//     in the `clock` module (~link "clock": clock_now/Instant,
+//     clock_elapsed_*, clock_deadline_after_*, clock_sleep_ns).
+//     os_time_ms/os_time_ns below are the WALL clock and can be
+//     stepped by NTP or a manual change; never measure an
+//     interval or a timeout with them. os_sleep(ms) remains the
+//     coarse millisecond sleep.
 //   * argv subprocesses (spawn/wait/try_wait/kill, stdin feed,
 //     separate stdout/stderr capture, timeout) -- they live in
 //     the `process` module (~link "process": proc_run/proc_spawn

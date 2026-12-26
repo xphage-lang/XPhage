@@ -85,6 +85,38 @@ of the release notes, not an afterthought.
   environment map (inherits — set with `os_env_set` first),
   no process-group kill, no streaming pipe API, and dropping
   a `Child` without waiting leaks the handle slot.
+- Stdlib: new `clock` module (`~link "clock"`) — monotonic
+  time, the interval clock a compiler driver / build tool
+  needs and the `os` wall clock (`os_time_ms`/`os_time_ns`,
+  steppable by NTP or a manual change) cannot be:
+  `clock_now` -> `Instant`, `clock_elapsed_ns/us/ms`, raw
+  `clock_monotonic_ns/us/ms`, exact `clock_since_ns`/
+  `clock_add_ns` arithmetic, deadlines
+  (`clock_deadline_after_ns/us/ms`, signed
+  `clock_remaining_ns`, `clock_expired`, `clock_sleep_until`),
+  precise `clock_sleep_ns`/`clock_sleep_us` that sleep at
+  least the requested interval, and `clock_resolution_ns`.
+  Same XPhage source on transpiler/XIL/LLVM over three
+  `xprt_clock_*` primitives (`CLOCK_MONOTONIC` + `nanosleep`
+  resumed on the EINTR remainder on POSIX,
+  QueryPerformanceCounter on Windows with Sleep for the bulk
+  of a sleep and a counter spin for the final ~2 ms
+  remainder instead of rounding up to a ~15.6 ms timer tick).
+  Golden suite checks monotonic/at-least/deadline invariants
+  and exact arithmetic on all three backends. Honest limits:
+  the epoch is unspecified (only differences inside one run
+  mean anything), reported resolution is granularity not a
+  wake-up promise (scheduling can always overshoot a sleep,
+  never undershoot), and whether suspended time counts is
+  the platform clock's choice (Linux `CLOCK_MONOTONIC`
+  excludes it, Windows QPC includes it).
+- Fixed: `os_sleep`/`chronos` could sleep short and, on
+  Windows, forever — POSIX `nanosleep` was not resumed after
+  EINTR, so a signal handler running mid-sleep cut it short,
+  and a negative argument reached Windows as
+  `Sleep((DWORD)-1)` = `Sleep(INFINITE)`. Both paths now
+  resume/guard: a non-positive sleep returns immediately on
+  every platform.
 
 - Formal core: parser declaration/block ∀-theorem — a
   new `ParserDeclBlock` model mechanizes the generic

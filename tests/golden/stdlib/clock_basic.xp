@@ -1,0 +1,98 @@
+~link "clock"
+~link "os"
+
+// clock: monotonic readings never decrease, precise sleep sleeps
+// AT LEAST as long as asked (EINTR-resumed on POSIX), deadlines
+// expire, and Instant arithmetic is exact. Timings are asserted
+// as invariants with generous upper bounds so the expected file
+// is exact on every backend and machine; the lower bounds are
+// the contract being tested.
+
+pulse main() {
+    // Monotonic: 10000 successive readings never decrease.
+    shadow prev = clock_monotonic_ns()
+    shadow mono = true
+    shadow i = 0
+    while i < 10000 {
+        atom cur = clock_monotonic_ns()
+        if cur < prev { mono = false }
+        prev = cur
+        i += 1
+    }
+    beam f"monotonic_nondecreasing {mono} positive {prev > 0}"
+
+    // Unit consistency: ms/us readings agree with ns (read in
+    // increasing-unit order, so each later reading is >=).
+    atom a_ms = clock_monotonic_ms()
+    atom a_us = clock_monotonic_us()
+    atom a_ns = clock_monotonic_ns()
+    beam f"units_consistent {a_us / 1000 >= a_ms && a_ns / 1000 >= a_us && a_ns / 1000000 - a_ms < 5000}"
+
+    // Reported resolution is positive and sub-millisecond.
+    atom res = clock_resolution_ns()
+    beam f"resolution_sane {res > 0 && res <= 1000000}"
+
+    // Exact Instant arithmetic (no clock read involved).
+    atom t0 = clock_now()
+    atom t1 = clock_add_ns(t0, 1234567)
+    atom t2 = clock_add_ns(t1, 0 - 234567)
+    beam f"since_exact {clock_since_ns(t1, t0)} {clock_since_ns(t0, t1)} {clock_since_ns(t2, t0)}"
+
+    // Elapsed since a real start is >= 0; since a point 10 s in
+    // the future it is negative (and greater than -10 s).
+    atom future = clock_add_ns(clock_now(), 10000000000)
+    atom e_future = clock_elapsed_ns(future)
+    beam f"elapsed_sign {clock_elapsed_ns(t0) >= 0} {e_future < 0 && e_future > 0 - 10000000000}"
+
+    // Precise sleep: at least the requested interval, and not
+    // absurdly more (5 s ceiling catches a unit mix-up).
+    atom s0 = clock_now()
+    clock_sleep_ns(5000000)
+    atom slept_ns = clock_elapsed_ns(s0)
+    beam f"sleep_ns_at_least {slept_ns >= 5000000} sleep_ns_sane {slept_ns < 5000000000}"
+
+    atom s1 = clock_now()
+    clock_sleep_us(1500)
+    atom slept_us = clock_elapsed_us(s1)
+    beam f"sleep_us_at_least {slept_us >= 1500} sleep_us_sane {slept_us < 5000000}"
+
+    // Zero/negative sleeps return immediately (and, on Windows,
+    // a negative os_sleep must not become Sleep(INFINITE)).
+    atom s2 = clock_now()
+    clock_sleep_ns(0)
+    clock_sleep_ns(0 - 1000000)
+    clock_sleep_us(0 - 5)
+    os_sleep(0 - 5)
+    beam f"sleep_nonpositive_immediate {clock_elapsed_ms(s2) < 1000}"
+
+    // os_sleep still sleeps (coarse ms form, same EINTR fix):
+    // at least half the request, well under the ceiling.
+    atom s3 = clock_now()
+    os_sleep(20)
+    atom os_slept = clock_elapsed_ms(s3)
+    beam f"os_sleep_at_least_half {os_slept >= 10} os_sleep_sane {os_slept < 5000}"
+
+    // Deadline: not expired before, expired after sleep_until,
+    // remaining signed, and sleep_until on a passed deadline
+    // returns immediately.
+    atom deadline = clock_deadline_after_ms(30)
+    beam f"deadline_not_expired {!clock_expired(deadline)} remaining_positive {clock_remaining_ns(deadline) > 0}"
+    atom s4 = clock_now()
+    clock_sleep_until(deadline)
+    atom waited = clock_elapsed_ms(s4)
+    beam f"deadline_expired {clock_expired(deadline)} remaining_nonpositive {clock_remaining_ns(deadline) <= 0}"
+    beam f"sleep_until_at_least {waited >= 25} sleep_until_sane {waited < 5000}"
+    atom s5 = clock_now()
+    clock_sleep_until(deadline)
+    beam f"sleep_until_past_immediate {clock_elapsed_ms(s5) < 1000}"
+
+    // Deadline constructors agree: us/ms forms land in the
+    // future by roughly the requested amount.
+    atom d_us = clock_deadline_after_us(50000)
+    atom d_ms = clock_deadline_after_ms(50)
+    atom r_us = clock_remaining_ns(d_us)
+    atom r_ms = clock_remaining_ns(d_ms)
+    beam f"deadline_us_sane {r_us > 0 && r_us <= 50000000} deadline_ms_sane {r_ms > 0 && r_ms <= 50000000}"
+    atom d_past = clock_deadline_after_ns(0 - 1000)
+    beam f"deadline_past_expired {clock_expired(d_past)}"
+}

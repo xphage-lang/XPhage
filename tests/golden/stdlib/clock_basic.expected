@@ -1,0 +1,15 @@
+monotonic_nondecreasing true positive true
+units_consistent true
+resolution_sane true
+since_exact 1234567 -1234567 1000000
+elapsed_sign true true
+sleep_ns_at_least true sleep_ns_sane true
+sleep_us_at_least true sleep_us_sane true
+sleep_nonpositive_immediate true
+os_sleep_at_least_half true os_sleep_sane true
+deadline_not_expired true remaining_positive true
+deadline_expired true remaining_nonpositive true
+sleep_until_at_least true sleep_until_sane true
+sleep_until_past_immediate true
+deadline_us_sane true deadline_ms_sane true
+deadline_past_expired true

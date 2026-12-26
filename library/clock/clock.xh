@@ -1,0 +1,202 @@
+// clock -- monotonic time, deadlines and precise sleep, in XPhage
+//
+//     ~link "clock"
+//
+// Why this module exists beside `os` and `datetime`: those answer
+// "what time is it" -- os_time_ms/os_time_ns are the WALL clock
+// (CLOCK_REALTIME / the Windows system time), which NTP, a manual
+// clock change or a VM time sync can step forwards or backwards
+// at any moment. A timeout, a benchmark, a retry delay or a
+// "how long did the linker take" measurement computed from the
+// wall clock can come out negative or hours long through no
+// fault of the program. This module answers "how long" instead:
+// a monotonic clock that never steps, only advances (it may be
+// slewed slightly in rate by NTP, never jumped), plus a sleep
+// that actually sleeps for at least as long as asked.
+//
+//   * clock_now() -> Instant; clock_elapsed_ns/us/ms(start) is
+//     the interval since start, always >= 0 for a real start.
+//   * clock_monotonic_ns/us/ms() -- the raw reading, for code
+//     that wants a plain int (a deadline field, a log stamp that
+//     only needs ordering). The epoch is unspecified (boot time
+//     on POSIX, the performance-counter origin on Windows): a
+//     reading means nothing across processes or reboots, only
+//     differences inside one run do.
+//   * clock_deadline_after_ns/us/ms(n) -> Instant,
+//     clock_remaining_ns(deadline) (signed: <= 0 once passed),
+//     clock_expired(deadline), clock_sleep_until(deadline) --
+//     the supervision/polling shape: fix the deadline once,
+//     recompute the remainder after every wakeup, never restart
+//     a full timeout after an interruption.
+//   * clock_sleep_ns(n) / clock_sleep_us(n) -- sleep AT LEAST n
+//     (n <= 0 returns immediately). On POSIX this is nanosleep
+//     resumed with the remaining interval after EINTR, so a
+//     signal handler running mid-sleep does not shorten it --
+//     the old os_sleep/chronos path did shorten, and also turned
+//     a negative argument into Sleep(INFINITE) on Windows; both
+//     are fixed in xprt alongside this module. os_sleep(ms)
+//     remains the coarse millisecond form; this is the precise
+//     one, and there is deliberately no clock_sleep_ms duplicate
+//     of it (clock_sleep_ns(ms * 1000000) says the same thing).
+//   * clock_resolution_ns() -- the clock's reported granularity
+//     (clock_getres on POSIX, 1e9/frequency on Windows). It is
+//     the smallest difference the clock can report, not a
+//     promise that a sleep wakes that promptly: scheduling can
+//     always overshoot, on every platform.
+//
+// Platform: POSIX (Linux, macOS, the BSDs, Android) via
+// clock_gettime(CLOCK_MONOTONIC) + nanosleep in xprt; Windows
+// via QueryPerformanceCounter/QueryPerformanceFrequency (the
+// monotonic interval clock Microsoft documents for exactly this)
+// with Sleep for the bulk of a long sleep and a short spin on
+// the counter for the final ~2 ms, so a sub-millisecond sleep
+// is not rounded up to a whole timer tick (~15.6 ms by
+// default) -- the spin burns CPU for at most those ~2 ms. WASI uses the same POSIX calls where the
+// host provides them. Whether suspended (sleep/hibernate) time
+// counts is the platform clock's choice (CLOCK_MONOTONIC
+// excludes it on Linux, QPC includes it on Windows); nothing
+// here promises either way.
+//
+// Sources: IEEE Std 1003.1 (POSIX) clock_gettime / clock_getres /
+// nanosleep (CLOCK_MONOTONIC is "not settable" and cannot be
+// stepped; nanosleep reports the unslept remainder on EINTR);
+// Microsoft Learn, "QueryPerformanceFrequency" and "Acquiring
+// high-resolution time stamps" (QPC for intervals, frequency
+// fixed at boot and cacheable). The Rust std::time::Instant
+// model (opaque instant, elapsed, deadline arithmetic) is the
+// API shape; the implementation is XPhage's own.
+//
+// The only native code is three xprt_clock_* primitives; every
+// conversion and all deadline arithmetic is ordinary XPhage in
+// this file, identical on every backend. No ~link dependencies:
+// an Instant is one int, so this module stands alone.
+
+// ============================================================ types
+
+// A point on the monotonic clock, nanoseconds from the
+// unspecified epoch. The field is visible (no field privacy
+// yet); forging one is harmless -- it is just a number, and
+// every operation on it is arithmetic. It is deliberately not
+// interchangeable with a wall-clock timestamp: os_time_ns()
+// values must never be fed to clock_elapsed_*.
+forge Instant {
+    ns: int
+}
+
+// ============================================================ native primitives
+// Implementation detail, not public API.
+
+extern "C" {
+    pulse xprt_clock_monotonic_ns() -> int
+    pulse xprt_clock_resolution_ns() -> int
+    pulse xprt_clock_sleep_ns(ns: int) -> void
+}
+
+// ============================================================ reading the clock
+
+// The current monotonic reading as an Instant.
+pulse clock_now() -> Instant {
+    return spawn Instant { ns: xprt_clock_monotonic_ns() }
+}
+
+// The raw monotonic reading: nanoseconds / microseconds /
+// milliseconds from the unspecified epoch. Successive readings
+// never decrease.
+pulse clock_monotonic_ns() -> int {
+    return xprt_clock_monotonic_ns()
+}
+
+pulse clock_monotonic_us() -> int {
+    return xprt_clock_monotonic_ns() / 1000
+}
+
+pulse clock_monotonic_ms() -> int {
+    return xprt_clock_monotonic_ns() / 1000000
+}
+
+// The clock's reported granularity in nanoseconds (> 0).
+pulse clock_resolution_ns() -> int {
+    return xprt_clock_resolution_ns()
+}
+
+// ============================================================ intervals
+
+// later - earlier in nanoseconds (negative when later is the
+// earlier point). Exact arithmetic, no clock read.
+pulse clock_since_ns(later: Instant, earlier: Instant) -> int {
+    return later.ns - earlier.ns
+}
+
+// How long since `start`: nanoseconds / microseconds /
+// milliseconds. >= 0 for a start taken from clock_now().
+pulse clock_elapsed_ns(start: Instant) -> int {
+    return xprt_clock_monotonic_ns() - start.ns
+}
+
+pulse clock_elapsed_us(start: Instant) -> int {
+    return clock_elapsed_ns(start) / 1000
+}
+
+pulse clock_elapsed_ms(start: Instant) -> int {
+    return clock_elapsed_ns(start) / 1000000
+}
+
+// The instant n nanoseconds after `t` (n may be negative).
+pulse clock_add_ns(t: Instant, n: int) -> Instant {
+    return spawn Instant { ns: t.ns + n }
+}
+
+// ============================================================ deadlines
+
+// A deadline n nanoseconds / microseconds / milliseconds from
+// now. A non-positive n is a deadline already passed.
+pulse clock_deadline_after_ns(n: int) -> Instant {
+    return spawn Instant { ns: xprt_clock_monotonic_ns() + n }
+}
+
+pulse clock_deadline_after_us(n: int) -> Instant {
+    return clock_deadline_after_ns(n * 1000)
+}
+
+pulse clock_deadline_after_ms(n: int) -> Instant {
+    return clock_deadline_after_ns(n * 1000000)
+}
+
+// Nanoseconds until `deadline`; <= 0 once it has passed. Signed
+// on purpose: how far past is information a poll loop wants.
+pulse clock_remaining_ns(deadline: Instant) -> int {
+    return deadline.ns - xprt_clock_monotonic_ns()
+}
+
+pulse clock_expired(deadline: Instant) -> bool {
+    return clock_remaining_ns(deadline) <= 0
+}
+
+// ============================================================ sleeping
+
+// Sleep at least n nanoseconds. n <= 0 returns immediately.
+// A signal handler running during the sleep does not shorten
+// it (POSIX: nanosleep resumed on the remainder); scheduling
+// may always make it longer, never shorter.
+pulse clock_sleep_ns(n: int) -> void {
+    if n <= 0 { return }
+    xprt_clock_sleep_ns(n)
+}
+
+// Sleep at least n microseconds. n <= 0 returns immediately.
+pulse clock_sleep_us(n: int) -> void {
+    if n <= 0 { return }
+    xprt_clock_sleep_ns(n * 1000)
+}
+
+// Sleep until `deadline`; returns immediately when it has
+// already passed. Recomputes the remainder from the clock, so
+// an interrupted wakeup cannot extend the wait past the
+// deadline by more than scheduling overshoot.
+pulse clock_sleep_until(deadline: Instant) -> void {
+    shadow remaining = clock_remaining_ns(deadline)
+    while remaining > 0 {
+        xprt_clock_sleep_ns(remaining)
+        remaining = clock_remaining_ns(deadline)
+    }
+}

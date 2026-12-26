@@ -425,6 +425,16 @@ int64_t xprt_sys_ram_mb(int64_t want_free);
 int64_t xprt_sys_uptime_ms(void);
 int64_t xprt_sys_time_ms(void);
 int64_t xprt_sys_time_ns(void);
+/* CLOCK primitives (clock module): monotonic nanoseconds from an
+ * unspecified epoch (CLOCK_MONOTONIC on POSIX, QPC on Windows --
+ * never stepped by NTP/manual changes, unlike xprt_sys_time_*),
+ * the clock's reported resolution, and a sleep of AT LEAST ns
+ * (ns <= 0 is a no-op; POSIX resumes nanosleep after EINTR,
+ * Windows Sleeps the bulk and spins the final ~2 ms).
+ * Only differences between readings are meaningful. */
+int64_t xprt_clock_monotonic_ns(void);
+int64_t xprt_clock_resolution_ns(void);
+void    xprt_clock_sleep_ns(int64_t ns);
 /* Program arguments: the generated entry point calls
  * xprt_args_init(argc, argv) before any user code runs; the
  * values are copied, so the runtime owns them. Index 0 is the
