@@ -181,7 +181,7 @@ machine, not a comparative claim against other libraries.
 
 ## Formal model (Lean)
 
-`tests/formal/lean/XPhageCore.lean` carries a functional model
+`tests/formal/lean/` (layer modules under `XPhageCore/`, root `XPhageCore.lean`) carries a functional model
 of this module's merge sort and binary heap, with theorems
 quantified over every input — not sampled cases:
 

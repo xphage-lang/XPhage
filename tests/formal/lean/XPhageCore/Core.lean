@@ -1,0 +1,6268 @@
+/-
+XPhage formal core — mechanized subset (Lean 4, no Mathlib).
+
+This file machine-checks progress, preservation and capsule
+region safety for a small fragment of the formal core in
+docs/formal-core.md: int/bool/unit scalars, Vec<int>, str
+and a two-field rec forge, aggregates tagged with the
+capsule depth that allocated them, let/sequence/if,
+push/len/concat, Vec get-or/set (total core forms:
+get-or yields a default out of bounds and set is the
+identity out of bounds — the surface panic is not
+modelled; read-over-write for in-bounds indices is
+proved, McCarthy's array axioms, 1962), field reads,
+probe on int (first-match
+arms plus wildcard), while with fuel, capsule blocks, a
+`Map<str, int>` collection core (literal, set, get-or,
+has, remove, len; set and remove preserve the map's
+region, lookup after set and lookup after remove —
+same key gone, other keys untouched, remove
+idempotent and removing an absent key the identity —
+are proved: the finite-map delete laws, Krebbers'
+stdpp `fin_maps` (`lookup_delete`,
+`lookup_delete_ne`), in this fragment's own
+association-list form; the surface `remove` returns
+whether the key was present, the core threads the
+updated map as a value like `setAdd`), a `Set<int>` collection core
+(literal normalised to a duplicate-free list, add,
+has, remove, len; add/remove preserve the set's region,
+membership after add/remove and add idempotence are
+proved — the finite-set insert/erase membership laws,
+Nipkow & Paulson, TPHOLs 2005, in this fragment's own
+list form), and first-order pulse calls: `recCall` defines and calls a
+one-argument pulse (plain/`own`/`ref`/`mut_ref` argument
+mode) whose body captures the defining environment by
+snapshot and may call itself with `recur`; recursion is
+bounded by evaluation fuel, Echo nursery scope (two int-result children joined in
+spawn order, plus the cancellation core: both children
+receive the cancelled token before the join, mirroring
+`echo_scope_cancel_join` — cooperative cancellation
+signalled to every child first, then a deterministic
+join; cancel scopes inherited by nursery children are
+the Trio design, Smith, Trio docs, reference-core),
+a generational-handle core (`World<int>` slot table:
+add reuses the freed slot most recently removed — the
+surface free-list pop — remove bumps the slot generation
+so a stale handle never reads the slot's new occupant,
+the ABA problem generational indices solve, and a handle
+whose world tag differs is rejected identically, null
+handle included; the handle is a plain triple in region
+0, the world aggregate keeps its region through
+add/remove, and `worldNextHandle` names the handle the
+next add issues, the total core form of `world_add`'s
+return value since the core threads the updated world
+as a value; generic element types and the surface
+`Option`/panic returns are not modelled; the
+write side (`world_set`/`world_update` through a
+handle, stale/foreign set the identity, ABA write
+rejected, invariant preserved) is mechanized in
+the handle-deepening core at the end of the file),
+a bounded int channel core
+(`task_channel`/`task_send`/`task_recv_or`/`task_close`:
+a FIFO queue with a capacity bound and a closed flag;
+send appends only while open and not full, close keeps
+the queue so receivers drain it in order and then see
+the default — the bounded-buffer channel of Hoare's
+Communicating Sequential Processes, CACM 1978, in this
+fragment's total form: the surface blocking on full/
+empty, the send-after-close panic and real threads are
+not modelled, and the atomic surface receive is split
+into `chanHeadOr` + `chanPop`, the value half and the
+threaded-channel half, like `worldNextHandle` splits
+`world_add`), an enum core (a tagged variant value with
+two payloads, an int and a bool — the finite-sum /
+variant form of
+Harper's Practical Foundations for Programming
+Languages ch. 11 and Pierce's Types and Programming
+Languages ch. 11, in this fragment's own form:
+construction allocates at the current capsule depth
+like a forge, `enumTag` reads the tag as a scalar, and
+`enumProbe` is the one-arm-plus-wildcard case analysis
+binding both payloads on a tag match, the core of the
+surface `probe` over multi-field variants (a
+one-payload variant is the same shape with a dummy
+second payload), `enumProbe2` is the two-arm-plus-
+wildcard case analysis with first-match semantics —
+arms are tried in order, so a duplicated tag takes
+the first arm, the rule pattern-matching compilation
+must preserve (Maranget, "Compiling Pattern Matching
+to Good Decision Trees", ML 2008), in this fragment's
+own form — and an enum str-payload core (a
+tagged variant carrying one `str` payload, the
+`StrV(str)` shape of the surface mixed-payload enum:
+construction copies the string into the variant's
+own allocation at the current capsule depth, so the
+payload lives in the enum's region — the region
+discipline of Tofte & Talpin, "Region-based memory
+management", Information and Computation 1997, in
+this fragment's own form — and `enumStrProbe` binds
+the payload as a `str` at the scrutinee's region
+bound, never region 0 like the scalar payloads, so a
+fresh str-payload enum inside a capsule cannot be
+the capsule's result and its payload cannot escape
+either; payloads beyond int/bool/str, generic
+payload types and exhaustiveness checking over named
+variants are not modelled), and first-class closures:
+`lam` builds a closure value capturing its environment
+and call stack by snapshot, `app` applies a closure
+value (let-bound, returned, or passed as an argument —
+higher-order application included) consuming one step
+of fuel.  Closure soundness uses a step-indexed logical
+relation (`ValWF`): at index `n + 1` a closure value's
+body is typed over its captured context and its captured
+environment and stack are well-formed at index `n`, the
+index `app` spends — the Appel–McAllester step-indexing
+idea (TOPLAS 2001; Dreyer–Ahmed–Birkedal, LMCS 2011),
+in this fragment's own form.  While and recursion are
+progress-or-fuel-exhausted: soundness is a disjunction
+with `FuelOut`, never a termination claim.  A `ref`/
+`mut_ref` call may not return a value from a region deeper
+than the call site (the mechanized form of the borrow-
+return origin rule); a frame re-enters at its defining
+capsule depth, so a recursive call inside a capsule still
+allocates its result in the caller's region.  The
+typing judgment carries a region bound — the deepest capsule
+region the result may live in — which is the mechanized form
+of the compiler's inferred region signatures: a fresh
+aggregate has bound = current depth, a forwarded binding
+keeps its region, scalars have bound 0, and a capsule block
+may only return a value whose bound is no deeper than the
+capsule's outside.  That last rule is XP3009.
+
+Two checker cores sit beside the calculus, like the
+loan-liveness core: the trust-zone capability check
+(XP3010–XP3014 — Logic/UI hold no FFI, unsafe or
+ambient capability, Engine/Beginner hold them, and no
+zone exports a mutable alias; checker soundness and
+completeness over a program's capability uses, the
+sphere-of-protection idea of Dennis & Van Horn, CACM
+1966) and the FFI boundary core (XP3017/XP3018 — a
+declared contract contradicted by a provable call-site
+fact is a violation, a conforming site is never
+flagged, a missing contract is its own warning class,
+and the `ffi_callback_*` guard: alive runs the work,
+revoked returns -1 without touching it, freed is the
+panic case, and no transition resurrects a guard; the
+declared-specification boundary of VeriFFI, Korkut,
+Stark & Appel, POPL 2025, with only the XPhage side
+mechanized there; the trusted-foreign core at the end
+of the file mechanizes the foreign function itself —
+honest foreign code preserves and composes safety,
+lying foreign code breaks each contract clause in a
+counterexample, pre/post boundary checks recover
+exactly the descriptor half, and undeclared mutation,
+dangling results and wrong contents stay trusted),
+and the Send/Sync structural summary core
+(XP3016/XP3019 — the two-bit summary recurses over
+fields/elements by conjunction, a raw pointer or
+`flux` anywhere inside poisons both bits, a closure
+is Send but never Sync, `ref T` is Send exactly when
+`T` is Sync and `mut_ref T` never Sync; the auto-trait
+derivation of the Rustonomicon, in this fragment's
+own form), and the generic-parameter core
+(substitution over type shapes with identity and
+composition laws, and the summary substitution
+lemma: summarizing an instantiated type is
+summarizing the generic body with each parameter's
+summary replaced by its argument's, so judging the
+argument at the instantiation site is exact and no
+instantiation smuggles a raw pointer or `flux` past
+the summary; plus the generic `map` free theorems
+and parametric identity under its stated
+relation-respect hypothesis — Reynolds 1983,
+Wadler 1989, in this fragment's own form; bounds,
+inference and monomorphization are not modelled), and the
+recursive-type core (`mu` binds a type variable, the
+summary unfolds it once under the coinductive
+visiting-set hypothesis `(true, true)` — structural
+recursion, always terminating — and a raw pointer or
+`flux` anywhere in the unfolding poisons both bits
+under every hypothesis environment, so coinduction
+cannot launder a poisoned field; recursive values
+are finite linked-list trees with map/append/sum
+laws by structural induction; RustBelt's
+step-indexed treatment of recursive types, POPL
+2018, in this fragment's own form — mutually
+recursive forges and layout are not modelled), and the probe exhaustiveness/usefulness
+core (a wildcard arm or every variant named is
+exhaustive, a missing variant is the witness against
+it, and an arm after a wildcard or a duplicated tag
+is redundant — Maranget's usefulness question, JFP
+2007, in the flat constructor case), and the
+nested-pattern usefulness core (patterns and values
+are two-field trees — scalar, pair, tagged variant
+with a nested payload pattern — matching is
+structural, and specialization on a variant tag is
+exact: a variant value is covered exactly when its
+payload is covered by the specialized arms, so
+nested usefulness/exhaustiveness reduce to the
+payload question and a nested witness lifts;
+Maranget's specialization recursion, JFP 2007, in
+this fragment's own form — or-patterns, guards and
+witness printing are not modelled), and the ownership checker core
+(XP3001 use-after-move and double-move rejected,
+reinitialisation restores, branch join live exactly
+when both arms live, loop move kills at the join —
+XP3004 — and the XP3002 aliasing-XOR-mutability call
+conflict), and the partial-move / field-place core
+(moved places keyed by field path, aliasing exactly
+when one path prefixes the other — the compiler's
+`moved_places` / `lys_paths_alias`: a sibling field
+stays usable after a partial move, the moved place,
+its sub-places, its ancestors and the whole root are
+XP3001, reinitialising the place clears every
+aliasing entry and restores it, and the branch join
+is union of the moved sets; the Rust Reference's
+place discipline, in this fragment's own form —
+runtime-index places and XP3008 borrow invalidation
+are not modelled).
+
+And the thread-semantics core (interleaving over a
+sequentially consistent cell store: disjoint writers
+commute so every schedule ends in the sequential
+store, read-only/disjoint access never races, a
+write pair on one cell does, atomic increments
+commute — real threads and weak memory are not
+modelled).
+
+And the algo stdlib model (library/algo/algo.xh merge sort,
+binary heap and Knuth-Morris-Pratt search read functionally:
+merge sort is sorted, a
+permutation and stable for every input; heap push/pop
+preserve the heap invariant and pop returns a minimum for
+every heap, and draining by pop sorts, and the Vec array
+layout invariant (children 2i+1/2i+2, sift up/down, push,
+pop with last-element move, bottom-up heapify from len/2)
+holds for every list in both min and max directions; the KMP failure
+table is the longest proper border at every position and
+search reports exactly the occurrence offsets, ascending,
+for every text and pattern — the Vec layout and index
+arithmetic are abstracted, tied to the surface by the
+golden algo/algo2 checks, a random differential and the
+algo linkage check; Hoare 1962, Williams 1964, Floyd 1964, Knuth,
+Morris & Pratt 1977, Knuth TAoCP vol. 3).
+
+Scope, honestly: this is a mechanized proof for this
+fragment only.  It is not a proof of the whole language, of
+the compiler, or of Rust-level safety (RustBelt, POPL 2018,
+remains the standard not met).  No `sorry` is used; check
+with `lake build` in `tests/formal/lean`.
+-/
+
+
+/- XPhage formal core — Core: types, values, evaluation, logical relation.
+   Split from the single-file XPhageCore.lean;
+   declaration names and statements unchanged. -/
+
+namespace XPhageCore
+
+
+inductive Ty where
+  | int | bool | vec | str | forge | map | set | unit
+  | world | handle | chan | enum | enumStr
+  /-- Pulse signature in a context: argument type and region
+      bound, result type and region bound.  No value has
+      this type; it only names a callable frame. -/
+  | fun (ta : Ty) (ba : Nat) (tb : Ty) (bb : Nat)
+  /-- First-class closure type: argument type and region
+      bound, result type and region bound.  Unlike `fun`,
+      values (closures) have this type. -/
+  | closure (ta : Ty) (ba : Nat) (tb : Ty) (bb : Nat)
+  deriving DecidableEq, Repr
+
+def Ty.isFun : Ty → Bool
+  | .fun _ _ _ _ => true
+  | _ => false
+
+/-- Argument mode at a call boundary. -/
+inductive Mode where
+  | own | ref | mutRef
+  deriving DecidableEq, Repr
+
+
+inductive Expr where
+  | litInt (n : Int)
+  | litBool (b : Bool)
+  | unit
+  | vecLit (xs : List Int)
+  | strLit (s : String)
+  | concat (a b : Expr)
+  | recLit (a b : Expr)
+  | fieldA (a : Expr)
+  | fieldB (a : Expr)
+  | mapLit (entries : List (String × Int))
+  | mapSet (m k v : Expr)
+  | mapGetOr (m k dflt : Expr)
+  | mapHas (m k : Expr)
+  /-- Total core form of `m.remove(k)`: the updated map
+      as a value, every entry for `k` dropped (the
+      surface form mutates and returns whether `k` was
+      present; lookup after remove is proved). -/
+  | mapRemove (m k : Expr)
+  /-- `Set<int>` literal: the element list is normalised
+      (duplicates dropped, first occurrence kept) when
+      the value is built, like the surface spawn plus
+      adds. -/
+  | setLit (xs : List Int)
+  /-- Total core form of `s.add(x)`: the updated set as a
+      value (the surface form mutates and returns whether
+      `x` was new; membership after add is proved). -/
+  | setAdd (s x : Expr)
+  | setHas (s x : Expr)
+  /-- Total core form of `s.remove(x)`: the updated set
+      as a value; removing an absent element is the
+      identity on membership. -/
+  | setRemove (s x : Expr)
+  /-- Fresh empty `World<int>` with the given world tag
+      (surface tags come from a process-wide counter
+      starting at 1; tag 0 is the null handle). -/
+  | worldNew (tag : Nat)
+  /-- Total core form of `world_add`: the updated world
+      as a value (the surface form mutates and returns
+      the handle; `worldNextHandle` on the pre-add world
+      names that handle, allocation being deterministic:
+      free-list pop, else append at generation 1). -/
+  | worldAdd (w x : Expr)
+  /-- Total core form of `world_remove`: the updated
+      world; removing a live handle clears its slot,
+      bumps its generation and pushes the slot on the
+      free list, removing a stale/foreign handle is the
+      identity. -/
+  | worldRemove (w h : Expr)
+  /-- Total core form of `world_get`: the stored int,
+      or the default when the handle is stale, foreign,
+      null or out of bounds (surface: `Option.None`). -/
+  | worldGetOr (w h dflt : Expr)
+  /-- The handle the next `worldAdd` on this world
+      issues (see `worldAdd`). -/
+  | worldNextHandle (w : Expr)
+  /-- Fresh empty bounded channel, capacity at least 1
+      on the surface (`task_channel(cap)`); capacity 0
+      here is a channel that is always full. -/
+  | chanNew (cap : Nat)
+  /-- Total core form of `task_send`: the updated
+      channel as a value; appends only while open and
+      below capacity (surface: blocks while full,
+      panics after close — neither modelled). -/
+  | chanSend (c x : Expr)
+  /-- Value half of `task_recv_or`: the queue head, or
+      the default when drained (surface: blocks while
+      empty and open; after close, drains then yields
+      the default). Pair with `chanPop`. -/
+  | chanHeadOr (c dflt : Expr)
+  /-- Threaded-channel half of a receive: the channel
+      with its head dropped; popping a drained channel
+      is the identity. -/
+  | chanPop (c : Expr)
+  /-- Total core form of `task_close`: marks closed,
+      keeps the queue for draining. -/
+  | chanClose (c : Expr)
+  /-- Enum construction: variant `tag` carrying two
+      payloads, an int and a bool (the multi-field
+      variant core), allocated at the current capsule
+      depth like a forge spawn. -/
+  | enumLit (tag : Nat) (payload flag : Expr)
+  /-- The variant tag as a scalar (region 0). -/
+  | enumTag (a : Expr)
+  /-- One-arm enum probe: on a tag match the arm runs
+      with the int payload bound to `x` and the bool
+      payload bound to `y`; otherwise the wildcard arm
+      runs. The join bound is the max of the arms, like
+      `probe`. -/
+  | enumProbe (s : Expr) (tag : Nat) (x y : String)
+      (arm wild : Expr)
+  /-- Two-arm enum probe with first-match semantics:
+      arms are tried in order, so when `tag1 = tag2`
+      the first arm runs and the second is unreachable
+      for that tag; the wildcard runs only when neither
+      tag matches. Each arm binds both payloads like
+      `enumProbe`. -/
+  | enumProbe2 (s : Expr) (tag1 : Nat) (x1 y1 : String)
+      (arm1 : Expr) (tag2 : Nat) (x2 y2 : String)
+      (arm2 wild : Expr)
+  /-- Enum construction with a `str` payload: the
+      string is copied into the variant allocation at
+      the current capsule depth, so the payload lives
+      in the enum's region. -/
+  | enumStrLit (tag : Nat) (payload : Expr)
+  /-- The str-variant tag as a scalar (region 0). -/
+  | enumStrTag (a : Expr)
+  /-- One-arm str-payload probe: on a tag match the
+      arm runs with the payload bound to `x` as a
+      `str` in the scrutinee's region; otherwise the
+      wildcard arm runs. The join bound is the max of
+      the arms, like `enumProbe`. -/
+  | enumStrProbe (s : Expr) (tag : Nat) (x : String)
+      (arm wild : Expr)
+  | var (x : String)
+  | add (a b : Expr)
+  | len (a : Expr)
+  | push (a b : Expr)
+  /-- Total core form of `v.get(i)`: out-of-bounds (or
+      negative) index yields the default instead of the
+      surface panic. -/
+  | vecGetOr (v i dflt : Expr)
+  /-- Total core form of `v.set(i, n)`: in bounds it
+      replaces the element and keeps the Vec's region
+      (like `push`); out of bounds it is the identity
+      instead of the surface panic. -/
+  | vecSet (v i n : Expr)
+  | ifE (c t e : Expr)
+  | letIn (x : String) (a b : Expr)
+  | seq (a b : Expr)
+  | capsule (a : Expr)
+  | probe (s : Expr) (l1 : Int) (e1 : Expr) (l2 : Int)
+      (e2 w : Expr)
+  | whileFuel (fuel : Nat) (c b : Expr)
+  /-- Define pulse `f` with parameter `x` and call it once;
+      the body captures the current environment. -/
+  | recCall (mode : Mode) (f x : String) (body arg : Expr)
+  /-- Recursive call of the enclosing pulse `f`. -/
+  | recur (f : String) (arg : Expr)
+  /-- First-class closure: capture the current environment
+      and stack by snapshot; the body runs at the defining
+      capsule depth when applied.  The signature is the
+      elaborated closure type (inference itself is the
+      compiler's region summary, not modelled here). -/
+  | lam (ta : Ty) (ba : Nat) (tb : Ty) (bb : Nat)
+      (x : String) (body : Expr)
+  /-- Apply a closure value; consumes one step of fuel. -/
+  | app (f a : Expr)
+  /-- Echo nursery: spawn two child closures
+      (`unit -> int`, snapshot capture — the Send side of
+      the boundary in this fragment), then join them in
+      spawn order; the result is the two child results as
+      a `Vec<int>` allocated at the scope depth.  No child
+      value escapes the scope: only the joined ints do.
+      Deterministic sequential semantics for the join
+      order (the compiler's `echo_scope_join` contract);
+      real threads, cooperative cancellation and panic
+      propagation are not modelled.  Joining consumes one
+      step of fuel, like `app`. -/
+  | echoScope (f g : Expr)
+  /-- Echo cancellation core: spawn two child closures
+      (`int -> int`, the argument is the cancellation
+      token), signal cooperative cancellation to both
+      first — each child observes token `1`, the
+      cancelled state `echo_cancelled(token)` polls for
+      on the surface — then join in spawn order and
+      return both results, exactly the surface
+      `echo_scope_cancel_join` contract.  The token is
+      a plain int crossing by copy, so no borrowed
+      capture crosses into a child.  Real threads,
+      polling loops and panic propagation are not
+      modelled; joining consumes one step of fuel. -/
+  | echoCancelJoin (f g : Expr)
+  deriving Repr
+
+abbrev Ctx := List (String × Ty × Nat)
+
+/- Values and call frames are mutually recursive: a
+    closure value captures an environment of values and a
+    stack of frames; a frame captures the same.  A closure
+    carries its signature (so `Val.ty` is its closure
+    type), the capsule depth it was defined at (its body
+    allocates there, like a frame), and its region (the
+    defining depth: a closure created inside a capsule
+    cannot be the capsule's result). -/
+mutual
+  inductive Val where
+    | int (n : Int)
+    | bool (b : Bool)
+    | vec (region : Nat) (xs : List Int)
+    | str (region : Nat) (s : String)
+    | forge (region : Nat) (a : Int) (b : Bool)
+    | map (region : Nat) (entries : List (String × Int))
+    | set (region : Nat) (xs : List Int)
+    /-- `World<int>`: region, world tag, slot table
+        (generation + optional occupant per slot) and
+        the free list (most recently freed first). -/
+    | world (region tag : Nat)
+        (slots : List (Nat × Option Int))
+        (free : List Nat)
+    /-- `Handle<int>`: world tag, slot index and
+        generation — plain ints, region 0, so a handle
+        may cross a capsule boundary the world cannot. -/
+    | handle (tag idx gen : Nat)
+    /-- Bounded channel: region, capacity, FIFO queue
+        (head first) and closed flag. -/
+    | chan (region cap : Nat) (queue : List Int)
+        (closed : Bool)
+    /-- Enum variant: region, tag, int payload and
+        bool payload. -/
+    | enum (region tag : Nat) (payload : Int)
+        (flag : Bool)
+    /-- Enum variant with a `str` payload: region,
+        tag and the payload string, which lives in
+        the variant's region. -/
+    | enumStr (region tag : Nat) (payload : String)
+    | unit
+    | closure (region depth : Nat) (param : String)
+        (body : Expr) (capEnv : List (String × Val))
+        (capStack : List Frame)
+        (ta : Ty) (ba : Nat) (tb : Ty) (bb : Nat)
+
+  /-- A call frame: the pulse body plus the environment and
+      stack it captured at its definition, and the capsule
+      depth it allocates its result in. -/
+  structure Frame where
+    name : String
+    param : String
+    body : Expr
+    capEnv : List (String × Val)
+    capStack : List Frame
+    depth : Nat
+end
+
+abbrev Env := List (String × Val)
+abbrev Stack := List Frame
+
+
+def Val.ty : Val → Ty
+  | .int _ => .int
+  | .bool _ => .bool
+  | .vec _ _ => .vec
+  | .str _ _ => .str
+  | .forge _ _ _ => .forge
+  | .map _ _ => .map
+  | .set _ _ => .set
+  | .world _ _ _ _ => .world
+  | .handle _ _ _ => .handle
+  | .chan _ _ _ _ => .chan
+  | .enum _ _ _ _ => .enum
+  | .enumStr _ _ _ => .enumStr
+  | .unit => .unit
+  | .closure _ _ _ _ _ _ ta ba tb bb => .closure ta ba tb bb
+
+/-- Capsule depth that allocated the value; scalars live in
+    region 0 and cross every capsule boundary by copy. -/
+def Val.region : Val → Nat
+  | .vec r _ => r
+  | .str r _ => r
+  | .forge r _ _ => r
+  | .map r _ => r
+  | .set r _ => r
+  | .world r _ _ _ => r
+  | .chan r _ _ _ => r
+  | .enum r _ _ _ => r
+  | .enumStr r _ _ => r
+  | .closure r _ _ _ _ _ _ _ _ _ => r
+  | _ => 0
+
+/-- Association-list map core: lookup is first-match. -/
+def mapLookup : List (String × Int) → String → Option Int
+  | [], _ => none
+  | (k, v) :: rest, key =>
+      if k = key then some v else mapLookup rest key
+
+/-- Set replaces an existing key in place, else appends;
+    the map keeps its region (like `push` on a Vec). -/
+def mapSetEntries : List (String × Int) → String → Int →
+    List (String × Int)
+  | [], key, v => [(key, v)]
+  | (k, old) :: rest, key, v =>
+      if k = key then (key, v) :: rest
+      else (k, old) :: mapSetEntries rest key v
+
+theorem mapLookup_set_same (entries : List (String × Int))
+    (key : String) (v : Int) :
+    mapLookup (mapSetEntries entries key v) key = some v := by
+  induction entries with
+  | nil => simp [mapSetEntries, mapLookup]
+  | cons hd tl ih =>
+      obtain ⟨k, old⟩ := hd
+      by_cases h : k = key
+      · subst h; simp [mapSetEntries, mapLookup]
+      · simp [mapSetEntries, mapLookup, h, ih]
+
+theorem mapLookup_set_other (entries : List (String × Int))
+    {key other : String} (h : other ≠ key) (v : Int) :
+    mapLookup (mapSetEntries entries key v) other =
+      mapLookup entries other := by
+  induction entries with
+  | nil => simp [mapSetEntries, mapLookup, Ne.symm h]
+  | cons hd tl ih =>
+      obtain ⟨k, old⟩ := hd
+      by_cases hk : k = key
+      · subst hk; simp [mapSetEntries, mapLookup, Ne.symm h]
+      · by_cases ho : k = other
+        · subst ho; simp [mapSetEntries, mapLookup, hk]
+        · simp [mapSetEntries, mapLookup, hk, ho, ih]
+
+/-- Remove drops every entry for the key (a surface map
+    holds each key once; a literal with a duplicate key
+    loses both, so lookup after remove is `none`
+    unconditionally); the map keeps its region. -/
+def mapRemoveEntries : List (String × Int) → String →
+    List (String × Int)
+  | [], _ => []
+  | (k, v) :: rest, key =>
+      if k = key then mapRemoveEntries rest key
+      else (k, v) :: mapRemoveEntries rest key
+
+/-- Lookup after remove, same key: gone
+    (stdpp `lookup_delete`). -/
+theorem mapLookup_remove_same
+    (entries : List (String × Int)) (key : String) :
+    mapLookup (mapRemoveEntries entries key) key =
+      none := by
+  induction entries with
+  | nil => rfl
+  | cons hd tl ih =>
+      obtain ⟨k, v⟩ := hd
+      by_cases h : k = key
+      · subst h; simp [mapRemoveEntries, ih]
+      · simp [mapRemoveEntries, mapLookup, h, ih]
+
+/-- Lookup after remove, other key: untouched
+    (stdpp `lookup_delete_ne`). -/
+theorem mapLookup_remove_other
+    (entries : List (String × Int))
+    {key other : String} (h : other ≠ key) :
+    mapLookup (mapRemoveEntries entries key) other =
+      mapLookup entries other := by
+  induction entries with
+  | nil => rfl
+  | cons hd tl ih =>
+      obtain ⟨k, v⟩ := hd
+      by_cases hk : k = key
+      · subst hk
+        simp [mapRemoveEntries, mapLookup, Ne.symm h, ih]
+      · by_cases ho : k = other
+        · subst ho; simp [mapRemoveEntries, mapLookup, hk]
+        · simp [mapRemoveEntries, mapLookup, hk, ho, ih]
+
+/-- Removing the same key twice is removing it once:
+    the second surface `remove` reports absent. -/
+theorem mapRemove_idempotent
+    (entries : List (String × Int)) (key : String) :
+    mapRemoveEntries (mapRemoveEntries entries key) key =
+      mapRemoveEntries entries key := by
+  induction entries with
+  | nil => rfl
+  | cons hd tl ih =>
+      obtain ⟨k, v⟩ := hd
+      by_cases h : k = key
+      · subst h; simp [mapRemoveEntries, ih]
+      · simp [mapRemoveEntries, h, ih]
+
+/-- Removing an absent key is the identity on entries,
+    not only on lookup. -/
+theorem mapRemove_absent
+    {entries : List (String × Int)} {key : String}
+    (h : mapLookup entries key = none) :
+    mapRemoveEntries entries key = entries := by
+  induction entries with
+  | nil => rfl
+  | cons hd tl ih =>
+      obtain ⟨k, v⟩ := hd
+      by_cases hk : k = key
+      · subst hk; simp [mapLookup] at h
+      · have htl : mapLookup tl key = none := by
+          simpa [mapLookup, hk] using h
+        simp [mapRemoveEntries, hk, ih htl]
+
+/-- Vec element lookup by signed index: negative or
+    out-of-bounds is `none` (the get-or default case). -/
+def vecLookup : List Int → Int → Option Int
+  | xs, i => if 0 ≤ i then xs[i.toNat]? else none
+
+/-- Vec element update by signed index: negative or
+    out-of-bounds is the identity. -/
+def vecSetAt : List Int → Int → Int → List Int
+  | xs, i, n => if 0 ≤ i then xs.set i.toNat n else xs
+
+/-- Read-over-write, same index (McCarthy array axiom 1),
+    for an in-bounds index. -/
+theorem vecLookup_set_same (xs : List Int) {i : Int}
+    (hi : 0 ≤ i) (h : i.toNat < xs.length) (n : Int) :
+    vecLookup (vecSetAt xs i n) i = some n := by
+  simp [vecLookup, vecSetAt, hi, List.getElem?_set_self h]
+
+/-- Read-over-write, other index (McCarthy array axiom 2):
+    updating one index leaves every other index's lookup
+    unchanged, in or out of bounds. -/
+theorem vecLookup_set_other (xs : List Int) {i j : Int}
+    (h : j ≠ i) (n : Int) :
+    vecLookup (vecSetAt xs i n) j = vecLookup xs j := by
+  by_cases hi : 0 ≤ i
+  · by_cases hj : 0 ≤ j
+    · have hne : i.toNat ≠ j.toNat := by
+        intro he
+        apply h
+        omega
+      simp [vecLookup, vecSetAt, hi, hj, hne]
+    · simp [vecLookup, hj]
+  · simp [vecLookup, vecSetAt, hi]
+
+/-- Set never changes the length (so `len` after `set` is
+    the length before, unlike `push`). -/
+theorem vecSetAt_length (xs : List Int) (i n : Int) :
+    (vecSetAt xs i n).length = xs.length := by
+  by_cases hi : 0 ≤ i <;> simp [vecSetAt, hi]
+
+/-- Out-of-bounds lookup is `none`: get-or yields its
+    default there. -/
+theorem vecLookup_oob (xs : List Int) {i : Int}
+    (h : i < 0 ∨ xs.length ≤ i.toNat) :
+    vecLookup xs i = none := by
+  cases h with
+  | inl h => simp [vecLookup, Int.not_le.mpr h]
+  | inr h =>
+      by_cases hi : 0 ≤ i
+      · simp [vecLookup, hi,
+          List.getElem?_eq_none_iff.mpr h]
+      · simp [vecLookup, hi]
+
+/-- Set membership test on the element list. -/
+def setMem : List Int → Int → Bool
+  | [], _ => false
+  | y :: rest, x => (y == x) || setMem rest x
+
+theorem setMem_iff {xs : List Int} {x : Int} :
+    setMem xs x = true ↔ x ∈ xs := by
+  induction xs with
+  | nil => simp [setMem]
+  | cons y rest ih =>
+      by_cases h : y = x
+      · subst h; simp [setMem]
+      · have hbeq : (y == x) = false := by
+          simp [h]
+        have h2 : x ≠ y := fun e => h e.symm
+        simp [setMem, hbeq, ih, h2]
+
+/-- Insert keeps the list duplicate-free in effect:
+    an element already present changes nothing (the
+    finite-set insert idempotence law), a new element
+    is appended. -/
+def setInsert (xs : List Int) (x : Int) : List Int :=
+  if setMem xs x then xs else xs ++ [x]
+
+theorem setInsert_mem {xs : List Int} {x y : Int} :
+    y ∈ setInsert xs x ↔ y = x ∨ y ∈ xs := by
+  unfold setInsert
+  by_cases h : setMem xs x = true
+  · simp only [h, ↓reduceIte]
+    constructor
+    · intro hy; exact Or.inr hy
+    · intro hy
+      cases hy with
+      | inl hy =>
+          subst hy; exact setMem_iff.mp h
+      | inr hy => exact hy
+  · have h' : setMem xs x = false := by
+      cases hb : setMem xs x with
+      | false => rfl
+      | true => exact absurd hb h
+    simp only [h', Bool.false_eq_true, ↓reduceIte]
+    simp [List.mem_append, or_comm]
+
+theorem setInsert_idempotent (xs : List Int) (x : Int) :
+    setInsert (setInsert xs x) x = setInsert xs x := by
+  by_cases h : x ∈ xs
+  · have hm : setMem xs x = true := setMem_iff.mpr h
+    simp [setInsert, hm]
+  · have hm : setMem xs x = false := by
+      cases hb : setMem xs x with
+      | false => rfl
+      | true => exact absurd (setMem_iff.mp hb) h
+    have hm2 : setMem (xs ++ [x]) x = true :=
+      setMem_iff.mpr (by simp)
+    simp [setInsert, hm, hm2]
+
+theorem setInsert_nodup {xs : List Int} {x : Int}
+    (h : xs.Nodup) : (setInsert xs x).Nodup := by
+  unfold setInsert
+  by_cases hm : setMem xs x = true
+  · simp only [hm, ↓reduceIte]; exact h
+  · have h' : setMem xs x = false := by
+      cases hb : setMem xs x with
+      | false => rfl
+      | true => exact absurd hb hm
+    simp only [h', Bool.false_eq_true, ↓reduceIte]
+    have hnot : x ∉ xs := by
+      intro hx
+      rw [setMem_iff.mpr hx] at h'
+      exact Bool.noConfusion h'
+    exact List.nodup_append.mpr
+      ⟨h, List.Pairwise.cons (by simp) List.Pairwise.nil, by
+        intro a ha b hb hab
+        simp at hb
+        subst hb
+        exact hnot (hab ▸ ha)⟩
+
+/-- Erase removes every occurrence (the representation
+    is duplicate-free for values the fragment builds,
+    but erase is total on any list). -/
+def setErase (xs : List Int) (x : Int) : List Int :=
+  xs.filter (fun y => !(y == x))
+
+theorem setErase_mem {xs : List Int} {x y : Int} :
+    y ∈ setErase xs x ↔ y ∈ xs ∧ y ≠ x := by
+  simp [setErase]
+
+theorem setErase_not_mem (xs : List Int) (x : Int) :
+    x ∉ setErase xs x := by
+  intro h
+  exact (setErase_mem.mp h).2 rfl
+
+theorem setErase_nodup {xs : List Int} {x : Int}
+    (h : xs.Nodup) : (setErase xs x).Nodup :=
+  h.filter _
+
+/-- Normalise a literal's element list: fold inserts,
+    keeping first occurrences. -/
+def setNorm (xs : List Int) : List Int :=
+  xs.foldl setInsert []
+
+theorem setNorm_mem {xs : List Int} {y : Int} :
+    y ∈ setNorm xs ↔ y ∈ xs := by
+  have aux : ∀ (ys acc : List Int),
+      y ∈ ys.foldl setInsert acc ↔ y ∈ acc ∨ y ∈ ys := by
+    intro ys
+    induction ys with
+    | nil => intro acc; simp
+    | cons z rest ih =>
+        intro acc
+        simp only [List.foldl_cons, ih, setInsert_mem,
+          List.mem_cons]
+        constructor
+        · intro h
+          cases h with
+          | inl h =>
+              cases h with
+              | inl h => exact Or.inr (Or.inl h)
+              | inr h => exact Or.inl h
+          | inr h => exact Or.inr (Or.inr h)
+        · intro h
+          cases h with
+          | inl h => exact Or.inl (Or.inr h)
+          | inr h =>
+              cases h with
+              | inl h => exact Or.inl (Or.inl h)
+              | inr h => exact Or.inr h
+  exact (aux xs []).trans (by simp)
+
+theorem setNorm_nodup (xs : List Int) :
+    (setNorm xs).Nodup := by
+  have aux : ∀ (ys acc : List Int), acc.Nodup →
+      (ys.foldl setInsert acc).Nodup := by
+    intro ys
+    induction ys with
+    | nil => intro acc h; exact h
+    | cons z rest ih =>
+        intro acc h
+        exact ih _ (setInsert_nodup h)
+  exact aux xs [] (by simp)
+
+
+/-- Slot table of a `World<int>`: per slot, its current
+    generation and occupant. -/
+abbrev Slots := List (Nat × Option Int)
+
+/-- Generational lookup, the surface `world_get` checks
+    in order: world tag, bounds, generation, occupancy.
+    Any mismatch is `none` — a stale handle never reads
+    the slot's new occupant (the ABA problem that
+    generational indices exist to solve: index says
+    where, generation says which occupancy), and a
+    foreign or null handle is rejected identically. -/
+def slotGet (tag : Nat) (slots : Slots)
+    (ht hi hg : Nat) : Option Int :=
+  if ht = tag then
+    match slots[hi]? with
+    | some (g, v) => if g = hg then v else none
+    | none => none
+  else none
+
+/-- Current generation of a slot (0 when out of bounds;
+    only read for in-bounds free slots in practice). -/
+def slotGen (slots : Slots) (i : Nat) : Nat :=
+  (slots[i]?.map Prod.fst).getD 0
+
+/-- The handle the next add issues: free-list pop reuses
+    the most recently freed slot at its (already bumped)
+    generation; otherwise append at generation 1 —
+    exactly the surface `world_add` allocation. -/
+def worldNextHandle (tag : Nat) (slots : Slots)
+    (free : List Nat) : Nat × Nat × Nat :=
+  match free with
+  | idx :: _ => (tag, idx, slotGen slots idx)
+  | [] => (tag, slots.length, 1)
+
+/-- Add: reuse the free-list head, else append. -/
+def worldAddSlots (slots : Slots) (free : List Nat)
+    (x : Int) : Slots × List Nat :=
+  match free with
+  | idx :: rest =>
+      (slots.set idx (slotGen slots idx, some x), rest)
+  | [] => (slots ++ [(1, some x)], [])
+
+/-- Remove: a live handle's slot is cleared, its
+    generation bumped (every copy of the handle is stale
+    from this instant, permanently) and the slot pushed
+    on the free list; anything else is the identity. -/
+def worldRemoveSlots (tag : Nat) (slots : Slots)
+    (free : List Nat) (ht hi hg : Nat) :
+    Slots × List Nat :=
+  match slotGet tag slots ht hi hg with
+  | some _ => (slots.set hi (hg + 1, none), hi :: free)
+  | none => (slots, free)
+
+/-- Free-list invariant every world the fragment builds
+    maintains: free slots are distinct, in bounds and
+    empty. -/
+def WorldWF (slots : Slots) (free : List Nat) : Prop :=
+  free.Nodup ∧ ∀ idx ∈ free, idx < slots.length ∧
+    ∃ g, slots[idx]? = some (g, none)
+
+theorem worldWF_new : WorldWF [] [] :=
+  ⟨List.nodup_nil, fun idx h => by simp at h⟩
+
+/-- A foreign (or null, tag 0 against a real world)
+    handle reads nothing. -/
+theorem slotGet_foreign {tag ht hi hg : Nat}
+    {slots : Slots} (h : ht ≠ tag) :
+    slotGet tag slots ht hi hg = none := by
+  simp [slotGet, h]
+
+/-- A successful read pins down tag, slot and generation:
+    the value came from exactly the occupancy the handle
+    names. -/
+theorem slotGet_some {tag ht hi hg : Nat} {slots : Slots}
+    {v : Int} (h : slotGet tag slots ht hi hg = some v) :
+    ht = tag ∧ slots[hi]? = some (hg, some v) := by
+  unfold slotGet at h
+  by_cases htag : ht = tag
+  · cases hslot : slots[hi]? with
+    | none => simp [htag, hslot] at h
+    | some p =>
+        obtain ⟨g, ov⟩ := p
+        by_cases hg' : g = hg
+        · subst hg'
+          simp [htag, hslot] at h
+          exact ⟨htag, by rw [h]⟩
+        · simp [htag, hslot, hg'] at h
+  · simp [htag] at h
+
+theorem slotGet_live_length {tag hi hg : Nat}
+    {slots : Slots} {v : Int}
+    (h : slotGet tag slots tag hi hg = some v) :
+    hi < slots.length := by
+  have hslot := (slotGet_some h).2
+  exact (List.getElem?_eq_some_iff.mp hslot).1
+
+/-- Add-then-get through the issued handle reads back
+    exactly the stored value, reused slot or fresh. -/
+theorem slotGet_add_next {tag : Nat} {slots : Slots}
+    {free : List Nat} (hwf : WorldWF slots free) (x : Int) :
+    slotGet tag (worldAddSlots slots free x).1
+      (worldNextHandle tag slots free).1
+      (worldNextHandle tag slots free).2.1
+      (worldNextHandle tag slots free).2.2 = some x := by
+  cases free with
+  | nil =>
+      simp [worldAddSlots, worldNextHandle, slotGet]
+  | cons idx rest =>
+      obtain ⟨hlen, g, hslot⟩ := hwf.2 idx (by simp)
+      have hgen : slotGen slots idx = g := by
+        simp [slotGen, hslot]
+      simp [worldAddSlots, worldNextHandle, slotGet,
+        hgen, List.getElem?_set_self hlen]
+
+/-- Remove makes the handle stale at once: reading it
+    afterwards yields nothing, whatever it read before. -/
+theorem slotGet_remove_self {tag ht hi hg : Nat}
+    {slots : Slots} {free : List Nat} :
+    slotGet tag (worldRemoveSlots tag slots free ht hi hg).1
+      ht hi hg = none := by
+  cases hget : slotGet tag slots ht hi hg with
+  | none =>
+      have hrem : worldRemoveSlots tag slots free ht hi hg
+          = (slots, free) := by
+        simp [worldRemoveSlots, hget]
+      rw [hrem]
+      exact hget
+  | some v =>
+      obtain ⟨htag, hslot⟩ := slotGet_some hget
+      have hlen : hi < slots.length :=
+        (List.getElem?_eq_some_iff.mp hslot).1
+      have hrem : worldRemoveSlots tag slots free ht hi hg
+          = (slots.set hi (hg + 1, none), hi :: free) := by
+        simp [worldRemoveSlots, hget]
+      rw [hrem]
+      simp [slotGet, htag, List.getElem?_set_self hlen]
+
+/-- ABA safety, the point of the generation: remove a
+    live handle, add a new value (the freed slot is
+    reused first), and the old handle still reads
+    nothing while the newly issued handle — same slot,
+    generation bumped — reads the new occupant. -/
+theorem slotGet_aba {tag hi hg : Nat} {slots : Slots}
+    {free : List Nat} {x y : Int}
+    (hlive : slotGet tag slots tag hi hg = some x) :
+    let w2 := worldRemoveSlots tag slots free tag hi hg
+    let w3 := worldAddSlots w2.1 w2.2 y
+    slotGet tag w3.1 tag hi hg = none ∧
+    slotGet tag w3.1
+      (worldNextHandle tag w2.1 w2.2).1
+      (worldNextHandle tag w2.1 w2.2).2.1
+      (worldNextHandle tag w2.1 w2.2).2.2 = some y := by
+  have hlen : hi < slots.length :=
+    slotGet_live_length hlive
+  have hgen : slotGen (slots.set hi (hg + 1, none)) hi
+      = hg + 1 := by
+    simp [slotGen, List.getElem?_set_self hlen]
+  have hrem : worldRemoveSlots tag slots free tag hi hg
+      = (slots.set hi (hg + 1, none), hi :: free) := by
+    simp [worldRemoveSlots, hlive]
+  rw [hrem]
+  simp [worldAddSlots, worldNextHandle, slotGet, hgen,
+    List.getElem?_set_self hlen]
+
+/-- Add preserves the free-list invariant. -/
+theorem worldWF_add {slots : Slots} {free : List Nat}
+    (hwf : WorldWF slots free) (x : Int) :
+    WorldWF (worldAddSlots slots free x).1
+      (worldAddSlots slots free x).2 := by
+  cases free with
+  | nil =>
+      refine ⟨List.nodup_nil, fun idx h => ?_⟩
+      simp [worldAddSlots] at h
+  | cons idx rest =>
+      have hadd : worldAddSlots slots (idx :: rest) x
+          = (slots.set idx (slotGen slots idx, some x),
+            rest) := rfl
+      rw [hadd]
+      obtain ⟨hnd, hfree⟩ := hwf
+      rw [List.nodup_cons] at hnd
+      refine ⟨hnd.2, fun j hj => ?_⟩
+      obtain ⟨hlen, g, hslot⟩ := hfree j (List.mem_cons_of_mem _ hj)
+      have hne : j ≠ idx := fun e => hnd.1 (e ▸ hj)
+      refine ⟨by simpa using hlen, g, ?_⟩
+      rw [List.getElem?_set_ne (Ne.symm hne)]
+      exact hslot
+
+/-- Remove preserves the free-list invariant: the freed
+    slot was occupied, so it was not already free. -/
+theorem worldWF_remove {tag ht hi hg : Nat}
+    {slots : Slots} {free : List Nat}
+    (hwf : WorldWF slots free) :
+    WorldWF (worldRemoveSlots tag slots free ht hi hg).1
+      (worldRemoveSlots tag slots free ht hi hg).2 := by
+  cases hget : slotGet tag slots ht hi hg with
+  | none =>
+      simpa [worldRemoveSlots, hget] using hwf
+  | some v =>
+      obtain ⟨htag, hslot⟩ := slotGet_some hget
+      have hlen : hi < slots.length :=
+        (List.getElem?_eq_some_iff.mp hslot).1
+      have hnotin : hi ∉ free := by
+        intro hmem
+        obtain ⟨-, g, hempty⟩ := hwf.2 hi hmem
+        rw [hslot] at hempty
+        simp at hempty
+      have hrem : worldRemoveSlots tag slots free ht hi hg
+          = (slots.set hi (hg + 1, none), hi :: free) := by
+        simp [worldRemoveSlots, hget]
+      rw [hrem]
+      refine ⟨List.nodup_cons.mpr ⟨hnotin, hwf.1⟩,
+        fun j hj => ?_⟩
+      cases hj with
+      | head =>
+          exact ⟨by simpa using hlen, hg + 1,
+            List.getElem?_set_self hlen⟩
+      | tail _ hj =>
+          obtain ⟨hlenj, g, hslotj⟩ := hwf.2 j hj
+          have hne : j ≠ hi := fun e =>
+            hnotin (e ▸ hj)
+          exact ⟨by simpa using hlenj, g, by
+            rw [List.getElem?_set_ne (Ne.symm hne)]
+            exact hslotj⟩
+
+
+/-- Send on the queue: appends at the tail only while
+    open and below capacity, else the identity (the
+    total form of blocking/panicking). -/
+def chanSendQ (cap : Nat) (closed : Bool)
+    (q : List Int) (x : Int) : List Int :=
+  if !closed && q.length < cap then q ++ [x] else q
+
+theorem chanSendQ_closed (cap : Nat) (q : List Int)
+    (x : Int) : chanSendQ cap true q x = q := by
+  simp [chanSendQ]
+
+theorem chanSendQ_full {cap : Nat} {q : List Int}
+    (h : cap ≤ q.length) (closed : Bool) (x : Int) :
+    chanSendQ cap closed q x = q := by
+  simp [chanSendQ, Nat.not_lt.mpr h]
+
+/-- The capacity bound is an invariant: a queue within
+    capacity stays within capacity after any send. -/
+theorem chanSendQ_length_le {cap : Nat} {q : List Int}
+    (h : q.length ≤ cap) (closed : Bool) (x : Int) :
+    (chanSendQ cap closed q x).length ≤ cap := by
+  unfold chanSendQ
+  split
+  · rename_i hc
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+    simp [List.length_append]
+    omega
+  · exact h
+
+/-- FIFO, head side: sending behind a queued head never
+    changes what the next receive sees first. -/
+theorem chanSendQ_head_cons (cap : Nat) (closed : Bool)
+    (a : Int) (q : List Int) (x : Int) :
+    (chanSendQ cap closed (a :: q) x).head? = some a := by
+  unfold chanSendQ
+  split
+  · simp
+  · simp
+
+/-- FIFO, drain side: popping after a send to a
+    non-empty, non-full open queue is sending to the
+    popped queue — receives and sends commute in
+    order, nothing is reordered or lost. -/
+theorem chanSendQ_tail_cons {cap : Nat} {q : List Int}
+    (h : (q.length + 1) < cap) (a x : Int) :
+    (chanSendQ cap false (a :: q) x).tail =
+      chanSendQ cap false q x := by
+  have h1 : (a :: q).length < cap := by
+    simp; omega
+  have h2 : q.length < cap := by omega
+  simp [chanSendQ, h, h2]
+
+/-- Send-then-receive on an empty open channel with
+    room yields the sent value. -/
+theorem chanSendQ_head_empty {cap : Nat} (h : 0 < cap)
+    (x : Int) :
+    (chanSendQ cap false [] x).head? = some x := by
+  simp [chanSendQ, h]
+
+def lookupFrame : Stack → String → Option Frame
+  | [], _ => none
+  | fr :: rest, f =>
+      if fr.name = f then some fr else lookupFrame rest f
+
+def lookupVal : Env → String → Option Val
+  | [], _ => none
+  | (y, v) :: rest, x => if y = x then some v else lookupVal rest x
+
+def lookupCtx : Ctx → String → Option (Ty × Nat)
+  | [], _ => none
+  | (y, t, r) :: rest, x => if y = x then some (t, r) else lookupCtx rest x
+
+/-- Big-step evaluation.  `fuel` bounds recursive calls
+    (`recur` and `app` consume one); every other construct passes it
+    through, and `whileFuel` carries its own fuel.  `d` is
+    the capsule depth: `vecLit` allocates in the current
+    region, `capsule` evaluates its body one region deeper,
+    a call body allocates at the call depth, and `recur`
+    re-enters the frame at its defining depth.  Failure
+    (`none`) is getting stuck or running out of fuel. -/
+def eval : Nat → Nat → Env → Stack → Expr → Option Val
+  | _, _, _, _, .litInt n => some (.int n)
+  | _, _, _, _, .litBool b => some (.bool b)
+  | _, _, _, _, .unit => some .unit
+  | _, d, _, _, .vecLit xs => some (.vec d xs)
+  | _, d, _, _, .strLit s => some (.str d s)
+  | fuel, d, env, stack, .concat a b =>
+      match eval fuel d env stack a, eval fuel d env stack b with
+      | some (.str r x), some (.str q y) =>
+          some (.str (max r q) (x ++ y))
+      | _, _ => none
+  | fuel, d, env, stack, .recLit a b =>
+      match eval fuel d env stack a, eval fuel d env stack b with
+      | some (.int n), some (.bool b) => some (.forge d n b)
+      | _, _ => none
+  | fuel, d, env, stack, .fieldA a =>
+      match eval fuel d env stack a with
+      | some (.forge _ n _) => some (.int n)
+      | _ => none
+  | fuel, d, env, stack, .fieldB a =>
+      match eval fuel d env stack a with
+      | some (.forge _ _ b) => some (.bool b)
+      | _ => none
+  | _, _, env, _, .var x => lookupVal env x
+  | fuel, d, env, stack, .add a b =>
+      match eval fuel d env stack a, eval fuel d env stack b with
+      | some (.int m), some (.int n) => some (.int (m + n))
+      | _, _ => none
+  | fuel, d, env, stack, .len a =>
+      match eval fuel d env stack a with
+      | some (.vec _ xs) => some (.int xs.length)
+      | some (.str _ s) => some (.int s.length)
+      | some (.map _ entries) => some (.int entries.length)
+      | some (.set _ xs) => some (.int xs.length)
+      | some (.chan _ _ q _) => some (.int q.length)
+      | _ => none
+  | fuel, d, env, stack, .push a b =>
+      match eval fuel d env stack a, eval fuel d env stack b with
+      | some (.vec r xs), some (.int n) => some (.vec r (xs ++ [n]))
+      | _, _ => none
+  | fuel, d, env, stack, .vecGetOr v i dflt =>
+      match eval fuel d env stack v, eval fuel d env stack i,
+          eval fuel d env stack dflt with
+      | some (.vec _ xs), some (.int idx), some (.int d0) =>
+          some (.int ((vecLookup xs idx).getD d0))
+      | _, _, _ => none
+  | fuel, d, env, stack, .vecSet v i n =>
+      match eval fuel d env stack v, eval fuel d env stack i,
+          eval fuel d env stack n with
+      | some (.vec r xs), some (.int idx), some (.int val) =>
+          some (.vec r (vecSetAt xs idx val))
+      | _, _, _ => none
+  | _, d, _, _, .mapLit entries => some (.map d entries)
+  | fuel, d, env, stack, .mapSet m k v =>
+      match eval fuel d env stack m, eval fuel d env stack k,
+          eval fuel d env stack v with
+      | some (.map r entries), some (.str _ key), some (.int n) =>
+          some (.map r (mapSetEntries entries key n))
+      | _, _, _ => none
+  | fuel, d, env, stack, .mapGetOr m k dflt =>
+      match eval fuel d env stack m, eval fuel d env stack k,
+          eval fuel d env stack dflt with
+      | some (.map _ entries), some (.str _ key), some (.int n) =>
+          some (.int (mapLookup entries key |>.getD n))
+      | _, _, _ => none
+  | fuel, d, env, stack, .mapHas m k =>
+      match eval fuel d env stack m, eval fuel d env stack k with
+      | some (.map _ entries), some (.str _ key) =>
+          some (.bool (mapLookup entries key).isSome)
+      | _, _ => none
+  | fuel, d, env, stack, .mapRemove m k =>
+      match eval fuel d env stack m, eval fuel d env stack k with
+      | some (.map r entries), some (.str _ key) =>
+          some (.map r (mapRemoveEntries entries key))
+      | _, _ => none
+  | _, d, _, _, .setLit xs => some (.set d (setNorm xs))
+  | fuel, d, env, stack, .setAdd s x =>
+      match eval fuel d env stack s, eval fuel d env stack x with
+      | some (.set r xs), some (.int n) =>
+          some (.set r (setInsert xs n))
+      | _, _ => none
+  | fuel, d, env, stack, .setHas s x =>
+      match eval fuel d env stack s, eval fuel d env stack x with
+      | some (.set _ xs), some (.int n) =>
+          some (.bool (setMem xs n))
+      | _, _ => none
+  | fuel, d, env, stack, .setRemove s x =>
+      match eval fuel d env stack s, eval fuel d env stack x with
+      | some (.set r xs), some (.int n) =>
+          some (.set r (setErase xs n))
+      | _, _ => none
+  | _, d, _, _, .worldNew tag => some (.world d tag [] [])
+  | fuel, d, env, stack, .worldAdd w x =>
+      match eval fuel d env stack w, eval fuel d env stack x with
+      | some (.world r tag slots free), some (.int n) =>
+          let w' := worldAddSlots slots free n
+          some (.world r tag w'.1 w'.2)
+      | _, _ => none
+  | fuel, d, env, stack, .worldRemove w h =>
+      match eval fuel d env stack w, eval fuel d env stack h with
+      | some (.world r tag slots free),
+          some (.handle ht hi hg) =>
+          let w' := worldRemoveSlots tag slots free ht hi hg
+          some (.world r tag w'.1 w'.2)
+      | _, _ => none
+  | fuel, d, env, stack, .worldGetOr w h dflt =>
+      match eval fuel d env stack w, eval fuel d env stack h,
+          eval fuel d env stack dflt with
+      | some (.world _ tag slots _),
+          some (.handle ht hi hg), some (.int d0) =>
+          some (.int ((slotGet tag slots ht hi hg).getD d0))
+      | _, _, _ => none
+  | fuel, d, env, stack, .worldNextHandle w =>
+      match eval fuel d env stack w with
+      | some (.world _ tag slots free) =>
+          let h := worldNextHandle tag slots free
+          some (.handle h.1 h.2.1 h.2.2)
+      | _ => none
+  | _, d, _, _, .chanNew cap => some (.chan d cap [] false)
+  | fuel, d, env, stack, .chanSend c x =>
+      match eval fuel d env stack c, eval fuel d env stack x with
+      | some (.chan r cap q closed), some (.int n) =>
+          some (.chan r cap (chanSendQ cap closed q n) closed)
+      | _, _ => none
+  | fuel, d, env, stack, .chanHeadOr c dflt =>
+      match eval fuel d env stack c,
+          eval fuel d env stack dflt with
+      | some (.chan _ _ q _), some (.int d0) =>
+          some (.int (q.head?.getD d0))
+      | _, _ => none
+  | fuel, d, env, stack, .chanPop c =>
+      match eval fuel d env stack c with
+      | some (.chan r cap q closed) =>
+          some (.chan r cap q.tail closed)
+      | _ => none
+  | fuel, d, env, stack, .chanClose c =>
+      match eval fuel d env stack c with
+      | some (.chan r cap q _) =>
+          some (.chan r cap q true)
+      | _ => none
+  | fuel, d, env, stack, .enumLit tag payload flag =>
+      match eval fuel d env stack payload,
+          eval fuel d env stack flag with
+      | some (.int n), some (.bool b) =>
+          some (.enum d tag n b)
+      | _, _ => none
+  | fuel, d, env, stack, .enumTag a =>
+      match eval fuel d env stack a with
+      | some (.enum _ tag _ _) => some (.int tag)
+      | _ => none
+  | fuel, d, env, stack, .enumProbe s tag x y arm wild =>
+      match eval fuel d env stack s with
+      | some (.enum _ t n b) =>
+          if t = tag then
+            eval fuel d ((y, .bool b) :: (x, .int n) :: env)
+              stack arm
+          else eval fuel d env stack wild
+      | _ => none
+  | fuel, d, env, stack,
+      .enumProbe2 s tag1 x1 y1 arm1 tag2 x2 y2 arm2
+        wild =>
+      match eval fuel d env stack s with
+      | some (.enum _ t n b) =>
+          if t = tag1 then
+            eval fuel d
+              ((y1, .bool b) :: (x1, .int n) :: env)
+              stack arm1
+          else if t = tag2 then
+            eval fuel d
+              ((y2, .bool b) :: (x2, .int n) :: env)
+              stack arm2
+          else eval fuel d env stack wild
+      | _ => none
+  | fuel, d, env, stack, .enumStrLit tag payload =>
+      match eval fuel d env stack payload with
+      | some (.str _ s) => some (.enumStr d tag s)
+      | _ => none
+  | fuel, d, env, stack, .enumStrTag a =>
+      match eval fuel d env stack a with
+      | some (.enumStr _ tag _) => some (.int tag)
+      | _ => none
+  | fuel, d, env, stack, .enumStrProbe s tag x arm wild =>
+      match eval fuel d env stack s with
+      | some (.enumStr r t p) =>
+          if t = tag then
+            eval fuel d ((x, .str r p) :: env) stack arm
+          else eval fuel d env stack wild
+      | _ => none
+  | fuel, d, env, stack, .ifE c t e =>
+      match eval fuel d env stack c with
+      | some (.bool true) => eval fuel d env stack t
+      | some (.bool false) => eval fuel d env stack e
+      | _ => none
+  | fuel, d, env, stack, .letIn x a b =>
+      match eval fuel d env stack a with
+      | some v => eval fuel d ((x, v) :: env) stack b
+      | none => none
+  | fuel, d, env, stack, .seq a b =>
+      match eval fuel d env stack a with
+      | some _ => eval fuel d env stack b
+      | none => none
+  | fuel, d, env, stack, .capsule a =>
+      eval fuel (d + 1) env stack a
+  | fuel, d, env, stack, .probe s l1 e1 l2 e2 w =>
+      match eval fuel d env stack s with
+      | some (.int n) =>
+          if n = l1 then eval fuel d env stack e1
+          else if n = l2 then eval fuel d env stack e2
+          else eval fuel d env stack w
+      | _ => none
+  | fuel, d, env, stack, .whileFuel 0 c _ =>
+      match eval fuel d env stack c with
+      | some (.bool false) => some .unit
+      | _ => none
+  | fuel, d, env, stack, .whileFuel (f + 1) c b =>
+      match eval fuel d env stack c with
+      | some (.bool false) => some .unit
+      | some (.bool true) =>
+          match eval fuel d env stack b with
+          | some _ => eval fuel d env stack (.whileFuel f c b)
+          | none => none
+      | _ => none
+  | fuel, d, env, stack, .recCall _ f x body arg =>
+      match eval fuel d env stack arg with
+      | some v =>
+          eval fuel d ((x, v) :: env)
+            ({ name := f, param := x, body := body,
+               capEnv := env, capStack := stack,
+               depth := d } :: stack) body
+      | none => none
+  | 0, _, _, _, .recur _ _ => none
+  | fuel + 1, d, env, stack, .recur f arg =>
+      match eval (fuel + 1) d env stack arg,
+            lookupFrame stack f with
+      | some v, some fr =>
+          eval fuel fr.depth ((fr.param, v) :: fr.capEnv)
+            (fr :: fr.capStack) fr.body
+      | _, _ => none
+  | _, d, env, stack, .lam ta ba tb bb x body =>
+      some (.closure d d x body env stack ta ba tb bb)
+  | 0, _, _, _, .app _ _ => none
+  | fuel + 1, d, env, stack, .app f a =>
+      match eval (fuel + 1) d env stack f,
+          eval (fuel + 1) d env stack a with
+      | some (.closure _ depth param body capEnv capStack
+          _ _ _ _), some v =>
+          eval fuel depth ((param, v) :: capEnv) capStack body
+      | _, _ => none
+  | 0, _, _, _, .echoScope _ _ => none
+  | fuel + 1, d, env, stack, .echoScope f g =>
+      match eval (fuel + 1) d env stack f,
+          eval (fuel + 1) d env stack g with
+      | some (.closure _ depth1 param1 body1 capEnv1
+            capStack1 _ _ _ _),
+          some (.closure _ depth2 param2 body2 capEnv2
+            capStack2 _ _ _ _) =>
+          match eval fuel depth1
+                ((param1, .unit) :: capEnv1) capStack1 body1,
+              eval fuel depth2
+                ((param2, .unit) :: capEnv2) capStack2 body2 with
+          | some (.int n), some (.int m) =>
+              some (.vec d [n, m])
+          | _, _ => none
+      | _, _ => none
+  | 0, _, _, _, .echoCancelJoin _ _ => none
+  | fuel + 1, d, env, stack, .echoCancelJoin f g =>
+      match eval (fuel + 1) d env stack f,
+          eval (fuel + 1) d env stack g with
+      | some (.closure _ depth1 param1 body1 capEnv1
+            capStack1 _ _ _ _),
+          some (.closure _ depth2 param2 body2 capEnv2
+            capStack2 _ _ _ _) =>
+          match eval fuel depth1
+                ((param1, .int 1) :: capEnv1) capStack1 body1,
+              eval fuel depth2
+                ((param2, .int 1) :: capEnv2) capStack2 body2 with
+          | some (.int n), some (.int m) =>
+              some (.vec d [n, m])
+          | _, _ => none
+      | _, _ => none
+termination_by fuel _ _ _ e => (fuel, sizeOf e)
+decreasing_by
+  all_goals
+    (simp_wf
+     first
+       | (apply Prod.Lex.left; omega)
+       | (apply Prod.Lex.right; omega))
+
+/-- No `whileFuel`, call or application anywhere inside
+    (a `lam` body is not run by creating the closure):
+    progress is then
+    unconditional (see `soundness_whileFree`). -/
+def whileFree : Expr → Bool
+  | .litInt _ => true
+  | .litBool _ => true
+  | .unit => true
+  | .vecLit _ => true
+  | .strLit _ => true
+  | .concat a b => whileFree a && whileFree b
+  | .recLit a b => whileFree a && whileFree b
+  | .fieldA a => whileFree a
+  | .fieldB a => whileFree a
+  | .mapLit _ => true
+  | .mapSet m k v => whileFree m && whileFree k && whileFree v
+  | .mapGetOr m k d => whileFree m && whileFree k && whileFree d
+  | .mapHas m k => whileFree m && whileFree k
+  | .mapRemove m k => whileFree m && whileFree k
+  | .setLit _ => true
+  | .setAdd s x => whileFree s && whileFree x
+  | .setHas s x => whileFree s && whileFree x
+  | .setRemove s x => whileFree s && whileFree x
+  | .worldNew _ => true
+  | .worldAdd w x => whileFree w && whileFree x
+  | .worldRemove w h => whileFree w && whileFree h
+  | .worldGetOr w h d => whileFree w && whileFree h && whileFree d
+  | .worldNextHandle w => whileFree w
+  | .chanNew _ => true
+  | .chanSend c x => whileFree c && whileFree x
+  | .chanHeadOr c d => whileFree c && whileFree d
+  | .chanPop c => whileFree c
+  | .chanClose c => whileFree c
+  | .enumLit _ payload flag =>
+      whileFree payload && whileFree flag
+  | .enumTag a => whileFree a
+  | .enumProbe s _ _ _ arm wild =>
+      whileFree s && whileFree arm && whileFree wild
+  | .enumProbe2 s _ _ _ arm1 _ _ _ arm2 wild =>
+      whileFree s && whileFree arm1 && whileFree arm2
+        && whileFree wild
+  | .enumStrLit _ payload => whileFree payload
+  | .enumStrTag a => whileFree a
+  | .enumStrProbe s _ _ arm wild =>
+      whileFree s && whileFree arm && whileFree wild
+  | .var _ => true
+  | .add a b => whileFree a && whileFree b
+  | .len a => whileFree a
+  | .push a b => whileFree a && whileFree b
+  | .vecGetOr v i d => whileFree v && whileFree i && whileFree d
+  | .vecSet v i n => whileFree v && whileFree i && whileFree n
+  | .ifE c t e => whileFree c && whileFree t && whileFree e
+  | .letIn _ a b => whileFree a && whileFree b
+  | .seq a b => whileFree a && whileFree b
+  | .capsule a => whileFree a
+  | .probe s _ e1 _ e2 w =>
+      whileFree s && whileFree e1 && whileFree e2 && whileFree w
+  | .whileFuel _ _ _ => false
+  | .recCall _ _ _ _ _ => false
+  | .recur _ _ => false
+  | .lam _ _ _ _ _ _ => true
+  | .app _ _ => false
+  | .echoScope _ _ => false
+  | .echoCancelJoin _ _ => false
+
+/-- Evaluation ran out of fuel on the path actually taken:
+    while fuel, or recursion fuel at a `recur`.  This is
+    the only way a well-typed program in the fragment fails
+    to produce a value; it is not getting stuck, and no
+    termination claim is made. -/
+inductive FuelOut : Nat → Nat → Env → Stack → Expr → Prop where
+  | concatL {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.concat a b)
+  | concatR {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} {v : Val} :
+      eval fuel d env stack a = some v →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack (.concat a b)
+  | recLitL {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.recLit a b)
+  | recLitR {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} {v : Val} :
+      eval fuel d env stack a = some v →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack (.recLit a b)
+  | fieldA {fuel d : Nat} {env : Env} {stack : Stack}
+      {a : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.fieldA a)
+  | fieldB {fuel d : Nat} {env : Env} {stack : Stack}
+      {a : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.fieldB a)
+  | addL {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.add a b)
+  | addR {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} {v : Val} :
+      eval fuel d env stack a = some v →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack (.add a b)
+  | len {fuel d : Nat} {env : Env} {stack : Stack}
+      {a : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.len a)
+  | pushL {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.push a b)
+  | pushR {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} {v : Val} :
+      eval fuel d env stack a = some v →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack (.push a b)
+  | vecGetOrV {fuel d : Nat} {env : Env} {stack : Stack}
+      {v i dflt : Expr} : FuelOut fuel d env stack v →
+      FuelOut fuel d env stack (.vecGetOr v i dflt)
+  | vecGetOrI {fuel d : Nat} {env : Env} {stack : Stack}
+      {v i dflt : Expr} {vv : Val} :
+      eval fuel d env stack v = some vv →
+      FuelOut fuel d env stack i →
+      FuelOut fuel d env stack (.vecGetOr v i dflt)
+  | vecGetOrD {fuel d : Nat} {env : Env} {stack : Stack}
+      {v i dflt : Expr} {vv iv : Val} :
+      eval fuel d env stack v = some vv →
+      eval fuel d env stack i = some iv →
+      FuelOut fuel d env stack dflt →
+      FuelOut fuel d env stack (.vecGetOr v i dflt)
+  | vecSetV {fuel d : Nat} {env : Env} {stack : Stack}
+      {v i n : Expr} : FuelOut fuel d env stack v →
+      FuelOut fuel d env stack (.vecSet v i n)
+  | vecSetI {fuel d : Nat} {env : Env} {stack : Stack}
+      {v i n : Expr} {vv : Val} :
+      eval fuel d env stack v = some vv →
+      FuelOut fuel d env stack i →
+      FuelOut fuel d env stack (.vecSet v i n)
+  | vecSetN {fuel d : Nat} {env : Env} {stack : Stack}
+      {v i n : Expr} {vv iv : Val} :
+      eval fuel d env stack v = some vv →
+      eval fuel d env stack i = some iv →
+      FuelOut fuel d env stack n →
+      FuelOut fuel d env stack (.vecSet v i n)
+  | mapSetM {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k v : Expr} : FuelOut fuel d env stack m →
+      FuelOut fuel d env stack (.mapSet m k v)
+  | mapSetK {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k v : Expr} {mv : Val} :
+      eval fuel d env stack m = some mv →
+      FuelOut fuel d env stack k →
+      FuelOut fuel d env stack (.mapSet m k v)
+  | mapSetV {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k v : Expr} {mv kv : Val} :
+      eval fuel d env stack m = some mv →
+      eval fuel d env stack k = some kv →
+      FuelOut fuel d env stack v →
+      FuelOut fuel d env stack (.mapSet m k v)
+  | mapGetOrM {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k dflt : Expr} : FuelOut fuel d env stack m →
+      FuelOut fuel d env stack (.mapGetOr m k dflt)
+  | mapGetOrK {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k dflt : Expr} {mv : Val} :
+      eval fuel d env stack m = some mv →
+      FuelOut fuel d env stack k →
+      FuelOut fuel d env stack (.mapGetOr m k dflt)
+  | mapGetOrD {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k dflt : Expr} {mv kv : Val} :
+      eval fuel d env stack m = some mv →
+      eval fuel d env stack k = some kv →
+      FuelOut fuel d env stack dflt →
+      FuelOut fuel d env stack (.mapGetOr m k dflt)
+  | mapHasM {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k : Expr} : FuelOut fuel d env stack m →
+      FuelOut fuel d env stack (.mapHas m k)
+  | mapHasK {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k : Expr} {mv : Val} :
+      eval fuel d env stack m = some mv →
+      FuelOut fuel d env stack k →
+      FuelOut fuel d env stack (.mapHas m k)
+  | mapRemoveM {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k : Expr} : FuelOut fuel d env stack m →
+      FuelOut fuel d env stack (.mapRemove m k)
+  | mapRemoveK {fuel d : Nat} {env : Env} {stack : Stack}
+      {m k : Expr} {mv : Val} :
+      eval fuel d env stack m = some mv →
+      FuelOut fuel d env stack k →
+      FuelOut fuel d env stack (.mapRemove m k)
+  | setAddS {fuel d : Nat} {env : Env} {stack : Stack}
+      {s x : Expr} : FuelOut fuel d env stack s →
+      FuelOut fuel d env stack (.setAdd s x)
+  | setAddX {fuel d : Nat} {env : Env} {stack : Stack}
+      {s x : Expr} {sv : Val} :
+      eval fuel d env stack s = some sv →
+      FuelOut fuel d env stack x →
+      FuelOut fuel d env stack (.setAdd s x)
+  | setHasS {fuel d : Nat} {env : Env} {stack : Stack}
+      {s x : Expr} : FuelOut fuel d env stack s →
+      FuelOut fuel d env stack (.setHas s x)
+  | setHasX {fuel d : Nat} {env : Env} {stack : Stack}
+      {s x : Expr} {sv : Val} :
+      eval fuel d env stack s = some sv →
+      FuelOut fuel d env stack x →
+      FuelOut fuel d env stack (.setHas s x)
+  | setRemoveS {fuel d : Nat} {env : Env} {stack : Stack}
+      {s x : Expr} : FuelOut fuel d env stack s →
+      FuelOut fuel d env stack (.setRemove s x)
+  | setRemoveX {fuel d : Nat} {env : Env} {stack : Stack}
+      {s x : Expr} {sv : Val} :
+      eval fuel d env stack s = some sv →
+      FuelOut fuel d env stack x →
+      FuelOut fuel d env stack (.setRemove s x)
+  | worldAddW {fuel d : Nat} {env : Env} {stack : Stack}
+      {w x : Expr} : FuelOut fuel d env stack w →
+      FuelOut fuel d env stack (.worldAdd w x)
+  | worldAddX {fuel d : Nat} {env : Env} {stack : Stack}
+      {w x : Expr} {wv : Val} :
+      eval fuel d env stack w = some wv →
+      FuelOut fuel d env stack x →
+      FuelOut fuel d env stack (.worldAdd w x)
+  | worldRemoveW {fuel d : Nat} {env : Env} {stack : Stack}
+      {w h : Expr} : FuelOut fuel d env stack w →
+      FuelOut fuel d env stack (.worldRemove w h)
+  | worldRemoveH {fuel d : Nat} {env : Env} {stack : Stack}
+      {w h : Expr} {wv : Val} :
+      eval fuel d env stack w = some wv →
+      FuelOut fuel d env stack h →
+      FuelOut fuel d env stack (.worldRemove w h)
+  | worldGetOrW {fuel d : Nat} {env : Env} {stack : Stack}
+      {w h dflt : Expr} : FuelOut fuel d env stack w →
+      FuelOut fuel d env stack (.worldGetOr w h dflt)
+  | worldGetOrH {fuel d : Nat} {env : Env} {stack : Stack}
+      {w h dflt : Expr} {wv : Val} :
+      eval fuel d env stack w = some wv →
+      FuelOut fuel d env stack h →
+      FuelOut fuel d env stack (.worldGetOr w h dflt)
+  | worldGetOrD {fuel d : Nat} {env : Env} {stack : Stack}
+      {w h dflt : Expr} {wv hv : Val} :
+      eval fuel d env stack w = some wv →
+      eval fuel d env stack h = some hv →
+      FuelOut fuel d env stack dflt →
+      FuelOut fuel d env stack (.worldGetOr w h dflt)
+  | worldNextHandle {fuel d : Nat} {env : Env}
+      {stack : Stack} {w : Expr} :
+      FuelOut fuel d env stack w →
+      FuelOut fuel d env stack (.worldNextHandle w)
+  | chanSendC {fuel d : Nat} {env : Env} {stack : Stack}
+      {c x : Expr} : FuelOut fuel d env stack c →
+      FuelOut fuel d env stack (.chanSend c x)
+  | chanSendX {fuel d : Nat} {env : Env} {stack : Stack}
+      {c x : Expr} {cv : Val} :
+      eval fuel d env stack c = some cv →
+      FuelOut fuel d env stack x →
+      FuelOut fuel d env stack (.chanSend c x)
+  | chanHeadOrC {fuel d : Nat} {env : Env} {stack : Stack}
+      {c dflt : Expr} : FuelOut fuel d env stack c →
+      FuelOut fuel d env stack (.chanHeadOr c dflt)
+  | chanHeadOrD {fuel d : Nat} {env : Env} {stack : Stack}
+      {c dflt : Expr} {cv : Val} :
+      eval fuel d env stack c = some cv →
+      FuelOut fuel d env stack dflt →
+      FuelOut fuel d env stack (.chanHeadOr c dflt)
+  | chanPop {fuel d : Nat} {env : Env} {stack : Stack}
+      {c : Expr} : FuelOut fuel d env stack c →
+      FuelOut fuel d env stack (.chanPop c)
+  | chanClose {fuel d : Nat} {env : Env} {stack : Stack}
+      {c : Expr} : FuelOut fuel d env stack c →
+      FuelOut fuel d env stack (.chanClose c)
+  | enumLitP {fuel d : Nat} {env : Env} {stack : Stack}
+      {tag : Nat} {payload flag : Expr} :
+      FuelOut fuel d env stack payload →
+      FuelOut fuel d env stack (.enumLit tag payload flag)
+  | enumLitF {fuel d : Nat} {env : Env} {stack : Stack}
+      {tag : Nat} {payload flag : Expr} {pv : Val} :
+      eval fuel d env stack payload = some pv →
+      FuelOut fuel d env stack flag →
+      FuelOut fuel d env stack (.enumLit tag payload flag)
+  | enumTag {fuel d : Nat} {env : Env} {stack : Stack}
+      {a : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.enumTag a)
+  | enumProbeS {fuel d : Nat} {env : Env} {stack : Stack}
+      {s arm wild : Expr} {tag : Nat} {x y : String} :
+      FuelOut fuel d env stack s →
+      FuelOut fuel d env stack
+        (.enumProbe s tag x y arm wild)
+  | enumProbeArm {fuel d : Nat} {env : Env} {stack : Stack}
+      {s arm wild : Expr} {tag r : Nat} {x y : String}
+      {n : Int} {b : Bool} :
+      eval fuel d env stack s = some (.enum r tag n b) →
+      FuelOut fuel d
+        ((y, .bool b) :: (x, .int n) :: env) stack arm →
+      FuelOut fuel d env stack
+        (.enumProbe s tag x y arm wild)
+  | enumProbeWild {fuel d : Nat} {env : Env} {stack : Stack}
+      {s arm wild : Expr} {tag r t : Nat} {x y : String}
+      {n : Int} {b : Bool} :
+      eval fuel d env stack s = some (.enum r t n b) →
+      t ≠ tag →
+      FuelOut fuel d env stack wild →
+      FuelOut fuel d env stack
+        (.enumProbe s tag x y arm wild)
+  | enumProbe2S {fuel d : Nat} {env : Env}
+      {stack : Stack} {s arm1 arm2 wild : Expr}
+      {tag1 tag2 : Nat} {x1 y1 x2 y2 : String} :
+      FuelOut fuel d env stack s →
+      FuelOut fuel d env stack
+        (.enumProbe2 s tag1 x1 y1 arm1 tag2 x2 y2
+          arm2 wild)
+  | enumProbe2Arm1 {fuel d : Nat} {env : Env}
+      {stack : Stack} {s arm1 arm2 wild : Expr}
+      {tag1 tag2 r : Nat} {x1 y1 x2 y2 : String}
+      {n : Int} {b : Bool} :
+      eval fuel d env stack s =
+        some (.enum r tag1 n b) →
+      FuelOut fuel d
+        ((y1, .bool b) :: (x1, .int n) :: env)
+        stack arm1 →
+      FuelOut fuel d env stack
+        (.enumProbe2 s tag1 x1 y1 arm1 tag2 x2 y2
+          arm2 wild)
+  | enumProbe2Arm2 {fuel d : Nat} {env : Env}
+      {stack : Stack} {s arm1 arm2 wild : Expr}
+      {tag1 tag2 r : Nat} {x1 y1 x2 y2 : String}
+      {n : Int} {b : Bool} :
+      eval fuel d env stack s =
+        some (.enum r tag2 n b) →
+      tag2 ≠ tag1 →
+      FuelOut fuel d
+        ((y2, .bool b) :: (x2, .int n) :: env)
+        stack arm2 →
+      FuelOut fuel d env stack
+        (.enumProbe2 s tag1 x1 y1 arm1 tag2 x2 y2
+          arm2 wild)
+  | enumProbe2Wild {fuel d : Nat} {env : Env}
+      {stack : Stack} {s arm1 arm2 wild : Expr}
+      {tag1 tag2 r t : Nat} {x1 y1 x2 y2 : String}
+      {n : Int} {b : Bool} :
+      eval fuel d env stack s = some (.enum r t n b) →
+      t ≠ tag1 → t ≠ tag2 →
+      FuelOut fuel d env stack wild →
+      FuelOut fuel d env stack
+        (.enumProbe2 s tag1 x1 y1 arm1 tag2 x2 y2
+          arm2 wild)
+  | enumStrLit {fuel d : Nat} {env : Env} {stack : Stack}
+      {tag : Nat} {payload : Expr} :
+      FuelOut fuel d env stack payload →
+      FuelOut fuel d env stack (.enumStrLit tag payload)
+  | enumStrTag {fuel d : Nat} {env : Env} {stack : Stack}
+      {a : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.enumStrTag a)
+  | enumStrProbeS {fuel d : Nat} {env : Env}
+      {stack : Stack} {s arm wild : Expr} {tag : Nat}
+      {x : String} :
+      FuelOut fuel d env stack s →
+      FuelOut fuel d env stack
+        (.enumStrProbe s tag x arm wild)
+  | enumStrProbeArm {fuel d : Nat} {env : Env}
+      {stack : Stack} {s arm wild : Expr} {tag r : Nat}
+      {x : String} {p : String} :
+      eval fuel d env stack s = some (.enumStr r tag p) →
+      FuelOut fuel d ((x, .str r p) :: env) stack arm →
+      FuelOut fuel d env stack
+        (.enumStrProbe s tag x arm wild)
+  | enumStrProbeWild {fuel d : Nat} {env : Env}
+      {stack : Stack} {s arm wild : Expr} {tag r t : Nat}
+      {x : String} {p : String} :
+      eval fuel d env stack s = some (.enumStr r t p) →
+      t ≠ tag →
+      FuelOut fuel d env stack wild →
+      FuelOut fuel d env stack
+        (.enumStrProbe s tag x arm wild)
+  | ifC {fuel d : Nat} {env : Env} {stack : Stack}
+      {c t e : Expr} : FuelOut fuel d env stack c →
+      FuelOut fuel d env stack (.ifE c t e)
+  | ifT {fuel d : Nat} {env : Env} {stack : Stack}
+      {c t e : Expr} :
+      eval fuel d env stack c = some (.bool true) →
+      FuelOut fuel d env stack t →
+      FuelOut fuel d env stack (.ifE c t e)
+  | ifE {fuel d : Nat} {env : Env} {stack : Stack}
+      {c t e : Expr} :
+      eval fuel d env stack c = some (.bool false) →
+      FuelOut fuel d env stack e →
+      FuelOut fuel d env stack (.ifE c t e)
+  | letA {fuel d : Nat} {env : Env} {stack : Stack}
+      {x : String} {a b : Expr} :
+      FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.letIn x a b)
+  | letB {fuel d : Nat} {env : Env} {stack : Stack}
+      {x : String} {a b : Expr} {v : Val} :
+      eval fuel d env stack a = some v →
+      FuelOut fuel d ((x, v) :: env) stack b →
+      FuelOut fuel d env stack (.letIn x a b)
+  | seqL {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack (.seq a b)
+  | seqR {fuel d : Nat} {env : Env} {stack : Stack}
+      {a b : Expr} {v : Val} :
+      eval fuel d env stack a = some v →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack (.seq a b)
+  | capsule {fuel d : Nat} {env : Env} {stack : Stack}
+      {a : Expr} : FuelOut fuel (d + 1) env stack a →
+      FuelOut fuel d env stack (.capsule a)
+  | probeS {fuel d : Nat} {env : Env} {stack : Stack}
+      {s e1 e2 w : Expr} {l1 l2 : Int} :
+      FuelOut fuel d env stack s →
+      FuelOut fuel d env stack (.probe s l1 e1 l2 e2 w)
+  | probe1 {fuel d : Nat} {env : Env} {stack : Stack}
+      {s e1 e2 w : Expr} {l1 l2 : Int} :
+      eval fuel d env stack s = some (.int l1) →
+      FuelOut fuel d env stack e1 →
+      FuelOut fuel d env stack (.probe s l1 e1 l2 e2 w)
+  | probe2 {fuel d : Nat} {env : Env} {stack : Stack}
+      {s e1 e2 w : Expr} {l1 l2 : Int} :
+      eval fuel d env stack s = some (.int l2) → l2 ≠ l1 →
+      FuelOut fuel d env stack e2 →
+      FuelOut fuel d env stack (.probe s l1 e1 l2 e2 w)
+  | probeW {fuel d : Nat} {env : Env} {stack : Stack}
+      {s e1 e2 w : Expr} {l1 l2 n : Int} :
+      eval fuel d env stack s = some (.int n) →
+      n ≠ l1 → n ≠ l2 →
+      FuelOut fuel d env stack w →
+      FuelOut fuel d env stack (.probe s l1 e1 l2 e2 w)
+  | whileCond {fuel d f : Nat} {env : Env} {stack : Stack}
+      {c b : Expr} : FuelOut fuel d env stack c →
+      FuelOut fuel d env stack (.whileFuel f c b)
+  | whileZero {fuel d : Nat} {env : Env} {stack : Stack}
+      {c b : Expr} :
+      eval fuel d env stack c = some (.bool true) →
+      FuelOut fuel d env stack (.whileFuel 0 c b)
+  | whileBody {fuel d f : Nat} {env : Env} {stack : Stack}
+      {c b : Expr} :
+      eval fuel d env stack c = some (.bool true) →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack (.whileFuel (f + 1) c b)
+  | whileSucc {fuel d f : Nat} {env : Env} {stack : Stack}
+      {c b : Expr} {v : Val} :
+      eval fuel d env stack c = some (.bool true) →
+      eval fuel d env stack b = some v →
+      FuelOut fuel d env stack (.whileFuel f c b) →
+      FuelOut fuel d env stack (.whileFuel (f + 1) c b)
+  | recCallArg {fuel d : Nat} {env : Env} {stack : Stack}
+      {mode : Mode} {f x : String} {body arg : Expr} :
+      FuelOut fuel d env stack arg →
+      FuelOut fuel d env stack (.recCall mode f x body arg)
+  | recCallBody {fuel d : Nat} {env : Env} {stack : Stack}
+      {mode : Mode} {f x : String} {body arg : Expr}
+      {v : Val} :
+      eval fuel d env stack arg = some v →
+      FuelOut fuel d ((x, v) :: env)
+        ({ name := f, param := x, body := body,
+           capEnv := env, capStack := stack,
+           depth := d } :: stack) body →
+      FuelOut fuel d env stack (.recCall mode f x body arg)
+  | recurZero {d : Nat} {env : Env} {stack : Stack}
+      {f : String} {arg : Expr} :
+      FuelOut 0 d env stack (.recur f arg)
+  | recurArg {fuel d : Nat} {env : Env} {stack : Stack}
+      {f : String} {arg : Expr} :
+      FuelOut (fuel + 1) d env stack arg →
+      FuelOut (fuel + 1) d env stack (.recur f arg)
+  | recurBody {fuel d : Nat} {env : Env} {stack : Stack}
+      {f : String} {arg : Expr} {v : Val} {fr : Frame} :
+      eval (fuel + 1) d env stack arg = some v →
+      lookupFrame stack f = some fr →
+      FuelOut fuel fr.depth ((fr.param, v) :: fr.capEnv)
+        (fr :: fr.capStack) fr.body →
+      FuelOut (fuel + 1) d env stack (.recur f arg)
+
+  | appZero {d : Nat} {env : Env} {stack : Stack}
+      {f a : Expr} :
+      FuelOut 0 d env stack (.app f a)
+  | appF {fuel d : Nat} {env : Env} {stack : Stack}
+      {f a : Expr} :
+      FuelOut (fuel + 1) d env stack f →
+      FuelOut (fuel + 1) d env stack (.app f a)
+  | appArg {fuel d : Nat} {env : Env} {stack : Stack}
+      {f a : Expr} {v : Val} :
+      eval (fuel + 1) d env stack f = some v →
+      FuelOut (fuel + 1) d env stack a →
+      FuelOut (fuel + 1) d env stack (.app f a)
+  | appBody {fuel d : Nat} {env : Env} {stack : Stack}
+      {f a : Expr} {v : Val}
+      {region depth : Nat} {param : String} {body : Expr}
+      {capEnv : Env} {capStack : Stack}
+      {ta : Ty} {ba : Nat} {tb : Ty} {bb : Nat} :
+      eval (fuel + 1) d env stack f =
+        some (.closure region depth param body capEnv
+          capStack ta ba tb bb) →
+      eval (fuel + 1) d env stack a = some v →
+      FuelOut fuel depth ((param, v) :: capEnv) capStack
+        body →
+      FuelOut (fuel + 1) d env stack (.app f a)
+  | echoZero {d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr} :
+      FuelOut 0 d env stack (.echoScope f g)
+  | echoSpawnL {fuel d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr} :
+      FuelOut (fuel + 1) d env stack f →
+      FuelOut (fuel + 1) d env stack (.echoScope f g)
+  | echoSpawnR {fuel d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr} {v : Val} :
+      eval (fuel + 1) d env stack f = some v →
+      FuelOut (fuel + 1) d env stack g →
+      FuelOut (fuel + 1) d env stack (.echoScope f g)
+  | echoJoinL {fuel d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr}
+      {region1 depth1 : Nat} {param1 : String}
+      {body1 : Expr} {capEnv1 : Env} {capStack1 : Stack}
+      {ta1 : Ty} {ba1 : Nat} {tb1 : Ty} {bb1 : Nat}
+      {region2 depth2 : Nat} {param2 : String}
+      {body2 : Expr} {capEnv2 : Env} {capStack2 : Stack}
+      {ta2 : Ty} {ba2 : Nat} {tb2 : Ty} {bb2 : Nat} :
+      eval (fuel + 1) d env stack f =
+        some (.closure region1 depth1 param1 body1 capEnv1
+          capStack1 ta1 ba1 tb1 bb1) →
+      eval (fuel + 1) d env stack g =
+        some (.closure region2 depth2 param2 body2 capEnv2
+          capStack2 ta2 ba2 tb2 bb2) →
+      FuelOut fuel depth1 ((param1, .unit) :: capEnv1)
+        capStack1 body1 →
+      FuelOut (fuel + 1) d env stack (.echoScope f g)
+  | echoJoinR {fuel d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr} {n : Int}
+      {region1 depth1 : Nat} {param1 : String}
+      {body1 : Expr} {capEnv1 : Env} {capStack1 : Stack}
+      {ta1 : Ty} {ba1 : Nat} {tb1 : Ty} {bb1 : Nat}
+      {region2 depth2 : Nat} {param2 : String}
+      {body2 : Expr} {capEnv2 : Env} {capStack2 : Stack}
+      {ta2 : Ty} {ba2 : Nat} {tb2 : Ty} {bb2 : Nat} :
+      eval (fuel + 1) d env stack f =
+        some (.closure region1 depth1 param1 body1 capEnv1
+          capStack1 ta1 ba1 tb1 bb1) →
+      eval (fuel + 1) d env stack g =
+        some (.closure region2 depth2 param2 body2 capEnv2
+          capStack2 ta2 ba2 tb2 bb2) →
+      eval fuel depth1 ((param1, .unit) :: capEnv1)
+        capStack1 body1 = some (.int n) →
+      FuelOut fuel depth2 ((param2, .unit) :: capEnv2)
+        capStack2 body2 →
+      FuelOut (fuel + 1) d env stack (.echoScope f g)
+
+  | echoCancelZero {d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr} :
+      FuelOut 0 d env stack (.echoCancelJoin f g)
+  | echoCancelSpawnL {fuel d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr} :
+      FuelOut (fuel + 1) d env stack f →
+      FuelOut (fuel + 1) d env stack (.echoCancelJoin f g)
+  | echoCancelSpawnR {fuel d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr} {v : Val} :
+      eval (fuel + 1) d env stack f = some v →
+      FuelOut (fuel + 1) d env stack g →
+      FuelOut (fuel + 1) d env stack (.echoCancelJoin f g)
+  | echoCancelJoinL {fuel d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr}
+      {region1 depth1 : Nat} {param1 : String}
+      {body1 : Expr} {capEnv1 : Env} {capStack1 : Stack}
+      {ta1 : Ty} {ba1 : Nat} {tb1 : Ty} {bb1 : Nat}
+      {region2 depth2 : Nat} {param2 : String}
+      {body2 : Expr} {capEnv2 : Env} {capStack2 : Stack}
+      {ta2 : Ty} {ba2 : Nat} {tb2 : Ty} {bb2 : Nat} :
+      eval (fuel + 1) d env stack f =
+        some (.closure region1 depth1 param1 body1 capEnv1
+          capStack1 ta1 ba1 tb1 bb1) →
+      eval (fuel + 1) d env stack g =
+        some (.closure region2 depth2 param2 body2 capEnv2
+          capStack2 ta2 ba2 tb2 bb2) →
+      FuelOut fuel depth1 ((param1, .int 1) :: capEnv1)
+        capStack1 body1 →
+      FuelOut (fuel + 1) d env stack (.echoCancelJoin f g)
+  | echoCancelJoinR {fuel d : Nat} {env : Env} {stack : Stack}
+      {f g : Expr} {n : Int}
+      {region1 depth1 : Nat} {param1 : String}
+      {body1 : Expr} {capEnv1 : Env} {capStack1 : Stack}
+      {ta1 : Ty} {ba1 : Nat} {tb1 : Ty} {bb1 : Nat}
+      {region2 depth2 : Nat} {param2 : String}
+      {body2 : Expr} {capEnv2 : Env} {capStack2 : Stack}
+      {ta2 : Ty} {ba2 : Nat} {tb2 : Ty} {bb2 : Nat} :
+      eval (fuel + 1) d env stack f =
+        some (.closure region1 depth1 param1 body1 capEnv1
+          capStack1 ta1 ba1 tb1 bb1) →
+      eval (fuel + 1) d env stack g =
+        some (.closure region2 depth2 param2 body2 capEnv2
+          capStack2 ta2 ba2 tb2 bb2) →
+      eval fuel depth1 ((param1, .int 1) :: capEnv1)
+        capStack1 body1 = some (.int n) →
+      FuelOut fuel depth2 ((param2, .int 1) :: capEnv2)
+        capStack2 body2 →
+      FuelOut (fuel + 1) d env stack (.echoCancelJoin f g)
+
+theorem fuelOut_eval_none {fuel d : Nat} {env : Env}
+    {stack : Stack} {e : Expr}
+    (h : FuelOut fuel d env stack e) :
+    eval fuel d env stack e = none := by
+  induction h with
+  | whileCond hf ih =>
+      rename_i fuel d f env stack c b
+      cases f <;> simp [eval, ih]
+  | _ => simp_all [eval]
+
+/-- More fuel, same result: evaluation is monotone in the
+    step index.  This is what lets an application or
+    recursive call (which spends one step) return a value
+    well-formed at the caller's index. -/
+theorem eval_mono : ∀ (fuel : Nat) {d : Nat} {env : Env}
+    {stack : Stack} {e : Expr} {v : Val},
+    eval fuel d env stack e = some v →
+    eval (fuel + 1) d env stack e = some v := by
+  intro fuel
+  induction fuel using Nat.strongRecOn with
+  | ind fuel ihfuel =>
+      intro d env stack e v h
+      induction e generalizing d env stack v with
+      | litInt n => simpa [eval] using h
+      | litBool b => simpa [eval] using h
+      | unit => simpa [eval] using h
+      | vecLit xs => simpa [eval] using h
+      | strLit s => simpa [eval] using h
+      | var x => simpa [eval] using h
+      | mapLit entries => simpa [eval] using h
+      | setLit xs => simpa [eval] using h
+      | worldNew tag => simpa [eval] using h
+      | chanNew cap => simpa [eval] using h
+      | lam ta ba tb bb x body => simpa [eval] using h
+      | concat a b iha ihb =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va =>
+              cases hb : eval fuel d env stack b with
+              | none => simp [ha, hb] at h
+              | some vb =>
+                  rw [iha ha, ihb hb]; rw [ha, hb] at h; exact h
+      | recLit a b iha ihb =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va =>
+              cases hb : eval fuel d env stack b with
+              | none => simp [ha, hb] at h
+              | some vb =>
+                  rw [iha ha, ihb hb]; rw [ha, hb] at h; exact h
+      | fieldA a iha =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va => rw [iha ha]; rw [ha] at h; exact h
+      | fieldB a iha =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va => rw [iha ha]; rw [ha] at h; exact h
+      | add a b iha ihb =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va =>
+              cases hb : eval fuel d env stack b with
+              | none => simp [ha, hb] at h
+              | some vb =>
+                  rw [iha ha, ihb hb]; rw [ha, hb] at h; exact h
+      | len a iha =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va => rw [iha ha]; rw [ha] at h; exact h
+      | push a b iha ihb =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va =>
+              cases hb : eval fuel d env stack b with
+              | none => simp [ha, hb] at h
+              | some vb =>
+                  rw [iha ha, ihb hb]; rw [ha, hb] at h; exact h
+      | vecGetOr ve ie de ihv ihi ihd =>
+          simp only [eval] at h ⊢
+          cases hv : eval fuel d env stack ve with
+          | none => simp [hv] at h
+          | some vv =>
+              cases hi : eval fuel d env stack ie with
+              | none => simp [hv, hi] at h
+              | some vi =>
+                  cases hd : eval fuel d env stack de with
+                  | none => simp [hv, hi, hd] at h
+                  | some vd =>
+                      rw [ihv hv, ihi hi, ihd hd]
+                      rw [hv, hi, hd] at h; exact h
+      | vecSet ve ie ne ihv ihi ihn =>
+          simp only [eval] at h ⊢
+          cases hv : eval fuel d env stack ve with
+          | none => simp [hv] at h
+          | some vv =>
+              cases hi : eval fuel d env stack ie with
+              | none => simp [hv, hi] at h
+              | some vi =>
+                  cases hn : eval fuel d env stack ne with
+                  | none => simp [hv, hi, hn] at h
+                  | some vn =>
+                      rw [ihv hv, ihi hi, ihn hn]
+                      rw [hv, hi, hn] at h; exact h
+      | mapSet m k val ihm ihk ihv =>
+          simp only [eval] at h ⊢
+          cases hm : eval fuel d env stack m with
+          | none => simp [hm] at h
+          | some vm =>
+              cases hk : eval fuel d env stack k with
+              | none => simp [hm, hk] at h
+              | some vk =>
+                  cases hv : eval fuel d env stack val with
+                  | none => simp [hm, hk, hv] at h
+                  | some vv =>
+                      rw [ihm hm, ihk hk, ihv hv]
+                      rw [hm, hk, hv] at h; exact h
+      | mapGetOr m k dflt ihm ihk ihd =>
+          simp only [eval] at h ⊢
+          cases hm : eval fuel d env stack m with
+          | none => simp [hm] at h
+          | some vm =>
+              cases hk : eval fuel d env stack k with
+              | none => simp [hm, hk] at h
+              | some vk =>
+                  cases hd : eval fuel d env stack dflt with
+                  | none => simp [hm, hk, hd] at h
+                  | some vd =>
+                      rw [ihm hm, ihk hk, ihd hd]
+                      rw [hm, hk, hd] at h; exact h
+      | mapHas m k ihm ihk =>
+          simp only [eval] at h ⊢
+          cases hm : eval fuel d env stack m with
+          | none => simp [hm] at h
+          | some vm =>
+              cases hk : eval fuel d env stack k with
+              | none => simp [hm, hk] at h
+              | some vk =>
+                  rw [ihm hm, ihk hk]; rw [hm, hk] at h; exact h
+      | mapRemove m k ihm ihk =>
+          simp only [eval] at h ⊢
+          cases hm : eval fuel d env stack m with
+          | none => simp [hm] at h
+          | some vm =>
+              cases hk : eval fuel d env stack k with
+              | none => simp [hm, hk] at h
+              | some vk =>
+                  rw [ihm hm, ihk hk]; rw [hm, hk] at h; exact h
+      | setAdd s x ihs ihx =>
+          simp only [eval] at h ⊢
+          cases hs : eval fuel d env stack s with
+          | none => simp [hs] at h
+          | some vs =>
+              cases hx : eval fuel d env stack x with
+              | none => simp [hs, hx] at h
+              | some vx =>
+                  rw [ihs hs, ihx hx]; rw [hs, hx] at h; exact h
+      | setHas s x ihs ihx =>
+          simp only [eval] at h ⊢
+          cases hs : eval fuel d env stack s with
+          | none => simp [hs] at h
+          | some vs =>
+              cases hx : eval fuel d env stack x with
+              | none => simp [hs, hx] at h
+              | some vx =>
+                  rw [ihs hs, ihx hx]; rw [hs, hx] at h; exact h
+      | setRemove s x ihs ihx =>
+          simp only [eval] at h ⊢
+          cases hs : eval fuel d env stack s with
+          | none => simp [hs] at h
+          | some vs =>
+              cases hx : eval fuel d env stack x with
+              | none => simp [hs, hx] at h
+              | some vx =>
+                  rw [ihs hs, ihx hx]; rw [hs, hx] at h; exact h
+      | worldAdd w x ihw ihx =>
+          simp only [eval] at h ⊢
+          cases hw : eval fuel d env stack w with
+          | none => simp [hw] at h
+          | some vw =>
+              cases hx : eval fuel d env stack x with
+              | none => simp [hw, hx] at h
+              | some vx =>
+                  rw [ihw hw, ihx hx]; rw [hw, hx] at h; exact h
+      | worldRemove w hh ihw ihh =>
+          simp only [eval] at h ⊢
+          cases hw : eval fuel d env stack w with
+          | none => simp [hw] at h
+          | some vw =>
+              cases hhv : eval fuel d env stack hh with
+              | none => simp [hw, hhv] at h
+              | some vh =>
+                  rw [ihw hw, ihh hhv]; rw [hw, hhv] at h; exact h
+      | worldGetOr w hh dflt ihw ihh ihd =>
+          simp only [eval] at h ⊢
+          cases hw : eval fuel d env stack w with
+          | none => simp [hw] at h
+          | some vw =>
+              cases hhv : eval fuel d env stack hh with
+              | none => simp [hw, hhv] at h
+              | some vh =>
+                  cases hd : eval fuel d env stack dflt with
+                  | none => simp [hw, hhv, hd] at h
+                  | some vd =>
+                      rw [ihw hw, ihh hhv, ihd hd]
+                      rw [hw, hhv, hd] at h; exact h
+      | worldNextHandle w ihw =>
+          simp only [eval] at h ⊢
+          cases hw : eval fuel d env stack w with
+          | none => simp [hw] at h
+          | some vw => rw [ihw hw]; rw [hw] at h; exact h
+      | chanSend c x ihc ihx =>
+          simp only [eval] at h ⊢
+          cases hc : eval fuel d env stack c with
+          | none => simp [hc] at h
+          | some vc =>
+              cases hx : eval fuel d env stack x with
+              | none => simp [hc, hx] at h
+              | some vx =>
+                  rw [ihc hc, ihx hx]; rw [hc, hx] at h; exact h
+      | chanHeadOr c dflt ihc ihd =>
+          simp only [eval] at h ⊢
+          cases hc : eval fuel d env stack c with
+          | none => simp [hc] at h
+          | some vc =>
+              cases hd : eval fuel d env stack dflt with
+              | none => simp [hc, hd] at h
+              | some vd =>
+                  rw [ihc hc, ihd hd]; rw [hc, hd] at h; exact h
+      | chanPop c ihc =>
+          simp only [eval] at h ⊢
+          cases hc : eval fuel d env stack c with
+          | none => simp [hc] at h
+          | some vc => rw [ihc hc]; rw [hc] at h; exact h
+      | chanClose c ihc =>
+          simp only [eval] at h ⊢
+          cases hc : eval fuel d env stack c with
+          | none => simp [hc] at h
+          | some vc => rw [ihc hc]; rw [hc] at h; exact h
+      | enumLit tag payload flag ihp ihf =>
+          simp only [eval] at h ⊢
+          cases hp : eval fuel d env stack payload with
+          | none => simp [hp] at h
+          | some vp =>
+              cases hf : eval fuel d env stack flag with
+              | none => simp [hp, hf] at h
+              | some vf =>
+                  rw [ihp hp, ihf hf]; rw [hp, hf] at h
+                  exact h
+      | enumTag a iha =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va => rw [iha ha]; rw [ha] at h; exact h
+      | enumProbe s tag x y arm wild ihs iharm ihwild =>
+          simp only [eval] at h ⊢
+          cases hs : eval fuel d env stack s with
+          | none => simp [hs] at h
+          | some vs =>
+              rw [ihs hs]; rw [hs] at h
+              cases vs with
+              | enum r t n b =>
+                  by_cases ht : t = tag
+                  · simp only [ht, ite_true] at h ⊢
+                    exact iharm h
+                  · simp only [ht, ite_false] at h ⊢
+                    exact ihwild h
+              | int n => simp at h
+              | bool b => simp at h
+              | vec r xs => simp at h
+              | str r s' => simp at h
+              | forge r a b => simp at h
+              | map r entries => simp at h
+              | set r xs => simp at h
+              | unit => simp at h
+              | closure _ _ _ _ _ _ _ _ _ _ => simp at h
+              | world _ _ _ _ => simp at h
+              | handle _ _ _ => simp at h
+              | chan _ _ _ _ => simp at h
+              | enumStr _ _ _ => simp at h
+      | enumProbe2 s tag1 x1 y1 arm1 tag2 x2 y2 arm2
+            wild ihs ih1 ih2 ihwild =>
+          simp only [eval] at h ⊢
+          cases hs : eval fuel d env stack s with
+          | none => simp [hs] at h
+          | some vs =>
+              rw [ihs hs]; rw [hs] at h
+              cases vs with
+              | enum r t n b =>
+                  by_cases ht1 : t = tag1
+                  · simp only [ht1, ite_true] at h ⊢
+                    exact ih1 h
+                  · by_cases ht2 : t = tag2
+                    · simp only [ht1, ite_false] at h ⊢
+                      simp only [ht2, ite_true] at h ⊢
+                      exact ih2 h
+                    · simp only [ht1, ht2, ite_false]
+                        at h ⊢
+                      exact ihwild h
+              | int n => simp at h
+              | bool b => simp at h
+              | vec r xs => simp at h
+              | str r s' => simp at h
+              | forge r a b => simp at h
+              | map r entries => simp at h
+              | set r xs => simp at h
+              | unit => simp at h
+              | closure _ _ _ _ _ _ _ _ _ _ => simp at h
+              | world _ _ _ _ => simp at h
+              | handle _ _ _ => simp at h
+              | chan _ _ _ _ => simp at h
+              | enumStr _ _ _ => simp at h
+      | enumStrLit tag payload ihp =>
+          simp only [eval] at h ⊢
+          cases hp : eval fuel d env stack payload with
+          | none => simp [hp] at h
+          | some vp =>
+              rw [ihp hp]; rw [hp] at h
+              cases vp with
+              | str r s' => exact h
+              | int n => simp at h
+              | bool b => simp at h
+              | vec r xs => simp at h
+              | forge r a b => simp at h
+              | map r entries => simp at h
+              | set r xs => simp at h
+              | unit => simp at h
+              | closure _ _ _ _ _ _ _ _ _ _ => simp at h
+              | enum _ _ _ _ => simp at h
+              | enumStr _ _ _ => simp at h
+              | world _ _ _ _ => simp at h
+              | handle _ _ _ => simp at h
+              | chan _ _ _ _ => simp at h
+      | enumStrTag a iha =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va => rw [iha ha]; rw [ha] at h; exact h
+      | enumStrProbe s tag x arm wild ihs iharm ihwild =>
+          simp only [eval] at h ⊢
+          cases hs : eval fuel d env stack s with
+          | none => simp [hs] at h
+          | some vs =>
+              rw [ihs hs]; rw [hs] at h
+              cases vs with
+              | enumStr r t p =>
+                  by_cases ht : t = tag
+                  · simp only [ht, ite_true] at h ⊢
+                    exact iharm h
+                  · simp only [ht, ite_false] at h ⊢
+                    exact ihwild h
+              | int n => simp at h
+              | bool b => simp at h
+              | vec r xs => simp at h
+              | str r s' => simp at h
+              | forge r a b => simp at h
+              | map r entries => simp at h
+              | set r xs => simp at h
+              | unit => simp at h
+              | closure _ _ _ _ _ _ _ _ _ _ => simp at h
+              | enum _ _ _ _ => simp at h
+              | world _ _ _ _ => simp at h
+              | handle _ _ _ => simp at h
+              | chan _ _ _ _ => simp at h
+      | ifE c t e ihc iht ihe =>
+          simp only [eval] at h ⊢
+          cases hc : eval fuel d env stack c with
+          | none => simp [hc] at h
+          | some vc =>
+              rw [ihc hc]; rw [hc] at h
+              cases vc with
+              | bool bb =>
+                  cases bb with
+                  | true => exact iht h
+                  | false => exact ihe h
+              | int n => simp at h
+              | vec r xs => simp at h
+              | str r s => simp at h
+              | forge r a b => simp at h
+              | map r entries => simp at h
+              | set r xs => simp at h
+              | unit => simp at h
+              | closure _ _ _ _ _ _ _ _ _ _ => simp at h
+              | enum _ _ _ _ => simp at h
+              | enumStr _ _ _ => simp at h
+              | world _ _ _ _ => simp at h
+              | handle _ _ _ => simp at h
+              | chan _ _ _ _ => simp at h
+      | letIn x a b iha ihb =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va =>
+              rw [iha ha]; rw [ha] at h; exact ihb h
+      | seq a b iha ihb =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack a with
+          | none => simp [ha] at h
+          | some va =>
+              rw [iha ha]; rw [ha] at h; exact ihb h
+      | capsule a iha =>
+          simp only [eval] at h ⊢
+          exact iha h
+      | probe s l1 e1 l2 e2 w ihs ih1 ih2 ihw =>
+          simp only [eval] at h ⊢
+          cases hs : eval fuel d env stack s with
+          | none => simp [hs] at h
+          | some vs =>
+              rw [ihs hs]; rw [hs] at h
+              cases vs with
+              | int n =>
+                  by_cases h1 : n = l1
+                  · simp only [h1, ite_true] at h ⊢
+                    exact ih1 h
+                  · by_cases h2 : n = l2
+                    · subst h2
+                      simp only [h1, ite_true, ite_false] at h ⊢
+                      exact ih2 h
+                    · simp only [h1, h2, ite_false] at h ⊢
+                      exact ihw h
+              | bool b => simp at h
+              | vec r xs => simp at h
+              | str r s' => simp at h
+              | forge r a b => simp at h
+              | map r entries => simp at h
+              | set r xs => simp at h
+              | unit => simp at h
+              | closure _ _ _ _ _ _ _ _ _ _ => simp at h
+              | enum _ _ _ _ => simp at h
+              | enumStr _ _ _ => simp at h
+              | world _ _ _ _ => simp at h
+              | handle _ _ _ => simp at h
+              | chan _ _ _ _ => simp at h
+      | whileFuel wf c b ihc ihb =>
+          have aux : ∀ (f : Nat) {v : Val},
+              eval fuel d env stack (.whileFuel f c b) =
+                some v →
+              eval (fuel + 1) d env stack
+                  (.whileFuel f c b) = some v := by
+            intro f
+            induction f with
+            | zero =>
+                intro v hv
+                simp only [eval] at hv ⊢
+                cases hc : eval fuel d env stack c with
+                | none => simp [hc] at hv
+                | some vc =>
+                    rw [ihc hc]; rw [hc] at hv; exact hv
+            | succ f ihf =>
+                intro v hv
+                simp only [eval] at hv ⊢
+                cases hc : eval fuel d env stack c with
+                | none => simp [hc] at hv
+                | some vc =>
+                    rw [ihc hc]; rw [hc] at hv
+                    cases vc with
+                    | bool bb =>
+                        cases bb with
+                        | false => exact hv
+                        | true =>
+                            cases hb : eval fuel d env stack b with
+                            | none => simp [hb] at hv
+                            | some vb =>
+                                rw [ihb hb]; rw [hb] at hv
+                                exact ihf hv
+                    | int n => simp at hv
+                    | vec r xs => simp at hv
+                    | str r s => simp at hv
+                    | forge r a b' => simp at hv
+                    | map r entries => simp at hv
+                    | set r xs => simp at hv
+                    | unit => simp at hv
+                    | closure _ _ _ _ _ _ _ _ _ _ => simp at hv
+                    | enum _ _ _ _ => simp at hv
+                    | enumStr _ _ _ => simp at hv
+                    | world _ _ _ _ => simp at hv
+                    | handle _ _ _ => simp at hv
+                    | chan _ _ _ _ => simp at hv
+          exact aux wf h
+      | recCall mode f x body arg ihbody iharg =>
+          simp only [eval] at h ⊢
+          cases ha : eval fuel d env stack arg with
+          | none => simp [ha] at h
+          | some va =>
+              rw [iharg ha]; rw [ha] at h; exact ihbody h
+      | recur f arg iharg =>
+          cases fuel with
+          | zero => simp [eval] at h
+          | succ fuel =>
+              simp only [eval] at h ⊢
+              cases ha : eval (fuel + 1) d env stack arg with
+              | none => simp [ha] at h
+              | some va =>
+                  cases hfr : lookupFrame stack f with
+                  | none => simp [ha, hfr] at h
+                  | some fr =>
+                      rw [iharg ha]
+                      rw [ha, hfr] at h
+                      exact ihfuel fuel (Nat.lt_succ_self fuel) h
+      | app f a ihf iha =>
+          cases fuel with
+          | zero => simp [eval] at h
+          | succ fuel =>
+              simp only [eval] at h ⊢
+              cases hf : eval (fuel + 1) d env stack f with
+              | none => simp [hf] at h
+              | some vf =>
+                  cases ha : eval (fuel + 1) d env stack a with
+                  | none => simp [hf, ha] at h
+                  | some va =>
+                      rw [ihf hf, iha ha]
+                      rw [hf, ha] at h
+                      cases vf with
+                      | closure region depth param body capEnv
+                          capStack ta ba tb bb =>
+                          exact ihfuel fuel
+                            (Nat.lt_succ_self fuel) h
+                      | int n => simp at h
+                      | bool b => simp at h
+                      | vec r xs => simp at h
+                      | str r s => simp at h
+                      | forge r a' b => simp at h
+                      | map r entries => simp at h
+                      | set r xs => simp at h
+                      | unit => simp at h
+                      | world _ _ _ _ => simp at h
+                      | handle _ _ _ => simp at h
+                      | chan _ _ _ _ => simp at h
+                      | enum _ _ _ _ => simp at h
+                      | enumStr _ _ _ => simp at h
+      | echoScope f g ihf ihg =>
+          cases fuel with
+          | zero => simp [eval] at h
+          | succ fuel =>
+              simp only [eval] at h ⊢
+              cases hf : eval (fuel + 1) d env stack f with
+              | none => simp [hf] at h
+              | some vf =>
+                  cases hg : eval (fuel + 1) d env stack g with
+                  | none => simp [hf, hg] at h
+                  | some vg =>
+                      rw [ihf hf, ihg hg]
+                      rw [hf, hg] at h
+                      cases vf with
+                      | closure r1 depth1 param1 body1 capEnv1
+                          capStack1 ta1 ba1 tb1 bb1 =>
+                          cases vg with
+                          | closure r2 depth2 param2 body2
+                              capEnv2 capStack2 ta2 ba2 tb2
+                              bb2 =>
+                              cases h1 : eval fuel depth1
+                                  ((param1, .unit) :: capEnv1)
+                                  capStack1 body1 with
+                              | none => simp [h1] at h
+                              | some v1 =>
+                                  cases h2 : eval fuel depth2
+                                      ((param2, .unit) ::
+                                        capEnv2)
+                                      capStack2 body2 with
+                                  | none => simp [h1, h2] at h
+                                  | some v2 =>
+                                      have h1' := ihfuel fuel
+                                        (Nat.lt_succ_self fuel) h1
+                                      have h2' := ihfuel fuel
+                                        (Nat.lt_succ_self fuel) h2
+                                      simp only [h1, h2] at h
+                                      simp only [h1', h2']
+                                      exact h
+                          | int n => simp at h
+                          | bool b => simp at h
+                          | vec r xs => simp at h
+                          | str r s => simp at h
+                          | forge r a' b => simp at h
+                          | map r entries => simp at h
+                          | set r xs => simp at h
+                          | unit => simp at h
+                          | world _ _ _ _ => simp at h
+                          | handle _ _ _ => simp at h
+                          | chan _ _ _ _ => simp at h
+                          | enum _ _ _ _ => simp at h
+                          | enumStr _ _ _ => simp at h
+                      | int n => simp at h
+                      | bool b => simp at h
+                      | vec r xs => simp at h
+                      | str r s => simp at h
+                      | forge r a' b => simp at h
+                      | map r entries => simp at h
+                      | set r xs => simp at h
+                      | unit => simp at h
+                      | world _ _ _ _ => simp at h
+                      | handle _ _ _ => simp at h
+                      | chan _ _ _ _ => simp at h
+                      | enum _ _ _ _ => simp at h
+                      | enumStr _ _ _ => simp at h
+      | echoCancelJoin f g ihf ihg =>
+          cases fuel with
+          | zero => simp [eval] at h
+          | succ fuel =>
+              simp only [eval] at h ⊢
+              cases hf : eval (fuel + 1) d env stack f with
+              | none => simp [hf] at h
+              | some vf =>
+                  cases hg : eval (fuel + 1) d env stack g with
+                  | none => simp [hf, hg] at h
+                  | some vg =>
+                      rw [ihf hf, ihg hg]
+                      rw [hf, hg] at h
+                      cases vf with
+                      | closure r1 depth1 param1 body1 capEnv1
+                          capStack1 ta1 ba1 tb1 bb1 =>
+                          cases vg with
+                          | closure r2 depth2 param2 body2
+                              capEnv2 capStack2 ta2 ba2 tb2
+                              bb2 =>
+                              cases h1 : eval fuel depth1
+                                  ((param1, .int 1) :: capEnv1)
+                                  capStack1 body1 with
+                              | none => simp [h1] at h
+                              | some v1 =>
+                                  cases h2 : eval fuel depth2
+                                      ((param2, .int 1) ::
+                                        capEnv2)
+                                      capStack2 body2 with
+                                  | none => simp [h1, h2] at h
+                                  | some v2 =>
+                                      have h1' := ihfuel fuel
+                                        (Nat.lt_succ_self fuel) h1
+                                      have h2' := ihfuel fuel
+                                        (Nat.lt_succ_self fuel) h2
+                                      simp only [h1, h2] at h
+                                      simp only [h1', h2']
+                                      exact h
+                          | int n => simp at h
+                          | bool b => simp at h
+                          | vec r xs => simp at h
+                          | str r s => simp at h
+                          | forge r a' b => simp at h
+                          | map r entries => simp at h
+                          | set r xs => simp at h
+                          | unit => simp at h
+                          | world _ _ _ _ => simp at h
+                          | handle _ _ _ => simp at h
+                          | chan _ _ _ _ => simp at h
+                          | enum _ _ _ _ => simp at h
+                          | enumStr _ _ _ => simp at h
+                      | int n => simp at h
+                      | bool b => simp at h
+                      | vec r xs => simp at h
+                      | str r s => simp at h
+                      | forge r a' b => simp at h
+                      | map r entries => simp at h
+                      | set r xs => simp at h
+                      | unit => simp at h
+                      | world _ _ _ _ => simp at h
+                      | handle _ _ _ => simp at h
+                      | chan _ _ _ _ => simp at h
+                      | enum _ _ _ _ => simp at h
+                      | enumStr _ _ _ => simp at h
+
+theorem fuelOut_contains_while {fuel d : Nat} {env : Env}
+    {stack : Stack} {e : Expr}
+    (h : FuelOut fuel d env stack e) :
+    whileFree e = false := by
+  induction h <;> simp [whileFree, *]
+
+/-- `Typed d ctx e ty bound`: at capsule depth `d`, `e` has
+    type `ty` and its value lives in a region no deeper than
+    `bound`.  This is the region signature of the fragment. -/
+inductive Typed : Nat → Ctx → Expr → Ty → Nat → Prop where
+  | litInt (d : Nat) (ctx : Ctx) (n : Int) :
+      Typed d ctx (.litInt n) .int 0
+  | litBool (d : Nat) (ctx : Ctx) (b : Bool) :
+      Typed d ctx (.litBool b) .bool 0
+  | unit (d : Nat) (ctx : Ctx) :
+      Typed d ctx .unit .unit 0
+  | vecLit (d : Nat) (ctx : Ctx) (xs : List Int) :
+      Typed d ctx (.vecLit xs) .vec d
+  | strLit (d : Nat) (ctx : Ctx) (s : String) :
+      Typed d ctx (.strLit s) .str d
+  | concat {d : Nat} {ctx : Ctx} {a b : Expr} {ba bb : Nat} :
+      Typed d ctx a .str ba → Typed d ctx b .str bb →
+      Typed d ctx (.concat a b) .str (max ba bb)
+  | recLit {d : Nat} {ctx : Ctx} {a b : Expr} {ba bb : Nat} :
+      Typed d ctx a .int ba → Typed d ctx b .bool bb →
+      Typed d ctx (.recLit a b) .forge d
+  | fieldA {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
+      Typed d ctx a .forge ba →
+      Typed d ctx (.fieldA a) .int 0
+  | fieldB {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
+      Typed d ctx a .forge ba →
+      Typed d ctx (.fieldB a) .bool 0
+  | var {d : Nat} {ctx : Ctx} {x : String} {ty : Ty} {r : Nat} :
+      lookupCtx ctx x = some (ty, r) → ty.isFun = false →
+      Typed d ctx (.var x) ty r
+  | add {d : Nat} {ctx : Ctx} {a b : Expr} {ba bb : Nat} :
+      Typed d ctx a .int ba → Typed d ctx b .int bb →
+      Typed d ctx (.add a b) .int 0
+  | len {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
+      Typed d ctx a .vec ba →
+      Typed d ctx (.len a) .int 0
+  | lenStr {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
+      Typed d ctx a .str ba →
+      Typed d ctx (.len a) .int 0
+  | push {d : Nat} {ctx : Ctx} {a b : Expr} {ba bb : Nat} :
+      Typed d ctx a .vec ba → Typed d ctx b .int bb →
+      Typed d ctx (.push a b) .vec ba
+  | vecGetOr {d : Nat} {ctx : Ctx} {v i dflt : Expr}
+        {bv bi bd : Nat} :
+      Typed d ctx v .vec bv → Typed d ctx i .int bi →
+      Typed d ctx dflt .int bd →
+      Typed d ctx (.vecGetOr v i dflt) .int 0
+  /-- Set keeps the Vec's region bound (like `push` and
+      map set): updating an outer Vec inside a capsule
+      may cross back out; a fresh capsule Vec may not. -/
+  | vecSet {d : Nat} {ctx : Ctx} {v i n : Expr}
+        {bv bi bn : Nat} :
+      Typed d ctx v .vec bv → Typed d ctx i .int bi →
+      Typed d ctx n .int bn →
+      Typed d ctx (.vecSet v i n) .vec bv
+  | mapLit (d : Nat) (ctx : Ctx)
+      (entries : List (String × Int)) :
+      Typed d ctx (.mapLit entries) .map d
+  | mapSet {d : Nat} {ctx : Ctx} {m k v : Expr}
+        {bm bk bv : Nat} :
+      Typed d ctx m .map bm → Typed d ctx k .str bk →
+      Typed d ctx v .int bv →
+      Typed d ctx (.mapSet m k v) .map bm
+  | mapGetOr {d : Nat} {ctx : Ctx} {m k dflt : Expr}
+        {bm bk bd : Nat} :
+      Typed d ctx m .map bm → Typed d ctx k .str bk →
+      Typed d ctx dflt .int bd →
+      Typed d ctx (.mapGetOr m k dflt) .int 0
+  | mapHas {d : Nat} {ctx : Ctx} {m k : Expr}
+        {bm bk : Nat} :
+      Typed d ctx m .map bm → Typed d ctx k .str bk →
+      Typed d ctx (.mapHas m k) .bool 0
+  /-- Remove keeps the map's region bound (like map
+      set): updating an outer map inside a capsule may
+      cross back out; a fresh capsule map may not. -/
+  | mapRemove {d : Nat} {ctx : Ctx} {m k : Expr}
+        {bm bk : Nat} :
+      Typed d ctx m .map bm → Typed d ctx k .str bk →
+      Typed d ctx (.mapRemove m k) .map bm
+  | lenMap {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
+      Typed d ctx a .map ba →
+      Typed d ctx (.len a) .int 0
+  | setLit (d : Nat) (ctx : Ctx) (xs : List Int) :
+      Typed d ctx (.setLit xs) .set d
+  /-- Add keeps the set's region bound (like `push` and
+      map set): updating an outer set inside a capsule
+      may cross back out; a fresh capsule set may not. -/
+  | setAdd {d : Nat} {ctx : Ctx} {s x : Expr}
+        {bs bx : Nat} :
+      Typed d ctx s .set bs → Typed d ctx x .int bx →
+      Typed d ctx (.setAdd s x) .set bs
+  | setHas {d : Nat} {ctx : Ctx} {s x : Expr}
+        {bs bx : Nat} :
+      Typed d ctx s .set bs → Typed d ctx x .int bx →
+      Typed d ctx (.setHas s x) .bool 0
+  | setRemove {d : Nat} {ctx : Ctx} {s x : Expr}
+        {bs bx : Nat} :
+      Typed d ctx s .set bs → Typed d ctx x .int bx →
+      Typed d ctx (.setRemove s x) .set bs
+  | lenSet {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
+      Typed d ctx a .set ba →
+      Typed d ctx (.len a) .int 0
+  | worldNew (d : Nat) (ctx : Ctx) (tag : Nat) :
+      Typed d ctx (.worldNew tag) .world d
+  /-- Add/remove keep the world's region bound (like
+      `push` and set add): updating an outer world inside
+      a capsule may cross back out; a fresh capsule world
+      may not.  The handle itself is region 0. -/
+  | worldAdd {d : Nat} {ctx : Ctx} {w x : Expr}
+        {bw bx : Nat} :
+      Typed d ctx w .world bw → Typed d ctx x .int bx →
+      Typed d ctx (.worldAdd w x) .world bw
+  | worldRemove {d : Nat} {ctx : Ctx} {w h : Expr}
+        {bw bh : Nat} :
+      Typed d ctx w .world bw → Typed d ctx h .handle bh →
+      Typed d ctx (.worldRemove w h) .world bw
+  | worldGetOr {d : Nat} {ctx : Ctx} {w h dflt : Expr}
+        {bw bh bd : Nat} :
+      Typed d ctx w .world bw → Typed d ctx h .handle bh →
+      Typed d ctx dflt .int bd →
+      Typed d ctx (.worldGetOr w h dflt) .int 0
+  | worldNextHandle {d : Nat} {ctx : Ctx} {w : Expr}
+        {bw : Nat} :
+      Typed d ctx w .world bw →
+      Typed d ctx (.worldNextHandle w) .handle 0
+  | chanNew (d : Nat) (ctx : Ctx) (cap : Nat) :
+      Typed d ctx (.chanNew cap) .chan d
+  /-- Send/pop/close keep the channel's region bound
+      (like `push` and world add): updating an outer
+      channel inside a capsule may cross back out; a
+      fresh capsule channel may not. -/
+  | chanSend {d : Nat} {ctx : Ctx} {c x : Expr}
+        {bc bx : Nat} :
+      Typed d ctx c .chan bc → Typed d ctx x .int bx →
+      Typed d ctx (.chanSend c x) .chan bc
+  | chanHeadOr {d : Nat} {ctx : Ctx} {c dflt : Expr}
+        {bc bd : Nat} :
+      Typed d ctx c .chan bc → Typed d ctx dflt .int bd →
+      Typed d ctx (.chanHeadOr c dflt) .int 0
+  | chanPop {d : Nat} {ctx : Ctx} {c : Expr} {bc : Nat} :
+      Typed d ctx c .chan bc →
+      Typed d ctx (.chanPop c) .chan bc
+  | chanClose {d : Nat} {ctx : Ctx} {c : Expr} {bc : Nat} :
+      Typed d ctx c .chan bc →
+      Typed d ctx (.chanClose c) .chan bc
+  | lenChan {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
+      Typed d ctx a .chan ba →
+      Typed d ctx (.len a) .int 0
+  /-- Construction allocates at the current depth (like
+      a forge spawn): a fresh enum inside a capsule
+      cannot be the capsule's result. -/
+  | enumLit {d : Nat} {ctx : Ctx} {tag : Nat}
+        {payload flag : Expr} {bp bf : Nat} :
+      Typed d ctx payload .int bp →
+      Typed d ctx flag .bool bf →
+      Typed d ctx (.enumLit tag payload flag) .enum d
+  | enumTag {d : Nat} {ctx : Ctx} {a : Expr} {ba : Nat} :
+      Typed d ctx a .enum ba →
+      Typed d ctx (.enumTag a) .int 0
+  /-- Case analysis: the arm binds both payloads as
+      scalars (region 0); the join bound is the max of
+      the arms, like `probe`. -/
+  | enumProbe {d : Nat} {ctx : Ctx} {s arm wild : Expr}
+        {tag : Nat} {x y : String} {ty : Ty}
+        {bs barm bwild : Nat} :
+      Typed d ctx s .enum bs →
+      Typed d ((y, .bool, 0) :: (x, .int, 0) :: ctx)
+        arm ty barm →
+      Typed d ctx wild ty bwild →
+      Typed d ctx (.enumProbe s tag x y arm wild) ty
+        (max barm bwild)
+  /-- Two-arm case analysis: each arm binds both
+      payloads as scalars (region 0); the join bound
+      is the max of all three arms. First-match order
+      is an evaluation property, not a typing one, so
+      a duplicated tag still types both arms. -/
+  | enumProbe2 {d : Nat} {ctx : Ctx}
+        {s arm1 arm2 wild : Expr}
+        {tag1 tag2 : Nat} {x1 y1 x2 y2 : String}
+        {ty : Ty}
+        {bs b1 b2 bwild : Nat} :
+      Typed d ctx s .enum bs →
+      Typed d ((y1, .bool, 0) :: (x1, .int, 0) :: ctx)
+        arm1 ty b1 →
+      Typed d ((y2, .bool, 0) :: (x2, .int, 0) :: ctx)
+        arm2 ty b2 →
+      Typed d ctx wild ty bwild →
+      Typed d ctx
+        (.enumProbe2 s tag1 x1 y1 arm1 tag2 x2 y2
+          arm2 wild) ty (max b1 (max b2 bwild))
+  /-- Construction copies the payload string into the
+      variant allocation at the current depth: a fresh
+      str-payload enum inside a capsule cannot be the
+      capsule's result, whatever region the payload
+      expression lived in. -/
+  | enumStrLit {d : Nat} {ctx : Ctx} {tag : Nat}
+        {payload : Expr} {bp : Nat} :
+      Typed d ctx payload .str bp →
+      Typed d ctx (.enumStrLit tag payload) .enumStr d
+  | enumStrTag {d : Nat} {ctx : Ctx} {a : Expr}
+        {ba : Nat} :
+      Typed d ctx a .enumStr ba →
+      Typed d ctx (.enumStrTag a) .int 0
+  /-- Case analysis: the arm binds the payload as a
+      `str` at the scrutinee's region bound (the
+      payload lives in the enum's region, not region
+      0); the join bound is the max of the arms. -/
+  | enumStrProbe {d : Nat} {ctx : Ctx} {s arm wild : Expr}
+        {tag : Nat} {x : String} {ty : Ty}
+        {bs barm bwild : Nat} :
+      Typed d ctx s .enumStr bs →
+      Typed d ((x, .str, bs) :: ctx) arm ty barm →
+      Typed d ctx wild ty bwild →
+      Typed d ctx (.enumStrProbe s tag x arm wild) ty
+        (max barm bwild)
+  | ifE {d : Nat} {ctx : Ctx} {c t e : Expr} {ty : Ty}
+        {bc bt be : Nat} :
+      Typed d ctx c .bool bc →
+      Typed d ctx t ty bt → Typed d ctx e ty be →
+      Typed d ctx (.ifE c t e) ty (max bt be)
+  | letIn {d : Nat} {ctx : Ctx} {x : String} {a b : Expr}
+          {ta tb : Ty} {ba bb : Nat} :
+      Typed d ctx a ta ba →
+      Typed d ((x, ta, ba) :: ctx) b tb bb →
+      Typed d ctx (.letIn x a b) tb bb
+  | seq {d : Nat} {ctx : Ctx} {a b : Expr} {ta tb : Ty}
+        {ba bb : Nat} :
+      Typed d ctx a ta ba → Typed d ctx b tb bb →
+      Typed d ctx (.seq a b) tb bb
+  | capsule {d : Nat} {ctx : Ctx} {a : Expr} {ty : Ty} {ba : Nat} :
+      Typed (d + 1) ctx a ty ba → ba ≤ d →
+      Typed d ctx (.capsule a) ty ba
+  | probe (d : Nat) (ctx : Ctx) (s : Expr) (l1 : Int)
+        (e1 : Expr) (l2 : Int) (e2 w : Expr)
+        {ty : Ty} {bs b1 b2 bw : Nat} :
+      Typed d ctx s .int bs → Typed d ctx e1 ty b1 →
+      Typed d ctx e2 ty b2 → Typed d ctx w ty bw →
+      Typed d ctx (.probe s l1 e1 l2 e2 w) ty
+        (max (max b1 b2) bw)
+  | whileFuel (d : Nat) (ctx : Ctx) (fuel : Nat) (c b : Expr)
+        {bc bb : Nat} :
+      Typed d ctx c .bool bc → Typed d ctx b .unit bb →
+      Typed d ctx (.whileFuel fuel c b) .unit 0
+  /-- Call: the body is typed with the pulse signature and
+      the parameter in scope, over the captured context.
+      `own` may return the argument's region; a borrowed
+      (`ref`/`mut_ref`) call may not return a region deeper
+      than the call site. -/
+  | recCall {d : Nat} {ctx : Ctx} {mode : Mode}
+        {f x : String} {body arg : Expr}
+        {ta tb : Ty} {barg bb : Nat} :
+      Typed d ctx arg ta barg →
+      Typed d ((f, .fun ta barg tb bb, 0) ::
+        (x, ta, barg) :: ctx) body tb bb →
+      (mode = .own ∨ bb ≤ d) → ta.isFun = false →
+      Typed d ctx (.recCall mode f x body arg) tb bb
+  /-- Recursive call: the argument region must fit the
+      signature's parameter bound. -/
+  | recur {d : Nat} {ctx : Ctx} {f : String} {arg : Expr}
+        {ta tb : Ty} {ba bb barg : Nat} :
+      lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
+      Typed d ctx arg ta barg → barg ≤ ba →
+      Typed d ctx (.recur f arg) tb bb
+  /-- Closure creation: the body is typed over the captured
+      context with the parameter in scope, at the defining
+      depth.  The closure value's region bound is that
+      depth, so a closure created inside a capsule cannot
+      be the capsule's result (XP3009 for closures). -/
+  | lam {d : Nat} {ctx : Ctx} {ta tb : Ty} {ba bb : Nat}
+        {x : String} {body : Expr} :
+      Typed d ((x, ta, ba) :: ctx) body tb bb →
+      Typed d ctx (.lam ta ba tb bb x body)
+        (.closure ta ba tb bb) d
+  /-- Application: the argument region must fit the closure
+      signature's parameter bound; the result bound is the
+      signature's result bound, wherever the closure was
+      created or forwarded through. -/
+  | app {d : Nat} {ctx : Ctx} {f a : Expr}
+        {ta tb : Ty} {ba bb bf barg : Nat} :
+      Typed d ctx f (.closure ta ba tb bb) bf →
+      Typed d ctx a ta barg → barg ≤ ba →
+      Typed d ctx (.app f a) tb bb
+  /-- Echo nursery: both children are `unit -> int`
+      closures (snapshot capture only — no borrowed
+      capture crosses into a child in this fragment, the
+      mechanized shadow of XP3016's ref-alias ban); the
+      joined results form a fresh `Vec<int>` at the scope
+      depth, so a scope inside a capsule cannot be the
+      capsule's result (XP3009 for the joined vector). -/
+  | echoScope {d : Nat} {ctx : Ctx} {f g : Expr}
+        {bf bg : Nat} :
+      Typed d ctx f (.closure .unit 0 .int 0) bf →
+      Typed d ctx g (.closure .unit 0 .int 0) bg →
+      Typed d ctx (.echoScope f g) .vec d
+  /-- Echo cancellation: both children are `int -> int`
+      closures taking the cancellation token by copy;
+      the joined results form a fresh `Vec<int>` at the
+      scope depth, so a cancel-join inside a capsule
+      cannot be the capsule's result (XP3009). -/
+  | echoCancelJoin {d : Nat} {ctx : Ctx} {f g : Expr}
+        {bf bg : Nat} :
+      Typed d ctx f (.closure .int 0 .int 0) bf →
+      Typed d ctx g (.closure .int 0 .int 0) bg →
+      Typed d ctx (.echoCancelJoin f g) .vec d
+
+/-- Step-indexed well-formedness, as one recursion on the
+    index returning the three predicates together (they
+    are mutually dependent through closures):
+
+    - `ValWFAt n v ty bound`: `v` has type `ty`, region
+      within `bound`, and — the logical-relation clause —
+      if `v` is a closure and `n = m + 1`, its body is
+      typed over some captured context whose environment
+      and stack are well-formed at index `m`, the index
+      an application spends.  At index 0 only type and
+      region are claimed (no application can run).
+    - `EnvWFAt n ctx env`: every non-pulse binding in
+      `ctx` is present in `env` with a `ValWFAt n` value.
+    - `StackWFAt n ctx stack`: at `n = m + 1`, every
+      pulse signature in `ctx` resolves to a frame whose
+      body is typed over its captured context, whose
+      captured environment is `EnvWFAt m` and captured
+      stack is `StackWFAt m`.
+
+    Step-indexing (Appel–McAllester, TOPLAS 2001;
+    Dreyer–Ahmed–Birkedal, LMCS 2011) is the standard way
+    to make the closure clause a legitimate definition
+    despite closures capturing closures.  In this fragment
+    capture is by snapshot of finite values, so the
+    relation also has a least-fixed-point form (`ValWF`
+    below, a mutual inductive predicate) and every
+    `ValWF` value is in the step-indexed relation at
+    every index (`valWF_at`): the index is never the
+    limiting factor, evaluation fuel is. -/
+def wfAt : Nat → (Val → Ty → Nat → Prop) ×
+    (Ctx → Env → Prop) × (Ctx → Stack → Prop)
+  | 0 =>
+      (fun v ty bound => v.ty = ty ∧ v.region ≤ bound,
+       fun ctx env => ∀ x ty r,
+         lookupCtx ctx x = some (ty, r) →
+         ty.isFun = false →
+         ∃ v, lookupVal env x = some v ∧ v.ty = ty ∧
+           v.region ≤ r,
+       fun _ _ => True)
+  | n + 1 =>
+      let vw : Val → Ty → Nat → Prop := fun v ty bound =>
+        v.ty = ty ∧ v.region ≤ bound ∧
+        ∀ region depth param body capEnv capStack
+            ta ba tb bb,
+          v = .closure region depth param body capEnv
+            capStack ta ba tb bb →
+          ty = .closure ta ba tb bb →
+          ∃ capCtx,
+            Typed depth ((param, ta, ba) :: capCtx) body
+              tb bb ∧
+            (wfAt n).2.1 capCtx capEnv ∧
+            (wfAt n).2.2 capCtx capStack
+      let ew : Ctx → Env → Prop := fun ctx env =>
+        ∀ x ty r, lookupCtx ctx x = some (ty, r) →
+          ty.isFun = false →
+          ∃ v, lookupVal env x = some v ∧ vw v ty r
+      let sw : Ctx → Stack → Prop := fun ctx stack =>
+        ∀ f ta ba tb bb,
+          lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
+          ∃ (fr : Frame), ∃ capCtx,
+            lookupFrame stack f = some fr ∧
+            Typed fr.depth
+              ((f, .fun ta ba tb bb, 0) ::
+                (fr.param, ta, ba) :: capCtx) fr.body tb bb ∧
+            (wfAt n).2.1 capCtx fr.capEnv ∧
+            (wfAt n).2.2 capCtx fr.capStack
+      (vw, ew, sw)
+
+/-- Step-indexed value relation (see `wfAt`). -/
+def ValWFAt (n : Nat) : Val → Ty → Nat → Prop := (wfAt n).1
+
+/-- Step-indexed environment well-formedness. -/
+def EnvWFAt (n : Nat) : Ctx → Env → Prop := (wfAt n).2.1
+
+/-- Step-indexed stack well-formedness. -/
+def StackWFAt (n : Nat) : Ctx → Stack → Prop := (wfAt n).2.2
+
+theorem valWFAt_zero {v : Val} {ty : Ty} {bound : Nat} :
+    ValWFAt 0 v ty bound ↔ v.ty = ty ∧ v.region ≤ bound := by
+  simp [ValWFAt, wfAt]
+
+theorem valWFAt_succ {n : Nat} {v : Val} {ty : Ty}
+    {bound : Nat} :
+    ValWFAt (n + 1) v ty bound ↔
+      v.ty = ty ∧ v.region ≤ bound ∧
+      ∀ region depth param body capEnv capStack ta ba tb bb,
+        v = .closure region depth param body capEnv
+          capStack ta ba tb bb →
+        ty = .closure ta ba tb bb →
+        ∃ capCtx,
+          Typed depth ((param, ta, ba) :: capCtx) body
+            tb bb ∧
+          EnvWFAt n capCtx capEnv ∧
+          StackWFAt n capCtx capStack := by
+  simp [ValWFAt, EnvWFAt, StackWFAt, wfAt]
+
+theorem envWFAt_zero {ctx : Ctx} {env : Env} :
+    EnvWFAt 0 ctx env ↔ ∀ x ty r,
+      lookupCtx ctx x = some (ty, r) →
+      ty.isFun = false →
+      ∃ v, lookupVal env x = some v ∧ v.ty = ty ∧
+        v.region ≤ r := by
+  simp [EnvWFAt, wfAt]
+
+theorem envWFAt_succ {n : Nat} {ctx : Ctx} {env : Env} :
+    EnvWFAt (n + 1) ctx env ↔ ∀ x ty r,
+      lookupCtx ctx x = some (ty, r) →
+      ty.isFun = false →
+      ∃ v, lookupVal env x = some v ∧
+        ValWFAt (n + 1) v ty r := by
+  simp [EnvWFAt, ValWFAt, wfAt]
+
+theorem stackWFAt_zero {ctx : Ctx} {stack : Stack} :
+    StackWFAt 0 ctx stack ↔ True := by
+  simp [StackWFAt, wfAt]
+
+theorem stackWFAt_succ {n : Nat} {ctx : Ctx} {stack : Stack} :
+    StackWFAt (n + 1) ctx stack ↔
+      ∀ f ta ba tb bb,
+        lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
+        ∃ (fr : Frame), ∃ capCtx,
+          lookupFrame stack f = some fr ∧
+          Typed fr.depth
+            ((f, .fun ta ba tb bb, 0) ::
+              (fr.param, ta, ba) :: capCtx) fr.body tb bb ∧
+          EnvWFAt n capCtx fr.capEnv ∧
+          StackWFAt n capCtx fr.capStack := by
+  simp [StackWFAt, EnvWFAt, wfAt]
+
+/- The logical relation, least-fixed-point form: a value
+    is well-formed when it has the right type and region
+    and, if it is a closure, its body is typed over a
+    captured context whose environment and stack are
+    well-formed.  Capture is by snapshot of finite values,
+    so this mutual inductive definition is legitimate and
+    `valWF_at` below shows it lands in the step-indexed
+    relation at every index.  The witness inductives are
+    how the environment/stack clauses avoid nested
+    existentials over the recursive predicates. -/
+mutual
+  inductive ValWF : Val → Ty → Nat → Prop where
+    | nonclosure {v : Val} {ty : Ty} {bound : Nat}
+        (hnot : ∀ region depth param body capEnv capStack
+          ta ba tb bb,
+          v ≠ .closure region depth param body capEnv
+            capStack ta ba tb bb)
+        (hty : v.ty = ty) (hr : v.region ≤ bound) :
+        ValWF v ty bound
+    | closure {region depth : Nat} {param : String}
+        {body : Expr} {capEnv : Env} {capStack : Stack}
+        {capCtx : Ctx} {ta tb : Ty} {ba bb bound : Nat}
+        (hbody : Typed depth ((param, ta, ba) :: capCtx)
+          body tb bb)
+        (henv : EnvWF capCtx capEnv)
+        (hcap : StackWF capCtx capStack)
+        (hr : region ≤ bound) :
+        ValWF (.closure region depth param body capEnv
+            capStack ta ba tb bb)
+          (.closure ta ba tb bb) bound
+  inductive EnvWF : Ctx → Env → Prop where
+    | intro {ctx : Ctx} {env : Env}
+        (h : ∀ x ty r, lookupCtx ctx x = some (ty, r) →
+          ty.isFun = false → EnvWitness env x ty r) :
+        EnvWF ctx env
+  inductive EnvWitness : Env → String → Ty → Nat → Prop where
+    | mk {env : Env} {x : String} {ty : Ty} {r : Nat}
+        (v : Val) (hv : lookupVal env x = some v)
+        (hw : ValWF v ty r) : EnvWitness env x ty r
+  inductive StackWF : Ctx → Stack → Prop where
+    | intro {ctx : Ctx} {stack : Stack}
+        (h : ∀ f ta ba tb bb,
+          lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
+          FrameWitness stack f ta ba tb bb) :
+        StackWF ctx stack
+  inductive FrameWitness :
+      Stack → String → Ty → Nat → Ty → Nat → Prop where
+    | mk {stack : Stack} {f : String}
+        {ta tb : Ty} {ba bb : Nat}
+        (fr : Frame) (capCtx : Ctx)
+        (hfr : lookupFrame stack f = some fr)
+        (hbody : Typed fr.depth
+          ((f, .fun ta ba tb bb, 0) ::
+            (fr.param, ta, ba) :: capCtx) fr.body tb bb)
+        (henv : EnvWF capCtx fr.capEnv)
+        (hcap : StackWF capCtx fr.capStack) :
+        FrameWitness stack f ta ba tb bb
+end
+
+theorem envWF_elim {ctx : Ctx} {env : Env}
+    (h : EnvWF ctx env) :
+    ∀ x ty r, lookupCtx ctx x = some (ty, r) →
+      ty.isFun = false →
+      ∃ v, lookupVal env x = some v ∧ ValWF v ty r := by
+  intro x ty r hx hfun
+  cases h with
+  | intro h =>
+      cases h x ty r hx hfun with
+      | mk v hv hw => exact ⟨v, hv, hw⟩
+
+theorem envWF_intro {ctx : Ctx} {env : Env}
+    (h : ∀ x ty r, lookupCtx ctx x = some (ty, r) →
+      ty.isFun = false →
+      ∃ v, lookupVal env x = some v ∧ ValWF v ty r) :
+    EnvWF ctx env := by
+  apply EnvWF.intro
+  intro x ty r hx hfun
+  obtain ⟨v, hv, hw⟩ := h x ty r hx hfun
+  exact EnvWitness.mk v hv hw
+
+theorem stackWF_elim {ctx : Ctx} {stack : Stack}
+    (h : StackWF ctx stack) :
+    ∀ f ta ba tb bb,
+      lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
+      ∃ (fr : Frame), ∃ capCtx,
+        lookupFrame stack f = some fr ∧
+        Typed fr.depth
+          ((f, .fun ta ba tb bb, 0) ::
+            (fr.param, ta, ba) :: capCtx) fr.body tb bb ∧
+        EnvWF capCtx fr.capEnv ∧
+        StackWF capCtx fr.capStack := by
+  intro f ta ba tb bb hlook
+  cases h with
+  | intro h =>
+      cases h f ta ba tb bb hlook with
+      | mk fr capCtx hfr hbody henv hcap =>
+          exact ⟨fr, capCtx, hfr, hbody, henv, hcap⟩
+
+theorem stackWF_intro {ctx : Ctx} {stack : Stack}
+    (h : ∀ f ta ba tb bb,
+      lookupCtx ctx f = some (.fun ta ba tb bb, 0) →
+      ∃ (fr : Frame), ∃ capCtx,
+        lookupFrame stack f = some fr ∧
+        Typed fr.depth
+          ((f, .fun ta ba tb bb, 0) ::
+            (fr.param, ta, ba) :: capCtx) fr.body tb bb ∧
+        EnvWF capCtx fr.capEnv ∧
+        StackWF capCtx fr.capStack) :
+    StackWF ctx stack := by
+  apply StackWF.intro
+  intro f ta ba tb bb hlook
+  obtain ⟨fr, capCtx, hfr, hbody, henv, hcap⟩ :=
+    h f ta ba tb bb hlook
+  exact FrameWitness.mk fr capCtx hfr hbody henv hcap
+
+theorem valWF_ty {v : Val} {ty : Ty} {bound : Nat}
+    (h : ValWF v ty bound) : v.ty = ty := by
+  cases h with
+  | nonclosure _ hty _ => exact hty
+  | closure _ _ _ _ => rfl
+
+theorem valWF_region {v : Val} {ty : Ty} {bound : Nat}
+    (h : ValWF v ty bound) : v.region ≤ bound := by
+  cases h with
+  | nonclosure _ _ hr => exact hr
+  | closure _ _ _ hr => exact hr
+
+theorem valWF_weaken {v : Val} {ty : Ty}
+    {bound bound' : Nat} (h : ValWF v ty bound)
+    (hle : bound ≤ bound') : ValWF v ty bound' := by
+  cases h with
+  | nonclosure hnot hty hr =>
+      exact ValWF.nonclosure hnot hty
+        (Nat.le_trans hr hle)
+  | closure hbody henv hcap hr =>
+      exact ValWF.closure hbody henv hcap
+        (Nat.le_trans hr hle)
+
+/-- A non-closure value is well-formed from its type and
+    region alone. -/
+theorem valWF_nonclosure {v : Val} {ty : Ty} {bound : Nat}
+    (hnot : ∀ region depth param body capEnv capStack
+      ta ba tb bb,
+      v ≠ .closure region depth param body capEnv
+        capStack ta ba tb bb)
+    (hty : v.ty = ty) (hr : v.region ≤ bound) :
+    ValWF v ty bound :=
+  ValWF.nonclosure hnot hty hr
+
+/-- Closure elimination: a well-formed closure exposes its
+    typed body and captured context. -/
+theorem valWF_closure_elim
+    {region depth : Nat} {param : String} {body : Expr}
+    {capEnv : Env} {capStack : Stack}
+    {ta tb : Ty} {ba bb bound : Nat}
+    (h : ValWF (.closure region depth param body capEnv
+        capStack ta ba tb bb)
+      (.closure ta ba tb bb) bound) :
+    ∃ capCtx,
+      Typed depth ((param, ta, ba) :: capCtx) body tb bb ∧
+      EnvWF capCtx capEnv ∧
+      StackWF capCtx capStack := by
+  cases h with
+  | nonclosure hnot _ _ =>
+      exact absurd rfl
+        (hnot region depth param body capEnv capStack
+          ta ba tb bb)
+  | closure hbody henv hcap _ =>
+      exact ⟨_, hbody, henv, hcap⟩
+
+/-- Every well-formed value/environment/stack is in the
+    step-indexed relation at every index: snapshot capture
+    of finite values means the index never runs out. -/
+theorem wf_at : ∀ (n : Nat),
+    (∀ v ty bound, ValWF v ty bound →
+      ValWFAt n v ty bound) ∧
+    (∀ ctx env, EnvWF ctx env → EnvWFAt n ctx env) ∧
+    (∀ ctx stack, StackWF ctx stack →
+      StackWFAt n ctx stack) := by
+  intro n
+  induction n with
+  | zero =>
+      refine ⟨?_, ?_, ?_⟩
+      · intro v ty bound h
+        exact valWFAt_zero.mpr
+          ⟨valWF_ty h, valWF_region h⟩
+      · intro ctx env h
+        apply envWFAt_zero.mpr
+        intro x ty r hx hfun
+        obtain ⟨v, hv, hw⟩ := envWF_elim h x ty r hx hfun
+        exact ⟨v, hv, valWF_ty hw, valWF_region hw⟩
+      · intro ctx stack _
+        exact stackWFAt_zero.mpr trivial
+  | succ n ih =>
+      obtain ⟨ihv, ihe, ihs⟩ := ih
+      have hv : ∀ v ty bound, ValWF v ty bound →
+          ValWFAt (n + 1) v ty bound := by
+        intro v ty bound h
+        refine valWFAt_succ.mpr
+          ⟨valWF_ty h, valWF_region h, ?_⟩
+        intro region depth param body capEnv capStack
+          ta ba tb bb hv hty
+        subst hv; subst hty
+        obtain ⟨capCtx, hbody, henv, hcap⟩ :=
+          valWF_closure_elim h
+        exact ⟨capCtx, hbody, ihe capCtx capEnv henv,
+          ihs capCtx capStack hcap⟩
+      refine ⟨hv, ?_, ?_⟩
+      · intro ctx env h
+        apply envWFAt_succ.mpr
+        intro x ty r hx hfun
+        obtain ⟨v, hvlook, hw⟩ :=
+          envWF_elim h x ty r hx hfun
+        exact ⟨v, hvlook, hv v ty r hw⟩
+      · intro ctx stack h
+        apply stackWFAt_succ.mpr
+        intro f ta ba tb bb hlook
+        obtain ⟨fr, capCtx, hfr, hbody, henv, hcap⟩ :=
+          stackWF_elim h f ta ba tb bb hlook
+        exact ⟨fr, capCtx, hfr, hbody,
+          ihe capCtx fr.capEnv henv,
+          ihs capCtx fr.capStack hcap⟩
+
+theorem valWF_at (n : Nat) {v : Val} {ty : Ty}
+    {bound : Nat} (h : ValWF v ty bound) :
+    ValWFAt n v ty bound :=
+  (wf_at n).1 v ty bound h
+
+theorem val_ty_not_fun (v : Val) : v.ty.isFun = false := by
+  cases v <;> rfl
+
+theorem envWF_cons {ctx : Ctx} {env : Env}
+    {x : String} {ty : Ty} {r : Nat} {v : Val}
+    (h : EnvWF ctx env) (hw : ValWF v ty r) :
+    EnvWF ((x, ty, r) :: ctx) ((x, v) :: env) := by
+  apply envWF_intro
+  intro y ty' r' hy hfun
+  simp only [lookupCtx] at hy
+  by_cases hxy : x = y
+  · subst hxy
+    simp only [ite_true] at hy
+    injection hy with h1
+    injection h1 with h2 h3
+    subst h2; subst h3
+    exact ⟨v, by simp [lookupVal], hw⟩
+  · have hne : ¬ (x = y) := hxy
+    simp only [hne, ite_false] at hy
+    obtain ⟨w, hwlook, hwval⟩ :=
+      envWF_elim h y ty' r' hy hfun
+    exact ⟨w, by simp [lookupVal, hne, hwlook], hwval⟩
+
+/-- A pulse signature in the context needs no value. -/
+theorem envWF_cons_fun {ctx : Ctx} {env : Env}
+    {f : String} {ta tb : Ty} {ba bb : Nat}
+    (h : EnvWF ctx env) :
+    EnvWF ((f, .fun ta ba tb bb, 0) :: ctx) env := by
+  apply envWF_intro
+  intro y ty' r' hy hfun
+  simp only [lookupCtx] at hy
+  by_cases hfy : f = y
+  · subst hfy
+    simp only [ite_true] at hy
+    injection hy with h1
+    injection h1 with h2 _
+    subst h2
+    simp [Ty.isFun] at hfun
+  · have hne : ¬ (f = y) := hfy
+    simp only [hne, ite_false] at hy
+    exact envWF_elim h y ty' r' hy hfun
+
+/-- Soundness result: a value in the logical relation
+    (right type, region within bound, and the closure
+    clause when it is a closure), or fuel exhaustion on
+    the taken path. -/
+abbrev SoundRes (fuel d : Nat) (env : Env) (stack : Stack)
+    (e : Expr) (ty : Ty) (bound : Nat) : Prop :=
+  (∃ v, eval fuel d env stack e = some v ∧
+      ValWF v ty bound) ∨
+    FuelOut fuel d env stack e
+
+/-- Binding a plain (non-pulse) variable preserves stack
+    well-formedness. -/
+theorem stackWF_cons_var {ctx : Ctx}
+    {stack : Stack} {x : String} {ta : Ty} {ba : Nat}
+    (hta : ta.isFun = false) (hstack : StackWF ctx stack) :
+    StackWF ((x, ta, ba) :: ctx) stack := by
+  apply stackWF_intro
+  intro g ga gba gb gbb hlook
+  by_cases hgx : g = x
+  · subst hgx
+    simp only [lookupCtx, ite_true] at hlook
+    injection hlook with h1
+    injection h1 with h2 _
+    rw [h2] at hta
+    simp [Ty.isFun] at hta
+  · have hne : ¬ (x = g) := fun h => hgx h.symm
+    simp only [lookupCtx, hne, ite_false] at hlook
+    exact stackWF_elim hstack g ga gba gb gbb hlook
+
+/-- Pushing a call frame preserves stack well-formedness:
+    the new signature resolves to the new frame, older
+    signatures resolve as before (shadowing included). -/
+theorem stackWF_recCall {d : Nat} {ctx : Ctx} {env : Env}
+    {stack : Stack} {f x : String} {body : Expr}
+    {ta tb : Ty} {ba bb : Nat}
+    (hbody : Typed d ((f, .fun ta ba tb bb, 0) ::
+      (x, ta, ba) :: ctx) body tb bb)
+    (hta : ta.isFun = false) (henv : EnvWF ctx env)
+    (hstack : StackWF ctx stack) :
+    StackWF ((f, .fun ta ba tb bb, 0) :: (x, ta, ba) :: ctx)
+      ({ name := f, param := x, body := body, capEnv := env,
+         capStack := stack, depth := d } :: stack) := by
+  apply stackWF_intro
+  intro g ga gba gb gbb hlook
+  by_cases hgf : g = f
+  · subst hgf
+    simp only [lookupCtx, ite_true] at hlook
+    injection hlook with h1
+    injection h1 with h2 _
+    injection h2 with h3 h4 h5 h6
+    subst h3; subst h4; subst h5; subst h6
+    exact ⟨{ name := g, param := x, body := body,
+              capEnv := env, capStack := stack,
+              depth := d }, ctx,
+      by simp [lookupFrame], hbody, henv, hstack⟩
+  · have hne : ¬ (f = g) := fun h => hgf h.symm
+    simp only [lookupCtx, hne, ite_false] at hlook
+    by_cases hgx : g = x
+    · subst hgx
+      simp only [ite_true] at hlook
+      injection hlook with h1
+      injection h1 with h2 _
+      rw [h2] at hta
+      simp [Ty.isFun] at hta
+    · have hne2 : ¬ (x = g) := fun h => hgx h.symm
+      simp only [hne2, ite_false] at hlook
+      obtain ⟨fr, capCtx, hfr, hbody', henv', hcap⟩ :=
+        stackWF_elim hstack g ga gba gb gbb hlook
+      exact ⟨fr, capCtx,
+        by simp [lookupFrame, hne, hfr], hbody', henv',
+        hcap⟩
+
+/-- The frame a lookup finds really has the looked-up name. -/
+theorem lookupFrame_name {stack : Stack} {f : String}
+    {fr : Frame} (h : lookupFrame stack f = some fr) :
+    fr.name = f := by
+  induction stack with
+  | nil => simp [lookupFrame] at h
+  | cons hd tl ih =>
+      simp only [lookupFrame] at h
+      by_cases hname : hd.name = f
+      · simp only [hname, ite_true] at h
+        injection h with h1
+        rw [← h1]; exact hname
+      · simp only [hname, ite_false] at h
+        exact ih h
+
+/-- Frame eta with a renamed head (the nested stack field
+    defeats definitional eta, so case on the frame). -/
+theorem frame_eta (fr : Frame) (f : String)
+    (hname : fr.name = f) :
+    fr = { name := f, param := fr.param, body := fr.body,
+           capEnv := fr.capEnv, capStack := fr.capStack,
+           depth := fr.depth } := by
+  cases fr with
+  | mk name param body capEnv capStack depth =>
+      simp only [] at hname ⊢
+      rw [← hname]
+
+/-- Re-entering a frame: its own stack, with itself pushed,
+    is well-formed for its body context. -/
+theorem stackWF_recur_frame {capCtx : Ctx}
+    {f : String} {fr : Frame} {ta tb : Ty} {ba bb : Nat}
+    (hbody : Typed fr.depth
+      ((f, .fun ta ba tb bb, 0) ::
+        (fr.param, ta, ba) :: capCtx) fr.body tb bb)
+    (hta : ta.isFun = false) (henv : EnvWF capCtx fr.capEnv)
+    (hcap : StackWF capCtx fr.capStack)
+    (hname : fr.name = f) :
+    StackWF ((f, .fun ta ba tb bb, 0) ::
+      (fr.param, ta, ba) :: capCtx) (fr :: fr.capStack) := by
+  have h := stackWF_recCall hbody hta henv hcap
+  have hfr := frame_eta fr f hname
+  rw [congrArg (· :: fr.capStack) hfr]
+  exact h
+
+/-- Unary construct: propagate fuel exhaustion, else build
+    the result from the sub-value. -/
+theorem unary_sound {fuel d : Nat} {env : Env}
+    {stack : Stack} {a e : Expr}
+    {ta ty : Ty} {ba bound : Nat}
+    (h : SoundRes fuel d env stack a ta ba)
+    (mk : ∀ v, eval fuel d env stack a = some v →
+      ValWF v ta ba → SoundRes fuel d env stack e ty bound)
+    (prop : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack e) :
+    SoundRes fuel d env stack e ty bound := by
+  cases h with
+  | inl h =>
+      obtain ⟨v, hv, hw⟩ := h
+      exact mk v hv hw
+  | inr h => exact Or.inr (prop h)
+
+/-- Binary construct, left-to-right like `eval`. -/
+theorem binary_sound {fuel d : Nat} {env : Env}
+    {stack : Stack} {a b e : Expr}
+    {ta tb ty : Ty} {ba bb bound : Nat}
+    (ha : SoundRes fuel d env stack a ta ba)
+    (hb : SoundRes fuel d env stack b tb bb)
+    (mk : ∀ va, eval fuel d env stack a = some va →
+      ValWF va ta ba →
+      ∀ vb, eval fuel d env stack b = some vb →
+      ValWF vb tb bb →
+      SoundRes fuel d env stack e ty bound)
+    (propL : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack e)
+    (propR : ∀ va, eval fuel d env stack a = some va →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack e) :
+    SoundRes fuel d env stack e ty bound := by
+  cases ha with
+  | inr h => exact Or.inr (propL h)
+  | inl ha =>
+      obtain ⟨va, hva, hwa⟩ := ha
+      cases hb with
+      | inr h => exact Or.inr (propR va hva h)
+      | inl hb =>
+          obtain ⟨vb, hvb, hwb⟩ := hb
+          exact mk va hva hwa vb hvb hwb
+
+/-- Ternary construct, left-to-right like `eval`
+    (map set / get-or). -/
+theorem ternary_sound {fuel d : Nat} {env : Env}
+    {stack : Stack} {a b c e : Expr}
+    {ta tb tc ty : Ty} {ba bb bc bound : Nat}
+    (ha : SoundRes fuel d env stack a ta ba)
+    (hb : SoundRes fuel d env stack b tb bb)
+    (hc : SoundRes fuel d env stack c tc bc)
+    (mk : ∀ va, eval fuel d env stack a = some va →
+      ValWF va ta ba →
+      ∀ vb, eval fuel d env stack b = some vb →
+      ValWF vb tb bb →
+      ∀ vc, eval fuel d env stack c = some vc →
+      ValWF vc tc bc →
+      SoundRes fuel d env stack e ty bound)
+    (propL : FuelOut fuel d env stack a →
+      FuelOut fuel d env stack e)
+    (propM : ∀ va, eval fuel d env stack a = some va →
+      FuelOut fuel d env stack b →
+      FuelOut fuel d env stack e)
+    (propR : ∀ va vb, eval fuel d env stack a = some va →
+      eval fuel d env stack b = some vb →
+      FuelOut fuel d env stack c →
+      FuelOut fuel d env stack e) :
+    SoundRes fuel d env stack e ty bound := by
+  cases ha with
+  | inr h => exact Or.inr (propL h)
+  | inl ha =>
+      obtain ⟨va, hva, hwa⟩ := ha
+      cases hb with
+      | inr h => exact Or.inr (propM va hva h)
+      | inl hb =>
+          obtain ⟨vb, hvb, hwb⟩ := hb
+          cases hc with
+          | inr h => exact Or.inr (propR va vb hva hvb h)
+          | inl hc =>
+              obtain ⟨vc, hvc, hwc⟩ := hc
+              exact mk va hva hwa vb hvb hwb vc hvc hwc
+
+/-- Soundness: progress-or-fuel-exhausted, preservation
+    (result type), and region safety (result region within
+    the inferred bound), by strong induction on recursion
+    fuel and induction on the typing derivation —
+    Wright–Felleisen syntactic soundness for this fragment.
+    Probe branch joins take the max region bound of the
+    arms; while and recursive calls may exhaust fuel, which
+    is reported as `FuelOut`, never as termination.  A call
+    body runs over its captured environment and stack; a
+    recursive call re-enters the frame at its defining
+    depth with one less fuel, which is where the strong
+    induction hypothesis is used.  A closure value is in
+    the logical relation (`ValWF`, hence `ValWFAt` at
+    every step index); application spends one step and
+    runs the body over the captured environment and
+    stack at the defining depth, so a closure forwarded
+    through bindings or arguments keeps its signature's
+    region bounds. -/
+theorem soundness : ∀ (fuel : Nat) {d : Nat} {ctx : Ctx}
+    {env : Env} {stack : Stack} {e : Expr} {ty : Ty}
+    {bound : Nat},
+    Typed d ctx e ty bound → EnvWF ctx env →
+    StackWF ctx stack →
+    SoundRes fuel d env stack e ty bound := by
+  intro fuel
+  induction fuel using Nat.strongRecOn with
+  | ind fuel ihfuel =>
+      intro d ctx env stack e ty bound ht hwf hstack
+      induction ht generalizing env stack with
+  | litInt d ctx n =>
+      exact Or.inl ⟨.int n, by simp [eval], valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+  | litBool d ctx b =>
+      exact Or.inl ⟨.bool b, by simp [eval], valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+  | unit d ctx =>
+      exact Or.inl ⟨.unit, by simp [eval], valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+  | vecLit d ctx xs =>
+      exact Or.inl ⟨.vec d xs, by simp [eval], valWF_nonclosure (by simp) rfl (Nat.le_refl _)⟩
+  | strLit d ctx s =>
+      exact Or.inl ⟨.str d s, by simp [eval], valWF_nonclosure (by simp) rfl (Nat.le_refl _)⟩
+  | concat _ _ iha ihb =>
+      refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
+        FuelOut.concatL (fun _ hva h => FuelOut.concatR hva h)
+      intro va hva hwa vb hvb hwb
+      have hta := valWF_ty hwa
+      have hra := valWF_region hwa
+      have htb := valWF_ty hwb
+      have hrb := valWF_region hwb
+      cases va with
+      | str r x =>
+          cases vb with
+          | str q y =>
+              refine Or.inl ⟨.str (max r q) (x ++ y),
+                by simp [eval, hva, hvb],
+                valWF_nonclosure (by simp) rfl ?_⟩
+              show max r q ≤ max _ _
+              exact Nat.max_le.mpr
+                ⟨Nat.le_trans (by simpa [Val.region] using hra)
+                   (Nat.le_max_left _ _),
+                 Nat.le_trans (by simpa [Val.region] using hrb)
+                   (Nat.le_max_right _ _)⟩
+          | int n => simp [Val.ty] at htb
+          | bool b => simp [Val.ty] at htb
+          | vec r' xs => simp [Val.ty] at htb
+          | forge r' a b => simp [Val.ty] at htb
+          | map r entries => simp [Val.ty] at htb
+          | set r xs => simp [Val.ty] at htb
+          | unit => simp [Val.ty] at htb
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
+          | enum _ _ _ _ => simp [Val.ty] at htb
+          | enumStr _ _ _ => simp [Val.ty] at htb
+          | world _ _ _ _ => simp [Val.ty] at htb
+          | handle _ _ _ => simp [Val.ty] at htb
+          | chan _ _ _ _ => simp [Val.ty] at htb
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
+      | enumStr _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
+      | chan _ _ _ _ => simp [Val.ty] at hta
+  | recLit _ _ iha ihb =>
+      refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
+        FuelOut.recLitL (fun _ hva h => FuelOut.recLitR hva h)
+      intro va hva hwa vb hvb hwb
+      have hta := valWF_ty hwa
+      have htb := valWF_ty hwb
+      cases va with
+      | int n =>
+          cases vb with
+          | bool b =>
+              exact Or.inl ⟨.forge _ n b,
+                by simp [eval, hva, hvb], valWF_nonclosure (by simp) rfl (Nat.le_refl _)⟩
+          | int m => simp [Val.ty] at htb
+          | vec r xs => simp [Val.ty] at htb
+          | str r s => simp [Val.ty] at htb
+          | forge r a b' => simp [Val.ty] at htb
+          | map r entries => simp [Val.ty] at htb
+          | set r xs => simp [Val.ty] at htb
+          | unit => simp [Val.ty] at htb
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
+          | enum _ _ _ _ => simp [Val.ty] at htb
+          | enumStr _ _ _ => simp [Val.ty] at htb
+          | world _ _ _ _ => simp [Val.ty] at htb
+          | handle _ _ _ => simp [Val.ty] at htb
+          | chan _ _ _ _ => simp [Val.ty] at htb
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | str r s => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
+      | enumStr _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
+      | chan _ _ _ _ => simp [Val.ty] at hta
+  | fieldA _ iha =>
+      refine unary_sound (iha hwf hstack) ?_ FuelOut.fieldA
+      intro va hva hwa
+      have hta := valWF_ty hwa
+      cases va with
+      | forge r n b =>
+          exact Or.inl ⟨.int n, by simp [eval, hva], valWF_nonclosure (by simp) rfl
+                        (Nat.zero_le _)⟩
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | str r s => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
+      | enumStr _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
+      | chan _ _ _ _ => simp [Val.ty] at hta
+  | fieldB _ iha =>
+      refine unary_sound (iha hwf hstack) ?_ FuelOut.fieldB
+      intro va hva hwa
+      have hta := valWF_ty hwa
+      cases va with
+      | forge r n b =>
+          exact Or.inl ⟨.bool b, by simp [eval, hva], valWF_nonclosure (by simp) rfl
+                        (Nat.zero_le _)⟩
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | str r s => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
+      | enumStr _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
+      | chan _ _ _ _ => simp [Val.ty] at hta
+  | var hlook hfun =>
+      obtain ⟨v, hv, hw⟩ := envWF_elim hwf _ _ _ hlook hfun
+      exact Or.inl ⟨v, by simpa [eval] using hv, hw⟩
+  | add _ _ iha ihb =>
+      refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
+        FuelOut.addL (fun _ hva h => FuelOut.addR hva h)
+      intro va hva hwa vb hvb hwb
+      have hta := valWF_ty hwa
+      have htb := valWF_ty hwb
+      cases va with
+      | int m =>
+          cases vb with
+          | int n =>
+              exact Or.inl ⟨.int (m + n),
+                by simp [eval, hva, hvb], valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+          | bool b => simp [Val.ty] at htb
+          | vec r xs => simp [Val.ty] at htb
+          | str r s => simp [Val.ty] at htb
+          | forge r a b => simp [Val.ty] at htb
+          | map r entries => simp [Val.ty] at htb
+          | set r xs => simp [Val.ty] at htb
+          | unit => simp [Val.ty] at htb
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
+          | enum _ _ _ _ => simp [Val.ty] at htb
+          | enumStr _ _ _ => simp [Val.ty] at htb
+          | world _ _ _ _ => simp [Val.ty] at htb
+          | handle _ _ _ => simp [Val.ty] at htb
+          | chan _ _ _ _ => simp [Val.ty] at htb
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | str r s => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
+      | enumStr _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
+      | chan _ _ _ _ => simp [Val.ty] at hta
+  | len _ iha =>
+      refine unary_sound (iha hwf hstack) ?_ FuelOut.len
+      intro va hva hwa
+      have hta := valWF_ty hwa
+      cases va with
+      | vec r xs =>
+          exact Or.inl ⟨.int xs.length, by simp [eval, hva],
+                        valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | str r s => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
+      | enumStr _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
+      | chan _ _ _ _ => simp [Val.ty] at hta
+  | lenStr _ iha =>
+      refine unary_sound (iha hwf hstack) ?_ FuelOut.len
+      intro va hva hwa
+      have hta := valWF_ty hwa
+      cases va with
+      | str r s =>
+          exact Or.inl ⟨.int s.length, by simp [eval, hva],
+                        valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
+      | enumStr _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
+      | chan _ _ _ _ => simp [Val.ty] at hta
+  | push _ _ iha ihb =>
+      refine binary_sound (iha hwf hstack) (ihb hwf hstack) ?_
+        FuelOut.pushL (fun _ hva h => FuelOut.pushR hva h)
+      intro va hva hwa vb hvb hwb
+      have hta := valWF_ty hwa
+      have hra := valWF_region hwa
+      have htb := valWF_ty hwb
+      cases va with
+      | vec r xs =>
+          cases vb with
+          | int n =>
+              refine Or.inl ⟨.vec r (xs ++ [n]),
+                by simp [eval, hva, hvb], valWF_nonclosure (by simp) rfl (by
+                simpa [Val.region] using hra)⟩
+          | bool b => simp [Val.ty] at htb
+          | vec r' ys => simp [Val.ty] at htb
+          | str r' s => simp [Val.ty] at htb
+          | forge r' a b => simp [Val.ty] at htb
+          | map r entries => simp [Val.ty] at htb
+          | set r xs => simp [Val.ty] at htb
+          | unit => simp [Val.ty] at htb
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htb
+          | enum _ _ _ _ => simp [Val.ty] at htb
+          | enumStr _ _ _ => simp [Val.ty] at htb
+          | world _ _ _ _ => simp [Val.ty] at htb
+          | handle _ _ _ => simp [Val.ty] at htb
+          | chan _ _ _ _ => simp [Val.ty] at htb
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | str r s => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | map r entries => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
+      | enumStr _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
+      | chan _ _ _ _ => simp [Val.ty] at hta
+  | vecGetOr _ _ _ ihv ihi ihx =>
+      refine ternary_sound (ihv hwf hstack) (ihi hwf hstack)
+        (ihx hwf hstack) ?_ FuelOut.vecGetOrV
+        (fun _ h h2 => FuelOut.vecGetOrI h h2)
+        (fun _ _ h h2 h3 => FuelOut.vecGetOrD h h2 h3)
+      intro vv hvv hwv vi hvi hwi vx hvx hwx
+      have htv := valWF_ty hwv
+      have hrv := valWF_region hwv
+      have hti := valWF_ty hwi
+      have htx := valWF_ty hwx
+      cases vv with
+      | vec r xs =>
+          cases vi with
+          | int idx =>
+              cases vx with
+              | int val =>
+                  refine Or.inl ⟨.int ((vecLookup xs idx).getD val),
+                    by simp [eval, hvv, hvi, hvx],
+                    valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+              | bool b => simp [Val.ty] at htx
+              | vec r' ys => simp [Val.ty] at htx
+              | str r' s => simp [Val.ty] at htx
+              | forge r' a b => simp [Val.ty] at htx
+              | map r' es => simp [Val.ty] at htx
+              | set r' ys => simp [Val.ty] at htx
+              | unit => simp [Val.ty] at htx
+              | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+              | enum _ _ _ _ => simp [Val.ty] at htx
+              | enumStr _ _ _ => simp [Val.ty] at htx
+              | world _ _ _ _ => simp [Val.ty] at htx
+              | handle _ _ _ => simp [Val.ty] at htx
+              | chan _ _ _ _ => simp [Val.ty] at htx
+          | bool b => simp [Val.ty] at hti
+          | vec r' ys => simp [Val.ty] at hti
+          | str r' s => simp [Val.ty] at hti
+          | forge r' a b => simp [Val.ty] at hti
+          | map r' es => simp [Val.ty] at hti
+          | set r' ys => simp [Val.ty] at hti
+          | unit => simp [Val.ty] at hti
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hti
+          | enum _ _ _ _ => simp [Val.ty] at hti
+          | enumStr _ _ _ => simp [Val.ty] at hti
+          | world _ _ _ _ => simp [Val.ty] at hti
+          | handle _ _ _ => simp [Val.ty] at hti
+          | chan _ _ _ _ => simp [Val.ty] at hti
+      | int n => simp [Val.ty] at htv
+      | bool b => simp [Val.ty] at htv
+      | str r s => simp [Val.ty] at htv
+      | forge r a b => simp [Val.ty] at htv
+      | map r entries => simp [Val.ty] at htv
+      | set r xs => simp [Val.ty] at htv
+      | unit => simp [Val.ty] at htv
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
+      | enum _ _ _ _ => simp [Val.ty] at htv
+      | enumStr _ _ _ => simp [Val.ty] at htv
+      | world _ _ _ _ => simp [Val.ty] at htv
+      | handle _ _ _ => simp [Val.ty] at htv
+      | chan _ _ _ _ => simp [Val.ty] at htv
+  | vecSet _ _ _ ihv ihi ihx =>
+      refine ternary_sound (ihv hwf hstack) (ihi hwf hstack)
+        (ihx hwf hstack) ?_ FuelOut.vecSetV
+        (fun _ h h2 => FuelOut.vecSetI h h2)
+        (fun _ _ h h2 h3 => FuelOut.vecSetN h h2 h3)
+      intro vv hvv hwv vi hvi hwi vx hvx hwx
+      have htv := valWF_ty hwv
+      have hrv := valWF_region hwv
+      have hti := valWF_ty hwi
+      have htx := valWF_ty hwx
+      cases vv with
+      | vec r xs =>
+          cases vi with
+          | int idx =>
+              cases vx with
+              | int val =>
+                  refine Or.inl ⟨.vec r (vecSetAt xs idx val),
+                    by simp [eval, hvv, hvi, hvx],
+                    valWF_nonclosure (by simp) rfl (by simpa [Val.region] using hrv)⟩
+              | bool b => simp [Val.ty] at htx
+              | vec r' ys => simp [Val.ty] at htx
+              | str r' s => simp [Val.ty] at htx
+              | forge r' a b => simp [Val.ty] at htx
+              | map r' es => simp [Val.ty] at htx
+              | set r' ys => simp [Val.ty] at htx
+              | unit => simp [Val.ty] at htx
+              | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+              | enum _ _ _ _ => simp [Val.ty] at htx
+              | enumStr _ _ _ => simp [Val.ty] at htx
+              | world _ _ _ _ => simp [Val.ty] at htx
+              | handle _ _ _ => simp [Val.ty] at htx
+              | chan _ _ _ _ => simp [Val.ty] at htx
+          | bool b => simp [Val.ty] at hti
+          | vec r' ys => simp [Val.ty] at hti
+          | str r' s => simp [Val.ty] at hti
+          | forge r' a b => simp [Val.ty] at hti
+          | map r' es => simp [Val.ty] at hti
+          | set r' ys => simp [Val.ty] at hti
+          | unit => simp [Val.ty] at hti
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hti
+          | enum _ _ _ _ => simp [Val.ty] at hti
+          | enumStr _ _ _ => simp [Val.ty] at hti
+          | world _ _ _ _ => simp [Val.ty] at hti
+          | handle _ _ _ => simp [Val.ty] at hti
+          | chan _ _ _ _ => simp [Val.ty] at hti
+      | int n => simp [Val.ty] at htv
+      | bool b => simp [Val.ty] at htv
+      | str r s => simp [Val.ty] at htv
+      | forge r a b => simp [Val.ty] at htv
+      | map r entries => simp [Val.ty] at htv
+      | set r xs => simp [Val.ty] at htv
+      | unit => simp [Val.ty] at htv
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
+      | enum _ _ _ _ => simp [Val.ty] at htv
+      | enumStr _ _ _ => simp [Val.ty] at htv
+      | world _ _ _ _ => simp [Val.ty] at htv
+      | handle _ _ _ => simp [Val.ty] at htv
+      | chan _ _ _ _ => simp [Val.ty] at htv
+  | mapLit d ctx entries =>
+      exact Or.inl ⟨.map d entries, by simp [eval], valWF_nonclosure (by simp) rfl
+        (Nat.le_refl _)⟩
+  | mapSet _ _ _ ihm ihk ihv =>
+      refine ternary_sound (ihm hwf hstack) (ihk hwf hstack)
+        (ihv hwf hstack) ?_ FuelOut.mapSetM
+        (fun _ h h2 => FuelOut.mapSetK h h2)
+        (fun _ _ h h2 h3 => FuelOut.mapSetV h h2 h3)
+      intro vm hvm hwm vk hvk hwk vv hvv hwv
+      have htm := valWF_ty hwm
+      have hrm := valWF_region hwm
+      have htk := valWF_ty hwk
+      have htv := valWF_ty hwv
+      cases vm with
+      | map r entries =>
+          cases vk with
+          | str q key =>
+              cases vv with
+              | int n =>
+                  refine Or.inl
+                    ⟨.map r (mapSetEntries entries key n),
+                      by simp [eval, hvm, hvk, hvv], valWF_nonclosure (by simp) rfl (by
+                    simpa [Val.region] using hrm)⟩
+              | bool b => simp [Val.ty] at htv
+              | vec r' xs => simp [Val.ty] at htv
+              | str r' s => simp [Val.ty] at htv
+              | forge r' a b => simp [Val.ty] at htv
+              | map r' es => simp [Val.ty] at htv
+              | set r' ys => simp [Val.ty] at htv
+              | unit => simp [Val.ty] at htv
+              | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htv
+              | enum _ _ _ _ => simp [Val.ty] at htv
+              | enumStr _ _ _ => simp [Val.ty] at htv
+              | world _ _ _ _ => simp [Val.ty] at htv
+              | handle _ _ _ => simp [Val.ty] at htv
+              | chan _ _ _ _ => simp [Val.ty] at htv
+          | int n => simp [Val.ty] at htk
+          | bool b => simp [Val.ty] at htk
+          | vec r' xs => simp [Val.ty] at htk
+          | forge r' a b => simp [Val.ty] at htk
+          | map r' es => simp [Val.ty] at htk
+          | set r' ys => simp [Val.ty] at htk
+          | unit => simp [Val.ty] at htk
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
+          | enum _ _ _ _ => simp [Val.ty] at htk
+          | enumStr _ _ _ => simp [Val.ty] at htk
+          | world _ _ _ _ => simp [Val.ty] at htk
+          | handle _ _ _ => simp [Val.ty] at htk
+          | chan _ _ _ _ => simp [Val.ty] at htk
+      | int n => simp [Val.ty] at htm
+      | bool b => simp [Val.ty] at htm
+      | vec r xs => simp [Val.ty] at htm
+      | str r s => simp [Val.ty] at htm
+      | forge r a b => simp [Val.ty] at htm
+      | set r xs => simp [Val.ty] at htm
+      | unit => simp [Val.ty] at htm
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
+      | enum _ _ _ _ => simp [Val.ty] at htm
+      | enumStr _ _ _ => simp [Val.ty] at htm
+      | world _ _ _ _ => simp [Val.ty] at htm
+      | handle _ _ _ => simp [Val.ty] at htm
+      | chan _ _ _ _ => simp [Val.ty] at htm
+  | mapGetOr _ _ _ ihm ihk ihd =>
+      refine ternary_sound (ihm hwf hstack) (ihk hwf hstack)
+        (ihd hwf hstack) ?_ FuelOut.mapGetOrM
+        (fun _ h h2 => FuelOut.mapGetOrK h h2)
+        (fun _ _ h h2 h3 => FuelOut.mapGetOrD h h2 h3)
+      intro vm hvm hwm vk hvk hwk vd hvd hwd
+      have htm := valWF_ty hwm
+      have htk := valWF_ty hwk
+      have htd := valWF_ty hwd
+      cases vm with
+      | map r entries =>
+          cases vk with
+          | str q key =>
+              cases vd with
+              | int n =>
+                  exact Or.inl
+                    ⟨.int (mapLookup entries key |>.getD n),
+                      by simp [eval, hvm, hvk, hvd], valWF_nonclosure (by simp) rfl
+                      (Nat.zero_le _)⟩
+              | bool b => simp [Val.ty] at htd
+              | vec r' xs => simp [Val.ty] at htd
+              | str r' s => simp [Val.ty] at htd
+              | forge r' a b => simp [Val.ty] at htd
+              | map r' es => simp [Val.ty] at htd
+              | set r' ys => simp [Val.ty] at htd
+              | unit => simp [Val.ty] at htd
+              | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htd
+              | enum _ _ _ _ => simp [Val.ty] at htd
+              | enumStr _ _ _ => simp [Val.ty] at htd
+              | world _ _ _ _ => simp [Val.ty] at htd
+              | handle _ _ _ => simp [Val.ty] at htd
+              | chan _ _ _ _ => simp [Val.ty] at htd
+          | int n => simp [Val.ty] at htk
+          | bool b => simp [Val.ty] at htk
+          | vec r' xs => simp [Val.ty] at htk
+          | forge r' a b => simp [Val.ty] at htk
+          | map r' es => simp [Val.ty] at htk
+          | set r' ys => simp [Val.ty] at htk
+          | unit => simp [Val.ty] at htk
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
+          | enum _ _ _ _ => simp [Val.ty] at htk
+          | enumStr _ _ _ => simp [Val.ty] at htk
+          | world _ _ _ _ => simp [Val.ty] at htk
+          | handle _ _ _ => simp [Val.ty] at htk
+          | chan _ _ _ _ => simp [Val.ty] at htk
+      | int n => simp [Val.ty] at htm
+      | bool b => simp [Val.ty] at htm
+      | vec r xs => simp [Val.ty] at htm
+      | str r s => simp [Val.ty] at htm
+      | forge r a b => simp [Val.ty] at htm
+      | set r xs => simp [Val.ty] at htm
+      | unit => simp [Val.ty] at htm
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
+      | enum _ _ _ _ => simp [Val.ty] at htm
+      | enumStr _ _ _ => simp [Val.ty] at htm
+      | world _ _ _ _ => simp [Val.ty] at htm
+      | handle _ _ _ => simp [Val.ty] at htm
+      | chan _ _ _ _ => simp [Val.ty] at htm
+  | mapHas _ _ ihm ihk =>
+      refine binary_sound (ihm hwf hstack) (ihk hwf hstack) ?_
+        FuelOut.mapHasM (fun _ hva h => FuelOut.mapHasK hva h)
+      intro vm hvm hwm vk hvk hwk
+      have htm := valWF_ty hwm
+      have htk := valWF_ty hwk
+      cases vm with
+      | map r entries =>
+          cases vk with
+          | str q key =>
+              exact Or.inl
+                ⟨.bool (mapLookup entries key).isSome,
+                  by simp [eval, hvm, hvk], valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+          | int n => simp [Val.ty] at htk
+          | bool b => simp [Val.ty] at htk
+          | vec r' xs => simp [Val.ty] at htk
+          | forge r' a b => simp [Val.ty] at htk
+          | map r' es => simp [Val.ty] at htk
+          | set r' ys => simp [Val.ty] at htk
+          | unit => simp [Val.ty] at htk
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
+          | enum _ _ _ _ => simp [Val.ty] at htk
+          | enumStr _ _ _ => simp [Val.ty] at htk
+          | world _ _ _ _ => simp [Val.ty] at htk
+          | handle _ _ _ => simp [Val.ty] at htk
+          | chan _ _ _ _ => simp [Val.ty] at htk
+      | int n => simp [Val.ty] at htm
+      | bool b => simp [Val.ty] at htm
+      | vec r xs => simp [Val.ty] at htm
+      | str r s => simp [Val.ty] at htm
+      | forge r a b => simp [Val.ty] at htm
+      | set r xs => simp [Val.ty] at htm
+      | unit => simp [Val.ty] at htm
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
+      | enum _ _ _ _ => simp [Val.ty] at htm
+      | enumStr _ _ _ => simp [Val.ty] at htm
+      | world _ _ _ _ => simp [Val.ty] at htm
+      | handle _ _ _ => simp [Val.ty] at htm
+      | chan _ _ _ _ => simp [Val.ty] at htm
+  | mapRemove _ _ ihm ihk =>
+      refine binary_sound (ihm hwf hstack) (ihk hwf hstack) ?_
+        FuelOut.mapRemoveM
+        (fun _ hva h => FuelOut.mapRemoveK hva h)
+      intro vm hvm hwm vk hvk hwk
+      have htm := valWF_ty hwm
+      have hrm := valWF_region hwm
+      have htk := valWF_ty hwk
+      cases vm with
+      | map r entries =>
+          cases vk with
+          | str q key =>
+              refine Or.inl
+                ⟨.map r (mapRemoveEntries entries key),
+                  by simp [eval, hvm, hvk],
+                  valWF_nonclosure (by simp) rfl (by
+                    simpa [Val.region] using hrm)⟩
+          | int n => simp [Val.ty] at htk
+          | bool b => simp [Val.ty] at htk
+          | vec r' xs => simp [Val.ty] at htk
+          | forge r' a b => simp [Val.ty] at htk
+          | map r' es => simp [Val.ty] at htk
+          | set r' ys => simp [Val.ty] at htk
+          | unit => simp [Val.ty] at htk
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htk
+          | enum _ _ _ _ => simp [Val.ty] at htk
+          | enumStr _ _ _ => simp [Val.ty] at htk
+          | world _ _ _ _ => simp [Val.ty] at htk
+          | handle _ _ _ => simp [Val.ty] at htk
+          | chan _ _ _ _ => simp [Val.ty] at htk
+      | int n => simp [Val.ty] at htm
+      | bool b => simp [Val.ty] at htm
+      | vec r xs => simp [Val.ty] at htm
+      | str r t => simp [Val.ty] at htm
+      | forge r a b => simp [Val.ty] at htm
+      | set r xs => simp [Val.ty] at htm
+      | unit => simp [Val.ty] at htm
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htm
+      | enum _ _ _ _ => simp [Val.ty] at htm
+      | enumStr _ _ _ => simp [Val.ty] at htm
+      | world _ _ _ _ => simp [Val.ty] at htm
+      | handle _ _ _ => simp [Val.ty] at htm
+      | chan _ _ _ _ => simp [Val.ty] at htm
+  | lenMap _ iha =>
+      refine unary_sound (iha hwf hstack) ?_ FuelOut.len
+      intro va hva hwa
+      have hta := valWF_ty hwa
+      cases va with
+      | map r entries =>
+          exact Or.inl ⟨.int entries.length,
+            by simp [eval, hva], valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | str r s => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
+      | enumStr _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
+      | chan _ _ _ _ => simp [Val.ty] at hta
+  | setLit d ctx xs =>
+      exact Or.inl ⟨.set d (setNorm xs), by simp [eval],
+        valWF_nonclosure (by simp) rfl (Nat.le_refl _)⟩
+  | setAdd _ _ ihs ihx =>
+      refine binary_sound (ihs hwf hstack) (ihx hwf hstack) ?_
+        FuelOut.setAddS (fun _ hva h => FuelOut.setAddX hva h)
+      intro vs hvs hws vx hvx hwx
+      have hts := valWF_ty hws
+      have hrs := valWF_region hws
+      have htx := valWF_ty hwx
+      cases vs with
+      | set r xs =>
+          cases vx with
+          | int n =>
+              refine Or.inl ⟨.set r (setInsert xs n),
+                by simp [eval, hvs, hvx],
+                valWF_nonclosure (by simp) rfl (by
+                  simpa [Val.region] using hrs)⟩
+          | bool b => simp [Val.ty] at htx
+          | vec r' ys => simp [Val.ty] at htx
+          | str r' t => simp [Val.ty] at htx
+          | forge r' a b => simp [Val.ty] at htx
+          | map r' es => simp [Val.ty] at htx
+          | set r' ys => simp [Val.ty] at htx
+          | unit => simp [Val.ty] at htx
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+          | enum _ _ _ _ => simp [Val.ty] at htx
+          | enumStr _ _ _ => simp [Val.ty] at htx
+          | world _ _ _ _ => simp [Val.ty] at htx
+          | handle _ _ _ => simp [Val.ty] at htx
+          | chan _ _ _ _ => simp [Val.ty] at htx
+      | int n => simp [Val.ty] at hts
+      | bool b => simp [Val.ty] at hts
+      | vec r xs => simp [Val.ty] at hts
+      | str r t => simp [Val.ty] at hts
+      | forge r a b => simp [Val.ty] at hts
+      | map r es => simp [Val.ty] at hts
+      | unit => simp [Val.ty] at hts
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
+      | enum _ _ _ _ => simp [Val.ty] at hts
+      | enumStr _ _ _ => simp [Val.ty] at hts
+      | world _ _ _ _ => simp [Val.ty] at hts
+      | handle _ _ _ => simp [Val.ty] at hts
+      | chan _ _ _ _ => simp [Val.ty] at hts
+  | setHas _ _ ihs ihx =>
+      refine binary_sound (ihs hwf hstack) (ihx hwf hstack) ?_
+        FuelOut.setHasS (fun _ hva h => FuelOut.setHasX hva h)
+      intro vs hvs hws vx hvx hwx
+      have hts := valWF_ty hws
+      have htx := valWF_ty hwx
+      cases vs with
+      | set r xs =>
+          cases vx with
+          | int n =>
+              exact Or.inl ⟨.bool (setMem xs n),
+                by simp [eval, hvs, hvx],
+                valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+          | bool b => simp [Val.ty] at htx
+          | vec r' ys => simp [Val.ty] at htx
+          | str r' t => simp [Val.ty] at htx
+          | forge r' a b => simp [Val.ty] at htx
+          | map r' es => simp [Val.ty] at htx
+          | set r' ys => simp [Val.ty] at htx
+          | unit => simp [Val.ty] at htx
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+          | enum _ _ _ _ => simp [Val.ty] at htx
+          | enumStr _ _ _ => simp [Val.ty] at htx
+          | world _ _ _ _ => simp [Val.ty] at htx
+          | handle _ _ _ => simp [Val.ty] at htx
+          | chan _ _ _ _ => simp [Val.ty] at htx
+      | int n => simp [Val.ty] at hts
+      | bool b => simp [Val.ty] at hts
+      | vec r xs => simp [Val.ty] at hts
+      | str r t => simp [Val.ty] at hts
+      | forge r a b => simp [Val.ty] at hts
+      | map r es => simp [Val.ty] at hts
+      | unit => simp [Val.ty] at hts
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
+      | enum _ _ _ _ => simp [Val.ty] at hts
+      | enumStr _ _ _ => simp [Val.ty] at hts
+      | world _ _ _ _ => simp [Val.ty] at hts
+      | handle _ _ _ => simp [Val.ty] at hts
+      | chan _ _ _ _ => simp [Val.ty] at hts
+  | setRemove _ _ ihs ihx =>
+      refine binary_sound (ihs hwf hstack) (ihx hwf hstack) ?_
+        FuelOut.setRemoveS
+        (fun _ hva h => FuelOut.setRemoveX hva h)
+      intro vs hvs hws vx hvx hwx
+      have hts := valWF_ty hws
+      have hrs := valWF_region hws
+      have htx := valWF_ty hwx
+      cases vs with
+      | set r xs =>
+          cases vx with
+          | int n =>
+              refine Or.inl ⟨.set r (setErase xs n),
+                by simp [eval, hvs, hvx],
+                valWF_nonclosure (by simp) rfl (by
+                  simpa [Val.region] using hrs)⟩
+          | bool b => simp [Val.ty] at htx
+          | vec r' ys => simp [Val.ty] at htx
+          | str r' t => simp [Val.ty] at htx
+          | forge r' a b => simp [Val.ty] at htx
+          | map r' es => simp [Val.ty] at htx
+          | set r' ys => simp [Val.ty] at htx
+          | unit => simp [Val.ty] at htx
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+          | enum _ _ _ _ => simp [Val.ty] at htx
+          | enumStr _ _ _ => simp [Val.ty] at htx
+          | world _ _ _ _ => simp [Val.ty] at htx
+          | handle _ _ _ => simp [Val.ty] at htx
+          | chan _ _ _ _ => simp [Val.ty] at htx
+      | int n => simp [Val.ty] at hts
+      | bool b => simp [Val.ty] at hts
+      | vec r xs => simp [Val.ty] at hts
+      | str r t => simp [Val.ty] at hts
+      | forge r a b => simp [Val.ty] at hts
+      | map r es => simp [Val.ty] at hts
+      | unit => simp [Val.ty] at hts
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
+      | enum _ _ _ _ => simp [Val.ty] at hts
+      | enumStr _ _ _ => simp [Val.ty] at hts
+      | world _ _ _ _ => simp [Val.ty] at hts
+      | handle _ _ _ => simp [Val.ty] at hts
+      | chan _ _ _ _ => simp [Val.ty] at hts
+  | lenSet _ iha =>
+      refine unary_sound (iha hwf hstack) ?_ FuelOut.len
+      intro va hva hwa
+      have hta := valWF_ty hwa
+      cases va with
+      | set r xs =>
+          exact Or.inl ⟨.int xs.length,
+            by simp [eval, hva],
+            valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | str r t => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | map r es => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
+      | enumStr _ _ _ => simp [Val.ty] at hta
+      | world _ _ _ _ => simp [Val.ty] at hta
+      | handle _ _ _ => simp [Val.ty] at hta
+      | chan _ _ _ _ => simp [Val.ty] at hta
+  | worldNew d ctx tag =>
+      exact Or.inl ⟨.world d tag [] [], by simp [eval],
+        valWF_nonclosure (by simp) rfl (Nat.le_refl _)⟩
+  | worldAdd _ _ ihw ihx =>
+      refine binary_sound (ihw hwf hstack) (ihx hwf hstack) ?_
+        FuelOut.worldAddW
+        (fun _ hva h => FuelOut.worldAddX hva h)
+      intro vw hvw hww vx hvx hwx
+      have htw := valWF_ty hww
+      have hrw := valWF_region hww
+      have htx := valWF_ty hwx
+      cases vw with
+      | world r tag slots free =>
+          cases vx with
+          | int n =>
+              refine Or.inl
+                ⟨.world r tag (worldAddSlots slots free n).1
+                  (worldAddSlots slots free n).2,
+                by simp [eval, hvw, hvx],
+                valWF_nonclosure (by simp) rfl (by
+                  simpa [Val.region] using hrw)⟩
+          | bool b => simp [Val.ty] at htx
+          | vec r' ys => simp [Val.ty] at htx
+          | str r' t => simp [Val.ty] at htx
+          | forge r' a b => simp [Val.ty] at htx
+          | map r' es => simp [Val.ty] at htx
+          | set r' ys => simp [Val.ty] at htx
+          | world r' t' sl' fr' => simp [Val.ty] at htx
+          | handle t' i' g' => simp [Val.ty] at htx
+          | chan _ _ _ _ => simp [Val.ty] at htx
+          | unit => simp [Val.ty] at htx
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+          | enum _ _ _ _ => simp [Val.ty] at htx
+          | enumStr _ _ _ => simp [Val.ty] at htx
+      | int n => simp [Val.ty] at htw
+      | bool b => simp [Val.ty] at htw
+      | vec r xs => simp [Val.ty] at htw
+      | str r t => simp [Val.ty] at htw
+      | forge r a b => simp [Val.ty] at htw
+      | map r es => simp [Val.ty] at htw
+      | set r xs => simp [Val.ty] at htw
+      | handle t i g => simp [Val.ty] at htw
+      | chan _ _ _ _ => simp [Val.ty] at htw
+      | unit => simp [Val.ty] at htw
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htw
+      | enum _ _ _ _ => simp [Val.ty] at htw
+      | enumStr _ _ _ => simp [Val.ty] at htw
+  | worldRemove _ _ ihw ihh =>
+      refine binary_sound (ihw hwf hstack) (ihh hwf hstack) ?_
+        FuelOut.worldRemoveW
+        (fun _ hva h => FuelOut.worldRemoveH hva h)
+      intro vw hvw hww vh hvh hwh
+      have htw := valWF_ty hww
+      have hrw := valWF_region hww
+      have hth := valWF_ty hwh
+      cases vw with
+      | world r tag slots free =>
+          cases vh with
+          | handle ht hi hg =>
+              refine Or.inl
+                ⟨.world r tag
+                  (worldRemoveSlots tag slots free ht hi hg).1
+                  (worldRemoveSlots tag slots free ht hi hg).2,
+                by simp [eval, hvw, hvh],
+                valWF_nonclosure (by simp) rfl (by
+                  simpa [Val.region] using hrw)⟩
+          | int n => simp [Val.ty] at hth
+          | bool b => simp [Val.ty] at hth
+          | vec r' ys => simp [Val.ty] at hth
+          | str r' t => simp [Val.ty] at hth
+          | forge r' a b => simp [Val.ty] at hth
+          | map r' es => simp [Val.ty] at hth
+          | set r' ys => simp [Val.ty] at hth
+          | world r' t' sl' fr' => simp [Val.ty] at hth
+          | chan _ _ _ _ => simp [Val.ty] at hth
+          | unit => simp [Val.ty] at hth
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hth
+          | enum _ _ _ _ => simp [Val.ty] at hth
+          | enumStr _ _ _ => simp [Val.ty] at hth
+      | int n => simp [Val.ty] at htw
+      | bool b => simp [Val.ty] at htw
+      | vec r xs => simp [Val.ty] at htw
+      | str r t => simp [Val.ty] at htw
+      | forge r a b => simp [Val.ty] at htw
+      | map r es => simp [Val.ty] at htw
+      | set r xs => simp [Val.ty] at htw
+      | handle t i g => simp [Val.ty] at htw
+      | chan _ _ _ _ => simp [Val.ty] at htw
+      | unit => simp [Val.ty] at htw
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htw
+      | enum _ _ _ _ => simp [Val.ty] at htw
+      | enumStr _ _ _ => simp [Val.ty] at htw
+  | worldGetOr _ _ _ ihw ihh ihd =>
+      refine ternary_sound (ihw hwf hstack) (ihh hwf hstack)
+        (ihd hwf hstack) ?_ FuelOut.worldGetOrW
+        (fun _ hva h => FuelOut.worldGetOrH hva h)
+        (fun _ _ hva hvb h => FuelOut.worldGetOrD hva hvb h)
+      intro vw hvw hww vh hvh hwh vd hvd hwd
+      have htw := valWF_ty hww
+      have hth := valWF_ty hwh
+      have htd := valWF_ty hwd
+      cases vw with
+      | world r tag slots free =>
+          cases vh with
+          | handle ht hi hg =>
+              cases vd with
+              | int d0 =>
+                  exact Or.inl
+                    ⟨.int ((slotGet tag slots ht hi hg).getD d0),
+                    by simp [eval, hvw, hvh, hvd],
+                    valWF_nonclosure (by simp) rfl
+                      (Nat.zero_le _)⟩
+              | bool b => simp [Val.ty] at htd
+              | vec r' ys => simp [Val.ty] at htd
+              | str r' t => simp [Val.ty] at htd
+              | forge r' a b => simp [Val.ty] at htd
+              | map r' es => simp [Val.ty] at htd
+              | set r' ys => simp [Val.ty] at htd
+              | world r' t' sl' fr' => simp [Val.ty] at htd
+              | handle t' i' g' => simp [Val.ty] at htd
+              | chan _ _ _ _ => simp [Val.ty] at htd
+              | unit => simp [Val.ty] at htd
+              | closure _ _ _ _ _ _ _ _ _ _ =>
+                  simp [Val.ty] at htd
+              | enum _ _ _ _ =>
+                  simp [Val.ty] at htd
+              | enumStr _ _ _ =>
+                  simp [Val.ty] at htd
+          | int n => simp [Val.ty] at hth
+          | bool b => simp [Val.ty] at hth
+          | vec r' ys => simp [Val.ty] at hth
+          | str r' t => simp [Val.ty] at hth
+          | forge r' a b => simp [Val.ty] at hth
+          | map r' es => simp [Val.ty] at hth
+          | set r' ys => simp [Val.ty] at hth
+          | world r' t' sl' fr' => simp [Val.ty] at hth
+          | chan _ _ _ _ => simp [Val.ty] at hth
+          | unit => simp [Val.ty] at hth
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hth
+          | enum _ _ _ _ => simp [Val.ty] at hth
+          | enumStr _ _ _ => simp [Val.ty] at hth
+      | int n => simp [Val.ty] at htw
+      | bool b => simp [Val.ty] at htw
+      | vec r xs => simp [Val.ty] at htw
+      | str r t => simp [Val.ty] at htw
+      | forge r a b => simp [Val.ty] at htw
+      | map r es => simp [Val.ty] at htw
+      | set r xs => simp [Val.ty] at htw
+      | handle t i g => simp [Val.ty] at htw
+      | chan _ _ _ _ => simp [Val.ty] at htw
+      | unit => simp [Val.ty] at htw
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htw
+      | enum _ _ _ _ => simp [Val.ty] at htw
+      | enumStr _ _ _ => simp [Val.ty] at htw
+  | worldNextHandle _ ihw =>
+      refine unary_sound (ihw hwf hstack) ?_
+        FuelOut.worldNextHandle
+      intro vw hvw hww
+      have htw := valWF_ty hww
+      cases vw with
+      | world r tag slots free =>
+          exact Or.inl
+            ⟨.handle (worldNextHandle tag slots free).1
+              (worldNextHandle tag slots free).2.1
+              (worldNextHandle tag slots free).2.2,
+            by simp [eval, hvw],
+            valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+      | int n => simp [Val.ty] at htw
+      | bool b => simp [Val.ty] at htw
+      | vec r xs => simp [Val.ty] at htw
+      | str r t => simp [Val.ty] at htw
+      | forge r a b => simp [Val.ty] at htw
+      | map r es => simp [Val.ty] at htw
+      | set r xs => simp [Val.ty] at htw
+      | handle t i g => simp [Val.ty] at htw
+      | chan _ _ _ _ => simp [Val.ty] at htw
+      | unit => simp [Val.ty] at htw
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htw
+      | enum _ _ _ _ => simp [Val.ty] at htw
+      | enumStr _ _ _ => simp [Val.ty] at htw
+  | chanNew d ctx cap =>
+      exact Or.inl ⟨.chan d cap [] false, by simp [eval],
+        valWF_nonclosure (by simp) rfl (Nat.le_refl _)⟩
+  | chanSend _ _ ihc ihx =>
+      refine binary_sound (ihc hwf hstack) (ihx hwf hstack) ?_
+        FuelOut.chanSendC
+        (fun _ hva h => FuelOut.chanSendX hva h)
+      intro vc hvc hwc vx hvx hwx
+      have htc := valWF_ty hwc
+      have hrc := valWF_region hwc
+      have htx := valWF_ty hwx
+      cases vc with
+      | chan r cap q closed =>
+          cases vx with
+          | int n =>
+              refine Or.inl
+                ⟨.chan r cap (chanSendQ cap closed q n) closed,
+                by simp [eval, hvc, hvx],
+                valWF_nonclosure (by simp) rfl (by
+                  simpa [Val.region] using hrc)⟩
+          | bool b => simp [Val.ty] at htx
+          | vec r' ys => simp [Val.ty] at htx
+          | str r' t => simp [Val.ty] at htx
+          | forge r' a b => simp [Val.ty] at htx
+          | map r' es => simp [Val.ty] at htx
+          | set r' ys => simp [Val.ty] at htx
+          | world r' t' sl' fr' => simp [Val.ty] at htx
+          | handle t' i' g' => simp [Val.ty] at htx
+          | chan r' c' q' cl' => simp [Val.ty] at htx
+          | unit => simp [Val.ty] at htx
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htx
+          | enum _ _ _ _ => simp [Val.ty] at htx
+          | enumStr _ _ _ => simp [Val.ty] at htx
+      | int n => simp [Val.ty] at htc
+      | bool b => simp [Val.ty] at htc
+      | vec r xs => simp [Val.ty] at htc
+      | str r t => simp [Val.ty] at htc
+      | forge r a b => simp [Val.ty] at htc
+      | map r es => simp [Val.ty] at htc
+      | set r xs => simp [Val.ty] at htc
+      | world r t sl fr => simp [Val.ty] at htc
+      | handle t i g => simp [Val.ty] at htc
+      | unit => simp [Val.ty] at htc
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
+      | enum _ _ _ _ => simp [Val.ty] at htc
+      | enumStr _ _ _ => simp [Val.ty] at htc
+  | chanHeadOr _ _ ihc ihd =>
+      refine binary_sound (ihc hwf hstack) (ihd hwf hstack) ?_
+        FuelOut.chanHeadOrC
+        (fun _ hva h => FuelOut.chanHeadOrD hva h)
+      intro vc hvc hwc vd hvd hwd
+      have htc := valWF_ty hwc
+      have htd := valWF_ty hwd
+      cases vc with
+      | chan r cap q closed =>
+          cases vd with
+          | int d0 =>
+              exact Or.inl ⟨.int (q.head?.getD d0),
+                by simp [eval, hvc, hvd],
+                valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+          | bool b => simp [Val.ty] at htd
+          | vec r' ys => simp [Val.ty] at htd
+          | str r' t => simp [Val.ty] at htd
+          | forge r' a b => simp [Val.ty] at htd
+          | map r' es => simp [Val.ty] at htd
+          | set r' ys => simp [Val.ty] at htd
+          | world r' t' sl' fr' => simp [Val.ty] at htd
+          | handle t' i' g' => simp [Val.ty] at htd
+          | chan r' c' q' cl' => simp [Val.ty] at htd
+          | unit => simp [Val.ty] at htd
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htd
+          | enum _ _ _ _ => simp [Val.ty] at htd
+          | enumStr _ _ _ => simp [Val.ty] at htd
+      | int n => simp [Val.ty] at htc
+      | bool b => simp [Val.ty] at htc
+      | vec r xs => simp [Val.ty] at htc
+      | str r t => simp [Val.ty] at htc
+      | forge r a b => simp [Val.ty] at htc
+      | map r es => simp [Val.ty] at htc
+      | set r xs => simp [Val.ty] at htc
+      | world r t sl fr => simp [Val.ty] at htc
+      | handle t i g => simp [Val.ty] at htc
+      | unit => simp [Val.ty] at htc
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
+      | enum _ _ _ _ => simp [Val.ty] at htc
+      | enumStr _ _ _ => simp [Val.ty] at htc
+  | chanPop _ ihc =>
+      refine unary_sound (ihc hwf hstack) ?_ FuelOut.chanPop
+      intro vc hvc hwc
+      have htc := valWF_ty hwc
+      have hrc := valWF_region hwc
+      cases vc with
+      | chan r cap q closed =>
+          refine Or.inl ⟨.chan r cap q.tail closed,
+            by simp [eval, hvc],
+            valWF_nonclosure (by simp) rfl (by
+              simpa [Val.region] using hrc)⟩
+      | int n => simp [Val.ty] at htc
+      | bool b => simp [Val.ty] at htc
+      | vec r xs => simp [Val.ty] at htc
+      | str r t => simp [Val.ty] at htc
+      | forge r a b => simp [Val.ty] at htc
+      | map r es => simp [Val.ty] at htc
+      | set r xs => simp [Val.ty] at htc
+      | world r t sl fr => simp [Val.ty] at htc
+      | handle t i g => simp [Val.ty] at htc
+      | unit => simp [Val.ty] at htc
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
+      | enum _ _ _ _ => simp [Val.ty] at htc
+      | enumStr _ _ _ => simp [Val.ty] at htc
+  | chanClose _ ihc =>
+      refine unary_sound (ihc hwf hstack) ?_ FuelOut.chanClose
+      intro vc hvc hwc
+      have htc := valWF_ty hwc
+      have hrc := valWF_region hwc
+      cases vc with
+      | chan r cap q closed =>
+          refine Or.inl ⟨.chan r cap q true,
+            by simp [eval, hvc],
+            valWF_nonclosure (by simp) rfl (by
+              simpa [Val.region] using hrc)⟩
+      | int n => simp [Val.ty] at htc
+      | bool b => simp [Val.ty] at htc
+      | vec r xs => simp [Val.ty] at htc
+      | str r t => simp [Val.ty] at htc
+      | forge r a b => simp [Val.ty] at htc
+      | map r es => simp [Val.ty] at htc
+      | set r xs => simp [Val.ty] at htc
+      | world r t sl fr => simp [Val.ty] at htc
+      | handle t i g => simp [Val.ty] at htc
+      | unit => simp [Val.ty] at htc
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
+      | enum _ _ _ _ => simp [Val.ty] at htc
+      | enumStr _ _ _ => simp [Val.ty] at htc
+  | lenChan _ iha =>
+      refine unary_sound (iha hwf hstack) ?_ FuelOut.len
+      intro va hva hwa
+      have hta := valWF_ty hwa
+      cases va with
+      | chan r cap q closed =>
+          exact Or.inl ⟨.int q.length,
+            by simp [eval, hva],
+            valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | str r t => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | map r es => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
+      | world r t sl fr => simp [Val.ty] at hta
+      | handle t i g => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
+      | enumStr _ _ _ => simp [Val.ty] at hta
+  | @enumLit _ _ tag _ _ _ _ _ _ ihp ihf =>
+      refine binary_sound (ihp hwf hstack)
+        (ihf hwf hstack) ?_ FuelOut.enumLitP
+        (fun _ hva h => FuelOut.enumLitF hva h)
+      intro vp hvp hwp vf hvf hwf'
+      have htp := valWF_ty hwp
+      have htf := valWF_ty hwf'
+      cases vp with
+      | int n =>
+          cases vf with
+          | bool b =>
+              exact Or.inl ⟨.enum _ tag n b,
+                by simp [eval, hvp, hvf],
+                valWF_nonclosure (by simp) rfl
+                  (Nat.le_refl _)⟩
+          | int m => simp [Val.ty] at htf
+          | vec r xs => simp [Val.ty] at htf
+          | str r t => simp [Val.ty] at htf
+          | forge r a b => simp [Val.ty] at htf
+          | map r es => simp [Val.ty] at htf
+          | set r xs => simp [Val.ty] at htf
+          | world r t sl fr => simp [Val.ty] at htf
+          | handle t i g => simp [Val.ty] at htf
+          | chan r cap q closed => simp [Val.ty] at htf
+          | unit => simp [Val.ty] at htf
+          | closure _ _ _ _ _ _ _ _ _ _ =>
+              simp [Val.ty] at htf
+          | enum _ _ _ _ => simp [Val.ty] at htf
+          | enumStr _ _ _ => simp [Val.ty] at htf
+      | bool b => simp [Val.ty] at htp
+      | vec r xs => simp [Val.ty] at htp
+      | str r t => simp [Val.ty] at htp
+      | forge r a b => simp [Val.ty] at htp
+      | map r es => simp [Val.ty] at htp
+      | set r xs => simp [Val.ty] at htp
+      | world r t sl fr => simp [Val.ty] at htp
+      | handle t i g => simp [Val.ty] at htp
+      | chan r cap q closed => simp [Val.ty] at htp
+      | unit => simp [Val.ty] at htp
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htp
+      | enum _ _ _ _ => simp [Val.ty] at htp
+      | enumStr _ _ _ => simp [Val.ty] at htp
+  | enumTag _ iha =>
+      refine unary_sound (iha hwf hstack) ?_ FuelOut.enumTag
+      intro va hva hwa
+      have hta := valWF_ty hwa
+      cases va with
+      | enum r tag n b =>
+          exact Or.inl ⟨.int tag,
+            by simp [eval, hva],
+            valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | str r t => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | map r es => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
+      | world r t sl fr => simp [Val.ty] at hta
+      | handle t i g => simp [Val.ty] at hta
+      | chan r cap q closed => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | enumStr _ _ _ => simp [Val.ty] at hta
+  | @enumProbe _ _ _ _ _ tag _ _ _ _ _ _ _ _ _ ihs iharm ihwild =>
+      cases ihs hwf hstack with
+      | inr h => exact Or.inr (FuelOut.enumProbeS h)
+      | inl hs =>
+          obtain ⟨vs, hvs, hws⟩ := hs
+          have hts := valWF_ty hws
+          cases vs with
+          | enum r t n b =>
+              by_cases ht : t = tag
+              · subst ht
+                cases iharm
+                    (envWF_cons
+                      (envWF_cons hwf
+                        (valWF_nonclosure (v := .int n)
+                          (by simp) rfl (Nat.zero_le _)))
+                      (valWF_nonclosure (v := .bool b)
+                        (by simp) rfl (Nat.zero_le _)))
+                    (stackWF_cons_var (by simp [Ty.isFun])
+                      (stackWF_cons_var (by simp [Ty.isFun])
+                        hstack)) with
+                | inr h =>
+                    exact Or.inr
+                      (FuelOut.enumProbeArm hvs h)
+                | inl harm =>
+                    obtain ⟨v, hv, hw⟩ := harm
+                    exact Or.inl ⟨v,
+                      by simp [eval, hvs, hv],
+                      valWF_weaken hw
+                        (Nat.le_max_left _ _)⟩
+              · cases ihwild hwf hstack with
+                | inr h =>
+                    exact Or.inr
+                      (FuelOut.enumProbeWild hvs ht h)
+                | inl hwild =>
+                    obtain ⟨v, hv, hw⟩ := hwild
+                    exact Or.inl ⟨v,
+                      by simp [eval, hvs, ht, hv],
+                      valWF_weaken hw
+                        (Nat.le_max_right _ _)⟩
+          | int n => simp [Val.ty] at hts
+          | bool b => simp [Val.ty] at hts
+          | vec r xs => simp [Val.ty] at hts
+          | str r t => simp [Val.ty] at hts
+          | forge r a b => simp [Val.ty] at hts
+          | map r es => simp [Val.ty] at hts
+          | set r xs => simp [Val.ty] at hts
+          | world r t sl fr => simp [Val.ty] at hts
+          | handle t i g => simp [Val.ty] at hts
+          | chan r cap q closed => simp [Val.ty] at hts
+          | unit => simp [Val.ty] at hts
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
+          | enumStr _ _ _ => simp [Val.ty] at hts
+  | @enumProbe2 _ _ _ _ _ _ tag1 tag2 _ _ _ _ _ _ _ _
+        _ _ _ _ _ ihs ih1 ih2 ihwild =>
+      cases ihs hwf hstack with
+      | inr h => exact Or.inr (FuelOut.enumProbe2S h)
+      | inl hs =>
+          obtain ⟨vs, hvs, hws⟩ := hs
+          have hts := valWF_ty hws
+          cases vs with
+          | enum r t n b =>
+              by_cases ht1 : t = tag1
+              · subst ht1
+                cases ih1
+                    (envWF_cons
+                      (envWF_cons hwf
+                        (valWF_nonclosure (v := .int n)
+                          (by simp) rfl (Nat.zero_le _)))
+                      (valWF_nonclosure (v := .bool b)
+                        (by simp) rfl (Nat.zero_le _)))
+                    (stackWF_cons_var (by simp [Ty.isFun])
+                      (stackWF_cons_var (by simp [Ty.isFun])
+                        hstack)) with
+                | inr h =>
+                    exact Or.inr
+                      (FuelOut.enumProbe2Arm1 hvs h)
+                | inl harm =>
+                    obtain ⟨v, hv, hw⟩ := harm
+                    exact Or.inl ⟨v,
+                      by simp [eval, hvs, hv],
+                      valWF_weaken hw
+                        (Nat.le_max_left _ _)⟩
+              · by_cases ht2 : t = tag2
+                · subst ht2
+                  cases ih2
+                    (envWF_cons
+                      (envWF_cons hwf
+                        (valWF_nonclosure (v := .int n)
+                          (by simp) rfl (Nat.zero_le _)))
+                      (valWF_nonclosure (v := .bool b)
+                        (by simp) rfl (Nat.zero_le _)))
+                    (stackWF_cons_var (by simp [Ty.isFun])
+                      (stackWF_cons_var (by simp [Ty.isFun])
+                        hstack)) with
+                  | inr h =>
+                      exact Or.inr
+                        (FuelOut.enumProbe2Arm2 hvs
+                          ht1 h)
+                  | inl harm =>
+                      obtain ⟨v, hv, hw⟩ := harm
+                      exact Or.inl ⟨v,
+                        by simp [eval, hvs, ht1, hv],
+                        valWF_weaken hw
+                          (Nat.le_trans
+                            (Nat.le_max_left _ _)
+                            (Nat.le_max_right _ _))⟩
+                · cases ihwild hwf hstack with
+                  | inr h =>
+                      exact Or.inr
+                        (FuelOut.enumProbe2Wild hvs
+                          ht1 ht2 h)
+                  | inl hwild =>
+                      obtain ⟨v, hv, hw⟩ := hwild
+                      exact Or.inl ⟨v,
+                        by simp [eval, hvs, ht1, ht2, hv],
+                        valWF_weaken hw
+                          (Nat.le_trans
+                            (Nat.le_max_right _ _)
+                            (Nat.le_max_right _ _))⟩
+          | int n => simp [Val.ty] at hts
+          | bool b => simp [Val.ty] at hts
+          | vec r xs => simp [Val.ty] at hts
+          | str r t => simp [Val.ty] at hts
+          | forge r a b => simp [Val.ty] at hts
+          | map r es => simp [Val.ty] at hts
+          | set r xs => simp [Val.ty] at hts
+          | world r t sl fr => simp [Val.ty] at hts
+          | handle t i g => simp [Val.ty] at hts
+          | chan r cap q closed => simp [Val.ty] at hts
+          | unit => simp [Val.ty] at hts
+          | closure _ _ _ _ _ _ _ _ _ _ =>
+              simp [Val.ty] at hts
+          | enumStr _ _ _ => simp [Val.ty] at hts
+  | @enumStrLit _ _ tag _ _ _ ihp =>
+      refine unary_sound (ihp hwf hstack) ?_
+        FuelOut.enumStrLit
+      intro vp hvp hwp
+      have htp := valWF_ty hwp
+      cases vp with
+      | str r t =>
+          exact Or.inl ⟨.enumStr _ tag t,
+            by simp [eval, hvp],
+            valWF_nonclosure (by simp) rfl
+              (Nat.le_refl _)⟩
+      | int n => simp [Val.ty] at htp
+      | bool b => simp [Val.ty] at htp
+      | vec r xs => simp [Val.ty] at htp
+      | forge r a b => simp [Val.ty] at htp
+      | map r es => simp [Val.ty] at htp
+      | set r xs => simp [Val.ty] at htp
+      | world r t sl fr => simp [Val.ty] at htp
+      | handle t i g => simp [Val.ty] at htp
+      | chan r cap q closed => simp [Val.ty] at htp
+      | unit => simp [Val.ty] at htp
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htp
+      | enum _ _ _ _ => simp [Val.ty] at htp
+      | enumStr _ _ _ => simp [Val.ty] at htp
+  | enumStrTag _ iha =>
+      refine unary_sound (iha hwf hstack) ?_
+        FuelOut.enumStrTag
+      intro va hva hwa
+      have hta := valWF_ty hwa
+      cases va with
+      | enumStr r tag p =>
+          exact Or.inl ⟨.int tag,
+            by simp [eval, hva],
+            valWF_nonclosure (by simp) rfl (Nat.zero_le _)⟩
+      | int n => simp [Val.ty] at hta
+      | bool b => simp [Val.ty] at hta
+      | vec r xs => simp [Val.ty] at hta
+      | str r t => simp [Val.ty] at hta
+      | forge r a b => simp [Val.ty] at hta
+      | map r es => simp [Val.ty] at hta
+      | set r xs => simp [Val.ty] at hta
+      | world r t sl fr => simp [Val.ty] at hta
+      | handle t i g => simp [Val.ty] at hta
+      | chan r cap q closed => simp [Val.ty] at hta
+      | unit => simp [Val.ty] at hta
+      | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hta
+      | enum _ _ _ _ => simp [Val.ty] at hta
+  | @enumStrProbe _ _ _ _ _ tag _ _ _ _ _ _ _ _ ihs iharm
+      ihwild =>
+      cases ihs hwf hstack with
+      | inr h => exact Or.inr (FuelOut.enumStrProbeS h)
+      | inl hs =>
+          obtain ⟨vs, hvs, hws⟩ := hs
+          have hts := valWF_ty hws
+          have hrs := valWF_region hws
+          cases vs with
+          | enumStr r t p =>
+              by_cases ht : t = tag
+              · subst ht
+                cases iharm
+                    (envWF_cons hwf
+                      (valWF_nonclosure (v := .str r p)
+                        (by simp) rfl hrs))
+                    (stackWF_cons_var (by simp [Ty.isFun])
+                      hstack) with
+                | inr h =>
+                    exact Or.inr
+                      (FuelOut.enumStrProbeArm hvs h)
+                | inl harm =>
+                    obtain ⟨v, hv, hw⟩ := harm
+                    exact Or.inl ⟨v,
+                      by simp [eval, hvs, hv],
+                      valWF_weaken hw
+                        (Nat.le_max_left _ _)⟩
+              · cases ihwild hwf hstack with
+                | inr h =>
+                    exact Or.inr
+                      (FuelOut.enumStrProbeWild hvs ht h)
+                | inl hwild =>
+                    obtain ⟨v, hv, hw⟩ := hwild
+                    exact Or.inl ⟨v,
+                      by simp [eval, hvs, ht, hv],
+                      valWF_weaken hw
+                        (Nat.le_max_right _ _)⟩
+          | int n => simp [Val.ty] at hts
+          | bool b => simp [Val.ty] at hts
+          | vec r xs => simp [Val.ty] at hts
+          | str r t => simp [Val.ty] at hts
+          | forge r a b => simp [Val.ty] at hts
+          | map r es => simp [Val.ty] at hts
+          | set r xs => simp [Val.ty] at hts
+          | world r t sl fr => simp [Val.ty] at hts
+          | handle t i g => simp [Val.ty] at hts
+          | chan r cap q closed => simp [Val.ty] at hts
+          | unit => simp [Val.ty] at hts
+          | closure _ _ _ _ _ _ _ _ _ _ =>
+              simp [Val.ty] at hts
+          | enum _ _ _ _ => simp [Val.ty] at hts
+  | ifE _ _ _ ihc iht ihe =>
+      cases ihc hwf hstack with
+      | inr h => exact Or.inr (FuelOut.ifC h)
+      | inl hc =>
+          obtain ⟨vc, hvc, hwc⟩ := hc
+          have htc := valWF_ty hwc
+          cases vc with
+          | bool b =>
+              cases b with
+              | true =>
+                  cases iht hwf hstack with
+                  | inr h => exact Or.inr (FuelOut.ifT hvc h)
+                  | inl ht =>
+                      obtain ⟨v, hv, hw⟩ := ht
+                      exact Or.inl ⟨v, by simp [eval, hvc, hv],
+                        valWF_weaken hw (Nat.le_max_left _ _)⟩
+              | false =>
+                  cases ihe hwf hstack with
+                  | inr h => exact Or.inr (FuelOut.ifE hvc h)
+                  | inl he =>
+                      obtain ⟨v, hv, hw⟩ := he
+                      exact Or.inl ⟨v, by simp [eval, hvc, hv],
+                        valWF_weaken hw (Nat.le_max_right _ _)⟩
+          | int n => simp [Val.ty] at htc
+          | vec r xs => simp [Val.ty] at htc
+          | str r s => simp [Val.ty] at htc
+          | forge r a b => simp [Val.ty] at htc
+          | map r entries => simp [Val.ty] at htc
+          | set r xs => simp [Val.ty] at htc
+          | unit => simp [Val.ty] at htc
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
+          | enum _ _ _ _ => simp [Val.ty] at htc
+          | enumStr _ _ _ => simp [Val.ty] at htc
+          | world _ _ _ _ => simp [Val.ty] at htc
+          | handle _ _ _ => simp [Val.ty] at htc
+          | chan _ _ _ _ => simp [Val.ty] at htc
+  | letIn _ _ iha ihb =>
+      cases iha hwf hstack with
+      | inr h => exact Or.inr (FuelOut.letA h)
+      | inl ha =>
+          obtain ⟨va, hva, hwa⟩ := ha
+          have hta := valWF_ty hwa
+          cases ihb (envWF_cons hwf hwa)
+              (stackWF_cons_var
+                (by rw [← hta]; exact val_ty_not_fun va)
+                hstack) with
+          | inr h => exact Or.inr (FuelOut.letB hva h)
+          | inl hb =>
+              obtain ⟨v, hv, hw⟩ := hb
+              exact Or.inl ⟨v, by simp [eval, hva, hv], hw⟩
+  | seq _ _ iha ihb =>
+      cases iha hwf hstack with
+      | inr h => exact Or.inr (FuelOut.seqL h)
+      | inl ha =>
+          obtain ⟨va, hva, _⟩ := ha
+          cases ihb hwf hstack with
+          | inr h => exact Or.inr (FuelOut.seqR hva h)
+          | inl hb =>
+              obtain ⟨v, hv, hw⟩ := hb
+              exact Or.inl ⟨v, by simp [eval, hva, hv], hw⟩
+  | capsule _ hle iha =>
+      cases iha hwf hstack with
+      | inr h => exact Or.inr (FuelOut.capsule h)
+      | inl ha =>
+          obtain ⟨v, hv, hw⟩ := ha
+          exact Or.inl ⟨v, by simpa [eval] using hv, hw⟩
+  | probe d ctx s l1 e1 l2 e2 w _ _ _ _ ihs ih1 ih2 ihw =>
+      cases ihs hwf hstack with
+      | inr h => exact Or.inr (FuelOut.probeS h)
+      | inl hs =>
+          obtain ⟨vs, hvs, hws⟩ := hs
+          have hts := valWF_ty hws
+          cases vs with
+          | int n =>
+              by_cases h1 : n = l1
+              · subst h1
+                cases ih1 hwf hstack with
+                | inr h => exact Or.inr (FuelOut.probe1 hvs h)
+                | inl h1' =>
+                    obtain ⟨v, hv, hw⟩ := h1'
+                    exact Or.inl ⟨v, by simp [eval, hvs, hv],
+                      valWF_weaken hw (Nat.le_trans (Nat.le_max_left _ _)
+                        (Nat.le_max_left _ _))⟩
+              · by_cases h2 : n = l2
+                · subst h2
+                  cases ih2 hwf hstack with
+                  | inr h =>
+                      exact Or.inr (FuelOut.probe2 hvs h1 h)
+                  | inl h2' =>
+                      obtain ⟨v, hv, hw⟩ := h2'
+                      exact Or.inl ⟨v,
+                        by simp [eval, hvs, h1, hv],
+                        valWF_weaken hw (Nat.le_trans
+                          (Nat.le_max_right _ _)
+                          (Nat.le_max_left _ _))⟩
+                · cases ihw hwf hstack with
+                  | inr h =>
+                      exact Or.inr (FuelOut.probeW hvs h1 h2 h)
+                  | inl hw =>
+                      obtain ⟨v, hv, hw⟩ := hw
+                      exact Or.inl ⟨v,
+                        by simp [eval, hvs, h1, h2, hv],
+                        valWF_weaken hw
+                          (Nat.le_max_right _ _)⟩
+          | bool b => simp [Val.ty] at hts
+          | vec r xs => simp [Val.ty] at hts
+          | str r s => simp [Val.ty] at hts
+          | forge r a b => simp [Val.ty] at hts
+          | map r entries => simp [Val.ty] at hts
+          | set r xs => simp [Val.ty] at hts
+          | unit => simp [Val.ty] at hts
+          | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at hts
+          | enum _ _ _ _ => simp [Val.ty] at hts
+          | enumStr _ _ _ => simp [Val.ty] at hts
+          | world _ _ _ _ => simp [Val.ty] at hts
+          | handle _ _ _ => simp [Val.ty] at hts
+          | chan _ _ _ _ => simp [Val.ty] at hts
+  | whileFuel d ctx wf c b _ _ ihc ihb =>
+      have aux : ∀ f : Nat,
+          SoundRes fuel d env stack (.whileFuel f c b) .unit 0 := by
+        intro f
+        induction f with
+        | zero =>
+            cases ihc hwf hstack with
+            | inr h => exact Or.inr (FuelOut.whileCond h)
+            | inl hc =>
+                obtain ⟨vc, hvc, hwc⟩ := hc
+                have htc := valWF_ty hwc
+                cases vc with
+                | bool bb =>
+                    cases bb with
+                    | false =>
+                        exact Or.inl ⟨.unit,
+                          by simp [eval, hvc], valWF_nonclosure (by simp) rfl
+                          (Nat.zero_le _)⟩
+                    | true =>
+                        exact Or.inr (FuelOut.whileZero hvc)
+                | int n => simp [Val.ty] at htc
+                | vec r xs => simp [Val.ty] at htc
+                | str r s => simp [Val.ty] at htc
+                | forge r a b => simp [Val.ty] at htc
+                | map r entries => simp [Val.ty] at htc
+                | set r xs => simp [Val.ty] at htc
+                | unit => simp [Val.ty] at htc
+                | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
+                | enum _ _ _ _ => simp [Val.ty] at htc
+                | enumStr _ _ _ => simp [Val.ty] at htc
+                | world _ _ _ _ => simp [Val.ty] at htc
+                | handle _ _ _ => simp [Val.ty] at htc
+                | chan _ _ _ _ => simp [Val.ty] at htc
+        | succ f ihf =>
+            cases ihc hwf hstack with
+            | inr h => exact Or.inr (FuelOut.whileCond h)
+            | inl hc =>
+                obtain ⟨vc, hvc, hwc⟩ := hc
+                have htc := valWF_ty hwc
+                cases vc with
+                | bool bb =>
+                    cases bb with
+                    | false =>
+                        exact Or.inl ⟨.unit,
+                          by simp [eval, hvc], valWF_nonclosure (by simp) rfl
+                          (Nat.zero_le _)⟩
+                    | true =>
+                        cases ihb hwf hstack with
+                        | inr h =>
+                            exact Or.inr
+                              (FuelOut.whileBody hvc h)
+                        | inl hb =>
+                            obtain ⟨vb, hvb, _⟩ := hb
+                            cases ihf with
+                            | inr h =>
+                                exact Or.inr
+                                  (FuelOut.whileSucc hvc hvb h)
+                            | inl hf =>
+                                obtain ⟨v, hv, hw⟩ := hf
+                                exact Or.inl ⟨v,
+                                  by simp [eval, hvc, hvb, hv],
+                                  hw⟩
+                | int n => simp [Val.ty] at htc
+                | vec r xs => simp [Val.ty] at htc
+                | str r s => simp [Val.ty] at htc
+                | forge r a b => simp [Val.ty] at htc
+                | map r entries => simp [Val.ty] at htc
+                | set r xs => simp [Val.ty] at htc
+                | unit => simp [Val.ty] at htc
+                | closure _ _ _ _ _ _ _ _ _ _ => simp [Val.ty] at htc
+                | enum _ _ _ _ => simp [Val.ty] at htc
+                | enumStr _ _ _ => simp [Val.ty] at htc
+                | world _ _ _ _ => simp [Val.ty] at htc
+                | handle _ _ _ => simp [Val.ty] at htc
+                | chan _ _ _ _ => simp [Val.ty] at htc
+      exact aux wf
+
+  | recCall harg hbody hmode hta iharg ihbody =>
+      cases iharg hwf hstack with
+      | inr h => exact Or.inr (FuelOut.recCallArg h)
+      | inl ha =>
+          obtain ⟨va, hva, hwa⟩ := ha
+          have hta' := valWF_ty hwa
+          have hra := valWF_region hwa
+          cases ihbody (envWF_cons_fun (envWF_cons hwf hwa))
+              (stackWF_recCall hbody hta hwf hstack) with
+          | inr h =>
+              exact Or.inr (FuelOut.recCallBody hva h)
+          | inl hb =>
+              obtain ⟨v, hv, hw⟩ := hb
+              exact Or.inl ⟨v, by simp [eval, hva, hv],
+                hw⟩
+  | recur hlook harg hle iharg =>
+      cases fuel with
+      | zero => exact Or.inr FuelOut.recurZero
+      | succ fuel =>
+          cases iharg hwf hstack with
+          | inr h => exact Or.inr (FuelOut.recurArg h)
+          | inl ha =>
+              obtain ⟨va, hva, hwa⟩ := ha
+              have hta' := valWF_ty hwa
+              have hra := valWF_region hwa
+              obtain ⟨fr, capCtx, hfr, hbody, henv, hcap⟩ :=
+                stackWF_elim hstack _ _ _ _ _ hlook
+              have htafun := val_ty_not_fun va
+              rw [hta'] at htafun
+              cases ihfuel fuel (Nat.lt_succ_self fuel)
+                  hbody
+                  (envWF_cons_fun
+                    (envWF_cons henv
+                      (valWF_weaken hwa hle)))
+                  (stackWF_recur_frame hbody htafun henv hcap
+                    (lookupFrame_name hfr))
+                  with
+              | inr h =>
+                  exact Or.inr
+                    (FuelOut.recurBody hva hfr h)
+              | inl hb =>
+                  obtain ⟨v, hv, hw⟩ := hb
+                  exact Or.inl ⟨v,
+                    by simp [eval, hva, hfr, hv], hw⟩
+
+  | lam hbody ihbody =>
+      rename_i d ctx ta tb ba bb x body
+      exact Or.inl
+        ⟨.closure d d x body env stack ta ba tb bb,
+          by simp [eval],
+          ValWF.closure hbody hwf hstack (Nat.le_refl d)⟩
+  | app hf ha hle ihf iha =>
+      cases fuel with
+      | zero => exact Or.inr FuelOut.appZero
+      | succ fuel =>
+          cases ihf hwf hstack with
+          | inr h => exact Or.inr (FuelOut.appF h)
+          | inl hf' =>
+              obtain ⟨vf, hvf, hwf'⟩ := hf'
+              have htf := valWF_ty hwf'
+              cases vf with
+              | closure region depth param body capEnv
+                  capStack ta' ba' tb' bb' =>
+                  injection htf with g1 g2 g3 g4
+                  subst g1; subst g2; subst g3; subst g4
+                  obtain ⟨capCtx, hbody, henv, hcap⟩ :=
+                    valWF_closure_elim hwf'
+                  cases iha hwf hstack with
+                  | inr h =>
+                      exact Or.inr (FuelOut.appArg hvf h)
+                  | inl ha' =>
+                      obtain ⟨va, hva, hwa⟩ := ha'
+                      cases ihfuel fuel
+                          (Nat.lt_succ_self fuel) hbody
+                          (envWF_cons henv
+                            (valWF_weaken hwa hle))
+                          (stackWF_cons_var
+                            (by
+                              have hnf := val_ty_not_fun va
+                              rwa [valWF_ty hwa] at hnf)
+                            hcap) with
+                      | inr h =>
+                          exact Or.inr
+                            (FuelOut.appBody hvf hva h)
+                      | inl hb =>
+                          obtain ⟨v, hv, hw⟩ := hb
+                          exact Or.inl ⟨v,
+                            by simp [eval, hvf, hva, hv], hw⟩
+              | int n => simp [Val.ty] at htf
+              | bool b => simp [Val.ty] at htf
+              | vec r xs => simp [Val.ty] at htf
+              | str r s => simp [Val.ty] at htf
+              | forge r a b => simp [Val.ty] at htf
+              | map r entries => simp [Val.ty] at htf
+              | set r xs => simp [Val.ty] at htf
+              | unit => simp [Val.ty] at htf
+              | world _ _ _ _ => simp [Val.ty] at htf
+              | handle _ _ _ => simp [Val.ty] at htf
+              | chan _ _ _ _ => simp [Val.ty] at htf
+              | enum _ _ _ _ => simp [Val.ty] at htf
+              | enumStr _ _ _ => simp [Val.ty] at htf
+  | echoScope hf hg ihf ihg =>
+      cases fuel with
+      | zero => exact Or.inr FuelOut.echoZero
+      | succ fuel =>
+          cases ihf hwf hstack with
+          | inr h => exact Or.inr (FuelOut.echoSpawnL h)
+          | inl hf' =>
+              obtain ⟨vf, hvf, hwf'⟩ := hf'
+              have htf := valWF_ty hwf'
+              cases vf with
+              | closure region1 depth1 param1 body1 capEnv1
+                  capStack1 ta1 ba1 tb1 bb1 =>
+                  injection htf with g1 g2 g3 g4
+                  subst g1; subst g2; subst g3; subst g4
+                  obtain ⟨capCtx1, hbody1, henv1, hcap1⟩ :=
+                    valWF_closure_elim hwf'
+                  cases ihg hwf hstack with
+                  | inr h =>
+                      exact Or.inr (FuelOut.echoSpawnR hvf h)
+                  | inl hg' =>
+                      obtain ⟨vg, hvg, hwg'⟩ := hg'
+                      have htg := valWF_ty hwg'
+                      cases vg with
+                      | closure region2 depth2 param2 body2
+                          capEnv2 capStack2 ta2 ba2 tb2 bb2 =>
+                          injection htg with g1 g2 g3 g4
+                          subst g1; subst g2; subst g3; subst g4
+                          obtain ⟨capCtx2, hbody2, henv2,
+                            hcap2⟩ :=
+                            valWF_closure_elim hwg'
+                          have hunit : ValWF Val.unit .unit 0 :=
+                            ValWF.nonclosure
+                              (by intro _ _ _ _ _ _ _ _ _ _ h
+                                  cases h)
+                              rfl (Nat.le_refl 0)
+                          cases ihfuel fuel
+                              (Nat.lt_succ_self fuel) hbody1
+                              (envWF_cons henv1 hunit)
+                              (stackWF_cons_var rfl hcap1) with
+                          | inr h =>
+                              exact Or.inr
+                                (FuelOut.echoJoinL hvf hvg h)
+                          | inl hb1 =>
+                              obtain ⟨v1, hv1, hw1⟩ := hb1
+                              have ht1 := valWF_ty hw1
+                              cases v1 with
+                              | int n =>
+                                  cases ihfuel fuel
+                                      (Nat.lt_succ_self fuel)
+                                      hbody2
+                                      (envWF_cons henv2 hunit)
+                                      (stackWF_cons_var rfl
+                                        hcap2) with
+                                  | inr h =>
+                                      exact Or.inr
+                                        (FuelOut.echoJoinR hvf
+                                          hvg hv1 h)
+                                  | inl hb2 =>
+                                      obtain ⟨v2, hv2, hw2⟩ :=
+                                        hb2
+                                      have ht2 := valWF_ty hw2
+                                      cases v2 with
+                                      | int m =>
+                                          exact Or.inl
+                                            ⟨.vec _ [n, m],
+                                              by simp [eval, hvf,
+                                                hvg, hv1, hv2],
+                                              ValWF.nonclosure
+                                                (by intro _ _ _ _ _ _ _ _ _ _ h; cases h)
+                                                rfl (Nat.le_refl _)⟩
+                                      | bool b =>
+                                          simp [Val.ty] at ht2
+                                      | vec r xs =>
+                                          simp [Val.ty] at ht2
+                                      | str r s =>
+                                          simp [Val.ty] at ht2
+                                      | forge r a b =>
+                                          simp [Val.ty] at ht2
+                                      | map r entries =>
+                                          simp [Val.ty] at ht2
+                                      | set r xs =>
+                                          simp [Val.ty] at ht2
+                                      | unit =>
+                                          simp [Val.ty] at ht2
+                                      | closure _ _ _ _ _ _ _ _
+                                          _ _ =>
+                                          simp [Val.ty] at ht2
+                                      | world _ _ _ _ =>
+                                          simp [Val.ty] at ht2
+                                      | handle _ _ _ =>
+                                          simp [Val.ty] at ht2
+                                          | chan _ _ _ _ =>
+                                          simp [Val.ty] at ht2
+                                      | enum _ _ _ _ =>
+                                          simp [Val.ty] at ht2
+                                      | enumStr _ _ _ =>
+                                          simp [Val.ty] at ht2
+                              | bool b => simp [Val.ty] at ht1
+                              | vec r xs => simp [Val.ty] at ht1
+                              | str r s => simp [Val.ty] at ht1
+                              | forge r a b =>
+                                  simp [Val.ty] at ht1
+                              | map r entries =>
+                                  simp [Val.ty] at ht1
+                              | set r xs =>
+                                  simp [Val.ty] at ht1
+                              | unit => simp [Val.ty] at ht1
+                              | closure _ _ _ _ _ _ _ _ _ _ =>
+                                  simp [Val.ty] at ht1
+                              | enum _ _ _ _ =>
+                                  simp [Val.ty] at ht1
+                              | enumStr _ _ _ =>
+                                  simp [Val.ty] at ht1
+                              | world _ _ _ _ =>
+                                  simp [Val.ty] at ht1
+                              | handle _ _ _ =>
+                                  simp [Val.ty] at ht1
+                                  | chan _ _ _ _ =>
+                                  simp [Val.ty] at ht1
+                      | int n => simp [Val.ty] at htg
+                      | bool b => simp [Val.ty] at htg
+                      | vec r xs => simp [Val.ty] at htg
+                      | str r s => simp [Val.ty] at htg
+                      | forge r a b => simp [Val.ty] at htg
+                      | map r entries => simp [Val.ty] at htg
+                      | set r xs => simp [Val.ty] at htg
+                      | unit => simp [Val.ty] at htg
+                      | world _ _ _ _ => simp [Val.ty] at htg
+                      | handle _ _ _ => simp [Val.ty] at htg
+                      | chan _ _ _ _ => simp [Val.ty] at htg
+                      | enum _ _ _ _ => simp [Val.ty] at htg
+                      | enumStr _ _ _ => simp [Val.ty] at htg
+              | int n => simp [Val.ty] at htf
+              | bool b => simp [Val.ty] at htf
+              | vec r xs => simp [Val.ty] at htf
+              | str r s => simp [Val.ty] at htf
+              | forge r a b => simp [Val.ty] at htf
+              | map r entries => simp [Val.ty] at htf
+              | set r xs => simp [Val.ty] at htf
+              | unit => simp [Val.ty] at htf
+              | world _ _ _ _ => simp [Val.ty] at htf
+              | handle _ _ _ => simp [Val.ty] at htf
+              | chan _ _ _ _ => simp [Val.ty] at htf
+              | enum _ _ _ _ => simp [Val.ty] at htf
+              | enumStr _ _ _ => simp [Val.ty] at htf
+  | echoCancelJoin hf hg ihf ihg =>
+      cases fuel with
+      | zero => exact Or.inr FuelOut.echoCancelZero
+      | succ fuel =>
+          cases ihf hwf hstack with
+          | inr h => exact Or.inr (FuelOut.echoCancelSpawnL h)
+          | inl hf' =>
+              obtain ⟨vf, hvf, hwf'⟩ := hf'
+              have htf := valWF_ty hwf'
+              cases vf with
+              | closure region1 depth1 param1 body1 capEnv1
+                  capStack1 ta1 ba1 tb1 bb1 =>
+                  injection htf with g1 g2 g3 g4
+                  subst g1; subst g2; subst g3; subst g4
+                  obtain ⟨capCtx1, hbody1, henv1, hcap1⟩ :=
+                    valWF_closure_elim hwf'
+                  cases ihg hwf hstack with
+                  | inr h =>
+                      exact Or.inr (FuelOut.echoCancelSpawnR hvf h)
+                  | inl hg' =>
+                      obtain ⟨vg, hvg, hwg'⟩ := hg'
+                      have htg := valWF_ty hwg'
+                      cases vg with
+                      | closure region2 depth2 param2 body2
+                          capEnv2 capStack2 ta2 ba2 tb2 bb2 =>
+                          injection htg with g1 g2 g3 g4
+                          subst g1; subst g2; subst g3; subst g4
+                          obtain ⟨capCtx2, hbody2, henv2,
+                            hcap2⟩ :=
+                            valWF_closure_elim hwg'
+                          have hunit :
+                              ValWF (Val.int 1) .int 0 :=
+                            ValWF.nonclosure
+                              (by intro _ _ _ _ _ _ _ _ _ _ h
+                                  cases h)
+                              rfl (Nat.le_refl 0)
+                          cases ihfuel fuel
+                              (Nat.lt_succ_self fuel) hbody1
+                              (envWF_cons henv1 hunit)
+                              (stackWF_cons_var rfl hcap1) with
+                          | inr h =>
+                              exact Or.inr
+                                (FuelOut.echoCancelJoinL hvf hvg h)
+                          | inl hb1 =>
+                              obtain ⟨v1, hv1, hw1⟩ := hb1
+                              have ht1 := valWF_ty hw1
+                              cases v1 with
+                              | int n =>
+                                  cases ihfuel fuel
+                                      (Nat.lt_succ_self fuel)
+                                      hbody2
+                                      (envWF_cons henv2 hunit)
+                                      (stackWF_cons_var rfl
+                                        hcap2) with
+                                  | inr h =>
+                                      exact Or.inr
+                                        (FuelOut.echoCancelJoinR hvf
+                                          hvg hv1 h)
+                                  | inl hb2 =>
+                                      obtain ⟨v2, hv2, hw2⟩ :=
+                                        hb2
+                                      have ht2 := valWF_ty hw2
+                                      cases v2 with
+                                      | int m =>
+                                          exact Or.inl
+                                            ⟨.vec _ [n, m],
+                                              by simp [eval, hvf,
+                                                hvg, hv1, hv2],
+                                              ValWF.nonclosure
+                                                (by intro _ _ _ _ _ _ _ _ _ _ h; cases h)
+                                                rfl (Nat.le_refl _)⟩
+                                      | bool b =>
+                                          simp [Val.ty] at ht2
+                                      | vec r xs =>
+                                          simp [Val.ty] at ht2
+                                      | str r s =>
+                                          simp [Val.ty] at ht2
+                                      | forge r a b =>
+                                          simp [Val.ty] at ht2
+                                      | map r entries =>
+                                          simp [Val.ty] at ht2
+                                      | set r xs =>
+                                          simp [Val.ty] at ht2
+                                      | unit =>
+                                          simp [Val.ty] at ht2
+                                      | closure _ _ _ _ _ _ _ _
+                                          _ _ =>
+                                          simp [Val.ty] at ht2
+                                      | world _ _ _ _ =>
+                                          simp [Val.ty] at ht2
+                                      | handle _ _ _ =>
+                                          simp [Val.ty] at ht2
+                                          | chan _ _ _ _ =>
+                                          simp [Val.ty] at ht2
+                                      | enum _ _ _ _ =>
+                                          simp [Val.ty] at ht2
+                                      | enumStr _ _ _ =>
+                                          simp [Val.ty] at ht2
+                              | bool b => simp [Val.ty] at ht1
+                              | vec r xs => simp [Val.ty] at ht1
+                              | str r s => simp [Val.ty] at ht1
+                              | forge r a b =>
+                                  simp [Val.ty] at ht1
+                              | map r entries =>
+                                  simp [Val.ty] at ht1
+                              | set r xs =>
+                                  simp [Val.ty] at ht1
+                              | unit => simp [Val.ty] at ht1
+                              | closure _ _ _ _ _ _ _ _ _ _ =>
+                                  simp [Val.ty] at ht1
+                              | enum _ _ _ _ =>
+                                  simp [Val.ty] at ht1
+                              | enumStr _ _ _ =>
+                                  simp [Val.ty] at ht1
+                              | world _ _ _ _ =>
+                                  simp [Val.ty] at ht1
+                              | handle _ _ _ =>
+                                  simp [Val.ty] at ht1
+                                  | chan _ _ _ _ =>
+                                  simp [Val.ty] at ht1
+                      | int n => simp [Val.ty] at htg
+                      | bool b => simp [Val.ty] at htg
+                      | vec r xs => simp [Val.ty] at htg
+                      | str r s => simp [Val.ty] at htg
+                      | forge r a b => simp [Val.ty] at htg
+                      | map r entries => simp [Val.ty] at htg
+                      | set r xs => simp [Val.ty] at htg
+                      | unit => simp [Val.ty] at htg
+                      | world _ _ _ _ => simp [Val.ty] at htg
+                      | handle _ _ _ => simp [Val.ty] at htg
+                      | chan _ _ _ _ => simp [Val.ty] at htg
+                      | enum _ _ _ _ => simp [Val.ty] at htg
+                      | enumStr _ _ _ => simp [Val.ty] at htg
+              | int n => simp [Val.ty] at htf
+              | bool b => simp [Val.ty] at htf
+              | vec r xs => simp [Val.ty] at htf
+              | str r s => simp [Val.ty] at htf
+              | forge r a b => simp [Val.ty] at htf
+              | map r entries => simp [Val.ty] at htf
+              | set r xs => simp [Val.ty] at htf
+              | unit => simp [Val.ty] at htf
+              | world _ _ _ _ => simp [Val.ty] at htf
+              | handle _ _ _ => simp [Val.ty] at htf
+              | chan _ _ _ _ => simp [Val.ty] at htf
+              | enum _ _ _ _ => simp [Val.ty] at htf
+              | enumStr _ _ _ => simp [Val.ty] at htf
+
+/-- Unconditional progress for the fuel-free fragment
+    (everything except `whileFuel`, calls and
+    application): fuel
+    exhaustion is the only failure mode, and it cannot
+    occur here, at any recursion fuel. -/
+theorem soundness_whileFree {fuel d : Nat} {ctx : Ctx}
+    {env : Env} {stack : Stack}
+    {e : Expr} {ty : Ty} {bound : Nat}
+    (ht : Typed d ctx e ty bound) (hwf : EnvWF ctx env)
+    (hstack : StackWF ctx stack)
+    (hfree : whileFree e = true) :
+    ∃ v, eval fuel d env stack e = some v ∧ v.ty = ty ∧
+      v.region ≤ bound := by
+  cases soundness fuel ht hwf hstack with
+  | inl h =>
+      obtain ⟨v, hv, hw⟩ := h
+      exact ⟨v, hv, valWF_ty hw, valWF_region hw⟩
+  | inr h =>
+      have := fuelOut_contains_while h
+      rw [hfree] at this
+      cases this
+
+/-- Probe is first-match: when the scrutinee equals the
+    first literal, later arms are not taken, even if the
+    second literal is the same. -/
+theorem probe_first_match {fuel d : Nat} {env : Env}
+    {stack : Stack}
+    {s e1 e2 w : Expr} {l1 l2 : Int}
+    (hs : eval fuel d env stack s = some (.int l1)) :
+    eval fuel d env stack (.probe s l1 e1 l2 e2 w) =
+      eval fuel d env stack e1 := by
+  simp [eval, hs]
+
+/-- Probe wildcard: a scrutinee matching no literal arm
+    takes the wildcard arm. -/
+theorem probe_wildcard {fuel d : Nat} {env : Env}
+    {stack : Stack}
+    {s e1 e2 w : Expr} {l1 l2 n : Int}
+    (hs : eval fuel d env stack s = some (.int n))
+    (h1 : n ≠ l1) (h2 : n ≠ l2) :
+    eval fuel d env stack (.probe s l1 e1 l2 e2 w) =
+      eval fuel d env stack w := by
+  simp [eval, hs, h1, h2]
+
+/-- A while whose condition stays true exhausts any fuel:
+    evaluation is `none` (fuel out), which is exactly why
+    soundness makes no termination claim. -/
+theorem while_true_exhausts {fuel d : Nat} {env : Env}
+    {stack : Stack}
+    {c b : Expr} {v : Val}
+    (hc : eval fuel d env stack c = some (.bool true))
+    (hb : eval fuel d env stack b = some v) (f : Nat) :
+    eval fuel d env stack (.whileFuel f c b) = none := by
+  induction f with
+  | zero => simp [eval, hc]
+  | succ f ih => simp [eval, hc, hb, ih]
+
+/-- Capsule escape (XP3009), mechanized: a well-typed capsule
+    block at depth `d` never returns an aggregate allocated
+    inside it (region `d + 1`); the result region is at most
+    `d`, or evaluation exhausts while fuel inside.  Scalars
+    (region 0) and outer aggregates cross. -/
+theorem capsule_no_escape {fuel d : Nat} {ctx : Ctx}
+    {env : Env} {stack : Stack}
+    {a : Expr} {ty : Ty} {bound : Nat}
+    (ht : Typed d ctx (.capsule a) ty bound)
+    (hwf : EnvWF ctx env)
+    (hstack : StackWF ctx stack) :
+    (∃ v, eval fuel d env stack (.capsule a) = some v ∧
+        v.region ≤ d) ∨
+      FuelOut fuel d env stack (.capsule a) := by
+  cases ht with
+  | capsule hbody hle =>
+      cases soundness fuel (Typed.capsule hbody hle) hwf
+          hstack with
+      | inr h => exact Or.inr h
+      | inl h =>
+          obtain ⟨v, hv, hw⟩ := h
+          exact Or.inl ⟨v, hv, Nat.le_trans (valWF_region hw) hle⟩
+
+/-- A fresh aggregate inside a capsule cannot be the capsule's
+    result: the typing rule rejects it, because its bound
+    `d + 1` is not `≤ d`. -/
+theorem capsule_fresh_rejected (d : Nat) (ctx : Ctx) (xs : List Int)
+    (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.vecLit xs)) .vec bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+theorem capsule_fresh_str_rejected (d : Nat) (ctx : Ctx)
+    (s : String) (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.strLit s)) .str bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+theorem capsule_fresh_rec_rejected (d : Nat) (ctx : Ctx)
+    (a b : Expr) (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.recLit a b)) .forge bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- A borrowed call cannot return a deeper region than the
+    call site: the result bound is at most the call depth.
+    This is the typing-rule half of the borrow-return
+    origin rule; `own` has no such bound. -/
+theorem capsule_fresh_map_rejected (d : Nat) (ctx : Ctx)
+    (entries : List (String × Int)) (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.mapLit entries)) .map bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- Map set-then-get, concretely: the stored value is read
+    back, and a missing key yields the default. -/
+theorem map_set_get_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.mapGetOr
+          (.mapSet (.mapLit []) (.strLit "a") (.litInt 7))
+          (.strLit "a") (.litInt 0)) =
+      some (.int 7) ∧
+    eval fuel 0 [] []
+        (.mapGetOr (.mapLit [("a", 7)])
+          (.strLit "b") (.litInt 0)) =
+      some (.int 0) := by
+  constructor <;> simp [eval, mapSetEntries, mapLookup]
+
+/-- Map remove, concretely: the removed key reads the
+    default, the other key keeps its value, and
+    removing an absent key changes nothing. -/
+theorem map_remove_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.mapGetOr
+          (.mapRemove (.mapLit [("a", 7), ("b", 9)])
+            (.strLit "a"))
+          (.strLit "a") (.litInt 0)) =
+      some (.int 0) ∧
+    eval fuel 0 [] []
+        (.mapGetOr
+          (.mapRemove (.mapLit [("a", 7), ("b", 9)])
+            (.strLit "a"))
+          (.strLit "b") (.litInt 0)) =
+      some (.int 9) ∧
+    eval fuel 0 [] []
+        (.mapHas
+          (.mapRemove (.mapLit [("a", 7)]) (.strLit "z"))
+          (.strLit "a")) =
+      some (.bool true) := by
+  refine ⟨?_, ?_, ?_⟩ <;>
+    simp [eval, mapRemoveEntries, mapLookup]
+
+/-- Vec set-then-get, concretely: the stored element is
+    read back, an untouched index keeps its element, and
+    an out-of-bounds index yields the default. -/
+theorem vec_set_get_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.vecGetOr
+          (.vecSet (.vecLit [10, 20]) (.litInt 1) (.litInt 99))
+          (.litInt 1) (.litInt 0)) =
+      some (.int 99) ∧
+    eval fuel 0 [] []
+        (.vecGetOr
+          (.vecSet (.vecLit [10, 20]) (.litInt 1) (.litInt 99))
+          (.litInt 0) (.litInt 0)) =
+      some (.int 10) ∧
+    eval fuel 0 [] []
+        (.vecGetOr (.vecLit [10, 20]) (.litInt 5)
+          (.litInt 7)) =
+      some (.int 7) := by
+  refine ⟨?_, ?_, ?_⟩ <;>
+    simp [eval, vecLookup, vecSetAt]
+
+theorem capsule_fresh_set_rejected (d : Nat) (ctx : Ctx)
+    (xs : List Int) (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.setLit xs)) .set bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- Set add/has/remove, concretely: a duplicate add is
+    absorbed (the literal normalises), has sees the added
+    element, and remove drops it while keeping the rest. -/
+theorem set_add_has_remove_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.setHas (.setAdd (.setLit [5, 5, 9]) (.litInt 7))
+          (.litInt 7)) =
+      some (.bool true) ∧
+    eval fuel 0 [] []
+        (.len (.setLit [5, 5, 9])) =
+      some (.int 2) ∧
+    eval fuel 0 [] []
+        (.setHas (.setRemove (.setLit [5, 9]) (.litInt 5))
+          (.litInt 5)) =
+      some (.bool false) ∧
+    eval fuel 0 [] []
+        (.setHas (.setRemove (.setLit [5, 9]) (.litInt 5))
+          (.litInt 9)) =
+      some (.bool true) := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;>
+    simp [eval, setNorm, setInsert, setMem, setErase]
+
+/-- A fresh world inside a capsule cannot be the
+    capsule's result (bound `d + 1` is not `≤ d`); its
+    handle, region 0, could cross — the world cannot. -/
+theorem capsule_fresh_world_rejected (d : Nat) (ctx : Ctx)
+    (tag bound : Nat) :
+    ¬ Typed d ctx (.capsule (.worldNew tag)) .world bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- World add/get/remove/re-add, concretely: the issued
+    handle reads the stored value, after remove and
+    re-add (slot reused) the old handle yields the
+    default — never the new occupant — and the new
+    handle reads it. -/
+theorem world_handle_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.letIn "w" (.worldNew 7)
+          (.letIn "h" (.worldNextHandle (.var "w"))
+            (.letIn "w1" (.worldAdd (.var "w") (.litInt 42))
+              (.worldGetOr (.var "w1") (.var "h")
+                (.litInt 0))))) =
+      some (.int 42) ∧
+    eval fuel 0 [] []
+        (.letIn "w" (.worldNew 7)
+          (.letIn "h" (.worldNextHandle (.var "w"))
+            (.letIn "w1" (.worldAdd (.var "w") (.litInt 42))
+              (.letIn "w2"
+                (.worldRemove (.var "w1") (.var "h"))
+                (.letIn "h2" (.worldNextHandle (.var "w2"))
+                  (.letIn "w3"
+                    (.worldAdd (.var "w2") (.litInt 99))
+                    (.add
+                      (.worldGetOr (.var "w3") (.var "h")
+                        (.litInt 0))
+                      (.worldGetOr (.var "w3") (.var "h2")
+                        (.litInt 0))))))))) =
+      some (.int 99) := by
+  constructor <;>
+    simp [eval, lookupVal, worldAddSlots,
+      worldRemoveSlots, worldNextHandle, slotGet, slotGen]
+
+/-- A fresh channel inside a capsule cannot be the
+    capsule's result (bound `d + 1` is not `≤ d`). -/
+theorem capsule_fresh_chan_rejected (d : Nat) (ctx : Ctx)
+    (cap bound : Nat) :
+    ¬ Typed d ctx (.capsule (.chanNew cap)) .chan bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- Channel send/close/drain, concretely: two sends
+    queue in order, close keeps them, receives drain
+    7 then 9 (FIFO), a drained closed channel yields
+    the default, and a send after close (or into a
+    full channel) changes nothing in the total form. -/
+theorem chan_send_close_drain_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.letIn "c"
+          (.chanClose
+            (.chanSend
+              (.chanSend (.chanNew 2) (.litInt 7))
+              (.litInt 9)))
+          (.add
+            (.chanHeadOr (.var "c") (.litInt (-1)))
+            (.chanHeadOr (.chanPop (.var "c"))
+              (.litInt (-1))))) =
+      some (.int 16) ∧
+    eval fuel 0 [] []
+        (.chanHeadOr
+          (.chanPop
+            (.chanPop
+              (.chanClose
+                (.chanSend
+                  (.chanSend (.chanNew 2) (.litInt 7))
+                  (.litInt 9)))))
+          (.litInt (-1))) =
+      some (.int (-1)) ∧
+    eval fuel 0 [] []
+        (.len
+          (.chanSend
+            (.chanClose
+              (.chanSend (.chanNew 2) (.litInt 7)))
+            (.litInt 9))) =
+      some (.int 1) ∧
+    eval fuel 0 [] []
+        (.len
+          (.chanSend
+            (.chanSend
+              (.chanSend (.chanNew 2) (.litInt 7))
+              (.litInt 9))
+            (.litInt 11))) =
+      some (.int 2) := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;>
+    simp [eval, lookupVal, chanSendQ]
+
+theorem capsule_fresh_enum_rejected (d : Nat) (ctx : Ctx)
+    (tag : Nat) (payload flag : Expr) (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.enumLit tag payload flag))
+        .enum bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- Enum probe, concretely: a tag match binds both
+    payloads (the multi-field variant shape — the arm
+    adds 1 only when the bool payload is set), a
+    different tag takes the wildcard, and the tag reads
+    back as a scalar. -/
+theorem enum_probe_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.enumProbe
+          (.enumLit 1 (.litInt 41) (.litBool true)) 1
+          "v" "ok"
+          (.ifE (.var "ok")
+            (.add (.var "v") (.litInt 1)) (.var "v"))
+          (.litInt 0)) =
+      some (.int 42) ∧
+    eval fuel 0 [] []
+        (.enumProbe
+          (.enumLit 1 (.litInt 41) (.litBool false)) 1
+          "v" "ok"
+          (.ifE (.var "ok")
+            (.add (.var "v") (.litInt 1)) (.var "v"))
+          (.litInt 0)) =
+      some (.int 41) ∧
+    eval fuel 0 [] []
+        (.enumProbe
+          (.enumLit 0 (.litInt 41) (.litBool true)) 1
+          "v" "ok"
+          (.ifE (.var "ok")
+            (.add (.var "v") (.litInt 1)) (.var "v"))
+          (.litInt 0)) =
+      some (.int 0) ∧
+    eval fuel 0 [] []
+        (.enumTag
+          (.enumLit 1 (.litInt 41) (.litBool true))) =
+      some (.int 1) := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> simp [eval, lookupVal]
+
+/-- A fresh str-payload enum inside a capsule cannot be
+    the capsule's result (XP3009 for the str variant). -/
+theorem capsule_fresh_enumStr_rejected (d : Nat) (ctx : Ctx)
+    (tag : Nat) (payload : Expr) (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.enumStrLit tag payload))
+        .enumStr bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- Str-payload probe, concretely: a tag match binds the
+    payload string (the arm concatenates it), a different
+    tag takes the wildcard, the tag reads back as a
+    scalar, and the bound payload carries the enum's
+    region (depth 2 here), not region 0 — the payload
+    lives in the variant's allocation. -/
+theorem enumStr_probe_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.enumStrProbe
+          (.enumStrLit 1 (.strLit "hi")) 1 "s"
+          (.concat (.var "s") (.strLit "!"))
+          (.strLit "wild")) =
+      some (.str 0 "hi!") ∧
+    eval fuel 0 [] []
+        (.enumStrProbe
+          (.enumStrLit 0 (.strLit "hi")) 1 "s"
+          (.concat (.var "s") (.strLit "!"))
+          (.strLit "wild")) =
+      some (.str 0 "wild") ∧
+    eval fuel 0 [] []
+        (.enumStrTag
+          (.enumStrLit 1 (.strLit "hi"))) =
+      some (.int 1) ∧
+    eval fuel 2 [] []
+        (.enumStrProbe
+          (.enumStrLit 1 (.strLit "hi")) 1 "s"
+          (.var "s") (.strLit "wild")) =
+      some (.str 2 "hi") := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> simp [eval, lookupVal]
+
+/-- Two-arm enum probe, concretely: the first arm
+    binds both payloads, the second arm runs when only
+    its tag matches, neither tag takes the wildcard,
+    and a duplicated tag takes the first arm
+    (first-match semantics). -/
+theorem enum_probe2_example (fuel : Nat) :
+    eval fuel 0 [] []
+        (.enumProbe2
+          (.enumLit 1 (.litInt 41) (.litBool true))
+          1 "v" "ok"
+          (.ifE (.var "ok")
+            (.add (.var "v") (.litInt 1)) (.var "v"))
+          2 "w" "ok2"
+          (.add (.var "w") (.litInt 100))
+          (.litInt 0)) =
+      some (.int 42) ∧
+    eval fuel 0 [] []
+        (.enumProbe2
+          (.enumLit 2 (.litInt 41) (.litBool true))
+          1 "v" "ok"
+          (.add (.var "v") (.litInt 1))
+          2 "w" "ok2"
+          (.add (.var "w") (.litInt 100))
+          (.litInt 0)) =
+      some (.int 141) ∧
+    eval fuel 0 [] []
+        (.enumProbe2
+          (.enumLit 7 (.litInt 41) (.litBool true))
+          1 "v" "ok"
+          (.add (.var "v") (.litInt 1))
+          2 "w" "ok2"
+          (.add (.var "w") (.litInt 100))
+          (.litInt 0)) =
+      some (.int 0) ∧
+    eval fuel 0 [] []
+        (.enumProbe2
+          (.enumLit 1 (.litInt 41) (.litBool true))
+          1 "v" "ok"
+          (.add (.var "v") (.litInt 1))
+          1 "w" "ok2"
+          (.add (.var "w") (.litInt 100))
+          (.litInt 0)) =
+      some (.int 42) := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> simp [eval, lookupVal]
+
+theorem ref_call_bound {d : Nat} {ctx : Ctx} {mode : Mode}
+    {f x : String} {body arg : Expr} {ty : Ty}
+    {bound : Nat}
+    (ht : Typed d ctx (.recCall mode f x body arg) ty bound)
+    (hmode : mode ≠ .own) : bound ≤ d := by
+  cases ht with
+  | recCall _ _ hmode' _ =>
+      cases hmode' with
+      | inl h => exact absurd h hmode
+      | inr h => exact h
+
+/-- A call returning a fresh aggregate inside a capsule is
+    rejected for the same reason a fresh literal is: the
+    body allocates at capsule depth, so its bound is
+    `d + 1`, not `≤ d`.  Calls do not smuggle aggregates
+    out of capsules. -/
+theorem capsule_call_fresh_rejected (d : Nat) (ctx : Ctx)
+    (mode : Mode) (f x : String) (xs : List Int)
+    (arg : Expr) (bound : Nat) :
+    ¬ Typed d ctx
+        (.capsule (.recCall mode f x (.vecLit xs) arg))
+        .vec bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody with
+      | recCall _ hbody' _ _ =>
+          cases hbody'
+          exact Nat.not_succ_le_self d hle
+
+/-- Capture does not smuggle either: a pulse defined inside
+    a capsule capturing a capsule-depth binding and
+    returning it is rejected, because the captured binding
+    keeps its region bound in the body's context. -/
+theorem capsule_capture_rejected (d : Nat)
+    (mode : Mode) (bound : Nat) :
+    ¬ Typed d [("y", .vec, d + 1)]
+        (.capsule (.recCall mode "f" "x" (.var "y")
+          (.litInt 0))) .vec bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody with
+      | recCall _ hbody' _ _ =>
+          cases hbody' with
+          | var hlook _ =>
+              simp [lookupCtx] at hlook
+              obtain ⟨-, rfl⟩ := hlook
+              exact Nat.not_succ_le_self d hle
+
+/-- Lexical capture, concretely: the body reads the
+    captured `y` (snapshot environment) and its parameter. -/
+theorem call_capture_example (fuel : Nat) :
+    eval fuel 0 [("y", .int 10)] []
+        (.recCall .own "f" "x"
+          (.add (.var "x") (.var "y")) (.litInt 5)) =
+      some (.int 15) := by
+  simp [eval, lookupVal]
+
+/-- Recursion with no fuel is fuel exhaustion, not getting
+    stuck: evaluation is `none` and `FuelOut` holds. -/
+theorem recur_zero_fuel {d : Nat} {env : Env}
+    {stack : Stack} {f : String} {arg : Expr} :
+    eval 0 d env stack (.recur f arg) = none ∧
+      FuelOut 0 d env stack (.recur f arg) :=
+  ⟨by simp [eval], FuelOut.recurZero⟩
+
+/-- A closure created inside a capsule cannot be the
+    capsule's result: its bound is the capsule depth
+    `d + 1`, not `≤ d` (XP3009 for closures). -/
+theorem capsule_closure_rejected (d : Nat) (ctx : Ctx)
+    (ta tb : Ty) (ba bb : Nat) (x : String) (body : Expr)
+    (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.lam ta ba tb bb x body))
+        (.closure ta ba tb bb) bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- First-class closure, concretely: a let-bound closure
+    capturing `y` by snapshot is applied through its
+    binding. -/
+theorem closure_capture_example :
+    eval 1 0 [("y", .int 10)] []
+        (.letIn "f"
+          (.lam .int 0 .int 0 "x"
+            (.add (.var "x") (.var "y")))
+          (.app (.var "f") (.litInt 5))) =
+      some (.int 15) := by
+  simp [eval, lookupVal]
+
+/-- Higher-order application, concretely: a closure is
+    passed as an argument to another closure and applied
+    there. -/
+theorem closure_higher_order_example :
+    eval 2 0 [] []
+        (.app
+          (.lam (.closure .int 0 .int 0) 0 .int 0 "g"
+            (.app (.var "g") (.litInt 3)))
+          (.lam .int 0 .int 0 "x"
+            (.add (.var "x") (.litInt 4)))) =
+      some (.int 7) := by
+  simp [eval, lookupVal]
+
+/-- Application with no fuel is fuel exhaustion, not
+    getting stuck. -/
+theorem app_zero_fuel {d : Nat} {env : Env}
+    {stack : Stack} {f a : Expr} :
+    eval 0 d env stack (.app f a) = none ∧
+      FuelOut 0 d env stack (.app f a) :=
+  ⟨by simp [eval], FuelOut.appZero⟩
+
+/-- Echo nursery, concretely: children join in spawn
+    order — first child's result first — and the joined
+    vector lives at the scope depth. -/
+theorem echo_scope_join_order_example :
+    eval 1 0 [] []
+        (.echoScope
+          (.lam .unit 0 .int 0 "u" (.litInt 1))
+          (.lam .unit 0 .int 0 "u" (.litInt 2))) =
+      some (.vec 0 [1, 2]) := by
+  simp [eval]
+
+/-- A joined Echo result vector allocated inside a capsule
+    cannot be the capsule's result (XP3009): its bound is
+    the capsule depth `d + 1`, not `≤ d`.  Children do not
+    smuggle their joined results out of a capsule. -/
+theorem capsule_echo_rejected (d : Nat) (ctx : Ctx)
+    (f g : Expr) (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.echoScope f g)) .vec bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- Echo join with no fuel is fuel exhaustion, not getting
+    stuck. -/
+theorem echo_zero_fuel {d : Nat} {env : Env}
+    {stack : Stack} {f g : Expr} :
+    eval 0 d env stack (.echoScope f g) = none ∧
+      FuelOut 0 d env stack (.echoScope f g) :=
+  ⟨by simp [eval], FuelOut.echoZero⟩
+
+/-- Echo cancellation, concretely: both children observe
+    the cancelled token `1` (not a unit, not `0`), and
+    their results still join in spawn order — the
+    surface `echo_scope_cancel_join` contract, where a
+    child polling `echo_cancelled(token)` returns its
+    cancellation result. -/
+theorem echo_cancel_join_token_example :
+    eval 1 0 [] []
+        (.echoCancelJoin
+          (.lam .int 0 .int 0 "token"
+            (.add (.var "token") (.litInt 6)))
+          (.lam .int 0 .int 0 "token"
+            (.add (.var "token") (.litInt 7)))) =
+      some (.vec 0 [7, 8]) := by
+  simp [eval, lookupVal]
+
+/-- Token delivery, generally: a cancel-join's result is
+    exactly the two child bodies evaluated at the
+    cancelled token `1`, in spawn order, at the scope
+    depth — cancellation changes what children observe,
+    never the join order or where results live. -/
+theorem echo_cancel_join_token_delivery
+    {fuel d : Nat} {env : Env} {stack : Stack}
+    {f g : Expr}
+    {region1 depth1 : Nat} {param1 : String}
+    {body1 : Expr} {capEnv1 : Env} {capStack1 : Stack}
+    {ta1 : Ty} {ba1 : Nat} {tb1 : Ty} {bb1 : Nat}
+    {region2 depth2 : Nat} {param2 : String}
+    {body2 : Expr} {capEnv2 : Env} {capStack2 : Stack}
+    {ta2 : Ty} {ba2 : Nat} {tb2 : Ty} {bb2 : Nat}
+    {n m : Int}
+    (hf : eval (fuel + 1) d env stack f =
+      some (.closure region1 depth1 param1 body1 capEnv1
+        capStack1 ta1 ba1 tb1 bb1))
+    (hg : eval (fuel + 1) d env stack g =
+      some (.closure region2 depth2 param2 body2 capEnv2
+        capStack2 ta2 ba2 tb2 bb2))
+    (h1 : eval fuel depth1
+        ((param1, .int 1) :: capEnv1) capStack1 body1 =
+      some (.int n))
+    (h2 : eval fuel depth2
+        ((param2, .int 1) :: capEnv2) capStack2 body2 =
+      some (.int m)) :
+    eval (fuel + 1) d env stack (.echoCancelJoin f g) =
+      some (.vec d [n, m]) := by
+  simp [eval, hf, hg, h1, h2]
+
+/-- A cancel-joined Echo result vector allocated inside a
+    capsule cannot be the capsule's result (XP3009),
+    same as the plain join. -/
+theorem capsule_echo_cancel_rejected (d : Nat) (ctx : Ctx)
+    (f g : Expr) (bound : Nat) :
+    ¬ Typed d ctx (.capsule (.echoCancelJoin f g))
+      .vec bound := by
+  intro ht
+  cases ht with
+  | capsule hbody hle =>
+      cases hbody
+      exact Nat.not_succ_le_self d hle
+
+/-- Echo cancel-join with no fuel is fuel exhaustion, not
+    getting stuck. -/
+theorem echo_cancel_zero_fuel {d : Nat} {env : Env}
+    {stack : Stack} {f g : Expr} :
+    eval 0 d env stack (.echoCancelJoin f g) = none ∧
+      FuelOut 0 d env stack (.echoCancelJoin f g) :=
+  ⟨by simp [eval], FuelOut.echoCancelZero⟩
+
+
+end XPhageCore

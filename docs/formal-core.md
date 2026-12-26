@@ -26,7 +26,7 @@ What this is:
 - A proof *sketch* of progress and preservation for the core,
   with the invariants machine-checked on generated programs.
 - A **mechanized proof for a fragment** of the core
-  (`tests/formal/lean/XPhageCore.lean`, Lean 4, no Mathlib, no
+  (`tests/formal/lean/` (layer modules under `XPhageCore/`, root `XPhageCore.lean`), Lean 4, no Mathlib, no
   `sorry`): int/bool/unit, `Vec<int>`, `str` (concat/len), a
   two-field rec forge (construct/field reads) and a
   `Map<str, int>` collection core (literal, set, get-or, has,
@@ -2684,7 +2684,7 @@ limitations stays, no `sorry`.
   parser's precedence table and associativity in that
   shape, no code copied.
 - Lean 4 theorem prover (leanprover/lean4) — the proof
-  assistant checking `tests/formal/lean/XPhageCore.lean`;
+  assistant checking `tests/formal/lean/` (layer modules under `XPhageCore/`, root `XPhageCore.lean`);
   toolchain pinned in `tests/formal/lean/lean-toolchain`.
 - The Rust Reference, "Expressions" (place expressions,
   moved and copied types) and "Patterns" (partial move

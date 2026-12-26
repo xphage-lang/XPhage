@@ -239,12 +239,12 @@ check-formal: xprt
 	python3 tests/formal/check_multiline_behaviour.py
 	python3 tests/formal/check_renderer_behaviour.py
 	XPHAGE=$(abspath build/std/xphage) XPHAGE_HOME=$(abspath .) python3 tests/formal/check_algo_linkage.py
-	@if command -v lean >/dev/null 2>&1; then \
+	@if command -v lake >/dev/null 2>&1; then \
 		echo "== mechanized core subset (Lean) =="; \
-		lean tests/formal/lean/XPhageCore.lean && echo "lean: OK (no sorry)"; \
-	elif [ -x "$$HOME/.elan/bin/lean" ]; then \
+		(cd tests/formal/lean && lake build) && echo "lean: OK (no sorry)"; \
+	elif [ -x "$$HOME/.elan/bin/lake" ]; then \
 		echo "== mechanized core subset (Lean) =="; \
-		"$$HOME/.elan/bin/lean" tests/formal/lean/XPhageCore.lean && echo "lean: OK (no sorry)"; \
+		(cd tests/formal/lean && "$$HOME/.elan/bin/lake" build) && echo "lean: OK (no sorry)"; \
 	else \
 		echo "== lean SKIPPED (no Lean toolchain; mechanized subset not checked) =="; \
 	fi

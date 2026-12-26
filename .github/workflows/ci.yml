@@ -127,8 +127,8 @@ jobs:
         run: |
           cd tests/formal/lean
           lean --version
-          lean XPhageCore.lean
-          ! grep -n "sorry" XPhageCore.lean | grep -v "No \`sorry\`"
+          lake build
+          ! grep -rn "sorry" XPhageCore.lean XPhageCore/ | grep -v "No \`sorry\`"
 
   linux-std:
     name: Linux (transpiler-only, no LLVM)

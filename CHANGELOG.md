@@ -2778,6 +2778,20 @@ of the release notes, not an afterthought.
 
 ### Changed
 
+- Formal core structure: the single 82,680-line
+  `tests/formal/lean/XPhageCore.lean` is split into
+  seventeen layer modules under
+  `tests/formal/lean/XPhageCore/` (Core, Ownership,
+  Backend, BackendAbi, Semantics, Frontend, Parser,
+  Optimisation, Diagnostics, Algo, Linkage, AlgoPaths,
+  AlgoMore, ParserExt, BackendControl, BackendHeap,
+  BackendClosureFfi), each importing the previous
+  layer, with the root `XPhageCore.lean` re-exporting
+  them all. Every declaration name and statement is
+  unchanged and no `sorry` is introduced; the check is
+  now `lake build` in `tests/formal/lean` (CI and
+  `make check-formal`), so editing one layer no longer
+  recompiles the whole proof.
 - Compiler structure: module boundaries are now
   enforced rather than conventional — no global
   CMake include directories, every module links
