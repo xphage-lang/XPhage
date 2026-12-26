@@ -4337,6 +4337,235 @@ int64_t xprt_signal_raise(int64_t id) {
 #endif
     return 0;
 }
+#if !defined(_WIN32) && !defined(__wasi__)
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#endif
+/* MMAP primitives (mmap module): memory-mapped regular files
+ * with bounds-checked byte access -- no raw pointer ever
+ * escapes to XPhage code. POSIX mmap(2) with MAP_SHARED:
+ * read-only maps PROT_READ over O_RDONLY, read-write maps
+ * PROT_READ|PROT_WRITE over O_RDWR (PROT_WRITE with
+ * MAP_SHARED requires the descriptor be open read/write,
+ * mmap(2) EACCES), so stores are equivalent to writing the
+ * file and are visible to other mappings; the file itself
+ * may not be updated until msync(2)/munmap(2), which is
+ * what flush (MS_SYNC) and close are for. The mapped length
+ * is fixed at open time to the file size then (or to the
+ * create length, after ftruncate): the module never maps
+ * beyond the end of the file, because touching a page past
+ * EOF raises SIGBUS (mmap(2)). That cannot stop ANOTHER
+ * process truncating the file under a live mapping -- the
+ * module documents it; pair with filelock when writers must
+ * be excluded. Empty files are refused (a zero length is
+ * EINVAL to mmap), as are non-regular files. Handles are
+ * generation-checked like the lock table: close consumes
+ * the handle, a stale or forged one panics by name and can
+ * never unmap somebody else's mapping. The table mutex is
+ * held across each byte access/flush, so a close from
+ * another task can never munmap under an in-flight access;
+ * flush therefore serialises other mmap operations while
+ * the sync runs. Windows (CreateFileMapping is a different
+ * model, untested here) and WASI (no mmap in the sandbox)
+ * return -8 (other) naming the platform, never a fake
+ * mapping. Sources: mmap(2), msync(2), munmap(2) (Linux
+ * man-pages; POSIX.1-2017 mmap/msync: MAP_SHARED updates
+ * carried through to the object, MS_SYNC waits for the
+ * write to complete). */
+#define XP_MMAP_SLOTS 64
+typedef struct {
+    int64_t gen;
+    int in_use;
+    int64_t mode;   /* 1 read-only, 2 read-write */
+    int64_t len;
+#if !defined(_WIN32) && !defined(__wasi__)
+    int fd;
+    unsigned char* base;
+#endif
+} XpMmapSlot;
+static XpMmapSlot xp_mmap_slots[XP_MMAP_SLOTS];
+static xp_mutex_t xp_mmap_mutex = XP_MUTEX_INIT;
+
+static void xp_mmap_panic(const char* op) {
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+             "%s: mmap handle already closed or invalid", op);
+    xprt_panic(xprt_str_new(buf));
+}
+
+/* Caller holds xp_mmap_mutex. Panics (after unlocking) on a
+ * stale/forged handle. */
+static XpMmapSlot* xp_mmap_slot(int64_t handle, const char* op) {
+    int64_t slot = (handle & 0xffffffffLL) - 1;
+    int64_t gen = handle >> 32;
+    if (slot >= 0 && slot < XP_MMAP_SLOTS) {
+        XpMmapSlot* c = &xp_mmap_slots[slot];
+        if (c->in_use && c->gen == gen) return c;
+    }
+    xp_mutex_unlock(&xp_mmap_mutex);
+    xp_mmap_panic(op);
+    return NULL; /* unreachable */
+}
+
+static int64_t xp_mmap_err(const char* msg, int64_t kind) {
+    snprintf(xp_errmsg_buf, sizeof(xp_errmsg_buf), "%s", msg);
+    xp_last_kind = kind;
+    return -kind;
+}
+
+/* mode: 1 read-only, 2 read-write. create_len > 0 (mode 2
+ * only): create or truncate the file to exactly create_len
+ * bytes first. create_len == 0: map the existing file at
+ * its current size. Returns a handle (> 0) or -kind. */
+int64_t xprt_mmap_open(const char* path, int64_t mode,
+                       int64_t create_len) {
+    if (!path || !path[0] || (mode != 1 && mode != 2) ||
+        create_len < 0 || (create_len > 0 && mode != 2))
+        return xp_mmap_err("mmap: empty path or bad mode/length", 7);
+#if defined(__wasi__)
+    (void)create_len;
+    return xp_mmap_err("mmap: no memory-mapped files in the WASI sandbox", 8);
+#elif defined(_WIN32)
+    (void)create_len;
+    return xp_mmap_err("mmap: not supported on Windows yet (no CreateFileMapping path)", 8);
+#else
+    int flags = (mode == 2) ? (O_RDWR | O_CLOEXEC)
+                            : (O_RDONLY | O_CLOEXEC);
+    if (create_len > 0) flags |= O_CREAT | O_TRUNC;
+    int fd = open(path, flags, 0644);
+    if (fd < 0) return -xp_fail();
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int64_t k = xp_fail();
+        close(fd);
+        return -k;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return xp_mmap_err(S_ISDIR(st.st_mode)
+            ? "mmap: path is a directory"
+            : "mmap: not a regular file",
+            S_ISDIR(st.st_mode) ? 4 : 7);
+    }
+    int64_t len = create_len > 0 ? create_len : (int64_t)st.st_size;
+    if (len <= 0) {
+        close(fd);
+        return xp_mmap_err(
+            "mmap: empty file cannot be mapped (use mmap_create with a length)", 7);
+    }
+    if (create_len > 0 && ftruncate(fd, (off_t)len) != 0) {
+        int64_t k = xp_fail();
+        close(fd);
+        return -k;
+    }
+    int prot = (mode == 2) ? (PROT_READ | PROT_WRITE) : PROT_READ;
+    void* base = mmap(NULL, (size_t)len, prot, MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED) {
+        int64_t k = xp_fail();
+        close(fd);
+        return -k;
+    }
+    xp_mutex_lock(&xp_mmap_mutex);
+    for (int i = 0; i < XP_MMAP_SLOTS; i++) {
+        XpMmapSlot* s = &xp_mmap_slots[i];
+        if (!s->in_use) {
+            s->in_use = 1;
+            s->mode = mode;
+            s->len = len;
+            s->fd = fd;
+            s->base = (unsigned char*)base;
+            int64_t handle = (s->gen << 32) | (int64_t)(i + 1);
+            xp_mutex_unlock(&xp_mmap_mutex);
+            return handle;
+        }
+    }
+    xp_mutex_unlock(&xp_mmap_mutex);
+    munmap(base, (size_t)len);
+    close(fd);
+    return xp_mmap_err("mmap: too many mappings held at once (64)", 8);
+#endif
+}
+
+int64_t xprt_mmap_len(int64_t handle) {
+    xp_mutex_lock(&xp_mmap_mutex);
+    XpMmapSlot* s = xp_mmap_slot(handle, "mmap_len");
+    int64_t len = s->len;
+    xp_mutex_unlock(&xp_mmap_mutex);
+    return len;
+}
+
+/* Byte at i (0..255), or -kind when out of bounds. The
+ * bounds check is against the length fixed at open time,
+ * in the runtime, so a forged Mmap forge cannot widen it. */
+int64_t xprt_mmap_get(int64_t handle, int64_t i) {
+    xp_mutex_lock(&xp_mmap_mutex);
+    XpMmapSlot* s = xp_mmap_slot(handle, "mmap_get");
+    if (i < 0 || i >= s->len) {
+        xp_mutex_unlock(&xp_mmap_mutex);
+        return xp_mmap_err("mmap_get: index out of bounds", 7);
+    }
+#if !defined(_WIN32) && !defined(__wasi__)
+    int64_t v = (int64_t)s->base[i];
+#else
+    int64_t v = 0; /* unreachable: open always fails here */
+#endif
+    xp_mutex_unlock(&xp_mmap_mutex);
+    return v;
+}
+
+int64_t xprt_mmap_set(int64_t handle, int64_t i, int64_t v) {
+    xp_mutex_lock(&xp_mmap_mutex);
+    XpMmapSlot* s = xp_mmap_slot(handle, "mmap_set");
+    if (s->mode != 2) {
+        xp_mutex_unlock(&xp_mmap_mutex);
+        return xp_mmap_err("mmap_set: mapping is read-only", 2);
+    }
+    if (i < 0 || i >= s->len || v < 0 || v > 255) {
+        xp_mutex_unlock(&xp_mmap_mutex);
+        return xp_mmap_err("mmap_set: index or byte value out of range", 7);
+    }
+#if !defined(_WIN32) && !defined(__wasi__)
+    s->base[i] = (unsigned char)v;
+#endif
+    xp_mutex_unlock(&xp_mmap_mutex);
+    return 0;
+}
+
+/* msync(MS_SYNC): wait until modified pages are written to
+ * the file. Read-only mappings have nothing to write back
+ * and succeed at once. */
+int64_t xprt_mmap_flush(int64_t handle) {
+    xp_mutex_lock(&xp_mmap_mutex);
+    XpMmapSlot* s = xp_mmap_slot(handle, "mmap_flush");
+    int64_t rc = 0;
+#if !defined(_WIN32) && !defined(__wasi__)
+    if (s->mode == 2 && msync(s->base, (size_t)s->len, MS_SYNC) != 0)
+        rc = -xp_fail();
+#endif
+    xp_mutex_unlock(&xp_mmap_mutex);
+    return rc;
+}
+
+/* Exactly once. Read-write mappings are msync'd (best
+ * effort) before munmap, so a plain close does not lose
+ * stores to a later reader of the file; call mmap_flush
+ * first when the sync error itself matters. */
+int64_t xprt_mmap_close(int64_t handle) {
+    xp_mutex_lock(&xp_mmap_mutex);
+    XpMmapSlot* s = xp_mmap_slot(handle, "mmap_close");
+    s->in_use = 0;
+    s->gen++;
+#if !defined(_WIN32) && !defined(__wasi__)
+    if (s->mode == 2) (void)msync(s->base, (size_t)s->len, MS_SYNC);
+    munmap(s->base, (size_t)s->len);
+    close(s->fd);
+    s->base = NULL;
+    s->fd = -1;
+#endif
+    xp_mutex_unlock(&xp_mmap_mutex);
+    return 0;
+}
 /* Program arguments, captured by the generated entry point
  * (xprt_args_init is called from main's prologue on every
  * backend before user code runs). The strings are copied so
