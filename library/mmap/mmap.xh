@@ -1,0 +1,292 @@
+// mmap -- memory-mapped files with bounds-checked byte access
+//
+//     ~link "mmap"
+//
+// Why this module exists: `io` reads and writes whole files
+// (io_read / io_write_bytes copy the content through a str).
+// That is the right shape for configs and source files, and
+// the wrong shape for a large binary file a program touches
+// in pieces -- a package index, a build cache, an object
+// file, a database page store: copying the whole file to
+// read twelve bytes at offset 40 MB, or rewriting the whole
+// file to patch twelve bytes, is waste a self-hosted
+// compiler and package manager cannot afford. A memory
+// mapping lets the OS page the file in on demand and lets
+// stores land in the file directly:
+//
+//   * mmap_open_read(path) -- map an existing file read-only.
+//   * mmap_open_read_write(path) -- map it read-write; stores
+//     go to the file (shared mapping, below).
+//   * mmap_create(path, len) -- create or truncate the file
+//     to exactly `len` bytes (zero-filled past the old end)
+//     and map it read-write. This is the "new output file of
+//     known size" shape; it is destructive to an existing
+//     file at `path`, exactly like io_write truncating.
+//   * mmap_len(m) -- the mapped length, fixed at open time.
+//   * mmap_get(m, i) / mmap_set(m, i, byte) -- one byte,
+//     bounds-checked, Result-based. This is the zero-copy
+//     path: no allocation, the page is faulted in by the OS.
+//   * mmap_read_slice(m, start, count) -> Result<str> and
+//     mmap_write_slice(m, start, data) -> Result<int> -- a
+//     copied window, binary-safe (embedded NULs kept), for
+//     when a str is what the caller wants. All-or-nothing:
+//     a window that does not fit whole is Err, never a
+//     partial copy.
+//   * mmap_flush(m) -- wait until modified pages are written
+//     to the file (msync MS_SYNC). Read-only: Ok, nothing to
+//     write back.
+//   * mmap_close(m) -- unmap and close, exactly once.
+//     Read-write mappings are synced (best effort) first, so
+//     a plain close does not lose stores; call mmap_flush
+//     before close when the sync error itself matters.
+//     Dropping an Mmap without closing holds the mapping
+//     until process exit (the OS unmaps then; stores may or
+//     may not have reached the file -- flush/close is the
+//     contract, not exit).
+//
+// Safety, stated plainly:
+//   * No raw pointer escapes. The address lives in the
+//     runtime handle table; every get/set is bounds-checked
+//     in the runtime against the length fixed at open time,
+//     so even a forged Mmap forge (fields are visible, no
+//     field privacy yet) cannot widen the window or touch
+//     another mapping: a stale or invented handle panics by
+//     name, like filelock/task/process handles.
+//   * The length never changes under you from this module:
+//     there is no resize. To grow a file, close, extend it
+//     (io or mmap_create), and map again.
+//   * Truncation by somebody else is the one sharp edge, and
+//     it is inherent to mmap itself: this module never maps
+//     beyond the file's size at open time, but if another
+//     process truncates the file smaller while it is mapped,
+//     touching a page past the new end raises SIGBUS and
+//     kills the program -- no Result can catch that. Do not
+//     truncate a file that may be mapped; when writers must
+//     be excluded, hold a `filelock` on it for the mapping's
+//     lifetime. (Extending the file is safe; the mapping
+//     simply keeps its fixed length.)
+//   * Empty files cannot be mapped (a zero length is invalid
+//     to mmap): opening one is Err(invalid_input) naming the
+//     fix -- mmap_create with a length. Directories and
+//     other non-regular files are refused the same way.
+//   * At most 64 mappings held at once per process; the 65th
+//     open is Err(other) naming the limit.
+//
+// Semantics that matter:
+//   * The mapping is shared (MAP_SHARED): stores are
+//     equivalent to writing the file and are visible to
+//     other processes mapping or reading it, though the file
+//     on disk may not be updated until mmap_flush or
+//     mmap_close. There is deliberately no private
+//     (copy-on-write) mode: a private copy of a file is just
+//     io_read_bytes with extra steps.
+//   * Read-only means read-only: mmap_set / mmap_write_slice
+//     on a read mapping is Err(permission_denied), checked
+//     before any byte moves.
+//   * Coherence is the OS's: bytes another process writes
+//     (through its own mapping or write()) are seen by
+//     mmap_get; there is no snapshot and no locking here.
+//     Ordering between processes is filelock's job.
+//   * mmap_flush serialises against other mmap operations
+//     while the sync runs (the runtime table lock is held so
+//     a concurrent close can never unmap under an in-flight
+//     access). Byte get/set are single accesses under the
+//     same lock; multi-byte updates are not atomic against
+//     other tasks/processes -- that, too, is filelock's job.
+//
+// Platform: POSIX (Linux, macOS, the BSDs, Android) via
+// mmap(2)/msync(2)/munmap(2). Windows maps files through
+// CreateFileMapping/MapViewOfFile, a different model this
+// module does not implement yet, and WASI has no mmap in
+// the sandbox: on both, every open is Err(other) naming the
+// platform, never a fake in-memory copy pretending to be a
+// mapping. Use io_read_bytes/io_write_bytes there.
+//
+// Sources: mmap(2) and msync(2)/munmap(2) (Linux
+// man-pages: MAP_SHARED store-to-file equivalence and
+// update timing, PROT_WRITE+MAP_SHARED requiring an O_RDWR
+// descriptor, SIGBUS past end-of-file, zero length invalid);
+// POSIX.1-2017 mmap/msync (shared updates carried through
+// to the object, MS_SYNC waits for completion). The
+// bounds-checked-handle shape follows the same reasoning as
+// Rust's memmap2 crate (length fixed at map time, truncation
+// documented as the caller's hazard); the implementation is
+// XPhage's own, in the runtime table plus this file.
+//
+// The only native code is six xprt_mmap_* primitives; the
+// slice windows are ordinary XPhage over byte get/set,
+// identical on every backend.
+
+~link "core"
+~link "io"
+~link "string"
+
+// ============================================================ types
+
+// A live mapping. `handle` is the generation-checked
+// runtime handle; `len` and `mode` are what was mapped
+// (the runtime re-checks bounds against its own record, so
+// editing these fields cannot widen access).
+forge Mmap {
+    handle: int
+    path: str
+    len: int
+    mode: int
+}
+
+atom MMAP_READ: int = 1
+atom MMAP_READ_WRITE: int = 2
+
+// ============================================================ native primitives
+// Implementation detail, not public API. open returns a
+// handle (> 0) or -kind; get returns a byte (0..255) or
+// -kind; set/flush/close return 0 or -kind. create_len > 0
+// creates/truncates to exactly that length first.
+
+extern "C" {
+    pulse xprt_mmap_open(path: str, mode: int, create_len: int) -> int
+    pulse xprt_mmap_len(handle: int) -> int
+    pulse xprt_mmap_get(handle: int, i: int) -> int
+    pulse xprt_mmap_set(handle: int, i: int, v: int) -> int
+    pulse xprt_mmap_flush(handle: int) -> int
+    pulse xprt_mmap_close(handle: int) -> int
+}
+
+pulse mmapx_open(path: str, mode: int, create_len: int) -> Result<Mmap, IoError> {
+    if path.len() == 0 {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, "mmap: empty path"))
+    }
+    atom h = xprt_mmap_open(path, mode, create_len)
+    if h < 0 {
+        return Result.Err(iox_fail(0 - h, path))
+    }
+    return Result.Ok(spawn Mmap { handle: h, path: path, len: xprt_mmap_len(h), mode: mode })
+}
+
+// ============================================================ open
+
+// Map an existing file read-only at its current size.
+// Err(invalid_input) for an empty or non-regular file,
+// Err(not_found) when it does not exist.
+pulse mmap_open_read(path: str) -> Result<Mmap, IoError> {
+    return mmapx_open(path, MMAP_READ, 0)
+}
+
+// Map an existing file read-write at its current size.
+// Stores land in the file (shared mapping); mmap_flush
+// waits for them to reach disk, mmap_close syncs too.
+pulse mmap_open_read_write(path: str) -> Result<Mmap, IoError> {
+    return mmapx_open(path, MMAP_READ_WRITE, 0)
+}
+
+// Create or truncate `path` to exactly `len` bytes and map
+// it read-write. Destructive to an existing file, like
+// io_write. len must be > 0.
+pulse mmap_create(path: str, len: int) -> Result<Mmap, IoError> {
+    if len <= 0 {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"mmap_create: length must be > 0, got {len}"))
+    }
+    return mmapx_open(path, MMAP_READ_WRITE, len)
+}
+
+// ============================================================ inspect
+
+pulse mmap_len(m: Mmap) -> int {
+    return m.len
+}
+
+pulse mmap_path(m: Mmap) -> str {
+    return m.path
+}
+
+pulse mmap_mode(m: Mmap) -> int {
+    return m.mode
+}
+
+pulse mmap_is_writable(m: Mmap) -> bool {
+    return m.mode == MMAP_READ_WRITE
+}
+
+// ============================================================ byte access
+
+// The byte at `i` (0..255). Out of bounds is
+// Err(invalid_input), never a panic and never a wild read.
+pulse mmap_get(m: Mmap, i: int) -> Result<int, IoError> {
+    atom v = xprt_mmap_get(m.handle, i)
+    if v < 0 {
+        return Result.Err(iox_fail(0 - v, m.path))
+    }
+    return Result.Ok(v)
+}
+
+// Store `byte` (0..255) at `i`. Read-only mapping is
+// Err(permission_denied); out of bounds or a byte outside
+// 0..255 is Err(invalid_input). Nothing moves on error.
+pulse mmap_set(m: Mmap, i: int, byte: int) -> Result<bool, IoError> {
+    atom st = xprt_mmap_set(m.handle, i, byte)
+    if st < 0 {
+        return Result.Err(iox_fail(0 - st, m.path))
+    }
+    return Result.Ok(true)
+}
+
+// ============================================================ slice windows
+
+// A copied, binary-safe window of `count` bytes starting at
+// `start`. The whole window must fit; count 0 at any
+// start in [0, len] is Ok("").
+pulse mmap_read_slice(m: Mmap, start: int, count: int) -> Result<str, IoError> {
+    if start < 0 || count < 0 || start > m.len || count > m.len - start {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"mmap_read_slice: window [{start}, {start + count}) outside length {m.len}: {m.path}"))
+    }
+    shadow out = ""
+    shadow i = 0
+    while i < count {
+        probe mmap_get(m, start + i) {
+            diverge Result.Ok(b) -> { out = out + str_from_byte(b) }
+            diverge Result.Err(e) -> { return Result.Err(e) }
+        }
+        i += 1
+    }
+    return Result.Ok(out)
+}
+
+// Copy `data` into the mapping at `start`, all-or-nothing:
+// a window that does not fit whole, or a read-only mapping,
+// is Err before any byte moves. Returns bytes written.
+pulse mmap_write_slice(m: Mmap, start: int, data: str) -> Result<int, IoError> {
+    if !mmap_is_writable(m) {
+        return Result.Err(io_error(IO_ERR_PERMISSION_DENIED, f"mmap_write_slice: mapping is read-only: {m.path}"))
+    }
+    if start < 0 || start > m.len || data.len() > m.len - start {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT, f"mmap_write_slice: window [{start}, {start + data.len()}) outside length {m.len}: {m.path}"))
+    }
+    shadow i = 0
+    while i < data.len() {
+        probe mmap_set(m, start + i, cast(data.byte_at(i), int)) {
+            diverge Result.Ok(v) -> { }
+            diverge Result.Err(e) -> { return Result.Err(e) }
+        }
+        i += 1
+    }
+    return Result.Ok(data.len())
+}
+
+// ============================================================ flush / close
+
+// Wait until modified pages are written to the file
+// (msync MS_SYNC). Read-only mappings succeed at once.
+pulse mmap_flush(m: Mmap) -> Result<bool, IoError> {
+    atom st = xprt_mmap_flush(m.handle)
+    if st < 0 {
+        return Result.Err(iox_fail(0 - st, m.path))
+    }
+    return Result.Ok(true)
+}
+
+// Unmap and close, exactly once: a second close (or a
+// forged handle) panics by name. Read-write mappings are
+// synced (best effort) before unmapping.
+pulse mmap_close(m: Mmap) -> void {
+    xprt_mmap_close(m.handle)
+}
