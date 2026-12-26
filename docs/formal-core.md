@@ -2147,10 +2147,100 @@ with a flipped-expectation self-test.
 Honest scope: `alwaysReturns` is a boolean input;
 the C++ `stmt_always_returns` recursion over blocks,
 `if`, `probe` and `panic` calls is not mechanized.
-Borrow liveness, loan origins, scopes and shadowing
-stay in their earlier cores, and the linkage is a
-corpus differential over the twenty shapes, not a
-refinement proof over all programs.  Not a
+Borrow liveness and loan origins are the next
+section; scopes and shadowing stay in their earlier
+cores, and the linkage is a corpus differential over
+the twenty shapes, not a refinement proof over all
+programs.  Not a whole-language or Rust-level claim;
+the limitations section stays, no `sorry`.
+
+## Analyser loan ∀-theorem: borrow liveness and origin
+
+The earlier loan core (`liveAfter`/`invalidated`) is
+one straight-line event path.  The C++ XP3020 solver
+in `loan_liveness.cpp` is backward liveness over the
+statement tree — branches join by union, loops by
+fixpoint, reassignment kills — over origin *sets*
+closed under subset edges (reborrows and conditional
+origins through calls), with a must-reassign kill at
+a join where every path overwrites the loan.  The new
+`AnalyserLoan` layer module mechanizes that shape for
+one loan identity: a statement tree whose leaves use
+the loan, mutate its origin, kill it (reassign the
+binding), return, or are irrelevant; liveness as a
+backward transfer `loanLiveBefore s after`; the check
+`loanCheck` (a mutation reached while the loan is
+live afterwards, masked where an earlier kill on
+every path means later uses belong to the fresh
+loan); origin sets as subset-edge closure
+(`OriginSet`); and the origin join with and without
+the must-kill (`joinOriginSeeds`).  Grounding, ideas
+in XPhage's own form: Rust RFC 2094 (non-lexical
+lifetimes — a loan is live only where it may still be
+used), the Polonius loan/relation rules (an origin is
+a set of loans, subset edges close transitively, a
+live loan invalidated is an error), RustBelt (POPL
+2018) and Oxide (arXiv:1903.00982).
+
+Proved for every statement tree: liveness and the
+check are monotone in the live-after fact
+(`loanLiveBefore_mono`, `loanCheck_mono`); a branch joins
+by union exactly (`loanLiveBefore_branch_iff`,
+`loanCheck_branch_iff`), so a mutation in one arm
+with the use only in the other arm does not
+invalidate; the loop transfer is the least fixpoint
+of `x = after ∨ loanLiveBefore body x`
+(`loanLiveBefore_loop_fixpoint`,
+`loanLiveBefore_loop_least`) — the back edge keeps a
+loan used at the body top live at a mutation at the
+body bottom (`loanCheck_loop_back_edge`); if the
+loan is dead before a statement the check cannot
+fire inside it (`loanCheck_of_loanLiveBefore_false`), so
+mutation after the last use is legal for every tree
+shape, and conversely a firing check means the loan
+really is live before the statement
+(`loanCheck_true_loanLiveBefore_true`); a statement that
+kills on every path makes liveness independent of
+what follows (`loanLiveBefore_indep_of_killsAll`), which
+is the must-reassign join retiring the old loan,
+while a one-arm kill does not.  On program points,
+the loan is live exactly on the interval from issue
+to last use (`loanLiveAt_iff_interval`), dead before
+issue and after the last use.  Origin membership is
+exactly subset closure, monotone in seeds and edges,
+unioned at conditional joins
+(`originSet_append_iff`, `originSet_flatMap_iff`),
+kept at a join without a must-kill
+(`originSet_join_old`) and retired by one
+(`originSet_join_mustKill_iff`); a mutation conflicts
+exactly when an origin place aliases it
+(`originConflict`, sibling fields excluded), and
+conflict is monotone in the origin set.  Loan
+liveness composes with the join layer: a moved
+origin still reads XP3001 after the branch join
+(`loan_origin_moved_join_read`).
+`tests/formal/check_loan_linkage.py` (run by
+`make check-formal`) pins twenty-nine generated
+shapes — mutation before/after the last use, branch
+and `probe` arms, returning arms, loop back edge,
+reborrow chain, conditional origin through a call,
+`mut_ref` reassignment at branch joins with and
+without the must-kill, guaranteed-run vs maybe-empty
+`for`, sibling vs same field, snapshot write —
+against the real C++ analyser, exact codes in order,
+with a flipped-expectation self-test.
+
+Honest scope: one loan identity over an abstract
+statement tree.  Which statements use/mutate/kill a
+given loan — name resolution, scopes and shadowing,
+place-suffix overlap beyond `placeAlias`, callee
+summaries, placeholder origins and XP3021, lambda
+capture regions, const-bound loop guarantees — is
+the C++ solver's front half and is not mechanized;
+subset edges are body-wide, as in the solver, not
+per-point as in MIR Polonius.  The linkage is a
+corpus differential over the twenty-nine shapes, not
+a refinement proof over all programs.  Not a
 whole-language or Rust-level claim; the limitations
 section stays, no `sorry`.
 
