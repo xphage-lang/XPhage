@@ -25,6 +25,42 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: analyser loan ∀-theorem — a new
+  `AnalyserLoan` layer module mechanizes the XP3020
+  borrow-loan analysis the straight-line event core
+  did not model: backward, location-sensitive loan
+  liveness over a statement tree (branches join by
+  union, loops by least fixpoint, reassignment
+  kills), the invalidation check masked where an
+  earlier kill on every path means later uses belong
+  to the fresh loan, origin sets as subset-edge
+  closure (reborrow and conditional origins union),
+  and the must-reassign kill that retires the old
+  origin at a join.  Proved for every tree: liveness
+  and the check are monotone, the loop transfer is
+  the least fixpoint of its equation (the back edge
+  keeps a loan used at the body top live at a
+  mutation at the body bottom), a dead loan cannot
+  be invalidated (mutation after the last use is
+  legal), a must-kill makes liveness independent of
+  what follows, the loan is live exactly from issue
+  to last use, and origin membership is exactly
+  subset closure, unioned without a must-kill and
+  retired by one.  Twenty-nine generated shapes are
+  pinned against the real C++ analyser by
+  `tests/formal/check_loan_linkage.py` in
+  `make check-formal`.  Honest scope: one loan
+  identity over an abstract tree; name resolution,
+  scopes/shadowing, callee summaries, placeholder
+  origins (XP3021), lambda capture regions and
+  const-bound loop guarantees stay in the C++
+  solver's front half, subset edges body-wide as in
+  the solver; corpus differential, not a refinement
+  proof.  Not a whole-language claim, the limitations
+  section stays, no `sorry`.  Sources: Rust RFC 2094
+  (non-lexical lifetimes); Polonius loan analysis;
+  Jung et al., RustBelt, *POPL* 2018; Weiss et al.,
+  Oxide, arXiv:1903.00982.
 - Formal core: C++ emitter aggregate/variant/Vec
   lowering linkage — a new `BackendEmitterLink`
   layer module models what the transpiler actually
@@ -113,6 +149,41 @@ of the release notes, not an afterthought.
   limitations section stays, no `sorry`.  Sources:
   Kildall, *POPL* 1973; Cousot & Cousot, *POPL* 1977;
   Weiss et al., Oxide, arXiv:1903.00982.
+- Stdlib: `mmap` module — memory-mapped files with
+  bounds-checked byte access (`~link "mmap"`,
+  `library/mmap/mmap.xh` over six `xprt_mmap_*`
+  primitives: POSIX `mmap`/`msync`/`munmap`,
+  `MAP_SHARED`). `mmap_open_read` /
+  `mmap_open_read_write` map an existing file at its
+  current size, `mmap_create(path, len)` creates or
+  truncates to exactly `len` bytes and maps read-write,
+  `mmap_len` is fixed at open time, `mmap_get` /
+  `mmap_set` are zero-copy single bytes checked in the
+  runtime against that length (no raw pointer ever
+  escapes; a forged or stale handle panics by name, like
+  `filelock`), `mmap_read_slice` / `mmap_write_slice`
+  copy binary-safe windows all-or-nothing, `mmap_flush`
+  waits for write-back (`msync` `MS_SYNC`; read-only is
+  Ok), and `mmap_close` unmaps exactly once after syncing
+  read-write mappings. This is the random-access shape
+  `io`'s whole-file read/write cannot give a package
+  index, build cache or object file. Honest scope,
+  documented in the module: the length never resizes
+  (close, extend, remap); empty and non-regular files are
+  refused; another process truncating the file under a
+  live mapping raises SIGBUS on touch past the new end —
+  inherent to mmap, pair with `filelock` when writers
+  must be excluded; at most 64 mappings per process;
+  POSIX only — Windows (`CreateFileMapping` not
+  implemented yet) and WASI opens are `Err(other)` naming
+  the platform, never a fake in-memory copy. Golden
+  `mmap_basic` (8192-byte pattern checksum, Python
+  oracle; slice patch persistence across close/reopen;
+  bounds/read-only/empty/directory/missing error kinds)
+  exact on transpiler/XIL/LLVM/Lysogen. Sources:
+  `mmap(2)` / `msync(2)` / `munmap(2)` (Linux
+  man-pages), POSIX.1-2017 `mmap`/`msync`.
+
 - Stdlib: `signal` module — OS signals as pollable
   counters, never handler callbacks (`~link "signal"`,
   `library/signal/signal.xh` over five `xprt_signal_*`
