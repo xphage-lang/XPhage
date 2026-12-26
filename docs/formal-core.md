@@ -2044,12 +2044,57 @@ stopping before a postfix layer at minimum precedence
 15. Honest scope: call arguments and index
 expressions are still fragment expressions, so a
 postfix chain nested inside an argument is not
-modelled; address-of/dereference prefix operators,
-lambdas, generics and the declaration grammar stay
-outside; a dot with no field stops this model, where
-the surface `parse_member` consumes the dot with an
-empty value. Sources: Pratt, *POPL* 1973. Not a
-whole-language claim; the limitations section stays.
+modelled; address-of/dereference prefix operators
+(modelled in the next section), lambdas, generics and
+the declaration grammar stay outside; a dot with no
+field stops this model, where the surface
+`parse_member` consumes the dot with an empty value.
+Sources: Pratt, *POPL* 1973. Not a whole-language
+claim; the limitations section stays.
+
+## Parser prefix address-of/dereference ∀-theorem
+
+The `ParserPrefixRef` model mechanizes the same
+precedence-climbing loop with the full surface prefix
+set: `parse_prefix` in parser.cpp also takes `&`
+(address-of, for FFI out-parameters) and `*`
+(dereference of a raw pointer), each recursing at
+`Prec::Unary` (14) like `-`/`!`/`~`, so a postfix
+layer at 15 is gathered inside the operand (`&a.b` is
+`&(a.b)`, `*p.field?` is `*((p.field)?)`) while a
+binary operator after the operand combines outside it
+(`&a + b` is `(&a) + b`, `*p = q` assigns through
+the dereference); the same glyphs stay binary after a
+completed left side (`a & *b` is `a & (*b)`). Proved
+for every token list, fuel and minimum precedence: a
+successful expression parse strictly advances and the
+loop never goes backwards, both leaving suffix
+remainders (`parseRExprF_progress`,
+`parseRContinueF_progress`); every produced tree is
+well-formed, binary nodes carrying a real infix
+operator and never a postfix one, unary nodes
+carrying one of `-`/`!`/`~`/`&`/`*`
+(`parseRExprF_wf`, `parseRContinueF_wf`); and with
+fuel exceeding the token count the remainder head is
+not consumable at the current minimum precedence,
+except for a dot with no field name or tuple position
+(`parseRExprF_maximal`, `parseRContinueF_maximal`),
+so at minimum precedence at most 14 a successful
+parse never stops in front of `?`, `.name` or `.0`
+(`parseRExprF_not_startsSimplePostfix`). Shape
+theorems pin the interaction for all names: `&a.b`,
+`*p.field?`, `&a + b`, `a + &b.c`, `-&a.b`, `&*p`,
+`a & *b`, and `*p = q`. Honest scope: call arguments
+and index expressions are still fragment expressions,
+so a postfix chain (or a prefix `&`/`*`) nested
+inside an argument is not modelled; lambdas,
+generics and the declaration grammar stay outside; a
+dot with no field stops this model, where the surface
+`parse_member` consumes the dot with an empty value.
+Sources: Pratt, *POPL* 1973; ISO/IEC 9899:2011 (C11)
+§6.5.2–6.5.3 (postfix binds tighter than unary
+`&`/`*`). Not a whole-language claim; the limitations
+section stays.
 
 ## Algo stdlib: KMP failure function and search
 

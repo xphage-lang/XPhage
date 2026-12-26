@@ -65834,6 +65834,925 @@ example :
 
 end ParserPostfixBinary
 
+/- ── Parser prefix address-of/dereference ─────────────────
+
+   The `ParserPostfixBinary` loop above models prefix
+   `-`/`!`/`~` but not the other two surface prefix
+   operators: `parse_prefix` in parser.cpp also takes
+   `&` (address-of, for FFI out-parameters) and `*`
+   (dereference of a raw pointer), each recursing at
+   `Prec::Unary` (14) exactly like the modelled three,
+   so a postfix layer at 15 is gathered inside the
+   operand (`&a.b` is `&(a.b)`, `*p.field?` is
+   `*((p.field)?)`) while a binary operator after the
+   operand combines outside it (`&a + b` is `(&a) + b`,
+   `*p = q` assigns through the dereference).  The
+   same two glyphs are also binary operators (`&`
+   bit-and at precedence 10, `*` multiply at 13 in
+   `frontPrec`); position decides, as on the surface:
+   at the head of an expression or of a binary right
+   side they are prefix, after a completed left side
+   they are infix (`a & *b` is `a & (*b)`).  This
+   section mechanizes the loop with the full five-
+   operator prefix set over the same `ParserPostfixBinary.BExpr` trees,
+   reusing the fragment primaries, call arguments and
+   index expressions of the sections above.
+
+   Proved for every token list, fuel and minimum
+   precedence: a successful expression parse strictly
+   advances and the loop never goes backwards, both
+   leaving suffix remainders (`parseRExprF_progress`,
+   `parseRContinueF_progress`); every produced tree is
+   well-formed in that binary nodes carry a real infix
+   operator, never a postfix one, and unary nodes
+   carry one of `-`/`!`/`~`/`&`/`*` (`parseRExprF_wf`,
+   `parseRContinueF_wf`); and with fuel exceeding the
+   token count the remainder head is not consumable at
+   the current minimum precedence, except for the
+   dot-without-field stop inherited from the chain
+   model (`parseRExprF_maximal`,
+   `parseRContinueF_maximal`), so at minimum precedence
+   at most 14 a successful parse never stops in front
+   of `?`, `.name` or `.0`
+   (`parseRExprF_not_startsSimplePostfix`).  Shape
+   theorems pin the interaction for all names:
+   `&a.b`, `*p.field?`, `&a + b`, `a + &b.c`, `-&a.b`,
+   `&*p`, `a & *b`, and `*p = q`.
+
+   Honest scope: call arguments and index expressions
+   are still fragment expressions, so a postfix chain
+   (or a prefix `&`/`*`) nested inside an argument is
+   not modelled; lambdas, generics and the declaration
+   grammar stay outside; a dot with no field name or
+   tuple position stops the loop here, where the
+   surface `parse_member` consumes the dot with an
+   empty value; and this is the modelled fragment
+   only, not the whole language or a proof about the
+   C++ parser beyond the corpus differential.
+   Sources: Pratt, "Top down operator precedence",
+   POPL 1973 (the precedence-climbing frame); ISO/IEC
+   9899:2011 (C11) §6.5.2–6.5.3 (postfix operators
+   bind tighter than the unary `&`/`*`, which are
+   right-associative at one level — the grouping this
+   loop mirrors); `parse_prefix`, `parse_expr`,
+   `parse_infix`, `token_prec` and `is_right_assoc` in
+   parser.cpp for the dispatch and table.  The model
+   and proofs are this project's own. -/
+
+namespace ParserPrefixRef
+
+open ParserPostfix
+open ParserPostfixBinary
+
+/-- Well-formed tree with the full prefix set: binary
+    nodes carry a real infix operator (non-zero
+    precedence, never a postfix operator) and unary
+    nodes carry one of the five surface prefix
+    operators `-`/`!`/`~`/`&`/`*`. -/
+inductive RExprWF : ParserPostfixBinary.BExpr → Prop where
+  | base (e : FrontExpr) : RExprWF (ParserPostfixBinary.BExpr.base e)
+  | call {f : ParserPostfixBinary.BExpr} (args : List FrontExpr) :
+      RExprWF f → RExprWF (ParserPostfixBinary.BExpr.call f args)
+  | index {a : ParserPostfixBinary.BExpr} (i : FrontExpr) :
+      RExprWF a → RExprWF (ParserPostfixBinary.BExpr.index a i)
+  | member {a : ParserPostfixBinary.BExpr} (name : String) :
+      RExprWF a → RExprWF (ParserPostfixBinary.BExpr.member a name)
+  | propagate {a : ParserPostfixBinary.BExpr} :
+      RExprWF a → RExprWF (ParserPostfixBinary.BExpr.propagate a)
+  | unary {e : ParserPostfixBinary.BExpr} {op : String} :
+      (op = "-" ∨ op = "!" ∨ op = "~" ∨
+       op = "&" ∨ op = "*") → RExprWF e →
+      RExprWF (ParserPostfixBinary.BExpr.unary op e)
+  | binary {l r : ParserPostfixBinary.BExpr} {op : String} :
+      frontPrec op ≠ 0 → isPostfixOp op = false →
+      RExprWF l → RExprWF r →
+      RExprWF (ParserPostfixBinary.BExpr.binary op l r)
+
+/- The precedence-climbing loop with the full surface
+   prefix set, mirroring
+   `parse_expr`/`parse_prefix`/`parse_infix`: prefix
+   unary `-`/`!`/`~`/`&`/`*` at precedence 14 (the
+   surface recurses at `Prec::Unary` for all five),
+   fragment primaries, then
+   the loop dispatching postfix operators at
+   precedence 15 and binary operators at their table
+   precedence.  Fuel-bounded; failure is `none`, a
+   definite error (unclosed call/index, bad
+   argument, missing operand). -/
+mutual
+def parseRExprF : Nat → Nat → List FrontTok →
+    Option (ParserPostfixBinary.BExpr × List FrontTok)
+  | 0, _, _ => none
+  | fuel + 1, minPrec, toks =>
+      match toks with
+      | FrontTok.op "-" :: rest =>
+          match parseRExprF fuel 14 rest with
+          | some (e, rest') =>
+              parseRContinueF fuel minPrec
+                (ParserPostfixBinary.BExpr.unary "-" e) rest'
+          | none => none
+      | FrontTok.op "!" :: rest =>
+          match parseRExprF fuel 14 rest with
+          | some (e, rest') =>
+              parseRContinueF fuel minPrec
+                (ParserPostfixBinary.BExpr.unary "!" e) rest'
+          | none => none
+      | FrontTok.op "~" :: rest =>
+          match parseRExprF fuel 14 rest with
+          | some (e, rest') =>
+              parseRContinueF fuel minPrec
+                (ParserPostfixBinary.BExpr.unary "~" e) rest'
+          | none => none
+      | FrontTok.op "&" :: rest =>
+          match parseRExprF fuel 14 rest with
+          | some (e, rest') =>
+              parseRContinueF fuel minPrec
+                (ParserPostfixBinary.BExpr.unary "&" e) rest'
+          | none => none
+      | FrontTok.op "*" :: rest =>
+          match parseRExprF fuel 14 rest with
+          | some (e, rest') =>
+              parseRContinueF fuel minPrec
+                (ParserPostfixBinary.BExpr.unary "*" e) rest'
+          | none => none
+      | _ =>
+          match parsePrimaryF (fuel + 1) toks with
+          | some (e, rest) =>
+              parseRContinueF fuel minPrec
+                (ParserPostfixBinary.BExpr.base e) rest
+          | none => none
+
+def parseRContinueF : Nat → Nat → ParserPostfixBinary.BExpr →
+    List FrontTok → Option (ParserPostfixBinary.BExpr × List FrontTok)
+  | 0, _, left, toks => some (left, toks)
+  | fuel + 1, minPrec, left, toks =>
+      match toks with
+      | FrontTok.op o :: rest =>
+          if frontPrec o = 0 then some (left, toks)
+          else if frontRightAssoc o then
+            if frontPrec o < minPrec then
+              some (left, toks)
+            else
+              match parseRExprF fuel
+                  (frontPrec o - 1) rest with
+              | some (rhs, rest') =>
+                  parseRContinueF fuel minPrec
+                    (ParserPostfixBinary.BExpr.binary o left rhs) rest'
+              | none => none
+          else if frontPrec o ≤ minPrec then
+            some (left, toks)
+          else if o = "(" then
+            match parseArgsF fuel rest with
+            | some (args, rest') =>
+                parseRContinueF fuel minPrec
+                  (ParserPostfixBinary.BExpr.call left args) rest'
+            | none => none
+          else if o = "[" then
+            match parseExprF fuel 0 rest with
+            | some (i, FrontTok.op "]" :: rest') =>
+                parseRContinueF fuel minPrec
+                  (ParserPostfixBinary.BExpr.index left i) rest'
+            | _ => none
+          else if o = "." then
+            match rest with
+            | FrontTok.ident s :: rest' =>
+                parseRContinueF fuel minPrec
+                  (ParserPostfixBinary.BExpr.member left s) rest'
+            | FrontTok.intLit s "" :: rest' =>
+                parseRContinueF fuel minPrec
+                  (ParserPostfixBinary.BExpr.member left s) rest'
+            | _ => some (left, toks)
+          else if o = "?" then
+            parseRContinueF fuel minPrec
+              (ParserPostfixBinary.BExpr.propagate left) rest
+          else
+            match parseRExprF fuel (frontPrec o) rest with
+            | some (rhs, rest') =>
+                parseRContinueF fuel minPrec
+                  (ParserPostfixBinary.BExpr.binary o left rhs) rest'
+            | none => none
+      | _ => some (left, toks)
+end
+
+/-- Equation: prefix unary. -/
+theorem parseRExprF_unary {fuel minPrec : Nat}
+    {u : String} {rest : List FrontTok}
+    (hu : u = "-" ∨ u = "!" ∨ u = "~" ∨
+        u = "&" ∨ u = "*") :
+    parseRExprF (fuel + 1) minPrec
+        (FrontTok.op u :: rest) =
+      match parseRExprF fuel 14 rest with
+      | some (e, rest') =>
+          parseRContinueF fuel minPrec
+            (ParserPostfixBinary.BExpr.unary u e) rest'
+      | none => none := by
+  rcases hu with rfl | rfl | rfl | rfl | rfl <;> rfl
+
+/-- Equation: a non-unary head goes through the
+    fragment primary, then the loop. -/
+theorem parseRExprF_primary {fuel minPrec : Nat}
+    {toks : List FrontTok}
+    (h : ∀ (u : String) (rest : List FrontTok),
+      u = "-" ∨ u = "!" ∨ u = "~" ∨ u = "&" ∨
+        u = "*" →
+      toks ≠ FrontTok.op u :: rest) :
+    parseRExprF (fuel + 1) minPrec toks =
+      match parsePrimaryF (fuel + 1) toks with
+      | some (e, rest) =>
+          parseRContinueF fuel minPrec (ParserPostfixBinary.BExpr.base e) rest
+      | none => none := by
+  cases toks with
+  | nil => rfl
+  | cons t toks =>
+      cases t with
+      | op o =>
+          by_cases ho : o = "-" ∨ o = "!" ∨ o = "~" ∨
+              o = "&" ∨ o = "*"
+          · exact absurd rfl (h o toks ho)
+          · have h1 : o ≠ "-" :=
+              fun hh => ho (Or.inl hh)
+            have h2 : o ≠ "!" :=
+              fun hh => ho (Or.inr (Or.inl hh))
+            have h3 : o ≠ "~" :=
+              fun hh => ho (Or.inr (Or.inr (Or.inl hh)))
+            have h4 : o ≠ "&" :=
+              fun hh => ho (Or.inr (Or.inr (Or.inr (Or.inl hh))))
+            have h5 : o ≠ "*" :=
+              fun hh => ho (Or.inr (Or.inr (Or.inr (Or.inr hh))))
+            simp [parseRExprF, h1, h2, h3, h4, h5]
+      | _ => rfl
+
+/-- Equation: the loop at an operator head. -/
+theorem parseRContinueF_op (fuel minPrec : Nat)
+    (left : ParserPostfixBinary.BExpr) (o : String) (rest : List FrontTok) :
+    parseRContinueF (fuel + 1) minPrec left
+        (FrontTok.op o :: rest) =
+      if frontPrec o = 0 then
+        some (left, FrontTok.op o :: rest)
+      else if frontRightAssoc o then
+        if frontPrec o < minPrec then
+          some (left, FrontTok.op o :: rest)
+        else
+          match parseRExprF fuel (frontPrec o - 1) rest with
+          | some (rhs, rest') =>
+              parseRContinueF fuel minPrec
+                (ParserPostfixBinary.BExpr.binary o left rhs) rest'
+          | none => none
+      else if frontPrec o ≤ minPrec then
+        some (left, FrontTok.op o :: rest)
+      else if o = "(" then
+        match parseArgsF fuel rest with
+        | some (args, rest') =>
+            parseRContinueF fuel minPrec
+              (ParserPostfixBinary.BExpr.call left args) rest'
+        | none => none
+      else if o = "[" then
+        match parseExprF fuel 0 rest with
+        | some (i, FrontTok.op "]" :: rest') =>
+            parseRContinueF fuel minPrec
+              (ParserPostfixBinary.BExpr.index left i) rest'
+        | _ => none
+      else if o = "." then
+        match rest with
+        | FrontTok.ident s :: rest' =>
+            parseRContinueF fuel minPrec
+              (ParserPostfixBinary.BExpr.member left s) rest'
+        | FrontTok.intLit s "" :: rest' =>
+            parseRContinueF fuel minPrec
+              (ParserPostfixBinary.BExpr.member left s) rest'
+        | _ => some (left, FrontTok.op o :: rest)
+      else if o = "?" then
+        parseRContinueF fuel minPrec
+          (ParserPostfixBinary.BExpr.propagate left) rest
+      else
+        match parseRExprF fuel (frontPrec o) rest with
+        | some (rhs, rest') =>
+            parseRContinueF fuel minPrec
+              (ParserPostfixBinary.BExpr.binary o left rhs) rest'
+        | none => none := rfl
+
+/-- A stopping loop step: the specification bundle for
+    returning the input expression untouched, given the
+    head is not consumable (or is a dot stop). -/
+theorem rContinue_stop_spec {fuel minPrec : Nat}
+    {left e : ParserPostfixBinary.BExpr} {toks rest : List FrontTok}
+    (hwf : RExprWF left)
+    (h : some (left, toks) = some (e, rest))
+    (hmax : toks.length < fuel →
+      frontConsumable minPrec toks → DotStop toks) :
+    rest.length ≤ toks.length ∧ TokSuffix rest toks ∧
+      RExprWF e ∧
+      (toks.length < fuel →
+        frontConsumable minPrec rest → DotStop rest) := by
+  injection h with h
+  obtain ⟨rfl, rfl⟩ := Prod.mk.inj h
+  exact ⟨Nat.le_refl _, ⟨[], rfl⟩, hwf, hmax⟩
+
+/-- Combining an advancing first stage with the loop:
+    the expression specification at `fuel + 1` from the
+    loop specification at `fuel`. -/
+theorem rExpr_of_continue {fuel minPrec : Nat}
+    {toks rest₁ rest : List FrontTok} {e : ParserPostfixBinary.BExpr}
+    (hlen₁ : rest₁.length < toks.length)
+    (hsuf₁ : TokSuffix rest₁ toks)
+    (hcont : rest.length ≤ rest₁.length ∧
+      TokSuffix rest rest₁ ∧ RExprWF e ∧
+      (rest₁.length < fuel →
+        frontConsumable minPrec rest → DotStop rest)) :
+    rest.length < toks.length ∧ TokSuffix rest toks ∧
+      RExprWF e ∧
+      (toks.length < fuel + 1 →
+        frontConsumable minPrec rest → DotStop rest) := by
+  obtain ⟨hlen₂, hsuf₂, hwf, hmax⟩ := hcont
+  exact ⟨by omega, hsuf₂.trans hsuf₁, hwf,
+    fun hfuel hcons => hmax (by omega) hcons⟩
+
+/-- Combining a consuming loop step with the remaining
+    loop: the loop specification at `fuel + 1` from the
+    loop specification at `fuel`. -/
+theorem rContinue_of_step {fuel minPrec : Nat}
+    {toks rest₁ rest : List FrontTok} {e : ParserPostfixBinary.BExpr}
+    (hlen₁ : rest₁.length < toks.length)
+    (hsuf₁ : TokSuffix rest₁ toks)
+    (hcont : rest.length ≤ rest₁.length ∧
+      TokSuffix rest rest₁ ∧ RExprWF e ∧
+      (rest₁.length < fuel →
+        frontConsumable minPrec rest → DotStop rest)) :
+    rest.length ≤ toks.length ∧ TokSuffix rest toks ∧
+      RExprWF e ∧
+      (toks.length < fuel + 1 →
+        frontConsumable minPrec rest → DotStop rest) := by
+  obtain ⟨hlen₂, hsuf₂, hwf, hmax⟩ := hcont
+  exact ⟨by omega, hsuf₂.trans hsuf₁, hwf,
+    fun hfuel hcons => hmax (by omega) hcons⟩
+
+/-- Progress, well-formedness and maximality for both
+    halves of the unified loop at once, by fuel
+    induction. -/
+theorem parseR_aux : ∀ fuel : Nat,
+    (∀ (minPrec : Nat) (toks : List FrontTok)
+        (e : ParserPostfixBinary.BExpr) (rest : List FrontTok),
+      parseRExprF fuel minPrec toks = some (e, rest) →
+      rest.length < toks.length ∧ TokSuffix rest toks ∧
+        RExprWF e ∧
+        (toks.length < fuel →
+          frontConsumable minPrec rest → DotStop rest)) ∧
+    (∀ (minPrec : Nat) (left : ParserPostfixBinary.BExpr)
+        (toks : List FrontTok) (e : ParserPostfixBinary.BExpr)
+        (rest : List FrontTok),
+      RExprWF left →
+      parseRContinueF fuel minPrec left toks =
+        some (e, rest) →
+      rest.length ≤ toks.length ∧ TokSuffix rest toks ∧
+        RExprWF e ∧
+        (toks.length < fuel →
+          frontConsumable minPrec rest → DotStop rest)) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      constructor
+      · intro minPrec toks e rest h
+        cases h
+      · intro minPrec left toks e rest hwf h
+        exact rContinue_stop_spec hwf h
+          (fun hfuel =>
+            absurd hfuel (Nat.not_lt_zero _))
+  | succ fuel ih =>
+      obtain ⟨ihExpr, ihCont⟩ := ih
+      constructor
+      · intro minPrec toks e rest h
+        by_cases hhead : ∃ (u : String)
+            (rest₀ : List FrontTok),
+            (u = "-" ∨ u = "!" ∨ u = "~" ∨ u = "&" ∨
+              u = "*") ∧
+            toks = FrontTok.op u :: rest₀
+        · obtain ⟨u, rest₀, hu, rfl⟩ := hhead
+          rw [parseRExprF_unary hu] at h
+          cases hInner : parseRExprF fuel 14 rest₀ with
+          | none => simp [hInner] at h
+          | some p =>
+              obtain ⟨e₁, rest₁⟩ := p
+              simp only [hInner] at h
+              obtain ⟨hlen₁, hsuf₁, hwf₁, -⟩ :=
+                ihExpr 14 rest₀ e₁ rest₁ hInner
+              have hwf' : RExprWF (ParserPostfixBinary.BExpr.unary u e₁) :=
+                RExprWF.unary hu hwf₁
+              exact rExpr_of_continue
+                (by simp at hlen₁ ⊢; omega) hsuf₁.cons
+                (ihCont minPrec _ rest₁ e rest hwf' h)
+        · rw [parseRExprF_primary
+            (fun u rest₀ hu hcon =>
+              hhead ⟨u, rest₀, hu, hcon⟩)] at h
+          cases hPrim : parsePrimaryF (fuel + 1) toks with
+          | none => simp [hPrim] at h
+          | some p =>
+              obtain ⟨e₀, rest₁⟩ := p
+              simp only [hPrim] at h
+              obtain ⟨hlen₁, hsuf₁⟩ :=
+                parsePrimaryF_progress hPrim
+              exact rExpr_of_continue hlen₁ hsuf₁
+                (ihCont minPrec _ rest₁ e rest
+                  (RExprWF.base e₀) h)
+      · intro minPrec left toks e rest hwf h
+        cases toks with
+        | nil =>
+            exact rContinue_stop_spec hwf h
+              (fun _ hcons => by cases hcons)
+        | cons t toks =>
+            cases t with
+            | op o =>
+                rw [parseRContinueF_op] at h
+                by_cases hprec : frontPrec o = 0
+                · rw [if_pos hprec] at h
+                  exact rContinue_stop_spec hwf h
+                    (fun _ hcons => by
+                      obtain ⟨hprec', -⟩ := hcons
+                      exact absurd hprec hprec')
+                · rw [if_neg hprec] at h
+                  by_cases hra : frontRightAssoc o = true
+                  · rw [if_pos hra] at h
+                    by_cases hlt : frontPrec o < minPrec
+                    · rw [if_pos hlt] at h
+                      exact rContinue_stop_spec hwf h
+                        (fun _ hcons => by
+                          obtain ⟨-, hcase⟩ := hcons
+                          rcases hcase with
+                            ⟨-, hle⟩ | ⟨hra', -⟩
+                          · omega
+                          · rw [hra] at hra'
+                            cases hra')
+                    · rw [if_neg hlt] at h
+                      cases hRhs : parseRExprF fuel
+                          (frontPrec o - 1) toks with
+                      | none => simp [hRhs] at h
+                      | some p =>
+                          obtain ⟨rhs, rest₁⟩ := p
+                          simp only [hRhs] at h
+                          obtain ⟨hlen₁, hsuf₁, hwf₁, -⟩ :=
+                            ihExpr _ toks rhs rest₁ hRhs
+                          have hwf' : RExprWF
+                              (ParserPostfixBinary.BExpr.binary o left rhs) :=
+                            RExprWF.binary hprec
+                              (isPostfixOp_eq_false_of_rightAssoc
+                                hra) hwf hwf₁
+                          exact rContinue_of_step
+                            (by simp at hlen₁ ⊢; omega)
+                            hsuf₁.cons
+                            (ihCont minPrec _ rest₁ e rest
+                              hwf' h)
+                  · rw [if_neg hra] at h
+                    by_cases hle : frontPrec o ≤ minPrec
+                    · rw [if_pos hle] at h
+                      exact rContinue_stop_spec hwf h
+                        (fun _ hcons => by
+                          obtain ⟨-, hcase⟩ := hcons
+                          rcases hcase with
+                            ⟨hra', -⟩ | ⟨-, hlt⟩
+                          · exact absurd hra' hra
+                          · omega)
+                    · rw [if_neg hle] at h
+                      by_cases ho1 : o = "("
+                      · subst ho1
+                        rw [if_pos rfl] at h
+                        cases hArgs :
+                            parseArgsF fuel toks with
+                        | none => simp [hArgs] at h
+                        | some q =>
+                            obtain ⟨args, rest₁⟩ := q
+                            simp only [hArgs] at h
+                            obtain ⟨hlen₁, hsuf₁⟩ :=
+                              parseArgsF_progress fuel
+                                toks args rest₁ hArgs
+                            exact rContinue_of_step
+                              (by simp at hlen₁ ⊢; omega)
+                              hsuf₁.cons
+                              (ihCont minPrec _ rest₁ e
+                                rest
+                                (RExprWF.call args hwf) h)
+                      · rw [if_neg ho1] at h
+                        by_cases ho2 : o = "["
+                        · subst ho2
+                          rw [if_pos rfl] at h
+                          cases hExpr :
+                              parseExprF fuel 0 toks with
+                          | none => simp [hExpr] at h
+                          | some p =>
+                              obtain ⟨i, rest₁⟩ := p
+                              obtain ⟨hlen₁, hsuf₁⟩ :=
+                                parseExprF_progress hExpr
+                              cases rest₁ with
+                              | nil => simp [hExpr] at h
+                              | cons t₁ rest₁ =>
+                                  by_cases ht₁ :
+                                      t₁ = FrontTok.op "]"
+                                  · subst ht₁
+                                    simp only [hExpr] at h
+                                    exact rContinue_of_step
+                                      (by
+                                        simp at hlen₁ ⊢
+                                        omega)
+                                      hsuf₁.tail.cons
+                                      (ihCont minPrec _
+                                        rest₁ e rest
+                                        (RExprWF.index i
+                                          hwf) h)
+                                  · have hnone :
+                                        (match some
+                                            (i, t₁ :: rest₁)
+                                          with
+                                        | some (i,
+                                            FrontTok.op "]" ::
+                                              rest') =>
+                                            parseRContinueF
+                                              fuel minPrec
+                                              (ParserPostfixBinary.BExpr.index
+                                                left i)
+                                              rest'
+                                        | _ => none) =
+                                          none := by
+                                      cases t₁ <;>
+                                        simp [ht₁]
+                                    simp only [hExpr] at h
+                                    rw [hnone] at h
+                                    cases h
+                        · rw [if_neg ho2] at h
+                          by_cases ho3 : o = "."
+                          · subst ho3
+                            rw [if_pos rfl] at h
+                            cases toks with
+                            | nil =>
+                                exact rContinue_stop_spec
+                                  hwf h (fun _ _ => by
+                                    simp [DotStop])
+                            | cons t₁ toks₁ =>
+                                cases t₁ with
+                                | ident s =>
+                                    change parseRContinueF
+                                        fuel minPrec
+                                        (ParserPostfixBinary.BExpr.member left s)
+                                        toks₁ =
+                                      some (e, rest) at h
+                                    exact rContinue_of_step
+                                      (by simp; omega)
+                                      ⟨[FrontTok.op ".",
+                                        FrontTok.ident s],
+                                        rfl⟩
+                                      (ihCont minPrec _
+                                        toks₁ e rest
+                                        (RExprWF.member s
+                                          hwf) h)
+                                | intLit s sfx =>
+                                    by_cases hsfx :
+                                        sfx = ""
+                                    · subst hsfx
+                                      change
+                                        parseRContinueF
+                                          fuel minPrec
+                                          (ParserPostfixBinary.BExpr.member
+                                            left s)
+                                          toks₁ =
+                                        some (e, rest) at h
+                                      exact rContinue_of_step
+                                        (by simp; omega)
+                                        ⟨[FrontTok.op ".",
+                                          FrontTok.intLit
+                                            s ""],
+                                          rfl⟩
+                                        (ihCont minPrec _
+                                          toks₁ e rest
+                                          (RExprWF.member s
+                                            hwf) h)
+                                    · simp [hsfx] at h
+                                      obtain ⟨rfl, rfl⟩ := h
+                                      exact ⟨Nat.le_refl _,
+                                        ⟨[], rfl⟩, hwf,
+                                        fun _ _ => by
+                                          simp [DotStop,
+                                            hsfx]⟩
+                                | _ =>
+                                    exact
+                                      rContinue_stop_spec
+                                        hwf h (fun _ _ => by
+                                          simp [DotStop])
+                          · rw [if_neg ho3] at h
+                            by_cases ho4 : o = "?"
+                            · subst ho4
+                              rw [if_pos rfl] at h
+                              exact rContinue_of_step
+                                (by simp)
+                                ⟨[FrontTok.op "?"], rfl⟩
+                                (ihCont minPrec _ toks e
+                                  rest
+                                  (RExprWF.propagate hwf)
+                                  h)
+                            · rw [if_neg ho4] at h
+                              cases hRhs : parseRExprF
+                                  fuel (frontPrec o)
+                                  toks with
+                              | none => simp [hRhs] at h
+                              | some p =>
+                                  obtain ⟨rhs, rest₁⟩ := p
+                                  simp only [hRhs] at h
+                                  obtain ⟨hlen₁, hsuf₁,
+                                    hwf₁, -⟩ :=
+                                    ihExpr _ toks rhs
+                                      rest₁ hRhs
+                                  have hwf' : RExprWF
+                                      (ParserPostfixBinary.BExpr.binary o
+                                        left rhs) :=
+                                    RExprWF.binary hprec
+                                      (isPostfixOp_eq_false
+                                        ho1 ho2 ho3 ho4)
+                                      hwf hwf₁
+                                  exact rContinue_of_step
+                                    (by
+                                      simp at hlen₁ ⊢
+                                      omega)
+                                    hsuf₁.cons
+                                    (ihCont minPrec _
+                                      rest₁ e rest hwf' h)
+            | _ =>
+                exact rContinue_stop_spec hwf h
+                  (fun _ hcons => by cases hcons)
+
+/-- A successful full-prefix expression parse strictly
+    advances and leaves a suffix remainder. -/
+theorem parseRExprF_progress {fuel minPrec : Nat}
+    {toks : List FrontTok} {e : ParserPostfixBinary.BExpr}
+    {rest : List FrontTok}
+    (h : parseRExprF fuel minPrec toks = some (e, rest)) :
+    rest.length < toks.length ∧ TokSuffix rest toks :=
+  let hspec := (parseR_aux fuel).1 minPrec toks e rest h
+  ⟨hspec.1, hspec.2.1⟩
+
+/-- The full-prefix loop never goes backwards. -/
+theorem parseRContinueF_progress {fuel minPrec : Nat}
+    {left e : ParserPostfixBinary.BExpr} {toks rest : List FrontTok}
+    (hwf : RExprWF left)
+    (h : parseRContinueF fuel minPrec left toks =
+      some (e, rest)) :
+    rest.length ≤ toks.length ∧ TokSuffix rest toks :=
+  let hspec :=
+    (parseR_aux fuel).2 minPrec left toks e rest hwf h
+  ⟨hspec.1, hspec.2.1⟩
+
+/-- Every tree the full-prefix expression parser
+    produces is well-formed: binary nodes never carry
+    a postfix operator and unary nodes carry one of
+    the five surface prefix operators. -/
+theorem parseRExprF_wf {fuel minPrec : Nat}
+    {toks : List FrontTok} {e : ParserPostfixBinary.BExpr}
+    {rest : List FrontTok}
+    (h : parseRExprF fuel minPrec toks = some (e, rest)) :
+    RExprWF e :=
+  ((parseR_aux fuel).1 minPrec toks e rest h).2.2.1
+
+/-- The loop preserves well-formedness. -/
+theorem parseRContinueF_wf {fuel minPrec : Nat}
+    {left e : ParserPostfixBinary.BExpr} {toks rest : List FrontTok}
+    (hwf : RExprWF left)
+    (h : parseRContinueF fuel minPrec left toks =
+      some (e, rest)) :
+    RExprWF e :=
+  ((parseR_aux fuel).2 minPrec left toks e rest hwf
+    h).2.2.1
+
+/-- Maximality: with fuel exceeding the token count, a
+    successful full-prefix parse stops only where the head
+    operator is not consumable at the minimum
+    precedence, or at a dot with no field. -/
+theorem parseRExprF_maximal {fuel minPrec : Nat}
+    {toks : List FrontTok} {e : ParserPostfixBinary.BExpr}
+    {rest : List FrontTok}
+    (hfuel : toks.length < fuel)
+    (h : parseRExprF fuel minPrec toks = some (e, rest)) :
+    frontConsumable minPrec rest → DotStop rest :=
+  ((parseR_aux fuel).1 minPrec toks e rest h).2.2.2
+    hfuel
+
+/-- Maximality for the loop itself. -/
+theorem parseRContinueF_maximal {fuel minPrec : Nat}
+    {left e : ParserPostfixBinary.BExpr} {toks rest : List FrontTok}
+    (hwf : RExprWF left)
+    (hfuel : toks.length < fuel)
+    (h : parseRContinueF fuel minPrec left toks =
+      some (e, rest)) :
+    frontConsumable minPrec rest → DotStop rest :=
+  ((parseR_aux fuel).2 minPrec left toks e rest hwf
+    h).2.2.2 hfuel
+
+/-- A dot stop is never an always-succeeding postfix
+    head. -/
+theorem dotStop_not_startsSimplePostfix
+    {toks : List FrontTok} (h : DotStop toks) :
+    ¬ StartsSimplePostfix toks := by
+  cases toks with
+  | nil => simp [StartsSimplePostfix]
+  | cons t toks =>
+      cases t with
+      | op o =>
+          by_cases ho : o = "?"
+          · subst ho
+            simp [DotStop] at h
+          · by_cases hd : o = "."
+            · subst hd
+              cases toks with
+              | nil => simp [StartsSimplePostfix]
+              | cons t₁ toks₁ =>
+                  cases t₁ with
+                  | ident s => simp [DotStop] at h
+                  | intLit s sfx =>
+                      by_cases hsfx : sfx = ""
+                      · subst hsfx
+                        simp [DotStop] at h
+                      · simp [StartsSimplePostfix, hsfx]
+                  | _ => simp [StartsSimplePostfix]
+            · simp [StartsSimplePostfix, ho, hd]
+      | _ => simp [StartsSimplePostfix]
+
+/-- An always-succeeding postfix head is consumable at
+    any minimum precedence up to the unary level. -/
+theorem frontConsumable_of_startsSimplePostfix
+    {minPrec : Nat} {toks : List FrontTok}
+    (hmin : minPrec ≤ 14)
+    (h : StartsSimplePostfix toks) :
+    frontConsumable minPrec toks := by
+  cases toks with
+  | nil => cases h
+  | cons t toks =>
+      cases t with
+      | op o =>
+          by_cases ho : o = "?" ∨ o = "."
+          · rcases ho with rfl | rfl
+            · exact ⟨by decide, Or.inr ⟨by decide, by
+                have h15 : frontPrec "?" = 15 := by
+                  decide
+                omega⟩⟩
+            · exact ⟨by decide, Or.inr ⟨by decide, by
+                have h15 : frontPrec "." = 15 := by
+                  decide
+                omega⟩⟩
+          · exfalso
+            have h1 : o ≠ "?" :=
+              fun hh => ho (Or.inl hh)
+            have h2 : o ≠ "." :=
+              fun hh => ho (Or.inr hh)
+            simp [StartsSimplePostfix, h1, h2] at h
+      | _ => cases h
+
+/-- At minimum precedence at most 14, a successful
+    full-prefix parse with fuel exceeding the token count
+    never stops in front of `?`, `.name` or `.0`: the
+    chain is maximal inside the binary loop too. -/
+theorem parseRExprF_not_startsSimplePostfix
+    {fuel minPrec : Nat} {toks : List FrontTok}
+    {e : ParserPostfixBinary.BExpr} {rest : List FrontTok}
+    (hmin : minPrec ≤ 14)
+    (hfuel : toks.length < fuel)
+    (h : parseRExprF fuel minPrec toks = some (e, rest)) :
+    ¬ StartsSimplePostfix rest :=
+  fun hstart =>
+    dotStop_not_startsSimplePostfix
+      (parseRExprF_maximal hfuel h
+        (frontConsumable_of_startsSimplePostfix hmin
+          hstart)) hstart
+
+/-- Shape: address-of at precedence 14 gathers the
+    postfix layer at 15 into its operand: `&a.b` is
+    `&(a.b)`, for all names. -/
+theorem parseRExprF_addr_member (a b : String) :
+    parseRExprF 20 0
+        [FrontTok.op "&", FrontTok.ident a,
+          FrontTok.op ".", FrontTok.ident b] =
+      some (ParserPostfixBinary.BExpr.unary "&"
+        (ParserPostfixBinary.BExpr.member (ParserPostfixBinary.BExpr.base (FrontExpr.var a))
+          b), []) := by
+  simp [parseRExprF, parseRContinueF, parsePrimaryF,
+    frontPrec, frontRightAssoc, frontAssignOps]
+
+/-- Shape: dereference gathers member and propagate:
+    `*p.field?` is `*((p.field)?)`, for all names. -/
+theorem parseRExprF_deref_member_propagate
+    (p field : String) :
+    parseRExprF 20 0
+        [FrontTok.op "*", FrontTok.ident p,
+          FrontTok.op ".", FrontTok.ident field,
+          FrontTok.op "?"] =
+      some (ParserPostfixBinary.BExpr.unary "*"
+        (ParserPostfixBinary.BExpr.propagate
+          (ParserPostfixBinary.BExpr.member (ParserPostfixBinary.BExpr.base (FrontExpr.var p))
+            field)), []) := by
+  simp [parseRExprF, parseRContinueF, parsePrimaryF,
+    frontPrec, frontRightAssoc, frontAssignOps]
+
+/-- Shape: a binary operator after the operand
+    combines outside the address-of: `&a + b` is
+    `(&a) + b`, for all names. -/
+theorem parseRExprF_addr_add (a b : String) :
+    parseRExprF 20 0
+        [FrontTok.op "&", FrontTok.ident a,
+          FrontTok.op "+", FrontTok.ident b] =
+      some (ParserPostfixBinary.BExpr.binary "+"
+        (ParserPostfixBinary.BExpr.unary "&" (ParserPostfixBinary.BExpr.base (FrontExpr.var a)))
+        (ParserPostfixBinary.BExpr.base (FrontExpr.var b)), []) := by
+  simp [parseRExprF, parseRContinueF, parsePrimaryF,
+    frontPrec, frontRightAssoc, frontAssignOps]
+
+/-- Shape: address-of on the right of `+` gathers its
+    chain inside the right side: `a + &b.c`, for all
+    names. -/
+theorem parseRExprF_add_addr_member (a b c : String) :
+    parseRExprF 24 0
+        [FrontTok.ident a, FrontTok.op "+",
+          FrontTok.op "&", FrontTok.ident b,
+          FrontTok.op ".", FrontTok.ident c] =
+      some (ParserPostfixBinary.BExpr.binary "+"
+        (ParserPostfixBinary.BExpr.base (FrontExpr.var a))
+        (ParserPostfixBinary.BExpr.unary "&"
+          (ParserPostfixBinary.BExpr.member (ParserPostfixBinary.BExpr.base (FrontExpr.var b))
+            c)), []) := by
+  simp [parseRExprF, parseRContinueF, parsePrimaryF,
+    frontPrec, frontRightAssoc, frontAssignOps]
+
+/-- Shape: prefix operators stack right-associatively
+    at the unary level: `-&a.b` is `-(&(a.b))`, for
+    all names. -/
+theorem parseRExprF_neg_addr_member (a b : String) :
+    parseRExprF 20 0
+        [FrontTok.op "-", FrontTok.op "&",
+          FrontTok.ident a, FrontTok.op ".",
+          FrontTok.ident b] =
+      some (ParserPostfixBinary.BExpr.unary "-"
+        (ParserPostfixBinary.BExpr.unary "&"
+          (ParserPostfixBinary.BExpr.member (ParserPostfixBinary.BExpr.base (FrontExpr.var a))
+            b)), []) := by
+  simp [parseRExprF, parseRContinueF, parsePrimaryF,
+    frontPrec, frontRightAssoc, frontAssignOps]
+
+/-- Shape: `&*p` is `&(*p)`, for all names. -/
+theorem parseRExprF_addr_deref (p : String) :
+    parseRExprF 20 0
+        [FrontTok.op "&", FrontTok.op "*",
+          FrontTok.ident p] =
+      some (ParserPostfixBinary.BExpr.unary "&"
+        (ParserPostfixBinary.BExpr.unary "*"
+          (ParserPostfixBinary.BExpr.base (FrontExpr.var p))), []) := by
+  simp [parseRExprF, parseRContinueF, parsePrimaryF,
+    frontPrec, frontRightAssoc, frontAssignOps]
+
+/-- Shape: position decides the glyph: in `a & *b`
+    the first `&` is binary bit-and and the `*` is
+    prefix dereference, for all names. -/
+theorem parseRExprF_bitand_deref (a b : String) :
+    parseRExprF 20 0
+        [FrontTok.ident a, FrontTok.op "&",
+          FrontTok.op "*", FrontTok.ident b] =
+      some (ParserPostfixBinary.BExpr.binary "&"
+        (ParserPostfixBinary.BExpr.base (FrontExpr.var a))
+        (ParserPostfixBinary.BExpr.unary "*"
+          (ParserPostfixBinary.BExpr.base (FrontExpr.var b))), []) := by
+  simp [parseRExprF, parseRContinueF, parsePrimaryF,
+    frontPrec, frontRightAssoc, frontAssignOps]
+
+/-- Shape: assignment combines outside the
+    dereference: `*p = q` assigns through `*p`, for
+    all names. -/
+theorem parseRExprF_deref_assign (p q : String) :
+    parseRExprF 20 0
+        [FrontTok.op "*", FrontTok.ident p,
+          FrontTok.op "=", FrontTok.ident q] =
+      some (ParserPostfixBinary.BExpr.binary "="
+        (ParserPostfixBinary.BExpr.unary "*"
+          (ParserPostfixBinary.BExpr.base (FrontExpr.var p)))
+        (ParserPostfixBinary.BExpr.base (FrontExpr.var q)), []) := by
+  simp [parseRExprF, parseRContinueF, parsePrimaryF,
+    frontPrec, frontRightAssoc, frontAssignOps]
+
+-- Address of a call result, then indexed.
+example :
+    parseRExprF 30 0
+      [FrontTok.op "&", FrontTok.ident "f",
+        FrontTok.op "(", FrontTok.ident "x",
+        FrontTok.op ")", FrontTok.op "[",
+        FrontTok.intLit "0" "", FrontTok.op "]"] =
+      some (ParserPostfixBinary.BExpr.unary "&"
+        (ParserPostfixBinary.BExpr.index
+          (ParserPostfixBinary.BExpr.call (ParserPostfixBinary.BExpr.base (FrontExpr.var "f"))
+            [FrontExpr.var "x"])
+          (FrontExpr.intLit 0)), []) := by decide
+
+-- Definite errors: missing operand after `&` / `*`.
+example :
+    parseRExprF 20 0 [FrontTok.op "&"] = none := by
+  decide
+
+example :
+    parseRExprF 20 0
+      [FrontTok.op "*", FrontTok.op "+",
+        FrontTok.ident "a"] = none := by decide
+
+end ParserPrefixRef
+
 /- ── Backend control-flow and call core ─────────────────────
 
    The backend preservation subset above covers

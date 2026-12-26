@@ -75,6 +75,38 @@ of the release notes, not an afterthought.
   *Proc. ACM Program. Lang.* 3 (ICFP), 2019
   (correctness with foreign components); Leroy, *CACM*
   52(7), 2009.
+- Formal core: parser prefix address-of/dereference
+  ∀-theorems — a `ParserPrefixRef` model in
+  `tests/formal/lean/XPhageCore.lean` of the
+  precedence-climbing loop with the full surface
+  prefix set, closing the gap the
+  `ParserPostfixBinary` model left open: `parse_prefix`
+  in parser.cpp also takes `&` (address-of, for FFI
+  out-parameters) and `*` (dereference of a raw
+  pointer), each recursing at `Prec::Unary` (14) like
+  `-`/`!`/`~`, so a postfix layer at 15 is gathered
+  inside the operand while a binary operator after it
+  combines outside, and the same glyphs stay binary
+  after a completed left side. Proved for every token
+  list, fuel and minimum precedence: successful parses
+  strictly advance and the loop never goes backwards
+  (`parseRExprF_progress`, `parseRContinueF_progress`),
+  produced trees are well-formed with binary nodes
+  never carrying a postfix operator and unary nodes
+  carrying one of `-`/`!`/`~`/`&`/`*`
+  (`parseRExprF_wf`), and with fuel exceeding the
+  token count the remainder head is not consumable at
+  the current minimum precedence except for a dot with
+  no field (`parseRExprF_maximal`), so the chain is
+  maximal in this loop too
+  (`parseRExprF_not_startsSimplePostfix`); shape
+  theorems pin `&a.b`, `*p.field?`, `&a + b`,
+  `a + &b.c`, `-&a.b`, `&*p`, `a & *b` and `*p = q`
+  for all names. Postfix or prefix `&`/`*` nested
+  inside call arguments/index expressions, lambdas and
+  generics stay outside. Sources: Pratt, *POPL* 1973;
+  ISO/IEC 9899:2011 (C11) §6.5.2–6.5.3. Not a
+  whole-language claim, limitations stays.
 
 - Formal core: backend closure (defunctionalization)
   ∀-theorem — the `BackendControl` model gains a
