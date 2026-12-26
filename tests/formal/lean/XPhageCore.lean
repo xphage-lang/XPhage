@@ -5,7 +5,8 @@ The proof is split into layer modules under `XPhageCore/`
 (Core, Ownership, Backend, BackendAbi, Semantics, Frontend,
 Parser, Optimisation, Diagnostics, Algo, Linkage, AlgoPaths,
 AlgoMore, ParserExt, BackendControl, BackendHeap,
-BackendClosureFfi), each importing the previous layer.
+BackendClosureFfi, BackendCurry), each importing the
+previous layer.
 Declaration names are unchanged from the single-file form.
 Scope, honestly: a mechanized proof for the modelled
 fragment only — not the whole language, not the compiler,
@@ -30,3 +31,4 @@ import XPhageCore.ParserExt
 import XPhageCore.BackendControl
 import XPhageCore.BackendHeap
 import XPhageCore.BackendClosureFfi
+import XPhageCore.BackendCurry
