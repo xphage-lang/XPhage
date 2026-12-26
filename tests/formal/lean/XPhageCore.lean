@@ -75635,7 +75635,7 @@ example :
    (simulation/preservation discipline).  The model
    and proofs are this project's own; no code
    copied.  Not a whole-language claim, limitations
-   stays, no `sorry`. -/
+   stays, No `sorry`. -/
 
 /-- Closure machine instructions: the control-flow
     core plus one indirect call.  The capture width
@@ -77985,6 +77985,628 @@ example :
         (.app (.lam 0 [.lit 0]) (.lit 5)) =
       some (.ofV (.ofD (.ofN (.int 5)))) := by
   decide
+
+/- ── FFI: extern calls over a foreign table ──
+   An extern call crosses to foreign code through a
+   declared signature: `ForeignSig` gives each foreign
+   id its declared arity, `ForeignTable` is the foreign
+   side itself, a function from the marshalled argument
+   slots to an optional result slot (`none` is foreign
+   failure or an unknown id), and `ForeignWF` ties the
+   two together -- the foreign side only ever answers
+   at its declared arity, so an undeclared id always
+   fails.  Source expressions are scalar: literals,
+   arithmetic, and `extern id args` with any number of
+   argument expressions, themselves possibly extern
+   calls.  Compilation evaluates the arguments left to
+   right, leaving one flat integer slot per argument on
+   the stack, last argument on top, then one new
+   instruction, `callExt id arity`, pops exactly the
+   declared arity of slots, restores source order, hands
+   them to the foreign table, and pushes the single
+   result slot; the caller stack below the argument
+   frame is untouched.  The marshalling width comes
+   from the declared signature, as a prototype drives a
+   real FFI call, so preservation is stated for
+   well-formed expressions (`EExprWF`: every extern
+   site supplies exactly its declared arity); an
+   ill-formed site is outside the theorem and the
+   machine would consume caller slots, shown by example
+   below.  Proved for every signature, foreign table,
+   well-formed expression, code continuation and caller
+   stack: if the source evaluates within its fuel, the
+   compiled segment runs to the continuation with
+   exactly the result slot pushed
+   (`compileE_preserves`); whole programs halt holding
+   exactly that slot (`compileE_program_halts`); a
+   foreign failure and a call to an undeclared id fail
+   on both sides (`compileE_extern_failure`,
+   `compileE_extern_undeclared`); and literal arguments
+   reach the foreign side in source order
+   (`eEval_extern_lits`).  Honest scope: scalar integer
+   arguments and one scalar result only -- no strings,
+   pointers, aggregates, floats, variadic calls or
+   struct returns; the foreign side is an opaque pure
+   function, so there are no callbacks or re-entry into
+   XPhage, no foreign side effects or state, and no
+   ownership transfer across the boundary; the real C
+   ABI (registers, alignment, calling convention,
+   symbol resolution) and the C++ emitter's extern
+   lowering are outside, as is combining this layer
+   with the heap/closure layers.  Sources: Matthews &
+   Findler, "Operational Semantics for Multi-Language
+   Programs", ACM TOPLAS 31(3), 2009 (the boundary as
+   the place where control and values cross between
+   languages); Patterson & Ahmed, "The Next 700
+   Compiler Correctness Theorems", Proc. ACM Program.
+   Lang. 3 (ICFP), 2019 (correctness in the presence of
+   linking with foreign components); Leroy, "Formal
+   Verification of a Realistic Compiler", CACM 52(7),
+   2009 (simulation/preservation discipline).  The
+   model and proofs are this project's own; no code
+   copied.  Not a whole-language claim, limitations
+   stays.  No `sorry`. -/
+
+/-- FFI-layer expressions: scalar literals and
+    arithmetic, plus an extern call to foreign id
+    `id` with argument expressions in source order. -/
+inductive EExpr where
+  | lit (n : Int)
+  | add (a b : EExpr)
+  | sub (a b : EExpr)
+  | mul (a b : EExpr)
+  | neg (a : EExpr)
+  | extern (id : Nat) (args : List EExpr)
+  deriving Repr
+
+/-- The foreign side: argument slots in source
+    order to an optional result slot; `none` is
+    foreign failure or an unknown id. -/
+abbrev ForeignTable := Nat → List Int → Option Int
+/-- Declared foreign signatures: the arity each
+    foreign id is declared with, `none` undeclared. -/
+abbrev ForeignSig := Nat → Option Nat
+
+/-- A foreign table is well-formed for a signature
+    when it only ever answers at the declared
+    arity; in particular an undeclared id always
+    fails. -/
+def ForeignWF (sig : ForeignSig) (table : ForeignTable) : Prop :=
+  ∀ id args r, table id args = some r → sig id = some args.length
+
+/-- Well-formed FFI-layer expression: every extern
+    site supplies exactly its declared arity, so
+    the declared marshalling width matches the
+    argument frame the compiled code builds. -/
+inductive EExprWF (sig : ForeignSig) : EExpr → Prop where
+  | lit (n : Int) : EExprWF sig (.lit n)
+  | add {a b : EExpr} :
+      EExprWF sig a → EExprWF sig b → EExprWF sig (.add a b)
+  | sub {a b : EExpr} :
+      EExprWF sig a → EExprWF sig b → EExprWF sig (.sub a b)
+  | mul {a b : EExpr} :
+      EExprWF sig a → EExprWF sig b → EExprWF sig (.mul a b)
+  | neg {a : EExpr} : EExprWF sig a → EExprWF sig (.neg a)
+  | extern {id : Nat} {args : List EExpr} :
+      sig id = some args.length →
+      (∀ a ∈ args, EExprWF sig a) →
+      EExprWF sig (.extern id args)
+
+/-- Source evaluation under fuel; an extern call
+    evaluates its arguments left to right and hands
+    the slots, in source order, to the foreign
+    table. -/
+def eEval : Nat → ForeignTable → EExpr → Option Int
+  | 0, _, _ => none
+  | _ + 1, _, .lit n => some n
+  | fuel + 1, t, .add a b => do
+      let x ← eEval fuel t a
+      let y ← eEval fuel t b
+      pure (x + y)
+  | fuel + 1, t, .sub a b => do
+      let x ← eEval fuel t a
+      let y ← eEval fuel t b
+      pure (x - y)
+  | fuel + 1, t, .mul a b => do
+      let x ← eEval fuel t a
+      let y ← eEval fuel t b
+      pure (x * y)
+  | fuel + 1, t, .neg a => do
+      let x ← eEval fuel t a
+      pure (-x)
+  | fuel + 1, t, .extern id args => do
+      let vs ← args.mapM (eEval fuel t)
+      t id vs
+
+/-- FFI machine instructions: the scalar stack core
+    plus one extern call.  The arity is static,
+    from the declared signature at the call site. -/
+inductive EInstr where
+  | push (n : Int)
+  | add
+  | sub
+  | mul
+  | neg
+  | callExt (id arity : Nat)
+  deriving DecidableEq, Repr
+
+/-- Run FFI machine code over a flat integer stack;
+    `none` is stuck or foreign failure.  `callExt`
+    pops the declared arity of argument slots
+    (last argument on top), restores source order,
+    and pushes the foreign result slot, leaving the
+    caller stack below untouched. -/
+def eRun (table : ForeignTable) :
+    List EInstr → List Int → Option (List Int)
+  | [], stack => some stack
+  | .push n :: code, stack => eRun table code (n :: stack)
+  | .add :: code, b :: a :: stack =>
+      eRun table code ((a + b) :: stack)
+  | .add :: _, _ => none
+  | .sub :: code, b :: a :: stack =>
+      eRun table code ((a - b) :: stack)
+  | .sub :: _, _ => none
+  | .mul :: code, b :: a :: stack =>
+      eRun table code ((a * b) :: stack)
+  | .mul :: _, _ => none
+  | .neg :: code, a :: stack => eRun table code ((-a) :: stack)
+  | .neg :: _, _ => none
+  | .callExt id arity :: code, stack =>
+      if arity ≤ stack.length then
+        match table id (stack.take arity).reverse with
+        | some r => eRun table code (r :: stack.drop arity)
+        | none => none
+      else none
+
+/-- Compilation: arguments compile left to right,
+    one flat slot each, then `callExt` at the
+    declared arity.  An undeclared id falls back to
+    the supplied argument count, so the machine
+    still reaches the foreign table and fails there
+    exactly as the source does. -/
+def compileE (sig : ForeignSig) : EExpr → List EInstr
+  | .lit n => [.push n]
+  | .add a b => compileE sig a ++ compileE sig b ++ [.add]
+  | .sub a b => compileE sig a ++ compileE sig b ++ [.sub]
+  | .mul a b => compileE sig a ++ compileE sig b ++ [.mul]
+  | .neg a => compileE sig a ++ [.neg]
+  | .extern id args =>
+      (args.flatMap (compileE sig)) ++
+        [.callExt id ((sig id).getD args.length)]
+termination_by e => sizeOf e
+decreasing_by
+  all_goals simp_wf
+  all_goals
+    first
+      | omega
+      | (rename_i x hx
+         have h := List.sizeOf_lt_of_mem hx
+         omega)
+
+/-- Evaluating an argument list preserves its
+    length: one slot per argument expression. -/
+theorem mapM_length_eq {α β : Type} {f : α → Option β}
+    {l : List α} {vs : List β}
+    (h : l.mapM f = some vs) : vs.length = l.length := by
+  induction l generalizing vs with
+  | nil => simp at h; simp [h]
+  | cons a l ih =>
+      rw [List.mapM_cons] at h
+      cases hf : f a with
+      | none => simp [hf] at h
+      | some x =>
+          cases hl : l.mapM f with
+          | none => simp [hf, hl] at h
+          | some xs =>
+              simp [hf, hl] at h
+              rw [← h]
+              simp [ih hl]
+
+/-- Argument-frame construction: compiled argument
+    expressions leave exactly their value slots on
+    the stack, last argument on top, over whatever
+    caller stack was below. -/
+theorem compileE_args_preserves {sig : ForeignSig}
+    {table : ForeignTable} {fuel : Nat}
+    (ih : ∀ e v, EExprWF sig e →
+      eEval fuel table e = some v →
+      ∀ code stack,
+        eRun table (compileE sig e ++ code) stack =
+          eRun table code (v :: stack))
+    {args : List EExpr} {vs : List Int}
+    (hwf : ∀ a ∈ args, EExprWF sig a)
+    (h : args.mapM (eEval fuel table) = some vs) :
+    ∀ code stack,
+      eRun table ((args.flatMap (compileE sig)) ++ code)
+          stack =
+        eRun table code (vs.reverse ++ stack) := by
+  induction args generalizing vs with
+  | nil =>
+      simp at h
+      intro code stack
+      rw [h]
+      simp
+  | cons a args ihargs =>
+      rw [List.mapM_cons] at h
+      cases ha : eEval fuel table a with
+      | none => simp [ha] at h
+      | some x =>
+          cases hrest : args.mapM (eEval fuel table) with
+          | none => simp [ha, hrest] at h
+          | some xs =>
+              simp [ha, hrest] at h
+              intro code stack
+              have hwfa : EExprWF sig a :=
+                hwf a (by simp)
+              have hwfrest : ∀ b ∈ args, EExprWF sig b :=
+                fun b hb => hwf b (by simp [hb])
+              have step1 := ih a x hwfa ha
+                ((args.flatMap (compileE sig)) ++ code) stack
+              have step2 := ihargs hwfrest hrest code
+                (x :: stack)
+              rw [← h]
+              simp only [List.flatMap_cons, List.append_assoc]
+              rw [step1, step2]
+              simp [List.reverse_cons, List.append_assoc]
+
+
+/-- One extern call step: the argument frame is
+    popped, source order restored for the foreign
+    table, and the result slot pushed over the
+    untouched caller stack. -/
+theorem eRun_callExt {table : ForeignTable} {id : Nat}
+    {vs stack : List Int} {code : List EInstr} {r : Int}
+    (h : table id vs = some r) :
+    eRun table (.callExt id vs.length :: code)
+        (vs.reverse ++ stack) =
+      eRun table code (r :: stack) := by
+  have hle : vs.length ≤ (vs.reverse ++ stack).length := by
+    simp [List.length_append, List.length_reverse]
+  have htake : (vs.reverse ++ stack).take vs.length =
+      vs.reverse := by simp
+  have hdrop : (vs.reverse ++ stack).drop vs.length =
+      stack := by simp
+  simp only [eRun, hle, ↓reduceIte, htake, hdrop,
+    List.reverse_reverse, h]
+
+/-- One failing extern call step: foreign failure
+    is machine failure, with no result slot. -/
+theorem eRun_callExt_none {table : ForeignTable} {id : Nat}
+    {vs stack : List Int} {code : List EInstr}
+    (h : table id vs = none) :
+    eRun table (.callExt id vs.length :: code)
+        (vs.reverse ++ stack) = none := by
+  have hle : vs.length ≤ (vs.reverse ++ stack).length := by
+    simp [List.length_append, List.length_reverse]
+  have htake : (vs.reverse ++ stack).take vs.length =
+      vs.reverse := by simp
+  simp only [eRun, hle, ↓reduceIte, htake,
+    List.reverse_reverse, h]
+
+/-- FFI preservation: a well-formed compiled
+    expression runs to its continuation with exactly
+    the source result slot pushed, for every
+    signature, foreign table, continuation and
+    caller stack, whenever the source evaluates
+    within its fuel. -/
+theorem compileE_preserves :
+    ∀ (fuel : Nat) {sig : ForeignSig}
+      {table : ForeignTable} {e : EExpr} {v : Int},
+      EExprWF sig e → eEval fuel table e = some v →
+      ∀ code stack,
+        eRun table (compileE sig e ++ code) stack =
+          eRun table code (v :: stack) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro sig table e v _ h
+      cases e <;> simp [eEval] at h
+  | succ fuel ih =>
+      intro sig table e v hwf h code stack
+      cases e with
+      | lit n =>
+          simp [eEval] at h
+          rw [← h]
+          simp [compileE, eRun]
+      | add a b =>
+          cases hwf with
+          | add hwfa hwfb =>
+              simp only [eEval] at h
+              cases ha : eEval fuel table a with
+              | none => simp [ha] at h
+              | some x =>
+                  cases hb : eEval fuel table b with
+                  | none => simp [ha, hb] at h
+                  | some y =>
+                      simp [ha, hb] at h
+                      rw [← h]
+                      have step1 := ih hwfa ha
+                        (compileE sig b ++ ([.add] ++ code))
+                        stack
+                      have step2 := ih hwfb hb
+                        ([.add] ++ code) (x :: stack)
+                      simp only [compileE, List.append_assoc]
+                      rw [step1, step2]
+                      simp [eRun]
+      | sub a b =>
+          cases hwf with
+          | sub hwfa hwfb =>
+              simp only [eEval] at h
+              cases ha : eEval fuel table a with
+              | none => simp [ha] at h
+              | some x =>
+                  cases hb : eEval fuel table b with
+                  | none => simp [ha, hb] at h
+                  | some y =>
+                      simp [ha, hb] at h
+                      rw [← h]
+                      have step1 := ih hwfa ha
+                        (compileE sig b ++ ([.sub] ++ code))
+                        stack
+                      have step2 := ih hwfb hb
+                        ([.sub] ++ code) (x :: stack)
+                      simp only [compileE, List.append_assoc]
+                      rw [step1, step2]
+                      simp [eRun]
+      | mul a b =>
+          cases hwf with
+          | mul hwfa hwfb =>
+              simp only [eEval] at h
+              cases ha : eEval fuel table a with
+              | none => simp [ha] at h
+              | some x =>
+                  cases hb : eEval fuel table b with
+                  | none => simp [ha, hb] at h
+                  | some y =>
+                      simp [ha, hb] at h
+                      rw [← h]
+                      have step1 := ih hwfa ha
+                        (compileE sig b ++ ([.mul] ++ code))
+                        stack
+                      have step2 := ih hwfb hb
+                        ([.mul] ++ code) (x :: stack)
+                      simp only [compileE, List.append_assoc]
+                      rw [step1, step2]
+                      simp [eRun]
+      | neg a =>
+          cases hwf with
+          | neg hwfa =>
+              simp only [eEval] at h
+              cases ha : eEval fuel table a with
+              | none => simp [ha] at h
+              | some x =>
+                  simp [ha] at h
+                  rw [← h]
+                  have step1 := ih hwfa ha
+                    ([.neg] ++ code) stack
+                  simp only [compileE, List.append_assoc]
+                  rw [step1]
+                  simp [eRun]
+      | extern id args =>
+          cases hwf with
+          | extern hsig hwfargs =>
+              simp only [eEval] at h
+              cases hargs :
+                  args.mapM (eEval fuel table) with
+              | none => simp [hargs] at h
+              | some vs =>
+                  simp [hargs] at h
+                  have hlen : vs.length = args.length :=
+                    mapM_length_eq hargs
+                  have step := compileE_args_preserves
+                    (fun e v hwfe he =>
+                      ih hwfe he)
+                    hwfargs hargs
+                    (.callExt id args.length :: code)
+                    stack
+                  have hcompile :
+                      compileE sig (.extern id args) =
+                        (args.flatMap (compileE sig)) ++
+                          [.callExt id args.length] := by
+                    simp [compileE, hsig]
+                  rw [hcompile]
+                  simp only [List.append_assoc,
+                    List.singleton_append]
+                  rw [step, ← hlen]
+                  exact eRun_callExt h
+
+/-- Whole-program form: the compiled well-formed
+    FFI program halts holding exactly the source
+    result slot. -/
+theorem compileE_program_halts {fuel : Nat}
+    {sig : ForeignSig} {table : ForeignTable}
+    {e : EExpr} {v : Int}
+    (hwf : EExprWF sig e)
+    (h : eEval fuel table e = some v) :
+    eRun table (compileE sig e) [] = some [v] := by
+  have step := compileE_preserves fuel hwf h [] []
+  simpa [eRun] using step
+
+/-- Marshalling layout of a well-formed extern
+    site: argument segments, then one `callExt` at
+    the declared arity. -/
+theorem compileE_extern_layout {sig : ForeignSig}
+    {id : Nat} {args : List EExpr}
+    (hsig : sig id = some args.length) :
+    compileE sig (.extern id args) =
+      (args.flatMap (compileE sig)) ++
+        [.callExt id args.length] := by
+  simp [compileE, hsig]
+
+/-- Foreign failure agrees on both sides: if the
+    arguments evaluate and the foreign table
+    answers `none`, source and machine both fail. -/
+theorem compileE_extern_failure {fuel : Nat}
+    {sig : ForeignSig} {table : ForeignTable}
+    {id : Nat} {args : List EExpr} {vs : List Int}
+    (hsig : sig id = some args.length)
+    (hwfargs : ∀ a ∈ args, EExprWF sig a)
+    (hargs : args.mapM (eEval fuel table) = some vs)
+    (hfail : table id vs = none) :
+    eEval (fuel + 1) table (.extern id args) = none ∧
+    ∀ code stack,
+      eRun table (compileE sig (.extern id args) ++ code)
+          stack = none := by
+  constructor
+  · simp [eEval, hargs, hfail]
+  · intro code stack
+    rw [compileE_extern_layout hsig]
+    simp only [List.append_assoc, List.singleton_append]
+    have hlen : vs.length = args.length :=
+      mapM_length_eq hargs
+    have step := compileE_args_preserves
+      (fun e v hwfe he =>
+        compileE_preserves fuel hwfe he)
+      hwfargs hargs (.callExt id args.length :: code) stack
+    rw [step, ← hlen]
+    exact eRun_callExt_none hfail
+
+/-- An extern call to an undeclared id fails on
+    both sides, under a well-formed foreign table:
+    the foreign side never answers an id its
+    signature does not declare. -/
+theorem compileE_extern_undeclared {fuel : Nat}
+    {sig : ForeignSig} {table : ForeignTable}
+    {id : Nat} {args : List EExpr} {vs : List Int}
+    (hfwf : ForeignWF sig table)
+    (hsig : sig id = none)
+    (hwfargs : ∀ a ∈ args, EExprWF sig a)
+    (hargs : args.mapM (eEval fuel table) = some vs) :
+    eEval (fuel + 1) table (.extern id args) = none ∧
+    ∀ code stack,
+      eRun table (compileE sig (.extern id args) ++ code)
+          stack = none := by
+  have hfail : table id vs = none := by
+    cases h : table id vs with
+    | none => rfl
+    | some r =>
+        have := hfwf id vs r h
+        rw [hsig] at this
+        exact absurd this (by simp)
+  constructor
+  · simp [eEval, hargs, hfail]
+  · intro code stack
+    have hcompile :
+        compileE sig (.extern id args) =
+          (args.flatMap (compileE sig)) ++
+            [.callExt id args.length] := by
+      simp [compileE, hsig]
+    rw [hcompile]
+    simp only [List.append_assoc, List.singleton_append]
+    have hlen : vs.length = args.length :=
+      mapM_length_eq hargs
+    have step := compileE_args_preserves
+      (fun e v hwfe he =>
+        compileE_preserves fuel hwfe he)
+      hwfargs hargs (.callExt id args.length :: code) stack
+    rw [step, ← hlen]
+    exact eRun_callExt_none hfail
+
+/-- Beta: literal arguments reach the foreign side
+    as exactly those slots, in source order. -/
+theorem eEval_extern_lits (fuel : Nat)
+    (table : ForeignTable) (id : Nat) (ns : List Int) :
+    eEval (fuel + 2) table
+        (.extern id (ns.map EExpr.lit)) =
+      table id ns := by
+  have hmap :
+      (ns.map EExpr.lit).mapM (eEval (fuel + 1) table) =
+        some ns := by
+    induction ns with
+    | nil => rfl
+    | cons n ns ih =>
+        simp [List.mapM_cons, eEval, ih]
+  simp [eEval, hmap]
+
+/-- Example signatures: id 0 declared with three
+    arguments, id 1 with two, everything else
+    undeclared. -/
+def ffiSig : ForeignSig
+  | 0 => some 3
+  | 1 => some 2
+  | _ => none
+
+/-- Example foreign table: id 0 packs its three
+    slots decimally (so argument order is visible),
+    id 1 subtracts, everything else fails. -/
+def ffiTable : ForeignTable
+  | 0, [a, b, c] => some (a * 100 + b * 10 + c)
+  | 1, [a, b] => some (a - b)
+  | _, _ => none
+
+theorem ffiTable_wf : ForeignWF ffiSig ffiTable := by
+  intro id args r h
+  unfold ffiTable at h
+  split at h <;> simp_all [ffiSig]
+
+/-- A nested extern call: the inner result is the
+    first marshalled slot of the outer call. -/
+def ffiProg : EExpr :=
+  .extern 1
+    [.extern 0 [.lit 1, .lit 2, .lit 3], .lit 23]
+
+theorem ffiProg_wf : EExprWF ffiSig ffiProg := by
+  unfold ffiProg
+  refine EExprWF.extern rfl ?_
+  intro a ha
+  simp at ha
+  rcases ha with rfl | rfl
+  · refine EExprWF.extern rfl ?_
+    intro a ha
+    simp at ha
+    rcases ha with rfl | rfl | rfl <;> exact EExprWF.lit _
+  · exact EExprWF.lit _
+
+-- Marshalling order: arguments reach the foreign side
+-- in source order, 1 then 2 then 3, not reversed.
+example :
+    eEval 10 ffiTable
+        (.extern 0 [.lit 1, .lit 2, .lit 3]) =
+      some 123 := by decide
+
+-- Nested extern call: the inner result 123 is the
+-- first marshalled slot of the outer call, 123-23.
+example : eEval 10 ffiTable ffiProg = some 100 := by
+  decide
+
+example :
+    eRun ffiTable (compileE ffiSig ffiProg) [] =
+      some [100] :=
+  compileE_program_halts (fuel := 10) ffiProg_wf (by decide)
+
+-- Undeclared foreign id: both sides fail.
+example :
+    eEval 10 ffiTable (.extern 9 [.lit 1]) = none := by
+  decide
+
+example :
+    eRun ffiTable (compileE ffiSig (.extern 9 [.lit 1]))
+        [] = none := by
+  have h := (compileE_extern_undeclared
+    (fuel := 9) (id := 9) ffiTable_wf rfl
+    (args := [.lit 1]) (vs := [1])
+    (by
+      intro a ha
+      simp only [List.mem_singleton] at ha
+      rw [ha]
+      exact EExprWF.lit 1)
+    (by decide)).2 [] []
+  simpa using h
+
+-- Ill-formed arity is outside the theorem: the
+-- signature declares two slots for id 1, one argument
+-- is supplied, so the machine consumes the caller
+-- slot 99 as the second argument (99 - 7), while the
+-- source call fails.  Well-formedness is what keeps
+-- marshalling inside the argument frame.
+example :
+    eEval 10 ffiTable (.extern 1 [.lit 7]) = none := by
+  decide
+
+example :
+    eRun ffiTable (compileE ffiSig (.extern 1 [.lit 7]))
+        [99] = some [92] := by
+  simp [compileE, ffiSig, eRun, ffiTable]
 
 end BackendControl
 

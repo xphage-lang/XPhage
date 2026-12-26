@@ -25,6 +25,57 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: backend FFI (extern call) ∀-theorem —
+  the `BackendControl` model gains an FFI layer
+  (`EExpr`/`EInstr`) closing its "no FFI" backend gap
+  for scalar extern calls: a declared signature
+  (`ForeignSig`) gives each foreign id its arity, the
+  foreign side is a table (`ForeignTable`) from the
+  marshalled argument slots to an optional result slot
+  (`none` is foreign failure or an unknown id), and a
+  well-formed table (`ForeignWF`) only ever answers at
+  its declared arity, so an undeclared id always
+  fails. Arguments compile left to right, one flat
+  integer slot each, last argument on top, and one new
+  instruction (`callExt id arity`) pops exactly the
+  declared arity of slots, restores source order for
+  the foreign table, and pushes the single result
+  slot, leaving the caller stack below the argument
+  frame untouched. The marshalling width comes from
+  the declared signature, as a prototype drives a real
+  FFI call, so preservation is proved for every
+  signature, foreign table, well-formed expression
+  (`EExprWF`: every extern site supplies exactly its
+  declared arity), code continuation and caller stack
+  whenever the source evaluates within its fuel
+  (`compileE_preserves`; whole programs halt holding
+  exactly the result slot, `compileE_program_halts`).
+  Foreign failure and a call to an undeclared id fail
+  on both sides (`compileE_extern_failure`,
+  `compileE_extern_undeclared`), literal arguments
+  reach the foreign side in source order
+  (`eEval_extern_lits`), nested extern calls marshal
+  the inner result as an outer argument slot, and an
+  ill-formed-arity site is outside the theorem — the
+  machine would consume caller slots, shown by
+  example. Honest scope: scalar integer arguments and
+  one scalar result only (no strings, pointers,
+  aggregates, floats, variadic calls or struct
+  returns); the foreign side is an opaque pure
+  function, so no callbacks or re-entry into XPhage,
+  no foreign side effects or state, and no ownership
+  transfer across the boundary; the real C ABI
+  (registers, alignment, calling convention, symbol
+  resolution) and the C++ emitter's extern lowering
+  are outside, as is combining this layer with the
+  heap/closure layers; not a verified compiler, not a
+  whole-language claim, limitations stays, no `sorry`.
+  Sources: Matthews & Findler, ACM *TOPLAS* 31(3),
+  2009 (multi-language boundaries); Patterson & Ahmed,
+  *Proc. ACM Program. Lang.* 3 (ICFP), 2019
+  (correctness with foreign components); Leroy, *CACM*
+  52(7), 2009.
+
 - Formal core: backend closure (defunctionalization)
   ∀-theorem — the `BackendControl` model gains a
   closure layer (`KExpr`/`KVal`/`KShape`) over the
