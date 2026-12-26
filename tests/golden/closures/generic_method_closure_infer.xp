@@ -1,0 +1,35 @@
+// Generic method closure inference: a method's own type parameter
+// may be bound by the closure argument itself — its annotated
+// parameter type (nested generic included) or its body's return
+// type — or by a later argument, exactly as for a generic pulse.
+// The receiver fixes the impl parameters; each distinct method
+// instantiation is specialized per call site.
+forge Box<T> { v: T }
+impl<T> Box<T> {
+    // U bound only by the closure body's return type str, then int.
+    pulse map<U>(self, f: pulse(T) -> U) -> U { return f(self.v) }
+    // U bound only by the annotated nested-generic parameter.
+    pulse run<U>(self, f: pulse(Box<U>) -> U) -> U {
+        return f(spawn Box<U> { v: self.v })
+    }
+    // U bound by a plain argument.
+    pulse id<U>(self, x: U) -> U { return x }
+    // Never called: must not leak its abstract parameter anywhere.
+    pulse unused<U>(self, x: U) -> U { return x }
+}
+forge Runner { seed: int }
+impl Runner {
+    // U bound by the later argument; the closure is unannotated.
+    pulse apply<U>(self, f: pulse(U) -> U, x: U) -> U { return f(x) }
+}
+pulse main() {
+    atom b = spawn Box<int> { v: 41 }
+    beam b.map(|x| f"n={x}")
+    beam b.map(|x| x + 1)
+    beam b.run(|bx: Box<int>| bx.v + 1)
+    beam b.id("hi")
+    atom r = spawn Runner { seed: 0 }
+    beam r.apply(|n| n + 1, 41)
+    atom s: str = b.map(|x| f"s{x}")
+    beam s
+}

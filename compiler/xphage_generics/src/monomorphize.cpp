@@ -363,6 +363,18 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
     // exactly the common case for a program that only ever spawns a
     // Vec<T>.
     bool has_builtin_collections = false;
+    // Generic methods (`pulse map<U>(...)` inside an impl): the
+    // method's own type parameters are specialized per call site,
+    // like a generic pulse, with the receiver fixing any impl
+    // parameters first. Keyed "ReceiverBase::method".
+    struct GenericMethod {
+        ASTNodePtr node;
+        std::vector<std::string> impl_params;
+        std::vector<std::string> method_params;
+    };
+    std::unordered_map<std::string, std::vector<GenericMethod>> generic_methods;
+    bool has_generic_methods = false;
+    int collect_impl_depth = 0;
     // Non-generic enum type names (Json, Color, Ordering, ...), for
     // infer_arg_type's variant-construction case. Generic enums are
     // excluded: `Option.None` alone determines no type argument.
@@ -397,7 +409,7 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
             if (n->kind == NodeKind::EnumDecl && params.empty() && !n->value.empty()) {
                 enum_names.insert(n->value);
             }
-            if (!params.empty() && !n->value.empty()) {
+            if (!params.empty() && !n->value.empty() && collect_impl_depth == 0) {
                 generics[n->value] = GenericDecl{n, std::move(params)};
             }
             if ((n->kind == NodeKind::PulseDecl || n->kind == NodeKind::AsyncPulseDecl) &&
@@ -414,19 +426,42 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
         }
         if (n->kind == NodeKind::ImplDecl && !n->extra.empty()) {
             bool has_type_params = false;
-            for (auto& c : n->children) if (c && c->kind == NodeKind::TypeParamDecl) has_type_params = true;
-            if (has_type_params) {
-                size_t lt = n->extra.find('<');
-                std::string base = (lt == std::string::npos) ? n->extra : n->extra.substr(0, lt);
-                generic_impls[base].push_back(n);
+            std::vector<std::string> impl_params;
+            for (auto& c : n->children)
+                if (c && c->kind == NodeKind::TypeParamDecl) {
+                    has_type_params = true;
+                    impl_params.push_back(c->value);
+                }
+            size_t lt = n->extra.find('<');
+            std::string base = (lt == std::string::npos) ? n->extra : n->extra.substr(0, lt);
+            size_t cc = base.rfind("::");
+            std::string bare = cc == std::string::npos ? base : base.substr(cc + 2);
+            if (has_type_params) generic_impls[base].push_back(n);
+            for (auto& m : n->children) {
+                if (!m || (m->kind != NodeKind::PulseDecl &&
+                           m->kind != NodeKind::MethodDecl) || m->value.empty())
+                    continue;
+                std::vector<std::string> mparams;
+                for (auto& c : m->children)
+                    if (c && c->kind == NodeKind::TypeParamDecl)
+                        mparams.push_back(c->value);
+                if (mparams.empty()) continue;
+                has_generic_methods = true;
+                generic_methods[bare + "::" + m->value].push_back(
+                    GenericMethod{m, impl_params, mparams});
+                if (base != bare)
+                    generic_methods[base + "::" + m->value].push_back(
+                        GenericMethod{m, impl_params, mparams});
             }
         }
+        if (n->kind == NodeKind::ImplDecl) collect_impl_depth++;
         for (auto& c : n->children) collect(c);
+        if (n->kind == NodeKind::ImplDecl) collect_impl_depth--;
     };
     for (auto& n : prog) collect(n);
     for (auto& n : library_decls) collect(n);
 
-    if (generics.empty() && !has_builtin_collections) {
+    if (generics.empty() && !has_builtin_collections && !has_generic_methods) {
         // Nothing generic anywhere, and no builtin-collection use
         // either — return the program unchanged (still deep-cloned,
         // so the caller owns an independent copy
@@ -741,7 +776,18 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
                     impl_spec->extra = mangled;
                     std::vector<ASTNodePtr> ikept;
                     for (auto& c : impl_spec->children) {
-                        if (!c || c->kind != NodeKind::TypeParamDecl) ikept.push_back(c);
+                        if (!c || c->kind == NodeKind::TypeParamDecl) continue;
+                        // A generic method is specialized per call
+                        // site (its own parameters are still abstract
+                        // here); keeping it would leak them (`U`)
+                        // into every backend.
+                        bool generic_method = false;
+                        if (c->kind == NodeKind::PulseDecl ||
+                            c->kind == NodeKind::MethodDecl)
+                            for (auto& mc : c->children)
+                                if (mc && mc->kind == NodeKind::TypeParamDecl)
+                                    generic_method = true;
+                        if (!generic_method) ikept.push_back(c);
                     }
                     impl_spec->children = std::move(ikept);
                     substitute_types_in_subtree(impl_spec, subst);
@@ -906,6 +952,122 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
         return instantiate_generic_type(substitute_type_string(gd.node->extra2, subst));
     };
 
+
+    // Generic method call inference, shared by the top-down
+    // pre-substitution and the bottom-up specialization in rewrite()
+    // below. The receiver's concrete type fixes the impl parameters;
+    // the method's own parameters are then bound from the arguments
+    // (a closure argument's fn_type included — sema has already
+    // annotated it with the type the closure itself determined) and
+    // from the expected-result context, exactly as for a generic
+    // pulse. Returns false when anything is still unresolved, in
+    // which case the call is left untouched.
+    struct MethodCallInfo {
+        const GenericMethod* gm = nullptr;
+        std::string recv_concrete;
+        std::unordered_map<std::string, std::string> subst;
+    };
+    auto mentions_word = [](const std::string& t, const std::string& w) {
+        size_t pos = t.find(w);
+        while (pos != std::string::npos) {
+            bool l = pos == 0 || !(std::isalnum((unsigned char)t[pos - 1]) || t[pos - 1] == '_');
+            size_t e = pos + w.size();
+            bool r = e >= t.size() || !(std::isalnum((unsigned char)t[e]) || t[e] == '_');
+            if (l && r) return true;
+            pos = t.find(w, pos + 1);
+        }
+        return false;
+    };
+    std::function<bool(const ASTNodePtr&, const std::string&, MethodCallInfo&)>
+    infer_method_call = [&](const ASTNodePtr& n, const std::string& context,
+                            MethodCallInfo& out) -> bool {
+        if (!n || n->kind != NodeKind::CallExpr || n->children.empty() ||
+            !n->children[0] || n->children[0]->kind != NodeKind::MemberExpr ||
+            n->children[0]->children.empty() || !n->children[0]->children[0])
+            return false;
+        const std::string& method = n->children[0]->value;
+        const ASTNodePtr& obj = n->children[0]->children[0];
+        std::string rt = infer_arg_type(obj, &var_types, &enum_names);
+        if (rt.empty() && obj->kind == NodeKind::Identifier) {
+            auto vit = var_types.find(obj->value);
+            if (vit != var_types.end()) rt = vit->second;
+        }
+        rt = fntype::strip_qualifiers(fntype::trim(rt));
+        if (rt.empty() || rt == "auto") return false;
+        std::string base;
+        std::vector<std::string> targs;
+        auto mit2 = mangled_type_args.find(rt);
+        if (mit2 != mangled_type_args.end()) {
+            base = mit2->second.base;
+            targs = mit2->second.args;
+            out.recv_concrete = rt;
+        } else {
+            targs = split_type_string(rt, base);
+            out.recv_concrete = targs.empty() ? rt : instantiate_generic_type(rt);
+        }
+        const std::vector<GenericMethod>* cands = nullptr;
+        auto git3 = generic_methods.find(base + "::" + method);
+        if (git3 != generic_methods.end()) cands = &git3->second;
+        if (!cands) {
+            size_t cc = base.rfind("::");
+            if (cc != std::string::npos) {
+                git3 = generic_methods.find(base.substr(cc + 2) + "::" + method);
+                if (git3 != generic_methods.end()) cands = &git3->second;
+            }
+        }
+        if (!cands) return false;
+        const GenericMethod* gm = nullptr;
+        for (auto& c : *cands)
+            if (c.impl_params.size() == targs.size()) { gm = &c; break; }
+        if (!gm) return false;
+        out.gm = gm;
+        out.subst.clear();
+        for (size_t i = 0; i < gm->impl_params.size(); i++)
+            out.subst[gm->impl_params[i]] = instantiate_generic_type(targs[i]);
+        if (!context.empty() && !gm->node->extra2.empty()) {
+            std::string ret_pattern =
+                substitute_type_string(gm->node->extra2, out.subst);
+            if (!unify_type(ret_pattern, context, gm->method_params, out.subst))
+                return false;
+        }
+        size_t ai = 0;
+        for (auto& pc : gm->node->children) {
+            if (!pc || pc->kind != NodeKind::FieldDecl || pc->value == "self")
+                continue;
+            ai++;
+            if (ai >= n->children.size()) break;
+            std::string pattern = substitute_type_string(pc->extra, out.subst);
+            bool mentions = false;
+            for (auto& pn : gm->method_params)
+                if (mentions_word(pattern, pn)) mentions = true;
+            if (!mentions) continue;
+            std::string concrete =
+                infer_arg_type(n->children[ai], &var_types, &enum_names);
+            if (concrete.empty() && n->children[ai] &&
+                n->children[ai]->kind == NodeKind::Identifier) {
+                auto vit = var_types.find(n->children[ai]->value);
+                if (vit != var_types.end()) concrete = vit->second;
+            }
+            // An argument with no inferable type, or a closure
+            // annotated against the abstract parameter itself
+            // (`pulse(U) -> U` for `apply(|n| n + 1, 41)`), carries
+            // no binding information — but a LATER argument may
+            // still fix the parameter, so defer rather than give
+            // up; the all-bound check at the end decides.
+            if (concrete.empty()) continue;
+            bool abstract = false;
+            for (auto& pn : gm->method_params)
+                if (!out.subst.count(pn) && mentions_word(concrete, pn))
+                    abstract = true;
+            if (abstract) continue;
+            if (!unify_type(pattern, concrete, gm->method_params, out.subst))
+                return false;
+        }
+        for (auto& pn : gm->method_params)
+            if (!out.subst.count(pn)) return false;
+        return true;
+    };
+
     std::function<void(ASTNodePtr&, const std::string&)> rewrite;
     rewrite = [&](ASTNodePtr& n, const std::string& enclosing_return_type) {
         if (!n) return;
@@ -920,6 +1082,22 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
         // names a type argument at all (only "Option.Some", not
         // "Option<User>.Some").
         std::string next_context = enclosing_return_type;
+        if (n->kind == NodeKind::ImplDecl) {
+            // Generic methods are specialized per call site; the
+            // template itself must not be walked or emitted (its
+            // own type parameters are still abstract here).
+            std::vector<ASTNodePtr> kept;
+            for (auto& c : n->children) {
+                bool generic_method = false;
+                if (c && (c->kind == NodeKind::PulseDecl ||
+                          c->kind == NodeKind::MethodDecl))
+                    for (auto& mc : c->children)
+                        if (mc && mc->kind == NodeKind::TypeParamDecl)
+                            generic_method = true;
+                if (!generic_method) kept.push_back(c);
+            }
+            n->children = std::move(kept);
+        }
         if (n->kind == NodeKind::PulseDecl || n->kind == NodeKind::AsyncPulseDecl) {
             if (!n->extra2.empty()) {
                 n->extra2 = instantiate_generic_type(n->extra2);
@@ -1176,6 +1354,28 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
             }
         }
 
+        // Generic method call, top-down like the generic pulse
+        // above: substitute the resolved parameters into the
+        // arguments before walking them, so a closure annotated
+        // against the abstract parameter type (`pulse(U) -> U`)
+        // becomes concrete.
+        if (n->kind == NodeKind::CallExpr && !n->children.empty() &&
+            n->children[0] && n->children[0]->kind == NodeKind::MemberExpr) {
+            MethodCallInfo info;
+            if (infer_method_call(n, next_context, info)) {
+                for (size_t i = 1; i < n->children.size(); i++)
+                    substitute_types_in_subtree(n->children[i], info.subst);
+                arg_contexts.clear();
+                for (auto& pc : info.gm->node->children) {
+                    if (!pc || pc->kind != NodeKind::FieldDecl ||
+                        pc->value == "self")
+                        continue;
+                    arg_contexts.push_back(instantiate_generic_type(
+                        substitute_type_string(pc->extra, info.subst)));
+                }
+            }
+        }
+
         // `atom x: Result<int, str> = Result.Ok(8)` — an explicit annotation is
         // the strongest hint there is for what the initializer must be, so it
         // is the context for the initializer's variant construction. Before,
@@ -1272,6 +1472,14 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
             // its specialization name. Without this, passing `d` to a
             // generic pulse (`describe(d)` with `describe<T: Animal>`)
             // left T uninferrable and the call silently unspecialized.
+            if (vtype.empty() && !n->children.empty() && n->children[0] &&
+                n->children[0]->kind == NodeKind::CallExpr &&
+                !n->children[0]->children.empty() && n->children[0]->children[0] &&
+                n->children[0]->children[0]->kind == NodeKind::MemberExpr) {
+                auto srt = specialized_return_types.find(
+                    n->children[0]->children[0]->value);
+                if (srt != specialized_return_types.end()) vtype = srt->second;
+            }
             if (vtype.empty() && !n->children.empty() && n->children[0])
                 vtype = infer_arg_type(n->children[0], &var_types, &enum_names);
             if (!vtype.empty()) var_types[n->value] = vtype;
@@ -1570,6 +1778,48 @@ MonomorphizeResult monomorphize(const Program& prog, const Program& library_decl
         // fields above use, rather than a separately maintained copy
         // of the same "is this a generic instantiation string, and if
         // so, has it been specialized yet" logic.
+        // Generic method call: specialize the method for this
+        // receiver + method type arguments and rename the call to
+        // the specialization (`b.map(|x| ...)` -> `b.map__str(...)`
+        // with a concrete `map__str` in an `impl Box__int` wrapper).
+        if (n->kind == NodeKind::CallExpr && !n->children.empty() &&
+            n->children[0] && n->children[0]->kind == NodeKind::MemberExpr) {
+            MethodCallInfo info;
+            if (infer_method_call(n, enclosing_return_type, info)) {
+                std::vector<std::string> margs;
+                for (auto& pn : info.gm->method_params)
+                    margs.push_back(info.subst[pn]);
+                std::string mangled =
+                    mangle_name(n->children[0]->value, margs);
+                std::string key = info.recv_concrete + "::" + mangled;
+                if (!specializations.count(key)) {
+                    auto spec = deep_clone(info.gm->node);
+                    spec->value = mangled;
+                    std::vector<ASTNodePtr> kept;
+                    for (auto& c : spec->children)
+                        if (!c || c->kind != NodeKind::TypeParamDecl)
+                            kept.push_back(c);
+                    spec->children = std::move(kept);
+                    substitute_types_in_subtree(spec, info.subst);
+                    auto wrapper = std::make_shared<ASTNode>(
+                        NodeKind::ImplDecl);
+                    wrapper->extra = info.recv_concrete;
+                    wrapper->span = spec->span;
+                    wrapper->children.push_back(spec);
+                    specializations[key] = wrapper;
+                    concretize_subtree(wrapper);
+                    {
+                        auto saved_vars = var_types;
+                        rewrite(wrapper, "");
+                        var_types = saved_vars;
+                    }
+                    if (!spec->extra2.empty())
+                        specialized_return_types[mangled] = spec->extra2;
+                }
+                n->children[0]->value = mangled;
+            }
+        }
+
         if (n->kind == NodeKind::SpawnExpr && !n->value.empty()) {
             n->value = instantiate_generic_type(n->value);
         }

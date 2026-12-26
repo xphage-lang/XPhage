@@ -822,6 +822,14 @@ n=3
 21
 42"
 check_eq "closures: annotated parameter shape mismatch is XP2065" "$(err_code "$DIR/closures/err_generic_closure_shape.xp")" "XP2065"
+check_eq "closures: generic method parameter bound by closure annotation/body return" "$(run "$DIR/closures/generic_method_closure_infer.xp")" "n=41
+42
+42
+hi
+42
+s41"
+check_eq "closures: generic method conflicting argument is XP2013" "$(err_code "$DIR/closures/err_generic_method_conflict.xp")" "XP2013"
+check_eq "closures: generic method annotated shape mismatch is XP2065" "$(err_code "$DIR/closures/err_generic_method_shape.xp")" "XP2065"
 
 section "Stage 5: memory safety + diagnostics (probe patterns, panic parity, teaching errors, allocation loops)"
 check_eq "probe: bool patterns diverge true/false" "$(run "$DIR/stage5/probe_bool.xp")" "yes"

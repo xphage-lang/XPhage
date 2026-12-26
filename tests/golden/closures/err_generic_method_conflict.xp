@@ -1,0 +1,10 @@
+// A later argument disagreeing with the type the closure
+// annotation bound is XP2013, as for a generic pulse.
+forge Runner { seed: int }
+impl Runner {
+    pulse apply<U>(self, f: pulse(U) -> U, x: U) -> U { return f(x) }
+}
+pulse main() {
+    atom r = spawn Runner { seed: 0 }
+    beam r.apply(|n: int| n + 1, "hi")
+}

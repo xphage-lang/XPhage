@@ -1495,18 +1495,91 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                           std::to_string(sig.param_types.size()) + " argument(s) but " +
                           std::to_string(n->children.size() - 1) + " were supplied",
                       (uint32_t)callee->value.size());
-            std::vector<std::string> subst_params;
-            for (size_t i = 1; i < n->children.size(); i++) {
-                std::string want = i - 1 < sig.param_types.size()
-                    ? substitute_type_words(sig.param_types[i - 1],
-                                            mit->second.type_params, targs)
-                    : "";
-                if (i - 1 < sig.param_types.size())
-                    subst_params.push_back(want);
-                std::string got = check_expr(n->children[i], want);
-                if (!want.empty())
-                    check_assignable(want, got, span_with_extent(n->children[i]), "argument");
+            // The method's own type parameters (`pulse map<U>(...)`
+            // inside `impl<T> Box<T>`) are inference variables at
+            // the call site, exactly as for a generic pulse: the
+            // receiver fixes the impl parameters, then each
+            // argument — a closure's annotated parameter/return
+            // types or its body's return type included — binds or
+            // conflicts with the method parameters via unify.
+            std::vector<std::string> mtparams;
+            std::unordered_map<std::string, std::string> mbounds;
+            for (auto& tp : sig.type_params) {
+                mtparams.push_back(tp.name);
+                mbounds[tp.name] = tp.bound;
             }
+            std::unordered_map<std::string, std::string> msubst;
+            auto msubst_type = [&](const std::string& t) {
+                std::string r = substitute_type_words(
+                    t, mit->second.type_params, targs);
+                std::vector<std::string> args;
+                for (auto& tp : mtparams)
+                    args.push_back(msubst.count(tp) ? msubst[tp] : tp);
+                return substitute_type_words(r, mtparams, args);
+            };
+            std::string ret_pattern = substitute_type_words(
+                sig.return_type, mit->second.type_params, targs);
+            if (!expected.empty() && !mtparams.empty())
+                unify_pattern(ret_pattern, expected, mtparams, msubst);
+            std::vector<std::string> patterns;
+            for (auto& pt : sig.param_types)
+                patterns.push_back(substitute_type_words(
+                    pt, mit->second.type_params, targs));
+            for (size_t i = 1; i < n->children.size(); i++) {
+                std::string pattern = i - 1 < patterns.size() ? patterns[i - 1] : "";
+                std::string want = pattern.empty() ? "" : msubst_type(pattern);
+                std::vector<std::string> saved_inference = inference_tparams_;
+                for (auto& tp : mtparams)
+                    if (!msubst.count(tp)) inference_tparams_.push_back(tp);
+                std::string got = check_expr(n->children[i], want);
+                inference_tparams_ = saved_inference;
+                if (pattern.empty() || got.empty() || got == "auto") continue;
+                if (mtparams.empty() || !mentions_any(pattern, mtparams)) {
+                    check_assignable(want, got, span_with_extent(n->children[i]),
+                                     "argument");
+                    continue;
+                }
+                std::unordered_map<std::string, std::string> before = msubst;
+                if (!unify_pattern(pattern, got, mtparams, msubst)) {
+                    msubst = before;
+                    std::vector<std::string> abstract = mtparams;
+                    abstract.insert(abstract.end(), current_fn_tparams_.begin(),
+                                    current_fn_tparams_.end());
+                    auto numericish = [](const std::string& t) {
+                        std::string b = fntype::strip_qualifiers(t);
+                        return b == "bool" || is_numeric_type_name(b) ||
+                               b == "i64" || b == "f64" || b == "double" ||
+                               b == "byte";
+                    };
+                    if (!mentions_any(want, abstract) &&
+                        !mentions_any(got, abstract) &&
+                        !(numericish(want) && numericish(got))) {
+                        error("XP2013", n->children[i]->span,
+                              "mismatched types in argument: expected `" +
+                                  fntype::strip_qualifiers(want) +
+                                  "`, found `" + got + "`",
+                              1, "the type parameter was already fixed by "
+                                 "an earlier argument; every argument using "
+                                 "it must agree on the concrete type");
+                    }
+                    continue;
+                }
+                for (auto& tp : mtparams) {
+                    if (before.count(tp) || !msubst.count(tp)) continue;
+                    std::string unmet = mbounds[tp].empty()
+                        ? "" : first_unsatisfied_bound(msubst[tp], mbounds[tp]);
+                    if (!unmet.empty())
+                        error("XP2012", n->children[i]->span,
+                              "type `" + msubst[tp] +
+                                  "` does not satisfy bound `" + unmet +
+                                  "` required by type parameter `" + tp + "`",
+                              1, "`" + unmet + "` requires an `impl " + unmet +
+                                     " for " + msubst[tp] +
+                                     "` (or, for Numeric, int/float)");
+                }
+            }
+            std::vector<std::string> subst_params;
+            for (auto& pattern : patterns) subst_params.push_back(msubst_type(pattern));
             // XP3002: the receiver is borrowed for the call, so a
             // `mut_ref`/`own` argument naming the same place
             // (`c.add_other(c)`) aliases the receiver borrow.
@@ -1534,7 +1607,9 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
                 }
             }
             apply_call_ownership(subst_params, n);
-            return substitute_type_words(sig.return_type, mit->second.type_params, targs);
+            std::string ret = msubst_type(ret_pattern);
+            if (mentions_any(ret, mtparams)) return "auto";
+            return ret;
         }
 
         // Closure stored in a forge field: `obj.handler(x)`.

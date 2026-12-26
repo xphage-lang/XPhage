@@ -221,9 +221,12 @@ void SemanticAnalyzer::collect_impls(const ASTNodePtr& n) {
             info.type_params = impl_tparams;
             info.is_assoc = (m->kind == NodeKind::PulseDecl && !has_self);
             info.sig.return_type = m->extra2.empty() ? "void" : m->extra2;
-            for (auto& c : m->children)
-                if (c && c->kind == NodeKind::FieldDecl && c->value != "self")
+            for (auto& c : m->children) {
+                if (c && c->kind == NodeKind::TypeParamDecl)
+                    info.sig.type_params.push_back({c->value, c->extra});
+                else if (c && c->kind == NodeKind::FieldDecl && c->value != "self")
                     info.sig.param_types.push_back(c->extra.empty() ? "auto" : c->extra);
+            }
             method_sigs_[recv_full + "::" + m->value] = info;
             if (method_sigs_.find(recv + "::" + m->value) == method_sigs_.end())
                 method_sigs_[recv + "::" + m->value] = std::move(info);

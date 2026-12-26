@@ -2823,6 +2823,25 @@ of the release notes, not an afterthought.
   shape mismatch is XP2065`, exact on the
   transpiler, XIL and LLVM backends.
 
+- Generic method closure inference: the same
+  binding now works for a method's own type
+  parameters (`pulse map<U>(self, f: pulse(T) -> U)
+  -> U` inside `impl<T> Box<T>`), which previously
+  failed semantic checking outright and, past it,
+  leaked the abstract parameter into every backend.
+  The receiver fixes the impl parameters, the
+  closure argument (annotation or body return) or a
+  later argument binds the method parameters, and
+  each distinct instantiation is specialized per
+  call site; a conflicting later argument is XP2013
+  and an annotated shape mismatch is XP2065, as for
+  a generic pulse. Guarded by the new goldens
+  `generic method parameter bound by closure
+  annotation/body return`, `generic method
+  conflicting argument is XP2013` and `generic
+  method annotated shape mismatch is XP2065`, exact
+  on the transpiler, XIL and LLVM backends.
+
 - `io_is_executable` / `io_canonical_path` on
   DragonFly BSD (and any root-run process):
   executable now requires a regular file with an
