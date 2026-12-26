@@ -2045,8 +2045,9 @@ stopping before a postfix layer at minimum precedence
 expressions are still fragment expressions, so a
 postfix chain nested inside an argument is not
 modelled; address-of/dereference prefix operators
-(modelled in the next section), lambdas, generics and
-the declaration grammar stay outside; a dot with no
+(modelled in the next section), lambdas and generics
+(modelled after that) and the declaration grammar
+stay outside; a dot with no
 field stops this model, where the surface
 `parse_member` consumes the dot with an empty value.
 Sources: Pratt, *POPL* 1973. Not a whole-language
@@ -2087,14 +2088,92 @@ theorems pin the interaction for all names: `&a.b`,
 `a & *b`, and `*p = q`. Honest scope: call arguments
 and index expressions are still fragment expressions,
 so a postfix chain (or a prefix `&`/`*`) nested
-inside an argument is not modelled; lambdas,
-generics and the declaration grammar stay outside; a
+inside an argument is not modelled; lambdas and
+generics (modelled in the next section) and the
+declaration grammar stay outside; a
 dot with no field stops this model, where the surface
 `parse_member` consumes the dot with an empty value.
 Sources: Pratt, *POPL* 1973; ISO/IEC 9899:2011 (C11)
 §6.5.2–6.5.3 (postfix binds tighter than unary
 `&`/`*`). Not a whole-language claim; the limitations
 section stays.
+
+## Parser lambda/generics ∀-theorem
+
+The `ParserLambdaGenerics` model mechanizes the two
+remaining expression forms of the surface Pratt loop.
+A lambda is a prefix form: `parse_prefix` sends a head
+`|` or `||` to `parse_lambda`, which reads a
+pipe-delimited parameter list (`|x: int, y|`, `||` or
+`| |` for none, parameter types optional), an optional
+`-> Type` return annotation, and a body parsed at
+`Prec::Assign` (precedence 1), so the body is greedy —
+in `f = |x| x + 1` the `+ 1` is inside the body — while
+the same glyphs stay binary after a completed left
+side (`a | b` bit-or, `a || b` or). Explicit type
+arguments are a primary form: after an identifier or
+`Realm::path`, `parse_primary` runs a pure token
+lookahead over the `< ... >` span (only type-name
+tokens, angle depth tracked with `>>` counting two,
+the matching `>` followed directly by `(`) and only
+then reads `name<Type, ...>` as a generic name the
+postfix loop calls (`zero<int>()`,
+`Realm::make<str, int>(x)`); without lookahead success
+the `<` stays the comparison operator, so `a < b` and
+`a < b > c` are comparisons while `a < b > (c)` is the
+one documented ambiguity read as a call. Nested
+closers split the lexed `>>` (`f<Vec<Vec<int>>>()`),
+the inner close leaving a `>` for the outer, so a
+remainder of this layer is a suffix or a split-`>>`
+suffix (`TokRemainder`). Type names mirror
+`parse_type_name`: named/`::`-qualified types with
+generic arguments, builtin keywords, `pulse(T) -> U`
+function types, tuple types and `own`/`ref`/`mut_ref`
+modes (the mode keywords are outside the lookahead's
+token set, so `f<own T>()` is not a generic call on
+the surface either, while `|x: own Vec<int>|` is).
+Call arguments and index expressions are full
+expressions of this layer, so a lambda, generic call
+or postfix chain nested inside an argument is
+modelled (`apply(|x| x + 1, 3)`, `f(g(x).y)`),
+closing the fragment-argument gap of the earlier
+parser layers. Proved for every token list, fuel and
+minimum precedence: a successful parse strictly
+advances and the loop never goes backwards
+(`parseLExprF_progress`, `parseLContinueF_progress`);
+every produced tree is well-formed — binary nodes
+carry a real infix operator, never a postfix one,
+unary nodes one of the five prefix operators, a
+generic name a non-empty path and at least one type
+argument, a path at least two segments, lambda bodies
+and call arguments well-formed recursively
+(`parseLExprF_wf`, `parseLContinueF_wf`); maximality
+as in the earlier layers (`parseLExprF_maximal`,
+`parseLExprF_not_startsSimplePostfix`); and the
+lookahead itself is specified for every depth and
+token list — success consumes only type-name tokens
+and stops at the call's `(` (`genScan_spec`). Shape
+theorems pin typed/untyped/empty parameter lists, a
+return annotation, greedy bodies, generic calls
+(plain, multi-argument, nested `>>`, qualified,
+function- and tuple-type arguments), the comparison
+fallback and the `a < b > (c)` ambiguity, a lambda as
+a call argument, and `|`/`||` as binary operators.
+Honest scope: lambda block bodies, parameter default
+values and a `self` parameter are outside (a block
+body is a definite `none` here); `spawn Box<int> { }`,
+generic declarations and the rest of the declaration
+grammar stay outside; raw-pointer type names are not
+modelled; a malformed type-argument list that passes
+the lookahead is a definite error here, where the
+surface error-recovers; a dot with no field stops
+this model, where the surface `parse_member` consumes
+the dot with an empty value. Sources: Pratt, *POPL*
+1973; The Rust Reference, "Closure expressions" (the
+pipe-delimited parameter syntax); Vandevoorde, "Right
+Angle Brackets", WG21 N1699, 2004 (the `>>` split).
+Not a whole-language claim; the limitations section
+stays.
 
 ## Algo stdlib: KMP failure function and search
 

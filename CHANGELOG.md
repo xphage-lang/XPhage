@@ -25,6 +25,36 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: parser lambda/generics ∀-theorem — a
+  new `ParserLambdaGenerics` model mechanizes the two
+  remaining expression forms of the surface Pratt
+  loop: lambdas (`|x: int, y|` / `||` parameter lists,
+  optional parameter and `-> Type` return annotations,
+  a body greedy at `Prec::Assign`, `|`/`||` still
+  binary after a left side) and explicit generic type
+  arguments, where the surface token lookahead over
+  `< ... >` (type-name tokens only, angle depth with
+  `>>` counting two, matching `>` followed directly
+  by `(`) decides between a generic call
+  (`zero<int>()`, `Realm::make<str, int>(x)`, nested
+  `>>` closers split) and the comparison operator
+  (`a < b`, `a < b > c`; the documented `a < b > (c)`
+  ambiguity reads as a call). Type names mirror
+  `parse_type_name` (qualified, builtin, `pulse(T) ->
+  U`, tuple, `own`/`ref`/`mut_ref` modes), and call
+  arguments and index expressions are now full
+  expressions, so lambdas and postfix chains nest
+  inside arguments. Progress, well-formedness and
+  maximality are proved for every token list, fuel
+  and minimum precedence (`parseLExprF_progress`,
+  `parseLExprF_wf`, `parseLExprF_maximal`), and the
+  lookahead is specified for every depth and token
+  list (`genScan_spec`). Honest scope: lambda block
+  bodies, parameter defaults, `spawn Box<int> { }`,
+  generic declarations and raw-pointer type names
+  stay outside; not a whole-language claim, the
+  limitations section stays, no `sorry`.
+
 - Formal core: backend FFI (extern call) ∀-theorem —
   the `BackendControl` model gains an FFI layer
   (`EExpr`/`EInstr`) closing its "no FFI" backend gap
