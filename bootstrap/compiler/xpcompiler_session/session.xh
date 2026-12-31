@@ -1,0 +1,29 @@
+// xpcompiler_session -- one compilation's configuration
+// (rustc_session analogue). The driver builds a Session from
+// argv; phases read it instead of touching argv themselves.
+
+forge Session {
+    input: str = ""
+    dump_tokens: bool = false
+    dump_ast: bool = false
+    check_only: bool = true
+}
+
+pulse session_from_args(args: ref Vec<str>) -> Session {
+    shadow session: Session = spawn Session {}
+    shadow i: int = 1
+    while i < args.len() {
+        atom arg: str = args.get(i)
+        if arg == "--dump-tokens" {
+            session.dump_tokens = true
+        } else if arg == "--dump-ast" {
+            session.dump_ast = true
+        } else if arg == "--check" {
+            session.check_only = true
+        } else {
+            session.input = arg
+        }
+        i += 1
+    }
+    return session
+}
