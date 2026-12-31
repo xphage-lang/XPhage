@@ -167,8 +167,16 @@ pulse mirb_stmt(ctx: mut_ref MirBuildCtx, nodes: ref Vec<Node>, idx: int) -> int
         return ctx.current
     }
     if node.kind == ND_PROBE {
+        // The scrutinee is evaluated once into a temp local
+        // (named by AST index, so nested probes never collide);
+        // each arm test branches on its diverge node against
+        // that temp, and the arm block first binds the payload
+        // names (aux, comma-joined by the parser) from the temp
+        // -- the same shape stage 0's probe lowering produces.
         atom scrut_block: int = mirb_ensure_block(ctx)
-        mir_emit(ctx.body, scrut_block, "expr", "", "", node.a, node.lo)
+        atom temp: str = f"_xp_probe_{idx}"
+        mir_add_local(ctx.body, temp, "", ctx.owner, 0)
+        mir_emit(ctx.body, scrut_block, "probe", temp, "=", node.a, node.lo)
         atom join_block: int = mir_new_block(ctx.body, ctx.owner)
         shadow arm: int = node.b
         shadow prev: int = scrut_block
@@ -176,7 +184,23 @@ pulse mirb_stmt(ctx: mut_ref MirBuildCtx, nodes: ref Vec<Node>, idx: int) -> int
             atom arm_block: int = mir_new_block(ctx.body, ctx.owner)
             atom next_block: int = mir_new_block(ctx.body, ctx.owner)
             mir_terminate(ctx.body, prev, "branch", arm_block, next_block, arm)
+            shadow test_block = ctx.body.blocks.get(prev)
+            test_block.aux = temp
+            ctx.body.blocks.set(prev, test_block)
             ctx.current = arm_block
+            atom bindings: str = nodes.get(arm).aux
+            if bindings != "" {
+                atom names: Vec<str> = str_split(bindings, ",")
+                shadow bi: int = 0
+                while bi < names.len() {
+                    mir_add_local(ctx.body, names.get(bi), "", ctx.owner, 0)
+                    shadow stmt: int = mir_emit(ctx.body, arm_block, "bind", names.get(bi), temp, arm, nodes.get(arm).lo)
+                    shadow rec = ctx.body.stmts.get(stmt)
+                    rec.target = bi
+                    ctx.body.stmts.set(stmt, rec)
+                    bi += 1
+                }
+            }
             mirb_block_stmts(ctx, nodes, nodes.get(arm).a)
             if ctx.current >= 0 { mirb_goto(ctx, join_block) }
             prev = next_block
