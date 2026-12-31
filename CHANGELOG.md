@@ -48,6 +48,24 @@ of the release notes, not an afterthought.
   closure/`~link` codegen yet, so stage 2 (self-compile)
   still waits on codegen coverage and driver parity.
 
+- xpcompiler codegen coverage: `xpcompiler_codegen_xil`
+  (`--emit=xil`) now emits non-generic forges (spawn literals
+  with named fields, field defaults, field assignment,
+  structural equality/ordering, definitions in dependency
+  order), non-generic enums (stage 0's tagged-union shape:
+  `XpTag` + `std::variant` payload + `make_<Variant>`
+  constructors) and probe/diverge (MIR scrutinee temp,
+  enum/literal/wildcard arm tests, payload bindings including
+  multi-field variants), on top of the scalar/str/bool/float
+  subset. F-string interpolations now evaluate left to right.
+  Generic forge/enum/pulse, nexus/impl, closures, containers
+  and `~link` still fail loudly by name (example 03 stops at
+  `~link "core"`). Verified: 102 front-end tests pass (7 new
+  codegen), xpcompiler checks all 9 examples, all 30 stdlib
+  modules and its own source clean, and forge/enum/probe
+  programs emitted through `--emit=xil` compile and run with
+  output byte-identical to stage 0.
+
 - `finally` keyword (vision-book Appendix A, Phase 1 — the
   oldest missing keyword): `vortex { ... } [catch (e) { ... }]
   finally { ... }` runs the cleanup block on every exit path —
