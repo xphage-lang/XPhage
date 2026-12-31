@@ -504,6 +504,7 @@ inline std::string stdlib_module_for(const std::string& name) {
         {"Diagnostic", "diagnostics"}, {"SourceSpan", "diagnostics"},
         {"SourcePos", "diagnostics"}, {"SourceMap", "diagnostics"},
         {"Severity", "diagnostics"},
+        {"GlobError", "glob"}, {"GlobOptions", "glob"},
     };
     for (auto& t : types) if (name == t.first) return t.second;
     static const std::pair<const char*, const char*> prefixes[] = {
@@ -527,6 +528,7 @@ inline std::string stdlib_module_for(const std::string& name) {
         {"robot_", "ai"},
         {"diagnostic_", "diagnostics"}, {"diagx_", "diagnostics"},
         {"severity_", "diagnostics"},
+        {"glob_", "glob"}, {"globx_", "glob"},
     };
     for (auto& p : prefixes)
         if (name.rfind(p.first, 0) == 0) return p.second;

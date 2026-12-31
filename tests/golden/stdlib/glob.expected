@@ -1,0 +1,182 @@
+name '*.xp' 'main.xp' -> true
+name '*.xp' 'main.xh' -> false
+name '*.xp' '.xp' -> true
+name '*' '' -> true
+name '*' 'anything/at/all' -> true
+name '?' 'a' -> true
+name '?' '' -> false
+name '?' 'ab' -> false
+name '?' 'é' -> true
+name '?' 'ক' -> true
+name '??' 'éক' -> true
+name 'file?.txt' 'file1.txt' -> true
+name 'file?.txt' 'file10.txt' -> false
+name 'file*.txt' 'file10.txt' -> true
+name 'a*b*c' 'aXXbYYc' -> true
+name 'a*b*c' 'acb' -> false
+name '*a*a*a*b' 'aaaaaaaaaaaaaaaaaaaaab' -> true
+name '*a*a*a*b' 'aaaaaaaaaaaaaaaaaaaaaa' -> false
+name '[abc].xp' 'b.xp' -> true
+name '[abc].xp' 'd.xp' -> false
+name '[a-z].xp' 'm.xp' -> true
+name '[a-z].xp' 'M.xp' -> false
+name '[!a-z].xp' 'M.xp' -> true
+name '[!a-z].xp' 'm.xp' -> false
+name '[^a-z].xp' '5.xp' -> true
+name '[]a].xp' '].xp' -> true
+name '[]a].xp' 'a.xp' -> true
+name '[a-].xp' '-.xp' -> true
+name '[-a].xp' '-.xp' -> true
+name '[0-9][0-9]' '42' -> true
+name '[0-9][0-9]' '4x' -> false
+name '[[:digit:]][[:alpha:]]' '3q' -> true
+name '[[:digit:]][[:alpha:]]' 'q3' -> false
+name '[[:upper:]]*' 'Hello' -> true
+name '[[:upper:]]*' 'hello' -> false
+name '[![:digit:]]' 'x' -> true
+name '[![:digit:]]' '7' -> false
+name '\\*.xp' '*.xp' -> true
+name '\\*.xp' 'a.xp' -> false
+name 'a\\?b' 'a?b' -> true
+name '\\[abc\\]' '[abc]' -> true
+name '*.{xp,xh}' 'a.xh' -> true
+name '*.{xp,xh}' 'a.md' -> false
+name '{src,lib}.xp' 'lib.xp' -> true
+name '{a,{b,c}}d' 'cd' -> true
+name '{a,}b' 'b' -> true
+name '{a,}b' 'ab' -> true
+name 'x{a,b}{1,2}y' 'xb2y' -> true
+name 'x{a,b}{1,2}y' 'xb3y' -> false
+name '' '' -> true
+name '' 'a' -> false
+name 'main.xp' 'main.xp' -> true
+name '*.XP' 'main.xp' -> false
+name 'src/*.xp' 'src/main.xp' -> true
+name 'src/*.xp' 'src/deep/mod.xp' -> true
+name-ci '*.XP' 'main.xp' -> true
+name-ci '[A-Z]*' 'hello' -> true
+name-ci '[a-z]*' 'Hello' -> true
+name-ci 'README.*' 'readme.md' -> true
+name-ci '[[:lower:]]*' 'Hello' -> true
+path '*.xp' 'main.xp' -> true
+path '*.xp' 'src/main.xp' -> false
+path 'src/*.xp' 'src/main.xp' -> true
+path 'src/*.xp' 'src/deep/mod.xp' -> false
+path 'src/**/*.xp' 'src/main.xp' -> true
+path 'src/**/*.xp' 'src/deep/mod.xp' -> true
+path 'src/**/*.xp' 'main.xp' -> false
+path '**/*.xp' 'main.xp' -> true
+path '**/*.xp' 'a/b/c.xp' -> true
+path '**' 'a/b/c' -> true
+path '**' '' -> true
+path 'a/**/b' 'a/b' -> true
+path 'a/**/b' 'a/x/y/b' -> true
+path 'a/**/b' 'a/x/y/c' -> false
+path 'a/**/**/b' 'a/b' -> true
+path '**/b/**' 'b' -> true
+path '**/b/**' 'x/b/y/z' -> true
+path '/src/*.xp' '/src/main.xp' -> true
+path '/src/*.xp' 'src/main.xp' -> false
+path 'src/*.xp' '/src/main.xp' -> false
+path './src/*.xp' 'src/main.xp' -> true
+path 'src//*.xp' 'src/main.xp' -> true
+path 'src/*.xp/' 'src/main.xp' -> true
+path '{src,tests}/**/*.xp' 'tests/a_test.xp' -> true
+path '{src,tests}/**/*.xp' 'docs/guide.md' -> false
+path '**/*.{xp,xh}' 'src/deep/mod.xh' -> true
+path 'src/?.xp' 'src/a.xp' -> true
+path 'src/?.xp' 'src/ab.xp' -> false
+path 'a**b/c' 'axxb/c' -> true
+path 'a**b/c' 'a/b/c' -> false
+path '*' '.gitignore' -> true
+path '**' '.config/settings.toml' -> true
+path '../*.xp' '../main.xp' -> true
+path 'src/../*.xp' 'src/../main.xp' -> true
+path '' '' -> true
+path '' 'a' -> false
+path '/' '/' -> true
+path '/' '' -> false
+validate '*.xp' -> ok
+validate 'src/**/*.xp' -> ok
+validate '[a-z]' -> ok
+validate '{a,{b,c}}' -> ok
+validate '\\*' -> ok
+validate '[]a]' -> ok
+validate '[[:alpha:]]' -> ok
+validate '[abc' -> err @0 unterminated character class
+validate 'src/[' -> err @4 unterminated character class
+validate '{a,b' -> err @0 unterminated '{'
+validate 'a}b' -> err @1 unmatched '}'
+validate 'abc\\' -> err @3 trailing escape
+validate '[]' -> err @0 unterminated character class
+validate '[!]' -> err @0 unterminated character class
+validate '[z-a]' -> err @0 reversed range in character class
+validate '[[:word:]]' -> err @1 unknown POSIX character class [:word:]
+validate '[a-\\]' -> err @0 unterminated character class
+validate '{a,[}]' -> err @0 unterminated '{'
+validate '[{]' -> ok
+validate 'a{b}c{d' -> err @5 unterminated '{'
+validate '[\\]' -> err @0 unterminated character class
+validate '{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{a}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}' -> err @64 brace nesting deeper than 64
+braces '*.{xp,xh}' -> 2 [*.xp, *.xh]
+braces '{src,lib}/{main,util}.xp' -> 4 [src/main.xp, src/util.xp, lib/main.xp, lib/util.xp]
+braces 'plain.xp' -> 1 [plain.xp]
+braces '{a,{b,c}}d' -> 3 [ad, bd, cd]
+braces 'x{a,}y' -> 2 [xay, xy]
+braces '{a,b}{1,2}{p,q}' -> 8 [a1p, a1q, a2p, a2q, b1p, b1q, b2p, b2q]
+braces '{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}' -> err @0 brace expansion exceeds 512 alternatives
+name '{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}' 'aaaaaaaaaa' -> false
+escape 'main.xp' -> 'main.xp' match=true
+escape '*.xp' -> '\\*.xp' match=true
+escape 'a?b[c]{d,e}\\f' -> 'a\\?b\\[c\\]\\{d\\,e\\}\\\\f' match=true
+escape 'plain' -> 'plain' match=true
+escape 'a,b]c' -> 'a\\,b\\]c' match=true
+static 'src/lib/**/*.xp' -> 'src/lib' is_pattern=true
+static '*.xp' -> '' is_pattern=true
+static '/a/b/*.xp' -> '/a/b' is_pattern=true
+static 'src/main.xp' -> 'src/main.xp' is_pattern=false
+static 'src/{a,b}/*.xp' -> 'src' is_pattern=true
+static '{src,lib}/*.xp' -> '' is_pattern=true
+static '/{a,b}/*.xp' -> '/' is_pattern=true
+static 'src/*/mod.xp' -> 'src' is_pattern=true
+static 'src/\\*.xp' -> 'src/*.xp' is_pattern=false
+static '/' -> '/' is_pattern=false
+static 'a/b/c' -> 'a/b/c' is_pattern=false
+filter **/*.xp -> [src/main.xp, src/deep/mod.xp, main.xp, tests/a_test.xp]
+filter-names *.xp -> [src/main.xp, src/deep/mod.xp, main.xp, tests/a_test.xp]
+expand '*.xp' -> 1 [<root>/main.xp]
+expand '*.{xp,xh}' -> 2 [<root>/lib.xh, <root>/main.xp]
+expand 'src/*.xp' -> 1 [<root>/src/main.xp]
+expand 'src/**/*.xp' -> 2 [<root>/src/deep/mod.xp, <root>/src/main.xp]
+expand '**/*.xp' -> 5 [<root>/main.xp, <root>/src/deep/mod.xp, <root>/src/main.xp, <root>/tests/a_test.xp, <root>/tests/b_test.xp]
+expand '**/*.md' -> 3 [<root>/README.md, <root>/docs/api.md, <root>/docs/guide.md]
+expand 'src/**' -> 7 [<root>/src, <root>/src/deep, <root>/src/deep/mod.xh, <root>/src/deep/mod.xp, <root>/src/main.xp, <root>/src/notes.txt, <root>/src/util.xh]
+expand '**' -> 19 [<root>/README.md, <root>/docs, <root>/docs/api.md, <root>/docs/guide.md, <root>/file1.txt, <root>/file10.txt, <root>/file2.txt, <root>/lib.xh, <root>/main.xp, <root>/src, <root>/src/deep, <root>/src/deep/mod.xh, <root>/src/deep/mod.xp, <root>/src/main.xp, <root>/src/notes.txt, <root>/src/util.xh, <root>/tests, <root>/tests/a_test.xp, <root>/tests/b_test.xp]
+expand '*' -> 9 [<root>/README.md, <root>/docs, <root>/file1.txt, <root>/file10.txt, <root>/file2.txt, <root>/lib.xh, <root>/main.xp, <root>/src, <root>/tests]
+expand '.*' -> 2 [<root>/.config, <root>/.gitignore]
+expand 'src/.*' -> 1 [<root>/src/.hidden.xp]
+expand '.config/*' -> 1 [<root>/.config/settings.toml]
+expand '**/*.toml' -> 0 []
+expand 'tests/*_test.xp' -> 2 [<root>/tests/a_test.xp, <root>/tests/b_test.xp]
+expand 'file?.txt' -> 2 [<root>/file1.txt, <root>/file2.txt]
+expand 'file*.txt' -> 3 [<root>/file1.txt, <root>/file10.txt, <root>/file2.txt]
+expand 'docs/' -> 1 [<root>/docs]
+expand '*/' -> 3 [<root>/docs, <root>/src, <root>/tests]
+expand '**/' -> 4 [<root>/docs, <root>/src, <root>/src/deep, <root>/tests]
+expand 'src' -> 1 [<root>/src]
+expand 'src/' -> 1 [<root>/src]
+expand 'missing/*.xp' -> 0 []
+expand 'nope.xp' -> 0 []
+expand 'main.xp' -> 1 [<root>/main.xp]
+expand '{src,tests}/**/*.xp' -> 4 [<root>/src/deep/mod.xp, <root>/src/main.xp, <root>/tests/a_test.xp, <root>/tests/b_test.xp]
+expand 'src/*.{xp,xh,txt}' -> 3 [<root>/src/main.xp, <root>/src/notes.txt, <root>/src/util.xh]
+expand 'src/deep/*' -> 2 [<root>/src/deep/mod.xh, <root>/src/deep/mod.xp]
+expand '[a-z]*.md' -> 0 []
+expand '[!a-z]*' -> 1 [<root>/README.md]
+expand 'src/**/*.xh' -> 2 [<root>/src/deep/mod.xh, <root>/src/util.xh]
+expand-hidden '**/*.xp' -> 6 [<root>/main.xp, <root>/src/.hidden.xp, <root>/src/deep/mod.xp, <root>/src/main.xp, <root>/tests/a_test.xp, <root>/tests/b_test.xp]
+expand-hidden '*' -> 11 [<root>/.config, <root>/.gitignore, <root>/README.md, <root>/docs, <root>/file1.txt, <root>/file10.txt, <root>/file2.txt, <root>/lib.xh, <root>/main.xp, <root>/src, <root>/tests]
+expand-hidden '**' -> 23 [<root>/.config, <root>/.config/settings.toml, <root>/.gitignore, <root>/README.md, <root>/docs, <root>/docs/api.md, <root>/docs/guide.md, <root>/file1.txt, <root>/file10.txt, <root>/file2.txt, <root>/lib.xh, <root>/main.xp, <root>/src, <root>/src/.hidden.xp, <root>/src/deep, <root>/src/deep/mod.xh, <root>/src/deep/mod.xp, <root>/src/main.xp, <root>/src/notes.txt, <root>/src/util.xh, <root>/tests, <root>/tests/a_test.xp, <root>/tests/b_test.xp]
+expand '[abc' -> err kind=7 glob: unterminated character class at byte 0 in pattern
+expand '' -> err kind=7 glob: empty pattern
+done

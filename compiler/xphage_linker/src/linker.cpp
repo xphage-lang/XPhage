@@ -47,6 +47,7 @@ static const std::unordered_map<std::string, StdlibModule> STDLIB_MODULES = {
     { "filelock",    { "", "xprt (xprt_lock_*, flock/LockFileEx)", "advisory whole-file locks between processes: shared/exclusive, try (contention is Ok(None)), timeout, probe; XPhage source in library/filelock" } },
     { "signal",    { "", "xprt (xprt_signal_*, sigaction/CRT signal)", "OS signals as pollable counters (watch/pending/take/wait_timeout, shutdown pair, ignore/default/raise); no handler callbacks; XPhage source in library/signal" } },
     { "mmap",      { "", "xprt (xprt_mmap_*, mmap/msync)", "memory-mapped files with bounds-checked byte access (open_read/open_read_write/create, get/set, slice windows, flush/close); no raw pointer escapes; POSIX only, Windows/WASI Err(other); XPhage source in library/mmap" } },
+    { "glob",        { "", "", "shell-style path patterns: fnmatch name match, segment path match with **, brace alternation, character classes, sorted filesystem expansion; XPhage source in library/glob" } },
     { "agent",       { "", "", "capability-safe agent primitives: capability tokens, schema-typed tools, budget contract, replayable trace; XPhage source in library/agent" } },
     { "ffi",         { "", "", "FFI contract guards: callback lifetime guard (revoke -> late calls return -1), runtime length/nonnull checks; XPhage source in library/ffi" } },
     { "bytes",       { "", "", "binary encoding: ByteBuffer/ByteReader, endian fields, LEB128 varints + zigzag, length-prefixed framing, CRC-32/FNV-1a; XPhage source in library/bytes" } },

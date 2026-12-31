@@ -12,7 +12,7 @@ proves it -- never on a claim.
   passes under the stage-0 compiler.
 - xpcompiler checks all 9 shipped examples clean.
 - xpcompiler checks every stdlib module (`library/*/*.xh`,
-  29 modules) clean, with inferred types, not just names.
+  30 modules) clean, with inferred types, not just names.
 - xpcompiler checks its own source (all `bootstrap/compiler/**`
   modules, driver and tests, as one multi-file program) clean.
   That is front-end self-hosting evidence, not stage 2: it does

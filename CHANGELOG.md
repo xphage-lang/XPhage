@@ -129,6 +129,38 @@ of the release notes, not an afterthought.
   driver's layer), no secondary span in a different file, no
   JSON/LSP encoding, byte columns only (tabs not expanded).
 
+- Bootstrap stdlib, file-discovery layer: new `glob` module
+  (`~link "glob"`) — shell-style path patterns in XPhage, so
+  xpcompiler source discovery (`**/*.xp`) and build tools no
+  longer hand-roll wildcard matching. POSIX fnmatch syntax (`*`,
+  `?` as one Unicode codepoint, `[...]` sets/ranges with
+  `[!...]`/`[^...]` negation and POSIX `[[:alpha:]]` classes,
+  `\` escapes) plus whole-segment `**` and nestable brace
+  alternation `{a,b}` under a 512-alternative cap.
+  `glob_match_name` is fnmatch (`*` crosses `/`);
+  `glob_match_path` is segment-wise (`*` never crosses `/`, `**`
+  spans zero or more segments); `glob_validate` reports the first
+  syntax problem with its byte position; `glob_escape`,
+  `glob_expand_braces`, `glob_static_prefix` and
+  `glob_filter`/`glob_filter_names` cover the composable pieces;
+  `glob_expand`/`glob_expand_in` expand against the filesystem
+  sorted and de-duplicated, with the shell leading-dot rule
+  (opt-out via `GlobOptions.include_hidden`), trailing-`/`
+  directories-only, a missing literal root as an empty list and
+  an unlistable existing directory as an `Err` rather than a
+  silently partial list. Matching is iterative star-backtracking
+  with memoised segment pairs, so stacked `*`/`**` stay
+  polynomial. Registered with the `~link` resolver, LSP module
+  list and `--libs` catalog; undefined-name hints point
+  `glob_*`/`GlobError` at the module. Golden coverage:
+  `tests/golden/stdlib/glob.xp` (independent Python oracle,
+  pattern-to-regex translation cross-checked against
+  `fnmatch.fnmatchcase` and `glob.glob` where the semantics
+  coincide), exact on transpiler, XIL and Lysogen; full golden
+  suite 663/663 on the transpiler. Limits, stated plainly: no extglob, no
+  tilde/environment expansion, ASCII-only case folding,
+  symlinked directories followed up to the depth-128 cap.
+
 - Bootstrap stdlib, manifest layer: new `toml` module
   (`~link "toml"` — TOML 1.0 parse/serialize with tables, arrays
   of tables, dotted keys, all string forms, validated datetimes

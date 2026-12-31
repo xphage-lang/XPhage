@@ -1,0 +1,1196 @@
+// glob -- shell-style path pattern matching and filesystem expansion
+//
+//     ~link "glob"
+//
+// Written in XPhage, the same source on every backend. No native
+// code of its own: directory listing is the `io` module's
+// `io_list_dir`, sorting is `algo_sort`. This is the file-discovery
+// layer a self-hosted compiler (xpcompiler finding `**/*.xp`
+// sources), a build tool, or a package manager needs, instead of
+// every consumer hand-rolling wildcard matching -- the classic way
+// `*` ends up crossing a directory boundary it should not cross, or
+// a pattern like `a*a*a*b` ends up exponential.
+//
+// Pattern syntax (POSIX fnmatch, plus the two extensions every
+// modern glob has -- `**` and brace alternation):
+//
+//   *          any run of characters, including empty. In a path
+//              pattern it does not cross '/'; in a name pattern
+//              (glob_match_name) '/' is an ordinary character and
+//              '*' crosses it, exactly as POSIX fnmatch without
+//              FNM_PATHNAME behaves.
+//   ?          exactly one character (one Unicode codepoint; an
+//              invalid UTF-8 byte counts as one character).
+//   [abc]      one character from the set; [a-z] ranges; [!abc]
+//              and [^abc] negate; a ']' immediately after '[' or
+//              '[!' is a literal ']'; a '-' at either end is a
+//              literal '-'; POSIX classes [[:alpha:]] etc. are
+//              supported (ASCII definitions, see below).
+//   {a,b,c}    alternation; alternatives may nest and may contain
+//              '/' in a path pattern, so {src,lib}/**/*.xp and
+//              *.{xp,xh} both work. An empty alternative is allowed
+//              ({a,} matches "a" and ""). Expansion is capped at
+//              512 alternatives -- past that glob_validate still
+//              passes but matching/expansion is an error, never a
+//              silent truncation or a combinatorial hang.
+//   \x         literal x, for any x (so \* matches a star). A
+//              trailing '\' is a validation error.
+//   **         as a whole path segment, zero or more whole
+//              segments: src/**/*.xp matches src/main.xp and
+//              src/a/b/main.xp. A '**' that is not a whole segment
+//              (a**b) is just two stars, as in POSIX.
+//   other      literal. ']' and ',' outside a class/brace are
+//              literal; an unmatched '}' is a validation error
+//              (escape it as \} for a literal).
+//
+// The two matching entry points are deliberately separate, because
+// conflating them is the usual glob bug:
+//   * glob_match_name -- fnmatch: one name, '*' crosses '/'.
+//   * glob_match_path -- segment by segment: '*', '?' and classes
+//     never cross '/', '**' is the only way down the tree. A
+//     relative pattern never matches an absolute path and vice
+//     versa. Duplicate slashes, a trailing slash, and leading
+//     "./" segments are normalised away on both sides; "." and
+//     ".." elsewhere are literal segments, never resolved (this is
+//     lexical matching, not path canonicalisation -- that is
+//     io's path_normalize / io_canonical_path).
+// Neither pure matcher has a hidden-file rule: "*" matches
+// ".gitignore" here. The hidden rule belongs to filesystem
+// expansion, below.
+//
+// Filesystem expansion (glob_expand / glob_expand_in):
+//   * Results are sorted in byte order and de-duplicated (brace
+//     alternatives and '**' can both reach the same path), so a
+//     compiler discovering sources gets the same list every run.
+//   * A segment pattern that does not start with a literal '.'
+//     does not match an entry starting with '.', and '**' does not
+//     descend into dot-directories -- the shell/Python glob rule.
+//     An explicit dot segment (.git/**) still works, and
+//     GlobOptions.include_hidden turns the rule off.
+//   * A trailing '/' matches directories only. Result paths carry
+//     no trailing slash (the root "/" itself is the exception) and
+//     are lexically normalised (no "./" prefix, no "//").
+//   * A pattern with no meta characters returns itself when it
+//     exists and an empty list when it does not; a meta pattern
+//     whose literal root does not exist is likewise an empty list,
+//     not an error -- the glob convention. An existing directory
+//     that cannot be listed IS an Err, because a silently partial
+//     source list is worse than a loud failure (the io_walk_dir
+//     rule). An invalid pattern is Err(invalid_input) with the
+//     byte position in the message.
+//   * Symlinked directories are descended into (io_is_dir follows
+//     links); nesting deeper than 128 is Err(invalid_input)
+//     instead of hanging on a link cycle, as in io_walk_dir.
+//   * glob_expand_in(dir, pattern) expands a relative pattern
+//     under dir and prefixes results with dir ("src/**/*.xp"
+//     style); dir "." yields plain relative paths. An absolute
+//     pattern ignores dir, as path_join does.
+//
+// Options (GlobOptions): case_insensitive folds ASCII letters only
+// (there is no Unicode case table in the stdlib yet -- the same
+// limit the string module's str_upper/str_lower carry);
+// include_hidden affects expansion only. In expansion the literal
+// leading segments are looked up as spelled (a case-insensitive
+// pattern does not make the filesystem case-insensitive); folding
+// applies to the meta segments.
+//
+// Validation: glob_validate reports the first problem as a
+// GlobError with a byte position -- unterminated '[' or '{',
+// unmatched '}', trailing '\', empty class, reversed range
+// ([z-a]), unknown POSIX class. The plain matchers return false
+// for an invalid pattern; call glob_validate first when the
+// pattern comes from a user and the reason matters.
+//
+// Matching cost: name/segment matching is the iterative
+// star-backtracking scan (no recursion, no exponential blowup on
+// patterns like *a*a*a*b); path matching memoises over
+// (pattern segment, path segment) pairs, so several '**' segments
+// stay polynomial.
+//
+// Not here: extglob (+(a|b), ?(a), !(a)), tilde or environment
+// expansion, and following a '**' through a symlinked directory
+// more than the depth cap allows. Filenames containing a newline
+// cannot be represented through io_list_dir, so expansion inherits
+// that limit.
+//
+// References (syntax studied, implementation original):
+// POSIX.1 fnmatch pattern notation (the '?', '*', bracket and
+// FNM_PATHNAME rules above); Python's fnmatch/glob/pathlib
+// documentation (the '**' recursive segment, the leading-dot rule
+// in expansion, sorted-vs-arbitrary result order).
+//
+// Names starting `globx_` are private helpers.
+
+~link "core"
+~link "string"
+~link "io"
+~link "algo"
+
+// ============================================================ types
+
+// The first problem in a pattern: byte position and message.
+forge GlobError {
+    pos: int = 0
+    message: str = ""
+}
+
+// Matching/expansion options; see the header for exact semantics.
+forge GlobOptions {
+    case_insensitive: bool = false
+    include_hidden: bool = false
+}
+
+pulse glob_options_default() -> GlobOptions {
+    return spawn GlobOptions { case_insensitive: false, include_hidden: false }
+}
+
+// ============================================================ bytes / codepoints
+
+pulse globx_byte(s: str, i: int) -> int {
+    return cast(s.byte_at(i), int)
+}
+
+// Length in bytes of the UTF-8 sequence starting at i, or 1 when
+// the bytes there are not a valid sequence (an invalid byte is one
+// "character" for '?' and class purposes).
+pulse globx_cp_len(s: str, i: int) -> int {
+    atom b0 = globx_byte(s, i)
+    if b0 < 128 { return 1 }
+    shadow want = 0
+    if b0 >= 194 && b0 <= 223 { want = 2 }
+    if b0 >= 224 && b0 <= 239 { want = 3 }
+    if b0 >= 240 && b0 <= 244 { want = 4 }
+    if want == 0 { return 1 }
+    if i + want > s.len() { return 1 }
+    shadow k = 1
+    while k < want {
+        atom bk = globx_byte(s, i + k)
+        if bk < 128 || bk > 191 { return 1 }
+        k += 1
+    }
+    return want
+}
+
+// The codepoint starting at i (the byte value itself when invalid).
+pulse globx_cp_at(s: str, i: int) -> int {
+    atom n = globx_cp_len(s, i)
+    if n == 1 { return globx_byte(s, i) }
+    shadow cp = globx_byte(s, i)
+    if n == 2 { cp = cp - 192 }
+    if n == 3 { cp = cp - 224 }
+    if n == 4 { cp = cp - 240 }
+    shadow k = 1
+    while k < n {
+        cp = cp * 64 + (globx_byte(s, i + k) - 128)
+        k += 1
+    }
+    return cp
+}
+
+pulse globx_fold(cp: int, ci: bool) -> int {
+    if ci && cp >= 65 && cp <= 90 { return cp + 32 }
+    return cp
+}
+
+pulse globx_is_meta_byte(b: int) -> bool {
+    return b == 42 || b == 63 || b == 91 || b == 123
+}
+
+// ============================================================ character classes
+
+// Index just past the ']' closing the class that starts at i
+// (s[i] == '['), or -1 when there is no closing ']'. A ']' in
+// first position (after an optional negation) is literal, and a
+// POSIX [:name:] inside does not close the class early.
+pulse globx_class_end(s: str, i: int) -> int {
+    shadow j = i + 1
+    if j < s.len() && (globx_byte(s, j) == 33 || globx_byte(s, j) == 94) { j += 1 }
+    if j < s.len() && globx_byte(s, j) == 93 { j += 1 }
+    while j < s.len() {
+        atom b = globx_byte(s, j)
+        if b == 92 {
+            j += 2
+            continue
+        }
+        if b == 91 && j + 1 < s.len() && globx_byte(s, j + 1) == 58 {
+            atom close = str_find_from(s, ":]", j + 2)
+            if close >= 0 {
+                j = close + 2
+                continue
+            }
+        }
+        if b == 93 { return j + 1 }
+        j += 1
+    }
+    return -1
+}
+
+pulse globx_posix_class_known(name: str) -> bool {
+    return name == "alnum" || name == "alpha" || name == "blank" ||
+        name == "cntrl" || name == "digit" || name == "graph" ||
+        name == "lower" || name == "print" || name == "punct" ||
+        name == "space" || name == "upper" || name == "xdigit"
+}
+
+// ASCII definitions, as POSIX specifies for the C locale.
+pulse globx_posix_class_match(name: str, cp: int) -> bool {
+    atom digit = cp >= 48 && cp <= 57
+    atom lower = cp >= 97 && cp <= 122
+    atom upper = cp >= 65 && cp <= 90
+    atom alpha = lower || upper
+    if name == "digit" { return digit }
+    if name == "lower" { return lower }
+    if name == "upper" { return upper }
+    if name == "alpha" { return alpha }
+    if name == "alnum" { return alpha || digit }
+    if name == "xdigit" {
+        return digit || (cp >= 97 && cp <= 102) || (cp >= 65 && cp <= 70)
+    }
+    if name == "blank" { return cp == 32 || cp == 9 }
+    if name == "space" {
+        return cp == 32 || (cp >= 9 && cp <= 13)
+    }
+    if name == "cntrl" { return cp < 32 || cp == 127 }
+    if name == "print" { return cp >= 32 && cp <= 126 }
+    if name == "graph" { return cp >= 33 && cp <= 126 }
+    if name == "punct" {
+        return cp >= 33 && cp <= 126 && !alpha && !digit
+    }
+    return false
+}
+
+// Does the (already validated) class starting at i match cp?
+pulse globx_class_match(s: str, i: int, cp: int, ci: bool) -> bool {
+    shadow j = i + 1
+    shadow negate = false
+    if j < s.len() && (globx_byte(s, j) == 33 || globx_byte(s, j) == 94) {
+        negate = true
+        j += 1
+    }
+    shadow matched = false
+    shadow first = true
+    while j < s.len() {
+        atom b = globx_byte(s, j)
+        if b == 93 && !first { break }
+        first = false
+        if b == 91 && j + 1 < s.len() && globx_byte(s, j + 1) == 58 {
+            atom close = str_find_from(s, ":]", j + 2)
+            if close >= 0 {
+                atom cname = s.slice(j + 2, close)
+                if globx_posix_class_match(cname, cp) {
+                    matched = true
+                }
+                if ci && (cname == "lower" || cname == "upper") &&
+                   globx_posix_class_match("alpha", cp) {
+                    matched = true
+                }
+                j = close + 2
+                continue
+            }
+        }
+        shadow lo = 0
+        if b == 92 && j + 1 < s.len() {
+            lo = globx_cp_at(s, j + 1)
+            j += 1 + globx_cp_len(s, j + 1)
+        } else {
+            lo = globx_cp_at(s, j)
+            j += globx_cp_len(s, j)
+        }
+        // Range? '-' followed by something other than the closing ']'.
+        if j + 1 < s.len() && globx_byte(s, j) == 45 &&
+           globx_byte(s, j + 1) != 93 {
+            shadow hi = 0
+            if globx_byte(s, j + 1) == 92 && j + 2 < s.len() {
+                hi = globx_cp_at(s, j + 2)
+                j += 2 + globx_cp_len(s, j + 2)
+            } else {
+                hi = globx_cp_at(s, j + 1)
+                j += 1 + globx_cp_len(s, j + 1)
+            }
+            atom fcp = globx_fold(cp, ci)
+            if fcp >= globx_fold(lo, ci) && fcp <= globx_fold(hi, ci) {
+                matched = true
+            }
+            // With case folding, [A-Z] must also match 'a'..'z' and
+            // [a-z] must match 'A'..'Z': folding lo/hi/cp to lower
+            // covers both, because an upper-case range folds to the
+            // lower-case range. A mixed range like [W-c] folds to
+            // [w-c], which is empty -- so also test unfolded.
+            if cp >= lo && cp <= hi { matched = true }
+        } else {
+            if globx_fold(cp, ci) == globx_fold(lo, ci) { matched = true }
+        }
+    }
+    if negate { return !matched }
+    return matched
+}
+
+// Validate the class starting at i; Ok(end index) or the error.
+pulse globx_validate_class(s: str, i: int) -> Result<int, GlobError> {
+    atom end = globx_class_end(s, i)
+    if end < 0 {
+        return Result.Err(spawn GlobError {
+            pos: i, message: "unterminated character class" })
+    }
+    shadow j = i + 1
+    if j < s.len() && (globx_byte(s, j) == 33 || globx_byte(s, j) == 94) { j += 1 }
+    if j >= end - 1 {
+        return Result.Err(spawn GlobError {
+            pos: i, message: "empty character class" })
+    }
+    shadow first = true
+    while j < end - 1 {
+        atom b = globx_byte(s, j)
+        if b == 93 && first {
+            first = false
+            j += 1
+            continue
+        }
+        first = false
+        if b == 91 && j + 1 < s.len() && globx_byte(s, j + 1) == 58 {
+            atom close = str_find_from(s, ":]", j + 2)
+            if close >= 0 && close + 2 <= end - 1 {
+                atom name = s.slice(j + 2, close)
+                if !globx_posix_class_known(name) {
+                    return Result.Err(spawn GlobError {
+                        pos: j,
+                        message: f"unknown POSIX character class [:{name}:]" })
+                }
+                j = close + 2
+                continue
+            }
+        }
+        shadow lo = 0
+        if b == 92 {
+            if j + 1 >= end - 1 {
+                return Result.Err(spawn GlobError {
+                    pos: j, message: "trailing escape in character class" })
+            }
+            lo = globx_cp_at(s, j + 1)
+            j += 1 + globx_cp_len(s, j + 1)
+        } else {
+            lo = globx_cp_at(s, j)
+            j += globx_cp_len(s, j)
+        }
+        if j + 1 < end && globx_byte(s, j) == 45 &&
+           globx_byte(s, j + 1) != 93 {
+            shadow hi = 0
+            if globx_byte(s, j + 1) == 92 {
+                if j + 2 >= end - 1 {
+                    return Result.Err(spawn GlobError {
+                        pos: j + 1,
+                        message: "trailing escape in character class" })
+                }
+                hi = globx_cp_at(s, j + 2)
+                j += 2 + globx_cp_len(s, j + 2)
+            } else {
+                hi = globx_cp_at(s, j + 1)
+                j += 1 + globx_cp_len(s, j + 1)
+            }
+            if hi < lo {
+                return Result.Err(spawn GlobError {
+                    pos: i, message: "reversed range in character class" })
+            }
+        }
+    }
+    return Result.Ok(end)
+}
+
+// ============================================================ validation
+
+// The first syntax problem in pattern, if any. Ok(true) when the
+// pattern is usable. (The 512-alternative brace cap is not a
+// syntax error and is reported by the operations that expand.)
+pulse glob_validate(pattern: str) -> Result<bool, GlobError> {
+    shadow stack: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < pattern.len() {
+        atom b = globx_byte(pattern, i)
+        if b == 92 {
+            if i + 1 >= pattern.len() {
+                return Result.Err(spawn GlobError {
+                    pos: i, message: "trailing escape" })
+            }
+            i += 2
+            continue
+        }
+        if b == 91 {
+            probe globx_validate_class(pattern, i) {
+                diverge Result.Ok(end) -> { i = end }
+                diverge Result.Err(e) -> { return Result.Err(e) }
+            }
+            continue
+        }
+        if b == 123 {
+            if stack.len() >= 64 {
+                return Result.Err(spawn GlobError {
+                    pos: i, message: "brace nesting deeper than 64" })
+            }
+            stack.push(i)
+            i += 1
+            continue
+        }
+        if b == 125 {
+            if stack.len() == 0 {
+                return Result.Err(spawn GlobError {
+                    pos: i, message: "unmatched '}'" })
+            }
+            // Pop: rebuild without the last element (no Vec.pop in
+            // the prelude surface this module relies on).
+            shadow kept: Vec<int> = spawn Vec<int> { }
+            for k in 0..stack.len() - 1 { kept.push(stack.get(k)) }
+            stack = kept
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    if stack.len() > 0 {
+        return Result.Err(spawn GlobError {
+            pos: stack.get(0), message: "unterminated '{'" })
+    }
+    return Result.Ok(true)
+}
+
+// True when pattern contains an unescaped meta character
+// ('*', '?', '[', '{') -- i.e. it is not a literal path/name.
+pulse glob_is_pattern(pattern: str) -> bool {
+    shadow i = 0
+    while i < pattern.len() {
+        atom b = globx_byte(pattern, i)
+        if b == 92 {
+            i += 2
+            continue
+        }
+        if globx_is_meta_byte(b) { return true }
+        i += 1
+    }
+    return false
+}
+
+// Escape every meta character so the result matches s literally.
+pulse glob_escape(s: str) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < s.len() {
+        atom b = globx_byte(s, i)
+        if b == 42 || b == 63 || b == 91 || b == 93 || b == 123 ||
+           b == 125 || b == 44 || b == 92 {
+            out = out + "\\"
+        }
+        atom n = globx_cp_len(s, i)
+        out = out + s.slice(i, i + n)
+        i += n
+    }
+    return out
+}
+
+// The literal text of a brace-free, meta-free pattern fragment:
+// escapes removed.
+pulse globx_unescape(s: str) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < s.len() {
+        if globx_byte(s, i) == 92 && i + 1 < s.len() {
+            atom n = globx_cp_len(s, i + 1)
+            out = out + s.slice(i + 1, i + 1 + n)
+            i += 1 + n
+            continue
+        }
+        atom n = globx_cp_len(s, i)
+        out = out + s.slice(i, i + n)
+        i += n
+    }
+    return out
+}
+
+// ============================================================ brace expansion
+
+atom GLOBX_MAX_ALTERNATIVES: int = 512
+
+// Index of the first unescaped '{' outside a class, or -1.
+pulse globx_first_brace(s: str) -> int {
+    shadow i = 0
+    while i < s.len() {
+        atom b = globx_byte(s, i)
+        if b == 92 {
+            i += 2
+            continue
+        }
+        if b == 91 {
+            atom end = globx_class_end(s, i)
+            if end < 0 { return -1 }
+            i = end
+            continue
+        }
+        if b == 123 { return i }
+        i += 1
+    }
+    return -1
+}
+
+// Index of the '}' matching the '{' at open, or -1.
+pulse globx_brace_close(s: str, open: int) -> int {
+    shadow depth = 0
+    shadow i = open
+    while i < s.len() {
+        atom b = globx_byte(s, i)
+        if b == 92 {
+            i += 2
+            continue
+        }
+        if b == 91 {
+            atom end = globx_class_end(s, i)
+            if end < 0 { return -1 }
+            i = end
+            continue
+        }
+        if b == 123 { depth += 1 }
+        if b == 125 {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Split the inside of a brace group on top-level commas.
+pulse globx_brace_alternatives(s: str, open: int, close: int) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> { }
+    shadow depth = 0
+    shadow start = open + 1
+    shadow i = open + 1
+    while i < close {
+        atom b = globx_byte(s, i)
+        if b == 92 {
+            i += 2
+            continue
+        }
+        if b == 91 {
+            atom end = globx_class_end(s, i)
+            if end < 0 || end > close { break }
+            i = end
+            continue
+        }
+        if b == 123 { depth += 1 }
+        if b == 125 { depth -= 1 }
+        if b == 44 && depth == 0 {
+            out.push(s.slice(start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s.slice(start, close))
+    return out
+}
+
+// Append every brace expansion of pattern to out. False when the
+// 512-alternative cap would be exceeded.
+pulse globx_expand_braces_into(pattern: str, out: mut_ref Vec<str>) -> bool {
+    atom open = globx_first_brace(pattern)
+    if open < 0 {
+        if out.len() >= GLOBX_MAX_ALTERNATIVES { return false }
+        out.push(pattern)
+        return true
+    }
+    atom close = globx_brace_close(pattern, open)
+    if close < 0 { return false }
+    atom prefix = pattern.slice(0, open)
+    atom suffix = pattern.slice(close + 1, pattern.len())
+    atom alts = globx_brace_alternatives(pattern, open, close)
+    shadow k = 0
+    while k < alts.len() {
+        if !globx_expand_braces_into(prefix + alts.get(k) + suffix, out) {
+            return false
+        }
+        k += 1
+    }
+    return true
+}
+
+// Every brace expansion of pattern, in left-to-right alternative
+// order (nested groups depth-first), e.g. "*.{xp,xh}" ->
+// ["*.xp", "*.xh"]. A pattern with no braces expands to itself.
+// Err on an invalid pattern or past 512 alternatives.
+pulse glob_expand_braces(pattern: str) -> Result<Vec<str>, GlobError> {
+    probe glob_validate(pattern) {
+        diverge Result.Ok(_) -> { }
+        diverge Result.Err(e) -> { return Result.Err(e) }
+    }
+    shadow out: Vec<str> = spawn Vec<str> { }
+    if !globx_expand_braces_into(pattern, out) {
+        return Result.Err(spawn GlobError {
+            pos: 0,
+            message: "brace expansion exceeds 512 alternatives" })
+    }
+    return Result.Ok(out)
+}
+
+// ============================================================ flat matching (one name / one segment)
+
+// Match one pattern unit at p (not '*') against the codepoint at
+// n. Returns the pattern index just past the unit on a match, or
+// -1. Caller guarantees n is inside name.
+pulse globx_unit_match(pattern: str, p: int, name: str, n: int,
+                       ci: bool) -> int {
+    atom b = globx_byte(pattern, p)
+    if b == 63 { return p + 1 }
+    if b == 91 {
+        atom end = globx_class_end(pattern, p)
+        if end < 0 { return -1 }
+        if globx_class_match(pattern, p, globx_cp_at(name, n), ci) {
+            return end
+        }
+        return -1
+    }
+    shadow lit = 0
+    shadow next = p
+    if b == 92 {
+        if p + 1 >= pattern.len() { return -1 }
+        lit = globx_cp_at(pattern, p + 1)
+        next = p + 1 + globx_cp_len(pattern, p + 1)
+    } else {
+        lit = globx_cp_at(pattern, p)
+        next = p + globx_cp_len(pattern, p)
+    }
+    if globx_fold(lit, ci) == globx_fold(globx_cp_at(name, n), ci) {
+        return next
+    }
+    return -1
+}
+
+// Brace-free flat match: iterative star backtracking. '*' matches
+// any run (including '/' -- segment callers pass a single segment,
+// so there is no '/' to cross). Linear-ish: each backtrack step
+// advances the name position the last star has consumed.
+pulse globx_match_flat(pattern: str, name: str, ci: bool) -> bool {
+    shadow p = 0
+    shadow n = 0
+    shadow star_p = -1
+    shadow star_n = 0
+    while n < name.len() {
+        if p < pattern.len() && globx_byte(pattern, p) == 42 {
+            // Collapse a run of stars into one backtrack point.
+            while p < pattern.len() && globx_byte(pattern, p) == 42 {
+                p += 1
+            }
+            star_p = p
+            star_n = n
+            continue
+        }
+        if p < pattern.len() {
+            atom next = globx_unit_match(pattern, p, name, n, ci)
+            if next >= 0 {
+                p = next
+                n += globx_cp_len(name, n)
+                continue
+            }
+        }
+        if star_p >= 0 {
+            // Let the last star swallow one more character.
+            star_n += globx_cp_len(name, star_n)
+            n = star_n
+            p = star_p
+            continue
+        }
+        return false
+    }
+    while p < pattern.len() && globx_byte(pattern, p) == 42 { p += 1 }
+    return p >= pattern.len()
+}
+
+// ============================================================ name matching (fnmatch)
+
+// fnmatch with options: '*' crosses '/', no hidden-file rule.
+// False for an invalid pattern (glob_validate says why).
+pulse glob_match_name_with(pattern: str, name: str,
+                           opts: GlobOptions) -> bool {
+    probe glob_expand_braces(pattern) {
+        diverge Result.Ok(alts) -> {
+            shadow k = 0
+            while k < alts.len() {
+                if globx_match_flat(alts.get(k), name,
+                                    opts.case_insensitive) {
+                    return true
+                }
+                k += 1
+            }
+            return false
+        }
+        diverge Result.Err(_) -> { return false }
+    }
+    return false
+}
+
+pulse glob_match_name(pattern: str, name: str) -> bool {
+    return glob_match_name_with(pattern, name, glob_options_default())
+}
+
+// ============================================================ path matching
+
+// Split a path/pattern into segments. Absolute paths get a leading
+// "" segment so relative and absolute never compare equal; empty
+// segments (duplicate/trailing slashes) drop out; leading "./"
+// segments drop out. "" and "." both yield no segments; "/" yields
+// [""].
+pulse globx_split_path(s: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> { }
+    shadow i = 0
+    if s.len() > 0 && globx_byte(s, 0) == 47 {
+        out.push("")
+        i = 1
+    }
+    shadow start = i
+    while i <= s.len() {
+        if i == s.len() || globx_byte(s, i) == 47 {
+            if i > start {
+                atom seg = s.slice(start, i)
+                if !(seg == "." && out.len() == 0) &&
+                   !(seg == "." && out.len() == 1 && out.get(0) == "") {
+                    out.push(seg)
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return out
+}
+
+// Memoised segment match; memo[(pi, si)] is -1 unknown, 0 no, 1 yes.
+pulse globx_match_segments(pats: ref Vec<str>, pi: int,
+                           segs: ref Vec<str>, si: int, ci: bool,
+                           memo: mut_ref Vec<int>) -> bool {
+    atom width = segs.len() + 1
+    atom slot = pi * width + si
+    if memo.get(slot) >= 0 { return memo.get(slot) == 1 }
+    shadow result = false
+    if pi >= pats.len() {
+        result = si >= segs.len()
+    } elif pats.get(pi) == "**" {
+        shadow k = si
+        while k <= segs.len() && !result {
+            result = globx_match_segments(pats, pi + 1, segs, k, ci, memo)
+            k += 1
+        }
+    } elif si < segs.len() &&
+              globx_match_flat(pats.get(pi), segs.get(si), ci) {
+        result = globx_match_segments(pats, pi + 1, segs, si + 1, ci, memo)
+    }
+    if result {
+        memo.set(slot, 1)
+    } else {
+        memo.set(slot, 0)
+    }
+    return result
+}
+
+pulse globx_match_path_alt(pattern: str, path: str, ci: bool) -> bool {
+    atom pats = globx_split_path(pattern)
+    atom segs = globx_split_path(path)
+    shadow memo: Vec<int> = spawn Vec<int> { }
+    shadow total = (pats.len() + 1) * (segs.len() + 1)
+    shadow k = 0
+    while k < total {
+        memo.push(-1)
+        k += 1
+    }
+    return globx_match_segments(pats, 0, segs, 0, ci, memo)
+}
+
+// Path match with options: '*'/'?'/'[...]' stay inside one
+// segment, a whole-segment '**' spans zero or more segments.
+// False for an invalid pattern.
+pulse glob_match_path_with(pattern: str, path: str,
+                           opts: GlobOptions) -> bool {
+    probe glob_expand_braces(pattern) {
+        diverge Result.Ok(alts) -> {
+            shadow k = 0
+            while k < alts.len() {
+                if globx_match_path_alt(alts.get(k), path,
+                                        opts.case_insensitive) {
+                    return true
+                }
+                k += 1
+            }
+            return false
+        }
+        diverge Result.Err(_) -> { return false }
+    }
+    return false
+}
+
+pulse glob_match_path(pattern: str, path: str) -> bool {
+    return glob_match_path_with(pattern, path, glob_options_default())
+}
+
+// The entries of paths that match pattern as a path, in input order.
+pulse glob_filter(pattern: str, paths: ref Vec<str>) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> { }
+    shadow k = 0
+    while k < paths.len() {
+        if glob_match_path(pattern, paths.get(k)) {
+            out.push(paths.get(k))
+        }
+        k += 1
+    }
+    return out
+}
+
+// The entries of names that match pattern as a name (fnmatch).
+pulse glob_filter_names(pattern: str, names: ref Vec<str>) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> { }
+    shadow k = 0
+    while k < names.len() {
+        if glob_match_name(pattern, names.get(k)) {
+            out.push(names.get(k))
+        }
+        k += 1
+    }
+    return out
+}
+
+// The leading literal segments of pattern, unescaped and joined:
+// "src/lib/**/*.xp" -> "src/lib", "*.xp" -> "", "/a/b/*.xp" ->
+// "/a/b", a fully literal pattern -> itself. This is the directory
+// a scanner can start from without walking the whole tree. A
+// pattern with braces reports the prefix common to the first
+// alternative's literal head only when it precedes the brace
+// ("src/{a,b}/*.xp" -> "src"); a brace in the first segment gives
+// "" (or "/" when absolute).
+pulse glob_static_prefix(pattern: str) -> str {
+    shadow head = pattern
+    atom brace = globx_first_brace(pattern)
+    if brace >= 0 {
+        // Keep only whole segments before the brace.
+        shadow cut = brace
+        while cut > 0 && globx_byte(pattern, cut - 1) != 47 { cut -= 1 }
+        if cut == 0 {
+            if pattern.len() > 0 && globx_byte(pattern, 0) == 47 {
+                return "/"
+            }
+            return ""
+        }
+        head = pattern.slice(0, cut - 1)
+        if head == "" { return "/" }
+    }
+    atom segs = globx_split_path(head)
+    shadow out = ""
+    shadow k = 0
+    while k < segs.len() {
+        atom seg = segs.get(k)
+        if k == 0 && seg == "" {
+            out = "/"
+            k += 1
+            continue
+        }
+        if glob_is_pattern(seg) { break }
+        atom lit = globx_unescape(seg)
+        if out == "" {
+            out = lit
+        } elif out == "/" {
+            out = "/" + lit
+        } else {
+            out = out + "/" + lit
+        }
+        k += 1
+    }
+    return out
+}
+
+// ============================================================ filesystem expansion
+
+pulse globx_join_display(dir: str, name: str) -> str {
+    if dir == "" { return name }
+    if dir == "/" { return "/" + name }
+    return dir + "/" + name
+}
+
+pulse globx_is_hidden_name(name: str) -> bool {
+    return name.len() > 1 && globx_byte(name, 0) == 46
+}
+
+// Recursive expansion worker. dir_fs is the directory to list
+// ("." for the current directory), dir_disp is how results under it
+// are spelled ("" for plain relative). segs[idx..] remains to match.
+// `named` says dir itself was named by the pattern (a literal
+// segment, or an entry a segment matched), as opposed to being the
+// unnamed base directory expansion started from: "**" under a base
+// yields the entries under it, not the base itself, while "src/**"
+// yields "src" too because the pattern named it.
+pulse globx_expand_from(dir_fs: str, dir_disp: str,
+                        segs: ref Vec<str>, idx: int, depth: int,
+                        opts: GlobOptions, dirs_only: bool,
+                        named: bool,
+                        out: mut_ref Vec<str>) -> Result<bool, IoError> {
+    if depth > 128 {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT,
+            f"glob: nesting deeper than 128 at {dir_fs}"))
+    }
+    if idx >= segs.len() {
+        if named && dir_disp != "" &&
+           (!dirs_only || io_is_dir(dir_fs)) {
+            out.push(dir_disp)
+        }
+        return Result.Ok(true)
+    }
+    atom seg = segs.get(idx)
+    atom last = idx == segs.len() - 1
+    if seg == "**" {
+        // Zero segments.
+        probe globx_expand_from(dir_fs, dir_disp, segs, idx + 1,
+                                depth, opts, dirs_only, named, out) {
+            diverge Result.Ok(_) -> { }
+            diverge Result.Err(e) -> { return Result.Err(e) }
+        }
+        // One or more: descend into each subdirectory and retry '**'
+        // there (which again tries zero, so every depth is covered).
+        probe io_list_dir(dir_fs) {
+            diverge Result.Ok(names) -> {
+                shadow k = 0
+                while k < names.len() {
+                    atom name = names.get(k)
+                    if opts.include_hidden || !globx_is_hidden_name(name) {
+                        atom child_fs = path_join(dir_fs, name)
+                        if last && (!dirs_only || io_is_dir(child_fs)) {
+                            out.push(globx_join_display(dir_disp, name))
+                        }
+                        if io_is_dir(child_fs) {
+                            probe globx_expand_from(
+                                child_fs,
+                                globx_join_display(dir_disp, name),
+                                segs, idx, depth + 1, opts, dirs_only,
+                                true, out) {
+                                diverge Result.Ok(_) -> { }
+                                diverge Result.Err(e) -> {
+                                    return Result.Err(e)
+                                }
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                return Result.Ok(true)
+            }
+            diverge Result.Err(e) -> {
+                if e.kind == IO_ERR_NOT_FOUND {
+                    return Result.Ok(true)
+                }
+                return Result.Err(e)
+            }
+        }
+        return Result.Ok(true)
+    }
+    if !glob_is_pattern(seg) {
+        atom name = globx_unescape(seg)
+        atom child_fs = path_join(dir_fs, name)
+        atom child_disp = globx_join_display(dir_disp, name)
+        if last {
+            if io_exists(child_fs) &&
+               (!dirs_only || io_is_dir(child_fs)) {
+                out.push(child_disp)
+            }
+            return Result.Ok(true)
+        }
+        if io_is_dir(child_fs) {
+            return globx_expand_from(child_fs, child_disp, segs,
+                                     idx + 1, depth + 1, opts,
+                                     dirs_only, true, out)
+        }
+        return Result.Ok(true)
+    }
+    // Meta segment: list and match.
+    probe io_list_dir(dir_fs) {
+        diverge Result.Ok(names) -> {
+            atom dot_ok = opts.include_hidden ||
+                (seg.len() > 0 && globx_byte(seg, 0) == 46)
+            shadow k = 0
+            while k < names.len() {
+                atom name = names.get(k)
+                if (dot_ok || !globx_is_hidden_name(name)) &&
+                   globx_match_flat(seg, name, opts.case_insensitive) {
+                    atom child_fs = path_join(dir_fs, name)
+                    atom child_disp = globx_join_display(dir_disp, name)
+                    if last {
+                        if !dirs_only || io_is_dir(child_fs) {
+                            out.push(child_disp)
+                        }
+                    } elif io_is_dir(child_fs) {
+                        probe globx_expand_from(child_fs, child_disp,
+                                                segs, idx + 1,
+                                                depth + 1, opts,
+                                                dirs_only, true, out) {
+                            diverge Result.Ok(_) -> { }
+                            diverge Result.Err(e) -> {
+                                return Result.Err(e)
+                            }
+                        }
+                    }
+                }
+                k += 1
+            }
+            return Result.Ok(true)
+        }
+        diverge Result.Err(e) -> {
+            if e.kind == IO_ERR_NOT_FOUND { return Result.Ok(true) }
+            return Result.Err(e)
+        }
+    }
+    return Result.Ok(true)
+}
+
+// Expand one brace-free pattern under a base directory (base_fs to
+// list, base_disp to spell results with), appending to out. An
+// absolute pattern ignores the base.
+pulse globx_expand_alt(pattern: str, base_fs: str, base_disp: str,
+                       opts: GlobOptions,
+                       out: mut_ref Vec<str>) -> Result<bool, IoError> {
+    shadow dirs_only = false
+    shadow pat = pattern
+    if pat.len() > 1 && globx_byte(pat, pat.len() - 1) == 47 {
+        dirs_only = true
+        while pat.len() > 1 && globx_byte(pat, pat.len() - 1) == 47 {
+            pat = pat.slice(0, pat.len() - 1)
+        }
+    }
+    if pat == "" {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT,
+            "glob: empty pattern"))
+    }
+    if pat == "/" {
+        if io_is_dir("/") { out.push("/") }
+        return Result.Ok(true)
+    }
+    atom segs = globx_split_path(pat)
+    // Consume leading literal segments as the starting directory.
+    shadow root_fs = base_fs
+    shadow root_disp = base_disp
+    shadow named = false
+    shadow idx = 0
+    if segs.len() > 0 && segs.get(0) == "" {
+        root_fs = "/"
+        root_disp = "/"
+        named = true
+        idx = 1
+    }
+    while idx < segs.len() && !glob_is_pattern(segs.get(idx)) {
+        atom name = globx_unescape(segs.get(idx))
+        if idx == segs.len() - 1 {
+            // Fully literal tail: existence check only.
+            atom child_fs = path_join(root_fs, name)
+            if io_exists(child_fs) &&
+               (!dirs_only || io_is_dir(child_fs)) {
+                out.push(globx_join_display(root_disp, name))
+            }
+            return Result.Ok(true)
+        }
+        root_fs = path_join(root_fs, name)
+        root_disp = globx_join_display(root_disp, name)
+        named = true
+        idx += 1
+    }
+    if idx >= segs.len() {
+        // Pattern was all literal segments already consumed (only
+        // reachable for "."-style patterns).
+        if io_exists(root_fs) && (!dirs_only || io_is_dir(root_fs)) {
+            if root_disp != "" {
+                out.push(root_disp)
+            } else {
+                out.push(".")
+            }
+        }
+        return Result.Ok(true)
+    }
+    if !io_exists(root_fs) { return Result.Ok(true) }
+    if !io_is_dir(root_fs) { return Result.Ok(true) }
+    return globx_expand_from(root_fs, root_disp, segs, idx, 0, opts,
+                             dirs_only, named, out)
+}
+
+pulse globx_sort_dedup(v: ref Vec<str>) -> Vec<str> {
+    atom sorted = algo_sort(v)
+    shadow out: Vec<str> = spawn Vec<str> { }
+    shadow k = 0
+    while k < sorted.len() {
+        if k == 0 || sorted.get(k) != sorted.get(k - 1) {
+            out.push(sorted.get(k))
+        }
+        k += 1
+    }
+    return out
+}
+
+// Expand pattern against the filesystem with options. Sorted,
+// de-duplicated; see the header for the hidden/trailing-slash/
+// missing-root rules. Err(invalid_input) for a bad pattern, the
+// io Err for a directory that exists but cannot be listed.
+pulse globx_expand_pattern(pattern: str, base_fs: str,
+                           base_disp: str,
+                           opts: GlobOptions) -> Result<Vec<str>, IoError> {
+    if pattern == "" {
+        return Result.Err(io_error(IO_ERR_INVALID_INPUT,
+            "glob: empty pattern"))
+    }
+    probe glob_validate(pattern) {
+        diverge Result.Ok(_) -> { }
+        diverge Result.Err(e) -> {
+            return Result.Err(io_error(IO_ERR_INVALID_INPUT,
+                f"glob: {e.message} at byte {e.pos} in pattern"))
+        }
+    }
+    shadow out: Vec<str> = spawn Vec<str> { }
+    probe glob_expand_braces(pattern) {
+        diverge Result.Ok(alts) -> {
+            shadow k = 0
+            while k < alts.len() {
+                probe globx_expand_alt(alts.get(k), base_fs, base_disp,
+                                       opts, out) {
+                    diverge Result.Ok(_) -> { }
+                    diverge Result.Err(e) -> { return Result.Err(e) }
+                }
+                k += 1
+            }
+        }
+        diverge Result.Err(e) -> {
+            return Result.Err(io_error(IO_ERR_INVALID_INPUT,
+                f"glob: {e.message}"))
+        }
+    }
+    return Result.Ok(globx_sort_dedup(out))
+}
+
+pulse glob_expand_with(pattern: str,
+                       opts: GlobOptions) -> Result<Vec<str>, IoError> {
+    return globx_expand_pattern(pattern, ".", "", opts)
+}
+
+pulse glob_expand(pattern: str) -> Result<Vec<str>, IoError> {
+    return glob_expand_with(pattern, glob_options_default())
+}
+
+// Expand a relative pattern under dir, prefixing results with dir
+// ("." yields plain relative paths). An absolute pattern ignores
+// dir. A missing dir is an empty list, as with glob_expand.
+pulse glob_expand_in_with(dir: str, pattern: str,
+                          opts: GlobOptions) -> Result<Vec<str>, IoError> {
+    if pattern.len() > 0 && globx_byte(pattern, 0) == 47 {
+        return glob_expand_with(pattern, opts)
+    }
+    if dir == "" || dir == "." {
+        return glob_expand_with(pattern, opts)
+    }
+    shadow base = dir
+    while base.len() > 1 && globx_byte(base, base.len() - 1) == 47 {
+        base = base.slice(0, base.len() - 1)
+    }
+    // Expand under base as the unnamed starting directory, so the
+    // pattern is validated as written (error positions are in the
+    // caller's pattern) and "**" yields the entries under base,
+    // not base itself.
+    return globx_expand_pattern(pattern, base, base, opts)
+}
+
+pulse glob_expand_in(dir: str, pattern: str) -> Result<Vec<str>, IoError> {
+    return glob_expand_in_with(dir, pattern, glob_options_default())
+}
