@@ -1,0 +1,50 @@
+// xpcompiler_mir -- mid-level IR (rustc_middle::mir analogue).
+// A pulse becomes basic blocks with terminators; ownership
+// checking and optimisation will run on this CFG, not the AST.
+
+forge MirBlock {
+    id: int = 0
+    statements: int = 0
+    terminator: str = "goto"
+}
+
+pulse mir_new_block(blocks: mut_ref Vec<MirBlock>, terminator: str) -> int {
+    blocks.push(spawn MirBlock { id: blocks.len() statements: 0 terminator: terminator })
+    return blocks.len() - 1
+}
+
+pulse mir_count_stmts(nodes: ref Vec<Node>, idx: int, blocks: mut_ref Vec<MirBlock>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IF || node.kind == ND_WHILE {
+        mir_new_block(blocks, "switch")
+        mir_count_stmts(nodes, node.b, blocks)
+        mir_new_block(blocks, "goto")
+        mir_count_stmts(nodes, node.c, blocks)
+        return 1
+    }
+    if node.kind == ND_RETURN {
+        mir_new_block(blocks, "return")
+        mir_count_stmts(nodes, node.c, blocks)
+        return 1
+    }
+    mir_count_stmts(nodes, node.a, blocks)
+    mir_count_stmts(nodes, node.b, blocks)
+    mir_count_stmts(nodes, node.c, blocks)
+    return 1
+}
+
+// Build MIR blocks for every pulse in the module; returns count.
+pulse mir_build_module(nodes: ref Vec<Node>, module: int, blocks: mut_ref Vec<MirBlock>) -> int {
+    if module < 0 { return 0 }
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE {
+            mir_new_block(blocks, "goto")
+            mir_count_stmts(nodes, node.b, blocks)
+        }
+        item = node.c
+    }
+    return blocks.len()
+}
