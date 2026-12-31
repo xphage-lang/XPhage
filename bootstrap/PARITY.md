@@ -25,11 +25,27 @@ proves it -- never on a claim.
   become goto labels exactly as stage 0's XIL emitter walks its
   IR. Scalar/str/bool/float subset -- pulses, locals, globals,
   implicit main, if/while/for-range, calls, beam, f-strings,
-  field access, `len()`. Gate met for that subset: examples
-  01/02 emitted, compiled with a C++ compiler and run, output
-  byte-identical to stage 0. Unsupported constructs (forge/
-  enum/nexus/impl declarations, `~link`, spawn, probe,
-  closures, containers, other methods) fail loudly by name.
+  field access, `len()` -- plus non-generic forges (spawn
+  literals with named fields, field defaults, field assignment,
+  structural equality/ordering, definitions emitted in
+  dependency order), non-generic enums (stage 0's tagged-union
+  shape: `XpTag` + `std::variant` payload + `make_<Variant>`
+  constructors, multi-field payloads as `std::tuple`) and
+  probe/diverge (scrutinee evaluated once into a MIR temp,
+  enum/literal/wildcard arm tests, payload bindings; MIR
+  `probe`/`bind` statements, arm-test branch terminators).
+  Gate met for that subset: examples 01/02 and forge/enum/probe
+  programs (nested forge/enum embedding, later-declared types,
+  probe return/break/continue arms, `ref`/`mut_ref` forge
+  parameters, implicit main) emitted, compiled with a C++
+  compiler and run, output byte-identical to stage 0.
+  Unsupported constructs (generic forge/enum/pulse, nexus/impl
+  declarations, `~link`, closures, containers, tuple/list
+  spawn, enum discriminants, recursive forge/enum definitions,
+  other methods, unsupported types at any use site) fail
+  loudly by name. Example 03 still stops at its `~link "core"`
+  line (Result/Option are generic stdlib enums), so it is not
+  yet a codegen gate.
 - Incremental check is wired in the driver (default on,
   `--no-incremental` to bypass): results cache under a
   fingerprint of source + path + linked names + compiler
@@ -105,10 +121,11 @@ and loan-liveness (XP3020/XP3021) checks are not ported yet.
 
 1. **Codegen coverage** (`xpcompiler_codegen_xil` widening,
    then `xpcompiler_codegen_lysogen` -- own backend, no LLVM
-   dependency -- then LLVM): forge/enum/probe, containers
-   (Vec/Map/Set), closures, `~link` stdlib bodies, methods.
-   Gate per construct: examples using it compile to binaries
-   that run with the same output as stage 0.
+   dependency -- then LLVM): containers (Vec/Map/Set) and
+   their methods, closures, generic forge/enum/pulse
+   (monomorphisation), nexus/impl methods, `~link` stdlib
+   bodies. Gate per construct: examples using it compile to
+   binaries that run with the same output as stage 0.
 2. **MIR operand lowering + transforms**: expressions to
    operands/temporaries, move-path dataflow for borrowck
    XP3009-XP3021.
