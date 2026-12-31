@@ -1,0 +1,23 @@
+// xpcompiler_query_system/query_cache -- memoized queries.
+// Demand-driven compilation (rustc's query system): a phase asks
+// for a result by key; the cache answers or records a miss for
+// the provider to compute. Keys are "query:argument" strings.
+
+forge QueryCache {
+    hits: int = 0
+    misses: int = 0
+}
+
+pulse query_get(cache: mut_ref QueryCache, results: ref Map<str, int>, key: str) -> int {
+    if results.has(key) {
+        cache.hits += 1
+        return results.get(key)
+    }
+    cache.misses += 1
+    return -1
+}
+
+pulse query_put(results: mut_ref Map<str, int>, key: str, value: int) -> int {
+    results.set(key, value)
+    return value
+}
