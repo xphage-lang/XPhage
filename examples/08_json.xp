@@ -1,0 +1,24 @@
+// XPhage example 08 — JSON parse, navigate, stringify
+// Run: xphage examples/08_json.xp
+
+~link "json"
+
+pulse main() -> int {
+    atom parsed = json_parse("{\"name\": \"Ada\", \"tags\": [\"compiler\", \"proof\"]}")
+    probe parsed {
+        diverge Result.Ok(doc) -> {
+            beam json_stringify(doc)
+            probe json_get(doc, "name") {
+                diverge Option.Some(name) -> { beam json_stringify(name) }
+                diverge Option.None -> { beam "no name" }
+            }
+        }
+        diverge Result.Err(e) -> { beam f"parse error @{e.position}: {e.message}" }
+    }
+
+    atom fields: Map<str, Json> = spawn Map<str, Json> {}
+    fields.set("language", json_string("XPhage"))
+    fields.set("version", json_string("0.3.4"))
+    beam json_stringify(json_object(fields))
+    return 0
+}
