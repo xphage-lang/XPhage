@@ -1,0 +1,43 @@
+// xpcompiler_lint -- lints (rustc_lint analogue).
+// First lint: an atom/shadow binding that is never read.
+// Lints are warnings, not errors; the driver decides policy.
+
+pulse lint_collect_uses(nodes: ref Vec<Node>, idx: int, uses: mut_ref Vec<str>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT { uses.push(node.text) }
+    lint_collect_uses(nodes, node.a, uses)
+    lint_collect_uses(nodes, node.b, uses)
+    lint_collect_uses(nodes, node.c, uses)
+    return 1
+}
+
+pulse lint_check_bindings(nodes: ref Vec<Node>, idx: int, uses: ref Vec<str>, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        shadow found: bool = false
+        shadow i: int = 0
+        while i < uses.len() {
+            if uses.get(i) == node.text { found = true }
+            i += 1
+        }
+        if !found {
+            diag_emit(diags, "XP4001", f"unused binding `{node.text}`", node.lo, node.hi)
+        }
+    }
+    lint_check_bindings(nodes, node.a, uses, diags)
+    lint_check_bindings(nodes, node.b, uses, diags)
+    lint_check_bindings(nodes, node.c, uses, diags)
+    return 1
+}
+
+pulse lint_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -> int {
+    shadow uses: Vec<str> = spawn Vec<str> {}
+    atom before: int = diags.len()
+    if module >= 0 {
+        lint_collect_uses(nodes, module, uses)
+        lint_check_bindings(nodes, module, uses, diags)
+    }
+    return diags.len() - before
+}
