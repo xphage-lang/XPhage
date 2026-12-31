@@ -2,10 +2,25 @@
 // First lint: an atom/shadow binding that is never read.
 // Lints are warnings, not errors; the driver decides policy.
 
+~link "string"
+
 pulse lint_collect_uses(nodes: ref Vec<Node>, idx: int, uses: mut_ref Vec<str>) -> int {
     if idx < 0 || idx >= nodes.len() { return 0 }
     atom node = nodes.get(idx)
     if node.kind == ND_IDENT { uses.push(node.text) }
+    if node.kind == ND_STR {
+        // f-string interpolation reads names: f"{x} {y.field}".
+        shadow i: int = 0
+        while i < node.text.len() {
+            if node.text.byte_at(i) == 123u8 {
+                atom ident: str = str_take_ident(node.text, i + 1)
+                if ident != "" { uses.push(ident) }
+                i += 1 + ident.len()
+            } else {
+                i += 1
+            }
+        }
+    }
     lint_collect_uses(nodes, node.a, uses)
     lint_collect_uses(nodes, node.b, uses)
     lint_collect_uses(nodes, node.c, uses)
