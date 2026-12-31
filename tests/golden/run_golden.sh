@@ -709,6 +709,7 @@ check_file "collections: freq/group/set-algebra/dedup scenario via the module (3
 check_file "stdlib expansion: higher-order core/collections, string/io/os/json/math additions (Python oracle)" "$DIR/stdlib/stdlib_expansion.xp" "$DIR/stdlib/stdlib_expansion.expected"
 check_file "stdlib maturation: StringBuilder, map entry/iteration, os_capture exit code + exact stdout" "$DIR/stdlib/stdlib_mature.xp" "$DIR/stdlib/stdlib_mature.expected"
 check_file "bytes bootstrap: endian/varint/zigzag/framing/CRC32/FNV + BitSet/Interner/Arena + agent ~link (Python oracle)" "$DIR/stdlib/bytes_bootstrap.xp" "$DIR/stdlib/bytes_bootstrap.expected"
+check_file "string ident scanning: str_take_ident/str_ident_end for xpcompiler ~link loader" "$DIR/stdlib/string_ident.xp" "$DIR/stdlib/string_ident.expected"
 # stdin whole-read: pipe three lines (last unterminated) into the program.
 STDIN_GOT=$(printf 'alpha\nbeta\ngamma' | run "$DIR/stdlib/stdlib_stdin.xp")
 check_eq "io: io_read_stdin_lines pipes whole stdin, second read at EOF is empty" "$STDIN_GOT" "stdin_lines 3
