@@ -41,6 +41,12 @@ make xprt                           # runtime archive
 # release archive). Runs under Node/wasmtime/a browser WASI
 # shim; networking and subprocesses are explicit sandbox
 # errors. --export=<pulse> exports a pulse to the host.
+# --target=wasm64-wasi (memory64) is accepted end to end —
+# codegen, width-matched runtime-archive lookup
+# (libxprt-wasm64.a, `make xprt-wasm64`), packaging — but
+# upstream wasi-sdk/wasi-libc ship no wasm64 sysroot yet, so
+# the final link fails loudly in the SDK driver until they
+# do. Object emission (--emit=object) works today.
 
 # Explain a diagnostic code
 ./build/std/xphage --explain XP3001
