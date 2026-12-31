@@ -45,6 +45,16 @@ of the release notes, not an afterthought.
   Retry-After, token-bucket rate limiter, circuit breaker and
   Server-Sent Events parse/format/send. Golden tests use
   published known-answer vectors.
+- Bootstrap stdlib layer for self-hosting: new `bytes` module
+  (`~link "bytes"` -- ByteBuffer/ByteReader with endian fields,
+  LEB128 varints + zigzag, length-prefixed framing, alignment,
+  CRC-32 and FNV-1a, failure-atomic reads), plus `BitSet`,
+  `Interner` and `Arena<T>` in `collections`. The `agent` module
+  is now registered with the `~link` resolver, LSP module list
+  and `--libs` catalog (it previously resolved to nothing), and
+  declares its `string` dependency. Golden coverage:
+  `tests/golden/stdlib/bytes_bootstrap.xp` (Python oracle).
+
 - `wasm64-wasi` (memory64) target support in the compiler:
   `--backend=llvm --target=wasm64-wasi` codegen/object emission,
   width-matched runtime-archive lookup (`libxprt-wasm64.a`, never
