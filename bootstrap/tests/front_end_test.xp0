@@ -54,13 +54,43 @@ pulse main() -> int {
     atom immutable: str = "pulse main() -> int { atom x: int = 1 x = 2 return x }"
     check("assign to atom is diagnosed", run_front_end(immutable) >= 1)
 
-    shadow symbols: Vec<str> = spawn Vec<str> {}
-    atom first_id: int = intern(symbols, "main")
-    check("interner is stable", intern(symbols, "main") == first_id && intern_name(symbols, first_id) == "main")
+    shadow symbols: Interner = intern_new()
+    atom first_id: int = sym_intern(symbols, "main")
+    check("interner is stable", sym_intern(symbols, "main") == first_id && sym_name(symbols, first_id) == "main")
+    check("interner lookup misses cleanly", sym_lookup(symbols, "absent") == -1 && sym_count(symbols) == 1)
     check("fingerprint is stable", fingerprint_text("xphage") == fingerprint_text("xphage"))
     check("fingerprint differs", fingerprint_text("xphage") != fingerprint_text("xpcompiler"))
     check("target lookup", target_lookup("wasm64-wasi").pointer_bits == 64 && !target_is_known("nope"))
     check("abi layout", abi_type_size("i64", 64) == 8 && abi_align_up(5, 8) == 8)
+
+    // Grammar parity with the stage-0 compiler: every construct
+    // the examples and the stdlib use must check clean here.
+    atom implicit: str = "beam \"hi\" shadow name = \"x\" pulse greet(who: str) -> str { return \"hi \" + who } beam greet(name)"
+    check("implicit main", run_front_end(implicit) == 0)
+
+    atom enums: str = "enum Lookup { Found(int) Missing } pulse find(id: int) -> Lookup { if id == 1 { return Lookup.Found(42) } return Lookup.Missing } pulse main() -> int { probe find(1) { diverge Lookup.Found(v) -> { beam v } diverge Lookup.Missing -> { beam 0 } } return 0 }"
+    check("enum + probe/diverge", run_front_end(enums) == 0)
+
+    atom spawn_src: str = "forge Todo { title: str = \"\" done: bool = false } pulse main() -> int { shadow t = spawn Todo { title: \"x\" done: false } shadow v: Vec<Vec<int>> = spawn Vec<Vec<int>> {} beam t.title beam v.len() return 0 }"
+    check("spawn literal + nested generics", run_front_end(spawn_src) == 0)
+
+    atom closures: str = "pulse main() -> int { atom f = |x: int| -> int { return x * 2 } atom g = || -> int { return 42 } beam f(g()) return 0 }"
+    check("closures", run_front_end(closures) == 0)
+
+    atom loops: str = "pulse main() -> int { shadow total: int = 0 for i in 0..10 { total += i } for j in 0..=3 { total += j } if total > 100 { beam 1 } elif total > 10 { beam 2 } elif total > 0 { beam 3 } else { beam 4 } return total }"
+    check("for/range/elif chain", run_front_end(loops) == 0)
+
+    atom generics: str = "pulse identity<T>(v: T) -> T { return v } pulse main() -> int { beam identity<int>(7) return identity(1) }"
+    check("generic pulse + generic call", run_front_end(generics) == 0)
+
+    atom nexus_src: str = "nexus Named { name() -> str } impl Named for int { name() -> str { return \"int\" } } pulse main() -> int { return 0 }"
+    check("nexus + impl", run_front_end(nexus_src) == 0)
+
+    atom extern_src: str = "extern \"C\" { pulse xprt_thing(x: int) -> int } extern \"C\" pulse xprt_other() -> void pulse declared(x: int) -> int pulse main() -> int { return xprt_thing(1) }"
+    check("extern + declared-only", run_front_end(extern_src) == 0)
+
+    atom misc: str = "flux counter: int = 0 pulse main() -> int { counter += 1 atom pair = (1, \"two\") atom bits: int = (8 >> 1) & 3 atom ok: bool = bits == 4 && counter < 10 beam pair beam ok return bits }"
+    check("flux/tuple/shift/compare-vs-generic", run_front_end(misc) == 0)
 
     if failures > 0 {
         beam f"{failures} test(s) failed"
