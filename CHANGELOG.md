@@ -33,14 +33,6 @@ of the release notes, not an afterthought.
   resolution (it shipped unregistered, so no program could link
   it).
 
-### Removed
-
-- The pre-v0.1.0 stub files in `examples/` and `samples/`
-  (`phase*_*.xp0`, `streamx_core.xp0`, `titan_os_core.xp0`,
-  `ai_core.xp0`, the fantasy `.xui` dashboards, and friends):
-  they used syntax the compiler never accepted and described
-  features that do not exist.
-
 - `algo` undirected graph structure: `graph_components`
   (deterministic component order), `graph_bipartite_coloring`
   (`Option.None` on an odd cycle or self-loop), and
@@ -61,6 +53,7 @@ of the release notes, not an afterthought.
   Retry-After, token-bucket rate limiter, circuit breaker and
   Server-Sent Events parse/format/send. Golden tests use
   published known-answer vectors.
+
 - Bootstrap stdlib layer for self-hosting: new `bytes` module
   (`~link "bytes"` -- ByteBuffer/ByteReader with endian fields,
   LEB128 varints + zigzag, length-prefixed framing, alignment,
@@ -79,6 +72,7 @@ of the release notes, not an afterthought.
   no wasm64 sysroot yet, so the final link (and the runtime
   archive build) fail loudly in the SDK driver until they do;
   wasm32-wasi is unchanged and verified end to end.
+
 - Formal core: analyser scope ∀-theorem — a new
   `AnalyserScope` layer module mechanizes the name
   resolution front half the loan and placeholder
@@ -131,6 +125,14 @@ of the release notes, not an afterthought.
   stays, no `sorry`.  Sources: Néron, Tolmach,
   Visser & Wachsmuth, ESOP 2015; Levenshtein,
   1966; Wagner & Fischer, JACM 1974.
+
+### Removed
+
+- The pre-v0.1.0 stub files in `examples/` and `samples/`
+  (`phase*_*.xp0`, `streamx_core.xp0`, `titan_os_core.xp0`,
+  `ai_core.xp0`, the fantasy `.xui` dashboards, and friends):
+  they used syntax the compiler never accepted and described
+  features that do not exist.
 
 ## [0.3.4] - 2026-12-31
 
