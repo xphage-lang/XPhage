@@ -171,6 +171,19 @@ $(BUILD)/xprt/xprt.o: xprt/xprt.c
 # in the sandbox (no sockets, no dlopen, no subprocess).
 WASI_SDK ?=
 xprt-wasm: xprt/libxprt-wasm32.a
+# wasm64 twin. Upstream wasi-sdk/wasi-libc ship no wasm64
+# sysroot yet (checked wasi-sdk 25: only wasm32 sysroots), so
+# this fails loudly in the SDK clang today; the target exists
+# so the archive builds unchanged the day upstream lands one.
+xprt-wasm64: xprt/libxprt-wasm64.a
+xprt/libxprt-wasm64.a: xprt/xprt.c xprt/xprt.h
+	@if [ -z "$(WASI_SDK)" ]; then echo "make xprt-wasm64 needs WASI_SDK=<wasi-sdk install dir>"; exit 1; fi
+	@mkdir -p build/xprt-wasm64
+	$(WASI_SDK)/bin/clang --target=wasm64-wasi -O2 \
+	    -D_WASI_EMULATED_GETPID -D_WASI_EMULATED_SIGNAL \
+	    -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_PTHREAD \
+	    -Ixprt -c xprt/xprt.c -o build/xprt-wasm64/xprt.o
+	$(WASI_SDK)/bin/llvm-ar rcs $@ build/xprt-wasm64/xprt.o
 xprt/libxprt-wasm32.a: xprt/xprt.c xprt/xprt.h
 	@if [ -z "$(WASI_SDK)" ]; then echo "make xprt-wasm needs WASI_SDK=<wasi-sdk install dir>"; exit 1; fi
 	@mkdir -p build/xprt-wasm
