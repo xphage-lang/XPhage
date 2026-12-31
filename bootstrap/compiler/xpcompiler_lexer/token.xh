@@ -24,9 +24,10 @@ pulse token_kind_name(kind: int) -> str {
 }
 
 pulse is_keyword(word: str) -> bool {
-    if word == "pulse" || word == "atom" || word == "shadow" { return true }
+    if word == "pulse" || word == "atom" || word == "shadow" || word == "flux" { return true }
     if word == "forge" || word == "enum" || word == "spawn" { return true }
-    if word == "if" || word == "else" || word == "while" || word == "for" { return true }
+    if word == "if" || word == "else" || word == "elif" || word == "while" || word == "for" { return true }
+    if word == "nexus" || word == "impl" || word == "match" { return true }
     if word == "in" || word == "return" || word == "break" || word == "continue" { return true }
     if word == "probe" || word == "diverge" || word == "beam" { return true }
     if word == "true" || word == "false" || word == "ref" || word == "mut_ref" { return true }
