@@ -20,12 +20,12 @@ pulse check(name: str, condition: bool) -> int {
 
 pulse run_front_end(source: str) -> int {
     shadow toks: Vec<Token> = spawn Vec<Token> {}
-    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
-    lex(source, toks, diags)
     shadow nodes: Vec<Node> = spawn Vec<Node> {}
-    atom module: int = parse_module(toks, nodes, diags)
-    resolve_module(nodes, module, diags)
-    return diags.len()
+    shadow hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow blocks: Vec<MirBlock> = spawn Vec<MirBlock> {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom summary: CompileSummary = run_compiler(source, toks, nodes, hir, blocks, diags)
+    return summary.diagnostics
 }
 
 pulse main() -> int {
@@ -47,6 +47,20 @@ pulse main() -> int {
 
     atom lc = span_line_col("a\nbc", 3)
     check("span line/col", lc.line == 2 && lc.col == 2)
+
+    atom type_error: str = "pulse main() -> int { atom x: int = \"text\" return x }"
+    check("type mismatch is diagnosed", run_front_end(type_error) >= 1)
+
+    atom immutable: str = "pulse main() -> int { atom x: int = 1 x = 2 return x }"
+    check("assign to atom is diagnosed", run_front_end(immutable) >= 1)
+
+    shadow symbols: Vec<str> = spawn Vec<str> {}
+    atom first_id: int = intern(symbols, "main")
+    check("interner is stable", intern(symbols, "main") == first_id && intern_name(symbols, first_id) == "main")
+    check("fingerprint is stable", fingerprint_text("xphage") == fingerprint_text("xphage"))
+    check("fingerprint differs", fingerprint_text("xphage") != fingerprint_text("xpcompiler"))
+    check("target lookup", target_lookup("wasm64-wasi").pointer_bits == 64 && !target_is_known("nope"))
+    check("abi layout", abi_type_size("i64", 64) == 8 && abi_align_up(5, 8) == 8)
 
     if failures > 0 {
         beam f"{failures} test(s) failed"
