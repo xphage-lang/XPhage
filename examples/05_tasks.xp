@@ -1,0 +1,27 @@
+// XPhage example 05 — Echo tasks (spawn / join)
+// Run: xphage examples/05_tasks.xp
+
+~link "task"
+
+pulse square(x: int) -> int { return x * x }
+
+pulse main() -> int {
+    beam task_join(task_spawn(|| -> int { return 42 }))
+
+    // Captures are snapshots: later mutation is not seen.
+    shadow base = 10
+    atom handle = task_spawn(|| -> int { return base + 1 })
+    base = 99
+    beam task_join(handle)
+    beam base
+
+    // Parallel map, input order preserved.
+    shadow inputs: Vec<int> = spawn Vec<int> {}
+    inputs.push(1)
+    inputs.push(2)
+    inputs.push(3)
+    inputs.push(4)
+    atom squares = task_map_int(inputs, square)
+    beam squares.get(0) + squares.get(1) + squares.get(2) + squares.get(3)
+    return 0
+}
