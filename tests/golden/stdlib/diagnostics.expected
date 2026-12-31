@@ -1,0 +1,304 @@
+pos '' @0 -> 1:1@0 lines=1 text_at=''
+pos '' @5 -> 1:1@0 lines=1 text_at=''
+pos '' @-3 -> 1:1@0 lines=1 text_at=''
+pos 'abc' @0 -> 1:1@0 lines=1 text_at='abc'
+pos 'abc' @2 -> 1:3@2 lines=1 text_at='abc'
+pos 'abc' @3 -> 1:4@3 lines=1 text_at='abc'
+pos 'abc' @99 -> 1:4@3 lines=1 text_at='abc'
+pos 'abc' @-1 -> 1:1@0 lines=1 text_at='abc'
+pos 'a\nbc\ndef' @0 -> 1:1@0 lines=3 text_at='a'
+pos 'a\nbc\ndef' @1 -> 1:2@1 lines=3 text_at='a'
+pos 'a\nbc\ndef' @2 -> 2:1@2 lines=3 text_at='bc'
+pos 'a\nbc\ndef' @4 -> 2:3@4 lines=3 text_at='bc'
+pos 'a\nbc\ndef' @5 -> 3:1@5 lines=3 text_at='def'
+pos 'a\nbc\ndef' @8 -> 3:4@8 lines=3 text_at='def'
+pos 'a\n' @2 -> 2:1@2 lines=2 text_at=''
+pos '\n' @0 -> 1:1@0 lines=2 text_at=''
+pos '\n' @1 -> 2:1@1 lines=2 text_at=''
+pos '\n\n\n' @2 -> 3:1@2 lines=4 text_at=''
+pos 'ab\r\ncd\r\n' @2 -> 1:3@2 lines=3 text_at='ab'
+pos 'ab\r\ncd\r\n' @4 -> 2:1@4 lines=3 text_at='cd'
+pos 'ab\r\ncd\r\n' @6 -> 2:3@6 lines=3 text_at='cd'
+pos 'café x' @3 -> 1:4@3 lines=1 text_at='café x'
+pos 'café x' @5 -> 1:6@5 lines=1 text_at='café x'
+pos 'café x' @6 -> 1:7@6 lines=1 text_at='café x'
+pos 'x😀y' @1 -> 1:2@1 lines=1 text_at='x😀y'
+pos 'x😀y' @5 -> 1:6@5 lines=1 text_at='x😀y'
+pos 'x😀y' @6 -> 1:7@6 lines=1 text_at='x😀y'
+pos '\tx' @1 -> 1:2@1 lines=1 text_at='\tx'
+pos 'pulse main() -> int {\n    atom x = undefined_thing\n    return 0\n}\n' @35 -> 2:14@35 lines=5 text_at='    atom x = undefined_thing'
+pos 'pulse main() -> int {\n    atom x = undefined_thing\n    return 0\n}\n' @50 -> 2:29@50 lines=5 text_at='    atom x = undefined_thing'
+pos 'pulse main() -> int {\n    atom x = undefined_thing\n    return 0\n}\n' @66 -> 5:1@66 lines=5 text_at=''
+line_text '' 1 -> ''
+line_text '' 2 -> <none>
+line_text 'abc' 1 -> 'abc'
+line_text 'abc' 0 -> <none>
+line_text 'abc' -1 -> <none>
+line_text 'a\n\nc\n' 1 -> 'a'
+line_text 'a\n\nc\n' 2 -> ''
+line_text 'a\n\nc\n' 3 -> 'c'
+line_text 'a\n\nc\n' 4 -> ''
+line_text 'a\n\nc\n' 5 -> <none>
+line_text 'ab\r\ncd' 1 -> 'ab'
+line_text 'ab\r\ncd' 2 -> 'cd'
+line_text 'a\rb' 1 -> 'a\rb'
+line_text 'café\nx' 1 -> 'café'
+offset 'abc' 1:1 -> 0
+offset 'abc' 1:3 -> 2
+offset 'abc' 1:4 -> 3
+offset 'abc' 1:5 -> <none>
+offset 'abc' 2:1 -> <none>
+offset 'abc' 0:1 -> <none>
+offset 'abc' 1:0 -> <none>
+offset 'abc' -1:1 -> <none>
+offset 'a\nbc\n' 2:3 -> 4
+offset 'a\nbc\n' 2:4 -> <none>
+offset 'a\nbc\n' 3:1 -> 5
+offset 'a\nbc\n' 3:2 -> <none>
+offset '' 1:1 -> 0
+offset '' 1:2 -> <none>
+offset 'ab\r\ncd' 1:3 -> 2
+offset 'ab\r\ncd' 1:4 -> 3
+offset 'ab\r\ncd' 1:5 -> <none>
+offset 'ab\r\ncd' 2:1 -> 4
+span 2..5 -> 2..5 len=3 empty=false contains 2=true
+span 2..5 -> 2..5 len=3 empty=false contains 4=true
+span 2..5 -> 2..5 len=3 empty=false contains 5=false
+span 2..5 -> 2..5 len=3 empty=false contains 1=false
+span 3..3 -> 3..3 len=0 empty=true contains 3=true
+span 3..3 -> 3..3 len=0 empty=true contains 4=false
+span 5..2 -> 5..5 len=0 empty=true contains 5=true
+span -4..2 -> 0..2 len=2 empty=false contains 0=true
+span 0..0 -> 0..0 len=0 empty=true contains 0=true
+merge 2..5 4..9 -> 2..9
+merge 4..9 2..5 -> 2..9
+merge 0..0 3..3 -> 0..3
+merge 7..7 7..7 -> 7..7
+slice 'hello world' 0..5 -> 'hello'
+slice 'hello world' 6..99 -> 'world'
+slice 'hello' -2..3 -> 'hel'
+slice 'hello' 3..2 -> ''
+slice 'café' 3..5 -> 'é'
+slice '' 0..0 -> ''
+severity error warning note help
+ctor warn is_error=false code=XP4001
+with_help original help=[] copy help=[hint]
+== format stage0-example
+error[XP2001]: cannot find value `undefined_thing` in this scope
+  --> main.xp:2:14
+  |
+2 |     atom x = undefined_thing
+  |              ^^^^^^^^^^^^^^^
+  |
+  = help: did you mean `defined_thing`?
+
+== format warning-no-code
+warning: unused binding `x`
+  --> main.xp:2:5
+  |
+2 |     atom x = undefined_thing
+  |     ^
+  |
+
+== format note-empty-file
+note[XP7001]: see here
+  --> <unknown>:2:1
+  |
+2 | def
+  | ^^^
+  |
+
+== format help-severity-point
+help: try this
+  --> a.xp:1:2
+  |
+1 | abc
+  |  ^
+  |
+
+== format empty-source
+error[XP1000]: expected expression
+  --> empty.xp:1:1
+
+== format empty-line
+error[XP1000]: blank
+  --> a.xp:2:1
+
+== format suggestion-and-help
+error[XP2001]: cannot find value `undefined_thing` in this scope
+  --> main.xp:2:14
+  |
+2 |     atom x = undefined_thing
+  |              ^^^^^^^^^^^^^^^
+  |
+  = suggestion: replace with `defined_thing`
+  = help: a similar name exists
+
+== format secondary-labelled
+error[XP2010]: duplicate definition of `x`
+  --> dup.xp:2:6
+  |
+2 | atom x = 2
+  |      ^
+  |
+  --> dup.xp:1:6 (first defined here)
+  |
+1 | atom x = 1
+  |      -
+  |
+
+== format secondary-unlabelled
+error[XP2010]: duplicate definition of `x`
+  --> dup.xp:2:6
+  |
+2 | atom x = 2
+  |      ^
+  |
+  --> dup.xp:1:6
+  |
+1 | atom x = 1
+  |      -
+  |
+
+== format multiline-adjacent
+error[XP3005]: return type mismatch
+  --> f.xp:1:1
+  |
+1 | pulse f() -> int {
+  | ^^^^^^^^^^^^^^^^^^
+  ...
+3 | }
+  | ^^
+  |
+
+== format multiline-skipped
+error[XP9000]: whole span
+  --> n.xp:1:2
+  |
+1 | one
+  |  ^^
+  ...
+5 | five
+  | ^^^
+  |
+
+== format ends-at-line-start
+error[XP1000]: first line only
+  --> a.xp:1:1
+  |
+1 | abc
+  | ^^^^
+  |
+
+== format past-eof
+error[XP1000]: beyond
+  --> a.xp:1:3
+  |
+1 | abc
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+
+== format crlf
+error[XP2001]: here
+  --> c.xp:2:1
+  |
+2 | cd
+  | ^^
+  |
+
+== format tab-before-span
+error[XP2001]: tabbed
+  --> t.xp:1:7
+  |
+1 | 	atom x
+  |       ^
+  |
+
+== format unicode-span
+error[XP2001]: accented
+  --> u.xp:1:4
+  |
+1 | café x
+  |    ^^
+  |
+
+== format gutter-two-digit
+error[XP2001]: deep
+  --> many.xp:12:1
+   |
+12 | line12
+   | ^^^^^^
+   |
+
+== format gutter-multiline-pad
+error[XP9000]: wide
+  --> many.xp:9:3
+   |
+ 9 | line9
+   |   ^^^
+   ...
+12 | line12
+   | ^^^
+   |
+
+oneline main.xp:2:14: error[XP2001]: cannot find value `undefined_thing` in this scope
+oneline a.xp:2:1: warning[XP4001]: unused binding
+oneline <unknown>:1:1: note: plain
+caret [  |              ^^^^^^^^^^^^^^^]
+caret [  |  ^]
+caret [  |   ^]
+caret [  |    ^^]
+caret [   |  ^^^]
+emit 1 2 3 errors=2 has_errors=true
+== format_all
+warning[XP4001]: unused binding `a`
+  --> batch.xp:1:6
+  |
+1 | atom a = 1
+  |      ^
+  |
+error[XP2001]: cannot find value `nope`
+  --> batch.xp:2:10
+  |
+2 | atom b = nope
+  |          ^^^^
+  |
+error[XP2001]: cannot find value `nope` again
+  --> batch.xp:2:10
+  |
+2 | atom b = nope
+  |          ^^^^
+  |
+
+== done
+map pos @-2 -> 1:1@0
+map pos @-1 -> 1:1@0
+map pos @0 -> 1:1@0
+map pos @1 -> 1:2@1
+map pos @2 -> 1:3@2
+map pos @3 -> 1:4@3
+map pos @4 -> 2:1@4
+map pos @5 -> 2:2@5
+map pos @6 -> 2:3@6
+map pos @7 -> 2:4@7
+map pos @8 -> 2:5@8
+map pos @9 -> 2:6@9
+map pos @10 -> 2:7@10
+map pos @11 -> 2:8@11
+map pos @12 -> 2:9@12
+map pos @13 -> 2:10@13
+map pos @14 -> 3:1@14
+map pos @15 -> 4:1@15
+map pos @16 -> 4:2@16
+map pos @17 -> 4:3@17
+map pos @18 -> 4:4@18
+map pos @19 -> 4:5@19
+map pos @20 -> 4:6@20
+map pos @21 -> 5:1@21
+map pos @22 -> 5:2@22
+map pos @23 -> 5:3@23
+map pos @24 -> 5:4@24
+map pos @25 -> 5:5@25
+map pos @26 -> 5:5@25
+map pos @27 -> 5:5@25
+map lines=5

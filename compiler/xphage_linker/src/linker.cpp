@@ -52,6 +52,7 @@ static const std::unordered_map<std::string, StdlibModule> STDLIB_MODULES = {
     { "bytes",       { "", "", "binary encoding: ByteBuffer/ByteReader, endian fields, LEB128 varints + zigzag, length-prefixed framing, CRC-32/FNV-1a; XPhage source in library/bytes" } },
     { "toml",        { "", "", "TOML 1.0 parse/serialize: tables, arrays of tables, dotted keys, datetimes, Result<Toml, TomlError>; XPhage source in library/toml" } },
     { "semver",      { "", "", "Semantic Versioning 2.0.0: strict parse, precedence compare, ^/~/wildcard constraints; XPhage source in library/semver" } },
+    { "diagnostics", { "", "", "source maps + compiler-style diagnostic rendering: byte span -> line/col, caret snippet, stage-0 block and xpcompiler one-line formats; XPhage source in library/diagnostics" } },
     { "agent",       { "", "", "capability-safe agent primitives: Capability/Tool/Budget/Trace values; XPhage source in library/agent" } },
     { "ai",          { "", "", "DECLARED ONLY — signatures, no implementation yet (needs a model runtime); library/ai" } },
     { "solver",      { "", "", "DECLARED ONLY — signatures, no implementation yet; library/solver" } },

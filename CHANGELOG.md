@@ -46,6 +46,31 @@ of the release notes, not an afterthought.
   (XP3015–XP3019) and loan-liveness (XP3020/XP3021) checks are
   not ported yet.
 
+- Bootstrap stdlib, diagnostics layer: new `diagnostics` module
+  (`~link "diagnostics"`) — source maps and compiler-style
+  diagnostic rendering in XPhage, so xpcompiler (and any tool
+  that points at source text) no longer hand-rolls offset
+  arithmetic and caret placement. Byte-offset `SourceSpan`
+  [lo, hi), `SourceMap` with precomputed line starts
+  (binary-search offset -> 1-based line/byte-column, reverse
+  line/column -> offset as `Option`, line text/count), and a
+  structured `Diagnostic` (code, `Severity`, message, span,
+  optional secondary span, suggestion, help) rendered in the
+  compiler's own two formats: the stage-0 block
+  (`error[XP2001]: ...`, `--> file:line:col`, gutter snippet
+  with `^` underline, multi-line and secondary-span forms) via
+  `diagnostic_format`, and xpcompiler's one-line
+  `file:line:col: error[XP2001]: ...` via
+  `diagnostic_format_oneline`. Registered with the `~link`
+  resolver, LSP module list and `--libs` catalog; undefined-name
+  hints now point `diagnostic_*`/`Diagnostic` at the module.
+  Golden coverage: `tests/golden/stdlib/diagnostics.xp`
+  (independent Python oracle, line/column/caret positions
+  computed from the source bytes), exact on transpiler, XIL,
+  LLVM and Lysogen. Limits, stated plainly: no ANSI colour (the
+  driver's layer), no secondary span in a different file, no
+  JSON/LSP encoding, byte columns only (tabs not expanded).
+
 - Bootstrap stdlib, manifest layer: new `toml` module
   (`~link "toml"` — TOML 1.0 parse/serialize with tables, arrays
   of tables, dotted keys, all string forms, validated datetimes

@@ -1,0 +1,569 @@
+// diagnostics -- source maps and compiler-style diagnostic rendering
+//
+//     ~link "diagnostics"
+//
+// Written in XPhage, the same source on every backend. No native
+// code. This is the layer a self-hosted compiler (xpcompiler), a
+// linter, or any tool that points at source text needs: byte-offset
+// spans in, line/column positions and rendered diagnostics out,
+// instead of every consumer hand-rolling its own offset arithmetic
+// and caret placement.
+//
+// The formats are the compiler's own, not new ones:
+//
+//   * `diagnostic_format` renders the stage-0 driver's block
+//     (compiler/xphage_sema/src/diagnostic.cpp, plain-text form --
+//     no ANSI colour; colour is a layer the driver adds):
+//
+//         error[XP2001]: cannot find value `undefined_thing` in this scope
+//           --> main.xp:2:14
+//           |
+//         2 |     atom x = undefined_thing
+//           |              ^^^^^^^^^^^^^^^
+//           |
+//           = help: did you mean `defined_thing`?
+//
+//     Header `severity[code]: message` (the `[code]` part is
+//     dropped when the code is ""), location `  --> file:line:col`
+//     ("<unknown>" when the file is ""), the source snippet with a
+//     line-number gutter and a `^` underline under the span, an
+//     optional secondary span ("previous definition here") with its
+//     own location line -- label in parentheses -- and a `-`
+//     underline so primary and secondary stay distinguishable
+//     without colour, then `  = suggestion: replace with \`X\`` and
+//     `  = help: ...` lines when those fields are set, in that
+//     order. Every line ends with "\n", including the last.
+//     A multi-line span shows its first line (carets from the start
+//     column to end of line), a `...` continuation marker when whole
+//     lines are skipped, and its last line (carets from column 1
+//     through the span's last covered byte) -- the stage-0 shape.
+//     When the span's line text is empty (empty source, empty line)
+//     the snippet is omitted and only header + location print,
+//     exactly as the stage-0 renderer behaves.
+//
+//   * `diagnostic_format_oneline` renders xpcompiler's driver line
+//     (bootstrap/compiler/xpcompiler_errors/diagnostics.xh):
+//
+//         main.xp:2:14: error[XP2001]: cannot find value `x` in this scope
+//
+//     i.e. `file:line:col: severity[code]: message`, no trailing
+//     newline (the driver adds its own). xpcompiler only ever emits
+//     errors with a code; the other severities and an empty code
+//     follow the same shape (`file:line:col: warning: message`).
+//
+// Conventions
+//   * A span is a byte range `[lo, hi)` into one source text, hi
+//     exclusive -- xpcompiler's `Span { lo hi }` and `Diag { lo hi }`
+//     shape, renamed `SourceSpan`/`Diagnostic` so this module can be
+//     linked next to xpcompiler's own span/errors modules without a
+//     name collision. `diagnostic_emit` mirrors xpcompiler's
+//     `diag_emit` (append, return the new count).
+//   * Line and column are 1-based; columns count BYTES, matching
+//     xpcompiler's `span_line_col` and `str_line_at`/`str_col_at`
+//     in the string module. A multi-byte UTF-8 character therefore
+//     occupies as many columns (and carets) as it has bytes. This
+//     is a stable position, not a display width: tabs are printed
+//     as-is in the snippet and are not expanded, so a tab before
+//     the span shifts the carets exactly as it does in stage-0
+//     output.
+//   * Out-of-range input is clamped, never a panic: a negative
+//     offset reads as 0, an offset past the end reads as the end,
+//     `source_span` normalises `hi < lo` to an empty span at `lo`.
+//     The reverse lookup (`source_offset_at`) is the exception: a
+//     line/column that does not exist is `Option.None`, because
+//     there is no honest offset to clamp to. Column
+//     `line_length + 1` exists (it points at the newline, or at
+//     end of input on the last line); anything past it is None.
+//   * Line text never includes the newline; a CRLF line ending
+//     loses its `\r` too. A lone `\r` inside a line is ordinary
+//     text. Line counting is `newlines + 1`: "" is one empty line
+//     and "a\n" is two lines, the second empty -- the editor model.
+//   * `help` / `suggested_replacement` / `secondary_label` use ""
+//     for "absent" (stage-0's `std::optional`); `has_secondary`
+//     says whether `secondary_span` means anything.
+//   * `SourceMap` precomputes line starts once so repeated
+//     position lookups are a binary search instead of a rescan
+//     from byte 0 -- the shape a compiler driver wants when it
+//     renders many diagnostics against one file. The free
+//     `source_*` pulses take the source text directly for one-off
+//     lookups.
+//
+// Not here: ANSI colour (the driver's layer, as in stage-0), a
+// secondary span in a different file than the primary (stage-0
+// allows one; here both spans index the same source text), JSON
+// or LSP diagnostic encoding, `--explain` long-form code texts,
+// reading source from disk (callers pass the text; `io_read` is in
+// the io module), and display-width/Unicode column counting.
+//
+// Names starting `diagx_` are private helpers.
+
+~link "core"
+~link "string"
+
+// ============================================================ types
+
+// A 1-based line/column plus the clamped byte offset it came from.
+forge SourcePos {
+    line: int = 1
+    col: int = 1
+    offset: int = 0
+}
+
+// A byte range [lo, hi) into one source text; hi is exclusive.
+forge SourceSpan {
+    lo: int = 0
+    hi: int = 0
+}
+
+// The stage-0 severity set, in stage-0 order.
+enum Severity {
+    Error
+    Warning
+    Note
+    Help
+}
+
+// One structured diagnostic: stable code ("XP2001", or "" for
+// none), severity, message, primary span, and the optional
+// secondary span / suggestion / help the stage-0 renderer prints.
+forge Diagnostic {
+    code: str
+    severity: Severity
+    message: str
+    span: SourceSpan
+    has_secondary: bool
+    secondary_span: SourceSpan
+    secondary_label: str
+    suggested_replacement: str
+    help: str
+}
+
+// A source text plus its precomputed line-start byte offsets.
+// `line_starts[i]` is the offset of line i+1; there is always at
+// least one entry (line 1 starts at 0, even for empty source).
+forge SourceMap {
+    source: str
+    line_starts: Vec<int>
+}
+
+// ============================================================ spans
+
+pulse diagx_clamp_offset(source: str, offset: int) -> int {
+    if offset < 0 { return 0 }
+    if offset > source.len() { return source.len() }
+    return offset
+}
+
+// A normalised span: negative bounds read as 0, hi < lo reads as
+// an empty span at lo.
+pulse source_span(lo: int, hi: int) -> SourceSpan {
+    shadow a = lo
+    shadow b = hi
+    if a < 0 { a = 0 }
+    if b < a { b = a }
+    return spawn SourceSpan { lo: a, hi: b }
+}
+
+pulse source_span_len(span: SourceSpan) -> int {
+    if span.hi <= span.lo { return 0 }
+    return span.hi - span.lo
+}
+
+pulse source_span_is_empty(span: SourceSpan) -> bool {
+    return span.hi <= span.lo
+}
+
+// Does the span cover `offset`? An empty span covers its own lo
+// (a point location still points somewhere); a non-empty span
+// covers [lo, hi).
+pulse source_span_contains(span: SourceSpan, offset: int) -> bool {
+    if span.hi <= span.lo { return offset == span.lo }
+    return offset >= span.lo && offset < span.hi
+}
+
+// The smallest span covering both inputs.
+pulse source_span_merge(a: SourceSpan, b: SourceSpan) -> SourceSpan {
+    shadow lo = a.lo
+    if b.lo < lo { lo = b.lo }
+    shadow hi = a.hi
+    if b.hi > hi { hi = b.hi }
+    return source_span(lo, hi)
+}
+
+// The source text the span covers, clamped to the source.
+pulse source_slice_span(source: str, span: SourceSpan) -> str {
+    atom lo = diagx_clamp_offset(source, span.lo)
+    shadow hi = diagx_clamp_offset(source, span.hi)
+    if hi < lo { hi = lo }
+    return source.slice(lo, hi)
+}
+
+// ============================================================ source map
+
+pulse source_map_new(source: str) -> SourceMap {
+    shadow starts: Vec<int> = spawn Vec<int> { }
+    starts.push(0)
+    shadow i = 0
+    while i < source.len() {
+        if source.byte_at(i) == 10u8 { starts.push(i + 1) }
+        i += 1
+    }
+    return spawn SourceMap { source: source, line_starts: starts }
+}
+
+pulse source_map_line_count(map: ref SourceMap) -> int {
+    return map.line_starts.len()
+}
+
+// 1-based line/column of a byte offset (clamped). Binary search
+// over the precomputed line starts.
+pulse source_map_pos(map: ref SourceMap, offset: int) -> SourcePos {
+    atom at = diagx_clamp_offset(map.source, offset)
+    // Largest line start <= at. line_starts[0] is 0, so one exists.
+    shadow lo_i = 0
+    shadow hi_i = map.line_starts.len() - 1
+    while lo_i < hi_i {
+        atom mid = (lo_i + hi_i + 1) / 2
+        if map.line_starts.get(mid) <= at {
+            lo_i = mid
+        } else {
+            hi_i = mid - 1
+        }
+    }
+    return spawn SourcePos {
+        line: lo_i + 1,
+        col: at - map.line_starts.get(lo_i) + 1,
+        offset: at
+    }
+}
+
+// Byte offset of a 1-based line/column, or None when that line or
+// column does not exist. Column line_length + 1 points at the
+// newline (end of input on the last line) and exists.
+pulse source_map_offset_at(map: ref SourceMap, line: int, col: int) -> Option<int> {
+    if line < 1 || line > map.line_starts.len() { return Option.None }
+    if col < 1 { return Option.None }
+    atom start = map.line_starts.get(line - 1)
+    shadow line_end = map.source.len()
+    if line < map.line_starts.len() {
+        // The next line starts just past this line's newline.
+        line_end = map.line_starts.get(line) - 1
+    }
+    // A CRLF ending: the \r is not part of the line's columns
+    // beyond pointing at it, so the last column is line_end
+    // itself either way; only the text extraction strips it.
+    if start + col - 1 > line_end { return Option.None }
+    return Option.Some(start + col - 1)
+}
+
+// The text of 1-based line `line` without its newline (and
+// without the \r of a CRLF ending), or None when there is no
+// such line. An existing empty line is Some("").
+pulse source_map_line_text(map: ref SourceMap, line: int) -> Option<str> {
+    if line < 1 || line > map.line_starts.len() { return Option.None }
+    atom start = map.line_starts.get(line - 1)
+    shadow end = map.source.len()
+    if line < map.line_starts.len() {
+        end = map.line_starts.get(line) - 1
+    }
+    if end > start && map.source.byte_at(end - 1) == 13u8 {
+        end -= 1
+    }
+    return Option.Some(map.source.slice(start, end))
+}
+
+// ============================================================ one-off lookups
+// The same questions against a bare source text, for callers with
+// a single lookup to make. Each builds the line index it needs;
+// use SourceMap when rendering many diagnostics for one file.
+
+pulse source_pos_at(source: str, offset: int) -> SourcePos {
+    atom map = source_map_new(source)
+    return source_map_pos(map, offset)
+}
+
+pulse source_line_count(source: str) -> int {
+    atom map = source_map_new(source)
+    return source_map_line_count(map)
+}
+
+pulse source_offset_at(source: str, line: int, col: int) -> Option<int> {
+    atom map = source_map_new(source)
+    return source_map_offset_at(map, line, col)
+}
+
+pulse source_line_text(source: str, line: int) -> Option<str> {
+    atom map = source_map_new(source)
+    return source_map_line_text(map, line)
+}
+
+// Byte offset where 1-based line `line` starts, or None.
+pulse source_line_start(source: str, line: int) -> Option<int> {
+    atom map = source_map_new(source)
+    if line < 1 || line > map.line_starts.len() { return Option.None }
+    return Option.Some(map.line_starts.get(line - 1))
+}
+
+// The full line containing `offset` (clamped), without newline.
+pulse source_line_text_at(source: str, offset: int) -> str {
+    atom map = source_map_new(source)
+    atom pos = source_map_pos(map, offset)
+    atom text = source_map_line_text(map, pos.line)
+    probe text {
+        diverge Option.Some(t) -> { return t }
+        diverge Option.None -> { return "" }
+    }
+    return ""
+}
+
+// ============================================================ diagnostics
+
+pulse severity_name(severity: Severity) -> str {
+    probe severity {
+        diverge Severity.Error -> { return "error" }
+        diverge Severity.Warning -> { return "warning" }
+        diverge Severity.Note -> { return "note" }
+        diverge Severity.Help -> { return "help" }
+    }
+    return "error"
+}
+
+pulse diagnostic_new(code: str, severity: Severity, message: str, span: SourceSpan) -> Diagnostic {
+    return spawn Diagnostic {
+        code: code,
+        severity: severity,
+        message: message,
+        span: source_span(span.lo, span.hi),
+        has_secondary: false,
+        secondary_span: source_span(0, 0),
+        secondary_label: "",
+        suggested_replacement: "",
+        help: ""
+    }
+}
+
+pulse diagnostic_error(code: str, message: str, lo: int, hi: int) -> Diagnostic {
+    return diagnostic_new(code, Severity.Error, message, source_span(lo, hi))
+}
+
+pulse diagnostic_warning(code: str, message: str, lo: int, hi: int) -> Diagnostic {
+    return diagnostic_new(code, Severity.Warning, message, source_span(lo, hi))
+}
+
+// Functional updates: each returns a copy with one field set, the
+// original untouched (the json_push shape).
+pulse diagnostic_with_help(d: Diagnostic, help: str) -> Diagnostic {
+    shadow out = d
+    out.help = help
+    return out
+}
+
+pulse diagnostic_with_suggestion(d: Diagnostic, replacement: str) -> Diagnostic {
+    shadow out = d
+    out.suggested_replacement = replacement
+    return out
+}
+
+pulse diagnostic_with_secondary(d: Diagnostic, span: SourceSpan, label: str) -> Diagnostic {
+    shadow out = d
+    out.has_secondary = true
+    out.secondary_span = source_span(span.lo, span.hi)
+    out.secondary_label = label
+    return out
+}
+
+pulse diagnostic_is_error(d: Diagnostic) -> bool {
+    probe d.severity {
+        diverge Severity.Error -> { return true }
+        diverge Severity.Warning -> { return false }
+        diverge Severity.Note -> { return false }
+        diverge Severity.Help -> { return false }
+    }
+    return false
+}
+
+// Append a diagnostic, returning the new count -- xpcompiler's
+// diag_emit shape, with the severity xpcompiler hard-codes as
+// error made explicit.
+pulse diagnostic_emit(diags: mut_ref Vec<Diagnostic>, code: str, severity: Severity, message: str, lo: int, hi: int) -> int {
+    diags.push(diagnostic_new(code, severity, message, source_span(lo, hi)))
+    return diags.len()
+}
+
+pulse diagnostic_count_errors(diags: ref Vec<Diagnostic>) -> int {
+    shadow count = 0
+    shadow i = 0
+    while i < diags.len() {
+        if diagnostic_is_error(diags.get(i)) { count += 1 }
+        i += 1
+    }
+    return count
+}
+
+pulse diagnostic_has_errors(diags: ref Vec<Diagnostic>) -> bool {
+    return diagnostic_count_errors(diags) > 0
+}
+
+// ============================================================ rendering
+
+pulse diagx_repeat(s: str, n: int) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < n {
+        out = out + s
+        i += 1
+    }
+    return out
+}
+
+pulse diagx_pad_left(s: str, width: int) -> str {
+    if s.len() >= width { return s }
+    return diagx_repeat(" ", width - s.len()) + s
+}
+
+// One underline line in stage-0 gutter form:
+// gutter spaces + " | " + (col - 1) spaces + markers.
+pulse diagx_underline(gutter: int, col: int, markers: int, marker: str) -> str {
+    shadow count = markers
+    if count < 1 { count = 1 }
+    shadow col0 = col - 1
+    if col0 < 0 { col0 = 0 }
+    return diagx_repeat(" ", gutter) + " | " + diagx_repeat(" ", col0) + diagx_repeat(marker, count)
+}
+
+// The caret line for a single-line span, gutter included, as it
+// appears inside diagnostic_format's snippet. A span covering
+// several lines underlines only its first line here (to end of
+// line); diagnostic_format renders the full multi-line block.
+pulse diagnostic_caret_line(source: str, span: SourceSpan) -> str {
+    atom map = source_map_new(source)
+    atom pos = source_map_pos(map, span.lo)
+    atom gutter = int_to_str(pos.line).len()
+    atom last = diagx_span_last_pos(map, span)
+    shadow markers = 1
+    if last.line > pos.line {
+        atom text = source_map_line_text(map, pos.line)
+        probe text {
+            diverge Option.Some(t) -> { markers = t.len() - (pos.col - 1) }
+            diverge Option.None -> { markers = 1 }
+        }
+    } else {
+        markers = source_span_len(span)
+    }
+    return diagx_underline(gutter, pos.col, markers, "^")
+}
+
+// Position of the span's last covered byte (hi - 1), or of lo
+// itself for an empty span. This is what decides multi-line
+// rendering: a span ending exactly at a line start covers no byte
+// of that line, so it renders against the previous line.
+pulse diagx_span_last_pos(map: ref SourceMap, span: SourceSpan) -> SourcePos {
+    shadow at = span.lo
+    if span.hi > span.lo { at = span.hi - 1 }
+    return source_map_pos(map, at)
+}
+
+// One span's snippet block, stage-0 form. "" when the first
+// line's text is empty or unavailable.
+pulse diagx_snippet(map: ref SourceMap, span: SourceSpan, marker: str) -> str {
+    atom pos = source_map_pos(map, span.lo)
+    atom first_opt = source_map_line_text(map, pos.line)
+    shadow first = ""
+    probe first_opt {
+        diverge Option.Some(t) -> { first = t }
+        diverge Option.None -> { return "" }
+    }
+    if first == "" { return "" }
+    atom last_pos = diagx_span_last_pos(map, span)
+    atom multi = last_pos.line > pos.line
+    shadow gutter = int_to_str(pos.line).len()
+    if multi {
+        atom last_width = int_to_str(last_pos.line).len()
+        if last_width > gutter { gutter = last_width }
+    }
+    shadow out = diagx_repeat(" ", gutter) + " |\n"
+    out = out + diagx_pad_left(int_to_str(pos.line), gutter) + " | " + first + "\n"
+    if !multi {
+        out = out + diagx_underline(gutter, pos.col, source_span_len(span), marker) + "\n"
+    } else {
+        shadow to_eol = first.len() - (pos.col - 1)
+        if to_eol < 1 { to_eol = 1 }
+        out = out + diagx_underline(gutter, pos.col, to_eol, marker) + "\n"
+        if last_pos.line > pos.line + 1 {
+            out = out + diagx_repeat(" ", gutter) + " ...\n"
+        }
+        atom last_opt = source_map_line_text(map, last_pos.line)
+        shadow last = ""
+        probe last_opt {
+            diverge Option.Some(t) -> { last = t }
+            diverge Option.None -> { last = "" }
+        }
+        out = out + diagx_pad_left(int_to_str(last_pos.line), gutter) + " | " + last + "\n"
+        out = out + diagx_underline(gutter, 1, last_pos.col, marker) + "\n"
+    }
+    out = out + diagx_repeat(" ", gutter) + " |\n"
+    return out
+}
+
+pulse diagx_file_name(file: str) -> str {
+    if file == "" { return "<unknown>" }
+    return file
+}
+
+pulse diagx_header(d: Diagnostic) -> str {
+    if d.code == "" {
+        return f"{severity_name(d.severity)}: {d.message}"
+    }
+    return f"{severity_name(d.severity)}[{d.code}]: {d.message}"
+}
+
+pulse diagx_format_with_map(map: ref SourceMap, file: str, d: Diagnostic) -> str {
+    atom pos = source_map_pos(map, d.span.lo)
+    shadow out = diagx_header(d) + "\n"
+    out = out + f"  --> {diagx_file_name(file)}:{pos.line}:{pos.col}\n"
+    out = out + diagx_snippet(map, d.span, "^")
+    if d.has_secondary {
+        atom spos = source_map_pos(map, d.secondary_span.lo)
+        out = out + f"  --> {diagx_file_name(file)}:{spos.line}:{spos.col}"
+        if d.secondary_label != "" {
+            out = out + f" ({d.secondary_label})"
+        }
+        out = out + "\n"
+        out = out + diagx_snippet(map, d.secondary_span, "-")
+    }
+    if d.suggested_replacement != "" {
+        out = out + f"  = suggestion: replace with `{d.suggested_replacement}`\n"
+    }
+    if d.help != "" {
+        out = out + f"  = help: {d.help}\n"
+    }
+    return out
+}
+
+// xpcompiler's one-line driver form, no trailing newline:
+// file:line:col: severity[code]: message
+pulse diagnostic_format_oneline(source: str, file: str, d: Diagnostic) -> str {
+    atom pos = source_pos_at(source, d.span.lo)
+    return f"{diagx_file_name(file)}:{pos.line}:{pos.col}: {diagx_header(d)}"
+}
+
+// The stage-0 block (plain text, no colour), every line
+// newline-terminated. See the module header for the exact shape.
+pulse diagnostic_format(source: str, file: str, d: Diagnostic) -> str {
+    atom map = source_map_new(source)
+    return diagx_format_with_map(map, file, d)
+}
+
+// Every diagnostic's block, concatenated in order -- the driver
+// loop over a Vec<Diagnostic> in one call. The line index is
+// built once for the whole batch.
+pulse diagnostic_format_all(source: str, file: str, diags: ref Vec<Diagnostic>) -> str {
+    atom map = source_map_new(source)
+    shadow out = ""
+    shadow i = 0
+    while i < diags.len() {
+        out = out + diagx_format_with_map(map, file, diags.get(i))
+        i += 1
+    }
+    return out
+}

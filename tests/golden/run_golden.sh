@@ -711,6 +711,7 @@ check_file "stdlib maturation: StringBuilder, map entry/iteration, os_capture ex
 check_file "bytes bootstrap: endian/varint/zigzag/framing/CRC32/FNV + BitSet/Interner/Arena + agent ~link (Python oracle)" "$DIR/stdlib/bytes_bootstrap.xp" "$DIR/stdlib/bytes_bootstrap.expected"
 check_file "toml+semver bootstrap: TOML 1.0 parse/stringify/redefinition errors + SemVer precedence/constraints (tomllib + spec oracle)" "$DIR/stdlib/toml_semver.xp" "$DIR/stdlib/toml_semver.expected"
 check_file "string ident scanning: str_take_ident/str_ident_end for xpcompiler ~link loader" "$DIR/stdlib/string_ident.xp" "$DIR/stdlib/string_ident.expected"
+check_file "diagnostics: source map + stage-0/xpcompiler diagnostic rendering, caret positions (Python oracle)" "$DIR/stdlib/diagnostics.xp" "$DIR/stdlib/diagnostics.expected"
 # stdin whole-read: pipe three lines (last unterminated) into the program.
 STDIN_GOT=$(printf 'alpha\nbeta\ngamma' | run "$DIR/stdlib/stdlib_stdin.xp")
 check_eq "io: io_read_stdin_lines pipes whole stdin, second read at EOF is empty" "$STDIN_GOT" "stdin_lines 3
