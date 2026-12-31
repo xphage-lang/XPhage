@@ -261,9 +261,11 @@ inline std::string find_xprt_lib() {
     }
     return "";
 }
-// wasm32 runtime archive (make xprt-wasm): same roots as
-// find_xprt_lib, wasm-specific names. $XPHAGE_WASM_XPRT wins.
-inline std::string find_wasm_xprt_lib() {
+// wasm runtime archive (make xprt-wasm / xprt-wasm64): same
+// roots as find_xprt_lib, width-specific names so a wasm64
+// link never silently picks up the wasm32 archive (or the
+// reverse). $XPHAGE_WASM_XPRT wins.
+inline std::string find_wasm_xprt_lib(bool is64) {
     namespace fs = std::filesystem;
     if (const char* env = std::getenv("XPHAGE_WASM_XPRT")) return env;
     std::vector<fs::path> roots;
@@ -271,10 +273,14 @@ inline std::string find_wasm_xprt_lib() {
     if (std::string home = exe_relative_home(); !home.empty())
         roots.emplace_back(home);
     roots.emplace_back(".");
+    const char* rels32[] = {"xprt/libxprt-wasm32.a",
+                            "build/xprt/libxprt-wasm32.a",
+                            "libxprt-wasm32.a"};
+    const char* rels64[] = {"xprt/libxprt-wasm64.a",
+                            "build/xprt/libxprt-wasm64.a",
+                            "libxprt-wasm64.a"};
     for (const auto& root : roots) {
-        for (const char* rel : {"xprt/libxprt-wasm32.a",
-                                "build/xprt/libxprt-wasm32.a",
-                                "libxprt-wasm32.a"}) {
+        for (const char* rel : (is64 ? rels64 : rels32)) {
             fs::path p = root / rel;
             std::error_code ec;
             if (fs::exists(p, ec)) return p.string();
@@ -355,6 +361,7 @@ inline bool try_llvm_backend(const Program& prog, const CompileConfig& cfg,
     if (cfg.verbose) std::cout << "[codegen] target: " << target << " (LLVM)\n";
 
     bool is_wasm = target.find("wasm") != std::string::npos;
+    bool is_wasm64 = target.find("wasm64") != std::string::npos;
     xphage::codegen_llvm::LLVMConfig lcfg;
     lcfg.target_triple = target;
     /* Wasm defaults to -O2 even without -O: at opt_level 0 the
@@ -388,14 +395,22 @@ inline bool try_llvm_backend(const Program& prog, const CompileConfig& cfg,
     // ($XPHAGE_HOME, then exe-relative, then CWD). Wasm targets
     // link the wasm32 runtime archive into a .wasm module via
     // the wasi-sdk driver (see link_binary).
-    std::string xprt_lib = is_wasm ? find_wasm_xprt_lib() : find_xprt_lib();
+    std::string xprt_lib = is_wasm ? find_wasm_xprt_lib(is_wasm64)
+                                   : find_xprt_lib();
     if (is_wasm && xprt_lib.empty()) {
+        std::string width = is_wasm64 ? "64" : "32";
         res.errors.push_back(
-            "wasm target: cannot find the wasm32 xprt runtime archive "
-            "(xprt/libxprt-wasm32.a under $XPHAGE_HOME, the install "
-            "tree, or ./; or set $XPHAGE_WASM_XPRT) — build it with "
-            "`make xprt-wasm WASI_SDK=<wasi-sdk dir>` in a source "
-            "checkout, or use the wasm32-wasi release archive");
+            "wasm target: cannot find the wasm" + width +
+            " xprt runtime archive (xprt/libxprt-wasm" + width +
+            ".a under $XPHAGE_HOME, the install tree, or ./; or "
+            "set $XPHAGE_WASM_XPRT) — build it with `make xprt-wasm" +
+            (is_wasm64 ? "64" : "") +
+            " WASI_SDK=<wasi-sdk dir>` in a source checkout" +
+            (is_wasm64
+                 ? " (note: upstream wasi-sdk ships no wasm64 "
+                   "sysroot yet, so that build fails loudly until "
+                   "it does; wasm64 object emission works today)"
+                 : ", or use the wasm32-wasi release archive"));
         return finish(false);
     }
     std::string out_path = exe_path(cfg.output_path);
