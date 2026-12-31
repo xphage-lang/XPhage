@@ -25,6 +25,31 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: new `Finally` Lean layer mechanizing
+  the `vortex`/`catch`/`finally` completion semantics
+  (finally runs on fallthrough, return, break,
+  continue, `?` propagation and yield, not on panic;
+  a normally-completing finally block preserves the
+  pending exit and its already-computed value; names
+  resolve in the enclosing scope; nested blocks run
+  innermost first, interleaved with capsule exits),
+  the exit-crossing stack, and the XP2079 escape scan
+  (loop-nested break/continue and lambda-boundary
+  transfers accepted, a nested finally block checked
+  once by its own scan), grounded in the Java
+  Language Specification §14.20.2, ECMA-262 §14.15
+  and SEI CERT ERR04-J.  Tied to the compiler by
+  `tests/formal/check_finally_linkage.py` in
+  `make check-formal`: 28 generated shapes against
+  the real C++ analyser and 11 generated programs
+  built and run against exact stdout.  Honest scope:
+  abstract store-and-trace blocks, catch entry and
+  yield as completion kinds only, the token-level
+  `finally` parse and backend guard/copy lowerings
+  beyond crossing order unmodelled; not a
+  whole-language or Rust-level claim, limitations
+  stay.
+
 - xpcompiler MIR, codegen and incremental check: MIR is now a
   real CFG (`xpcompiler_mir` blocks/terminators/locals,
   `xpcompiler_mir_build` structured-flow lowering mirroring
